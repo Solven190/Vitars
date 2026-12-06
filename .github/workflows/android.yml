@@ -1,0 +1,100 @@
+# Android CI: build the vitaslop Android app and its APK.
+# Rust core (vitaslop-android cdylib, aarch64-linux-android) + Kotlin Compose app.
+# Produces an installable debug APK on every run. No release signing yet.
+name: Android
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: '1.98.0'
+  ANDROID_PLATFORM: 'android-37.1'
+  ANDROID_BUILD_TOOLS: '37.0.0'
+  NDK_VERSION: '28.2.13676358'
+  JAVA_VERSION: '21'
+
+jobs:
+  android:
+    name: android (arm64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: >-
+            platform-tools
+            platforms;${{ env.ANDROID_PLATFORM }}
+            build-tools;${{ env.ANDROID_BUILD_TOOLS }}
+            ndk;${{ env.NDK_VERSION }}
+            cmake;3.22.1
+          accept-android-sdk-licenses: 'true'
+          log-accepted-android-sdk-licenses: 'false'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      # Pinned toolchain: projects/rust-toolchain.toml pins 1.98.0.
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          targets: aarch64-linux-android
+          components: clippy
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: projects
+          cache-on-failure: true
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk
+
+      # Lint the Android bridge crate for its Android target first: cheapest failure.
+      - name: Clippy (vitaslop-android)
+        working-directory: projects
+        run: cargo clippy -p vitaslop-android --locked --release --target aarch64-linux-android
+
+      # Build the Rust core as a shared library into the app's jniLibs dir.
+      - name: Build Rust core (cargo-ndk)
+        working-directory: projects
+        run: cargo ndk -t arm64-v8a -o ../android/app/src/main/jniLibs build --release -p vitaslop-android --locked
+
+      - name: Build debug APK
+        working-directory: android
+        run: |
+          set -euo pipefail
+          ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          NDK_PATH="$ANDROID_HOME/ndk/${NDK_VERSION}"
+          export ANDROID_NDK_HOME="$NDK_PATH"
+          export ANDROID_NDK_ROOT="$NDK_PATH"
+          if [ -d "$ANDROID_HOME/platforms/android-37.1" ] && [ ! -e "$ANDROID_HOME/platforms/android-37" ]; then
+            ln -s android-37.1 "$ANDROID_HOME/platforms/android-37"
+          fi
+          # The API push may not preserve the wrapper's executable bit.
+          chmod +x gradlew
+          ./gradlew assembleDebug --stacktrace
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: vitaslop-android-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
