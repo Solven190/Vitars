@@ -67,9 +67,18 @@ jobs:
         run: cargo install cargo-ndk
 
       # Lint the Android bridge crate for its Android target first: cheapest failure.
+      # Plain cargo does not know the NDK compiler, so build scripts of C
+      # crates (zstd-sys) fail with "failed to find tool aarch64-linux-android-clang".
+      # Point cc-rs at the NDK clang (API 29 matches minSdk 29).
       - name: Clippy (vitaslop-android)
         working-directory: projects
-        run: cargo clippy -p vitaslop-android --locked --release --target aarch64-linux-android
+        run: |
+          set -euo pipefail
+          NDK_BIN="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android29-clang"
+          export CXX_aarch64_linux_android="$NDK_BIN/aarch64-linux-android29-clang++"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          cargo clippy -p vitaslop-android --locked --release --target aarch64-linux-android
 
       # Build the Rust core as a shared library into the app's jniLibs dir.
       - name: Build Rust core (cargo-ndk)
