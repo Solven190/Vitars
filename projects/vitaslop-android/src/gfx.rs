@@ -11,7 +11,7 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
 use pollster::block_on;
-use vitaslop_native::{apply_rtt_writebacks, GeneralRenderer};
+use vitaslop_native::{GeneralRenderer, apply_rtt_writebacks};
 use vitaslop_platform::gpu::{depth_format, device_limits, wanted_features};
 use vitaslop_platform::present_scale::Scaler;
 use vitaslop_runtime::capture::Scene;
@@ -32,7 +32,10 @@ unsafe extern "C" {
 }
 
 /// Native window reference for a Kotlin surface object.
-pub(crate) fn native_window_from_surface(env_raw: *mut c_void, surface_raw: *mut c_void) -> *mut c_void {
+pub(crate) fn native_window_from_surface(
+    env_raw: *mut c_void,
+    surface_raw: *mut c_void,
+) -> *mut c_void {
     unsafe { ANativeWindow_fromSurface(env_raw, surface_raw) }
 }
 
@@ -73,6 +76,11 @@ pub struct Gfx {
     lost: Arc<Mutex<Option<String>>>,
 }
 
+// SAFETY: the native window pointer is only touched through `&mut self`
+// methods, and every `Gfx` lives behind the bridge lock, so the pointer is
+// never used from two threads at once.
+unsafe impl Send for Gfx {}
+
 impl Gfx {
     /// Build device, surface and scaler for an already-acquired native window.
     /// Takes ownership of the window reference; releases it on failure.
@@ -96,15 +104,15 @@ impl Gfx {
         renderer: Arc<Mutex<Option<GeneralRenderer>>>,
     ) -> Result<Gfx, String> {
         let instance = wgpu::Instance::default();
-        let window_handle = NonNull::new(window)
-            .ok_or_else(|| "native window pointer is null".to_string())?;
+        let window_handle =
+            NonNull::new(window).ok_or_else(|| "native window pointer is null".to_string())?;
         let surface = unsafe {
             instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
                 raw_display_handle: Some(raw_window_handle::RawDisplayHandle::Android(
                     raw_window_handle::AndroidDisplayHandle::new(),
                 )),
-                raw_window_handle: raw_window_handle::RawWindowHandle::Android(
-                    raw_window_handle::AndroidWindowHandle::new(window_handle),
+                raw_window_handle: raw_window_handle::RawWindowHandle::AndroidNdk(
+                    raw_window_handle::AndroidNdkWindowHandle::new(window_handle),
                 ),
             })
         }
@@ -134,12 +142,16 @@ impl Gfx {
             }
         }));
         let caps = surface.get_capabilities(&adapter);
-        let format = caps.formats.first().copied().ok_or_else(|| {
-            "surface offers no texture format".to_string()
-        })?;
-        let alpha_mode = caps.alpha_modes.first().copied().ok_or_else(|| {
-            "surface offers no alpha mode".to_string()
-        })?;
+        let format = caps
+            .formats
+            .first()
+            .copied()
+            .ok_or_else(|| "surface offers no texture format".to_string())?;
+        let alpha_mode = caps
+            .alpha_modes
+            .first()
+            .copied()
+            .ok_or_else(|| "surface offers no alpha mode".to_string())?;
         let render_format = format.remove_srgb_suffix();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -284,7 +296,8 @@ impl Gfx {
                     CLEAR,
                 );
                 let rect = scale_rect(self.scaling, (dw, dh), (fw, fh));
-                self.scaler.encode_rect(&self.queue, &mut encoder, &view, rect);
+                self.scaler
+                    .encode_rect(&self.queue, &mut encoder, &view, rect);
                 self.queue.submit([encoder.finish()]);
             }
             let wb = self
@@ -301,7 +314,8 @@ impl Gfx {
                 (stage.texture.width(), stage.texture.height()),
                 (fw, fh),
             );
-            self.scaler.encode_rect(&self.queue, &mut encoder, &view, rect);
+            self.scaler
+                .encode_rect(&self.queue, &mut encoder, &view, rect);
             self.queue.submit([encoder.finish()]);
         } else {
             let color = wgpu::Color {

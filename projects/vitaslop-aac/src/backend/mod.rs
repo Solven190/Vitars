@@ -7,7 +7,7 @@ use crate::{DecoderConfig, Pcm};
 mod windows;
 
 #[cfg(target_os = "android")]
-mod android;
+pub mod android;
 
 #[cfg(target_arch = "wasm32")]
 mod web;

@@ -50,7 +50,11 @@ impl Error {
     }
     #[allow(dead_code)]
     pub(crate) fn platform(call: &'static str, code: i64, detail: impl Into<String>) -> Self {
-        Error::Platform { call, code, detail: detail.into() }
+        Error::Platform {
+            call,
+            code,
+            detail: detail.into(),
+        }
     }
 
     /// True when the caller's sensible move is to try another decoder (or software) rather
@@ -75,6 +79,15 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// A JNI call failed while attaching or inside the MediaCodec backend. The
+/// attach callback and the `?` operator on JNI results both need this.
+#[cfg(target_os = "android")]
+impl From<jni::errors::Error> for Error {
+    fn from(error: jni::errors::Error) -> Self {
+        Error::platform("JNI", 0, error.to_string())
+    }
+}
 
 /// This crate's result alias.
 pub type Result<T> = core::result::Result<T, Error>;

@@ -11,7 +11,11 @@ pub enum Error {
     Stream(String),
     /// A platform call failed. Carries what failed and the platform's own code, because
     /// "the decoder did not work" is not something anyone can act on.
-    Platform { what: &'static str, code: i32, detail: String },
+    Platform {
+        what: &'static str,
+        code: i32,
+        detail: String,
+    },
 }
 
 impl Error {
@@ -27,7 +31,11 @@ impl Error {
     // and only there. Deleting it would delete the Windows and web error path with it.
     #[allow(dead_code)]
     pub(crate) fn platform(what: &'static str, code: i32, detail: impl Into<String>) -> Error {
-        Error::Platform { what, code, detail: detail.into() }
+        Error::Platform {
+            what,
+            code,
+            detail: detail.into(),
+        }
     }
 }
 
@@ -44,5 +52,14 @@ impl core::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// A JNI call failed while attaching or inside the MediaCodec backend. The
+/// attach callback and the `?` operator on JNI results both need this.
+#[cfg(target_os = "android")]
+impl From<jni::errors::Error> for Error {
+    fn from(error: jni::errors::Error) -> Self {
+        Error::platform("JNI", 0, error.to_string())
+    }
+}
 
 pub type Result<T> = core::result::Result<T, Error>;

@@ -13,13 +13,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use jni::objects::{JClass, JIntArray, JObject, JShortArray, JString};
 use jni::sys::{jboolean, jint, jlong};
-use jni::JNIEnv;
+use jni::{EnvUnowned, JavaVM, Outcome};
 use vitaslop_frontend::settings::effective;
-use vitaslop_native::{boot_retail_exec, compile_cache::CompileCache, RunReport, SaveStore, ThreadedScheduler, VitaEnv};
-use vitaslop_platform::knobs::{set_override, OVERRIDABLE};
+use vitaslop_native::{
+    RunReport, SaveStore, ThreadedScheduler, VitaEnv, boot_retail_exec, compile_cache::CompileCache,
+};
+use vitaslop_platform::knobs::{OVERRIDABLE, set_override};
 use vitaslop_runtime::capture::Scene;
 
-use audio::{AudioRing, JniAudioSink, DEVICE_CHANNELS, DEVICE_SAMPLE_RATE};
+use audio::{AudioRing, DEVICE_CHANNELS, DEVICE_SAMPLE_RATE, JniAudioSink};
 use gfx::Gfx;
 use jni_bridge::{AndroidWorld, SharedInput};
 
@@ -82,15 +84,45 @@ fn apply_knob(name: &str, value: &str) -> bool {
     true
 }
 
-/// Read a Kotlin string, empty on failure.
-fn read_string(env: &mut JNIEnv, value: &JString) -> String {
-    env.get_string(value).unwrap_or_default()
+/// Read a Kotlin string, empty on failure. `jni` 0.22 only hands out an `Env`
+/// inside `with_env`, so the read runs in that callback.
+fn read_string(env: &mut EnvUnowned, value: &JString) -> String {
+    match env.with_env(|env| value.try_to_string(env)).into_outcome() {
+        Outcome::Ok(text) => text,
+        _ => String::new(),
+    }
 }
 
 /// Build a Kotlin string; null on failure.
-fn new_string<'local>(env: &mut JNIEnv<'local>, value: &str) -> JString<'local> {
-    env.new_string(value)
-        .unwrap_or_else(|_| JString::from(JObject::null()))
+fn new_string<'local>(env: &mut EnvUnowned<'local>, value: &str) -> JString<'local> {
+    match env.with_env(|env| env.new_string(value)).into_outcome() {
+        Outcome::Ok(text) => text,
+        _ => JString::null(),
+    }
+}
+
+/// The JVM behind this thread's attachment, if the thread is attached.
+fn java_vm(env: &mut EnvUnowned) -> Option<JavaVM> {
+    match env.with_env(|env| env.get_java_vm()).into_outcome() {
+        Outcome::Ok(vm) => Some(vm),
+        _ => None,
+    }
+}
+
+/// Read a Java int array into a Rust vec; `None` when the array is unreadable.
+fn read_int_array(env: &mut EnvUnowned, array: &JIntArray) -> Option<Vec<i32>> {
+    match env
+        .with_env(|env| -> Result<Option<Vec<i32>>, jni::errors::Error> {
+            let len = array.len(env)?;
+            let mut raw = vec![0i32; len];
+            array.get_region(env, 0, &mut raw)?;
+            Ok(Some(raw))
+        })
+        .into_outcome()
+    {
+        Outcome::Ok(data) => data,
+        _ => None,
+    }
 }
 
 fn set_error(state: &mut BridgeState, message: String) {
@@ -112,9 +144,15 @@ fn flush_save(save: &mut Option<SaveStore>, sched: &mut ThreadedScheduler<VitaEn
 // ---------------------------------------------------------------------------
 
 /// Store dirs and version, arm the base knobs for the port.
-#[no_mangle]
+///
+/// # Safety
+///
+/// Called by the JVM through JNI with valid arguments: `env` is the JNI
+/// environment of the calling thread, and every object argument is a valid
+/// reference of its declared type.
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeInit(
-    mut env: JNIEnv,
+    mut env: EnvUnowned,
     _class: JClass,
     files_dir: JString,
     cache_dir: JString,
@@ -126,10 +164,10 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeInit(
     state.version = read_string(&mut env, &version);
     // Register the JVM once so the MediaCodec H.264/AAC backends can attach
     // the guest threads. A failure here only means movies decode silently.
-    if let Ok(vm) = env.get_java_vm() {
+    if let Some(vm) = java_vm(&mut env) {
         vitaslop_platform::video::set_android_java_vm(vm);
     }
-    if let Ok(vm) = env.get_java_vm() {
+    if let Some(vm) = java_vm(&mut env) {
         vitaslop_platform::audio_dec::set_android_java_vm(vm);
     }
     // Base knobs for every run; SMP stays off for v1.
@@ -141,9 +179,15 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeInit(
 
 /// Boot a title from its extracted directory; install the audio sink, restore
 /// saves and install the scene-completion hook. Returns false on failure.
-#[no_mangle]
+///
+/// # Safety
+///
+/// Called by the JVM through JNI with valid arguments: `env` is the JNI
+/// environment of the calling thread, and every object argument is a valid
+/// reference of its declared type.
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeBoot(
-    mut env: JNIEnv,
+    mut env: EnvUnowned,
     _class: JClass,
     game_dir: JString,
     settings_json: JString,
@@ -154,7 +198,10 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeBoot(
     let save_root = read_string(&mut env, &save_root);
     if game_dir.is_empty() || save_root.is_empty() {
         let mut state = lock_bridge();
-        set_error(&mut state, "nativeBoot: empty game dir or save root".to_string());
+        set_error(
+            &mut state,
+            "nativeBoot: empty game dir or save root".to_string(),
+        );
         return jboolean::from(false);
     }
     let (input, audio_ring, renderer, version) = {
@@ -162,10 +209,18 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeBoot(
         if state.sched.is_some() {
             drop(state);
             let mut state = lock_bridge();
-            set_error(&mut state, "nativeBoot: a title is already running".to_string());
+            set_error(
+                &mut state,
+                "nativeBoot: a title is already running".to_string(),
+            );
             return jboolean::from(false);
         }
-        (state.input.clone(), state.audio_ring.clone(), state.renderer.clone(), state.version.clone())
+        (
+            state.input.clone(),
+            state.audio_ring.clone(),
+            state.renderer.clone(),
+            state.version.clone(),
+        )
     };
     // Settings: Kotlin already merged the global record with this title's
     // patch, so the JSON here IS the effective settings for this run.
@@ -186,15 +241,17 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeBoot(
     // Compiled modules are cached under the game dir, keyed on the app
     // version: the app process binary never changes across updates, so the
     // default exe-based token would reuse a stale build's cache.
-    let cache = CompileCache::new_with_token(std::path::Path::new(&game_dir), "eboot.bin", &version);
-    let mut sched = match boot_retail_exec(&game_dir, Box::new(world), QUANTUM_FUEL, None, Some(&cache)) {
-        Ok(sched) => sched,
-        Err(message) => {
-            let mut state = lock_bridge();
-            set_error(&mut state, format!("boot: {message}"));
-            return jboolean::from(false);
-        }
-    };
+    let cache =
+        CompileCache::new_with_token(std::path::Path::new(&game_dir), "eboot.bin", &version);
+    let mut sched =
+        match boot_retail_exec(&game_dir, Box::new(world), QUANTUM_FUEL, None, Some(&cache)) {
+            Ok(sched) => sched,
+            Err(message) => {
+                let mut state = lock_bridge();
+                set_error(&mut state, format!("boot: {message}"));
+                return jboolean::from(false);
+            }
+        };
     // Guest audio goes to the shared ring Kotlin polls.
     sched.host().state.audio = Box::new(JniAudioSink::new(audio_ring));
     install_completion_hook(&mut sched, renderer.clone());
@@ -216,7 +273,10 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeBoot(
     }
     let mut state = lock_bridge();
     if state.sched.is_some() {
-        set_error(&mut state, "nativeBoot: a title started while booting".to_string());
+        set_error(
+            &mut state,
+            "nativeBoot: a title started while booting".to_string(),
+        );
         return jboolean::from(false);
     }
     state.save = Some(save);
@@ -245,9 +305,15 @@ fn install_completion_hook(
 /// frame target was reached, 1 finished, 2 error, 3 deadlock, 4 round limit.
 /// A `sceAppMgrLoadExec` request reboots the requested title in place and
 /// returns 0, so the player keeps running without a round trip to Kotlin.
-#[no_mangle]
+///
+/// # Safety
+///
+/// Called by the JVM through JNI with valid arguments: `env` is the JNI
+/// environment of the calling thread, and every object argument is a valid
+/// reference of its declared type.
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeRunFrames(
-    _env: JNIEnv,
+    _env: EnvUnowned,
     _class: JClass,
     max_frames: jlong,
     max_rounds: jlong,
@@ -294,15 +360,22 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeRunFr
         let input = state.input.clone();
         let audio_ring = state.audio_ring.clone();
         let renderer = state.renderer.clone();
-        let cache = CompileCache::new_with_token(std::path::Path::new(&game_dir), "eboot.bin", &version);
-        match boot_retail_exec(&game_dir, Box::new(AndroidWorld::new(input)), QUANTUM_FUEL, Some(&path), Some(&cache)) {
+        let cache =
+            CompileCache::new_with_token(std::path::Path::new(&game_dir), "eboot.bin", &version);
+        match boot_retail_exec(
+            &game_dir,
+            Box::new(AndroidWorld::new(input)),
+            QUANTUM_FUEL,
+            Some(&path),
+            Some(&cache),
+        ) {
             Ok(mut next) => {
                 next.host().state.audio = Box::new(JniAudioSink::new(audio_ring));
                 install_completion_hook(&mut next, renderer);
-                if let Some(save) = state.save.as_mut() {
-                    if let Err(message) = save.restore(&mut next.host().state) {
-                        tracing::warn!(target: "vitaslop::android", "save restore after LoadExec: {message}");
-                    }
+                if let Some(save) = state.save.as_mut()
+                    && let Err(message) = save.restore(&mut next.host().state)
+                {
+                    tracing::warn!(target: "vitaslop::android", "save restore after LoadExec: {message}");
                 }
                 state.sched = Some(next);
                 tracing::info!(target: "vitaslop::android", "sceAppMgrLoadExec booted {path}");
@@ -318,9 +391,15 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeRunFr
 }
 
 /// Present the newest guest frame to `surface` at `width` x `height`.
-#[no_mangle]
+///
+/// # Safety
+///
+/// Called by the JVM through JNI with valid arguments: `env` is the JNI
+/// environment of the calling thread, and every object argument is a valid
+/// reference of its declared type.
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePresent(
-    mut env: JNIEnv,
+    mut env: EnvUnowned,
     _class: JClass,
     surface: JObject,
     width: jint,
@@ -343,11 +422,20 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePrese
     let fresh = !scenes.is_empty();
     // Surface (re)creation, keyed on the native window pointer. Every call
     // takes a fresh window reference; the spare is released below.
-    let env_raw = env.get_raw() as *mut c_void;
+    let env_raw = match env
+        .with_env(|env| Ok::<_, jni::errors::Error>(env.get_raw()))
+        .into_outcome()
+    {
+        Outcome::Ok(raw) => raw as *mut c_void,
+        _ => std::ptr::null_mut(),
+    };
     let surface_raw = surface.as_raw() as *mut c_void;
     let window = gfx::native_window_from_surface(env_raw, surface_raw);
     if window.is_null() {
-        set_error(&mut state, "present: no native window for the surface".to_string());
+        set_error(
+            &mut state,
+            "present: no native window for the surface".to_string(),
+        );
         return jboolean::from(false);
     }
     let recreate = match &state.gfx {
@@ -395,9 +483,15 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePrese
 }
 
 /// Feed the pad frame Kotlin collected (sticks 0..255, 128 neutral).
-#[no_mangle]
+///
+/// # Safety
+///
+/// Called by the JVM through JNI with valid arguments: `env` is the JNI
+/// environment of the calling thread, and every object argument is a valid
+/// reference of its declared type.
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSetCtrl(
-    _env: JNIEnv,
+    _env: EnvUnowned,
     _class: JClass,
     buttons: jint,
     lx: jint,
@@ -416,23 +510,28 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSetCt
 }
 
 /// Feed one touch frame: flat `[id, x, y, force]` quads in panel coordinates.
-#[no_mangle]
+///
+/// # Safety
+///
+/// Called by the JVM through JNI with valid arguments: `env` is the JNI
+/// environment of the calling thread, and every object argument is a valid
+/// reference of its declared type.
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSetTouch(
-    mut env: JNIEnv,
+    mut env: EnvUnowned,
     _class: JClass,
     port: jint,
     points: JIntArray,
 ) {
-    let Ok(len) = env.get_array_length(&points) else {
+    let Some(raw) = read_int_array(&mut env, &points) else {
         return;
     };
-    if len <= 0 {
+    if raw.is_empty() {
         let state = lock_bridge();
-        state.input.set_touch(port.max(0) as usize, vitaslop_runtime::TouchFrame::default());
-        return;
-    }
-    let mut raw = vec![0i32; len as usize];
-    if env.get_int_array_region(&points, 0, &mut raw).is_err() {
+        state.input.set_touch(
+            port.max(0) as usize,
+            vitaslop_runtime::TouchFrame::default(),
+        );
         return;
     }
     let mut frame = vitaslop_runtime::TouchFrame::default();
@@ -451,9 +550,15 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSetTo
 }
 
 /// Pause the guest and flush saves past the rate floor.
-#[no_mangle]
+///
+/// # Safety
+///
+/// Called by the JVM through JNI with valid arguments: `env` is the JNI
+/// environment of the calling thread, and every object argument is a valid
+/// reference of its declared type.
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePause(
-    _env: JNIEnv,
+    _env: EnvUnowned,
     _class: JClass,
 ) {
     let mut state = lock_bridge();
@@ -465,9 +570,15 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePause
 }
 
 /// Resume the guest after a pause.
-#[no_mangle]
+///
+/// # Safety
+///
+/// Called by the JVM through JNI with valid arguments: `env` is the JNI
+/// environment of the calling thread, and every object argument is a valid
+/// reference of its declared type.
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeResume(
-    _env: JNIEnv,
+    _env: EnvUnowned,
     _class: JClass,
 ) {
     let mut state = lock_bridge();
@@ -477,9 +588,15 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeResum
 }
 
 /// Set one overridable knob; false when the name is not overridable.
-#[no_mangle]
+///
+/// # Safety
+///
+/// Called by the JVM through JNI with valid arguments: `env` is the JNI
+/// environment of the calling thread, and every object argument is a valid
+/// reference of its declared type.
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSetKnob(
-    mut env: JNIEnv,
+    mut env: EnvUnowned,
     _class: JClass,
     name: JString,
     value: JString,
@@ -491,9 +608,15 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSetKn
 
 /// Pull up to `max_samples` interleaved PCM samples into `out`.
 /// Returns the sample count written, 0 when the ring is empty.
-#[no_mangle]
+///
+/// # Safety
+///
+/// Called by the JVM through JNI with valid arguments: `env` is the JNI
+/// environment of the calling thread, and every object argument is a valid
+/// reference of its declared type.
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePollAudio(
-    mut env: JNIEnv,
+    mut env: EnvUnowned,
     _class: JClass,
     out: JShortArray,
     max_samples: jint,
@@ -505,16 +628,27 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePollA
     if samples.is_empty() {
         return 0;
     }
-    if env.set_short_array_region(&out, 0, &samples).is_err() {
+    let written = matches!(
+        env.with_env(|env| out.set_region(env, 0, &samples))
+            .into_outcome(),
+        Outcome::Ok(())
+    );
+    if !written {
         return 0;
     }
     samples.len() as jint
 }
 
 /// Drop the scheduler and renderer, flush saves, release the surface.
-#[no_mangle]
+///
+/// # Safety
+///
+/// Called by the JVM through JNI with valid arguments: `env` is the JNI
+/// environment of the calling thread, and every object argument is a valid
+/// reference of its declared type.
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeShutdown(
-    _env: JNIEnv,
+    _env: EnvUnowned,
     _class: JClass,
 ) {
     let mut state = lock_bridge();
@@ -531,9 +665,15 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeShutd
 }
 
 /// Build stamp for Diagnostics.
-#[no_mangle]
+///
+/// # Safety
+///
+/// Called by the JVM through JNI with valid arguments: `env` is the JNI
+/// environment of the calling thread, and every object argument is a valid
+/// reference of its declared type.
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeVersion<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
     let state = lock_bridge();
@@ -547,12 +687,18 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeVersi
 }
 
 /// Adapter, frame count and audio drops for Diagnostics.
-#[no_mangle]
+///
+/// # Safety
+///
+/// Called by the JVM through JNI with valid arguments: `env` is the JNI
+/// environment of the calling thread, and every object argument is a valid
+/// reference of its declared type.
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeEngineInfo<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
-    let mut state = lock_bridge();
+    let state = lock_bridge();
     let (frames, adapter) = match state.sched.as_ref() {
         Some(sched) => (
             sched.frames(),
@@ -573,9 +719,15 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeEngin
 }
 
 /// Last recorded bridge error, empty when there is none.
-#[no_mangle]
+///
+/// # Safety
+///
+/// Called by the JVM through JNI with valid arguments: `env` is the JNI
+/// environment of the calling thread, and every object argument is a valid
+/// reference of its declared type.
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeLastError<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
     let state = lock_bridge();
