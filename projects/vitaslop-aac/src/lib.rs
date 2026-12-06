@@ -25,6 +25,18 @@ mod error;
 
 pub use error::{Error, Result};
 
+/// The JVM, registered once by the Android host. The type is the `jni`
+/// crate's `JavaVM`, re-exported so the platform seam can forward it
+/// without taking a `jni` dependency of its own.
+#[cfg(target_os = "android")]
+pub type AndroidJavaVm = jni::JavaVM;
+
+/// Register the JVM for the Android MediaCodec backend.
+#[cfg(target_os = "android")]
+pub fn set_java_vm(vm: AndroidJavaVm) {
+    backend::android::set_java_vm(vm);
+}
+
 /// What the stream is, as the container describes it.
 #[derive(Clone, Debug)]
 pub struct DecoderConfig {

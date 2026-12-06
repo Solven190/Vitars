@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "Platform-native H.264 video decoding for Windows, macOS, Linux and the browser"
+description = "Platform-native H.264 video decoding for Windows, macOS, Linux, Android and the browser"
 
 # NOT a Vita crate. It carries the workspace prefix because it lives here, but it
 # knows nothing about the Vita, about guest memory, or about any other vitaslop
@@ -60,6 +60,12 @@ features = [
 # on the DRM render node.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+# --- Android: MediaCodec ------------------------------------------------------
+# Reached through JNI from `src/backend/android.rs`; the JVM is registered
+# once by the Android host crate (`nativeInit`) via `set_java_vm`.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
 
 # --- Web: WebCodecs -----------------------------------------------------------
 # `VideoDecoder` is declared by hand in `backend/web.rs` rather than taken from

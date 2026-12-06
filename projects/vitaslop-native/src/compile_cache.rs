@@ -30,6 +30,10 @@ pub const DIR: &str = "vitaslop-transpiled";
 pub struct CompileCache {
     dir: PathBuf,
     exec: String,
+    /// Build identity baked into entry names. The default is [`build_token`];
+    /// a host whose executable never changes across its own updates (an
+    /// Android app process) passes its app version instead.
+    build: String,
 }
 
 /// One cache entry: a module name inside the game's cache directory.
@@ -78,15 +82,20 @@ fn build_token() -> String {
 impl CompileCache {
     /// The cache for the game at `game_dir`, booting executable `exec` (its path in the game).
     pub fn new(game_dir: &Path, exec: &str) -> Self {
+        Self::new_with_token(game_dir, exec, &build_token())
+    }
+
+    /// [`Self::new`] with an explicit build token, for hosts where
+    /// [`build_token`] cannot see their own updates.
+    pub fn new_with_token(game_dir: &Path, exec: &str, token: &str) -> Self {
         let exec: String = exec.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-        Self { dir: game_dir.join(DIR), exec }
+        Self { dir: game_dir.join(DIR), exec, build: token.to_string() }
     }
 
     /// The entry for a transpile under `fingerprint` (`vitaslop_transpiler::codegen_fingerprint`).
     pub fn entry(&self, fingerprint: &str) -> Entry {
-        let build = build_token();
-        let name = format!("{build}-{:016x}-{}", fnv(fingerprint.as_bytes()), self.exec);
-        Entry { dir: self.dir.clone(), build, exec: self.exec.clone(), name }
+        let name = format!("{}-{:016x}-{}", self.build, fnv(fingerprint.as_bytes()), self.exec);
+        Entry { dir: self.dir.clone(), build: self.build.clone(), exec: self.exec.clone(), name }
     }
 }
 

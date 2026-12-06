@@ -4,6 +4,7 @@ resolver = "2"
 exclude = ["vendor"]
 members = [
     "vitaslop-aac",
+    "vitaslop-android",
     "vitaslop-atrac9",
     "vitaslop-conformance-harness",
     "vitaslop-conformance-suite-arm",

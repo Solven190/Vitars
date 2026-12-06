@@ -15,17 +15,21 @@ pub fn boot_retail(
     world: Box<dyn vitaslop_runtime::World + Send>,
     quantum_fuel: u64,
 ) -> Result<ThreadedScheduler<VitaEnv>, String> {
-    boot_retail_exec(dir, world, quantum_fuel, None)
+    boot_retail_exec(dir, world, quantum_fuel, None, None)
 }
 
 /// [`boot_retail`] with `main_exec` - an `sceAppMgrLoadExec` path - in the main executable's
 /// place: the process a title's launcher exec'd into. A tool that boots a launcher-style title
 /// takes `state.exec_request` when the run finishes and boots again through this.
+///
+/// `cache` reuses the compiled modules from a previous run of this exact build; `None`
+/// retranspiles and recompiles every module on every boot.
 pub fn boot_retail_exec(
     dir: &str,
     world: Box<dyn vitaslop_runtime::World + Send>,
     quantum_fuel: u64,
     main_exec: Option<&str>,
+    cache: Option<&crate::compile_cache::CompileCache>,
 ) -> Result<ThreadedScheduler<VitaEnv>, String> {
     let mut game = decrypt_container(&mut DirVfs::new(dir)).map_err(|e| format!("decrypt: {e:?}"))?;
     if let Some(path) = main_exec
@@ -75,7 +79,7 @@ pub fn boot_retail_exec(
             env.state.add_file(&path, bytes);
         }
     }
-    let (sched, _stubs) = ThreadedScheduler::from_linked(&linked, env, quantum_fuel)
+    let (sched, _stubs) = ThreadedScheduler::from_linked_with_cache(&linked, env, quantum_fuel, cache)
         .map_err(|e| format!("scheduler: {e:?}"))?;
     Ok(sched)
 }

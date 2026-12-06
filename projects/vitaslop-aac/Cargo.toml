@@ -36,6 +36,12 @@ features = [
     "Win32_Media_KernelStreaming",
 ]
 
+# --- Android: MediaCodec ------------------------------------------------------
+# Reached through JNI from `src/backend/android.rs`; the JVM is registered
+# once by the Android host crate (`nativeInit`) via `set_java_vm`.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
+
 # --- Web: WebCodecs -----------------------------------------------------------
 # `AudioDecoder` is declared by hand rather than taken from web-sys for the same
 # reason the video crate declares `VideoDecoder` by hand: those bindings sit behind

@@ -87,6 +87,13 @@ pub trait AudioDecode: Send {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AacFactory;
 
+/// Register the JVM for the Android MediaCodec AAC backend. Called once
+/// from the Android host's `nativeInit`.
+#[cfg(all(target_os = "android", feature = "aac"))]
+pub fn set_android_java_vm(vm: vitaslop_aac::AndroidJavaVm) {
+    vitaslop_aac::set_java_vm(vm);
+}
+
 #[cfg(feature = "aac")]
 impl AudioDecodeFactory for AacFactory {
     fn open_aac(&mut self, stream: &AudioStream) -> Result<Box<dyn AudioDecode>, AudioDecodeError> {

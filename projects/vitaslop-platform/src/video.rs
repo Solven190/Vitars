@@ -20,6 +20,14 @@ use std::collections::VecDeque;
 #[cfg(feature = "video")]
 pub use vitaslop_h264::{Acceleration, ColorInfo, Frame, PixelFormat};
 
+/// Register the JVM for the Android MediaCodec H.264 backend. Called once
+/// from the Android host's `nativeInit`; the type is the backend's own
+/// `jni::JavaVM` alias, so this crate takes no `jni` dependency.
+#[cfg(all(target_os = "android", feature = "video"))]
+pub fn set_android_java_vm(vm: vitaslop_h264::backend::android::JavaVm) {
+    vitaslop_h264::backend::android::set_java_vm(vm);
+}
+
 /// The layout a [`DecodedPicture`] is in.
 ///
 /// A decoder produces what suits it, and the three that appear here are all of them: 4:2:0

@@ -121,7 +121,7 @@ fn read_file(_path: &str) -> Option<Vec<u8>> {
 /// not to guess at a match for the console's own face; a longer list would only make which font
 /// a run used less predictable. Nothing here is installed by this project, so on a host with
 /// none of them the answer is `None` and the caller reports the refusal.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 fn probe_host_fonts() -> Option<Resolved> {
     const CANDIDATES: &[&str] = &[
         // Windows
@@ -150,6 +150,24 @@ fn probe_host_fonts() -> Option<Resolved> {
 
 #[cfg(target_arch = "wasm32")]
 fn probe_host_fonts() -> Option<Resolved> {
+    None
+}
+
+/// Android system fonts.
+#[cfg(target_os = "android")]
+fn probe_host_fonts() -> Option<Resolved> {
+    const CANDIDATES: &[&str] = &[
+        "/system/fonts/DroidSans.ttf",
+        "/system/fonts/NotoSans-Regular.ttf",
+    ];
+    for path in CANDIDATES {
+        if let Some(bytes) = read_file(path) {
+            return Some(Resolved {
+                bytes: Arc::new(bytes),
+                source: (*path).to_string(),
+            });
+        }
+    }
     None
 }
 

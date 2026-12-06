@@ -279,7 +279,7 @@ impl Session {
     pub fn boot(game_dir: &str, seed: Vec<InputSegment>, opts: SessionOpts) -> Result<Session, String> {
         let timeline = Arc::new(Mutex::new(Timeline::new(seed)));
         let world = TimelineWorld::from_timeline(timeline.clone());
-        let sched = boot_retail_exec(game_dir, Box::new(world), opts.quantum_fuel, None)?;
+        let sched = boot_retail_exec(game_dir, Box::new(world), opts.quantum_fuel, None, None)?;
         let mut s = Session {
             sched,
             game_dir: game_dir.to_string(),
@@ -343,7 +343,7 @@ impl Session {
         let Some(path) = self.sched.host().state.exec_request.take() else { return Ok(false) };
         eprintln!("# the title exec'd {path} at f{} - booting it", self.frame());
         let world = TimelineWorld::from_timeline(self.timeline.clone());
-        self.sched = boot_retail_exec(&self.game_dir, Box::new(world), self.opts.quantum_fuel, Some(&path))?;
+        self.sched = boot_retail_exec(&self.game_dir, Box::new(world), self.opts.quantum_fuel, Some(&path), None)?;
         self.install_host_hooks();
         self.last = RunReport::FramesReached(0);
         Ok(true)

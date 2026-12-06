@@ -1,0 +1,81 @@
+package org.vitaslop.android
+
+import android.view.Surface
+
+/**
+ * JNI bridge to the Rust engine (`projects/vitaslop-android`, cdylib
+ * `vitaslop_android`). Every function name here must match a
+ * `Java_org_vitaslop_android_NativeBridge_*` export in Rust exactly.
+ *
+ * Threading: call [nativeBoot] once, then [nativeRunFrames] and
+ * [nativePresent] from one render thread. [nativeSetCtrl] and
+ * [nativeSetTouch] may be called from any thread.
+ */
+object NativeBridge {
+
+    /** AudioTrack rate and channel count; the Rust sink resamples to this. */
+    const val SAMPLE_RATE = 48000
+    const val CHANNEL_COUNT = 2
+
+    init {
+        System.loadLibrary("vitaslop_android")
+    }
+
+    /** Store dirs and version, arm the base knobs. Call once at startup. */
+    external fun nativeInit(filesDir: String, cacheDir: String, version: String): Boolean
+
+    /**
+     * Boot a title from its extracted directory.
+     * @param gameDir extracted title dir the Rust side can read directly
+     * @param settingsJson global settings JSON (same schema as the desktop shell)
+     * @param saveRoot app-private dir holding `<titleId>/gamedata.zip`
+     */
+    external fun nativeBoot(gameDir: String, settingsJson: String, saveRoot: String): Boolean
+
+    /**
+     * Run the guest for up to [maxFrames] display frames.
+     * Returns 0 frames reached, 1 finished, 2 error, 3 deadlock, 4 round limit.
+     * A `sceAppMgrLoadExec` request reboots the new title in place and also returns 0.
+     */
+    external fun nativeRunFrames(maxFrames: Long, maxRounds: Long): Int
+
+    /** Present the newest guest frame to [surface] at [width] x [height]. */
+    external fun nativePresent(surface: Surface, width: Int, height: Int): Boolean
+
+    /** Pad frame: [buttons] is the SceCtrlButtons bitmask, sticks 0..255. */
+    external fun nativeSetCtrl(buttons: Int, lx: Int, ly: Int, rx: Int, ry: Int)
+
+    /**
+     * Touch frame for a panel ([port] 0 front, 1 back): flat
+     * `[id, x, y, force]` quads in panel coordinates
+     * (front 1920x1088, back 1920x890), at most 8 points.
+     */
+    external fun nativeSetTouch(port: Int, points: IntArray)
+
+    /** Pause the guest and flush saves. */
+    external fun nativePause()
+
+    /** Resume the guest after a pause. */
+    external fun nativeResume()
+
+    /** Set one overridable knob; false when the name is not overridable. */
+    external fun nativeSetKnob(name: String, value: String): Boolean
+
+    /**
+     * Pull up to [maxSamples] interleaved PCM samples into [out] for the
+     * AudioTrack. Returns the sample count written, 0 when the ring is empty.
+     */
+    external fun nativePollAudio(out: ShortArray, maxSamples: Int): Int
+
+    /** Drop the scheduler and renderer, flush saves, release the surface. */
+    external fun nativeShutdown()
+
+    /** Build stamp for Diagnostics. */
+    external fun nativeVersion(): String
+
+    /** Adapter, frame count and audio drops for Diagnostics. */
+    external fun nativeEngineInfo(): String
+
+    /** Last recorded bridge error, empty when there is none. */
+    external fun nativeLastError(): String
+}

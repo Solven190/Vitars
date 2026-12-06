@@ -4153,9 +4153,26 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "vitaslop-aac"
 version = "0.1.0"
 dependencies = [
+ "jni",
  "js-sys",
  "wasm-bindgen",
  "windows",
+]
+
+[[package]]
+name = "vitaslop-android"
+version = "0.1.0"
+dependencies = [
+ "jni",
+ "pollster",
+ "raw-window-handle",
+ "serde_json",
+ "tracing",
+ "vitaslop-frontend",
+ "vitaslop-native",
+ "vitaslop-platform",
+ "vitaslop-runtime",
+ "wgpu",
 ]
 
 [[package]]
@@ -4232,6 +4249,7 @@ dependencies = [
 name = "vitaslop-h264"
 version = "0.1.0"
 dependencies = [
+ "jni",
  "js-sys",
  "libc",
  "wasm-bindgen",

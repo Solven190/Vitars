@@ -12,4 +12,4 @@
 channel = "1.98.0"
 # `rust-src` is for the web THREADS bundle, which rebuilds std with `-Z build-std`.
 components = ["clippy", "rustfmt", "rust-src"]
-targets = ["wasm32-unknown-unknown"]
+targets = ["wasm32-unknown-unknown", "aarch64-linux-android"]

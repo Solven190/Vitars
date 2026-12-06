@@ -1,0 +1,34 @@
+[package]
+name = "vitaslop-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Android host for the emulator: JNI bridge over the native engine"
+
+# The Android host only: the cdylib Kotlin loads. No business logic copied
+# from the desktop shell lives here, only the JNI entry points and the
+# Android implementations of the engine's seams (World, AudioSink, surface).
+[lib]
+crate-type = ["cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+vitaslop-native = { path = "../vitaslop-native" }
+vitaslop-platform = { path = "../vitaslop-platform", features = ["gpu", "video", "aac"] }
+vitaslop-frontend = { path = "../vitaslop-frontend" }
+vitaslop-runtime = { path = "../vitaslop-runtime" }
+wgpu = { workspace = true }
+pollster = { workspace = true }
+tracing = { workspace = true }
+serde_json = "1"
+# JNI bindings for the Kotlin bridge. Pinned to the release already in
+# Cargo.lock through the GPU stack.
+jni = "0.22"
+
+# Raw window/display handles for the surface, Android only.
+[target.'cfg(target_os = "android")'.dependencies]
+raw-window-handle = "0.6"

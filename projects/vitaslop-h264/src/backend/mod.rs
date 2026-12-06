@@ -16,6 +16,8 @@ use crate::bitstream::sps::Sps;
 use crate::error::Result;
 use crate::frame::{Frame, PixelFormat};
 
+#[cfg(target_os = "android")]
+pub mod android;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
@@ -243,6 +245,10 @@ pub fn create(options: BackendOptions) -> Result<Box<dyn Backend>> {
         let _ = options;
         Ok(Box::new(linux::VaapiBackend::new()?))
     }
+    #[cfg(target_os = "android")]
+    {
+        Ok(Box::new(android::AndroidBackend::new(options)?))
+    }
     #[cfg(target_arch = "wasm32")]
     {
         Ok(Box::new(web::WebCodecsBackend::new(options.hardware, options.low_latency)?))
@@ -251,6 +257,7 @@ pub fn create(options: BackendOptions) -> Result<Box<dyn Backend>> {
         target_os = "windows",
         target_os = "macos",
         target_os = "linux",
+        target_os = "android",
         target_arch = "wasm32"
     )))]
     {

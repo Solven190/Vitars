@@ -6,6 +6,9 @@ use crate::{DecoderConfig, Pcm};
 #[cfg(target_os = "windows")]
 mod windows;
 
+#[cfg(target_os = "android")]
+mod android;
+
 #[cfg(target_arch = "wasm32")]
 mod web;
 
@@ -23,6 +26,10 @@ pub(crate) fn open(config: &DecoderConfig) -> Result<Box<dyn Backend>> {
     #[cfg(target_os = "windows")]
     {
         return Ok(Box::new(windows::MediaFoundationAac::new(config)?));
+    }
+    #[cfg(target_os = "android")]
+    {
+        return Ok(Box::new(android::AndroidAacBackend::new(config)?));
     }
     #[cfg(target_arch = "wasm32")]
     {
