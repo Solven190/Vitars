@@ -32,7 +32,7 @@
 //! being asked about a reply to a request that has not been sent. That is true here:
 //! the send failed, so no request was ever sent.
 
-use crate::host::{GuestCtx, HttpKind, HttpSwitch, Ptr, VitaState};
+use crate::host_calls::{GuestCtx, HttpKind, HttpSwitch, Ptr, VitaState};
 use crate::hostcall;
 
 /// `SceHttpErrorCode` values this surface uses, from `psp2/net/http.h`.
@@ -1236,7 +1236,7 @@ mod tests {
     //! the stack-passed fifth argument of `sceHttpCreateConnection`) is covered with the logic.
 
     use super::*;
-    use crate::host::{SliceMemory, VFP_ARG_COUNT};
+    use crate::host_calls::{SliceMemory, VFP_ARG_COUNT};
     use crate::world::DeterministicWorld;
     use vitaslop_transpiler::abi::REG_COUNT;
 

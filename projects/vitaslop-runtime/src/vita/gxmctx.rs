@@ -41,7 +41,7 @@
 //!   handlers like everything else; they simply cannot be INLINED, because a store form
 //!   writes one word. `sceGxmSetViewport` takes six.
 
-use crate::host::GuestCtx;
+use crate::host_calls::GuestCtx;
 
 /// Byte offset of each field from the context pointer.
 ///
@@ -757,7 +757,7 @@ pub enum Block<'a> {
     Lent(&'a [u8]),
     /// Copied, for a backing that cannot lend: the browser's guest memory is a
     /// `SharedArrayBuffer` that is not this module's linear memory, so no `&[u8]` exists over
-    /// it and [`crate::host::GuestMemory::borrow`] returns `None` there PERMANENTLY. One copy
+    /// it and [`crate::host_calls::GuestMemory::borrow`] returns `None` there PERMANENTLY. One copy
     /// of 652 bytes, against the dozen boundary crossings the per-span readers cost.
     Copied([u8; BYTES as usize]),
 }
@@ -1530,7 +1530,7 @@ mod tests {
 
 /// Every BOUND sampler unit's binding, parsed out of a copy of the context block's sampler
 /// array (`MAX_TEXTURE_UNITS * TEXTURE_STRIDE` bytes from `off::TEXTURES`) - what a deferred
-/// draw keeps (see `host::DeferredTextures`). The same parse as [`Block::texture_bindings`].
+/// draw keeps (see `host_calls::DeferredTextures`). The same parse as [`Block::texture_bindings`].
 pub fn texture_bindings_in_span(span: &[u8], out: &mut Vec<(u32, TexBinding)>) {
     out.clear();
     let word = |at: usize| u32::from_le_bytes([span[at], span[at + 1], span[at + 2], span[at + 3]]);

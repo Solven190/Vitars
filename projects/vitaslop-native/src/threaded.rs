@@ -69,12 +69,12 @@ pub use vitaslop_runtime::sched::RunReport;
 /// interleaving is reproducible; large enough that a normal run of guest code
 /// between host calls completes in one slice.
 ///
-/// It is the runtime's [`QUANTUM_FUEL`](vitaslop_runtime::host::QUANTUM_FUEL) rather than a
+/// It is the runtime's [`QUANTUM_FUEL`](vitaslop_runtime::host_calls::QUANTUM_FUEL) rather than a
 /// number of its own, because the same constant is the denominator the game clock prices
 /// guest work against. Two engines that preempt at different intervals may still keep the
 /// same clock - the charge is per unit of fuel - but the clock's calibration is stated
 /// against this one, so it must not drift from it silently.
-const DEFAULT_QUANTUM_FUEL: u64 = vitaslop_runtime::host::QUANTUM_FUEL;
+const DEFAULT_QUANTUM_FUEL: u64 = vitaslop_runtime::host_calls::QUANTUM_FUEL;
 
 /// Headroom reserved above the main thread's initial stack pointer, below the top
 /// of the guest region. ELF/crt startup and some libc routines address memory at
@@ -616,7 +616,7 @@ pub(crate) trait SmpOps<H>: Send {
     fn engine_read_guest_into(&self, addr: u32, buf: &mut [u8]) -> bool;
     fn engine_write_guest(&self, addr: u32, bytes: &[u8]);
     fn guest_region(&self) -> (u32, usize);
-    fn with_host_words_dyn(&mut self, f: &mut dyn FnMut(&mut H, &mut dyn vitaslop_runtime::host::GuestWords));
+    fn with_host_words_dyn(&mut self, f: &mut dyn FnMut(&mut H, &mut dyn vitaslop_runtime::host_calls::GuestWords));
     fn frames(&self) -> u64;
     fn resumes(&self) -> u64;
     fn census(&self) -> (usize, usize);
@@ -761,14 +761,14 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         // because the guest is told this id and no SceUID on hardware is ever zero
         // (see `MAIN_THID`).
         let main = engine.instantiate_thread(
-            vitaslop_runtime::host::MAIN_THID,
+            vitaslop_runtime::host_calls::MAIN_THID,
             entry & !1,
             0,
             0,
             0,
             0,
             main_stack_top(base, mem_bytes),
-            vitaslop_runtime::host::DEFAULT_THREAD_PRIORITY,
+            vitaslop_runtime::host_calls::DEFAULT_THREAD_PRIORITY,
         )?;
         Ok(ThreadedScheduler { inner: Inner::Baton(Box::new(Scheduler::new(engine, host, main))) })
     }
@@ -801,7 +801,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     ) -> Result<(ThreadedScheduler<H>, Vec<(u32, u32)>), RunError> {
         let (engine, main, stubs) = Self::build_linked(linked, host, quantum_fuel, cache, false)?;
         let main = engine.instantiate_thread_seq(
-            vitaslop_runtime::host::MAIN_THID,
+            vitaslop_runtime::host_calls::MAIN_THID,
             main.entries,
             main.args[0],
             main.args[1],
@@ -843,7 +843,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         // >>> THE RETAIL PATH EMITS THE WORK COUNTER, AND PREEMPTS ON IT. This is what
         // lets native bill its game clock in GUEST INSTRUCTIONS like the browser does,
         // rather than in wasm operators - see `WasmtimeThread::arm_retired` for the
-        // livelock that kept it on operators until now, and `host::QUANTUM_ARM` for what
+        // livelock that kept it on operators until now, and `host_calls::QUANTUM_ARM` for what
         // the unit buys. The interval is the same quantum wasmtime's periodic yield used,
         // so the preemption GRANULARITY is unchanged; what changes is that every
         // preemption is now a call through our own import, where the counter can be read.
@@ -911,7 +911,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         // unit of fuel is one executed wasm operator, so the emulated Vita's CPU speed is
         // `fuel rate / this number`. Codegen work moves it, and until it was printed
         // nothing in a run said so - the constant it calibrates
-        // (`vitaslop_runtime::host::QUANTUM_CPU_US`) derives from a figure that was only
+        // (`vitaslop_runtime::host_calls::QUANTUM_CPU_US`) derives from a figure that was only
         // ever estimated in a comment.
         {
             let x = built.artifact.expansion;
@@ -1412,7 +1412,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// [`vitaslop_runtime::sched::SchedCore::with_host_words`].
     pub fn with_host_words<R>(
         &mut self,
-        f: impl FnOnce(&mut H, &mut dyn vitaslop_runtime::host::GuestWords) -> R,
+        f: impl FnOnce(&mut H, &mut dyn vitaslop_runtime::host_calls::GuestWords) -> R,
     ) -> R {
         match &mut self.inner {
             Inner::Baton(b) => b.core_mut().with_host_words(f),
@@ -1510,7 +1510,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// [`vitaslop_runtime::sched::SchedCore::runnable_report`].
     pub fn runnable_report(&self) -> String {
         match &self.inner {
-            Inner::Baton(b) => b.runnable_report(vitaslop_runtime::host::guest_cores()),
+            Inner::Baton(b) => b.runnable_report(vitaslop_runtime::host_calls::guest_cores()),
             Inner::Smp(s) => s.report(),
         }
     }
@@ -3221,10 +3221,10 @@ impl vitaslop_runtime::GuestMemory for SharedView {
         if last >= map.len() {
             return None;
         }
-        // The rule, and the loop, live in `vitaslop_runtime::host::dirty_runs_from_pages` -
+        // The rule, and the loop, live in `vitaslop_runtime::host_calls::dirty_runs_from_pages` -
         // both engines answer this and a copy each is how they came to disagree about the
         // page-below overhang.
-        vitaslop_runtime::host::dirty_runs_from_pages(first, last, off, len, stamp, |p| map[p], out);
+        vitaslop_runtime::host_calls::dirty_runs_from_pages(first, last, off, len, stamp, |p| map[p], out);
         Some(())
     }
 

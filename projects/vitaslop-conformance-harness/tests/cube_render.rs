@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use vitaslop_loader as loader;
-use vitaslop_native::{render, CtrlFrame, HostAbi, VitaEnv, Vm, World};
+use vitaslop_native::{software_rasterizer, CtrlFrame, HostAbi, VitaEnv, Vm, World};
 
 const CUBE: &[u8] =
     include_bytes!("../../vitaslop-conformance-suite-vita/cube-src/cube.velf");
@@ -81,7 +81,7 @@ fn cube_rasterizes_to_pixels() {
 
     let mut total_drawn = 0usize;
     for (i, scene) in scenes.iter().enumerate() {
-        let fb = render::render_scene(scene, WIDTH, HEIGHT, CLEAR);
+        let fb = software_rasterizer::render_scene(scene, WIDTH, HEIGHT, CLEAR);
         let drawn = fb.drawn_pixels(CLEAR);
         total_drawn += drawn;
 
@@ -98,8 +98,8 @@ fn cube_rasterizes_to_pixels() {
 
     // The cube spins, so the rendered pixel counts vary frame to frame (it is not
     // a static image). Confirm the projected area actually changes.
-    let first = render::render_scene(&scenes[0], WIDTH, HEIGHT, CLEAR).drawn_pixels(CLEAR);
-    let mid = render::render_scene(&scenes[scenes.len() / 2], WIDTH, HEIGHT, CLEAR)
+    let first = software_rasterizer::render_scene(&scenes[0], WIDTH, HEIGHT, CLEAR).drawn_pixels(CLEAR);
+    let mid = software_rasterizer::render_scene(&scenes[scenes.len() / 2], WIDTH, HEIGHT, CLEAR)
         .drawn_pixels(CLEAR);
     assert_ne!(first, mid, "cube does not appear to rotate");
 

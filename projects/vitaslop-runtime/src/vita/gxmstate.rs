@@ -9,7 +9,7 @@
 //! - **A by-value copy lost the state.** The struct is a small POD the guest owns; a title
 //!   is free to build one and `memcpy` it to where it draws from. An address-keyed table
 //!   cannot follow the copy - the identical defect the precomputed-DRAW family fixed by
-//!   moving into the guest block (see `host::pdraw`).
+//!   moving into the guest block (see `host_calls::pdraw`).
 //!
 //! So the state lives in guest memory now, in two parts:
 //!
@@ -98,7 +98,7 @@ pub const FRAGMENT_BLOCK_BYTES: u32 =
 /// block's slot layout: `[addr, w0..w3, from_precomputed]`. A zero `addr` writes a zero
 /// slot, which is the unbound encoding the context block itself uses.
 pub fn write_texture_slot(
-    ctx: &mut crate::host::GuestCtx,
+    ctx: &mut crate::host_calls::GuestCtx,
     array: u32,
     unit: u32,
     addr: u32,

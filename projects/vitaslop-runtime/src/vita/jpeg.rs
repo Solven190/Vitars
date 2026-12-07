@@ -48,7 +48,7 @@
 //! still works from them when the cache does not match, so nothing depends on the cache being
 //! warm. [[vitaslop-never-trade-quality]]
 
-use crate::host::{GuestCtx, Ptr, VitaState};
+use crate::host_calls::{GuestCtx, Ptr, VitaState};
 // The `#[hostcall]` macro emits fully-qualified paths for these, so a module of nothing
 // but host calls needs no plain import of them.
 use crate::hostcall;
@@ -616,7 +616,7 @@ mod tests {
     /// allocator's deferred-free ring index (see `do_get_output_info`).
     #[test]
     fn output_info_names_the_temp_buffer_the_rgba_decode_needs() {
-        use crate::host::VitaState;
+        use crate::host_calls::VitaState;
         use crate::nid::services as sv;
         use crate::{DeterministicWorld, SliceMemory, VFP_ARG_COUNT};
         use vitaslop_transpiler::abi::{REG_COUNT, SP};

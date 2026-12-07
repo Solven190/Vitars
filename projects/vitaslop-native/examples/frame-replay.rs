@@ -271,9 +271,9 @@ fn main() {
                     continue;
                 }
                 seen.push(id);
-                let (w, hgt, rgba) = vitaslop_runtime::render::decode_texture_rgba8(t);
+                let (w, hgt, rgba) = vitaslop_runtime::software_rasterizer::decode_texture_rgba8(t);
                 let out = format!("{dir}/tex-{want:08x}-{}.png", seen.len() - 1);
-                let fb = vitaslop_runtime::render::Framebuffer { width: w, height: hgt, rgba };
+                let fb = vitaslop_runtime::software_rasterizer::Framebuffer { width: w, height: hgt, rgba };
                 std::fs::write(&out, fb.to_png()).expect("write the texture png");
                 // The guest bytes as snapshotted, beside the decode, for a layout question the
                 // decoder itself would answer with its own assumptions.

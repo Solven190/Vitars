@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use vitaslop_atrac9::Atrac9Decoder;
 
 use super::hevag;
-use crate::host::GuestCtx;
+use crate::host_calls::GuestCtx;
 
 /// The `SceNgsPlayerParams` layout a title writes for the AT9 player module,
 /// recovered from the live params buffer:
@@ -2993,9 +2993,9 @@ mod buss_tests {
     fn the_mix_is_sample_exact() {
         let mut mem = vec![0u8; 64];
         let mut regs = [0u32; vitaslop_transpiler::abi::REG_COUNT];
-        let mut vfp = [0u32; crate::host::VFP_ARG_COUNT];
-        let mut slice = crate::host::SliceMemory(&mut mem);
-        let ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
+        let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
+        let mut slice = crate::host_calls::SliceMemory(&mut mem);
+        let ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
 
         let mut bank = At9Bank::default();
         // Mono at unity: every port channel gets it.

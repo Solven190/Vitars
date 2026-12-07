@@ -7,9 +7,9 @@
 use super::gxmctx;
 use super::gxmprog;
 use crate::capture::{ColorSurface, VertexAttribute};
-use crate::host::{GuestCtx, MAX_VERTEX_STREAMS, VitaState};
+use crate::host_calls::{GuestCtx, MAX_VERTEX_STREAMS, VitaState};
 use crate::hostcall;
-use crate::render::f32_to_half;
+use crate::software_rasterizer::f32_to_half;
 use vitaslop_gxp_shader::ParamType;
 
 /// SceGxmInitializeParams: `flags` at 0, `displayQueueMaxPendingCount` at 4,
@@ -275,7 +275,7 @@ pub(super) fn create_deferred_context(ctx: &mut GuestCtx, st: &mut VitaState) {
         [0x18, 0x20, 0x28].map(|o| (ctx.read_u32(params + o), ctx.read_u32(params + o + 4)));
     st.deferred_contexts.insert(
         host_mem,
-        crate::host::DeferredContext {
+        crate::host_calls::DeferredContext {
             recording: None,
             buffers,
         },
@@ -423,7 +423,7 @@ pub(super) fn get_deferred_buffer(ctx: &mut GuestCtx, st: &mut VitaState, which:
 /// A draw made on a deferred context is RECORDED rather than drawn: `Some(answer)` when
 /// `context` is deferred (0, or NOT_WITHIN_COMMAND_LIST outside a list), `None` for an
 /// immediate context, which draws as usual.
-fn defer_draw(ctx: &GuestCtx, st: &mut VitaState, draw: crate::host::DeferredDraw) -> Option<i32> {
+fn defer_draw(ctx: &GuestCtx, st: &mut VitaState, draw: crate::host_calls::DeferredDraw) -> Option<i32> {
     let context = ctx.arg(0);
     st.is_deferred_context(context).then(|| {
         if st.record_deferred_draw(ctx, context, draw) {
@@ -1012,13 +1012,13 @@ fn uniform_data_layout() -> vitaslop_transpiler::UniformDataLayout {
     vitaslop_transpiler::UniformDataLayout {
         bank_slot: super::mirror::SLOT_SA_BANK,
         bank_len_at: 0,
-        bank_data_at: crate::host::SA_BANK_DATA,
+        bank_data_at: crate::host_calls::SA_BANK_DATA,
         param_packed_at: GXM_PARAM_WORD_OFF,
         type_shift: 4,
         type_mask: 0xf,
         f16_type: F16_TYPE_BITS,
         param_index_at: GXM_PARAM_RESOURCE_INDEX_OFF,
-        max_regs: crate::host::MAX_DEFAULT_UNIFORM_REGS,
+        max_regs: crate::host_calls::MAX_DEFAULT_UNIFORM_REGS,
     }
 }
 
@@ -1444,7 +1444,7 @@ fn write_background_tex(ctx: &mut GuestCtx, addr: u32, s: &ColorSurface) {
     let tex_format = color_format_to_texture_format(s.format);
     let base_format = (tex_format >> 24) & 0xff;
     let swizzle = (tex_format >> 12) & 0x7;
-    let texel_bytes = match crate::render::block_layout(base_format) {
+    let texel_bytes = match crate::software_rasterizer::block_layout(base_format) {
         Some((1, 1, bytes)) => bytes,
         _ => 4,
     };
@@ -1771,7 +1771,7 @@ fn do_color_surface_init_disabled(ctx: &mut GuestCtx, st: &mut VitaState, addr: 
 /// `SCE_GXM_COLOR_SURFACE_SCALE_MSAA_DOWNSCALE` (1) is SERVED: the surface stores the resolved
 /// image, the render target's `multisampleMode` says how many samples the pass rasterised, and
 /// the renderer gives such a target a real multisampled attachment resolved into the stored
-/// size (`vitaslop_platform::gpu::gxm_sample_count`; `RttSurface::msaa_downscale`). Whether it
+/// size (`vitaslop_gpu::gxm_sample_count`; `RttSurface::msaa_downscale`). Whether it
 /// did, target by target, is the renderer's own `MULTISAMPLE granted` / `REFUSED` report - so
 /// this used to warn "IGNORE the mode" on every title that asks for it, which was no longer
 /// true and sent a reader after a gap that is closed. Any OTHER mode is unknown and warns.
@@ -3084,7 +3084,7 @@ pub(super) fn draw(ctx: &mut GuestCtx, st: &mut VitaState) {
     let index_format = ctx.arg(2);
     let index_data = ctx.arg(3);
     let index_count = ctx.arg(4);
-    let draw = crate::host::DeferredDraw::Indexed {
+    let draw = crate::host_calls::DeferredDraw::Indexed {
         primitive,
         index_format,
         index_data,
@@ -3114,7 +3114,7 @@ pub(super) fn draw_instanced(ctx: &mut GuestCtx, st: &mut VitaState) {
     let index_data = ctx.arg(3);
     let index_count = ctx.arg(4);
     let index_wrap = ctx.arg(5);
-    let draw = crate::host::DeferredDraw::Indexed {
+    let draw = crate::host_calls::DeferredDraw::Indexed {
         primitive,
         index_format,
         index_data,
@@ -3563,7 +3563,7 @@ pub(super) fn set_front_depth_func(
 ///
 /// The two-sided counterpart of [`set_front_depth_bias`], recorded like the rest of the
 /// back-face state. The renderer draws every face with the FRONT depth state today (see
-/// `render.rs`'s `depth_bias`), two-sided or not.
+/// `software_rasterizer.rs`'s `depth_bias`), two-sided or not.
 #[hostcall]
 pub(super) fn set_back_depth_bias(ctx: &mut GuestCtx, _st: &mut VitaState, context: u32, factor: i32, units: i32) -> i32 {
     gxmctx::set(ctx, context, gxmctx::off::BACK_DEPTH_BIAS_FACTOR, factor as u32);
@@ -3906,7 +3906,7 @@ fn resolve_color_surface(ctx: &mut GuestCtx, st: &VitaState, addr: u32) -> Optio
     // The gamma mode is sticky host-side state, because the 32-byte guest struct has nowhere
     // to hold it. Merge it back in here so every consumer - the getter, and the scene's render
     // target - sees a complete surface. The surface POINTER is the first key and the surface's
-    // own DATA address is the fallback; see `host::ColorSurfaces` for why a title that sets
+    // own DATA address is the fallback; see `host_calls::ColorSurfaces` for why a title that sets
     // the mode through one pointer can describe the same surface through another.
     s.gamma = st.color_surface_gamma_mode(addr, s.data_addr);
     Some(s)
@@ -4637,7 +4637,7 @@ pub(super) fn color_surface_set_gamma_mode(
 ) -> i32 {
     // The buffer this surface writes, recorded beside the pointer so the mode survives the
     // guest describing the same surface through a different struct - see
-    // `host::ColorSurfaces`. Read from the struct's own contents first, exactly as
+    // `host_calls::ColorSurfaces`. Read from the struct's own contents first, exactly as
     // `resolve_color_surface` does, so a surface the guest initialised but this table has
     // never seen still contributes its data address.
     //
@@ -4743,7 +4743,7 @@ pub(super) fn get_notification_region(ctx: &mut GuestCtx, st: &mut VitaState) {
 /// and exposure uniforms never arrive - which is precisely what was observed.
 pub(super) fn program_get_default_uniform_buffer_size(ctx: &mut GuestCtx, _st: &mut VitaState) {
     let program = ctx.arg(0);
-    let size = crate::host::default_uniform_buffer_bytes(ctx, program);
+    let size = crate::host_calls::default_uniform_buffer_bytes(ctx, program);
     ctx.ret(size);
 }
 
@@ -4863,7 +4863,7 @@ pub(super) fn draw_precomputed(ctx: &mut GuestCtx, st: &mut VitaState) {
     if let Some(r) = defer_draw(
         ctx,
         st,
-        crate::host::DeferredDraw::Precomputed { precomputed },
+        crate::host_calls::DeferredDraw::Precomputed { precomputed },
     ) {
         ctx.ret(r as u32);
         return;
@@ -5798,7 +5798,7 @@ pub(super) fn precomputed_state_set_uniform_buffer(
 #[cfg(test)]
 pub(crate) mod inline_op_tests {
     use super::*;
-    use crate::host::VitaState;
+    use crate::host_calls::VitaState;
     use crate::nid::gxm as g;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
@@ -5860,7 +5860,7 @@ pub(crate) mod inline_op_tests {
         let mut bytes = fixture_image();
         let mut st = VitaState::new(0, 4096, Box::new(DeterministicWorld::default()));
         let mut mem = SliceMemory(&mut bytes);
-        let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
         super::super::dispatch(crate::nid::lib::SCE_GXM, func_nid, &mut ctx, &mut st);
         regs[0]
     }
@@ -5904,7 +5904,7 @@ pub(crate) mod inline_op_tests {
             let mut vfp = [0u32; VFP_ARG_COUNT];
             let mut st = VitaState::new(0, 4096, Box::new(DeterministicWorld::default()));
             let mut mem = SliceMemory(bytes);
-            let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
             super::super::dispatch(
                 crate::nid::lib::SCE_GXM,
                 g::PROGRAM_GET_FRAGMENT_PROGRAM_INPUTS,
@@ -5930,7 +5930,7 @@ pub(crate) mod inline_op_tests {
         }
         let mut st = VitaState::new(0, 4096, Box::new(DeterministicWorld::default()));
         let mut mem = SliceMemory(&mut bytes);
-        let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
         super::super::dispatch(crate::nid::lib::SCE_GXM, func_nid, &mut ctx, &mut st);
         regs[0]
     }
@@ -6018,7 +6018,7 @@ pub(crate) mod inline_op_tests {
         let mut bytes = vec![0u8; 0x4000];
         let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
         let mut mem = SliceMemory(&mut bytes);
-        let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
         gxmctx::init(&mut ctx, CONTEXT);
         // The ring is placed by hand rather than allocated, so this test is about the BUMP
         // and not about the arena.
@@ -6065,11 +6065,11 @@ pub(crate) mod inline_op_tests {
         for (nid, record, buf, size, header, alloc) in expect {
             regs[0] = CONTEXT;
             regs[1] = OUT;
-            let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
             super::super::dispatch(crate::nid::lib::SCE_GXM, nid, &mut ctx, &mut st);
             let name = crate::nid::name(nid);
             assert_eq!(regs[0], 0, "{name} succeeds");
-            let ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
             assert_eq!(
                 ctx.read_u32(OUT),
                 buf,
@@ -6110,7 +6110,7 @@ pub(crate) mod inline_op_tests {
         let mut bytes = vec![0u8; 0x4000];
         let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
         let mut mem = SliceMemory(&mut bytes);
-        let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
         gxmctx::init(&mut ctx, CONTEXT);
         gxmprog::init(&mut ctx, VHANDLE, 0, 0x8100_0000);
         gxmprog::init(&mut ctx, PD_VHANDLE, 0, 0x8200_0000);
@@ -6163,13 +6163,13 @@ pub(crate) mod inline_op_tests {
         );
         assert_eq!(
             l.bank_data_at,
-            crate::host::SA_BANK_DATA,
+            crate::host_calls::SA_BANK_DATA,
             "the bank's first float"
         );
         assert_eq!(l.bank_len_at, 0, "the high-water word sits before it");
         assert_eq!(
             l.max_regs,
-            crate::host::MAX_DEFAULT_UNIFORM_REGS,
+            crate::host_calls::MAX_DEFAULT_UNIFORM_REGS,
             "the same ceiling both sides"
         );
         assert_eq!(
@@ -6314,7 +6314,7 @@ pub(crate) mod inline_op_tests {
         let mut st = VitaState::new(0, 4096, Box::new(DeterministicWorld::default()));
         let mut mem = SliceMemory(&mut bytes);
         {
-            let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
             // Start from the GXM defaults, so a handler that writes NOTHING is caught by the
             // field still holding its default rather than by it holding zero - which is the
             // default for several of these fields.
@@ -6492,7 +6492,7 @@ mod run_setter_tests {
         let mut st = VitaState::new(0, 4096, Box::new(DeterministicWorld::default()));
         let mut mem = SliceMemory(&mut bytes);
         {
-            let mut ctx = crate::host::GuestCtx::new(regs, vfp, &mut mem, 0);
+            let mut ctx = crate::host_calls::GuestCtx::new(regs, vfp, &mut mem, 0);
             crate::vita::dispatch(crate::nid::lib::SCE_GXM, func_nid, &mut ctx, &mut st);
         }
         bytes
@@ -6750,7 +6750,7 @@ mod run_setter_tests {
                 let mut st = VitaState::new(0, 4096, Box::new(DeterministicWorld::default()));
                 let mut mem = SliceMemory(&mut bytes);
                 {
-                    let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+                    let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
                     crate::vita::dispatch(crate::nid::lib::SCE_GXM, nid, &mut ctx, &mut st);
                 }
                 let after = u32::from_le_bytes(bytes[zls_at..zls_at + 4].try_into().unwrap());
@@ -6870,7 +6870,7 @@ mod precomputed_state_binds {
             // A context block the binds can write. `gxm_context` is what the handlers use.
             {
                 let mut mem = SliceMemory(&mut r.bytes);
-                let mut ctx = crate::host::GuestCtx::new(&mut r.regs, &mut r.vfp, &mut mem, 0);
+                let mut ctx = crate::host_calls::GuestCtx::new(&mut r.regs, &mut r.vfp, &mut mem, 0);
                 gxmctx::init(&mut ctx, CTX);
             }
             r.st.adopt_gxm_context(CTX);
@@ -6883,7 +6883,7 @@ mod precomputed_state_binds {
                 self.regs[i] = *a;
             }
             let mut mem = SliceMemory(&mut self.bytes);
-            let mut ctx = crate::host::GuestCtx::new(&mut self.regs, &mut self.vfp, &mut mem, 0);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut self.regs, &mut self.vfp, &mut mem, 0);
             crate::vita::dispatch(crate::nid::lib::SCE_GXM, nid, &mut ctx, &mut self.st);
         }
 
@@ -6922,7 +6922,7 @@ mod precomputed_state_binds {
     #[test]
     fn the_swizzled_upload_places_every_texel_exactly_once() {
         for w in [16u32, 32, 64, 128] {
-            let (xs, ys) = crate::render::morton_tables(w, w, w, w);
+            let (xs, ys) = crate::software_rasterizer::morton_tables(w, w, w, w);
             let mut seen = vec![false; (w * w) as usize];
             for y in 0..w {
                 for x in 0..w {
@@ -6937,7 +6937,7 @@ mod precomputed_state_binds {
                     // texture DECODER are addressing two different layouts.
                     assert_eq!(
                         at as u32,
-                        crate::render::morton_index(x, y, w, w),
+                        crate::software_rasterizer::morton_index(x, y, w, w),
                         "{w}x{w}: the table and scalar swizzles disagree at {x},{y}"
                     );
                 }
@@ -7074,7 +7074,7 @@ mod precomputed_state_binds {
         // state's zero there is this engine's fill, not a guest unbind.
         {
             let mut mem = SliceMemory(&mut r.bytes);
-            let mut ctx = crate::host::GuestCtx::new(&mut r.regs, &mut r.vfp, &mut mem, 0);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut r.regs, &mut r.vfp, &mut mem, 0);
             gxmctx::set_vertex_uniform_buffer(&mut ctx, CTX, 5, 0xDEAD_0000);
         }
         r.call(g::SET_PRECOMPUTED_VERTEX_STATE, &[CTX, VSTATE]);
@@ -7125,7 +7125,7 @@ mod precomputed_state_binds {
         );
         {
             let mut mem = SliceMemory(&mut r.bytes);
-            let mut ctx = crate::host::GuestCtx::new(&mut r.regs, &mut r.vfp, &mut mem, 0);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut r.regs, &mut r.vfp, &mut mem, 0);
             gxmctx::set_vertex_texture_binding(
                 &mut ctx,
                 CTX,
@@ -7197,7 +7197,7 @@ mod precomputed_state_binds {
         // whole scripted run with the recompiler STRICT and no fallback at all.
         {
             let mut mem = SliceMemory(&mut r.bytes);
-            let mut ctx = crate::host::GuestCtx::new(&mut r.regs, &mut r.vfp, &mut mem, 0);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut r.regs, &mut r.vfp, &mut mem, 0);
             gxmctx::set_texture_binding(
                 &mut ctx,
                 CTX,
@@ -7466,7 +7466,7 @@ mod texture_inline_tests {
         let mut st = VitaState::new(0, 4096, Box::new(DeterministicWorld::default()));
         let mut mem = SliceMemory(&mut bytes);
         {
-            let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
             super::super::dispatch(crate::nid::lib::SCE_GXM, init_nid, &mut ctx, &mut st);
         }
         [0, 4, 8, 12].map(|o| {
@@ -7644,7 +7644,7 @@ mod texture_inline_tests {
         let mut st = VitaState::new(0, 4096, Box::new(DeterministicWorld::default()));
         let mut mem = SliceMemory(&mut bytes);
         {
-            let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
             super::super::dispatch(crate::nid::lib::SCE_GXM, func_nid, &mut ctx, &mut st);
         }
         let mut out = [0u32; 4];
@@ -7795,7 +7795,7 @@ mod texture_inline_tests {
         let mut st = VitaState::new(0, 4096, Box::new(DeterministicWorld::default()));
         let mut mem = SliceMemory(&mut bytes);
         {
-            let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
             super::super::dispatch(crate::nid::lib::SCE_GXM, func_nid, &mut ctx, &mut st);
         }
         let mut out = [0u32; 4];
@@ -7918,7 +7918,7 @@ mod texture_inline_tests {
         let mut st = VitaState::new(0, 4096, Box::new(DeterministicWorld::default()));
         let mut mem = SliceMemory(&mut bytes);
         {
-            let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
             super::super::dispatch(
                 crate::nid::lib::SCE_GXM,
                 g::TEXTURE_SET_DATA,
@@ -7970,7 +7970,7 @@ mod texture_inline_tests {
             regs[1] = r1;
             let mut vfp = [0u32; VFP_ARG_COUNT];
             let mut mem = SliceMemory(bytes);
-            let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
             super::super::dispatch(crate::nid::lib::SCE_GXM, nid, &mut ctx, st);
             regs[0]
         };
@@ -7988,7 +7988,7 @@ mod texture_inline_tests {
             let mut regs = [0u32; REG_COUNT];
             let mut vfp = [0u32; VFP_ARG_COUNT];
             let mut mem = SliceMemory(&mut bytes);
-            let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
             write_color_surface(&mut ctx, PARAM, &s);
         }
         st.set_color_surface(PARAM, s);
@@ -8036,7 +8036,7 @@ mod texture_inline_tests {
             regs[1] = r1;
             let mut vfp = [0u32; VFP_ARG_COUNT];
             let mut mem = SliceMemory(bytes);
-            let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
             super::super::dispatch(crate::nid::lib::SCE_GXM, nid, &mut ctx, st);
             regs[0]
         };
@@ -8196,7 +8196,7 @@ mod semantic_tests {
     /// `FindParameterBySemantic(program, semantic, index)` over a program whose parameter
     /// table holds `words` (one record each), through `func_nid`.
     fn find_over(func_nid: u32, words: &[u16], semantic: u32, index: u32) -> u32 {
-        use crate::host::VitaState;
+        use crate::host_calls::VitaState;
         use crate::world::DeterministicWorld;
         use crate::{SliceMemory, VFP_ARG_COUNT};
         use vitaslop_transpiler::abi::REG_COUNT;
@@ -8217,7 +8217,7 @@ mod semantic_tests {
         let mut vfp = [0u32; VFP_ARG_COUNT];
         let mut st = VitaState::new(0, 4096, Box::new(DeterministicWorld::default()));
         let mut mem = SliceMemory(&mut bytes);
-        let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
         super::super::dispatch(crate::nid::lib::SCE_GXM, func_nid, &mut ctx, &mut st);
         regs[0]
     }
@@ -8656,7 +8656,7 @@ pub(super) fn transfer_copy(ctx: &mut GuestCtx) {
     if swizzled_upload {
         // `morton_tables` splits the index into a per-column and a per-row term, asserted to be
         // the same function as `morton_index` - one add per texel instead of its per-bit loop.
-        let (xs, ys) = crate::render::morton_tables(width, height, width, height);
+        let (xs, ys) = crate::software_rasterizer::morton_tables(width, height, width, height);
         let s = src_addr
             .wrapping_add(src_y.wrapping_mul(src_stride as u32))
             .wrapping_add(src_x * sbpp as u32);

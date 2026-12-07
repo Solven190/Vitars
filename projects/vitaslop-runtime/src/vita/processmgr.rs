@@ -8,7 +8,7 @@
 //! and hands it back here. Returning 0 would make the crt dereference NULL.
 
 use crate::SvcOutcome;
-use crate::host::{FD_STDERR, FD_STDOUT, GuestCtx, VitaState};
+use crate::host_calls::{FD_STDERR, FD_STDOUT, GuestCtx, VitaState};
 use crate::hostcall;
 
 /// The fd reported for stdin. Reads from it hit the empty console input.
@@ -58,8 +58,8 @@ pub(super) fn libc_time(ctx: &mut GuestCtx, st: &mut VitaState, tloc: Ptr) -> i3
 fn write_kernel_tm(ctx: &mut GuestCtx, out: u32, secs: i64) {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
-    let (year, month, day) = super::services::civil_from_days(days);
-    let yday = days - super::services::days_from_civil(year, 1, 1);
+    let (year, month, day) = super::services::rtc::civil_from_days(days);
+    let yday = days - super::services::rtc::days_from_civil(year, 1, 1);
     let fields = [
         rem % 60,
         rem / 60 % 60,
@@ -110,7 +110,7 @@ pub(super) fn libc_mktime(ctx: &mut GuestCtx, tm: Ptr, out: Ptr, out64: Ptr) -> 
         let (sec, min, hour, mday, mon, year) =
             (field(0), field(1), field(2), field(3), field(4), field(5));
         let year = year + mon.div_euclid(12);
-        let days = super::services::days_from_civil(year, mon.rem_euclid(12) + 1, 1) + mday - 1;
+        let days = super::services::rtc::days_from_civil(year, mon.rem_euclid(12) + 1, 1) + mday - 1;
         let secs = days * 86_400 + hour * 3_600 + min * 60 + sec;
         if !(0..=i64::from(u32::MAX)).contains(&secs) {
             SCE_KERNEL_ERROR_INVALID_ARGUMENT as i32

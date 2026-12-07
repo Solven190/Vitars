@@ -31,7 +31,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::fault::{FaultKind, FaultLog, TrapSlot};
-use crate::host::{ImportDispatch, Reentry};
+use crate::host_calls::{ImportDispatch, Reentry};
 
 /// Backstop on scheduler rounds in [`Scheduler::run`], so a runaway or live-locking
 /// guest cannot spin forever. A round is one thread resume.
@@ -134,7 +134,7 @@ pub trait ThreadHandle {
     fn release(&mut self) {}
 
     /// Drop everything the engine holds for a thread that is PARKED mid-call and will never
-    /// be resumed - the runtime ended it ([`crate::host::ImportDispatch::take_terminations`]).
+    /// be resumed - the runtime ended it ([`crate::host_calls::ImportDispatch::take_terminations`]).
     ///
     /// Distinct from [`Self::release`] because a finished thread's stack has already
     /// unwound, and a terminated one's has not: an engine whose release would pool or reset
@@ -249,16 +249,16 @@ pub trait GuestEngine {
 
 /// Guest WORDS through an engine, for the scheduler's own use between resumes.
 ///
-/// [`crate::host::GuestCtx`] is the ordinary way to touch guest memory, but it exists only
+/// [`crate::host_calls::GuestCtx`] is the ordinary way to touch guest memory, but it exists only
 /// while a host call is in flight. The scheduler sometimes has to settle guest-resident
-/// state with no call in flight at all - see [`crate::host::ImportDispatch::resolve_deferred`]
+/// state with no call in flight at all - see [`crate::host_calls::ImportDispatch::resolve_deferred`]
 /// - and the engine's byte read/write is all that is available there.
 ///
 /// An unmapped address reads zero and swallows its write, which matches what a host call
 /// would do with the same address.
 struct EngineWords<'a, E: GuestEngine>(&'a mut E);
 
-impl<E: GuestEngine> crate::host::GuestWords for EngineWords<'_, E> {
+impl<E: GuestEngine> crate::host_calls::GuestWords for EngineWords<'_, E> {
     fn word(&self, addr: u32) -> u32 {
         let mut b = [0u8; 4];
         if self.0.read_mem(addr, &mut b) {
@@ -662,7 +662,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
     /// believing it holds a mutex the work area says is free.
     pub fn with_host_words<R>(
         &mut self,
-        f: impl FnOnce(&mut H, &mut dyn crate::host::GuestWords) -> R,
+        f: impl FnOnce(&mut H, &mut dyn crate::host_calls::GuestWords) -> R,
     ) -> R {
         let mut words = EngineWords(&mut self.engine);
         let mut host = self.host.lock().unwrap();
@@ -1873,16 +1873,16 @@ pub struct ExitHandlerRun {
     /// whatever they return.
     code: Option<u32>,
     /// The handlers still to run after the current one, in order.
-    calls: std::collections::VecDeque<crate::host::GuestCall>,
+    calls: std::collections::VecDeque<crate::host_calls::GuestCall>,
     /// The handler the next entry start runs: seeded from its arguments, not the launch
     /// registers.
-    seed: Option<crate::host::GuestCall>,
+    seed: Option<crate::host_calls::GuestCall>,
 }
 
 impl ExitHandlerRun {
     /// The thread returned with `code` and owes `calls`. False, beginning nothing, when it
     /// owes none.
-    pub fn begin(&mut self, code: u32, calls: Vec<crate::host::GuestCall>) -> bool {
+    pub fn begin(&mut self, code: u32, calls: Vec<crate::host_calls::GuestCall>) -> bool {
         if calls.is_empty() {
             return false;
         }
@@ -1906,7 +1906,7 @@ impl ExitHandlerRun {
     }
 
     /// The handler an entry start is to seed, if it is one.
-    pub fn take_seed(&mut self) -> Option<crate::host::GuestCall> {
+    pub fn take_seed(&mut self) -> Option<crate::host_calls::GuestCall> {
         self.seed.take()
     }
 
@@ -1919,7 +1919,7 @@ impl ExitHandlerRun {
 #[cfg(test)]
 mod exit_handler_run_tests {
     use super::ExitHandlerRun;
-    use crate::host::GuestCall;
+    use crate::host_calls::GuestCall;
 
     fn call(entry: u32) -> GuestCall {
         GuestCall {
@@ -1967,7 +1967,7 @@ mod termination_tests {
     //! A thread the runtime ENDS while it is parked (`ImportDispatch::take_terminations`) is
     //! dropped by the core like a `ThreadExit`, without being resumed.
     use super::*;
-    use crate::host::{GuestMemory, VFP_ARG_COUNT};
+    use crate::host_calls::{GuestMemory, VFP_ARG_COUNT};
     use crate::SvcOutcome;
     use std::cell::Cell;
     use std::rc::Rc;

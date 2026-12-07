@@ -173,7 +173,7 @@ fn guest_io_buf() -> u32 {
 
 /// Read the three-word or four-word ops block at `addr`, or `None` for a null pointer or a
 /// block with a null function in it (which no library could call).
-fn read_file_ops(ctx: &crate::host::GuestCtx, addr: u32) -> Option<FileOps> {
+fn read_file_ops(ctx: &crate::host_calls::GuestCtx, addr: u32) -> Option<FileOps> {
     if addr == 0 {
         return None;
     }
@@ -186,7 +186,7 @@ fn read_file_ops(ctx: &crate::host::GuestCtx, addr: u32) -> Option<FileOps> {
     (ops.open != 0 && ops.close != 0 && ops.read != 0).then_some(ops)
 }
 
-fn read_mem_ops(ctx: &crate::host::GuestCtx, addr: u32) -> Option<MemOps> {
+fn read_mem_ops(ctx: &crate::host_calls::GuestCtx, addr: u32) -> Option<MemOps> {
     if addr == 0 {
         return None;
     }
@@ -199,14 +199,14 @@ fn read_mem_ops(ctx: &crate::host::GuestCtx, addr: u32) -> Option<MemOps> {
 }
 
 /// A read that could not finish in this dispatch: the title's read function has to run first
-/// (see [`crate::host::VitaState::call_guest`]). The handler returns at once; it is dispatched
+/// (see [`crate::host_calls::VitaState::call_guest`]). The handler returns at once; it is dispatched
 /// again with the answer.
 struct Pending;
 
 /// Read `len` bytes at `at` through the title's read function, in buffer-sized pieces.
 /// Short at end of file, as a plain read is.
 fn guest_read(
-    st: &mut crate::host::VitaState,
+    st: &mut crate::host_calls::VitaState,
     ops: FileOps,
     buf: u32,
     at: u64,
@@ -216,7 +216,7 @@ fn guest_read(
     while out.len() < len {
         let want = (len - out.len()).min(guest_io_buf() as usize) as u32;
         let off = at + out.len() as u64;
-        let call = crate::host::GuestCall {
+        let call = crate::host_calls::GuestCall {
             entry: ops.read,
             args: vec![ops.userdata, buf, off as u32, (off >> 32) as u32, want],
         };
@@ -236,7 +236,7 @@ fn guest_read(
 
 /// Read `len` bytes at `at` from wherever the movie lives.
 fn source_read(
-    st: &mut crate::host::VitaState,
+    st: &mut crate::host_calls::VitaState,
     source: &MovieSource,
     at: u64,
     len: usize,
@@ -249,20 +249,20 @@ fn source_read(
 
 /// Give back what a movie holds - the title's file and I/O buffer, through its own functions,
 /// or the engine's descriptor. `Err` while one of those calls is still to run.
-fn release_source(st: &mut crate::host::VitaState, source: &MovieSource) -> Result<(), Pending> {
+fn release_source(st: &mut crate::host_calls::VitaState, source: &MovieSource) -> Result<(), Pending> {
     match *source {
         MovieSource::Host { fd } => {
             st.io_close(fd);
             Ok(())
         }
         MovieSource::Guest { ops, mem, buf } => {
-            let close = crate::host::GuestCall {
+            let close = crate::host_calls::GuestCall {
                 entry: ops.close,
                 args: vec![ops.userdata],
             };
             st.call_guest(close, None).ok_or(Pending)?;
             if let Some(m) = mem {
-                let free = crate::host::GuestCall {
+                let free = crate::host_calls::GuestCall {
                     entry: m.free,
                     args: vec![m.userdata, buf],
                 };
@@ -295,12 +295,12 @@ const SCE_ERROR_ERRNO_ENOENT: i32 = 0x8001_0002u32 as i32;
 /// open" behaviour recorded here before, and it was ours, not the title's.
 #[hostcall]
 pub(super) fn mp4_open_file(
-    ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
-    path: crate::host::Ptr,
-    file_ops: crate::host::Ptr,
-    mem_ops: crate::host::Ptr,
-    buffer: crate::host::Ptr,
+    ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
+    path: crate::host_calls::Ptr,
+    file_ops: crate::host_calls::Ptr,
+    mem_ops: crate::host_calls::Ptr,
+    buffer: crate::host_calls::Ptr,
     buffer_size: u32,
 ) -> i32 {
     do_open_file(
@@ -316,8 +316,8 @@ pub(super) fn mp4_open_file(
 
 /// The body of [`mp4_open_file`], as a plain function so it can use guard clauses.
 fn do_open_file(
-    ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
+    ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
     path_ptr: u32,
     file_ops: u32,
     mem_ops: u32,
@@ -395,7 +395,7 @@ impl From<Pending> for OpenFail {
 
 /// Open the movie as a file of our own, with its size.
 fn open_host_source(
-    st: &mut crate::host::VitaState,
+    st: &mut crate::host_calls::VitaState,
     path: &str,
 ) -> Result<(MovieSource, u64), OpenFail> {
     // SCE_O_RDONLY is 1, not 0 - the Vita's flags are a value, not a bit position, and
@@ -424,7 +424,7 @@ fn open_host_source(
 /// size is not something those functions report, so it is unknown - the box walk stops where
 /// the reads come back short.
 fn open_guest_source(
-    st: &mut crate::host::VitaState,
+    st: &mut crate::host_calls::VitaState,
     ops: FileOps,
     mem: Option<MemOps>,
     path_ptr: u32,
@@ -432,7 +432,7 @@ fn open_guest_source(
 ) -> Result<(MovieSource, u64), OpenFail> {
     let buf = match mem {
         Some(m) => {
-            let alloc = crate::host::GuestCall {
+            let alloc = crate::host_calls::GuestCall {
                 entry: m.alloc,
                 args: vec![m.userdata, 64, guest_io_buf()],
             };
@@ -447,14 +447,14 @@ fn open_guest_source(
         }
         None => st.mp4_io_scratch(guest_io_buf()),
     };
-    let open = crate::host::GuestCall {
+    let open = crate::host_calls::GuestCall {
         entry: ops.open,
         args: vec![ops.userdata, path_ptr],
     };
     let r = st.call_guest(open, None).ok_or(Pending)?;
     if (r.r0 as i32) < 0 {
         if let Some(m) = mem {
-            let free = crate::host::GuestCall {
+            let free = crate::host_calls::GuestCall {
                 entry: m.free,
                 args: vec![m.userdata, buf],
             };
@@ -501,7 +501,7 @@ fn substitute_movie(asked: String) -> String {
 /// Demux an opened movie: find and parse its header, and make it the session. A movie that
 /// cannot be played gives back what its source holds before it is refused.
 fn open_movie(
-    st: &mut crate::host::VitaState,
+    st: &mut crate::host_calls::VitaState,
     path: &str,
     source: MovieSource,
     size: u64,
@@ -527,9 +527,9 @@ fn open_movie(
 }
 
 /// Read and check a movie's header. Reads only; changes nothing - see
-/// [`crate::host::VitaState::call_guest`] for why a callback-read open must be that way.
+/// [`crate::host_calls::VitaState::call_guest`] for why a callback-read open must be that way.
 fn parse_movie(
-    st: &mut crate::host::VitaState,
+    st: &mut crate::host_calls::VitaState,
     path: &str,
     source: &MovieSource,
     size: u64,
@@ -595,7 +595,7 @@ fn parse_movie(
 
 /// Make a parsed movie the session, and hand back its handle.
 fn start_session(
-    st: &mut crate::host::VitaState,
+    st: &mut crate::host_calls::VitaState,
     path: &str,
     source: MovieSource,
     mp4: crate::mp4::Mp4,
@@ -670,7 +670,7 @@ fn start_session(
 ///
 /// Short reads are normal at the end of a file and are returned as-is; every caller here
 /// checks the length it got rather than assuming the one it asked for.
-fn read_at(st: &mut crate::host::VitaState, fd: i32, at: u64, len: usize) -> Vec<u8> {
+fn read_at(st: &mut crate::host_calls::VitaState, fd: i32, at: u64, len: usize) -> Vec<u8> {
     const SEEK_SET: i32 = 0;
     if st.io_lseek(fd, at as i64, SEEK_SET) < 0 {
         return Vec::new();
@@ -681,7 +681,7 @@ fn read_at(st: &mut crate::host::VitaState, fd: i32, at: u64, len: usize) -> Vec
 /// Say once per run that this title wanted to play a movie and did not get one, and WHY.
 /// Unconditional, not behind a debug flag: the picture the run produces is missing
 /// whatever the movie would have shown, and nothing else in the output says so.
-fn report_no_video(st: &mut crate::host::VitaState, path: &str, reason: &str) {
+fn report_no_video(st: &mut crate::host_calls::VitaState, path: &str, reason: &str) {
     if st.reported_no_video {
         return;
     }
@@ -705,19 +705,19 @@ fn report_no_video(st: &mut crate::host::VitaState, path: &str, reason: &str) {
 /// property would otherwise be indistinguishable from a real answer.
 #[hostcall]
 pub(super) fn mp4_start_file_streaming(
-    ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
+    ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
     handle: i32,
-    out_word: crate::host::Ptr,
-    out_struct: crate::host::Ptr,
-    _a3: crate::host::Ptr,
+    out_word: crate::host_calls::Ptr,
+    out_struct: crate::host_calls::Ptr,
+    _a3: crate::host_calls::Ptr,
 ) -> i32 {
     do_start_file_streaming(ctx, st, handle, out_word.addr(), out_struct.addr())
 }
 
 fn do_start_file_streaming(
-    ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
+    ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
     handle: i32,
     out_word: u32,
     out_struct: u32,
@@ -854,11 +854,11 @@ fn do_start_file_streaming(
 /// the title build a second VIDEO decoder and stall.
 #[hostcall]
 pub(super) fn mp4_get_next_unit(
-    ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
+    ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
     handle: i32,
     stream: u32,
-    out: crate::host::Ptr,
+    out: crate::host_calls::Ptr,
 ) -> i32 {
     do_get_next_unit(ctx, st, handle, stream, out.addr(), StreamInfoLayout::Wide)
 }
@@ -872,11 +872,11 @@ pub(super) fn mp4_get_next_unit(
 /// with 0 channels at 0 Hz and its player stalled after 7 audio units.
 #[hostcall]
 pub(super) fn mp4_get_stream_info(
-    ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
+    ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
     handle: i32,
     stream: u32,
-    out: crate::host::Ptr,
+    out: crate::host_calls::Ptr,
 ) -> i32 {
     do_get_next_unit(
         ctx,
@@ -972,8 +972,8 @@ mod unit {
 }
 
 fn do_get_next_unit(
-    ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
+    ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
     handle: i32,
     stream: u32,
     out: u32,
@@ -1351,7 +1351,7 @@ fn audio_backlog() -> usize {
 /// codec this engine does not decode, and a host with no decoder at all - each of which is
 /// reported where it is found, because "the movie is silent" otherwise looks the same from
 /// the outside in all three cases.
-fn open_movie_audio(st: &mut crate::host::VitaState, mp4: &crate::mp4::Mp4) -> Option<MovieAudio> {
+fn open_movie_audio(st: &mut crate::host_calls::VitaState, mp4: &crate::mp4::Mp4) -> Option<MovieAudio> {
     let track = mp4.track(crate::mp4::TrackKind::Audio)?;
     if &track.codec != b"mp4a" {
         tracing::warn!(
@@ -1411,7 +1411,7 @@ fn open_movie_audio(st: &mut crate::host::VitaState, mp4: &crate::mp4::Mp4) -> O
 /// carries, when the movie was opened before the title created that decoder
 /// and nothing has been fed to it yet. Flags arriving after playback started
 /// wait for the next movie: reopening mid-stream would drop fed frames.
-pub(crate) fn apply_audiodec_flags(st: &mut crate::host::VitaState, is_adts: bool, is_sbr: bool) {
+pub(crate) fn apply_audiodec_flags(st: &mut crate::host_calls::VitaState, is_adts: bool, is_sbr: bool) {
     let Some(stream) = st
         .movie
         .as_ref()
@@ -1443,7 +1443,7 @@ pub(crate) fn apply_audiodec_flags(st: &mut crate::host::VitaState, is_adts: boo
 /// Submit one delivered audio access unit to the movie's decoder and collect whatever has
 /// come back. Called where the unit is handed to the title, which is what makes the decode
 /// run AHEAD of the title's own decode call.
-fn pump_movie_audio(st: &mut crate::host::VitaState, track: usize, at: usize, unit: &AccessUnit) {
+fn pump_movie_audio(st: &mut crate::host_calls::VitaState, track: usize, at: usize, unit: &AccessUnit) {
     let Some(audio) = st.movie.as_mut().and_then(|m| m.audio.as_mut()) else {
         return;
     };
@@ -1514,7 +1514,7 @@ fn pump_movie_audio(st: &mut crate::host::VitaState, track: usize, at: usize, un
 /// Collect whatever the decoder has answered since the last look, and cut it into frames.
 /// Called at every handover and at every decode call: on a browser the decoder answers on a
 /// task, so what arrived between the two is only visible by asking.
-pub(crate) fn collect_decoded_audio(st: &mut crate::host::VitaState) {
+pub(crate) fn collect_decoded_audio(st: &mut crate::host_calls::VitaState) {
     let Some(audio) = st.movie.as_mut().and_then(|m| m.audio.as_mut()) else {
         return;
     };
@@ -1636,7 +1636,7 @@ impl MovieAudio {
 /// with a decoder that answers late that is the title's next frames thrown away just before
 /// they are wanted.
 pub(crate) fn take_decoded_audio(
-    st: &mut crate::host::VitaState,
+    st: &mut crate::host_calls::VitaState,
     mut matches: impl FnMut(u32) -> u64,
 ) -> Option<(DecodedFrame, u64)> {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1671,7 +1671,7 @@ pub(crate) fn take_decoded_audio(
 
 /// `(frames queued, the head frame's es_size and first bytes)` - for a decode call that
 /// matched nothing, to show what the queue holds against what the title offered.
-pub(crate) fn decoded_audio_head(st: &crate::host::VitaState) -> Option<(usize, u32, [u8; 16])> {
+pub(crate) fn decoded_audio_head(st: &crate::host_calls::VitaState) -> Option<(usize, u32, [u8; 16])> {
     let audio = st.movie.as_ref()?.audio.as_ref()?;
     let f = audio.ready.front()?;
     Some((audio.ready.len(), f.es_size, f.head))
@@ -1795,7 +1795,7 @@ fn served_cursors(mp4: &crate::mp4::Mp4) -> Vec<(usize, usize)> {
 }
 
 /// Describe the next access unit WITHOUT consuming it.
-fn peek_access_unit(st: &mut crate::host::VitaState) -> Result<Option<AccessUnit>, String> {
+fn peek_access_unit(st: &mut crate::host_calls::VitaState) -> Result<Option<AccessUnit>, String> {
     let Some((track, at)) = st.movie.as_ref().and_then(next_unit_track) else {
         return Ok(None);
     };
@@ -1807,7 +1807,7 @@ fn peek_access_unit(st: &mut crate::host::VitaState) -> Result<Option<AccessUnit
 /// The parameter sets go in front of every SYNC sample of a video track rather than only
 /// the first. That costs a few dozen bytes a keyframe and is what makes the stream decodable
 /// from any of them - which is what a seek, and a decoder reset, both need.
-fn next_access_unit(st: &mut crate::host::VitaState) -> Result<Option<AccessUnit>, String> {
+fn next_access_unit(st: &mut crate::host_calls::VitaState) -> Result<Option<AccessUnit>, String> {
     let Some((track, at)) = st.movie.as_ref().and_then(next_unit_track) else {
         return Ok(None);
     };
@@ -1840,7 +1840,7 @@ const READ_CACHE_MAX: usize = 32;
 /// ([`pump_movie_audio`]). Only a movie read through the title's functions needs this - its
 /// reads are calls into the title, and they must all be made BEFORE the call changes
 /// anything (see `VitaState::call_guest`); the engine's own file can be read at any point.
-fn prefetch_samples(st: &mut crate::host::VitaState) -> Result<(), Pending> {
+fn prefetch_samples(st: &mut crate::host_calls::VitaState) -> Result<(), Pending> {
     let Some(movie) = st.movie.as_ref() else {
         return Ok(());
     };
@@ -1888,7 +1888,7 @@ fn cache_sample(movie: &mut MovieSession, key: (usize, usize), raw: Vec<u8>) {
 /// Whether a sample can be read without calling into the title: always for the engine's
 /// own file, only once it is in the cache for a title's. The decode-ahead runs after the unit
 /// has been handed over and must not start a call there.
-fn sample_ready(st: &crate::host::VitaState, track: usize, index: usize) -> bool {
+fn sample_ready(st: &crate::host_calls::VitaState, track: usize, index: usize) -> bool {
     st.movie.as_ref().is_some_and(|m| {
         matches!(m.source, MovieSource::Host { .. }) || m.read_cache.contains_key(&(track, index))
     })
@@ -1896,7 +1896,7 @@ fn sample_ready(st: &crate::host::VitaState, track: usize, index: usize) -> bool
 
 /// Build the access unit for one sample of one track.
 fn access_unit_at(
-    st: &mut crate::host::VitaState,
+    st: &mut crate::host_calls::VitaState,
     track: usize,
     index: usize,
 ) -> Result<Option<AccessUnit>, String> {
@@ -1985,7 +1985,7 @@ fn unit_mode() -> UnitMode {
 }
 
 /// Say, once, exactly which parts of the unit struct are inferred.
-fn report_unit_assumptions(st: &mut crate::host::VitaState, width: u32, height: u32, size: u32) {
+fn report_unit_assumptions(st: &mut crate::host_calls::VitaState, width: u32, height: u32, size: u32) {
     if st.reported_unit_layout {
         return;
     }
@@ -2044,8 +2044,8 @@ mod unit_info {
 /// is no session. Short slices rather than one long sleep for the same reason: the less time a
 /// guest thread spends inside a host call, the less of its owner's shutdown it can miss.
 pub(super) fn mp4_get_next_unit_info(
-    ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
+    ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
 ) -> crate::SvcOutcome {
     let (handle, info) = (ctx.arg(0) as i32, ctx.arg(1));
     let wait = movie_unit_wait_us(st, handle);
@@ -2075,8 +2075,8 @@ pub(super) fn mp4_get_next_unit_info(
 const UNIT_WAIT_SLICE_US: u64 = 2_000;
 
 fn do_get_next_unit_info(
-    ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
+    ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
     handle: i32,
     info: u32,
 ) -> i32 {
@@ -2110,8 +2110,8 @@ fn do_get_next_unit_info(
 /// Fill `info` with the unit [`next_unit_track`] owes next, without consuming it: 0 with the
 /// unit described, a POSITIVE value at the end of the stream, negative on a read failure.
 fn describe_next_unit(
-    ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
+    ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
     info: u32,
 ) -> i32 {
     let unit = match peek_access_unit(st) {
@@ -2212,8 +2212,8 @@ fn describe_next_unit(
 /// debt is accrued and left for the next ordinary read on any thread to pay. No modelled time
 /// is discarded; only the thread that sleeps for it changes.
 pub(super) fn mp4_get_next_unit_data(
-    ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
+    ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
 ) -> crate::SvcOutcome {
     let (handle, dest) = (ctx.arg(0) as i32, ctx.arg(1));
     // >>> A UNIT IS NOT READABLE BEFORE ITS OWN PRESENTATION TIME.
@@ -2286,7 +2286,7 @@ pub(super) fn mp4_get_next_unit_data(
 /// a movie and then spends two seconds loading before it starts pulling would otherwise find
 /// the first two seconds of the stream all due at once, which is exactly the burst this exists
 /// to prevent.
-fn movie_unit_wait_us(st: &mut crate::host::VitaState, handle: i32) -> Option<u64> {
+fn movie_unit_wait_us(st: &mut crate::host_calls::VitaState, handle: i32) -> Option<u64> {
     if !st.is_preemptive() {
         // A run-to-completion host has no scheduler to park against - see `read_blocking`.
         return None;
@@ -2404,8 +2404,8 @@ fn read_ahead_us() -> u64 {
 }
 
 fn do_get_next_unit_data(
-    ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
+    ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
     handle: i32,
     dest: u32,
 ) -> i32 {
@@ -2467,14 +2467,14 @@ fn do_get_next_unit_data(
 /// is the only behaviour that makes that sequence produce a movie that loops.
 #[hostcall]
 pub(super) fn mp4_reset(
-    _ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
+    _ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
     handle: i32,
 ) -> i32 {
     do_reset(st, handle)
 }
 
-fn do_reset(st: &mut crate::host::VitaState, handle: i32) -> i32 {
+fn do_reset(st: &mut crate::host_calls::VitaState, handle: i32) -> i32 {
     let Some(movie) = st.movie.as_mut() else {
         return SCE_ERROR_ERRNO_ENOENT;
     };
@@ -2533,8 +2533,8 @@ pub(super) enum SyncStep {
 /// is paced by the player, not by the movie's clock, so there is no gate here - and the timeline
 /// starts again from whatever unit normal playback resumes at.
 pub(super) fn mp4_get_sync_unit(
-    ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
+    ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
     step: SyncStep,
 ) {
     let (handle, info) = (ctx.arg(0) as i32, ctx.arg(1));
@@ -2543,8 +2543,8 @@ pub(super) fn mp4_get_sync_unit(
 }
 
 fn do_get_sync_unit(
-    ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
+    ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
     handle: i32,
     info: u32,
     step: SyncStep,
@@ -2598,8 +2598,8 @@ const JUMP_PTS_HZ: u64 = 90_000;
 /// pacing timeline all start again from the new position.
 #[hostcall]
 pub(super) fn mp4_jump_pts(
-    _ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
+    _ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
     handle: i32,
     _pad: u32,
     pts_lo: u32,
@@ -2609,7 +2609,7 @@ pub(super) fn mp4_jump_pts(
     do_jump(st, handle, target)
 }
 
-fn do_jump(st: &mut crate::host::VitaState, handle: i32, target: u64) -> i32 {
+fn do_jump(st: &mut crate::host_calls::VitaState, handle: i32, target: u64) -> i32 {
     let Some(movie) = st.movie.as_mut().filter(|m| m.handle == handle) else {
         return SCE_ERROR_ERRNO_ENOENT;
     };
@@ -2694,8 +2694,8 @@ const TIME_HZ: u64 = 1_000_000;
 /// time unit that does not depend on any one file (microseconds). One 64-bit argument in r0:r1,
 /// the 64-bit result back in r0:r1, rounded down.
 pub(super) fn mp4_convert_time(
-    ctx: &mut crate::host::GuestCtx,
-    _st: &mut crate::host::VitaState,
+    ctx: &mut crate::host_calls::GuestCtx,
+    _st: &mut crate::host_calls::VitaState,
     to_time: bool,
 ) {
     let v = (u64::from(ctx.arg(1)) << 32) | u64::from(ctx.arg(0));
@@ -2716,8 +2716,8 @@ pub(super) fn mp4_convert_time(
 /// sample cache, and it is dropped; the cursors are not touched.
 #[hostcall]
 pub(super) fn mp4_flush_file_reader(
-    _ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
+    _ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
     handle: i32,
 ) -> i32 {
     match st.movie.as_mut().filter(|m| m.handle == handle) {
@@ -2736,8 +2736,8 @@ pub(super) fn mp4_flush_file_reader(
 /// cursor, so resuming it needs nothing beyond a live handle.
 #[hostcall]
 pub(super) fn mp4_resume_file_reader(
-    _ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
+    _ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
     handle: i32,
 ) -> i32 {
     if st.movie.as_ref().is_some_and(|m| m.handle == handle) {
@@ -2753,8 +2753,8 @@ pub(super) fn mp4_resume_file_reader(
 /// the hint changes nothing; it is kept for `sceMp4GetAvailableBW`.
 #[hostcall]
 pub(super) fn mp4_set_available_bw(
-    _ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
+    _ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
     handle: i32,
     bw: u32,
 ) -> i32 {
@@ -2772,8 +2772,8 @@ pub(super) fn mp4_set_available_bw(
 /// The hint `sceMp4SetAvailableBW` gave (0 until one is given), written through the pointer.
 #[hostcall]
 pub(super) fn mp4_get_available_bw(
-    ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
+    ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
     handle: i32,
     out: u32,
 ) -> i32 {
@@ -2792,7 +2792,7 @@ pub(super) fn mp4_get_available_bw(
 ///
 /// The entry after the bandwidth pair, whose arguments past the handle are not known. It is
 /// answered for a live handle without touching memory, and every call says what it was given.
-pub(super) fn mp4_a870587f(ctx: &mut crate::host::GuestCtx, st: &mut crate::host::VitaState) {
+pub(super) fn mp4_a870587f(ctx: &mut crate::host_calls::GuestCtx, st: &mut crate::host_calls::VitaState) {
     let handle = ctx.arg(0) as i32;
     let live = st.movie.as_ref().is_some_and(|m| m.handle == handle);
     tracing::warn!(
@@ -2819,8 +2819,8 @@ pub(super) fn mp4_a870587f(ctx: &mut crate::host::GuestCtx, st: &mut crate::host
 /// still got pictures would be a defect, so the state is kept in order to say so.
 #[hostcall]
 pub(super) fn mp4_enable_stream(
-    _ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
+    _ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
     handle: i32,
     stream: u32,
     enable: u32,
@@ -2828,7 +2828,7 @@ pub(super) fn mp4_enable_stream(
     do_enable_stream(st, handle, stream, enable)
 }
 
-fn do_enable_stream(st: &mut crate::host::VitaState, handle: i32, stream: u32, enable: u32) -> i32 {
+fn do_enable_stream(st: &mut crate::host_calls::VitaState, handle: i32, stream: u32, enable: u32) -> i32 {
     let Some(movie) = st.movie.as_mut() else {
         return SCE_ERROR_ERRNO_ENOENT;
     };
@@ -2859,8 +2859,8 @@ fn do_enable_stream(st: &mut crate::host::VitaState, handle: i32, stream: u32, e
 /// the title into a teardown error path over a resource this engine never created.
 #[hostcall]
 pub(super) fn mp4_close_file(
-    _ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
+    _ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
     handle: i32,
 ) -> i32 {
     do_close_file(st, handle)
@@ -2874,8 +2874,8 @@ pub(super) fn mp4_close_file(
 /// hands over no more units: every cursor is moved to its track's end. Returns 0.
 #[hostcall]
 pub(super) fn mp4_stop_file_streaming(
-    _ctx: &mut crate::host::GuestCtx,
-    st: &mut crate::host::VitaState,
+    _ctx: &mut crate::host_calls::GuestCtx,
+    st: &mut crate::host_calls::VitaState,
     handle: i32,
 ) -> i32 {
     if let Some(movie) = st.movie.as_mut().filter(|m| m.handle == handle) {
@@ -2891,7 +2891,7 @@ pub(super) fn mp4_stop_file_streaming(
     0
 }
 
-fn do_close_file(st: &mut crate::host::VitaState, handle: i32) -> i32 {
+fn do_close_file(st: &mut crate::host_calls::VitaState, handle: i32) -> i32 {
     let Some(movie) = st.movie.as_ref() else {
         return 0;
     };
@@ -2951,10 +2951,10 @@ fn do_close_file(st: &mut crate::host::VitaState, handle: i32) -> i32 {
 /// success this module refuses to produce.
 #[hostcall]
 pub(super) fn mp4_release_buffer(
-    _ctx: &mut crate::host::GuestCtx,
-    _st: &mut crate::host::VitaState,
-    _handle: crate::host::Ptr,
-    _unit: crate::host::Ptr,
+    _ctx: &mut crate::host_calls::GuestCtx,
+    _st: &mut crate::host_calls::VitaState,
+    _handle: crate::host_calls::Ptr,
+    _unit: crate::host_calls::Ptr,
 ) -> i32 {
     0
 }
@@ -3154,7 +3154,7 @@ mod tests {
     /// The conversions are 90 kHz <-> microseconds and invert each other on whole ticks.
     #[test]
     fn pts_and_time_convert_on_fixed_clocks() {
-        use crate::host::{GuestCtx, SliceMemory, VFP_ARG_COUNT, VitaState};
+        use crate::host_calls::{GuestCtx, SliceMemory, VFP_ARG_COUNT, VitaState};
         use crate::world::DeterministicWorld;
         use vitaslop_transpiler::abi::REG_COUNT;
         let mut st = VitaState::new(0, 0x100, Box::new(DeterministicWorld::default()));
@@ -3190,7 +3190,7 @@ mod movie_audio_tests {
     //! `VITASLOP_MOVIE=<a .mp4 with an AAC track> cargo test -p vitaslop-runtime --release
     //! -- --nocapture movie_audio`
 
-    use crate::host::{GuestCtx, SliceMemory, VitaState};
+    use crate::host_calls::{GuestCtx, SliceMemory, VitaState};
     use vitaslop_transpiler::abi::REG_COUNT;
 
     /// Guest memory for the test: one flat region with the movie's buffers in it.
@@ -3226,7 +3226,7 @@ mod movie_audio_tests {
         st.add_file("app0:movie.mp4", bytes);
         let mut mem = vec![0u8; MEM];
         let mut regs = [0u32; REG_COUNT];
-        let mut vfp = [0u32; crate::host::VFP_ARG_COUNT];
+        let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
         let mut slice = SliceMemory(&mut mem);
         let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, BASE);
 
@@ -3258,7 +3258,7 @@ mod movie_audio_tests {
         let rc = crate::vita::audiodec::do_create_decoder_external(
             &mut ctx,
             &mut st,
-            crate::host::Ptr(CTRL_AT),
+            crate::host_calls::Ptr(CTRL_AT),
             0x1005,
             BASE + 0x50_0000,
         );
@@ -3296,7 +3296,7 @@ mod movie_audio_tests {
             // `sceAudiodecDecode` as the title makes it: `pEs` and `pPcm` set, nothing else.
             ctx.write_u32(CTRL_AT + 0x08, ES_AT);
             ctx.write_u32(CTRL_AT + 0x14, PCM_AT);
-            let rc = crate::vita::audiodec::do_decode(&mut ctx, &mut st, crate::host::Ptr(CTRL_AT));
+            let rc = crate::vita::audiodec::do_decode(&mut ctx, &mut st, crate::host_calls::Ptr(CTRL_AT));
             assert_eq!(rc, 0, "the decode succeeds");
             let out = ctx.read_u32(CTRL_AT + 0x18);
             if out == 0 {

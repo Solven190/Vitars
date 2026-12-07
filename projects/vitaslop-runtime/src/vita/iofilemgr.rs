@@ -12,7 +12,7 @@
 //! the return in r0:r1).
 
 use crate::SvcOutcome;
-use crate::host::{GuestCtx, VitaState};
+use crate::host_calls::{GuestCtx, VitaState};
 use crate::hostcall;
 
 /// Bound on a path string read from guest memory.
@@ -586,8 +586,8 @@ pub(super) fn read_stat_override(
     ctx: &GuestCtx,
     addr: u32,
     bits: i32,
-) -> crate::host::FileStatOverride {
-    let mut over = crate::host::FileStatOverride::default();
+) -> crate::host_calls::FileStatOverride {
+    let mut over = crate::host_calls::FileStatOverride::default();
     if bits & SCE_CST_MODE != 0 {
         over.mode = Some(ctx.read_u32(addr));
     }

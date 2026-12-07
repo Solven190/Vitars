@@ -87,8 +87,8 @@ pub(super) fn init(
 
 /// The shared body of [`init`] and [`init_with_param`]: the request, in the guest's own block.
 fn record_init(
-    ctx: &mut crate::host::GuestCtx,
-    context: crate::host::Ptr,
+    ctx: &mut crate::host_calls::GuestCtx,
+    context: crate::host_calls::Ptr,
     w: u32,
     h: u32,
     fmt: u32,
@@ -236,7 +236,7 @@ struct Setup {
     vsub: bool,
 }
 
-fn setup(ctx: &crate::host::GuestCtx, context: u32) -> Result<Setup, i32> {
+fn setup(ctx: &crate::host_calls::GuestCtx, context: u32) -> Result<Setup, i32> {
     if context == 0 || ctx.read_u32(context) != JPEGENC_MAGIC {
         return Err(SCE_JPEGENC_ERROR_INVALID_POINTER);
     }
@@ -642,7 +642,7 @@ pub(super) fn set_valid_region(
 
 #[cfg(test)]
 mod tests {
-    use crate::host::VitaState;
+    use crate::host_calls::VitaState;
     use crate::{DeterministicWorld, SliceMemory, VFP_ARG_COUNT};
     use vitaslop_transpiler::abi::{REG_COUNT, SP};
 
@@ -664,7 +664,7 @@ mod tests {
         }
         let mut vfp = [0u32; VFP_ARG_COUNT];
         let mut mem = SliceMemory(bytes);
-        let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
         super::super::dispatch(crate::nid::lib::SCE_GXM, nid, &mut ctx, st);
         regs[0] as i32
     }

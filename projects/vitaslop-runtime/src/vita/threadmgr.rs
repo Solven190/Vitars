@@ -3,7 +3,7 @@
 //! are the direct primitives a program can also call.
 
 use crate::SvcOutcome;
-use crate::host::{GuestCtx, VitaState};
+use crate::host_calls::{GuestCtx, VitaState};
 use crate::hostcall;
 
 /// SceUID sceKernelGetProcessId(void)
@@ -30,7 +30,7 @@ pub(super) fn get_thread_current_priority(st: &mut VitaState) -> i32 {
 ///
 /// `SCE_KERNEL_CPU_MASK_USER_ALL` in `psp2/kernel/threadmgr/thread.h` terms: the three
 /// cores a title's threads may run on (the console has four Cortex-A9 cores and the system
-/// software reserves one - the same fact [`crate::host::guest_cores`] encodes). 0 is
+/// software reserves one - the same fact [`crate::host_calls::guest_cores`] encodes). 0 is
 /// deliberately NOT the default: it means "inherit", and reporting it would tell a title
 /// that queried an untouched thread that its affinity is unset when the kernel would name
 /// the real set.
@@ -148,7 +148,7 @@ const ERR_UNKNOWN_THREAD_EVENT_ID: i32 = 0x8002_8061_u32 as i32;
 /// event (not delivered yet), a mask with bits outside START|EXIT, a NULL handler, or a
 /// target that is neither "every thread in the process" nor a thread this process has.
 pub(super) fn register_thread_event_handler(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
-    use crate::host::{THREAD_EVENT_ALL_IN_PROCESS, THREAD_EVENT_EXIT, THREAD_EVENT_START};
+    use crate::host_calls::{THREAD_EVENT_ALL_IN_PROCESS, THREAD_EVENT_EXIT, THREAD_EVENT_START};
     let (name_ptr, target, mask, handler, common) = (
         ctx.arg(0),
         ctx.arg(1) as i32,
@@ -390,7 +390,7 @@ pub fn dump_delay_census(top: usize) {
 
 #[cfg(test)]
 mod thread_event_tests {
-    use crate::host::{MAIN_THID, THREAD_EVENT_ALL_IN_PROCESS, THREAD_EVENT_EXIT, VitaState};
+    use crate::host_calls::{MAIN_THID, THREAD_EVENT_ALL_IN_PROCESS, THREAD_EVENT_EXIT, VitaState};
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, SvcOutcome, VFP_ARG_COUNT};
     use vitaslop_transpiler::abi::{REG_COUNT, SP};
@@ -409,7 +409,7 @@ mod thread_event_tests {
         let mut vfp = [0u32; VFP_ARG_COUNT];
         let mut bytes = vec![0u8; 0x100];
         let mut mem = SliceMemory(&mut bytes);
-        let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
         match super::register_thread_event_handler(&mut ctx, st) {
             SvcOutcome::Continue => Some(regs[0] as i32),
             _ => None,
@@ -458,7 +458,7 @@ mod thread_event_tests {
     fn a_restarted_thread_runs_its_exit_handlers_again() {
         let mut st = state();
         st.set_preemptive(true);
-        let worker = st.create_thread(0x2000, 0x1000, crate::host::DEFAULT_THREAD_PRIORITY, 0, 0);
+        let worker = st.create_thread(0x2000, 0x1000, crate::host_calls::DEFAULT_THREAD_PRIORITY, 0, 0);
         register(&mut st, THREAD_EVENT_ALL_IN_PROCESS, 0x200).expect("process-wide");
         for code in [5, 7] {
             st.start_thread(worker, 0, 0).unwrap();

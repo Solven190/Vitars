@@ -200,7 +200,7 @@ pub enum Phase {
     /// per-frame cost hiding in what looks like guest execution.
     ThreadSpawn,
     /// The previous draw's finished texture list, taken whole because this draw binds the
-    /// same sampler bytes ([`crate::host::TextureSnapshots::last_set`]). Timed AND counted:
+    /// same sampler bytes ([`crate::host_calls::TextureSnapshots::last_set`]). Timed AND counted:
     /// the count against `DrawTextureBind`'s is the hit rate, and without it "the gate did
     /// not get cheaper" cannot be told apart from "the gate is never skipped".
     DrawTexSetPrev,
@@ -593,7 +593,7 @@ fn local_accesses() -> (u64, u64) {
 
 /// >>> HOW OFTEN THE GUEST-STORE EPOCH WRAPPED, which is a per-FRAME cliff and not a rate.
 ///
-/// The epoch is ONE BYTE ([`crate::host::GuestMemory::bump_dirty_epoch`]), advanced once per
+/// The epoch is ONE BYTE ([`crate::host_calls::GuestMemory::bump_dirty_epoch`]), advanced once per
 /// SCENE. A race frame is eleven scenes and the browser runs more than one guest frame per
 /// present, so the 253 usable values are spent in about ten presented frames - and every wrap
 /// zeroes the map and drops every stamp, so the NEXT use of each retained snapshot pays a full

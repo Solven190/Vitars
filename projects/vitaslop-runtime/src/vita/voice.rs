@@ -39,7 +39,7 @@
 //! and closes one gets coherent answers about the others, and one that uses a stale id
 //! after deleting it is told so rather than silently working.
 
-use crate::host::VitaState;
+use crate::host_calls::VitaState;
 use crate::hostcall;
 
 /// SceVoice error codes are in the `0x8010_4???` facility range. Only the two that
@@ -291,7 +291,7 @@ pub(super) fn set_volume(_ctx: &mut GuestCtx, st: &mut VitaState, id: u32, volum
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::{GuestCtx, SliceMemory, VFP_ARG_COUNT};
+    use crate::host_calls::{GuestCtx, SliceMemory, VFP_ARG_COUNT};
     use crate::world::DeterministicWorld;
     use vitaslop_transpiler::abi::REG_COUNT;
 

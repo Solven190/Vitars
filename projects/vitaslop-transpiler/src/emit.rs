@@ -10967,7 +10967,7 @@ mod dirty_run_tests {
     }
 
     /// A store whose base is SP carries no mark at all - the host stamps the stacks instead
-    /// (`plan_dirty_run`, `vitaslop_runtime::host::GuestStacks`) - core and VFP alike, wherever
+    /// (`plan_dirty_run`, `vitaslop_runtime::host_calls::GuestStacks`) - core and VFP alike, wherever
     /// it falls in a run, and it neither anchors nor ends the run of another base.
     #[test]
     fn sp_relative_stores_carry_no_mark() {

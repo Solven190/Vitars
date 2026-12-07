@@ -17,7 +17,7 @@
 //! completion path for in TUS or Score. The near service never discovers anything: nobody
 //! is near, no gift has arrived, and the gift this title sets is kept but never travels.
 
-use crate::host::{GuestCtx, Ptr, VitaState};
+use crate::host_calls::{GuestCtx, Ptr, VitaState};
 use crate::hostcall;
 
 // --- Error codes ---------------------------------------------------------------------------
@@ -357,7 +357,7 @@ pub(super) fn matching2_signaling_get_local_net_info(st: &mut VitaState, _netinf
 /// matching2's own NOT_NP_SIGN_IN, the same cause the rest of the room surface reports (see
 /// the group in `vita::dispatch`), and leaves its outputs alone.
 pub(super) fn matching2_not_signed_in(ctx: &mut GuestCtx, _st: &mut VitaState) {
-    ctx.ret(super::services::NP_MATCHING2_ERROR_NOT_NP_SIGN_IN as u32);
+    ctx.ret(super::services::np::NP_MATCHING2_ERROR_NOT_NP_SIGN_IN as u32);
 }
 
 // --- SceNpCommerce2 --------------------------------------------------------------------------
@@ -1578,7 +1578,7 @@ impl NpState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::{SliceMemory, VFP_ARG_COUNT};
+    use crate::host_calls::{SliceMemory, VFP_ARG_COUNT};
     use crate::world::DeterministicWorld;
     use vitaslop_transpiler::abi::REG_COUNT;
 
@@ -2178,7 +2178,7 @@ mod tests {
         let mut r = Run::new();
         assert_eq!(
             r.call(matching2_not_signed_in, &[1, 2, 3]),
-            crate::vita::services::NP_MATCHING2_ERROR_NOT_NP_SIGN_IN
+            crate::vita::services::np::NP_MATCHING2_ERROR_NOT_NP_SIGN_IN
         );
         assert_eq!(
             r.call(basic_play_session_log_signed_out, &[0x100]),

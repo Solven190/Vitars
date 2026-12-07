@@ -13,7 +13,7 @@ use super::{
 };
 use crate::bindings::Kind;
 use crate::library;
-use crate::vitapic;
+use crate::controller_diagram;
 
 /// `#menu .menu-in`: the panel is see-through, so the paused frame stays visible behind it.
 const MENU_FILL: Color32 = Color32::from_rgba_premultiplied(16, 16, 25, 209);
@@ -243,7 +243,7 @@ impl Shell {
                 egui::CollapsingHeader::new(RichText::new("Controls").color(DIM)).id_salt("menu-controls").default_open(true).show(ui, |ui| {
                     seg(ui, &mut self.menu_ctl);
                     let listening = self.capture.filter(|c| c.live).map(|c| c.button);
-                    capture = vitapic::show(ui, &self.session_settings.keyboard, &self.session_settings.gamepad, self.menu_ctl, listening, 760.0);
+                    capture = controller_diagram::show(ui, &self.session_settings.keyboard, &self.session_settings.gamepad, self.menu_ctl, listening, 760.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         ui.label(RichText::new("Pick a control, then press the key or button for it; it takes effect at once and is kept for every title (or this one, where its settings already change that control). Everything else: ").color(DIM));
@@ -298,7 +298,7 @@ impl Shell {
             self.shot_to = Some(p);
         }
         if let Some(b) = capture {
-            let kind = if self.menu_ctl == vitapic::Mode::Gamepad { Kind::Gamepad } else { Kind::Keyboard };
+            let kind = if self.menu_ctl == controller_diagram::Mode::Gamepad { Kind::Gamepad } else { Kind::Keyboard };
             self.begin_capture(b, kind, true);
         }
         if fullscreen {

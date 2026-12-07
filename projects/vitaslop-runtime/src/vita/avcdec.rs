@@ -27,7 +27,7 @@
 use std::sync::Arc;
 
 use crate::SvcOutcome;
-use crate::host::{GuestCtx, Ptr, VitaState};
+use crate::host_calls::{GuestCtx, Ptr, VitaState};
 use crate::hostcall;
 use vitaslop_platform::video::{DecodedPicture, PictureFormat, VideoDecode};
 
@@ -1405,7 +1405,7 @@ fn dump_picture(n: u64, bytes: &[u8], pitch: u32, height: u32) {
         }
     }
     let path = std::path::Path::new(&dir).join(format!("movie-{n:05}.png"));
-    if let Err(e) = std::fs::write(&path, crate::render::rgba_to_png(pitch, height, &rgba)) {
+    if let Err(e) = std::fs::write(&path, crate::software_rasterizer::rgba_to_png(pitch, height, &rgba)) {
         tracing::warn!(target: "vitaslop::movie", error = %e, path = %path.display(),
             "could not write the movie picture dump");
     }
@@ -1461,7 +1461,7 @@ fn report_unsupported_pixel_format(st: &mut VitaState, pixel_type: u32) {
 /// `SCE_GXM_TEXTURE_SWIZZLE_YVU_CSC1` (vitasdk `psp2/gxm.h`), i.e. **V first**. One title
 /// could be a quirk; two agreeing is the layout.
 ///
-/// The reader ([`vitaslop_runtime::render`]'s YUV420P2 decode) already honours the swizzle
+/// The reader ([`vitaslop_runtime::software_rasterizer`]'s YUV420P2 decode) already honours the swizzle
 /// exactly, which is why this shows up as a clean channel swap rather than as noise.
 ///
 /// Still an ASSUMPTION, and a different one: both titles also ask for `CSC1` while this engine
@@ -1934,7 +1934,7 @@ pub(super) fn avcdec_decode_flush(ctx: &mut GuestCtx, st: &mut VitaState, decode
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::SliceMemory;
+    use crate::host_calls::SliceMemory;
 
     /// The reference NV12 surface, written the obvious way: one row at a time, straight out of
     /// the source picture, with the bytes between the rows left alone. [`write_nv12`] composes
@@ -2008,10 +2008,10 @@ mod tests {
         let bytes = (pitch as usize * height as usize * 3 / 2) + pitch as usize;
         let mut mem = vec![0xa5u8; bytes];
         let mut regs = [0u32; vitaslop_transpiler::abi::REG_COUNT];
-        let mut vfp = [0u32; crate::host::VFP_ARG_COUNT];
+        let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
         let authored = {
             let mut slice = SliceMemory(&mut mem);
-            let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
             write_nv12(&mut ctx, 0, pitch, height, &pic)
         };
         (mem, authored)
@@ -2025,9 +2025,9 @@ mod tests {
         mem[20..24].copy_from_slice(&960u32.to_le_bytes());
         mem[24..28].copy_from_slice(&544u32.to_le_bytes());
         let mut regs = [0u32; vitaslop_transpiler::abi::REG_COUNT];
-        let mut vfp = [0u32; crate::host::VFP_ARG_COUNT];
+        let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
         let mut slice = SliceMemory(&mut mem);
-        let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
+        let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
         let mut st = VitaState::new(0, 64, Box::new(crate::world::DeterministicWorld::default()));
         assert_eq!(do_videodec_init_library(&mut ctx, &mut st, 0x2, Ptr(16)), SCE_VIDEODEC_ERROR_INVALID_TYPE);
         assert_eq!(do_videodec_init_library(&mut ctx, &mut st, SCE_VIDEODEC_TYPE_HW_AVCDEC, Ptr(16)), 0);

@@ -2,7 +2,7 @@
 import { effective, runKnobs } from "../store.js";
 import { isComplete } from "../opfs.js";
 import { startAudio } from "../audio.js";
-import { bundleModule } from "../bundle.js";
+import { bundleModule } from "../wasm_loader.js";
 
 const statusEl = document.getElementById("status");
 let canvas = document.getElementById("screen");
@@ -84,7 +84,7 @@ async function run(p) {
   let execPath = null;
 
   const bundleQ = String(knobs.VITASLOP_SMP ?? "") === "1" ? "?smp=1" : "";
-  // Compiled once here and handed to both workers, as the player does - see bundle.js.
+  // Compiled once here and handed to both workers, as the player does - see wasm_loader.js.
   progress("loading the emulator...");
   const module = await bundleModule(bundleQ !== "");
   const tBundle = performance.now();

@@ -16,7 +16,7 @@
 
 use crate::Ptr;
 use crate::SvcOutcome;
-use crate::host::{GuestCtx, VitaState};
+use crate::host_calls::{GuestCtx, VitaState};
 use crate::hostcall;
 use crate::vita::cfmt;
 
@@ -138,7 +138,7 @@ pub(super) fn start_thread(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome
     // Refused before the argument block is copied: a running thread is not started again
     // (see `VitaState::start_thread`), and the copy would be a leaked allocation per refusal.
     if st.thread_running(thid) {
-        ctx.ret(crate::host::SCE_KERNEL_ERROR_NOT_DORMANT);
+        ctx.ret(crate::host_calls::SCE_KERNEL_ERROR_NOT_DORMANT);
         return SvcOutcome::Continue;
     }
     let arg_ptr = if arglen > 0 && argp != 0 {
@@ -646,7 +646,7 @@ fn tls_slot_or_null(slot: Option<u32>, name: &str, thid: i32, key: u32) -> u32 {
             tracing::error!(
                 target: "vitaslop::err",
                 "{name}(thid={thid:#x}, key={key:#x}): NO SLOT - keys run 0..={:#x} (or guest memory ran                  out allocating the thread's slot array). Returned NULL; a fault that follows is this call",
-                crate::host::TLS_KEY_MAX
+                crate::host_calls::TLS_KEY_MAX
             );
         }
         0
@@ -698,7 +698,7 @@ pub(super) fn msg_pipe_create(ctx: &mut GuestCtx, st: &mut VitaState) {
 pub(super) fn msg_pipe_delete(ctx: &mut GuestCtx, st: &mut VitaState) {
     let uid = ctx.arg(0) as i32;
     ctx.ret(if st.msg_pipe_remove(uid) {
-        st.msgpipe_release(uid, crate::host::SCE_KERNEL_ERROR_WAIT_DELETE);
+        st.msgpipe_release(uid, crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE);
         0
     } else {
         0x8002_0005
@@ -960,7 +960,7 @@ pub(super) enum AtomicOp {
 /// `DecIfPositive` does not say whether it returns the old value or the decremented one;
 /// both stay unimplemented rather than guessed.)
 pub(super) fn atomic(ctx: &mut GuestCtx, op: AtomicOp, bits: u32) -> SvcOutcome {
-    use crate::host::GuestWords;
+    use crate::host_calls::GuestWords;
     let (addr, value, third) = (ctx.arg(0), ctx.arg(1), ctx.arg(2));
     let size = bits / 8;
     if addr == 0 || addr % size != 0 {
@@ -1675,7 +1675,7 @@ mod msg_pipe_tests {
         assert_eq!(call(&mut st, &mut b, msg_pipe_delete, &[uid as u32]), 0);
         assert_eq!(
             st.take_resume_code(9),
-            Some(crate::host::SCE_KERNEL_ERROR_WAIT_DELETE)
+            Some(crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE)
         );
         assert_eq!(
             call(&mut st, &mut b, msg_pipe_cancel, &[uid as u32, 0, 0]),

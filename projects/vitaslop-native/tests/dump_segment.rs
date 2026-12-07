@@ -4,8 +4,8 @@
 //! [VITASLOP_MAIN_EXEC=app0:<self>] cargo test -p vitaslop-native --test dump_segment -- --ignored --nocapture`
 //! Prints every module's segments; writes `<vaddr as 8 hex><bytes>` (4-byte BE vaddr header).
 
-use vitaslop_runtime::ingest::pipeline::decrypt_container;
-use vitaslop_runtime::ingest::vfs::DirVfs;
+use vitaslop_ingest::pipeline::decrypt_container;
+use vitaslop_ingest::vfs::DirVfs;
 
 #[test]
 #[ignore = "needs VITASLOP_GAME_DIR"]

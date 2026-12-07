@@ -42,7 +42,7 @@
 
 use std::collections::VecDeque;
 
-use crate::host::{GuestCall, GuestCtx, VitaState};
+use crate::host_calls::{GuestCall, GuestCtx, VitaState};
 use crate::hostcall;
 
 /// `SCE_AVPLAYER_ERROR_INVALID_PARAM`: a bad handle, pointer or argument.

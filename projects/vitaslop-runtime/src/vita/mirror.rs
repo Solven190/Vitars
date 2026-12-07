@@ -26,7 +26,7 @@
 //! the run is stood up rather than left to serve a frozen clock (which presents as a
 //! livelocked vblank spin thousands of frames from the cause).
 
-use crate::host::VitaState;
+use crate::host_calls::VitaState;
 
 /// Slot 0: `sceDisplayGetVcount`.
 pub const SLOT_VCOUNT: u32 = 0;
@@ -265,7 +265,7 @@ mod tests {
         let mut vfp = [0u32; VFP_ARG_COUNT];
         let mut bytes = vec![0u8; 4096];
         let mut mem = SliceMemory(&mut bytes);
-        let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
         super::super::dispatch(crate::nid::lib::SCE_DISPLAY_USER, func_nid, &mut ctx, st);
         regs[0]
     }

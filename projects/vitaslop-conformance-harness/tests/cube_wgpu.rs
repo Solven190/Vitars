@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use vitaslop_loader as loader;
-use vitaslop_native::{render, CtrlFrame, HostAbi, VitaEnv, Vm, WgpuRenderer, World};
+use vitaslop_native::{software_rasterizer, CtrlFrame, HostAbi, VitaEnv, Vm, WgpuRenderer, World};
 
 const CUBE: &[u8] =
     include_bytes!("../../vitaslop-conformance-suite-vita/cube-src/cube.velf");
@@ -100,7 +100,7 @@ fn cube_renders_on_gpu() {
     // agree closely, not bit-exactly.
     let mid = scenes.len() / 2;
     let gpu = renderer.render_scene(&scenes[mid], WIDTH, HEIGHT, CLEAR);
-    let soft = render::render_scene(&scenes[mid], WIDTH, HEIGHT, CLEAR);
+    let soft = software_rasterizer::render_scene(&scenes[mid], WIDTH, HEIGHT, CLEAR);
     let (gd, sd) = (gpu.drawn_pixels(CLEAR) as f64, soft.drawn_pixels(CLEAR) as f64);
     let ratio = gd / sd;
     eprintln!("mid frame: gpu drew {gd:.0}, software drew {sd:.0}, ratio {ratio:.3}");

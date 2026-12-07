@@ -1266,7 +1266,7 @@ impl State {
             let main_home = self
                 .threads
                 .iter()
-                .find(|t| t.thid == vitaslop_runtime::host::MAIN_THID)
+                .find(|t| t.thid == vitaslop_runtime::host_calls::MAIN_THID)
                 .map(|t| t.home);
             if let Some(m) = main_home {
                 cands.retain(|&w| w != m);
@@ -1908,7 +1908,7 @@ impl State {
 /// Guest words through an engine's view of the shared region, for the host's deferred settles.
 struct Words<'a>(&'a BrowserEngine);
 
-impl vitaslop_runtime::host::GuestWords for Words<'_> {
+impl vitaslop_runtime::host_calls::GuestWords for Words<'_> {
     fn word(&self, addr: u32) -> u32 {
         let mut b = [0u8; 4];
         if self.0.read_mem(addr, &mut b) { u32::from_le_bytes(b) } else { 0 }
@@ -1936,7 +1936,7 @@ fn mirror_word(sh: &Shared, slot: u32) -> Option<usize> {
 /// flip): under SMP the clock advances while other workers' threads run, and a poller reading
 /// it inline must see that without waiting for its own next resume - that is how a pacing loop
 /// on one worker notices the time another worker's work paid for.
-fn publish_words(sh: &Shared, st: &vitaslop_runtime::host::VitaState) -> (u32, u32) {
+fn publish_words(sh: &Shared, st: &vitaslop_runtime::host_calls::VitaState) -> (u32, u32) {
     use vitaslop_runtime::vita::mirror as m;
     use vitaslop_transpiler::abi;
     let s = m::snapshot(st);
@@ -2214,7 +2214,7 @@ async fn helper_loop(sh: &Arc<Shared>, engine: &BrowserEngine, w: usize) {
                 } else {
                     // Woken for the earliest WALL park too (`VitaState::wall_park`): nothing else
                     // expires one while the guest is idle and the run worker presents.
-                    let timeout_ns = match vitaslop_runtime::host::next_wall_park_us() {
+                    let timeout_ns = match vitaslop_runtime::host_calls::next_wall_park_us() {
                         Some(t) => {
                             let now = (abs_ms() * 1000.0) as u64;
                             (t.saturating_sub(now) * 1000).clamp(100_000, 50_000_000) as i64
@@ -2223,7 +2223,7 @@ async fn helper_loop(sh: &Arc<Shared>, engine: &BrowserEngine, w: usize) {
                     };
                     let timeout_ns = if late_waiting { timeout_ns.min(2_000_000) } else { timeout_ns };
                     bell_wait(&sh.bells[w], bell, timeout_ns);
-                    if vitaslop_runtime::host::next_wall_park_us().is_some_and(|t| t <= (abs_ms() * 1000.0) as u64) {
+                    if vitaslop_runtime::host_calls::next_wall_park_us().is_some_and(|t| t <= (abs_ms() * 1000.0) as u64) {
                         sh.state.lock().unwrap().drain(sh, engine);
                     }
                 }
@@ -2450,7 +2450,7 @@ impl SmpRun {
         // region, not its first row (see the function).
         vitaslop_runtime::rtt_writeback::set_whole_region_guard(true);
         // The flip's geometry resolve on the presenter instead of the flipping thread.
-        vitaslop_runtime::host::set_async_flip_resolve(async_resolve());
+        vitaslop_runtime::host_calls::set_async_flip_resolve(async_resolve());
         // The mirror block's address, told to the host once - `SchedCore::new` does the same.
         if let Some(base) = engine.mirror_base() {
             lock_host(&host).set_mirror_base(base);
@@ -2504,10 +2504,10 @@ impl SmpRun {
             };
             let mut st = sh.state.lock().unwrap();
             let home = st.place(workers, main_mask, main_prio);
-            st.mask_of.insert(vitaslop_runtime::host::MAIN_THID, main_mask);
+            st.mask_of.insert(vitaslop_runtime::host_calls::MAIN_THID, main_mask);
             st.add_thread(
                 &sh,
-                vitaslop_runtime::host::MAIN_THID,
+                vitaslop_runtime::host_calls::MAIN_THID,
                 main_prio,
                 home,
                 Birth { entries: entries.iter().map(|e| e & !1).collect(), r: [0; 4], sp: main_sp },
@@ -2669,10 +2669,10 @@ impl SmpRun {
                 let kind = Reflect::get(&d, &JsValue::from_str("type")).ok().and_then(|v| v.as_string());
                 let msg = Reflect::get(&d, &JsValue::from_str("message")).ok().and_then(|v| v.as_string());
                 match kind.as_deref() {
-                    Some("ready") => vitaslop_runtime::host::set_resolver_attached(true),
+                    Some("ready") => vitaslop_runtime::host_calls::set_resolver_attached(true),
                     Some("panic") | Some("error") => {
                         // A dead resolver would hold every sync point for ever: fail loudly.
-                        vitaslop_runtime::host::set_resolver_attached(false);
+                        vitaslop_runtime::host_calls::set_resolver_attached(false);
                         let text = format!("[smp resolver] DIED: {}", msg.unwrap_or_default());
                         web_sys::console::error_1(&JsValue::from_str(&text));
                         let _ = FAILED.set(text);
@@ -2721,7 +2721,7 @@ impl SmpRun {
             "SMP run: {workers} guest worker(s) up; the run worker hosts no guest thread"
         );
         // This engine expires wall parks (drain + idle workers) - `VitaState::wall_park`.
-        vitaslop_runtime::host::set_wall_parks_served(true);
+        vitaslop_runtime::host_calls::set_wall_parks_served(true);
         if late_present() {
             lock_host(&sh.host).state.capture.untaken_frame_limit = Some(LATE_KEEP_FRAMES);
         }
@@ -3351,7 +3351,7 @@ impl SmpRun {
     /// End the run: every worker leaves its loop.
     pub fn stop(&self) {
         self.sh.stop.store(true, Ordering::SeqCst);
-        vitaslop_runtime::host::set_resolver_attached(false);
+        vitaslop_runtime::host_calls::set_resolver_attached(false);
         lock_host(&self.sh.host).async_resolve_handle().stop();
         self.sh.ring_all();
     }
@@ -3359,7 +3359,7 @@ impl SmpRun {
 
 impl Drop for SmpRun {
     fn drop(&mut self) {
-        vitaslop_runtime::host::set_wall_parks_served(false);
+        vitaslop_runtime::host_calls::set_wall_parks_served(false);
         self.stop();
         for w in &self._workers {
             w.terminate();

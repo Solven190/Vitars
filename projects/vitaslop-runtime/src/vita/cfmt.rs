@@ -17,7 +17,7 @@
 //! argument is read). This is a pragmatic subset covering what homebrew logging
 //! uses; it is not the full C99 surface (no wide chars, no `%a`, no `%n`).
 
-use crate::host::GuestCtx;
+use crate::host_calls::GuestCtx;
 
 /// Upper bound on a format string or a `%s` argument we will read from guest
 /// memory, so a missing NUL cannot make us scan the whole address space.
@@ -585,7 +585,7 @@ mod tests {
     //! arm-vita-eabi-gcc output in the hello conformance test.
     use super::*;
     use crate::VFP_ARG_COUNT;
-    use crate::host::{GuestCtx, SliceMemory};
+    use crate::host_calls::{GuestCtx, SliceMemory};
     use vitaslop_transpiler::abi::{REG_COUNT, SP};
 
     /// A typed variadic argument, laid out per AAPCS by [`render`].

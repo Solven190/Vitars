@@ -27,7 +27,7 @@
 //! [`crate::vita::audio::out_output`] does on the output side.
 
 use crate::SvcOutcome;
-use crate::host::{GuestCtx, VitaState};
+use crate::host_calls::{GuestCtx, VitaState};
 use crate::hostcall;
 
 /// `SceAudioInErrorCode` values this surface uses, from `psp2/audioin.h`.

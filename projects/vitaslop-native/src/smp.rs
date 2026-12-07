@@ -195,7 +195,7 @@ pub fn async_resolve() -> bool {
 }
 
 /// A clock every worker reads the same way, in ms - the one handed to the runtime as its HOST
-/// WALL CLOCK (`host::set_host_wall_clock`), which wall parks (the audio output's pacing) and the
+/// WALL CLOCK (`host_calls::set_host_wall_clock`), which wall parks (the audio output's pacing) and the
 /// wall floor are measured on.
 pub fn abs_ms() -> f64 {
     static ORIGIN: OnceLock<Instant> = OnceLock::new();
@@ -458,7 +458,7 @@ impl Shared {
 /// >>> PUBLISH THE GLOBAL WORDS a parallel build reads inline - the vblank count and SA bank as
 /// plain words, the process clock and RTC tick as one atomic 64-bit word each. Returns
 /// `(current thread, reported thread id)`. The browser's `publish_words`.
-fn publish_words(sh: &Shared, st: &vitaslop_runtime::host::VitaState) -> (u32, u32) {
+fn publish_words(sh: &Shared, st: &vitaslop_runtime::host_calls::VitaState) -> (u32, u32) {
     use vitaslop_runtime::vita::mirror as m;
     let s = m::snapshot(st);
     // SAFETY (all four): aligned words inside the mirror block, which lives for the whole run;
@@ -486,7 +486,7 @@ fn publish_words(sh: &Shared, st: &vitaslop_runtime::host::VitaState) -> (u32, u
 /// other workers run.
 struct Words<'a>(&'a WasmtimeEngine<VitaEnv>);
 
-impl vitaslop_runtime::host::GuestWords for Words<'_> {
+impl vitaslop_runtime::host_calls::GuestWords for Words<'_> {
     fn word(&self, addr: u32) -> u32 {
         let mut b = [0u8; 4];
         if self.0.read_guest_into(addr, &mut b) { u32::from_le_bytes(b) } else { 0 }
@@ -604,7 +604,7 @@ impl State {
         }
         if matches!(place_mode(), Place::Apart | Place::Busy | Place::Demand) && cands.len() > 1 {
             let main_home =
-                self.threads.iter().find(|t| t.thid == vitaslop_runtime::host::MAIN_THID).map(|t| t.home);
+                self.threads.iter().find(|t| t.thid == vitaslop_runtime::host_calls::MAIN_THID).map(|t| t.home);
             if let Some(m) = main_home {
                 cands.retain(|&w| w != m);
             }
@@ -1063,7 +1063,7 @@ fn helper_loop(sh: &Arc<Shared>, w: usize) {
                 // Woken for the earliest WALL park too: nothing else expires one while the guest
                 // is idle and the presenter is presenting. 50 ms is only a backstop - every state
                 // change that can give this worker something to do rings it.
-                let timeout = match vitaslop_runtime::host::next_wall_park_us() {
+                let timeout = match vitaslop_runtime::host_calls::next_wall_park_us() {
                     Some(t) => {
                         let now = (abs_ms() * 1000.0) as u64;
                         Duration::from_micros(t.saturating_sub(now).clamp(100, 50_000))
@@ -1071,7 +1071,7 @@ fn helper_loop(sh: &Arc<Shared>, w: usize) {
                     None => Duration::from_millis(50),
                 };
                 sh.bells[w].wait(bell, timeout);
-                if vitaslop_runtime::host::next_wall_park_us().is_some_and(|t| t <= (abs_ms() * 1000.0) as u64) {
+                if vitaslop_runtime::host_calls::next_wall_park_us().is_some_and(|t| t <= (abs_ms() * 1000.0) as u64) {
                     sh.state.lock().unwrap().drain(sh);
                 }
             }
@@ -1192,8 +1192,8 @@ impl SmpRun {
         }
         // The runtime measures wall parks and the wall floor on this clock, and this engine serves
         // the parks (an idle worker wakes for the earliest one).
-        vitaslop_runtime::host::set_host_wall_clock(abs_ms);
-        vitaslop_runtime::host::set_wall_parks_served(true);
+        vitaslop_runtime::host_calls::set_host_wall_clock(abs_ms);
+        vitaslop_runtime::host_calls::set_wall_parks_served(true);
         // Guest threads run while the presenter writes render targets back: check the whole
         // region, not its first row (see the function) - as the browser's parallel run does.
         vitaslop_runtime::rtt_writeback::set_whole_region_guard(true);
@@ -1229,7 +1229,7 @@ impl SmpRun {
             let home = st.place(workers, main_mask, main_prio);
             st.add_thread(
                 &sh,
-                vitaslop_runtime::host::MAIN_THID,
+                vitaslop_runtime::host_calls::MAIN_THID,
                 main_prio,
                 home,
                 Birth { entries: entries.iter().map(|e| e & !1).collect(), r: args, sp: main_sp },
@@ -1245,18 +1245,18 @@ impl SmpRun {
         // every set was still proven inline (wun8: unchanged 39 ms of `sceGxmDraw` a frame). A
         // job queued before its loop starts waits in the queue.
         let resolver = if async_resolve() {
-            vitaslop_runtime::host::set_async_flip_resolve(true);
-            vitaslop_runtime::host::set_resolver_attached(true);
+            vitaslop_runtime::host_calls::set_async_flip_resolve(true);
+            vitaslop_runtime::host_calls::set_resolver_attached(true);
             let sh = sh.clone();
             let j = std::thread::Builder::new()
                 .name("vitaslop-resolver".into())
                 .spawn(move || {
                     let handles = sh.lock_host().resolver_handles();
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        sh.engine.with_guest_view(|mem, base| vitaslop_runtime::host::run_resolver(handles, mem, base))
+                        sh.engine.with_guest_view(|mem, base| vitaslop_runtime::host_calls::run_resolver(handles, mem, base))
                     }));
                     if let Err(p) = r {
-                        vitaslop_runtime::host::set_resolver_attached(false);
+                        vitaslop_runtime::host_calls::set_resolver_attached(false);
                         let why = p
                             .downcast_ref::<String>()
                             .cloned()
@@ -1387,7 +1387,7 @@ impl SmpRun {
             st.preempt_prio,
             calls,
             waited,
-            vitaslop_runtime::host::deferral_report()
+            vitaslop_runtime::host_calls::deferral_report()
         )
     }
 
@@ -1428,7 +1428,7 @@ impl SmpRun {
             (h.take_flip_resolve_job(), h.async_resolve_handle())
         };
         if let Some(job) = taken {
-            self.sh.engine.with_guest_view(|mem, base| vitaslop_runtime::host::compute_flip_resolve_job(job, mem, base));
+            self.sh.engine.with_guest_view(|mem, base| vitaslop_runtime::host_calls::compute_flip_resolve_job(job, mem, base));
         }
         post.wait_idle();
         self.sh.engine.with_guest_view(|mem, base| self.sh.lock_host().apply_posted_resolve(mem, base));
@@ -1501,16 +1501,16 @@ impl Drop for SmpRun {
         let newest = RUN_GEN.load(Ordering::SeqCst) == self.generation;
         if let Some(j) = self.resolver.take() {
             if newest {
-                vitaslop_runtime::host::set_resolver_attached(false);
+                vitaslop_runtime::host_calls::set_resolver_attached(false);
             }
             self.sh.lock_host().async_resolve_handle().stop();
             let _ = j.join();
             if newest {
-                vitaslop_runtime::host::set_async_flip_resolve(false);
+                vitaslop_runtime::host_calls::set_async_flip_resolve(false);
             }
         }
         if newest {
-            vitaslop_runtime::host::set_wall_parks_served(false);
+            vitaslop_runtime::host_calls::set_wall_parks_served(false);
         }
     }
 }
@@ -1535,7 +1535,7 @@ impl crate::threaded::SmpOps<VitaEnv> for SmpRun {
     fn guest_region(&self) -> (u32, usize) {
         self.sh.engine.region()
     }
-    fn with_host_words_dyn(&mut self, f: &mut dyn FnMut(&mut VitaEnv, &mut dyn vitaslop_runtime::host::GuestWords)) {
+    fn with_host_words_dyn(&mut self, f: &mut dyn FnMut(&mut VitaEnv, &mut dyn vitaslop_runtime::host_calls::GuestWords)) {
         let mut host = self.sh.lock_host();
         let mut words = Words(&self.sh.engine);
         f(&mut host, &mut words);

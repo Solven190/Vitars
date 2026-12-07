@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 use vitaslop_loader as loader;
 use vitaslop_native::{DeterministicWorld, GeneralRenderer, HostAbi, VitaEnv, Vm};
-use vitaslop_runtime::render::{render_scene, Framebuffer};
+use vitaslop_runtime::software_rasterizer::{render_scene, Framebuffer};
 
 const GXMTRI: &[u8] = include_bytes!("../../vitaslop-conformance-suite-vita/gxmtri-src/gxmtri.velf");
 

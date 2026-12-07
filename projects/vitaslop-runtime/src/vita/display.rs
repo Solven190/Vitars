@@ -3,7 +3,7 @@
 //! presented framebuffer address.
 
 use crate::SvcOutcome;
-use crate::host::{GuestCtx, Ptr, VitaState};
+use crate::host_calls::{GuestCtx, Ptr, VitaState};
 use crate::hostcall;
 
 /// The virtual duration of one display vblank interval at 60 Hz, in microseconds.
@@ -264,7 +264,7 @@ fn report_geometry_once(pitch: u32, fmt: u32, w: u32, h: u32) {
     if !seen.lock().unwrap().insert((pitch, fmt, w, h)) {
         return;
     }
-    let note = if w == crate::host::VitaState::PANEL_W && h == crate::host::VitaState::PANEL_H {
+    let note = if w == crate::host_calls::VitaState::PANEL_W && h == crate::host_calls::VitaState::PANEL_H {
         "the full panel, so nothing is scaled"
     } else {
         "NOT THE PANEL - the display controller stretches this onto 960x544, so the frame is rendered at this size and scaled up to present. Everything in it, text included, carries only this much detail"

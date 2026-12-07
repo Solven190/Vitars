@@ -7,7 +7,9 @@
 use std::sync::Arc;
 
 use pollster::block_on;
-use vitaslop_platform::gpu::{depth_format, CubeRenderer};
+use vitaslop_gpu::{
+    depth_format, CubeRenderer,
+};
 use vitaslop_runtime::capture::Scene;
 use winit::window::Window;
 
@@ -56,7 +58,7 @@ impl Gfx {
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("vitaslop-desktop"),
             required_features: wgpu::Features::empty(),
-            required_limits: vitaslop_platform::gpu::device_limits(&adapter),
+            required_limits: vitaslop_gpu::device_limits(&adapter),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::default(),
             trace: wgpu::Trace::Off,

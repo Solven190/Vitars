@@ -9,9 +9,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use vitaslop_runtime::ingest::Error;
-use vitaslop_runtime::ingest::pipeline::{DUMP_MAGIC, DUMP_MANIFEST};
-use vitaslop_runtime::ingest::stream::{self, ByteSource, DumpSink};
+use vitaslop_ingest::Error;
+use vitaslop_ingest::pipeline::{DUMP_MAGIC, DUMP_MANIFEST};
+use vitaslop_ingest::stream::{self, ByteSource, DumpSink};
 
 /// A directory (or a set of files) as a ByteSource, read with `std::fs`.
 pub struct DirSource {

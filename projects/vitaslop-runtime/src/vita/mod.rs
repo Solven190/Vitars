@@ -48,7 +48,7 @@ pub mod touch;
 pub mod video;
 pub mod voice;
 
-use crate::host::{GuestCtx, HttpSwitch, VitaState};
+use crate::host_calls::{GuestCtx, HttpSwitch, VitaState};
 use crate::nid::{
     atomic as at_nid, audio as audio_nid, audiodec as ad_nid, audioin as audioin_nid,
     avplayer as avp_nid, coredump as cd_nid, ctrl as ctrl_nid, dbg as dbg_nid, display as display_nid,
@@ -278,7 +278,7 @@ pub fn smp_forwarded(func_nid: u32, storage_on_workers: bool) -> bool {
     if name.contains("Dialog") {
         return false;
     }
-    // The system/app PARAMETER getters answer constants (`services::apputil_*_param_get_*`) -
+    // The system/app PARAMETER getters answer constants (`services::app_util::apputil_*_param_get_*`) -
     // no state, no file, no JavaScript - and a title may poll them every frame: MEASURED a fighting
     // title (`sw25r`) 96 forwards a window of `sceAppUtilSystemParamGetInt`.
     if name.starts_with("sceAppUtilSystemParam") || name.starts_with("sceAppUtilAppParam") {
@@ -294,7 +294,7 @@ pub fn smp_forwarded(func_nid: u32, storage_on_workers: bool) -> bool {
 }
 
 /// The forwarded calls whose route is decided per CALL rather than per NID: the scheduler asks
-/// [`crate::host::VitaEnv::smp_call_is_self_contained`] under the host lock, runs the call
+/// [`crate::host_calls::VitaEnv::smp_call_is_self_contained`] under the host lock, runs the call
 /// locally when it says so, and forwards it otherwise.
 ///
 /// `sceAudiodecDecode` serves two codecs under one NID: AT9 (pure Rust) and a movie's AAC (the
@@ -848,7 +848,7 @@ fn no_inline_reserve() -> bool {
 ///
 /// Not a knob of its own - it is the diagnostic that fills a freshly reserved vertex buffer
 /// with a quiet NaN so a lane the guest never wrote is distinguishable from one it wrote
-/// zero into (`crate::host::poison_uniform_buffer`). An inlined call never reaches the host,
+/// zero into (`crate::host_calls::poison_uniform_buffer`). An inlined call never reaches the host,
 /// so the fill would simply stop happening and the instrument would report "the guest wrote
 /// every lane" for every draw - an instrument whose failure imitates its subject
 /// [[vitaslop-instrument-failure-imitating-its-subject]]. So the form is withheld while the
@@ -1186,7 +1186,7 @@ fn parse_frame_window(spec: &str) -> (u64, u64) {
 ///
 /// A "pointer" here is any value inside the guest address space; that over-selects (a
 /// large integer looks like one), so the dump is EVIDENCE, never a decoded signature.
-fn describe_call_args(ctx: &mut crate::host::GuestCtx) -> String {
+fn describe_call_args(ctx: &mut crate::host_calls::GuestCtx) -> String {
     use core::fmt::Write;
     let base = ctx.base;
     let lo = base;
@@ -1225,7 +1225,7 @@ fn describe_call_args(ctx: &mut crate::host::GuestCtx) -> String {
 /// image and odd. That is not a real unwind (a saved data word can look like one), but it
 /// is enough to name the code path that made a call, which is the whole question when a
 /// title asks for something absurd.
-pub fn guest_return_trail(ctx: &crate::host::GuestCtx, words: u32) -> String {
+pub fn guest_return_trail(ctx: &crate::host_calls::GuestCtx, words: u32) -> String {
     let sp = ctx.regs[13];
     let lo = ctx.base;
     let hi = ctx.base.saturating_add(0x0200_0000);
@@ -1581,7 +1581,7 @@ fn dispatch_inner(
             "call"
         );
     }
-    crate::host::VitaState::watch_guest_range_changes(
+    crate::host_calls::VitaState::watch_guest_range_changes(
         ctx,
         st.cur_frame(),
         Some((st.current_thread() as u32, ctx.regs[14], func_nid)),
@@ -1742,9 +1742,9 @@ fn dispatch_inner(
         // The handler is recorded, never invoked (see `vita::services`): no
         // coredump is ever taken here, so the user-data append always reports that
         // no capture is active.
-        cd_nid::REGISTER_COREDUMP_HANDLER => cont!(services::register_coredump_handler(ctx, st)),
-        cd_nid::UNREGISTER_COREDUMP_HANDLER => cont!(services::unregister_coredump_handler(ctx, st)),
-        cd_nid::WRITE_USER_DATA => cont!(services::write_user_data(ctx, st)),
+        cd_nid::REGISTER_COREDUMP_HANDLER => cont!(services::coredump::register_coredump_handler(ctx, st)),
+        cd_nid::UNREGISTER_COREDUMP_HANDLER => cont!(services::coredump::unregister_coredump_handler(ctx, st)),
+        cd_nid::WRITE_USER_DATA => cont!(services::coredump::write_user_data(ctx, st)),
         lk_nid::GET_RW_LOCK_INFO => cont!(sync::get_rwlock_info(ctx, st)),
         lk_nid::SEND_MSG_PIPE | lk_nid::TRY_SEND_MSG_PIPE => cont!(libkernel::msg_pipe_send(ctx, st)),
         lk_nid::RECEIVE_MSG_PIPE => libkernel::msg_pipe_receive(ctx, st, false),
@@ -1865,45 +1865,45 @@ fn dispatch_inner(
         // --- net: BSD sockets, modelled OFFLINE (see `vita::net`) ---------------
         // --- SceMotion: a device AT REST, flat. The two sampling switches are real
         // state because the getter reads them back; the poses are what "at rest" is.
-        sv_nid::MOTION_GET_SENSOR_STATE => cont!(services::motion_get_sensor_state(ctx, st)),
+        sv_nid::MOTION_GET_SENSOR_STATE => cont!(services::motion::motion_get_sensor_state(ctx, st)),
         sv_nid::MOTION_GET_MAGNETOMETER_STATE => {
-            cont!(services::motion_get_magnetometer_state(ctx, st))
+            cont!(services::motion::motion_get_magnetometer_state(ctx, st))
         }
-        sv_nid::MOTION_MAGNETOMETER_ON => cont!(services::motion_magnetometer_set(ctx, st, true)),
-        sv_nid::MOTION_MAGNETOMETER_OFF => cont!(services::motion_magnetometer_set(ctx, st, false)),
-        sv_nid::MOTION_RESET => cont!(services::motion_reset(ctx, st)),
-        sv_nid::MOTION_SET_ANGLE_THRESHOLD => cont!(services::motion_set_angle_threshold(ctx, st)),
-        sv_nid::MOTION_GET_ANGLE_THRESHOLD => cont!(services::motion_get_angle_threshold(ctx, st)),
-        sv_nid::APP_MGR_GET_BUDGET_INFO => cont!(services::app_mgr_get_budget_info(ctx, st)),
-        sv_nid::SHARED_FB_OPEN => cont!(services::shared_fb_open(ctx, st)),
-        sv_nid::SHARED_FB_BEGIN | sv_nid::SHARED_FB_GET_INFO => cont!(services::shared_fb_info(ctx, st)),
+        sv_nid::MOTION_MAGNETOMETER_ON => cont!(services::motion::motion_magnetometer_set(ctx, st, true)),
+        sv_nid::MOTION_MAGNETOMETER_OFF => cont!(services::motion::motion_magnetometer_set(ctx, st, false)),
+        sv_nid::MOTION_RESET => cont!(services::motion::motion_reset(ctx, st)),
+        sv_nid::MOTION_SET_ANGLE_THRESHOLD => cont!(services::motion::motion_set_angle_threshold(ctx, st)),
+        sv_nid::MOTION_GET_ANGLE_THRESHOLD => cont!(services::motion::motion_get_angle_threshold(ctx, st)),
+        sv_nid::APP_MGR_GET_BUDGET_INFO => cont!(services::appmgr::app_mgr_get_budget_info(ctx, st)),
+        sv_nid::SHARED_FB_OPEN => cont!(services::shared_fb::shared_fb_open(ctx, st)),
+        sv_nid::SHARED_FB_BEGIN | sv_nid::SHARED_FB_GET_INFO => cont!(services::shared_fb::shared_fb_info(ctx, st)),
         // The shared framebuffer's End IS the title's present: it is what
         // `sceGxmDisplayQueueAddEntry` is to a title that owns its buffers, so it
         // closes the frame the same way (the scheduler's frame boundary, the clock's
         // per-frame top-up, the input script's frame count). Without it a SceSharedFb title
         // never flips: it runs unpaced, and a frame-bounded run never ends.
         sv_nid::SHARED_FB_END => {
-            services::shared_fb_end(ctx, st);
+            services::shared_fb::shared_fb_end(ctx, st);
             SvcOutcome::Flip
         }
-        sv_nid::SHARED_FB_CLOSE => cont!(services::shared_fb_close(ctx, st)),
-        sv_nid::POWER_SET_ARM_CLOCK => cont!(services::power_set_clock(ctx, st, 0)),
-        sv_nid::POWER_SET_BUS_CLOCK => cont!(services::power_set_clock(ctx, st, 1)),
-        sv_nid::POWER_SET_GPU_CLOCK => cont!(services::power_set_clock(ctx, st, 2)),
-        sv_nid::POWER_SET_GPU_XBAR_CLOCK => cont!(services::power_set_clock(ctx, st, 3)),
-        sv_nid::POWER_GET_ARM_CLOCK => cont!(services::power_get_clock(ctx, st, 0)),
+        sv_nid::SHARED_FB_CLOSE => cont!(services::shared_fb::shared_fb_close(ctx, st)),
+        sv_nid::POWER_SET_ARM_CLOCK => cont!(services::power::power_set_clock(ctx, st, 0)),
+        sv_nid::POWER_SET_BUS_CLOCK => cont!(services::power::power_set_clock(ctx, st, 1)),
+        sv_nid::POWER_SET_GPU_CLOCK => cont!(services::power::power_set_clock(ctx, st, 2)),
+        sv_nid::POWER_SET_GPU_XBAR_CLOCK => cont!(services::power::power_set_clock(ctx, st, 3)),
+        sv_nid::POWER_GET_ARM_CLOCK => cont!(services::power::power_get_clock(ctx, st, 0)),
         sv_nid::POWER_IS_POWER_ONLINE | sv_nid::POWER_IS_BATTERY_EXIST => {
-            cont!(services::power_state(ctx, services::POWER_YES))
+            cont!(services::power::power_state(ctx, services::power::POWER_YES))
         }
         sv_nid::POWER_IS_BATTERY_CHARGING | sv_nid::POWER_IS_LOW_BATTERY | sv_nid::POWER_IS_SUSPEND_REQUIRED => {
-            cont!(services::power_state(ctx, services::POWER_NO))
+            cont!(services::power::power_state(ctx, services::power::POWER_NO))
         }
-        sv_nid::POWER_GET_BATTERY_LIFE_PERCENT => cont!(services::power_state(ctx, services::POWER_FULL_PERCENT)),
-        sv_nid::POWER_SET_USING_WIRELESS => cont!(services::power_using_wireless(ctx, st, true)),
-        sv_nid::POWER_GET_USING_WIRELESS => cont!(services::power_using_wireless(ctx, st, false)),
-        sv_nid::POWER_GET_BUS_CLOCK => cont!(services::power_get_clock(ctx, st, 1)),
-        sv_nid::POWER_GET_GPU_CLOCK => cont!(services::power_get_clock(ctx, st, 2)),
-        sv_nid::POWER_GET_GPU_XBAR_CLOCK => cont!(services::power_get_clock(ctx, st, 3)),
+        sv_nid::POWER_GET_BATTERY_LIFE_PERCENT => cont!(services::power::power_state(ctx, services::power::POWER_FULL_PERCENT)),
+        sv_nid::POWER_SET_USING_WIRELESS => cont!(services::power::power_using_wireless(ctx, st, true)),
+        sv_nid::POWER_GET_USING_WIRELESS => cont!(services::power::power_using_wireless(ctx, st, false)),
+        sv_nid::POWER_GET_BUS_CLOCK => cont!(services::power::power_get_clock(ctx, st, 1)),
+        sv_nid::POWER_GET_GPU_CLOCK => cont!(services::power::power_get_clock(ctx, st, 2)),
+        sv_nid::POWER_GET_GPU_XBAR_CLOCK => cont!(services::power::power_get_clock(ctx, st, 3)),
 
         // --- SceLibXml (DOM): a real parser over a host-side node arena. See
         // `sce_xml` for how the C++ object layouts were established and why the
@@ -2109,73 +2109,73 @@ fn dispatch_inner(
         // --- SceLibJson: the C++ JSON library (handlers in `services`). The
         // objects live in guest memory; see the layout comment at the top of
         // the Json section in `services`.
-        json_nid::MEM_ALLOCATOR_CTOR => cont!(services::json_mem_allocator_ctor(ctx, st)),
-        json_nid::MEM_ALLOCATOR_DTOR => cont!(services::json_mem_allocator_dtor(ctx, st)),
+        json_nid::MEM_ALLOCATOR_CTOR => cont!(services::json::json_mem_allocator_ctor(ctx, st)),
+        json_nid::MEM_ALLOCATOR_DTOR => cont!(services::json::json_mem_allocator_dtor(ctx, st)),
         json_nid::MEM_ALLOCATOR_NOTIFY_ERROR => {
-            cont!(services::json_mem_allocator_notify_error(ctx, st))
+            cont!(services::json::json_mem_allocator_notify_error(ctx, st))
         }
-        json_nid::INITIALIZER_CTOR => cont!(services::json_initializer_ctor(ctx, st)),
-        json_nid::INITIALIZER_DTOR => cont!(services::json_initializer_dtor(ctx, st)),
-        json_nid::INITIALIZER_INITIALIZE => cont!(services::json_initializer_initialize(ctx, st)),
-        json_nid::INITIALIZER_TERMINATE => cont!(services::json_initializer_terminate(ctx, st)),
-        json_nid::STRING_CTOR => cont!(services::json_string_ctor(ctx, st)),
-        json_nid::STRING_CTOR_CSTR => cont!(services::json_string_ctor_cstr(ctx, st)),
-        json_nid::STRING_DTOR => cont!(services::json_string_dtor(ctx, st)),
-        json_nid::STRING_ASSIGN => cont!(services::json_string_assign(ctx, st)),
-        json_nid::STRING_C_STR => cont!(services::json_string_c_str(ctx, st)),
-        json_nid::STRING_LENGTH => cont!(services::json_string_length(ctx, st)),
-        json_nid::STRING_SIZE => cont!(services::json_string_size(ctx, st)),
-        json_nid::STRING_COMPARE_CSTR => cont!(services::json_string_compare(ctx, st)),
-        json_nid::VALUE_CTOR => cont!(services::json_value_ctor(ctx, st)),
-        json_nid::VALUE_CTOR_I64 => cont!(services::json_value_ctor_i64(ctx, st)),
-        json_nid::VALUE_CTOR_STRING => cont!(services::json_value_ctor_string(ctx, st)),
-        json_nid::VALUE_CTOR_ARRAY => cont!(services::json_value_ctor_array(ctx, st)),
-        json_nid::VALUE_CTOR_OBJECT => cont!(services::json_value_ctor_object(ctx, st)),
-        json_nid::VALUE_DTOR => cont!(services::json_value_dtor(ctx, st)),
-        json_nid::VALUE_ASSIGN => cont!(services::json_value_assign(ctx, st)),
-        json_nid::VALUE_CLEAR => cont!(services::json_value_clear(ctx, st)),
-        json_nid::VALUE_SET_TYPE => cont!(services::json_value_set_type(ctx, st)),
-        json_nid::VALUE_SET_OBJECT => cont!(services::json_value_set_object(ctx, st)),
+        json_nid::INITIALIZER_CTOR => cont!(services::json::json_initializer_ctor(ctx, st)),
+        json_nid::INITIALIZER_DTOR => cont!(services::json::json_initializer_dtor(ctx, st)),
+        json_nid::INITIALIZER_INITIALIZE => cont!(services::json::json_initializer_initialize(ctx, st)),
+        json_nid::INITIALIZER_TERMINATE => cont!(services::json::json_initializer_terminate(ctx, st)),
+        json_nid::STRING_CTOR => cont!(services::json::json_string_ctor(ctx, st)),
+        json_nid::STRING_CTOR_CSTR => cont!(services::json::json_string_ctor_cstr(ctx, st)),
+        json_nid::STRING_DTOR => cont!(services::json::json_string_dtor(ctx, st)),
+        json_nid::STRING_ASSIGN => cont!(services::json::json_string_assign(ctx, st)),
+        json_nid::STRING_C_STR => cont!(services::json::json_string_c_str(ctx, st)),
+        json_nid::STRING_LENGTH => cont!(services::json::json_string_length(ctx, st)),
+        json_nid::STRING_SIZE => cont!(services::json::json_string_size(ctx, st)),
+        json_nid::STRING_COMPARE_CSTR => cont!(services::json::json_string_compare(ctx, st)),
+        json_nid::VALUE_CTOR => cont!(services::json::json_value_ctor(ctx, st)),
+        json_nid::VALUE_CTOR_I64 => cont!(services::json::json_value_ctor_i64(ctx, st)),
+        json_nid::VALUE_CTOR_STRING => cont!(services::json::json_value_ctor_string(ctx, st)),
+        json_nid::VALUE_CTOR_ARRAY => cont!(services::json::json_value_ctor_array(ctx, st)),
+        json_nid::VALUE_CTOR_OBJECT => cont!(services::json::json_value_ctor_object(ctx, st)),
+        json_nid::VALUE_DTOR => cont!(services::json::json_value_dtor(ctx, st)),
+        json_nid::VALUE_ASSIGN => cont!(services::json::json_value_assign(ctx, st)),
+        json_nid::VALUE_CLEAR => cont!(services::json::json_value_clear(ctx, st)),
+        json_nid::VALUE_SET_TYPE => cont!(services::json::json_value_set_type(ctx, st)),
+        json_nid::VALUE_SET_OBJECT => cont!(services::json::json_value_set_object(ctx, st)),
         json_nid::VALUE_SET_NULL_ACCESS_CALLBACK => {
-            cont!(services::json_value_set_null_access_callback(ctx, st))
+            cont!(services::json::json_value_set_null_access_callback(ctx, st))
         }
-        json_nid::VALUE_GET_TYPE => cont!(services::json_value_get_type(ctx, st)),
-        json_nid::VALUE_COUNT => cont!(services::json_value_count(ctx, st)),
-        json_nid::VALUE_GET_BOOLEAN => cont!(services::json_value_get_boolean(ctx, st)),
-        json_nid::VALUE_GET_INTEGER => cont!(services::json_value_get_integer(ctx, st)),
-        json_nid::VALUE_GET_UINTEGER => cont!(services::json_value_get_uinteger(ctx, st)),
-        json_nid::VALUE_GET_STRING => cont!(services::json_value_get_string(ctx, st)),
-        json_nid::VALUE_GET_ARRAY => cont!(services::json_value_get_array(ctx, st)),
-        json_nid::VALUE_GET_OBJECT => cont!(services::json_value_get_object(ctx, st)),
-        json_nid::VALUE_TO_STRING => cont!(services::json_value_to_string(ctx, st)),
-        json_nid::VALUE_SERIALIZE => cont!(services::json_value_serialize(ctx, st)),
-        json_nid::VALUE_INDEX_UINT => cont!(services::json_value_index_uint(ctx, st)),
-        json_nid::VALUE_INDEX_CSTR => cont!(services::json_value_index_cstr(ctx, st)),
-        json_nid::ARRAY_CTOR => cont!(services::json_array_ctor(ctx, st)),
-        json_nid::ARRAY_DTOR => cont!(services::json_array_dtor(ctx, st)),
-        json_nid::ARRAY_BEGIN => cont!(services::json_array_begin(ctx, st)),
-        json_nid::ARRAY_END => cont!(services::json_array_end(ctx, st)),
-        json_nid::ARRAY_SIZE => cont!(services::json_array_size(ctx, st)),
-        json_nid::ARRAY_PUSH_BACK => cont!(services::json_array_push_back(ctx, st)),
-        json_nid::ARRAY_ITER_DTOR => cont!(services::json_array_iter_dtor(ctx, st)),
-        json_nid::ARRAY_ITER_INC => cont!(services::json_array_iter_inc(ctx, st)),
-        json_nid::ARRAY_ITER_NE => cont!(services::json_array_iter_ne(ctx, st)),
-        json_nid::ARRAY_ITER_DEREF => cont!(services::json_array_iter_deref(ctx, st)),
-        json_nid::ARRAY_ITER_ARROW => cont!(services::json_array_iter_arrow(ctx, st)),
-        json_nid::OBJECT_CTOR => cont!(services::json_object_ctor(ctx, st)),
-        json_nid::OBJECT_CTOR_COPY => cont!(services::json_object_ctor_copy(ctx, st)),
-        json_nid::OBJECT_DTOR => cont!(services::json_object_dtor(ctx, st)),
-        json_nid::OBJECT_ASSIGN => cont!(services::json_object_assign(ctx, st)),
-        json_nid::OBJECT_BEGIN => cont!(services::json_object_begin(ctx, st)),
-        json_nid::OBJECT_END => cont!(services::json_object_end(ctx, st)),
-        json_nid::OBJECT_INDEX => cont!(services::json_object_index(ctx, st)),
-        json_nid::OBJECT_ITER_CTOR => cont!(services::json_object_iter_ctor(ctx, st)),
-        json_nid::OBJECT_ITER_DTOR => cont!(services::json_object_iter_dtor(ctx, st)),
-        json_nid::OBJECT_ITER_ASSIGN => cont!(services::json_object_iter_assign(ctx, st)),
-        json_nid::OBJECT_ITER_INC => cont!(services::json_object_iter_inc(ctx, st)),
-        json_nid::OBJECT_ITER_NE => cont!(services::json_object_iter_ne(ctx, st)),
-        json_nid::OBJECT_ITER_ARROW => cont!(services::json_object_iter_arrow(ctx, st)),
-        json_nid::PARSER_PARSE_BUF => cont!(services::json_parser_parse(ctx, st)),
+        json_nid::VALUE_GET_TYPE => cont!(services::json::json_value_get_type(ctx, st)),
+        json_nid::VALUE_COUNT => cont!(services::json::json_value_count(ctx, st)),
+        json_nid::VALUE_GET_BOOLEAN => cont!(services::json::json_value_get_boolean(ctx, st)),
+        json_nid::VALUE_GET_INTEGER => cont!(services::json::json_value_get_integer(ctx, st)),
+        json_nid::VALUE_GET_UINTEGER => cont!(services::json::json_value_get_uinteger(ctx, st)),
+        json_nid::VALUE_GET_STRING => cont!(services::json::json_value_get_string(ctx, st)),
+        json_nid::VALUE_GET_ARRAY => cont!(services::json::json_value_get_array(ctx, st)),
+        json_nid::VALUE_GET_OBJECT => cont!(services::json::json_value_get_object(ctx, st)),
+        json_nid::VALUE_TO_STRING => cont!(services::json::json_value_to_string(ctx, st)),
+        json_nid::VALUE_SERIALIZE => cont!(services::json::json_value_serialize(ctx, st)),
+        json_nid::VALUE_INDEX_UINT => cont!(services::json::json_value_index_uint(ctx, st)),
+        json_nid::VALUE_INDEX_CSTR => cont!(services::json::json_value_index_cstr(ctx, st)),
+        json_nid::ARRAY_CTOR => cont!(services::json::json_array_ctor(ctx, st)),
+        json_nid::ARRAY_DTOR => cont!(services::json::json_array_dtor(ctx, st)),
+        json_nid::ARRAY_BEGIN => cont!(services::json::json_array_begin(ctx, st)),
+        json_nid::ARRAY_END => cont!(services::json::json_array_end(ctx, st)),
+        json_nid::ARRAY_SIZE => cont!(services::json::json_array_size(ctx, st)),
+        json_nid::ARRAY_PUSH_BACK => cont!(services::json::json_array_push_back(ctx, st)),
+        json_nid::ARRAY_ITER_DTOR => cont!(services::json::json_array_iter_dtor(ctx, st)),
+        json_nid::ARRAY_ITER_INC => cont!(services::json::json_array_iter_inc(ctx, st)),
+        json_nid::ARRAY_ITER_NE => cont!(services::json::json_array_iter_ne(ctx, st)),
+        json_nid::ARRAY_ITER_DEREF => cont!(services::json::json_array_iter_deref(ctx, st)),
+        json_nid::ARRAY_ITER_ARROW => cont!(services::json::json_array_iter_arrow(ctx, st)),
+        json_nid::OBJECT_CTOR => cont!(services::json::json_object_ctor(ctx, st)),
+        json_nid::OBJECT_CTOR_COPY => cont!(services::json::json_object_ctor_copy(ctx, st)),
+        json_nid::OBJECT_DTOR => cont!(services::json::json_object_dtor(ctx, st)),
+        json_nid::OBJECT_ASSIGN => cont!(services::json::json_object_assign(ctx, st)),
+        json_nid::OBJECT_BEGIN => cont!(services::json::json_object_begin(ctx, st)),
+        json_nid::OBJECT_END => cont!(services::json::json_object_end(ctx, st)),
+        json_nid::OBJECT_INDEX => cont!(services::json::json_object_index(ctx, st)),
+        json_nid::OBJECT_ITER_CTOR => cont!(services::json::json_object_iter_ctor(ctx, st)),
+        json_nid::OBJECT_ITER_DTOR => cont!(services::json::json_object_iter_dtor(ctx, st)),
+        json_nid::OBJECT_ITER_ASSIGN => cont!(services::json::json_object_iter_assign(ctx, st)),
+        json_nid::OBJECT_ITER_INC => cont!(services::json::json_object_iter_inc(ctx, st)),
+        json_nid::OBJECT_ITER_NE => cont!(services::json::json_object_iter_ne(ctx, st)),
+        json_nid::OBJECT_ITER_ARROW => cont!(services::json::json_object_iter_arrow(ctx, st)),
+        json_nid::PARSER_PARSE_BUF => cont!(services::json::json_parser_parse(ctx, st)),
 
         // --- SceHttp, offline: a real local object graph, and one call that reports
         // the link being down. See `http` for why the send is the one that fails.
@@ -2428,12 +2428,12 @@ fn dispatch_inner(
         gxm_nid::RESERVE_VERTEX_DEFAULT_UNIFORM_BUFFER => cont!(gxm::reserve_vertex_uniforms(ctx, st)),
         gxm_nid::SET_VERTEX_DEFAULT_UNIFORM_BUFFER => {
             let buf = ctx.arg(1);
-            st.set_default_uniform_buffer(ctx, crate::host::ProgramStage::Vertex, buf);
+            st.set_default_uniform_buffer(ctx, crate::host_calls::ProgramStage::Vertex, buf);
             cont!(ctx.ret(0))
         }
         gxm_nid::SET_FRAGMENT_DEFAULT_UNIFORM_BUFFER => {
             let buf = ctx.arg(1);
-            st.set_default_uniform_buffer(ctx, crate::host::ProgramStage::Fragment, buf);
+            st.set_default_uniform_buffer(ctx, crate::host_calls::ProgramStage::Fragment, buf);
             cont!(ctx.ret(0))
         }
         gxm_nid::RESERVE_FRAGMENT_DEFAULT_UNIFORM_BUFFER => cont!(gxm::reserve_fragment_uniforms(ctx, st)),
@@ -2970,187 +2970,187 @@ fn dispatch_inner(
         pm_nid::GET_REMOTE_PROCESS_TIME => libkernel::get_remote_process_time(ctx, st),
 
         // --- services: sysmodule / net / http / np / rtc / apputil / touch -----
-        sv_nid::SYSMODULE_IS_LOADED => cont!(services::sysmodule_is_loaded(ctx, st)),
-        sv_nid::NET_CTL_INET_GET_STATE => cont!(services::netctl_inet_get_state(ctx, st)),
-        sv_nid::NET_CTL_INET_GET_INFO => cont!(services::netctl_inet_get_info(ctx, st)),
-        sv_nid::NET_CTL_INET_REGISTER_CALLBACK => cont!(services::netctl_register_callback(ctx, st)),
-        sv_nid::NET_CTL_CHECK_CALLBACK => cont!(services::net_check_callback(ctx, st)),
+        sv_nid::SYSMODULE_IS_LOADED => cont!(services::sysmodule::sysmodule_is_loaded(ctx, st)),
+        sv_nid::NET_CTL_INET_GET_STATE => cont!(services::netctl::netctl_inet_get_state(ctx, st)),
+        sv_nid::NET_CTL_INET_GET_INFO => cont!(services::netctl::netctl_inet_get_info(ctx, st)),
+        sv_nid::NET_CTL_INET_REGISTER_CALLBACK => cont!(services::netctl::netctl_register_callback(ctx, st)),
+        sv_nid::NET_CTL_CHECK_CALLBACK => cont!(services::netctl::net_check_callback(ctx, st)),
         sv_nid::NP_REGISTER_SERVICE_STATE_CALLBACK => {
-            cont!(services::np_register_service_state_callback(ctx, st))
+            cont!(services::np::np_register_service_state_callback(ctx, st))
         }
-        sv_nid::NP_CHECK_CALLBACK => cont!(services::np_check_callback(ctx, st)),
+        sv_nid::NP_CHECK_CALLBACK => cont!(services::np::np_check_callback(ctx, st)),
         sv_nid::NP_BASIC_GET_FRIEND_LIST_ENTRY_COUNT => {
-            cont!(services::np_basic_get_friend_list_entry_count(ctx, st))
+            cont!(services::np::np_basic_get_friend_list_entry_count(ctx, st))
         }
-        sv_nid::RTC_GET_CURRENT_CLOCK => cont!(services::rtc_get_current_clock(ctx, st)),
-        sv_nid::RTC_SET_TIME64_T => cont!(services::rtc_set_time64_t(ctx, st)),
+        sv_nid::RTC_GET_CURRENT_CLOCK => cont!(services::rtc::rtc_get_current_clock(ctx, st)),
+        sv_nid::RTC_SET_TIME64_T => cont!(services::rtc::rtc_set_time64_t(ctx, st)),
         // SceAppUtil: the app-event queue (permanently empty offline) and the savedata
         // remove/quota pair, both of which act on the real guest filesystem.
-        sv_nid::APPUTIL_RECEIVE_APP_EVENT => cont!(services::apputil_receive_app_event(ctx, st)),
+        sv_nid::APPUTIL_RECEIVE_APP_EVENT => cont!(services::app_util::apputil_receive_app_event(ctx, st)),
         sv_nid::APPUTIL_APP_EVENT_PARSE_NEAR_GIFT
         | sv_nid::APPUTIL_APP_EVENT_PARSE_NP_BASIC_JOINABLE_PRESENCE
         | sv_nid::APPUTIL_APP_EVENT_PARSE_NP_INVITE_MESSAGE
         | sv_nid::APPUTIL_APP_EVENT_PARSE_LIVE_AREA
         | sv_nid::APPUTIL_APP_EVENT_PARSE_SCREENSHOT_NOTIFICATION
         | sv_nid::APPUTIL_APP_EVENT_PARSE_NP_APP_DATA_MESSAGE => {
-            cont!(services::apputil_app_event_parse(ctx, st))
+            cont!(services::app_util::apputil_app_event_parse(ctx, st))
         }
-        sv_nid::APPUTIL_SAVEDATA_DATA_REMOVE => cont!(services::apputil_savedata_data_remove(ctx, st)),
-        sv_nid::APPUTIL_SAVEDATA_GET_QUOTA => cont!(services::apputil_savedata_get_quota(ctx, st)),
+        sv_nid::APPUTIL_SAVEDATA_DATA_REMOVE => cont!(services::app_util::apputil_savedata_data_remove(ctx, st)),
+        sv_nid::APPUTIL_SAVEDATA_GET_QUOTA => cont!(services::app_util::apputil_savedata_get_quota(ctx, st)),
         // SceAppUtil: the photo library mount (`photo0:`) and the PSP savedata import,
         // both of which act on real host state - see `services`.
-        sv_nid::APPUTIL_PHOTO_MOUNT => cont!(services::apputil_photo_mount(ctx, st)),
-        sv_nid::APPUTIL_PHOTO_UMOUNT => cont!(services::apputil_photo_umount(ctx, st)),
+        sv_nid::APPUTIL_PHOTO_MOUNT => cont!(services::app_util::apputil_photo_mount(ctx, st)),
+        sv_nid::APPUTIL_PHOTO_UMOUNT => cont!(services::app_util::apputil_photo_umount(ctx, st)),
         sv_nid::APPUTIL_PSP_SAVE_DATA_LOAD => {
-            cont!(services::apputil_psp_save_data_load(ctx, st))
+            cont!(services::app_util::apputil_psp_save_data_load(ctx, st))
         }
         sv_nid::NET_CTL_INET_GET_RESULT | sv_nid::NET_CTL_ADHOC_GET_RESULT => {
-            cont!(services::net_ctl_get_result(ctx, st))
+            cont!(services::netctl::net_ctl_get_result(ctx, st))
         }
-        sv_nid::APPMGR_RECEIVE_SYSTEM_EVENT => cont!(services::appmgr_receive_system_event(ctx, st)),
+        sv_nid::APPMGR_RECEIVE_SYSTEM_EVENT => cont!(services::appmgr::appmgr_receive_system_event(ctx, st)),
         // Ends the run rather than returning: the title asked to be replaced.
-        sv_nid::APPMGR_LOAD_EXEC => services::appmgr_load_exec(ctx, st),
-        sv_nid::SHUTTER_SOUND_PLAY => cont!(services::shutter_sound_play(ctx, st)),
-        sv_nid::PHOTO_EXPORT_FROM_DATA => cont!(services::photo_export_from_data(ctx, st)),
-        sv_nid::PHOTO_EXPORT_FROM_FILE => cont!(services::photo_export_from_file(ctx, st)),
+        sv_nid::APPMGR_LOAD_EXEC => services::appmgr::appmgr_load_exec(ctx, st),
+        sv_nid::SHUTTER_SOUND_PLAY => cont!(services::app_util::shutter_sound_play(ctx, st)),
+        sv_nid::PHOTO_EXPORT_FROM_DATA => cont!(services::app_util::photo_export_from_data(ctx, st)),
+        sv_nid::PHOTO_EXPORT_FROM_FILE => cont!(services::app_util::photo_export_from_file(ctx, st)),
         sv_nid::PHOTO_EXPORT_IS_AVAILABLE_FROM_DATA => {
-            cont!(services::photo_export_is_available_from_data(ctx, st))
+            cont!(services::app_util::photo_export_is_available_from_data(ctx, st))
         }
         sv_nid::PHOTO_EXPORT_IS_AVAILABLE_FROM_FILE => {
-            cont!(services::photo_export_is_available_from_file(ctx, st))
+            cont!(services::app_util::photo_export_is_available_from_file(ctx, st))
         }
         // SceNp, offline: see the module's own section for why each of these reports
         // signed-out rather than fabricating an account, a ticket or a friend list.
-        sv_nid::NP_GET_SERVICE_STATE => cont!(services::np_get_service_state(ctx, st)),
+        sv_nid::NP_GET_SERVICE_STATE => cont!(services::np::np_get_service_state(ctx, st)),
         sv_nid::NP_BASIC_GET_FRIEND_LIST_ENTRIES => {
-            cont!(services::np_basic_get_friend_list_entries(ctx, st))
+            cont!(services::np::np_basic_get_friend_list_entries(ctx, st))
         }
         sv_nid::NP_BASIC_GET_GAME_JOINING_PRESENCE => {
-            cont!(services::np_basic_get_game_joining_presence(ctx, st))
+            cont!(services::np::np_basic_get_game_joining_presence(ctx, st))
         }
         sv_nid::NP_BASIC_SET_IN_GAME_PRESENCE | sv_nid::NP_BASIC_UNREGISTER_HANDLER => {
-            cont!(services::np_basic_presence_ok(ctx, st))
+            cont!(services::np::np_basic_presence_ok(ctx, st))
         }
-        sv_nid::NP_AUTH_DESTROY_REQUEST => cont!(services::np_auth_destroy_request(ctx, st)),
+        sv_nid::NP_AUTH_DESTROY_REQUEST => cont!(services::np::np_auth_destroy_request(ctx, st)),
         sv_nid::NP_SNS_FACEBOOK_CREATE_REQUEST => {
-            cont!(services::np_sns_facebook_create_request(ctx, st))
+            cont!(services::np::np_sns_facebook_create_request(ctx, st))
         }
         sv_nid::NP_SNS_FACEBOOK_DELETE_REQUEST => {
-            cont!(services::np_sns_facebook_delete_request(ctx, st))
+            cont!(services::np::np_sns_facebook_delete_request(ctx, st))
         }
         sv_nid::NP_SNS_FACEBOOK_ABORT_REQUEST => {
-            cont!(services::np_sns_facebook_abort_request(ctx, st))
+            cont!(services::np::np_sns_facebook_abort_request(ctx, st))
         }
         sv_nid::NP_SNS_FACEBOOK_GET_LONG_ACCESS_TOKEN => {
-            cont!(services::np_sns_facebook_get_long_access_token(ctx, st))
+            cont!(services::np::np_sns_facebook_get_long_access_token(ctx, st))
         }
         sv_nid::NP_AUTH_CREATE_START_REQUEST
         | sv_nid::NP_AUTH_GET_TICKET
         | sv_nid::NP_AUTH_GET_TICKET_PARAM
         | sv_nid::NP_AUTH_GET_ENTITLEMENT_BY_ID
-        | sv_nid::NP_AUTH_GET_ENTITLEMENT_ID_LIST => cont!(services::np_auth_signed_out(ctx, st)),
-        sv_nid::NP_ACTIVITY_POST_STATUS => cont!(services::np_activity_post_status(ctx, st)),
+        | sv_nid::NP_AUTH_GET_ENTITLEMENT_ID_LIST => cont!(services::np::np_auth_signed_out(ctx, st)),
+        sv_nid::NP_ACTIVITY_POST_STATUS => cont!(services::np::np_activity_post_status(ctx, st)),
         sv_nid::RTC_GET_CURRENT_CLOCK_LOCAL_TIME => {
-            cont!(services::rtc_get_current_clock_local_time(ctx, st))
+            cont!(services::rtc::rtc_get_current_clock_local_time(ctx, st))
         }
-        sv_nid::RTC_GET_CURRENT_TICK => cont!(services::rtc_get_current_tick(ctx, st)),
-        sv_nid::RTC_GET_ACCUMULATIVE_TIME => cont!(services::rtc_get_accumulative_time(ctx, st)),
-        sv_nid::RTC_GET_TICK_RESOLUTION => cont!(services::rtc_get_tick_resolution(ctx, st)),
+        sv_nid::RTC_GET_CURRENT_TICK => cont!(services::rtc::rtc_get_current_tick(ctx, st)),
+        sv_nid::RTC_GET_ACCUMULATIVE_TIME => cont!(services::rtc::rtc_get_accumulative_time(ctx, st)),
+        sv_nid::RTC_GET_TICK_RESOLUTION => cont!(services::rtc::rtc_get_tick_resolution(ctx, st)),
         sv_nid::RTC_CONVERT_UTC_TO_LOCAL_TIME | sv_nid::RTC_CONVERT_LOCAL_TIME_TO_UTC => {
-            cont!(services::rtc_convert_time_zone(ctx, st))
+            cont!(services::rtc::rtc_convert_time_zone(ctx, st))
         }
-        sv_nid::RTC_GET_TICK => cont!(services::rtc_get_tick(ctx, st)),
-        sv_nid::RTC_GET_TIME64_T => cont!(services::rtc_get_time64_t(ctx, st)),
-        sv_nid::RTC_GET_WIN32_FILE_TIME => cont!(services::rtc_get_win32_file_time(ctx, st)),
-        sv_nid::RTC_GET_TIME_T => cont!(services::rtc_get_time_t(ctx, st)),
+        sv_nid::RTC_GET_TICK => cont!(services::rtc::rtc_get_tick(ctx, st)),
+        sv_nid::RTC_GET_TIME64_T => cont!(services::rtc::rtc_get_time64_t(ctx, st)),
+        sv_nid::RTC_GET_WIN32_FILE_TIME => cont!(services::rtc::rtc_get_win32_file_time(ctx, st)),
+        sv_nid::RTC_GET_TIME_T => cont!(services::rtc::rtc_get_time_t(ctx, st)),
         sv_nid::RTC_GET_CURRENT_NETWORK_TICK => {
-            cont!(services::rtc_get_current_network_tick(ctx, st))
+            cont!(services::rtc::rtc_get_current_network_tick(ctx, st))
         }
-        sv_nid::RTC_SET_TICK => cont!(services::rtc_set_tick(ctx, st)),
+        sv_nid::RTC_SET_TICK => cont!(services::rtc::rtc_set_tick(ctx, st)),
         // The sceRtcTickAdd* family, by unit. `true` marks the forms whose count is a
         // 64-bit SceLong64 (an aligned register pair), `false` a plain int.
-        sv_nid::RTC_TICK_ADD_TICKS => cont!(services::rtc_tick_add_fixed(ctx, 1, true)),
-        sv_nid::RTC_TICK_ADD_MICROSECONDS => cont!(services::rtc_tick_add_fixed(ctx, 1, true)),
-        sv_nid::RTC_TICK_ADD_SECONDS => cont!(services::rtc_tick_add_fixed(ctx, 1_000_000, true)),
-        sv_nid::RTC_TICK_ADD_MINUTES => cont!(services::rtc_tick_add_fixed(ctx, 60_000_000, true)),
-        sv_nid::RTC_TICK_ADD_HOURS => cont!(services::rtc_tick_add_fixed(ctx, 3_600_000_000, false)),
+        sv_nid::RTC_TICK_ADD_TICKS => cont!(services::rtc::rtc_tick_add_fixed(ctx, 1, true)),
+        sv_nid::RTC_TICK_ADD_MICROSECONDS => cont!(services::rtc::rtc_tick_add_fixed(ctx, 1, true)),
+        sv_nid::RTC_TICK_ADD_SECONDS => cont!(services::rtc::rtc_tick_add_fixed(ctx, 1_000_000, true)),
+        sv_nid::RTC_TICK_ADD_MINUTES => cont!(services::rtc::rtc_tick_add_fixed(ctx, 60_000_000, true)),
+        sv_nid::RTC_TICK_ADD_HOURS => cont!(services::rtc::rtc_tick_add_fixed(ctx, 3_600_000_000, false)),
         sv_nid::RTC_TICK_ADD_DAYS => {
-            cont!(services::rtc_tick_add_fixed(ctx, 86_400_000_000, false))
+            cont!(services::rtc::rtc_tick_add_fixed(ctx, 86_400_000_000, false))
         }
         sv_nid::RTC_TICK_ADD_WEEKS => {
-            cont!(services::rtc_tick_add_fixed(ctx, 7 * 86_400_000_000, false))
+            cont!(services::rtc::rtc_tick_add_fixed(ctx, 7 * 86_400_000_000, false))
         }
-        sv_nid::RTC_TICK_ADD_MONTHS => cont!(services::rtc_tick_add_calendar(ctx, 1)),
-        sv_nid::RTC_TICK_ADD_YEARS => cont!(services::rtc_tick_add_calendar(ctx, 12)),
-        sv_nid::MOTION_GET_STATE => cont!(services::motion_get_state(ctx, st)),
+        sv_nid::RTC_TICK_ADD_MONTHS => cont!(services::rtc::rtc_tick_add_calendar(ctx, 1)),
+        sv_nid::RTC_TICK_ADD_YEARS => cont!(services::rtc::rtc_tick_add_calendar(ctx, 12)),
+        sv_nid::MOTION_GET_STATE => cont!(services::motion::motion_get_state(ctx, st)),
         // Motion tuning knobs. The modelled device is perfectly still and perfectly
         // level, so a deadband and a tilt correction change nothing about what
         // `sceMotionGetState` reports - but they are accepted, because refusing them
         // would fail a title's sensor setup for a setting that cannot matter here.
         // ...and they are HELD, because each has a getter that reads it back.
-        sv_nid::MOTION_SET_DEADBAND => cont!(services::motion_set_tuning(ctx, st, false)),
-        sv_nid::MOTION_SET_TILT_CORRECTION => cont!(services::motion_set_tuning(ctx, st, true)),
-        sv_nid::MOTION_GET_DEADBAND => cont!(services::motion_get_tuning(ctx, st, false)),
-        sv_nid::MOTION_GET_TILT_CORRECTION => cont!(services::motion_get_tuning(ctx, st, true)),
-        sv_nid::MOTION_ROTATE_YAW => cont!(services::motion_rotate_yaw(ctx, st)),
-        sv_nid::RTC_GET_DAY_OF_WEEK => cont!(services::rtc_get_day_of_week(ctx, st)),
-        sv_nid::RTC_FORMAT_RFC3339 => cont!(services::rtc_format_rfc3339(ctx, st)),
-        sv_nid::RTC_GET_DAYS_IN_MONTH => cont!(services::rtc_get_days_in_month(ctx, st)),
-        sv_nid::RTC_IS_LEAP_YEAR => cont!(services::rtc_is_leap_year(ctx, st)),
-        sv_nid::RTC_CHECK_VALID => cont!(services::rtc_check_valid(ctx, st)),
-        sv_nid::RTC_COMPARE_TICK => cont!(services::rtc_compare_tick(ctx, st)),
-        sv_nid::RTC_SET_TIME_T => cont!(services::rtc_set_time_t(ctx, st)),
-        sv_nid::RTC_SET_WIN32_FILE_TIME => cont!(services::rtc_set_win32_file_time(ctx, st)),
-        sv_nid::RTC_GET_DOS_TIME => cont!(services::rtc_get_dos_time(ctx, st)),
-        sv_nid::RTC_SET_DOS_TIME => cont!(services::rtc_set_dos_time(ctx, st)),
+        sv_nid::MOTION_SET_DEADBAND => cont!(services::motion::motion_set_tuning(ctx, st, false)),
+        sv_nid::MOTION_SET_TILT_CORRECTION => cont!(services::motion::motion_set_tuning(ctx, st, true)),
+        sv_nid::MOTION_GET_DEADBAND => cont!(services::motion::motion_get_tuning(ctx, st, false)),
+        sv_nid::MOTION_GET_TILT_CORRECTION => cont!(services::motion::motion_get_tuning(ctx, st, true)),
+        sv_nid::MOTION_ROTATE_YAW => cont!(services::motion::motion_rotate_yaw(ctx, st)),
+        sv_nid::RTC_GET_DAY_OF_WEEK => cont!(services::rtc::rtc_get_day_of_week(ctx, st)),
+        sv_nid::RTC_FORMAT_RFC3339 => cont!(services::rtc::rtc_format_rfc3339(ctx, st)),
+        sv_nid::RTC_GET_DAYS_IN_MONTH => cont!(services::rtc::rtc_get_days_in_month(ctx, st)),
+        sv_nid::RTC_IS_LEAP_YEAR => cont!(services::rtc::rtc_is_leap_year(ctx, st)),
+        sv_nid::RTC_CHECK_VALID => cont!(services::rtc::rtc_check_valid(ctx, st)),
+        sv_nid::RTC_COMPARE_TICK => cont!(services::rtc::rtc_compare_tick(ctx, st)),
+        sv_nid::RTC_SET_TIME_T => cont!(services::rtc::rtc_set_time_t(ctx, st)),
+        sv_nid::RTC_SET_WIN32_FILE_TIME => cont!(services::rtc::rtc_set_win32_file_time(ctx, st)),
+        sv_nid::RTC_GET_DOS_TIME => cont!(services::rtc::rtc_get_dos_time(ctx, st)),
+        sv_nid::RTC_SET_DOS_TIME => cont!(services::rtc::rtc_set_dos_time(ctx, st)),
         sv_nid::RTC_FORMAT_RFC3339_LOCAL_TIME => {
-            cont!(services::rtc_format_rfc3339_local_time(ctx, st))
+            cont!(services::rtc::rtc_format_rfc3339_local_time(ctx, st))
         }
-        sv_nid::RTC_PARSE_RFC3339 => cont!(services::rtc_parse_rfc3339(ctx, st)),
+        sv_nid::RTC_PARSE_RFC3339 => cont!(services::rtc::rtc_parse_rfc3339(ctx, st)),
         sv_nid::RTC_FORMAT_RFC2822_LOCAL_TIME => {
-            cont!(services::rtc_format_rfc2822_local_time(ctx, st))
+            cont!(services::rtc::rtc_format_rfc2822_local_time(ctx, st))
         }
-        sv_nid::APPUTIL_SYSTEM_PARAM_GET_INT => cont!(services::apputil_system_param_get_int(ctx, st)),
-        sv_nid::APPUTIL_APP_PARAM_GET_INT => cont!(services::apputil_app_param_get_int(ctx, st)),
-        sv_nid::LIVE_AREA_GET_STATUS => cont!(services::live_area_get_status(ctx, st)),
-        sv_nid::APPUTIL_SYSTEM_PARAM_GET_STRING => cont!(services::apputil_system_param_get_string(ctx, st)),
-        sv_nid::APPUTIL_DRM_OPEN => cont!(services::apputil_drm_open(ctx, st)),
-        sv_nid::APPUTIL_DRM_CLOSE => cont!(services::apputil_drm_close(ctx, st)),
+        sv_nid::APPUTIL_SYSTEM_PARAM_GET_INT => cont!(services::app_util::apputil_system_param_get_int(ctx, st)),
+        sv_nid::APPUTIL_APP_PARAM_GET_INT => cont!(services::app_util::apputil_app_param_get_int(ctx, st)),
+        sv_nid::LIVE_AREA_GET_STATUS => cont!(services::appmgr::live_area_get_status(ctx, st)),
+        sv_nid::APPUTIL_SYSTEM_PARAM_GET_STRING => cont!(services::app_util::apputil_system_param_get_string(ctx, st)),
+        sv_nid::APPUTIL_DRM_OPEN => cont!(services::app_util::apputil_drm_open(ctx, st)),
+        sv_nid::APPUTIL_DRM_CLOSE => cont!(services::app_util::apputil_drm_close(ctx, st)),
         sv_nid::APPUTIL_SAVEDATA_SLOT_GET_PARAM => {
-            cont!(services::apputil_savedata_slot_get_param(ctx, st))
+            cont!(services::app_util::apputil_savedata_slot_get_param(ctx, st))
         }
         sv_nid::APPUTIL_SAVEDATA_SLOT_CREATE => {
-            cont!(services::apputil_savedata_slot_create(ctx, st))
+            cont!(services::app_util::apputil_savedata_slot_create(ctx, st))
         }
         sv_nid::APPUTIL_SAVEDATA_SLOT_SET_PARAM => {
-            cont!(services::apputil_savedata_slot_set_param(ctx, st))
+            cont!(services::app_util::apputil_savedata_slot_set_param(ctx, st))
         }
         sv_nid::APPUTIL_SAVEDATA_SLOT_DELETE => {
-            cont!(services::apputil_savedata_slot_delete(ctx, st))
+            cont!(services::app_util::apputil_savedata_slot_delete(ctx, st))
         }
         sv_nid::APPUTIL_SAVEDATA_SLOT_SEARCH => {
-            cont!(services::apputil_savedata_slot_search(ctx, st))
+            cont!(services::app_util::apputil_savedata_slot_search(ctx, st))
         }
-        sv_nid::APPUTIL_SAVE_SAFE_MEMORY => cont!(services::apputil_safe_memory(ctx, st, true)),
-        sv_nid::APPUTIL_LOAD_SAFE_MEMORY => cont!(services::apputil_safe_memory(ctx, st, false)),
+        sv_nid::APPUTIL_SAVE_SAFE_MEMORY => cont!(services::app_util::apputil_safe_memory(ctx, st, true)),
+        sv_nid::APPUTIL_LOAD_SAFE_MEMORY => cont!(services::app_util::apputil_safe_memory(ctx, st, false)),
         sv_nid::APPUTIL_SAVEDATA_DATA_SAVE => {
-            cont!(services::apputil_savedata_data_save(ctx, st))
+            cont!(services::app_util::apputil_savedata_data_save(ctx, st))
         }
-        sv_nid::APP_MGR_GET_APP_STATE => cont!(services::app_mgr_get_app_state(ctx, st)),
-        sv_nid::APP_MGR_IS_GAME_PROGRAM => cont!(services::app_mgr_is_game_program(ctx, st)),
+        sv_nid::APP_MGR_GET_APP_STATE => cont!(services::appmgr::app_mgr_get_app_state(ctx, st)),
+        sv_nid::APP_MGR_IS_GAME_PROGRAM => cont!(services::appmgr::app_mgr_is_game_program(ctx, st)),
         sv_nid::FIOS_OVERLAY_GET_RECOMMENDED_SCHEDULER => {
-            cont!(services::fios_overlay_get_recommended_scheduler(ctx, st))
+            cont!(services::appmgr::fios_overlay_get_recommended_scheduler(ctx, st))
         }
         // Offline services with an out-param handle to hand back.
         sv_nid::NETCTL_ADHOC_REGISTER_CALLBACK => {
-            cont!(services::netctl_adhoc_register_callback(ctx, st))
+            cont!(services::netctl::netctl_adhoc_register_callback(ctx, st))
         }
-        sv_nid::NETCTL_ADHOC_GET_IN_ADDR => cont!(services::netctl_adhoc_get_in_addr(ctx, st)),
-        sv_nid::NETCTL_ADHOC_GET_STATE => cont!(services::netctl_adhoc_get_state(ctx, st)),
+        sv_nid::NETCTL_ADHOC_GET_IN_ADDR => cont!(services::netctl::netctl_adhoc_get_in_addr(ctx, st)),
+        sv_nid::NETCTL_ADHOC_GET_STATE => cont!(services::netctl::netctl_adhoc_get_state(ctx, st)),
         sv_nid::NETCTL_ADHOC_GET_PEER_LIST => {
-            cont!(services::netctl_adhoc_get_peer_list(ctx, st))
+            cont!(services::netctl::netctl_adhoc_get_peer_list(ctx, st))
         }
-        sv_nid::NETCTL_ADHOC_DISCONNECT => cont!(services::netctl_adhoc_disconnect(ctx, st)),
+        sv_nid::NETCTL_ADHOC_DISCONNECT => cont!(services::netctl::netctl_adhoc_disconnect(ctx, st)),
         sv_nid::ADHOC_MATCHING_INIT => cont!(net::adhoc_matching_init(ctx, st)),
         sv_nid::ADHOC_MATCHING_CREATE => cont!(net::adhoc_matching_create(ctx, st)),
         sv_nid::ADHOC_MATCHING_START => cont!(net::adhoc_matching_set_started(ctx, st, true)),
@@ -3164,11 +3164,11 @@ fn dispatch_inner(
         sv_nid::ADHOC_MATCHING_CANCEL_TARGET => cont!(net::adhoc_matching_cancel_target(ctx, st)),
         sv_nid::ADHOC_MATCHING_GET_MEMBERS => cont!(net::adhoc_matching_get_members(ctx, st)),
         sv_nid::ADHOC_MATCHING_SET_HELLO_OPT => cont!(net::adhoc_matching_set_hello_opt(ctx, st)),
-        sv_nid::NET_CTL_GET_NAT_INFO => cont!(services::netctl_get_nat_info(ctx, st)),
-        sv_nid::APPUTIL_STORE_BROWSE => cont!(services::apputil_store_browse(ctx, st)),
-        sv_nid::APPUTIL_BGDL_GET_STATUS => cont!(services::apputil_bgdl_get_status(ctx, st)),
+        sv_nid::NET_CTL_GET_NAT_INFO => cont!(services::netctl::netctl_get_nat_info(ctx, st)),
+        sv_nid::APPUTIL_STORE_BROWSE => cont!(services::app_util::apputil_store_browse(ctx, st)),
+        sv_nid::APPUTIL_BGDL_GET_STATUS => cont!(services::app_util::apputil_bgdl_get_status(ctx, st)),
         sv_nid::NET_CHECK_DIALOG_GET_PS3_CONNECT_INFO => {
-            cont!(services::net_check_dialog_get_ps3_connect_info(ctx, st))
+            cont!(services::netctl::net_check_dialog_get_ps3_connect_info(ctx, st))
         }
         sv_nid::MP4_OPEN_FILE => cont!(video::mp4_open_file(ctx, st)),
         sv_nid::MP4_START_FILE_STREAMING => cont!(video::mp4_start_file_streaming(ctx, st)),
@@ -3261,20 +3261,20 @@ fn dispatch_inner(
         vd_nid::CODEC_ENGINE_FREE_MEMORY_FROM_UNMAP_MEM_BLOCK => {
             cont!(avcdec::codec_engine_free_memory_from_unmap_mem_block(ctx, st))
         }
-        sv_nid::NP_TROPHY_CREATE_CONTEXT => cont!(services::np_trophy_create_context(ctx, st)),
-        sv_nid::NP_TROPHY_DESTROY_CONTEXT => cont!(services::np_trophy_destroy_context(ctx, st)),
-        sv_nid::NP_TROPHY_CREATE_HANDLE => cont!(services::np_trophy_create_handle(ctx, st)),
-        sv_nid::NP_TROPHY_GET_GAME_INFO => cont!(services::np_trophy_get_game_info(ctx, st)),
-        sv_nid::NP_TROPHY_GET_GAME_ICON => cont!(services::np_trophy_get_game_icon(ctx, st)),
-        sv_nid::NP_TROPHY_GET_GROUP_INFO => cont!(services::np_trophy_get_group_info(ctx, st)),
-        sv_nid::NP_TROPHY_GET_GROUP_ICON => cont!(services::np_trophy_get_group_icon(ctx, st)),
-        sv_nid::NP_TROPHY_GET_TROPHY_INFO => cont!(services::np_trophy_get_trophy_info(ctx, st)),
-        sv_nid::NP_TROPHY_GET_TROPHY_ICON => cont!(services::np_trophy_get_trophy_icon(ctx, st)),
-        sv_nid::NP_TROPHY_GET_TROPHY_UNLOCK_STATE => cont!(services::np_trophy_get_trophy_unlock_state(ctx, st)),
-        sv_nid::NP_TROPHY_UNLOCK_TROPHY => cont!(services::np_trophy_unlock_trophy(ctx, st)),
+        sv_nid::NP_TROPHY_CREATE_CONTEXT => cont!(services::trophy::np_trophy_create_context(ctx, st)),
+        sv_nid::NP_TROPHY_DESTROY_CONTEXT => cont!(services::trophy::np_trophy_destroy_context(ctx, st)),
+        sv_nid::NP_TROPHY_CREATE_HANDLE => cont!(services::trophy::np_trophy_create_handle(ctx, st)),
+        sv_nid::NP_TROPHY_GET_GAME_INFO => cont!(services::trophy::np_trophy_get_game_info(ctx, st)),
+        sv_nid::NP_TROPHY_GET_GAME_ICON => cont!(services::trophy::np_trophy_get_game_icon(ctx, st)),
+        sv_nid::NP_TROPHY_GET_GROUP_INFO => cont!(services::trophy::np_trophy_get_group_info(ctx, st)),
+        sv_nid::NP_TROPHY_GET_GROUP_ICON => cont!(services::trophy::np_trophy_get_group_icon(ctx, st)),
+        sv_nid::NP_TROPHY_GET_TROPHY_INFO => cont!(services::trophy::np_trophy_get_trophy_info(ctx, st)),
+        sv_nid::NP_TROPHY_GET_TROPHY_ICON => cont!(services::trophy::np_trophy_get_trophy_icon(ctx, st)),
+        sv_nid::NP_TROPHY_GET_TROPHY_UNLOCK_STATE => cont!(services::trophy::np_trophy_get_trophy_unlock_state(ctx, st)),
+        sv_nid::NP_TROPHY_UNLOCK_TROPHY => cont!(services::trophy::np_trophy_unlock_trophy(ctx, st)),
         // The trophy-setup dialog's result read (zeroed result = OK), like the other
         // dialog GetResult calls.
-        sv_nid::NP_TROPHY_SETUP_DIALOG_GET_RESULT => cont!(services::dialog_ok(ctx, st)),
+        sv_nid::NP_TROPHY_SETUP_DIALOG_GET_RESULT => cont!(services::common_dialog::dialog_ok(ctx, st)),
         // SceSystemGesture: all 17 functions of the library - a primitive layer fed the
         // title's own SceTouchData, and tap / drag / hold / pinch recognizers whose state
         // lives in the guest's recognizer blocks. See `vita::gesture` for where each
@@ -3435,7 +3435,7 @@ fn dispatch_inner(
         | sv_nid::NP_MANAGER_GET_ACCOUNT_REGION
         | sv_nid::NP_MANAGER_GET_CONTENT_RATING_FLAG
         | sv_nid::NP_MANAGER_GET_CHAT_RESTRICTION_FLAG
-        | sv_nid::NP_MANAGER_GET_CACHED_PARAM => cont!(ctx.ret(services::NP_MANAGER_ERROR_SIGNOUT as u32)),
+        | sv_nid::NP_MANAGER_GET_CACHED_PARAM => cont!(ctx.ret(services::np::NP_MANAGER_ERROR_SIGNOUT as u32)),
         // Every library below answers a console with no account in ITS OWN block's sign-in
         // code, never another library's: a title tests the code its library documents, and a
         // foreign one reads as some other failure (see the manager group above).
@@ -3476,7 +3476,7 @@ fn dispatch_inner(
         | sv_nid::NP_MATCHING2_REGISTER_SIGNALING_CALLBACK
         | sv_nid::NP_MATCHING2_SIGNALING_GET_CONNECTION_STATUS
         | sv_nid::NP_MATCHING2_SIGNALING_GET_CONNECTION_INFO => {
-            cont!(ctx.ret(services::NP_MATCHING2_ERROR_NOT_NP_SIGN_IN as u32))
+            cont!(ctx.ret(services::np::NP_MATCHING2_ERROR_NOT_NP_SIGN_IN as u32))
         }
         // The rest of the room surface (see `vita::np`): the member and room data reads, the
         // user info list, the room chat send and the user info write - same cause as above.
@@ -3600,7 +3600,7 @@ fn dispatch_inner(
         sv_nid::NP_MESSAGE_SYNC_MESSAGE
         | sv_nid::NP_MESSAGE_GET_ATTACHED_DATA
         | sv_nid::NP_MESSAGE_SET_ATTACHED_DATA_USED_FLAG => {
-            cont!(ctx.ret(services::NP_MANAGER_ERROR_SIGNOUT as u32))
+            cont!(ctx.ret(services::np::NP_MANAGER_ERROR_SIGNOUT as u32))
         }
         // SceNpCommerce2's store surface: every call needs a session with the store, a request
         // over it, or a result only a reply can fill - so each reports the library's own
@@ -3640,7 +3640,7 @@ fn dispatch_inner(
         sv_nid::NP_COMMERCE2_DESTROY_GET_CATEGORY_CONTENTS_RESULT => {
             cont!(np::commerce2_destroy_category_contents_result(ctx, st))
         }
-        sv_nid::NET_GET_MAC_ADDRESS => cont!(services::net_get_mac_address(ctx, st)),
+        sv_nid::NET_GET_MAC_ADDRESS => cont!(services::netctl::net_get_mac_address(ctx, st)),
         // Everything else here is an init/register that simply succeeds offline.
         sv_nid::NET_CTL_INIT
         | sv_nid::NP_INIT
@@ -3792,32 +3792,32 @@ fn dispatch_inner(
         // here takes, and it is a path the title already handles: a user can always
         // dismiss either dialog without picking anything.
         sv_nid::NP_PROFILE_DIALOG_INIT => {
-            cont!(services::dialog_init(ctx, st, services::DialogFamily::NpProfile))
+            cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::NpProfile))
         }
         sv_nid::NP_PROFILE_DIALOG_GET_STATUS => {
-            cont!(services::dialog_get_status(ctx, st, services::DialogFamily::NpProfile))
+            cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::NpProfile))
         }
         sv_nid::NP_PROFILE_DIALOG_TERM => {
-            cont!(services::dialog_term(ctx, st, services::DialogFamily::NpProfile))
+            cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::NpProfile))
         }
         // The PSN friend picker, in the same shape and for the same reasons: no account and
         // no friend list, so it completes with nobody chosen rather than refusing to open.
         sv_nid::NP_FRIEND_LIST_DIALOG_INIT => {
-            cont!(services::dialog_init(ctx, st, services::DialogFamily::NpFriendList))
+            cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::NpFriendList))
         }
         sv_nid::NP_FRIEND_LIST_DIALOG_GET_STATUS => {
-            cont!(services::dialog_get_status(ctx, st, services::DialogFamily::NpFriendList))
+            cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::NpFriendList))
         }
         sv_nid::NP_FRIEND_LIST_DIALOG_TERM | sv_nid::NP_FRIEND_LIST_DIALOG_ABORT => {
-            cont!(services::dialog_term(ctx, st, services::DialogFamily::NpFriendList))
+            cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::NpFriendList))
         }
         // An abort closes its dialog, as IME/Msg aborts do above.
-        sv_nid::NET_CHECK_DIALOG_ABORT => cont!(services::dialog_term(ctx, st, services::DialogFamily::NetCheck)),
+        sv_nid::NET_CHECK_DIALOG_ABORT => cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::NetCheck)),
         sv_nid::NP_SNS_FACEBOOK_DIALOG_ABORT | sv_nid::NP_SNS_FACEBOOK_DIALOG_TERM => {
-            cont!(services::dialog_term(ctx, st, services::DialogFamily::NpSnsFacebook))
+            cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::NpSnsFacebook))
         }
         sv_nid::NP_TROPHY_SETUP_DIALOG_ABORT => {
-            cont!(services::dialog_term(ctx, st, services::DialogFamily::NpTrophySetup))
+            cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::NpTrophySetup))
         }
         // A progress bar on an open message / save-data dialog: nothing is drawn, so moving it
         // succeeds and changes nothing a title can read back.
@@ -3825,24 +3825,24 @@ fn dispatch_inner(
         | sv_nid::MSG_DIALOG_PROGRESS_BAR_SET_MSG
         | sv_nid::MSG_DIALOG_PROGRESS_BAR_SET_VALUE
         | sv_nid::SAVEDATA_DIALOG_PROGRESS_BAR_INC
-        | sv_nid::SAVEDATA_DIALOG_PROGRESS_BAR_SET_VALUE => cont!(services::dialog_ok(ctx, st)),
+        | sv_nid::SAVEDATA_DIALOG_PROGRESS_BAR_SET_VALUE => cont!(services::common_dialog::dialog_ok(ctx, st)),
         sv_nid::PHOTO_IMPORT_DIALOG_INIT => {
-            cont!(services::dialog_init(ctx, st, services::DialogFamily::PhotoImport))
+            cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::PhotoImport))
         }
         sv_nid::PHOTO_IMPORT_DIALOG_GET_STATUS => {
-            cont!(services::dialog_get_status(ctx, st, services::DialogFamily::PhotoImport))
+            cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::PhotoImport))
         }
         sv_nid::PHOTO_IMPORT_DIALOG_TERM => {
-            cont!(services::dialog_term(ctx, st, services::DialogFamily::PhotoImport))
+            cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::PhotoImport))
         }
         sv_nid::CAMERA_IMPORT_DIALOG_INIT => {
-            cont!(services::dialog_init(ctx, st, services::DialogFamily::CameraImport))
+            cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::CameraImport))
         }
         sv_nid::CAMERA_IMPORT_DIALOG_GET_STATUS => {
-            cont!(services::dialog_get_status(ctx, st, services::DialogFamily::CameraImport))
+            cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::CameraImport))
         }
         sv_nid::CAMERA_IMPORT_DIALOG_TERM => {
-            cont!(services::dialog_term(ctx, st, services::DialogFamily::CameraImport))
+            cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::CameraImport))
         }
         // Their result reads, and the trophy-setup one, all write a zeroed result -
         // which for each of these families is "completed, nothing selected".
@@ -3850,102 +3850,102 @@ fn dispatch_inner(
         | sv_nid::PHOTO_IMPORT_DIALOG_GET_RESULT
         | sv_nid::CAMERA_IMPORT_DIALOG_GET_RESULT
         | sv_nid::NP_FRIEND_LIST_DIALOG_GET_RESULT => {
-            cont!(services::dialog_ok(ctx, st))
+            cont!(services::common_dialog::dialog_ok(ctx, st))
         }
         // Aborting a dialog that has already completed, and closing one the title put
         // up itself, both genuinely succeed: there is nothing left running to stop.
         sv_nid::NP_PROFILE_DIALOG_ABORT
         | sv_nid::MSG_DIALOG_CLOSE
         | sv_nid::SAVEDATA_DIALOG_ABORT => cont!(ctx.ret(0)),
-        sv_nid::MSG_DIALOG_INIT => cont!(services::dialog_init(ctx, st, services::DialogFamily::Msg)),
-        sv_nid::COMMON_DIALOG_IS_RUNNING => cont!(services::common_dialog_is_running(ctx, st)),
-        sv_nid::MSG_DIALOG_GET_STATUS => cont!(services::dialog_get_status(ctx, st, services::DialogFamily::Msg)),
-        sv_nid::MSG_DIALOG_TERM => cont!(services::dialog_term(ctx, st, services::DialogFamily::Msg)),
-        sv_nid::NET_CHECK_DIALOG_INIT => cont!(services::dialog_init(ctx, st, services::DialogFamily::NetCheck)),
-        sv_nid::NET_CHECK_DIALOG_GET_STATUS => cont!(services::dialog_get_status(ctx, st, services::DialogFamily::NetCheck)),
-        sv_nid::NET_CHECK_DIALOG_TERM => cont!(services::dialog_term(ctx, st, services::DialogFamily::NetCheck)),
-        sv_nid::SAVEDATA_DIALOG_INIT => cont!(services::dialog_init(ctx, st, services::DialogFamily::SaveData)),
+        sv_nid::MSG_DIALOG_INIT => cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::Msg)),
+        sv_nid::COMMON_DIALOG_IS_RUNNING => cont!(services::common_dialog::common_dialog_is_running(ctx, st)),
+        sv_nid::MSG_DIALOG_GET_STATUS => cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::Msg)),
+        sv_nid::MSG_DIALOG_TERM => cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::Msg)),
+        sv_nid::NET_CHECK_DIALOG_INIT => cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::NetCheck)),
+        sv_nid::NET_CHECK_DIALOG_GET_STATUS => cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::NetCheck)),
+        sv_nid::NET_CHECK_DIALOG_TERM => cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::NetCheck)),
+        sv_nid::SAVEDATA_DIALOG_INIT => cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::SaveData)),
         sv_nid::SAVEDATA_DIALOG_GET_STATUS | sv_nid::SAVEDATA_DIALOG_GET_SUB_STATUS => {
-            cont!(services::dialog_get_status(ctx, st, services::DialogFamily::SaveData))
+            cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::SaveData))
         }
-        sv_nid::SAVEDATA_DIALOG_TERM => cont!(services::dialog_term(ctx, st, services::DialogFamily::SaveData)),
-        sv_nid::NP_MESSAGE_DIALOG_INIT => cont!(services::dialog_init(ctx, st, services::DialogFamily::NpMessage)),
-        sv_nid::NP_MESSAGE_DIALOG_GET_STATUS => cont!(services::dialog_get_status(ctx, st, services::DialogFamily::NpMessage)),
+        sv_nid::SAVEDATA_DIALOG_TERM => cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::SaveData)),
+        sv_nid::NP_MESSAGE_DIALOG_INIT => cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::NpMessage)),
+        sv_nid::NP_MESSAGE_DIALOG_GET_STATUS => cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::NpMessage)),
         sv_nid::NP_MESSAGE_DIALOG_TERM | sv_nid::NP_MESSAGE_DIALOG_ABORT => {
-            cont!(services::dialog_term(ctx, st, services::DialogFamily::NpMessage))
+            cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::NpMessage))
         }
-        sv_nid::NP_TROPHY_SETUP_DIALOG_INIT => cont!(services::dialog_init(ctx, st, services::DialogFamily::NpTrophySetup)),
-        sv_nid::NP_TROPHY_SETUP_DIALOG_GET_STATUS => cont!(services::dialog_get_status(ctx, st, services::DialogFamily::NpTrophySetup)),
-        sv_nid::NP_TROPHY_SETUP_DIALOG_TERM => cont!(services::dialog_term(ctx, st, services::DialogFamily::NpTrophySetup)),
-        sv_nid::STORE_CHECKOUT_DIALOG_INIT => cont!(services::dialog_init(ctx, st, services::DialogFamily::StoreCheckout)),
-        sv_nid::STORE_CHECKOUT_DIALOG_GET_STATUS => cont!(services::dialog_get_status(ctx, st, services::DialogFamily::StoreCheckout)),
-        sv_nid::STORE_CHECKOUT_DIALOG_TERM => cont!(services::dialog_term(ctx, st, services::DialogFamily::StoreCheckout)),
-        sv_nid::NP_SNS_FACEBOOK_DIALOG_INIT => cont!(services::dialog_init(ctx, st, services::DialogFamily::NpSnsFacebook)),
-        sv_nid::NP_SNS_FACEBOOK_DIALOG_GET_STATUS => cont!(services::dialog_get_status(ctx, st, services::DialogFamily::NpSnsFacebook)),
+        sv_nid::NP_TROPHY_SETUP_DIALOG_INIT => cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::NpTrophySetup)),
+        sv_nid::NP_TROPHY_SETUP_DIALOG_GET_STATUS => cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::NpTrophySetup)),
+        sv_nid::NP_TROPHY_SETUP_DIALOG_TERM => cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::NpTrophySetup)),
+        sv_nid::STORE_CHECKOUT_DIALOG_INIT => cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::StoreCheckout)),
+        sv_nid::STORE_CHECKOUT_DIALOG_GET_STATUS => cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::StoreCheckout)),
+        sv_nid::STORE_CHECKOUT_DIALOG_TERM => cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::StoreCheckout)),
+        sv_nid::NP_SNS_FACEBOOK_DIALOG_INIT => cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::NpSnsFacebook)),
+        sv_nid::NP_SNS_FACEBOOK_DIALOG_GET_STATUS => cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::NpSnsFacebook)),
         // The Twitter share dialog, in the same shape: no account and no network, so
         // it completes with nothing posted, and its result struct - whose layout is
         // unpublished - is left as the caller prepared it.
-        sv_nid::TW_DIALOG_INIT => cont!(services::dialog_init(ctx, st, services::DialogFamily::TwDialog)),
+        sv_nid::TW_DIALOG_INIT => cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::TwDialog)),
         sv_nid::TW_DIALOG_GET_STATUS => {
-            cont!(services::dialog_get_status(ctx, st, services::DialogFamily::TwDialog))
+            cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::TwDialog))
         }
-        sv_nid::TW_DIALOG_GET_RESULT => cont!(services::dialog_ok(ctx, st)),
+        sv_nid::TW_DIALOG_GET_RESULT => cont!(services::common_dialog::dialog_ok(ctx, st)),
         sv_nid::TW_DIALOG_ABORT | sv_nid::TW_DIALOG_TERM => {
-            cont!(services::dialog_term(ctx, st, services::DialogFamily::TwDialog))
+            cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::TwDialog))
         }
         // The game-custom-data and invitation dialogs, in the same shape: no
         // account and no network, so they open, complete, and report nothing
         // posted and nobody invited.
         sv_nid::GAME_CUSTOM_DATA_DIALOG_INIT => {
-            cont!(services::dialog_init(ctx, st, services::DialogFamily::GameCustomData))
+            cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::GameCustomData))
         }
         sv_nid::GAME_CUSTOM_DATA_DIALOG_GET_STATUS => {
-            cont!(services::dialog_get_status(ctx, st, services::DialogFamily::GameCustomData))
+            cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::GameCustomData))
         }
-        sv_nid::GAME_CUSTOM_DATA_DIALOG_GET_RESULT => cont!(services::dialog_ok(ctx, st)),
+        sv_nid::GAME_CUSTOM_DATA_DIALOG_GET_RESULT => cont!(services::common_dialog::dialog_ok(ctx, st)),
         sv_nid::GAME_CUSTOM_DATA_DIALOG_TERM => {
-            cont!(services::dialog_term(ctx, st, services::DialogFamily::GameCustomData))
+            cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::GameCustomData))
         }
         sv_nid::INVITATION_DIALOG_INIT => {
-            cont!(services::dialog_init(ctx, st, services::DialogFamily::Invitation))
+            cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::Invitation))
         }
         sv_nid::INVITATION_DIALOG_GET_STATUS => {
-            cont!(services::dialog_get_status(ctx, st, services::DialogFamily::Invitation))
+            cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::Invitation))
         }
-        sv_nid::INVITATION_DIALOG_GET_RESULT => cont!(services::dialog_ok(ctx, st)),
+        sv_nid::INVITATION_DIALOG_GET_RESULT => cont!(services::common_dialog::dialog_ok(ctx, st)),
         sv_nid::INVITATION_DIALOG_TERM => {
-            cont!(services::dialog_term(ctx, st, services::DialogFamily::Invitation))
+            cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::Invitation))
         }
-        // The unnamed terms-acceptance family (see `services::DialogFamily::UnnamedTerms`).
+        // The unnamed terms-acceptance family (see `services::common_dialog::DialogFamily::UnnamedTerms`).
         // Its ABORT does not close it: the caller keeps polling for FINISHED after aborting
         // and treats every other status as "poll again", so a close would read as NONE
         // forever. An abort of a dialog that completes on its own has nothing to cut short.
         sv_nid::COMMON_DIALOG_UNNAMED_TERMS_INIT => {
-            cont!(services::dialog_init(ctx, st, services::DialogFamily::UnnamedTerms))
+            cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::UnnamedTerms))
         }
         sv_nid::COMMON_DIALOG_UNNAMED_TERMS_GET_STATUS => {
-            cont!(services::dialog_get_status(ctx, st, services::DialogFamily::UnnamedTerms))
+            cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::UnnamedTerms))
         }
         sv_nid::COMMON_DIALOG_UNNAMED_TERMS_GET_RESULT => {
-            cont!(services::unnamed_terms_dialog_get_result(ctx, st))
+            cont!(services::common_dialog::unnamed_terms_dialog_get_result(ctx, st))
         }
         sv_nid::COMMON_DIALOG_UNNAMED_TERMS_TERM => {
-            cont!(services::dialog_term(ctx, st, services::DialogFamily::UnnamedTerms))
+            cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::UnnamedTerms))
         }
-        sv_nid::COMMON_DIALOG_UNNAMED_TERMS_ABORT => cont!(services::dialog_ok(ctx, st)),
-        sv_nid::IME_DIALOG_INIT => cont!(services::dialog_init(ctx, st, services::DialogFamily::Ime)),
-        sv_nid::IME_DIALOG_GET_STATUS => cont!(services::dialog_get_status(ctx, st, services::DialogFamily::Ime)),
-        sv_nid::IME_DIALOG_TERM => cont!(services::dialog_term(ctx, st, services::DialogFamily::Ime)),
+        sv_nid::COMMON_DIALOG_UNNAMED_TERMS_ABORT => cont!(services::common_dialog::dialog_ok(ctx, st)),
+        sv_nid::IME_DIALOG_INIT => cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::Ime)),
+        sv_nid::IME_DIALOG_GET_STATUS => cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::Ime)),
+        sv_nid::IME_DIALOG_TERM => cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::Ime)),
         // An abort closes the dialog: it must stop reporting FINISHED, or a title that
         // aborts and re-polls sees a completion it cancelled.
-        sv_nid::IME_DIALOG_ABORT => cont!(services::dialog_term(ctx, st, services::DialogFamily::Ime)),
-        sv_nid::MSG_DIALOG_ABORT => cont!(services::dialog_term(ctx, st, services::DialogFamily::Msg)),
+        sv_nid::IME_DIALOG_ABORT => cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::Ime)),
+        sv_nid::MSG_DIALOG_ABORT => cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::Msg)),
         // The text-entry dialog is the one family whose result is not "zeroed reads as
         // OK": it reports the CLOSE button, because off-console nobody typed anything.
-        sv_nid::IME_DIALOG_GET_RESULT => cont!(services::ime_dialog_get_result(ctx, st)),
+        sv_nid::IME_DIALOG_GET_RESULT => cont!(services::common_dialog::ime_dialog_get_result(ctx, st)),
         // Result reads and per-frame pumping succeed with the caller's (zeroed)
         // result struct untouched; the update pump has no system UI to animate.
-        sv_nid::MSG_DIALOG_GET_RESULT => cont!(services::msg_dialog_get_result(ctx, st)),
+        sv_nid::MSG_DIALOG_GET_RESULT => cont!(services::common_dialog::msg_dialog_get_result(ctx, st)),
         sv_nid::COMMON_DIALOG_UPDATE
         | sv_nid::NET_CHECK_DIALOG_GET_RESULT
         | sv_nid::SAVEDATA_DIALOG_GET_RESULT
@@ -3955,7 +3955,7 @@ fn dispatch_inner(
         | sv_nid::NP_MESSAGE_DIALOG_GET_RESULT
         | sv_nid::STORE_CHECKOUT_DIALOG_GET_RESULT
         | sv_nid::NP_SNS_FACEBOOK_DIALOG_GET_RESULT_LONG_TOKEN => {
-            cont!(services::dialog_ok(ctx, st))
+            cont!(services::common_dialog::dialog_ok(ctx, st))
         }
 
         _ => {
@@ -4026,7 +4026,7 @@ fn dispatch_inner(
 #[cfg(test)]
 mod frame_boundary_tests {
     use super::*;
-    use crate::host::VitaState;
+    use crate::host_calls::VitaState;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
     use vitaslop_transpiler::abi::REG_COUNT;
@@ -4044,7 +4044,7 @@ mod frame_boundary_tests {
         // single-worker model has nothing to yield to and returns Continue throughout.
         st.set_preemptive(true);
         let mut mem = SliceMemory(&mut bytes);
-        let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
         match dispatch(nid_lib, nid_fn, &mut ctx, &mut st) {
             SvcOutcome::Flip => "Flip",
             SvcOutcome::Reschedule => "Reschedule",
@@ -4302,7 +4302,7 @@ mod frame_boundary_tests {
         let mut st = VitaState::new(0, 4096, Box::new(DeterministicWorld::default()));
         st.set_preemptive(true);
         let mut mem = SliceMemory(&mut bytes);
-        let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
         let outcome = match dispatch(nid_lib, nid_fn, &mut ctx, &mut st) {
             SvcOutcome::Continue => "Continue",
             SvcOutcome::Flip => "Flip",
@@ -4547,7 +4547,7 @@ pub use gxm::report_completed_early;
 #[cfg(test)]
 mod precomputed_state_tests {
     use super::*;
-    use crate::host::VitaState;
+    use crate::host_calls::VitaState;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
     use vitaslop_transpiler::abi::REG_COUNT;
@@ -4572,7 +4572,7 @@ mod precomputed_state_tests {
         regs[0] = state;
         let mut vfp = [0u32; VFP_ARG_COUNT];
         let mut mem = SliceMemory(bytes);
-        let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
         assert!(matches!(
             dispatch(0, gxm_nid::PRECOMPUTED_FRAGMENT_STATE_INIT, &mut ctx, st),
             SvcOutcome::Continue
@@ -4621,7 +4621,7 @@ mod precomputed_state_tests {
 #[cfg(test)]
 mod np_identity_tests {
     use super::*;
-    use crate::host::VitaState;
+    use crate::host_calls::VitaState;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
     use vitaslop_transpiler::abi::REG_COUNT;
@@ -4645,7 +4645,7 @@ mod np_identity_tests {
             let mut st = VitaState::new(0, 4096, Box::new(DeterministicWorld::default()));
             {
                 let mut mem = SliceMemory(&mut bytes);
-                let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+                let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
                 assert!(matches!(
                     dispatch(0, nid, &mut ctx, &mut st),
                     SvcOutcome::Continue
@@ -4670,7 +4670,7 @@ mod np_identity_tests {
         let mut st = VitaState::new(0, 4096, Box::new(DeterministicWorld::default()));
         {
             let mut mem = SliceMemory(&mut bytes);
-            let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
             assert!(matches!(
                 dispatch(0, nid, &mut ctx, &mut st),
                 SvcOutcome::Continue

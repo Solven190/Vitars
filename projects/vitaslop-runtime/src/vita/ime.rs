@@ -20,7 +20,7 @@
 //! polled once and kept, the events are built from them (with the filter's answers) on a copy of
 //! the text and committed once all of them are known, and the delivery walks a stored outbox.
 
-use crate::host::{GuestCall, GuestCtx, Ptr, VitaState};
+use crate::host_calls::{GuestCall, GuestCtx, Ptr, VitaState};
 use crate::hostcall;
 use crate::world::TextKey;
 
@@ -543,7 +543,7 @@ pub(super) fn close(st: &mut VitaState) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::{SliceMemory, VFP_ARG_COUNT};
+    use crate::host_calls::{SliceMemory, VFP_ARG_COUNT};
     use crate::world::{CtrlFrame, World};
     use vitaslop_transpiler::abi::REG_COUNT;
 

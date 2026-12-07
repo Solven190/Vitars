@@ -10,7 +10,7 @@
 //! Both are variadic, so they are hand-marshalled over the shared C formatter
 //! (`vita::cfmt`) rather than written with `#[hostcall]`.
 
-use crate::host::{GuestCtx, VitaState};
+use crate::host_calls::{GuestCtx, VitaState};
 use crate::vita::cfmt;
 
 /// Read a bounded NUL-terminated string from guest memory, or `None` for a null

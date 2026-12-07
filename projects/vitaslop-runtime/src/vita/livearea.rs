@@ -22,7 +22,7 @@
 //! freshly installed title on a real console, and it is what `GetFrameUserData`
 //! reports - it does NOT write a zero-filled buffer and call it a stored blob.
 
-use crate::host::VitaState;
+use crate::host_calls::VitaState;
 use crate::hostcall;
 
 /// The title's own gate declaration, inside its package.
@@ -274,7 +274,7 @@ pub(super) fn get_frame_user_data(_st: &mut VitaState) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::{attr, parse_frames, replace_path_error, template_content_rev};
-    use crate::host::VitaState;
+    use crate::host_calls::VitaState;
     use crate::world::DeterministicWorld;
 
     /// The scan reads the two attributes it needs off a real template's shape, and

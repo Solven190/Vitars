@@ -7,7 +7,7 @@
 //! argument reads and the return write generated. `Ptr` args are guest pointers;
 //! `&mut GuestCtx` is taken only where a handler dereferences one (an out-param).
 
-use crate::host::{GuestCtx, Ptr, VitaState};
+use crate::host_calls::{GuestCtx, Ptr, VitaState};
 use crate::hostcall;
 
 /// SceUID sceKernelAllocMemBlock(const char *name, SceKernelMemBlockType type,
@@ -355,7 +355,7 @@ pub(super) fn find_mem_block_by_addr(st: &mut VitaState, addr: u32, size: u32) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::{SliceMemory, VFP_ARG_COUNT};
+    use crate::host_calls::{SliceMemory, VFP_ARG_COUNT};
     use crate::world::DeterministicWorld;
     use vitaslop_transpiler::abi::REG_COUNT;
 

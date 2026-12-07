@@ -26,16 +26,6 @@ pub mod heap;
 pub mod fasthash;
 pub mod gpu;
 pub mod knobs;
-/// The last step of a present - the console's picture scaled crisply onto the window or canvas.
-/// Shared so the desktop letterboxes and scales exactly as the browser does.
-#[cfg(feature = "gpu")]
-pub mod present_scale;
-/// The GPU texture transcoder: guest blocks -> compressed blocks, in compute shaders, with no
-/// CPU decode and no readback. Behind the `gpu` feature for the same reason the pipelines are -
-/// the engine-agnostic runtime depends on this crate for the neutral types and must not pull in
-/// wgpu.
-#[cfg(feature = "gpu")]
-pub mod texenc;
 // The video seam's TYPES are always compiled - the engine holds a `dyn VideoDecode` and
 // must not link a decoder to do it. Only the H.264-backed implementation is behind the
 // feature, which the front-ends enable.

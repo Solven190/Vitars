@@ -24,7 +24,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use vitaslop_runtime::render::{png_to_rgba, rgba_to_png};
+use vitaslop_runtime::software_rasterizer::{png_to_rgba, rgba_to_png};
 
 /// Label bar height under each thumbnail, in pixels (7-pixel glyphs plus padding).
 const LABEL_H: u32 = 12;

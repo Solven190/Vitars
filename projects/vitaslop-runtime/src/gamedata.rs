@@ -18,7 +18,7 @@
 //! It is what the user does things with: downloads it, mails it to themselves, opens it to
 //! see whether their save is really in there, uploads it to another browser or another
 //! device. Every one of those is a property of the format rather than of this emulator.
-//! The writer is [`crate::ingest::zip::write_zip`] - the ROM path already had the reader,
+//! The writer is [`vitaslop_ingest::zip::write_zip`] - the ROM path already had the reader,
 //! so the format costs no dependency and no wasm size worth naming.
 //!
 //! # The layout inside
@@ -37,8 +37,8 @@
 //! Each is optional: an absent entry means that kind of state is empty, so an older
 //! container still imports into a newer build.
 
-use crate::host::{FileStatOverride, is_persisted_mount, vfs_key};
-use crate::ingest::vfs::Vfs;
+use crate::host_calls::{FileStatOverride, is_persisted_mount, vfs_key};
+use vitaslop_ingest::vfs::Vfs;
 
 /// The container's format version, written into `README.txt` and checked on import.
 /// Bumped only for a change that an older build could MISREAD - a new optional entry is
@@ -220,7 +220,7 @@ impl GameData {
         if !self.safe_memory.is_empty() {
             entries.push(("safememory.bin".to_string(), self.safe_memory.clone()));
         }
-        crate::ingest::zip::write_zip(&entries)
+        vitaslop_ingest::zip::write_zip(&entries)
     }
 
     /// Parse a container, refusing anything that names a path outside the guest's own
@@ -229,7 +229,7 @@ impl GameData {
     /// A malformed sidecar is an ERROR, not a silent skip: the alternative is a restore
     /// that loses a title's trophies and reports success.
     pub fn from_zip(bytes: &[u8]) -> Result<(GameData, Vec<String>), String> {
-        let vfs = crate::ingest::zip::read_zip(bytes)
+        let vfs = vitaslop_ingest::zip::read_zip(bytes)
             .map_err(|e| format!("this is not a readable zip archive ({e:?})"))?;
         let mut out = GameData::default();
         let mut refused = Vec::new();
@@ -487,7 +487,7 @@ mod tests {
         // Exactly the attack the guard exists for: an archive whose entries claim to be
         // the installed title, an absolute escape, or a traversal out of the save mount.
         // Every one of them must be REFUSED and NAMED, never imported.
-        let hostile = crate::ingest::zip::write_zip(&[
+        let hostile = vitaslop_ingest::zip::write_zip(&[
             ("files/eboot.bin".into(), b"pwned".to_vec()),
             ("files/app0%3A/data/x.gxt".into(), b"pwned".to_vec()),
             ("files/../../games/x".into(), b"pwned".to_vec()),
@@ -511,7 +511,7 @@ mod tests {
         put_str(&mut bin, "NPWR00001_00");
         bin.extend_from_slice(&9u32.to_le_bytes()); // claims 9 trophies
         bin.extend_from_slice(&1u32.to_le_bytes()); // and carries part of one
-        let zip = crate::ingest::zip::write_zip(&[("trophies.bin".into(), bin)]);
+        let zip = vitaslop_ingest::zip::write_zip(&[("trophies.bin".into(), bin)]);
         let err = GameData::from_zip(&zip).expect_err("must not silently truncate");
         assert!(err.contains("truncated"), "{err}");
     }
@@ -521,7 +521,7 @@ mod tests {
         let mut zip_entries = vec![("files/savedata0%3A/a".to_string(), b"a".to_vec())];
         zip_entries.push(("something-from-the-future.bin".into(), vec![1, 2, 3]));
         let (data, refused) =
-            GameData::from_zip(&crate::ingest::zip::write_zip(&zip_entries)).expect("read");
+            GameData::from_zip(&vitaslop_ingest::zip::write_zip(&zip_entries)).expect("read");
         assert!(refused.is_empty());
         assert_eq!(data.files.len(), 1);
     }

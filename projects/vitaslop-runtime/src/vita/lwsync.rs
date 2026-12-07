@@ -15,7 +15,7 @@
 //! guest memory holds usefully), identified by the id stamped in its own work area.
 
 use crate::SvcOutcome;
-use crate::host::{GuestCtx, SCE_KERNEL_ERROR_WAIT_TIMEOUT, VitaState};
+use crate::host_calls::{GuestCtx, SCE_KERNEL_ERROR_WAIT_TIMEOUT, VitaState};
 use crate::vita::lwwork;
 
 /// `SCE_KERNEL_ERROR_LW_MUTEX_FAILED_TO_OWN`: `sceKernelTryLockLwMutex` on a

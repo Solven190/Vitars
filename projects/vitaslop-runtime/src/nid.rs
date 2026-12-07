@@ -1056,7 +1056,7 @@ pub mod services {
     // SceNet / SceNetCtl.
     pub const NET_INIT: u32 = 0xEB03_E265;
     pub const NET_CTL_INIT: u32 = 0x495C_A1DB;
-    /// `int sceNetGetMacAddress(SceNetEtherAddr *addr, int flags)` - see `services::net_get_mac_address`.
+    /// `int sceNetGetMacAddress(SceNetEtherAddr *addr, int flags)` - see `services::netctl::net_get_mac_address`.
     pub const NET_GET_MAC_ADDRESS: u32 = 0x06C0_5518;
     pub const NET_CTL_INET_GET_STATE: u32 = 0x6D26_AC68;
     pub const NET_CTL_INET_GET_INFO: u32 = 0xB26D_07F3;
@@ -1264,7 +1264,7 @@ pub mod services {
     pub const NP_COMMERCE2_CREATE_SESSION_CREATE_REQ: u32 = 0xFDB3_9774;
     pub const NP_COMMERCE2_CREATE_SESSION_START: u32 = 0xBBDD_F866;
     // SceCommonDialog: the per-frame pump plus each dialog family's
-    // Init/GetStatus/GetResult/Term lifecycle (see `services::dialog_*`).
+    // Init/GetStatus/GetResult/Term lifecycle (see `services::common_dialog::dialog_*`).
     pub const COMMON_DIALOG_UPDATE: u32 = 0x9053_0F2F;
     pub const MSG_DIALOG_INIT: u32 = 0x755F_F270;
     pub const MSG_DIALOG_GET_STATUS: u32 = 0x4107_019E;
@@ -1322,20 +1322,20 @@ pub mod services {
     pub const NP_SNS_FACEBOOK_DIALOG_GET_STATUS: u32 = 0x1476_50E8;
     pub const NP_SNS_FACEBOOK_DIALOG_GET_RESULT_LONG_TOKEN: u32 = 0xA868_2304;
     /// SceTwDialog: the Twitter share dialog, the same lifecycle as the other
-    /// common-dialog families (see `services::DialogFamily::TwDialog`).
+    /// common-dialog families (see `services::common_dialog::DialogFamily::TwDialog`).
     pub const TW_DIALOG_INIT: u32 = 0x93E5_1B04;
     pub const TW_DIALOG_GET_STATUS: u32 = 0xD5A6_B473;
     pub const TW_DIALOG_GET_RESULT: u32 = 0x87F3_F43E;
     pub const TW_DIALOG_ABORT: u32 = 0x9BEB_B77B;
     pub const TW_DIALOG_TERM: u32 = 0x2702_905B;
     /// `sceGameCustomDataDialog{Init,GetStatus,GetResult,Term}`: the game-custom-data
-    /// dialog (see `services::DialogFamily::GameCustomData`).
+    /// dialog (see `services::common_dialog::DialogFamily::GameCustomData`).
     pub const GAME_CUSTOM_DATA_DIALOG_INIT: u32 = 0x23C9_840E;
     pub const GAME_CUSTOM_DATA_DIALOG_GET_STATUS: u32 = 0x114F_831A;
     pub const GAME_CUSTOM_DATA_DIALOG_GET_RESULT: u32 = 0xC2B3_9806;
     pub const GAME_CUSTOM_DATA_DIALOG_TERM: u32 = 0xE183_B9F3;
     /// `sceInvitationDialog{Init,GetStatus,GetResult,Term}`: the invitation dialog
-    /// (see `services::DialogFamily::Invitation`).
+    /// (see `services::common_dialog::DialogFamily::Invitation`).
     pub const INVITATION_DIALOG_INIT: u32 = 0x8723_A5F2;
     pub const INVITATION_DIALOG_GET_STATUS: u32 = 0x5B73_5F60;
     pub const INVITATION_DIALOG_GET_RESULT: u32 = 0xEA14_FB1E;
@@ -1646,7 +1646,7 @@ pub mod services {
     pub const NP_SNS_FACEBOOK_INIT: u32 = 0x8055_7AA0;
     /// SceNpSnsFacebook request API: create / delete / abort a share request, and fetch
     /// the long-lived token it needs. The request ids are host-allocated (see
-    /// `services::np_sns_facebook_create_request`); the tokens are never available
+    /// `services::np::np_sns_facebook_create_request`); the tokens are never available
     /// offline, so the getter reports signed-out.
     pub const NP_SNS_FACEBOOK_CREATE_REQUEST: u32 = 0x9CF1_BC76;
     pub const NP_SNS_FACEBOOK_DELETE_REQUEST: u32 = 0xA537_FF90;
@@ -1705,7 +1705,7 @@ pub mod services {
     pub const COMMON_DIALOG_IS_RUNNING: u32 = 0x043A_353E;
     /// An UNNAMED SceCommonDialog family (`0xE537_816C`): five exports present in the NID
     /// databases only as `SceCommonDialog_<nid>`. The roles are read off a title's call sites
-    /// - see `services::DialogFamily::UnnamedTerms`.
+    /// - see `services::common_dialog::DialogFamily::UnnamedTerms`.
     pub const COMMON_DIALOG_UNNAMED_TERMS_INIT: u32 = 0x3362_6E2C;
     pub const COMMON_DIALOG_UNNAMED_TERMS_GET_STATUS: u32 = 0xB7D4_C911;
     pub const COMMON_DIALOG_UNNAMED_TERMS_GET_RESULT: u32 = 0xD185_8A78;
@@ -1791,7 +1791,7 @@ pub mod services {
     pub const NEAR_UTIL_UNKNOWN_CA742B97: u32 = 0xCA74_2B97;
     pub const NEAR_UTIL_UNKNOWN_E608000B: u32 = 0xE608_000B;
     /// `sceRtcParseRFC3339(SceRtcTick *utc, const char *pszDateTime)`: the inverse of
-    /// [`RTC_FORMAT_RFC3339_LOCAL_TIME`]. A real parse - see `vita::services::rtc_parse_rfc3339`.
+    /// [`RTC_FORMAT_RFC3339_LOCAL_TIME`]. A real parse - see `vita::services::rtc::rtc_parse_rfc3339`.
     pub const RTC_PARSE_RFC3339: u32 = 0x2D18_AEEC;
     /// The by-EVENT-ID sibling of [`SYSTEM_GESTURE_GET_TOUCH_EVENT_BY_INDEX`].
     pub const SYSTEM_GESTURE_GET_TOUCH_EVENT_BY_EVENT_ID: u32 = 0x5570_B83E;

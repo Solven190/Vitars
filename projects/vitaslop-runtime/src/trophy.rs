@@ -1105,15 +1105,15 @@ mod tests {
     /// from the title is baked in) and the test skips when the private fixture is absent.
     #[test]
     fn reads_a_real_retail_trophy_set() {
-        use crate::ingest::{testfix, vfs::DirVfs};
+        use vitaslop_ingest::{testfix, vfs::DirVfs};
         let Some(dir) = testfix::game_dir() else {
             return;
         };
-        let Ok(game) = crate::ingest::pipeline::decrypt_container(&mut DirVfs::new(dir)) else {
+        let Ok(game) = vitaslop_ingest::pipeline::decrypt_container(&mut DirVfs::new(dir)) else {
             return;
         };
         // The set lives under a directory named for its own NP communication id.
-        use crate::ingest::vfs::Vfs;
+        use vitaslop_ingest::vfs::Vfs;
         let Some(path) = game
             .files
             .list()

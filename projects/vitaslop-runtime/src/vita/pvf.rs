@@ -13,7 +13,7 @@
 //! Metrics structs use 26.6 fixed point (the `*64` fields): a pixel value `v` is encoded
 //! as `round(v * 64)`, matching FreeType (which libpvf wraps on hardware).
 
-use crate::host::{GuestCtx, VitaState};
+use crate::host_calls::{GuestCtx, VitaState};
 use crate::hostcall;
 
 // ScePvf error codes (from the MIT vita-headers pvf.h).
