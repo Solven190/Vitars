@@ -84,6 +84,7 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import coil.compose.AsyncImage
 import java.io.File
+import java.util.Locale
 import kotlinx.coroutines.launch
 import org.vitaslop.android.R
 import org.vitaslop.android.data.LibraryStore
@@ -289,12 +290,16 @@ fun LibraryScreen(
     if (menu != null) {
         val anchor = anchorBounds[menu.titleId]
         val density = LocalDensity.current
+        val screenWidth = LocalConfiguration.current.screenWidthDp.dp
         val screenHeight = LocalConfiguration.current.screenHeightDp.dp
-        val menuWidthPx = with(density) { 250.dp.toPx().roundToInt() }
         val marginPx = with(density) { 8.dp.toPx().roundToInt() }
         val anchorRect = anchor?.let {
             IntRect(it.left.roundToInt(), it.top.roundToInt(), it.right.roundToInt(), it.bottom.roundToInt())
-        } ?: IntRect(0, 0, 0, 0)
+        } ?: with(density) {
+            val centerX = (screenWidth / 2).toPx().roundToInt()
+            val centerY = (screenHeight / 2).toPx().roundToInt()
+            IntRect(centerX, centerY, centerX, centerY)
+        }
         Popup(
             onDismissRequest = { menuTitle = null },
             popupPositionProvider = object : PopupPositionProvider {
@@ -537,4 +542,4 @@ private fun GameCover(cover: File?, modifier: Modifier) {
     }
 }
 
-private fun formatSize(bytes: Long): String = "%.2f GB".format(bytes / 1_000_000_000.0)
+private fun formatSize(bytes: Long): String = "%.2f GB".format(Locale.US, bytes / 1_000_000_000.0)

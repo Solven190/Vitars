@@ -59,7 +59,12 @@ impl DirSource {
 
 fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> std::io::Result<()> {
     for e in fs::read_dir(dir)? {
-        let p = e?.path();
+        let e = e?;
+        let p = e.path();
+        // Symlinks are never followed.
+        if e.file_type()?.is_symlink() {
+            continue;
+        }
         if p.is_dir() {
             // A folder that was already played carries a compile cache; it is not the game's.
             if dir == root
@@ -129,6 +134,9 @@ impl DirSink {
 
 impl DumpSink for DirSink {
     fn begin(&mut self, path: &str, _size: u64) -> Result<(), Error> {
+        if self.cur.is_some() {
+            self.finish()?;
+        }
         let p = self.root.join(path);
         if let Some(d) = p.parent() {
             fs::create_dir_all(d).map_err(|e| Error::Io(e.to_string()))?;
@@ -189,15 +197,32 @@ pub fn run_import(
         return Err("this pkg has no work.bin and none was found beside it".into());
     }
     let dir = library_root.join(&id);
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let mut sink = DirSink::new(dir.clone());
+    let tmp = library_root.join(format!(".{id}.importing"));
+    let old = library_root.join(format!(".{id}.old"));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let mut sink = DirSink::new(tmp.clone());
     let mut report = |_pr: stream::Progress<'_>| {};
-    let _content_id = stream::import(src, &mut sink, &mut report).map_err(|e| e.to_string())?;
-    if let Err(message) = verify_dump(&dir) {
-        let _ = fs::remove_dir_all(&dir);
+    if let Err(e) = stream::import(src, &mut sink, &mut report).map_err(|e| e.to_string()) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
+    if let Err(message) = verify_dump(&tmp) {
+        let _ = fs::remove_dir_all(&tmp);
         return Err(message);
     }
+    // Swap the verified tree in, keeping the old one until the new one is in place.
+    let _ = fs::remove_dir_all(&old);
+    if dir.exists() && let Err(e) = fs::rename(&dir, &old) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(e.to_string());
+    }
+    if let Err(e) = fs::rename(&tmp, &dir) {
+        let _ = fs::rename(&old, &dir);
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(e.to_string());
+    }
+    let _ = fs::remove_dir_all(&old);
     if let Some(b) = &p.icon0
         && let Err(e) = fs::write(dir.join("icon0.png"), b)
     {
@@ -220,8 +245,9 @@ pub fn run_import(
 }
 
 /// Re-read the written dump and require the boot's entry point to be there:
-/// a manifest with the right magic naming `eboot.bin`, and a non-empty
-/// `modules/eboot.bin`. A tree without those boots nowhere, so it is not
+/// a manifest with the right magic naming `eboot.bin`, a non-empty
+/// `modules/eboot.bin`, a `param.sfo`, and a non-empty file for every
+/// `module=` line. A tree without those boots nowhere, so it is not
 /// a successful import.
 fn verify_dump(dir: &Path) -> Result<(), String> {
     let manifest =
@@ -232,10 +258,24 @@ fn verify_dump(dir: &Path) -> Result<(), String> {
     if !manifest.lines().any(|line| line == "module=eboot.bin") {
         return Err("manifest names no eboot.bin module".to_string());
     }
-    let eboot = dir.join("modules/eboot.bin");
-    match fs::metadata(&eboot) {
-        Ok(meta) if meta.len() > 0 => Ok(()),
-        Ok(_) => Err("modules/eboot.bin is empty".to_string()),
-        Err(e) => Err(format!("no modules/eboot.bin: {e}")),
+    for line in manifest.lines() {
+        let Some(m) = line.strip_prefix("module=") else {
+            continue;
+        };
+        let path = dir.join("modules").join(m);
+        match fs::metadata(&path) {
+            Ok(meta) if meta.len() > 0 => {}
+            Ok(_) => return Err(format!("module {m} is empty")),
+            Err(e) => return Err(format!("no module {m}: {e}")),
+        }
+    }
+    // An imported title stores param.sfo under files/, a raw dump at the root.
+    let sfo = [dir.join("sce_sys/param.sfo"), dir.join("files/sce_sys/param.sfo")]
+        .into_iter()
+        .find(|p| p.exists());
+    match sfo.and_then(|p| fs::metadata(p).ok()) {
+        Some(meta) if meta.len() > 0 => Ok(()),
+        Some(_) => Err("param.sfo is empty".to_string()),
+        None => Err("no param.sfo".to_string()),
     }
 }

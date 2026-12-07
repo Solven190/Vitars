@@ -12,7 +12,7 @@
 
 use std::sync::OnceLock;
 
-use jni::objects::{Global, JByteBuffer, JObject, JString, JValue};
+use jni::objects::{Global, JByteBuffer, JObject, JObjectArray, JString, JValue, Reference};
 use jni::sys::{jint, jlong};
 use jni::{Env, JavaVM, jni_sig, jni_str};
 
@@ -54,6 +54,7 @@ const BUFFER_FLAG_KEY_FRAME: jint = 1;
 const BUFFER_FLAG_END_OF_STREAM: jint = 4;
 const COLOR_FORMAT_YUV420_PLANAR: jint = 19;
 const COLOR_FORMAT_YUV420_SEMI_PLANAR: jint = 21;
+const COLOR_FORMAT_YUV420_FLEXIBLE: jint = 0x7F42_0888;
 
 /// One platform decoder: a `MediaCodec` plus its reusable `BufferInfo`.
 struct Codec {
@@ -64,25 +65,16 @@ struct Codec {
 
 impl Codec {
     /// Create the decoder for `mime`, e.g. "video/avc".
-    fn create(mime: &str) -> Result<Self> {
+    fn create(mime: &str, hardware: bool, low_latency: bool) -> Result<Self> {
         with_env(|env| {
-            let class = env
-                .find_class(jni_str!("android/media/MediaCodec"))
-                .map_err(|e| jni_err("find_class MediaCodec", env, e))?;
-            let mime_obj: JObject = env
-                .new_string(mime)
-                .map_err(|e| jni_err("new_string mime", env, e))?
-                .into();
-            let codec_obj = env
-                .call_static_method(
-                    class,
-                    jni_str!("createDecoderByType"),
-                    jni_sig!("(Ljava/lang/String;)Landroid/media/MediaCodec;"),
-                    &[JValue::Object(&mime_obj)],
-                )
-                .map_err(|e| jni_err("MediaCodec.createDecoderByType", env, e))?
-                .l()
-                .map_err(|e| jni_err("MediaCodec.createDecoderByType", env, e))?;
+            let codec_raw = match select_decoder(env, mime, hardware, low_latency) {
+                Some(name) => match create_by_codec_name(env, &name) {
+                    Ok(raw) => raw,
+                    Err(_) => create_decoder_by_type(env, mime)?,
+                },
+                None => create_decoder_by_type(env, mime)?,
+            };
+            let codec_obj = unsafe { JObject::from_raw(env, codec_raw) };
             let name_obj = env
                 .call_method(
                     &codec_obj,
@@ -118,6 +110,7 @@ impl Codec {
         csd0: &[u8],
         csd1: &[u8],
         max_bytes: usize,
+        low_latency: bool,
     ) -> Result<()> {
         with_env(|env| {
             let format_class = env
@@ -148,6 +141,9 @@ impl Codec {
                 set_format_bytes(env, &format, "csd-1", csd1)?;
             }
             set_format_int(env, &format, "max-input-size", max_bytes as jint)?;
+            if low_latency {
+                set_format_int(env, &format, "low-latency", 1)?;
+            }
             let null = JObject::null();
             env.call_method(
             self.codec.as_obj(),
@@ -191,6 +187,42 @@ impl Codec {
         });
     }
 
+    /// Hand a dequeued output buffer back to the decoder, ignoring failures.
+    fn release_output(&self, index: jint) {
+        let _ = with_env(|env| {
+            self.release_output_in(env, index);
+            Ok::<(), Error>(())
+        });
+    }
+
+    /// Hand a dequeued output buffer back to the decoder, on an attached env.
+    fn release_output_in(&self, env: &mut Env, index: jint) {
+        let _ = env.call_method(
+            self.codec.as_obj(),
+            jni_str!("releaseOutputBuffer"),
+            jni_sig!("(IZ)V"),
+            &[JValue::Int(index), JValue::Bool(false)],
+        );
+        env.exception_clear();
+    }
+
+    /// Hand a dequeued input buffer back to the decoder, on an attached env.
+    fn return_input_in(&self, env: &mut Env, index: jint) {
+        let _ = env.call_method(
+            self.codec.as_obj(),
+            jni_str!("queueInputBuffer"),
+            jni_sig!("(IIIJI)V"),
+            &[
+                JValue::Int(index),
+                JValue::Int(0),
+                JValue::Int(0),
+                JValue::Long(0),
+                JValue::Int(0),
+            ],
+        );
+        env.exception_clear();
+    }
+
     fn dequeue_input(&self, timeout_us: jlong) -> Result<jint> {
         with_env(|env| {
             env.call_method(
@@ -217,14 +249,33 @@ impl Codec {
                 .map_err(|e| jni_err("MediaCodec.getInputBuffer", env, e))?
                 .l()
                 .map_err(|e| jni_err("MediaCodec.getInputBuffer", env, e))?;
+            if buffer.is_null() {
+                self.return_input_in(env, index);
+                return Err(Error::platform(
+                    "MediaCodec.getInputBuffer",
+                    0,
+                    "decoder returned a null input buffer",
+                ));
+            }
             let byte_buffer = unsafe { JByteBuffer::from_raw(env, buffer.into_raw()) };
-            let address = env
-                .get_direct_buffer_address(&byte_buffer)
-                .map_err(|e| jni_err("ByteBuffer address", env, e))?;
-            let capacity = env
-                .get_direct_buffer_capacity(&byte_buffer)
-                .map_err(|e| jni_err("ByteBuffer capacity", env, e))?;
+            let address = match env.get_direct_buffer_address(&byte_buffer) {
+                Ok(address) => address,
+                Err(e) => {
+                    let e = jni_err("ByteBuffer address", env, e);
+                    self.return_input_in(env, index);
+                    return Err(e);
+                }
+            };
+            let capacity = match env.get_direct_buffer_capacity(&byte_buffer) {
+                Ok(capacity) => capacity,
+                Err(e) => {
+                    let e = jni_err("ByteBuffer capacity", env, e);
+                    self.return_input_in(env, index);
+                    return Err(e);
+                }
+            };
             if data.len() > capacity {
+                self.return_input_in(env, index);
                 return Err(Error::unsupported(
                     "H.264 access unit larger than the decoder input buffer",
                 ));
@@ -291,49 +342,70 @@ impl Codec {
         })
     }
 
-    /// Copy the dequeued output buffer out, then release it.
-    fn read_output(&self, index: jint, offset: usize, size: usize) -> Result<Vec<u8>> {
+    /// Copy the dequeued output buffer into `out`, then release it. The buffer
+    /// is released on every exit path, including error paths.
+    fn read_output(
+        &self,
+        index: jint,
+        offset: usize,
+        size: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         with_env(|env| {
-            let buffer = env
-                .call_method(
-                    self.codec.as_obj(),
-                    jni_str!("getOutputBuffer"),
-                    jni_sig!("(I)Ljava/nio/ByteBuffer;"),
-                    &[JValue::Int(index)],
-                )
-                .map_err(|e| jni_err("MediaCodec.getOutputBuffer", env, e))?
-                .l()
-                .map_err(|e| jni_err("MediaCodec.getOutputBuffer", env, e))?;
-            let byte_buffer = unsafe { JByteBuffer::from_raw(env, buffer.into_raw()) };
-            let address = env
-                .get_direct_buffer_address(&byte_buffer)
-                .map_err(|e| jni_err("ByteBuffer address", env, e))?;
-            let capacity = env
-                .get_direct_buffer_capacity(&byte_buffer)
-                .map_err(|e| jni_err("ByteBuffer capacity", env, e))?;
-            if offset + size > capacity {
-                return Err(Error::platform(
-                    "MediaCodec.getOutputBuffer",
-                    0,
-                    "output buffer smaller than BufferInfo",
-                ));
-            }
-            let mut out = vec![0u8; size];
-            unsafe {
-                std::ptr::copy_nonoverlapping(address.add(offset), out.as_mut_ptr(), size);
-            }
-            env.call_method(
-                self.codec.as_obj(),
-                jni_str!("releaseOutputBuffer"),
-                jni_sig!("(IZ)V"),
-                &[JValue::Int(index), JValue::Bool(false)],
-            )
-            .map_err(|e| jni_err("MediaCodec.releaseOutputBuffer", env, e))?;
-            Ok(out)
+            let copied = self.read_output_in(env, index, offset, size, out);
+            self.release_output_in(env, index);
+            copied
         })
     }
 
-    fn read_output_format(&self) -> Result<(u32, u32, u32, u32, jint)> {
+    fn read_output_in(
+        &self,
+        env: &mut Env,
+        index: jint,
+        offset: usize,
+        size: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let buffer = env
+            .call_method(
+                self.codec.as_obj(),
+                jni_str!("getOutputBuffer"),
+                jni_sig!("(I)Ljava/nio/ByteBuffer;"),
+                &[JValue::Int(index)],
+            )
+            .map_err(|e| jni_err("MediaCodec.getOutputBuffer", env, e))?
+            .l()
+            .map_err(|e| jni_err("MediaCodec.getOutputBuffer", env, e))?;
+        if buffer.is_null() {
+            return Err(Error::platform(
+                "MediaCodec.getOutputBuffer",
+                0,
+                "decoder returned a null output buffer",
+            ));
+        }
+        let byte_buffer = unsafe { JByteBuffer::from_raw(env, buffer.into_raw()) };
+        let address = env
+            .get_direct_buffer_address(&byte_buffer)
+            .map_err(|e| jni_err("ByteBuffer address", env, e))?;
+        let capacity = env
+            .get_direct_buffer_capacity(&byte_buffer)
+            .map_err(|e| jni_err("ByteBuffer capacity", env, e))?;
+        if offset + size > capacity {
+            return Err(Error::platform(
+                "MediaCodec.getOutputBuffer",
+                0,
+                "output buffer smaller than BufferInfo",
+            ));
+        }
+        out.clear();
+        out.resize(size, 0);
+        unsafe {
+            std::ptr::copy_nonoverlapping(address.add(offset), out.as_mut_ptr(), size);
+        }
+        Ok(())
+    }
+
+    fn read_output_format(&self) -> Result<(u32, u32, u32, u32, jint, u32, u32, u32, u32)> {
         with_env(|env| {
             let format = env
                 .call_method(
@@ -345,26 +417,258 @@ impl Codec {
                 .map_err(|e| jni_err("MediaCodec.getOutputFormat", env, e))?
                 .l()
                 .map_err(|e| jni_err("MediaCodec.getOutputFormat", env, e))?;
-            let get = |env: &mut Env, key: &str| -> Option<jint> {
-                let key_obj: JObject = env.new_string(key).ok()?.into();
-                env.call_method(
-                    &format,
-                    jni_str!("getInteger"),
-                    jni_sig!("(Ljava/lang/String;)I"),
-                    &[JValue::Object(&key_obj)],
-                )
-                .ok()?
-                .i()
-                .ok()
+            let get = |env: &mut Env, key: &str, default: jint| -> jint {
+                let key_obj: JObject = match env.new_string(key) {
+                    Ok(key_obj) => key_obj.into(),
+                    Err(_) => {
+                        env.exception_clear();
+                        return default;
+                    }
+                };
+                match env
+                    .call_method(
+                        &format,
+                        jni_str!("getInteger"),
+                        jni_sig!("(Ljava/lang/String;I)I"),
+                        &[JValue::Object(&key_obj), JValue::Int(default)],
+                    )
+                    .and_then(|v| v.i())
+                {
+                    Ok(value) => value,
+                    Err(_) => {
+                        env.exception_clear();
+                        default
+                    }
+                }
             };
-            let width = get(env, "width").unwrap_or(0) as u32;
-            let height = get(env, "height").unwrap_or(0) as u32;
-            let stride = get(env, "stride").unwrap_or(width as jint) as u32;
-            let slice_height = get(env, "slice-height").unwrap_or(height as jint) as u32;
-            let color_format = get(env, "color-format").unwrap_or(COLOR_FORMAT_YUV420_SEMI_PLANAR);
-            Ok((width, height, stride, slice_height, color_format))
+            let width = get(env, "width", 0) as u32;
+            let height = get(env, "height", 0) as u32;
+            let stride = get(env, "stride", width as jint) as u32;
+            let slice_height = get(env, "slice-height", height as jint) as u32;
+            let color_format = get(env, "color-format", COLOR_FORMAT_YUV420_SEMI_PLANAR);
+            let crop_left = get(env, "crop-left", 0).max(0) as u32;
+            let crop_top = get(env, "crop-top", 0).max(0) as u32;
+            let crop_right = get(env, "crop-right", 0).max(0) as u32;
+            let crop_bottom = get(env, "crop-bottom", 0).max(0) as u32;
+            Ok((
+                width,
+                height,
+                stride,
+                slice_height,
+                color_format,
+                crop_left,
+                crop_top,
+                crop_right,
+                crop_bottom,
+            ))
         })
     }
+}
+
+/// Read a Java string into a Rust string.
+fn java_string(env: &mut Env, obj: JObject) -> String {
+    let string = unsafe { JString::from_raw(env, obj.into_raw()) };
+    string.try_to_string(env).unwrap_or_default()
+}
+
+/// Create a decoder by codec name.
+fn create_by_codec_name(env: &mut Env, name: &str) -> Result<jni::sys::jobject> {
+    let class = env
+        .find_class(jni_str!("android/media/MediaCodec"))
+        .map_err(|e| jni_err("find_class MediaCodec", env, e))?;
+    let name_obj: JObject = env
+        .new_string(name)
+        .map_err(|e| jni_err("new_string codec name", env, e))?
+        .into();
+    let codec_obj = env
+        .call_static_method(
+            class,
+            jni_str!("createByCodecName"),
+            jni_sig!("(Ljava/lang/String;)Landroid/media/MediaCodec;"),
+            &[JValue::Object(&name_obj)],
+        )
+        .map_err(|e| jni_err("MediaCodec.createByCodecName", env, e))?
+        .l()
+        .map_err(|e| jni_err("MediaCodec.createByCodecName", env, e))?;
+    Ok(codec_obj.into_raw())
+}
+
+/// Create the first decoder for a mime type.
+fn create_decoder_by_type(env: &mut Env, mime: &str) -> Result<jni::sys::jobject> {
+    let class = env
+        .find_class(jni_str!("android/media/MediaCodec"))
+        .map_err(|e| jni_err("find_class MediaCodec", env, e))?;
+    let mime_obj: JObject = env
+        .new_string(mime)
+        .map_err(|e| jni_err("new_string mime", env, e))?
+        .into();
+    let codec_obj = env
+        .call_static_method(
+            class,
+            jni_str!("createDecoderByType"),
+            jni_sig!("(Ljava/lang/String;)Landroid/media/MediaCodec;"),
+            &[JValue::Object(&mime_obj)],
+        )
+        .map_err(|e| jni_err("MediaCodec.createDecoderByType", env, e))?
+        .l()
+        .map_err(|e| jni_err("MediaCodec.createDecoderByType", env, e))?;
+    Ok(codec_obj.into_raw())
+}
+
+/// Pick a decoder for `mime` from the codec list, honouring the hardware and
+/// low-latency requests. Returns `None` when the list cannot be read, so the
+/// caller falls back to the first decoder for the mime type.
+fn select_decoder(env: &mut Env, mime: &str, hardware: bool, low_latency: bool) -> Option<String> {
+    match select_decoder_inner(env, mime, hardware, low_latency) {
+        Ok(name) => name,
+        Err(_) => {
+            env.exception_clear();
+            None
+        }
+    }
+}
+
+fn select_decoder_inner(
+    env: &mut Env,
+    mime: &str,
+    hardware: bool,
+    low_latency: bool,
+) -> Result<Option<String>> {
+    let list_class = env
+        .find_class(jni_str!("android/media/MediaCodecList"))
+        .map_err(|e| jni_err("find_class MediaCodecList", env, e))?;
+    let list = env
+        .new_object(list_class, jni_sig!("(I)V"), &[JValue::Int(0)])
+        .map_err(|e| jni_err("new MediaCodecList", env, e))?;
+    let infos_obj = env
+        .call_method(
+            &list,
+            jni_str!("getCodecInfos"),
+            jni_sig!("()[Landroid/media/MediaCodecInfo;"),
+            &[],
+        )
+        .map_err(|e| jni_err("MediaCodecList.getCodecInfos", env, e))?
+        .l()
+        .map_err(|e| jni_err("MediaCodecList.getCodecInfos", env, e))?;
+    let infos = unsafe { JObjectArray::<JObject>::from_raw(env, infos_obj.into_raw()) };
+    let count = infos
+        .len(env)
+        .map_err(|e| jni_err("MediaCodecList length", env, e))?;
+    let mime_obj: JObject = env
+        .new_string(mime)
+        .map_err(|e| jni_err("new_string mime", env, e))?
+        .into();
+    let mut first: Option<String> = None;
+    let mut hardware_match: Option<String> = None;
+    let mut low_latency_match: Option<String> = None;
+    for index in 0..count {
+        let info = match infos.get_element(env, index) {
+            Ok(info) => info,
+            Err(_) => {
+                env.exception_clear();
+                continue;
+            }
+        };
+        let is_encoder = match env
+            .call_method(&info, jni_str!("isEncoder"), jni_sig!("()Z"), &[])
+            .and_then(|v| v.z())
+        {
+            Ok(v) => v,
+            Err(_) => {
+                env.exception_clear();
+                continue;
+            }
+        };
+        if is_encoder {
+            continue;
+        }
+        let caps = match env
+            .call_method(
+                &info,
+                jni_str!("getCapabilitiesForType"),
+                jni_sig!("(Ljava/lang/String;)Landroid/media/MediaCodecInfo$CodecCapabilities;"),
+                &[JValue::Object(&mime_obj)],
+            )
+            .and_then(|v| v.l())
+        {
+            Ok(caps) => caps,
+            Err(_) => {
+                env.exception_clear();
+                continue;
+            }
+        };
+        if caps.is_null() {
+            continue;
+        }
+        let name = match env
+            .call_method(
+                &info,
+                jni_str!("getName"),
+                jni_sig!("()Ljava/lang/String;"),
+                &[],
+            )
+            .and_then(|v| v.l())
+        {
+            Ok(name_obj) => java_string(env, name_obj),
+            Err(_) => {
+                env.exception_clear();
+                continue;
+            }
+        };
+        if first.is_none() {
+            first = Some(name.clone());
+        }
+        let is_hardware = match env
+            .call_method(
+                &info,
+                jni_str!("isHardwareAccelerated"),
+                jni_sig!("()Z"),
+                &[],
+            )
+            .and_then(|v| v.z())
+        {
+            Ok(v) => v,
+            Err(_) => {
+                env.exception_clear();
+                continue;
+            }
+        };
+        if is_hardware != hardware {
+            continue;
+        }
+        if hardware_match.is_none() {
+            hardware_match = Some(name.clone());
+        }
+        if low_latency {
+            let feature_obj: JObject = match env.new_string("low-latency") {
+                Ok(s) => s.into(),
+                Err(_) => {
+                    env.exception_clear();
+                    continue;
+                }
+            };
+            let supported = match env
+                .call_method(
+                    &caps,
+                    jni_str!("isFeatureSupported"),
+                    jni_sig!("(Ljava/lang/String;)Z"),
+                    &[JValue::Object(&feature_obj)],
+                )
+                .and_then(|v| v.z())
+            {
+                Ok(v) => v,
+                Err(_) => {
+                    env.exception_clear();
+                    continue;
+                }
+            };
+            if supported {
+                low_latency_match = Some(name);
+                break;
+            }
+        }
+    }
+    Ok(low_latency_match.or(hardware_match).or(first))
 }
 
 fn set_format_bytes(env: &mut Env, format: &JObject, key: &str, data: &[u8]) -> Result<()> {
@@ -428,11 +732,16 @@ pub struct AndroidBackend {
     stride: u32,
     slice_height: u32,
     color_format: jint,
+    crop_left: u32,
+    crop_top: u32,
     format_known: bool,
     max_bytes: usize,
+    low_latency: bool,
     eos_sent: bool,
     eos_seen: bool,
     hardware_seen: bool,
+    dropped: u64,
+    read_scratch: Vec<u8>,
 }
 
 // SAFETY: the decoder is used from one caller at a time through an exclusive
@@ -444,7 +753,7 @@ unsafe impl Send for AndroidBackend {}
 impl AndroidBackend {
     /// Open the MediaCodec decoder for `options`.
     pub(crate) fn new(options: BackendOptions) -> Result<Self> {
-        let codec = Codec::create("video/avc")?;
+        let codec = Codec::create("video/avc", options.hardware, options.low_latency)?;
         Ok(AndroidBackend {
             codec,
             configured: false,
@@ -454,21 +763,31 @@ impl AndroidBackend {
             stride: 0,
             slice_height: 0,
             color_format: COLOR_FORMAT_YUV420_SEMI_PLANAR,
+            crop_left: 0,
+            crop_top: 0,
             format_known: false,
             max_bytes: options.max_hardware_picture_bytes,
+            low_latency: options.low_latency,
             eos_sent: false,
             eos_seen: false,
             hardware_seen: false,
+            dropped: 0,
+            read_scratch: Vec::new(),
         })
     }
 
     fn refresh_format(&mut self) -> Result<()> {
-        let (width, height, stride, slice_height, color_format) =
-            self.codec.read_output_format()?;
-        if width > 0 && height > 0 {
-            self.width = width;
-            self.height = height;
-        }
+        let (
+            _width,
+            _height,
+            stride,
+            slice_height,
+            color_format,
+            crop_left,
+            crop_top,
+            _crop_right,
+            _crop_bottom,
+        ) = self.codec.read_output_format()?;
         if stride > 0 {
             self.stride = stride;
         }
@@ -476,6 +795,8 @@ impl AndroidBackend {
             self.slice_height = slice_height;
         }
         self.color_format = color_format;
+        self.crop_left = crop_left;
+        self.crop_top = crop_top;
         self.format_known = true;
         Ok(())
     }
@@ -485,16 +806,21 @@ impl AndroidBackend {
         let height = self.height;
         let stride = self.stride.max(width);
         let slice_height = self.slice_height.max(height);
-        let format = if self.color_format == COLOR_FORMAT_YUV420_PLANAR {
-            PixelFormat::I420
-        } else {
-            PixelFormat::Nv12
+        let format = match self.color_format {
+            COLOR_FORMAT_YUV420_PLANAR => PixelFormat::I420,
+            COLOR_FORMAT_YUV420_SEMI_PLANAR => PixelFormat::Nv12,
+            COLOR_FORMAT_YUV420_FLEXIBLE => {
+                return Err(Error::unsupported(
+                    "MediaCodec returned the flexible colour format, whose plane layout cannot be read from the output format",
+                ));
+            }
+            other => {
+                return Err(Error::unsupported(format!(
+                    "MediaCodec returned colour format {other}, which this backend does not copy"
+                )));
+            }
         };
-        let needed = match format {
-            PixelFormat::Nv12 => stride as usize * slice_height as usize * 3 / 2,
-            PixelFormat::I420 => stride as usize * slice_height as usize * 3 / 2,
-            PixelFormat::Rgba => 0,
-        };
+        let needed = stride as usize * slice_height as usize * 3 / 2;
         if src.len() < needed {
             return Err(Error::platform(
                 "MediaCodec output",
@@ -508,10 +834,51 @@ impl AndroidBackend {
         let h = height as usize;
         let cw = w.div_ceil(2);
         let ch = h.div_ceil(2);
+        let crop_left = self.crop_left as usize;
+        let crop_top = self.crop_top as usize;
+        let y_base = crop_top * stride as usize + crop_left;
+        if y_base + h.saturating_sub(1) * stride as usize + w > src.len() {
+            return Err(Error::platform(
+                "MediaCodec output",
+                0,
+                "crop offset runs past the output buffer",
+            ));
+        }
         match format {
             PixelFormat::Nv12 => {
-                let y_src = src;
-                let uv_src = &src[stride as usize * slice_height as usize..];
+                let uv_base = stride as usize * slice_height as usize
+                    + (crop_top / 2) * stride as usize
+                    + crop_left;
+                if uv_base + ch.saturating_sub(1) * stride as usize + cw * 2 > src.len() {
+                    return Err(Error::platform(
+                        "MediaCodec output",
+                        0,
+                        "crop offset runs past the output buffer",
+                    ));
+                }
+            }
+            PixelFormat::I420 => {
+                let chroma_stride = (stride as usize / 2).max(cw);
+                let v_base = stride as usize * slice_height as usize
+                    + chroma_stride * (slice_height as usize / 2)
+                    + (crop_top / 2) * chroma_stride
+                    + crop_left / 2;
+                if v_base + ch.saturating_sub(1) * chroma_stride + cw > src.len() {
+                    return Err(Error::platform(
+                        "MediaCodec output",
+                        0,
+                        "crop offset runs past the output buffer",
+                    ));
+                }
+            }
+            PixelFormat::Rgba => {}
+        }
+        match format {
+            PixelFormat::Nv12 => {
+                let y_src = &src[crop_top * stride as usize + crop_left..];
+                let uv_src = &src[stride as usize * slice_height as usize
+                    + (crop_top / 2) * stride as usize
+                    + crop_left..];
                 for row in 0..h {
                     let dst = &mut frame.plane_mut(0)[row * w..(row + 1) * w];
                     dst.copy_from_slice(&y_src[row * stride as usize..row * stride as usize + w]);
@@ -525,12 +892,17 @@ impl AndroidBackend {
             }
             PixelFormat::I420 => {
                 let chroma_stride = (stride as usize / 2).max(cw);
-                let u_src = &src[stride as usize * slice_height as usize..];
+                let u_src = &src[stride as usize * slice_height as usize
+                    + (crop_top / 2) * chroma_stride
+                    + crop_left / 2..];
                 let v_src = &src[stride as usize * slice_height as usize
-                    + chroma_stride * (slice_height as usize / 2)..];
+                    + chroma_stride * (slice_height as usize / 2)
+                    + (crop_top / 2) * chroma_stride
+                    + crop_left / 2..];
+                let y_src = &src[crop_top * stride as usize + crop_left..];
                 for row in 0..h {
                     let dst = &mut frame.plane_mut(0)[row * w..(row + 1) * w];
-                    dst.copy_from_slice(&src[row * stride as usize..row * stride as usize + w]);
+                    dst.copy_from_slice(&y_src[row * stride as usize..row * stride as usize + w]);
                 }
                 for row in 0..ch {
                     let dst = &mut frame.plane_mut(1)[row * cw..(row + 1) * cw];
@@ -560,17 +932,28 @@ impl Backend for AndroidBackend {
 
     fn configure(&mut self, config: StreamConfig<'_>) -> Result<()> {
         if self.started {
+            let mut pool = FramePool::new(0);
+            let mut out = Vec::new();
+            let _ = self.drain(&mut pool, &mut out);
             self.codec.stop();
             self.started = false;
         }
         let csd0 = config.avcc.sps.first().map(|v| v.as_slice()).unwrap_or(&[]);
         let csd1 = config.avcc.pps.first().map(|v| v.as_slice()).unwrap_or(&[]);
-        self.codec
-            .configure_video(config.width, config.height, csd0, csd1, self.max_bytes)?;
+        self.codec.configure_video(
+            config.width,
+            config.height,
+            csd0,
+            csd1,
+            self.max_bytes,
+            self.low_latency,
+        )?;
         self.width = config.width;
         self.height = config.height;
         self.stride = config.width;
         self.slice_height = config.height;
+        self.crop_left = 0;
+        self.crop_top = 0;
         self.format_known = false;
         self.configured = true;
         self.started = true;
@@ -598,6 +981,7 @@ impl Backend for AndroidBackend {
             // Input queue full: the decoder is behind. Dropping one access
             // unit is recoverable at the next IDR; blocking the guest
             // scheduler here is not.
+            self.dropped += 1;
             return Ok(());
         }
         let flags = if au.idr { BUFFER_FLAG_KEY_FRAME } else { 0 };
@@ -617,38 +1001,74 @@ impl Backend for AndroidBackend {
             if index < 0 {
                 break;
             }
-            let (offset, size, pts, flags) = self.codec.output_info()?;
-            let data = self
-                .codec
-                .read_output(index, offset as usize, size as usize)?;
-            if flags & BUFFER_FLAG_END_OF_STREAM != 0 {
-                self.eos_seen = true;
-                break;
+            let (offset, size, pts, flags) = match self.codec.output_info() {
+                Ok(info) => info,
+                Err(e) => {
+                    self.codec.release_output(index);
+                    return Err(e);
+                }
+            };
+            let eos = flags & BUFFER_FLAG_END_OF_STREAM != 0;
+            if size == 0 {
+                if eos {
+                    self.eos_seen = true;
+                    break;
+                }
+                self.codec.release_output(index);
+                continue;
             }
-            if size == 0 || data.is_empty() {
+            self.codec.read_output(
+                index,
+                offset as usize,
+                size as usize,
+                &mut self.read_scratch,
+            )?;
+            if self.read_scratch.is_empty() {
+                if eos {
+                    self.eos_seen = true;
+                    break;
+                }
                 continue;
             }
             if !self.format_known {
                 let _ = self.refresh_format();
             }
             if self.width == 0 || self.height == 0 {
+                if eos {
+                    self.eos_seen = true;
+                    break;
+                }
                 continue;
             }
-            let frame = self.copy_frame(pool, &data, pts)?;
+            let frame = self.copy_frame(pool, &self.read_scratch, pts)?;
             self.hardware_seen = true;
             out.push(frame);
+            if eos {
+                self.eos_seen = true;
+                break;
+            }
         }
         Ok(())
     }
 
     fn drain(&mut self, pool: &mut FramePool, out: &mut Vec<Frame>) -> Result<()> {
         if !self.eos_sent && self.configured {
-            let index = self.codec.dequeue_input(1_000)?;
-            if index >= 0 {
-                self.codec
-                    .queue_input(index, &[], 0, BUFFER_FLAG_END_OF_STREAM)?;
-                self.eos_sent = true;
+            let mut index = self.codec.dequeue_input(1_000)?;
+            let mut waited_us = 1_000;
+            while index < 0 && waited_us < 100_000 {
+                index = self.codec.dequeue_input(1_000)?;
+                waited_us += 1_000;
             }
+            if index < 0 {
+                return Err(Error::platform(
+                    "MediaCodec.dequeueInputBuffer",
+                    0,
+                    "no input buffer available to queue end of stream",
+                ));
+            }
+            self.codec
+                .queue_input(index, &[], 0, BUFFER_FLAG_END_OF_STREAM)?;
+            self.eos_sent = true;
         }
         for _ in 0..100 {
             self.poll(pool, out)?;
@@ -679,10 +1099,14 @@ impl Backend for AndroidBackend {
     }
 
     fn detail(&self) -> Option<String> {
-        Some(format!(
+        let mut detail = format!(
             "{} {}x{} color-format={}",
             self.codec.name, self.width, self.height, self.color_format
-        ))
+        );
+        if self.dropped > 0 {
+            detail.push_str(&format!(" dropped={}", self.dropped));
+        }
+        Some(detail)
     }
 }
 

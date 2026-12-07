@@ -157,8 +157,15 @@ fn probe_host_fonts() -> Option<Resolved> {
 #[cfg(target_os = "android")]
 fn probe_host_fonts() -> Option<Resolved> {
     const CANDIDATES: &[&str] = &[
+        "/system/fonts/Roboto-Regular.ttf",
+        "/system/fonts/RobotoStatic-Regular.ttf",
+        "/system/fonts/RobotoFlex-Regular.ttf",
+        "/product/fonts/Roboto-Regular.ttf",
+        "/product/fonts/RobotoStatic-Regular.ttf",
+        "/product/fonts/RobotoFlex-Regular.ttf",
         "/system/fonts/DroidSans.ttf",
         "/system/fonts/NotoSans-Regular.ttf",
+        "/product/fonts/NotoSans-Regular.ttf",
     ];
     for path in CANDIDATES {
         if let Some(bytes) = read_file(path) {

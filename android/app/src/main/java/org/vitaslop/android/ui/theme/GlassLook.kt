@@ -11,8 +11,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
@@ -30,6 +28,7 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 
 // Glass panel colors
 @Immutable
@@ -94,7 +93,8 @@ fun glassColorsOf(scheme: ColorScheme, isDark: Boolean): GlassColors =
 
 val LocalGlassColors = staticCompositionLocalOf {
     val isDark = (Resources.getSystem().configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-    glassColorsOf(if (isDark) darkColorScheme() else lightColorScheme(), isDark = isDark)
+    val scheme = if (isDark) ThemePresets.Christmas.toDarkColorScheme() else ThemePresets.Christmas.toLightColorScheme()
+    glassColorsOf(scheme, isDark = isDark)
 }
 
 // Page backdrop: diagonal glass gradient
@@ -199,7 +199,7 @@ fun GlassDialogPanel(
     widthFraction: Float = 0.88f,
     content: @Composable BoxScope.() -> Unit
 ) {
-    Dialog(onDismissRequest = onDismissRequest) {
+    Dialog(onDismissRequest = onDismissRequest, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Box(
             modifier = Modifier
                 .fillMaxWidth(widthFraction)

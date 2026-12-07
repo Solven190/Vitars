@@ -23,6 +23,7 @@ const RING_CAP_SAMPLES: usize = 192_000;
 pub struct AudioRing {
     queue: Mutex<VecDeque<i16>>,
     dropped: AtomicU64,
+    underruns: AtomicU64,
 }
 
 impl Default for AudioRing {
@@ -30,6 +31,7 @@ impl Default for AudioRing {
         AudioRing {
             queue: Mutex::new(VecDeque::new()),
             dropped: AtomicU64::new(0),
+            underruns: AtomicU64::new(0),
         }
     }
 }
@@ -53,13 +55,31 @@ impl AudioRing {
         let Ok(mut queue) = self.queue.lock() else {
             return Vec::new();
         };
+        if queue.is_empty() {
+            self.underruns.fetch_add(1, Ordering::Relaxed);
+            return Vec::new();
+        }
         let take = max.min(queue.len());
         queue.drain(..take).collect()
     }
 
-    /// Samples dropped to overflow since boot.
+    /// Drop the queued samples and reset the counters.
+    pub fn clear(&self) {
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.clear();
+        }
+        self.dropped.store(0, Ordering::Relaxed);
+        self.underruns.store(0, Ordering::Relaxed);
+    }
+
+    /// Samples dropped to overflow since the last clear.
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Empty polls since the last clear.
+    pub fn underruns(&self) -> u64 {
+        self.underruns.load(Ordering::Relaxed)
     }
 }
 
@@ -127,7 +147,11 @@ impl AudioSink for JniAudioSink {
             let frac = (pos - i as f64) as f32;
             for c in 0..DEVICE_CHANNELS as usize {
                 let sc = c % src_ch;
-                let a = pcm.get(i * src_ch + sc).copied().unwrap_or(0) as f32;
+                let last = pcm
+                    .get((src_frames - 1) * src_ch + sc)
+                    .copied()
+                    .unwrap_or(0);
+                let a = pcm.get(i * src_ch + sc).copied().unwrap_or(last) as f32;
                 let b = pcm.get((i + 1) * src_ch + sc).copied().map_or(a, f32::from);
                 let out = (a + (b - a) * frac) / 32768.0;
                 self.scratch

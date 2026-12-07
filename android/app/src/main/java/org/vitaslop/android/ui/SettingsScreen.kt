@@ -46,6 +46,7 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -67,6 +68,7 @@ import org.vitaslop.android.ui.theme.AppThemeEnum
 import org.vitaslop.android.ui.theme.GlassDialogPanel
 import org.vitaslop.android.ui.theme.GlassSurface
 import org.vitaslop.android.ui.theme.LocalGlassColors
+import java.util.Locale
 
 // Settings row: searchable label + content.
 private data class SettingRowDef(val search: String, val content: @Composable () -> Unit)
@@ -80,7 +82,8 @@ fun SettingsScreen(
     themeName: String,
     onThemeChange: (String) -> Unit,
     onBack: () -> Unit,
-    onImport: (() -> Unit)? = null
+    onImport: (() -> Unit)? = null,
+    onAbout: (() -> Unit)? = null
 ) {
     val global = remember { store.loadGlobal() }
     var current by remember { mutableStateOf(global.effective(titleId?.let { store.loadPatch(it) })) }
@@ -163,6 +166,14 @@ fun SettingsScreen(
                     differs = isPerTitle && current.scaling != global.scaling,
                     onSelect = { current = current.copy(scaling = it) }
                 )
+            },
+            SettingRowDef(stringResource(R.string.lock_landscape)) {
+                SwitchRow(
+                    label = stringResource(R.string.lock_landscape),
+                    checked = current.lockLandscape,
+                    differs = isPerTitle && current.lockLandscape != global.lockLandscape,
+                    onChange = { current = current.copy(lockLandscape = it) }
+                )
             }
         )),
         Triple(stringResource(R.string.controls), Icons.Filled.VideogameAsset, listOf(
@@ -171,7 +182,7 @@ fun SettingsScreen(
                     label = stringResource(R.string.stick_deadzone),
                     value = current.stickDeadzone,
                     valueRange = 0f..0.5f,
-                    valueText = "%.2f".format(current.stickDeadzone),
+                    valueText = "%.2f".format(Locale.US, current.stickDeadzone),
                     differs = isPerTitle && current.stickDeadzone != global.stickDeadzone,
                     onChange = { current = current.copy(stickDeadzone = it) }
                 )
@@ -189,7 +200,7 @@ fun SettingsScreen(
                     label = stringResource(R.string.pad_opacity),
                     value = current.pad.opacity,
                     valueRange = 0.05f..1f,
-                    valueText = "%.2f".format(current.pad.opacity),
+                    valueText = "%.2f".format(Locale.US, current.pad.opacity),
                     differs = isPerTitle && current.pad.opacity != global.pad.opacity,
                     onChange = { current = current.copy(pad = current.pad.copy(opacity = it)) }
                 )
@@ -199,7 +210,7 @@ fun SettingsScreen(
                     label = stringResource(R.string.pad_scale),
                     value = current.pad.scale,
                     valueRange = 0.5f..2f,
-                    valueText = "%.2f".format(current.pad.scale),
+                    valueText = "%.2f".format(Locale.US, current.pad.scale),
                     differs = isPerTitle && current.pad.scale != global.pad.scale,
                     onChange = { current = current.copy(pad = current.pad.copy(scale = it)) }
                 )
@@ -230,6 +241,16 @@ fun SettingsScreen(
                     onChange = { current = current.copy(consoleNotes = it) }
                 )
             },
+            SettingRowDef(stringResource(R.string.fast_forward)) {
+                SliderRow(
+                    label = stringResource(R.string.fast_forward),
+                    value = current.fastForward.toFloat(),
+                    valueRange = 0f..10000f,
+                    valueText = "%d".format(Locale.US, current.fastForward),
+                    differs = isPerTitle && current.fastForward != global.fastForward,
+                    onChange = { current = current.copy(fastForward = it.toInt()) }
+                )
+            },
             SettingRowDef(stringResource(R.string.profile)) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
@@ -241,7 +262,7 @@ fun SettingsScreen(
             }
         )),
         Triple(stringResource(R.string.interface_title), Icons.Filled.Dashboard, listOf(
-            SettingRowDef(stringResource(R.string.theme)) {
+            SettingRowDef(stringResource(R.string.theme) + " " + AppThemeEnum.entries.joinToString(" ") { it.displayName() }) {
                 ThemeSwatchGrid(themeName = themeName, onThemeChange = onThemeChange)
             },
             SettingRowDef(stringResource(R.string.library_view)) {
@@ -283,7 +304,18 @@ fun SettingsScreen(
                     }
                 )
             }
-        ))
+        ) + if (onAbout != null) {
+            listOf(
+                SettingRowDef(stringResource(R.string.about)) {
+                    ActionRow(
+                        label = stringResource(R.string.about),
+                        onClick = { onAbout?.invoke() }
+                    )
+                }
+            )
+        } else {
+            emptyList()
+        })
     ) + installCategory
 
     Scaffold(
@@ -387,7 +419,29 @@ fun SettingsScreen(
                         ) { Text(stringResource(R.string.use_global)) }
                     }
                     Button(
-                        onClick = { current = Settings(); if (isPerTitle) store.savePatch(titleId!!, null) },
+                        onClick = {
+                            if (isPerTitle) {
+                                current = global
+                            } else {
+                                val defaults = Settings()
+                                current = current.copy(
+                                    pauseOnBlur = defaults.pauseOnBlur,
+                                    showFps = defaults.showFps,
+                                    scaling = defaults.scaling,
+                                    stickDeadzone = defaults.stickDeadzone,
+                                    rearTouch = defaults.rearTouch,
+                                    pad = current.pad.copy(
+                                        opacity = defaults.pad.opacity,
+                                        scale = defaults.pad.scale,
+                                        vibrate = defaults.pad.vibrate
+                                    ),
+                                    fastForward = defaults.fastForward,
+                                    lockLandscape = defaults.lockLandscape,
+                                    debugCapture = defaults.debugCapture,
+                                    consoleNotes = defaults.consoleNotes
+                                )
+                            }
+                        },
                         modifier = Modifier.height(48.dp).weight(1f),
                         shape = RoundedCornerShape(24.dp)
                     ) { Text(stringResource(R.string.reset_defaults)) }
@@ -519,10 +573,10 @@ private fun SliderRow(label: String, value: Float, valueRange: ClosedFloatingPoi
             Text(valueText, style = MaterialTheme.typography.bodyMedium, color = scheme.primary)
         }
         val sliderState = rememberSliderState(value, trackRange = valueRange)
-        sliderState.value = value
+        LaunchedEffect(value) { sliderState.value = value }
         Slider(
             state = sliderState,
-            onValueChange = onChange,
+            onValueChange = { sliderState.value = it; onChange(it) },
             modifier = Modifier.fillMaxWidth(),
             thumb = {
                 Box(

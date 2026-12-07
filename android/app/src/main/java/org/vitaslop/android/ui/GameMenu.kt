@@ -4,7 +4,9 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -32,6 +34,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ExitToApp
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VideogameAsset
 import androidx.compose.material3.Icon
@@ -82,7 +85,11 @@ fun GameMenu(
         enter = slideInHorizontally(
             initialOffsetX = { it },
             animationSpec = tween(durationMillis = 170, easing = FastOutSlowInEasing)
-        ) + fadeIn(animationSpec = tween(durationMillis = 120))
+        ) + fadeIn(animationSpec = tween(durationMillis = 120)),
+        exit = slideOutHorizontally(
+            targetOffsetX = { it },
+            animationSpec = tween(durationMillis = 170, easing = FastOutSlowInEasing)
+        ) + fadeOut(animationSpec = tween(durationMillis = 120))
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             Box(
@@ -247,7 +254,7 @@ fun GameMenu(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        RailButton(icon = Icons.Filled.ExitToApp, selected = section == MenuSection.GAME, onClick = { section = MenuSection.GAME })
+                        RailButton(icon = Icons.Filled.SportsEsports, selected = section == MenuSection.GAME, onClick = { section = MenuSection.GAME })
                         RailButton(icon = Icons.Filled.Tune, selected = section == MenuSection.DISPLAY, onClick = { section = MenuSection.DISPLAY })
                         RailButton(icon = Icons.Filled.VideogameAsset, selected = section == MenuSection.CONTROLS, onClick = { section = MenuSection.CONTROLS })
                         RailButton(icon = Icons.Filled.BarChart, selected = section == MenuSection.OVERLAY, onClick = { section = MenuSection.OVERLAY })

@@ -16,7 +16,7 @@
     <string name="show_fps">عرض معدل الإطارات</string>
     <string name="scaling">التحجيم</string>
     <string name="scaling_fit">ملاءمة</string>
-    <string name="scaling_integer">عدد صحيح</string>
+    <string name="scaling_integer">تحجيم صحيح</string>
     <string name="scaling_stretch">تمديد</string>
     <string name="stick_deadzone">المنطقة الميتة للعصا</string>
     <string name="rear_touch">لوحة اللمس الخلفية</string>
@@ -25,7 +25,7 @@
     <string name="pad_vibrate">اهتزاز عند الضغط</string>
     <string name="profile">ملف الحفظ</string>
     <string name="fast_forward">تقديم سريع</string>
-    <string name="debug_capture">التقاط التصحيح</string>
+    <string name="debug_capture">التقاط تصحيح الأخطاء</string>
     <string name="console_notes">ملاحظات وحدة التحكم</string>
     <string name="save">حفظ</string>
     <string name="use_global">استخدام الإعدادات العامة</string>
@@ -39,13 +39,12 @@
     <string name="diagnostics">التشخيص</string>
     <string name="about">حول</string>
     <string name="welcome_title">أهلا بك في vitaslop</string>
-    <string name="welcome_body">محاكي PlayStation Vita يعمل على جهازك. أضف ألعابا تملكها للبدء.</string>
+    <string name="welcome_body">محاكي PlayStation Vita يعمل على جهازك. أضف ألعابًا تملكها للبدء.</string>
     <string name="get_started">ابدأ</string>
     <string name="welcome_intro">vitaslop محاكي PlayStation Vita لأجهزة Android. يشغّل الألعاب التي تملكها على جهازك، مع التحكم باللمس والحفظ وإعدادات لكل لعبة.</string>
     <string name="next">التالي</string>
     <string name="pause">إيقاف مؤقت</string>
     <string name="resume">استئناف</string>
-    <string name="restart">إعادة تشغيل</string>
     <string name="quit">خروج</string>
     <string name="game_menu">قائمة اللعبة</string>
     <string name="fps">إطار/ث</string>
@@ -64,12 +63,12 @@
     <string name="theme">السمة</string>
     <string name="hud_position">موضع مؤشر الأداء</string>
     <string name="hud_layout">تخطيط مؤشر الأداء</string>
-    <string name="hud_top_start">أعلى اليسار</string>
+    <string name="hud_top_start">أعلى البداية</string>
     <string name="hud_top_center">أعلى الوسط</string>
-    <string name="hud_top_end">أعلى اليمين</string>
-    <string name="hud_bottom_start">أسفل اليسار</string>
+    <string name="hud_top_end">أعلى النهاية</string>
+    <string name="hud_bottom_start">أسفل البداية</string>
     <string name="hud_bottom_center">أسفل الوسط</string>
-    <string name="hud_bottom_end">أسفل اليمين</string>
+    <string name="hud_bottom_end">أسفل النهاية</string>
     <string name="hud_horizontal">أفقي</string>
     <string name="hud_vertical">عمودي</string>
     <string name="show_fps_desc">يعرض مؤشر الأداء أثناء اللعب</string>
@@ -88,7 +87,7 @@
     <string name="importing">جار الاستيراد...</string>
     <string name="import_failed">فشل الاستيراد.</string>
     <string name="import_pkg_note">ملف .pkg يحتاج ملف الترخيص work.bin بجانبه.</string>
-    <string name="import_folder_note">يتم نسخ المجلد كاملا أولا، ثم فك تشفيره في المكتبة.</string>
+    <string name="import_folder_note">يتم نسخ المجلد كاملًا أولا، ثم فك تشفيره في المكتبة.</string>
     <string name="import_zip_note">ملف zip يحتوي مجلد لعبة مستخرجا.</string>
     <string name="import_vpk_note">ملف homebrew بصيغة .vpk.</string>
     <string name="loading_game">جار تحميل اللعبة...</string>
@@ -96,4 +95,9 @@
     <string name="present_failed">تعذر عرض صورة اللعبة.</string>
     <string name="title_not_found">هذه اللعبة لم تعد في المكتبة.</string>
     <string name="back">رجوع</string>
+    <string name="no_repatch">لا توجد بيانات rePatch بعد</string>
+    <string name="lock_landscape">القفل على الوضع الأفقي</string>
+    <string name="refresh">تحديث</string>
+    <string name="native_library_missing">تعذّر تحميل المكتبة الأصلية.</string>
+    <string name="import_open_failed">تعذّر فتح الملف المختار.</string>
 </resources>

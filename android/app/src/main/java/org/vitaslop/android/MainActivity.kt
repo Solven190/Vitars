@@ -43,18 +43,17 @@ import org.vitaslop.android.ui.SavesScreen
 import org.vitaslop.android.ui.SettingsScreen
 import org.vitaslop.android.ui.WelcomeScreen
 import org.vitaslop.android.ui.theme.VitaslopTheme
+import org.vitaslop.android.ui.theme.themeByName
 
 // Main activity: navigation host. Managers stay Library-only, never from the game menu.
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (SettingsStore(filesDir).loadGlobal().lockLandscape) {
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-        }
+        applyOrientation()
         setContent {
             val context = LocalContext.current
             val themeStore = remember { ThemeStore(context.filesDir) }
-            var themeName by remember { mutableStateOf(themeStore.load()) }
+            var themeName by remember { mutableStateOf(themeByName(themeStore.load()).name) }
             VitaslopTheme(presetName = themeName) {
                 VitaslopApp(
                     themeName = themeName,
@@ -66,6 +65,20 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onResume() {
+        super.onResume()
+        applyOrientation()
+    }
+
+    // Orientation lock: re-applied on return, so toggling it takes effect.
+    private fun applyOrientation() {
+        requestedOrientation = if (SettingsStore(filesDir).loadGlobal().lockLandscape) {
+            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
 }
 
 @Composable
@@ -75,7 +88,9 @@ fun VitaslopApp(themeName: String, onThemeChange: (String) -> Unit) {
     val library = remember { LibraryStore(context.filesDir) }
     val settings = remember { SettingsStore(context.filesDir) }
     val uiPrefsStore = remember { UiPrefsStore(context.filesDir) }
-    val start = if (library.listTitles().isEmpty()) "welcome" else "library"
+    val start = remember(library, uiPrefsStore) {
+        if (!uiPrefsStore.load().welcomeSeen && library.listTitles().isEmpty()) "welcome" else "library"
+    }
     NavHost(navController = nav, startDestination = start) {
         composable("library") {
             LibraryScreen(
@@ -106,7 +121,8 @@ fun VitaslopApp(themeName: String, onThemeChange: (String) -> Unit) {
                 themeName = themeName,
                 onThemeChange = onThemeChange,
                 onBack = { nav.popBackStack() },
-                onImport = { nav.navigate("import") }
+                onImport = { nav.navigate("import") },
+                onAbout = { nav.navigate("about") }
             )
         }
         composable(
@@ -120,7 +136,8 @@ fun VitaslopApp(themeName: String, onThemeChange: (String) -> Unit) {
                 themeName = themeName,
                 onThemeChange = onThemeChange,
                 onBack = { nav.popBackStack() },
-                onImport = { nav.navigate("import") }
+                onImport = { nav.navigate("import") },
+                onAbout = { nav.navigate("about") }
             )
         }
         composable(
@@ -140,7 +157,11 @@ fun VitaslopApp(themeName: String, onThemeChange: (String) -> Unit) {
             arguments = listOf(navArgument("titleId") { type = NavType.StringType })
         ) { backStack ->
             val titleId = backStack.arguments?.getString("titleId") ?: return@composable
-            val title = library.listTitles().firstOrNull { it.titleId == titleId } ?: return@composable
+            val title = library.listTitles().firstOrNull { it.titleId == titleId }
+            if (title == null) {
+                MissingTitle(onBack = { nav.popBackStack() })
+                return@composable
+            }
             SavesScreen(title = title, onBack = { nav.popBackStack() })
         }
         composable(
@@ -148,7 +169,11 @@ fun VitaslopApp(themeName: String, onThemeChange: (String) -> Unit) {
             arguments = listOf(navArgument("titleId") { type = NavType.StringType })
         ) { backStack ->
             val titleId = backStack.arguments?.getString("titleId") ?: return@composable
-            val title = library.listTitles().firstOrNull { it.titleId == titleId } ?: return@composable
+            val title = library.listTitles().firstOrNull { it.titleId == titleId }
+            if (title == null) {
+                MissingTitle(onBack = { nav.popBackStack() })
+                return@composable
+            }
             AddonsScreen(title = title, onBack = { nav.popBackStack() })
         }
         composable(
@@ -156,7 +181,11 @@ fun VitaslopApp(themeName: String, onThemeChange: (String) -> Unit) {
             arguments = listOf(navArgument("titleId") { type = NavType.StringType })
         ) { backStack ->
             val titleId = backStack.arguments?.getString("titleId") ?: return@composable
-            val title = library.listTitles().firstOrNull { it.titleId == titleId } ?: return@composable
+            val title = library.listTitles().firstOrNull { it.titleId == titleId }
+            if (title == null) {
+                MissingTitle(onBack = { nav.popBackStack() })
+                return@composable
+            }
             RepatchScreen(title = title, onBack = { nav.popBackStack() })
         }
         composable("diagnostics") {
@@ -167,7 +196,12 @@ fun VitaslopApp(themeName: String, onThemeChange: (String) -> Unit) {
         }
         composable("welcome") {
             WelcomeScreen(
-                onDone = { nav.navigate("library") }
+                onDone = {
+                    uiPrefsStore.save(uiPrefsStore.load().copy(welcomeSeen = true))
+                    nav.navigate("library") {
+                        popUpTo("welcome") { inclusive = true }
+                    }
+                }
             )
         }
     }

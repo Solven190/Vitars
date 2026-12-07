@@ -22,7 +22,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
@@ -44,7 +46,7 @@ object VitaButtons {
     const val SQUARE = 0x00008000
 }
 
-// Touch pad: 12 Vita buttons + 2 sticks (45dp buttons, 160dp sticks).
+// Touch pad: 12 Vita buttons + 2 sticks (45dp buttons, 120dp sticks).
 @Composable
 fun TouchPad(
     settingsScale: Float,
@@ -63,23 +65,27 @@ fun TouchPad(
     }
 
     @Composable
-    fun padButton(label: String, bit: Int, mod: Modifier = Modifier) {
+    fun padButton(label: String, bit: Int, mod: Modifier = Modifier, interactive: Boolean = true) {
         Box(
             modifier = mod
                 .size((45 * settingsScale).dp)
                 .clip(CircleShape)
                 .background(Color.White.copy(alpha = 0.12f))
-                .pointerInput(bit) {
-                    detectTapGestures(
-                        onPress = {
-                            pressed = pressed or bit
-                            push()
-                            tryAwaitRelease()
-                            pressed = pressed and bit.inv()
-                            push()
+                .then(
+                    if (interactive) {
+                        Modifier.pointerInput(bit) {
+                            detectTapGestures(
+                                onPress = {
+                                    pressed = pressed or bit
+                                    push()
+                                    tryAwaitRelease()
+                                    pressed = pressed and bit.inv()
+                                    push()
+                                }
+                            )
                         }
-                    )
-                },
+                    } else Modifier
+                ),
             contentAlignment = Alignment.Center
         ) {
             Text(label, color = Color.White)
@@ -90,9 +96,9 @@ fun TouchPad(
     fun holdButton(label: String, bit: Int, mod: Modifier = Modifier) {
         Box(
             modifier = mod
-                .clip(RoundedCornerShape(22.dp))
+                .clip(RoundedCornerShape((22 * settingsScale).dp))
                 .background(Color.White.copy(alpha = 0.12f))
-                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .padding(horizontal = (16 * settingsScale).dp, vertical = (10 * settingsScale).dp)
                 .pointerInput(bit) {
                     detectTapGestures(
                         onPress = {
@@ -110,15 +116,55 @@ fun TouchPad(
         }
     }
 
+    // D-pad button size in pixels, for roll hit-testing.
+    val dpadButtonPx = with(LocalDensity.current) { (45 * settingsScale).dp.toPx() }
+    val dpadActive = remember { mutableMapOf<Int, Int>() }
+
     Column(modifier = modifier.fillMaxWidth().padding(8.dp)) {
         Row {
-            Column {
-                padButton("▲", VitaButtons.UP)
-                Row {
-                    padButton("◀", VitaButtons.LEFT)
-                    padButton("▶", VitaButtons.RIGHT)
+            // D-pad roll: one scope maps the finger position to directions.
+            Box(
+                modifier = Modifier.pointerInput(dpadButtonPx) {
+                    val active = dpadActive
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            var changed = false
+                            for (change in event.changes) {
+                                val id = change.id.value.toInt()
+                                if (change.changedToUp() || !change.pressed) {
+                                    if (active.remove(id) != null) changed = true
+                                } else {
+                                    val bit = dpadDirectionAt(change.position.x, change.position.y, dpadButtonPx)
+                                    if (bit == 0) {
+                                        if (active.remove(id) != null) changed = true
+                                    } else if (active[id] != bit) {
+                                        active[id] = bit
+                                        changed = true
+                                    }
+                                    change.consume()
+                                }
+                            }
+                            if (changed) {
+                                val dpadBits = VitaButtons.UP or VitaButtons.RIGHT or VitaButtons.DOWN or VitaButtons.LEFT
+                                val next = (pressed and dpadBits.inv()) or active.values.fold(0) { acc, bit -> acc or bit }
+                                if (next != pressed) {
+                                    pressed = next
+                                    push()
+                                }
+                            }
+                        }
+                    }
                 }
-                padButton("▼", VitaButtons.DOWN)
+            ) {
+                Column {
+                    padButton("▲", VitaButtons.UP, interactive = false)
+                    Row {
+                        padButton("◀", VitaButtons.LEFT, interactive = false)
+                        padButton("▶", VitaButtons.RIGHT, interactive = false)
+                    }
+                    padButton("▼", VitaButtons.DOWN, interactive = false)
+                }
             }
             Column(modifier = Modifier.padding(start = 16.dp)) {
                 padButton("L", VitaButtons.L)
@@ -134,8 +180,8 @@ fun TouchPad(
             }
         }
         Row(modifier = Modifier.padding(top = 8.dp)) {
-            StickView(label = "L", deadzone = deadzone) { x, y -> lx = x; ly = y; push() }
-            StickView(label = "R", deadzone = deadzone) { x, y -> rx = x; ry = y; push() }
+            StickView(label = "L", deadzone = deadzone, scale = settingsScale) { x, y -> lx = x; ly = y; push() }
+            StickView(label = "R", deadzone = deadzone, scale = settingsScale) { x, y -> rx = x; ry = y; push() }
             Column(modifier = Modifier.padding(start = 16.dp)) {
                 holdButton("Start", VitaButtons.START)
                 holdButton("Select", VitaButtons.SELECT)
@@ -144,17 +190,32 @@ fun TouchPad(
     }
 }
 
+// D-pad hit area: button under the finger position, 0 when outside.
+private fun dpadDirectionAt(x: Float, y: Float, buttonPx: Float): Int {
+    if (x < 0f || y < 0f || x >= buttonPx * 2f || y >= buttonPx * 3f) return 0
+    val col = (x / buttonPx).toInt()
+    val row = (y / buttonPx).toInt()
+    return when {
+        row == 0 && col == 0 -> VitaButtons.UP
+        row == 1 && col == 0 -> VitaButtons.LEFT
+        row == 1 && col == 1 -> VitaButtons.RIGHT
+        row == 2 && col == 0 -> VitaButtons.DOWN
+        else -> 0
+    }
+}
+
 // Stick: drag inside the frame, spring back to centre on release.
 @Composable
-fun StickView(label: String, deadzone: Float, onMove: (x: Int, y: Int) -> Unit) {
+fun StickView(label: String, deadzone: Float, scale: Float, onMove: (x: Int, y: Int) -> Unit) {
     var offsetX by remember { mutableStateOf(0f) }
     var offsetY by remember { mutableStateOf(0f) }
+    val radiusPx = with(LocalDensity.current) { (60 * scale).dp.toPx() }
     Box(
         modifier = Modifier
-            .size(120.dp)
+            .size((120 * scale).dp)
             .clip(CircleShape)
             .background(Color.White.copy(alpha = 0.08f))
-            .pointerInput(Unit) {
+            .pointerInput(radiusPx) {
                 detectDragGestures(
                     onDragEnd = {
                         offsetX = 0f
@@ -170,19 +231,19 @@ fun StickView(label: String, deadzone: Float, onMove: (x: Int, y: Int) -> Unit) 
                     change.consume()
                     offsetX += dragAmount.x
                     offsetY += dragAmount.y
-                    val mag = kotlin.math.sqrt((offsetX / 60f) * (offsetX / 60f) + (offsetY / 60f) * (offsetY / 60f))
+                    val mag = kotlin.math.sqrt((offsetX / radiusPx) * (offsetX / radiusPx) + (offsetY / radiusPx) * (offsetY / radiusPx))
                     if (mag > 1f) {
                         offsetX /= mag
                         offsetY /= mag
                     }
-                    val nx = offsetX / 60f
-                    val ny = offsetY / 60f
+                    val nx = offsetX / radiusPx
+                    val ny = offsetY / radiusPx
                     val len = kotlin.math.sqrt(nx * nx + ny * ny)
                     val ramp = if (len < deadzone) 0f else (len - deadzone) / (1f - deadzone).coerceAtLeast(0.001f)
                     val ux = if (len > 0f) nx / len * ramp else 0f
                     val uy = if (len > 0f) ny / len * ramp else 0f
-                    val x = (128f + ux * 128f).roundToInt().coerceIn(0, 255)
-                    val y = (128f + uy * 128f).roundToInt().coerceIn(0, 255)
+                    val x = (128f + ux * 127f).roundToInt().coerceIn(0, 255)
+                    val y = (128f + uy * 127f).roundToInt().coerceIn(0, 255)
                     onMove(x, y)
                 }
             },
@@ -190,7 +251,7 @@ fun StickView(label: String, deadzone: Float, onMove: (x: Int, y: Int) -> Unit) 
     ) {
         Box(
             modifier = Modifier
-                .size(48.dp)
+                .size((48 * scale).dp)
                 .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
                 .clip(CircleShape)
                 .background(Color.White.copy(alpha = 0.25f))

@@ -37,15 +37,15 @@ data class ThemePreset(
         val onSecondaryContainer = lerp(secondary, Color.White, 0.80f)
         return darkColorScheme(
             primary = primary,
-            onPrimary = onPrimary,
+            onPrimary = readableOn(primary),
             primaryContainer = primaryContainer,
             onPrimaryContainer = lerp(primary, Color.White, 0.80f),
             secondary = secondary,
-            onSecondary = onSecondary,
+            onSecondary = readableOn(secondary),
             secondaryContainer = secondaryContainer,
             onSecondaryContainer = onSecondaryContainer,
             tertiary = secondary,
-            onTertiary = onSecondary,
+            onTertiary = readableOn(secondary),
             tertiaryContainer = secondaryContainer,
             onTertiaryContainer = onSecondaryContainer,
             background = background,
@@ -242,7 +242,7 @@ enum class AppThemeEnum(val preset: ThemePreset) {
     CUSTOM(ThemePresets.Custom);
 
     fun displayName(): String =
-        name.lowercase().replaceFirstChar { it.uppercase() }.replace('_', ' ')
+        name.lowercase().split('_').joinToString(" ") { it.replaceFirstChar { c -> c.uppercase() } }
 }
 
 val DEFAULT_THEME = AppThemeEnum.CHRISTMAS

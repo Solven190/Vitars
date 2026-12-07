@@ -1,7 +1,7 @@
 //! Android implementation of the engine's `World` seam, fed by Kotlin.
 
 use std::io::Read;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -10,22 +10,14 @@ use vitaslop_runtime::{CtrlFrame, TouchFrame, World};
 /// Controller and touch state, written by the JNI setters and read by the
 /// guest thread through `World::poll_ctrl` / `World::poll_touch`.
 pub struct SharedInput {
-    buttons: AtomicU32,
-    lx: AtomicU8,
-    ly: AtomicU8,
-    rx: AtomicU8,
-    ry: AtomicU8,
+    ctrl: Mutex<CtrlFrame>,
     touch: Mutex<[TouchFrame; 2]>,
 }
 
 impl Default for SharedInput {
     fn default() -> Self {
         SharedInput {
-            buttons: AtomicU32::new(0),
-            lx: AtomicU8::new(128),
-            ly: AtomicU8::new(128),
-            rx: AtomicU8::new(128),
-            ry: AtomicU8::new(128),
+            ctrl: Mutex::new(CtrlFrame::default()),
             touch: Mutex::new([TouchFrame::default(); 2]),
         }
     }
@@ -34,11 +26,15 @@ impl Default for SharedInput {
 impl SharedInput {
     /// Latest pad frame from Kotlin (sticks 0..255, 128 neutral).
     pub fn set_ctrl(&self, buttons: u32, lx: u8, ly: u8, rx: u8, ry: u8) {
-        self.buttons.store(buttons, Ordering::Relaxed);
-        self.lx.store(lx, Ordering::Relaxed);
-        self.ly.store(ly, Ordering::Relaxed);
-        self.rx.store(rx, Ordering::Relaxed);
-        self.ry.store(ry, Ordering::Relaxed);
+        if let Ok(mut ctrl) = self.ctrl.lock() {
+            *ctrl = CtrlFrame {
+                buttons,
+                lx,
+                ly,
+                rx,
+                ry,
+            };
+        }
     }
 
     /// Latest touch frame for a panel (port 0 front, 1 back).
@@ -53,11 +49,9 @@ impl SharedInput {
 
     /// Zero pad and touch state, back to neutral sticks and no touches.
     pub fn clear(&self) {
-        self.buttons.store(0, Ordering::Relaxed);
-        self.lx.store(128, Ordering::Relaxed);
-        self.ly.store(128, Ordering::Relaxed);
-        self.rx.store(128, Ordering::Relaxed);
-        self.ry.store(128, Ordering::Relaxed);
+        if let Ok(mut ctrl) = self.ctrl.lock() {
+            *ctrl = CtrlFrame::default();
+        }
         if let Ok(mut touch) = self.touch.lock() {
             *touch = [TouchFrame::default(); 2];
         }
@@ -116,13 +110,11 @@ impl World for AndroidWorld {
         if port != 0 {
             return CtrlFrame::default();
         }
-        CtrlFrame {
-            buttons: self.input.buttons.load(Ordering::Relaxed),
-            lx: self.input.lx.load(Ordering::Relaxed),
-            ly: self.input.ly.load(Ordering::Relaxed),
-            rx: self.input.rx.load(Ordering::Relaxed),
-            ry: self.input.ry.load(Ordering::Relaxed),
-        }
+        self.input
+            .ctrl
+            .lock()
+            .map(|ctrl| *ctrl)
+            .unwrap_or_default()
     }
 
     fn poll_touch(&mut self, port: u32) -> TouchFrame {

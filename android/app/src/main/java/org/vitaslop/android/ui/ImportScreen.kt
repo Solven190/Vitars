@@ -1,6 +1,7 @@
 package org.vitaslop.android.ui
 
 import android.content.ContentResolver
+import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
@@ -30,6 +31,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -46,7 +48,11 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -57,6 +63,8 @@ import org.vitaslop.android.data.TitleInfo
 import org.vitaslop.android.ui.theme.GlassSurface
 import org.vitaslop.android.ui.theme.LocalGlassColors
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
 
 // Import: package / folder / zip / homebrew (.vpk). Picked files are copied
 // to app-private staging first, then the Rust import decrypts them into
@@ -71,99 +79,165 @@ fun ImportScreen(
     val resolver = context.contentResolver
     var tab by remember { mutableStateOf(0) }
     var pkgUri by remember { mutableStateOf<Uri?>(null) }
-    var workUri by remember { mutableStateOf<Uri?>(null) }
-    var fileUri by remember { mutableStateOf<Uri?>(null) }
+    var pkgWorkUri by remember { mutableStateOf<Uri?>(null) }
     var folderUri by remember { mutableStateOf<Uri?>(null) }
+    var zipUri by remember { mutableStateOf<Uri?>(null) }
+    var zipWorkUri by remember { mutableStateOf<Uri?>(null) }
+    var vpkUri by remember { mutableStateOf<Uri?>(null) }
     var importing by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<TitleInfo?>(null) }
     var error by remember { mutableStateOf("") }
+    var importJob by remember { mutableStateOf<Job?>(null) }
     val scope = rememberCoroutineScope()
     val scheme = MaterialTheme.colorScheme
 
+    fun takePersistable(uri: Uri) {
+        try {
+            resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (e: SecurityException) {
+        }
+    }
+
     val pickPkg = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) pkgUri = uri
+        if (uri != null) {
+            takePersistable(uri)
+            pkgUri = uri
+        }
     }
-    val pickWork = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) workUri = uri
+    val pickPkgWork = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            takePersistable(uri)
+            pkgWorkUri = uri
+        }
     }
-    val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) fileUri = uri
+    val pickZip = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            takePersistable(uri)
+            zipUri = uri
+        }
+    }
+    val pickZipWork = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            takePersistable(uri)
+            zipWorkUri = uri
+        }
+    }
+    val pickVpk = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            takePersistable(uri)
+            vpkUri = uri
+        }
     }
     val pickFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) folderUri = uri
+        if (uri != null) {
+            takePersistable(uri)
+            folderUri = uri
+        }
     }
 
     fun canImport(): Boolean = when (tab) {
-        0 -> pkgUri != null && workUri != null
+        0 -> pkgUri != null && pkgWorkUri != null
         1 -> folderUri != null
-        else -> fileUri != null
+        2 -> zipUri != null
+        else -> vpkUri != null
     }
 
     fun runImport() {
+        if (!NativeBridge.libraryLoaded) {
+            error = context.getString(R.string.native_library_missing)
+            return
+        }
+        val snapTab = tab
+        val snapPkg = pkgUri
+        val snapPkgWork = pkgWorkUri
+        val snapFolder = folderUri
+        val snapZip = zipUri
+        val snapZipWork = zipWorkUri
+        val snapVpk = vpkUri
         importing = true
         error = ""
         result = null
-        scope.launch {
-            val outcome = withContext(Dispatchers.IO) {
-                try {
-                    val staging = File(context.filesDir, "import-staging")
-                    staging.deleteRecursively()
-                    staging.mkdirs()
-                    val source: String
-                    var work = ""
-                    when (tab) {
-                        0 -> {
-                            val pkg = File(staging, fileName(resolver, pkgUri!!))
-                            copyUri(resolver, pkgUri!!, pkg)
-                            val workFile = File(staging, "work.bin")
-                            copyUri(resolver, workUri!!, workFile)
-                            source = pkg.absolutePath
-                            work = workFile.absolutePath
-                        }
-                        1 -> {
-                            copyTree(resolver, folderUri!!, staging)
-                            source = staging.absolutePath
-                        }
-                        2 -> {
-                            val file = File(staging, fileName(resolver, fileUri!!))
-                            copyUri(resolver, fileUri!!, file)
-                            source = file.absolutePath
-                            if (workUri != null) {
+        importJob = scope.launch {
+            try {
+                val outcome = withContext(Dispatchers.IO) {
+                    try {
+                        val staging = File(context.filesDir, "import-staging")
+                        staging.deleteRecursively()
+                        staging.mkdirs()
+                        val source: String
+                        var work = ""
+                        when (snapTab) {
+                            0 -> {
+                                val pkgSource = snapPkg ?: throw IllegalStateException("No file picked")
+                                val workSource = snapPkgWork ?: throw IllegalStateException("No file picked")
+                                val pkg = File(staging, fileName(resolver, pkgSource))
+                                copyUri(resolver, pkgSource, pkg)
                                 val workFile = File(staging, "work.bin")
-                                copyUri(resolver, workUri!!, workFile)
+                                copyUri(resolver, workSource, workFile)
+                                source = pkg.absolutePath
                                 work = workFile.absolutePath
                             }
+                            1 -> {
+                                val folderSource = snapFolder ?: throw IllegalStateException("No file picked")
+                                copyTree(resolver, folderSource, staging)
+                                source = staging.absolutePath
+                            }
+                            2 -> {
+                                val zipSource = snapZip ?: throw IllegalStateException("No file picked")
+                                val file = File(staging, fileName(resolver, zipSource))
+                                copyUri(resolver, zipSource, file)
+                                source = file.absolutePath
+                                if (snapZipWork != null) {
+                                    val workFile = File(staging, "work.bin")
+                                    copyUri(resolver, snapZipWork, workFile)
+                                    work = workFile.absolutePath
+                                }
+                            }
+                            else -> {
+                                val vpkSource = snapVpk ?: throw IllegalStateException("No file picked")
+                                val file = File(staging, fileName(resolver, vpkSource))
+                                copyUri(resolver, vpkSource, file)
+                                source = file.absolutePath
+                            }
                         }
-                        else -> {
-                            val file = File(staging, fileName(resolver, fileUri!!))
-                            copyUri(resolver, fileUri!!, file)
-                            source = file.absolutePath
+                        val json = NativeBridge.nativeImport(source, work, library.libraryDir().absolutePath)
+                        if (json.isEmpty()) {
+                            Result.failure<String>(Exception("native import failed"))
+                        } else {
+                            Result.success(json)
                         }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Result.failure(e)
+                    } catch (e: UnsatisfiedLinkError) {
+                        Result.failure(e)
+                    } finally {
+                        File(context.filesDir, "import-staging").deleteRecursively()
                     }
-                    val json = NativeBridge.nativeImport(source, work, library.libraryDir().absolutePath)
-                    if (json.isEmpty()) {
-                        Result.failure<String>(Exception(NativeBridge.nativeLastError().ifEmpty { context.getString(R.string.import_failed) }))
-                    } else {
-                        Result.success(json)
-                    }
-                } catch (e: Exception) {
-                    Result.failure(e)
-                } finally {
-                    File(context.filesDir, "import-staging").deleteRecursively()
                 }
+                outcome.onSuccess { json ->
+                    try {
+                        val obj = JSONObject(json)
+                        result = library.addTitle(
+                            obj.getString("titleId"),
+                            obj.optString("title", obj.getString("titleId")),
+                            obj.optString("appVersion", ""),
+                            obj.optLong("bytes", 0)
+                        )
+                    } catch (e: Exception) {
+                        error = context.getString(R.string.import_failed)
+                    }
+                }.onFailure { e ->
+                    error = if (e is IllegalStateException) {
+                        context.getString(R.string.import_open_failed)
+                    } else {
+                        context.getString(R.string.import_failed)
+                    }
+                }
+            } finally {
+                importing = false
             }
-            outcome.onSuccess { json ->
-                val obj = JSONObject(json)
-                result = library.addTitle(
-                    obj.getString("titleId"),
-                    obj.optString("title", obj.getString("titleId")),
-                    obj.optString("appVersion", ""),
-                    obj.optLong("bytes", 0)
-                )
-            }.onFailure { e ->
-                error = e.message ?: context.getString(R.string.import_failed)
-            }
-            importing = false
         }
     }
 
@@ -222,12 +296,12 @@ fun ImportScreen(
                                 PickRow(
                                     label = stringResource(R.string.import_package),
                                     pickedName = pkgUri?.let { fileName(resolver, it) },
-                                    onPick = { pickPkg.launch(arrayOf("*/*")) }
+                                    onPick = { pickPkg.launch(arrayOf("application/octet-stream")) }
                                 )
                                 PickRow(
                                     label = stringResource(R.string.import_licence),
-                                    pickedName = workUri?.let { fileName(resolver, it) },
-                                    onPick = { pickWork.launch(arrayOf("*/*")) }
+                                    pickedName = pkgWorkUri?.let { fileName(resolver, it) },
+                                    onPick = { pickPkgWork.launch(arrayOf("application/octet-stream")) }
                                 )
                                 Text(stringResource(R.string.import_pkg_note), style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
                             }
@@ -242,21 +316,21 @@ fun ImportScreen(
                             2 -> {
                                 PickRow(
                                     label = stringResource(R.string.import_zip),
-                                    pickedName = fileUri?.let { fileName(resolver, it) },
-                                    onPick = { pickFile.launch(arrayOf("*/*")) }
+                                    pickedName = zipUri?.let { fileName(resolver, it) },
+                                    onPick = { pickZip.launch(arrayOf("application/zip")) }
                                 )
                                 PickRow(
                                     label = stringResource(R.string.import_licence),
-                                    pickedName = workUri?.let { fileName(resolver, it) },
-                                    onPick = { pickWork.launch(arrayOf("*/*")) }
+                                    pickedName = zipWorkUri?.let { fileName(resolver, it) },
+                                    onPick = { pickZipWork.launch(arrayOf("application/octet-stream")) }
                                 )
                                 Text(stringResource(R.string.import_zip_note), style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
                             }
                             else -> {
                                 PickRow(
                                     label = stringResource(R.string.import_homebrew),
-                                    pickedName = fileUri?.let { fileName(resolver, it) },
-                                    onPick = { pickFile.launch(arrayOf("*/*")) }
+                                    pickedName = vpkUri?.let { fileName(resolver, it) },
+                                    onPick = { pickVpk.launch(arrayOf("application/zip")) }
                                 )
                                 Text(stringResource(R.string.import_vpk_note), style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
                             }
@@ -280,6 +354,10 @@ fun ImportScreen(
                     Spacer(modifier = Modifier.height(16.dp))
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     Text(stringResource(R.string.importing), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 8.dp))
+                    Spacer(modifier = Modifier.height(8.dp))
+                    TextButton(onClick = { importJob?.cancel() }, modifier = Modifier.height(48.dp)) {
+                        Text(stringResource(R.string.cancel))
+                    }
                 }
             }
             if (error.isNotEmpty()) {
@@ -307,7 +385,7 @@ fun ImportScreen(
                                     onClick = onDone,
                                     modifier = Modifier.height(48.dp).weight(1f),
                                     shape = RoundedCornerShape(24.dp)
-                                ) { Text(stringResource(R.string.cancel)) }
+                                ) { Text(stringResource(R.string.back)) }
                             }
                         }
                     }
@@ -356,15 +434,26 @@ private fun fileName(resolver: ContentResolver, uri: Uri): String {
 }
 
 // Copy one picked document into staging.
-private fun copyUri(resolver: ContentResolver, uri: Uri, dest: File) {
+private suspend fun copyUri(resolver: ContentResolver, uri: Uri, dest: File) {
     val input = resolver.openInputStream(uri) ?: throw IllegalStateException("Cannot open picked file")
     input.use { src ->
-        dest.outputStream().use { dst -> src.copyTo(dst) }
+        dest.outputStream().use { dst -> copyStream(src, dst) }
+    }
+}
+
+// Chunked stream copy, cancellable between chunks.
+private suspend fun copyStream(src: InputStream, dst: OutputStream) {
+    val buffer = ByteArray(8192)
+    while (true) {
+        currentCoroutineContext().ensureActive()
+        val read = src.read(buffer)
+        if (read < 0) break
+        dst.write(buffer, 0, read)
     }
 }
 
 // Copy a picked folder tree into staging.
-private fun copyTree(resolver: ContentResolver, treeUri: Uri, dest: File, parentDocId: String? = null) {
+private suspend fun copyTree(resolver: ContentResolver, treeUri: Uri, dest: File, parentDocId: String? = null) {
     val parentId = parentDocId ?: DocumentsContract.getTreeDocumentId(treeUri)
     val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
     val projection = arrayOf(
@@ -372,13 +461,18 @@ private fun copyTree(resolver: ContentResolver, treeUri: Uri, dest: File, parent
         DocumentsContract.Document.COLUMN_DISPLAY_NAME,
         DocumentsContract.Document.COLUMN_MIME_TYPE
     )
-    resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+    val cursor = resolver.query(childrenUri, projection, null, null, null)
+        ?: throw IllegalStateException("Cannot list picked folder")
+    cursor.use {
         val idIndex = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
         val nameIndex = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
         val mimeIndex = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+        val seenNames = mutableSetOf<String>()
         while (cursor.moveToNext()) {
+            currentCoroutineContext().ensureActive()
             val docId = cursor.getString(idIndex)
             val name = cursor.getString(nameIndex) ?: continue
+            if (!seenNames.add(name)) throw IllegalStateException("Duplicate file name in picked folder")
             val mime = cursor.getString(mimeIndex)
             val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
             if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
@@ -388,7 +482,7 @@ private fun copyTree(resolver: ContentResolver, treeUri: Uri, dest: File, parent
             } else {
                 val input = resolver.openInputStream(docUri) ?: throw IllegalStateException("Cannot open picked file")
                 input.use { src ->
-                    File(dest, name).outputStream().use { dst -> src.copyTo(dst) }
+                    File(dest, name).outputStream().use { dst -> copyStream(src, dst) }
                 }
             }
         }

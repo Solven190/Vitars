@@ -9,7 +9,7 @@
 
 use std::sync::OnceLock;
 
-use jni::objects::{Global, JByteBuffer, JObject, JString, JValue};
+use jni::objects::{Global, JByteBuffer, JObject, JString, JValue, Reference};
 use jni::sys::{jint, jlong};
 use jni::{Env, JavaVM, jni_sig, jni_str};
 
@@ -20,7 +20,7 @@ use crate::{DecoderConfig, Pcm};
 static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
 
 /// Register the JVM for every MediaCodec call on this process.
-pub(crate) fn set_java_vm(vm: JavaVM) {
+pub fn set_java_vm(vm: JavaVM) {
     let _ = JAVA_VM.set(vm);
 }
 
@@ -42,7 +42,6 @@ fn jni_err(call: &'static str, env: &mut Env, err: jni::errors::Error) -> Error 
 
 const INFO_OUTPUT_FORMAT_CHANGED: jint = -2;
 const INFO_TRY_AGAIN_LATER: jint = -1;
-const BUFFER_FLAG_END_OF_STREAM: jint = 4;
 
 /// One platform decoder: a `MediaCodec` plus its reusable `BufferInfo`.
 struct Codec {
@@ -192,6 +191,42 @@ impl Codec {
         });
     }
 
+    /// Hand a dequeued output buffer back to the decoder, ignoring failures.
+    fn release_output(&self, index: jint) {
+        let _ = with_env(|env| {
+            self.release_output_in(env, index);
+            Ok::<(), Error>(())
+        });
+    }
+
+    /// Hand a dequeued output buffer back to the decoder, on an attached env.
+    fn release_output_in(&self, env: &mut Env, index: jint) {
+        let _ = env.call_method(
+            self.codec.as_obj(),
+            jni_str!("releaseOutputBuffer"),
+            jni_sig!("(IZ)V"),
+            &[JValue::Int(index), JValue::Bool(false)],
+        );
+        env.exception_clear();
+    }
+
+    /// Hand a dequeued input buffer back to the decoder, on an attached env.
+    fn return_input_in(&self, env: &mut Env, index: jint) {
+        let _ = env.call_method(
+            self.codec.as_obj(),
+            jni_str!("queueInputBuffer"),
+            jni_sig!("(IIIJI)V"),
+            &[
+                JValue::Int(index),
+                JValue::Int(0),
+                JValue::Int(0),
+                JValue::Long(0),
+                JValue::Int(0),
+            ],
+        );
+        env.exception_clear();
+    }
+
     fn dequeue_input(&self, timeout_us: jlong) -> Result<jint> {
         with_env(|env| {
             env.call_method(
@@ -218,14 +253,33 @@ impl Codec {
                 .map_err(|e| jni_err("MediaCodec.getInputBuffer", env, e))?
                 .l()
                 .map_err(|e| jni_err("MediaCodec.getInputBuffer", env, e))?;
+            if buffer.is_null() {
+                self.return_input_in(env, index);
+                return Err(Error::platform(
+                    "MediaCodec.getInputBuffer",
+                    0,
+                    "decoder returned a null input buffer",
+                ));
+            }
             let byte_buffer = unsafe { JByteBuffer::from_raw(env, buffer.into_raw()) };
-            let address = env
-                .get_direct_buffer_address(&byte_buffer)
-                .map_err(|e| jni_err("ByteBuffer address", env, e))?;
-            let capacity = env
-                .get_direct_buffer_capacity(&byte_buffer)
-                .map_err(|e| jni_err("ByteBuffer capacity", env, e))?;
+            let address = match env.get_direct_buffer_address(&byte_buffer) {
+                Ok(address) => address,
+                Err(e) => {
+                    let e = jni_err("ByteBuffer address", env, e);
+                    self.return_input_in(env, index);
+                    return Err(e);
+                }
+            };
+            let capacity = match env.get_direct_buffer_capacity(&byte_buffer) {
+                Ok(capacity) => capacity,
+                Err(e) => {
+                    let e = jni_err("ByteBuffer capacity", env, e);
+                    self.return_input_in(env, index);
+                    return Err(e);
+                }
+            };
             if data.len() > capacity {
+                self.return_input_in(env, index);
                 return Err(Error::Stream(
                     "AAC access unit larger than the decoder input buffer".to_string(),
                 ));
@@ -292,46 +346,67 @@ impl Codec {
         })
     }
 
-    /// Copy the dequeued output buffer out, then release it.
-    fn read_output(&self, index: jint, offset: usize, size: usize) -> Result<Vec<u8>> {
+    /// Copy the dequeued output buffer into `out`, then release it. The buffer
+    /// is released on every exit path, including error paths.
+    fn read_output(
+        &self,
+        index: jint,
+        offset: usize,
+        size: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         with_env(|env| {
-            let buffer = env
-                .call_method(
-                    self.codec.as_obj(),
-                    jni_str!("getOutputBuffer"),
-                    jni_sig!("(I)Ljava/nio/ByteBuffer;"),
-                    &[JValue::Int(index)],
-                )
-                .map_err(|e| jni_err("MediaCodec.getOutputBuffer", env, e))?
-                .l()
-                .map_err(|e| jni_err("MediaCodec.getOutputBuffer", env, e))?;
-            let byte_buffer = unsafe { JByteBuffer::from_raw(env, buffer.into_raw()) };
-            let address = env
-                .get_direct_buffer_address(&byte_buffer)
-                .map_err(|e| jni_err("ByteBuffer address", env, e))?;
-            let capacity = env
-                .get_direct_buffer_capacity(&byte_buffer)
-                .map_err(|e| jni_err("ByteBuffer capacity", env, e))?;
-            if offset + size > capacity {
-                return Err(Error::platform(
-                    "MediaCodec.getOutputBuffer",
-                    0,
-                    "output buffer smaller than BufferInfo",
-                ));
-            }
-            let mut out = vec![0u8; size];
-            unsafe {
-                std::ptr::copy_nonoverlapping(address.add(offset), out.as_mut_ptr(), size);
-            }
-            env.call_method(
-                self.codec.as_obj(),
-                jni_str!("releaseOutputBuffer"),
-                jni_sig!("(IZ)V"),
-                &[JValue::Int(index), JValue::Bool(false)],
-            )
-            .map_err(|e| jni_err("MediaCodec.releaseOutputBuffer", env, e))?;
-            Ok(out)
+            let copied = self.read_output_in(env, index, offset, size, out);
+            self.release_output_in(env, index);
+            copied
         })
+    }
+
+    fn read_output_in(
+        &self,
+        env: &mut Env,
+        index: jint,
+        offset: usize,
+        size: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let buffer = env
+            .call_method(
+                self.codec.as_obj(),
+                jni_str!("getOutputBuffer"),
+                jni_sig!("(I)Ljava/nio/ByteBuffer;"),
+                &[JValue::Int(index)],
+            )
+            .map_err(|e| jni_err("MediaCodec.getOutputBuffer", env, e))?
+            .l()
+            .map_err(|e| jni_err("MediaCodec.getOutputBuffer", env, e))?;
+        if buffer.is_null() {
+            return Err(Error::platform(
+                "MediaCodec.getOutputBuffer",
+                0,
+                "decoder returned a null output buffer",
+            ));
+        }
+        let byte_buffer = unsafe { JByteBuffer::from_raw(env, buffer.into_raw()) };
+        let address = env
+            .get_direct_buffer_address(&byte_buffer)
+            .map_err(|e| jni_err("ByteBuffer address", env, e))?;
+        let capacity = env
+            .get_direct_buffer_capacity(&byte_buffer)
+            .map_err(|e| jni_err("ByteBuffer capacity", env, e))?;
+        if offset + size > capacity {
+            return Err(Error::platform(
+                "MediaCodec.getOutputBuffer",
+                0,
+                "output buffer smaller than BufferInfo",
+            ));
+        }
+        out.clear();
+        out.resize(size, 0);
+        unsafe {
+            std::ptr::copy_nonoverlapping(address.add(offset), out.as_mut_ptr(), size);
+        }
+        Ok(())
     }
 
     fn read_output_format(&self) -> Result<(u32, u32)> {
@@ -346,20 +421,32 @@ impl Codec {
                 .map_err(|e| jni_err("MediaCodec.getOutputFormat", env, e))?
                 .l()
                 .map_err(|e| jni_err("MediaCodec.getOutputFormat", env, e))?;
-            let get = |env: &mut Env, key: &str| -> Option<jint> {
-                let key_obj: JObject = env.new_string(key).ok()?.into();
-                env.call_method(
-                    &format,
-                    jni_str!("getInteger"),
-                    jni_sig!("(Ljava/lang/String;)I"),
-                    &[JValue::Object(&key_obj)],
-                )
-                .ok()?
-                .i()
-                .ok()
+            let get = |env: &mut Env, key: &str, default: jint| -> jint {
+                let key_obj: JObject = match env.new_string(key) {
+                    Ok(key_obj) => key_obj.into(),
+                    Err(_) => {
+                        env.exception_clear();
+                        return default;
+                    }
+                };
+                match env
+                    .call_method(
+                        &format,
+                        jni_str!("getInteger"),
+                        jni_sig!("(Ljava/lang/String;I)I"),
+                        &[JValue::Object(&key_obj), JValue::Int(default)],
+                    )
+                    .and_then(|v| v.i())
+                {
+                    Ok(value) => value,
+                    Err(_) => {
+                        env.exception_clear();
+                        default
+                    }
+                }
             };
-            let sample_rate = get(env, "sample-rate").unwrap_or(0) as u32;
-            let channels = get(env, "channel-count").unwrap_or(0) as u32;
+            let sample_rate = get(env, "sample-rate", 0) as u32;
+            let channels = get(env, "channel-count", 0) as u32;
             Ok((sample_rate, channels))
         })
     }
@@ -370,6 +457,8 @@ pub(crate) struct AndroidAacBackend {
     codec: Codec,
     channels: u32,
     sample_rate: u32,
+    dropped: u64,
+    read_scratch: Vec<u8>,
 }
 
 // SAFETY: the decoder is used from one caller at a time through an exclusive
@@ -380,11 +469,16 @@ impl AndroidAacBackend {
     /// Open the MediaCodec decoder for `config`.
     pub(crate) fn new(config: &DecoderConfig) -> Result<Self> {
         let codec = Codec::create("audio/mp4a-latm")?;
-        codec.configure_audio(&config.asc, config.sample_rate, config.channels)?;
+        if let Err(e) = codec.configure_audio(&config.asc, config.sample_rate, config.channels) {
+            codec.release();
+            return Err(e);
+        }
         Ok(AndroidAacBackend {
             codec,
             channels: config.channels,
             sample_rate: config.sample_rate,
+            dropped: 0,
+            read_scratch: Vec::new(),
         })
     }
 }
@@ -400,6 +494,7 @@ impl Backend for AndroidAacBackend {
         if index < 0 {
             // Input queue full: dropping one AAC frame is recoverable;
             // blocking the guest scheduler here is not.
+            self.dropped += 1;
             return Ok(());
         }
         self.codec.queue_input(index, es, pts, 0)
@@ -421,18 +516,28 @@ impl Backend for AndroidAacBackend {
         if index == INFO_TRY_AGAIN_LATER || index < 0 {
             return Ok(None);
         }
-        let (offset, size, pts, flags) = self.codec.output_info()?;
-        let data = self
-            .codec
-            .read_output(index, offset as usize, size as usize)?;
-        if flags & BUFFER_FLAG_END_OF_STREAM != 0 {
+        let (offset, size, pts, _flags) = match self.codec.output_info() {
+            Ok(info) => info,
+            Err(e) => {
+                self.codec.release_output(index);
+                return Err(e);
+            }
+        };
+        if size == 0 {
+            self.codec.release_output(index);
             return Ok(None);
         }
-        if size == 0 || data.is_empty() {
+        self.codec.read_output(
+            index,
+            offset as usize,
+            size as usize,
+            &mut self.read_scratch,
+        )?;
+        if self.read_scratch.is_empty() {
             return Ok(None);
         }
-        let mut samples = Vec::with_capacity(data.len() / 2);
-        for chunk in data.chunks_exact(2) {
+        let mut samples = Vec::with_capacity(self.read_scratch.len() / 2);
+        for chunk in self.read_scratch.chunks_exact(2) {
             samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
         }
         Ok(Some(Pcm {
@@ -448,10 +553,14 @@ impl Backend for AndroidAacBackend {
     }
 
     fn describe(&self) -> String {
-        format!(
+        let mut describe = format!(
             "MediaCodec {} ({} ch, {} Hz)",
             self.codec.name, self.channels, self.sample_rate
-        )
+        );
+        if self.dropped > 0 {
+            describe.push_str(&format!(" dropped={}", self.dropped));
+        }
+        describe
     }
 }
 

@@ -45,7 +45,6 @@
     <string name="next">Next</string>
     <string name="pause">Pause</string>
     <string name="resume">Resume</string>
-    <string name="restart">Restart</string>
     <string name="quit">Quit</string>
     <string name="game_menu">Game menu</string>
     <string name="fps">FPS</string>
@@ -64,12 +63,12 @@
     <string name="theme">Theme</string>
     <string name="hud_position">HUD position</string>
     <string name="hud_layout">HUD layout</string>
-    <string name="hud_top_start">Top left</string>
+    <string name="hud_top_start">Top start</string>
     <string name="hud_top_center">Top centre</string>
-    <string name="hud_top_end">Top right</string>
-    <string name="hud_bottom_start">Bottom left</string>
+    <string name="hud_top_end">Top end</string>
+    <string name="hud_bottom_start">Bottom start</string>
     <string name="hud_bottom_center">Bottom centre</string>
-    <string name="hud_bottom_end">Bottom right</string>
+    <string name="hud_bottom_end">Bottom end</string>
     <string name="hud_horizontal">Horizontal</string>
     <string name="hud_vertical">Vertical</string>
     <string name="show_fps_desc">Shows the performance overlay while playing</string>
@@ -96,4 +95,9 @@
     <string name="present_failed">Could not show the game picture.</string>
     <string name="title_not_found">This game is no longer in the library.</string>
     <string name="back">Back</string>
+    <string name="no_repatch">No rePatch data yet</string>
+    <string name="lock_landscape">Lock to landscape</string>
+    <string name="refresh">Refresh</string>
+    <string name="native_library_missing">The native library could not be loaded.</string>
+    <string name="import_open_failed">Could not open the picked file.</string>
 </resources>

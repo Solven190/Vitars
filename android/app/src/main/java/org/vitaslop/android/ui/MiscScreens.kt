@@ -60,7 +60,7 @@ private fun BackTopBar(title: String, onBack: () -> Unit) {
     )
 }
 
-// Saves: per-title save entries (gamedata.zip under saves/<titleId>).
+// Saves: no-saves message for a title.
 @Composable
 fun SavesScreen(title: TitleInfo, onBack: () -> Unit) {
     Scaffold(
@@ -73,13 +73,13 @@ fun SavesScreen(title: TitleInfo, onBack: () -> Unit) {
             }
             Spacer(modifier = Modifier.height(16.dp))
             Button(onClick = onBack, modifier = Modifier.height(48.dp), shape = RoundedCornerShape(24.dp)) {
-                Text(stringResource(R.string.cancel))
+                Text(stringResource(R.string.back))
             }
         }
     }
 }
 
-// Add-ons and rePatch: full pages, same pattern as Saves.
+// Add-ons: no-add-ons message for a title.
 @Composable
 fun AddonsScreen(title: TitleInfo, onBack: () -> Unit) {
     Scaffold(
@@ -92,13 +92,13 @@ fun AddonsScreen(title: TitleInfo, onBack: () -> Unit) {
             }
             Spacer(modifier = Modifier.height(16.dp))
             Button(onClick = onBack, modifier = Modifier.height(48.dp), shape = RoundedCornerShape(24.dp)) {
-                Text(stringResource(R.string.cancel))
+                Text(stringResource(R.string.back))
             }
         }
     }
 }
 
-// rePatch: per-title patch files, same full-page pattern as Add-ons.
+// rePatch: no-rePatch-data message for a title.
 @Composable
 fun RepatchScreen(title: TitleInfo, onBack: () -> Unit) {
     Scaffold(
@@ -107,11 +107,11 @@ fun RepatchScreen(title: TitleInfo, onBack: () -> Unit) {
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding).padding(16.dp)) {
             GlassSurface(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.no_addons), modifier = Modifier.padding(16.dp))
+                Text(stringResource(R.string.no_repatch), modifier = Modifier.padding(16.dp))
             }
             Spacer(modifier = Modifier.height(16.dp))
             Button(onClick = onBack, modifier = Modifier.height(48.dp), shape = RoundedCornerShape(24.dp)) {
-                Text(stringResource(R.string.cancel))
+                Text(stringResource(R.string.back))
             }
         }
     }
@@ -120,14 +120,28 @@ fun RepatchScreen(title: TitleInfo, onBack: () -> Unit) {
 // Diagnostics: engine version, info, last error.
 @Composable
 fun DiagnosticsScreen(onBack: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
     var version by remember { mutableStateOf("") }
     var engineInfo by remember { mutableStateOf("") }
     var lastError by remember { mutableStateOf("") }
-    LaunchedEffect(Unit) {
-        version = NativeBridge.nativeVersion()
-        engineInfo = NativeBridge.nativeEngineInfo()
-        lastError = NativeBridge.nativeLastError()
+    var loadFailed by remember { mutableStateOf(!NativeBridge.libraryLoaded) }
+    fun refresh() {
+        if (!NativeBridge.libraryLoaded) {
+            loadFailed = true
+            return
+        }
+        try {
+            version = NativeBridge.nativeVersion()
+            engineInfo = NativeBridge.nativeEngineInfo()
+            lastError = NativeBridge.nativeLastError()
+            loadFailed = false
+        } catch (e: Exception) {
+            loadFailed = true
+        } catch (e: LinkageError) {
+            loadFailed = true
+        }
     }
+    LaunchedEffect(Unit) { refresh() }
     Scaffold(
         containerColor = Color.Transparent,
         topBar = { BackTopBar(stringResource(R.string.diagnostics), onBack) }
@@ -135,14 +149,22 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
         Column(modifier = Modifier.fillMaxSize().padding(padding).padding(16.dp)) {
             GlassSurface(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(stringResource(R.string.version) + ": " + version)
-                    Text(stringResource(R.string.engine_info) + ": " + engineInfo)
-                    Text(stringResource(R.string.last_error) + ": " + lastError)
+                    if (loadFailed) {
+                        Text(stringResource(R.string.native_library_missing), color = scheme.error)
+                    }
+                    Text(stringResource(R.string.version) + ": " + version.ifEmpty { "-" })
+                    Text(stringResource(R.string.engine_info) + ": " + engineInfo.ifEmpty { "-" })
+                    Text(stringResource(R.string.last_error) + ": " + lastError.ifEmpty { "-" })
                 }
             }
             Spacer(modifier = Modifier.height(16.dp))
-            Button(onClick = onBack, modifier = Modifier.height(48.dp), shape = RoundedCornerShape(24.dp)) {
-                Text(stringResource(R.string.cancel))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onBack, modifier = Modifier.height(48.dp).weight(1f), shape = RoundedCornerShape(24.dp)) {
+                    Text(stringResource(R.string.back))
+                }
+                Button(onClick = { refresh() }, modifier = Modifier.height(48.dp).weight(1f), shape = RoundedCornerShape(24.dp)) {
+                    Text(stringResource(R.string.refresh))
+                }
             }
         }
     }
@@ -164,7 +186,7 @@ fun AboutScreen(onBack: () -> Unit) {
             }
             Spacer(modifier = Modifier.height(16.dp))
             Button(onClick = onBack, modifier = Modifier.height(48.dp), shape = RoundedCornerShape(24.dp)) {
-                Text(stringResource(R.string.cancel))
+                Text(stringResource(R.string.back))
             }
         }
     }
@@ -269,12 +291,14 @@ fun WelcomeScreen(onDone: () -> Unit) {
                     Text(stringResource(R.string.get_started))
                 }
             }
-            TextButton(
-                onClick = { if (page == 0) onDone() else page = 0 },
-                modifier = Modifier.fillMaxWidth().height(48.dp),
-                shape = RoundedCornerShape(24.dp)
-            ) {
-                Text(stringResource(if (page == 0) R.string.get_started else R.string.back))
+            if (page == 1) {
+                TextButton(
+                    onClick = { page = 0 },
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(24.dp)
+                ) {
+                    Text(stringResource(R.string.back))
+                }
             }
             Spacer(modifier = Modifier.height(8.dp))
         }

@@ -1,16 +1,18 @@
 package org.vitaslop.android.data
 
+import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.annotations.SerializedName
 import java.io.File
+
+private const val TAG = "LibraryStore"
 
 // Library entry: one title in the library.
 data class TitleInfo(
     @SerializedName("titleId") val titleId: String,
     @SerializedName("title") val title: String,
     @SerializedName("appVersion") val appVersion: String = "",
-    @SerializedName("bytes") val bytes: Long = 0,
-    @SerializedName("coverPath") val coverPath: String? = null
+    @SerializedName("bytes") val bytes: Long = 0
 )
 
 // Library store: library/<TITLE_ID>/meta.json, saves kept under saves/.
@@ -45,11 +47,12 @@ class LibraryStore(private val filesDir: File) {
                     gson.fromJson(meta.readText(), TitleInfo::class.java)
                         ?.takeIf { it.titleId.isNotEmpty() && it.title.isNotEmpty() }
                 } catch (e: Exception) {
+                    Log.w(TAG, "Failed to parse meta.json for ${child.name}", e)
                     null
                 }
                 if (info != null) {
-                    out.add(info)
-                } else if (hasManifest) {
+                    out.add(if (info.titleId != child.name) info.copy(titleId = child.name) else info)
+                } else {
                     out.add(TitleInfo(titleId = child.name, title = child.name))
                 }
             } else if (hasManifest) {
@@ -62,13 +65,11 @@ class LibraryStore(private val filesDir: File) {
     fun addTitle(titleId: String, title: String, appVersion: String = "", bytes: Long = 0): TitleInfo {
         val dir = gameDir(titleId)
         if (!dir.exists()) dir.mkdirs()
-        val icon = File(dir, "icon0.png")
         val info = TitleInfo(
             titleId = titleId,
             title = title,
             appVersion = appVersion,
-            bytes = bytes,
-            coverPath = if (icon.exists()) icon.absolutePath else null
+            bytes = bytes
         )
         writeTextAtomic(File(dir, "meta.json"), gson.toJson(info))
         return info

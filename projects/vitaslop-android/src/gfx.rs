@@ -25,8 +25,7 @@ const ACQUIRE_FAILURE_LIMIT: u32 = 240;
 
 #[link(name = "android")]
 unsafe extern "C" {
-    // NOT VERIFIED against a local NDK: standard NDK surface functions, to be
-    // confirmed by the Android CI build.
+    // Standard NDK surface functions.
     fn ANativeWindow_fromSurface(env: *mut c_void, surface: *mut c_void) -> *mut c_void;
     fn ANativeWindow_release(window: *mut c_void);
 }
@@ -302,16 +301,13 @@ impl Gfx {
             if self.depth.as_ref().map(|d| d.0) != Some((dw, dh)) {
                 self.depth = Some(((dw, dh), make_depth(&self.device, dw, dh)));
             }
-            let Some(stage) = self.scaler.current() else {
-                return true;
-            };
-            let Some((_, depth)) = self.depth.as_ref() else {
-                return true;
-            };
-            // Held from encode through submit: the renderer recalls its
-            // staging belt at the top of each chain, trusting the previous
-            // encoder has been submitted by then.
+            let mut encoded = false;
+            if let (Some(stage), Some((_, depth))) =
+                (self.scaler.current(), self.depth.as_ref())
             {
+                // Held from encode through submit: the renderer recalls its
+                // staging belt at the top of each chain, trusting the previous
+                // encoder has been submitted by then.
                 let mut slot = self.renderer.lock().unwrap_or_else(|e| e.into_inner());
                 if slot.is_none() {
                     *slot = Some(GeneralRenderer::from_device(
@@ -322,25 +318,28 @@ impl Gfx {
                         false,
                     ));
                 }
-                let Some(renderer) = slot.as_mut() else {
-                    return true;
-                };
-                renderer.set_presented(presents);
-                renderer.encode_present(
-                    &mut encoder,
-                    &stage.view,
-                    depth,
-                    &stage.texture,
-                    scenes,
-                    presents,
-                    (dw, dh),
-                    CLEAR,
-                );
-                let rect = scale_rect(self.scaling, (dw, dh), (fw, fh));
-                self.scaler
-                    .encode_rect(&self.queue, &mut encoder, &view, rect);
-                self.queue.submit([encoder.finish()]);
+                if let Some(renderer) = slot.as_mut() {
+                    renderer.set_presented(presents);
+                    renderer.encode_present(
+                        &mut encoder,
+                        &stage.view,
+                        depth,
+                        &stage.texture,
+                        scenes,
+                        presents,
+                        (dw, dh),
+                        CLEAR,
+                    );
+                    let rect = scale_rect(self.scaling, (dw, dh), (fw, fh));
+                    self.scaler
+                        .encode_rect(&self.queue, &mut encoder, &view, rect);
+                    encoded = true;
+                }
             }
+            if !encoded {
+                clear_view(&mut encoder, &view);
+            }
+            self.queue.submit([encoder.finish()]);
             let wb = self
                 .renderer
                 .lock()
@@ -359,28 +358,7 @@ impl Gfx {
                 .encode_rect(&self.queue, &mut encoder, &view, rect);
             self.queue.submit([encoder.finish()]);
         } else {
-            let color = wgpu::Color {
-                r: 11.0 / 255.0,
-                g: 11.0 / 255.0,
-                b: 18.0 / 255.0,
-                a: 1.0,
-            };
-            let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(color),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
+            clear_view(&mut encoder, &view);
             self.queue.submit([encoder.finish()]);
         }
         self.queue.present(frame);
@@ -392,6 +370,32 @@ impl Drop for Gfx {
     fn drop(&mut self) {
         self.release();
     }
+}
+
+/// Clear `view` to the background colour.
+fn clear_view(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+    let color = wgpu::Color {
+        r: 11.0 / 255.0,
+        g: 11.0 / 255.0,
+        b: 18.0 / 255.0,
+        a: 1.0,
+    };
+    let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("clear"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(color),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
 }
 
 /// Depth buffer for the stage size.
@@ -476,7 +480,10 @@ fn acquire(
             None
         }
         wgpu::CurrentSurfaceTexture::Validation => {
-            tracing::error!(target: "vitaslop::gxm", "surface refused a texture (validation)");
+            *failures += 1;
+            if *failures == ACQUIRE_FAILURE_LIMIT {
+                tracing::error!(target: "vitaslop::gxm", "surface refused a texture (validation) {failures} presents in a row");
+            }
             None
         }
     }

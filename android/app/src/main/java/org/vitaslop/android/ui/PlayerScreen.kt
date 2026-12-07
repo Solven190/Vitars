@@ -39,8 +39,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
-import androidx.compose.foundation.gestures.awaitPointerEventScope
-import androidx.compose.ui.input.pointer.changedToUpOrCanceled
+import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -52,9 +51,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.vitaslop.android.BuildConfig
 import org.vitaslop.android.NativeBridge
@@ -66,7 +65,11 @@ import org.vitaslop.android.data.UiPrefsStore
 import org.vitaslop.android.data.effective
 import org.vitaslop.android.ui.theme.GlassSurface
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
+
+// Round-limit message set by the native side.
+private const val ROUND_LIMIT_ERROR = "guest round limit"
 
 // Frame loop round budget.
 private const val RUN_FRAMES_ROUND_BUDGET = 60_000_000L
@@ -94,13 +97,16 @@ fun PlayerScreen(
     var finished by remember { mutableStateOf(false) }
     var paused by remember { mutableStateOf(false) }
     var autoPaused by remember { mutableStateOf(false) }
-    var surfaceReady by remember { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
     var fps by remember { mutableStateOf(0) }
+    var frameTimeMs by remember { mutableStateOf(0) }
+    var menuPaused by remember { mutableStateOf(false) }
+    val surfaceViewRef = remember { AtomicReference<SurfaceView?>(null) }
+    val surfaceReadyRef = remember { AtomicBoolean(false) }
+    val activeTouch = remember { mutableMapOf<Int, TouchPoint>() }
     val globalSettings = remember { settingsStore.loadGlobal() }
     var settings by remember { mutableStateOf(globalSettings.effective(settingsStore.loadPatch(title.titleId))) }
     var uiPrefs by remember { mutableStateOf(uiPrefsStore.load()) }
-    var surfaceView by remember { mutableStateOf<SurfaceView?>(null) }
     val track = remember(title.titleId) {
         AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
@@ -112,12 +118,24 @@ fun PlayerScreen(
 
     // Lifecycle pause: backgrounding auto-pauses when the setting is on.
     val lifecycle = (context as? ComponentActivity)?.lifecycle
+    val autoPauseActive = remember { AtomicBoolean(false) }
     DisposableEffect(lifecycle, settings.pauseOnBlur) {
         if (lifecycle == null) return@DisposableEffect onDispose {}
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_PAUSE -> if (settings.pauseOnBlur) autoPaused = true
-                Lifecycle.Event.ON_RESUME -> autoPaused = false
+                Lifecycle.Event.ON_PAUSE -> if (settings.pauseOnBlur) {
+                    autoPaused = true
+                    if (booted) {
+                        NativeBridge.nativePause()
+                        autoPauseActive.set(true)
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    autoPaused = false
+                    if (autoPauseActive.getAndSet(false) && booted && !paused) {
+                        NativeBridge.nativeResume()
+                    }
+                }
                 else -> {}
             }
         }
@@ -134,7 +152,7 @@ fun PlayerScreen(
                     error = context.getString(R.string.boot_failed)
                     return@launch
                 }
-                val version = BuildConfig.VERSION_NAME + "-" + BuildConfig.VERSION_CODE
+                val version = BuildConfig.VERSION_NAME + "-" + BuildConfig.VERSION_CODE + "-" + BuildConfig.BUILD_ID
                 val okInit = NativeBridge.nativeInit(context.filesDir.absolutePath, context.cacheDir.absolutePath, version)
                 if (!okInit) {
                     error = NativeBridge.nativeLastError()
@@ -151,6 +169,7 @@ fun PlayerScreen(
                 var last = System.currentTimeMillis()
                 var presentFailures = 0
                 var trackPaused = false
+                var lastPresentTime = 0L
                 while (isActive && running.get()) {
                     val effPaused = paused || autoPaused
                     if (effPaused != trackPaused) {
@@ -158,7 +177,7 @@ fun PlayerScreen(
                         trackPaused = effPaused
                     }
                     if (effPaused) {
-                        withContext(Dispatchers.Default) { Thread.sleep(50) }
+                        delay(50)
                         continue
                     }
                     val result = NativeBridge.nativeRunFrames(1, RUN_FRAMES_ROUND_BUDGET)
@@ -170,7 +189,7 @@ fun PlayerScreen(
                             break
                         }
                         2, 3 -> {
-                            error = NativeBridge.nativeLastError().ifEmpty { context.getString(R.string.boot_failed) }
+                            error = lastErrorIgnoringRoundLimit().ifEmpty { context.getString(R.string.boot_failed) }
                             booted = false
                             fps = 0
                             break
@@ -179,31 +198,37 @@ fun PlayerScreen(
                             // Round limit, keep looping.
                         }
                     }
-                    val view = surfaceView
-                    if (view != null && surfaceReady && view.holder.surface.isValid) {
-                        val okPresent = NativeBridge.nativePresent(view.holder.surface, view.width, view.height)
-                        if (okPresent) {
+                    var presented = false
+                    val view = surfaceViewRef.get()
+                    if (view != null && surfaceReadyRef.get() && view.holder.surface.isValid) {
+                        if (NativeBridge.nativePresent(view.holder.surface, view.width, view.height)) {
                             presentFailures = 0
+                            presented = true
+                            val nowPresent = System.currentTimeMillis()
+                            if (lastPresentTime != 0L) frameTimeMs = (nowPresent - lastPresentTime).toInt()
+                            lastPresentTime = nowPresent
                         } else {
                             presentFailures++
-                            if (presentFailures >= PRESENT_FAILURE_LIMIT) {
-                                error = NativeBridge.nativeLastError().ifEmpty { context.getString(R.string.present_failed) }
-                                booted = false
-                                fps = 0
-                                break
-                            }
                         }
+                    } else {
+                        presentFailures++
+                    }
+                    if (!presented && presentFailures >= PRESENT_FAILURE_LIMIT) {
+                        error = lastErrorIgnoringRoundLimit().ifEmpty { context.getString(R.string.present_failed) }
+                        booted = false
+                        fps = 0
+                        break
                     }
                     val n = NativeBridge.nativePollAudio(pcm, pcm.size)
                     if (n > 0) track.write(pcm, 0, n)
-                    frames++
+                    if (result == 0 && presented) frames++
                     val now = System.currentTimeMillis()
                     if (now - last >= 1000) {
                         fps = frames
                         frames = 0
                         last = now
                     }
-                    withContext(Dispatchers.Default) { Thread.sleep(1) }
+                    delay(1)
                 }
             } catch (e: Throwable) {
                 error = e.message ?: ""
@@ -225,18 +250,18 @@ fun PlayerScreen(
         AndroidView(
             factory = { ctx ->
                 SurfaceView(ctx).also { view ->
-                    surfaceView = view
+                    surfaceViewRef.set(view)
                     view.holder.addCallback(object : SurfaceHolder.Callback {
                         override fun surfaceCreated(holder: SurfaceHolder) {
-                            surfaceReady = true
+                            surfaceReadyRef.set(true)
                         }
 
                         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                            surfaceReady = true
+                            surfaceReadyRef.set(true)
                         }
 
                         override fun surfaceDestroyed(holder: SurfaceHolder) {
-                            surfaceReady = false
+                            surfaceReadyRef.set(false)
                         }
                     })
                 }
@@ -246,14 +271,14 @@ fun PlayerScreen(
         // Front touch: game-surface region, below the pad and menu button.
         Box(
             modifier = Modifier.fillMaxSize().pointerInput(settings.scaling, settings.rearTouch) {
-                val active = mutableMapOf<Int, TouchPoint>()
+                val active = activeTouch
                 awaitPointerEventScope {
                     while (true) {
                         val event = awaitPointerEvent()
                         var changed = false
                         for (change in event.changes) {
                             val id = change.id.value.toInt()
-                            if (change.changedToUpOrCanceled() || !change.pressed) {
+                            if (change.changedToUp() || !change.pressed) {
                                 if (active.remove(id) != null) changed = true
                             } else {
                                 val point = toPanelPoint(change.position.x, change.position.y, size.width, size.height, settings.scaling)
@@ -312,7 +337,7 @@ fun PlayerScreen(
                     .align(hudAlignment(uiPrefs.hudPosition))
                     .padding(6.dp)
             ) {
-                PerformanceOverlay(fps = fps, layout = uiPrefs.hudLayout)
+                PerformanceOverlay(fps = fps, frameTimeMs = frameTimeMs, layout = uiPrefs.hudLayout)
             }
         }
         if (booted) {
@@ -321,7 +346,14 @@ fun PlayerScreen(
                     .align(Alignment.TopEnd)
                     .padding(8.dp)
                     .size(40.dp)
-                    .clickable { showMenu = true },
+                    .clickable {
+                        if (!paused) {
+                            NativeBridge.nativePause()
+                            paused = true
+                            menuPaused = true
+                        }
+                        showMenu = true
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 GlassSurface(shape = CircleShape, isPopup = true, modifier = Modifier.fillMaxSize()) {
@@ -354,6 +386,7 @@ fun PlayerScreen(
                     NativeBridge.nativePause()
                     paused = true
                 }
+                menuPaused = false
             },
             onSettingsChange = { newSettings ->
                 settings = newSettings
@@ -370,7 +403,14 @@ fun PlayerScreen(
                 }
                 onQuit()
             },
-            onDismiss = { showMenu = false }
+            onDismiss = {
+                showMenu = false
+                if (menuPaused && paused) {
+                    NativeBridge.nativeResume()
+                    paused = false
+                }
+                menuPaused = false
+            }
         )
     }
 }
@@ -450,9 +490,15 @@ private fun sendTouchFrame(active: Map<Int, TouchPoint>, rearTouch: Boolean) {
     }
 }
 
+// Last native error, ignoring the stale round-limit message.
+private fun lastErrorIgnoringRoundLimit(): String {
+    val message = NativeBridge.nativeLastError()
+    return if (message == ROUND_LIMIT_ERROR) "" else message
+}
+
 // Performance HUD: dense stats, colour-coded FPS, flat surface (not glass).
 @Composable
-private fun PerformanceOverlay(fps: Int, layout: String) {
+private fun PerformanceOverlay(fps: Int, frameTimeMs: Int, layout: String) {
     val scheme = MaterialTheme.colorScheme
     val fpsColor = when {
         fps >= 50 -> Color(0xFF4CAF50)
@@ -473,7 +519,7 @@ private fun PerformanceOverlay(fps: Int, layout: String) {
                 }
                 Row(modifier = Modifier.width(180.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(stringResource(R.string.frame_time), fontSize = 11.sp, color = scheme.onSurface.copy(alpha = 0.7f))
-                    Text(if (fps > 0) "${1000 / fps} ms" else "-", fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    Text(if (frameTimeMs > 0) "$frameTimeMs ms" else "-", fontSize = 11.sp, fontWeight = FontWeight.Medium)
                 }
             }
         } else {
@@ -490,7 +536,7 @@ private fun PerformanceOverlay(fps: Int, layout: String) {
                 }
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(stringResource(R.string.frame_time), fontSize = 9.sp, color = scheme.onSurface.copy(alpha = 0.7f))
-                    Text(if (fps > 0) "${1000 / fps} ms" else "-", fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    Text(if (frameTimeMs > 0) "$frameTimeMs ms" else "-", fontSize = 11.sp, fontWeight = FontWeight.Medium)
                 }
             }
         }

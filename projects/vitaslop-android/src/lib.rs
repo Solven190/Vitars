@@ -12,10 +12,11 @@ mod jni_bridge;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use jni::objects::{JClass, JIntArray, JObject, JShortArray, JString};
 use jni::sys::{jboolean, jint, jlong};
-use jni::{EnvUnowned, Outcome};
+use jni::{Env, EnvUnowned, Outcome};
 // Android only: used solely by the Android-gated java_vm helper below.
 #[cfg(target_os = "android")]
 use jni::JavaVM;
@@ -34,6 +35,12 @@ use jni_bridge::{AndroidWorld, SharedInput};
 /// (`vitaslop_runtime::host::QUANTUM_FUEL`).
 const QUANTUM_FUEL: u64 = 5_000_000;
 
+/// Rounds per `run_frames` chunk.
+const RUN_CHUNK_ROUNDS: u64 = 1024;
+
+/// Wall-clock budget for one `nativeRunFrames` call.
+const RUN_CALL_BUDGET: Duration = Duration::from_millis(50);
+
 /// The shared PCM ring, reachable without the bridge lock so audio
 /// polling never waits on the guest run.
 fn shared_audio_ring() -> &'static Arc<AudioRing> {
@@ -48,6 +55,8 @@ struct BridgeState {
     cache_dir: String,
     version: String,
     game_dir: String,
+    /// Save root passed at boot.
+    save_root: String,
     scaling: gfx::Scaling,
     input: Arc<SharedInput>,
     audio_ring: Arc<AudioRing>,
@@ -56,9 +65,10 @@ struct BridgeState {
     gfx: Option<Gfx>,
     renderer: Arc<Mutex<Option<vitaslop_native::GeneralRenderer>>>,
     last_error: String,
-    /// Boot generation, bumped by shutdown so an in-flight boot or run
-    /// can tell its scheduler was orphaned.
+    /// Boot generation; shutdown bumps it.
     boot_epoch: u64,
+    /// Boot in progress.
+    booting: bool,
 }
 
 impl Default for BridgeState {
@@ -68,6 +78,7 @@ impl Default for BridgeState {
             cache_dir: String::new(),
             version: String::new(),
             game_dir: String::new(),
+            save_root: String::new(),
             scaling: gfx::Scaling::Fit,
             input: Arc::new(SharedInput::default()),
             audio_ring: shared_audio_ring().clone(),
@@ -77,6 +88,7 @@ impl Default for BridgeState {
             renderer: Arc::new(Mutex::new(None)),
             last_error: String::new(),
             boot_epoch: 0,
+            booting: false,
         }
     }
 }
@@ -100,10 +112,24 @@ fn apply_knob(name: &str, value: &str) -> bool {
     true
 }
 
+/// Clear a pending Java exception, if any.
+fn clear_pending(env: &mut Env<'_>) {
+    if env.exception_check() {
+        env.exception_clear();
+    }
+}
+
 /// Read a Kotlin string, empty on failure. `jni` 0.22 only hands out an `Env`
 /// inside `with_env`, so the read runs in that callback.
 fn read_string(env: &mut EnvUnowned, value: &JString) -> String {
-    match env.with_env(|env| value.try_to_string(env)).into_outcome() {
+    match env
+        .with_env(|env| {
+            let text = value.try_to_string(env);
+            clear_pending(env);
+            text
+        })
+        .into_outcome()
+    {
         Outcome::Ok(text) => text,
         _ => String::new(),
     }
@@ -111,7 +137,14 @@ fn read_string(env: &mut EnvUnowned, value: &JString) -> String {
 
 /// Build a Kotlin string; null on failure.
 fn new_string<'local>(env: &mut EnvUnowned<'local>, value: &str) -> JString<'local> {
-    match env.with_env(|env| env.new_string(value)).into_outcome() {
+    match env
+        .with_env(|env| {
+            let text = env.new_string(value);
+            clear_pending(env);
+            text
+        })
+        .into_outcome()
+    {
         Outcome::Ok(text) => text,
         _ => JString::null(),
     }
@@ -121,7 +154,14 @@ fn new_string<'local>(env: &mut EnvUnowned<'local>, value: &str) -> JString<'loc
 // Android only: its only callers are the Android-gated registrations above.
 #[cfg(target_os = "android")]
 fn java_vm(env: &mut EnvUnowned) -> Option<JavaVM> {
-    match env.with_env(|env| env.get_java_vm()).into_outcome() {
+    match env
+        .with_env(|env| {
+            let vm = env.get_java_vm();
+            clear_pending(env);
+            vm
+        })
+        .into_outcome()
+    {
         Outcome::Ok(vm) => Some(vm),
         _ => None,
     }
@@ -131,10 +171,14 @@ fn java_vm(env: &mut EnvUnowned) -> Option<JavaVM> {
 fn read_int_array(env: &mut EnvUnowned, array: &JIntArray) -> Option<Vec<i32>> {
     match env
         .with_env(|env| -> Result<Option<Vec<i32>>, jni::errors::Error> {
-            let len = array.len(env)?;
-            let mut raw = vec![0i32; len];
-            array.get_region(env, 0, &mut raw)?;
-            Ok(Some(raw))
+            let result = (|| {
+                let len = array.len(env)?;
+                let mut raw = vec![0i32; len];
+                array.get_region(env, 0, &mut raw)?;
+                Ok(Some(raw))
+            })();
+            clear_pending(env);
+            result
         })
         .into_outcome()
     {
@@ -157,6 +201,31 @@ fn guard<T>(name: &'static str, default: T, body: impl FnOnce() -> T) -> T {
             set_error(&mut lock_bridge(), format!("{name}: panic"));
             default
         }
+    }
+}
+
+/// Run a string-returning JNI body; a panic yields an empty string.
+fn guard_string<'local>(
+    name: &'static str,
+    mut env: EnvUnowned<'local>,
+    body: impl FnOnce() -> String,
+) -> JString<'local> {
+    let text = match catch_unwind(AssertUnwindSafe(body)) {
+        Ok(text) => text,
+        Err(_) => {
+            set_error(&mut lock_bridge(), format!("{name}: panic"));
+            String::new()
+        }
+    };
+    new_string(&mut env, &text)
+}
+
+/// Boot flag reset on every exit path.
+struct ClearBootingOnDrop;
+
+impl Drop for ClearBootingOnDrop {
+    fn drop(&mut self) {
+        lock_bridge().booting = false;
     }
 }
 
@@ -305,19 +374,35 @@ fn native_init(
     #[cfg(target_os = "android")]
     logcat::init();
     let mut state = lock_bridge();
+    state.last_error.clear();
     state.files_dir = read_string(&mut env, &files_dir);
     state.cache_dir = read_string(&mut env, &cache_dir);
     state.version = read_string(&mut env, &version);
-    // Register the JVM once so the MediaCodec H.264/AAC backends can attach
-    // the guest threads. A failure here only means movies decode silently.
+    if state.files_dir.is_empty() || state.cache_dir.is_empty() {
+        set_error(
+            &mut state,
+            "nativeInit: empty files or cache dir".to_string(),
+        );
+        return jboolean::from(false);
+    }
+    // JVM registration for the MediaCodec H.264/AAC backends. A failure
+    // leaves movies silent; the error is recorded and init still succeeds.
     // Android only: the platform forwarders are gated on target_os android.
     #[cfg(target_os = "android")]
     {
-        if let Some(vm) = java_vm(&mut env) {
-            vitaslop_platform::video::set_android_java_vm(vm);
+        match java_vm(&mut env) {
+            Some(vm) => vitaslop_platform::video::set_android_java_vm(vm),
+            None => set_error(
+                &mut state,
+                "nativeInit: JVM registration failed for video".to_string(),
+            ),
         }
-        if let Some(vm) = java_vm(&mut env) {
-            vitaslop_platform::audio_dec::set_android_java_vm(vm);
+        match java_vm(&mut env) {
+            Some(vm) => vitaslop_platform::audio_dec::set_android_java_vm(vm),
+            None => set_error(
+                &mut state,
+                "nativeInit: JVM registration failed for audio".to_string(),
+            ),
         }
     }
     // Base knobs for every run; SMP stays off for v1.
@@ -359,28 +444,35 @@ fn native_boot(
     let save_root = read_string(&mut env, &save_root);
     {
         let mut state = lock_bridge();
-        state.last_error.clear();
-        state.input.clear();
-    }
-    if game_dir.is_empty() || save_root.is_empty() {
-        let mut state = lock_bridge();
-        set_error(
-            &mut state,
-            "nativeBoot: empty game dir or save root".to_string(),
-        );
-        return jboolean::from(false);
-    }
-    let (input, audio_ring, renderer, version, epoch) = {
-        let state = lock_bridge();
+        if state.booting {
+            set_error(
+                &mut state,
+                "nativeBoot: boot already in progress".to_string(),
+            );
+            return jboolean::from(false);
+        }
         if state.sched.is_some() {
-            drop(state);
-            let mut state = lock_bridge();
             set_error(
                 &mut state,
                 "nativeBoot: a title is already running".to_string(),
             );
             return jboolean::from(false);
         }
+        if game_dir.is_empty() || save_root.is_empty() {
+            set_error(
+                &mut state,
+                "nativeBoot: empty game dir or save root".to_string(),
+            );
+            return jboolean::from(false);
+        }
+        state.last_error.clear();
+        state.input.clear();
+        state.audio_ring.clear();
+        state.booting = true;
+    }
+    let _booting = ClearBootingOnDrop;
+    let (input, audio_ring, renderer, version, epoch) = {
+        let state = lock_bridge();
         (
             state.input.clone(),
             state.audio_ring.clone(),
@@ -391,7 +483,14 @@ fn native_boot(
     };
     // Settings: Kotlin already merged the global record with this title's
     // patch, so the JSON here IS the effective settings for this run.
-    let settings = serde_json::from_str::<serde_json::Value>(&settings_json)
+    let parsed = serde_json::from_str::<serde_json::Value>(&settings_json);
+    if parsed.is_err() {
+        set_error(
+            &mut lock_bridge(),
+            "boot: settings JSON unreadable, using defaults".to_string(),
+        );
+    }
+    let settings = parsed
         .map(|global| effective(&global, None))
         .unwrap_or_default();
     for (name, value) in settings.run_knobs() {
@@ -459,6 +558,7 @@ fn native_boot(
     state.save = Some(save);
     state.sched = Some(Arc::new(Mutex::new(sched)));
     state.game_dir = game_dir;
+    state.save_root = save_root;
     state.scaling = scaling;
     jboolean::from(true)
 }
@@ -500,7 +600,7 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeRunFr
     })
 }
 
-fn native_run_frames(max_frames: jlong, max_rounds: jlong) -> jint {
+fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
     let (sched, epoch) = {
         let mut state = lock_bridge();
         match state.sched.as_ref() {
@@ -511,40 +611,82 @@ fn native_run_frames(max_frames: jlong, max_rounds: jlong) -> jint {
             }
         }
     };
-    // The guest runs without the bridge lock, so input, pause,
-    // Diagnostics and shutdown are not blocked on it.
-    let (report, exec) = {
-        let mut sched = sched.lock().unwrap_or_else(|e| e.into_inner());
-        let report = sched.run_frames(max_frames.max(0) as u64, max_rounds.max(0) as u64);
-        let exec = sched.host().state.exec_request.take();
-        (report, exec)
+    // Absolute frame target, like the desktop front end.
+    let target = {
+        let sched = sched.lock().unwrap_or_else(|e| e.into_inner());
+        sched.frames() + 1
     };
-    let (code, error) = {
+    // The guest runs without the bridge lock, in round chunks: the lock
+    // frees between chunks, and the call returns on the wall-clock budget.
+    let (report, exec) = {
+        let started = Instant::now();
+        let mut remaining = max_rounds.max(0) as u64;
+        let mut exec: Option<String> = None;
+        loop {
+            let chunk = remaining.min(RUN_CHUNK_ROUNDS);
+            if chunk == 0 {
+                break (RunReport::RoundLimit, exec);
+            }
+            let (chunk_report, chunk_exec) = {
+                let mut sched = sched.lock().unwrap_or_else(|e| e.into_inner());
+                let chunk_report = sched.run_frames(target, chunk);
+                let chunk_exec = sched.host().state.exec_request.take();
+                (chunk_report, chunk_exec)
+            };
+            if chunk_exec.is_some() {
+                exec = chunk_exec;
+            }
+            if !matches!(chunk_report, RunReport::RoundLimit) {
+                break (chunk_report, exec);
+            }
+            remaining = remaining.saturating_sub(chunk);
+            if remaining == 0 || started.elapsed() >= RUN_CALL_BUDGET {
+                break (RunReport::RoundLimit, exec);
+            }
+            if lock_bridge().boot_epoch != epoch {
+                set_error(
+                    &mut lock_bridge(),
+                    "runFrames: scheduler orphaned by shutdown".to_string(),
+                );
+                return 2;
+            }
+        }
+    };
+    let load_exec = {
         let mut state = lock_bridge();
-        // A shutdown in between orphaned this scheduler: drop it without
-        // touching the new state.
+        // Orphaned scheduler; drop without touching state.
         if state.boot_epoch != epoch {
+            set_error(
+                &mut state,
+                "runFrames: scheduler orphaned by shutdown".to_string(),
+            );
             return 2;
+        }
+        // Error and deadlock reports win over an exec request.
+        match report {
+            RunReport::Error(message) => {
+                set_error(&mut state, format!("guest error: {message}"));
+                return 2;
+            }
+            RunReport::Deadlock(threads) => {
+                set_error(&mut state, format!("guest deadlock: {threads:?}"));
+                return 3;
+            }
+            _ => {}
         }
         let Some(path) = exec else {
             return match report {
-                RunReport::FramesReached(_) => 0,
+                RunReport::FramesReached(_) => {
+                    state.last_error.clear();
+                    0
+                }
                 RunReport::Finished(code) => {
                     tracing::info!(target: "vitaslop::android", "guest finished (exit {code})");
+                    state.last_error.clear();
                     1
                 }
-                RunReport::Error(message) => {
-                    set_error(&mut state, format!("guest error: {message}"));
-                    2
-                }
-                RunReport::Deadlock(threads) => {
-                    set_error(&mut state, format!("guest deadlock: {threads:?}"));
-                    3
-                }
-                RunReport::RoundLimit => {
-                    set_error(&mut state, "guest round limit".to_string());
-                    4
-                }
+                RunReport::RoundLimit => 4,
+                RunReport::Error(_) | RunReport::Deadlock(_) => unreachable!(),
             };
         };
         // The title exec'd into another executable: flush saves, drop the
@@ -555,38 +697,107 @@ fn native_run_frames(max_frames: jlong, max_rounds: jlong) -> jint {
         }
         let game_dir = state.game_dir.clone();
         let version = state.version.clone();
+        let save_root = state.save_root.clone();
+        let files_dir = state.files_dir.clone();
         let input = state.input.clone();
         input.clear();
         let audio_ring = state.audio_ring.clone();
+        audio_ring.clear();
         let renderer = state.renderer.clone();
-        let cache =
-            CompileCache::new_with_token(std::path::Path::new(&game_dir), "eboot.bin", &version);
-        match boot_retail_exec(
-            &game_dir,
-            Box::new(AndroidWorld::new(input)),
-            QUANTUM_FUEL,
-            Some(&path),
-            Some(&cache),
-        ) {
-            Ok(mut next) => {
-                next.host().state.audio = Box::new(JniAudioSink::new(audio_ring));
-                install_completion_hook(&mut next, renderer);
-                if let Some(save) = state.save.as_mut()
-                    && let Err(message) = save.restore(&mut next.host().state)
-                {
-                    tracing::warn!(target: "vitaslop::android", "save restore after LoadExec: {message}");
-                }
-                state.sched = Some(Arc::new(Mutex::new(next)));
-                tracing::info!(target: "vitaslop::android", "sceAppMgrLoadExec booted {path}");
-                (0, None)
-            }
-            Err(message) => (2, Some(format!("sceAppMgrLoadExec({path}): {message}"))),
+        state.booting = true;
+        Some((path, game_dir, version, save_root, files_dir, input, audio_ring, renderer))
+    };
+    let Some((path, game_dir, version, save_root, files_dir, input, audio_ring, renderer)) =
+        load_exec
+    else {
+        set_error(
+            &mut lock_bridge(),
+            "runFrames: LoadExec state lost".to_string(),
+        );
+        return 2;
+    };
+    let _booting = ClearBootingOnDrop;
+    // Boot without the bridge lock, so input, pause, shutdown and
+    // Diagnostics are not blocked on it.
+    let cache = CompileCache::new_with_token(std::path::Path::new(&game_dir), &path, &version);
+    let mut next = match boot_retail_exec(
+        &game_dir,
+        Box::new(AndroidWorld::new(input)),
+        QUANTUM_FUEL,
+        Some(&path),
+        Some(&cache),
+    ) {
+        Ok(next) => next,
+        Err(message) => {
+            set_error(
+                &mut lock_bridge(),
+                format!("sceAppMgrLoadExec({path}): {message}"),
+            );
+            return 2;
         }
     };
-    if let Some(message) = error {
-        set_error(&mut lock_bridge(), message);
+    next.host().state.audio = Box::new(JniAudioSink::new(audio_ring));
+    install_completion_hook(&mut next, renderer);
+    // Fresh title and save store for the new executable.
+    let sfo = std::fs::read(format!("{game_dir}/sce_sys/param.sfo"))
+        .or_else(|_| std::fs::read(format!("{game_dir}/files/sce_sys/param.sfo")))
+        .ok();
+    let (title, _from_sfo) = SaveStore::title_for(&game_dir, sfo.as_deref());
+    let mut save = SaveStore::new(std::path::Path::new(&save_root), &title);
+    match save.restore(&mut next.host().state) {
+        Ok(report) => {
+            if let Some(report) = report {
+                tracing::info!(target: "vitaslop::android", "save restored for {title}: {report}");
+            }
+        }
+        Err(message) => {
+            set_error(
+                &mut lock_bridge(),
+                format!("save restore for {title}: {message}"),
+            );
+            return 2;
+        }
     }
-    code
+    // New title's settings: global record overlaid with its per-title patch.
+    let global = std::fs::read_to_string(format!("{files_dir}/settings.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+    let patch = std::fs::read_to_string(format!("{files_dir}/titles/{title}.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(|v| v.is_object());
+    let settings = effective(&global, patch.as_ref());
+    for (name, value) in settings.run_knobs() {
+        apply_knob(&name, &value);
+    }
+    apply_knob("VITASLOP_SMP", "0");
+    let scaling = match settings.scaling {
+        vitaslop_frontend::settings::Scaling::Integer => gfx::Scaling::Integer,
+        vitaslop_frontend::settings::Scaling::Stretch => gfx::Scaling::Stretch,
+        vitaslop_frontend::settings::Scaling::Fit => gfx::Scaling::Fit,
+    };
+    let mut state = lock_bridge();
+    if state.boot_epoch != epoch {
+        set_error(
+            &mut state,
+            "sceAppMgrLoadExec: shutdown during reboot".to_string(),
+        );
+        return 2;
+    }
+    if state.sched.is_some() {
+        set_error(
+            &mut state,
+            "sceAppMgrLoadExec: a title started while rebooting".to_string(),
+        );
+        return 2;
+    }
+    state.save = Some(save);
+    state.sched = Some(Arc::new(Mutex::new(next)));
+    state.scaling = scaling;
+    tracing::info!(target: "vitaslop::android", "sceAppMgrLoadExec booted {path}");
+    0
 }
 
 /// Present the newest guest frame to `surface` at `width` x `height`.
@@ -615,13 +826,82 @@ fn native_present(
     width: jint,
     height: jint,
 ) -> jboolean {
-    let mut state = lock_bridge();
-    let Some(sched) = state.sched.clone() else {
-        set_error(&mut state, "present: no title running".to_string());
-        return jboolean::from(false);
+    let (sched, renderer, scaling, epoch) = {
+        let mut state = lock_bridge();
+        match state.sched.clone() {
+            Some(sched) => (
+                sched,
+                state.renderer.clone(),
+                state.scaling,
+                state.boot_epoch,
+            ),
+            None => {
+                set_error(&mut state, "present: no title running".to_string());
+                return jboolean::from(false);
+            }
+        }
     };
-    // Take this frame's scenes under the host lock, then release it before
-    // any GPU work: the guest waits on the renderer under that lock.
+    // Surface before scenes.
+    let env_raw = match env
+        .with_env(|env| {
+            let raw = env.get_raw();
+            clear_pending(env);
+            Ok::<_, jni::errors::Error>(raw)
+        })
+        .into_outcome()
+    {
+        Outcome::Ok(raw) => raw as *mut c_void,
+        _ => std::ptr::null_mut(),
+    };
+    let surface_raw = surface.as_raw() as *mut c_void;
+    let window = gfx::native_window_from_surface(env_raw, surface_raw);
+    if window.is_null() {
+        set_error(
+            &mut lock_bridge(),
+            "present: no native window for the surface".to_string(),
+        );
+        return jboolean::from(false);
+    }
+    // GPU state out from under the bridge lock; GPU work runs without it.
+    let taken = {
+        let mut state = lock_bridge();
+        state.gfx.take()
+    };
+    let mut gfx = match taken {
+        Some(gfx) if gfx.window() == window => {
+            gfx::release_window(window);
+            gfx
+        }
+        Some(mut old) => {
+            old.release();
+            match Gfx::from_window(
+                window,
+                width.max(1) as u32,
+                height.max(1) as u32,
+                renderer.clone(),
+            ) {
+                Ok(gfx) => gfx,
+                Err(message) => {
+                    set_error(&mut lock_bridge(), format!("present: {message}"));
+                    return jboolean::from(false);
+                }
+            }
+        }
+        None => match Gfx::from_window(
+            window,
+            width.max(1) as u32,
+            height.max(1) as u32,
+            renderer.clone(),
+        ) {
+            Ok(gfx) => gfx,
+            Err(message) => {
+                set_error(&mut lock_bridge(), format!("present: {message}"));
+                return jboolean::from(false);
+            }
+        },
+    };
+    gfx.resize(width.max(1) as u32, height.max(1) as u32);
+    gfx.set_scaling(scaling);
     let (scenes, presents, display) = {
         let sched = sched.lock().unwrap_or_else(|e| e.into_inner());
         let mut host = sched.host();
@@ -632,69 +912,37 @@ fn native_present(
         (scenes, presents, display)
     };
     let fresh = !scenes.is_empty();
-    // Surface (re)creation, keyed on the native window pointer. Every call
-    // takes a fresh window reference; the spare is released below.
-    let env_raw = match env
-        .with_env(|env| Ok::<_, jni::errors::Error>(env.get_raw()))
-        .into_outcome()
-    {
-        Outcome::Ok(raw) => raw as *mut c_void,
-        _ => std::ptr::null_mut(),
-    };
-    let surface_raw = surface.as_raw() as *mut c_void;
-    let window = gfx::native_window_from_surface(env_raw, surface_raw);
-    if window.is_null() {
-        set_error(
-            &mut state,
-            "present: no native window for the surface".to_string(),
-        );
-        return jboolean::from(false);
-    }
-    let recreate = match &state.gfx {
-        Some(gfx) => gfx.window() != window,
-        None => true,
-    };
-    if recreate {
-        if let Some(mut old) = state.gfx.take() {
-            old.release();
-        }
-        match Gfx::from_window(
-            window,
-            width.max(1) as u32,
-            height.max(1) as u32,
-            state.renderer.clone(),
-        ) {
-            Ok(gfx) => state.gfx = Some(gfx),
-            Err(message) => {
-                set_error(&mut state, format!("present: {message}"));
-                return jboolean::from(false);
-            }
-        }
-    } else {
-        gfx::release_window(window);
-        if let Some(gfx) = state.gfx.as_mut() {
-            gfx.resize(width.max(1) as u32, height.max(1) as u32);
-        }
-    }
-    let scaling = state.scaling;
-    let Some(gfx) = state.gfx.as_mut() else {
-        set_error(&mut state, "present: no surface".to_string());
-        return jboolean::from(false);
-    };
-    gfx.set_scaling(scaling);
-    let sched = sched.lock().unwrap_or_else(|e| e.into_inner());
     let ok = gfx.present(
         &scenes,
         &presents,
         display,
         fresh,
-        |addr, len| sched.read_guest(addr, len),
-        |addr, bytes| sched.write_guest(addr, bytes),
+        |addr, len| {
+            sched
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .read_guest(addr, len)
+        },
+        |addr, bytes| {
+            sched
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .write_guest(addr, bytes)
+        },
     );
     let pending = gfx.take_pending_error();
-    drop(sched);
+    let mut state = lock_bridge();
+    if state.boot_epoch != epoch {
+        gfx.release();
+        return jboolean::from(ok);
+    }
+    state.gfx = Some(gfx);
     if let Some(message) = pending {
         set_error(&mut state, message);
+    } else if ok {
+        state.last_error.clear();
+    } else {
+        set_error(&mut state, "present: frame not presented".to_string());
     }
     jboolean::from(ok)
 }
@@ -753,6 +1001,10 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSetTo
 
 fn native_set_touch(mut env: EnvUnowned, port: jint, points: JIntArray) {
     let Some(raw) = read_int_array(&mut env, &points) else {
+        set_error(
+            &mut lock_bridge(),
+            "setTouch: unreadable touch frame".to_string(),
+        );
         return;
     };
     if raw.is_empty() {
@@ -778,7 +1030,7 @@ fn native_set_touch(mut env: EnvUnowned, port: jint, points: JIntArray) {
     state.input.set_touch(port.max(0) as usize, frame);
 }
 
-/// Pause the guest and flush saves past the rate floor.
+/// Flush saves. The guest pauses only because Kotlin stops calling runFrames.
 ///
 /// # Safety
 ///
@@ -847,7 +1099,15 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSetKn
 fn native_set_knob(mut env: EnvUnowned, name: JString, value: JString) -> jboolean {
     let name = read_string(&mut env, &name);
     let value = read_string(&mut env, &value);
-    jboolean::from(apply_knob(&name, &value))
+    if apply_knob(&name, &value) {
+        jboolean::from(true)
+    } else {
+        set_error(
+            &mut lock_bridge(),
+            format!("knob {name} is not overridable"),
+        );
+        jboolean::from(false)
+    }
 }
 
 /// Pull up to `max_samples` interleaved PCM samples into `out`.
@@ -876,11 +1136,19 @@ fn native_poll_audio(mut env: EnvUnowned, out: JShortArray, max_samples: jint) -
         return 0;
     }
     let written = matches!(
-        env.with_env(|env| out.set_region(env, 0, &samples))
-            .into_outcome(),
+        env.with_env(|env| {
+            let result = out.set_region(env, 0, &samples);
+            clear_pending(env);
+            result
+        })
+        .into_outcome(),
         Outcome::Ok(())
     );
     if !written {
+        set_error(
+            &mut lock_bridge(),
+            "pollAudio: failed to write samples to Java".to_string(),
+        );
         return 0;
     }
     samples.len() as jint
@@ -905,6 +1173,8 @@ fn native_shutdown() {
     let mut state = lock_bridge();
     state.boot_epoch += 1;
     state.input.clear();
+    state.audio_ring.clear();
+    state.last_error.clear();
     if let Some(sched) = state.sched.take() {
         let mut sched = sched.lock().unwrap_or_else(|e| e.into_inner());
         flush_save(&mut state.save, &mut sched);
@@ -930,20 +1200,16 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeVersi
     env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
-    guard("nativeVersion", JString::null(), move || {
-        native_version(env)
-    })
+    guard_string("nativeVersion", env, native_version)
 }
 
-fn native_version<'local>(mut env: EnvUnowned<'local>) -> JString<'local> {
+fn native_version() -> String {
     let state = lock_bridge();
-    let version = if state.version.is_empty() {
+    if state.version.is_empty() {
         "vitaslop-android 0.1.0".to_string()
     } else {
         state.version.clone()
-    };
-    drop(state);
-    new_string(&mut env, &version)
+    }
 }
 
 /// Adapter, frame count and audio drops for Diagnostics.
@@ -958,12 +1224,10 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeEngin
     env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
-    guard("nativeEngineInfo", JString::null(), move || {
-        native_engine_info(env)
-    })
+    guard_string("nativeEngineInfo", env, native_engine_info)
 }
 
-fn native_engine_info<'local>(mut env: EnvUnowned<'local>) -> JString<'local> {
+fn native_engine_info() -> String {
     let state = lock_bridge();
     let (frames, adapter) = match state.sched.as_ref() {
         Some(sched) => (
@@ -976,12 +1240,11 @@ fn native_engine_info<'local>(mut env: EnvUnowned<'local>) -> JString<'local> {
         ),
         None => (0, String::new()),
     };
-    let info = format!(
-        "adapter={adapter} frames={frames} smp=false audio_dropped={} device_rate={DEVICE_SAMPLE_RATE} channels={DEVICE_CHANNELS}",
-        state.audio_ring.dropped()
-    );
-    drop(state);
-    new_string(&mut env, &info)
+    format!(
+        "adapter={adapter} frames={frames} smp=false audio_dropped={} audio_underruns={} device_rate={DEVICE_SAMPLE_RATE} channels={DEVICE_CHANNELS}",
+        state.audio_ring.dropped(),
+        state.audio_ring.underruns()
+    )
 }
 
 /// Last recorded bridge error, empty when there is none.
@@ -996,16 +1259,11 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeLastE
     env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
-    guard("nativeLastError", JString::null(), move || {
-        native_last_error(env)
-    })
+    guard_string("nativeLastError", env, native_last_error)
 }
 
-fn native_last_error<'local>(mut env: EnvUnowned<'local>) -> JString<'local> {
-    let state = lock_bridge();
-    let message = state.last_error.clone();
-    drop(state);
-    new_string(&mut env, &message)
+fn native_last_error() -> String {
+    lock_bridge().last_error.clone()
 }
 
 /// Import a picked title into the library, writing a dump tree the boot
@@ -1026,20 +1284,16 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeImpor
     work_bin: JString<'local>,
     library_root: JString<'local>,
 ) -> JString<'local> {
-    guard("nativeImport", JString::null(), move || {
-        native_import(env, source_path, work_bin, library_root)
-    })
-}
-
-fn native_import<'local>(
-    mut env: EnvUnowned<'local>,
-    source_path: JString<'local>,
-    work_bin: JString<'local>,
-    library_root: JString<'local>,
-) -> JString<'local> {
+    let mut env = env;
     let source = read_string(&mut env, &source_path);
     let work = read_string(&mut env, &work_bin);
     let root = read_string(&mut env, &library_root);
+    guard_string("nativeImport", env, move || {
+        native_import(source, work, root)
+    })
+}
+
+fn native_import(source: String, work: String, root: String) -> String {
     {
         let mut state = lock_bridge();
         state.last_error.clear();
@@ -1055,19 +1309,18 @@ fn native_import<'local>(
     );
     match result {
         Ok(imported) => {
-            let json = serde_json::json!({
+            serde_json::json!({
                 "titleId": imported.title_id,
                 "title": imported.title,
                 "appVersion": imported.app_version,
                 "bytes": imported.bytes,
             })
-            .to_string();
-            new_string(&mut env, &json)
+            .to_string()
         }
         Err(message) => {
             let mut state = lock_bridge();
             set_error(&mut state, format!("import: {message}"));
-            new_string(&mut env, "")
+            String::new()
         }
     }
 }

@@ -1,54 +1,108 @@
 package org.vitaslop.android.data
 
+import android.system.Os
+import android.system.OsConstants
+import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.annotations.SerializedName
-import org.vitaslop.android.ui.theme.DEFAULT_THEME
-import org.vitaslop.android.ui.theme.themeByName
 import java.io.File
 import java.io.IOException
 
-// Atomic write: temp file, fsync, rename; previous copy kept as .bak.
+private const val TAG = "SettingsStore"
+
+// One lock for all atomic writes.
+private val atomicWriteLock = Any()
+
+// Atomic write: temp file, fsync, rename, directory fsync.
 internal fun writeTextAtomic(file: File, text: String) {
-    val parent = file.parentFile ?: throw IOException("No parent directory for ${file.name}")
-    if (!parent.exists()) parent.mkdirs()
-    val tmp = File(parent, file.name + ".tmp")
-    tmp.outputStream().use { out ->
-        out.write(text.toByteArray(Charsets.UTF_8))
-        out.flush()
-        out.fd.sync()
-    }
-    val backup = File(parent, file.name + ".bak")
-    if (file.exists()) {
-        backup.delete()
-        file.renameTo(backup)
-    }
-    if (!tmp.renameTo(file)) {
-        tmp.delete()
-        throw IOException("Failed to replace ${file.name}")
+    synchronized(atomicWriteLock) {
+        val parent = file.parentFile ?: throw IOException("No parent directory for ${file.name}")
+        if (!parent.exists()) parent.mkdirs()
+        val tmp = File(parent, file.name + ".tmp")
+        try {
+            tmp.outputStream().use { out ->
+                out.write(text.toByteArray(Charsets.UTF_8))
+                out.flush()
+                out.fd.sync()
+            }
+        } catch (e: IOException) {
+            tmp.delete()
+            throw e
+        }
+        if (!tmp.renameTo(file)) {
+            tmp.delete()
+            throw IOException("Failed to replace ${file.name}")
+        }
+        syncDirectory(parent)
     }
 }
 
-// Settings record: same JSON shape as vitaslop-frontend Settings.
+// Directory fsync: makes the rename durable.
+private fun syncDirectory(dir: File) {
+    try {
+        val fd = Os.open(dir.absolutePath, OsConstants.O_RDONLY, 0)
+        try {
+            Os.fsync(fd)
+        } finally {
+            Os.close(fd)
+        }
+    } catch (e: Exception) {
+        Log.w(TAG, "Failed to sync directory ${dir.name}", e)
+    }
+}
+
+// Backup file left by older installs.
+private fun backupFile(file: File): File = File(file.parentFile, file.name + ".bak")
+
+// Read candidates: main file first, then the backup.
+private fun readTextCandidates(file: File): List<String> {
+    val out = mutableListOf<String>()
+    try {
+        if (file.exists()) out.add(file.readText())
+    } catch (e: Exception) {
+        Log.w(TAG, "Failed to read ${file.name}", e)
+    }
+    val backup = backupFile(file)
+    try {
+        if (backup.exists()) {
+            val text = backup.readText()
+            if (text !in out) out.add(text)
+        }
+    } catch (e: Exception) {
+        Log.w(TAG, "Failed to read ${backup.name}", e)
+    }
+    return out
+}
+
+// Settings record: same JSON shape as the frontend Settings.
 data class PadSettings(
-    @SerializedName("mode") val mode: String = "auto",
     @SerializedName("opacity") val opacity: Float = 0.55f,
     @SerializedName("scale") val scale: Float = 1.0f,
     @SerializedName("vibrate") val vibrate: Boolean = true
 )
 
-// Pad values after load: missing fields fall back, ranges clamped.
+// Pad values after load: ranges clamped.
 private fun PadSettings.normalized(): PadSettings = copy(
-    mode = if (mode.isNullOrEmpty()) "auto" else mode,
-    opacity = if (opacity == 0f) 0.55f else opacity.coerceIn(0f, 1f),
-    scale = if (scale == 0f) 1.0f else scale.coerceIn(0.5f, 2.0f),
+    opacity = opacity.coerceIn(0f, 1f),
+    scale = scale.coerceIn(0.5f, 2.0f),
     vibrate = vibrate
 )
+
+// Per-title pad patch: only changed fields are kept, null means use global.
+data class PadSettingsPatch(
+    @SerializedName("opacity") val opacity: Float? = null,
+    @SerializedName("scale") val scale: Float? = null,
+    @SerializedName("vibrate") val vibrate: Boolean? = null
+) {
+    fun hasAny(): Boolean = opacity != null || scale != null || vibrate != null
+}
+
+private val SCALING_VALUES = setOf("fit", "integer", "stretch")
 
 data class Settings(
     @SerializedName("pauseOnBlur") val pauseOnBlur: Boolean = true,
     @SerializedName("showFps") val showFps: Boolean = false,
     @SerializedName("scaling") val scaling: String = "fit",
-    @SerializedName("fullscreenOnStart") val fullscreenOnStart: String = "auto",
     @SerializedName("lockLandscape") val lockLandscape: Boolean = true,
     @SerializedName("pad") val pad: PadSettings = PadSettings(),
     @SerializedName("stickDeadzone") val stickDeadzone: Float = 0.14f,
@@ -59,10 +113,9 @@ data class Settings(
     @SerializedName("consoleNotes") val consoleNotes: Boolean = false
 )
 
-// Loaded settings after merge: missing fields fall back, ranges clamped.
+// Loaded settings after merge: unknown values fall back, ranges clamped.
 private fun Settings.normalized(): Settings = copy(
-    scaling = if (scaling.isNullOrEmpty()) "fit" else scaling,
-    fullscreenOnStart = if (fullscreenOnStart.isNullOrEmpty()) "auto" else fullscreenOnStart,
+    scaling = if (scaling in SCALING_VALUES) scaling else "fit",
     pad = (pad ?: PadSettings()).normalized(),
     stickDeadzone = stickDeadzone.coerceIn(0f, 0.5f),
     profile = if (profile.isNullOrEmpty()) "default" else profile
@@ -76,7 +129,7 @@ data class SettingsPatch(
     @SerializedName("stickDeadzone") val stickDeadzone: Float? = null,
     @SerializedName("rearTouch") val rearTouch: Boolean? = null,
     @SerializedName("profile") val profile: String? = null,
-    @SerializedName("pad") val pad: PadSettings? = null,
+    @SerializedName("pad") val pad: PadSettingsPatch? = null,
     @SerializedName("fastForward") val fastForward: Int? = null,
     @SerializedName("debugCapture") val debugCapture: Boolean? = null,
     @SerializedName("consoleNotes") val consoleNotes: Boolean? = null
@@ -84,7 +137,7 @@ data class SettingsPatch(
     fun hasAny(): Boolean {
         return pauseOnBlur != null || showFps != null || scaling != null ||
             stickDeadzone != null || rearTouch != null || profile != null ||
-            pad != null || fastForward != null || debugCapture != null || consoleNotes != null
+            pad?.hasAny() == true || fastForward != null || debugCapture != null || consoleNotes != null
     }
 }
 
@@ -95,7 +148,7 @@ fun Settings.effective(patch: SettingsPatch?): Settings {
     return base.copy(
         pauseOnBlur = patch.pauseOnBlur ?: base.pauseOnBlur,
         showFps = patch.showFps ?: base.showFps,
-        scaling = patch.scaling?.takeIf { it.isNotEmpty() } ?: base.scaling,
+        scaling = patch.scaling?.takeIf { it in SCALING_VALUES } ?: base.scaling,
         stickDeadzone = patch.stickDeadzone?.coerceIn(0f, 0.5f) ?: base.stickDeadzone,
         rearTouch = patch.rearTouch ?: base.rearTouch,
         profile = patch.profile?.takeIf { it.isNotEmpty() } ?: base.profile,
@@ -103,10 +156,9 @@ fun Settings.effective(patch: SettingsPatch?): Settings {
             base.pad
         } else {
             base.pad.copy(
-                mode = if (patchPad.mode.isNullOrEmpty()) base.pad.mode else patchPad.mode,
-                opacity = if (patchPad.opacity == 0f) base.pad.opacity else patchPad.opacity.coerceIn(0f, 1f),
-                scale = if (patchPad.scale == 0f) base.pad.scale else patchPad.scale.coerceIn(0.5f, 2.0f),
-                vibrate = patchPad.vibrate
+                opacity = patchPad.opacity?.coerceIn(0f, 1f) ?: base.pad.opacity,
+                scale = patchPad.scale?.coerceIn(0.5f, 2.0f) ?: base.pad.scale,
+                vibrate = patchPad.vibrate ?: base.pad.vibrate
             )
         },
         fastForward = patch.fastForward ?: base.fastForward,
@@ -128,13 +180,14 @@ class SettingsStore(private val filesDir: File) {
     }
 
     fun loadGlobal(): Settings {
-        val file = globalFile()
-        if (!file.exists()) return Settings()
-        return try {
-            gson.fromJson(file.readText(), Settings::class.java)?.normalized() ?: Settings()
-        } catch (e: Exception) {
-            Settings()
+        for (text in readTextCandidates(globalFile())) {
+            try {
+                gson.fromJson(text, Settings::class.java)?.normalized()?.let { return it }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to parse settings.json", e)
+            }
         }
+        return Settings()
     }
 
     fun saveGlobal(settings: Settings) {
@@ -142,13 +195,14 @@ class SettingsStore(private val filesDir: File) {
     }
 
     fun loadPatch(titleId: String): SettingsPatch? {
-        val file = titleFile(titleId)
-        if (!file.exists()) return null
-        return try {
-            gson.fromJson(file.readText(), SettingsPatch::class.java)
-        } catch (e: Exception) {
-            null
+        for (text in readTextCandidates(titleFile(titleId))) {
+            try {
+                gson.fromJson(text, SettingsPatch::class.java)?.let { return it }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to parse patch for $titleId", e)
+            }
         }
+        return null
     }
 
     fun savePatch(titleId: String, patch: SettingsPatch?) {
@@ -175,7 +229,11 @@ class SettingsStore(private val filesDir: File) {
             stickDeadzone = current.stickDeadzone.takeIf { it != global.stickDeadzone },
             rearTouch = current.rearTouch.takeIf { it != global.rearTouch },
             profile = current.profile.takeIf { it != global.profile },
-            pad = current.pad.takeIf { it != global.pad },
+            pad = PadSettingsPatch(
+                opacity = current.pad.opacity.takeIf { it != global.pad.opacity },
+                scale = current.pad.scale.takeIf { it != global.pad.scale },
+                vibrate = current.pad.vibrate.takeIf { it != global.pad.vibrate }
+            ).takeIf { it.hasAny() },
             fastForward = current.fastForward.takeIf { it != global.fastForward },
             debugCapture = current.debugCapture.takeIf { it != global.debugCapture },
             consoleNotes = current.consoleNotes.takeIf { it != global.consoleNotes }
@@ -188,7 +246,8 @@ class SettingsStore(private val filesDir: File) {
 data class UiPrefs(
     @SerializedName("libraryView") val libraryView: String = "grid",
     @SerializedName("hudPosition") val hudPosition: String = "topCenter",
-    @SerializedName("hudLayout") val hudLayout: String = "horizontal"
+    @SerializedName("hudLayout") val hudLayout: String = "horizontal",
+    @SerializedName("welcomeSeen") val welcomeSeen: Boolean = false
 )
 
 private val HUD_POSITIONS = setOf("topStart", "topCenter", "topEnd", "bottomStart", "bottomCenter", "bottomEnd")
@@ -205,12 +264,14 @@ class UiPrefsStore(private val filesDir: File) {
 
     fun load(): UiPrefs {
         val file = File(filesDir, "ui_prefs.json")
-        if (!file.exists()) return UiPrefs()
-        return try {
-            gson.fromJson(file.readText(), UiPrefs::class.java)?.normalized() ?: UiPrefs()
-        } catch (e: Exception) {
-            UiPrefs()
+        for (text in readTextCandidates(file)) {
+            try {
+                gson.fromJson(text, UiPrefs::class.java)?.normalized()?.let { return it }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to parse ui_prefs.json", e)
+            }
         }
+        return UiPrefs()
     }
 
     fun save(prefs: UiPrefs) {
@@ -222,14 +283,11 @@ class UiPrefsStore(private val filesDir: File) {
 class ThemeStore(private val filesDir: File) {
     fun load(): String {
         val file = File(filesDir, "theme.txt")
-        if (!file.exists()) return DEFAULT_THEME.name
-        val raw = try {
-            file.readText().trim()
-        } catch (e: Exception) {
-            ""
+        for (text in readTextCandidates(file)) {
+            val raw = text.trim()
+            if (raw.isNotEmpty()) return raw
         }
-        if (raw.isEmpty()) return DEFAULT_THEME.name
-        return themeByName(raw).name
+        return ""
     }
 
     fun save(name: String) {
