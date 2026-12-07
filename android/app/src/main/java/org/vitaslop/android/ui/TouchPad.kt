@@ -192,7 +192,7 @@ fun TouchPad(
                         padButton("▼", VitaButtons.DOWN, interactive = false)
                     }
                 }
-                StickView(label = "L", deadzone = deadzone, scale = settingsScale, modifier = Modifier.padding(top = 12.dp)) { x, y -> lx = x; ly = y; push() }
+                StickView(label = "L", deadzone = deadzone, scale = settingsScale, onMove = { x, y -> lx = x; ly = y; push() }, modifier = Modifier.padding(top = 12.dp))
             }
             // Right cluster: face buttons over the right stick.
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -207,7 +207,7 @@ fun TouchPad(
                     }
                     padButton("✕", VitaButtons.CROSS)
                 }
-                StickView(label = "R", deadzone = deadzone, scale = settingsScale, modifier = Modifier.padding(top = 12.dp)) { x, y -> rx = x; ry = y; push() }
+                StickView(label = "R", deadzone = deadzone, scale = settingsScale, onMove = { x, y -> rx = x; ry = y; push() }, modifier = Modifier.padding(top = 12.dp))
             }
         }
     }
