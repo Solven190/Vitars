@@ -10,7 +10,7 @@
 //! (one observed title logs `touchUpdate::351 ret=0` every frame and wedges its input
 //! pipeline on it). Reporting one valid sample keeps that update on its normal path.
 
-use crate::host::{GuestCtx, VitaState};
+use crate::host_calls::{GuestCtx, VitaState};
 use crate::hostcall;
 
 /// What SceTouch keeps between calls, owned here - `VitaState` holds one and nothing outside
@@ -371,8 +371,8 @@ mod tests {
         };
         let mut mem = vec![0u8; 0x1000];
         let mut regs = [0u32; vitaslop_transpiler::abi::REG_COUNT];
-        let mut vfp = [0u32; crate::host::VFP_ARG_COUNT];
-        let mut slice = crate::host::SliceMemory(&mut mem);
+        let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
+        let mut slice = crate::host_calls::SliceMemory(&mut mem);
         let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
         let x_of = |ctx: &mut GuestCtx, i: u32| ctx.read_u16(0x100 + i * TOUCH_DATA_SIZE as u32 + 16 + 2);
         let t_of = |ctx: &mut GuestCtx, i: u32| {
@@ -403,8 +403,8 @@ mod tests {
         let mut st = VitaState::new(0, 0x2000, Box::new(Panel(shared.clone())));
         let mut mem = vec![0xa5u8; 0x2000];
         let mut regs = [0u32; vitaslop_transpiler::abi::REG_COUNT];
-        let mut vfp = [0u32; crate::host::VFP_ARG_COUNT];
-        let mut slice = crate::host::SliceMemory(&mut mem);
+        let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
+        let mut slice = crate::host_calls::SliceMemory(&mut mem);
         let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
         assert_eq!(fill_touch(&mut ctx, &mut st, 0, 0x100, 16, true), 16);
         let mut last_t = 0;

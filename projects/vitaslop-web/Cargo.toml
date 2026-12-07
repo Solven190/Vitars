@@ -25,12 +25,14 @@ vitaslop-runtime = { path = "../vitaslop-runtime" }
 # in the `playbook` build - see the feature below.
 vitaslop-playbook = { path = "../vitaslop-playbook", default-features = false, optional = true }
 vitaslop-frontend = { path = "../vitaslop-frontend" }
-vitaslop-platform = { path = "../vitaslop-platform", features = ["gpu", "video", "aac"] }
+vitaslop-platform = { path = "../vitaslop-platform", features = ["video", "aac"] }
+vitaslop-gpu = { path = "../vitaslop-gpu" }
 # Direct, for `run_h264_conformance` only: the decoder crate's own suite has to run in a
 # BROWSER, which is the one place `cargo test` cannot reach and the one place its WebCodecs
 # backend exists. `synth` is what makes that suite assetless.
 vitaslop-h264 = { path = "../vitaslop-h264", default-features = false, features = ["synth"] }
 vitaslop-loader = { path = "../vitaslop-loader" }
+vitaslop-ingest = { path = "../vitaslop-ingest" }
 vitaslop-transpiler = { path = "../vitaslop-transpiler" }
 # The engine-agnostic conformance runner + the embedded ARM corpus, so the browser
 # runs the exact same suite as the native test through WebVm (proves engine parity).

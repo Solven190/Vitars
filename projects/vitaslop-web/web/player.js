@@ -10,7 +10,7 @@
 
 import { forwardInput } from "./worker-input.js";
 import { forwardLocation } from "./location.js";
-import { bundleModule } from "./bundle.js";
+import { bundleModule } from "./wasm_loader.js";
 import { startAudio } from "./audio.js";
 import { isComplete } from "./opfs.js";
 import * as gamedata from "./gamedata.js";
@@ -601,7 +601,7 @@ export function createPlayer({ onExit, onRestart }) {
       runsThreads = String(knobs.VITASLOP_SMP ?? "") === "1";
       const bundleQ = runsThreads ? "?smp=1" : "";
       // The emulator bundle, fetched and compiled ONCE for this page and handed to both workers
-      // below - see bundle.js. A second play from this page reuses it.
+      // below - see wasm_loader.js. A second play from this page reuses it.
       const module = await bundleModule(runsThreads);
       if (!running) return;
       worker = new Worker("./worker.js" + bundleQ, { type: "module" });

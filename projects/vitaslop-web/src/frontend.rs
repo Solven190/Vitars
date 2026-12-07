@@ -1,6 +1,6 @@
 //! The page's view of the shared front-end logic: settings, input maps, and the
 //! streaming title import. Thin wasm-bindgen wrappers over `vitaslop_frontend` and
-//! `vitaslop_runtime::ingest::stream`; the rules live there, not here.
+//! `vitaslop_ingest::stream`; the rules live there, not here.
 //!
 //! # The import crosses the seam as CALLBACKS, not bytes
 //! A retail pkg is up to 3.3 GB. The page cannot hand it over: this heap is the
@@ -16,8 +16,8 @@ use std::rc::Rc;
 
 use js_sys::{Function, Reflect, Uint8Array};
 use vitaslop_frontend::settings::{self, Settings};
-use vitaslop_runtime::ingest::stream::{self, ByteSource, DumpSink};
-use vitaslop_runtime::ingest::Error;
+use vitaslop_ingest::stream::{self, ByteSource, DumpSink};
+use vitaslop_ingest::Error;
 use wasm_bindgen::prelude::*;
 
 fn js_err(e: JsValue) -> Error {
@@ -113,7 +113,7 @@ pub fn ingest_probe(source: JsValue) -> Result<JsValue, JsValue> {
     // An add-on: the directory it installs as (see `ingest::addcont`), else null.
     let addon_dir = p
         .is_addcont()
-        .then(|| p.content_id.as_deref().and_then(vitaslop_runtime::ingest::addcont::dir_name).map(str::to_string))
+        .then(|| p.content_id.as_deref().and_then(vitaslop_ingest::addcont::dir_name).map(str::to_string))
         .flatten();
     set(&out, "isAddon", JsValue::from_bool(p.is_addcont()));
     set(&out, "addonDir", opt_str(&addon_dir));
@@ -154,8 +154,8 @@ pub fn ingest_import(source: JsValue, sink: JsValue, progress: Function) -> Resu
 
 /// What the game holds, for placing and checking an overlay's files: its stored `files/...`
 /// paths and its installed add-ons' directories. See `repatch::GameIndex`.
-fn repatch_game(game_paths: &[String], addons: &[String]) -> vitaslop_runtime::ingest::repatch::GameIndex {
-    vitaslop_runtime::ingest::repatch::GameIndex::new(
+fn repatch_game(game_paths: &[String], addons: &[String]) -> vitaslop_ingest::repatch::GameIndex {
+    vitaslop_ingest::repatch::GameIndex::new(
         game_paths.iter().filter_map(|p| p.strip_prefix("files/")),
         addons.iter().map(String::as_str),
     )
@@ -178,7 +178,7 @@ pub fn repatch_plan(source: JsValue, title_id: &str, picked_root: bool, game_pat
         _ => (names, picked_root),
     };
     let game = repatch_game(&game_paths, &addons);
-    let plan = vitaslop_runtime::ingest::repatch::plan(&names, title_id, picked_root, &game).map_err(|e| JsValue::from_str(&e))?;
+    let plan = vitaslop_ingest::repatch::plan(&names, title_id, picked_root, &game).map_err(|e| JsValue::from_str(&e))?;
     let out = js_sys::Array::new();
     for (_, t) in &plan.files {
         out.push(&JsValue::from_str(&t.stored()));
@@ -187,7 +187,7 @@ pub fn repatch_plan(source: JsValue, title_id: &str, picked_root: bool, game_pat
 }
 
 /// Copy a rePatch overlay for `title_id` out of picked files (a folder, or one `.zip`) into
-/// `sink`, at its stored layout (see `vitaslop_runtime::ingest::repatch`). `picked_root`: the
+/// `sink`, at its stored layout (see `vitaslop_ingest::repatch`). `picked_root`: the
 /// paths start with the picked folder's own name, as a folder pick spells them. The caller
 /// writes the record afterwards; this returns its fields:
 /// `{ files, bytes, code, addcont, codeHash, ignored, appFiles, inferred }`.
@@ -214,7 +214,7 @@ pub fn repatch_import(
         );
     };
     let game = repatch_game(&game_paths, &addons);
-    let got = vitaslop_runtime::ingest::repatch::import(src, title_id, picked_root, &game, &mut sink, &mut report)
+    let got = vitaslop_ingest::repatch::import(src, title_id, picked_root, &game, &mut sink, &mut report)
         .map_err(|e| JsValue::from_str(&e))?;
     let strs = |v: &[String]| {
         let a = js_sys::Array::new();
@@ -241,11 +241,11 @@ pub fn repatch_import(
 /// The page compares these against what `crypto.subtle` does with the same primitives.
 /// WebCrypto would replace the ciphers and nothing else, so the gap between `chain`
 /// here and the import's real rate is the part a rewrite could NOT buy back. See
-/// `vitaslop_runtime::ingest::bench`.
+/// `vitaslop_ingest::bench`.
 #[wasm_bindgen]
 pub fn crypto_bench(budget_ms: f64) -> JsValue {
     let now = || js_sys::Date::now();
-    let r = vitaslop_runtime::ingest::bench::crypto_rates(budget_ms, &now);
+    let r = vitaslop_ingest::bench::crypto_rates(budget_ms, &now);
     let out = js_sys::Object::new();
     set(&out, "pkgCtr", JsValue::from_f64(r.pkg_ctr));
     set(&out, "pfsHmac", JsValue::from_f64(r.pfs_hmac));

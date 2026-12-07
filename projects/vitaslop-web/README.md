@@ -87,7 +87,7 @@ All of it is in the origin's private file system; nothing leaves the browser.
 
 ## The player
 
-- The page fetches and compiles the emulator bundle ONCE (`bundle.js`, keyed on the build
+- The page fetches and compiles the emulator bundle ONCE (`wasm_loader.js`, keyed on the build
   stamp) and posts the compiled module to the run worker and the transpile worker; each
   used to fetch and compile its own 9 MB copy. A second play from the same page reuses it.
 - A canvas hands its drawing to a worker once, so each run gets a fresh `#screen`

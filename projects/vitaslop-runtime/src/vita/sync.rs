@@ -1,7 +1,7 @@
 //! Synchronization primitives (mutex, semaphore, event flag) and system time.
 //!
 //! Bring-up model: one thread of control, with workers run synchronously to
-//! completion (see the re-entry seam in `host.rs`). Nothing ever actually
+//! completion (see the re-entry seam in `host_calls.rs`). Nothing ever actually
 //! contends, so a mutex lock/unlock is unconditional success - which is exactly
 //! correct for the common single-thread use (guarding data touched by the main
 //! thread and a synchronously-run worker). A semaphore's count and an event
@@ -10,7 +10,7 @@
 //! multi-thread scheduler (see the runtime README concurrency model).
 
 use crate::SvcOutcome;
-use crate::host::{GuestCtx, SCE_KERNEL_ERROR_WAIT_TIMEOUT, VitaState};
+use crate::host_calls::{GuestCtx, SCE_KERNEL_ERROR_WAIT_TIMEOUT, VitaState};
 use crate::hostcall;
 
 /// A `sceKernelTryLockMutex` failure when another thread owns the mutex (the
@@ -1010,8 +1010,8 @@ const SCE_KERNEL_ERROR_RW_LOCK_NOT_OWNED: u32 = 0x8002_81E4;
 const SCE_KERNEL_ERROR_RW_LOCK_FAILED_TO_LOCK: u32 = 0x8002_81E6;
 
 /// The guest-facing code for a reader/writer lock answer that is not a park.
-fn rwlock_code(r: crate::host::RwLockResult) -> u32 {
-    use crate::host::RwLockResult as R;
+fn rwlock_code(r: crate::host_calls::RwLockResult) -> u32 {
+    use crate::host_calls::RwLockResult as R;
     match r {
         R::Done => 0,
         R::Busy => SCE_KERNEL_ERROR_RW_LOCK_FAILED_TO_LOCK,
@@ -1104,7 +1104,7 @@ pub(super) fn lock_rwlock(ctx: &mut GuestCtx, st: &mut VitaState, write: bool) -
     }
     let timeout_us = (timeout_ptr != 0).then(|| ctx.read_u32(timeout_ptr));
     match st.rwlock_try(id, write) {
-        crate::host::RwLockResult::Busy => {}
+        crate::host_calls::RwLockResult::Busy => {}
         r => {
             ctx.ret(rwlock_code(r));
             return SvcOutcome::Continue;
@@ -1504,7 +1504,7 @@ mod zero_timeout_tests {
 #[cfg(test)]
 mod rwlock_tests {
     use super::*;
-    use crate::host::RwLockResult as R;
+    use crate::host_calls::RwLockResult as R;
     use crate::world::DeterministicWorld;
 
     const RECURSIVE: u32 = 0x02;
@@ -1617,7 +1617,7 @@ mod rwlock_tests {
         assert_eq!(st.take_wakes(), vec![2]);
         assert_eq!(
             st.take_resume_code(2),
-            Some(crate::host::SCE_KERNEL_ERROR_WAIT_DELETE)
+            Some(crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE)
         );
         assert_eq!(st.rwlock_try(id, false), R::Unknown);
     }

@@ -20,9 +20,9 @@
 //! `web/opfs.js`); by the time the guest starts, every read is a plain call.
 
 use js_sys::{Function, Object, Reflect, Uint8Array};
-use vitaslop_runtime::host::{vfs_key, FileBacking};
-use vitaslop_runtime::ingest::vfs::Vfs;
-use vitaslop_runtime::ingest::Error;
+use vitaslop_runtime::host_calls::{vfs_key, FileBacking};
+use vitaslop_ingest::vfs::Vfs;
+use vitaslop_ingest::Error;
 use wasm_bindgen::prelude::*;
 
 /// The `syncReader` object from `web/opfs.js`: `paths()`, `size(path)`,
@@ -504,7 +504,7 @@ pub fn stored_addons(reader: &OpfsReader) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for p in reader.paths() {
         let Some(rest) = p.strip_prefix(ADDONS_PREFIX) else { continue };
-        let Some(dir) = rest.strip_suffix(&format!("/{}", vitaslop_runtime::ingest::pipeline::DUMP_MANIFEST)) else {
+        let Some(dir) = rest.strip_suffix(&format!("/{}", vitaslop_ingest::pipeline::DUMP_MANIFEST)) else {
             continue;
         };
         if dir.contains('/') {
@@ -524,13 +524,13 @@ pub fn stored_addons(reader: &OpfsReader) -> Vec<(String, String)> {
 }
 
 /// Where a title's rePatch overlay is listed in its reader: `repatch/<stored path>`, the stored
-/// layout `vitaslop_runtime::ingest::repatch` describes. `opfs.js` lists it only while it is on.
+/// layout `vitaslop_ingest::repatch` describes. `opfs.js` lists it only while it is on.
 pub const REPATCH_PREFIX: &str = "repatch/";
 
 /// The rePatch overlay listed in `reader`: the `app0:` executables it replaces and the add-on
 /// directories it lays files over. Both empty when there is none (or it is turned off).
 pub fn stored_repatch(reader: &OpfsReader) -> (Vec<String>, Vec<String>) {
-    use vitaslop_runtime::ingest::repatch::{is_code_path, ADDCONT_DIR, APP_DIR};
+    use vitaslop_ingest::repatch::{is_code_path, ADDCONT_DIR, APP_DIR};
     let (mut code, mut addcont) = (Vec::new(), Vec::new());
     for p in reader.paths() {
         let Some(rest) = p.strip_prefix(REPATCH_PREFIX) else { continue };

@@ -1046,7 +1046,7 @@ fn preempt_note() {
 ///
 /// It used to be the clock's rate as well, because a preemption advanced the clock by a flat
 /// `QUANTUM_CPU_US`. That tied this number to native's preemption interval - they agree, both
-/// being [`QUANTUM_FUEL`](vitaslop_runtime::host::QUANTUM_FUEL) - but it also meant the clock
+/// being [`QUANTUM_FUEL`](vitaslop_runtime::host_calls::QUANTUM_FUEL) - but it also meant the clock
 /// measured how OFTEN a thread was preempted rather than how much it executed. The clock is now
 /// charged per unit of FUEL BURNED (`SchedCore::charge_guest_work`), so the two engines agree
 /// whatever their intervals are, and this is free to be chosen for what it actually trades off:
@@ -1481,7 +1481,7 @@ impl GuestMemory for HostRegion {
         if last >= map.len() {
             return None;
         }
-        vitaslop_runtime::host::dirty_runs_from_pages(first, last, off, len, stamp, |p| map[p], out);
+        vitaslop_runtime::host_calls::dirty_runs_from_pages(first, last, off, len, stamp, |p| map[p], out);
         Some(())
     }
     fn dirty_epoch(&self) -> Option<u8> {
@@ -1863,9 +1863,9 @@ impl SharedView {
         self.bytes.subarray(map, end).copy_to(&mut pages);
         // `pages[0]` is the page below when there is one, so page `p` of the map is
         // `pages[p - below]`. The rule, and the loop, live in
-        // `vitaslop_runtime::host::dirty_runs_from_pages` - both engines answer this and a copy
+        // `vitaslop_runtime::host_calls::dirty_runs_from_pages` - both engines answer this and a copy
         // each is how they came to disagree about the page-below overhang.
-        vitaslop_runtime::host::dirty_runs_from_pages(first, last, off, len, stamp, |p| {
+        vitaslop_runtime::host_calls::dirty_runs_from_pages(first, last, off, len, stamp, |p| {
             pages[p - below]
         }, out);
         Some(())
@@ -4411,7 +4411,7 @@ impl BrowserSched {
         let (engine, host) =
             build_engine(module, image, base, mem_pages, mirror_off, dirty_off, host_off, env, None)?;
         let main = engine.make_thread(
-            vitaslop_runtime::host::MAIN_THID,
+            vitaslop_runtime::host_calls::MAIN_THID,
             &[entry & !1],
             0,
             0,
@@ -4446,7 +4446,7 @@ impl BrowserSched {
         let (engine, host) =
             build_engine(module, image, base, mem_pages, mirror_off, dirty_off, host_off, env, runtime)?;
         let main = engine.make_thread(
-            vitaslop_runtime::host::MAIN_THID,
+            vitaslop_runtime::host_calls::MAIN_THID,
             entries,
             0,
             0,
@@ -4828,7 +4828,7 @@ impl BrowserEngine {
         let t1 = now();
         if let Some(job) = taken {
             let mut mem: &GuestMem = &self.view;
-            vitaslop_runtime::host::compute_flip_resolve_job(job, &mut mem, self.base);
+            vitaslop_runtime::host_calls::compute_flip_resolve_job(job, &mut mem, self.base);
         }
         let t2 = now();
         // A resolver worker may still be reading the flip's job (see `run_resolver_worker`).
@@ -5123,11 +5123,11 @@ pub(crate) fn apply_early_batch(
 
 /// The RESOLVER worker's body (`VITASLOP_SMP_ASYNC_RESOLVE`): read each flip's deferred
 /// geometry over the shared guest region until the run stops - see
-/// `vitaslop_runtime::host::run_resolver`. Blocks this worker.
+/// `vitaslop_runtime::host_calls::run_resolver`. Blocks this worker.
 pub(crate) fn run_resolver_worker(host: &Host, base: u32, mem_pages: u32, dirty_off: Option<u64>, host_off: u32) {
     let need = mem_pages as usize * vitaslop_transpiler::abi::PAGE_SIZE as usize;
     let view = GuestMem::Host(HostRegion { ptr: host_off as usize as *mut u8, len: need, dirty_off });
     let handles = crate::smp::lock_host(host).resolver_handles();
     let mut mem: &GuestMem = &view;
-    vitaslop_runtime::host::run_resolver(handles, &mut mem, base);
+    vitaslop_runtime::host_calls::run_resolver(handles, &mut mem, base);
 }

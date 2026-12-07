@@ -15,8 +15,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use vitaslop_platform::gpu::GxmRenderer;
-use vitaslop_runtime::render::RenderSceneBuilder;
+use vitaslop_gpu::GxmRenderer;
+use vitaslop_runtime::software_rasterizer::RenderSceneBuilder;
 use wasm_bindgen::prelude::*;
 
 const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -46,8 +46,8 @@ pub async fn frame_replay(bytes: Vec<u8>, scene_limits: Vec<u32>, draw_limit: i3
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("vitaslop-frame-replay"),
-            required_features: vitaslop_platform::gpu::wanted_features(&adapter),
-            required_limits: vitaslop_platform::gpu::device_limits(&adapter),
+            required_features: vitaslop_gpu::wanted_features(&adapter),
+            required_limits: vitaslop_gpu::device_limits(&adapter),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::default(),
             trace: wgpu::Trace::Off,
@@ -61,7 +61,7 @@ pub async fn frame_replay(bytes: Vec<u8>, scene_limits: Vec<u32>, draw_limit: i3
     ERRORS.lock().unwrap().clear();
     device.on_uncaptured_error(Arc::new(|e| {
         let msg = e.to_string();
-        vitaslop_platform::gpu::note_device_error("wgpu", &msg);
+        vitaslop_gpu::note_device_error("wgpu", &msg);
         let mut v = ERRORS.lock().unwrap();
         if v.len() < 20 {
             v.push(msg.chars().take(600).collect());
@@ -111,7 +111,7 @@ pub async fn frame_replay(bytes: Vec<u8>, scene_limits: Vec<u32>, draw_limit: i3
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: vitaslop_platform::gpu::depth_format(),
+            format: vitaslop_gpu::depth_format(),
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });

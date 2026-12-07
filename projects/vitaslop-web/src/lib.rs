@@ -56,10 +56,12 @@ use std::sync::{Arc, Mutex};
 
 use input::{BrowserWorld, InputState};
 use vitaslop_loader as loader;
-use vitaslop_platform::gpu::{CubeRenderer, GxmRenderer};
-use vitaslop_platform::present_scale;
+use vitaslop_gpu::{
+    CubeRenderer, GxmRenderer,
+};
+use vitaslop_gpu::present_scale;
 use vitaslop_runtime::capture::Scene;
-use vitaslop_runtime::render::RenderSceneBuilder;
+use vitaslop_runtime::software_rasterizer::RenderSceneBuilder;
 use vitaslop_runtime::{CtrlFrame, RunReport, VitaEnv, World};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -455,8 +457,8 @@ impl Playback {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("vitaslop-web"),
-                required_features: vitaslop_platform::gpu::wanted_features(&adapter),
-                required_limits: vitaslop_platform::gpu::device_limits(&adapter),
+                required_features: vitaslop_gpu::wanted_features(&adapter),
+                required_limits: vitaslop_gpu::device_limits(&adapter),
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 memory_hints: wgpu::MemoryHints::default(),
                 trace: wgpu::Trace::Off,
@@ -548,7 +550,7 @@ fn make_depth(device: &wgpu::Device) -> wgpu::TextureView {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: vitaslop_platform::gpu::depth_format(),
+        format: vitaslop_gpu::depth_format(),
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
@@ -1007,12 +1009,12 @@ impl RttWriteback {
                 let rgba = match (tex_texel, texel_bytes) {
                     (4, 8) => raw
                         .iter()
-                        .flat_map(|&c| vitaslop_runtime::render::f32_to_half(f32::from(c) / 255.0).to_le_bytes())
+                        .flat_map(|&c| vitaslop_runtime::software_rasterizer::f32_to_half(f32::from(c) / 255.0).to_le_bytes())
                         .collect(),
                     (8, 4) => raw
                         .chunks_exact(2)
                         .map(|c| {
-                            let v = vitaslop_runtime::render::half_to_f32(u16::from_le_bytes([c[0], c[1]]));
+                            let v = vitaslop_runtime::software_rasterizer::half_to_f32(u16::from_le_bytes([c[0], c[1]]));
                             (v.clamp(0.0, 1.0) * 255.0).round() as u8
                         })
                         .collect(),
@@ -1240,7 +1242,7 @@ struct LivePlayback {
     gpu_budget_skips_total: u64,
     /// Pipelines `createRenderPipelineAsync` is still compiling, held ACROSS presents, and the
     /// consecutive / run-total presents declined to wait for them. See `warm_pipelines`.
-    pipes_in_flight: vitaslop_platform::gpu::PipelineWarm,
+    pipes_in_flight: vitaslop_gpu::PipelineWarm,
     /// When the current run of declines began (0 = none running) - see `pipe_defer_max_ms`.
     pipe_defer_since: f64,
     pipe_defer_skips_total: u64,
@@ -2261,12 +2263,12 @@ struct RenderSplit {
     worst_build_ms: f64,
     worst_pipe_wait_ms: f64,
     worst_draws: usize,
-    worst_work: vitaslop_runtime::render::BuildWork,
+    worst_work: vitaslop_runtime::software_rasterizer::BuildWork,
     /// The same, for the worst present by ENCODE - which is not always the same frame as the
     /// worst by build, and encode is the larger half now.
     worst_encode_ms: f64,
     worst_encode_draws: usize,
-    worst_enc_work: vitaslop_platform::gpu::EncodeWork,
+    worst_enc_work: vitaslop_gpu::EncodeWork,
     /// The worst encode frame's OWN prepare/upload/pass split.
     ///
     /// # Why the counters were not enough
@@ -2278,12 +2280,12 @@ struct RenderSplit {
     /// explaining was the one frame with no breakdown. `prepare` and `upload` have completely
     /// different causes (bind-group construction against buffer writes and allocation), so
     /// without this the outlier cannot even be attributed to a half.
-    worst_enc_phases: vitaslop_platform::gpu::EncodePhases,
+    worst_enc_phases: vitaslop_gpu::EncodePhases,
     /// The window's build work, summed here rather than read globally, so it covers exactly
     /// the presents this window counted.
-    work: vitaslop_runtime::render::BuildWork,
-    /// What `encode_chain` DID over this window - see `vitaslop_platform::gpu::EncodeWork`.
-    enc_work: vitaslop_platform::gpu::EncodeWork,
+    work: vitaslop_runtime::software_rasterizer::BuildWork,
+    /// What `encode_chain` DID over this window - see `vitaslop_gpu::EncodeWork`.
+    enc_work: vitaslop_gpu::EncodeWork,
     /// >>> WHERE `prepare` WENT, ON THE ENGINE THAT PAYS FOR IT.
     ///
     /// `VITASLOP_PREPARE_SPLIT` has always fed these counters on both engines, and only the
@@ -2297,7 +2299,7 @@ struct RenderSplit {
     ///
     /// Empty and free unless the knob is on - the counters are clock reads on a path that
     /// makes no WebGPU call, which is why they are the one instrument here that is asked for.
-    prep: vitaslop_platform::gpu::PrepareSplit,
+    prep: vitaslop_gpu::PrepareSplit,
 }
 
 /// Supersample factor for the live browser render (`VITASLOP_BROWSER_SUPERSAMPLE`).
@@ -2610,7 +2612,7 @@ struct AdapterProbe {
     /// True when the adapter is a CPU rasteriser rather than a GPU.
     software: bool,
     /// True when this is a WebGPU COMPATIBILITY-MODE adapter - see
-    /// [`vitaslop_platform::gpu::set_compat_mode`], whose whole rule set this decides.
+    /// [`vitaslop_gpu::set_compat_mode`], whose whole rule set this decides.
     ///
     /// >>> THIS IS READ HERE BECAUSE NOTHING WAS READING IT ANYWHERE.
     /// `gpu::compat_mode()` gates four sRGB-twin declarations, and the note beside it records a
@@ -2785,7 +2787,7 @@ impl LivePlayback {
         // `compat` field: every sRGB twin in the renderer is gated on this and nothing was ever
         // setting it.
         if probe.as_ref().is_some_and(|p| p.compat) {
-            vitaslop_platform::gpu::set_compat_mode(true);
+            vitaslop_gpu::set_compat_mode(true);
             logging::note(
                 "adapter: this is a WebGPU COMPATIBILITY-MODE adapter, so no render target                  declares an sRGB twin view - such a texture cannot be created at all under                  compat validation, and one that fails takes every view, bind group, pass and                  submit built on it down with it.",
             );
@@ -2881,7 +2883,7 @@ impl LivePlayback {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("vitaslop-web-gxm"),
-                required_features: vitaslop_platform::gpu::wanted_features(&adapter),
+                required_features: vitaslop_gpu::wanted_features(&adapter),
                 // Raise the resolution-derived limits to the adapter's: a real title
                 // binds textures past the conservative downlevel floor (some titles
                 // have a ~2480px atlas). WebGPU guarantees at least 8192, so this is
@@ -2903,7 +2905,7 @@ impl LivePlayback {
                 // working, a demanding one goes black, and the fallback count stays zero.
                 // The native path can only be the browser's pixel oracle if both devices
                 // are built to the same floor.
-                required_limits: vitaslop_platform::gpu::device_limits(&adapter),
+                required_limits: vitaslop_gpu::device_limits(&adapter),
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 memory_hints: wgpu::MemoryHints::default(),
                 trace: wgpu::Trace::Off,
@@ -2957,8 +2959,8 @@ impl LivePlayback {
                         // key. That is the only diagnosis a phone offers - and, more urgently,
                         // the only way to stop ONE refused pipeline invalidating every command
                         // buffer that binds it and blanking the whole frame. See
-                        // `vitaslop_platform::gpu::note_device_error`.
-                        vitaslop_platform::gpu::note_device_error(&kind, &msg);
+                        // `vitaslop_gpu::note_device_error`.
+                        vitaslop_gpu::note_device_error(&kind, &msg);
                     },
                 );
                 raw.set_onuncapturederror(Some(cb.as_ref().unchecked_ref()));
@@ -3251,7 +3253,7 @@ impl LivePlayback {
         // frame rendered into, and its later renders reach guest memory only this way.
         let all_scenes: &[Scene] = scenes;
         // Names the renderer's GPU measurements by guest frame - see `set_frame_tag`.
-        vitaslop_platform::gpu::set_frame_tag(vitaslop_runtime::sched::current_frame() as u64);
+        vitaslop_gpu::set_frame_tag(vitaslop_runtime::sched::current_frame() as u64);
         // `VITASLOP_PRESENT_LOG=<frames>`: for the first N frames, one note per present - what
         // the guest flipped and what each scene rendered into. The question it answers is the
         // one a black screen cannot: was the buffer on screen ever drawn, and by which frame.
@@ -3823,7 +3825,7 @@ impl LivePlayback {
             // `queue.write_buffer` is explained one way if two submits are outstanding and a
             // completely different way if none are, and the platform layer that times the write
             // cannot see this counter. See `gpu::GPU_SUBMITS_IN_FLIGHT`.
-            vitaslop_platform::gpu::GPU_SUBMITS_IN_FLIGHT.store(depth as u64, Relaxed);
+            vitaslop_gpu::GPU_SUBMITS_IN_FLIGHT.store(depth as u64, Relaxed);
             let inflight = self.gpu_in_flight.clone();
             let submits = self.gpu_submits.clone();
             if let (Ok(mut q), Some(t)) = (submits.lock(), now_ms()) {
@@ -3844,7 +3846,7 @@ impl LivePlayback {
                 let left = inflight
                     .fetch_update(Relaxed, Relaxed, |d| Some(d.saturating_sub(1)))
                     .map_or(0, |d| d.saturating_sub(1));
-                vitaslop_platform::gpu::GPU_SUBMITS_IN_FLIGHT.store(left as u64, Relaxed);
+                vitaslop_gpu::GPU_SUBMITS_IN_FLIGHT.store(left as u64, Relaxed);
             });
         }
         // >>> ARM OR DECAY THE QUEUE-DEPTH BOUND, from the writes THIS frame actually made.
@@ -3854,7 +3856,7 @@ impl LivePlayback {
         // register nobody resets. See `stall_armed_for` for the measurement that made the
         // unconditional bound a regression.
         {
-            let worst_us = vitaslop_platform::gpu::take_worst_write_us();
+            let worst_us = vitaslop_gpu::take_worst_write_us();
             if worst_us >= STALL_WRITE_US {
                 if self.stall_armed_for == 0 {
                     tracing::warn!(
@@ -3948,8 +3950,8 @@ impl LivePlayback {
         let ph = self.gxm.chain_phases();
         // Per PRESENT, not per window: the worst frame is the one that needs explaining, and
         // the counters that explain it have to come from that same frame.
-        let work = vitaslop_runtime::render::take_build_work();
-        let enc_work = vitaslop_platform::gpu::take_encode_work();
+        let work = vitaslop_runtime::software_rasterizer::take_build_work();
+        let enc_work = vitaslop_gpu::take_encode_work();
         if t1 - t0 > self.split.worst_build_ms {
             self.split.worst_build_ms = t1 - t0;
             self.split.worst_pipe_wait_ms = pipe_wait;
@@ -3993,7 +3995,7 @@ impl LivePlayback {
         // Taken every present whether or not the knob is on: `take_prepare_split` is a handful
         // of relaxed swaps, and taking it here keeps the window's tally over exactly the
         // presents this window counted. Everything it holds is zero when the knob is off.
-        self.split.prep.add(&vitaslop_platform::gpu::take_prepare_split());
+        self.split.prep.add(&vitaslop_gpu::take_prepare_split());
         self.split.build_ms += t1 - t0;
         self.split.encode_ms += t2 - t1;
         self.split.prepare_ms += ph.prepare_ms;
@@ -4793,7 +4795,7 @@ fn configure_transpiler() {
     // desktop profiler split the same code into eight phases. Gated on `VITASLOP_PERF`
     // inside `perf`, so an ordinary run still pays nothing.
     vitaslop_runtime::perf::set_clock(browser_sched::perf_clock);
-    vitaslop_runtime::host::set_host_wall_clock(smp::abs_ms);
+    vitaslop_runtime::host_calls::set_host_wall_clock(smp::abs_ms);
     // And whether to hold the ARM register file in wasm LOCALS along each straight-line
     // run instead of on its globals (`transpiler::promote`). Routed through the override
     // table rather than read from the environment because THIS is the engine that has to
@@ -5048,9 +5050,9 @@ pub fn transpile_settings_key() -> String {
 struct Mounted {
     linked: vitaslop_runtime::link::LinkedProgram,
     /// OPFS-backed files, served on demand. `None` for the in-memory source.
-    backing: Option<Box<dyn vitaslop_runtime::host::FileBacking>>,
+    backing: Option<Box<dyn vitaslop_runtime::host_calls::FileBacking>>,
     /// Decrypted files held in the heap. `None` for the OPFS source.
-    resident: Option<vitaslop_runtime::ingest::vfs::MemVfs>,
+    resident: Option<vitaslop_ingest::vfs::MemVfs>,
     /// The add-ons `backing` also serves, by directory name (see `opfs::stored_addons`).
     addons: Vec<String>,
     nfiles: usize,
@@ -5063,14 +5065,14 @@ struct Mounted {
 /// `RetailGuest::new_with_exec`: a launcher eboot that execs its real game would otherwise end
 /// the run at frame 0 - MEASURED, a black screen for good on the phone.
 fn with_main_exec(
-    mut modules: Vec<vitaslop_runtime::ingest::pipeline::GameModule>,
-    execs: Vec<vitaslop_runtime::ingest::pipeline::GameModule>,
-) -> Result<Vec<vitaslop_runtime::ingest::pipeline::GameModule>, JsValue> {
+    mut modules: Vec<vitaslop_ingest::pipeline::GameModule>,
+    execs: Vec<vitaslop_ingest::pipeline::GameModule>,
+) -> Result<Vec<vitaslop_ingest::pipeline::GameModule>, JsValue> {
     let Ok(path) = vitaslop_runtime::knobs::var("VITASLOP_MAIN_EXEC") else { return Ok(modules) };
     if path.trim().is_empty() {
         return Ok(modules);
     }
-    let rel = vitaslop_runtime::ingest::pipeline::exec_rel_path(&path);
+    let rel = vitaslop_ingest::pipeline::exec_rel_path(&path);
     let exec = execs.into_iter().find(|m| m.path == rel).ok_or_else(|| {
         JsValue::from_str(&format!("sceAppMgrLoadExec(\"{path}\"): the app carries no executable at {rel}"))
     })?;
@@ -5089,8 +5091,8 @@ fn with_main_exec(
 /// of heap, tens of milliseconds off OPFS) and much cheaper than shipping the linked
 /// program between workers.
 async fn mount_and_link(source: JsValue) -> Result<Mounted, JsValue> {
-    use vitaslop_runtime::ingest::pipeline::{decrypt_container, dump_root, mount_dump_lazy};
-    use vitaslop_runtime::ingest::vfs::MemVfs;
+    use vitaslop_ingest::pipeline::{decrypt_container, dump_root, mount_dump_lazy};
+    use vitaslop_ingest::vfs::MemVfs;
     use vitaslop_runtime::link::link;
 
     let perf = global_performance().ok_or_else(|| JsValue::from_str("no performance clock"))?;
@@ -5098,7 +5100,7 @@ async fn mount_and_link(source: JsValue) -> Result<Mounted, JsValue> {
 
     // What setup produces either way: the loadable modules, the guest's files (resident
     // or lazily backed), and how many files the title has.
-    let mut backing: Option<Box<dyn vitaslop_runtime::host::FileBacking>> = None;
+    let mut backing: Option<Box<dyn vitaslop_runtime::host_calls::FileBacking>> = None;
     let mut resident: Option<MemVfs> = None;
     let mut addons: Vec<String> = Vec::new();
     let nfiles;
@@ -5130,7 +5132,7 @@ async fn mount_and_link(source: JsValue) -> Result<Mounted, JsValue> {
             let (rp_code, rp_addcont) = opfs::stored_repatch(&reader);
             let (mut modules, mut execs) = (dump.modules, dump.execs);
             if !rp_code.is_empty() {
-                let code = vitaslop_runtime::ingest::repatch::read_code(&rp_code, |p| {
+                let code = vitaslop_ingest::repatch::read_code(&rp_code, |p| {
                     let path = format!("{}{p}", opfs::REPATCH_PREFIX);
                     let n = reader.size(&path).ok_or_else(|| format!("rePatch {p}: not stored"))?;
                     let mut buf = vec![0u8; n];
@@ -5144,7 +5146,7 @@ async fn mount_and_link(source: JsValue) -> Result<Mounted, JsValue> {
                 for m in &code {
                     logging::note(&format!("rePatch: {} replaces the title's ({} KB)", m.path, m.elf.len() / 1024));
                 }
-                vitaslop_runtime::ingest::repatch::apply_code(&mut modules, &mut execs, code);
+                vitaslop_ingest::repatch::apply_code(&mut modules, &mut execs, code);
             }
             modules_elf = with_main_exec(modules, execs)?;
             let stored = opfs::stored_addons(&reader);
@@ -5154,7 +5156,7 @@ async fn mount_and_link(source: JsValue) -> Result<Mounted, JsValue> {
             // refused: the name is what the title asks for, and a mismatch is an add-on
             // that is installed and never appears.
             for (dir, cid) in stored {
-                match vitaslop_runtime::ingest::addcont::dir_name(&cid) {
+                match vitaslop_ingest::addcont::dir_name(&cid) {
                     Some(name) if name.eq_ignore_ascii_case(&dir) => {
                         b.add_mount(&format!("{}{dir}/files/", opfs::ADDONS_PREFIX), &format!("addcont0:/{name}"));
                         logging::note(&format!("add-on: {name}"));
@@ -5168,12 +5170,12 @@ async fn mount_and_link(source: JsValue) -> Result<Mounted, JsValue> {
                 }
             }
             // The overlay goes over all of it, replacing what it carries - the plugin's rule.
-            let n = b.overlay(&format!("{}{}", opfs::REPATCH_PREFIX, vitaslop_runtime::ingest::repatch::APP_DIR), "");
+            let n = b.overlay(&format!("{}{}", opfs::REPATCH_PREFIX, vitaslop_ingest::repatch::APP_DIR), "");
             if n > 0 {
                 logging::note(&format!("rePatch: {n} file(s) laid over the title"));
             }
             for dir in rp_addcont {
-                let prefix = format!("{}{}{dir}/", opfs::REPATCH_PREFIX, vitaslop_runtime::ingest::repatch::ADDCONT_DIR);
+                let prefix = format!("{}{}{dir}/", opfs::REPATCH_PREFIX, vitaslop_ingest::repatch::ADDCONT_DIR);
                 let n = b.overlay(&prefix, &format!("addcont0:/{dir}"));
                 logging::note(&format!("rePatch: {n} file(s) laid over add-on {dir}"));
                 if !addons.iter().any(|a| a.eq_ignore_ascii_case(&dir)) {
@@ -5651,7 +5653,7 @@ pub async fn run_game_worker(
     // anything" rather than "nothing was measured".
     // [[vitaslop-instrument-failure-imitating-its-subject]]
     vitaslop_runtime::perf::set_clock(browser_sched::perf_clock);
-    vitaslop_runtime::host::set_host_wall_clock(smp::abs_ms);
+    vitaslop_runtime::host_calls::set_host_wall_clock(smp::abs_ms);
 
     let live: Arc<Mutex<InputState>> = Arc::new(Mutex::new(InputState::default()));
     // Register the shared input cell so the page's forwarded pointer/keyboard messages
@@ -6871,14 +6873,14 @@ async fn live_loop(
                 // because that is the one a phone run is read from, and because a title
                 // whose spin guard never fires and a build where it is switched off look
                 // identical from every other number here.
-                let vparks = vitaslop_runtime::host::vblank_spin_parks();
+                let vparks = vitaslop_runtime::host_calls::vblank_spin_parks();
                 let (fuel_total, fuel_samples, fuel_max) = sched.fuel_report();
                 let (raw_last, raw_min) = browser_sched::raw_fuel_stats();
                 let (unbilled_none, unbilled_idle) = sched.unbilled_report();
                 // What the `delay(0)` yield elision did. On the running line because this is
                 // the engine where a suspend is a JSPI round trip, and because a guard that
                 // never fires and a build where it is switched off look identical otherwise.
-                let (yield_elided, yield_taken) = vitaslop_runtime::host::yield_report();
+                let (yield_elided, yield_taken) = vitaslop_runtime::host_calls::yield_report();
                 logging::note(&format!(
                     "[live] {status} | clock {:.2}s over {flips} flips ({quanta} quanta, \
                      {:.1} us/frame; {:.2}s quanta + {:.2}s idle) \
@@ -6895,7 +6897,7 @@ async fn live_loop(
                     clk_q as f64 / 1e6,
                     clk_idle as f64 / 1e6,
                     wasm_heap_mb(),
-                    vitaslop_platform::gpu::texture_working_set_bytes() / (1024 * 1024)
+                    vitaslop_gpu::texture_working_set_bytes() / (1024 * 1024)
                 ));
             }
             // Keep spending this tick's budget while the fast-forward target is still
@@ -7126,7 +7128,7 @@ async fn live_loop(
                 )
             };
             let around0 = around(&sched);
-            vitaslop_platform::gpu::set_guest_frame(sched.frames());
+            vitaslop_gpu::set_guest_frame(sched.frames());
             let outcome = playback.present(&scene, display, &flips).await;
             if let Some(s) = sched.smp() {
                 s.late_end();
@@ -8029,13 +8031,13 @@ async fn live_loop(
                         line(&mut diag, "BLOCKED THREADS", &s);
                     }
                 }
-                // >>> EVERY GUEST FILE OPERATION SO FAR, in order (`host::io_journal`): the
+                // >>> EVERY GUEST FILE OPERATION SO FAR, in order (`host_calls::io_journal`): the
                 // instrument a phone-only boot failure needs, because a mount that fails does so
                 // in one read's offset or bytes and nothing else in this dump shows a single
                 // read. Diff it against a desktop run's; the first differing line is the
                 // defect. Rebuilt only when it has grown - it is thousands of lines.
                 {
-                    use vitaslop_runtime::host::io_journal;
+                    use vitaslop_runtime::host_calls::io_journal;
                     thread_local! {
                         static JOURNAL_TEXT: std::cell::RefCell<(usize, String)> = const { std::cell::RefCell::new((0, String::new())) };
                     }
@@ -8073,9 +8075,9 @@ async fn live_loop(
                     }
                 }
                 // Every timed wait that EXPIRED, and what produced the guest time it waited -
-                // see `vitaslop_runtime::host::timed_out_waits`. Absent when none has.
+                // see `vitaslop_runtime::host_calls::timed_out_waits`. Absent when none has.
                 {
-                    let (lines, dropped) = vitaslop_runtime::host::timed_out_waits();
+                    let (lines, dropped) = vitaslop_runtime::host_calls::timed_out_waits();
                     if !lines.is_empty() {
                         let mut s = format!(
                             "{} timed wait(s) expired ({dropped} more past the cap). A timeout the console would not reach is time this clock produced - read which source dominates.\n",
@@ -8122,14 +8124,14 @@ async fn live_loop(
                             // >>> ON THIS LINE BECAUSE THIS LINE SURVIVES THE HANG. The windowed
                             // copy on the ENCODE line has rolled over by the time a frozen page
                             // can be read - see `gpu::BUFFER_WRITE_WORST_RUN`.
-                            vitaslop_platform::gpu::buffer_write_worst_run_us_kb().0,
-                            vitaslop_platform::gpu::buffer_write_worst_run_us_kb().1,
+                            vitaslop_gpu::buffer_write_worst_run_us_kb().0,
+                            vitaslop_gpu::buffer_write_worst_run_us_kb().1,
                             // >>> AND HOW MANY THERE WERE. A single worst is the number a
                             // maximum can give; whether the run stalled ONCE or forty times,
                             // and what the frame had queued ahead of the worst one, is the
                             // question - and the per-stall warning that carries it is dropped
                             // by the warnings panel. See `gpu::write_stall_census`.
-                            vitaslop_platform::gpu::write_stall_census()
+                            vitaslop_gpu::write_stall_census()
                                 .unwrap_or_else(|| "no write_buffer stall over 100 ms".into()),
                         ),
                     );
@@ -8190,10 +8192,10 @@ async fn live_loop(
                 // path - a serene reading over undiminished traffic. The volume row is the one
                 // that cannot be fooled that way, and it is only printed here.
                 {
-                    let rows = vitaslop_platform::gpu::device_budget_rows();
+                    let rows = vitaslop_gpu::device_budget_rows();
                     let mut s = format!(
                         "arena upload transport: {}\n",
-                        vitaslop_platform::gpu::upload_transport()
+                        vitaslop_gpu::upload_transport()
                     );
                     for r in &rows {
                         s.push_str(&format!(
@@ -8223,8 +8225,8 @@ async fn live_loop(
                 // ...and WHAT `build` did to cost that, in counts rather than milliseconds.
                 // `build` is the largest part of the render half here and there is no
                 // `Instant` inside it on wasm32, so the only portable instrument is the
-                // work itself. See `vitaslop_runtime::render::BuildWork`.
-                let (bg_hit, bg_new) = vitaslop_platform::gpu::take_sampler_bg_counts();
+                // work itself. See `vitaslop_runtime::software_rasterizer::BuildWork`.
+                let (bg_hit, bg_new) = vitaslop_gpu::take_sampler_bg_counts();
                 let build_mean = s.work.line(s.presents.max(1));
                 line(
                     &mut diag,
@@ -8232,8 +8234,8 @@ async fn live_loop(
                     &format!(
                         "{build_mean} | sampler bind groups {:.1} reused ({:.1} from the previous draw, {:.1} from earlier in the pass) / {:.1} BUILT",
                         bg_hit as f64 / np,
-                        vitaslop_platform::gpu::take_sampler_bg_prev() as f64 / np,
-                        vitaslop_platform::gpu::take_sampler_bg_pass() as f64 / np,
+                        vitaslop_gpu::take_sampler_bg_prev() as f64 / np,
+                        vitaslop_gpu::take_sampler_bg_pass() as f64 / np,
                         bg_new as f64 / np,
                     ),
                 );
@@ -8303,11 +8305,11 @@ async fn live_loop(
                 // >>> WHICH VERTEX PLAN THE PIPELINES GOT. The per-pair reports for this go to
                 // panels that keep 96 distinct lines and drop the rest, so on a title with
                 // hundreds of pairs they answer a question about the panel. See
-                // `vitaslop_platform::gpu::gxm::vertex_plan_census_line`.
+                // `vitaslop_gpu::gxm::vertex_plan_census_line`.
                 line(
                     &mut diag,
                     "VERTEX PLANS",
-                    &vitaslop_platform::gpu::vertex_plan_census_line(),
+                    &vitaslop_gpu::vertex_plan_census_line(),
                 );
                 // ...and the GUEST-MEMORY side of the same question. `RENDERER CACHES` covers
                 // what the renderer holds; this covers what the capture holds, which is where
@@ -8316,7 +8318,7 @@ async fn live_loop(
                 line(
                     &mut diag,
                     "SNAPSHOT CACHES",
-                    &vitaslop_runtime::host::snapshot_cache_report(),
+                    &vitaslop_runtime::host_calls::snapshot_cache_report(),
                 );
                 // >>> AND WHAT IS RESIDENT, WHICH THE PANEL HAS NEVER CARRIED.
                 //
@@ -8335,9 +8337,9 @@ async fn live_loop(
                         wasm_heap_mb(),
                         vitaslop_platform::heap::live_peak_mb().0,
                         vitaslop_platform::heap::live_peak_mb().1,
-                        vitaslop_platform::gpu::texture_working_set_bytes() / (1024 * 1024),
-                        vitaslop_platform::gpu::tex_cache_budget_now() / (1024 * 1024),
-                        vitaslop_platform::gpu::tex_retain_budget_now() / (1024 * 1024),
+                        vitaslop_gpu::texture_working_set_bytes() / (1024 * 1024),
+                        vitaslop_gpu::tex_cache_budget_now() / (1024 * 1024),
+                        vitaslop_gpu::tex_retain_budget_now() / (1024 * 1024),
                         match vitaslop_platform::knobs::device_memory_gb() {
                             Some(gb) => format!("{gb} GB"),
                             None => "nothing (no navigator.deviceMemory)".to_string(),
@@ -8382,8 +8384,8 @@ async fn live_loop(
                 // whichever frame first draws the pair, so a window mean would divide a burst by
                 // frames that did no shader work and report a number no frame ever paid.
                 let (link_ms, module_ms, create_ms) =
-                    vitaslop_platform::gpu::take_pipeline_build_split();
-                let pre_ms = vitaslop_platform::gpu::take_precompile_ms();
+                    vitaslop_gpu::take_pipeline_build_split();
+                let pre_ms = vitaslop_gpu::take_precompile_ms();
                 SHADER_BUILD_MS.with(|c| {
                     let mut c = c.borrow_mut();
                     c.0 += link_ms;
@@ -8716,7 +8718,7 @@ async fn live_loop(
                 line(
                     &mut diag,
                     "TEXTURE DECODE by format, cumulative for the run",
-                    &vitaslop_runtime::render::decode_by_format_line(),
+                    &vitaslop_runtime::software_rasterizer::decode_by_format_line(),
                 );
                 // WHICH host calls, when the profiler is on. The count and the total cost are
                 // already in the status line; neither says which NIDs they are, and the only way
@@ -8933,7 +8935,7 @@ pub async fn run(canvas: JsValue) -> Result<String, JsValue> {
 #[derive(Clone, Copy)]
 struct StallMark {
     t: f64,
-    enc: vitaslop_platform::gpu::EncodeWork,
+    enc: vitaslop_gpu::EncodeWork,
     build: (f64, f64, f64),
 }
 
@@ -8941,8 +8943,8 @@ impl StallMark {
     fn now() -> Self {
         Self {
             t: RttWriteback::now_ms(),
-            enc: vitaslop_platform::gpu::run_encode_work(),
-            build: vitaslop_platform::gpu::peek_pipeline_build_split(),
+            enc: vitaslop_gpu::run_encode_work(),
+            build: vitaslop_gpu::peek_pipeline_build_split(),
         }
     }
 }
@@ -8952,8 +8954,8 @@ impl StallMark {
 /// `busy_*` are the guest workers' cumulative busy microseconds at the span's ends.
 fn frame_contents(m: &StallMark, busy_prev: &[u64], busy_now: &[u64]) -> String {
     use std::fmt::Write;
-    let e = vitaslop_platform::gpu::run_encode_work();
-    let b = vitaslop_platform::gpu::peek_pipeline_build_split();
+    let e = vitaslop_gpu::run_encode_work();
+    let b = vitaslop_gpu::peek_pipeline_build_split();
     let d = |a: u64, z: u64| a.saturating_sub(z);
     let f = |a: f64, z: f64| (a - z).max(0.0);
     let mut s = String::new();
@@ -9016,8 +9018,8 @@ fn stall_note(what: &str, m: &StallMark) {
     if ms < 500.0 {
         return;
     }
-    let e = vitaslop_platform::gpu::run_encode_work();
-    let b = vitaslop_platform::gpu::peek_pipeline_build_split();
+    let e = vitaslop_gpu::run_encode_work();
+    let b = vitaslop_gpu::peek_pipeline_build_split();
     let d = |a: u64, z: u64| a.saturating_sub(z);
     let f = |a: f64, z: f64| (a - z).max(0.0);
     web_sys::console::warn_1(&JsValue::from_str(&format!(
@@ -9146,7 +9148,7 @@ thread_local! {
         const { std::cell::RefCell::new(SettleTimes { settle: Vec::new(), seen: Vec::new(), slowest: Vec::new() }) };
 }
 
-fn settle_timed(key: u64, fut: vitaslop_platform::gpu::PipeFuture) -> vitaslop_platform::gpu::PipeFuture {
+fn settle_timed(key: u64, fut: vitaslop_gpu::PipeFuture) -> vitaslop_gpu::PipeFuture {
     use std::cell::RefCell;
     use std::rc::Rc;
     type Slot = (Option<Result<wgpu::RenderPipeline, String>>, Option<std::task::Waker>);
@@ -9201,7 +9203,7 @@ fn settle_times_line() -> String {
             format!("n {} p50 {:.0} p90 {:.0} max {:.0} ms", v.len(), at(0.5), at(0.9), v[v.len() - 1])
         };
         let slow: Vec<String> = s.slowest.iter().map(|(ms, k)| format!("{k:016x} {ms:.0}")).collect();
-        let (built, rebuilt) = vitaslop_platform::gpu::pipe_rebuilds();
+        let (built, rebuilt) = vitaslop_gpu::pipe_rebuilds();
         format!(
             "compile SETTLED {} | the present loop SAW it {} | slowest pairs (ms): {} | pipelines built this process {built}, of them an IDENTICAL key built before {rebuilt}",
             q(&s.settle),

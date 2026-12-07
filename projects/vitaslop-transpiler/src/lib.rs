@@ -712,7 +712,7 @@ pub enum InlineOp {
     /// on one racing title, 58% of every host call it still makes.** It is also the last
     /// GXM call in the per-draw sequence that was not a plain fact about guest memory - and
     /// it turned out to be one, once the fallback bank moved into guest memory beside
-    /// everything else the draw path reads (`vitaslop_runtime::host::SA_BANK_DATA`).
+    /// everything else the draw path reads (`vitaslop_runtime::host_calls::SA_BANK_DATA`).
     ///
     /// # Why the copy is exactly what the handler does
     /// The handler reads each component with `read_f32` and writes it back with `to_bits`,
@@ -732,7 +732,7 @@ pub enum InlineOp {
     /// # What it refuses, and why each refusal is the handler's case
     /// - **An F16 parameter.** Two components share a register, so the write is a
     ///   read-modify-write per half and a byte copy is simply a different program. The
-    ///   handler keeps it ([`vitaslop_runtime::host::VitaState::set_uniform_halves`]).
+    ///   handler keeps it ([`vitaslop_runtime::host_calls::VitaState::set_uniform_halves`]).
     /// - **A null or unreadable parameter record**, where the handler defines the base as 0.
     /// - **A negative or absurd `resource_index`**, which the handler clamps - and a clamp
     ///   is not expressible here, the same reason [`InlineOp::LoadScaled`] has a value guard.
