@@ -156,12 +156,28 @@ pub(super) fn libc_gettimeofday(ctx: &mut GuestCtx, st: &mut VitaState, tv: Ptr,
 /// not return on hardware, so it must not return here either: the run ends loudly with
 /// the abort named, rather than the guest carrying on past its own abort() and
 /// crashing later somewhere unrelated.
-pub(super) fn call_abort_handler(_ctx: &mut GuestCtx, _st: &mut VitaState) -> SvcOutcome {
-    SvcOutcome::Fatal(
+///
+/// The fatal message carries the last serviced calls before the abort (the abort call
+/// itself excluded): the deciding call is what the next fix needs.
+pub(super) fn call_abort_handler(_ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    let mut message = String::from(
         "sceKernelCallAbortHandler: the guest called abort() - the title itself decided \
-         it cannot continue. Look at what it printed or asserted just before this."
-            .into(),
-    )
+         it cannot continue. Look at what it printed or asserted just before this.",
+    );
+    // Dispatch records each call before its handler runs, so the trace tail is the
+    // abort call itself: drop it, then list the calls that decided the abort.
+    let trace = &st.capture.trace;
+    let thids = &st.capture.trace_thid;
+    let end = trace.len().saturating_sub(1);
+    let start = end.saturating_sub(10);
+    if end > start {
+        message.push_str("\nLast calls before the abort:");
+        for i in start..end {
+            let thid = thids.get(i).copied().unwrap_or(0);
+            message.push_str(&format!("\n  t{thid:#x} {}", crate::nid::name(trace[i])));
+        }
+    }
+    SvcOutcome::Fatal(message)
 }
 
 /// clock_t sceKernelLibcClock(void)
