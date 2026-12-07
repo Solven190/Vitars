@@ -562,6 +562,36 @@ pub(super) fn get_module_info_by_addr(
     }
 }
 
+/// `SCE_KERNEL_ERROR_MODULEMGR_NOENT` (`psp2/kernel/error.h`): no such module.
+const SCE_KERNEL_ERROR_LOAD_MODULE_NOENT: u32 = 0x8002_D01C;
+
+/// SceUID sceKernelLoadStartModule(const char *path, SceSize args, void *argp,
+///                                 int flags, SceKernelLMOption *option, int *status)
+///
+/// Load a module file and start it. This engine has no kernel-module loader: the
+/// modules a title runs are the ones the loader placed before its main entry, and
+/// no path the guest names can be opened as one. So every path answers NOENT, the
+/// code the kernel gives for a module file that is not there, and `*status` is
+/// left alone - it only carries the start routine's return on success. A null
+/// path is the caller's error.
+#[hostcall]
+pub(super) fn load_start_module(
+    _ctx: &mut GuestCtx,
+    _st: &mut VitaState,
+    path: Ptr,
+    _args: u32,
+    _argp: Ptr,
+    _flags: i32,
+    _option: Ptr,
+    _status: Ptr,
+) -> i32 {
+    if path.is_null() {
+        SCE_KERNEL_ERROR_INVALID_ARGUMENT as i32
+    } else {
+        SCE_KERNEL_ERROR_LOAD_MODULE_NOENT as i32
+    }
+}
+
 /// int sceKernelCallModuleExit(...)
 ///
 /// Run the process's registered module-exit handlers. On hardware this is part of
@@ -1646,6 +1676,48 @@ mod msg_pipe_tests {
         assert_eq!(
             call(&mut st, &mut b, msg_pipe_cancel, &[uid as u32, 0, 0]),
             0x8002_0005
+        );
+    }
+}
+
+#[cfg(test)]
+mod module_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    /// No module loader exists, so every path answers NOENT and `*status` is
+    /// left alone; a null path is the caller's error.
+    #[test]
+    fn load_start_module_always_reports_no_such_module() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        b[0x100..0x10F].copy_from_slice(b"app0:mod.suprx\0");
+        b[0x200..0x204].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        let mut run = |b: &mut [u8], args: [u32; 6]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args[..4]);
+            regs[13] = 0x300;
+            b[0x300..0x304].copy_from_slice(&args[4].to_le_bytes());
+            b[0x304..0x308].copy_from_slice(&args[5].to_le_bytes());
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            load_start_module(&mut ctx, &mut st);
+            ctx.regs[0] as i32
+        };
+        assert_eq!(
+            run(&mut b, [0x100, 0, 0, 0, 0, 0x200]),
+            SCE_KERNEL_ERROR_LOAD_MODULE_NOENT as i32
+        );
+        assert_eq!(
+            u32::from_le_bytes(b[0x200..0x204].try_into().unwrap()),
+            0xDEAD_BEEF
+        );
+        assert_eq!(
+            run(&mut b, [0, 0, 0, 0, 0, 0x200]),
+            SCE_KERNEL_ERROR_INVALID_ARGUMENT as i32
         );
     }
 }

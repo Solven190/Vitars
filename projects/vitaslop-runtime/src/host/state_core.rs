@@ -162,6 +162,7 @@ impl VitaState {
             shared_fb: None,
             xml: Default::default(),
             np: Default::default(),
+            json: Default::default(),
             net_libs: Default::default(),
             ime: Default::default(),
             gesture: Default::default(),

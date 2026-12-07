@@ -55,8 +55,19 @@ const SCE_VOICE_ERROR_ARG_INVALID: i32 = 0x8010_4001u32 as i32;
 pub struct VoiceState {
     initialised: bool,
     started: bool,
-    ports: Vec<u32>,
+    ports: Vec<VoicePort>,
     next_port: u32,
+}
+
+/// One live port and its local settings: muted or not, and its playback volume.
+/// Both are the title's own state and are kept for real - a title that mutes a
+/// port and reads it back must be told the same thing - even though nothing is
+/// ever heard through a port with no session behind it.
+struct VoicePort {
+    id: u32,
+    muted: bool,
+    /// Full volume, until the title says otherwise.
+    volume: f32,
 }
 
 impl VoiceState {
@@ -68,15 +79,22 @@ impl VoiceState {
         } else {
             self.next_port + 1
         };
-        self.ports.push(self.next_port);
+        self.ports.push(VoicePort {
+            id: self.next_port,
+            muted: false,
+            volume: 1.0,
+        });
         self.next_port
     }
     fn has(&self, id: u32) -> bool {
-        self.ports.contains(&id)
+        self.ports.iter().any(|p| p.id == id)
+    }
+    fn port_mut(&mut self, id: u32) -> Option<&mut VoicePort> {
+        self.ports.iter_mut().find(|p| p.id == id)
     }
     fn delete(&mut self, id: u32) -> bool {
         let n = self.ports.len();
-        self.ports.retain(|p| *p != id);
+        self.ports.retain(|p| p.id != id);
         self.ports.len() != n
     }
 }
@@ -234,5 +252,135 @@ pub(super) fn get_port_info(ctx: &mut GuestCtx, st: &mut VitaState, id: u32, inf
             }
         }
         0
+    }
+}
+
+/// int sceVoiceSetMuteFlag(SceUInt32 portId, SceBool muteFlag)
+///
+/// Mute the port: its reads stay silent either way, but the flag is the port's own
+/// state and is kept, so a title muting and unmuting a port across a menu is
+/// answered consistently.
+#[hostcall]
+pub(super) fn set_mute_flag(_ctx: &mut GuestCtx, st: &mut VitaState, id: u32, mute: u32) -> i32 {
+    match st.voice.port_mut(id) {
+        Some(p) => {
+            p.muted = mute != 0;
+            0
+        }
+        None => SCE_VOICE_ERROR_ARG_INVALID,
+    }
+}
+
+/// int sceVoiceSetVolume(SceUInt32 portId, float volume)
+///
+/// The port's playback volume, kept with the port like the mute flag. Nothing is
+/// ever heard through a port with no session behind it, so the value changes
+/// nothing audible - but it is the title's own setting, and it is stored rather
+/// than dropped.
+#[hostcall]
+pub(super) fn set_volume(_ctx: &mut GuestCtx, st: &mut VitaState, id: u32, volume: f32) -> i32 {
+    match st.voice.port_mut(id) {
+        Some(p) => {
+            p.volume = volume;
+            0
+        }
+        None => SCE_VOICE_ERROR_ARG_INVALID,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::{GuestCtx, SliceMemory, VFP_ARG_COUNT};
+    use crate::world::DeterministicWorld;
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    type Entry = fn(&mut GuestCtx, &mut VitaState);
+
+    const STACK: u32 = 0x700;
+
+    struct Run {
+        regs: [u32; REG_COUNT],
+        vfp: [u32; VFP_ARG_COUNT],
+        bytes: Vec<u8>,
+        st: VitaState,
+    }
+
+    impl Run {
+        fn new() -> Self {
+            Run {
+                regs: [0; REG_COUNT],
+                vfp: [0; VFP_ARG_COUNT],
+                bytes: vec![0u8; 0x800],
+                st: VitaState::new(0, 0x800, Box::new(DeterministicWorld::default())),
+            }
+        }
+
+        fn call(&mut self, f: Entry, args: &[u32]) -> i32 {
+            self.regs = [0; REG_COUNT];
+            for (i, a) in args.iter().enumerate() {
+                if i < 4 {
+                    self.regs[i] = *a;
+                } else {
+                    let at = (STACK + 4 * (i as u32 - 4)) as usize;
+                    self.bytes[at..at + 4].copy_from_slice(&a.to_le_bytes());
+                }
+            }
+            self.regs[13] = STACK;
+            {
+                let mut mem = SliceMemory(&mut self.bytes);
+                let mut ctx = GuestCtx::new(&mut self.regs, &mut self.vfp, &mut mem, 0);
+                f(&mut ctx, &mut self.st);
+            }
+            self.regs[0] as i32
+        }
+
+        /// The first float argument rides in the first VFP register.
+        fn call_f32(&mut self, f: Entry, id: u32, volume: f32) -> i32 {
+            self.vfp = [0; VFP_ARG_COUNT];
+            self.vfp[0] = volume.to_bits();
+            self.call(f, &[id])
+        }
+
+        fn port(&self, id: u32) -> Option<&VoicePort> {
+            self.st.voice.ports.iter().find(|p| p.id == id)
+        }
+
+        fn word(&self, at: u32) -> u32 {
+            u32::from_le_bytes(self.bytes[at as usize..at as usize + 4].try_into().unwrap())
+        }
+    }
+
+    /// Mute and volume are kept on the port (a fresh port is unmuted at full
+    /// volume); an unknown port id is refused.
+    #[test]
+    fn mute_flag_and_volume_are_kept_per_port() {
+        let mut r = Run::new();
+        assert_eq!(r.call(init, &[0x100, 100]), 0);
+        assert_eq!(r.call(create_port, &[0x40, 0x100]), 0);
+        let port = r.word(0x40);
+        assert_eq!(port, 0x100);
+        assert_eq!(r.port(0x100).map(|p| p.muted), Some(false));
+        assert_eq!(r.port(0x100).map(|p| p.volume), Some(1.0));
+        assert_eq!(r.call(set_mute_flag, &[0x100, 1]), 0);
+        assert_eq!(r.port(0x100).map(|p| p.muted), Some(true));
+        assert_eq!(r.call(set_mute_flag, &[0x100, 0]), 0);
+        assert_eq!(r.port(0x100).map(|p| p.muted), Some(false));
+        assert_eq!(r.call_f32(set_volume, 0x100, 0.5), 0);
+        assert_eq!(r.port(0x100).map(|p| p.volume), Some(0.5));
+        assert_eq!(
+            r.call(set_mute_flag, &[0x999, 1]),
+            SCE_VOICE_ERROR_ARG_INVALID
+        );
+        assert_eq!(
+            r.call_f32(set_volume, 0x999, 0.5),
+            SCE_VOICE_ERROR_ARG_INVALID
+        );
+        // Deleting the port takes its settings with it.
+        assert_eq!(r.call(delete_port, &[0x100]), 0);
+        assert_eq!(
+            r.call(set_mute_flag, &[0x100, 1]),
+            SCE_VOICE_ERROR_ARG_INVALID
+        );
     }
 }

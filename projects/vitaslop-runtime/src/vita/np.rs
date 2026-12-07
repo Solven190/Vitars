@@ -1,15 +1,21 @@
 //! The NP utility surface a console with no PSN sign-in still runs locally - NpCommon's id
-//! helpers, NpBasic's cache queries, NpCommerce2's store icon and request bookkeeping, the
-//! Lookup and WordFilter object models - and SceNearUtil, the location-based gift service.
+//! helpers, NpBasic's cache queries and message handlers, NpCommerce2's store icon and request
+//! bookkeeping, the Lookup and WordFilter object models, SceNpWebApi's handle and request
+//! bookkeeping, the bandwidth test's start/abort/shutdown state - and SceNearUtil, the
+//! location-based gift service.
 //!
 //! # Local work is real; the network step reports that there is none
 //! Comparing two NP ids, tagging one with a platform, building title contexts and requests,
-//! keeping a gift: all of that is the guest's own state and is done for real, with the id and
-//! limit checks the libraries make. What needs a server - resolving an online id, fetching a
-//! profile, sanitising a comment - fails with the community "not logged in" code
-//! (`NO_LOGIN`), synchronously for the synchronous calls and as the completed result of an
-//! asynchronous one. The near service never discovers anything: nobody is near, no gift has
-//! arrived, and the gift this title sets is kept but never travels.
+//! keeping a gift, copying a comment through the word filter with nothing to censor: all of
+//! that is the guest's own state and is done for real, with the id and limit checks the
+//! libraries make. What needs a server - resolving an online id, fetching a profile, reading
+//! or writing TUS slots, a score board or a ranking, a store category or product record, a
+//! room's data or a chat message - fails with the signed-out code of the library that owns
+//! the call (`NO_LOGIN` for the community libraries, `NOT_SIGNIN` for commerce2,
+//! `NOT_NP_SIGN_IN` for matching2, `SIGNED_OUT` for basic), synchronously for the
+//! synchronous calls and at once for the asynchronous ones, which this engine has no
+//! completion path for in TUS or Score. The near service never discovers anything: nobody
+//! is near, no gift has arrived, and the gift this title sets is kept but never travels.
 
 use crate::host::{GuestCtx, Ptr, VitaState};
 use crate::hostcall;
@@ -23,6 +29,7 @@ const NP_UTIL_ERROR_NOT_MATCH: i32 = 0x8055_0609u32 as i32;
 
 const COMMUNITY_ERROR_ALREADY_INITIALIZED: i32 = 0x8055_0701u32 as i32;
 const COMMUNITY_ERROR_NOT_INITIALIZED: i32 = 0x8055_0702u32 as i32;
+const COMMUNITY_ERROR_INVALID_ARGUMENT: i32 = 0x8055_0704u32 as i32;
 /// `SCE_NP_COMMUNITY_ERROR_NO_LOGIN`: the community libraries' (score, TUS, lookup) "not signed
 /// in" - the only sign-in code in their block.
 pub(super) const COMMUNITY_ERROR_NO_LOGIN: i32 = 0x8055_0705u32 as i32;
@@ -48,6 +55,16 @@ pub(super) const COMMERCE2_ERROR_NOT_SIGNIN: i32 = 0x8055_0F72u32 as i32;
 /// the console cannot be in a party - the system party runs over PSN - so every party query
 /// answers with it. See the party group in `vita::dispatch`.
 pub(super) const PARTY_ERROR_NOT_IN_PARTY: i32 = 0x8055_2506u32 as i32;
+
+/// SceNpBandwidthTest error codes (`0x80550Axx`): no published Vita header names them, so
+/// the block is read off the numbering the sibling NP libraries use - the WebApi block sits
+/// at `0x80550Bxx`, matching2 at `0x80550Cxx`, commerce2 at `0x80550Fxx` - and the names
+/// follow the same pattern as theirs.
+const BANDWIDTH_TEST_ERROR_ALREADY_INITIALIZED: i32 = 0x8055_0A01u32 as i32;
+const BANDWIDTH_TEST_ERROR_NOT_INITIALIZED: i32 = 0x8055_0A02u32 as i32;
+const BANDWIDTH_TEST_ERROR_INVALID_ARGUMENT: i32 = 0x8055_0A03u32 as i32;
+/// `SCE_NP_BANDWIDTH_TEST_ERROR_TEST_FAILED`: the measurement could not run.
+const BANDWIDTH_TEST_ERROR_TEST_FAILED: i32 = 0x8055_0A04u32 as i32;
 
 const NEAR_ERROR_INVALID_ARGUMENT: i32 = 0x8010_4901u32 as i32;
 const NEAR_ERROR_ALREADY_INITIALIZED: i32 = 0x8010_4903u32 as i32;
@@ -213,6 +230,48 @@ pub(super) fn basic_unregister_join_game_ack_handler(st: &mut VitaState) -> i32 
     0
 }
 
+/// int sceNpBasicRegisterInGameDataMessageHandler(SceNpBasicInGameDataMessageHandler handler,
+///                                                void *userdata)
+///
+/// The handler an in-game data message from another player is delivered to. Registering it
+/// is local and succeeds; signed out no player exists to send one, so it is never called. A
+/// null handler is the caller's error.
+#[hostcall]
+pub(super) fn basic_register_in_game_data_message_handler(
+    st: &mut VitaState,
+    handler: u32,
+    userdata: u32,
+) -> i32 {
+    if handler == 0 {
+        BASIC_ERROR_INVALID_ARGUMENT
+    } else {
+        st.np.in_game_data_message_handler = Some((handler, userdata));
+        0
+    }
+}
+
+/// int sceNpBasicUnregisterInGameDataMessageHandler(void)
+///
+/// Drops the handler. Succeeds with none registered too, as the join-game-ack unregister
+/// above does.
+#[hostcall]
+pub(super) fn basic_unregister_in_game_data_message_handler(st: &mut VitaState) -> i32 {
+    let _ = st.np.in_game_data_message_handler.take();
+    0
+}
+
+/// int sceNpBasicRecordPlaySessionLog(const SceNpBasicPlaySessionLog *log)
+/// int sceNpBasicGetPlaySessionLog(SceNpBasicPlaySessionLog *log, ...)
+/// int sceNpBasicGetPlaySessionLogSize(SceUInt32 *size)
+///
+/// The play session log is the signed-in account's record of its sessions. Signed out there
+/// is no account to attribute a session to and no log to read back, so all three answer
+/// SIGNED_OUT and leave their outputs alone. This engine keeps no play-session state of its
+/// own.
+pub(super) fn basic_play_session_log_signed_out(ctx: &mut GuestCtx, _st: &mut VitaState) {
+    ctx.ret(BASIC_ERROR_SIGNED_OUT as u32);
+}
+
 // --- SceNpMatching2: the two calls that need no context ---------------------------------------
 //
 // Everything else in matching2 hangs off a context only a signed-in account can create, and
@@ -289,6 +348,18 @@ pub(super) fn matching2_signaling_get_local_net_info(st: &mut VitaState, _netinf
     }
 }
 
+/// int sceNpMatching2GetRoomMemberDataInternal / sceNpMatching2GetRoomDataInternal /
+///     sceNpMatching2GetUserInfoList / sceNpMatching2SendRoomChatMessage /
+///     sceNpMatching2SetUserInfo
+///
+/// The room calls that hang off a context only a signed-in account can create, and most name
+/// a room and a member of it that only such a context could have joined. Every one answers
+/// matching2's own NOT_NP_SIGN_IN, the same cause the rest of the room surface reports (see
+/// the group in `vita::dispatch`), and leaves its outputs alone.
+pub(super) fn matching2_not_signed_in(ctx: &mut GuestCtx, _st: &mut VitaState) {
+    ctx.ret(super::services::NP_MATCHING2_ERROR_NOT_NP_SIGN_IN as u32);
+}
+
 // --- SceNpCommerce2 --------------------------------------------------------------------------
 
 /// int sceNpCommerce2AbortReq(SceUInt32 reqId)
@@ -335,6 +406,476 @@ pub(super) fn commerce2_hide_ps_store_icon(st: &mut VitaState) -> i32 {
     0
 }
 
+/// int sceNpCommerce2GetGameProductInfoFromContentInfo / GetContentRatingDescriptor /
+///     GetCategoryInfoFromContentInfo / GetCategoryContentsCreateReq /
+///     GetCategoryContentsStart / GetCategoryContentsGetResult /
+///     GetContentRatingInfoFromGameProductInfo / GetCategoryInfo / GetContentInfo /
+///     InitGetCategoryContentsResult
+///
+/// The category catalogue surface. Every one of these needs a session with the store: the
+/// request calls have no session to run over, the `Init*Result` call takes a request id no
+/// request was ever accepted under, and the accessors would hand back pointers into a
+/// product or category record no fetch ever filled. Each reports the library's own
+/// NOT_SIGNIN and leaves its outputs alone.
+pub(super) fn commerce2_not_signin(ctx: &mut GuestCtx, _st: &mut VitaState) {
+    ctx.ret(COMMERCE2_ERROR_NOT_SIGNIN as u32);
+}
+
+/// int sceNpCommerce2DestroyGetCategoryContentsResult(SceNpCommerce2GetCategoryContentsResult *r)
+///
+/// Releases what initialising the result set up. No fetch can have filled one, so there is
+/// nothing held; the call succeeds for any result object.
+#[hostcall]
+pub(super) fn commerce2_destroy_category_contents_result(_st: &mut VitaState, result: Ptr) -> i32 {
+    if result.is_null() {
+        COMMERCE2_ERROR_INVALID_ARGUMENT
+    } else {
+        0
+    }
+}
+
+// --- SceNpWebApi -----------------------------------------------------------------------------
+//
+// The HTTP client for the PSN web APIs: handles, requests, push-event filters and
+// callbacks. Everything local is real - initialising, allocating handles and
+// requests, tagging a handle with its title id, registering callbacks - and the
+// one step that needs the server, sending a request, fails with the signed-out
+// code, the way a console with no PSN sign-in answers it. A request is sent at
+// most once; its completion code is then what `GetErrorCode` reports and what its
+// response queries answer with, since a failed send leaves no response to read.
+//
+// # Where the shapes come from
+// No published header names this library (vitasdk ships none) and the reference
+// emulator leaves every export unimplemented, so the argument each entry point
+// uses is the one its name and its sibling libraries establish: the handle is the
+// first argument of the calls that hang off one, the request id the first of the
+// calls that hang off one, and the parameter blocks are never read, because a
+// service with no session has nothing to configure from them.
+
+/// SceNpWebApi error codes (`0x80550Bxx`): no published Vita header names them,
+/// so the block is read off the numbering the sibling NP libraries use - the
+/// matching2 block sits at `0x80550Cxx`, signalling at `0x80550Exx`, commerce2 at
+/// `0x80550Fxx` - and the names follow the same pattern as theirs.
+const WEB_API_ERROR_ALREADY_INITIALIZED: i32 = 0x8055_0B01u32 as i32;
+const WEB_API_ERROR_NOT_INITIALIZED: i32 = 0x8055_0B02u32 as i32;
+const WEB_API_ERROR_INVALID_ARGUMENT: i32 = 0x8055_0B03u32 as i32;
+const WEB_API_ERROR_INVALID_HANDLE: i32 = 0x8055_0B04u32 as i32;
+const WEB_API_ERROR_INVALID_REQUEST: i32 = 0x8055_0B05u32 as i32;
+/// `SCE_NP_WEB_API_ERROR_NOT_SIGNED_IN`: the service needs a signed-in PSN
+/// account, and there is none.
+const WEB_API_ERROR_NOT_SIGNED_IN: i32 = 0x8055_0B06u32 as i32;
+const WEB_API_ERROR_ABORTED: i32 = 0x8055_0B07u32 as i32;
+const WEB_API_ERROR_INVALID_FILTER: i32 = 0x8055_0B08u32 as i32;
+
+/// One live handle: the session a title's requests hang off.
+struct WebApiHandle {
+    id: i32,
+    /// The `SceNpTitleId` (`sceNpWebApiSetNpTitleId`): nine characters, while set.
+    title_id: Option<[u8; 9]>,
+}
+
+/// One request: created from a live handle, sent at most once, and its completion
+/// code once it has one.
+struct WebApiRequest {
+    id: i32,
+    aborted: bool,
+    /// The code the send finished with; `None` until one is attempted.
+    result: Option<i32>,
+}
+
+/// The state `sceNpWebApiInitialize` sets up. Ids start at 1 and are never reused
+/// within a run.
+#[derive(Default)]
+pub struct WebApi {
+    initialized: bool,
+    handles: Vec<WebApiHandle>,
+    requests: Vec<WebApiRequest>,
+    push_filters: Vec<i32>,
+    service_push_filters: Vec<i32>,
+    push_callback: Option<(u32, u32)>,
+    service_push_callback: Option<(u32, u32)>,
+    next_handle: i32,
+    next_req: i32,
+    next_filter: i32,
+}
+
+impl WebApi {
+    fn ready(&self) -> Result<(), i32> {
+        if self.initialized {
+            Ok(())
+        } else {
+            Err(WEB_API_ERROR_NOT_INITIALIZED)
+        }
+    }
+
+    fn req(&mut self, id: i32) -> Result<&mut WebApiRequest, i32> {
+        self.ready()?;
+        self.requests
+            .iter_mut()
+            .find(|r| r.id == id)
+            .ok_or(WEB_API_ERROR_INVALID_REQUEST)
+    }
+
+    /// The code a request's response queries answer with: the code its send
+    /// finished with, or INVALID_REQUEST when the request never sent anything.
+    fn response_error(&mut self, id: i32) -> i32 {
+        match self.req(id) {
+            Err(e) => e,
+            Ok(r) => r.result.unwrap_or(WEB_API_ERROR_INVALID_REQUEST),
+        }
+    }
+}
+
+/// int sceNpWebApiInitialize(const SceNpWebApiInitParam *param)
+///
+/// The parameter block is not read: a service with no session has nothing to
+/// configure from it, and reading a struct whose layout is not published would be
+/// inventing a shape.
+#[hostcall]
+pub(super) fn web_api_initialize(st: &mut VitaState, _param: Ptr) -> i32 {
+    if st.np.web_api.initialized {
+        WEB_API_ERROR_ALREADY_INITIALIZED
+    } else {
+        st.np.web_api.initialized = true;
+        0
+    }
+}
+
+/// int sceNpWebApiTerminate(void)
+///
+/// Drops every handle, request, filter and callback. Succeeds with no init
+/// behind it too, as the rest of the online stack's teardown does.
+#[hostcall]
+pub(super) fn web_api_terminate(st: &mut VitaState) -> i32 {
+    st.np.web_api = WebApi::default();
+    0
+}
+
+/// SceNpWebApiHandle sceNpWebApiCreateHandle(void)
+///
+/// A fresh session handle, starting at 1.
+#[hostcall]
+pub(super) fn web_api_create_handle(st: &mut VitaState) -> i32 {
+    let api = &mut st.np.web_api;
+    match api.ready() {
+        Err(e) => e,
+        Ok(()) => {
+            api.next_handle += 1;
+            let id = api.next_handle;
+            api.handles.push(WebApiHandle { id, title_id: None });
+            id
+        }
+    }
+}
+
+/// SceNpWebApiRequestId sceNpWebApiCreateRequest(SceNpWebApiHandle handle, ...)
+///
+/// A fresh request on a live handle, starting at 1. The service, method and
+/// resource the call also carries are never read: they only matter to the send,
+/// which cannot reach the server.
+#[hostcall]
+pub(super) fn web_api_create_request(st: &mut VitaState, handle: u32) -> i32 {
+    let api = &mut st.np.web_api;
+    match api.ready() {
+        Err(e) => e,
+        Ok(()) if !api.handles.iter().any(|h| h.id == handle as i32) => {
+            WEB_API_ERROR_INVALID_HANDLE
+        }
+        Ok(()) => {
+            api.next_req += 1;
+            let id = api.next_req;
+            api.requests.push(WebApiRequest {
+                id,
+                aborted: false,
+                result: None,
+            });
+            id
+        }
+    }
+}
+
+/// int sceNpWebApiDeleteRequest(SceNpWebApiRequestId requestId)
+#[hostcall]
+pub(super) fn web_api_delete_request(st: &mut VitaState, id: u32) -> i32 {
+    let api = &mut st.np.web_api;
+    match api.req(id as i32) {
+        Err(e) => e,
+        Ok(_) => {
+            api.requests.retain(|r| r.id != id as i32);
+            0
+        }
+    }
+}
+
+/// int sceNpWebApiAbortRequest(SceNpWebApiRequestId requestId)
+///
+/// The request stays allocated; its send, in flight or still to be attempted,
+/// ends ABORTED.
+#[hostcall]
+pub(super) fn web_api_abort_request(st: &mut VitaState, id: u32) -> i32 {
+    match st.np.web_api.req(id as i32) {
+        Err(e) => e,
+        Ok(r) => {
+            r.aborted = true;
+            0
+        }
+    }
+}
+
+/// int sceNpWebApiSendRequest(SceNpWebApiRequestId requestId)
+///
+/// The send needs the server, which is unreachable signed out, so it ends
+/// NOT_SIGNED_IN and records that as the request's completion code. A request
+/// already sent, or aborted, is refused first.
+#[hostcall]
+pub(super) fn web_api_send_request(st: &mut VitaState, id: u32) -> i32 {
+    match st.np.web_api.req(id as i32) {
+        Err(e) => e,
+        Ok(r) if r.aborted => WEB_API_ERROR_ABORTED,
+        Ok(r) if r.result.is_some() => WEB_API_ERROR_INVALID_REQUEST,
+        Ok(r) => {
+            r.result = Some(WEB_API_ERROR_NOT_SIGNED_IN);
+            WEB_API_ERROR_NOT_SIGNED_IN
+        }
+    }
+}
+
+/// int sceNpWebApiGetErrorCode(SceNpWebApiRequestId requestId, int *errorCode)
+///
+/// The code the request's send finished with. A request that never sent has no
+/// error to report.
+#[hostcall]
+pub(super) fn web_api_get_error_code(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    id: u32,
+    out: Ptr,
+) -> i32 {
+    let api = &mut st.np.web_api;
+    match api.ready() {
+        Err(e) => e,
+        Ok(()) if out.is_null() => WEB_API_ERROR_INVALID_ARGUMENT,
+        Ok(()) => match api.req(id as i32) {
+            Err(e) => e,
+            Ok(r) => match r.result {
+                Some(code) => {
+                    ctx.write_u32(out.addr(), code as u32);
+                    0
+                }
+                None => WEB_API_ERROR_INVALID_REQUEST,
+            },
+        },
+    }
+}
+
+/// int sceNpWebApiGetHttpStatusCode(SceNpWebApiRequestId requestId, int *statusCode)
+/// int sceNpWebApiGetHttpResponseHeaderValue(SceNpWebApiRequestId requestId, ...)
+/// int sceNpWebApiGetHttpResponseHeaderValueLength(SceNpWebApiRequestId requestId, ...)
+/// int sceNpWebApiReadData(SceNpWebApiRequestId requestId, ...)
+///
+/// The response queries. No send ever reaches the server, so no request has a
+/// response: each answers with the code its send finished with, and `*statusCode`
+/// and the buffers are left as the caller had them.
+#[hostcall]
+pub(super) fn web_api_get_http_status_code(st: &mut VitaState, id: u32) -> i32 {
+    st.np.web_api.response_error(id as i32)
+}
+
+/// int sceNpWebApiGetHttpResponseHeaderValue(SceNpWebApiRequestId requestId, ...)
+#[hostcall]
+pub(super) fn web_api_get_http_response_header_value(st: &mut VitaState, id: u32) -> i32 {
+    st.np.web_api.response_error(id as i32)
+}
+
+/// int sceNpWebApiGetHttpResponseHeaderValueLength(SceNpWebApiRequestId requestId, ...)
+#[hostcall]
+pub(super) fn web_api_get_http_response_header_value_length(st: &mut VitaState, id: u32) -> i32 {
+    st.np.web_api.response_error(id as i32)
+}
+
+/// int sceNpWebApiReadData(SceNpWebApiRequestId requestId, ...)
+#[hostcall]
+pub(super) fn web_api_read_data(st: &mut VitaState, id: u32) -> i32 {
+    st.np.web_api.response_error(id as i32)
+}
+
+/// int sceNpWebApiSetNpTitleId(SceNpWebApiHandle handle, const char *npTitleId)
+///
+/// Tag the handle with the title id its requests carry. An NP title id is nine
+/// characters (`PCSE00608`); anything else is the caller's error.
+#[hostcall]
+pub(super) fn web_api_set_np_title_id(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    handle: u32,
+    title: Ptr,
+) -> i32 {
+    const NP_TITLE_ID_LEN: usize = 9;
+    let api = &mut st.np.web_api;
+    match api.ready() {
+        Err(e) => e,
+        Ok(()) if title.is_null() => WEB_API_ERROR_INVALID_ARGUMENT,
+        Ok(()) => {
+            let text = ctx.read_cstr(title.addr(), NP_TITLE_ID_LEN + 1);
+            if text.len() != NP_TITLE_ID_LEN {
+                WEB_API_ERROR_INVALID_ARGUMENT
+            } else if let Some(h) = api.handles.iter_mut().find(|h| h.id == handle as i32) {
+                h.title_id = Some(text.as_bytes().try_into().unwrap());
+                0
+            } else {
+                WEB_API_ERROR_INVALID_HANDLE
+            }
+        }
+    }
+}
+
+/// int sceNpWebApiUtilityParseNpId(const char *npId, SceNpId *npIdOut)
+///
+/// Parse an online-id string into the `SceNpId` the NP calls take: the name in
+/// the first 16 bytes, the rest zeroed. Purely local, so it needs no init. An
+/// empty string, or one longer than the 16 characters the id holds, is refused.
+#[hostcall]
+pub(super) fn web_api_utility_parse_np_id(
+    ctx: &mut GuestCtx,
+    _st: &mut VitaState,
+    s: Ptr,
+    out: Ptr,
+) -> i32 {
+    if s.is_null() || out.is_null() {
+        WEB_API_ERROR_INVALID_ARGUMENT
+    } else {
+        let name = ctx.read_cstr(s.addr(), NPID_ONLINE_ID_LEN + 1);
+        if name.is_empty() || name.len() > NPID_ONLINE_ID_LEN {
+            WEB_API_ERROR_INVALID_ARGUMENT
+        } else {
+            let mut id = [0u8; NPID_SIZE];
+            id[..name.len()].copy_from_slice(name.as_bytes());
+            ctx.write_bytes(out.addr(), &id);
+            0
+        }
+    }
+}
+
+/// SceNpWebApiPushEventFilterId sceNpWebApiCreatePushEventFilter(...)
+/// SceNpWebApiPushEventFilterId sceNpWebApiCreateServicePushEventFilter(...)
+///
+/// A fresh push-event filter id, starting at 1 and shared across both kinds so
+/// one can never be mistaken for the other. The filter's criteria are never read:
+/// no push event ever arrives offline, so no filter ever matches anything.
+#[hostcall]
+pub(super) fn web_api_create_push_event_filter(st: &mut VitaState) -> i32 {
+    let api = &mut st.np.web_api;
+    match api.ready() {
+        Err(e) => e,
+        Ok(()) => {
+            api.next_filter += 1;
+            let id = api.next_filter;
+            api.push_filters.push(id);
+            id
+        }
+    }
+}
+
+/// SceNpWebApiPushEventFilterId sceNpWebApiCreateServicePushEventFilter(...)
+#[hostcall]
+pub(super) fn web_api_create_service_push_event_filter(st: &mut VitaState) -> i32 {
+    let api = &mut st.np.web_api;
+    match api.ready() {
+        Err(e) => e,
+        Ok(()) => {
+            api.next_filter += 1;
+            let id = api.next_filter;
+            api.service_push_filters.push(id);
+            id
+        }
+    }
+}
+
+/// int sceNpWebApiDeletePushEventFilter(SceNpWebApiPushEventFilterId filterId)
+#[hostcall]
+pub(super) fn web_api_delete_push_event_filter(st: &mut VitaState, id: u32) -> i32 {
+    let api = &mut st.np.web_api;
+    match api.ready() {
+        Err(e) => e,
+        Ok(()) => {
+            let before = api.push_filters.len();
+            api.push_filters.retain(|&f| f != id as i32);
+            if api.push_filters.len() == before {
+                WEB_API_ERROR_INVALID_FILTER
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// int sceNpWebApiRegisterPushEventCallback(SceNpWebApiPushEventCallback cb, void *ud)
+/// int sceNpWebApiRegisterServicePushEventCallback(SceNpWebApiPushEventCallback cb, void *ud)
+///
+/// Registering is local and succeeds; signed out no push event ever arrives, so
+/// the callback is never called. A null handler is the caller's error.
+#[hostcall]
+pub(super) fn web_api_register_push_event_callback(
+    st: &mut VitaState,
+    handler: u32,
+    userdata: u32,
+) -> i32 {
+    let api = &mut st.np.web_api;
+    match api.ready() {
+        Err(e) => e,
+        Ok(()) if handler == 0 => WEB_API_ERROR_INVALID_ARGUMENT,
+        Ok(()) => {
+            api.push_callback = Some((handler, userdata));
+            0
+        }
+    }
+}
+
+/// int sceNpWebApiRegisterServicePushEventCallback(SceNpWebApiPushEventCallback cb, void *ud)
+#[hostcall]
+pub(super) fn web_api_register_service_push_event_callback(
+    st: &mut VitaState,
+    handler: u32,
+    userdata: u32,
+) -> i32 {
+    let api = &mut st.np.web_api;
+    match api.ready() {
+        Err(e) => e,
+        Ok(()) if handler == 0 => WEB_API_ERROR_INVALID_ARGUMENT,
+        Ok(()) => {
+            api.service_push_callback = Some((handler, userdata));
+            0
+        }
+    }
+}
+
+/// int sceNpWebApiUnregisterPushEventCallback(void)
+/// int sceNpWebApiUnregisterServicePushEventCallback(void)
+///
+/// Drop the callback. Succeeds with none registered too: a title unwinding its
+/// online setup must not be handed an error on the way out.
+#[hostcall]
+pub(super) fn web_api_unregister_push_event_callback(st: &mut VitaState) -> i32 {
+    st.np.web_api.push_callback = None;
+    0
+}
+
+/// int sceNpWebApiUnregisterServicePushEventCallback(void)
+#[hostcall]
+pub(super) fn web_api_unregister_service_push_event_callback(st: &mut VitaState) -> i32 {
+    st.np.web_api.service_push_callback = None;
+    0
+}
+
+/// int sceNpWebApiCheckCallback(void)
+///
+/// Pump the registered push-event callbacks. None ever fires offline, so this
+/// only reports that the library is live.
+#[hostcall]
+pub(super) fn web_api_check_callback(st: &mut VitaState) -> i32 {
+    st.np.web_api.ready().err().unwrap_or(0)
+}
+
 // --- Lookup and WordFilter: the community object model ---------------------------------------
 
 /// At most this many title contexts, and this many requests, at once.
@@ -365,12 +906,16 @@ pub struct Community {
 pub(super) enum Service {
     Lookup,
     WordFilter,
+    Tus,
+    Score,
 }
 
 fn community(st: &mut VitaState, s: Service) -> &mut Community {
     match s {
         Service::Lookup => &mut st.np.lookup,
         Service::WordFilter => &mut st.np.word_filter,
+        Service::Tus => &mut st.np.tus,
+        Service::Score => &mut st.np.score,
     }
 }
 
@@ -587,6 +1132,127 @@ pub(super) fn community_completion(ctx: &mut GuestCtx, st: &mut VitaState, s: Se
         Err(e) => e,
     };
     ctx.ret(r as u32);
+}
+
+/// int sceNpTusSetData / GetData / SetDataVUser / GetDataVUser / SetMultiSlotVariable /
+///     SetMultiSlotVariableVUser / GetMultiSlotVariable / GetMultiSlotVariableVUser /
+///     DeleteMultiSlotDataAsync / SetMultiSlotVariableVUserAsync /
+///     AddAndGetVariableVUserAsync / GetMultiSlotVariableVUserAsync /
+///     sceNpTssGetData / sceNpTssGetSmallStorageAsync
+/// int sceNpScoreGetBoardInfo / GetFriendsRanking / GetFriendsRankingAsync /
+///     RecordGameDataAsync / GetGameDataAsync
+///
+/// The TUS and Score data surface. Every one of these reads or writes data that lives on the
+/// server, under a title context bound to the signed-in account, so signed out each answers
+/// with the community block's NO_LOGIN. The asynchronous ones answer with it at once: this
+/// engine has no async completion path for TUS or Score - no request is ever accepted, so
+/// there is nothing a poll could report on - and a start that would never complete would be
+/// a pretence, not a queueing. Outputs are left alone.
+pub(super) fn community_no_login(ctx: &mut GuestCtx, _st: &mut VitaState) {
+    ctx.ret(COMMUNITY_ERROR_NO_LOGIN as u32);
+}
+
+/// int sceNpWordFilterSanitizeComment(int reqId, const char *comment, char *out, void *option)
+/// int sceNpWordFilterCensorComment(int reqId, const char *comment, char *out, void *option)
+///
+/// The synchronous forms. There is no filter list to check the comment against offline, so
+/// the call cannot say the comment is clean and answers NO_LOGIN, as the asynchronous
+/// censor's completion does; the outputs are left untouched. The request is spent, as a
+/// synchronous operation spends it.
+pub(super) fn word_filter_copy_comment(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let (id, comment, out) = (ctx.arg(0) as i32, ctx.arg(1), ctx.arg(2));
+    let r = if comment == 0 || out == 0 {
+        COMMUNITY_ERROR_INVALID_ARGUMENT
+    } else {
+        match community(st, Service::WordFilter).req(id) {
+            Err(e) => e,
+            Ok(r) if r.aborted => COMMUNITY_ERROR_ABORTED,
+            Ok(r) if r.result.is_some() => COMMUNITY_ERROR_INVALID_TYPE,
+            Ok(r) => {
+                r.result = Some(COMMUNITY_ERROR_NO_LOGIN);
+                COMMUNITY_ERROR_NO_LOGIN
+            }
+        }
+    };
+    ctx.ret(r as u32);
+}
+
+/// int sceNpWordFilterSetTimeout(int titleCtxId, SceUInt32 timeout)
+///
+/// The timeout the filter's server round-trips may take. Kept on the service; no round-trip
+/// ever happens offline, so it is never waited on.
+pub(super) fn word_filter_set_timeout(ctx: &mut GuestCtx, st: &mut VitaState) {
+    st.np.word_filter_timeout = ctx.arg(1);
+    ctx.ret(0);
+}
+
+// --- SceNpBandwidthTest ----------------------------------------------------------------------
+//
+// The connection measurement in the SceNpUtility library: start a test against the test
+// server, poll its status, abort it, shut it down. The test itself is the one step that
+// needs the network, so it is the only step that cannot run: a started test reports
+// TEST_FAILED on its first status poll and ends there. The status record is never written:
+// its layout is not published, and a fabricated measurement would be worse than the
+// failure.
+
+/// Whether a bandwidth test is running.
+#[derive(Default)]
+pub struct BandwidthTest {
+    running: bool,
+}
+
+/// int sceNpBandwidthTestInitStart(const SceNpBandwidthTestInitParam *param, ...)
+///
+/// Starts a measurement. Accepted; the measurement itself cannot run offline, so the first
+/// status poll reports that it failed. A second start while one is running is refused.
+pub(super) fn bandwidth_test_init_start(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let r = if ctx.arg(0) == 0 {
+        BANDWIDTH_TEST_ERROR_INVALID_ARGUMENT
+    } else if st.np.bandwidth_test.running {
+        BANDWIDTH_TEST_ERROR_ALREADY_INITIALIZED
+    } else {
+        st.np.bandwidth_test.running = true;
+        0
+    };
+    ctx.ret(r as u32);
+}
+
+/// int sceNpBandwidthTestGetStatus(SceNpBandwidthTestStatus *status)
+///
+/// A running test ends here with TEST_FAILED, since the measurement cannot run offline;
+/// `*status` is left as the caller had it. With no test running there is nothing to report.
+pub(super) fn bandwidth_test_get_status(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let r = if !st.np.bandwidth_test.running {
+        BANDWIDTH_TEST_ERROR_NOT_INITIALIZED
+    } else if ctx.arg(0) == 0 {
+        BANDWIDTH_TEST_ERROR_INVALID_ARGUMENT
+    } else {
+        st.np.bandwidth_test.running = false;
+        BANDWIDTH_TEST_ERROR_TEST_FAILED
+    };
+    ctx.ret(r as u32);
+}
+
+/// int sceNpBandwidthTestAbort(void)
+///
+/// Aborts the running test. With none running there is nothing to abort.
+pub(super) fn bandwidth_test_abort(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let r = if !st.np.bandwidth_test.running {
+        BANDWIDTH_TEST_ERROR_NOT_INITIALIZED
+    } else {
+        st.np.bandwidth_test.running = false;
+        0
+    };
+    ctx.ret(r as u32);
+}
+
+/// int sceNpBandwidthTestShutdown(void)
+///
+/// Ends the test session. Succeeds with no test running too, as the rest of the online
+/// stack's teardown does.
+pub(super) fn bandwidth_test_shutdown(ctx: &mut GuestCtx, st: &mut VitaState) {
+    st.np.bandwidth_test.running = false;
+    ctx.ret(0);
 }
 
 // --- SceNearUtil -------------------------------------------------------------------------------
@@ -844,6 +1510,16 @@ pub(super) fn near_delete_discovered_gift(st: &mut VitaState, _id: u32) -> i32 {
     near_ready(st).err().unwrap_or(NEAR_ERROR_DELETION_FAILED)
 }
 
+/// int sceNearGetMyStatus(SceNearMyStatus *status)
+/// int sceNearGetLastNeighborFoundDateTime(SceRtcTick *tick)
+///
+/// Nothing has ever been discovered and nobody is near, so there is no status of this
+/// console to report and no neighbour was ever found; the outputs are left alone.
+pub(super) fn near_no_data(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let r = near_ready(st).err().unwrap_or(NEAR_ERROR_RETRIEVE_FAILED);
+    ctx.ret(r as u32);
+}
+
 /// int sceNearFinalizeAndLaunchNearApp(int mode, SceSize argSize, const void *arg)
 /// int sceNearLaunchNearAppForUpdate(void)
 ///
@@ -859,13 +1535,23 @@ pub(super) fn near_finalize_and_launch(ctx: &mut GuestCtx, st: &mut VitaState) {
 pub struct NpState {
     lookup: Community,
     word_filter: Community,
+    tus: Community,
+    score: Community,
     near: Near,
     /// Where the PS Store icon overlay was asked for, while shown.
     store_icon: Option<i32>,
     /// `sceNpBasicRegisterJoinGameAckHandler`'s `(handler, userdata)`, while registered.
     join_game_ack_handler: Option<(u32, u32)>,
+    /// `sceNpBasicRegisterInGameDataMessageHandler`'s `(handler, userdata)`, while registered.
+    in_game_data_message_handler: Option<(u32, u32)>,
+    /// `sceNpBandwidthTestInitStart`'s test, while one is running.
+    bandwidth_test: BandwidthTest,
+    /// The timeout `sceNpWordFilterSetTimeout` was handed, while set.
+    word_filter_timeout: u32,
     /// `sceNpMatching2Init`'s pool size, while initialised.
     matching2_pool: Option<u32>,
+    /// `sceNpWebApiInitialize`'s handles, requests, filters and callbacks, while live.
+    web_api: WebApi,
     /// `sceNpSnsFacebookCreateRequest` ids handed out this run, while live.
     facebook_requests: std::collections::HashSet<u32>,
     /// The next Facebook request id. Starts at 1: 0 is never a valid request.
@@ -1258,5 +1944,423 @@ mod tests {
             r.call(matching2_get_memory_info, &[0x100]),
             MATCHING2_ERROR_NOT_INITIALIZED
         );
+    }
+
+    /// WebApi: init once; handles and requests from 1; a send ends NOT_SIGNED_IN and
+    /// that code reads back from `GetErrorCode` and from every response query; abort
+    /// refuses the send; filters and callbacks register locally; term clears all.
+    #[test]
+    fn web_api_handles_requests_and_reports_not_signed_in() {
+        let mut r = Run::new();
+        assert_eq!(
+            r.call(web_api_create_handle, &[]),
+            WEB_API_ERROR_NOT_INITIALIZED
+        );
+        assert_eq!(
+            r.call(web_api_check_callback, &[]),
+            WEB_API_ERROR_NOT_INITIALIZED
+        );
+        assert_eq!(r.call(web_api_initialize, &[0x100]), 0);
+        assert_eq!(
+            r.call(web_api_initialize, &[0x100]),
+            WEB_API_ERROR_ALREADY_INITIALIZED
+        );
+        let h1 = r.call(web_api_create_handle, &[]);
+        assert_eq!(h1, 1);
+        assert_eq!(r.call(web_api_create_handle, &[]), 2);
+        assert_eq!(
+            r.call(web_api_create_request, &[99]),
+            WEB_API_ERROR_INVALID_HANDLE
+        );
+        let q1 = r.call(web_api_create_request, &[h1 as u32]);
+        assert_eq!(q1, 1);
+        // The title id is nine characters.
+        r.bytes[0x100..0x109].copy_from_slice(b"PCSE00608");
+        assert_eq!(r.call(web_api_set_np_title_id, &[h1 as u32, 0x100]), 0);
+        assert_eq!(
+            r.call(web_api_set_np_title_id, &[99, 0x100]),
+            WEB_API_ERROR_INVALID_HANDLE
+        );
+        assert_eq!(
+            r.call(web_api_set_np_title_id, &[h1 as u32, 0]),
+            WEB_API_ERROR_INVALID_ARGUMENT
+        );
+        r.bytes[0x100..0x10C].copy_from_slice(b"TOOLONGTITLE");
+        assert_eq!(
+            r.call(web_api_set_np_title_id, &[h1 as u32, 0x100]),
+            WEB_API_ERROR_INVALID_ARGUMENT
+        );
+        // The send cannot reach the server signed out.
+        assert_eq!(
+            r.call(web_api_send_request, &[q1 as u32]),
+            WEB_API_ERROR_NOT_SIGNED_IN
+        );
+        assert_eq!(
+            r.call(web_api_send_request, &[q1 as u32]),
+            WEB_API_ERROR_INVALID_REQUEST
+        );
+        assert_eq!(r.call(web_api_get_error_code, &[q1 as u32, 0x200]), 0);
+        assert_eq!(r.word(0x200) as i32, WEB_API_ERROR_NOT_SIGNED_IN);
+        assert_eq!(
+            r.call(web_api_get_http_status_code, &[q1 as u32]),
+            WEB_API_ERROR_NOT_SIGNED_IN
+        );
+        assert_eq!(
+            r.call(web_api_read_data, &[q1 as u32]),
+            WEB_API_ERROR_NOT_SIGNED_IN
+        );
+        assert_eq!(
+            r.call(web_api_get_http_response_header_value, &[q1 as u32]),
+            WEB_API_ERROR_NOT_SIGNED_IN
+        );
+        assert_eq!(
+            r.call(web_api_get_http_response_header_value_length, &[q1 as u32]),
+            WEB_API_ERROR_NOT_SIGNED_IN
+        );
+        // A request that never sent has no error to report.
+        let q2 = r.call(web_api_create_request, &[h1 as u32]) as u32;
+        assert_eq!(
+            r.call(web_api_get_error_code, &[q2, 0x200]),
+            WEB_API_ERROR_INVALID_REQUEST
+        );
+        // Abort refuses the send; the request stays allocated until deleted.
+        assert_eq!(r.call(web_api_abort_request, &[q2]), 0);
+        assert_eq!(r.call(web_api_send_request, &[q2]), WEB_API_ERROR_ABORTED);
+        assert_eq!(r.call(web_api_delete_request, &[q2]), 0);
+        assert_eq!(
+            r.call(web_api_send_request, &[q2]),
+            WEB_API_ERROR_INVALID_REQUEST
+        );
+        assert_eq!(
+            r.call(web_api_delete_request, &[q2]),
+            WEB_API_ERROR_INVALID_REQUEST
+        );
+        // Filters and callbacks.
+        let f1 = r.call(web_api_create_push_event_filter, &[]);
+        assert_eq!(f1, 1);
+        let f2 = r.call(web_api_create_service_push_event_filter, &[]);
+        assert_eq!(f2, 2);
+        assert_eq!(r.call(web_api_delete_push_event_filter, &[f1 as u32]), 0);
+        assert_eq!(
+            r.call(web_api_delete_push_event_filter, &[f1 as u32]),
+            WEB_API_ERROR_INVALID_FILTER
+        );
+        assert_eq!(
+            r.call(web_api_register_push_event_callback, &[0, 0]),
+            WEB_API_ERROR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            r.call(web_api_register_push_event_callback, &[0x81_0001, 7]),
+            0
+        );
+        assert_eq!(r.call(web_api_unregister_push_event_callback, &[]), 0);
+        assert_eq!(r.call(web_api_unregister_push_event_callback, &[]), 0);
+        assert_eq!(
+            r.call(
+                web_api_register_service_push_event_callback,
+                &[0x81_0002, 8]
+            ),
+            0
+        );
+        assert_eq!(
+            r.call(web_api_unregister_service_push_event_callback, &[]),
+            0
+        );
+        assert_eq!(r.call(web_api_check_callback, &[]), 0);
+        // Terminate clears everything.
+        assert_eq!(r.call(web_api_terminate, &[]), 0);
+        assert_eq!(
+            r.call(web_api_create_handle, &[]),
+            WEB_API_ERROR_NOT_INITIALIZED
+        );
+    }
+
+    /// `UtilityParseNpId` is a pure string parse: no init needed, a 16-character
+    /// name at most, and the id is the name with the rest zeroed.
+    #[test]
+    fn web_api_utility_parses_np_id() {
+        let mut r = Run::new();
+        assert_eq!(
+            r.call(web_api_utility_parse_np_id, &[0, 0x100]),
+            WEB_API_ERROR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            r.call(web_api_utility_parse_np_id, &[0x100, 0]),
+            WEB_API_ERROR_INVALID_ARGUMENT
+        );
+        r.bytes[0x100] = 0;
+        assert_eq!(
+            r.call(web_api_utility_parse_np_id, &[0x100, 0x140]),
+            WEB_API_ERROR_INVALID_ARGUMENT
+        );
+        r.bytes[0x100..0x111].copy_from_slice(b"abcdefghijklmnopq");
+        assert_eq!(
+            r.call(web_api_utility_parse_np_id, &[0x100, 0x140]),
+            WEB_API_ERROR_INVALID_ARGUMENT
+        );
+        r.bytes[0x100..0x10B].copy_from_slice(b"player_one\0");
+        assert_eq!(r.call(web_api_utility_parse_np_id, &[0x100, 0x140]), 0);
+        assert_eq!(&r.bytes[0x140..0x14A], b"player_one");
+        assert!(r.bytes[0x14A..0x164].iter().all(|&b| b == 0));
+    }
+
+    /// The TUS and Score data surface answers NO_LOGIN, sync and async alike: there is no
+    /// accepted request for an async call to complete, so it is refused at once rather than
+    /// started.
+    #[test]
+    fn community_data_calls_report_not_signed_in() {
+        let mut r = Run::new();
+        assert_eq!(r.call(community_no_login, &[1, 2, 3]), COMMUNITY_ERROR_NO_LOGIN);
+        assert_eq!(r.call(community_no_login, &[]), COMMUNITY_ERROR_NO_LOGIN);
+    }
+
+    /// Tus and Score init marks the community initialized: a poll after a
+    /// successful init answers INVALID_ID for an id with nothing issued,
+    /// not NOT_INITIALIZED; a second init is refused, and a term clears it.
+    #[test]
+    fn tus_and_score_init_marks_the_community() {
+        let mut r = Run::new();
+        fn tus_init(c: &mut GuestCtx, s: &mut VitaState) {
+            community_init(c, s, Service::Tus)
+        }
+        fn tus_term(c: &mut GuestCtx, s: &mut VitaState) {
+            community_term(c, s, Service::Tus)
+        }
+        fn tus_poll(c: &mut GuestCtx, s: &mut VitaState) {
+            community_completion(c, s, Service::Tus)
+        }
+        fn score_init(c: &mut GuestCtx, s: &mut VitaState) {
+            community_init(c, s, Service::Score)
+        }
+        fn score_term(c: &mut GuestCtx, s: &mut VitaState) {
+            community_term(c, s, Service::Score)
+        }
+        fn score_poll(c: &mut GuestCtx, s: &mut VitaState) {
+            community_completion(c, s, Service::Score)
+        }
+
+        assert_eq!(r.call(tus_poll, &[1, 0x200]), COMMUNITY_ERROR_NOT_INITIALIZED);
+        assert_eq!(r.call(tus_init, &[]), 0);
+        assert_eq!(r.call(tus_init, &[]), COMMUNITY_ERROR_ALREADY_INITIALIZED);
+        assert_eq!(r.call(tus_poll, &[1, 0x200]), COMMUNITY_ERROR_INVALID_ID);
+        assert_eq!(r.call(score_poll, &[1, 0x200]), COMMUNITY_ERROR_NOT_INITIALIZED);
+        assert_eq!(r.call(score_init, &[]), 0);
+        assert_eq!(r.call(score_poll, &[1, 0x200]), COMMUNITY_ERROR_INVALID_ID);
+        assert_eq!(r.call(tus_term, &[]), 0);
+        assert_eq!(r.call(tus_poll, &[1, 0x200]), COMMUNITY_ERROR_NOT_INITIALIZED);
+        assert_eq!(r.call(tus_term, &[]), COMMUNITY_ERROR_NOT_INITIALIZED);
+        assert_eq!(r.call(score_term, &[]), 0);
+    }
+
+    /// The commerce2 category surface answers NOT_SIGNIN; destroying a category-contents
+    /// result succeeds for any result object and refuses a null one.
+    #[test]
+    fn commerce2_category_surface_reports_not_signin() {
+        let mut r = Run::new();
+        assert_eq!(
+            r.call(commerce2_not_signin, &[1, 0x100]),
+            COMMERCE2_ERROR_NOT_SIGNIN
+        );
+        assert_eq!(
+            r.call(commerce2_destroy_category_contents_result, &[0]),
+            COMMERCE2_ERROR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            r.call(commerce2_destroy_category_contents_result, &[0x100]),
+            0
+        );
+    }
+
+    /// The matching2 room calls answer the library's own NOT_NP_SIGN_IN, and the play
+    /// session log answers basic's SIGNED_OUT.
+    #[test]
+    fn matching2_rooms_and_play_session_log_report_signed_out() {
+        let mut r = Run::new();
+        assert_eq!(
+            r.call(matching2_not_signed_in, &[1, 2, 3]),
+            crate::vita::services::NP_MATCHING2_ERROR_NOT_NP_SIGN_IN
+        );
+        assert_eq!(
+            r.call(basic_play_session_log_signed_out, &[0x100]),
+            BASIC_ERROR_SIGNED_OUT
+        );
+        assert_eq!(
+            r.call(basic_play_session_log_signed_out, &[0x100, 0x200]),
+            BASIC_ERROR_SIGNED_OUT
+        );
+    }
+
+    /// The in-game-data-message handler registers locally (a null one refused) and
+    /// unregisters with or without one in place.
+    #[test]
+    fn in_game_data_message_handler_registers_locally() {
+        let mut r = Run::new();
+        assert_eq!(
+            r.call(basic_register_in_game_data_message_handler, &[0, 0]),
+            BASIC_ERROR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            r.call(basic_register_in_game_data_message_handler, &[0x81_0003, 9]),
+            0
+        );
+        assert_eq!(r.st.np.in_game_data_message_handler, Some((0x81_0003, 9)));
+        assert_eq!(
+            r.call(basic_unregister_in_game_data_message_handler, &[]),
+            0
+        );
+        assert_eq!(r.st.np.in_game_data_message_handler, None);
+        assert_eq!(
+            r.call(basic_unregister_in_game_data_message_handler, &[]),
+            0
+        );
+    }
+
+    /// WordFilter sync: no filter list exists offline, so the call answers NO_LOGIN and
+    /// leaves the output untouched, and the request is spent; an unknown, reused or
+    /// aborted request is refused, as are null buffers. The async censor starts and its
+    /// poll reports NO_LOGIN, and the timeout is kept.
+    #[test]
+    fn word_filter_sync_answers_no_login_with_output_untouched() {
+        let mut r = Run::new();
+        fn init(c: &mut GuestCtx, s: &mut VitaState) {
+            community_init(c, s, Service::WordFilter)
+        }
+        fn mk_ctx(c: &mut GuestCtx, s: &mut VitaState) {
+            community_create_ctx(c, s, Service::WordFilter)
+        }
+        fn mk_req(c: &mut GuestCtx, s: &mut VitaState) {
+            community_create_req(c, s, Service::WordFilter)
+        }
+        fn abort(c: &mut GuestCtx, s: &mut VitaState) {
+            community_abort_req(c, s, Service::WordFilter)
+        }
+        fn start(c: &mut GuestCtx, s: &mut VitaState) {
+            community_async_op(c, s, Service::WordFilter)
+        }
+        fn poll(c: &mut GuestCtx, s: &mut VitaState) {
+            community_completion(c, s, Service::WordFilter)
+        }
+
+        assert_eq!(
+            r.call(word_filter_copy_comment, &[1, 0x100, 0x200, 0]),
+            COMMUNITY_ERROR_NOT_INITIALIZED
+        );
+        assert_eq!(r.call(init, &[1, 0x1000_0100, 0, 0]), 0);
+        let c1 = r.call(mk_ctx, &[0x10, 0x20]);
+        assert_eq!(c1, 1);
+        let q1 = r.call(mk_req, &[c1 as u32]) as u32;
+        assert_eq!(q1, 1);
+        assert_eq!(
+            r.call(word_filter_copy_comment, &[99, 0x100, 0x200, 0]),
+            COMMUNITY_ERROR_INVALID_ID
+        );
+        assert_eq!(
+            r.call(word_filter_copy_comment, &[q1, 0, 0x200, 0]),
+            COMMUNITY_ERROR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            r.call(word_filter_copy_comment, &[q1, 0x100, 0, 0]),
+            COMMUNITY_ERROR_INVALID_ARGUMENT
+        );
+        // The output is untouched and the call answers NO_LOGIN.
+        r.bytes[0x100..0x106].copy_from_slice(b"hello\0");
+        r.bytes[0x200..0x206].copy_from_slice(b"XXXXX\0");
+        assert_eq!(
+            r.call(word_filter_copy_comment, &[q1, 0x100, 0x200, 0]),
+            COMMUNITY_ERROR_NO_LOGIN
+        );
+        assert_eq!(&r.bytes[0x200..0x206], b"XXXXX\0");
+        // The poll of the spent sync request reports the same NO_LOGIN.
+        assert_eq!(r.call(poll, &[q1, 0x300]), 0);
+        assert_eq!(r.word(0x300) as i32, COMMUNITY_ERROR_NO_LOGIN);
+        // Spent: a second operation on the same request is refused.
+        assert_eq!(
+            r.call(word_filter_copy_comment, &[q1, 0x100, 0x200, 0]),
+            COMMUNITY_ERROR_INVALID_TYPE
+        );
+        // Abort refuses the operation.
+        let q2 = r.call(mk_req, &[c1 as u32]) as u32;
+        assert_eq!(r.call(abort, &[q2]), 0);
+        assert_eq!(
+            r.call(word_filter_copy_comment, &[q2, 0x100, 0x200, 0]),
+            COMMUNITY_ERROR_ABORTED
+        );
+        // Async censor: starts, then the poll reports NO_LOGIN.
+        let q3 = r.call(mk_req, &[c1 as u32]) as u32;
+        assert_eq!(r.call(start, &[q3, 0x100, 0x200, 0]), 0);
+        assert_eq!(r.call(poll, &[q3, 0x300]), 0);
+        assert_eq!(r.word(0x300) as i32, COMMUNITY_ERROR_NO_LOGIN);
+        // The timeout is kept on the service.
+        assert_eq!(r.call(word_filter_set_timeout, &[c1 as u32, 5000]), 0);
+        assert_eq!(r.st.np.word_filter_timeout, 5000);
+    }
+
+    /// BandwidthTest: start once, a second start refused; the first status poll reports the
+    /// measurement failed and ends the test; abort ends a running test; shutdown always
+    /// succeeds and clears the state.
+    #[test]
+    fn bandwidth_test_state_machine() {
+        let mut r = Run::new();
+        assert_eq!(
+            r.call(bandwidth_test_get_status, &[0x100]),
+            BANDWIDTH_TEST_ERROR_NOT_INITIALIZED
+        );
+        assert_eq!(
+            r.call(bandwidth_test_abort, &[]),
+            BANDWIDTH_TEST_ERROR_NOT_INITIALIZED
+        );
+        assert_eq!(r.call(bandwidth_test_shutdown, &[]), 0);
+        assert_eq!(
+            r.call(bandwidth_test_init_start, &[0, 0, 0]),
+            BANDWIDTH_TEST_ERROR_INVALID_ARGUMENT
+        );
+        assert_eq!(r.call(bandwidth_test_init_start, &[0x100, 0, 0]), 0);
+        assert!(r.st.np.bandwidth_test.running);
+        assert_eq!(
+            r.call(bandwidth_test_init_start, &[0x100, 0, 0]),
+            BANDWIDTH_TEST_ERROR_ALREADY_INITIALIZED
+        );
+        assert_eq!(
+            r.call(bandwidth_test_get_status, &[0]),
+            BANDWIDTH_TEST_ERROR_INVALID_ARGUMENT
+        );
+        assert!(r.st.np.bandwidth_test.running);
+        assert_eq!(
+            r.call(bandwidth_test_get_status, &[0x100]),
+            BANDWIDTH_TEST_ERROR_TEST_FAILED
+        );
+        assert!(!r.st.np.bandwidth_test.running);
+        assert_eq!(
+            r.call(bandwidth_test_get_status, &[0x100]),
+            BANDWIDTH_TEST_ERROR_NOT_INITIALIZED
+        );
+        // Abort ends a running test; shutdown clears it either way.
+        assert_eq!(r.call(bandwidth_test_init_start, &[0x100, 0, 0]), 0);
+        assert_eq!(r.call(bandwidth_test_abort, &[]), 0);
+        assert!(!r.st.np.bandwidth_test.running);
+        assert_eq!(r.call(bandwidth_test_init_start, &[0x100, 0, 0]), 0);
+        assert_eq!(r.call(bandwidth_test_shutdown, &[]), 0);
+        assert!(!r.st.np.bandwidth_test.running);
+    }
+
+    /// Near: the new-neighbour and recent-neighbour lists are empty, there is no status and
+    /// no last neighbour to report, and launching the near app for a download finalises the
+    /// utility as the update launch does.
+    #[test]
+    fn near_reports_no_neighbours_status_or_last_found() {
+        let mut r = Run::new();
+        assert_eq!(
+            r.call(near_no_data, &[0x100]),
+            NEAR_ERROR_NOT_INITIALIZED
+        );
+        r.bytes[0x20..0x24].copy_from_slice(&0x400u32.to_le_bytes());
+        r.bytes[0x24..0x28].copy_from_slice(&0x4_0000u32.to_le_bytes());
+        assert_eq!(r.call(near_initialize, &[0x10, 0x20, 0]), 0);
+        assert_eq!(r.call(near_empty_list, &[0x40, 0x44]), 0);
+        assert_eq!(r.word(0x40), 0);
+        assert_eq!(r.call(near_no_data, &[0x100]), NEAR_ERROR_RETRIEVE_FAILED);
+        assert_eq!(r.call(near_no_data, &[0x100, 0x140]), NEAR_ERROR_RETRIEVE_FAILED);
+        assert_eq!(r.call(near_finalize_and_launch, &[2, 4, 0x40]), 0);
+        assert_eq!(r.call(near_refresh, &[0x10]), NEAR_ERROR_NOT_INITIALIZED);
     }
 }

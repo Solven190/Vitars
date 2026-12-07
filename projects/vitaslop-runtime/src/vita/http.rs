@@ -749,6 +749,167 @@ fn uri_build_in(
     }
 }
 
+/// int sceHttpUriParse(SceHttpUriElement *out, const char *srcUrl, void *pool,
+///                     unsigned int *require, unsigned int prepare)
+///
+/// Splits a URL into its seven parts and copies each part, NUL-terminated, into the
+/// caller-sized `pool` in element order, pointing the element's fields at those
+/// copies. The two-call protocol of [`uri_escape`]: `*require` - written whenever it
+/// is given - is the pool bytes the split needs, and a `prepare` short of that is the
+/// library's OUT_OF_MEMORY, which leaves the pool and the element alone. Only `http`
+/// and `https` are schemes; anything else is UNKNOWN_SCHEME, and an authority that
+/// does not follow as `://` is not a URL. A missing port reads as 0, and the query
+/// and fragment keep their leading `?` and `#`, as a parse stores them.
+#[hostcall]
+pub(super) fn uri_parse(
+    ctx: &mut GuestCtx,
+    _st: &mut VitaState,
+    out: Ptr,
+    src: Ptr,
+    pool: Ptr,
+    require: Ptr,
+    prepare: u32,
+) -> i32 {
+    uri_parse_in(ctx, out, src, pool, require, prepare)
+}
+
+fn uri_parse_in(
+    ctx: &mut GuestCtx,
+    out: Ptr,
+    src: Ptr,
+    pool: Ptr,
+    require: Ptr,
+    prepare: u32,
+) -> i32 {
+    if src.is_null() {
+        return SCE_HTTP_ERROR_INVALID_URL;
+    }
+    if (pool.is_null() || out.is_null()) && require.is_null() {
+        return SCE_HTTP_ERROR_INVALID_VALUE;
+    }
+    let raw = ctx.read_bytes(src.addr(), 8192);
+    let url = &raw[..raw.iter().position(|&b| b == 0).unwrap_or(raw.len())];
+    let e = match parse_url(url) {
+        Ok(e) => e,
+        Err(code) => return code,
+    };
+    let need = e.scheme.len()
+        + e.username.len()
+        + e.password.len()
+        + e.hostname.len()
+        + e.path.len()
+        + e.query.len()
+        + e.fragment.len()
+        + 7;
+    if !require.is_null() {
+        ctx.write_u32(require.addr(), need as u32);
+    }
+    if pool.is_null() || out.is_null() {
+        return 0;
+    }
+    if (prepare as usize) < need {
+        return SCE_HTTP_ERROR_OUT_OF_MEMORY;
+    }
+    let base = out.addr();
+    ctx.write_bytes(base, &[0u8; 0x2C]);
+    let mut cursor = pool.addr();
+    for (off, part) in [
+        (0x04, &e.scheme),
+        (0x08, &e.username),
+        (0x0C, &e.password),
+        (0x10, &e.hostname),
+        (0x14, &e.path),
+        (0x18, &e.query),
+        (0x1C, &e.fragment),
+    ] {
+        ctx.write_u32(base + off, cursor);
+        let mut bytes = part.clone();
+        bytes.push(0);
+        ctx.write_bytes(cursor, &bytes);
+        cursor += bytes.len() as u32;
+    }
+    ctx.write_bytes(base + 0x20, &e.port.to_le_bytes());
+    0
+}
+
+/// Split a URL into the seven parts `SceHttpUriElement` holds, or the library error
+/// the split fails with. The userinfo is `user[:pass]@` ahead of the host, the port
+/// the digits after the host's last `:`; a port that is not digits, or past 65535,
+/// is not a URL either.
+fn parse_url(url: &[u8]) -> Result<UriElement, i32> {
+    const SCE_HTTP_ERROR_OUT_OF_SIZE: i32 = 0x8043_1104u32 as i32;
+    const SCE_HTTP_USERNAME_MAX_SIZE: usize = 256;
+    let scheme_end = url.iter().position(|&b| b == b':').unwrap_or(url.len());
+    let scheme = &url[..scheme_end];
+    if !scheme.eq_ignore_ascii_case(b"http") && !scheme.eq_ignore_ascii_case(b"https") {
+        return Err(SCE_HTTP_ERROR_UNKNOWN_SCHEME);
+    }
+    let rest = url.get(scheme_end + 1..).unwrap_or(&[]);
+    if rest.len() < 2 || rest[0] != b'/' || rest[1] != b'/' {
+        return Err(SCE_HTTP_ERROR_INVALID_URL);
+    }
+    let rest = &rest[2..];
+    let auth_end = rest
+        .iter()
+        .position(|&b| b == b'/' || b == b'?' || b == b'#')
+        .unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(auth_end);
+    let mut e = UriElement {
+        scheme: scheme.to_vec(),
+        ..Default::default()
+    };
+    let mut hostport = authority;
+    if let Some(at) = authority.iter().position(|&b| b == b'@') {
+        let (userinfo, hp) = authority.split_at(at);
+        hostport = &hp[1..];
+        let (user, pass) = match userinfo.iter().position(|&b| b == b':') {
+            Some(c) => (&userinfo[..c], &userinfo[c + 1..]),
+            None => (userinfo, &[][..]),
+        };
+        if user.len() >= SCE_HTTP_USERNAME_MAX_SIZE
+            || pass.len() >= SCE_HTTP_USERNAME_MAX_SIZE
+        {
+            return Err(SCE_HTTP_ERROR_OUT_OF_SIZE);
+        }
+        e.username = user.to_vec();
+        e.password = pass.to_vec();
+    }
+    let (hostname, port) = match hostport.iter().rposition(|&b| b == b':') {
+        Some(c) => {
+            let (h, p) = hostport.split_at(c);
+            let p = &p[1..];
+            let port = if p.is_empty() {
+                0
+            } else {
+                match core::str::from_utf8(p)
+                    .ok()
+                    .and_then(|s| s.parse::<u16>().ok())
+                {
+                    Some(v) => v,
+                    None => return Err(SCE_HTTP_ERROR_INVALID_URL),
+                }
+            };
+            (h, port)
+        }
+        None => (hostport, 0),
+    };
+    e.hostname = hostname.to_vec();
+    e.port = port;
+    let q = tail.iter().position(|&b| b == b'?');
+    let f = tail.iter().position(|&b| b == b'#');
+    let (path, query, fragment) = match (q, f) {
+        (Some(qi), Some(fi)) if qi < fi => (&tail[..qi], &tail[qi..fi], &tail[fi..]),
+        (Some(_), Some(fi)) => (&tail[..fi], &[][..], &tail[fi..]),
+        (Some(qi), None) => (&tail[..qi], &tail[qi..], &[][..]),
+        (None, Some(fi)) => (&tail[..fi], &[][..], &tail[fi..]),
+        (None, None) => (tail, &[][..], &[][..]),
+    };
+    e.path = path.to_vec();
+    e.query = query.to_vec();
+    e.fragment = fragment.to_vec();
+    Ok(e)
+}
+
 // --- The library pools: what `sceHttpInit` / `sceSslInit` were handed ----------------
 //
 // Each library is initialised with the size of a memory pool it allocates its own objects
@@ -1317,6 +1478,85 @@ mod tests {
         );
         assert_eq!(
             r.call(uri_build, &[0, 0, 0, e as u32, 0xFFFF]),
+            SCE_HTTP_ERROR_INVALID_VALUE
+        );
+    }
+
+    /// Parsing through the guest entry point: a full URL splits into its seven parts
+    /// with the pool holding the strings, and the size query, a short pool, an unknown
+    /// scheme and a missing `://` are each refused with the library's own error.
+    #[test]
+    fn uri_parse_splits_a_full_url_and_refuses_bad_ones() {
+        let mut r = Run::new();
+        let url = r.cstr(0x10, "http://u:pw@h:81/p?q=1#f");
+        let e = 0x100u32;
+        let pool = 0x200u32;
+        let req = 0x80u32;
+        fn word(bytes: &[u8], addr: u32) -> u32 {
+            u32::from_le_bytes(bytes[addr as usize..addr as usize + 4].try_into().unwrap())
+        }
+        fn field(bytes: &[u8], e: u32, off: u32) -> &[u8] {
+            let start = word(bytes, e + off) as usize;
+            let end = bytes[start..]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap()
+                + start;
+            &bytes[start..end]
+        }
+        fn port(bytes: &[u8], e: u32) -> u16 {
+            u16::from_le_bytes(
+                bytes[e as usize + 0x20..e as usize + 0x22]
+                    .try_into()
+                    .unwrap(),
+            )
+        }
+        // Size query: no pool, no element, require written, 0 back.
+        assert_eq!(r.call(uri_parse, &[0, url, 0, req, 0]), 0);
+        let need = word(&r.bytes, req);
+        assert_eq!(need as usize, 4 + 1 + 2 + 1 + 2 + 4 + 2 + 7);
+        // Short pool: refused, size still reported, pool and element untouched.
+        assert_eq!(
+            r.call(uri_parse, &[e, url, pool, req, need - 1]),
+            SCE_HTTP_ERROR_OUT_OF_MEMORY
+        );
+        assert_eq!(r.bytes[pool as usize], 0);
+        assert_eq!(r.bytes[e as usize], 0);
+        // Full parse: the seven parts in pool order, the port as a number.
+        assert_eq!(r.call(uri_parse, &[e, url, pool, req, need]), 0);
+        assert_eq!(word(&r.bytes, e), 0);
+        assert_eq!(field(&r.bytes, e, 0x04), b"http");
+        assert_eq!(field(&r.bytes, e, 0x08), b"u");
+        assert_eq!(field(&r.bytes, e, 0x0C), b"pw");
+        assert_eq!(field(&r.bytes, e, 0x10), b"h");
+        assert_eq!(field(&r.bytes, e, 0x14), b"/p");
+        assert_eq!(field(&r.bytes, e, 0x18), b"?q=1");
+        assert_eq!(field(&r.bytes, e, 0x1C), b"#f");
+        assert_eq!(port(&r.bytes, e), 81);
+        // A bare host still parses, with no port and empty parts.
+        let bare = r.cstr(0x30, "https://h");
+        assert_eq!(r.call(uri_parse, &[e, bare, pool, req, 64]), 0);
+        assert_eq!(field(&r.bytes, e, 0x04), b"https");
+        assert_eq!(field(&r.bytes, e, 0x10), b"h");
+        assert_eq!(field(&r.bytes, e, 0x14), b"");
+        assert_eq!(port(&r.bytes, e), 0);
+        // Bad URLs: unknown scheme, no `://`, no URL, and no size to report.
+        let ftp = r.cstr(0x50, "ftp://h/x");
+        assert_eq!(
+            r.call(uri_parse, &[e, ftp, pool, req, 64]),
+            SCE_HTTP_ERROR_UNKNOWN_SCHEME
+        );
+        let noslash = r.cstr(0x60, "http:h/x");
+        assert_eq!(
+            r.call(uri_parse, &[e, noslash, pool, req, 64]),
+            SCE_HTTP_ERROR_INVALID_URL
+        );
+        assert_eq!(
+            r.call(uri_parse, &[e, 0, pool, req, 64]),
+            SCE_HTTP_ERROR_INVALID_URL
+        );
+        assert_eq!(
+            r.call(uri_parse, &[0, url, 0, 0, 0]),
             SCE_HTTP_ERROR_INVALID_VALUE
         );
     }

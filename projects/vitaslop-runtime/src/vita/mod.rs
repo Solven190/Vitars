@@ -53,7 +53,8 @@ use crate::nid::{
     atomic as at_nid, audio as audio_nid, audiodec as ad_nid, audioin as audioin_nid,
     avplayer as avp_nid, coredump as cd_nid, ctrl as ctrl_nid, dbg as dbg_nid, display as display_nid,
     fiber as fiber_nid, fios2 as fios2_nid, gxm as gxm_nid, http as http_nid, ime as ime_nid,
-    iofilemgr as io_nid, libkernel as lk_nid, livearea as livearea_nid, lwsync as lw_nid,
+    iofilemgr as io_nid, json as json_nid, libkernel as lk_nid, livearea as livearea_nid,
+    lwsync as lw_nid,
     net as net_nid, ngs as ngs_nid, np as np_nid, np_party as party_nid, pgf as pgf_nid,
     processmgr as pm_nid, pvf as pvf_nid, rudp as rudp_nid, services as sv_nid, sync as sync_nid,
     sysmem as sm_nid, threadmgr as tm_nid, videodec as vd_nid, voice as voice_nid, xml as xml_nid,
@@ -567,6 +568,34 @@ pub const FAST_EXCLUDED: &[(u32, &str)] = &[
         avp_nid::GET_AUDIO_DATA,
         "reads through the title's file functions (CallGuest)",
     ),
+    // The six typed Value getters can call back into the title through the
+    // null-access callback a title stored with setNullAccessCallback, so
+    // they must take the suspending trap even though their arms are `cont!`
+    // in shape.
+    (
+        json_nid::VALUE_GET_BOOLEAN,
+        "can call the title's null-access callback (CallGuest)",
+    ),
+    (
+        json_nid::VALUE_GET_INTEGER,
+        "can call the title's null-access callback (CallGuest)",
+    ),
+    (
+        json_nid::VALUE_GET_UINTEGER,
+        "can call the title's null-access callback (CallGuest)",
+    ),
+    (
+        json_nid::VALUE_GET_STRING,
+        "can call the title's null-access callback (CallGuest)",
+    ),
+    (
+        json_nid::VALUE_GET_ARRAY,
+        "can call the title's null-access callback (CallGuest)",
+    ),
+    (
+        json_nid::VALUE_GET_OBJECT,
+        "can call the title's null-access callback (CallGuest)",
+    ),
 ];
 
 /// The hand-written fast list as it stood before the set was derived, and still the DEFAULT
@@ -698,6 +727,7 @@ pub fn float_abi(func_nid: u32) -> bool {
             | pvf_nid::PIXEL_TO_POINT_H
             | pvf_nid::PIXEL_TO_POINT_V
             | sv_nid::MOTION_ROTATE_YAW
+            | voice_nid::SET_VOLUME
     )
 }
 
@@ -1668,6 +1698,8 @@ fn dispatch_inner(
         voice_nid::WRITE_TO_IPORT => cont!(voice::write_to_iport(ctx, st)),
         voice_nid::READ_FROM_OPORT => cont!(voice::read_from_oport(ctx, st)),
         voice_nid::GET_PORT_INFO => cont!(voice::get_port_info(ctx, st)),
+        voice_nid::SET_MUTE_FLAG => cont!(voice::set_mute_flag(ctx, st)),
+        voice_nid::SET_VOLUME => cont!(voice::set_volume(ctx, st)),
 
         // --- libkernel: clib string/mem, threads, process ----------------------
         lk_nid::CLIB_PRINTF => cont!(libkernel::clib_printf(ctx, st)),
@@ -1950,6 +1982,55 @@ fn dispatch_inner(
         }
         np_nid::NP_COMMERCE2_SHOW_PS_STORE_ICON => cont!(np::commerce2_show_ps_store_icon(ctx, st)),
         np_nid::NP_COMMERCE2_HIDE_PS_STORE_ICON => cont!(np::commerce2_hide_ps_store_icon(ctx, st)),
+
+        // --- SceNpWebApi: the PSN web-API client (see `vita::np`) -----------------
+        // Local bookkeeping is real; the send cannot reach the server signed out
+        // and fails with the signed-out code, and the response queries answer
+        // with that same failure.
+        np_nid::NP_WEB_API_INITIALIZE => cont!(np::web_api_initialize(ctx, st)),
+        np_nid::NP_WEB_API_TERMINATE => cont!(np::web_api_terminate(ctx, st)),
+        np_nid::NP_WEB_API_CREATE_HANDLE => cont!(np::web_api_create_handle(ctx, st)),
+        np_nid::NP_WEB_API_CREATE_REQUEST => cont!(np::web_api_create_request(ctx, st)),
+        np_nid::NP_WEB_API_DELETE_REQUEST => cont!(np::web_api_delete_request(ctx, st)),
+        np_nid::NP_WEB_API_ABORT_REQUEST => cont!(np::web_api_abort_request(ctx, st)),
+        np_nid::NP_WEB_API_SEND_REQUEST => cont!(np::web_api_send_request(ctx, st)),
+        np_nid::NP_WEB_API_GET_ERROR_CODE => cont!(np::web_api_get_error_code(ctx, st)),
+        np_nid::NP_WEB_API_GET_HTTP_STATUS_CODE => {
+            cont!(np::web_api_get_http_status_code(ctx, st))
+        }
+        np_nid::NP_WEB_API_GET_HTTP_RESPONSE_HEADER_VALUE => {
+            cont!(np::web_api_get_http_response_header_value(ctx, st))
+        }
+        np_nid::NP_WEB_API_GET_HTTP_RESPONSE_HEADER_VALUE_LENGTH => {
+            cont!(np::web_api_get_http_response_header_value_length(ctx, st))
+        }
+        np_nid::NP_WEB_API_READ_DATA => cont!(np::web_api_read_data(ctx, st)),
+        np_nid::NP_WEB_API_SET_NP_TITLE_ID => cont!(np::web_api_set_np_title_id(ctx, st)),
+        np_nid::NP_WEB_API_UTILITY_PARSE_NP_ID => {
+            cont!(np::web_api_utility_parse_np_id(ctx, st))
+        }
+        np_nid::NP_WEB_API_CREATE_PUSH_EVENT_FILTER => {
+            cont!(np::web_api_create_push_event_filter(ctx, st))
+        }
+        np_nid::NP_WEB_API_CREATE_SERVICE_PUSH_EVENT_FILTER => {
+            cont!(np::web_api_create_service_push_event_filter(ctx, st))
+        }
+        np_nid::NP_WEB_API_DELETE_PUSH_EVENT_FILTER => {
+            cont!(np::web_api_delete_push_event_filter(ctx, st))
+        }
+        np_nid::NP_WEB_API_REGISTER_PUSH_EVENT_CALLBACK => {
+            cont!(np::web_api_register_push_event_callback(ctx, st))
+        }
+        np_nid::NP_WEB_API_UNREGISTER_PUSH_EVENT_CALLBACK => {
+            cont!(np::web_api_unregister_push_event_callback(ctx, st))
+        }
+        np_nid::NP_WEB_API_REGISTER_SERVICE_PUSH_EVENT_CALLBACK => {
+            cont!(np::web_api_register_service_push_event_callback(ctx, st))
+        }
+        np_nid::NP_WEB_API_UNREGISTER_SERVICE_PUSH_EVENT_CALLBACK => {
+            cont!(np::web_api_unregister_service_push_event_callback(ctx, st))
+        }
+        np_nid::NP_WEB_API_CHECK_CALLBACK => cont!(np::web_api_check_callback(ctx, st)),
         sv_nid::NP_LOOKUP_INIT => cont!(np::community_init(ctx, st, np::Service::Lookup)),
         sv_nid::NP_LOOKUP_TERM => cont!(np::community_term(ctx, st, np::Service::Lookup)),
         sv_nid::NP_LOOKUP_CREATE_TITLE_CTX => cont!(np::community_create_ctx(ctx, st, np::Service::Lookup)),
@@ -1976,7 +2057,24 @@ fn dispatch_inner(
         np_nid::NP_WORD_FILTER_SANITIZE_COMMENT_ASYNC => {
             cont!(np::community_async_op(ctx, st, np::Service::WordFilter))
         }
-        np_nid::NP_WORD_FILTER_POLL_ASYNC => cont!(np::community_completion(ctx, st, np::Service::WordFilter)),
+        np_nid::NP_WORD_FILTER_POLL_ASYNC | np_nid::NP_WORD_FILTER_WAIT_ASYNC => {
+            cont!(np::community_completion(ctx, st, np::Service::WordFilter))
+        }
+        // --- SceNpWordFilter sync calls and SceNpBandwidthTest (see `vita::np`) -----------
+        // The synchronous comment calls answer NO_LOGIN with the outputs untouched (no filter
+        // list offline); the async censor follows the community async convention and completes
+        // NO_LOGIN.
+        np_nid::NP_WORD_FILTER_SANITIZE_COMMENT | np_nid::NP_WORD_FILTER_CENSOR_COMMENT => {
+            cont!(np::word_filter_copy_comment(ctx, st))
+        }
+        np_nid::NP_WORD_FILTER_CENSOR_COMMENT_ASYNC => {
+            cont!(np::community_async_op(ctx, st, np::Service::WordFilter))
+        }
+        np_nid::NP_WORD_FILTER_SET_TIMEOUT => cont!(np::word_filter_set_timeout(ctx, st)),
+        np_nid::NP_BANDWIDTH_TEST_INIT_START => cont!(np::bandwidth_test_init_start(ctx, st)),
+        np_nid::NP_BANDWIDTH_TEST_GET_STATUS => cont!(np::bandwidth_test_get_status(ctx, st)),
+        np_nid::NP_BANDWIDTH_TEST_ABORT => cont!(np::bandwidth_test_abort(ctx, st)),
+        np_nid::NP_BANDWIDTH_TEST_SHUTDOWN => cont!(np::bandwidth_test_shutdown(ctx, st)),
         np_nid::NEAR_INITIALIZE => cont!(np::near_initialize(ctx, st)),
         np_nid::NEAR_FINALIZE => cont!(np::near_finalize(ctx, st)),
         np_nid::NEAR_REFRESH => cont!(np::near_refresh(ctx, st)),
@@ -1998,6 +2096,86 @@ fn dispatch_inner(
         np_nid::NEAR_FINALIZE_AND_LAUNCH_NEAR_APP | np_nid::NEAR_LAUNCH_NEAR_APP_FOR_UPDATE => {
             cont!(np::near_finalize_and_launch(ctx, st))
         }
+        np_nid::NEAR_GET_NEW_NEIGHBORS | np_nid::NEAR_GET_RECENT_NEIGHBORS => {
+            cont!(np::near_empty_list(ctx, st))
+        }
+        np_nid::NEAR_GET_MY_STATUS | np_nid::NEAR_GET_LAST_NEIGHBOR_FOUND_DATE_TIME => {
+            cont!(np::near_no_data(ctx, st))
+        }
+        np_nid::NEAR_LAUNCH_NEAR_APP_FOR_DOWNLOAD => {
+            cont!(np::near_finalize_and_launch(ctx, st))
+        }
+
+        // --- SceLibJson: the C++ JSON library (handlers in `services`). The
+        // objects live in guest memory; see the layout comment at the top of
+        // the Json section in `services`.
+        json_nid::MEM_ALLOCATOR_CTOR => cont!(services::json_mem_allocator_ctor(ctx, st)),
+        json_nid::MEM_ALLOCATOR_DTOR => cont!(services::json_mem_allocator_dtor(ctx, st)),
+        json_nid::MEM_ALLOCATOR_NOTIFY_ERROR => {
+            cont!(services::json_mem_allocator_notify_error(ctx, st))
+        }
+        json_nid::INITIALIZER_CTOR => cont!(services::json_initializer_ctor(ctx, st)),
+        json_nid::INITIALIZER_DTOR => cont!(services::json_initializer_dtor(ctx, st)),
+        json_nid::INITIALIZER_INITIALIZE => cont!(services::json_initializer_initialize(ctx, st)),
+        json_nid::INITIALIZER_TERMINATE => cont!(services::json_initializer_terminate(ctx, st)),
+        json_nid::STRING_CTOR => cont!(services::json_string_ctor(ctx, st)),
+        json_nid::STRING_CTOR_CSTR => cont!(services::json_string_ctor_cstr(ctx, st)),
+        json_nid::STRING_DTOR => cont!(services::json_string_dtor(ctx, st)),
+        json_nid::STRING_ASSIGN => cont!(services::json_string_assign(ctx, st)),
+        json_nid::STRING_C_STR => cont!(services::json_string_c_str(ctx, st)),
+        json_nid::STRING_LENGTH => cont!(services::json_string_length(ctx, st)),
+        json_nid::STRING_SIZE => cont!(services::json_string_size(ctx, st)),
+        json_nid::STRING_COMPARE_CSTR => cont!(services::json_string_compare(ctx, st)),
+        json_nid::VALUE_CTOR => cont!(services::json_value_ctor(ctx, st)),
+        json_nid::VALUE_CTOR_I64 => cont!(services::json_value_ctor_i64(ctx, st)),
+        json_nid::VALUE_CTOR_STRING => cont!(services::json_value_ctor_string(ctx, st)),
+        json_nid::VALUE_CTOR_ARRAY => cont!(services::json_value_ctor_array(ctx, st)),
+        json_nid::VALUE_CTOR_OBJECT => cont!(services::json_value_ctor_object(ctx, st)),
+        json_nid::VALUE_DTOR => cont!(services::json_value_dtor(ctx, st)),
+        json_nid::VALUE_ASSIGN => cont!(services::json_value_assign(ctx, st)),
+        json_nid::VALUE_CLEAR => cont!(services::json_value_clear(ctx, st)),
+        json_nid::VALUE_SET_TYPE => cont!(services::json_value_set_type(ctx, st)),
+        json_nid::VALUE_SET_OBJECT => cont!(services::json_value_set_object(ctx, st)),
+        json_nid::VALUE_SET_NULL_ACCESS_CALLBACK => {
+            cont!(services::json_value_set_null_access_callback(ctx, st))
+        }
+        json_nid::VALUE_GET_TYPE => cont!(services::json_value_get_type(ctx, st)),
+        json_nid::VALUE_COUNT => cont!(services::json_value_count(ctx, st)),
+        json_nid::VALUE_GET_BOOLEAN => cont!(services::json_value_get_boolean(ctx, st)),
+        json_nid::VALUE_GET_INTEGER => cont!(services::json_value_get_integer(ctx, st)),
+        json_nid::VALUE_GET_UINTEGER => cont!(services::json_value_get_uinteger(ctx, st)),
+        json_nid::VALUE_GET_STRING => cont!(services::json_value_get_string(ctx, st)),
+        json_nid::VALUE_GET_ARRAY => cont!(services::json_value_get_array(ctx, st)),
+        json_nid::VALUE_GET_OBJECT => cont!(services::json_value_get_object(ctx, st)),
+        json_nid::VALUE_TO_STRING => cont!(services::json_value_to_string(ctx, st)),
+        json_nid::VALUE_SERIALIZE => cont!(services::json_value_serialize(ctx, st)),
+        json_nid::VALUE_INDEX_UINT => cont!(services::json_value_index_uint(ctx, st)),
+        json_nid::VALUE_INDEX_CSTR => cont!(services::json_value_index_cstr(ctx, st)),
+        json_nid::ARRAY_CTOR => cont!(services::json_array_ctor(ctx, st)),
+        json_nid::ARRAY_DTOR => cont!(services::json_array_dtor(ctx, st)),
+        json_nid::ARRAY_BEGIN => cont!(services::json_array_begin(ctx, st)),
+        json_nid::ARRAY_END => cont!(services::json_array_end(ctx, st)),
+        json_nid::ARRAY_SIZE => cont!(services::json_array_size(ctx, st)),
+        json_nid::ARRAY_PUSH_BACK => cont!(services::json_array_push_back(ctx, st)),
+        json_nid::ARRAY_ITER_DTOR => cont!(services::json_array_iter_dtor(ctx, st)),
+        json_nid::ARRAY_ITER_INC => cont!(services::json_array_iter_inc(ctx, st)),
+        json_nid::ARRAY_ITER_NE => cont!(services::json_array_iter_ne(ctx, st)),
+        json_nid::ARRAY_ITER_DEREF => cont!(services::json_array_iter_deref(ctx, st)),
+        json_nid::ARRAY_ITER_ARROW => cont!(services::json_array_iter_arrow(ctx, st)),
+        json_nid::OBJECT_CTOR => cont!(services::json_object_ctor(ctx, st)),
+        json_nid::OBJECT_CTOR_COPY => cont!(services::json_object_ctor_copy(ctx, st)),
+        json_nid::OBJECT_DTOR => cont!(services::json_object_dtor(ctx, st)),
+        json_nid::OBJECT_ASSIGN => cont!(services::json_object_assign(ctx, st)),
+        json_nid::OBJECT_BEGIN => cont!(services::json_object_begin(ctx, st)),
+        json_nid::OBJECT_END => cont!(services::json_object_end(ctx, st)),
+        json_nid::OBJECT_INDEX => cont!(services::json_object_index(ctx, st)),
+        json_nid::OBJECT_ITER_CTOR => cont!(services::json_object_iter_ctor(ctx, st)),
+        json_nid::OBJECT_ITER_DTOR => cont!(services::json_object_iter_dtor(ctx, st)),
+        json_nid::OBJECT_ITER_ASSIGN => cont!(services::json_object_iter_assign(ctx, st)),
+        json_nid::OBJECT_ITER_INC => cont!(services::json_object_iter_inc(ctx, st)),
+        json_nid::OBJECT_ITER_NE => cont!(services::json_object_iter_ne(ctx, st)),
+        json_nid::OBJECT_ITER_ARROW => cont!(services::json_object_iter_arrow(ctx, st)),
+        json_nid::PARSER_PARSE_BUF => cont!(services::json_parser_parse(ctx, st)),
 
         // --- SceHttp, offline: a real local object graph, and one call that reports
         // the link being down. See `http` for why the send is the one that fails.
@@ -2010,6 +2188,7 @@ fn dispatch_inner(
         http_nid::GET_ALL_RESPONSE_HEADERS => cont!(http::get_all_response_headers(ctx, st)),
         http_nid::PARSE_RESPONSE_HEADER => cont!(http::parse_response_header(ctx, st)),
         http_nid::URI_BUILD => cont!(http::uri_build(ctx, st)),
+        http_nid::URI_PARSE => cont!(http::uri_parse(ctx, st)),
         http_nid::DELETE_CONNECTION => cont!(http::delete_connection(ctx, st)),
         http_nid::CREATE_REQUEST_WITH_URL => cont!(http::create_request_with_url(ctx, st)),
         http_nid::CREATE_REQUEST_WITH_URL2 => cont!(http::create_request_with_url2(ctx, st)),
@@ -2558,6 +2737,8 @@ fn dispatch_inner(
         lk_nid::GET_PROCESS_TIME_LOW => cont!(libkernel::get_process_time_low(ctx, st)),
         lk_nid::GET_OPEN_PS_ID => cont!(libkernel::get_open_ps_id(ctx, st)),
         lk_nid::GET_MODULE_INFO_BY_ADDR => cont!(libkernel::get_module_info_by_addr(ctx, st)),
+        // No kernel-module loader exists, so loading a module always fails.
+        lk_nid::LOAD_START_MODULE => cont!(libkernel::load_start_module(ctx, st)),
         lk_nid::CALL_MODULE_EXIT => libkernel::call_module_exit(ctx, st),
         // The ARM EABI divide-by-zero hooks. The value the division yields is already
         // in r0 (r0:r1 for the long form) and the default handler returns it unchanged,
@@ -3297,6 +3478,13 @@ fn dispatch_inner(
         | sv_nid::NP_MATCHING2_SIGNALING_GET_CONNECTION_INFO => {
             cont!(ctx.ret(services::NP_MATCHING2_ERROR_NOT_NP_SIGN_IN as u32))
         }
+        // The rest of the room surface (see `vita::np`): the member and room data reads, the
+        // user info list, the room chat send and the user info write - same cause as above.
+        sv_nid::NP_MATCHING2_GET_ROOM_MEMBER_DATA_INTERNAL
+        | sv_nid::NP_MATCHING2_GET_USER_INFO_LIST
+        | sv_nid::NP_MATCHING2_GET_ROOM_DATA_INTERNAL
+        | sv_nid::NP_MATCHING2_SEND_ROOM_CHAT_MESSAGE
+        | sv_nid::NP_MATCHING2_SET_USER_INFO => cont!(np::matching2_not_signed_in(ctx, st)),
         // The two matching2 calls that need NO context: the pool `Init` was handed, and this
         // console's own signaling addresses - the second needing a network that is down.
         sv_nid::NP_MATCHING2_INIT => cont!(np::matching2_init(ctx, st)),
@@ -3314,7 +3502,6 @@ fn dispatch_inner(
         | sv_nid::NP_TUS_CREATE_TITLE_CTX
         | sv_nid::NP_TUS_GET_DATA_ASYNC
         | sv_nid::NP_TUS_SET_DATA_ASYNC
-        | sv_nid::NP_TUS_POLL_ASYNC
         | sv_nid::NP_SCORE_CREATE_TITLE_CTX
         | sv_nid::NP_SCORE_CREATE_REQUEST
         | sv_nid::NP_SCORE_RECORD_SCORE
@@ -3322,10 +3509,49 @@ fn dispatch_inner(
         | sv_nid::NP_SCORE_GET_RANKING_BY_RANGE
         | sv_nid::NP_SCORE_GET_RANKING_BY_RANGE_ASYNC
         | sv_nid::NP_SCORE_GET_RANKING_BY_NP_ID
-        | sv_nid::NP_SCORE_GET_RANKING_BY_NP_ID_ASYNC
-        // The async poll: no request was ever accepted, so there is no operation whose
-        // completion this could report.
-        | sv_nid::NP_SCORE_POLL_ASYNC => cont!(ctx.ret(np::COMMUNITY_ERROR_NO_LOGIN as u32)),
+        | sv_nid::NP_SCORE_GET_RANKING_BY_NP_ID_ASYNC => {
+            cont!(ctx.ret(np::COMMUNITY_ERROR_NO_LOGIN as u32))
+        }
+        // SceNpTus / SceNpScore init and term go through the community state
+        // machine, as Lookup's and WordFilter's do: an init that succeeded
+        // marks the service initialized, so a later poll answers INVALID_ID
+        // for an id with nothing issued instead of NOT_INITIALIZED.
+        sv_nid::NP_TUS_INIT => cont!(np::community_init(ctx, st, np::Service::Tus)),
+        sv_nid::NP_TUS_TERM => cont!(np::community_term(ctx, st, np::Service::Tus)),
+        sv_nid::NP_SCORE_INIT => cont!(np::community_init(ctx, st, np::Service::Score)),
+        sv_nid::NP_SCORE_TERM => cont!(np::community_term(ctx, st, np::Service::Score)),
+        // The TUS and Score polls and waits: no request was ever accepted, so there is no
+        // operation whose completion this could report - the community completion answers
+        // NOT_INITIALIZED before init, INVALID_ID for an id with nothing issued.
+        sv_nid::NP_TUS_POLL_ASYNC | sv_nid::NP_TUS_WAIT_ASYNC => {
+            cont!(np::community_completion(ctx, st, np::Service::Tus))
+        }
+        sv_nid::NP_SCORE_POLL_ASYNC | sv_nid::NP_SCORE_WAIT_ASYNC => {
+            cont!(np::community_completion(ctx, st, np::Service::Score))
+        }
+        // SceNpTus / SceNpScore data surface: the slots, variables, boards, friends rankings
+        // and game data that live on the server - the same signed-out answer as the request
+        // surface above, for the synchronous calls and at once for the asynchronous ones
+        // (see `vita::np`).
+        sv_nid::NP_TUS_DELETE_MULTI_SLOT_DATA_ASYNC
+        | sv_nid::NP_TUS_SET_MULTI_SLOT_VARIABLE_VUSER_ASYNC
+        | sv_nid::NP_TUS_SET_DATA
+        | sv_nid::NP_TUS_GET_MULTI_SLOT_VARIABLE
+        | sv_nid::NP_TUS_SET_DATA_VUSER
+        | sv_nid::NP_TUS_GET_DATA
+        | sv_nid::NP_TUS_SET_MULTI_SLOT_VARIABLE_VUSER
+        | sv_nid::NP_TUS_SET_MULTI_SLOT_VARIABLE
+        | sv_nid::NP_TUS_ADD_AND_GET_VARIABLE_VUSER_ASYNC
+        | sv_nid::NP_TUS_GET_DATA_VUSER
+        | sv_nid::NP_TSS_GET_DATA
+        | sv_nid::NP_TSS_GET_SMALL_STORAGE_ASYNC
+        | sv_nid::NP_TUS_GET_MULTI_SLOT_VARIABLE_VUSER_ASYNC
+        | sv_nid::NP_TUS_GET_MULTI_SLOT_VARIABLE_VUSER
+        | sv_nid::NP_SCORE_GET_BOARD_INFO
+        | sv_nid::NP_SCORE_RECORD_GAME_DATA_ASYNC
+        | sv_nid::NP_SCORE_GET_FRIENDS_RANKING
+        | sv_nid::NP_SCORE_GET_FRIENDS_RANKING_ASYNC
+        | sv_nid::NP_SCORE_GET_GAME_DATA_ASYNC => cont!(np::community_no_login(ctx, st)),
         // `SendInGameDataMessage` needs a session to send over: the basic library's own
         // SIGNED_OUT.
         sv_nid::NP_BASIC_SEND_IN_GAME_DATA_MESSAGE => cont!(ctx.ret(np::BASIC_ERROR_SIGNED_OUT as u32)),
@@ -3353,6 +3579,20 @@ fn dispatch_inner(
         }
         np_nid::NP_BASIC_UNREGISTER_JOIN_GAME_ACK_HANDLER => {
             cont!(np::basic_unregister_join_game_ack_handler(ctx, st))
+        }
+        np_nid::NP_BASIC_REGISTER_IN_GAME_DATA_MESSAGE_HANDLER => {
+            cont!(np::basic_register_in_game_data_message_handler(ctx, st))
+        }
+        np_nid::NP_BASIC_UNREGISTER_IN_GAME_DATA_MESSAGE_HANDLER => {
+            cont!(np::basic_unregister_in_game_data_message_handler(ctx, st))
+        }
+        // The play session log is the signed-in account's record of its sessions (see
+        // `vita::np`): signed out there is no account to attribute one to and no log to
+        // read back.
+        np_nid::NP_BASIC_RECORD_PLAY_SESSION_LOG
+        | np_nid::NP_BASIC_GET_PLAY_SESSION_LOG
+        | np_nid::NP_BASIC_GET_PLAY_SESSION_LOG_SIZE => {
+            cont!(np::basic_play_session_log_signed_out(ctx, st))
         }
         // SceNpMessage has no error block of its own. Syncing needs the account's inbox, and a
         // message's ATTACHMENT can only exist on a message, of which there are none: what is
@@ -3384,6 +3624,22 @@ fn dispatch_inner(
         | sv_nid::NP_COMMERCE2_GET_GAME_PRODUCT_INFO_FROM_GET_PRODUCT_INFO_LIST_RESULT
         | sv_nid::NP_COMMERCE2_GET_GAME_SKU_INFO_FROM_GAME_PRODUCT_INFO
         => cont!(ctx.ret(np::COMMERCE2_ERROR_NOT_SIGNIN as u32)),
+        // SceNpCommerce2's category catalogue surface (see `vita::np`): the same store
+        // session is missing, so the same NOT_SIGNIN; destroying a category-contents
+        // result releases the result object, as its product-info sibling does.
+        sv_nid::NP_COMMERCE2_GET_GAME_PRODUCT_INFO_FROM_CONTENT_INFO
+        | sv_nid::NP_COMMERCE2_GET_CONTENT_RATING_DESCRIPTOR
+        | sv_nid::NP_COMMERCE2_INIT_GET_CATEGORY_CONTENTS_RESULT
+        | sv_nid::NP_COMMERCE2_GET_CATEGORY_INFO_FROM_CONTENT_INFO
+        | sv_nid::NP_COMMERCE2_GET_CATEGORY_CONTENTS_CREATE_REQ
+        | sv_nid::NP_COMMERCE2_GET_CATEGORY_CONTENTS_START
+        | sv_nid::NP_COMMERCE2_GET_CONTENT_RATING_INFO_FROM_GAME_PRODUCT_INFO
+        | sv_nid::NP_COMMERCE2_GET_CATEGORY_INFO
+        | sv_nid::NP_COMMERCE2_GET_CATEGORY_CONTENTS_GET_RESULT
+        | sv_nid::NP_COMMERCE2_GET_CONTENT_INFO => cont!(np::commerce2_not_signin(ctx, st)),
+        sv_nid::NP_COMMERCE2_DESTROY_GET_CATEGORY_CONTENTS_RESULT => {
+            cont!(np::commerce2_destroy_category_contents_result(ctx, st))
+        }
         sv_nid::NET_GET_MAC_ADDRESS => cont!(services::net_get_mac_address(ctx, st)),
         // Everything else here is an init/register that simply succeeds offline.
         sv_nid::NET_CTL_INIT
@@ -3394,11 +3650,6 @@ fn dispatch_inner(
         | sv_nid::NP_BASIC_CHECK_CALLBACK
         | sv_nid::ULOBJ_REGISTER_PROTOCOL_REVISION
         | sv_nid::APPUTIL_INIT
-        | sv_nid::NP_SCORE_INIT
-        // Tearing down the ranking library: there is nothing behind it off-console, so a
-        // term has nothing to fail at. Titles reach this from their own no-network cleanup
-        // path (which is where `sceNetCtlInetGetInfo` reporting NOT_CONNECTED sends them).
-        | sv_nid::NP_SCORE_TERM
         // The requested module is already linked into the image, so a load succeeds.
         | sv_nid::SYSMODULE_LOAD_MODULE
         // SceAppMgr: claim the shared background-music port. On the console this
@@ -3443,7 +3694,6 @@ fn dispatch_inner(
         | sv_nid::NP_TROPHY_ABORT_HANDLE
         | sv_nid::NP_ACTIVITY_INIT
         | sv_nid::NP_AUTH_INIT
-        | sv_nid::NP_TUS_INIT
         | sv_nid::NP_MESSAGE_INIT_WITH_PARAM
         // The paramless spelling of the same init, a separate NID a title may link instead.
         | sv_nid::NP_MESSAGE_INIT
@@ -3484,7 +3734,6 @@ fn dispatch_inner(
         | sv_nid::NP_BASIC_TERM
         | sv_nid::NP_ACTIVITY_TERM
         | sv_nid::NP_AUTH_TERM
-        | sv_nid::NP_TUS_TERM
         | sv_nid::NP_TUS_DELETE_TITLE_CTX
         | sv_nid::NP_SCORE_DELETE_TITLE_CTX
         | sv_nid::NET_CTL_TERM
@@ -3636,9 +3885,36 @@ fn dispatch_inner(
         // The Twitter share dialog, in the same shape: no account and no network, so
         // it completes with nothing posted, and its result struct - whose layout is
         // unpublished - is left as the caller prepared it.
+        sv_nid::TW_DIALOG_INIT => cont!(services::dialog_init(ctx, st, services::DialogFamily::TwDialog)),
+        sv_nid::TW_DIALOG_GET_STATUS => {
+            cont!(services::dialog_get_status(ctx, st, services::DialogFamily::TwDialog))
+        }
         sv_nid::TW_DIALOG_GET_RESULT => cont!(services::dialog_ok(ctx, st)),
-        sv_nid::TW_DIALOG_TERM => {
+        sv_nid::TW_DIALOG_ABORT | sv_nid::TW_DIALOG_TERM => {
             cont!(services::dialog_term(ctx, st, services::DialogFamily::TwDialog))
+        }
+        // The game-custom-data and invitation dialogs, in the same shape: no
+        // account and no network, so they open, complete, and report nothing
+        // posted and nobody invited.
+        sv_nid::GAME_CUSTOM_DATA_DIALOG_INIT => {
+            cont!(services::dialog_init(ctx, st, services::DialogFamily::GameCustomData))
+        }
+        sv_nid::GAME_CUSTOM_DATA_DIALOG_GET_STATUS => {
+            cont!(services::dialog_get_status(ctx, st, services::DialogFamily::GameCustomData))
+        }
+        sv_nid::GAME_CUSTOM_DATA_DIALOG_GET_RESULT => cont!(services::dialog_ok(ctx, st)),
+        sv_nid::GAME_CUSTOM_DATA_DIALOG_TERM => {
+            cont!(services::dialog_term(ctx, st, services::DialogFamily::GameCustomData))
+        }
+        sv_nid::INVITATION_DIALOG_INIT => {
+            cont!(services::dialog_init(ctx, st, services::DialogFamily::Invitation))
+        }
+        sv_nid::INVITATION_DIALOG_GET_STATUS => {
+            cont!(services::dialog_get_status(ctx, st, services::DialogFamily::Invitation))
+        }
+        sv_nid::INVITATION_DIALOG_GET_RESULT => cont!(services::dialog_ok(ctx, st)),
+        sv_nid::INVITATION_DIALOG_TERM => {
+            cont!(services::dialog_term(ctx, st, services::DialogFamily::Invitation))
         }
         // The unnamed terms-acceptance family (see `services::DialogFamily::UnnamedTerms`).
         // Its ABORT does not close it: the caller keeps polling for FINISHED after aborting
@@ -4416,6 +4692,9 @@ mod np_identity_tests {
     fn each_np_library_answers_signed_out_in_its_own_code() {
         const MANAGER_SIGNOUT: u32 = 0x8055_050A;
         const COMMUNITY_NO_LOGIN: u32 = 0x8055_0705;
+        // The community polls answer NOT_INITIALIZED in a fresh state: no request was ever
+        // issued, so there is no operation whose completion they could report.
+        const COMMUNITY_NOT_INITIALIZED: u32 = 0x8055_0702;
         const MATCHING2_NOT_NP_SIGN_IN: u32 = 0x8055_0C34;
         const BASIC_SIGNED_OUT: u32 = 0x8055_1D06;
         let table: &[(u32, u32)] = &[
@@ -4447,7 +4726,8 @@ mod np_identity_tests {
                 sv_nid::NP_SCORE_GET_RANKING_BY_NP_ID_ASYNC,
                 COMMUNITY_NO_LOGIN,
             ),
-            (sv_nid::NP_SCORE_POLL_ASYNC, COMMUNITY_NO_LOGIN),
+            (sv_nid::NP_SCORE_POLL_ASYNC, COMMUNITY_NOT_INITIALIZED),
+            (sv_nid::NP_SCORE_WAIT_ASYNC, COMMUNITY_NOT_INITIALIZED),
             (
                 sv_nid::NP_MATCHING2_CREATE_CONTEXT,
                 MATCHING2_NOT_NP_SIGN_IN,
@@ -4515,7 +4795,16 @@ mod np_identity_tests {
             (sv_nid::NP_TUS_CREATE_TITLE_CTX, COMMUNITY_NO_LOGIN),
             (sv_nid::NP_TUS_GET_DATA_ASYNC, COMMUNITY_NO_LOGIN),
             (sv_nid::NP_TUS_SET_DATA_ASYNC, COMMUNITY_NO_LOGIN),
-            (sv_nid::NP_TUS_POLL_ASYNC, COMMUNITY_NO_LOGIN),
+            (sv_nid::NP_TUS_POLL_ASYNC, COMMUNITY_NOT_INITIALIZED),
+            (sv_nid::NP_TUS_WAIT_ASYNC, COMMUNITY_NOT_INITIALIZED),
+            (
+                np_nid::NP_WORD_FILTER_POLL_ASYNC,
+                COMMUNITY_NOT_INITIALIZED,
+            ),
+            (
+                np_nid::NP_WORD_FILTER_WAIT_ASYNC,
+                COMMUNITY_NOT_INITIALIZED,
+            ),
             (crate::nid::np::NP_BASIC_JOIN_GAME_ACK_RESPONSE_SEND, BASIC_SIGNED_OUT),
         ];
         for &(nid, want) in table {

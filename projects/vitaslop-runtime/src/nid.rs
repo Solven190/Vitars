@@ -36,6 +36,8 @@ pub mod lib {
     pub const SCE_NP_SNS_FACEBOOK: u32 = 0x1EF5_01B8;
     /// SceLibSsl: the TLS library (`sceSsl*`).
     pub const SCE_LIB_SSL: u32 = 0xCAF5_F2E9;
+    /// SceLibJson: the JSON library (`sce::Json::*`).
+    pub const SCE_LIB_JSON: u32 = 0x0854_B69C;
 }
 
 /// SceGxm function NIDs.
@@ -524,6 +526,9 @@ pub mod libkernel {
     pub const GET_PROCESS_TIME_LOW: u32 = 0xE9F9_73B1;
     pub const GET_OPEN_PS_ID: u32 = 0x261E_2C34;
     pub const GET_MODULE_INFO_BY_ADDR: u32 = 0xD11A_5103;
+    /// `sceKernelLoadStartModule`: load a module file and start it. This engine has
+    /// no kernel-module loader, so it always fails (see `vita::libkernel`).
+    pub const LOAD_START_MODULE: u32 = 0x2DCC_4AFA;
     pub const CALL_MODULE_EXIT: u32 = 0x15E2_A45D;
     /// The ARM EABI divide-by-zero hooks. Both return their argument unchanged.
     pub const AEABI_IDIV0: u32 = 0x4373_B548;
@@ -695,6 +700,7 @@ pub mod http {
     pub const GET_ALL_RESPONSE_HEADERS: u32 = 0x11F6_C27F;
     pub const PARSE_RESPONSE_HEADER: u32 = 0x03A6_C89E;
     pub const URI_BUILD: u32 = 0x4766_4424;
+    pub const URI_PARSE: u32 = 0x1D45_F24E;
     pub const DELETE_CONNECTION: u32 = 0xF0F6_5C15;
     pub const CREATE_REQUEST_WITH_URL: u32 = 0xBD5D_A1D0;
     /// The `2` forms take the method as a STRING ("GET", "POST", ...).
@@ -770,10 +776,41 @@ pub mod np {
     pub const NP_BASIC_REGISTER_JOIN_GAME_ACK_HANDLER: u32 = 0xE02A_445C;
     pub const NP_BASIC_UNREGISTER_JOIN_GAME_ACK_HANDLER: u32 = 0x2A76_4628;
     pub const NP_BASIC_JOIN_GAME_ACK_RESPONSE_SEND: u32 = 0x8C90_CC09;
+    // SceNpBasic: the in-game-data-message handler and the play session log.
+    pub const NP_BASIC_UNREGISTER_IN_GAME_DATA_MESSAGE_HANDLER: u32 = 0x363F_F161;
+    pub const NP_BASIC_GET_PLAY_SESSION_LOG: u32 = 0x3645_31A8;
+    pub const NP_BASIC_REGISTER_IN_GAME_DATA_MESSAGE_HANDLER: u32 = 0x3ADE_3628;
+    pub const NP_BASIC_RECORD_PLAY_SESSION_LOG: u32 = 0x3B0A_7F47;
+    pub const NP_BASIC_GET_PLAY_SESSION_LOG_SIZE: u32 = 0xFB0F_7FDF;
     pub const NP_COMMERCE2_ABORT_REQ: u32 = 0xE748_6A60;
     pub const NP_COMMERCE2_DESTROY_GET_PRODUCT_INFO_LIST_RESULT: u32 = 0x24D3_FE34;
     pub const NP_COMMERCE2_SHOW_PS_STORE_ICON: u32 = 0x84E5_6A6D;
     pub const NP_COMMERCE2_HIDE_PS_STORE_ICON: u32 = 0xFFC8_B18B;
+    // SceNpWebApi: the HTTP client library for the PSN web APIs (see `vita::np`).
+    // From `vita-headers/db/360/SceNpWebApi.yml`, library `SceNpWebApi`
+    // (`0xE1AF_627C`).
+    pub const NP_WEB_API_INITIALIZE: u32 = 0x8519_EB34;
+    pub const NP_WEB_API_TERMINATE: u32 = 0x0012_54C2;
+    pub const NP_WEB_API_GET_ERROR_CODE: u32 = 0x0023_4C88;
+    pub const NP_WEB_API_UNREGISTER_SERVICE_PUSH_EVENT_CALLBACK: u32 = 0x06D2_8ADA;
+    pub const NP_WEB_API_CREATE_PUSH_EVENT_FILTER: u32 = 0x18CB_54B5;
+    pub const NP_WEB_API_CREATE_SERVICE_PUSH_EVENT_FILTER: u32 = 0x2B61_B0C7;
+    pub const NP_WEB_API_CREATE_HANDLE: u32 = 0x4034_1759;
+    pub const NP_WEB_API_SEND_REQUEST: u32 = 0x51EA_899B;
+    pub const NP_WEB_API_DELETE_REQUEST: u32 = 0x57B2_826E;
+    pub const NP_WEB_API_DELETE_PUSH_EVENT_FILTER: u32 = 0x6099_B918;
+    pub const NP_WEB_API_GET_HTTP_STATUS_CODE: u32 = 0x67A3_BC79;
+    pub const NP_WEB_API_CREATE_REQUEST: u32 = 0x6FC7_357E;
+    pub const NP_WEB_API_UTILITY_PARSE_NP_ID: u32 = 0x98CB_E11F;
+    pub const NP_WEB_API_SET_NP_TITLE_ID: u32 = 0x9AE6_BC46;
+    pub const NP_WEB_API_GET_HTTP_RESPONSE_HEADER_VALUE: u32 = 0xB050_0FF4;
+    pub const NP_WEB_API_READ_DATA: u32 = 0xBA75_BF6E;
+    pub const NP_WEB_API_UNREGISTER_PUSH_EVENT_CALLBACK: u32 = 0xC905_6736;
+    pub const NP_WEB_API_GET_HTTP_RESPONSE_HEADER_VALUE_LENGTH: u32 = 0xD585_FDEA;
+    pub const NP_WEB_API_REGISTER_PUSH_EVENT_CALLBACK: u32 = 0xDB04_ECD6;
+    pub const NP_WEB_API_ABORT_REQUEST: u32 = 0xEB3D_14CE;
+    pub const NP_WEB_API_CHECK_CALLBACK: u32 = 0xEDA9_C359;
+    pub const NP_WEB_API_REGISTER_SERVICE_PUSH_EVENT_CALLBACK: u32 = 0xF6B6_C994;
     pub const NP_LOOKUP_ABORT_REQUEST: u32 = 0x0275_87C4;
     pub const NP_LOOKUP_NP_ID: u32 = 0xB1A1_4879;
     pub const NP_LOOKUP_USER_PROFILE: u32 = 0x6A1B_F429;
@@ -787,6 +824,17 @@ pub mod np {
     pub const NP_WORD_FILTER_ABORT_REQUEST: u32 = 0x36DA_662E;
     pub const NP_WORD_FILTER_SANITIZE_COMMENT_ASYNC: u32 = 0x40EC_7271;
     pub const NP_WORD_FILTER_POLL_ASYNC: u32 = 0xBAE4_CD1F;
+    pub const NP_WORD_FILTER_WAIT_ASYNC: u32 = 0x31B3_08AA;
+    // SceNpWordFilter: the synchronous comment calls and the timeout.
+    pub const NP_WORD_FILTER_SANITIZE_COMMENT: u32 = 0x3060_6C85;
+    pub const NP_WORD_FILTER_CENSOR_COMMENT: u32 = 0xA30E_4E17;
+    pub const NP_WORD_FILTER_CENSOR_COMMENT_ASYNC: u32 = 0xE956_080F;
+    pub const NP_WORD_FILTER_SET_TIMEOUT: u32 = 0x9F44_CE45;
+    // SceNpBandwidthTest: the connection measurement in the same SceNpUtility library.
+    pub const NP_BANDWIDTH_TEST_INIT_START: u32 = 0x081F_A13C;
+    pub const NP_BANDWIDTH_TEST_ABORT: u32 = 0x32B0_68C4;
+    pub const NP_BANDWIDTH_TEST_SHUTDOWN: u32 = 0x58D9_2EFD;
+    pub const NP_BANDWIDTH_TEST_GET_STATUS: u32 = 0xE0EB_FBF6;
     pub const NEAR_INITIALIZE: u32 = 0xBBCA_5813;
     pub const NEAR_FINALIZE: u32 = 0xFF3B_C581;
     pub const NEAR_REFRESH: u32 = 0x2ED3_6EE2;
@@ -808,6 +856,86 @@ pub mod np {
     pub const NEAR_CLOSE_RECEIVED_GIFT_DATA: u32 = 0x2F35_C196;
     pub const NEAR_FINALIZE_AND_LAUNCH_NEAR_APP: u32 = 0x3F3F_6D92;
     pub const NEAR_LAUNCH_NEAR_APP_FOR_UPDATE: u32 = 0xF339_8774;
+    // SceNearUtil: the neighbour queries, this console's own status, and launching the
+    // near app to download a gift.
+    pub const NEAR_GET_NEW_NEIGHBORS: u32 = 0x6C2E_610F;
+    pub const NEAR_GET_MY_STATUS: u32 = 0xAEF3_022A;
+    pub const NEAR_LAUNCH_NEAR_APP_FOR_DOWNLOAD: u32 = 0xB22C_B01D;
+    pub const NEAR_GET_LAST_NEIGHBOR_FOUND_DATE_TIME: u32 = 0xD393_578E;
+    pub const NEAR_GET_RECENT_NEIGHBORS: u32 = 0xE75A_5A9B;
+}
+
+/// SceLibJson: the C++ JSON library (see `vita::services`).
+/// From `vita-headers/db/360/SceLibJson.yml`, library `SceLibJson`
+/// (`0x0854_B69C`). The names below are the db's spellings: twelve of the
+/// sixty-three arrived in the game's log with a spurious const qualifier
+/// (`_ZNK` where the db and the header have plain `_ZN`, e.g. the two
+/// default constructors and `clear`/`serialize`); the NIDs match the db
+/// exactly, so the db spelling is what is recorded here.
+pub mod json {
+    pub const VALUE_GET_ARRAY: u32 = 0x0009_26DB;
+    pub const VALUE_CTOR_ARRAY: u32 = 0x0E91_7571;
+    pub const ARRAY_END: u32 = 0x0F53_3297;
+    pub const OBJECT_BEGIN: u32 = 0x192F_E2BF;
+    pub const VALUE_CTOR_I64: u32 = 0x1B23_D989;
+    pub const ARRAY_PUSH_BACK: u32 = 0x21AE_1E00;
+    pub const ARRAY_ITER_INC: u32 = 0x2441_3A1E;
+    pub const STRING_COMPARE_CSTR: u32 = 0x267A_86A3;
+    pub const OBJECT_ITER_DTOR: u32 = 0x2A47_D045;
+    pub const OBJECT_ITER_CTOR: u32 = 0x2E89_608C;
+    pub const INITIALIZER_TERMINATE: u32 = 0x30AD_8C6A;
+    pub const STRING_C_STR: u32 = 0x327D_74CE;
+    pub const ARRAY_ITER_ARROW: u32 = 0x33BE_3C5D;
+    pub const VALUE_SET_NULL_ACCESS_CALLBACK: u32 = 0x349F_2D89;
+    pub const VALUE_GET_UINTEGER: u32 = 0x35EA_AEDA;
+    pub const STRING_LENGTH: u32 = 0x35F9_74C1;
+    pub const MEM_ALLOCATOR_NOTIFY_ERROR: u32 = 0x38C5_1D0C;
+    pub const VALUE_TO_STRING: u32 = 0x3974_8AF8;
+    pub const VALUE_INDEX_UINT: u32 = 0x3CE5_DEC7;
+    pub const OBJECT_DTOR: u32 = 0x3CF6_AF04;
+    pub const MEM_ALLOCATOR_DTOR: u32 = 0x47A5_6DF5;
+    pub const OBJECT_ITER_ASSIGN: u32 = 0x52D0_81C4;
+    pub const INITIALIZER_CTOR: u32 = 0x5405_EE04;
+    pub const ARRAY_ITER_NE: u32 = 0x5467_A38D;
+    pub const PARSER_PARSE_BUF: u32 = 0x59B1_A5B8;
+    pub const MEM_ALLOCATOR_CTOR: u32 = 0x5EC4_F6CB;
+    pub const OBJECT_ASSIGN: u32 = 0x63E9_610C;
+    pub const VALUE_GET_INTEGER: u32 = 0x6861_C3CC;
+    pub const STRING_CTOR: u32 = 0x6921_25B6;
+    pub const VALUE_ASSIGN: u32 = 0x705E_D2BB;
+    pub const STRING_CTOR_CSTR: u32 = 0x7070_3FC7;
+    pub const VALUE_CTOR: u32 = 0x7A9D_ECC0;
+    pub const OBJECT_ITER_NE: u32 = 0x7B74_D109;
+    pub const VALUE_GET_BOOLEAN: u32 = 0x7DDF_CAE2;
+    pub const ARRAY_CTOR: u32 = 0x8090_B2D1;
+    pub const ARRAY_ITER_DEREF: u32 = 0x81EF_83DC;
+    pub const ARRAY_BEGIN: u32 = 0x8207_4D93;
+    pub const ARRAY_ITER_DTOR: u32 = 0x866C_0131;
+    pub const VALUE_SET_OBJECT: u32 = 0x8725_FD85;
+    pub const OBJECT_INDEX: u32 = 0x8F2E_1720;
+    pub const OBJECT_ITER_ARROW: u32 = 0x8FA7_8056;
+    pub const VALUE_SET_TYPE: u32 = 0x925E_89F8;
+    pub const ARRAY_SIZE: u32 = 0x9DC0_7B95;
+    pub const STRING_SIZE: u32 = 0xA15F_63C1;
+    pub const INITIALIZER_DTOR: u32 = 0xA19A_A8B4;
+    pub const INITIALIZER_INITIALIZE: u32 = 0xA3EA_44E9;
+    pub const VALUE_GET_TYPE: u32 = 0xA95E_F0EC;
+    pub const ARRAY_DTOR: u32 = 0xAA0C_1A25;
+    pub const OBJECT_ITER_INC: u32 = 0xAEC3_AD59;
+    pub const OBJECT_CTOR: u32 = 0xB669_382C;
+    pub const STRING_DTOR: u32 = 0xB70F_12A8;
+    pub const VALUE_CTOR_STRING: u32 = 0xB758_2884;
+    pub const VALUE_GET_STRING: u32 = 0xBC33_91BE;
+    pub const STRING_ASSIGN: u32 = 0xC3D2_2030;
+    pub const VALUE_CLEAR: u32 = 0xC981_3AC7;
+    pub const OBJECT_END: u32 = 0xCB50_C919;
+    pub const VALUE_SERIALIZE: u32 = 0xCFC4_D75F;
+    pub const VALUE_INDEX_CSTR: u32 = 0xD5B3_E509;
+    pub const OBJECT_CTOR_COPY: u32 = 0xD707_0313;
+    pub const VALUE_DTOR: u32 = 0xE076_48EC;
+    pub const VALUE_CTOR_OBJECT: u32 = 0xE1DF_AB01;
+    pub const VALUE_COUNT: u32 = 0xF14E_07A2;
+    pub const VALUE_GET_OBJECT: u32 = 0xF793_E30D;
 }
 
 /// SceLiveAreaUtil: the title's own LiveArea gate (see [`crate::vita::livearea`]).
@@ -1195,8 +1323,23 @@ pub mod services {
     pub const NP_SNS_FACEBOOK_DIALOG_GET_RESULT_LONG_TOKEN: u32 = 0xA868_2304;
     /// SceTwDialog: the Twitter share dialog, the same lifecycle as the other
     /// common-dialog families (see `services::DialogFamily::TwDialog`).
+    pub const TW_DIALOG_INIT: u32 = 0x93E5_1B04;
+    pub const TW_DIALOG_GET_STATUS: u32 = 0xD5A6_B473;
     pub const TW_DIALOG_GET_RESULT: u32 = 0x87F3_F43E;
+    pub const TW_DIALOG_ABORT: u32 = 0x9BEB_B77B;
     pub const TW_DIALOG_TERM: u32 = 0x2702_905B;
+    /// `sceGameCustomDataDialog{Init,GetStatus,GetResult,Term}`: the game-custom-data
+    /// dialog (see `services::DialogFamily::GameCustomData`).
+    pub const GAME_CUSTOM_DATA_DIALOG_INIT: u32 = 0x23C9_840E;
+    pub const GAME_CUSTOM_DATA_DIALOG_GET_STATUS: u32 = 0x114F_831A;
+    pub const GAME_CUSTOM_DATA_DIALOG_GET_RESULT: u32 = 0xC2B3_9806;
+    pub const GAME_CUSTOM_DATA_DIALOG_TERM: u32 = 0xE183_B9F3;
+    /// `sceInvitationDialog{Init,GetStatus,GetResult,Term}`: the invitation dialog
+    /// (see `services::DialogFamily::Invitation`).
+    pub const INVITATION_DIALOG_INIT: u32 = 0x8723_A5F2;
+    pub const INVITATION_DIALOG_GET_STATUS: u32 = 0x5B73_5F60;
+    pub const INVITATION_DIALOG_GET_RESULT: u32 = 0xEA14_FB1E;
+    pub const INVITATION_DIALOG_TERM: u32 = 0x4136_382C;
     /// The rest of the common-dialog lifecycle: progress-bar updates on an open message or
     /// save-data dialog (nothing is drawn, so they succeed), and the aborts/terms that close
     /// a family the way its own Term does.
@@ -1425,6 +1568,14 @@ pub mod services {
     pub const NP_MATCHING2_SET_ROOM_DATA_EXTERNAL: u32 = 0x8F88_AC7E;
     pub const NP_MATCHING2_SET_ROOM_DATA_INTERNAL: u32 = 0x9478_4A8C;
     pub const NP_MATCHING2_SET_ROOM_MEMBER_DATA_INTERNAL: u32 = 0xD309_6C55;
+    // The rest of the room surface: the member and room data reads, the user info list,
+    // the room chat send and the user info write - each names a room only a signed-in
+    // account could have joined (see the dispatch group).
+    pub const NP_MATCHING2_GET_ROOM_MEMBER_DATA_INTERNAL: u32 = 0x28C6_43B7;
+    pub const NP_MATCHING2_GET_USER_INFO_LIST: u32 = 0x7852_1326;
+    pub const NP_MATCHING2_GET_ROOM_DATA_INTERNAL: u32 = 0xC61C_79EE;
+    pub const NP_MATCHING2_SEND_ROOM_CHAT_MESSAGE: u32 = 0xE0BE_0510;
+    pub const NP_MATCHING2_SET_USER_INFO: u32 = 0xF049_BEC1;
     pub const NP_MATCHING2_REGISTER_SIGNALING_CALLBACK: u32 = 0x1C60_BC5B;
     pub const NP_MATCHING2_SIGNALING_GET_CONNECTION_STATUS: u32 = 0x4E4C_55BD;
     pub const NP_MATCHING2_SIGNALING_GET_CONNECTION_INFO: u32 = 0x2059_8618;
@@ -1438,8 +1589,26 @@ pub mod services {
     pub const NP_TUS_GET_DATA_ASYNC: u32 = 0x883A_C44A;
     pub const NP_TUS_SET_DATA_ASYNC: u32 = 0x9FAB_A1E5;
     pub const NP_TUS_POLL_ASYNC: u32 = 0xC003_C588;
+    pub const NP_TUS_WAIT_ASYNC: u32 = 0x3907_A8BC;
     pub const NP_TUS_DELETE_REQUEST: u32 = 0xB46B_5D7F;
     pub const NP_TUS_ABORT_REQUEST: u32 = 0x2C5F_1162;
+    // SceNpTus: the title-user-storage data surface, on top of the request surface above.
+    // Every one of these reads or writes data that lives on the server, so each reports
+    // the community block's NO_LOGIN (see `vita::np`).
+    pub const NP_TUS_DELETE_MULTI_SLOT_DATA_ASYNC: u32 = 0x0CFA_C523;
+    pub const NP_TUS_SET_MULTI_SLOT_VARIABLE_VUSER_ASYNC: u32 = 0x2E9A_7FD0;
+    pub const NP_TUS_SET_DATA: u32 = 0x33E2_9819;
+    pub const NP_TUS_GET_MULTI_SLOT_VARIABLE: u32 = 0x5EB0_5C7A;
+    pub const NP_TUS_SET_DATA_VUSER: u32 = 0x6A17_5F75;
+    pub const NP_TUS_GET_DATA: u32 = 0x9677_BDD6;
+    pub const NP_TUS_SET_MULTI_SLOT_VARIABLE_VUSER: u32 = 0x9A1E_4472;
+    pub const NP_TUS_SET_MULTI_SLOT_VARIABLE: u32 = 0xA3F0_0EE6;
+    pub const NP_TUS_ADD_AND_GET_VARIABLE_VUSER_ASYNC: u32 = 0xBB5E_5E29;
+    pub const NP_TUS_GET_DATA_VUSER: u32 = 0xCCB9_E791;
+    pub const NP_TSS_GET_DATA: u32 = 0xD8D5_CABA;
+    pub const NP_TSS_GET_SMALL_STORAGE_ASYNC: u32 = 0xEA58_8F23;
+    pub const NP_TUS_GET_MULTI_SLOT_VARIABLE_VUSER_ASYNC: u32 = 0xF918_87EC;
+    pub const NP_TUS_GET_MULTI_SLOT_VARIABLE_VUSER: u32 = 0xFE92_D6CB;
     // SceNpScore: the leaderboard request surface, on top of the title context that
     // `NP_SCORE_CREATE_TITLE_CTX` already reports signed out.
     pub const NP_SCORE_CREATE_REQUEST: u32 = 0xD30D_1993;
@@ -1453,6 +1622,15 @@ pub mod services {
     pub const NP_SCORE_GET_RANKING_BY_NP_ID: u32 = 0xBAE5_5B34;
     pub const NP_SCORE_GET_RANKING_BY_NP_ID_ASYNC: u32 = 0x45CD_1D00;
     pub const NP_SCORE_POLL_ASYNC: u32 = 0x9F2A_7AC9;
+    pub const NP_SCORE_WAIT_ASYNC: u32 = 0x3173_3BF3;
+    // SceNpScore: the board and game-data surface, on top of the ranking surface above.
+    // Every one of these reads or writes data that lives on the server, so each reports
+    // the community block's NO_LOGIN (see `vita::np`).
+    pub const NP_SCORE_GET_BOARD_INFO: u32 = 0x00F9_0E7B;
+    pub const NP_SCORE_RECORD_GAME_DATA_ASYNC: u32 = 0x4057_3917;
+    pub const NP_SCORE_GET_FRIENDS_RANKING: u32 = 0x4F79_5659;
+    pub const NP_SCORE_GET_FRIENDS_RANKING_ASYNC: u32 = 0x7090_ED11;
+    pub const NP_SCORE_GET_GAME_DATA_ASYNC: u32 = 0xCE41_6993;
     pub const HTTP_TERM: u32 = 0xC907_6666;
     pub const SSL_TERM: u32 = 0x03CE_6E3A;
     pub const NET_TERM: u32 = 0xEA3C_C286;
@@ -1688,6 +1866,21 @@ pub mod services {
         0x0550_C016;
     pub const NP_COMMERCE2_GET_GAME_SKU_INFO_FROM_GAME_PRODUCT_INFO: u32 = 0x3B7C_81A5;
     pub const NP_COMMERCE2_GET_PRICE: u32 = 0x88D2_36DF;
+    // SceNpCommerce2: the category catalogue surface, beside the product-info surface
+    // above. Every one of these needs the store session, so each reports NOT_SIGNIN
+    // (see `vita::np`); the destroy call releases a result object, as its product-info
+    // sibling does.
+    pub const NP_COMMERCE2_GET_GAME_PRODUCT_INFO_FROM_CONTENT_INFO: u32 = 0x021D_C797;
+    pub const NP_COMMERCE2_GET_CONTENT_RATING_DESCRIPTOR: u32 = 0x315B_9BD0;
+    pub const NP_COMMERCE2_INIT_GET_CATEGORY_CONTENTS_RESULT: u32 = 0x5135_EA31;
+    pub const NP_COMMERCE2_GET_CATEGORY_INFO_FROM_CONTENT_INFO: u32 = 0x56B8_0FAF;
+    pub const NP_COMMERCE2_GET_CATEGORY_CONTENTS_CREATE_REQ: u32 = 0x5CF6_65E0;
+    pub const NP_COMMERCE2_GET_CATEGORY_CONTENTS_START: u32 = 0x774F_88D0;
+    pub const NP_COMMERCE2_GET_CONTENT_RATING_INFO_FROM_GAME_PRODUCT_INFO: u32 = 0x7894_DCDF;
+    pub const NP_COMMERCE2_DESTROY_GET_CATEGORY_CONTENTS_RESULT: u32 = 0x9CD4_63F8;
+    pub const NP_COMMERCE2_GET_CATEGORY_INFO: u32 = 0xB88D_B7C2;
+    pub const NP_COMMERCE2_GET_CATEGORY_CONTENTS_GET_RESULT: u32 = 0xC47C_DB59;
+    pub const NP_COMMERCE2_GET_CONTENT_INFO: u32 = 0xDE45_F84F;
 }
 
 /// Lightweight synchronization (SceLibKernel LwMutex/LwCond): mutexes and condition
@@ -1862,6 +2055,8 @@ pub mod voice {
     pub const WRITE_TO_IPORT: u32 = 0x0A22_EC0E;
     pub const READ_FROM_OPORT: u32 = 0x09E4_D18C;
     pub const GET_PORT_INFO: u32 = 0x5933_CCFB;
+    pub const SET_MUTE_FLAG: u32 = 0x0B9E_4AE2;
+    pub const SET_VOLUME: u32 = 0xD937_69E6;
 }
 
 /// ScePvf: the Vita font library. A title creates a lib, configures em/resolution/
@@ -2178,9 +2373,10 @@ pub const UNKNOWN_NAME: &str = "<unknown>";
 pub fn name(func_nid: u32) -> &'static str {
     use {
         atomic as at, audio as au, audiodec as ad, audioin, avplayer as avp, ctrl as c,
-        coredump as cd, display as d, fiber as fb, gxm as g, http, ime, iofilemgr as io, libkernel as lk, livearea,
-        lwsync as lw, net as nt, ngs as ng, np, np_party, pgf, processmgr as pm, pvf as pv, rudp,
-        services as sv, sync as sy, sysmem as s, threadmgr as tm, videodec as vd, voice as vo, xml,
+        coredump as cd, display as d, fiber as fb, gxm as g, http, ime, iofilemgr as io, json as jn,
+        libkernel as lk, livearea, lwsync as lw, net as nt, ngs as ng, np, np_party, pgf,
+        processmgr as pm, pvf as pv, rudp, services as sv, sync as sy, sysmem as s, threadmgr as tm,
+        videodec as vd, voice as vo, xml,
     };
     match func_nid {
         // SceVideodec / SceAvcdec, and the codec engine's memory.
@@ -2545,6 +2741,36 @@ pub fn name(func_nid: u32) -> &'static str {
         }
         np::NP_COMMERCE2_SHOW_PS_STORE_ICON => "sceNpCommerce2ShowPsStoreIcon",
         np::NP_COMMERCE2_HIDE_PS_STORE_ICON => "sceNpCommerce2HidePsStoreIcon",
+        np::NP_WEB_API_INITIALIZE => "sceNpWebApiInitialize",
+        np::NP_WEB_API_TERMINATE => "sceNpWebApiTerminate",
+        np::NP_WEB_API_GET_ERROR_CODE => "sceNpWebApiGetErrorCode",
+        np::NP_WEB_API_UNREGISTER_SERVICE_PUSH_EVENT_CALLBACK => {
+            "sceNpWebApiUnregisterServicePushEventCallback"
+        }
+        np::NP_WEB_API_CREATE_PUSH_EVENT_FILTER => "sceNpWebApiCreatePushEventFilter",
+        np::NP_WEB_API_CREATE_SERVICE_PUSH_EVENT_FILTER => {
+            "sceNpWebApiCreateServicePushEventFilter"
+        }
+        np::NP_WEB_API_CREATE_HANDLE => "sceNpWebApiCreateHandle",
+        np::NP_WEB_API_SEND_REQUEST => "sceNpWebApiSendRequest",
+        np::NP_WEB_API_DELETE_REQUEST => "sceNpWebApiDeleteRequest",
+        np::NP_WEB_API_DELETE_PUSH_EVENT_FILTER => "sceNpWebApiDeletePushEventFilter",
+        np::NP_WEB_API_GET_HTTP_STATUS_CODE => "sceNpWebApiGetHttpStatusCode",
+        np::NP_WEB_API_CREATE_REQUEST => "sceNpWebApiCreateRequest",
+        np::NP_WEB_API_UTILITY_PARSE_NP_ID => "sceNpWebApiUtilityParseNpId",
+        np::NP_WEB_API_SET_NP_TITLE_ID => "sceNpWebApiSetNpTitleId",
+        np::NP_WEB_API_GET_HTTP_RESPONSE_HEADER_VALUE => "sceNpWebApiGetHttpResponseHeaderValue",
+        np::NP_WEB_API_READ_DATA => "sceNpWebApiReadData",
+        np::NP_WEB_API_UNREGISTER_PUSH_EVENT_CALLBACK => "sceNpWebApiUnregisterPushEventCallback",
+        np::NP_WEB_API_GET_HTTP_RESPONSE_HEADER_VALUE_LENGTH => {
+            "sceNpWebApiGetHttpResponseHeaderValueLength"
+        }
+        np::NP_WEB_API_REGISTER_PUSH_EVENT_CALLBACK => "sceNpWebApiRegisterPushEventCallback",
+        np::NP_WEB_API_ABORT_REQUEST => "sceNpWebApiAbortRequest",
+        np::NP_WEB_API_CHECK_CALLBACK => "sceNpWebApiCheckCallback",
+        np::NP_WEB_API_REGISTER_SERVICE_PUSH_EVENT_CALLBACK => {
+            "sceNpWebApiRegisterServicePushEventCallback"
+        }
         np::NP_LOOKUP_ABORT_REQUEST => "sceNpLookupAbortRequest",
         np::NP_LOOKUP_NP_ID => "sceNpLookupNpId",
         np::NP_LOOKUP_USER_PROFILE => "sceNpLookupUserProfile",
@@ -2558,6 +2784,15 @@ pub fn name(func_nid: u32) -> &'static str {
         np::NP_WORD_FILTER_ABORT_REQUEST => "sceNpWordFilterAbortRequest",
         np::NP_WORD_FILTER_SANITIZE_COMMENT_ASYNC => "sceNpWordFilterSanitizeCommentAsync",
         np::NP_WORD_FILTER_POLL_ASYNC => "sceNpWordFilterPollAsync",
+        np::NP_WORD_FILTER_WAIT_ASYNC => "sceNpWordFilterWaitAsync",
+        np::NP_WORD_FILTER_SANITIZE_COMMENT => "sceNpWordFilterSanitizeComment",
+        np::NP_WORD_FILTER_CENSOR_COMMENT => "sceNpWordFilterCensorComment",
+        np::NP_WORD_FILTER_CENSOR_COMMENT_ASYNC => "sceNpWordFilterCensorCommentAsync",
+        np::NP_WORD_FILTER_SET_TIMEOUT => "sceNpWordFilterSetTimeout",
+        np::NP_BANDWIDTH_TEST_INIT_START => "sceNpBandwidthTestInitStart",
+        np::NP_BANDWIDTH_TEST_ABORT => "sceNpBandwidthTestAbort",
+        np::NP_BANDWIDTH_TEST_SHUTDOWN => "sceNpBandwidthTestShutdown",
+        np::NP_BANDWIDTH_TEST_GET_STATUS => "sceNpBandwidthTestGetStatus",
         np::NEAR_INITIALIZE => "sceNearInitialize",
         np::NEAR_FINALIZE => "sceNearFinalize",
         np::NEAR_REFRESH => "sceNearRefresh",
@@ -2579,6 +2814,79 @@ pub fn name(func_nid: u32) -> &'static str {
         np::NEAR_CLOSE_RECEIVED_GIFT_DATA => "sceNearCloseReceivedGiftData",
         np::NEAR_FINALIZE_AND_LAUNCH_NEAR_APP => "sceNearFinalizeAndLaunchNearApp",
         np::NEAR_LAUNCH_NEAR_APP_FOR_UPDATE => "sceNearLaunchNearAppForUpdate",
+        np::NEAR_GET_NEW_NEIGHBORS => "sceNearGetNewNeighbors",
+        np::NEAR_GET_MY_STATUS => "sceNearGetMyStatus",
+        np::NEAR_LAUNCH_NEAR_APP_FOR_DOWNLOAD => "sceNearLaunchNearAppForDownload",
+        np::NEAR_GET_LAST_NEIGHBOR_FOUND_DATE_TIME => {
+            "sceNearGetLastNeighborFoundDateTime"
+        }
+        np::NEAR_GET_RECENT_NEIGHBORS => "sceNearGetRecentNeighbors",
+        // SceLibJson: the mangled db spelling, so a log line greps against the db.
+        jn::VALUE_GET_ARRAY => "_ZNK3sce4Json5Value8getArrayEv",
+        jn::VALUE_CTOR_ARRAY => "_ZN3sce4Json5ValueC1ERKNS0_5ArrayE",
+        jn::ARRAY_END => "_ZNK3sce4Json5Array3endEv",
+        jn::OBJECT_BEGIN => "_ZNK3sce4Json6Object5beginEv",
+        jn::VALUE_CTOR_I64 => "_ZN3sce4Json5ValueC1Ex",
+        jn::ARRAY_PUSH_BACK => "_ZN3sce4Json5Array9push_backERKNS0_5ValueE",
+        jn::ARRAY_ITER_INC => "_ZN3sce4Json5Array8iteratorppEv",
+        jn::STRING_COMPARE_CSTR => "_ZNK3sce4Json6String7compareEPKc",
+        jn::OBJECT_ITER_DTOR => "_ZN3sce4Json6Object8iteratorD1Ev",
+        jn::OBJECT_ITER_CTOR => "_ZN3sce4Json6Object8iteratorC1Ev",
+        jn::INITIALIZER_TERMINATE => "_ZN3sce4Json11Initializer9terminateEv",
+        jn::STRING_C_STR => "_ZNK3sce4Json6String5c_strEv",
+        jn::ARRAY_ITER_ARROW => "_ZNK3sce4Json5Array8iteratorptEv",
+        jn::VALUE_SET_NULL_ACCESS_CALLBACK => {
+            "_ZN3sce4Json5Value21setNullAccessCallbackEPFRKS1_NS0_9ValueTypeEPS2_PvES6_"
+        }
+        jn::VALUE_GET_UINTEGER => "_ZNK3sce4Json5Value11getUIntegerEv",
+        jn::STRING_LENGTH => "_ZNK3sce4Json6String6lengthEv",
+        jn::MEM_ALLOCATOR_NOTIFY_ERROR => "_ZN3sce4Json12MemAllocator11notifyErrorEijPv",
+        jn::VALUE_TO_STRING => "_ZNK3sce4Json5Value8toStringERNS0_6StringE",
+        jn::VALUE_INDEX_UINT => "_ZNK3sce4Json5ValueixEj",
+        jn::OBJECT_DTOR => "_ZN3sce4Json6ObjectD1Ev",
+        jn::MEM_ALLOCATOR_DTOR => "_ZN3sce4Json12MemAllocatorD2Ev",
+        jn::OBJECT_ITER_ASSIGN => "_ZN3sce4Json6Object8iteratoraSERKS2_",
+        jn::INITIALIZER_CTOR => "_ZN3sce4Json11InitializerC1Ev",
+        jn::ARRAY_ITER_NE => "_ZNK3sce4Json5Array8iteratorneES2_",
+        jn::PARSER_PARSE_BUF => "_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcj",
+        jn::MEM_ALLOCATOR_CTOR => "_ZN3sce4Json12MemAllocatorC2Ev",
+        jn::OBJECT_ASSIGN => "_ZN3sce4Json6ObjectaSERKS1_",
+        jn::VALUE_GET_INTEGER => "_ZNK3sce4Json5Value10getIntegerEv",
+        jn::STRING_CTOR => "_ZN3sce4Json6StringC1Ev",
+        jn::VALUE_ASSIGN => "_ZN3sce4Json5ValueaSERKS1_",
+        jn::STRING_CTOR_CSTR => "_ZN3sce4Json6StringC1EPKc",
+        jn::VALUE_CTOR => "_ZN3sce4Json5ValueC1Ev",
+        jn::OBJECT_ITER_NE => "_ZNK3sce4Json6Object8iteratorneES2_",
+        jn::VALUE_GET_BOOLEAN => "_ZNK3sce4Json5Value10getBooleanEv",
+        jn::ARRAY_CTOR => "_ZN3sce4Json5ArrayC1Ev",
+        jn::ARRAY_ITER_DEREF => "_ZNK3sce4Json5Array8iteratordeEv",
+        jn::ARRAY_BEGIN => "_ZNK3sce4Json5Array5beginEv",
+        jn::ARRAY_ITER_DTOR => "_ZN3sce4Json5Array8iteratorD1Ev",
+        jn::VALUE_SET_OBJECT => "_ZN3sce4Json5Value3setERKNS0_6ObjectE",
+        jn::OBJECT_INDEX => "_ZN3sce4Json6ObjectixERKNS0_6StringE",
+        jn::OBJECT_ITER_ARROW => "_ZNK3sce4Json6Object8iteratorptEv",
+        jn::VALUE_SET_TYPE => "_ZN3sce4Json5Value3setENS0_9ValueTypeE",
+        jn::ARRAY_SIZE => "_ZNK3sce4Json5Array4sizeEv",
+        jn::STRING_SIZE => "_ZNK3sce4Json6String4sizeEv",
+        jn::INITIALIZER_DTOR => "_ZN3sce4Json11InitializerD1Ev",
+        jn::INITIALIZER_INITIALIZE => "_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE",
+        jn::VALUE_GET_TYPE => "_ZNK3sce4Json5Value7getTypeEv",
+        jn::ARRAY_DTOR => "_ZN3sce4Json5ArrayD1Ev",
+        jn::OBJECT_ITER_INC => "_ZN3sce4Json6Object8iteratorppEv",
+        jn::OBJECT_CTOR => "_ZN3sce4Json6ObjectC1Ev",
+        jn::STRING_DTOR => "_ZN3sce4Json6StringD1Ev",
+        jn::VALUE_CTOR_STRING => "_ZN3sce4Json5ValueC1ERKNS0_6StringE",
+        jn::VALUE_GET_STRING => "_ZNK3sce4Json5Value9getStringEv",
+        jn::STRING_ASSIGN => "_ZN3sce4Json6StringaSERKS1_",
+        jn::VALUE_CLEAR => "_ZN3sce4Json5Value5clearEv",
+        jn::OBJECT_END => "_ZNK3sce4Json6Object3endEv",
+        jn::VALUE_SERIALIZE => "_ZN3sce4Json5Value9serializeERNS0_6StringE",
+        jn::VALUE_INDEX_CSTR => "_ZNK3sce4Json5ValueixEPKc",
+        jn::OBJECT_CTOR_COPY => "_ZN3sce4Json6ObjectC1ERKS1_",
+        jn::VALUE_DTOR => "_ZN3sce4Json5ValueD1Ev",
+        jn::VALUE_CTOR_OBJECT => "_ZN3sce4Json5ValueC1ERKNS0_6ObjectE",
+        jn::VALUE_COUNT => "_ZNK3sce4Json5Value5countEv",
+        jn::VALUE_GET_OBJECT => "_ZNK3sce4Json5Value9getObjectEv",
         ime::OPEN => "sceImeOpen",
         ime::UPDATE => "sceImeUpdate",
         ime::CLOSE => "sceImeClose",
@@ -2595,6 +2903,7 @@ pub fn name(func_nid: u32) -> &'static str {
         http::GET_ALL_RESPONSE_HEADERS => "sceHttpGetAllResponseHeaders",
         http::PARSE_RESPONSE_HEADER => "sceHttpParseResponseHeader",
         http::URI_BUILD => "sceHttpUriBuild",
+        http::URI_PARSE => "sceHttpUriParse",
         http::DELETE_CONNECTION => "sceHttpDeleteConnection",
         http::CREATE_REQUEST_WITH_URL => "sceHttpCreateRequestWithURL",
         http::CREATE_REQUEST2 => "sceHttpCreateRequest2",
@@ -2700,6 +3009,15 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::NP_BASIC_SET_IN_GAME_PRESENCE => "sceNpBasicSetInGamePresence",
         sv::NP_BASIC_GET_GAME_JOINING_PRESENCE => "sceNpBasicGetGameJoiningPresence",
         sv::NP_BASIC_GET_FRIEND_LIST_ENTRIES => "sceNpBasicGetFriendListEntries",
+        np::NP_BASIC_UNREGISTER_IN_GAME_DATA_MESSAGE_HANDLER => {
+            "sceNpBasicUnregisterInGameDataMessageHandler"
+        }
+        np::NP_BASIC_GET_PLAY_SESSION_LOG => "sceNpBasicGetPlaySessionLog",
+        np::NP_BASIC_REGISTER_IN_GAME_DATA_MESSAGE_HANDLER => {
+            "sceNpBasicRegisterInGameDataMessageHandler"
+        }
+        np::NP_BASIC_RECORD_PLAY_SESSION_LOG => "sceNpBasicRecordPlaySessionLog",
+        np::NP_BASIC_GET_PLAY_SESSION_LOG_SIZE => "sceNpBasicGetPlaySessionLogSize",
         sv::NP_LOOKUP_CREATE_TITLE_CTX => "sceNpLookupCreateTitleCtx",
         sv::NP_LOOKUP_DELETE_REQUEST => "sceNpLookupDeleteRequest",
         sv::NP_LOOKUP_USER_PROFILE_ASYNC => "sceNpLookupUserProfileAsync",
@@ -2945,6 +3263,8 @@ pub fn name(func_nid: u32) -> &'static str {
         vo::WRITE_TO_IPORT => "sceVoiceWriteToIPort",
         vo::READ_FROM_OPORT => "sceVoiceReadFromOPort",
         vo::GET_PORT_INFO => "sceVoiceGetPortInfo",
+        vo::SET_MUTE_FLAG => "sceVoiceSetMuteFlag",
+        vo::SET_VOLUME => "sceVoiceSetVolume",
         tm::OPEN_TIMER => "sceKernelOpenTimer",
         tm::DELETE_TIMER => "sceKernelDeleteTimer",
         tm::START_TIMER => "sceKernelStartTimer",
@@ -3331,6 +3651,13 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::NP_MATCHING2_CREATE_JOIN_ROOM => "sceNpMatching2CreateJoinRoom",
         sv::NP_MATCHING2_JOIN_ROOM => "sceNpMatching2JoinRoom",
         sv::NP_MATCHING2_SEND_ROOM_MESSAGE => "sceNpMatching2SendRoomMessage",
+        sv::NP_MATCHING2_GET_ROOM_MEMBER_DATA_INTERNAL => {
+            "sceNpMatching2GetRoomMemberDataInternal"
+        }
+        sv::NP_MATCHING2_GET_USER_INFO_LIST => "sceNpMatching2GetUserInfoList",
+        sv::NP_MATCHING2_GET_ROOM_DATA_INTERNAL => "sceNpMatching2GetRoomDataInternal",
+        sv::NP_MATCHING2_SEND_ROOM_CHAT_MESSAGE => "sceNpMatching2SendRoomChatMessage",
+        sv::NP_MATCHING2_SET_USER_INFO => "sceNpMatching2SetUserInfo",
         sv::NP_SCORE_CREATE_REQUEST => "sceNpScoreCreateRequest",
         sv::NP_SCORE_DELETE_REQUEST => "sceNpScoreDeleteRequest",
         sv::NP_SCORE_ABORT_REQUEST => "sceNpScoreAbortRequest",
@@ -3341,6 +3668,12 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::NP_SCORE_GET_RANKING_BY_NP_ID => "sceNpScoreGetRankingByNpId",
         sv::NP_SCORE_GET_RANKING_BY_NP_ID_ASYNC => "sceNpScoreGetRankingByNpIdAsync",
         sv::NP_SCORE_POLL_ASYNC => "sceNpScorePollAsync",
+        sv::NP_SCORE_WAIT_ASYNC => "sceNpScoreWaitAsync",
+        sv::NP_SCORE_GET_BOARD_INFO => "sceNpScoreGetBoardInfo",
+        sv::NP_SCORE_RECORD_GAME_DATA_ASYNC => "sceNpScoreRecordGameDataAsync",
+        sv::NP_SCORE_GET_FRIENDS_RANKING => "sceNpScoreGetFriendsRanking",
+        sv::NP_SCORE_GET_FRIENDS_RANKING_ASYNC => "sceNpScoreGetFriendsRankingAsync",
+        sv::NP_SCORE_GET_GAME_DATA_ASYNC => "sceNpScoreGetGameDataAsync",
         sv::HTTP_TERM => "sceHttpTerm",
         sv::SSL_TERM => "sceSslTerm",
         sv::NET_TERM => "sceNetTerm",
@@ -3453,8 +3786,19 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::STORE_CHECKOUT_DIALOG_TERM => "sceStoreCheckoutDialogTerm",
         sv::NP_SNS_FACEBOOK_DIALOG_INIT => "sceNpSnsFacebookDialogInit",
         sv::NP_SNS_FACEBOOK_DIALOG_GET_STATUS => "sceNpSnsFacebookDialogGetStatus",
+        sv::TW_DIALOG_INIT => "sceTwDialogInit",
+        sv::TW_DIALOG_GET_STATUS => "sceTwDialogGetStatus",
         sv::TW_DIALOG_GET_RESULT => "sceTwDialogGetResult",
+        sv::TW_DIALOG_ABORT => "sceTwDialogAbort",
         sv::TW_DIALOG_TERM => "sceTwDialogTerm",
+        sv::GAME_CUSTOM_DATA_DIALOG_INIT => "sceGameCustomDataDialogInit",
+        sv::GAME_CUSTOM_DATA_DIALOG_GET_STATUS => "sceGameCustomDataDialogGetStatus",
+        sv::GAME_CUSTOM_DATA_DIALOG_GET_RESULT => "sceGameCustomDataDialogGetResult",
+        sv::GAME_CUSTOM_DATA_DIALOG_TERM => "sceGameCustomDataDialogTerm",
+        sv::INVITATION_DIALOG_INIT => "sceInvitationDialogInit",
+        sv::INVITATION_DIALOG_GET_STATUS => "sceInvitationDialogGetStatus",
+        sv::INVITATION_DIALOG_GET_RESULT => "sceInvitationDialogGetResult",
+        sv::INVITATION_DIALOG_TERM => "sceInvitationDialogTerm",
         sv::NP_SNS_FACEBOOK_DIALOG_GET_RESULT_LONG_TOKEN => {
             "sceNpSnsFacebookDialogGetResultLongToken"
         }
@@ -3489,6 +3833,7 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::GET_PROCESS_TIME_LOW => "sceKernelGetProcessTimeLow",
         lk::GET_OPEN_PS_ID => "sceKernelGetOpenPsId",
         lk::GET_MODULE_INFO_BY_ADDR => "sceKernelGetModuleInfoByAddr",
+        lk::LOAD_START_MODULE => "sceKernelLoadStartModule",
         lk::CALL_MODULE_EXIT => "sceKernelCallModuleExit",
         lk::AEABI_IDIV0 => "__sce_aeabi_idiv0",
         lk::AEABI_LDIV0 => "__sce_aeabi_ldiv0",
@@ -3659,6 +4004,33 @@ pub fn name(func_nid: u32) -> &'static str {
             "sceNpCommerce2GetGameSkuInfoFromGameProductInfo"
         }
         sv::NP_COMMERCE2_GET_PRICE => "sceNpCommerce2GetPrice",
+        sv::NP_COMMERCE2_GET_GAME_PRODUCT_INFO_FROM_CONTENT_INFO => {
+            "sceNpCommerce2GetGameProductInfoFromContentInfo"
+        }
+        sv::NP_COMMERCE2_GET_CONTENT_RATING_DESCRIPTOR => {
+            "sceNpCommerce2GetContentRatingDescriptor"
+        }
+        sv::NP_COMMERCE2_INIT_GET_CATEGORY_CONTENTS_RESULT => {
+            "sceNpCommerce2InitGetCategoryContentsResult"
+        }
+        sv::NP_COMMERCE2_GET_CATEGORY_INFO_FROM_CONTENT_INFO => {
+            "sceNpCommerce2GetCategoryInfoFromContentInfo"
+        }
+        sv::NP_COMMERCE2_GET_CATEGORY_CONTENTS_CREATE_REQ => {
+            "sceNpCommerce2GetCategoryContentsCreateReq"
+        }
+        sv::NP_COMMERCE2_GET_CATEGORY_CONTENTS_START => "sceNpCommerce2GetCategoryContentsStart",
+        sv::NP_COMMERCE2_GET_CONTENT_RATING_INFO_FROM_GAME_PRODUCT_INFO => {
+            "sceNpCommerce2GetContentRatingInfoFromGameProductInfo"
+        }
+        sv::NP_COMMERCE2_DESTROY_GET_CATEGORY_CONTENTS_RESULT => {
+            "sceNpCommerce2DestroyGetCategoryContentsResult"
+        }
+        sv::NP_COMMERCE2_GET_CATEGORY_INFO => "sceNpCommerce2GetCategoryInfo",
+        sv::NP_COMMERCE2_GET_CATEGORY_CONTENTS_GET_RESULT => {
+            "sceNpCommerce2GetCategoryContentsGetResult"
+        }
+        sv::NP_COMMERCE2_GET_CONTENT_INFO => "sceNpCommerce2GetContentInfo",
         s::GET_FREE_MEMORY_SIZE => "sceKernelGetFreeMemorySize",
         lk::GET_RW_LOCK_INFO => "sceKernelGetRWLockInfo",
         lk::BACKTRACE_SELF => "sceKernelBacktraceSelf",
@@ -3706,8 +4078,29 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::NP_TUS_GET_DATA_ASYNC => "sceNpTusGetDataAsync",
         sv::NP_TUS_SET_DATA_ASYNC => "sceNpTusSetDataAsync",
         sv::NP_TUS_POLL_ASYNC => "sceNpTusPollAsync",
+        sv::NP_TUS_WAIT_ASYNC => "sceNpTusWaitAsync",
         sv::NP_TUS_DELETE_REQUEST => "sceNpTusDeleteRequest",
         sv::NP_TUS_ABORT_REQUEST => "sceNpTusAbortRequest",
+        sv::NP_TUS_DELETE_MULTI_SLOT_DATA_ASYNC => "sceNpTusDeleteMultiSlotDataAsync",
+        sv::NP_TUS_SET_MULTI_SLOT_VARIABLE_VUSER_ASYNC => {
+            "sceNpTusSetMultiSlotVariableVUserAsync"
+        }
+        sv::NP_TUS_SET_DATA => "sceNpTusSetData",
+        sv::NP_TUS_GET_MULTI_SLOT_VARIABLE => "sceNpTusGetMultiSlotVariable",
+        sv::NP_TUS_SET_DATA_VUSER => "sceNpTusSetDataVUser",
+        sv::NP_TUS_GET_DATA => "sceNpTusGetData",
+        sv::NP_TUS_SET_MULTI_SLOT_VARIABLE_VUSER => "sceNpTusSetMultiSlotVariableVUser",
+        sv::NP_TUS_SET_MULTI_SLOT_VARIABLE => "sceNpTusSetMultiSlotVariable",
+        sv::NP_TUS_ADD_AND_GET_VARIABLE_VUSER_ASYNC => {
+            "sceNpTusAddAndGetVariableVUserAsync"
+        }
+        sv::NP_TUS_GET_DATA_VUSER => "sceNpTusGetDataVUser",
+        sv::NP_TSS_GET_DATA => "sceNpTssGetData",
+        sv::NP_TSS_GET_SMALL_STORAGE_ASYNC => "sceNpTssGetSmallStorageAsync",
+        sv::NP_TUS_GET_MULTI_SLOT_VARIABLE_VUSER_ASYNC => {
+            "sceNpTusGetMultiSlotVariableVUserAsync"
+        }
+        sv::NP_TUS_GET_MULTI_SLOT_VARIABLE_VUSER => "sceNpTusGetMultiSlotVariableVUser",
         au::OUT_GET_REST_SAMPLE => "sceAudioOutGetRestSample",
         rudp::INIT => "sceRudpInit",
         rudp::END => "sceRudpEnd",

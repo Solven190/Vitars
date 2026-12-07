@@ -1332,6 +1332,9 @@ pub struct VitaState {
     pub xml: crate::vita::sce_xml::XmlState,
     /// NpCommon/NpBasic/NpCommerce2/Lookup/WordFilter/Near state - see `vita::np`.
     pub np: crate::vita::np::NpState,
+    /// SceLibJson's library state: whether `Initializer::initialize` has run and the
+    /// allocator it was given (see `vita::services::JsonState`).
+    pub json: crate::vita::services::JsonState,
     /// What SceNet / SceHttp / SceSsl were initialised with, and SceLibRudp's objects - see
     /// `vita::net::NetLibs`.
     pub net_libs: crate::vita::net::NetLibs,
