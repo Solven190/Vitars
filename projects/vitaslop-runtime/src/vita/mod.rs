@@ -51,7 +51,7 @@ pub mod voice;
 use crate::host::{GuestCtx, HttpSwitch, VitaState};
 use crate::nid::{
     atomic as at_nid, audio as audio_nid, audiodec as ad_nid, audioin as audioin_nid,
-    avplayer as avp_nid, ctrl as ctrl_nid, dbg as dbg_nid, display as display_nid,
+    avplayer as avp_nid, coredump as cd_nid, ctrl as ctrl_nid, dbg as dbg_nid, display as display_nid,
     fiber as fiber_nid, fios2 as fios2_nid, gxm as gxm_nid, http as http_nid, ime as ime_nid,
     iofilemgr as io_nid, libkernel as lk_nid, livearea as livearea_nid, lwsync as lw_nid,
     net as net_nid, ngs as ngs_nid, np as np_nid, np_party as party_nid, pgf as pgf_nid,
@@ -1705,6 +1705,14 @@ fn dispatch_inner(
         tm_nid::DELETE_MSG_PIPE => cont!(libkernel::msg_pipe_delete(ctx, st)),
         lk_nid::CANCEL_MSG_PIPE => cont!(libkernel::msg_pipe_cancel(ctx, st)),
         lk_nid::BACKTRACE_SELF => cont!(libkernel::backtrace_self(ctx, st)),
+        lk_nid::BACKTRACE => cont!(libkernel::backtrace(ctx, st)),
+        // --- SceCoredump: the crash-handler registration (handlers in `services`).
+        // The handler is recorded, never invoked (see `vita::services`): no
+        // coredump is ever taken here, so the user-data append always reports that
+        // no capture is active.
+        cd_nid::REGISTER_COREDUMP_HANDLER => cont!(services::register_coredump_handler(ctx, st)),
+        cd_nid::UNREGISTER_COREDUMP_HANDLER => cont!(services::unregister_coredump_handler(ctx, st)),
+        cd_nid::WRITE_USER_DATA => cont!(services::write_user_data(ctx, st)),
         lk_nid::GET_RW_LOCK_INFO => cont!(sync::get_rwlock_info(ctx, st)),
         lk_nid::SEND_MSG_PIPE | lk_nid::TRY_SEND_MSG_PIPE => cont!(libkernel::msg_pipe_send(ctx, st)),
         lk_nid::RECEIVE_MSG_PIPE => libkernel::msg_pipe_receive(ctx, st, false),
@@ -1920,6 +1928,8 @@ fn dispatch_inner(
         // --- SceLiveAreaUtil: the gate the title's own package declares. -----------
         livearea_nid::GET_FRAME_REVISION => cont!(livearea::get_frame_revision(ctx, st)),
         livearea_nid::GET_FRAME_USER_DATA => cont!(livearea::get_frame_user_data(ctx, st)),
+        livearea_nid::GET_REVISION => cont!(livearea::get_revision(ctx, st)),
+        livearea_nid::REPLACE_ALL_SYNC => cont!(livearea::replace_all_sync(ctx, st)),
 
         // --- SceIme: the on-screen keyboard, typed from the host's keyboard (see `ime`). ----
         ime_nid::OPEN => cont!(ime::open(ctx, st)),
@@ -2029,6 +2039,7 @@ fn dispatch_inner(
         sv_nid::SSL_TERM => cont!(http::ssl_term(ctx, st)),
         http_nid::SSL_GET_MEMORY_POOL_STATS => cont!(http::ssl_get_memory_pool_stats(ctx, st)),
         http_nid::SSL_LOAD_CERT => cont!(http::ssl_load_cert(ctx, st)),
+        http_nid::SSL_GET_SERIAL_NUMBER => cont!(http::ssl_get_serial_number(ctx, st)),
         http_nid::SSL_SET_SSL_CALLBACK => cont!(http::ssl_set_ssl_callback(ctx, st)),
         http_nid::SSL_GET_SSL_ERROR => cont!(http::ssl_get_ssl_error(ctx, st)),
         http_nid::SSL_UNLOAD_CERT => cont!(http::ssl_unload_cert(ctx, st)),
@@ -2799,11 +2810,19 @@ fn dispatch_inner(
         | sv_nid::APPUTIL_APP_EVENT_PARSE_NP_BASIC_JOINABLE_PRESENCE
         | sv_nid::APPUTIL_APP_EVENT_PARSE_NP_INVITE_MESSAGE
         | sv_nid::APPUTIL_APP_EVENT_PARSE_LIVE_AREA
+        | sv_nid::APPUTIL_APP_EVENT_PARSE_SCREENSHOT_NOTIFICATION
         | sv_nid::APPUTIL_APP_EVENT_PARSE_NP_APP_DATA_MESSAGE => {
             cont!(services::apputil_app_event_parse(ctx, st))
         }
         sv_nid::APPUTIL_SAVEDATA_DATA_REMOVE => cont!(services::apputil_savedata_data_remove(ctx, st)),
         sv_nid::APPUTIL_SAVEDATA_GET_QUOTA => cont!(services::apputil_savedata_get_quota(ctx, st)),
+        // SceAppUtil: the photo library mount (`photo0:`) and the PSP savedata import,
+        // both of which act on real host state - see `services`.
+        sv_nid::APPUTIL_PHOTO_MOUNT => cont!(services::apputil_photo_mount(ctx, st)),
+        sv_nid::APPUTIL_PHOTO_UMOUNT => cont!(services::apputil_photo_umount(ctx, st)),
+        sv_nid::APPUTIL_PSP_SAVE_DATA_LOAD => {
+            cont!(services::apputil_psp_save_data_load(ctx, st))
+        }
         sv_nid::NET_CTL_INET_GET_RESULT | sv_nid::NET_CTL_ADHOC_GET_RESULT => {
             cont!(services::net_ctl_get_result(ctx, st))
         }
@@ -2812,6 +2831,13 @@ fn dispatch_inner(
         sv_nid::APPMGR_LOAD_EXEC => services::appmgr_load_exec(ctx, st),
         sv_nid::SHUTTER_SOUND_PLAY => cont!(services::shutter_sound_play(ctx, st)),
         sv_nid::PHOTO_EXPORT_FROM_DATA => cont!(services::photo_export_from_data(ctx, st)),
+        sv_nid::PHOTO_EXPORT_FROM_FILE => cont!(services::photo_export_from_file(ctx, st)),
+        sv_nid::PHOTO_EXPORT_IS_AVAILABLE_FROM_DATA => {
+            cont!(services::photo_export_is_available_from_data(ctx, st))
+        }
+        sv_nid::PHOTO_EXPORT_IS_AVAILABLE_FROM_FILE => {
+            cont!(services::photo_export_is_available_from_file(ctx, st))
+        }
         // SceNp, offline: see the module's own section for why each of these reports
         // signed-out rather than fabricating an account, a ticket or a friend list.
         sv_nid::NP_GET_SERVICE_STATE => cont!(services::np_get_service_state(ctx, st)),
@@ -2825,6 +2851,18 @@ fn dispatch_inner(
             cont!(services::np_basic_presence_ok(ctx, st))
         }
         sv_nid::NP_AUTH_DESTROY_REQUEST => cont!(services::np_auth_destroy_request(ctx, st)),
+        sv_nid::NP_SNS_FACEBOOK_CREATE_REQUEST => {
+            cont!(services::np_sns_facebook_create_request(ctx, st))
+        }
+        sv_nid::NP_SNS_FACEBOOK_DELETE_REQUEST => {
+            cont!(services::np_sns_facebook_delete_request(ctx, st))
+        }
+        sv_nid::NP_SNS_FACEBOOK_ABORT_REQUEST => {
+            cont!(services::np_sns_facebook_abort_request(ctx, st))
+        }
+        sv_nid::NP_SNS_FACEBOOK_GET_LONG_ACCESS_TOKEN => {
+            cont!(services::np_sns_facebook_get_long_access_token(ctx, st))
+        }
         sv_nid::NP_AUTH_CREATE_START_REQUEST
         | sv_nid::NP_AUTH_GET_TICKET
         | sv_nid::NP_AUTH_GET_TICKET_PARAM
@@ -2908,6 +2946,9 @@ fn dispatch_inner(
         }
         sv_nid::APPUTIL_SAVEDATA_SLOT_DELETE => {
             cont!(services::apputil_savedata_slot_delete(ctx, st))
+        }
+        sv_nid::APPUTIL_SAVEDATA_SLOT_SEARCH => {
+            cont!(services::apputil_savedata_slot_search(ctx, st))
         }
         sv_nid::APPUTIL_SAVE_SAFE_MEMORY => cont!(services::apputil_safe_memory(ctx, st, true)),
         sv_nid::APPUTIL_LOAD_SAFE_MEMORY => cont!(services::apputil_safe_memory(ctx, st, false)),
@@ -2994,6 +3035,7 @@ fn dispatch_inner(
         // SceAudiodec: a movie's sound. Every one of these is synchronous - the decoding
         // itself happened when the demuxer handed the unit over, so nothing here waits.
         avp_nid::INIT => cont!(avplayer::init(ctx, st)),
+        avp_nid::POST_INIT => cont!(avplayer::post_init(ctx, st)),
         avp_nid::ADD_SOURCE => cont!(avplayer::add_source(ctx, st)),
         avp_nid::START => cont!(avplayer::start(ctx, st)),
         avp_nid::STOP => cont!(avplayer::stop(ctx, st)),
@@ -3383,11 +3425,15 @@ fn dispatch_inner(
         // skipped step: the same position as the Razor packet above.
         | sv_nid::ULOBJ_DBG_REGISTER
         | sv_nid::ULOBJ_DBG_UNREGISTER
-        // SceScreenShot: nothing to capture off-console.
+        // SceScreenShot: nothing to capture off-console, and no screenshot event for
+        // the notification arm to deliver - the user takes Android screenshots, not
+        // Vita ones, and `sceAppUtilReceiveAppEvent` never delivers one either.
         | sv_nid::SCREENSHOT_DISABLE
         | sv_nid::SCREENSHOT_ENABLE
         | sv_nid::SCREENSHOT_SET_PARAM
         | sv_nid::SCREENSHOT_SET_OVERLAY_IMAGE
+        | sv_nid::SCREENSHOT_ENABLE_NOTIFICATION
+        | sv_nid::SCREENSHOT_CAPTURE
         // SceNpTrophy init/term and handle lifetime: a handle only scopes an async
         // operation, and every query here completes synchronously, so there is nothing
         // for destroy/abort to cancel.
@@ -3453,6 +3499,7 @@ fn dispatch_inner(
         | sv_nid::NP_COMMERCE2_CREATE_SESSION_CREATE_REQ
         | sv_nid::NP_COMMERCE2_CREATE_SESSION_START
         | sv_nid::NP_SNS_FACEBOOK_INIT
+        | sv_nid::NP_SNS_FACEBOOK_TERM
         // Device services: motion sampling, ad-hoc power/config. LOCATION_INIT moved
         // out of this group when SceLibLocation got a real implementation - it now has
         // a dedicated arm above, alongside the rest of its family.
@@ -3586,6 +3633,13 @@ fn dispatch_inner(
         sv_nid::STORE_CHECKOUT_DIALOG_TERM => cont!(services::dialog_term(ctx, st, services::DialogFamily::StoreCheckout)),
         sv_nid::NP_SNS_FACEBOOK_DIALOG_INIT => cont!(services::dialog_init(ctx, st, services::DialogFamily::NpSnsFacebook)),
         sv_nid::NP_SNS_FACEBOOK_DIALOG_GET_STATUS => cont!(services::dialog_get_status(ctx, st, services::DialogFamily::NpSnsFacebook)),
+        // The Twitter share dialog, in the same shape: no account and no network, so
+        // it completes with nothing posted, and its result struct - whose layout is
+        // unpublished - is left as the caller prepared it.
+        sv_nid::TW_DIALOG_GET_RESULT => cont!(services::dialog_ok(ctx, st)),
+        sv_nid::TW_DIALOG_TERM => {
+            cont!(services::dialog_term(ctx, st, services::DialogFamily::TwDialog))
+        }
         // The unnamed terms-acceptance family (see `services::DialogFamily::UnnamedTerms`).
         // Its ABORT does not close it: the caller keeps polling for FINISHED after aborting
         // and treats every other status as "poll again", so a close would read as NONE

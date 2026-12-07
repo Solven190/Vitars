@@ -627,6 +627,26 @@ impl VitaState {
         }
     }
 
+    /// A thread's stack bounds `(base, top)`, for a host call that must walk the stack
+    /// itself (`sceKernelBacktrace`). `thid` 0 means the calling thread. A created
+    /// thread's bounds come off its record; the initial thread has no record, and its
+    /// stack is the reserve at the top of the guest region (see
+    /// [`Self::MAIN_STACK_RESERVE_BYTES`]). `None` is an unknown thread id.
+    pub fn thread_stack_bounds(&self, thid: i32) -> Option<(u32, u32)> {
+        let thid = if thid == 0 { self.current } else { thid };
+        if let Some(t) = self.threads.iter().find(|t| t.uid == thid) {
+            Some((t.stack.0, t.stack.0.wrapping_add(t.stack.1)))
+        } else if thid == MAIN_THID {
+            let top = self.base.wrapping_add(self.mem_bytes);
+            Some((
+                top.wrapping_sub(Self::MAIN_STACK_RESERVE_BYTES),
+                top,
+            ))
+        } else {
+            None
+        }
+    }
+
     /// Everything `sceKernelGetThreadInfo` reports that this kernel models:
     /// `(name, attr, status, entry, stack base, stack size, init priority, current
     /// priority, cpu affinity, exit status)`. `thid` 0 means the calling thread.

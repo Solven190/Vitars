@@ -296,6 +296,23 @@ pub(super) fn init(ctx: &mut GuestCtx, st: &mut VitaState, data: Ptr) -> i32 {
     }
 }
 
+/// int sceAvPlayerPostInit(SceAvPlayerHandle handle, SceAvPlayerPostInitData *data)
+///
+/// Apply the advanced parameters - demux buffer size, per-codec thread setup, the
+/// HTTP/SSL contexts for a streamed source - to a player `sceAvPlayerInit` created.
+/// The parameter block's layout is unpublished for this library (it is in neither
+/// the SDK header nor the reference), so its fields are not read: there is no
+/// decoder of this engine's own to apply them to. The handle is validated like
+/// every other player call, and an unknown one reports the library's own error.
+#[hostcall]
+pub(super) fn post_init(st: &mut VitaState, handle: i32, _data: Ptr) -> i32 {
+    if st.avplayers.get(handle).is_none() {
+        ERROR_INVALID_PARAM
+    } else {
+        0
+    }
+}
+
 /// Open and parse a movie on the engine's own file system.
 fn open_source(st: &mut VitaState, path: &str) -> Result<Source, String> {
     const SCE_O_RDONLY: u32 = 0x0001;

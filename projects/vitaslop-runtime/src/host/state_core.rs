@@ -154,6 +154,8 @@ impl VitaState {
             gxm_mappings: std::collections::BTreeMap::new(),
             render_targets: RenderTargets::default(),
             photo_exports: 0,
+            photo_mounted: false,
+            coredump_handler: None,
             net: NetState::default(),
             motion: Default::default(),
             power: Default::default(),

@@ -767,6 +767,8 @@ const SCE_SSL_ERROR_BEFORE_INIT: i32 = 0x8043_5001u32 as i32;
 const SCE_SSL_ERROR_ALREADY_INITED: i32 = 0x8043_5020u32 as i32;
 /// `SCE_SSL_ERROR_INVALID_VALUE` (`psp2/libssl.h`).
 const SCE_SSL_ERROR_INVALID_VALUE: i32 = 0x8043_51FEu32 as i32;
+/// `SCE_SSL_ERROR_NOT_FOUND` (`psp2/libssl.h`): the object asked for does not exist.
+const SCE_SSL_ERROR_NOT_FOUND: i32 = 0x8043_5025u32 as i32;
 
 /// Record a library's pool at init: the pool size, or `already` when one is live.
 fn pool_init(slot: &mut Option<u32>, pool_size: u32, already: i32) -> i32 {
@@ -839,6 +841,32 @@ pub(super) fn ssl_get_memory_pool_stats(ctx: &mut GuestCtx, st: &mut VitaState, 
             write_pool_stats(ctx, out.addr(), pool);
             0
         }
+    }
+}
+
+/// int sceSslGetSerialNumber(SceSslCert *sslCert, const char **sboData,
+///                             unsigned *sboLen)
+///
+/// The serial number of a certificate, as a binary blob plus its length
+/// (`psp2/libssl.h`). There is no certificate store here - [`ssl_load_cert`]
+/// accepts certs and keeps none, because no handshake ever happens - so no
+/// certificate can ever be found, and the call reports NOT_FOUND rather than
+/// returning success with nothing written: the caller reads `*sboData` /
+/// `*sboLen` back, and a success with unwritten out-params would hand it
+/// uninitialized data. The pool and argument checks come first, in the same
+/// order as [`ssl_get_memory_pool_stats`].
+#[hostcall]
+pub(super) fn ssl_get_serial_number(
+    _ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    cert: Ptr,
+    _sbo_data: Ptr,
+    _sbo_len: Ptr,
+) -> i32 {
+    match st.net_libs.ssl_pool {
+        None => SCE_SSL_ERROR_BEFORE_INIT,
+        Some(_) if cert.is_null() => SCE_SSL_ERROR_INVALID_VALUE,
+        Some(_) => SCE_SSL_ERROR_NOT_FOUND,
     }
 }
 
@@ -1448,5 +1476,26 @@ mod tests {
         assert_eq!(r.call(http_init, &[0x1000]), 0, "init again after term");
         assert_eq!(r.call(ssl_term, &[]), 0);
         assert_eq!(r.call(ssl_term, &[]), 0, "teardown without an init succeeds");
+    }
+
+    /// A serial number needs a certificate, and there is no certificate store:
+    /// before init the pool error, with a null cert the argument error, and with a
+    /// cert the not-found - never a success with unwritten out-params.
+    #[test]
+    fn ssl_serial_number_needs_a_cert_that_does_not_exist() {
+        let mut r = Run::new();
+        assert_eq!(
+            r.call(ssl_get_serial_number, &[0x100, 0x200, 0x204]),
+            SCE_SSL_ERROR_BEFORE_INIT
+        );
+        assert_eq!(r.call(ssl_init, &[0x2_8000]), 0);
+        assert_eq!(
+            r.call(ssl_get_serial_number, &[0, 0x200, 0x204]),
+            SCE_SSL_ERROR_INVALID_VALUE
+        );
+        assert_eq!(
+            r.call(ssl_get_serial_number, &[0x100, 0x200, 0x204]),
+            SCE_SSL_ERROR_NOT_FOUND
+        );
     }
 }

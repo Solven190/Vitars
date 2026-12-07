@@ -367,6 +367,12 @@ pub(super) enum DialogFamily {
     /// so it opens, completes, and reports NOTHING ACCEPTED (see
     /// [`unnamed_terms_dialog_get_result`]), the answer a person declining gives.
     UnnamedTerms = 12,
+    /// The Twitter share dialog - "post this to Twitter". It needs an account, a network
+    /// and a person to confirm the post, none of which are here, so it opens and closes
+    /// with nothing posted, the same shape as the Facebook dialog beside it. Its result
+    /// struct is unpublished (no header declares it), so `GetResult` leaves the caller's
+    /// struct as prepared - see [`dialog_ok`].
+    TwDialog = 13,
 }
 
 /// `int SceCommonDialog_D1858A78(result *)` - the [`DialogFamily::UnnamedTerms`] result read.
@@ -2102,6 +2108,158 @@ pub(super) fn apputil_savedata_slot_delete(
     }
 }
 
+/// `SceAppUtilSaveDataSlotSearchCond` layout (the reference implementation's
+/// `app_util.h`): `type` @0, `from` @4, `range` @8,
+/// `key` @12 (sort key, ignored - see below), `order` @16 (ignored), `reserved`
+/// @20. 52 bytes.
+const SLOT_SEARCH_COND_TYPE_OFF: u32 = 0;
+const SLOT_SEARCH_COND_FROM_OFF: u32 = 4;
+const SLOT_SEARCH_COND_RANGE_OFF: u32 = 8;
+/// `SceAppUtilSlotSearchResult` layout (same source): `hitNum` @0, `slotList` @4,
+/// `reserved` @8. 40 bytes.
+const SLOT_SEARCH_RESULT_HIT_NUM_OFF: u32 = 0;
+const SLOT_SEARCH_RESULT_SLOT_LIST_OFF: u32 = 4;
+/// `SceAppUtilSaveDataSlot` layout (same source): `id` @0, `status` @4,
+/// `userParam` @8, `emptyParam` @12. 16 bytes.
+const SAVE_DATA_SLOT_SIZE: u32 = 16;
+const SAVE_DATA_SLOT_ID_OFF: u32 = 0;
+const SAVE_DATA_SLOT_STATUS_OFF: u32 = 4;
+const SAVE_DATA_SLOT_USER_PARAM_OFF: u32 = 8;
+const SAVE_DATA_SLOT_EMPTY_PARAM_OFF: u32 = 12;
+/// `SceAppUtilWorkBuffer` layout (same source): `buf` @0, `bufSize` @4,
+/// `reserved` @8. 40 bytes.
+const SLOT_SEARCH_WORK_BUF_OFF: u32 = 0;
+/// `SceAppUtilSaveDataSlotParam` offsets the search reads back (vitasdk
+/// `psp2/apputil.h`, asserted 0x34C): `status` @0, `userParam` @772.
+const SLOT_PARAM_STATUS_OFF: usize = 0;
+const SLOT_PARAM_USER_PARAM_OFF: usize = 772;
+/// `SCE_APPUTIL_SAVEDATA_SLOT_SEARCH_TYPE_EXIST_SLOT` / `_EMPTY_SLOT`
+/// (the reference implementation's `app_util.h`): match slots that exist, or slots that do not.
+const SLOT_SEARCH_TYPE_EXIST_SLOT: u32 = 0;
+const SLOT_SEARCH_TYPE_EMPTY_SLOT: u32 = 1;
+
+/// int sceAppUtilSaveDataSlotSearch(SceAppUtilWorkBuffer *workBuf,
+///     const SceAppUtilSaveDataSlotSearchCond *cond, SceAppUtilSlotSearchResult *result,
+///     const SceAppUtilMountPoint *mountPoint)
+///
+/// Find save slots in `[cond->from, cond->from + cond->range)`: existing ones, or
+/// empty ones, depending on `cond->type`. The lookup is real - each slot's
+/// existence is the in-memory savedata store's, and an existing slot's `status`
+/// and `userParam` are read back off the param blob the title stored at create
+/// time, so a search after a create finds what was just created. The shape is
+/// the reference implementation's `sceAppUtilSaveDataSlotSearch`: a NULL
+/// condition or result is a parameter error; a work buffer supplies the slot
+/// list (and is written back into the result); every scanned slot is
+/// pre-initialised to `id = -1` at its relative index, hits are compacted from
+/// the front at `hitNum`, and the count is written back. Two deliberate
+/// differences from that implementation: the mount point is honoured, not
+/// ignored - the rest of this family namespaces slots by mount, so a search
+/// must look in the mount it was asked about - and sorting is not attempted
+/// (the reference logs the same gap): hits come back in slot-id order, which is the
+/// order a title that never asked for a sort sees.
+#[hostcall]
+pub(super) fn apputil_savedata_slot_search(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    work_buf: Ptr,
+    cond: Ptr,
+    result: Ptr,
+    mount: Ptr,
+) -> i32 {
+    if cond.is_null() || result.is_null() {
+        SCE_APPUTIL_ERROR_PARAMETER
+    } else {
+        let mount_name = read_mount_name(ctx, mount);
+        let search_type = ctx.read_u32(cond.addr() + SLOT_SEARCH_COND_TYPE_OFF);
+        let from = ctx.read_u32(cond.addr() + SLOT_SEARCH_COND_FROM_OFF);
+        let range = ctx.read_u32(cond.addr() + SLOT_SEARCH_COND_RANGE_OFF);
+        let mut slot_list = ctx.read_u32(result.addr() + SLOT_SEARCH_RESULT_SLOT_LIST_OFF);
+        if !work_buf.is_null() {
+            slot_list = ctx.read_u32(work_buf.addr() + SLOT_SEARCH_WORK_BUF_OFF);
+            ctx.write_u32(
+                result.addr() + SLOT_SEARCH_RESULT_SLOT_LIST_OFF,
+                slot_list,
+            );
+        }
+        ctx.write_u32(result.addr() + SLOT_SEARCH_RESULT_HIT_NUM_OFF, 0);
+        let mut hit_num: u32 = 0;
+        let end = from as u64 + range as u64;
+        let mut i = from as u64;
+        while i < end {
+            let slot_id = i as u32;
+            // Pre-initialise this slot's entry at its RELATIVE index, before the
+            // existence test: a slot that is neither a hit nor scanned yet reads as
+            // "no slot here", never as a stale entry from an earlier search.
+            if slot_list != 0 {
+                let at = slot_list + ((i - from as u64) as u32) * SAVE_DATA_SLOT_SIZE;
+                ctx.write_u32(at + SAVE_DATA_SLOT_ID_OFF, u32::MAX);
+                ctx.write_u32(at + SAVE_DATA_SLOT_STATUS_OFF, 0);
+                ctx.write_u32(at + SAVE_DATA_SLOT_USER_PARAM_OFF, 0);
+                ctx.write_u32(at + SAVE_DATA_SLOT_EMPTY_PARAM_OFF, 0);
+            }
+            let exists = st.savedata_slot_exists(&mount_name, slot_id);
+            let hit = match search_type {
+                SLOT_SEARCH_TYPE_EXIST_SLOT => exists,
+                SLOT_SEARCH_TYPE_EMPTY_SLOT => !exists,
+                _ => false,
+            };
+            if hit {
+                if slot_list != 0 {
+                    let at = slot_list + hit_num * SAVE_DATA_SLOT_SIZE;
+                    ctx.write_u32(at + SAVE_DATA_SLOT_ID_OFF, slot_id);
+                    if exists {
+                        let param = st.savedata_slot_get(&mount_name, slot_id);
+                        let (status, user_param) = match param {
+                            Some(bytes) => (
+                                read_slot_param_word(&bytes, SLOT_PARAM_STATUS_OFF),
+                                read_slot_param_word(&bytes, SLOT_PARAM_USER_PARAM_OFF),
+                            ),
+                            None => (0, 0),
+                        };
+                        ctx.write_u32(at + SAVE_DATA_SLOT_STATUS_OFF, status);
+                        ctx.write_u32(at + SAVE_DATA_SLOT_USER_PARAM_OFF, user_param);
+                    }
+                }
+                hit_num += 1;
+            }
+            i += 1;
+        }
+        ctx.write_u32(result.addr() + SLOT_SEARCH_RESULT_HIT_NUM_OFF, hit_num);
+        0
+    }
+}
+
+/// int sceAppUtilPspSaveDataLoad(...)
+///
+/// Import a PSP savedata into the title. The prototype is unpublished - it is in
+/// neither the SDK headers nor the reference - and the one call observed carries a
+/// single pointer in `r0` to a zeroed block, with the other registers holding no
+/// readable argument. The block's layout is therefore not read or written through:
+/// writing through a guessed layout could corrupt guest memory, for the same reason
+/// the Facebook request calls write nothing through their unpublished shapes.
+///
+/// What the call can honestly answer is the lookup itself, and here it finds
+/// nothing: this engine holds no PSP savedata - there is no PSP emulator and no
+/// import path, so no PSP save can ever be present for any title. The family's
+/// "that save isn't there" code is the answer, and on hardware it is the normal
+/// outcome for a player with no PSP save of the title, which is the path a title
+/// that imports one is written to take.
+#[hostcall]
+pub(super) fn apputil_psp_save_data_load(_st: &mut VitaState, _data: Ptr) -> i32 {
+    SCE_APPUTIL_ERROR_SAVEDATA_SLOT_NOT_FOUND
+}
+
+/// One word out of a stored save-slot param blob, or 0 past its end. The store
+/// only ever holds `SAVEDATA_SLOT_PARAM_SIZE` blobs, so the fallback is for a
+/// blob a future writer stores short, not for a case that happens today.
+fn read_slot_param_word(bytes: &[u8], off: usize) -> u32 {
+    bytes
+        .get(off..off + 4)
+        .and_then(|w| w.try_into().ok())
+        .map(u32::from_le_bytes)
+        .unwrap_or(0)
+}
+
 /// `SceAppUtilSaveDataFile` layout (psp2/apputil.h). `offset` is a 64-bit `SceOff`
 /// 8-byte-aligned after the three leading words, so the struct is 64 bytes:
 ///   filePath*(0) buf*(4) bufSize(8) pad(12) offset:u64(16) mode(24) progDelta(28)
@@ -3391,6 +3549,58 @@ pub(super) fn shutter_sound_play(_st: &mut VitaState, _kind: i32) -> i32 {
     0
 }
 
+/// SCE_APPUTIL_ERROR_NOT_MOUNTED: the device was asked to unmount while not mounted.
+const SCE_APPUTIL_ERROR_NOT_MOUNTED: i32 = 0x8010_0604u32 as i32;
+
+/// int sceAppUtilPhotoMount(void)
+///
+/// Mount the photo library as `photo0:`, so the title can browse the photos in it.
+/// The library here is the host file store itself (see [`photo_export_store`], which
+/// writes `photo0:/...` paths into it), so the device is always present and the
+/// mount always succeeds; mounting twice is a no-op rather than an error, the flag
+/// is simply set again.
+#[hostcall]
+pub(super) fn apputil_photo_mount(st: &mut VitaState) -> i32 {
+    st.photo_mounted = true;
+    0
+}
+
+/// int sceAppUtilPhotoUmount(void)
+///
+/// Unmount the photo library. A title that unmounts twice is told the second time:
+/// with nothing mounted there is nothing to unmount, and the family's own code for
+/// it is the answer.
+#[hostcall]
+pub(super) fn apputil_photo_umount(st: &mut VitaState) -> i32 {
+    if std::mem::replace(&mut st.photo_mounted, false) {
+        0
+    } else {
+        SCE_APPUTIL_ERROR_NOT_MOUNTED
+    }
+}
+
+/// Store exported image bytes in the console's photo library and hand the path
+/// back through `out_path`. Shared by [`photo_export_from_data`] and
+/// [`photo_export_from_file`]: both land in `photo0:/exportNNNN.jpg`, numbered per
+/// export so a second one does not silently replace the first.
+fn photo_export_store(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    bytes: Vec<u8>,
+    out_path: Ptr,
+    out_path_size: u32,
+) -> i32 {
+    let path = format!("photo0:/export{:04}.jpg", st.next_photo_export_index());
+    st.add_file(&path, bytes);
+    if !out_path.is_null() && out_path_size > 1 {
+        let mut buf = path.into_bytes();
+        buf.truncate(out_path_size as usize - 1);
+        buf.push(0);
+        ctx.write_bytes(out_path.addr(), &buf);
+    }
+    0
+}
+
 /// int scePhotoExportFromData(const void *photodata, SceSize photodataSize,
 ///     const ScePhotoExportParam *param, void *workMemory, void *cancelCb,
 ///     void *userdata, char *outPath, SceSize outPathSize)
@@ -3417,17 +3627,188 @@ pub(super) fn photo_export_from_data(
         SCE_APPUTIL_ERROR_PARAMETER
     } else {
         let bytes = ctx.read_bytes(photodata.addr(), photodata_size as usize);
-        // Numbered per export, so a second one does not silently replace the first.
-        let path = format!("photo0:/export{:04}.jpg", st.next_photo_export_index());
-        st.add_file(&path, bytes);
-        if !out_path.is_null() && out_path_size > 1 {
-            let mut buf = path.into_bytes();
-            buf.truncate(out_path_size as usize - 1);
-            buf.push(0);
-            ctx.write_bytes(out_path.addr(), &buf);
+        photo_export_store(ctx, st, bytes, out_path, out_path_size)
+    }
+}
+
+/// int scePhotoExportFromFile(const char *path,
+///     const ScePhotoExportParam *param, void *workMemory, void *cancelCb,
+///     void *userdata, char *outPath, SceSize outPathSize)
+///
+/// The file spelling of [`photo_export_from_data`]: export the image at a guest
+/// path into the photo library. The source is read, not moved - an export copies
+/// into the library, it does not take the file away from the title. A path that
+/// names nothing reports the family's parameter error: no photo-export-specific
+/// "not found" code is established anywhere, and the title reads a failed export
+/// the same way either way.
+#[hostcall]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn photo_export_from_file(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    path: Ptr,
+    _param: Ptr,
+    _work_memory: Ptr,
+    _cancel_cb: Ptr,
+    _userdata: Ptr,
+    out_path: Ptr,
+    out_path_size: u32,
+) -> i32 {
+    if path.is_null() {
+        SCE_APPUTIL_ERROR_PARAMETER
+    } else {
+        let name = ctx.read_cstr(path.addr(), 256);
+        match st.read_file(&name) {
+            Some(bytes) => photo_export_store(ctx, st, bytes, out_path, out_path_size),
+            None => SCE_APPUTIL_ERROR_PARAMETER,
         }
+    }
+}
+
+/// Whether bytes start with a JPEG or PNG magic: the two image formats the
+/// photo library accepts. Anything else is not an exportable photo, whatever
+/// its extension claims.
+fn is_exportable_image(bytes: &[u8]) -> bool {
+    const JPEG_SOI: &[u8] = &[0xFF, 0xD8, 0xFF];
+    const PNG_SIG: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    bytes.starts_with(JPEG_SOI) || bytes.starts_with(PNG_SIG)
+}
+
+/// int scePhotoExportIsAvailableFromData(const void *photodata, SceSize photodataSize)
+/// int scePhotoExportIsAvailableFromFile(const char *path)
+///
+/// Whether a photo CAN be exported - the gate a title checks before offering its
+/// share action.
+///
+/// >>> THE RETURN CONVENTION IS UNVERIFIED. No published header declares these
+/// two (vitasdk's `photoexport.h` has only the `From*` pair), and no reference
+/// implements them - both are bare stubs elsewhere. The "Is" in the name is the
+/// only evidence, and it points at a boolean predicate (1 = available, 0 = not),
+/// so that is what they return: 1 when the source exists and starts with a JPEG
+/// or PNG magic, 0 otherwise. If the real convention were an error code, the
+/// values would read backwards - but either way the game keeps running, and the
+/// availability test itself is real either way.
+#[hostcall]
+pub(super) fn photo_export_is_available_from_data(
+    ctx: &mut GuestCtx,
+    _st: &mut VitaState,
+    photodata: Ptr,
+    photodata_size: u32,
+) -> i32 {
+    if photodata.is_null() || photodata_size == 0 {
+        0
+    } else {
+        let head = ctx.read_bytes(photodata.addr(), (photodata_size as usize).min(8));
+        i32::from(is_exportable_image(&head))
+    }
+}
+
+/// See [`photo_export_is_available_from_data`] for the return convention.
+#[hostcall]
+pub(super) fn photo_export_is_available_from_file(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    path: Ptr,
+) -> i32 {
+    if path.is_null() {
+        0
+    } else {
+        let name = ctx.read_cstr(path.addr(), 256);
+        match st.read_file(&name) {
+            Some(bytes) => i32::from(is_exportable_image(&bytes)),
+            None => 0,
+        }
+    }
+}
+
+// --- SceCoredump: the crash-handler registration a title makes at boot --------
+//
+// The signatures and error codes are `psp2/coredump.h` /
+// `psp2/coredump_nounlink.h` (vitasdk). The registration itself is real state:
+// the handler, its stack size and its argument are kept on [`VitaState`], so a
+// second register reports "already registered" and an unregister with nothing
+// registered reports "none registered", exactly as the header documents. The
+// handler is never INVOKED here - no coredump is ever taken, so no capture is
+// ever active and `sceCoredumpWriteUserData` always reports that (see below),
+// rather than pretending bytes were appended to a dump that does not exist.
+
+/// `SCE_COREDUMP_ERROR_INVALID` (`psp2/coredump.h`): invalid handler, stack size
+/// or handler argument, or failure to allocate the handler stack.
+const SCE_COREDUMP_ERROR_INVALID: i32 = 0x800A_0000u32 as i32;
+/// `SCE_COREDUMP_ERROR_NO_HANDLER` (`psp2/coredump.h`): no handler is registered.
+const SCE_COREDUMP_ERROR_NO_HANDLER: i32 = 0x800A_0001u32 as i32;
+/// `SCE_COREDUMP_ERROR_ALREADY_REGISTERED` (`psp2/coredump.h`): a handler is
+/// already registered for this process.
+const SCE_COREDUMP_ERROR_ALREADY_REGISTERED: i32 = 0x800A_0002u32 as i32;
+/// `SCE_COREDUMP_ERROR_NO_USER_DATA` (`psp2/coredump_nounlink.h`): no user-data
+/// capture is active.
+const SCE_COREDUMP_ERROR_NO_USER_DATA: i32 = 0x800A_0003u32 as i32;
+
+/// Smallest stack the handler thread may be given (`psp2/coredump.h`).
+const COREDUMP_HANDLER_MIN_STACK: u32 = 0x1000;
+
+/// int sceCoredumpRegisterCoredumpHandler(SceCoredumpHandler handler,
+///     SceSize stack_size, void *handler_arg)
+///
+/// Register the callback that appends application data to a coredump. The
+/// handler runs on a dedicated user thread with the requested stack; FW 3.60
+/// waits up to three seconds for it, the target is suspended while it runs, and
+/// the callback must not issue ordinary system calls.
+///
+/// The handler is recorded, not run: a coredump is a crash path, and this engine
+/// takes none. What the title can observe - the registration itself, the
+/// double-register refusal, the unregister - is all modelled. A non-NULL
+/// `handler_arg` is probed for exactly 4 readable bytes at registration time, as
+/// the header documents; an unreadable one refuses the registration.
+#[hostcall]
+pub(super) fn register_coredump_handler(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    handler: Ptr,
+    stack_size: u32,
+    handler_arg: Ptr,
+) -> i32 {
+    if handler.is_null()
+        || stack_size < COREDUMP_HANDLER_MIN_STACK
+        || (!handler_arg.is_null() && ctx.read_bytes(handler_arg.addr(), 4).len() != 4)
+    {
+        SCE_COREDUMP_ERROR_INVALID
+    } else if st.coredump_handler.is_some() {
+        SCE_COREDUMP_ERROR_ALREADY_REGISTERED
+    } else {
+        st.coredump_handler = Some((handler.addr(), stack_size, handler_arg.addr()));
         0
     }
+}
+
+/// int sceCoredumpUnregisterCoredumpHandler(void)
+///
+/// Drop the registered handler. With nothing registered the call reports so
+/// rather than succeeding: a title that unregisters twice is told the second
+/// time, as on hardware.
+#[hostcall]
+pub(super) fn unregister_coredump_handler(st: &mut VitaState) -> i32 {
+    if st.coredump_handler.take().is_some() {
+        0
+    } else {
+        SCE_COREDUMP_ERROR_NO_HANDLER
+    }
+}
+
+/// int sceCoredumpWriteUserData(const void *data, SceSize size)
+///
+/// Append bytes to the current coredump's user-data section, from inside a
+/// `SceCoredumpHandler`. All calls by one handler share a 0x4000-byte buffer, and
+/// a call that does not fit appends only what fits.
+///
+/// No coredump path ever runs here, so no user-data capture is ever active, and
+/// this always reports that - the header's own error for the case. Returning a
+/// byte count would claim bytes were appended to a dump that was never taken.
+/// The arguments are not even read: with no capture there is nothing to append
+/// to, whatever they point at.
+#[hostcall]
+pub(super) fn write_user_data(_st: &mut VitaState) -> i32 {
+    SCE_COREDUMP_ERROR_NO_USER_DATA
 }
 
 // --- SceNp: the offline account surface ---------------------------------------
@@ -3533,6 +3914,67 @@ pub(super) fn np_auth_signed_out(_st: &mut VitaState) -> i32 {
 /// is the manager's, so is the code.
 #[hostcall]
 pub(super) fn np_activity_post_status(_st: &mut VitaState) -> i32 {
+    NP_MANAGER_ERROR_SIGNOUT
+}
+
+// --- SceNpSnsFacebook: the programmatic share requests ------------------------
+//
+// The Facebook share API is the request half of the sharing the dialog half
+// already covers (`DialogFamily::NpSnsFacebook`): a title that linked an account
+// through the dialog creates a request, fetches a token for it, and posts. The
+// request/response SHAPES are unpublished - no header declares them, no reference
+// implements them, and the one public inventory that lists them says outright that
+// no credible prototypes were found - so no out-parameter is ever written here:
+// writing through a guessed layout could corrupt guest memory. What is modelled
+// is the lifecycle a title can observe without one: request ids are allocated and
+// tracked, dropping one forgets it, and the token fetch reports signed-out,
+// because there is no linked account to fetch a token for. The Facebook library
+// has no error block of its own; the missing account is the manager's, so is the
+// code - the same reasoning as [`np_activity_post_status`].
+
+/// int sceNpSnsFacebookCreateRequest(...)
+///
+/// Allocate a share request and hand back its id. Local handle setup, in the
+/// same shape as the commerce context creation: it succeeds, because nothing
+/// about creating the handle needs an account or a network.
+#[hostcall]
+pub(super) fn np_sns_facebook_create_request(st: &mut VitaState) -> i32 {
+    st.np.facebook_create_request() as i32
+}
+
+/// int sceNpSnsFacebookDeleteRequest(SceNpSnsFacebookRequestId requestId)
+///
+/// Drop a request. The id is forgotten; dropping one that was never issued, or
+/// already dropped, is not an error - there is no established code for it, and
+/// the request is gone either way.
+#[hostcall]
+pub(super) fn np_sns_facebook_delete_request(st: &mut VitaState, request_id: u32) -> i32 {
+    st.np.facebook_drop_request(request_id);
+    0
+}
+
+/// int sceNpSnsFacebookAbortRequest(SceNpSnsFacebookRequestId requestId)
+///
+/// Cancel a request that is still in flight. With no network there is nothing in
+/// flight - a request here is only an id in the set - so cancelling it is the same
+/// observable act as deleting it: the id is forgotten. An id that was never issued,
+/// or already dropped, is not an error, for the same reason as the delete above.
+#[hostcall]
+pub(super) fn np_sns_facebook_abort_request(st: &mut VitaState, request_id: u32) -> i32 {
+    st.np.facebook_drop_request(request_id);
+    0
+}
+
+/// int sceNpSnsFacebookGetLongAccessToken(...)
+///
+/// The long-lived access token for a linked Facebook account. No account is
+/// linked - the dialog half of this library completes with nothing chosen - so
+/// there is no token to fetch, and the call reports signed-out. The
+/// out-parameters are left exactly as the caller prepared them: their layout is
+/// unpublished, so nothing can be written safely, and a zeroed caller buffer
+/// reads as "no token", which is the truth here.
+#[hostcall]
+pub(super) fn np_sns_facebook_get_long_access_token(_st: &mut VitaState) -> i32 {
     NP_MANAGER_ERROR_SIGNOUT
 }
 
@@ -4115,5 +4557,94 @@ mod unnamed_terms_dialog_tests {
         assert_eq!(b[0x20C], 0xAA, "nothing past the established words");
         assert_eq!(call(&mut st, &mut b, sv::COMMON_DIALOG_UNNAMED_TERMS_TERM, 0), 0);
         assert_eq!(call(&mut st, &mut b, sv::COMMON_DIALOG_UNNAMED_TERMS_GET_STATUS, 0), 0);
+    }
+}
+
+#[cfg(test)]
+mod coredump_tests {
+    //! The coredump registration through the real dispatch: argument validation,
+    //! the double-register refusal, the unregister round-trip, and the user-data
+    //! append reporting that no capture is ever active.
+    use crate::host::{GuestCtx, VitaState};
+    use crate::nid::coredump as cd;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    fn call(st: &mut VitaState, bytes: &mut [u8], lib: u32, nid: u32, args: &[u32]) -> i32 {
+        let mut regs = [0u32; REG_COUNT];
+        regs[..args.len()].copy_from_slice(args);
+        let mut vfp = [0u32; VFP_ARG_COUNT];
+        let mut mem = SliceMemory(bytes);
+        let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        crate::vita::dispatch(lib, nid, &mut ctx, st);
+        regs[0] as i32
+    }
+
+    #[test]
+    fn register_unregister_round_trip() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        let lib = 0xA143_A77F;
+        assert_eq!(
+            call(&mut st, &mut b, lib, cd::REGISTER_COREDUMP_HANDLER, &[0, 0x1000, 0]),
+            super::SCE_COREDUMP_ERROR_INVALID,
+            "null handler"
+        );
+        assert_eq!(
+            call(
+                &mut st,
+                &mut b,
+                lib,
+                cd::REGISTER_COREDUMP_HANDLER,
+                &[0x8100_1001, 0x800, 0]
+            ),
+            super::SCE_COREDUMP_ERROR_INVALID,
+            "stack below the minimum"
+        );
+        assert_eq!(
+            call(
+                &mut st,
+                &mut b,
+                lib,
+                cd::REGISTER_COREDUMP_HANDLER,
+                &[0x8100_1001, 0x1000, 0x400]
+            ),
+            super::SCE_COREDUMP_ERROR_INVALID,
+            "handler_arg past the end of memory"
+        );
+        assert_eq!(
+            call(
+                &mut st,
+                &mut b,
+                lib,
+                cd::REGISTER_COREDUMP_HANDLER,
+                &[0x8100_1001, 0x1000, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut st,
+                &mut b,
+                lib,
+                cd::REGISTER_COREDUMP_HANDLER,
+                &[0x8100_1001, 0x1000, 0]
+            ),
+            super::SCE_COREDUMP_ERROR_ALREADY_REGISTERED
+        );
+        assert_eq!(
+            call(&mut st, &mut b, 0x2646_E9D8, cd::WRITE_USER_DATA, &[0x100, 4]),
+            super::SCE_COREDUMP_ERROR_NO_USER_DATA,
+            "no capture is ever active"
+        );
+        assert_eq!(
+            call(&mut st, &mut b, lib, cd::UNREGISTER_COREDUMP_HANDLER, &[]),
+            0
+        );
+        assert_eq!(
+            call(&mut st, &mut b, lib, cd::UNREGISTER_COREDUMP_HANDLER, &[]),
+            super::SCE_COREDUMP_ERROR_NO_HANDLER
+        );
     }
 }

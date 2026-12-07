@@ -1305,6 +1305,15 @@ pub struct VitaState {
     /// How many images `scePhotoExportFromData` has written, so each export gets its
     /// own path instead of overwriting the last.
     photo_exports: u32,
+    /// Whether the photo library is mounted as `photo0:` (`sceAppUtilPhotoMount` /
+    /// `sceAppUtilPhotoUmount`). The library itself is the host file store, which is
+    /// always present; the flag is the mount lifecycle the title can observe.
+    pub(crate) photo_mounted: bool,
+    /// The coredump handler a title registered (`sceCoredumpRegisterCoredumpHandler`):
+    /// `(handler address, stack size, handler argument)`. The handler is never invoked
+    /// - no coredump is ever taken - but the registration is real state the title can
+    /// query back through register/unregister, so it is kept rather than dropped.
+    pub(crate) coredump_handler: Option<(u32, u32, u32)>,
     /// The offline network - SceNet, SceHttp, SceNetAdhocMatching - which [`NetState`] owns.
     net: NetState,
     /// SceSystemGesture's process-wide PRIMITIVE layer: the touches derived from the samples

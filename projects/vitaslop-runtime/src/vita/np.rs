@@ -866,6 +866,27 @@ pub struct NpState {
     join_game_ack_handler: Option<(u32, u32)>,
     /// `sceNpMatching2Init`'s pool size, while initialised.
     matching2_pool: Option<u32>,
+    /// `sceNpSnsFacebookCreateRequest` ids handed out this run, while live.
+    facebook_requests: std::collections::HashSet<u32>,
+    /// The next Facebook request id. Starts at 1: 0 is never a valid request.
+    next_facebook_request: u32,
+}
+
+impl NpState {
+    /// Allocate a Facebook request id and record it live. Ids are host-allocated
+    /// small integers, one per request, in creation order.
+    pub(crate) fn facebook_create_request(&mut self) -> u32 {
+        let id = self.next_facebook_request.max(1);
+        self.next_facebook_request = id.wrapping_add(1).max(1);
+        self.facebook_requests.insert(id);
+        id
+    }
+
+    /// Drop a Facebook request id (abort / delete). Returns whether it was live;
+    /// dropping one that was never issued, or already dropped, is not an error.
+    pub(crate) fn facebook_drop_request(&mut self, id: u32) -> bool {
+        self.facebook_requests.remove(&id)
+    }
 }
 
 #[cfg(test)]

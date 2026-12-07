@@ -716,6 +716,81 @@ pub(super) fn backtrace_self(ctx: &mut GuestCtx, _st: &mut VitaState) {
     });
 }
 
+/// How far a [`backtrace`] scan walks up a thread's stack, in words (1 MiB). A
+/// real stack is far shallower; the bound is there so a stack pointer that points
+/// somewhere odd cannot turn a diagnostic call into a walk over the whole region.
+const BACKTRACE_SCAN_WORDS: u32 = 262_144;
+
+/// SceInt32 sceKernelBacktrace(SceUID thread_id, SceKernelCallFrame *call_frame_buffer,
+///                             SceSize num_bytes_buffer, SceUInt32 *num_frames, SceInt32 mode)
+///
+/// Walk a thread's stack into `{ sp, pc }` frames, put how many were filled in
+/// `*num_frames`, and return the call-stack depth - or SCE_OK under DONT_EXCEED
+/// (`psp2/kernel/libkernel.h`, `psp2common/kernel/backtrace.h`). `thread_id` 0 is
+/// the calling thread; any other id must be a thread this kernel knows, or the call
+/// reports UNKNOWN_THREAD_ID. A NULL buffer is allowed when `num_bytes_buffer` is
+/// 0; a non-NULL buffer must hold at least one frame.
+///
+/// >>> A STACK SCAN, NOT AN UNWIND. The console unwinds through each module's ARM
+/// exception-index tables; this engine runs the guest as recompiled code whose
+/// frames the host cannot walk, and parses no unwind tables. The scan is the shape
+/// `sceKernelBacktraceSelf` uses: every word in the code range, innermost
+/// first - a set of candidates ordered by depth, not proof, and a stale slot can
+/// appear. The code range here is the whole loaded image (`IMAGE_BASE` to the top
+/// of the guest region), not the profiler's `CALLSITE_CODE_RANGE`: a title's own
+/// `.text` starts at `IMAGE_BASE` (0x81000000), and the profiler's window starts a
+/// megabyte above it, so it would miss the title's own frames. `mode`'s KERNEL bit
+/// is ignored: there is no kernel-mode stack here to unwind. The
+/// depth returned is the total found in the scanned window, even when the buffer
+/// holds fewer frames - that is what the header promises.
+pub(super) fn backtrace(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let (thread_id, buf, size, pnum, mode) = (
+        ctx.arg(0) as i32,
+        ctx.arg(1),
+        ctx.arg(2),
+        ctx.arg(3),
+        ctx.arg(4) as i32,
+    );
+    if (buf == 0 && size != 0) || (buf != 0 && size < CALL_FRAME_SIZE) {
+        ctx.ret(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+        return;
+    }
+    let Some((stack_base, stack_top)) = st.thread_stack_bounds(thread_id) else {
+        ctx.ret(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+        return;
+    };
+    let current = thread_id == 0 || thread_id == st.current_thread();
+    // The calling thread's scan starts at its live stack pointer; another
+    // thread's saved pointer is not kept, so its whole stack is scanned.
+    let scan_from = if current { ctx.regs[13] } else { stack_base };
+    let code_lo = crate::link::IMAGE_BASE;
+    let code_hi = st.base.wrapping_add(st.mem_bytes);
+    let capacity = size / CALL_FRAME_SIZE;
+    let mut depth: u32 = 0;
+    let mut addr = scan_from;
+    let mut words: u32 = 0;
+    while addr < stack_top && words < BACKTRACE_SCAN_WORDS {
+        let v = ctx.read_u32(addr);
+        if (code_lo..code_hi).contains(&v) {
+            if depth < capacity && buf != 0 {
+                ctx.write_u32(buf + depth * CALL_FRAME_SIZE, addr);
+                ctx.write_u32(buf + depth * CALL_FRAME_SIZE + 4, v);
+            }
+            depth += 1;
+        }
+        addr = addr.wrapping_add(4);
+        words += 1;
+    }
+    if pnum != 0 {
+        ctx.write_u32(pnum, depth.min(capacity));
+    }
+    ctx.ret(if (mode & BACKTRACE_MODE_DONT_EXCEED) != 0 {
+        0
+    } else {
+        depth
+    });
+}
+
 /// `SCE_KERNEL_ERROR_WAIT_CANCEL` (`psp2/kernel/error.h`): the wait was cancelled.
 const SCE_KERNEL_ERROR_WAIT_CANCEL: u32 = 0x8002_8007;
 
@@ -1456,6 +1531,78 @@ mod msg_pipe_tests {
         assert_eq!(run(&mut b, [0x100, 4, 0x200, 0]), 1);
         assert_eq!(w(&b, 0x200), 0, "no room for a frame");
         assert_eq!(run(&mut b, [0, 0x100, 0x200, 0]), SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+    }
+
+    /// The backtrace scans the caller's stack for return addresses in the loaded
+    /// image, writes `{ sp, pc }` frames, counts the full depth even when the
+    /// buffer is too small, and returns SCE_OK under DONT_EXCEED.
+    #[test]
+    fn backtrace_scans_the_callers_stack() {
+        // The code range is the guest region, so the state stands at IMAGE_BASE.
+        // The region is 2 MiB so the planted 0x8112xxxx return address falls
+        // inside it - with a 0x4000 region it would be out of range and uncounted.
+        let mut st = VitaState::new(0x8100_0000, 0x200_000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        // Fake return addresses on the stack, with data words between them. The
+        // output buffer (0x100) and the frame-count slot (0x120) sit BELOW sp
+        // (0x180): the scan reads upward from sp, so the frames it writes can
+        // never be re-read as stack words by a later run.
+        let put = |b: &mut [u8], a: usize, v: u32| {
+            b[a..a + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put(&mut b, 0x190, 0x8100_1235);
+        put(&mut b, 0x194, 0x0000_0042);
+        put(&mut b, 0x198, 0x8112_c845);
+        put(&mut b, 0x19c, 0x8105_a366);
+        let mut run = |b: &mut [u8], args: [u32; 5]| {
+            // The 5th argument is passed on the stack, per the ARM ABI (see
+            // `GuestCtx::arg`): it sits at [sp], not in r4, so it is written
+            // there before the call. Its value (0 or 2) is not a code address,
+            // so the scan starting at sp does not count it as a frame.
+            b[0x180..0x184].copy_from_slice(&args[4].to_le_bytes());
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args[..4]);
+            regs[13] = 0x180;
+            regs[14] = 0x8100_1235;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            backtrace(&mut ctx, &mut st);
+            ctx.regs[0]
+        };
+        let w = |b: &[u8], a: usize| u32::from_le_bytes(b[a..a + 4].try_into().unwrap());
+        // Three frames fit: depth 3, three frames written, count 3.
+        assert_eq!(run(&mut b, [0, 0x100, 24, 0x120, 0]), 3);
+        assert_eq!(
+            (w(&b, 0x100), w(&b, 0x104), w(&b, 0x108), w(&b, 0x10c)),
+            (0x190, 0x8100_1235, 0x198, 0x8112_c845)
+        );
+        assert_eq!((w(&b, 0x110), w(&b, 0x114)), (0x19c, 0x8105_a366));
+        assert_eq!(w(&b, 0x120), 3);
+        // One frame of room: depth is still 3, one frame written.
+        assert_eq!(run(&mut b, [0, 0x100, 8, 0x120, 0]), 3);
+        assert_eq!(w(&b, 0x120), 1);
+        assert_eq!((w(&b, 0x100), w(&b, 0x104)), (0x190, 0x8100_1235));
+        // DONT_EXCEED returns SCE_OK with the same count.
+        assert_eq!(run(&mut b, [0, 0x100, 24, 0x120, 2]), 0);
+        assert_eq!(w(&b, 0x120), 3);
+        // No buffer and no size: depth only, nothing written.
+        assert_eq!(run(&mut b, [0, 0, 0, 0x120, 0]), 3);
+        assert_eq!(w(&b, 0x120), 0);
+        // A NULL buffer with a size, and a too-small buffer, are invalid.
+        assert_eq!(
+            run(&mut b, [0, 0, 8, 0x120, 0]),
+            SCE_KERNEL_ERROR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            run(&mut b, [0, 0x100, 4, 0x120, 0]),
+            SCE_KERNEL_ERROR_INVALID_ARGUMENT
+        );
+        // An unknown thread id reports so.
+        assert_eq!(
+            run(&mut b, [0x777, 0x100, 24, 0x120, 0]),
+            SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID
+        );
     }
 
     /// A cancel wakes each parked receiver with WAIT_CANCEL, counts them (and the senders,

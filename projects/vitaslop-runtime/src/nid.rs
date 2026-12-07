@@ -24,6 +24,18 @@ pub mod lib {
     pub const SCE_NGS: u32 = 0xB015_98D9;
     /// SceAudio: the low-level PCM audio-output ports (sceAudioOut*).
     pub const SCE_AUDIO: u32 = 0x438B_B957;
+    /// SceCoredump: the crash-handler registration (`sceCoredump*`).
+    pub const SCE_COREDUMP: u32 = 0xA143_A77F;
+    /// SceCoredumpNounlink: the user-data append the handler calls.
+    pub const SCE_COREDUMP_NOUNLINK: u32 = 0x2646_E9D8;
+    /// SceLiveAreaUtil: the title's own LiveArea gate (`sceLiveArea*`).
+    pub const SCE_LIVEAREA_UTIL: u32 = 0x5303_CB07;
+    /// ScePhotoExport: exporting images into the photo library.
+    pub const SCE_PHOTO_EXPORT: u32 = 0x7916_6BD9;
+    /// SceNpSnsFacebook: the Facebook share requests (`sceNpSnsFacebook*`).
+    pub const SCE_NP_SNS_FACEBOOK: u32 = 0x1EF5_01B8;
+    /// SceLibSsl: the TLS library (`sceSsl*`).
+    pub const SCE_LIB_SSL: u32 = 0xCAF5_F2E9;
 }
 
 /// SceGxm function NIDs.
@@ -434,6 +446,16 @@ pub mod sysmem {
 
 /// SceLibKernel function NIDs: the user-facing clib (string/memory/print) and the
 /// process/thread wrappers. NIDs are facts from the MIT vita-headers database.
+/// SceCoredump: the crash-handler registration a title makes at boot (see
+/// [`crate::vita::services`] for the handlers). From `vita-headers/db/360/SceCoredump.yml`,
+/// library `SceCoredump` (`0xA143_A77F`); the user-data append lives in
+/// `SceCoredumpNounlink` (`0x2646_E9D8`).
+pub mod coredump {
+    pub const REGISTER_COREDUMP_HANDLER: u32 = 0x031D_C61E;
+    pub const UNREGISTER_COREDUMP_HANDLER: u32 = 0x6037_A2C3;
+    pub const WRITE_USER_DATA: u32 = 0xDF33_5DCF;
+}
+
 pub mod libkernel {
     // clib print family.
     pub const CLIB_PRINTF: u32 = 0xFA26_BC62;
@@ -517,6 +539,8 @@ pub mod libkernel {
     pub const GET_RW_LOCK_INFO: u32 = 0x079A_573B;
     /// `sceKernelBacktraceSelf`: walk the calling thread's own stack.
     pub const BACKTRACE_SELF: u32 = 0xD16C_03B0;
+    /// `sceKernelBacktrace`: walk another thread's stack (or the caller's).
+    pub const BACKTRACE: u32 = 0x8940_37E8;
     /// `sceKernelCancelMsgPipe`: release every thread waiting on a message pipe.
     pub const CANCEL_MSG_PIPE: u32 = 0xEF14_BA37;
 }
@@ -719,6 +743,9 @@ pub mod http {
     /// `sceSslGetMemoryPoolStats` (SceSsl, `0xCAF5_F2E9`, `vita-headers/db/360/SceLibSsl.yml`):
     /// the same question of `sceSslInit`'s pool.
     pub const SSL_GET_MEMORY_POOL_STATS: u32 = 0xBD20_3262;
+    /// `sceSslGetSerialNumber` (SceSsl, `0xCAF5_F2E9`): the serial number of a
+    /// loaded certificate, as a binary blob plus its length.
+    pub const SSL_GET_SERIAL_NUMBER: u32 = 0x901C_5C15;
 }
 
 /// SceIme (libime): the on-screen keyboard - see `vita::ime`.
@@ -790,6 +817,10 @@ pub mod np {
 pub mod livearea {
     pub const GET_FRAME_REVISION: u32 = 0xD6EE_2214;
     pub const GET_FRAME_USER_DATA: u32 = 0xD6FD_367F;
+    /// `sceLiveAreaGetRevision`: the overall content revision of the title's gate.
+    pub const GET_REVISION: u32 = 0x833F_5D0A;
+    /// `sceLiveAreaReplaceAllSync`: replace the whole gate from a source directory.
+    pub const REPLACE_ALL_SYNC: u32 = 0x29C6_5C0B;
 }
 
 /// SceAudioIn: the microphone, modelled as MUTED (see [`crate::vita::audioin`]).
@@ -976,6 +1007,8 @@ pub mod services {
     pub const APPUTIL_SAVEDATA_SLOT_CREATE: u32 = 0x7E8F_E96A;
     pub const APPUTIL_SAVEDATA_SLOT_SET_PARAM: u32 = 0x9863_0136;
     pub const APPUTIL_SAVEDATA_SLOT_DELETE: u32 = 0x266A_7646;
+    /// `sceAppUtilSaveDataSlotSearch`: find existing (or empty) save slots in a range.
+    pub const APPUTIL_SAVEDATA_SLOT_SEARCH: u32 = 0xE605_7A85;
     pub const APPUTIL_SAVEDATA_DATA_SAVE: u32 = 0x6076_47BA;
     pub const APPUTIL_SAVE_SAFE_MEMORY: u32 = 0x9D8A_C677;
     pub const APPUTIL_LOAD_SAFE_MEMORY: u32 = 0x3424_D772;
@@ -987,6 +1020,16 @@ pub mod services {
     pub const APPUTIL_APP_EVENT_PARSE_NP_INVITE_MESSAGE: u32 = 0xA249_6814;
     pub const APPUTIL_APP_EVENT_PARSE_LIVE_AREA: u32 = 0x0F4E_E55F;
     pub const APPUTIL_APP_EVENT_PARSE_NP_APP_DATA_MESSAGE: u32 = 0x6BED_9B58;
+    pub const APPUTIL_APP_EVENT_PARSE_SCREENSHOT_NOTIFICATION: u32 = 0x2AF4_2D6A;
+    /// `sceAppUtilPspSaveDataLoad`: import a PSP savedata into the title. NID from
+    /// `db/360/SceAppUtil.yml`; the prototype is unpublished, so the handler takes
+    /// only the one argument the call site shows and reads nothing through it.
+    pub const APPUTIL_PSP_SAVE_DATA_LOAD: u32 = 0x7402_C6EA;
+    /// `sceAppUtilPhotoMount` / `sceAppUtilPhotoUmount`: mount and unmount the photo
+    /// library as `photo0:`. NIDs from `db/360/SceAppUtil.yml`; both take no
+    /// arguments (`psp2/apputil.h`).
+    pub const APPUTIL_PHOTO_MOUNT: u32 = 0xEE85_804D;
+    pub const APPUTIL_PHOTO_UMOUNT: u32 = 0x9651_B941;
     // SceNetCtl async results, SceAppMgr, SceRtc, SceMotion, and the one-call services.
     pub const NET_CTL_INET_GET_RESULT: u32 = 0x6B20_EC02;
     pub const NET_CTL_ADHOC_GET_RESULT: u32 = 0x7AE0_ED19;
@@ -1040,6 +1083,12 @@ pub mod services {
     pub const ULOBJ_DBG_UNREGISTER: u32 = 0xF9C0_F5DA;
     pub const SHUTTER_SOUND_PLAY: u32 = 0x7FFB_6D79;
     pub const PHOTO_EXPORT_FROM_DATA: u32 = 0x7051_2321;
+    /// `scePhotoExportFromFile`: export the image at a guest path into the photo library.
+    pub const PHOTO_EXPORT_FROM_FILE: u32 = 0x84FD_9FC5;
+    /// `scePhotoExportIsAvailableFromFile`: whether the file at a guest path can be exported.
+    pub const PHOTO_EXPORT_IS_AVAILABLE_FROM_FILE: u32 = 0x5655_F971;
+    /// `scePhotoExportIsAvailableFromData`: whether an in-memory image can be exported.
+    pub const PHOTO_EXPORT_IS_AVAILABLE_FROM_DATA: u32 = 0xE6E6_AFD5;
     // SceNp: service state, the friend/presence surface, lookup requests and the
     // authentication (ticket / entitlement) surface. All modelled OFFLINE.
     pub const NP_GET_SERVICE_STATE: u32 = 0x5406_0DF6;
@@ -1144,6 +1193,10 @@ pub mod services {
     pub const NP_SNS_FACEBOOK_DIALOG_INIT: u32 = 0x6821_F09B;
     pub const NP_SNS_FACEBOOK_DIALOG_GET_STATUS: u32 = 0x1476_50E8;
     pub const NP_SNS_FACEBOOK_DIALOG_GET_RESULT_LONG_TOKEN: u32 = 0xA868_2304;
+    /// SceTwDialog: the Twitter share dialog, the same lifecycle as the other
+    /// common-dialog families (see `services::DialogFamily::TwDialog`).
+    pub const TW_DIALOG_GET_RESULT: u32 = 0x87F3_F43E;
+    pub const TW_DIALOG_TERM: u32 = 0x2702_905B;
     /// The rest of the common-dialog lifecycle: progress-bar updates on an open message or
     /// save-data dialog (nothing is drawn, so they succeed), and the aborts/terms that close
     /// a family the way its own Term does.
@@ -1291,12 +1344,15 @@ pub mod services {
     pub const SYSMODULE_LOAD_MODULE: u32 = 0x79A0_160A;
     // SceAppUtil: fetch a system-parameter string (e.g. the account username).
     pub const APPUTIL_SYSTEM_PARAM_GET_STRING: u32 = 0x6E6A_A267;
-    // SceScreenShot: the OS screenshot feature (enable/disable + overlay/param). Off
-    // console there is nothing to capture, so each call succeeds with no effect.
+    // SceScreenShot: the OS screenshot feature (enable/disable + overlay/param,
+    // notification, capture). Off console there is nothing to capture and no
+    // screenshot event to deliver, so each call succeeds with no effect.
     pub const SCREENSHOT_DISABLE: u32 = 0x50AE_9FF9;
     pub const SCREENSHOT_ENABLE: u32 = 0x76E6_74D1;
     pub const SCREENSHOT_SET_PARAM: u32 = 0x05DB_59C7;
     pub const SCREENSHOT_SET_OVERLAY_IMAGE: u32 = 0x7061_665B;
+    pub const SCREENSHOT_ENABLE_NOTIFICATION: u32 = 0x8166_33FE;
+    pub const SCREENSHOT_CAPTURE: u32 = 0xD509_FB08;
     // SceNpTrophy: a title's trophy set is its OWN shipped data (`sce_sys/trophy/
     // <NPCOMMID>/TROPHY.TRP`), so every query reports it faithfully; only the unlock
     // ledger is console state, and off-console it starts empty and grows during the run.
@@ -1410,6 +1466,15 @@ pub mod services {
     // SceNpSnsFacebook: social-network integration; the library init succeeds offline
     // (no online SNS features are then available, and the title stays on its offline path).
     pub const NP_SNS_FACEBOOK_INIT: u32 = 0x8055_7AA0;
+    /// SceNpSnsFacebook request API: create / delete / abort a share request, and fetch
+    /// the long-lived token it needs. The request ids are host-allocated (see
+    /// `services::np_sns_facebook_create_request`); the tokens are never available
+    /// offline, so the getter reports signed-out.
+    pub const NP_SNS_FACEBOOK_CREATE_REQUEST: u32 = 0x9CF1_BC76;
+    pub const NP_SNS_FACEBOOK_DELETE_REQUEST: u32 = 0xA537_FF90;
+    pub const NP_SNS_FACEBOOK_ABORT_REQUEST: u32 = 0x32FB_2721;
+    pub const NP_SNS_FACEBOOK_GET_LONG_ACCESS_TOKEN: u32 = 0xA3C9_041D;
+    pub const NP_SNS_FACEBOOK_TERM: u32 = 0xA71E_6847;
     // SceLibLocation / SceMotion / SceNetCtl(adhoc) / ScePower: device-service inits
     // and config that succeed with a neutral/offline result.
     pub const LOCATION_INIT: u32 = 0x09C4_F674;
@@ -2063,6 +2128,10 @@ pub mod videodec {
 /// `db/360/SceAvPlayer.yml`.
 pub mod avplayer {
     pub const INIT: u32 = 0x4C84_7ADF;
+    /// `sceAvPlayerPostInit`: apply the advanced parameters to a player created by
+    /// `INIT`. The parameter block's layout is unpublished for this library, so the
+    /// handler validates the handle and applies nothing.
+    pub const POST_INIT: u32 = 0x3F51_D38A;
     pub const ADD_SOURCE: u32 = 0xBC83_C8FD;
     pub const START: u32 = 0x2ACB_4217;
     pub const STOP: u32 = 0xBD35_E360;
@@ -2109,7 +2178,7 @@ pub const UNKNOWN_NAME: &str = "<unknown>";
 pub fn name(func_nid: u32) -> &'static str {
     use {
         atomic as at, audio as au, audiodec as ad, audioin, avplayer as avp, ctrl as c,
-        display as d, fiber as fb, gxm as g, http, ime, iofilemgr as io, libkernel as lk, livearea,
+        coredump as cd, display as d, fiber as fb, gxm as g, http, ime, iofilemgr as io, libkernel as lk, livearea,
         lwsync as lw, net as nt, ngs as ng, np, np_party, pgf, processmgr as pm, pvf as pv, rudp,
         services as sv, sync as sy, sysmem as s, threadmgr as tm, videodec as vd, voice as vo, xml,
     };
@@ -2136,6 +2205,7 @@ pub fn name(func_nid: u32) -> &'static str {
         }
         // SceAvPlayer.
         avp::INIT => "sceAvPlayerInit",
+        avp::POST_INIT => "sceAvPlayerPostInit",
         avp::ADD_SOURCE => "sceAvPlayerAddSource",
         avp::START => "sceAvPlayerStart",
         avp::STOP => "sceAvPlayerStop",
@@ -2462,6 +2532,8 @@ pub fn name(func_nid: u32) -> &'static str {
         audioin::GET_STATUS => "sceAudioInGetStatus",
         livearea::GET_FRAME_REVISION => "sceLiveAreaGetFrameRevision",
         livearea::GET_FRAME_USER_DATA => "sceLiveAreaGetFrameUserData",
+        livearea::GET_REVISION => "sceLiveAreaGetRevision",
+        livearea::REPLACE_ALL_SYNC => "sceLiveAreaReplaceAllSync",
         np::NP_CMP_NP_ID => "sceNpCmpNpId",
         np::NP_SET_PLATFORM_TYPE => "sceNpSetPlatformType",
         np::NP_BASIC_GET_BLOCK_LIST_ENTRY_COUNT => "sceNpBasicGetBlockListEntryCount",
@@ -2578,6 +2650,12 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::APPUTIL_APP_EVENT_PARSE_NP_APP_DATA_MESSAGE => {
             "sceAppUtilAppEventParseNpAppDataMessage"
         }
+        sv::APPUTIL_APP_EVENT_PARSE_SCREENSHOT_NOTIFICATION => {
+            "sceAppUtilAppEventParseScreenShotNotification"
+        }
+        sv::APPUTIL_PSP_SAVE_DATA_LOAD => "sceAppUtilPspSaveDataLoad",
+        sv::APPUTIL_PHOTO_MOUNT => "sceAppUtilPhotoMount",
+        sv::APPUTIL_PHOTO_UMOUNT => "sceAppUtilPhotoUmount",
         sv::NET_CTL_INET_GET_RESULT => "sceNetCtlInetGetResult",
         sv::NET_CTL_ADHOC_GET_RESULT => "sceNetCtlAdhocGetResult",
         sv::APPMGR_LOAD_EXEC => "sceAppMgrLoadExec",
@@ -2613,6 +2691,9 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::ULOBJ_DBG_UNREGISTER => "SceUlobjDbg_F9C0F5DA",
         sv::SHUTTER_SOUND_PLAY => "sceShutterSoundPlay",
         sv::PHOTO_EXPORT_FROM_DATA => "scePhotoExportFromData",
+        sv::PHOTO_EXPORT_FROM_FILE => "scePhotoExportFromFile",
+        sv::PHOTO_EXPORT_IS_AVAILABLE_FROM_FILE => "scePhotoExportIsAvailableFromFile",
+        sv::PHOTO_EXPORT_IS_AVAILABLE_FROM_DATA => "scePhotoExportIsAvailableFromData",
         sv::NP_GET_SERVICE_STATE => "sceNpGetServiceState",
         sv::NP_ACTIVITY_POST_STATUS => "sceNpActivityPostStatus",
         sv::NP_BASIC_UNREGISTER_HANDLER => "sceNpBasicUnregisterHandler",
@@ -2694,6 +2775,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::APPUTIL_SAVEDATA_SLOT_CREATE => "sceAppUtilSaveDataSlotCreate",
         sv::APPUTIL_SAVEDATA_SLOT_SET_PARAM => "sceAppUtilSaveDataSlotSetParam",
         sv::APPUTIL_SAVEDATA_SLOT_DELETE => "sceAppUtilSaveDataSlotDelete",
+        sv::APPUTIL_SAVEDATA_SLOT_SEARCH => "sceAppUtilSaveDataSlotSearch",
         sv::APPUTIL_SAVEDATA_DATA_SAVE => "sceAppUtilSaveDataDataSave",
         sv::APPUTIL_SAVE_SAFE_MEMORY => "sceAppUtilSaveSafeMemory",
         sv::APPUTIL_LOAD_SAFE_MEMORY => "sceAppUtilLoadSafeMemory",
@@ -3176,6 +3258,8 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::SCREENSHOT_ENABLE => "sceScreenShotEnable",
         sv::SCREENSHOT_SET_PARAM => "sceScreenShotSetParam",
         sv::SCREENSHOT_SET_OVERLAY_IMAGE => "sceScreenShotSetOverlayImage",
+        sv::SCREENSHOT_ENABLE_NOTIFICATION => "sceScreenShotEnableNotification",
+        sv::SCREENSHOT_CAPTURE => "sceScreenShotCapture",
         sv::NP_TROPHY_INIT => "sceNpTrophyInit",
         sv::NP_TROPHY_TERM => "sceNpTrophyTerm",
         sv::NP_TROPHY_CREATE_CONTEXT => "sceNpTrophyCreateContext",
@@ -3267,6 +3351,11 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::APPUTIL_SHUTDOWN => "sceAppUtilShutdown",
         sv::NP_COMMERCE2_INIT => "sceNpCommerce2Init",
         sv::NP_SNS_FACEBOOK_INIT => "sceNpSnsFacebookInit",
+        sv::NP_SNS_FACEBOOK_CREATE_REQUEST => "sceNpSnsFacebookCreateRequest",
+        sv::NP_SNS_FACEBOOK_DELETE_REQUEST => "sceNpSnsFacebookDeleteRequest",
+        sv::NP_SNS_FACEBOOK_ABORT_REQUEST => "sceNpSnsFacebookAbortRequest",
+        sv::NP_SNS_FACEBOOK_GET_LONG_ACCESS_TOKEN => "sceNpSnsFacebookGetLongAccessToken",
+        sv::NP_SNS_FACEBOOK_TERM => "sceNpSnsFacebookTerm",
         sv::LOCATION_INIT => "sceLocationInit",
         sv::MOTION_START_SAMPLING => "sceMotionStartSampling",
         sv::MOTION_MAGNETOMETER_ON => "sceMotionMagnetometerOn",
@@ -3364,6 +3453,8 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::STORE_CHECKOUT_DIALOG_TERM => "sceStoreCheckoutDialogTerm",
         sv::NP_SNS_FACEBOOK_DIALOG_INIT => "sceNpSnsFacebookDialogInit",
         sv::NP_SNS_FACEBOOK_DIALOG_GET_STATUS => "sceNpSnsFacebookDialogGetStatus",
+        sv::TW_DIALOG_GET_RESULT => "sceTwDialogGetResult",
+        sv::TW_DIALOG_TERM => "sceTwDialogTerm",
         sv::NP_SNS_FACEBOOK_DIALOG_GET_RESULT_LONG_TOKEN => {
             "sceNpSnsFacebookDialogGetResultLongToken"
         }
@@ -3571,6 +3662,10 @@ pub fn name(func_nid: u32) -> &'static str {
         s::GET_FREE_MEMORY_SIZE => "sceKernelGetFreeMemorySize",
         lk::GET_RW_LOCK_INFO => "sceKernelGetRWLockInfo",
         lk::BACKTRACE_SELF => "sceKernelBacktraceSelf",
+        lk::BACKTRACE => "sceKernelBacktrace",
+        cd::REGISTER_COREDUMP_HANDLER => "sceCoredumpRegisterCoredumpHandler",
+        cd::UNREGISTER_COREDUMP_HANDLER => "sceCoredumpUnregisterCoredumpHandler",
+        cd::WRITE_USER_DATA => "sceCoredumpWriteUserData",
         lk::CANCEL_MSG_PIPE => "sceKernelCancelMsgPipe",
         sv::RTC_FORMAT_RFC2822_LOCAL_TIME => "sceRtcFormatRFC2822LocalTime",
         nt::GET_STATISTICS_INFO => "sceNetGetStatisticsInfo",
@@ -3578,6 +3673,7 @@ pub fn name(func_nid: u32) -> &'static str {
         nt::SHOW_ROUTE => "sceNetShowRoute",
         http::GET_MEMORY_POOL_STATS => "sceHttpGetMemoryPoolStats",
         http::SSL_GET_MEMORY_POOL_STATS => "sceSslGetMemoryPoolStats",
+        http::SSL_GET_SERIAL_NUMBER => "sceSslGetSerialNumber",
         sv::APP_MGR_SET_NETWORK_DISCONNECTION_WARNING_DIALOG_STATE => {
             "sceAppMgrSetNetworkDisconnectionWarningDialogState"
         }

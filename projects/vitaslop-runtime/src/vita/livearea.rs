@@ -56,6 +56,15 @@ fn report_unestablished(what: &str) {
     });
 }
 
+/// Error codes `sceLiveAreaGetRevision` and `sceLiveAreaReplaceAllSync` report,
+/// from `psp2/livearea.h` (vitasdk) - used only by those two new entry points.
+/// The frame entry points above keep the module's own code above; aligning them
+/// is a separate change, not part of this batch.
+const SCE_LIVEAREA_UTIL_ERROR_INVALID_ARGUMENT: i32 = 0x8010_4002u32 as i32;
+const SCE_LIVEAREA_UTIL_ERROR_UNRESOLVED: i32 = 0x8010_4003u32 as i32;
+const SCE_LIVEAREA_UTIL_ERROR_UNAVAILABLE: i32 = 0x8010_400Au32 as i32;
+const SCE_LIVEAREA_UTIL_ERROR_NOT_PERMITTED: i32 = 0x8010_400Bu32 as i32;
+
 /// Every `<frame id="..." rev="N">` the title's template declares, as `(id, rev)`.
 ///
 /// A deliberately minimal scan rather than an XML parser: the only thing wanted is the
@@ -91,6 +100,109 @@ fn attr(tag: &str, name: &str) -> Option<String> {
     let at = tag.find(&format!("{name}=\""))? + name.len() + 2;
     let rest = &tag[at..];
     Some(rest[..rest.find('"')?].to_string())
+}
+
+/// The gate's overall content revision, from the `<livearea>` element's own
+/// `content-rev` attribute - `None` when the title ships no template at all (no
+/// gate is loaded), `Some(0)` when it ships one with no revision declared.
+fn template_content_rev(st: &mut VitaState) -> Option<u64> {
+    let bytes = st.read_file(TEMPLATE_PATH)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let tag = text.split('<').find(|t| t.starts_with("livearea "))?;
+    Some(attr(tag, "content-rev").and_then(|r| r.parse::<u64>().ok()).unwrap_or(0))
+}
+
+/// int sceLiveAreaGetRevision(SceUInt64 *revision)
+///
+/// The overall LiveArea content revision for the calling title
+/// (`psp2/livearea.h`): the `content-rev` of the title's own template. FW 3.60
+/// queries the LiveArea object SceShell loaded; here the template bytes are that
+/// object, so a title with no template has no loaded object and reports
+/// NOT_FOUND, exactly as the header documents.
+#[hostcall]
+pub(super) fn get_revision(ctx: &mut GuestCtx, st: &mut VitaState, revision: Ptr) -> i32 {
+    if revision.is_null() {
+        SCE_LIVEAREA_UTIL_ERROR_INVALID_ARGUMENT
+    } else {
+        match template_content_rev(st) {
+            Some(rev) => {
+                ctx.write_u32(revision.addr(), rev as u32);
+                ctx.write_u32(revision.addr() + 4, (rev >> 32) as u32);
+                0
+            }
+            None => SCE_LIVEAREA_UTIL_ERROR_UNAVAILABLE,
+        }
+    }
+}
+
+/// The longest source path `sceLiveAreaReplaceAllSync` accepts (`psp2/livearea.h`).
+const REPLACE_PATH_MAX: usize = 255;
+
+/// The two `app0:` directories the implicit-title policy allows a source under
+/// (`psp2/livearea.h`): the title's own gate, and its retail override.
+const REPLACE_ALLOWED_APP0_DIRS: [&str; 2] = [
+    "sce_sys/livearea/contents",
+    "sce_sys/retail/livearea/contents",
+];
+
+/// The error [`replace_all_sync`] reports for a source path, or `None` when the
+/// path passes the implicit-title policy (`psp2/livearea.h`): at most 255
+/// characters, starting with `app0:` or `savedata0:`, and an `app0:` path under
+/// `/sce_` limited to the title's own gate directories. Pure, so it is testable
+/// without a filesystem.
+fn replace_path_error(path: &str) -> Option<i32> {
+    if path.is_empty() || path.len() > REPLACE_PATH_MAX {
+        return Some(SCE_LIVEAREA_UTIL_ERROR_INVALID_ARGUMENT);
+    }
+    let Some(rest) = path
+        .strip_prefix("app0:")
+        .or_else(|| path.strip_prefix("savedata0:"))
+    else {
+        return Some(SCE_LIVEAREA_UTIL_ERROR_NOT_PERMITTED);
+    };
+    if path.starts_with("app0:") {
+        let rest = rest.strip_prefix('/').unwrap_or(rest);
+        if rest.starts_with("sce_")
+            && !REPLACE_ALLOWED_APP0_DIRS.iter().any(|d| {
+                rest == *d || rest.strip_prefix(d).is_some_and(|t| t.starts_with('/'))
+            })
+        {
+            return Some(SCE_LIVEAREA_UTIL_ERROR_NOT_PERMITTED);
+        }
+    }
+    None
+}
+
+/// int sceLiveAreaReplaceAllSync(const char *contents_path)
+///
+/// Replace all LiveArea data for the calling title, synchronously
+/// (`psp2/livearea.h`). The source must resolve through the caller's FIOS
+/// overlays: here that means the replacement directory holds a gate declaration
+/// of its own (`template.xml`), read the same way the frame functions read the
+/// title's. A path that passes the policy but holds no gate reports UNRESOLVED,
+/// as the shell would for a path it cannot resolve.
+///
+/// On success the call is an accepted no-op, in the same shape as the
+/// `UpdateFrame` arms: there is no home screen here to show the replaced gate
+/// on, and no LiveArea state changes that a title can read back.
+#[hostcall]
+pub(super) fn replace_all_sync(ctx: &mut GuestCtx, st: &mut VitaState, contents_path: Ptr) -> i32 {
+    if contents_path.is_null() {
+        SCE_LIVEAREA_UTIL_ERROR_INVALID_ARGUMENT
+    } else {
+        let path = ctx.read_cstr(contents_path.addr(), REPLACE_PATH_MAX + 1);
+        match replace_path_error(&path) {
+            Some(err) => err,
+            None => {
+                let template = format!("{}/template.xml", path.trim_end_matches('/'));
+                if st.read_file(&template).is_none() {
+                    SCE_LIVEAREA_UTIL_ERROR_UNRESOLVED
+                } else {
+                    0
+                }
+            }
+        }
+    }
 }
 
 /// int sceLiveAreaGetFrameRevision(const char *frameName, SceUInt64 *revision)
@@ -154,16 +266,16 @@ pub(super) fn get_frame_revision(
 /// a different, and false, statement. The caller's buffer is left exactly as it found
 /// it.
 #[hostcall]
-pub(super) fn get_frame_user_data(_ctx: &mut GuestCtx, _st: &mut VitaState) -> i32 {
-    report_unestablished(
-        "no LiveArea user data exists - nothing here runs a shell that could have stored any",
-    );
+pub(super) fn get_frame_user_data(_st: &mut VitaState) -> i32 {
+    report_unestablished("a frame user data that no title has ever stored");
     SCE_LIVEAREA_UTIL_ERROR_NOT_FOUND
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{attr, parse_frames};
+    use super::{attr, parse_frames, replace_path_error, template_content_rev};
+    use crate::host::VitaState;
+    use crate::world::DeterministicWorld;
 
     /// The scan reads the two attributes it needs off a real template's shape, and
     /// ignores the `<livearea>` element's own `content-rev` (which is not a frame).
@@ -195,5 +307,60 @@ mod tests {
             Some("4".into())
         );
         assert_eq!(attr(r#"frame id="frame3""#, "rev"), None);
+    }
+
+    const TEMPLATE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<livearea style="a3" format-ver="01.00" content-rev="7">
+  <gate><startup-image>startup.png</startup-image></gate>
+  <frame id="frame3" multi="o" autoflip="0" rev="1">
+    <liveitem><image>a.png</image></liveitem>
+  </frame>
+</livearea>"#;
+
+    /// The overall revision comes off the `<livearea>` element itself, and a title
+    /// with no template has no loaded gate to read one from.
+    #[test]
+    fn content_revision_comes_from_the_livearea_element() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        assert_eq!(template_content_rev(&mut st), None);
+        st.add_file(
+            "sce_sys/livearea/contents/template.xml",
+            TEMPLATE.as_bytes().to_vec(),
+        );
+        assert_eq!(template_content_rev(&mut st), Some(7));
+    }
+
+    /// The replace-all source policy: the title's own gate directories pass, other
+    /// `app0:/sce_` paths and non-`app0:`/`savedata0:` sources do not, and the
+    /// length limit is enforced.
+    #[test]
+    fn replace_path_policy() {
+        assert_eq!(replace_path_error("app0:sce_sys/livearea/contents"), None);
+        assert_eq!(
+            replace_path_error("app0:sce_sys/retail/livearea/contents"),
+            None
+        );
+        assert_eq!(
+            replace_path_error("app0:sce_sys/livearea/contents/"),
+            None,
+            "a trailing slash is the same directory"
+        );
+        assert_eq!(
+            replace_path_error("savedata0:livearea/contents"),
+            None,
+            "a savedata source has no gate-directory restriction"
+        );
+        assert_eq!(
+            replace_path_error("app0:sce_sys/other"),
+            Some(0x8010_400Bu32 as i32)
+        );
+        assert_eq!(
+            replace_path_error("ux0:data/livearea"),
+            Some(0x8010_400Bu32 as i32)
+        );
+        assert_eq!(
+            replace_path_error(&"x".repeat(256)),
+            Some(0x8010_4002u32 as i32)
+        );
     }
 }
