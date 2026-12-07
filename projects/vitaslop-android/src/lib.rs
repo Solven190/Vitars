@@ -14,7 +14,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use jni::objects::{JClass, JIntArray, JObject, JShortArray, JString};
 use jni::sys::{jboolean, jint, jlong};
-use jni::{EnvUnowned, JavaVM, Outcome};
+use jni::{EnvUnowned, Outcome};
+// Android only: used solely by the Android-gated java_vm helper below.
+#[cfg(target_os = "android")]
+use jni::JavaVM;
 use vitaslop_frontend::settings::effective;
 use vitaslop_native::{
     RunReport, SaveStore, ThreadedScheduler, VitaEnv, boot_retail_exec, compile_cache::CompileCache,
@@ -103,6 +106,8 @@ fn new_string<'local>(env: &mut EnvUnowned<'local>, value: &str) -> JString<'loc
 }
 
 /// The JVM behind this thread's attachment, if the thread is attached.
+// Android only: its only callers are the Android-gated registrations above.
+#[cfg(target_os = "android")]
 fn java_vm(env: &mut EnvUnowned) -> Option<JavaVM> {
     match env.with_env(|env| env.get_java_vm()).into_outcome() {
         Outcome::Ok(vm) => Some(vm),
@@ -165,11 +170,15 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeInit(
     state.version = read_string(&mut env, &version);
     // Register the JVM once so the MediaCodec H.264/AAC backends can attach
     // the guest threads. A failure here only means movies decode silently.
-    if let Some(vm) = java_vm(&mut env) {
-        vitaslop_platform::video::set_android_java_vm(vm);
-    }
-    if let Some(vm) = java_vm(&mut env) {
-        vitaslop_platform::audio_dec::set_android_java_vm(vm);
+    // Android only: the platform forwarders are gated on target_os android.
+    #[cfg(target_os = "android")]
+    {
+        if let Some(vm) = java_vm(&mut env) {
+            vitaslop_platform::video::set_android_java_vm(vm);
+        }
+        if let Some(vm) = java_vm(&mut env) {
+            vitaslop_platform::audio_dec::set_android_java_vm(vm);
+        }
     }
     // Base knobs for every run; SMP stays off for v1.
     apply_knob("VITASLOP_FRAME_TOPUP", "0");

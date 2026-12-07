@@ -28,7 +28,8 @@ serde_json = "1"
 # JNI bindings for the Kotlin bridge. Pinned to the release already in
 # Cargo.lock through the GPU stack.
 jni = "0.22"
-
-# Raw window/display handles for the surface, Android only.
-[target.'cfg(target_os = "android")'.dependencies]
+# Raw window/display handles for the surface. The types are platform
+# agnostic; only the Android handle variant is ever constructed (gfx.rs),
+# but the dependency stays unconditional so the crate also compiles on
+# host targets, which the workspace-wide lint runs.
 raw-window-handle = "0.6"
