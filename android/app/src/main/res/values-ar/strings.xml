@@ -27,7 +27,6 @@
     <string name="fast_forward">تقديم سريع</string>
     <string name="debug_capture">التقاط تصحيح الأخطاء</string>
     <string name="console_notes">ملاحظات وحدة التحكم</string>
-    <string name="save">حفظ</string>
     <string name="use_global">استخدام الإعدادات العامة</string>
     <string name="reset_defaults">إعادة إلى الافتراضي</string>
     <string name="cancel">إلغاء</string>

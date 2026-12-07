@@ -27,7 +27,6 @@
     <string name="fast_forward">Fast forward</string>
     <string name="debug_capture">Debug capture</string>
     <string name="console_notes">Console notes</string>
-    <string name="save">Save</string>
     <string name="use_global">Use global settings</string>
     <string name="reset_defaults">Reset to defaults</string>
     <string name="cancel">Cancel</string>

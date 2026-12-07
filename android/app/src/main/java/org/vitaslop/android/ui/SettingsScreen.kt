@@ -94,9 +94,10 @@ fun SettingsScreen(
     val isPerTitle = titleId != null
     val scheme = MaterialTheme.colorScheme
 
-    fun save() {
-        store.persist(titleId, global, current)
-        onBack()
+    // Immediate save: every change is persisted at once, no Save button.
+    fun update(next: Settings) {
+        current = next
+        store.persist(titleId, global, next)
     }
 
     val scalingOptions = listOf(
@@ -145,7 +146,7 @@ fun SettingsScreen(
                     label = stringResource(R.string.pause_on_blur),
                     checked = current.pauseOnBlur,
                     differs = isPerTitle && current.pauseOnBlur != global.pauseOnBlur,
-                    onChange = { current = current.copy(pauseOnBlur = it) }
+                    onChange = { update(current.copy(pauseOnBlur = it)) }
                 )
             },
             SettingRowDef(stringResource(R.string.show_fps)) {
@@ -154,7 +155,7 @@ fun SettingsScreen(
                     description = stringResource(R.string.show_fps_desc),
                     checked = current.showFps,
                     differs = isPerTitle && current.showFps != global.showFps,
-                    onChange = { current = current.copy(showFps = it) }
+                    onChange = { update(current.copy(showFps = it)) }
                 )
             },
             SettingRowDef(stringResource(R.string.scaling)) {
@@ -164,7 +165,7 @@ fun SettingsScreen(
                     options = scalingOptions,
                     selected = current.scaling,
                     differs = isPerTitle && current.scaling != global.scaling,
-                    onSelect = { current = current.copy(scaling = it) }
+                    onSelect = { update(current.copy(scaling = it)) }
                 )
             },
             SettingRowDef(stringResource(R.string.lock_landscape)) {
@@ -172,7 +173,7 @@ fun SettingsScreen(
                     label = stringResource(R.string.lock_landscape),
                     checked = current.lockLandscape,
                     differs = isPerTitle && current.lockLandscape != global.lockLandscape,
-                    onChange = { current = current.copy(lockLandscape = it) }
+                    onChange = { update(current.copy(lockLandscape = it)) }
                 )
             }
         )),
@@ -184,7 +185,8 @@ fun SettingsScreen(
                     valueRange = 0f..0.5f,
                     valueText = "%.2f".format(Locale.US, current.stickDeadzone),
                     differs = isPerTitle && current.stickDeadzone != global.stickDeadzone,
-                    onChange = { current = current.copy(stickDeadzone = it) }
+                    onChange = { current = current.copy(stickDeadzone = it) },
+                    onFinish = { update(current.copy(stickDeadzone = it)) }
                 )
             },
             SettingRowDef(stringResource(R.string.rear_touch)) {
@@ -192,7 +194,7 @@ fun SettingsScreen(
                     label = stringResource(R.string.rear_touch),
                     checked = current.rearTouch,
                     differs = isPerTitle && current.rearTouch != global.rearTouch,
-                    onChange = { current = current.copy(rearTouch = it) }
+                    onChange = { update(current.copy(rearTouch = it)) }
                 )
             },
             SettingRowDef(stringResource(R.string.pad_opacity)) {
@@ -202,7 +204,8 @@ fun SettingsScreen(
                     valueRange = 0.05f..1f,
                     valueText = "%.2f".format(Locale.US, current.pad.opacity),
                     differs = isPerTitle && current.pad.opacity != global.pad.opacity,
-                    onChange = { current = current.copy(pad = current.pad.copy(opacity = it)) }
+                    onChange = { current = current.copy(pad = current.pad.copy(opacity = it)) },
+                    onFinish = { update(current.copy(pad = current.pad.copy(opacity = it))) }
                 )
             },
             SettingRowDef(stringResource(R.string.pad_scale)) {
@@ -212,7 +215,8 @@ fun SettingsScreen(
                     valueRange = 0.5f..2f,
                     valueText = "%.2f".format(Locale.US, current.pad.scale),
                     differs = isPerTitle && current.pad.scale != global.pad.scale,
-                    onChange = { current = current.copy(pad = current.pad.copy(scale = it)) }
+                    onChange = { current = current.copy(pad = current.pad.copy(scale = it)) },
+                    onFinish = { update(current.copy(pad = current.pad.copy(scale = it))) }
                 )
             },
             SettingRowDef(stringResource(R.string.pad_vibrate)) {
@@ -220,7 +224,7 @@ fun SettingsScreen(
                     label = stringResource(R.string.pad_vibrate),
                     checked = current.pad.vibrate,
                     differs = isPerTitle && current.pad.vibrate != global.pad.vibrate,
-                    onChange = { current = current.copy(pad = current.pad.copy(vibrate = it)) }
+                    onChange = { update(current.copy(pad = current.pad.copy(vibrate = it))) }
                 )
             }
         )),
@@ -230,7 +234,7 @@ fun SettingsScreen(
                     label = stringResource(R.string.debug_capture),
                     checked = current.debugCapture,
                     differs = isPerTitle && current.debugCapture != global.debugCapture,
-                    onChange = { current = current.copy(debugCapture = it) }
+                    onChange = { update(current.copy(debugCapture = it)) }
                 )
             },
             SettingRowDef(stringResource(R.string.console_notes)) {
@@ -238,7 +242,7 @@ fun SettingsScreen(
                     label = stringResource(R.string.console_notes),
                     checked = current.consoleNotes,
                     differs = isPerTitle && current.consoleNotes != global.consoleNotes,
-                    onChange = { current = current.copy(consoleNotes = it) }
+                    onChange = { update(current.copy(consoleNotes = it)) }
                 )
             },
             SettingRowDef(stringResource(R.string.fast_forward)) {
@@ -248,7 +252,8 @@ fun SettingsScreen(
                     valueRange = 0f..10000f,
                     valueText = "%d".format(Locale.US, current.fastForward),
                     differs = isPerTitle && current.fastForward != global.fastForward,
-                    onChange = { current = current.copy(fastForward = it.toInt()) }
+                    onChange = { current = current.copy(fastForward = it.toInt()) },
+                    onFinish = { update(current.copy(fastForward = it.toInt())) }
                 )
             },
             SettingRowDef(stringResource(R.string.profile)) {
@@ -408,9 +413,6 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Button(onClick = { save() }, modifier = Modifier.height(48.dp).weight(1f), shape = RoundedCornerShape(24.dp)) {
-                        Text(stringResource(R.string.save))
-                    }
                     if (isPerTitle) {
                         Button(
                             onClick = { store.savePatch(titleId!!, null); onBack() },
@@ -421,10 +423,10 @@ fun SettingsScreen(
                     Button(
                         onClick = {
                             if (isPerTitle) {
-                                current = global
+                                update(global)
                             } else {
                                 val defaults = Settings()
-                                current = current.copy(
+                                update(current.copy(
                                     pauseOnBlur = defaults.pauseOnBlur,
                                     showFps = defaults.showFps,
                                     scaling = defaults.scaling,
@@ -439,7 +441,7 @@ fun SettingsScreen(
                                     lockLandscape = defaults.lockLandscape,
                                     debugCapture = defaults.debugCapture,
                                     consoleNotes = defaults.consoleNotes
-                                )
+                                ))
                             }
                         },
                         modifier = Modifier.height(48.dp).weight(1f),
@@ -559,7 +561,7 @@ private fun SelectionRow(label: String, valueLabel: String, options: List<Pair<S
 
 // Slider row with a custom thumb
 @Composable
-private fun SliderRow(label: String, value: Float, valueRange: ClosedFloatingPointRange<Float>, valueText: String, differs: Boolean, onChange: (Float) -> Unit) {
+private fun SliderRow(label: String, value: Float, valueRange: ClosedFloatingPointRange<Float>, valueText: String, differs: Boolean, onChange: (Float) -> Unit, onFinish: (Float) -> Unit = {}) {
     val scheme = MaterialTheme.colorScheme
     Column(modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -577,6 +579,7 @@ private fun SliderRow(label: String, value: Float, valueRange: ClosedFloatingPoi
         Slider(
             state = sliderState,
             onValueChange = { sliderState.value = it; onChange(it) },
+            onValueChangeFinished = { onFinish(sliderState.value) },
             modifier = Modifier.fillMaxWidth(),
             thumb = {
                 Box(
