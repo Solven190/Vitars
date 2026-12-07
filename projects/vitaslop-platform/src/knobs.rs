@@ -82,7 +82,7 @@ pub const OVERRIDABLE: &[&str] = &[
     // 100%). How two engines with headroom are compared; audio overruns by design.
     "VITASLOP_BROWSER_UNPACED",
     // The negative control for what `RenderSceneBuilder` stopped re-deriving and stopped
-    // timing every frame - see `render::build_fastpath`. Overridable because the only rig
+    // timing every frame - see `software_rasterizer::build_fastpath`. Overridable because the only rig
     // that can price it is a browser run.
     "VITASLOP_BUILD_FASTPATH",
     // `<from>-<to>` display frames: the diagnostics panel's CALL TABLE - every distinct
@@ -148,7 +148,7 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITASLOP_DIRTY_MARK_TEST",
     "VITASLOP_DIRTY_RUN_MARK",
     // `1`: the transpiler marks SP-relative stores too, instead of leaving them to the host's
-    // stack stamping (`emit::plan_dirty_run`, `host::GuestStacks`).
+    // stack stamping (`emit::plan_dirty_run`, `host_calls::GuestStacks`).
     "VITASLOP_DIRTY_SP_MARKS",
     // The dispatch ABLATION: route even a fallthrough through the function's `br_table`.
     // Browser-reachable because the question it answers is a V8 branch-prediction question -
@@ -957,7 +957,7 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITASLOP_TEX_DIRTY_CENSUS",
     // Milliseconds of one frame the INLINE block encode may spend. Default 2.0; `0` removes
     // the budget. A texture refused by it takes the ordinary RGBA8 path and is encoded on a
-    // later frame. See `render::inline_encode_budget_ms`.
+    // later frame. See `software_rasterizer::inline_encode_budget_ms`.
     "VITASLOP_TEX_ENCODE_BUDGET_MS",
     // The deferred ETC2 encode (gpu.rs `tex_encode_defer`) and its per-frame budget. Browser-
     // reachable because only a phone's GPU makes the inline encode a freeze.
@@ -965,7 +965,7 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITASLOP_TEX_ENCODE_DEFER_UNITS",
     // `0` restores the one-shot encode: an encode that starts runs to completion however long
     // it takes, and a texture too large for a frame is refused outright. The A/B arm for the
-    // RESUMABLE encode - see `render::PartialEncode`.
+    // RESUMABLE encode - see `software_rasterizer::PartialEncode`.
     "VITASLOP_TEX_ENCODE_RESUME",
     "VITASLOP_TEX_MEMO_PER_SCENE",
     // Names the guest code that WROTE a uniform, by parameter name, with its `lr`. Needed in
@@ -1208,7 +1208,6 @@ pub fn set_override(name: &str, value: &str) {
     // purpose (it is the wasm-safe, game-data-free half of the renderer), so it cannot read
     // this one. Forwarding here is what makes those arms reachable from the browser at all,
     // and `set_arm` ignores every name it does not own.
-    #[cfg(feature = "gpu")]
     vitaslop_gxp_shader::link::set_arm(name, value);
 }
 
@@ -1218,14 +1217,7 @@ pub fn set_override(name: &str, value: &str) {
 /// crate that depends on nothing, so the only way a browser diagnostic can report the arm it is
 /// running is through here. Without the feature there is no emitter and no arm to report.
 pub fn shader_arms_line() -> String {
-    #[cfg(feature = "gpu")]
-    {
-        vitaslop_gxp_shader::link::arms_line()
-    }
-    #[cfg(not(feature = "gpu"))]
-    {
-        "no shader emitter in this build".to_string()
-    }
+    vitaslop_gxp_shader::link::arms_line()
 }
 
 /// >>> HOW MUCH MEMORY THE MACHINE THIS IS RUNNING ON ACTUALLY HAS, AND WHAT THE CACHES DO

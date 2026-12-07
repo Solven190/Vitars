@@ -158,7 +158,7 @@ struct CachedGlyph {
 }
 
 /// The stateful ScePvf model: owns the backend, the open lib/font handles, and the
-/// glyph cache. Lives in [`crate::host::VitaState`]. Glyph caching sits above the
+/// glyph cache. Lives in [`crate::host_calls::VitaState`]. Glyph caching sits above the
 /// backend so every backend benefits and a title re-rendering the same UI text each
 /// frame only rasterizes each glyph once.
 pub struct FontLibrary {

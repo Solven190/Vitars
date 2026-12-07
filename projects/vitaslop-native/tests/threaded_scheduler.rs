@@ -140,7 +140,7 @@ impl MockKernel {
             r3: 0,
             stack_top: Self::stack_for(thid),
             thid,
-            priority: vitaslop_runtime::host::DEFAULT_THREAD_PRIORITY,
+            priority: vitaslop_runtime::host_calls::DEFAULT_THREAD_PRIORITY,
         });
     }
 
@@ -297,7 +297,7 @@ impl ImportDispatch for ExitHandlerKernel {
         if std::mem::replace(&mut self.handed_out, true) {
             return Vec::new();
         }
-        vec![GuestCall { entry: HANDLER, args: vec![vitaslop_runtime::host::THREAD_EVENT_EXIT, 0, code, 0] }]
+        vec![GuestCall { entry: HANDLER, args: vec![vitaslop_runtime::host_calls::THREAD_EVENT_EXIT, 0, code, 0] }]
     }
 }
 

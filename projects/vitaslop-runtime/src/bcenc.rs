@@ -2,7 +2,7 @@
 //!
 //! # Why an encoder exists at all
 //! The guest's `UBC1/2/3` surfaces ARE BC1/2/3 and go to the GPU untouched
-//! ([`crate::render::compressed_source`]). PVRTC does not: WebGPU has no PVRTC format on any
+//! ([`crate::software_rasterizer::compressed_source`]). PVRTC does not: WebGPU has no PVRTC format on any
 //! adapter, so a PVRTC surface is CPU-decoded to RGBA8 and lands on the GPU at eight times its
 //! size. MEASURED on one retail race frame, that family alone is **159.9 MB of a 259 MB working
 //! set** - the largest single item by a wide margin, and the reason a phone's allocation fails
@@ -20,7 +20,7 @@
 //!
 //! # Provenance
 //! Written from the published BC1/BC3 BLOCK FORMAT (the bit layout is what
-//! [`crate::render::decode_bc_texel`] already decodes, and that decoder is this one's test
+//! [`crate::software_rasterizer::decode_bc_texel`] already decodes, and that decoder is this one's test
 //! oracle). The endpoint search is the obvious one - the RGB bounding box of the block, inset,
 //! then a least-squares refit against the chosen indices. No encoder source was consulted.
 
@@ -345,7 +345,7 @@ pub fn is_opaque(rgba: &[u8]) -> bool {
 
 /// How many 4x4 blocks an image of this size is made of, in the linear order every encoder here
 /// walks them in. The unit a RESUMABLE encode counts progress in - see
-/// [`crate::render::transcoded_source`].
+/// [`crate::software_rasterizer::transcoded_source`].
 pub fn block_count(w: u32, h: u32) -> u32 {
     w.div_ceil(4) * h.div_ceil(4)
 }
@@ -358,7 +358,7 @@ pub fn encode_bc1(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
 /// `count` blocks of [`encode_bc1`] starting at linear block index `first`.
 ///
 /// # Why a RANGE, and why it is bit-identical to the whole image
-/// The resumable encode ([`crate::render::transcoded_source`]) has to be able to stop when the
+/// The resumable encode ([`crate::software_rasterizer::transcoded_source`]) has to be able to stop when the
 /// frame's budget is spent and continue on the next frame, and a block codec is exactly the
 /// thing that can: every 4x4 block is encoded from `gather`, which reads the SOURCE image and
 /// clamps at its edges, so a block's bytes do not depend on any other block or on where the walk
@@ -454,7 +454,7 @@ mod tests {
             for x in 0..w {
                 let bi = (y / 4) * w.div_ceil(4) + (x / 4);
                 let block = &data[(bi * bb) as usize..((bi + 1) * bb) as usize];
-                let c = crate::render::decode_bc_texel(block, fmt, x % 4, y % 4);
+                let c = crate::software_rasterizer::decode_bc_texel(block, fmt, x % 4, y % 4);
                 let o = ((y * w + x) * 4) as usize;
                 out[o..o + 4].copy_from_slice(&c);
             }
@@ -1049,7 +1049,7 @@ mod tests {
 /// PUBLISHED definition rather than against this module's own round-trip.
 ///
 /// # Why this is separate from the tests above
-/// Every test in `tests` encodes and then decodes with [`crate::render::decode_bc_texel`], so
+/// Every test in `tests` encodes and then decodes with [`crate::software_rasterizer::decode_bc_texel`], so
 /// they prove the encoder and that decoder AGREE. That is a weaker claim than it looks: both
 /// were written here, from one reading of one format description, and a misreading shared by
 /// the two round-trips perfectly.
@@ -1062,7 +1062,7 @@ mod tests {
 #[cfg(test)]
 mod conformance {
     use super::*;
-    use crate::render::decode_bc_texel;
+    use crate::software_rasterizer::decode_bc_texel;
 
     /// `UBC1` - the guest base format that IS BC1.
     const UBC1: u32 = 0x85;

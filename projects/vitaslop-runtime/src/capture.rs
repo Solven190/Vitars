@@ -262,7 +262,7 @@ pub struct BoundTexture {
     /// `f * face_bytes`, whether or not the chain was snapshotted.
     pub face_bytes: u32,
     /// How many mip levels of each face `pixels` holds, counting level 0. Level `l` starts
-    /// at `f * face_bytes + crate::render::level_offset(.., l)`.
+    /// at `f * face_bytes + crate::software_rasterizer::level_offset(.., l)`.
     ///
     /// # Why the chain is snapshotted at all
     /// The hardware samples the guest's OWN mip levels. We used to read level 0 and box-filter
@@ -287,7 +287,7 @@ pub struct BoundTexture {
     /// >>> AN IDENTITY FOR [`Self::pixels`] THAT AN ALLOCATOR CANNOT RECYCLE.
     ///
     /// Consumers key their decode and upload caches on "are these the same bytes", and the
-    /// cheap answer used to be `pixels.as_ptr()` - see `render::tex_key`, which folded it into
+    /// cheap answer used to be `pixels.as_ptr()` - see `software_rasterizer::tex_key`, which folded it into
     /// a 64-bit key nothing verifies. That is only sound while the buffer is ALIVE. It is not
     /// alive: the snapshot layer frees a texture's buffer and allocates a new one the moment
     /// the guest rewrites that texture, and an allocator handing the freed address straight
@@ -585,7 +585,7 @@ pub struct Draw {
     /// The vertex program SYNTHESIZES this draw's primitive rather than reading it: the
     /// stream holds one record per sprite (a centre plus an expansion basis - a
     /// scale/rotation, or an explicit right/up billboard axis pair) and the shader builds
-    /// the corners. See [`crate::host::VitaState::reflected_shader_expanded`].
+    /// the corners. See [`crate::host_calls::VitaState::reflected_shader_expanded`].
     ///
     /// The fixed-function approximation has no shader, so there is nothing here it can
     /// rasterize: joining the raw records as triangles connects unrelated sprite centres
@@ -1631,7 +1631,7 @@ impl Capture {
     /// a mirror, a reflection and an environment-probe face are all smaller. Requiring a
     /// camera is what excludes the rest for free - a shadow pass is drawn through an
     /// ORTHOGRAPHIC matrix, which is affine, so it has no eye to recover
-    /// ([`scene_eye`](crate::render::scene_eye) returns `None`), and the composite has no
+    /// ([`scene_eye`](crate::software_rasterizer::scene_eye) returns `None`), and the composite has no
     /// world-to-clip matrix at all.
     ///
     /// A title whose frame is one scene selects that scene, unchanged, and a frame with no
@@ -1664,7 +1664,7 @@ impl Capture {
             .unwrap_or_default();
         frame
             .iter()
-            .filter(|s| crate::render::scene_eye(s).is_some())
+            .filter(|s| crate::software_rasterizer::scene_eye(s).is_some())
             .max_by_key(|s| {
                 let area = s
                     .color

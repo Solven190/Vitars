@@ -12,8 +12,8 @@
 
 use std::hash::Hasher;
 
-use vitaslop_runtime::ingest::pipeline::decrypt_container;
-use vitaslop_runtime::ingest::vfs::DirVfs;
+use vitaslop_ingest::pipeline::decrypt_container;
+use vitaslop_ingest::vfs::DirVfs;
 use vitaslop_runtime::link::link;
 
 #[global_allocator]

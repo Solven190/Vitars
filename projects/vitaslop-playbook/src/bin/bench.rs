@@ -281,7 +281,7 @@ fn report(
         win.suspends,
         win.fuel.checked_div(win.suspends).unwrap_or(0),
         win.fuel_max,
-        vitaslop_runtime::host::QUANTUM_FUEL,
+        vitaslop_runtime::host_calls::QUANTUM_FUEL,
     );
 
     // >>> THE ABSOLUTE THROUGHPUT NUMBER, and the only one here that is not relative.
@@ -315,7 +315,7 @@ fn report(
 
     // What `RenderSceneBuilder::build` did, in the same units the browser reports, so the
     // two engines' build cost is comparable without comparing two machines' clocks.
-    println!("bench: {}", vitaslop_runtime::render::take_build_work().line(frame_ms.len() as u64));
+    println!("bench: {}", vitaslop_runtime::software_rasterizer::take_build_work().line(frame_ms.len() as u64));
 
     // The thread TABLE size, beside the resume count, because every scheduler pass is a
     // scan of it: a finished thread keeps its slot for the whole run (its index is stable

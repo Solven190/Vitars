@@ -33,7 +33,7 @@
 //! - `VITASLOP_DUMP_IMAGE` writes the combined image to `VITASLOP_SHOT_DIR`.
 //! - `VITASLOP_TRACE_IO` logs every `sceIoOpen` (path, flags, result) - the fastest
 //!   way to spot a title that quits because a required data file is missing (a wrong
-//!   mount prefix or filename case). See `host::vfs_key`.
+//!   mount prefix or filename case). See `host_calls::vfs_key`.
 //! - `VITASLOP_TRACE_EXIT` dumps, when the guest calls `sceKernelExitProcess`, the
 //!   exit code, the caller (LR) + a stack window with code-range words flagged, and
 //!   the last 30 host calls tagged by thread - so a clean early-exit is traceable to
@@ -46,9 +46,9 @@
 //!   guest addresses (also done automatically for any `RunReport::Error`).
 
 use vitaslop_loader as loader;
-use vitaslop_native::{render, CtrlFrame, RunReport, ThreadedScheduler, VitaEnv, World};
-use vitaslop_runtime::ingest::pipeline::decrypt_container;
-use vitaslop_runtime::ingest::vfs::DirVfs;
+use vitaslop_native::{software_rasterizer, CtrlFrame, RunReport, ThreadedScheduler, VitaEnv, World};
+use vitaslop_ingest::pipeline::decrypt_container;
+use vitaslop_ingest::vfs::DirVfs;
 use vitaslop_runtime::link::link;
 
 const WIDTH: u32 = 960;
@@ -214,7 +214,7 @@ fn retail_boot_probe() {
         let work = std::env::var("VITASLOP_GAME_WORK").expect("VITASLOP_GAME_WORK for pkg");
         let pkg_bytes = std::fs::read(pkg).expect("read pkg");
         let work_bytes = std::fs::read(work).expect("read work.bin");
-        vitaslop_runtime::ingest::pipeline::decrypt_pkg(&pkg_bytes, &work_bytes).expect("decrypt pkg")
+        vitaslop_ingest::pipeline::decrypt_pkg(&pkg_bytes, &work_bytes).expect("decrypt pkg")
     } else {
         decrypt_container(&mut DirVfs::new(dir.as_ref().unwrap())).expect("decrypt container")
     };
@@ -1237,7 +1237,7 @@ fn retail_boot_probe() {
                     // bytes to the shot dir, so the atlas can be inspected directly.
                     if std::env::var("VITASLOP_DUMP_TEX").is_ok()
                         && let Ok(dir) = std::env::var("VITASLOP_SHOT_DIR") {
-                            let (tw, th, rgba) = render::decode_texture_rgba8(t);
+                            let (tw, th, rgba) = software_rasterizer::decode_texture_rgba8(t);
                             let raw = format!("{dir}/tex_s{i}_d{j}_{tw}x{th}.rgba");
                             let _ = std::fs::write(&raw, &rgba);
                             let g = format!("{dir}/tex_s{i}_d{j}_{}x{}.gray", t.width, t.height);
@@ -1266,7 +1266,7 @@ fn retail_boot_probe() {
             let start = shot_last.map(|k| total.saturating_sub(k)).unwrap_or(0);
             let mut frames_written = 0;
             for (i, scene) in st.capture.scenes.iter().enumerate().skip(start) {
-                let fb = render::render_scene(scene, WIDTH, HEIGHT, CLEAR);
+                let fb = software_rasterizer::render_scene(scene, WIDTH, HEIGHT, CLEAR);
                 std::fs::write(format!("{dir}/frame_{i:04}.png"), fb.to_png()).expect("write png");
                 frames_written += 1;
             }
@@ -1319,7 +1319,7 @@ fn retail_boot_probe() {
             // vanish on the GPU (wrong pipeline, off-screen, or out-of-range depth).
             if std::env::var("VITASLOP_DUMP_RENDERSCENE").is_ok()
                 && let Some(scene) = st.capture.scenes.last() {
-                    let rs = vitaslop_runtime::render::RenderSceneBuilder::new().build(scene);
+                    let rs = vitaslop_runtime::software_rasterizer::RenderSceneBuilder::new().build(scene);
                     eprintln!("RENDERSCENE last scene: {} draws", rs.draws.len());
                     let lanef = |b: &[u8], o: usize| f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
                     for (di, d) in rs.draws.iter().enumerate() {
@@ -1390,7 +1390,7 @@ fn retail_boot_probe() {
                             // Mean per-channel abs diff vs the software oracle for this scene,
                             // so GPU/oracle agreement on the real title's frames is a number,
                             // not just an eyeball of the two PNGs.
-                            let sw = render::render_scene(scene, WIDTH, HEIGHT, CLEAR);
+                            let sw = software_rasterizer::render_scene(scene, WIDTH, HEIGHT, CLEAR);
                             let sum: u64 = sw
                                 .rgba
                                 .iter()

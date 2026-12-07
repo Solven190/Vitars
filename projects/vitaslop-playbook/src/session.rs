@@ -35,7 +35,7 @@ use vitaslop_runtime::guest_read::{CmpOp, ValType, WatchDecl};
 use vitaslop_runtime::timeline::{parse_input, InputSegment, SharedTimeline, Timeline, TimelineWorld};
 use vitaslop_runtime::{CtrlFrame, TouchFrame, VitaEnv};
 
-use vitaslop_runtime::render;
+use vitaslop_runtime::software_rasterizer;
 
 use vitaslop_native::observe;
 use vitaslop_native::observe::{format_f64, sample_watch, signature, write_shot};
@@ -118,9 +118,9 @@ pub struct Session {
     /// The previous `locate` report, so the next one can say what MOVED. That delta
     /// is how the player object is identified in a scene of hundreds of draws: it is
     /// the one whose world position responds to the pad.
-    last_locate: Option<Vec<render::ObjectLoc>>,
+    last_locate: Option<Vec<software_rasterizer::ObjectLoc>>,
     /// The previous `sprites` report - the same idea as `last_locate`, for the 2D path.
-    last_sprites: Option<Vec<render::SpriteLoc>>,
+    last_sprites: Option<Vec<software_rasterizer::SpriteLoc>>,
     /// Where the capture's coordinate origin has travelled to since the first `locate` of
     /// this session, accumulated from the per-report estimates.
     ///
@@ -128,7 +128,7 @@ pub struct Session {
     /// is that position measured in the coordinates the first report used, whatever the
     /// origin has done since. An anchor OBJECT gives the same thing exactly rather than
     /// cumulatively, but only while that object stays in view - which a mesh behind a
-    /// moving vehicle does not. See [`render::origin_drift`].
+    /// moving vehicle does not. See [`software_rasterizer::origin_drift`].
     drift_origin: [f32; 3],
     /// How many reports have contributed to `drift_origin`, so a caller can judge how
     /// much accumulated estimate error is in it.
@@ -1244,18 +1244,18 @@ impl Session {
         &mut self,
         want: FrameRef,
     ) -> Result<
-        (Vec<render::ObjectLoc>, [f32; 3], Option<render::OriginDrift>, Option<Vec<render::ObjectLoc>>),
+        (Vec<software_rasterizer::ObjectLoc>, [f32; 3], Option<software_rasterizer::OriginDrift>, Option<Vec<software_rasterizer::ObjectLoc>>),
         String,
     > {
         let objects = {
             let host = self.sched.host();
             let scene = host.state.capture.world_scene().ok_or("no scene captured yet")?;
-            render::locate_scene(scene, observe::WIDTH, observe::HEIGHT)
+            software_rasterizer::locate_scene(scene, observe::WIDTH, observe::HEIGHT)
         };
         let previous = self.last_locate.replace(objects.clone());
         let drift = previous
             .as_deref()
-            .and_then(|p| render::origin_drift(p, &objects, 0.05))
+            .and_then(|p| software_rasterizer::origin_drift(p, &objects, 0.05))
             .filter(|d| d.reliable());
         if let Some(d) = drift {
             for c in 0..3 {
@@ -1267,7 +1267,7 @@ impl Session {
             FrameRef::Raw => [0.0; 3],
             FrameRef::Stable => self.drift_origin,
             FrameRef::Anchor(id) => {
-                let hits: Vec<&render::ObjectLoc> = objects.iter().filter(|o| o.id == id).collect();
+                let hits: Vec<&software_rasterizer::ObjectLoc> = objects.iter().filter(|o| o.id == id).collect();
                 match hits.len() {
                     1 => hits[0].world,
                     // Both are silent-wrong-answer machines if tolerated: an absent anchor
@@ -1382,9 +1382,9 @@ impl Session {
             // Matched to the previous frame by GEOMETRY id, never by draw index - the draw
             // list is rebuilt every frame - and measured against the drift-corrected
             // expected position, so a row of identical cones is not matched post-to-
-            // neighbouring-post. See `render::world_motion`.
+            // neighbouring-post. See `software_rasterizer::world_motion`.
             let delta =
-                previous.as_ref().and_then(|prev| render::world_motion(prev, o, shift));
+                previous.as_ref().and_then(|prev| software_rasterizer::world_motion(prev, o, shift));
             // Drift compensation leaves a little numerical residue on bolted-down
             // geometry (the origin's displacement is estimated, not exact), so `--moving`
             // needs a threshold above that noise rather than a strict inequality.
@@ -1560,13 +1560,13 @@ impl Session {
             // 98% of vertices: a skydome is a few vertices spanning kilometres, and
             // letting it set the extent puts the playable area in four pixels.
             None => {
-                let raw = render::world_extent(&scene, 0.98)
+                let raw = software_rasterizer::world_extent(&scene, 0.98)
                     .ok_or("scene has no 3D geometry to map")?;
                 [raw[0] - origin[0], raw[1] - origin[2], raw[2] - origin[0], raw[3] - origin[2]]
             }
         };
-        let view = render::MapView { extent, width: size.0.max(1), height: size.1.max(1) };
-        let mut map = render::render_map(&scene, view, observe::CLEAR, ssaa, ceiling, origin);
+        let view = software_rasterizer::MapView { extent, width: size.0.max(1), height: size.1.max(1) };
+        let mut map = software_rasterizer::render_map(&scene, view, observe::CLEAR, ssaa, ceiling, origin);
         let ground = map.ground_level(0.25).unwrap_or(0.0);
 
         // Marks: either an object id from `locate` (the usual case - mark the player) or
@@ -1715,12 +1715,12 @@ impl Session {
             let Some(scene) = host.state.capture.scenes.last() else {
                 return "no scene captured yet".into();
             };
-            render::locate_sprites(scene, observe::WIDTH, observe::HEIGHT)
+            software_rasterizer::locate_sprites(scene, observe::WIDTH, observe::HEIGHT)
         };
         let previous = self.last_sprites.replace(sprites.clone());
         let drift = previous
             .as_deref()
-            .and_then(|p| render::scroll_drift(p, &sprites, 0.75))
+            .and_then(|p| software_rasterizer::scroll_drift(p, &sprites, 0.75))
             .filter(|d| d.reliable());
         let shift = drift.map(|d| d.delta).unwrap_or([0.0; 3]);
         let mut lines = Vec::new();
@@ -1732,7 +1732,7 @@ impl Session {
             if only_id.is_some_and(|w| w != s.id) || (textured_only && !s.textured) {
                 continue;
             }
-            let motion = previous.as_ref().and_then(|p| render::sprite_motion(p, s, shift));
+            let motion = previous.as_ref().and_then(|p| software_rasterizer::sprite_motion(p, s, shift));
             // Above the residue the scroll estimate leaves on a static sprite.
             const MOVING_MIN: f32 = 0.6;
             if moving && motion.map(|(_, m)| m).unwrap_or(0.0) <= MOVING_MIN {
@@ -1791,7 +1791,7 @@ impl Session {
     /// reports a heading that flips 180 degrees while the car drives dead straight.
     fn cmd_camera(&self, args: &str) -> String {
         let host = self.sched.host();
-        let fmt = |e: &render::Eye| {
+        let fmt = |e: &software_rasterizer::Eye| {
             format!(
                 "eye=({:.2},{:.2},{:.2}) dir=({:.4},{:.4},{:.4}) bearing={:.2}",
                 e.pos[0], e.pos[1], e.pos[2], e.dir[0], e.dir[1], e.dir[2], e.bearing
@@ -1807,7 +1807,7 @@ impl Session {
                     Some(c) => format!("{:#x}:{}x{}", c.data_addr, c.width, c.height),
                     None => "none".into(),
                 };
-                let cam = match render::scene_eye(s) {
+                let cam = match software_rasterizer::scene_eye(s) {
                     Some(e) => fmt(&e),
                     None => "no world-to-clip matrix".into(),
                 };
@@ -1821,7 +1821,7 @@ impl Session {
         let Some(scene) = host.state.capture.world_scene() else {
             return "no scene captured yet".into();
         };
-        match render::scene_eye(scene) {
+        match software_rasterizer::scene_eye(scene) {
             Some(e) => format!("frame={} {}", self.frame(), fmt(&e)),
             None => format!("frame={} no world-to-clip matrix in this frame", self.frame()),
         }
@@ -1882,9 +1882,9 @@ impl Session {
             let host = self.sched.host();
             host.state.capture.world_scene().cloned().ok_or("no scene captured yet")?
         };
-        let tris = render::surface_tris(&scene);
+        let tris = software_rasterizer::surface_tris(&scene);
         if let Some(p) = at {
-            let Some((hit, y)) = render::surface_at(&tris, p[0], p[1], ceiling) else {
+            let Some((hit, y)) = software_rasterizer::surface_at(&tris, p[0], p[1], ceiling) else {
                 return Ok(format!(
                     "frame={} no surface covers ({:.2},{:.2}) among {} triangles",
                     self.frame(),
@@ -1972,22 +1972,22 @@ impl Session {
         slope: f32,
         clearance: f32,
         ssaa: u32,
-    ) -> Result<(render::WorldMap, render::Traversable, [f32; 3]), String> {
+    ) -> Result<(software_rasterizer::WorldMap, software_rasterizer::Traversable, [f32; 3]), String> {
         let scene = {
             let host = self.sched.host();
             host.state.capture.world_scene().cloned().ok_or("no scene captured yet")?
         };
         let (_, origin, _, _) = self.locate_frame(want)?;
-        let raw = render::world_extent(&scene, 0.98).ok_or("scene has no 3D geometry to map")?;
+        let raw = software_rasterizer::world_extent(&scene, 0.98).ok_or("scene has no 3D geometry to map")?;
         let extent =
             [raw[0] - origin[0], raw[1] - origin[2], raw[2] - origin[0], raw[3] - origin[2]];
-        let view = render::MapView { extent, width: size.0.max(1), height: size.1.max(1) };
-        let map = render::render_map(&scene, view, observe::CLEAR, ssaa, ceiling, origin);
+        let view = software_rasterizer::MapView { extent, width: size.0.max(1), height: size.1.max(1) };
+        let map = software_rasterizer::render_map(&scene, view, observe::CLEAR, ssaa, ceiling, origin);
         let s = map.view.scale();
         let unit = s[0].max(s[1]).max(1e-6);
         let rise = slope * unit;
         let clear_px = (clearance / unit).round().max(0.0) as u32;
-        let mask = render::Traversable::from_map(&map, rise, clear_px);
+        let mask = software_rasterizer::Traversable::from_map(&map, rise, clear_px);
         Ok((map, mask, origin))
     }
 
@@ -2038,7 +2038,7 @@ impl Session {
                 .ok_or("--mask-out needs a --shots directory to write into")?;
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let path = dir.join(format!("{name}.png"));
-            let png = render::rgba_to_png(mask.width, mask.height, &mask.to_rgba());
+            let png = software_rasterizer::rgba_to_png(mask.width, mask.height, &mask.to_rgba());
             std::fs::write(&path, png).map_err(|e| e.to_string())?;
             out.push_str(&format!("mask png {}\n", path.display()));
         }
@@ -2157,8 +2157,8 @@ impl Session {
     /// like a route that visits it.
     fn plan_legs(
         &self,
-        map: &render::WorldMap,
-        mask: &render::Traversable,
+        map: &software_rasterizer::WorldMap,
+        mask: &software_rasterizer::Traversable,
         start: [f32; 2],
         p: &RouteOpts,
     ) -> Result<(Vec<[f32; 2]>, Vec<String>), String> {
@@ -2166,7 +2166,7 @@ impl Session {
         let mut notes: Vec<String> = Vec::new();
         let mut cur = start;
         for (n, dest) in p.to.iter().enumerate() {
-            match render::plan_route(map, mask, cur, *dest, p.snap) {
+            match software_rasterizer::plan_route(map, mask, cur, *dest, p.snap) {
                 Some(leg) => {
                     // The first point of a leg is where we already are.
                     for w in leg.iter().skip(1) {
@@ -2339,7 +2339,7 @@ impl Session {
         };
         let sample = |s: &mut Self, frames: u64| -> Result<Fix, String> {
             let (objects, origin, drift, previous) = s.locate_frame(want)?;
-            let hits: Vec<&render::ObjectLoc> = objects.iter().filter(|o| o.id == id).collect();
+            let hits: Vec<&software_rasterizer::ObjectLoc> = objects.iter().filter(|o| o.id == id).collect();
             let o = match hits.len() {
                 1 => hits[0],
                 0 => {
@@ -2355,7 +2355,7 @@ impl Session {
             let shift = drift.map(|d| d.delta).unwrap_or([0.0; 3]);
             let motion = previous
                 .as_ref()
-                .and_then(|p| render::world_motion(p, o, shift))
+                .and_then(|p| software_rasterizer::world_motion(p, o, shift))
                 .map(|(d, _)| d)
                 .unwrap_or([0.0; 3]);
             let dist = (motion[0] * motion[0] + motion[2] * motion[2]).sqrt();

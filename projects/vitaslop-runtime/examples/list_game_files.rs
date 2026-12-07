@@ -9,7 +9,7 @@ fn main() {
     let dir = args.next().expect("usage: list_game_files <dir> [filter]");
     let filter = args.next().unwrap_or_default().to_lowercase();
 
-    let mut vfs = vitaslop_runtime::ingest::vfs::MemVfs::new();
+    let mut vfs = vitaslop_ingest::vfs::MemVfs::new();
     let mut stack = Vec::from([std::path::PathBuf::from(&dir)]);
     while let Some(at) = stack.pop() {
         for entry in std::fs::read_dir(&at).expect("read dir") {
@@ -30,7 +30,7 @@ fn main() {
         }
     }
 
-    let game = vitaslop_runtime::ingest::pipeline::decrypt_container(&mut vfs).expect("decrypt");
+    let game = vitaslop_ingest::pipeline::decrypt_container(&mut vfs).expect("decrypt");
     let mut rows: Vec<(String, usize)> =
         game.files.into_files().map(|(p, b)| (p, b.len())).collect();
     rows.sort();

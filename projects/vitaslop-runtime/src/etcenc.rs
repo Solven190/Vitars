@@ -1129,7 +1129,7 @@ pub fn encode_etc2_rgb8(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
 
 /// `count` blocks of [`encode_etc2_rgb8`] starting at linear block index `first`. See
 /// [`crate::bcenc::encode_bc1_blocks`] for why a range is bit-identical to the whole image, and
-/// [`crate::render::transcoded_source`] for what needs one. THIS is the encoder that needed it:
+/// [`crate::software_rasterizer::transcoded_source`] for what needs one. THIS is the encoder that needed it:
 /// ETC2 is the family the target device takes and the only one whose encoder was ever the
 /// frame's cost.
 pub fn encode_etc2_rgb8_blocks(w: u32, h: u32, rgba: &[u8], first: u32, count: u32) -> Vec<u8> {

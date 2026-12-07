@@ -38,9 +38,9 @@ fn main() {
         // A decrypted dump needs only its manifest and `modules/`: the data files are
         // gigabytes nothing here reads. Anything else is decrypted whole.
         let is_dump = root
-            .join(vitaslop_runtime::ingest::pipeline::DUMP_MANIFEST)
+            .join(vitaslop_ingest::pipeline::DUMP_MANIFEST)
             .exists();
-        let mut vfs = vitaslop_runtime::ingest::vfs::MemVfs::new();
+        let mut vfs = vitaslop_ingest::vfs::MemVfs::new();
         let mut stack = Vec::from([root.to_path_buf()]);
         while let Some(at) = stack.pop() {
             for entry in std::fs::read_dir(&at).expect("read dir") {
@@ -69,11 +69,11 @@ fn main() {
         }
         let elfs: Vec<Vec<u8>> = if is_dump {
             let dump =
-                vitaslop_runtime::ingest::pipeline::mount_dump_lazy(&vfs, "").expect("mount dump");
+                vitaslop_ingest::pipeline::mount_dump_lazy(&vfs, "").expect("mount dump");
             dump.modules.into_iter().map(|m| m.elf).collect()
         } else {
             let game =
-                vitaslop_runtime::ingest::pipeline::decrypt_container(&mut vfs).expect("decrypt");
+                vitaslop_ingest::pipeline::decrypt_container(&mut vfs).expect("decrypt");
             game.modules.into_iter().map(|m| m.elf).collect()
         };
         let modules = elfs

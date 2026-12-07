@@ -1033,7 +1033,7 @@ fn an_indexed_forms_pointer_bound_covers_its_last_element() {
 // of the same decision, AND checked word for word against a host-side replay of it. The
 // work area is surrounded by sentinels so a store one slot over is visible.
 
-use vitaslop_runtime::host::GuestWords;
+use vitaslop_runtime::host_calls::GuestWords;
 use vitaslop_runtime::vita::lwwork;
 
 /// Where the test puts the mutex work area. Word 0 of the sentinel block, so
