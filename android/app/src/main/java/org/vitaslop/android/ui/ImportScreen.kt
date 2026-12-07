@@ -212,12 +212,12 @@ fun ImportScreen(
                                 PickRow(
                                     label = stringResource(R.string.import_package),
                                     pickedName = pkgUri?.let { fileName(resolver, it) },
-                                    onPick = { pickPkg.launch("*/*") }
+                                    onPick = { pickPkg.launch(arrayOf("*/*")) }
                                 )
                                 PickRow(
                                     label = stringResource(R.string.import_licence),
                                     pickedName = workUri?.let { fileName(resolver, it) },
-                                    onPick = { pickWork.launch("*/*") }
+                                    onPick = { pickWork.launch(arrayOf("*/*")) }
                                 )
                                 Text(stringResource(R.string.import_pkg_note), style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
                             }
@@ -233,7 +233,7 @@ fun ImportScreen(
                                 PickRow(
                                     label = stringResource(R.string.import_zip),
                                     pickedName = fileUri?.let { fileName(resolver, it) },
-                                    onPick = { pickFile.launch("*/*") }
+                                    onPick = { pickFile.launch(arrayOf("*/*")) }
                                 )
                                 Text(stringResource(R.string.import_zip_note), style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
                             }
@@ -241,7 +241,7 @@ fun ImportScreen(
                                 PickRow(
                                     label = stringResource(R.string.import_homebrew),
                                     pickedName = fileUri?.let { fileName(resolver, it) },
-                                    onPick = { pickFile.launch("*/*") }
+                                    onPick = { pickFile.launch(arrayOf("*/*")) }
                                 )
                                 Text(stringResource(R.string.import_vpk_note), style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
                             }

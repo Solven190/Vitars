@@ -35,6 +35,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.rememberSliderState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -59,6 +60,7 @@ import org.vitaslop.android.R
 import org.vitaslop.android.data.Settings
 import org.vitaslop.android.data.SettingsStore
 import org.vitaslop.android.data.UiPrefsStore
+import org.vitaslop.android.data.effective
 import org.vitaslop.android.ui.theme.AppThemeEnum
 import org.vitaslop.android.ui.theme.GlassDialogPanel
 import org.vitaslop.android.ui.theme.GlassSurface
@@ -78,7 +80,7 @@ fun SettingsScreen(
     onBack: () -> Unit
 ) {
     val global = remember { store.loadGlobal() }
-    var current by remember { mutableStateOf(global.effective(store.loadPatch(titleId))) }
+    var current by remember { mutableStateOf(global.effective(titleId?.let { store.loadPatch(it) })) }
     var tab by remember { mutableStateOf(0) }
     var searching by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
@@ -477,10 +479,11 @@ private fun SliderRow(label: String, value: Float, valueRange: ClosedFloatingPoi
             )
             Text(valueText, style = MaterialTheme.typography.bodyMedium, color = scheme.primary)
         }
+        val sliderState = rememberSliderState(value, trackRange = valueRange)
+        sliderState.value = value
         Slider(
-            value = value,
+            state = sliderState,
             onValueChange = onChange,
-            valueRange = valueRange,
             modifier = Modifier.fillMaxWidth(),
             thumb = {
                 Box(
