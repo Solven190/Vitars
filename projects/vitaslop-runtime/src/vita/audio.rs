@@ -12,7 +12,7 @@
 //! loading wait (which the spinning audio thread would otherwise starve) progresses.
 
 use crate::audio::AudioFormat;
-use crate::host::{GuestCtx, VitaState};
+use crate::host_calls::{GuestCtx, VitaState};
 use crate::{SvcOutcome, hostcall};
 
 /// Where `sceAudioIn` port ids start. Deliberately above anything `sceAudioOutOpenPort`
@@ -47,7 +47,7 @@ struct AudioPort {
     play_end_wall_us: u64,
 }
 
-/// Audio-output and NGS bookkeeping owned by [`VitaState`](crate::host::VitaState):
+/// Audio-output and NGS bookkeeping owned by [`VitaState`](crate::host_calls::VitaState):
 /// the set of open `sceAudioOut` ports plus the small amount of state the NGS HLE
 /// (`vita::ngs`) needs so it hands back stable handles and buffers across frames.
 #[derive(Default)]
@@ -785,7 +785,7 @@ fn pace_output(st: &mut VitaState, port: i32, buf: u32, paced_us: u64) -> Pace {
             None => 0,
         };
         return if ahead > lead {
-            if crate::host::wall_parks_served() {
+            if crate::host_calls::wall_parks_served() {
                 Pace::Wall(now_w + (ahead - lead))
             } else {
                 Pace::Sleep(ahead - lead)
@@ -879,7 +879,7 @@ fn audio_wall_pacing(st: &VitaState) -> Option<u64> {
     if !on || st.cur_frame() < ff {
         return None;
     }
-    crate::host::host_wall_us()
+    crate::host_calls::host_wall_us()
 }
 
 /// Whether `sceAudioOutOutput` paces by the port's play-out schedule (the default) - see
@@ -969,7 +969,7 @@ pub(super) fn out_release_port(_ctx: &mut GuestCtx, st: &mut VitaState, port: i3
 
 #[cfg(test)]
 mod open_port_tests {
-    use crate::host::VitaState;
+    use crate::host_calls::VitaState;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
     use vitaslop_transpiler::abi::REG_COUNT;
@@ -981,7 +981,7 @@ mod open_port_tests {
         let mut vfp = [0u32; VFP_ARG_COUNT];
         let mut bytes = vec![0u8; 64];
         let mut mem = SliceMemory(&mut bytes);
-        let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
         super::super::dispatch(
             crate::nid::lib::SCE_AUDIO,
             crate::nid::audio::OUT_OPEN_PORT,
@@ -1013,7 +1013,7 @@ mod open_port_tests {
         let mut vfp = [0u32; VFP_ARG_COUNT];
         let mut bytes = vec![0u8; 64];
         let mut mem = SliceMemory(&mut bytes);
-        let mut ctx = crate::host::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
         super::out_get_rest_sample(&mut ctx, st);
         regs[0] as i32
     }

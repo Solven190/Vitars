@@ -23,7 +23,7 @@
 //! produced the frame being served, so a stream that ever went out of order says so rather
 //! than playing the wrong audio.
 
-use crate::host::{GuestCtx, Ptr, VitaState};
+use crate::host_calls::{GuestCtx, Ptr, VitaState};
 use crate::hostcall;
 
 /// Field offsets in `SceAudiodecCtrl` (0x28 bytes), from `psp2/audiodec.h`.
@@ -695,7 +695,7 @@ pub(super) fn audiodec_decode_n_frames(
 /// changes, so an unknown or AAC handle answers false and the call is forwarded as before.
 pub fn decode_is_self_contained(
     st: &VitaState,
-    mem: &dyn crate::host::GuestMemory,
+    mem: &dyn crate::host_calls::GuestMemory,
     base: u32,
     p_ctrl: u32,
 ) -> bool {
@@ -957,7 +957,7 @@ fn report_resynced(st: &mut VitaState, dropped: u64) {
 #[cfg(test)]
 mod smp_route_tests {
     use super::*;
-    use crate::host::SliceMemory;
+    use crate::host_calls::SliceMemory;
 
     const BASE: u32 = 0x8100_0000;
     const CTRL_AT: u32 = BASE + 0x100;

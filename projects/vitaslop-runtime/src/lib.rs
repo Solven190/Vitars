@@ -30,8 +30,7 @@ pub mod call_table;
 pub mod font;
 pub mod gamedata;
 pub mod guest_read;
-pub mod host;
-pub mod ingest;
+pub mod host_calls;
 pub mod knobs;
 pub mod link;
 pub mod mp4;
@@ -41,7 +40,7 @@ pub mod observer;
 pub mod perf;
 pub mod psarc;
 pub mod pvrtc;
-pub mod render;
+pub mod software_rasterizer;
 pub mod rtt_writeback;
 /// Code found at run time, translated on a dispatch miss - the engine-independent half.
 pub mod runtime_code;
@@ -52,7 +51,7 @@ pub mod vita;
 pub mod world;
 
 pub use audio::{AudioFormat, AudioSink, NullSink};
-pub use host::{
+pub use host_calls::{
     GuestCall, GuestCallResult, GuestCtx, GuestMemory, ImportDispatch, Ptr, Reentry, SliceMemory,
     SvcDispatch, VFP_ARG_COUNT, VitaEnv, VitaState,
 };

@@ -1033,7 +1033,7 @@ mod tests {
     /// layout itself being wrong. Content-free assertions; skips without the fixture.
     #[test]
     fn reads_a_real_retail_movie() {
-        let Some(dir) = crate::ingest::testfix::game_dir() else {
+        let Some(dir) = vitaslop_ingest::testfix::game_dir() else {
             return;
         };
         // The fixture may be an app root or a dump root; look for movies under both.

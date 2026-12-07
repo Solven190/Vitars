@@ -85,7 +85,7 @@ const STACK_CHK_GUARD: u32 = 0x5e3a_9c00;
 /// physical LPDDR2, most of which a game may map). Allocations begin above the image
 /// (see [`LinkedProgram::alloc_base`]) and the stack descends from the top; the
 /// indirect-dispatch address table is appended immediately above this ceiling and is
-/// protected by the [`VitaState::galloc`](crate::host::VitaState::galloc) cap. A 3D
+/// protected by the [`VitaState::galloc`](crate::host_calls::VitaState::galloc) cap. A 3D
 /// title can need well over 256 MiB of heap before its first frame.
 pub const GUEST_MEM_BYTES: u32 = 0x2000_0000; // 512 MiB
 
@@ -217,7 +217,7 @@ impl LinkedProgram {
             let ptr = self.image_word(p + field)?;
             if ptr == 0 { None } else { self.image_word(ptr) }
         };
-        let priority = deref(0x14).map(|v| crate::host::resolve_priority(v as i32));
+        let priority = deref(0x14).map(|v| crate::host_calls::resolve_priority(v as i32));
         let affinity = deref(0x28).and_then(|m| {
             let m = if m & 0x0007_0000 == 0 {
                 (m & 0x7) << 16
@@ -1032,9 +1032,9 @@ fn apply_var_fixups(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ingest::pipeline::decrypt_container;
-    use crate::ingest::testfix;
-    use crate::ingest::vfs::DirVfs;
+    use vitaslop_ingest::pipeline::decrypt_container;
+    use vitaslop_ingest::testfix;
+    use vitaslop_ingest::vfs::DirVfs;
 
     /// Load every module from a privately-supplied dump, link them, and check the
     /// structural invariants the whole downstream pipeline depends on. Skips without

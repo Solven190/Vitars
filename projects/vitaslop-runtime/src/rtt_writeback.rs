@@ -970,7 +970,7 @@ fn fnv_extend(mut h: u64, bytes: &[u8]) -> u64 {
 /// the desktop, the allocator's own leftovers on the device, and DIFFERENT leftovers from run
 /// to run, which is exactly the "red trees, and they flicker" a user reported.
 ///
-/// The conversion is anchored on this renderer's own texture DECODER (`render.rs`, base formats
+/// The conversion is anchored on this renderer's own texture DECODER (`software_rasterizer.rs`, base formats
 /// 0x04 and 0x05) rather than on a fresh reading of the layout, so what is written back is by
 /// construction what reads back. A format with no encoder here still refuses and still reports.
 fn writeback_bytes_per_pixel(format: u32) -> Option<usize> {
@@ -1036,13 +1036,13 @@ fn float_writeback_bytes_per_pixel(format: u32) -> Option<usize> {
 /// frames later), and with none of them written back the tone-map ran on stale memory. `row` is
 /// RGBA halves, 8 bytes a texel, little endian. F16 and F16F16 are copied as halves - exact;
 /// F32 widens the red half - exact for what the attachment holds; the packed unsigned formats
-/// round to nearest, in the lane order `render.rs`'s decoder reads them.
+/// round to nearest, in the lane order `software_rasterizer.rs`'s decoder reads them.
 fn encode_row_float(format: u32, row: &[u8], out: &mut Vec<u8>) {
     let swizzle = (format >> 20) & 3;
     out.clear();
     for px in row.chunks_exact(8) {
         let c =
-            |i: usize| crate::render::half_to_f32(u16::from_le_bytes([px[2 * i], px[2 * i + 1]]));
+            |i: usize| crate::software_rasterizer::half_to_f32(u16::from_le_bytes([px[2 * i], px[2 * i + 1]]));
         match format & 0xF180_0000 {
             0xF000_0000 => out.extend_from_slice(&px[0..2]),
             0x0080_0000 => out.extend_from_slice(&px[0..4]),
@@ -1201,7 +1201,7 @@ fn encode_row_u2f10(swizzle: u32, rgba: &[u8], out: &mut Vec<u8>) {
 }
 
 /// Pack one RGBA8 row into `U2U10U10U10`: three 10-bit UNORM lanes under a 2-bit alpha, in the
-/// lane order `render.rs`'s decoder (base format 0x0e) reads them - ARGB for swizzle 1, ABGR
+/// lane order `software_rasterizer.rs`'s decoder (base format 0x0e) reads them - ARGB for swizzle 1, ABGR
 /// otherwise. Unlike the float sibling above there is an exact inverse: the decoder reads
 /// `round(w * 255 / 1023)`, a byte step spans more than four 10-bit steps, so
 /// `w = round(c * 1023 / 255)` decodes back to `c` for every byte.
@@ -1241,7 +1241,7 @@ fn ten_bit_nearest() -> &'static [u16; 256] {
 /// One 10-bit lane of `U2F10F10F10`, as the texture decoder reads it: five bits of exponent
 /// over five of mantissa, bias 15, no sign, clamped into the byte range.
 ///
-/// Kept beside the encoder rather than shared with `render.rs` on purpose - this is the
+/// Kept beside the encoder rather than shared with `software_rasterizer.rs` on purpose - this is the
 /// SPECIFICATION the table is fitted to, and a copy that drifts is caught by
 /// `a_u2f10f10f10_writeback_reads_back_as_the_nearest_pixel_the_format_holds`, which runs the
 /// real decoder.
@@ -1603,7 +1603,7 @@ mod tests {
 
     /// What `encode_row` writes for a 16-bit surface is what the texture decoder reads back.
     ///
-    /// The decoder is the anchor, so it is repeated here from `render.rs` rather than called:
+    /// The decoder is the anchor, so it is repeated here from `software_rasterizer.rs` rather than called:
     /// the two are in different crates, and a test that called the real one could only fail
     /// when they were BOTH wrong in the same direction. Written out, a change to either side
     /// has to be made twice on purpose.
@@ -1662,7 +1662,7 @@ mod tests {
     /// everywhere. The contract is therefore exhaustive and absolute: over all 256 bytes and
     /// all 1,024 words, no word decodes closer than the one chosen.
     ///
-    /// The decoder is repeated here from `render.rs` for the reason the 16-bit test gives -
+    /// The decoder is repeated here from `software_rasterizer.rs` for the reason the 16-bit test gives -
     /// different crates, and a shared copy could only fail when both sides were wrong the same
     /// way.
     /// A draw paints inside its OUTSIDE-mode region clip (corners inclusive), else inside its
@@ -1682,7 +1682,7 @@ mod tests {
     }
 
     /// `U2U10U10U10` has an exact inverse: every byte of every colour channel reads back as
-    /// itself through the decoder (repeated from `render.rs`, base format 0x0e), in both lane
+    /// itself through the decoder (repeated from `software_rasterizer.rs`, base format 0x0e), in both lane
     /// orders, and alpha lands on the nearest of the four values two bits hold.
     #[test]
     fn a_u2u10u10u10_writeback_reads_back_every_byte_exactly() {
@@ -1971,7 +1971,7 @@ pub fn report_once(key: u64) -> bool {
 mod float_writeback_tests {
     use super::unsigned_float;
 
-    /// The decoder's reading of one unsigned small-float lane (`render.rs`, F11F11F10 / U2F10).
+    /// The decoder's reading of one unsigned small-float lane (`software_rasterizer.rs`, F11F11F10 / U2F10).
     fn decode(bits: u32, mant: u32) -> f32 {
         let exp = bits >> mant;
         let m = bits & ((1 << mant) - 1);

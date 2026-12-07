@@ -46,10 +46,10 @@ pub struct Knob {
     /// A one-line summary lifted from the nearest preceding doc comment, or empty
     /// when the read site carries none.
     pub summary: String,
-    /// How well this site documents the knob: 2 when its doc comment names the knob
-    /// (so it is the definition), 1 when it has any doc comment, 0 when it has none.
-    /// Only used to pick between several sites mentioning the same knob.
-    score: u8,
+    /// How well this site documents the knob, best first, as
+    /// (the read's own doc names it, some doc names it, it is a read, it has any
+    /// summary). Only used to pick between several sites mentioning the same knob.
+    tier: (bool, bool, bool, bool),
 }
 
 /// Every `VITASLOP_*` knob read anywhere under `root`, sorted by name.
@@ -60,6 +60,8 @@ pub struct Knob {
 /// hunting for the knob needs to know the stem exists.
 pub fn scan_sources(root: &std::path::Path) -> Vec<Knob> {
     let mut found: std::collections::BTreeMap<String, Knob> = std::collections::BTreeMap::new();
+    let mut best_doc: std::collections::BTreeMap<String, Knob> =
+        std::collections::BTreeMap::new();
     for path in rust_sources(root) {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
@@ -80,35 +82,72 @@ pub fn scan_sources(root: &std::path::Path) -> Vec<Knob> {
                 continue;
             }
             for name in knob_names(line) {
-                let (summary, block) = doc_at(&lines, i);
+                let block = doc_block(&lines, i);
+                let summary = summary_clean(&block, &name);
                 // A knob is often mentioned in several places (the code that reads
                 // it, a host that forwards it, a comment that refers to it). Keep the
                 // site whose own documentation actually talks about THIS knob - that
                 // is the definition - over one that merely happens to sit under some
-                // other doc comment.
-                let score = if block.contains(&name) {
-                    2
-                } else if summary.is_empty() {
-                    0
-                } else {
-                    1
-                };
+                // other doc comment, and prefer the read itself over a mention.
+                let block_raw = block.join(" ");
+                let block_names = names_knob(&block_raw, &name);
+                let is_read = is_read_line(line, &name);
+                let tier = (
+                    is_read && block_names,
+                    block_names,
+                    is_read,
+                    !summary.is_empty(),
+                );
                 let cand = Knob {
                     name: name.clone(),
                     file: rel.clone(),
                     summary,
-                    score,
+                    tier,
                 };
                 match found.get(&name) {
-                    Some(prev) if prev.score >= score => {}
+                    Some(prev) if prev.tier >= tier => {}
                     _ => {
-                        found.insert(name, cand);
+                        found.insert(name.clone(), cand.clone());
+                    }
+                }
+                if !cand.summary.is_empty() {
+                    match best_doc.get(&name) {
+                        Some(prev) if prev.tier >= tier => {}
+                        _ => {
+                            best_doc.insert(name.clone(), cand);
+                        }
                     }
                 }
             }
         }
     }
+    // A winning site with no doc at all is worse than a documented one: take the
+    // summary from the best documented candidate for that knob, but keep the
+    // winner's file - that is where the knob is read.
+    for (name, knob) in found.iter_mut() {
+        if knob.summary.is_empty()
+            && let Some(doc) = best_doc.get(name)
+        {
+            knob.summary = doc.summary.clone();
+        }
+    }
     found.into_values().collect()
+}
+
+/// Whether `line` is the read of `name`: the quoted name next to a knob read call.
+fn is_read_line(line: &str, name: &str) -> bool {
+    if !line.contains(&format!("\"{name}\"")) {
+        return false;
+    }
+    [
+        "knobs::var(",
+        "knobs::flag(",
+        "knobs::var_os(",
+        "std::env::var(",
+        "std::env::var_os(",
+    ]
+    .iter()
+    .any(|call| line.contains(call))
 }
 
 /// Every `VITASLOP_*` identifier on one line.
@@ -139,10 +178,10 @@ fn knob_names(line: &str) -> Vec<String> {
     out
 }
 
-/// The doc comment above the item containing line `at`, as
-/// `(first sentence, whole block)`. Walks back over code to the nearest `///` block;
-/// in this codebase that block is the knob's own documentation.
-fn doc_at(lines: &[&str], at: usize) -> (String, String) {
+/// The doc comment above the item containing line `at`: the contiguous `///` block
+/// the line sits in or under. Walks back over code to the nearest `///` block; in this
+/// codebase that block is the knob's own documentation.
+fn doc_block<'a>(lines: &[&'a str], at: usize) -> Vec<&'a str> {
     // Do not wander more than a small item's worth of lines: a match arm deep inside
     // a long function would otherwise inherit a doc comment from far above and
     // describe the wrong thing.
@@ -156,22 +195,237 @@ fn doc_at(lines: &[&str], at: usize) -> (String, String) {
         }
     }
     let Some(end) = doc_end else {
-        return (String::new(), String::new());
+        return Vec::new();
     };
-    // Walk up to the start of that contiguous doc block, then take its first line.
+    // A mention can sit in the middle of its own block, with the sentence it names
+    // continuing below it: take the whole contiguous block, not just the part above.
+    let mut end = end;
+    while end + 1 < lines.len() && lines[end + 1].trim_start().starts_with("///") {
+        end += 1;
+    }
     let mut start = end;
     while start > 0 && lines[start - 1].trim_start().starts_with("///") {
         start -= 1;
     }
-    let block = lines[start..=end].join(" ");
-    let first = lines[start].trim_start().trim_start_matches("///").trim();
-    // The doc block's first line often ends mid-sentence; take through the first
-    // sentence end if there is one on that line, else the whole line.
-    let summary = match first.find(". ") {
-        Some(p) => first[..p + 1].to_string(),
-        None => first.to_string(),
+    lines[start..=end].to_vec()
+}
+
+/// One `///` line without its marker, or any other line trimmed.
+fn strip_doc(line: &str) -> &str {
+    let t = line.trim_start();
+    match t.strip_prefix("///") {
+        Some(rest) => rest.trim(),
+        None => line.trim(),
+    }
+}
+
+/// Split joined doc text into sentences on `.`, `!` or `?` outside backtick spans.
+/// A run of 3+ backticks opens or closes a fence (no splitting inside it); a run of
+/// 1-2 backticks toggles an inline code span once.
+fn split_sentences(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut cur: Vec<char> = Vec::new();
+    let mut in_tick = false;
+    let mut in_fence = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '`' {
+            let mut j = i;
+            while j < chars.len() && chars[j] == '`' {
+                j += 1;
+            }
+            let run = j - i;
+            cur.extend_from_slice(&chars[i..j]);
+            if run >= 3 {
+                in_fence = !in_fence;
+            } else {
+                in_tick = !in_tick;
+            }
+            i = j;
+            continue;
+        }
+        if !in_tick && !in_fence && (ch == '.' || ch == '!' || ch == '?') && i + 1 < chars.len()
+        {
+            // Abbreviations are not sentence ends: "e.g. 0x1a" stays one sentence.
+            if ch == '.' {
+                let mut k = i;
+                while k > 0 && (chars[k - 1].is_alphabetic() || chars[k - 1] == '.') {
+                    k -= 1;
+                }
+                let word: String = chars[k..i].iter().collect::<String>().to_lowercase();
+                if word == "e.g" || word == "i.e" || word == "vs" {
+                    cur.push(ch);
+                    i += 1;
+                    continue;
+                }
+            }
+            // A sentence can end inside closers, e.g. "(... the old reading.)  The ..."
+            let mut j = i + 1;
+            while j < chars.len()
+                && (chars[j] == ')'
+                    || chars[j] == ']'
+                    || chars[j] == '}'
+                    || chars[j] == '\''
+                    || chars[j] == '"')
+            {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == ' ' {
+                cur.extend_from_slice(&chars[i..j]);
+                let s: String = cur.iter().collect::<String>().trim().to_string();
+                out.push(s);
+                cur.clear();
+                i = j + 1;
+                while i < chars.len() && chars[i] == ' ' {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        cur.push(ch);
+        i += 1;
+    }
+    let tail: String = cur.iter().collect::<String>().trim().to_string();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out.retain(|s| !s.is_empty());
+    out
+}
+
+/// Whether `sentence` names `name` as a whole token: `DEST` does not match
+/// `DEST_BLEND`.
+fn names_knob(sentence: &str, name: &str) -> bool {
+    let mut start = 0;
+    while let Some(at) = sentence[start..].find(name) {
+        let after = start + at + name.len();
+        let ok = match sentence[after..].chars().next() {
+            None => true,
+            Some(c) => !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'),
+        };
+        if ok {
+            return true;
+        }
+        start += at + 1;
+    }
+    false
+}
+
+/// The knob names in `sentence`, in order, without duplicates.
+fn named_knobs(sentence: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in knob_names(sentence) {
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// Whether `sentence` is an "arm back" note: after removing the knob name, its value
+/// and parentheticals, it starts with "is the arm back" or "the arm back". Such a
+/// sentence says which way the arm goes, not what the knob does.
+fn is_arm_back_sentence(sentence: &str, name: &str) -> bool {
+    let mut s = sentence.replace(name, "");
+    // Remove `=value` runs.
+    let mut cleaned = String::new();
+    let mut rest = s.as_str();
+    while let Some(at) = rest.find('=') {
+        let after = &rest[at + 1..];
+        let cut = after
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(after.len());
+        if cut == 0 {
+            // A bare `=` with no value is not a `=value` run; keep it.
+            cleaned.push_str(&rest[..at + 1]);
+            rest = after;
+        } else {
+            cleaned.push_str(&rest[..at]);
+            rest = &after[cut..];
+        }
+    }
+    cleaned.push_str(rest);
+    s = cleaned;
+    // Remove parentheticals, leftmost first.
+    let mut no_parens = String::new();
+    let mut rest = s.as_str();
+    while let Some(open) = rest.find('(') {
+        match rest[open..].find(')') {
+            Some(close) => {
+                no_parens.push_str(&rest[..open]);
+                rest = &rest[open + close + 1..];
+            }
+            None => break,
+        }
+    }
+    no_parens.push_str(rest);
+    s = no_parens.replace('`', "");
+    let s = s
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches(|c: char| c.is_whitespace() || c == '.' || c == ',' || c == ':' || c == ';')
+        .to_lowercase();
+    s == "is the arm back"
+        || s.starts_with("is the arm back ")
+        || s.starts_with("is the arm back,")
+        || s.starts_with("is the arm back:")
+        || s.starts_with("is the arm back;")
+        || s.starts_with("the arm back")
+}
+
+/// The block's first line, through its first sentence end.
+fn summary_v0(block: &[&str]) -> String {
+    let Some(first) = block.first() else {
+        return String::new();
     };
-    (summary, block)
+    let text = strip_doc(first);
+    match text.find(". ") {
+        Some(p) => text[..p + 1].to_string(),
+        None => text.to_string(),
+    }
+}
+
+/// The block's summary for `name`: the first sentence naming the knob (a sentence
+/// can span lines; the first line alone can end mid-sentence). A naming sentence
+/// that is an "arm back" note takes the first sentence of its segment instead - a
+/// segment ends at each arm-back sentence naming a knob, so a block documenting two
+/// knobs yields each knob's own opening sentence. When no sentence names the knob,
+/// the block's first sentence.
+fn summary_clean(block: &[&str], name: &str) -> String {
+    if block.is_empty() {
+        return String::new();
+    }
+    let text = block
+        .iter()
+        .map(|ln| strip_doc(ln))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let sentences = split_sentences(&text);
+    for (idx, sent) in sentences.iter().enumerate() {
+        if names_knob(sent, name) {
+            if is_arm_back_sentence(sent, name) {
+                let mut seg_start = 0;
+                for j in (0..idx).rev() {
+                    let prev_names = named_knobs(&sentences[j]);
+                    if let Some(first) = prev_names.first()
+                        && is_arm_back_sentence(&sentences[j], first)
+                    {
+                        seg_start = j + 1;
+                        break;
+                    }
+                }
+                return sentences[seg_start].clone();
+            }
+            return sent.clone();
+        }
+    }
+    match sentences.first() {
+        Some(first) => first.clone(),
+        None => summary_v0(block),
+    }
 }
 
 /// Every `.rs` file under `root`, excluding build output.
@@ -377,11 +631,159 @@ mod tests {
             "fn thing() -> bool {",
             "    std::env::var(\"VITASLOP_THING\").is_ok()",
         ];
-        let (summary, block) = doc_at(&lines, 3);
-        assert_eq!(summary, "Turn the thing on.");
+        let block = doc_block(&lines, 3);
+        assert_eq!(summary_clean(&block, "VITASLOP_THING"), "Turn the thing on.");
         assert!(
-            block.contains("second line"),
+            block.join(" ").contains("second line"),
             "the whole block is kept for matching"
+        );
+    }
+
+    #[test]
+    fn a_sentence_spanning_lines_is_not_cut_at_the_first_line() {
+        let lines = vec![
+            "/// Diagnostic (`VITASLOP_THING`): report the viewport rectangle every recompiled draw is",
+            "/// actually given, beside the guest viewport it was derived from.",
+            "fn thing() {}",
+        ];
+        // The mention sits in the middle of its own block, with the sentence
+        // continuing below it.
+        let block = doc_block(&lines, 0);
+        assert_eq!(block.len(), 2);
+        assert_eq!(
+            summary_clean(&block, "VITASLOP_THING"),
+            "Diagnostic (`VITASLOP_THING`): report the viewport rectangle every recompiled draw is actually given, beside the guest viewport it was derived from."
+        );
+    }
+
+    #[test]
+    fn a_block_documenting_two_knobs_gives_each_its_own_sentence() {
+        let block = vec![
+            "/// `VITASLOP_ALPHA=1` turns on the alpha path. `VITASLOP_ALPHA=0` is the arm back to the old path.",
+            "/// `VITASLOP_BETA=1` turns on the beta path. `VITASLOP_BETA=0` is the arm back to the old path.",
+        ];
+        assert_eq!(
+            summary_clean(&block, "VITASLOP_ALPHA"),
+            "`VITASLOP_ALPHA=1` turns on the alpha path."
+        );
+        assert_eq!(
+            summary_clean(&block, "VITASLOP_BETA"),
+            "`VITASLOP_BETA=1` turns on the beta path."
+        );
+    }
+
+    #[test]
+    fn an_arm_back_sentence_takes_its_segments_first_sentence() {
+        let block = vec![
+            "/// The alpha path is the new default. `VITASLOP_ALPHA=0` is the arm back to the old path.",
+            "/// The beta path is the new default. `VITASLOP_BETA=0` is the arm back to the old path.",
+        ];
+        assert_eq!(
+            summary_clean(&block, "VITASLOP_ALPHA"),
+            "The alpha path is the new default."
+        );
+        assert_eq!(
+            summary_clean(&block, "VITASLOP_BETA"),
+            "The beta path is the new default."
+        );
+        // The arm-back note can open its clause with a comma or a colon.
+        let block = vec![
+            "/// Whether the arena upload goes through the STAGING BELT. `VITASLOP_GXM_STAGING=0` is the arm back, so the two paths can be compared from ONE build.",
+            "/// Whether the stencil loads from the mirror. `VITASLOP_GXM_GUEST_STENCIL=0` is the arm back: the stencil starts at the background value.",
+        ];
+        assert_eq!(
+            summary_clean(&block, "VITASLOP_GXM_STAGING"),
+            "Whether the arena upload goes through the STAGING BELT."
+        );
+        assert_eq!(
+            summary_clean(&block, "VITASLOP_GXM_GUEST_STENCIL"),
+            "Whether the stencil loads from the mirror."
+        );
+    }
+
+    #[test]
+    fn sentences_split_on_questions_fences_and_closers_but_not_abbreviations() {
+        assert_eq!(
+            split_sentences("Set `VITASLOP_GXP_GROUP` to the 5-bit `opcode1` value in hex (e.g. `0f` for VTSTMSK)."),
+            vec!["Set `VITASLOP_GXP_GROUP` to the 5-bit `opcode1` value in hex (e.g. `0f` for VTSTMSK)."]
+        );
+        assert_eq!(
+            split_sentences("WHERE DID THIS DRAW'S VERTICES GO? Draw the mesh."),
+            vec!["WHERE DID THIS DRAW'S VERTICES GO?", "Draw the mesh."]
+        );
+        assert_eq!(
+            split_sentences("A code fence: ```text x. y ``` and then a sentence. Another one."),
+            vec![
+                "A code fence: ```text x. y ``` and then a sentence.",
+                "Another one."
+            ]
+        );
+        assert_eq!(
+            split_sentences("(`VITASLOP_X=1` halves it - the old reading.) The two steps sum."),
+            vec![
+                "(`VITASLOP_X=1` halves it - the old reading.)",
+                "The two steps sum."
+            ]
+        );
+    }
+
+    /// Two files under a temp dir: a mention in the file that sorts first, a read in
+    /// the file that sorts later. The read wins despite sorting later.
+    #[test]
+    fn the_read_wins_over_a_mention() {
+        let dir = std::env::temp_dir()
+            .join(format!("vitaslop-knobs-read-wins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("a.rs"),
+            "/// The mention's own doc names the knob (`VITASLOP_TEST_ONE`).\nfn a() {}\n// VITASLOP_TEST_ONE\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("b.rs"),
+            "/// The read's own doc names the knob (`VITASLOP_TEST_ONE`).\nfn b() -> bool {\n    std::env::var(\"VITASLOP_TEST_ONE\").is_ok()\n}\n",
+        )
+        .unwrap();
+        let knobs = scan_sources(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(knobs.len(), 1);
+        assert_eq!(knobs[0].name, "VITASLOP_TEST_ONE");
+        assert_eq!(knobs[0].file, "b.rs");
+        assert_eq!(
+            knobs[0].summary,
+            "The read's own doc names the knob (`VITASLOP_TEST_ONE`)."
+        );
+    }
+
+    /// A winning read with no doc at all still gets a summary from the best
+    /// documented candidate - but keeps the read's file.
+    #[test]
+    fn a_read_without_a_doc_falls_back_to_the_best_documented_site() {
+        let dir = std::env::temp_dir().join(format!(
+            "vitaslop-knobs-fallback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("a.rs"),
+            "/// Print every host call that passes one of these guest addresses.\nfn a() {}\n// VITASLOP_TEST_TWO\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("b.rs"),
+            "fn b() -> bool {\n    std::env::var(\"VITASLOP_TEST_TWO\").is_ok()\n}\n",
+        )
+        .unwrap();
+        let knobs = scan_sources(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(knobs.len(), 1);
+        assert_eq!(knobs[0].name, "VITASLOP_TEST_TWO");
+        assert_eq!(knobs[0].file, "b.rs");
+        assert_eq!(
+            knobs[0].summary,
+            "Print every host call that passes one of these guest addresses."
         );
     }
 }

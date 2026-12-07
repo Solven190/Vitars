@@ -36,7 +36,7 @@
 //! indistinguishable on screen from a faithful decode, which is exactly how a wrong render
 //! survives for sessions.
 
-use crate::render::morton_index;
+use crate::software_rasterizer::morton_index;
 
 /// Which PVRTC variant a GXM base format selects.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -348,7 +348,7 @@ pub fn texel(
 ///
 /// # Why this exists
 ///
-/// PVRTC is the one family [`crate::render::decode_face_fast`]'s block walker cannot cover,
+/// PVRTC is the one family [`crate::software_rasterizer::decode_face_fast`]'s block walker cannot cover,
 /// because a PVRTC texel is not block-LOCAL: [`texel`] decodes FIVE blocks for every texel it
 /// answers (its own, plus the four whose centres surround it), and re-derives each of their
 /// Morton addresses while it does. So a 4bpp image decodes every block eighty times.

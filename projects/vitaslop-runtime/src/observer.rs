@@ -3,7 +3,7 @@
 //!
 //! # Why a hook and not a dependency
 //! The driver reacts to what the guest DOES: a call it makes, a value in its memory at the
-//! moment it reads the pad. Both are only in hand at [`crate::host::VitaEnv`]'s dispatch, so
+//! moment it reads the pad. Both are only in hand at [`crate::host_calls::VitaEnv`]'s dispatch, so
 //! the engine has to call out from there. Calling a trait object keeps the dependency pointing
 //! the right way - the driver depends on the runtime, never the reverse - which is what lets
 //! the driver's crate also hold the tools that boot a title.
