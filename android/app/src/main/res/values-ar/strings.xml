@@ -28,7 +28,6 @@
     <string name="debug_capture">التقاط تصحيح الأخطاء</string>
     <string name="console_notes">ملاحظات وحدة التحكم</string>
     <string name="use_global">استخدام الإعدادات العامة</string>
-    <string name="reset_defaults">إعادة إلى الافتراضي</string>
     <string name="cancel">إلغاء</string>
     <string name="remove">حذف</string>
     <string name="remove_confirm">حذف هذه اللعبة من المكتبة؟ الحفظ يبقى.</string>
@@ -41,7 +40,6 @@
     <string name="welcome_body">محاكي PlayStation Vita يعمل على جهازك. أضف ألعابًا تملكها للبدء.</string>
     <string name="get_started">ابدأ</string>
     <string name="welcome_intro">vitaslop محاكي PlayStation Vita لأجهزة Android. يشغّل الألعاب التي تملكها على جهازك، مع التحكم باللمس والحفظ وإعدادات لكل لعبة.</string>
-    <string name="next">التالي</string>
     <string name="pause">إيقاف مؤقت</string>
     <string name="resume">استئناف</string>
     <string name="quit">خروج</string>
@@ -85,7 +83,7 @@
     <string name="not_picked">لم يتم الاختيار بعد</string>
     <string name="importing">جار الاستيراد...</string>
     <string name="import_failed">فشل الاستيراد.</string>
-    <string name="import_pkg_note">ملف .pkg يحتاج ملف الترخيص work.bin بجانبه.</string>
+    <string name="import_pkg_note">اختر ملف .pkg وملف الترخيص work.bin.</string>
     <string name="import_folder_note">يتم نسخ المجلد كاملًا أولا، ثم فك تشفيره في المكتبة.</string>
     <string name="import_zip_note">ملف zip يحتوي مجلد لعبة مستخرجا.</string>
     <string name="import_vpk_note">ملف homebrew بصيغة .vpk.</string>

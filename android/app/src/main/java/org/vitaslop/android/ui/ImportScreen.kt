@@ -82,7 +82,6 @@ fun ImportScreen(
     var pkgWorkUri by remember { mutableStateOf<Uri?>(null) }
     var folderUri by remember { mutableStateOf<Uri?>(null) }
     var zipUri by remember { mutableStateOf<Uri?>(null) }
-    var zipWorkUri by remember { mutableStateOf<Uri?>(null) }
     var vpkUri by remember { mutableStateOf<Uri?>(null) }
     var importing by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<TitleInfo?>(null) }
@@ -116,12 +115,6 @@ fun ImportScreen(
             zipUri = uri
         }
     }
-    val pickZipWork = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            takePersistable(uri)
-            zipWorkUri = uri
-        }
-    }
     val pickVpk = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             takePersistable(uri)
@@ -152,7 +145,6 @@ fun ImportScreen(
         val snapPkgWork = pkgWorkUri
         val snapFolder = folderUri
         val snapZip = zipUri
-        val snapZipWork = zipWorkUri
         val snapVpk = vpkUri
         importing = true
         error = ""
@@ -187,11 +179,6 @@ fun ImportScreen(
                                 val file = File(staging, fileName(resolver, zipSource))
                                 copyUri(resolver, zipSource, file)
                                 source = file.absolutePath
-                                if (snapZipWork != null) {
-                                    val workFile = File(staging, "work.bin")
-                                    copyUri(resolver, snapZipWork, workFile)
-                                    work = workFile.absolutePath
-                                }
                             }
                             else -> {
                                 val vpkSource = snapVpk ?: throw IllegalStateException("No file picked")
@@ -232,7 +219,8 @@ fun ImportScreen(
                     error = if (e is IllegalStateException) {
                         context.getString(R.string.import_open_failed)
                     } else {
-                        context.getString(R.string.import_failed)
+                        NativeBridge.nativeLastError().takeIf { it.isNotEmpty() }
+                            ?: context.getString(R.string.import_failed)
                     }
                 }
             } finally {
@@ -318,11 +306,6 @@ fun ImportScreen(
                                     label = stringResource(R.string.import_zip),
                                     pickedName = zipUri?.let { fileName(resolver, it) },
                                     onPick = { pickZip.launch(arrayOf("application/zip")) }
-                                )
-                                PickRow(
-                                    label = stringResource(R.string.import_licence),
-                                    pickedName = zipWorkUri?.let { fileName(resolver, it) },
-                                    onPick = { pickZipWork.launch(arrayOf("application/octet-stream")) }
                                 )
                                 Text(stringResource(R.string.import_zip_note), style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
                             }

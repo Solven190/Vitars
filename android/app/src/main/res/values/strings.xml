@@ -28,7 +28,6 @@
     <string name="debug_capture">Debug capture</string>
     <string name="console_notes">Console notes</string>
     <string name="use_global">Use global settings</string>
-    <string name="reset_defaults">Reset to defaults</string>
     <string name="cancel">Cancel</string>
     <string name="remove">Remove</string>
     <string name="remove_confirm">Remove this game from the library? Saves are kept.</string>
@@ -41,7 +40,6 @@
     <string name="welcome_body">A PlayStation Vita emulator that runs on your own device. Add games you own to get started.</string>
     <string name="get_started">Get started</string>
     <string name="welcome_intro">vitaslop is a PlayStation Vita emulator for Android. It runs the games you own on your own device, with touch controls, saves and settings for each game.</string>
-    <string name="next">Next</string>
     <string name="pause">Pause</string>
     <string name="resume">Resume</string>
     <string name="quit">Quit</string>
@@ -85,7 +83,7 @@
     <string name="not_picked">Not picked yet</string>
     <string name="importing">Importing...</string>
     <string name="import_failed">Import failed.</string>
-    <string name="import_pkg_note">A .pkg needs its licence file work.bin next to it.</string>
+    <string name="import_pkg_note">Pick the .pkg file and its licence file work.bin.</string>
     <string name="import_folder_note">The whole folder is copied first, then decrypted into the library.</string>
     <string name="import_zip_note">A zip of an extracted game folder.</string>
     <string name="import_vpk_note">A homebrew .vpk file.</string>

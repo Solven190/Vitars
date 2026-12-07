@@ -408,45 +408,18 @@ fun SettingsScreen(
                     }
                 }
             }
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    if (isPerTitle) {
+            if (isPerTitle) {
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         Button(
                             onClick = { store.savePatch(titleId!!, null); onBack() },
                             modifier = Modifier.height(48.dp).weight(1f),
                             shape = RoundedCornerShape(24.dp)
                         ) { Text(stringResource(R.string.use_global)) }
                     }
-                    Button(
-                        onClick = {
-                            if (isPerTitle) {
-                                update(global)
-                            } else {
-                                val defaults = Settings()
-                                update(current.copy(
-                                    pauseOnBlur = defaults.pauseOnBlur,
-                                    showFps = defaults.showFps,
-                                    scaling = defaults.scaling,
-                                    stickDeadzone = defaults.stickDeadzone,
-                                    rearTouch = defaults.rearTouch,
-                                    pad = current.pad.copy(
-                                        opacity = defaults.pad.opacity,
-                                        scale = defaults.pad.scale,
-                                        vibrate = defaults.pad.vibrate
-                                    ),
-                                    fastForward = defaults.fastForward,
-                                    lockLandscape = defaults.lockLandscape,
-                                    debugCapture = defaults.debugCapture,
-                                    consoleNotes = defaults.consoleNotes
-                                ))
-                            }
-                        },
-                        modifier = Modifier.height(48.dp).weight(1f),
-                        shape = RoundedCornerShape(24.dp)
-                    ) { Text(stringResource(R.string.reset_defaults)) }
                 }
             }
         }

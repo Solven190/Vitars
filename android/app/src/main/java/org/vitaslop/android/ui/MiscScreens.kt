@@ -192,11 +192,10 @@ fun AboutScreen(onBack: () -> Unit) {
     }
 }
 
-// Welcome: first-run panel, two pages: welcome, then about the emulator.
+// Welcome: first-run panel, one page: what the emulator is.
 @Composable
 fun WelcomeScreen(onDone: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
-    var page by remember { mutableStateOf(0) }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -240,65 +239,22 @@ fun WelcomeScreen(onDone: () -> Unit) {
                 modifier = Modifier.weight(1f).fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(24.dp)) {
-                    if (page == 0) {
-                        Text(
-                            stringResource(R.string.welcome_title),
-                            style = MaterialTheme.typography.headlineMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(stringResource(R.string.welcome_body), style = MaterialTheme.typography.bodyLarge)
-                    } else {
-                        Text(
-                            stringResource(R.string.about),
-                            style = MaterialTheme.typography.headlineMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(stringResource(R.string.welcome_intro), style = MaterialTheme.typography.bodyLarge)
-                    }
-                }
-            }
-            Spacer(modifier = Modifier.height(16.dp))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-                for (i in 0..1) {
-                    Box(
-                        modifier = Modifier
-                            .padding(horizontal = 4.dp)
-                            .size(if (i == page) 10.dp else 8.dp)
-                            .background(
-                                if (i == page) scheme.primary else scheme.onSurface.copy(alpha = 0.25f),
-                                CircleShape
-                            )
+                    Text(
+                        stringResource(R.string.welcome_title),
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.SemiBold
                     )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(stringResource(R.string.welcome_intro), style = MaterialTheme.typography.bodyLarge)
                 }
             }
             Spacer(modifier = Modifier.height(16.dp))
-            if (page == 0) {
-                Button(
-                    onClick = { page = 1 },
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                    shape = RoundedCornerShape(24.dp)
-                ) {
-                    Text(stringResource(R.string.next))
-                }
-            } else {
-                Button(
-                    onClick = onDone,
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                    shape = RoundedCornerShape(24.dp)
-                ) {
-                    Text(stringResource(R.string.get_started))
-                }
-            }
-            if (page == 1) {
-                TextButton(
-                    onClick = { page = 0 },
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                    shape = RoundedCornerShape(24.dp)
-                ) {
-                    Text(stringResource(R.string.back))
-                }
+            Button(
+                onClick = onDone,
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+                shape = RoundedCornerShape(24.dp)
+            ) {
+                Text(stringResource(R.string.get_started))
             }
             Spacer(modifier = Modifier.height(8.dp))
         }
