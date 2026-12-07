@@ -95,6 +95,7 @@
     <string name="no_repatch">لا توجد بيانات rePatch بعد</string>
     <string name="lock_landscape">القفل على الوضع الأفقي أثناء اللعب</string>
     <string name="refresh">تحديث</string>
+    <string name="share_log">مشاركة السجل</string>
     <string name="native_library_missing">تعذّر تحميل المكتبة الأصلية.</string>
     <string name="import_open_failed">تعذّر فتح الملف المختار.</string>
 </resources>

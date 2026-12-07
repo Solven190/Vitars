@@ -1,5 +1,6 @@
 package org.vitaslop.android.ui
 
+import android.content.Intent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,9 +39,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import java.io.File
 import org.vitaslop.android.NativeBridge
 import org.vitaslop.android.R
 import org.vitaslop.android.data.TitleInfo
@@ -117,13 +120,21 @@ fun RepatchScreen(title: TitleInfo, onBack: () -> Unit) {
     }
 }
 
+// Run log file written by the native bridge.
+private const val LOG_FILE_NAME = "vitaslop.log"
+
+// Bytes of the log shared at most, from the tail.
+private const val MAX_SHARE_BYTES = 128 * 1024
+
 // Diagnostics: engine version, info, last error.
 @Composable
 fun DiagnosticsScreen(onBack: () -> Unit) {
+    val context = LocalContext.current
     val scheme = MaterialTheme.colorScheme
     var version by remember { mutableStateOf("") }
     var engineInfo by remember { mutableStateOf("") }
     var lastError by remember { mutableStateOf("") }
+    var hasLog by remember { mutableStateOf(false) }
     var loadFailed by remember { mutableStateOf(!NativeBridge.libraryLoaded) }
     fun refresh() {
         if (!NativeBridge.libraryLoaded) {
@@ -134,12 +145,32 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
             version = NativeBridge.nativeVersion()
             engineInfo = NativeBridge.nativeEngineInfo()
             lastError = NativeBridge.nativeLastError()
+            hasLog = File(context.filesDir, LOG_FILE_NAME).exists()
             loadFailed = false
         } catch (e: Exception) {
             loadFailed = true
         } catch (e: LinkageError) {
             loadFailed = true
         }
+    }
+    fun shareLog() {
+        val file = File(context.filesDir, LOG_FILE_NAME)
+        val bytes = try {
+            file.readBytes()
+        } catch (e: Exception) {
+            return
+        }
+        if (bytes.isEmpty()) return
+        var start = (bytes.size - MAX_SHARE_BYTES).coerceAtLeast(0)
+        while (start < bytes.size && bytes[start] != '\n'.code.toByte()) start++
+        if (start < bytes.size) start++
+        val text = String(bytes, start, bytes.size - start, Charsets.UTF_8)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "vitaslop log")
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        context.startActivity(Intent.createChooser(intent, null))
     }
     LaunchedEffect(Unit) { refresh() }
     Scaffold(
@@ -164,6 +195,9 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
                 }
                 Button(onClick = { refresh() }, modifier = Modifier.height(48.dp).weight(1f), shape = RoundedCornerShape(24.dp)) {
                     Text(stringResource(R.string.refresh))
+                }
+                Button(onClick = { shareLog() }, enabled = hasLog, modifier = Modifier.height(48.dp).weight(1f), shape = RoundedCornerShape(24.dp)) {
+                    Text(stringResource(R.string.share_log))
                 }
             }
         }

@@ -8,6 +8,7 @@ mod audio;
 mod gfx;
 mod import;
 mod jni_bridge;
+mod logging;
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -238,109 +239,6 @@ impl Drop for ClearBootingOnDrop {
     }
 }
 
-/// Logcat writer for the tracing subscriber: one event line per
-/// `__android_log_write` call. Mirrors the desktop capture writer:
-/// line-buffered, flushed on drop because the fmt layer drops the
-/// writer at the end of each event rather than flushing it.
-#[cfg(target_os = "android")]
-mod logcat {
-    use std::io::Write;
-
-    use tracing_subscriber::fmt::MakeWriter;
-
-    // Android log priorities (android/log.h); libc exposes no constants
-    // for them.
-    const LOG_VERBOSE: libc::c_int = 2;
-    const LOG_DEBUG: libc::c_int = 3;
-    const LOG_INFO: libc::c_int = 4;
-    const LOG_WARN: libc::c_int = 5;
-    const LOG_ERROR: libc::c_int = 6;
-
-    #[link(name = "log")]
-    unsafe extern "C" {
-        // NOT in libc 0.2.186: declared here like gfx.rs declares the
-        // native-window functions.
-        fn __android_log_write(
-            prio: libc::c_int,
-            tag: *const libc::c_char,
-            text: *const libc::c_char,
-        ) -> libc::c_int;
-    }
-
-    fn level_prio(level: &tracing::Level) -> libc::c_int {
-        match *level {
-            tracing::Level::ERROR => LOG_ERROR,
-            tracing::Level::WARN => LOG_WARN,
-            tracing::Level::INFO => LOG_INFO,
-            tracing::Level::DEBUG => LOG_DEBUG,
-            tracing::Level::TRACE => LOG_VERBOSE,
-        }
-    }
-
-    struct LogcatWriter {
-        buf: Vec<u8>,
-        prio: libc::c_int,
-    }
-
-    impl Write for LogcatWriter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.buf.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            if self.buf.is_empty() {
-                return Ok(());
-            }
-            let text = String::from_utf8_lossy(&self.buf);
-            let text = text.trim_end();
-            if !text.is_empty() {
-                let line = std::ffi::CString::new(text)
-                    .unwrap_or_else(|_| std::ffi::CString::new("invalid log line").unwrap());
-                unsafe {
-                    __android_log_write(self.prio, c"vitaslop".as_ptr(), line.as_ptr());
-                }
-            }
-            self.buf.clear();
-            Ok(())
-        }
-    }
-
-    impl Drop for LogcatWriter {
-        fn drop(&mut self) {
-            let _ = self.flush();
-        }
-    }
-
-    struct MakeLogcatWriter;
-
-    impl<'a> MakeWriter<'a> for MakeLogcatWriter {
-        type Writer = LogcatWriter;
-
-        fn make_writer(&'a self) -> LogcatWriter {
-            LogcatWriter {
-                buf: Vec::new(),
-                prio: LOG_INFO,
-            }
-        }
-
-        fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> LogcatWriter {
-            LogcatWriter {
-                buf: Vec::new(),
-                prio: level_prio(meta.level()),
-            }
-        }
-    }
-
-    /// Install the fmt subscriber writing to logcat; inert after the first call.
-    pub fn init() {
-        let _ = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(MakeLogcatWriter)
-            .try_init();
-    }
-}
-
 /// Flush saves past the rate floor; errors are logged, not fatal here.
 fn flush_save(save: &mut Option<SaveStore>, sched: &mut ThreadedScheduler<VitaEnv>) {
     if let Some(save) = save.as_mut()
@@ -380,13 +278,13 @@ fn native_init(
     cache_dir: JString,
     version: JString,
 ) -> jboolean {
-    #[cfg(target_os = "android")]
-    logcat::init();
     let mut state = lock_bridge();
     state.last_error.clear();
     state.files_dir = read_string(&mut env, &files_dir);
     state.cache_dir = read_string(&mut env, &cache_dir);
     state.version = read_string(&mut env, &version);
+    // The run log first: a fault anywhere below still leaves its cause behind.
+    logging::install(&state.files_dir);
     if state.files_dir.is_empty() || state.cache_dir.is_empty() {
         set_error(
             &mut state,
@@ -649,12 +547,15 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
             if chunk == 0 {
                 break (RunReport::RoundLimit, exec);
             }
-            let (chunk_report, chunk_exec) = {
+            let (chunk_report, chunk_exec, stdout) = {
                 let mut sched = sched.lock().unwrap_or_else(|e| e.into_inner());
                 let chunk_report = sched.run_frames(target, chunk);
                 let chunk_exec = sched.host().state.exec_request.take();
-                (chunk_report, chunk_exec)
+                // Guest prints land in the run log with the rest of the faults.
+                let stdout = std::mem::take(&mut sched.host().state.capture.stdout);
+                (chunk_report, chunk_exec, stdout)
             };
+            logging::write_bytes(&stdout);
             if chunk_exec.is_some() {
                 exec = chunk_exec;
             }
