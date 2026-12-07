@@ -17,8 +17,17 @@ object NativeBridge {
     const val SAMPLE_RATE = 48000
     const val CHANNEL_COUNT = 2
 
+    /** True once the native library loaded; false when load failed. */
+    var libraryLoaded = false
+        private set
+
     init {
-        System.loadLibrary("vitaslop_android")
+        try {
+            System.loadLibrary("vitaslop_android")
+            libraryLoaded = true
+        } catch (t: Throwable) {
+            libraryLoaded = false
+        }
     }
 
     /** Store dirs and version, arm the base knobs. Call once at startup. */

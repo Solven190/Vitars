@@ -3,7 +3,9 @@ package org.vitaslop.android.ui
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.view.SurfaceHolder
 import android.view.SurfaceView
+import androidx.activity.ComponentActivity
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -21,6 +23,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -35,17 +39,23 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.awaitPointerEventScope
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.vitaslop.android.BuildConfig
 import org.vitaslop.android.NativeBridge
 import org.vitaslop.android.R
 import org.vitaslop.android.data.LibraryStore
@@ -54,6 +64,19 @@ import org.vitaslop.android.data.TitleInfo
 import org.vitaslop.android.data.UiPrefsStore
 import org.vitaslop.android.data.effective
 import org.vitaslop.android.ui.theme.GlassSurface
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
+
+// Frame loop round budget.
+private const val RUN_FRAMES_ROUND_BUDGET = 60_000_000L
+private const val PRESENT_FAILURE_LIMIT = 30
+private const val SHUTDOWN_JOIN_TIMEOUT_MS = 2000L
+private const val GUEST_DISPLAY_WIDTH = 960
+private const val GUEST_DISPLAY_HEIGHT = 544
+private const val FRONT_PANEL_WIDTH = 1920
+private const val FRONT_PANEL_HEIGHT = 1088
+private const val REAR_PANEL_HEIGHT = 890
+private const val MAX_TOUCH_POINTS = 8
 
 // Player: full-screen game surface + render loop + AudioTrack + touch pad + game menu.
 @Composable
@@ -67,26 +90,51 @@ fun PlayerScreen(
     val context = LocalContext.current
     var booted by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
+    var finished by remember { mutableStateOf(false) }
     var paused by remember { mutableStateOf(false) }
+    var autoPaused by remember { mutableStateOf(false) }
+    var surfaceReady by remember { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
     var fps by remember { mutableStateOf(0) }
     val globalSettings = remember { settingsStore.loadGlobal() }
     var settings by remember { mutableStateOf(globalSettings.effective(settingsStore.loadPatch(title.titleId))) }
     var uiPrefs by remember { mutableStateOf(uiPrefsStore.load()) }
     var surfaceView by remember { mutableStateOf<SurfaceView?>(null) }
-
-    DisposableEffect(title.titleId) {
-        val track = AudioTrack.Builder()
+    val track = remember(title.titleId) {
+        AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
             .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(NativeBridge.SAMPLE_RATE).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
             .setTransferMode(AudioTrack.MODE_STREAM)
             .setBufferSizeInBytes(AudioTrack.getMinBufferSize(NativeBridge.SAMPLE_RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT) * 4)
             .build()
+    }
+
+    // Lifecycle pause: backgrounding auto-pauses when the setting is on.
+    val lifecycle = (context as? ComponentActivity)?.lifecycle
+    DisposableEffect(lifecycle, settings.pauseOnBlur) {
+        if (lifecycle == null) return@DisposableEffect onDispose {}
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> if (settings.pauseOnBlur) autoPaused = true
+                Lifecycle.Event.ON_RESUME -> autoPaused = false
+                else -> {}
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+
+    DisposableEffect(title.titleId) {
         track.play()
-        var running = true
+        val running = AtomicBoolean(true)
         val job = CoroutineScope(Dispatchers.Default).launch {
             try {
-                val okInit = NativeBridge.nativeInit(context.filesDir.absolutePath, context.cacheDir.absolutePath, "0.1.0")
+                if (!NativeBridge.libraryLoaded) {
+                    error = context.getString(R.string.boot_failed)
+                    return@launch
+                }
+                val version = BuildConfig.VERSION_NAME + "-" + BuildConfig.VERSION_CODE
+                val okInit = NativeBridge.nativeInit(context.filesDir.absolutePath, context.cacheDir.absolutePath, version)
                 if (!okInit) {
                     error = NativeBridge.nativeLastError()
                     return@launch
@@ -100,12 +148,50 @@ fun PlayerScreen(
                 val pcm = ShortArray(4096)
                 var frames = 0
                 var last = System.currentTimeMillis()
-                while (isActive && running) {
-                    val result = NativeBridge.nativeRunFrames(1, 100)
-                    if (result == 1 || result == 2) break
+                var presentFailures = 0
+                var trackPaused = false
+                while (isActive && running.get()) {
+                    val effPaused = paused || autoPaused
+                    if (effPaused != trackPaused) {
+                        if (effPaused) track.pause() else track.play()
+                        trackPaused = effPaused
+                    }
+                    if (effPaused) {
+                        withContext(Dispatchers.Default) { Thread.sleep(50) }
+                        continue
+                    }
+                    val result = NativeBridge.nativeRunFrames(1, RUN_FRAMES_ROUND_BUDGET)
+                    when (result) {
+                        1 -> {
+                            booted = false
+                            fps = 0
+                            finished = true
+                            break
+                        }
+                        2, 3 -> {
+                            error = NativeBridge.nativeLastError().ifEmpty { context.getString(R.string.boot_failed) }
+                            booted = false
+                            fps = 0
+                            break
+                        }
+                        4 -> {
+                            // Round limit, keep looping.
+                        }
+                    }
                     val view = surfaceView
-                    if (view != null && view.holder.surface.isValid) {
-                        NativeBridge.nativePresent(view.holder.surface, view.width, view.height)
+                    if (view != null && surfaceReady && view.holder.surface.isValid) {
+                        val okPresent = NativeBridge.nativePresent(view.holder.surface, view.width, view.height)
+                        if (okPresent) {
+                            presentFailures = 0
+                        } else {
+                            presentFailures++
+                            if (presentFailures >= PRESENT_FAILURE_LIMIT) {
+                                error = NativeBridge.nativeLastError().ifEmpty { context.getString(R.string.present_failed) }
+                                booted = false
+                                fps = 0
+                                break
+                            }
+                        }
                     }
                     val n = NativeBridge.nativePollAudio(pcm, pcm.size)
                     if (n > 0) track.write(pcm, 0, n)
@@ -118,26 +204,99 @@ fun PlayerScreen(
                     }
                     withContext(Dispatchers.Default) { Thread.sleep(1) }
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 error = e.message ?: ""
             }
         }
         onDispose {
-            running = false
+            running.set(false)
             job.cancel()
             track.stop()
             track.release()
-            NativeBridge.nativeShutdown()
+            CoroutineScope(Dispatchers.Default).launch {
+                withTimeoutOrNull(SHUTDOWN_JOIN_TIMEOUT_MS) { job.join() }
+                NativeBridge.nativeShutdown()
+            }
         }
     }
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
             factory = { ctx ->
-                SurfaceView(ctx).also { surfaceView = it }
+                SurfaceView(ctx).also { view ->
+                    surfaceView = view
+                    view.holder.addCallback(object : SurfaceHolder.Callback {
+                        override fun surfaceCreated(holder: SurfaceHolder) {
+                            surfaceReady = true
+                        }
+
+                        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                            surfaceReady = true
+                        }
+
+                        override fun surfaceDestroyed(holder: SurfaceHolder) {
+                            surfaceReady = false
+                        }
+                    })
+                }
             },
             modifier = Modifier.fillMaxSize()
         )
+        // Front touch: game-surface region, below the pad and menu button.
+        Box(
+            modifier = Modifier.fillMaxSize().pointerInput(settings.scaling, settings.rearTouch) {
+                val active = mutableMapOf<Int, TouchPoint>()
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        var changed = false
+                        for (change in event.changes) {
+                            val id = change.id.value.toInt()
+                            if (change.changedToUpOrCanceled() || !change.pressed) {
+                                if (active.remove(id) != null) changed = true
+                            } else {
+                                val point = toPanelPoint(change.position.x, change.position.y, size.width, size.height, settings.scaling)
+                                if (point != null) {
+                                    active[id] = TouchPoint(point.first, point.second, change.pressure)
+                                    changed = true
+                                } else if (active.remove(id) != null) {
+                                    changed = true
+                                }
+                                change.consume()
+                            }
+                        }
+                        if (changed) sendTouchFrame(active, settings.rearTouch)
+                    }
+                }
+            }
+        )
+        if (!booted && error.isEmpty() && !finished) {
+            Column(
+                modifier = Modifier.align(Alignment.Center).padding(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                CircularProgressIndicator()
+                Text(stringResource(R.string.loading_game), color = Color.White)
+            }
+        }
+        if (finished) {
+            Column(
+                modifier = Modifier.align(Alignment.Center).padding(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                GlassSurface(
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.padding(16.dp)
+                ) {
+                    Text(stringResource(R.string.game_finished), modifier = Modifier.padding(16.dp))
+                }
+                Button(onClick = onQuit) {
+                    Text(stringResource(R.string.quit))
+                }
+            }
+        }
         if (error.isNotEmpty()) {
             GlassSurface(
                 shape = RoundedCornerShape(16.dp),
@@ -203,7 +362,13 @@ fun PlayerScreen(
                 uiPrefs = newPrefs
                 uiPrefsStore.save(newPrefs)
             },
-            onQuit = onQuit,
+            onQuit = {
+                if (!paused) {
+                    NativeBridge.nativePause()
+                    paused = true
+                }
+                onQuit()
+            },
             onDismiss = { showMenu = false }
         )
     }
@@ -217,6 +382,71 @@ private fun hudAlignment(position: String): Alignment = when (position) {
     "bottomCenter" -> Alignment.BottomCenter
     "bottomEnd" -> Alignment.BottomEnd
     else -> Alignment.TopCenter
+}
+
+// Live front-touch finger: panel pixels + pressure.
+private data class TouchPoint(val x: Int, val y: Int, val pressure: Float)
+
+// View pixels to front-panel pixels, inverting the Fit letterbox.
+private fun toPanelPoint(px: Float, py: Float, viewW: Int, viewH: Int, scaling: String): Pair<Int, Int>? {
+    val rect = scaleRect(scaling, viewW, viewH)
+    val rx = rect[0]
+    val ry = rect[1]
+    val rw = rect[2]
+    val rh = rect[3]
+    if (rw <= 0 || rh <= 0) return null
+    val gx = ((px - rx) * GUEST_DISPLAY_WIDTH / rw).toInt()
+    val gy = ((py - ry) * GUEST_DISPLAY_HEIGHT / rh).toInt()
+    if (gx < 0 || gx >= GUEST_DISPLAY_WIDTH || gy < 0 || gy >= GUEST_DISPLAY_HEIGHT) return null
+    return Pair(gx * FRONT_PANEL_WIDTH / GUEST_DISPLAY_WIDTH, gy * FRONT_PANEL_HEIGHT / GUEST_DISPLAY_HEIGHT)
+}
+
+// Guest picture rect inside the surface, mirroring gfx.rs scale_rect.
+private fun scaleRect(scaling: String, fw: Int, fh: Int): IntArray {
+    return when (scaling) {
+        "stretch" -> intArrayOf(0, 0, fw, fh)
+        "integer" -> {
+            val k = (fw / GUEST_DISPLAY_WIDTH).coerceAtMost(fh / GUEST_DISPLAY_HEIGHT).coerceAtLeast(1)
+            val w = GUEST_DISPLAY_WIDTH * k
+            val h = GUEST_DISPLAY_HEIGHT * k
+            if (w > fw || h > fh) fitRect(fw, fh) else intArrayOf((fw - w) / 2, (fh - h) / 2, w, h)
+        }
+        else -> fitRect(fw, fh)
+    }
+}
+
+// Fit rect: largest 960x544 rect inside the surface, letterboxed.
+private fun fitRect(fw: Int, fh: Int): IntArray {
+    val scale = minOf(fw.toDouble() / GUEST_DISPLAY_WIDTH, fh.toDouble() / GUEST_DISPLAY_HEIGHT)
+    val w = (GUEST_DISPLAY_WIDTH * scale).toInt()
+    val h = (GUEST_DISPLAY_HEIGHT * scale).toInt()
+    return intArrayOf((fw - w) / 2, (fh - h) / 2, w, h)
+}
+
+// Send live fingers as [id, x, y, force] quads; empty when none are down.
+private fun sendTouchFrame(active: Map<Int, TouchPoint>, rearTouch: Boolean) {
+    val points = IntArray(MAX_TOUCH_POINTS * 4)
+    var count = 0
+    for ((id, point) in active) {
+        if (count >= MAX_TOUCH_POINTS) break
+        val force = (point.pressure * 255f).roundToInt().coerceIn(1, 255)
+        points[count * 4] = id
+        points[count * 4 + 1] = point.x
+        points[count * 4 + 2] = point.y
+        points[count * 4 + 3] = force
+        count++
+    }
+    NativeBridge.nativeSetTouch(0, points.copyOf(count * 4))
+    if (rearTouch) {
+        val rear = IntArray(count * 4)
+        for (i in 0 until count) {
+            rear[i * 4] = points[i * 4]
+            rear[i * 4 + 1] = points[i * 4 + 1]
+            rear[i * 4 + 2] = points[i * 4 + 2] * REAR_PANEL_HEIGHT / FRONT_PANEL_HEIGHT
+            rear[i * 4 + 3] = points[i * 4 + 3]
+        }
+        NativeBridge.nativeSetTouch(1, rear)
+    }
 }
 
 // Performance HUD: dense stats, colour-coded FPS, flat surface (not glass).
@@ -242,7 +472,7 @@ private fun PerformanceOverlay(fps: Int, layout: String) {
                 }
                 Row(modifier = Modifier.width(180.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(stringResource(R.string.frame_time), fontSize = 11.sp, color = scheme.onSurface.copy(alpha = 0.7f))
-                    Text(if (fps > 0) "${1000 / fps} ms" else "—", fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    Text(if (fps > 0) "${1000 / fps} ms" else "-", fontSize = 11.sp, fontWeight = FontWeight.Medium)
                 }
             }
         } else {
@@ -259,7 +489,7 @@ private fun PerformanceOverlay(fps: Int, layout: String) {
                 }
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(stringResource(R.string.frame_time), fontSize = 9.sp, color = scheme.onSurface.copy(alpha = 0.7f))
-                    Text(if (fps > 0) "${1000 / fps} ms" else "—", fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    Text(if (fps > 0) "${1000 / fps} ms" else "-", fontSize = 11.sp, fontWeight = FontWeight.Medium)
                 }
             }
         }

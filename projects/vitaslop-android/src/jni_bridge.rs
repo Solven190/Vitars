@@ -50,6 +50,18 @@ impl SharedInput {
             touch[port] = frame;
         }
     }
+
+    /// Zero pad and touch state, back to neutral sticks and no touches.
+    pub fn clear(&self) {
+        self.buttons.store(0, Ordering::Relaxed);
+        self.lx.store(128, Ordering::Relaxed);
+        self.ly.store(128, Ordering::Relaxed);
+        self.rx.store(128, Ordering::Relaxed);
+        self.ry.store(128, Ordering::Relaxed);
+        if let Ok(mut touch) = self.touch.lock() {
+            *touch = [TouchFrame::default(); 2];
+        }
+    }
 }
 
 /// The `World` the guest observes on Android.

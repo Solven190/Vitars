@@ -8,6 +8,7 @@
     <string name="play">العب</string>
     <string name="settings">الإعدادات</string>
     <string name="settings_title">إعدادات هذه اللعبة</string>
+    <string name="install_games">تثبيت الألعاب</string>
     <string name="general">عام</string>
     <string name="controls">التحكم</string>
     <string name="advanced">متقدم</string>
@@ -40,6 +41,8 @@
     <string name="welcome_title">أهلا بك في vitaslop</string>
     <string name="welcome_body">محاكي PlayStation Vita يعمل على جهازك. أضف ألعابا تملكها للبدء.</string>
     <string name="get_started">ابدأ</string>
+    <string name="welcome_intro">vitaslop محاكي PlayStation Vita لأجهزة Android. يشغّل الألعاب التي تملكها على جهازك، مع التحكم باللمس والحفظ وإعدادات لكل لعبة.</string>
+    <string name="next">التالي</string>
     <string name="pause">إيقاف مؤقت</string>
     <string name="resume">استئناف</string>
     <string name="restart">إعادة تشغيل</string>
@@ -75,8 +78,6 @@
     <string name="display">العرض</string>
     <string name="overlay">التراكب</string>
     <string name="skip">تخطي</string>
-    <string name="welcome_step_import">استورد لعبة تملكها: حزمة أو مجلد أو zip أو homebrew.</string>
-    <string name="welcome_step_play">اختر لعبة من المكتبة والعب.</string>
     <string name="import_package">حزمة</string>
     <string name="import_folder">مجلد</string>
     <string name="import_zip">Zip</string>
@@ -90,4 +91,9 @@
     <string name="import_folder_note">يتم نسخ المجلد كاملا أولا، ثم فك تشفيره في المكتبة.</string>
     <string name="import_zip_note">ملف zip يحتوي مجلد لعبة مستخرجا.</string>
     <string name="import_vpk_note">ملف homebrew بصيغة .vpk.</string>
+    <string name="loading_game">جار تحميل اللعبة...</string>
+    <string name="game_finished">انتهت اللعبة.</string>
+    <string name="present_failed">تعذر عرض صورة اللعبة.</string>
+    <string name="title_not_found">هذه اللعبة لم تعد في المكتبة.</string>
+    <string name="back">رجوع</string>
 </resources>

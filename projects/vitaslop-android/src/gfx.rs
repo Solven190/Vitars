@@ -74,6 +74,11 @@ pub struct Gfx {
     window: *mut c_void,
     acquire_failures: u32,
     lost: Arc<Mutex<Option<String>>>,
+    /// Surface error filed once for the bridge to surface, drained by
+    /// [`Gfx::take_pending_error`].
+    pending_error: Option<String>,
+    /// Whether a surface error was already filed for this surface.
+    error_reported: bool,
 }
 
 // SAFETY: the native window pointer is only touched through `&mut self`
@@ -84,12 +89,18 @@ unsafe impl Send for Gfx {}
 impl Gfx {
     /// Build device, surface and scaler for an already-acquired native window.
     /// Takes ownership of the window reference; releases it on failure.
+    /// A new surface means a new device, so any renderer bound to the old
+    /// device is dropped here; the next present builds a fresh one.
     pub fn from_window(
         window: *mut c_void,
         width: u32,
         height: u32,
         renderer: Arc<Mutex<Option<GeneralRenderer>>>,
     ) -> Result<Gfx, String> {
+        {
+            let mut slot = renderer.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = None;
+        }
         let built = Self::build(window, width.max(1), height.max(1), renderer);
         if built.is_err() {
             release_window(window);
@@ -153,6 +164,13 @@ impl Gfx {
             .copied()
             .ok_or_else(|| "surface offers no alpha mode".to_string())?;
         let render_format = format.remove_srgb_suffix();
+        // A non-sRGB view of the surface, for the render format when it
+        // differs: views in any other format must be declared here.
+        let view_formats = if render_format == format {
+            vec![]
+        } else {
+            vec![render_format]
+        };
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -161,7 +179,7 @@ impl Gfx {
             height,
             present_mode: wgpu::PresentMode::Fifo,
             alpha_mode,
-            view_formats: vec![],
+            view_formats,
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
@@ -180,7 +198,22 @@ impl Gfx {
             window,
             acquire_failures: 0,
             lost,
+            pending_error: None,
+            error_reported: false,
         })
+    }
+
+    /// Take the pending surface error for the bridge, if one was filed.
+    pub fn take_pending_error(&mut self) -> Option<String> {
+        self.pending_error.take()
+    }
+
+    /// File a surface error for the bridge, once per surface.
+    fn file_error(&mut self, message: String) {
+        if !self.error_reported {
+            self.error_reported = true;
+            self.pending_error = Some(message);
+        }
     }
 
     /// The scaling mode for the next present.
@@ -234,6 +267,7 @@ impl Gfx {
     ) -> bool {
         if let Some(why) = self.lost.lock().ok().and_then(|lost| lost.clone()) {
             tracing::error!(target: "vitaslop::gxm", "GPU device lost ({why})");
+            self.file_error(format!("GPU device lost ({why})"));
             return false;
         }
         let Some(surface) = self.surface.as_ref() else {
@@ -245,7 +279,14 @@ impl Gfx {
             &self.config,
             &mut self.acquire_failures,
         ) else {
-            return true;
+            if self.acquire_failures >= ACQUIRE_FAILURE_LIMIT {
+                self.file_error(format!(
+                    "surface produced no texture for {} presents in a row",
+                    self.acquire_failures
+                ));
+            }
+            // A persistent failure stops the run; a transient skip does not.
+            return !self.error_reported;
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
             format: Some(self.render_format),

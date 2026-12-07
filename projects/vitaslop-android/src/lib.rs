@@ -10,6 +10,7 @@ mod import;
 mod jni_bridge;
 
 use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use jni::objects::{JClass, JIntArray, JObject, JShortArray, JString};
@@ -33,6 +34,13 @@ use jni_bridge::{AndroidWorld, SharedInput};
 /// (`vitaslop_runtime::host::QUANTUM_FUEL`).
 const QUANTUM_FUEL: u64 = 5_000_000;
 
+/// The shared PCM ring, reachable without the bridge lock so audio
+/// polling never waits on the guest run.
+fn shared_audio_ring() -> &'static Arc<AudioRing> {
+    static RING: OnceLock<Arc<AudioRing>> = OnceLock::new();
+    RING.get_or_init(|| Arc::new(AudioRing::default()))
+}
+
 /// All bridge state, behind one lock. The guest thread never takes this lock:
 /// it only reads the atomic input state and writes the audio ring.
 struct BridgeState {
@@ -43,11 +51,14 @@ struct BridgeState {
     scaling: gfx::Scaling,
     input: Arc<SharedInput>,
     audio_ring: Arc<AudioRing>,
-    sched: Option<ThreadedScheduler<VitaEnv>>,
+    sched: Option<Arc<Mutex<ThreadedScheduler<VitaEnv>>>>,
     save: Option<SaveStore>,
     gfx: Option<Gfx>,
     renderer: Arc<Mutex<Option<vitaslop_native::GeneralRenderer>>>,
     last_error: String,
+    /// Boot generation, bumped by shutdown so an in-flight boot or run
+    /// can tell its scheduler was orphaned.
+    boot_epoch: u64,
 }
 
 impl Default for BridgeState {
@@ -59,12 +70,13 @@ impl Default for BridgeState {
             game_dir: String::new(),
             scaling: gfx::Scaling::Fit,
             input: Arc::new(SharedInput::default()),
-            audio_ring: Arc::new(AudioRing::default()),
+            audio_ring: shared_audio_ring().clone(),
             sched: None,
             save: None,
             gfx: None,
             renderer: Arc::new(Mutex::new(None)),
             last_error: String::new(),
+            boot_epoch: 0,
         }
     }
 }
@@ -136,6 +148,121 @@ fn set_error(state: &mut BridgeState, message: String) {
     state.last_error = message;
 }
 
+/// Run a JNI body, turning a panic into `default` plus a recorded error
+/// instead of unwinding across the JNI boundary.
+fn guard<T>(name: &'static str, default: T, body: impl FnOnce() -> T) -> T {
+    match catch_unwind(AssertUnwindSafe(body)) {
+        Ok(value) => value,
+        Err(_) => {
+            set_error(&mut lock_bridge(), format!("{name}: panic"));
+            default
+        }
+    }
+}
+
+/// Logcat writer for the tracing subscriber: one event line per
+/// `__android_log_write` call. Mirrors the desktop capture writer:
+/// line-buffered, flushed on drop because the fmt layer drops the
+/// writer at the end of each event rather than flushing it.
+#[cfg(target_os = "android")]
+mod logcat {
+    use std::io::Write;
+
+    use tracing_subscriber::fmt::MakeWriter;
+
+    // Android log priorities (android/log.h); libc exposes no constants
+    // for them.
+    const LOG_VERBOSE: libc::c_int = 2;
+    const LOG_DEBUG: libc::c_int = 3;
+    const LOG_INFO: libc::c_int = 4;
+    const LOG_WARN: libc::c_int = 5;
+    const LOG_ERROR: libc::c_int = 6;
+
+    #[link(name = "log")]
+    unsafe extern "C" {
+        // NOT in libc 0.2.186: declared here like gfx.rs declares the
+        // native-window functions.
+        fn __android_log_write(
+            prio: libc::c_int,
+            tag: *const libc::c_char,
+            text: *const libc::c_char,
+        ) -> libc::c_int;
+    }
+
+    fn level_prio(level: &tracing::Level) -> libc::c_int {
+        match *level {
+            tracing::Level::ERROR => LOG_ERROR,
+            tracing::Level::WARN => LOG_WARN,
+            tracing::Level::INFO => LOG_INFO,
+            tracing::Level::DEBUG => LOG_DEBUG,
+            tracing::Level::TRACE => LOG_VERBOSE,
+        }
+    }
+
+    struct LogcatWriter {
+        buf: Vec<u8>,
+        prio: libc::c_int,
+    }
+
+    impl Write for LogcatWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.buf.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.buf.is_empty() {
+                return Ok(());
+            }
+            let text = String::from_utf8_lossy(&self.buf);
+            let text = text.trim_end();
+            if !text.is_empty() {
+                let line = std::ffi::CString::new(text)
+                    .unwrap_or_else(|_| std::ffi::CString::new("invalid log line").unwrap());
+                unsafe {
+                    __android_log_write(self.prio, c"vitaslop".as_ptr(), line.as_ptr());
+                }
+            }
+            self.buf.clear();
+            Ok(())
+        }
+    }
+
+    impl Drop for LogcatWriter {
+        fn drop(&mut self) {
+            let _ = self.flush();
+        }
+    }
+
+    struct MakeLogcatWriter;
+
+    impl<'a> MakeWriter<'a> for MakeLogcatWriter {
+        type Writer = LogcatWriter;
+
+        fn make_writer(&'a self) -> LogcatWriter {
+            LogcatWriter {
+                buf: Vec::new(),
+                prio: LOG_INFO,
+            }
+        }
+
+        fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> LogcatWriter {
+            LogcatWriter {
+                buf: Vec::new(),
+                prio: level_prio(meta.level()),
+            }
+        }
+    }
+
+    /// Install the fmt subscriber writing to logcat; inert after the first call.
+    pub fn init() {
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(MakeLogcatWriter)
+            .try_init();
+    }
+}
+
 /// Flush saves past the rate floor; errors are logged, not fatal here.
 fn flush_save(save: &mut Option<SaveStore>, sched: &mut ThreadedScheduler<VitaEnv>) {
     if let Some(save) = save.as_mut()
@@ -158,12 +285,25 @@ fn flush_save(save: &mut Option<SaveStore>, sched: &mut ThreadedScheduler<VitaEn
 /// reference of its declared type.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeInit(
-    mut env: EnvUnowned,
+    env: EnvUnowned,
     _class: JClass,
     files_dir: JString,
     cache_dir: JString,
     version: JString,
 ) -> jboolean {
+    guard("nativeInit", jboolean::from(false), move || {
+        native_init(env, files_dir, cache_dir, version)
+    })
+}
+
+fn native_init(
+    mut env: EnvUnowned,
+    files_dir: JString,
+    cache_dir: JString,
+    version: JString,
+) -> jboolean {
+    #[cfg(target_os = "android")]
+    logcat::init();
     let mut state = lock_bridge();
     state.files_dir = read_string(&mut env, &files_dir);
     state.cache_dir = read_string(&mut env, &cache_dir);
@@ -197,8 +337,19 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeInit(
 /// reference of its declared type.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeBoot(
-    mut env: EnvUnowned,
+    env: EnvUnowned,
     _class: JClass,
+    game_dir: JString,
+    settings_json: JString,
+    save_root: JString,
+) -> jboolean {
+    guard("nativeBoot", jboolean::from(false), move || {
+        native_boot(env, game_dir, settings_json, save_root)
+    })
+}
+
+fn native_boot(
+    mut env: EnvUnowned,
     game_dir: JString,
     settings_json: JString,
     save_root: JString,
@@ -206,6 +357,11 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeBoot(
     let game_dir = read_string(&mut env, &game_dir);
     let settings_json = read_string(&mut env, &settings_json);
     let save_root = read_string(&mut env, &save_root);
+    {
+        let mut state = lock_bridge();
+        state.last_error.clear();
+        state.input.clear();
+    }
     if game_dir.is_empty() || save_root.is_empty() {
         let mut state = lock_bridge();
         set_error(
@@ -214,7 +370,7 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeBoot(
         );
         return jboolean::from(false);
     }
-    let (input, audio_ring, renderer, version) = {
+    let (input, audio_ring, renderer, version, epoch) = {
         let state = lock_bridge();
         if state.sched.is_some() {
             drop(state);
@@ -230,6 +386,7 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeBoot(
             state.audio_ring.clone(),
             state.renderer.clone(),
             state.version.clone(),
+            state.boot_epoch,
         )
     };
     // Settings: Kotlin already merged the global record with this title's
@@ -285,6 +442,13 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeBoot(
         }
     }
     let mut state = lock_bridge();
+    if state.boot_epoch != epoch {
+        set_error(
+            &mut state,
+            "nativeBoot: shutdown during boot".to_string(),
+        );
+        return jboolean::from(false);
+    }
     if state.sched.is_some() {
         set_error(
             &mut state,
@@ -293,7 +457,7 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeBoot(
         return jboolean::from(false);
     }
     state.save = Some(save);
-    state.sched = Some(sched);
+    state.sched = Some(Arc::new(Mutex::new(sched)));
     state.game_dir = game_dir;
     state.scaling = scaling;
     jboolean::from(true)
@@ -331,17 +495,37 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeRunFr
     max_frames: jlong,
     max_rounds: jlong,
 ) -> jint {
+    guard("nativeRunFrames", 2, move || {
+        native_run_frames(max_frames, max_rounds)
+    })
+}
+
+fn native_run_frames(max_frames: jlong, max_rounds: jlong) -> jint {
+    let (sched, epoch) = {
+        let mut state = lock_bridge();
+        match state.sched.as_ref() {
+            Some(sched) => (sched.clone(), state.boot_epoch),
+            None => {
+                set_error(&mut state, "runFrames: no title running".to_string());
+                return 2;
+            }
+        }
+    };
+    // The guest runs without the bridge lock, so input, pause,
+    // Diagnostics and shutdown are not blocked on it.
+    let (report, exec) = {
+        let mut sched = sched.lock().unwrap_or_else(|e| e.into_inner());
+        let report = sched.run_frames(max_frames.max(0) as u64, max_rounds.max(0) as u64);
+        let exec = sched.host().state.exec_request.take();
+        (report, exec)
+    };
     let (code, error) = {
         let mut state = lock_bridge();
-        if state.sched.is_none() {
+        // A shutdown in between orphaned this scheduler: drop it without
+        // touching the new state.
+        if state.boot_epoch != epoch {
             return 2;
         }
-        let (report, exec) = {
-            let sched = state.sched.as_mut().unwrap();
-            let report = sched.run_frames(max_frames.max(0) as u64, max_rounds.max(0) as u64);
-            let exec = sched.host().state.exec_request.take();
-            (report, exec)
-        };
         let Some(path) = exec else {
             return match report {
                 RunReport::FramesReached(_) => 0,
@@ -365,12 +549,14 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeRunFr
         };
         // The title exec'd into another executable: flush saves, drop the
         // old scheduler and boot the new title in place.
-        if let Some(mut old) = state.sched.take() {
+        if let Some(old) = state.sched.take() {
+            let mut old = old.lock().unwrap_or_else(|e| e.into_inner());
             flush_save(&mut state.save, &mut old);
         }
         let game_dir = state.game_dir.clone();
         let version = state.version.clone();
         let input = state.input.clone();
+        input.clear();
         let audio_ring = state.audio_ring.clone();
         let renderer = state.renderer.clone();
         let cache =
@@ -390,7 +576,7 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeRunFr
                 {
                     tracing::warn!(target: "vitaslop::android", "save restore after LoadExec: {message}");
                 }
-                state.sched = Some(next);
+                state.sched = Some(Arc::new(Mutex::new(next)));
                 tracing::info!(target: "vitaslop::android", "sceAppMgrLoadExec booted {path}");
                 (0, None)
             }
@@ -412,19 +598,32 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeRunFr
 /// reference of its declared type.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePresent(
-    mut env: EnvUnowned,
+    env: EnvUnowned,
     _class: JClass,
     surface: JObject,
     width: jint,
     height: jint,
 ) -> jboolean {
+    guard("nativePresent", jboolean::from(false), move || {
+        native_present(env, surface, width, height)
+    })
+}
+
+fn native_present(
+    mut env: EnvUnowned,
+    surface: JObject,
+    width: jint,
+    height: jint,
+) -> jboolean {
     let mut state = lock_bridge();
-    let Some(sched) = state.sched.as_mut() else {
+    let Some(sched) = state.sched.clone() else {
+        set_error(&mut state, "present: no title running".to_string());
         return jboolean::from(false);
     };
     // Take this frame's scenes under the host lock, then release it before
     // any GPU work: the guest waits on the renderer under that lock.
     let (scenes, presents, display) = {
+        let sched = sched.lock().unwrap_or_else(|e| e.into_inner());
         let mut host = sched.host();
         let display = host.state.display_size();
         let scenes = host.state.capture.take_frame_scenes();
@@ -467,7 +666,6 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePrese
         ) {
             Ok(gfx) => state.gfx = Some(gfx),
             Err(message) => {
-                gfx::release_window(window);
                 set_error(&mut state, format!("present: {message}"));
                 return jboolean::from(false);
             }
@@ -479,11 +677,12 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePrese
         }
     }
     let scaling = state.scaling;
-    let BridgeState { sched, gfx, .. } = &mut *state;
-    let (Some(sched), Some(gfx)) = (sched.as_mut(), gfx.as_mut()) else {
+    let Some(gfx) = state.gfx.as_mut() else {
+        set_error(&mut state, "present: no surface".to_string());
         return jboolean::from(false);
     };
     gfx.set_scaling(scaling);
+    let sched = sched.lock().unwrap_or_else(|e| e.into_inner());
     let ok = gfx.present(
         &scenes,
         &presents,
@@ -492,6 +691,11 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePrese
         |addr, len| sched.read_guest(addr, len),
         |addr, bytes| sched.write_guest(addr, bytes),
     );
+    let pending = gfx.take_pending_error();
+    drop(sched);
+    if let Some(message) = pending {
+        set_error(&mut state, message);
+    }
     jboolean::from(ok)
 }
 
@@ -512,6 +716,12 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSetCt
     rx: jint,
     ry: jint,
 ) {
+    guard("nativeSetCtrl", (), move || {
+        native_set_ctrl(buttons, lx, ly, rx, ry)
+    })
+}
+
+fn native_set_ctrl(buttons: jint, lx: jint, ly: jint, rx: jint, ry: jint) {
     let state = lock_bridge();
     state.input.set_ctrl(
         buttons as u32,
@@ -531,11 +741,17 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSetCt
 /// reference of its declared type.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSetTouch(
-    mut env: EnvUnowned,
+    env: EnvUnowned,
     _class: JClass,
     port: jint,
     points: JIntArray,
 ) {
+    guard("nativeSetTouch", (), move || {
+        native_set_touch(env, port, points)
+    })
+}
+
+fn native_set_touch(mut env: EnvUnowned, port: jint, points: JIntArray) {
     let Some(raw) = read_int_array(&mut env, &points) else {
         return;
     };
@@ -574,11 +790,16 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePause
     _env: EnvUnowned,
     _class: JClass,
 ) {
+    guard("nativePause", (), native_pause)
+}
+
+fn native_pause() {
     let mut state = lock_bridge();
     let BridgeState { sched, save, .. } = &mut *state;
-    if let Some(sched) = sched.as_mut() {
+    if let Some(sched) = sched.as_ref() {
+        let mut sched = sched.lock().unwrap_or_else(|e| e.into_inner());
         sched.pause_guest();
-        flush_save(save, sched);
+        flush_save(save, &mut sched);
     }
 }
 
@@ -594,9 +815,13 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeResum
     _env: EnvUnowned,
     _class: JClass,
 ) {
-    let mut state = lock_bridge();
-    if let Some(sched) = state.sched.as_mut() {
-        sched.resume_guest();
+    guard("nativeResume", (), native_resume)
+}
+
+fn native_resume() {
+    let state = lock_bridge();
+    if let Some(sched) = state.sched.as_ref() {
+        sched.lock().unwrap_or_else(|e| e.into_inner()).resume_guest();
     }
 }
 
@@ -609,11 +834,17 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeResum
 /// reference of its declared type.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSetKnob(
-    mut env: EnvUnowned,
+    env: EnvUnowned,
     _class: JClass,
     name: JString,
     value: JString,
 ) -> jboolean {
+    guard("nativeSetKnob", jboolean::from(false), move || {
+        native_set_knob(env, name, value)
+    })
+}
+
+fn native_set_knob(mut env: EnvUnowned, name: JString, value: JString) -> jboolean {
     let name = read_string(&mut env, &name);
     let value = read_string(&mut env, &value);
     jboolean::from(apply_knob(&name, &value))
@@ -629,15 +860,18 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSetKn
 /// reference of its declared type.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePollAudio(
-    mut env: EnvUnowned,
+    env: EnvUnowned,
     _class: JClass,
     out: JShortArray,
     max_samples: jint,
 ) -> jint {
-    let samples = {
-        let state = lock_bridge();
-        state.audio_ring.take(max_samples.max(0) as usize)
-    };
+    guard("nativePollAudio", 0, move || {
+        native_poll_audio(env, out, max_samples)
+    })
+}
+
+fn native_poll_audio(mut env: EnvUnowned, out: JShortArray, max_samples: jint) -> jint {
+    let samples = shared_audio_ring().take(max_samples.max(0) as usize);
     if samples.is_empty() {
         return 0;
     }
@@ -664,8 +898,15 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeShutd
     _env: EnvUnowned,
     _class: JClass,
 ) {
+    guard("nativeShutdown", (), native_shutdown)
+}
+
+fn native_shutdown() {
     let mut state = lock_bridge();
-    if let Some(mut sched) = state.sched.take() {
+    state.boot_epoch += 1;
+    state.input.clear();
+    if let Some(sched) = state.sched.take() {
+        let mut sched = sched.lock().unwrap_or_else(|e| e.into_inner());
         flush_save(&mut state.save, &mut sched);
     }
     if let Some(mut gfx) = state.gfx.take() {
@@ -686,9 +927,15 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeShutd
 /// reference of its declared type.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeVersion<'local>(
-    mut env: EnvUnowned<'local>,
+    env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
+    guard("nativeVersion", JString::null(), move || {
+        native_version(env)
+    })
+}
+
+fn native_version<'local>(mut env: EnvUnowned<'local>) -> JString<'local> {
     let state = lock_bridge();
     let version = if state.version.is_empty() {
         "vitaslop-android 0.1.0".to_string()
@@ -708,13 +955,19 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeVersi
 /// reference of its declared type.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeEngineInfo<'local>(
-    mut env: EnvUnowned<'local>,
+    env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
+    guard("nativeEngineInfo", JString::null(), move || {
+        native_engine_info(env)
+    })
+}
+
+fn native_engine_info<'local>(mut env: EnvUnowned<'local>) -> JString<'local> {
     let state = lock_bridge();
     let (frames, adapter) = match state.sched.as_ref() {
         Some(sched) => (
-            sched.frames(),
+            sched.lock().unwrap_or_else(|e| e.into_inner()).frames(),
             state
                 .gfx
                 .as_ref()
@@ -740,9 +993,15 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeEngin
 /// reference of its declared type.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeLastError<'local>(
-    mut env: EnvUnowned<'local>,
+    env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
+    guard("nativeLastError", JString::null(), move || {
+        native_last_error(env)
+    })
+}
+
+fn native_last_error<'local>(mut env: EnvUnowned<'local>) -> JString<'local> {
     let state = lock_bridge();
     let message = state.last_error.clone();
     drop(state);
@@ -761,8 +1020,19 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeLastE
 /// reference of its declared type.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeImport<'local>(
-    mut env: EnvUnowned<'local>,
+    env: EnvUnowned<'local>,
     _class: JClass<'local>,
+    source_path: JString<'local>,
+    work_bin: JString<'local>,
+    library_root: JString<'local>,
+) -> JString<'local> {
+    guard("nativeImport", JString::null(), move || {
+        native_import(env, source_path, work_bin, library_root)
+    })
+}
+
+fn native_import<'local>(
+    mut env: EnvUnowned<'local>,
     source_path: JString<'local>,
     work_bin: JString<'local>,
     library_root: JString<'local>,
@@ -770,6 +1040,10 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeImpor
     let source = read_string(&mut env, &source_path);
     let work = read_string(&mut env, &work_bin);
     let root = read_string(&mut env, &library_root);
+    {
+        let mut state = lock_bridge();
+        state.last_error.clear();
+    }
     let result = import::run_import(
         std::path::Path::new(&source),
         if work.is_empty() {

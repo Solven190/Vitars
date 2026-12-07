@@ -24,6 +24,9 @@ vitaslop-runtime = { path = "../vitaslop-runtime" }
 wgpu = { workspace = true }
 pollster = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+# C types for the logcat writer's `__android_log_write` declaration (lib.rs).
+libc = "0.2"
 serde_json = "1"
 # JNI bindings for the Kotlin bridge. Pinned to the release already in
 # Cargo.lock through the GPU stack.

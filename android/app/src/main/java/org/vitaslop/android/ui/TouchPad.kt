@@ -7,10 +7,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.Button
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -22,7 +23,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 import org.vitaslop.android.NativeBridge
 
 // Vita buttons: SceCtrl bits, verified against vitaslop-frontend input.rs.
@@ -83,6 +86,30 @@ fun TouchPad(
         }
     }
 
+    @Composable
+    fun holdButton(label: String, bit: Int, mod: Modifier = Modifier) {
+        Box(
+            modifier = mod
+                .clip(RoundedCornerShape(22.dp))
+                .background(Color.White.copy(alpha = 0.12f))
+                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .pointerInput(bit) {
+                    detectTapGestures(
+                        onPress = {
+                            pressed = pressed or bit
+                            push()
+                            tryAwaitRelease()
+                            pressed = pressed and bit.inv()
+                            push()
+                        }
+                    )
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Text(label, color = Color.White)
+        }
+    }
+
     Column(modifier = modifier.fillMaxWidth().padding(8.dp)) {
         Row {
             Column {
@@ -94,12 +121,8 @@ fun TouchPad(
                 padButton("▼", VitaButtons.DOWN)
             }
             Column(modifier = Modifier.padding(start = 16.dp)) {
-                Button(onClick = { pressed = pressed or VitaButtons.L; push(); pressed = pressed and VitaButtons.L.inv(); push() }) {
-                    Text("L")
-                }
-                Button(onClick = { pressed = pressed or VitaButtons.R; push(); pressed = pressed and VitaButtons.R.inv(); push() }) {
-                    Text("R")
-                }
+                padButton("L", VitaButtons.L)
+                padButton("R", VitaButtons.R)
             }
             Column(modifier = Modifier.padding(start = 16.dp)) {
                 padButton("△", VitaButtons.TRIANGLE)
@@ -114,12 +137,8 @@ fun TouchPad(
             StickView(label = "L", deadzone = deadzone) { x, y -> lx = x; ly = y; push() }
             StickView(label = "R", deadzone = deadzone) { x, y -> rx = x; ry = y; push() }
             Column(modifier = Modifier.padding(start = 16.dp)) {
-                Button(onClick = { pressed = pressed or VitaButtons.START; push(); pressed = pressed and VitaButtons.START.inv(); push() }) {
-                    Text("Start")
-                }
-                Button(onClick = { pressed = pressed or VitaButtons.SELECT; push(); pressed = pressed and VitaButtons.SELECT.inv(); push() }) {
-                    Text("Select")
-                }
+                holdButton("Start", VitaButtons.START)
+                holdButton("Select", VitaButtons.SELECT)
             }
         }
     }
@@ -141,22 +160,41 @@ fun StickView(label: String, deadzone: Float, onMove: (x: Int, y: Int) -> Unit) 
                         offsetX = 0f
                         offsetY = 0f
                         onMove(128, 128)
+                    },
+                    onDragCancel = {
+                        offsetX = 0f
+                        offsetY = 0f
+                        onMove(128, 128)
                     }
                 ) { change, dragAmount ->
                     change.consume()
-                    offsetX = (offsetX + dragAmount.x).coerceIn(-60f, 60f)
-                    offsetY = (offsetY + dragAmount.y).coerceIn(-60f, 60f)
+                    offsetX += dragAmount.x
+                    offsetY += dragAmount.y
+                    val mag = kotlin.math.sqrt((offsetX / 60f) * (offsetX / 60f) + (offsetY / 60f) * (offsetY / 60f))
+                    if (mag > 1f) {
+                        offsetX /= mag
+                        offsetY /= mag
+                    }
                     val nx = offsetX / 60f
                     val ny = offsetY / 60f
-                    val mag = kotlin.math.sqrt(nx * nx + ny * ny)
-                    val scale = if (mag < deadzone) 0f else 1f
-                    val x = (128 + nx * 127 * scale).toInt().coerceIn(0, 255)
-                    val y = (128 + ny * 127 * scale).toInt().coerceIn(0, 255)
+                    val len = kotlin.math.sqrt(nx * nx + ny * ny)
+                    val ramp = if (len < deadzone) 0f else (len - deadzone) / (1f - deadzone).coerceAtLeast(0.001f)
+                    val ux = if (len > 0f) nx / len * ramp else 0f
+                    val uy = if (len > 0f) ny / len * ramp else 0f
+                    val x = (128f + ux * 128f).roundToInt().coerceIn(0, 255)
+                    val y = (128f + uy * 128f).roundToInt().coerceIn(0, 255)
                     onMove(x, y)
                 }
             },
         contentAlignment = Alignment.Center
     ) {
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.25f))
+        )
         Text(label, color = Color.White)
     }
 }

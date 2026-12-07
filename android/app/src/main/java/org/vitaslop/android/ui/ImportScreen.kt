@@ -124,6 +124,16 @@ fun ImportScreen(
                             copyTree(resolver, folderUri!!, staging)
                             source = staging.absolutePath
                         }
+                        2 -> {
+                            val file = File(staging, fileName(resolver, fileUri!!))
+                            copyUri(resolver, fileUri!!, file)
+                            source = file.absolutePath
+                            if (workUri != null) {
+                                val workFile = File(staging, "work.bin")
+                                copyUri(resolver, workUri!!, workFile)
+                                work = workFile.absolutePath
+                            }
+                        }
                         else -> {
                             val file = File(staging, fileName(resolver, fileUri!!))
                             copyUri(resolver, fileUri!!, file)
@@ -234,6 +244,11 @@ fun ImportScreen(
                                     label = stringResource(R.string.import_zip),
                                     pickedName = fileUri?.let { fileName(resolver, it) },
                                     onPick = { pickFile.launch(arrayOf("*/*")) }
+                                )
+                                PickRow(
+                                    label = stringResource(R.string.import_licence),
+                                    pickedName = workUri?.let { fileName(resolver, it) },
+                                    onPick = { pickWork.launch(arrayOf("*/*")) }
                                 )
                                 Text(stringResource(R.string.import_zip_note), style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
                             }
@@ -349,9 +364,9 @@ private fun copyUri(resolver: ContentResolver, uri: Uri, dest: File) {
 }
 
 // Copy a picked folder tree into staging.
-private fun copyTree(resolver: ContentResolver, treeUri: Uri, dest: File) {
-    val treeId = DocumentsContract.getTreeDocumentId(treeUri)
-    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeId)
+private fun copyTree(resolver: ContentResolver, treeUri: Uri, dest: File, parentDocId: String? = null) {
+    val parentId = parentDocId ?: DocumentsContract.getTreeDocumentId(treeUri)
+    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
     val projection = arrayOf(
         DocumentsContract.Document.COLUMN_DOCUMENT_ID,
         DocumentsContract.Document.COLUMN_DISPLAY_NAME,
@@ -369,7 +384,7 @@ private fun copyTree(resolver: ContentResolver, treeUri: Uri, dest: File) {
             if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                 val dir = File(dest, name)
                 dir.mkdirs()
-                copyTree(resolver, docUri, dir)
+                copyTree(resolver, treeUri, dir, docId)
             } else {
                 val input = resolver.openInputStream(docUri) ?: throw IllegalStateException("Cannot open picked file")
                 input.use { src ->

@@ -53,6 +53,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -109,6 +110,9 @@ fun LibraryScreen(
     onDiagnostics: () -> Unit
 ) {
     var titles by remember { mutableStateOf(store.listTitles()) }
+    LaunchedEffect(Unit) {
+        titles = store.listTitles()
+    }
     var query by remember { mutableStateOf("") }
     var toRemove by remember { mutableStateOf<TitleInfo?>(null) }
     var menuTitle by remember { mutableStateOf<TitleInfo?>(null) }

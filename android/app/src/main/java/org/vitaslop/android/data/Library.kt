@@ -38,14 +38,21 @@ class LibraryStore(private val filesDir: File) {
         for (child in children.sortedBy { it.name }) {
             if (!child.isDirectory) continue
             val meta = File(child, "meta.json")
+            val manifest = File(child, "vitaslop-dump.txt")
+            val hasManifest = manifest.exists() && manifest.length() > 0
             if (meta.exists()) {
-                try {
-                    val info = gson.fromJson(meta.readText(), TitleInfo::class.java)
-                    if (info != null) out.add(info)
+                val info = try {
+                    gson.fromJson(meta.readText(), TitleInfo::class.java)
+                        ?.takeIf { it.titleId.isNotEmpty() && it.title.isNotEmpty() }
                 } catch (e: Exception) {
+                    null
+                }
+                if (info != null) {
+                    out.add(info)
+                } else if (hasManifest) {
                     out.add(TitleInfo(titleId = child.name, title = child.name))
                 }
-            } else {
+            } else if (hasManifest) {
                 out.add(TitleInfo(titleId = child.name, title = child.name))
             }
         }
@@ -63,7 +70,7 @@ class LibraryStore(private val filesDir: File) {
             bytes = bytes,
             coverPath = if (icon.exists()) icon.absolutePath else null
         )
-        File(dir, "meta.json").writeText(gson.toJson(info))
+        writeTextAtomic(File(dir, "meta.json"), gson.toJson(info))
         return info
     }
 

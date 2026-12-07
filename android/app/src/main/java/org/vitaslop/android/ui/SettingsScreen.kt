@@ -19,9 +19,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Tune
@@ -77,7 +79,8 @@ fun SettingsScreen(
     titleId: String?,
     themeName: String,
     onThemeChange: (String) -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onImport: (() -> Unit)? = null
 ) {
     val global = remember { store.loadGlobal() }
     var current by remember { mutableStateOf(global.effective(titleId?.let { store.loadPatch(it) })) }
@@ -114,6 +117,23 @@ fun SettingsScreen(
         "horizontal" to stringResource(R.string.hud_horizontal),
         "vertical" to stringResource(R.string.hud_vertical)
     )
+
+    val installCategory: List<Triple<String, ImageVector, List<SettingRowDef>>> =
+        if (!isPerTitle && onImport != null) {
+            val openImport = onImport
+            listOf(
+                Triple(stringResource(R.string.install_games), Icons.Filled.Folder, listOf(
+                    SettingRowDef(stringResource(R.string.install_games)) {
+                        ActionRow(
+                            label = stringResource(R.string.install_games),
+                            onClick = openImport
+                        )
+                    }
+                ))
+            )
+        } else {
+            emptyList()
+        }
 
     val categories = listOf(
         Triple(stringResource(R.string.general), Icons.Filled.Settings, listOf(
@@ -264,7 +284,7 @@ fun SettingsScreen(
                 )
             }
         ))
-    )
+    ) + installCategory
 
     Scaffold(
         containerColor = Color.Transparent,
@@ -418,6 +438,25 @@ private fun SwitchRow(label: String, description: String? = null, checked: Boole
             }
         }
         Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+// Action row: whole row runs an action.
+@Composable
+private fun ActionRow(label: String, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = FontWeight.Medium,
+            color = scheme.onSurface,
+            modifier = Modifier.weight(1f).padding(end = 16.dp)
+        )
+        Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, modifier = Modifier.size(20.dp), tint = scheme.onSurfaceVariant)
     }
 }
 

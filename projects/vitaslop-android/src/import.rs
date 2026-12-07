@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use vitaslop_runtime::ingest::Error;
+use vitaslop_runtime::ingest::pipeline::{DUMP_MAGIC, DUMP_MANIFEST};
 use vitaslop_runtime::ingest::stream::{self, ByteSource, DumpSink};
 
 /// A directory (or a set of files) as a ByteSource, read with `std::fs`.
@@ -193,11 +194,19 @@ pub fn run_import(
     let mut sink = DirSink::new(dir.clone());
     let mut report = |_pr: stream::Progress<'_>| {};
     let _content_id = stream::import(src, &mut sink, &mut report).map_err(|e| e.to_string())?;
-    if let Some(b) = &p.icon0 {
-        let _ = fs::write(dir.join("icon0.png"), b);
+    if let Err(message) = verify_dump(&dir) {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(message);
     }
-    if let Some(b) = &p.pic0 {
-        let _ = fs::write(dir.join("pic0.png"), b);
+    if let Some(b) = &p.icon0
+        && let Err(e) = fs::write(dir.join("icon0.png"), b)
+    {
+        tracing::warn!(target: "vitaslop::android", "icon write: {e}");
+    }
+    if let Some(b) = &p.pic0
+        && let Err(e) = fs::write(dir.join("pic0.png"), b)
+    {
+        tracing::warn!(target: "vitaslop::android", "pic write: {e}");
     }
     Ok(Imported {
         title_id: id,
@@ -208,4 +217,25 @@ pub fn run_import(
         app_version: p.app_version.clone().unwrap_or_default(),
         bytes: p.bytes,
     })
+}
+
+/// Re-read the written dump and require the boot's entry point to be there:
+/// a manifest with the right magic naming `eboot.bin`, and a non-empty
+/// `modules/eboot.bin`. A tree without those boots nowhere, so it is not
+/// a successful import.
+fn verify_dump(dir: &Path) -> Result<(), String> {
+    let manifest =
+        fs::read_to_string(dir.join(DUMP_MANIFEST)).map_err(|e| format!("no manifest: {e}"))?;
+    if manifest.lines().next() != Some(DUMP_MAGIC) {
+        return Err("manifest has the wrong magic".to_string());
+    }
+    if !manifest.lines().any(|line| line == "module=eboot.bin") {
+        return Err("manifest names no eboot.bin module".to_string());
+    }
+    let eboot = dir.join("modules/eboot.bin");
+    match fs::metadata(&eboot) {
+        Ok(meta) if meta.len() > 0 => Ok(()),
+        Ok(_) => Err("modules/eboot.bin is empty".to_string()),
+        Err(e) => Err(format!("no modules/eboot.bin: {e}")),
+    }
 }

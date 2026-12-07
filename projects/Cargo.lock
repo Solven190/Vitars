@@ -4164,10 +4164,12 @@ name = "vitaslop-android"
 version = "0.1.0"
 dependencies = [
  "jni",
+ "libc",
  "pollster 1.0.1",
  "raw-window-handle",
  "serde_json",
  "tracing",
+ "tracing-subscriber",
  "vitaslop-frontend",
  "vitaslop-native",
  "vitaslop-platform",

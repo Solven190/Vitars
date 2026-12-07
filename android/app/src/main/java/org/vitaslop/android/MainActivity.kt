@@ -1,14 +1,28 @@
 package org.vitaslop.android
 
+import android.content.pm.ActivityInfo
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -34,6 +48,9 @@ import org.vitaslop.android.ui.theme.VitaslopTheme
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (SettingsStore(filesDir).loadGlobal().lockLandscape) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        }
         setContent {
             val context = LocalContext.current
             val themeStore = remember { ThemeStore(context.filesDir) }
@@ -88,7 +105,8 @@ fun VitaslopApp(themeName: String, onThemeChange: (String) -> Unit) {
                 titleId = null,
                 themeName = themeName,
                 onThemeChange = onThemeChange,
-                onBack = { nav.popBackStack() }
+                onBack = { nav.popBackStack() },
+                onImport = { nav.navigate("import") }
             )
         }
         composable(
@@ -101,7 +119,8 @@ fun VitaslopApp(themeName: String, onThemeChange: (String) -> Unit) {
                 titleId = backStack.arguments?.getString("titleId"),
                 themeName = themeName,
                 onThemeChange = onThemeChange,
-                onBack = { nav.popBackStack() }
+                onBack = { nav.popBackStack() },
+                onImport = { nav.navigate("import") }
             )
         }
         composable(
@@ -109,7 +128,11 @@ fun VitaslopApp(themeName: String, onThemeChange: (String) -> Unit) {
             arguments = listOf(navArgument("titleId") { type = NavType.StringType })
         ) { backStack ->
             val titleId = backStack.arguments?.getString("titleId") ?: return@composable
-            val title = library.listTitles().firstOrNull { it.titleId == titleId } ?: return@composable
+            val title = library.listTitles().firstOrNull { it.titleId == titleId }
+            if (title == null) {
+                MissingTitle(onBack = { nav.popBackStack() })
+                return@composable
+            }
             PlayerScreen(title = title, library = library, settingsStore = settings, uiPrefsStore = uiPrefsStore, onQuit = { nav.popBackStack() })
         }
         composable(
@@ -144,9 +167,27 @@ fun VitaslopApp(themeName: String, onThemeChange: (String) -> Unit) {
         }
         composable("welcome") {
             WelcomeScreen(
-                onDone = { nav.navigate("library") },
-                onImport = { nav.navigate("import") }
+                onDone = { nav.navigate("library") }
             )
+        }
+    }
+}
+
+// Missing title: error card with a Back button.
+@Composable
+private fun MissingTitle(onBack: () -> Unit) {
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Surface(shape = RoundedCornerShape(16.dp), modifier = Modifier.padding(16.dp)) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(stringResource(R.string.title_not_found))
+                Button(onClick = onBack) {
+                    Text(stringResource(R.string.back))
+                }
+            }
         }
     }
 }

@@ -19,8 +19,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -31,9 +29,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
@@ -118,6 +120,14 @@ fun RepatchScreen(title: TitleInfo, onBack: () -> Unit) {
 // Diagnostics: engine version, info, last error.
 @Composable
 fun DiagnosticsScreen(onBack: () -> Unit) {
+    var version by remember { mutableStateOf("") }
+    var engineInfo by remember { mutableStateOf("") }
+    var lastError by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        version = NativeBridge.nativeVersion()
+        engineInfo = NativeBridge.nativeEngineInfo()
+        lastError = NativeBridge.nativeLastError()
+    }
     Scaffold(
         containerColor = Color.Transparent,
         topBar = { BackTopBar(stringResource(R.string.diagnostics), onBack) }
@@ -125,9 +135,9 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
         Column(modifier = Modifier.fillMaxSize().padding(padding).padding(16.dp)) {
             GlassSurface(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(stringResource(R.string.version) + ": " + NativeBridge.nativeVersion())
-                    Text(stringResource(R.string.engine_info) + ": " + NativeBridge.nativeEngineInfo())
-                    Text(stringResource(R.string.last_error) + ": " + NativeBridge.nativeLastError())
+                    Text(stringResource(R.string.version) + ": " + version)
+                    Text(stringResource(R.string.engine_info) + ": " + engineInfo)
+                    Text(stringResource(R.string.last_error) + ": " + lastError)
                 }
             }
             Spacer(modifier = Modifier.height(16.dp))
@@ -160,10 +170,11 @@ fun AboutScreen(onBack: () -> Unit) {
     }
 }
 
-// Welcome: first-run panel with import steps.
+// Welcome: first-run panel, two pages: welcome, then about the emulator.
 @Composable
-fun WelcomeScreen(onDone: () -> Unit, onImport: () -> Unit) {
+fun WelcomeScreen(onDone: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
+    var page by remember { mutableStateOf(0) }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -207,78 +218,65 @@ fun WelcomeScreen(onDone: () -> Unit, onImport: () -> Unit) {
                 modifier = Modifier.weight(1f).fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(24.dp)) {
-                    Text(
-                        stringResource(R.string.welcome_title),
-                        style = MaterialTheme.typography.headlineMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(stringResource(R.string.welcome_body), style = MaterialTheme.typography.bodyLarge)
-                    Spacer(modifier = Modifier.height(24.dp))
-                    WelcomeStepCard(
-                        number = "1",
-                        title = stringResource(R.string.import_game),
-                        description = stringResource(R.string.welcome_step_import),
-                        icon = Icons.Filled.Folder
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    WelcomeStepCard(
-                        number = "2",
-                        title = stringResource(R.string.play),
-                        description = stringResource(R.string.welcome_step_play),
-                        icon = Icons.Filled.PlayArrow
+                    if (page == 0) {
+                        Text(
+                            stringResource(R.string.welcome_title),
+                            style = MaterialTheme.typography.headlineMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(stringResource(R.string.welcome_body), style = MaterialTheme.typography.bodyLarge)
+                    } else {
+                        Text(
+                            stringResource(R.string.about),
+                            style = MaterialTheme.typography.headlineMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(stringResource(R.string.welcome_intro), style = MaterialTheme.typography.bodyLarge)
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(16.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+                for (i in 0..1) {
+                    Box(
+                        modifier = Modifier
+                            .padding(horizontal = 4.dp)
+                            .size(if (i == page) 10.dp else 8.dp)
+                            .background(
+                                if (i == page) scheme.primary else scheme.onSurface.copy(alpha = 0.25f),
+                                CircleShape
+                            )
                     )
                 }
             }
             Spacer(modifier = Modifier.height(16.dp))
-            Button(
-                onClick = onImport,
-                modifier = Modifier.fillMaxWidth().height(48.dp),
-                shape = RoundedCornerShape(24.dp)
-            ) {
-                Text(stringResource(R.string.import_game))
+            if (page == 0) {
+                Button(
+                    onClick = { page = 1 },
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(24.dp)
+                ) {
+                    Text(stringResource(R.string.next))
+                }
+            } else {
+                Button(
+                    onClick = onDone,
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(24.dp)
+                ) {
+                    Text(stringResource(R.string.get_started))
+                }
             }
             TextButton(
-                onClick = onDone,
+                onClick = { if (page == 0) onDone() else page = 0 },
                 modifier = Modifier.fillMaxWidth().height(48.dp),
                 shape = RoundedCornerShape(24.dp)
             ) {
-                Text(stringResource(R.string.get_started))
+                Text(stringResource(if (page == 0) R.string.get_started else R.string.back))
             }
             Spacer(modifier = Modifier.height(8.dp))
-        }
-    }
-}
-
-// Welcome install step card
-@Composable
-private fun WelcomeStepCard(number: String, title: String, description: String, icon: androidx.compose.ui.graphics.vector.ImageVector) {
-    val scheme = MaterialTheme.colorScheme
-    GlassSurface(shape = RoundedCornerShape(28.dp), modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier.padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(scheme.primary.copy(alpha = 0.28f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(number, fontWeight = FontWeight.Bold, color = scheme.primary)
-            }
-            Column(modifier = Modifier.weight(1f).padding(start = 12.dp)) {
-                Text(title, fontWeight = FontWeight.Bold)
-                Text(description, fontWeight = FontWeight.SemiBold, color = scheme.onSurfaceVariant)
-            }
-            Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp))
-            Box(
-                modifier = Modifier
-                    .padding(start = 8.dp)
-                    .size(8.dp)
-                    .background(scheme.primary.copy(alpha = 0.5f), CircleShape)
-            )
         }
     }
 }

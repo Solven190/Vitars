@@ -8,6 +8,7 @@
     <string name="play">Play</string>
     <string name="settings">Settings</string>
     <string name="settings_title">Settings for this title</string>
+    <string name="install_games">Install games</string>
     <string name="general">General</string>
     <string name="controls">Controls</string>
     <string name="advanced">Advanced</string>
@@ -40,6 +41,8 @@
     <string name="welcome_title">Welcome to vitaslop</string>
     <string name="welcome_body">A PlayStation Vita emulator that runs on your own device. Add games you own to get started.</string>
     <string name="get_started">Get started</string>
+    <string name="welcome_intro">vitaslop is a PlayStation Vita emulator for Android. It runs the games you own on your own device, with touch controls, saves and settings for each game.</string>
+    <string name="next">Next</string>
     <string name="pause">Pause</string>
     <string name="resume">Resume</string>
     <string name="restart">Restart</string>
@@ -75,8 +78,6 @@
     <string name="display">Display</string>
     <string name="overlay">Overlay</string>
     <string name="skip">Skip</string>
-    <string name="welcome_step_import">Import a game you own: package, folder, zip or homebrew.</string>
-    <string name="welcome_step_play">Pick a game in the library and play.</string>
     <string name="import_package">Package</string>
     <string name="import_folder">Folder</string>
     <string name="import_zip">Zip</string>
@@ -90,4 +91,9 @@
     <string name="import_folder_note">The whole folder is copied first, then decrypted into the library.</string>
     <string name="import_zip_note">A zip of an extracted game folder.</string>
     <string name="import_vpk_note">A homebrew .vpk file.</string>
+    <string name="loading_game">Loading game...</string>
+    <string name="game_finished">Game finished.</string>
+    <string name="present_failed">Could not show the game picture.</string>
+    <string name="title_not_found">This game is no longer in the library.</string>
+    <string name="back">Back</string>
 </resources>
