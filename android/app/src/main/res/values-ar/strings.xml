@@ -96,7 +96,7 @@
     <string name="title_not_found">هذه اللعبة لم تعد في المكتبة.</string>
     <string name="back">رجوع</string>
     <string name="no_repatch">لا توجد بيانات rePatch بعد</string>
-    <string name="lock_landscape">القفل على الوضع الأفقي</string>
+    <string name="lock_landscape">القفل على الوضع الأفقي أثناء اللعب</string>
     <string name="refresh">تحديث</string>
     <string name="native_library_missing">تعذّر تحميل المكتبة الأصلية.</string>
     <string name="import_open_failed">تعذّر فتح الملف المختار.</string>

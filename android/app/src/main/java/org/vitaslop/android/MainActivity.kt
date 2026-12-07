@@ -14,6 +14,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -26,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import org.vitaslop.android.data.LibraryStore
@@ -71,12 +73,26 @@ class MainActivity : ComponentActivity() {
         applyOrientation()
     }
 
-    // Orientation lock: re-applied on return, so toggling it takes effect.
+    // True while the player is the current destination.
+    private var isPlayer = false
+
+    fun onPlayerActiveChanged(active: Boolean) {
+        if (isPlayer == active) return
+        isPlayer = active
+        applyOrientation()
+    }
+
+    // Orientation: portrait everywhere except the player, which locks to
+    // landscape while the lockLandscape setting is on.
     private fun applyOrientation() {
-        requestedOrientation = if (SettingsStore(filesDir).loadGlobal().lockLandscape) {
-            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        requestedOrientation = if (isPlayer) {
+            if (SettingsStore(filesDir).loadGlobal().lockLandscape) {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
         } else {
-            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
         }
     }
 }
@@ -85,6 +101,11 @@ class MainActivity : ComponentActivity() {
 fun VitaslopApp(themeName: String, onThemeChange: (String) -> Unit) {
     val nav = rememberNavController()
     val context = LocalContext.current
+    val currentEntry by nav.currentBackStackEntryAsState()
+    val isPlayer = currentEntry?.destination?.route?.startsWith("player/") == true
+    LaunchedEffect(isPlayer) {
+        (context as? MainActivity)?.onPlayerActiveChanged(isPlayer)
+    }
     val library = remember { LibraryStore(context.filesDir) }
     val settings = remember { SettingsStore(context.filesDir) }
     val uiPrefsStore = remember { UiPrefsStore(context.filesDir) }

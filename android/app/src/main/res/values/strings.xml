@@ -96,7 +96,7 @@
     <string name="title_not_found">This game is no longer in the library.</string>
     <string name="back">Back</string>
     <string name="no_repatch">No rePatch data yet</string>
-    <string name="lock_landscape">Lock to landscape</string>
+    <string name="lock_landscape">Lock landscape while playing</string>
     <string name="refresh">Refresh</string>
     <string name="native_library_missing">The native library could not be loaded.</string>
     <string name="import_open_failed">Could not open the picked file.</string>
