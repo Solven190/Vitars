@@ -83,8 +83,8 @@ data class PadSettings(
 
 // Pad values after load: ranges clamped.
 private fun PadSettings.normalized(): PadSettings = copy(
-    opacity = opacity.coerceIn(0f, 1f),
-    scale = scale.coerceIn(0.5f, 2.0f),
+    opacity = if (opacity == 0f) 0.55f else opacity.coerceIn(0f, 1f),
+    scale = if (scale == 0f) 1.0f else scale.coerceIn(0.5f, 2.0f),
     vibrate = vibrate
 )
 
@@ -117,7 +117,7 @@ data class Settings(
 private fun Settings.normalized(): Settings = copy(
     scaling = if (scaling in SCALING_VALUES) scaling else "fit",
     pad = (pad ?: PadSettings()).normalized(),
-    stickDeadzone = stickDeadzone.coerceIn(0f, 0.5f),
+    stickDeadzone = if (stickDeadzone == 0f) 0.14f else stickDeadzone.coerceIn(0f, 0.5f),
     profile = if (profile.isNullOrEmpty()) "default" else profile
 )
 

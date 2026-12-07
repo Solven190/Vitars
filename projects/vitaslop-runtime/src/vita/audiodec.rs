@@ -134,6 +134,10 @@ pub struct AudiodecSession {
     pub codec: u32,
     pub channels: u32,
     pub sample_rate: u32,
+    /// The title's stream carries ADTS headers (`SceAudiodecInfoAac::isAdts`).
+    pub is_adts: bool,
+    /// HE-AAC (`SceAudiodecInfoAac::isSbr`): the declared rate is the core rate.
+    pub is_sbr: bool,
     /// The guest context address, handed back at delete.
     pub context: u32,
     /// Frames decoded and handed to the guest, for the one line a run says about sound.
@@ -158,6 +162,14 @@ pub struct AudiodecSession {
 impl AudiodecState {
     fn session(&mut self, handle: u32) -> Option<&mut AudiodecSession> {
         self.sessions.iter_mut().find(|s| s.handle == handle)
+    }
+
+    /// Flags of the live AAC decoder, if the title created one.
+    pub(crate) fn aac_flags(&self) -> (bool, bool) {
+        self.sessions
+            .iter()
+            .find(|s| s.codec == TYPE_AAC)
+            .map_or((false, false), |s| (s.is_adts, s.is_sbr))
     }
 }
 
@@ -244,12 +256,17 @@ pub(crate) fn do_create_decoder_external(
         } else {
             sample_rate
         },
+        is_adts: is_adts != 0,
+        is_sbr: is_sbr != 0,
         context: va_context,
         delivered: 0,
         refused: 0,
         at9: None,
         at9_config: [0; 4],
     });
+    if is_adts != 0 || is_sbr != 0 {
+        crate::vita::video::apply_audiodec_flags(st, is_adts != 0, is_sbr != 0);
+    }
     ctx.write_u32(ctrl_addr + ctrl::HANDLE, handle);
     ctx.write_u32(ctrl_addr + ctrl::WORD_LENGTH, 16);
     if !st.audiodec.reported_open {
@@ -417,6 +434,8 @@ fn create_at9_decoder(ctx: &mut GuestCtx, st: &mut VitaState, ctrl_addr: u32) ->
         codec: TYPE_AT9,
         channels,
         sample_rate: geom.sample_rate as u32,
+        is_adts: false,
+        is_sbr: false,
         context: 0,
         delivered: 0,
         refused: 0,
@@ -713,10 +732,10 @@ pub(crate) fn do_decode(ctx: &mut GuestCtx, st: &mut VitaState, p_ctrl: Ptr) -> 
         return ERROR_INVALID_PTR;
     }
     let handle = ctx.read_u32(ctrl_addr + ctrl::HANDLE);
-    let Some((codec, channels, sample_rate)) = st
+    let Some((codec, channels, sample_rate, is_adts)) = st
         .audiodec
         .session(handle)
-        .map(|s| (s.codec, s.channels, s.sample_rate))
+        .map(|s| (s.codec, s.channels, s.sample_rate, s.is_adts))
     else {
         return ERROR_INVALID_HANDLE;
     };
@@ -742,8 +761,20 @@ pub(crate) fn do_decode(ctx: &mut GuestCtx, st: &mut VitaState, p_ctrl: Ptr) -> 
     crate::vita::video::collect_decoded_audio(st);
     let taken = if es != 0 {
         crate::vita::video::take_decoded_audio(st, |len| {
-            let bytes = ctx.read_bytes(es, len as usize);
-            crate::vita::video::unit_id(&bytes)
+            if !is_adts {
+                let bytes = ctx.read_bytes(es, len as usize);
+                return crate::vita::video::unit_id(&bytes);
+            }
+            // The title's unit carries ADTS headers the queued frame was cut
+            // without; hash the raw frame when one is there.
+            let bytes = ctx.read_bytes(es, len as usize + 7);
+            let stripped = vitaslop_platform::audio_dec::strip_adts(&bytes);
+            if stripped.len() == len as usize {
+                crate::vita::video::unit_id(&stripped)
+            } else {
+                let bytes = ctx.read_bytes(es, len as usize);
+                crate::vita::video::unit_id(&bytes)
+            }
         })
     } else {
         None
@@ -937,6 +968,8 @@ mod smp_route_tests {
             codec,
             channels: 2,
             sample_rate: 48_000,
+            is_adts: false,
+            is_sbr: false,
             context: 0,
             delivered: 0,
             refused: 0,

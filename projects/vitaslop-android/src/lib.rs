@@ -11,14 +11,15 @@ mod jni_bridge;
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use jni::objects::{JClass, JIntArray, JObject, JShortArray, JString};
 use jni::sys::{jboolean, jint, jlong};
 use jni::{Env, EnvUnowned, Outcome};
-// Android only: used solely by the Android-gated java_vm helper below.
-#[cfg(target_os = "android")]
+// Android only: used solely by the feature-gated java_vm helper below.
+#[cfg(all(target_os = "android", any(feature = "video", feature = "aac")))]
 use jni::JavaVM;
 use vitaslop_frontend::settings::effective;
 use vitaslop_native::{
@@ -35,7 +36,9 @@ use jni_bridge::{AndroidWorld, SharedInput};
 /// (`vitaslop_runtime::host::QUANTUM_FUEL`).
 const QUANTUM_FUEL: u64 = 5_000_000;
 
-/// Rounds per `run_frames` chunk.
+/// Rounds per `run_frames` chunk. The wall-clock budget is checked between chunks
+/// only, so one chunk can overshoot it by up to one 5M-fuel quantum; a hard
+/// deadline needs an upstream run_frames deadline parameter.
 const RUN_CHUNK_ROUNDS: u64 = 1024;
 
 /// Wall-clock budget for one `nativeRunFrames` call.
@@ -69,6 +72,10 @@ struct BridgeState {
     boot_epoch: u64,
     /// Boot in progress.
     booting: bool,
+    /// Pause gate: `nativeRunFrames` returns without running the guest while set.
+    paused: AtomicBool,
+    /// Stop gate: `nativeRunFrames` returns between chunks while set.
+    stop_requested: AtomicBool,
 }
 
 impl Default for BridgeState {
@@ -89,6 +96,8 @@ impl Default for BridgeState {
             last_error: String::new(),
             boot_epoch: 0,
             booting: false,
+            paused: AtomicBool::new(false),
+            stop_requested: AtomicBool::new(false),
         }
     }
 }
@@ -151,8 +160,8 @@ fn new_string<'local>(env: &mut EnvUnowned<'local>, value: &str) -> JString<'loc
 }
 
 /// The JVM behind this thread's attachment, if the thread is attached.
-// Android only: its only callers are the Android-gated registrations above.
-#[cfg(target_os = "android")]
+// Android only: its only callers are the feature-gated registrations above.
+#[cfg(all(target_os = "android", any(feature = "video", feature = "aac")))]
 fn java_vm(env: &mut EnvUnowned) -> Option<JavaVM> {
     match env
         .with_env(|env| {
@@ -387,8 +396,9 @@ fn native_init(
     }
     // JVM registration for the MediaCodec H.264/AAC backends. A failure
     // leaves movies silent; the error is recorded and init still succeeds.
-    // Android only: the platform forwarders are gated on target_os android.
-    #[cfg(target_os = "android")]
+    // Each registration is gated on its own Cargo feature, like the
+    // platform forwarders it calls.
+    #[cfg(all(target_os = "android", feature = "video"))]
     {
         match java_vm(&mut env) {
             Some(vm) => vitaslop_platform::video::set_android_java_vm(vm),
@@ -397,6 +407,9 @@ fn native_init(
                 "nativeInit: JVM registration failed for video".to_string(),
             ),
         }
+    }
+    #[cfg(all(target_os = "android", feature = "aac"))]
+    {
         match java_vm(&mut env) {
             Some(vm) => vitaslop_platform::audio_dec::set_android_java_vm(vm),
             None => set_error(
@@ -468,6 +481,8 @@ fn native_boot(
         state.last_error.clear();
         state.input.clear();
         state.audio_ring.clear();
+        state.paused.store(false, Ordering::Release);
+        state.stop_requested.store(false, Ordering::Release);
         state.booting = true;
     }
     let _booting = ClearBootingOnDrop;
@@ -623,6 +638,13 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
         let mut remaining = max_rounds.max(0) as u64;
         let mut exec: Option<String> = None;
         loop {
+            // Pause and stop gates, checked between chunks: a chunk already
+            // running finishes first.
+            if lock_bridge().paused.load(Ordering::Acquire)
+                || lock_bridge().stop_requested.load(Ordering::Acquire)
+            {
+                break (RunReport::RoundLimit, exec);
+            }
             let chunk = remaining.min(RUN_CHUNK_ROUNDS);
             if chunk == 0 {
                 break (RunReport::RoundLimit, exec);
@@ -1030,7 +1052,8 @@ fn native_set_touch(mut env: EnvUnowned, port: jint, points: JIntArray) {
     state.input.set_touch(port.max(0) as usize, frame);
 }
 
-/// Flush saves. The guest pauses only because Kotlin stops calling runFrames.
+/// Set the pause gate and flush saves. The guest stops at the next run chunk
+/// boundary; a chunk already running finishes first.
 ///
 /// # Safety
 ///
@@ -1047,6 +1070,7 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePause
 
 fn native_pause() {
     let mut state = lock_bridge();
+    state.paused.store(true, Ordering::Release);
     let BridgeState { sched, save, .. } = &mut *state;
     if let Some(sched) = sched.as_ref() {
         let mut sched = sched.lock().unwrap_or_else(|e| e.into_inner());
@@ -1072,6 +1096,7 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeResum
 
 fn native_resume() {
     let state = lock_bridge();
+    state.paused.store(false, Ordering::Release);
     if let Some(sched) = state.sched.as_ref() {
         sched.lock().unwrap_or_else(|e| e.into_inner()).resume_guest();
     }
@@ -1171,6 +1196,11 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeShutd
 
 fn native_shutdown() {
     let mut state = lock_bridge();
+    // Set before the scheduler lock below: a run in progress sees it between
+    // chunks and returns, so shutdown waits at most for the chunk in flight.
+    // A fully non-stalling shutdown needs an upstream cooperative stop.
+    state.stop_requested.store(true, Ordering::Release);
+    state.paused.store(false, Ordering::Release);
     state.boot_epoch += 1;
     state.input.clear();
     state.audio_ring.clear();

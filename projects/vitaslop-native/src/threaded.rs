@@ -1302,7 +1302,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// Borrow the shared host (e.g. to read captured output after the run).
     pub fn host(&self) -> std::sync::MutexGuard<'_, H> {
         match &self.inner {
-            Inner::Baton(b) => b.engine().host.lock().unwrap(),
+            Inner::Baton(b) => b.engine().host.lock().unwrap_or_else(|e| e.into_inner()),
             Inner::Smp(s) => s.host(),
         }
     }

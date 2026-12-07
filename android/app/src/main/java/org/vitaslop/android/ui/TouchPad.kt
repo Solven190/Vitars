@@ -3,6 +3,7 @@ package org.vitaslop.android.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -17,6 +18,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -118,104 +120,134 @@ fun TouchPad(
 
     // D-pad button size in pixels, for roll hit-testing.
     val dpadButtonPx = with(LocalDensity.current) { (45 * settingsScale).dp.toPx() }
+    val dpadGapPx = with(LocalDensity.current) { (8 * settingsScale).dp.toPx() }
     val dpadActive = remember { mutableMapOf<Int, Int>() }
+    val padGap = (8 * settingsScale).dp
 
     Column(modifier = modifier.fillMaxWidth().padding(8.dp)) {
-        Row {
-            // D-pad roll: one scope maps the finger position to directions.
-            Box(
-                modifier = Modifier.pointerInput(dpadButtonPx) {
-                    val active = dpadActive
-                    awaitPointerEventScope {
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            var changed = false
-                            for (change in event.changes) {
-                                val id = change.id.value.toInt()
-                                if (change.changedToUp() || !change.pressed) {
-                                    if (active.remove(id) != null) changed = true
-                                } else {
-                                    val bit = dpadDirectionAt(change.position.x, change.position.y, dpadButtonPx)
-                                    if (bit == 0) {
+        // Shoulders at the top corners, Start/Select between them.
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            padButton("L", VitaButtons.L)
+            Row(horizontalArrangement = Arrangement.spacedBy(padGap)) {
+                holdButton("Start", VitaButtons.START)
+                holdButton("Select", VitaButtons.SELECT)
+            }
+            padButton("R", VitaButtons.R)
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.Top
+        ) {
+            // Left cluster: D-pad over the left stick.
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                // D-pad roll: one scope maps the finger position to directions.
+                Box(
+                    modifier = Modifier.pointerInput(dpadButtonPx, dpadGapPx) {
+                        val active = dpadActive
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                var changed = false
+                                for (change in event.changes) {
+                                    val id = change.id.value.toInt()
+                                    if (change.changedToUp() || !change.pressed) {
                                         if (active.remove(id) != null) changed = true
-                                    } else if (active[id] != bit) {
-                                        active[id] = bit
-                                        changed = true
+                                    } else {
+                                        val bit = dpadDirectionAt(change.position.x, change.position.y, dpadButtonPx, dpadGapPx)
+                                        if (bit == 0) {
+                                            if (active.remove(id) != null) changed = true
+                                        } else if (active[id] != bit) {
+                                            active[id] = bit
+                                            changed = true
+                                        }
+                                        change.consume()
                                     }
-                                    change.consume()
                                 }
-                            }
-                            if (changed) {
-                                val dpadBits = VitaButtons.UP or VitaButtons.RIGHT or VitaButtons.DOWN or VitaButtons.LEFT
-                                val next = (pressed and dpadBits.inv()) or active.values.fold(0) { acc, bit -> acc or bit }
-                                if (next != pressed) {
-                                    pressed = next
-                                    push()
+                                if (changed) {
+                                    val dpadBits = VitaButtons.UP or VitaButtons.RIGHT or VitaButtons.DOWN or VitaButtons.LEFT
+                                    val next = (pressed and dpadBits.inv()) or active.values.fold(0) { acc, bit -> acc or bit }
+                                    if (next != pressed) {
+                                        pressed = next
+                                        push()
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            ) {
-                Column {
-                    padButton("▲", VitaButtons.UP, interactive = false)
-                    Row {
-                        padButton("◀", VitaButtons.LEFT, interactive = false)
-                        padButton("▶", VitaButtons.RIGHT, interactive = false)
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(padGap)
+                    ) {
+                        padButton("▲", VitaButtons.UP, interactive = false)
+                        Row(horizontalArrangement = Arrangement.spacedBy(padGap)) {
+                            padButton("◀", VitaButtons.LEFT, interactive = false)
+                            padButton("▶", VitaButtons.RIGHT, interactive = false)
+                        }
+                        padButton("▼", VitaButtons.DOWN, interactive = false)
                     }
-                    padButton("▼", VitaButtons.DOWN, interactive = false)
                 }
+                StickView(label = "L", deadzone = deadzone, scale = settingsScale, modifier = Modifier.padding(top = 12.dp)) { x, y -> lx = x; ly = y; push() }
             }
-            Column(modifier = Modifier.padding(start = 16.dp)) {
-                padButton("L", VitaButtons.L)
-                padButton("R", VitaButtons.R)
-            }
-            Column(modifier = Modifier.padding(start = 16.dp)) {
-                padButton("△", VitaButtons.TRIANGLE)
-                Row {
-                    padButton("□", VitaButtons.SQUARE)
-                    padButton("○", VitaButtons.CIRCLE)
+            // Right cluster: face buttons over the right stick.
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(padGap)
+                ) {
+                    padButton("△", VitaButtons.TRIANGLE)
+                    Row(horizontalArrangement = Arrangement.spacedBy(padGap)) {
+                        padButton("□", VitaButtons.SQUARE)
+                        padButton("○", VitaButtons.CIRCLE)
+                    }
+                    padButton("✕", VitaButtons.CROSS)
                 }
-                padButton("✕", VitaButtons.CROSS)
-            }
-        }
-        Row(modifier = Modifier.padding(top = 8.dp)) {
-            StickView(label = "L", deadzone = deadzone, scale = settingsScale) { x, y -> lx = x; ly = y; push() }
-            StickView(label = "R", deadzone = deadzone, scale = settingsScale) { x, y -> rx = x; ry = y; push() }
-            Column(modifier = Modifier.padding(start = 16.dp)) {
-                holdButton("Start", VitaButtons.START)
-                holdButton("Select", VitaButtons.SELECT)
+                StickView(label = "R", deadzone = deadzone, scale = settingsScale, modifier = Modifier.padding(top = 12.dp)) { x, y -> rx = x; ry = y; push() }
             }
         }
     }
 }
 
 // D-pad hit area: button under the finger position, 0 when outside.
-private fun dpadDirectionAt(x: Float, y: Float, buttonPx: Float): Int {
-    if (x < 0f || y < 0f || x >= buttonPx * 2f || y >= buttonPx * 3f) return 0
-    val col = (x / buttonPx).toInt()
-    val row = (y / buttonPx).toInt()
-    return when {
-        row == 0 && col == 0 -> VitaButtons.UP
-        row == 1 && col == 0 -> VitaButtons.LEFT
-        row == 1 && col == 1 -> VitaButtons.RIGHT
-        row == 2 && col == 0 -> VitaButtons.DOWN
-        else -> 0
+private fun dpadDirectionAt(x: Float, y: Float, buttonPx: Float, gapPx: Float): Int {
+    if (x < 0f || y < 0f || x >= buttonPx * 2f + gapPx || y >= buttonPx * 3f + gapPx * 2f) return 0
+    val halfGap = gapPx / 2f
+    val row = when {
+        y < buttonPx + halfGap -> 0
+        y < buttonPx * 2f + gapPx + halfGap -> 1
+        else -> 2
+    }
+    val barStart = buttonPx / 2f
+    val barEnd = buttonPx * 1.5f + gapPx
+    return when (row) {
+        0 -> if (x >= barStart && x < barEnd) VitaButtons.UP else 0
+        2 -> if (x >= barStart && x < barEnd) VitaButtons.DOWN else 0
+        else -> when {
+            x < buttonPx -> VitaButtons.LEFT
+            x >= buttonPx + gapPx -> VitaButtons.RIGHT
+            else -> 0
+        }
     }
 }
 
 // Stick: drag inside the frame, spring back to centre on release.
 @Composable
-fun StickView(label: String, deadzone: Float, scale: Float, onMove: (x: Int, y: Int) -> Unit) {
+fun StickView(label: String, deadzone: Float, scale: Float, onMove: (x: Int, y: Int) -> Unit, modifier: Modifier = Modifier) {
     var offsetX by remember { mutableStateOf(0f) }
     var offsetY by remember { mutableStateOf(0f) }
-    val radiusPx = with(LocalDensity.current) { (60 * scale).dp.toPx() }
+    // Stick radius, read live during the drag.
+    val radiusPx by rememberUpdatedState(with(LocalDensity.current) { (60 * scale).dp.toPx() })
     Box(
-        modifier = Modifier
+        modifier = modifier
             .size((120 * scale).dp)
             .clip(CircleShape)
             .background(Color.White.copy(alpha = 0.08f))
-            .pointerInput(radiusPx) {
+            .pointerInput(Unit) {
                 detectDragGestures(
                     onDragEnd = {
                         offsetX = 0f

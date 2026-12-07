@@ -16,9 +16,16 @@ crate-type = ["cdylib"]
 [lints]
 workspace = true
 
+# The media seams, as this crate's own features so `lib.rs` can gate each JVM
+# registration on the one it calls. Both on by default, as before.
+[features]
+default = ["video", "aac"]
+video = ["vitaslop-platform/video"]
+aac = ["vitaslop-platform/aac"]
+
 [dependencies]
 vitaslop-native = { path = "../vitaslop-native" }
-vitaslop-platform = { path = "../vitaslop-platform", features = ["gpu", "video", "aac"] }
+vitaslop-platform = { path = "../vitaslop-platform", features = ["gpu"] }
 vitaslop-frontend = { path = "../vitaslop-frontend" }
 vitaslop-runtime = { path = "../vitaslop-runtime" }
 wgpu = { workspace = true }

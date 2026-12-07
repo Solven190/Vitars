@@ -42,6 +42,7 @@ fn jni_err(call: &'static str, env: &mut Env, err: jni::errors::Error) -> Error 
 
 const INFO_OUTPUT_FORMAT_CHANGED: jint = -2;
 const INFO_TRY_AGAIN_LATER: jint = -1;
+const BUFFER_FLAG_END_OF_STREAM: jint = 4;
 
 /// One platform decoder: a `MediaCodec` plus its reusable `BufferInfo`.
 struct Codec {
@@ -458,6 +459,8 @@ pub(crate) struct AndroidAacBackend {
     channels: u32,
     sample_rate: u32,
     dropped: u64,
+    eos_sent: bool,
+    eos_seen: bool,
     read_scratch: Vec<u8>,
 }
 
@@ -478,6 +481,8 @@ impl AndroidAacBackend {
             channels: config.channels,
             sample_rate: config.sample_rate,
             dropped: 0,
+            eos_sent: false,
+            eos_seen: false,
             read_scratch: Vec::new(),
         })
     }
@@ -501,6 +506,9 @@ impl Backend for AndroidAacBackend {
     }
 
     fn poll(&mut self) -> Result<Option<Pcm>> {
+        if self.eos_seen {
+            return Ok(None);
+        }
         let index = self.codec.dequeue_output(0)?;
         if index == INFO_OUTPUT_FORMAT_CHANGED {
             if let Ok((sample_rate, channels)) = self.codec.read_output_format() {
@@ -516,13 +524,16 @@ impl Backend for AndroidAacBackend {
         if index == INFO_TRY_AGAIN_LATER || index < 0 {
             return Ok(None);
         }
-        let (offset, size, pts, _flags) = match self.codec.output_info() {
+        let (offset, size, pts, flags) = match self.codec.output_info() {
             Ok(info) => info,
             Err(e) => {
                 self.codec.release_output(index);
                 return Err(e);
             }
         };
+        if flags & BUFFER_FLAG_END_OF_STREAM != 0 {
+            self.eos_seen = true;
+        }
         if size == 0 {
             self.codec.release_output(index);
             return Ok(None);
@@ -549,7 +560,37 @@ impl Backend for AndroidAacBackend {
     }
 
     fn reset(&mut self) -> Result<()> {
-        self.codec.flush()
+        self.codec.flush()?;
+        self.eos_sent = false;
+        self.eos_seen = false;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        if self.eos_sent {
+            return Ok(());
+        }
+        let mut index = self.codec.dequeue_input(1_000)?;
+        let mut waited_us = 1_000;
+        while index < 0 && waited_us < 100_000 {
+            index = self.codec.dequeue_input(1_000)?;
+            waited_us += 1_000;
+        }
+        if index < 0 {
+            return Err(Error::platform(
+                "MediaCodec.dequeueInputBuffer",
+                0,
+                "no input buffer available to queue end of stream",
+            ));
+        }
+        self.codec
+            .queue_input(index, &[], 0, BUFFER_FLAG_END_OF_STREAM)?;
+        self.eos_sent = true;
+        Ok(())
+    }
+
+    fn take_dropped(&mut self) -> u64 {
+        std::mem::take(&mut self.dropped)
     }
 
     fn describe(&self) -> String {

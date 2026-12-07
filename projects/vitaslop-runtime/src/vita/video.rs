@@ -1125,6 +1125,9 @@ fn do_get_next_unit(
 /// is served synchronously. See [`crate::vita::audiodec`].
 pub struct MovieAudio {
     decoder: Box<dyn vitaslop_platform::audio_dec::AudioDecode>,
+    /// The stream the decoder was opened for, so a flag the title declares
+    /// later can reopen it with the same stream.
+    stream: vitaslop_platform::audio_dec::AudioStream,
     /// Decoded PCM the decoder has handed back and no frame has been cut from yet,
     /// interleaved, oldest first. See [`Self::cut_frames`] for why the decoder's outputs are
     /// pooled here rather than taken as frames.
@@ -1358,12 +1361,15 @@ fn open_movie_audio(st: &mut crate::host::VitaState, mp4: &crate::mp4::Mp4) -> O
         );
         return None;
     }
+    let (is_adts, is_sbr) = st.audiodec.aac_flags();
     let stream = vitaslop_platform::audio_dec::AudioStream {
         // The `esds` DecoderSpecificInfo IS the `AudioSpecificConfig` - not the box's own
         // bytes, which is a nest of descriptors around it.
         asc: track.audio_specific_config(),
         channels: 0,
         sample_rate: track.timescale,
+        is_adts,
+        is_sbr,
     };
     match st.audio_dec.open_aac(&stream) {
         Ok(decoder) => {
@@ -1376,6 +1382,7 @@ fn open_movie_audio(st: &mut crate::host::VitaState, mp4: &crate::mp4::Mp4) -> O
             audio_counters::reset();
             Some(MovieAudio {
                 decoder,
+                stream,
                 pcm: std::collections::VecDeque::new(),
                 ready: std::collections::VecDeque::new(),
                 pending: std::collections::VecDeque::new(),
@@ -1397,6 +1404,39 @@ fn open_movie_audio(st: &mut crate::host::VitaState, mp4: &crate::mp4::Mp4) -> O
             );
             None
         }
+    }
+}
+
+/// Reopen the movie's audio decoder with the flags the title's own AAC decoder
+/// carries, when the movie was opened before the title created that decoder
+/// and nothing has been fed to it yet. Flags arriving after playback started
+/// wait for the next movie: reopening mid-stream would drop fed frames.
+pub(crate) fn apply_audiodec_flags(st: &mut crate::host::VitaState, is_adts: bool, is_sbr: bool) {
+    let Some(stream) = st
+        .movie
+        .as_ref()
+        .and_then(|m| m.audio.as_ref())
+        .and_then(|audio| {
+            if (audio.stream.is_adts, audio.stream.is_sbr) == (is_adts, is_sbr) {
+                return None;
+            }
+            if audio.submitted_to > 0 || !audio.pending.is_empty() || !audio.ready.is_empty() {
+                return None;
+            }
+            let mut stream = audio.stream.clone();
+            stream.is_adts = is_adts;
+            stream.is_sbr = is_sbr;
+            Some(stream)
+        })
+    else {
+        return;
+    };
+    let Ok(decoder) = st.audio_dec.open_aac(&stream) else {
+        return;
+    };
+    if let Some(audio) = st.movie.as_mut().and_then(|m| m.audio.as_mut()) {
+        audio.decoder = decoder;
+        audio.stream = stream;
     }
 }
 
@@ -1437,8 +1477,13 @@ fn pump_movie_audio(st: &mut crate::host::VitaState, track: usize, at: usize, un
         } else {
             match access_unit_at(st, track, next) {
                 Ok(Some(u)) => (std::borrow::Cow::Owned(u.bytes), u.pts as i64),
-                // End of the track: nothing more to feed.
-                Ok(None) => break,
+                // End of the track: release the frames the decoder held back.
+                Ok(None) => {
+                    if let Some(audio) = st.movie.as_mut().and_then(|m| m.audio.as_mut()) {
+                        let _ = audio.decoder.finish();
+                    }
+                    break;
+                }
                 Err(e) => {
                     report_audio_decode_failed(&e);
                     break;

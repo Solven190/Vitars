@@ -88,6 +88,10 @@ impl Decoder {
     pub fn submit(&mut self, es: &[u8], pts: i64) -> Result<()> {
         self.inner.submit(es, pts)?;
         self.outstanding += 1;
+        // Retire units the backend dropped instead of decoding.
+        self.outstanding = self
+            .outstanding
+            .saturating_sub(self.inner.take_dropped() as usize);
         Ok(())
     }
 
@@ -100,6 +104,13 @@ impl Decoder {
         Ok(out)
     }
 
+    /// End of stream: queue end of stream so the decoder releases whatever it held
+    /// back. Poll afterwards to collect it; the held-back tail arrives on poll,
+    /// not here.
+    pub fn finish(&mut self) -> Result<()> {
+        self.inner.finish()
+    }
+
     /// True while frames are still owed for input already given. Always a "may yet
     /// arrive", never a promise: a decoder is entitled to answer one input with none.
     pub fn owes_frames(&self) -> bool {
@@ -109,7 +120,11 @@ impl Decoder {
     /// Discard everything held, for a seek or a loop.
     pub fn reset(&mut self) -> Result<()> {
         self.outstanding = 0;
-        self.inner.reset()
+        self.inner.reset()?;
+        // A reset retires every outstanding unit, so a drop the caller never
+        // collected must not be charged against the next stream.
+        let _ = self.inner.take_dropped();
+        Ok(())
     }
 
     /// Which decoder this turned out to be, for the one line a run says about its audio.

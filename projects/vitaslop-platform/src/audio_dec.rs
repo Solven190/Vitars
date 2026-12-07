@@ -31,6 +31,31 @@ pub struct AudioStream {
     pub asc: Vec<u8>,
     pub channels: u32,
     pub sample_rate: u32,
+    /// The frames carry ADTS headers, which the decoder is fed without.
+    pub is_adts: bool,
+    /// HE-AAC: the declared rate is the core rate and the decoder answers at twice it.
+    pub is_sbr: bool,
+}
+
+/// Strip ADTS headers from AAC access units carrying them, leaving the raw frames
+/// a decoder configured for raw AAC expects. A unit without ADTS headers comes
+/// back unchanged; a malformed header stops the strip at that frame.
+pub fn strip_adts(es: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(es.len());
+    let mut rest = es;
+    while rest.len() >= 7 && rest[0] == 0xff && rest[1] & 0xf0 == 0xf0 {
+        let frame_len = (((u16::from(rest[3]) & 0x03) << 11)
+            | (u16::from(rest[4]) << 3)
+            | (u16::from(rest[5]) >> 5)) as usize;
+        let header = if rest[1] & 0x01 == 0 { 9 } else { 7 };
+        if frame_len < header || frame_len > rest.len() {
+            break;
+        }
+        out.extend_from_slice(&rest[header..frame_len]);
+        rest = &rest[frame_len..];
+    }
+    out.extend_from_slice(rest);
+    out
 }
 
 /// Why a decoder could not be created.
@@ -76,6 +101,10 @@ pub trait AudioDecode: Send {
     fn submit(&mut self, es: &[u8], pts: i64) -> Result<(), AudioDecodeError>;
     /// Take the next decoded frame, if one has arrived.
     fn poll(&mut self) -> Result<Option<DecodedAudio>, AudioDecodeError>;
+    /// No more input is coming: decode whatever is still held back.
+    fn finish(&mut self) -> Result<(), AudioDecodeError> {
+        Ok(())
+    }
     /// Discard everything held, for a loop or a seek.
     fn reset(&mut self) -> Result<(), AudioDecodeError>;
     /// Which decoder this is, for the one line a run says about its audio.
@@ -98,7 +127,7 @@ pub fn set_android_java_vm(vm: vitaslop_aac::AndroidJavaVm) {
 impl AudioDecodeFactory for AacFactory {
     fn open_aac(&mut self, stream: &AudioStream) -> Result<Box<dyn AudioDecode>, AudioDecodeError> {
         let asc = if stream.asc.is_empty() {
-            synth_asc(stream.channels, stream.sample_rate)
+            synth_asc(stream.channels, stream.sample_rate, stream.is_sbr)
         } else {
             stream.asc.clone()
         };
@@ -114,7 +143,7 @@ impl AudioDecodeFactory for AacFactory {
                 AudioDecodeError::Stream(e.to_string())
             }
         })?;
-        Ok(Box::new(AacDecoder(decoder)))
+        Ok(Box::new(AacDecoder { inner: decoder, is_adts: stream.is_adts }))
     }
 }
 
@@ -125,28 +154,62 @@ impl AudioDecodeFactory for AacFactory {
 /// is what says "AAC-LC, this rate, this channel layout". Those three fields are exactly
 /// what an `AudioSpecificConfig` holds, so it is built rather than guessed: 5 bits of object
 /// type (2, AAC-LC), 4 of sample-rate index, 4 of channel configuration.
+///
+/// With `is_sbr` the stream is HE-AAC: object type 5, the doubled rate as the sampling
+/// rate and the declared rate as the extension sampling rate, then object type 2 as the
+/// extension object type. A doubled rate with no index falls back to plain AAC-LC.
 #[cfg(feature = "aac")]
-fn synth_asc(channels: u32, sample_rate: u32) -> Vec<u8> {
+fn synth_asc(channels: u32, sample_rate: u32, is_sbr: bool) -> Vec<u8> {
     const RATES: [u32; 13] = [
         96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000,
         11_025, 8_000, 7_350,
     ];
-    let index = RATES.iter().position(|&r| r == sample_rate).unwrap_or(3) as u16;
-    let bits = (2u16 << 11) | (index << 7) | ((channels.min(7) as u16) << 3);
-    bits.to_be_bytes().to_vec()
+    let index = RATES.iter().position(|&r| r == sample_rate).unwrap_or(3) as u32;
+    let channels = channels.min(7);
+    if !is_sbr {
+        let bits = (2u32 << 11) | (index << 7) | (channels << 3);
+        return (bits as u16).to_be_bytes().to_vec();
+    }
+    let Some(doubled) = sample_rate
+        .checked_mul(2)
+        .and_then(|r| RATES.iter().position(|&x| x == r))
+    else {
+        let bits = (2u32 << 11) | (index << 7) | (channels << 3);
+        return (bits as u16).to_be_bytes().to_vec();
+    };
+    let bits = (5u32 << 17)
+        | ((doubled as u32) << 13)
+        | (channels << 9)
+        | (index << 5)
+        | 2u32;
+    // 22 bits of config in a 3-byte field, padded low.
+    let bits = bits << 2;
+    bits.to_be_bytes()[1..].to_vec()
 }
 
 #[cfg(feature = "aac")]
-struct AacDecoder(vitaslop_aac::Decoder);
+struct AacDecoder {
+    inner: vitaslop_aac::Decoder,
+    is_adts: bool,
+}
 
 #[cfg(feature = "aac")]
 impl AudioDecode for AacDecoder {
     fn submit(&mut self, es: &[u8], pts: i64) -> Result<(), AudioDecodeError> {
-        self.0.submit(es, pts).map_err(|e| AudioDecodeError::Stream(e.to_string()))
+        let stripped;
+        let es = if self.is_adts {
+            stripped = strip_adts(es);
+            &stripped
+        } else {
+            es
+        };
+        self.inner
+            .submit(es, pts)
+            .map_err(|e| AudioDecodeError::Stream(e.to_string()))
     }
 
     fn poll(&mut self) -> Result<Option<DecodedAudio>, AudioDecodeError> {
-        match self.0.poll().map_err(|e| AudioDecodeError::Stream(e.to_string()))? {
+        match self.inner.poll().map_err(|e| AudioDecodeError::Stream(e.to_string()))? {
             Some(pcm) => Ok(Some(DecodedAudio {
                 channels: pcm.channels,
                 sample_rate: pcm.sample_rate,
@@ -156,12 +219,18 @@ impl AudioDecode for AacDecoder {
         }
     }
 
+    fn finish(&mut self) -> Result<(), AudioDecodeError> {
+        self.inner
+            .finish()
+            .map_err(|e| AudioDecodeError::Stream(e.to_string()))
+    }
+
     fn reset(&mut self) -> Result<(), AudioDecodeError> {
-        self.0.reset().map_err(|e| AudioDecodeError::Stream(e.to_string()))
+        self.inner.reset().map_err(|e| AudioDecodeError::Stream(e.to_string()))
     }
 
     fn describe(&self) -> String {
-        self.0.describe()
+        self.inner.describe()
     }
 }
 
@@ -172,13 +241,42 @@ mod tests {
     #[cfg(feature = "aac")]
     #[test]
     fn a_synthesised_config_says_aac_lc_at_the_right_rate() {
-        let asc = super::synth_asc(2, 48_000);
+        let asc = super::synth_asc(2, 48_000, false);
         let parsed = vitaslop_aac::AudioSpecificConfig::parse(&asc).expect("it parses");
         assert_eq!(parsed.object_type, 2);
         assert_eq!(parsed.sample_rate, 48_000);
         assert_eq!(parsed.channels, 2);
-        let mono = super::synth_asc(1, 44_100);
+        let mono = super::synth_asc(1, 44_100, false);
         let parsed = vitaslop_aac::AudioSpecificConfig::parse(&mono).expect("it parses");
         assert_eq!((parsed.sample_rate, parsed.channels), (44_100, 1));
+    }
+
+    /// HE-AAC names object type 5 at the doubled rate; a doubled rate with no
+    /// index falls back to plain AAC-LC.
+    #[cfg(feature = "aac")]
+    #[test]
+    fn a_synthesised_sbr_config_names_the_doubled_rate() {
+        let asc = super::synth_asc(2, 24_000, true);
+        let parsed = vitaslop_aac::AudioSpecificConfig::parse(&asc).expect("it parses");
+        assert_eq!(parsed.object_type, 5);
+        assert_eq!(parsed.sample_rate, 48_000);
+        assert_eq!(parsed.channels, 2);
+        let fallback = super::synth_asc(2, 48_000, true);
+        let parsed = vitaslop_aac::AudioSpecificConfig::parse(&fallback).expect("it parses");
+        assert_eq!(parsed.object_type, 2);
+    }
+
+    /// ADTS headers come off and the raw frames stay; input without them is
+    /// unchanged.
+    #[test]
+    fn adts_headers_are_stripped_per_frame() {
+        // 0xff 0xf1, 2 raw frames of 7+3 bytes each: frame length 10.
+        let adts = [0xff, 0xf1, 0x50, 0x80, 0x01, 0x5f, 0xfc, 1, 2, 3];
+        let mut es = Vec::new();
+        es.extend_from_slice(&adts);
+        es.extend_from_slice(&adts);
+        let stripped = super::strip_adts(&es);
+        assert_eq!(stripped, vec![1, 2, 3, 1, 2, 3]);
+        assert_eq!(super::strip_adts(&[9, 8, 7]), vec![9, 8, 7]);
     }
 }

@@ -1086,6 +1086,10 @@ impl Backend for AndroidBackend {
         Ok(())
     }
 
+    fn take_dropped(&mut self) -> u64 {
+        std::mem::take(&mut self.dropped)
+    }
+
     fn acceleration(&self) -> Acceleration {
         let name = self.codec.name.as_str();
         if name.starts_with("OMX.google") || name.starts_with("c2.android") {

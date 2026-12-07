@@ -275,6 +275,12 @@ impl Decoder {
         self.backend.detail()
     }
 
+    /// Access units the backend dropped since the last call - see
+    /// [`backend::Backend::take_dropped`].
+    pub fn take_dropped(&mut self) -> u64 {
+        self.backend.take_dropped()
+    }
+
     /// Submit input.
     ///
     /// A packet may hold one access unit, several, or part of one: the framing is worked
@@ -389,6 +395,9 @@ impl Decoder {
     pub fn reset(&mut self) -> Result<()> {
         self.splitter.flush_state();
         self.backend.reset()?;
+        // A reset retires every outstanding unit, so a drop the caller never
+        // collected must not be charged against the next stream.
+        let _ = self.backend.take_dropped();
         self.reorderer.clear();
         for frame in self.ready.drain(..) {
             self.pool.put(frame.data);

@@ -5,6 +5,10 @@
 //! Layout, inside the game's own directory (so deleting the game deletes it):
 //!   `<game>/vitaslop-transpiled/<name>.cwasm`   wasmtime's serialized compiled module
 //!   `<game>/vitaslop-transpiled/<name>.layout`  the layout numbers the run needs, written LAST
+//!
+//! Both files are written atomically (temp file, fsync, rename), and the layout carries a
+//! hash of the module bytes, so a torn write can never pair a new module with an old layout:
+//! a hash mismatch - or a layout without one, written before the hash existed - retranspiles.
 //! `<name>` = `<build>-<settings>-<exec>`:
 //!   build     this executable's identity (its size and modified time), so every new build of
 //!             the emulator invalidates every stored module - the browser keys the same way on its
@@ -19,6 +23,7 @@
 //!
 //! A cache that cannot be read or written is never an error: the boot transpiles as it always
 //! did, and the reason is logged.
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use wasmtime::{Engine, Module};
@@ -147,10 +152,28 @@ impl Entry {
             tracing::warn!(target: "vitaslop::status", "compile cache: {} is unreadable - transpiling", self.path("layout").display());
             return None;
         };
-        // SAFETY: the file is one this module wrote with `Module::serialize` into the game's own
-        // cache directory, under a name that includes this executable's build; wasmtime also
-        // checks that it was compiled by a compatible engine and refuses it otherwise.
-        match unsafe { Module::deserialize_file(engine, self.path("cwasm")) } {
+        // A layout without a hash predates the hash, and a hash that does not match the
+        // module means the pair was torn mid-write: either way the entry is not trusted.
+        let Some(expected) = field("cwasm").and_then(|h| u64::from_str_radix(h, 16).ok()) else {
+            tracing::warn!(target: "vitaslop::status", "compile cache: {} has no module hash - transpiling", self.path("layout").display());
+            return None;
+        };
+        let bytes = match std::fs::read(self.path("cwasm")) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::warn!(target: "vitaslop::status", "compile cache: {} did not load ({e}) - transpiling", self.path("cwasm").display());
+                return None;
+            }
+        };
+        if fnv(&bytes) != expected {
+            tracing::warn!(target: "vitaslop::status", "compile cache: {} does not match its layout - transpiling", self.path("cwasm").display());
+            return None;
+        }
+        // SAFETY: the bytes are one this module wrote with `Module::serialize` into the game's own
+        // cache directory, under a name that includes this executable's build, and the layout's
+        // hash just tied them to that layout; wasmtime also checks that it was compiled by a
+        // compatible engine and refuses it otherwise.
+        match unsafe { Module::deserialize(engine, &bytes) } {
             Ok(m) => Some((m, layout)),
             Err(e) => {
                 tracing::warn!(target: "vitaslop::status", "compile cache: {} did not load ({e}) - transpiling", self.path("cwasm").display());
@@ -166,6 +189,10 @@ impl Entry {
             std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
             for f in std::fs::read_dir(&self.dir).map_err(|e| e.to_string())?.flatten() {
                 let n = f.file_name().to_string_lossy().into_owned();
+                if n.ends_with(".tmp") {
+                    let _ = std::fs::remove_file(f.path());
+                    continue;
+                }
                 let stem = n.rsplit_once('.').map_or(n.as_str(), |(s, _)| s);
                 let other_build = !stem.starts_with(&format!("{}-", self.build));
                 let same_exec = stem.ends_with(&format!("-{}", self.exec));
@@ -174,9 +201,9 @@ impl Entry {
                 }
             }
             let bytes = module.serialize().map_err(|e| e.to_string())?;
-            std::fs::write(self.path("cwasm"), &bytes).map_err(|e| e.to_string())?;
+            write_atomic(&self.path("cwasm"), &bytes)?;
             let text = format!(
-                "funcs={}\nmem_pages={:x}\narm_word_off={}\nmirror_off={}\ndirty_off={}\nruntime_off={:x}\nstubbed={}\nstub_wasm_indices={}\ndecode_gaps={}\n",
+                "funcs={}\nmem_pages={:x}\narm_word_off={}\nmirror_off={}\ndirty_off={}\nruntime_off={:x}\nstubbed={}\nstub_wasm_indices={}\ndecode_gaps={}\ncwasm={:016x}\n",
                 hex_list(&layout.funcs),
                 layout.mem_pages,
                 opt(layout.arm_word_off),
@@ -186,8 +213,9 @@ impl Entry {
                 hex_list(&layout.stubbed),
                 hex_list(&layout.stub_wasm_indices),
                 hex_list(&layout.decode_gaps),
+                fnv(&bytes),
             );
-            std::fs::write(self.path("layout"), text).map_err(|e| e.to_string())?;
+            write_atomic(&self.path("layout"), text.as_bytes())?;
             tracing::info!(
                 target: "vitaslop::status",
                 "compile cache: stored {} ({} MB) - the next boot of this build skips the transpile and the compile",
@@ -200,4 +228,24 @@ impl Entry {
             tracing::warn!(target: "vitaslop::status", "compile cache: could not store {} ({e}) - the next boot transpiles again", self.name);
         }
     }
+}
+
+/// Write `bytes` to `path` atomically: a temp file in the same directory, fsync,
+/// rename over the destination. A failed write leaves the old file in place.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let result = (|| -> Result<(), String> {
+        let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }

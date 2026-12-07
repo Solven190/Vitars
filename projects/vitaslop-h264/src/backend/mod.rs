@@ -101,6 +101,13 @@ pub trait Backend: Send {
     /// Discard all state for a seek: pending input, held frames, reference pictures.
     fn reset(&mut self) -> Result<()>;
 
+    /// Access units this backend dropped since the last call (an input queue that
+    /// stayed full), for the caller to retire against what it submitted. Defaults
+    /// to 0: a backend that never drops has nothing to report.
+    fn take_dropped(&mut self) -> u64 {
+        0
+    }
+
     /// Whether decoding is reaching video hardware. Defaults to
     /// [`Acceleration::Unknown`]: a backend answers this only where it can prove it.
     fn acceleration(&self) -> Acceleration {

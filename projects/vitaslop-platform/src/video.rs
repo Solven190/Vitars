@@ -785,6 +785,10 @@ impl VideoDecoder {
     pub fn submit(&mut self, sample: &[u8], pts: i64) -> Result<(), VideoError> {
         self.inner.send(vitaslop_h264::Packet::with_pts(sample, pts))?;
         self.outstanding += 1;
+        // Retire units the backend dropped instead of decoding.
+        self.outstanding = self
+            .outstanding
+            .saturating_sub(self.inner.take_dropped() as usize);
         self.collect()
     }
 

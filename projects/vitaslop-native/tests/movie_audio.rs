@@ -52,6 +52,8 @@ fn a_movies_sound_track_decodes_to_what_the_reference_decoder_produces() {
         asc,
         channels: 0,
         sample_rate: track.timescale,
+        is_adts: false,
+        is_sbr: false,
     }) {
         Ok(d) => d,
         Err(e) => {

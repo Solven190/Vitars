@@ -19,6 +19,17 @@ pub(crate) trait Backend: Send {
     fn poll(&mut self) -> Result<Option<Pcm>>;
     fn reset(&mut self) -> Result<()>;
     fn describe(&self) -> String;
+    /// End of stream: queue end of stream so the decoder releases whatever it
+    /// held back. Defaults to a no-op: a synchronous backend holds nothing back.
+    fn finish(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Access units this backend dropped since the last call (an input queue that
+    /// stayed full), for the caller to retire against what it submitted. Defaults
+    /// to 0: a backend that never drops has nothing to report.
+    fn take_dropped(&mut self) -> u64 {
+        0
+    }
 }
 
 /// Open the decoder this platform has.

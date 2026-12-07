@@ -686,6 +686,8 @@ fn do_start(st: &mut VitaState, handle: i32) -> i32 {
                     asc,
                     channels,
                     sample_rate: rate,
+                    is_adts: false,
+                    is_sbr: false,
                 };
                 match st.audio_dec.open_aac(&stream) {
                     Ok(d) => Some((d, channels, rate)),
@@ -1229,7 +1231,15 @@ fn pump_audio(st: &mut VitaState, handle: i32) {
         }
         let samples = &src.mp4.tracks[a.track].samples;
         let have = a.pcm.len() / a.channels.max(1) as usize;
-        if have >= AUDIO_FRAME * AUDIO_AHEAD || a.next >= samples.len() {
+        if a.next >= samples.len() {
+            // End of the track: release the frames the decoder held back.
+            let _ = a.decoder.finish();
+            while let Ok(Some(out)) = a.decoder.poll() {
+                a.pcm.extend(out.samples.iter().copied());
+            }
+            return;
+        }
+        if have >= AUDIO_FRAME * AUDIO_AHEAD {
             return;
         }
         let sample = samples[a.next];

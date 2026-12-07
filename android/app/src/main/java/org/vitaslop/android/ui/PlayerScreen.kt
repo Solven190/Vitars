@@ -79,7 +79,6 @@ private const val GUEST_DISPLAY_WIDTH = 960
 private const val GUEST_DISPLAY_HEIGHT = 544
 private const val FRONT_PANEL_WIDTH = 1920
 private const val FRONT_PANEL_HEIGHT = 1088
-private const val REAR_PANEL_HEIGHT = 890
 private const val MAX_TOUCH_POINTS = 8
 
 // Player: full-screen game surface + render loop + AudioTrack + touch pad + game menu.
@@ -270,7 +269,7 @@ fun PlayerScreen(
         )
         // Front touch: game-surface region, below the pad and menu button.
         Box(
-            modifier = Modifier.fillMaxSize().pointerInput(settings.scaling, settings.rearTouch) {
+            modifier = Modifier.fillMaxSize().pointerInput(settings.scaling) {
                 val active = activeTouch
                 awaitPointerEventScope {
                     while (true) {
@@ -291,7 +290,7 @@ fun PlayerScreen(
                                 change.consume()
                             }
                         }
-                        if (changed) sendTouchFrame(active, settings.rearTouch)
+                        if (changed) sendTouchFrame(active)
                     }
                 }
             }
@@ -465,7 +464,7 @@ private fun fitRect(fw: Int, fh: Int): IntArray {
 }
 
 // Send live fingers as [id, x, y, force] quads; empty when none are down.
-private fun sendTouchFrame(active: Map<Int, TouchPoint>, rearTouch: Boolean) {
+private fun sendTouchFrame(active: Map<Int, TouchPoint>) {
     val points = IntArray(MAX_TOUCH_POINTS * 4)
     var count = 0
     for ((id, point) in active) {
@@ -478,16 +477,6 @@ private fun sendTouchFrame(active: Map<Int, TouchPoint>, rearTouch: Boolean) {
         count++
     }
     NativeBridge.nativeSetTouch(0, points.copyOf(count * 4))
-    if (rearTouch) {
-        val rear = IntArray(count * 4)
-        for (i in 0 until count) {
-            rear[i * 4] = points[i * 4]
-            rear[i * 4 + 1] = points[i * 4 + 1]
-            rear[i * 4 + 2] = points[i * 4 + 2] * REAR_PANEL_HEIGHT / FRONT_PANEL_HEIGHT
-            rear[i * 4 + 3] = points[i * 4 + 3]
-        }
-        NativeBridge.nativeSetTouch(1, rear)
-    }
 }
 
 // Last native error, ignoring the stale round-limit message.
