@@ -177,6 +177,16 @@ pub(super) fn call_abort_handler(_ctx: &mut GuestCtx, st: &mut VitaState) -> Svc
             message.push_str(&format!("\n  t{thid:#x} {}", crate::nid::name(trace[i])));
         }
     }
+    // One record for the abort, here: the same message flows on as the fiber error,
+    // and the scheduler must not record it a second time as a trap.
+    let first = message.lines().next().unwrap_or(&message).to_string();
+    st.record_fault(
+        crate::fault::FaultKind::GuestAbort,
+        st.current_thread() as u32,
+        Some(st.cur_frame()),
+        "?".to_string(),
+        first,
+    );
     SvcOutcome::Fatal(message)
 }
 

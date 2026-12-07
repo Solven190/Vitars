@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use pollster::block_on;
 use vitaslop_native::{GeneralRenderer, apply_rtt_writebacks};
-use vitaslop_platform::gpu::{depth_format, device_limits, wanted_features};
+use vitaslop_platform::gpu::{depth_format, device_limits, note_device_error, wanted_features};
 use vitaslop_platform::present_scale::Scaler;
 use vitaslop_runtime::capture::Scene;
 
@@ -147,8 +147,37 @@ impl Gfx {
         let lost = Arc::new(Mutex::new(None::<String>));
         let lost_hook = lost.clone();
         device.on_uncaptured_error(Arc::new(move |e| {
-            if let Ok(mut lost) = lost_hook.lock() {
-                *lost = Some(e.to_string());
+            let msg = e.to_string();
+            tracing::error!(target: "vitaslop::gxm", "wgpu uncaptured error: {msg}");
+            // Pair key the message names, when it names one.
+            let mut pair: Option<u64> = None;
+            let mut rest = msg.as_str();
+            while let Some(at) = rest.find("gxp:") {
+                rest = &rest[at + "gxp:".len()..];
+                let hex = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_hexdigit()).len();
+                if let Ok(key) = u64::from_str_radix(&rest[..hex], 16) {
+                    pair = Some(key);
+                    break;
+                }
+                rest = &rest[hex..];
+            }
+            // Attribute the error: a named pair is poisoned, the rest is device loss.
+            let newly = note_device_error("wgpu", &msg);
+            if let Some(key) = pair {
+                if newly > 0 {
+                    tracing::error!(
+                        target: "vitaslop::fault",
+                        "fault [graphics] gxp pair {key:016x}: the device refused this pipeline ({msg}); draws using it are dropped"
+                    );
+                }
+            } else {
+                tracing::error!(
+                    target: "vitaslop::fault",
+                    "fault [graphics] wgpu device: uncaptured device error ({msg})"
+                );
+                if let Ok(mut lost) = lost_hook.lock() {
+                    *lost = Some(msg);
+                }
             }
         }));
         let caps = surface.get_capabilities(&adapter);

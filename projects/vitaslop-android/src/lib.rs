@@ -77,6 +77,8 @@ struct BridgeState {
     paused: AtomicBool,
     /// Stop gate: `nativeRunFrames` returns between chunks while set.
     stop_requested: AtomicBool,
+    /// The run-end fault summary was already emitted for this boot.
+    summary_emitted: bool,
 }
 
 impl Default for BridgeState {
@@ -99,6 +101,7 @@ impl Default for BridgeState {
             booting: false,
             paused: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
+            summary_emitted: false,
         }
     }
 }
@@ -200,6 +203,24 @@ fn read_int_array(env: &mut EnvUnowned, array: &JIntArray) -> Option<Vec<i32>> {
 fn set_error(state: &mut BridgeState, message: String) {
     tracing::error!(target: "vitaslop::android", "{message}");
     state.last_error = message;
+}
+
+/// Merged fault summary for the run: host-side faults recorded on the state
+/// first (recorded during the run, in run order), then scheduler-side faults
+/// recorded at thread end.
+fn fault_summary(sched: &ThreadedScheduler<VitaEnv>) -> String {
+    let mut log = sched.host().state.faults.clone();
+    log.append(&sched.fault_log());
+    log.summary()
+}
+
+/// Emit the run-end fault summary, once per boot.
+fn emit_fault_summary(state: &mut BridgeState, sched: &ThreadedScheduler<VitaEnv>) {
+    if state.summary_emitted {
+        return;
+    }
+    state.summary_emitted = true;
+    tracing::error!(target: "vitaslop::fault", "{}", fault_summary(sched));
 }
 
 /// Run a JNI body, turning a panic into `default` plus a recorded error
@@ -381,6 +402,7 @@ fn native_boot(
         state.audio_ring.clear();
         state.paused.store(false, Ordering::Release);
         state.stop_requested.store(false, Ordering::Release);
+        state.summary_emitted = false;
         state.booting = true;
     }
     let _booting = ClearBootingOnDrop;
@@ -422,6 +444,11 @@ fn native_boot(
     // default exe-based token would reuse a stale build's cache.
     let cache =
         CompileCache::new_with_token(std::path::Path::new(&game_dir), "eboot.bin", &version);
+    // Track the guest PC of each transpiled block, so a trap names its block.
+    // Thread-local and read at transpile time, so it is set here, on this thread,
+    // before the boot transpiles. A new app version re-keys the compile cache,
+    // so the new build retranspiles with it.
+    vitaslop_transpiler::set_track_pc(true);
     let mut sched =
         match boot_retail_exec(&game_dir, Box::new(world), QUANTUM_FUEL, None, Some(&cache)) {
             Ok(sched) => sched,
@@ -589,10 +616,14 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
         match report {
             RunReport::Error(message) => {
                 set_error(&mut state, format!("guest error: {message}"));
+                let guard = sched.lock().unwrap_or_else(|e| e.into_inner());
+                emit_fault_summary(&mut state, &guard);
                 return 2;
             }
             RunReport::Deadlock(threads) => {
                 set_error(&mut state, format!("guest deadlock: {threads:?}"));
+                let guard = sched.lock().unwrap_or_else(|e| e.into_inner());
+                emit_fault_summary(&mut state, &guard);
                 return 3;
             }
             _ => {}
@@ -606,6 +637,8 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
                 RunReport::Finished(code) => {
                     tracing::info!(target: "vitaslop::android", "guest finished (exit {code})");
                     state.last_error.clear();
+                    let guard = sched.lock().unwrap_or_else(|e| e.into_inner());
+                    emit_fault_summary(&mut state, &guard);
                     1
                 }
                 RunReport::RoundLimit => 4,
@@ -628,6 +661,7 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
         audio_ring.clear();
         let renderer = state.renderer.clone();
         state.booting = true;
+        state.summary_emitted = false;
         Some((path, game_dir, version, save_root, files_dir, input, audio_ring, renderer))
     };
     let Some((path, game_dir, version, save_root, files_dir, input, audio_ring, renderer)) =
@@ -643,6 +677,9 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
     // Boot without the bridge lock, so input, pause, shutdown and
     // Diagnostics are not blocked on it.
     let cache = CompileCache::new_with_token(std::path::Path::new(&game_dir), &path, &version);
+    // Same guest-PC tracking as the first boot: this thread transpiles the
+    // new executable.
+    vitaslop_transpiler::set_track_pc(true);
     let mut next = match boot_retail_exec(
         &game_dir,
         Box::new(AndroidWorld::new(input)),
@@ -1108,6 +1145,10 @@ fn native_shutdown() {
     state.last_error.clear();
     if let Some(sched) = state.sched.take() {
         let mut sched = sched.lock().unwrap_or_else(|e| e.into_inner());
+        // User quit mid-run: the run never reached a terminal report, so the
+        // summary goes out here instead. Skipped when the run already ended
+        // terminally and reported it.
+        emit_fault_summary(&mut state, &sched);
         flush_save(&mut state.save, &mut sched);
     }
     if let Some(mut gfx) = state.gfx.take() {

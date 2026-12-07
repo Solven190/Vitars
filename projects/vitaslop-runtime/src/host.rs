@@ -1103,6 +1103,10 @@ pub struct VitaState {
     /// the ScePvf NID handlers in `vita/pvf.rs` can drive it.
     pub fonts: crate::font::FontLibrary,
     pub capture: Capture,
+    /// Faults this run recorded, oldest first (capped) - see [`crate::fault::FaultLog`].
+    /// The abort handler, the scheduler's trap record and later handler-side faults
+    /// all write here; the run-end summary reads it back.
+    pub faults: crate::fault::FaultLog,
     // `Send` so a `VitaEnv` can be the data of a wasmtime async Store (the
     // cooperative scheduler runs the guest on a fiber, which wasmtime may resume
     // on any thread). Everything stays single-threaded in practice.

@@ -165,10 +165,20 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
         while (start < bytes.size && bytes[start] != '\n'.code.toByte()) start++
         if (start < bytes.size) start++
         val text = String(bytes, start, bytes.size - start, Charsets.UTF_8)
+        // Fault summary first, then the tail.
+        val marker = "fault summary:"
+        val at = text.lastIndexOf(marker)
+        val sharedText = if (at < 0) {
+            text
+        } else {
+            val summary = text.substring(at).trimEnd()
+            val rest = text.substring(0, at).trimEnd()
+            if (rest.isEmpty()) summary else summary + "\n\n" + rest
+        }
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_SUBJECT, "vitaslop log")
-            putExtra(Intent.EXTRA_TEXT, text)
+            putExtra(Intent.EXTRA_TEXT, sharedText)
         }
         context.startActivity(Intent.createChooser(intent, null))
     }

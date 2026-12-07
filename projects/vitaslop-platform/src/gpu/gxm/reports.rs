@@ -360,10 +360,9 @@ pub(super) fn report_zero_texel_sample(key: u64, unit: u8) {
     let seen = SEEN.get_or_init(|| Mutex::new(HashSet::default()));
     let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
     if seen.insert((key, unit)) {
-        report!(
-            "gxp pair {key:016x}: sampler unit {unit} is bound to a 1x1 ZERO texel (the guest \
-             handle had null control words) - everything this draw derives from that sample \
-             is zero"
+        tracing::error!(
+            target: "vitaslop::fault",
+            "fault [graphics] gxp pair {key:016x}: sampler unit {unit} is bound to a 1x1 ZERO texel (the guest handle had null control words) - everything this draw derives from that sample is zero"
         );
     }
 }
@@ -419,10 +418,9 @@ pub(super) fn report_viewport_depth_assumed(key: u64, why: &str) {
     if !g.get_or_insert_with(HashSet::new).insert(key) {
         return;
     }
-    report!(
-        "gxp pair {key:x}: depth mapped with the IDENTITY (zScale 1, zOffset 0) because \
-         {why} - the guest's own zScale/zOffset is what decides whether a LESS_EQUAL test \
-         can separate two faces at all"
+    tracing::error!(
+        target: "vitaslop::fault",
+        "fault [graphics] gxp pair {key:x}: depth mapped with the IDENTITY (zScale 1, zOffset 0) because {why} - the guest's own zScale/zOffset is what decides whether a LESS_EQUAL test can separate two faces at all"
     );
 }
 
@@ -686,10 +684,9 @@ pub(super) fn report_gamma_surface(addr: u32, honoured: bool) {
                  so writes are sRGB-encoded after blending as the hardware does"
             );
         } else {
-            report!(
-                "gxm surface: {addr:#x} is GAMMA-CORRECT but the render format has no sRGB \
-                 twin - its writes stay LINEAR where the hardware would encode them, so it \
-                 and anything sampling it read darker than the title intends"
+            tracing::error!(
+                target: "vitaslop::fault",
+                "fault [graphics] {addr:#x}: gxm surface: {addr:#x} is GAMMA-CORRECT but the render format has no sRGB twin - its writes stay LINEAR where the hardware would encode them, so it and anything sampling it read darker than the title intends"
             );
         }
     }
@@ -806,10 +803,9 @@ pub(super) fn report_unconverted_depth_sample(addr: u32) {
     let seen = SEEN.get_or_init(|| Mutex::new(HashSet::default()));
     let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
     if seen.insert(addr) {
-        report!(
-            "gxm depth: a draw samples the depth at {addr:#x}, which belongs to a scene \
-             rendered into the DISPLAY target - that pass keeps no depth copy, so this \
-             sample reads guest bytes the GPU never wrote"
+        tracing::error!(
+            target: "vitaslop::fault",
+            "fault [graphics] {addr:#x}: gxm depth: a draw samples the depth at {addr:#x}, which belongs to a scene rendered into the DISPLAY target - that pass keeps no depth copy, so this sample reads guest bytes the GPU never wrote"
         );
     }
 }

@@ -114,6 +114,7 @@ impl VitaState {
             mspaces: crate::mspace::MspaceStore::default(),
             fonts: crate::font::FontLibrary::default(),
             capture: Capture::new(),
+            faults: crate::fault::FaultLog::new(),
             world,
             audio: Box::new(crate::audio::NullSink::default()),
             video: Box::new(vitaslop_platform::video::NoVideo),
@@ -194,6 +195,18 @@ impl VitaState {
     /// so egress events and per-frame samples carry the right frame number.
     pub fn set_cur_frame(&mut self, frame: u64) {
         self.cur_frame = frame;
+    }
+
+    /// Record a fault on the run's log (capped; also logs the line).
+    pub fn record_fault(
+        &mut self,
+        kind: crate::fault::FaultKind,
+        thread: u32,
+        frame: Option<u64>,
+        location: String,
+        message: String,
+    ) {
+        self.faults.record(kind, thread, frame, location, message);
     }
 
     /// Record a registered shader program (its guest `SceGxmProgram*` header) and

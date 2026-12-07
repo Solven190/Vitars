@@ -228,14 +228,30 @@ pub(super) fn io_open(
     tracing::trace!(target: "vitaslop::io", path, flags = format_args!("{flags:#x}"), lr = format_args!("{:#x}", ctx.regs[14]), "open_from");
     let fd = st.io_open(&path, flags);
     if fd < 0 {
-        report_open_failed(&path, flags, fd, ctx.regs[14]);
+        report_open_failed(&path, flags, fd, ctx, st);
     }
     fd
 }
 
+/// Caller context appended to an I/O fault record: the module the return address
+/// lands in (when it lands in one), the return address, and the guest return trail.
+fn caller_context(ctx: &GuestCtx, st: &VitaState) -> String {
+    let lr = ctx.regs[14];
+    let mut s = String::new();
+    if let Some((_, m)) = st.module_by_addr(lr) {
+        s.push_str(&format!(" module={}", m.name));
+    }
+    s.push_str(&format!(" lr={lr:#010x}"));
+    let trail = super::guest_return_trail(ctx, 64);
+    if !trail.is_empty() {
+        s.push_str(&format!(" trail: {trail}"));
+    }
+    s
+}
+
 /// An open that FAILED, reported once per path.
 ///
-/// # Why this is a warning and not a trace
+/// # Why this is a fault record and not a trace
 /// A refused open is the emulator's most deniable failure: the guest gets a negative fd,
 /// carries on, builds an EMPTY table out of a file it never read, and derefs something
 /// hundreds of frames later in code that has nothing to do with I/O. That has now happened
@@ -251,7 +267,7 @@ pub(super) fn io_open(
 /// the LIST, not the individual line, so the text says plainly that a probe belongs in it - a
 /// warning that cries wolf gets filtered, and then it is a trace again. Once per PATH keeps a
 /// title that probes every frame to one line.
-fn report_open_failed(path: &str, flags: u32, err: i32, lr: u32) {
+fn report_open_failed(path: &str, flags: u32, err: i32, ctx: &GuestCtx, st: &mut VitaState) {
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
     static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -282,13 +298,16 @@ fn report_open_failed(path: &str, flags: u32, err: i32, lr: u32) {
              naming the file. Read the list, not the individual line."
         );
     });
-    tracing::warn!(
-        target: "vitaslop::warning",
-        path,
-        flags = format_args!("{flags:#x}"),
-        err = format_args!("{:#010x}", err as u32),
-        lr = format_args!("{lr:#x}"),
-        "sceIoOpen FAILED"
+    st.faults.record(
+        crate::fault::FaultKind::System,
+        st.current_thread() as u32,
+        Some(st.cur_frame()),
+        path.to_string(),
+        format!(
+            "sceIoOpen FAILED flags={flags:#x} err={:#010x}{}",
+            err as u32,
+            caller_context(ctx, st)
+        ),
     );
 }
 
@@ -463,7 +482,16 @@ pub(super) fn io_getstat(ctx: &mut GuestCtx, st: &mut VitaState, file: Ptr, stat
                 std::sync::Mutex::new(None);
             let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
             if g.get_or_insert_with(Default::default).insert(path.clone()) {
-                tracing::warn!(target: "vitaslop::warning", path = %path, lr = format_args!("{:#010x}", ctx.regs[14]), "sceIoGetstat: no such file or directory");
+                st.faults.record(
+                    crate::fault::FaultKind::System,
+                    st.current_thread() as u32,
+                    Some(st.cur_frame()),
+                    path.clone(),
+                    format!(
+                        "sceIoGetstat: no such file or directory{}",
+                        caller_context(ctx, st)
+                    ),
+                );
             }
             ENOENT
         }

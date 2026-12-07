@@ -431,7 +431,7 @@ pub(super) fn upload_gxp_texture(
             enc_tex_upload(planes.data.len() as u64);
             return tex;
         }
-        report_yuv_gpu_refused();
+        report_yuv_gpu_refused(t.data_addr, w, h);
     }
     // >>> AN UNCOMPRESSED TEXTURE IS UN-SWIZZLED ON THE GPU, and falls through to the CPU
     // decode below if this shape is outside what the shader covers - same picture, more
@@ -614,12 +614,12 @@ pub(super) fn report_flat_texture_on_cube_unit(key: u64, unit: u8, base_format: 
 /// the CPU decode instead. Not a failure - the picture is the same - but it is the
 /// difference between a movie costing nothing per frame and costing megabytes of
 /// conversion, so a run that quietly does the slow one should say so.
-pub(super) fn report_yuv_gpu_refused() {
+pub(super) fn report_yuv_gpu_refused(data_addr: u32, width: u32, height: u32) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Ordering::Relaxed) {
         report_warn!(
-            "gxm textures: a two-plane 4:2:0 (video) texture could not be converted on the GPU and is being converted on the CPU instead - the same picture, but a full RGBA expansion per frame, which for a movie is per DISPLAY frame"
+            "gxm textures: a two-plane 4:2:0 (video) texture at {data_addr:#x} ({width}x{height}) could not be converted on the GPU and is being converted on the CPU instead - the same picture, but a full RGBA expansion per frame, which for a movie is per DISPLAY frame"
         );
     }
 }

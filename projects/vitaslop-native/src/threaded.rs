@@ -49,6 +49,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
+use vitaslop_runtime::fault::TrapSlot;
 use vitaslop_runtime::sched::{
     FiberEnd, GuestEngine, GuestThread, Scheduler, Stop, ThreadHandle, ThreadStep,
 };
@@ -121,6 +122,9 @@ struct Signal {
     /// it across a poll to tell a suspend it can see (a host call, which sampled `fuel`)
     /// from one it cannot (wasmtime's periodic fuel yield).
     host_suspends: u64,
+    /// Trap detail for the resume that just ended in a genuine trap (see `note_trap`).
+    /// Unset for a fatal pass-through, which is how the scheduler tells the two apart.
+    trap: Option<TrapSlot>,
 }
 
 /// The scheduler's per-thread store data: the shared host, this thread's id, the
@@ -387,6 +391,10 @@ impl ThreadHandle for WasmtimeThread {
     /// `on_guest_work`.
     fn arm_retired(&mut self) -> Option<u64> {
         (self.fuel_interval != 0).then(|| self.signal.lock().unwrap().arm)
+    }
+
+    fn take_trap_slot(&mut self) -> Option<TrapSlot> {
+        self.signal.lock().unwrap_or_else(|e| e.into_inner()).trap.take()
     }
 }
 
@@ -1130,6 +1138,9 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         // Record the wasm-index -> guest-address table before anything can trap, so a
         // backtrace names guest code instead of listing module indices.
         record_function_addresses(layout.funcs.clone());
+        // Record the decode gaps the same way, so a trap can say whether its block
+        // is one of them. The layout carries them on a cache hit too.
+        record_decode_gaps(layout.decode_gaps.clone());
         let fuel_interval = u32::try_from(quantum_fuel).unwrap_or(u32::MAX);
 
         let pages = layout.mem_pages;
@@ -1304,6 +1315,16 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         match &self.inner {
             Inner::Baton(b) => b.engine().host.lock().unwrap_or_else(|e| e.into_inner()),
             Inner::Smp(s) => s.host(),
+        }
+    }
+
+    /// Scheduler-side faults (traps recorded at thread end). The parallel engine
+    /// has no scheduler core, so it reports none; host-side faults still come
+    /// from the host state.
+    pub fn fault_log(&self) -> vitaslop_runtime::fault::FaultLog {
+        match &self.inner {
+            Inner::Baton(b) => b.core().faults().clone(),
+            Inner::Smp(_) => vitaslop_runtime::fault::FaultLog::new(),
         }
     }
 
@@ -1687,7 +1708,7 @@ impl<H: ImportDispatch + Send + 'static> WasmtimeEngine<H> {
         smp: Option<SmpSpawn>,
     ) -> Result<WasmtimeThread, RunError> {
         let signal =
-            Arc::new(Mutex::new(Signal { stop: Stop::Quantum, fuel: 0, arm: 0, host_suspends: 0 }));
+            Arc::new(Mutex::new(Signal { stop: Stop::Quantum, fuel: 0, arm: 0, host_suspends: 0, trap: None }));
         let data = ThreadData {
             host: self.host.clone(),
             thid,
@@ -1848,6 +1869,7 @@ impl<H: ImportDispatch + Send + 'static> WasmtimeEngine<H> {
                     }
                     let regs = reg_dump(&mut store, &instance);
                     let pointees = reg_pointees(&mut store, &instance);
+                    note_trap(&mut store, &instance);
                     return FiberEnd::Error(format!("{}\n{}{}", trap_detail(&e), regs, pointees));
                 }
             }
@@ -1886,6 +1908,7 @@ impl<H: ImportDispatch + Send + 'static> WasmtimeEngine<H> {
                         return FiberEnd::ThreadExit(last_r0);
                     }
                     let regs = reg_dump(&mut store, &instance);
+                    note_trap(&mut store, &instance);
                     return FiberEnd::Error(format!("thread exit handler {:#x}: {}\n{}", call.entry, trap_detail(&e), regs));
                 }
             }
@@ -1944,6 +1967,7 @@ fn build_instance_pre<H: ImportDispatch + Send + 'static>(
                 fuel: 0,
                 arm: 0,
                 host_suspends: 0,
+                trap: None,
             })),
             process_halt: false,
             thread_exit: false,
@@ -3393,6 +3417,63 @@ pub fn record_function_addresses(addrs: Vec<u32>) {
     if let Ok(mut g) = FUNC_ADDRS.write() {
         *g = addrs;
     }
+}
+
+/// Decode-gap addresses of the module just built, sorted for binary search.
+/// Same process-wide slot as [`FUNC_ADDRS`]: a trap needs them where no artifact
+/// reference reaches. Replaced when a new module is built, like the function table.
+static DECODE_GAPS: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new());
+
+/// Record the emitted module's decode gaps (see [`record_function_addresses`]).
+pub fn record_decode_gaps(mut addrs: Vec<u32>) {
+    addrs.sort_unstable();
+    addrs.dedup();
+    if let Ok(mut g) = DECODE_GAPS.write() {
+        *g = addrs;
+    }
+}
+
+/// Whether `addr` is exactly a recorded decode gap (equality, not a range: a gap
+/// has no extent).
+fn in_decode_gap(addr: u32) -> bool {
+    DECODE_GAPS
+        .read()
+        .map(|g| g.binary_search(&addr).is_ok())
+        .unwrap_or(false)
+}
+
+/// Start of the transpiled function `block` sits in, if any (greatest recorded
+/// function address at or below it).
+fn function_start(block: u32) -> Option<u32> {
+    FUNC_ADDRS
+        .read()
+        .ok()
+        .and_then(|addrs| addrs.iter().copied().filter(|&a| a <= block).max())
+}
+
+/// Faulting block for the trap the fiber is unwinding from, for the scheduler's
+/// fault record: the tracked block start, whether it is a recorded decode gap,
+/// and the function it sits in. Only a genuine trap sets it; a fatal pass-through
+/// returns before this point, which is how the scheduler tells the two apart.
+fn note_trap<H: ImportDispatch + Send + 'static>(
+    store: &mut Store<ThreadData<H>>,
+    instance: &Instance,
+) {
+    let block = instance
+        .get_global(&mut *store, abi::GUEST_PC_EXPORT)
+        .and_then(|g| g.get(&mut *store).i32())
+        .map(|v| v as u32)
+        .filter(|&v| v != 0);
+    let slot = TrapSlot {
+        guest_block: block,
+        in_decode_gap: block.is_some_and(in_decode_gap),
+        function_start: block.and_then(function_start),
+    };
+    let signal = store.data().signal.clone();
+    signal
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .trap = Some(slot);
 }
 
 /// Rewrite `<wasm function N>` in a trap backtrace to name the GUEST function it is.

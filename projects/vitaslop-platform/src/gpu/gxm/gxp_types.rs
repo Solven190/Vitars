@@ -164,10 +164,17 @@ impl PipelinesReady {
         self.settled.push(k);
         match r {
             Ok(pipe) => self.items.push((k, shell.swap(pipe).1)),
-            Err(e) => report_status!(
-                "gxp pair {:016x}: createRenderPipelineAsync REJECTED ({e}) - the frame builds it synchronously instead",
-                k.0
-            ),
+            Err(e) => {
+                tracing::error!(
+                    target: "vitaslop::fault",
+                    "fault [graphics] gxp pair {:016x}: createRenderPipelineAsync REJECTED ({e}) - the frame builds it synchronously instead; whether that build then succeeded is not known here",
+                    k.0
+                );
+                report_status!(
+                    "gxp pair {:016x}: createRenderPipelineAsync REJECTED ({e}) - the frame builds it synchronously instead",
+                    k.0
+                );
+            }
         }
     }
 }

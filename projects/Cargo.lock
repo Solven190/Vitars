@@ -4174,6 +4174,7 @@ dependencies = [
  "vitaslop-native",
  "vitaslop-platform",
  "vitaslop-runtime",
+ "vitaslop-transpiler",
  "wgpu",
 ]
 

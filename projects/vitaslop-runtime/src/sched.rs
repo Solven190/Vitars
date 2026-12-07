@@ -30,6 +30,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::fault::{FaultKind, FaultLog, TrapSlot};
 use crate::host::{ImportDispatch, Reentry};
 
 /// Backstop on scheduler rounds in [`Scheduler::run`], so a runaway or live-locking
@@ -175,6 +176,14 @@ pub trait ThreadHandle {
     ///
     /// Cumulative, for the same reason [`Self::fuel_used`] is: the scheduler differences it.
     fn arm_retired(&mut self) -> Option<u64> {
+        None
+    }
+
+    /// Trap detail the engine recorded for this thread's last resume, if it ended
+    /// in a genuine trap. Takes it: a second ask returns nothing. The default is
+    /// nothing - an engine with no trap site (or a fatal pass-through, which never
+    /// sets the slot) has no detail to hand over.
+    fn take_trap_slot(&mut self) -> Option<TrapSlot> {
         None
     }
 }
@@ -421,6 +430,10 @@ pub struct SchedCore<E: GuestEngine, H: ImportDispatch> {
     /// thing a scheduler round can do.
     fuel_unreported: u64,
     fuel_idle: u64,
+    /// Trap/host faults recorded at thread end (see [`on_finished`](Self::on_finished)).
+    /// Host-side faults (a guest abort) live on the host state instead - the scheduler
+    /// cannot reach it, so the run-end summary merges both logs.
+    faults: FaultLog,
 }
 
 impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
@@ -442,6 +455,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             arm_total: 0,
             fuel_unreported: 0,
             fuel_idle: 0,
+            faults: FaultLog::new(),
         };
         // If this build inlined any host-mirror read, the host must actually be filling
         // the block. Check it once, here, while the failure is still one line from its
@@ -658,6 +672,12 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
     /// Frame boundaries observed so far.
     pub fn frames(&self) -> u64 {
         self.frames
+    }
+
+    /// Scheduler-side faults (traps recorded at thread end). Host-side faults live
+    /// on the host state; the run-end summary merges both logs.
+    pub fn faults(&self) -> &FaultLog {
+        &self.faults
     }
 
     /// `(live, finished)` guest threads: how many the title is still running, and how
@@ -1129,6 +1149,49 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         (self.fuel_unreported, self.fuel_idle)
     }
 
+    /// Record the fault behind a thread's [`FiberEnd::Error`], exactly once.
+    ///
+    /// A set trap slot means a genuine trap: the engine ran the trap detail and the
+    /// slot carries its block, gap verdict and function. No slot means the error is
+    /// a fatal pass-through - an abort (already recorded by its handler, recognised
+    /// by its message and skipped here) or another host refusal, recorded as a host
+    /// fault with no known location.
+    fn record_error_fault(&mut self, idx: usize, thid: i32, message: &str) {
+        let first = message.lines().next().unwrap_or(message);
+        match self.threads[idx].thread.take_trap_slot() {
+            Some(slot) => {
+                let location = slot.guest_block.map_or_else(
+                    || "?".to_string(),
+                    |block| format!("{block:#010x}"),
+                );
+                let mut text = first.to_string();
+                if let Some(start) = slot.function_start {
+                    text.push_str(&format!(" (function {start:#010x})"));
+                }
+                if slot.in_decode_gap {
+                    text.push_str(" (decode gap)");
+                }
+                self.faults.record(
+                    FaultKind::Trap,
+                    thid as u32,
+                    Some(self.frames),
+                    location,
+                    text,
+                );
+            }
+            None if message.starts_with(crate::fault::ABORT_MESSAGE_PREFIX) => {}
+            None => {
+                self.faults.record(
+                    FaultKind::Host,
+                    thid as u32,
+                    Some(self.frames),
+                    "?".to_string(),
+                    first.to_string(),
+                );
+            }
+        }
+    }
+
     /// A resumed thread (thread `idx`) finished with `end`; returns `Some(report)` if
     /// the whole run must stop (a process halt or a trap).
     pub fn on_finished(&mut self, idx: usize, end: FiberEnd) -> Option<RunReport> {
@@ -1183,7 +1246,10 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 }
                 Some(RunReport::Finished(code))
             }
-            FiberEnd::Error(e) => Some(RunReport::Error(format!("thread {thid:#x}: {e}"))),
+            FiberEnd::Error(e) => {
+                self.record_error_fault(idx, thid, &e);
+                Some(RunReport::Error(format!("thread {thid:#x}: {e}")))
+            }
         }
     }
 
@@ -1510,6 +1576,11 @@ where
     /// once (see [`SchedCore::with_host_words`]).
     pub fn core_mut(&mut self) -> &mut SchedCore<E, H> {
         &mut self.core
+    }
+
+    /// The scheduling core, read-only (e.g. its fault log).
+    pub fn core(&self) -> &SchedCore<E, H> {
+        &self.core
     }
 
     /// Thread resumes so far. See [`rounds_total`](Self::rounds_total)'s field docs.

@@ -97,6 +97,7 @@ pub(super) fn create_render_target(ctx: &mut GuestCtx, st: &mut VitaState) {
         width,
         height,
         (ctx.read_u32(params + 0x08) >> 16) & 0xFFFF,
+        params,
     );
     // A render target whose extent decodes DEGENERATE is either a title creating a real 1x1
     // probe or this reader looking at the wrong bytes, and those need opposite responses. The
@@ -167,7 +168,7 @@ fn multisample_mode_of(handle: u32) -> u32 {
         .unwrap_or(0)
 }
 
-fn report_multisample_mode(handle: u32, width: u32, height: u32, mode: u32) {
+fn report_multisample_mode(handle: u32, width: u32, height: u32, mode: u32, params: u32) {
     {
         let mut g = MULTISAMPLE_BY_TARGET
             .lock()
@@ -190,7 +191,7 @@ fn report_multisample_mode(handle: u32, width: u32, height: u32, mode: u32) {
         };
         tracing::info!(
             target: "vitaslop::status",
-            "gxm render target {handle:#x} ({width}x{height}) was created MULTISAMPLED ({name}), \
+            "gxm render target {handle:#x} ({width}x{height}) was created MULTISAMPLED ({name}) by sceGxmCreateRenderTarget (params {params:#x}), \
              so on hardware its depth surface is {dw}x{dh} samples. This is the REQUEST; whether \
              a pass through this target got it is the renderer's own MULTISAMPLE granted/REFUSED \
              line, and a refusal is a warning"
@@ -1497,9 +1498,9 @@ fn report_background_tex_had_data(ctx: &mut GuestCtx, addr: u32) {
     if SEEN.swap(true, Ordering::Relaxed) {
         return;
     }
-    eprintln!(
-        "gxm surface: the backgroundTex slot at {addr:#x} already held {:#010x} {:#010x} \
-         {:#010x} {:#010x} before sceGxmColorSurfaceInit filled it",
+    tracing::error!(
+        target: "vitaslop::fault",
+        "fault [graphics] {addr:#x}: gxm surface: the backgroundTex slot at {addr:#x} already held {:#010x} {:#010x} {:#010x} {:#010x} before sceGxmColorSurfaceInit filled it",
         words[0], words[1], words[2], words[3]
     );
 }
@@ -1626,11 +1627,9 @@ fn report_unmapped_color_format(color_format: u32) {
     if !g.get_or_insert_with(HashSet::new).insert(color_format) {
         return;
     }
-    eprintln!(
-        "gxm surface: colour format {color_format:#010x} has no established SceGxmTextureFormat \
-         equivalent, so the backgroundTex this surface carries names the right PIXELS at the \
-         right size but may name the wrong channel order. A title sampling its own render \
-         target through it will get its colours permuted."
+    tracing::error!(
+        target: "vitaslop::fault",
+        "fault [graphics] colour format {color_format:#010x}: gxm surface: colour format {color_format:#010x} has no established SceGxmTextureFormat equivalent, so the backgroundTex this surface carries names the right PIXELS at the right size but may name the wrong channel order. A title sampling its own render target through it will get its colours permuted."
     );
 }
 
@@ -2017,12 +2016,13 @@ fn program_rop_blend(
             alpha_dst: 0,
         },
     };
-    report_rop_blend(program_header, rop, blend);
+    report_rop_blend(st, program_header, rop, blend);
     Some(blend)
 }
 
 /// Report - once per program - that a blend came from the SHADER rather than from GXM.
 fn report_rop_blend(
+    st: &mut VitaState,
     program_header: u32,
     rop: vitaslop_gxp_shader::RopBlend,
     blend: crate::capture::BlendState,
@@ -2034,10 +2034,17 @@ fn report_rop_blend(
     if !g.get_or_insert_with(HashSet::new).insert(program_header) {
         return;
     }
-    eprintln!(
-        "gxm blend: fragment program {program_header:#x} was given a NULL blendInfo but its own \
-         epilogue SOP2 blends ({rop:?}) - using colorSrc={} colorDst={} from the SHADER",
-        blend.color_src, blend.color_dst,
+    let thread = st.current_thread().max(0) as u32;
+    let frame = st.cur_frame();
+    st.faults.record(
+        crate::fault::FaultKind::Graphics,
+        thread,
+        Some(frame),
+        format!("fragment program {program_header:#x}"),
+        format!(
+            "gxm blend: fragment program {program_header:#x} was given a NULL blendInfo but its own epilogue SOP2 blends ({rop:?}) - using colorSrc={} colorDst={} from the SHADER",
+            blend.color_src, blend.color_dst,
+        ),
     );
 }
 
@@ -4591,9 +4598,17 @@ pub(super) fn color_surface_get_data(ctx: &mut GuestCtx, st: &mut VitaState, sur
         static SEEN: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
         let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
         if g.get_or_insert_with(HashSet::new).insert(surface) {
-            eprintln!(
-                "gxm surface: sceGxmColorSurfaceGetData({surface:#x}) answered NULL - no colour surface is recorded at that address, called from lr={:#010x}",
-                ctx.regs[14]
+            let thread = st.current_thread().max(0) as u32;
+            let frame = st.cur_frame();
+            st.faults.record(
+                crate::fault::FaultKind::Graphics,
+                thread,
+                Some(frame),
+                format!("{surface:#x}"),
+                format!(
+                    "gxm surface: sceGxmColorSurfaceGetData({surface:#x}) answered NULL - no colour surface is recorded at that address, called from lr={:#010x}",
+                    ctx.regs[14]
+                ),
             );
         }
     }

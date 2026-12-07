@@ -1266,6 +1266,7 @@ pub(super) fn clib_mspace_create(
         None => {
             tracing::warn!(
                 target: "vitaslop::err",
+                thid = st.current_thread(),
                 base = format_args!("{:#x}", base.addr()),
                 capacity,
                 "sceClibMspaceCreate: degenerate space -> NULL"
@@ -1283,6 +1284,7 @@ pub(super) fn clib_mspace_destroy(_ctx: &mut GuestCtx, st: &mut VitaState, msp: 
     if !st.mspaces.destroy(msp.addr()) {
         tracing::warn!(
             target: "vitaslop::err",
+            thid = st.current_thread(),
             msp = format_args!("{:#x}", msp.addr()),
             "sceClibMspaceDestroy: no such memory space"
         );
@@ -1326,6 +1328,7 @@ fn mspace_alloc(st: &mut VitaState, msp: Ptr, size: u32, align: u32, what: &str)
     let Some(space) = st.mspaces.get_mut(msp.addr()) else {
         tracing::warn!(
             target: "vitaslop::err",
+            thid = st.current_thread(),
             msp = format_args!("{:#x}", msp.addr()),
             "{what}: no such memory space -> NULL"
         );
@@ -1385,6 +1388,7 @@ pub(super) fn clib_mspace_free(_ctx: &mut GuestCtx, st: &mut VitaState, msp: Ptr
     if !freed {
         tracing::warn!(
             target: "vitaslop::err",
+            thid = st.current_thread(),
             msp = format_args!("{:#x}", msp.addr()),
             ptr = format_args!("{:#x}", ptr.addr()),
             "sceClibMspaceFree: pointer is not a live allocation of this space"
