@@ -6,11 +6,11 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use vitaslop_loader as loader;
-use vitaslop_runtime::host::{FileBacking, vfs_key};
-use vitaslop_runtime::ingest::pipeline::{
+use vitaslop_runtime::host_calls::{FileBacking, vfs_key};
+use vitaslop_ingest::pipeline::{
     GameModule, decrypt_container, dump_root, exec_rel_path, mount_dump_lazy,
 };
-use vitaslop_runtime::ingest::vfs::{DirVfs, MemVfs, Vfs};
+use vitaslop_ingest::vfs::{DirVfs, MemVfs, Vfs};
 use vitaslop_runtime::link::link;
 
 use crate::{ThreadedScheduler, VitaEnv};

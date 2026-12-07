@@ -15,13 +15,17 @@ vitaslop-runtime = { path = "../vitaslop-runtime" }
 # SELF/ELF loader. Used by the shared boot path (boot_retail) and the
 # retail integration tests.
 vitaslop-loader = { path = "../vitaslop-loader" }
+# ROM ingestion (container decrypt, rePatch, zip/vfs). Used by the boot path,
+# the extract-game tool and the retail integration tests.
+vitaslop-ingest = { path = "../vitaslop-ingest" }
 # The shader container parser, so the capsule replay tool can NAME the registers it
 # dumps. A window of bare floats and a window annotated with the program's own
 # parameter table are different instruments: the second says which uniform is wrong.
 vitaslop-gxp-shader = { path = "../vitaslop-gxp-shader" }
 # The shared cube render pipeline (shader, layout, per-draw encoding). The `gpu`
 # feature pulls in wgpu here; the browser path enables the same feature.
-vitaslop-platform = { path = "../vitaslop-platform", features = ["gpu", "video", "aac"] }
+vitaslop-platform = { path = "../vitaslop-platform", features = ["video", "aac"] }
+vitaslop-gpu = { path = "../vitaslop-gpu" }
 # Native wasm engine. Only ever built for native hosts, so no cfg gating and no
 # effect on the browser blob (which uses the browser's own WebAssembly).
 wasmtime = "46"

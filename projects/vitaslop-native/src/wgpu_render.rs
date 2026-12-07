@@ -9,9 +9,11 @@
 //! the browser WebGPU backend build on the same shared pipeline.
 
 use pollster::block_on;
-use vitaslop_platform::gpu::{depth_format, CubeRenderer, GxmRenderer};
+use vitaslop_gpu::{
+    depth_format, CubeRenderer, GxmRenderer,
+};
 use vitaslop_runtime::capture::Scene;
-use vitaslop_runtime::render::{Framebuffer, RenderSceneBuilder};
+use vitaslop_runtime::software_rasterizer::{Framebuffer, RenderSceneBuilder};
 
 const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -41,8 +43,8 @@ impl WgpuRenderer {
 
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("vitaslop-gpu"),
-            required_features: vitaslop_platform::gpu::wanted_features(&adapter),
-            required_limits: vitaslop_platform::gpu::device_limits(&adapter),
+            required_features: vitaslop_gpu::wanted_features(&adapter),
+            required_limits: vitaslop_gpu::device_limits(&adapter),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::default(),
             trace: wgpu::Trace::Off,
@@ -145,7 +147,7 @@ impl WgpuRenderer {
 /// The general GXM renderer bound to a headless device: the native oracle harness for
 /// [`GxmRenderer`]. Renders a captured scene through the same shared pipeline the
 /// browser canvas uses, reading pixels back so it is directly comparable to the
-/// software rasterizer (`vitaslop_runtime::render::render_scene`) - the correctness
+/// software rasterizer (`vitaslop_runtime::software_rasterizer::render_scene`) - the correctness
 /// check for the GPU path before it runs live in a browser.
 pub struct GeneralRenderer {
     device: wgpu::Device,
@@ -200,14 +202,14 @@ fn writeback_regions(scenes: &[Scene]) -> std::collections::HashMap<u32, Writeba
 ///
 /// `build` decodes the captured scene into the neutral render scene, `encode` is the
 /// three CPU phases inside the renderer (see
-/// [`EncodePhases`](vitaslop_platform::gpu::EncodePhases)), and `submit` is
+/// [`EncodePhases`](vitaslop_gpu::EncodePhases)), and `submit` is
 /// submit-and-wait - the only figure here that contains GPU execution.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RenderSplit {
     pub build_ms: f64,
     pub encode_ms: f64,
     pub submit_ms: f64,
-    pub phases: vitaslop_platform::gpu::EncodePhases,
+    pub phases: vitaslop_gpu::EncodePhases,
 }
 
 /// The adapter this renderer runs on: the high-performance one, unless `WGPU_ADAPTER_NAME`
@@ -276,6 +278,17 @@ fn is_software(info: &wgpu::AdapterInfo) -> bool {
     info.device_type == wgpu::DeviceType::Cpu || info.vendor == 0x1414
 }
 
+/// `VITASLOP_CHAIN_LIMIT=N` renders only the frame's first N scenes, which makes the
+/// Nth one the image. A frame is a chain of offscreen passes feeding a composite, and
+/// when the composite comes out black the question is WHICH pass is empty - a
+/// question the finished frame cannot answer, because every failure mode looks like
+/// black. This shows any single pass on its own.
+fn chain_limit() -> Option<usize> {
+    std::env::var("VITASLOP_CHAIN_LIMIT")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+}
+
 impl GeneralRenderer {
     /// Acquire a GPU and build the general pipeline. `None` if no adapter is available.
     pub fn new() -> Option<Self> {
@@ -292,8 +305,8 @@ impl GeneralRenderer {
         let software = is_software(&adapter.get_info());
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("vitaslop-gxm"),
-            required_features: vitaslop_platform::gpu::wanted_features(&adapter),
-            required_limits: vitaslop_platform::gpu::device_limits(&adapter),
+            required_features: vitaslop_gpu::wanted_features(&adapter),
+            required_limits: vitaslop_gpu::device_limits(&adapter),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::default(),
             trace: wgpu::Trace::Off,
@@ -312,8 +325,8 @@ impl GeneralRenderer {
             // The same poison list the browser fills, for the same reason: a refused pipeline
             // bound into a pass takes every other draw in the frame with it. The desktop is the
             // pixel oracle, so it must degrade the same way or the two renderers disagree about
-            // what a frame contains. See `vitaslop_platform::gpu::note_device_error`.
-            vitaslop_platform::gpu::note_device_error("wgpu", &msg);
+            // what a frame contains. See `vitaslop_gpu::note_device_error`.
+            vitaslop_gpu::note_device_error("wgpu", &msg);
         }));
         Some(Self::from_device(device, queue, OUTPUT_FORMAT, adapter_name, software))
     }
@@ -384,7 +397,7 @@ impl GeneralRenderer {
     }
 
     /// Set the GPU supersample factor (1 = off). Mirrors the software oracle's
-    /// [`render_scene_supersampled`](vitaslop_runtime::render::render_scene_supersampled) so
+    /// [`render_scene_supersampled`](vitaslop_runtime::software_rasterizer::render_scene_supersampled) so
     /// both paths antialias identically. See [`GxmRenderer::set_supersample`].
     pub fn set_supersample(&mut self, scale: u32) {
         self.gxm.set_supersample(scale);
@@ -444,11 +457,6 @@ impl GeneralRenderer {
         });
         let depth_view = depth_tex.create_view(&Default::default());
 
-        // `VITASLOP_CHAIN_LIMIT=N` renders only the frame's first N scenes, which makes the
-        // Nth one the image. A frame is a chain of offscreen passes feeding a composite, and
-        // when the composite comes out black the question is WHICH pass is empty - a
-        // question the finished frame cannot answer, because every failure mode looks like
-        // black. This shows any single pass on its own.
         // Scenes completed at their own `sceGxmEndScene` are not rendered again: their target
         // already holds the image (see `Scene::completed_early`).
         self.wb_regions = writeback_regions(scenes);
@@ -459,7 +467,7 @@ impl GeneralRenderer {
         } else {
             scenes
         };
-        let limit = std::env::var("VITASLOP_CHAIN_LIMIT").ok().and_then(|s| s.trim().parse::<usize>().ok());
+        let limit = chain_limit();
         let scenes = match limit {
             Some(n) if n > 0 && n < scenes.len() => &scenes[..n],
             _ => scenes,
@@ -783,7 +791,7 @@ impl GeneralRenderer {
             // A baseball title's crowd atlas (`0x8e20b030`, 256x256) is the last unmeasured input of
             // its washed-out close-up, and no instrument here could read it.
             let half = tex.format() == wgpu::TextureFormat::Rgba16Float;
-            let texel_bytes = if tex.format() == vitaslop_platform::gpu::RAW64_FORMAT || half { 8 } else { 4 };
+            let texel_bytes = if tex.format() == vitaslop_gpu::RAW64_FORMAT || half { 8 } else { 4 };
             let padded = (w * texel_bytes).div_ceil(ALIGN) * ALIGN;
             let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("gxm-rtt-readback"),

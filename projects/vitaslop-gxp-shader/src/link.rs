@@ -5605,6 +5605,8 @@ pub const INDEXED_REACH_ARM: &str = "VITASLOP_GXP_INDEXED_REACH";
 
 /// >>> HOW AN f32 NARROWS TO AN f16 - THE NEGATIVE CONTROL FOR THE ROUNDING FIX.
 ///
+/// `VITASLOP_GXP_F16_RTE=0` restores the device's own implementation-defined f16 truncation; unset rounds stores to nearest even, like the guest's hardware.
+///
 /// `0` puts `pack2x16float` back under the store helpers, which is **exactly what every build
 /// before 2026-09-21c shipped**: the device's own implementation-defined mode, measured here as
 /// truncation. Unset (the default) is round-to-nearest-even, which is what the CPU reference

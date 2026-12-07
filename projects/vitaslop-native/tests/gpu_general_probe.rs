@@ -1,6 +1,6 @@
 ﻿//! Parity probe for the general GXM renderer ([`GeneralRenderer`] over the shared
 //! `GxmRenderer`): render synthetic 2D scenes through both the GPU path and the
-//! software rasterizer (`vitaslop_runtime::render::render_scene`, the oracle) and
+//! software rasterizer (`vitaslop_runtime::software_rasterizer::render_scene`, the oracle) and
 //! assert they agree. The two use the same per-draw interpretation and texture
 //! decode, so a divergence here is a real GPU-path bug (wrong space transform,
 //! blend, or vertex layout) - caught in seconds, before the browser runs it live.
@@ -11,7 +11,7 @@
 
 use vitaslop_native::GeneralRenderer;
 use vitaslop_runtime::capture::{BoundTexture, Draw, FragmentMaterial, RenderState, Scene, VertexAttribute};
-use vitaslop_runtime::render::{render_scene, render_scene_supersampled, Framebuffer};
+use vitaslop_runtime::software_rasterizer::{render_scene, render_scene_supersampled, Framebuffer};
 
 const W: u32 = 64;
 const H: u32 = 64;

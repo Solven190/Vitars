@@ -377,7 +377,7 @@ fn main() {
         // to nothing is a decoder bug; one that decodes to something the shader then multiplies
         // away is not, and only the second mean separates them. `--dump-tex <dir>` writes the
         // decoded image so it can be looked at.
-        let (dw, dh, rgba) = vitaslop_runtime::render::decode_texture_rgba8(t);
+        let (dw, dh, rgba) = vitaslop_runtime::software_rasterizer::decode_texture_rgba8(t);
         let dmean = if rgba.is_empty() {
             0.0
         } else {
@@ -389,7 +389,7 @@ fn main() {
             // A cube map decodes to its six faces stacked; write them all, one under another, so
             // the dump shows every face rather than the first.
             let rows = if dw == 0 { dh } else { (rgba.len() / (dw as usize * 4)) as u32 };
-            if let Err(e) = std::fs::write(&path, vitaslop_runtime::render::rgba_to_png(dw, rows, &rgba)) {
+            if let Err(e) = std::fs::write(&path, vitaslop_runtime::software_rasterizer::rgba_to_png(dw, rows, &rgba)) {
                 eprintln!("  cannot write {}: {e}", path.display());
             } else {
                 eprintln!("  wrote {}", path.display());
@@ -438,7 +438,7 @@ fn main() {
             );
         }
         // The lowest-offset attribute with at least three float components: the position on
-        // every layout this engine has seen (`render::layout_of` picks it the same way).
+        // every layout this engine has seen (`software_rasterizer::layout_of` picks it the same way).
         let pos = cap
             .draw
             .attributes

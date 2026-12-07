@@ -152,8 +152,8 @@ fn expand(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
 
     Ok(quote! {
         #vis fn #name(
-            #ctx_param: &mut ::vitaslop_runtime::host::GuestCtx,
-            #st_param: &mut ::vitaslop_runtime::host::VitaState,
+            #ctx_param: &mut ::vitaslop_runtime::host_calls::GuestCtx,
+            #st_param: &mut ::vitaslop_runtime::host_calls::VitaState,
         ) {
             #( #marshal )*
             #ret

@@ -9,7 +9,7 @@
 //! `WebAssembly`. [`run`]/[`run_arm`] are thin conformance-oriented wrappers.
 
 pub use vitaslop_runtime::{
-    capture, nid, render, CtrlFrame, DeterministicWorld, Flags, GuestMemory, ImportDispatch, Record,
+    capture, nid, software_rasterizer, CtrlFrame, DeterministicWorld, Flags, GuestMemory, ImportDispatch, Record,
     Replay, RunResult, SvcOutcome, TouchFrame, VitaEnv, VitaState, World, WorldEvent,
 };
 

@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use vitaslop_runtime::guest_read::WatchDecl;
-use vitaslop_runtime::{render, VitaEnv};
+use vitaslop_runtime::{software_rasterizer, VitaEnv};
 
 use crate::ThreadedScheduler;
 
@@ -46,7 +46,7 @@ pub fn sample_watch(sched: &ThreadedScheduler<VitaEnv>, w: &WatchDecl) -> Option
 /// rendering only the last one draws only the composite, whose sampled world target the
 /// software path never filled. That is a live HUD over black: a shot that is not merely
 /// imperfect but actively misleading, because it looks like a title that renders nothing.
-/// See [`render::render_frame_chain`].
+/// See [`software_rasterizer::render_frame_chain`].
 pub fn write_shot(
     sched: &ThreadedScheduler<VitaEnv>,
     shot_dir: Option<&Path>,
@@ -73,7 +73,7 @@ pub fn write_shot(
         .and_then(|s| s.parse::<u32>().ok())
         .filter(|&n| n >= 1)
         .unwrap_or(2);
-    let fb = render::render_frame_chain(&scenes, WIDTH, HEIGHT, CLEAR, ssaa);
+    let fb = software_rasterizer::render_frame_chain(&scenes, WIDTH, HEIGHT, CLEAR, ssaa);
     let path = dir.join(format!("{name}.png"));
     std::fs::write(&path, fb.to_png()).ok()?;
     Some(path)

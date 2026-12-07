@@ -7,8 +7,8 @@
 //! An address is lifted in Thumb unless that fails, then in ARM; the header says which.
 
 use vitaslop_loader as loader;
-use vitaslop_runtime::ingest::pipeline::decrypt_container;
-use vitaslop_runtime::ingest::vfs::DirVfs;
+use vitaslop_ingest::pipeline::decrypt_container;
+use vitaslop_ingest::vfs::DirVfs;
 use vitaslop_runtime::link::link;
 
 #[test]

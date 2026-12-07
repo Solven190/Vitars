@@ -3,7 +3,7 @@
 //!
 //! # There is one definition of what a save IS, and it is not here
 //! `vitaslop_runtime::gamedata` decides what may be in a container and
-//! `vitaslop_runtime::host::is_persisted_mount` decides what is collected into one. This
+//! `vitaslop_runtime::host_calls::is_persisted_mount` decides what is collected into one. This
 //! module moves opaque bytes between that container and a file. It cannot widen the export
 //! set, and an imported container is checked by the same parser the browser uses, so the two
 //! backends cannot drift into disagreeing about what a save is.
@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use vitaslop_runtime::gamedata::GameData;
-use vitaslop_runtime::host::VitaState;
+use vitaslop_runtime::host_calls::VitaState;
 
 /// The container's file name inside a title's save directory. The same name the browser
 /// stores under, so a file copied from one to the other is the file the other expects.
@@ -82,7 +82,7 @@ impl SaveStore {
     /// deliberate - a save under an imperfect name beats no save - but the caller is
     /// expected to SAY which it used, because the two are not interchangeable.
     pub fn title_for(game_dir: &str, sfo: Option<&[u8]>) -> (String, bool) {
-        match sfo.and_then(vitaslop_runtime::ingest::sfo::title_id) {
+        match sfo.and_then(vitaslop_ingest::sfo::title_id) {
             Some(id) => (id, true),
             None => (Self::title_from_game_dir(game_dir), false),
         }
