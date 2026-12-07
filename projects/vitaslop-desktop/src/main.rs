@@ -33,20 +33,20 @@ mod gfx;
 mod icon;
 mod input;
 mod library;
-mod live;
+mod frame_source;
 mod log;
 mod navpad;
 mod retail;
 mod serve;
 mod session;
 mod shell;
-mod vitapic;
+mod controller_diagram;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use input::Input;
-use live::LiveGuest;
+use frame_source::LiveGuest;
 use vitaslop_runtime::CtrlFrame;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -456,15 +456,15 @@ fn describe_ctrl(f: CtrlFrame) -> String {
 /// imported to `<game dir>.repatch` (beside the game, never inside it) for the title the game's
 /// dump names.
 fn repatch_arg(path: &std::path::Path, game: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    if path.join(vitaslop_runtime::ingest::repatch::RECORD).is_file() {
+    if path.join(vitaslop_ingest::repatch::RECORD).is_file() {
         return Ok(path.to_path_buf());
     }
-    let manifest = std::fs::read_to_string(game.join(vitaslop_runtime::ingest::pipeline::DUMP_MANIFEST))
+    let manifest = std::fs::read_to_string(game.join(vitaslop_ingest::pipeline::DUMP_MANIFEST))
         .map_err(|e| format!("the game at {} has no dump manifest to name its title ({e})", game.display()))?;
     let id = manifest
         .lines()
         .find_map(|l| l.strip_prefix("content_id="))
-        .and_then(vitaslop_runtime::ingest::addcont::title_id)
+        .and_then(vitaslop_ingest::addcont::title_id)
         .ok_or("the game's dump manifest names no title id")?
         .to_string();
     let mut dest = game.as_os_str().to_owned();

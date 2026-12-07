@@ -4171,6 +4171,8 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vitaslop-frontend",
+ "vitaslop-gpu",
+ "vitaslop-ingest",
  "vitaslop-native",
  "vitaslop-platform",
  "vitaslop-runtime",
@@ -4220,6 +4222,8 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vitaslop-frontend",
+ "vitaslop-gpu",
+ "vitaslop-ingest",
  "vitaslop-loader",
  "vitaslop-native",
  "vitaslop-platform",
@@ -4237,6 +4241,18 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "vitaslop-gpu"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "pollster 1.0.1",
+ "tracing",
+ "vitaslop-gxp-shader",
+ "vitaslop-platform",
+ "wgpu",
 ]
 
 [[package]]
@@ -4270,6 +4286,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "vitaslop-ingest"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "cbc",
+ "cmac",
+ "ctr",
+ "hmac",
+ "miniz_oxide 0.8.9",
+ "sha1",
+ "sha2",
+ "tracing",
+ "vitaslop-loader",
+]
+
+[[package]]
 name = "vitaslop-loader"
 version = "0.1.0"
 dependencies = [
@@ -4283,7 +4315,9 @@ dependencies = [
  "pollster 1.0.1",
  "tracing",
  "tracing-subscriber",
+ "vitaslop-gpu",
  "vitaslop-gxp-shader",
+ "vitaslop-ingest",
  "vitaslop-loader",
  "vitaslop-platform",
  "vitaslop-runtime",
@@ -4298,13 +4332,10 @@ name = "vitaslop-platform"
 version = "0.1.0"
 dependencies = [
  "dlmalloc",
- "js-sys",
- "pollster 1.0.1",
  "tracing",
  "vitaslop-aac",
  "vitaslop-gxp-shader",
  "vitaslop-h264",
- "wgpu",
 ]
 
 [[package]]
@@ -4322,19 +4353,13 @@ dependencies = [
 name = "vitaslop-runtime"
 version = "0.1.0"
 dependencies = [
- "aes",
- "cbc",
- "cmac",
- "ctr",
- "hmac",
  "miniz_oxide 0.8.9",
- "sha1",
- "sha2",
  "skrifa 0.45.0",
  "tracing",
  "vitaslop-atrac9",
  "vitaslop-gxp-shader",
  "vitaslop-hostcall",
+ "vitaslop-ingest",
  "vitaslop-loader",
  "vitaslop-platform",
  "vitaslop-transpiler",
@@ -4368,7 +4393,9 @@ dependencies = [
  "vitaslop-conformance-harness",
  "vitaslop-conformance-suite-arm",
  "vitaslop-frontend",
+ "vitaslop-gpu",
  "vitaslop-h264",
+ "vitaslop-ingest",
  "vitaslop-loader",
  "vitaslop-platform",
  "vitaslop-playbook",

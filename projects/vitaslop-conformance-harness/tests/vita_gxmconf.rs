@@ -34,7 +34,7 @@ use std::rc::Rc;
 
 use vitaslop_loader as loader;
 use vitaslop_native::{DeterministicWorld, GeneralRenderer, HostAbi, VitaEnv, Vm};
-use vitaslop_runtime::render::{render_scene, Framebuffer};
+use vitaslop_runtime::software_rasterizer::{render_scene, Framebuffer};
 
 const GXMCONF: &[u8] =
     include_bytes!("../../vitaslop-conformance-suite-vita/gxmconf-src/gxmconf.velf");
@@ -470,7 +470,7 @@ fn a_blend_combines_the_source_with_the_destination() {
 ///
 /// The guest sets `[xOff 32, xScale 32, yOff 64, yScale -64, zOff 0.5, zScale 0.5]` and the
 /// capture carried it faithfully all along - `what_the_capture_holds_per_scene` prints exactly
-/// those six numbers. Both paths then painted all 16,384 pixels: `render.rs::project` mapped an
+/// those six numbers. Both paths then painted all 16,384 pixels: `software_rasterizer.rs::project` mapped an
 /// `Space::Ndc` vertex straight onto the full target and read the viewport only to INFER a
 /// target extent, while the GPU's fixed-function arm passed the whole attachment on the
 /// reasoning that that path "packs its own screen-space geometry and has never carried a

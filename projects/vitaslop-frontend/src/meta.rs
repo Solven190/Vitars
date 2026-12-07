@@ -60,7 +60,7 @@ pub struct AddonMeta {
     pub disabled: bool,
 }
 
-/// The record kept beside a title's rePatch overlay (see `vitaslop_runtime::ingest::repatch`),
+/// The record kept beside a title's rePatch overlay (see `vitaslop_ingest::repatch`),
 /// written last. One per title; turned off, replaced or removed without touching the title.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default, rename_all = "camelCase")]

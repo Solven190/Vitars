@@ -34,7 +34,7 @@ use gfx::Gfx;
 use jni_bridge::{AndroidWorld, SharedInput};
 
 /// Fuel units per scheduler quantum, matching the desktop retail value
-/// (`vitaslop_runtime::host::QUANTUM_FUEL`).
+/// (`vitaslop_runtime::host_calls::QUANTUM_FUEL`).
 const QUANTUM_FUEL: u64 = 5_000_000;
 
 /// Rounds per `run_frames` chunk. The wall-clock budget is checked between chunks

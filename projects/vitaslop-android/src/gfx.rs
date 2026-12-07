@@ -12,8 +12,10 @@ use std::sync::{Arc, Mutex};
 
 use pollster::block_on;
 use vitaslop_native::{GeneralRenderer, apply_rtt_writebacks};
-use vitaslop_platform::gpu::{depth_format, device_limits, note_device_error, wanted_features};
-use vitaslop_platform::present_scale::Scaler;
+use vitaslop_gpu::{
+    depth_format, device_limits, note_device_error, wanted_features,
+};
+use vitaslop_gpu::present_scale::Scaler;
 use vitaslop_runtime::capture::Scene;
 
 // Background clear, matching the desktop shell and the browser path.

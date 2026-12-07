@@ -26,9 +26,13 @@ aac = ["vitaslop-platform/aac"]
 [dependencies]
 vitaslop-native = { path = "../vitaslop-native" }
 vitaslop-transpiler = { path = "../vitaslop-transpiler" }
-vitaslop-platform = { path = "../vitaslop-platform", features = ["gpu"] }
+vitaslop-platform = { path = "../vitaslop-platform" }
+vitaslop-gpu = { path = "../vitaslop-gpu" }
 vitaslop-frontend = { path = "../vitaslop-frontend" }
 vitaslop-runtime = { path = "../vitaslop-runtime" }
+# ROM ingestion (container decrypt, stream import) - a new direct dependency:
+# the Android import path used to reach it through the runtime.
+vitaslop-ingest = { path = "../vitaslop-ingest" }
 wgpu = { workspace = true }
 pollster = { workspace = true }
 tracing = { workspace = true }

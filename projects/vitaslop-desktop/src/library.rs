@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex};
 
 use vitaslop_frontend::meta::{AddonMeta, RepatchMeta, TitleMeta};
 use vitaslop_frontend::settings::{self, Settings};
-use vitaslop_runtime::ingest::stream::{self, ByteSource, DumpSink};
-use vitaslop_runtime::ingest::Error;
+use vitaslop_ingest::stream::{self, ByteSource, DumpSink};
+use vitaslop_ingest::Error;
 
 pub fn home() -> PathBuf {
     if let Some(h) = std::env::var_os("VITASLOP_HOME") {
@@ -52,7 +52,7 @@ pub fn title_dir(id: &str) -> PathBuf {
 pub fn addons_dir(id: &str) -> PathBuf {
     home().join("addons").join(id)
 }
-/// Where a title's rePatch overlay lives (see `vitaslop_runtime::ingest::repatch`).
+/// Where a title's rePatch overlay lives (see `vitaslop_ingest::repatch`).
 pub fn repatch_dir(id: &str) -> PathBuf {
     home().join("repatch").join(id)
 }
@@ -155,13 +155,13 @@ pub fn gamedata_bundle(profile: &str) -> Vec<u8> {
         .into_iter()
         .filter_map(|id| fs::read(gamedata_path(profile, &id)).ok().map(|b| (format!("{id}.zip"), b)))
         .collect();
-    vitaslop_runtime::ingest::zip::write_zip(&entries)
+    vitaslop_ingest::zip::write_zip(&entries)
 }
 
 /// The `<TITLE_ID>.zip` entries of a bundle, each checked to parse.
 pub fn read_gamedata_bundle(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
-    use vitaslop_runtime::ingest::vfs::Vfs;
-    let vfs = vitaslop_runtime::ingest::zip::read_zip(bytes).map_err(|e| e.to_string())?;
+    use vitaslop_ingest::vfs::Vfs;
+    let vfs = vitaslop_ingest::zip::read_zip(bytes).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for name in vfs.list() {
         let Some(id) = name.strip_suffix(".zip").filter(|id| valid_profile(id)) else { continue };
@@ -378,7 +378,7 @@ pub fn import_addon_from(id: &str, src: DirSource, progress: &Arc<Mutex<ImportPr
         return Err("this pkg has no work.bin and none was found beside it".into());
     }
     let cid = p.content_id.clone().unwrap_or_default();
-    let name = vitaslop_runtime::ingest::addcont::dir_name(&cid)
+    let name = vitaslop_ingest::addcont::dir_name(&cid)
         .ok_or_else(|| format!("content id {cid:?} names no add-on directory"))?
         .to_string();
     progress.lock().unwrap().probe = Some(ProbeCard {
@@ -424,7 +424,7 @@ pub fn import_addon_from(id: &str, src: DirSource, progress: &Arc<Mutex<ImportPr
 
 /// `id`'s rePatch overlay, if one finished importing.
 pub fn read_repatch(id: &str) -> Option<RepatchMeta> {
-    let s = fs::read_to_string(repatch_dir(id).join(vitaslop_runtime::ingest::repatch::RECORD)).ok()?;
+    let s = fs::read_to_string(repatch_dir(id).join(vitaslop_ingest::repatch::RECORD)).ok()?;
     let m: RepatchMeta = serde_json::from_str(&s).ok()?;
     (m.title_id == id).then_some(m)
 }
@@ -449,7 +449,7 @@ pub fn remove_repatch(id: &str) -> std::io::Result<()> {
 }
 
 fn write_repatch_record(dir: &Path, m: &RepatchMeta) -> Result<(), String> {
-    let path = dir.join(vitaslop_runtime::ingest::repatch::RECORD);
+    let path = dir.join(vitaslop_ingest::repatch::RECORD);
     fs::write(path, serde_json::to_string_pretty(m).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
 }
 
@@ -472,12 +472,12 @@ pub fn import_repatch_from(id: &str, src: DirSource, source: &str, progress: &Ar
 /// What the library holds for `id` - its `app0:` top level and installed add-ons - for placing an
 /// overlay's files (see `repatch::GameIndex`). Empty, and so unchecked, for a title the library
 /// does not have (`--repatch` beside `--game <dir>`).
-fn repatch_game(id: &str) -> vitaslop_runtime::ingest::repatch::GameIndex {
+fn repatch_game(id: &str) -> vitaslop_ingest::repatch::GameIndex {
     let top: Vec<String> = fs::read_dir(title_dir(id).join("files"))
         .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
         .unwrap_or_default();
     let addons: Vec<String> = list_addons(id).into_iter().map(|a| a.dir).collect();
-    vitaslop_runtime::ingest::repatch::GameIndex::new(top.iter().map(String::as_str), addons.iter().map(String::as_str))
+    vitaslop_ingest::repatch::GameIndex::new(top.iter().map(String::as_str), addons.iter().map(String::as_str))
 }
 
 /// [`import_repatch_from`] into any directory `dest` (what `--repatch` does with a folder that
@@ -499,7 +499,7 @@ pub fn import_repatch_into(id: &str, src: DirSource, source: &str, dest: &Path, 
             g.total = pr.total;
         };
         // A desktop folder pick lists paths below the folder, so there is no picked root to drop.
-        let got = vitaslop_runtime::ingest::repatch::import(Rc::new(src), id, false, &repatch_game(id), &mut sink, &mut report)?;
+        let got = vitaslop_ingest::repatch::import(Rc::new(src), id, false, &repatch_game(id), &mut sink, &mut report)?;
         let meta = RepatchMeta {
             title_id: id.to_string(),
             source: source.to_string(),

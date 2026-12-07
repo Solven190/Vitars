@@ -17,7 +17,7 @@ use std::rc::Rc;
 use vitaslop_loader as loader;
 use vitaslop_native::{DeterministicWorld, GeneralRenderer, HostAbi, VitaEnv, Vm};
 use vitaslop_runtime::capture::Scene;
-use vitaslop_runtime::render::Framebuffer;
+use vitaslop_runtime::software_rasterizer::Framebuffer;
 
 const GXMCONF: &[u8] =
     include_bytes!("../../vitaslop-conformance-suite-vita/gxmconf-src/gxmconf.velf");

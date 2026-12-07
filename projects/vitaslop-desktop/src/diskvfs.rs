@@ -24,9 +24,9 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use vitaslop_runtime::host::{vfs_key, FileBacking};
-use vitaslop_runtime::ingest::Error;
-use vitaslop_runtime::ingest::vfs::Vfs;
+use vitaslop_runtime::host_calls::{vfs_key, FileBacking};
+use vitaslop_ingest::Error;
+use vitaslop_ingest::vfs::Vfs;
 
 /// Every file under `root`, as `(slash-joined relative path, absolute path)`.
 fn walk(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {

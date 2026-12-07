@@ -22,13 +22,16 @@ vitaslop-native = { path = "../vitaslop-native" }
 # Playbook runs under `--headless` (`--playbook`, `--tape`, `--discover`).
 vitaslop-playbook = { path = "../vitaslop-playbook" }
 vitaslop-loader = { path = "../vitaslop-loader" }
+# ROM ingestion (container decrypt, rePatch, zip/vfs) for the library and retail boot.
+vitaslop-ingest = { path = "../vitaslop-ingest" }
 vitaslop-runtime = { path = "../vitaslop-runtime" }
 # The settings schema, input maps and title record shared with the browser front end.
 vitaslop-frontend = { path = "../vitaslop-frontend" }
 # The shared cube pipeline (WGSL + per-draw encoding). The `gpu` feature pulls the
 # wgpu-backed CubeRenderer this window presents through, the same one the browser
 # canvas and the native headless oracle use.
-vitaslop-platform = { path = "../vitaslop-platform", features = ["gpu", "video", "aac"] }
+vitaslop-platform = { path = "../vitaslop-platform", features = ["video", "aac"] }
+vitaslop-gpu = { path = "../vitaslop-gpu" }
 # Installs the fmt/EnvFilter subscriber so the runtime's `tracing` diagnostics
 # surface via RUST_LOG (e.g. vitaslop::io=trace).
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

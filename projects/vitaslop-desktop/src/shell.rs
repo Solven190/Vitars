@@ -36,7 +36,7 @@ use crate::library::{self, ImportProgress};
 use crate::navpad::{Dir, NavPad};
 use crate::retail::{DesktopInput, GameDraw, RetailGfx, RetailGuest, SharedInput};
 use crate::session::{Session, Stats};
-use crate::vitapic;
+use crate::controller_diagram;
 
 // The browser front end's palette (`web/app.css` `:root`), so the two read as one product.
 pub(crate) const BG: Color32 = Color32::from_rgb(0x0b, 0x0b, 0x12);
@@ -188,14 +188,14 @@ pub(crate) struct Shell {
     /// The outcome of the last thing the menu did (a copy, a save, a remap), shown in it.
     menu_note: Option<String>,
     /// Which binding the menu's controller picture shows and captures.
-    menu_ctl: vitapic::Mode,
+    menu_ctl: controller_diagram::Mode,
     stats: Option<Stats>,
     /// A key or pad button being captured for a binding - see `crate::bindings`.
     capture: Option<Capture>,
     /// The on-screen controls' mouse grab - see `touchpad`.
     touchpad: touchpad::PadState,
     /// Which binding the settings page's controller picture shows and captures.
-    settings_ctl: vitapic::Mode,
+    settings_ctl: controller_diagram::Mode,
     import: Option<Arc<Mutex<ImportProgress>>>,
     import_tab: ImportTab,
     pick_pkg: Option<PathBuf>,
@@ -542,11 +542,11 @@ impl Shell {
             menu_open: false,
             menu_ask: None,
             menu_note: None,
-            menu_ctl: vitapic::Mode::Keyboard,
+            menu_ctl: controller_diagram::Mode::Keyboard,
             stats: None,
             capture: None,
             touchpad: touchpad::PadState::default(),
-            settings_ctl: vitapic::Mode::Keyboard,
+            settings_ctl: controller_diagram::Mode::Keyboard,
             import: None,
             import_tab: ImportTab::default(),
             pick_pkg: None,
@@ -1658,7 +1658,7 @@ impl Shell {
     }
 
     /// The title page's rePatch card: the overlay laid over this title, its switch, and adding
-    /// or removing one. See `vitaslop_runtime::ingest::repatch`.
+    /// or removing one. See `vitaslop_ingest::repatch`.
     fn ui_repatch_card(&mut self, ui: &mut egui::Ui, id: &str) {
         // A finished import reports here and drops the cached record.
         if let Some((for_id, p)) = self.repatch_import.as_ref()
@@ -1873,13 +1873,13 @@ impl Shell {
                     }
                 });
                 seg(ui, &mut self.settings_ctl);
-                ui.label(RichText::new(if self.settings_ctl == vitapic::Mode::Gamepad {
+                ui.label(RichText::new(if self.settings_ctl == controller_diagram::Mode::Gamepad {
                     "Click a control on the picture, then press the controller button for it (or pick it from the list). Standard layout positions: south is the bottom face button (A or Cross), east the right one (B or Circle)."
                 } else {
                     "Click a control on the picture, then press the key for it."
                 }).color(DIM));
                 let listening = self.capture.filter(|c| !c.live).map(|c| c.button);
-                capture = vitapic::show(ui, &d.s.keyboard, &d.s.gamepad, self.settings_ctl, listening, 760.0);
+                capture = controller_diagram::show(ui, &d.s.keyboard, &d.s.gamepad, self.settings_ctl, listening, 760.0);
                 ui.horizontal(|ui| {
                     if ui.add(egui::Button::new(bold("Reset to defaults")).small()).clicked() {
                         reset_controls = true;
@@ -1952,7 +1952,7 @@ impl Shell {
         let id = d.title_id.clone();
         self.draft = Some(d);
         if let Some(b) = capture {
-            let kind = if self.settings_ctl == vitapic::Mode::Gamepad { Kind::Gamepad } else { Kind::Keyboard };
+            let kind = if self.settings_ctl == controller_diagram::Mode::Gamepad { Kind::Gamepad } else { Kind::Keyboard };
             self.begin_capture(b, kind, false);
         }
         if save {
@@ -2393,11 +2393,11 @@ fn nav_link(ui: &mut egui::Ui, text: &str, current: bool) -> egui::Response {
 }
 
 /// The browser's `.seg`: the Keyboard / Gamepad switch over the controller picture.
-pub(crate) fn seg(ui: &mut egui::Ui, mode: &mut vitapic::Mode) {
+pub(crate) fn seg(ui: &mut egui::Ui, mode: &mut controller_diagram::Mode) {
     egui::Frame::new().stroke(egui::Stroke::new(1.0, EDGE)).corner_radius(8).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            for (m, label) in [(vitapic::Mode::Keyboard, "Keyboard"), (vitapic::Mode::Gamepad, "Gamepad")] {
+            for (m, label) in [(controller_diagram::Mode::Keyboard, "Keyboard"), (controller_diagram::Mode::Gamepad, "Gamepad")] {
                 let on = *mode == m;
                 let b = egui::Button::new(bold(label).size(13.0).color(if on { ACCENT_INK } else { DIM }))
                     .fill(if on { ACCENT } else { Color32::TRANSPARENT })
