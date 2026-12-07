@@ -109,4 +109,63 @@ class SettingsStore(private val filesDir: File) {
     }
 
     fun toJson(settings: Settings): String = gson.toJson(settings)
+
+    // Persist the edited settings: global save, or a per-title patch diff.
+    fun persist(titleId: String?, global: Settings, current: Settings) {
+        if (titleId == null) {
+            saveGlobal(current)
+            return
+        }
+        val patch = SettingsPatch(
+            pauseOnBlur = current.pauseOnBlur.takeIf { it != global.pauseOnBlur },
+            showFps = current.showFps.takeIf { it != global.showFps },
+            scaling = current.scaling.takeIf { it != global.scaling },
+            stickDeadzone = current.stickDeadzone.takeIf { it != global.stickDeadzone },
+            rearTouch = current.rearTouch.takeIf { it != global.rearTouch },
+            profile = current.profile.takeIf { it != global.profile },
+            pad = current.pad.takeIf { it != global.pad },
+            fastForward = current.fastForward.takeIf { it != global.fastForward },
+            debugCapture = current.debugCapture.takeIf { it != global.debugCapture },
+            consoleNotes = current.consoleNotes.takeIf { it != global.consoleNotes }
+        )
+        savePatch(titleId, patch)
+    }
+}
+
+// UI-only preferences: kept apart from the engine settings JSON.
+data class UiPrefs(
+    @SerializedName("libraryView") val libraryView: String = "grid",
+    @SerializedName("hudPosition") val hudPosition: String = "topCenter",
+    @SerializedName("hudLayout") val hudLayout: String = "horizontal"
+)
+
+class UiPrefsStore(private val filesDir: File) {
+    private val gson = Gson()
+
+    fun load(): UiPrefs {
+        val file = File(filesDir, "ui_prefs.json")
+        if (!file.exists()) return UiPrefs()
+        return try {
+            gson.fromJson(file.readText(), UiPrefs::class.java) ?: UiPrefs()
+        } catch (e: Exception) {
+            UiPrefs()
+        }
+    }
+
+    fun save(prefs: UiPrefs) {
+        File(filesDir, "ui_prefs.json").writeText(gson.toJson(prefs))
+    }
+}
+
+// Theme choice: preset name, kept apart from engine settings.
+class ThemeStore(private val filesDir: File) {
+    fun load(): String {
+        val file = File(filesDir, "theme.txt")
+        if (!file.exists()) return "CHRISTMAS"
+        return file.readText().trim().takeIf { it.isNotEmpty() } ?: "CHRISTMAS"
+    }
+
+    fun save(name: String) {
+        File(filesDir, "theme.txt").writeText(name)
+    }
 }

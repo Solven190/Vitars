@@ -6,6 +6,7 @@
 
 mod audio;
 mod gfx;
+mod import;
 mod jni_bridge;
 
 use std::ffi::c_void;
@@ -256,7 +257,10 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeBoot(
     sched.host().state.audio = Box::new(JniAudioSink::new(audio_ring));
     install_completion_hook(&mut sched, renderer.clone());
     // Saves restore before the guest runs; a corrupt container fails the boot.
-    let sfo = std::fs::read(format!("{game_dir}/sce_sys/param.sfo")).ok();
+    // An imported title stores param.sfo under files/, a raw dump at the root.
+    let sfo = std::fs::read(format!("{game_dir}/sce_sys/param.sfo"))
+        .or_else(|_| std::fs::read(format!("{game_dir}/files/sce_sys/param.sfo")))
+        .ok();
     let (title, _from_sfo) = SaveStore::title_for(&game_dir, sfo.as_deref());
     let mut save = SaveStore::new(std::path::Path::new(&save_root), &title);
     match save.restore(&mut sched.host().state) {
@@ -734,4 +738,53 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeLastE
     let message = state.last_error.clone();
     drop(state);
     new_string(&mut env, &message)
+}
+
+/// Import a picked title into the library, writing a dump tree the boot
+/// path mounts. Returns JSON `{"titleId","title","appVersion","bytes"}` on
+/// success, empty string on failure (see `nativeLastError`). `work_bin` is
+/// the licence path for a `.pkg`, empty otherwise.
+///
+/// # Safety
+///
+/// Called by the JVM through JNI with valid arguments: `env` is the JNI
+/// environment of the calling thread, and every object argument is a valid
+/// reference of its declared type.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeImport<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    source_path: JString<'local>,
+    work_bin: JString<'local>,
+    library_root: JString<'local>,
+) -> JString<'local> {
+    let source = read_string(&mut env, &source_path);
+    let work = read_string(&mut env, &work_bin);
+    let root = read_string(&mut env, &library_root);
+    let result = import::run_import(
+        std::path::Path::new(&source),
+        if work.is_empty() {
+            None
+        } else {
+            Some(std::path::Path::new(&work))
+        },
+        std::path::Path::new(&root),
+    );
+    match result {
+        Ok(imported) => {
+            let json = serde_json::json!({
+                "titleId": imported.title_id,
+                "title": imported.title,
+                "appVersion": imported.app_version,
+                "bytes": imported.bytes,
+            })
+            .to_string();
+            new_string(&mut env, &json)
+        }
+        Err(message) => {
+            let mut state = lock_bridge();
+            set_error(&mut state, format!("import: {message}"));
+            new_string(&mut env, "")
+        }
+    }
 }

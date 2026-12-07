@@ -9,7 +9,8 @@ data class TitleInfo(
     @SerializedName("titleId") val titleId: String,
     @SerializedName("title") val title: String,
     @SerializedName("appVersion") val appVersion: String = "",
-    @SerializedName("bytes") val bytes: Long = 0
+    @SerializedName("bytes") val bytes: Long = 0,
+    @SerializedName("coverPath") val coverPath: String? = null
 )
 
 // Library store: library/<TITLE_ID>/meta.json, saves kept under saves/.
@@ -51,12 +52,25 @@ class LibraryStore(private val filesDir: File) {
         return out
     }
 
-    fun addTitle(titleId: String, title: String): TitleInfo {
+    fun addTitle(titleId: String, title: String, appVersion: String = "", bytes: Long = 0): TitleInfo {
         val dir = gameDir(titleId)
         if (!dir.exists()) dir.mkdirs()
-        val info = TitleInfo(titleId = titleId, title = title)
+        val icon = File(dir, "icon0.png")
+        val info = TitleInfo(
+            titleId = titleId,
+            title = title,
+            appVersion = appVersion,
+            bytes = bytes,
+            coverPath = if (icon.exists()) icon.absolutePath else null
+        )
         File(dir, "meta.json").writeText(gson.toJson(info))
         return info
+    }
+
+    // Cover art file for a title, when the import wrote one.
+    fun coverFile(titleId: String): File? {
+        val icon = File(gameDir(titleId), "icon0.png")
+        return if (icon.exists()) icon else null
     }
 
     fun removeTitle(titleId: String) {

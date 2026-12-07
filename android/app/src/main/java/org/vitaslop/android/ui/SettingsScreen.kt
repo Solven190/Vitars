@@ -1,17 +1,47 @@
 package org.vitaslop.android.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.material.Button
-import androidx.compose.material.Scaffold
-import androidx.compose.material.Slider
-import androidx.compose.material.Switch
-import androidx.compose.material.Text
-import androidx.compose.material.TopAppBar
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.VideogameAsset
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -19,110 +49,515 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import org.vitaslop.android.R
 import org.vitaslop.android.data.Settings
-import org.vitaslop.android.data.SettingsPatch
 import org.vitaslop.android.data.SettingsStore
-import org.vitaslop.android.data.effective
+import org.vitaslop.android.data.UiPrefsStore
+import org.vitaslop.android.ui.theme.AppThemeEnum
+import org.vitaslop.android.ui.theme.GlassDialogPanel
+import org.vitaslop.android.ui.theme.GlassSurface
+import org.vitaslop.android.ui.theme.LocalGlassColors
 
-// Settings: General / Controls / Advanced tabs as rows; per-title patch when titleId is set.
+// Settings row: searchable label + content.
+private data class SettingRowDef(val search: String, val content: @Composable () -> Unit)
+
+// Settings: category chips, glass cards, whole-row dialogs. Per-title patch when titleId is set.
 @Composable
 fun SettingsScreen(
     store: SettingsStore,
+    uiPrefsStore: UiPrefsStore,
     titleId: String?,
+    themeName: String,
+    onThemeChange: (String) -> Unit,
     onBack: () -> Unit
 ) {
     val global = remember { store.loadGlobal() }
-    val patch = remember(titleId) { titleId?.let { store.loadPatch(it) } }
-    var current by remember { mutableStateOf(global.effective(patch)) }
+    var current by remember { mutableStateOf(global.effective(store.loadPatch(titleId))) }
     var tab by remember { mutableStateOf(0) }
+    var searching by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    var uiPrefs by remember { mutableStateOf(uiPrefsStore.load()) }
     val isPerTitle = titleId != null
+    val scheme = MaterialTheme.colorScheme
 
     fun save() {
-        if (isPerTitle) {
-            val base = global
-            val newPatch = SettingsPatch(
-                pauseOnBlur = current.pauseOnBlur.takeIf { it != base.pauseOnBlur },
-                showFps = current.showFps.takeIf { it != base.showFps },
-                scaling = current.scaling.takeIf { it != base.scaling },
-                stickDeadzone = current.stickDeadzone.takeIf { it != base.stickDeadzone },
-                rearTouch = current.rearTouch.takeIf { it != base.rearTouch },
-                profile = current.profile.takeIf { it != base.profile },
-                pad = current.pad.takeIf { it != base.pad },
-                fastForward = current.fastForward.takeIf { it != base.fastForward },
-                debugCapture = current.debugCapture.takeIf { it != base.debugCapture },
-                consoleNotes = current.consoleNotes.takeIf { it != base.consoleNotes }
-            )
-            store.savePatch(titleId!!, newPatch)
-        } else {
-            store.saveGlobal(current)
-        }
+        store.persist(titleId, global, current)
         onBack()
     }
 
+    val scalingOptions = listOf(
+        "fit" to stringResource(R.string.scaling_fit),
+        "integer" to stringResource(R.string.scaling_integer),
+        "stretch" to stringResource(R.string.scaling_stretch)
+    )
+    val viewOptions = listOf(
+        "grid" to stringResource(R.string.library_view_grid),
+        "list" to stringResource(R.string.library_view_list)
+    )
+    val hudPositionOptions = listOf(
+        "topStart" to stringResource(R.string.hud_top_start),
+        "topCenter" to stringResource(R.string.hud_top_center),
+        "topEnd" to stringResource(R.string.hud_top_end),
+        "bottomStart" to stringResource(R.string.hud_bottom_start),
+        "bottomCenter" to stringResource(R.string.hud_bottom_center),
+        "bottomEnd" to stringResource(R.string.hud_bottom_end)
+    )
+    val hudLayoutOptions = listOf(
+        "horizontal" to stringResource(R.string.hud_horizontal),
+        "vertical" to stringResource(R.string.hud_vertical)
+    )
+
+    val categories = listOf(
+        Triple(stringResource(R.string.general), Icons.Filled.Settings, listOf(
+            SettingRowDef(stringResource(R.string.pause_on_blur)) {
+                SwitchRow(
+                    label = stringResource(R.string.pause_on_blur),
+                    checked = current.pauseOnBlur,
+                    differs = isPerTitle && current.pauseOnBlur != global.pauseOnBlur,
+                    onChange = { current = current.copy(pauseOnBlur = it) }
+                )
+            },
+            SettingRowDef(stringResource(R.string.show_fps)) {
+                SwitchRow(
+                    label = stringResource(R.string.show_fps),
+                    description = stringResource(R.string.show_fps_desc),
+                    checked = current.showFps,
+                    differs = isPerTitle && current.showFps != global.showFps,
+                    onChange = { current = current.copy(showFps = it) }
+                )
+            },
+            SettingRowDef(stringResource(R.string.scaling)) {
+                SelectionRow(
+                    label = stringResource(R.string.scaling),
+                    valueLabel = scalingOptions.firstOrNull { it.first == current.scaling }?.second ?: current.scaling,
+                    options = scalingOptions,
+                    selected = current.scaling,
+                    differs = isPerTitle && current.scaling != global.scaling,
+                    onSelect = { current = current.copy(scaling = it) }
+                )
+            }
+        )),
+        Triple(stringResource(R.string.controls), Icons.Filled.VideogameAsset, listOf(
+            SettingRowDef(stringResource(R.string.stick_deadzone)) {
+                SliderRow(
+                    label = stringResource(R.string.stick_deadzone),
+                    value = current.stickDeadzone,
+                    valueRange = 0f..0.5f,
+                    valueText = "%.2f".format(current.stickDeadzone),
+                    differs = isPerTitle && current.stickDeadzone != global.stickDeadzone,
+                    onChange = { current = current.copy(stickDeadzone = it) }
+                )
+            },
+            SettingRowDef(stringResource(R.string.rear_touch)) {
+                SwitchRow(
+                    label = stringResource(R.string.rear_touch),
+                    checked = current.rearTouch,
+                    differs = isPerTitle && current.rearTouch != global.rearTouch,
+                    onChange = { current = current.copy(rearTouch = it) }
+                )
+            },
+            SettingRowDef(stringResource(R.string.pad_opacity)) {
+                SliderRow(
+                    label = stringResource(R.string.pad_opacity),
+                    value = current.pad.opacity,
+                    valueRange = 0.05f..1f,
+                    valueText = "%.2f".format(current.pad.opacity),
+                    differs = isPerTitle && current.pad.opacity != global.pad.opacity,
+                    onChange = { current = current.copy(pad = current.pad.copy(opacity = it)) }
+                )
+            },
+            SettingRowDef(stringResource(R.string.pad_scale)) {
+                SliderRow(
+                    label = stringResource(R.string.pad_scale),
+                    value = current.pad.scale,
+                    valueRange = 0.5f..2f,
+                    valueText = "%.2f".format(current.pad.scale),
+                    differs = isPerTitle && current.pad.scale != global.pad.scale,
+                    onChange = { current = current.copy(pad = current.pad.copy(scale = it)) }
+                )
+            },
+            SettingRowDef(stringResource(R.string.pad_vibrate)) {
+                SwitchRow(
+                    label = stringResource(R.string.pad_vibrate),
+                    checked = current.pad.vibrate,
+                    differs = isPerTitle && current.pad.vibrate != global.pad.vibrate,
+                    onChange = { current = current.copy(pad = current.pad.copy(vibrate = it)) }
+                )
+            }
+        )),
+        Triple(stringResource(R.string.advanced), Icons.Filled.Tune, listOf(
+            SettingRowDef(stringResource(R.string.debug_capture)) {
+                SwitchRow(
+                    label = stringResource(R.string.debug_capture),
+                    checked = current.debugCapture,
+                    differs = isPerTitle && current.debugCapture != global.debugCapture,
+                    onChange = { current = current.copy(debugCapture = it) }
+                )
+            },
+            SettingRowDef(stringResource(R.string.console_notes)) {
+                SwitchRow(
+                    label = stringResource(R.string.console_notes),
+                    checked = current.consoleNotes,
+                    differs = isPerTitle && current.consoleNotes != global.consoleNotes,
+                    onChange = { current = current.copy(consoleNotes = it) }
+                )
+            },
+            SettingRowDef(stringResource(R.string.profile)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(stringResource(R.string.profile), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                    Text(current.profile, style = MaterialTheme.typography.bodyMedium, color = scheme.primary)
+                }
+            }
+        )),
+        Triple(stringResource(R.string.interface_title), Icons.Filled.Dashboard, listOf(
+            SettingRowDef(stringResource(R.string.theme)) {
+                ThemeSwatchGrid(themeName = themeName, onThemeChange = onThemeChange)
+            },
+            SettingRowDef(stringResource(R.string.library_view)) {
+                SelectionRow(
+                    label = stringResource(R.string.library_view),
+                    valueLabel = viewOptions.firstOrNull { it.first == uiPrefs.libraryView }?.second ?: uiPrefs.libraryView,
+                    options = viewOptions,
+                    selected = uiPrefs.libraryView,
+                    differs = false,
+                    onSelect = {
+                        uiPrefs = uiPrefs.copy(libraryView = it)
+                        uiPrefsStore.save(uiPrefs)
+                    }
+                )
+            },
+            SettingRowDef(stringResource(R.string.hud_position)) {
+                SelectionRow(
+                    label = stringResource(R.string.hud_position),
+                    valueLabel = hudPositionOptions.firstOrNull { it.first == uiPrefs.hudPosition }?.second ?: uiPrefs.hudPosition,
+                    options = hudPositionOptions,
+                    selected = uiPrefs.hudPosition,
+                    differs = false,
+                    onSelect = {
+                        uiPrefs = uiPrefs.copy(hudPosition = it)
+                        uiPrefsStore.save(uiPrefs)
+                    }
+                )
+            },
+            SettingRowDef(stringResource(R.string.hud_layout)) {
+                SelectionRow(
+                    label = stringResource(R.string.hud_layout),
+                    valueLabel = hudLayoutOptions.firstOrNull { it.first == uiPrefs.hudLayout }?.second ?: uiPrefs.hudLayout,
+                    options = hudLayoutOptions,
+                    selected = uiPrefs.hudLayout,
+                    differs = false,
+                    onSelect = {
+                        uiPrefs = uiPrefs.copy(hudLayout = it)
+                        uiPrefsStore.save(uiPrefs)
+                    }
+                )
+            }
+        ))
+    )
+
     Scaffold(
-        topBar = { TopAppBar(title = { Text(if (isPerTitle) stringResource(R.string.settings_title) else stringResource(R.string.settings)) }) }
+        containerColor = Color.Transparent,
+        topBar = {
+            TopAppBar(
+                title = {
+                    if (searching) {
+                        TextField(
+                            value = query,
+                            onValueChange = { query = it },
+                            placeholder = { Text(stringResource(R.string.search)) },
+                            singleLine = true,
+                            colors = TextFieldDefaults.colors(
+                                focusedContainerColor = Color.Transparent,
+                                unfocusedContainerColor = Color.Transparent,
+                                disabledContainerColor = Color.Transparent,
+                                focusedIndicatorColor = Color.Transparent,
+                                unfocusedIndicatorColor = Color.Transparent
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    } else {
+                        Text(if (isPerTitle) stringResource(R.string.settings_title) else stringResource(R.string.settings))
+                    }
+                },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(24.dp))
+                    }
+                },
+                actions = {
+                    IconButton(onClick = {
+                        searching = !searching
+                        if (!searching) query = ""
+                    }) {
+                        Icon(if (searching) Icons.Filled.Close else Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(24.dp))
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent)
+            )
+        }
     ) { padding ->
-        LazyColumn(modifier = Modifier.fillMaxSize().padding(padding).padding(16.dp)) {
+        LazyColumn(modifier = Modifier.fillMaxSize().padding(padding)) {
             item {
-                Row {
-                    Button(onClick = { tab = 0 }) { Text(stringResource(R.string.general)) }
-                    Button(onClick = { tab = 1 }) { Text(stringResource(R.string.controls)) }
-                    Button(onClick = { tab = 2 }) { Text(stringResource(R.string.advanced)) }
-                }
-            }
-            if (tab == 0) {
-                item { SwitchRow(stringResource(R.string.pause_on_blur), current.pauseOnBlur) { current = current.copy(pauseOnBlur = it) } }
-                item { SwitchRow(stringResource(R.string.show_fps), current.showFps) { current = current.copy(showFps = it) } }
-                item {
-                    Text(stringResource(R.string.scaling) + ": " + current.scaling)
-                    Row {
-                        Button(onClick = { current = current.copy(scaling = "fit") }) { Text(stringResource(R.string.scaling_fit)) }
-                        Button(onClick = { current = current.copy(scaling = "integer") }) { Text(stringResource(R.string.scaling_integer)) }
-                        Button(onClick = { current = current.copy(scaling = "stretch") }) { Text(stringResource(R.string.scaling_stretch)) }
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(categories.size) { i ->
+                        val (label, icon, _) = categories[i]
+                        FilterChip(
+                            selected = tab == i,
+                            onClick = { tab = i },
+                            label = { Text(label) },
+                            leadingIcon = { Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = scheme.primary.copy(alpha = 0.28f),
+                                containerColor = LocalGlassColors.current.fillTop
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = tab == i,
+                                borderColor = scheme.outlineVariant,
+                                selectedBorderColor = scheme.primary,
+                                disabledBorderColor = scheme.outlineVariant,
+                                disabledSelectedBorderColor = scheme.primary,
+                                borderWidth = 1.dp,
+                                selectedBorderWidth = 1.5.dp
+                            )
+                        )
                     }
                 }
             }
-            if (tab == 1) {
+            val shownCategories = if (query.isNotEmpty()) categories.indices.toList() else listOf(tab)
+            for (index in shownCategories) {
+                val (label, _, rows) = categories[index]
+                val shown = rows.filter { query.isEmpty() || it.search.contains(query, ignoreCase = true) }
+                if (shown.isEmpty()) continue
                 item {
-                    Text(stringResource(R.string.stick_deadzone) + ": " + current.stickDeadzone)
-                    Slider(value = current.stickDeadzone, onValueChange = { current = current.copy(stickDeadzone = it) }, valueRange = 0f..0.5f, modifier = Modifier.fillMaxWidth())
+                    SettingsCard(title = label) {
+                        for (row in shown) {
+                            row.content()
+                        }
+                    }
                 }
-                item { SwitchRow(stringResource(R.string.rear_touch), current.rearTouch) { current = current.copy(rearTouch = it) } }
-                item {
-                    Text(stringResource(R.string.pad_opacity) + ": " + current.pad.opacity)
-                    Slider(value = current.pad.opacity, onValueChange = { current = current.copy(pad = current.pad.copy(opacity = it)) }, valueRange = 0.05f..1f, modifier = Modifier.fillMaxWidth())
-                }
-                item {
-                    Text(stringResource(R.string.pad_scale) + ": " + current.pad.scale)
-                    Slider(value = current.pad.scale, onValueChange = { current = current.copy(pad = current.pad.copy(scale = it)) }, valueRange = 0.5f..2f, modifier = Modifier.fillMaxWidth())
-                }
-                item { SwitchRow(stringResource(R.string.pad_vibrate), current.pad.vibrate) { current = current.copy(pad = current.pad.copy(vibrate = it)) } }
-            }
-            if (tab == 2) {
-                item { SwitchRow(stringResource(R.string.debug_capture), current.debugCapture) { current = current.copy(debugCapture = it) } }
-                item { SwitchRow(stringResource(R.string.console_notes), current.consoleNotes) { current = current.copy(consoleNotes = it) } }
-                item { Text(stringResource(R.string.profile) + ": " + current.profile) }
             }
             item {
-                Row {
-                    Button(onClick = { save() }) { Text(stringResource(R.string.save)) }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(onClick = { save() }, modifier = Modifier.height(48.dp).weight(1f), shape = RoundedCornerShape(24.dp)) {
+                        Text(stringResource(R.string.save))
+                    }
                     if (isPerTitle) {
-                        Button(onClick = { store.savePatch(titleId!!, null); onBack() }) { Text(stringResource(R.string.use_global)) }
+                        Button(
+                            onClick = { store.savePatch(titleId!!, null); onBack() },
+                            modifier = Modifier.height(48.dp).weight(1f),
+                            shape = RoundedCornerShape(24.dp)
+                        ) { Text(stringResource(R.string.use_global)) }
                     }
-                    Button(onClick = { current = Settings(); if (isPerTitle) store.savePatch(titleId!!, null) }) { Text(stringResource(R.string.reset_defaults)) }
+                    Button(
+                        onClick = { current = Settings(); if (isPerTitle) store.savePatch(titleId!!, null) },
+                        modifier = Modifier.height(48.dp).weight(1f),
+                        shape = RoundedCornerShape(24.dp)
+                    ) { Text(stringResource(R.string.reset_defaults)) }
                 }
             }
         }
     }
 }
 
+// Settings card
 @Composable
-fun SwitchRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, modifier = Modifier.weight(1f))
+private fun SettingsCard(title: String, content: @Composable () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    GlassSurface(
+        shape = RoundedCornerShape(24.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text(
+                title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = scheme.primary,
+                modifier = Modifier.padding(bottom = 12.dp)
+            )
+            content()
+        }
+    }
+}
+
+// Switch row
+@Composable
+private fun SwitchRow(label: String, description: String? = null, checked: Boolean, differs: Boolean, onChange: (Boolean) -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier.fillMaxWidth().clickable { onChange(!checked) }.padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+            Text(
+                text = if (differs) "• $label" else label,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                color = if (differs) scheme.primary else scheme.onSurface
+            )
+            if (description != null) {
+                Text(description, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
+            }
+        }
         Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+// Selection row: whole row opens a glass dialog.
+@Composable
+private fun SelectionRow(label: String, valueLabel: String, options: List<Pair<String, String>>, selected: String, differs: Boolean, onSelect: (String) -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    var open by remember { mutableStateOf(false) }
+    Row(
+        modifier = Modifier.fillMaxWidth().clickable { open = true }.padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+            Text(
+                text = if (differs) "• $label" else label,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                color = if (differs) scheme.primary else scheme.onSurface
+            )
+            Text(valueLabel, style = MaterialTheme.typography.bodyMedium, color = scheme.primary, modifier = Modifier.padding(top = 8.dp))
+        }
+    }
+    if (open) {
+        GlassDialogPanel(onDismissRequest = { open = false }) {
+            Column(modifier = Modifier.padding(24.dp)) {
+                Text(label, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(bottom = 24.dp))
+                for ((value, optionLabel) in options) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().clickable {
+                            onSelect(value)
+                            open = false
+                        }.padding(vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(selected = value == selected, onClick = {
+                            onSelect(value)
+                            open = false
+                        })
+                        Text(optionLabel, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(start = 16.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Slider row with a custom thumb
+@Composable
+private fun SliderRow(label: String, value: Float, valueRange: ClosedFloatingPointRange<Float>, valueText: String, differs: Boolean, onChange: (Float) -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = if (differs) "• $label" else label,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                color = if (differs) scheme.primary else scheme.onSurface,
+                modifier = Modifier.weight(1f).padding(end = 16.dp)
+            )
+            Text(valueText, style = MaterialTheme.typography.bodyMedium, color = scheme.primary)
+        }
+        Slider(
+            value = value,
+            onValueChange = onChange,
+            valueRange = valueRange,
+            modifier = Modifier.fillMaxWidth(),
+            thumb = {
+                Box(
+                    modifier = Modifier
+                        .size(width = 4.dp, height = 44.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(scheme.primary)
+                )
+            }
+        )
+    }
+}
+
+// Theme picker: swatches in rows of 3.
+@Composable
+private fun ThemeSwatchGrid(themeName: String, onThemeChange: (String) -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Column {
+        for (row in AppThemeEnum.entries.chunked(3)) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                for (theme in row) {
+                    val selected = theme.name == themeName
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable { onThemeChange(theme.name) }
+                            .padding(4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(64.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(theme.preset.background)
+                                .border(
+                                    width = if (selected) 2.dp else 1.dp,
+                                    color = if (selected) scheme.primary else scheme.outlineVariant.copy(alpha = 0.5f),
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .height(10.dp)
+                                    .background(theme.preset.primary)
+                            )
+                            if (selected) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.Center)
+                                        .size(28.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(scheme.primary),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(18.dp), tint = scheme.onPrimary)
+                                }
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            theme.displayName(),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (selected) scheme.primary else scheme.onSurface
+                        )
+                    }
+                }
+                repeat(3 - row.size) {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+            }
+        }
     }
 }

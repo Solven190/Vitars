@@ -10,8 +10,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.Button
-import androidx.compose.material.Text
+import androidx.compose.material3.Button
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,7 +41,7 @@ object VitaButtons {
     const val SQUARE = 0x00008000
 }
 
-// Touch pad: 12 Vita buttons + 2 sticks, Melo geometry (45dp buttons, 160dp sticks).
+// Touch pad: 12 Vita buttons + 2 sticks (45dp buttons, 160dp sticks).
 @Composable
 fun TouchPad(
     settingsScale: Float,

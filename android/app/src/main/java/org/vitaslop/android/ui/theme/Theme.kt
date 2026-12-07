@@ -1,52 +1,83 @@
 package org.vitaslop.android.ui.theme
 
+import android.app.Activity
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.MaterialTheme
-import androidx.compose.material.darkColors
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.Typography
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
 
-// Palette
-val Background = Color(0xFF0B0B12)
-val Surface = Color(0xFF17171F)
-val Accent = Color(0xFF8FE0A0)
-val OnBackground = Color(0xFFF2F2F2)
+// Shapes
+private val VitaslopShapes = Shapes(
+    extraSmall = RoundedCornerShape(4.dp),
+    small = RoundedCornerShape(8.dp),
+    medium = RoundedCornerShape(12.dp),
+    large = RoundedCornerShape(16.dp),
+    extraLarge = RoundedCornerShape(24.dp)
+)
 
-// Glass panel
-@Composable
-fun VitaslopTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colors = darkColors(
-            primary = Accent,
-            background = Background,
-            surface = Surface,
-            onBackground = OnBackground,
-            onSurface = OnBackground
-        ),
-        content = content
+// Typography: only bodyLarge is customised.
+private val VitaslopTypography = Typography(
+    bodyLarge = TextStyle(
+        fontFamily = FontFamily.Default,
+        fontWeight = FontWeight.Normal,
+        fontSize = 16.sp,
+        lineHeight = 24.sp,
+        letterSpacing = 0.5.sp
     )
-}
+)
 
-// Glass panel
+// App theme: preset-driven Material 3, dark-first.
 @Composable
-fun GlassPanel(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(16.dp))
-            .background(
-                Brush.verticalGradient(
-                    listOf(Color.White.copy(alpha = 0.085f), Color.White.copy(alpha = 0.06f))
-                )
-            )
-            .border(1.dp, Color.White.copy(alpha = 0.13f), RoundedCornerShape(16.dp))
-    ) {
-        content()
+fun VitaslopTheme(
+    presetName: String = DEFAULT_THEME.name,
+    content: @Composable () -> Unit
+) {
+    val preset = themeByName(presetName).preset
+    val darkTheme = isSystemInDarkTheme()
+    val scheme = if (darkTheme) preset.toDarkColorScheme() else preset.toLightColorScheme()
+    val glass = glassColorsOf(scheme, darkTheme)
+    val window = (LocalContext.current as? Activity)?.window
+    SideEffect {
+        if (window != null) {
+            WindowCompat.setDecorFitsSystemWindows(window, false)
+            window.statusBarColor = Color.Transparent.toArgb()
+            window.navigationBarColor = Color.Transparent.toArgb()
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            controller.isAppearanceLightStatusBars = !darkTheme
+            controller.isAppearanceLightNavigationBars = !darkTheme
+        }
+    }
+    CompositionLocalProvider(LocalGlassColors provides glass) {
+        MaterialTheme(
+            colorScheme = scheme,
+            shapes = VitaslopShapes,
+            typography = VitaslopTypography,
+            content = {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(glassBackdropBrush(scheme, darkTheme))
+                ) {
+                    content()
+                }
+            }
+        )
     }
 }

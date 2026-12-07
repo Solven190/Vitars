@@ -78,4 +78,13 @@ object NativeBridge {
 
     /** Last recorded bridge error, empty when there is none. */
     external fun nativeLastError(): String
+
+    /**
+     * Import a title into the library: [sourcePath] is a picked folder,
+     * .pkg, .zip or .vpk staged under the app files dir; [workBinPath] is
+     * the licence path for a .pkg, empty otherwise; [libraryRoot] is the
+     * library dir. Returns JSON {"titleId","title","appVersion","bytes"}
+     * on success, empty string on failure (see [nativeLastError]).
+     */
+    external fun nativeImport(sourcePath: String, workBinPath: String, libraryRoot: String): String
 }

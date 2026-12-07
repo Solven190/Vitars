@@ -1,0 +1,211 @@
+//! Import a picked title into the library: probe it, decrypt it, write a
+//! decrypted-dump tree the boot path mounts. Mirrors the desktop import
+//! flow (probe first, refuse add-ons and updates, require the licence for
+//! a pkg), with the directory-backed source and sink living here because
+//! the desktop ones belong to the desktop shell.
+
+use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use vitaslop_runtime::ingest::Error;
+use vitaslop_runtime::ingest::stream::{self, ByteSource, DumpSink};
+
+/// A directory (or a set of files) as a ByteSource, read with `std::fs`.
+pub struct DirSource {
+    files: Vec<(String, PathBuf)>,
+}
+
+impl DirSource {
+    /// Every file under `path` (a directory), or the file itself plus any
+    /// `work.bin` beside it (a picked `.pkg`, `.zip` or `.vpk`).
+    pub fn open(path: &Path) -> std::io::Result<DirSource> {
+        let mut files = Vec::new();
+        if path.is_dir() {
+            walk(path, path, &mut files)?;
+        } else {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            files.push((name, path.to_path_buf()));
+            if let Some(dir) = path.parent() {
+                let w = dir.join("work.bin");
+                if w.exists() && !path.ends_with("work.bin") {
+                    files.push(("work.bin".to_string(), w));
+                }
+            }
+        }
+        Ok(DirSource { files })
+    }
+
+    /// A picked `.pkg` and its licence, which goes in as `work.bin`
+    /// whatever the file was called.
+    pub fn pkg_and_licence(pkg: &Path, work: &Path) -> DirSource {
+        let name = pkg
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "game.pkg".into());
+        DirSource {
+            files: vec![
+                (name, pkg.to_path_buf()),
+                ("work.bin".to_string(), work.to_path_buf()),
+            ],
+        }
+    }
+}
+
+fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> std::io::Result<()> {
+    for e in fs::read_dir(dir)? {
+        let p = e?.path();
+        if p.is_dir() {
+            // A folder that was already played carries a compile cache; it is not the game's.
+            if dir == root
+                && p.file_name()
+                    .is_some_and(|n| n == vitaslop_native::compile_cache::DIR)
+            {
+                continue;
+            }
+            walk(root, &p, out)?;
+        } else {
+            let rel = p
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, p));
+        }
+    }
+    Ok(())
+}
+
+impl ByteSource for DirSource {
+    fn list(&self) -> Vec<String> {
+        self.files.iter().map(|(n, _)| n.clone()).collect()
+    }
+
+    fn size(&self, path: &str) -> Option<u64> {
+        let p = &self.files.iter().find(|(n, _)| n == path)?.1;
+        fs::metadata(p).ok().map(|m| m.len())
+    }
+
+    fn read_at(&self, path: &str, off: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        let p = &self
+            .files
+            .iter()
+            .find(|(n, _)| n == path)
+            .ok_or_else(|| Error::MissingFile(path.to_string()))?
+            .1;
+        let mut f = fs::File::open(p).map_err(|e| Error::Io(e.to_string()))?;
+        f.seek(SeekFrom::Start(off))
+            .map_err(|e| Error::Io(e.to_string()))?;
+        let mut got = 0;
+        while got < buf.len() {
+            let n = f
+                .read(&mut buf[got..])
+                .map_err(|e| Error::Io(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        Ok(got)
+    }
+}
+
+/// A dump tree on disk as a DumpSink.
+pub struct DirSink {
+    root: PathBuf,
+    cur: Option<std::io::BufWriter<fs::File>>,
+}
+
+impl DirSink {
+    pub fn new(root: PathBuf) -> DirSink {
+        DirSink { root, cur: None }
+    }
+}
+
+impl DumpSink for DirSink {
+    fn begin(&mut self, path: &str, _size: u64) -> Result<(), Error> {
+        let p = self.root.join(path);
+        if let Some(d) = p.parent() {
+            fs::create_dir_all(d).map_err(|e| Error::Io(e.to_string()))?;
+        }
+        let f = fs::File::create(&p).map_err(|e| Error::Io(format!("{}: {e}", p.display())))?;
+        self.cur = Some(std::io::BufWriter::new(f));
+        Ok(())
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.cur
+            .as_mut()
+            .ok_or_else(|| Error::Io("write before begin".into()))?
+            .write_all(bytes)
+            .map_err(|e| Error::Io(e.to_string()))
+    }
+
+    fn finish(&mut self) -> Result<(), Error> {
+        let mut w = self
+            .cur
+            .take()
+            .ok_or_else(|| Error::Io("finish before begin".into()))?;
+        w.flush().map_err(|e| Error::Io(e.to_string()))
+    }
+}
+
+/// What an import filed into the library.
+pub struct Imported {
+    pub title_id: String,
+    pub title: String,
+    pub app_version: String,
+    pub bytes: u64,
+}
+
+/// Import `source` (a picked folder, `.pkg`, `.zip` or `.vpk`) into
+/// `library_root/<titleId>/`, writing the cover art beside the dump tree.
+/// `work_bin` is the licence for a `.pkg`, `None` otherwise.
+pub fn run_import(
+    source: &Path,
+    work_bin: Option<&Path>,
+    library_root: &Path,
+) -> Result<Imported, String> {
+    let src = match work_bin {
+        Some(work) => DirSource::pkg_and_licence(source, work),
+        None => DirSource::open(source).map_err(|e| e.to_string())?,
+    };
+    let src: Rc<dyn ByteSource> = Rc::new(src);
+    let p = stream::probe(src.clone()).map_err(|e| e.to_string())?;
+    let id = p
+        .title_id
+        .clone()
+        .ok_or("no param.sfo, so no title id to file this under")?;
+    // Filed under its title's id, an add-on or an update would replace the game itself.
+    if let Some(why) = p.refused_as_title() {
+        return Err(why);
+    }
+    if p.missing_work_bin {
+        return Err("this pkg has no work.bin and none was found beside it".into());
+    }
+    let dir = library_root.join(&id);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut sink = DirSink::new(dir.clone());
+    let mut report = |_pr: stream::Progress<'_>| {};
+    let _content_id = stream::import(src, &mut sink, &mut report).map_err(|e| e.to_string())?;
+    if let Some(b) = &p.icon0 {
+        let _ = fs::write(dir.join("icon0.png"), b);
+    }
+    if let Some(b) = &p.pic0 {
+        let _ = fs::write(dir.join("pic0.png"), b);
+    }
+    Ok(Imported {
+        title_id: id,
+        title: p
+            .title
+            .clone()
+            .unwrap_or_else(|| p.title_id.clone().unwrap_or_default()),
+        app_version: p.app_version.clone().unwrap_or_default(),
+        bytes: p.bytes,
+    })
+}
