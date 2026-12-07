@@ -10,7 +10,7 @@
 //! That last property is the whole design constraint, and it is why these are backed
 //! by the existing preemptive scheduler rather than by nesting host re-entries: a
 //! switched-away fiber's stack must survive with live frames on it, which is exactly
-//! what a parked scheduler thread already gives. See [`crate::host::VitaState`]'s
+//! what a parked scheduler thread already gives. See [`crate::host_calls::VitaState`]'s
 //! fiber section for the baton invariant.
 //!
 //! Two calls in this surface are NOT published anywhere:
@@ -19,7 +19,7 @@
 //! fail loudly rather than quietly if that reading is wrong.
 
 use crate::SvcOutcome;
-use crate::host::GuestCtx;
+use crate::host_calls::GuestCtx;
 use crate::hostcall;
 
 use super::iofilemgr::read_cstr;
@@ -43,7 +43,7 @@ const INFO_NAME_LEN: usize = 32;
 ///
 /// `addrContext` may be null; such a fiber gets its stack from
 /// `_sceFiberAttachContextAndSwitch` at its first switch.
-pub(super) fn initialize(ctx: &mut GuestCtx, st: &mut crate::host::VitaState) {
+pub(super) fn initialize(ctx: &mut GuestCtx, st: &mut crate::host_calls::VitaState) {
     let fiber = ctx.arg(0);
     let name_ptr = ctx.arg(1);
     let entry = ctx.arg(2);
@@ -87,7 +87,7 @@ pub(super) fn initialize(ctx: &mut GuestCtx, st: &mut crate::host::VitaState) {
 /// guest address 0 two hundred frames later with nothing at the fault naming a fiber. On
 /// hardware these calls fail only for a guest error, so a refusal here is either that or
 /// this model's bookkeeping, and both need the line.
-fn report_fiber_refusal(call: &str, fiber: u32, err: i32, st: &crate::host::VitaState) {
+fn report_fiber_refusal(call: &str, fiber: u32, err: i32, st: &crate::host_calls::VitaState) {
     tracing::warn!(
         target: "vitaslop::thread",
         call,
@@ -108,7 +108,7 @@ fn report_fiber_refusal(call: &str, fiber: u32, err: i32, st: &crate::host::Vita
 /// occupy the same positions either way. What the extra internal option selects is not
 /// knowable from any clean source; it is not consulted, and nothing here silently
 /// depends on it, because every fiber behaviour this models is fixed by the other six.
-pub(super) fn initialize_with_internal_option(ctx: &mut GuestCtx, st: &mut crate::host::VitaState) {
+pub(super) fn initialize_with_internal_option(ctx: &mut GuestCtx, st: &mut crate::host_calls::VitaState) {
     initialize(ctx, st);
 }
 
@@ -118,7 +118,7 @@ pub(super) fn initialize_with_internal_option(ctx: &mut GuestCtx, st: &mut crate
 /// value `sceFiberReturnToThread` passes lands in `*argOnRun` before this returns - it
 /// is queued as a pending write rather than written now, because this handler does not
 /// run again at wake time.
-pub(super) fn run(ctx: &mut GuestCtx, st: &mut crate::host::VitaState) -> SvcOutcome {
+pub(super) fn run(ctx: &mut GuestCtx, st: &mut crate::host_calls::VitaState) -> SvcOutcome {
     let fiber = ctx.arg(0);
     let arg_on_run_to = ctx.arg(1);
     let arg_on_run = ctx.arg(2);
@@ -141,7 +141,7 @@ pub(super) fn run(ctx: &mut GuestCtx, st: &mut crate::host::VitaState) -> SvcOut
 /// the thread. Called from anything but a fiber this is a permission error, exactly as
 /// the kernel reports it - the alternative, silently treating it as a run, would nest a
 /// second chain on one thread and there is no such state.
-pub(super) fn switch(ctx: &mut GuestCtx, st: &mut crate::host::VitaState) -> SvcOutcome {
+pub(super) fn switch(ctx: &mut GuestCtx, st: &mut crate::host_calls::VitaState) -> SvcOutcome {
     switch_inner(ctx, st, None)
 }
 
@@ -160,7 +160,7 @@ pub(super) fn switch(ctx: &mut GuestCtx, st: &mut crate::host::VitaState) -> Svc
 /// null or unaligned context is refused outright.
 pub(super) fn attach_context_and_switch(
     ctx: &mut GuestCtx,
-    st: &mut crate::host::VitaState,
+    st: &mut crate::host_calls::VitaState,
 ) -> SvcOutcome {
     let context = (ctx.arg(1), ctx.arg(2));
     switch_inner(ctx, st, Some(context))
@@ -168,7 +168,7 @@ pub(super) fn attach_context_and_switch(
 
 fn switch_inner(
     ctx: &mut GuestCtx,
-    st: &mut crate::host::VitaState,
+    st: &mut crate::host_calls::VitaState,
     context: Option<(u32, u32)>,
 ) -> SvcOutcome {
     let fiber = ctx.arg(0);
@@ -197,7 +197,7 @@ fn switch_inner(
 /// Give control back to the thread that ran this chain. The fiber parks exactly where
 /// it stands, with its stack intact, and resumes here when it is next run or switched
 /// to - at which point `*argOnRun` holds the value that transfer carried.
-pub(super) fn return_to_thread(ctx: &mut GuestCtx, st: &mut crate::host::VitaState) -> SvcOutcome {
+pub(super) fn return_to_thread(ctx: &mut GuestCtx, st: &mut crate::host_calls::VitaState) -> SvcOutcome {
     let arg_on_return = ctx.arg(0);
     let arg_on_run = ctx.arg(1);
     match st.fiber_return_to_thread(arg_on_return, arg_on_run) {
@@ -222,7 +222,7 @@ pub(super) fn return_to_thread(ctx: &mut GuestCtx, st: &mut crate::host::VitaSta
 #[hostcall]
 pub(super) fn get_self(ctx: &mut GuestCtx, st: &mut VitaState, out: Ptr) -> i32 {
     if out.is_null() {
-        crate::host::VitaState::FIBER_ERROR_NULL
+        crate::host_calls::VitaState::FIBER_ERROR_NULL
     } else {
         ctx.write_u32(out.addr(), st.current_fiber());
         0
@@ -257,7 +257,7 @@ pub(super) fn get_info(ctx: &mut GuestCtx, st: &mut VitaState, fiber: u32, out: 
                 ctx.write_bytes(out + INFO_NAME, &buf);
                 0
             }
-            None => crate::host::VitaState::FIBER_ERROR_INVALID,
+            None => crate::host_calls::VitaState::FIBER_ERROR_INVALID,
         }
     }
 }
@@ -265,5 +265,5 @@ pub(super) fn get_info(ctx: &mut GuestCtx, st: &mut VitaState, fiber: u32, out: 
 /// `#[hostcall]` bodies cannot use an early `return`, so the null-pointer errno is a
 /// call rather than a statement.
 fn return_null_error() -> i32 {
-    crate::host::VitaState::FIBER_ERROR_NULL
+    crate::host_calls::VitaState::FIBER_ERROR_NULL
 }

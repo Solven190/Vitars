@@ -27,7 +27,7 @@
 //! program handle names one program for its whole life, so "at create" is the earliest
 //! moment the answer exists and there is no later moment at which it changes.
 
-use crate::host::GuestCtx;
+use crate::host_calls::GuestCtx;
 
 /// Byte offset of each field from the handle.
 ///

@@ -13,7 +13,7 @@
 //! small allocated blocks for voices, definitions, and params buffers - so any
 //! incidental read lands on valid, zeroed memory.
 
-use crate::host::{GuestCtx, VitaState};
+use crate::host_calls::{GuestCtx, VitaState};
 use crate::hostcall;
 
 /// Diagnostic (`RUST_LOG=vitaslop::ngs=trace`): dump an NGS param/output buffer to
@@ -1443,7 +1443,7 @@ mod lock_params_tests {
     //! correctly-paced digital silence, which is why it survived a working decoder, a
     //! working mixer and a working browser sink.
     use super::*;
-    use crate::host::{GuestCtx, SliceMemory, VFP_ARG_COUNT};
+    use crate::host_calls::{GuestCtx, SliceMemory, VFP_ARG_COUNT};
     use crate::world::DeterministicWorld;
     use vitaslop_transpiler::abi::REG_COUNT;
 

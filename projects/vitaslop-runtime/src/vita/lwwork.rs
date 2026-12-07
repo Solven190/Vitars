@@ -40,7 +40,7 @@
 //! refuse any count but 1 and let the handler answer, so the two agree exactly wherever
 //! both can run. Fixing the argument properly is a separate change with its own test.
 
-use crate::host::GuestWords;
+use crate::host_calls::GuestWords;
 use vitaslop_transpiler::LwMutexLayout;
 
 /// Byte offset of each word from the work-area pointer.

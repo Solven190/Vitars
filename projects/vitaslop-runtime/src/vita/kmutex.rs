@@ -28,7 +28,7 @@
 //! UIDs are handed out sequentially across every kernel object, so two mutexes can collide.
 //! That is handled by ENTRY OWNERSHIP rather than by hoping: an entry records the uid it
 //! belongs to, the emitted form refuses any entry whose id is not the one in `r0`, and
-//! [`crate::host::VitaState::create_mutex`] gives a colliding newcomer NO entry at all -
+//! [`crate::host_calls::VitaState::create_mutex`] gives a colliding newcomer NO entry at all -
 //! it keeps its state on the host and every operation on it takes the handler, which is
 //! the behaviour every kernel mutex had before this existed.
 //!
@@ -38,7 +38,7 @@
 //! one. [`off::WAITERS`] is its LENGTH - written by the host, never read by it - so that guest
 //! code can tell "nobody is parked" (the case it may serve itself) from "somebody is".
 
-use crate::host::GuestWords;
+use crate::host_calls::GuestWords;
 use vitaslop_transpiler::LwMutexLayout;
 
 /// Byte offset of each word from an entry's base. The SAME layout the lightweight mutex uses

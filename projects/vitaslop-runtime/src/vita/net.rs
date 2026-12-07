@@ -32,7 +32,7 @@
 //! then gets a different story from a socket call is being told two different things.
 
 use crate::SvcOutcome;
-use crate::host::{GuestCtx, Ptr, VitaState};
+use crate::host_calls::{GuestCtx, Ptr, VitaState};
 use crate::hostcall;
 
 /// `SceNetErrorCode` values this surface uses. Positive BSD errno values, which is how
@@ -1439,7 +1439,7 @@ pub(super) fn rudp_poll_wait(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutco
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::{SliceMemory, VFP_ARG_COUNT};
+    use crate::host_calls::{SliceMemory, VFP_ARG_COUNT};
     use crate::world::DeterministicWorld;
     use vitaslop_transpiler::abi::REG_COUNT;
 

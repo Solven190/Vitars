@@ -11,7 +11,7 @@
 //! model, so they share one filler.
 
 use crate::SvcOutcome;
-use crate::host::{GuestCtx, VitaState};
+use crate::host_calls::{GuestCtx, VitaState};
 use crate::hostcall;
 
 /// Bytes of SceCtrlData we populate: timeStamp (8) + buttons (4) + the four analog

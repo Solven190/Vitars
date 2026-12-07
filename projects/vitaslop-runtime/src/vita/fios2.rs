@@ -21,7 +21,7 @@
 //! (the caller reads a size or a name out of the wrong offset), which is why it is
 //! worth taking rather than refusing the calls.
 
-use crate::host::{FiosOverlay, GuestCtx};
+use crate::host_calls::{FiosOverlay, GuestCtx};
 use crate::hostcall;
 
 use super::iofilemgr::read_cstr;

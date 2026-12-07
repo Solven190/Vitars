@@ -24,7 +24,7 @@
 //! [`report_once`] the first time it shapes an event - so a recognizer that disagrees with
 //! the console says which guess it rests on instead of passing as faithful.
 
-use crate::host::{GuestCtx, Ptr, VitaState};
+use crate::host_calls::{GuestCtx, Ptr, VitaState};
 use crate::hostcall;
 
 /// Print `msg` once per distinct key, unconditionally - never behind a debug flag. An

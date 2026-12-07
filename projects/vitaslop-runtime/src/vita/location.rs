@@ -40,7 +40,7 @@
 //! Signatures, struct layouts and the error enum are from `psp2/location.h` (vitasdk,
 //! MIT) and the NIDs from `db/360/SceLibLocation.yml`, so nothing here is guessed.
 
-use crate::host::{GuestCtx, VitaState};
+use crate::host_calls::{GuestCtx, VitaState};
 use crate::hostcall;
 use crate::world::LocationPermission;
 
@@ -713,7 +713,7 @@ mod tests {
     //! `VITASDK_BUILD_ASSERT_EQ` lines fix the struct sizes.
 
     use super::*;
-    use crate::host::{SliceMemory, VFP_ARG_COUNT};
+    use crate::host_calls::{SliceMemory, VFP_ARG_COUNT};
     use crate::world::{CtrlFrame, LocationFix, World};
     use std::sync::{Arc, Mutex};
     use vitaslop_transpiler::abi::REG_COUNT;
