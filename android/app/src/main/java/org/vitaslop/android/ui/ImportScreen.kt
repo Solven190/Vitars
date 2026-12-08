@@ -32,6 +32,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -80,6 +82,7 @@ fun ImportScreen(
     var tab by remember { mutableStateOf(0) }
     var pkgUri by remember { mutableStateOf<Uri?>(null) }
     var pkgWorkUri by remember { mutableStateOf<Uri?>(null) }
+    var pkgZrif by remember { mutableStateOf("") }
     var folderUri by remember { mutableStateOf<Uri?>(null) }
     var zipUri by remember { mutableStateOf<Uri?>(null) }
     var vpkUri by remember { mutableStateOf<Uri?>(null) }
@@ -129,7 +132,7 @@ fun ImportScreen(
     }
 
     fun canImport(): Boolean = when (tab) {
-        0 -> pkgUri != null && pkgWorkUri != null
+        0 -> pkgUri != null && (pkgWorkUri != null || pkgZrif.isNotBlank())
         1 -> folderUri != null
         2 -> zipUri != null
         else -> vpkUri != null
@@ -143,6 +146,7 @@ fun ImportScreen(
         val snapTab = tab
         val snapPkg = pkgUri
         val snapPkgWork = pkgWorkUri
+        val snapPkgZrif = pkgZrif
         val snapFolder = folderUri
         val snapZip = zipUri
         val snapVpk = vpkUri
@@ -161,11 +165,14 @@ fun ImportScreen(
                         when (snapTab) {
                             0 -> {
                                 val pkgSource = snapPkg ?: throw IllegalStateException("No file picked")
-                                val workSource = snapPkgWork ?: throw IllegalStateException("No file picked")
-                                val pkg = File(staging, fileName(resolver, pkgSource))
+                                val pkg = File(staging, "game.pkg")
                                 copyUri(resolver, pkgSource, pkg)
-                                val workFile = File(staging, "work.bin")
-                                copyUri(resolver, workSource, workFile)
+                                val workFile = if (snapPkgZrif.isNotBlank()) {
+                                    File(staging, "zrif.txt").apply { writeText(snapPkgZrif) }
+                                } else {
+                                    val workSource = snapPkgWork ?: throw IllegalStateException("No file picked")
+                                    File(staging, "work.bin").apply { copyUri(resolver, workSource, this, 1024 * 1024) }
+                                }
                                 source = pkg.absolutePath
                                 work = workFile.absolutePath
                             }
@@ -289,7 +296,23 @@ fun ImportScreen(
                                 PickRow(
                                     label = stringResource(R.string.import_licence),
                                     pickedName = pkgWorkUri?.let { fileName(resolver, it) },
-                                    onPick = { pickPkgWork.launch(arrayOf("application/octet-stream")) }
+                                    onPick = { pickPkgWork.launch(arrayOf("*/*")) }
+                                )
+                                TextField(
+                                    value = pkgZrif,
+                                    onValueChange = { pkgZrif = it.take(2048) },
+                                    label = { Text(stringResource(R.string.import_zrif)) },
+                                    placeholder = { Text(stringResource(R.string.import_zrif_hint)) },
+                                    maxLines = 3,
+                                    colors = TextFieldDefaults.colors(
+                                        focusedContainerColor = Color.Transparent,
+                                        unfocusedContainerColor = Color.Transparent,
+                                        disabledContainerColor = Color.Transparent,
+                                        focusedIndicatorColor = Color.Transparent,
+                                        unfocusedIndicatorColor = Color.Transparent,
+                                        cursorColor = scheme.primary
+                                    ),
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
                                 )
                                 Text(stringResource(R.string.import_pkg_note), style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
                             }
@@ -417,20 +440,23 @@ private fun fileName(resolver: ContentResolver, uri: Uri): String {
 }
 
 // Copy one picked document into staging.
-private suspend fun copyUri(resolver: ContentResolver, uri: Uri, dest: File) {
+private suspend fun copyUri(resolver: ContentResolver, uri: Uri, dest: File, maxBytes: Long = Long.MAX_VALUE) {
     val input = resolver.openInputStream(uri) ?: throw IllegalStateException("Cannot open picked file")
     input.use { src ->
-        dest.outputStream().use { dst -> copyStream(src, dst) }
+        dest.outputStream().use { dst -> copyStream(src, dst, maxBytes) }
     }
 }
 
 // Chunked stream copy, cancellable between chunks.
-private suspend fun copyStream(src: InputStream, dst: OutputStream) {
+private suspend fun copyStream(src: InputStream, dst: OutputStream, maxBytes: Long = Long.MAX_VALUE) {
     val buffer = ByteArray(8192)
+    var copied = 0L
     while (true) {
         currentCoroutineContext().ensureActive()
         val read = src.read(buffer)
         if (read < 0) break
+        copied += read
+        if (copied > maxBytes) throw IllegalStateException("Picked file is too large")
         dst.write(buffer, 0, read)
     }
 }

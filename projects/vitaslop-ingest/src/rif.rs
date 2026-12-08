@@ -17,6 +17,9 @@ const CONTENT_ID_OFF: usize = 0x10;
 const CONTENT_ID_LEN: usize = 0x30;
 const KEY_OFF: usize = 0x50;
 const KEY_LEN: usize = 0x10;
+const RIF_LEN: usize = 512;
+const ZRIF_DICT_LEN: usize = 1024;
+const ZRIF_DICT_ZLIB_B64: &str = "eNpjYBgFo2AU0AsYAIElGt8MRJiDCAsw3xhEmIAIU4N4AwNdRxcXZ3+/EJCAkW6Ac7C7ARwYgviuQAaIdoPSzlDaBUo7QmknIM3ACIZM78+u7kx3VWYEAGJ9HV0=";
 /// The account id NoNpDrm stamps into a fake RIF.
 pub const NONPDRM_FAKE_AID: u64 = 0x0123_4567_89AB_CDEF;
 
@@ -57,6 +60,145 @@ impl Rif {
     }
 }
 
+/// Decode a zRIF licence into its 512-byte `work.bin` form.
+pub fn decode_zrif(text: &str) -> Result<Vec<u8>, Error> {
+    let compressed = decode_base64(text)?;
+    if compressed.len() < 11 || compressed.len() > 1024 {
+        return Err(Error::BadMagic("zRIF licence"));
+    }
+    let cmf = compressed[0];
+    let flg = compressed[1];
+    if cmf != 0x28
+        || flg & 0x20 == 0
+        || !((u16::from(cmf) << 8) | u16::from(flg)).is_multiple_of(31)
+    {
+        return Err(Error::BadMagic("zRIF licence"));
+    }
+
+    let dict = zrif_dictionary()?;
+    let dict_adler = u32::from_be_bytes(
+        compressed[2..6]
+            .try_into()
+            .map_err(|_| Error::BadMagic("zRIF licence"))?,
+    );
+    if dict_adler != adler32(&dict) {
+        return Err(Error::BadMagic("zRIF licence"));
+    }
+    let expected_adler = u32::from_be_bytes(
+        compressed[compressed.len() - 4..]
+            .try_into()
+            .map_err(|_| Error::BadMagic("zRIF licence"))?,
+    );
+    let payload = &compressed[6..compressed.len() - 4];
+
+    // The dictionary is the output window preceding the licence.
+    let mut out = vec![0u8; ZRIF_DICT_LEN + RIF_LEN + 1];
+    out[..ZRIF_DICT_LEN].copy_from_slice(&dict);
+    let mut decompressor = Box::new(miniz_oxide::inflate::core::DecompressorOxide::new());
+    let (status, consumed, written) = miniz_oxide::inflate::core::decompress(
+        &mut decompressor,
+        payload,
+        &mut out,
+        ZRIF_DICT_LEN,
+        miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+    );
+    if status != miniz_oxide::inflate::TINFLStatus::Done
+        || consumed != payload.len()
+        || written != RIF_LEN
+    {
+        return Err(Error::BadMagic("zRIF licence"));
+    }
+    let rif = out[ZRIF_DICT_LEN..ZRIF_DICT_LEN + RIF_LEN].to_vec();
+    if adler32(&rif) != expected_adler {
+        return Err(Error::BadMagic("zRIF licence"));
+    }
+    let parsed = Rif::parse(&rif)?;
+    if !parsed.is_fake()
+        || parsed.content_id.is_empty()
+        || !parsed.content_id.bytes().all(|b| b.is_ascii_graphic())
+        || parsed.key == [0u8; KEY_LEN]
+    {
+        return Err(Error::BadMagic("zRIF licence"));
+    }
+    Ok(rif)
+}
+
+fn zrif_dictionary() -> Result<Vec<u8>, Error> {
+    let compressed = decode_base64(ZRIF_DICT_ZLIB_B64)?;
+    let dict = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&compressed, ZRIF_DICT_LEN)
+        .map_err(|_| Error::BadMagic("zRIF licence"))?;
+    if dict.len() != ZRIF_DICT_LEN {
+        return Err(Error::BadMagic("zRIF licence"));
+    }
+    Ok(dict)
+}
+
+fn decode_base64(text: &str) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    for ch in text.chars() {
+        if ch.is_whitespace() || ch == '\u{200b}' || ch == '\u{feff}' {
+            continue;
+        }
+        if !ch.is_ascii() {
+            return Err(Error::BadMagic("zRIF licence"));
+        }
+        bytes.push(ch as u8);
+    }
+    if bytes.is_empty() || bytes.len() > 2048 || !bytes.len().is_multiple_of(4) {
+        return Err(Error::BadMagic("zRIF licence"));
+    }
+    let padding = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if padding > 2 || bytes[..bytes.len() - padding].contains(&b'=') {
+        return Err(Error::BadMagic("zRIF licence"));
+    }
+
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let mut values = [0u8; 4];
+        for (i, &b) in chunk.iter().enumerate() {
+            values[i] = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => 0,
+                _ => return Err(Error::BadMagic("zRIF licence")),
+            };
+        }
+        let is_last = std::ptr::eq(chunk, &bytes[bytes.len() - 4..]);
+        if is_last && padding == 2 && values[1] & 0x0f != 0 {
+            return Err(Error::BadMagic("zRIF licence"));
+        }
+        if is_last && padding == 1 && values[2] & 0x03 != 0 {
+            return Err(Error::BadMagic("zRIF licence"));
+        }
+        let word = (u32::from(values[0]) << 18)
+            | (u32::from(values[1]) << 12)
+            | (u32::from(values[2]) << 6)
+            | u32::from(values[3]);
+        out.push((word >> 16) as u8);
+        if !(is_last && padding == 2) {
+            out.push((word >> 8) as u8);
+        }
+        if !(is_last && padding > 0) {
+            out.push(word as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    const MOD: u32 = 65521;
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for &byte in bytes {
+        a = (a + u32::from(byte)) % MOD;
+        b = (b + a) % MOD;
+    }
+    (b << 16) | a
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,5 +223,62 @@ mod tests {
         );
         // The key field is present and non-zero.
         assert_ne!(rif.key, [0u8; 16]);
+    }
+
+    const SYNTHETIC_ZRIF: &str =
+        "KO5ifR1dQ+eHBoCM1XV0cnYBmw+y38DQyNjE1MzcwhIk7OqGz3+MTMwsrGzsHJxc3Dy8fPwCozE+uAEAbTsMaQ==";
+
+    #[test]
+    fn decodes_synthetic_zrif() {
+        let rif = decode_zrif(&format!("\u{feff}  {SYNTHETIC_ZRIF}\u{00a0}\u{200b}\n"))
+            .expect("decode zRIF");
+        assert_eq!(rif.len(), RIF_LEN);
+        let parsed = Rif::parse(&rif).expect("parse decoded RIF");
+        assert!(parsed.is_fake());
+        assert_eq!(parsed.content_id, "UP0000-ABCD00001_00-0123456789ABCDEF");
+        assert_eq!(
+            parsed.key,
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_zrif() {
+        assert!(decode_zrif("").is_err());
+        assert!(decode_zrif("not base64!").is_err());
+        assert!(decode_zrif(&SYNTHETIC_ZRIF[..SYNTHETIC_ZRIF.len() - 4]).is_err());
+
+        let mut wrong_dict = decode_base64(SYNTHETIC_ZRIF).expect("base64");
+        wrong_dict[2] ^= 1;
+        assert!(decode_zrif(&encode_base64_for_test(&wrong_dict)).is_err());
+
+        let mut wrong_output = decode_base64(SYNTHETIC_ZRIF).expect("base64");
+        let last = wrong_output.len() - 1;
+        wrong_output[last] ^= 1;
+        assert!(decode_zrif(&encode_base64_for_test(&wrong_output)).is_err());
+    }
+
+    fn encode_base64_for_test(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let word = (u32::from(chunk[0]) << 16)
+                | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+                | u32::from(*chunk.get(2).unwrap_or(&0));
+            out.push(ALPHABET[(word >> 18) as usize & 63] as char);
+            out.push(ALPHABET[(word >> 12) as usize & 63] as char);
+            out.push(if chunk.len() > 1 {
+                ALPHABET[(word >> 6) as usize & 63] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                ALPHABET[word as usize & 63] as char
+            } else {
+                '='
+            });
+        }
+        out
     }
 }

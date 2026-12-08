@@ -78,12 +78,14 @@
     <string name="import_folder">Folder</string>
     <string name="import_zip">Zip</string>
     <string name="import_homebrew">Homebrew (.vpk)</string>
-    <string name="import_licence">Licence (work.bin)</string>
+    <string name="import_licence">Licence file (work.bin or zRIF)</string>
+    <string name="import_zrif">zRIF key</string>
+    <string name="import_zrif_hint">Paste zRIF key</string>
     <string name="pick">Pick</string>
     <string name="not_picked">Not picked yet</string>
     <string name="importing">Importing...</string>
     <string name="import_failed">Import failed.</string>
-    <string name="import_pkg_note">Pick the .pkg file and its licence file work.bin.</string>
+    <string name="import_pkg_note">Pick the .pkg file, then pick work.bin or paste its zRIF key. A pasted zRIF is used instead of the picked licence file.</string>
     <string name="import_folder_note">The whole folder is copied first, then decrypted into the library.</string>
     <string name="import_zip_note">A zip of an extracted game folder.</string>
     <string name="import_vpk_note">A homebrew .vpk file.</string>

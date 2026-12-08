@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use vitaslop_ingest::Error;
 use vitaslop_ingest::pipeline::{DUMP_MAGIC, DUMP_MANIFEST};
+use vitaslop_ingest::rif::decode_zrif;
 use vitaslop_ingest::stream::{self, ByteSource, DumpSink};
 
 /// A directory (or a set of files) as a ByteSource, read with `std::fs`.
@@ -171,6 +172,69 @@ pub struct Imported {
     pub bytes: u64,
 }
 
+/// Resolve a picked licence to a binary `work.bin` path.
+fn licence_path(work: &Path) -> Result<PathBuf, String> {
+    let metadata = fs::metadata(work).map_err(|e| e.to_string())?;
+    let forced_text = work.file_name().is_some_and(|n| n == "zrif.txt");
+    let text_file = forced_text
+        || work
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("txt"));
+    if metadata.len() > 8192 {
+        if text_file {
+            return Err("invalid zRIF licence".into());
+        }
+        return Ok(work.to_path_buf());
+    }
+    let bytes = fs::read(work).map_err(|e| e.to_string())?;
+    let text = licence_text(&bytes);
+    let Some(text) = text else {
+        if forced_text {
+            return Err("invalid zRIF licence".into());
+        }
+        return Ok(work.to_path_buf());
+    };
+    let decoded = decode_zrif(&text).map_err(|_| "invalid zRIF licence".to_string())?;
+    let decoded_path = work.with_extension("zrif-decoded.bin");
+    fs::write(&decoded_path, decoded).map_err(|e| e.to_string())?;
+    Ok(decoded_path)
+}
+
+fn licence_text(bytes: &[u8]) -> Option<String> {
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        return utf16_text(rest, true);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
+        return utf16_text(rest, false);
+    }
+    if bytes.is_empty()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok().map(str::to_owned)
+}
+
+fn utf16_text(bytes: &[u8], little_endian: bool) -> Option<String> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| {
+            if little_endian {
+                u16::from_le_bytes([pair[0], pair[1]])
+            } else {
+                u16::from_be_bytes([pair[0], pair[1]])
+            }
+        })
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
 /// Import `source` (a picked folder, `.pkg`, `.zip` or `.vpk`) into
 /// `library_root/<titleId>/`, writing the cover art beside the dump tree.
 /// `work_bin` is the licence for a `.pkg`, `None` otherwise.
@@ -179,7 +243,8 @@ pub fn run_import(
     work_bin: Option<&Path>,
     library_root: &Path,
 ) -> Result<Imported, String> {
-    let src = match work_bin {
+    let licence = work_bin.map(licence_path).transpose()?;
+    let src = match licence.as_deref() {
         Some(work) => DirSource::pkg_and_licence(source, work),
         None => DirSource::open(source).map_err(|e| e.to_string())?,
     };
@@ -194,7 +259,7 @@ pub fn run_import(
         return Err(why);
     }
     if p.missing_work_bin {
-        return Err("this pkg has no work.bin and none was found beside it".into());
+        return Err("this pkg has no licence and none was found beside it".into());
     }
     let dir = library_root.join(&id);
     let tmp = library_root.join(format!(".{id}.importing"));

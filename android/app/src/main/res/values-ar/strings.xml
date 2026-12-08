@@ -78,12 +78,14 @@
     <string name="import_folder">مجلد</string>
     <string name="import_zip">Zip</string>
     <string name="import_homebrew">Homebrew (.vpk)</string>
-    <string name="import_licence">الترخيص (work.bin)</string>
+    <string name="import_licence">ملف الترخيص (work.bin أو zRIF)</string>
+    <string name="import_zrif">مفتاح zRIF</string>
+    <string name="import_zrif_hint">الصق مفتاح zRIF</string>
     <string name="pick">اختيار</string>
     <string name="not_picked">لم يتم الاختيار بعد</string>
     <string name="importing">جار الاستيراد...</string>
     <string name="import_failed">فشل الاستيراد.</string>
-    <string name="import_pkg_note">اختر ملف .pkg وملف الترخيص work.bin.</string>
+    <string name="import_pkg_note">اختر ملف .pkg، ثم اختر work.bin أو الصق مفتاح zRIF الخاص به. إذا أدخلت zRIF فسيُستخدم بدلاً من ملف الترخيص المختار.</string>
     <string name="import_folder_note">يتم نسخ المجلد كاملًا أولا، ثم فك تشفيره في المكتبة.</string>
     <string name="import_zip_note">ملف zip يحتوي مجلد لعبة مستخرجا.</string>
     <string name="import_vpk_note">ملف homebrew بصيغة .vpk.</string>
