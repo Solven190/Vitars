@@ -65,6 +65,7 @@ import org.vitaslop.android.data.UiPrefsStore
 import org.vitaslop.android.data.effective
 import org.vitaslop.android.ui.theme.GlassSurface
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
@@ -102,6 +103,7 @@ fun PlayerScreen(
     var menuPaused by remember { mutableStateOf(false) }
     val surfaceViewRef = remember { AtomicReference<SurfaceView?>(null) }
     val surfaceReadyRef = remember { AtomicBoolean(false) }
+    val presentFailuresRef = remember { AtomicInteger(0) }
     val activeTouch = remember { mutableMapOf<Int, TouchPoint>() }
     val globalSettings = remember { settingsStore.loadGlobal() }
     var settings by remember { mutableStateOf(globalSettings.effective(settingsStore.loadPatch(title.titleId))) }
@@ -145,6 +147,7 @@ fun PlayerScreen(
     DisposableEffect(title.titleId) {
         track.play()
         val running = AtomicBoolean(true)
+        val bootToken = NativeBridge.nextBootToken()
         val job = CoroutineScope(Dispatchers.Default).launch {
             try {
                 if (!NativeBridge.libraryLoaded) {
@@ -157,7 +160,7 @@ fun PlayerScreen(
                     error = NativeBridge.nativeLastError()
                     return@launch
                 }
-                val okBoot = NativeBridge.nativeBoot(library.gameDir(title.titleId).absolutePath, settingsStore.toJson(settings), library.saveRoot().absolutePath)
+                val okBoot = NativeBridge.nativeBoot(library.gameDir(title.titleId).absolutePath, settingsStore.toJson(settings), library.saveRoot().absolutePath, bootToken)
                 if (!okBoot) {
                     error = NativeBridge.nativeLastError().ifEmpty { context.getString(R.string.boot_failed) }
                     return@launch
@@ -166,9 +169,9 @@ fun PlayerScreen(
                 val pcm = ShortArray(4096)
                 var frames = 0
                 var last = System.currentTimeMillis()
-                var presentFailures = 0
                 var trackPaused = false
                 var lastPresentTime = 0L
+                presentFailuresRef.set(0)
                 while (isActive && running.get()) {
                     val effPaused = paused || autoPaused
                     if (effPaused != trackPaused) {
@@ -198,21 +201,22 @@ fun PlayerScreen(
                         }
                     }
                     var presented = false
+                    var presentFailed = false
                     val view = surfaceViewRef.get()
+                    // Missing surface parks; only valid-surface failures count.
                     if (view != null && surfaceReadyRef.get() && view.holder.surface.isValid) {
                         if (NativeBridge.nativePresent(view.holder.surface, view.width, view.height)) {
-                            presentFailures = 0
+                            presentFailuresRef.set(0)
                             presented = true
                             val nowPresent = System.currentTimeMillis()
                             if (lastPresentTime != 0L) frameTimeMs = (nowPresent - lastPresentTime).toInt()
                             lastPresentTime = nowPresent
                         } else {
-                            presentFailures++
+                            presentFailed = true
+                            presentFailuresRef.incrementAndGet()
                         }
-                    } else {
-                        presentFailures++
                     }
-                    if (!presented && presentFailures >= PRESENT_FAILURE_LIMIT) {
+                    if (presentFailed && presentFailuresRef.get() >= PRESENT_FAILURE_LIMIT) {
                         error = lastErrorIgnoringRoundLimit().ifEmpty { context.getString(R.string.present_failed) }
                         booted = false
                         fps = 0
@@ -240,7 +244,7 @@ fun PlayerScreen(
             track.release()
             CoroutineScope(Dispatchers.Default).launch {
                 withTimeoutOrNull(SHUTDOWN_JOIN_TIMEOUT_MS) { job.join() }
-                NativeBridge.nativeShutdown()
+                NativeBridge.nativeShutdown(bootToken)
             }
         }
     }
@@ -252,6 +256,7 @@ fun PlayerScreen(
                     surfaceViewRef.set(view)
                     view.holder.addCallback(object : SurfaceHolder.Callback {
                         override fun surfaceCreated(holder: SurfaceHolder) {
+                            presentFailuresRef.set(0)
                             surfaceReadyRef.set(true)
                         }
 

@@ -161,6 +161,15 @@ fn a_backed_file_appears_in_a_listing_with_its_size() {
 }
 
 #[test]
+fn the_app0_root_is_a_directory() {
+    let st = state();
+    for path in ["app0:", "app0:/"] {
+        assert!(st.io_is_dir(path), "{path:?} is the app0 root");
+    }
+    assert!(!st.io_is_dir(""), "a bare empty path is not a directory");
+}
+
+#[test]
 fn an_archive_only_directory_is_a_directory() {
     let mut st = state();
     st.fs

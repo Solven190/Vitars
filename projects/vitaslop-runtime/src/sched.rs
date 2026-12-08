@@ -1636,10 +1636,22 @@ where
     /// render loop never returns and capture a fixed number of frames. `max_rounds`
     /// caps the number of thread resumes so a busy-waiting guest cannot run unbounded.
     pub fn run_frames(&mut self, max_frames: u64, max_rounds: u64) -> RunReport {
+        self.run_frames_interruptible(max_frames, max_rounds, || false)
+    }
+
+    /// Like [`run_frames`](Self::run_frames), checking `interrupt` between rounds.
+    pub fn run_frames_interruptible(
+        &mut self,
+        max_frames: u64,
+        max_rounds: u64,
+        interrupt: impl Fn() -> bool,
+    ) -> RunReport {
         let mut rounds = 0u64;
         loop {
+            if interrupt() {
+                return RunReport::RoundLimit;
+            }
             if rounds >= max_rounds {
-                self.rounds_total += rounds;
                 return RunReport::RoundLimit;
             }
             rounds += 1;

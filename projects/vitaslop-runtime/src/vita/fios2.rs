@@ -521,30 +521,42 @@ pub(super) fn overlay_thread_set_disabled(st: &mut VitaState, disabled: i32) -> 
     i32::from(was)
 }
 
+/// The scheduler index for a path: 1 for a `host[0-9]:` path when more than one
+/// scheduler is available, otherwise 0.
+pub(super) fn recommended_scheduler(avail: i32, path: &str) -> i32 {
+    let b = path.as_bytes();
+    i32::from(
+        avail > 1
+            && b.len() >= 6
+            && &b[..4] == b"host"
+            && b[4].is_ascii_digit()
+            && b[5] == b':',
+    )
+}
+
 /// int _sceFiosKernelOverlayGetRecommendedScheduler(int avail,
-///     const char *partially_resolved_path, SceUInt64 *a3)
+///     const char *partially_resolved_path, SceUInt64 *args)
 ///
-/// Ask which IO scheduler suits a path - the answer on hardware depends on which
-/// physical device the path lands on (game card, internal storage, memory card),
-/// because their seek behaviour differs enough to want different queueing.
-///
-/// Every path here is served from one in-memory store with a single modelled
-/// bandwidth (see `vita::iofilemgr`), so there is exactly one device and therefore
-/// exactly one scheduler to recommend. The out-parameter is written rather than left
-/// alone so the caller does not read its own stack as a recommendation.
+/// The index is the return value. The args block is reserved input, not an
+/// out-parameter, so nothing is written through it.
 #[hostcall]
 pub(super) fn overlay_get_recommended_scheduler(
     ctx: &mut GuestCtx,
     _st: &mut VitaState,
-    _avail: i32,
-    _path: Ptr,
-    out: Ptr,
+    avail: i32,
+    path: Ptr,
+    args: Ptr,
 ) -> i32 {
-    if !out.is_null() {
-        ctx.write_u32(out.addr(), 0);
-        ctx.write_u32(out.addr() + 4, 0);
+    if args.is_null() {
+        EINVAL
+    } else {
+        let path = if path.is_null() {
+            String::new()
+        } else {
+            read_cstr(ctx, path.addr())
+        };
+        recommended_scheduler(avail, &path)
     }
-    0
 }
 
 // --- the directory-handle family ------------------------------------------------
@@ -656,4 +668,17 @@ pub(super) fn dh_sync_sync(st: &mut VitaState, dh: i32, _flag: i32) -> i32 {
 #[hostcall]
 pub(super) fn dh_close_sync(st: &mut VitaState, dh: i32) -> i32 {
     st.io_dclose(dh)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::recommended_scheduler;
+
+    #[test]
+    fn recommended_scheduler_is_the_return_value() {
+        assert_eq!(recommended_scheduler(2, "host0:file"), 1);
+        assert_eq!(recommended_scheduler(1, "host0:file"), 0);
+        assert_eq!(recommended_scheduler(2, "app0:file"), 0);
+        assert_eq!(recommended_scheduler(2, ""), 0);
+    }
 }

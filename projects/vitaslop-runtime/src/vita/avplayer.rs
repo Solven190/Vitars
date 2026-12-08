@@ -117,6 +117,9 @@ struct Source {
     streams: Vec<Stream>,
     video: Option<VideoPath>,
     audio: Option<AudioPath>,
+    /// Decoder open attempted; a failed open is not retried on handler replay.
+    video_open_attempted: bool,
+    audio_open_attempted: bool,
 }
 
 struct VideoPath {
@@ -371,6 +374,8 @@ fn open_source(st: &mut VitaState, path: &str) -> Result<Source, String> {
         streams,
         video: None,
         audio: None,
+        video_open_attempted: false,
+        audio_open_attempted: false,
     })
 }
 
@@ -630,15 +635,20 @@ fn do_start(st: &mut VitaState, handle: i32) -> i32 {
     });
     let frame_bytes = width * height * 3 / 2;
     let audio_channels = audio_track.map_or(0, |t| audio_shape(&src.mp4.tracks[t]).0);
-    let want_frames = if video_track.is_some() && p.frame_bufs.is_empty() {
-        p.video_buffers
+    let want_frames = if video_track.is_some() {
+        p.video_buffers.saturating_sub(p.frame_bufs.len() as u32)
     } else {
         0
     };
-    let want_pcm = audio_track.is_some() && p.pcm_bufs.is_empty();
-    // The title's allocators, all before anything changes (see the module docs).
+    let want_pcm = if audio_track.is_some() {
+        2usize.saturating_sub(p.pcm_bufs.len())
+    } else {
+        0
+    };
+    // Buffers are stored as each allocator call returns: this handler replays
+    // after every guest call, and a buffer held only in a local would be
+    // allocated again (and leaked) on each replay.
     tracing::info!(target: "vitaslop::status", handle, thread = thread, frames = want_frames, "SceAvPlayer: allocating frame buffers");
-    let mut frames = Vec::new();
     for _ in 0..want_frames {
         let call = GuestCall {
             entry: cb.allocate_texture,
@@ -647,40 +657,45 @@ fn do_start(st: &mut VitaState, handle: i32) -> i32 {
         let Some(r) = st.call_guest(call, None) else {
             return 0;
         };
-        frames.push(r.r0);
+        if r.r0 == 0 {
+            tracing::warn!(target: "vitaslop::movie", handle, "SceAvPlayer: the title's allocator refused a buffer");
+            return ERROR_OUT_OF_MEMORY;
+        }
+        let p = st.avplayers.get(handle).expect("checked");
+        p.frame_bufs.push(r.r0);
+        p.frame_bytes = frame_bytes;
     }
     tracing::info!(target: "vitaslop::status", handle, thread = thread, "SceAvPlayer: frame buffers allocated");
-    let mut pcm = Vec::new();
-    if want_pcm {
-        for _ in 0..2 {
-            let call = GuestCall {
-                entry: cb.allocate,
-                args: vec![cb.mem_object, 64, (AUDIO_FRAME as u32) * audio_channels * 2],
-            };
-            let Some(r) = st.call_guest(call, None) else {
-                return 0;
-            };
-            pcm.push(r.r0);
+    for _ in 0..want_pcm {
+        let call = GuestCall {
+            entry: cb.allocate,
+            args: vec![cb.mem_object, 64, (AUDIO_FRAME as u32) * audio_channels * 2],
+        };
+        let Some(r) = st.call_guest(call, None) else {
+            return 0;
+        };
+        if r.r0 == 0 {
+            tracing::warn!(target: "vitaslop::movie", handle, "SceAvPlayer: the title's allocator refused a buffer");
+            return ERROR_OUT_OF_MEMORY;
         }
+        st.avplayers.get(handle).expect("checked").pcm_bufs.push(r.r0);
     }
     tracing::info!(target: "vitaslop::status", handle, thread = thread, "SceAvPlayer: PCM buffers allocated");
-    if frames.contains(&0) || pcm.contains(&0) {
-        tracing::warn!(target: "vitaslop::movie", handle, "SceAvPlayer: the title's allocator refused a buffer");
-        return ERROR_OUT_OF_MEMORY;
-    }
     // Open the decoders once.
     let needs_open = st.avplayers.get(handle).is_some_and(|p| {
         p.source.as_ref().is_some_and(|s| {
-            (video_track.is_some() && s.video.is_none())
-                || (audio_track.is_some() && s.audio.is_none())
+            (video_track.is_some() && s.video.is_none() && !s.video_open_attempted)
+                || (audio_track.is_some() && s.audio.is_none() && !s.audio_open_attempted)
         })
     });
     if needs_open {
         let (video, audio) = {
             let p = st.avplayers.get(handle).expect("checked");
             let src = p.source.as_ref().expect("checked");
-            let avcc = video_track.map(|t| src.mp4.tracks[t].codec_config.clone());
-            let asc = audio_track.map(|t| {
+            let avcc = video_track
+                .filter(|_| src.video.is_none() && !src.video_open_attempted)
+                .map(|t| src.mp4.tracks[t].codec_config.clone());
+            let asc = audio_track.filter(|_| src.audio.is_none() && !src.audio_open_attempted).map(|t| {
                 (
                     src.mp4.tracks[t].audio_specific_config(),
                     audio_shape(&src.mp4.tracks[t]),
@@ -688,24 +703,23 @@ fn do_start(st: &mut VitaState, handle: i32) -> i32 {
             });
             (avcc, asc)
         };
-        tracing::info!(target: "vitaslop::status", handle, thread = thread, "SceAvPlayer: opening video decoder");
-        let video_dec = match video {
-            Some(avcc) => match crate::mp4::AvcC::parse(&avcc) {
-                Ok(parsed) => match st.video.open_h264(&avcc, parsed.length_size) {
-                    Ok(d) => Some(d),
-                    Err(e) => {
-                        tracing::warn!(target: "vitaslop::movie", handle, error = ?e, "SceAvPlayer: no video decoder - the movie will show no pictures");
-                        None
-                    }
-                },
-                Err(e) => {
-                    tracing::warn!(target: "vitaslop::movie", handle, error = ?e, "SceAvPlayer: the avcC record cannot be read");
-                    None
-                }
-            },
-            None => None,
-        };
-        tracing::info!(target: "vitaslop::status", handle, thread = thread, "SceAvPlayer: video decoder open returned");
+        {
+            let src = st
+                .avplayers
+                .get(handle)
+                .expect("checked")
+                .source
+                .as_mut()
+                .expect("checked");
+            if video.is_some() {
+                src.video_open_attempted = true;
+            }
+            if audio.is_some() {
+                src.audio_open_attempted = true;
+            }
+        }
+        // Audio opens first and its open waits for the decoder, so the two
+        // platform decoders are never created at the same time.
         tracing::info!(target: "vitaslop::status", handle, thread = thread, "SceAvPlayer: opening audio decoder");
         let audio_dec = match audio {
             Some((asc, (channels, rate))) => {
@@ -727,6 +741,24 @@ fn do_start(st: &mut VitaState, handle: i32) -> i32 {
             None => None,
         };
         tracing::info!(target: "vitaslop::status", handle, thread = thread, "SceAvPlayer: audio decoder open returned");
+        tracing::info!(target: "vitaslop::status", handle, thread = thread, "SceAvPlayer: opening video decoder");
+        let video_dec = match video {
+            Some(avcc) => match crate::mp4::AvcC::parse(&avcc) {
+                Ok(parsed) => match st.video.open_h264(&avcc, parsed.length_size) {
+                    Ok(d) => Some(d),
+                    Err(e) => {
+                        tracing::warn!(target: "vitaslop::movie", handle, error = ?e, "SceAvPlayer: no video decoder - the movie will show no pictures");
+                        None
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(target: "vitaslop::movie", handle, error = ?e, "SceAvPlayer: the avcC record cannot be read");
+                    None
+                }
+            },
+            None => None,
+        };
+        tracing::info!(target: "vitaslop::status", handle, thread = thread, "SceAvPlayer: video decoder open returned");
         let p = st.avplayers.get(handle).expect("checked");
         let src = p.source.as_mut().expect("checked");
         if let (Some(t), Some(decoder)) = (video_track, video_dec) {
@@ -759,12 +791,9 @@ fn do_start(st: &mut VitaState, handle: i32) -> i32 {
     tracing::info!(target: "vitaslop::status", handle, thread = thread, "SceAvPlayer: STATE_PLAY delivered");
     let now = st.guest_mono_us();
     let p = st.avplayers.get(handle).expect("checked");
-    if !frames.is_empty() {
-        p.frame_bufs = frames;
-        p.frame_bytes = frame_bytes;
-    }
-    if !pcm.is_empty() {
-        p.pcm_bufs = pcm;
+    if p.state == State::Stopped {
+        // Start after stop (or after the natural end) plays from the beginning.
+        seek(p, 0);
     }
     if matches!(p.state, State::Ready | State::Stopped) {
         p.state = State::Playing;
@@ -1002,6 +1031,9 @@ fn read_sample(st: &mut VitaState, fd: i32, sample: &crate::mp4::Sample) -> Vec<
 
 /// Keep the video decoder fed [`VIDEO_AHEAD`] pictures ahead and collect what it produced.
 fn pump_video(st: &mut VitaState, handle: i32) {
+    // One wrap per call: a decoder producing no pictures would otherwise
+    // cycle a short track for ever inside this loop.
+    let mut wrapped = false;
     loop {
         let Some(p) = st.avplayers.get(handle) else {
             return;
@@ -1028,8 +1060,9 @@ fn pump_video(st: &mut VitaState, handle: i32) {
             return;
         }
         if v.next >= samples.len() {
-            if looping && v.ready.is_empty() && !v.decoder.owes_frames() {
+            if looping && !wrapped && !samples.is_empty() && v.ready.is_empty() && !v.decoder.owes_frames() {
                 // The wrap: both streams restart at 0 ms and so does the clock.
+                wrapped = true;
                 seek(p, 0);
                 let now = st.guest_mono_us();
                 st.avplayers.get(handle).expect("present").origin_us = now;
@@ -1249,12 +1282,17 @@ fn do_get_video_data(ctx: &mut GuestCtx, st: &mut VitaState, handle: i32, info: 
 
 /// Keep the audio decoder fed and its PCM queued.
 fn pump_audio(st: &mut VitaState, handle: i32) {
+    // One wrap per call: a decoder producing no PCM would otherwise cycle
+    // the whole track for ever inside this loop.
+    let mut wrapped = false;
     loop {
         let Some(p) = st.avplayers.get(handle) else {
             return;
         };
+        let looping = p.looping;
         let Some(src) = &mut p.source else { return };
         let fd = src.fd;
+        let has_video = src.video.is_some();
         let Some(a) = &mut src.audio else { return };
         while let Ok(Some(out)) = a.decoder.poll() {
             a.pcm.extend(out.samples.iter().copied());
@@ -1266,6 +1304,15 @@ fn pump_audio(st: &mut VitaState, handle: i32) {
             let _ = a.decoder.finish();
             while let Ok(Some(out)) = a.decoder.poll() {
                 a.pcm.extend(out.samples.iter().copied());
+            }
+            if looping && !wrapped && !has_video && !samples.is_empty() && a.pcm.is_empty() {
+                // Audio-only wrap; with video, pump_video owns the wrap.
+                let p = st.avplayers.get(handle).expect("present");
+                wrapped = true;
+                seek(p, 0);
+                let now = st.guest_mono_us();
+                st.avplayers.get(handle).expect("present").origin_us = now;
+                continue;
             }
             return;
         }

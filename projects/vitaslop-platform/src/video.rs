@@ -178,7 +178,7 @@ impl VideoDecodeFactory for H264Factory {
 fn off_thread(
     build: impl FnOnce() -> Result<VideoDecoder, VideoError> + Send + 'static,
 ) -> Result<Box<dyn VideoDecode>, VideoError> {
-    Ok(Box::new(ThreadedDecode::spawn(build)))
+    Ok(Box::new(ThreadedDecode::spawn(build)?))
 }
 
 #[cfg(all(feature = "video", target_arch = "wasm32"))]
@@ -407,8 +407,11 @@ impl ThreadedDecode {
     /// it stalled a fighting title's movie start (the presenter's write-back waited 128 ms for
     /// that thread; the speakers went dry 108 ms). On the device the open is immediate and the
     /// decoder block readies itself. A build that fails answers every job with its error.
-    fn spawn(build: impl FnOnce() -> Result<VideoDecoder, VideoError> + Send + 'static) -> ThreadedDecode {
+    fn spawn(
+        build: impl FnOnce() -> Result<VideoDecoder, VideoError> + Send + 'static,
+    ) -> Result<ThreadedDecode, VideoError> {
         let (work_tx, work_rx) = std::sync::mpsc::channel::<Job>();
+        let (opened_tx, opened_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let shared = std::sync::Arc::new(std::sync::Mutex::new(Answers {
             // Until the build on the thread reports what it got (and each decode refines it).
             detail: "the platform decoder, opening on its own thread".to_string(),
@@ -419,21 +422,24 @@ impl ThreadedDecode {
         let worker_answered = answered.clone();
         let worker = std::thread::Builder::new()
             .name("vitaslop-video".to_string())
+            .stack_size(8 << 20)
             .spawn(move || {
                 let mut decoder = match build() {
                     Ok(d) => {
                         if let Ok(mut a) = worker_shared.lock() {
                             a.detail = d.describe();
                         }
+                        let _ = opened_tx.send(Ok(()));
                         d
                     }
                     Err(e) => {
+                        let _ = opened_tx.send(Err(e.to_string()));
                         if let Ok(mut a) = worker_shared.lock() {
                             a.failed.get_or_insert(e.to_string());
                         }
                         // Every submit still gets its answer, or `drain_owed` waits for ever.
                         while let Ok(job) = work_rx.recv() {
-                            if let Job::Submit { epoch, .. } = job {
+                            if let Job::Submit { epoch, .. } | Job::Finish { epoch } = job {
                                 let Ok(mut a) = worker_shared.lock() else { return };
                                 match a.retired.iter_mut().find(|(e, _)| *e == epoch) {
                                     Some((_, n)) => *n += 1,
@@ -446,15 +452,15 @@ impl ThreadedDecode {
                     }
                 };
                 while let Ok(job) = work_rx.recv() {
-                    // Only a SUBMIT is an input the caller is owed an answer for: it is the
-                    // only job that incremented `outstanding`, and retiring a `Finish` against
-                    // that count would say "nothing is owed" while a picture is still coming -
-                    // which is precisely the un-parked spin this whole path exists to avoid.
+                    // Submit and Finish both increment `outstanding`: the tail pictures a
+                    // Finish releases are owed exactly like a submit's answer, and retiring
+                    // only submits would let the caller declare the movie finished before
+                    // the worker had even processed the Finish job.
                     let (epoch, owed, result) = match job {
                         Job::Submit { sample, pts, epoch } => {
                             (epoch, true, VideoDecode::submit(&mut decoder, &sample, pts))
                         }
-                        Job::Finish { epoch } => (epoch, false, VideoDecode::finish(&mut decoder)),
+                        Job::Finish { epoch } => (epoch, true, VideoDecode::finish(&mut decoder)),
                         Job::Reset { epoch } => (epoch, false, VideoDecode::reset(&mut decoder)),
                     };
                     let mut answers = match worker_shared.lock() {
@@ -510,13 +516,29 @@ impl ThreadedDecode {
                 }
             })
             .expect("a decoder thread");
-        ThreadedDecode {
+        let threaded = ThreadedDecode {
             work: Some(work_tx),
             shared,
             answered,
             worker: Some(worker),
             outstanding: 0,
             epoch: 0,
+        };
+        // Android codec creation must not overlap another decoder's creation,
+        // so the open is not done until the worker reports it. Elsewhere the
+        // open stays asynchronous and a failure surfaces through `poll`.
+        #[cfg(target_os = "android")]
+        match opened_rx.recv() {
+            Ok(Ok(())) => Ok(threaded),
+            Ok(Err(e)) => Err(VideoError::Stream(e)),
+            Err(_) => Err(VideoError::Stream(
+                "the video decoder thread has stopped".to_string(),
+            )),
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            drop(opened_rx);
+            Ok(threaded)
         }
     }
 
@@ -569,7 +591,9 @@ impl VideoDecode for ThreadedDecode {
 
     fn finish(&mut self) -> Result<(), VideoError> {
         let epoch = self.epoch;
-        self.send(Job::Finish { epoch })
+        self.send(Job::Finish { epoch })?;
+        self.outstanding += 1;
+        Ok(())
     }
 
     fn owes_frames(&self) -> bool {
@@ -714,8 +738,13 @@ impl From<vitaslop_h264::Error> for VideoError {
 /// `VITASLOP_VIDEO_HARDWARE=1` is the arm back to the hardware decoder on every host.
 #[cfg(feature = "video")]
 fn movie_hardware() -> Option<bool> {
-    let on = crate::knobs::var("VITASLOP_VIDEO_HARDWARE").is_ok_and(|v| v.trim() == "1");
-    Some(on)
+    match crate::knobs::var("VITASLOP_VIDEO_HARDWARE") {
+        Ok(v) => Some(v.trim() == "1"),
+        // Android keeps the platform default, which is the device's own
+        // decoder; the software choice above is for desktop and browser.
+        Err(_) if cfg!(target_os = "android") => None,
+        Err(_) => Some(false),
+    }
 }
 
 #[cfg(feature = "video")]
@@ -910,5 +939,51 @@ mod tests {
             assert_eq!(got, expected, "frame {index} differs through the platform seam");
         }
         assert!(!decoder.owes_frames(), "every submitted access unit was answered");
+    }
+    /// Tail pictures released by `finish` are owed until the worker retires
+    /// the Finish job; declaring the movie finished before that loses them.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn threaded_finish_owes_tail_frames() {
+        let stream = vitaslop_h264::synth::synthesize(8, 6, 4);
+        let mut splitter = vitaslop_h264::bitstream::AuSplitter::new();
+        let mut units = Vec::new();
+        splitter.push_annex_b(&stream.annex_b, &mut units).unwrap();
+        splitter.finish(&mut units).unwrap();
+        let record = vitaslop_h264::bitstream::avcc::AvcC::from_parameter_sets(
+            splitter.sets.sps_nals(),
+            splitter.sets.pps_nals(),
+            4,
+        )
+        .unwrap();
+        let mut factory = H264Factory;
+        let mut decoder = match factory.open_h264(&record.to_bytes(), 4) {
+            Ok(d) => d,
+            Err(VideoError::NoDecoder(_)) => return,
+            Err(e) => panic!("{e}"),
+        };
+        for (index, unit) in units.iter().enumerate() {
+            let mut sample = Vec::new();
+            vitaslop_h264::bitstream::avcc::annex_b_to_length_prefixed(&unit.data, 4, &mut sample);
+            decoder.submit(&sample, index as i64).unwrap();
+        }
+        decoder.drain_owed();
+        let mut decoded = 0;
+        loop {
+            match decoder.poll() {
+                Ok(Some(_)) => decoded += 1,
+                Ok(None) => break,
+                // No decoder on this host; the seam test above skips likewise.
+                Err(_) => return,
+            }
+        }
+        decoder.finish().unwrap();
+        assert!(decoder.owes_frames(), "finish is owed until retired");
+        decoder.drain_owed();
+        while decoder.poll().unwrap().is_some() {
+            decoded += 1;
+        }
+        assert_eq!(decoded, stream.frames.len());
+        assert!(!decoder.owes_frames());
     }
 }

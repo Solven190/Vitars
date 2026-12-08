@@ -60,31 +60,23 @@ pub(in crate::vita) fn app_mgr_get_app_state(
     0
 }
 
-/// int sceFiosOverlayGetRecommendedScheduler02(int avail, const char *path, SceUInt64 *out)
+/// int sceFiosOverlayGetRecommendedScheduler02(int avail, const char *path)
 ///
-/// Asks which I/O scheduler suits a path. Advisory by nature: there is one synchronous
-/// file backend here and no overlays are mounted, so there is nothing to recommend and the
-/// out-param is set to a DEFINED zero rather than left as stack garbage (which a caller
-/// would read as a real scheduler id).
-///
-/// Note what is deliberately NOT implemented alongside it: the overlay MOUNT calls
-/// (`sceFiosOverlayAddForProcess02` and friends). Accepting a mount and then ignoring it
-/// would silently resolve paths against the wrong layer - a title overlaying its patch
-/// directory over its app directory would read pre-patch files with no sign anything was
-/// wrong. Those stay unimplemented so they hard-fail if a title actually uses them.
+/// The scheduler index is the return value; there is no out-parameter. Writing
+/// through the caller's third register would corrupt whatever it happens to hold.
 #[hostcall]
 pub(in crate::vita) fn fios_overlay_get_recommended_scheduler(
     ctx: &mut GuestCtx,
     _st: &mut VitaState,
-    _avail: u32,
-    _path: Ptr,
-    out: Ptr,
+    avail: i32,
+    path: Ptr,
 ) -> i32 {
-    if !out.is_null() {
-        ctx.write_u32(out.addr(), 0);
-        ctx.write_u32(out.addr() + 4, 0);
-    }
-    0
+    let path = if path.is_null() {
+        String::new()
+    } else {
+        ctx.read_cstr(path.addr(), 0x400)
+    };
+    super::super::fios2::recommended_scheduler(avail, &path)
 }
 
 /// int sceAppMgrIsGameProgram(void)

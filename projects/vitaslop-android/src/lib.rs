@@ -46,9 +46,8 @@ use jni_bridge::{AndroidWorld, SharedInput};
 /// (`vitaslop_runtime::host_calls::QUANTUM_FUEL`).
 const QUANTUM_FUEL: u64 = 5_000_000;
 
-/// Rounds per `run_frames` chunk. The wall-clock budget is checked between chunks
-/// only, so one chunk can overshoot it by up to one 5M-fuel quantum; a hard
-/// deadline needs an upstream run_frames deadline parameter.
+/// Rounds per `run_frames` chunk. Pause, stop and the wall-clock budget are
+/// checked between rounds inside the chunk; one resume can still overshoot.
 const RUN_CHUNK_ROUNDS: u64 = 1024;
 
 /// Wall-clock budget for one `nativeRunFrames` call.
@@ -56,7 +55,7 @@ const RUN_CALL_BUDGET: Duration = Duration::from_millis(50);
 
 /// Compile pool bounds.
 const COMPILE_WORKERS: usize = 4;
-const COMPILE_WORKER_STACK: usize = 8 * 1024 * 1024;
+const COMPILE_WORKER_STACK: usize = 32 * 1024 * 1024;
 
 /// The shared PCM ring, reachable without the bridge lock so audio
 /// polling never waits on the guest run.
@@ -85,11 +84,11 @@ struct BridgeState {
     /// Boot generation; shutdown bumps it.
     boot_epoch: u64,
     /// Boot in progress.
-    booting: bool,
+    booting: Arc<AtomicBool>,
     /// Pause gate: `nativeRunFrames` returns without running the guest while set.
-    paused: AtomicBool,
+    paused: Arc<AtomicBool>,
     /// Stop gate: `nativeRunFrames` returns between chunks while set.
-    stop_requested: AtomicBool,
+    stop_requested: Arc<AtomicBool>,
     /// The run-end fault summary was already emitted for this boot.
     summary_emitted: bool,
 }
@@ -111,9 +110,9 @@ impl Default for BridgeState {
             renderer: Arc::new(Mutex::new(None)),
             last_error: String::new(),
             boot_epoch: 0,
-            booting: false,
-            paused: AtomicBool::new(false),
-            stop_requested: AtomicBool::new(false),
+            booting: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
+            stop_requested: Arc::new(AtomicBool::new(false)),
             summary_emitted: false,
         }
     }
@@ -138,6 +137,12 @@ fn init_compile_pool() {
             .build_global()
         {
             tracing::warn!(target: "vitaslop::android", "compile pool: {error}");
+        } else {
+            tracing::info!(
+                target: "vitaslop::status",
+                "compile pool: {COMPILE_WORKERS} workers, {} MiB stacks",
+                COMPILE_WORKER_STACK / (1024 * 1024)
+            );
         }
     });
 }
@@ -227,8 +232,28 @@ fn read_int_array(env: &mut EnvUnowned, array: &JIntArray) -> Option<Vec<i32>> {
     }
 }
 
-fn set_error(state: &mut BridgeState, message: String) {
+/// Last bridge error, outside the bridge lock: the panic guard records
+/// through here, and it must never wait on a lock the panicking body held.
+fn last_error_store() -> &'static Mutex<String> {
+    static LAST_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
+    LAST_ERROR.get_or_init(|| Mutex::new(String::new()))
+}
+
+fn record_error(message: String) {
     tracing::error!(target: "vitaslop::android", "{message}");
+    *last_error_store().lock().unwrap_or_else(|e| e.into_inner()) = message;
+}
+
+fn clear_error(state: &mut BridgeState) {
+    state.last_error.clear();
+    last_error_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+fn set_error(state: &mut BridgeState, message: String) {
+    record_error(message.clone());
     state.last_error = message;
 }
 
@@ -256,7 +281,7 @@ fn guard<T>(name: &'static str, default: T, body: impl FnOnce() -> T) -> T {
     match catch_unwind(AssertUnwindSafe(body)) {
         Ok(value) => value,
         Err(_) => {
-            set_error(&mut lock_bridge(), format!("{name}: panic"));
+            record_error(format!("{name}: panic"));
             default
         }
     }
@@ -271,26 +296,27 @@ fn guard_string<'local>(
     let text = match catch_unwind(AssertUnwindSafe(body)) {
         Ok(text) => text,
         Err(_) => {
-            set_error(&mut lock_bridge(), format!("{name}: panic"));
+            record_error(format!("{name}: panic"));
             String::new()
         }
     };
     new_string(&mut env, &text)
 }
 
-/// Boot flag reset on every exit path.
-struct ClearBootingOnDrop;
+/// Boot flag reset on every exit path. Holds the atomic directly so the
+/// drop never takes the bridge lock, including during panic unwinding.
+struct ClearBootingOnDrop(Arc<AtomicBool>);
 
 impl Drop for ClearBootingOnDrop {
     fn drop(&mut self) {
-        lock_bridge().booting = false;
+        self.0.store(false, Ordering::Release);
     }
 }
 
-/// Flush saves past the rate floor; errors are logged, not fatal here.
-fn flush_save(save: &mut Option<SaveStore>, sched: &mut ThreadedScheduler<VitaEnv>) {
+/// Flush saves; `force` skips the rate floor. Errors are logged, not fatal.
+fn flush_save(save: &mut Option<SaveStore>, sched: &mut ThreadedScheduler<VitaEnv>, force: bool) {
     if let Some(save) = save.as_mut()
-        && let Err(message) = save.flush(&mut sched.host().state, true)
+        && let Err(message) = save.flush(&mut sched.host().state, force)
     {
         tracing::warn!(target: "vitaslop::android", "save flush: {message}");
     }
@@ -327,7 +353,7 @@ fn native_init(
     version: JString,
 ) -> jboolean {
     let mut state = lock_bridge();
-    state.last_error.clear();
+    clear_error(&mut state);
     state.files_dir = read_string(&mut env, &files_dir);
     state.cache_dir = read_string(&mut env, &cache_dir);
     state.version = read_string(&mut env, &version);
@@ -373,7 +399,8 @@ fn native_init(
 }
 
 /// Boot a title from its extracted directory; install the audio sink, restore
-/// saves and install the scene-completion hook. Returns false on failure.
+/// saves and install the scene-completion hook. `token` is claimed as the
+/// boot epoch before work starts; pass it back to `nativeShutdown`.
 ///
 /// # Safety
 ///
@@ -387,9 +414,10 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeBoot(
     game_dir: JString,
     settings_json: JString,
     save_root: JString,
+    token: jlong,
 ) -> jboolean {
     guard("nativeBoot", jboolean::from(false), move || {
-        native_boot(env, game_dir, settings_json, save_root)
+        native_boot(env, game_dir, settings_json, save_root, token)
     })
 }
 
@@ -398,13 +426,14 @@ fn native_boot(
     game_dir: JString,
     settings_json: JString,
     save_root: JString,
+    token: jlong,
 ) -> jboolean {
     let game_dir = read_string(&mut env, &game_dir);
     let settings_json = read_string(&mut env, &settings_json);
     let save_root = read_string(&mut env, &save_root);
     {
         let mut state = lock_bridge();
-        if state.booting {
+        if state.booting.load(Ordering::Acquire) {
             set_error(
                 &mut state,
                 "nativeBoot: boot already in progress".to_string(),
@@ -425,15 +454,20 @@ fn native_boot(
             );
             return jboolean::from(false);
         }
-        state.last_error.clear();
+        if token <= 0 {
+            set_error(&mut state, "nativeBoot: invalid boot token".to_string());
+            return jboolean::from(false);
+        }
+        state.boot_epoch = token as u64;
+        clear_error(&mut state);
         state.input.clear();
         state.audio_ring.clear();
         state.paused.store(false, Ordering::Release);
         state.stop_requested.store(false, Ordering::Release);
         state.summary_emitted = false;
-        state.booting = true;
+        state.booting.store(true, Ordering::Release);
     }
-    let _booting = ClearBootingOnDrop;
+    let _booting = ClearBootingOnDrop(lock_bridge().booting.clone());
     let (input, audio_ring, renderer, version, epoch) = {
         let state = lock_bridge();
         (
@@ -581,6 +615,10 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
         let sched = sched.lock().unwrap_or_else(|e| e.into_inner());
         sched.frames() + 1
     };
+    let (paused, stop_requested) = {
+        let state = lock_bridge();
+        (state.paused.clone(), state.stop_requested.clone())
+    };
     // The guest runs without the bridge lock, in round chunks: the lock
     // frees between chunks, and the call returns on the wall-clock budget.
     let (report, exec) = {
@@ -590,9 +628,7 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
         loop {
             // Pause and stop gates, checked between chunks: a chunk already
             // running finishes first.
-            if lock_bridge().paused.load(Ordering::Acquire)
-                || lock_bridge().stop_requested.load(Ordering::Acquire)
-            {
+            if paused.load(Ordering::Acquire) || stop_requested.load(Ordering::Acquire) {
                 break (RunReport::RoundLimit, exec);
             }
             let chunk = remaining.min(RUN_CHUNK_ROUNDS);
@@ -601,7 +637,11 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
             }
             let (chunk_report, chunk_exec, stdout) = {
                 let mut sched = sched.lock().unwrap_or_else(|e| e.into_inner());
-                let chunk_report = sched.run_frames(target, chunk);
+                let chunk_report = sched.run_frames_interruptible(target, chunk, || {
+                    paused.load(Ordering::Acquire)
+                        || stop_requested.load(Ordering::Acquire)
+                        || started.elapsed() >= RUN_CALL_BUDGET
+                });
                 let chunk_exec = sched.host().state.exec_request.take();
                 // Guest prints land in the run log with the rest of the faults.
                 let stdout = std::mem::take(&mut sched.host().state.capture.stdout);
@@ -641,40 +681,47 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
         match report {
             RunReport::Error(message) => {
                 set_error(&mut state, format!("guest error: {message}"));
-                let guard = sched.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = sched.lock().unwrap_or_else(|e| e.into_inner());
+                flush_save(&mut state.save, &mut guard, true);
                 emit_fault_summary(&mut state, &guard);
                 return 2;
             }
             RunReport::Deadlock(threads) => {
                 set_error(&mut state, format!("guest deadlock: {threads:?}"));
-                let guard = sched.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = sched.lock().unwrap_or_else(|e| e.into_inner());
+                flush_save(&mut state.save, &mut guard, true);
                 emit_fault_summary(&mut state, &guard);
                 return 3;
             }
             _ => {}
         }
         let Some(path) = exec else {
-            return match report {
+            // Periodic flush during play; forced when the guest ends.
+            let (code, force) = match report {
                 RunReport::FramesReached(_) => {
-                    state.last_error.clear();
-                    0
+                    clear_error(&mut state);
+                    (0, false)
                 }
                 RunReport::Finished(code) => {
                     tracing::info!(target: "vitaslop::android", "guest finished (exit {code})");
-                    state.last_error.clear();
-                    let guard = sched.lock().unwrap_or_else(|e| e.into_inner());
-                    emit_fault_summary(&mut state, &guard);
-                    1
+                    clear_error(&mut state);
+                    (1, true)
                 }
-                RunReport::RoundLimit => 4,
+                RunReport::RoundLimit => (4, false),
                 RunReport::Error(_) | RunReport::Deadlock(_) => unreachable!(),
             };
+            let mut guard = sched.lock().unwrap_or_else(|e| e.into_inner());
+            flush_save(&mut state.save, &mut guard, force);
+            if code == 1 {
+                emit_fault_summary(&mut state, &guard);
+            }
+            return code;
         };
         // The title exec'd into another executable: flush saves, drop the
         // old scheduler and boot the new title in place.
         if let Some(old) = state.sched.take() {
             let mut old = old.lock().unwrap_or_else(|e| e.into_inner());
-            flush_save(&mut state.save, &mut old);
+            flush_save(&mut state.save, &mut old, true);
         }
         let game_dir = state.game_dir.clone();
         let version = state.version.clone();
@@ -685,7 +732,7 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
         let audio_ring = state.audio_ring.clone();
         audio_ring.clear();
         let renderer = state.renderer.clone();
-        state.booting = true;
+        state.booting.store(true, Ordering::Release);
         state.summary_emitted = false;
         Some((path, game_dir, version, save_root, files_dir, input, audio_ring, renderer))
     };
@@ -698,7 +745,7 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
         );
         return 2;
     };
-    let _booting = ClearBootingOnDrop;
+    let _booting = ClearBootingOnDrop(lock_bridge().booting.clone());
     // Boot without the bridge lock, so input, pause, shutdown and
     // Diagnostics are not blocked on it.
     let cache = CompileCache::new_with_token(std::path::Path::new(&game_dir), &path, &version);
@@ -924,7 +971,7 @@ fn native_present(
     if let Some(message) = pending {
         set_error(&mut state, message);
     } else if ok {
-        state.last_error.clear();
+        clear_error(&mut state);
     } else {
         set_error(&mut state, "present: frame not presented".to_string());
     }
@@ -1037,7 +1084,7 @@ fn native_pause() {
     if let Some(sched) = sched.as_ref() {
         let mut sched = sched.lock().unwrap_or_else(|e| e.into_inner());
         sched.pause_guest();
-        flush_save(save, &mut sched);
+        flush_save(save, &mut sched, true);
     }
 }
 
@@ -1152,28 +1199,34 @@ fn native_poll_audio(mut env: EnvUnowned, out: JShortArray, max_samples: jint) -
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeShutdown(
     _env: EnvUnowned,
     _class: JClass,
+    epoch: jlong,
 ) {
-    guard("nativeShutdown", (), native_shutdown)
+    guard("nativeShutdown", (), move || native_shutdown(epoch))
 }
 
-fn native_shutdown() {
+fn native_shutdown(epoch: jlong) {
     let mut state = lock_bridge();
+    // Only the claimed boot token may shut down; a delayed shutdown for an
+    // earlier screen must not kill a newer title, booting or installed.
+    if epoch <= 0 || epoch as u64 != state.boot_epoch {
+        return;
+    }
     // Set before the scheduler lock below: a run in progress sees it between
     // chunks and returns, so shutdown waits at most for the chunk in flight.
     // A fully non-stalling shutdown needs an upstream cooperative stop.
     state.stop_requested.store(true, Ordering::Release);
     state.paused.store(false, Ordering::Release);
-    state.boot_epoch += 1;
+    state.boot_epoch = 0;
     state.input.clear();
     state.audio_ring.clear();
-    state.last_error.clear();
+    clear_error(&mut state);
     if let Some(sched) = state.sched.take() {
         let mut sched = sched.lock().unwrap_or_else(|e| e.into_inner());
         // User quit mid-run: the run never reached a terminal report, so the
         // summary goes out here instead. Skipped when the run already ended
         // terminally and reported it.
         emit_fault_summary(&mut state, &sched);
-        flush_save(&mut state.save, &mut sched);
+        flush_save(&mut state.save, &mut sched, true);
     }
     if let Some(mut gfx) = state.gfx.take() {
         gfx.release();
@@ -1259,7 +1312,10 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeLastE
 }
 
 fn native_last_error() -> String {
-    lock_bridge().last_error.clone()
+    last_error_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// Import a picked title into the library, writing a dump tree the boot
@@ -1292,7 +1348,7 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeImpor
 fn native_import(source: String, work: String, root: String) -> String {
     {
         let mut state = lock_bridge();
-        state.last_error.clear();
+        clear_error(&mut state);
     }
     let result = import::run_import(
         std::path::Path::new(&source),

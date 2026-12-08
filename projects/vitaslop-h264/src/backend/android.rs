@@ -75,12 +75,18 @@ impl Codec {
                 low_latency,
                 "MediaCodec: creating video decoder",
             );
-            let codec_raw = match select_decoder(env, mime, hardware, low_latency) {
-                Some(name) => match create_by_codec_name(env, &name) {
-                    Ok(raw) => raw,
-                    Err(_) => create_decoder_by_type(env, mime)?,
-                },
-                None => create_decoder_by_type(env, mime)?,
+            // The platform default is its preferred decoder, so the codec
+            // list is only scanned for a software or low-latency request.
+            let codec_raw = if hardware && !low_latency {
+                create_decoder_by_type(env, mime)?
+            } else {
+                match select_decoder(env, mime, hardware, low_latency) {
+                    Some(name) => match create_by_codec_name(env, &name) {
+                        Ok(raw) => raw,
+                        Err(_) => create_decoder_by_type(env, mime)?,
+                    },
+                    None => create_decoder_by_type(env, mime)?,
+                }
             };
             let codec_obj = unsafe { JObject::from_raw(env, codec_raw) };
             let name_obj = env

@@ -378,10 +378,11 @@ pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     // `VITASLOP_GXP_DEPTH24=1` declines the feature where it is offered, so a desktop renders
     // with the `Depth24PlusStencil8` attachment a device without it (the PowerVR phone) gets.
     let depth24 = vitaslop_platform::knobs::var("VITASLOP_GXP_DEPTH24").map(|v| v == "1").unwrap_or(false);
-    if have.contains(wgpu::Features::DEPTH32FLOAT_STENCIL8) && !depth24 {
+    let depth32 = have.contains(wgpu::Features::DEPTH32FLOAT_STENCIL8) && !depth24;
+    if depth32 {
         want |= wgpu::Features::DEPTH32FLOAT_STENCIL8;
-        DEPTH32F_STENCIL8.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    DEPTH32F_STENCIL8.store(depth32, std::sync::atomic::Ordering::Relaxed);
     report_status!("gxm depth: depth attachments are {:?}.", depth_format());
     let unclipped = want.contains(wgpu::Features::DEPTH_CLIP_CONTROL)
         && vitaslop_platform::knobs::var("VITASLOP_GXP_UNCLIPPED_DEPTH").map(|v| v == "1").unwrap_or(false);
@@ -1261,11 +1262,52 @@ pub fn take_precompile_ms() -> f64 {
 
 
 /// Shader pairs whose PIPELINE the device itself refused, keyed the way every other report
-/// here keys a pair.
-pub(crate) fn poisoned_pairs() -> &'static std::sync::Mutex<std::collections::HashSet<u64>> {
-    static POISONED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
+/// here keys a pair, and the device generation that refused them.
+///
+/// The generation is what bounds the damage: a refusal is a fact about ONE device, so it
+/// must not outlive that device. Without the bound, a transient driver rejection (a Mali
+/// pipeline compile that fails once under memory pressure, say) deleted that pair's draws
+/// for the life of the PROCESS, across every later surface, device and title.
+struct PoisonedPairs {
+    generation: u64,
+    pairs: std::collections::HashSet<u64>,
+}
+
+fn poisoned_pairs() -> &'static std::sync::Mutex<PoisonedPairs> {
+    static POISONED: std::sync::OnceLock<std::sync::Mutex<PoisonedPairs>> =
         std::sync::OnceLock::new();
-    POISONED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+    POISONED.get_or_init(|| {
+        std::sync::Mutex::new(PoisonedPairs { generation: 0, pairs: std::collections::HashSet::new() })
+    })
+}
+
+/// Start a new device generation: forget every pair a previous device refused, so the new
+/// device gets to build each pipeline once and refuse it on its own evidence.
+///
+/// Called from `GxmRenderer::new`, which every front end builds on the device it is about
+/// to draw with - and on Android a new surface means a new device AND a new renderer (the
+/// old renderer slot is cleared when the surface is built), so surface recreation is
+/// covered by the same call. The new renderer's pipeline cache is empty, so a forgotten
+/// pair really is rebuilt rather than re-bound from a cache holding the refused pipeline.
+/// A pair the new device also refuses is poisoned again by its own error, at the cost of
+/// the one frame that binds it.
+pub(crate) fn begin_poison_generation() {
+    let cleared = {
+        let mut state = poisoned_pairs().lock().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        let cleared = state.pairs.len();
+        state.pairs.clear();
+        // Under the lock, so a refusal landing on the new device cannot have its
+        // fast-path flag cleared from under it by this generation change.
+        ANY_POISONED.store(false, std::sync::atomic::Ordering::Relaxed);
+        cleared
+    };
+    if cleared > 0 {
+        report_status!(
+            "gxp poison: {cleared} pair(s) a previous device refused are being retried on \
+             this device - a refusal belongs to the device that made it, not to the process"
+        );
+    }
 }
 
 
@@ -1293,12 +1335,12 @@ pub fn note_device_error(kind: &str, msg: &str) -> usize {
         let hex = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_hexdigit()).len();
         let Ok(key) = u64::from_str_radix(&rest[..hex], 16) else { continue };
         rest = &rest[hex..];
-        if poisoned_pairs().lock().unwrap_or_else(|e| e.into_inner()).insert(key) {
+        if poisoned_pairs().lock().unwrap_or_else(|e| e.into_inner()).pairs.insert(key) {
             ANY_POISONED.store(true, std::sync::atomic::Ordering::Relaxed);
             newly += 1;
             report_warn!(
                 "gxp pair {key:016x}: THE DEVICE REFUSED THIS PIPELINE [{kind}] and every draw \
-                 that uses it is being DROPPED from here on. One invalid pipeline invalidates \
+                 that uses it is being DROPPED on this device. One invalid pipeline invalidates \
                  the whole command buffer, so leaving it in loses the entire frame - this trades \
                  one object for every other object in it. THE PICTURE IS NOW INCOMPLETE and this \
                  is not a fix: the pair is named so it can be dumped with \
@@ -1344,11 +1386,12 @@ pub fn gxp_pair_poisoned(key: u64) -> bool {
     if !ANY_POISONED.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
-    poisoned_pairs().lock().unwrap_or_else(|e| e.into_inner()).contains(&key)
+    poisoned_pairs().lock().unwrap_or_else(|e| e.into_inner()).pairs.contains(&key)
 }
 
 
-/// Set once [`note_device_error`] poisons anything. See [`gxp_pair_poisoned`].
+/// Set while the current device generation has poisoned anything; cleared with the set by
+/// [`begin_poison_generation`]. See [`gxp_pair_poisoned`].
 pub(crate) static ANY_POISONED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 
@@ -1924,3 +1967,25 @@ pub fn gxp_clip_retry_every_frame() -> bool {
     *ON.get_or_init(|| matches!(vitaslop_platform::knobs::var("VITASLOP_GXP_CLIP_RETRY_EVERY_FRAME").as_deref(), Ok("1")))
 }
 
+
+#[cfg(test)]
+mod poison_tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_is_forgotten_on_the_next_device_generation() {
+        let key = 0x0123_4567_89ab_cdefu64;
+        let msg = format!("[Invalid RenderPipeline \"gxp:{key:016x}\"]");
+        begin_poison_generation();
+        assert_eq!(note_device_error("test", &msg), 1);
+        assert!(gxp_pair_poisoned(key));
+        // The same refusal again on the same device is not new.
+        assert_eq!(note_device_error("test", &msg), 0);
+        // A new device retries the pair, and can refuse it again on its own evidence.
+        begin_poison_generation();
+        assert!(!gxp_pair_poisoned(key));
+        assert_eq!(note_device_error("test", &msg), 1);
+        assert!(gxp_pair_poisoned(key));
+        begin_poison_generation();
+    }
+}

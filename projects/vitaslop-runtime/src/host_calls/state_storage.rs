@@ -633,7 +633,9 @@ impl VitaState {
 
     /// Whether a path names a directory (explicit or implied by its contents).
     pub fn io_is_dir(&self, path: &str) -> bool {
-        self.fs.is_dir(&vfs_key(path))
+        // The explicit app0 root is a directory; a bare empty path is not.
+        path.trim_end_matches('/').eq_ignore_ascii_case("app0:")
+            || self.fs.is_dir(&vfs_key(path))
     }
 
     /// Whether `fd` is a live DIRECTORY descriptor.

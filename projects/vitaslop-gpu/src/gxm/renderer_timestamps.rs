@@ -159,6 +159,10 @@ impl GxmRenderer {
         queue: &wgpu::Queue,
         color_format: wgpu::TextureFormat,
     ) -> Self {
+        // A renderer is built on the device it will draw with, so this is a new device
+        // generation for pipeline refusals: pairs a previous device poisoned are retried
+        // here instead of being dropped for the life of the process.
+        crate::gpu_state::begin_poison_generation();
         // Whether a destination-reading fragment program may be lowered to a DUAL-SOURCE
         // blend on THIS device - pushed into the recompiler before any program is
         // classified, because `fragment_reads_dest` caches its answer per blob and the

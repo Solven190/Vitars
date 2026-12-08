@@ -181,17 +181,37 @@ struct ThreadData<H: ImportDispatch + Send + 'static> {
     runtime: Option<Arc<RuntimeLink<H>>>,
 }
 
-/// `VITASLOP_EXPLICIT_BOUNDS=1` - check every guest memory access in code instead of catching
-/// the fault, so an out-of-bounds guest access is an ordinary trap with a backtrace.
+/// Compile stack size.
+const COMPILE_STACK: usize = 256 * 1024 * 1024;
+
+/// Compile on a large-stack thread.
+fn compile_module(engine: &Engine, wasm: Vec<u8>) -> Result<Module, RunError> {
+    let engine = engine.clone();
+    let handle = std::thread::Builder::new()
+        .name("vitaslop-compile".to_string())
+        .stack_size(COMPILE_STACK)
+        .spawn(move || Module::from_binary(&engine, &wasm))
+        .map_err(|e| RunError::Wasm(format!("compile thread: {e}")))?;
+    match handle.join() {
+        Ok(result) => result.map_err(|e| RunError::Wasm(e.to_string())),
+        Err(_) => Err(RunError::Wasm("compile thread panicked".to_string())),
+    }
+}
+
+/// Whether guest memory accesses are bounds-checked in code instead of by catching the
+/// fault, so an out-of-bounds guest access is an ordinary trap with a backtrace. On by
+/// default on the retail path; `VITASLOP_EXPLICIT_BOUNDS=0` restores signal-based traps.
 ///
-/// A diagnostic, and the one a guest memory fault needs once a run has SIDE MODULES (see
-/// [`crate::runtime_code`]): wasmtime attributes a caught fault by asking every instance in the
-/// store whether the address is in one of its memories, and asserts that only one says yes -
-/// but a side module imports the very memory its main instance does, so two do, and the run
-/// aborts on the assertion instead of reporting the trap.
+/// The default is not a preference: once a run has SIDE MODULES (see
+/// [`crate::runtime_code`]), wasmtime attributes a caught fault by asking every instance in
+/// the store whether the address is in one of its memories, and asserts that only one says
+/// yes - but a side module imports the very memory its main instance does, so two do, and
+/// the process aborts on the assertion instead of reporting the trap. Explicit checks make
+/// the same access a named trap the run can end on. The `=0` arm exists to A/B the cost of
+/// the checks on a device, not as a supported way to run a title that finds runtime code.
 fn explicit_bounds() -> bool {
     // The environment directly: a wasmtime setting, with nothing to mean in the browser.
-    std::env::var("VITASLOP_EXPLICIT_BOUNDS").is_ok_and(|v| v.trim() == "1")
+    std::env::var("VITASLOP_EXPLICIT_BOUNDS").map(|v| v.trim() != "0").unwrap_or(true)
 }
 
 /// A run's runtime-code record and the linker its side modules take their host functions from.
@@ -890,18 +910,22 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         cfg.wasm_threads(true);
         cfg.shared_memory(true);
         cfg.consume_fuel(true);
-        if explicit_bounds() {
+        let explicit_bounds = explicit_bounds();
+        if explicit_bounds {
             cfg.signals_based_traps(false);
         }
         let engine = Engine::new(&cfg).map_err(|e| RunError::Wasm(e.to_string()))?;
         // The cache's name for this module: this executable's build, the transpile settings in
         // force (read now, with the fuel interval set), and the program - see `compile_cache`.
-        // The link's inline choices are baked into the module too, so they name it as well.
+        // The link's inline choices are baked into the module too, so they name it as well, and
+        // so does the trap mode: it changes the compiled code, and a cached module made under
+        // the other mode must be a miss here rather than a deserialize wasmtime refuses.
         let cache_entry = cache.map(|c| {
             c.entry(&format!(
-                "{}{}",
+                "{}{}explicit-bounds={}",
                 transpiler::codegen_fingerprint(),
-                vitaslop_runtime::vita::inline_settings_fingerprint()
+                vitaslop_runtime::vita::inline_settings_fingerprint(),
+                u8::from(explicit_bounds)
             ))
         });
         // The settings the main module is made (or was made, on a hit) under, for the side
@@ -926,7 +950,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         // is deliberately dependency-light and cannot read these counters itself; this is the
         // nearest caller that can. See `vitaslop_platform::heap`.
         vitaslop_platform::heap::reset_peak();
-        let built = transpiler::transpile_lenient(&linked.shared_program());
+        let mut built = transpiler::transpile_lenient(&linked.shared_program());
         let t_transpiled = std::time::Instant::now();
         {
             let (live, peak) = vitaslop_platform::heap::live_peak_mb();
@@ -1151,7 +1175,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         wasmparser::validate(&built.artifact.wasm)
             .map_err(|e| RunError::Wasm(format!("invalid module: {e}")))?;
         Self::log_compile_memory("Cranelift compile starting");
-        let module = Module::from_binary(&engine, &built.artifact.wasm)?;
+        let wasm = std::mem::take(&mut built.artifact.wasm);
+        let module = compile_module(&engine, wasm)?;
         let layout = crate::compile_cache::Layout {
             funcs: built.artifact.funcs.iter().map(|f| f.addr).collect(),
             mem_pages: built.artifact.mem_pages,
@@ -1170,6 +1195,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
             (t_transpiled - t_boot).as_secs_f64() * 1000.0,
             (t_compiled - t_transpiled).as_secs_f64() * 1000.0
         );
+        drop(built);
         if let Some(e) = &cache_entry {
             e.store(&module, &layout);
             Self::log_compile_memory("cache stored");
@@ -1590,6 +1616,20 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
             Inner::Baton(b) => b.run_frames(max_frames, max_rounds),
             // No round cap: the parallel engine bounds a run by its frame gate, and a worker
             // that spins is preempted by its own quantum.
+            Inner::Smp(s) => s.run_frames(max_frames),
+        }
+    }
+
+    /// Like [`run_frames`](Self::run_frames), checking `interrupt` between rounds
+    /// on the cooperative engine. The parallel engine is frame-gated instead.
+    pub fn run_frames_interruptible(
+        &mut self,
+        max_frames: u64,
+        max_rounds: u64,
+        interrupt: impl Fn() -> bool,
+    ) -> RunReport {
+        match &mut self.inner {
+            Inner::Baton(b) => b.run_frames_interruptible(max_frames, max_rounds, interrupt),
             Inner::Smp(s) => s.run_frames(max_frames),
         }
     }

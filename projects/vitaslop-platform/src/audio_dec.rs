@@ -131,19 +131,210 @@ impl AudioDecodeFactory for AacFactory {
         } else {
             stream.asc.clone()
         };
-        let decoder = vitaslop_aac::Decoder::new(vitaslop_aac::DecoderConfig {
+        let config = vitaslop_aac::DecoderConfig {
             asc,
             channels: stream.channels,
             sample_rate: stream.sample_rate,
-        })
-        .map_err(|e| {
-            if e.is_missing_decoder() {
-                AudioDecodeError::NoDecoder(e.to_string())
-            } else {
-                AudioDecodeError::Stream(e.to_string())
+        };
+        let is_adts = stream.is_adts;
+        // The platform decoder is opened and driven on its own thread, like
+        // video: on Android every call is JNI into MediaCodec, and a guest
+        // host call runs on a wasmtime fiber stack, which is not a stack the
+        // Android runtime knows about. Opening still waits for the result,
+        // so a missing decoder is reported here and codec creation stays
+        // serialised with whatever the caller opens next.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            ThreadedAac::spawn(move || {
+                vitaslop_aac::Decoder::new(config)
+                    .map(|inner| AacDecoder { inner, is_adts })
+                    .map_err(|e| (e.is_missing_decoder(), e.to_string()))
+            })
+            .map(|decoder| Box::new(decoder) as Box<dyn AudioDecode>)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let decoder = vitaslop_aac::Decoder::new(config).map_err(|e| {
+                if e.is_missing_decoder() {
+                    AudioDecodeError::NoDecoder(e.to_string())
+                } else {
+                    AudioDecodeError::Stream(e.to_string())
+                }
+            })?;
+            Ok(Box::new(AacDecoder { inner: decoder, is_adts }))
+        }
+    }
+}
+
+/// Work for the AAC worker thread.
+#[cfg(all(feature = "aac", not(target_arch = "wasm32")))]
+enum AacJob {
+    Submit { es: Vec<u8>, pts: i64 },
+    Poll {
+        reply: std::sync::mpsc::Sender<Result<Option<DecodedAudio>, String>>,
+    },
+    Finish {
+        reply: std::sync::mpsc::Sender<Result<(), String>>,
+    },
+    Reset {
+        reply: std::sync::mpsc::Sender<Result<(), String>>,
+    },
+}
+
+/// An AAC decoder owned by a worker thread; see `AacFactory::open_aac`.
+#[cfg(all(feature = "aac", not(target_arch = "wasm32")))]
+struct ThreadedAac {
+    work: Option<std::sync::mpsc::Sender<AacJob>>,
+    detail: std::sync::Arc<std::sync::Mutex<String>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(all(feature = "aac", not(target_arch = "wasm32")))]
+impl ThreadedAac {
+    fn spawn(
+        build: impl FnOnce() -> Result<AacDecoder, (bool, String)> + Send + 'static,
+    ) -> Result<ThreadedAac, AudioDecodeError> {
+        let (work_tx, work_rx) = std::sync::mpsc::channel::<AacJob>();
+        let (opened_tx, opened_rx) =
+            std::sync::mpsc::channel::<Result<String, (bool, String)>>();
+        let detail = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let worker_detail = detail.clone();
+        let worker = std::thread::Builder::new()
+            .name("vitaslop-audio".to_string())
+            .stack_size(8 << 20)
+            .spawn(move || {
+                let mut decoder = match build() {
+                    Ok(decoder) => decoder,
+                    Err(e) => {
+                        let _ = opened_tx.send(Err(e));
+                        return;
+                    }
+                };
+                if let Ok(mut d) = worker_detail.lock() {
+                    *d = decoder.describe();
+                }
+                if opened_tx.send(Ok(decoder.describe())).is_err() {
+                    return;
+                }
+                // A submit failure is held and reported by the next poll,
+                // which is where the caller already handles a silent stream.
+                let mut failed: Option<String> = None;
+                while let Ok(job) = work_rx.recv() {
+                    match job {
+                        AacJob::Submit { es, pts } => {
+                            if let Err(e) = decoder.submit(&es, pts) {
+                                failed.get_or_insert(e.to_string());
+                            }
+                        }
+                        AacJob::Poll { reply } => {
+                            let answer = match failed.take() {
+                                Some(e) => Err(e),
+                                None => decoder.poll().map_err(|e| e.to_string()),
+                            };
+                            let _ = reply.send(answer);
+                        }
+                        AacJob::Finish { reply } => {
+                            let _ = reply.send(decoder.finish().map_err(|e| e.to_string()));
+                        }
+                        AacJob::Reset { reply } => {
+                            failed = None;
+                            let _ = reply.send(decoder.reset().map_err(|e| e.to_string()));
+                        }
+                    }
+                    if let Ok(mut d) = worker_detail.lock() {
+                        *d = decoder.describe();
+                    }
+                }
+            })
+            .map_err(|e| AudioDecodeError::Stream(format!("audio decoder thread: {e}")))?;
+        match opened_rx.recv() {
+            Ok(Ok(_)) => Ok(ThreadedAac {
+                work: Some(work_tx),
+                detail,
+                worker: Some(worker),
+            }),
+            Ok(Err((true, message))) => {
+                let _ = worker.join();
+                Err(AudioDecodeError::NoDecoder(message))
             }
-        })?;
-        Ok(Box::new(AacDecoder { inner: decoder, is_adts: stream.is_adts }))
+            Ok(Err((false, message))) => {
+                let _ = worker.join();
+                Err(AudioDecodeError::Stream(message))
+            }
+            Err(_) => {
+                let _ = worker.join();
+                Err(AudioDecodeError::Stream(
+                    "the audio decoder thread stopped while opening".to_string(),
+                ))
+            }
+        }
+    }
+
+    fn send(&self, job: AacJob) -> Result<(), AudioDecodeError> {
+        match self.work.as_ref() {
+            Some(tx) => tx.send(job).map_err(|_| {
+                AudioDecodeError::Stream("the audio decoder thread has stopped".to_string())
+            }),
+            None => Err(AudioDecodeError::Stream(
+                "the audio decoder is closed".to_string(),
+            )),
+        }
+    }
+}
+
+#[cfg(all(feature = "aac", not(target_arch = "wasm32")))]
+impl AudioDecode for ThreadedAac {
+    fn submit(&mut self, es: &[u8], pts: i64) -> Result<(), AudioDecodeError> {
+        self.send(AacJob::Submit { es: es.to_vec(), pts })
+    }
+
+    fn poll(&mut self) -> Result<Option<DecodedAudio>, AudioDecodeError> {
+        let (reply, answer) = std::sync::mpsc::channel();
+        self.send(AacJob::Poll { reply })?;
+        answer
+            .recv()
+            .map_err(|_| {
+                AudioDecodeError::Stream("the audio decoder thread has stopped".to_string())
+            })?
+            .map_err(AudioDecodeError::Stream)
+    }
+
+    fn finish(&mut self) -> Result<(), AudioDecodeError> {
+        let (reply, answer) = std::sync::mpsc::channel();
+        self.send(AacJob::Finish { reply })?;
+        answer
+            .recv()
+            .map_err(|_| {
+                AudioDecodeError::Stream("the audio decoder thread has stopped".to_string())
+            })?
+            .map_err(AudioDecodeError::Stream)
+    }
+
+    fn reset(&mut self) -> Result<(), AudioDecodeError> {
+        let (reply, answer) = std::sync::mpsc::channel();
+        self.send(AacJob::Reset { reply })?;
+        answer
+            .recv()
+            .map_err(|_| {
+                AudioDecodeError::Stream("the audio decoder thread has stopped".to_string())
+            })?
+            .map_err(AudioDecodeError::Stream)
+    }
+
+    fn describe(&self) -> String {
+        self.detail.lock().map(|d| d.clone()).unwrap_or_default()
+    }
+}
+
+#[cfg(all(feature = "aac", not(target_arch = "wasm32")))]
+impl Drop for ThreadedAac {
+    fn drop(&mut self) {
+        // Dropping the sender ends the worker loop; joining makes the
+        // platform decoder release happen before this returns.
+        self.work = None;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -261,7 +452,7 @@ mod tests {
         assert_eq!(parsed.object_type, 5);
         assert_eq!(parsed.sample_rate, 48_000);
         assert_eq!(parsed.channels, 2);
-        let fallback = super::synth_asc(2, 48_000, true);
+        let fallback = super::synth_asc(2, 96_000, true);
         let parsed = vitaslop_aac::AudioSpecificConfig::parse(&fallback).expect("it parses");
         assert_eq!(parsed.object_type, 2);
     }

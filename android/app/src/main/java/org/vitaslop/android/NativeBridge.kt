@@ -1,6 +1,7 @@
 package org.vitaslop.android
 
 import android.view.Surface
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * JNI bridge to the Rust engine (`projects/vitaslop-android`, cdylib
@@ -16,6 +17,11 @@ object NativeBridge {
     /** AudioTrack rate and channel count; the Rust sink resamples to this. */
     const val SAMPLE_RATE = 48000
     const val CHANNEL_COUNT = 2
+
+    private val bootTokens = AtomicLong(0)
+
+    /** Fresh token claimed by [nativeBoot] and required by [nativeShutdown]. */
+    fun nextBootToken(): Long = bootTokens.incrementAndGet()
 
     /** True once the native library loaded; false when load failed. */
     var libraryLoaded = false
@@ -39,7 +45,7 @@ object NativeBridge {
      * @param settingsJson global settings JSON (same schema as the desktop shell)
      * @param saveRoot app-private dir holding `<titleId>/gamedata.zip`
      */
-    external fun nativeBoot(gameDir: String, settingsJson: String, saveRoot: String): Boolean
+    external fun nativeBoot(gameDir: String, settingsJson: String, saveRoot: String, token: Long): Boolean
 
     /**
      * Run the guest for up to [maxFrames] display frames.
@@ -76,8 +82,12 @@ object NativeBridge {
      */
     external fun nativePollAudio(out: ShortArray, maxSamples: Int): Int
 
-    /** Drop the scheduler and renderer, flush saves, release the surface. */
-    external fun nativeShutdown()
+    /**
+     * Drop the scheduler and renderer, flush saves, release the surface.
+     * [epoch] is the token passed to [nativeBoot]; any other token is
+     * ignored, so a delayed shutdown cannot kill a newer title.
+     */
+    external fun nativeShutdown(epoch: Long)
 
     /** Build stamp for Diagnostics. */
     external fun nativeVersion(): String
