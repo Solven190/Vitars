@@ -453,11 +453,10 @@ fn native_boot(
     // default exe-based token would reuse a stale build's cache.
     let cache =
         CompileCache::new_with_token(std::path::Path::new(&game_dir), "eboot.bin", &version);
-    // Track the guest PC of each transpiled block, so a trap names its block.
-    // Thread-local and read at transpile time, so it is set here, on this thread,
-    // before the boot transpiles. A new app version re-keys the compile cache,
-    // so the new build retranspiles with it.
-    vitaslop_transpiler::set_track_pc(true);
+    // EXPERIMENT (temporary, revert after the phone test): PC tracking off
+    // to test whether tracking crashes Cranelift on RE2's code. Tracking
+    // normally stays on: it names a trap's block by guest PC.
+    vitaslop_transpiler::set_track_pc(false);
     let mut sched =
         match boot_retail_exec(&game_dir, Box::new(world), QUANTUM_FUEL, None, Some(&cache)) {
             Ok(sched) => sched,
@@ -686,9 +685,8 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
     // Boot without the bridge lock, so input, pause, shutdown and
     // Diagnostics are not blocked on it.
     let cache = CompileCache::new_with_token(std::path::Path::new(&game_dir), &path, &version);
-    // Same guest-PC tracking as the first boot: this thread transpiles the
-    // new executable.
-    vitaslop_transpiler::set_track_pc(true);
+    // EXPERIMENT (temporary): same flag as the first boot, off for this run.
+    vitaslop_transpiler::set_track_pc(false);
     let mut next = match boot_retail_exec(
         &game_dir,
         Box::new(AndroidWorld::new(input)),
