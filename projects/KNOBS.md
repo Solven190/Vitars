@@ -136,7 +136,7 @@ during boot.
 | `VITASLOP_EAGER_FILES` | vitaslop-desktop/src/retail.rs | Load, decrypt, link, transpile, and instantiate the title in `dir` for live execution over the shared `input` cell (or a playbook run, which owns the pad). |
 | `VITASLOP_EARLY_GRACE_MS` | vitaslop-web/src/lib.rs | `VITASLOP_EARLY_GRACE_MS=<ms>` also waits that long for one to arrive; `-1` is the arm back (served after the present, as before). |
 | `VITASLOP_EARLY_WAIT_ANY` | vitaslop-web/src/lib.rs | `VITASLOP_EARLY_WAIT_ANY=1`: an early completion waits for EVERY in-flight readback of its targets before submitting (the old rule) instead of only for a full slot ring. |
-| `VITASLOP_EXPLICIT_BOUNDS` | vitaslop-native/src/threaded.rs | On by default on the retail path; `VITASLOP_EXPLICIT_BOUNDS=0` restores signal-based traps. |
+| `VITASLOP_EXPLICIT_BOUNDS` | vitaslop-native/src/threaded.rs | Off by default on the retail path; `VITASLOP_EXPLICIT_BOUNDS=1` enables explicit bounds. |
 | `VITASLOP_FAST_IMPORT_CURATED` | vitaslop-runtime/src/vita/mod.rs | **DERIVED IS THE DEFAULT**; `VITASLOP_FAST_IMPORT_CURATED=1` is the falsifier that restores the hand-written list. |
 | `VITASLOP_FIBER_RUNNER_PRIORITY` | vitaslop-runtime/src/host_calls.rs | OFF by default; `VITASLOP_FIBER_RUNNER_PRIORITY=1` turns it on. |
 | `VITASLOP_FIND_WORD` | vitaslop-native/tests/retail_boot_probe.rs | The span `VITASLOP_FIND_WORD` searches: from the image base up through the guest heap. |

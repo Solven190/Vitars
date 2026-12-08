@@ -1003,6 +1003,9 @@ pub struct VitaState {
     /// The display flip count each dialog family was opened at, indexed like
     /// `open_dialogs`' bits.
     pub(crate) dialog_opened_flip: [u64; 16],
+    /// The virtual-clock time each dialog family was opened at, indexed like
+    /// `dialog_opened_flip`; the time fallback in `dialog_finished` reads it.
+    pub(crate) dialog_opened_us: [u64; 16],
     /// Registered FIOS2 path overlays and the threads that opted out of them - see
     /// [`FiosOverlays`], which owns them.
     fios_overlays: FiosOverlays,

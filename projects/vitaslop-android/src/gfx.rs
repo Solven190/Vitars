@@ -238,6 +238,12 @@ impl Gfx {
         self.pending_error.take()
     }
 
+    /// Whether the device-loss callback has fired. A lost device never recovers,
+    /// so the caller drops this `Gfx` and the next present builds a fresh one.
+    pub fn is_lost(&self) -> bool {
+        self.lost.lock().map(|lost| lost.is_some()).unwrap_or(false)
+    }
+
     /// File a surface error for the bridge, once per surface.
     fn file_error(&mut self, message: String) {
         if !self.error_reported {

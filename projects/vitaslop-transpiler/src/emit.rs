@@ -3220,6 +3220,10 @@ pub fn emit_module_streamed(
         name_section.functions(&names);
         name_section.append_to(&mut wasm);
     }
+    // The reserve above is sized for the widest title, so a narrower one carries the
+    // excess capacity through validation and Cranelift compilation - the phases that
+    // can least afford it. Give it back now the module is final.
+    wasm.shrink_to_fit();
     EmitOutput {
         wasm,
         mem_pages: total_pages as u32,

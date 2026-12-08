@@ -29,6 +29,14 @@ const DIALOG_STATUS_FINISHED: i32 = 2;
 /// front end walked into the wrong menu. A person would take far longer than either, so
 /// neither is "the console's" length; the shortest one that is observable is the one that
 /// disturbs least.
+///
+/// The same span on the virtual clock is the fallback ONLY for a dialog opened before
+/// the first flip by a boot path that waits for FINISHED before it ever flips: flips
+/// alone would be a circular wait there. The scheduler advances that clock while guest
+/// code runs, so polling alone reaches the deadline. Once any flip has happened the
+/// clock cannot finish a dialog - the flip span alone decides, however long the guest
+/// then goes without flipping - or the two-flip guarantee above would be a time span
+/// in disguise for every dialog opened after boot.
 fn dialog_running_flips() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
@@ -37,6 +45,20 @@ fn dialog_running_flips() -> u64 {
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(2)
     })
+}
+
+/// Whether the dialog family at `index` has finished its RUNNING span: immediately on
+/// the run-to-completion host (and when the span is configured to zero), otherwise once
+/// the flip span has elapsed - or, for a dialog opened before the first flip and still
+/// unflipped, once the equivalent virtual-clock span has (see [`dialog_running_flips`]).
+fn dialog_finished(st: &VitaState, index: usize) -> bool {
+    let flips = dialog_running_flips();
+    !st.is_preemptive()
+        || st.flip_count().saturating_sub(st.dialog_opened_flip[index]) >= flips
+        || (st.dialog_opened_flip[index] == 0
+            && st.flip_count() == 0
+            && st.now_us().saturating_sub(st.dialog_opened_us[index])
+                >= flips.saturating_mul(1_000_000) / 60)
 }
 
 /// One bit per dialog family in [`VitaState::open_dialogs`].
@@ -141,11 +163,12 @@ pub(in crate::vita) fn ime_dialog_get_result(ctx: &mut GuestCtx, _st: &mut VitaS
     ctx.ret(0);
 }
 
-/// `*DialogInit`: mark the family open; the dialog will report finished on the
-/// next status poll. Every family's init succeeds offline.
+/// `*DialogInit`: mark the family open and stamp the flip and virtual-clock spans its
+/// RUNNING status is measured against. Every family's init succeeds offline.
 pub(in crate::vita) fn dialog_init(ctx: &mut GuestCtx, st: &mut VitaState, family: DialogFamily) {
     st.open_dialogs |= 1 << family as u32;
     st.dialog_opened_flip[family as usize] = st.flip_count();
+    st.dialog_opened_us[family as usize] = st.now_us();
     if family == DialogFamily::Msg {
         report_msg_dialog(ctx);
     }
@@ -187,23 +210,16 @@ fn report_msg_dialog(ctx: &mut GuestCtx) {
     tracing::info!(target: "vitaslop::status", "sceMsgDialogInit: {what} - answered at once with YES/OK");
 }
 
-/// `*DialogGetStatus`: NONE before `Init`, RUNNING for [`dialog_running_flips`] display
-/// flips after it, FINISHED from then on. The return value IS the status (these calls
+/// `*DialogGetStatus`: NONE before `Init`, RUNNING for the [`dialog_running_flips`]
+/// span after it, FINISHED from then on. The return value IS the status (these calls
 /// return `SceCommonDialogStatus`, not an errno).
 pub(in crate::vita) fn dialog_get_status(ctx: &mut GuestCtx, st: &mut VitaState, family: DialogFamily) {
-    // The run-to-completion host keeps the instant completion: a title there that polls
-    // the status in a loop inside one frame would never reach the flip that ends RUNNING.
     let status = if st.open_dialogs & (1 << family as u32) == 0 {
         DIALOG_STATUS_NONE
-    } else if st.is_preemptive()
-        && st
-            .flip_count()
-            .saturating_sub(st.dialog_opened_flip[family as usize])
-            < dialog_running_flips()
-    {
-        DIALOG_STATUS_RUNNING
-    } else {
+    } else if dialog_finished(st, family as usize) {
         DIALOG_STATUS_FINISHED
+    } else {
+        DIALOG_STATUS_RUNNING
     };
     ctx.ret(status as u32);
 }
@@ -211,11 +227,8 @@ pub(in crate::vita) fn dialog_get_status(ctx: &mut GuestCtx, st: &mut VitaState,
 /// SceBool sceCommonDialogIsRunning(void): whether any dialog family would report RUNNING to
 /// its own `GetStatus` now - see [`dialog_get_status`], whose rule this reads.
 pub(in crate::vita) fn common_dialog_is_running(ctx: &mut GuestCtx, st: &mut VitaState) {
-    let running = st.is_preemptive()
-        && (0..st.dialog_opened_flip.len()).any(|f| {
-            st.open_dialogs & (1 << f) != 0
-                && st.flip_count().saturating_sub(st.dialog_opened_flip[f]) < dialog_running_flips()
-        });
+    let running = (0..st.dialog_opened_flip.len())
+        .any(|f| st.open_dialogs & (1 << f) != 0 && !dialog_finished(st, f));
     ctx.ret(u32::from(running));
 }
 
@@ -300,5 +313,50 @@ mod unnamed_terms_dialog_tests {
         assert_eq!(b[0x20C], 0xAA, "nothing past the established words");
         assert_eq!(call(&mut st, &mut b, sv::COMMON_DIALOG_UNNAMED_TERMS_TERM, 0), 0);
         assert_eq!(call(&mut st, &mut b, sv::COMMON_DIALOG_UNNAMED_TERMS_GET_STATUS, 0), 0);
+    }
+
+    #[test]
+    fn finishes_on_the_clock_when_no_flip_comes() {
+        let mut st = VitaState::new(0, 0x400, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        let mut b = vec![0u8; 0x400];
+        assert_eq!(st.flip_count(), 0);
+        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_INIT, 0), 0);
+        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_GET_STATUS, 0), 1, "RUNNING at flip 0");
+        assert_eq!(call(&mut st, &mut b, sv::COMMON_DIALOG_IS_RUNNING, 0), 1);
+        let deadline = 2 * 1_000_000 / 60;
+        st.advance_time_to(deadline - 1);
+        assert_eq!(
+            call(&mut st, &mut b, sv::MSG_DIALOG_GET_STATUS, 0),
+            1,
+            "RUNNING just before the clock deadline"
+        );
+        st.advance_time_to(deadline);
+        assert_eq!(st.flip_count(), 0, "the clock advanced without a flip");
+        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_GET_STATUS, 0), 2, "FINISHED");
+        assert_eq!(call(&mut st, &mut b, sv::COMMON_DIALOG_IS_RUNNING, 0), 0);
+    }
+
+    #[test]
+    fn clock_cannot_finish_a_dialog_opened_after_a_flip() {
+        let mut st = VitaState::new(0, 0x400, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        let mut b = vec![0u8; 0x400];
+        st.advance_time_frame(1_000_000 / 60);
+        assert_eq!(st.flip_count(), 1);
+        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_INIT, 0), 0);
+        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_GET_STATUS, 0), 1, "RUNNING");
+        st.advance_time_to(st.now_us() + 10_000_000);
+        assert_eq!(
+            call(&mut st, &mut b, sv::MSG_DIALOG_GET_STATUS, 0),
+            1,
+            "RUNNING however far the clock runs: only flips finish it now"
+        );
+        assert_eq!(call(&mut st, &mut b, sv::COMMON_DIALOG_IS_RUNNING, 0), 1);
+        st.advance_time_frame(1_000_000 / 60);
+        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_GET_STATUS, 0), 1, "one flip in");
+        st.advance_time_frame(1_000_000 / 60);
+        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_GET_STATUS, 0), 2, "FINISHED");
+        assert_eq!(call(&mut st, &mut b, sv::COMMON_DIALOG_IS_RUNNING, 0), 0);
     }
 }

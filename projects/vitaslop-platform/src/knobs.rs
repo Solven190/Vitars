@@ -181,6 +181,10 @@ pub const OVERRIDABLE: &[&str] = &[
     // dispatch arm, ~870 NIDs - instead of the 23 hand-picked ones that are still the default.
     // `1`: an early completion waits for every in-flight readback of its targets (old rule).
     "VITASLOP_EARLY_WAIT_ANY",
+    // `1`: guest memory accesses are bounds-checked in code instead of by signal-based
+    // traps. Read in `vitaslop-native`'s threaded engine; listed so Android, which has
+    // no environment to set, can reach the opt-in through the override table.
+    "VITASLOP_EXPLICIT_BOUNDS",
     // Browser-reachable for the same reason `VITASLOP_NO_FAST_IMPORT` is - the two traps only
     // differ there, and the JSPI stack switch this removes is what a phone pays most for - and
     // together with that knob it gives one build all three points: nothing fast, today's 23,

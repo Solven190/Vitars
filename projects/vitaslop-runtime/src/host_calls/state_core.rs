@@ -82,6 +82,7 @@ impl VitaState {
             timers: KernelTimers::default(),
             open_dialogs: 0,
             dialog_opened_flip: [0; 16],
+            dialog_opened_us: [0; 16],
             fios_overlays: FiosOverlays::default(),
             gpo: 0,
             touch: Default::default(),

@@ -943,25 +943,67 @@ fn native_present(
         (scenes, presents, display)
     };
     let fresh = !scenes.is_empty();
-    let ok = gfx.present(
-        &scenes,
-        &presents,
-        display,
-        fresh,
-        |addr, len| {
-            sched
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .read_guest(addr, len)
-        },
-        |addr, bytes| {
-            sched
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .write_guest(addr, bytes)
-        },
-    );
+    // A panic inside the GPU stack (a descriptor-pool error wgpu-hal cannot
+    // represent, say) must not unwind through here leaving a half-used device
+    // and a renderer bound to it: contain it, drop both, and let the next
+    // present rebuild from the surface.
+    let presented = catch_unwind(AssertUnwindSafe(|| {
+        gfx.present(
+            &scenes,
+            &presents,
+            display,
+            fresh,
+            |addr, len| {
+                sched
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .read_guest(addr, len)
+            },
+            |addr, bytes| {
+                sched
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .write_guest(addr, bytes)
+            },
+        )
+    }));
+    let ok = match presented {
+        Ok(ok) => ok,
+        Err(payload) => {
+            let reason = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            tracing::error!(
+                target: "vitaslop::android",
+                "present panicked ({reason}); dropping GPU state for rebuild"
+            );
+            drop(gfx);
+            let mut state = lock_bridge();
+            if state.boot_epoch == epoch {
+                *renderer.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                set_error(&mut state, format!("present panicked: {reason}"));
+            }
+            return jboolean::from(false);
+        }
+    };
     let pending = gfx.take_pending_error();
+    if !ok && gfx.is_lost() {
+        // A lost device never recovers: retaining this Gfx would fail every
+        // later present the same way. Drop it (and the renderer bound to its
+        // device) so the next present builds a fresh one.
+        drop(gfx);
+        let mut state = lock_bridge();
+        if state.boot_epoch == epoch {
+            *renderer.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            set_error(
+                &mut state,
+                pending.unwrap_or_else(|| "present: GPU device lost".to_string()),
+            );
+        }
+        return jboolean::from(false);
+    }
     let mut state = lock_bridge();
     if state.boot_epoch != epoch {
         gfx.release();

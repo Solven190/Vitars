@@ -199,19 +199,27 @@ fn compile_module(engine: &Engine, wasm: Vec<u8>) -> Result<Module, RunError> {
 }
 
 /// Whether guest memory accesses are bounds-checked in code instead of by catching the
-/// fault, so an out-of-bounds guest access is an ordinary trap with a backtrace. On by
-/// default on the retail path; `VITASLOP_EXPLICIT_BOUNDS=0` restores signal-based traps.
+/// fault, so an out-of-bounds guest access is an ordinary trap with a backtrace. Off by
+/// default on the retail path; `VITASLOP_EXPLICIT_BOUNDS=1` enables explicit bounds.
 ///
-/// The default is not a preference: once a run has SIDE MODULES (see
-/// [`crate::runtime_code`]), wasmtime attributes a caught fault by asking every instance in
-/// the store whether the address is in one of its memories, and asserts that only one says
-/// yes - but a side module imports the very memory its main instance does, so two do, and
-/// the process aborts on the assertion instead of reporting the trap. Explicit checks make
-/// the same access a named trap the run can end on. The `=0` arm exists to A/B the cost of
-/// the checks on a device, not as a supported way to run a title that finds runtime code.
+/// Explicit checks are opt-in because of their compile-memory cost on large modules:
+/// with them on by default, a title whose module had compiled repeatedly died inside
+/// Cranelift compilation instead. That cost is the strongest explanation for the death,
+/// not a proven cause. Signal-based traps are therefore the default again.
+///
+/// That default carries a known risk once a run has SIDE MODULES (see
+/// [`crate::runtime_code`]): wasmtime attributes a caught fault by asking every instance
+/// in the store whether the address is in one of its memories, and asserts that only one
+/// says yes - but a side module imports the very memory its main instance does, so two
+/// do, and the process aborts on the assertion instead of reporting the trap. Explicit
+/// checks make the same access a named trap the run can end on, at the compile cost
+/// above; the opt-in is for runs that need that attribution and can afford it.
 fn explicit_bounds() -> bool {
-    // The environment directly: a wasmtime setting, with nothing to mean in the browser.
-    std::env::var("VITASLOP_EXPLICIT_BOUNDS").map(|v| v.trim() != "0").unwrap_or(true)
+    // Through the knobs table, not the environment directly: Android has no environment
+    // to set, so a direct read would make the opt-in unreachable there.
+    vitaslop_runtime::knobs::var("VITASLOP_EXPLICIT_BOUNDS")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false)
 }
 
 /// A run's runtime-code record and the linker its side modules take their host functions from.
@@ -1174,9 +1182,9 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         Self::log_compile_memory("validating the wasm module");
         wasmparser::validate(&built.artifact.wasm)
             .map_err(|e| RunError::Wasm(format!("invalid module: {e}")))?;
-        Self::log_compile_memory("Cranelift compile starting");
-        let wasm = std::mem::take(&mut built.artifact.wasm);
-        let module = compile_module(&engine, wasm)?;
+        // The layout by move, and `built` dropped before the compile: only the layout
+        // numbers are needed after it, and the artifact's function table (an export
+        // string per function) should not sit resident through Cranelift.
         let layout = crate::compile_cache::Layout {
             funcs: built.artifact.funcs.iter().map(|f| f.addr).collect(),
             mem_pages: built.artifact.mem_pages,
@@ -1184,10 +1192,14 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
             mirror_off: built.artifact.mirror_off,
             dirty_off: built.artifact.dirty_off,
             runtime_off: built.artifact.runtime_off,
-            stubbed: built.stubbed.clone(),
-            stub_wasm_indices: built.stub_wasm_indices.clone(),
-            decode_gaps: built.decode_gaps.clone(),
+            stubbed: std::mem::take(&mut built.stubbed),
+            stub_wasm_indices: std::mem::take(&mut built.stub_wasm_indices),
+            decode_gaps: std::mem::take(&mut built.decode_gaps),
         };
+        Self::log_compile_memory("Cranelift compile starting");
+        let wasm = std::mem::take(&mut built.artifact.wasm);
+        drop(built);
+        let module = compile_module(&engine, wasm)?;
         let t_compiled = std::time::Instant::now();
         tracing::info!(
             target: "vitaslop::status",
@@ -1195,8 +1207,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
             (t_transpiled - t_boot).as_secs_f64() * 1000.0,
             (t_compiled - t_transpiled).as_secs_f64() * 1000.0
         );
-        drop(built);
         if let Some(e) = &cache_entry {
+            Self::log_compile_memory("compiled, before cache store");
             e.store(&module, &layout);
             Self::log_compile_memory("cache stored");
         }

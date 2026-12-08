@@ -23,7 +23,7 @@
 //!
 //! A cache that cannot be read or written is never an error: the boot transpiles as it always
 //! did, and the reason is logged.
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use wasmtime::{Engine, Module};
@@ -68,6 +68,24 @@ fn fnv(bytes: &[u8]) -> u64 {
         h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
+}
+
+/// [`fnv`] of a file's contents, read in chunks: a stored module is hundreds of
+/// megabytes, and holding it in a `Vec` just to hash it - then copying it again to
+/// deserialize - is memory the boot does not have to spend.
+fn fnv_file(path: &Path) -> std::io::Result<u64> {
+    let mut file = std::fs::File::open(path)?;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(h);
+        }
+        for &b in &buf[..n] {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
 }
 
 /// This executable's build identity, as hex: its size and modified time. Every rebuild changes it.
@@ -158,22 +176,24 @@ impl Entry {
             tracing::warn!(target: "vitaslop::status", "compile cache: {} has no module hash - transpiling", self.path("layout").display());
             return None;
         };
-        let bytes = match std::fs::read(self.path("cwasm")) {
-            Ok(bytes) => bytes,
+        let hashed = match fnv_file(&self.path("cwasm")) {
+            Ok(hashed) => hashed,
             Err(e) => {
                 tracing::warn!(target: "vitaslop::status", "compile cache: {} did not load ({e}) - transpiling", self.path("cwasm").display());
                 return None;
             }
         };
-        if fnv(&bytes) != expected {
+        if hashed != expected {
             tracing::warn!(target: "vitaslop::status", "compile cache: {} does not match its layout - transpiling", self.path("cwasm").display());
             return None;
         }
-        // SAFETY: the bytes are one this module wrote with `Module::serialize` into the game's own
+        // SAFETY: the file is one this module wrote with `Module::serialize` into the game's own
         // cache directory, under a name that includes this executable's build, and the layout's
-        // hash just tied them to that layout; wasmtime also checks that it was compiled by a
-        // compatible engine and refuses it otherwise.
-        match unsafe { Module::deserialize(engine, &bytes) } {
+        // hash just tied its contents to that layout; wasmtime also checks that it was compiled
+        // by a compatible engine and refuses it otherwise. `deserialize_file` maps the file, so
+        // it must not change under the module: this cache only ever replaces an entry by atomic
+        // rename or deletes it, never modifies one in place, so the mapped file is the hashed one.
+        match unsafe { Module::deserialize_file(engine, self.path("cwasm")) } {
             Ok(m) => Some((m, layout)),
             Err(e) => {
                 tracing::warn!(target: "vitaslop::status", "compile cache: {} did not load ({e}) - transpiling", self.path("cwasm").display());
