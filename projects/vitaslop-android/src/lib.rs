@@ -79,6 +79,7 @@ struct BridgeState {
     sched: Option<Arc<Mutex<ThreadedScheduler<VitaEnv>>>>,
     save: Option<SaveStore>,
     gfx: Option<Gfx>,
+    last_cpu_frame: Option<vitaslop_runtime::capture::DisplayFrame>,
     renderer: Arc<Mutex<Option<vitaslop_native::GeneralRenderer>>>,
     last_error: String,
     /// Boot generation; shutdown bumps it.
@@ -107,6 +108,7 @@ impl Default for BridgeState {
             sched: None,
             save: None,
             gfx: None,
+            last_cpu_frame: None,
             renderer: Arc::new(Mutex::new(None)),
             last_error: String::new(),
             boot_epoch: 0,
@@ -460,6 +462,7 @@ fn native_boot(
         }
         state.boot_epoch = token as u64;
         clear_error(&mut state);
+        state.last_cpu_frame = None;
         state.input.clear();
         state.audio_ring.clear();
         state.paused.store(false, Ordering::Release);
@@ -888,10 +891,11 @@ fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: ji
         return jboolean::from(false);
     }
     // GPU state out from under the bridge lock; GPU work runs without it.
-    let taken = {
+    let (taken, retained_cpu) = {
         let mut state = lock_bridge();
-        state.gfx.take()
+        (state.gfx.take(), state.last_cpu_frame.clone())
     };
+    let gfx_existed = taken.as_ref().is_some_and(|g| g.window() == window);
     let mut gfx = match taken {
         Some(gfx) if gfx.window() == window => {
             gfx::release_window(window);
@@ -927,16 +931,34 @@ fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: ji
     };
     gfx.resize(width.max(1) as u32, height.max(1) as u32);
     gfx.set_scaling(scaling);
-    let (scenes, presents, display) = {
+    let (scenes, presents, display, cpu_frame) = {
         let sched = sched.lock().unwrap_or_else(|e| e.into_inner());
         let mut host = sched.host();
         let display = host.state.display_size();
         let scenes = host.state.capture.take_frame_scenes();
         let presents = host.state.capture.presents.clone();
         host.state.capture.presents.clear();
-        (scenes, presents, display)
+        let cpu_frame = host.state.capture.take_display_frame();
+        // A rebuilt Gfx has no retained picture; refill it from the bridge
+        // copy so a static CPU frame survives device/surface rebuilds.
+        let cpu_frame = match cpu_frame {
+            Some(frame) => Some(frame),
+            None if scenes.is_empty() && !gfx_existed => retained_cpu,
+            None => None,
+        };
+        (scenes, presents, display, cpu_frame)
     };
     let fresh = !scenes.is_empty();
+    {
+        let mut state = lock_bridge();
+        if state.boot_epoch == epoch {
+            if let Some(frame) = &cpu_frame {
+                state.last_cpu_frame = Some(frame.clone());
+            } else if fresh {
+                state.last_cpu_frame = None;
+            }
+        }
+    }
     // A panic inside the GPU stack (a descriptor-pool error wgpu-hal cannot
     // represent, say) must not unwind through here leaving a half-used device
     // and a renderer bound to it: contain it, drop both, and let the next
@@ -947,6 +969,7 @@ fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: ji
             &presents,
             display,
             fresh,
+            cpu_frame,
             |addr, len| {
                 sched
                     .lock()
@@ -1256,6 +1279,7 @@ fn native_shutdown(epoch: jlong) {
     state.stop_requested.store(true, Ordering::Release);
     state.paused.store(false, Ordering::Release);
     state.boot_epoch = 0;
+    state.last_cpu_frame = None;
     state.input.clear();
     state.audio_ring.clear();
     clear_error(&mut state);

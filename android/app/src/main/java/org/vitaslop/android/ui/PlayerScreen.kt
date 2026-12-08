@@ -1,7 +1,10 @@
 package org.vitaslop.android.ui
 
+import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -81,6 +84,8 @@ private const val GUEST_DISPLAY_HEIGHT = 544
 private const val FRONT_PANEL_WIDTH = 1920
 private const val FRONT_PANEL_HEIGHT = 1088
 private const val MAX_TOUCH_POINTS = 8
+private const val AUDIO_DUCK_GAIN = 0.2f
+private const val AUDIO_MIN_BUFFER_BYTES = 8192
 
 // Player: full-screen game surface + render loop + AudioTrack + touch pad + game menu.
 @Composable
@@ -108,12 +113,74 @@ fun PlayerScreen(
     val globalSettings = remember { settingsStore.loadGlobal() }
     var settings by remember { mutableStateOf(globalSettings.effective(settingsStore.loadPatch(title.titleId))) }
     var uiPrefs by remember { mutableStateOf(uiPrefsStore.load()) }
+    val audioAttributes = remember {
+        AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_GAME)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+    }
+    val audioManager = remember {
+        context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }
+    // Focus gain: muted until granted, ducked for a transient duck request.
+    val focusGain = remember { AtomicReference(0f) }
+    val focusRequested = remember { AtomicBoolean(false) }
+    val focusDelayed = remember { AtomicBoolean(false) }
+    val focusRequest = remember {
+        AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(audioAttributes)
+            .setAcceptsDelayedFocusGain(true)
+            .setOnAudioFocusChangeListener { focusChange ->
+                focusDelayed.set(false)
+                focusGain.set(
+                    when (focusChange) {
+                        AudioManager.AUDIOFOCUS_GAIN -> 1f
+                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> AUDIO_DUCK_GAIN
+                        else -> 0f
+                    }
+                )
+            }
+            .build()
+    }
+    fun requestAudioFocus() {
+        focusRequested.set(true)
+        val manager = audioManager
+        if (manager == null) {
+            focusDelayed.set(false)
+            focusGain.set(1f)
+            return
+        }
+        when (manager.requestAudioFocus(focusRequest)) {
+            AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
+                focusDelayed.set(false)
+                focusGain.set(1f)
+            }
+            AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> {
+                focusDelayed.set(true)
+                focusGain.set(0f)
+            }
+            else -> {
+                focusDelayed.set(false)
+                focusGain.set(0f)
+            }
+        }
+    }
+    fun retryAudioFocus() {
+        if (focusRequested.get() && !focusDelayed.get() && focusGain.get() == 0f) {
+            requestAudioFocus()
+        }
+    }
     val track = remember(title.titleId) {
+        val minBufferBytes = AudioTrack.getMinBufferSize(
+            NativeBridge.SAMPLE_RATE,
+            AudioFormat.CHANNEL_OUT_STEREO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
         AudioTrack.Builder()
-            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+            .setAudioAttributes(audioAttributes)
             .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(NativeBridge.SAMPLE_RATE).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .setBufferSizeInBytes(AudioTrack.getMinBufferSize(NativeBridge.SAMPLE_RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT) * 4)
+            .setBufferSizeInBytes(maxOf(minBufferBytes * 4, AUDIO_MIN_BUFFER_BYTES))
             .build()
     }
 
@@ -133,6 +200,7 @@ fun PlayerScreen(
                 }
                 Lifecycle.Event.ON_RESUME -> {
                     autoPaused = false
+                    retryAudioFocus()
                     if (autoPauseActive.getAndSet(false) && booted && !paused) {
                         NativeBridge.nativeResume()
                     }
@@ -145,6 +213,8 @@ fun PlayerScreen(
     }
 
     DisposableEffect(title.titleId) {
+        if (!focusRequested.get()) requestAudioFocus()
+        track.setVolume(focusGain.get())
         track.play()
         val running = AtomicBoolean(true)
         val bootToken = NativeBridge.nextBootToken()
@@ -170,9 +240,15 @@ fun PlayerScreen(
                 var frames = 0
                 var last = System.currentTimeMillis()
                 var trackPaused = false
+                var appliedFocusGain = -1f
                 var lastPresentTime = 0L
                 presentFailuresRef.set(0)
                 while (isActive && running.get()) {
+                    val gain = focusGain.get()
+                    if (gain != appliedFocusGain) {
+                        track.setVolume(gain)
+                        appliedFocusGain = gain
+                    }
                     val effPaused = paused || autoPaused
                     if (effPaused != trackPaused) {
                         if (effPaused) track.pause() else track.play()
@@ -223,7 +299,12 @@ fun PlayerScreen(
                         break
                     }
                     val n = NativeBridge.nativePollAudio(pcm, pcm.size)
-                    if (n > 0) track.write(pcm, 0, n)
+                    var offset = 0
+                    while (offset < n && running.get()) {
+                        val written = track.write(pcm, offset, n - offset)
+                        if (written <= 0 || written % NativeBridge.CHANNEL_COUNT != 0) break
+                        offset += written
+                    }
                     if (result == 0 && presented) frames++
                     val now = System.currentTimeMillis()
                     if (now - last >= 1000) {
@@ -242,6 +323,10 @@ fun PlayerScreen(
             job.cancel()
             track.stop()
             track.release()
+            audioManager?.abandonAudioFocusRequest(focusRequest)
+            focusRequested.set(false)
+            focusDelayed.set(false)
+            focusGain.set(0f)
             CoroutineScope(Dispatchers.Default).launch {
                 withTimeoutOrNull(SHUTDOWN_JOIN_TIMEOUT_MS) { job.join() }
                 NativeBridge.nativeShutdown(bootToken)
@@ -384,6 +469,7 @@ fun PlayerScreen(
             paused = paused,
             onPauseResume = {
                 if (paused) {
+                    retryAudioFocus()
                     NativeBridge.nativeResume()
                     paused = false
                 } else {
@@ -410,6 +496,7 @@ fun PlayerScreen(
             onDismiss = {
                 showMenu = false
                 if (menuPaused && paused) {
+                    retryAudioFocus()
                     NativeBridge.nativeResume()
                     paused = false
                 }

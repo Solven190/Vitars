@@ -26,11 +26,11 @@ use super::*;
 /// buffer GXM never wrote - the obvious one being a full-screen MOVIE, whose picture the video
 /// decoder writes straight into guest memory for the display controller to scan out.
 ///
-/// When that happens the frame is composed from GXM passes that have nothing in them and the
-/// picture is BLACK, with nothing anywhere saying the guest had a buffer it wanted shown. This
-/// line is that statement. It does not fix it: honouring a presented buffer is a change to how
-/// every frame is composed, and what it needs first is to know which titles do this and with
-/// what.
+/// A buffer described by `sceDisplaySetFrameBuf` is snapshotted as a CPU
+/// display frame and shown when the taken frame has no scenes, so it needs
+/// no warning. What still wants one is a present with no usable description
+/// beside GXM scenes: the frame is composed from those scenes and whatever
+/// the guest meant to show instead does not reach the screen.
 pub(super) fn report_present_no_scene_rendered(buffer_addr: u32, cap: &crate::capture::Capture, frame: u64) {
     use std::collections::HashSet;
     use std::sync::Mutex;
@@ -44,6 +44,17 @@ pub(super) fn report_present_no_scene_rendered(buffer_addr: u32, cap: &crate::ca
     let scenes: Vec<&crate::capture::Scene> =
         cap.scenes.iter().filter(|s| s.deferred_id == 0).collect();
     if buffer_addr == 0 || scenes.is_empty() {
+        return;
+    }
+    // A buffer snapshotted as a CPU display frame does reach the screen when
+    // the taken frame has no scenes; the warning below is for a present that
+    // arrived without a usable description (the display queue naming a
+    // buffer no `sceDisplaySetFrameBuf` described).
+    if cap
+        .display_frame
+        .as_ref()
+        .is_some_and(|f| f.base == buffer_addr)
+    {
         return;
     }
     // WHICH scene it is, is the question that matters: the renderer takes the display to be the

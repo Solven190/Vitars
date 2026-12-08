@@ -226,6 +226,11 @@ impl GameData {
     /// Parse a container, refusing anything that names a path outside the guest's own
     /// saved state. Returns the data and what was refused.
     ///
+    /// An archive-level unsafe path (traversal, absolute, symlink, duplicate) rejects
+    /// the WHOLE container before anything is restored, so callers keep the stored
+    /// copy untouched. A well-formed entry that merely names a non-persisted mount is
+    /// refused individually and reported in the returned list.
+    ///
     /// A malformed sidecar is an ERROR, not a silent skip: the alternative is a restore
     /// that loses a title's trophies and reports success.
     pub fn from_zip(bytes: &[u8]) -> Result<(GameData, Vec<String>), String> {
@@ -484,13 +489,12 @@ mod tests {
 
     #[test]
     fn a_container_cannot_name_a_path_outside_the_guests_saved_state() {
-        // Exactly the attack the guard exists for: an archive whose entries claim to be
-        // the installed title, an absolute escape, or a traversal out of the save mount.
-        // Every one of them must be REFUSED and NAMED, never imported.
+        // Exactly the attack the guard exists for: entries claiming to be the
+        // installed title must be REFUSED and NAMED, never imported, while the
+        // legitimate save beside them still restores.
         let hostile = vitaslop_ingest::zip::write_zip(&[
             ("files/eboot.bin".into(), b"pwned".to_vec()),
             ("files/app0%3A/data/x.gxt".into(), b"pwned".to_vec()),
-            ("files/../../games/x".into(), b"pwned".to_vec()),
             ("files/savedata0%3A/ok.bin".into(), b"fine".to_vec()),
             ("dirs.txt".into(), b"eboot.bin\nsavedata0:/d".to_vec()),
         ]);
@@ -500,7 +504,17 @@ mod tests {
             vec![("savedata0:/ok.bin".to_string(), b"fine".to_vec())]
         );
         assert_eq!(data.dirs, vec!["savedata0:/d".to_string()]);
-        assert_eq!(refused.len(), 4, "refused: {refused:?}");
+        assert_eq!(refused.len(), 3, "refused: {refused:?}");
+
+        // A traversal entry is different: the archive itself is unsafe, so the
+        // whole container is rejected and NOTHING is restored from it. Callers
+        // validate before writing, so the stored copy survives untouched.
+        let traversal = vitaslop_ingest::zip::write_zip(&[
+            ("files/savedata0%3A/ok.bin".into(), b"fine".to_vec()),
+            ("files/../../games/x".into(), b"pwned".to_vec()),
+        ]);
+        let err = GameData::from_zip(&traversal).expect_err("unsafe archive must fail whole");
+        assert!(err.contains("UnsafePath"), "{err}");
     }
 
     #[test]

@@ -105,6 +105,60 @@ impl VitaState {
         self.display.frame_buf()
     }
 
+    /// Present a display buffer the guest described in full (`base`, `pitch`
+    /// in pixels, `format`, `width`, `height`): `sceDisplaySetFrameBuf` and
+    /// `sceSharedFbEnd` both land here.
+    ///
+    /// When a captured GXM scene rendered into `base`, the scene chain is the
+    /// picture and guest memory does not hold it (the GPU wrote a texture,
+    /// not these bytes), so nothing is snapshotted. Otherwise the buffer IS
+    /// the picture - CPU-drawn, or a film the guest converted - and its
+    /// pixels are snapshotted now, before the guest redraws it; see
+    /// [`crate::capture::DisplayFrame`]. A description that cannot be
+    /// honoured is reported once per shape and presents nothing new, rather
+    /// than uploading a guessed interpretation of it.
+    pub fn present_display_buffer(
+        &mut self,
+        ctx: &GuestCtx,
+        base: u32,
+        pitch: u32,
+        format: u32,
+        width: u32,
+        height: u32,
+    ) {
+        let gxm_rendered = self
+            .capture
+            .scenes
+            .iter()
+            .any(|s| s.color.as_ref().is_some_and(|c| c.data_addr == base));
+        if !gxm_rendered {
+            // Read only the rows the conversion can use, and only once the
+            // shape is known usable: the byte count is pitch x height, which
+            // a corrupt struct could make enormous.
+            let frame = crate::capture::DisplayFrame::guest_byte_len(pitch, format, width, height)
+                .map(|bytes| {
+                    let raw = ctx.read_bytes(base, bytes);
+                    crate::capture::DisplayFrame::from_guest(
+                        base, pitch, format, width, height, &raw,
+                    )
+                });
+            match frame {
+                Some(Some(frame)) => self.capture.set_display_frame(frame),
+                _ => report_unusable_display_buffer(base, pitch, format, width, height),
+            }
+        }
+        self.present(base);
+    }
+
+    /// Black the display out: `sceDisplaySetFrameBuf` with no buffer. The
+    /// geometry last declared is kept, so the black frame has the shape the
+    /// picture it replaces had.
+    pub fn present_blackout(&mut self) {
+        let (w, h) = self.display_size();
+        self.capture.set_display_frame(crate::capture::DisplayFrame::blackout(w, h));
+        self.flip_pacer.note_present();
+    }
+
     pub fn set_display_sync(&mut self, sync: u32) {
         // Report the first call as well as every change, not changes alone. A run that
         // never logs is otherwise ambiguous between "the title asks for the default" and
@@ -768,4 +822,28 @@ impl VitaState {
             self.timeout_wakes.extend(woke);
         }
     }
+}
+
+/// Say once per distinct shape that a presented display buffer could not be
+/// snapshotted as described, so the previous picture stays up. The shape is
+/// the whole evidence: an unknown format and a pitch narrower than the width
+/// are different guest statements and want different fixes.
+fn report_unusable_display_buffer(base: u32, pitch: u32, format: u32, width: u32, height: u32) {
+    use std::collections::BTreeSet;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<BTreeSet<(u32, u32, u32, u32)>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(|| Mutex::new(BTreeSet::new()));
+    if !seen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((pitch, format, width, height))
+    {
+        return;
+    }
+    tracing::warn!(
+        target: "vitaslop::display",
+        "display: presented buffer {base:#x} is {width}x{height} pitch {pitch} format {format:#x}, \
+         which cannot be shown as described (only A8B8G8R8, pitch at least the width); \
+         the previous picture stays up."
+    );
 }

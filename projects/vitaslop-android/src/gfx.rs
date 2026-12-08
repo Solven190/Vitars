@@ -11,12 +11,10 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
 use pollster::block_on;
-use vitaslop_native::{GeneralRenderer, apply_rtt_writebacks};
-use vitaslop_gpu::{
-    depth_format, device_limits, note_device_error, wanted_features,
-};
 use vitaslop_gpu::present_scale::Scaler;
-use vitaslop_runtime::capture::Scene;
+use vitaslop_gpu::{depth_format, device_limits, note_device_error, wanted_features};
+use vitaslop_native::{GeneralRenderer, apply_rtt_writebacks};
+use vitaslop_runtime::capture::{DisplayFrame, Scene};
 
 // Background clear, matching the desktop shell and the browser path.
 pub const CLEAR: [u8; 4] = [16, 16, 24, 255];
@@ -62,6 +60,7 @@ pub enum Scaling {
 
 /// GPU state bound to the Kotlin surface.
 pub struct Gfx {
+    instance: wgpu::Instance,
     surface: Option<wgpu::Surface<'static>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -80,6 +79,13 @@ pub struct Gfx {
     pending_error: Option<String>,
     /// Whether a surface error was already filed for this surface.
     error_reported: bool,
+    /// The last CPU-presented frame shown, kept so a rebuilt stage (a new
+    /// surface, a size change) can be refilled with the picture the guest
+    /// last presented instead of clearing until its next present. Cleared
+    /// when a GXM frame supersedes it.
+    last_cpu_frame: Option<DisplayFrame>,
+    /// Whether a failed CPU-frame upload was already reported.
+    cpu_upload_warned: bool,
 }
 
 // SAFETY: the native window pointer is only touched through `&mut self`
@@ -109,16 +115,13 @@ impl Gfx {
         built
     }
 
-    fn build(
+    fn create_surface(
+        instance: &wgpu::Instance,
         window: *mut c_void,
-        width: u32,
-        height: u32,
-        renderer: Arc<Mutex<Option<GeneralRenderer>>>,
-    ) -> Result<Gfx, String> {
-        let instance = wgpu::Instance::default();
+    ) -> Result<wgpu::Surface<'static>, String> {
         let window_handle =
             NonNull::new(window).ok_or_else(|| "native window pointer is null".to_string())?;
-        let surface = unsafe {
+        unsafe {
             instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
                 raw_display_handle: Some(raw_window_handle::RawDisplayHandle::Android(
                     raw_window_handle::AndroidDisplayHandle::new(),
@@ -128,7 +131,17 @@ impl Gfx {
                 ),
             })
         }
-        .map_err(|e| format!("create_surface: {e}"))?;
+        .map_err(|e| format!("create_surface: {e}"))
+    }
+
+    fn build(
+        window: *mut c_void,
+        width: u32,
+        height: u32,
+        renderer: Arc<Mutex<Option<GeneralRenderer>>>,
+    ) -> Result<Gfx, String> {
+        let instance = wgpu::Instance::default();
+        let surface = Self::create_surface(&instance, window)?;
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
@@ -163,7 +176,7 @@ impl Gfx {
                 }
                 rest = &rest[hex..];
             }
-            // Attribute the error: a named pair is poisoned, the rest is device loss.
+            // Attribute a named pair; other errors are reported, not assumed fatal.
             let newly = note_device_error("wgpu", &msg);
             if let Some(key) = pair {
                 if newly > 0 {
@@ -173,15 +186,24 @@ impl Gfx {
                     );
                 }
             } else {
+                // An uncaptured validation or allocation error is not by
+                // itself device loss; the device-lost callback below is the
+                // authority for rebuilding the device.
                 tracing::error!(
                     target: "vitaslop::fault",
                     "fault [graphics] wgpu device: uncaptured device error ({msg})"
                 );
-                if let Ok(mut lost) = lost_hook.lock() {
-                    *lost = Some(msg);
-                }
             }
         }));
+        device.set_device_lost_callback(move |reason, message| {
+            tracing::error!(
+                target: "vitaslop::fault",
+                "fault [graphics] wgpu device lost ({reason:?}): {message}"
+            );
+            if let Ok(mut lost) = lost_hook.lock() {
+                *lost = Some(message);
+            }
+        });
         let caps = surface.get_capabilities(&adapter);
         let format = caps
             .formats
@@ -215,6 +237,7 @@ impl Gfx {
         surface.configure(&device, &config);
         let scaler = Scaler::new(&device, render_format);
         Ok(Gfx {
+            instance,
             surface: Some(surface),
             device,
             queue,
@@ -230,6 +253,8 @@ impl Gfx {
             lost,
             pending_error: None,
             error_reported: false,
+            last_cpu_frame: None,
+            cpu_upload_warned: false,
         })
     }
 
@@ -275,6 +300,9 @@ impl Gfx {
         }
         self.config.width = width;
         self.config.height = height;
+        self.acquire_failures = 0;
+        self.error_reported = false;
+        self.pending_error = None;
         if let Some(surface) = &self.surface {
             surface.configure(&self.device, &self.config);
         }
@@ -286,10 +314,89 @@ impl Gfx {
         release_window(std::mem::replace(&mut self.window, std::ptr::null_mut()));
     }
 
+    fn acquire_frame(&mut self) -> Acquire {
+        // Outdated needs one reconfigure and retry; Lost needs a recreated
+        // surface. Two attempts bound recovery work inside one present.
+        for attempt in 0..2 {
+            if self.surface.is_none() {
+                match Self::create_surface(&self.instance, self.window) {
+                    Ok(surface) => {
+                        surface.configure(&self.device, &self.config);
+                        self.surface = Some(surface);
+                    }
+                    Err(message) => {
+                        self.acquire_failures = self.acquire_failures.saturating_add(1);
+                        if self.acquire_failures >= ACQUIRE_FAILURE_LIMIT {
+                            self.file_error(format!("surface recreate failed: {message}"));
+                            return Acquire::Fatal;
+                        }
+                        return Acquire::Skip;
+                    }
+                }
+            }
+            let Some(surface) = self.surface.as_ref() else {
+                return Acquire::Fatal;
+            };
+            match surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(texture) => {
+                    self.acquire_failures = 0;
+                    self.error_reported = false;
+                    return Acquire::Frame { texture, reconfigure_after_present: false };
+                }
+                wgpu::CurrentSurfaceTexture::Suboptimal(texture) => {
+                    self.acquire_failures = 0;
+                    self.error_reported = false;
+                    // Configure only after this texture is presented:
+                    // configuring while it is alive panics in wgpu.
+                    return Acquire::Frame { texture, reconfigure_after_present: true };
+                }
+                wgpu::CurrentSurfaceTexture::Occluded => return Acquire::Skip,
+                wgpu::CurrentSurfaceTexture::Outdated if attempt == 0 => {
+                    if let Some(surface) = &self.surface {
+                        surface.configure(&self.device, &self.config);
+                    }
+                }
+                wgpu::CurrentSurfaceTexture::Lost if attempt == 0 => {
+                    self.surface.take();
+                    match Self::create_surface(&self.instance, self.window) {
+                        Ok(surface) => {
+                            surface.configure(&self.device, &self.config);
+                            self.surface = Some(surface);
+                        }
+                        Err(message) => {
+                            self.file_error(format!("surface recreate failed: {message}"));
+                            return Acquire::Fatal;
+                        }
+                    }
+                }
+                other => {
+                    self.acquire_failures = self.acquire_failures.saturating_add(1);
+                    if self.acquire_failures >= ACQUIRE_FAILURE_LIMIT {
+                        tracing::error!(
+                            target: "vitaslop::gxm",
+                            "surface {other:?} {} presents in a row",
+                            self.acquire_failures
+                        );
+                        self.file_error(format!(
+                            "surface produced no texture for {} presents in a row",
+                            self.acquire_failures
+                        ));
+                        return Acquire::Fatal;
+                    }
+                    return Acquire::Skip;
+                }
+            }
+        }
+        Acquire::Skip
+    }
+
     /// Present one guest frame: encode `scenes` once into the stage at the
     /// guest's display size, scale it onto the surface, then write the small
     /// render targets back into guest memory. `fresh` is false when the guest
     /// produced no new scenes and the previous stage is re-scaled.
+    /// `cpu_frame` is a frame presented from guest memory with no GXM scene
+    /// behind it; it is the picture when `scenes` is empty, and dropped when
+    /// scenes exist (they are the newer picture this take carries).
     /// Returns true when a frame reached the screen or was legitimately
     /// skipped; false only when the device is lost.
     pub fn present(
@@ -298,6 +405,7 @@ impl Gfx {
         presents: &[u32],
         display: (u32, u32),
         fresh: bool,
+        cpu_frame: Option<DisplayFrame>,
         mut read_guest: impl FnMut(u32, usize) -> Vec<u8>,
         mut write_guest: impl FnMut(u32, &[u8]),
     ) -> bool {
@@ -306,23 +414,18 @@ impl Gfx {
             self.file_error(format!("GPU device lost ({why})"));
             return false;
         }
-        let Some(surface) = self.surface.as_ref() else {
-            return false;
-        };
-        let Some(frame) = acquire(
-            surface,
-            &self.device,
-            &self.config,
-            &mut self.acquire_failures,
-        ) else {
-            if self.acquire_failures >= ACQUIRE_FAILURE_LIMIT {
-                self.file_error(format!(
-                    "surface produced no texture for {} presents in a row",
-                    self.acquire_failures
-                ));
+        // Retain a CPU picture before acquiring: an occluded or timed-out
+        // surface must not discard the only copy of the presented frame.
+        let cpu_arrived = cpu_frame.is_some();
+        if let Some(cpu) = cpu_frame {
+            self.last_cpu_frame = Some(cpu);
+        }
+        let (frame, reconfigure_after_present) = match self.acquire_frame() {
+            Acquire::Frame { texture, reconfigure_after_present } => {
+                (texture, reconfigure_after_present)
             }
-            // A persistent failure stops the run; a transient skip does not.
-            return !self.error_reported;
+            Acquire::Skip => return true,
+            Acquire::Fatal => return false,
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
             format: Some(self.render_format),
@@ -332,16 +435,49 @@ impl Gfx {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        if fresh {
+        // A CPU frame is the picture only with no scenes beside it. It is
+        // uploaded when it arrives, and again when the stage it was uploaded
+        // into is gone (a rebuilt surface), so the last presented picture
+        // survives a rebuild; a fresh GXM frame supersedes it.
+        let mut show_cpu = false;
+        if cpu_arrived || (scenes.is_empty() && self.scaler.current().is_none() && self.last_cpu_frame.is_some()) {
+            // Capture only hands over a CPU frame that is still the latest
+            // picture, so it wins over scenes from before it.
+            show_cpu = true;
+        } else if fresh {
+            self.last_cpu_frame = None;
+        }
+        if show_cpu {
+            let cpu = self
+                .last_cpu_frame
+                .as_ref()
+                .expect("show_cpu set with a frame");
+            let (dw, dh) = (cpu.width.max(1), cpu.height.max(1));
+            self.scaler.stage(&self.device, self.render_format, dw, dh);
+            if self.scaler.upload_rgba(&self.queue, dw, dh, &cpu.rgba) {
+                let rect = scale_rect(self.scaling, (dw, dh), (fw, fh));
+                self.scaler
+                    .encode_rect(&self.queue, &mut encoder, &view, rect);
+            } else {
+                if !self.cpu_upload_warned {
+                    self.cpu_upload_warned = true;
+                    tracing::warn!(
+                        target: "vitaslop::display",
+                        "display: CPU frame upload refused for stage format {:?}; clearing instead",
+                        self.render_format
+                    );
+                }
+                clear_view(&mut encoder, &view);
+            }
+            self.queue.submit([encoder.finish()]);
+        } else if fresh {
             let (dw, dh) = (display.0.max(1), display.1.max(1));
             self.scaler.stage(&self.device, self.render_format, dw, dh);
             if self.depth.as_ref().map(|d| d.0) != Some((dw, dh)) {
                 self.depth = Some(((dw, dh), make_depth(&self.device, dw, dh)));
             }
             let mut encoded = false;
-            if let (Some(stage), Some((_, depth))) =
-                (self.scaler.current(), self.depth.as_ref())
-            {
+            if let (Some(stage), Some((_, depth))) = (self.scaler.current(), self.depth.as_ref()) {
                 // Held from encode through submit: the renderer recalls its
                 // staging belt at the top of each chain, trusting the previous
                 // encoder has been submitted by then.
@@ -399,6 +535,11 @@ impl Gfx {
             self.queue.submit([encoder.finish()]);
         }
         self.queue.present(frame);
+        if reconfigure_after_present
+            && let Some(surface) = &self.surface
+        {
+            surface.configure(&self.device, &self.config);
+        }
         true
     }
 }
@@ -482,46 +623,23 @@ fn fit_rect((dw, dh): (u32, u32), (fw, fh): (u32, u32)) -> (u32, u32, u32, u32) 
     ((fw.saturating_sub(w)) / 2, (fh.saturating_sub(h)) / 2, w, h)
 }
 
-/// Acquire the next surface texture, reconfiguring where that recovers it.
-/// `None` is a frame legitimately skipped (occluded or timed out).
-fn acquire(
-    surface: &wgpu::Surface<'static>,
-    device: &wgpu::Device,
-    config: &wgpu::SurfaceConfiguration,
-    failures: &mut u32,
-) -> Option<wgpu::SurfaceTexture> {
-    match surface.get_current_texture() {
-        wgpu::CurrentSurfaceTexture::Success(t) => {
-            *failures = 0;
-            Some(t)
-        }
-        wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
-            *failures = 0;
-            surface.configure(device, config);
-            Some(t)
-        }
-        wgpu::CurrentSurfaceTexture::Occluded => None,
-        wgpu::CurrentSurfaceTexture::Timeout => {
-            *failures += 1;
-            if *failures == ACQUIRE_FAILURE_LIMIT {
-                tracing::error!(target: "vitaslop::gxm", "surface timed out {failures} presents in a row");
-            }
-            None
-        }
-        other @ (wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost) => {
-            *failures += 1;
-            if *failures == ACQUIRE_FAILURE_LIMIT {
-                tracing::error!(target: "vitaslop::gxm", "surface {other:?} {failures} presents in a row");
-            }
-            surface.configure(device, config);
-            None
-        }
-        wgpu::CurrentSurfaceTexture::Validation => {
-            *failures += 1;
-            if *failures == ACQUIRE_FAILURE_LIMIT {
-                tracing::error!(target: "vitaslop::gxm", "surface refused a texture (validation) {failures} presents in a row");
-            }
-            None
-        }
+enum Acquire {
+    Frame {
+        texture: wgpu::SurfaceTexture,
+        reconfigure_after_present: bool,
+    },
+    Skip,
+    Fatal,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_rect_letterboxes_and_stretches() {
+        assert_eq!(scale_rect(Scaling::Fit, (960, 544), (1920, 1088)), (0, 0, 1920, 1088));
+        assert_eq!(scale_rect(Scaling::Stretch, (960, 544), (1000, 1000)), (0, 0, 1000, 1000));
+        assert_eq!(scale_rect(Scaling::Integer, (960, 544), (1920, 1200)), (0, 56, 1920, 1088));
     }
 }

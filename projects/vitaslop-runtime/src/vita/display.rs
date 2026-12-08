@@ -287,37 +287,42 @@ fn report_geometry_once(pitch: u32, fmt: u32, w: u32, h: u32) {
 /// vblank to draw, which [`VitaState::pace_flip`]'s grid now models, or by waiting two
 /// vblanks itself, which [`wait_vblank_start_multi`] models.
 ///
-/// The value is recorded rather than acted on here because this call does not present:
-/// under GXM it is the display-queue CALLBACK, and the flip it describes was submitted
-/// by `sceGxmDisplayQueueAddEntry`, which is where the pacing lives.
+/// Under GXM this is the display-queue CALLBACK, and the flip it describes was
+/// submitted by `sceGxmDisplayQueueAddEntry`, which is where the pacing lives.
+/// Without a GXM scene behind the buffer it is the present itself: the pixels
+/// are snapshotted here (see [`VitaState::present_display_buffer`]). A null
+/// struct, or a null `base`, blacks the display out.
 #[hostcall]
 pub(super) fn set_frame_buf(ctx: &mut GuestCtx, st: &mut VitaState, param: Ptr, sync: i32) -> i32 {
     st.set_display_sync(sync as u32);
     // SCE_DISPLAY_SETBUF_IMMEDIATE is 0; NEXTFRAME (1) latches at the next vblank.
     st.note_set_frame_buf(sync == 0);
-    let base = ctx.read_u32(param.addr() + 4);
-    // >>> THE GEOMETRY THE GUEST DECLARES, reported once per distinct shape.
-    //
-    // The Vita's display controller SCALES what this struct describes onto the 960x544
-    // panel, so a title is free to hand it a smaller buffer. Everything downstream of here
-    // ignores the width and height and composites each pass at the size it rasterised, which
-    // is right only while every title declares the full panel - and one does not: a front end
-    // that renders 640x368 comes out letterboxed into the top-left corner of the frame.
-    //
-    // Reported rather than acted on here, because acting on it is a change to how EVERY
-    // title's frame is composed and the first thing that needs establishing is which titles
-    // declare what. Deduped on the whole shape, so a title that never changes it costs one
-    // line for a whole run.
-    {
-        let (pitch, fmt, w, h) = (
-            ctx.read_u32(param.addr() + 8),
-            ctx.read_u32(param.addr() + 12),
-            ctx.read_u32(param.addr() + 16),
-            ctx.read_u32(param.addr() + 20),
-        );
-        report_geometry_once(pitch, fmt, w, h);
-        st.set_display_geometry(w, h);
+    if param.is_null() {
+        st.set_display_frame_buf([0; 6]);
+        st.present_blackout();
+        0
+    } else {
+        set_frame_buf_words(ctx, st, param, sync)
     }
+}
+
+fn set_frame_buf_words(ctx: &mut GuestCtx, st: &mut VitaState, param: Ptr, sync: i32) -> i32 {
+    let words = [
+        ctx.read_u32(param.addr()),
+        ctx.read_u32(param.addr() + 4),
+        ctx.read_u32(param.addr() + 8),
+        ctx.read_u32(param.addr() + 12),
+        ctx.read_u32(param.addr() + 16),
+        ctx.read_u32(param.addr() + 20),
+    ];
+    let [_, base, pitch, fmt, w, h] = words;
+    // The geometry the guest declares: the display controller scales this
+    // buffer onto the 960x544 panel, so a smaller declaration is a smaller
+    // picture stretched to fill, not a corner of a panel-sized one. The
+    // frontends ask for it (`display_size`) and scale; a CPU frame carries
+    // its own size as well.
+    report_geometry_once(pitch, fmt, w, h);
+    st.set_display_geometry(w, h);
     // Diagnostic (`RUST_LOG=vitaslop::display=trace`), the partner of the one in
     // `sceGxmDisplayQueueAddEntry`: this is the call that actually names the scanout
     // buffer, and its `sync` says whether the change lands at the next vblank or at once.
@@ -330,23 +335,18 @@ pub(super) fn set_frame_buf(ctx: &mut GuestCtx, st: &mut VitaState, param: Ptr, 
         vcount = vcount(st),
         "set frame buf"
     );
-    if base != 0 {
-        st.flip_candidates.insert(base);
-        // The flip is the latest moment the GPU can still be reading this frame's buffers.
-        st.resolve_at_flip(ctx);
-        st.present(base);
-    }
     // Kept whole so `sceDisplayGetFrameBuf` can report the scanout: the `pitch` and `fmt`
     // words exist nowhere else in this engine, and the only truthful source for what the
     // display controller holds is what the guest just handed it.
-    st.set_display_frame_buf([
-        ctx.read_u32(param.addr()),
-        base,
-        ctx.read_u32(param.addr() + 8),
-        ctx.read_u32(param.addr() + 12),
-        ctx.read_u32(param.addr() + 16),
-        ctx.read_u32(param.addr() + 20),
-    ]);
+    st.set_display_frame_buf(words);
+    if base == 0 {
+        st.present_blackout();
+    } else {
+        st.flip_candidates.insert(base);
+        // The flip is the latest moment the GPU can still be reading this frame's buffers.
+        st.resolve_at_flip(ctx);
+        st.present_display_buffer(ctx, base, pitch, fmt, w, h);
+    }
     0
 }
 

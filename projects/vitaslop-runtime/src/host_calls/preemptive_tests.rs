@@ -221,6 +221,50 @@ fn a_present_satisfies_exactly_one_display_wait() {
     assert!(!st.take_present_since_wait(), "and only the FIRST one is");
 }
 
+/// A presented buffer no GXM scene rendered into is snapshotted as the CPU
+/// display frame; one a scene did render into is not, because guest memory
+/// does not hold the GPU's picture.
+#[test]
+fn a_cpu_present_is_snapshotted_unless_a_scene_rendered_the_buffer() {
+    let mut st = state();
+    let mut regs = [0u32; REG_COUNT];
+    let mut vfp = [0u32; VFP_ARG_COUNT];
+    let mut bytes = vec![0u8; 0x10000];
+    // 2x1 at pitch 2, guest address 0x1100 (memory base 0x1000).
+    bytes[0x100..0x108].copy_from_slice(&[1, 2, 3, 0, 4, 5, 6, 0]);
+    let mut mem = SliceMemory(&mut bytes);
+    {
+        let ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0x1000);
+        st.present_display_buffer(&ctx, 0x1100, 2, 0, 2, 1);
+    }
+    let frame = st
+        .capture
+        .take_display_frame()
+        .expect("CPU frame snapshotted");
+    assert_eq!(frame.rgba, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+
+    let mut scene = crate::capture::Scene::default();
+    scene.color = Some(crate::capture::ColorSurface {
+        format: 0,
+        surface_type: 0,
+        width: 2,
+        height: 1,
+        stride_pixels: 2,
+        data_addr: 0x1100,
+        scale_mode: 0,
+        gamma: 0,
+    });
+    st.capture.push_scene(scene);
+    {
+        let ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0x1000);
+        st.present_display_buffer(&ctx, 0x1100, 2, 0, 2, 1);
+    }
+    assert!(
+        st.capture.take_display_frame().is_none(),
+        "a GXM-rendered buffer is not snapshotted from guest memory"
+    );
+}
+
 #[test]
 fn a_vblank_wait_joins_the_heartbeat_and_never_returns_instantly() {
     const FRAME_US: u64 = 1_000_000 / 60;

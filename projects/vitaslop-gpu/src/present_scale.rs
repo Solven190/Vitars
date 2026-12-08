@@ -180,6 +180,50 @@ impl Scaler {
         self.stage.as_ref()
     }
 
+    /// Upload a tightly packed RGBA8 picture into the stage, for a frame the
+    /// guest presented from memory instead of rendering through GXM. The
+    /// stage must already be sized to the picture ([`Self::stage`]); the
+    /// bytes are converted to the stage texture's format. False when there
+    /// is no stage of that size, the byte count does not match, or the stage
+    /// format has no conversion here - the caller clears rather than showing
+    /// a guessed interpretation. Queued on `queue`, so it lands before the
+    /// submit that scales the stage onto the surface.
+    pub fn upload_rgba(&self, queue: &wgpu::Queue, width: u32, height: u32, rgba: &[u8]) -> bool {
+        let Some(stage) = self.stage.as_ref() else {
+            return false;
+        };
+        if stage.texture.width() != width
+            || stage.texture.height() != height
+            || rgba.len() != width as usize * height as usize * 4
+        {
+            return false;
+        }
+        let Some(bytes) = stage_bytes(stage.texture.format(), rgba) else {
+            return false;
+        };
+        let bytes_per_row = (bytes.len() / height.max(1) as usize) as u32;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &stage.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        true
+    }
+
     /// Scale the stage onto `dst` (the surface view, `dw`x`dh` device pixels).
     pub fn encode(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, dst: &wgpu::TextureView, dw: u32, dh: u32) {
         self.encode_rect(queue, encoder, dst, (0, 0, dw, dh));
@@ -219,5 +263,64 @@ impl Scaler {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &stage.bind, &[]);
         pass.draw(0..3, 0..1);
+    }
+}
+
+/// RGBA8 bytes in `format`'s layout, or `None` for a format with no
+/// conversion here. The stage takes the surface's render format, which on
+/// the platforms this presents to is an 8-bit unorm pair or 10-bit packed.
+fn stage_bytes(format: wgpu::TextureFormat, rgba: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+    use wgpu::TextureFormat as F;
+    match format {
+        F::Rgba8Unorm | F::Rgba8UnormSrgb => Some(std::borrow::Cow::Borrowed(rgba)),
+        F::Bgra8Unorm | F::Bgra8UnormSrgb => {
+            let mut out = rgba.to_vec();
+            for px in out.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            Some(std::borrow::Cow::Owned(out))
+        }
+        F::Rgb10a2Unorm => {
+            let mut out = Vec::with_capacity(rgba.len());
+            for px in rgba.chunks_exact(4) {
+                let widen = |v: u8| u32::from(v) << 2 | u32::from(v) >> 6;
+                let word = widen(px[0])
+                    | widen(px[1]) << 10
+                    | widen(px[2]) << 20
+                    | u32::from(px[3] >> 6) << 30;
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+            Some(std::borrow::Cow::Owned(out))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stage_bytes;
+    use wgpu::TextureFormat as F;
+
+    #[test]
+    fn stage_bytes_converts_rgba_to_the_stage_format() {
+        let rgba = [10, 20, 30, 255, 200, 100, 50, 255];
+        assert_eq!(
+            stage_bytes(F::Rgba8Unorm, &rgba).as_deref(),
+            Some(&rgba[..])
+        );
+        assert_eq!(
+            stage_bytes(F::Bgra8Unorm, &rgba).as_deref(),
+            Some(&[30, 20, 10, 255, 50, 100, 200, 255][..])
+        );
+        // 255 widens to 1023, alpha 255 to 3: white at full alpha is all ones.
+        assert_eq!(
+            stage_bytes(F::Rgb10a2Unorm, &[255, 255, 255, 255]).as_deref(),
+            Some(&[0xff, 0xff, 0xff, 0xff][..])
+        );
+        assert_eq!(
+            stage_bytes(F::Rgb10a2Unorm, &[0, 0, 0, 255]).as_deref(),
+            Some(&[0, 0, 0, 0xc0][..])
+        );
+        assert!(stage_bytes(F::Rgba16Float, &rgba).is_none());
     }
 }

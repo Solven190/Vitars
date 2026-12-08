@@ -884,6 +884,118 @@ pub fn ascii_preview(data: &[u8], max: usize) -> String {
         .collect()
 }
 
+/// A frame the guest presented from guest memory rather than through a GXM
+/// scene: a CPU-drawn `sceDisplaySetFrameBuf` buffer (a decoded film the guest
+/// converted itself is the usual one) or the `sceSharedFb` surface.
+///
+/// The pixels are snapshotted at the present, tightly packed RGBA8 with alpha
+/// forced opaque (the scanout does not composite alpha, and a guest that only
+/// wrote RGB must not present as transparent). Snapshotting at the present is
+/// the contract: after it the guest may immediately redraw the same buffer,
+/// so a frontend reading guest memory at its own poll would race that redraw
+/// and could show a half-written next frame. Only the latest such frame is
+/// kept ([`Capture::display_frame`]); a frontend that polls slower than the
+/// guest presents shows the newest, exactly as it does with scenes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayFrame {
+    /// Guest address of the buffer that was presented (0 for a blackout).
+    pub base: u32,
+    pub width: u32,
+    pub height: u32,
+    /// `width * height * 4` bytes, R,G,B,A per pixel, rows top to bottom.
+    pub rgba: Vec<u8>,
+}
+
+/// `SCE_DISPLAY_PIXELFORMAT_A8B8G8R8`, the one format `SceDisplayFrameBuf`
+/// declares: a little-endian word `0xAABBGGRR`, so R,G,B,A in memory.
+pub const DISPLAY_PIXELFORMAT_A8B8G8R8: u32 = 0;
+
+/// Largest display buffer snapshotted, in pixels. The panel is 960x544 and a
+/// declared buffer larger than it is scaled down by the controller, so this
+/// is generous headroom for a portrait or oversized declaration while still
+/// refusing a corrupt struct that would allocate gigabytes.
+const MAX_DISPLAY_PIXELS: u64 = 2048 * 2048;
+
+impl DisplayFrame {
+    /// Guest bytes a buffer of this shape occupies, or `None` when the shape
+    /// cannot be honoured as stated. The caller reads exactly this many
+    /// bytes, so the size it allocates and the conversion below can never
+    /// disagree about what was usable.
+    pub fn guest_byte_len(pitch: u32, format: u32, width: u32, height: u32) -> Option<usize> {
+        if format != DISPLAY_PIXELFORMAT_A8B8G8R8
+            || width == 0
+            || height == 0
+            || pitch < width
+            || pitch > 8192
+            || u64::from(width) * u64::from(height) > MAX_DISPLAY_PIXELS
+        {
+            return None;
+        }
+        // The last row needs only its own pixels, not a full pitch.
+        let pixels = u64::from(pitch) * u64::from(height - 1) + u64::from(width);
+        usize::try_from(pixels * 4).ok()
+    }
+
+    /// Convert a presented guest buffer to a [`DisplayFrame`], or `None` for
+    /// a description that cannot be honoured as stated. `pitch` is in
+    /// PIXELS; short `bytes` pad black rather than failing the frame.
+    pub fn from_guest(
+        base: u32,
+        pitch: u32,
+        format: u32,
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+    ) -> Option<DisplayFrame> {
+        Self::guest_byte_len(pitch, format, width, height)?;
+        let row = width as usize * 4;
+        let stride = pitch as usize * 4;
+        let mut rgba = vec![0u8; row * height as usize];
+        for y in 0..height as usize {
+            let src = y * stride;
+            if src >= bytes.len() {
+                break;
+            }
+            let n = row.min(bytes.len() - src);
+            rgba[y * row..y * row + n].copy_from_slice(&bytes[src..src + n]);
+        }
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        Some(DisplayFrame {
+            base,
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    /// The blacked-out display (`sceDisplaySetFrameBuf` with no buffer) at the
+    /// geometry the controller last declared.
+    pub fn blackout(width: u32, height: u32) -> DisplayFrame {
+        // Guest geometry is untrusted: an oversized declaration blacks out
+        // at panel size instead of allocating from the corrupt shape.
+        let (width, height) = if width == 0
+            || height == 0
+            || u64::from(width) * u64::from(height) > MAX_DISPLAY_PIXELS
+        {
+            (960, 544)
+        } else {
+            (width, height)
+        };
+        let mut rgba = vec![0u8; width as usize * height as usize * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        DisplayFrame {
+            base: 0,
+            width,
+            height,
+            rgba,
+        }
+    }
+}
+
 /// The whole recorded stream across a run.
 #[derive(Default)]
 pub struct Capture {
@@ -891,6 +1003,14 @@ pub struct Capture {
     pub scenes: Vec<Scene>,
     /// Display buffer addresses presented, in order (from the display queue).
     pub presents: Vec<u32>,
+    /// The latest CPU-presented frame not yet taken by a frontend - see
+    /// [`DisplayFrame`]. A frontend presents it when the frame it took has no
+    /// GXM scenes; when scenes exist they are the picture and this is dropped
+    /// with the take, so a stale CPU frame cannot surface after them.
+    pub display_frame: Option<DisplayFrame>,
+    /// `scenes_pushed` when `display_frame` was presented. A CPU present is
+    /// the latest picture only while no scene has been pushed after it.
+    display_frame_at_scene: u64,
     /// (library_nid, func_nid) pairs the guest called that are not implemented
     /// yet, with a count, so gaps are visible instead of silently skipped.
     pub unimplemented: Vec<(u32, u32, String)>,
@@ -1361,6 +1481,20 @@ impl Capture {
         )
     }
 
+    /// Record the latest CPU-presented frame with its present order.
+    pub fn set_display_frame(&mut self, frame: DisplayFrame) {
+        self.display_frame_at_scene = self.scenes_pushed;
+        self.display_frame = Some(frame);
+    }
+
+    /// Take the CPU frame only if it is still the latest picture: a scene
+    /// pushed after it supersedes it, while a CPU/blackout present after
+    /// those scenes wins over them.
+    pub fn take_display_frame(&mut self) -> Option<DisplayFrame> {
+        let frame = self.display_frame.take()?;
+        (self.display_frame_at_scene >= self.scenes_pushed).then_some(frame)
+    }
+
     /// Take every scene captured so far, folding each into the determinism digest on the way
     /// out - the same accounting the eviction above does.
     ///
@@ -1713,6 +1847,77 @@ impl Capture {
             self.unimplemented
                 .push((library_nid, func_nid, name.to_string()));
         }
+    }
+}
+
+#[cfg(test)]
+mod display_frame_tests {
+    use super::*;
+
+    #[test]
+    fn a_cpu_frame_is_repacked_by_pitch_with_opaque_alpha() {
+        // 2x2 at pitch 3: the third pixel of each row is padding, and the
+        // guest left alpha zero because it only wrote RGB.
+        let bytes: Vec<u8> = (0..24).collect();
+        let frame = DisplayFrame::from_guest(0x1000, 3, 0, 2, 2, &bytes).expect("usable");
+        assert_eq!(frame.base, 0x1000);
+        assert_eq!(
+            frame.rgba,
+            vec![
+                0, 1, 2, 255, 4, 5, 6, 255, //
+                12, 13, 14, 255, 16, 17, 18, 255
+            ]
+        );
+        assert_eq!(DisplayFrame::guest_byte_len(3, 0, 2, 2), Some(20));
+    }
+
+    #[test]
+    fn an_unusable_display_description_is_refused_not_guessed() {
+        let bytes = [0u8; 64];
+        assert!(
+            DisplayFrame::from_guest(0x1000, 2, 1, 2, 2, &bytes).is_none(),
+            "format"
+        );
+        assert!(
+            DisplayFrame::from_guest(0x1000, 1, 0, 2, 2, &bytes).is_none(),
+            "pitch"
+        );
+        assert!(
+            DisplayFrame::from_guest(0x1000, 2, 0, 0, 2, &bytes).is_none(),
+            "width"
+        );
+        assert!(
+            DisplayFrame::from_guest(0x1000, 4096, 0, 4096, 4096, &bytes).is_none(),
+            "size"
+        );
+        // A short read pads black instead of failing the frame.
+        let frame = DisplayFrame::from_guest(0x1000, 2, 0, 2, 2, &[9, 8, 7, 0]).expect("short");
+        assert_eq!(&frame.rgba[..4], &[9, 8, 7, 255]);
+        assert_eq!(
+            &frame.rgba[4..],
+            &[0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]
+        );
+    }
+
+    #[test]
+    fn only_the_latest_cpu_frame_is_kept_and_taken_once() {
+        let mut c = Capture::new();
+        c.set_display_frame(DisplayFrame::blackout(4, 2));
+        c.set_display_frame(DisplayFrame::blackout(2, 2));
+        let taken = c.take_display_frame().expect("latest");
+        assert_eq!((taken.width, taken.height), (2, 2));
+        assert!(taken.rgba.chunks_exact(4).all(|p| p == [0, 0, 0, 255]));
+        assert!(c.take_display_frame().is_none());
+        // Oversized guest geometry blacks out at panel size, never allocates it.
+        let big = DisplayFrame::blackout(100_000, 100_000);
+        assert_eq!((big.width, big.height), (960, 544));
+        // A scene pushed after a CPU present supersedes it; a CPU present
+        // after that scene is the latest picture again.
+        c.set_display_frame(DisplayFrame::blackout(2, 2));
+        c.push_scene(Scene::default());
+        assert!(c.take_display_frame().is_none());
+        c.set_display_frame(DisplayFrame::blackout(2, 2));
+        assert!(c.take_display_frame().is_some());
     }
 }
 
