@@ -40,7 +40,7 @@ use vitaslop_runtime::capture::Scene;
 
 use audio::{AudioRing, DEVICE_CHANNELS, DEVICE_SAMPLE_RATE, JniAudioSink};
 use gfx::Gfx;
-use jni_bridge::{AndroidWorld, SharedInput};
+use jni_bridge::{AndroidWorld, ImeSessionKind, SharedInput};
 
 /// Fuel units per scheduler quantum, matching the desktop retail value
 /// (`vitaslop_runtime::host_calls::QUANTUM_FUEL`).
@@ -600,10 +600,10 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeRunFr
 }
 
 fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
-    let (sched, epoch) = {
+    let (sched, epoch, input) = {
         let mut state = lock_bridge();
         match state.sched.as_ref() {
-            Some(sched) => (sched.clone(), state.boot_epoch),
+            Some(sched) => (sched.clone(), state.boot_epoch, state.input.clone()),
             None => {
                 set_error(&mut state, "runFrames: no title running".to_string());
                 return 2;
@@ -635,7 +635,7 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
             if chunk == 0 {
                 break (RunReport::RoundLimit, exec);
             }
-            let (chunk_report, chunk_exec, stdout) = {
+            let (chunk_report, chunk_exec, stdout, ime_session) = {
                 let mut sched = sched.lock().unwrap_or_else(|e| e.into_inner());
                 let chunk_report = sched.run_frames_interruptible(target, chunk, || {
                     paused.load(Ordering::Acquire)
@@ -645,9 +645,25 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
                 let chunk_exec = sched.host().state.exec_request.take();
                 // Guest prints land in the run log with the rest of the faults.
                 let stdout = std::mem::take(&mut sched.host().state.capture.stdout);
-                (chunk_report, chunk_exec, stdout)
+                let ime_session = if sched.host().state.ime_dialog.awaiting_answer() {
+                    (
+                        Some(ImeSessionKind::Dialog),
+                        sched.host().state.ime_dialog.session_count(),
+                    )
+                } else if sched.host().state.ime.is_open() {
+                    (
+                        Some(ImeSessionKind::Keyboard),
+                        sched.host().state.ime.session_count(),
+                    )
+                } else {
+                    (None, 0)
+                };
+                (chunk_report, chunk_exec, stdout, ime_session)
             };
             logging::write_bytes(&stdout);
+            // Kotlin polls this to show the text entry dialog; recording it
+            // here keeps that poll off the scheduler lock.
+            input.set_ime_session(ime_session.0, ime_session.1);
             if chunk_exec.is_some() {
                 exec = chunk_exec;
             }
@@ -1118,6 +1134,84 @@ fn native_set_touch(mut env: EnvUnowned, port: jint, points: JIntArray) {
     }
     let state = lock_bridge();
     state.input.set_touch(port.max(0) as usize, frame);
+}
+
+/// The guest text entry's session generation, 0 while none is open: the
+/// `sceIme` keyboard or the `sceImeDialog` dialog, whichever is waiting.
+/// Refreshed
+/// after every run chunk, so this never waits on the guest.
+///
+/// # Safety
+///
+/// Called by the JVM through JNI with valid arguments: `env` is the JNI
+/// environment of the calling thread, and every object argument is a valid
+/// reference of its declared type.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeImeGeneration(
+    _env: EnvUnowned,
+    _class: JClass,
+) -> jint {
+    guard("nativeImeGeneration", 0, native_ime_generation)
+}
+
+fn native_ime_generation() -> jint {
+    let generation = lock_bridge().input.ime_generation();
+    jint::try_from(generation).unwrap_or(jint::MAX)
+}
+
+/// Submit a whole text entry to the guest text session `generation`: for
+/// the dialog it is the answer the guest reads back; for the keyboard the
+/// guest's current text is cleared, then `text` and Enter are queued for
+/// its next `sceImeUpdate`. Dropped when that session is no longer open.
+///
+/// # Safety
+///
+/// Called by the JVM through JNI with valid arguments: `env` is the JNI
+/// environment of the calling thread, and every object argument is a valid
+/// reference of its declared type.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeImeSubmit(
+    env: EnvUnowned,
+    _class: JClass,
+    generation: jint,
+    text: JString,
+) {
+    guard("nativeImeSubmit", (), move || {
+        native_ime_submit(env, generation, text)
+    })
+}
+
+fn native_ime_submit(mut env: EnvUnowned, generation: jint, text: JString) {
+    let text = read_string(&mut env, &text);
+    let input = lock_bridge().input.clone();
+    if let Ok(generation) = u64::try_from(generation) {
+        input.submit_text(generation, &text);
+    }
+}
+
+/// Cancel guest text entry for session `generation`: the dialog reports
+/// CLOSE; for the keyboard Escape is queued for its next `sceImeUpdate`,
+/// which the guest sees as `PRESS_CLOSE`.
+///
+/// # Safety
+///
+/// Called by the JVM through JNI with valid arguments: `env` is the JNI
+/// environment of the calling thread, and every object argument is a valid
+/// reference of its declared type.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeImeCancel(
+    _env: EnvUnowned,
+    _class: JClass,
+    generation: jint,
+) {
+    guard("nativeImeCancel", (), move || native_ime_cancel(generation))
+}
+
+fn native_ime_cancel(generation: jint) {
+    let input = lock_bridge().input.clone();
+    if let Ok(generation) = u64::try_from(generation) {
+        input.cancel_text(generation);
+    }
 }
 
 /// Set the pause gate and flush saves. The guest stops at the next run chunk

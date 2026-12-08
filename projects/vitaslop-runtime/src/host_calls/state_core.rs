@@ -36,10 +36,7 @@ impl VitaState {
             charge_rem: (0, 0),
             cpu_charged_since_flip: 0,
             flip_pacer: FlipPacer::default(),
-            display: DisplayController::new(
-                (Self::PANEL_W, Self::PANEL_H),
-                Self::SETBUF_NEXTFRAME,
-            ),
+            display: DisplayController::new((Self::PANEL_W, Self::PANEL_H), Self::SETBUF_NEXTFRAME),
             flip_candidates: std::collections::HashSet::new(),
             exec_request: None,
             main_signals: 0,
@@ -83,6 +80,9 @@ impl VitaState {
             open_dialogs: 0,
             dialog_opened_flip: [0; 16],
             dialog_opened_us: [0; 16],
+            msg_dialog: Default::default(),
+            savedata_dialog: Default::default(),
+            ime_dialog: Default::default(),
             fios_overlays: FiosOverlays::default(),
             gpo: 0,
             touch: Default::default(),
@@ -375,7 +375,8 @@ impl VitaState {
         let thread = self.logical_thread(thid);
         let ceiling = self.heap_ceiling();
         let arena = &mut self.arena;
-        self.tls
-            .slot_addr(thread, key, |size, align| arena.galloc(size, align, ceiling))
+        self.tls.slot_addr(thread, key, |size, align| {
+            arena.galloc(size, align, ceiling)
+        })
     }
 }

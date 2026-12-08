@@ -391,7 +391,6 @@ pub struct GuestCallResult {
     pub bytes: Vec<u8>,
 }
 
-
 /// Lock [`VitaState::texture_snapshots`] through a FIELD path, so the guard borrows that one
 /// field and the rest of `self` stays free. The cache has its own lock because the flip's
 /// geometry read ([`compute_resolve_job`]) runs off the host lock on the presenting worker.
@@ -1006,6 +1005,18 @@ pub struct VitaState {
     /// The virtual-clock time each dialog family was opened at, indexed like
     /// `dialog_opened_flip`; the time fallback in `dialog_finished` reads it.
     pub(crate) dialog_opened_us: [u64; 16],
+    /// The open message dialog's mode/result/button, captured at `sceMsgDialogInit`
+    /// (and by Abort/Close) so `sceMsgDialogGetResult` writes the whole result struct
+    /// the title asked for, not a bare affirmative button over its zeroed buffer.
+    pub(crate) msg_dialog: crate::vita::services::common_dialog::MsgDialogState,
+    /// The open save-data dialog's mode/result/button/slot, captured at
+    /// `sceSaveDataDialogInit`/`Continue` so its two-phase status and result struct
+    /// describe the slot the parameter actually named.
+    pub(crate) savedata_dialog: crate::vita::services::common_dialog::SaveDataDialogState,
+    /// The open IME dialog's buffer/result/button, captured at
+    /// `sceImeDialogInit`; it finishes when the front end answers, not on
+    /// the flip span the other families use.
+    pub ime_dialog: crate::vita::services::common_dialog::ImeDialogState,
     /// Registered FIOS2 path overlays and the threads that opted out of them - see
     /// [`FiosOverlays`], which owns them.
     fios_overlays: FiosOverlays,
@@ -1546,8 +1557,8 @@ mod texture_registry;
 mod thread_events;
 mod timers;
 mod tls;
-mod visibility;
 mod vertex_layout;
+mod visibility;
 mod yield_elision;
 pub use arena::*;
 use callbacks::*;
@@ -1576,8 +1587,8 @@ use texture_registry::*;
 use thread_events::*;
 use timers::*;
 use tls::*;
-use visibility::*;
 pub(crate) use vertex_layout::*;
+use visibility::*;
 use yield_elision::*;
 
 // `impl VitaState`, split by subsystem.
@@ -1590,12 +1601,12 @@ mod state_gxm_bind;
 mod state_gxm_programs;
 mod state_kobjects;
 mod state_mem_windows;
-mod state_store_windows;
 mod state_net;
 mod state_precomputed;
 mod state_resolve;
 mod state_shaders;
 mod state_storage;
+mod state_store_windows;
 mod state_sync;
 mod state_threads;
 mod state_uniforms;

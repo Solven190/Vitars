@@ -134,32 +134,237 @@ pub(in crate::vita) fn unnamed_terms_dialog_get_result(ctx: &mut GuestCtx, _st: 
 }
 
 /// `SceImeDialogButton`: which button dismissed the text-entry dialog.
+const SCE_IME_DIALOG_BUTTON_NONE: u32 = 0;
+
 const SCE_IME_DIALOG_BUTTON_CLOSE: u32 = 1;
 
-/// `SceImeDialogResult` field offsets: `{ +0x00 result, +0x04 button }`.
-const IME_DIALOG_RESULT_RESULT: u32 = 0;
+const SCE_IME_DIALOG_BUTTON_ENTER: u32 = 2;
 
-const IME_DIALOG_RESULT_BUTTON: u32 = 4;
+/// `SceImeDialogErrorCode` values (psp2/ime_dialog.h).
+const IME_DIALOG_ERROR_PARAM: u32 = 0x8010_2001;
 
-/// SceInt32 sceImeDialogGetResult(SceImeDialogResult *result)
-///
-/// The IME is the on-screen keyboard: it exists to collect text a PERSON types. There
-/// is no person here, and inventing text would be worse than admitting that - a title
-/// that reads back a name it never received would carry it into a save or a profile.
-///
-/// So the dialog reports CLOSE (dismissed without entering anything), which is exactly
-/// what a user pressing the close button produces and a path every title handles: it
-/// keeps whatever value it already had. The `inputTextBuffer` the title supplied at
-/// `Init` is deliberately left as the title prepared it, which is what a CLOSE means.
-pub(in crate::vita) fn ime_dialog_get_result(ctx: &mut GuestCtx, _st: &mut VitaState) {
-    let result = ctx.arg(0);
-    if result != 0 {
-        ctx.write_u32(result + IME_DIALOG_RESULT_RESULT, 0);
-        ctx.write_u32(
-            result + IME_DIALOG_RESULT_BUTTON,
-            SCE_IME_DIALOG_BUTTON_CLOSE,
+const IME_DIALOG_ERROR_INVALID_DIALOG_MODE: u32 = 0x8010_2003;
+
+const IME_DIALOG_ERROR_INVALID_TEXT_BOX_MODE: u32 = 0x8010_2004;
+
+/// `SCE_COMMON_DIALOG_ERROR_IME_IN_USE`: the `sceIme` keyboard is already open.
+const DIALOG_ERROR_IME_IN_USE: u32 = 0x8002_0430;
+
+/// `SCE_IME_DIALOG_MAX_TEXT_LENGTH`.
+const IME_DIALOG_MAX_TEXT_LENGTH: u32 = 2048;
+
+/// The open IME dialog, captured at Init: where the submitted text goes and
+/// how the person answered. Unlike the other families it does not finish on
+/// a span of flips or clock - it holds RUNNING, from before the first frame
+/// on, until the front end submits or cancels (see
+/// [`crate::world::World::poll_ime_dialog`]); a world with nobody to ask
+/// answers canceled on the first poll, which is the old instant CLOSE.
+#[derive(Clone, Default)]
+pub struct ImeDialogState {
+    input_buf: u32,
+    max_len: usize,
+    result: i32,
+    button: u32,
+    /// The person answered (or the title aborted): FINISHED until Term.
+    finished: bool,
+    /// Dialogs opened so far, kept across Term so a front end can tell a
+    /// reopened dialog from the one it already dismissed even within one
+    /// run chunk.
+    sessions: u64,
+}
+
+impl ImeDialogState {
+    /// Whether the dialog is on screen waiting for the person, which is what
+    /// a front end shows its text entry for.
+    pub fn awaiting_answer(&self) -> bool {
+        self.input_buf != 0 && !self.finished
+    }
+
+    /// Whether a dialog is open at all, answered or not, until Term.
+    pub(crate) fn is_open(&self) -> bool {
+        self.input_buf != 0
+    }
+
+    /// Dialogs opened so far (see `sessions`).
+    pub fn session_count(&self) -> u64 {
+        self.sessions
+    }
+}
+
+/// int sceImeDialogInit(const SceImeDialogParam *param)
+/// `SceImeDialogParam` (psp2/ime_dialog.h, 0xA8 bytes): type +0x14, option
+/// +0x18, dialogMode +0x20, textBoxMode +0x24, title +0x28, maxTextLength
+/// +0x2C, initialText +0x30, inputTextBuffer +0x34, commonParam +0x38,
+/// enterLabel +0x84.
+pub(in crate::vita) fn ime_dialog_init(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let param = ctx.arg(0);
+    if param == 0 {
+        ctx.ret(DIALOG_ERROR_NULL);
+        return;
+    }
+    if dialog_is_open(st, DialogFamily::Ime) {
+        ctx.ret(DIALOG_ERROR_BUSY);
+        return;
+    }
+    if st.ime.is_open() {
+        ctx.ret(DIALOG_ERROR_IME_IN_USE);
+        return;
+    }
+    let word = |off: u32| ctx.read_u32(param + off);
+    if word(0x20) > 1 {
+        ctx.ret(IME_DIALOG_ERROR_INVALID_DIALOG_MODE);
+        return;
+    }
+    if word(0x24) > 2 {
+        ctx.ret(IME_DIALOG_ERROR_INVALID_TEXT_BOX_MODE);
+        return;
+    }
+    let max_len = word(0x2C);
+    let input_buf = word(0x34);
+    // The SceIme fields the dialog shares with sceImeOpen: type 0..=5, the
+    // three option bits, enterLabel 0..=3.
+    if max_len == 0
+        || max_len > IME_DIALOG_MAX_TEXT_LENGTH
+        || input_buf == 0
+        || word(0x14) > 5
+        || word(0x18) & !0x7 != 0
+        || ctx.read_bytes(param + 0x84, 1)[0] > 3
+    {
+        ctx.ret(IME_DIALOG_ERROR_PARAM);
+        return;
+    }
+    let title = word(0x28);
+    if title != 0 {
+        let units: Vec<u16> = (0..128)
+            .map(|i| ctx.read_u16(title + 2 * i))
+            .take_while(|&u| u != 0)
+            .collect();
+        tracing::info!(
+            target: "vitaslop::status",
+            "sceImeDialogInit: title {:?} max {}",
+            String::from_utf16_lossy(&units),
+            max_len,
         );
     }
+    // An answer queued for a dialog that has since closed was not typed
+    // into this one.
+    let _ = st.world.poll_ime_dialog();
+    st.ime_dialog = ImeDialogState {
+        input_buf,
+        max_len: max_len as usize,
+        result: DIALOG_RESULT_OK,
+        button: SCE_IME_DIALOG_BUTTON_NONE,
+        finished: false,
+        sessions: st.ime_dialog.sessions + 1,
+    };
+    dialog_open(st, DialogFamily::Ime);
+    ctx.ret(0);
+}
+
+/// Take the front end's answer if it has arrived: a submission is written
+/// into `inputTextBuffer` as UTF-16, truncated to `maxTextLength` units and
+/// NUL-terminated, and reports ENTER; a cancel leaves the buffer as the
+/// title prepared it and reports CLOSE, the path every title handles by
+/// keeping whatever value it already had.
+fn ime_dialog_poll(ctx: &mut GuestCtx, st: &mut VitaState) {
+    if !st.ime_dialog.awaiting_answer() {
+        return;
+    }
+    let Some(answer) = st.world.poll_ime_dialog() else {
+        return;
+    };
+    match answer {
+        crate::world::ImeDialogAnswer::Submitted(text) => {
+            let mut units: Vec<u16> = text.encode_utf16().take(st.ime_dialog.max_len).collect();
+            // Truncation must not leave half a surrogate pair behind.
+            if units.last().is_some_and(|u| (0xD800..0xDC00).contains(u)) {
+                units.pop();
+            }
+            let mut bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+            bytes.extend_from_slice(&[0, 0]);
+            ctx.write_bytes(st.ime_dialog.input_buf, &bytes);
+            st.ime_dialog.result = DIALOG_RESULT_OK;
+            st.ime_dialog.button = SCE_IME_DIALOG_BUTTON_ENTER;
+        }
+        crate::world::ImeDialogAnswer::Canceled => {
+            st.ime_dialog.result = DIALOG_RESULT_USER_CANCELED;
+            st.ime_dialog.button = SCE_IME_DIALOG_BUTTON_CLOSE;
+        }
+    }
+    st.ime_dialog.finished = true;
+}
+
+fn ime_dialog_status(ctx: &mut GuestCtx, st: &mut VitaState) -> i32 {
+    if !dialog_is_open(st, DialogFamily::Ime) {
+        return DIALOG_STATUS_NONE;
+    }
+    ime_dialog_poll(ctx, st);
+    if st.ime_dialog.finished {
+        DIALOG_STATUS_FINISHED
+    } else {
+        DIALOG_STATUS_RUNNING
+    }
+}
+
+pub(in crate::vita) fn ime_dialog_get_status(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let status = ime_dialog_status(ctx, st);
+    ctx.ret(status as u32);
+}
+
+/// SceInt32 sceImeDialogGetResult(SceImeDialogResult *result): write
+/// `result` and `button` (+0x00/+0x04), leaving the reserved tail as
+/// prepared. Before the person answers there is no result to read.
+pub(in crate::vita) fn ime_dialog_get_result(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let result = ctx.arg(0);
+    if result == 0 {
+        ctx.ret(DIALOG_ERROR_NULL);
+        return;
+    }
+    if !dialog_is_open(st, DialogFamily::Ime) {
+        ctx.ret(DIALOG_ERROR_NOT_IN_USE);
+        return;
+    }
+    ime_dialog_poll(ctx, st);
+    if !st.ime_dialog.finished {
+        ctx.ret(DIALOG_ERROR_NOT_FINISHED);
+        return;
+    }
+    ctx.write_u32(result, st.ime_dialog.result as u32);
+    ctx.write_u32(result + 4, st.ime_dialog.button);
+    ctx.ret(0);
+}
+
+/// int sceImeDialogAbort(void): finish now, reporting ABORTED and no
+/// button; the dialog stays open (FINISHED) until Term, and any answer
+/// already queued for it is dropped.
+pub(in crate::vita) fn ime_dialog_abort(ctx: &mut GuestCtx, st: &mut VitaState) {
+    if !dialog_is_open(st, DialogFamily::Ime) {
+        ctx.ret(DIALOG_ERROR_NOT_IN_USE);
+        return;
+    }
+    let _ = st.world.poll_ime_dialog();
+    st.ime_dialog.result = DIALOG_RESULT_ABORTED;
+    st.ime_dialog.button = SCE_IME_DIALOG_BUTTON_NONE;
+    st.ime_dialog.finished = true;
+    ctx.ret(0);
+}
+
+/// int sceImeDialogTerm(void): close a finished dialog.
+pub(in crate::vita) fn ime_dialog_term(ctx: &mut GuestCtx, st: &mut VitaState) {
+    if !dialog_is_open(st, DialogFamily::Ime) {
+        ctx.ret(DIALOG_ERROR_NOT_IN_USE);
+        return;
+    }
+    ime_dialog_poll(ctx, st);
+    if !st.ime_dialog.finished {
+        ctx.ret(DIALOG_ERROR_NOT_FINISHED);
+        return;
+    }
+    st.open_dialogs &= !(1 << DialogFamily::Ime as u32);
+    st.ime_dialog = ImeDialogState {
+        sessions: st.ime_dialog.sessions,
+        ..ImeDialogState::default()
+    };
     ctx.ret(0);
 }
 
@@ -169,9 +374,6 @@ pub(in crate::vita) fn dialog_init(ctx: &mut GuestCtx, st: &mut VitaState, famil
     st.open_dialogs |= 1 << family as u32;
     st.dialog_opened_flip[family as usize] = st.flip_count();
     st.dialog_opened_us[family as usize] = st.now_us();
-    if family == DialogFamily::Msg {
-        report_msg_dialog(ctx);
-    }
     ctx.ret(0);
 }
 
@@ -207,13 +409,17 @@ fn report_msg_dialog(ctx: &mut GuestCtx) {
         3 if err != 0 => format!("ERROR CODE {:#010x}", ctx.read_u32(err)),
         _ => format!("mode {mode}"),
     };
-    tracing::info!(target: "vitaslop::status", "sceMsgDialogInit: {what} - answered at once with YES/OK");
+    tracing::info!(target: "vitaslop::status", "sceMsgDialogInit: {what} - auto-answered, see msg_dialog_button");
 }
 
 /// `*DialogGetStatus`: NONE before `Init`, RUNNING for the [`dialog_running_flips`]
 /// span after it, FINISHED from then on. The return value IS the status (these calls
 /// return `SceCommonDialogStatus`, not an errno).
-pub(in crate::vita) fn dialog_get_status(ctx: &mut GuestCtx, st: &mut VitaState, family: DialogFamily) {
+pub(in crate::vita) fn dialog_get_status(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    family: DialogFamily,
+) {
     let status = if st.open_dialogs & (1 << family as u32) == 0 {
         DIALOG_STATUS_NONE
     } else if dialog_finished(st, family as usize) {
@@ -227,8 +433,21 @@ pub(in crate::vita) fn dialog_get_status(ctx: &mut GuestCtx, st: &mut VitaState,
 /// SceBool sceCommonDialogIsRunning(void): whether any dialog family would report RUNNING to
 /// its own `GetStatus` now - see [`dialog_get_status`], whose rule this reads.
 pub(in crate::vita) fn common_dialog_is_running(ctx: &mut GuestCtx, st: &mut VitaState) {
-    let running = (0..st.dialog_opened_flip.len())
-        .any(|f| st.open_dialogs & (1 << f) != 0 && !dialog_finished(st, f));
+    let running = (0..st.dialog_opened_flip.len()).any(|f| {
+        st.open_dialogs & (1 << f) != 0
+            && match f {
+                f if f == DialogFamily::Msg as usize => {
+                    msg_dialog_status(st) == DIALOG_STATUS_RUNNING
+                }
+                f if f == DialogFamily::SaveData as usize => {
+                    savedata_dialog_status(st) == DIALOG_STATUS_RUNNING
+                }
+                f if f == DialogFamily::Ime as usize => {
+                    ime_dialog_status(ctx, st) == DIALOG_STATUS_RUNNING
+                }
+                _ => !dialog_finished(st, f),
+            }
+    });
     ctx.ret(u32::from(running));
 }
 
@@ -247,32 +466,566 @@ pub(in crate::vita) fn dialog_ok(ctx: &mut GuestCtx, _st: &mut VitaState) {
     ctx.ret(0);
 }
 
-/// `SceMsgDialogButtonId`: which button the user pressed. INVALID (0) reads as "no
-/// choice made yet"; a title that instantly finishes its prompt and sees INVALID
-/// re-opens the same dialog every frame forever. YES/OK (1) is the affirmative
-/// default - a MsgDialog offline off-console has no user, so reporting the affirmative
-/// press is the faithful auto-confirm that lets the title's dialog-completion path run
-/// its "button pressed" action and proceed.
-const SCE_MSG_DIALOG_BUTTON_ID_YESOK: u32 = 1;
+/// `SceCommonDialogResult` values written into a result struct's `result` field.
+const DIALOG_RESULT_OK: i32 = 0;
 
-/// `SceMsgDialogResult.buttonId` field offset (after `mode`:i32 and `result`:i32).
-const MSG_DIALOG_RESULT_BUTTON_ID_OFFSET: u32 = 8;
+const DIALOG_RESULT_USER_CANCELED: i32 = 1;
 
-/// int sceMsgDialogGetResult(SceMsgDialogResult *result)
-/// Unlike the other dialog GetResult calls (a zeroed result reads fine), a MsgDialog
-/// carries the user's button choice, and a zeroed `buttonId` (INVALID) makes a title
-/// re-prompt indefinitely. Off-console we auto-confirm the affirmative button so the
-/// "could not connect - play offline?" prompt behind a boot online-check resolves and
-/// boot proceeds. `mode`/`result` stay 0 (SCE_COMMON_DIALOG_RESULT_OK), as the caller
-/// zeroed them.
-pub(in crate::vita) fn msg_dialog_get_result(ctx: &mut GuestCtx, _st: &mut VitaState) {
-    let result = ctx.arg(0);
-    if result != 0 {
-        ctx.write_u32(
-            result + MSG_DIALOG_RESULT_BUTTON_ID_OFFSET,
-            SCE_MSG_DIALOG_BUTTON_ID_YESOK,
-        );
+const DIALOG_RESULT_ABORTED: i32 = 2;
+
+/// `SceCommonDialogErrorCode` values these families return (psp2/common_dialog.h).
+const DIALOG_ERROR_BUSY: u32 = 0x8002_0401;
+
+const DIALOG_ERROR_NULL: u32 = 0x8002_0402;
+
+const DIALOG_ERROR_NOT_RUNNING: u32 = 0x8002_0404;
+
+const DIALOG_ERROR_NOT_FINISHED: u32 = 0x8002_0410;
+
+const DIALOG_ERROR_NOT_IN_USE: u32 = 0x8002_0411;
+
+/// `SCE_MSG_DIALOG_ERROR_PARAM` (psp2/message_dialog.h): a mode or sub-parameter
+/// pointer the dialog cannot be opened with.
+const MSG_DIALOG_ERROR_PARAM: u32 = 0x8010_0A01;
+
+/// The save-data family's parameter error, for a mode or sub-parameter pointer the
+/// dialog cannot be opened with.
+const SAVEDATA_DIALOG_ERROR_PARAM: u32 = 0x8010_0B01;
+
+fn dialog_is_open(st: &VitaState, family: DialogFamily) -> bool {
+    st.open_dialogs & (1 << family as u32) != 0
+}
+
+/// Mark a family open and stamp the span its RUNNING status is measured against.
+fn dialog_open(st: &mut VitaState, family: DialogFamily) {
+    st.open_dialogs |= 1 << family as u32;
+    st.dialog_opened_flip[family as usize] = st.flip_count();
+    st.dialog_opened_us[family as usize] = st.now_us();
+}
+
+/// The open message dialog, captured at Init so GetResult can write the whole
+/// `SceMsgDialogResult` (`mode`, `result`, `buttonId`) instead of leaving the
+/// caller's zeroed mode/result under an affirmative button.
+#[derive(Clone, Default)]
+pub(crate) struct MsgDialogState {
+    mode: i32,
+    result: i32,
+    button: i32,
+    /// Abort/Close finished it now, ahead of its RUNNING span.
+    forced_finished: bool,
+}
+
+/// Which button a message dialog with no person in front of it completes with.
+/// `kind` is the user-message button type, or the system-message type for the
+/// system/progress modes (the caller extracts whichever the mode carries).
+///
+/// A dialog offering an affirmative button (OK, YES/NO, OK/Cancel, three buttons,
+/// an error code, the acknowledge-only system messages) completes with button 1:
+/// the auto-confirm that lets a boot prompt's completion path run, as before.
+/// A dialog offering NO affirmative choice - button type NONE or CANCEL-only, a
+/// "please wait" system message, a progress bar - completes with INVALID (0),
+/// because no button was pressed; reporting YES/OK there invents a press the
+/// dialog never offered. The one cancel button that carries an id, WAIT_CANCEL's,
+/// completes with NO (2), the only press that dialog can report.
+fn msg_dialog_button(mode: i32, kind: i32) -> i32 {
+    match mode {
+        // USER_MSG: OK=0, YESNO=1, NONE=2, OK_CANCEL=3, CANCEL=4, 3BUTTONS=5.
+        1 => match kind {
+            0 | 1 | 3 | 5 => 1,
+            _ => 0,
+        },
+        // SYSTEM_MSG: WAIT_CANCEL=6 reports NO; NOSPACE_CONTINUABLE=9 and the
+        // microphone TRC=100 offer OK; the rest offer nothing to press.
+        2 => match kind {
+            6 => 2,
+            9 | 100 => 1,
+            _ => 0,
+        },
+        // ERROR_CODE offers OK; PROGRESS_BAR offers at most WAIT_CANCEL's cancel.
+        3 => 1,
+        4 if kind == 6 => 2,
+        4 => 0,
+        _ => 0,
     }
+}
+
+/// int sceMsgDialogInit(const SceMsgDialogParam *param)
+/// `SceMsgDialogParam`: mode at +0x50, user/sys/error/progress parameter pointers
+/// at +0x54/+0x58/+0x5C/+0x60. The user parameter's button type is its first word;
+/// the system parameter's type likewise; the progress parameter carries a system
+/// parameter at +4 whose type is the word there.
+pub(in crate::vita) fn msg_dialog_init(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let param = ctx.arg(0);
+    if param == 0 {
+        ctx.ret(DIALOG_ERROR_NULL);
+        return;
+    }
+    if dialog_is_open(st, DialogFamily::Msg) {
+        ctx.ret(DIALOG_ERROR_BUSY);
+        return;
+    }
+    let mode = ctx.read_u32(param + 0x50) as i32;
+    let sub = match mode {
+        1 => ctx.read_u32(param + 0x54),
+        2 => ctx.read_u32(param + 0x58),
+        3 => ctx.read_u32(param + 0x5C),
+        4 => ctx.read_u32(param + 0x60),
+        _ => 0,
+    };
+    if sub == 0 {
+        ctx.ret(MSG_DIALOG_ERROR_PARAM);
+        return;
+    }
+    let kind = match mode {
+        1 | 2 => ctx.read_u32(sub) as i32,
+        4 => ctx.read_u32(sub + 4) as i32,
+        _ => 0,
+    };
+    report_msg_dialog(ctx);
+    st.msg_dialog = MsgDialogState {
+        mode,
+        result: DIALOG_RESULT_OK,
+        button: msg_dialog_button(mode, kind),
+        forced_finished: false,
+    };
+    dialog_open(st, DialogFamily::Msg);
+    ctx.ret(0);
+}
+
+fn msg_dialog_status(st: &VitaState) -> i32 {
+    if !dialog_is_open(st, DialogFamily::Msg) {
+        DIALOG_STATUS_NONE
+    } else if st.msg_dialog.forced_finished || dialog_finished(st, DialogFamily::Msg as usize) {
+        DIALOG_STATUS_FINISHED
+    } else {
+        DIALOG_STATUS_RUNNING
+    }
+}
+
+pub(in crate::vita) fn msg_dialog_get_status(ctx: &mut GuestCtx, st: &mut VitaState) {
+    ctx.ret(msg_dialog_status(st) as u32);
+}
+
+/// int sceMsgDialogAbort(void): finish now, reporting ABORTED and no button, so a
+/// title that aborts and then reads the result sees the cancellation it asked for
+/// instead of a completion. The dialog stays open (FINISHED) until Term.
+pub(in crate::vita) fn msg_dialog_abort(ctx: &mut GuestCtx, st: &mut VitaState) {
+    if !dialog_is_open(st, DialogFamily::Msg) {
+        ctx.ret(DIALOG_ERROR_NOT_IN_USE);
+        return;
+    }
+    st.msg_dialog.result = DIALOG_RESULT_ABORTED;
+    st.msg_dialog.button = 0;
+    st.msg_dialog.forced_finished = true;
+    ctx.ret(0);
+}
+
+/// int sceMsgDialogClose(void): the title dismisses its own dialog (the wait /
+/// progress shape), finishing it now with result OK and no button pressed. This
+/// is also how a dialog opened before the first frame completes on the title's
+/// say-so, without waiting out its RUNNING span.
+pub(in crate::vita) fn msg_dialog_close(ctx: &mut GuestCtx, st: &mut VitaState) {
+    if msg_dialog_status(st) != DIALOG_STATUS_RUNNING {
+        ctx.ret(DIALOG_ERROR_NOT_RUNNING);
+        return;
+    }
+    st.msg_dialog.result = DIALOG_RESULT_OK;
+    st.msg_dialog.button = 0;
+    st.msg_dialog.forced_finished = true;
+    ctx.ret(0);
+}
+
+/// int sceMsgDialogGetResult(SceMsgDialogResult *result): write `mode`, `result`
+/// and `buttonId` (+0x00/+0x04/+0x08), leaving the reserved tail as prepared.
+/// Before FINISHED there is no result to read, and saying so beats handing back
+/// a fabricated completion.
+pub(in crate::vita) fn msg_dialog_get_result(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let result = ctx.arg(0);
+    if result == 0 {
+        ctx.ret(DIALOG_ERROR_NULL);
+        return;
+    }
+    if !dialog_is_open(st, DialogFamily::Msg) {
+        ctx.ret(DIALOG_ERROR_NOT_IN_USE);
+        return;
+    }
+    if msg_dialog_status(st) != DIALOG_STATUS_FINISHED {
+        ctx.ret(DIALOG_ERROR_NOT_FINISHED);
+        return;
+    }
+    ctx.write_u32(result, st.msg_dialog.mode as u32);
+    ctx.write_u32(result + 4, st.msg_dialog.result as u32);
+    ctx.write_u32(result + 8, st.msg_dialog.button as u32);
+    ctx.ret(0);
+}
+
+/// int sceMsgDialogTerm(void): close a finished dialog.
+pub(in crate::vita) fn msg_dialog_term(ctx: &mut GuestCtx, st: &mut VitaState) {
+    if !dialog_is_open(st, DialogFamily::Msg) {
+        ctx.ret(DIALOG_ERROR_NOT_IN_USE);
+        return;
+    }
+    if msg_dialog_status(st) != DIALOG_STATUS_FINISHED {
+        ctx.ret(DIALOG_ERROR_NOT_FINISHED);
+        return;
+    }
+    st.open_dialogs &= !(1 << DialogFamily::Msg as u32);
+    ctx.ret(0);
+}
+
+/// The open save-data dialog. Its flow is two-phase: the SUB-status finishes when
+/// the current page (slot choice, message, progress) is done, the title then does
+/// the actual data movement itself, and Continue opens the next page or Finish
+/// closes the dialog overall. Collapsing that into one instant completion told
+/// the title the save was done before it had moved any data.
+#[derive(Clone)]
+pub(crate) struct SaveDataDialogState {
+    mode: i32,
+    disp_type: i32,
+    result: i32,
+    button: i32,
+    /// The slot the parameter named, or -1 when none was chosen.
+    slot_id: i32,
+    userdata: u32,
+    /// Savedata mount the slot lives in, from the slot-config parameter.
+    mount: String,
+    /// Finish was called: overall status finishes when the span elapses.
+    finishing: bool,
+    /// Abort/SubClose forced the current phase finished ahead of its span.
+    forced_finished: bool,
+}
+
+impl Default for SaveDataDialogState {
+    fn default() -> Self {
+        Self {
+            mode: 0,
+            disp_type: 0,
+            result: DIALOG_RESULT_OK,
+            button: 0,
+            slot_id: -1,
+            userdata: 0,
+            mount: "savedata0:".to_string(),
+            finishing: false,
+            forced_finished: false,
+        }
+    }
+}
+
+/// Read a `SceSaveDataDialogParam` into dialog state, or the parameter error for a
+/// mode/sub-parameter the dialog cannot open with. Layout: mode +0x50, dispType
+/// +0x54, fixed/list/user/sys/error/progress/slot-config pointers
+/// +0x58..+0x70, userdata +0x78. Every sub-parameter that names a slot carries a
+/// `SceAppUtilSaveDataSlot` whose id is its first word, at a mode-specific offset.
+///
+/// The choice this makes, with no UI channel to ask a person: a parameter that
+/// itself specifies the slot (FIXED, and the message/progress pages naming their
+/// target slot) is honoured as the choice. A LIST asks the person to choose, and
+/// a YES/NO page asks them to confirm; with nobody to ask, both complete as
+/// USER_CANCELED with no slot chosen, rather than inventing a selection or a
+/// confirmation the title would then save over.
+fn savedata_dialog_parse(
+    ctx: &GuestCtx,
+    param: u32,
+    prev: &SaveDataDialogState,
+) -> Result<SaveDataDialogState, u32> {
+    let mode = ctx.read_u32(param + 0x50) as i32;
+    let disp_type = ctx.read_u32(param + 0x54) as i32;
+    let mut state = SaveDataDialogState {
+        mode,
+        disp_type: if disp_type == 0 {
+            prev.disp_type
+        } else {
+            disp_type
+        },
+        userdata: ctx.read_u32(param + 0x78),
+        mount: prev.mount.clone(),
+        ..SaveDataDialogState::default()
+    };
+    // Slot-config: mountPoint pointer at +0, naming a 16-byte mount string.
+    let slot_conf = ctx.read_u32(param + 0x70);
+    if slot_conf != 0 {
+        let mount_ptr = ctx.read_u32(slot_conf);
+        if mount_ptr != 0 {
+            let raw = ctx.read_bytes(mount_ptr, 16);
+            let name: String = raw
+                .iter()
+                .take_while(|&&b| b != 0)
+                .map(|&b| b as char)
+                .collect();
+            if !name.is_empty() {
+                state.mount = name;
+            }
+        }
+    }
+    let sub = |off: u32| ctx.read_u32(param + off);
+    match mode {
+        // FIXED: fixedParam.targetSlot.id. The parameter is the choice.
+        1 => {
+            let fixed = sub(0x58);
+            if fixed == 0 {
+                return Err(SAVEDATA_DIALOG_ERROR_PARAM);
+            }
+            state.slot_id = ctx.read_u32(fixed) as i32;
+        }
+        // LIST: a person chooses; nobody is here to choose.
+        2 => {
+            if sub(0x5C) == 0 {
+                return Err(SAVEDATA_DIALOG_ERROR_PARAM);
+            }
+            state.result = DIALOG_RESULT_USER_CANCELED;
+        }
+        // USER_MSG: buttonType +0, targetSlot at +8.
+        3 => {
+            let user = sub(0x60);
+            if user == 0 {
+                return Err(SAVEDATA_DIALOG_ERROR_PARAM);
+            }
+            state.slot_id = ctx.read_u32(user + 8) as i32;
+            match ctx.read_u32(user) as i32 {
+                0 => state.button = 1,
+                1 => {
+                    state.button = 2;
+                    state.result = DIALOG_RESULT_USER_CANCELED;
+                }
+                2 => {}
+                _ => return Err(SAVEDATA_DIALOG_ERROR_PARAM),
+            }
+        }
+        // SYSTEM_MSG: sysMsgType +0, targetSlot at +8. CONFIRM/OVERWRITE/
+        // CONFIRM_CANCEL ask a person; PROGRESS offers no button; the rest are
+        // acknowledge-only.
+        4 => {
+            let sys = sub(0x64);
+            if sys == 0 {
+                return Err(SAVEDATA_DIALOG_ERROR_PARAM);
+            }
+            state.slot_id = ctx.read_u32(sys + 8) as i32;
+            match ctx.read_u32(sys) as i32 {
+                2 | 3 | 7 => {
+                    state.button = 2;
+                    state.result = DIALOG_RESULT_USER_CANCELED;
+                }
+                5 => {}
+                1 | 4 | 6 | 8 | 9 | 12 => state.button = 1,
+                _ => return Err(SAVEDATA_DIALOG_ERROR_PARAM),
+            }
+        }
+        // ERROR_CODE: targetSlot at +4, acknowledge with OK.
+        5 => {
+            let err = sub(0x68);
+            if err == 0 {
+                return Err(SAVEDATA_DIALOG_ERROR_PARAM);
+            }
+            state.slot_id = ctx.read_u32(err + 4) as i32;
+            state.button = 1;
+        }
+        // PROGRESS_BAR: targetSlot at +0x30, no button; the title finishes it.
+        6 => {
+            let prog = sub(0x6C);
+            if prog == 0 {
+                return Err(SAVEDATA_DIALOG_ERROR_PARAM);
+            }
+            state.slot_id = ctx.read_u32(prog + 0x30) as i32;
+        }
+        _ => return Err(SAVEDATA_DIALOG_ERROR_PARAM),
+    }
+    Ok(state)
+}
+
+/// int sceSaveDataDialogInit(const SceSaveDataDialogParam *param)
+pub(in crate::vita) fn savedata_dialog_init(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let param = ctx.arg(0);
+    if param == 0 {
+        ctx.ret(DIALOG_ERROR_NULL);
+        return;
+    }
+    if dialog_is_open(st, DialogFamily::SaveData) {
+        ctx.ret(DIALOG_ERROR_BUSY);
+        return;
+    }
+    match savedata_dialog_parse(ctx, param, &SaveDataDialogState::default()) {
+        Ok(state) => {
+            tracing::info!(
+                target: "vitaslop::status",
+                "sceSaveDataDialogInit: mode {} type {} slot {} result {}",
+                state.mode, state.disp_type, state.slot_id, state.result,
+            );
+            st.savedata_dialog = state;
+            dialog_open(st, DialogFamily::SaveData);
+            ctx.ret(0);
+        }
+        Err(e) => ctx.ret(e),
+    }
+}
+
+/// Overall status: RUNNING while pages are being worked through, FINISHED once a
+/// canceled page's span elapses or Finish's closing span does.
+fn savedata_dialog_status(st: &VitaState) -> i32 {
+    if !dialog_is_open(st, DialogFamily::SaveData) {
+        return DIALOG_STATUS_NONE;
+    }
+    let span_done =
+        st.savedata_dialog.forced_finished || dialog_finished(st, DialogFamily::SaveData as usize);
+    if span_done && (st.savedata_dialog.finishing || st.savedata_dialog.result != DIALOG_RESULT_OK)
+    {
+        DIALOG_STATUS_FINISHED
+    } else {
+        DIALOG_STATUS_RUNNING
+    }
+}
+
+/// Sub-status: the current page's completion, NONE once the dialog overall is
+/// finished or closed.
+fn savedata_dialog_sub_status(st: &VitaState) -> i32 {
+    if savedata_dialog_status(st) != DIALOG_STATUS_RUNNING {
+        return DIALOG_STATUS_NONE;
+    }
+    if st.savedata_dialog.forced_finished || dialog_finished(st, DialogFamily::SaveData as usize) {
+        DIALOG_STATUS_FINISHED
+    } else {
+        DIALOG_STATUS_RUNNING
+    }
+}
+
+pub(in crate::vita) fn savedata_dialog_get_status(ctx: &mut GuestCtx, st: &mut VitaState) {
+    ctx.ret(savedata_dialog_status(st) as u32);
+}
+
+pub(in crate::vita) fn savedata_dialog_get_sub_status(ctx: &mut GuestCtx, st: &mut VitaState) {
+    ctx.ret(savedata_dialog_sub_status(st) as u32);
+}
+
+/// int sceSaveDataDialogGetResult(SceSaveDataDialogResult *result): write `mode`,
+/// `result`, `buttonId`, `slotId` and `userdata` (+0x00..+0x14), and fill the
+/// caller's `slotInfo` (+0x10) with whether the chosen slot exists in the savedata
+/// store - copying the stored slot parameter into the caller's `slotParam` buffer
+/// when it does, so the metadata the title saved is the metadata it reads back.
+pub(in crate::vita) fn savedata_dialog_get_result(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let result = ctx.arg(0);
+    if result == 0 {
+        ctx.ret(DIALOG_ERROR_NULL);
+        return;
+    }
+    if !dialog_is_open(st, DialogFamily::SaveData) {
+        ctx.ret(DIALOG_ERROR_NOT_IN_USE);
+        return;
+    }
+    if savedata_dialog_sub_status(st) != DIALOG_STATUS_FINISHED
+        && savedata_dialog_status(st) != DIALOG_STATUS_FINISHED
+    {
+        ctx.ret(DIALOG_ERROR_NOT_FINISHED);
+        return;
+    }
+    let state = st.savedata_dialog.clone();
+    ctx.write_u32(result, state.mode as u32);
+    ctx.write_u32(result + 4, state.result as u32);
+    ctx.write_u32(result + 8, state.button as u32);
+    ctx.write_u32(result + 12, state.slot_id as u32);
+    ctx.write_u32(result + 20, state.userdata);
+    let slot_info = ctx.read_u32(result + 16);
+    if slot_info != 0 {
+        let stored = (state.slot_id >= 0)
+            .then(|| st.savedata_slot_get(&state.mount, state.slot_id as u32))
+            .flatten();
+        ctx.write_u32(slot_info, u32::from(stored.is_some()));
+        if let Some(bytes) = stored {
+            let slot_param = ctx.read_u32(slot_info + 4);
+            if slot_param != 0 {
+                ctx.write_bytes(slot_param, &bytes);
+            }
+        }
+    }
+    ctx.ret(0);
+}
+
+/// int sceSaveDataDialogContinue(const SceSaveDataDialogParam *param): open the
+/// next page (a message, a progress bar, another slot page) after the current
+/// page finished and the title moved its data.
+pub(in crate::vita) fn savedata_dialog_continue(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let param = ctx.arg(0);
+    if param == 0 {
+        ctx.ret(DIALOG_ERROR_NULL);
+        return;
+    }
+    if savedata_dialog_status(st) != DIALOG_STATUS_RUNNING {
+        ctx.ret(DIALOG_ERROR_NOT_RUNNING);
+        return;
+    }
+    if savedata_dialog_sub_status(st) != DIALOG_STATUS_FINISHED {
+        ctx.ret(DIALOG_ERROR_NOT_FINISHED);
+        return;
+    }
+    match savedata_dialog_parse(ctx, param, &st.savedata_dialog.clone()) {
+        Ok(state) => {
+            st.savedata_dialog = state;
+            dialog_open(st, DialogFamily::SaveData);
+            ctx.ret(0);
+        }
+        Err(e) => ctx.ret(e),
+    }
+}
+
+/// int sceSaveDataDialogFinish(const SceSaveDataDialogFinishParam *param): close
+/// the dialog overall once the current page finished; the overall status reports
+/// FINISHED when the closing span elapses (the virtual-clock span before the
+/// first flip, so a pre-frame save dialog still completes).
+pub(in crate::vita) fn savedata_dialog_finish(ctx: &mut GuestCtx, st: &mut VitaState) {
+    if ctx.arg(0) == 0 {
+        ctx.ret(DIALOG_ERROR_NULL);
+        return;
+    }
+    if savedata_dialog_status(st) != DIALOG_STATUS_RUNNING {
+        ctx.ret(DIALOG_ERROR_NOT_RUNNING);
+        return;
+    }
+    if savedata_dialog_sub_status(st) != DIALOG_STATUS_FINISHED {
+        ctx.ret(DIALOG_ERROR_NOT_FINISHED);
+        return;
+    }
+    st.savedata_dialog.finishing = true;
+    st.savedata_dialog.forced_finished = false;
+    dialog_open(st, DialogFamily::SaveData);
+    ctx.ret(0);
+}
+
+/// int sceSaveDataDialogSubClose(void): the title ends the current page itself
+/// (the progress shape), finishing the sub-status now with no button pressed.
+pub(in crate::vita) fn savedata_dialog_sub_close(ctx: &mut GuestCtx, st: &mut VitaState) {
+    if savedata_dialog_sub_status(st) != DIALOG_STATUS_RUNNING {
+        ctx.ret(DIALOG_ERROR_NOT_RUNNING);
+        return;
+    }
+    st.savedata_dialog.result = DIALOG_RESULT_OK;
+    st.savedata_dialog.button = 0;
+    st.savedata_dialog.forced_finished = true;
+    ctx.ret(0);
+}
+
+/// int sceSaveDataDialogAbort(void): finish overall now, reporting ABORTED and no
+/// button; the dialog stays open (FINISHED) until Term.
+pub(in crate::vita) fn savedata_dialog_abort(ctx: &mut GuestCtx, st: &mut VitaState) {
+    if !dialog_is_open(st, DialogFamily::SaveData) {
+        ctx.ret(DIALOG_ERROR_NOT_IN_USE);
+        return;
+    }
+    st.savedata_dialog.result = DIALOG_RESULT_ABORTED;
+    st.savedata_dialog.button = 0;
+    st.savedata_dialog.finishing = true;
+    st.savedata_dialog.forced_finished = true;
+    ctx.ret(0);
+}
+
+/// int sceSaveDataDialogTerm(void): close a finished dialog.
+pub(in crate::vita) fn savedata_dialog_term(ctx: &mut GuestCtx, st: &mut VitaState) {
+    if !dialog_is_open(st, DialogFamily::SaveData) {
+        ctx.ret(DIALOG_ERROR_NOT_IN_USE);
+        return;
+    }
+    if savedata_dialog_status(st) != DIALOG_STATUS_FINISHED {
+        ctx.ret(DIALOG_ERROR_NOT_FINISHED);
+        return;
+    }
+    st.open_dialogs &= !(1 << DialogFamily::SaveData as u32);
     ctx.ret(0);
 }
 
@@ -300,19 +1053,61 @@ mod unnamed_terms_dialog_tests {
     fn opens_finishes_and_accepts_nothing() {
         let mut st = VitaState::new(0, 0x400, Box::new(DeterministicWorld::default()));
         let mut b = vec![0xAAu8; 0x400];
-        assert_eq!(call(&mut st, &mut b, sv::COMMON_DIALOG_UNNAMED_TERMS_GET_STATUS, 0), 0);
-        assert_eq!(call(&mut st, &mut b, sv::COMMON_DIALOG_UNNAMED_TERMS_INIT, 0x100), 0);
-        assert_eq!(call(&mut st, &mut b, sv::COMMON_DIALOG_UNNAMED_TERMS_ABORT, 0), 0);
         assert_eq!(
-            call(&mut st, &mut b, sv::COMMON_DIALOG_UNNAMED_TERMS_GET_STATUS, 0),
+            call(
+                &mut st,
+                &mut b,
+                sv::COMMON_DIALOG_UNNAMED_TERMS_GET_STATUS,
+                0
+            ),
+            0
+        );
+        assert_eq!(
+            call(&mut st, &mut b, sv::COMMON_DIALOG_UNNAMED_TERMS_INIT, 0x100),
+            0
+        );
+        assert_eq!(
+            call(&mut st, &mut b, sv::COMMON_DIALOG_UNNAMED_TERMS_ABORT, 0),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut st,
+                &mut b,
+                sv::COMMON_DIALOG_UNNAMED_TERMS_GET_STATUS,
+                0
+            ),
             2,
             "an abort leaves it to finish"
         );
-        assert_eq!(call(&mut st, &mut b, sv::COMMON_DIALOG_UNNAMED_TERMS_GET_RESULT, 0x200), 0);
-        assert_eq!(&b[0x200..0x20C], &[0u8; 0xC], "nothing accepted, no version");
+        assert_eq!(
+            call(
+                &mut st,
+                &mut b,
+                sv::COMMON_DIALOG_UNNAMED_TERMS_GET_RESULT,
+                0x200
+            ),
+            0
+        );
+        assert_eq!(
+            &b[0x200..0x20C],
+            &[0u8; 0xC],
+            "nothing accepted, no version"
+        );
         assert_eq!(b[0x20C], 0xAA, "nothing past the established words");
-        assert_eq!(call(&mut st, &mut b, sv::COMMON_DIALOG_UNNAMED_TERMS_TERM, 0), 0);
-        assert_eq!(call(&mut st, &mut b, sv::COMMON_DIALOG_UNNAMED_TERMS_GET_STATUS, 0), 0);
+        assert_eq!(
+            call(&mut st, &mut b, sv::COMMON_DIALOG_UNNAMED_TERMS_TERM, 0),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut st,
+                &mut b,
+                sv::COMMON_DIALOG_UNNAMED_TERMS_GET_STATUS,
+                0
+            ),
+            0
+        );
     }
 
     #[test]
@@ -320,9 +1115,14 @@ mod unnamed_terms_dialog_tests {
         let mut st = VitaState::new(0, 0x400, Box::new(DeterministicWorld::default()));
         st.set_preemptive(true);
         let mut b = vec![0u8; 0x400];
+        write_msg_param(&mut b, 1, 0);
         assert_eq!(st.flip_count(), 0);
-        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_INIT, 0), 0);
-        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_GET_STATUS, 0), 1, "RUNNING at flip 0");
+        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_INIT, 0x100), 0);
+        assert_eq!(
+            call(&mut st, &mut b, sv::MSG_DIALOG_GET_STATUS, 0),
+            1,
+            "RUNNING at flip 0"
+        );
         assert_eq!(call(&mut st, &mut b, sv::COMMON_DIALOG_IS_RUNNING, 0), 1);
         let deadline = 2 * 1_000_000 / 60;
         st.advance_time_to(deadline - 1);
@@ -333,7 +1133,11 @@ mod unnamed_terms_dialog_tests {
         );
         st.advance_time_to(deadline);
         assert_eq!(st.flip_count(), 0, "the clock advanced without a flip");
-        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_GET_STATUS, 0), 2, "FINISHED");
+        assert_eq!(
+            call(&mut st, &mut b, sv::MSG_DIALOG_GET_STATUS, 0),
+            2,
+            "FINISHED"
+        );
         assert_eq!(call(&mut st, &mut b, sv::COMMON_DIALOG_IS_RUNNING, 0), 0);
     }
 
@@ -342,10 +1146,15 @@ mod unnamed_terms_dialog_tests {
         let mut st = VitaState::new(0, 0x400, Box::new(DeterministicWorld::default()));
         st.set_preemptive(true);
         let mut b = vec![0u8; 0x400];
+        write_msg_param(&mut b, 1, 0);
         st.advance_time_frame(1_000_000 / 60);
         assert_eq!(st.flip_count(), 1);
-        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_INIT, 0), 0);
-        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_GET_STATUS, 0), 1, "RUNNING");
+        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_INIT, 0x100), 0);
+        assert_eq!(
+            call(&mut st, &mut b, sv::MSG_DIALOG_GET_STATUS, 0),
+            1,
+            "RUNNING"
+        );
         st.advance_time_to(st.now_us() + 10_000_000);
         assert_eq!(
             call(&mut st, &mut b, sv::MSG_DIALOG_GET_STATUS, 0),
@@ -354,9 +1163,391 @@ mod unnamed_terms_dialog_tests {
         );
         assert_eq!(call(&mut st, &mut b, sv::COMMON_DIALOG_IS_RUNNING, 0), 1);
         st.advance_time_frame(1_000_000 / 60);
-        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_GET_STATUS, 0), 1, "one flip in");
+        assert_eq!(
+            call(&mut st, &mut b, sv::MSG_DIALOG_GET_STATUS, 0),
+            1,
+            "one flip in"
+        );
         st.advance_time_frame(1_000_000 / 60);
-        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_GET_STATUS, 0), 2, "FINISHED");
+        assert_eq!(
+            call(&mut st, &mut b, sv::MSG_DIALOG_GET_STATUS, 0),
+            2,
+            "FINISHED"
+        );
         assert_eq!(call(&mut st, &mut b, sv::COMMON_DIALOG_IS_RUNNING, 0), 0);
+    }
+
+    fn put32(b: &mut [u8], at: usize, v: u32) {
+        b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn get32(b: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+    }
+
+    /// A SceMsgDialogParam at 0x100 with its sub-parameter at 0x200 carrying
+    /// `kind` (button type or system type) as its first word.
+    fn write_msg_param(b: &mut [u8], mode: u32, kind: u32) {
+        put32(b, 0x150, mode);
+        let sub_off = match mode {
+            1 => 0x154,
+            2 => 0x158,
+            3 => 0x15C,
+            _ => 0x160,
+        };
+        put32(b, sub_off, 0x200);
+        put32(b, 0x200, kind);
+        if mode == 4 {
+            put32(b, 0x204, kind);
+        }
+    }
+
+    #[test]
+    fn msg_result_carries_mode_result_and_the_offered_button() {
+        // YESNO completes with YES; NONE offers no button and reports INVALID.
+        for (mode, kind, button) in [
+            (1, 1, 1),
+            (1, 2, 0),
+            (1, 4, 0),
+            (2, 1, 0),
+            (2, 6, 2),
+            (3, 0, 1),
+        ] {
+            let mut st = VitaState::new(0, 0x400, Box::new(DeterministicWorld::default()));
+            let mut b = vec![0xAAu8; 0x400];
+            write_msg_param(&mut b, mode, kind);
+            assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_INIT, 0x100), 0);
+            assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_GET_RESULT, 0x300), 0);
+            assert_eq!(get32(&b, 0x300), mode, "mode echoed");
+            assert_eq!(get32(&b, 0x304), 0, "result OK");
+            assert_eq!(get32(&b, 0x308), button, "mode {mode} kind {kind}");
+            assert_eq!(b[0x30C], 0xAA, "reserved tail untouched");
+            assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_TERM, 0), 0);
+        }
+    }
+
+    #[test]
+    fn msg_abort_and_close_finish_with_their_own_results() {
+        let mut st = VitaState::new(0, 0x400, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        let mut b = vec![0u8; 0x400];
+        write_msg_param(&mut b, 1, 1);
+        assert_eq!(
+            call(&mut st, &mut b, sv::MSG_DIALOG_INIT, 0),
+            0x8002_0402,
+            "null param"
+        );
+        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_INIT, 0x100), 0);
+        assert_eq!(
+            call(&mut st, &mut b, sv::MSG_DIALOG_INIT, 0x100),
+            0x8002_0401,
+            "busy"
+        );
+        assert_eq!(
+            call(&mut st, &mut b, sv::MSG_DIALOG_GET_RESULT, 0x300),
+            0x8002_0410,
+            "no result before FINISHED, even before the first frame"
+        );
+        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_TERM, 0), 0x8002_0410);
+        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_ABORT, 0), 0);
+        assert_eq!(
+            call(&mut st, &mut b, sv::MSG_DIALOG_GET_STATUS, 0),
+            2,
+            "abort finishes now"
+        );
+        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_GET_RESULT, 0x300), 0);
+        assert_eq!(
+            (get32(&b, 0x304), get32(&b, 0x308)),
+            (2, 0),
+            "ABORTED, no button"
+        );
+        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_TERM, 0), 0);
+        // Close: the title dismisses its own wait dialog before any flip.
+        write_msg_param(&mut b, 2, 1);
+        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_INIT, 0x100), 0);
+        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_CLOSE, 0), 0);
+        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_GET_STATUS, 0), 2);
+        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_GET_RESULT, 0x300), 0);
+        assert_eq!(
+            (get32(&b, 0x300), get32(&b, 0x304), get32(&b, 0x308)),
+            (2, 0, 0)
+        );
+        assert_eq!(call(&mut st, &mut b, sv::MSG_DIALOG_TERM, 0), 0);
+        assert_eq!(
+            call(&mut st, &mut b, sv::MSG_DIALOG_GET_RESULT, 0x300),
+            0x8002_0411
+        );
+    }
+
+    /// A SceSaveDataDialogParam at 0x100, sub-parameter at 0x200, naming slot 7
+    /// wherever the mode carries its target slot.
+    fn write_savedata_param(b: &mut [u8], mode: u32, kind: u32) {
+        put32(b, 0x150, mode);
+        put32(b, 0x154, 1);
+        put32(b, 0x178, 0xBEEF);
+        let sub_off = match mode {
+            1 => 0x158,
+            2 => 0x15C,
+            3 => 0x160,
+            4 => 0x164,
+            5 => 0x168,
+            _ => 0x16C,
+        };
+        put32(b, sub_off, 0x200);
+        match mode {
+            1 => put32(b, 0x200, 7),
+            3 | 4 => {
+                put32(b, 0x200, kind);
+                put32(b, 0x208, 7);
+            }
+            5 => put32(b, 0x204, 7),
+            6 => put32(b, 0x230, 7),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn savedata_fixed_slot_two_phase_flow_moves_real_slot_data() {
+        let mut st = VitaState::new(0, 0x800, Box::new(DeterministicWorld::default()));
+        let mut blob = vec![0u8; 0x34C];
+        blob[0..4].copy_from_slice(&42u32.to_le_bytes());
+        st.savedata_slot_put("savedata0:", 7, blob);
+        let mut b = vec![0u8; 0x800];
+        write_savedata_param(&mut b, 1, 0);
+        // Result at 0x300, slotInfo at 0x340, slotParam buffer at 0x400.
+        put32(&mut b, 0x310, 0x340);
+        put32(&mut b, 0x344, 0x400);
+        assert_eq!(call(&mut st, &mut b, sv::SAVEDATA_DIALOG_INIT, 0x100), 0);
+        assert_eq!(
+            call(&mut st, &mut b, sv::SAVEDATA_DIALOG_GET_STATUS, 0),
+            1,
+            "overall RUNNING"
+        );
+        assert_eq!(
+            call(&mut st, &mut b, sv::SAVEDATA_DIALOG_GET_SUB_STATUS, 0),
+            2,
+            "page done"
+        );
+        assert_eq!(
+            call(&mut st, &mut b, sv::SAVEDATA_DIALOG_GET_RESULT, 0x300),
+            0
+        );
+        assert_eq!(
+            (
+                get32(&b, 0x300),
+                get32(&b, 0x304),
+                get32(&b, 0x308),
+                get32(&b, 0x30C),
+                get32(&b, 0x314)
+            ),
+            (1, 0, 0, 7, 0xBEEF),
+            "mode/result/button/slot/userdata"
+        );
+        assert_eq!(get32(&b, 0x340), 1, "slot exists");
+        assert_eq!(
+            get32(&b, 0x400),
+            42,
+            "stored slot param copied to the caller"
+        );
+        assert_eq!(
+            call(&mut st, &mut b, sv::SAVEDATA_DIALOG_TERM, 0),
+            0x8002_0410,
+            "not finished overall"
+        );
+        // Continue through progress and finished pages, then Finish and Term.
+        write_savedata_param(&mut b, 6, 0);
+        assert_eq!(
+            call(&mut st, &mut b, sv::SAVEDATA_DIALOG_CONTINUE, 0x100),
+            0
+        );
+        assert_eq!(
+            call(&mut st, &mut b, sv::SAVEDATA_DIALOG_GET_SUB_STATUS, 0),
+            2
+        );
+        write_savedata_param(&mut b, 4, 6);
+        assert_eq!(
+            call(&mut st, &mut b, sv::SAVEDATA_DIALOG_CONTINUE, 0x100),
+            0
+        );
+        assert_eq!(call(&mut st, &mut b, sv::SAVEDATA_DIALOG_FINISH, 0x100), 0);
+        assert_eq!(
+            call(&mut st, &mut b, sv::SAVEDATA_DIALOG_GET_STATUS, 0),
+            2,
+            "FINISHED"
+        );
+        assert_eq!(
+            call(&mut st, &mut b, sv::SAVEDATA_DIALOG_GET_SUB_STATUS, 0),
+            0,
+            "sub NONE"
+        );
+        assert_eq!(call(&mut st, &mut b, sv::SAVEDATA_DIALOG_TERM, 0), 0);
+    }
+
+    #[test]
+    fn savedata_list_and_yesno_cancel_without_a_user() {
+        for (mode, kind) in [(2, 0), (3, 1), (4, 3)] {
+            let mut st = VitaState::new(0, 0x800, Box::new(DeterministicWorld::default()));
+            let mut b = vec![0u8; 0x800];
+            write_savedata_param(&mut b, mode, kind);
+            assert_eq!(call(&mut st, &mut b, sv::SAVEDATA_DIALOG_INIT, 0x100), 0);
+            assert_eq!(
+                call(&mut st, &mut b, sv::SAVEDATA_DIALOG_GET_STATUS, 0),
+                2,
+                "canceled page finishes"
+            );
+            assert_eq!(
+                call(&mut st, &mut b, sv::SAVEDATA_DIALOG_GET_RESULT, 0x300),
+                0
+            );
+            assert_eq!(get32(&b, 0x304), 1, "USER_CANCELED, mode {mode}");
+            if mode == 2 {
+                assert_eq!(get32(&b, 0x30C), u32::MAX, "no slot chosen");
+                assert_eq!(get32(&b, 0x308), 0, "no button");
+            } else {
+                assert_eq!(get32(&b, 0x308), 2, "NO");
+                assert_eq!(get32(&b, 0x30C), 7, "named slot still reported");
+            }
+            assert_eq!(call(&mut st, &mut b, sv::SAVEDATA_DIALOG_TERM, 0), 0);
+        }
+        // Invalid mode and null param are errors, and open nothing.
+        let mut st = VitaState::new(0, 0x800, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x800];
+        write_savedata_param(&mut b, 9, 0);
+        assert_eq!(
+            call(&mut st, &mut b, sv::SAVEDATA_DIALOG_INIT, 0),
+            0x8002_0402
+        );
+        assert_eq!(
+            call(&mut st, &mut b, sv::SAVEDATA_DIALOG_INIT, 0x100),
+            0x8010_0B01
+        );
+        assert_eq!(call(&mut st, &mut b, sv::SAVEDATA_DIALOG_GET_STATUS, 0), 0);
+    }
+
+    /// A world whose person answers only when the test says so.
+    struct Answering(std::sync::Arc<std::sync::Mutex<Option<crate::world::ImeDialogAnswer>>>);
+    impl crate::world::World for Answering {
+        fn monotonic_us(&mut self) -> u64 {
+            0
+        }
+        fn wall_us(&mut self) -> u64 {
+            0
+        }
+        fn poll_ctrl(&mut self, _port: u32) -> crate::world::CtrlFrame {
+            crate::world::CtrlFrame::default()
+        }
+        fn fill_random(&mut self, _buf: &mut [u8]) {}
+        fn poll_ime_dialog(&mut self) -> Option<crate::world::ImeDialogAnswer> {
+            self.0.lock().unwrap().take()
+        }
+    }
+
+    /// A SceImeDialogParam at 0x100 naming the input buffer at 0x300.
+    fn write_ime_dialog_param(b: &mut [u8], max_len: u32) {
+        b[0x100..0x1A8].fill(0);
+        put32(b, 0x12C, max_len);
+        put32(b, 0x134, 0x300);
+    }
+
+    #[test]
+    fn ime_dialog_holds_running_until_the_person_answers() {
+        let answer = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut st = VitaState::new(0, 0x800, Box::new(Answering(answer.clone())));
+        st.set_preemptive(true);
+        let mut b = vec![0u8; 0x800];
+        write_ime_dialog_param(&mut b, 4);
+        assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_INIT, 0), 0x8002_0402);
+        assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_INIT, 0x100), 0);
+        assert_eq!(
+            call(&mut st, &mut b, sv::IME_DIALOG_INIT, 0x100),
+            0x8002_0401,
+            "busy"
+        );
+        assert!(st.ime_dialog.awaiting_answer());
+        // No flip, clock or span finishes it: only the answer does.
+        st.advance_time_to(10_000_000);
+        for _ in 0..4 {
+            st.advance_time_frame(1_000_000 / 60);
+        }
+        assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_GET_STATUS, 0), 1);
+        assert_eq!(call(&mut st, &mut b, sv::COMMON_DIALOG_IS_RUNNING, 0), 1);
+        assert_eq!(
+            call(&mut st, &mut b, sv::IME_DIALOG_GET_RESULT, 0x400),
+            0x8002_0410
+        );
+        assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_TERM, 0), 0x8002_0410);
+        // Submit longer than maxTextLength: truncated, NUL-terminated, ENTER.
+        *answer.lock().unwrap() = Some(crate::world::ImeDialogAnswer::Submitted(
+            "Ali\u{1F600}x".to_string(),
+        ));
+        assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_GET_STATUS, 0), 2);
+        assert!(!st.ime_dialog.awaiting_answer());
+        assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_GET_RESULT, 0x400), 0);
+        assert_eq!((get32(&b, 0x400), get32(&b, 0x404)), (0, 2), "OK, ENTER");
+        let units: Vec<u16> = (0..4)
+            .map(|i| u16::from_le_bytes([b[0x300 + 2 * i], b[0x301 + 2 * i]]))
+            .collect();
+        assert_eq!(
+            String::from_utf16(&units).unwrap(),
+            "Ali\u{1F600}".chars().take(3).collect::<String>() + "\u{0}",
+            "four units: Ali plus the NUL, the split pair dropped"
+        );
+        assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_TERM, 0), 0);
+        assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_GET_STATUS, 0), 0);
+    }
+
+    #[test]
+    fn ime_dialog_cancel_and_abort_report_their_own_results() {
+        let answer = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut st = VitaState::new(0, 0x800, Box::new(Answering(answer.clone())));
+        let mut b = vec![0xAAu8; 0x800];
+        write_ime_dialog_param(&mut b, 8);
+        assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_INIT, 0x100), 0);
+        *answer.lock().unwrap() = Some(crate::world::ImeDialogAnswer::Canceled);
+        assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_GET_STATUS, 0), 2);
+        assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_GET_RESULT, 0x400), 0);
+        assert_eq!(
+            (get32(&b, 0x400), get32(&b, 0x404)),
+            (1, 1),
+            "USER_CANCELED, CLOSE"
+        );
+        assert_eq!(b[0x300], 0xAA, "buffer left as prepared on cancel");
+        assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_TERM, 0), 0);
+        // Abort finishes now with ABORTED and no button.
+        assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_INIT, 0x100), 0);
+        assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_ABORT, 0), 0);
+        assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_GET_STATUS, 0), 2);
+        assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_GET_RESULT, 0x400), 0);
+        assert_eq!((get32(&b, 0x400), get32(&b, 0x404)), (2, 0));
+        assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_TERM, 0), 0);
+        assert_eq!(
+            call(&mut st, &mut b, sv::IME_DIALOG_GET_RESULT, 0x400),
+            0x8002_0411
+        );
+        // Invalid mode and length open nothing.
+        put32(&mut b, 0x120, 2);
+        assert_eq!(
+            call(&mut st, &mut b, sv::IME_DIALOG_INIT, 0x100),
+            0x8010_2003
+        );
+        put32(&mut b, 0x120, 0);
+        write_ime_dialog_param(&mut b, 0);
+        assert_eq!(
+            call(&mut st, &mut b, sv::IME_DIALOG_INIT, 0x100),
+            0x8010_2001
+        );
+        assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_GET_STATUS, 0), 0);
+    }
+
+    #[test]
+    fn ime_dialog_with_nobody_to_ask_closes_as_canceled() {
+        let mut st = VitaState::new(0, 0x800, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x800];
+        write_ime_dialog_param(&mut b, 8);
+        assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_INIT, 0x100), 0);
+        assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_GET_STATUS, 0), 2);
+        assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_GET_RESULT, 0x400), 0);
+        assert_eq!((get32(&b, 0x400), get32(&b, 0x404)), (1, 1));
+        assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_TERM, 0), 0);
     }
 }

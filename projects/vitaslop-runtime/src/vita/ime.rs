@@ -124,12 +124,20 @@ pub struct ImeState {
     /// The handler, its argument and the work buffer of a session the handler closed mid-delivery.
     closed_target: Option<(u32, u32, u32)>,
     delivering: usize,
+    /// Keyboards opened so far, so a front end can tell a reopened keyboard
+    /// from the one it already dismissed even within one run chunk.
+    opens: u64,
 }
 
 impl ImeState {
     /// Whether a game has the on-screen keyboard open (a front end routes typing to it).
     pub fn is_open(&self) -> bool {
         self.session.is_some()
+    }
+
+    /// Keyboards opened so far (see `opens`).
+    pub fn session_count(&self) -> u64 {
+        self.opens
     }
 }
 
@@ -158,7 +166,7 @@ pub(super) fn open(ctx: &mut GuestCtx, st: &mut VitaState, p: Ptr) -> i32 {
 }
 
 fn open_in(ctx: &mut GuestCtx, st: &mut VitaState, p: Ptr) -> i32 {
-    if st.ime.session.is_some() {
+    if st.ime.session.is_some() || st.ime_dialog.is_open() {
         return ERROR_ALREADY_OPENED;
     }
     if p.is_null() {
@@ -247,6 +255,7 @@ fn open_in(ctx: &mut GuestCtx, st: &mut VitaState, p: Ptr) -> i32 {
         preedit: (0, 0, 0),
     });
     st.ime.closed_during = None;
+    st.ime.opens += 1;
     0
 }
 

@@ -9,8 +9,8 @@ import java.util.concurrent.atomic.AtomicLong
  * `Java_org_vitaslop_android_NativeBridge_*` export in Rust exactly.
  *
  * Threading: call [nativeBoot] once, then [nativeRunFrames] and
- * [nativePresent] from one render thread. [nativeSetCtrl] and
- * [nativeSetTouch] may be called from any thread.
+ * [nativePresent] from one render thread. [nativeSetCtrl],
+ * [nativeSetTouch] and the `nativeIme*` calls may be called from any thread.
  */
 object NativeBridge {
 
@@ -66,6 +66,27 @@ object NativeBridge {
      * (front 1920x1088, back 1920x890), at most 8 points.
      */
     external fun nativeSetTouch(port: Int, points: IntArray)
+
+    /**
+     * Guest on-screen keyboard (SceIme) session: 0 when closed, otherwise a
+     * generation that changes each time the guest opens it again. Polled by
+     * the player loop; the value is refreshed after every guest run chunk.
+     */
+    external fun nativeImeGeneration(): Int
+
+    /**
+     * Submit [text] to the guest keyboard session [generation] as the whole
+     * entry: any text the guest already holds is cleared first, then the
+     * text and Enter are queued for its next `sceImeUpdate`. Dropped when
+     * that session is no longer the open one.
+     */
+    external fun nativeImeSubmit(generation: Int, text: String)
+
+    /**
+     * Cancel guest text entry for session [generation]: queues Escape
+     * (`PRESS_CLOSE`) for the guest.
+     */
+    external fun nativeImeCancel(generation: Int)
 
     /** Pause the guest and flush saves. */
     external fun nativePause()

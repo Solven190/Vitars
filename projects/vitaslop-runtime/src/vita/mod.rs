@@ -51,13 +51,13 @@ pub mod voice;
 use crate::host_calls::{GuestCtx, HttpSwitch, VitaState};
 use crate::nid::{
     atomic as at_nid, audio as audio_nid, audiodec as ad_nid, audioin as audioin_nid,
-    avplayer as avp_nid, coredump as cd_nid, ctrl as ctrl_nid, dbg as dbg_nid, display as display_nid,
-    fiber as fiber_nid, fios2 as fios2_nid, gxm as gxm_nid, http as http_nid, ime as ime_nid,
-    iofilemgr as io_nid, json as json_nid, libkernel as lk_nid, livearea as livearea_nid,
-    lwsync as lw_nid,
-    net as net_nid, ngs as ngs_nid, np as np_nid, np_party as party_nid, pgf as pgf_nid,
-    processmgr as pm_nid, pvf as pvf_nid, rudp as rudp_nid, services as sv_nid, sync as sync_nid,
-    sysmem as sm_nid, threadmgr as tm_nid, videodec as vd_nid, voice as voice_nid, xml as xml_nid,
+    avplayer as avp_nid, coredump as cd_nid, ctrl as ctrl_nid, dbg as dbg_nid,
+    display as display_nid, fiber as fiber_nid, fios2 as fios2_nid, gxm as gxm_nid,
+    http as http_nid, ime as ime_nid, iofilemgr as io_nid, json as json_nid, libkernel as lk_nid,
+    livearea as livearea_nid, lwsync as lw_nid, net as net_nid, ngs as ngs_nid, np as np_nid,
+    np_party as party_nid, pgf as pgf_nid, processmgr as pm_nid, pvf as pvf_nid, rudp as rudp_nid,
+    services as sv_nid, sync as sync_nid, sysmem as sm_nid, threadmgr as tm_nid,
+    videodec as vd_nid, voice as voice_nid, xml as xml_nid,
 };
 use crate::{SvcOutcome, nid};
 
@@ -1012,7 +1012,10 @@ pub fn inline_settings_fingerprint() -> String {
         no_inline_texture(),
         smp_lwmutex_inline(),
     ];
-    let word = bits.iter().enumerate().fold(0u32, |w, (i, &b)| w | (u32::from(b) << i));
+    let word = bits
+        .iter()
+        .enumerate()
+        .fold(0u32, |w, (i, &b)| w | (u32::from(b) << i));
     format!(";inline{word:x}")
 }
 
@@ -3870,21 +3873,38 @@ fn dispatch_inner(
         }
         // Aborting a dialog that has already completed, and closing one the title put
         // up itself, both genuinely succeed: there is nothing left running to stop.
-        sv_nid::NP_PROFILE_DIALOG_ABORT
-        | sv_nid::MSG_DIALOG_CLOSE
-        | sv_nid::SAVEDATA_DIALOG_ABORT => cont!(ctx.ret(0)),
-        sv_nid::MSG_DIALOG_INIT => cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::Msg)),
+        sv_nid::NP_PROFILE_DIALOG_ABORT => cont!(ctx.ret(0)),
+        sv_nid::MSG_DIALOG_INIT => cont!(services::common_dialog::msg_dialog_init(ctx, st)),
+        sv_nid::MSG_DIALOG_CLOSE => cont!(services::common_dialog::msg_dialog_close(ctx, st)),
+        sv_nid::SAVEDATA_DIALOG_ABORT => {
+            cont!(services::common_dialog::savedata_dialog_abort(ctx, st))
+        }
         sv_nid::COMMON_DIALOG_IS_RUNNING => cont!(services::common_dialog::common_dialog_is_running(ctx, st)),
-        sv_nid::MSG_DIALOG_GET_STATUS => cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::Msg)),
-        sv_nid::MSG_DIALOG_TERM => cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::Msg)),
+        sv_nid::MSG_DIALOG_GET_STATUS => cont!(services::common_dialog::msg_dialog_get_status(ctx, st)),
+        sv_nid::MSG_DIALOG_TERM => cont!(services::common_dialog::msg_dialog_term(ctx, st)),
         sv_nid::NET_CHECK_DIALOG_INIT => cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::NetCheck)),
         sv_nid::NET_CHECK_DIALOG_GET_STATUS => cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::NetCheck)),
         sv_nid::NET_CHECK_DIALOG_TERM => cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::NetCheck)),
-        sv_nid::SAVEDATA_DIALOG_INIT => cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::SaveData)),
-        sv_nid::SAVEDATA_DIALOG_GET_STATUS | sv_nid::SAVEDATA_DIALOG_GET_SUB_STATUS => {
-            cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::SaveData))
+        sv_nid::SAVEDATA_DIALOG_INIT => cont!(services::common_dialog::savedata_dialog_init(ctx, st)),
+        sv_nid::SAVEDATA_DIALOG_GET_STATUS => {
+            cont!(services::common_dialog::savedata_dialog_get_status(ctx, st))
         }
-        sv_nid::SAVEDATA_DIALOG_TERM => cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::SaveData)),
+        sv_nid::SAVEDATA_DIALOG_GET_SUB_STATUS => {
+            cont!(services::common_dialog::savedata_dialog_get_sub_status(ctx, st))
+        }
+        sv_nid::SAVEDATA_DIALOG_GET_RESULT => {
+            cont!(services::common_dialog::savedata_dialog_get_result(ctx, st))
+        }
+        sv_nid::SAVEDATA_DIALOG_CONTINUE => {
+            cont!(services::common_dialog::savedata_dialog_continue(ctx, st))
+        }
+        sv_nid::SAVEDATA_DIALOG_FINISH => {
+            cont!(services::common_dialog::savedata_dialog_finish(ctx, st))
+        }
+        sv_nid::SAVEDATA_DIALOG_SUB_CLOSE => {
+            cont!(services::common_dialog::savedata_dialog_sub_close(ctx, st))
+        }
+        sv_nid::SAVEDATA_DIALOG_TERM => cont!(services::common_dialog::savedata_dialog_term(ctx, st)),
         sv_nid::NP_MESSAGE_DIALOG_INIT => cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::NpMessage)),
         sv_nid::NP_MESSAGE_DIALOG_GET_STATUS => cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::NpMessage)),
         sv_nid::NP_MESSAGE_DIALOG_TERM | sv_nid::NP_MESSAGE_DIALOG_ABORT => {
@@ -3949,25 +3969,17 @@ fn dispatch_inner(
             cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::UnnamedTerms))
         }
         sv_nid::COMMON_DIALOG_UNNAMED_TERMS_ABORT => cont!(services::common_dialog::dialog_ok(ctx, st)),
-        sv_nid::IME_DIALOG_INIT => cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::Ime)),
-        sv_nid::IME_DIALOG_GET_STATUS => cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::Ime)),
-        sv_nid::IME_DIALOG_TERM => cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::Ime)),
-        // An abort closes the dialog: it must stop reporting FINISHED, or a title that
-        // aborts and re-polls sees a completion it cancelled.
-        sv_nid::IME_DIALOG_ABORT => cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::Ime)),
-        sv_nid::MSG_DIALOG_ABORT => cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::Msg)),
-        // The text-entry dialog is the one family whose result is not "zeroed reads as
-        // OK": it reports the CLOSE button, because off-console nobody typed anything.
+        sv_nid::IME_DIALOG_INIT => cont!(services::common_dialog::ime_dialog_init(ctx, st)),
+        sv_nid::IME_DIALOG_GET_STATUS => cont!(services::common_dialog::ime_dialog_get_status(ctx, st)),
+        sv_nid::IME_DIALOG_TERM => cont!(services::common_dialog::ime_dialog_term(ctx, st)),
+        sv_nid::IME_DIALOG_ABORT => cont!(services::common_dialog::ime_dialog_abort(ctx, st)),
+        sv_nid::MSG_DIALOG_ABORT => cont!(services::common_dialog::msg_dialog_abort(ctx, st)),
         sv_nid::IME_DIALOG_GET_RESULT => cont!(services::common_dialog::ime_dialog_get_result(ctx, st)),
         // Result reads and per-frame pumping succeed with the caller's (zeroed)
         // result struct untouched; the update pump has no system UI to animate.
         sv_nid::MSG_DIALOG_GET_RESULT => cont!(services::common_dialog::msg_dialog_get_result(ctx, st)),
         sv_nid::COMMON_DIALOG_UPDATE
         | sv_nid::NET_CHECK_DIALOG_GET_RESULT
-        | sv_nid::SAVEDATA_DIALOG_GET_RESULT
-        | sv_nid::SAVEDATA_DIALOG_CONTINUE
-        | sv_nid::SAVEDATA_DIALOG_FINISH
-        | sv_nid::SAVEDATA_DIALOG_SUB_CLOSE
         | sv_nid::NP_MESSAGE_DIALOG_GET_RESULT
         | sv_nid::STORE_CHECKOUT_DIALOG_GET_RESULT
         | sv_nid::NP_SNS_FACEBOOK_DIALOG_GET_RESULT_LONG_TOKEN => {
@@ -4607,7 +4619,11 @@ mod precomputed_state_tests {
         put(&mut bytes, STATE + 4, FOREIGN);
         let mut st = VitaState::new(0, MEM as u32, Box::new(DeterministicWorld::default()));
         init(&mut st, &mut bytes, STATE);
-        assert!(bytes[FOREIGN as usize..FOREIGN as usize + 512].iter().all(|&b| b == 0xa5));
+        assert!(
+            bytes[FOREIGN as usize..FOREIGN as usize + 512]
+                .iter()
+                .all(|&b| b == 0xa5)
+        );
         let block = word(&bytes, STATE + 4);
         assert!(block != 0 && block != FOREIGN, "block {block:#x}");
         assert_eq!(word(&bytes, STATE), crate::vita::gxmstate::MAGIC_FRAGMENT);
@@ -4629,8 +4645,15 @@ mod precomputed_state_tests {
         put(&mut bytes, block, 0x1234_5678);
         init(&mut st, &mut bytes, COPY);
         let copy_block = word(&bytes, COPY + 4);
-        assert_ne!(copy_block, block, "the copy's Init reused the original's block");
-        assert_eq!(word(&bytes, block), 0x1234_5678, "the copy's Init zeroed the original's block");
+        assert_ne!(
+            copy_block, block,
+            "the copy's Init reused the original's block"
+        );
+        assert_eq!(
+            word(&bytes, block),
+            0x1234_5678,
+            "the copy's Init zeroed the original's block"
+        );
     }
 }
 
@@ -4784,14 +4807,26 @@ mod np_identity_tests {
                 MATCHING2_NOT_NP_SIGN_IN,
             ),
             (sv_nid::NP_MATCHING2_LEAVE_ROOM, MATCHING2_NOT_NP_SIGN_IN),
-            (sv_nid::NP_MATCHING2_GRANT_ROOM_OWNER, MATCHING2_NOT_NP_SIGN_IN),
-            (sv_nid::NP_MATCHING2_KICKOUT_ROOM_MEMBER, MATCHING2_NOT_NP_SIGN_IN),
+            (
+                sv_nid::NP_MATCHING2_GRANT_ROOM_OWNER,
+                MATCHING2_NOT_NP_SIGN_IN,
+            ),
+            (
+                sv_nid::NP_MATCHING2_KICKOUT_ROOM_MEMBER,
+                MATCHING2_NOT_NP_SIGN_IN,
+            ),
             (
                 sv_nid::NP_MATCHING2_GET_ROOM_DATA_EXTERNAL_LIST,
                 MATCHING2_NOT_NP_SIGN_IN,
             ),
-            (sv_nid::NP_MATCHING2_SET_ROOM_DATA_EXTERNAL, MATCHING2_NOT_NP_SIGN_IN),
-            (sv_nid::NP_MATCHING2_SET_ROOM_DATA_INTERNAL, MATCHING2_NOT_NP_SIGN_IN),
+            (
+                sv_nid::NP_MATCHING2_SET_ROOM_DATA_EXTERNAL,
+                MATCHING2_NOT_NP_SIGN_IN,
+            ),
+            (
+                sv_nid::NP_MATCHING2_SET_ROOM_DATA_INTERNAL,
+                MATCHING2_NOT_NP_SIGN_IN,
+            ),
             (
                 sv_nid::NP_MATCHING2_SET_ROOM_MEMBER_DATA_INTERNAL,
                 MATCHING2_NOT_NP_SIGN_IN,
@@ -4813,15 +4848,12 @@ mod np_identity_tests {
             (sv_nid::NP_TUS_SET_DATA_ASYNC, COMMUNITY_NO_LOGIN),
             (sv_nid::NP_TUS_POLL_ASYNC, COMMUNITY_NOT_INITIALIZED),
             (sv_nid::NP_TUS_WAIT_ASYNC, COMMUNITY_NOT_INITIALIZED),
+            (np_nid::NP_WORD_FILTER_POLL_ASYNC, COMMUNITY_NOT_INITIALIZED),
+            (np_nid::NP_WORD_FILTER_WAIT_ASYNC, COMMUNITY_NOT_INITIALIZED),
             (
-                np_nid::NP_WORD_FILTER_POLL_ASYNC,
-                COMMUNITY_NOT_INITIALIZED,
+                crate::nid::np::NP_BASIC_JOIN_GAME_ACK_RESPONSE_SEND,
+                BASIC_SIGNED_OUT,
             ),
-            (
-                np_nid::NP_WORD_FILTER_WAIT_ASYNC,
-                COMMUNITY_NOT_INITIALIZED,
-            ),
-            (crate::nid::np::NP_BASIC_JOIN_GAME_ACK_RESPONSE_SEND, BASIC_SIGNED_OUT),
         ];
         for &(nid, want) in table {
             assert_eq!(call(nid), want, "{}", crate::nid::name(nid));
@@ -4872,7 +4904,10 @@ mod float_abi_tests {
                 let Some(fn_at) = rest.find("fn ") else { break };
                 let sig_end = rest[fn_at..].find('{').map_or(rest.len(), |e| fn_at + e);
                 let sig = &rest[fn_at..sig_end];
-                let name: String = sig[3..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                let name: String = sig[3..]
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
                 let floats = sig
                     .split(|c: char| !(c.is_alphanumeric() || c == '_'))
                     .any(|w| w == "f32" || w == "f64");
@@ -4894,7 +4929,9 @@ mod float_abi_tests {
             let at = from + at;
             from = at + needle.len();
             let head = &dispatch[..at];
-            let Some(arrow) = head.rfind("=>") else { continue };
+            let Some(arrow) = head.rfind("=>") else {
+                continue;
+            };
             let pattern = head[..arrow].trim_end();
             let start = pattern.rfind(['\n', '|']).map_or(0, |i| i + 1);
             out.push(pattern[start..].trim().to_string());
@@ -4907,19 +4944,29 @@ mod float_abi_tests {
     #[test]
     fn every_float_handler_is_listed() {
         let dispatch = include_str!("mod.rs");
-        let list_at = dispatch.find("pub fn float_abi(").expect("float_abi is in this file");
+        let list_at = dispatch
+            .find("pub fn float_abi(")
+            .expect("float_abi is in this file");
         // A Windows checkout carries CRLF, so the function's closing line is found either way.
         let tail = &dispatch[list_at..];
-        let end = tail.find("\n}\n").or_else(|| tail.find("\n}\r\n")).expect("its end");
+        let end = tail
+            .find("\n}\n")
+            .or_else(|| tail.find("\n}\r\n"))
+            .expect("its end");
         let list = &tail[..end];
         let handlers = float_handlers();
         assert!(
-            handlers.iter().any(|(m, f)| m == "gxm" && f == "set_viewport"),
+            handlers
+                .iter()
+                .any(|(m, f)| m == "gxm" && f == "set_viewport"),
             "the scan found no float handler at all - it is broken, not passing: {handlers:?}"
         );
         for (module, function) in &handlers {
             let arms = arms_calling(dispatch, module, function);
-            assert!(!arms.is_empty(), "{module}::{function} takes or returns a float but no dispatch arm here calls it");
+            assert!(
+                !arms.is_empty(),
+                "{module}::{function} takes or returns a float but no dispatch arm here calls it"
+            );
             for arm in arms {
                 // As a whole word: `SET_VIEWPORT` must not pass on `SET_VIEWPORT_ENABLE`.
                 let listed = list.match_indices(arm.as_str()).any(|(i, _)| {

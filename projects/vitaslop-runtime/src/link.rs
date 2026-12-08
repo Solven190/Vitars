@@ -80,6 +80,24 @@ fn host_var_exports(image: &mut [u8], base: u32, var_exports: &mut HashMap<(u32,
 /// The stack-protector canary [`host_var_exports`] provides (low byte zero, see there).
 const STACK_CHK_GUARD: u32 = 0x5e3a_9c00;
 
+/// Base of the poison range unresolved variable imports are bound to: well outside
+/// the guest region, so any dereference traps instead of reading garbage.
+pub const UNRESOLVED_VAR_POISON_BASE: u32 = 0xE000_0000;
+
+/// The poison address for the `index`-th unresolved variable import. One page per
+/// symbol, so a fixup addend (a vtable's +8) stays inside that symbol's page and
+/// the faulting address still names the symbol.
+pub fn unresolved_var_poison_addr(index: usize) -> u32 {
+    UNRESOLVED_VAR_POISON_BASE.wrapping_add((index as u32).wrapping_mul(0x1000))
+}
+
+/// Which unresolved variable import a poison address belongs to, as its index into
+/// [`LinkedProgram::unresolved_var_imports`], or `None` outside the poison range.
+pub fn unresolved_var_poison_index(addr: u32) -> Option<usize> {
+    let off = addr.checked_sub(UNRESOLVED_VAR_POISON_BASE)?;
+    (off < 0x1000_0000).then_some((off / 0x1000) as usize)
+}
+
 /// Total guest memory the unified program runs in (image + heap + stack), matching
 /// the order of magnitude of a Vita game partition (the console has 512 MiB of
 /// physical LPDDR2, most of which a game may map). Allocations begin above the image
@@ -144,10 +162,13 @@ pub struct LinkedProgram {
     /// for diagnostics (a still-missing NID surfaces here and in the capture).
     pub host_import_count: usize,
     /// Variable (data-symbol) imports no loaded module exported, as `(library_nid,
-    /// var_nid)`. Empty on a clean link. Unlike an unresolved function import (a host
-    /// stub that traps when called), an unresolved variable silently leaves a garbage
-    /// pointer/value in the image, so a consumer (probe, front-end) must surface this
-    /// list - a non-empty one means some data table the guest reads is unbound.
+    /// var_nid)`, deduplicated in first-seen order. Empty on a clean link. Every
+    /// referencing site is bound to that symbol's poison address
+    /// ([`unresolved_var_poison_addr`] of its index here), so the first guest access
+    /// traps at an address that names the missing symbol instead of silently reading
+    /// whatever the image left in the slot; a consumer (probe, front-end) should
+    /// still surface this list, since a non-empty one means some data table the
+    /// guest may read is unbound.
     pub unresolved_var_imports: Vec<(u32, u32)>,
     /// Function imports wired to the host that the dispatch table has no arm for, as sorted,
     /// deduplicated `(library_nid, func_nid)`. Nothing is wrong until one is CALLED - a title
@@ -227,6 +248,14 @@ impl LinkedProgram {
             (m != 0).then_some(m as i32)
         });
         (priority, affinity)
+    }
+
+    /// The unresolved variable import a faulting poison address names, as
+    /// `(library_nid, var_nid)`, or `None` when the address is not poison.
+    pub fn unresolved_var_at_poison(&self, addr: u32) -> Option<(u32, u32)> {
+        self.unresolved_var_imports
+            .get(unresolved_var_poison_index(addr)?)
+            .copied()
     }
 
     /// Borrow the linked image as a transpiler [`Program`]. The whole program is
@@ -513,15 +542,18 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitaslop_loader::
     host_var_exports(&mut image, host_vars, &mut var_exports);
     let mut var_fixups_applied = 0u32;
     let mut unresolved_var_imports: Vec<(u32, u32)> = Vec::new();
-    // Opt-in: bind every unresolved variable-import site to a poison address well outside
+    // Bind every unresolved variable-import site to a poison address well outside
     // the guest region, so the FIRST guest access of the missing symbol traps loudly
-    // (MemoryOutOfBounds, with the recognizable 0xE000_xxxx pointer in the reg dump)
-    // instead of silently reading whatever the image left in the slot. This converts the
-    // exact silent-corruption class that hid the `_Tolotab`/ctype-table gap for six
-    // sessions into an immediate, addressed fault. Left off by default because a title may
-    // read a genuinely-unused import's value without dereferencing it; on when hunting a
-    // suspected data-import corruption.
-    let poison_unresolved = std::env::var("VITASLOP_POISON_UNRESOLVED_VARS").is_ok();
+    // at an address naming it (see `unresolved_var_poison_addr`) instead of silently
+    // reading whatever the image left in the slot - the silent-corruption class that
+    // hid the `_Tolotab`/ctype-table gap for six sessions. A symbol that is imported
+    // but never dereferenced costs nothing: materialising its address does not trap,
+    // so boot is unaffected by genuinely unused imports. `VITASLOP_POISON_UNRESOLVED_VARS=0`
+    // restores the old unbound sites as an A/B arm.
+    let poison_unresolved = !matches!(
+        crate::knobs::var("VITASLOP_POISON_UNRESOLVED_VARS").as_deref(),
+        Ok("0")
+    );
     for m in &modules {
         for vi in &m.var_imports {
             match var_exports.get(&(vi.library_nid, vi.var_nid)) {
@@ -533,41 +565,49 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitaslop_loader::
                     &mut var_fixups_applied,
                 )?,
                 None => {
+                    let key = (vi.library_nid, vi.var_nid);
+                    let index = match unresolved_var_imports.iter().position(|&k| k == key) {
+                        Some(i) => i,
+                        None => {
+                            unresolved_var_imports.push(key);
+                            unresolved_var_imports.len() - 1
+                        }
+                    };
                     if poison_unresolved {
-                        // Distinct per unresolved symbol so a trap names which one.
-                        let poison =
-                            0xE000_0000u32.wrapping_add(unresolved_var_imports.len() as u32 * 4);
                         apply_var_fixups(
                             &mut image,
                             m.base,
                             vi.blob_ptr,
-                            poison,
+                            unresolved_var_poison_addr(index),
                             &mut var_fixups_applied,
                         )?;
                     }
-                    unresolved_var_imports.push((vi.library_nid, vi.var_nid));
                 }
             }
         }
     }
     if !unresolved_var_imports.is_empty() {
         // A missing variable export is a real gap: unlike a function import (which becomes
-        // a host stub that traps loudly when CALLED), an unresolved variable silently
-        // leaves a garbage pointer/value in the image that reads with no trap. Name each
-        // one - the (library, symbol) NID pair is enough to look the symbol up in the NID
-        // db and see immediately what data table is unbound (e.g. `_Tolotab` -> the ctype
-        // tables). Never fold this to a bare count: a count is the silent failure.
+        // a host stub that traps loudly when CALLED), an unresolved variable would silently
+        // leave a garbage pointer/value in the image that reads with no trap. Name each
+        // one with the poison address its sites were bound to, so a later fault at that
+        // address is already identified in this log. Never fold this to a bare count:
+        // a count is the silent failure.
         eprintln!(
             "link: WARNING {} variable import(s) unresolved (no matching export){}:",
             unresolved_var_imports.len(),
             if poison_unresolved {
                 " - bound to poison, first access will trap"
             } else {
-                ""
+                " - left unbound by VITASLOP_POISON_UNRESOLVED_VARS=0"
             },
         );
-        for (lib, var) in &unresolved_var_imports {
-            eprintln!("  unresolved var import: library_nid={lib:#010x} var_nid={var:#010x}");
+        for (index, (lib, var)) in unresolved_var_imports.iter().enumerate() {
+            eprintln!(
+                "  unresolved var import: library_nid={lib:#010x} var_nid={var:#010x} ({}) poison={:#010x}",
+                crate::nid::name(*var),
+                unresolved_var_poison_addr(index),
+            );
         }
     }
 
@@ -1197,5 +1237,45 @@ mod tests {
         for (op, n) in ops {
             eprintln!("  {op:<20} x{n}");
         }
+    }
+
+    #[test]
+    fn poison_addresses_name_their_symbol() {
+        assert_eq!(unresolved_var_poison_addr(0), 0xE000_0000);
+        assert_eq!(unresolved_var_poison_index(0xE000_0000), Some(0));
+        // An addend stays in the symbol's page and still names it.
+        assert_eq!(
+            unresolved_var_poison_index(unresolved_var_poison_addr(3) + 8),
+            Some(3)
+        );
+        assert_eq!(unresolved_var_poison_index(0x8100_0000), None);
+        assert_eq!(unresolved_var_poison_index(0xF000_0000), None);
+    }
+
+    #[test]
+    fn unresolved_var_sites_bind_to_poison_not_garbage() {
+        // One ABS32 fixup site at module_base+0x40, blob at IMAGE_BASE+0x100:
+        // header byte_len<<4, then {code_word, site_offset}. Code 2 is ABS32,
+        // with the +8 addend a vtable import carries.
+        let mut image = vec![0xAAu8; 0x200];
+        let put = |image: &mut [u8], at: usize, v: u32| {
+            image[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put(&mut image, 0x100, 12 << 4);
+        put(&mut image, 0x104, 0x0008_0201);
+        put(&mut image, 0x108, 0x40);
+        let mut applied = 0;
+        apply_var_fixups(
+            &mut image,
+            IMAGE_BASE,
+            IMAGE_BASE + 0x100,
+            unresolved_var_poison_addr(1),
+            &mut applied,
+        )
+        .expect("fixup");
+        assert_eq!(applied, 1);
+        let site = u32::from_le_bytes(image[0x40..0x44].try_into().unwrap());
+        assert_eq!(site, unresolved_var_poison_addr(1) + 8);
+        assert_eq!(unresolved_var_poison_index(site), Some(1));
     }
 }

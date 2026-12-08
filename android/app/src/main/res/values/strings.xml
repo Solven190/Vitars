@@ -108,4 +108,26 @@
     <string name="share_log">Share log</string>
     <string name="native_library_missing">The native library could not be loaded.</string>
     <string name="import_open_failed">Could not open the picked file.</string>
+    <string name="saves_size">Size: %1$s</string>
+    <string name="saves_modified">Last saved: %1$s</string>
+    <string name="saves_export">Export</string>
+    <string name="saves_backup">Back up</string>
+    <string name="saves_import">Import</string>
+    <string name="saves_clear">Clear save data</string>
+    <string name="saves_clear_confirm">Clear this game\'s save data? This cannot be undone.</string>
+    <string name="saves_import_replace_confirm">Importing will replace the current save data. Continue?</string>
+    <string name="saves_working">Working...</string>
+    <string name="saves_exported">Save data exported.</string>
+    <string name="saves_backed_up">Save data backed up.</string>
+    <string name="saves_imported">Save data imported.</string>
+    <string name="saves_cleared">Save data cleared.</string>
+    <string name="saves_export_failed">Could not export the save data.</string>
+    <string name="saves_import_failed">Could not import the save data. The current save was kept.</string>
+    <string name="saves_import_invalid">This file is not a valid save container. The current save was kept.</string>
+    <string name="saves_import_wrong_title">This save container belongs to another game. The current save was kept.</string>
+    <string name="saves_clear_failed">Could not clear the save data.</string>
+    <string name="saves_load_failed">Could not read the save data.</string>
+    <string name="ime_title">Enter text</string>
+    <string name="ime_hint">Type here</string>
+    <string name="ime_done">Done</string>
 </resources>

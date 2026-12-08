@@ -108,4 +108,26 @@
     <string name="share_log">مشاركة السجل</string>
     <string name="native_library_missing">تعذّر تحميل المكتبة الأصلية.</string>
     <string name="import_open_failed">تعذّر فتح الملف المختار.</string>
+    <string name="saves_size">الحجم: %1$s</string>
+    <string name="saves_modified">آخر حفظ: %1$s</string>
+    <string name="saves_export">تصدير</string>
+    <string name="saves_backup">نسخ احتياطي</string>
+    <string name="saves_import">استيراد</string>
+    <string name="saves_clear">مسح بيانات الحفظ</string>
+    <string name="saves_clear_confirm">مسح بيانات حفظ هذه اللعبة؟ لا يمكن التراجع عن هذا.</string>
+    <string name="saves_import_replace_confirm">سيستبدل الاستيراد بيانات الحفظ الحالية. هل تريد المتابعة؟</string>
+    <string name="saves_working">جار العمل...</string>
+    <string name="saves_exported">تم تصدير بيانات الحفظ.</string>
+    <string name="saves_backed_up">تم النسخ الاحتياطي لبيانات الحفظ.</string>
+    <string name="saves_imported">تم استيراد بيانات الحفظ.</string>
+    <string name="saves_cleared">تم مسح بيانات الحفظ.</string>
+    <string name="saves_export_failed">تعذر تصدير بيانات الحفظ.</string>
+    <string name="saves_import_failed">تعذر استيراد بيانات الحفظ. تم الاحتفاظ بالحفظ الحالي.</string>
+    <string name="saves_import_invalid">هذا الملف ليس حاوية حفظ صالحة. تم الاحتفاظ بالحفظ الحالي.</string>
+    <string name="saves_import_wrong_title">حاوية الحفظ هذه تخص لعبة أخرى. تم الاحتفاظ بالحفظ الحالي.</string>
+    <string name="saves_clear_failed">تعذر مسح بيانات الحفظ.</string>
+    <string name="saves_load_failed">تعذر قراءة بيانات الحفظ.</string>
+    <string name="ime_title">إدخال النص</string>
+    <string name="ime_hint">اكتب هنا</string>
+    <string name="ime_done">تم</string>
 </resources>

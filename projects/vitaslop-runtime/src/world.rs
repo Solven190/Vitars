@@ -255,6 +255,14 @@ pub enum TextKey {
     Right,
 }
 
+/// How a person answered the `sceImeDialog` text-entry dialog: the whole entry
+/// they submitted, or closing it without entering anything.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImeDialogAnswer {
+    Submitted(String),
+    Canceled,
+}
+
 /// The external world a guest observes. The only source of non-determinism the
 /// emulator admits. Implementations decide whether time is real, virtual, or
 /// replayed, and whether the clocks move together.
@@ -308,6 +316,16 @@ pub trait World {
     /// keyboard types nothing.
     fn poll_text(&mut self) -> Vec<TextKey> {
         Vec::new()
+    }
+
+    /// The answer to an open `sceImeDialog`, once the person has given one;
+    /// `None` while the dialog is still in front of them. The default is a
+    /// world with nobody to ask: it closes the dialog as canceled at once,
+    /// rather than leaving the guest waiting on a person who is not there.
+    /// A front end that shows the dialog overrides this and answers `None`
+    /// until its own submit/cancel arrives.
+    fn poll_ime_dialog(&mut self) -> Option<ImeDialogAnswer> {
+        Some(ImeDialogAnswer::Canceled)
     }
 
     /// Fill `buf` with entropy.
@@ -406,6 +424,8 @@ pub enum WorldEvent {
     Location(Option<LocationFix>),
     /// The keys one `poll_text` returned.
     Text(Vec<TextKey>),
+    /// The answer one `poll_ime_dialog` returned.
+    ImeDialog(Option<ImeDialogAnswer>),
 }
 
 /// Wraps any inner world and logs every answer it gives, in order. This is the
@@ -492,6 +512,14 @@ impl<W: World> World for Record<W> {
             .push(WorldEvent::Text(v.clone()));
         v
     }
+    fn poll_ime_dialog(&mut self) -> Option<ImeDialogAnswer> {
+        let v = self.inner.poll_ime_dialog();
+        self.events
+            .lock()
+            .unwrap()
+            .push(WorldEvent::ImeDialog(v.clone()));
+        v
+    }
     fn fill_random(&mut self, buf: &mut [u8]) {
         self.inner.fill_random(buf);
         self.events
@@ -565,6 +593,12 @@ impl World for Replay {
         match self.next() {
             WorldEvent::Text(v) => v,
             e => panic!("replay expected Text, got {e:?}"),
+        }
+    }
+    fn poll_ime_dialog(&mut self) -> Option<ImeDialogAnswer> {
+        match self.next() {
+            WorldEvent::ImeDialog(v) => v,
+            e => panic!("replay expected ImeDialog, got {e:?}"),
         }
     }
     fn fill_random(&mut self, buf: &mut [u8]) {

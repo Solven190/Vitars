@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -26,14 +27,18 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,6 +46,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
@@ -106,6 +113,9 @@ fun PlayerScreen(
     var fps by remember { mutableStateOf(0) }
     var frameTimeMs by remember { mutableStateOf(0) }
     var menuPaused by remember { mutableStateOf(false) }
+    // Guest keyboard session: 0 closed, else its generation (see NativeBridge).
+    var imeGeneration by remember { mutableStateOf(0) }
+    var imeDismissedGeneration by remember { mutableStateOf(0) }
     val surfaceViewRef = remember { AtomicReference<SurfaceView?>(null) }
     val surfaceReadyRef = remember { AtomicBoolean(false) }
     val presentFailuresRef = remember { AtomicInteger(0) }
@@ -259,6 +269,7 @@ fun PlayerScreen(
                         continue
                     }
                     val result = NativeBridge.nativeRunFrames(1, RUN_FRAMES_ROUND_BUDGET)
+                    imeGeneration = NativeBridge.nativeImeGeneration()
                     when (result) {
                         1 -> {
                             booted = false
@@ -504,6 +515,53 @@ fun PlayerScreen(
             }
         )
     }
+    if (booted && !showMenu && imeGeneration != 0 && imeGeneration != imeDismissedGeneration) {
+        ImeTextDialog(
+            generation = imeGeneration,
+            onSubmit = { generation, text -> NativeBridge.nativeImeSubmit(generation, text) },
+            onCancel = { generation ->
+                imeDismissedGeneration = generation
+                NativeBridge.nativeImeCancel(generation)
+            }
+        )
+    }
+}
+
+// Guest text entry: the Android keyboard types into this field, Done submits
+// the whole entry to the guest and Cancel closes its keyboard. The dialog
+// stays up after Done until the guest closes its keyboard, so a guest that
+// keeps it open (multiline entry, or a rejected name) can be typed into again.
+@Composable
+private fun ImeTextDialog(
+    generation: Int,
+    onSubmit: (Int, String) -> Unit,
+    onCancel: (Int) -> Unit
+) {
+    var text by remember(generation) { mutableStateOf("") }
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(generation) { focusRequester.requestFocus() }
+    AlertDialog(
+        onDismissRequest = { onCancel(generation) },
+        title = { Text(stringResource(R.string.ime_title)) },
+        text = {
+            TextField(
+                value = text,
+                onValueChange = { text = it },
+                placeholder = { Text(stringResource(R.string.ime_hint)) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().focusRequester(focusRequester)
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                onSubmit(generation, text)
+                text = ""
+            }) { Text(stringResource(R.string.ime_done)) }
+        },
+        dismissButton = {
+            TextButton(onClick = { onCancel(generation) }) { Text(stringResource(R.string.cancel)) }
+        }
+    )
 }
 
 // HUD position to screen alignment.
