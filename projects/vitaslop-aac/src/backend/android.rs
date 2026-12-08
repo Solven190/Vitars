@@ -55,6 +55,12 @@ impl Codec {
     /// Create the decoder for `mime`, e.g. "audio/mp4a-latm".
     fn create(mime: &str) -> Result<Self> {
         with_env(|env| {
+            tracing::info!(
+                target: "vitaslop::status",
+                thread = std::thread::current().name().unwrap_or("?"),
+                %mime,
+                "MediaCodec: creating audio decoder",
+            );
             let class = env
                 .find_class(jni_str!("android/media/MediaCodec"))
                 .map_err(|e| jni_err("find_class MediaCodec", env, e))?;
@@ -96,12 +102,25 @@ impl Codec {
             let info = env
                 .new_global_ref(info_obj)
                 .map_err(|e| jni_err("new_global_ref BufferInfo", env, e))?;
+            tracing::info!(
+                target: "vitaslop::status",
+                thread = std::thread::current().name().unwrap_or("?"),
+                %name,
+                "MediaCodec: audio decoder created",
+            );
             Ok(Codec { codec, info, name })
         })
     }
 
     fn configure_audio(&self, asc: &[u8], sample_rate: u32, channels: u32) -> Result<()> {
         with_env(|env| {
+            tracing::info!(
+                target: "vitaslop::status",
+                thread = std::thread::current().name().unwrap_or("?"),
+                sample_rate,
+                channels,
+                "MediaCodec: configuring audio decoder",
+            );
             let format_class = env
                 .find_class(jni_str!("android/media/MediaFormat"))
                 .map_err(|e| jni_err("find_class MediaFormat", env, e))?;
@@ -167,6 +186,12 @@ impl Codec {
         .map_err(|e| jni_err("MediaCodec.configure", env, e))?;
             env.call_method(self.codec.as_obj(), jni_str!("start"), jni_sig!("()V"), &[])
                 .map_err(|e| jni_err("MediaCodec.start", env, e))?;
+            tracing::info!(
+                target: "vitaslop::status",
+                thread = std::thread::current().name().unwrap_or("?"),
+                %self.name,
+                "MediaCodec: audio decoder started",
+            );
             Ok(())
         })
     }

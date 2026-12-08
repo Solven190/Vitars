@@ -4155,6 +4155,7 @@ version = "0.1.0"
 dependencies = [
  "jni",
  "js-sys",
+ "tracing",
  "wasm-bindgen",
  "windows",
 ]
@@ -4271,6 +4272,7 @@ dependencies = [
  "jni",
  "js-sys",
  "libc",
+ "tracing",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "windows",

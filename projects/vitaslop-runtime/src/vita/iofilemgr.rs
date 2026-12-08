@@ -233,22 +233,6 @@ pub(super) fn io_open(
     fd
 }
 
-/// Caller context appended to an I/O fault record: the module the return address
-/// lands in (when it lands in one), the return address, and the guest return trail.
-fn caller_context(ctx: &GuestCtx, st: &VitaState) -> String {
-    let lr = ctx.regs[14];
-    let mut s = String::new();
-    if let Some((_, m)) = st.module_by_addr(lr) {
-        s.push_str(&format!(" module={}", m.name));
-    }
-    s.push_str(&format!(" lr={lr:#010x}"));
-    let trail = super::guest_return_trail(ctx, 64);
-    if !trail.is_empty() {
-        s.push_str(&format!(" trail: {trail}"));
-    }
-    s
-}
-
 /// An open that FAILED, reported once per path.
 ///
 /// # Why this is a fault record and not a trace
@@ -306,7 +290,7 @@ fn report_open_failed(path: &str, flags: u32, err: i32, ctx: &GuestCtx, st: &mut
         format!(
             "sceIoOpen FAILED flags={flags:#x} err={:#010x}{}",
             err as u32,
-            caller_context(ctx, st)
+            super::caller_context(ctx, st)
         ),
     );
 }
@@ -489,7 +473,7 @@ pub(super) fn io_getstat(ctx: &mut GuestCtx, st: &mut VitaState, file: Ptr, stat
                     path.clone(),
                     format!(
                         "sceIoGetstat: no such file or directory{}",
-                        caller_context(ctx, st)
+                        super::caller_context(ctx, st)
                     ),
                 );
             }

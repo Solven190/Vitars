@@ -4,6 +4,15 @@
 //! `nativeRunFrames` + `nativePresent` per frame. Input arrives on any thread
 //! through the atomic shared state. The guest never calls back into Java.
 
+/// >>> EVERY ALLOCATION IS COUNTED, as on the desktop.
+///
+/// The transpile's `RUST HEAP peaked` line reads these counters; without a
+/// counting allocator here it always reads 0 MB, so a compile that dies for
+/// memory leaves no heap number behind.
+#[global_allocator]
+static ALLOC: vitaslop_platform::heap::Counting<std::alloc::System> =
+    vitaslop_platform::heap::Counting(std::alloc::System);
+
 mod audio;
 mod gfx;
 mod import;

@@ -391,6 +391,7 @@ pub(super) fn add_source(
 }
 
 fn do_add_source(st: &mut VitaState, handle: i32, path: &str) -> i32 {
+    let thread = st.current_thread();
     let Some(p) = st.avplayers.get(handle) else {
         return ERROR_INVALID_PARAM;
     };
@@ -458,11 +459,13 @@ fn do_add_source(st: &mut VitaState, handle: i32, path: &str) -> i32 {
             }
         }
     }
+    tracing::info!(target: "vitaslop::status", handle, thread = thread, "SceAvPlayer: delivering STATE_READY");
     if deliver(st, &cb, event::STATE_READY).is_none() {
         return 0;
     }
     let p = st.avplayers.get(handle).expect("checked above");
     p.ready_sent = true;
+    tracing::info!(target: "vitaslop::status", handle, thread = thread, "SceAvPlayer: STATE_READY delivered");
     if auto_start && p.state == State::Ready {
         return do_start(st, handle);
     }
@@ -603,6 +606,7 @@ pub(super) fn start(st: &mut VitaState, handle: i32) -> i32 {
 }
 
 fn do_start(st: &mut VitaState, handle: i32) -> i32 {
+    let thread = st.current_thread();
     let Some(p) = st.avplayers.get(handle) else {
         return ERROR_INVALID_PARAM;
     };
@@ -633,6 +637,7 @@ fn do_start(st: &mut VitaState, handle: i32) -> i32 {
     };
     let want_pcm = audio_track.is_some() && p.pcm_bufs.is_empty();
     // The title's allocators, all before anything changes (see the module docs).
+    tracing::info!(target: "vitaslop::status", handle, thread = thread, frames = want_frames, "SceAvPlayer: allocating frame buffers");
     let mut frames = Vec::new();
     for _ in 0..want_frames {
         let call = GuestCall {
@@ -644,6 +649,7 @@ fn do_start(st: &mut VitaState, handle: i32) -> i32 {
         };
         frames.push(r.r0);
     }
+    tracing::info!(target: "vitaslop::status", handle, thread = thread, "SceAvPlayer: frame buffers allocated");
     let mut pcm = Vec::new();
     if want_pcm {
         for _ in 0..2 {
@@ -657,6 +663,7 @@ fn do_start(st: &mut VitaState, handle: i32) -> i32 {
             pcm.push(r.r0);
         }
     }
+    tracing::info!(target: "vitaslop::status", handle, thread = thread, "SceAvPlayer: PCM buffers allocated");
     if frames.contains(&0) || pcm.contains(&0) {
         tracing::warn!(target: "vitaslop::movie", handle, "SceAvPlayer: the title's allocator refused a buffer");
         return ERROR_OUT_OF_MEMORY;
@@ -681,6 +688,7 @@ fn do_start(st: &mut VitaState, handle: i32) -> i32 {
             });
             (avcc, asc)
         };
+        tracing::info!(target: "vitaslop::status", handle, thread = thread, "SceAvPlayer: opening video decoder");
         let video_dec = match video {
             Some(avcc) => match crate::mp4::AvcC::parse(&avcc) {
                 Ok(parsed) => match st.video.open_h264(&avcc, parsed.length_size) {
@@ -697,6 +705,8 @@ fn do_start(st: &mut VitaState, handle: i32) -> i32 {
             },
             None => None,
         };
+        tracing::info!(target: "vitaslop::status", handle, thread = thread, "SceAvPlayer: video decoder open returned");
+        tracing::info!(target: "vitaslop::status", handle, thread = thread, "SceAvPlayer: opening audio decoder");
         let audio_dec = match audio {
             Some((asc, (channels, rate))) => {
                 let stream = vitaslop_platform::audio_dec::AudioStream {
@@ -716,6 +726,7 @@ fn do_start(st: &mut VitaState, handle: i32) -> i32 {
             }
             None => None,
         };
+        tracing::info!(target: "vitaslop::status", handle, thread = thread, "SceAvPlayer: audio decoder open returned");
         let p = st.avplayers.get(handle).expect("checked");
         let src = p.source.as_mut().expect("checked");
         if let (Some(t), Some(decoder)) = (video_track, video_dec) {
@@ -741,9 +752,11 @@ fn do_start(st: &mut VitaState, handle: i32) -> i32 {
         }
     }
     // PLAY is the last call into the title, so everything below happens exactly once.
+    tracing::info!(target: "vitaslop::status", handle, thread = thread, "SceAvPlayer: delivering STATE_PLAY");
     if deliver(st, &cb, event::STATE_PLAY).is_none() {
         return 0;
     }
+    tracing::info!(target: "vitaslop::status", handle, thread = thread, "SceAvPlayer: STATE_PLAY delivered");
     let now = st.guest_mono_us();
     let p = st.avplayers.get(handle).expect("checked");
     if !frames.is_empty() {

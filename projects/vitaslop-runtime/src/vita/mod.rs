@@ -1239,6 +1239,22 @@ pub fn guest_return_trail(ctx: &crate::host_calls::GuestCtx, words: u32) -> Stri
     out.join(" <- ")
 }
 
+/// Caller context appended to a fault record: the module the return address
+/// lands in (when it lands in one), the return address, and the guest return trail.
+pub(crate) fn caller_context(ctx: &GuestCtx, st: &VitaState) -> String {
+    let lr = ctx.regs[14];
+    let mut s = String::new();
+    if let Some((_, m)) = st.module_by_addr(lr) {
+        s.push_str(&format!(" module={}", m.name));
+    }
+    s.push_str(&format!(" lr={lr:#010x}"));
+    let trail = guest_return_trail(ctx, 64);
+    if !trail.is_empty() {
+        s.push_str(&format!(" trail: {trail}"));
+    }
+    s
+}
+
 /// Print the hottest call sites (by count) gathered when `VITASLOP_DBG_CALLSITES` is
 /// set. Call from a probe after the run to localize a spin.
 pub fn dump_call_sites(top: usize) {

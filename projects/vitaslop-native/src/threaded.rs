@@ -834,6 +834,44 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         built
     }
 
+    /// This process's resident memory, from /proc/self/status (Linux only).
+    /// Best-effort: (0, 0) when the file cannot be read, e.g. on desktop OSes.
+    fn host_rss_mb() -> (usize, usize) {
+        let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+            return (0, 0);
+        };
+        let mut rss = 0;
+        let mut hwm = 0;
+        for line in status.lines() {
+            let Some((key, rest)) = line.split_once(':') else {
+                continue;
+            };
+            let kb: usize = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            match key {
+                "VmRSS" => rss = kb / 1024,
+                "VmHWM" => hwm = kb / 1024,
+                _ => {}
+            }
+        }
+        (rss, hwm)
+    }
+
+    /// One line of memory state for the compile phase brackets: host RSS and the
+    /// Rust heap, both live and peak. A death inside validate or Cranelift compile
+    /// leaves the last such line as the only memory reading for the phase.
+    fn log_compile_memory(phase: &str) {
+        let (rss, hwm) = Self::host_rss_mb();
+        let (live, peak) = vitaslop_platform::heap::live_peak_mb();
+        tracing::info!(
+            target: "vitaslop::status",
+            "compile: {phase} (host rss {rss} MB, peak {hwm} MB; rust heap {live} MB live, {peak} MB peak)",
+        );
+    }
+
     fn build_linked_inner(
         linked: &vitaslop_runtime::link::LinkedProgram,
         host: H,
@@ -1109,8 +1147,10 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
                 p.lost_to[transpiler::promote::Ender::Exit as usize],
             );
         }
+        Self::log_compile_memory("validating the wasm module");
         wasmparser::validate(&built.artifact.wasm)
             .map_err(|e| RunError::Wasm(format!("invalid module: {e}")))?;
+        Self::log_compile_memory("Cranelift compile starting");
         let module = Module::from_binary(&engine, &built.artifact.wasm)?;
         let layout = crate::compile_cache::Layout {
             funcs: built.artifact.funcs.iter().map(|f| f.addr).collect(),
@@ -1132,6 +1172,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         );
         if let Some(e) = &cache_entry {
             e.store(&module, &layout);
+            Self::log_compile_memory("cache stored");
         }
         (module, layout)
         };

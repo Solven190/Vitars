@@ -66,6 +66,9 @@ libc = "0.2"
 # once by the Android host crate (`nativeInit`) via `set_java_vm`.
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.22"
+# Bracket lines around the MediaCodec create/configure steps: the video death
+# leaves no other trace, so the decoder's own log has to name the step it died in.
+tracing = { workspace = true }
 
 # --- Web: WebCodecs -----------------------------------------------------------
 # `VideoDecoder` is declared by hand in `backend/web.rs` rather than taken from

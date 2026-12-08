@@ -159,11 +159,16 @@ pub(super) fn libc_gettimeofday(ctx: &mut GuestCtx, st: &mut VitaState, tv: Ptr,
 ///
 /// The fatal message carries the last serviced calls before the abort (the abort call
 /// itself excluded): the deciding call is what the next fix needs.
-pub(super) fn call_abort_handler(_ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+pub(super) fn call_abort_handler(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    let lr = ctx.regs[14];
     let mut message = String::from(
         "sceKernelCallAbortHandler: the guest called abort() - the title itself decided \
          it cannot continue. Look at what it printed or asserted just before this.",
     );
+    // The abort's own address: the return address into the handler's caller, with
+    // the module it lands in and the guest return trail. That address is inside the
+    // libc abort() that called the handler, not the title's abort() call site itself.
+    message.push_str(&super::caller_context(ctx, st));
     // Dispatch records each call before its handler runs, so the trace tail is the
     // abort call itself: drop it, then list the calls that decided the abort.
     let trace = &st.capture.trace;
@@ -184,7 +189,7 @@ pub(super) fn call_abort_handler(_ctx: &mut GuestCtx, st: &mut VitaState) -> Svc
         crate::fault::FaultKind::GuestAbort,
         st.current_thread() as u32,
         Some(st.cur_frame()),
-        "?".to_string(),
+        format!("{lr:#010x}"),
         first,
     );
     SvcOutcome::Fatal(message)

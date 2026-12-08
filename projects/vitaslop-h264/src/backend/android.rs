@@ -67,6 +67,14 @@ impl Codec {
     /// Create the decoder for `mime`, e.g. "video/avc".
     fn create(mime: &str, hardware: bool, low_latency: bool) -> Result<Self> {
         with_env(|env| {
+            tracing::info!(
+                target: "vitaslop::status",
+                thread = std::thread::current().name().unwrap_or("?"),
+                %mime,
+                hardware,
+                low_latency,
+                "MediaCodec: creating video decoder",
+            );
             let codec_raw = match select_decoder(env, mime, hardware, low_latency) {
                 Some(name) => match create_by_codec_name(env, &name) {
                     Ok(raw) => raw,
@@ -99,6 +107,12 @@ impl Codec {
             let info = env
                 .new_global_ref(info_obj)
                 .map_err(|e| jni_err("new_global_ref BufferInfo", env, e))?;
+            tracing::info!(
+                target: "vitaslop::status",
+                thread = std::thread::current().name().unwrap_or("?"),
+                %name,
+                "MediaCodec: video decoder created",
+            );
             Ok(Codec { codec, info, name })
         })
     }
