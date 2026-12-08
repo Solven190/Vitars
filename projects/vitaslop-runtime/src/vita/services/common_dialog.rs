@@ -210,6 +210,11 @@ pub(in crate::vita) fn ime_dialog_init(ctx: &mut GuestCtx, st: &mut VitaState) {
         ctx.ret(DIALOG_ERROR_IME_IN_USE);
         return;
     }
+    // The whole SceImeDialogParam must lie in guest memory.
+    if ctx.read_bytes(param, 0xA8).len() != 0xA8 {
+        ctx.ret(IME_DIALOG_ERROR_PARAM);
+        return;
+    }
     let word = |off: u32| ctx.read_u32(param + off);
     if word(0x20) > 1 {
         ctx.ret(IME_DIALOG_ERROR_INVALID_DIALOG_MODE);
@@ -1549,5 +1554,22 @@ mod unnamed_terms_dialog_tests {
         assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_GET_RESULT, 0x400), 0);
         assert_eq!((get32(&b, 0x400), get32(&b, 0x404)), (1, 1));
         assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_TERM, 0), 0);
+    }
+
+    #[test]
+    fn ime_dialog_param_past_guest_memory_is_a_param_error() {
+        let mut st = VitaState::new(0, 0x800, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x800];
+        // Valid fields, but enterLabel at +0x84 falls past the end.
+        put32(&mut b, 0x7AC, 8);
+        put32(&mut b, 0x7B4, 0x300);
+        for param in [0x780, 0x800, 0xFFFF_FF00] {
+            assert_eq!(
+                call(&mut st, &mut b, sv::IME_DIALOG_INIT, param),
+                0x8010_2001,
+                "param {param:#x}"
+            );
+            assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_GET_STATUS, 0), 0);
+        }
     }
 }

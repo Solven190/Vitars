@@ -12,6 +12,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.util.zip.ZipEntry
 import java.util.zip.ZipException
 import java.util.zip.ZipFile
@@ -220,6 +221,11 @@ private const val SAVE_FORMAT = 1
 private const val MAX_SAVE_ENTRIES = 100_000
 private const val MAX_SAVE_ENTRY_NAME = 4096
 private const val MAX_SAVE_SIDECAR_BYTES = 16L * 1024 * 1024
+private const val ZIP_LOCAL_SIGNATURE = 0x04034B50L
+private const val ZIP_CENTRAL_SIGNATURE = 0x02014B50L
+private const val ZIP_EOCD_SIGNATURE = 0x06054B50L
+private const val ZIP64_SENTINEL = 0xFFFFFFFFL
+private const val ZIP_ALLOWED_FLAGS = 0x080E
 
 // One lock for all save operations.
 private val saveLock = Any()
@@ -266,9 +272,10 @@ private fun syncSaveDirectory(dir: File) {
     }
 }
 
-// Validate a picked container the way the runtime restores one: a readable
-// zip, confined entry paths, no duplicates, and every guest file, directory,
-// stat and slot on a persisted mount (savedata or ux0:). Anything else is
+// Validate a picked container the way the runtime restores one: a raw zip
+// structure both readers parse the same way, confined entry paths, no
+// duplicates, and every guest file, directory, stat and slot on a persisted
+// mount (savedata or ux0:). Anything else is
 // refused whole, before the stored save is touched. Unknown entries are
 // allowed so a newer container still imports, as the runtime allows.
 private fun validateSaveContainer(file: File, titleId: String) {
@@ -277,6 +284,7 @@ private fun validateSaveContainer(file: File, titleId: String) {
     val seenNames = mutableSetOf<String>()
     val seenKeys = mutableSetOf<String>()
     var recognised = 0
+    val rawEntries = validateRawZipStructure(file)
     try {
         ZipFile(file).use { zip ->
             val entries = zip.entries()
@@ -285,7 +293,14 @@ private fun validateSaveContainer(file: File, titleId: String) {
                 val entry = entries.nextElement()
                 count++
                 if (count > MAX_SAVE_ENTRIES) invalid()
+                val rawEntry = rawEntries.getOrNull(count - 1) ?: invalid()
                 val name = entry.name
+                if (
+                    name != rawEntry.name || entry.method != rawEntry.method ||
+                    entry.crc != rawEntry.crc ||
+                    entry.compressedSize != rawEntry.compressedSize ||
+                    entry.size != rawEntry.uncompressedSize
+                ) invalid()
                 if (name.length > MAX_SAVE_ENTRY_NAME) invalid()
                 if (entry.method != ZipEntry.STORED && entry.method != ZipEntry.DEFLATED) invalid()
                 if (!seenNames.add(name)) invalid()
@@ -308,6 +323,7 @@ private fun validateSaveContainer(file: File, titleId: String) {
                     name == "safememory.bin" -> recognised++
                 }
             }
+            if (count != rawEntries.size) invalid()
         }
     } catch (e: SaveImportException) {
         throw e
@@ -334,6 +350,188 @@ private fun validateSaveContainer(file: File, titleId: String) {
     sidecars["slots.bin"]?.let { validateSlots(it) }
     sidecars["trophies.bin"]?.let { validateTrophies(it) }
 }
+
+// Raw zip entry: the central directory fields both readers must agree on.
+private class RawZipEntry(
+    val name: String,
+    val method: Int,
+    val crc: Long,
+    val compressedSize: Long,
+    val uncompressedSize: Long,
+    val localOffset: Long,
+    val dataEnd: Long
+)
+
+// Raw zip structure: absolute offsets from the first byte, a central
+// directory ending where the end record starts, and no zip64, prefix,
+// symlink, overlap or out-of-bounds entry. The runtime reads the same
+// offsets and fields, so anything it would refuse is refused here first.
+private fun validateRawZipStructure(file: File): List<RawZipEntry> {
+    fun invalid(): Nothing = throw SaveImportException(wrongTitle = false)
+    return try {
+        RandomAccessFile(file, "r").use { zip ->
+            fun readBytesAt(offset: Long, length: Int): ByteArray {
+                val bytes = ByteArray(length)
+                zip.seek(offset)
+                zip.readFully(bytes)
+                return bytes
+            }
+
+            val fileLength = zip.length()
+            if (fileLength < 22) invalid()
+            val tailLength = minOf(fileLength, 22L + 0xFFFFL).toInt()
+            val tailOffset = fileLength - tailLength
+            val tail = readBytesAt(tailOffset, tailLength)
+            var eocdIndex = -1
+            for (index in tailLength - 22 downTo 0) {
+                if (zipU32(tail, index) == ZIP_EOCD_SIGNATURE) {
+                    eocdIndex = index
+                    break
+                }
+            }
+            if (eocdIndex < 0) invalid()
+            val eocdOffset = tailOffset + eocdIndex
+            if (eocdOffset + 22 + zipU16(tail, eocdIndex + 20) != fileLength) invalid()
+            val totalEntries = zipU16(tail, eocdIndex + 10)
+            val centralSize = zipU32(tail, eocdIndex + 12)
+            val centralOffset = zipU32(tail, eocdIndex + 16)
+            if (
+                zipU16(tail, eocdIndex + 4) != 0 ||
+                zipU16(tail, eocdIndex + 6) != 0 ||
+                zipU16(tail, eocdIndex + 8) != totalEntries ||
+                totalEntries == 0xFFFF ||
+                totalEntries > MAX_SAVE_ENTRIES ||
+                centralSize == ZIP64_SENTINEL ||
+                centralOffset == ZIP64_SENTINEL ||
+                centralOffset + centralSize != eocdOffset
+            ) invalid()
+
+            val entries = mutableListOf<RawZipEntry>()
+            val seenNames = mutableSetOf<String>()
+            var cursor = centralOffset
+            repeat(totalEntries) {
+                if (cursor + 46 > eocdOffset) invalid()
+                val central = readBytesAt(cursor, 46)
+                if (zipU32(central, 0) != ZIP_CENTRAL_SIGNATURE) invalid()
+                val versionNeeded = zipU16(central, 6)
+                val flags = zipU16(central, 8)
+                val method = zipU16(central, 10)
+                val crc = zipU32(central, 16)
+                val compressedSize = zipU32(central, 20)
+                val uncompressedSize = zipU32(central, 24)
+                val nameLength = zipU16(central, 28)
+                val extraLength = zipU16(central, 30)
+                val commentLength = zipU16(central, 32)
+                val diskStart = zipU16(central, 34)
+                val externalAttrs = zipU32(central, 38)
+                val localOffset = zipU32(central, 42)
+                if (
+                    versionNeeded > 20 ||
+                    (flags and ZIP_ALLOWED_FLAGS.inv()) != 0 ||
+                    (method != ZipEntry.STORED && method != ZipEntry.DEFLATED) ||
+                    diskStart != 0 ||
+                    compressedSize == ZIP64_SENTINEL ||
+                    uncompressedSize == ZIP64_SENTINEL ||
+                    localOffset == ZIP64_SENTINEL ||
+                    ((externalAttrs ushr 16) and 0xF000L) == 0xA000L ||
+                    nameLength == 0 ||
+                    (method == ZipEntry.STORED && compressedSize != uncompressedSize)
+                ) invalid()
+                val recordEnd = cursor + 46 + nameLength + extraLength + commentLength
+                if (recordEnd > eocdOffset) invalid()
+                val nameBytes = readBytesAt(cursor + 46, nameLength)
+                val name = String(nameBytes, Charsets.UTF_8)
+                if (!name.toByteArray(Charsets.UTF_8).contentEquals(nameBytes)) invalid()
+                if (!seenNames.add(name)) invalid()
+                if (name.endsWith("/") && (uncompressedSize != 0L || crc != 0L)) invalid()
+                validateZipExtraFields(readBytesAt(cursor + 46 + nameLength, extraLength))
+
+                if (localOffset + 30 > centralOffset) invalid()
+                val local = readBytesAt(localOffset, 30)
+                if (zipU32(local, 0) != ZIP_LOCAL_SIGNATURE) invalid()
+                val localNameLength = zipU16(local, 26)
+                val localExtraLength = zipU16(local, 28)
+                val dataOffset = localOffset + 30 + localNameLength + localExtraLength
+                val localCrc = zipU32(local, 14)
+                val localCompressedSize = zipU32(local, 18)
+                val localUncompressedSize = zipU32(local, 22)
+                if (
+                    zipU16(local, 4) > 20 ||
+                    zipU16(local, 6) != flags ||
+                    zipU16(local, 8) != method ||
+                    localCompressedSize == ZIP64_SENTINEL ||
+                    localUncompressedSize == ZIP64_SENTINEL ||
+                    dataOffset > centralOffset ||
+                    compressedSize > centralOffset - dataOffset
+                ) invalid()
+                if (!readBytesAt(localOffset + 30, localNameLength).contentEquals(nameBytes)) {
+                    invalid()
+                }
+                validateZipExtraFields(
+                    readBytesAt(localOffset + 30 + localNameLength, localExtraLength)
+                )
+                if ((flags and 0x0008) == 0) {
+                    if (
+                        localCrc != crc || localCompressedSize != compressedSize ||
+                        localUncompressedSize != uncompressedSize
+                    ) invalid()
+                } else if (
+                    (localCrc != 0L && localCrc != crc) ||
+                    (localCompressedSize != 0L && localCompressedSize != compressedSize) ||
+                    (localUncompressedSize != 0L && localUncompressedSize != uncompressedSize)
+                ) invalid()
+                entries.add(
+                    RawZipEntry(
+                        name = name,
+                        method = method,
+                        crc = crc,
+                        compressedSize = compressedSize,
+                        uncompressedSize = uncompressedSize,
+                        localOffset = localOffset,
+                        dataEnd = dataOffset + compressedSize
+                    )
+                )
+                cursor = recordEnd
+            }
+            if (cursor != eocdOffset) invalid()
+            if (entries.isNotEmpty()) {
+                if (entries.minOf { it.localOffset } != 0L) invalid()
+                val byOffset = entries.sortedBy { it.localOffset }
+                for (index in 1 until byOffset.size) {
+                    if (byOffset[index].localOffset < byOffset[index - 1].dataEnd) invalid()
+                }
+            }
+            entries
+        }
+    } catch (e: SaveImportException) {
+        throw e
+    } catch (e: IOException) {
+        invalid()
+    }
+}
+
+// Extra fields: well-formed, and never the zip64 field.
+private fun validateZipExtraFields(extra: ByteArray) {
+    var at = 0
+    while (at < extra.size) {
+        if (extra.size - at < 4) throw SaveImportException(wrongTitle = false)
+        val id = zipU16(extra, at)
+        val size = zipU16(extra, at + 2)
+        if (id == 0x0001 || size > extra.size - at - 4) {
+            throw SaveImportException(wrongTitle = false)
+        }
+        at += 4 + size
+    }
+}
+
+private fun zipU16(bytes: ByteArray, offset: Int): Int =
+    (bytes[offset].toInt() and 0xFF) or ((bytes[offset + 1].toInt() and 0xFF) shl 8)
+
+private fun zipU32(bytes: ByteArray, offset: Int): Long =
+    (bytes[offset].toLong() and 0xFFL) or
+        ((bytes[offset + 1].toLong() and 0xFFL) shl 8) or
+        ((bytes[offset + 2].toLong() and 0xFFL) shl 16) or
+        ((bytes[offset + 3].toLong() and 0xFFL) shl 24)
 
 private val SAVE_SIDECARS = setOf(
     "README.txt", "dirs.txt", "originals.txt", "stats.bin", "slots.bin", "trophies.bin"

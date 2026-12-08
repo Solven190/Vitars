@@ -173,6 +173,10 @@ fn open_in(ctx: &mut GuestCtx, st: &mut VitaState, p: Ptr) -> i32 {
         return ERROR_INVALID_POINTER;
     }
     let a = p.addr();
+    // The whole SceImeParam must lie in guest memory.
+    if ctx.read_bytes(a, 0x40).len() != 0x40 {
+        return ERROR_INVALID_PARAM;
+    }
     let word = |off: u32| ctx.read_u32(a + off);
     let languages = u64::from(word(param::SUPPORTED_LANGUAGES))
         | (u64::from(word(param::SUPPORTED_LANGUAGES + 4)) << 32);
@@ -646,6 +650,8 @@ mod tests {
     fn open_checks_its_parameters() {
         let mut r = Run::new(vec![]);
         assert_eq!(r.call(open, &[0]), ERROR_INVALID_POINTER);
+        assert_eq!(r.call(open, &[MEM as u32 - 0x20]), ERROR_INVALID_PARAM);
+        assert_eq!(r.call(open, &[0xFFFF_FF00]), ERROR_INVALID_PARAM);
         r.param(0);
         r.put(PARAM + param::TYPE, 6);
         assert_eq!(r.call(open, &[PARAM]), ERROR_INVALID_TYPE);

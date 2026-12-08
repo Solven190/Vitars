@@ -2,7 +2,7 @@
 
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use vitaslop_runtime::world::{ImeDialogAnswer, TextKey};
@@ -51,21 +51,44 @@ pub enum ImeSessionKind {
 pub struct SharedInput {
     ctrl: Mutex<CtrlFrame>,
     touch: Mutex<[TouchFrame; 2]>,
-    text: Mutex<Vec<TextKey>>,
+    ime: Mutex<ImeState>,
+}
+
+/// Guest text-entry state under one lock, so checking a session and
+/// admitting its answer or keys cannot be split by a session change.
+#[derive(Default)]
+struct ImeState {
     /// 0 while no guest text entry is open, else its session generation.
-    ime_generation: AtomicU64,
+    generation: u64,
     /// Which text entry the open session is, so a submission routes to the
     /// dialog's answer slot or the keyboard's key queue.
-    ime_kind: Mutex<Option<ImeSessionKind>>,
+    kind: Option<ImeSessionKind>,
     /// The runtime's own count of the open entry, so a reopen within one
     /// run chunk still gets a fresh generation.
-    ime_runtime_session: Mutex<u64>,
+    runtime_session: u64,
     /// The person's answer to the open `sceImeDialog`, taken by the guest
     /// thread through `World::poll_ime_dialog`.
-    ime_dialog_answer: Mutex<Option<ImeDialogAnswer>>,
+    dialog_answer: Option<ImeDialogAnswer>,
+    /// Keys queued for the guest keyboard's next `sceImeUpdate`.
+    text: Vec<TextKey>,
     /// Sessions opened so far; only ever grows, so a generation is never
     /// reused across titles or a `sceAppMgrLoadExec` reboot.
-    ime_sessions: AtomicU64,
+    sessions: u64,
+}
+
+impl ImeState {
+    /// Queue keys for the guest keyboard's next `sceImeUpdate`, as one batch
+    /// so a submission is never split across updates.
+    fn push_text(&mut self, keys: &[TextKey]) {
+        let overflow = (self.text.len() + keys.len())
+            .saturating_sub(TEXT_QUEUE_MAX)
+            .min(self.text.len());
+        if overflow > 0 {
+            self.text.drain(..overflow);
+        }
+        self.text
+            .extend_from_slice(&keys[..keys.len().min(TEXT_QUEUE_MAX)]);
+    }
 }
 
 impl Default for SharedInput {
@@ -73,12 +96,7 @@ impl Default for SharedInput {
         SharedInput {
             ctrl: Mutex::new(CtrlFrame::default()),
             touch: Mutex::new([TouchFrame::default(); 2]),
-            text: Mutex::new(Vec::new()),
-            ime_generation: AtomicU64::new(0),
-            ime_kind: Mutex::new(None),
-            ime_runtime_session: Mutex::new(0),
-            ime_dialog_answer: Mutex::new(None),
-            ime_sessions: AtomicU64::new(0),
+            ime: Mutex::new(ImeState::default()),
         }
     }
 }
@@ -107,18 +125,8 @@ impl SharedInput {
         }
     }
 
-    /// Queue keys for the guest keyboard's next `sceImeUpdate`, as one batch
-    /// so a submission is never split across updates.
-    fn push_text(&self, keys: &[TextKey]) {
-        if let Ok(mut queue) = self.text.lock() {
-            let overflow = (queue.len() + keys.len())
-                .saturating_sub(TEXT_QUEUE_MAX)
-                .min(queue.len());
-            if overflow > 0 {
-                queue.drain(..overflow);
-            }
-            queue.extend_from_slice(&keys[..keys.len().min(TEXT_QUEUE_MAX)]);
-        }
+    fn lock_ime(&self) -> MutexGuard<'_, ImeState> {
+        self.ime.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Submit a whole text entry to the guest keyboard session the dialog
@@ -126,21 +134,23 @@ impl SharedInput {
     /// has since closed or been replaced is dropped, so a stale entry can
     /// never land in the next field the guest asks about.
     pub fn submit_text(&self, generation: u64, text: &str) {
-        if generation == 0 || generation != self.ime_generation() {
+        if generation == 0 {
             return;
         }
-        match self.ime_kind() {
+        let mut ime = self.lock_ime();
+        if generation != ime.generation {
+            return;
+        }
+        match ime.kind {
             Some(ImeSessionKind::Dialog) => {
                 let text: String = text
                     .chars()
                     .filter(|c| !c.is_control())
                     .take(IME_MAX_TEXT)
                     .collect();
-                if let Ok(mut answer) = self.ime_dialog_answer.lock() {
-                    *answer = Some(ImeDialogAnswer::Submitted(text));
-                }
+                ime.dialog_answer = Some(ImeDialogAnswer::Submitted(text));
             }
-            Some(ImeSessionKind::Keyboard) => self.push_text(&submit_keys(text)),
+            Some(ImeSessionKind::Keyboard) => ime.push_text(&submit_keys(text)),
             None => {}
         }
     }
@@ -148,62 +158,50 @@ impl SharedInput {
     /// Cancel guest text entry for that session: the dialog reports CLOSE;
     /// the keyboard sees Escape as `PRESS_CLOSE`.
     pub fn cancel_text(&self, generation: u64) {
-        if generation == 0 || generation != self.ime_generation() {
+        if generation == 0 {
             return;
         }
-        match self.ime_kind() {
+        let mut ime = self.lock_ime();
+        if generation != ime.generation {
+            return;
+        }
+        match ime.kind {
             Some(ImeSessionKind::Dialog) => {
-                if let Ok(mut answer) = self.ime_dialog_answer.lock() {
-                    *answer = Some(ImeDialogAnswer::Canceled);
-                }
+                ime.dialog_answer = Some(ImeDialogAnswer::Canceled);
             }
-            Some(ImeSessionKind::Keyboard) => self.push_text(&[TextKey::Escape]),
+            Some(ImeSessionKind::Keyboard) => ime.push_text(&[TextKey::Escape]),
             None => {}
         }
-    }
-
-    fn ime_kind(&self) -> Option<ImeSessionKind> {
-        self.ime_kind.lock().ok().and_then(|kind| *kind)
     }
 
     /// Record which guest text entry is open after a run chunk. A fresh
     /// opening gets the next generation; staying open keeps it, so Kotlin
     /// can tell a reopened entry from the one it already dismissed. The
     /// keyboard giving way to the dialog (or the reverse) within one chunk
-    /// is a fresh opening too, and an answer queued for the entry that
-    /// closed is dropped with it.
+    /// is a fresh opening too, and an answer or keys queued for the entry
+    /// that closed are dropped with it.
     pub fn set_ime_session(&self, kind: Option<ImeSessionKind>, runtime_session: u64) {
-        let previous = self.ime_kind();
-        let previous_session = self
-            .ime_runtime_session
-            .lock()
-            .map(|session| *session)
-            .unwrap_or(0);
-        let fresh = kind != previous || (kind.is_some() && runtime_session != previous_session);
-        if let Ok(mut session) = self.ime_runtime_session.lock() {
-            *session = runtime_session;
-        }
+        let mut ime = self.lock_ime();
+        let fresh = kind != ime.kind || (kind.is_some() && runtime_session != ime.runtime_session);
+        ime.runtime_session = runtime_session;
         if fresh {
-            if let Ok(mut answer) = self.ime_dialog_answer.lock() {
-                *answer = None;
-            }
-            if let Ok(mut current) = self.ime_kind.lock() {
-                *current = kind;
-            }
+            ime.dialog_answer = None;
+            ime.text.clear();
+            ime.kind = kind;
         }
         match kind {
-            Some(_) if fresh || self.ime_generation() == 0 => {
-                let generation = self.ime_sessions.fetch_add(1, Ordering::AcqRel) + 1;
-                self.ime_generation.store(generation, Ordering::Release);
+            Some(_) if fresh || ime.generation == 0 => {
+                ime.sessions = ime.sessions.wrapping_add(1);
+                ime.generation = ime.sessions;
             }
             Some(_) => {}
-            None => self.ime_generation.store(0, Ordering::Release),
+            None => ime.generation = 0,
         }
     }
 
     /// The guest keyboard's session generation, 0 while it is closed.
     pub fn ime_generation(&self) -> u64 {
-        self.ime_generation.load(Ordering::Acquire)
+        self.lock_ime().generation
     }
 
     /// Zero pad and touch state, back to neutral sticks and no touches, and
@@ -217,19 +215,12 @@ impl SharedInput {
         if let Ok(mut touch) = self.touch.lock() {
             *touch = [TouchFrame::default(); 2];
         }
-        if let Ok(mut text) = self.text.lock() {
-            text.clear();
-        }
-        self.ime_generation.store(0, Ordering::Release);
-        if let Ok(mut kind) = self.ime_kind.lock() {
-            *kind = None;
-        }
-        if let Ok(mut answer) = self.ime_dialog_answer.lock() {
-            *answer = None;
-        }
-        if let Ok(mut session) = self.ime_runtime_session.lock() {
-            *session = 0;
-        }
+        let mut ime = self.lock_ime();
+        ime.text.clear();
+        ime.generation = 0;
+        ime.kind = None;
+        ime.dialog_answer = None;
+        ime.runtime_session = 0;
     }
 }
 
@@ -300,19 +291,11 @@ impl World for AndroidWorld {
     }
 
     fn poll_text(&mut self) -> Vec<TextKey> {
-        self.input
-            .text
-            .lock()
-            .map(|mut queue| std::mem::take(&mut *queue))
-            .unwrap_or_default()
+        std::mem::take(&mut self.input.lock_ime().text)
     }
 
     fn poll_ime_dialog(&mut self) -> Option<ImeDialogAnswer> {
-        self.input
-            .ime_dialog_answer
-            .lock()
-            .ok()
-            .and_then(|mut answer| answer.take())
+        self.input.lock_ime().dialog_answer.take()
     }
 
     fn fill_random(&mut self, buf: &mut [u8]) {
@@ -435,5 +418,94 @@ mod tests {
         let keyboard = input.ime_generation();
         input.set_ime_session(Some(ImeSessionKind::Dialog), 1);
         assert_ne!(input.ime_generation(), keyboard);
+    }
+
+    #[test]
+    fn a_stale_answer_or_keys_cannot_cross_a_session_change() {
+        fn race<A, B>(first: A, second: B)
+        where
+            A: FnOnce() + Send + 'static,
+            B: FnOnce() + Send + 'static,
+        {
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let first_barrier = barrier.clone();
+            let first = std::thread::spawn(move || {
+                first_barrier.wait();
+                first();
+            });
+            let second = std::thread::spawn(move || {
+                barrier.wait();
+                second();
+            });
+            first.join().unwrap();
+            second.join().unwrap();
+        }
+
+        for iteration in 0..128 {
+            let cancel = iteration % 2 == 1;
+
+            // Whichever side wins, the old dialog's answer is either
+            // dropped as stale or cleared by the fresh session.
+            let input = Arc::new(SharedInput::default());
+            let mut world = AndroidWorld::new(input.clone());
+            input.set_ime_session(Some(ImeSessionKind::Dialog), 1);
+            let generation = input.ime_generation();
+            let answer_input = input.clone();
+            let reopen_input = input.clone();
+            race(
+                move || {
+                    if cancel {
+                        answer_input.cancel_text(generation);
+                    } else {
+                        answer_input.submit_text(generation, "stale");
+                    }
+                },
+                move || reopen_input.set_ime_session(Some(ImeSessionKind::Dialog), 2),
+            );
+            assert_ne!(input.ime_generation(), generation);
+            assert_eq!(world.poll_ime_dialog(), None);
+
+            // The same holds for keyboard keys racing a clear, checked
+            // after the next keyboard session opens.
+            let input = Arc::new(SharedInput::default());
+            let mut world = AndroidWorld::new(input.clone());
+            input.set_ime_session(Some(ImeSessionKind::Keyboard), 1);
+            let generation = input.ime_generation();
+            let keys_input = input.clone();
+            let clear_input = input.clone();
+            race(
+                move || {
+                    if cancel {
+                        keys_input.cancel_text(generation);
+                    } else {
+                        keys_input.submit_text(generation, "stale");
+                    }
+                },
+                move || clear_input.clear(),
+            );
+            input.set_ime_session(Some(ImeSessionKind::Keyboard), 1);
+            assert!(world.poll_text().is_empty());
+
+            // Keyboard keys racing a reopen in the same chunk are dropped
+            // with the old session, not typed into the new field.
+            let input = Arc::new(SharedInput::default());
+            let mut world = AndroidWorld::new(input.clone());
+            input.set_ime_session(Some(ImeSessionKind::Keyboard), 1);
+            let generation = input.ime_generation();
+            let keys_input = input.clone();
+            let reopen_input = input.clone();
+            race(
+                move || {
+                    if cancel {
+                        keys_input.cancel_text(generation);
+                    } else {
+                        keys_input.submit_text(generation, "stale");
+                    }
+                },
+                move || reopen_input.set_ime_session(Some(ImeSessionKind::Keyboard), 2),
+            );
+            assert_ne!(input.ime_generation(), generation);
+            assert!(world.poll_text().is_empty());
+        }
     }
 }

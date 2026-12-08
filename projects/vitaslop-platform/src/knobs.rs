@@ -737,6 +737,9 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITASLOP_PIPELINE_DEFER_MAX_MS",
     // One status line per pipeline built, with its baked state - `gpu::log_pipe`.
     "VITASLOP_PIPE_LOG",
+    // `0`: unresolved variable imports stay unbound instead of bound to a poison address
+    // that traps on first access (`vitaslop-runtime` link.rs).
+    "VITASLOP_POISON_UNRESOLVED_VARS",
     // `0`: the renderer's buffer pool charges a buffer its own size against its cap (so tiny
     // buffers never reach it) and the stencil row copy creates its parameter block fresh every
     // time instead of taking one from the pool. See `BufferPool::charge`.
