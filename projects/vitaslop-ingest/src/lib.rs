@@ -122,6 +122,28 @@ mod detect_tests {
     use super::*;
 
     #[test]
+    fn relative_paths_are_confined() {
+        for path in ["eboot.bin", "sce_sys/param.sfo", "data/a..b/file"] {
+            assert!(validate_relative_path(path).is_ok(), "{path}");
+        }
+        for path in [
+            "",
+            "/etc/passwd",
+            "../outside",
+            "a/../../outside",
+            "a//b",
+            "a/./b",
+            "a\\b",
+            "a/",
+        ] {
+            assert!(
+                matches!(validate_relative_path(path), Err(Error::UnsafePath(_))),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
     fn detects_pfs_root_in_zip() {
         let Some(path) = std::env::var_os("VITASLOP_GAME_ZIP") else {
             return;
@@ -184,6 +206,29 @@ pub enum Error {
     /// The source could not be read or the sink could not be written (streaming
     /// ingest); carries the platform's own message.
     Io(String),
+    /// A container named a path that cannot be filed below the destination.
+    UnsafePath(String),
+    /// The caller cancelled the import.
+    Cancelled,
+}
+
+/// Whether `path` is a plain relative file path below an import destination.
+/// Container paths are untrusted: absolute paths, parent components, empty
+/// components, backslashes and NUL bytes are refused rather than rewritten.
+pub fn validate_relative_path(path: &str) -> Result<(), Error> {
+    let unsafe_path = || Error::UnsafePath(path.to_string());
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(unsafe_path());
+    }
+    Ok(())
 }
 
 impl core::fmt::Display for Error {
@@ -196,6 +241,8 @@ impl core::fmt::Display for Error {
             Error::IntegrityCheck(w) => write!(f, "integrity check failed: {w}"),
             Error::MissingKey(w) => write!(f, "missing key: {w}"),
             Error::Io(w) => write!(f, "i/o: {w}"),
+            Error::UnsafePath(p) => write!(f, "unsafe path in container: {p:?}"),
+            Error::Cancelled => write!(f, "import cancelled"),
         }
     }
 }

@@ -541,10 +541,7 @@ fn native_boot(
     }
     let mut state = lock_bridge();
     if state.boot_epoch != epoch {
-        set_error(
-            &mut state,
-            "nativeBoot: shutdown during boot".to_string(),
-        );
+        set_error(&mut state, "nativeBoot: shutdown during boot".to_string());
         return jboolean::from(false);
     }
     if state.sched.is_some() {
@@ -734,7 +731,9 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
         let renderer = state.renderer.clone();
         state.booting.store(true, Ordering::Release);
         state.summary_emitted = false;
-        Some((path, game_dir, version, save_root, files_dir, input, audio_ring, renderer))
+        Some((
+            path, game_dir, version, save_root, files_dir, input, audio_ring, renderer,
+        ))
     };
     let Some((path, game_dir, version, save_root, files_dir, input, audio_ring, renderer)) =
         load_exec
@@ -851,12 +850,7 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePrese
     })
 }
 
-fn native_present(
-    mut env: EnvUnowned,
-    surface: JObject,
-    width: jint,
-    height: jint,
-) -> jboolean {
+fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: jint) -> jboolean {
     let (sched, renderer, scaling, epoch) = {
         let mut state = lock_bridge();
         match state.sched.clone() {
@@ -1149,7 +1143,10 @@ fn native_resume() {
     let state = lock_bridge();
     state.paused.store(false, Ordering::Release);
     if let Some(sched) = state.sched.as_ref() {
-        sched.lock().unwrap_or_else(|e| e.into_inner()).resume_guest();
+        sched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resume_guest();
     }
 }
 
@@ -1402,19 +1399,67 @@ fn native_import(source: String, work: String, root: String) -> String {
         std::path::Path::new(&root),
     );
     match result {
-        Ok(imported) => {
-            serde_json::json!({
-                "titleId": imported.title_id,
-                "title": imported.title,
-                "appVersion": imported.app_version,
-                "bytes": imported.bytes,
-            })
-            .to_string()
-        }
+        Ok(imported) => serde_json::json!({
+            "titleId": imported.title_id,
+            "title": imported.title,
+            "appVersion": imported.app_version,
+            "bytes": imported.bytes,
+        })
+        .to_string(),
         Err(message) => {
             let mut state = lock_bridge();
             set_error(&mut state, format!("import: {message}"));
             String::new()
         }
     }
+}
+
+/// Ask the running import to stop at its next chunk.
+///
+/// # Safety
+///
+/// Called by the JVM through JNI with valid arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeCancelImport(
+    _env: EnvUnowned,
+    _class: JClass,
+) {
+    guard("nativeCancelImport", (), import::cancel_import);
+}
+
+/// Import progress as JSON `{"stage","done","total","active"}`.
+///
+/// # Safety
+///
+/// Called by the JVM through JNI with valid arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeImportProgress<
+    'local,
+>(
+    env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    guard_string("nativeImportProgress", env, || {
+        let (stage, done, total, active) = import::import_progress();
+        serde_json::json!({
+            "stage": stage,
+            "done": done,
+            "total": total,
+            "active": active,
+        })
+        .to_string()
+    })
+}
+
+/// Clear a cancellation left by a previous import attempt.
+///
+/// # Safety
+///
+/// Called by the JVM through JNI with valid arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeClearImportCancel(
+    _env: EnvUnowned,
+    _class: JClass,
+) {
+    guard("nativeClearImportCancel", (), import::clear_import_cancel);
 }

@@ -25,7 +25,13 @@ class LibraryStore(private val filesDir: File) {
         return dir
     }
 
-    fun gameDir(titleId: String): File = File(libraryDir(), titleId)
+    fun gameDir(titleId: String): File {
+        require(
+            titleId.length in 1..64 &&
+                titleId.all { it.isLetterOrDigit() && it.code < 128 || it == '_' || it == '-' }
+        ) { "invalid title id" }
+        return File(libraryDir(), titleId)
+    }
 
     fun saveRoot(): File {
         val dir = File(filesDir, "saves")
@@ -38,7 +44,7 @@ class LibraryStore(private val filesDir: File) {
         val out = mutableListOf<TitleInfo>()
         val children = dir.listFiles() ?: return out
         for (child in children.sortedBy { it.name }) {
-            if (!child.isDirectory) continue
+            if (!child.isDirectory || child.name.startsWith(".")) continue
             val meta = File(child, "meta.json")
             val manifest = File(child, "vitaslop-dump.txt")
             val hasManifest = manifest.exists() && manifest.length() > 0
@@ -64,12 +70,17 @@ class LibraryStore(private val filesDir: File) {
 
     fun addTitle(titleId: String, title: String, appVersion: String = "", bytes: Long = 0): TitleInfo {
         val dir = gameDir(titleId)
-        if (!dir.exists()) dir.mkdirs()
+        require(dir.isDirectory) { "imported title directory is missing" }
+        val existing = try {
+            gson.fromJson(File(dir, "meta.json").readText(), TitleInfo::class.java)
+        } catch (e: Exception) {
+            null
+        }
         val info = TitleInfo(
             titleId = titleId,
-            title = title,
-            appVersion = appVersion,
-            bytes = bytes
+            title = title.takeIf { it.isNotBlank() && it != titleId } ?: existing?.title ?: title,
+            appVersion = appVersion.ifBlank { existing?.appVersion ?: "" },
+            bytes = if (bytes > 0) bytes else existing?.bytes ?: 0
         )
         writeTextAtomic(File(dir, "meta.json"), gson.toJson(info))
         return info

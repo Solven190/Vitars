@@ -23,6 +23,7 @@
 
 use std::rc::Rc;
 
+use crate::Error;
 use crate::pipeline::GameModule;
 use crate::stream::{ByteSource, DumpSink, Progress, ZipSource};
 
@@ -162,6 +163,13 @@ pub fn plan(
     picked_root: bool,
     game: &GameIndex,
 ) -> Result<Plan, String> {
+    if let Some(path) = paths.iter().find(|path| {
+        path.starts_with(['/', '\\'])
+            || path.contains('\0')
+            || path.split(['/', '\\']).any(|part| part == "..")
+    }) {
+        return Err(format!("unsafe path in overlay: {path:?}"));
+    }
     let split: Vec<Vec<&str>> = paths
         .iter()
         .map(|p| {
@@ -389,7 +397,7 @@ pub fn import(
     picked_root: bool,
     game: &GameIndex,
     sink: &mut dyn DumpSink,
-    progress: &mut dyn FnMut(Progress<'_>),
+    progress: &mut dyn FnMut(Progress<'_>) -> Result<(), Error>,
 ) -> Result<Imported, String> {
     let names = src.list();
     let (src, picked_root): (Rc<dyn ByteSource>, bool) = match names.as_slice() {
@@ -443,7 +451,8 @@ pub fn import(
                 file: from,
                 done,
                 total,
-            });
+            })
+            .map_err(|e| e.to_string())?;
         }
         sink.finish().map_err(|e| format!("{stored}: {e}"))?;
         match target {
@@ -527,6 +536,20 @@ mod tests {
 
     fn targets(plan: &Plan) -> Vec<String> {
         plan.files.iter().map(|(_, t)| t.stored()).collect()
+    }
+
+    #[test]
+    fn traversal_paths_are_refused() {
+        for path in [
+            "data/../../x",
+            "/data/x",
+            "reAddcont/PCSA00000/LABEL01234567890/../../x",
+        ] {
+            assert!(
+                plan(&p(&[path]), "PCSA00000", false, &GameIndex::default()).is_err(),
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -796,7 +819,7 @@ mod tests {
             true,
             &GameIndex::default(),
             &mut sink,
-            &mut |_| {},
+            &mut |_| Ok(()),
         )?;
         Ok((got, sink.files))
     }

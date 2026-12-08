@@ -84,6 +84,14 @@
     <string name="pick">Pick</string>
     <string name="not_picked">Not picked yet</string>
     <string name="importing">Importing...</string>
+    <string name="import_stage_reading">Reading the picked files...</string>
+    <string name="import_stage_copy">Copying into the library...</string>
+    <string name="import_stage_decrypt">Decrypting...</string>
+    <string name="import_stage_unwrap">Preparing the game files...</string>
+    <string name="import_progress">%1$s %2$d%%</string>
+    <string name="import_cancelled">Import cancelled. The installed copy was kept.</string>
+    <string name="import_no_space">Not enough free space for this import. The installed copy was kept.</string>
+    <string name="import_unsafe">This file contains an unsafe path, so the import was refused. The installed copy was kept.</string>
     <string name="import_failed">Import failed.</string>
     <string name="import_pkg_note">Pick the .pkg file, then pick work.bin or paste its zRIF key. A pasted zRIF is used instead of the picked licence file.</string>
     <string name="import_folder_note">The whole folder is copied first, then decrypted into the library.</string>

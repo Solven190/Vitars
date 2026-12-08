@@ -15,6 +15,7 @@
 //! `<home>` is `VITASLOP_HOME`, else the platform's per-user data directory. The
 //! import is the same streaming ingest the browser uses, over `std::fs`.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -23,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use vitaslop_frontend::meta::{AddonMeta, RepatchMeta, TitleMeta};
 use vitaslop_frontend::settings::{self, Settings};
 use vitaslop_ingest::stream::{self, ByteSource, DumpSink};
-use vitaslop_ingest::Error;
+use vitaslop_ingest::{Error, validate_relative_path};
 
 pub fn home() -> PathBuf {
     if let Some(h) = std::env::var_os("VITASLOP_HOME") {
@@ -57,7 +58,11 @@ pub fn repatch_dir(id: &str) -> PathBuf {
     home().join("repatch").join(id)
 }
 pub fn saves_dir(profile: &str) -> PathBuf {
-    home().join("saves").join(if profile.is_empty() { "default" } else { profile })
+    home().join("saves").join(if profile.is_empty() {
+        "default"
+    } else {
+        profile
+    })
 }
 pub fn logs_dir() -> PathBuf {
     home().join("logs")
@@ -77,7 +82,11 @@ pub fn gamedata_path(profile: &str, id: &str) -> PathBuf {
 /// The saved data's size and last write (Unix ms), `None` when the title has saved nothing.
 pub fn gamedata_info(profile: &str, id: &str) -> Option<(u64, u64)> {
     let m = fs::metadata(gamedata_path(profile, id)).ok()?;
-    let modified = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
+    let modified = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64);
     Some((m.len(), modified))
 }
 
@@ -145,7 +154,10 @@ pub fn profiles() -> Vec<String> {
 /// A profile name the browser would accept: letters, digits, `-` and `_`, 1 to 32 of them.
 /// Title ids are the same shape, which is what a bundle's entry names are checked against.
 pub fn valid_profile(name: &str) -> bool {
-    (1..=32).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    (1..=32).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// Every title's saved data in `profile` as one zip of `<TITLE_ID>.zip` entries - the
@@ -153,7 +165,11 @@ pub fn valid_profile(name: &str) -> bool {
 pub fn gamedata_bundle(profile: &str) -> Vec<u8> {
     let entries: Vec<(String, Vec<u8>)> = titles_with_gamedata(profile)
         .into_iter()
-        .filter_map(|id| fs::read(gamedata_path(profile, &id)).ok().map(|b| (format!("{id}.zip"), b)))
+        .filter_map(|id| {
+            fs::read(gamedata_path(profile, &id))
+                .ok()
+                .map(|b| (format!("{id}.zip"), b))
+        })
         .collect();
     vitaslop_ingest::zip::write_zip(&entries)
 }
@@ -164,7 +180,9 @@ pub fn read_gamedata_bundle(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Stri
     let vfs = vitaslop_ingest::zip::read_zip(bytes).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for name in vfs.list() {
-        let Some(id) = name.strip_suffix(".zip").filter(|id| valid_profile(id)) else { continue };
+        let Some(id) = name.strip_suffix(".zip").filter(|id| valid_profile(id)) else {
+            continue;
+        };
         let zip = vfs.read(&name).map_err(|e| e.to_string())?;
         describe_gamedata(&zip).map_err(|e| format!("{name}: {e}"))?;
         out.push((id.to_string(), zip));
@@ -190,7 +208,10 @@ pub fn dir_bytes(dir: &Path) -> u64 {
 // ------------------------------- settings -------------------------------
 
 fn read_json(p: &Path) -> serde_json::Value {
-    fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(serde_json::json!({}))
+    fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(serde_json::json!({}))
 }
 
 pub fn global_settings_value() -> serde_json::Value {
@@ -199,19 +220,28 @@ pub fn global_settings_value() -> serde_json::Value {
 
 pub fn save_global_settings(s: &Settings) -> std::io::Result<()> {
     fs::create_dir_all(home())?;
-    fs::write(home().join("settings.json"), serde_json::to_string_pretty(&s.to_value())?)
+    fs::write(
+        home().join("settings.json"),
+        serde_json::to_string_pretty(&s.to_value())?,
+    )
 }
 
 /// Whether sound is muted - the desktop's form of the web player's mute button, which keeps
 /// its choice in `localStorage` beside (not inside) the shared settings; here it is a file
 /// beside `settings.json`, so the settings schema stays the browser's.
 pub fn muted() -> bool {
-    read_json(&home().join("audio.json")).get("muted").and_then(|v| v.as_bool()).unwrap_or(false)
+    read_json(&home().join("audio.json"))
+        .get("muted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
 }
 
 pub fn save_muted(muted: bool) -> std::io::Result<()> {
     fs::create_dir_all(home())?;
-    fs::write(home().join("audio.json"), serde_json::json!({ "muted": muted }).to_string())
+    fs::write(
+        home().join("audio.json"),
+        serde_json::json!({ "muted": muted }).to_string(),
+    )
 }
 
 /// Where the shell's window was when it last closed, so the next launch opens there. The
@@ -231,7 +261,10 @@ pub fn window_place() -> Option<WindowPlace> {
     let v = read_json(&home().join("window.json"));
     let int = |k: &str| v.get(k).and_then(|n| n.as_i64());
     let flag = |k: &str| v.get(k).and_then(|b| b.as_bool()).unwrap_or(false);
-    let (width, height) = (u32::try_from(int("width")?).ok()?, u32::try_from(int("height")?).ok()?);
+    let (width, height) = (
+        u32::try_from(int("width")?).ok()?,
+        u32::try_from(int("height")?).ok()?,
+    );
     if width == 0 || height == 0 {
         return None;
     }
@@ -298,7 +331,10 @@ pub fn list_titles() -> Vec<TitleMeta> {
 pub fn read_meta(dir: &Path) -> Option<TitleMeta> {
     let s = fs::read_to_string(dir.join("meta.json")).ok()?;
     let m: TitleMeta = serde_json::from_str(&s).ok()?;
-    (dir.file_name().map(|n| n.to_string_lossy() == m.title_id).unwrap_or(false)).then_some(m)
+    (dir.file_name()
+        .map(|n| n.to_string_lossy() == m.title_id)
+        .unwrap_or(false))
+    .then_some(m)
 }
 
 pub fn write_meta(m: &TitleMeta) -> std::io::Result<()> {
@@ -330,11 +366,17 @@ pub fn list_addons(id: &str) -> Vec<AddonMeta> {
         .flatten()
         .flatten()
         .filter_map(|e| {
-            let m: AddonMeta = serde_json::from_str(&fs::read_to_string(e.path().join(ADDON_META)).ok()?).ok()?;
+            let m: AddonMeta =
+                serde_json::from_str(&fs::read_to_string(e.path().join(ADDON_META)).ok()?).ok()?;
             (e.file_name().to_string_lossy() == m.dir && m.title_id == id).then_some(m)
         })
         .collect();
-    out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()).then(a.dir.cmp(&b.dir)));
+    out.sort_by(|a, b| {
+        a.title
+            .to_lowercase()
+            .cmp(&b.title.to_lowercase())
+            .then(a.dir.cmp(&b.dir))
+    });
     out
 }
 
@@ -343,30 +385,53 @@ pub fn remove_addon(id: &str, dir: &str) -> std::io::Result<()> {
     // The name came from the record, but it is joined onto a path: refuse anything that is
     // not a plain add-on directory name.
     if dir.is_empty() || !dir.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("not an add-on name: {dir:?}")));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("not an add-on name: {dir:?}"),
+        ));
     }
     fs::remove_dir_all(addons_dir(id).join(dir))
 }
 
 /// Turn one add-on of `id` on or off. Off keeps every file; the title just does not see it.
 pub fn set_addon_enabled(id: &str, dir: &str, on: bool) -> Result<(), String> {
-    let mut m = list_addons(id).into_iter().find(|a| a.dir == dir).ok_or_else(|| format!("{id} has no add-on {dir}"))?;
+    let mut m = list_addons(id)
+        .into_iter()
+        .find(|a| a.dir == dir)
+        .ok_or_else(|| format!("{id} has no add-on {dir}"))?;
     m.disabled = !on;
     let path = addons_dir(id).join(&m.dir).join(ADDON_META);
-    fs::write(path, serde_json::to_string_pretty(&m).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    fs::write(
+        path,
+        serde_json::to_string_pretty(&m).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Import the add-on `src` holds for title `id` - from the same containers a title comes in.
 /// Refuses a title, and an add-on that belongs to another title. Re-importing one replaces it.
-pub fn import_addon_from(id: &str, src: DirSource, progress: &Arc<Mutex<ImportProgress>>) -> Result<AddonMeta, String> {
-    progress.lock().unwrap().picked = (src.files.len(), src.files.iter().filter_map(|(_, p)| fs::metadata(p).ok()).map(|m| m.len()).sum());
+pub fn import_addon_from(
+    id: &str,
+    src: DirSource,
+    progress: &Arc<Mutex<ImportProgress>>,
+) -> Result<AddonMeta, String> {
+    progress.lock().unwrap().picked = (
+        src.files.len(),
+        src.files
+            .iter()
+            .filter_map(|(_, p)| fs::metadata(p).ok())
+            .map(|m| m.len())
+            .sum(),
+    );
     let src: Rc<dyn ByteSource> = Rc::new(src);
     progress.lock().unwrap().stage = "reading".into();
     let p = stream::probe(src.clone()).map_err(|e| e.to_string())?;
     if !p.is_addcont() {
         return Err(match &p.title_id {
             _ if p.is_update() => p.refused_as_title().unwrap_or_default(),
-            Some(t) if p.category.is_some() => format!("this is not an add-on but a title ({t}) - import it from the library"),
+            Some(t) if p.category.is_some() => {
+                format!("this is not an add-on but a title ({t}) - import it from the library")
+            }
             _ => "this is not an add-on (its param.sfo does not say CATEGORY ac)".into(),
         });
     }
@@ -393,17 +458,23 @@ pub fn import_addon_from(id: &str, src: DirSource, progress: &Arc<Mutex<ImportPr
         replacing: list_addons(id).iter().any(|a| a.dir == name),
     });
     let dir = addons_dir(id).join(&name);
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let mut sink = DirSink::new(dir.clone());
+    let staging = staging_dir(&dir)?;
+    let mut sink = DirSink::new(staging.clone());
     let mut report = |pr: stream::Progress<'_>| {
         let mut g = progress.lock().unwrap();
         g.stage = pr.stage.to_string();
         g.file = pr.file.to_string();
         g.done = pr.done;
         g.total = pr.total;
+        Ok(())
     };
-    let content_id = stream::import(src, &mut sink, &mut report).map_err(|e| e.to_string())?;
+    let content_id = match stream::import(src, &mut sink, &mut report) {
+        Ok(content_id) => content_id,
+        Err(e) => {
+            let _ = remove_path(&staging);
+            return Err(e.to_string());
+        }
+    };
     let meta = AddonMeta {
         title_id: id.to_string(),
         dir: name.clone(),
@@ -416,7 +487,14 @@ pub fn import_addon_from(id: &str, src: DirSource, progress: &Arc<Mutex<ImportPr
         imported_at: now_ms(),
         disabled: false,
     };
-    fs::write(dir.join(ADDON_META), serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    if let Err(e) = fs::write(
+        staging.join(ADDON_META),
+        serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?,
+    ) {
+        let _ = remove_path(&staging);
+        return Err(e.to_string());
+    }
+    swap_dir(&staging, &dir)?;
     Ok(meta)
 }
 
@@ -431,7 +509,9 @@ pub fn read_repatch(id: &str) -> Option<RepatchMeta> {
 
 /// `id`'s overlay directory when it is installed AND on: what a run lays over the title.
 pub fn active_repatch(id: &str) -> Option<PathBuf> {
-    read_repatch(id).filter(|m| !m.disabled).map(|_| repatch_dir(id))
+    read_repatch(id)
+        .filter(|m| !m.disabled)
+        .map(|_| repatch_dir(id))
 }
 
 /// Turn `id`'s overlay on or off. Off keeps every file.
@@ -450,13 +530,22 @@ pub fn remove_repatch(id: &str) -> std::io::Result<()> {
 
 fn write_repatch_record(dir: &Path, m: &RepatchMeta) -> Result<(), String> {
     let path = dir.join(vitaslop_ingest::repatch::RECORD);
-    fs::write(path, serde_json::to_string_pretty(m).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    fs::write(
+        path,
+        serde_json::to_string_pretty(m).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Lay the rePatch overlay `src` holds (a folder, or a `.zip`) over title `id`, replacing any
 /// overlay it had. The new one is copied beside the old and swapped in only once it is whole,
 /// so a failed import leaves the title as it was.
-pub fn import_repatch_from(id: &str, src: DirSource, source: &str, progress: &Arc<Mutex<ImportProgress>>) -> Result<RepatchMeta, String> {
+pub fn import_repatch_from(
+    id: &str,
+    src: DirSource,
+    source: &str,
+    progress: &Arc<Mutex<ImportProgress>>,
+) -> Result<RepatchMeta, String> {
     let meta = import_repatch_into(id, src, source, &repatch_dir(id), progress)?;
     // Modules compiled for an overlay this one replaced can never be asked for again.
     if let Ok(rd) = fs::read_dir(title_dir(id).join(vitaslop_native::compile_cache::DIR)) {
@@ -474,21 +563,37 @@ pub fn import_repatch_from(id: &str, src: DirSource, source: &str, progress: &Ar
 /// does not have (`--repatch` beside `--game <dir>`).
 fn repatch_game(id: &str) -> vitaslop_ingest::repatch::GameIndex {
     let top: Vec<String> = fs::read_dir(title_dir(id).join("files"))
-        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
         .unwrap_or_default();
     let addons: Vec<String> = list_addons(id).into_iter().map(|a| a.dir).collect();
-    vitaslop_ingest::repatch::GameIndex::new(top.iter().map(String::as_str), addons.iter().map(String::as_str))
+    vitaslop_ingest::repatch::GameIndex::new(
+        top.iter().map(String::as_str),
+        addons.iter().map(String::as_str),
+    )
 }
 
 /// [`import_repatch_from`] into any directory `dest` (what `--repatch` does with a folder that
 /// is not an installed overlay yet).
-pub fn import_repatch_into(id: &str, src: DirSource, source: &str, dest: &Path, progress: &Arc<Mutex<ImportProgress>>) -> Result<RepatchMeta, String> {
-    progress.lock().unwrap().picked = (src.files.len(), src.files.iter().filter_map(|(_, p)| fs::metadata(p).ok()).map(|m| m.len()).sum());
-    let mut staging = dest.as_os_str().to_owned();
-    staging.push(".new");
-    let staging = PathBuf::from(staging);
-    let _ = fs::remove_dir_all(&staging);
-    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+pub fn import_repatch_into(
+    id: &str,
+    src: DirSource,
+    source: &str,
+    dest: &Path,
+    progress: &Arc<Mutex<ImportProgress>>,
+) -> Result<RepatchMeta, String> {
+    progress.lock().unwrap().picked = (
+        src.files.len(),
+        src.files
+            .iter()
+            .filter_map(|(_, p)| fs::metadata(p).ok())
+            .map(|m| m.len())
+            .sum(),
+    );
+    let staging = staging_dir(dest)?;
     let result = (|| {
         let mut sink = DirSink::new(staging.clone());
         let mut report = |pr: stream::Progress<'_>| {
@@ -497,9 +602,17 @@ pub fn import_repatch_into(id: &str, src: DirSource, source: &str, dest: &Path, 
             g.file = pr.file.to_string();
             g.done = pr.done;
             g.total = pr.total;
+            Ok(())
         };
         // A desktop folder pick lists paths below the folder, so there is no picked root to drop.
-        let got = vitaslop_ingest::repatch::import(Rc::new(src), id, false, &repatch_game(id), &mut sink, &mut report)?;
+        let got = vitaslop_ingest::repatch::import(
+            Rc::new(src),
+            id,
+            false,
+            &repatch_game(id),
+            &mut sink,
+            &mut report,
+        )?;
         let meta = RepatchMeta {
             title_id: id.to_string(),
             source: source.to_string(),
@@ -523,16 +636,15 @@ pub fn import_repatch_into(id: &str, src: DirSource, source: &str, dest: &Path, 
             return Err(e);
         }
     };
-    match fs::remove_dir_all(dest) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
-        _ => {}
-    }
-    fs::rename(&staging, dest).map_err(|e| e.to_string())?;
+    swap_dir(&staging, dest)?;
     Ok(meta)
 }
 
 pub fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 // ------------------------------- the import -------------------------------
@@ -548,8 +660,16 @@ impl DirSource {
     /// What the import screen's package tab picks: the `.pkg` and its licence, which goes in
     /// as `work.bin` whatever the file was called - the browser's `{ path: "work.bin" }`.
     pub fn pkg_and_licence(pkg: &Path, work: &Path) -> DirSource {
-        let name = pkg.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "game.pkg".into());
-        DirSource { files: vec![(name, pkg.to_path_buf()), ("work.bin".to_string(), work.to_path_buf())] }
+        let name = pkg
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "game.pkg".into());
+        DirSource {
+            files: vec![
+                (name, pkg.to_path_buf()),
+                ("work.bin".to_string(), work.to_path_buf()),
+            ],
+        }
     }
 
     /// Several dropped files and folders at once (a `.pkg` dropped together with its
@@ -561,11 +681,18 @@ impl DirSource {
         }
         let mut files = Vec::new();
         for p in paths {
-            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
             if p.is_dir() {
                 let mut inner = Vec::new();
                 walk(p, p, &mut inner)?;
-                files.extend(inner.into_iter().map(|(rel, path)| (format!("{name}/{rel}"), path)));
+                files.extend(
+                    inner
+                        .into_iter()
+                        .map(|(rel, path)| (format!("{name}/{rel}"), path)),
+                );
             } else {
                 files.push((name, p.clone()));
             }
@@ -578,7 +705,10 @@ impl DirSource {
         if path.is_dir() {
             walk(path, path, &mut files)?;
         } else {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
             files.push((name, path.to_path_buf()));
             if let Some(dir) = path.parent() {
                 let w = dir.join("work.bin");
@@ -593,15 +723,26 @@ impl DirSource {
 
 fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> std::io::Result<()> {
     for e in fs::read_dir(dir)? {
-        let p = e?.path();
+        let e = e?;
+        if e.file_type()?.is_symlink() {
+            continue;
+        }
+        let p = e.path();
         if p.is_dir() {
             // A folder that was already played carries a compile cache; it is not the game's.
-            if dir == root && p.file_name().is_some_and(|n| n == vitaslop_native::compile_cache::DIR) {
+            if dir == root
+                && p.file_name()
+                    .is_some_and(|n| n == vitaslop_native::compile_cache::DIR)
+            {
                 continue;
             }
             walk(root, &p, out)?;
         } else {
-            let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            let rel = p
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
             out.push((rel, p));
         }
     }
@@ -618,12 +759,20 @@ impl ByteSource for DirSource {
     }
     fn read_at(&self, path: &str, off: u64, buf: &mut [u8]) -> Result<usize, Error> {
         use std::io::{Read, Seek, SeekFrom};
-        let p = &self.files.iter().find(|(n, _)| n == path).ok_or_else(|| Error::MissingFile(path.to_string()))?.1;
+        let p = &self
+            .files
+            .iter()
+            .find(|(n, _)| n == path)
+            .ok_or_else(|| Error::MissingFile(path.to_string()))?
+            .1;
         let mut f = fs::File::open(p).map_err(|e| Error::Io(e.to_string()))?;
-        f.seek(SeekFrom::Start(off)).map_err(|e| Error::Io(e.to_string()))?;
+        f.seek(SeekFrom::Start(off))
+            .map_err(|e| Error::Io(e.to_string()))?;
         let mut got = 0;
         while got < buf.len() {
-            let n = f.read(&mut buf[got..]).map_err(|e| Error::Io(e.to_string()))?;
+            let n = f
+                .read(&mut buf[got..])
+                .map_err(|e| Error::Io(e.to_string()))?;
             if n == 0 {
                 break;
             }
@@ -633,37 +782,160 @@ impl ByteSource for DirSource {
     }
 }
 
-/// A dump tree on disk as a DumpSink.
+/// A dump tree on disk as a DumpSink, confined below its root.
 pub struct DirSink {
     root: PathBuf,
-    cur: Option<std::io::BufWriter<fs::File>>,
+    cur: Option<(std::io::BufWriter<fs::File>, u64, u64)>,
+    seen: HashSet<String>,
+    dirs: HashSet<String>,
 }
 
 impl DirSink {
     pub fn new(root: PathBuf) -> DirSink {
-        DirSink { root, cur: None }
+        let root = fs::canonicalize(&root).unwrap_or(root);
+        DirSink {
+            root,
+            cur: None,
+            seen: HashSet::new(),
+            dirs: HashSet::new(),
+        }
+    }
+
+    fn confined(&mut self, path: &str) -> Result<PathBuf, Error> {
+        validate_relative_path(path)?;
+        let lower = path.to_ascii_lowercase();
+        if self.seen.contains(&lower) || self.dirs.contains(&lower) {
+            return Err(Error::UnsafePath(path.to_string()));
+        }
+        let parts: Vec<&str> = path.split('/').collect();
+        let mut current = self.root.clone();
+        for (index, part) in parts.iter().enumerate() {
+            let prefix = parts[..=index].join("/").to_ascii_lowercase();
+            current.push(part);
+            if index + 1 < parts.len() {
+                if self.seen.contains(&prefix) {
+                    return Err(Error::UnsafePath(path.to_string()));
+                }
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                        return Err(Error::UnsafePath(path.to_string()));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        fs::create_dir(&current).map_err(|e| Error::Io(e.to_string()))?;
+                    }
+                    Err(e) => return Err(Error::Io(e.to_string())),
+                }
+                self.dirs.insert(prefix);
+            }
+        }
+        if fs::symlink_metadata(&current).is_ok() {
+            return Err(Error::UnsafePath(path.to_string()));
+        }
+        self.seen.insert(lower);
+        Ok(current)
     }
 }
 
 impl DumpSink for DirSink {
-    fn begin(&mut self, path: &str, _size: u64) -> Result<(), Error> {
-        let p = self.root.join(path);
-        if let Some(d) = p.parent() {
-            fs::create_dir_all(d).map_err(|e| Error::Io(e.to_string()))?;
+    fn begin(&mut self, path: &str, size: u64) -> Result<(), Error> {
+        if self.cur.is_some() {
+            self.finish()?;
         }
-        let f = fs::File::create(&p).map_err(|e| Error::Io(format!("{}: {e}", p.display())))?;
-        self.cur = Some(std::io::BufWriter::new(f));
+        let p = self.confined(path)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        let f = options
+            .open(&p)
+            .map_err(|e| Error::Io(format!("{}: {e}", p.display())))?;
+        self.cur = Some((std::io::BufWriter::new(f), size, 0));
         Ok(())
     }
     fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
         use std::io::Write;
-        self.cur.as_mut().ok_or_else(|| Error::Io("write before begin".into()))?.write_all(bytes).map_err(|e| Error::Io(e.to_string()))
+        let (writer, size, written) = self
+            .cur
+            .as_mut()
+            .ok_or_else(|| Error::Io("write before begin".into()))?;
+        if written.saturating_add(bytes.len() as u64) > *size {
+            return Err(Error::Io("import wrote more than the declared size".into()));
+        }
+        writer
+            .write_all(bytes)
+            .map_err(|e| Error::Io(e.to_string()))?;
+        *written += bytes.len() as u64;
+        Ok(())
     }
     fn finish(&mut self) -> Result<(), Error> {
         use std::io::Write;
-        let mut w = self.cur.take().ok_or_else(|| Error::Io("finish before begin".into()))?;
-        w.flush().map_err(|e| Error::Io(e.to_string()))
+        let (mut writer, size, written) = self
+            .cur
+            .take()
+            .ok_or_else(|| Error::Io("finish before begin".into()))?;
+        if written != size {
+            return Err(Error::Io(format!(
+                "import wrote {written} of {size} declared bytes"
+            )));
+        }
+        writer.flush().map_err(|e| Error::Io(e.to_string()))?;
+        writer
+            .get_ref()
+            .sync_data()
+            .map_err(|e| Error::Io(e.to_string()))
     }
+}
+
+fn remove_path(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Stage beside `dest`, then swap only a complete tree into place.
+fn staging_dir(dest: &Path) -> Result<PathBuf, String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    recover_swap(dest);
+    let staging = sibling_with_suffix(dest, ".importing");
+    remove_path(&staging).map_err(|e| e.to_string())?;
+    fs::create_dir(&staging).map_err(|e| e.to_string())?;
+    Ok(staging)
+}
+
+fn recover_swap(dest: &Path) {
+    let old = sibling_with_suffix(dest, ".old");
+    if !dest.exists() && old.exists() {
+        let _ = fs::rename(&old, dest);
+    } else if dest.exists() {
+        let _ = remove_path(&old);
+    }
+}
+
+fn swap_dir(staging: &Path, dest: &Path) -> Result<(), String> {
+    let old = sibling_with_suffix(dest, ".old");
+    remove_path(&old).map_err(|e| e.to_string())?;
+    let had_old = dest.exists();
+    if had_old {
+        fs::rename(dest, &old).map_err(|e| e.to_string())?;
+    }
+    if let Err(e) = fs::rename(staging, dest) {
+        if had_old {
+            let _ = fs::rename(&old, dest);
+        }
+        return Err(e.to_string());
+    }
+    let _ = remove_path(&old);
+    Ok(())
 }
 
 /// Live progress of an import running on another thread.
@@ -705,12 +977,33 @@ pub fn import(path: &Path, progress: &Arc<Mutex<ImportProgress>>) -> Result<Titl
 }
 
 /// Import whatever `src` holds - see [`import`].
-pub fn import_from(src: DirSource, progress: &Arc<Mutex<ImportProgress>>) -> Result<TitleMeta, String> {
-    progress.lock().unwrap().picked = (src.files.len(), src.files.iter().filter_map(|(_, p)| fs::metadata(p).ok()).map(|m| m.len()).sum());
+pub fn import_from(
+    src: DirSource,
+    progress: &Arc<Mutex<ImportProgress>>,
+) -> Result<TitleMeta, String> {
+    progress.lock().unwrap().picked = (
+        src.files.len(),
+        src.files
+            .iter()
+            .filter_map(|(_, p)| fs::metadata(p).ok())
+            .map(|m| m.len())
+            .sum(),
+    );
     let src: Rc<dyn ByteSource> = Rc::new(src);
     progress.lock().unwrap().stage = "reading".into();
     let p = stream::probe(src.clone()).map_err(|e| e.to_string())?;
-    let id = p.title_id.clone().ok_or("no param.sfo, so no title id to file this under")?;
+    let id = p
+        .title_id
+        .clone()
+        .ok_or("no param.sfo, so no title id to file this under")?;
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("invalid title id".into());
+    }
     // Filed under its title's id, an add-on or an update would replace the game itself.
     if let Some(why) = p.refused_as_title() {
         return Err(why);
@@ -731,26 +1024,35 @@ pub fn import_from(src: DirSource, progress: &Arc<Mutex<ImportProgress>>) -> Res
         replacing: existing.is_some(),
     });
     let dir = title_dir(&id);
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let mut sink = DirSink::new(dir.clone());
+    let staging = staging_dir(&dir)?;
+    let mut sink = DirSink::new(staging.clone());
     let mut report = |pr: stream::Progress<'_>| {
         let mut g = progress.lock().unwrap();
         g.stage = pr.stage.to_string();
         g.file = pr.file.to_string();
         g.done = pr.done;
         g.total = pr.total;
+        Ok(())
     };
-    let content_id = stream::import(src, &mut sink, &mut report).map_err(|e| e.to_string())?;
+    let content_id = match stream::import(src, &mut sink, &mut report) {
+        Ok(content_id) => content_id,
+        Err(e) => {
+            let _ = remove_path(&staging);
+            return Err(e.to_string());
+        }
+    };
     if let Some(b) = &p.icon0 {
-        let _ = fs::write(dir.join("icon0.png"), b);
+        let _ = fs::write(staging.join("icon0.png"), b);
     }
     if let Some(b) = &p.pic0 {
-        let _ = fs::write(dir.join("pic0.png"), b);
+        let _ = fs::write(staging.join("pic0.png"), b);
     }
     let meta = TitleMeta {
         title_id: id,
-        title: p.title.clone().unwrap_or_else(|| p.title_id.clone().unwrap_or_default()),
+        title: p
+            .title
+            .clone()
+            .unwrap_or_else(|| p.title_id.clone().unwrap_or_default()),
         content_id,
         app_version: p.app_version.clone().unwrap_or_default(),
         source_kind: p.kind.to_string(),
@@ -762,6 +1064,13 @@ pub fn import_from(src: DirSource, progress: &Arc<Mutex<ImportProgress>>) -> Res
         // A re-import keeps when the title was last played, as the browser's does.
         last_played_at: existing.map_or(0, |m| m.last_played_at),
     };
-    write_meta(&meta).map_err(|e| e.to_string())?;
+    if let Err(e) = fs::write(
+        staging.join("meta.json"),
+        serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?,
+    ) {
+        let _ = remove_path(&staging);
+        return Err(e.to_string());
+    }
+    swap_dir(&staging, &dir)?;
     Ok(meta)
 }

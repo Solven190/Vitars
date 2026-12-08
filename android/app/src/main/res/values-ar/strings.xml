@@ -84,6 +84,14 @@
     <string name="pick">اختيار</string>
     <string name="not_picked">لم يتم الاختيار بعد</string>
     <string name="importing">جار الاستيراد...</string>
+    <string name="import_stage_reading">جار قراءة الملفات المختارة...</string>
+    <string name="import_stage_copy">جار النسخ إلى المكتبة...</string>
+    <string name="import_stage_decrypt">جار فك التشفير...</string>
+    <string name="import_stage_unwrap">جار تجهيز ملفات اللعبة...</string>
+    <string name="import_progress">%1$s %2$d%%</string>
+    <string name="import_cancelled">تم إلغاء الاستيراد. تم الاحتفاظ بالنسخة المثبتة.</string>
+    <string name="import_no_space">لا توجد مساحة فارغة كافية لهذا الاستيراد. تم الاحتفاظ بالنسخة المثبتة.</string>
+    <string name="import_unsafe">يحتوي هذا الملف على مسار غير آمن، لذلك تم رفض الاستيراد. تم الاحتفاظ بالنسخة المثبتة.</string>
     <string name="import_failed">فشل الاستيراد.</string>
     <string name="import_pkg_note">اختر ملف .pkg، ثم اختر work.bin أو الصق مفتاح zRIF الخاص به. إذا أدخلت zRIF فسيُستخدم بدلاً من ملف الترخيص المختار.</string>
     <string name="import_folder_note">يتم نسخ المجلد كاملًا أولا، ثم فك تشفيره في المكتبة.</string>

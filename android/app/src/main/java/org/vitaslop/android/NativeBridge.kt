@@ -106,4 +106,13 @@ object NativeBridge {
      * on success, empty string on failure (see [nativeLastError]).
      */
     external fun nativeImport(sourcePath: String, workBinPath: String, libraryRoot: String): String
+
+    /** Ask the running import to stop at its next chunk. */
+    external fun nativeCancelImport()
+
+    /** Clear a cancellation left by a previous import attempt. */
+    external fun nativeClearImportCancel()
+
+    /** Import progress as JSON {"stage","done","total","active"}. */
+    external fun nativeImportProgress(): String
 }

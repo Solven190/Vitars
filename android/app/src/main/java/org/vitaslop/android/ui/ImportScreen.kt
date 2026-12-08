@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.os.StatFs
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -37,10 +38,10 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,8 +53,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -90,8 +95,18 @@ fun ImportScreen(
     var result by remember { mutableStateOf<TitleInfo?>(null) }
     var error by remember { mutableStateOf("") }
     var importJob by remember { mutableStateOf<Job?>(null) }
-    val scope = rememberCoroutineScope()
+    var progressFraction by remember { mutableStateOf<Float?>(null) }
+    var progressStage by remember { mutableStateOf("") }
     val scheme = MaterialTheme.colorScheme
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (importing) {
+                NativeBridge.nativeCancelImport()
+                importJob?.cancel()
+            }
+        }
+    }
 
     fun takePersistable(uri: Uri) {
         try {
@@ -150,15 +165,48 @@ fun ImportScreen(
         val snapFolder = folderUri
         val snapZip = zipUri
         val snapVpk = vpkUri
+        NativeBridge.nativeClearImportCancel()
         importing = true
         error = ""
         result = null
-        importJob = scope.launch {
+        progressFraction = null
+        progressStage = ""
+        importJob = CoroutineScope(SupervisorJob() + Dispatchers.Main).launch {
+            val poller = launch {
+                while (true) {
+                    delay(250)
+                    try {
+                        val progress = JSONObject(NativeBridge.nativeImportProgress())
+                        val total = progress.optLong("total", 0)
+                        val done = progress.optLong("done", 0)
+                        val active = progress.optBoolean("active", false)
+                        progressStage = if (active) progress.optString("stage", "") else ""
+                        progressFraction = if (active && total > 0) {
+                            (done.toDouble() / total.toDouble()).coerceIn(0.0, 1.0).toFloat()
+                        } else {
+                            null
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // Progress is advisory; the import result decides success.
+                    }
+                }
+            }
+            try {
             try {
                 val outcome = withContext(Dispatchers.IO) {
+                    val staging = File(context.filesDir, "import-staging-${System.nanoTime()}")
                     try {
-                        val staging = File(context.filesDir, "import-staging")
-                        staging.deleteRecursively()
+                        val nativeActive = try {
+                            JSONObject(NativeBridge.nativeImportProgress()).optBoolean("active", false)
+                        } catch (e: Exception) {
+                            false
+                        }
+                        if (nativeActive) throw IllegalStateException("another import is already running")
+                        context.filesDir.listFiles()
+                            ?.filter { it.name.startsWith("import-staging") }
+                            ?.forEach { it.deleteRecursively() }
                         staging.mkdirs()
                         val source: String
                         var work = ""
@@ -166,6 +214,7 @@ fun ImportScreen(
                             0 -> {
                                 val pkgSource = snapPkg ?: throw IllegalStateException("No file picked")
                                 val pkg = File(staging, "game.pkg")
+                                ensureSpace(context.filesDir, documentSize(resolver, pkgSource))
                                 copyUri(resolver, pkgSource, pkg)
                                 val workFile = if (snapPkgZrif.isNotBlank()) {
                                     File(staging, "zrif.txt").apply { writeText(snapPkgZrif) }
@@ -183,22 +232,35 @@ fun ImportScreen(
                             }
                             2 -> {
                                 val zipSource = snapZip ?: throw IllegalStateException("No file picked")
-                                val file = File(staging, fileName(resolver, zipSource))
+                                val file = File(staging, "game.zip")
+                                ensureSpace(context.filesDir, documentSize(resolver, zipSource))
                                 copyUri(resolver, zipSource, file)
                                 source = file.absolutePath
                             }
                             else -> {
                                 val vpkSource = snapVpk ?: throw IllegalStateException("No file picked")
-                                val file = File(staging, fileName(resolver, vpkSource))
+                                val file = File(staging, "game.vpk")
+                                ensureSpace(context.filesDir, documentSize(resolver, vpkSource))
                                 copyUri(resolver, vpkSource, file)
                                 source = file.absolutePath
                             }
                         }
-                        val json = NativeBridge.nativeImport(source, work, library.libraryDir().absolutePath)
-                        if (json.isEmpty()) {
-                            Result.failure<String>(Exception("native import failed"))
-                        } else {
-                            Result.success(json)
+                        currentCoroutineContext().ensureActive()
+                        withContext(NonCancellable) {
+                            val json = NativeBridge.nativeImport(source, work, library.libraryDir().absolutePath)
+                            if (json.isEmpty()) {
+                                Result.failure<TitleInfo>(Exception("native import failed"))
+                            } else {
+                                val obj = JSONObject(json)
+                                Result.success(
+                                    library.addTitle(
+                                        obj.getString("titleId"),
+                                        obj.optString("title", obj.getString("titleId")),
+                                        obj.optString("appVersion", ""),
+                                        obj.optLong("bytes", 0)
+                                    )
+                                )
+                            }
                         }
                     } catch (e: CancellationException) {
                         throw e
@@ -207,31 +269,41 @@ fun ImportScreen(
                     } catch (e: UnsatisfiedLinkError) {
                         Result.failure(e)
                     } finally {
-                        File(context.filesDir, "import-staging").deleteRecursively()
+                        // Native import has returned by here, even after cancel.
+                        staging.deleteRecursively()
                     }
                 }
-                outcome.onSuccess { json ->
-                    try {
-                        val obj = JSONObject(json)
-                        result = library.addTitle(
-                            obj.getString("titleId"),
-                            obj.optString("title", obj.getString("titleId")),
-                            obj.optString("appVersion", ""),
-                            obj.optLong("bytes", 0)
-                        )
-                    } catch (e: Exception) {
-                        error = context.getString(R.string.import_failed)
-                    }
+                outcome.onSuccess { imported ->
+                    result = imported
                 }.onFailure { e ->
-                    error = if (e is IllegalStateException) {
-                        context.getString(R.string.import_open_failed)
+                    val nativeError = if (e.message == "native import failed") {
+                        NativeBridge.nativeLastError()
                     } else {
-                        NativeBridge.nativeLastError().takeIf { it.isNotEmpty() }
-                            ?: context.getString(R.string.import_failed)
+                        ""
+                    }
+                    error = when {
+                        nativeError.contains("cancelled") ->
+                            context.getString(R.string.import_cancelled)
+                        nativeError.contains("not enough free space") ->
+                            context.getString(R.string.import_no_space)
+                        nativeError.contains("unsafe path") ->
+                            context.getString(R.string.import_unsafe)
+                        e.message?.contains("not enough free space") == true ->
+                            context.getString(R.string.import_no_space)
+                        e.message?.contains("Unsafe") == true ->
+                            context.getString(R.string.import_unsafe)
+                        e is IllegalStateException ->
+                            context.getString(R.string.import_open_failed)
+                        nativeError.isNotEmpty() -> nativeError
+                        else -> context.getString(R.string.import_failed)
                     }
                 }
             } finally {
+                poller.cancel()
                 importing = false
+            }
+            } catch (e: CancellationException) {
+                error = context.getString(R.string.import_cancelled)
             }
         }
     }
@@ -358,10 +430,35 @@ fun ImportScreen(
             if (importing) {
                 item {
                     Spacer(modifier = Modifier.height(16.dp))
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    Text(stringResource(R.string.importing), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 8.dp))
+                    val fraction = progressFraction
+                    if (fraction != null) {
+                        LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    val stageText = when (progressStage) {
+                        "copy" -> stringResource(R.string.import_stage_copy)
+                        "decrypt" -> stringResource(R.string.import_stage_decrypt)
+                        "unwrap" -> stringResource(R.string.import_stage_unwrap)
+                        else -> stringResource(R.string.import_stage_reading)
+                    }
+                    Text(
+                        if (fraction != null) {
+                            stringResource(R.string.import_progress, stageText, (fraction * 100).toInt())
+                        } else {
+                            stageText
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.padding(top = 8.dp)
+                    )
                     Spacer(modifier = Modifier.height(8.dp))
-                    TextButton(onClick = { importJob?.cancel() }, modifier = Modifier.height(48.dp)) {
+                    TextButton(
+                        onClick = {
+                            NativeBridge.nativeCancelImport()
+                            importJob?.cancel()
+                        },
+                        modifier = Modifier.height(48.dp)
+                    ) {
                         Text(stringResource(R.string.cancel))
                     }
                 }
@@ -443,20 +540,31 @@ private fun fileName(resolver: ContentResolver, uri: Uri): String {
 private suspend fun copyUri(resolver: ContentResolver, uri: Uri, dest: File, maxBytes: Long = Long.MAX_VALUE) {
     val input = resolver.openInputStream(uri) ?: throw IllegalStateException("Cannot open picked file")
     input.use { src ->
-        dest.outputStream().use { dst -> copyStream(src, dst, maxBytes) }
+        dest.outputStream().use { dst -> copyStream(src, dst, maxBytes, dest.parentFile) }
     }
 }
 
 // Chunked stream copy, cancellable between chunks.
-private suspend fun copyStream(src: InputStream, dst: OutputStream, maxBytes: Long = Long.MAX_VALUE) {
+private suspend fun copyStream(
+    src: InputStream,
+    dst: OutputStream,
+    maxBytes: Long = Long.MAX_VALUE,
+    spaceDir: File? = null
+) {
     val buffer = ByteArray(8192)
     var copied = 0L
+    var sinceSpaceCheck = 0L
     while (true) {
         currentCoroutineContext().ensureActive()
         val read = src.read(buffer)
         if (read < 0) break
         copied += read
+        sinceSpaceCheck += read
         if (copied > maxBytes) throw IllegalStateException("Picked file is too large")
+        if (spaceDir != null && sinceSpaceCheck >= 32L * 1024 * 1024) {
+            sinceSpaceCheck = 0
+            ensureSpace(spaceDir, 0)
+        }
         dst.write(buffer, 0, read)
     }
 }
@@ -481,7 +589,8 @@ private suspend fun copyTree(resolver: ContentResolver, treeUri: Uri, dest: File
             currentCoroutineContext().ensureActive()
             val docId = cursor.getString(idIndex)
             val name = cursor.getString(nameIndex) ?: continue
-            if (!seenNames.add(name)) throw IllegalStateException("Duplicate file name in picked folder")
+            if (!isSafeName(name)) throw IllegalStateException("Unsafe file name in picked folder")
+            if (!seenNames.add(name.lowercase())) throw IllegalStateException("Duplicate file name in picked folder")
             val mime = cursor.getString(mimeIndex)
             val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
             if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
@@ -491,9 +600,34 @@ private suspend fun copyTree(resolver: ContentResolver, treeUri: Uri, dest: File
             } else {
                 val input = resolver.openInputStream(docUri) ?: throw IllegalStateException("Cannot open picked file")
                 input.use { src ->
-                    File(dest, name).outputStream().use { dst -> copyStream(src, dst) }
+                    File(dest, name).outputStream().use { dst -> copyStream(src, dst, spaceDir = dest) }
                 }
             }
         }
+    }
+}
+
+// A picked name must be one plain path component.
+private fun isSafeName(name: String): Boolean =
+    name.isNotEmpty() && name != "." && name != ".." &&
+        !name.contains('/') && !name.contains('\\') && !name.contains('\u0000')
+
+// Size of a picked document when the provider reports it.
+private fun documentSize(resolver: ContentResolver, uri: Uri): Long {
+    resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) {
+            val index = cursor.getColumnIndex(OpenableColumns.SIZE)
+            if (index >= 0 && !cursor.isNull(index)) return cursor.getLong(index)
+        }
+    }
+    return 0
+}
+
+// Require room for the staged copy plus a working reserve.
+private fun ensureSpace(dir: File, required: Long) {
+    val available = StatFs(dir.absolutePath).availableBytes
+    val needed = required + 16L * 1024 * 1024
+    if (available < needed) {
+        throw IllegalStateException("not enough free space for import")
     }
 }

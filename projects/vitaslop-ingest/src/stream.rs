@@ -37,10 +37,10 @@ use super::pfs::{FileCtx, PfsImage};
 use super::pfscrypt::GameData;
 use super::pipeline::{DUMP_MAGIC, DUMP_MANIFEST, WORK_BIN_PATH, is_exec_alternate};
 use super::pkg::{PkgHeader, PkgItem, is_directory};
-use super::rif::Rif;
+use super::rif::{Rif, decode_zrif};
 use super::self2elf::self2elf;
 use super::unicv::UnicvDb;
-use super::{Error, sfo};
+use super::{Error, sfo, validate_relative_path};
 use aes::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 
 /// Random access over a set of named files. `read_at` may return short only at the
@@ -54,7 +54,7 @@ pub trait ByteSource {
 /// Where the dump tree goes. One file at a time: `begin`, any number of `write`s,
 /// `finish`. Paths are dump-relative (`files/...`, `modules/...`, the manifest).
 pub trait DumpSink {
-    fn begin(&mut self, path: &str, size: u64) -> Result<(), Error>;
+    fn begin(&mut self, path: &str, _size: u64) -> Result<(), Error>;
     fn write(&mut self, bytes: &[u8]) -> Result<(), Error>;
     fn finish(&mut self) -> Result<(), Error>;
 }
@@ -84,6 +84,8 @@ pub struct Probe {
     pub category: Option<String>,
     /// Source bytes the import will read.
     pub bytes: u64,
+    /// Upper bound for the dump tree the import writes.
+    pub output_bytes: u64,
     pub files: usize,
     /// `sce_sys/icon0.png` and `sce_sys/pic0.png`, if the title has them.
     pub icon0: Option<Vec<u8>>,
@@ -149,9 +151,13 @@ pub fn is_update_category(category: &str) -> bool {
 const CHUNK: usize = 1 << 20;
 
 fn read_whole(src: &dyn ByteSource, path: &str) -> Result<Vec<u8>, Error> {
+    const MAX_WHOLE: u64 = 64 << 20;
     let n = src
         .size(path)
         .ok_or_else(|| Error::MissingFile(path.to_string()))?;
+    if n > MAX_WHOLE {
+        return Err(Error::OutOfBounds("whole-file read too large"));
+    }
     let mut out = vec![0u8; n as usize];
     let mut off = 0usize;
     while off < out.len() {
@@ -204,7 +210,7 @@ pub struct ZipSource {
     inner: Rc<dyn ByteSource>,
     path: String,
     entries: HashMap<String, ZipEntry>,
-    inflated: RefCell<HashMap<String, Rc<Vec<u8>>>>,
+    inflated: RefCell<Option<(String, Rc<Vec<u8>>)>>,
 }
 
 const EOCD_SIG: u32 = 0x0605_4b50;
@@ -249,6 +255,9 @@ impl ZipSource {
                 "zip64 archive (not supported) - unzip it first",
             ));
         }
+        if cd_size > 64 << 20 {
+            return Err(Error::OutOfBounds("zip central directory too large"));
+        }
         let mut cd = vec![0u8; cd_size as usize];
         let mut off = 0;
         while off < cd.len() {
@@ -275,7 +284,17 @@ impl ZipSource {
                 .get(at + 46..at + 46 + name_len)
                 .ok_or(Error::OutOfBounds("zip name"))?;
             let name = String::from_utf8_lossy(name).into_owned();
-            if !name.ends_with('/') {
+            let external_attrs = le32(&cd, at + 38)?;
+            if (external_attrs >> 16) & 0o170000 == 0o120000 {
+                return Err(Error::UnsafePath(name));
+            }
+            if name.ends_with('/') {
+                validate_relative_path(name.trim_end_matches('/'))?;
+            } else {
+                validate_relative_path(&name)?;
+                if entries.contains_key(&name) {
+                    return Err(Error::UnsafePath(name));
+                }
                 entries.insert(
                     name,
                     ZipEntry {
@@ -293,7 +312,7 @@ impl ZipSource {
             inner,
             path: path.to_string(),
             entries,
-            inflated: RefCell::new(HashMap::new()),
+            inflated: RefCell::new(None),
         })
     }
 
@@ -314,10 +333,18 @@ impl ZipSource {
     }
 
     fn inflated(&self, name: &str, e: &ZipEntry) -> Result<Rc<Vec<u8>>, Error> {
-        if let Some(v) = self.inflated.borrow().get(name) {
+        if e.uncomp_size > 512 << 20 || e.comp_size > 512 << 20 {
+            return Err(Error::OutOfBounds("deflated zip entry too large"));
+        }
+        if let Some((cached, v)) = &*self.inflated.borrow()
+            && cached == name
+        {
             return Ok(v.clone());
         }
         let d = self.data_off(e)?;
+        if d.saturating_add(e.comp_size) > self.inner.size(&self.path).unwrap_or(0) {
+            return Err(Error::OutOfBounds("zip entry data"));
+        }
         let mut comp = vec![0u8; e.comp_size as usize];
         let mut off = 0;
         while off < comp.len() {
@@ -335,9 +362,7 @@ impl ZipSource {
         )
         .map_err(|_| Error::IntegrityCheck("zip deflate"))?;
         let out = Rc::new(out);
-        self.inflated
-            .borrow_mut()
-            .insert(name.to_string(), out.clone());
+        *self.inflated.borrow_mut() = Some((name.to_string(), out.clone()));
         Ok(out)
     }
 }
@@ -474,6 +499,10 @@ impl PkgSource {
                 None => me.decrypt_at(me.header.data_offset + name_offset, name_size)?,
             };
             let name = String::from_utf8_lossy(&name_bytes).into_owned();
+            validate_relative_path(&name)?;
+            if items.contains_key(&name) {
+                return Err(Error::UnsafePath(name));
+            }
             items.insert(
                 name.clone(),
                 PkgItem {
@@ -557,6 +586,111 @@ impl ByteSource for PkgSource {
     }
 }
 
+/// A source with a decoded licence laid over it at `work.bin`.
+struct OverlaySource {
+    inner: Rc<dyn ByteSource>,
+    files: HashMap<String, Vec<u8>>,
+}
+
+impl ByteSource for OverlaySource {
+    fn list(&self) -> Vec<String> {
+        let mut names = self.inner.list();
+        for name in self.files.keys() {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        names.sort();
+        names
+    }
+    fn size(&self, path: &str) -> Option<u64> {
+        self.files
+            .get(path)
+            .map(|bytes| bytes.len() as u64)
+            .or_else(|| self.inner.size(path))
+    }
+    fn read_at(&self, path: &str, off: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        if let Some(bytes) = self.files.get(path) {
+            let off = off as usize;
+            if off >= bytes.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(bytes.len() - off);
+            buf[..n].copy_from_slice(&bytes[off..off + n]);
+            return Ok(n);
+        }
+        self.inner.read_at(path, off, buf)
+    }
+}
+
+fn licence_text(bytes: &[u8]) -> Option<String> {
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    for (bom, little_endian) in [([0xff, 0xfe], true), ([0xfe, 0xff], false)] {
+        if let Some(rest) = bytes.strip_prefix(&bom) {
+            if rest.is_empty() || !rest.len().is_multiple_of(2) {
+                return None;
+            }
+            let units: Vec<u16> = rest
+                .chunks_exact(2)
+                .map(|pair| {
+                    if little_endian {
+                        u16::from_le_bytes([pair[0], pair[1]])
+                    } else {
+                        u16::from_be_bytes([pair[0], pair[1]])
+                    }
+                })
+                .collect();
+            return String::from_utf16(&units).ok();
+        }
+    }
+    if bytes.is_empty()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok().map(str::to_owned)
+}
+
+fn is_zrif_name(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    name == "zrif.txt" || name.ends_with(".zrif")
+}
+
+/// A zRIF beside a pkg, decoded to the binary licence the PFS layer reads.
+fn zrif_beside(src: &dyn ByteSource, dir: &str) -> Result<Option<Vec<u8>>, Error> {
+    let names = src.list();
+    let candidate = names
+        .iter()
+        .find(|name| {
+            is_zrif_name(name) && name.rsplit_once('/').map(|(d, _)| d).unwrap_or("") == dir
+        })
+        .or_else(|| names.iter().find(|name| is_zrif_name(name)));
+    let Some(candidate) = candidate else {
+        return Ok(None);
+    };
+    if src.size(candidate).unwrap_or(u64::MAX) > 8192 {
+        return Err(Error::Io("invalid zRIF licence".into()));
+    }
+    let bytes = read_whole(src, candidate)?;
+    let text = licence_text(&bytes).ok_or_else(|| Error::Io("invalid zRIF licence".into()))?;
+    decode_zrif(&text)
+        .map(Some)
+        .map_err(|_| Error::Io("invalid zRIF licence".into()))
+}
+
+fn outer_licence(src: &dyn ByteSource) -> Result<Option<Vec<u8>>, Error> {
+    if let Some(work) = src
+        .list()
+        .into_iter()
+        .find(|name| name.rsplit('/').next() == Some("work.bin"))
+    {
+        return read_whole(src, &work).map(Some);
+    }
+    zrif_beside(src, "")
+}
+
 // ============================== detection ==============================
 
 /// A source resolved down to the layer the dump is made from.
@@ -596,7 +730,37 @@ pub fn open(src: Rc<dyn ByteSource>) -> Result<(Opened, bool), Error> {
             .any(|p| p.ends_with("sce_pfs/files.db") || p.ends_with(DUMP_MANIFEST))
     {
         let z = ZipSource::open(src.clone(), zips[0])?;
-        let (o, _) = open_unzipped(Rc::new(z))?;
+        let inner_names = z.list();
+        let pfs_root = inner_names.iter().find_map(|name| {
+            name.strip_suffix("sce_pfs/files.db")
+                .map(|root| root.trim_end_matches('/').to_string())
+        });
+        let has_pkg = inner_names
+            .iter()
+            .any(|name| name.to_ascii_lowercase().ends_with(".pkg"));
+        let licence = if has_pkg || pfs_root.is_some() {
+            outer_licence(&*src)?
+        } else {
+            None
+        };
+        let inner: Rc<dyn ByteSource> = match licence {
+            Some(bytes)
+                if !inner_names
+                    .iter()
+                    .any(|name| name.ends_with("work.bin") || is_zrif_name(name)) =>
+            {
+                let work_path = match &pfs_root {
+                    Some(root) => under(root, WORK_BIN_PATH),
+                    None => "work.bin".to_string(),
+                };
+                Rc::new(OverlaySource {
+                    inner: Rc::new(z),
+                    files: HashMap::from([(work_path, bytes)]),
+                })
+            }
+            _ => Rc::new(z),
+        };
+        let (o, _) = open_unzipped(inner)?;
         return Ok((o, true));
     }
     open_unzipped(src)
@@ -621,6 +785,19 @@ fn open_unzipped(src: Rc<dyn ByteSource>) -> Result<(Opened, bool), Error> {
                 .unwrap_or("")
                 .trim_end_matches('/')
                 .to_string();
+            let src: Rc<dyn ByteSource> = if names
+                .iter()
+                .any(|name| name == &under(&root, WORK_BIN_PATH))
+            {
+                src
+            } else if let Some(bytes) = zrif_beside(&*src, &root)? {
+                Rc::new(OverlaySource {
+                    inner: src,
+                    files: HashMap::from([(under(&root, WORK_BIN_PATH), bytes)]),
+                })
+            } else {
+                src
+            };
             return Ok((
                 Opened::Pfs {
                     src,
@@ -662,7 +839,22 @@ fn open_unzipped(src: Rc<dyn ByteSource>) -> Result<(Opened, bool), Error> {
                     })
                     .or_else(|| names.iter().find(|w| w.ends_with("work.bin")))
                     .cloned();
-                let pkg = PkgSource::open(src.clone(), p, work)?;
+                let (src, work) = if work.is_none() {
+                    match zrif_beside(&*src, dir)? {
+                        Some(bytes) => {
+                            let work_path = under(dir, "work.bin");
+                            let overlaid: Rc<dyn ByteSource> = Rc::new(OverlaySource {
+                                inner: src.clone(),
+                                files: HashMap::from([(work_path.clone(), bytes)]),
+                            });
+                            (overlaid, Some(work_path))
+                        }
+                        None => (src.clone(), None),
+                    }
+                } else {
+                    (src.clone(), work)
+                };
+                let pkg = PkgSource::open(src, p, work)?;
                 return Ok((
                     Opened::Pfs {
                         src: Rc::new(pkg),
@@ -709,7 +901,7 @@ impl PfsLayer {
         ctx: &FileCtx,
         path: &str,
         mut emit: impl FnMut(&[u8]) -> Result<(), Error>,
-        mut tick: impl FnMut(u64),
+        mut tick: impl FnMut(u64) -> Result<(), Error>,
     ) -> Result<u64, Error> {
         let full = under(root, path);
         let size = src
@@ -727,7 +919,7 @@ impl PfsLayer {
                 emit(&buf[..got])?;
                 off += got as u64;
                 consumed += got as u64;
-                tick(got as u64);
+                tick(got as u64)?;
             }
             return Ok(consumed);
         }
@@ -762,7 +954,7 @@ impl PfsLayer {
             }
             off += filled as u64;
             consumed += filled as u64;
-            tick(filled as u64);
+            tick(filled as u64)?;
         }
         Ok(consumed)
     }
@@ -814,6 +1006,7 @@ pub fn probe(src: Rc<dyn ByteSource>) -> Result<Probe, Error> {
         app_version: None,
         category: None,
         bytes: 0,
+        output_bytes: 0,
         files: 0,
         icon0: None,
         pic0: None,
@@ -831,11 +1024,15 @@ pub fn probe(src: Rc<dyn ByteSource>) -> Result<Probe, Error> {
                 .collect();
             p.files = names.len();
             p.bytes = names.iter().map(|n| src.size(n).unwrap_or(0)).sum();
+            p.output_bytes = p.bytes;
             let mut outs: Vec<String> = names
                 .iter()
                 .map(|n| n[prefix.len()..].to_string())
                 .filter(|n| n != DUMP_MANIFEST)
                 .collect();
+            for out in &outs {
+                validate_relative_path(out)?;
+            }
             outs.sort();
             outs.push(DUMP_MANIFEST.to_string());
             p.outputs = outs;
@@ -861,10 +1058,22 @@ pub fn probe(src: Rc<dyn ByteSource>) -> Result<Probe, Error> {
                 .collect();
             p.files = names.len();
             p.bytes = names.iter().map(|n| src.size(n).unwrap_or(0)).sum();
+            p.output_bytes = p.bytes
+                + names
+                    .iter()
+                    .filter(|n| {
+                        let rel = &n[prefix.len()..];
+                        is_module_path(rel) || is_exec_candidate_path(rel)
+                    })
+                    .map(|n| src.size(n).unwrap_or(0))
+                    .sum::<u64>();
             let rels: Vec<String> = names
                 .iter()
                 .map(|n| n[prefix.len()..].to_string())
                 .collect();
+            for rel in &rels {
+                validate_relative_path(rel)?;
+            }
             let mut outs: Vec<String> = rels.iter().map(|r| format!("files/{r}")).collect();
             outs.extend(
                 rels.iter()
@@ -891,15 +1100,30 @@ pub fn probe(src: Rc<dyn ByteSource>) -> Result<Probe, Error> {
                     sfo_probe(&mut p, &s);
                 }
                 p.icon0 = read_whole(&*src, &under(&root, "sce_sys/icon0.png")).ok();
+                p.output_bytes = p.bytes;
                 return Ok(p);
             }
             let pfs = PfsLayer::open(&*src, &root)?;
             p.content_id = Some(pfs.rif.content_id.clone());
             let files = pfs.image.files();
+            for file in &files {
+                validate_relative_path(&file.path)?;
+            }
             p.files = files.len();
             p.bytes = files
                 .iter()
                 .map(|f| src.size(&under(&root, &f.path)).unwrap_or(0))
+                .sum();
+            p.output_bytes = files
+                .iter()
+                .map(|f| {
+                    let plain = pfs.image.ctx_of(f, &pfs.rif.key).plaintext_size as u64;
+                    if is_module_path(&f.path) || is_exec_candidate_path(&f.path) {
+                        plain.saturating_mul(2)
+                    } else {
+                        plain
+                    }
+                })
                 .sum();
             let mut outs: Vec<String> = files.iter().map(|f| format!("files/{}", f.path)).collect();
             outs.extend(
@@ -926,7 +1150,7 @@ pub fn probe(src: Rc<dyn ByteSource>) -> Result<Probe, Error> {
 pub fn import(
     src: Rc<dyn ByteSource>,
     sink: &mut dyn DumpSink,
-    progress: &mut dyn FnMut(Progress<'_>),
+    progress: &mut dyn FnMut(Progress<'_>) -> Result<(), Error>,
 ) -> Result<String, Error> {
     let (opened, _) = open(src)?;
     match opened {
@@ -942,7 +1166,7 @@ fn import_homebrew(
     src: &dyn ByteSource,
     root: &str,
     sink: &mut dyn DumpSink,
-    progress: &mut dyn FnMut(Progress<'_>),
+    progress: &mut dyn FnMut(Progress<'_>) -> Result<(), Error>,
 ) -> Result<String, Error> {
     let prefix = under(root, "");
     let mut names: Vec<String> = src
@@ -957,6 +1181,7 @@ fn import_homebrew(
     let mut execs: Vec<String> = Vec::new();
     for n in &names {
         let rel = &n[prefix.len()..];
+        validate_relative_path(rel)?;
         copy_through(src, n, &format!("files/{rel}"), sink, |b| {
             done += b;
             progress(Progress {
@@ -964,7 +1189,7 @@ fn import_homebrew(
                 file: rel,
                 done,
                 total,
-            });
+            })
         })?;
         if is_module_path(rel) || is_exec_candidate_path(rel) {
             let head = read_head(src, n, 4)?;
@@ -981,7 +1206,9 @@ fn import_homebrew(
     modules.sort_by_key(|p| p == "eboot.bin");
     execs.sort();
     for m in modules.iter().chain(&execs) {
-        copy_through(src, &under(root, m), &format!("modules/{m}"), sink, |_| {})?;
+        copy_through(src, &under(root, m), &format!("modules/{m}"), sink, |_| {
+            Ok(())
+        })?;
     }
     let sfo = read_whole(src, &under(root, "sce_sys/param.sfo")).ok();
     let content_id = sfo
@@ -1015,8 +1242,9 @@ fn copy_through(
     from: &str,
     to: &str,
     sink: &mut dyn DumpSink,
-    mut tick: impl FnMut(u64),
+    mut tick: impl FnMut(u64) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    validate_relative_path(to)?;
     let size = src
         .size(from)
         .ok_or_else(|| Error::MissingFile(from.to_string()))?;
@@ -1030,7 +1258,7 @@ fn copy_through(
         }
         sink.write(&buf[..got])?;
         off += got as u64;
-        tick(got as u64);
+        tick(got as u64)?;
     }
     sink.finish()
 }
@@ -1039,7 +1267,7 @@ fn import_dump(
     src: &dyn ByteSource,
     root: &str,
     sink: &mut dyn DumpSink,
-    progress: &mut dyn FnMut(Progress<'_>),
+    progress: &mut dyn FnMut(Progress<'_>) -> Result<(), Error>,
 ) -> Result<String, Error> {
     let prefix = under(root, "");
     let mut names: Vec<String> = src
@@ -1063,6 +1291,7 @@ fn import_dump(
     };
     for n in names.iter().filter(|n| **n != manifest) {
         let rel = &n[prefix.len()..];
+        validate_relative_path(rel)?;
         copy_through(src, n, rel, sink, |b| {
             done += b;
             progress(Progress {
@@ -1070,11 +1299,11 @@ fn import_dump(
                 file: rel,
                 done,
                 total,
-            });
+            })
         })?;
     }
     // Last: the marker.
-    copy_through(src, &manifest, DUMP_MANIFEST, sink, |_| {})?;
+    copy_through(src, &manifest, DUMP_MANIFEST, sink, |_| Ok(()))?;
     Ok(content_id)
 }
 
@@ -1082,7 +1311,7 @@ fn import_pfs(
     src: &dyn ByteSource,
     root: &str,
     sink: &mut dyn DumpSink,
-    progress: &mut dyn FnMut(Progress<'_>),
+    progress: &mut dyn FnMut(Progress<'_>) -> Result<(), Error>,
 ) -> Result<String, Error> {
     let pfs = PfsLayer::open(src, root)?;
     let files = pfs.image.files();
@@ -1094,6 +1323,7 @@ fn import_pfs(
     let mut modules: Vec<(String, Vec<u8>)> = Vec::new();
     let mut execs: Vec<(String, Vec<u8>)> = Vec::new();
     for f in &files {
+        validate_relative_path(&f.path)?;
         let ctx = pfs.image.ctx_of(f, &pfs.rif.key);
         let out_path = format!("files/{}", f.path);
         sink.begin(&out_path, ctx.plaintext_size as u64)?;
@@ -1126,7 +1356,7 @@ fn import_pfs(
                     file: &f.path,
                     done,
                     total,
-                });
+                })
             },
         )?;
         sink.finish()?;
@@ -1152,7 +1382,7 @@ fn import_pfs(
             file: path,
             done,
             total,
-        });
+        })?;
         let elf = self2elf(bytes, &pfs.rif.key)?;
         let out_path = format!("modules/{path}");
         sink.begin(&out_path, elf.len() as u64)?;
@@ -1166,7 +1396,7 @@ fn import_pfs(
             file: path,
             done,
             total,
-        });
+        })?;
         let elf = self2elf(bytes, &pfs.rif.key)?;
         let out_path = format!("modules/{path}");
         sink.begin(&out_path, elf.len() as u64)?;
@@ -1220,8 +1450,14 @@ pub struct MemSink {
 }
 
 impl DumpSink for MemSink {
-    fn begin(&mut self, path: &str, size: u64) -> Result<(), Error> {
-        self.cur = Some((path.to_string(), Vec::with_capacity(size as usize)));
+    fn begin(&mut self, path: &str, _size: u64) -> Result<(), Error> {
+        validate_relative_path(path)?;
+        if self.files.iter().any(|(name, _)| name == path)
+            || self.cur.as_ref().is_some_and(|(name, _)| name == path)
+        {
+            return Err(Error::UnsafePath(path.to_string()));
+        }
+        self.cur = Some((path.to_string(), Vec::new()));
         Ok(())
     }
     fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
@@ -1261,6 +1497,7 @@ mod tests {
             app_version: Some("01.03".into()),
             category: Some(category.into()),
             bytes: 0,
+            output_bytes: 0,
             files: 0,
             icon0: None,
             pic0: None,
@@ -1303,6 +1540,7 @@ mod tests {
         let cid = import(src, &mut sink, &mut |p| {
             assert!(p.done >= last, "progress went backwards");
             last = p.done;
+            Ok(())
         })
         .expect("stream import");
         let mut vfs = DirVfs::new(&dir);
@@ -1399,7 +1637,7 @@ mod tests {
         let src = Rc::new(dir_source(&dir));
         let p = probe(src.clone()).expect("probe");
         let mut sink = MemSink::default();
-        import(src, &mut sink, &mut |_| {}).expect("import");
+        import(src, &mut sink, &mut |_| Ok(())).expect("import");
         for (path, _) in &sink.files {
             assert!(p.outputs.contains(path), "{path} written but not planned");
         }
@@ -1425,7 +1663,7 @@ mod tests {
         assert!(p.zipped);
         assert!(p.title_id.is_some());
         let mut sink = MemSink::default();
-        let cid = import(src, &mut sink, &mut |_| {}).expect("import");
+        let cid = import(src, &mut sink, &mut |_| Ok(())).expect("import");
         assert!(!cid.is_empty());
         let eboot = sink
             .files
@@ -1452,7 +1690,7 @@ mod tests {
         let src = Rc::new(MemSource { files });
         let p = probe(src.clone()).expect("probe");
         let mut sink = MemSink::default();
-        import(src, &mut sink, &mut |_| {}).expect("import");
+        import(src, &mut sink, &mut |_| Ok(())).expect("import");
         let manifest = sink
             .files
             .iter()
@@ -1483,6 +1721,41 @@ mod tests {
     }
 
     #[test]
+    fn progress_can_cancel_and_traversal_is_refused() {
+        let mut files = HashMap::new();
+        files.insert("app/eboot.bin".to_string(), vec![0x7f, b'E', b'L', b'F']);
+        files.insert("app/data.bin".to_string(), vec![1; 4096]);
+        let src = Rc::new(MemSource { files });
+        let mut sink = MemSink::default();
+        let mut seen = Vec::new();
+        let error = import(src, &mut sink, &mut |progress| {
+            seen.push((progress.done, progress.total));
+            Err(Error::Cancelled)
+        })
+        .unwrap_err();
+        assert!(matches!(error, Error::Cancelled));
+        assert!(!seen.is_empty() && seen[0].1 > 0);
+
+        let mut files = HashMap::new();
+        files.insert("eboot.bin".to_string(), vec![0x7f, b'E', b'L', b'F']);
+        files.insert("../outside".to_string(), vec![1]);
+        let src = Rc::new(MemSource { files });
+        assert!(probe(src).is_err());
+    }
+
+    #[test]
+    fn zrif_beside_a_pkg_decodes() {
+        let mut files = HashMap::new();
+        files.insert(
+            "game/zrif.txt".to_string(),
+            b"KO5ifR1dQ+eHBoCM1XV0cnYBmw+y38DQyNjE1MzcwhIk7OqGz3+MTMwsrGzsHJxc3Dy8fPwCozE+uAEAbTsMaQ==".to_vec(),
+        );
+        let src = MemSource { files };
+        let decoded = zrif_beside(&src, "game/").unwrap().unwrap();
+        assert_eq!(decoded.len(), 512);
+    }
+
+    #[test]
     fn a_zip_of_a_dump_round_trips() {
         let mut files = HashMap::new();
         files.insert(
@@ -1501,7 +1774,7 @@ mod tests {
         assert_eq!(p.kind, "dump");
         assert!(p.zipped);
         let mut sink = MemSink::default();
-        let cid = import(src, &mut sink, &mut |_| {}).expect("import");
+        let cid = import(src, &mut sink, &mut |_| Ok(())).expect("import");
         assert_eq!(cid, "X");
         let names: Vec<&str> = sink.files.iter().map(|f| f.0.as_str()).collect();
         assert_eq!(names.last(), Some(&DUMP_MANIFEST));

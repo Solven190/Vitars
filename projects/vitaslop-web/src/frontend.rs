@@ -16,8 +16,8 @@ use std::rc::Rc;
 
 use js_sys::{Function, Reflect, Uint8Array};
 use vitaslop_frontend::settings::{self, Settings};
-use vitaslop_ingest::stream::{self, ByteSource, DumpSink};
 use vitaslop_ingest::Error;
+use vitaslop_ingest::stream::{self, ByteSource, DumpSink};
 use wasm_bindgen::prelude::*;
 
 fn js_err(e: JsValue) -> Error {
@@ -42,20 +42,34 @@ struct JsSource(JsValue);
 impl ByteSource for JsSource {
     fn list(&self) -> Vec<String> {
         match call(&self.0, "list", &[]) {
-            Ok(v) => js_sys::Array::from(&v).iter().filter_map(|x| x.as_string()).collect(),
+            Ok(v) => js_sys::Array::from(&v)
+                .iter()
+                .filter_map(|x| x.as_string())
+                .collect(),
             Err(_) => Vec::new(),
         }
     }
     fn size(&self, path: &str) -> Option<u64> {
-        call(&self.0, "size", &[JsValue::from_str(path)]).ok()?.as_f64().map(|f| f as u64)
+        call(&self.0, "size", &[JsValue::from_str(path)])
+            .ok()?
+            .as_f64()
+            .map(|f| f as u64)
     }
     fn read_at(&self, path: &str, off: u64, buf: &mut [u8]) -> Result<usize, Error> {
         // A fresh view for each call: the wasm memory may have grown (and moved) since
         // the last one, and a view is only valid until it does.
         let view = Uint8Array::new_with_length(buf.len() as u32);
-        let n = call(&self.0, "readAt", &[JsValue::from_str(path), JsValue::from_f64(off as f64), view.clone().into()])?
-            .as_f64()
-            .ok_or_else(|| Error::Io("readAt returned no count".into()))? as usize;
+        let n = call(
+            &self.0,
+            "readAt",
+            &[
+                JsValue::from_str(path),
+                JsValue::from_f64(off as f64),
+                view.clone().into(),
+            ],
+        )?
+        .as_f64()
+        .ok_or_else(|| Error::Io("readAt returned no count".into()))? as usize;
         let n = n.min(buf.len());
         view.subarray(0, n as u32).copy_to(&mut buf[..n]);
         Ok(n)
@@ -67,7 +81,12 @@ struct JsSink(JsValue);
 
 impl DumpSink for JsSink {
     fn begin(&mut self, path: &str, size: u64) -> Result<(), Error> {
-        call(&self.0, "begin", &[JsValue::from_str(path), JsValue::from_f64(size as f64)]).map(|_| ())
+        call(
+            &self.0,
+            "begin",
+            &[JsValue::from_str(path), JsValue::from_f64(size as f64)],
+        )
+        .map(|_| ())
     }
     fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
         // `Uint8Array::from` copies into a JS-owned buffer, so the sink may keep it.
@@ -113,7 +132,12 @@ pub fn ingest_probe(source: JsValue) -> Result<JsValue, JsValue> {
     // An add-on: the directory it installs as (see `ingest::addcont`), else null.
     let addon_dir = p
         .is_addcont()
-        .then(|| p.content_id.as_deref().and_then(vitaslop_ingest::addcont::dir_name).map(str::to_string))
+        .then(|| {
+            p.content_id
+                .as_deref()
+                .and_then(vitaslop_ingest::addcont::dir_name)
+                .map(str::to_string)
+        })
         .flatten();
     set(&out, "isAddon", JsValue::from_bool(p.is_addcont()));
     set(&out, "addonDir", opt_str(&addon_dir));
@@ -124,7 +148,11 @@ pub fn ingest_probe(source: JsValue) -> Result<JsValue, JsValue> {
     set(&out, "files", JsValue::from_f64(p.files as f64));
     set(&out, "icon0", opt_bytes(&p.icon0));
     set(&out, "pic0", opt_bytes(&p.pic0));
-    set(&out, "missingWorkBin", JsValue::from_bool(p.missing_work_bin));
+    set(
+        &out,
+        "missingWorkBin",
+        JsValue::from_bool(p.missing_work_bin),
+    );
     let outs = js_sys::Array::new();
     for o in &p.outputs {
         outs.push(&JsValue::from_str(o));
@@ -136,7 +164,11 @@ pub fn ingest_probe(source: JsValue) -> Result<JsValue, JsValue> {
 /// Stream a container into a dump tree. `progress(stage, file, done, total)` is
 /// called per chunk. Returns the content id.
 #[wasm_bindgen]
-pub fn ingest_import(source: JsValue, sink: JsValue, progress: Function) -> Result<String, JsValue> {
+pub fn ingest_import(
+    source: JsValue,
+    sink: JsValue,
+    progress: Function,
+) -> Result<String, JsValue> {
     crate::logging::install_panic_hook();
     let src: Rc<dyn ByteSource> = Rc::new(JsSource(source));
     let mut sink = JsSink(sink);
@@ -148,6 +180,7 @@ pub fn ingest_import(source: JsValue, sink: JsValue, progress: Function) -> Resu
             &JsValue::from_f64(p.done as f64),
             &JsValue::from_f64(p.total as f64),
         );
+        Ok(())
     };
     stream::import(src, &mut sink, &mut report).map_err(|e| JsValue::from_str(&e.to_string()))
 }
@@ -166,19 +199,27 @@ fn repatch_game(game_paths: &[String], addons: &[String]) -> vitaslop_ingest::re
 /// the import would refuse: an overlay for another title, nothing to lay over, or files nothing
 /// would read. `game_paths` / `addons`: the stored title's paths and add-on directories.
 #[wasm_bindgen]
-pub fn repatch_plan(source: JsValue, title_id: &str, picked_root: bool, game_paths: Vec<String>, addons: Vec<String>) -> Result<JsValue, JsValue> {
+pub fn repatch_plan(
+    source: JsValue,
+    title_id: &str,
+    picked_root: bool,
+    game_paths: Vec<String>,
+    addons: Vec<String>,
+) -> Result<JsValue, JsValue> {
     crate::logging::install_panic_hook();
     let src: Rc<dyn ByteSource> = Rc::new(JsSource(source));
     let names = src.list();
     let (names, picked_root) = match names.as_slice() {
         [one] if one.to_ascii_lowercase().ends_with(".zip") => {
-            let z = stream::ZipSource::open(src.clone(), one).map_err(|e| JsValue::from_str(&format!("{one}: {e}")))?;
+            let z = stream::ZipSource::open(src.clone(), one)
+                .map_err(|e| JsValue::from_str(&format!("{one}: {e}")))?;
             (z.list(), false)
         }
         _ => (names, picked_root),
     };
     let game = repatch_game(&game_paths, &addons);
-    let plan = vitaslop_ingest::repatch::plan(&names, title_id, picked_root, &game).map_err(|e| JsValue::from_str(&e))?;
+    let plan = vitaslop_ingest::repatch::plan(&names, title_id, picked_root, &game)
+        .map_err(|e| JsValue::from_str(&e))?;
     let out = js_sys::Array::new();
     for (_, t) in &plan.files {
         out.push(&JsValue::from_str(&t.stored()));
@@ -212,10 +253,12 @@ pub fn repatch_import(
             &JsValue::from_f64(p.done as f64),
             &JsValue::from_f64(p.total as f64),
         );
+        Ok(())
     };
     let game = repatch_game(&game_paths, &addons);
-    let got = vitaslop_ingest::repatch::import(src, title_id, picked_root, &game, &mut sink, &mut report)
-        .map_err(|e| JsValue::from_str(&e))?;
+    let got =
+        vitaslop_ingest::repatch::import(src, title_id, picked_root, &game, &mut sink, &mut report)
+            .map_err(|e| JsValue::from_str(&e))?;
     let strs = |v: &[String]| {
         let a = js_sys::Array::new();
         for s in v {
@@ -274,7 +317,11 @@ pub fn jpeg_bench(bytes: &[u8], n: u32) -> JsValue {
     let now = || js_sys::Date::now();
     let out = js_sys::Object::new();
     let Some((w, h)) = vitaslop_runtime::vita::jpeg::bench_dimensions(bytes) else {
-        set(&out, "error", JsValue::from_str("not a JPEG this decoder can read"));
+        set(
+            &out,
+            "error",
+            JsValue::from_str("not a JPEG this decoder can read"),
+        );
         return out.into();
     };
     // One warm decode first: the first touches cold code paths and would be the whole answer
@@ -288,7 +335,11 @@ pub fn jpeg_bench(bytes: &[u8], n: u32) -> JsValue {
     set(&out, "width", JsValue::from_f64(f64::from(w)));
     set(&out, "height", JsValue::from_f64(f64::from(h)));
     set(&out, "msPerDecode", JsValue::from_f64(per));
-    set(&out, "megapixelsPerSecond", JsValue::from_f64(f64::from(w * h) / (per / 1000.0) / 1.0e6));
+    set(
+        &out,
+        "megapixelsPerSecond",
+        JsValue::from_f64(f64::from(w * h) / (per / 1000.0) / 1.0e6),
+    );
     out.into()
 }
 
@@ -300,23 +351,29 @@ pub fn settings_defaults() -> String {
 
 /// Defaults, then the global record, then the title patch - the settings a run uses.
 #[wasm_bindgen]
-pub fn settings_effective(global_json: &str, title_patch_json: Option<String>) -> Result<String, JsValue> {
-    let global: serde_json::Value =
-        serde_json::from_str(global_json).map_err(|e| JsValue::from_str(&format!("settings: {e}")))?;
+pub fn settings_effective(
+    global_json: &str,
+    title_patch_json: Option<String>,
+) -> Result<String, JsValue> {
+    let global: serde_json::Value = serde_json::from_str(global_json)
+        .map_err(|e| JsValue::from_str(&format!("settings: {e}")))?;
     let patch: Option<serde_json::Value> = match title_patch_json {
-        Some(s) if !s.trim().is_empty() => {
-            Some(serde_json::from_str(&s).map_err(|e| JsValue::from_str(&format!("title settings: {e}")))?)
-        }
+        Some(s) if !s.trim().is_empty() => Some(
+            serde_json::from_str(&s)
+                .map_err(|e| JsValue::from_str(&format!("title settings: {e}")))?,
+        ),
         _ => None,
     };
-    Ok(settings::effective(&global, patch.as_ref()).to_value().to_string())
+    Ok(settings::effective(&global, patch.as_ref())
+        .to_value()
+        .to_string())
 }
 
 /// The `VITASLOP_*` knobs an effective settings record configures a run with.
 #[wasm_bindgen]
 pub fn settings_run_knobs(effective_json: &str) -> Result<JsValue, JsValue> {
-    let v: serde_json::Value =
-        serde_json::from_str(effective_json).map_err(|e| JsValue::from_str(&format!("settings: {e}")))?;
+    let v: serde_json::Value = serde_json::from_str(effective_json)
+        .map_err(|e| JsValue::from_str(&format!("settings: {e}")))?;
     let knobs: BTreeMap<String, String> = Settings::from_value(&v).run_knobs();
     let out = js_sys::Object::new();
     for (k, v) in knobs {

@@ -8,7 +8,7 @@
 //! Paths are '/'-separated and relative to the container root (no leading
 //! slash), e.g. `"sce_pfs/files.db"`.
 
-use super::Error;
+use super::{Error, validate_relative_path};
 use std::collections::BTreeMap;
 
 /// Read-only random access to container files by path.
@@ -110,11 +110,34 @@ impl DirVfs {
 #[cfg(not(target_arch = "wasm32"))]
 impl Vfs for DirVfs {
     fn read(&self, path: &str) -> Result<Vec<u8>, Error> {
-        std::fs::read(self.root.join(normalize(path)))
-            .map_err(|_| Error::MissingFile(path.to_string()))
+        let path = normalize(path);
+        validate_relative_path(&path)?;
+        let mut full = self.root.clone();
+        for part in path.split('/') {
+            full.push(part);
+            if std::fs::symlink_metadata(&full)
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(Error::UnsafePath(path));
+            }
+        }
+        std::fs::read(full).map_err(|_| Error::MissingFile(path))
     }
     fn exists(&self, path: &str) -> bool {
-        self.root.join(normalize(path)).is_file()
+        let path = normalize(path);
+        if validate_relative_path(&path).is_err() {
+            return false;
+        }
+        let mut full = self.root.clone();
+        for part in path.split('/') {
+            full.push(part);
+            match std::fs::symlink_metadata(&full) {
+                Ok(meta) if !meta.file_type().is_symlink() => {}
+                _ => return false,
+            }
+        }
+        full.is_file()
     }
     fn list(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -129,6 +152,9 @@ fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
         return;
     };
     for e in entries.flatten() {
+        if e.file_type().map(|kind| kind.is_symlink()).unwrap_or(true) {
+            continue;
+        }
         let p = e.path();
         if p.is_dir() {
             walk(root, &p, out);

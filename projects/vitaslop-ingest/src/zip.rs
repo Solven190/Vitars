@@ -10,8 +10,8 @@
 //! `std::fs::read` and browser bytes handed in from JS. Entries are decompressed
 //! into a [`MemVfs`](super::vfs::MemVfs).
 
-use super::vfs::MemVfs;
-use super::{Error, Reader};
+use super::vfs::{MemVfs, Vfs};
+use super::{Error, Reader, validate_relative_path};
 
 const EOCD_SIG: u32 = 0x0605_4b50; // "PK\x05\x06"
 const CDIR_SIG: u32 = 0x0201_4b50; // "PK\x01\x02"
@@ -45,9 +45,19 @@ pub fn read_zip(bytes: &[u8]) -> Result<MemVfs, Error> {
             .get(cd + 46..cd + 46 + name_len)
             .ok_or(Error::OutOfBounds("zip name"))?;
         let name = String::from_utf8_lossy(name).into_owned();
+        let external_attrs = r.u32(cd + 38)?;
+        if (external_attrs >> 16) & 0o170000 == 0o120000 {
+            return Err(Error::UnsafePath(name));
+        }
 
         // Directory entries (trailing '/') carry no data.
-        if !name.ends_with('/') {
+        if name.ends_with('/') {
+            validate_relative_path(name.trim_end_matches('/'))?;
+        } else {
+            validate_relative_path(&name)?;
+            if vfs.exists(&name) {
+                return Err(Error::UnsafePath(name));
+            }
             let data = read_local_entry(bytes, local_off, method, comp_size, uncomp_size)?;
             vfs.insert(name, data);
         }
@@ -244,6 +254,23 @@ mod tests {
         assert_eq!(vfs.read("empty").unwrap(), Vec::<u8>::new());
         assert_eq!(vfs.read("squishy").unwrap(), squishy);
         assert_eq!(vfs.read("dir/random.bin").unwrap(), random);
+    }
+
+    #[test]
+    fn traversal_and_duplicate_entries_are_refused() {
+        for entries in [
+            vec![("../outside".to_string(), vec![1])],
+            vec![("/outside".to_string(), vec![1])],
+            vec![
+                ("same.bin".to_string(), vec![1]),
+                ("same.bin".to_string(), vec![2]),
+            ],
+        ] {
+            assert!(matches!(
+                read_zip(&write_zip(&entries)),
+                Err(Error::UnsafePath(_))
+            ));
+        }
     }
 
     #[test]
