@@ -1025,6 +1025,7 @@ impl FileTable {
         let prefix = format!("{key}/");
         self.files.keys().any(|k| k.starts_with(&prefix))
             || self.backed.keys().any(|k| k.starts_with(&prefix))
+            || self.archived.keys().any(|k| k.starts_with(&prefix))
             || self.dirs.iter().any(|d| d.starts_with(&prefix))
     }
 

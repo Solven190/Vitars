@@ -303,6 +303,41 @@ pub(super) fn overlay_get_list(
     }
 }
 
+/// int sceFiosOverlayGetList02(SceUID pid, SceUInt8 min_order,
+///     SceUInt8 max_order, SceFiosOverlayID *out_ids, SceUInt32 max_ids,
+///     SceUInt32 *actual_ids)
+///
+/// The user-side spelling takes flat arguments, unlike the kernel syscall's args
+/// block. It returns success and reports the total through `actual_ids`; leaving
+/// that count untouched lets the caller iterate over uninitialized overlay IDs.
+#[hostcall]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn overlay_get_list02(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    pid: i32,
+    min_order: u32,
+    max_order: u32,
+    out_ids: Ptr,
+    max_ids: u32,
+    actual_ids: Ptr,
+) -> i32 {
+    if !is_own_process(pid) || (out_ids.is_null() && max_ids != 0) {
+        EINVAL
+    } else {
+        let ids = st.fios_overlay_ids(min_order as u8, max_order as u8);
+        if !actual_ids.is_null() {
+            ctx.write_u32(actual_ids.addr(), ids.len() as u32);
+        }
+        if !out_ids.is_null() {
+            for (i, id) in ids.iter().take(max_ids as usize).enumerate() {
+                ctx.write_u32(out_ids.addr() + i as u32 * 4, *id as u32);
+            }
+        }
+        0
+    }
+}
+
 /// Offsets within `SceFiosResolveSyncSyscallArgs` / the with-range variant (both
 /// 0x18): the output path buffer, then its length. The range form additionally
 /// carries the two order bounds as bytes at 0x08 and 0x09.

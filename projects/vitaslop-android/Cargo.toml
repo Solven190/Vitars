@@ -43,6 +43,9 @@ serde_json = "1"
 # JNI bindings for the Kotlin bridge. Pinned to the release already in
 # Cargo.lock through the GPU stack.
 jni = "0.22"
+# Wasmtime parallel compilation pool. Pinned to the release already in
+# Cargo.lock through Wasmtime.
+rayon = "1.12"
 # Raw window/display handles for the surface. The types are platform
 # agnostic; only the Android handle variant is ever constructed (gfx.rs),
 # but the dependency stays unconditional so the crate also compiles on

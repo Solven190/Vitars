@@ -2786,8 +2786,8 @@ fn dispatch_inner(
         sv_nid::FIOS_OVERLAY_GET_INFO_FOR_PROCESS => cont!(fios2::overlay_get_info_for_process(ctx, st)),
         sv_nid::FIOS_OVERLAY_MODIFY_FOR_PROCESS => cont!(fios2::overlay_modify_for_process(ctx, st)),
         sv_nid::FIOS_OVERLAY_REMOVE_FOR_PROCESS => cont!(fios2::overlay_remove_for_process(ctx, st)),
-        sv_nid::FIOS_OVERLAY_GET_LIST => cont!(fios2::overlay_get_list(ctx, st)),
-        // The two resolves are the exception: flat arguments, not the syscall args block.
+        sv_nid::FIOS_OVERLAY_GET_LIST => cont!(fios2::overlay_get_list02(ctx, st)),
+        // The list and resolves are the exceptions: flat arguments, not syscall args blocks.
         sv_nid::FIOS_OVERLAY_RESOLVE_SYNC => cont!(fios2::overlay_resolve_sync02(ctx, st)),
         sv_nid::FIOS_OVERLAY_RESOLVE_WITH_RANGE_SYNC => {
             cont!(fios2::overlay_resolve_with_range_sync02(ctx, st))

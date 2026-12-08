@@ -568,118 +568,145 @@ fn select_decoder_inner(
     let count = infos
         .len(env)
         .map_err(|e| jni_err("MediaCodecList length", env, e))?;
-    let mime_obj: JObject = env
-        .new_string(mime)
-        .map_err(|e| jni_err("new_string mime", env, e))?
-        .into();
     let mut first: Option<String> = None;
     let mut hardware_match: Option<String> = None;
     let mut low_latency_match: Option<String> = None;
     for index in 0..count {
-        let info = match infos.get_element(env, index) {
-            Ok(info) => info,
+        // One local frame per codec entry.
+        let candidate = env.with_local_frame(
+            16,
+            |env| -> std::result::Result<Option<(String, bool, bool)>, jni::errors::Error> {
+                let info = match infos.get_element(env, index) {
+                    Ok(info) => info,
+                    Err(_) => {
+                        env.exception_clear();
+                        return Ok(None);
+                    }
+                };
+                let is_encoder = match env
+                    .call_method(&info, jni_str!("isEncoder"), jni_sig!("()Z"), &[])
+                    .and_then(|v| v.z())
+                {
+                    Ok(v) => v,
+                    Err(_) => {
+                        env.exception_clear();
+                        return Ok(None);
+                    }
+                };
+                if is_encoder {
+                    return Ok(None);
+                }
+                let mime_obj: JObject = match env.new_string(mime) {
+                    Ok(s) => s.into(),
+                    Err(_) => {
+                        env.exception_clear();
+                        return Ok(None);
+                    }
+                };
+                let caps = match env
+                    .call_method(
+                        &info,
+                        jni_str!("getCapabilitiesForType"),
+                        jni_sig!(
+                            "(Ljava/lang/String;)Landroid/media/MediaCodecInfo$CodecCapabilities;"
+                        ),
+                        &[JValue::Object(&mime_obj)],
+                    )
+                    .and_then(|v| v.l())
+                {
+                    Ok(caps) => caps,
+                    Err(_) => {
+                        env.exception_clear();
+                        return Ok(None);
+                    }
+                };
+                if caps.is_null() {
+                    return Ok(None);
+                }
+                let name = match env
+                    .call_method(
+                        &info,
+                        jni_str!("getName"),
+                        jni_sig!("()Ljava/lang/String;"),
+                        &[],
+                    )
+                    .and_then(|v| v.l())
+                {
+                    Ok(name_obj) => java_string(env, name_obj),
+                    Err(_) => {
+                        env.exception_clear();
+                        return Ok(None);
+                    }
+                };
+                let is_hardware = match env
+                    .call_method(
+                        &info,
+                        jni_str!("isHardwareAccelerated"),
+                        jni_sig!("()Z"),
+                        &[],
+                    )
+                    .and_then(|v| v.z())
+                {
+                    Ok(v) => v,
+                    Err(_) => {
+                        env.exception_clear();
+                        return Ok(None);
+                    }
+                };
+                let supports_low_latency = if low_latency && is_hardware == hardware {
+                    let feature_obj: JObject = match env.new_string("low-latency") {
+                        Ok(s) => s.into(),
+                        Err(_) => {
+                            env.exception_clear();
+                            return Ok(None);
+                        }
+                    };
+                    match env
+                        .call_method(
+                            &caps,
+                            jni_str!("isFeatureSupported"),
+                            jni_sig!("(Ljava/lang/String;)Z"),
+                            &[JValue::Object(&feature_obj)],
+                        )
+                        .and_then(|v| v.z())
+                    {
+                        Ok(v) => v,
+                        Err(_) => {
+                            env.exception_clear();
+                            return Ok(None);
+                        }
+                    }
+                } else {
+                    false
+                };
+                Ok(Some((name, is_hardware, supports_low_latency)))
+            },
+        );
+        let candidate = match candidate {
+            Ok(candidate) => candidate,
             Err(_) => {
                 env.exception_clear();
-                continue;
+                None
             }
         };
-        let is_encoder = match env
-            .call_method(&info, jni_str!("isEncoder"), jni_sig!("()Z"), &[])
-            .and_then(|v| v.z())
-        {
-            Ok(v) => v,
-            Err(_) => {
-                env.exception_clear();
-                continue;
-            }
-        };
-        if is_encoder {
+        let Some((name, is_hardware, supports_low_latency)) = candidate else {
             continue;
-        }
-        let caps = match env
-            .call_method(
-                &info,
-                jni_str!("getCapabilitiesForType"),
-                jni_sig!("(Ljava/lang/String;)Landroid/media/MediaCodecInfo$CodecCapabilities;"),
-                &[JValue::Object(&mime_obj)],
-            )
-            .and_then(|v| v.l())
-        {
-            Ok(caps) => caps,
-            Err(_) => {
-                env.exception_clear();
-                continue;
-            }
-        };
-        if caps.is_null() {
-            continue;
-        }
-        let name = match env
-            .call_method(
-                &info,
-                jni_str!("getName"),
-                jni_sig!("()Ljava/lang/String;"),
-                &[],
-            )
-            .and_then(|v| v.l())
-        {
-            Ok(name_obj) => java_string(env, name_obj),
-            Err(_) => {
-                env.exception_clear();
-                continue;
-            }
         };
         if first.is_none() {
             first = Some(name.clone());
         }
-        let is_hardware = match env
-            .call_method(
-                &info,
-                jni_str!("isHardwareAccelerated"),
-                jni_sig!("()Z"),
-                &[],
-            )
-            .and_then(|v| v.z())
-        {
-            Ok(v) => v,
-            Err(_) => {
-                env.exception_clear();
-                continue;
-            }
-        };
         if is_hardware != hardware {
             continue;
         }
         if hardware_match.is_none() {
             hardware_match = Some(name.clone());
         }
-        if low_latency {
-            let feature_obj: JObject = match env.new_string("low-latency") {
-                Ok(s) => s.into(),
-                Err(_) => {
-                    env.exception_clear();
-                    continue;
-                }
-            };
-            let supported = match env
-                .call_method(
-                    &caps,
-                    jni_str!("isFeatureSupported"),
-                    jni_sig!("(Ljava/lang/String;)Z"),
-                    &[JValue::Object(&feature_obj)],
-                )
-                .and_then(|v| v.z())
-            {
-                Ok(v) => v,
-                Err(_) => {
-                    env.exception_clear();
-                    continue;
-                }
-            };
-            if supported {
-                low_latency_match = Some(name);
-                break;
-            }
+        if !low_latency {
+            break;
+        }
+        if supports_low_latency {
+            low_latency_match = Some(name);
+            break;
         }
     }
     Ok(low_latency_match.or(hardware_match).or(first))

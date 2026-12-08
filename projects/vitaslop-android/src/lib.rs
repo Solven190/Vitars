@@ -22,7 +22,7 @@ mod logging;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use jni::objects::{JClass, JIntArray, JObject, JShortArray, JString};
@@ -53,6 +53,10 @@ const RUN_CHUNK_ROUNDS: u64 = 1024;
 
 /// Wall-clock budget for one `nativeRunFrames` call.
 const RUN_CALL_BUDGET: Duration = Duration::from_millis(50);
+
+/// Compile pool bounds.
+const COMPILE_WORKERS: usize = 4;
+const COMPILE_WORKER_STACK: usize = 8 * 1024 * 1024;
 
 /// The shared PCM ring, reachable without the bridge lock so audio
 /// polling never waits on the guest run.
@@ -122,6 +126,20 @@ fn bridge() -> &'static Mutex<BridgeState> {
 
 fn lock_bridge() -> std::sync::MutexGuard<'static, BridgeState> {
     bridge().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Initialize the compile pool once.
+fn init_compile_pool() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        if let Err(error) = rayon::ThreadPoolBuilder::new()
+            .num_threads(COMPILE_WORKERS)
+            .stack_size(COMPILE_WORKER_STACK)
+            .build_global()
+        {
+            tracing::warn!(target: "vitaslop::android", "compile pool: {error}");
+        }
+    });
 }
 
 /// Apply a knob only when the engine allows it from outside the environment.
@@ -346,6 +364,7 @@ fn native_init(
             ),
         }
     }
+    init_compile_pool();
     // Base knobs for every run; SMP stays off for v1.
     apply_knob("VITASLOP_FRAME_TOPUP", "0");
     apply_knob("VITASLOP_GXP_LIVE", "1");
@@ -453,10 +472,8 @@ fn native_boot(
     // default exe-based token would reuse a stale build's cache.
     let cache =
         CompileCache::new_with_token(std::path::Path::new(&game_dir), "eboot.bin", &version);
-    // EXPERIMENT (temporary, revert after the phone test): PC tracking off
-    // to test whether tracking crashes Cranelift on RE2's code. Tracking
-    // normally stays on: it names a trap's block by guest PC.
-    vitaslop_transpiler::set_track_pc(false);
+    // PC tracking names a trap's block by guest PC.
+    vitaslop_transpiler::set_track_pc(true);
     let mut sched =
         match boot_retail_exec(&game_dir, Box::new(world), QUANTUM_FUEL, None, Some(&cache)) {
             Ok(sched) => sched,
@@ -685,8 +702,8 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
     // Boot without the bridge lock, so input, pause, shutdown and
     // Diagnostics are not blocked on it.
     let cache = CompileCache::new_with_token(std::path::Path::new(&game_dir), &path, &version);
-    // EXPERIMENT (temporary): same flag as the first boot, off for this run.
-    vitaslop_transpiler::set_track_pc(false);
+    // PC tracking on for this run.
+    vitaslop_transpiler::set_track_pc(true);
     let mut next = match boot_retail_exec(
         &game_dir,
         Box::new(AndroidWorld::new(input)),

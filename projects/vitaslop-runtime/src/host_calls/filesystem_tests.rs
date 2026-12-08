@@ -161,6 +161,15 @@ fn a_backed_file_appears_in_a_listing_with_its_size() {
 }
 
 #[test]
+fn an_archive_only_directory_is_a_directory() {
+    let mut st = state();
+    st.fs
+        .archived
+        .insert("assets/dir/file.bin".to_string(), (0, 0));
+    assert!(st.io_is_dir("app0:/assets/dir"));
+}
+
+#[test]
 fn write_then_read_back_via_the_vfs() {
     let mut st = state();
     let fd = st.io_open("ux0:/a", SCE_O_WRONLY | SCE_O_CREAT);
