@@ -222,7 +222,9 @@ pub fn fast_lock(w: &mut dyn GuestWords, work: u32, thid: i32, lock_count: u32) 
         return false;
     }
     let held = get(w, work, off::COUNT);
-    if held & CONTENDED != 0 {
+    if held & CONTENDED != 0 || held == i32::MAX as u32 {
+        // Contended, or at the depth ceiling where the host defines the
+        // overflow error instead of wrapping the count.
         return false;
     }
     if held == 0 {

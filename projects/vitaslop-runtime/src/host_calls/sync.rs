@@ -99,6 +99,8 @@ struct MutexRec {
 struct MutexWaiter {
     thid: i32,
     deadline: Option<u64>,
+    /// Recursion depth this waiter's lock asked for, granted whole on handoff.
+    count: i32,
 }
 
 /// What the HOST still keeps for a lightweight mutex: the threads parked on it, in FIFO
@@ -452,19 +454,31 @@ impl SyncObjects {
             .and_then(|m| m.owner)
     }
 
-    /// Take `uid` for `thid`: name the owner and bump the recursion depth.
-    fn mutex_take(&mut self, w: &mut dyn GuestWords, uid: i32, thid: i32) {
+    /// Take `uid` for `thid`: name the owner and add `count` recursion levels.
+    /// Callers validate `count >= 1` and that the depth cannot overflow.
+    fn mutex_take(&mut self, w: &mut dyn GuestWords, uid: i32, thid: i32, count: i32) {
         use crate::vita::kmutex;
         if self.mutex_in_table(w, uid) {
             let n = kmutex::count(w, self.mutex_table, uid);
             kmutex::set_owner(w, self.mutex_table, uid, thid);
-            kmutex::set_count(w, self.mutex_table, uid, n + 1);
+            kmutex::set_count(w, self.mutex_table, uid, n + count);
             return;
         }
         if let Some(m) = self.mutexes.iter_mut().find(|m| m.uid == uid) {
             m.owner = Some(thid);
-            m.count += 1;
+            m.count += count;
         }
+    }
+
+    /// Current recursion depth of `uid` in whichever home holds it.
+    fn mutex_depth(&self, w: &dyn GuestWords, uid: i32) -> i32 {
+        if self.mutex_in_table(w, uid) {
+            return crate::vita::kmutex::count(w, self.mutex_table, uid);
+        }
+        self.mutexes
+            .iter()
+            .find(|m| m.uid == uid)
+            .map_or(0, |m| m.count)
     }
 
     /// Publish `uid`'s parked-waiter COUNT into its table entry, so the emitted form can see
@@ -532,6 +546,7 @@ impl SyncObjects {
         w: &mut dyn GuestWords,
         uid: i32,
         cur: i32,
+        count: i32,
         deadline: Option<u64>,
     ) -> bool {
         if !self.mutexes.iter().any(|m| m.uid == uid) {
@@ -540,11 +555,11 @@ impl SyncObjects {
         }
         match self.mutex_owner(w, uid) {
             None => {
-                self.mutex_take(w, uid, cur);
+                self.mutex_take(w, uid, cur, count);
                 true
             }
             Some(o) if o == cur => {
-                self.mutex_take(w, uid, cur);
+                self.mutex_take(w, uid, cur, count);
                 true
             }
             Some(_) => {
@@ -552,12 +567,27 @@ impl SyncObjects {
                     m.waiters.push(MutexWaiter {
                         thid: cur,
                         deadline,
+                        count,
                     });
                 }
                 self.mutex_publish_waiters(w, uid);
                 false
             }
         }
+    }
+
+    /// Whether adding `count` levels for owner `cur` would overflow the depth.
+    /// Only the owner can deepen a held mutex, so a free or contended lock
+    /// never overflows here.
+    pub(super) fn mutex_lock_overflows(
+        &self,
+        w: &dyn GuestWords,
+        uid: i32,
+        cur: i32,
+        count: i32,
+    ) -> bool {
+        self.mutex_owner(w, uid) == Some(cur)
+            && self.mutex_depth(w, uid).checked_add(count).is_none()
     }
 
     pub(super) fn mutex_contended(&self, w: &dyn GuestWords, uid: i32, cur: i32) -> bool {
@@ -567,14 +597,19 @@ impl SyncObjects {
         matches!(self.mutex_owner(w, uid), Some(o) if o != cur)
     }
 
-    pub(super) fn mutex_unlock(&mut self, cx: &mut Sched, w: &mut dyn GuestWords, uid: i32) {
+    pub(super) fn mutex_unlock(
+        &mut self,
+        cx: &mut Sched,
+        w: &mut dyn GuestWords,
+        uid: i32,
+        count: i32,
+    ) {
         use crate::vita::kmutex;
         let mut wake = None;
         let in_table = self.mutex_in_table(w, uid);
         if self.mutexes.iter().any(|m| m.uid == uid) {
-            let count = if in_table {
-                let n = kmutex::count(w, self.mutex_table, uid);
-                let n = if n > 0 { n - 1 } else { 0 };
+            let remaining = if in_table {
+                let n = (kmutex::count(w, self.mutex_table, uid) - count).max(0);
                 kmutex::set_count(w, self.mutex_table, uid, n);
                 n
             } else {
@@ -583,17 +618,20 @@ impl SyncObjects {
                     .iter_mut()
                     .find(|m| m.uid == uid)
                     .expect("just checked");
-                if m.count > 0 {
-                    m.count -= 1;
-                }
+                m.count = (m.count - count).max(0);
                 m.count
             };
-            if count == 0 {
+            if remaining == 0 {
                 let next = self
                     .mutexes
                     .iter_mut()
                     .find(|m| m.uid == uid)
-                    .and_then(|m| (!m.waiters.is_empty()).then(|| m.waiters.remove(0).thid));
+                    .and_then(|m| {
+                        (!m.waiters.is_empty()).then(|| {
+                            let waiter = m.waiters.remove(0);
+                            (waiter.thid, waiter.count)
+                        })
+                    });
                 match next {
                     // A table entry needs no "free" write: `count == 0` IS free, which is why
                     // the owner word is meaningful only beside a non-zero count.
@@ -606,8 +644,8 @@ impl SyncObjects {
                             m.owner = None;
                         }
                     }
-                    Some(next) => {
-                        self.mutex_take(w, uid, next);
+                    Some((next, depth)) => {
+                        self.mutex_take(w, uid, next, depth);
                         self.mutex_publish_waiters(w, uid);
                         wake = Some(next);
                     }
@@ -634,13 +672,14 @@ impl SyncObjects {
         let mut wake = true;
         if self.mutexes.iter().any(|m| m.uid == uid) {
             match self.mutex_owner(w, uid) {
-                None => self.mutex_take(w, uid, thid),
-                Some(o) if o == thid => self.mutex_take(w, uid, thid),
+                None => self.mutex_take(w, uid, thid, 1),
+                Some(o) if o == thid => self.mutex_take(w, uid, thid, 1),
                 Some(_) => {
                     if let Some(m) = self.mutexes.iter_mut().find(|m| m.uid == uid) {
                         m.waiters.push(MutexWaiter {
                             thid,
                             deadline: None,
+                            count: 1,
                         });
                     }
                     self.mutex_publish_waiters(w, uid);
@@ -1048,7 +1087,7 @@ impl SyncObjects {
         let Some(mutex) = self.conds.iter().find(|c| c.uid == uid).map(|c| c.mutex) else {
             return;
         };
-        self.mutex_unlock(cx, w, mutex);
+        self.mutex_unlock(cx, w, mutex, 1);
         let cur = cx.current;
         if let Some(c) = self.conds.iter_mut().find(|c| c.uid == uid) {
             c.waiters.push(CondWaiter {

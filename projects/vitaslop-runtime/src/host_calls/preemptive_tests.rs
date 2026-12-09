@@ -700,7 +700,7 @@ fn timed_kernel_mutex_lock_expires_and_leaves_the_queue() {
     st.set_current(1);
     assert!(st.mutex_lock(kw, m));
     st.set_current(2);
-    assert!(!st.mutex_lock_timed(kw, m, Some(500)), "contended: parks");
+    assert!(!st.mutex_lock_timed(kw, m, 1, Some(500)), "contended: parks");
     let waiters_word =
         crate::vita::kmutex::entry_addr(0x8000, m) + crate::vita::kmutex::off::WAITERS;
     assert_eq!(kw.word(waiters_word), 1);
@@ -718,6 +718,40 @@ fn timed_kernel_mutex_lock_expires_and_leaves_the_queue() {
     assert_eq!(kw.word(waiters_word), 0, "expiry is republished on unlock");
     st.set_current(3);
     assert!(!st.mutex_contended(kw, m), "free after the owner unlocks");
+}
+
+#[test]
+fn kernel_mutex_lock_and_unlock_counts_move_the_whole_depth() {
+    let mut st = state();
+    let kw = &mut Words::default();
+    st.set_mutex_table(0x8000);
+    let m = st.create_mutex(kw, "test", 0, 0);
+    let depth = |st: &VitaState, kw: &Words| st.mutex_info(kw, m).map(|info| (info.3, info.4));
+    // Thread 1 takes three levels at once; thread 2 parks asking for two.
+    st.set_current(1);
+    assert!(st.mutex_lock_timed(kw, m, 3, None));
+    assert_eq!(depth(&st, kw), Some((3, 1)));
+    st.set_current(2);
+    assert!(!st.mutex_lock_timed(kw, m, 2, None), "contended: parks");
+    // Releasing two of three levels keeps thread 1 the owner and wakes nobody.
+    st.set_current(1);
+    st.mutex_unlock_count(kw, m, 2);
+    assert_eq!(depth(&st, kw), Some((1, 1)));
+    assert!(st.take_wakes().is_empty());
+    // The last level hands thread 2 its whole requested depth.
+    st.mutex_unlock_count(kw, m, 1);
+    assert_eq!(st.take_wakes(), vec![2]);
+    assert_eq!(depth(&st, kw), Some((2, 2)));
+    // One release still leaves thread 2 holding; the next frees the mutex.
+    st.set_current(2);
+    st.mutex_unlock_count(kw, m, 1);
+    assert_eq!(depth(&st, kw), Some((1, 2)));
+    st.mutex_unlock_count(kw, m, 1);
+    assert_eq!(depth(&st, kw), Some((0, 0)));
+    // Deepening past the depth ceiling is reported, not wrapped.
+    assert!(st.mutex_lock_timed(kw, m, i32::MAX, None));
+    assert!(st.mutex_lock_overflows(kw, m, 1));
+    assert!(!st.mutex_lock_overflows(kw, m, 0));
 }
 
 #[test]

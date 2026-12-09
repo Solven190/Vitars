@@ -22,6 +22,11 @@ const ERR_MUTEX_FAILED_TO_OWN: u32 = 0x8002_8145;
 const SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID: u32 = 0x8002_8101;
 /// `SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID`: the mutex sibling, from the same error table.
 const SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID: u32 = 0x8002_8141;
+/// `SCE_KERNEL_ERROR_MUTEX_LOCK_OVF`: a lock whose count would overflow the
+/// recursion depth. From the same error table.
+const SCE_KERNEL_ERROR_MUTEX_LOCK_OVF: u32 = 0x8002_8143;
+/// `SCE_KERNEL_ERROR_ILLEGAL_COUNT`: a lock/unlock count below one.
+const SCE_KERNEL_ERROR_ILLEGAL_COUNT: u32 = 0x8002_000F;
 
 /// `SCE_KERNEL_ERROR_UNKNOWN_COND_ID` (`psp2/kernel/error.h`): a wait on a condition-variable
 /// uid that names no condition variable.
@@ -73,8 +78,13 @@ pub(super) fn create_mutex(
 /// ([`SvcOutcome::Block`]) while the try-lock returns an error without blocking.
 pub(super) fn lock_mutex(ctx: &mut GuestCtx, st: &mut VitaState, try_lock: bool) -> SvcOutcome {
     let id = ctx.arg(0) as i32;
+    let count = ctx.arg(1) as i32;
     if !st.mutex_exists(id) {
         ctx.ret(SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
+        return SvcOutcome::Continue;
+    }
+    if count < 1 {
+        ctx.ret(SCE_KERNEL_ERROR_ILLEGAL_COUNT);
         return SvcOutcome::Continue;
     }
     if !st.is_preemptive() {
@@ -95,6 +105,10 @@ pub(super) fn lock_mutex(ctx: &mut GuestCtx, st: &mut VitaState, try_lock: bool)
     // other blocking primitive EXCEPT the mutexes - so a run asking what serialises two threads
     // saw everything but the answer.
     let lr = format_args!("{:#010x}", ctx.regs[14]).to_string();
+    if st.mutex_lock_overflows(ctx, id, count) {
+        ctx.ret(SCE_KERNEL_ERROR_MUTEX_LOCK_OVF);
+        return SvcOutcome::Continue;
+    }
     if (try_lock || timeout_us == Some(0)) && st.mutex_contended(ctx, id) {
         tracing::trace!(
             target: "vitaslop::sema",
@@ -105,7 +119,7 @@ pub(super) fn lock_mutex(ctx: &mut GuestCtx, st: &mut VitaState, try_lock: bool)
     }
     // The return value on success is 0, whether acquired now or after a wake.
     ctx.ret(0);
-    if st.mutex_lock_timed(ctx, id, timeout_us.filter(|&us| us != 0)) {
+    if st.mutex_lock_timed(ctx, id, count, timeout_us.filter(|&us| us != 0)) {
         tracing::trace!(
             target: "vitaslop::sema",
             id, thread = st.current_thread(), lr, try_lock, "mutex lock acquired"
@@ -122,14 +136,16 @@ pub(super) fn lock_mutex(ctx: &mut GuestCtx, st: &mut VitaState, try_lock: bool)
 
 /// int sceKernelUnlockMutex(SceUID mutexid, int unlockCount)
 #[hostcall]
-pub(super) fn unlock_mutex(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, _count: i32) -> i32 {
+pub(super) fn unlock_mutex(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, count: i32) -> i32 {
     // Expression-bodied, for the reason `get_sema_info` states.
     if !st.mutex_exists(id) {
         SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID as i32
+    } else if count < 1 {
+        SCE_KERNEL_ERROR_ILLEGAL_COUNT as i32
     } else {
         if st.is_preemptive() {
             tracing::trace!(target: "vitaslop::sema", id, thread = st.current_thread(), "mutex unlock");
-            st.mutex_unlock(ctx, id);
+            st.mutex_unlock_count(ctx, id, count);
         }
         0
     }
@@ -318,7 +334,6 @@ pub(super) fn get_mutex_info(
 /// UNKNOWN_SEMA_ID for an id that names no semaphore.
 #[hostcall]
 pub(super) fn poll_sema(st: &mut VitaState, id: i32, signal: i32) -> i32 {
-    const SCE_KERNEL_ERROR_ILLEGAL_COUNT: u32 = 0x8002_000F;
     const SCE_KERNEL_ERROR_SEMA_ZERO: u32 = 0x8002_8102;
     if !st.sema_exists(id) {
         SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID as i32
@@ -1441,6 +1456,41 @@ mod zero_timeout_tests {
     const OUT_PTR: u32 = 0x910;
     /// A stack pointer for the one call whose `pTimeout` is a STACK argument.
     const SP_ADDR: u32 = 0xA00;
+
+    #[test]
+    fn a_mutex_count_below_one_is_refused_without_taking_it() {
+        with(|ctx, st| {
+            let id = st.create_mutex(ctx, "m", 0, 0);
+            for count in [0u32, (-1i32) as u32] {
+                ctx.regs[0] = id as u32;
+                ctx.regs[1] = count;
+                ctx.regs[2] = 0;
+                assert!(matches!(lock_mutex(ctx, st, false), SvcOutcome::Continue));
+                assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_ILLEGAL_COUNT);
+            }
+            assert_eq!(
+                st.mutex_info(ctx, id).expect("a live mutex").3,
+                0,
+                "a refused count takes no level"
+            );
+            // An unknown id still reports itself first.
+            ctx.regs[0] = (id + 0x1000) as u32;
+            ctx.regs[1] = 0;
+            assert!(matches!(lock_mutex(ctx, st, false), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
+        });
+        // A fresh context per call, as dispatch builds one: the hostcall
+        // marshalling cursor is per-call state.
+        for count in [0u32, (-1i32) as u32] {
+            with(|ctx, st| {
+                let id = st.create_mutex(ctx, "m", 0, 0);
+                ctx.regs[0] = id as u32;
+                ctx.regs[1] = count;
+                unlock_mutex(ctx, st);
+                assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_ILLEGAL_COUNT);
+            });
+        }
+    }
 
     /// >>> THE WHOLE POINT. A POINTER TO ZERO IS NOT A NULL POINTER.
     ///

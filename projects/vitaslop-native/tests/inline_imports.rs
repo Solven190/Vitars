@@ -1259,6 +1259,8 @@ fn kernel_mutex_lock_matches_the_lock_definition_on_every_arm() {
         State { owner: OTHER, ..State::free() },
         State::held_by(CUR, 1),
         State::held_by(CUR, 5),
+        // At the depth ceiling the host defines the overflow error.
+        State::held_by(CUR, i32::MAX as u32),
         State::held_by(OTHER, 1),
         State { waiters: 1, ..State::free() },
     ] {
@@ -1304,6 +1306,8 @@ fn lw_mutex_lock_matches_lwwork_on_every_arm() {
         State { owner: OTHER, ..State::free() },
         State::held_by(CUR, 1),
         State::held_by(CUR, 5),
+        // At the depth ceiling the host defines the overflow error.
+        State::held_by(CUR, i32::MAX as u32),
         // The host's: held by somebody else, a parked waiter, and a work area that is a
         // COPY (its id names the original) or was never created (id zero).
         State::held_by(OTHER, 1),

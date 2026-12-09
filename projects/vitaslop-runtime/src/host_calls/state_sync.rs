@@ -161,7 +161,7 @@ impl VitaState {
     /// behind the current owner (return [`SvcOutcome::Block`]).
     #[inline]
     pub fn mutex_lock(&mut self, w: &mut dyn GuestWords, uid: i32) -> bool {
-        self.sync.mutex_lock(w, uid, self.current, None)
+        self.sync.mutex_lock(w, uid, self.current, 1, None)
     }
 
     /// Whether `uid` names a created kernel mutex.
@@ -177,10 +177,19 @@ impl VitaState {
         &mut self,
         w: &mut dyn GuestWords,
         uid: i32,
+        count: i32,
         timeout_us: Option<u32>,
     ) -> bool {
         let deadline = timeout_us.map(|us| self.virtual_us + us as u64);
-        self.sync.mutex_lock(w, uid, self.current, deadline)
+        self.sync
+            .mutex_lock(w, uid, self.current, count, deadline)
+    }
+
+    /// Whether deepening mutex `uid` by `count` for the current owner would
+    /// overflow its recursion depth (`SCE_KERNEL_ERROR_MUTEX_LOCK_OVF`).
+    #[inline]
+    pub fn mutex_lock_overflows(&self, w: &dyn GuestWords, uid: i32, count: i32) -> bool {
+        self.sync.mutex_lock_overflows(w, uid, self.current, count)
     }
 
     /// Whether locking mutex `uid` right now would contend (another thread owns
@@ -193,8 +202,13 @@ impl VitaState {
     /// Unlock mutex `uid`. When the recursion count reaches zero, hand ownership to
     /// the next parked waiter (FIFO) and wake it.
     pub fn mutex_unlock(&mut self, w: &mut dyn GuestWords, uid: i32) {
+        self.mutex_unlock_count(w, uid, 1)
+    }
+
+    /// [`mutex_unlock`](Self::mutex_unlock) releasing `count` levels at once.
+    pub fn mutex_unlock_count(&mut self, w: &mut dyn GuestWords, uid: i32, count: i32) {
         let mut cx = sched!(self);
-        self.sync.mutex_unlock(&mut cx, w, uid)
+        self.sync.mutex_unlock(&mut cx, w, uid, count)
     }
 
     // --- reader/writer locks ---

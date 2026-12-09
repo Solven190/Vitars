@@ -9677,6 +9677,12 @@ fn emit_lock_take(
     f.instruction(&W::I32Eqz);
     f.instruction(&W::I32And);
     if lock {
+        // ...and it is below the depth ceiling: at `i32::MAX` the host defines
+        // the overflow error, and an inline increment would wrap the count.
+        f.instruction(&W::LocalGet(L_T1));
+        f.instruction(&W::I32Const(i32::MAX));
+        f.instruction(&W::I32Ne);
+        f.instruction(&W::I32And);
         // ...and it is free OR already mine (a recursive take).
         f.instruction(&W::LocalGet(L_T1));
         f.instruction(&W::I32Eqz);
@@ -9776,6 +9782,12 @@ fn emit_lock_take_smp(f: &mut Body, layout: crate::LwMutexLayout, lock: bool, ba
     f.instruction(&W::I32Eqz);
     f.instruction(&W::I32And);
     if lock {
+        // ...below the depth ceiling: at `i32::MAX` the host defines the
+        // overflow error, and the swap below would wrap the count word.
+        f.instruction(&W::LocalGet(L_T1));
+        f.instruction(&W::I32Const(i32::MAX));
+        f.instruction(&W::I32Ne);
+        f.instruction(&W::I32And);
         // ...free, or already mine.
         f.instruction(&W::LocalGet(L_T1));
         f.instruction(&W::I32Eqz);

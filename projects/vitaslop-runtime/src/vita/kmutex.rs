@@ -170,6 +170,11 @@ pub fn fast_lock(w: &mut dyn GuestWords, entry: u32, uid: i32, thid: i32, lock_c
         return false;
     }
     let held = get(w, entry, off::COUNT);
+    // At the depth ceiling the host defines the overflow error; wrapping the
+    // count inline would report success and corrupt the depth.
+    if held == i32::MAX as u32 {
+        return false;
+    }
     if held != 0 && get(w, entry, off::OWNER) != thid as u32 {
         return false;
     }

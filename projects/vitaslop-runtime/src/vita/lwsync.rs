@@ -22,6 +22,17 @@ use crate::vita::lwwork;
 /// lightweight mutex another thread holds returns this rather than blocking.
 const ERR_LW_MUTEX_FAILED_TO_OWN: u32 = 0x8002_8185;
 
+/// `SCE_KERNEL_ERROR_LW_MUTEX_LOCK_OVF`: the owner deepening a lightweight
+/// mutex already at the depth ceiling.
+const ERR_LW_MUTEX_LOCK_OVF: u32 = 0x8002_8183;
+
+/// Whether `work` is held by the current thread at the depth ceiling, where
+/// one more level would wrap the count word. Only the owner changes a held
+/// count, so this cannot go stale under the caller.
+fn lwmutex_at_ceiling(ctx: &GuestCtx, st: &VitaState, work: u32) -> bool {
+    lwwork::count(ctx, work) == i32::MAX as u32 && lwwork::owner(ctx, work) == st.current_thread()
+}
+
 /// `SCE_KERNEL_ERROR_UNKNOWN_LW_COND_ID`: `sceKernelWaitLwCond`/`SignalLwCond` on a
 /// lightweight cond that was never created (no `CreateLwCond` observed). The kernel
 /// rejects it with this code; it does not block or touch any mutex.
@@ -347,6 +358,10 @@ const NOT_INLINABLE: &[(u32, &str)] = &[
 /// there is no deadline to overwrite the answer later either.
 pub(super) fn try_lock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
     let work = resolve_mutex(ctx, st, ctx.arg(0));
+    if lwmutex_at_ceiling(ctx, st, work) {
+        ctx.ret(ERR_LW_MUTEX_LOCK_OVF);
+        return;
+    }
     // One decision that never parks (`VitaState::lwmutex_try_lock`). A contended check
     // followed by a separate take was exact with one baton, but under the parallel run an
     // inline take on another worker can land between the two, and the take would then QUEUE
@@ -373,7 +388,7 @@ pub(super) fn try_lock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
 /// than one - and every one of those is a case only the host can settle. That split is the
 /// device's own: on hardware this call is userspace until it contends.
 ///
-/// `lockCount` follows the heavyweight mutex's handling: a single acquisition. The inline
+/// `lockCount` is still a single acquisition here, unlike the heavyweight mutex. The inline
 /// form refuses any count but one for exactly that reason, so the two paths agree wherever
 /// both can run.
 ///
@@ -391,6 +406,10 @@ pub(super) fn try_lock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
 /// mistake as ignoring the pointer, one value narrower.
 pub(super) fn lock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
     let work = resolve_mutex(ctx, st, ctx.arg(0));
+    if lwmutex_at_ceiling(ctx, st, work) {
+        ctx.ret(ERR_LW_MUTEX_LOCK_OVF);
+        return SvcOutcome::Continue;
+    }
     let timeout_ptr = ctx.arg(2);
     let timeout_us = (timeout_ptr != 0).then(|| ctx.read_u32(timeout_ptr));
     // A zero timeout is a try-lock spelled the other way; the non-blocking spelling itself is
@@ -525,6 +544,31 @@ mod tests {
                 Some(InlineOp::LwMutexUnlock { .. })
             ));
         }
+    }
+
+    #[test]
+    fn a_lightweight_mutex_at_the_ceiling_reports_overflow() {
+        with(|ctx, st| {
+            st.set_current(3);
+            create(ctx, st, WORK);
+            // Held by the caller at the ceiling, as a long recursion leaves it.
+            ctx.write_u32(WORK + lwwork::off::OWNER, 3);
+            ctx.write_u32(WORK + lwwork::off::COUNT, i32::MAX as u32);
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = 0;
+            assert!(matches!(lock_lw_mutex(ctx, st), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], ERR_LW_MUTEX_LOCK_OVF);
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 1;
+            try_lock_lw_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], ERR_LW_MUTEX_LOCK_OVF);
+            assert_eq!(
+                lwwork::count_word(ctx, WORK),
+                i32::MAX as u32,
+                "the count word is unchanged, not wrapped"
+            );
+        });
     }
 
     /// `sceKernelCreateLwMutex` must leave a work area the fast path recognises, or every
