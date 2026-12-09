@@ -3806,8 +3806,12 @@ fn emit_instr(
         // re-entered - see [`uniform_gap`] for why that is what the hardware does rather than a
         // way around the WGSL rule. This case used to be refused outright, and a refused pair's
         // mesh is absent from the frame: it is three of a football title's world programs.
+        // Inside a loop the call is never hoisted above it: a write later in the body
+        // reaches the next iteration, so the value above the loop is only the first
+        // iteration's. `uniform_gap` leaves it in place there.
+        let in_loop = enclosing.iter().any(|e| e.is_loop);
         let gap = match cond_start {
-            Some(from) if writes_between(shader, from, index, s1) => {
+            Some(from) if in_loop || writes_between(shader, from, index, s1) => {
                 Some(uniform_gap(shader, enclosing, from, index, index)?)
             }
             _ => None,
@@ -3860,8 +3864,11 @@ fn emit_instr(
             let n = format!("gxp_texh{index}");
             let line = format!("  let {n} = {call};\n");
             let written = |from: usize| instr.srcs.iter().any(|s| writes_between(shader, from, index, s));
+            // As with a derivative, a sample inside a loop stays in the loop: the
+            // coordinate a later body write produces is the next iteration's.
+            let in_loop = enclosing.iter().any(|e| e.is_loop);
             match cond_start {
-                Some(from) if written(from) => {
+                Some(from) if in_loop || written(from) => {
                     let (close, reopen) = uniform_gap(shader, enclosing, from, index, index)?;
                     body.push_str(&close);
                     body.push_str(&line);
@@ -6871,6 +6878,46 @@ mod tests {
             .expect("a loop derivative is emitted in place");
         assert!(wgsl.contains(DERIVATIVE_IN_LOOP_MARKER), "{wgsl}");
         assert!(with_derivative_directive(wgsl.clone()).starts_with("diagnostic(off, derivative_uniformity);"), "{wgsl}");
+    }
+
+    /// The write may also come AFTER the derivative: it is the next iteration's source,
+    /// so hoisting the call above the loop would difference the first value every time.
+    #[test]
+    fn a_derivative_a_loop_body_rewrites_afterwards_stays_in_place() {
+        // 0: dsx r4 <- r0      <- loop head
+        // 1: mov r0            <- the next iteration's source
+        // 2: br if p0 -> 0     (the back edge)
+        let dsx = instr(
+            Op::Dsx,
+            Some(Operand::plain(Bank::Temp, 4, 0)),
+            vec![Operand::plain(Bank::Temp, 0, 0)],
+        );
+        let wgsl = emit_fragment(&shader(vec![dsx, mov(0), branch(-2, Predicate::IfP(0))]))
+            .expect("a loop derivative is emitted in place");
+        let (before, inside) = wgsl.split_once("loop {").unwrap_or_else(|| panic!("got:\n{wgsl}"));
+        assert!(!before.contains("dpdx"), "the call is not hoisted above the loop:\n{wgsl}");
+        assert!(inside.contains(DERIVATIVE_IN_LOOP_MARKER), "{wgsl}");
+        assert!(inside.contains("dpdx"), "{wgsl}");
+    }
+
+    /// An implicit-LOD sample is the same shape: a coordinate the body advances after
+    /// the sample is the next tap's, so the sample stays inside the loop.
+    #[test]
+    fn an_implicit_sample_a_loop_body_advances_afterwards_stays_in_place() {
+        // 0: tex r0 <- r8      <- loop head
+        // 1: mov r8            <- the next iteration's coordinate
+        // 2: br if p0 -> 0     (the back edge)
+        let tex = instr(
+            Op::Tex { unit: 1, coords: 2, coord_half: false, lod: TexLod::Implicit },
+            Some(Operand::plain(Bank::Temp, 0, 0)),
+            vec![Operand::plain(Bank::Temp, 8, 0)],
+        );
+        let wgsl = emit_fragment(&shader(vec![tex, mov(8), branch(-2, Predicate::IfP(0))]))
+            .expect("a loop sample is emitted in place");
+        let (before, inside) = wgsl.split_once("loop {").unwrap_or_else(|| panic!("got:\n{wgsl}"));
+        assert!(!before.contains("textureSample"), "the sample is not hoisted above the loop:\n{wgsl}");
+        assert!(inside.contains(DERIVATIVE_IN_LOOP_MARKER), "{wgsl}");
+        assert!(inside.contains("textureSample"), "{wgsl}");
     }
 
     /// A branch that rewrites ITS OWN predicate before the derivative cannot be re-entered by
