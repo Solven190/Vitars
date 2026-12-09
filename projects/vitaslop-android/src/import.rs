@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use vitaslop_frontend::meta::{AddonMeta, RepatchMeta, UpdateMeta};
 use vitaslop_ingest::pipeline::{DUMP_MAGIC, DUMP_MANIFEST};
 use vitaslop_ingest::rif::decode_zrif;
 use vitaslop_ingest::stream::{self, ByteSource, DumpSink};
@@ -455,6 +456,118 @@ fn recover_library(library_root: &Path) {
     }
 }
 
+/// Recover any content swap below `parent`.
+pub(crate) fn recover_parent(parent: &Path, marker: &str) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix('.') else {
+            continue;
+        };
+        if let Some(id) = rest.strip_suffix(".importing") {
+            if !id.is_empty() {
+                let _ = remove_path(&entry.path());
+            }
+        } else if let Some(id) = rest.strip_suffix(".old") {
+            if id.is_empty() {
+                continue;
+            }
+            let dest = parent.join(id);
+            if !dest.exists()
+                && entry.path().join(marker).exists()
+                && fs::rename(entry.path(), &dest).is_ok()
+            {
+                sync_dir(parent);
+                continue;
+            }
+            if dest.exists() {
+                let _ = remove_path(&entry.path());
+            }
+        }
+    }
+}
+
+fn valid_title_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn confined_dir(root: &Path, parts: &[&str]) -> Result<PathBuf, String> {
+    fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    if fs::symlink_metadata(root)
+        .map_err(|e| e.to_string())?
+        .file_type()
+        .is_symlink()
+    {
+        return Err("content folder is a symlink".into());
+    }
+    let mut dir = root.to_path_buf();
+    for part in parts {
+        if part.is_empty() || part.contains(['/', '\\', '\0']) || *part == "." || *part == ".." {
+            return Err("invalid content path".into());
+        }
+        dir.push(part);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err("content folder is not a plain directory".into());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&dir).map_err(|e| e.to_string())?;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(dir)
+}
+
+fn swap_in(parent: &Path, name: &str, tmp: &Path) -> Result<PathBuf, String> {
+    let dir = parent.join(name);
+    let old = parent.join(format!(".{name}.old"));
+    if let Err(e) = remove_path(&old) {
+        let _ = remove_path(tmp);
+        return Err(e.to_string());
+    }
+    let had_old = dir.exists();
+    if had_old && let Err(e) = fs::rename(&dir, &old) {
+        let _ = remove_path(tmp);
+        return Err(e.to_string());
+    }
+    sync_dir(parent);
+    if let Err(e) = fs::rename(tmp, &dir) {
+        if had_old {
+            let _ = fs::rename(&old, &dir);
+            sync_dir(parent);
+        }
+        let _ = remove_path(tmp);
+        return Err(e.to_string());
+    }
+    sync_dir(parent);
+    if let Err(e) = remove_path(&old) {
+        tracing::warn!(target: "vitaslop::android", "old content cleanup: {e}");
+    }
+    Ok(dir)
+}
+
+fn write_record(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut file = fs::File::create(path).map_err(|e| e.to_string())?;
+    file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// What an import filed into the library.
 pub struct Imported {
     pub title_id: String,
@@ -621,6 +734,17 @@ pub fn run_import(
     if let Err(e) = remove_path(&old) {
         tracing::warn!(target: "vitaslop::android", "old import cleanup: {e}");
     }
+    if let Some(files_root) = library_root.parent()
+        && let Ok(text) = fs::read_to_string(files_root.join("patch").join(&id).join("update.json"))
+        && let Ok(old) = serde_json::from_str::<UpdateMeta>(&text)
+        && let (Some(base), Some(patch)) = (
+            version_key(p.app_version.as_deref().unwrap_or_default()),
+            version_key(&old.version),
+        )
+        && patch <= base
+    {
+        let _ = remove_path(&files_root.join("patch").join(&id));
+    }
     control.done.store(p.bytes, Ordering::Release);
     Ok(Imported {
         title_id: id,
@@ -674,6 +798,337 @@ fn verify_dump(dir: &Path) -> Result<(), String> {
         Some(_) => Err("param.sfo is empty".to_string()),
         None => Err("no param.sfo".to_string()),
     }
+}
+
+fn verify_content_dump(dir: &Path, expected_cid: &str) -> Result<(), String> {
+    let manifest =
+        fs::read_to_string(dir.join(DUMP_MANIFEST)).map_err(|e| format!("no manifest: {e}"))?;
+    if manifest.lines().next() != Some(DUMP_MAGIC) {
+        return Err("manifest has the wrong magic".into());
+    }
+    let cids: Vec<&str> = manifest
+        .lines()
+        .filter_map(|line| line.strip_prefix("content_id="))
+        .collect();
+    if cids.len() != 1 || cids[0] != expected_cid {
+        return Err("manifest content id does not match the package".into());
+    }
+    for line in manifest.lines() {
+        let Some(m) = line
+            .strip_prefix("module=")
+            .or_else(|| line.strip_prefix("exec="))
+        else {
+            continue;
+        };
+        validate_relative_path(m).map_err(|e| e.to_string())?;
+        match fs::metadata(dir.join("modules").join(m)) {
+            Ok(meta) if meta.len() > 0 => {}
+            _ => return Err(format!("module {m} is missing or empty")),
+        }
+    }
+    match fs::metadata(dir.join("files/sce_sys/param.sfo")) {
+        Ok(meta) if meta.len() > 0 => Ok(()),
+        _ => Err("no param.sfo".into()),
+    }
+}
+
+fn version_key(version: &str) -> Option<Vec<u64>> {
+    let parts: Vec<&str> = version.trim().trim_start_matches('v').split('.').collect();
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    parts.iter().map(|p| p.parse().ok()).collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ContentKind {
+    Addon,
+    Update,
+    Repatch,
+}
+
+/// Import add-on, update or rePatch content for an installed title.
+pub fn run_content_import(
+    source: &Path,
+    work_bin: Option<&Path>,
+    files_root: &Path,
+    title_id: &str,
+    kind: ContentKind,
+    source_name: &str,
+) -> Result<Imported, String> {
+    if !valid_title_id(title_id) {
+        return Err("invalid title id".into());
+    }
+    let control = control().clone();
+    let _claim = control.claim()?;
+    let (parent, marker) = match kind {
+        ContentKind::Addon => (
+            confined_dir(files_root, &["addons", title_id])?,
+            "addon.json",
+        ),
+        ContentKind::Update => (confined_dir(files_root, &["patch"])?, "update.json"),
+        ContentKind::Repatch => (confined_dir(files_root, &["repatch"])?, "repatch.json"),
+    };
+    recover_parent(&parent, marker);
+    let licence = work_bin.map(licence_path).transpose()?;
+    let src = match licence.as_deref() {
+        Some(work) => DirSource::pkg_and_licence(source, work),
+        None => DirSource::open(source).map_err(|e| e.to_string())?,
+    };
+    let src: Rc<dyn ByteSource> = Rc::new(src);
+    control.check().map_err(|e| e.to_string())?;
+
+    if kind == ContentKind::Repatch {
+        let game_dir = files_root.join("library").join(title_id);
+        let top: Vec<String> = fs::read_dir(game_dir.join("files"))
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let addons: Vec<String> = fs::read_dir(files_root.join("addons").join(title_id))
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let game = vitaslop_ingest::repatch::GameIndex::new(
+            top.iter().map(String::as_str),
+            addons.iter().map(String::as_str),
+        );
+        let tmp = parent.join(format!(".{title_id}.importing"));
+        remove_path(&tmp).map_err(|e| e.to_string())?;
+        fs::create_dir(&tmp).map_err(|e| e.to_string())?;
+        let result = (|| -> Result<Imported, String> {
+            let mut sink = DirSink::new(tmp.clone());
+            let report_control = control.clone();
+            let mut report = move |progress: stream::Progress<'_>| report_control.report(progress);
+            let got = vitaslop_ingest::repatch::import(
+                src,
+                title_id,
+                false,
+                &game,
+                &mut sink,
+                &mut report,
+            )?;
+            control.check().map_err(|e| e.to_string())?;
+            let meta = RepatchMeta {
+                title_id: title_id.to_string(),
+                source: source_name.to_string(),
+                bytes: got.bytes,
+                files: got.files,
+                code: got.code,
+                addcont: got.addcont,
+                app_files: got.app_files,
+                inferred: got.inferred,
+                code_hash: got.code_hash,
+                imported_at: now_ms(),
+                disabled: false,
+            };
+            write_record(
+                &tmp.join(vitaslop_ingest::repatch::RECORD),
+                &serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?,
+            )?;
+            sync_dir(&tmp);
+            Ok(Imported {
+                title_id: title_id.to_string(),
+                title: source_name.to_string(),
+                app_version: String::new(),
+                bytes: got.bytes,
+            })
+        })();
+        let imported = match result {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = remove_path(&tmp);
+                return Err(e);
+            }
+        };
+        swap_in(&parent, title_id, &tmp)?;
+        return Ok(imported);
+    }
+
+    let p = stream::probe(src.clone()).map_err(|e| e.to_string())?;
+    control.check().map_err(|e| e.to_string())?;
+    control.total.store(p.bytes, Ordering::Release);
+    let owner = p.title_id.clone().unwrap_or_default();
+    if owner != title_id {
+        return Err(format!("this content belongs to {owner}, not {title_id}"));
+    }
+    if p.content_id.as_deref().unwrap_or_default().is_empty() {
+        return Err("this content has no content id".into());
+    }
+    if let Some(cid) = p.content_id.as_deref()
+        && vitaslop_ingest::addcont::title_id(cid) != Some(title_id)
+    {
+        return Err(format!(
+            "this content belongs to another title, not {title_id}"
+        ));
+    }
+    let name = match kind {
+        ContentKind::Addon => {
+            if !p.is_addcont() {
+                return Err(
+                    "this is not an add-on (its param.sfo does not say CATEGORY ac)".into(),
+                );
+            }
+            let cid = p.content_id.clone().unwrap_or_default();
+            vitaslop_ingest::addcont::dir_name(&cid)
+                .ok_or_else(|| format!("content id {cid:?} names no add-on directory"))?
+                .to_string()
+        }
+        ContentKind::Update => {
+            if !p.is_update() {
+                return Err(
+                    "this is not a game update (its param.sfo does not say CATEGORY gp)".into(),
+                );
+            }
+            if version_key(p.app_version.as_deref().unwrap_or_default()).is_none() {
+                return Err("this update has no readable version".into());
+            }
+            if let Ok(text) =
+                fs::read_to_string(files_root.join("library").join(title_id).join("meta.json"))
+                && let Ok(base) = serde_json::from_str::<serde_json::Value>(&text)
+                && let (Some(new), Some(base_key)) = (
+                    version_key(p.app_version.as_deref().unwrap_or_default()),
+                    version_key(
+                        base.get("appVersion")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default(),
+                    ),
+                )
+                && new <= base_key
+            {
+                return Err("this update is not newer than the installed game".into());
+            }
+            if let Ok(text) = fs::read_to_string(parent.join(title_id).join("update.json"))
+                && let Ok(old) = serde_json::from_str::<UpdateMeta>(&text)
+                && let (Some(new), Some(old_key)) = (
+                    version_key(p.app_version.as_deref().unwrap_or_default()),
+                    version_key(&old.version),
+                )
+                && new < old_key
+            {
+                return Err(format!(
+                    "this update is older than the installed update ({})",
+                    old.version
+                ));
+            }
+            title_id.to_string()
+        }
+        ContentKind::Repatch => unreachable!(),
+    };
+    if p.missing_work_bin {
+        return Err("this pkg has no licence and none was found beside it".into());
+    }
+    let required = p
+        .output_bytes
+        .saturating_add(p.output_bytes / 20)
+        .saturating_add(16 << 20);
+    ensure_space(&parent, required).map_err(|e| e.to_string())?;
+    let tmp = parent.join(format!(".{name}.importing"));
+    remove_path(&tmp).map_err(|e| e.to_string())?;
+    fs::create_dir(&tmp).map_err(|e| e.to_string())?;
+    let result = (|| -> Result<Imported, String> {
+        let mut sink = DirSink::new(tmp.clone());
+        let report_control = control.clone();
+        let mut report = move |progress: stream::Progress<'_>| report_control.report(progress);
+        let imported_id = stream::import(src, &mut sink, &mut report).map_err(|e| e.to_string())?;
+        let content_id = if imported_id.is_empty() {
+            p.content_id.clone().unwrap_or_default()
+        } else {
+            imported_id
+        };
+        control.check().map_err(|e| e.to_string())?;
+        if !content_id.is_empty() && content_id != p.content_id.clone().unwrap_or_default() {
+            return Err("content id changed during import".into());
+        }
+        verify_content_dump(&tmp, &p.content_id.clone().unwrap_or_default())?;
+        let title = p.title.clone().unwrap_or_else(|| name.clone());
+        let version = p.app_version.clone().unwrap_or_default();
+        match kind {
+            ContentKind::Addon => {
+                let meta = AddonMeta {
+                    title_id: title_id.to_string(),
+                    dir: name.clone(),
+                    content_id,
+                    title: title.clone(),
+                    version: version.clone(),
+                    source_kind: p.kind.to_string(),
+                    bytes: p.bytes,
+                    files: p.files as u32,
+                    imported_at: now_ms(),
+                    disabled: false,
+                };
+                write_record(
+                    &tmp.join("addon.json"),
+                    &serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?,
+                )?;
+            }
+            ContentKind::Update => {
+                let mut code = Vec::new();
+                if let Ok(manifest) = fs::read_to_string(tmp.join(DUMP_MANIFEST)) {
+                    for line in manifest.lines() {
+                        if let Some(m) = line
+                            .strip_prefix("module=")
+                            .or_else(|| line.strip_prefix("exec="))
+                        {
+                            let bytes =
+                                fs::read(tmp.join("modules").join(m)).map_err(|e| e.to_string())?;
+                            code.push((m.to_string(), bytes));
+                        }
+                    }
+                }
+                let code_hash = if code.is_empty() {
+                    String::new()
+                } else {
+                    vitaslop_ingest::repatch::code_hash(
+                        code.iter().map(|(p, b)| (p.as_str(), b.as_slice())),
+                    )
+                };
+                let meta = UpdateMeta {
+                    title_id: title_id.to_string(),
+                    content_id,
+                    title: title.clone(),
+                    version: version.clone(),
+                    source_kind: p.kind.to_string(),
+                    bytes: p.bytes,
+                    files: p.files as u32,
+                    code_hash,
+                    imported_at: now_ms(),
+                    disabled: false,
+                };
+                write_record(
+                    &tmp.join("update.json"),
+                    &serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?,
+                )?;
+            }
+            ContentKind::Repatch => unreachable!(),
+        }
+        sync_dir(&tmp);
+        Ok(Imported {
+            title_id: title_id.to_string(),
+            title,
+            app_version: version,
+            bytes: p.bytes,
+        })
+    })();
+    let imported = match result {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = remove_path(&tmp);
+            return Err(e);
+        }
+    };
+    swap_in(&parent, &name, &tmp)?;
+    control.done.store(p.bytes, Ordering::Release);
+    Ok(imported)
 }
 
 #[cfg(test)]
@@ -782,6 +1237,44 @@ mod tests {
         assert!(available_bytes(&root).is_some_and(|bytes| bytes > 0));
         let error = ensure_space(&root, u64::MAX).unwrap_err().to_string();
         assert!(error.contains("not enough free space"), "{error}");
+        let _ = fs::remove_dir_all(root);
+    }
+    #[test]
+    fn content_recovery_and_version_order() {
+        let root = temp_dir("content-recover");
+        let old = root.join(".ABCD12345.old");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("update.json"), "{}").unwrap();
+        fs::create_dir_all(root.join(".ABCD12345.importing")).unwrap();
+        recover_parent(&root, "update.json");
+        assert!(root.join("ABCD12345/update.json").exists());
+        assert!(!root.join(".ABCD12345.importing").exists());
+        assert!(version_key("01.10") > version_key("01.02"));
+        assert!(version_key("1.0-beta").is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_content_import_preserves_installed_copy() {
+        let root = temp_dir("content-preserve");
+        let installed = root.join("patch/ABCD12345");
+        fs::create_dir_all(&installed).unwrap();
+        fs::write(installed.join("keep.bin"), b"old").unwrap();
+        fs::write(installed.join("update.json"), "{}").unwrap();
+        let source = root.join("broken.zip");
+        fs::write(&source, b"not a zip").unwrap();
+        assert!(
+            run_content_import(
+                &source,
+                None,
+                &root,
+                "ABCD12345",
+                ContentKind::Update,
+                "broken.zip"
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(installed.join("keep.bin")).unwrap(), b"old");
         let _ = fs::remove_dir_all(root);
     }
 }

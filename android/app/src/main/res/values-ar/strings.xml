@@ -130,4 +130,16 @@
     <string name="ime_title">إدخال النص</string>
     <string name="ime_hint">اكتب هنا</string>
     <string name="ime_done">تم</string>
+    <string name="updates">التحديثات</string>
+    <string name="no_update">لا يوجد تحديث بعد</string>
+    <string name="content_import">استيراد</string>
+    <string name="content_imported">تم استيراد المحتوى.</string>
+    <string name="content_import_failed">تعذر استيراد هذا المحتوى. تم الاحتفاظ بالنسخة المثبتة.</string>
+    <string name="content_load_failed">تعذرت قراءة المحتوى المثبت.</string>
+    <string name="content_action_failed">تعذر تحديث المحتوى المثبت.</string>
+    <string name="content_updated">تم تحديث المحتوى.</string>
+    <string name="content_deleted">تم حذف المحتوى.</string>
+    <string name="content_delete">حذف</string>
+    <string name="content_delete_confirm">هل تريد حذف هذا المحتوى؟ ستبقى اللعبة نفسها.</string>
+    <string name="content_enabled">مفعّل</string>
 </resources>

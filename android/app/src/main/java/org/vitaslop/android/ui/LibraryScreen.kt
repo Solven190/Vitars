@@ -105,6 +105,7 @@ fun LibraryScreen(
     onTitleSettings: (TitleInfo) -> Unit,
     onSaves: (TitleInfo) -> Unit,
     onAddons: (TitleInfo) -> Unit,
+    onUpdates: (TitleInfo) -> Unit,
     onRepatch: (TitleInfo) -> Unit,
     onImport: () -> Unit,
     onSettings: () -> Unit,
@@ -335,6 +336,7 @@ fun LibraryScreen(
                     TitleMenuRow(label = stringResource(R.string.settings), icon = Icons.Filled.Settings, onClick = { menuTitle = null; onTitleSettings(menu) })
                     TitleMenuRow(label = stringResource(R.string.saves), icon = Icons.Filled.Save, onClick = { menuTitle = null; onSaves(menu) })
                     TitleMenuRow(label = stringResource(R.string.addons), icon = Icons.Filled.Extension, onClick = { menuTitle = null; onAddons(menu) })
+                    TitleMenuRow(label = stringResource(R.string.updates), icon = Icons.Filled.Extension, onClick = { menuTitle = null; onUpdates(menu) })
                     TitleMenuRow(label = stringResource(R.string.repatch), icon = Icons.Filled.Build, onClick = { menuTitle = null; onRepatch(menu) })
                     MenuSeparator()
                     TitleMenuRow(

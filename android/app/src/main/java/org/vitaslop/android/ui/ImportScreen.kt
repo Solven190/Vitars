@@ -500,7 +500,7 @@ fun ImportScreen(
 
 // File picker row: label, picked name, pick button.
 @Composable
-private fun PickRow(label: String, pickedName: String?, onPick: () -> Unit) {
+internal fun PickRow(label: String, pickedName: String?, onPick: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     Row(
         modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
@@ -523,7 +523,7 @@ private fun PickRow(label: String, pickedName: String?, onPick: () -> Unit) {
 }
 
 // Display name of a picked document.
-private fun fileName(resolver: ContentResolver, uri: Uri): String {
+internal fun fileName(resolver: ContentResolver, uri: Uri): String {
     resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
         if (cursor.moveToFirst()) {
             val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
@@ -537,7 +537,7 @@ private fun fileName(resolver: ContentResolver, uri: Uri): String {
 }
 
 // Copy one picked document into staging.
-private suspend fun copyUri(resolver: ContentResolver, uri: Uri, dest: File, maxBytes: Long = Long.MAX_VALUE) {
+internal suspend fun copyUri(resolver: ContentResolver, uri: Uri, dest: File, maxBytes: Long = Long.MAX_VALUE) {
     val input = resolver.openInputStream(uri) ?: throw IllegalStateException("Cannot open picked file")
     input.use { src ->
         dest.outputStream().use { dst -> copyStream(src, dst, maxBytes, dest.parentFile) }
@@ -570,7 +570,7 @@ private suspend fun copyStream(
 }
 
 // Copy a picked folder tree into staging.
-private suspend fun copyTree(resolver: ContentResolver, treeUri: Uri, dest: File, parentDocId: String? = null) {
+internal suspend fun copyTree(resolver: ContentResolver, treeUri: Uri, dest: File, parentDocId: String? = null) {
     val parentId = parentDocId ?: DocumentsContract.getTreeDocumentId(treeUri)
     val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
     val projection = arrayOf(
@@ -613,7 +613,7 @@ private fun isSafeName(name: String): Boolean =
         !name.contains('/') && !name.contains('\\') && !name.contains('\u0000')
 
 // Size of a picked document when the provider reports it.
-private fun documentSize(resolver: ContentResolver, uri: Uri): Long {
+internal fun documentSize(resolver: ContentResolver, uri: Uri): Long {
     resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
         if (cursor.moveToFirst()) {
             val index = cursor.getColumnIndex(OpenableColumns.SIZE)
@@ -624,7 +624,7 @@ private fun documentSize(resolver: ContentResolver, uri: Uri): Long {
 }
 
 // Require room for the staged copy plus a working reserve.
-private fun ensureSpace(dir: File, required: Long) {
+internal fun ensureSpace(dir: File, required: Long) {
     val available = StatFs(dir.absolutePath).availableBytes
     val needed = required + 16L * 1024 * 1024
     if (available < needed) {

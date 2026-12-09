@@ -27,6 +27,49 @@ data class TitleInfo(
     @SerializedName("bytes") val bytes: Long = 0
 )
 
+// Add-on record for one title.
+data class AddonInfo(
+    @SerializedName("titleId") val titleId: String = "",
+    @SerializedName("dir") val dir: String = "",
+    @SerializedName("contentId") val contentId: String = "",
+    @SerializedName("title") val title: String = "",
+    @SerializedName("version") val version: String = "",
+    @SerializedName("sourceKind") val sourceKind: String = "",
+    @SerializedName("bytes") val bytes: Long = 0,
+    @SerializedName("files") val files: Int = 0,
+    @SerializedName("importedAt") val importedAt: Long = 0,
+    @SerializedName("disabled") val disabled: Boolean = false
+)
+
+// Official update record for one title.
+data class UpdateInfo(
+    @SerializedName("titleId") val titleId: String = "",
+    @SerializedName("contentId") val contentId: String = "",
+    @SerializedName("title") val title: String = "",
+    @SerializedName("version") val version: String = "",
+    @SerializedName("sourceKind") val sourceKind: String = "",
+    @SerializedName("bytes") val bytes: Long = 0,
+    @SerializedName("files") val files: Int = 0,
+    @SerializedName("codeHash") val codeHash: String = "",
+    @SerializedName("importedAt") val importedAt: Long = 0,
+    @SerializedName("disabled") val disabled: Boolean = false
+)
+
+// rePatch record for one title.
+data class RepatchInfo(
+    @SerializedName("titleId") val titleId: String = "",
+    @SerializedName("source") val source: String = "",
+    @SerializedName("bytes") val bytes: Long = 0,
+    @SerializedName("files") val files: Int = 0,
+    @SerializedName("code") val code: List<String> = emptyList(),
+    @SerializedName("addcont") val addcont: List<String> = emptyList(),
+    @SerializedName("appFiles") val appFiles: Int = 0,
+    @SerializedName("inferred") val inferred: List<String> = emptyList(),
+    @SerializedName("codeHash") val codeHash: String = "",
+    @SerializedName("importedAt") val importedAt: Long = 0,
+    @SerializedName("disabled") val disabled: Boolean = false
+)
+
 // Save data state for one title.
 data class SaveInfo(val bytes: Long, val modifiedMillis: Long)
 
@@ -210,8 +253,108 @@ class LibraryStore(private val filesDir: File) {
         return dir
     }
 
+
+    fun filesRoot(): File = filesDir
+
+    private fun contentDir(rootName: String, titleId: String): File {
+        requireValidTitleId(titleId)
+        val root = File(filesDir, rootName)
+        if (!root.exists()) root.mkdirs()
+        val dir = File(root, titleId)
+        if (!dir.exists()) dir.mkdirs()
+        if (!dir.isDirectory || dir.canonicalFile.parentFile != root.canonicalFile) {
+            throw IOException("content directory is outside its folder")
+        }
+        return dir
+    }
+
+    fun listAddons(titleId: String): List<AddonInfo> {
+        val dir = contentDir("addons", titleId)
+        return (dir.listFiles() ?: emptyArray())
+            .filter { it.isDirectory && !it.name.startsWith(".") }
+            .mapNotNull { child ->
+                try {
+                    gson.fromJson(File(child, "addon.json").readText(), AddonInfo::class.java)
+                        ?.takeIf { it.titleId == titleId && it.dir == child.name }
+                } catch (e: Exception) {
+                    null
+                }
+            }
+            .sortedWith(compareBy({ it.title.lowercase() }, { it.dir }))
+    }
+
+    fun setAddonEnabled(titleId: String, dirName: String, enabled: Boolean) {
+        require(dirName.length == 16 && dirName.all { it.isLetterOrDigit() && it.code < 128 })
+        val addon = listAddons(titleId).firstOrNull { it.dir == dirName }
+            ?: throw IOException("add-on not found")
+        val file = File(File(contentDir("addons", titleId), dirName), "addon.json")
+        writeTextAtomic(file, gson.toJson(addon.copy(disabled = !enabled)))
+    }
+
+    fun removeAddon(titleId: String, dirName: String) {
+        require(dirName.length == 16 && dirName.all { it.isLetterOrDigit() && it.code < 128 })
+        val dir = File(contentDir("addons", titleId), dirName)
+        if (dir.exists() && !dir.deleteRecursively()) throw IOException("cannot remove add-on")
+    }
+
+    fun updateInfo(titleId: String): UpdateInfo? {
+        requireValidTitleId(titleId)
+        val dir = File(File(filesDir, "patch"), titleId)
+        return try {
+            gson.fromJson(File(dir, "update.json").readText(), UpdateInfo::class.java)
+                ?.takeIf { it.titleId == titleId }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    fun setUpdateEnabled(titleId: String, enabled: Boolean) {
+        requireValidTitleId(titleId)
+        val info = updateInfo(titleId) ?: throw IOException("update not found")
+        writeTextAtomic(
+            File(File(File(filesDir, "patch"), titleId), "update.json"),
+            gson.toJson(info.copy(disabled = !enabled))
+        )
+    }
+
+    fun removeUpdate(titleId: String) {
+        requireValidTitleId(titleId)
+        val dir = File(File(filesDir, "patch"), titleId)
+        if (dir.exists() && !dir.deleteRecursively()) throw IOException("cannot remove update")
+    }
+
+    fun repatchInfo(titleId: String): RepatchInfo? {
+        requireValidTitleId(titleId)
+        val dir = File(File(filesDir, "repatch"), titleId)
+        return try {
+            gson.fromJson(File(dir, "repatch.json").readText(), RepatchInfo::class.java)
+                ?.takeIf { it.titleId == titleId }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    fun setRepatchEnabled(titleId: String, enabled: Boolean) {
+        requireValidTitleId(titleId)
+        val info = repatchInfo(titleId) ?: throw IOException("rePatch not found")
+        writeTextAtomic(
+            File(File(File(filesDir, "repatch"), titleId), "repatch.json"),
+            gson.toJson(info.copy(disabled = !enabled))
+        )
+    }
+
+    fun removeRepatch(titleId: String) {
+        requireValidTitleId(titleId)
+        val dir = File(File(filesDir, "repatch"), titleId)
+        if (dir.exists() && !dir.deleteRecursively()) throw IOException("cannot remove rePatch")
+    }
+
     fun removeTitle(titleId: String) {
+        requireValidTitleId(titleId)
         gameDir(titleId).deleteRecursively()
+        File(File(filesDir, "addons"), titleId).deleteRecursively()
+        File(File(filesDir, "patch"), titleId).deleteRecursively()
+        File(File(filesDir, "repatch"), titleId).deleteRecursively()
         File(filesDir, "titles/$titleId.json").delete()
     }
 }

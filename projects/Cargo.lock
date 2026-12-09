@@ -4316,6 +4316,7 @@ name = "vitaslop-native"
 version = "0.1.0"
 dependencies = [
  "pollster 1.0.1",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
  "vitaslop-gpu",

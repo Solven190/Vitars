@@ -128,6 +128,16 @@ object NativeBridge {
      */
     external fun nativeImport(sourcePath: String, workBinPath: String, libraryRoot: String): String
 
+    /** Import addon, update or repatch content for [titleId]. */
+    external fun nativeImportContent(
+        sourcePath: String,
+        workBinPath: String,
+        filesRoot: String,
+        titleId: String,
+        kind: String,
+        sourceName: String
+    ): String
+
     /** Ask the running import to stop at its next chunk. */
     external fun nativeCancelImport()
 

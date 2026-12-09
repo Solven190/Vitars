@@ -33,7 +33,8 @@ use jni::{Env, EnvUnowned, Outcome};
 use jni::JavaVM;
 use vitaslop_frontend::settings::effective;
 use vitaslop_native::{
-    RunReport, SaveStore, ThreadedScheduler, VitaEnv, boot_retail_exec, compile_cache::CompileCache,
+    BootContent, RunReport, SaveStore, ThreadedScheduler, VitaEnv, boot_retail_exec_content,
+    compile_cache::CompileCache,
 };
 use vitaslop_platform::knobs::{OVERRIDABLE, set_override};
 use vitaslop_runtime::capture::Scene;
@@ -423,6 +424,45 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeBoot(
     })
 }
 
+fn boot_content(files_dir: &str, game_dir: &str) -> (BootContent, String) {
+    let title_id = std::path::Path::new(game_dir)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let root = std::path::Path::new(files_dir);
+    import::recover_parent(&root.join("patch"), "update.json");
+    import::recover_parent(&root.join("repatch"), "repatch.json");
+    import::recover_parent(&root.join("addons").join(&title_id), "addon.json");
+    let update = root.join("patch").join(&title_id);
+    let repatch = root.join("repatch").join(&title_id);
+    let mut suffix = String::new();
+    for (dir, record, label) in [
+        (&update, "update.json", "gp"),
+        (&repatch, "repatch.json", "rp"),
+    ] {
+        if let Ok(text) = std::fs::read_to_string(dir.join(record))
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+            && !value
+                .get("disabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            && let Some(hash) = value.get("codeHash").and_then(|v| v.as_str())
+            && !hash.is_empty()
+        {
+            suffix.push_str(&format!("+{label}{hash}"));
+        }
+    }
+    (
+        BootContent {
+            title_id: title_id.clone(),
+            addons: Some(root.join("addons").join(&title_id)),
+            update: Some(update),
+            repatch: Some(repatch),
+        },
+        suffix,
+    )
+}
+
 fn native_boot(
     mut env: EnvUnowned,
     game_dir: JString,
@@ -471,7 +511,7 @@ fn native_boot(
         state.booting.store(true, Ordering::Release);
     }
     let _booting = ClearBootingOnDrop(lock_bridge().booting.clone());
-    let (input, audio_ring, renderer, version, epoch) = {
+    let (input, audio_ring, renderer, version, epoch, files_dir) = {
         let state = lock_bridge();
         (
             state.input.clone(),
@@ -479,6 +519,7 @@ fn native_boot(
             state.renderer.clone(),
             state.version.clone(),
             state.boot_epoch,
+            state.files_dir.clone(),
         )
     };
     // Settings: Kotlin already merged the global record with this title's
@@ -507,19 +548,29 @@ fn native_boot(
     // Compiled modules are cached under the game dir, keyed on the app
     // version: the app process binary never changes across updates, so the
     // default exe-based token would reuse a stale build's cache.
-    let cache =
-        CompileCache::new_with_token(std::path::Path::new(&game_dir), "eboot.bin", &version);
+    let (content, suffix) = boot_content(&files_dir, &game_dir);
+    let cache = CompileCache::new_with_token(
+        std::path::Path::new(&game_dir),
+        &format!("eboot.bin{suffix}"),
+        &version,
+    );
     // PC tracking names a trap's block by guest PC.
     vitaslop_transpiler::set_track_pc(true);
-    let mut sched =
-        match boot_retail_exec(&game_dir, Box::new(world), QUANTUM_FUEL, None, Some(&cache)) {
-            Ok(sched) => sched,
-            Err(message) => {
-                let mut state = lock_bridge();
-                set_error(&mut state, format!("boot: {message}"));
-                return jboolean::from(false);
-            }
-        };
+    let mut sched = match boot_retail_exec_content(
+        &game_dir,
+        Box::new(world),
+        QUANTUM_FUEL,
+        None,
+        Some(&cache),
+        Some(&content),
+    ) {
+        Ok(sched) => sched,
+        Err(message) => {
+            let mut state = lock_bridge();
+            set_error(&mut state, format!("boot: {message}"));
+            return jboolean::from(false);
+        }
+    };
     // Guest audio goes to the shared ring Kotlin polls.
     sched.host().state.audio = Box::new(JniAudioSink::new(audio_ring));
     install_completion_hook(&mut sched, renderer.clone());
@@ -766,15 +817,21 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
     let _booting = ClearBootingOnDrop(lock_bridge().booting.clone());
     // Boot without the bridge lock, so input, pause, shutdown and
     // Diagnostics are not blocked on it.
-    let cache = CompileCache::new_with_token(std::path::Path::new(&game_dir), &path, &version);
+    let (content, suffix) = boot_content(&files_dir, &game_dir);
+    let cache = CompileCache::new_with_token(
+        std::path::Path::new(&game_dir),
+        &format!("{path}{suffix}"),
+        &version,
+    );
     // PC tracking on for this run.
     vitaslop_transpiler::set_track_pc(true);
-    let mut next = match boot_retail_exec(
+    let mut next = match boot_retail_exec_content(
         &game_dir,
         Box::new(AndroidWorld::new(input)),
         QUANTUM_FUEL,
         Some(&path),
         Some(&cache),
+        Some(&content),
     ) {
         Ok(next) => next,
         Err(message) => {
@@ -1530,6 +1587,66 @@ fn native_import(source: String, work: String, root: String) -> String {
             String::new()
         }
     }
+}
+
+/// Import add-on, update or rePatch content for a title.
+///
+/// # Safety
+/// Called by the JVM through JNI with valid arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeImportContent<'local>(
+    env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    source_path: JString<'local>,
+    work_bin: JString<'local>,
+    files_root: JString<'local>,
+    title_id: JString<'local>,
+    kind: JString<'local>,
+    source_name: JString<'local>,
+) -> JString<'local> {
+    let mut env = env;
+    let source = read_string(&mut env, &source_path);
+    let work = read_string(&mut env, &work_bin);
+    let root = read_string(&mut env, &files_root);
+    let title = read_string(&mut env, &title_id);
+    let kind = read_string(&mut env, &kind);
+    let name = read_string(&mut env, &source_name);
+    guard_string("nativeImportContent", env, move || {
+        let kind = match kind.as_str() {
+            "addon" => import::ContentKind::Addon,
+            "update" => import::ContentKind::Update,
+            "repatch" => import::ContentKind::Repatch,
+            _ => {
+                set_error(&mut lock_bridge(), "import: unknown content kind".into());
+                return String::new();
+            }
+        };
+        clear_error(&mut lock_bridge());
+        match import::run_content_import(
+            std::path::Path::new(&source),
+            if work.is_empty() {
+                None
+            } else {
+                Some(std::path::Path::new(&work))
+            },
+            std::path::Path::new(&root),
+            &title,
+            kind,
+            &name,
+        ) {
+            Ok(imported) => serde_json::json!({
+                "titleId": imported.title_id,
+                "title": imported.title,
+                "appVersion": imported.app_version,
+                "bytes": imported.bytes,
+            })
+            .to_string(),
+            Err(message) => {
+                set_error(&mut lock_bridge(), format!("import: {message}"));
+                String::new()
+            }
+        }
+    })
 }
 
 /// Ask the running import to stop at its next chunk.

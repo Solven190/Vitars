@@ -41,6 +41,7 @@ import org.vitaslop.android.ui.ImportScreen
 import org.vitaslop.android.ui.LibraryScreen
 import org.vitaslop.android.ui.PlayerScreen
 import org.vitaslop.android.ui.RepatchScreen
+import org.vitaslop.android.ui.UpdatesScreen
 import org.vitaslop.android.ui.SavesScreen
 import org.vitaslop.android.ui.SettingsScreen
 import org.vitaslop.android.ui.WelcomeScreen
@@ -121,6 +122,7 @@ fun VitaslopApp(themeName: String, onThemeChange: (String) -> Unit) {
                 onTitleSettings = { title -> nav.navigate("settings/${title.titleId}") },
                 onSaves = { title -> nav.navigate("saves/${title.titleId}") },
                 onAddons = { title -> nav.navigate("addons/${title.titleId}") },
+                onUpdates = { title -> nav.navigate("updates/${title.titleId}") },
                 onRepatch = { title -> nav.navigate("repatch/${title.titleId}") },
                 onImport = { nav.navigate("import") },
                 onSettings = { nav.navigate("settings") },
@@ -196,6 +198,18 @@ fun VitaslopApp(themeName: String, onThemeChange: (String) -> Unit) {
                 return@composable
             }
             AddonsScreen(title = title, onBack = { nav.popBackStack() })
+        }
+        composable(
+            "updates/{titleId}",
+            arguments = listOf(navArgument("titleId") { type = NavType.StringType })
+        ) { backStack ->
+            val titleId = backStack.arguments?.getString("titleId") ?: return@composable
+            val title = library.listTitles().firstOrNull { it.titleId == titleId }
+            if (title == null) {
+                MissingTitle(onBack = { nav.popBackStack() })
+                return@composable
+            }
+            UpdatesScreen(title = title, onBack = { nav.popBackStack() })
         }
         composable(
             "repatch/{titleId}",

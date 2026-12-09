@@ -130,4 +130,16 @@
     <string name="ime_title">Enter text</string>
     <string name="ime_hint">Type here</string>
     <string name="ime_done">Done</string>
+    <string name="updates">Updates</string>
+    <string name="no_update">No update yet</string>
+    <string name="content_import">Import</string>
+    <string name="content_imported">Content imported.</string>
+    <string name="content_import_failed">Could not import this content. The installed copy was kept.</string>
+    <string name="content_load_failed">Could not read the installed content.</string>
+    <string name="content_action_failed">Could not update the installed content.</string>
+    <string name="content_updated">Content updated.</string>
+    <string name="content_deleted">Content deleted.</string>
+    <string name="content_delete">Delete</string>
+    <string name="content_delete_confirm">Delete this content? The game itself is kept.</string>
+    <string name="content_enabled">Enabled</string>
 </resources>

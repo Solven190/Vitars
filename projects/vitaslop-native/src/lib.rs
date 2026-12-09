@@ -9,23 +9,24 @@
 //! `WebAssembly`. [`run`]/[`run_arm`] are thin conformance-oriented wrappers.
 
 pub use vitaslop_runtime::{
-    capture, nid, software_rasterizer, CtrlFrame, DeterministicWorld, Flags, GuestMemory, ImportDispatch, Record,
-    Replay, RunResult, SvcOutcome, TouchFrame, VitaEnv, VitaState, World, WorldEvent,
+    CtrlFrame, DeterministicWorld, Flags, GuestMemory, ImportDispatch, Record, Replay, RunResult,
+    SvcOutcome, TouchFrame, VitaEnv, VitaState, World, WorldEvent, capture, nid,
+    software_rasterizer,
 };
 
 pub mod sched;
 pub use sched::{FrameStop, Scheduler};
 
-pub mod threaded;
 /// Parallel guest threads on OS threads - see the module docs.
 pub mod smp;
-pub use threaded::{dump_block_hist, RunReport, ThreadSpawn, ThreadedScheduler};
+pub mod threaded;
+pub use threaded::{RunReport, ThreadSpawn, ThreadedScheduler, dump_block_hist};
 
 /// The desktop's cache of compiled guest modules, beside each game - see its module docs.
 pub mod compile_cache;
 
 pub mod wgpu_render;
-pub use wgpu_render::{apply_rtt_writebacks, GeneralRenderer, RenderSplit, WgpuRenderer};
+pub use wgpu_render::{GeneralRenderer, RenderSplit, WgpuRenderer, apply_rtt_writebacks};
 
 pub mod observe;
 
@@ -44,7 +45,7 @@ pub mod gamedata_disk;
 pub use gamedata_disk::SaveStore;
 
 pub mod boot;
-pub use boot::{boot_retail, boot_retail_exec};
+pub use boot::{BootContent, boot_retail, boot_retail_exec, boot_retail_exec_content};
 
 pub use vitaslop_transpiler::abi;
 use vitaslop_transpiler::{self as transpiler};
@@ -89,7 +90,11 @@ fn noop_handler(
 
 impl Default for HostAbi<'_> {
     fn default() -> Self {
-        HostAbi { noreturn_svc: &[], svc: noop_handler, import: noop_handler }
+        HostAbi {
+            noreturn_svc: &[],
+            svc: noop_handler,
+            import: noop_handler,
+        }
     }
 }
 
@@ -117,7 +122,15 @@ struct Host {
 
 impl Host {
     fn new(base: u32, import_fn: SvcHandler) -> Host {
-        Host { output: Vec::new(), halted: false, base, import_fn, import_env: None, instance: None, runtime: None }
+        Host {
+            output: Vec::new(),
+            halted: false,
+            base,
+            import_fn,
+            import_env: None,
+            instance: None,
+            runtime: None,
+        }
     }
 }
 
@@ -249,10 +262,7 @@ impl Vm {
     /// reads, because a caller that builds its own `Program` is in a position to honour
     /// the contract itself - [`Vm::mirror_off`] says where to write. A caller that
     /// neither refreshes the block nor means to is serving the guest a frozen clock.
-    pub fn from_program(
-        program: &transpiler::Program,
-        host_abi: &HostAbi,
-    ) -> Result<Vm, RunError> {
+    pub fn from_program(program: &transpiler::Program, host_abi: &HostAbi) -> Result<Vm, RunError> {
         let artifact = transpiler::transpile(program)?;
 
         // Validate first for a precise error (wasmtime only names the function).
@@ -273,8 +283,13 @@ impl Vm {
         store.data_mut().instance = Some(instance);
         store.data_mut().runtime = Some((runtime_code(&engine, program, &artifact), linker));
 
-        let mut vm =
-            Vm { store, instance, base, mirror_off: artifact.mirror_off, dirty_off: artifact.dirty_off };
+        let mut vm = Vm {
+            store,
+            instance,
+            base,
+            mirror_off: artifact.mirror_off,
+            dirty_off: artifact.dirty_off,
+        };
         vm.write_mem(base, program.code)?;
         vm.set_reg(abi::SP, base.wrapping_add(program.mem_bytes));
         Ok(vm)
@@ -392,7 +407,9 @@ impl Vm {
             .map_err(|e| RunError::Wasm(e.to_string()))?;
         let module = Module::from_binary(&engine, &built.artifact.wasm)?;
         let mut store = Store::new(&engine, Host::new(linked.base, host_abi.import));
-        store.set_fuel(u64::MAX).map_err(|e| RunError::Wasm(e.to_string()))?;
+        store
+            .set_fuel(u64::MAX)
+            .map_err(|e| RunError::Wasm(e.to_string()))?;
 
         let mut linker = Linker::new(&engine);
         bind_host(&mut linker, abi::SVC_NAME, host_abi.svc)?;
@@ -405,14 +422,13 @@ impl Vm {
         // `from_linked` refused a mirror-inlining program above, so this is always None
         // here - carried rather than hardcoded so the refusal stays the single place that
         // decides it.
-        let mut vm =
-            Vm {
-                store,
-                instance,
-                base: linked.base,
-                mirror_off: built.artifact.mirror_off,
-                dirty_off: built.artifact.dirty_off,
-            };
+        let mut vm = Vm {
+            store,
+            instance,
+            base: linked.base,
+            mirror_off: built.artifact.mirror_off,
+            dirty_off: built.artifact.dirty_off,
+        };
         vm.write_mem(linked.base, &linked.image)?;
         vm.set_reg(abi::SP, linked.base.wrapping_add(linked.mem_bytes));
         // Report stubs as (guest addr, wasm function index) so a trap backtrace can
@@ -488,12 +504,17 @@ impl Vm {
 
     /// Set guest register `i`.
     pub fn set_reg(&mut self, i: usize, v: u32) {
-        self.global(&abi::reg_export(i)).set(&mut self.store, Val::I32(v as i32)).unwrap();
+        self.global(&abi::reg_export(i))
+            .set(&mut self.store, Val::I32(v as i32))
+            .unwrap();
     }
 
     /// Get guest register `i`.
     pub fn get_reg(&mut self, i: usize) -> u32 {
-        self.global(&abi::reg_export(i)).get(&mut self.store).i32().unwrap() as u32
+        self.global(&abi::reg_export(i))
+            .get(&mut self.store)
+            .i32()
+            .unwrap() as u32
     }
 
     /// Set single-precision VFP register S`n` from an f32.
@@ -505,18 +526,30 @@ impl Vm {
 
     /// Read single-precision VFP register S`n` as an f32.
     pub fn get_s(&mut self, n: u8) -> f32 {
-        f32::from_bits(self.global(&abi::vfp_s_export(n)).get(&mut self.store).i32().unwrap() as u32)
+        f32::from_bits(
+            self.global(&abi::vfp_s_export(n))
+                .get(&mut self.store)
+                .i32()
+                .unwrap() as u32,
+        )
     }
 
     /// Read the raw 32 bits of VFP register S`n`.
     pub fn get_s_bits(&mut self, n: u8) -> u32 {
-        self.global(&abi::vfp_s_export(n)).get(&mut self.store).i32().unwrap() as u32
+        self.global(&abi::vfp_s_export(n))
+            .get(&mut self.store)
+            .i32()
+            .unwrap() as u32
     }
 
     /// Read the N,Z,C,V flags.
     pub fn flags(&mut self) -> Flags {
         let mut f = |flag| {
-            self.global(abi::flag_export(flag)).get(&mut self.store).i32().unwrap() != 0
+            self.global(abi::flag_export(flag))
+                .get(&mut self.store)
+                .i32()
+                .unwrap()
+                != 0
         };
         Flags {
             n: f(abi::Flag::N),
@@ -557,7 +590,12 @@ impl Vm {
 
     /// What this run has translated at run time - see [`runtime_code`].
     pub fn runtime_stats(&self) -> RuntimeStats {
-        self.store.data().runtime.as_ref().map(|(r, _)| r.stats()).unwrap_or_default()
+        self.store
+            .data()
+            .runtime
+            .as_ref()
+            .map(|(r, _)| r.stats())
+            .unwrap_or_default()
     }
 
     fn memory(&mut self) -> wasmtime::Memory {
@@ -592,7 +630,13 @@ fn bind_host(
                 .expect("module exports memory");
             let outcome = {
                 let (bytes, host) = mem.data_and_store_mut(&mut caller);
-                handler(selector as u32, &mut regs, bytes, host.base, &mut host.output)
+                handler(
+                    selector as u32,
+                    &mut regs,
+                    bytes,
+                    host.base,
+                    &mut host.output,
+                )
             };
             // Write back any registers the handler set (e.g. the r0 return value).
             for (i, &v) in regs.iter().enumerate() {
@@ -640,7 +684,9 @@ fn bind_import(linker: &mut Linker<Host>) -> Result<(), RunError> {
                         let mut mem = vitaslop_runtime::SliceMemory(bytes);
                         env.dispatch(selector as u32, &mut regs, &mut vfp, &mut mem, base)
                     }
-                    None => (host.import_fn)(selector as u32, &mut regs, bytes, base, &mut host.output),
+                    None => {
+                        (host.import_fn)(selector as u32, &mut regs, bytes, base, &mut host.output)
+                    }
                 }
             };
             for (i, &v) in regs.iter().enumerate() {
@@ -671,7 +717,12 @@ fn bind_import(linker: &mut Linker<Host>) -> Result<(), RunError> {
     )?;
     // The non-suspending trap is the same call here: a native host call costs nothing more
     // for a NID that does not suspend. See `abi::IMPORT_FAST_NAME`.
-    linker.alias(abi::IMPORT_MODULE, abi::IMPORT_NAME, abi::IMPORT_MODULE, abi::IMPORT_FAST_NAME)?;
+    linker.alias(
+        abi::IMPORT_MODULE,
+        abi::IMPORT_NAME,
+        abi::IMPORT_MODULE,
+        abi::IMPORT_FAST_NAME,
+    )?;
     Ok(())
 }
 
@@ -684,11 +735,24 @@ fn bind_dispatch_miss(linker: &mut Linker<Host>) -> Result<(), RunError> {
     linker.func_wrap(
         abi::IMPORT_MODULE,
         abi::DISPATCH_MISS_NAME,
-        move |mut caller: Caller<'_, Host>, target: i32, from: i32| -> Result<i32, wasmtime::Error> {
+        move |mut caller: Caller<'_, Host>,
+              target: i32,
+              from: i32|
+              -> Result<i32, wasmtime::Error> {
             let Some((runtime, linker)) = caller.data().runtime.clone() else {
-                return Err(DispatchMiss { target: target as u32, caller: from as u32 }.into());
+                return Err(DispatchMiss {
+                    target: target as u32,
+                    caller: from as u32,
+                }
+                .into());
             };
-            runtime_code::dispatch_miss(&mut caller, Some(&runtime), Some(&linker), target as u32, from as u32)
+            runtime_code::dispatch_miss(
+                &mut caller,
+                Some(&runtime),
+                Some(&linker),
+                target as u32,
+                from as u32,
+            )
         },
     )?;
     Ok(())
@@ -712,19 +776,40 @@ fn runtime_code(
 
 /// Run the guest call the last dispatch of `selector` asked for, then dispatch it again -
 /// the run-to-completion twin of the threaded engine's `run_guest_call`.
-fn run_guest_call(caller: &mut Caller<'_, Host>, selector: u32) -> Result<SvcOutcome, wasmtime::Error> {
-    let thid = caller.data().import_env.as_ref().map_or(0, |e| e.running_thread());
-    let call = caller.data_mut().import_env.as_mut().and_then(|e| e.take_guest_call(thid));
+fn run_guest_call(
+    caller: &mut Caller<'_, Host>,
+    selector: u32,
+) -> Result<SvcOutcome, wasmtime::Error> {
+    let thid = caller
+        .data()
+        .import_env
+        .as_ref()
+        .map_or(0, |e| e.running_thread());
+    let call = caller
+        .data_mut()
+        .import_env
+        .as_mut()
+        .and_then(|e| e.take_guest_call(thid));
     let Some(call) = call else {
-        return Ok(SvcOutcome::Fatal(format!("host call selector {selector} asked for a guest call and left none to run")));
+        return Ok(SvcOutcome::Fatal(format!(
+            "host call selector {selector} asked for a guest call and left none to run"
+        )));
     };
     let saved_regs: [u32; abi::REG_COUNT] = std::array::from_fn(|i| read_reg(caller, i));
-    let saved_vfp: [u32; vitaslop_runtime::VFP_ARG_COUNT] = std::array::from_fn(|i| read_vfp(caller, i));
+    let saved_vfp: [u32; vitaslop_runtime::VFP_ARG_COUNT] =
+        std::array::from_fn(|i| read_vfp(caller, i));
     let mut seeded = saved_regs;
-    let mem = caller.get_export(abi::MEMORY_EXPORT).and_then(|e| e.into_memory()).expect("module exports memory");
+    let mem = caller
+        .get_export(abi::MEMORY_EXPORT)
+        .and_then(|e| e.into_memory())
+        .expect("module exports memory");
     {
         let (bytes, host) = mem.data_and_store_mut(&mut *caller);
-        call.seed(&mut seeded, &mut vitaslop_runtime::SliceMemory(bytes), host.base);
+        call.seed(
+            &mut seeded,
+            &mut vitaslop_runtime::SliceMemory(bytes),
+            host.base,
+        );
     }
     for (i, &v) in seeded.iter().enumerate() {
         write_reg(caller, i, v);
@@ -748,10 +833,24 @@ fn run_guest_call(caller: &mut Caller<'_, Host>, selector: u32) -> Result<SvcOut
         let base = host.base;
         match host.import_env.as_mut() {
             Some(env) => {
-                env.guest_call_returned(thid, r0, r1, &vitaslop_runtime::SliceMemory(&mut *bytes), base);
-                env.dispatch(selector, &mut regs, &mut vfp, &mut vitaslop_runtime::SliceMemory(bytes), base)
+                env.guest_call_returned(
+                    thid,
+                    r0,
+                    r1,
+                    &vitaslop_runtime::SliceMemory(&mut *bytes),
+                    base,
+                );
+                env.dispatch(
+                    selector,
+                    &mut regs,
+                    &mut vfp,
+                    &mut vitaslop_runtime::SliceMemory(bytes),
+                    base,
+                )
             }
-            None => SvcOutcome::Fatal("a guest call was asked for with no import environment".into()),
+            None => {
+                SvcOutcome::Fatal("a guest call was asked for with no import environment".into())
+            }
         }
     };
     for (i, &v) in regs.iter().enumerate() {
@@ -765,10 +864,14 @@ fn run_guest_call(caller: &mut Caller<'_, Host>, selector: u32) -> Result<SvcOut
 
 /// Run every pending guest re-entry the last import call raised.
 fn run_reentries(caller: &mut Caller<'_, Host>) {
-    while let Some(re) = caller.data_mut().import_env.as_mut().and_then(|e| e.take_reentry()) {
+    while let Some(re) = caller
+        .data_mut()
+        .import_env
+        .as_mut()
+        .and_then(|e| e.take_reentry())
+    {
         // Save the full register context of the interrupted thread.
-        let saved_regs: [u32; abi::REG_COUNT] =
-            std::array::from_fn(|i| read_reg(caller, i));
+        let saved_regs: [u32; abi::REG_COUNT] = std::array::from_fn(|i| read_reg(caller, i));
         let saved_vfp: [u32; vitaslop_runtime::VFP_ARG_COUNT] =
             std::array::from_fn(|i| read_vfp(caller, i));
         // The worker ending itself (a normal return, or an exit-thread halt) must
@@ -872,7 +975,15 @@ pub fn run(
     in_regs: &[(usize, u32)],
     host_abi: &HostAbi,
 ) -> Result<RunResult, RunError> {
-    let mut vm = Vm::new(code, base, thumb, &[entry], externs, DEFAULT_MEM_BYTES, host_abi)?;
+    let mut vm = Vm::new(
+        code,
+        base,
+        thumb,
+        &[entry],
+        externs,
+        DEFAULT_MEM_BYTES,
+        host_abi,
+    )?;
     for &(i, v) in in_regs {
         vm.set_reg(i, v);
     }
@@ -882,12 +993,16 @@ pub fn run(
         *r = vm.get_reg(i);
     }
     let flags = vm.flags();
-    Ok(RunResult { regs, flags, output: vm.output().to_vec() })
+    Ok(RunResult {
+        regs,
+        flags,
+        output: vm.output().to_vec(),
+    })
 }
 
 #[cfg(test)]
 mod switch_tests {
-    use super::{run, HostAbi};
+    use super::{HostAbi, run};
 
     /// A real GCC-shape Thumb-2 `tbh` switch (assembled with the Vita toolchain):
     ///   cmp r0,#3 ; bhi .Ldefault ; tbh [pc, r0, lsl #1] ; <4-entry table> ;
@@ -937,7 +1052,10 @@ mod switch_tests {
         let abi = HostAbi::default();
         for (v, want) in [(11u32, 10u32), (12, 20), (13, 30)] {
             let r = run(&SWITCH_REBASED_SUB, base, base, true, &[], &[(0, v)], &abi).expect("run");
-            assert_eq!(r.regs[0], want, "rebased-sub switch value {v} dispatched wrong");
+            assert_eq!(
+                r.regs[0], want,
+                "rebased-sub switch value {v} dispatched wrong"
+            );
         }
         for v in [10u32, 14, 0, 100] {
             let r = run(&SWITCH_REBASED_SUB, base, base, true, &[], &[(0, v)], &abi).expect("run");
@@ -962,14 +1080,36 @@ mod switch_tests {
         let base = 0x10000u32;
         let abi = HostAbi::default();
         for (v, want) in [(0x8000u32, 10u32), (0x8001, 20), (0x8002, 30), (0x8003, 40)] {
-            let r =
-                run(&SWITCH_REBASED_REGBOUND, base, base, true, &[], &[(0, v)], &abi).expect("run");
-            assert_eq!(r.regs[0], want, "regbound switch value {v:#x} dispatched wrong");
+            let r = run(
+                &SWITCH_REBASED_REGBOUND,
+                base,
+                base,
+                true,
+                &[],
+                &[(0, v)],
+                &abi,
+            )
+            .expect("run");
+            assert_eq!(
+                r.regs[0], want,
+                "regbound switch value {v:#x} dispatched wrong"
+            );
         }
         for v in [0x7fffu32, 0x8004, 0] {
-            let r =
-                run(&SWITCH_REBASED_REGBOUND, base, base, true, &[], &[(0, v)], &abi).expect("run");
-            assert_eq!(r.regs[0], 99, "out-of-range value {v:#x} should hit default");
+            let r = run(
+                &SWITCH_REBASED_REGBOUND,
+                base,
+                base,
+                true,
+                &[],
+                &[(0, v)],
+                &abi,
+            )
+            .expect("run");
+            assert_eq!(
+                r.regs[0], 99,
+                "out-of-range value {v:#x} should hit default"
+            );
         }
     }
 
@@ -979,7 +1119,9 @@ mod switch_tests {
     // (or r0:r1 for a 64-bit result). Base and `bx lr` return are shared.
     fn run1(code: &[u8], ins: &[(usize, u32)]) -> [u32; 16] {
         let base = 0x10000u32;
-        run(code, base, base, true, &[], ins, &HostAbi::default()).expect("run").regs
+        run(code, base, base, true, &[], ins, &HostAbi::default())
+            .expect("run")
+            .regs
     }
 
     #[test]
@@ -1014,8 +1156,13 @@ mod switch_tests {
         )
         .expect("new");
         vm.set_reg(0, target | 1); // r0 = target with the Thumb bit set
-        vm.call(base).expect("blx lr must dispatch to the target, not trap");
-        assert_eq!(vm.get_reg(0), 0x42, "blx lr dispatched to the wrong function");
+        vm.call(base)
+            .expect("blx lr must dispatch to the target, not trap");
+        assert_eq!(
+            vm.get_reg(0),
+            0x42,
+            "blx lr dispatched to the wrong function"
+        );
     }
 
     #[test]
@@ -1090,8 +1237,16 @@ mod switch_tests {
     fn orn_or_not() {
         // orn r0, r0, r1 ; bx lr
         let code = [0x60, 0xea, 0x01, 0x00, 0x70, 0x47];
-        for (a, b) in [(0x0f0f_0f0fu32, 0x00ff_00ffu32), (0, 0xFFFF_FFFF), (0xAAAA_AAAA, 0x5555_5555)] {
-            assert_eq!(run1(&code, &[(0, a), (1, b)])[0], a | !b, "orn {a:#x},{b:#x}");
+        for (a, b) in [
+            (0x0f0f_0f0fu32, 0x00ff_00ffu32),
+            (0, 0xFFFF_FFFF),
+            (0xAAAA_AAAA, 0x5555_5555),
+        ] {
+            assert_eq!(
+                run1(&code, &[(0, a), (1, b)])[0],
+                a | !b,
+                "orn {a:#x},{b:#x}"
+            );
         }
     }
 
@@ -1104,9 +1259,18 @@ mod switch_tests {
 
     #[test]
     fn neon_vand_vorr_vbic() {
-        let vand = [0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0x00, 0xef, 0x11, 0x01, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47];
-        let vorr = [0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0x20, 0xef, 0x11, 0x01, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47];
-        let vbic = [0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0x10, 0xef, 0x11, 0x01, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47];
+        let vand = [
+            0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0x00, 0xef, 0x11, 0x01, 0x51, 0xec,
+            0x10, 0x0b, 0x70, 0x47,
+        ];
+        let vorr = [
+            0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0x20, 0xef, 0x11, 0x01, 0x51, 0xec,
+            0x10, 0x0b, 0x70, 0x47,
+        ];
+        let vbic = [
+            0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0x10, 0xef, 0x11, 0x01, 0x51, 0xec,
+            0x10, 0x0b, 0x70, 0x47,
+        ];
         for (lo0, hi0, lo1, hi1) in NEON_INPUTS {
             let ins = [(0, lo0), (1, hi0), (2, lo1), (3, hi1)];
             let a = run1(&vand, &ins);
@@ -1122,7 +1286,9 @@ mod switch_tests {
     fn neon_vdup_scalar_broadcasts_lane() {
         // vmov d0,r0,r1 ; vdup.32 d2,d0[1] ; vmov r0,r1,d2 ; bx lr
         // Lane 1 of d0 is r1, broadcast to both lanes of d2 -> r0 == r1 == input r1.
-        let code = [0x41, 0xec, 0x10, 0x0b, 0xbc, 0xff, 0x00, 0x2c, 0x51, 0xec, 0x12, 0x0b, 0x70, 0x47];
+        let code = [
+            0x41, 0xec, 0x10, 0x0b, 0xbc, 0xff, 0x00, 0x2c, 0x51, 0xec, 0x12, 0x0b, 0x70, 0x47,
+        ];
         for (a, b) in [(0x1111_1111u32, 0x2222_2222u32), (0xdead_beef, 0xcafe_babe)] {
             let r = run1(&code, &[(0, a), (1, b)]);
             assert_eq!((r[0], r[1]), (b, b), "vdup.32 scalar {a:#x},{b:#x}");
@@ -1140,12 +1306,27 @@ mod switch_tests {
     #[test]
     fn neon_shift_immediate_family() {
         // Each: vmov d0,r0,r1 [; vmov d1,r2,r3] ; <shift> ; vmov r0,r1,d0 ; bx lr.
-        let vshr_u = [0x41, 0xec, 0x10, 0x0b, 0xbc, 0xff, 0x10, 0x00, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47];
-        let vshr_s = [0x41, 0xec, 0x10, 0x0b, 0xbc, 0xef, 0x10, 0x00, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47];
-        let vsra_u = [0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0xbc, 0xff, 0x11, 0x01, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47];
-        let vshl = [0x41, 0xec, 0x10, 0x0b, 0xa4, 0xef, 0x10, 0x05, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47];
-        let vsli = [0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0xa8, 0xff, 0x11, 0x05, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47];
-        let vsri = [0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0xb8, 0xff, 0x11, 0x04, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47];
+        let vshr_u = [
+            0x41, 0xec, 0x10, 0x0b, 0xbc, 0xff, 0x10, 0x00, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47,
+        ];
+        let vshr_s = [
+            0x41, 0xec, 0x10, 0x0b, 0xbc, 0xef, 0x10, 0x00, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47,
+        ];
+        let vsra_u = [
+            0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0xbc, 0xff, 0x11, 0x01, 0x51, 0xec,
+            0x10, 0x0b, 0x70, 0x47,
+        ];
+        let vshl = [
+            0x41, 0xec, 0x10, 0x0b, 0xa4, 0xef, 0x10, 0x05, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47,
+        ];
+        let vsli = [
+            0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0xa8, 0xff, 0x11, 0x05, 0x51, 0xec,
+            0x10, 0x0b, 0x70, 0x47,
+        ];
+        let vsri = [
+            0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0xb8, 0xff, 0x11, 0x04, 0x51, 0xec,
+            0x10, 0x0b, 0x70, 0x47,
+        ];
 
         // vshr.u32 #4 (logical) and vshr.s32 #4 (arithmetic).
         let r = run1(&vshr_u, &[(0, 0xF000_0000), (1, 0x0000_0010)]);
@@ -1159,10 +1340,21 @@ mod switch_tests {
         let r = run1(&vshl, &[(0, 0x1), (1, 0xF000_0000)]);
         assert_eq!((r[0], r[1]), (0x10, 0x0), "vshl.i32");
         // vsli.32 #8: keep low 8 of dst, insert src<<8.
-        let r = run1(&vsli, &[(0, 0xAB), (1, 0xCD), (2, 0x00CD_EF12), (3, 0x0034_5678)]);
+        let r = run1(
+            &vsli,
+            &[(0, 0xAB), (1, 0xCD), (2, 0x00CD_EF12), (3, 0x0034_5678)],
+        );
         assert_eq!((r[0], r[1]), (0xCDEF_12AB, 0x3456_78CD), "vsli.32");
         // vsri.32 #8: keep high 8 of dst, insert src>>8.
-        let r = run1(&vsri, &[(0, 0xAB00_0000), (1, 0xCD00_0000), (2, 0x1234_5678), (3, 0x8765_4321)]);
+        let r = run1(
+            &vsri,
+            &[
+                (0, 0xAB00_0000),
+                (1, 0xCD00_0000),
+                (2, 0x1234_5678),
+                (3, 0x8765_4321),
+            ],
+        );
         assert_eq!((r[0], r[1]), (0xAB12_3456, 0xCD87_6543), "vsri.32");
     }
 
@@ -1170,8 +1362,19 @@ mod switch_tests {
     fn neon_vext_byte_window() {
         // vmov d0,r0,r1 ; vmov d1,r2,r3 ; vext.8 d0,d0,d1,#4 ; vmov r0,r1,d0 ; bx lr
         // Window bytes 4..12 of (d0:d1): r0 <- input r1, r1 <- input r2.
-        let code = [0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0xb0, 0xef, 0x01, 0x04, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47];
-        let r = run1(&code, &[(0, 0x1111_1111), (1, 0x2222_2222), (2, 0x3333_3333), (3, 0x4444_4444)]);
+        let code = [
+            0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0xb0, 0xef, 0x01, 0x04, 0x51, 0xec,
+            0x10, 0x0b, 0x70, 0x47,
+        ];
+        let r = run1(
+            &code,
+            &[
+                (0, 0x1111_1111),
+                (1, 0x2222_2222),
+                (2, 0x3333_3333),
+                (3, 0x4444_4444),
+            ],
+        );
         assert_eq!((r[0], r[1]), (0x2222_2222, 0x3333_3333), "vext.8 d-form");
     }
 
@@ -1182,106 +1385,262 @@ mod switch_tests {
 
         // lane->core .32: vmov d0,r0,r1 ; vmov.32 r0,d0[1] ; vmov.32 r1,d0[0]
         // -> r0 = lane1 = input r1, r1 = lane0 = input r0 (a lane swap).
-        let l2c_32 = [0x41, 0xec, 0x10, 0x0b, 0x30, 0xee, 0x10, 0x0b, 0x10, 0xee, 0x10, 0x1b, 0x70, 0x47];
+        let l2c_32 = [
+            0x41, 0xec, 0x10, 0x0b, 0x30, 0xee, 0x10, 0x0b, 0x10, 0xee, 0x10, 0x1b, 0x70, 0x47,
+        ];
         let r = run1(&l2c_32, &[(0, 0x1111_1111), (1, 0x2222_2222)]);
-        assert_eq!((r[0], r[1]), (0x2222_2222, 0x1111_1111), "vmov.32 lane->core");
+        assert_eq!(
+            (r[0], r[1]),
+            (0x2222_2222, 0x1111_1111),
+            "vmov.32 lane->core"
+        );
 
         // core->lane .32: vmov d0,r0,r1 ; vmov.32 d0[0],r2 ; vmov r0,r1,d0
         // -> lane0 overwritten by r2, lane1 (input r1) preserved.
-        let c2l_32 = [0x41, 0xec, 0x10, 0x0b, 0x00, 0xee, 0x10, 0x2b, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47];
-        let r = run1(&c2l_32, &[(0, 0xAAAA_AAAA), (1, 0xBBBB_BBBB), (2, 0xCCCC_CCCC)]);
-        assert_eq!((r[0], r[1]), (0xCCCC_CCCC, 0xBBBB_BBBB), "vmov.32 core->lane");
+        let c2l_32 = [
+            0x41, 0xec, 0x10, 0x0b, 0x00, 0xee, 0x10, 0x2b, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47,
+        ];
+        let r = run1(
+            &c2l_32,
+            &[(0, 0xAAAA_AAAA), (1, 0xBBBB_BBBB), (2, 0xCCCC_CCCC)],
+        );
+        assert_eq!(
+            (r[0], r[1]),
+            (0xCCCC_CCCC, 0xBBBB_BBBB),
+            "vmov.32 core->lane"
+        );
 
         // lane->core .16: read 16-bit lane 0 (low half of r0) zero- then sign-extended.
-        let l2c_16 = [0x41, 0xec, 0x10, 0x0b, 0x90, 0xee, 0x30, 0x0b, 0x10, 0xee, 0x30, 0x1b, 0x70, 0x47];
+        let l2c_16 = [
+            0x41, 0xec, 0x10, 0x0b, 0x90, 0xee, 0x30, 0x0b, 0x10, 0xee, 0x30, 0x1b, 0x70, 0x47,
+        ];
         let r = run1(&l2c_16, &[(0, 0x1234_ABCD), (1, 0)]);
-        assert_eq!((r[0], r[1]), (0x0000_ABCD, 0xFFFF_ABCD), "vmov.u16/.s16 lane->core");
+        assert_eq!(
+            (r[0], r[1]),
+            (0x0000_ABCD, 0xFFFF_ABCD),
+            "vmov.u16/.s16 lane->core"
+        );
 
         // lane->core .8: read byte lane 1 (bits 8..15 of r0) zero- then sign-extended.
-        let l2c_8 = [0x41, 0xec, 0x10, 0x0b, 0xd0, 0xee, 0x30, 0x0b, 0x50, 0xee, 0x30, 0x1b, 0x70, 0x47];
+        let l2c_8 = [
+            0x41, 0xec, 0x10, 0x0b, 0xd0, 0xee, 0x30, 0x0b, 0x50, 0xee, 0x30, 0x1b, 0x70, 0x47,
+        ];
         let r = run1(&l2c_8, &[(0, 0x1234_ABCD), (1, 0)]);
-        assert_eq!((r[0], r[1]), (0x0000_00AB, 0xFFFF_FFAB), "vmov.u8/.s8 lane->core");
+        assert_eq!(
+            (r[0], r[1]),
+            (0x0000_00AB, 0xFFFF_FFAB),
+            "vmov.u8/.s8 lane->core"
+        );
 
         // core->lane .8: overwrite byte lane 0 of d0 with r2, keeping the rest.
-        let c2l_8 = [0x41, 0xec, 0x10, 0x0b, 0x40, 0xee, 0x10, 0x2b, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47];
-        let r = run1(&c2l_8, &[(0, 0x1234_ABCD), (1, 0xBBBB_BBBB), (2, 0x0000_00EE)]);
-        assert_eq!((r[0], r[1]), (0x1234_ABEE, 0xBBBB_BBBB), "vmov.8 core->lane");
+        let c2l_8 = [
+            0x41, 0xec, 0x10, 0x0b, 0x40, 0xee, 0x10, 0x2b, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47,
+        ];
+        let r = run1(
+            &c2l_8,
+            &[(0, 0x1234_ABCD), (1, 0xBBBB_BBBB), (2, 0x0000_00EE)],
+        );
+        assert_eq!(
+            (r[0], r[1]),
+            (0x1234_ABEE, 0xBBBB_BBBB),
+            "vmov.8 core->lane"
+        );
     }
 
     #[test]
     fn neon_by_scalar_multiply() {
         // Each: vmov d0,r0,r1 ; vmov d1,r2,r3 ; <op>.f32 d0,d0,d1[0] ; vmov r0,r1,d0 ; bx lr.
         // Both f32 lanes of d0 use the single scalar d1[0] (= r2). vmul/vmla/vmls (non-fused).
-        let vmul_scalar = [0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0xa0, 0xef, 0x41, 0x09, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47];
-        let vmla_scalar = [0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0xa0, 0xef, 0x41, 0x01, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47];
-        let vmls_scalar = [0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0xa0, 0xef, 0x41, 0x05, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47];
+        let vmul_scalar = [
+            0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0xa0, 0xef, 0x41, 0x09, 0x51, 0xec,
+            0x10, 0x0b, 0x70, 0x47,
+        ];
+        let vmla_scalar = [
+            0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0xa0, 0xef, 0x41, 0x01, 0x51, 0xec,
+            0x10, 0x0b, 0x70, 0x47,
+        ];
+        let vmls_scalar = [
+            0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0xa0, 0xef, 0x41, 0x05, 0x51, 0xec,
+            0x10, 0x0b, 0x70, 0x47,
+        ];
         let (a0, a1, s) = (1.5f32, -2.0f32, 3.0f32);
-        let ins = [(0, a0.to_bits()), (1, a1.to_bits()), (2, s.to_bits()), (3, 0)];
+        let ins = [
+            (0, a0.to_bits()),
+            (1, a1.to_bits()),
+            (2, s.to_bits()),
+            (3, 0),
+        ];
         let r = run1(&vmul_scalar, &ins);
-        assert_eq!((r[0], r[1]), ((a0 * s).to_bits(), (a1 * s).to_bits()), "vmul.f32 scalar");
+        assert_eq!(
+            (r[0], r[1]),
+            ((a0 * s).to_bits(), (a1 * s).to_bits()),
+            "vmul.f32 scalar"
+        );
         let r = run1(&vmla_scalar, &ins);
-        assert_eq!((r[0], r[1]), ((a0 + a0 * s).to_bits(), (a1 + a1 * s).to_bits()), "vmla.f32 scalar");
+        assert_eq!(
+            (r[0], r[1]),
+            ((a0 + a0 * s).to_bits(), (a1 + a1 * s).to_bits()),
+            "vmla.f32 scalar"
+        );
         let r = run1(&vmls_scalar, &ins);
-        assert_eq!((r[0], r[1]), ((a0 - a0 * s).to_bits(), (a1 - a1 * s).to_bits()), "vmls.f32 scalar");
+        assert_eq!(
+            (r[0], r[1]),
+            ((a0 - a0 * s).to_bits(), (a1 - a1 * s).to_bits()),
+            "vmls.f32 scalar"
+        );
     }
 
     #[test]
     fn neon_reciprocal_estimate_and_step() {
         // vrecpe/vrsqrte: full-precision 1/x and 1/sqrt(x). vrecps/vrsqrts: the NR refinement steps.
-        let vrecpe = [0x41, 0xec, 0x10, 0x0b, 0xbb, 0xff, 0x00, 0x05, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47];
-        let vrsqrte = [0x41, 0xec, 0x10, 0x0b, 0xbb, 0xff, 0x80, 0x05, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47];
-        let vrecps = [0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0x00, 0xef, 0x11, 0x0f, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47];
-        let vrsqrts = [0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0x20, 0xef, 0x11, 0x0f, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47];
+        let vrecpe = [
+            0x41, 0xec, 0x10, 0x0b, 0xbb, 0xff, 0x00, 0x05, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47,
+        ];
+        let vrsqrte = [
+            0x41, 0xec, 0x10, 0x0b, 0xbb, 0xff, 0x80, 0x05, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47,
+        ];
+        let vrecps = [
+            0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0x00, 0xef, 0x11, 0x0f, 0x51, 0xec,
+            0x10, 0x0b, 0x70, 0x47,
+        ];
+        let vrsqrts = [
+            0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0x20, 0xef, 0x11, 0x0f, 0x51, 0xec,
+            0x10, 0x0b, 0x70, 0x47,
+        ];
         let (x0, x1) = (2.0f32, 4.0f32);
         let r = run1(&vrecpe, &[(0, x0.to_bits()), (1, x1.to_bits())]);
-        assert_eq!((r[0], r[1]), ((1.0f32 / x0).to_bits(), (1.0f32 / x1).to_bits()), "vrecpe.f32");
+        assert_eq!(
+            (r[0], r[1]),
+            ((1.0f32 / x0).to_bits(), (1.0f32 / x1).to_bits()),
+            "vrecpe.f32"
+        );
         let (q0, q1) = (4.0f32, 16.0f32);
         let r = run1(&vrsqrte, &[(0, q0.to_bits()), (1, q1.to_bits())]);
-        assert_eq!((r[0], r[1]), ((1.0f32 / q0.sqrt()).to_bits(), (1.0f32 / q1.sqrt()).to_bits()), "vrsqrte.f32");
+        assert_eq!(
+            (r[0], r[1]),
+            (
+                (1.0f32 / q0.sqrt()).to_bits(),
+                (1.0f32 / q1.sqrt()).to_bits()
+            ),
+            "vrsqrte.f32"
+        );
         // vrecps d0,d0,d1 = 2 - a*b (per lane).
         let (a0, a1, b0, b1) = (3.0f32, 2.0f32, 0.5f32, 0.25f32);
-        let ins = [(0, a0.to_bits()), (1, a1.to_bits()), (2, b0.to_bits()), (3, b1.to_bits())];
+        let ins = [
+            (0, a0.to_bits()),
+            (1, a1.to_bits()),
+            (2, b0.to_bits()),
+            (3, b1.to_bits()),
+        ];
         let r = run1(&vrecps, &ins);
-        assert_eq!((r[0], r[1]), ((2.0 - a0 * b0).to_bits(), (2.0 - a1 * b1).to_bits()), "vrecps.f32");
+        assert_eq!(
+            (r[0], r[1]),
+            ((2.0 - a0 * b0).to_bits(), (2.0 - a1 * b1).to_bits()),
+            "vrecps.f32"
+        );
         // vrsqrts d0,d0,d1 = (3 - a*b)/2 (per lane).
         let r = run1(&vrsqrts, &ins);
-        assert_eq!((r[0], r[1]), (((3.0 - a0 * b0) * 0.5).to_bits(), ((3.0 - a1 * b1) * 0.5).to_bits()), "vrsqrts.f32");
+        assert_eq!(
+            (r[0], r[1]),
+            (
+                ((3.0 - a0 * b0) * 0.5).to_bits(),
+                ((3.0 - a1 * b1) * 0.5).to_bits()
+            ),
+            "vrsqrts.f32"
+        );
     }
 
     #[test]
     fn neon_vpadd_f32_pairwise() {
         // vmov d0,r0,r1 ; vmov d1,r2,r3 ; vpadd.f32 d0,d0,d1 ; vmov r0,r1,d0 ; bx lr.
         // vpadd.f32: d0[0] = d0[0]+d0[1], d0[1] = d1[0]+d1[1] (pairwise add across the pair).
-        let vpadd = [0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0x00, 0xff, 0x01, 0x0d, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47];
+        let vpadd = [
+            0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0x00, 0xff, 0x01, 0x0d, 0x51, 0xec,
+            0x10, 0x0b, 0x70, 0x47,
+        ];
         let (a0, a1, b0, b1) = (1.5f32, -2.0f32, 3.25f32, 0.75f32);
-        let ins = [(0, a0.to_bits()), (1, a1.to_bits()), (2, b0.to_bits()), (3, b1.to_bits())];
+        let ins = [
+            (0, a0.to_bits()),
+            (1, a1.to_bits()),
+            (2, b0.to_bits()),
+            (3, b1.to_bits()),
+        ];
         let r = run1(&vpadd, &ins);
-        assert_eq!((r[0], r[1]), ((a0 + a1).to_bits(), (b0 + b1).to_bits()), "vpadd.f32");
+        assert_eq!(
+            (r[0], r[1]),
+            ((a0 + a1).to_bits(), (b0 + b1).to_bits()),
+            "vpadd.f32"
+        );
     }
 
     #[test]
     fn neon_permutes() {
         // vtrn.32 d0,d1: d0=[a0,b0], d1=[a1,b1]; read both registers back (r0,r1 <- d0; r2,r3 <- d1).
-        let vtrn32 = [0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0xba, 0xff, 0x81, 0x00, 0x51, 0xec, 0x10, 0x0b, 0x53, 0xec, 0x11, 0x2b, 0x70, 0x47];
+        let vtrn32 = [
+            0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0xba, 0xff, 0x81, 0x00, 0x51, 0xec,
+            0x10, 0x0b, 0x53, 0xec, 0x11, 0x2b, 0x70, 0x47,
+        ];
         let r = run1(&vtrn32, &[(0, 0x11), (1, 0x22), (2, 0x33), (3, 0x44)]);
-        assert_eq!((r[0], r[1], r[2], r[3]), (0x11, 0x33, 0x22, 0x44), "vtrn.32");
+        assert_eq!(
+            (r[0], r[1], r[2], r[3]),
+            (0x11, 0x33, 0x22, 0x44),
+            "vtrn.32"
+        );
         // vzip.16 d0,d1: interleave 16-bit lanes a=[1,2,3,4], b=[5,6,7,8] -> d0=[1,5,2,6], d1=[3,7,4,8].
-        let vzip16 = [0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0xb6, 0xff, 0x81, 0x01, 0x51, 0xec, 0x10, 0x0b, 0x53, 0xec, 0x11, 0x2b, 0x70, 0x47];
-        let r = run1(&vzip16, &[(0, 0x0002_0001), (1, 0x0004_0003), (2, 0x0006_0005), (3, 0x0008_0007)]);
-        assert_eq!((r[0], r[1], r[2], r[3]), (0x0005_0001, 0x0006_0002, 0x0007_0003, 0x0008_0004), "vzip.16");
+        let vzip16 = [
+            0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0xb6, 0xff, 0x81, 0x01, 0x51, 0xec,
+            0x10, 0x0b, 0x53, 0xec, 0x11, 0x2b, 0x70, 0x47,
+        ];
+        let r = run1(
+            &vzip16,
+            &[
+                (0, 0x0002_0001),
+                (1, 0x0004_0003),
+                (2, 0x0006_0005),
+                (3, 0x0008_0007),
+            ],
+        );
+        assert_eq!(
+            (r[0], r[1], r[2], r[3]),
+            (0x0005_0001, 0x0006_0002, 0x0007_0003, 0x0008_0004),
+            "vzip.16"
+        );
         // vuzp.16 d0,d1: de-interleave -> d0=[1,3,5,7], d1=[2,4,6,8].
-        let vuzp16 = [0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0xb6, 0xff, 0x01, 0x01, 0x51, 0xec, 0x10, 0x0b, 0x53, 0xec, 0x11, 0x2b, 0x70, 0x47];
-        let r = run1(&vuzp16, &[(0, 0x0002_0001), (1, 0x0004_0003), (2, 0x0006_0005), (3, 0x0008_0007)]);
-        assert_eq!((r[0], r[1], r[2], r[3]), (0x0003_0001, 0x0007_0005, 0x0004_0002, 0x0008_0006), "vuzp.16");
+        let vuzp16 = [
+            0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0xb6, 0xff, 0x01, 0x01, 0x51, 0xec,
+            0x10, 0x0b, 0x53, 0xec, 0x11, 0x2b, 0x70, 0x47,
+        ];
+        let r = run1(
+            &vuzp16,
+            &[
+                (0, 0x0002_0001),
+                (1, 0x0004_0003),
+                (2, 0x0006_0005),
+                (3, 0x0008_0007),
+            ],
+        );
+        assert_eq!(
+            (r[0], r[1], r[2], r[3]),
+            (0x0003_0001, 0x0007_0005, 0x0004_0002, 0x0008_0006),
+            "vuzp.16"
+        );
     }
 
     #[test]
     fn vfp_double_add() {
         // vmov d0,r0,r1 ; vmov d1,r2,r3 ; vadd.f64 d0,d0,d1 ; vmov r0,r1,d0 ; bx lr
-        let code = [0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0x30, 0xee, 0x01, 0x0b, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47];
+        let code = [
+            0x41, 0xec, 0x10, 0x0b, 0x43, 0xec, 0x11, 0x2b, 0x30, 0xee, 0x01, 0x0b, 0x51, 0xec,
+            0x10, 0x0b, 0x70, 0x47,
+        ];
         for (x, y) in [(1.5f64, 2.25f64), (-3.0, 0.125), (1e300, 1e300)] {
             let (xb, yb) = (x.to_bits(), y.to_bits());
-            let ins = [(0, xb as u32), (1, (xb >> 32) as u32), (2, yb as u32), (3, (yb >> 32) as u32)];
+            let ins = [
+                (0, xb as u32),
+                (1, (xb >> 32) as u32),
+                (2, yb as u32),
+                (3, (yb >> 32) as u32),
+            ];
             let r = run1(&code, &ins);
             let got = ((r[1] as u64) << 32) | r[0] as u64;
             assert_eq!(got, (x + y).to_bits(), "vadd.f64 {x}+{y}");
@@ -1291,12 +1650,21 @@ mod switch_tests {
     #[test]
     fn vfp_double_cvt_roundtrip() {
         // vmov s0,r0 ; vcvt.f64.s32 d1,s0 ; vcvt.s32.f64 s2,d1 ; vmov r0,s2 ; bx lr
-        let code = [0x00, 0xee, 0x10, 0x0a, 0xb8, 0xee, 0xc0, 0x1b, 0xbd, 0xee, 0xc1, 0x1b, 0x11, 0xee, 0x10, 0x0a, 0x70, 0x47];
+        let code = [
+            0x00, 0xee, 0x10, 0x0a, 0xb8, 0xee, 0xc0, 0x1b, 0xbd, 0xee, 0xc1, 0x1b, 0x11, 0xee,
+            0x10, 0x0a, 0x70, 0x47,
+        ];
         for x in [0i32, 1, -1, 123456, -987654, i32::MAX] {
-            assert_eq!(run1(&code, &[(0, x as u32)])[0] as i32, x, "s32->f64->s32 {x}");
+            assert_eq!(
+                run1(&code, &[(0, x as u32)])[0] as i32,
+                x,
+                "s32->f64->s32 {x}"
+            );
         }
         // vmov s0,r0 ; vcvt.f64.u32 d1,s0 ; vmov r0,r1,d1 ; bx lr
-        let u2d = [0x00, 0xee, 0x10, 0x0a, 0xb8, 0xee, 0x40, 0x1b, 0x51, 0xec, 0x11, 0x0b, 0x70, 0x47];
+        let u2d = [
+            0x00, 0xee, 0x10, 0x0a, 0xb8, 0xee, 0x40, 0x1b, 0x51, 0xec, 0x11, 0x0b, 0x70, 0x47,
+        ];
         for x in [0u32, 1, 0x8000_0000, 0xFFFF_FFFF, 42] {
             let r = run1(&u2d, &[(0, x)]);
             let got = ((r[1] as u64) << 32) | r[0] as u64;
@@ -1324,7 +1692,9 @@ mod switch_tests {
         image.extend_from_slice(&data);
         let mut ins = vec![(4usize, base + DATA_OFF as u32)];
         ins.extend_from_slice(regs);
-        run(&image, base, base, true, &[], &ins, &HostAbi::default()).expect("run").regs
+        run(&image, base, base, true, &[], &ins, &HostAbi::default())
+            .expect("run")
+            .regs
     }
 
     #[test]
@@ -1388,7 +1758,11 @@ mod switch_tests {
         if exp == 0 {
             sign * mant * 2f32.powi(-24) // subnormal (zero when mant == 0)
         } else if exp == 0x1f {
-            if mant == 0.0 { sign * f32::INFINITY } else { f32::NAN }
+            if mant == 0.0 {
+                sign * f32::INFINITY
+            } else {
+                f32::NAN
+            }
         } else {
             sign * (1.0 + mant / 1024.0) * 2f32.powi(exp - 15)
         }
@@ -1419,9 +1793,16 @@ mod switch_tests {
             let got = f32::from_bits(got_bits);
             let want = f16_to_f32_ref(h);
             if want.is_nan() {
-                assert!(got.is_nan(), "vcvtb f16 {h:#06x} should be NaN, got {got_bits:#010x}");
+                assert!(
+                    got.is_nan(),
+                    "vcvtb f16 {h:#06x} should be NaN, got {got_bits:#010x}"
+                );
             } else {
-                assert_eq!(got_bits, want.to_bits(), "vcvtb f16 {h:#06x} -> {got} want {want}");
+                assert_eq!(
+                    got_bits,
+                    want.to_bits(),
+                    "vcvtb f16 {h:#06x} -> {got} want {want}"
+                );
             }
         }
     }
@@ -1437,7 +1818,11 @@ mod switch_tests {
             // put the f16 in the top half; the bottom half must be ignored.
             let input = ((h as u32) << 16) | 0xBEEF;
             let got = f32::from_bits(run1(&code, &[(0, input)])[0]);
-            assert_eq!(got.to_bits(), f16_to_f32_ref(h).to_bits(), "vcvtt f16 {h:#06x}");
+            assert_eq!(
+                got.to_bits(),
+                f16_to_f32_ref(h).to_bits(),
+                "vcvtt f16 {h:#06x}"
+            );
         }
     }
 

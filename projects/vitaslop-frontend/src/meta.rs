@@ -86,3 +86,21 @@ pub struct RepatchMeta {
     /// Turned off on the title page: kept, but the title runs without it.
     pub disabled: bool,
 }
+
+/// The record kept beside a title's official update overlay. One per title;
+/// turned off, replaced or removed without touching the base title.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UpdateMeta {
+    pub title_id: String,
+    pub content_id: String,
+    pub title: String,
+    pub version: String,
+    pub source_kind: String,
+    pub bytes: u64,
+    pub files: u32,
+    /// Hash of the update executables, for compile-cache naming.
+    pub code_hash: String,
+    pub imported_at: u64,
+    pub disabled: bool,
+}

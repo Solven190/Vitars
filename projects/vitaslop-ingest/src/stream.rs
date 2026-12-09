@@ -110,7 +110,7 @@ impl Probe {
     }
 
     /// Whether this is a game UPDATE (`CATEGORY` `gp`): only the files the patch changes,
-    /// filed under its game's id. Updates are not supported, and importing one as a title
+    /// filed under its game's id. Importing one as a title
     /// would replace the whole game with that handful of files.
     pub fn is_update(&self) -> bool {
         self.category.as_deref().is_some_and(is_update_category)
@@ -132,8 +132,7 @@ impl Probe {
                 .map(|v| format!(" (v{v})"))
                 .unwrap_or_default();
             return Some(format!(
-                "this is an update{v} for {id}, not the game - game updates are not supported yet, \
-                 and importing one would replace the game"
+                "this is an update{v} for {id}, not the game - open that game in the library and add it under Updates"
             ));
         }
         None
