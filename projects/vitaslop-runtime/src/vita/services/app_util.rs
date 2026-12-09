@@ -334,6 +334,8 @@ const SAVE_DATA_SLOT_EMPTY_PARAM_OFF: u32 = 12;
 /// `reserved` @8. 40 bytes.
 const SLOT_SEARCH_WORK_BUF_OFF: u32 = 0;
 
+const SLOT_SEARCH_WORK_BUF_SIZE_OFF: u32 = 4;
+
 /// `SceAppUtilSaveDataSlotParam` offsets the search reads back (vitasdk
 /// `psp2/apputil.h`, asserted 0x34C): `status` @0, `userParam` @772.
 const SLOT_PARAM_STATUS_OFF: usize = 0;
@@ -382,21 +384,32 @@ pub(in crate::vita) fn apputil_savedata_slot_search(
         let from = ctx.read_u32(cond.addr() + SLOT_SEARCH_COND_FROM_OFF);
         let range = ctx.read_u32(cond.addr() + SLOT_SEARCH_COND_RANGE_OFF);
         let mut slot_list = ctx.read_u32(result.addr() + SLOT_SEARCH_RESULT_SLOT_LIST_OFF);
+        let mut capacity = u64::MAX;
         if !work_buf.is_null() {
             slot_list = ctx.read_u32(work_buf.addr() + SLOT_SEARCH_WORK_BUF_OFF);
+            capacity =
+                (ctx.read_u32(work_buf.addr() + SLOT_SEARCH_WORK_BUF_SIZE_OFF) / SAVE_DATA_SLOT_SIZE)
+                    as u64;
             ctx.write_u32(result.addr() + SLOT_SEARCH_RESULT_SLOT_LIST_OFF, slot_list);
         }
         ctx.write_u32(result.addr() + SLOT_SEARCH_RESULT_HIT_NUM_OFF, 0);
         let mut hit_num: u32 = 0;
-        let end = from as u64 + range as u64;
+        let end = (from as u64 + range as u64).min(u32::MAX as u64 + 1);
+        let entry_addr = |index: u64| {
+            let at = slot_list as u64 + index * SAVE_DATA_SLOT_SIZE as u64;
+            (at + SAVE_DATA_SLOT_SIZE as u64 <= u32::MAX as u64 + 1).then_some(at as u32)
+        };
         let mut i = from as u64;
         while i < end {
+            if hit_num as u64 >= capacity {
+                break;
+            }
             let slot_id = i as u32;
-            // Pre-initialise this slot's entry at its RELATIVE index, before the
-            // existence test: a slot that is neither a hit nor scanned yet reads as
-            // "no slot here", never as a stale entry from an earlier search.
-            if slot_list != 0 {
-                let at = slot_list + ((i - from as u64) as u32) * SAVE_DATA_SLOT_SIZE;
+            let relative = i - from as u64;
+            if slot_list != 0
+                && relative < capacity
+                && let Some(at) = entry_addr(relative)
+            {
                 ctx.write_u32(at + SAVE_DATA_SLOT_ID_OFF, u32::MAX);
                 ctx.write_u32(at + SAVE_DATA_SLOT_STATUS_OFF, 0);
                 ctx.write_u32(at + SAVE_DATA_SLOT_USER_PARAM_OFF, 0);
@@ -410,7 +423,9 @@ pub(in crate::vita) fn apputil_savedata_slot_search(
             };
             if hit {
                 if slot_list != 0 {
-                    let at = slot_list + hit_num * SAVE_DATA_SLOT_SIZE;
+                    let Some(at) = entry_addr(hit_num as u64) else {
+                        break;
+                    };
                     ctx.write_u32(at + SAVE_DATA_SLOT_ID_OFF, slot_id);
                     if exists {
                         let param = st.savedata_slot_get(&mount_name, slot_id);
@@ -1163,6 +1178,47 @@ mod savedata_slot_tests {
             0
         );
         assert_eq!(&bytes[OUT as usize..OUT as usize + param.len()], &param[..]);
+    }
+
+    #[test]
+    fn slot_search_respects_work_buffer_capacity() {
+        let mut bytes = vec![0xA5u8; 0x1000];
+        let mut st = VitaState::new(
+            0,
+            4096,
+            Box::new(crate::world::DeterministicWorld::default()),
+        );
+        let work = 0x100u32;
+        let cond = 0x200u32;
+        let result = 0x300u32;
+        let list = 0x400u32;
+        for (addr, value) in [
+            (work, list),
+            (work + 4, 40),
+            (cond, SLOT_SEARCH_TYPE_EMPTY_SLOT),
+            (cond + 4, 10),
+            (cond + 8, 10),
+        ] {
+            bytes[addr as usize..addr as usize + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(
+            call(
+                &mut bytes,
+                &mut st,
+                &[work, cond, result, 0],
+                apputil_savedata_slot_search
+            ),
+            0
+        );
+        let word = |bytes: &[u8], addr: u32| {
+            u32::from_le_bytes(bytes[addr as usize..addr as usize + 4].try_into().unwrap())
+        };
+        assert_eq!(word(&bytes, result), 2);
+        assert_eq!(word(&bytes, list), 10);
+        assert_eq!(word(&bytes, list + 16), 11);
+        assert!(bytes[(list + 32) as usize..(list + 64) as usize]
+            .iter()
+            .all(|&b| b == 0xA5));
     }
 }
 
