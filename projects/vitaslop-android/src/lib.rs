@@ -314,11 +314,11 @@ fn stall_due(episode: Duration, reports: u32, since_last: Option<Duration>) -> b
         && since_last.is_none_or(|since| since >= STALL_REPEAT)
 }
 
-/// Start a fresh no-flip episode. Called on pause and resume as well as on
-/// boot and LoadExec: the run loop is not called while paused, so without
-/// this the paused span would count toward the stall.
+/// Clear the current no-flip episode. Called on pause and resume as well as
+/// on boot and LoadExec: the next running progress note starts the episode,
+/// so paused, stopped, and boot or compile time does not count toward it.
 fn reset_stall(state: &mut BridgeState) {
-    state.stall_since = Some(Instant::now());
+    state.stall_since = None;
     state.stall_reports = 0;
     state.stall_last_report = None;
 }
@@ -2255,5 +2255,19 @@ mod stall_tests {
             STALL_MAX_REPORTS,
             Some(Duration::from_secs(600))
         ));
+    }
+
+    #[test]
+    fn reset_waits_for_the_next_running_note() {
+        let mut state = BridgeState::default();
+        state.stall_since = Some(Instant::now());
+        state.stall_reports = 2;
+        state.stall_last_report = Some(Instant::now());
+
+        reset_stall(&mut state);
+
+        assert!(state.stall_since.is_none());
+        assert_eq!(state.stall_reports, 0);
+        assert!(state.stall_last_report.is_none());
     }
 }
