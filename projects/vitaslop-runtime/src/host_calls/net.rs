@@ -108,6 +108,7 @@ struct NetSocket {
     protocol: i32,
     /// The address `sceNetBind` recorded, as `(network-order ip, host-order port)`.
     local: (u32, u16),
+    guest_bound: bool,
     listening: bool,
     /// `(level, optname, value)` for every option the guest set, so a Get round-trips.
     options: Vec<(i32, i32, u32, u32)>,
@@ -351,6 +352,7 @@ impl NetState {
             ty,
             protocol,
             local: (0, 0),
+            guest_bound: false,
             listening: false,
             options: Vec::new(),
             closed: false,
@@ -402,6 +404,7 @@ impl NetState {
         match self.socket_mut(id) {
             Some(s) if s.state == SockState::Opened && !s.aborted => {
                 s.local = (ip, port);
+                s.guest_bound = true;
                 s.state = SockState::Bound;
                 true
             }
@@ -433,6 +436,15 @@ impl NetState {
         }
     }
 
+    fn reopen_after_connect_failure(s: &mut NetSocket) {
+        if s.guest_bound {
+            s.state = SockState::Bound;
+        } else {
+            s.local = (0, 0);
+            s.state = SockState::Opened;
+        }
+    }
+
     fn poll_connect_sock(s: &mut NetSocket) {
         if s.state != SockState::Connecting {
             return;
@@ -448,11 +460,7 @@ impl NetState {
                 }
             } else if let Ok(Some(e)) = t.take_error() {
                 s.host = None;
-                s.state = if s.local == (0, 0) {
-                    SockState::Opened
-                } else {
-                    SockState::Bound
-                };
+                Self::reopen_after_connect_failure(s);
                 s.so_error = Self::errno(&e);
                 s.connect_failed = true;
                 s.peer = None;
@@ -461,7 +469,7 @@ impl NetState {
             return;
         }
         let Some(rx) = &s.connect_rx else {
-            s.state = SockState::Opened;
+            Self::reopen_after_connect_failure(s);
             s.so_error = 53;
             s.connect_failed = true;
             return;
@@ -480,11 +488,7 @@ impl NetState {
                     }
                     Err(e) => {
                         s.host = None;
-                        s.state = if s.local == (0, 0) {
-                            SockState::Opened
-                        } else {
-                            SockState::Bound
-                        };
+                        Self::reopen_after_connect_failure(s);
                         s.so_error = e;
                         s.connect_failed = true;
                         s.peer = None;
@@ -497,11 +501,7 @@ impl NetState {
             Ok(Err(e)) => {
                 s.connect_rx = None;
                 s.connect_deadline = None;
-                s.state = if s.local == (0, 0) {
-                    SockState::Opened
-                } else {
-                    SockState::Bound
-                };
+                Self::reopen_after_connect_failure(s);
                 s.so_error = e;
                 s.connect_failed = true;
                 s.peer = None;
@@ -512,11 +512,7 @@ impl NetState {
                 {
                     s.connect_rx = None;
                     s.connect_deadline = None;
-                    s.state = if s.local == (0, 0) {
-                        SockState::Opened
-                    } else {
-                        SockState::Bound
-                    };
+                    Self::reopen_after_connect_failure(s);
                     s.so_error = 60;
                     s.connect_failed = true;
                     s.peer = None;
@@ -525,7 +521,7 @@ impl NetState {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 s.connect_rx = None;
                 s.connect_deadline = None;
-                s.state = SockState::Opened;
+                Self::reopen_after_connect_failure(s);
                 s.so_error = 53;
                 s.connect_failed = true;
                 s.peer = None;
@@ -738,8 +734,6 @@ impl NetState {
                                 36
                             }
                         }
-                        23 if !apple => 12,
-                        24 if !apple => 13,
                         _ => return None,
                     };
                     Some((0, host_name))
@@ -917,6 +911,7 @@ impl NetState {
         if let Some(local) = Self::host_local(s) {
             s.local = local;
         }
+        s.guest_bound = true;
         s.state = SockState::Bound;
         Ok(())
     }
@@ -1124,11 +1119,7 @@ impl NetState {
             s.host = None;
             s.connect_rx = None;
             s.connect_deadline = None;
-            s.state = if s.local == (0, 0) {
-                SockState::Opened
-            } else {
-                SockState::Bound
-            };
+            Self::reopen_after_connect_failure(s);
             s.so_error = errno;
             s.connect_failed = true;
             s.peer = None;
@@ -1505,6 +1496,7 @@ impl NetState {
             ty: 1,
             protocol: 6,
             local,
+            guest_bound: true,
             listening: false,
             options,
             closed: false,
@@ -2066,17 +2058,17 @@ impl NetState {
     }
 
     pub(super) fn resolver_abort(&mut self, rid: i32, flags: i32) -> bool {
-        match self.resolvers.iter_mut().find(|r| r.id == rid) {
-            Some(r) => {
-                if r.rx.is_some() {
-                    r.aborted = true;
-                } else if flags & 0x1 != 0 {
-                    r.abort_preserved = true;
-                }
-                true
-            }
-            None => false,
+        if !self.resolvers.iter().any(|r| r.id == rid) {
+            return false;
         }
+        self.resolver_reap(rid);
+        let r = self.resolvers.iter_mut().find(|r| r.id == rid).unwrap();
+        if r.rx.is_some() || r.result.is_some() {
+            r.aborted = true;
+        } else if flags & 0x1 != 0 {
+            r.abort_preserved = true;
+        }
+        true
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2130,10 +2122,6 @@ impl NetState {
                 return Err(RESOLVER_EINTERNAL);
             }
         }
-        if !disable_ip && let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-            self.resolver_set_error(rid, 0);
-            return Ok(NetAttempt::Done(ip));
-        }
         self.resolver_reap(rid);
         let r = self.resolvers.iter_mut().find(|r| r.id == rid).unwrap();
         if r.aborted && r.rx.is_none() && r.result.is_none() {
@@ -2145,6 +2133,10 @@ impl NetState {
         if r.rx.is_some() || r.result.is_some() {
             r.error = RESOLVER_EBUSY;
             return Err(RESOLVER_EBUSY);
+        }
+        if !disable_ip && let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+            r.error = 0;
+            return Ok(NetAttempt::Done(ip));
         }
         match Self::spawn_dns(host.to_string()) {
             Ok(rx) => {
@@ -2167,10 +2159,12 @@ impl NetState {
             return Err(0x8041_0109u32 as i32);
         };
         if r.aborted {
-            r.rx = None;
-            r.host = None;
+            if r.rx.is_some() {
+                r.discard = true;
+            } else {
+                r.host = None;
+            }
             r.result = None;
-            r.discard = false;
             r.aborted = false;
             r.error = RESOLVER_EINTERNAL;
             return Err(RESOLVER_EINTERNAL);
@@ -3126,5 +3120,83 @@ mod tests {
         assert_eq!(done.len(), 1);
         assert_eq!(done[0].errno, Some(60));
         assert_eq!(n.get_opt(client, 0xffff, 0x1007), Ok((60, 0)));
+    }
+
+    #[test]
+    fn resolver_busy_and_abort_cover_literals_and_pending_results() {
+        let mut n = NetState::default();
+        let rid = n.resolver_create();
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let r = n.resolvers.iter_mut().find(|r| r.id == rid).unwrap();
+            r.rx = Some(rx);
+            r.host = Some("example.invalid".to_string());
+        }
+        assert!(matches!(
+            n.resolver_begin(rid, "127.0.0.1", false),
+            Err(RESOLVER_EBUSY)
+        ));
+        assert!(n.resolver_abort(rid, 0));
+        assert!(matches!(n.resolver_poll(rid), Err(RESOLVER_EINTERNAL)));
+        assert!(n.resolver_busy(rid));
+        tx.send(Ok(std::net::Ipv4Addr::LOCALHOST)).unwrap();
+        assert!(!n.resolver_busy(rid));
+        assert!(matches!(
+            n.resolver_begin(rid, "127.0.0.1", false),
+            Ok(NetAttempt::Done(std::net::Ipv4Addr::LOCALHOST))
+        ));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let r = n.resolvers.iter_mut().find(|r| r.id == rid).unwrap();
+            r.rx = Some(rx);
+            r.host = Some("example.invalid".to_string());
+        }
+        tx.send(Ok(std::net::Ipv4Addr::LOCALHOST)).unwrap();
+        assert!(n.resolver_busy(rid));
+        assert!(n.resolver_abort(rid, 1));
+        assert!(matches!(n.resolver_poll(rid), Err(RESOLVER_EINTERNAL)));
+        assert!(matches!(
+            n.resolver_begin(rid, "127.0.0.1", false),
+            Ok(NetAttempt::Done(std::net::Ipv4Addr::LOCALHOST))
+        ));
+
+        let udp = n.socket("u", 2, 2, 0);
+        assert_eq!(n.set_opt(udp, 0, 23, 1, 0), Err(42));
+        assert_eq!(n.set_opt(udp, 0, 24, 1, 0), Err(42));
+
+        let client = n.socket("c", 2, 1, 0);
+        {
+            let s = n.socket_mut(client).unwrap();
+            s.state = SockState::Connecting;
+            s.local = (0x0100_007f, 49152);
+            s.peer = Some(addr(9));
+        }
+        n.abort_connect(client, 60);
+        assert!(n.bind(client, 0, 0));
+
+        for guest_bound in [false, true] {
+            let client = n.socket("c", 2, 1, 0);
+            let (_tx, rx) = std::sync::mpsc::channel();
+            {
+                let s = n.socket_mut(client).unwrap();
+                s.state = SockState::Connecting;
+                s.local = (0x0100_007f, 49152);
+                s.guest_bound = guest_bound;
+                s.peer = Some(addr(9));
+                s.connect_rx = Some(rx);
+                s.connect_deadline = Some(std::time::Instant::now());
+            }
+            n.poll_connect(client);
+            let s = n.socket_mut(client).unwrap();
+            assert_eq!(s.so_error, 60);
+            if guest_bound {
+                assert!(s.state == SockState::Bound);
+                assert_eq!(s.local, (0x0100_007f, 49152));
+            } else {
+                assert!(s.state == SockState::Opened);
+                assert_eq!(s.local, (0, 0));
+            }
+        }
     }
 }
