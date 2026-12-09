@@ -6,6 +6,11 @@
 //! expectation here is hand-computed from the architecture's definition, including the
 //! cases a 32-bit lane walk would get wrong (a shift that crosses the word boundary) and the
 //! out-of-range amounts.
+//!
+//! The saturating register form (`vqshl`) is exercised at every lane width below: a left
+//! shift that overflows clamps to the lane maximum (or minimum, for a negative signed
+//! lane), a shift by the lane width or more clamps a nonzero lane the same way and
+//! leaves zero at zero, and a negative amount shifts right exactly as `vshl` does.
 
 use vitaslop_native::{HostAbi, Vm, DEFAULT_MEM_BYTES};
 
@@ -67,4 +72,117 @@ fn signed_right_is_arithmetic() {
     assert_eq!(vshl64(true, x, amt(-4)), 0xf800_0000_0000_0000);
     assert_eq!(vshl64(true, x, amt(4)), 0x10);
     assert_eq!(vshl64(true, 0x4000_0000_0000_0000, amt(-62)), 1);
+}
+
+/// Run `vqshl.{s,u}<bits> d2, d0, d1; bx lr` with d0 = `x` and d1 = `amount`, returning d2.
+/// Thumb form: `111 U 1111 0 D size Vn` / `Vd 0100 N Q M 1 Vm`, here Vn = d1 (the amounts),
+/// Vd = d2, Vm = d0 (the values), D/N/Q/M clear.
+fn vqshl(signed: bool, bits: u32, x: u64, amount: u64) -> u64 {
+    let size: u16 = match bits {
+        8 => 0,
+        16 => 1,
+        32 => 2,
+        64 => 3,
+        _ => unreachable!(),
+    };
+    let first: u16 = 0xef01 | if signed { 0 } else { 0x1000 } | (size << 4);
+    let code: Vec<u8> = [first, 0x2410, 0x4770].iter().flat_map(|h| h.to_le_bytes()).collect();
+    let abi = HostAbi::default();
+    let mut vm = Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    let words = [x as u32, (x >> 32) as u32, amount as u32, (amount >> 32) as u32];
+    for (n, w) in words.iter().enumerate() {
+        vm.set_s(n as u8, f32::from_bits(*w));
+    }
+    vm.call(BASE).expect("run");
+    u64::from(vm.get_s_bits(4)) | (u64::from(vm.get_s_bits(5)) << 32)
+}
+
+fn pack8(lanes: [i8; 8]) -> u64 {
+    u64::from_le_bytes(lanes.map(|l| l as u8))
+}
+fn pack16(lanes: [i16; 4]) -> u64 {
+    lanes.iter().enumerate().fold(0u64, |a, (i, l)| a | (u64::from(*l as u16) << (16 * i)))
+}
+fn pack32(lanes: [u32; 2]) -> u64 {
+    u64::from(lanes[0]) | (u64::from(lanes[1]) << 32)
+}
+
+#[test]
+fn vqshl_s8_clamps_overflow_and_wide_shifts() {
+    // 64<<1 and 127<<1 clamp to the maximum rather than wrapping negative; -64<<1 lands
+    // exactly on the minimum; -65<<1 and -128<<1 clamp to it. A shift of 8 or more
+    // leaves zero at zero and clamps a nonzero lane by its sign.
+    let x = pack8([64, -64, -65, 127, -128, 0, 1, -1]);
+    let a = pack8([1, 1, 1, 1, 1, 8, 8, 100]);
+    assert_eq!(vqshl(true, 8, x, a), pack8([127, -128, -128, 127, -128, 0, 127, -128]));
+    // Negative amounts shift right arithmetically, unsaturated: -128>>1, 127>>1, and
+    // a right shift past the width fills with the sign.
+    let x = pack8([-128, 127, 64, -65, -1, 1, 0, -128]);
+    let a = pack8([-1, -1, -1, -1, -8, -8, -8, -100]);
+    assert_eq!(vqshl(true, 8, x, a), pack8([-64, 63, 32, -33, -1, 0, 0, -1]));
+}
+
+#[test]
+fn vqshl_u8_clamps_to_the_maximum() {
+    // 128<<1 and 255<<1 clamp; 64<<1 = 128 fits exactly; zero shifted by 8 stays zero
+    // while 1 shifted by 8 clamps; negative amounts shift right logically.
+    let x = u64::from_le_bytes([128, 255, 0, 1, 200, 64, 255, 255]);
+    let a = pack8([1, 1, 8, 8, 0, 1, -1, -8]);
+    assert_eq!(vqshl(false, 8, x, a), u64::from_le_bytes([255, 255, 0, 255, 200, 128, 127, 0]));
+}
+
+#[test]
+fn vqshl_s16_clamps_by_sign() {
+    let x = pack16([16384, -16385, 0, -1]);
+    let a = pack16([1, 1, 16, 17]);
+    assert_eq!(vqshl(true, 16, x, a), pack16([32767, -32768, 0, -32768]));
+    let x = pack16([-32768, 32767, 0, 12345]);
+    let a = pack16([-1, -15, -16, 0]);
+    assert_eq!(vqshl(true, 16, x, a), pack16([-16384, 0, 0, 12345]));
+}
+
+#[test]
+fn vqshl_32_clamps_and_reads_only_the_amount_low_byte() {
+    // The amount lanes carry garbage above the low byte, which must be ignored.
+    let amt32 = |n: i8| 0xdead_be00 | u32::from(n as u8);
+    // u32: 0x8000_0000<<1 clamps, zero shifted by 32 stays zero.
+    let x = pack32([0x8000_0000, 0]);
+    assert_eq!(vqshl(false, 32, x, pack32([amt32(1), amt32(32)])), pack32([u32::MAX, 0]));
+    // u32: 0x4000_0000<<1 fits exactly, 5 shifted by 100 clamps.
+    let x = pack32([0x4000_0000, 5]);
+    assert_eq!(vqshl(false, 32, x, pack32([amt32(1), amt32(100)])), pack32([0x8000_0000, u32::MAX]));
+    // u32 negative amounts: logical right, past the width to zero.
+    let x = pack32([0x8000_0000, u32::MAX]);
+    assert_eq!(vqshl(false, 32, x, pack32([amt32(-1), amt32(-32)])), pack32([0x4000_0000, 0]));
+    // s32: both signs clamp.
+    let x = pack32([0x4000_0000, (-0x4000_0001i32) as u32]);
+    assert_eq!(
+        vqshl(true, 32, x, pack32([amt32(1), amt32(1)])),
+        pack32([i32::MAX as u32, i32::MIN as u32])
+    );
+}
+
+#[test]
+fn vqshl_64_clamps_by_sign() {
+    let max = i64::MAX as u64;
+    let min = i64::MIN as u64;
+    // s64 overflow both ways; -(2^62)<<1 lands exactly on the minimum.
+    assert_eq!(vqshl(true, 64, 1 << 62, amt(1)), max);
+    assert_eq!(vqshl(true, 64, (-(1i64 << 62)) as u64, amt(1)), min);
+    assert_eq!(vqshl(true, 64, (-(1i64 << 62) - 1) as u64, amt(1)), min);
+    assert_eq!(vqshl(true, 64, max, amt(1)), max);
+    assert_eq!(vqshl(true, 64, min, amt(1)), min);
+    // s64 shift by 64 or more: zero stays zero, nonzero clamps by sign.
+    assert_eq!(vqshl(true, 64, 0, amt(64)), 0);
+    assert_eq!(vqshl(true, 64, 5, amt(64)), max);
+    assert_eq!(vqshl(true, 64, (-5i64) as u64, amt(127)), min);
+    // s64 negative amounts: arithmetic right, past the width fills with the sign.
+    assert_eq!(vqshl(true, 64, min, amt(-1)), 0xc000_0000_0000_0000);
+    assert_eq!(vqshl(true, 64, max, amt(-63)), 0);
+    assert_eq!(vqshl(true, 64, u64::MAX, amt(-100)), u64::MAX);
+    // u64: overflow and wide shifts clamp to all-ones, zero stays zero, right is logical.
+    assert_eq!(vqshl(false, 64, 1 << 63, amt(1)), u64::MAX);
+    assert_eq!(vqshl(false, 64, 0, amt(64)), 0);
+    assert_eq!(vqshl(false, 64, 1, amt(64)), u64::MAX);
+    assert_eq!(vqshl(false, 64, u64::MAX, amt(-1)), u64::MAX >> 1);
 }

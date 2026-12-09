@@ -6293,19 +6293,63 @@ fn emit_vfp_mem(
 // onto the wasm `extend_low` / `extmul_low` / `extadd_pairwise` primitives, which
 // widen the low 64 bits of a `v128` - exactly the NEON long/wide semantics.
 
-/// Push NEON register `reg` as a `v128` (a `D` lands in the low 64 bits).
-/// `vshl.s64`/`vshl.u64` by register: each 64-bit lane of `src` shifted by the signed low
-/// byte of the matching `amt` lane - left for a positive amount, right for a negative one
-/// (arithmetic when signed), and a shift of 64 or more leaves 0 (or the sign, shifting right
-/// signed). The same per-lane walk as the narrower forms, on `i64`: wasm SIMD has no
-/// variable per-lane shift at any width. A D-register operand uses lane 0; lane 1 is
-/// computed and discarded by the D write.
+/// The value a saturating left shift (`vqshl`) clamps to, for the lane in `L_T1`:
+/// the lane maximum, the lane minimum for a negative
+/// signed lane - `(x >> 31) ^ max` - and 0 for a zero lane, which a shift by the lane
+/// width or more must leave at zero rather than clamp.
+fn emit_sat_clamp_i32(f: &mut Body, signed: bool, width: i32) {
+    let max = if signed { (1i64 << (width - 1)) - 1 } else { (1i64 << width) - 1 } as i32;
+    f.instruction(&W::LocalGet(L_T1));
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::If(BlockType::Result(ValType::I32)));
+    f.instruction(&W::I32Const(0));
+    f.instruction(&W::Else);
+    if signed {
+        f.instruction(&W::LocalGet(L_T1));
+        f.instruction(&W::I32Const(31));
+        f.instruction(&W::I32ShrS);
+        f.instruction(&W::I32Const(max));
+        f.instruction(&W::I32Xor);
+    } else {
+        f.instruction(&W::I32Const(max));
+    }
+    f.instruction(&W::End);
+}
+
+/// [`emit_sat_clamp_i32`] for the 64-bit lane in `L_D64`.
+fn emit_sat_clamp_i64(f: &mut Body, signed: bool) {
+    let max = if signed { i64::MAX } else { -1 };
+    f.instruction(&W::LocalGet(L_D64));
+    f.instruction(&W::I64Eqz);
+    f.instruction(&W::If(BlockType::Result(ValType::I64)));
+    f.instruction(&W::I64Const(0));
+    f.instruction(&W::Else);
+    if signed {
+        f.instruction(&W::LocalGet(L_D64));
+        f.instruction(&W::I64Const(63));
+        f.instruction(&W::I64ShrS);
+        f.instruction(&W::I64Const(max));
+        f.instruction(&W::I64Xor);
+    } else {
+        f.instruction(&W::I64Const(max));
+    }
+    f.instruction(&W::End);
+}
+
+/// `vshl.s64`/`vshl.u64` (and the saturating `vqshl`) by register: each 64-bit lane of
+/// `src` shifted by the signed low byte of the matching `amt` lane - left for a positive
+/// amount, right for a negative one (arithmetic when signed), and a shift of 64 or more
+/// leaves 0 (or the sign, shifting right signed; the clamp value, saturating). The same
+/// per-lane walk as the narrower forms, on `i64`: wasm SIMD has no variable per-lane
+/// shift at any width. A D-register operand uses lane 0; lane 1 is computed and
+/// discarded by the D write.
 ///
 /// MEASURED need: a retail title's bit-stream reader (`vshl.u64 d1, d0, d1` building a
 /// mask) - refused as unsupported, its block trapped as soon as a new game started.
 fn emit_shift_reg_64(
     f: &mut Body,
     signed: bool,
+    sat: bool,
     dst: crate::ir::NeonReg,
     src: crate::ir::NeonReg,
     amt: crate::ir::NeonReg,
@@ -6339,12 +6383,39 @@ fn emit_shift_reg_64(
             f.instruction(&W::I32Const(64));
             f.instruction(&W::I32GeS);
             f.instruction(&W::If(BlockType::Result(ValType::I64)));
-            f.instruction(&W::I64Const(0));
+            if sat {
+                emit_sat_clamp_i64(f, signed);
+            } else {
+                f.instruction(&W::I64Const(0));
+            }
             f.instruction(&W::Else);
-            f.instruction(&W::LocalGet(L_D64));
-            f.instruction(&W::LocalGet(L_T0));
-            f.instruction(&W::I64ExtendI32U);
-            f.instruction(&W::I64Shl);
+            if sat {
+                // Overflow is the shifted value not shifting back to x. There is no
+                // second i64 scratch to park the shifted value in, so it is computed
+                // again for the result.
+                let shifted = |f: &mut Body| {
+                    f.instruction(&W::LocalGet(L_D64));
+                    f.instruction(&W::LocalGet(L_T0));
+                    f.instruction(&W::I64ExtendI32U);
+                    f.instruction(&W::I64Shl);
+                };
+                shifted(f);
+                f.instruction(&W::LocalGet(L_T0));
+                f.instruction(&W::I64ExtendI32U);
+                f.instruction(&if signed { W::I64ShrS } else { W::I64ShrU });
+                f.instruction(&W::LocalGet(L_D64));
+                f.instruction(&W::I64Ne);
+                f.instruction(&W::If(BlockType::Result(ValType::I64)));
+                emit_sat_clamp_i64(f, signed);
+                f.instruction(&W::Else);
+                shifted(f);
+                f.instruction(&W::End);
+            } else {
+                f.instruction(&W::LocalGet(L_D64));
+                f.instruction(&W::LocalGet(L_T0));
+                f.instruction(&W::I64ExtendI32U);
+                f.instruction(&W::I64Shl);
+            }
             f.instruction(&W::End);
         }
         f.instruction(&W::Else);
@@ -6379,6 +6450,7 @@ fn emit_shift_reg_64(
     neon_set(f, dst);
 }
 
+/// Push NEON register `reg` as a `v128` (a `D` lands in the low 64 bits).
 fn neon_get(f: &mut Body, reg: crate::ir::NeonReg) {
     use crate::ir::NeonReg::*;
     match reg {
@@ -7586,18 +7658,18 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
             f.instruction(&W::I8x16Shuffle(mask));
             neon_set(f, *dst);
         }
-        ShiftReg { sat: _, ty, dst, src, amt } if ty.bits == 64 => {
-            emit_shift_reg_64(f, ty.signed, *dst, *src, *amt);
+        ShiftReg { sat, ty, dst, src, amt } if ty.bits == 64 => {
+            emit_shift_reg_64(f, ty.signed, *sat, *dst, *src, *amt);
         }
-        ShiftReg { sat: _, ty, dst, src, amt } => {
-            // Per-lane variable shift-left by a signed amount (`vshl` register form): each lane of
-            // `src` is shifted by the signed low byte of the matching `amt` lane; a negative amount
-            // shifts right (arithmetic when the type is signed, else logical). wasm SIMD has no
-            // vector variable shift, so extract, shift, and reinsert each lane. `sat` (VQSHL) would
-            // additionally saturate the left-shift overflow; the unsaturated VSHL is emitted here and
-            // the saturating form is gated to lift as unsupported in `neon_emittable`.
+        ShiftReg { sat, ty, dst, src, amt } => {
+            // Per-lane variable shift-left by a signed amount (`vshl`/`vqshl` register form):
+            // each lane of `src` is shifted by the signed low byte of the matching `amt` lane;
+            // a negative amount shifts right (arithmetic when the type is signed, else
+            // logical) and never saturates. wasm SIMD has no vector variable shift, so
+            // extract, shift, and reinsert each lane.
             let w = ty.bits as i32;
             let signed = ty.signed;
+            let sat = *sat;
             let lanes = 16 / (ty.bits as usize / 8);
             neon_get(f, *src);
             f.instruction(&W::LocalSet(L_V128A));
@@ -7641,7 +7713,8 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
                 f.instruction(&W::LocalGet(L_V128A));
                 f.instruction(&extract_src(k));
                 f.instruction(&W::LocalSet(L_T1)); // x
-                // shifted = (s >= 0) ? (s >= w ? 0 : x << s)
+                // shifted = (s >= 0) ? (s >= w ? 0/clamp : x << s, clamped on overflow
+                //                        when saturating)
                 //                    : (r=-s >= w ? sign/0 : x >> r)
                 f.instruction(&W::LocalGet(L_T0));
                 f.instruction(&W::I32Const(0));
@@ -7652,11 +7725,47 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
                     f.instruction(&W::I32Const(w));
                     f.instruction(&W::I32GeS);
                     f.instruction(&W::If(BlockType::Result(ValType::I32)));
-                    f.instruction(&W::I32Const(0));
+                    if sat {
+                        emit_sat_clamp_i32(f, signed, w);
+                    } else {
+                        f.instruction(&W::I32Const(0));
+                    }
                     f.instruction(&W::Else);
-                    f.instruction(&W::LocalGet(L_T1));
-                    f.instruction(&W::LocalGet(L_T0));
-                    f.instruction(&W::I32Shl);
+                    if sat {
+                        // Overflow is the lane-truncated shifted value not shifting back
+                        // to x: sign-extend the lane (signed) or mask it (unsigned)
+                        // before the shift back, or a result that fits i32 but not the
+                        // lane (64 << 1 in an 8-bit lane) would pass the test.
+                        f.instruction(&W::LocalGet(L_T1));
+                        f.instruction(&W::LocalGet(L_T0));
+                        f.instruction(&W::I32Shl);
+                        f.instruction(&W::LocalSet(L_T3)); // shifted
+                        f.instruction(&W::LocalGet(L_T3));
+                        if signed {
+                            if w < 32 {
+                                f.instruction(&W::I32Const(32 - w));
+                                f.instruction(&W::I32Shl);
+                                f.instruction(&W::I32Const(32 - w));
+                                f.instruction(&W::I32ShrS);
+                            }
+                        } else {
+                            f.instruction(&W::I32Const(((1i64 << w) - 1) as i32));
+                            f.instruction(&W::I32And);
+                        }
+                        f.instruction(&W::LocalGet(L_T0));
+                        f.instruction(&if signed { W::I32ShrS } else { W::I32ShrU });
+                        f.instruction(&W::LocalGet(L_T1));
+                        f.instruction(&W::I32Ne);
+                        f.instruction(&W::If(BlockType::Result(ValType::I32)));
+                        emit_sat_clamp_i32(f, signed, w);
+                        f.instruction(&W::Else);
+                        f.instruction(&W::LocalGet(L_T3));
+                        f.instruction(&W::End);
+                    } else {
+                        f.instruction(&W::LocalGet(L_T1));
+                        f.instruction(&W::LocalGet(L_T0));
+                        f.instruction(&W::I32Shl);
+                    }
                     f.instruction(&W::End);
                 }
                 f.instruction(&W::Else);

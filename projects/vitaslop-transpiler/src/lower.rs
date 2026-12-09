@@ -3890,12 +3890,12 @@ fn lower_effects(inst: &Instruction, addr: u32, in_it: bool) -> Result<Vec<Stmt>
             );
             out.push(Stmt::SetReg(rd, value));
         }
-        // Bitfield extract: ubfx rd, rn, #lsb, #width (zero-extended); sbfx
-        // (sign-extended).
-        SSAT | USAT => {
+        SSAT | USAT | SSAT16 | USAT16 => {
             // `ssat Rd, #n, Rm{, shift}` / `usat Rd, #n, Rm{, shift}`: clamp the (already
             // shifted) source into an n-bit signed or unsigned range. The source is read as
             // SIGNED in both cases - `usat` of a negative value is 0, not a huge unsigned.
+            // The `16` forms clamp each signed halfword of Rm independently and pack the
+            // two results back into the matching halves.
             //
             // Emitted BRANCHLESS, because this IR has no select and no min/max, and because
             // the whole point of the instruction in a codec is that it is one cheap step in
@@ -3913,7 +3913,20 @@ fn lower_effects(inst: &Instruction, addr: u32, in_it: bool) -> Result<Vec<Stmt>
             // means a fifth flag global.
             let rd = regnum(&ops[0]).ok_or_else(err)?;
             let n = imm(&ops[1]).ok_or_else(err)?;
-            let x = operand_value(&ops[2], pc_const).ok_or_else(err)?;
+            // The Thumb decoder's 5-bit field can name widths the architecture does not
+            // have for the `16` forms (up to 32/31); those
+            // encodings are unpredictable and lift as unsupported rather than clamping
+            // to a width nobody encoded.
+            let in_range = match inst.opcode {
+                SSAT => (1..=32).contains(&n),
+                USAT => n <= 31,
+                SSAT16 => (1..=16).contains(&n),
+                _ => n <= 15,
+            };
+            if !in_range {
+                return Err(Error::Unsupported { addr, opcode: inst.opcode });
+            }
+            let signed = matches!(inst.opcode, SSAT | SSAT16);
             // `(a | (0 - a)) >> 31` - all ones iff `a` is nonzero.
             let nonzero_mask = |a: Value| {
                 bin(
@@ -3922,44 +3935,63 @@ fn lower_effects(inst: &Instruction, addr: u32, in_it: bool) -> Result<Vec<Stmt>
                     Value::Imm(31),
                 )
             };
-            let result = if inst.opcode == SSAT {
-                // n is 1..=32 for ssat; the range is [-(2^(n-1)), 2^(n-1) - 1].
-                let spare = 32u32.saturating_sub(n);
-                let max = if n >= 32 { i32::MAX as u32 } else { (1u32 << (n - 1)) - 1 };
-                // sign_extend_n(x): up to the top and arithmetically back down.
-                let sat = if spare == 0 {
-                    x.clone()
-                } else {
+            let saturate = |x: Value| {
+                if signed {
+                    // n is 1..=32 (1..=16 for the dual form); the range is
+                    // [-(2^(n-1)), 2^(n-1) - 1].
+                    let spare = 32 - n;
+                    let max = if n >= 32 { i32::MAX as u32 } else { (1u32 << (n - 1)) - 1 };
+                    // sign_extend_n(x): up to the top and arithmetically back down.
+                    let sat = if spare == 0 {
+                        x.clone()
+                    } else {
+                        bin(
+                            BinOp::Asr,
+                            bin(BinOp::Shl, x.clone(), Value::Imm(spare)),
+                            Value::Imm(spare),
+                        )
+                    };
+                    let over = nonzero_mask(bin(BinOp::Xor, sat, x.clone()));
+                    let clamped =
+                        bin(BinOp::Xor, bin(BinOp::Asr, x.clone(), Value::Imm(31)), Value::Imm(max));
                     bin(
-                        BinOp::Asr,
-                        bin(BinOp::Shl, x.clone(), Value::Imm(spare)),
-                        Value::Imm(spare),
+                        BinOp::Or,
+                        bin(BinOp::And, x, Value::Not(Box::new(over.clone()))),
+                        bin(BinOp::And, clamped, over),
                     )
-                };
-                let over = nonzero_mask(bin(BinOp::Xor, sat, x.clone()));
-                let clamped = bin(BinOp::Xor, bin(BinOp::Asr, x.clone(), Value::Imm(31)), Value::Imm(max));
+                } else {
+                    // n is 0..=31 (0..=15 for the dual form); the range is [0, 2^n - 1].
+                    // A negative source clamps to 0 and anything with a bit at or above n
+                    // clamps to the maximum, so the two conditions are independent and
+                    // are applied as two masks.
+                    let max = (1u32 << n) - 1;
+                    let neg = bin(BinOp::Asr, x.clone(), Value::Imm(31));
+                    let over = nonzero_mask(bin(BinOp::Lsr, x.clone(), Value::Imm(n)));
+                    let picked = bin(
+                        BinOp::Or,
+                        bin(BinOp::And, x, Value::Not(Box::new(over.clone()))),
+                        bin(BinOp::And, Value::Imm(max), over),
+                    );
+                    bin(BinOp::And, picked, Value::Not(Box::new(neg)))
+                }
+            };
+            let rm = operand_value(&ops[2], pc_const).ok_or_else(err)?;
+            let result = if matches!(inst.opcode, SSAT16 | USAT16) {
+                let lo = bin(BinOp::Asr, bin(BinOp::Shl, rm.clone(), Value::Imm(16)), Value::Imm(16));
+                let hi = bin(BinOp::Asr, rm, Value::Imm(16));
                 bin(
                     BinOp::Or,
-                    bin(BinOp::And, x, Value::Not(Box::new(over.clone()))),
-                    bin(BinOp::And, clamped, over),
+                    bin(BinOp::And, saturate(lo), Value::Imm(0xFFFF)),
+                    bin(BinOp::Shl, saturate(hi), Value::Imm(16)),
                 )
             } else {
-                // n is 0..=31 for usat; the range is [0, 2^n - 1]. A negative source clamps
-                // to 0 and anything with a bit at or above n clamps to the maximum, so the
-                // two conditions are independent and are applied as two masks.
-                let max = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
-                let neg = bin(BinOp::Asr, x.clone(), Value::Imm(31));
-                let over = nonzero_mask(bin(BinOp::Lsr, x.clone(), Value::Imm(n.min(31))));
-                let picked = bin(
-                    BinOp::Or,
-                    bin(BinOp::And, x, Value::Not(Box::new(over.clone()))),
-                    bin(BinOp::And, Value::Imm(max), over),
-                );
-                bin(BinOp::And, picked, Value::Not(Box::new(neg)))
+                saturate(rm)
             };
             out.push(Stmt::SetReg(rd, result));
         }
 
+        // Bitfield extract: ubfx rd, rn, #lsb, #width (zero-extended); sbfx
+        // (sign-extended).
         UBFX | SBFX => {
             let rd = regnum(&ops[0]).ok_or_else(err)?;
             let rn = operand_value(&ops[1], pc_const).ok_or_else(err)?;
@@ -5436,8 +5468,9 @@ fn neon_emittable(s: &NeonStmt) -> bool {
             }
         }
         // Per-lane variable shift is emitted lane-by-lane (over i64 for the 64-bit form - see
-        // `emit_shift_reg_64`). The saturating VQSHL lifts as unsupported.
-        NeonStmt::ShiftReg { sat, .. } => !sat,
+        // `emit_shift_reg_64`), saturating included. FPSCR.QC is not modelled, as with the
+        // other saturating NEON forms.
+        NeonStmt::ShiftReg { .. } => true,
         // The decoder gives no 64-bit element for vclz/vcls; refuse one rather than guess.
         NeonStmt::CountLeading { bits, .. } => *bits != 64,
         _ => true,

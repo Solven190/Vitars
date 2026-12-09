@@ -66,6 +66,62 @@ fn saturate_and_parallel_add() {
     assert_eq!(arm1(0xe651_0f92, [0, 0xff01_7f80, 0x0101_0180, 0]), 0x0002_8000);
 }
 
+/// Reference for `ssat16`/`usat16`: each halfword read as signed, clamped on its own.
+fn sat16_ref(v: u32, n: u32, signed: bool) -> u32 {
+    let clamp = |h: i32| {
+        let (lo, hi) = if signed { (-(1i32 << (n - 1)), (1i32 << (n - 1)) - 1) } else { (0, (1i32 << n) - 1) };
+        h.clamp(lo, hi) as u16 as u32
+    };
+    clamp(i32::from(v as u16 as i16)) | (clamp(i32::from((v >> 16) as u16 as i16)) << 16)
+}
+
+#[test]
+fn saturate16_both_states() {
+    // ssat16 r0, #n, r1 / usat16 r0, #n, r1. The ARM field is 4 bits (n-1 / n); the
+    // Thumb field is 5, which is how the out-of-range widths below are reachable.
+    let inputs = [0, 0x7fff_8000, 0x8000_7fff, 0x00ff_ff00, 0xffff_0001, 0x1234_5678, 0x0001_ffff];
+    for n in [1, 2, 8, 15, 16] {
+        for v in inputs {
+            let want = sat16_ref(v, n, true);
+            assert_eq!(arm1(0xe6a0_0f31 | ((n - 1) << 16), [0, v, 0, 0]), want, "ssat16 a32 #{n} {v:#010x}");
+            assert_eq!(t32(0xf321, (n - 1) as u16, [0, v, 0, 0]), want, "ssat16 t32 #{n} {v:#010x}");
+        }
+    }
+    for n in [0, 1, 8, 14, 15] {
+        for v in inputs {
+            let want = sat16_ref(v, n, false);
+            assert_eq!(arm1(0xe6e0_0f31 | (n << 16), [0, v, 0, 0]), want, "usat16 a32 #{n} {v:#010x}");
+            assert_eq!(t32(0xf3a1, n as u16, [0, v, 0, 0]), want, "usat16 t32 #{n} {v:#010x}");
+        }
+    }
+    // The corners by name: #16 is the identity, usat16 #0 and a negative half under
+    // usat16 are both zero, ssat16 #1 keeps only the sign.
+    assert_eq!(arm1(0xe6af_0f31, [0, 0x7fff_8000, 0, 0]), 0x7fff_8000);
+    assert_eq!(t32(0xf3a1, 0, [0, 0x7fff_8000, 0, 0]), 0);
+    assert_eq!(t32(0xf3a1, 15, [0, 0x8000_7fff, 0, 0]), 0x0000_7fff);
+    assert_eq!(t32(0xf321, 0, [0, 0x0001_ffff, 0, 0]), 0x0000_ffff);
+}
+
+/// A Thumb instruction the lift rejects must trap when run, not clamp to a neighbour.
+fn t32_rejected(hw1: u16, hw2: u16) {
+    let code: Vec<u8> = [hw1, hw2, 0x4770].iter().flat_map(|h| h.to_le_bytes()).collect();
+    let abi = HostAbi::default();
+    match Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi) {
+        Err(_) => {}
+        Ok(mut vm) => assert!(vm.call(BASE).is_err(), "t32 {hw1:04x} {hw2:04x} ran"),
+    }
+}
+
+#[test]
+fn saturate16_out_of_range_widths_are_rejected() {
+    // ssat16 #17 / #32 and usat16 #16 / #31: encodable in the Thumb 5-bit field,
+    // not widths the architecture has.
+    t32_rejected(0xf321, 16);
+    t32_rejected(0xf321, 31);
+    t32_rejected(0xf3a1, 16);
+    t32_rejected(0xf3a1, 31);
+}
+
 /// Run one ARM-state NEON instruction with d0/d1 seeded, returning d0..d2.
 fn neon1(word: u32, d0: u64, d1: u64) -> [u64; 3] {
     let code: Vec<u8> = [word, BX_LR].iter().flat_map(|w| w.to_le_bytes()).collect();
