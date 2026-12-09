@@ -161,7 +161,26 @@ impl VitaState {
     /// behind the current owner (return [`SvcOutcome::Block`]).
     #[inline]
     pub fn mutex_lock(&mut self, w: &mut dyn GuestWords, uid: i32) -> bool {
-        self.sync.mutex_lock(w, uid, self.current)
+        self.sync.mutex_lock(w, uid, self.current, None)
+    }
+
+    /// Whether `uid` names a created kernel mutex.
+    #[inline]
+    pub fn mutex_exists(&self, uid: i32) -> bool {
+        self.sync.mutex_exists(uid)
+    }
+
+    /// [`mutex_lock`](Self::mutex_lock) with `sceKernelLockMutex`'s timeout:
+    /// a parked caller wakes with `SCE_KERNEL_ERROR_WAIT_TIMEOUT` at the deadline.
+    #[inline]
+    pub fn mutex_lock_timed(
+        &mut self,
+        w: &mut dyn GuestWords,
+        uid: i32,
+        timeout_us: Option<u32>,
+    ) -> bool {
+        let deadline = timeout_us.map(|us| self.virtual_us + us as u64);
+        self.sync.mutex_lock(w, uid, self.current, deadline)
     }
 
     /// Whether locking mutex `uid` right now would contend (another thread owns

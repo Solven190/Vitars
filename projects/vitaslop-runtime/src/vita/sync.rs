@@ -13,10 +13,9 @@ use crate::SvcOutcome;
 use crate::host_calls::{GuestCtx, SCE_KERNEL_ERROR_WAIT_TIMEOUT, VitaState};
 use crate::hostcall;
 
-/// A `sceKernelTryLockMutex` failure when another thread owns the mutex (the
-/// try-lock returns an error rather than blocking). Approximate value; the guest
-/// only checks nonzero.
-const ERR_MUTEX_FAILED_TO_OWN: u32 = 0x8002_8082;
+/// `SCE_KERNEL_ERROR_MUTEX_FAILED_TO_OWN`: a `sceKernelTryLockMutex` (or a
+/// zero-timeout lock) refused because another thread owns the mutex.
+const ERR_MUTEX_FAILED_TO_OWN: u32 = 0x8002_8145;
 
 /// `SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID`: waiting on / signalling a semaphore id that
 /// names no live semaphore. The kernel returns this at once instead of blocking.
@@ -74,17 +73,29 @@ pub(super) fn create_mutex(
 /// ([`SvcOutcome::Block`]) while the try-lock returns an error without blocking.
 pub(super) fn lock_mutex(ctx: &mut GuestCtx, st: &mut VitaState, try_lock: bool) -> SvcOutcome {
     let id = ctx.arg(0) as i32;
+    if !st.mutex_exists(id) {
+        ctx.ret(SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
+        return SvcOutcome::Continue;
+    }
     if !st.is_preemptive() {
         ctx.ret(0);
         return SvcOutcome::Continue;
     }
+    // The timeout pointer is the third argument of the blocking spelling only;
+    // a pointer to zero means do not wait at all, as with the lightweight mutex.
+    let timeout_us = if try_lock {
+        None
+    } else {
+        let timeout_ptr = ctx.arg(2);
+        (timeout_ptr != 0).then(|| ctx.read_u32(timeout_ptr))
+    };
     // `lr` is the whole point of tracing this: "which mutex" is rarely the question, "which
     // guest code took it, and did the other thread take the same one" always is. Traced on the
     // `vitaslop::sema` target alongside the semaphores and event flags, which carried every
     // other blocking primitive EXCEPT the mutexes - so a run asking what serialises two threads
     // saw everything but the answer.
     let lr = format_args!("{:#010x}", ctx.regs[14]).to_string();
-    if try_lock && st.mutex_contended(ctx, id) {
+    if (try_lock || timeout_us == Some(0)) && st.mutex_contended(ctx, id) {
         tracing::trace!(
             target: "vitaslop::sema",
             id, thread = st.current_thread(), lr, "mutex TRYLOCK refused"
@@ -94,7 +105,7 @@ pub(super) fn lock_mutex(ctx: &mut GuestCtx, st: &mut VitaState, try_lock: bool)
     }
     // The return value on success is 0, whether acquired now or after a wake.
     ctx.ret(0);
-    if st.mutex_lock(ctx, id) {
+    if st.mutex_lock_timed(ctx, id, timeout_us.filter(|&us| us != 0)) {
         tracing::trace!(
             target: "vitaslop::sema",
             id, thread = st.current_thread(), lr, try_lock, "mutex lock acquired"
@@ -112,11 +123,16 @@ pub(super) fn lock_mutex(ctx: &mut GuestCtx, st: &mut VitaState, try_lock: bool)
 /// int sceKernelUnlockMutex(SceUID mutexid, int unlockCount)
 #[hostcall]
 pub(super) fn unlock_mutex(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, _count: i32) -> i32 {
-    if st.is_preemptive() {
-        tracing::trace!(target: "vitaslop::sema", id, thread = st.current_thread(), "mutex unlock");
-        st.mutex_unlock(ctx, id);
+    // Expression-bodied, for the reason `get_sema_info` states.
+    if !st.mutex_exists(id) {
+        SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID as i32
+    } else {
+        if st.is_preemptive() {
+            tracing::trace!(target: "vitaslop::sema", id, thread = st.current_thread(), "mutex unlock");
+            st.mutex_unlock(ctx, id);
+        }
+        0
     }
-    0
 }
 
 /// Which of this module's NIDs the transpiler may emit INLINE.

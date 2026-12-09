@@ -90,7 +90,15 @@ struct MutexRec {
     owner: Option<i32>,
     /// Recursion depth while this mutex has no table entry. Unused otherwise.
     count: i32,
-    waiters: Vec<i32>,
+    /// Parked lockers in FIFO order, each with its timed lock's deadline.
+    waiters: Vec<MutexWaiter>,
+}
+
+/// One thread parked on a kernel mutex - see [`MutexRec::waiters`].
+#[derive(Clone, Copy, Debug)]
+struct MutexWaiter {
+    thid: i32,
+    deadline: Option<u64>,
 }
 
 /// What the HOST still keeps for a lightweight mutex: the threads parked on it, in FIFO
@@ -515,7 +523,17 @@ impl SyncObjects {
         ))
     }
 
-    pub(super) fn mutex_lock(&mut self, w: &mut dyn GuestWords, uid: i32, cur: i32) -> bool {
+    pub(super) fn mutex_exists(&self, uid: i32) -> bool {
+        self.mutexes.iter().any(|m| m.uid == uid)
+    }
+
+    pub(super) fn mutex_lock(
+        &mut self,
+        w: &mut dyn GuestWords,
+        uid: i32,
+        cur: i32,
+        deadline: Option<u64>,
+    ) -> bool {
         if !self.mutexes.iter().any(|m| m.uid == uid) {
             // Unknown mutex: treat as uncontended success.
             return true;
@@ -531,7 +549,10 @@ impl SyncObjects {
             }
             Some(_) => {
                 if let Some(m) = self.mutexes.iter_mut().find(|m| m.uid == uid) {
-                    m.waiters.push(cur);
+                    m.waiters.push(MutexWaiter {
+                        thid: cur,
+                        deadline,
+                    });
                 }
                 self.mutex_publish_waiters(w, uid);
                 false
@@ -572,11 +593,14 @@ impl SyncObjects {
                     .mutexes
                     .iter_mut()
                     .find(|m| m.uid == uid)
-                    .and_then(|m| (!m.waiters.is_empty()).then(|| m.waiters.remove(0)));
+                    .and_then(|m| (!m.waiters.is_empty()).then(|| m.waiters.remove(0).thid));
                 match next {
                     // A table entry needs no "free" write: `count == 0` IS free, which is why
                     // the owner word is meaningful only beside a non-zero count.
                     None => {
+                        // Republish even with nobody to hand to: a timed waiter may
+                        // have expired out of the queue since the count was written.
+                        self.mutex_publish_waiters(w, uid);
                         if !in_table && let Some(m) = self.mutexes.iter_mut().find(|m| m.uid == uid)
                         {
                             m.owner = None;
@@ -614,7 +638,10 @@ impl SyncObjects {
                 Some(o) if o == thid => self.mutex_take(w, uid, thid),
                 Some(_) => {
                     if let Some(m) = self.mutexes.iter_mut().find(|m| m.uid == uid) {
-                        m.waiters.push(thid);
+                        m.waiters.push(MutexWaiter {
+                            thid,
+                            deadline: None,
+                        });
                     }
                     self.mutex_publish_waiters(w, uid);
                     wake = false; // woken later, when the owner unlocks
@@ -1436,6 +1463,11 @@ impl SyncObjects {
             .msgpipe_waiters
             .iter()
             .filter_map(|w| w.deadline.map(|d| (d, own(IdleKind::MsgPipe, w.thid))));
+        let mtx = self.mutexes.iter().flat_map(|m| {
+            m.waiters
+                .iter()
+                .filter_map(|x| x.deadline.map(|d| (d, own(IdleKind::Mutex, x.thid))))
+        });
         let rw = self.rwlocks.iter().flat_map(|l| {
             l.waiters
                 .iter()
@@ -1446,6 +1478,7 @@ impl SyncObjects {
             .chain(sem)
             .chain(cnd)
             .chain(lwm)
+            .chain(mtx)
             .chain(mpp)
             .chain(rw)
             .min_by_key(|&(d, _)| d)
@@ -1487,6 +1520,20 @@ impl SyncObjects {
         // work area is refreshed by the next unlock; it is a hint for the inline fast path
         // (non-zero means "go to the host"), and leaving it high only costs a crossing.
         for m in self.lwmutexes.iter_mut() {
+            m.waiters.retain(|x| match x.deadline {
+                Some(d) if d <= now => {
+                    wake!(cx, x.thid);
+                    cx.resume_code(x.thid, SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+                    false
+                }
+                _ => true,
+            });
+        }
+        // Timed kernel-MUTEX locks whose deadline passed: nothing was taken, so the
+        // thread is woken carrying WAIT_TIMEOUT and leaves the queue. The table's
+        // parked count is refreshed by the next host unlock; leaving it high only
+        // keeps the inline form off this mutex until then.
+        for m in self.mutexes.iter_mut() {
             m.waiters.retain(|x| match x.deadline {
                 Some(d) if d <= now => {
                     wake!(cx, x.thid);
@@ -1637,7 +1684,7 @@ impl SyncObjects {
             }
         }
         for m in &self.mutexes {
-            if m.waiters.contains(&thid) {
+            if m.waiters.iter().any(|x| x.thid == thid) {
                 return Some(format!(
                     "blocked on mutex uid={:#x} (owner={:?})",
                     m.uid, m.owner

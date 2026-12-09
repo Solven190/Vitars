@@ -690,6 +690,37 @@ fn mutex_hands_ownership_to_the_next_waiter_on_unlock() {
 }
 
 #[test]
+fn timed_kernel_mutex_lock_expires_and_leaves_the_queue() {
+    let mut st = state();
+    let kw = &mut Words::default();
+    st.set_mutex_table(0x8000);
+    let m = st.create_mutex(kw, "test", 0, 0);
+    assert!(st.mutex_exists(m));
+    assert!(!st.mutex_exists(m + 0x1000), "an invented uid names no mutex");
+    st.set_current(1);
+    assert!(st.mutex_lock(kw, m));
+    st.set_current(2);
+    assert!(!st.mutex_lock_timed(kw, m, Some(500)), "contended: parks");
+    let waiters_word =
+        crate::vita::kmutex::entry_addr(0x8000, m) + crate::vita::kmutex::off::WAITERS;
+    assert_eq!(kw.word(waiters_word), 1);
+    assert_eq!(st.earliest_lwcond_deadline(), Some(500));
+    st.advance_time_to(499);
+    assert!(st.take_wakes().is_empty(), "not yet at the deadline");
+    st.advance_time_to(500);
+    assert_eq!(st.take_wakes(), vec![2]);
+    assert_eq!(st.take_resume_code(2), Some(SCE_KERNEL_ERROR_WAIT_TIMEOUT));
+    assert_eq!(st.earliest_lwcond_deadline(), None);
+    // The expired waiter is gone: the owner's unlock wakes nobody and frees it.
+    st.set_current(1);
+    st.mutex_unlock(kw, m);
+    assert!(st.take_wakes().is_empty());
+    assert_eq!(kw.word(waiters_word), 0, "expiry is republished on unlock");
+    st.set_current(3);
+    assert!(!st.mutex_contended(kw, m), "free after the owner unlocks");
+}
+
+#[test]
 fn lightweight_mutex_blocks_and_hands_over_keyed_by_work_address() {
     let mut st = state();
     let w = &mut Words::default();

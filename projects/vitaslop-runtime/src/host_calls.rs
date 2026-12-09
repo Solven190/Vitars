@@ -760,6 +760,8 @@ pub enum IdleKind {
     EventFlag,
     /// A timed `sceKernelLockLwMutex`.
     LwMutex,
+    /// A timed `sceKernelLockMutex`.
+    Mutex,
     /// A timed `sceKernelReceiveMsgPipe`.
     MsgPipe,
     /// A timed `sceKernelLockReadRWLock` / `sceKernelLockWriteRWLock`.
@@ -775,6 +777,7 @@ impl IdleKind {
             IdleKind::Sema => "sema",
             IdleKind::EventFlag => "evf",
             IdleKind::LwMutex => "lwmutex",
+            IdleKind::Mutex => "mutex",
             IdleKind::MsgPipe => "msgpipe",
             IdleKind::RwLock => "rwlock",
         }
