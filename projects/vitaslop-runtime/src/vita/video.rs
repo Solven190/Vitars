@@ -399,9 +399,7 @@ fn open_host_source(
     path: &str,
 ) -> Result<(MovieSource, u64), OpenFail> {
     // SCE_O_RDONLY is 1, not 0 - the Vita's flags are a value, not a bit position, and
-    // opening with 0 yields a descriptor that is neither readable nor writable: the open
-    // SUCCEEDS and every read then returns nothing, which is a much more confusing failure
-    // than a refused open.
+    // opening with 0 asks for neither readable nor writable, which the kernel refuses.
     const SCE_O_RDONLY: u32 = 0x0001;
     let fd = st.io_open(path, SCE_O_RDONLY);
     if fd < 0 {

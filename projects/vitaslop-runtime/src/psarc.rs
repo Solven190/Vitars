@@ -314,13 +314,13 @@ impl Psarc {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Build a PSARC the way the format specifies, so the reader is tested against bytes
     /// rather than against itself. Two files, one of them longer than a block, and a
     /// deliberately incompressible one so the STORED-block path is exercised too.
-    fn synthesise(block_size: u32, files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    pub(crate) fn synthesise(block_size: u32, files: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let manifest: Vec<u8> = files
             .iter()
             .map(|(n, _)| *n)

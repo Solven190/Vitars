@@ -430,6 +430,7 @@ fn mtime_override(year: u16) -> FileStatOverride {
         mode: None,
         attr: None,
         times: [None, None, Some(raw)],
+        size: None,
     }
 }
 
@@ -495,4 +496,117 @@ fn overlay_resolution_normalizes_escape_attempts() {
         st.fios_resolve("app0:data/sub/../../secret", 0, 255),
         "app0:secret"
     );
+}
+
+#[test]
+fn open_validates_access_mode_excl_and_directories() {
+    let mut st = state();
+    st.add_file("ux0:/save", b"data".to_vec());
+    // No access mode at all is not a descriptor.
+    assert_eq!(st.io_open("ux0:/save", 0), SCE_ERROR_ERRNO_EINVAL);
+    assert_eq!(st.io_open("ux0:/save", SCE_O_CREAT), SCE_ERROR_ERRNO_EINVAL);
+    // Exclusive create refuses an existing file and leaves it intact.
+    assert_eq!(
+        st.io_open("ux0:/save", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_EXCL | SCE_O_TRUNC),
+        SCE_ERROR_ERRNO_EEXIST
+    );
+    assert_eq!(st.file_bytes("ux0:/save"), Some(&b"data"[..]));
+    // A directory cannot be opened as a file, and CREAT must not shadow it.
+    st.add_file("ux0:/dir/file", b"x".to_vec());
+    assert_eq!(st.io_open("ux0:/dir", SCE_O_RDONLY), SCE_ERROR_ERRNO_EISDIR);
+    assert_eq!(
+        st.io_open("ux0:/dir", SCE_O_WRONLY | SCE_O_CREAT),
+        SCE_ERROR_ERRNO_EISDIR
+    );
+    assert!(st.io_is_dir("ux0:/dir"));
+    // Read-only TRUNC does not destroy the file.
+    let fd = st.io_open("ux0:/save", SCE_O_RDONLY | SCE_O_TRUNC);
+    assert!(fd >= 3);
+    st.io_close(fd);
+    assert_eq!(st.file_bytes("ux0:/save"), Some(&b"data"[..]));
+}
+
+#[test]
+fn append_writes_at_the_current_end_every_time() {
+    let mut st = state();
+    st.add_file("ux0:/log", b"head".to_vec());
+    let a = st.io_open("ux0:/log", SCE_O_WRONLY | SCE_O_APPEND);
+    assert_eq!(st.io_lseek(a, 0, SCE_SEEK_SET), 0);
+    assert_eq!(st.io_write(a, b"-tail"), Some(5));
+    st.io_close(a);
+    assert_eq!(st.file_bytes("ux0:/log"), Some(&b"head-tail"[..]));
+}
+
+#[test]
+fn archived_files_stay_deleted_and_rename_moves_them() {
+    let mut st = state();
+    let archive = crate::psarc::tests::synthesise(
+        64,
+        &[
+            ("assets/gone.bin", b"gone".to_vec()),
+            ("assets/keep.bin", b"keep-me".to_vec()),
+            ("assets/trunc.bin", b"trunc-me".to_vec()),
+        ],
+    );
+    st.add_file("app0:/data.psarc", archive);
+    assert_eq!(st.io_size("app0:/assets/gone.bin"), Some(4));
+
+    // Remove means gone, not resurrected from the archive on the next stat.
+    assert_eq!(st.io_remove("app0:/assets/gone.bin"), 0);
+    assert_eq!(st.io_size("app0:/assets/gone.bin"), None);
+    assert_eq!(
+        st.io_open("app0:/assets/gone.bin", SCE_O_RDONLY),
+        SCE_ERROR_ERRNO_ENOENT
+    );
+
+    // Rename carries the archived contents to the new name.
+    assert_eq!(st.io_rename("app0:/assets/keep.bin", "ux0:/new.bin"), 0);
+    assert_eq!(st.io_size("app0:/assets/keep.bin"), None);
+    assert_eq!(st.file_bytes("ux0:/new.bin"), Some(&b"keep-me"[..]));
+
+    // Truncating an archived file then removing it must not resurrect it.
+    let fd = st.io_open("app0:/assets/trunc.bin", SCE_O_WRONLY | SCE_O_TRUNC);
+    assert!(fd >= 3);
+    st.io_close(fd);
+    assert_eq!(st.io_remove("app0:/assets/trunc.bin"), 0);
+    assert_eq!(st.io_size("app0:/assets/trunc.bin"), None);
+}
+
+#[test]
+fn chstat_size_truncates_and_zero_extends() {
+    let mut st = state();
+    st.add_file("ux0:/f", b"0123456789".to_vec());
+    let shrink = FileStatOverride {
+        size: Some(4),
+        ..Default::default()
+    };
+    assert_eq!(st.io_chstat("ux0:/f", shrink), 0);
+    assert_eq!(st.file_bytes("ux0:/f"), Some(&b"0123"[..]));
+    let grow = FileStatOverride {
+        size: Some(6),
+        ..Default::default()
+    };
+    assert_eq!(st.io_chstat("ux0:/f", grow), 0);
+    assert_eq!(st.file_bytes("ux0:/f"), Some(&b"0123\0\0"[..]));
+    let negative = FileStatOverride {
+        size: Some(-1),
+        ..Default::default()
+    };
+    assert_eq!(st.io_chstat("ux0:/f", negative), SCE_ERROR_ERRNO_EINVAL);
+    assert_eq!(st.io_size("ux0:/f"), Some(6));
+}
+
+#[test]
+fn lseek_rejects_bad_whence_and_overflow() {
+    let mut st = state();
+    st.add_file("ux0:/f", b"0123".to_vec());
+    let fd = st.io_open("ux0:/f", SCE_O_RDONLY);
+    assert_eq!(st.io_lseek(fd, 0, 99), SCE_ERROR_ERRNO_EINVAL as i64);
+    assert_eq!(st.io_lseek(fd, -1, SCE_SEEK_SET), SCE_ERROR_ERRNO_EINVAL as i64);
+    assert_eq!(
+        st.io_lseek(fd, i64::MAX, SCE_SEEK_END),
+        SCE_ERROR_ERRNO_EINVAL as i64
+    );
+    // Cursor unmoved by the failures.
+    assert_eq!(st.io_read(fd, 4).as_deref(), Some(&b"0123"[..]));
 }

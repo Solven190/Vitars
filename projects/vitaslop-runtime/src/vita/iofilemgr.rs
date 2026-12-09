@@ -602,8 +602,10 @@ pub(super) fn read_stat_override(
     if bits & SCE_CST_MODE != 0 {
         over.mode = Some(ctx.read_u32(addr));
     }
-    if bits & SCE_CST_ATTR != 0 {
-        over.attr = Some(ctx.read_u32(addr + 4));
+    if bits & SCE_CST_SIZE != 0 {
+        let lo = ctx.read_u32(addr + 8) as u64;
+        let hi = ctx.read_u32(addr + 12) as u64;
+        over.size = Some((lo | hi << 32) as i64);
     }
     for (i, sel) in [SCE_CST_CT, SCE_CST_AT, SCE_CST_MT].into_iter().enumerate() {
         if bits & sel != 0 {
@@ -662,13 +664,13 @@ pub(super) fn io_rename(ctx: &mut GuestCtx, st: &mut VitaState, old: Ptr, new: P
 /// (st_ctime, st_atime, st_mtime), 16 bytes each.
 const STAT_CTIME_OFFSET: u32 = 16;
 
-/// `sceIoChstat` `bits` selectors (SCE_CST_*), from the vitasdk io/stat header.
+/// `sceIoChstat` `bits` selectors (SCE_CST_*), from psp2common/kernel/iofilemgr.h.
+/// There is no attribute selector; the attr word is reported, never set by chstat.
 const SCE_CST_MODE: i32 = 0x0001;
-const SCE_CST_AT: i32 = 0x0008;
-const SCE_CST_MT: i32 = 0x0010;
-const SCE_CST_CT: i32 = 0x0020;
-/// SCE_CST_ATTR - the Vita-specific attribute word beside the POSIX mode.
-const SCE_CST_ATTR: i32 = 0x0002;
+const SCE_CST_SIZE: i32 = 0x0004;
+const SCE_CST_CT: i32 = 0x0008;
+const SCE_CST_AT: i32 = 0x0010;
+const SCE_CST_MT: i32 = 0x0020;
 
 /// int sceIoChstat(const char *name, SceIoStat *stat, int bits)
 ///
@@ -887,6 +889,36 @@ mod tests {
     }
 
     #[test]
+    fn chstat_selectors_map_to_their_own_stat_fields() {
+        // SceIoStat: mode@0, attr@4, size@8, ctime@16, atime@32, mtime@48.
+        let mut mem = vec![0u8; 4096];
+        mem[100..104].copy_from_slice(&0x1111u32.to_le_bytes());
+        mem[108..116].copy_from_slice(&42i64.to_le_bytes());
+        mem[116] = 1; // ctime marker
+        mem[132] = 2; // atime marker
+        mem[148] = 3; // mtime marker
+        let mut regs = [0u32; 16];
+        let over = with_ctx(&mut regs, &mut mem, |ctx| {
+            read_stat_override(
+                ctx,
+                100,
+                SCE_CST_MODE | SCE_CST_SIZE | SCE_CST_CT | SCE_CST_AT | SCE_CST_MT,
+            )
+        });
+        assert_eq!(over.mode, Some(0x1111));
+        assert_eq!(over.size, Some(42));
+        assert_eq!(over.times[0].map(|t| t[0]), Some(1));
+        assert_eq!(over.times[1].map(|t| t[0]), Some(2));
+        assert_eq!(over.times[2].map(|t| t[0]), Some(3));
+        // MT alone must land in the mtime slot FIOS2 NEWER reads.
+        let over = with_ctx(&mut regs, &mut mem, |ctx| {
+            read_stat_override(ctx, 100, SCE_CST_MT)
+        });
+        assert_eq!(over.times, [None, None, over.times[2]]);
+        assert_eq!(over.times[2].map(|t| t[0]), Some(3));
+    }
+
+    #[test]
     fn devctl_and_ioctl_classification() {
         assert_eq!(classify_devctl(None), DevctlClass::Invalid);
         assert_eq!(classify_devctl(Some("")), DevctlClass::Invalid);
@@ -986,6 +1018,7 @@ mod tests {
             mode: Some(0x1234),
             attr: Some(0x5678),
             times: [None, None, Some([7u8; 16])],
+            size: None,
         };
         assert_eq!(st.io_chstat("ux0:data/file", over.clone()), 0);
         assert_eq!(st.io_chstat("ux0:data", over), 0);
@@ -1022,6 +1055,7 @@ mod tests {
             mode: Some(0x4321),
             attr: None,
             times: [None, None, None],
+            size: None,
         };
         assert_eq!(st.io_chstat("ux0:data/file", over), 0);
         let fd = st.io_dopen("ux0:data");

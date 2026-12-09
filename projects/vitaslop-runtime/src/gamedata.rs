@@ -313,6 +313,7 @@ impl GameData {
                         mode: (flags & 1 != 0).then_some(mode),
                         attr: (flags & 2 != 0).then_some(attr),
                         times,
+                        size: None,
                     },
                 ));
             }
@@ -449,6 +450,7 @@ mod tests {
                     mode: Some(0x21b6),
                     attr: None,
                     times: [Some([1u8; 16]), None, Some([3u8; 16])],
+                    size: None,
                 },
             )],
             slots: vec![("savedata0:".into(), 3, vec![9, 8, 7])],

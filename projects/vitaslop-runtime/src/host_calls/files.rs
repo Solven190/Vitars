@@ -124,6 +124,8 @@ pub(super) struct OpenFile {
     pub(super) cursor: usize,
     pub(super) readable: bool,
     pub(super) writable: bool,
+    /// SCE_O_APPEND: every write lands at the then-current end of file.
+    pub(super) append: bool,
     /// The console device (`tty0:`): writes are the captured console stream, reads find
     /// nothing, and it has no bytes of its own.
     pub(super) console: bool,
@@ -280,6 +282,8 @@ pub struct FileStatOverride {
     pub attr: Option<u32>,
     /// `(ctime, atime, mtime)`, each the raw 16-byte guest `SceDateTime`.
     pub times: [Option<[u8; 16]>; 3],
+    /// SCE_CST_SIZE resize request; applied to the file, not stored.
+    pub size: Option<i64>,
 }
 
 /// In-memory savedata slot store: the metadata layer SceAppUtil exposes on top of a
@@ -375,6 +379,7 @@ pub(super) const SCE_O_RDWR: u32 = 0x0003;
 pub(super) const SCE_O_APPEND: u32 = 0x0100;
 pub(super) const SCE_O_CREAT: u32 = 0x0200;
 pub(super) const SCE_O_TRUNC: u32 = 0x0400;
+pub(super) const SCE_O_EXCL: u32 = 0x0800;
 
 // Seek origins.
 pub(super) const SCE_SEEK_SET: i32 = 0;
@@ -391,6 +396,8 @@ pub(super) const SCE_ERROR_ERRNO_EBADF: i32 = 0x8001_0009u32 as i32;
 pub(super) const SCE_ERROR_ERRNO_EEXIST: i32 = 0x8001_0011u32 as i32;
 /// A file operation was asked of a directory.
 pub(super) const SCE_ERROR_ERRNO_EISDIR: i32 = 0x8001_0015u32 as i32;
+/// An argument the kernel rejects outright (bad access mode, bad whence).
+pub(super) const SCE_ERROR_ERRNO_EINVAL: i32 = 0x8001_0016u32 as i32;
 /// `sceIoRmdir` on a directory that still holds entries.
 pub(super) const SCE_ERROR_ERRNO_ENOTEMPTY: i32 = 0x8001_005Au32 as i32;
 
@@ -731,7 +738,16 @@ impl FileTable {
         let path = vfs_key(path);
         let readable = flags & SCE_O_RDWR == SCE_O_RDONLY || flags & SCE_O_RDWR == SCE_O_RDWR;
         let writable = flags & SCE_O_WRONLY != 0;
+        if !readable && !writable {
+            return SCE_ERROR_ERRNO_EINVAL;
+        }
+        if path.is_empty() || path.ends_with(':') || self.is_dir(&path) {
+            return SCE_ERROR_ERRNO_EISDIR;
+        }
         let exists = self.has(&path);
+        if exists && flags & SCE_O_CREAT != 0 && flags & SCE_O_EXCL != 0 {
+            return SCE_ERROR_ERRNO_EEXIST;
+        }
 
         if !exists {
             if flags & SCE_O_CREAT != 0 {
@@ -740,10 +756,13 @@ impl FileTable {
             } else {
                 return SCE_ERROR_ERRNO_ENOENT;
             }
-        } else if flags & SCE_O_TRUNC != 0 {
+        } else if flags & SCE_O_TRUNC != 0 && writable {
             // Truncation discards the contents, so a backed file needs no fault-in -
-            // just drop the backing's claim on the key and start empty.
+            // just drop the backing's claim on the key and start empty. An archived
+            // entry must lose its claim too, or removing the empty resident file
+            // would resurrect the archive contents.
             self.backed.remove(&path);
+            self.archived.remove(&path);
             self.files.insert(path.clone(), Vec::new());
             self.touch(&path);
         }
@@ -764,6 +783,7 @@ impl FileTable {
                 cursor,
                 readable,
                 writable,
+                append: flags & SCE_O_APPEND != 0,
                 console: false,
             },
         );
@@ -773,6 +793,9 @@ impl FileTable {
     /// Open the console device (`tty0:`) per the SCE_O_* `flags`: a new descriptor whose
     /// writes the caller routes to the captured console (see `VitaState::io_write`).
     pub(super) fn open_console(&mut self, flags: u32) -> i32 {
+        if flags & SCE_O_RDWR == 0 {
+            return SCE_ERROR_ERRNO_EINVAL;
+        }
         let fd = self.next_fd;
         self.next_fd += 1;
         self.open.insert(
@@ -782,6 +805,7 @@ impl FileTable {
                 cursor: 0,
                 readable: flags & SCE_O_RDWR == SCE_O_RDONLY || flags & SCE_O_RDWR == SCE_O_RDWR,
                 writable: flags & SCE_O_WRONLY != 0,
+                append: false,
                 console: true,
             },
         );
@@ -842,8 +866,11 @@ impl FileTable {
         if !of.writable {
             return None;
         }
-        let (path, cursor) = (of.path.clone(), of.cursor);
+        let (path, mut cursor, append) = (of.path.clone(), of.cursor, of.append);
         let data = self.make_resident(&path);
+        if append {
+            cursor = data.len();
+        }
         if cursor > data.len() {
             data.resize(cursor, 0);
         }
@@ -873,12 +900,14 @@ impl FileTable {
             SCE_SEEK_SET => 0,
             SCE_SEEK_CUR => of.cursor as i64,
             SCE_SEEK_END => size,
-            _ => return SCE_ERROR_ERRNO_EBADF as i64,
+            _ => return SCE_ERROR_ERRNO_EINVAL as i64,
         };
-        let pos = base + offset;
-        if pos < 0 {
-            return SCE_ERROR_ERRNO_EBADF as i64;
-        }
+        let Some(pos) = base
+            .checked_add(offset)
+            .filter(|p| *p >= 0 && *p as u64 <= usize::MAX as u64)
+        else {
+            return SCE_ERROR_ERRNO_EINVAL as i64;
+        };
         of.cursor = pos as usize;
         pos
     }
@@ -1097,6 +1126,9 @@ impl FileTable {
         // nothing can reach them, which is what the guest asked for. Storage is the
         // user's installed title and is not ours to erase on a guest unlink.
         self.backed.remove(&key);
+        // An archived entry is deleted the same way: forgetting the key is what
+        // makes success mean gone, instead of the file resurrecting on next stat.
+        self.archived.remove(&key);
         self.originals.remove(&key);
         self.stats.remove(&key);
         self.touch(&key);
@@ -1129,6 +1161,19 @@ impl FileTable {
         // Deliberately the expensive path: renaming a shipped asset does not happen in
         // practice, and a silently unreadable file would be far worse than a copy.
         for key in self.backed_under(&from) {
+            self.make_resident(&key);
+        }
+        // Archived entries re-key the same way; left behind, a renamed file would
+        // report ENOENT at its new name and a renamed directory would keep listing
+        // its archived contents under the old path.
+        let prefix = format!("{from}/");
+        let archived: Vec<String> = self
+            .archived
+            .keys()
+            .filter(|k| *k == &from || k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for key in archived {
             self.make_resident(&key);
         }
 
@@ -1200,6 +1245,39 @@ impl FileTable {
         let key = vfs_key(path);
         if !self.has(&key) && !self.is_dir(&key) {
             return SCE_ERROR_ERRNO_ENOENT;
+        }
+        if let Some(size) = over.size {
+            // SCE_CST_SIZE truncates or zero-extends the file itself. Shrinking
+            // reads only the surviving prefix, so resizing a large backed asset
+            // never faults it in whole. Growing materializes resident bytes in
+            // this VFS, so it is capped and fallible rather than a host
+            // allocation of guest-chosen size.
+            if self.is_dir(&key) {
+                return SCE_ERROR_ERRNO_EISDIR;
+            }
+            let Ok(size) = usize::try_from(size) else {
+                return SCE_ERROR_ERRNO_EINVAL;
+            };
+            if size > 512 * 1024 * 1024 {
+                return SCE_ERROR_ERRNO_EINVAL;
+            }
+            let current = self.byte_len(&key).unwrap_or(0);
+            if size <= current {
+                let prefix = self.read_range(&key, 0, size).unwrap_or_default();
+                self.backed.remove(&key);
+                self.archived.remove(&key);
+                self.files.insert(key.clone(), prefix);
+            } else {
+                let mut data = Vec::new();
+                if data.try_reserve_exact(size).is_err() {
+                    return SCE_ERROR_ERRNO_EINVAL;
+                }
+                data.extend_from_slice(&self.read_range(&key, 0, current).unwrap_or_default());
+                data.resize(size, 0);
+                self.backed.remove(&key);
+                self.archived.remove(&key);
+                self.files.insert(key.clone(), data);
+            }
         }
         self.touch(&key);
         let e = self.stats.entry(key).or_default();
