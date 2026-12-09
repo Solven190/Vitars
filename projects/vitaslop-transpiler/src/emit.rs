@@ -6450,6 +6450,52 @@ fn emit_shift_reg_64(
     neon_set(f, dst);
 }
 
+/// Clamp the two i64 lanes in `L_V128A` into a 32-bit destination range and pack
+/// them into the low 64 bits. Source signedness decides how a lane above
+/// `i64::MAX` reads; destination signedness decides the range.
+fn emit_narrow_sat_64_to_32(f: &mut Body, src_signed: bool, dst_signed: bool) {
+    let (lo, hi): (i64, i64) = if dst_signed {
+        (i64::from(i32::MIN), i64::from(i32::MAX))
+    } else {
+        (0, i64::from(u32::MAX))
+    };
+    for (k, local) in [(0u8, L_T0), (1u8, L_T1)] {
+        f.instruction(&W::LocalGet(L_V128A));
+        f.instruction(&W::I64x2ExtractLane(k));
+        f.instruction(&W::LocalSet(L_D64));
+        // Above the destination maximum, in the source's own reading.
+        f.instruction(&W::LocalGet(L_D64));
+        f.instruction(&W::I64Const(hi));
+        f.instruction(&if src_signed { W::I64GtS } else { W::I64GtU });
+        f.instruction(&W::If(BlockType::Result(ValType::I64)));
+        f.instruction(&W::I64Const(hi));
+        f.instruction(&W::Else);
+        if src_signed {
+            f.instruction(&W::LocalGet(L_D64));
+            f.instruction(&W::I64Const(lo));
+            f.instruction(&W::I64LtS);
+            f.instruction(&W::If(BlockType::Result(ValType::I64)));
+            f.instruction(&W::I64Const(lo));
+            f.instruction(&W::Else);
+            f.instruction(&W::LocalGet(L_D64));
+            f.instruction(&W::End);
+        } else {
+            f.instruction(&W::LocalGet(L_D64));
+        }
+        f.instruction(&W::End);
+        f.instruction(&W::I32WrapI64);
+        f.instruction(&W::LocalSet(local));
+    }
+    f.instruction(&W::LocalGet(L_T0));
+    f.instruction(&W::I64ExtendI32U);
+    f.instruction(&W::LocalGet(L_T1));
+    f.instruction(&W::I64ExtendI32U);
+    f.instruction(&W::I64Const(32));
+    f.instruction(&W::I64Shl);
+    f.instruction(&W::I64Or);
+    f.instruction(&W::I64x2Splat);
+}
+
 /// Push NEON register `reg` as a `v128` (a `D` lands in the low 64 bits).
 fn neon_get(f: &mut Body, reg: crate::ir::NeonReg) {
     use crate::ir::NeonReg::*;
@@ -7124,6 +7170,72 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
                         f.instruction(&W::V128Bitselect);
                         neon_set(f, *dst);
                     }
+                }
+                QAdd | QSub if ty.bits == 64 => {
+                    // The 32-bit construction at 64 bits. Signed saturation is
+                    // `(a >>s 63) ^ i64::MAX`; unsigned overflow is the wrapped
+                    // result reading below `a` (add) or `a` below `b` (sub), tested
+                    // unsigned by flipping both sign bits into a signed compare.
+                    let add = matches!(bop, QAdd);
+                    neon_get(f, *a);
+                    f.instruction(&W::LocalSet(L_V128A));
+                    neon_get(f, *b);
+                    f.instruction(&W::LocalSet(L_V128B));
+                    f.instruction(&W::LocalGet(L_V128A));
+                    f.instruction(&W::LocalGet(L_V128B));
+                    f.instruction(&if add { W::I64x2Add } else { W::I64x2Sub });
+                    f.instruction(&W::LocalSet(L_V128C));
+                    if ty.signed {
+                        f.instruction(&W::LocalGet(L_V128A));
+                        f.instruction(&W::I32Const(63));
+                        f.instruction(&W::I64x2ShrS);
+                        f.instruction(&W::V128Const(i128::from_le_bytes(
+                            [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]
+                                .repeat(2)
+                                .try_into()
+                                .expect("16 bytes"),
+                        )));
+                        f.instruction(&W::V128Xor);
+                        f.instruction(&W::LocalGet(L_V128C));
+                        if add {
+                            f.instruction(&W::LocalGet(L_V128A));
+                            f.instruction(&W::LocalGet(L_V128C));
+                            f.instruction(&W::V128Xor);
+                            f.instruction(&W::LocalGet(L_V128B));
+                            f.instruction(&W::LocalGet(L_V128C));
+                            f.instruction(&W::V128Xor);
+                        } else {
+                            f.instruction(&W::LocalGet(L_V128A));
+                            f.instruction(&W::LocalGet(L_V128B));
+                            f.instruction(&W::V128Xor);
+                            f.instruction(&W::LocalGet(L_V128A));
+                            f.instruction(&W::LocalGet(L_V128C));
+                            f.instruction(&W::V128Xor);
+                        }
+                        f.instruction(&W::V128And);
+                        f.instruction(&W::I32Const(63));
+                        f.instruction(&W::I64x2ShrS);
+                    } else {
+                        f.instruction(&W::V128Const(if add { -1 } else { 0 }));
+                        f.instruction(&W::LocalGet(L_V128C));
+                        let flip = |f: &mut Body, local: u32| {
+                            f.instruction(&W::LocalGet(local));
+                            f.instruction(&W::V128Const(i128::from_le_bytes(
+                                [0, 0, 0, 0, 0, 0, 0, 0x80].repeat(2).try_into().expect("16 bytes"),
+                            )));
+                            f.instruction(&W::V128Xor);
+                        };
+                        if add {
+                            flip(f, L_V128C);
+                            flip(f, L_V128A);
+                        } else {
+                            flip(f, L_V128A);
+                            flip(f, L_V128B);
+                        }
+                        f.instruction(&W::I64x2LtS);
+                    }
+                    f.instruction(&W::V128Bitselect);
+                    neon_set(f, *dst);
                 }
                 QAdd | QSub => {
                     // wasm has the saturating add/sub directly for 8- and 16-bit lanes, in
@@ -7850,6 +7962,9 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
                     f.instruction(&W::LocalGet(L_V128A));
                     f.instruction(&W::I8x16Shuffle(mask));
                 }
+                Some((s_signed, d_signed)) if *esize == 32 => {
+                    emit_narrow_sat_64_to_32(f, *s_signed, *d_signed);
+                }
                 Some((s_signed, d_signed)) => {
                     // Saturating: wasm's `narrow` pair, which reads its input as SIGNED -
                     // so an unsigned source is clamped to the result maximum first, for
@@ -8059,6 +8174,11 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
             // clamped to the result's maximum first, after which every value is small and
             // positive and the signed reading agrees.
             neon_get(f, *src);
+            if *esize == 32 {
+                f.instruction(&W::LocalSet(L_V128A));
+                emit_narrow_sat_64_to_32(f, *src_signed, *dst_signed);
+                neon_set(f, *dst);
+            } else {
             if !src_signed {
                 let max = ((1u32 << *esize) - 1) as i32;
                 f.instruction(&W::I32Const(max));
@@ -8075,6 +8195,7 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
                 (_, false) => W::I16x8NarrowI32x4U,
             });
             neon_set(f, *dst);
+            }
         }
         TableLookup { dst, table, len, index, extend } => {
             // `i8x16.swizzle(table, idx)` IS vtbl's rule for a 16-byte table: it takes the

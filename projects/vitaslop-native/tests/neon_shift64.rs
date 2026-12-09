@@ -186,3 +186,78 @@ fn vqshl_64_clamps_by_sign() {
     assert_eq!(vqshl(false, 64, 1, amt(64)), u64::MAX);
     assert_eq!(vqshl(false, 64, u64::MAX, amt(-1)), u64::MAX >> 1);
 }
+
+/// Run one Thumb NEON instruction with q0 = (`lo`, `hi`), returning d2.
+fn neon64(hw1: u16, hw2: u16, lo: u64, hi: u64) -> u64 {
+    let code: Vec<u8> = [hw1, hw2, 0x4770].iter().flat_map(|h| h.to_le_bytes()).collect();
+    let abi = HostAbi::default();
+    let mut vm = Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    for (n, w) in [lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32].iter().enumerate() {
+        vm.set_s(n as u8, f32::from_bits(*w));
+    }
+    vm.call(BASE).expect("run");
+    u64::from(vm.get_s_bits(4)) | (u64::from(vm.get_s_bits(5)) << 32)
+}
+
+#[test]
+fn vqadd_vqsub_64_clamp_both_signs() {
+    let max = i64::MAX as u64;
+    let min = i64::MIN as u64;
+    // vqadd.s64 / vqsub.s64 d2, d0, d1
+    assert_eq!(neon64(0xef30, 0x2011, max, 1), max);
+    assert_eq!(neon64(0xef30, 0x2011, min, u64::MAX), min);
+    assert_eq!(neon64(0xef30, 0x2011, max - 1, 1), max);
+    assert_eq!(neon64(0xef30, 0x2211, min, 1), min);
+    assert_eq!(neon64(0xef30, 0x2211, max, u64::MAX), max);
+    // vqadd.u64 / vqsub.u64 d2, d0, d1
+    assert_eq!(neon64(0xff30, 0x2011, u64::MAX, 1), u64::MAX);
+    assert_eq!(neon64(0xff30, 0x2011, u64::MAX - 1, 1), u64::MAX);
+    assert_eq!(neon64(0xff30, 0x2211, 0, 1), 0);
+    assert_eq!(neon64(0xff30, 0x2211, 5, 5), 0);
+}
+
+#[test]
+fn vqmovn_64_to_32_clamps_each_lane() {
+    // vqmovn.s64 d2, q0: lanes above i32::MAX and below i32::MIN clamp.
+    assert_eq!(
+        neon64(0xffba, 0x2280, 0x1_0000_0000, (-0x8000_0001i64) as u64),
+        pack32([i32::MAX as u32, i32::MIN as u32])
+    );
+    assert_eq!(neon64(0xffba, 0x2280, 123, (-456i64) as u64), pack32([123, (-456i32) as u32]));
+    // vqmovn.u64 d2, q0: a lane above i64::MAX is large, not negative.
+    assert_eq!(
+        neon64(0xffba, 0x22c0, u64::MAX, 0x8000_0000),
+        pack32([u32::MAX, 0x8000_0000])
+    );
+    // vqmovun.s64 d2, q0: negative clamps to zero.
+    assert_eq!(
+        neon64(0xffba, 0x2240, (-1i64) as u64, 0x1_0000_0000),
+        pack32([0, u32::MAX])
+    );
+}
+
+#[test]
+fn vqshrn_64_to_32_shifts_then_clamps() {
+    // vqshrn.s64 d2, q0, #1
+    assert_eq!(
+        neon64(0xefbf, 0x2910, i64::MAX as u64, i64::MIN as u64),
+        pack32([i32::MAX as u32, i32::MIN as u32])
+    );
+    // vqshrn.s64 d2, q0, #32: exact i32 bounds survive.
+    assert_eq!(
+        neon64(0xefa0, 0x2910, 0x7fff_ffff_0000_0000, 0x8000_0000_0000_0000),
+        pack32([i32::MAX as u32, i32::MIN as u32])
+    );
+    // vqshrn.u64 d2, q0, #1: the unsigned source above i64::MAX clamps high.
+    assert_eq!(
+        neon64(0xffbf, 0x2910, u64::MAX, 0xffff_ffff),
+        pack32([u32::MAX, 0x7fff_ffff])
+    );
+    // vqshrun.s64 d2, q0, #1: negative becomes zero, large positive clamps.
+    assert_eq!(
+        neon64(0xffbf, 0x2810, (-2i64) as u64, i64::MAX as u64),
+        pack32([0, u32::MAX])
+    );
+    // vqrshrn.s64 d2, q0, #1: the rounding bit rounds 3>>1 up to 2.
+    assert_eq!(neon64(0xefbf, 0x2950, 3, 5), pack32([2, 3]));
+}

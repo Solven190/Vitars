@@ -5398,10 +5398,9 @@ fn neon_emittable(s: &NeonStmt) -> bool {
             // `abd` (|a-b|) is emitted from integer min/max/sub only.
             NeonBin::Abd => !ty.float && ty.bits != 64,
             NeonBin::Add | NeonBin::Sub => true,
-            // wasm's saturating add/sub exist for 8- and 16-bit lanes only.
-            // 64-bit saturating add/sub is still unbuilt: wasm has no i64x2 min/max to
-            // build the unsigned form from, so it needs a lane-at-a-time expansion.
-            NeonBin::QAdd | NeonBin::QSub => !ty.float && ty.bits != 64,
+            // wasm's saturating add/sub exist for 8- and 16-bit lanes only; the
+            // 32- and 64-bit forms are built in the emitter.
+            NeonBin::QAdd | NeonBin::QSub => !ty.float,
             // The halving forms are emitted through a widening extend, which covers
             // 8/16/32-bit sources.
             NeonBin::HAdd | NeonBin::HSub | NeonBin::RHAdd => !ty.float && ty.bits != 64,
@@ -5432,17 +5431,16 @@ fn neon_emittable(s: &NeonStmt) -> bool {
         // The saturating abs/negate need a lanewise compare and negate, which wasm has for
         // 8/16/32-bit lanes; the encoding does not produce a 64-bit element anyway.
         NeonStmt::SatAbsNeg { ty, .. } => ty.bits != 64,
-        // The saturating narrows use wasm's `narrow` pair, which exists only for
-        // 16->8 and 32->16. A 64->32 `vqmovn` (a 32-bit result element) has no wasm
-        // primitive, so it is refused at lift and reported rather than approximated.
-        NeonStmt::NarrowSat { esize, .. } => *esize == 8 || *esize == 16,
+        // The saturating narrows use wasm's `narrow` pair for 16->8 and 32->16;
+        // 64->32 is clamped lane by lane in the emitter.
+        NeonStmt::NarrowSat { esize, .. } => *esize == 8 || *esize == 16 || *esize == 32,
         // The narrowing shifts share that `narrow` pair when they saturate, and the
         // shift itself needs a lanewise shift of the 2*esize source - which wasm has for
         // 16/32/64-bit lanes. So an 8-bit result (16-bit source) up to a 32-bit result
         // (64-bit source) is fine for the truncating forms, while a saturating 32-bit
-        // result has no `narrow` and is refused.
+        // result is clamped lane by lane in the emitter.
         NeonStmt::NarrowShift { esize, sat, .. } => match sat {
-            Some(_) => *esize == 8 || *esize == 16,
+            Some(_) => *esize == 8 || *esize == 16 || *esize == 32,
             None => *esize == 8 || *esize == 16 || *esize == 32,
         },
         // VSHLL widens with wasm's `extend_low`, which covers 8->16, 16->32 and 32->64.
