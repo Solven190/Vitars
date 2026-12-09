@@ -41,7 +41,9 @@ use vitaslop_runtime::capture::Scene;
 
 use audio::{AudioRing, DEVICE_CHANNELS, DEVICE_SAMPLE_RATE, JniAudioSink};
 use gfx::Gfx;
-use jni_bridge::{AndroidWorld, ImeSessionKind, SharedInput};
+use jni_bridge::{
+    AndroidWorld, ImeSessionKind, SaveDataDialogRequest, SaveDataSlotRequest, SharedInput,
+};
 
 /// Fuel units per scheduler quantum, matching the desktop retail value
 /// (`vitaslop_runtime::host_calls::QUANTUM_FUEL`).
@@ -686,7 +688,7 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
             if chunk == 0 {
                 break (RunReport::RoundLimit, exec);
             }
-            let (chunk_report, chunk_exec, stdout, ime_session) = {
+            let (chunk_report, chunk_exec, stdout, ime_session, savedata_session) = {
                 let mut sched = sched.lock().unwrap_or_else(|e| e.into_inner());
                 let chunk_report = sched.run_frames_interruptible(target, chunk, || {
                     paused.load(Ordering::Acquire)
@@ -709,12 +711,41 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
                 } else {
                     (None, 0)
                 };
-                (chunk_report, chunk_exec, stdout, ime_session)
+                let savedata = &sched.host().state.savedata_dialog;
+                let savedata_session = if savedata.awaiting_answer() {
+                    (
+                        Some(SaveDataDialogRequest {
+                            disp_type: savedata.disp_type(),
+                            title: savedata.list_title().to_string(),
+                            slots: savedata
+                                .choices()
+                                .iter()
+                                .map(|choice| SaveDataSlotRequest {
+                                    id: choice.id,
+                                    exists: choice.exists,
+                                    title: choice.title.clone(),
+                                    subtitle: choice.subtitle.clone(),
+                                })
+                                .collect(),
+                        }),
+                        savedata.session_count(),
+                    )
+                } else {
+                    (None, 0)
+                };
+                (
+                    chunk_report,
+                    chunk_exec,
+                    stdout,
+                    ime_session,
+                    savedata_session,
+                )
             };
             logging::write_bytes(&stdout);
             // Kotlin polls this to show the text entry dialog; recording it
             // here keeps that poll off the scheduler lock.
             input.set_ime_session(ime_session.0, ime_session.1);
+            input.set_savedata_session(savedata_session.0, savedata_session.1);
             if chunk_exec.is_some() {
                 exec = chunk_exec;
             }
@@ -1612,6 +1643,48 @@ fn native_ime_cancel(generation: jint) {
     if let Ok(generation) = u64::try_from(generation) {
         input.cancel_text(generation);
     }
+}
+
+/// The open save-data slot list as JSON, empty while none is waiting.
+///
+/// # Safety
+/// Called by the JVM through JNI with valid arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSaveDataDialogRequest<
+    'local,
+>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass,
+) -> JString<'local> {
+    guard("nativeSaveDataDialogRequest", JString::null(), move || {
+        let text = lock_bridge().input.savedata_request_json();
+        new_string(&mut env, &text)
+    })
+}
+
+/// Answer the save-data slot list for `generation`: a non-negative
+/// `slot_id` selects it, -1 cancels.
+///
+/// # Safety
+/// Called by the JVM through JNI with valid arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSaveDataDialogAnswer(
+    _env: EnvUnowned,
+    _class: JClass,
+    generation: jint,
+    slot_id: jint,
+) {
+    guard("nativeSaveDataDialogAnswer", (), move || {
+        let input = lock_bridge().input.clone();
+        if let Ok(generation) = u64::try_from(generation) {
+            let answer = if slot_id >= 0 {
+                vitaslop_runtime::world::SaveDataDialogAnswer::Selected(slot_id)
+            } else {
+                vitaslop_runtime::world::SaveDataDialogAnswer::Canceled
+            };
+            input.answer_savedata(generation, answer);
+        }
+    })
 }
 
 /// Set the pause gate and flush saves. The guest stops at the next run chunk

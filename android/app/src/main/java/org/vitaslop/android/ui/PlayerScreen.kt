@@ -27,12 +27,14 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -82,6 +84,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 import org.vitaslop.android.BuildConfig
 import org.vitaslop.android.CaptureController
 import org.vitaslop.android.NativeBridge
@@ -137,6 +140,8 @@ fun PlayerScreen(
     // Guest keyboard session: 0 closed, else its generation (see NativeBridge).
     var imeGeneration by remember { mutableStateOf(0) }
     var imeDismissedGeneration by remember { mutableStateOf(0) }
+    var saveDialogJson by remember { mutableStateOf("") }
+    var saveDialogDismissedGeneration by remember { mutableStateOf(0) }
     val surfaceViewRef = remember { AtomicReference<SurfaceView?>(null) }
     val surfaceReadyRef = remember { AtomicBoolean(false) }
     val presentFailuresRef = remember { AtomicInteger(0) }
@@ -574,6 +579,7 @@ fun PlayerScreen(
                     }
                     val result = NativeBridge.nativeRunFrames(1, RUN_FRAMES_ROUND_BUDGET)
                     imeGeneration = NativeBridge.nativeImeGeneration()
+                    saveDialogJson = NativeBridge.nativeSaveDataDialogRequest()
                     when (result) {
                         1 -> {
                             booted = false
@@ -980,6 +986,17 @@ fun PlayerScreen(
             }
         )
     }
+    if (booted && !showMenu && saveDialogJson.isNotEmpty()) {
+        SaveDataSlotDialog(
+            json = saveDialogJson,
+            dismissedGeneration = saveDialogDismissedGeneration,
+            onAnswer = { generation, slotId ->
+                saveDialogDismissedGeneration = generation
+                saveDialogJson = ""
+                NativeBridge.nativeSaveDataDialogAnswer(generation, slotId)
+            }
+        )
+    }
     if (booted && !showMenu && imeGeneration != 0 && imeGeneration != imeDismissedGeneration) {
         ImeTextDialog(
             generation = imeGeneration,
@@ -990,6 +1007,75 @@ fun PlayerScreen(
             }
         )
     }
+}
+
+// Guest save-data slot list.
+@Composable
+private fun SaveDataSlotDialog(
+    json: String,
+    dismissedGeneration: Int,
+    onAnswer: (Int, Int) -> Unit
+) {
+    val request = remember(json) { runCatching { JSONObject(json) }.getOrNull() } ?: return
+    val generation = request.optInt("generation", 0)
+    if (generation == 0 || generation == dismissedGeneration) return
+    val slots = request.optJSONArray("slots") ?: return
+    val guestTitle = request.optString("title")
+    val title = guestTitle.ifEmpty {
+        stringResource(
+            when (request.optInt("dispType", 1)) {
+                2 -> R.string.load_slot_title
+                3 -> R.string.delete_slot_title
+                else -> R.string.save_slot_title
+            }
+        )
+    }
+    AlertDialog(
+        onDismissRequest = { onAnswer(generation, -1) },
+        title = { Text(title) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                for (index in 0 until slots.length()) {
+                    val slot = slots.optJSONObject(index) ?: continue
+                    val slotId = slot.optInt("id", -1)
+                    if (slotId < 0) continue
+                    val slotTitle = slot.optString("title").ifEmpty {
+                        stringResource(R.string.save_slot_number, slotId)
+                    }
+                    val detail = slot.optString("subtitle").ifEmpty {
+                        stringResource(
+                            if (slot.optBoolean("exists")) {
+                                R.string.save_slot_existing
+                            } else {
+                                R.string.save_slot_empty
+                            }
+                        )
+                    }
+                    Button(
+                        onClick = { onAnswer(generation, slotId) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Text(slotTitle)
+                            Text(detail, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = { onAnswer(generation, -1) }) {
+                Text(stringResource(R.string.cancel))
+            }
+        }
+    )
 }
 
 // Guest text entry: the Android keyboard types into this field, Done submits

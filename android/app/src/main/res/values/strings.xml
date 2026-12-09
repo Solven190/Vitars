@@ -130,6 +130,12 @@
     <string name="saves_import_wrong_title">This save container belongs to another game. The current save was kept.</string>
     <string name="saves_clear_failed">Could not clear the save data.</string>
     <string name="saves_load_failed">Could not read the save data.</string>
+    <string name="save_slot_title">Choose a save slot</string>
+    <string name="load_slot_title">Choose a load slot</string>
+    <string name="delete_slot_title">Choose a slot to delete</string>
+    <string name="save_slot_number">Slot %1$d</string>
+    <string name="save_slot_empty">Empty</string>
+    <string name="save_slot_existing">Existing save</string>
     <string name="ime_title">Enter text</string>
     <string name="ime_hint">Type here</string>
     <string name="ime_done">Done</string>

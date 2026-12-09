@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use vitaslop_runtime::world::{
     CameraFrame, CameraRequest, CaptureCancel, HostNetwork, HostPower, ImeDialogAnswer,
-    ScreenshotConfig, TextKey,
+    SaveDataDialogAnswer, ScreenshotConfig, TextKey,
 };
 use vitaslop_runtime::{CtrlFrame, MotionFrame, TouchFrame, World};
 
@@ -56,6 +56,7 @@ pub struct SharedInput {
     touch: Mutex<[TouchFrame; 2]>,
     motion: Mutex<(MotionFrame, Instant)>,
     ime: Mutex<ImeState>,
+    savedata: Mutex<SaveDataState>,
     capture: Mutex<CaptureState>,
 }
 
@@ -328,6 +329,30 @@ impl ImeState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveDataSlotRequest {
+    pub id: i32,
+    pub exists: bool,
+    pub title: String,
+    pub subtitle: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveDataDialogRequest {
+    pub disp_type: i32,
+    pub title: String,
+    pub slots: Vec<SaveDataSlotRequest>,
+}
+
+#[derive(Default)]
+struct SaveDataState {
+    generation: u64,
+    runtime_session: u64,
+    request: Option<SaveDataDialogRequest>,
+    answer: Option<SaveDataDialogAnswer>,
+    sessions: u64,
+}
+
 impl Default for SharedInput {
     fn default() -> Self {
         SharedInput {
@@ -335,6 +360,7 @@ impl Default for SharedInput {
             touch: Mutex::new([TouchFrame::default(); 2]),
             motion: Mutex::new((MotionFrame::default(), Instant::now())),
             ime: Mutex::new(ImeState::default()),
+            savedata: Mutex::new(SaveDataState::default()),
             capture: Mutex::new(CaptureState {
                 camera_state: CAPTURE_UNKNOWN,
                 mic_state: CAPTURE_UNKNOWN,
@@ -450,6 +476,69 @@ impl SharedInput {
     /// The guest keyboard's session generation, 0 while it is closed.
     pub fn ime_generation(&self) -> u64 {
         self.lock_ime().generation
+    }
+
+    fn lock_savedata(&self) -> MutexGuard<'_, SaveDataState> {
+        self.savedata.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_savedata_session(
+        &self,
+        request: Option<SaveDataDialogRequest>,
+        runtime_session: u64,
+    ) {
+        let mut savedata = self.lock_savedata();
+        let fresh = request.is_some()
+            && (savedata.request.is_none() || runtime_session != savedata.runtime_session);
+        savedata.runtime_session = runtime_session;
+        if fresh {
+            savedata.answer = None;
+            savedata.sessions = savedata.sessions.wrapping_add(1);
+            savedata.generation = savedata.sessions;
+        }
+        savedata.request = request;
+        if savedata.request.is_none() {
+            savedata.generation = 0;
+            savedata.answer = None;
+        }
+    }
+
+    pub fn savedata_request_json(&self) -> String {
+        let savedata = self.lock_savedata();
+        let Some(request) = &savedata.request else {
+            return String::new();
+        };
+        serde_json::json!({
+            "generation": savedata.generation,
+            "dispType": request.disp_type,
+            "title": request.title,
+            "slots": request.slots.iter().map(|slot| serde_json::json!({
+                "id": slot.id,
+                "exists": slot.exists,
+                "title": slot.title,
+                "subtitle": slot.subtitle,
+            })).collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
+
+    pub fn answer_savedata(&self, generation: u64, answer: SaveDataDialogAnswer) {
+        if generation == 0 {
+            return;
+        }
+        let mut savedata = self.lock_savedata();
+        if generation != savedata.generation {
+            return;
+        }
+        if let SaveDataDialogAnswer::Selected(slot_id) = answer
+            && !savedata
+                .request
+                .as_ref()
+                .is_some_and(|request| request.slots.iter().any(|slot| slot.id == slot_id))
+        {
+            return;
+        }
+        savedata.answer = Some(answer);
     }
 
     fn lock_capture(&self) -> MutexGuard<'_, CaptureState> {
@@ -649,6 +738,11 @@ impl SharedInput {
         ime.kind = None;
         ime.dialog_answer = None;
         ime.runtime_session = 0;
+        let mut savedata = self.lock_savedata();
+        savedata.generation = 0;
+        savedata.runtime_session = 0;
+        savedata.request = None;
+        savedata.answer = None;
     }
 }
 
@@ -896,6 +990,10 @@ impl World for AndroidWorld {
         self.input.lock_ime().dialog_answer.take()
     }
 
+    fn poll_savedata_dialog(&mut self) -> Option<SaveDataDialogAnswer> {
+        self.input.lock_savedata().answer.take()
+    }
+
     fn fill_random(&mut self, buf: &mut [u8]) {
         if buf.is_empty() {
             return;
@@ -1016,6 +1114,39 @@ mod tests {
         let keyboard = input.ime_generation();
         input.set_ime_session(Some(ImeSessionKind::Dialog), 1);
         assert_ne!(input.ime_generation(), keyboard);
+    }
+
+    #[test]
+    fn a_savedata_choice_waits_and_stale_answers_are_dropped() {
+        let input = Arc::new(SharedInput::default());
+        let mut world = AndroidWorld::new(input.clone());
+        let request = SaveDataDialogRequest {
+            disp_type: 1,
+            title: String::new(),
+            slots: vec![SaveDataSlotRequest {
+                id: 3,
+                exists: false,
+                title: String::new(),
+                subtitle: String::new(),
+            }],
+        };
+        input.set_savedata_session(Some(request.clone()), 1);
+        assert_eq!(world.poll_savedata_dialog(), None);
+        let json = input.savedata_request_json();
+        assert!(json.contains("\"generation\":1"));
+        assert!(json.contains("\"id\":3"));
+        input.answer_savedata(1, SaveDataDialogAnswer::Selected(9));
+        assert_eq!(world.poll_savedata_dialog(), None, "unoffered slot");
+        input.answer_savedata(1, SaveDataDialogAnswer::Selected(3));
+        assert_eq!(
+            world.poll_savedata_dialog(),
+            Some(SaveDataDialogAnswer::Selected(3))
+        );
+        input.set_savedata_session(None, 0);
+        input.answer_savedata(1, SaveDataDialogAnswer::Canceled);
+        assert_eq!(world.poll_savedata_dialog(), None);
+        input.set_savedata_session(Some(request), 2);
+        assert!(input.savedata_request_json().contains("\"generation\":2"));
     }
 
     #[test]

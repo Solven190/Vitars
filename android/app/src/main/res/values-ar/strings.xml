@@ -130,6 +130,12 @@
     <string name="saves_import_wrong_title">حاوية الحفظ هذه تخص لعبة أخرى. تم الاحتفاظ بالحفظ الحالي.</string>
     <string name="saves_clear_failed">تعذر مسح بيانات الحفظ.</string>
     <string name="saves_load_failed">تعذر قراءة بيانات الحفظ.</string>
+    <string name="save_slot_title">اختر خانة الحفظ</string>
+    <string name="load_slot_title">اختر خانة التحميل</string>
+    <string name="delete_slot_title">اختر خانة للحذف</string>
+    <string name="save_slot_number">الخانة %1$d</string>
+    <string name="save_slot_empty">فارغة</string>
+    <string name="save_slot_existing">حفظ موجود</string>
     <string name="ime_title">إدخال النص</string>
     <string name="ime_hint">اكتب هنا</string>
     <string name="ime_done">تم</string>

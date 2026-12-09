@@ -367,6 +367,14 @@ pub enum ImeDialogAnswer {
     Canceled,
 }
 
+/// How a person answered a save-data slot list: the slot they chose, or
+/// closing the list without choosing one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveDataDialogAnswer {
+    Selected(i32),
+    Canceled,
+}
+
 /// The external world a guest observes. The only source of non-determinism the
 /// emulator admits. Implementations decide whether time is real, virtual, or
 /// replayed, and whether the clocks move together.
@@ -433,6 +441,16 @@ pub trait World {
     /// until its own submit/cancel arrives.
     fn poll_ime_dialog(&mut self) -> Option<ImeDialogAnswer> {
         Some(ImeDialogAnswer::Canceled)
+    }
+
+    /// The answer to an open save-data slot list, once the person has given
+    /// one; `None` while the list is still in front of them. The default is
+    /// a world with nobody to ask: it closes the list as canceled at once,
+    /// rather than inventing a slot selection. A front end that shows the
+    /// list overrides this and answers `None` until its own choice/cancel
+    /// arrives.
+    fn poll_savedata_dialog(&mut self) -> Option<SaveDataDialogAnswer> {
+        Some(SaveDataDialogAnswer::Canceled)
     }
 
     /// Fill `buf` with entropy.
@@ -598,6 +616,7 @@ pub enum WorldEvent {
     Text(Vec<TextKey>),
     /// The answer one `poll_ime_dialog` returned.
     ImeDialog(Option<ImeDialogAnswer>),
+    SaveDataDialog(Option<SaveDataDialogAnswer>),
     Power(HostPower),
     Network(Option<HostNetwork>),
     CameraAvailable(bool),
@@ -708,6 +727,14 @@ impl<W: World> World for Record<W> {
             .lock()
             .unwrap()
             .push(WorldEvent::ImeDialog(v.clone()));
+        v
+    }
+    fn poll_savedata_dialog(&mut self) -> Option<SaveDataDialogAnswer> {
+        let v = self.inner.poll_savedata_dialog();
+        self.events
+            .lock()
+            .unwrap()
+            .push(WorldEvent::SaveDataDialog(v));
         v
     }
     fn fill_random(&mut self, buf: &mut [u8]) {
@@ -897,6 +924,12 @@ impl World for Replay {
         match self.next() {
             WorldEvent::ImeDialog(v) => v,
             e => panic!("replay expected ImeDialog, got {e:?}"),
+        }
+    }
+    fn poll_savedata_dialog(&mut self) -> Option<SaveDataDialogAnswer> {
+        match self.next() {
+            WorldEvent::SaveDataDialog(v) => v,
+            e => panic!("replay expected SaveDataDialog, got {e:?}"),
         }
     }
 

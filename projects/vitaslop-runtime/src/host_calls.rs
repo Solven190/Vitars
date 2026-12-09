@@ -1012,7 +1012,7 @@ pub struct VitaState {
     /// The open save-data dialog's mode/result/button/slot, captured at
     /// `sceSaveDataDialogInit`/`Continue` so its two-phase status and result struct
     /// describe the slot the parameter actually named.
-    pub(crate) savedata_dialog: crate::vita::services::common_dialog::SaveDataDialogState,
+    pub savedata_dialog: crate::vita::services::common_dialog::SaveDataDialogState,
     /// The open IME dialog's buffer/result/button, captured at
     /// `sceImeDialogInit`; it finishes when the front end answers, not on
     /// the flip span the other families use.

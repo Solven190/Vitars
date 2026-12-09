@@ -678,13 +678,22 @@ pub(in crate::vita) fn msg_dialog_term(ctx: &mut GuestCtx, st: &mut VitaState) {
     ctx.ret(0);
 }
 
+/// One slot offered by a save-data list page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveDataSlotChoice {
+    pub id: i32,
+    pub exists: bool,
+    pub title: String,
+    pub subtitle: String,
+}
+
 /// The open save-data dialog. Its flow is two-phase: the SUB-status finishes when
 /// the current page (slot choice, message, progress) is done, the title then does
 /// the actual data movement itself, and Continue opens the next page or Finish
 /// closes the dialog overall. Collapsing that into one instant completion told
 /// the title the save was done before it had moved any data.
 #[derive(Clone)]
-pub(crate) struct SaveDataDialogState {
+pub struct SaveDataDialogState {
     mode: i32,
     disp_type: i32,
     result: i32,
@@ -698,6 +707,33 @@ pub(crate) struct SaveDataDialogState {
     finishing: bool,
     /// Abort/SubClose forced the current phase finished ahead of its span.
     forced_finished: bool,
+    /// A LIST page is waiting for the person to choose or cancel.
+    awaiting_answer: bool,
+    choices: Vec<SaveDataSlotChoice>,
+    list_title: String,
+    sessions: u64,
+}
+
+impl SaveDataDialogState {
+    pub fn awaiting_answer(&self) -> bool {
+        self.awaiting_answer
+    }
+
+    pub fn session_count(&self) -> u64 {
+        self.sessions
+    }
+
+    pub fn disp_type(&self) -> i32 {
+        self.disp_type
+    }
+
+    pub fn list_title(&self) -> &str {
+        &self.list_title
+    }
+
+    pub fn choices(&self) -> &[SaveDataSlotChoice] {
+        &self.choices
+    }
 }
 
 impl Default for SaveDataDialogState {
@@ -712,8 +748,34 @@ impl Default for SaveDataDialogState {
             mount: "savedata0:".to_string(),
             finishing: false,
             forced_finished: false,
+            awaiting_answer: false,
+            choices: Vec::new(),
+            list_title: String::new(),
+            sessions: 0,
         }
     }
+}
+
+fn read_guest_utf16(ctx: &GuestCtx, ptr: u32, max_units: u32) -> String {
+    if ptr == 0 {
+        return String::new();
+    }
+    let units: Vec<u16> = (0..max_units)
+        .map(|i| ctx.read_u16(ptr.wrapping_add(2 * i)))
+        .take_while(|&unit| unit != 0)
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+fn read_slot_param_text(bytes: &[u8], offset: usize, max_units: usize) -> String {
+    let units: Vec<u16> = bytes
+        .get(offset..offset + max_units * 2)
+        .unwrap_or_default()
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .take_while(|&unit| unit != 0)
+        .collect();
+    String::from_utf16_lossy(&units)
 }
 
 /// Read a `SceSaveDataDialogParam` into dialog state, or the parameter error for a
@@ -722,14 +784,15 @@ impl Default for SaveDataDialogState {
 /// +0x58..+0x70, userdata +0x78. Every sub-parameter that names a slot carries a
 /// `SceAppUtilSaveDataSlot` whose id is its first word, at a mode-specific offset.
 ///
-/// The choice this makes, with no UI channel to ask a person: a parameter that
-/// itself specifies the slot (FIXED, and the message/progress pages naming their
-/// target slot) is honoured as the choice. A LIST asks the person to choose, and
-/// a YES/NO page asks them to confirm; with nobody to ask, both complete as
-/// USER_CANCELED with no slot chosen, rather than inventing a selection or a
+/// A parameter that itself specifies the slot (FIXED, and the
+/// message/progress pages naming their target slot) is honoured as the
+/// choice. A LIST captures the offered slots and waits for the front end's
+/// person to choose or cancel; a world with nobody to ask cancels it. A
+/// YES/NO page still completes as USER_CANCELED rather than inventing a
 /// confirmation the title would then save over.
 fn savedata_dialog_parse(
     ctx: &GuestCtx,
+    st: &VitaState,
     param: u32,
     prev: &SaveDataDialogState,
 ) -> Result<SaveDataDialogState, u32> {
@@ -744,6 +807,7 @@ fn savedata_dialog_parse(
         },
         userdata: ctx.read_u32(param + 0x78),
         mount: prev.mount.clone(),
+        sessions: prev.sessions,
         ..SaveDataDialogState::default()
     };
     // Slot-config: mountPoint pointer at +0, naming a 16-byte mount string.
@@ -772,12 +836,66 @@ fn savedata_dialog_parse(
             }
             state.slot_id = ctx.read_u32(fixed) as i32;
         }
-        // LIST: a person chooses; nobody is here to choose.
+        // LIST: slotList +0, slotListSize +4, focusPos +8, focusId +12,
+        // listTitle +16. Each SceAppUtilSaveDataSlot is 16 bytes: id,
+        // status, userParam, emptyParam.
         2 => {
-            if sub(0x5C) == 0 {
+            let list = sub(0x5C);
+            if list == 0 {
                 return Err(SAVEDATA_DIALOG_ERROR_PARAM);
             }
-            state.result = DIALOG_RESULT_USER_CANCELED;
+            let slot_list = ctx.read_u32(list);
+            let slot_count = ctx.read_u32(list + 4);
+            if slot_list == 0 || slot_count == 0 || slot_count > 256 {
+                return Err(SAVEDATA_DIALOG_ERROR_PARAM);
+            }
+            let focus_pos = ctx.read_u32(list + 8);
+            if focus_pos > 8 {
+                return Err(SAVEDATA_DIALOG_ERROR_PARAM);
+            }
+            let focus_id = ctx.read_u32(list + 12) as i32;
+            let title_ptr = ctx.read_u32(list + 16);
+            if title_ptr != 0 {
+                state.list_title = read_guest_utf16(ctx, title_ptr, 64);
+            }
+            for index in 0..slot_count {
+                let at = slot_list.wrapping_add(index * 16);
+                if ctx.read_bytes(at, 16).len() != 16 {
+                    return Err(SAVEDATA_DIALOG_ERROR_PARAM);
+                }
+                let id = ctx.read_u32(at) as i32;
+                if id < 0 {
+                    return Err(SAVEDATA_DIALOG_ERROR_PARAM);
+                }
+                let stored = st.savedata_slot_get(&state.mount, id as u32);
+                let (title, subtitle) = match &stored {
+                    Some(bytes) => (
+                        read_slot_param_text(bytes, 4, 32),
+                        read_slot_param_text(bytes, 68, 64),
+                    ),
+                    None => {
+                        let empty = ctx.read_u32(at + 12);
+                        let title = if empty == 0 {
+                            String::new()
+                        } else {
+                            let title_ptr = ctx.read_u32(empty);
+                            read_guest_utf16(ctx, title_ptr, 64)
+                        };
+                        (title, String::new())
+                    }
+                };
+                state.choices.push(SaveDataSlotChoice {
+                    id,
+                    exists: stored.is_some(),
+                    title,
+                    subtitle,
+                });
+            }
+            if state.choices.iter().any(|choice| choice.id == focus_id) {
+                state.slot_id = focus_id;
+            }
+            state.awaiting_answer = true;
+            state.sessions = state.sessions.wrapping_add(1);
         }
         // USER_MSG: buttonType +0, targetSlot at +8.
         3 => {
@@ -848,7 +966,8 @@ pub(in crate::vita) fn savedata_dialog_init(ctx: &mut GuestCtx, st: &mut VitaSta
         ctx.ret(DIALOG_ERROR_BUSY);
         return;
     }
-    match savedata_dialog_parse(ctx, param, &SaveDataDialogState::default()) {
+    let _ = st.world.poll_savedata_dialog();
+    match savedata_dialog_parse(ctx, st, param, &st.savedata_dialog.clone()) {
         Ok(state) => {
             tracing::info!(
                 target: "vitaslop::status",
@@ -865,12 +984,43 @@ pub(in crate::vita) fn savedata_dialog_init(ctx: &mut GuestCtx, st: &mut VitaSta
 
 /// Overall status: RUNNING while pages are being worked through, FINISHED once a
 /// canceled page's span elapses or Finish's closing span does.
-fn savedata_dialog_status(st: &VitaState) -> i32 {
+fn savedata_dialog_poll(st: &mut VitaState) {
+    if !st.savedata_dialog.awaiting_answer {
+        return;
+    }
+    let Some(answer) = st.world.poll_savedata_dialog() else {
+        return;
+    };
+    match answer {
+        crate::world::SaveDataDialogAnswer::Selected(slot_id)
+            if st
+                .savedata_dialog
+                .choices
+                .iter()
+                .any(|choice| choice.id == slot_id) =>
+        {
+            st.savedata_dialog.slot_id = slot_id;
+            st.savedata_dialog.result = DIALOG_RESULT_OK;
+            st.savedata_dialog.button = 1;
+        }
+        _ => {
+            st.savedata_dialog.slot_id = -1;
+            st.savedata_dialog.result = DIALOG_RESULT_USER_CANCELED;
+            st.savedata_dialog.button = 0;
+        }
+    }
+    st.savedata_dialog.awaiting_answer = false;
+    st.savedata_dialog.forced_finished = true;
+}
+
+fn savedata_dialog_status(st: &mut VitaState) -> i32 {
     if !dialog_is_open(st, DialogFamily::SaveData) {
         return DIALOG_STATUS_NONE;
     }
-    let span_done =
-        st.savedata_dialog.forced_finished || dialog_finished(st, DialogFamily::SaveData as usize);
+    savedata_dialog_poll(st);
+    let span_done = !st.savedata_dialog.awaiting_answer
+        && (st.savedata_dialog.forced_finished
+            || dialog_finished(st, DialogFamily::SaveData as usize));
     if span_done && (st.savedata_dialog.finishing || st.savedata_dialog.result != DIALOG_RESULT_OK)
     {
         DIALOG_STATUS_FINISHED
@@ -881,11 +1031,14 @@ fn savedata_dialog_status(st: &VitaState) -> i32 {
 
 /// Sub-status: the current page's completion, NONE once the dialog overall is
 /// finished or closed.
-fn savedata_dialog_sub_status(st: &VitaState) -> i32 {
+fn savedata_dialog_sub_status(st: &mut VitaState) -> i32 {
     if savedata_dialog_status(st) != DIALOG_STATUS_RUNNING {
         return DIALOG_STATUS_NONE;
     }
-    if st.savedata_dialog.forced_finished || dialog_finished(st, DialogFamily::SaveData as usize) {
+    if !st.savedata_dialog.awaiting_answer
+        && (st.savedata_dialog.forced_finished
+            || dialog_finished(st, DialogFamily::SaveData as usize))
+    {
         DIALOG_STATUS_FINISHED
     } else {
         DIALOG_STATUS_RUNNING
@@ -960,7 +1113,8 @@ pub(in crate::vita) fn savedata_dialog_continue(ctx: &mut GuestCtx, st: &mut Vit
         ctx.ret(DIALOG_ERROR_NOT_FINISHED);
         return;
     }
-    match savedata_dialog_parse(ctx, param, &st.savedata_dialog.clone()) {
+    let _ = st.world.poll_savedata_dialog();
+    match savedata_dialog_parse(ctx, st, param, &st.savedata_dialog.clone()) {
         Ok(state) => {
             st.savedata_dialog = state;
             dialog_open(st, DialogFamily::SaveData);
@@ -1000,6 +1154,11 @@ pub(in crate::vita) fn savedata_dialog_sub_close(ctx: &mut GuestCtx, st: &mut Vi
         ctx.ret(DIALOG_ERROR_NOT_RUNNING);
         return;
     }
+    let _ = st.world.poll_savedata_dialog();
+    if st.savedata_dialog.awaiting_answer {
+        st.savedata_dialog.slot_id = -1;
+    }
+    st.savedata_dialog.awaiting_answer = false;
     st.savedata_dialog.result = DIALOG_RESULT_OK;
     st.savedata_dialog.button = 0;
     st.savedata_dialog.forced_finished = true;
@@ -1013,6 +1172,11 @@ pub(in crate::vita) fn savedata_dialog_abort(ctx: &mut GuestCtx, st: &mut VitaSt
         ctx.ret(DIALOG_ERROR_NOT_IN_USE);
         return;
     }
+    let _ = st.world.poll_savedata_dialog();
+    if st.savedata_dialog.awaiting_answer {
+        st.savedata_dialog.slot_id = -1;
+    }
+    st.savedata_dialog.awaiting_answer = false;
     st.savedata_dialog.result = DIALOG_RESULT_ABORTED;
     st.savedata_dialog.button = 0;
     st.savedata_dialog.finishing = true;
@@ -1031,6 +1195,11 @@ pub(in crate::vita) fn savedata_dialog_term(ctx: &mut GuestCtx, st: &mut VitaSta
         return;
     }
     st.open_dialogs &= !(1 << DialogFamily::SaveData as u32);
+    let sessions = st.savedata_dialog.sessions;
+    st.savedata_dialog = SaveDataDialogState {
+        sessions,
+        ..SaveDataDialogState::default()
+    };
     ctx.ret(0);
 }
 
@@ -1301,6 +1470,14 @@ mod unnamed_terms_dialog_tests {
         put32(b, sub_off, 0x200);
         match mode {
             1 => put32(b, 0x200, 7),
+            2 => {
+                put32(b, 0x200, 0x280);
+                put32(b, 0x204, 2);
+                put32(b, 0x208, 8);
+                put32(b, 0x20C, 7);
+                put32(b, 0x280, 3);
+                put32(b, 0x290, 7);
+            }
             3 | 4 => {
                 put32(b, 0x200, kind);
                 put32(b, 0x208, 7);
@@ -1429,8 +1606,74 @@ mod unnamed_terms_dialog_tests {
         assert_eq!(call(&mut st, &mut b, sv::SAVEDATA_DIALOG_GET_STATUS, 0), 0);
     }
 
+    #[test]
+    fn savedata_list_waits_for_the_person_and_reports_the_choice() {
+        let answer = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut st = VitaState::new(
+            0,
+            0x800,
+            Box::new(Answering(Default::default(), answer.clone())),
+        );
+        let mut b = vec![0u8; 0x800];
+        write_savedata_param(&mut b, 2, 0);
+        let mut stored = vec![0u8; 880];
+        for (i, unit) in "Chapter One".encode_utf16().enumerate() {
+            stored[4 + i * 2..6 + i * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        for (i, unit) in "Hard mode".encode_utf16().enumerate() {
+            stored[68 + i * 2..70 + i * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        st.savedata_slot_put("savedata0:", 3, stored);
+        put32(&mut b, 0x29C, 0x2C0);
+        put32(&mut b, 0x2C0, 0x2D0);
+        for (i, unit) in "New Game".encode_utf16().enumerate() {
+            b[0x2D0 + i * 2..0x2D2 + i * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(call(&mut st, &mut b, sv::SAVEDATA_DIALOG_INIT, 0x100), 0);
+        assert!(st.savedata_dialog.awaiting_answer());
+        assert_eq!(st.savedata_dialog.choices().len(), 2);
+        assert_eq!(st.savedata_dialog.choices()[0].title, "Chapter One");
+        assert_eq!(st.savedata_dialog.choices()[0].subtitle, "Hard mode");
+        assert!(st.savedata_dialog.choices()[0].exists);
+        assert_eq!(st.savedata_dialog.choices()[1].title, "New Game");
+        assert!(!st.savedata_dialog.choices()[1].exists);
+        assert_eq!(
+            call(&mut st, &mut b, sv::SAVEDATA_DIALOG_GET_STATUS, 0),
+            1,
+            "overall RUNNING while choosing"
+        );
+        assert_eq!(
+            call(&mut st, &mut b, sv::SAVEDATA_DIALOG_GET_SUB_STATUS, 0),
+            1,
+            "page RUNNING while choosing"
+        );
+        assert_eq!(
+            call(&mut st, &mut b, sv::SAVEDATA_DIALOG_GET_RESULT, 0x300),
+            0x8002_0410,
+            "no result before the choice"
+        );
+        *answer.lock().unwrap() = Some(crate::world::SaveDataDialogAnswer::Selected(3));
+        assert_eq!(
+            call(&mut st, &mut b, sv::SAVEDATA_DIALOG_GET_SUB_STATUS, 0),
+            2,
+            "page finishes on the choice"
+        );
+        assert_eq!(
+            call(&mut st, &mut b, sv::SAVEDATA_DIALOG_GET_RESULT, 0x300),
+            0
+        );
+        assert_eq!(
+            (get32(&b, 0x304), get32(&b, 0x308), get32(&b, 0x30C)),
+            (0, 1, 3),
+            "OK, OK button, chosen slot"
+        );
+    }
+
     /// A world whose person answers only when the test says so.
-    struct Answering(std::sync::Arc<std::sync::Mutex<Option<crate::world::ImeDialogAnswer>>>);
+    struct Answering(
+        std::sync::Arc<std::sync::Mutex<Option<crate::world::ImeDialogAnswer>>>,
+        std::sync::Arc<std::sync::Mutex<Option<crate::world::SaveDataDialogAnswer>>>,
+    );
     impl crate::world::World for Answering {
         fn monotonic_us(&mut self) -> u64 {
             0
@@ -1445,6 +1688,9 @@ mod unnamed_terms_dialog_tests {
         fn poll_ime_dialog(&mut self) -> Option<crate::world::ImeDialogAnswer> {
             self.0.lock().unwrap().take()
         }
+        fn poll_savedata_dialog(&mut self) -> Option<crate::world::SaveDataDialogAnswer> {
+            self.1.lock().unwrap().take()
+        }
     }
 
     /// A SceImeDialogParam at 0x100 naming the input buffer at 0x300.
@@ -1457,7 +1703,11 @@ mod unnamed_terms_dialog_tests {
     #[test]
     fn ime_dialog_holds_running_until_the_person_answers() {
         let answer = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let mut st = VitaState::new(0, 0x800, Box::new(Answering(answer.clone())));
+        let mut st = VitaState::new(
+            0,
+            0x800,
+            Box::new(Answering(answer.clone(), Default::default())),
+        );
         st.set_preemptive(true);
         let mut b = vec![0u8; 0x800];
         write_ime_dialog_param(&mut b, 4);
@@ -1504,7 +1754,11 @@ mod unnamed_terms_dialog_tests {
     #[test]
     fn ime_dialog_cancel_and_abort_report_their_own_results() {
         let answer = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let mut st = VitaState::new(0, 0x800, Box::new(Answering(answer.clone())));
+        let mut st = VitaState::new(
+            0,
+            0x800,
+            Box::new(Answering(answer.clone(), Default::default())),
+        );
         let mut b = vec![0xAAu8; 0x800];
         write_ime_dialog_param(&mut b, 8);
         assert_eq!(call(&mut st, &mut b, sv::IME_DIALOG_INIT, 0x100), 0);

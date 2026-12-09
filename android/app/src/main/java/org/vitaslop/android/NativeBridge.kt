@@ -91,6 +91,12 @@ object NativeBridge {
      */
     external fun nativeImeCancel(generation: Int)
 
+    /** Open save-data slot list as JSON, empty while none is waiting. */
+    external fun nativeSaveDataDialogRequest(): String
+
+    /** Select [slotId] for save-data dialog [generation], or cancel with -1. */
+    external fun nativeSaveDataDialogAnswer(generation: Int, slotId: Int)
+
     /** Pause the guest and flush saves. */
     external fun nativePause()
 
