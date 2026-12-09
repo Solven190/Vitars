@@ -430,9 +430,11 @@ fn boot_content(files_dir: &str, game_dir: &str) -> (BootContent, String) {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let root = std::path::Path::new(files_dir);
-    import::recover_parent(&root.join("patch"), "update.json");
-    import::recover_parent(&root.join("repatch"), "repatch.json");
-    import::recover_parent(&root.join("addons").join(&title_id), "addon.json");
+    import::recover_parents_if_idle(&[
+        (&root.join("patch"), "update.json"),
+        (&root.join("repatch"), "repatch.json"),
+        (&root.join("addons").join(&title_id), "addon.json"),
+    ]);
     let update = root.join("patch").join(&title_id);
     let repatch = root.join("repatch").join(&title_id);
     let mut suffix = String::new();

@@ -31,6 +31,7 @@
     <string name="cancel">إلغاء</string>
     <string name="remove">حذف</string>
     <string name="remove_confirm">حذف هذه اللعبة من المكتبة؟ الحفظ يبقى.</string>
+    <string name="remove_failed">تعذر حذف هذه اللعبة بالكامل.</string>
     <string name="saves">الحفظ</string>
     <string name="addons">الإضافات</string>
     <string name="repatch">rePatch</string>

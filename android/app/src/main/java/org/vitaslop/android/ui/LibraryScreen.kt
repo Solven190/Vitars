@@ -117,6 +117,7 @@ fun LibraryScreen(
     }
     var query by remember { mutableStateOf("") }
     var toRemove by remember { mutableStateOf<TitleInfo?>(null) }
+    var removeFailed by remember { mutableStateOf(false) }
     var menuTitle by remember { mutableStateOf<TitleInfo?>(null) }
     val anchorBounds = remember { mutableStateMapOf<String, Rect>() }
     val uiPrefs = remember { uiPrefsStore.load() }
@@ -343,7 +344,7 @@ fun LibraryScreen(
                         label = stringResource(R.string.remove),
                         icon = Icons.Filled.Delete,
                         destructive = true,
-                        onClick = { menuTitle = null; toRemove = menu }
+                        onClick = { menuTitle = null; removeFailed = false; toRemove = menu }
                     )
                 }
             }
@@ -351,7 +352,7 @@ fun LibraryScreen(
     }
     val removing = toRemove
     if (removing != null) {
-        GlassDialogPanel(onDismissRequest = { toRemove = null }) {
+        GlassDialogPanel(onDismissRequest = { toRemove = null; removeFailed = false }) {
             Column(modifier = Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
                     stringResource(R.string.remove),
@@ -361,19 +362,33 @@ fun LibraryScreen(
                     modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp)
                 )
                 Text(stringResource(R.string.remove_confirm), style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+                if (removeFailed) {
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Text(
+                        stringResource(R.string.remove_failed),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = scheme.error,
+                        textAlign = TextAlign.Center
+                    )
+                }
                 Spacer(modifier = Modifier.height(16.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = {
-                            store.removeTitle(removing.titleId)
-                            titles = store.listTitles()
-                            toRemove = null
+                            try {
+                                store.removeTitle(removing.titleId)
+                                titles = store.listTitles()
+                                toRemove = null
+                                removeFailed = false
+                            } catch (e: Exception) {
+                                removeFailed = true
+                            }
                         },
                         modifier = Modifier.height(48.dp).weight(1f),
                         shape = RoundedCornerShape(24.dp)
                     ) { Text(stringResource(R.string.remove)) }
                     TextButton(
-                        onClick = { toRemove = null },
+                        onClick = { toRemove = null; removeFailed = false },
                         modifier = Modifier.height(48.dp).weight(1f),
                         shape = RoundedCornerShape(24.dp)
                     ) { Text(stringResource(R.string.cancel)) }

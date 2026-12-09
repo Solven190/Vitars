@@ -13,6 +13,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.RandomAccessFile
+import java.nio.file.Files
 import java.util.zip.ZipEntry
 import java.util.zip.ZipException
 import java.util.zip.ZipFile
@@ -259,12 +260,49 @@ class LibraryStore(private val filesDir: File) {
     private fun contentDir(rootName: String, titleId: String): File {
         requireValidTitleId(titleId)
         val root = File(filesDir, rootName)
+        requireNoSymlink(root)
         if (!root.exists()) root.mkdirs()
         val dir = File(root, titleId)
+        requireNoSymlink(dir)
         if (!dir.exists()) dir.mkdirs()
         if (!dir.isDirectory || dir.canonicalFile.parentFile != root.canonicalFile) {
             throw IOException("content directory is outside its folder")
         }
+        return dir
+    }
+
+    // A symlinked component would send a write or a recursive delete
+    // outside the content folder, so it is refused before either.
+    private fun requireNoSymlink(file: File) {
+        if (Files.isSymbolicLink(file.toPath())) {
+            throw IOException("content path is a symlink: ${file.name}")
+        }
+    }
+
+    // The whole tree, for a recursive delete: a link inside it is refused
+    // before anything is removed, never followed into its target.
+    private fun requireNoSymlinkTree(dir: File) {
+        requireNoSymlink(dir)
+        if (!dir.isDirectory) return
+        val stack = ArrayDeque<File>()
+        stack.add(dir)
+        while (stack.isNotEmpty()) {
+            val children = stack.removeLast().listFiles()
+                ?: throw IOException("cannot read content folder")
+            for (child in children) {
+                requireNoSymlink(child)
+                if (child.isDirectory) stack.add(child)
+            }
+        }
+    }
+
+    // Existing content folder for a title, with no symlinked component.
+    private fun checkedContentDir(rootName: String, titleId: String): File {
+        requireValidTitleId(titleId)
+        val root = File(filesDir, rootName)
+        requireNoSymlink(root)
+        val dir = File(root, titleId)
+        requireNoSymlink(dir)
         return dir
     }
 
@@ -285,15 +323,20 @@ class LibraryStore(private val filesDir: File) {
 
     fun setAddonEnabled(titleId: String, dirName: String, enabled: Boolean) {
         require(dirName.length == 16 && dirName.all { it.isLetterOrDigit() && it.code < 128 })
+        val dir = File(contentDir("addons", titleId), dirName)
+        requireNoSymlink(dir)
+        val file = File(dir, "addon.json")
+        requireNoSymlink(file)
+        requireNoSymlink(File(dir, "addon.json.tmp"))
         val addon = listAddons(titleId).firstOrNull { it.dir == dirName }
             ?: throw IOException("add-on not found")
-        val file = File(File(contentDir("addons", titleId), dirName), "addon.json")
         writeTextAtomic(file, gson.toJson(addon.copy(disabled = !enabled)))
     }
 
     fun removeAddon(titleId: String, dirName: String) {
         require(dirName.length == 16 && dirName.all { it.isLetterOrDigit() && it.code < 128 })
         val dir = File(contentDir("addons", titleId), dirName)
+        requireNoSymlinkTree(dir)
         if (dir.exists() && !dir.deleteRecursively()) throw IOException("cannot remove add-on")
     }
 
@@ -309,17 +352,17 @@ class LibraryStore(private val filesDir: File) {
     }
 
     fun setUpdateEnabled(titleId: String, enabled: Boolean) {
-        requireValidTitleId(titleId)
+        val dir = checkedContentDir("patch", titleId)
+        val file = File(dir, "update.json")
+        requireNoSymlink(file)
+        requireNoSymlink(File(dir, "update.json.tmp"))
         val info = updateInfo(titleId) ?: throw IOException("update not found")
-        writeTextAtomic(
-            File(File(File(filesDir, "patch"), titleId), "update.json"),
-            gson.toJson(info.copy(disabled = !enabled))
-        )
+        writeTextAtomic(file, gson.toJson(info.copy(disabled = !enabled)))
     }
 
     fun removeUpdate(titleId: String) {
-        requireValidTitleId(titleId)
-        val dir = File(File(filesDir, "patch"), titleId)
+        val dir = checkedContentDir("patch", titleId)
+        requireNoSymlinkTree(dir)
         if (dir.exists() && !dir.deleteRecursively()) throw IOException("cannot remove update")
     }
 
@@ -335,27 +378,33 @@ class LibraryStore(private val filesDir: File) {
     }
 
     fun setRepatchEnabled(titleId: String, enabled: Boolean) {
-        requireValidTitleId(titleId)
+        val dir = checkedContentDir("repatch", titleId)
+        val file = File(dir, "repatch.json")
+        requireNoSymlink(file)
+        requireNoSymlink(File(dir, "repatch.json.tmp"))
         val info = repatchInfo(titleId) ?: throw IOException("rePatch not found")
-        writeTextAtomic(
-            File(File(File(filesDir, "repatch"), titleId), "repatch.json"),
-            gson.toJson(info.copy(disabled = !enabled))
-        )
+        writeTextAtomic(file, gson.toJson(info.copy(disabled = !enabled)))
     }
 
     fun removeRepatch(titleId: String) {
-        requireValidTitleId(titleId)
-        val dir = File(File(filesDir, "repatch"), titleId)
+        val dir = checkedContentDir("repatch", titleId)
+        requireNoSymlinkTree(dir)
         if (dir.exists() && !dir.deleteRecursively()) throw IOException("cannot remove rePatch")
     }
 
     fun removeTitle(titleId: String) {
         requireValidTitleId(titleId)
-        gameDir(titleId).deleteRecursively()
-        File(File(filesDir, "addons"), titleId).deleteRecursively()
-        File(File(filesDir, "patch"), titleId).deleteRecursively()
-        File(File(filesDir, "repatch"), titleId).deleteRecursively()
-        File(filesDir, "titles/$titleId.json").delete()
+        val dirs = listOf("library", "addons", "patch", "repatch")
+            .map { checkedContentDir(it, titleId) }
+        requireNoSymlink(File(filesDir, "titles"))
+        for (dir in dirs) requireNoSymlinkTree(dir)
+        var removed = true
+        for (dir in dirs) {
+            if (dir.exists() && !dir.deleteRecursively()) removed = false
+        }
+        val titleFile = File(filesDir, "titles/$titleId.json")
+        if (titleFile.exists() && !titleFile.delete()) removed = false
+        if (!removed) throw IOException("cannot remove title")
     }
 }
 

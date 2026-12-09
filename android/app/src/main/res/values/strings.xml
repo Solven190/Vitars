@@ -31,6 +31,7 @@
     <string name="cancel">Cancel</string>
     <string name="remove">Remove</string>
     <string name="remove_confirm">Remove this game from the library? Saves are kept.</string>
+    <string name="remove_failed">Could not remove this game completely.</string>
     <string name="saves">Saves</string>
     <string name="addons">Add-ons</string>
     <string name="repatch">rePatch</string>

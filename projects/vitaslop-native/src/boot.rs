@@ -184,31 +184,41 @@ pub fn boot_retail_exec_content(
             env.state.set_file_backing(Box::new(backing));
         }
     }
-    let enabled_addons: Vec<&str> = overlays
-        .iter()
-        .filter(|o| o.addons_only)
-        .flat_map(|o| o.addcont.iter().map(|(name, _)| name.as_str()))
-        .collect();
-    for overlay in &overlays {
-        for (name, files) in &overlay.addcont {
-            // rePatch addcont only lays over an installed, enabled add-on.
-            let canonical = if overlay.addons_only {
-                Some(name.as_str())
-            } else {
-                enabled_addons
-                    .iter()
-                    .copied()
-                    .find(|enabled| enabled.eq_ignore_ascii_case(name))
-            };
-            let Some(canonical) = canonical else { continue };
-            env.state
-                .add_addcont(canonical, Box::new(DumpBacking::new(files.clone())));
-        }
+    for (name, files) in addcont_mounts(&overlays) {
+        env.state
+            .add_addcont(name, Box::new(DumpBacking::new(files.clone())));
     }
     let (sched, _stubs) =
         ThreadedScheduler::from_linked_with_cache(&linked, env, quantum_fuel, cache)
             .map_err(|e| format!("scheduler: {e:?}"))?;
     Ok(sched)
+}
+
+/// Add-on mounts in serving order: a rePatch addcont directory is present in
+/// its own right, ahead of an installed add-on of the same name, whose own
+/// spelling it then takes. No other add-on gains presence from it.
+fn addcont_mounts(overlays: &[ContentOverlay]) -> Vec<(&str, &Vec<(String, PathBuf)>)> {
+    let installed: Vec<&str> = overlays
+        .iter()
+        .filter(|o| o.addons_only)
+        .flat_map(|o| o.addcont.iter().map(|(name, _)| name.as_str()))
+        .collect();
+    let mut mounts = Vec::new();
+    for overlay in overlays {
+        for (name, files) in &overlay.addcont {
+            let canonical = if overlay.addons_only {
+                name.as_str()
+            } else {
+                installed
+                    .iter()
+                    .copied()
+                    .find(|enabled| enabled.eq_ignore_ascii_case(name))
+                    .unwrap_or(name.as_str())
+            };
+            mounts.push((canonical, files));
+        }
+    }
+    mounts
 }
 
 fn read_record(dir: &Path, record: &str) -> Result<serde_json::Value, String> {
@@ -246,6 +256,19 @@ fn record_strings(dir: &Path, record: &str, field: &str) -> Result<Vec<String>, 
 }
 
 fn walk_files(root: &Path, prefix: &str) -> Result<Vec<(String, PathBuf)>, String> {
+    // A half of an overlay the import never wrote is empty, not an error:
+    // an addcont-only overlay has no app/, and the reverse holds too.
+    match std::fs::symlink_metadata(root) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!("content {}: symlinks are refused", root.display()));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!("content {}: not a directory", root.display()));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("content {}: {e}", root.display())),
+    }
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut stack = vec![root.to_path_buf()];
@@ -555,6 +578,55 @@ mod tests {
         assert_eq!(overlays[1].addcont[0].0, "LABEL01234567890");
         assert_eq!(overlays[2].addcont[0].0, "LABEL01234567890");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn addcont_only_repatch_without_app_dir_loads_and_is_present() {
+        let root = temp_dir("addcont-only");
+        let repatch = root.join("repatch/ABCD12345");
+        std::fs::create_dir_all(repatch.join("addcont/LABEL01234567890")).unwrap();
+        std::fs::write(repatch.join("addcont/LABEL01234567890/x.bin"), b"overlay").unwrap();
+        std::fs::write(
+            repatch.join("repatch.json"),
+            "{\"disabled\":false,\"code\":[],\"addcont\":[\"LABEL01234567890\",\"MISSING000000001\"]}",
+        )
+        .unwrap();
+
+        let overlays = load_content(Some(&BootContent {
+            title_id: "ABCD12345".into(),
+            repatch: Some(repatch),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(overlays.len(), 1);
+        assert!(overlays[0].app_files.is_empty(), "no app/ is empty");
+        assert_eq!(overlays[0].addcont[0].1.len(), 1);
+        assert!(
+            overlays[0].addcont[1].1.is_empty(),
+            "a listed addcont directory that is absent is empty"
+        );
+        // Present in its own right: no installed add-on backs either name,
+        // and no other name appears.
+        let mounts: Vec<&str> = addcont_mounts(&overlays).iter().map(|(n, _)| *n).collect();
+        assert_eq!(mounts, ["LABEL01234567890", "MISSING000000001"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn repatch_addcont_takes_installed_spelling_and_serves_first() {
+        let overlay = |addons_only: bool, name: &str| ContentOverlay {
+            addons_only,
+            content_id: String::new(),
+            app_files: Vec::new(),
+            addcont: vec![(name.to_string(), Vec::new())],
+            code: Vec::new(),
+        };
+        let overlays = vec![
+            overlay(false, "label01234567890"),
+            overlay(true, "LABEL01234567890"),
+        ];
+        let mounts: Vec<&str> = addcont_mounts(&overlays).iter().map(|(n, _)| *n).collect();
+        assert_eq!(mounts, ["LABEL01234567890", "LABEL01234567890"]);
     }
 
     #[test]

@@ -481,13 +481,20 @@ pub fn import(
 }
 
 /// Read an overlay's executables back out of storage: `read(stored path)` for each of
-/// `code` (the record's list), as modules [`apply_code`] takes.
+/// `code` (the record's list), as modules [`apply_code`] takes. The record is
+/// stored data, not trusted input: every entry must be a plain relative code
+/// path before anything is read for it.
 pub fn read_code(
     code: &[String],
     mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<GameModule>, String> {
     code.iter()
         .map(|p| {
+            crate::validate_relative_path(p)
+                .map_err(|_| format!("rePatch code path {p:?} is not a relative path"))?;
+            if !is_code_path(p) {
+                return Err(format!("rePatch code path {p:?} is not an executable path"));
+            }
             Ok(GameModule {
                 path: p.to_ascii_lowercase(),
                 elf: read(&Target::App(p.clone()).stored())?,
@@ -765,6 +772,29 @@ mod tests {
         assert!(!is_code_path("data/eboot.bin"));
         assert!(!is_code_path("sce_module/sub/libfoo.suprx"));
         assert!(!is_code_path("sce_sys/param.sfo"));
+    }
+
+    #[test]
+    fn stored_code_paths_are_validated_before_any_read() {
+        for path in [
+            "../evil.self",
+            "sce_module/../../evil.suprx",
+            "/eboot.bin",
+            "data/eboot.bin",
+            "sce_sys/param.sfo",
+            "sce_module\\libx.suprx",
+            "",
+        ] {
+            let read =
+                |_: &str| -> Result<Vec<u8>, String> { panic!("nothing may be read for {path:?}") };
+            assert!(read_code(&p(&[path]), read).is_err(), "{path:?}");
+        }
+        let code = read_code(&p(&["EBOOT.BIN", "sce_module/libx.suprx"]), |stored| {
+            Ok(stored.as_bytes().to_vec())
+        })
+        .unwrap();
+        assert_eq!(code[0].path, "eboot.bin");
+        assert_eq!(code[1].elf, b"app/sce_module/libx.suprx");
     }
 
     #[test]

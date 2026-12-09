@@ -39,17 +39,23 @@ impl ImportControl {
     }
 
     fn claim(&self) -> Result<ImportClaim<'_>, String> {
-        if self
-            .active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err("another import is already running".into());
-        }
+        let claim = self
+            .try_claim()
+            .ok_or_else(|| "another import is already running".to_string())?;
         self.done.store(0, Ordering::Release);
         self.total.store(0, Ordering::Release);
         self.stage.store(0, Ordering::Release);
-        Ok(ImportClaim { control: self })
+        Ok(claim)
+    }
+
+    /// The single-flight slot without touching progress: recovery borrows it
+    /// so an import cannot start under it, and an import already holding it
+    /// is never raced.
+    fn try_claim(&self) -> Option<ImportClaim<'_>> {
+        self.active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| ImportClaim { control: self })
     }
 
     fn check(&self) -> Result<(), Error> {
@@ -456,8 +462,27 @@ fn recover_library(library_root: &Path) {
     }
 }
 
-/// Recover any content swap below `parent`.
-pub(crate) fn recover_parent(parent: &Path, marker: &str) {
+/// Recover content swaps below each parent, unless an import is running:
+/// its staging and swap folders are live work, not orphans. Skipped
+/// recovery is not lost; the next boot or content import runs it once the
+/// slot is free. Returns whether recovery ran.
+pub(crate) fn recover_parents_if_idle(parents: &[(&Path, &str)]) -> bool {
+    recover_parents_if_idle_with(control(), parents)
+}
+
+fn recover_parents_if_idle_with(control: &ImportControl, parents: &[(&Path, &str)]) -> bool {
+    let Some(_claim) = control.try_claim() else {
+        return false;
+    };
+    for (parent, marker) in parents {
+        recover_parent(parent, marker);
+    }
+    true
+}
+
+/// Recover any content swap below `parent`. The caller holds the import
+/// claim, or recovery would race the import that does.
+fn recover_parent(parent: &Path, marker: &str) {
     let Ok(entries) = fs::read_dir(parent) else {
         return;
     };
@@ -1251,6 +1276,37 @@ mod tests {
         assert!(!root.join(".ABCD12345.importing").exists());
         assert!(version_key("01.10") > version_key("01.02"));
         assert!(version_key("1.0-beta").is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_skips_a_running_import_then_runs_when_idle() {
+        let root = temp_dir("recover-race");
+        let old = root.join(".ABCD12345.old");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("update.json"), "{}").unwrap();
+        fs::create_dir_all(root.join(".ABCD12345.importing")).unwrap();
+
+        let control = ImportControl::new();
+        let claim = control.claim().unwrap();
+        assert!(!recover_parents_if_idle_with(
+            &control,
+            &[(&root, "update.json")]
+        ));
+        assert!(
+            root.join(".ABCD12345.importing").exists(),
+            "staging untouched"
+        );
+        assert!(old.exists(), "swap folder untouched");
+        assert!(!root.join("ABCD12345").exists());
+        drop(claim);
+
+        assert!(recover_parents_if_idle_with(
+            &control,
+            &[(&root, "update.json")]
+        ));
+        assert!(root.join("ABCD12345/update.json").exists());
+        assert!(!root.join(".ABCD12345.importing").exists());
         let _ = fs::remove_dir_all(root);
     }
 
