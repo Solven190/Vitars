@@ -1393,16 +1393,24 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                         .collect();
                     (h.sync_dump(), orphans)
                 };
+                // Through tracing, not stderr: on Android stderr reaches no log the
+                // person can share, so this dump - the whole diagnosis - was lost
+                // exactly where it was needed.
                 if orphans.is_empty() {
-                    eprintln!(
-                        "DEADLOCK: {} thread(s) blocked with no timeout and no pending I/O,                          so nothing can wake them: {blocked:?}
-{dump}",
+                    tracing::error!(
+                        target: "vitaslop::fault",
+                        "DEADLOCK: {} thread(s) blocked with no timeout and no pending I/O, \
+                         so nothing can wake them: {blocked:?}\n{dump}",
                         blocked.len()
                     );
                 } else {
-                    eprintln!(
-                        "LOST WAKEUP (reported as a deadlock): {} of {} blocked thread(s) have                          NO wait record in the host - nothing is waiting on them, so no signal,                          timeout or I/O completion can ever name them. This is an emulator bug,                          not a guest deadlock. Orphaned: {orphans:x?}; all blocked:                          {blocked:?}
-{dump}",
+                    tracing::error!(
+                        target: "vitaslop::fault",
+                        "LOST WAKEUP (reported as a deadlock): {} of {} blocked thread(s) have \
+                         NO wait record in the host - nothing is waiting on them, so no signal, \
+                         timeout or I/O completion can ever name them. This is an emulator bug, \
+                         not a guest deadlock. Orphaned: {orphans:x?}; all blocked: \
+                         {blocked:?}\n{dump}",
                         orphans.len(),
                         blocked.len()
                     );

@@ -56,6 +56,18 @@ const RUN_CHUNK_ROUNDS: u64 = 1024;
 /// Wall-clock budget for one `nativeRunFrames` call.
 const RUN_CALL_BUDGET: Duration = Duration::from_millis(50);
 
+/// No display flip for this long while the guest runs is a stall worth one
+/// snapshot in the log: which threads hold the CPU and what the rest wait on.
+/// A title can load legitimately for minutes before its first flip, and from
+/// outside that is indistinguishable from a spin-wait on a flag nobody sets;
+/// the snapshot is what separates the two. Bounded: at most
+/// [`STALL_MAX_REPORTS`] per stall episode, at least [`STALL_REPEAT`] apart,
+/// each capped at [`STALL_MAX_LINES`] lines.
+const STALL_AFTER: Duration = Duration::from_secs(20);
+const STALL_REPEAT: Duration = Duration::from_secs(60);
+const STALL_MAX_REPORTS: u32 = 3;
+const STALL_MAX_LINES: usize = 80;
+
 /// Compile pool bounds.
 const COMPILE_WORKERS: usize = 4;
 const COMPILE_WORKER_STACK: usize = 32 * 1024 * 1024;
@@ -95,6 +107,14 @@ struct BridgeState {
     stop_requested: Arc<AtomicBool>,
     /// The run-end fault summary was already emitted for this boot.
     summary_emitted: bool,
+    /// Stall-snapshot tracking: the boot and flip count the current no-flip
+    /// episode belongs to, when it started, and how many snapshots it has
+    /// already produced. See [`STALL_AFTER`].
+    stall_epoch: u64,
+    stall_frame: u64,
+    stall_since: Option<Instant>,
+    stall_reports: u32,
+    stall_last_report: Option<Instant>,
 }
 
 impl Default for BridgeState {
@@ -119,6 +139,11 @@ impl Default for BridgeState {
             paused: Arc::new(AtomicBool::new(false)),
             stop_requested: Arc::new(AtomicBool::new(false)),
             summary_emitted: false,
+            stall_epoch: 0,
+            stall_frame: 0,
+            stall_since: None,
+            stall_reports: 0,
+            stall_last_report: None,
         }
     }
 }
@@ -278,6 +303,88 @@ fn emit_fault_summary(state: &mut BridgeState, sched: &ThreadedScheduler<VitaEnv
     }
     state.summary_emitted = true;
     tracing::error!(target: "vitaslop::fault", "{}", fault_summary(sched));
+}
+
+/// Whether a no-flip episode that began `episode` ago, with `reports`
+/// snapshots already taken and the last one `since_last` ago, earns another
+/// snapshot now. See [`STALL_AFTER`].
+fn stall_due(episode: Duration, reports: u32, since_last: Option<Duration>) -> bool {
+    episode >= STALL_AFTER
+        && reports < STALL_MAX_REPORTS
+        && since_last.is_none_or(|since| since >= STALL_REPEAT)
+}
+
+/// Start a fresh no-flip episode. Called on pause and resume as well as on
+/// boot and LoadExec: the run loop is not called while paused, so without
+/// this the paused span would count toward the stall.
+fn reset_stall(state: &mut BridgeState) {
+    state.stall_since = Some(Instant::now());
+    state.stall_reports = 0;
+    state.stall_last_report = None;
+}
+
+/// Track display-flip progress across run calls and, when the guest runs
+/// without flipping for [`STALL_AFTER`], log one bounded snapshot: flip
+/// count, rounds, thread census, who holds the CPU, and what every live
+/// thread waits on. Paused or stopped time does not count toward a stall,
+/// and a new boot or a new flip starts a fresh episode.
+fn note_flip_progress(
+    state: &mut BridgeState,
+    sched: &ThreadedScheduler<VitaEnv>,
+    epoch: u64,
+    running: bool,
+) {
+    let now = Instant::now();
+    let frames = sched.frames();
+    if state.stall_epoch != epoch || state.stall_frame != frames || !running {
+        state.stall_epoch = epoch;
+        state.stall_frame = frames;
+        reset_stall(state);
+        return;
+    }
+    let Some(since) = state.stall_since else {
+        state.stall_since = Some(now);
+        return;
+    };
+    let since_last = state
+        .stall_last_report
+        .map(|last| now.saturating_duration_since(last));
+    if !stall_due(
+        now.saturating_duration_since(since),
+        state.stall_reports,
+        since_last,
+    ) {
+        return;
+    }
+    state.stall_reports += 1;
+    state.stall_last_report = Some(now);
+    let (live, finished) = sched.thread_census();
+    let mut lines: Vec<String> = vec![format!(
+        "stall snapshot {} of {STALL_MAX_REPORTS}: no display flip for {}s at frame \
+         {frames}, {} rounds, {live} live / {finished} finished threads, {} guest \
+         instructions retired",
+        state.stall_reports,
+        now.saturating_duration_since(since).as_secs(),
+        sched.rounds_total(),
+        sched.arm_report(),
+    )];
+    let share = sched.cpu_share_report();
+    let dump = sched.host().state.debug_sync_dump();
+    let total = 1 + share.lines().count() + dump.lines().count();
+    lines.extend(
+        share
+            .lines()
+            .chain(dump.lines())
+            .take(STALL_MAX_LINES - 2)
+            .map(|line| line.chars().take(300).collect()),
+    );
+    if total > STALL_MAX_LINES - 1 {
+        lines.push(format!(
+            "... {} further lines omitted",
+            total - (STALL_MAX_LINES - 1)
+        ));
+    }
+    tracing::warn!(target: "vitaslop::status", "{}", lines.join("\n"));
 }
 
 /// Run a JNI body, turning a panic into `default` plus a recorded error
@@ -512,6 +619,7 @@ fn native_boot(
         state.paused.store(false, Ordering::Release);
         state.stop_requested.store(false, Ordering::Release);
         state.summary_emitted = false;
+        reset_stall(&mut state);
         state.booting.store(true, Ordering::Release);
     }
     let _booting = ClearBootingOnDrop(lock_bridge().booting.clone());
@@ -765,6 +873,16 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
             }
         }
     };
+    {
+        let mut state = lock_bridge();
+        if state.boot_epoch == epoch {
+            let running = matches!(report, RunReport::RoundLimit)
+                && !paused.load(Ordering::Acquire)
+                && !stop_requested.load(Ordering::Acquire);
+            let sched = sched.lock().unwrap_or_else(|e| e.into_inner());
+            note_flip_progress(&mut state, &sched, epoch, running);
+        }
+    }
     let load_exec = {
         let mut state = lock_bridge();
         // Orphaned scheduler; drop without touching state.
@@ -831,6 +949,7 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
         let renderer = state.renderer.clone();
         state.booting.store(true, Ordering::Release);
         state.summary_emitted = false;
+        reset_stall(&mut state);
         Some((
             path, game_dir, save_root, files_dir, input, audio_ring, renderer,
         ))
@@ -1706,6 +1825,7 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePause
 fn native_pause() {
     let mut state = lock_bridge();
     state.paused.store(true, Ordering::Release);
+    reset_stall(&mut state);
     let BridgeState { sched, save, .. } = &mut *state;
     if let Some(sched) = sched.as_ref() {
         let mut sched = sched.lock().unwrap_or_else(|e| e.into_inner());
@@ -1730,8 +1850,9 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeResum
 }
 
 fn native_resume() {
-    let state = lock_bridge();
+    let mut state = lock_bridge();
     state.paused.store(false, Ordering::Release);
+    reset_stall(&mut state);
     if let Some(sched) = state.sched.as_ref() {
         sched
             .lock()
@@ -2113,4 +2234,26 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeClear
     _class: JClass,
 ) {
     guard("nativeClearImportCancel", (), import::clear_import_cancel);
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_waits_for_the_stall_and_stays_bounded() {
+        assert!(!stall_due(Duration::from_secs(19), 0, None));
+        assert!(stall_due(STALL_AFTER, 0, None));
+        assert!(!stall_due(
+            Duration::from_secs(120),
+            1,
+            Some(Duration::from_secs(59))
+        ));
+        assert!(stall_due(Duration::from_secs(120), 1, Some(STALL_REPEAT)));
+        assert!(!stall_due(
+            Duration::from_secs(600),
+            STALL_MAX_REPORTS,
+            Some(Duration::from_secs(600))
+        ));
+    }
 }
