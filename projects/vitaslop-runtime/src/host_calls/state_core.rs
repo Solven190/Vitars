@@ -78,6 +78,7 @@ impl VitaState {
             sync: SyncObjects::default(),
             timers: KernelTimers::default(),
             open_dialogs: 0,
+            aborted_dialogs: 0,
             dialog_opened_flip: [0; 16],
             dialog_opened_us: [0; 16],
             msg_dialog: Default::default(),

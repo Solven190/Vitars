@@ -53,7 +53,8 @@ fn dialog_running_flips() -> u64 {
 /// unflipped, once the equivalent virtual-clock span has (see [`dialog_running_flips`]).
 fn dialog_finished(st: &VitaState, index: usize) -> bool {
     let flips = dialog_running_flips();
-    !st.is_preemptive()
+    st.aborted_dialogs & (1 << index) != 0
+        || !st.is_preemptive()
         || st.flip_count().saturating_sub(st.dialog_opened_flip[index]) >= flips
         || (st.dialog_opened_flip[index] == 0
             && st.flip_count() == 0
@@ -125,10 +126,30 @@ pub(in crate::vita) enum DialogFamily {
 /// which the title answers the way it answers a declined dialog (it keeps no new version and
 /// stays off its online path). Nothing past +0xC is written; the title's buffer is no larger
 /// than 0x2C, and no other field of it is established.
-pub(in crate::vita) fn unnamed_terms_dialog_get_result(ctx: &mut GuestCtx, _st: &mut VitaState) {
+pub(in crate::vita) fn unnamed_terms_dialog_get_result(ctx: &mut GuestCtx, st: &mut VitaState) {
     let result = ctx.arg(0);
-    if result != 0 {
-        ctx.write_bytes(result, &[0u8; 0xC]);
+    if result == 0 {
+        ctx.ret(DIALOG_ERROR_NULL);
+        return;
+    }
+    if !dialog_is_open(st, DialogFamily::UnnamedTerms) {
+        ctx.ret(DIALOG_ERROR_NOT_IN_USE);
+        return;
+    }
+    if !dialog_finished(st, DialogFamily::UnnamedTerms as usize) {
+        ctx.ret(DIALOG_ERROR_NOT_FINISHED);
+        return;
+    }
+    ctx.write_bytes(result, &[0u8; 0xC]);
+    ctx.ret(0);
+}
+
+/// The unnamed terms family's abort: the caller keeps polling for FINISHED
+/// after aborting, so an open dialog is left to finish rather than closed.
+pub(in crate::vita) fn unnamed_terms_dialog_abort(ctx: &mut GuestCtx, st: &mut VitaState) {
+    if !dialog_is_open(st, DialogFamily::UnnamedTerms) {
+        ctx.ret(DIALOG_ERROR_NOT_IN_USE);
+        return;
     }
     ctx.ret(0);
 }
@@ -374,11 +395,18 @@ pub(in crate::vita) fn ime_dialog_term(ctx: &mut GuestCtx, st: &mut VitaState) {
 }
 
 /// `*DialogInit`: mark the family open and stamp the flip and virtual-clock spans its
-/// RUNNING status is measured against. Every family's init succeeds offline.
+/// RUNNING status is measured against. A null parameter and a second init of an
+/// already-open family are errors, as in the message, IME and save-data families.
 pub(in crate::vita) fn dialog_init(ctx: &mut GuestCtx, st: &mut VitaState, family: DialogFamily) {
-    st.open_dialogs |= 1 << family as u32;
-    st.dialog_opened_flip[family as usize] = st.flip_count();
-    st.dialog_opened_us[family as usize] = st.now_us();
+    if ctx.arg(0) == 0 {
+        ctx.ret(DIALOG_ERROR_NULL);
+        return;
+    }
+    if dialog_is_open(st, family) {
+        ctx.ret(DIALOG_ERROR_BUSY);
+        return;
+    }
+    dialog_open(st, family);
     ctx.ret(0);
 }
 
@@ -456,17 +484,80 @@ pub(in crate::vita) fn common_dialog_is_running(ctx: &mut GuestCtx, st: &mut Vit
     ctx.ret(u32::from(running));
 }
 
-/// `*DialogTerm`: close the family. Also the landing spot for the lifecycle
-/// helpers that need nothing from us (`Continue`/`Finish`/`SubClose`/`Abort`
-/// route to [`dialog_ok`]).
+/// `*DialogTerm`: close a finished family. Terminating a family that was
+/// never opened, or one still RUNNING, is an error rather than a silent
+/// close, matching the message, IME and save-data families.
 pub(in crate::vita) fn dialog_term(ctx: &mut GuestCtx, st: &mut VitaState, family: DialogFamily) {
+    if !dialog_is_open(st, family) {
+        ctx.ret(DIALOG_ERROR_NOT_IN_USE);
+        return;
+    }
+    if !dialog_finished(st, family as usize) {
+        ctx.ret(DIALOG_ERROR_NOT_FINISHED);
+        return;
+    }
     st.open_dialogs &= !(1 << family as u32);
+    st.aborted_dialogs &= !(1 << family as u32);
     ctx.ret(0);
 }
 
-/// `*DialogGetResult` and the other lifecycle calls that just succeed: return 0
-/// and leave the caller's result struct as the caller prepared it (a zeroed
-/// result reads as "OK / no selection" in every family).
+/// `*DialogAbort`: finish an open family now, leaving it open for GetResult
+/// and Term. Aborting a family that was never opened is an error.
+pub(in crate::vita) fn dialog_abort(ctx: &mut GuestCtx, st: &mut VitaState, family: DialogFamily) {
+    if !dialog_is_open(st, family) {
+        ctx.ret(DIALOG_ERROR_NOT_IN_USE);
+        return;
+    }
+    st.aborted_dialogs |= 1 << family as u32;
+    ctx.ret(0);
+}
+
+/// `*DialogGetResult` for the generic families: there is no result to read
+/// before the family finishes, and saying so beats handing back the caller's
+/// uninitialised struct as a fabricated completion. On success the struct is
+/// left as the caller prepared it, except where its layout is published: the
+/// net-check result (`result`, `psnModeSucceeded`) and the photo-import
+/// result (`result`) are written as the completed, nothing-chosen outcome
+/// these offline dialogs report, so an unprepared buffer cannot leak garbage
+/// into either field.
+pub(in crate::vita) fn dialog_get_result(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    family: DialogFamily,
+) {
+    let result = ctx.arg(0);
+    if result == 0 {
+        ctx.ret(DIALOG_ERROR_NULL);
+        return;
+    }
+    if !dialog_is_open(st, family) {
+        ctx.ret(DIALOG_ERROR_NOT_IN_USE);
+        return;
+    }
+    if !dialog_finished(st, family as usize) {
+        ctx.ret(DIALOG_ERROR_NOT_FINISHED);
+        return;
+    }
+    let outcome = if st.aborted_dialogs & (1 << family as u32) != 0 {
+        DIALOG_RESULT_ABORTED
+    } else {
+        DIALOG_RESULT_OK
+    };
+    match family {
+        DialogFamily::NetCheck => {
+            ctx.write_u32(result, outcome as u32);
+            ctx.write_u32(result + 4, 0);
+        }
+        DialogFamily::PhotoImport => {
+            ctx.write_u32(result, outcome as u32);
+        }
+        _ => {}
+    }
+    ctx.ret(0);
+}
+
+/// Lifecycle calls that just succeed: return 0 and change nothing a title
+/// can read back.
 pub(in crate::vita) fn dialog_ok(ctx: &mut GuestCtx, _st: &mut VitaState) {
     ctx.ret(0);
 }
@@ -504,6 +595,7 @@ fn dialog_is_open(st: &VitaState, family: DialogFamily) -> bool {
 /// Mark a family open and stamp the span its RUNNING status is measured against.
 fn dialog_open(st: &mut VitaState, family: DialogFamily) {
     st.open_dialogs |= 1 << family as u32;
+    st.aborted_dialogs &= !(1 << family as u32);
     st.dialog_opened_flip[family as usize] = st.flip_count();
     st.dialog_opened_us[family as usize] = st.now_us();
 }
@@ -1491,6 +1583,79 @@ mod unnamed_terms_dialog_tests {
             call(&mut st, &mut b, sv::MSG_DIALOG_GET_RESULT, 0x300),
             0x8002_0411
         );
+    }
+
+    #[test]
+    fn generic_dialog_lifecycle_errors_match_the_other_families() {
+        let mut st = VitaState::new(0, 0x400, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        let mut b = vec![0xAAu8; 0x400];
+        // Nothing open: result, term and abort are NOT_IN_USE, and a null
+        // init parameter is NULL.
+        assert_eq!(
+            call(&mut st, &mut b, sv::NET_CHECK_DIALOG_GET_RESULT, 0x300),
+            0x8002_0411
+        );
+        assert_eq!(
+            call(&mut st, &mut b, sv::NET_CHECK_DIALOG_TERM, 0),
+            0x8002_0411
+        );
+        assert_eq!(
+            call(&mut st, &mut b, sv::NET_CHECK_DIALOG_ABORT, 0),
+            0x8002_0411
+        );
+        assert_eq!(
+            call(&mut st, &mut b, sv::NET_CHECK_DIALOG_INIT, 0),
+            0x8002_0402
+        );
+        assert_eq!(call(&mut st, &mut b, sv::NET_CHECK_DIALOG_INIT, 0x100), 0);
+        assert_eq!(
+            call(&mut st, &mut b, sv::NET_CHECK_DIALOG_INIT, 0x100),
+            0x8002_0401,
+            "busy"
+        );
+        // Still RUNNING: no result and no term yet.
+        assert_eq!(
+            call(&mut st, &mut b, sv::NET_CHECK_DIALOG_GET_RESULT, 0x300),
+            0x8002_0410
+        );
+        assert_eq!(
+            call(&mut st, &mut b, sv::NET_CHECK_DIALOG_TERM, 0),
+            0x8002_0410
+        );
+        assert_eq!(b[0x300], 0xAA, "no fabricated result written");
+        // Abort finishes it now; result and term still follow.
+        assert_eq!(call(&mut st, &mut b, sv::NET_CHECK_DIALOG_ABORT, 0), 0);
+        assert_eq!(call(&mut st, &mut b, sv::NET_CHECK_DIALOG_GET_STATUS, 0), 2);
+        assert_eq!(
+            call(&mut st, &mut b, sv::NET_CHECK_DIALOG_GET_RESULT, 0x300),
+            0
+        );
+        assert_eq!((get32(&b, 0x300), get32(&b, 0x304)), (2, 0));
+        assert_eq!(call(&mut st, &mut b, sv::NET_CHECK_DIALOG_TERM, 0), 0);
+        assert_eq!(call(&mut st, &mut b, sv::NET_CHECK_DIALOG_GET_STATUS, 0), 0);
+        // Reopen and let it finish: the published result fields are written
+        // over an unprepared buffer, the reserved tail is left alone.
+        assert_eq!(call(&mut st, &mut b, sv::NET_CHECK_DIALOG_INIT, 0x100), 0);
+        st.advance_time_to(st.now_us() + 2 * 1_000_000 / 60);
+        assert_eq!(call(&mut st, &mut b, sv::NET_CHECK_DIALOG_GET_STATUS, 0), 2);
+        assert_eq!(
+            call(&mut st, &mut b, sv::NET_CHECK_DIALOG_GET_RESULT, 0),
+            0x8002_0402,
+            "null result"
+        );
+        assert_eq!(
+            call(&mut st, &mut b, sv::NET_CHECK_DIALOG_GET_RESULT, 0x300),
+            0
+        );
+        assert_eq!(
+            (get32(&b, 0x300), get32(&b, 0x304)),
+            (0, 0),
+            "result OK, PSN mode not succeeded"
+        );
+        assert_eq!(b[0x308], 0xAA, "reserved tail untouched");
+        assert_eq!(call(&mut st, &mut b, sv::NET_CHECK_DIALOG_TERM, 0), 0);
+        assert_eq!(call(&mut st, &mut b, sv::NET_CHECK_DIALOG_GET_STATUS, 0), 0);
     }
 
     /// A SceSaveDataDialogParam at 0x100, sub-parameter at 0x200, naming slot 7

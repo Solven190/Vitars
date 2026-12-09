@@ -3315,9 +3315,9 @@ fn dispatch_inner(
         sv_nid::NP_TROPHY_GET_TROPHY_ICON => cont!(services::trophy::np_trophy_get_trophy_icon(ctx, st)),
         sv_nid::NP_TROPHY_GET_TROPHY_UNLOCK_STATE => cont!(services::trophy::np_trophy_get_trophy_unlock_state(ctx, st)),
         sv_nid::NP_TROPHY_UNLOCK_TROPHY => cont!(services::trophy::np_trophy_unlock_trophy(ctx, st)),
-        // The trophy-setup dialog's result read (zeroed result = OK), like the other
+        // The trophy-setup dialog's result read, like the other generic
         // dialog GetResult calls.
-        sv_nid::NP_TROPHY_SETUP_DIALOG_GET_RESULT => cont!(services::common_dialog::dialog_ok(ctx, st)),
+        sv_nid::NP_TROPHY_SETUP_DIALOG_GET_RESULT => cont!(services::common_dialog::dialog_get_result(ctx, st, services::common_dialog::DialogFamily::NpTrophySetup)),
         // SceSystemGesture: all 17 functions of the library - a primitive layer fed the
         // title's own SceTouchData, and tap / drag / hold / pinch recognizers whose state
         // lives in the guest's recognizer blocks. See `vita::gesture` for where each
@@ -3848,16 +3848,22 @@ fn dispatch_inner(
         sv_nid::NP_FRIEND_LIST_DIALOG_GET_STATUS => {
             cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::NpFriendList))
         }
-        sv_nid::NP_FRIEND_LIST_DIALOG_TERM | sv_nid::NP_FRIEND_LIST_DIALOG_ABORT => {
+        sv_nid::NP_FRIEND_LIST_DIALOG_TERM => {
             cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::NpFriendList))
         }
-        // An abort closes its dialog, as IME/Msg aborts do above.
-        sv_nid::NET_CHECK_DIALOG_ABORT => cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::NetCheck)),
-        sv_nid::NP_SNS_FACEBOOK_DIALOG_ABORT | sv_nid::NP_SNS_FACEBOOK_DIALOG_TERM => {
+        sv_nid::NP_FRIEND_LIST_DIALOG_ABORT => {
+            cont!(services::common_dialog::dialog_abort(ctx, st, services::common_dialog::DialogFamily::NpFriendList))
+        }
+        // An abort finishes its dialog for result and term.
+        sv_nid::NET_CHECK_DIALOG_ABORT => cont!(services::common_dialog::dialog_abort(ctx, st, services::common_dialog::DialogFamily::NetCheck)),
+        sv_nid::NP_SNS_FACEBOOK_DIALOG_ABORT => {
+            cont!(services::common_dialog::dialog_abort(ctx, st, services::common_dialog::DialogFamily::NpSnsFacebook))
+        }
+        sv_nid::NP_SNS_FACEBOOK_DIALOG_TERM => {
             cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::NpSnsFacebook))
         }
         sv_nid::NP_TROPHY_SETUP_DIALOG_ABORT => {
-            cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::NpTrophySetup))
+            cont!(services::common_dialog::dialog_abort(ctx, st, services::common_dialog::DialogFamily::NpTrophySetup))
         }
         // A progress bar on an open message / save-data dialog: nothing is drawn, so moving it
         // succeeds and changes nothing a title can read back.
@@ -3884,17 +3890,23 @@ fn dispatch_inner(
         sv_nid::CAMERA_IMPORT_DIALOG_TERM => {
             cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::CameraImport))
         }
-        // Their result reads, and the trophy-setup one, all write a zeroed result -
-        // which for each of these families is "completed, nothing selected".
-        sv_nid::NP_PROFILE_DIALOG_GET_RESULT
-        | sv_nid::PHOTO_IMPORT_DIALOG_GET_RESULT
-        | sv_nid::CAMERA_IMPORT_DIALOG_GET_RESULT
-        | sv_nid::NP_FRIEND_LIST_DIALOG_GET_RESULT => {
-            cont!(services::common_dialog::dialog_ok(ctx, st))
+        // Their result reads report "completed, nothing selected" once the
+        // family has finished; see `dialog_get_result`.
+        sv_nid::NP_PROFILE_DIALOG_GET_RESULT => {
+            cont!(services::common_dialog::dialog_get_result(ctx, st, services::common_dialog::DialogFamily::NpProfile))
         }
-        // Aborting a dialog that has already completed, and closing one the title put
-        // up itself, both genuinely succeed: there is nothing left running to stop.
-        sv_nid::NP_PROFILE_DIALOG_ABORT => cont!(ctx.ret(0)),
+        sv_nid::PHOTO_IMPORT_DIALOG_GET_RESULT => {
+            cont!(services::common_dialog::dialog_get_result(ctx, st, services::common_dialog::DialogFamily::PhotoImport))
+        }
+        sv_nid::CAMERA_IMPORT_DIALOG_GET_RESULT => {
+            cont!(services::common_dialog::dialog_get_result(ctx, st, services::common_dialog::DialogFamily::CameraImport))
+        }
+        sv_nid::NP_FRIEND_LIST_DIALOG_GET_RESULT => {
+            cont!(services::common_dialog::dialog_get_result(ctx, st, services::common_dialog::DialogFamily::NpFriendList))
+        }
+        sv_nid::NP_PROFILE_DIALOG_ABORT => {
+            cont!(services::common_dialog::dialog_abort(ctx, st, services::common_dialog::DialogFamily::NpProfile))
+        }
         sv_nid::MSG_DIALOG_INIT => cont!(services::common_dialog::msg_dialog_init(ctx, st)),
         sv_nid::MSG_DIALOG_CLOSE => cont!(services::common_dialog::msg_dialog_close(ctx, st)),
         sv_nid::SAVEDATA_DIALOG_ABORT => {
@@ -3928,8 +3940,11 @@ fn dispatch_inner(
         sv_nid::SAVEDATA_DIALOG_TERM => cont!(services::common_dialog::savedata_dialog_term(ctx, st)),
         sv_nid::NP_MESSAGE_DIALOG_INIT => cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::NpMessage)),
         sv_nid::NP_MESSAGE_DIALOG_GET_STATUS => cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::NpMessage)),
-        sv_nid::NP_MESSAGE_DIALOG_TERM | sv_nid::NP_MESSAGE_DIALOG_ABORT => {
+        sv_nid::NP_MESSAGE_DIALOG_TERM => {
             cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::NpMessage))
+        }
+        sv_nid::NP_MESSAGE_DIALOG_ABORT => {
+            cont!(services::common_dialog::dialog_abort(ctx, st, services::common_dialog::DialogFamily::NpMessage))
         }
         sv_nid::NP_TROPHY_SETUP_DIALOG_INIT => cont!(services::common_dialog::dialog_init(ctx, st, services::common_dialog::DialogFamily::NpTrophySetup)),
         sv_nid::NP_TROPHY_SETUP_DIALOG_GET_STATUS => cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::NpTrophySetup)),
@@ -3946,8 +3961,11 @@ fn dispatch_inner(
         sv_nid::TW_DIALOG_GET_STATUS => {
             cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::TwDialog))
         }
-        sv_nid::TW_DIALOG_GET_RESULT => cont!(services::common_dialog::dialog_ok(ctx, st)),
-        sv_nid::TW_DIALOG_ABORT | sv_nid::TW_DIALOG_TERM => {
+        sv_nid::TW_DIALOG_GET_RESULT => cont!(services::common_dialog::dialog_get_result(ctx, st, services::common_dialog::DialogFamily::TwDialog)),
+        sv_nid::TW_DIALOG_ABORT => {
+            cont!(services::common_dialog::dialog_abort(ctx, st, services::common_dialog::DialogFamily::TwDialog))
+        }
+        sv_nid::TW_DIALOG_TERM => {
             cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::TwDialog))
         }
         // The game-custom-data and invitation dialogs, in the same shape: no
@@ -3959,7 +3977,7 @@ fn dispatch_inner(
         sv_nid::GAME_CUSTOM_DATA_DIALOG_GET_STATUS => {
             cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::GameCustomData))
         }
-        sv_nid::GAME_CUSTOM_DATA_DIALOG_GET_RESULT => cont!(services::common_dialog::dialog_ok(ctx, st)),
+        sv_nid::GAME_CUSTOM_DATA_DIALOG_GET_RESULT => cont!(services::common_dialog::dialog_get_result(ctx, st, services::common_dialog::DialogFamily::GameCustomData)),
         sv_nid::GAME_CUSTOM_DATA_DIALOG_TERM => {
             cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::GameCustomData))
         }
@@ -3969,7 +3987,7 @@ fn dispatch_inner(
         sv_nid::INVITATION_DIALOG_GET_STATUS => {
             cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::Invitation))
         }
-        sv_nid::INVITATION_DIALOG_GET_RESULT => cont!(services::common_dialog::dialog_ok(ctx, st)),
+        sv_nid::INVITATION_DIALOG_GET_RESULT => cont!(services::common_dialog::dialog_get_result(ctx, st, services::common_dialog::DialogFamily::Invitation)),
         sv_nid::INVITATION_DIALOG_TERM => {
             cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::Invitation))
         }
@@ -3989,22 +4007,27 @@ fn dispatch_inner(
         sv_nid::COMMON_DIALOG_UNNAMED_TERMS_TERM => {
             cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::UnnamedTerms))
         }
-        sv_nid::COMMON_DIALOG_UNNAMED_TERMS_ABORT => cont!(services::common_dialog::dialog_ok(ctx, st)),
+        sv_nid::COMMON_DIALOG_UNNAMED_TERMS_ABORT => cont!(services::common_dialog::unnamed_terms_dialog_abort(ctx, st)),
         sv_nid::IME_DIALOG_INIT => cont!(services::common_dialog::ime_dialog_init(ctx, st)),
         sv_nid::IME_DIALOG_GET_STATUS => cont!(services::common_dialog::ime_dialog_get_status(ctx, st)),
         sv_nid::IME_DIALOG_TERM => cont!(services::common_dialog::ime_dialog_term(ctx, st)),
         sv_nid::IME_DIALOG_ABORT => cont!(services::common_dialog::ime_dialog_abort(ctx, st)),
         sv_nid::MSG_DIALOG_ABORT => cont!(services::common_dialog::msg_dialog_abort(ctx, st)),
         sv_nid::IME_DIALOG_GET_RESULT => cont!(services::common_dialog::ime_dialog_get_result(ctx, st)),
-        // Result reads and per-frame pumping succeed with the caller's (zeroed)
-        // result struct untouched; the update pump has no system UI to animate.
         sv_nid::MSG_DIALOG_GET_RESULT => cont!(services::common_dialog::msg_dialog_get_result(ctx, st)),
-        sv_nid::COMMON_DIALOG_UPDATE
-        | sv_nid::NET_CHECK_DIALOG_GET_RESULT
-        | sv_nid::NP_MESSAGE_DIALOG_GET_RESULT
-        | sv_nid::STORE_CHECKOUT_DIALOG_GET_RESULT
-        | sv_nid::NP_SNS_FACEBOOK_DIALOG_GET_RESULT_LONG_TOKEN => {
-            cont!(services::common_dialog::dialog_ok(ctx, st))
+        // The per-frame update pump has no system UI to animate.
+        sv_nid::COMMON_DIALOG_UPDATE => cont!(services::common_dialog::dialog_ok(ctx, st)),
+        sv_nid::NET_CHECK_DIALOG_GET_RESULT => {
+            cont!(services::common_dialog::dialog_get_result(ctx, st, services::common_dialog::DialogFamily::NetCheck))
+        }
+        sv_nid::NP_MESSAGE_DIALOG_GET_RESULT => {
+            cont!(services::common_dialog::dialog_get_result(ctx, st, services::common_dialog::DialogFamily::NpMessage))
+        }
+        sv_nid::STORE_CHECKOUT_DIALOG_GET_RESULT => {
+            cont!(services::common_dialog::dialog_get_result(ctx, st, services::common_dialog::DialogFamily::StoreCheckout))
+        }
+        sv_nid::NP_SNS_FACEBOOK_DIALOG_GET_RESULT_LONG_TOKEN => {
+            cont!(services::common_dialog::dialog_get_result(ctx, st, services::common_dialog::DialogFamily::NpSnsFacebook))
         }
 
         _ => {
