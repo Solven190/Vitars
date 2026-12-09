@@ -184,6 +184,25 @@ struct ThreadData<H: ImportDispatch + Send + 'static> {
 /// Compile stack size.
 const COMPILE_STACK: usize = 256 * 1024 * 1024;
 
+/// Wasm size above which retail compilation is serial.
+const SERIAL_COMPILE_WASM_BYTES: usize = 160 * 1024 * 1024;
+
+fn serial_compile(wasm_len: usize) -> bool {
+    wasm_len > SERIAL_COMPILE_WASM_BYTES
+}
+
+fn retail_engine(explicit_bounds: bool, parallel_compilation: bool) -> Result<Engine, RunError> {
+    let mut cfg = Config::new();
+    cfg.wasm_threads(true);
+    cfg.shared_memory(true);
+    cfg.consume_fuel(true);
+    cfg.parallel_compilation(parallel_compilation);
+    if explicit_bounds {
+        cfg.signals_based_traps(false);
+    }
+    Engine::new(&cfg).map_err(|e| RunError::Wasm(e.to_string()))
+}
+
 /// Compile on a large-stack thread. Wasmtime validates while compiling, so a
 /// standalone validation pass runs only on failure, for its precise error.
 fn compile_module(engine: &Engine, wasm: Vec<u8>) -> Result<Module, RunError> {
@@ -921,15 +940,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         // so the preemption GRANULARITY is unchanged; what changes is that every
         // preemption is now a call through our own import, where the counter can be read.
         transpiler::set_fuel_interval(u32::try_from(quantum_fuel).unwrap_or(u32::MAX));
-        let mut cfg = Config::new();
-        cfg.wasm_threads(true);
-        cfg.shared_memory(true);
-        cfg.consume_fuel(true);
         let explicit_bounds = explicit_bounds();
-        if explicit_bounds {
-            cfg.signals_based_traps(false);
-        }
-        let engine = Engine::new(&cfg).map_err(|e| RunError::Wasm(e.to_string()))?;
+        let mut engine = retail_engine(explicit_bounds, true)?;
         // The cache's name for this module: this executable's build, the transpile settings in
         // force (read now, with the fuel interval set), and the program - see `compile_cache`.
         // The link's inline choices are baked into the module too, so they name it as well, and
@@ -1203,6 +1215,14 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         Self::log_compile_memory("Cranelift compile starting");
         let wasm = std::mem::take(&mut built.artifact.wasm);
         drop(built);
+        if serial_compile(wasm.len()) {
+            tracing::info!(
+                target: "vitaslop::status",
+                "compile: serial Cranelift compilation for {} MiB wasm module",
+                wasm.len() / (1024 * 1024)
+            );
+            engine = retail_engine(explicit_bounds, false)?;
+        }
         let module = compile_module(&engine, wasm)?;
         let t_compiled = std::time::Instant::now();
         tracing::info!(
@@ -3810,6 +3830,24 @@ mod tests {
             Err(_) => panic!("unexpected error kind"),
             Ok(_) => panic!("invalid module compiled"),
         }
+    }
+
+    #[test]
+    fn serial_compile_starts_above_the_large_module_threshold() {
+        assert!(!serial_compile(SERIAL_COMPILE_WASM_BYTES));
+        assert!(serial_compile(SERIAL_COMPILE_WASM_BYTES + 1));
+    }
+
+    #[test]
+    fn serial_compiled_module_loads_under_the_parallel_engine() {
+        let serial = retail_engine(false, false).expect("serial engine");
+        let module = compile_module(&serial, b"\0asm\x01\0\0\0".to_vec())
+            .expect("empty module compiles serially");
+        let bytes = module.serialize().expect("module serializes");
+        let parallel = retail_engine(false, true).expect("parallel engine");
+        // SAFETY: `bytes` was just produced by `Module::serialize` in this test.
+        let loaded = unsafe { Module::deserialize(&parallel, &bytes) };
+        assert!(loaded.is_ok(), "serial-compiled cache entry must remain loadable");
     }
 
     #[test]
