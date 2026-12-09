@@ -1280,12 +1280,14 @@ pub mod services {
     pub const PHOTO_IMPORT_DIALOG_INIT: u32 = 0x73EE_7C9C;
     pub const PHOTO_IMPORT_DIALOG_GET_STATUS: u32 = 0x0322_06D8;
     pub const PHOTO_IMPORT_DIALOG_GET_RESULT: u32 = 0xD855_414C;
+    pub const PHOTO_IMPORT_DIALOG_ABORT: u32 = 0x4B12_5581;
     pub const PHOTO_IMPORT_DIALOG_TERM: u32 = 0x7FE5_BD77;
-    /// `sceCameraImportDialog{Init,GetStatus,GetResult,Term}`: a football title opens the
+    /// `sceCameraImportDialog{Init,GetStatus,GetResult,Abort,Term}`: a football title opens the
     /// camera picker at boot to offer a face capture.
     pub const CAMERA_IMPORT_DIALOG_INIT: u32 = 0xE525_BDB0;
     pub const CAMERA_IMPORT_DIALOG_GET_STATUS: u32 = 0x86AE_7314;
     pub const CAMERA_IMPORT_DIALOG_GET_RESULT: u32 = 0x7B33_9AA2;
+    pub const CAMERA_IMPORT_DIALOG_ABORT: u32 = 0x8852_B9A4;
     pub const CAMERA_IMPORT_DIALOG_TERM: u32 = 0x8ED0_C83C;
     pub const NET_CHECK_DIALOG_INIT: u32 = 0xA38A_4A0D;
     pub const NET_CHECK_DIALOG_GET_STATUS: u32 = 0x8027_292A;
@@ -3751,10 +3753,12 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::PHOTO_IMPORT_DIALOG_INIT => "scePhotoImportDialogInit",
         sv::PHOTO_IMPORT_DIALOG_GET_STATUS => "scePhotoImportDialogGetStatus",
         sv::PHOTO_IMPORT_DIALOG_GET_RESULT => "scePhotoImportDialogGetResult",
+        sv::PHOTO_IMPORT_DIALOG_ABORT => "scePhotoImportDialogAbort",
         sv::PHOTO_IMPORT_DIALOG_TERM => "scePhotoImportDialogTerm",
         sv::CAMERA_IMPORT_DIALOG_INIT => "sceCameraImportDialogInit",
         sv::CAMERA_IMPORT_DIALOG_GET_STATUS => "sceCameraImportDialogGetStatus",
         sv::CAMERA_IMPORT_DIALOG_GET_RESULT => "sceCameraImportDialogGetResult",
+        sv::CAMERA_IMPORT_DIALOG_ABORT => "sceCameraImportDialogAbort",
         sv::CAMERA_IMPORT_DIALOG_TERM => "sceCameraImportDialogTerm",
         sv::MSG_DIALOG_GET_RESULT => "sceMsgDialogGetResult",
         sv::MSG_DIALOG_ABORT => "sceMsgDialogAbort",

@@ -3878,6 +3878,9 @@ fn dispatch_inner(
         sv_nid::PHOTO_IMPORT_DIALOG_GET_STATUS => {
             cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::PhotoImport))
         }
+        sv_nid::PHOTO_IMPORT_DIALOG_ABORT => {
+            cont!(services::common_dialog::dialog_abort(ctx, st, services::common_dialog::DialogFamily::PhotoImport))
+        }
         sv_nid::PHOTO_IMPORT_DIALOG_TERM => {
             cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::PhotoImport))
         }
@@ -3886,6 +3889,9 @@ fn dispatch_inner(
         }
         sv_nid::CAMERA_IMPORT_DIALOG_GET_STATUS => {
             cont!(services::common_dialog::dialog_get_status(ctx, st, services::common_dialog::DialogFamily::CameraImport))
+        }
+        sv_nid::CAMERA_IMPORT_DIALOG_ABORT => {
+            cont!(services::common_dialog::dialog_abort(ctx, st, services::common_dialog::DialogFamily::CameraImport))
         }
         sv_nid::CAMERA_IMPORT_DIALOG_TERM => {
             cont!(services::common_dialog::dialog_term(ctx, st, services::common_dialog::DialogFamily::CameraImport))

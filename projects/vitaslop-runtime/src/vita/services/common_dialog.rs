@@ -1658,6 +1658,41 @@ mod unnamed_terms_dialog_tests {
         assert_eq!(call(&mut st, &mut b, sv::NET_CHECK_DIALOG_GET_STATUS, 0), 0);
     }
 
+    #[test]
+    fn photo_and_camera_import_abort_finish_the_dialog() {
+        let mut st = VitaState::new(0, 0x400, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        let mut b = vec![0xAAu8; 0x400];
+        for (init, status, abort, result, term) in [
+            (
+                sv::PHOTO_IMPORT_DIALOG_INIT,
+                sv::PHOTO_IMPORT_DIALOG_GET_STATUS,
+                sv::PHOTO_IMPORT_DIALOG_ABORT,
+                sv::PHOTO_IMPORT_DIALOG_GET_RESULT,
+                sv::PHOTO_IMPORT_DIALOG_TERM,
+            ),
+            (
+                sv::CAMERA_IMPORT_DIALOG_INIT,
+                sv::CAMERA_IMPORT_DIALOG_GET_STATUS,
+                sv::CAMERA_IMPORT_DIALOG_ABORT,
+                sv::CAMERA_IMPORT_DIALOG_GET_RESULT,
+                sv::CAMERA_IMPORT_DIALOG_TERM,
+            ),
+        ] {
+            assert_eq!(call(&mut st, &mut b, abort, 0), 0x8002_0411);
+            assert_eq!(call(&mut st, &mut b, init, 0x100), 0);
+            assert_eq!(call(&mut st, &mut b, status, 0), 1, "running");
+            assert_eq!(call(&mut st, &mut b, abort, 0), 0);
+            assert_eq!(call(&mut st, &mut b, status, 0), 2, "finished now");
+            assert_eq!(call(&mut st, &mut b, result, 0x300), 0);
+            if init == sv::PHOTO_IMPORT_DIALOG_INIT {
+                assert_eq!(get32(&b, 0x300), 2, "ABORTED");
+            }
+            assert_eq!(call(&mut st, &mut b, term, 0), 0);
+            assert_eq!(call(&mut st, &mut b, status, 0), 0);
+        }
+    }
+
     /// A SceSaveDataDialogParam at 0x100, sub-parameter at 0x200, naming slot 7
     /// wherever the mode carries its target slot.
     fn write_savedata_param(b: &mut [u8], mode: u32, kind: u32) {
