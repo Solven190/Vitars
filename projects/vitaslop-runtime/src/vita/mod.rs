@@ -727,6 +727,8 @@ pub fn float_abi(func_nid: u32) -> bool {
             | pvf_nid::PIXEL_TO_POINT_H
             | pvf_nid::PIXEL_TO_POINT_V
             | sv_nid::MOTION_ROTATE_YAW
+            | sv_nid::MOTION_SET_ANGLE_THRESHOLD
+            | sv_nid::MOTION_GET_ANGLE_THRESHOLD
             | voice_nid::SET_VOLUME
     )
 }
@@ -1882,9 +1884,15 @@ fn dispatch_inner(
         }
 
         // --- net: BSD sockets, modelled OFFLINE (see `vita::net`) ---------------
-        // --- SceMotion: a device AT REST, flat. The two sampling switches are real
+        // --- SceMotion: host sensor state. The two sampling switches are real
         // state because the getter reads them back; the poses are what "at rest" is.
         sv_nid::MOTION_GET_SENSOR_STATE => cont!(services::motion::motion_get_sensor_state(ctx, st)),
+        sv_nid::MOTION_START_SAMPLING => cont!(services::motion::motion_sampling_set(ctx, st, true)),
+        sv_nid::MOTION_STOP_SAMPLING => cont!(services::motion::motion_sampling_set(ctx, st, false)),
+        sv_nid::MOTION_GET_BASIC_ORIENTATION => cont!(services::motion::motion_get_basic_orientation(ctx, st)),
+        sv_nid::MOTION_GET_DEVICE_LOCATION => cont!(services::motion::motion_get_device_location(ctx, st)),
+        sv_nid::MOTION_GET_GYRO_BIAS_CORRECTION => cont!(services::motion::motion_get_gyro_bias(ctx, st)),
+        sv_nid::MOTION_SET_GYRO_BIAS_CORRECTION => cont!(services::motion::motion_set_gyro_bias(ctx, st)),
         sv_nid::MOTION_GET_MAGNETOMETER_STATE => {
             cont!(services::motion::motion_get_magnetometer_state(ctx, st))
         }
@@ -3776,8 +3784,6 @@ fn dispatch_inner(
         // MOTION_MAGNETOMETER_ON/OFF moved OUT of this group when
         // `sceMotionGetMagnetometerState` arrived: once something reads the bit back, an
         // accepted no-op stops being harmless and starts being a contradiction.
-        | sv_nid::MOTION_START_SAMPLING
-        | sv_nid::MOTION_STOP_SAMPLING
         | sv_nid::POWER_SET_CONFIGURATION_MODE
         // Shared dialog config accepted for every family.
         | sv_nid::COMMON_DIALOG_SET_CONFIG_PARAM

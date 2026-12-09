@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use vitaslop_runtime::world::{ImeDialogAnswer, TextKey};
-use vitaslop_runtime::{CtrlFrame, TouchFrame, World};
+use vitaslop_runtime::{CtrlFrame, MotionFrame, TouchFrame, World};
 
 /// The guest keyboard's longest text (`SceImeParam.maxTextLength` is capped
 /// at this by the runtime), so this many Backspaces clear any entry it holds.
@@ -51,6 +51,7 @@ pub enum ImeSessionKind {
 pub struct SharedInput {
     ctrl: Mutex<CtrlFrame>,
     touch: Mutex<[TouchFrame; 2]>,
+    motion: Mutex<(MotionFrame, Instant)>,
     ime: Mutex<ImeState>,
 }
 
@@ -96,6 +97,7 @@ impl Default for SharedInput {
         SharedInput {
             ctrl: Mutex::new(CtrlFrame::default()),
             touch: Mutex::new([TouchFrame::default(); 2]),
+            motion: Mutex::new((MotionFrame::default(), Instant::now())),
             ime: Mutex::new(ImeState::default()),
         }
     }
@@ -123,6 +125,11 @@ impl SharedInput {
         if let Ok(mut touch) = self.touch.lock() {
             touch[port] = frame;
         }
+    }
+
+    pub fn set_motion(&self, frame: MotionFrame) {
+        let mut motion = self.motion.lock().unwrap_or_else(|e| e.into_inner());
+        *motion = (frame.sanitized(), Instant::now());
     }
 
     fn lock_ime(&self) -> MutexGuard<'_, ImeState> {
@@ -215,6 +222,10 @@ impl SharedInput {
         if let Ok(mut touch) = self.touch.lock() {
             *touch = [TouchFrame::default(); 2];
         }
+        {
+            let mut motion = self.motion.lock().unwrap_or_else(|e| e.into_inner());
+            *motion = (MotionFrame::default(), Instant::now());
+        }
         let mut ime = self.lock_ime();
         ime.text.clear();
         ime.generation = 0;
@@ -288,6 +299,22 @@ impl World for AndroidWorld {
             .lock()
             .map(|touch| touch[port as usize])
             .unwrap_or_default()
+    }
+
+    fn poll_motion(&mut self) -> MotionFrame {
+        let motion = self
+            .input
+            .motion
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if motion.1.elapsed() > std::time::Duration::from_millis(750) {
+            MotionFrame {
+                quaternion: motion.0.quaternion,
+                ..MotionFrame::default()
+            }
+        } else {
+            motion.0
+        }
     }
 
     fn poll_text(&mut self) -> Vec<TextKey> {

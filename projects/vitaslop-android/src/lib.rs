@@ -1195,6 +1195,35 @@ fn native_set_touch(mut env: EnvUnowned, port: jint, points: JIntArray) {
     state.input.set_touch(port.max(0) as usize, frame);
 }
 
+/// Feed one motion sample: acceleration in g, angular velocity in rad/s,
+/// orientation quaternion x/y/z/w, all in Vita device axes.
+///
+/// # Safety
+/// Called by the JVM through JNI with valid arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSetMotion(
+    _env: EnvUnowned,
+    _class: JClass,
+    ax: jni::sys::jfloat,
+    ay: jni::sys::jfloat,
+    az: jni::sys::jfloat,
+    gx: jni::sys::jfloat,
+    gy: jni::sys::jfloat,
+    gz: jni::sys::jfloat,
+    qx: jni::sys::jfloat,
+    qy: jni::sys::jfloat,
+    qz: jni::sys::jfloat,
+    qw: jni::sys::jfloat,
+) {
+    guard("nativeSetMotion", (), move || {
+        lock_bridge().input.set_motion(vitaslop_runtime::MotionFrame {
+            acceleration: [ax, ay, az],
+            angular_velocity: [gx, gy, gz],
+            quaternion: [qx, qy, qz, qw],
+        });
+    })
+}
+
 /// The guest text entry's session generation, 0 while none is open: the
 /// `sceIme` keyboard or the `sceImeDialog` dialog, whichever is waiting.
 /// Refreshed

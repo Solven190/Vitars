@@ -15,6 +15,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -26,11 +27,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.stringResource
+import org.vitaslop.android.R
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
-import org.vitaslop.android.NativeBridge
 
 // Vita buttons: SceCtrl bits, verified against vitaslop-frontend input.rs.
 object VitaButtons {
@@ -46,6 +50,8 @@ object VitaButtons {
     const val CIRCLE = 0x00002000
     const val CROSS = 0x00004000
     const val SQUARE = 0x00008000
+    const val L3 = 0x00000002
+    const val R3 = 0x00000004
 }
 
 // Touch pad: 12 Vita buttons + 2 sticks (45dp buttons, 120dp sticks).
@@ -53,9 +59,17 @@ object VitaButtons {
 fun TouchPad(
     settingsScale: Float,
     deadzone: Float,
+    vibrate: Boolean = true,
+    rearTouch: Boolean = false,
+    onRearHold: (Boolean) -> Unit = {},
     onCtrl: (buttons: Int, lx: Int, ly: Int, rx: Int, ry: Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val haptics = LocalHapticFeedback.current
+    val vibrateState = rememberUpdatedState(vibrate)
+    val rearHoldState = rememberUpdatedState(onRearHold)
+    fun tick() { if (vibrateState.value) haptics.performHapticFeedback(HapticFeedbackType.KeyboardTap) }
+    DisposableEffect(Unit) { onDispose { rearHoldState.value(false) } }
     var pressed by remember { mutableStateOf(0) }
     var lx by remember { mutableStateOf(128) }
     var ly by remember { mutableStateOf(128) }
@@ -72,12 +86,13 @@ fun TouchPad(
             modifier = mod
                 .size((45 * settingsScale).dp)
                 .clip(CircleShape)
-                .background(Color.White.copy(alpha = 0.12f))
+                .background(Color.White.copy(alpha = if (pressed and bit != 0) 0.35f else 0.12f))
                 .then(
                     if (interactive) {
                         Modifier.pointerInput(bit) {
                             detectTapGestures(
                                 onPress = {
+                                    if (pressed and bit == 0) tick()
                                     pressed = pressed or bit
                                     push()
                                     tryAwaitRelease()
@@ -104,6 +119,7 @@ fun TouchPad(
                 .pointerInput(bit) {
                     detectTapGestures(
                         onPress = {
+                            if (pressed and bit == 0) tick()
                             pressed = pressed or bit
                             push()
                             tryAwaitRelease()
@@ -133,8 +149,23 @@ fun TouchPad(
         ) {
             padButton("L", VitaButtons.L)
             Row(horizontalArrangement = Arrangement.spacedBy(padGap)) {
-                holdButton("Start", VitaButtons.START)
                 holdButton("Select", VitaButtons.SELECT)
+                if (rearTouch) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape((22 * settingsScale).dp))
+                            .background(Color.White.copy(alpha = 0.12f))
+                            .padding(horizontal = (16 * settingsScale).dp, vertical = (10 * settingsScale).dp)
+                            .pointerInput(Unit) {
+                                detectTapGestures(onPress = {
+                                    tick(); rearHoldState.value(true)
+                                    tryAwaitRelease(); rearHoldState.value(false)
+                                })
+                            },
+                        contentAlignment = Alignment.Center
+                    ) { Text(stringResource(R.string.rear_hold), color = Color.White) }
+                }
+                holdButton("Start", VitaButtons.START)
             }
             padButton("R", VitaButtons.R)
         }
@@ -172,6 +203,7 @@ fun TouchPad(
                                     val dpadBits = VitaButtons.UP or VitaButtons.RIGHT or VitaButtons.DOWN or VitaButtons.LEFT
                                     val next = (pressed and dpadBits.inv()) or active.values.fold(0) { acc, bit -> acc or bit }
                                     if (next != pressed) {
+                                        if (next and pressed.inv() != 0) tick()
                                         pressed = next
                                         push()
                                     }
@@ -213,26 +245,20 @@ fun TouchPad(
     }
 }
 
-// D-pad hit area: button under the finger position, 0 when outside.
+// D-pad hit area: direction bits under the finger, diagonals included.
 private fun dpadDirectionAt(x: Float, y: Float, buttonPx: Float, gapPx: Float): Int {
-    if (x < 0f || y < 0f || x >= buttonPx * 2f + gapPx || y >= buttonPx * 3f + gapPx * 2f) return 0
-    val halfGap = gapPx / 2f
-    val row = when {
-        y < buttonPx + halfGap -> 0
-        y < buttonPx * 2f + gapPx + halfGap -> 1
-        else -> 2
-    }
-    val barStart = buttonPx / 2f
-    val barEnd = buttonPx * 1.5f + gapPx
-    return when (row) {
-        0 -> if (x >= barStart && x < barEnd) VitaButtons.UP else 0
-        2 -> if (x >= barStart && x < barEnd) VitaButtons.DOWN else 0
-        else -> when {
-            x < buttonPx -> VitaButtons.LEFT
-            x >= buttonPx + gapPx -> VitaButtons.RIGHT
-            else -> 0
-        }
-    }
+    val w = buttonPx * 2f + gapPx
+    val h = buttonPx * 3f + gapPx * 2f
+    if (x < 0f || y < 0f || x >= w || y >= h) return 0
+    val dx = x - w / 2f
+    val dy = y - h / 2f
+    val dead = buttonPx * 0.38f
+    var bit = 0
+    if (dx < -dead) bit = bit or VitaButtons.LEFT
+    if (dx > dead) bit = bit or VitaButtons.RIGHT
+    if (dy < -dead) bit = bit or VitaButtons.UP
+    if (dy > dead) bit = bit or VitaButtons.DOWN
+    return bit
 }
 
 // Stick: drag inside the frame, spring back to centre on release.
@@ -247,7 +273,7 @@ fun StickView(label: String, deadzone: Float, scale: Float, onMove: (x: Int, y: 
             .size((120 * scale).dp)
             .clip(CircleShape)
             .background(Color.White.copy(alpha = 0.08f))
-            .pointerInput(Unit) {
+            .pointerInput(deadzone) {
                 detectDragGestures(
                     onDragEnd = {
                         offsetX = 0f
@@ -292,7 +318,3 @@ fun StickView(label: String, deadzone: Float, scale: Float, onMove: (x: Int, y: 
     }
 }
 
-// Send the current pad frame to the engine.
-fun sendCtrl(buttons: Int, lx: Int, ly: Int, rx: Int, ry: Int) {
-    NativeBridge.nativeSetCtrl(buttons, lx, ly, rx, ry)
-}

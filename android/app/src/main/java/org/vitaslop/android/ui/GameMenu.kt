@@ -202,6 +202,12 @@ fun GameMenu(
                                         checked = settings.rearTouch,
                                         onChange = { onSettingsChange(settings.copy(rearTouch = it)) }
                                     )
+                                    MenuToggleRow(
+                                        icon = Icons.Filled.VideogameAsset,
+                                        label = stringResource(R.string.motion_sensors),
+                                        checked = settings.motion,
+                                        onChange = { onSettingsChange(settings.copy(motion = it)) }
+                                    )
                                 }
                             }
                             MenuSection.OVERLAY -> {

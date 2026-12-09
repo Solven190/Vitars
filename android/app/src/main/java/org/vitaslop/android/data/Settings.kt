@@ -4,6 +4,7 @@ import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import com.google.gson.Gson
+import com.google.gson.JsonParser
 import com.google.gson.annotations.SerializedName
 import java.io.File
 import java.io.IOException
@@ -107,6 +108,7 @@ data class Settings(
     @SerializedName("pad") val pad: PadSettings = PadSettings(),
     @SerializedName("stickDeadzone") val stickDeadzone: Float = 0.14f,
     @SerializedName("rearTouch") val rearTouch: Boolean = false,
+    @SerializedName("motion") val motion: Boolean = true,
     @SerializedName("profile") val profile: String = "default",
     @SerializedName("fastForward") val fastForward: Int = 0,
     @SerializedName("debugCapture") val debugCapture: Boolean = false,
@@ -117,7 +119,7 @@ data class Settings(
 private fun Settings.normalized(): Settings = copy(
     scaling = if (scaling in SCALING_VALUES) scaling else "fit",
     pad = (pad ?: PadSettings()).normalized(),
-    stickDeadzone = if (stickDeadzone == 0f) 0.14f else stickDeadzone.coerceIn(0f, 0.5f),
+    stickDeadzone = stickDeadzone.coerceIn(0f, 0.5f),
     profile = if (profile.isNullOrEmpty()) "default" else profile
 )
 
@@ -126,8 +128,10 @@ data class SettingsPatch(
     @SerializedName("pauseOnBlur") val pauseOnBlur: Boolean? = null,
     @SerializedName("showFps") val showFps: Boolean? = null,
     @SerializedName("scaling") val scaling: String? = null,
+    @SerializedName("lockLandscape") val lockLandscape: Boolean? = null,
     @SerializedName("stickDeadzone") val stickDeadzone: Float? = null,
     @SerializedName("rearTouch") val rearTouch: Boolean? = null,
+    @SerializedName("motion") val motion: Boolean? = null,
     @SerializedName("profile") val profile: String? = null,
     @SerializedName("pad") val pad: PadSettingsPatch? = null,
     @SerializedName("fastForward") val fastForward: Int? = null,
@@ -135,8 +139,8 @@ data class SettingsPatch(
     @SerializedName("consoleNotes") val consoleNotes: Boolean? = null
 ) {
     fun hasAny(): Boolean {
-        return pauseOnBlur != null || showFps != null || scaling != null ||
-            stickDeadzone != null || rearTouch != null || profile != null ||
+        return pauseOnBlur != null || showFps != null || scaling != null || lockLandscape != null ||
+            stickDeadzone != null || rearTouch != null || motion != null || profile != null ||
             pad?.hasAny() == true || fastForward != null || debugCapture != null || consoleNotes != null
     }
 }
@@ -149,8 +153,10 @@ fun Settings.effective(patch: SettingsPatch?): Settings {
         pauseOnBlur = patch.pauseOnBlur ?: base.pauseOnBlur,
         showFps = patch.showFps ?: base.showFps,
         scaling = patch.scaling?.takeIf { it in SCALING_VALUES } ?: base.scaling,
+        lockLandscape = patch.lockLandscape ?: base.lockLandscape,
         stickDeadzone = patch.stickDeadzone?.coerceIn(0f, 0.5f) ?: base.stickDeadzone,
         rearTouch = patch.rearTouch ?: base.rearTouch,
+        motion = patch.motion ?: base.motion,
         profile = patch.profile?.takeIf { it.isNotEmpty() } ?: base.profile,
         pad = if (patchPad == null) {
             base.pad
@@ -182,7 +188,22 @@ class SettingsStore(private val filesDir: File) {
     fun loadGlobal(): Settings {
         for (text in readTextCandidates(globalFile())) {
             try {
-                gson.fromJson(text, Settings::class.java)?.normalized()?.let { return it }
+                val merged = gson.toJsonTree(Settings()).asJsonObject
+                val parsed = JsonParser.parseString(text)
+                if (!parsed.isJsonObject) continue
+                for ((key, value) in parsed.asJsonObject.entrySet()) {
+                    val defaultValue = merged.get(key)
+                    if (key == "pad" && value.isJsonObject && defaultValue?.isJsonObject == true) {
+                        val pad = defaultValue.asJsonObject
+                        for ((padKey, padValue) in value.asJsonObject.entrySet()) {
+                            pad.add(padKey, padValue)
+                        }
+                        merged.add(key, pad)
+                    } else {
+                        merged.add(key, value)
+                    }
+                }
+                gson.fromJson(merged, Settings::class.java)?.normalized()?.let { return it }
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to parse settings.json", e)
             }
@@ -226,8 +247,10 @@ class SettingsStore(private val filesDir: File) {
             pauseOnBlur = current.pauseOnBlur.takeIf { it != global.pauseOnBlur },
             showFps = current.showFps.takeIf { it != global.showFps },
             scaling = current.scaling.takeIf { it != global.scaling },
+            lockLandscape = current.lockLandscape.takeIf { it != global.lockLandscape },
             stickDeadzone = current.stickDeadzone.takeIf { it != global.stickDeadzone },
             rearTouch = current.rearTouch.takeIf { it != global.rearTouch },
+            motion = current.motion.takeIf { it != global.motion },
             profile = current.profile.takeIf { it != global.profile },
             pad = PadSettingsPatch(
                 opacity = current.pad.opacity.takeIf { it != global.pad.opacity },

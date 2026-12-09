@@ -2,6 +2,8 @@ package org.vitaslop.android
 
 import android.content.pm.ActivityInfo
 import android.os.Bundle
+import android.view.KeyEvent
+import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Arrangement
@@ -32,6 +34,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import org.vitaslop.android.data.LibraryStore
 import org.vitaslop.android.data.SettingsStore
+import org.vitaslop.android.data.effective
 import org.vitaslop.android.data.ThemeStore
 import org.vitaslop.android.data.UiPrefsStore
 import org.vitaslop.android.ui.AboutScreen
@@ -47,6 +50,12 @@ import org.vitaslop.android.ui.SettingsScreen
 import org.vitaslop.android.ui.WelcomeScreen
 import org.vitaslop.android.ui.theme.VitaslopTheme
 import org.vitaslop.android.ui.theme.themeByName
+
+// Physical input handlers registered only while the player is active.
+object PhysicalInput {
+    @Volatile var keyHandler: ((KeyEvent) -> Boolean)? = null
+    @Volatile var motionHandler: ((MotionEvent) -> Boolean)? = null
+}
 
 // Main activity: navigation host. Managers stay Library-only, never from the game menu.
 class MainActivity : ComponentActivity() {
@@ -69,6 +78,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (isPlayer && PhysicalInput.keyHandler?.invoke(event) == true) return true
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        if (isPlayer && PhysicalInput.motionHandler?.invoke(event) == true) return true
+        return super.dispatchGenericMotionEvent(event)
+    }
+
     override fun onResume() {
         super.onResume()
         applyOrientation()
@@ -76,10 +95,12 @@ class MainActivity : ComponentActivity() {
 
     // True while the player is the current destination.
     private var isPlayer = false
+    private var playerTitleId: String? = null
 
-    fun onPlayerActiveChanged(active: Boolean) {
-        if (isPlayer == active) return
+    fun onPlayerActiveChanged(active: Boolean, titleId: String?) {
+        if (isPlayer == active && playerTitleId == titleId) return
         isPlayer = active
+        playerTitleId = titleId
         applyOrientation()
     }
 
@@ -87,7 +108,9 @@ class MainActivity : ComponentActivity() {
     // landscape while the lockLandscape setting is on.
     private fun applyOrientation() {
         requestedOrientation = if (isPlayer) {
-            if (SettingsStore(filesDir).loadGlobal().lockLandscape) {
+            val store = SettingsStore(filesDir)
+            val effective = store.loadGlobal().effective(playerTitleId?.let { store.loadPatch(it) })
+            if (effective.lockLandscape) {
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             } else {
                 ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -104,8 +127,9 @@ fun VitaslopApp(themeName: String, onThemeChange: (String) -> Unit) {
     val context = LocalContext.current
     val currentEntry by nav.currentBackStackEntryAsState()
     val isPlayer = currentEntry?.destination?.route?.startsWith("player/") == true
-    LaunchedEffect(isPlayer) {
-        (context as? MainActivity)?.onPlayerActiveChanged(isPlayer)
+    val playerTitleId = if (isPlayer) currentEntry?.arguments?.getString("titleId") else null
+    LaunchedEffect(isPlayer, playerTitleId) {
+        (context as? MainActivity)?.onPlayerActiveChanged(isPlayer, playerTitleId)
     }
     val library = remember { LibraryStore(context.filesDir) }
     val settings = remember { SettingsStore(context.filesDir) }

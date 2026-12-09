@@ -1670,6 +1670,10 @@ pub mod services {
     pub const MOTION_GET_SENSOR_STATE: u32 = 0x47D6_79EA;
     pub const MOTION_RESET: u32 = 0x0FD2_CDA2;
     pub const MOTION_STOP_SAMPLING: u32 = 0xAF32_CB1D;
+    pub const MOTION_GET_BASIC_ORIENTATION: u32 = 0x4F28_BFE0;
+    pub const MOTION_GET_DEVICE_LOCATION: u32 = 0x047F_060A;
+    pub const MOTION_GET_GYRO_BIAS_CORRECTION: u32 = 0xE8A2_8DA5;
+    pub const MOTION_SET_GYRO_BIAS_CORRECTION: u32 = 0xA4A7_E6E2;
     pub const NETCTL_ADHOC_DISCONNECT: u32 = 0xED43_B79A;
     // SceNetAdhocMatching: peer discovery over the ad-hoc radio. Modelled as a radio that
     // is present and finds NOBODY - see `vita::net`, and `NETCTL_ADHOC_GET_PEER_LIST`,
@@ -3697,6 +3701,10 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::MOTION_GET_SENSOR_STATE => "sceMotionGetSensorState",
         sv::MOTION_RESET => "sceMotionReset",
         sv::MOTION_STOP_SAMPLING => "sceMotionStopSampling",
+        sv::MOTION_GET_BASIC_ORIENTATION => "sceMotionGetBasicOrientation",
+        sv::MOTION_GET_DEVICE_LOCATION => "sceMotionGetDeviceLocation",
+        sv::MOTION_GET_GYRO_BIAS_CORRECTION => "sceMotionGetGyroBiasCorrection",
+        sv::MOTION_SET_GYRO_BIAS_CORRECTION => "sceMotionSetGyroBiasCorrection",
         sv::NETCTL_ADHOC_REGISTER_CALLBACK => "sceNetCtlAdhocRegisterCallback",
         sv::NETCTL_ADHOC_GET_IN_ADDR => "sceNetCtlAdhocGetInAddr",
         sv::NETCTL_ADHOC_GET_STATE => "sceNetCtlAdhocGetState",

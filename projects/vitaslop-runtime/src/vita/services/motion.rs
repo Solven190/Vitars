@@ -1,153 +1,332 @@
-//! SceMotion: fused pose and raw sensor state.
+//! SceMotion: fused pose and raw sensor state from the host world.
 
 use super::*;
+use crate::world::MotionFrame;
 
-/// Size of SceMotionState (vitasdk asserts 0xF8).
 const MOTION_STATE_SIZE: usize = 0xF8;
+const MOTION_SENSOR_STATE_SIZE: usize = 0x40;
+const MAX_SENSOR_RECORDS: i32 = 64;
+const NOT_SAMPLING: i32 = 0x8036_0206u32 as i32;
+const NULL_PARAMETER: i32 = 0x8036_0209u32 as i32;
+const OUT_OF_BOUNDS: i32 = 0x8036_0205u32 as i32;
+const ANGLE_OUT_OF_RANGE: i32 = 0x8036_020au32 as i32;
+
+fn put_f32(buf: &mut [u8], off: usize, v: f32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put_vec3(buf: &mut [u8], off: usize, v: [f32; 3]) {
+    for i in 0..3 {
+        put_f32(buf, off + i * 4, v[i]);
+    }
+}
+
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let (ax, ay, az, aw) = (a[0], a[1], a[2], a[3]);
+    let (bx, by, bz, bw) = (b[0], b[1], b[2], b[3]);
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
+fn quat_conj(q: [f32; 4]) -> [f32; 4] {
+    [-q[0], -q[1], -q[2], q[3]]
+}
+
+fn quat_norm(q: [f32; 4]) -> [f32; 4] {
+    let scale = q.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    if scale <= 0.0001 || !scale.is_finite() {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let q = q.map(|x| x / scale);
+    let n = q.iter().map(|x| x * x).sum::<f32>().sqrt();
+    q.map(|x| x / n)
+}
+
+fn rotation_matrix(q: [f32; 4]) -> [f32; 16] {
+    let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
+    [
+        1.0 - 2.0 * (y * y + z * z),
+        2.0 * (x * y + z * w),
+        2.0 * (x * z - y * w),
+        0.0,
+        2.0 * (x * y - z * w),
+        1.0 - 2.0 * (x * x + z * z),
+        2.0 * (y * z + x * w),
+        0.0,
+        2.0 * (x * z + y * w),
+        2.0 * (y * z - x * w),
+        1.0 - 2.0 * (x * x + y * y),
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ]
+}
+
+// Acceleration is the gravity vector, so basic orientation is its opposite.
+fn basic_orientation(accel: [f32; 3], threshold_deg: f32) -> [f32; 3] {
+    let mag = accel.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if mag < 0.1 {
+        return [0.0; 3];
+    }
+    let limit = threshold_deg.clamp(0.0, 45.0).to_radians().cos();
+    let unit = accel.map(|v| v / mag);
+    let axis = (0..3).max_by(|&a, &b| unit[a].abs().total_cmp(&unit[b].abs())).unwrap();
+    let mut out = [0.0; 3];
+    if unit[axis].abs() >= limit {
+        out[axis] = -unit[axis].signum();
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+struct SensorRecord {
+    frame: MotionFrame,
+    timestamp_us: u64,
+    counter: u32,
+}
+
+impl MotionState {
+    fn presented(&self, mut frame: MotionFrame) -> MotionFrame {
+        if self.deadband {
+            frame.angular_velocity = frame
+                .angular_velocity
+                .map(|v| if v.abs() < 0.005 { 0.0 } else { v });
+        }
+        frame
+    }
+
+    fn current(&mut self, world: &mut dyn crate::world::World, now_us: u64) -> MotionFrame {
+        if !self.sampling {
+            return self.last;
+        }
+        let frame = self.presented(world.poll_motion().sanitized());
+        self.last = frame;
+        if self.history.back().map(|r| r.frame) != Some(frame) {
+            self.counter = self.counter.wrapping_add(1);
+            self.history.push_back(SensorRecord {
+                frame,
+                timestamp_us: now_us,
+                counter: self.counter,
+            });
+            while self.history.len() > MAX_SENSOR_RECORDS as usize {
+                self.history.pop_front();
+            }
+        }
+        frame
+    }
+
+    fn oriented(&self, frame: MotionFrame) -> [f32; 4] {
+        let yaw = [0.0, 0.0, (self.yaw * 0.5).sin(), (self.yaw * 0.5).cos()];
+        quat_norm(quat_mul(
+            yaw,
+            quat_mul(quat_conj(self.origin), frame.quaternion),
+        ))
+    }
+}
 
 /// int sceMotionGetState(SceMotionState *motionState)
-/// A device at rest, flat: zero acceleration/velocity, identity orientation
-/// (quaternion and both matrices), timestamps from the virtual clock. The whole
-/// struct is written so a title reading any field sees a defined, neutral pose
-/// rather than stack garbage steering its camera.
 #[hostcall]
 pub(in crate::vita) fn motion_get_state(ctx: &mut GuestCtx, st: &mut VitaState, state: Ptr) -> i32 {
-    if !state.is_null() {
-        let now = st.guest_mono_us();
-        let mut buf = [0u8; MOTION_STATE_SIZE];
-        buf[0..4].copy_from_slice(&(now as u32).to_le_bytes()); // timestamp
-        let one = 1.0f32.to_le_bytes();
-        buf[52..56].copy_from_slice(&one); // deviceQuat.w (x,y,z stay 0)
-        for d in 0..4 {
-            // rotationMatrix @56 and nedMatrix @120: identity diagonals.
-            let i = 56 + d * 20;
-            buf[i..i + 4].copy_from_slice(&one);
-            let j = 120 + d * 20;
-            buf[j..j + 4].copy_from_slice(&one);
-        }
-        buf[200..208].copy_from_slice(&now.to_le_bytes()); // hostTimestamp
-        ctx.write_bytes(state.addr(), &buf);
+    if !st.motion.sampling {
+        ctx.ret(NOT_SAMPLING as u32); return;
     }
+    if state.is_null() {
+        ctx.ret(NULL_PARAMETER as u32); return;
+    }
+    let now = st.guest_mono_us();
+    let frame = st.motion.current(&mut *st.world, now);
+    let q = st.motion.oriented(frame);
+    let matrix = rotation_matrix(q);
+    let mut buf = [0u8; MOTION_STATE_SIZE];
+    buf[0..4].copy_from_slice(&(now as u32).to_le_bytes());
+    put_vec3(&mut buf, 4, frame.acceleration);
+    put_vec3(&mut buf, 16, frame.angular_velocity);
+    for i in 0..4 {
+        put_f32(&mut buf, 40 + i * 4, q[i]);
+    }
+    for (i, v) in matrix.iter().enumerate() {
+        put_f32(&mut buf, 56 + i * 4, *v);
+    }
+    if st.motion.magnetometer {
+        for (i, v) in matrix.iter().enumerate() {
+            put_f32(&mut buf, 120 + i * 4, *v);
+        }
+        buf[244] = 0;
+    } else {
+        for d in 0..4 {
+            put_f32(&mut buf, 120 + d * 20, 1.0);
+        }
+        buf[244] = 1;
+    }
+    let threshold = f32::from_bits(st.motion.angle_threshold);
+    put_vec3(&mut buf, 188, basic_orientation(frame.acceleration, threshold));
+    buf[200..208].copy_from_slice(&now.to_le_bytes());
+    ctx.write_bytes(state.addr(), &buf);
     0
 }
-
-/// Size of `SceMotionSensorState` (vitasdk asserts 0x40).
-const MOTION_SENSOR_STATE_SIZE: usize = 0x40;
 
 /// int sceMotionGetSensorState(SceMotionSensorState *sensorState, int numRecords)
-///
-/// The RAW sensors, as opposed to the fused pose [`motion_get_state`] reports. A title
-/// asks for `numRecords` of history at once and walks the array, so every record is
-/// written - a short fill would leave the tail as whatever the buffer held.
-///
-/// **The accelerometer reads 1 g, not zero.** A device at rest still measures the
-/// reaction to gravity; zero is FREE FALL, which is not a resting state and which a title
-/// that normalizes the vector divides by. The magnitude is therefore established. The AXIS
-/// is taken from the one statement in `psp2/motion.h` that fixes the frame - `SceMotionDeviceLocation`
-/// says +z is perpendicular through the screen "as if the device were laying on a flat
-/// surface, oled/lcd side facing upwards" - so a device lying face-up reads +1 on z. The
-/// gyro reads zero, which needs no convention: nothing is rotating.
 #[hostcall]
-pub(in crate::vita) fn motion_get_sensor_state(
-    ctx: &mut GuestCtx,
-    st: &mut VitaState,
-    state: Ptr,
-    num_records: i32,
-) -> i32 {
-    if state.is_null() || num_records <= 0 {
-        // Nothing asked for is nothing to write, and that is a success on hardware too.
-        0
-    } else {
-        write_sensor_records(ctx, st, state.addr(), num_records as usize)
+pub(in crate::vita) fn motion_get_sensor_state(ctx: &mut GuestCtx, st: &mut VitaState, state: Ptr, num_records: i32) -> i32 {
+    if !st.motion.sampling {
+        ctx.ret(NOT_SAMPLING as u32); return;
     }
-}
-
-/// The body of [`motion_get_sensor_state`], split out so it can use early returns.
-fn write_sensor_records(
-    ctx: &mut GuestCtx,
-    st: &mut VitaState,
-    state: u32,
-    num_records: usize,
-) -> i32 {
+    if num_records <= 0 || num_records >= MAX_SENSOR_RECORDS {
+        ctx.ret(OUT_OF_BOUNDS as u32); return;
+    }
+    if state.is_null() {
+        ctx.ret(NULL_PARAMETER as u32); return;
+    }
     let now = st.guest_mono_us();
-    let mut buf = vec![0u8; MOTION_SENSOR_STATE_SIZE * num_records];
-    for i in 0..num_records {
+    let frame = st.motion.current(&mut *st.world, now);
+    let n = num_records as usize;
+    let fallback = SensorRecord {
+        frame,
+        timestamp_us: now,
+        counter: st.motion.counter,
+    };
+    let hist: Vec<SensorRecord> = st.motion.history.iter().copied().collect();
+    let mut buf = vec![0u8; MOTION_SENSOR_STATE_SIZE * n];
+    for i in 0..n {
+        let record = if hist.is_empty() {
+            fallback
+        } else {
+            hist[hist.len().saturating_sub(n - i).min(hist.len() - 1)]
+        };
         let b = i * MOTION_SENSOR_STATE_SIZE;
-        // accelerometer.z = 1.0 g (x, y and the whole gyro stay 0).
-        buf[b + 8..b + 12].copy_from_slice(&1.0f32.to_le_bytes());
-        buf[b + 36..b + 40].copy_from_slice(&(now as u32).to_le_bytes()); // timestamp
-        buf[b + 40..b + 44].copy_from_slice(&(i as u32).to_le_bytes()); // counter
-        buf[b + 48..b + 56].copy_from_slice(&now.to_le_bytes()); // hostTimestamp
+        put_vec3(&mut buf, b, record.frame.acceleration);
+        put_vec3(&mut buf, b + 12, record.frame.angular_velocity);
+        buf[b + 36..b + 40].copy_from_slice(&(record.timestamp_us as u32).to_le_bytes());
+        buf[b + 40..b + 44].copy_from_slice(&record.counter.to_le_bytes());
+        buf[b + 48..b + 56].copy_from_slice(&record.timestamp_us.to_le_bytes());
     }
-    ctx.write_bytes(state, &buf);
+    ctx.write_bytes(state.addr(), &buf);
     0
 }
 
-/// What SceMotion keeps between calls - the guest's own settings, each held so its getter
-/// answers with what the setter was given. Owned here; `VitaState` holds one.
 pub(crate) struct MotionState {
-    /// Whether `sceMotionMagnetometerOn` has been called and not turned off again. The
-    /// guest's own state, read back by `sceMotionGetMagnetometerState`.
     magnetometer: bool,
-    /// `sceMotionSetDeadband` / `sceMotionSetTiltCorrection`: the two tuning bits, held
-    /// for the same reason the magnetometer bit is - each has a getter, and a title told
-    /// its setting did not take has been told two different things. Both change nothing
-    /// about what `sceMotionGetState` reports, since the modelled device is at rest.
-    /// The device powers up with both enabled.
     deadband: bool,
     tilt_correction: bool,
-    /// `sceMotionSetAngleThreshold`'s float, as bits; held for its getter.
     angle_threshold: u32,
+    gyro_bias: bool,
+    sampling: bool,
+    origin: [f32; 4],
+    yaw: f32,
+    last: MotionFrame,
+    history: std::collections::VecDeque<SensorRecord>,
+    counter: u32,
 }
 
 impl Default for MotionState {
     fn default() -> Self {
-        MotionState {
+        Self {
             magnetometer: false,
             deadband: true,
             tilt_correction: true,
-            angle_threshold: 0,
+            angle_threshold: 20.0f32.to_bits(),
+            gyro_bias: true,
+            sampling: false,
+            origin: [0.0, 0.0, 0.0, 1.0],
+            yaw: 0.0,
+            last: MotionFrame::default(),
+            history: std::collections::VecDeque::new(),
+            counter: 0,
         }
     }
 }
 
-/// int sceMotionMagnetometerOn(void) / int sceMotionMagnetometerOff(void)
-///
-/// Really flips the sampling bit, because [`motion_get_magnetometer_state`] reads it back
-/// and a title that turns the magnetometer on and then finds it off has been told two
-/// different things. `on` selects which way.
+pub(in crate::vita) fn motion_sampling_set(ctx: &mut GuestCtx, st: &mut VitaState, on: bool) {
+    if on && st.motion.sampling {
+        ctx.ret(0x8036_0207);
+        return;
+    }
+    if !on && !st.motion.sampling {
+        ctx.ret(NOT_SAMPLING as u32);
+        return;
+    }
+    st.motion.sampling = on;
+    st.motion.history.clear();
+    if on {
+        let now = st.guest_mono_us();
+        let frame = st.motion.current(&mut *st.world, now);
+        st.motion.origin = frame.quaternion;
+        st.motion.yaw = 0.0;
+    }
+    ctx.ret(0);
+}
+
+#[hostcall]
+pub(in crate::vita) fn motion_get_basic_orientation(ctx: &mut GuestCtx, st: &mut VitaState, out: Ptr) -> i32 {
+    if !st.motion.sampling {
+        ctx.ret(NOT_SAMPLING as u32); return;
+    }
+    if out.is_null() {
+        ctx.ret(NULL_PARAMETER as u32); return;
+    }
+    let now = st.guest_mono_us();
+    let frame = st.motion.current(&mut *st.world, now);
+    let v = basic_orientation(
+        frame.acceleration,
+        f32::from_bits(st.motion.angle_threshold),
+    );
+    let mut buf = [0u8; 12];
+    put_vec3(&mut buf, 0, v);
+    ctx.write_bytes(out.addr(), &buf);
+    0
+}
+
+#[hostcall]
+pub(in crate::vita) fn motion_get_device_location(ctx: &mut GuestCtx, _st: &mut VitaState, out: Ptr) -> i32 {
+    if out.is_null() {
+        ctx.ret(NULL_PARAMETER as u32); return;
+    }
+    let mut buf = [0u8; 0x30];
+    put_vec3(&mut buf, 0, [13.0, 19.0, -8.0]);
+    put_vec3(&mut buf, 12, [13.0, 19.0, -8.0]);
+    ctx.write_bytes(out.addr(), &buf);
+    0
+}
+
+pub(in crate::vita) fn motion_set_gyro_bias(ctx: &mut GuestCtx, st: &mut VitaState) {
+    st.motion.gyro_bias = ctx.arg(0) != 0;
+    ctx.ret(0);
+}
+
+pub(in crate::vita) fn motion_get_gyro_bias(ctx: &mut GuestCtx, st: &mut VitaState) {
+    ctx.ret(u32::from(st.motion.gyro_bias));
+}
+
 pub(in crate::vita) fn motion_magnetometer_set(ctx: &mut GuestCtx, st: &mut VitaState, on: bool) {
     st.motion.magnetometer = on;
     ctx.ret(0);
 }
 
-/// int sceMotionSetAngleThreshold(float angle) / float sceMotionGetAngleThreshold(void)
-/// Held as bits; the modelled device never moves, so the threshold changes nothing
-/// it reports, but the getter answers with what was set.
-pub(in crate::vita) fn motion_set_angle_threshold(ctx: &mut GuestCtx, st: &mut VitaState) {
-    st.motion.angle_threshold = ctx.arg(0);
-    ctx.ret(0);
+#[hostcall]
+pub(in crate::vita) fn motion_set_angle_threshold(ctx: &mut GuestCtx, st: &mut VitaState, angle: f32) -> i32 {
+    if !angle.is_finite() || angle > 45.0 {
+        ctx.ret(ANGLE_OUT_OF_RANGE as u32); return;
+    }
+    st.motion.angle_threshold = angle.max(0.0).to_bits();
+    0
 }
 
-pub(in crate::vita) fn motion_get_angle_threshold(ctx: &mut GuestCtx, st: &mut VitaState) {
-    // A float return travels in r0 on this ABI (softfp), which `ret` writes.
-    ctx.ret(st.motion.angle_threshold);
+#[hostcall]
+pub(in crate::vita) fn motion_get_angle_threshold(_ctx: &mut GuestCtx, st: &mut VitaState) -> f32 {
+    f32::from_bits(st.motion.angle_threshold)
 }
 
-/// int sceMotionGetMagnetometerState(void)
-/// 1 if magnetometer sampling is enabled, 0 if not - read off the bit the two calls above
-/// set. This is the guest's own state, so it is exact.
 #[hostcall]
 pub(in crate::vita) fn motion_get_magnetometer_state(_ctx: &mut GuestCtx, st: &mut VitaState) -> i32 {
     i32::from(st.motion.magnetometer)
 }
 
-/// int sceMotionSetDeadband(int setValue) / int sceMotionSetTiltCorrection(int setValue)
-///
-/// The two motion tuning bits. Neither changes what [`motion_get_state`] reports - the
-/// modelled device is perfectly still and perfectly level, so there is no jitter to
-/// filter and no tilt to correct - but each is HELD, because each has a getter below.
-/// `tilt` selects which bit.
 pub(in crate::vita) fn motion_set_tuning(ctx: &mut GuestCtx, st: &mut VitaState, tilt: bool) {
     let on = ctx.arg(0) != 0;
     if tilt {
@@ -158,36 +337,50 @@ pub(in crate::vita) fn motion_set_tuning(ctx: &mut GuestCtx, st: &mut VitaState,
     ctx.ret(0);
 }
 
-/// int sceMotionGetDeadband(void) / int sceMotionGetTiltCorrection(void)
-/// 1 if the bit is enabled, 0 if not. Both power up enabled, which is what the device
-/// documents, so a title that only ever reads them sees the device's own defaults.
 pub(in crate::vita) fn motion_get_tuning(ctx: &mut GuestCtx, st: &mut VitaState, tilt: bool) {
-    let on = if tilt {
+    ctx.ret(u32::from(if tilt {
         st.motion.tilt_correction
     } else {
         st.motion.deadband
+    }));
+}
+
+#[hostcall]
+pub(in crate::vita) fn motion_rotate_yaw(_ctx: &mut GuestCtx, st: &mut VitaState, radians: f32) -> i32 {
+    if radians.is_finite() {
+        st.motion.yaw = (st.motion.yaw + radians).rem_euclid(std::f32::consts::TAU);
+        if st.motion.yaw > std::f32::consts::PI {
+            st.motion.yaw -= std::f32::consts::TAU;
+        }
+    }
+    0
+}
+
+#[hostcall]
+pub(in crate::vita) fn motion_reset(_ctx: &mut GuestCtx, st: &mut VitaState) -> i32 {
+    let frame = if st.motion.sampling {
+        let now = st.guest_mono_us();
+        st.motion.current(&mut *st.world, now)
+    } else {
+        st.world.poll_motion().sanitized()
     };
-    ctx.ret(u32::from(on));
-}
-
-/// int sceMotionRotateYaw(float radians)
-///
-/// Rotates the fused orientation's yaw reference. Ours is the identity at rest and the
-/// device never moves, so the rotated frame is still a constant one - there is nothing
-/// to accumulate into. Accepted (the API returns 0 unconditionally) rather than refused,
-/// for the same reason [`motion_reset`] is.
-#[hostcall]
-pub(in crate::vita) fn motion_rotate_yaw(_ctx: &mut GuestCtx, _st: &mut VitaState, _radians: f32) -> i32 {
+    st.motion.origin = frame.quaternion;
+    st.motion.yaw = 0.0;
     0
 }
 
-/// int sceMotionReset(void)
-///
-/// Re-references the fused orientation to the device's current pose. Ours is already the
-/// identity at rest ([`motion_get_state`]), so re-referencing it to the current pose
-/// leaves it the identity - this genuinely has nothing to do, rather than having work
-/// skipped.
-#[hostcall]
-pub(in crate::vita) fn motion_reset(_ctx: &mut GuestCtx, _st: &mut VitaState) -> i32 {
-    0
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn basic_orientation_faces_up() {
+        assert_eq!(basic_orientation([0.0, 0.0, -1.0], 20.0), [0.0, 0.0, 1.0]);
+        assert_eq!(basic_orientation([0.0, 0.1, -0.99], 20.0), [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn identity_matrix() {
+        assert_eq!(rotation_matrix([0.0, 0.0, 0.0, 1.0])[0], 1.0);
+    }
 }

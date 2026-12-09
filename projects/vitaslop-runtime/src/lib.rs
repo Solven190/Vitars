@@ -61,7 +61,7 @@ pub use sched::{
 };
 pub use timeline::{InputSegment, SharedTimeline, Timeline, TimelineWorld};
 pub use world::{
-    CtrlFrame, DeterministicWorld, LocationFix, LocationPermission, MAX_TOUCH_POINTS, Record,
+    CtrlFrame, DeterministicWorld, LocationFix, LocationPermission, MAX_TOUCH_POINTS, MotionFrame, Record,
     Replay, TouchFrame, TouchPoint, World, WorldEvent,
 };
 

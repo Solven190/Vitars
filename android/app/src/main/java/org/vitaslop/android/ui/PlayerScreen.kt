@@ -1,6 +1,16 @@
 package org.vitaslop.android.ui
 
 import android.content.Context
+import android.content.res.Configuration
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.hardware.input.InputManager
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.Surface
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
@@ -42,6 +52,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.key
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,6 +63,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -67,6 +80,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.vitaslop.android.BuildConfig
 import org.vitaslop.android.NativeBridge
+import org.vitaslop.android.PhysicalInput
 import org.vitaslop.android.R
 import org.vitaslop.android.data.LibraryStore
 import org.vitaslop.android.data.SettingsStore
@@ -90,6 +104,7 @@ private const val GUEST_DISPLAY_WIDTH = 960
 private const val GUEST_DISPLAY_HEIGHT = 544
 private const val FRONT_PANEL_WIDTH = 1920
 private const val FRONT_PANEL_HEIGHT = 1088
+private const val REAR_PANEL_HEIGHT = 890
 private const val MAX_TOUCH_POINTS = 8
 private const val AUDIO_DUCK_GAIN = 0.2f
 private const val AUDIO_MIN_BUFFER_BYTES = 8192
@@ -123,6 +138,64 @@ fun PlayerScreen(
     val globalSettings = remember { settingsStore.loadGlobal() }
     var settings by remember { mutableStateOf(globalSettings.effective(settingsStore.loadPatch(title.titleId))) }
     var uiPrefs by remember { mutableStateOf(uiPrefsStore.load()) }
+    val touchCtrlRef = remember { AtomicReference(CtrlState()) }
+    val physicalKeysRef = remember { AtomicReference<Map<Int, Set<Int>>>(emptyMap()) }
+    val physicalAxesRef = remember { AtomicReference<Map<Int, CtrlState>>(emptyMap()) }
+    val lastAxisDeviceRef = remember { AtomicReference<Int?>(null) }
+    var rearHeld by remember { mutableStateOf(false) }
+    val lastRawMotionQuatRef = remember { AtomicReference(floatArrayOf(0f, 0f, 0f, 1f)) }
+    fun rotatedMotionQuat(raw: FloatArray, rotation: Int): FloatArray {
+        val angle = when (rotation) {
+            Surface.ROTATION_90 -> -1.5707964f
+            Surface.ROTATION_180 -> 3.1415927f
+            Surface.ROTATION_270 -> 1.5707964f
+            else -> 0f
+        }
+        val s = kotlin.math.sin(angle / 2f)
+        val c = kotlin.math.cos(angle / 2f)
+        return floatArrayOf(
+            raw[0] * c + raw[1] * s,
+            -raw[0] * s + raw[1] * c,
+            raw[2] * c + raw[3] * s,
+            -raw[2] * s + raw[3] * c
+        )
+    }
+    @Suppress("DEPRECATION")
+    fun sendNeutralMotion() {
+        if (!NativeBridge.libraryLoaded) return
+        val rotation = (context as? android.app.Activity)?.windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
+        val q = rotatedMotionQuat(lastRawMotionQuatRef.get(), rotation)
+        NativeBridge.nativeSetMotion(0f, 0f, -1f, 0f, 0f, 0f, q[0], q[1], q[2], q[3])
+    }
+    var inputResetGeneration by remember { mutableStateOf(0) }
+    val rearHeldState = rememberUpdatedState(rearHeld)
+    val rearTouchState = rememberUpdatedState(settings.rearTouch)
+    fun publishCtrl() {
+        if (!NativeBridge.libraryLoaded) return
+        val t = touchCtrlRef.get()
+        val keyButtons = physicalKeysRef.get().values.flatten().fold(0) { acc, code -> acc or vitaButtonForKey(code) }
+        val axes = physicalAxesRef.get()
+        val axisButtons = axes.values.fold(0) { acc, state -> acc or state.buttons }
+        val p = lastAxisDeviceRef.get()?.let { axes[it] } ?: CtrlState()
+        NativeBridge.nativeSetCtrl(
+            keyButtons or axisButtons or t.buttons,
+            if (p.lx != 128 || p.ly != 128) p.lx else t.lx,
+            if (p.lx != 128 || p.ly != 128) p.ly else t.ly,
+            if (p.rx != 128 || p.ry != 128) p.rx else t.rx,
+            if (p.rx != 128 || p.ry != 128) p.ry else t.ry
+        )
+    }
+    fun clearPhysicalInput() {
+        physicalKeysRef.set(emptyMap()); physicalAxesRef.set(emptyMap()); lastAxisDeviceRef.set(null)
+    }
+    fun resetInput() {
+        touchCtrlRef.set(CtrlState()); clearPhysicalInput(); rearHeld = false; inputResetGeneration++
+        activeTouch.clear()
+        if (!NativeBridge.libraryLoaded) return
+        NativeBridge.nativeSetCtrl(0, 128, 128, 128, 128)
+        NativeBridge.nativeSetTouch(0, IntArray(0))
+        NativeBridge.nativeSetTouch(1, IntArray(0))
+    }
     val audioAttributes = remember {
         AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_GAME)
@@ -201,12 +274,12 @@ fun PlayerScreen(
         if (lifecycle == null) return@DisposableEffect onDispose {}
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_PAUSE -> if (settings.pauseOnBlur) {
+                Lifecycle.Event.ON_PAUSE -> { resetInput(); if (settings.pauseOnBlur) {
                     autoPaused = true
                     if (booted) {
                         NativeBridge.nativePause()
                         autoPauseActive.set(true)
-                    }
+                    } }
                 }
                 Lifecycle.Event.ON_RESUME -> {
                     autoPaused = false
@@ -330,6 +403,7 @@ fun PlayerScreen(
             }
         }
         onDispose {
+            resetInput()
             running.set(false)
             job.cancel()
             track.stop()
@@ -342,6 +416,157 @@ fun PlayerScreen(
                 withTimeoutOrNull(SHUTDOWN_JOIN_TIMEOUT_MS) { job.join() }
                 NativeBridge.nativeShutdown(bootToken)
             }
+        }
+    }
+
+
+    // Physical controller and keyboard, registered only for this player.
+    DisposableEffect(title.titleId, settings.stickDeadzone, showMenu, imeGeneration, paused, booted, finished, error) {
+        if (!booted || finished || error.isNotEmpty()) return@DisposableEffect onDispose {}
+        val inputManager = context.getSystemService(Context.INPUT_SERVICE) as? InputManager
+        val rightStickPairs = mutableMapOf<Int, Pair<Int, Int>>()
+        val deviceListener = object : InputManager.InputDeviceListener {
+            override fun onInputDeviceAdded(deviceId: Int) {}
+            override fun onInputDeviceChanged(deviceId: Int) { rightStickPairs.remove(deviceId) }
+            override fun onInputDeviceRemoved(deviceId: Int) {
+                physicalKeysRef.set(physicalKeysRef.get() - deviceId)
+                physicalAxesRef.set(physicalAxesRef.get() - deviceId)
+                if (lastAxisDeviceRef.get() == deviceId) lastAxisDeviceRef.set(physicalAxesRef.get().keys.lastOrNull())
+                rightStickPairs.remove(deviceId)
+                publishCtrl()
+            }
+        }
+        inputManager?.registerInputDeviceListener(deviceListener, null)
+        PhysicalInput.keyHandler = handler@{ event ->
+            if (showMenu || paused || imeGeneration != 0) return@handler false
+            if (event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_VOLUME_UP || event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) return@handler false
+            if (vitaButtonForKey(event.keyCode) == 0) return@handler false
+            val devices = physicalKeysRef.get().toMutableMap()
+            val held = devices[event.deviceId].orEmpty().toMutableSet()
+            when (event.action) {
+                KeyEvent.ACTION_DOWN -> held.add(event.keyCode)
+                KeyEvent.ACTION_UP -> held.remove(event.keyCode)
+                else -> return@handler false
+            }
+            if (held.isEmpty()) devices.remove(event.deviceId) else devices[event.deviceId] = held
+            physicalKeysRef.set(devices); publishCtrl(); true
+        }
+        PhysicalInput.motionHandler = handler@{ event ->
+            if (showMenu || paused || imeGeneration != 0) return@handler false
+            if (event.action != MotionEvent.ACTION_MOVE) return@handler false
+            if (!event.isFromSource(InputDevice.SOURCE_JOYSTICK) && !event.isFromSource(InputDevice.SOURCE_GAMEPAD)) return@handler false
+            val device = InputDevice.getDevice(event.deviceId)
+            fun range(axis: Int) = device?.getMotionRange(axis, event.source)
+            fun axis(axis: Int): Int {
+                val v = event.getAxisValue(axis)
+                val dz = maxOf(settings.stickDeadzone, range(axis)?.flat ?: 0f)
+                val a = kotlin.math.abs(v)
+                val scaled = if (a < dz) 0f else (a - dz) / (1f - dz).coerceAtLeast(0.001f) * kotlin.math.sign(v)
+                return (128f + scaled * 127f).roundToInt().coerceIn(0, 255)
+            }
+            val rightPair = rightStickPairs.getOrPut(event.deviceId) {
+                val z = range(MotionEvent.AXIS_Z); val rz = range(MotionEvent.AXIS_RZ)
+                if (z != null && rz != null && z.min < 0f && rz.min < 0f) {
+                    MotionEvent.AXIS_Z to MotionEvent.AXIS_RZ
+                } else {
+                    MotionEvent.AXIS_RX to MotionEvent.AXIS_RY
+                }
+            }
+            var buttons = 0
+            val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
+            val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
+            if (hatX < -0.5f) buttons = buttons or VitaButtons.LEFT
+            if (hatX > 0.5f) buttons = buttons or VitaButtons.RIGHT
+            if (hatY < -0.5f) buttons = buttons or VitaButtons.UP
+            if (hatY > 0.5f) buttons = buttons or VitaButtons.DOWN
+            if (maxOf(event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_BRAKE)) > 0.5f) buttons = buttons or VitaButtons.L
+            if (maxOf(event.getAxisValue(MotionEvent.AXIS_RTRIGGER), event.getAxisValue(MotionEvent.AXIS_GAS)) > 0.5f) buttons = buttons or VitaButtons.R
+            val state = CtrlState(
+                buttons,
+                axis(MotionEvent.AXIS_X),
+                axis(MotionEvent.AXIS_Y),
+                axis(rightPair.first),
+                axis(rightPair.second)
+            )
+            physicalAxesRef.set(physicalAxesRef.get() + (event.deviceId to state))
+            lastAxisDeviceRef.set(event.deviceId)
+            publishCtrl(); true
+        }
+        onDispose {
+            PhysicalInput.keyHandler = null
+            PhysicalInput.motionHandler = null
+            inputManager?.unregisterInputDeviceListener(deviceListener)
+            clearPhysicalInput(); publishCtrl()
+        }
+    }
+
+    // Real motion sensors while playing.
+    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    @Suppress("DEPRECATION")
+    val displayRotation = (context as? android.app.Activity)?.windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
+    DisposableEffect(booted, paused, autoPaused, settings.motion, landscape, displayRotation) {
+        if (!booted || paused || autoPaused || !settings.motion) {
+            if (booted) sendNeutralMotion()
+            return@DisposableEffect onDispose {}
+        }
+        val manager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        if (manager == null) return@DisposableEffect onDispose {}
+        var accel = floatArrayOf(0f, 0f, -1f)
+        var gyro = floatArrayOf(0f, 0f, 0f)
+        var quat = lastRawMotionQuatRef.get()
+        var accelAt = 0L
+        var gyroAt = 0L
+        var quatAt = 0L
+        @Suppress("DEPRECATION")
+        fun send() {
+            if (!NativeBridge.libraryLoaded) return
+            val rotation = (context as? android.app.Activity)?.windowManager?.defaultDisplay?.rotation ?: displayRotation
+            val now = android.os.SystemClock.elapsedRealtimeNanos()
+            val liveAccel = if (accelAt != 0L && now - accelAt > 1_000_000_000L) floatArrayOf(0f, 0f, -1f) else accel
+            val liveGyro = if (gyroAt == 0L || now - gyroAt > 250_000_000L) floatArrayOf(0f, 0f, 0f) else gyro
+            val liveQuat = if (quatAt != 0L && now - quatAt > 1_000_000_000L) lastRawMotionQuatRef.get() else quat
+            val (ax, ay) = when (rotation) {
+                Surface.ROTATION_90 -> -liveAccel[1] to liveAccel[0]
+                Surface.ROTATION_180 -> -liveAccel[0] to -liveAccel[1]
+                Surface.ROTATION_270 -> liveAccel[1] to -liveAccel[0]
+                else -> liveAccel[0] to liveAccel[1]
+            }
+            val (gx, gy) = when (rotation) {
+                Surface.ROTATION_90 -> -liveGyro[1] to liveGyro[0]
+                Surface.ROTATION_180 -> -liveGyro[0] to -liveGyro[1]
+                Surface.ROTATION_270 -> liveGyro[1] to -liveGyro[0]
+                else -> liveGyro[0] to liveGyro[1]
+            }
+            val q = rotatedMotionQuat(liveQuat, rotation)
+            NativeBridge.nativeSetMotion(ax, ay, liveAccel[2], gx, gy, liveGyro[2], q[0], q[1], q[2], q[3])
+        }
+        val listener = object : SensorEventListener {
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+            override fun onSensorChanged(event: SensorEvent) {
+                when (event.sensor.type) {
+                    Sensor.TYPE_ACCELEROMETER -> { accel = floatArrayOf(-event.values[0] / 9.80665f, -event.values[1] / 9.80665f, -event.values[2] / 9.80665f); accelAt = android.os.SystemClock.elapsedRealtimeNanos() }
+                    Sensor.TYPE_GYROSCOPE -> { gyro = floatArrayOf(event.values[0], event.values[1], event.values[2]); gyroAt = android.os.SystemClock.elapsedRealtimeNanos() }
+                    Sensor.TYPE_GAME_ROTATION_VECTOR, Sensor.TYPE_ROTATION_VECTOR -> {
+                        val q = FloatArray(4)
+                        SensorManager.getQuaternionFromVector(q, event.values)
+                        // Android returns w,x,y,z.
+                        quat = floatArrayOf(q[1], q[2], q[3], q[0]); lastRawMotionQuatRef.set(quat); quatAt = android.os.SystemClock.elapsedRealtimeNanos()
+                    }
+                    else -> return
+                }
+                send()
+            }
+        }
+        var registered = 0
+        listOf(Sensor.TYPE_ACCELEROMETER, Sensor.TYPE_GYROSCOPE, Sensor.TYPE_GAME_ROTATION_VECTOR)
+            .forEach { type -> manager.getDefaultSensor(type)?.let { if (manager.registerListener(listener, it, SensorManager.SENSOR_DELAY_GAME)) registered++ } }
+        if (manager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR) == null) {
+            manager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)?.let { if (manager.registerListener(listener, it, SensorManager.SENSOR_DELAY_GAME)) registered++ }
+        }
+        if (registered == 0) sendNeutralMotion()
+        onDispose {
+            manager.unregisterListener(listener)
+            sendNeutralMotion()
         }
     }
 
@@ -383,7 +608,10 @@ fun PlayerScreen(
                             } else {
                                 val point = toPanelPoint(change.position.x, change.position.y, size.width, size.height, settings.scaling)
                                 if (point != null) {
-                                    active[id] = TouchPoint(point.first, point.second, change.pressure)
+                                    val existing = active[id]
+                                    val port = existing?.port ?: if (rearTouchState.value && rearHeldState.value) 1 else 0
+                                    val y = if (port == 1) (point.second * REAR_PANEL_HEIGHT / FRONT_PANEL_HEIGHT).coerceAtMost(REAR_PANEL_HEIGHT - 1) else point.second
+                                    active[id] = TouchPoint(point.first, y, change.pressure, port)
                                     changed = true
                                 } else if (active.remove(id) != null) {
                                     changed = true
@@ -447,6 +675,7 @@ fun PlayerScreen(
                     .padding(8.dp)
                     .size(40.dp)
                     .clickable {
+                        resetInput()
                         if (!paused) {
                             NativeBridge.nativePause()
                             paused = true
@@ -464,12 +693,17 @@ fun PlayerScreen(
             }
         }
         if (booted) {
+            key(inputResetGeneration) {
             TouchPad(
                 settingsScale = settings.pad.scale,
                 deadzone = settings.stickDeadzone,
-                onCtrl = { buttons, lx, ly, rx, ry -> sendCtrl(buttons, lx, ly, rx, ry) },
+                vibrate = settings.pad.vibrate,
+                rearTouch = settings.rearTouch,
+                onRearHold = { rearHeld = it },
+                onCtrl = { buttons, lx, ly, rx, ry -> touchCtrlRef.set(CtrlState(buttons, lx, ly, rx, ry)); publishCtrl() },
                 modifier = Modifier.align(Alignment.BottomCenter).alpha(settings.pad.opacity)
             )
+            }
         }
     }
     if (showMenu) {
@@ -574,8 +808,33 @@ private fun hudAlignment(position: String): Alignment = when (position) {
     else -> Alignment.TopCenter
 }
 
+private fun vitaButtonForKey(keyCode: Int): Int = when (keyCode) {
+    KeyEvent.KEYCODE_DPAD_UP_LEFT -> VitaButtons.UP or VitaButtons.LEFT
+    KeyEvent.KEYCODE_DPAD_UP_RIGHT -> VitaButtons.UP or VitaButtons.RIGHT
+    KeyEvent.KEYCODE_DPAD_DOWN_LEFT -> VitaButtons.DOWN or VitaButtons.LEFT
+    KeyEvent.KEYCODE_DPAD_DOWN_RIGHT -> VitaButtons.DOWN or VitaButtons.RIGHT
+    KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_X -> VitaButtons.CROSS
+    KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_Z -> VitaButtons.CIRCLE
+    KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_A -> VitaButtons.SQUARE
+    KeyEvent.KEYCODE_BUTTON_Y, KeyEvent.KEYCODE_S -> VitaButtons.TRIANGLE
+    KeyEvent.KEYCODE_BUTTON_L1, KeyEvent.KEYCODE_Q -> VitaButtons.L
+    KeyEvent.KEYCODE_BUTTON_R1, KeyEvent.KEYCODE_E -> VitaButtons.R
+    KeyEvent.KEYCODE_BUTTON_L2 -> VitaButtons.L
+    KeyEvent.KEYCODE_BUTTON_R2 -> VitaButtons.R
+    KeyEvent.KEYCODE_BUTTON_THUMBL -> VitaButtons.L3
+    KeyEvent.KEYCODE_BUTTON_THUMBR -> VitaButtons.R3
+    KeyEvent.KEYCODE_BUTTON_START, KeyEvent.KEYCODE_ENTER -> VitaButtons.START
+    KeyEvent.KEYCODE_BUTTON_SELECT, KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT -> VitaButtons.SELECT
+    KeyEvent.KEYCODE_DPAD_UP -> VitaButtons.UP
+    KeyEvent.KEYCODE_DPAD_DOWN -> VitaButtons.DOWN
+    KeyEvent.KEYCODE_DPAD_LEFT -> VitaButtons.LEFT
+    KeyEvent.KEYCODE_DPAD_RIGHT -> VitaButtons.RIGHT
+    else -> 0
+}
+
 // Live front-touch finger: panel pixels + pressure.
-private data class TouchPoint(val x: Int, val y: Int, val pressure: Float)
+private data class TouchPoint(val x: Int, val y: Int, val pressure: Float, val port: Int = 0)
+private data class CtrlState(val buttons: Int = 0, val lx: Int = 128, val ly: Int = 128, val rx: Int = 128, val ry: Int = 128)
 
 // View pixels to front-panel pixels, inverting the Fit letterbox.
 private fun toPanelPoint(px: Float, py: Float, viewW: Int, viewH: Int, scaling: String): Pair<Int, Int>? {
@@ -585,10 +844,10 @@ private fun toPanelPoint(px: Float, py: Float, viewW: Int, viewH: Int, scaling: 
     val rw = rect[2]
     val rh = rect[3]
     if (rw <= 0 || rh <= 0) return null
-    val gx = ((px - rx) * GUEST_DISPLAY_WIDTH / rw).toInt()
-    val gy = ((py - ry) * GUEST_DISPLAY_HEIGHT / rh).toInt()
-    if (gx < 0 || gx >= GUEST_DISPLAY_WIDTH || gy < 0 || gy >= GUEST_DISPLAY_HEIGHT) return null
-    return Pair(gx * FRONT_PANEL_WIDTH / GUEST_DISPLAY_WIDTH, gy * FRONT_PANEL_HEIGHT / GUEST_DISPLAY_HEIGHT)
+    val gx = ((px - rx) * GUEST_DISPLAY_WIDTH / rw).roundToInt().coerceIn(0, GUEST_DISPLAY_WIDTH - 1)
+    val gy = ((py - ry) * GUEST_DISPLAY_HEIGHT / rh).roundToInt().coerceIn(0, GUEST_DISPLAY_HEIGHT - 1)
+    if (px < rx || px >= rx + rw || py < ry || py >= ry + rh) return null
+    return Pair((gx * (FRONT_PANEL_WIDTH - 1) / (GUEST_DISPLAY_WIDTH - 1)), (gy * (FRONT_PANEL_HEIGHT - 1) / (GUEST_DISPLAY_HEIGHT - 1)))
 }
 
 // Guest picture rect inside the surface, mirroring gfx.rs scale_rect.
@@ -613,20 +872,23 @@ private fun fitRect(fw: Int, fh: Int): IntArray {
     return intArrayOf((fw - w) / 2, (fh - h) / 2, w, h)
 }
 
-// Send live fingers as [id, x, y, force] quads; empty when none are down.
+// Send live fingers per panel as [id, x, y, force] quads.
 private fun sendTouchFrame(active: Map<Int, TouchPoint>) {
-    val points = IntArray(MAX_TOUCH_POINTS * 4)
-    var count = 0
-    for ((id, point) in active) {
-        if (count >= MAX_TOUCH_POINTS) break
-        val force = (point.pressure * 255f).roundToInt().coerceIn(1, 255)
-        points[count * 4] = id
-        points[count * 4 + 1] = point.x
-        points[count * 4 + 2] = point.y
-        points[count * 4 + 3] = force
-        count++
+    if (!NativeBridge.libraryLoaded) return
+    for (port in 0..1) {
+        val points = IntArray(MAX_TOUCH_POINTS * 4)
+        var count = 0
+        for ((id, point) in active) {
+            if (point.port != port || count >= MAX_TOUCH_POINTS) continue
+            val force = (point.pressure * 128f).roundToInt().coerceIn(1, 128)
+            points[count * 4] = id
+            points[count * 4 + 1] = point.x
+            points[count * 4 + 2] = point.y
+            points[count * 4 + 3] = force
+            count++
+        }
+        NativeBridge.nativeSetTouch(port, points.copyOf(count * 4))
     }
-    NativeBridge.nativeSetTouch(0, points.copyOf(count * 4))
 }
 
 // Last native error, ignoring the stale round-limit message.

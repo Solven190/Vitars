@@ -20,6 +20,8 @@
     <string name="scaling_stretch">تمديد</string>
     <string name="stick_deadzone">المنطقة الميتة للعصا</string>
     <string name="rear_touch">لوحة اللمس الخلفية</string>
+    <string name="motion_sensors">حساسات الحركة</string>
+    <string name="rear_hold">خلفي</string>
     <string name="pad_opacity">شفافية لوحة التحكم</string>
     <string name="pad_scale">حجم لوحة التحكم</string>
     <string name="pad_vibrate">اهتزاز عند الضغط</string>

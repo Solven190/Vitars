@@ -197,6 +197,14 @@ fun SettingsScreen(
                     onChange = { update(current.copy(rearTouch = it)) }
                 )
             },
+            SettingRowDef(stringResource(R.string.motion_sensors)) {
+                SwitchRow(
+                    label = stringResource(R.string.motion_sensors),
+                    checked = current.motion,
+                    differs = isPerTitle && current.motion != global.motion,
+                    onChange = { update(current.copy(motion = it)) }
+                )
+            },
             SettingRowDef(stringResource(R.string.pad_opacity)) {
                 SliderRow(
                     label = stringResource(R.string.pad_opacity),

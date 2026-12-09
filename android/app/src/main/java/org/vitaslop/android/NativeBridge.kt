@@ -67,6 +67,9 @@ object NativeBridge {
      */
     external fun nativeSetTouch(port: Int, points: IntArray)
 
+    /** Motion sample in Vita axes: accel g, gyro rad/s, quaternion x/y/z/w. */
+    external fun nativeSetMotion(ax: Float, ay: Float, az: Float, gx: Float, gy: Float, gz: Float, qx: Float, qy: Float, qz: Float, qw: Float)
+
     /**
      * Guest on-screen keyboard (SceIme) session: 0 when closed, otherwise a
      * generation that changes each time the guest opens it again. Polled by

@@ -78,6 +78,29 @@ impl TouchFrame {
     }
 }
 
+/// One motion sample in Vita device axes: acceleration in g, angular
+/// velocity in radians per second, orientation quaternion x/y/z/w.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MotionFrame {
+    pub acceleration: [f32; 3],
+    pub angular_velocity: [f32; 3],
+    pub quaternion: [f32; 4],
+}
+impl Default for MotionFrame {
+    fn default() -> Self { Self { acceleration:[0.0,0.0,-1.0], angular_velocity:[0.0;3], quaternion:[0.0,0.0,0.0,1.0] } }
+}
+impl MotionFrame {
+    pub fn sanitized(self) -> Self {
+        let v=|a:[f32;3]| a.map(|x| if x.is_finite(){x.clamp(-16.0,16.0)}else{0.0});
+        let mut q=self.quaternion.map(|x| if x.is_finite(){x}else{0.0});
+        let scale=q.iter().fold(0.0f32,|m,x|m.max(x.abs()));
+        if scale>0.0 { q=q.map(|x|x/scale); }
+        let n=q.iter().map(|x|x*x).sum::<f32>().sqrt();
+        if n>0.0001 { q=q.map(|x|x/n); } else { q=[0.0,0.0,0.0,1.0]; }
+        Self{acceleration:v(self.acceleration),angular_velocity:v(self.angular_velocity),quaternion:q}
+    }
+}
+
 /// One position fix, exactly as a host location provider reports it.
 ///
 /// # Why the optional fields are `Option` and not a sentinel
@@ -284,6 +307,7 @@ pub trait World {
     fn poll_touch(&mut self, _port: u32) -> TouchFrame {
         TouchFrame::default()
     }
+    fn poll_motion(&mut self) -> MotionFrame { MotionFrame::default() }
 
     /// Whether this host has a location provider, and what the user has said about it.
     /// The default is [`LocationPermission::Unavailable`]: a world that has not been
@@ -416,6 +440,7 @@ pub enum WorldEvent {
         port: u32,
         frame: TouchFrame,
     },
+    Motion(MotionFrame),
     Random(Vec<u8>),
     /// The permission answer, recorded because a user's grant or refusal is exactly the
     /// kind of external decision a replay must reproduce rather than re-ask.
@@ -480,6 +505,11 @@ impl<W: World> World for Record<W> {
             .lock()
             .unwrap()
             .push(WorldEvent::Touch { port, frame });
+        frame
+    }
+    fn poll_motion(&mut self) -> MotionFrame {
+        let frame=self.inner.poll_motion();
+        self.events.lock().unwrap().push(WorldEvent::Motion(frame));
         frame
     }
     fn location_permission(&mut self) -> LocationPermission {
@@ -576,6 +606,9 @@ impl World for Replay {
             WorldEvent::Touch { port: p, frame } if p == port => frame,
             e => panic!("replay expected Touch(port={port}), got {e:?}"),
         }
+    }
+    fn poll_motion(&mut self) -> MotionFrame {
+        match self.next() { WorldEvent::Motion(v)=>v, e=>panic!("replay expected Motion, got {e:?}") }
     }
     fn location_permission(&mut self) -> LocationPermission {
         match self.next() {

@@ -20,6 +20,8 @@
     <string name="scaling_stretch">Stretch</string>
     <string name="stick_deadzone">Stick dead zone</string>
     <string name="rear_touch">Rear touch panel</string>
+    <string name="motion_sensors">Motion sensors</string>
+    <string name="rear_hold">Rear</string>
     <string name="pad_opacity">Pad opacity</string>
     <string name="pad_scale">Pad size</string>
     <string name="pad_vibrate">Vibrate on press</string>
