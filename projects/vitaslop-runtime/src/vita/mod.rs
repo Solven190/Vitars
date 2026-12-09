@@ -1920,13 +1920,12 @@ fn dispatch_inner(
         sv_nid::POWER_SET_GPU_CLOCK => cont!(services::power::power_set_clock(ctx, st, 2)),
         sv_nid::POWER_SET_GPU_XBAR_CLOCK => cont!(services::power::power_set_clock(ctx, st, 3)),
         sv_nid::POWER_GET_ARM_CLOCK => cont!(services::power::power_get_clock(ctx, st, 0)),
-        sv_nid::POWER_IS_POWER_ONLINE | sv_nid::POWER_IS_BATTERY_EXIST => {
-            cont!(services::power::power_state(ctx, services::power::POWER_YES))
-        }
-        sv_nid::POWER_IS_BATTERY_CHARGING | sv_nid::POWER_IS_LOW_BATTERY | sv_nid::POWER_IS_SUSPEND_REQUIRED => {
-            cont!(services::power::power_state(ctx, services::power::POWER_NO))
-        }
-        sv_nid::POWER_GET_BATTERY_LIFE_PERCENT => cont!(services::power::power_state(ctx, services::power::POWER_FULL_PERCENT)),
+        sv_nid::POWER_IS_POWER_ONLINE => cont!(services::power::power_query(ctx, st, 0)),
+        sv_nid::POWER_IS_BATTERY_EXIST => cont!(services::power::power_query(ctx, st, 1)),
+        sv_nid::POWER_IS_BATTERY_CHARGING => cont!(services::power::power_query(ctx, st, 2)),
+        sv_nid::POWER_IS_LOW_BATTERY => cont!(services::power::power_query(ctx, st, 3)),
+        sv_nid::POWER_IS_SUSPEND_REQUIRED => cont!(services::power::power_query(ctx, st, 4)),
+        sv_nid::POWER_GET_BATTERY_LIFE_PERCENT => cont!(services::power::power_query(ctx, st, 5)),
         sv_nid::POWER_SET_USING_WIRELESS => cont!(services::power::power_using_wireless(ctx, st, true)),
         sv_nid::POWER_GET_USING_WIRELESS => cont!(services::power::power_using_wireless(ctx, st, false)),
         sv_nid::POWER_GET_BUS_CLOCK => cont!(services::power::power_get_clock(ctx, st, 1)),
@@ -2268,8 +2267,11 @@ fn dispatch_inner(
         net_nid::LISTEN => cont!(net::listen(ctx, st)),
         net_nid::ACCEPT => cont!(net::accept(ctx, st)),
         net_nid::CONNECT => cont!(net::connect(ctx, st)),
-        net_nid::SEND | net_nid::SENDTO | net_nid::SENDMSG => cont!(net::send(ctx, st)),
-        net_nid::RECV | net_nid::RECVFROM => cont!(net::recv(ctx, st)),
+        net_nid::SEND => cont!(net::send(ctx, st, false)),
+        net_nid::SENDTO => cont!(net::send(ctx, st, true)),
+        net_nid::SENDMSG => cont!(net::sendmsg(ctx, st)),
+        net_nid::RECV => cont!(net::recv(ctx, st, false)),
+        net_nid::RECVFROM => cont!(net::recv(ctx, st, true)),
         net_nid::SHUTDOWN => cont!(net::shutdown(ctx, st)),
         net_nid::GETSOCKNAME => cont!(net::getsockname(ctx, st)),
         net_nid::GETPEERNAME => cont!(net::getpeername(ctx, st)),
@@ -2314,9 +2316,8 @@ fn dispatch_inner(
         net_nid::RESOLVER_CREATE => cont!(net::resolver_create(ctx, st)),
         net_nid::RESOLVER_DESTROY => cont!(net::resolver_destroy(ctx, st)),
         net_nid::RESOLVER_ABORT => cont!(net::resolver_abort(ctx, st)),
-        net_nid::RESOLVER_START_NTOA | net_nid::RESOLVER_START_ATON => {
-            cont!(net::resolver_start(ctx, st))
-        }
+        net_nid::RESOLVER_START_NTOA => cont!(net::resolver_start(ctx, st, false)),
+        net_nid::RESOLVER_START_ATON => cont!(net::resolver_start(ctx, st, true)),
         net_nid::RESOLVER_GET_ERROR => cont!(net::resolver_get_error(ctx, st)),
         net_nid::EPOLL_CREATE => cont!(net::epoll_create(ctx, st)),
         net_nid::EPOLL_DESTROY => cont!(net::epoll_destroy(ctx, st)),
@@ -3041,6 +3042,12 @@ fn dispatch_inner(
         // Ends the run rather than returning: the title asked to be replaced.
         sv_nid::APPMGR_LOAD_EXEC => services::appmgr::appmgr_load_exec(ctx, st),
         sv_nid::SHUTTER_SOUND_PLAY => cont!(services::app_util::shutter_sound_play(ctx, st)),
+        sv_nid::SCREENSHOT_ENABLE => cont!(services::app_util::screenshot_enable(ctx, st)),
+        sv_nid::SCREENSHOT_DISABLE => cont!(services::app_util::screenshot_disable(ctx, st)),
+        sv_nid::SCREENSHOT_SET_PARAM => cont!(services::app_util::screenshot_set_param(ctx, st)),
+        sv_nid::SCREENSHOT_SET_OVERLAY_IMAGE => cont!(services::app_util::screenshot_set_overlay(ctx, st)),
+        sv_nid::SCREENSHOT_ENABLE_NOTIFICATION => cont!(services::app_util::screenshot_enable_notification(ctx, st)),
+        sv_nid::SCREENSHOT_CAPTURE => cont!(services::app_util::screenshot_capture(ctx, st)),
         sv_nid::PHOTO_EXPORT_FROM_DATA => cont!(services::app_util::photo_export_from_data(ctx, st)),
         sv_nid::PHOTO_EXPORT_FROM_FILE => cont!(services::app_util::photo_export_from_file(ctx, st)),
         sv_nid::PHOTO_EXPORT_IS_AVAILABLE_FROM_DATA => {
@@ -3388,41 +3395,41 @@ fn dispatch_inner(
         sv_nid::CAMERA_SET_BACKLIGHT => cont!(camera::set_backlight(ctx, st)),
         sv_nid::CAMERA_SET_WHITE_BALANCE => cont!(camera::set_white_balance(ctx, st)),
         sv_nid::CAMERA_IS_ACTIVE => cont!(camera::is_active(ctx, st)),
-        sv_nid::CAMERA_GET_ANTI_FLICKER
-        | sv_nid::CAMERA_GET_AUTO_CONTROL_HOLD
-        | sv_nid::CAMERA_GET_BACKLIGHT
-        | sv_nid::CAMERA_GET_BRIGHTNESS
-        | sv_nid::CAMERA_GET_CONTRAST
-        | sv_nid::CAMERA_GET_DEVICE_LOCATION
-        | sv_nid::CAMERA_GET_EV
-        | sv_nid::CAMERA_GET_EFFECT
-        | sv_nid::CAMERA_GET_EXPOSURE_CEILING
-        | sv_nid::CAMERA_GET_GAIN
-        | sv_nid::CAMERA_GET_ISO
-        | sv_nid::CAMERA_GET_IMAGE_QUALITY
-        | sv_nid::CAMERA_GET_NIGHTMODE
-        | sv_nid::CAMERA_GET_NOISE_REDUCTION
-        | sv_nid::CAMERA_GET_SATURATION
-        | sv_nid::CAMERA_GET_SHARPNESS
-        | sv_nid::CAMERA_GET_SHARPNESS_OFF
-        | sv_nid::CAMERA_GET_WHITE_BALANCE
-        | sv_nid::CAMERA_GET_ZOOM => cont!(camera::get_setting(ctx, st)),
-        sv_nid::CAMERA_SET_ANTI_FLICKER
-        | sv_nid::CAMERA_SET_AUTO_CONTROL_HOLD
-        | sv_nid::CAMERA_SET_BRIGHTNESS
-        | sv_nid::CAMERA_SET_CONTRAST
-        | sv_nid::CAMERA_SET_EV
-        | sv_nid::CAMERA_SET_EFFECT
-        | sv_nid::CAMERA_SET_EXPOSURE_CEILING
-        | sv_nid::CAMERA_SET_GAIN
-        | sv_nid::CAMERA_SET_ISO
-        | sv_nid::CAMERA_SET_IMAGE_QUALITY
-        | sv_nid::CAMERA_SET_NIGHTMODE
-        | sv_nid::CAMERA_SET_NOISE_REDUCTION
-        | sv_nid::CAMERA_SET_SATURATION
-        | sv_nid::CAMERA_SET_SHARPNESS
-        | sv_nid::CAMERA_SET_SHARPNESS_OFF
-        | sv_nid::CAMERA_SET_ZOOM => cont!(camera::set_setting(ctx, st)),
+        sv_nid::CAMERA_GET_ANTI_FLICKER => cont!(camera::get_setting(ctx, st, 3)),
+        sv_nid::CAMERA_GET_AUTO_CONTROL_HOLD => cont!(camera::get_setting(ctx, st, 4)),
+        sv_nid::CAMERA_GET_BACKLIGHT => cont!(camera::get_setting(ctx, st, 5)),
+        sv_nid::CAMERA_GET_BRIGHTNESS => cont!(camera::get_setting(ctx, st, 6)),
+        sv_nid::CAMERA_GET_CONTRAST => cont!(camera::get_setting(ctx, st, 7)),
+        sv_nid::CAMERA_GET_DEVICE_LOCATION => cont!(camera::get_setting(ctx, st, 8)),
+        sv_nid::CAMERA_GET_EV => cont!(camera::get_setting(ctx, st, 9)),
+        sv_nid::CAMERA_GET_EFFECT => cont!(camera::get_setting(ctx, st, 10)),
+        sv_nid::CAMERA_GET_EXPOSURE_CEILING => cont!(camera::get_setting(ctx, st, 11)),
+        sv_nid::CAMERA_GET_GAIN => cont!(camera::get_setting(ctx, st, 12)),
+        sv_nid::CAMERA_GET_ISO => cont!(camera::get_setting(ctx, st, 13)),
+        sv_nid::CAMERA_GET_IMAGE_QUALITY => cont!(camera::get_setting(ctx, st, 14)),
+        sv_nid::CAMERA_GET_NIGHTMODE => cont!(camera::get_setting(ctx, st, 15)),
+        sv_nid::CAMERA_GET_NOISE_REDUCTION => cont!(camera::get_setting(ctx, st, 16)),
+        sv_nid::CAMERA_GET_SATURATION => cont!(camera::get_setting(ctx, st, 17)),
+        sv_nid::CAMERA_GET_SHARPNESS => cont!(camera::get_setting(ctx, st, 18)),
+        sv_nid::CAMERA_GET_SHARPNESS_OFF => cont!(camera::get_setting(ctx, st, 19)),
+        sv_nid::CAMERA_GET_WHITE_BALANCE => cont!(camera::get_setting(ctx, st, 20)),
+        sv_nid::CAMERA_GET_ZOOM => cont!(camera::get_setting(ctx, st, 21)),
+        sv_nid::CAMERA_SET_ANTI_FLICKER => cont!(camera::set_setting(ctx, st, 3)),
+        sv_nid::CAMERA_SET_AUTO_CONTROL_HOLD => cont!(camera::set_setting(ctx, st, 4)),
+        sv_nid::CAMERA_SET_BRIGHTNESS => cont!(camera::set_setting(ctx, st, 6)),
+        sv_nid::CAMERA_SET_CONTRAST => cont!(camera::set_setting(ctx, st, 7)),
+        sv_nid::CAMERA_SET_EV => cont!(camera::set_setting(ctx, st, 9)),
+        sv_nid::CAMERA_SET_EFFECT => cont!(camera::set_setting(ctx, st, 10)),
+        sv_nid::CAMERA_SET_EXPOSURE_CEILING => cont!(camera::set_setting(ctx, st, 11)),
+        sv_nid::CAMERA_SET_GAIN => cont!(camera::set_setting(ctx, st, 12)),
+        sv_nid::CAMERA_SET_ISO => cont!(camera::set_setting(ctx, st, 13)),
+        sv_nid::CAMERA_SET_IMAGE_QUALITY => cont!(camera::set_setting(ctx, st, 14)),
+        sv_nid::CAMERA_SET_NIGHTMODE => cont!(camera::set_setting(ctx, st, 15)),
+        sv_nid::CAMERA_SET_NOISE_REDUCTION => cont!(camera::set_setting(ctx, st, 16)),
+        sv_nid::CAMERA_SET_SATURATION => cont!(camera::set_setting(ctx, st, 17)),
+        sv_nid::CAMERA_SET_SHARPNESS => cont!(camera::set_setting(ctx, st, 18)),
+        sv_nid::CAMERA_SET_SHARPNESS_OFF => cont!(camera::set_setting(ctx, st, 19)),
+        sv_nid::CAMERA_SET_ZOOM => cont!(camera::set_setting(ctx, st, 21)),
         // SceLibLocation: the positioning service, served from the host's own provider
         // through the `World` seam (see `vita::location`).
         sv_nid::LOCATION_OPEN => cont!(location::open(ctx, st)),
@@ -3670,6 +3677,16 @@ fn dispatch_inner(
         sv_nid::NP_COMMERCE2_DESTROY_GET_CATEGORY_CONTENTS_RESULT => {
             cont!(np::commerce2_destroy_category_contents_result(ctx, st))
         }
+        sv_nid::NP_UNREGISTER_SERVICE_STATE_CALLBACK => {
+            st.clear_np_service_callback();
+            ctx.ret(0);
+            SvcOutcome::Continue
+        }
+        sv_nid::NET_CTL_INET_UNREGISTER_CALLBACK => {
+            st.clear_net_inet_callback();
+            ctx.ret(0);
+            SvcOutcome::Continue
+        }
         sv_nid::NET_GET_MAC_ADDRESS => cont!(services::netctl::net_get_mac_address(ctx, st)),
         // Everything else here is an init/register that simply succeeds offline.
         sv_nid::NET_CTL_INIT
@@ -3707,12 +3724,6 @@ fn dispatch_inner(
         // SceScreenShot: nothing to capture off-console, and no screenshot event for
         // the notification arm to deliver - the user takes Android screenshots, not
         // Vita ones, and `sceAppUtilReceiveAppEvent` never delivers one either.
-        | sv_nid::SCREENSHOT_DISABLE
-        | sv_nid::SCREENSHOT_ENABLE
-        | sv_nid::SCREENSHOT_SET_PARAM
-        | sv_nid::SCREENSHOT_SET_OVERLAY_IMAGE
-        | sv_nid::SCREENSHOT_ENABLE_NOTIFICATION
-        | sv_nid::SCREENSHOT_CAPTURE
         // SceNpTrophy init/term and handle lifetime: a handle only scopes an async
         // operation, and every query here completes synchronously, so there is nothing
         // for destroy/abort to cancel.
@@ -3758,14 +3769,12 @@ fn dispatch_inner(
         // stack it brought up; terminating a subsystem with no backing service, and
         // unregistering a callback that never fired, genuinely succeed.
         | sv_nid::NP_TERM
-        | sv_nid::NP_UNREGISTER_SERVICE_STATE_CALLBACK
         | sv_nid::NP_BASIC_TERM
         | sv_nid::NP_ACTIVITY_TERM
         | sv_nid::NP_AUTH_TERM
         | sv_nid::NP_TUS_DELETE_TITLE_CTX
         | sv_nid::NP_SCORE_DELETE_TITLE_CTX
         | sv_nid::NET_CTL_TERM
-        | sv_nid::NET_CTL_INET_UNREGISTER_CALLBACK
         | sv_nid::NETCTL_ADHOC_UNREGISTER_CALLBACK
         | sv_nid::APPUTIL_SHUTDOWN
         | sv_nid::NP_COMMERCE2_INIT

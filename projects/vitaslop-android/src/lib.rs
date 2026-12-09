@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
-use jni::objects::{JClass, JIntArray, JObject, JShortArray, JString};
+use jni::objects::{JByteArray, JClass, JIntArray, JObject, JShortArray, JString};
 use jni::sys::{jboolean, jint, jlong};
 use jni::{Env, EnvUnowned, Outcome};
 // Android only: used solely by the feature-gated java_vm helper below.
@@ -1221,6 +1221,207 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSetMo
             angular_velocity: [gx, gy, gz],
             quaternion: [qx, qy, qz, qw],
         });
+    })
+}
+
+
+/// Host capture/power/network state from Kotlin.
+///
+/// # Safety
+/// Called by the JVM through JNI with valid arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSetCaptureAvailability(
+    _env: EnvUnowned,
+    _class: JClass,
+    front: jboolean,
+    back: jboolean,
+    mic: jboolean,
+) {
+    guard("nativeSetCaptureAvailability", (), move || {
+        lock_bridge()
+            .input
+            .set_availability(front, back, mic);
+    })
+}
+
+/// Fill [cameraGen, device, width, height, active, micGen, micFreq].
+///
+/// # Safety
+/// Called by the JVM through JNI with valid arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePollCaptureRequest(
+    mut env: EnvUnowned,
+    _class: JClass,
+    out: JIntArray,
+) {
+    guard("nativePollCaptureRequest", (), move || {
+        let req = lock_bridge().input.capture_request();
+        let _ = env.with_env(|env| {
+            let r = out.set_region(env, 0, &req);
+            clear_pending(env);
+            r
+        });
+    })
+}
+
+/// Push one RGBA8 camera frame for a capture generation.
+///
+/// # Safety
+/// Called by the JVM through JNI with valid arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePushCameraFrame(
+    mut env: EnvUnowned,
+    _class: JClass,
+    device: jint,
+    generation: jint,
+    width: jint,
+    height: jint,
+    rgba: JByteArray,
+) {
+    guard("nativePushCameraFrame", (), move || {
+        let bytes = match env
+            .with_env(|env| -> Result<Option<Vec<u8>>, jni::errors::Error> {
+                let len = rgba.len(env)?;
+                let mut raw = vec![0i8; len];
+                rgba.get_region(env, 0, &mut raw)?;
+                Ok(Some(raw.iter().map(|b| *b as u8).collect()))
+            })
+            .into_outcome()
+        {
+            Outcome::Ok(Some(b)) => b,
+            _ => return,
+        };
+        lock_bridge().input.push_camera_frame(
+            device.max(0) as usize,
+            generation.max(0) as u64,
+            width.max(0) as u32,
+            height.max(0) as u32,
+            bytes,
+        );
+    })
+}
+
+/// Push microphone PCM16 samples for a capture generation.
+///
+/// # Safety
+/// Called by the JVM through JNI with valid arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePushMic(
+    mut env: EnvUnowned,
+    _class: JClass,
+    generation: jint,
+    samples: JShortArray,
+    count: jint,
+) {
+    guard("nativePushMic", (), move || {
+        let data = match env
+            .with_env(|env| -> Result<Option<Vec<i16>>, jni::errors::Error> {
+                let len = (count.max(0) as usize).min(samples.len(env)?);
+                let mut raw = vec![0i16; len];
+                samples.get_region(env, 0, &mut raw)?;
+                Ok(Some(raw))
+            })
+            .into_outcome()
+        {
+            Outcome::Ok(Some(d)) => d,
+            _ => return,
+        };
+        lock_bridge().input.push_mic(generation.max(0) as u64, &data);
+    })
+}
+
+/// Battery state: percent -1 unknown, temp tenths of a degree.
+///
+/// # Safety
+/// Called by the JVM through JNI with valid arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSetPower(
+    _env: EnvUnowned,
+    _class: JClass,
+    percent: jint,
+    charging: jboolean,
+    online: jboolean,
+    present: jboolean,
+    temp_tenths: jint,
+    voltage_mv: jint,
+) {
+    guard("nativeSetPower", (), move || {
+        lock_bridge().input.set_power(vitaslop_runtime::HostPower {
+            percent: u8::try_from(percent).ok().filter(|p| *p <= 100),
+            charging,
+            online,
+            present,
+            temp_c: (temp_tenths != i32::MIN).then(|| temp_tenths as f32 / 10.0),
+            voltage_mv: u32::try_from(voltage_mv).ok().filter(|v| *v > 0),
+            remain_mah: None,
+            full_mah: None,
+        });
+    })
+}
+
+/// Network link state.
+///
+/// # Safety
+/// Called by the JVM through JNI with valid arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSetNetwork(
+    _env: EnvUnowned,
+    _class: JClass,
+    connected: jboolean,
+    wifi: jboolean,
+    ip: jint,
+) {
+    guard("nativeSetNetwork", (), move || {
+        lock_bridge().input.set_network(Some(vitaslop_runtime::HostNetwork {
+            connected,
+            wifi,
+            ip: ip as u32,
+        }));
+    })
+}
+
+/// Next photo export as [nameLen, name..., bytes...], empty when none.
+///
+/// # Safety
+/// Called by the JVM through JNI with valid arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePollPhotoExport<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JByteArray<'local> {
+    guard("nativePollPhotoExport", JByteArray::null(), move || {
+        let Some((name, bytes)) = lock_bridge().input.take_photo() else {
+            return JByteArray::null();
+        };
+        let mut payload = Vec::with_capacity(1 + name.len() + bytes.len());
+        payload.push(name.len().min(255) as u8);
+        payload.extend_from_slice(&name.as_bytes()[..name.len().min(255)]);
+        payload.extend_from_slice(&bytes);
+        match env
+            .with_env(|env| {
+                let r = env.byte_array_from_slice(&payload);
+                clear_pending(env);
+                r
+            })
+            .into_outcome()
+        {
+            Outcome::Ok(array) => array,
+            _ => JByteArray::null(),
+        }
+    })
+}
+
+/// Take pending guest screenshot requests.
+///
+/// # Safety
+/// Called by the JVM through JNI with valid arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePollScreenshotRequest(
+    _env: EnvUnowned,
+    _class: JClass,
+) -> jint {
+    guard("nativePollScreenshotRequest", 0, move || {
+        lock_bridge().input.take_screenshots().min(i32::MAX as u64) as jint
     })
 }
 

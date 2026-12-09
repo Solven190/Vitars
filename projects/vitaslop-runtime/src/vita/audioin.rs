@@ -35,26 +35,13 @@ const SCE_AUDIO_IN_ERROR_INVALID_PORT: i32 = 0x8026_0101u32 as i32;
 const SCE_AUDIO_IN_ERROR_INVALID_SIZE: i32 = 0x8026_0102u32 as i32;
 const SCE_AUDIO_IN_ERROR_INVALID_SAMPLE_FREQ: i32 = 0x8026_0103u32 as i32;
 const SCE_AUDIO_IN_ERROR_INVALID_POINTER: i32 = 0x8026_0105u32 as i32;
+const SCE_AUDIO_IN_ERROR_INVALID_PORT_TYPE: i32 = 0x8026_0104u32 as i32;
+const SCE_AUDIO_IN_ERROR_INVALID_PORT_PARAM: i32 = 0x8026_0106u32 as i32;
 
 /// The sample rates `SceAudioIn` accepts. A title that asks for anything else has a bug
 /// hardware would tell it about, so this refuses rather than quietly resampling nothing.
 const VALID_FREQS: [i32; 3] = [16_000, 48_000, 8_000];
 
-/// Say, once, that every captured grain is silence. Unconditional, not behind a knob:
-/// an emulator that reports success while capturing nothing has to announce it, or "the
-/// voice feature does not work" has no visible cause.
-fn report_silent(grain: i32, freq: i32) {
-    static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| {
-        tracing::warn!(
-            target: "vitaslop::audio",
-            grain, freq,
-            "sceAudioInOpenPort: the title opened the MICROPHONE. This host captures nothing, \
-             so every grain it reads is digital silence - a working microphone in a silent room. \
-             Anything the title drives from voice will never trigger."
-        );
-    });
-}
 
 /// int sceAudioInOpenPort(SceAudioInPortType portType, int grain, int freq,
 ///                        SceAudioInParam param)
@@ -70,14 +57,18 @@ pub(super) fn in_open_port(
     ty: i32,
     grain: i32,
     freq: i32,
-    _param: i32,
+    param: i32,
 ) -> i32 {
-    if grain <= 0 {
+    if !matches!(ty, 0 | 2) {
+        SCE_AUDIO_IN_ERROR_INVALID_PORT_TYPE
+    } else if param != 0 {
+        SCE_AUDIO_IN_ERROR_INVALID_PORT_PARAM
+    } else if grain <= 0 || grain > 16384 {
         SCE_AUDIO_IN_ERROR_INVALID_SIZE
     } else if !VALID_FREQS.contains(&freq) {
         SCE_AUDIO_IN_ERROR_INVALID_SAMPLE_FREQ
     } else {
-        report_silent(grain, freq);
+        st.world.set_mic_request(Some(freq as u32));
         st.audio_state.in_open(ty, grain as u32, freq as u32)
     }
 }
@@ -86,6 +77,9 @@ pub(super) fn in_open_port(
 #[hostcall]
 pub(super) fn in_release_port(_ctx: &mut GuestCtx, st: &mut VitaState, port: i32) -> i32 {
     if st.audio_state.in_close(port) {
+        if st.audio_state.in_count() == 0 {
+            st.world.set_mic_request(None);
+        }
         0
     } else {
         SCE_AUDIO_IN_ERROR_INVALID_PORT
@@ -112,7 +106,12 @@ pub(super) fn in_input(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
         ctx.ret(SCE_AUDIO_IN_ERROR_INVALID_POINTER as u32);
         return SvcOutcome::Continue;
     }
-    ctx.write_bytes(dest, &vec![0u8; grain as usize * 2]);
+    let samples = st.world.poll_mic(grain as usize);
+    let mut buf = vec![0u8; grain as usize * 2];
+    for (i, sample) in samples.iter().take(grain as usize).enumerate() {
+        buf[i * 2..i * 2 + 2].copy_from_slice(&sample.to_le_bytes());
+    }
+    ctx.write_bytes(dest, &buf);
     ctx.ret(0);
     // One grain is captured in `grain / freq` seconds; park for exactly that, so a
     // capture loop runs at the microphone's rate instead of spinning.

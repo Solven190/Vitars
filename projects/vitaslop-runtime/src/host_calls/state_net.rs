@@ -93,6 +93,28 @@ impl VitaState {
         self.net.local_addr(id)
     }
 
+    pub fn net_bind_real(&mut self, id: i32, a: std::net::SocketAddrV4) -> Result<(), i32> {
+        self.net.bind_real(id, a)
+    }
+    pub fn net_connect_real(&mut self, id: i32, a: std::net::SocketAddrV4) -> Result<(), i32> {
+        self.net.connect_real(id, a)
+    }
+    pub fn net_send_real(&mut self, id: i32, d: &[u8], dest: Option<std::net::SocketAddrV4>) -> Result<usize, i32> {
+        self.net.send_real(id, d, dest)
+    }
+    pub fn net_recv_real(&mut self, id: i32, b: &mut [u8]) -> Result<(usize, Option<std::net::SocketAddrV4>), i32> {
+        self.net.recv_real(id, b)
+    }
+    pub fn net_accept_real(&mut self, id: i32) -> Result<(i32, Option<std::net::SocketAddrV4>), i32> {
+        self.net.accept_real(id)
+    }
+    pub fn net_peer_addr(&self, id: i32) -> Option<Option<std::net::SocketAddrV4>> {
+        self.net.peer_addr(id)
+    }
+    pub fn net_shutdown_real(&mut self, id: i32, how: i32) -> bool {
+        self.net.shutdown_real(id, how)
+    }
+
     #[inline]
     pub fn net_set_opt(&mut self, id: i32, level: i32, name: i32, value: u32) -> bool {
         self.net.set_opt(id, level, name, value)
@@ -287,7 +309,10 @@ impl VitaState {
 
     /// `SCE_NET_EPOLL_CTL_ADD` (1) / `MOD` (2) / `DEL` (3) over the registered set.
     #[inline]
-    pub fn net_epoll_control(&mut self, eid: i32, op: i32, id: i32) -> bool {
-        self.net.epoll_control(eid, op, id)
+    pub fn net_epoll_ready(&mut self, eid: i32) -> Vec<(u32, u64)> {
+        self.net.epoll_ready(eid)
+    }
+    pub fn net_epoll_control(&mut self, eid: i32, op: i32, id: i32, mask: u32, data: u64) -> bool {
+        self.net.epoll_control(eid, op, id, mask, data)
     }
 }

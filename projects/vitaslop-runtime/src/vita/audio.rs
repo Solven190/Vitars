@@ -56,6 +56,7 @@ pub struct AudioState {
     next_guest_port: i32,
     /// Open `sceAudioIn` (microphone) ports; see [`AudioInPort`].
     in_ports: Vec<AudioInPort>,
+    next_in_port: i32,
     /// One zeroed guest blob per NGS voice-definition getter, as `(func nid, address)`.
     ///
     /// The title treats these as opaque tokens, so ONE shared blob served them all - and that
@@ -197,7 +198,8 @@ impl AudioState {
     /// OUTPUT port numbering, so an input id handed to `sceAudioOutOutput` (or the
     /// reverse) is refused instead of naming somebody else's port.
     pub(crate) fn in_open(&mut self, ty: i32, grain: u32, freq: u32) -> i32 {
-        let port = IN_PORT_BASE + self.in_ports.len() as i32;
+        let port = IN_PORT_BASE + self.next_in_port;
+        self.next_in_port += 1;
         self.in_ports.push(AudioInPort {
             port,
             ty,
@@ -221,6 +223,8 @@ impl AudioState {
             .find(|p| p.port == port)
             .map(|p| (p.grain, p.freq))
     }
+
+    pub(crate) fn in_count(&self) -> usize { self.in_ports.len() }
 
     /// Whether a port of `ty` is open (`sceAudioInGetAdopt`).
     pub(crate) fn in_adopted(&self, ty: i32) -> bool {

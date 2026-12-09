@@ -35,22 +35,21 @@ pub(in crate::vita) fn power_get_clock(ctx: &mut GuestCtx, st: &mut VitaState, w
     ctx.ret(st.power.clocks[which]);
 }
 
-/// The battery this engine presents: the console is on its AC adapter with a full battery -
-/// so power is online, a battery exists, it is not charging (it is full), it is not low, it is
-/// at 100%, and nothing asks the title to suspend. One state, so the calls cannot contradict
-/// each other. `answer` is what the dispatch arm asks for.
-pub(in crate::vita) fn power_state(ctx: &mut GuestCtx, answer: u32) {
-    ctx.ret(answer);
+
+/// Battery/power query from the host world: 0 online, 1 exists,
+/// 2 charging, 3 low, 4 suspend-required, 5 percent.
+pub(in crate::vita) fn power_query(ctx: &mut GuestCtx, st: &mut VitaState, kind: u32) {
+    let p = st.world.poll_power();
+    let percent = p.percent.unwrap_or(100).min(100);
+    ctx.ret(match kind {
+        0 => u32::from(p.online),
+        1 => u32::from(p.present),
+        2 => u32::from(p.charging),
+        3 => u32::from(p.present && percent <= 15 && !p.charging),
+        4 => u32::from(p.present && percent <= 5 && !p.charging),
+        _ => u32::from(percent),
+    });
 }
-
-/// SceBool `scePowerIsPowerOnline` / `IsBatteryExist`: yes.
-pub(in crate::vita) const POWER_YES: u32 = 1;
-
-/// SceBool `scePowerIsBatteryCharging` / `IsLowBattery` / `IsSuspendRequired`: no.
-pub(in crate::vita) const POWER_NO: u32 = 0;
-
-/// int `scePowerGetBatteryLifePercent`: full.
-pub(in crate::vita) const POWER_FULL_PERCENT: u32 = 100;
 
 /// int scePowerSetUsingWireless(SceBool enabled) / scePowerGetUsingWireless(void): the title's
 /// own setting, held and read back.

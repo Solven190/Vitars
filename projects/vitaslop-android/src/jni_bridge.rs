@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use vitaslop_runtime::world::{ImeDialogAnswer, TextKey};
+use vitaslop_runtime::world::{CameraFrame, CameraRequest, HostNetwork, HostPower};
 use vitaslop_runtime::{CtrlFrame, MotionFrame, TouchFrame, World};
 
 /// The guest keyboard's longest text (`SceImeParam.maxTextLength` is capped
@@ -53,6 +54,23 @@ pub struct SharedInput {
     touch: Mutex<[TouchFrame; 2]>,
     motion: Mutex<(MotionFrame, Instant)>,
     ime: Mutex<ImeState>,
+    capture: Mutex<CaptureState>,
+}
+
+#[derive(Default)]
+struct CaptureState {
+    available: [bool; 3],
+    camera_request: Option<CameraRequest>,
+    camera_gen: u64,
+    camera_frames: [Option<CameraFrame>; 2],
+    camera_seq: u64,
+    mic_freq: Option<u32>,
+    mic_gen: u64,
+    mic_ring: std::collections::VecDeque<i16>,
+    power: HostPower,
+    network: Option<HostNetwork>,
+    photos: std::collections::VecDeque<(String, Vec<u8>)>,
+    screenshots: u64,
 }
 
 /// Guest text-entry state under one lock, so checking a session and
@@ -99,6 +117,7 @@ impl Default for SharedInput {
             touch: Mutex::new([TouchFrame::default(); 2]),
             motion: Mutex::new((MotionFrame::default(), Instant::now())),
             ime: Mutex::new(ImeState::default()),
+            capture: Mutex::new(CaptureState::default()),
         }
     }
 }
@@ -211,6 +230,84 @@ impl SharedInput {
         self.lock_ime().generation
     }
 
+    fn lock_capture(&self) -> MutexGuard<'_, CaptureState> {
+        self.capture.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_availability(&self, front: bool, back: bool, mic: bool) {
+        self.lock_capture().available = [front, back, mic];
+    }
+
+    /// [cameraGen, device, width, height, active, micGen, micFreq]
+    pub fn capture_request(&self) -> [i32; 7] {
+        let c = self.lock_capture();
+        let (dev, w, h, active) = match c.camera_request {
+            Some(r) => (r.device as i32, r.width as i32, r.height as i32, i32::from(r.active)),
+            None => (-1, 0, 0, 0),
+        };
+        [
+            c.camera_gen as i32,
+            dev,
+            w,
+            h,
+            active,
+            c.mic_gen as i32,
+            c.mic_freq.unwrap_or(0) as i32,
+        ]
+    }
+
+    pub fn push_camera_frame(&self, device: usize, generation: u64, width: u32, height: u32, rgba: Vec<u8>) {
+        let mut c = self.lock_capture();
+        if generation != c.camera_gen || device > 1 {
+            return;
+        }
+        if rgba.len() != (width as usize).saturating_mul(height as usize).saturating_mul(4) {
+            return;
+        }
+        c.camera_seq += 1;
+        let seq = c.camera_seq;
+        c.camera_frames[device] = Some(CameraFrame {
+            width,
+            height,
+            rgba,
+            timestamp_us: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_micros() as u64)
+                .unwrap_or(0),
+            sequence: seq,
+        });
+    }
+
+    pub fn push_mic(&self, generation: u64, samples: &[i16]) {
+        let mut c = self.lock_capture();
+        if generation != c.mic_gen {
+            return;
+        }
+        c.mic_ring.extend(samples.iter().copied());
+        while c.mic_ring.len() > 96_000 {
+            c.mic_ring.pop_front();
+        }
+    }
+
+    pub fn set_power(&self, power: HostPower) {
+        self.lock_capture().power = power;
+    }
+
+    pub fn set_network(&self, network: Option<HostNetwork>) {
+        self.lock_capture().network = network;
+    }
+
+    pub fn take_photo(&self) -> Option<(String, Vec<u8>)> {
+        self.lock_capture().photos.pop_front()
+    }
+
+    pub fn take_screenshots(&self) -> u64 {
+        let mut c = self.lock_capture();
+        let n = c.screenshots;
+        c.screenshots = 0;
+        n
+    }
+
     /// Zero pad and touch state, back to neutral sticks and no touches, and
     /// drop any queued text and keyboard session (a new title starts with
     /// no keyboard open). The session count is kept, so generations are
@@ -225,6 +322,17 @@ impl SharedInput {
         {
             let mut motion = self.motion.lock().unwrap_or_else(|e| e.into_inner());
             *motion = (MotionFrame::default(), Instant::now());
+        }
+        {
+            let mut c = self.lock_capture();
+            c.camera_request = None;
+            c.camera_gen += 1;
+            c.camera_frames = [None, None];
+            c.mic_freq = None;
+            c.mic_gen += 1;
+            c.mic_ring.clear();
+            c.photos.clear();
+            c.screenshots = 0;
         }
         let mut ime = self.lock_ime();
         ime.text.clear();
@@ -315,6 +423,75 @@ impl World for AndroidWorld {
         } else {
             motion.0
         }
+    }
+
+    fn poll_power(&mut self) -> HostPower {
+        self.input.lock_capture().power
+    }
+
+    fn poll_network(&mut self) -> Option<HostNetwork> {
+        self.input.lock_capture().network
+    }
+
+    fn camera_available(&mut self, device: u32) -> bool {
+        self.input
+            .lock_capture()
+            .available
+            .get(device as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn set_camera_request(&mut self, request: Option<CameraRequest>) {
+        let mut c = self.input.lock_capture();
+        if c.camera_request != request {
+            c.camera_request = request;
+            c.camera_gen += 1;
+            c.camera_frames = [None, None];
+        }
+    }
+
+    fn poll_camera(&mut self, device: u32) -> Option<CameraFrame> {
+        self.input
+            .lock_capture()
+            .camera_frames
+            .get(device as usize)
+            .cloned()
+            .flatten()
+    }
+
+    fn set_mic_request(&mut self, freq: Option<u32>) {
+        let mut c = self.input.lock_capture();
+        if c.mic_freq != freq {
+            c.mic_freq = freq;
+            c.mic_gen += 1;
+            c.mic_ring.clear();
+        }
+    }
+
+    fn mic_active(&mut self) -> bool {
+        let c = self.input.lock_capture();
+        c.available[2] && c.mic_freq.is_some()
+    }
+
+    fn poll_mic(&mut self, max_samples: usize) -> Vec<i16> {
+        let mut c = self.input.lock_capture();
+        let n = max_samples.min(c.mic_ring.len());
+        c.mic_ring.drain(..n).collect()
+    }
+
+    fn submit_photo(&mut self, name: &str, bytes: &[u8]) -> bool {
+        let mut c = self.input.lock_capture();
+        if c.photos.len() >= 8 {
+            return false;
+        }
+        c.photos.push_back((name.to_string(), bytes.to_vec()));
+        true
+    }
+
+    fn request_screenshot(&mut self) -> bool {
+        self.input.lock_capture().screenshots += 1;
+        true
     }
 
     fn poll_text(&mut self) -> Vec<TextKey> {

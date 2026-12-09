@@ -10,9 +10,9 @@ const SCE_NETCTL_STATE_DISCONNECTED: u32 = 0;
 /// int sceNetCtlInetGetState(int *state)
 /// Always disconnected: there is no network link.
 #[hostcall]
-pub(in crate::vita) fn netctl_inet_get_state(ctx: &mut GuestCtx, _st: &mut VitaState, state: Ptr) -> i32 {
+pub(in crate::vita) fn netctl_inet_get_state(ctx: &mut GuestCtx, st: &mut VitaState, state: Ptr) -> i32 {
     if !state.is_null() {
-        ctx.write_u32(state.addr(), SCE_NETCTL_STATE_DISCONNECTED);
+        ctx.write_u32(state.addr(), if st.world.poll_network().map(|n| n.connected).unwrap_or(false) { 3 } else { SCE_NETCTL_STATE_DISCONNECTED });
     }
     0
 }
@@ -32,11 +32,34 @@ const SCE_NET_CTL_ERROR_NOT_CONNECTED: i32 = 0x8041_2108u32 as i32;
 /// needs a specific field answered shows up as a diagnostic rather than as a mystery.
 #[hostcall]
 pub(in crate::vita) fn netctl_inet_get_info(
-    _ctx: &mut GuestCtx,
-    _st: &mut VitaState,
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
     code: u32,
-    _info: Ptr,
+    info: Ptr,
 ) -> i32 {
+    netctl_inet_get_info_inner(ctx, st, code, info)
+}
+fn netctl_inet_get_info_inner(ctx: &mut GuestCtx, st: &mut VitaState, code: u32, info: Ptr) -> i32 {
+    if let Some(net) = st.world.poll_network()
+        && net.connected && !info.is_null() {
+            match code {
+                15 => {
+                    let b = net.ip.to_le_bytes();
+                    let text = format!("{}.{}.{}.{}\0", b[0], b[1], b[2], b[3]);
+                    ctx.write_bytes(info.addr(), text.as_bytes());
+                    return 0;
+                }
+                5 => {
+                    ctx.write_u32(info.addr(), 1);
+                    return 0;
+                }
+                4 => {
+                    ctx.write_u32(info.addr(), 1500);
+                    return 0;
+                }
+                _ => {}
+            }
+    }
     tracing::debug!(
         target: "vitaslop::err",
         code,
@@ -132,7 +155,8 @@ const SCE_NETCTL_STATE_DISCONNECTED_EVT: u32 = 0;
 /// under the preemptive scheduler (see [`VitaState::pump_net_callback`]).
 #[hostcall]
 pub(in crate::vita) fn net_check_callback(_ctx: &mut GuestCtx, st: &mut VitaState) -> i32 {
-    st.pump_net_callback(SCE_NETCTL_STATE_DISCONNECTED_EVT);
+    let evt = if st.world.poll_network().map(|n| n.connected).unwrap_or(false) { 3 } else { SCE_NETCTL_STATE_DISCONNECTED_EVT };
+    st.pump_net_callback(evt);
     0
 }
 

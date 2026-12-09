@@ -101,6 +101,41 @@ impl MotionFrame {
     }
 }
 
+
+/// Host power/battery state. `None` percent means the host did not report one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HostPower {
+    pub percent: Option<u8>,
+    pub charging: bool,
+    pub online: bool,
+    pub present: bool,
+    pub temp_c: Option<f32>,
+    pub voltage_mv: Option<u32>,
+    pub remain_mah: Option<u32>,
+    pub full_mah: Option<u32>,
+}
+impl Default for HostPower {
+    fn default() -> Self { Self { percent: Some(100), charging: false, online: true, present: true, temp_c: None, voltage_mv: None, remain_mah: None, full_mah: None } }
+}
+
+/// Host network link state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostNetwork { pub connected: bool, pub wifi: bool, pub ip: u32 }
+
+/// One host camera frame, tightly packed RGBA8.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CameraFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub timestamp_us: u64,
+    pub sequence: u64,
+}
+
+/// What the guest asked the host camera for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CameraRequest { pub device: u32, pub width: u32, pub height: u32, pub active: bool }
+
 /// One position fix, exactly as a host location provider reports it.
 ///
 /// # Why the optional fields are `Option` and not a sentinel
@@ -359,6 +394,19 @@ pub trait World {
     /// current, so a frame-keyed input source (a scripted input timeline) can advance.
     /// The default ignores it - time-free and input-free worlds do not need it.
     fn set_frame(&mut self, _frame: u64) {}
+
+    fn poll_power(&mut self) -> HostPower { HostPower::default() }
+    fn poll_network(&mut self) -> Option<HostNetwork> { None }
+    fn camera_available(&mut self, _device: u32) -> bool { false }
+    fn set_camera_request(&mut self, _request: Option<CameraRequest>) {}
+    fn poll_camera(&mut self, _device: u32) -> Option<CameraFrame> { None }
+    fn set_mic_request(&mut self, _freq: Option<u32>) {}
+    fn mic_active(&mut self) -> bool { false }
+    fn poll_mic(&mut self, _max_samples: usize) -> Vec<i16> { Vec::new() }
+    /// Queue an image for the host photo gallery. False: no gallery host.
+    fn submit_photo(&mut self, _name: &str, _bytes: &[u8]) -> bool { false }
+    /// Queue a screenshot of the presented picture. False: unsupported host.
+    fn request_screenshot(&mut self) -> bool { false }
 }
 
 /// A deterministic, input-free world: a virtual monotonic clock advanced only by
@@ -451,6 +499,12 @@ pub enum WorldEvent {
     Text(Vec<TextKey>),
     /// The answer one `poll_ime_dialog` returned.
     ImeDialog(Option<ImeDialogAnswer>),
+    Power(HostPower),
+    Network(Option<HostNetwork>),
+    CameraAvailable(bool),
+    Camera(Option<CameraFrame>),
+    MicActive(bool),
+    Mic(Vec<i16>),
 }
 
 /// Wraps any inner world and logs every answer it gives, in order. This is the
@@ -557,6 +611,17 @@ impl<W: World> World for Record<W> {
             .unwrap()
             .push(WorldEvent::Random(buf.to_vec()));
     }
+
+    fn poll_power(&mut self) -> HostPower { let v=self.inner.poll_power(); self.events.lock().unwrap().push(WorldEvent::Power(v)); v }
+    fn poll_network(&mut self) -> Option<HostNetwork> { let v=self.inner.poll_network(); self.events.lock().unwrap().push(WorldEvent::Network(v)); v }
+    fn camera_available(&mut self, device: u32) -> bool { let v=self.inner.camera_available(device); self.events.lock().unwrap().push(WorldEvent::CameraAvailable(v)); v }
+    fn set_camera_request(&mut self, request: Option<CameraRequest>) { self.inner.set_camera_request(request); }
+    fn poll_camera(&mut self, device: u32) -> Option<CameraFrame> { let v=self.inner.poll_camera(device); self.events.lock().unwrap().push(WorldEvent::Camera(v.clone())); v }
+    fn set_mic_request(&mut self, freq: Option<u32>) { self.inner.set_mic_request(freq); }
+    fn mic_active(&mut self) -> bool { let v=self.inner.mic_active(); self.events.lock().unwrap().push(WorldEvent::MicActive(v)); v }
+    fn poll_mic(&mut self, max_samples: usize) -> Vec<i16> { let v=self.inner.poll_mic(max_samples); self.events.lock().unwrap().push(WorldEvent::Mic(v.clone())); v }
+    fn submit_photo(&mut self, name: &str, bytes: &[u8]) -> bool { self.inner.submit_photo(name, bytes) }
+    fn request_screenshot(&mut self) -> bool { self.inner.request_screenshot() }
     fn set_frame(&mut self, frame: u64) {
         // A frame tick is not a recorded answer (it is driven by the scheduler, which
         // is deterministic), but the inner world still needs it to advance input.
@@ -634,6 +699,13 @@ impl World for Replay {
             e => panic!("replay expected ImeDialog, got {e:?}"),
         }
     }
+
+    fn poll_power(&mut self) -> HostPower { match self.next() { WorldEvent::Power(v)=>v, e=>panic!("replay expected Power, got {e:?}") } }
+    fn poll_network(&mut self) -> Option<HostNetwork> { match self.next() { WorldEvent::Network(v)=>v, e=>panic!("replay expected Network, got {e:?}") } }
+    fn camera_available(&mut self, _device: u32) -> bool { match self.next() { WorldEvent::CameraAvailable(v)=>v, e=>panic!("replay expected CameraAvailable, got {e:?}") } }
+    fn poll_camera(&mut self, _device: u32) -> Option<CameraFrame> { match self.next() { WorldEvent::Camera(v)=>v, e=>panic!("replay expected Camera, got {e:?}") } }
+    fn mic_active(&mut self) -> bool { match self.next() { WorldEvent::MicActive(v)=>v, e=>panic!("replay expected MicActive, got {e:?}") } }
+    fn poll_mic(&mut self, _max_samples: usize) -> Vec<i16> { match self.next() { WorldEvent::Mic(v)=>v, e=>panic!("replay expected Mic, got {e:?}") } }
     fn fill_random(&mut self, buf: &mut [u8]) {
         match self.next() {
             WorldEvent::Random(bytes) => {

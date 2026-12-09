@@ -1,6 +1,8 @@
 package org.vitaslop.android.ui
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -19,6 +21,8 @@ import android.media.AudioTrack
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -79,6 +83,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.vitaslop.android.BuildConfig
+import org.vitaslop.android.CaptureController
 import org.vitaslop.android.NativeBridge
 import org.vitaslop.android.PhysicalInput
 import org.vitaslop.android.R
@@ -134,6 +139,67 @@ fun PlayerScreen(
     val surfaceViewRef = remember { AtomicReference<SurfaceView?>(null) }
     val surfaceReadyRef = remember { AtomicBoolean(false) }
     val presentFailuresRef = remember { AtomicInteger(0) }
+    val capture = remember { CaptureController(context) }
+    val cameraAsked = remember { AtomicBoolean(false) }
+    val micAsked = remember { AtomicBoolean(false) }
+    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    fun granted(permission: String) =
+        context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+    LaunchedEffect(booted) {
+        if (!booted) return@LaunchedEffect
+        val request = IntArray(7)
+        var tick = 0
+        while (isActive) {
+            if (NativeBridge.libraryLoaded) {
+                NativeBridge.nativePollCaptureRequest(request)
+                if (request[4] != 0 && request[1] >= 0) {
+                    if (granted(Manifest.permission.CAMERA)) {
+                        capture.startCamera(request[1], request[0], request[2], request[3])
+                    } else if (cameraAsked.compareAndSet(false, true)) {
+                        cameraPermission.launch(Manifest.permission.CAMERA)
+                    }
+                } else {
+                    capture.stopCamera()
+                    cameraAsked.set(false)
+                }
+                if (request[6] > 0) {
+                    if (granted(Manifest.permission.RECORD_AUDIO)) {
+                        capture.startMic(request[5], request[6])
+                    } else if (micAsked.compareAndSet(false, true)) {
+                        micPermission.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                } else {
+                    capture.stopMic()
+                    micAsked.set(false)
+                }
+                while (true) {
+                    val photo = NativeBridge.nativePollPhotoExport() ?: break
+                    if (photo.isNotEmpty()) {
+                        val nameLen = photo[0].toInt() and 0xFF
+                        if (photo.size > 1 + nameLen) {
+                            val name = String(photo, 1, nameLen, Charsets.UTF_8)
+                            val bytes = photo.copyOfRange(1 + nameLen, photo.size)
+                            val png = bytes.size > 4 && bytes[0] == 0x89.toByte()
+                            capture.saveToGallery(if (png) name.replace(".jpg", ".png") else name, if (png) "image/png" else "image/jpeg", bytes)
+                        }
+                    }
+                }
+                if (NativeBridge.nativePollScreenshotRequest() > 0) {
+                    capture.screenshot(surfaceViewRef.get())
+                }
+                if (tick % 10 == 0) {
+                    capture.publishPower()
+                    capture.publishNetwork()
+                }
+                tick++
+            }
+            delay(100)
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose { capture.stopAll() }
+    }
     val activeTouch = remember { mutableMapOf<Int, TouchPoint>() }
     val globalSettings = remember { settingsStore.loadGlobal() }
     var settings by remember { mutableStateOf(globalSettings.effective(settingsStore.loadPatch(title.titleId))) }
@@ -313,6 +379,9 @@ fun PlayerScreen(
                     error = NativeBridge.nativeLastError()
                     return@launch
                 }
+                capture.publishAvailability()
+                capture.publishPower()
+                capture.publishNetwork()
                 val okBoot = NativeBridge.nativeBoot(library.gameDir(title.titleId).absolutePath, settingsStore.toJson(settings), library.saveRoot().absolutePath, bootToken)
                 if (!okBoot) {
                     error = NativeBridge.nativeLastError().ifEmpty { context.getString(R.string.boot_failed) }

@@ -818,7 +818,9 @@ fn photo_export_store(
     out_path: Ptr,
     out_path_size: u32,
 ) -> i32 {
-    let path = format!("photo0:/export{:04}.jpg", st.next_photo_export_index());
+    let index = st.next_photo_export_index();
+    let path = format!("photo0:/export{index:04}.jpg");
+    let _ = st.world.submit_photo(&format!("export{index:04}.jpg"), &bytes);
     st.add_file(&path, bytes);
     if !out_path.is_null() && out_path_size > 1 {
         let mut buf = path.into_bytes();
@@ -1084,5 +1086,72 @@ mod savedata_slot_tests {
             0
         );
         assert_eq!(&bytes[OUT as usize..OUT as usize + param.len()], &param[..]);
+    }
+}
+
+const SCE_SCREENSHOT_ERROR_INVALID_ARGUMENT: i32 = 0x8010_2F01u32 as i32;
+const SCE_SCREENSHOT_ERROR_INTERNAL: i32 = 0x8010_2F06u32 as i32;
+
+/// int sceScreenShotEnable(void) / sceScreenShotDisable(void)
+#[hostcall]
+pub(in crate::vita) fn screenshot_enable(st: &mut VitaState) -> i32 {
+    st.screenshot_enabled = true;
+    0
+}
+
+#[hostcall]
+pub(in crate::vita) fn screenshot_disable(st: &mut VitaState) -> i32 {
+    st.screenshot_enabled = false;
+    0
+}
+
+/// int sceScreenShotSetParam(const SceScreenShotParam *param)
+#[hostcall]
+pub(in crate::vita) fn screenshot_set_param(param: Ptr) -> i32 {
+    if param.is_null() {
+        SCE_SCREENSHOT_ERROR_INVALID_ARGUMENT
+    } else {
+        0
+    }
+}
+
+/// int sceScreenShotSetOverlayImage(const char *filepath, int x, int y)
+#[hostcall]
+pub(in crate::vita) fn screenshot_set_overlay(ctx: &mut GuestCtx, st: &mut VitaState, path: Ptr) -> i32 {
+    screenshot_set_overlay_inner(ctx, st, path)
+}
+fn screenshot_set_overlay_inner(ctx: &mut GuestCtx, st: &mut VitaState, path: Ptr) -> i32 {
+    if path.is_null() {
+        return SCE_SCREENSHOT_ERROR_INVALID_ARGUMENT;
+    }
+    let name = ctx.read_cstr(path.addr(), 1024);
+    if st.read_file(&name).is_some() {
+        0
+    } else {
+        0x8010_2F03u32 as i32
+    }
+}
+
+/// int sceScreenShotEnableNotification(void): accepted; the host
+/// capture path reports through the gallery, not a guest event.
+#[hostcall]
+pub(in crate::vita) fn screenshot_enable_notification() -> i32 {
+    0
+}
+
+/// int sceScreenShotCapture(void): queue a capture of the presented
+/// picture into the host photo gallery.
+#[hostcall]
+pub(in crate::vita) fn screenshot_capture(st: &mut VitaState) -> i32 {
+    screenshot_capture_inner(st)
+}
+fn screenshot_capture_inner(st: &mut VitaState) -> i32 {
+    if !st.screenshot_enabled {
+        return SCE_SCREENSHOT_ERROR_INVALID_ARGUMENT;
+    }
+    if st.world.request_screenshot() {
+        0
+    } else {
+        SCE_SCREENSHOT_ERROR_INTERNAL
     }
 }

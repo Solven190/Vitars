@@ -1,160 +1,415 @@
-//! SceCamera: the two hardware cameras, modelled as NOT PRESENT.
+//! SceCamera: host camera frames through the `World` seam.
 //!
-//! This is the same shape as [`crate::vita::net`]'s offline interface, and for the same
-//! reason: the honest thing to report is a real console state, not a fabricated success.
-//! A Vita has a front and a back camera; a machine running this emulator does not have
-//! them, and inventing a frame would put pixels on screen that no camera ever saw. The
-//! API's own error table has a value for exactly this - `SCE_CAMERA_ERROR_NOT_MOUNTED` -
-//! so every entry point reports it and no title is told a camera opened.
-//!
-//! A title reaching this is not broken by it: a camera is optional hardware behaviour
-//! (an AR mode, a photo feature), and the path a title takes when the camera cannot be
-//! opened is a path it ships. What it must NOT be told is that the camera opened and then
-//! handed back a black frame, which is indistinguishable on screen from a camera pointed
-//! at something dark.
-//!
-//! Unlike [`super::gesture`], nothing here is guessed: `psp2/camera.h` publishes the
-//! prototypes, the device numbers and the error enum, so these are the real signatures.
+//! A host with no camera (or no permission) reports
+//! `SCE_CAMERA_ERROR_NOT_MOUNTED`, the API's own absent-device state.
+//! When a host supplies frames they arrive as RGBA8 and are converted
+//! here into the format the guest opened.
 
-// The `#[hostcall]` macro emits fully-qualified paths for these, so a module of nothing
-// but host calls needs no plain import of them.
+use crate::host_calls::{GuestCtx, Ptr, VitaState};
 use crate::hostcall;
+use crate::world::CameraRequest;
 
-/// `SCE_CAMERA_ERROR_NOT_MOUNTED` (`psp2/camera.h`): the requested camera is not
-/// attached. The exact condition being modelled.
-const SCE_CAMERA_ERROR_NOT_MOUNTED: i32 = 0x802E_0010u32 as i32;
+const ERR_PARAM: i32 = 0x802E_0000u32 as i32;
+const ERR_ALREADY_OPEN: i32 = 0x802E_0003u32 as i32;
+const ERR_NOT_OPEN: i32 = 0x802E_0004u32 as i32;
+const ERR_ALREADY_START: i32 = 0x802E_0005u32 as i32;
+const ERR_NOT_START: i32 = 0x802E_0006u32 as i32;
+const ERR_FORMAT_UNKNOWN: i32 = 0x802E_0007u32 as i32;
+const ERR_RESOLUTION_UNKNOWN: i32 = 0x802E_0008u32 as i32;
+const ERR_BAD_FRAMERATE: i32 = 0x802E_0009u32 as i32;
+const ERR_NOT_MOUNTED: i32 = 0x802E_0010u32 as i32;
+const ERR_OTHER_ALREADY_START: i32 = 0x802E_0012u32 as i32;
 
-/// `SCE_CAMERA_ERROR_NOT_OPEN` (`psp2/camera.h`): an operation was attempted on a device
-/// that was never opened. Since [`open`] always fails, every later call is in this state -
-/// and a title that ignores a failed open (which at least one is known to do for
-/// `SceMp4`; see [`crate::vita::video`]) gets a coherent answer rather than a success.
-const SCE_CAMERA_ERROR_NOT_OPEN: i32 = 0x802E_0004u32 as i32;
+#[derive(Clone, Copy, Default)]
+struct Device {
+    open: bool,
+    started: bool,
+    format: u16,
+    width: u32,
+    height: u32,
+    buffers: [u32; 3],
+    sizes: [u32; 3],
+    settings: [i32; 24],
+    reverse: i32,
+    backlight: i32,
+    white_balance: i32,
+    last_sequence: u64,
+}
 
-/// Report, once, that a title asked for a camera and was told there is none.
-///
-/// This is not a failure of the emulator, but it IS a difference from the console that
-/// changes what a title does, so it says so rather than being silently absent from the
-/// log.
-fn note_no_camera() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static DONE: AtomicBool = AtomicBool::new(false);
-    if !DONE.swap(true, Ordering::Relaxed) {
-        tracing::warn!(
-            target: "vitaslop::camera",
-            "sceCamera: this title opened a camera and there is none - reporting \
-             SCE_CAMERA_ERROR_NOT_MOUNTED. Any camera-driven feature (an AR or photo \
-             mode) will be unavailable, which is a real console state, not a stub."
-        );
-    }
+#[derive(Default)]
+pub(crate) struct CameraState {
+    devices: [Device; 2],
+}
+
+fn resolution(code: u16) -> Option<(u32, u32)> {
+    Some(match code {
+        1 => (640, 480),
+        2 => (320, 240),
+        3 => (160, 120),
+        4 => (352, 288),
+        5 => (176, 144),
+        6 => (480, 272),
+        8 => (640, 360),
+        _ => return None,
+    })
+}
+
+fn plane_sizes(format: u16, w: u32, h: u32) -> Option<[u32; 3]> {
+    let px = w.checked_mul(h)?;
+    Some(match format {
+        1 => [px, px / 2, px / 2],
+        2 => [px.checked_mul(2)?, 0, 0],
+        3 => [px, px / 4, px / 4],
+        4 | 5 => [px.checked_mul(4)?, 0, 0],
+        6 => [px, 0, 0],
+        _ => return None,
+    })
+}
+
+fn request(st: &mut VitaState) {
+    let req = st
+        .camera
+        .devices
+        .iter()
+        .enumerate()
+        .find(|(_, d)| d.open && d.started)
+        .or_else(|| st.camera.devices.iter().enumerate().find(|(_, d)| d.open))
+        .map(|(i, d)| CameraRequest {
+            device: i as u32,
+            width: d.width,
+            height: d.height,
+            active: d.started,
+        });
+    st.world.set_camera_request(req);
 }
 
 /// int sceCameraOpen(int devnum, SceCameraInfo *pInfo)
-///
-/// `pInfo` is left exactly as the caller filled it in: it is an IN parameter describing
-/// the format being requested, and on a failed open there is nothing to report back
-/// through it. Writing to it would overwrite the caller's own request.
 #[hostcall]
-pub(super) fn open(_ctx: &mut GuestCtx, _st: &mut VitaState, _devnum: u32, _info: Ptr) -> i32 {
-    note_no_camera();
-    SCE_CAMERA_ERROR_NOT_MOUNTED
+pub(super) fn open(ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32, info: Ptr) -> i32 {
+    open_inner(ctx, st, devnum, info)
+}
+fn open_inner(ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32, info: Ptr) -> i32 {
+    if devnum > 1 || info.is_null() {
+        return ERR_PARAM;
+    }
+    if st.camera.devices[devnum as usize].open {
+        return ERR_ALREADY_OPEN;
+    }
+    if !st.world.camera_available(devnum) {
+        return ERR_NOT_MOUNTED;
+    }
+    let base = info.addr();
+    let format = ctx.read_u16(base + 6);
+    let res = ctx.read_u16(base + 8);
+    let framerate = ctx.read_u16(base + 10);
+    let Some((width, height)) = resolution(res) else {
+        return ERR_RESOLUTION_UNKNOWN;
+    };
+    let Some(sizes) = plane_sizes(format, width, height) else {
+        return ERR_FORMAT_UNKNOWN;
+    };
+    if !matches!(framerate, 3 | 5 | 7 | 10 | 15 | 20 | 30 | 60 | 120) {
+        return ERR_BAD_FRAMERATE;
+    }
+    let mut buffers = [
+        ctx.read_u32(base + 32),
+        ctx.read_u32(base + 36),
+        ctx.read_u32(base + 40),
+    ];
+    for i in 0..3 {
+        if sizes[i] > 0 && buffers[i] == 0 {
+            buffers[i] = st.galloc(sizes[i], 64);
+            if buffers[i] == 0 {
+                return ERR_PARAM;
+            }
+        }
+    }
+    ctx.write_bytes(base + 12, &(width as u16).to_le_bytes());
+    ctx.write_bytes(base + 14, &(height as u16).to_le_bytes());
+    for i in 0..3 {
+        ctx.write_u32(base + 20 + 4 * i as u32, sizes[i]);
+        ctx.write_u32(base + 32 + 4 * i as u32, buffers[i]);
+    }
+    ctx.write_bytes(base + 44, &(width as u16).to_le_bytes());
+    st.camera.devices[devnum as usize] = Device {
+        open: true,
+        format,
+        width,
+        height,
+        buffers,
+        sizes,
+        ..Device::default()
+    };
+    request(st);
+    0
 }
 
 /// int sceCameraClose(int devnum)
 #[hostcall]
-pub(super) fn close(_ctx: &mut GuestCtx, _st: &mut VitaState, _devnum: u32) -> i32 {
-    SCE_CAMERA_ERROR_NOT_OPEN
+pub(super) fn close(_ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32) -> i32 {
+    close_inner(_ctx, st, devnum)
+}
+fn close_inner(_ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32) -> i32 {
+    if devnum > 1 {
+        return ERR_PARAM;
+    }
+    if !st.camera.devices[devnum as usize].open {
+        return ERR_NOT_OPEN;
+    }
+    st.camera.devices[devnum as usize] = Device::default();
+    request(st);
+    0
 }
 
 /// int sceCameraStart(int devnum)
 #[hostcall]
-pub(super) fn start(_ctx: &mut GuestCtx, _st: &mut VitaState, _devnum: u32) -> i32 {
-    SCE_CAMERA_ERROR_NOT_OPEN
+pub(super) fn start(_ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32) -> i32 {
+    start_inner(_ctx, st, devnum)
+}
+fn start_inner(_ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32) -> i32 {
+    if devnum > 1 {
+        return ERR_PARAM;
+    }
+    if st
+        .camera
+        .devices
+        .iter()
+        .enumerate()
+        .any(|(i, d)| i as u32 != devnum && d.started)
+    {
+        return ERR_OTHER_ALREADY_START;
+    }
+    let d = &mut st.camera.devices[devnum as usize];
+    if !d.open {
+        return ERR_NOT_OPEN;
+    }
+    if d.started {
+        return ERR_ALREADY_START;
+    }
+    d.started = true;
+    request(st);
+    0
 }
 
 /// int sceCameraStop(int devnum)
 #[hostcall]
-pub(super) fn stop(_ctx: &mut GuestCtx, _st: &mut VitaState, _devnum: u32) -> i32 {
-    SCE_CAMERA_ERROR_NOT_OPEN
+pub(super) fn stop(_ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32) -> i32 {
+    stop_inner(_ctx, st, devnum)
 }
-
-/// int sceCameraRead(int devnum, SceCameraRead *pRead)
-///
-/// Deliberately does NOT touch `pRead`. On success this would fill in the frame's status,
-/// timestamp and buffer pointers; on a device that was never opened there is no frame, and
-/// zeroing the struct would hand back a well-formed descriptor for a frame that does not
-/// exist - which a title could then read pixels from.
-#[hostcall]
-pub(super) fn read(_ctx: &mut GuestCtx, _st: &mut VitaState, _devnum: u32, _read: Ptr) -> i32 {
-    SCE_CAMERA_ERROR_NOT_OPEN
-}
-
-/// int sceCameraGetReverse(int devnum, int *pReverse)
-///
-/// A getter on an unopened device reports the error and leaves the out-parameter alone,
-/// so a caller that ignores the return code does not read a fabricated setting as if the
-/// hardware had reported it.
-#[hostcall]
-pub(super) fn get_reverse(
-    _ctx: &mut GuestCtx,
-    _st: &mut VitaState,
-    _devnum: u32,
-    _out: Ptr,
-) -> i32 {
-    SCE_CAMERA_ERROR_NOT_OPEN
-}
-
-/// int sceCameraSetReverse(int devnum, int reverse)
-#[hostcall]
-pub(super) fn set_reverse(_ctx: &mut GuestCtx, _st: &mut VitaState, _devnum: u32, _v: u32) -> i32 {
-    SCE_CAMERA_ERROR_NOT_OPEN
-}
-
-/// int sceCameraSetBacklight(int devnum, int backlight)
-#[hostcall]
-pub(super) fn set_backlight(
-    _ctx: &mut GuestCtx,
-    _st: &mut VitaState,
-    _devnum: u32,
-    _v: u32,
-) -> i32 {
-    SCE_CAMERA_ERROR_NOT_OPEN
-}
-
-/// Every other `int sceCameraGet<Setting>(int devnum, int *out)` - anti-flicker, auto-control
-/// hold, backlight, brightness, contrast, device location, EV, effect, exposure ceiling, gain,
-/// ISO, image quality, night mode, noise reduction, saturation, sharpness (and its off
-/// switch), white balance, zoom. The device was never opened, so each reports that and leaves
-/// `out` alone - see [`get_reverse`].
-#[hostcall]
-pub(super) fn get_setting(
-    _ctx: &mut GuestCtx,
-    _st: &mut VitaState,
-    _devnum: u32,
-    _out: Ptr,
-) -> i32 {
-    SCE_CAMERA_ERROR_NOT_OPEN
-}
-
-/// Every other `int sceCameraSet<Setting>(int devnum, int value)`, the setters of the
-/// settings [`get_setting`] lists: refused on a device that was never opened.
-#[hostcall]
-pub(super) fn set_setting(_ctx: &mut GuestCtx, _st: &mut VitaState, _devnum: u32, _v: u32) -> i32 {
-    SCE_CAMERA_ERROR_NOT_OPEN
-}
-
-/// SceBool sceCameraIsActive(int devnum): whether the camera is started. None ever is.
-#[hostcall]
-pub(super) fn is_active(_ctx: &mut GuestCtx, _st: &mut VitaState, _devnum: u32) -> u32 {
+fn stop_inner(_ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32) -> i32 {
+    if devnum > 1 {
+        return ERR_PARAM;
+    }
+    let d = &mut st.camera.devices[devnum as usize];
+    if !d.open {
+        return ERR_NOT_OPEN;
+    }
+    if !d.started {
+        return ERR_NOT_START;
+    }
+    d.started = false;
+    request(st);
     0
 }
 
-/// int sceCameraSetWhiteBalance(int devnum, int wb)
+fn rgb_to_yuv(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+    let (r, g, b) = (i32::from(r), i32::from(g), i32::from(b));
+    let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+    let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+    let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+    (
+        y.clamp(0, 255) as u8,
+        u.clamp(0, 255) as u8,
+        v.clamp(0, 255) as u8,
+    )
+}
+
+fn convert(format: u16, w: u32, h: u32, src_w: u32, src_h: u32, rgba: &[u8]) -> [Vec<u8>; 3] {
+    let sizes = plane_sizes(format, w, h).unwrap_or([0; 3]);
+    let mut planes = [
+        vec![0u8; sizes[0] as usize],
+        vec![0u8; sizes[1] as usize],
+        vec![0u8; sizes[2] as usize],
+    ];
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        if src_w == 0 || src_h == 0 {
+            return [0, 0, 0, 255];
+        }
+        let sx = (u64::from(x) * u64::from(src_w) / u64::from(w.max(1))) as u32;
+        let sy = (u64::from(y) * u64::from(src_h) / u64::from(h.max(1))) as u32;
+        let i = ((sy.min(src_h - 1) * src_w + sx.min(src_w - 1)) * 4) as usize;
+        rgba.get(i..i + 4)
+            .map(|s| [s[0], s[1], s[2], s[3]])
+            .unwrap_or([0, 0, 0, 255])
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let [r, g, b, a] = px(x, y);
+            let i = (y * w + x) as usize;
+            match format {
+                4 => planes[0][i * 4..i * 4 + 4].copy_from_slice(&[b, g, r, a]),
+                5 => planes[0][i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, a]),
+                6 => planes[0][i] = rgb_to_yuv(r, g, b).0,
+                1 | 3 => {
+                    let (yy, u, v) = rgb_to_yuv(r, g, b);
+                    planes[0][i] = yy;
+                    let chroma = if format == 1 {
+                        (y * (w / 2) + x / 2) as usize
+                    } else {
+                        ((y / 2) * (w / 2) + x / 2) as usize
+                    };
+                    if x % 2 == 0 && (format == 1 || y % 2 == 0) {
+                        planes[1][chroma] = u;
+                        planes[2][chroma] = v;
+                    }
+                }
+                2 if x % 2 == 0 => {
+                        let [r2, g2, b2, _] = px((x + 1).min(w - 1), y);
+                        let (y0, u, v) = rgb_to_yuv(r, g, b);
+                        let (y1, _, _) = rgb_to_yuv(r2, g2, b2);
+                        planes[0][i * 2..i * 2 + 4].copy_from_slice(&[y0, u, y1, v]);
+                }
+                _ => {}
+            }
+        }
+    }
+    planes
+}
+
+/// int sceCameraRead(int devnum, SceCameraRead *pRead)
+#[hostcall]
+pub(super) fn read(ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32, read: Ptr) -> i32 {
+    read_inner(ctx, st, devnum, read)
+}
+fn read_inner(ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32, read: Ptr) -> i32 {
+    if devnum > 1 || read.is_null() {
+        return ERR_PARAM;
+    }
+    let d = st.camera.devices[devnum as usize];
+    if !d.open {
+        return ERR_NOT_OPEN;
+    }
+    if !d.started {
+        return ERR_NOT_START;
+    }
+    let Some(frame) = st.world.poll_camera(devnum) else {
+        // No new frame yet (permission pending or sensor warming up):
+        // report already-read so the title retries, paced briefly.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        ctx.write_u32(read.addr() + 12, 1);
+        return 0;
+    };
+    let planes = convert(d.format, d.width, d.height, frame.width, frame.height, &frame.rgba);
+    for i in 0..3 {
+        if d.buffers[i] != 0 && !planes[i].is_empty() {
+            ctx.write_bytes(d.buffers[i], &planes[i]);
+        }
+    }
+    st.camera.devices[devnum as usize].last_sequence = frame.sequence;
+    let base = read.addr();
+    ctx.write_u32(base + 12, 0);
+    ctx.write_bytes(base + 16, &frame.sequence.to_le_bytes());
+    ctx.write_bytes(base + 24, &frame.timestamp_us.to_le_bytes());
+    let struct_size = ctx.read_u32(base);
+    let (size_off, ptr_off) = if struct_size >= 72 { (48, 60) } else { (32, 44) };
+    for i in 0..3 {
+        ctx.write_u32(base + size_off + 4 * i as u32, d.sizes[i]);
+        ctx.write_u32(base + ptr_off + 4 * i as u32, d.buffers[i]);
+    }
+    0
+}
+
+fn get_value(ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32, out: Ptr, slot: usize) -> i32 {
+    if devnum > 1 || out.is_null() {
+        return ERR_PARAM;
+    }
+    let d = &st.camera.devices[devnum as usize];
+    if !d.open {
+        return ERR_NOT_OPEN;
+    }
+    let v = match slot {
+        0 => d.reverse,
+        1 => d.backlight,
+        2 => d.white_balance,
+        n => d.settings.get(n).copied().unwrap_or(0),
+    };
+    ctx.write_u32(out.addr(), v as u32);
+    0
+}
+
+fn set_value(st: &mut VitaState, devnum: u32, value: u32, slot: usize) -> i32 {
+    if devnum > 1 {
+        return ERR_PARAM;
+    }
+    let d = &mut st.camera.devices[devnum as usize];
+    if !d.open {
+        return ERR_NOT_OPEN;
+    }
+    match slot {
+        0 => d.reverse = value as i32,
+        1 => d.backlight = value as i32,
+        2 => d.white_balance = value as i32,
+        n => { if let Some(slot) = d.settings.get_mut(n) { *slot = value as i32; } }
+    }
+    0
+}
+
+#[hostcall]
+pub(super) fn get_reverse(ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32, out: Ptr) -> i32 {
+    get_value(ctx, st, devnum, out, 0)
+}
+#[hostcall]
+pub(super) fn set_reverse(_ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32, v: u32) -> i32 {
+    set_value(st, devnum, v, 0)
+}
+#[hostcall]
+pub(super) fn set_backlight(_ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32, v: u32) -> i32 {
+    set_value(st, devnum, v, 1)
+}
 #[hostcall]
 pub(super) fn set_white_balance(
     _ctx: &mut GuestCtx,
-    _st: &mut VitaState,
-    _devnum: u32,
-    _v: u32,
+    st: &mut VitaState,
+    devnum: u32,
+    v: u32,
 ) -> i32 {
-    SCE_CAMERA_ERROR_NOT_OPEN
+    set_value(st, devnum, v, 2)
+}
+pub(super) fn get_setting(ctx: &mut GuestCtx, st: &mut VitaState, slot: usize) {
+    let r = get_value(ctx, st, ctx.arg(0), Ptr(ctx.arg(1)), slot);
+    ctx.ret(r as u32);
+}
+pub(super) fn set_setting(ctx: &mut GuestCtx, st: &mut VitaState, slot: usize) {
+    let r = set_value(st, ctx.arg(0), ctx.arg(1), slot);
+    ctx.ret(r as u32);
+}
+
+/// SceBool sceCameraIsActive(int devnum)
+#[hostcall]
+pub(super) fn is_active(_ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32) -> u32 {
+    u32::from(
+        st.camera
+            .devices
+            .get(devnum as usize)
+            .is_some_and(|d| d.started),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plane_sizes_match_formats() {
+        assert_eq!(plane_sizes(4, 640, 480), Some([640 * 480 * 4, 0, 0]));
+        assert_eq!(plane_sizes(3, 640, 480), Some([307200, 76800, 76800]));
+        assert_eq!(plane_sizes(0, 640, 480), None);
+        assert_eq!(resolution(7), None);
+    }
+
+    #[test]
+    fn argb_conversion_swaps_channels() {
+        let planes = convert(4, 1, 1, 1, 1, &[10, 20, 30, 40]);
+        assert_eq!(planes[0], vec![30, 20, 10, 40]);
+    }
 }

@@ -228,6 +228,11 @@ impl OneShotCallback {
         }
     }
 
+    pub(super) fn clear(&mut self) {
+        self.registered = None;
+        self.delivered = false;
+    }
+
     pub(super) fn mark_delivered(&mut self) {
         self.delivered = true;
     }

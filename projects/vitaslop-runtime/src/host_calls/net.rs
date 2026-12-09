@@ -11,6 +11,12 @@
 
 /// One socket in the offline SceNet table. Everything recorded here is LOCAL state -
 /// what the guest itself set - because nothing else exists to record.
+enum HostSock {
+    Tcp(std::net::TcpStream),
+    Udp(std::net::UdpSocket),
+    Listener(std::net::TcpListener),
+}
+
 struct NetSocket {
     id: i32,
     /// The debug name SceNet takes at creation (it names sockets, unlike BSD).
@@ -24,6 +30,9 @@ struct NetSocket {
     /// `(level, optname, value)` for every option the guest set, so a Get round-trips.
     options: Vec<(i32, i32, u32)>,
     closed: bool,
+    host: Option<HostSock>,
+    peer: Option<std::net::SocketAddrV4>,
+    pending: Option<(std::net::TcpStream, Option<std::net::SocketAddrV4>)>,
 }
 
 /// Socket, resolver and epoll id ranges. Deliberately disjoint from each other and well
@@ -105,7 +114,7 @@ pub(super) struct NetState {
     /// call sequence alone (deterministic across runs).
     adhoc_matchings: Vec<(i32, bool)>,
     resolvers: Vec<(i32, i32)>,
-    epolls: Vec<(i32, Vec<i32>)>,
+    epolls: Vec<(i32, Vec<(i32, u32, u64)>)>,
     /// Epolls carrying a preserved `sceNetEpollAbort`, which the next wait on them consumes.
     epoll_aborted: Vec<i32>,
     /// Threads parked in `sceNetEpollWait`, as `(thid, eid)`. A timed wait is ALSO in
@@ -114,6 +123,8 @@ pub(super) struct NetState {
     epoll_waiters: Vec<(i32, i32)>,
     /// Epolls created so far, destroyed ones included, so an id is never handed out twice.
     epoll_minted: i32,
+    resolver_minted: i32,
+    adhoc_minted: i32,
     errno: Vec<(i32, u32)>,
     /// The offline SceHttp object graph: templates, connections and requests. See
     /// `vita::http` for what is real in it and what reports the link being down.
@@ -149,7 +160,8 @@ impl NetState {
     }
 
     pub(super) fn adhoc_matching_create(&mut self) -> i32 {
-        let id = self.adhoc_matchings.len() as i32 + 1;
+        self.adhoc_minted += 1;
+        let id = self.adhoc_minted;
         self.adhoc_matchings.push((id, false));
         id
     }
@@ -184,6 +196,9 @@ impl NetState {
             listening: false,
             options: Vec::new(),
             closed: false,
+            host: None,
+            peer: None,
+            pending: None,
         });
         id
     }
@@ -200,6 +215,7 @@ impl NetState {
         match self.socket_mut(id) {
             Some(s) => {
                 s.closed = true;
+                s.host = None;
                 true
             }
             None => false,
@@ -231,6 +247,177 @@ impl NetState {
             .iter()
             .find(|s| s.id == id && !s.closed)
             .map(|s| s.local)
+    }
+
+    fn errno(e: &std::io::Error) -> i32 {
+        use std::io::ErrorKind::*;
+        match e.kind() {
+            WouldBlock => 35,
+            ConnectionRefused => 61,
+            ConnectionReset => 54,
+            ConnectionAborted => 53,
+            NotConnected => 57,
+            AddrInUse => 48,
+            AddrNotAvailable => 49,
+            BrokenPipe => 32,
+            TimedOut => 60,
+            InvalidInput => 22,
+            PermissionDenied => 13,
+            _ => 50,
+        }
+    }
+
+    pub(super) fn bind_real(&mut self, id: i32, addr: std::net::SocketAddrV4) -> Result<(), i32> {
+        let s = self.socket_mut(id).ok_or(9)?;
+        if s.host.is_some() {
+            return Err(22);
+        }
+        s.local = (u32::from_le_bytes(addr.ip().octets()), addr.port());
+        let host = if s.ty == 2 {
+            let u = std::net::UdpSocket::bind(addr).map_err(|e| Self::errno(&e))?;
+            let _ = u.set_nonblocking(true);
+            HostSock::Udp(u)
+        } else {
+            let l = std::net::TcpListener::bind(addr).map_err(|e| Self::errno(&e))?;
+            let _ = l.set_nonblocking(true);
+            HostSock::Listener(l)
+        };
+        s.host = Some(host);
+        Ok(())
+    }
+
+    pub(super) fn connect_real(&mut self, id: i32, addr: std::net::SocketAddrV4) -> Result<(), i32> {
+        let s = self.socket_mut(id).ok_or(9)?;
+        s.peer = Some(addr);
+        if s.ty == 2 {
+            if s.host.is_none() {
+                let u = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| Self::errno(&e))?;
+                let _ = u.set_nonblocking(true);
+                s.host = Some(HostSock::Udp(u));
+            }
+            if let Some(HostSock::Udp(u)) = &s.host {
+                u.connect(addr).map_err(|e| Self::errno(&e))?;
+            }
+            Ok(())
+        } else {
+            let stream = std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::V4(addr),
+                std::time::Duration::from_secs(3),
+            )
+            .map_err(|e| Self::errno(&e))?;
+            let _ = stream.set_nonblocking(true);
+            s.host = Some(HostSock::Tcp(stream));
+            Ok(())
+        }
+    }
+
+    pub(super) fn send_real(
+        &mut self,
+        id: i32,
+        data: &[u8],
+        dest: Option<std::net::SocketAddrV4>,
+    ) -> Result<usize, i32> {
+        use std::io::Write;
+        let s = self.socket_mut(id).ok_or(9)?;
+        if s.host.is_none() && s.ty == 2 {
+            let u = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| Self::errno(&e))?;
+            let _ = u.set_nonblocking(true);
+            s.host = Some(HostSock::Udp(u));
+        }
+        match &mut s.host {
+            Some(HostSock::Tcp(t)) => t.write(data).map_err(|e| Self::errno(&e)),
+            Some(HostSock::Udp(u)) => match dest.or(s.peer) {
+                Some(d) => u.send_to(data, d).map_err(|e| Self::errno(&e)),
+                None => Err(57),
+            },
+            _ => Err(57),
+        }
+    }
+
+    pub(super) fn recv_real(
+        &mut self,
+        id: i32,
+        buf: &mut [u8],
+    ) -> Result<(usize, Option<std::net::SocketAddrV4>), i32> {
+        use std::io::Read;
+        let s = self.socket_mut(id).ok_or(9)?;
+        match &mut s.host {
+            Some(HostSock::Tcp(t)) => t
+                .read(buf)
+                .map(|n| (n, s.peer))
+                .map_err(|e| Self::errno(&e)),
+            Some(HostSock::Udp(u)) => u
+                .recv_from(buf)
+                .map(|(n, a)| {
+                    let v4 = match a {
+                        std::net::SocketAddr::V4(v) => Some(v),
+                        _ => None,
+                    };
+                    (n, v4)
+                })
+                .map_err(|e| Self::errno(&e)),
+            _ => Err(57),
+        }
+    }
+
+    pub(super) fn accept_real(&mut self, id: i32) -> Result<(i32, Option<std::net::SocketAddrV4>), i32> {
+        let (stream, peer) = {
+            let s = self.socket_mut(id).ok_or(9)?;
+            if s.pending.is_some() {
+                let (stream, v4) = s.pending.take().unwrap();
+                (stream, v4)
+            } else { match &s.host {
+                Some(HostSock::Listener(l)) => match l.accept() {
+                    Ok((stream, a)) => {
+                        let v4 = match a {
+                            std::net::SocketAddr::V4(v) => Some(v),
+                            _ => None,
+                        };
+                        (stream, v4)
+                    }
+                    Err(e) => return Err(Self::errno(&e)),
+                },
+                _ => return Err(22),
+            } }
+        };
+        let _ = stream.set_nonblocking(true);
+        let new_id = NET_FD_BASE + self.sockets.len() as i32;
+        self.sockets.push(NetSocket {
+            id: new_id,
+            name: String::new(),
+            domain: 2,
+            ty: 1,
+            protocol: 6,
+            local: (0, 0),
+            listening: false,
+            options: Vec::new(),
+            closed: false,
+            host: Some(HostSock::Tcp(stream)),
+            peer,
+            pending: None,
+        });
+        Ok((new_id, peer))
+    }
+
+    pub(super) fn peer_addr(&self, id: i32) -> Option<Option<std::net::SocketAddrV4>> {
+        self.sockets
+            .iter()
+            .find(|s| s.id == id && !s.closed)
+            .map(|s| s.peer)
+    }
+
+    pub(super) fn shutdown_real(&mut self, id: i32, how: i32) -> bool {
+        let Some(s) = self.socket_mut(id) else {
+            return false;
+        };
+        if let Some(HostSock::Tcp(t)) = &s.host {
+            let _ = t.shutdown(match how {
+                0 => std::net::Shutdown::Read,
+                1 => std::net::Shutdown::Write,
+                _ => std::net::Shutdown::Both,
+            });
+        }
+        true
     }
 
     pub(super) fn set_opt(&mut self, id: i32, level: i32, name: i32, value: u32) -> bool {
@@ -451,7 +638,8 @@ impl NetState {
     // --- resolvers ---
 
     pub(super) fn resolver_create(&mut self) -> i32 {
-        let id = NET_RESOLVER_BASE + self.resolvers.len() as i32;
+        let id = NET_RESOLVER_BASE + self.resolver_minted;
+        self.resolver_minted += 1;
         self.resolvers.push((id, 0));
         id
     }
@@ -513,14 +701,21 @@ impl NetState {
         self.epolls.len() != before
     }
 
-    pub(super) fn epoll_control(&mut self, eid: i32, op: i32, id: i32) -> bool {
+    pub(super) fn epoll_control(&mut self, eid: i32, op: i32, id: i32, mask: u32, data: u64) -> bool {
         match self.epolls.iter_mut().find(|(e, _)| *e == eid) {
             Some((_, set)) => {
                 match op {
-                    3 => set.retain(|&s| s != id),
+                    3 => set.retain(|&(s, _, _)| s != id),
+                    2 => {
+                        if let Some(slot) = set.iter_mut().find(|(s, _, _)| *s == id) {
+                            *slot = (id, mask, data);
+                        } else {
+                            set.push((id, mask, data));
+                        }
+                    }
                     _ => {
-                        if !set.contains(&id) {
-                            set.push(id);
+                        if !set.iter().any(|(s, _, _)| *s == id) {
+                            set.push((id, mask, data));
                         }
                     }
                 }
@@ -528,6 +723,54 @@ impl NetState {
             }
             None => false,
         }
+    }
+
+    pub(super) fn epoll_ready(&mut self, eid: i32) -> Vec<(u32, u64)> {
+        let Some((_, set)) = self.epolls.iter().find(|(e, _)| *e == eid).cloned() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (id, mask, data) in set {
+            let mut ready = 0u32;
+            if let Some(s) = self.sockets.iter_mut().find(|s| s.id == id && !s.closed) {
+                match &mut s.host {
+                    Some(HostSock::Tcp(t)) => {
+                        let mut b = [0u8; 1];
+                        match t.peek(&mut b) {
+                            Ok(_) => ready |= 1,
+                            Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => ready |= 0x18,
+                            _ => {}
+                        }
+                        ready |= 2;
+                    }
+                    Some(HostSock::Udp(u)) => {
+                        let mut b = [0u8; 1];
+                        if u.peek(&mut b).is_ok() {
+                            ready |= 1;
+                        }
+                        ready |= 2;
+                    }
+                    Some(HostSock::Listener(l)) => {
+                        if s.pending.is_some() {
+                            ready |= 1;
+                        } else if let Ok((stream, a)) = l.accept() {
+                            let v4 = match a {
+                                std::net::SocketAddr::V4(v) => Some(v),
+                                _ => None,
+                            };
+                            s.pending = Some((stream, v4));
+                            ready |= 1;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            let events = ready & mask;
+            if events != 0 {
+                out.push((events, data));
+            }
+        }
+        out
     }
 
     /// Record thread `thid` as parked in `sceNetEpollWait` on `eid`.

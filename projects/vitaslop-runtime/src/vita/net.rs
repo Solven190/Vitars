@@ -37,11 +37,9 @@ use crate::hostcall;
 
 /// `SceNetErrorCode` values this surface uses. Positive BSD errno values, which is how
 /// SceNet reports them through `sceNetErrnoLoc`; the CALL returns -1.
-pub(super) const SCE_NET_ENOTCONN: i32 = 128;
-pub(super) const SCE_NET_ENETDOWN: i32 = 116;
+pub(super) const SCE_NET_ENOTCONN: i32 = 57;
 pub(super) const SCE_NET_EBADF: i32 = 9;
 pub(super) const SCE_NET_EINVAL: i32 = 22;
-pub(super) const SCE_NET_EAGAIN: i32 = 11;
 pub(super) const SCE_NET_EINTR: i32 = 4;
 pub(super) const SCE_NET_ENOTBLK: i32 = 15;
 /// `SCE_NET_EPOLL_ABORT_FLAG_PRESERVATION`: keep an abort that found no waiter for the next wait.
@@ -93,36 +91,42 @@ pub(super) fn socket_close(st: &mut VitaState, s: i32) -> i32 {
 /// `SceNetSockaddrIn`: `{ u8 len, u8 family, u16 port (network order), u32 addr
 /// (network order), u8 zero[6] }`, 16 bytes - the same shape as BSD `sockaddr_in`.
 const SOCKADDR_LEN: usize = 16;
-const SOCKADDR_PORT: u32 = 2;
-const SOCKADDR_ADDR: u32 = 4;
 
-/// int sceNetBind(int s, const SceNetSockaddr *addr, unsigned int addrlen)
-///
-/// Binding names a LOCAL endpoint, which needs no network, so this really records the
-/// address and `sceNetGetsockname` reads it back.
-#[hostcall]
-pub(super) fn bind(
-    ctx: &mut GuestCtx,
-    st: &mut VitaState,
-    s: i32,
-    addr: Ptr,
-    _addrlen: u32,
-) -> i32 {
-    if addr.is_null() {
-        fail(st, SCE_NET_EINVAL)
-    } else {
-        let port = ctx.read_u32(addr.addr() + SOCKADDR_PORT) as u16;
-        let ip = ctx.read_u32(addr.addr() + SOCKADDR_ADDR);
-        if st.net_bind(s, ip, port) {
-            0
-        } else {
-            fail(st, SCE_NET_EBADF)
+fn parse_sockaddr(ctx: &GuestCtx, addr: u32) -> Option<std::net::SocketAddrV4> {
+    if addr == 0 {
+        return None;
+    }
+    let b = ctx.read_bytes(addr, 8);
+    if b.len() < 8 {
+        return None;
+    }
+    Some(std::net::SocketAddrV4::new(
+        std::net::Ipv4Addr::new(b[4], b[5], b[6], b[7]),
+        u16::from_be_bytes([b[2], b[3]]),
+    ))
+}
+
+fn ret(ctx: &mut GuestCtx, st: &mut VitaState, r: Result<i32, i32>) {
+    match r {
+        Ok(v) => ctx.ret(v as u32),
+        Err(e) => {
+            let v = fail(st, e);
+            ctx.ret(v as u32);
         }
     }
 }
 
+/// int sceNetBind(int s, const SceNetSockaddr *addr, unsigned int addrlen)
+pub(super) fn bind(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let (s, addr) = (ctx.arg(0) as i32, ctx.arg(1));
+    let r = parse_sockaddr(ctx, addr)
+        .ok_or(SCE_NET_EINVAL)
+        .and_then(|a| st.net_bind_real(s, a))
+        .map(|()| 0);
+    ret(ctx, st, r);
+}
+
 /// int sceNetListen(int s, int backlog)
-/// A listening socket is local state; it is `sceNetAccept` that needs a peer.
 #[hostcall]
 pub(super) fn listen(st: &mut VitaState, s: i32, _backlog: i32) -> i32 {
     if st.net_listen(s) {
@@ -133,42 +137,77 @@ pub(super) fn listen(st: &mut VitaState, s: i32, _backlog: i32) -> i32 {
 }
 
 /// int sceNetAccept(int s, SceNetSockaddr *addr, unsigned int *addrlen)
-///
-/// No peer can reach a console whose link is down, so there is never a pending
-/// connection. `EAGAIN` is the right answer rather than an error: it is what a
-/// non-blocking accept with an empty queue returns, and a server loop handles it by
-/// going round again instead of tearing itself down.
-#[hostcall]
-pub(super) fn accept(st: &mut VitaState, _s: i32, _addr: Ptr, _addrlen: Ptr) -> i32 {
-    fail(st, SCE_NET_EAGAIN)
+pub(super) fn accept(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let (s, addr, addrlen) = (ctx.arg(0) as i32, ctx.arg(1), ctx.arg(2));
+    match st.net_accept_real(s) {
+        Ok((id, peer)) => {
+            if let Some(p) = peer {
+                write_sockaddr(
+                    ctx,
+                    Ptr(addr),
+                    Ptr(addrlen),
+                    u32::from_le_bytes(p.ip().octets()),
+                    p.port(),
+                );
+            }
+            ctx.ret(id as u32);
+        }
+        Err(e) => ret(ctx, st, Err(e)),
+    }
 }
 
 /// int sceNetConnect(int s, const SceNetSockaddr *name, unsigned int namelen)
-#[hostcall]
-pub(super) fn connect(st: &mut VitaState, _s: i32, _name: Ptr, _namelen: u32) -> i32 {
-    fail(st, SCE_NET_ENETDOWN)
+pub(super) fn connect(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let (s, addr) = (ctx.arg(0) as i32, ctx.arg(1));
+    let r = parse_sockaddr(ctx, addr)
+        .ok_or(SCE_NET_EINVAL)
+        .and_then(|a| st.net_connect_real(s, a))
+        .map(|()| 0);
+    ret(ctx, st, r);
 }
 
-/// int sceNetSend / sceNetSendto / sceNetSendmsg
-///
-/// `ENOTCONN` rather than `ENETDOWN`: nothing ever connects (see `connect`), so the
-/// socket's own state is the nearer truth and it is the errno a title's send path
-/// expects to see after a failed connect.
+/// int sceNetSend / sceNetSendto
+pub(super) fn send(ctx: &mut GuestCtx, st: &mut VitaState, to: bool) {
+    let s = ctx.arg(0) as i32;
+    let data = ctx.read_bytes(ctx.arg(1), (ctx.arg(2) as usize).min(1 << 20));
+    let dest = if to { parse_sockaddr(ctx, ctx.arg(4)) } else { None };
+    let r = st.net_send_real(s, &data, dest).map(|n| n as i32);
+    ret(ctx, st, r);
+}
+
+/// int sceNetSendmsg: not modelled; honest not-connected.
 #[hostcall]
-pub(super) fn send(st: &mut VitaState, _s: i32) -> i32 {
+pub(super) fn sendmsg(st: &mut VitaState, _s: i32) -> i32 {
     fail(st, SCE_NET_ENOTCONN)
 }
 
 /// int sceNetRecv / sceNetRecvfrom
-#[hostcall]
-pub(super) fn recv(st: &mut VitaState, _s: i32) -> i32 {
-    fail(st, SCE_NET_ENOTCONN)
+pub(super) fn recv(ctx: &mut GuestCtx, st: &mut VitaState, from: bool) {
+    let s = ctx.arg(0) as i32;
+    let len = (ctx.arg(2) as usize).min(1 << 20);
+    let mut buf = vec![0u8; len];
+    match st.net_recv_real(s, &mut buf) {
+        Ok((n, peer)) => {
+            ctx.write_bytes(ctx.arg(1), &buf[..n]);
+            if from && let Some(p) = peer {
+                    write_sockaddr(
+                        ctx,
+                        Ptr(ctx.arg(4)),
+                        Ptr(ctx.arg(5)),
+                        u32::from_le_bytes(p.ip().octets()),
+                        p.port(),
+                    );
+            }
+            ctx.ret(n as u32);
+        }
+        Err(e) => ret(ctx, st, Err(e)),
+    }
 }
 
 /// int sceNetShutdown(int s, int how)
 #[hostcall]
-pub(super) fn shutdown(st: &mut VitaState, s: i32, _how: i32) -> i32 {
-    if st.net_socket_exists(s) {
+pub(super) fn shutdown(st: &mut VitaState, s: i32, how: i32) -> i32 {
+    if st.net_shutdown_real(s, how) {
         0
     } else {
         fail(st, SCE_NET_EBADF)
@@ -176,16 +215,6 @@ pub(super) fn shutdown(st: &mut VitaState, s: i32, _how: i32) -> i32 {
 }
 
 /// int sceNetSocketAbort(int s, int flags)
-///
-/// Unblock everything waiting on a socket, so a worker parked in a receive can be torn
-/// down. Nothing here ever blocks on a socket - every call that would need a peer fails at
-/// once with the link down - so there is never a wait for this to break, and the abort has
-/// genuinely done all there is to do. The descriptor is still CHECKED, because aborting one
-/// that does not exist is a caller error the console reports and this engine's socket table
-/// can see.
-///
-/// `flags` selects which directions to abort (send, receive, or both). With no blocked
-/// operation in either direction the selection changes nothing, which is why it is not read.
 #[hostcall]
 pub(super) fn socket_abort(st: &mut VitaState, s: i32, _flags: i32) -> i32 {
     if st.net_socket_exists(s) {
@@ -196,9 +225,6 @@ pub(super) fn socket_abort(st: &mut VitaState, s: i32, _flags: i32) -> i32 {
 }
 
 /// int sceNetGetsockname(int s, SceNetSockaddr *name, unsigned int *namelen)
-///
-/// Reads back what `sceNetBind` recorded. An unbound socket reports the wildcard
-/// address and port zero, which is what the kernel reports for one.
 #[hostcall]
 pub(super) fn getsockname(
     ctx: &mut GuestCtx,
@@ -217,10 +243,22 @@ pub(super) fn getsockname(
 }
 
 /// int sceNetGetpeername(int s, SceNetSockaddr *name, unsigned int *namelen)
-/// Nothing is ever connected, so there is no peer to name.
-#[hostcall]
-pub(super) fn getpeername(st: &mut VitaState, _s: i32, _name: Ptr, _namelen: Ptr) -> i32 {
-    fail(st, SCE_NET_ENOTCONN)
+pub(super) fn getpeername(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let s = ctx.arg(0) as i32;
+    match st.net_peer_addr(s) {
+        Some(Some(p)) => {
+            write_sockaddr(
+                ctx,
+                Ptr(ctx.arg(1)),
+                Ptr(ctx.arg(2)),
+                u32::from_le_bytes(p.ip().octets()),
+                p.port(),
+            );
+            ctx.ret(0);
+        }
+        Some(None) => ret(ctx, st, Err(SCE_NET_ENOTCONN)),
+        None => ret(ctx, st, Err(SCE_NET_EBADF)),
+    }
 }
 
 /// Fill a `SceNetSockaddrIn` and its length out-parameter.
@@ -586,7 +624,7 @@ pub(super) fn show_ifconfig(st: &mut VitaState, _p: Ptr, _b: i32) -> i32 {
 /// other call that needs the link returns, and a title is told one consistent story.
 #[hostcall]
 pub(super) fn dump_create(st: &mut VitaState, _name: Ptr, _len: i32, _flags: i32) -> i32 {
-    fail(st, SCE_NET_ENETDOWN)
+    fail(st, 116)
 }
 
 /// int sceNetDumpDestroy(int id)
@@ -620,10 +658,38 @@ pub(super) fn resolver_destroy(st: &mut VitaState, rid: i32) -> i32 {
 /// answer and the one a title's "cannot reach the server" path is written for; a
 /// fabricated address would send it on to connect to a machine that does not exist and
 /// fail later, further from the cause.
-#[hostcall]
-pub(super) fn resolver_start(st: &mut VitaState, rid: i32) -> i32 {
-    st.net_resolver_set_error(rid, SCE_NET_RESOLVER_ENODNS);
-    SCE_NET_RESOLVER_ENODNS
+pub(super) fn resolver_start(ctx: &mut GuestCtx, st: &mut VitaState, reverse: bool) {
+    let rid = ctx.arg(0) as i32;
+    if reverse || st.net_resolver_error(rid).is_none() {
+        st.net_resolver_set_error(rid, SCE_NET_RESOLVER_ENODNS);
+        ctx.ret(SCE_NET_RESOLVER_ENODNS as u32);
+        return;
+    }
+    if ctx.arg(1) == 0 || ctx.arg(2) == 0 {
+        st.net_resolver_set_error(rid, SCE_NET_RESOLVER_ENODNS);
+        ctx.ret(SCE_NET_RESOLVER_ENODNS as u32);
+        return;
+    }
+    let host = ctx.read_cstr(ctx.arg(1), 256);
+    use std::net::ToSocketAddrs;
+    let found = (host.as_str(), 0u16)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut it| it.find_map(|a| match a {
+            std::net::SocketAddr::V4(v) => Some(*v.ip()),
+            _ => None,
+        }));
+    match found {
+        Some(ip) => {
+            ctx.write_bytes(ctx.arg(2), &ip.octets());
+            st.net_resolver_set_error(rid, 0);
+            ctx.ret(0);
+        }
+        None => {
+            st.net_resolver_set_error(rid, SCE_NET_RESOLVER_ENODNS);
+            ctx.ret(SCE_NET_RESOLVER_ENODNS as u32);
+        }
+    }
 }
 
 /// int sceNetResolverGetError(int rid, int *result)
@@ -668,8 +734,20 @@ pub(super) fn epoll_destroy(st: &mut VitaState, eid: i32) -> i32 {
 /// Registering interest is local bookkeeping and really happens, so a title's add /
 /// modify / delete sequence stays consistent with what `sceNetEpollWait` then reports.
 #[hostcall]
-pub(super) fn epoll_control(st: &mut VitaState, eid: i32, op: i32, id: i32, _event: Ptr) -> i32 {
-    if st.net_epoll_control(eid, op, id) {
+pub(super) fn epoll_control(ctx: &mut GuestCtx, st: &mut VitaState, eid: i32, op: i32, id: i32, event: Ptr) -> i32 {
+    let (mask, data) = if event.is_null() {
+        (0, 0)
+    } else {
+        let b = ctx.read_bytes(event.addr(), 32);
+        if b.len() < 32 {
+            (0, 0)
+        } else {
+            let mask = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            let data = u64::from_le_bytes(b[24..32].try_into().unwrap());
+            (mask, data)
+        }
+    };
+    if st.net_epoll_control(eid, op, id, mask, data) {
         0
     } else {
         fail(st, SCE_NET_EBADF)
@@ -693,20 +771,36 @@ pub(super) fn epoll_wait(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
         ctx.arg(2) as i32,
         ctx.arg(3) as i32,
     );
-    let r = if !st.net_epoll_exists(eid) {
-        fail(st, SCE_NET_EBADF)
-    } else if events == 0 || maxevents <= 0 {
-        fail(st, SCE_NET_EINVAL)
-    } else if st.net_epoll_take_abort(eid) {
-        fail(st, SCE_NET_EINTR)
-    } else {
-        0
-    };
-    ctx.ret(r as u32);
-    if r != 0 || timeout == 0 || !st.is_preemptive() {
+    if !st.net_epoll_exists(eid) {
+        ctx.ret(fail(st, SCE_NET_EBADF) as u32);
         return SvcOutcome::Continue;
     }
-    st.net_epoll_park(eid, (timeout > 0).then_some(timeout as u64));
+    if events == 0 || maxevents <= 0 {
+        ctx.ret(fail(st, SCE_NET_EINVAL) as u32);
+        return SvcOutcome::Continue;
+    }
+    if st.net_epoll_take_abort(eid) {
+        ctx.ret(fail(st, SCE_NET_EINTR) as u32);
+        return SvcOutcome::Continue;
+    }
+    let ready = st.net_epoll_ready(eid);
+    if !ready.is_empty() {
+        let n = ready.len().min(maxevents as usize);
+        for (i, (mask, data)) in ready.iter().take(n).enumerate() {
+            let base = events + (i as u32) * 32;
+            ctx.write_bytes(base, &[0u8; 32]);
+            ctx.write_u32(base, *mask);
+            ctx.write_bytes(base + 24, &data.to_le_bytes());
+        }
+        ctx.ret(n as u32);
+        return SvcOutcome::Continue;
+    }
+    ctx.ret(0);
+    if timeout == 0 || !st.is_preemptive() {
+        return SvcOutcome::Continue;
+    }
+    let park_us = if timeout < 0 { 50_000 } else { (timeout as u64).min(50_000) };
+    st.net_epoll_park(eid, Some(park_us));
     SvcOutcome::Block
 }
 

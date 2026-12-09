@@ -543,6 +543,12 @@ impl VitaState {
     pub fn set_net_inet_callback(&mut self, entry: u32, userdata: u32) {
         self.net_inet_cb.register(entry, userdata);
     }
+    pub fn clear_net_inet_callback(&mut self) {
+        self.net_inet_cb.clear();
+    }
+    pub fn clear_np_service_callback(&mut self) {
+        self.np_service_cb.clear();
+    }
 
     /// Spawn a one-shot guest callback `entry(r0, r1, r2)` on its own fresh stack
     /// (preemptive mode). Used to deliver the service-state notifications a title

@@ -161,6 +161,8 @@ impl VitaState {
             net: NetState::default(),
             motion: Default::default(),
             power: Default::default(),
+            camera: Default::default(),
+            screenshot_enabled: true,
             shared_fb: None,
             xml: Default::default(),
             np: Default::default(),
