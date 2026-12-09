@@ -1565,7 +1565,7 @@ fn emit_range(
     exit: usize,
     guard_internal_reads: &[[bool; 4]],
     internal_written: &mut [bool; INTERNAL_LANES],
-    open_loop: Option<usize>,
+    open_loop: Option<(usize, usize)>,
     depth: usize,
     prelude: &mut String,
     // `cond_start`: the instruction at which the OUTERMOST enclosing conditional region begins,
@@ -1593,7 +1593,7 @@ fn emit_range(
         // `open_loop` names the back edge of the loop this range is already the body of, and a
         // back edge points at its own head - so finding it here means `index` is that head and
         // the loop is already open. Anything else is a new loop starting here.
-        match back_edge_to(shader, index).filter(|&tail| Some(tail) != open_loop) {
+        match back_edge_to(shader, index).filter(|&tail| open_loop.is_none_or(|(_, t)| t != tail)) {
             Some(tail) if tail >= end => {
                 return Err(EmitError::Blocked {
                     index: tail,
@@ -1642,6 +1642,30 @@ fn emit_range(
         };
         let blocked = |reason| Err(EmitError::Blocked { index, byte_offset, reason, raw: instr.raw });
         let target = index as i64 + rel as i64;
+        // A backward branch to the innermost loop's head is a CONTINUE: it restarts the
+        // body, bypassing the tail predicate exactly as the original branch does.
+        if open_loop.is_some_and(|(head, _)| target == head as i64) {
+            let taken = match instr.pred {
+                Predicate::Always => None,
+                Predicate::IfP(n) => Some(format!("p[{n}]")),
+                Predicate::IfNotP(n) => Some(format!("!p[{n}]")),
+                Predicate::Raw(_) => {
+                    return blocked("0xF8 BR carries an unresolved predicate encoding")
+                }
+            };
+            let pad = "  ".repeat(depth);
+            match taken {
+                Some(c) => {
+                    let _ = writeln!(body, "{pad}if ({c}) {{ continue; }}");
+                    index += 1;
+                }
+                None => {
+                    let _ = writeln!(body, "{pad}continue;");
+                    index = end;
+                }
+            }
+            continue;
+        }
         if target <= index as i64 {
             return blocked("0xF8 BR jumps backward - a USSE loop is not reconstructed");
         }
@@ -1649,7 +1673,7 @@ fn emit_range(
         // It is only reachable here when it leaves the current range - every range inside a loop
         // body ends at or before the back edge - so this never re-reads a target the ordinary
         // skip already expresses.
-        if open_loop.is_some_and(|tail| target as usize == tail + 1) && target > end as i64 {
+        if open_loop.is_some_and(|(_, tail)| target as usize == tail + 1) && target > end as i64 {
             // The branch's own predicate is the condition under which it is TAKEN, which is the
             // condition under which the loop is left - the opposite polarity from the skip form
             // below, where the guarded range is what runs when the branch is not taken.
@@ -1901,8 +1925,9 @@ fn back_edge_to(shader: &Shader, head: usize) -> Option<usize> {
 /// rather than the enclosing range, because a branch from outside the range can reach into it
 /// just as easily as one inside:
 ///
-///  * exactly ONE branch in the region jumps backward, the back edge itself. A second one is a
-///    second loop sharing this body, which a single `loop` cannot express.
+///  * every backward branch in the region is the back edge, a `continue` to this head, or
+///    the back edge of a properly contained nested loop. Any other one is a second loop
+///    sharing this body, which a single `loop` cannot express.
 ///  * every branch in the region targets `[head, tail + 1]`. A jump anywhere else leaves the
 ///    loop for somewhere that is not its exit, which `break` does not mean.
 ///  * no branch from OUTSIDE the region targets STRICTLY INSIDE it. A jump into the middle of
@@ -1935,7 +1960,20 @@ fn emit_loop(
         let target = at as i64 + rel as i64;
         if (head..=tail).contains(&at) {
             if target <= at as i64 && at != tail {
-                return blocked("0xF8 BR: a second backward branch inside a loop body");
+                // A branch back to this head is a continue; a branch back to a head
+                // strictly inside whose own back edge is contained here is a nested
+                // loop. Anything else is a second loop sharing this body.
+                let nested = target > head as i64
+                    && back_edge_to(shader, target as usize)
+                        .is_some_and(|t| at <= t && t <= tail);
+                if target != head as i64 && !nested {
+                    return Err(EmitError::Blocked {
+                        index: at,
+                        byte_offset: at * 8,
+                        reason: "0xF8 BR: a second backward branch inside a loop body",
+                        raw: instr.raw,
+                    });
+                }
             }
             if target < head as i64 || target > tail as i64 + 1 {
                 return blocked("0xF8 BR: a loop body branches somewhere that is neither inside \
@@ -1979,7 +2017,7 @@ fn emit_loop(
             tail,
             guard_internal_reads,
             internal_written,
-            Some(tail),
+            Some((head, tail)),
             depth + 1,
             inner,
             inner_start,
@@ -6747,27 +6785,78 @@ mod tests {
         assert!(after.contains("r[4] ="), "the instruction after the loop follows it:\n{wgsl}");
     }
 
-    /// A second backward branch inside a loop body is a second loop sharing that body, which one
-    /// `loop` cannot express - so it hard-fails rather than emitting one of the two.
+    /// A second branch back to the loop head is a CONTINUE, not a second loop: it
+    /// restarts the body on its taken condition.
     #[test]
-    fn a_second_backward_branch_inside_a_loop_hard_fails() {
+    fn a_branch_back_to_the_loop_head_becomes_a_continue() {
         // 0: mov r0
-        // 1: br if p0 -> 0      (an inner back edge to the same head)
+        // 1: br if p0 -> 0      (continue)
         // 2: mov r2
-        // 3: br if p1 -> 0
-        let err = emit_fragment(&shader(vec![
+        // 3: br if p1 -> 0      (back edge)
+        let wgsl = emit_fragment(&shader(vec![
             mov(0),
             branch(-1, Predicate::IfP(0)),
             mov(2),
             branch(-3, Predicate::IfP(1)),
         ]))
+        .unwrap();
+        let inside = wgsl.split("loop {").nth(1).unwrap();
+        assert!(inside.contains("if (p[0]) { continue; }"), "got:\n{wgsl}");
+        assert!(inside.contains("r[2] ="), "got:\n{wgsl}");
+        assert!(inside.contains("if (!p[1]) { break; }"), "got:\n{wgsl}");
+    }
+
+    /// A properly contained inner loop nests inside the outer `loop`, and a break
+    /// inside it binds to the inner loop.
+    #[test]
+    fn a_nested_loop_emits_inside_the_outer_loop() {
+        // 0: mov r0             <- outer head
+        // 1: mov r2             <- inner head
+        // 2: br if p0 -> 5      (inner break)
+        // 3: mov r4
+        // 4: br       -> 1      (inner back edge)
+        // 5: mov r6
+        // 6: br if p1 -> 0      (outer back edge)
+        // 7: mov r8
+        let wgsl = emit_fragment(&shader(vec![
+            mov(0),
+            mov(2),
+            branch(3, Predicate::IfP(0)),
+            mov(4),
+            branch(-3, Predicate::Always),
+            mov(6),
+            branch(-6, Predicate::IfP(1)),
+            mov(8),
+        ]))
+        .unwrap();
+        assert_eq!(wgsl.matches("loop {").count(), 2, "got:\n{wgsl}");
+        let inner = wgsl.rsplit("loop {").next().unwrap();
+        assert!(inner.contains("if (p[0]) { break; }"), "got:\n{wgsl}");
+        assert!(inner.contains("r[4] ="), "got:\n{wgsl}");
+        // Outer tail code follows the inner loop but stays in the outer one.
+        let after_inner = inner.split("r[6] =").next().unwrap();
+        assert!(after_inner.contains('}'), "got:\n{wgsl}");
+        assert!(wgsl.contains("r[8] ="), "got:\n{wgsl}");
+    }
+
+    /// A branch from inside an inner loop to the OUTER head is a cross-loop continue,
+    /// which WGSL cannot express - so it hard-fails.
+    #[test]
+    fn a_branch_from_an_inner_loop_to_the_outer_head_hard_fails() {
+        // 0: mov r0             <- outer head
+        // 1: mov r2             <- inner head
+        // 2: br if p0 -> 0      (cross-loop continue)
+        // 3: br       -> 1      (inner back edge)
+        // 4: br if p1 -> 0      (outer back edge)
+        let err = emit_fragment(&shader(vec![
+            mov(0),
+            mov(2),
+            branch(-2, Predicate::IfP(0)),
+            branch(-2, Predicate::Always),
+            branch(-4, Predicate::IfP(1)),
+        ]))
         .unwrap_err();
-        match err {
-            EmitError::Blocked { reason, .. } => {
-                assert!(reason.contains("second backward branch"), "{reason}");
-            }
-            other => panic!("expected Blocked, got {other:?}"),
-        }
+        assert!(matches!(err, EmitError::Blocked { .. }), "got {err:?}");
     }
 
     /// A jump into the MIDDLE of a loop body is a second entry, and a `loop` has one - so the
