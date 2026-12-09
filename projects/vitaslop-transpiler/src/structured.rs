@@ -67,7 +67,7 @@ fn successors(func: &Func, index: &HashMap<u32, usize>, i: usize) -> Option<Vec<
     let next = (i + 1 < func.blocks.len()).then_some(i + 1);
     let at = |a: &u32| index.get(a).copied();
     Some(match &func.blocks[i].term {
-        Term::Fallthrough | Term::ReturnIf { .. } => next.into_iter().collect(),
+        Term::Fallthrough | Term::ReturnIf { .. } | Term::HaltIf { .. } => next.into_iter().collect(),
         Term::Jump(t) => vec![at(t)?],
         Term::Branch { taken, .. } | Term::BranchZero { taken, .. } => {
             let mut v = vec![at(taken)?];
@@ -84,7 +84,7 @@ fn successors(func: &Func, index: &HashMap<u32, usize>, i: usize) -> Option<Vec<
             }
             v
         }
-        Term::Return | Term::Halt | Term::Unreachable => Vec::new(),
+        Term::Return | Term::Halt(_) | Term::Unreachable => Vec::new(),
     })
 }
 
@@ -425,12 +425,23 @@ impl<'a> Emitter<'a> {
                 self.close();
                 self.branch_next(x);
             }
-            Term::Halt => {
-                if trap_halt() {
+            Term::Halt(reason) => {
+                if *reason == HaltReason::Breakpoint || trap_halt() {
                     self.f.instruction(&W::Unreachable);
                 } else {
                     emit_return(self.f, block_sets_ret(&func.blocks[x]));
                 }
+            }
+            Term::HaltIf { cond, reason } => {
+                emit_cond(self.f, *cond);
+                self.open(&W::If(BlockType::Empty), Frame::Plain);
+                if *reason == HaltReason::Breakpoint || trap_halt() {
+                    self.f.instruction(&W::Unreachable);
+                } else {
+                    emit_return(self.f, block_sets_ret(&func.blocks[x]));
+                }
+                self.close();
+                self.branch_next(x);
             }
             Term::Unreachable => {
                 self.f.instruction(&W::Unreachable);

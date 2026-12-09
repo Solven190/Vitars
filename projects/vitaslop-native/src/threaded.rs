@@ -1219,7 +1219,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         record_function_addresses(layout.funcs.clone());
         // Record the decode gaps the same way, so a trap can say whether its block
         // is one of them. The layout carries them on a cache hit too.
-        record_decode_gaps(layout.decode_gaps.clone());
+        record_decode_gaps(layout.decode_gaps.iter().map(|g| g.addr).collect());
         let fuel_interval = u32::try_from(quantum_fuel).unwrap_or(u32::MAX);
 
         let pages = layout.mem_pages;
@@ -1322,60 +1322,37 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         // audio mixer, and the symptom was a null dereference several calls away with
         // nothing anywhere naming the cause. `VITASLOP_TRANSPILE_REPORT` cannot cover
         // this - it walks the call graph, and these functions are reached only through
-        // vtables - so the list is printed here, from the build that actually runs.
+        // vtables - so the census is printed here, from the build that actually runs
+        // (the layout carries the gaps on a compile-cache hit too).
+        //
+        // The list is mostly noise - tentative discovery proposes addresses that turn
+        // out to be DATA - so it is deduplicated by REASON, with the count and one
+        // example (address and raw word) per reason, top reasons first. Every reason
+        // is eligible, not only the SIMD/VFP space: a refused integer opcode is the
+        // same hole in coverage. A gap is a hole in ISA COVERAGE, not a defect in
+        // this run; each one TRAPS if its path is ever executed, and that trap names
+        // the address that actually mattered.
         if !layout.decode_gaps.is_empty() {
-            // >>> THE LIST IS MOSTLY NOISE, AND SAYING SO IS WHAT MAKES IT USABLE.
-            //
-            // Tentative discovery - the stored-pointer scan and the prologue sweep -
-            // proposes addresses that turn out to be DATA, and an address halfway
-            // through a real instruction "fails to decode" too. On one title that is
-            // ~1500 entries of which about 30 are real, and an undifferentiated list
-            // that long is one nobody reads. So the ones in the Advanced-SIMD / VFP
-            // coprocessor space are listed FIRST and the rest are given as a count:
-            // a genuine hole in our ISA coverage is overwhelmingly a NEON or VFP
-            // encoding, because that is the part of ARMv7 this decoder implements on
-            // demand. [[vitaslop-a-decode-gap-is-silent]]
-            let hw = |addr: u32| -> (u16, u16) {
-                let off = addr.wrapping_sub(linked.base) as usize;
-                if off + 4 <= linked.image.len() {
-                    (
-                        u16::from_le_bytes([linked.image[off], linked.image[off + 1]]),
-                        u16::from_le_bytes([linked.image[off + 2], linked.image[off + 3]]),
-                    )
-                } else {
-                    (0, 0)
-                }
-            };
-            // Thumb-2 coprocessor / Advanced-SIMD space: `1110 1111 ...` and
-            // `1111 11xx ...` cover the NEON data-processing, NEON load/store and VFP
-            // encodings.
-            let simd = |hw1: u16| hw1 == 0xef00 || (hw1 & 0xff00) == 0xef00 || (hw1 & 0xfc00) == 0xfc00;
-            let (mut likely, mut rest) = (Vec::new(), 0usize);
-            for &addr in &layout.decode_gaps {
-                let (hw1, hw2) = hw(addr);
-                if simd(hw1) {
-                    likely.push((addr, hw1, hw2));
-                } else {
-                    rest += 1;
-                }
-            }
-            // STATUS: a gap is a hole in ISA COVERAGE, not a defect in this run - the line
-            // says so itself. Each one TRAPS if its path is ever executed, and that trap is
-            // the warning, naming the address that actually mattered. The census is for
-            // whoever is implementing the decoder.
-            tracing::info!(
+            let census = decode_gap_census(&layout.decode_gaps);
+            tracing::warn!(
                 target: "vitaslop::status",
-                simd_space = likely.len(),
-                other = rest,
-                "decode gaps INSIDE lifted functions. Each one TRAPS if its path runs, so a gap here is a hole in ISA coverage, not a crash waiting to happen. The SIMD/VFP-space ones are listed below and are the ones worth implementing; the rest are overwhelmingly tentative discovery walking into data. Confirm each against the decoder at its real alignment before implementing it - several will already decode."
+                gaps = layout.decode_gaps.len(),
+                reasons = census.len(),
+                "decode gaps INSIDE lifted functions. Each one TRAPS if its path runs, so a gap here is a hole in ISA coverage, not a crash waiting to happen. Many are tentative discovery walking into data; confirm each example against the decoder at its real alignment before implementing it."
             );
-            // The headline above carries the COUNT at warn; the per-gap list is sixty lines on
-            // one title's default run and is a detail for whoever implements them:
-            // `VITASLOP_LOG=vitaslop::perf=debug`.
-            for (addr, hw1, hw2) in likely {
-                tracing::debug!(
-                    target: "vitaslop::perf",
-                    "  decode gap @ {addr:#010x}: hw1={hw1:#06x} hw2={hw2:#06x}"
+            for (reason, count, example) in census.iter().take(12) {
+                tracing::warn!(
+                    target: "vitaslop::status",
+                    "  decode gap reason: {reason} x{count} (e.g. @ {:#010x} raw {:#010x})",
+                    example.addr,
+                    example.raw,
+                );
+            }
+            if census.len() > 12 {
+                tracing::warn!(
+                    target: "vitaslop::status",
+                    "  decode gap reasons: {} further reason(s) not listed",
+                    census.len() - 12,
                 );
             }
         }
@@ -3517,6 +3494,25 @@ pub fn record_function_addresses(addrs: Vec<u32>) {
 /// reference reaches. Replaced when a new module is built, like the function table.
 static DECODE_GAPS: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new());
 
+/// Decode gaps grouped by reason: `(reason, count, first example)`, most
+/// frequent first, ties broken by reason so the census is deterministic.
+fn decode_gap_census(
+    gaps: &[transpiler::DecodeGap],
+) -> Vec<(transpiler::DecodeGapReason, usize, transpiler::DecodeGap)> {
+    let mut by_reason: std::collections::BTreeMap<
+        transpiler::DecodeGapReason,
+        (usize, transpiler::DecodeGap),
+    > = std::collections::BTreeMap::new();
+    for g in gaps {
+        let entry = by_reason.entry(g.reason.clone()).or_insert_with(|| (0, g.clone()));
+        entry.0 += 1;
+    }
+    let mut census: Vec<_> =
+        by_reason.into_iter().map(|(reason, (count, example))| (reason, count, example)).collect();
+    census.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    census
+}
+
 /// Record the emitted module's decode gaps (see [`record_function_addresses`]).
 pub fn record_decode_gaps(mut addrs: Vec<u32>) {
     addrs.sort_unstable();
@@ -3791,3 +3787,132 @@ impl LockWait {
 pub static HOST_CALL_WAIT: LockWait =
     LockWait { calls: std::sync::atomic::AtomicU64::new(0), wait_ns: std::sync::atomic::AtomicU64::new(0) };
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use transpiler::DecodeGapReason;
+
+    #[test]
+    fn decode_gap_census_dedupes_by_reason_with_evidence() {
+        let gap = |addr, raw, reason| transpiler::DecodeGap { addr, raw, reason };
+        let gaps = vec![
+            gap(0x1000, 0xaaaa, DecodeGapReason::Undecodable),
+            gap(0x1004, 0xbbbb, DecodeGapReason::Unsupported("VMUL".to_string())),
+            gap(0x1008, 0xcccc, DecodeGapReason::Undecodable),
+            gap(0x100c, 0xdddd, DecodeGapReason::Unsupported("VMUL".to_string())),
+            gap(0x1010, 0xeeee, DecodeGapReason::Unsupported("VMUL".to_string())),
+            gap(0x1014, 0, DecodeGapReason::MissingTarget),
+        ];
+        let census = decode_gap_census(&gaps);
+        assert_eq!(census.len(), 3);
+        // Most frequent first; the example is the first gap of that reason,
+        // carrying its address and raw word.
+        assert_eq!(census[0].0, DecodeGapReason::Unsupported("VMUL".to_string()));
+        assert_eq!((census[0].1, census[0].2.addr, census[0].2.raw), (3, 0x1004, 0xbbbb));
+        assert_eq!(census[1].0, DecodeGapReason::Undecodable);
+        assert_eq!((census[1].1, census[1].2.addr, census[1].2.raw), (2, 0x1000, 0xaaaa));
+        assert_eq!(census[2].0, DecodeGapReason::MissingTarget);
+        assert_eq!(census[2].1, 1);
+    }
+
+    fn run_thumb(halfwords: &[u16]) -> Result<crate::Vm, crate::RunError> {
+        let code: Vec<u8> = halfwords.iter().flat_map(|h| h.to_le_bytes()).collect();
+        let abi = crate::HostAbi::default();
+        let mut vm = crate::Vm::new(
+            &code,
+            0x10000,
+            true,
+            &[0x10000],
+            &[],
+            crate::DEFAULT_MEM_BYTES,
+            &abi,
+        )?;
+        vm.call(0x10000)?;
+        Ok(vm)
+    }
+
+    #[test]
+    fn a_breakpoint_traps_at_runtime_and_a_walk_off_returns() {
+        // `bkpt #0; bx lr` must fault, not return.
+        assert!(run_thumb(&[0xbe00, 0x4770]).is_err(), "bkpt traps");
+        // `cmp r0, #0; it eq; bkpt #0; bx lr`: taken, so it traps.
+        assert!(
+            run_thumb(&[0x2800, 0xbf08, 0xbe00, 0x4770]).is_err(),
+            "conditional bkpt traps when its condition holds"
+        );
+        // `cmp r0, #1; it eq; bkpt #0; bx lr`: not taken, so it returns.
+        assert!(
+            run_thumb(&[0x2801, 0xbf08, 0xbe00, 0x4770]).is_ok(),
+            "conditional bkpt falls through when its condition fails"
+        );
+        // Walk-off: `mov r0, #1` and the image ends. Returns by default.
+        let mut vm = run_thumb(&[0x2001]).expect("walk-off returns");
+        assert_eq!(vm.get_reg(0), 1);
+    }
+
+    #[test]
+    fn vmul_vmla_vmls_i8_compute_wrapping_byte_products() {
+        let a: [u8; 16] = [0, 1, 2, 127, 128, 255, 16, 32, 3, 5, 7, 11, 13, 17, 19, 23];
+        let b: [u8; 16] =
+            [255, 255, 128, 2, 2, 255, 16, 8, 17, 19, 23, 29, 31, 37, 41, 43];
+        let product: Vec<u8> =
+            a.iter().zip(&b).map(|(x, y)| x.wrapping_mul(*y)).collect();
+        let seed = |vm: &mut crate::Vm| {
+            for (i, bytes) in a.chunks(4).chain(b.chunks(4)).enumerate() {
+                vm.set_s(i as u8, f32::from_bits(u32::from_le_bytes(bytes.try_into().unwrap())));
+            }
+        };
+        let q2 = |vm: &mut crate::Vm| -> Vec<u8> {
+            (8..12).flat_map(|n| vm.get_s_bits(n).to_le_bytes()).collect()
+        };
+        // vmul.i8 q2, q0, q1; bx lr
+        let code: Vec<u8> =
+            [0xef00u16, 0x4952, 0x4770].iter().flat_map(|h| h.to_le_bytes()).collect();
+        let abi = crate::HostAbi::default();
+        let mut vm =
+            crate::Vm::new(&code, 0x10000, true, &[0x10000], &[], crate::DEFAULT_MEM_BYTES, &abi)
+                .expect("build");
+        seed(&mut vm);
+        vm.call(0x10000).expect("vmul.i8 runs");
+        assert_eq!(q2(&mut vm), product, "vmul.i8 q2");
+
+        // vmul.i8 q2, q0, q1; vmla.i8 q2, q0, q1; bx lr  (twice the product)
+        let code: Vec<u8> = [0xef00u16, 0x4952, 0xef00, 0x4942, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let mut vm =
+            crate::Vm::new(&code, 0x10000, true, &[0x10000], &[], crate::DEFAULT_MEM_BYTES, &abi)
+                .expect("build");
+        seed(&mut vm);
+        vm.call(0x10000).expect("vmla.i8 runs");
+        let twice: Vec<u8> = product.iter().map(|x| x.wrapping_add(*x)).collect();
+        assert_eq!(q2(&mut vm), twice, "vmla.i8 q2 accumulates");
+
+        // vmul.i8 q2, q0, q1; vmls.i8 q2, q0, q1; bx lr  (back to zero)
+        let code: Vec<u8> = [0xef00u16, 0x4952, 0xff00, 0x4942, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let mut vm =
+            crate::Vm::new(&code, 0x10000, true, &[0x10000], &[], crate::DEFAULT_MEM_BYTES, &abi)
+                .expect("build");
+        seed(&mut vm);
+        vm.call(0x10000).expect("vmls.i8 runs");
+        assert_eq!(q2(&mut vm), vec![0u8; 16], "vmls.i8 q2 subtracts");
+
+        // D form: vmul.i8 d0, d1, d2; bx lr. d1/d2 are q0's halves.
+        let code: Vec<u8> =
+            [0xef01u16, 0x0912, 0x4770].iter().flat_map(|h| h.to_le_bytes()).collect();
+        let mut vm =
+            crate::Vm::new(&code, 0x10000, true, &[0x10000], &[], crate::DEFAULT_MEM_BYTES, &abi)
+                .expect("build");
+        seed(&mut vm);
+        vm.call(0x10000).expect("vmul.i8 d-form runs");
+        let d0: Vec<u8> =
+            (0..2).flat_map(|n| vm.get_s_bits(n).to_le_bytes()).collect();
+        let want: Vec<u8> =
+            a[8..].iter().zip(&b[..8]).map(|(x, y)| x.wrapping_mul(*y)).collect();
+        assert_eq!(d0, want, "vmul.i8 d0 = d1 * d2 lanewise");
+    }
+}

@@ -834,9 +834,12 @@ pub(super) fn create_simple_event(ctx: &mut GuestCtx, st: &mut VitaState) {
 }
 
 /// int sceKernelDeleteSimpleEvent(SceUID uid)
+///
+/// A thread parked on the event is released with `SCE_KERNEL_ERROR_WAIT_DELETE`:
+/// the object it waited on is gone and nothing else would ever release it.
 pub(super) fn delete_simple_event(ctx: &mut GuestCtx, st: &mut VitaState) {
     let uid = ctx.arg(0) as i32;
-    ctx.ret(if st.delete_simple_event(uid) {
+    ctx.ret(if st.delete_simple_event_releasing_waiters(uid) {
         0
     } else {
         SCE_KERNEL_ERROR_UNKNOWN_EVF_ID
@@ -911,6 +914,39 @@ pub(super) fn wait_event(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
     }
     st.simple_event_block(uid, bits, mode, out, user_data, timeout_us.unwrap_or(0));
     SvcOutcome::Block
+}
+
+/// int sceKernelPollEvent(SceUID uid, SceUInt32 waitPattern, SceUInt32 *pResultPattern,
+///     SceUInt64 *pUserData)
+///
+/// The non-blocking `sceKernelWaitEvent`: the same test and the same
+/// auto-reset clear on a match (through the shared `evf_try_wait`), reporting
+/// the result pattern and user data on success, but
+/// `SCE_KERNEL_ERROR_EVF_COND` instead of parking when the pattern does not
+/// satisfy. On a failed poll neither out-parameter is written, as with
+/// `sceKernelPollEventFlag`.
+pub(super) fn poll_event(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let uid = ctx.arg(0) as i32;
+    let bits = ctx.arg(1);
+    let (out, user_data) = (ctx.arg(2), ctx.arg(3));
+    let Some(mode) = st.simple_event_mode(uid) else {
+        ctx.ret(SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+        return;
+    };
+    match st.evf_try_wait(uid, bits, mode) {
+        Some(at_match) => {
+            if out != 0 {
+                ctx.write_u32(out, at_match);
+            }
+            if user_data != 0 {
+                let d = st.simple_event_data(uid);
+                ctx.write_u32(user_data, d as u32);
+                ctx.write_u32(user_data + 4, (d >> 32) as u32);
+            }
+            ctx.ret(0);
+        }
+        None => ctx.ret(SCE_KERNEL_ERROR_EVF_COND),
+    }
 }
 
 /// `SCE_KERNEL_ERROR_EVF_COND` (`psp2/kernel/error.h`): a POLL whose condition the current
@@ -1747,5 +1783,96 @@ mod event_flag_info_tests {
             SvcOutcome::Continue
         ));
         assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+    }
+}
+
+#[cfg(test)]
+mod simple_event_poll_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    const OUT: u32 = 0x900;
+    const DATA: u32 = 0x910;
+
+    fn with<R>(f: impl FnOnce(&mut GuestCtx, &mut VitaState) -> R) -> R {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let mut regs = [0u32; REG_COUNT];
+        let mut vfp = [0u32; VFP_ARG_COUNT];
+        let mut bytes = vec![0u8; 0x4000];
+        let mut mem = SliceMemory(&mut bytes);
+        let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        f(&mut ctx, &mut st)
+    }
+
+    fn poll(ctx: &mut GuestCtx, st: &mut VitaState, uid: i32, bits: u32) -> u32 {
+        ctx.regs[0] = uid as u32;
+        ctx.regs[1] = bits;
+        ctx.regs[2] = OUT;
+        ctx.regs[3] = DATA;
+        poll_event(ctx, st);
+        ctx.regs[0]
+    }
+
+    /// Unsatisfied: EVF_COND and neither out-parameter written. Satisfied:
+    /// result pattern and user data, and the auto-reset clear applies, so a
+    /// second poll is unsatisfied again.
+    #[test]
+    fn poll_event_reports_cond_then_match_and_auto_resets() {
+        with(|ctx, st| {
+            let uid = st.create_simple_event(VitaState::SIMPLE_EVENT_AUTO_RESET, 0);
+            ctx.write_u32(OUT, 0xdead_beef);
+            ctx.write_u32(DATA, 0xdead_beef);
+            assert_eq!(poll(ctx, st, uid, 0x1), SCE_KERNEL_ERROR_EVF_COND);
+            assert_eq!(ctx.read_u32(OUT), 0xdead_beef, "no result on a failed poll");
+            assert_eq!(ctx.read_u32(DATA), 0xdead_beef, "no user data on a failed poll");
+
+            st.set_simple_event_data(uid, 0x1122_3344_5566_7788);
+            st.event_set(uid, 0x3);
+            assert_eq!(poll(ctx, st, uid, 0x1), 0);
+            assert_eq!(ctx.read_u32(OUT), 0x3, "pattern at match");
+            assert_eq!(ctx.read_u32(DATA), 0x5566_7788);
+            assert_eq!(ctx.read_u32(DATA + 4), 0x1122_3344);
+            assert_eq!(
+                poll(ctx, st, uid, 0x1),
+                SCE_KERNEL_ERROR_EVF_COND,
+                "auto-reset cleared the pattern"
+            );
+            assert_eq!(poll(ctx, st, 0x7777, 0x1), SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+        });
+    }
+
+    /// Deleting an event with parked waiters releases them all (auto-reset
+    /// included) with WAIT_DELETE, instead of parking them for good.
+    #[test]
+    fn delete_simple_event_releases_waiters() {
+        with(|ctx, st| {
+            let uid = st.create_simple_event(VitaState::SIMPLE_EVENT_AUTO_RESET, 0);
+            let mode = st.simple_event_mode(uid).unwrap();
+            for thid in [2, 3] {
+                st.set_current(thid);
+                st.simple_event_block(uid, 0x1, mode, 0, 0, 0);
+            }
+            // A zero wait pattern no set can satisfy is released too.
+            st.set_current(4);
+            st.simple_event_block(uid, 0, mode, 0, 0, 0);
+            st.set_current(1);
+            ctx.regs[0] = uid as u32;
+            delete_simple_event(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            let mut woke = st.take_wakes();
+            woke.sort_unstable();
+            assert_eq!(woke, vec![2, 3, 4]);
+            for thid in [2, 3, 4] {
+                assert_eq!(
+                    st.take_resume_code(thid),
+                    Some(crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE)
+                );
+            }
+            assert_eq!(poll(ctx, st, uid, 0x1), SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+        });
     }
 }

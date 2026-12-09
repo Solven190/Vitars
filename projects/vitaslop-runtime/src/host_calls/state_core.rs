@@ -358,18 +358,32 @@ impl VitaState {
     }
 
     /// The stable guest address of TLS slot `key` for the currently running thread (see
-    /// [`tls_addr_of`](Self::tls_addr_of)).
+    /// [`tls_addr_of`](Self::tls_addr_of)). The caller exists by construction, so this
+    /// does not take the existence check the named-thread form does.
     pub fn tls_addr(&mut self, key: u32) -> Option<u32> {
         let current = self.current;
-        self.tls_addr_of(current, key)
+        self.tls_slot(current, key)
     }
 
     /// The TLS slot `key` of thread `thid` (`sceKernelGetThreadTLSAddr`; `thid` 0 is the
     /// caller): word `key` of that thread's slot array, allocated zeroed on the thread's first
     /// query, so a never-written slot reads back as NULL. `None` for a key past
-    /// [`TLS_KEY_MAX`], which has no slot.
+    /// [`TLS_KEY_MAX`], which has no slot, and for a `thid` naming no thread of the
+    /// title's - handing out a fresh array for a dead or invented id would let a stale
+    /// handle read and write storage nobody owns.
     pub fn tls_addr_of(&mut self, thid: i32, key: u32) -> Option<u32> {
-        let thid = if thid == 0 { self.current } else { thid };
+        if thid == 0 {
+            // The caller spelling: it exists by construction, as in `tls_addr`.
+            let current = self.current;
+            return self.tls_slot(current, key);
+        }
+        if !self.thread_exists(thid) && !self.thread_exists(self.logical_thread(thid)) {
+            return None;
+        }
+        self.tls_slot(thid, key)
+    }
+
+    fn tls_slot(&mut self, thid: i32, key: u32) -> Option<u32> {
         // A fiber shares its runner's thread-local storage: on hardware it runs ON that
         // thread, so a slot it reads must be the same slot the runner writes.
         let thread = self.logical_thread(thid);
@@ -378,5 +392,42 @@ impl VitaState {
         self.tls.slot_addr(thread, key, |size, align| {
             arena.galloc(size, align, ceiling)
         })
+    }
+
+    /// Delete simple event `uid`, releasing every thread parked on it with
+    /// `SCE_KERNEL_ERROR_WAIT_DELETE`: the object it waited on is gone and
+    /// nothing else would ever release it. False if `uid` is not a simple event.
+    ///
+    /// The waiters are released through the ordinary set-and-wake path (all
+    /// bits set, repeated because an auto-reset event clears its pattern for
+    /// each waiter it releases), and each woken thread's resume code is then
+    /// corrected to WAIT_DELETE. A waiter asking for no bits at all can never
+    /// be satisfied by a set; the loop is bounded by the waiter count so such
+    /// a waiter cannot spin it, and any waiter still parked afterwards is
+    /// taken off the list and woken directly with the same code.
+    pub fn delete_simple_event_releasing_waiters(&mut self, uid: i32) -> bool {
+        if self.simple_event_mode(uid).is_none() {
+            return false;
+        }
+        if self.is_preemptive() {
+            let waiters = self.event_flag_info(uid).map_or(0, |info| info.3);
+            for _ in 0..waiters {
+                let before = self.pending_wakes.len();
+                self.event_set_wake(uid, u32::MAX);
+                if self.pending_wakes.len() == before {
+                    break;
+                }
+                for &thid in &self.pending_wakes[before..] {
+                    self.pending_resume_codes
+                        .push((thid, SCE_KERNEL_ERROR_WAIT_DELETE));
+                }
+            }
+            for thid in self.sync.take_evf_waiters(uid) {
+                self.pending_wakes.push(thid);
+                self.pending_resume_codes
+                    .push((thid, SCE_KERNEL_ERROR_WAIT_DELETE));
+            }
+        }
+        self.delete_simple_event(uid)
     }
 }

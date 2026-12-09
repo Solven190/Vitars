@@ -148,6 +148,9 @@ pub struct NeonType {
     pub bits: u8,
     pub signed: bool,
     pub float: bool,
+    /// Polynomial (carry-less) element, `vmul.p8`: not integer arithmetic, so a
+    /// width that lifts for `.i8` must not lift for `.p8` by accident.
+    pub poly: bool,
 }
 
 /// The same-length elementwise NEON binary operations ([`NeonStmt::Bin`]).
@@ -690,6 +693,20 @@ pub enum ShifterKind {
     Rrx,
 }
 
+/// Why a basic block halts instead of returning. The two are not
+/// interchangeable: a breakpoint is a trap the guest planted and reaching it
+/// is a fault, while walking off decoded code is a boundary the host may
+/// only want to trap on request (the `VITASLOP_TRAP_HALT` diagnostic).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HaltReason {
+    /// Ran off the end of decoded code, an infinite self-loop (`b .`), or a
+    /// statically-known noreturn call/`svc` tail.
+    WalkOff,
+    /// A `bkpt` instruction: a debug trap (`__builtin_trap`, a failed
+    /// noreturn guard). Always emitted as a wasm `unreachable` trap.
+    Breakpoint,
+}
+
 /// How a basic block hands control to the next. The not-taken side of a branch
 /// and an explicit fall-through both continue into the textually-next block
 /// (blocks are emitted in ascending address order, so that successor is
@@ -721,9 +738,11 @@ pub enum Term {
     /// `cmp; bhi default`), so `default` (the out-of-range block) is normally
     /// unreachable from here; it is recorded for faithfulness when known.
     Switch { index: Value, targets: Vec<u32>, default: Option<u32> },
-    /// Stop running this function without returning: an infinite self-loop
-    /// (`b .`), a statically-known noreturn `svc`, or undecodable tail.
-    Halt,
+    /// Stop running this function without returning, for `reason`.
+    Halt(HaltReason),
+    /// A conditional halt: halt for `reason` when `cond` holds, else fall
+    /// through to the next block by index, exactly as [`Term::ReturnIf`] does.
+    HaltIf { cond: ConditionCode, reason: HaltReason },
     /// A block reached only speculatively - a heuristically-recovered branch/switch
     /// target that turned out to be undecodable (e.g. a mis-recovered jump-table
     /// entry pointing into data). Emitted as a `wasm` trap: the rest of the function
@@ -833,7 +852,8 @@ impl Func {
             Term::Fallthrough
             | Term::Return
             | Term::ReturnIf { .. }
-            | Term::Halt
+            | Term::Halt(_)
+            | Term::HaltIf { .. }
             | Term::Unreachable => true,
         })
     }

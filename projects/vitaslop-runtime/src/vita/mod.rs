@@ -1865,6 +1865,7 @@ fn dispatch_inner(
         sync_nid::DELETE_SIMPLE_EVENT => cont!(sync::delete_simple_event(ctx, st)),
         sync_nid::SET_EVENT => cont!(sync::set_event(ctx, st)),
         sync_nid::WAIT_EVENT | sync_nid::WAIT_EVENT_CB => sync::wait_event(ctx, st),
+        sync_nid::POLL_EVENT => cont!(sync::poll_event(ctx, st)),
         tm_nid::CHECK_CALLBACK => threadmgr::check_callback(ctx, st),
         tm_nid::CREATE_CALLBACK => cont!(threadmgr::create_callback(ctx, st)),
         tm_nid::CLEAR_EVENT => cont!(sync::clear_event(ctx, st)),
@@ -2998,6 +2999,8 @@ fn dispatch_inner(
 
         // --- services: sysmodule / net / http / np / rtc / apputil / touch -----
         sv_nid::SYSMODULE_IS_LOADED => cont!(services::sysmodule::sysmodule_is_loaded(ctx, st)),
+        sv_nid::SYSMODULE_LOAD_MODULE => cont!(services::sysmodule::sysmodule_load_module(ctx, st)),
+        sv_nid::SYSMODULE_UNLOAD_MODULE => cont!(services::sysmodule::sysmodule_unload_module(ctx, st)),
         sv_nid::NET_CTL_INET_GET_STATE => cont!(services::netctl::netctl_inet_get_state(ctx, st)),
         sv_nid::NET_CTL_INET_GET_INFO => cont!(services::netctl::netctl_inet_get_info(ctx, st)),
         sv_nid::NET_CTL_INET_REGISTER_CALLBACK => cont!(services::netctl::netctl_register_callback(ctx, st)),
@@ -3677,8 +3680,6 @@ fn dispatch_inner(
         | sv_nid::NP_BASIC_CHECK_CALLBACK
         | sv_nid::ULOBJ_REGISTER_PROTOCOL_REVISION
         | sv_nid::APPUTIL_INIT
-        // The requested module is already linked into the image, so a load succeeds.
-        | sv_nid::SYSMODULE_LOAD_MODULE
         // SceAppMgr: claim the shared background-music port. On the console this
         // arbitrates against the system's own music player; nothing else is playing
         // here, so the claim is granted. `sceAudioOut` opening a BGM-type port is what
@@ -3766,7 +3767,6 @@ fn dispatch_inner(
         | sv_nid::NET_CTL_TERM
         | sv_nid::NET_CTL_INET_UNREGISTER_CALLBACK
         | sv_nid::NETCTL_ADHOC_UNREGISTER_CALLBACK
-        | sv_nid::SYSMODULE_UNLOAD_MODULE
         | sv_nid::APPUTIL_SHUTDOWN
         | sv_nid::NP_COMMERCE2_INIT
         // SceNpCommerce2 context/request creation: local handle setup that succeeds; the

@@ -2181,9 +2181,10 @@ pub mod sync {
     pub const CLEAR_EVENT_FLAG: u32 = 0x4CB8_7CA7;
     pub const DELETE_EVENT_FLAG: u32 = 0x5840_162C;
 
-    // --- SIMPLE EVENTS: create/delete/set/wait are dispatched since a fighting title CALLS them and its
-    // call sites pin the argument positions (see `vita::sync::create_simple_event`). The
-    // history below is why the rest (open/close/poll/cancel) still are not. ---
+    // --- SIMPLE EVENTS: create/delete/set/wait/poll are dispatched since a fighting title CALLS them and its
+    // call sites pin the argument positions (see `vita::sync::create_simple_event`); poll is
+    // wait's non-blocking analogue. The history below is why the rest (open/close/cancel)
+    // still are not. ---
     //
     // A simple event is the kernel's other bit-pattern primitive: an object holding a
     // pattern that `SET_EVENT` ORs into and `WAIT_EVENT` blocks on. It looks like the

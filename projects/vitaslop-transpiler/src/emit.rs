@@ -36,7 +36,8 @@ use wasm_encoder::{
 
 use crate::abi;
 use crate::ir::{
-    BinOp, Block, ConditionCode, FlagMask, Func, MemSize, ParallelKind, ParallelLanes, ParallelOp, Stmt, Term, Value,
+    BinOp, Block, ConditionCode, FlagMask, Func, HaltReason, MemSize, ParallelKind, ParallelLanes,
+    ParallelOp, Stmt, Term, Value,
 };
 
 #[path = "structured.rs"]
@@ -2250,10 +2251,11 @@ fn force_ret() -> &'static std::collections::BTreeMap<u32, u32> {
     })
 }
 
-/// When `VITASLOP_TRAP_HALT` is set, a `Term::Halt` (a block that ran off the end of decoded
-/// code, i.e. an undecoded-op cutoff) traps instead of returning, so the first such cutoff
-/// actually reached at runtime faults loudly instead of silently returning an incomplete
-/// function. A debugging aid to drive the decode-gap grind along the real boot path.
+/// When `VITASLOP_TRAP_HALT` is set, a walk-off halt (a block that ran off the end of
+/// decoded code, i.e. an undecoded-op cutoff) traps instead of returning, so the first
+/// such cutoff actually reached at runtime faults loudly instead of silently returning
+/// an incomplete function. A debugging aid to drive the decode-gap grind along the real
+/// boot path. A breakpoint halt traps unconditionally and does not consult this knob.
 fn trap_halt() -> bool {
     use std::sync::OnceLock;
     static CELL: OnceLock<bool> = OnceLock::new();
@@ -4344,18 +4346,41 @@ fn emit_term(f: &mut Body, term: &Term, func: &Func, base: u32, loop_depth: u32,
                     goto(f, func, next, loop_depth, 0, from);
                 }
         }
-        // A `Halt` is a block that ran off the end of decoded code - almost always the
-        // boundary just before an instruction the decoder could not lift. Normally it
-        // returns (letting the rest of the program run, at the risk of an incomplete
-        // function silently corrupting state downstream); with `VITASLOP_TRAP_HALT` it
-        // traps instead, so the first undecoded-op cutoff actually reached at runtime
-        // faults loudly with a backtrace (pair with `VITASLOP_TRACK_PC`/`_WASM_NAMES`).
-        Term::Halt => {
-            if trap_halt() {
+        // A breakpoint is a trap the guest planted (`__builtin_trap`, a failed
+        // noreturn guard): reaching one is a fault, so it traps unconditionally.
+        // A walk-off halt is a block that ran off the end of decoded code - almost
+        // always the boundary just before an instruction the decoder could not
+        // lift. Normally it returns (letting the rest of the program run, at the
+        // risk of an incomplete function silently corrupting state downstream);
+        // with `VITASLOP_TRAP_HALT` it traps instead, so the first undecoded-op
+        // cutoff actually reached at runtime faults loudly with a backtrace (pair
+        // with `VITASLOP_TRACK_PC`/`_WASM_NAMES`).
+        Term::Halt(reason) => {
+            if *reason == HaltReason::Breakpoint || trap_halt() {
                 f.instruction(&W::Unreachable);
             } else {
                 emit_return(f, sets_ret(func, from));
             }
+        }
+        // Trap when the condition holds; otherwise fall through, exactly as a
+        // conditional return does.
+        Term::HaltIf { cond, reason } => {
+            emit_cond(f, *cond);
+            f.instruction(&W::If(BlockType::Empty));
+            if *reason == HaltReason::Breakpoint || trap_halt() {
+                f.instruction(&W::Unreachable);
+            } else {
+                emit_return(f, sets_ret(func, from));
+            }
+            f.instruction(&W::End);
+            if dispatch_all()
+                && let Some(next) = func
+                    .block_index(from)
+                    .and_then(|i| func.blocks.get(i + 1))
+                    .map(|b| b.addr)
+                {
+                    goto(f, func, next, loop_depth, 0, from);
+                }
         }
         Term::Unreachable => {
             f.instruction(&W::Unreachable);
@@ -6564,6 +6589,31 @@ fn simd_mul(bits: u8) -> W<'static> {
     }
 }
 
+/// `vmul.i8` / `vmla.i8` / `vmls.i8` product: wasm has no `i8x16.mul`, so
+/// widen-multiply both halves to 16-bit lanes and gather each product's low
+/// byte. The low byte of a product does not depend on the operands'
+/// signedness, so the unsigned widening is exact for `.i8`. Leaves the
+/// product on the stack; clobbers `L_V128A..C`.
+fn emit_mul_i8(f: &mut Body, a: crate::ir::NeonReg, b: crate::ir::NeonReg) {
+    neon_get(f, a);
+    f.instruction(&W::LocalSet(L_V128A));
+    neon_get(f, b);
+    f.instruction(&W::LocalSet(L_V128B));
+    f.instruction(&W::LocalGet(L_V128A));
+    f.instruction(&W::LocalGet(L_V128B));
+    f.instruction(&W::I16x8ExtMulLowI8x16U);
+    f.instruction(&W::LocalSet(L_V128C));
+    f.instruction(&W::LocalGet(L_V128C));
+    f.instruction(&W::LocalGet(L_V128A));
+    f.instruction(&W::LocalGet(L_V128B));
+    f.instruction(&W::I16x8ExtMulHighI8x16U);
+    // Low bytes of the low-half products (even bytes of the first operand),
+    // then of the high-half products (even bytes of the second).
+    f.instruction(&W::I8x16Shuffle([
+        0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30,
+    ]));
+}
+
 /// Lanewise floating-point `f{bits}x{n}.{add|sub|mul}` for a NEON `.f32`/`.f64`
 /// vector op. NEON float SIMD is F32 (and F16, which wasm SIMD has no lanewise
 /// arithmetic for - filtered out at lift).
@@ -6895,6 +6945,10 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
         Bin { op: bop, ty, dst, a, b } => {
             use crate::ir::NeonBin::*;
             match bop {
+                Mul if !ty.float && ty.bits == 8 => {
+                    emit_mul_i8(f, *a, *b);
+                    neon_set(f, *dst);
+                }
                 Add | Sub | Mul => {
                     neon_get(f, *a);
                     neon_get(f, *b);
@@ -7088,9 +7142,13 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
         }
         MulAcc { ty, dst, a, b, sub } => {
             neon_get(f, *dst);
-            neon_get(f, *a);
-            neon_get(f, *b);
-            f.instruction(&if ty.float { simd_fmul(ty.bits) } else { simd_mul(ty.bits) });
+            if !ty.float && ty.bits == 8 {
+                emit_mul_i8(f, *a, *b);
+            } else {
+                neon_get(f, *a);
+                neon_get(f, *b);
+                f.instruction(&if ty.float { simd_fmul(ty.bits) } else { simd_mul(ty.bits) });
+            }
             f.instruction(&match (*sub, ty.float) {
                 (true, true) => simd_fsub(ty.bits),
                 (false, true) => simd_fadd(ty.bits),

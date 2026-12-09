@@ -459,7 +459,10 @@ fn term_effect(func: &Func, b: usize, term: &Term) -> (FlagMask, Vec<usize>, boo
         }
         // A conditional return reads its condition; the false arm is a fall-through.
         Term::ReturnIf { cond } => (cond_reads(*cond), next, true),
-        Term::Return | Term::Halt | Term::Unreachable => (FlagMask::NONE, Vec::new(), true),
+        // A conditional halt likewise: it reads its condition, the false arm
+        // falls through, and the true arm leaves (by trapping or returning).
+        Term::HaltIf { cond, .. } => (cond_reads(*cond), next, true),
+        Term::Return | Term::Halt(_) | Term::Unreachable => (FlagMask::NONE, Vec::new(), true),
     }
 }
 
@@ -657,8 +660,8 @@ mod tests {
             recursive: false,
             blocks: vec![
                 blk(0, vec![add(FlagMask::ALL)], Term::Branch { cond, taken: 8 }),
-                blk(4, vec![add(FlagMask::ALL)], Term::Halt),
-                blk(8, vec![add(FlagMask::ALL)], Term::Halt),
+                blk(4, vec![add(FlagMask::ALL)], Term::Halt(crate::ir::HaltReason::WalkOff)),
+                blk(8, vec![add(FlagMask::ALL)], Term::Halt(crate::ir::HaltReason::WalkOff)),
             ],
         }
     }
@@ -695,7 +698,7 @@ mod tests {
             thumb: true,
             stub: false,
             recursive: false,
-            blocks: vec![blk(0, vec![add(FlagMask::ALL)], Term::Halt)],
+            blocks: vec![blk(0, vec![add(FlagMask::ALL)], Term::Halt(crate::ir::HaltReason::WalkOff))],
         };
         annotate(&mut f);
         assert_eq!(live_of(&f.blocks[0].stmts[0]), FlagMask::ALL);
@@ -717,7 +720,7 @@ mod tests {
                     vec![add(FlagMask::ALL)],
                     Term::Branch { cond: ConditionCode::EQ, taken: 0x1000 },
                 ),
-                blk(4, vec![add(FlagMask::ALL)], Term::Halt),
+                blk(4, vec![add(FlagMask::ALL)], Term::Halt(crate::ir::HaltReason::WalkOff)),
             ],
         };
         annotate(&mut f);
@@ -728,7 +731,7 @@ mod tests {
     /// every flag the first one set, before anything reads one.
     #[test]
     fn a_compare_overwritten_before_any_read_computes_nothing() {
-        let mut b = blk(0, vec![add(FlagMask::ALL), add(FlagMask::ALL)], Term::Halt);
+        let mut b = blk(0, vec![add(FlagMask::ALL), add(FlagMask::ALL)], Term::Halt(crate::ir::HaltReason::WalkOff));
         annotate_block(&mut b, FlagMask::NONE);
         assert_eq!(live_of(&b.stmts[0]), FlagMask::NONE);
         assert_eq!(live_of(&b.stmts[1]), FlagMask::NONE);
@@ -753,7 +756,7 @@ mod tests {
     /// marshals, and the callee is not analysed.
     #[test]
     fn a_host_call_keeps_every_flag_live() {
-        let mut b = blk(0, vec![add(FlagMask::ALL), Stmt::Import(3)], Term::Halt);
+        let mut b = blk(0, vec![add(FlagMask::ALL), Stmt::Import(3)], Term::Halt(crate::ir::HaltReason::WalkOff));
         annotate_block(&mut b, FlagMask::NONE);
         assert_eq!(live_of(&b.stmts[0]), FlagMask::ALL);
     }
@@ -773,7 +776,7 @@ mod tests {
                     live: FlagMask::ALL,
                 },
             ],
-            Term::Halt,
+            Term::Halt(crate::ir::HaltReason::WalkOff),
         );
         annotate_block(&mut b, FlagMask::NONE);
         assert_eq!(live_of(&b.stmts[0]), FlagMask::of(Flag::C));
@@ -807,7 +810,7 @@ mod tests {
                 add(FlagMask::ALL),
                 Stmt::Guard(ConditionCode::NE, vec![add(FlagMask::ALL)]),
             ],
-            Term::Halt,
+            Term::Halt(crate::ir::HaltReason::WalkOff),
         );
         annotate_block(&mut b, FlagMask::of(Flag::Z));
         // The guard's own condition reads Z, and Z is live out, so the first write's Z is
@@ -838,7 +841,7 @@ mod tests {
                 ),
                 // The exit block overwrites the flags, so nothing flows back from the end
                 // of the function and the back edge is the only thing under test.
-                blk(8, vec![add(FlagMask::ALL)], Term::Halt),
+                blk(8, vec![add(FlagMask::ALL)], Term::Halt(crate::ir::HaltReason::WalkOff)),
             ],
         };
         annotate(&mut f);

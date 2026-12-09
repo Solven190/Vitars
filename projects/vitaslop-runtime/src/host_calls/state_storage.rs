@@ -487,9 +487,10 @@ impl VitaState {
 
     // --- FIOS2 path overlays -------------------------------------------------
 
-    /// Register an overlay, returning its id (see [`FiosOverlays`]).
+    /// Register an overlay, returning its id, or `None` for an invalid record
+    /// (see [`FiosOverlays`]).
     #[inline]
-    pub fn fios_overlay_add(&mut self, overlay: FiosOverlay) -> i32 {
+    pub fn fios_overlay_add(&mut self, overlay: FiosOverlay) -> Option<i32> {
         self.fios_overlays.add(overlay)
     }
 
@@ -499,10 +500,13 @@ impl VitaState {
         self.fios_overlays.get(id)
     }
 
-    /// Replace a registered overlay's configuration, keeping its id. Returns whether
-    /// the id resolved.
+    /// Replace a registered overlay's configuration, keeping its id.
     #[inline]
-    pub fn fios_overlay_modify(&mut self, id: i32, new_value: FiosOverlay) -> bool {
+    pub fn fios_overlay_modify(
+        &mut self,
+        id: i32,
+        new_value: FiosOverlay,
+    ) -> Result<(), FiosOverlayModifyError> {
         self.fios_overlays.modify(id, new_value)
     }
 
@@ -535,66 +539,101 @@ impl VitaState {
     }
 
     /// Resolve `path` through the registered overlays whose `order` is in
-    /// `[min_order, max_order]`, returning the path the filesystem should actually
-    /// see.
-    ///
-    /// Each overlay whose `dst` is a path prefix of the current path can rewrite that
-    /// prefix to its `src`. What decides whether it does is the overlay TYPE:
-    ///
-    /// - `OPAQUE` replaces unconditionally: `src` stands in for `dst` whether or not
-    ///   anything is there, which is what makes it opaque - the original is hidden.
-    /// - `TRANSLUCENT` and `WRITABLE` check `src` first and fall back to `dst`, so the
-    ///   rewrite only takes when the file is really present in the overlay. (They
-    ///   differ in where WRITES land, which is a property of the open, not of the
-    ///   resolve.)
-    /// - `NEWER` picks whichever copy has the later modification time. Nothing in
-    ///   this filesystem carries a modification time unless a title set one with
-    ///   `sceIoChstat`, and the type's own documented tie-break is "if both have the
-    ///   same modification time, dst is used" - which is exactly the untimed case, so
-    ///   an untimed pair resolves to `dst` unless only `src` exists.
-    ///
-    /// Overlays compose: a rewritten path is fed to the next overlay in order, so a
-    /// chain of them behaves as a stack.
+    /// `[min_order, max_order]` for a READ, returning the path the filesystem
+    /// should actually see. See [`Self::fios_resolve_with_intent`].
     pub fn fios_resolve(&self, path: &str, min_order: u8, max_order: u8) -> String {
+        self.fios_resolve_with_intent(path, min_order, max_order, FiosResolveIntent::Read)
+    }
+
+    /// Resolve `path` through the registered overlays whose `order` is in
+    /// `[min_order, max_order]`, returning the path the filesystem should
+    /// actually see.
+    ///
+    /// Each overlay whose `dst` is a path prefix of the current path can rewrite
+    /// that prefix to its `src`. Matching is on the normalized spelling
+    /// (backslashes folded, `..` resolved inside the mount), so a path cannot
+    /// climb into or out of an overlay. What decides whether it rewrites is the
+    /// overlay TYPE:
+    ///
+    /// - `OPAQUE` replaces unconditionally: `src` stands in for `dst` whether or
+    ///   not anything is there, which is what makes it opaque - the original is
+    ///   hidden.
+    /// - `TRANSLUCENT` checks `src` first and falls back to `dst`, so the
+    ///   rewrite only takes when the file is really present in the overlay.
+    /// - `WRITABLE` reads like `TRANSLUCENT`, but a WRITE resolve always lands
+    ///   in `src`: falling back to `dst` would write into the tree the overlay
+    ///   exists to shadow, and the new file would never appear in `src`.
+    /// - `NEWER` picks whichever copy has the later modification time, comparing
+    ///   the `sceIoChstat` mtime overrides when both copies carry one (a tie, or
+    ///   a missing override, keeps `dst` - the type's documented tie-break).
+    ///   When only one copy exists, that copy wins.
+    ///
+    /// Overlays compose: a rewritten path is fed to the next overlay in order, so
+    /// a chain of them behaves as a stack.
+    pub fn fios_resolve_with_intent(
+        &self,
+        path: &str,
+        min_order: u8,
+        max_order: u8,
+        intent: FiosResolveIntent,
+    ) -> String {
+        let mut cur = normalize_overlay_path(path);
         if self.fios_overlay_disabled() {
-            return path.to_string();
+            return cur;
         }
-        let mut cur = path.to_string();
         for o in self.fios_overlays.in_orders(min_order, max_order) {
             let Some(rest) = strip_path_prefix(&cur, &o.dst) else {
                 continue;
             };
-            let candidate = format!("{}{rest}", o.src);
+            let candidate = format!("{}{rest}", normalize_overlay_path(&o.src));
             let exists = |p: &str| self.io_size(p).is_some() || self.io_is_dir(p);
             cur = match o.kind {
                 SCE_FIOS_OVERLAY_TYPE_OPAQUE => candidate,
-                SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT | SCE_FIOS_OVERLAY_TYPE_WRITABLE => {
+                SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT => {
                     if exists(&candidate) { candidate } else { cur }
                 }
+                SCE_FIOS_OVERLAY_TYPE_WRITABLE => match intent {
+                    FiosResolveIntent::Write => candidate,
+                    FiosResolveIntent::Read => {
+                        if exists(&candidate) { candidate } else { cur }
+                    }
+                },
                 SCE_FIOS_OVERLAY_TYPE_NEWER => {
-                    if exists(&cur) {
-                        cur
-                    } else if exists(&candidate) {
-                        candidate
-                    } else {
-                        cur
+                    match (exists(&cur), exists(&candidate)) {
+                        (true, true) => {
+                            let dst_mtime = self.io_mtime_override(&cur);
+                            let src_mtime = self.io_mtime_override(&candidate);
+                            match (dst_mtime, src_mtime) {
+                                (Some(dst), Some(src)) if src > dst => candidate,
+                                _ => cur,
+                            }
+                        }
+                        (false, true) => candidate,
+                        _ => cur,
                     }
                 }
-                // An overlay type the console does not define. Leaving the path alone
-                // would silently ignore a registered overlay, so say so once and move
-                // on rather than pretending it applied.
-                other => {
-                    tracing::error!(
-                        target: "vitaslop::err",
-                        kind = other, id = o.id, dst = %o.dst, src = %o.src,
-                        "FIOS2 overlay has an undefined type - it is being ignored, so \
-                         paths under its dst are NOT being redirected"
-                    );
-                    cur
-                }
+                // Registration rejects undefined types, so this cannot be reached
+                // through the guest surface; leave the path alone if it ever is.
+                _ => cur,
             };
         }
         cur
+    }
+
+    /// The `sceIoChstat` mtime override recorded for `path` as a comparable
+    /// broken-down tuple, if one was set.
+    fn io_mtime_override(&self, path: &str) -> Option<(u16, u16, u16, u16, u16, u16, u32)> {
+        let raw = self.io_stat_override(path)?.times[2]?;
+        let u16_at = |off: usize| u16::from_le_bytes([raw[off], raw[off + 1]]);
+        Some((
+            u16_at(0),
+            u16_at(2),
+            u16_at(4),
+            u16_at(6),
+            u16_at(8),
+            u16_at(10),
+            u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
+        ))
     }
 
     /// int sceIoMkdir: create a directory (see [`FileTable::mkdir`]).
@@ -646,6 +685,32 @@ impl VitaState {
     /// The path a live directory descriptor was opened on.
     pub fn io_dir_path(&self, fd: i32) -> Option<String> {
         self.fs.open_dirs.get(&fd).map(|d| d.path.clone())
+    }
+
+    /// The path behind a live file/console descriptor, if `fd` is one.
+    pub fn io_fd_path(&self, fd: i32) -> Option<String> {
+        self.fs.open.get(&fd).map(|o| o.path.clone())
+    }
+
+    /// What kind of descriptor `fd` is and the path behind it, for a handler
+    /// that must tell a bad descriptor from a real one it cannot serve.
+    /// `None` when `fd` names nothing live.
+    pub fn io_fd_description(&self, fd: i32) -> Option<(&'static str, String)> {
+        match fd {
+            0 => Some(("stdin", "tty0:".into())),
+            FD_STDOUT => Some(("stdout", "tty0:".into())),
+            FD_STDERR => Some(("stderr", "tty0:".into())),
+            _ => {
+                if let Some(o) = self.fs.open.get(&fd) {
+                    Some((if o.console { "console" } else { "file" }, o.path.clone()))
+                } else {
+                    self.fs
+                        .open_dirs
+                        .get(&fd)
+                        .map(|d| ("directory", d.path.clone()))
+                }
+            }
+        }
     }
 
     pub fn io_dopen(&mut self, path: &str) -> i32 {

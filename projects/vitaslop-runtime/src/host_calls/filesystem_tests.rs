@@ -407,3 +407,92 @@ fn pwrite_is_positioned_and_extends_with_zeros() {
     // The cursor is untouched, so a sequential read still starts at 0.
     assert_eq!(st.io_read(fd, 2).as_deref(), Some(&[0, 0][..]));
 }
+
+// --- FIOS2 overlay resolution ---
+
+fn overlay_rec(kind: u8, dst: &str, src: &str) -> FiosOverlay {
+    FiosOverlay {
+        id: 0,
+        kind,
+        order: 0,
+        pid: 0,
+        dst: dst.into(),
+        src: src.into(),
+    }
+}
+
+fn mtime_override(year: u16) -> FileStatOverride {
+    let mut raw = [0u8; 16];
+    raw[0..2].copy_from_slice(&year.to_le_bytes());
+    raw[2..4].copy_from_slice(&1u16.to_le_bytes());
+    raw[4..6].copy_from_slice(&1u16.to_le_bytes());
+    FileStatOverride {
+        mode: None,
+        attr: None,
+        times: [None, None, Some(raw)],
+    }
+}
+
+#[test]
+fn newer_overlay_compares_stored_mtimes_and_ties_to_dst() {
+    let mut st = state();
+    st.add_file("app0:data/file", b"dst".to_vec());
+    st.add_file("ux0:overlay/file", b"src".to_vec());
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_NEWER,
+        "app0:data",
+        "ux0:overlay",
+    ))
+    .unwrap();
+    // No overrides yet: dst wins.
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "app0:data/file");
+    assert_eq!(st.io_chstat("app0:data/file", mtime_override(2020)), 0);
+    assert_eq!(st.io_chstat("ux0:overlay/file", mtime_override(2021)), 0);
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "ux0:overlay/file");
+    // Tie and older src both keep dst.
+    assert_eq!(st.io_chstat("ux0:overlay/file", mtime_override(2020)), 0);
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "app0:data/file");
+    assert_eq!(st.io_chstat("ux0:overlay/file", mtime_override(2019)), 0);
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "app0:data/file");
+}
+
+#[test]
+fn writable_overlay_write_intent_never_falls_back_to_dst() {
+    let mut st = state();
+    st.add_file("app0:data/file", b"dst".to_vec());
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_WRITABLE,
+        "app0:data",
+        "ux0:overlay",
+    ))
+    .unwrap();
+    // Read resolve (the guest surface's only intent) falls back while src is
+    // empty; a write resolve lands in src so the new file appears there.
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "app0:data/file");
+    assert_eq!(
+        st.fios_resolve_with_intent("app0:data/file", 0, 255, FiosResolveIntent::Write),
+        "ux0:overlay/file"
+    );
+    st.add_file("ux0:overlay/file", b"src".to_vec());
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "ux0:overlay/file");
+}
+
+#[test]
+fn overlay_resolution_normalizes_escape_attempts() {
+    let mut st = state();
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_OPAQUE,
+        "app0:data",
+        "ux0:overlay",
+    ))
+    .unwrap();
+    assert_eq!(st.fios_resolve("app0:data/../secret", 0, 255), "app0:secret");
+    assert_eq!(
+        st.fios_resolve(r"app0:data\file", 0, 255),
+        "ux0:overlay/file"
+    );
+    assert_eq!(
+        st.fios_resolve("app0:data/sub/../../secret", 0, 255),
+        "app0:secret"
+    );
+}

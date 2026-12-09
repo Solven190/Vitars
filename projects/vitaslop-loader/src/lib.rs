@@ -97,6 +97,27 @@ pub struct VarExport {
     pub addr: u32,
 }
 
+/// One imported TLS variable: the library and NID it comes from, and the guest
+/// address of its SCE fixup blob (the same blob shape as [`VarImport`]). The
+/// runtime does not resolve these to a per-thread address; it records and
+/// poison-binds them so a use traps naming the symbol instead of reading garbage.
+#[derive(Debug, Clone, Copy)]
+pub struct TlsVarImport {
+    pub library_nid: u32,
+    pub var_nid: u32,
+    pub blob_ptr: u32,
+}
+
+/// One exported TLS variable: the library, NID, and guest address recorded in
+/// the export table. Parsed for completeness and diagnostics; see
+/// [`TlsVarImport`] for why it is not used to resolve an import.
+#[derive(Debug, Clone, Copy)]
+pub struct TlsVarExport {
+    pub library_nid: u32,
+    pub var_nid: u32,
+    pub addr: u32,
+}
+
 /// A parsed Vita module.
 pub struct Module {
     /// Module name from `SceModuleInfo` (e.g. "cube.elf").
@@ -123,6 +144,23 @@ pub struct Module {
     pub var_imports: Vec<VarImport>,
     /// Variable (data-symbol) exports this module provides to others.
     pub var_exports: Vec<VarExport>,
+    /// TLS-variable imports, in import-table order. Only the long (0x34) import
+    /// form carries them; the short (0x24) form has none.
+    pub tls_var_imports: Vec<TlsVarImport>,
+    /// TLS-variable exports, in export-table order (after the function and
+    /// variable entries in the shared tables).
+    pub tls_var_exports: Vec<TlsVarExport>,
+    /// `SceModuleInfo::module_stop`, or 0 when absent (the field carries a
+    /// `u32::MAX` sentinel then) or not verifiably inside the module-info
+    /// segment. [`rebase`](Module::rebase) shifts it when non-zero.
+    pub stop_entry: u32,
+    /// ARM exception-index / exception-table bounds from `SceModuleInfo`, as
+    /// guest addresses, or 0 when absent or not verifiably inside the
+    /// module-info segment. [`rebase`](Module::rebase) shifts them when non-zero.
+    pub exidx_top: u32,
+    pub exidx_bottom: u32,
+    pub extab_top: u32,
+    pub extab_bottom: u32,
     /// SCE relocations (`PT_SCE_RELA`), decoded but not yet applied. [`rebase`]
     /// applies them when the module is placed at a runtime base.
     ///
@@ -353,6 +391,27 @@ impl Module {
         }
         for ve in &mut self.var_exports {
             ve.addr = ve.addr.wrapping_add(delta);
+        }
+        for vi in &mut self.tls_var_imports {
+            if vi.blob_ptr != 0 {
+                vi.blob_ptr = vi.blob_ptr.wrapping_add(delta);
+            }
+        }
+        for ve in &mut self.tls_var_exports {
+            if ve.addr != 0 {
+                ve.addr = ve.addr.wrapping_add(delta);
+            }
+        }
+        for p in [
+            &mut self.stop_entry,
+            &mut self.exidx_top,
+            &mut self.exidx_bottom,
+            &mut self.extab_top,
+            &mut self.extab_bottom,
+        ] {
+            if *p != 0 {
+                *p = p.wrapping_add(delta);
+            }
         }
         for p in &mut self.init_pointers {
             *p = p.wrapping_add(delta);
@@ -687,6 +746,48 @@ pub fn load(bytes: &[u8]) -> Result<Module, Error> {
     let tls_filesz = r.u32(mi_file + 0x3c)?;
     let tls_memsz = r.u32(mi_file + 0x40)?;
     let module_start_off = r.u32(mi_file + 0x44)?;
+    // The words after module_start are module_stop and the exidx/extab bounds,
+    // segment-relative like the pointers above. They are optional in effect: a
+    // missing stop carries a u32::MAX sentinel, and a bound pair that is not
+    // verifiably inside the module-info segment is left zero rather than
+    // reported as an address nothing backs.
+    let seg_ptr = |off: u32, thumb: bool| -> u32 {
+        if off == 0 || off == u32::MAX {
+            return 0;
+        }
+        let plain = if thumb { off & !1 } else { off };
+        if plain < mi_seg.mem_size {
+            mi_seg.vaddr.wrapping_add(off)
+        } else {
+            0
+        }
+    };
+    let seg_bound = |off: u32| -> u32 {
+        if off == 0 || off == u32::MAX || off > mi_seg.mem_size {
+            0
+        } else {
+            mi_seg.vaddr.wrapping_add(off)
+        }
+    };
+    let stop_entry = seg_ptr(r.u32(mi_file + 0x48).unwrap_or(0), true);
+    let (exidx_top, exidx_bottom) = {
+        let top = seg_bound(r.u32(mi_file + 0x4c).unwrap_or(0));
+        let bottom = seg_bound(r.u32(mi_file + 0x50).unwrap_or(0));
+        if top != 0 && bottom >= top {
+            (top, bottom)
+        } else {
+            (0, 0)
+        }
+    };
+    let (extab_top, extab_bottom) = {
+        let top = seg_bound(r.u32(mi_file + 0x54).unwrap_or(0));
+        let bottom = seg_bound(r.u32(mi_file + 0x58).unwrap_or(0));
+        if top != 0 && bottom >= top {
+            (top, bottom)
+        } else {
+            (0, 0)
+        }
+    };
 
     let seg_base = mi_seg.vaddr;
     let entry = seg_base.wrapping_add(module_start_off);
@@ -702,6 +803,7 @@ pub fn load(bytes: &[u8]) -> Result<Module, Error> {
     // Walk the import table: fixed-size entries from import_top to import_end.
     let mut imports = Vec::new();
     let mut var_imports = Vec::new();
+    let mut tls_var_imports = Vec::new();
     let mut cursor = import_top;
     while cursor < import_end {
         let base = cursor;
@@ -756,6 +858,20 @@ pub fn load(bytes: &[u8]) -> Result<Module, Error> {
             var_imports.push(VarImport { library_nid, var_nid, blob_ptr });
         }
 
+        // TLS-variable imports exist only in the long (0x34) form: the count is
+        // the u16 at +0x0a and the nid/entry tables are the last two words. The
+        // short form has no such fields, whatever bytes sit at those offsets.
+        if step >= IMPORTS_ENTRY_SIZE {
+            let num_tls_vars = read_vaddr_u16(&read_vaddr, base + 0x0a)?;
+            let tls_nid_table = read_vaddr(base + 0x2c)?;
+            let tls_entry_table = read_vaddr(base + 0x30)?;
+            for i in 0..num_tls_vars as u32 {
+                let var_nid = read_vaddr(tls_nid_table + i * 4)?;
+                let blob_ptr = read_vaddr(tls_entry_table + i * 4)?;
+                tls_var_imports.push(TlsVarImport { library_nid, var_nid, blob_ptr });
+            }
+        }
+
         cursor = cursor.wrapping_add(step);
     }
 
@@ -765,6 +881,7 @@ pub fn load(bytes: &[u8]) -> Result<Module, Error> {
     // entry addresses are absolute vaddrs carrying the Thumb bit.
     let mut exports = Vec::new();
     let mut var_exports = Vec::new();
+    let mut tls_var_exports = Vec::new();
     let mut cursor = export_top;
     while cursor < export_end {
         let base = cursor;
@@ -772,6 +889,7 @@ pub fn load(bytes: &[u8]) -> Result<Module, Error> {
         let step = if size == 0 { 0x20 } else { size as u32 };
         let num_funcs = read_vaddr_u16(&read_vaddr, base + 0x06)?;
         let num_vars = read_vaddr_u16(&read_vaddr, base + 0x08)?;
+        let num_tls_vars = read_vaddr_u16(&read_vaddr, base + 0x0c)?;
         let library_nid = read_vaddr(base + 0x10)?;
         let nid_table = read_vaddr(base + 0x18)?;
         let entry_table = read_vaddr(base + 0x1c)?;
@@ -785,6 +903,14 @@ pub fn load(bytes: &[u8]) -> Result<Module, Error> {
             let var_nid = read_vaddr(nid_table + i * 4)?;
             let addr = read_vaddr(entry_table + i * 4)?;
             var_exports.push(VarExport { library_nid, var_nid, addr });
+        }
+        // TLS-variable exports follow the variables in the same shared tables;
+        // their count is the u16 at +0x0c.
+        let tls_first = num_funcs as u32 + num_vars as u32;
+        for i in tls_first..(tls_first + num_tls_vars as u32) {
+            let var_nid = read_vaddr(nid_table + i * 4)?;
+            let addr = read_vaddr(entry_table + i * 4)?;
+            tls_var_exports.push(TlsVarExport { library_nid, var_nid, addr });
         }
         cursor = cursor.wrapping_add(step);
     }
@@ -853,6 +979,13 @@ pub fn load(bytes: &[u8]) -> Result<Module, Error> {
         exports,
         var_imports,
         var_exports,
+        tls_var_imports,
+        tls_var_exports,
+        stop_entry,
+        exidx_top,
+        exidx_bottom,
+        extab_top,
+        extab_bottom,
         relocations,
         init_pointers,
         code_pointers,
@@ -1152,5 +1285,123 @@ mod tests {
             assert_eq!(a.func_nid, b.func_nid);
             assert_eq!(a.stub_addr, b.stub_addr);
         }
+    }
+
+    /// A minimal synthetic velf: one segment at 0x8100_0000, module info at
+    /// +0x100, one export entry, one long (0x34) and one short (0x24) import
+    /// entry. `stop`/`exidx` let a test feed the absent/invalid spellings.
+    fn synthetic(stop: u32, exidx_top: u32, exidx_bottom: u32) -> Vec<u8> {
+        const BASE: u32 = 0x8100_0000;
+        let mut b = vec![0u8; 0x1400];
+        let put16 = |b: &mut [u8], at: usize, v: u16| {
+            b[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        let put32 = |b: &mut [u8], at: usize, v: u32| {
+            b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        b[0..4].copy_from_slice(b"\x7fELF");
+        b[4] = 1;
+        b[5] = 1;
+        put16(&mut b, 16, ET_SCE_RELEXEC);
+        put32(&mut b, 24, 0x100); // e_entry: segment 0, module info at +0x100
+        put32(&mut b, 28, 52); // e_phoff
+        put16(&mut b, 44, 1); // e_phnum
+        // The one PT_LOAD: file 0x1000.., vaddr BASE, 0x400 bytes, R-X.
+        put32(&mut b, 52, PT_LOAD);
+        put32(&mut b, 56, 0x1000);
+        put32(&mut b, 60, BASE);
+        put32(&mut b, 68, 0x400);
+        put32(&mut b, 72, 0x400);
+        put32(&mut b, 76, 5);
+        let seg = 0x1000usize;
+        let mi = seg + 0x100;
+        b[mi + 4..mi + 9].copy_from_slice(b"synth");
+        put32(&mut b, mi + 0x24, 0x200); // export top
+        put32(&mut b, mi + 0x28, 0x220); // export end
+        put32(&mut b, mi + 0x2c, 0x240); // import top
+        put32(&mut b, mi + 0x30, 0x240 + 0x34 + 0x24); // import end
+        put32(&mut b, mi + 0x34, 0x1234); // module nid
+        put32(&mut b, mi + 0x38, 0x300); // tls start
+        put32(&mut b, mi + 0x3c, 8); // tls filesz
+        put32(&mut b, mi + 0x40, 16); // tls memsz
+        put32(&mut b, mi + 0x44, 0x11); // module_start
+        put32(&mut b, mi + 0x48, stop);
+        put32(&mut b, mi + 0x4c, exidx_top);
+        put32(&mut b, mi + 0x50, exidx_bottom);
+        put32(&mut b, mi + 0x54, 0xa0); // extab top
+        put32(&mut b, mi + 0x58, 0xb0); // extab bottom
+        // Export entry: 1 func, 1 var, 1 TLS var (count at +0x0c).
+        let ex = seg + 0x200;
+        put16(&mut b, ex, 0x20);
+        put16(&mut b, ex + 0x06, 1);
+        put16(&mut b, ex + 0x08, 1);
+        put16(&mut b, ex + 0x0c, 1);
+        put32(&mut b, ex + 0x10, 0x1111);
+        put32(&mut b, ex + 0x18, BASE + 0x280);
+        put32(&mut b, ex + 0x1c, BASE + 0x290);
+        for (i, nid) in [0xf001u32, 0xf002, 0xf003].iter().enumerate() {
+            put32(&mut b, seg + 0x280 + i * 4, *nid);
+        }
+        for (i, addr) in [BASE + 0x11, BASE + 0x310, BASE + 0x320].iter().enumerate() {
+            put32(&mut b, seg + 0x290 + i * 4, *addr);
+        }
+        // Long import entry: 2 TLS vars (count +0x0a, tables +0x2c/+0x30).
+        let im = seg + 0x240;
+        put16(&mut b, im, 0x34);
+        put16(&mut b, im + 0x0a, 2);
+        put32(&mut b, im + 0x10, 0x2222);
+        put32(&mut b, im + 0x2c, BASE + 0x2a0);
+        put32(&mut b, im + 0x30, BASE + 0x2b0);
+        put32(&mut b, seg + 0x2a0, 0xaaa);
+        put32(&mut b, seg + 0x2a4, 0xbbb);
+        put32(&mut b, seg + 0x2b0, BASE + 0x330);
+        put32(&mut b, seg + 0x2b4, BASE + 0x340);
+        // Short import entry: no TLS fields, whatever sits at +0x0a.
+        let short = seg + 0x240 + 0x34;
+        put16(&mut b, short, 0x24);
+        put16(&mut b, short + 0x0a, 5);
+        put32(&mut b, short + 0x0c, 0x3333);
+        b
+    }
+
+    #[test]
+    fn parses_tls_var_tables_and_module_bounds() {
+        let mut m = load(&synthetic(0x21, 0x80, 0x90)).expect("load synthetic");
+        assert_eq!(m.stop_entry, 0x8100_0021);
+        assert_eq!((m.exidx_top, m.exidx_bottom), (0x8100_0080, 0x8100_0090));
+        assert_eq!((m.extab_top, m.extab_bottom), (0x8100_00a0, 0x8100_00b0));
+        assert_eq!(m.tls_var_exports.len(), 1);
+        assert_eq!(m.tls_var_exports[0].library_nid, 0x1111);
+        assert_eq!(m.tls_var_exports[0].var_nid, 0xf003);
+        assert_eq!(m.tls_var_exports[0].addr, 0x8100_0320);
+        // The short form contributes none, despite the 5 at its +0x0a.
+        assert_eq!(m.tls_var_imports.len(), 2);
+        assert_eq!(m.tls_var_imports[0].library_nid, 0x2222);
+        assert_eq!(m.tls_var_imports[0].var_nid, 0xaaa);
+        assert_eq!(m.tls_var_imports[0].blob_ptr, 0x8100_0330);
+        assert_eq!(m.tls_var_imports[1].var_nid, 0xbbb);
+        assert_eq!(m.tls_var_imports[1].blob_ptr, 0x8100_0340);
+
+        // Rebase shifts every one of them with the module.
+        m.rebase(0x8200_0000).expect("rebase");
+        assert_eq!(m.stop_entry, 0x8200_0021);
+        assert_eq!((m.exidx_top, m.exidx_bottom), (0x8200_0080, 0x8200_0090));
+        assert_eq!((m.extab_top, m.extab_bottom), (0x8200_00a0, 0x8200_00b0));
+        assert_eq!(m.tls_vaddr, 0x8200_0300);
+        assert_eq!(m.tls_var_imports[0].blob_ptr, 0x8200_0330);
+        assert_eq!(m.tls_var_exports[0].addr, 0x8200_0320);
+    }
+
+    #[test]
+    fn absent_or_unverifiable_module_bounds_stay_zero() {
+        // The u32::MAX stop sentinel and an inverted exidx pair: both zero,
+        // while the verifiable extab pair still parses.
+        let m = load(&synthetic(u32::MAX, 0x90, 0x80)).expect("load synthetic");
+        assert_eq!(m.stop_entry, 0);
+        assert_eq!((m.exidx_top, m.exidx_bottom), (0, 0));
+        assert_eq!((m.extab_top, m.extab_bottom), (0x8100_00a0, 0x8100_00b0));
+        // A stop outside the segment is likewise not reported.
+        let m = load(&synthetic(0x9000, 0x80, 0x90)).expect("load synthetic");
+        assert_eq!(m.stop_entry, 0);
     }
 }

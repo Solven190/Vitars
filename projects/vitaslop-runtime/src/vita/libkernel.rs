@@ -493,7 +493,16 @@ const SCE_KERNEL_ERROR_MODULEMGR_NOENT: u32 = 0x8002_D082;
 const MODULE_INFO_SIZE: u32 = 0x1B8;
 const MODULE_INFO_NAME: u32 = 12;
 const MODULE_INFO_START_ENTRY: u32 = 44;
-const MODULE_INFO_PATH: u32 = 76;
+const MODULE_INFO_STOP_ENTRY: u32 = 48;
+const MODULE_INFO_EXIT_ENTRY: u32 = 52;
+const MODULE_INFO_EXIDX_TOP: u32 = 56;
+const MODULE_INFO_EXIDX_BOTTOM: u32 = 60;
+const MODULE_INFO_EXTAB_TOP: u32 = 64;
+const MODULE_INFO_EXTAB_BOTTOM: u32 = 68;
+const MODULE_INFO_TLS_INIT: u32 = 72;
+const MODULE_INFO_TLS_INIT_SIZE: u32 = 76;
+const MODULE_INFO_TLS_AREA_SIZE: u32 = 80;
+const MODULE_INFO_PATH: u32 = 84;
 const MODULE_INFO_SEGMENTS: u32 = MODULE_INFO_PATH + 256;
 const SEGMENT_INFO_SIZE: u32 = 0x18;
 /// `SceKernelModuleInfo::segments` is a fixed array of four.
@@ -538,6 +547,16 @@ pub(super) fn get_module_info_by_addr(
             put(&mut buf, 4, uid as u32);
             put_str(&mut buf, MODULE_INFO_NAME, 28, &m.name);
             put(&mut buf, MODULE_INFO_START_ENTRY, m.entry);
+            put(&mut buf, MODULE_INFO_STOP_ENTRY, m.stop_entry);
+            // No exit entry is recorded for a module here; it stays zero.
+            put(&mut buf, MODULE_INFO_EXIT_ENTRY, 0);
+            put(&mut buf, MODULE_INFO_EXIDX_TOP, m.exidx_top);
+            put(&mut buf, MODULE_INFO_EXIDX_BOTTOM, m.exidx_bottom);
+            put(&mut buf, MODULE_INFO_EXTAB_TOP, m.extab_top);
+            put(&mut buf, MODULE_INFO_EXTAB_BOTTOM, m.extab_bottom);
+            put(&mut buf, MODULE_INFO_TLS_INIT, m.tls_vaddr);
+            put(&mut buf, MODULE_INFO_TLS_INIT_SIZE, m.tls_filesz);
+            put(&mut buf, MODULE_INFO_TLS_AREA_SIZE, m.tls_memsz);
             // The module was loaded from the title's own directory; report the name as
             // its path, which is what a module loaded by the process shows.
             put_str(&mut buf, MODULE_INFO_PATH, 256, &m.name);
@@ -1723,5 +1742,66 @@ mod module_tests {
             run(&mut b, [0, 0, 0, 0, 0, 0x200]),
             SCE_KERNEL_ERROR_INVALID_ARGUMENT as i32
         );
+    }
+}
+
+#[cfg(test)]
+mod module_info_tests {
+    use super::*;
+    use crate::link::LoadedModule;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    /// Every field lands at its published offset: TLS at 72/76/80, the path at
+    /// 84, the segment array at 340 and the state in the last word.
+    #[test]
+    fn module_info_fields_at_exact_offsets() {
+        const INFO: u32 = 0x1000;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_modules(vec![LoadedModule {
+            name: "eboot.bin".to_string(),
+            module_nid: 0x1234,
+            entry: 0x8100_0011,
+            stop_entry: 0x8100_0021,
+            exidx_top: 0x8100_0080,
+            exidx_bottom: 0x8100_0090,
+            extab_top: 0x8100_00a0,
+            extab_bottom: 0x8100_00b0,
+            tls_vaddr: 0x8100_0300,
+            tls_filesz: 8,
+            tls_memsz: 16,
+            segments: vec![(0x8100_0000, 0x1000, 0x800, true, false)],
+        }]);
+        let mut regs = [0u32; REG_COUNT];
+        let mut vfp = [0u32; VFP_ARG_COUNT];
+        let mut bytes = vec![0u8; 0x4000];
+        bytes[(INFO + MODULE_INFO_SIZE) as usize..(INFO + MODULE_INFO_SIZE) as usize + 4]
+            .copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        let mut mem = SliceMemory(&mut bytes);
+        let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        ctx.regs[0] = 0x8100_0100;
+        ctx.regs[1] = INFO;
+        get_module_info_by_addr(&mut ctx, &mut st);
+        assert_eq!(ctx.regs[0], 0);
+        let word = |ctx: &GuestCtx, off: u32| ctx.read_u32(INFO + off);
+        assert_eq!(word(&ctx, 0), MODULE_INFO_SIZE);
+        assert_eq!(word(&ctx, 44), 0x8100_0011, "start entry");
+        assert_eq!(word(&ctx, 48), 0x8100_0021, "stop entry");
+        assert_eq!(word(&ctx, 52), 0, "exit entry");
+        assert_eq!(word(&ctx, 56), 0x8100_0080, "exidx top");
+        assert_eq!(word(&ctx, 60), 0x8100_0090, "exidx bottom");
+        assert_eq!(word(&ctx, 64), 0x8100_00a0, "extab top");
+        assert_eq!(word(&ctx, 68), 0x8100_00b0, "extab bottom");
+        assert_eq!(word(&ctx, 72), 0x8100_0300, "tls init");
+        assert_eq!(word(&ctx, 76), 8, "tls init size");
+        assert_eq!(word(&ctx, 80), 16, "tls area size");
+        assert_eq!(ctx.read_bytes(INFO + 84, 10).as_slice(), b"eboot.bin\0", "path at 84");
+        assert_eq!(word(&ctx, 340), SEGMENT_INFO_SIZE, "segments at 340");
+        assert_eq!(word(&ctx, 340 + 8), 0x8100_0000, "segment vaddr");
+        assert_eq!(word(&ctx, 340 + 12), 0x1000, "segment mem size");
+        assert_eq!(word(&ctx, 340 + 16), 0x800, "segment file size");
+        assert_eq!(word(&ctx, MODULE_INFO_SIZE - 4), MODULE_STATE_STARTED);
+        assert_eq!(word(&ctx, MODULE_INFO_SIZE), 0xdead_beef, "nothing past the struct");
     }
 }

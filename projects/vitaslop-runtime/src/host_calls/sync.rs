@@ -1287,6 +1287,24 @@ impl SyncObjects {
         true
     }
 
+    /// Remove and return the threads still parked on event flag `uid`. A
+    /// waiter no set can satisfy (a zero wait pattern under an OR wait) is
+    /// still here after every satisfiable waiter was released; deleting the
+    /// event must hand these back so the caller can wake them rather than
+    /// leave them parked on an object that no longer exists.
+    pub(super) fn take_evf_waiters(&mut self, uid: i32) -> Vec<i32> {
+        let mut taken = Vec::new();
+        self.evf_waiters.retain(|w| {
+            if w.uid == uid {
+                taken.push(w.thid);
+                false
+            } else {
+                true
+            }
+        });
+        taken
+    }
+
     // --- message pipes ---
 
     pub(super) fn msg_pipe_create(&mut self, uid: i32) {

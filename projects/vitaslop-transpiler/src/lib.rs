@@ -1653,6 +1653,48 @@ pub struct FuncExport {
     pub export: String,
 }
 
+/// One instruction inside a lifted function that became a trapping block,
+/// with the evidence a reader needs to act on it: where it is, the raw word
+/// there, and why it did not lift. An address alone forces whoever reads the
+/// census to re-derive the other two from the image at a guessed alignment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodeGap {
+    pub addr: u32,
+    /// The four bytes at `addr`, little-endian, zero-padded past the image
+    /// end (zero when `addr` is outside the image entirely). For a 16-bit
+    /// Thumb instruction the high halfword is the following instruction.
+    pub raw: u32,
+    pub reason: DecodeGapReason,
+}
+
+/// Why a [`DecodeGap`] did not lift.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DecodeGapReason {
+    /// The decoder refused the bytes.
+    Undecodable,
+    /// It decoded, but this opcode (named as the decoder names it) is not
+    /// lifted yet, or not at this width/shape.
+    Unsupported(String),
+    /// It decoded, but an operand had an unexpected shape for its opcode.
+    OperandShape,
+    /// A branch/switch target that never became a decoded block.
+    MissingTarget,
+    /// A table branch whose targets could not be recovered.
+    UnresolvedSwitch,
+}
+
+impl std::fmt::Display for DecodeGapReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DecodeGapReason::Undecodable => write!(f, "undecodable"),
+            DecodeGapReason::Unsupported(op) => write!(f, "unsupported {op}"),
+            DecodeGapReason::OperandShape => write!(f, "operand shape"),
+            DecodeGapReason::MissingTarget => write!(f, "branch/switch target has no decoded block"),
+            DecodeGapReason::UnresolvedSwitch => write!(f, "unresolved table branch"),
+        }
+    }
+}
+
 /// Why transpilation failed.
 #[derive(Debug)]
 pub enum Error {
@@ -2031,7 +2073,7 @@ pub struct LenientArtifact {
     /// appear. A gap on a hot path does not look like a gap at runtime: the block simply
     /// ends early, the rest of the loop never runs, and the failure surfaces as a wild
     /// pointer somewhere else entirely.
-    pub decode_gaps: Vec<u32>,
+    pub decode_gaps: Vec<DecodeGap>,
 }
 
 /// Transpile like [`transpile`], but never abort: a function that fails to lower
@@ -2077,7 +2119,7 @@ pub fn transpile_lenient(program: &Program) -> LenientArtifact {
     let mut arm_total: u64 = 0;
     let mut stubbed = Vec::new();
     // Decode gaps inside functions that DID lift; see `LenientArtifact::decode_gaps`.
-    let mut decode_gaps: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    let mut decode_gaps: BTreeMap<u32, DecodeGap> = BTreeMap::new();
     let mut work = seed_worklist(program);
     // A redirect's target is an ordinary guest function, and it is reachable even when no
     // direct call to its stub exists - a vtable slot can hold the stub's address alone.
@@ -2138,7 +2180,9 @@ pub fn transpile_lenient(program: &Program) -> LenientArtifact {
                 Ok(found) => {
                     let callee: fn(u32, bool) -> WorkItem =
                         if tentative { WorkItem::tentative } else { WorkItem::hard };
-                    decode_gaps.extend(found.trap_leaders.iter().copied());
+                    for g in found.decode_gaps {
+                        decode_gaps.entry(g.addr).or_insert(g);
+                    }
                     call_edges.insert(addr, found.callees.iter().map(|&(a, _)| a).collect());
                     work.extend(found.callees.into_iter().map(|(a, t)| callee(a, t)));
                     work.extend(found.code_pointers.into_iter().map(|a| WorkItem::tentative(a, true)));
@@ -2242,7 +2286,7 @@ pub fn transpile_lenient(program: &Program) -> LenientArtifact {
         artifact: Artifact { wasm, funcs: exports, mem_pages, arm_word_off, mirror_off, dirty_off, runtime_off, expansion },
         stubbed,
         stub_wasm_indices,
-        decode_gaps: decode_gaps.into_iter().collect(),
+        decode_gaps: decode_gaps.into_values().collect(),
     }
 }
 
@@ -2393,14 +2437,14 @@ pub fn transpile_side(
             // does not lift, which may be the start of real code after a word that is not (and
             // at the root itself means nothing is known past it).
             if addr == root.0 {
-                let first_trap = found.trap_leaders.iter().copied().filter(|&t| t >= addr && t < found.end).min();
+                let first_trap = found.decode_gaps.iter().map(|g| g.addr).filter(|&t| t >= addr && t < found.end).min();
                 root_end = match first_trap {
                     Some(t) if t == addr => None,
                     Some(t) => Some(t),
                     None => Some(found.end),
                 };
             }
-            if tentative && (!found.func.well_formed() || !found.trap_leaders.is_empty()) {
+            if tentative && (!found.func.well_formed() || !found.decode_gaps.is_empty()) {
                 return Ok(Err(root_end));
             }
             work.extend(found.callees.iter().copied());
@@ -2447,7 +2491,7 @@ pub fn transpile_side(
                         true,
                     )
                     .ok()
-                    .filter(|d| d.func.well_formed() && d.trap_leaders.is_empty())
+                    .filter(|d| d.func.well_formed() && d.decode_gaps.is_empty())
                     .map(|d| d.end)
                 })
                 .unwrap_or_else(|| {
@@ -3674,6 +3718,142 @@ mod tests {
         let plain_again = build(false);
         assert_eq!(plain, plain_again, "an unpromoted build must be deterministic");
     }
+
+    /// A breakpoint traps by default; a walk-off halt returns unless the
+    /// diagnostic knob asks it to trap. The two were one terminator, so a
+    /// `bkpt` on an abort path silently returned out of its function.
+    #[test]
+    fn a_breakpoint_traps_and_a_walk_off_returns() {
+        use wasmparser::{Operator, Payload};
+        fn guest_ops(code: &[u8], thumb: bool) -> (usize, bool) {
+            let artifact = transpile(&Program {
+                code,
+                base: 0x10000,
+                thumb,
+                entries: &[0x10000],
+                arm_entries: &[],
+                externs: &[],
+                redirects: &[],
+                inline_imports: &[],
+                noreturn_svc: &[],
+                noreturn_imports: &[],
+                mem_bytes: 0x20000,
+                discover_code_pointers: false,
+                import_memory: false,
+                host_off: 0,
+            })
+            .expect("transpile");
+            wasmparser::validate(&artifact.wasm).expect("valid wasm");
+            // The first body is the translated guest function (as in the lock
+            // test above); the rest is emitter bookkeeping.
+            let body = wasmparser::Parser::new(0)
+                .parse_all(&artifact.wasm)
+                .filter_map(|p| match p.expect("parse") {
+                    Payload::CodeSectionEntry(b) => Some(b),
+                    _ => None,
+                })
+                .next()
+                .expect("the guest function is emitted");
+            let ops: Vec<Operator> = body
+                .get_operators_reader()
+                .expect("operators")
+                .into_iter()
+                .collect::<Result<_, _>>()
+                .expect("operators");
+            (
+                ops.iter().filter(|o| matches!(o, Operator::Unreachable)).count(),
+                ops.iter().any(|o| matches!(o, Operator::If { .. })),
+            )
+        }
+        let traps = |code: &[u8], thumb: bool| guest_ops(code, thumb).0;
+        // Thumb `bkpt #0; bx lr` and ARM `bkpt #0; bx lr`.
+        assert!(traps(&[0x00, 0xbe, 0x70, 0x47], true) >= 1, "thumb bkpt traps");
+        let arm_bkpt: Vec<u8> = [0xe120_0070u32, 0xe12f_ff1e]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        assert!(traps(&arm_bkpt, false) >= 1, "ARM bkpt traps");
+        // Conditional: `it eq; bkpt #0; bx lr` traps under an `if`, so the
+        // not-taken side still returns.
+        let (cond_traps, cond_if) = guest_ops(&[0x08, 0xbf, 0x00, 0xbe, 0x70, 0x47], true);
+        assert!(cond_traps >= 1, "conditional bkpt traps when taken");
+        assert!(cond_if, "conditional bkpt is guarded, not unconditional");
+        // Walk-off: `mov r0, #1` and then the image ends. No trap by default.
+        assert_eq!(traps(&[0x01, 0x20], true), 0, "walk-off returns by default");
+    }
+
+    /// A decode gap carries its address, raw word and reason, so the census
+    /// can name what to implement without re-reading the image.
+    #[test]
+    fn decode_gaps_carry_address_raw_word_and_reason() {
+        let words: [u32; 3] = [
+            0xe3a0_0001, // mov r0, #1
+            0xe7f0_00f0, // udf: refused
+            0xe12f_ff1e, // bx lr
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let built = transpile_lenient(&Program {
+            code: &code,
+            base: 0x10000,
+            thumb: false,
+            entries: &[0x10000],
+            arm_entries: &[],
+            externs: &[],
+            redirects: &[],
+            inline_imports: &[],
+            noreturn_svc: &[],
+            noreturn_imports: &[],
+            mem_bytes: 0x20000,
+            discover_code_pointers: false,
+            import_memory: false,
+            host_off: 0,
+        });
+        let gap = built
+            .decode_gaps
+            .iter()
+            .find(|g| g.addr == 0x10004)
+            .expect("the refused word is a recorded gap");
+        assert_eq!(gap.raw, 0xe7f0_00f0);
+        assert!(
+            matches!(
+                gap.reason,
+                DecodeGapReason::Undecodable | DecodeGapReason::Unsupported(_)
+            ),
+            "reason names the refusal: {}",
+            gap.reason
+        );
+
+        // A branch to an address with no decoded block is recorded too, with
+        // a zero raw word (outside the image) rather than omitted.
+        let branch: Vec<u8> = [0xea00_000eu32] // b 0x10040
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let built = transpile_lenient(&Program {
+            code: &branch,
+            base: 0x10000,
+            thumb: false,
+            entries: &[0x10000],
+            arm_entries: &[],
+            externs: &[],
+            redirects: &[],
+            inline_imports: &[],
+            noreturn_svc: &[],
+            noreturn_imports: &[],
+            mem_bytes: 0x20000,
+            discover_code_pointers: false,
+            import_memory: false,
+            host_off: 0,
+        });
+        let gap = built
+            .decode_gaps
+            .iter()
+            .find(|g| g.addr == 0x10040)
+            .expect("the missing target is a recorded gap");
+        assert_eq!(gap.raw, 0);
+        assert_eq!(gap.reason, DecodeGapReason::MissingTarget);
+    }
+
 }
 
 /// The host-mirror slot the exclusive monitor lives in, re-exported so the runtime can pin

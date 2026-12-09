@@ -30,17 +30,81 @@ pub const SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT: u8 = 1;
 pub const SCE_FIOS_OVERLAY_TYPE_NEWER: u8 = 2;
 pub const SCE_FIOS_OVERLAY_TYPE_WRITABLE: u8 = 3;
 
+/// Whether a resolve is for reading or for writing. Only `WRITABLE` overlays
+/// distinguish the two: a write resolve always lands in `src`, a read resolve
+/// falls back to `dst` when `src` holds nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FiosResolveIntent {
+    Read,
+    Write,
+}
+
+/// Why an overlay modify did not apply.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FiosOverlayModifyError {
+    /// The new record is invalid; the registry is unchanged.
+    Invalid,
+    /// No overlay with that id is registered.
+    NotFound,
+}
+
+/// Whether an overlay record may be registered at all.
+pub(super) fn overlay_is_valid(o: &FiosOverlay) -> bool {
+    let meaningful = |p: &str| !normalize_overlay_path(p).trim_matches('/').is_empty();
+    o.kind <= SCE_FIOS_OVERLAY_TYPE_WRITABLE && meaningful(&o.dst) && meaningful(&o.src)
+}
+
+/// Canonical spelling for overlay matching: backslashes folded, `.` dropped,
+/// `..` resolved without climbing past the mount (or the root).
+pub(super) fn normalize_overlay_path(path: &str) -> String {
+    let folded = path.replace('\\', "/");
+    let (mount, rest) = match folded.find(':') {
+        Some(i) if !folded[..i].contains('/') => (&folded[..=i], &folded[i + 1..]),
+        _ => ("", &folded[..]),
+    };
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            s => segs.push(s),
+        }
+    }
+    let mut out = String::new();
+    if mount.is_empty() && folded.starts_with('/') {
+        out.push('/');
+    }
+    out.push_str(mount);
+    out.push_str(&segs.join("/"));
+    out
+}
+
 /// Base of the SceUID range FIOS2 overlay ids come from, kept clear of thread and
 /// sync-object ids for the same reason module ids are.
 const FIOS_OVERLAY_ID_BASE: i32 = 0x0200_0000;
 
 /// The registered overlays and the threads that have opted out of them. See the module docs.
+/// A registered overlay with its registration sequence, the tie-break when two
+/// overlays share an `order`.
+struct RegisteredOverlay {
+    seq: u64,
+    overlay: FiosOverlay,
+}
+
 #[derive(Default)]
 pub(super) struct FiosOverlays {
-    /// Registered FIOS2 path overlays, kept sorted by `order` (see
-    /// [`crate::vita::fios2`]). Path resolution walks them in that order, which is
-    /// what `order` is for, so sorting on insert keeps every resolve a plain scan.
-    overlays: Vec<FiosOverlay>,
+    /// Registered FIOS2 path overlays, kept sorted by (`order`, registration
+    /// sequence) (see [`crate::vita::fios2`]). Path resolution walks them in that
+    /// order, which is what `order` is for, so sorting on insert keeps every
+    /// resolve a plain scan.
+    overlays: Vec<RegisteredOverlay>,
+    /// Next id offset. Monotonic: a removed overlay's id is never reused, so a
+    /// stale id can never name a different overlay.
+    next_id: u32,
+    /// Next registration sequence.
+    next_seq: u64,
     /// Threads that have switched overlay resolution off for themselves
     /// (`_sceFiosKernelOverlayThreadSetDisabled`). Per-thread, because that is the
     /// point of the call: a loader thread turns overlays off to reach the real file
@@ -49,10 +113,18 @@ pub(super) struct FiosOverlays {
 }
 
 impl FiosOverlays {
-    /// Register an overlay, returning its id. Insertion keeps the list sorted by
-    /// `order` so resolution is a straight scan in application order.
-    pub(super) fn add(&mut self, mut overlay: FiosOverlay) -> i32 {
-        let id = FIOS_OVERLAY_ID_BASE + self.overlays.len() as i32;
+    /// Register an overlay, returning its id, or `None` when the record is
+    /// invalid (unknown kind, empty `dst`/`src`) and nothing was registered.
+    /// Insertion keeps the list sorted by (`order`, sequence) so resolution is a
+    /// straight scan in application order.
+    pub(super) fn add(&mut self, mut overlay: FiosOverlay) -> Option<i32> {
+        if !overlay_is_valid(&overlay) {
+            return None;
+        }
+        let id = FIOS_OVERLAY_ID_BASE.wrapping_add(self.next_id as i32);
+        self.next_id = self.next_id.wrapping_add(1);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
         overlay.id = id;
         // SAY THAT A PATH REMAP EXISTS. Overlays are consulted ONLY by the FIOS2 resolve NIDs;
         // a raw `sceIoOpen` does not apply them. So a title that registers one and then opens a
@@ -73,33 +145,45 @@ impl FiosOverlays {
         let at = self
             .overlays
             .iter()
-            .position(|o| o.order > overlay.order)
+            .position(|o| (o.overlay.order, o.seq) > (overlay.order, seq))
             .unwrap_or(self.overlays.len());
-        self.overlays.insert(at, overlay);
-        id
+        self.overlays.insert(at, RegisteredOverlay { seq, overlay });
+        Some(id)
     }
 
     /// The overlay with this id, if it is still registered.
     pub(super) fn get(&self, id: i32) -> Option<&FiosOverlay> {
-        self.overlays.iter().find(|o| o.id == id)
+        self.overlays
+            .iter()
+            .find(|o| o.overlay.id == id)
+            .map(|o| &o.overlay)
     }
 
-    /// Replace a registered overlay's configuration, keeping its id. Returns whether
-    /// the id resolved. The list is re-sorted because `order` may have changed.
-    pub(super) fn modify(&mut self, id: i32, mut new_value: FiosOverlay) -> bool {
-        let Some(i) = self.overlays.iter().position(|o| o.id == id) else {
-            return false;
+    /// Replace a registered overlay's configuration, keeping its id and its
+    /// registration sequence. The list is re-sorted because `order` may have
+    /// changed.
+    pub(super) fn modify(
+        &mut self,
+        id: i32,
+        mut new_value: FiosOverlay,
+    ) -> Result<(), FiosOverlayModifyError> {
+        if !overlay_is_valid(&new_value) {
+            return Err(FiosOverlayModifyError::Invalid);
+        }
+        let Some(i) = self.overlays.iter().position(|o| o.overlay.id == id) else {
+            return Err(FiosOverlayModifyError::NotFound);
         };
         new_value.id = id;
-        self.overlays[i] = new_value;
-        self.overlays.sort_by_key(|o| o.order);
-        true
+        self.overlays[i].overlay = new_value;
+        self.overlays
+            .sort_by_key(|o| (o.overlay.order, o.seq));
+        Ok(())
     }
 
     /// Unregister an overlay. Returns whether the id resolved.
     pub(super) fn remove(&mut self, id: i32) -> bool {
         let before = self.overlays.len();
-        self.overlays.retain(|o| o.id != id);
+        self.overlays.retain(|o| o.overlay.id != id);
         self.overlays.len() != before
     }
 
@@ -109,9 +193,9 @@ impl FiosOverlays {
         min_order: u8,
         max_order: u8,
     ) -> impl Iterator<Item = &FiosOverlay> {
-        self.overlays
-            .iter()
-            .filter(move |o| o.order >= min_order && o.order <= max_order)
+        self.overlays.iter().filter_map(move |o| {
+            (o.overlay.order >= min_order && o.overlay.order <= max_order).then_some(&o.overlay)
+        })
     }
 
     /// Whether thread `thid` has switched overlay resolution off for itself.
@@ -142,11 +226,13 @@ impl FiosOverlays {
 /// it in the other (one does exactly that for its whole asset tree), so both sides are
 /// compared with the slashes after the device colon dropped.
 pub(super) fn strip_path_prefix(path: &str, prefix: &str) -> Option<String> {
-    let path = without_root_slash(path);
-    let prefix = without_root_slash(prefix);
+    let path = normalize_overlay_path(path);
+    let prefix = normalize_overlay_path(prefix);
+    let path = without_root_slash(&path);
+    let prefix = without_root_slash(&prefix);
     let prefix = prefix.trim_end_matches('/');
     if prefix.is_empty() {
-        return Some(path.to_string());
+        return None;
     }
     let (lp, lx) = (path.to_ascii_lowercase(), prefix.to_ascii_lowercase());
     let rest = lp.strip_prefix(&lx)?;
@@ -208,5 +294,87 @@ mod strip_path_prefix_tests {
         );
         assert_eq!(strip_path_prefix("app0:x", "app0:/").as_deref(), Some("/x"));
         assert_eq!(strip_path_prefix("app1:/x", "app0:"), None);
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    fn rec(kind: u8, order: u8, dst: &str, src: &str) -> FiosOverlay {
+        FiosOverlay {
+            id: 0,
+            kind,
+            order,
+            pid: 0,
+            dst: dst.into(),
+            src: src.into(),
+        }
+    }
+
+    #[test]
+    fn ids_are_monotonic_and_never_reused_after_remove() {
+        let mut f = FiosOverlays::default();
+        let a = f.add(rec(0, 0, "app0:a", "ux0:a")).unwrap();
+        let b = f.add(rec(0, 0, "app0:b", "ux0:b")).unwrap();
+        assert!(f.remove(a));
+        let c = f.add(rec(0, 0, "app0:c", "ux0:c")).unwrap();
+        assert!(a < b && b < c, "ids {a:#x} {b:#x} {c:#x}");
+        assert!(f.get(a).is_none() && f.get(c).is_some());
+    }
+
+    #[test]
+    fn equal_orders_apply_in_registration_order_through_modify() {
+        let mut f = FiosOverlays::default();
+        let a = f.add(rec(0, 5, "app0:a", "ux0:a")).unwrap();
+        let b = f.add(rec(0, 1, "app0:b", "ux0:b")).unwrap();
+        // Moving b up to a's order keeps a first: a registered first.
+        assert_eq!(f.modify(b, rec(0, 5, "app0:b", "ux0:b")), Ok(()));
+        let ids: Vec<i32> = f.in_orders(0, 255).map(|o| o.id).collect();
+        assert_eq!(ids, vec![a, b]);
+    }
+
+    #[test]
+    fn invalid_records_are_rejected_without_touching_the_registry() {
+        let mut f = FiosOverlays::default();
+        let a = f.add(rec(0, 0, "app0:a", "ux0:a")).unwrap();
+        for bad in [
+            rec(4, 0, "app0:x", "ux0:x"),
+            rec(0, 0, "", "ux0:x"),
+            rec(0, 0, "app0:x", ""),
+            rec(0, 0, "..", "ux0:x"),
+            rec(0, 0, "app0:x", "/"),
+        ] {
+            assert_eq!(f.add(bad.clone()), None);
+            assert_eq!(f.modify(a, bad), Err(FiosOverlayModifyError::Invalid));
+        }
+        assert_eq!(f.in_orders(0, 255).count(), 1);
+        assert_eq!(f.get(a).map(|o| o.dst.as_str()), Some("app0:a"));
+        assert_eq!(
+            f.modify(0x1234, rec(0, 0, "app0:x", "ux0:x")),
+            Err(FiosOverlayModifyError::NotFound)
+        );
+    }
+
+    #[test]
+    fn matching_normalizes_dot_dot_and_backslashes() {
+        assert_eq!(normalize_overlay_path("ux0:a/../b"), "ux0:b");
+        assert_eq!(normalize_overlay_path("ux0:../b"), "ux0:b");
+        assert_eq!(normalize_overlay_path(r"ux0:a\b"), "ux0:a/b");
+        // A `..` cannot carry a path into an overlay it does not belong to,
+        // nor out of one it does.
+        assert_eq!(strip_path_prefix("app0:data/../secret", "app0:data"), None);
+        assert_eq!(
+            strip_path_prefix("app0:data/sub/../file", "app0:data").as_deref(),
+            Some("/file")
+        );
+        assert_eq!(
+            strip_path_prefix(r"app0:data\file", "app0:data").as_deref(),
+            Some("/file")
+        );
+        assert_eq!(
+            strip_path_prefix("app0:data/file", r"app0:data\sub\..").as_deref(),
+            Some("/file")
+        );
     }
 }

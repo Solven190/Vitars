@@ -170,6 +170,14 @@ pub struct LinkedProgram {
     /// still surface this list, since a non-empty one means some data table the
     /// guest may read is unbound.
     pub unresolved_var_imports: Vec<(u32, u32)>,
+    /// TLS-variable imports, as `(library_nid, var_nid)`, deduplicated in
+    /// first-seen order. These are never resolved to a per-thread address here:
+    /// every referencing site is poison-bound exactly like an unresolved
+    /// variable import (and the pair also appears in
+    /// [`unresolved_var_imports`](Self::unresolved_var_imports), so a fault at
+    /// the poison address names it), unless the poison knob is off. This list
+    /// is the diagnostic record that the title asked for TLS variables at all.
+    pub tls_var_imports: Vec<(u32, u32)>,
     /// Function imports wired to the host that the dispatch table has no arm for, as sorted,
     /// deduplicated `(library_nid, func_nid)`. Nothing is wrong until one is CALLED - a title
     /// imports far more than it uses - but when one is, the run stops on it, so this is the
@@ -192,6 +200,21 @@ pub struct LoadedModule {
     /// `SceModuleInfo::module_start`, carrying the Thumb bit as any ARM function
     /// pointer does.
     pub entry: u32,
+    /// `SceModuleInfo::module_stop`, or 0 when the module carries none.
+    pub stop_entry: u32,
+    /// ARM exception-index / exception-table bounds, or 0 when absent.
+    pub exidx_top: u32,
+    pub exidx_bottom: u32,
+    pub extab_top: u32,
+    pub extab_bottom: u32,
+    /// This module's TLS template `(init image address, initialized byte count,
+    /// full per-thread block size)` as placed; `(0, 0, 0)` when it has none.
+    /// Only the main module's template drives per-thread storage (see
+    /// [`LinkedProgram::tls_template`]); a non-main module's is carried here so
+    /// the kernel's module query can report it, and its discard is logged.
+    pub tls_vaddr: u32,
+    pub tls_filesz: u32,
+    pub tls_memsz: u32,
     /// The placed segments: `(vaddr, mem_size, file_size, executable, writable)`.
     pub segments: Vec<(u32, u32, u32, bool, bool)>,
 }
@@ -586,6 +609,68 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitaslop_loader::
             }
         }
     }
+    // TLS-variable imports are recorded and poison-bound, never resolved: there
+    // is no per-thread address to bind a site to at link time, and inventing
+    // one (the exporting module's template address, say) would hand every
+    // thread the same storage. Poison makes the first real use trap naming the
+    // symbol, under the same knob as unresolved variable imports.
+    let mut tls_var_imports: Vec<(u32, u32)> = Vec::new();
+    for m in &modules {
+        for vi in &m.tls_var_imports {
+            let key = (vi.library_nid, vi.var_nid);
+            if !tls_var_imports.contains(&key) {
+                tls_var_imports.push(key);
+            }
+            let index = match unresolved_var_imports.iter().position(|&k| k == key) {
+                Some(i) => i,
+                None => {
+                    unresolved_var_imports.push(key);
+                    unresolved_var_imports.len() - 1
+                }
+            };
+            if poison_unresolved {
+                apply_var_fixups(
+                    &mut image,
+                    m.base,
+                    vi.blob_ptr,
+                    unresolved_var_poison_addr(index),
+                    &mut var_fixups_applied,
+                )?;
+            }
+        }
+    }
+    if !tls_var_imports.is_empty() {
+        eprintln!(
+            "link: WARNING {} TLS variable import(s) not resolved{}:",
+            tls_var_imports.len(),
+            if poison_unresolved {
+                " - bound to poison, first access will trap"
+            } else {
+                " - left unbound by VITASLOP_POISON_UNRESOLVED_VARS=0"
+            },
+        );
+        for (lib, var) in &tls_var_imports {
+            eprintln!(
+                "  tls var import: library_nid={lib:#010x} var_nid={var:#010x} ({})",
+                crate::nid::name(*var),
+            );
+        }
+    }
+    // Only the main module's TLS template is instantiated per thread; a shared
+    // library's own template is discarded. Say so per module, with its size,
+    // rather than letting its __thread variables silently share the main
+    // module's block layout.
+    if let Some((_, non_main)) = modules.split_last() {
+        for m in non_main {
+            if m.tls_memsz != 0 {
+                tracing::warn!(
+                    target: "vitaslop::link",
+                    "link: module {} carries a TLS template ({} bytes, {} initialized) that is                      DISCARDED - only the main module's template is instantiated per thread",
+                    m.name, m.tls_memsz, m.tls_filesz,
+                );
+            }
+        }
+    }
     if !unresolved_var_imports.is_empty() {
         // A missing variable export is a real gap: unlike a function import (which becomes
         // a host stub that traps loudly when CALLED), an unresolved variable would silently
@@ -751,7 +836,7 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitaslop_loader::
     let tls_template = modules
         .last()
         .filter(|m| m.tls_memsz != 0)
-        .map(|m| (m.tls_vaddr, m.tls_filesz, m.tls_memsz))
+        .map(|m| (m.tls_vaddr, m.tls_filesz.min(m.tls_memsz), m.tls_memsz))
         .unwrap_or((0, 0, 0));
 
     if std::env::var("VITASLOP_DUMP_EXPORTS").is_ok() {
@@ -810,6 +895,14 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitaslop_loader::
             name: m.name.clone(),
             module_nid: m.module_nid,
             entry: m.entry,
+            stop_entry: m.stop_entry,
+            exidx_top: m.exidx_top,
+            exidx_bottom: m.exidx_bottom,
+            extab_top: m.extab_top,
+            extab_bottom: m.extab_bottom,
+            tls_vaddr: m.tls_vaddr,
+            tls_filesz: m.tls_filesz.min(m.tls_memsz),
+            tls_memsz: m.tls_memsz,
             segments: m
                 .segments
                 .iter()
@@ -899,6 +992,7 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitaslop_loader::
         process_param,
         tls_template,
         unresolved_var_imports,
+        tls_var_imports,
         unhandled_imports,
         loaded_modules,
     })
@@ -1059,6 +1153,22 @@ fn apply_var_fixups(
                     .get_mut(off..off + 4)
                     .ok_or(vitaslop_loader::Error::OutOfBounds("var fixup abs32 site"))?;
                 slot.copy_from_slice(&target.to_le_bytes());
+            }
+            // PC-relative words, mirroring `Module::rebase`: the site's own
+            // address is the subtrahend.
+            code::REL32 | code::TARGET2 => {
+                let slot = image
+                    .get_mut(off..off + 4)
+                    .ok_or(vitaslop_loader::Error::OutOfBounds("var fixup rel32 site"))?;
+                slot.copy_from_slice(&target.wrapping_sub(site).to_le_bytes());
+            }
+            code::PREL31 => {
+                let slot = image
+                    .get_mut(off..off + 4)
+                    .ok_or(vitaslop_loader::Error::OutOfBounds("var fixup prel31 site"))?;
+                let old = u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
+                let v = (target.wrapping_sub(site) & 0x7FFF_FFFF) | (old & 0x8000_0000);
+                slot.copy_from_slice(&v.to_le_bytes());
             }
             other => return Err(vitaslop_loader::Error::UnsupportedReloc(other)),
         }
@@ -1277,5 +1387,119 @@ mod tests {
         let site = u32::from_le_bytes(image[0x40..0x44].try_into().unwrap());
         assert_eq!(site, unresolved_var_poison_addr(1) + 8);
         assert_eq!(unresolved_var_poison_index(site), Some(1));
+    }
+
+    /// REL32/TARGET2 write target-minus-site and PREL31 the same in 31 bits,
+    /// preserving the sign bit, mirroring `Module::rebase`.
+    #[test]
+    fn pc_relative_var_fixups_mirror_rebase() {
+        // Three sites at +0x40/+0x44/+0x48, blob at IMAGE_BASE+0x100. The
+        // PREL31 site starts with its sign bit set.
+        let mut image = vec![0u8; 0x200];
+        let put = |image: &mut [u8], at: usize, v: u32| {
+            image[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put(&mut image, 0x48, 0x8000_0000);
+        put(&mut image, 0x100, 28 << 4);
+        // Code 3 is REL32, 41 TARGET2, 42 PREL31; each with a +8 addend.
+        for (i, code) in [3u32, 41, 42].iter().enumerate() {
+            put(&mut image, 0x104 + i * 8, 0x0008_0001 | (code << 8));
+            put(&mut image, 0x108 + i * 8, 0x40 + i as u32 * 4);
+        }
+        let sym = IMAGE_BASE + 0x180;
+        let mut applied = 0;
+        apply_var_fixups(&mut image, IMAGE_BASE, IMAGE_BASE + 0x100, sym, &mut applied)
+            .expect("fixups");
+        assert_eq!(applied, 3);
+        let word = |image: &[u8], at: usize| {
+            u32::from_le_bytes(image[at..at + 4].try_into().unwrap())
+        };
+        let target = sym + 8;
+        assert_eq!(word(&image, 0x40), target.wrapping_sub(IMAGE_BASE + 0x40));
+        assert_eq!(word(&image, 0x44), target.wrapping_sub(IMAGE_BASE + 0x44));
+        assert_eq!(
+            word(&image, 0x48),
+            0x8000_0000 | (target.wrapping_sub(IMAGE_BASE + 0x48) & 0x7fff_ffff)
+        );
+    }
+
+    /// A synthetic module with one TLS-variable import whose blob holds one
+    /// ABS32 site at +0x40, and a TLS template of the given size.
+    fn synthetic_module(name: &str, tls_memsz: u32) -> Module {
+        let mut data = vec![0u8; 0x1000];
+        let put = |data: &mut [u8], at: usize, v: u32| {
+            data[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put(&mut data, 0x100, 12 << 4); // blob header
+        put(&mut data, 0x104, 0x0000_0201); // ABS32, no addend
+        put(&mut data, 0x108, 0x40); // site offset
+        Module {
+            name: name.to_string(),
+            module_nid: 0,
+            base: IMAGE_BASE,
+            relocatable: true,
+            entry: IMAGE_BASE + 1,
+            segments: vec![Segment {
+                vaddr: IMAGE_BASE,
+                mem_size: 0x1000,
+                data,
+                executable: true,
+                writable: false,
+            }],
+            imports: Vec::new(),
+            exports: Vec::new(),
+            var_imports: Vec::new(),
+            var_exports: Vec::new(),
+            tls_var_imports: vec![vitaslop_loader::TlsVarImport {
+                library_nid: 0x2222,
+                var_nid: 0xaaa,
+                blob_ptr: IMAGE_BASE + 0x100,
+            }],
+            tls_var_exports: Vec::new(),
+            stop_entry: IMAGE_BASE + 0x21,
+            exidx_top: IMAGE_BASE + 0x80,
+            exidx_bottom: IMAGE_BASE + 0x90,
+            extab_top: IMAGE_BASE + 0xa0,
+            extab_bottom: IMAGE_BASE + 0xb0,
+            relocations: Vec::new(),
+            init_pointers: Vec::new(),
+            code_pointers: Vec::new(),
+            arm_code_pointers: Vec::new(),
+            tls_vaddr: if tls_memsz == 0 { 0 } else { IMAGE_BASE + 0x300 },
+            tls_filesz: tls_memsz.min(8),
+            tls_memsz,
+        }
+    }
+
+    /// TLS-variable imports dedup by (library, NID) into the diagnostic list,
+    /// poison-bind every site (never resolve), and each loaded module carries
+    /// its own TLS template and bounds at its placed addresses.
+    #[test]
+    fn tls_var_imports_dedup_and_poison_bind() {
+        let linked = link(vec![
+            synthetic_module("lib.suprx", 16),
+            synthetic_module("eboot.bin", 32),
+        ])
+        .expect("link");
+        assert_eq!(linked.tls_var_imports, vec![(0x2222, 0xaaa)]);
+        assert_eq!(linked.unresolved_var_imports, vec![(0x2222, 0xaaa)]);
+        let poison = unresolved_var_poison_addr(0);
+        let word = |at: u32| {
+            let off = at.wrapping_sub(IMAGE_BASE) as usize;
+            u32::from_le_bytes(linked.image[off..off + 4].try_into().unwrap())
+        };
+        // Both modules' sites name the same poison page.
+        assert_eq!(word(linked.loaded_modules[0].segments[0].0 + 0x40), poison);
+        assert_eq!(word(linked.loaded_modules[1].segments[0].0 + 0x40), poison);
+        // Per-module TLS and bounds ride along, shifted to the placed base.
+        let lib = &linked.loaded_modules[0];
+        assert_eq!((lib.tls_filesz, lib.tls_memsz), (8, 16));
+        assert_eq!(lib.tls_vaddr, lib.segments[0].0 + 0x300);
+        assert_eq!(lib.stop_entry, lib.segments[0].0 + 0x21);
+        assert_eq!(lib.exidx_top, lib.segments[0].0 + 0x80);
+        assert_eq!(lib.extab_bottom, lib.segments[0].0 + 0xb0);
+        let main = &linked.loaded_modules[1];
+        assert_eq!(main.tls_memsz, 32);
+        assert_eq!(linked.tls_template.2, 32, "only the main template drives TLS");
     }
 }

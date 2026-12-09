@@ -497,15 +497,19 @@ fn overlay(order: u8, dst: &str) -> FiosOverlay {
 #[test]
 fn fios_overlays_keep_order_and_per_thread_disable() {
     let mut f = FiosOverlays::default();
-    let a = f.add(overlay(5, "app0:a"));
-    let b = f.add(overlay(1, "app0:b"));
+    let a = f.add(overlay(5, "app0:a")).unwrap();
+    let b = f.add(overlay(1, "app0:b")).unwrap();
     let order = |f: &FiosOverlays| f.in_orders(0, 255).map(|o| o.id).collect::<Vec<_>>();
     assert_eq!(order(&f), vec![b, a]);
-    assert!(f.modify(b, overlay(9, "app0:b")));
+    assert_eq!(f.modify(b, overlay(9, "app0:b")), Ok(()));
     assert_eq!(order(&f), vec![a, b]);
     assert_eq!(f.in_orders(6, 9).map(|o| o.id).collect::<Vec<_>>(), vec![b]);
     assert_eq!(f.get(b).map(|o| o.order), Some(9));
-    assert!(f.remove(a) && !f.remove(a) && !f.modify(a, overlay(0, "x")));
+    assert!(f.remove(a) && !f.remove(a));
+    assert_eq!(
+        f.modify(a, overlay(0, "app0:x")),
+        Err(FiosOverlayModifyError::NotFound)
+    );
     assert!(!f.set_disabled_for(3, true) && f.set_disabled_for(3, true));
     assert!(f.disabled_for(3) && !f.disabled_for(4));
     assert!(f.set_disabled_for(3, false) && !f.disabled_for(3));

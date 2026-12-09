@@ -17,10 +17,10 @@ use yaxpeax_arm::armv7::{
     SIMDDataType, SIMDElement, SIMDSizeCode, ShiftStyle, VfpType,
 };
 
-use crate::Error;
+use crate::{DecodeGap, DecodeGapReason, Error};
 use crate::ir::{
-    Block, BinOp, ElemLane, FBinOp, FlagMask, Func, MemSize, NeonBin, NeonReg, NeonStmt, NeonType,
-    ParallelKind, ParallelLanes, ParallelOp, Stmt, Term, Value, VfpOp, VfpReg,
+    Block, BinOp, ElemLane, FBinOp, FlagMask, Func, HaltReason, MemSize, NeonBin, NeonReg,
+    NeonStmt, NeonType, ParallelKind, ParallelLanes, ParallelOp, Stmt, Term, Value, VfpOp, VfpReg,
 };
 
 /// What lowering records for a flag statement's observable set.
@@ -98,7 +98,7 @@ pub struct Discovered {
     /// the runtime lifts the function around them. That blind spot is expensive: two
     /// undecodable NEON instructions in one title's audio mixer truncated its inner loop,
     /// and the only visible symptom was a null dereference several calls away.
-    pub trap_leaders: Vec<u32>,
+    pub decode_gaps: Vec<DecodeGap>,
     /// Direct callees as `(address, thumb)`: the mode to decode each in. A `blx
     /// <label>` interworks, so a callee's mode is NOT always the caller's.
     pub callees: Vec<(u32, bool)>,
@@ -194,6 +194,22 @@ fn decode_at(
     inst.opcode = unprivileged_as_plain(inst.opcode);
     let len = if !thumb || inst.wide { 4 } else { 2 };
     Ok((inst, len))
+}
+
+/// The raw word at `addr` for a [`DecodeGap`]: four bytes little-endian,
+/// zero-padded past the image end, zero outside it.
+fn raw_word(code: &[u8], base: u32, addr: u32) -> u32 {
+    let off = addr.wrapping_sub(base) as usize;
+    let mut bytes = [0u8; 4];
+    if off < code.len() {
+        let n = (code.len() - off).min(4);
+        bytes[..n].copy_from_slice(&code[off..off + n]);
+    }
+    u32::from_le_bytes(bytes)
+}
+
+fn gap(code: &[u8], base: u32, addr: u32, reason: DecodeGapReason) -> DecodeGap {
+    DecodeGap { addr, raw: raw_word(code, base, addr), reason }
 }
 
 /// The UNPRIVILEGED loads and stores (`LDRT`, `STRT`, `LDRBT`, ...) as the plain access they are
@@ -1831,12 +1847,12 @@ fn discover_with(
     // Leaders whose first instruction failed to decode (a speculative target that ran
     // into data / an unlifted op). Pass 2 turns each into a single trapping block, so
     // one bad target does not stub the whole function. See the decode-failure arm.
-    let mut trap_leaders: BTreeSet<u32> = BTreeSet::new();
+    let mut trap_leaders: BTreeMap<u32, DecodeGap> = BTreeMap::new();
     // Instructions that DECODE but do not LOWER - a NEON or VFP encoding this transpiler
     // has no IR for yet. They trap exactly as a decode gap does, so they belong in the same
     // census; collected here and merged at the end rather than into `trap_leaders` mid-pass,
     // where the set is still being consulted to place trap blocks.
-    let mut lower_gaps: BTreeSet<u32> = BTreeSet::new();
+    let mut lower_gaps: BTreeMap<u32, DecodeGap> = BTreeMap::new();
     // Worklist carries IT state and the tracked register constants along fall-
     // through (a fresh, all-unknown set at every branch target, which may have
     // multiple predecessors).
@@ -1898,7 +1914,9 @@ fn discover_with(
                 }
                 // Named like the lowering gaps below: a block that traps at its first
                 // instruction is otherwise a bare `unreachable` in a function that lifted.
-                if trap_leaders.insert(addr)
+                if trap_leaders
+                    .insert(addr, gap(code, base, addr, DecodeGapReason::Undecodable))
+                    .is_none()
                     && (std::env::var_os("VITASLOP_LOG").is_some() || std::env::var_os("RUST_LOG").is_some())
                 {
                     eprintln!("transpile: block {addr:#010x} in {entry:#010x} does not decode (it traps): {e:?}");
@@ -2240,7 +2258,7 @@ fn discover_with(
         // A leader whose first instruction failed to decode becomes a lone trapping
         // block, so a branch/switch that targets it stays well-formed (the target is
         // a real block) while executing it faults loudly.
-        if trap_leaders.contains(&addr) {
+        if trap_leaders.contains_key(&addr) {
             // A trap block runs no guest instructions, so it is billed nothing.
             blocks.push(Block { addr, stmts: Vec::new(), term: Term::Unreachable, arm_count: 0 });
             continue;
@@ -2265,7 +2283,7 @@ fn discover_with(
                 // branch to it stays well-formed and faults when taken. But the common
                 // way to reach one is not a branch - it is the PRECEDING INSTRUCTION
                 // falling through. That path used to land here, find nothing in
-                // `decoded`, and end the block with `Term::Halt`, which emits a plain
+                // `decoded`, and end the block with a walk-off halt, which emits a plain
                 // `return`. So the trap block was never jumped to at all, and the real
                 // behaviour was: run the block's valid prefix, then RETURN OUT OF THE
                 // FUNCTION with half its work done and its registers half-updated.
@@ -2277,15 +2295,15 @@ fn discover_with(
                 // anywhere naming the cause. It cost most of a session.
                 //
                 // A gap reached by fallthrough is exactly as unrunnable as one reached by
-                // a branch, so it gets the same answer. `Term::Halt` is kept for the
+                // a branch, so it gets the same answer. The walk-off halt is kept for the
                 // OTHER way to get here - walking off the end of the decoded region -
                 // because that is not a decode gap and has no trap leader.
-                if trap_leaders.contains(&cursor) {
+                if trap_leaders.contains_key(&cursor) {
                     break Term::Unreachable;
                 }
                 // Fell through to code that was never decoded (off image or
                 // unreachable): stop the function here.
-                break Term::Halt;
+                break Term::Halt(HaltReason::WalkOff);
             };
             // A table branch ends the block with a computed jump built from the table
             // recovered in pass 1. An unresolved one is a clean per-function failure.
@@ -2320,7 +2338,12 @@ fn discover_with(
                     }
                     // An unresolved table branch cannot be lowered. Strict: a clean
                     // per-function failure. Lenient: trap here so the rest lifts.
-                    None if isolate => break Term::Unreachable,
+                    None if isolate => {
+                        lower_gaps.entry(cursor).or_insert_with(|| {
+                            gap(code, base, cursor, DecodeGapReason::UnresolvedSwitch)
+                        });
+                        break Term::Unreachable;
+                    }
                     None => return Err(Error::Unsupported { addr: cursor, opcode: inst.opcode }),
                 }
             }
@@ -2340,7 +2363,16 @@ fn discover_with(
                         // Named with its instruction, under a named log filter: a trap in the
                         // middle of a run is otherwise a bare `unreachable` in a block that
                         // decodes fine, and which instruction to implement is the whole fix.
-                        if lower_gaps.insert(cursor)
+                        let reason = match &e {
+                            Error::Unsupported { opcode, .. } => {
+                                DecodeGapReason::Unsupported(format!("{opcode:?}"))
+                            }
+                            Error::Operand { .. } => DecodeGapReason::OperandShape,
+                            _ => DecodeGapReason::Undecodable,
+                        };
+                        if lower_gaps
+                            .insert(cursor, gap(code, base, cursor, reason))
+                            .is_none()
                             && (std::env::var_os("VITASLOP_LOG").is_some() || std::env::var_os("RUST_LOG").is_some())
                         {
                             eprintln!("transpile: {cursor:#010x} is not lowered (its block traps there): {e:?}");
@@ -2359,8 +2391,13 @@ fn discover_with(
                     Some(match t {
                         Term::Return => Term::ReturnIf { cond: *applied },
                         Term::Jump(t) => Term::Branch { cond: *applied, taken: t },
-                        // A conditional halt: the (guarded) effect is what halts.
-                        Term::Halt => Term::Fallthrough,
+                        // A conditional breakpoint traps only when its condition
+                        // holds; a conditional walk-off is a fall-through, as the
+                        // (guarded) effect is what halts.
+                        Term::Halt(HaltReason::Breakpoint) => {
+                            Term::HaltIf { cond: *applied, reason: HaltReason::Breakpoint }
+                        }
+                        Term::Halt(HaltReason::WalkOff) => Term::Fallthrough,
                         other => other,
                     })
                 }
@@ -2417,7 +2454,8 @@ fn discover_with(
                 Term::Fallthrough
                 | Term::Return
                 | Term::ReturnIf { .. }
-                | Term::Halt
+                | Term::Halt(_)
+                | Term::HaltIf { .. }
                 | Term::Unreachable => {}
             }
         }
@@ -2427,7 +2465,11 @@ fn discover_with(
             // `trap_leaders` made a run that reached one report `UnreachableCodeReached` at
             // an address that appeared in NO list the build printed - which is a whole
             // afternoon of looking for a decode failure that was never there.
-            trap_leaders.extend(missing.iter().copied());
+            for &addr in &missing {
+                trap_leaders
+                    .entry(addr)
+                    .or_insert_with(|| gap(code, base, addr, DecodeGapReason::MissingTarget));
+            }
             blocks.extend(
                 missing.iter().map(|&addr| Block {
                     addr,
@@ -2488,7 +2530,13 @@ fn discover_with(
     Ok(Discovered {
         end,
         func,
-        trap_leaders: trap_leaders.union(&lower_gaps).copied().collect(),
+        decode_gaps: {
+            let mut gaps = trap_leaders;
+            for (addr, g) in lower_gaps {
+                gaps.entry(addr).or_insert(g);
+            }
+            gaps.into_values().collect()
+        },
         callees: callees.into_iter().collect(),
         code_pointers: code_pointers.into_iter().collect(),
         arm_code_pointers: arm_code_pointers.into_iter().collect(),
@@ -2960,7 +3008,7 @@ fn lower_insn_inner(
         B => {
             let target = imports.resolve(branch_target(inst, addr, thumb).ok_or_else(err)?);
             if target == addr {
-                return Ok((vec![], Some(Term::Halt)));
+                return Ok((vec![], Some(Term::Halt(HaltReason::WalkOff))));
             }
             if cond == ConditionCode::AL {
                 // Tail call to an import stub/veneer: run the import, then return
@@ -3112,7 +3160,7 @@ fn lower_insn_inner(
         // a fault, so it ends the run here; the block terminates and the rest of
         // the function still translates.
         BKPT => {
-            return Ok((vec![], Some(Term::Halt)));
+            return Ok((vec![], Some(Term::Halt(HaltReason::Breakpoint))));
         }
         _ => {}
     }
@@ -5027,12 +5075,12 @@ fn neon_reg(op: &Operand) -> Option<NeonReg> {
 /// The element data type of a NEON operation (size, signedness, float-ness).
 fn neon_type(dt: SIMDDataType) -> NeonType {
     match dt {
-        SIMDDataType::Signed(b) => NeonType { bits: b, signed: true, float: false },
-        SIMDDataType::Unsigned(b) => NeonType { bits: b, signed: false, float: false },
-        SIMDDataType::Int(b) => NeonType { bits: b, signed: false, float: false },
-        SIMDDataType::Float(b) => NeonType { bits: b, signed: false, float: true },
-        SIMDDataType::Any(b) => NeonType { bits: b, signed: false, float: false },
-        SIMDDataType::Poly(b) => NeonType { bits: b, signed: false, float: false },
+        SIMDDataType::Signed(b) => NeonType { bits: b, signed: true, float: false, poly: false },
+        SIMDDataType::Unsigned(b) => NeonType { bits: b, signed: false, float: false, poly: false },
+        SIMDDataType::Int(b) => NeonType { bits: b, signed: false, float: false, poly: false },
+        SIMDDataType::Float(b) => NeonType { bits: b, signed: false, float: true, poly: false },
+        SIMDDataType::Any(b) => NeonType { bits: b, signed: false, float: false, poly: false },
+        SIMDDataType::Poly(b) => NeonType { bits: b, signed: false, float: false, poly: true },
     }
 }
 
@@ -5308,8 +5356,10 @@ fn neon_emittable(s: &NeonStmt) -> bool {
         }
     match s {
         NeonStmt::Bin { op, ty, .. } => match op {
-            // wasm has no `i8x16.mul` (but f32x4.mul is fine).
-            NeonBin::Mul => ty.float || ty.bits != 8,
+            // wasm has no `i8x16.mul`; the integer `.i8` form is built from
+            // widening multiplies in the emitter. Polynomial `.p8` is a
+            // different operation and stays refused.
+            NeonBin::Mul => !ty.poly && (ty.float || ty.bits == 8 || ty.bits == 16 || ty.bits == 32 || ty.bits == 64),
             // float min/max map straight to f32x4.min/max; wasm has no 64-bit
             // lanewise integer min/max.
             NeonBin::Max | NeonBin::Min => ty.float || ty.bits != 64,
@@ -5336,12 +5386,15 @@ fn neon_emittable(s: &NeonStmt) -> bool {
                 ty.bits != 64
             }
         }
-        NeonStmt::MulAcc { ty, .. } => ty.float || ty.bits != 8,
+        NeonStmt::MulAcc { ty, .. } => !ty.poly && (ty.float || ty.bits == 8 || ty.bits == 16 || ty.bits == 32 || ty.bits == 64),
         // by-scalar multiply is decoded only for 16/32-bit elements (f32 or integer), all of which
         // have a wasm lane-multiply; the 8-bit form does not exist in this encoding class.
         NeonStmt::MulScalar { ty, .. } => ty.float || ty.bits != 8,
         // The same lane extract as `MulScalar`, then `extmul_low`: 16- and 32-bit sources only.
         NeonStmt::WideMulScalar { ty, .. } => !ty.float && (ty.bits == 16 || ty.bits == 32),
+        // Polynomial long multiply is carry-less, not the integer widening
+        // multiply the emitter builds; refuse it rather than approximate.
+        NeonStmt::WideMul { ty, .. } => !ty.poly,
         // `extadd_pairwise` widens only 8->16 and 16->32.
         NeonStmt::PairLong { ty, .. } => ty.bits == 8 || ty.bits == 16,
         // The saturating abs/negate need a lanewise compare and negate, which wasm has for

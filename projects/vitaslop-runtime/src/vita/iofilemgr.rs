@@ -200,19 +200,20 @@ const STAT_MODE_REGULAR_READABLE: u32 = 0o20000 | 0o400 | 0o4;
 /// SceIoStat `st_attr` for a regular file: SCE_SO_IFREG.
 const STAT_ATTR_REGULAR: u32 = 0x0020;
 
-/// Fill the size-relevant fields of a guest SceIoStat: mark it a readable regular
-/// file and write the 64-bit size. The remaining fields (timestamps, private) are
-/// left untouched - a size query is all a title needs from these handlers, and the
-/// guest zeroes its stat buffer before the call. Shared by the by-path and by-fd
-/// stat handlers so both report a file identically.
+/// Fill a guest SceIoStat for a readable regular file of `size` bytes. The whole
+/// 88-byte struct is written (zeroed, then filled) so timestamps and private
+/// words never leak the caller's stale buffer back as file status. Shared by
+/// the by-path and by-fd stat handlers so both report a file identically.
 fn write_file_stat(ctx: &mut GuestCtx, stat_addr: u32, size: u64) {
     if stat_addr == 0 {
         return;
     }
-    ctx.write_u32(stat_addr, STAT_MODE_REGULAR_READABLE); // st_mode
-    ctx.write_u32(stat_addr + 4, STAT_ATTR_REGULAR); // st_attr
-    ctx.write_u32(stat_addr + STAT_SIZE_OFFSET, size as u32);
-    ctx.write_u32(stat_addr + STAT_SIZE_OFFSET + 4, (size >> 32) as u32);
+    let mut buf = [0u8; STAT_SIZE];
+    buf[0..4].copy_from_slice(&STAT_MODE_REGULAR_READABLE.to_le_bytes());
+    buf[4..8].copy_from_slice(&STAT_ATTR_REGULAR.to_le_bytes());
+    buf[STAT_SIZE_OFFSET as usize..STAT_SIZE_OFFSET as usize + 8]
+        .copy_from_slice(&size.to_le_bytes());
+    ctx.write_bytes(stat_addr, &buf);
 }
 
 /// SceUID sceIoOpen(const char *file, int flags, SceMode mode)
@@ -448,14 +449,7 @@ pub(super) fn io_getstat(ctx: &mut GuestCtx, st: &mut VitaState, file: Ptr, stat
         // save directory exists asks exactly this way. Reporting ENOENT for a real
         // directory sends it down the "create everything" path every boot.
         None if st.io_is_dir(&path) => {
-            let addr = stat.addr();
-            if addr != 0 {
-                ctx.write_u32(addr, STAT_MODE_DIR);
-                ctx.write_u32(addr + 4, STAT_ATTR_DIR);
-                ctx.write_u32(addr + STAT_SIZE_OFFSET, 0);
-                ctx.write_u32(addr + STAT_SIZE_OFFSET + 4, 0);
-                apply_stat_override(ctx, st, &path, addr);
-            }
+            write_dir_stat(ctx, st, stat.addr(), &path);
             0
         }
         None => {
@@ -491,6 +485,11 @@ pub(super) fn io_getstat_by_fd(ctx: &mut GuestCtx, st: &mut VitaState, fd: i32, 
     match st.io_size_fd(fd) {
         Some(size) => {
             write_file_stat(ctx, stat.addr(), size);
+            if stat.addr() != 0
+                && let Some(path) = st.io_fd_path(fd)
+            {
+                apply_stat_override(ctx, st, &path, stat.addr());
+            }
             0
         }
         None => EBADF,
@@ -533,6 +532,10 @@ pub(super) fn io_dread(ctx: &mut GuestCtx, st: &mut VitaState, fd: i32, dirent: 
 /// Takes a raw guest address rather than a `Ptr` because `Ptr` exists only inside a
 /// `#[hostcall]` body.
 pub(super) fn write_dirent(ctx: &mut GuestCtx, st: &mut VitaState, fd: i32, dirent: u32) -> i32 {
+    if dirent == 0 {
+        return EINVAL;
+    }
+    let dir_path = st.io_dir_path(fd);
     match st.io_dread(fd) {
         Some(Some(entry)) => {
             let mut buf = [0u8; DIRENT_SIZE];
@@ -547,6 +550,25 @@ pub(super) fn write_dirent(ctx: &mut GuestCtx, st: &mut VitaState, fd: i32, dire
             let name = entry.name.as_bytes();
             let n = name.len().min(255); // keep the trailing NUL
             buf[STAT_SIZE..STAT_SIZE + n].copy_from_slice(&name[..n]);
+            // The entry's stat carries the same chstat overrides a by-path
+            // stat of the entry would report.
+            if let Some(dir) = &dir_path {
+                let entry_path = format!("{}/{}", dir.trim_end_matches('/'), entry.name);
+                if let Some(over) = st.io_stat_override(&entry_path) {
+                    if let Some(mode) = over.mode {
+                        buf[0..4].copy_from_slice(&mode.to_le_bytes());
+                    }
+                    if let Some(attr) = over.attr {
+                        buf[4..8].copy_from_slice(&attr.to_le_bytes());
+                    }
+                    for (i, t) in over.times.iter().enumerate() {
+                        if let Some(t) = t {
+                            let at = STAT_CTIME_OFFSET as usize + i * 16;
+                            buf[at..at + 16].copy_from_slice(t);
+                        }
+                    }
+                }
+            }
             ctx.write_bytes(dirent, &buf);
             1
         }
@@ -555,13 +577,18 @@ pub(super) fn write_dirent(ctx: &mut GuestCtx, st: &mut VitaState, fd: i32, dire
     }
 }
 
-/// Write a directory's `SceIoStat` (mode/attr plus a zero size) at `addr`. Shared
+/// Write a directory's `SceIoStat` at `addr`: the whole 88-byte struct zeroed
+/// then filled, with any chstat overrides recorded for `path` applied. Shared
 /// with `SceFios2Kernel`'s `SceFiosNativeStat`, which is this same structure.
-pub(super) fn write_dir_stat(ctx: &mut GuestCtx, addr: u32) {
-    ctx.write_u32(addr, STAT_MODE_DIR);
-    ctx.write_u32(addr + 4, STAT_ATTR_DIR);
-    ctx.write_u32(addr + STAT_SIZE_OFFSET, 0);
-    ctx.write_u32(addr + STAT_SIZE_OFFSET + 4, 0);
+pub(super) fn write_dir_stat(ctx: &mut GuestCtx, st: &VitaState, addr: u32, path: &str) {
+    if addr == 0 {
+        return;
+    }
+    let mut buf = [0u8; STAT_SIZE];
+    buf[0..4].copy_from_slice(&STAT_MODE_DIR.to_le_bytes());
+    buf[4..8].copy_from_slice(&STAT_ATTR_DIR.to_le_bytes());
+    ctx.write_bytes(addr, &buf);
+    apply_stat_override(ctx, st, path, addr);
 }
 
 /// Read the `bits`-selected fields of a guest `SceIoStat` at `addr` into the override
@@ -684,6 +711,56 @@ pub(super) fn io_chstat_by_fd(
     }
 }
 
+/// Devices this filesystem actually serves, by mount name. A devctl naming
+/// anything else names a device that is not there.
+const KNOWN_DEVICES: [&str; 6] = ["app0", "ux0", "savedata0", "addcont0", "tty0", "host0"];
+
+/// How a `sceIoDevctl` call classifies before any command dispatch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DevctlClass {
+    /// Null or empty device name.
+    Invalid,
+    /// A device this filesystem does not serve.
+    UnknownDevice,
+    /// A real device; the command itself is what is not implemented.
+    UnknownCommand,
+}
+
+/// Classify a devctl device name (`None` for a null pointer). The mount colon
+/// and a trailing slash are spelling, not part of the name.
+fn classify_devctl(dev: Option<&str>) -> DevctlClass {
+    let Some(dev) = dev else {
+        return DevctlClass::Invalid;
+    };
+    let name = dev.trim_end_matches('/').trim_end_matches(':');
+    if name.is_empty() {
+        DevctlClass::Invalid
+    } else if KNOWN_DEVICES.iter().any(|d| d.eq_ignore_ascii_case(name)) {
+        DevctlClass::UnknownCommand
+    } else {
+        DevctlClass::UnknownDevice
+    }
+}
+
+/// How a `sceIoIoctl` call classifies before any command dispatch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IoctlClass {
+    /// The descriptor names nothing live.
+    BadFd,
+    /// A real descriptor; the command itself is what is not implemented.
+    UnknownCommand,
+}
+
+/// Classify an ioctl by whether its descriptor resolved to a live file,
+/// directory, console or standard stream.
+fn classify_ioctl(fd_known: bool) -> IoctlClass {
+    if fd_known {
+        IoctlClass::UnknownCommand
+    } else {
+        IoctlClass::BadFd
+    }
+}
+
 /// int sceIoDevctl(const char *devname, int cmd, void *arg, SceSize arglen,
 ///                 void *bufp, SceSize buflen)
 ///
@@ -692,37 +769,59 @@ pub(super) fn io_chstat_by_fd(
 /// per-device command set, and the user-mode command numbers are not published in
 /// vita-headers or the wiki.
 ///
-/// So this is a real dispatch with no commands in it yet, and an unknown command
-/// STOPS THE RUN naming the device and command rather than returning a plausible
-/// success. That is the same rule the unimplemented-NID path follows and for the same
-/// reason: a fabricated answer to "how much space is free" or "is a card inserted"
-/// sends the title down a branch on a false premise, and the failure then surfaces
-/// somewhere with no connection to this call.
+/// The validation tier still answers honestly: a null/empty name is `EINVAL`
+/// and a device this filesystem does not serve is `ENODEV`. Only a real device
+/// with an unknown command STOPS THE RUN naming the device and command rather
+/// than returning a plausible success. That is the same rule the
+/// unimplemented-NID path follows and for the same reason: a fabricated answer
+/// to "how much space is free" or "is a card inserted" sends the title down a
+/// branch on a false premise, and the failure then surfaces somewhere with no
+/// connection to this call.
 pub(super) fn io_devctl(ctx: &mut GuestCtx, _st: &mut VitaState) -> SvcOutcome {
-    let dev = read_cstr(ctx, ctx.arg(0));
+    let dev_ptr = ctx.arg(0);
     let cmd = ctx.arg(1);
-    SvcOutcome::Fatal(format!(
-        "sceIoDevctl: device {dev:?} command {cmd:#x} is not implemented - no user-mode \
-         devctl command set is published, so implement this command against what the \
-         title does with the result (no silent stub)"
-    ))
+    let (arg, arglen, bufp, buflen) = (ctx.arg(2), ctx.arg(3), ctx.arg(4), ctx.arg(5));
+    let dev = (dev_ptr != 0).then(|| read_cstr(ctx, dev_ptr));
+    match classify_devctl(dev.as_deref()) {
+        DevctlClass::Invalid => {
+            ctx.ret(EINVAL as u32);
+            SvcOutcome::Continue
+        }
+        DevctlClass::UnknownDevice => {
+            ctx.ret(ENODEV as u32);
+            SvcOutcome::Continue
+        }
+        DevctlClass::UnknownCommand => SvcOutcome::Fatal(format!(
+            "sceIoDevctl: device {:?} command {cmd:#x} arg {arg:#x} arglen {arglen}              bufp {bufp:#x} buflen {buflen} is not implemented - no user-mode              devctl command set is published, so implement this command against what the              title does with the result (no silent stub)",
+            dev.as_deref().unwrap_or_default()
+        )),
+    }
 }
 
 /// int sceIoIoctl(SceUID fd, int cmd, void *argp, SceSize arglen, void *bufp,
 ///                SceSize buflen)
 ///
-/// The by-descriptor counterpart of [`io_devctl`], with the same reasoning: a real
-/// dispatch, no commands published, and an unknown one stops the run naming the
-/// descriptor's file and the command.
+/// The by-descriptor counterpart of [`io_devctl`], with the same reasoning: a
+/// bad descriptor is `EBADF`, and only a real descriptor (file, directory,
+/// console or standard stream) with an unknown command stops the run naming
+/// the descriptor's path and the command.
 pub(super) fn io_ioctl(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
     let fd = ctx.arg(0) as i32;
     let cmd = ctx.arg(1);
-    let known = st.io_size_fd(fd).is_some();
-    SvcOutcome::Fatal(format!(
-        "sceIoIoctl: fd {fd} ({}) command {cmd:#x} is not implemented - implement this \
-         command against what the title does with the result (no silent stub)",
-        if known { "open" } else { "not open" }
-    ))
+    let (argp, arglen, bufp, buflen) = (ctx.arg(2), ctx.arg(3), ctx.arg(4), ctx.arg(5));
+    let described = st.io_fd_description(fd);
+    match classify_ioctl(described.is_some()) {
+        IoctlClass::BadFd => {
+            ctx.ret(EBADF as u32);
+            SvcOutcome::Continue
+        }
+        IoctlClass::UnknownCommand => {
+            let (kind, path) = described.unwrap_or(("?", "?".into()));
+            SvcOutcome::Fatal(format!(
+                "sceIoIoctl: fd {fd} ({kind} {path:?}) command {cmd:#x} argp {argp:#x}                  arglen {arglen} bufp {bufp:#x} buflen {buflen} is not implemented -                  implement this command against what the title does with the result                  (no silent stub)"
+            ))
+        }
+    }
 }
 
 /// int sceIoSync(const char *devname, unsigned int flag)
@@ -753,10 +852,187 @@ pub(super) fn io_sync_by_fd(st: &mut VitaState, fd: i32, _flag: i32) -> i32 {
 /// Bad file descriptor / no such file, as SCE returns negative on IO failure.
 const EBADF: i32 = 0x8001_0009u32 as i32;
 const ENOENT: i32 = 0x8001_0002u32 as i32;
+/// `SCE_ERROR_ERRNO_EINVAL` (errno 22).
+const EINVAL: i32 = 0x8001_0016u32 as i32;
+/// `SCE_ERROR_ERRNO_ENODEV` (errno 19, as `SCE_NET_ENODEV` in the headers).
+const ENODEV: i32 = 0x8001_0013u32 as i32;
 
 /// Read a bounded NUL-terminated path string from guest memory.
 pub(super) fn read_cstr(ctx: &GuestCtx, addr: u32) -> String {
     let bytes = ctx.read_bytes(addr, MAX_PATH);
     let n = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..n]).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host_calls::{FileStatOverride, SliceMemory, VFP_ARG_COUNT};
+    use crate::world::DeterministicWorld;
+
+    fn state() -> VitaState {
+        VitaState::new(0, 64, Box::new(DeterministicWorld::default()))
+    }
+
+    // Run `f` against a fresh guest context over `mem`, with `regs` preset.
+    fn with_ctx<R>(
+        regs: &mut [u32; 16],
+        mem: &mut [u8],
+        f: impl FnOnce(&mut GuestCtx) -> R,
+    ) -> R {
+        let mut vfp = [0u32; VFP_ARG_COUNT];
+        let mut slice = SliceMemory(mem);
+        let mut ctx = GuestCtx::new(regs, &mut vfp, &mut slice, 0);
+        f(&mut ctx)
+    }
+
+    #[test]
+    fn devctl_and_ioctl_classification() {
+        assert_eq!(classify_devctl(None), DevctlClass::Invalid);
+        assert_eq!(classify_devctl(Some("")), DevctlClass::Invalid);
+        assert_eq!(classify_devctl(Some(":")), DevctlClass::Invalid);
+        assert_eq!(classify_devctl(Some("ux0:")), DevctlClass::UnknownCommand);
+        assert_eq!(classify_devctl(Some("UX0")), DevctlClass::UnknownCommand);
+        assert_eq!(
+            classify_devctl(Some("savedata0:/")),
+            DevctlClass::UnknownCommand
+        );
+        assert_eq!(classify_devctl(Some("nope0:")), DevctlClass::UnknownDevice);
+        assert_eq!(classify_ioctl(false), IoctlClass::BadFd);
+        assert_eq!(classify_ioctl(true), IoctlClass::UnknownCommand);
+    }
+
+    #[test]
+    fn devctl_validation_tier_returns_errnos_and_fatal_names_lengths() {
+        let mut st = state();
+        let mut mem = vec![0u8; 4096];
+        mem[100..105].copy_from_slice(b"ux0:\0");
+        mem[200..206].copy_from_slice(b"nope0\0");
+        // Stack args (arg4, arg5) at sp=2048.
+        mem[2048..2052].copy_from_slice(&300u32.to_le_bytes());
+        mem[2052..2056].copy_from_slice(&44u32.to_le_bytes());
+        let run = |st: &mut VitaState, mem: &mut [u8], dev: u32| {
+            let mut regs = [0u32; 16];
+            regs[0] = dev;
+            regs[1] = 0x1234;
+            regs[3] = 7; // arglen
+            regs[13] = 2048;
+            let out = with_ctx(&mut regs, mem, |ctx| io_devctl(ctx, st));
+            (out, regs[0] as i32)
+        };
+        let (out, ret) = run(&mut st, &mut mem, 0);
+        assert!(matches!(out, SvcOutcome::Continue) && ret == EINVAL);
+        let (out, ret) = run(&mut st, &mut mem, 200);
+        assert!(matches!(out, SvcOutcome::Continue) && ret == ENODEV);
+        let (out, _) = run(&mut st, &mut mem, 100);
+        match out {
+            SvcOutcome::Fatal(msg) => {
+                assert!(
+                    msg.contains("ux0:") && msg.contains("arglen 7") && msg.contains("buflen 44"),
+                    "{msg}"
+                );
+            }
+            _ => panic!("a real device with an unknown command must stop the run"),
+        }
+    }
+
+    #[test]
+    fn ioctl_bad_fd_is_ebadf_and_real_descriptors_are_fatal() {
+        let mut st = state();
+        st.add_file("ux0:data/file", b"x".to_vec());
+        let file_fd = st.io_open("ux0:data/file", 1);
+        let dir_fd = st.io_dopen("ux0:data");
+        let console_fd = st.io_open("tty0:", 2);
+        assert!(file_fd >= 3 && dir_fd >= 3 && console_fd >= 3);
+        let mut mem = vec![0u8; 4096];
+        mem[2052..2056].copy_from_slice(&9u32.to_le_bytes());
+        let run = |st: &mut VitaState, mem: &mut [u8], fd: i32| {
+            let mut regs = [0u32; 16];
+            regs[0] = fd as u32;
+            regs[1] = 0x55;
+            regs[3] = 3; // arglen
+            regs[13] = 2048;
+            let out = with_ctx(&mut regs, mem, |ctx| io_ioctl(ctx, st));
+            (out, regs[0] as i32)
+        };
+        let (out, ret) = run(&mut st, &mut mem, 999);
+        assert!(matches!(out, SvcOutcome::Continue) && ret == EBADF);
+        for (fd, needle) in [
+            (file_fd, "file"),
+            (dir_fd, "directory"),
+            (console_fd, "console"),
+            (1, "stdout"),
+        ] {
+            let (out, _) = run(&mut st, &mut mem, fd);
+            match out {
+                SvcOutcome::Fatal(msg) => {
+                    assert!(
+                        msg.contains(needle)
+                            && msg.contains("arglen 3")
+                            && msg.contains("buflen 9"),
+                        "{msg}"
+                    );
+                }
+                _ => panic!("fd {fd} ({needle}) must reach the unknown-command tier"),
+            }
+        }
+    }
+
+    #[test]
+    fn file_and_dir_stats_zero_the_whole_struct_and_apply_overrides() {
+        let mut st = state();
+        st.add_file("ux0:data/file", b"12345".to_vec());
+        let over = FileStatOverride {
+            mode: Some(0x1234),
+            attr: Some(0x5678),
+            times: [None, None, Some([7u8; 16])],
+        };
+        assert_eq!(st.io_chstat("ux0:data/file", over.clone()), 0);
+        assert_eq!(st.io_chstat("ux0:data", over), 0);
+        let fd = st.io_open("ux0:data/file", 1);
+        let mut mem = vec![0xAAu8; 4096];
+        // By-fd stat: zeroed tail, override mode/attr/mtime.
+        let mut regs = [0u32; 16];
+        regs[0] = fd as u32;
+        regs[1] = 100;
+        with_ctx(&mut regs, &mut mem, |ctx| io_getstat_by_fd(ctx, &mut st));
+        assert_eq!(regs[0], 0);
+        assert_eq!(&mem[100..104], &0x1234u32.to_le_bytes());
+        assert_eq!(&mem[104..108], &0x5678u32.to_le_bytes());
+        assert_eq!(&mem[108..116], &5u64.to_le_bytes());
+        assert!(mem[116..148].iter().all(|&b| b == 0), "ctime/atime zeroed");
+        assert!(mem[148..164].iter().all(|&b| b == 7), "mtime override");
+        assert!(mem[164..188].iter().all(|&b| b == 0), "private zeroed");
+        // Directory stat: same zeroing and overrides.
+        let mut regs = [0u32; 16];
+        with_ctx(&mut regs, &mut mem, |ctx| {
+            write_dir_stat(ctx, &st, 300, "ux0:data")
+        });
+        assert_eq!(&mem[300..304], &0x1234u32.to_le_bytes());
+        assert!(mem[316..348].iter().all(|&b| b == 0));
+        assert!(mem[348..364].iter().all(|&b| b == 7));
+        assert!(mem[364..388].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn dirent_null_out_param_does_not_consume_an_entry() {
+        let mut st = state();
+        st.add_file("ux0:data/file", b"x".to_vec());
+        let over = FileStatOverride {
+            mode: Some(0x4321),
+            attr: None,
+            times: [None, None, None],
+        };
+        assert_eq!(st.io_chstat("ux0:data/file", over), 0);
+        let fd = st.io_dopen("ux0:data");
+        let mut mem = vec![0xAAu8; 4096];
+        let mut regs = [0u32; 16];
+        let ret = with_ctx(&mut regs, &mut mem, |ctx| write_dirent(ctx, &mut st, fd, 0));
+        assert_eq!(ret, EINVAL);
+        // The entry is still there, with its chstat override applied.
+        let ret = with_ctx(&mut regs, &mut mem, |ctx| write_dirent(ctx, &mut st, fd, 100));
+        assert_eq!(ret, 1);
+        assert_eq!(&mem[100..104], &0x4321u32.to_le_bytes());
+        assert_eq!(&mem[100 + STAT_SIZE..100 + STAT_SIZE + 4], b"file");
+    }
 }

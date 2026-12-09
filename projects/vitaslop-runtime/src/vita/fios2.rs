@@ -21,7 +21,7 @@
 //! (the caller reads a size or a name out of the wrong offset), which is why it is
 //! worth taking rather than refusing the calls.
 
-use crate::host_calls::{FiosOverlay, GuestCtx};
+use crate::host_calls::{FiosOverlay, FiosOverlayModifyError, GuestCtx};
 use crate::hostcall;
 
 use super::iofilemgr::read_cstr;
@@ -46,6 +46,8 @@ const ORDER_MAX: u8 = u8::MAX;
 const EINVAL: i32 = 0x8001_0016u32 as i32;
 const ENOENT: i32 = 0x8001_0002u32 as i32;
 const EBADF: i32 = 0x8001_0009u32 as i32;
+/// `SCE_ERROR_ERRNO_ENAMETOOLONG` (errno 36).
+const ENAMETOOLONG: i32 = 0x8001_0024u32 as i32;
 
 /// Read a guest `SceFiosOverlay` into the decoded record the registry holds.
 ///
@@ -117,12 +119,16 @@ pub(super) fn overlay_add(
             "fios overlay add kind {} order {} {:?} -> {:?}",
             rec.kind, rec.order, rec.dst, rec.src
         );
-        let id = st.fios_overlay_add(rec);
-        st.journal(|| format!("{line} = id {id}"));
-        if !out_id.is_null() {
-            ctx.write_u32(out_id.addr(), id as u32);
+        match st.fios_overlay_add(rec) {
+            Some(id) => {
+                st.journal(|| format!("{line} = id {id}"));
+                if !out_id.is_null() {
+                    ctx.write_u32(out_id.addr(), id as u32);
+                }
+                0
+            }
+            None => EINVAL,
         }
-        0
     }
 }
 
@@ -148,12 +154,16 @@ pub(super) fn overlay_add_for_process(
             "fios overlay add kind {} order {} {:?} -> {:?}",
             rec.kind, rec.order, rec.dst, rec.src
         );
-        let id = st.fios_overlay_add(rec);
-        st.journal(|| format!("{line} = id {id}"));
-        if !out_id.is_null() {
-            ctx.write_u32(out_id.addr(), id as u32);
+        match st.fios_overlay_add(rec) {
+            Some(id) => {
+                st.journal(|| format!("{line} = id {id}"));
+                if !out_id.is_null() {
+                    ctx.write_u32(out_id.addr(), id as u32);
+                }
+                0
+            }
+            None => EINVAL,
         }
-        0
     }
 }
 
@@ -216,10 +226,10 @@ pub(super) fn overlay_modify(
         EINVAL
     } else {
         let rec = read_overlay(ctx, new_value.addr());
-        if st.fios_overlay_modify(id, rec) {
-            0
-        } else {
-            ENOENT
+        match st.fios_overlay_modify(id, rec) {
+            Ok(()) => 0,
+            Err(FiosOverlayModifyError::NotFound) => ENOENT,
+            Err(FiosOverlayModifyError::Invalid) => EINVAL,
         }
     }
 }
@@ -236,10 +246,12 @@ pub(super) fn overlay_modify_for_process(
 ) -> i32 {
     if !is_own_process(target) || new_value.is_null() {
         EINVAL
-    } else if st.fios_overlay_modify(id, read_overlay(ctx, new_value.addr())) {
-        0
     } else {
-        ENOENT
+        match st.fios_overlay_modify(id, read_overlay(ctx, new_value.addr())) {
+            Ok(()) => 0,
+            Err(FiosOverlayModifyError::NotFound) => ENOENT,
+            Err(FiosOverlayModifyError::Invalid) => EINVAL,
+        }
     }
 }
 
@@ -291,15 +303,17 @@ pub(super) fn overlay_get_list(
     if !is_own_process(pid) || args.is_null() {
         EINVAL
     } else {
-        let ids = st.fios_overlay_ids(min_order as u8, max_order as u8);
         let out = ctx.read_u32(args.addr() + GET_LIST_OUT_IDS);
         let capacity = ctx.read_u32(args.addr() + GET_LIST_CAPACITY) as usize;
-        if out != 0 {
+        if out == 0 && capacity > 0 {
+            EINVAL
+        } else {
+            let ids = st.fios_overlay_ids(min_order as u8, max_order as u8);
             for (i, id) in ids.iter().take(capacity).enumerate() {
                 ctx.write_u32(out + i as u32 * 4, *id as u32);
             }
+            ids.len() as i32
         }
-        ids.len() as i32
     }
 }
 
@@ -353,22 +367,17 @@ fn write_resolved(ctx: &mut GuestCtx, args: u32, resolved: &str) -> i32 {
     write_resolved_to(ctx, out, max, resolved)
 }
 
-/// Write a resolved path into `out` (`max` bytes, 0 = unstated), NUL-terminated.
+/// Write a resolved path into `out` (`max` bytes including the NUL),
+/// NUL-terminated. A zero `max` names no buffer at all, and a path that does
+/// not fit is an error rather than a truncation: a truncated path opens a
+/// different file than the one that was resolved.
 fn write_resolved_to(ctx: &mut GuestCtx, out: u32, max: u32, resolved: &str) -> i32 {
-    let max = max as usize;
-    // A caller that passes no length still passes a buffer; the overlay path size is
-    // the interface's own bound and the only defensible cap in that case.
-    let max = if max == 0 {
-        OVERLAY_PATH_SIZE as usize
-    } else {
-        max
-    };
-    if out == 0 {
+    if out == 0 || max == 0 {
         EINVAL
+    } else if resolved.len() + 1 > max as usize {
+        ENAMETOOLONG
     } else {
-        let bytes = resolved.as_bytes();
-        let n = bytes.len().min(max - 1);
-        let mut buf = bytes[..n].to_vec();
+        let mut buf = resolved.as_bytes().to_vec();
         buf.push(0);
         ctx.write_bytes(out, &buf);
         0
@@ -382,11 +391,12 @@ fn write_resolved_to(ctx: &mut GuestCtx, out: u32, max: u32, resolved: &str) -> 
 /// should actually see. This is the call the whole layer exists for: FIOS2's user
 /// half resolves here and then opens the result with ordinary `sceIo*`.
 ///
-/// `resolve_flag`'s bit meanings are not published. Resolution here does not consult
-/// it, and that is a deliberate limit rather than an oversight: the flag can only
-/// select among behaviours (a read-vs-write resolve is the obvious candidate), and
-/// every overlay type resolves reads and writes to the same place except `WRITABLE`,
-/// whose difference shows up at open time and not here.
+/// `resolve_flag`'s bit meanings are not published, so it is not consulted and
+/// every guest resolve is a READ resolve. That is a deliberate limit: guessing
+/// which bit means "for writing" could send reads into a writable overlay's
+/// `src` before anything is written there. The write intent exists internally
+/// (`VitaState::fios_resolve_with_intent`) for a caller that knows it is
+/// resolving a write; this surface does not claim to know.
 #[hostcall]
 pub(super) fn overlay_resolve_sync(
     ctx: &mut GuestCtx,
@@ -580,7 +590,7 @@ pub(super) fn dh_open_sync(
     from_order: u32,
     args: Ptr,
 ) -> i32 {
-    if path.is_null() {
+    if path.is_null() || out_dh.is_null() {
         EINVAL
     } else {
         let to_order = if args.is_null() {
@@ -594,9 +604,7 @@ pub(super) fn dh_open_sync(
         if dh < 0 {
             dh
         } else {
-            if !out_dh.is_null() {
-                ctx.write_u32(out_dh.addr(), dh as u32);
-            }
+            ctx.write_u32(out_dh.addr(), dh as u32);
             0
         }
     }
@@ -610,7 +618,11 @@ pub(super) fn dh_open_sync(
 /// this module's header for why.
 #[hostcall]
 pub(super) fn dh_read_sync(ctx: &mut GuestCtx, st: &mut VitaState, dh: i32, out_entry: Ptr) -> i32 {
-    super::iofilemgr::write_dirent(ctx, st, dh, out_entry.addr())
+    if out_entry.is_null() {
+        EINVAL
+    } else {
+        super::iofilemgr::write_dirent(ctx, st, dh, out_entry.addr())
+    }
 }
 
 /// int _sceFiosKernelOverlayDHStatSync(SceFiosKernelOverlayDH dh,
@@ -620,13 +632,13 @@ pub(super) fn dh_read_sync(ctx: &mut GuestCtx, st: &mut VitaState, dh: i32, out_
 /// platform's `SceIoStat` - see this module's header.
 #[hostcall]
 pub(super) fn dh_stat_sync(ctx: &mut GuestCtx, st: &mut VitaState, dh: i32, out_stat: Ptr) -> i32 {
-    if !st.io_dir_is_open(dh) {
-        EBADF
-    } else if out_stat.is_null() {
-        EINVAL
-    } else {
-        super::iofilemgr::write_dir_stat(ctx, out_stat.addr());
-        0
+    match st.io_dir_path(dh) {
+        None => EBADF,
+        Some(_) if out_stat.is_null() => EINVAL,
+        Some(path) => {
+            super::iofilemgr::write_dir_stat(ctx, st, out_stat.addr(), &path);
+            0
+        }
     }
 }
 
@@ -672,7 +684,24 @@ pub(super) fn dh_close_sync(st: &mut VitaState, dh: i32) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::recommended_scheduler;
+    use super::*;
+    use crate::host_calls::{SliceMemory, VFP_ARG_COUNT, VitaState};
+    use crate::world::DeterministicWorld;
+
+    fn state() -> VitaState {
+        VitaState::new(0, 64, Box::new(DeterministicWorld::default()))
+    }
+
+    fn with_ctx<R>(
+        regs: &mut [u32; 16],
+        mem: &mut [u8],
+        f: impl FnOnce(&mut GuestCtx) -> R,
+    ) -> R {
+        let mut vfp = [0u32; VFP_ARG_COUNT];
+        let mut slice = SliceMemory(mem);
+        let mut ctx = GuestCtx::new(regs, &mut vfp, &mut slice, 0);
+        f(&mut ctx)
+    }
 
     #[test]
     fn recommended_scheduler_is_the_return_value() {
@@ -680,5 +709,79 @@ mod tests {
         assert_eq!(recommended_scheduler(1, "host0:file"), 0);
         assert_eq!(recommended_scheduler(2, "app0:file"), 0);
         assert_eq!(recommended_scheduler(2, ""), 0);
+    }
+
+    #[test]
+    fn resolved_path_too_long_is_an_error_not_a_truncation() {
+        let mut mem = vec![0xAAu8; 256];
+        let mut regs = [0u32; 16];
+        let ret = with_ctx(&mut regs, &mut mem, |ctx| {
+            write_resolved_to(ctx, 100, 8, "ux0:overlay/file")
+        });
+        assert_eq!(ret, ENAMETOOLONG);
+        assert!(mem[100..108].iter().all(|&b| b == 0xAA), "nothing written");
+        let ret = with_ctx(&mut regs, &mut mem, |ctx| {
+            write_resolved_to(ctx, 100, 0, "ux0:x")
+        });
+        assert_eq!(ret, EINVAL, "max=0 names no buffer");
+        let ret = with_ctx(&mut regs, &mut mem, |ctx| {
+            write_resolved_to(ctx, 0, 64, "ux0:x")
+        });
+        assert_eq!(ret, EINVAL);
+        let ret = with_ctx(&mut regs, &mut mem, |ctx| {
+            write_resolved_to(ctx, 100, 6, "ux0:x")
+        });
+        assert_eq!(ret, 0);
+        assert_eq!(&mem[100..106], b"ux0:x\0");
+    }
+
+    #[test]
+    fn dh_open_null_out_param_does_not_open() {
+        let mut st = state();
+        st.add_file("ux0:data/file", b"x".to_vec());
+        let mut mem = vec![0u8; 4096];
+        mem[100..109].copy_from_slice(b"ux0:data\0");
+        let mut regs = [0u32; 16];
+        regs[1] = 100; // path; out_dh (r0) stays null
+        with_ctx(&mut regs, &mut mem, |ctx| dh_open_sync(ctx, &mut st));
+        assert_eq!(regs[0] as i32, EINVAL);
+        // A real open still works and lists the entry: nothing was consumed.
+        let mut regs = [0u32; 16];
+        regs[0] = 200;
+        regs[1] = 100;
+        with_ctx(&mut regs, &mut mem, |ctx| dh_open_sync(ctx, &mut st));
+        assert_eq!(regs[0], 0);
+        let dh = u32::from_le_bytes(mem[200..204].try_into().unwrap()) as i32;
+        assert!(dh >= 3);
+        // Null entry out-param does not consume the listing either.
+        let mut regs = [0u32; 16];
+        regs[0] = dh as u32;
+        with_ctx(&mut regs, &mut mem, |ctx| dh_read_sync(ctx, &mut st));
+        assert_eq!(regs[0] as i32, EINVAL);
+        let mut regs = [0u32; 16];
+        regs[0] = dh as u32;
+        regs[1] = 300;
+        with_ctx(&mut regs, &mut mem, |ctx| dh_read_sync(ctx, &mut st));
+        assert_eq!(regs[0], 1);
+    }
+
+    #[test]
+    fn get_list_null_array_with_capacity_is_einval() {
+        let mut st = state();
+        let mut mem = vec![0u8; 4096];
+        // Args block at 200: out array null, capacity 4 at +0x0C.
+        mem[212..216].copy_from_slice(&4u32.to_le_bytes());
+        let mut regs = [0u32; 16];
+        regs[2] = 255;
+        regs[3] = 200;
+        with_ctx(&mut regs, &mut mem, |ctx| overlay_get_list(ctx, &mut st));
+        assert_eq!(regs[0] as i32, EINVAL);
+        // Capacity zero with a null array is a count query, not an error.
+        mem[212..216].copy_from_slice(&0u32.to_le_bytes());
+        let mut regs = [0u32; 16];
+        regs[2] = 255;
+        regs[3] = 200;
+        with_ctx(&mut regs, &mut mem, |ctx| overlay_get_list(ctx, &mut st));
+        assert_eq!(regs[0], 0);
     }
 }

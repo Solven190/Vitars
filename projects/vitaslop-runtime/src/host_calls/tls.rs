@@ -33,7 +33,19 @@ pub(super) struct ThreadLocalStorage {
 
 impl ThreadLocalStorage {
     pub(super) fn set_template(&mut self, template: (u32, u32, u32)) {
-        self.template = template;
+        let (src, filesz, memsz) = template;
+        // The init image cannot be larger than the block it seeds: a template
+        // claiming so would copy past every thread's block. Clamp to the block
+        // size and say so, rather than trusting the module header.
+        if filesz > memsz {
+            tracing::error!(
+                target: "vitaslop::err",
+                "TLS template filesz {filesz} exceeds memsz {memsz}; clamped to the block size"
+            );
+            self.template = (src, memsz, memsz);
+        } else {
+            self.template = template;
+        }
     }
 
     /// `(source address, initialized byte count)` of the template's `.tdata` image.
@@ -51,8 +63,9 @@ impl ThreadLocalStorage {
         if let Some(&(_, base)) = self.bases.iter().find(|&&(t, _)| t == thid) {
             return base;
         }
-        // 8-byte aligned so a `__thread` double or 64-bit value in the block is aligned.
-        let base = galloc(memsz, 8);
+        // 16-byte aligned: the block holds whatever `__thread` variables the
+        // module declares, up to a NEON vector.
+        let base = galloc(memsz, 16);
         self.bases.push((thid, base));
         base
     }
@@ -62,9 +75,12 @@ impl ThreadLocalStorage {
         self.bases.push((thid, base));
     }
 
-    /// Forget thread `thid`'s binding; the block itself may still be another thread's.
+    /// Forget thread `thid`'s binding and its key-slot array; the block itself
+    /// may still be another thread's. Dropping the slots matters when a thread
+    /// id is reused: the new thread must not inherit the old one's slot values.
     pub(super) fn forget_thread(&mut self, thid: i32) {
         self.bases.retain(|&(t, _)| t != thid);
+        self.slots.retain(|&(t, _)| t != thid);
     }
 
     /// `(thread pointer, init image source, bytes to copy)` for instantiating thread `thid`:
