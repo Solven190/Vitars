@@ -658,6 +658,7 @@ pub(crate) trait SmpOps<H>: Send {
     fn arm_report(&self) -> u64;
     fn report(&self) -> String;
     fn run_frames(&mut self, target: u64) -> RunReport;
+    fn run_frames_interruptible(&mut self, target: u64, interrupt: &dyn Fn() -> bool) -> RunReport;
     fn pause_guest(&mut self);
     fn resume_guest(&mut self);
     fn frame_advance_us(&self, frame: u64) -> Option<u64>;
@@ -1613,7 +1614,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     }
 
     /// Like [`run_frames`](Self::run_frames), checking `interrupt` between rounds
-    /// on the cooperative engine. The parallel engine is frame-gated instead.
+    /// on the cooperative engine and between frame-gate waits on the parallel
+    /// engine, which has no round cap to check against.
     pub fn run_frames_interruptible(
         &mut self,
         max_frames: u64,
@@ -1622,7 +1624,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     ) -> RunReport {
         match &mut self.inner {
             Inner::Baton(b) => b.run_frames_interruptible(max_frames, max_rounds, interrupt),
-            Inner::Smp(s) => s.run_frames(max_frames),
+            Inner::Smp(s) => s.run_frames_interruptible(max_frames, &interrupt),
         }
     }
 }

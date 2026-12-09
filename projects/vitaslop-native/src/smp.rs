@@ -1450,6 +1450,18 @@ impl SmpRun {
     /// the guest builds the next frame while this one is presented, and stops (preempted at
     /// that flip) only if it gets a whole frame ahead.
     pub fn run_frames(&mut self, target: u64) -> RunReport {
+        self.run_frames_interruptible(target, &|| false)
+    }
+
+    /// [`Self::run_frames`] that also returns [`RunReport::RoundLimit`] when
+    /// `interrupt` fires before the target flips, so a front end's pause, stop
+    /// or wall-clock budget is not held until the next frame. The gate already
+    /// opened bounds the guest to that frame; the next call resumes the wait.
+    pub fn run_frames_interruptible(
+        &mut self,
+        target: u64,
+        interrupt: &dyn Fn() -> bool,
+    ) -> RunReport {
         let ahead = u64::from(overlap());
         {
             let mut st = self.sh.state.lock().unwrap();
@@ -1503,6 +1515,9 @@ impl SmpRun {
                         _ => continue,
                     }
                 }
+            }
+            if interrupt() {
+                return RunReport::RoundLimit;
             }
             self.sh.bells[0].wait(bell, timeout);
         }
@@ -1578,6 +1593,9 @@ impl crate::threaded::SmpOps<VitaEnv> for SmpRun {
     }
     fn run_frames(&mut self, target: u64) -> RunReport {
         SmpRun::run_frames(self, target)
+    }
+    fn run_frames_interruptible(&mut self, target: u64, interrupt: &dyn Fn() -> bool) -> RunReport {
+        SmpRun::run_frames_interruptible(self, target, interrupt)
     }
     fn pause_guest(&mut self) {
         SmpRun::pause_guest(self)
