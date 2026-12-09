@@ -184,16 +184,22 @@ struct ThreadData<H: ImportDispatch + Send + 'static> {
 /// Compile stack size.
 const COMPILE_STACK: usize = 256 * 1024 * 1024;
 
-/// Compile on a large-stack thread.
+/// Compile on a large-stack thread. Wasmtime validates while compiling, so a
+/// standalone validation pass runs only on failure, for its precise error.
 fn compile_module(engine: &Engine, wasm: Vec<u8>) -> Result<Module, RunError> {
     let engine = engine.clone();
     let handle = std::thread::Builder::new()
         .name("vitaslop-compile".to_string())
         .stack_size(COMPILE_STACK)
-        .spawn(move || Module::from_binary(&engine, &wasm))
+        .spawn(move || {
+            Module::from_binary(&engine, &wasm).map_err(|e| match wasmparser::validate(&wasm) {
+                Err(v) => format!("invalid module: {v}"),
+                Ok(_) => e.to_string(),
+            })
+        })
         .map_err(|e| RunError::Wasm(format!("compile thread: {e}")))?;
     match handle.join() {
-        Ok(result) => result.map_err(|e| RunError::Wasm(e.to_string())),
+        Ok(result) => result.map_err(RunError::Wasm),
         Err(_) => Err(RunError::Wasm("compile thread panicked".to_string())),
     }
 }
@@ -1179,9 +1185,6 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
                 p.lost_to[transpiler::promote::Ender::Exit as usize],
             );
         }
-        Self::log_compile_memory("validating the wasm module");
-        wasmparser::validate(&built.artifact.wasm)
-            .map_err(|e| RunError::Wasm(format!("invalid module: {e}")))?;
         // The layout by move, and `built` dropped before the compile: only the layout
         // numbers are needed after it, and the artifact's function table (an export
         // string per function) should not sit resident through Cranelift.
@@ -1203,7 +1206,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         let t_compiled = std::time::Instant::now();
         tracing::info!(
             target: "vitaslop::status",
-            "boot: transpile {:.0} ms, validate + Cranelift compile {:.0} ms",
+            "boot: transpile {:.0} ms, Cranelift compile {:.0} ms",
             (t_transpiled - t_boot).as_secs_f64() * 1000.0,
             (t_compiled - t_transpiled).as_secs_f64() * 1000.0
         );
@@ -3791,6 +3794,21 @@ pub static HOST_CALL_WAIT: LockWait =
 mod tests {
     use super::*;
     use transpiler::DecodeGapReason;
+
+    #[test]
+    fn compile_module_reports_the_precise_validation_error() {
+        let engine = Engine::default();
+        let empty = b"\0asm\x01\0\0\0".to_vec();
+        assert!(compile_module(&engine, empty).is_ok());
+        let invalid = b"\0asm\x01\0\0\0\xff".to_vec();
+        match compile_module(&engine, invalid) {
+            Err(RunError::Wasm(message)) => {
+                assert!(message.starts_with("invalid module: "), "{message}")
+            }
+            Err(_) => panic!("unexpected error kind"),
+            Ok(_) => panic!("invalid module compiled"),
+        }
+    }
 
     #[test]
     fn decode_gap_census_dedupes_by_reason_with_evidence() {
