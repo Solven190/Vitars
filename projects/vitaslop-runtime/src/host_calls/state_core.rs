@@ -166,6 +166,7 @@ impl VitaState {
             screenshot_param: None,
             screenshot_overlay: None,
             screenshot_notification: false,
+            capture_waiters: Vec::new(),
             shared_fb: None,
             xml: Default::default(),
             np: Default::default(),

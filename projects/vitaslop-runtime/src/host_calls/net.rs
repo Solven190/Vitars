@@ -29,6 +29,8 @@ struct Resolver {
     error: i32,
     rx: Option<std::sync::mpsc::Receiver<Result<std::net::Ipv4Addr, i32>>>,
     host: Option<String>,
+    result: Option<Result<std::net::Ipv4Addr, i32>>,
+    discard: bool,
     aborted: bool,
     abort_preserved: bool,
 }
@@ -108,7 +110,7 @@ struct NetSocket {
     local: (u32, u16),
     listening: bool,
     /// `(level, optname, value)` for every option the guest set, so a Get round-trips.
-    options: Vec<(i32, i32, u32)>,
+    options: Vec<(i32, i32, u32, u32)>,
     closed: bool,
     host: Option<HostSock>,
     peer: Option<std::net::SocketAddrV4>,
@@ -226,7 +228,7 @@ pub(super) struct NetState {
     resolvers: Vec<Resolver>,
     socket_minted: i32,
     pub(super) netctl_last_event: Option<u32>,
-    epolls: Vec<(i32, Vec<(i32, u32, u64)>)>,
+    epolls: Vec<(i32, Vec<(i32, u32, u64, u32)>)>,
     /// Epolls carrying a preserved `sceNetEpollAbort`, which the next wait on them consumes.
     epoll_aborted: Vec<i32>,
     /// Threads parked in `sceNetEpollWait`, as `(thid, eid)`. A timed wait is ALSO in
@@ -250,7 +252,7 @@ pub(super) struct NetState {
     https_options: (u32, u32),
 }
 
-fn word_writes(addr: u32, bytes: &[u8], pad: [u8; 3]) -> Vec<(u32, u32)> {
+pub(crate) fn word_writes(addr: u32, bytes: &[u8], pad: [u8; 3]) -> Vec<(u32, u32)> {
     let mut writes = Vec::with_capacity(bytes.len().div_ceil(4));
     for (i, chunk) in bytes.chunks(4).enumerate() {
         let mut word = [0u8; 4];
@@ -388,7 +390,7 @@ impl NetState {
         s.connect_rx = None;
         s.connect_deadline = None;
         for (_, set) in &mut self.epolls {
-            set.retain(|&(sock, _, _)| sock != id);
+            set.retain(|&(sock, _, _, _)| sock != id);
         }
         if self.sockets.len() > MAX_SOCKETS {
             self.sockets.retain(|s| !s.closed);
@@ -470,9 +472,24 @@ impl NetState {
                 s.connect_deadline = None;
                 let _ = stream.set_nonblocking(true);
                 s.host = Some(HostSock::Tcp(stream));
-                s.state = SockState::Connected;
-                s.so_error = 0;
-                s.connect_failed = false;
+                match Self::apply_sockopts(&s.options, s.host.as_ref().unwrap()) {
+                    Ok(()) => {
+                        s.state = SockState::Connected;
+                        s.so_error = 0;
+                        s.connect_failed = false;
+                    }
+                    Err(e) => {
+                        s.host = None;
+                        s.state = if s.local == (0, 0) {
+                            SockState::Opened
+                        } else {
+                            SockState::Bound
+                        };
+                        s.so_error = e;
+                        s.connect_failed = true;
+                        s.peer = None;
+                    }
+                }
                 if let Some(local) = Self::host_local(s) {
                     s.local = local;
                 }
@@ -541,13 +558,6 @@ impl NetState {
         }
     }
 
-    fn opt(s: &NetSocket, level: i32, name: i32) -> Option<u32> {
-        s.options
-            .iter()
-            .find(|&&(l, n, _)| (l, n) == (level, name))
-            .map(|&(_, _, v)| v)
-    }
-
     fn wait_deadline(timeo_us: Option<u64>) -> std::time::Instant {
         let wait = match timeo_us {
             Some(us) if us > 0 => std::time::Duration::from_micros(us),
@@ -593,38 +603,226 @@ impl NetState {
         b
     }
 
+    fn local_sockopt(level: i32, name: i32) -> bool {
+        level == 0xffff && matches!(name, 0x1005 | 0x1006 | 0x1100)
+    }
+
+    #[cfg(unix)]
+    fn sockopt_len(level: i32, name: i32) -> u32 {
+        if (level == 0xffff && name == 0x80) || (level == 0 && matches!(name, 12 | 13)) {
+            8
+        } else {
+            4
+        }
+    }
+
+    fn host_sockopt(level: i32, name: i32) -> Option<(i32, i32)> {
+        #[cfg(unix)]
+        {
+            let apple = cfg!(any(target_os = "macos", target_os = "ios"));
+            match level {
+                0xffff => {
+                    let host_name = match name {
+                        0x4 => {
+                            if apple {
+                                0x4
+                            } else {
+                                2
+                            }
+                        }
+                        0x8 => {
+                            if apple {
+                                0x8
+                            } else {
+                                9
+                            }
+                        }
+                        0x20 => {
+                            if apple {
+                                0x20
+                            } else {
+                                6
+                            }
+                        }
+                        0x80 => {
+                            if apple {
+                                0x80
+                            } else {
+                                13
+                            }
+                        }
+                        0x100 => {
+                            if apple {
+                                0x100
+                            } else {
+                                10
+                            }
+                        }
+                        0x200 => {
+                            if apple {
+                                0x200
+                            } else {
+                                15
+                            }
+                        }
+                        0x800 if apple => 0x800,
+                        0x1001 => {
+                            if apple {
+                                0x1001
+                            } else {
+                                7
+                            }
+                        }
+                        0x1002 => {
+                            if apple {
+                                0x1002
+                            } else {
+                                8
+                            }
+                        }
+                        0x1003 => {
+                            if apple {
+                                0x1003
+                            } else {
+                                19
+                            }
+                        }
+                        0x1004 => {
+                            if apple {
+                                0x1004
+                            } else {
+                                18
+                            }
+                        }
+                        _ => return None,
+                    };
+                    Some((if apple { 0xffff } else { 1 }, host_name))
+                }
+                0 => {
+                    let host_name = match name {
+                        2 => {
+                            if apple {
+                                2
+                            } else {
+                                3
+                            }
+                        }
+                        3 => {
+                            if apple {
+                                3
+                            } else {
+                                1
+                            }
+                        }
+                        4 => {
+                            if apple {
+                                4
+                            } else {
+                                2
+                            }
+                        }
+                        9 if !apple => 32,
+                        10 if !apple => 33,
+                        11 if !apple => 34,
+                        12 => {
+                            if apple {
+                                12
+                            } else {
+                                35
+                            }
+                        }
+                        13 => {
+                            if apple {
+                                13
+                            } else {
+                                36
+                            }
+                        }
+                        23 if !apple => 12,
+                        24 if !apple => 13,
+                        _ => return None,
+                    };
+                    Some((0, host_name))
+                }
+                6 => match name {
+                    1 => Some((6, 1)),
+                    2 => Some((6, 2)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (level, name);
+            None
+        }
+    }
+
+    #[cfg(unix)]
+    fn apply_host_sockopt(
+        fd: i32,
+        level: i32,
+        name: i32,
+        value: u32,
+        extra: u32,
+    ) -> Result<(), i32> {
+        unsafe extern "C" {
+            fn setsockopt(fd: i32, level: i32, name: i32, value: *const u8, len: u32) -> i32;
+        }
+        let (host_level, host_name) = Self::host_sockopt(level, name).ok_or(42)?;
+        let mut bytes = [0u8; 8];
+        bytes[..4].copy_from_slice(&value.to_ne_bytes());
+        bytes[4..].copy_from_slice(&extra.to_ne_bytes());
+        let len = Self::sockopt_len(level, name);
+        if unsafe { setsockopt(fd, host_level, host_name, bytes.as_ptr(), len) } < 0 {
+            Err(Self::errno(&std::io::Error::last_os_error()))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn apply_sockopts(options: &[(i32, i32, u32, u32)], host: &HostSock) -> Result<(), i32> {
+        for &(level, name, value, extra) in options {
+            if Self::local_sockopt(level, name) {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                let fd = match host {
+                    HostSock::Tcp(t) => t.as_raw_fd(),
+                    HostSock::Udp(u) => u.as_raw_fd(),
+                    HostSock::Listener(l) => l.as_raw_fd(),
+                };
+                Self::apply_host_sockopt(fd, level, name, value, extra)?;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (host, value, extra);
+                return Err(42);
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     fn raw_tcp_socket(s: &NetSocket) -> Result<std::net::TcpStream, i32> {
         use std::os::fd::FromRawFd;
         unsafe extern "C" {
             fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
-            fn setsockopt(fd: i32, level: i32, name: i32, value: *const u8, len: u32) -> i32;
         }
         let fd = unsafe { socket(2, 1, 0) };
         if fd < 0 {
             return Err(Self::errno(&std::io::Error::last_os_error()));
         }
         let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
-        if Self::opt(s, 0xffff, 0x4).is_some_and(|v| v != 0) {
-            let level = if cfg!(any(target_os = "macos", target_os = "ios")) {
-                0xffff
-            } else {
-                1
-            };
-            let name = if cfg!(any(target_os = "macos", target_os = "ios")) {
-                0x4
-            } else {
-                2
-            };
-            let one = 1i32.to_ne_bytes();
-            unsafe {
-                setsockopt(fd, level, name, one.as_ptr(), 4);
+        for &(level, name, value, extra) in &s.options {
+            if !Self::local_sockopt(level, name) {
+                Self::apply_host_sockopt(fd, level, name, value, extra)?;
             }
         }
         let _ = stream.set_nonblocking(true);
-        if let Some(v) = Self::opt(s, 6, 1) {
-            let _ = stream.set_nodelay(v != 0);
-        }
         Ok(stream)
     }
 
@@ -690,10 +888,11 @@ impl NetState {
             2 => {
                 let u = std::net::UdpSocket::bind(addr).map_err(|e| Self::errno(&e))?;
                 let _ = u.set_nonblocking(true);
-                if let Some(v) = Self::opt(s, 0xffff, 0x20) {
-                    let _ = u.set_broadcast(v != 0);
-                }
                 s.host = Some(HostSock::Udp(u));
+                if let Err(e) = Self::apply_sockopts(&s.options, s.host.as_ref().unwrap()) {
+                    s.host = None;
+                    return Err(e);
+                }
             }
             1 => {
                 #[cfg(unix)]
@@ -707,6 +906,10 @@ impl NetState {
                     let l = std::net::TcpListener::bind(addr).map_err(|e| Self::errno(&e))?;
                     let _ = l.set_nonblocking(true);
                     s.host = Some(HostSock::Listener(l));
+                    if let Err(e) = Self::apply_sockopts(&s.options, s.host.as_ref().unwrap()) {
+                        s.host = None;
+                        return Err(e);
+                    }
                 }
             }
             _ => return Err(43),
@@ -767,6 +970,12 @@ impl NetState {
                                 std::net::TcpListener::bind(addr).map_err(|e| Self::errno(&e))?;
                             let _ = l.set_nonblocking(true);
                             s.host = Some(HostSock::Listener(l));
+                            if let Err(e) =
+                                Self::apply_sockopts(&s.options, s.host.as_ref().unwrap())
+                            {
+                                s.host = None;
+                                return Err(e);
+                            }
                         }
                     }
                 }
@@ -828,6 +1037,10 @@ impl NetState {
                 let u = std::net::UdpSocket::bind(local).map_err(|e| Self::errno(&e))?;
                 let _ = u.set_nonblocking(true);
                 s.host = Some(HostSock::Udp(u));
+                if let Err(e) = Self::apply_sockopts(&s.options, s.host.as_ref().unwrap()) {
+                    s.host = None;
+                    return Err(e);
+                }
                 if let Some(l) = Self::host_local(s) {
                     s.local = l;
                 }
@@ -906,6 +1119,22 @@ impl NetState {
         }
     }
 
+    fn abort_connect(&mut self, id: i32, errno: i32) {
+        if let Some(s) = self.socket_mut(id) {
+            s.host = None;
+            s.connect_rx = None;
+            s.connect_deadline = None;
+            s.state = if s.local == (0, 0) {
+                SockState::Opened
+            } else {
+                SockState::Bound
+            };
+            s.so_error = errno;
+            s.connect_failed = true;
+            s.peer = None;
+        }
+    }
+
     fn connect_attempt(&mut self, id: i32) -> Result<NetAttempt<()>, i32> {
         self.poll_connect(id);
         let s = self.socket_mut(id).ok_or(53)?;
@@ -942,7 +1171,8 @@ impl NetState {
                         NetAttempt::Done(()) => return Ok(()),
                         NetAttempt::WouldBlock => {
                             if std::time::Instant::now() >= deadline {
-                                return Err(36);
+                                self.abort_connect(id, 60);
+                                return Err(60);
                             }
                             std::thread::sleep(std::time::Duration::from_millis(1));
                         }
@@ -983,6 +1213,10 @@ impl NetState {
                 let u = std::net::UdpSocket::bind(local).map_err(|e| Self::errno(&e))?;
                 let _ = u.set_nonblocking(true);
                 s.host = Some(HostSock::Udp(u));
+                if let Err(e) = Self::apply_sockopts(&s.options, s.host.as_ref().unwrap()) {
+                    s.host = None;
+                    return Err(e);
+                }
                 if let Some(l) = Self::host_local(s) {
                     s.local = l;
                 }
@@ -1100,6 +1334,10 @@ impl NetState {
             let u = std::net::UdpSocket::bind(local).map_err(|e| Self::errno(&e))?;
             let _ = u.set_nonblocking(true);
             s.host = Some(HostSock::Udp(u));
+            if let Err(e) = Self::apply_sockopts(&s.options, s.host.as_ref().unwrap()) {
+                s.host = None;
+                return Err(e);
+            }
             if let Some(l) = Self::host_local(s) {
                 s.local = l;
             }
@@ -1220,7 +1458,7 @@ impl NetState {
         if self.sockets.iter().filter(|s| !s.closed).count() >= MAX_SOCKETS {
             return Err(24);
         }
-        let (stream, peer, local, nonblocking) = {
+        let (stream, peer, local, nonblocking, options) = {
             let s = self.socket_mut(id).ok_or(9)?;
             if s.aborted {
                 return Err(53);
@@ -1230,9 +1468,10 @@ impl NetState {
             }
             let local = Self::host_local(s).unwrap_or(s.local);
             let nonblocking = s.nonblocking;
+            let options = s.options.clone();
             if s.pending.is_some() {
                 let (stream, v4) = s.pending.take().unwrap();
-                (stream, v4, local, nonblocking)
+                (stream, v4, local, nonblocking, options)
             } else {
                 match &s.host {
                     Some(HostSock::Listener(l)) => match l.accept() {
@@ -1241,7 +1480,7 @@ impl NetState {
                                 std::net::SocketAddr::V4(v) => Some(v),
                                 _ => None,
                             };
-                            (stream, v4, local, nonblocking)
+                            (stream, v4, local, nonblocking, options)
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             return Ok(NetAttempt::WouldBlock);
@@ -1267,7 +1506,7 @@ impl NetState {
             protocol: 6,
             local,
             listening: false,
-            options: Vec::new(),
+            options,
             closed: false,
             host: Some(HostSock::Tcp(stream)),
             peer,
@@ -1284,6 +1523,14 @@ impl NetState {
             rcvtimeo_us: None,
             sndtimeo_us: None,
         });
+        let applied = {
+            let s = self.socket_mut(new_id).unwrap();
+            Self::apply_sockopts(&s.options, s.host.as_ref().unwrap())
+        };
+        if let Err(e) = applied {
+            self.close(new_id);
+            return Err(e);
+        }
         Ok(NetAttempt::Done((new_id, peer)))
     }
 
@@ -1445,60 +1692,95 @@ impl NetState {
         }
     }
 
-    pub(super) fn set_opt(&mut self, id: i32, level: i32, name: i32, value: u32) -> bool {
-        match self.socket_mut(id) {
-            Some(s) => {
-                if level == 0xffff && name == 0x1100 {
-                    s.nonblocking = value != 0;
-                }
-                if level == 0xffff && name == 0x1005 {
-                    s.sndtimeo_us = Some(u64::from(value));
-                }
-                if level == 0xffff && name == 0x1006 {
-                    s.rcvtimeo_us = Some(u64::from(value));
-                }
-                if level == 6
-                    && name == 1
-                    && let Some(HostSock::Tcp(t)) = &s.host
-                {
-                    let _ = t.set_nodelay(value != 0);
-                }
-                if level == 0xffff
-                    && name == 0x20
-                    && let Some(HostSock::Udp(u)) = &s.host
-                {
-                    let _ = u.set_broadcast(value != 0);
-                }
-                s.options.retain(|&(l, n, _)| (l, n) != (level, name));
-                s.options.push((level, name, value));
-                true
+    pub(super) fn set_opt(
+        &mut self,
+        id: i32,
+        level: i32,
+        name: i32,
+        value: u32,
+        extra: u32,
+    ) -> Result<(), i32> {
+        let Some(s) = self.socket_mut(id) else {
+            return Err(9);
+        };
+        if !Self::local_sockopt(level, name) {
+            if Self::host_sockopt(level, name).is_none() {
+                return Err(42);
             }
-            None => false,
+            if let Some(host) = &s.host {
+                Self::apply_sockopts(&[(level, name, value, extra)], host)?;
+            }
         }
+        if level == 0xffff && name == 0x1100 {
+            s.nonblocking = value != 0;
+        }
+        if level == 0xffff && name == 0x1005 {
+            s.sndtimeo_us = Some(u64::from(value));
+        }
+        if level == 0xffff && name == 0x1006 {
+            s.rcvtimeo_us = Some(u64::from(value));
+        }
+        s.options.retain(|&(l, n, _, _)| (l, n) != (level, name));
+        s.options.push((level, name, value, extra));
+        Ok(())
     }
 
-    pub(super) fn get_opt(&mut self, id: i32, level: i32, name: i32) -> Option<u32> {
+    pub(super) fn get_opt(&mut self, id: i32, level: i32, name: i32) -> Result<(u32, u32), i32> {
         self.poll_connect(id);
-        let s = self.sockets.iter_mut().find(|s| s.id == id && !s.closed)?;
+        let s = self
+            .sockets
+            .iter_mut()
+            .find(|s| s.id == id && !s.closed)
+            .ok_or(9)?;
         if level == 0xffff && name == 0x1007 {
             let e = s.so_error;
             s.so_error = 0;
             s.connect_failed = false;
-            return Some(e as u32);
+            return Ok((e as u32, 0));
         }
         if level == 0xffff && name == 0x1008 {
-            return Some(s.ty as u32);
+            return Ok((s.ty as u32, 0));
         }
         if level == 0xffff && name == 0x1100 {
-            return Some(u32::from(s.nonblocking));
+            return Ok((u32::from(s.nonblocking), 0));
         }
-        Some(
-            s.options
-                .iter()
-                .find(|&&(l, n, _)| (l, n) == (level, name))
-                .map(|&(_, _, v)| v)
-                .unwrap_or(0),
-        )
+        if level == 0xffff && name == 0x1005 {
+            return Ok((s.sndtimeo_us.unwrap_or(0) as u32, 0));
+        }
+        if level == 0xffff && name == 0x1006 {
+            return Ok((s.rcvtimeo_us.unwrap_or(0) as u32, 0));
+        }
+        if Self::host_sockopt(level, name).is_none() {
+            return Err(42);
+        }
+        #[cfg(unix)]
+        if let Some(host) = &s.host {
+            use std::os::fd::AsRawFd;
+            unsafe extern "C" {
+                fn getsockopt(fd: i32, level: i32, name: i32, value: *mut u8, len: *mut u32)
+                -> i32;
+            }
+            let fd = match host {
+                HostSock::Tcp(t) => t.as_raw_fd(),
+                HostSock::Udp(u) => u.as_raw_fd(),
+                HostSock::Listener(l) => l.as_raw_fd(),
+            };
+            let (host_level, host_name) = Self::host_sockopt(level, name).unwrap();
+            let mut bytes = [0u8; 8];
+            let mut len = Self::sockopt_len(level, name);
+            if unsafe { getsockopt(fd, host_level, host_name, bytes.as_mut_ptr(), &mut len) } < 0 {
+                return Err(Self::errno(&std::io::Error::last_os_error()));
+            }
+            return Ok((
+                u32::from_ne_bytes(bytes[..4].try_into().unwrap()),
+                u32::from_ne_bytes(bytes[4..].try_into().unwrap()),
+            ));
+        }
+        Ok(s.options
+            .iter()
+            .find(|&&(l, n, _, _)| (l, n) == (level, name))
+            .map(|&(_, _, v, extra)| (v, extra))
+            .unwrap_or((0, 0)))
     }
 
     pub(super) fn netstat(&self) -> String {
@@ -1707,6 +1989,8 @@ impl NetState {
             error: 0,
             rx: None,
             host: None,
+            result: None,
+            discard: false,
             aborted: false,
             abort_preserved: false,
         });
@@ -1714,7 +1998,12 @@ impl NetState {
     }
 
     pub(super) fn resolver_destroy(&mut self, rid: i32) -> bool {
-        if self.resolvers.iter().any(|r| r.id == rid && r.rx.is_some()) {
+        self.resolver_reap(rid);
+        if self
+            .resolvers
+            .iter()
+            .any(|r| r.id == rid && (r.rx.is_some() || r.result.is_some()))
+        {
             return false;
         }
         let before = self.resolvers.len();
@@ -1724,23 +2013,45 @@ impl NetState {
 
     pub(super) fn resolver_busy(&mut self, rid: i32) -> bool {
         self.resolver_reap(rid);
-        self.resolvers.iter().any(|r| r.id == rid && r.rx.is_some())
+        self.resolvers
+            .iter()
+            .any(|r| r.id == rid && (r.rx.is_some() || r.result.is_some()))
     }
 
     fn resolver_reap(&mut self, rid: i32) {
         let Some(r) = self.resolvers.iter_mut().find(|r| r.id == rid) else {
             return;
         };
-        let done = match &r.rx {
+        let arrived = match &r.rx {
             Some(rx) => match rx.try_recv() {
-                Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => true,
-                Err(std::sync::mpsc::TryRecvError::Empty) => false,
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(RESOLVER_ENORECORD)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
             },
-            None => false,
+            None => None,
         };
-        if done {
+        if let Some(result) = arrived {
             r.rx = None;
-            r.host = None;
+            if r.discard {
+                r.discard = false;
+                r.host = None;
+                r.aborted = false;
+            } else {
+                r.result = Some(result);
+            }
+        }
+    }
+
+    fn resolver_leave(&mut self, rid: i32) {
+        self.resolver_reap(rid);
+        if let Some(r) = self.resolvers.iter_mut().find(|r| r.id == rid) {
+            if r.result.is_some() {
+                r.result = None;
+                r.host = None;
+                r.aborted = false;
+            } else if r.rx.is_some() {
+                r.discard = true;
+            }
         }
     }
 
@@ -1825,67 +2136,62 @@ impl NetState {
         }
         self.resolver_reap(rid);
         let r = self.resolvers.iter_mut().find(|r| r.id == rid).unwrap();
-        if r.aborted {
-            r.rx = None;
+        if r.aborted && r.rx.is_none() && r.result.is_none() {
             r.host = None;
             r.aborted = false;
             r.error = RESOLVER_EINTERNAL;
             return Err(RESOLVER_EINTERNAL);
         }
-        if r.rx.is_some() && r.host.as_deref() != Some(host) {
+        if r.rx.is_some() || r.result.is_some() {
             r.error = RESOLVER_EBUSY;
             return Err(RESOLVER_EBUSY);
         }
-        if r.rx.is_none() {
-            match Self::spawn_dns(host.to_string()) {
-                Ok(rx) => {
-                    r.rx = Some(rx);
-                    r.host = Some(host.to_string());
-                    r.aborted = false;
-                }
-                Err(e) => {
-                    r.error = e;
-                    return Err(e);
-                }
+        match Self::spawn_dns(host.to_string()) {
+            Ok(rx) => {
+                r.rx = Some(rx);
+                r.host = Some(host.to_string());
+                r.discard = false;
+                r.aborted = false;
+            }
+            Err(e) => {
+                r.error = e;
+                return Err(e);
             }
         }
         Ok(NetAttempt::WouldBlock)
     }
 
     fn resolver_poll(&mut self, rid: i32) -> Result<NetAttempt<std::net::Ipv4Addr>, i32> {
+        self.resolver_reap(rid);
         let Some(r) = self.resolvers.iter_mut().find(|r| r.id == rid) else {
             return Err(0x8041_0109u32 as i32);
         };
         if r.aborted {
             r.rx = None;
             r.host = None;
+            r.result = None;
+            r.discard = false;
             r.aborted = false;
             r.error = RESOLVER_EINTERNAL;
             return Err(RESOLVER_EINTERNAL);
         }
-        let Some(rx) = &r.rx else {
-            return Err(RESOLVER_ENORECORD);
-        };
-        match rx.try_recv() {
-            Ok(Ok(ip)) => {
-                r.rx = None;
-                r.host = None;
-                r.error = 0;
-                Ok(NetAttempt::Done(ip))
-            }
-            Ok(Err(e)) => {
-                r.rx = None;
-                r.host = None;
-                r.error = e;
-                Err(e)
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(NetAttempt::WouldBlock),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                r.rx = None;
-                r.host = None;
-                r.error = RESOLVER_ENORECORD;
-                Err(RESOLVER_ENORECORD)
-            }
+        if let Some(result) = r.result.take() {
+            r.host = None;
+            return match result {
+                Ok(ip) => {
+                    r.error = 0;
+                    Ok(NetAttempt::Done(ip))
+                }
+                Err(e) => {
+                    r.error = e;
+                    Err(e)
+                }
+            };
+        }
+        if r.rx.is_some() {
+            Ok(NetAttempt::WouldBlock)
+        } else {
+            Err(RESOLVER_ENORECORD)
         }
     }
 
@@ -1911,6 +2217,7 @@ impl NetState {
                         NetAttempt::Done(ip) => return Ok(ip),
                         NetAttempt::WouldBlock => {
                             if std::time::Instant::now() >= deadline {
+                                self.resolver_leave(rid);
                                 self.resolver_set_error(rid, RESOLVER_ETIMEDOUT);
                                 return Err(RESOLVER_ETIMEDOUT);
                             }
@@ -1982,21 +2289,21 @@ impl NetState {
         };
         match op {
             1 => {
-                if set.iter().any(|(s, _, _)| *s == id) {
+                if set.iter().any(|(s, _, _, _)| *s == id) {
                     return Err(17);
                 }
                 if set.len() >= MAX_EPOLL_REGISTRATIONS {
                     return Err(12);
                 }
-                set.push((id, mask, data));
+                set.push((id, mask, data, 0));
             }
-            2 => match set.iter_mut().find(|(s, _, _)| *s == id) {
-                Some(slot) => *slot = (id, mask, data),
+            2 => match set.iter_mut().find(|(s, _, _, _)| *s == id) {
+                Some(slot) => *slot = (id, mask, data, 0),
                 None => return Err(2),
             },
             _ => {
                 let before = set.len();
-                set.retain(|&(s, _, _)| s != id);
+                set.retain(|&(s, _, _, _)| s != id);
                 if set.len() == before {
                     return Err(2);
                 }
@@ -2005,12 +2312,60 @@ impl NetState {
         Ok(())
     }
 
-    pub(super) fn epoll_ready(&mut self, eid: i32) -> Vec<(u32, u64)> {
+    #[cfg(unix)]
+    fn fd_writable(fd: i32) -> bool {
+        #[repr(C)]
+        struct PollFd {
+            fd: i32,
+            events: i16,
+            revents: i16,
+        }
+        unsafe extern "C" {
+            fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+        }
+        let mut pfd = PollFd {
+            fd,
+            events: 4,
+            revents: 0,
+        };
+        unsafe { poll(&mut pfd, 1, 0) > 0 && pfd.revents & 4 != 0 }
+    }
+
+    fn tcp_writable(t: &std::net::TcpStream) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            Self::fd_writable(t.as_raw_fd())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = t;
+            true
+        }
+    }
+
+    fn udp_writable(u: &std::net::UdpSocket) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            Self::fd_writable(u.as_raw_fd())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = u;
+            true
+        }
+    }
+
+    pub(super) fn epoll_ready(&mut self, eid: i32, limit: usize) -> Vec<(u32, u64)> {
         let Some((_, set)) = self.epolls.iter().find(|(e, _)| *e == eid).cloned() else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for (id, mask, data) in set {
+        for (id, mask, data, reported) in set {
+            if out.len() >= limit {
+                break;
+            }
             self.poll_connect(id);
             let mut ready = 0u32;
             match self.sockets.iter_mut().find(|s| s.id == id && !s.closed) {
@@ -2028,7 +2383,7 @@ impl NetState {
                                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                                 Err(_) => ready |= 0x18,
                             }
-                            if ready & 0x18 == 0 && !s.shutdown_wr {
+                            if ready & 0x18 == 0 && !s.shutdown_wr && Self::tcp_writable(t) {
                                 ready |= 2;
                             }
                         }
@@ -2040,7 +2395,7 @@ impl NetState {
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                             Err(_) => ready |= 0x18,
                         }
-                        if !s.shutdown_wr {
+                        if !s.shutdown_wr && Self::udp_writable(u) {
                             ready |= 2;
                         }
                     }
@@ -2064,11 +2419,18 @@ impl NetState {
                 },
             }
             let events = ready & (mask | 0x18);
-            if events != 0 {
-                out.push((events, data));
+            let deliver = if mask & 0x1_0000 != 0 {
+                events & !reported
+            } else {
+                events
+            };
+            if let Some((_, set)) = self.epolls.iter_mut().find(|(e, _)| *e == eid)
+                && let Some(slot) = set.iter_mut().find(|(s, _, _, _)| *s == id)
+            {
+                slot.3 = events;
             }
-            if out.len() >= MAX_EPOLL_REGISTRATIONS {
-                break;
+            if deliver != 0 {
+                out.push((deliver, data));
             }
         }
         out
@@ -2107,7 +2469,7 @@ impl NetState {
     }
 
     pub(super) fn add_waiter(&mut self, waiter: NetWaiter) {
-        self.waiters.retain(|w| w.thid != waiter.thid);
+        self.forget_waiter(waiter.thid);
         self.waiters.push(waiter);
     }
 
@@ -2124,8 +2486,20 @@ impl NetState {
     }
 
     pub(super) fn forget_waiter(&mut self, thid: i32) {
+        let dns: Vec<i32> = self
+            .waiters
+            .iter()
+            .filter(|w| w.thid == thid)
+            .filter_map(|w| match w.op {
+                NetWaitOp::Dns { rid, .. } => Some(rid),
+                _ => None,
+            })
+            .collect();
         self.waiters.retain(|w| w.thid != thid);
         self.epoll_waiters.retain(|w| w.thid != thid);
+        for rid in dns {
+            self.resolver_leave(rid);
+        }
     }
 
     pub(super) fn take_epoll_waiters(&mut self, eid: i32) -> Vec<i32> {
@@ -2175,13 +2549,11 @@ impl NetState {
         while i < self.epoll_waiters.len() {
             let waiter = self.epoll_waiters.remove(i);
             let ready = if waiter.events != 0 && waiter.maxevents > 0 {
-                self.epoll_ready(waiter.eid)
+                self.epoll_ready(waiter.eid, waiter.maxevents as usize)
             } else {
                 Vec::new()
             };
             if !ready.is_empty() {
-                let ready: Vec<(u32, u64)> =
-                    ready.into_iter().take(waiter.maxevents as usize).collect();
                 let mut writes = Vec::new();
                 for (n, (mask, data)) in ready.iter().enumerate() {
                     let base = waiter.events.wrapping_add((n as u32).wrapping_mul(32));
@@ -2229,7 +2601,8 @@ impl NetState {
                 Ok(NetAttempt::Done(())) => done(0, None, Vec::new()),
                 Ok(NetAttempt::WouldBlock) => {
                     if timed_out {
-                        fail(36)
+                        self.abort_connect(*sock, 60);
+                        fail(60)
                     } else {
                         None
                     }
@@ -2357,6 +2730,7 @@ impl NetState {
                 }
                 Ok(NetAttempt::WouldBlock) => {
                     if timed_out {
+                        self.resolver_leave(*rid);
                         self.resolver_set_error(*rid, RESOLVER_ETIMEDOUT);
                         done(RESOLVER_ETIMEDOUT as u32, None, Vec::new())
                     } else {
@@ -2387,21 +2761,21 @@ mod tests {
         let (_, port) = n.local_addr(listener).unwrap();
         assert_ne!(port, 0);
         let client = n.socket("c", 2, 1, 0);
-        assert!(n.set_opt(client, 0xffff, 0x1100, 1));
+        assert!(n.set_opt(client, 0xffff, 0x1100, 1, 0).is_ok());
         assert_eq!(n.connect_real(client, addr(port)), Err(36));
         let eid = n.epoll_create();
         n.epoll_control(eid, 1, client, 2, 7).unwrap();
         assert_eq!(n.epoll_control(eid, 1, client, 2, 7), Err(17));
         let mut ready = Vec::new();
         for _ in 0..200 {
-            ready = n.epoll_ready(eid);
+            ready = n.epoll_ready(eid, usize::MAX);
             if !ready.is_empty() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(ready, vec![(2, 7)]);
-        assert_eq!(n.get_opt(client, 0xffff, 0x1007), Some(0));
+        assert_eq!(n.get_opt(client, 0xffff, 0x1007), Ok((0, 0)));
         assert_eq!(n.connect_real(client, addr(port)), Err(56));
         let (accepted, peer) = n.accept_real(listener).unwrap();
         assert!(peer.is_some());
@@ -2424,7 +2798,7 @@ mod tests {
         assert!(info.local.is_some() && info.peer.is_some());
         n.abort_real(client, 0).unwrap();
         assert_eq!(n.send_real(client, b"x", None, 0), Err(53));
-        assert_eq!(n.epoll_ready(eid), vec![(0x18, 7)]);
+        assert_eq!(n.epoll_ready(eid, usize::MAX), vec![(0x18, 7)]);
     }
 
     fn recv_waiter(sock: i32) -> NetWaiter {
@@ -2454,7 +2828,7 @@ mod tests {
         n.listen_real(listener, 4).unwrap();
         let (_, port) = n.local_addr(listener).unwrap();
         let client = n.socket("c", 2, 1, 0);
-        assert!(n.set_opt(client, 0xffff, 0x1100, 1));
+        assert!(n.set_opt(client, 0xffff, 0x1100, 1, 0).is_ok());
         let _ = n.connect_real(client, addr(port));
         let mut accepted = None;
         for _ in 0..200 {
@@ -2641,14 +3015,14 @@ mod tests {
         let listener = n.socket("l", 2, 1, 0);
         n.bind_real(listener, addr(0)).unwrap();
         n.listen_real(listener, 4).unwrap();
-        assert!(n.set_opt(listener, 0xffff, 0x1006, 20_000));
+        assert!(n.set_opt(listener, 0xffff, 0x1006, 20_000, 0).is_ok());
         let start = std::time::Instant::now();
         assert_eq!(n.accept_real(listener), Err(35));
         assert!(start.elapsed() >= std::time::Duration::from_millis(15));
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
         let udp = n.socket("u", 2, 2, 0);
         n.bind_real(udp, addr(0)).unwrap();
-        assert!(n.set_opt(udp, 0xffff, 0x1006, 20_000));
+        assert!(n.set_opt(udp, 0xffff, 0x1006, 20_000, 0).is_ok());
         let mut buf = [0u8; 4];
         assert_eq!(n.recv_real(udp, &mut buf, 0), Err(35));
         assert_eq!(n.recv_real(udp, &mut buf, MSG_DONTWAIT), Err(35));
@@ -2659,7 +3033,7 @@ mod tests {
     fn resolver_timeout_keeps_one_inflight_lookup() {
         let mut n = NetState::default();
         let rid = n.resolver_create();
-        let (_tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
         {
             let r = n.resolvers.iter_mut().find(|r| r.id == rid).unwrap();
             r.rx = Some(rx);
@@ -2683,9 +3057,74 @@ mod tests {
                 0,
                 false
             ),
-            Err(RESOLVER_ETIMEDOUT)
+            Err(RESOLVER_EBUSY)
         );
         assert!(n.resolver_busy(rid));
         assert!(!n.resolver_destroy(rid));
+        tx.send(Ok(std::net::Ipv4Addr::LOCALHOST)).unwrap();
+        assert!(n.resolver_busy(rid));
+        assert!(matches!(
+            n.resolver_poll(rid),
+            Ok(NetAttempt::Done(std::net::Ipv4Addr::LOCALHOST))
+        ));
+        assert!(!n.resolver_busy(rid));
+        assert!(n.resolver_destroy(rid));
+    }
+
+    #[test]
+    fn epoll_edge_triggered_reports_each_edge_once() {
+        let mut n = NetState::default();
+        let (client, accepted) = tcp_pair(&mut n);
+        let eid = n.epoll_create();
+        n.epoll_control(eid, 1, accepted, 1 | 0x1_0000, 9).unwrap();
+        assert!(n.epoll_ready(eid, usize::MAX).is_empty());
+        assert_eq!(n.send_real(client, b"x", None, 0), Ok(1));
+        let mut ready = Vec::new();
+        for _ in 0..200 {
+            ready = n.epoll_ready(eid, usize::MAX);
+            if !ready.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(ready, vec![(1, 9)]);
+        assert!(n.epoll_ready(eid, usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn sockopts_apply_to_host_and_refuse_unmapped() {
+        let mut n = NetState::default();
+        let udp = n.socket("u", 2, 2, 0);
+        assert_eq!(n.set_opt(udp, 0xffff, 0x1000, 1, 0), Err(42));
+        assert!(n.set_opt(udp, 0xffff, 0x1001, 8192, 0).is_ok());
+        n.bind_real(udp, addr(0)).unwrap();
+        #[cfg(unix)]
+        assert!(n.get_opt(udp, 0xffff, 0x1001).unwrap().0 >= 8192);
+        assert!(n.set_opt(udp, 0xffff, 0x8, 1, 0).is_ok());
+        #[cfg(unix)]
+        assert_eq!(n.get_opt(udp, 0xffff, 0x8).unwrap().0, 1);
+    }
+
+    #[test]
+    fn connect_waiter_timeout_aborts_the_attempt() {
+        let mut n = NetState::default();
+        let client = n.socket("c", 2, 1, 0);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        {
+            let s = n.socket_mut(client).unwrap();
+            s.state = SockState::Connecting;
+            s.peer = Some(addr(9));
+            s.connect_rx = Some(rx);
+        }
+        n.add_waiter(NetWaiter {
+            thid: 11,
+            op: NetWaitOp::Connect { sock: client },
+            deadline: Some(std::time::Instant::now()),
+            virtual_deadline: None,
+        });
+        let done = n.pump_waiters(0, true, true);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].errno, Some(60));
+        assert_eq!(n.get_opt(client, 0xffff, 0x1007), Ok((60, 0)));
     }
 }

@@ -210,15 +210,22 @@ impl VitaState {
     }
 
     #[inline]
-    pub fn net_set_opt(&mut self, id: i32, level: i32, name: i32, value: u32) -> bool {
-        self.net.set_opt(id, level, name, value)
+    pub fn net_set_opt(
+        &mut self,
+        id: i32,
+        level: i32,
+        name: i32,
+        value: u32,
+        extra: u32,
+    ) -> Result<(), i32> {
+        self.net.set_opt(id, level, name, value, extra)
     }
 
     /// An option never set reads back as 0, the kernel's default for every option a
     /// title queries here. `None` means the DESCRIPTOR is bad, which is a different
     /// answer from "the option is zero" and must not be conflated.
     #[inline]
-    pub fn net_get_opt(&mut self, id: i32, level: i32, name: i32) -> Option<u32> {
+    pub fn net_get_opt(&mut self, id: i32, level: i32, name: i32) -> Result<(u32, u32), i32> {
         self.net.get_opt(id, level, name)
     }
 
@@ -515,6 +522,7 @@ impl VitaState {
             self.pending_resume_codes.push((thid, completion.ret));
             push_wake!(self, thid);
         }
+        note_next_wall_park(&self.wall_waiters);
         let thids = self.net.waiter_thids();
         if wall_mode {
             let now = wall_now.or_else(host_wall_us).unwrap_or(0);
@@ -585,9 +593,7 @@ impl VitaState {
             self.pending_resume_codes.push((thid, code));
             push_wake!(self, thid);
         }
-        if !woken.is_empty() {
-            note_next_wall_park(&self.wall_waiters);
-        }
+        note_next_wall_park(&self.wall_waiters);
         woken.len()
     }
 
@@ -597,8 +603,8 @@ impl VitaState {
 
     /// `SCE_NET_EPOLL_CTL_ADD` (1) / `MOD` (2) / `DEL` (3) over the registered set.
     #[inline]
-    pub fn net_epoll_ready(&mut self, eid: i32) -> Vec<(u32, u64)> {
-        self.net.epoll_ready(eid)
+    pub fn net_epoll_ready(&mut self, eid: i32, limit: usize) -> Vec<(u32, u64)> {
+        self.net.epoll_ready(eid, limit)
     }
     pub fn net_epoll_control(
         &mut self,

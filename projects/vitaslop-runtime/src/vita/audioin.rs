@@ -150,12 +150,17 @@ pub(super) fn in_get_adopt(_ctx: &mut GuestCtx, st: &mut VitaState, ty: i32) -> 
 /// `select` is `SCE_AUDIO_IN_GETSTATUS_MUTE` (1): 0, NOT muted - a console's default, and the
 /// state [`in_input`]'s paced silence describes. See the module notes for what answering muted
 /// cost.
-#[hostcall]
-pub(super) fn in_get_status(_ctx: &mut GuestCtx, st: &mut VitaState, select: i32) -> i32 {
-    if select == 1 && !st.world.mic_active() {
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        1
+pub(super) fn in_get_status(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    if ctx.arg(0) as i32 == 1 && !st.world.mic_active() {
+        ctx.ret(1);
+        if st.is_preemptive() {
+            st.park_for_us(2_000);
+            SvcOutcome::Block
+        } else {
+            SvcOutcome::Continue
+        }
     } else {
-        0
+        ctx.ret(0);
+        SvcOutcome::Continue
     }
 }

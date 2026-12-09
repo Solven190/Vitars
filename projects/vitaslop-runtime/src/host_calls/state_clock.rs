@@ -401,13 +401,25 @@ impl VitaState {
         note_next_wall_park(&self.wall_waiters);
     }
 
+    pub fn park_for_us(&mut self, us: u64) {
+        if wall_parks_served()
+            && let Some(now) = host_wall_us()
+        {
+            self.wall_park(now.saturating_add(us));
+        } else {
+            self.sleep_park(us);
+        }
+    }
+
     /// Wake every wall-parked thread whose time has come. Called by the engine that serves them.
     /// Returns the threads it woke - the scheduler treats a thread that waits on real time as a
     /// real-time thread (see `smp`'s gate).
     pub fn expire_wall_parks(&mut self, now_wall_us: u64) -> Vec<i32> {
         self.pump_net_waiters_at(true, Some(now_wall_us));
+        self.pump_capture_waiters();
         let mut woke = Vec::new();
         if self.wall_waiters.is_empty() {
+            note_next_wall_park(&self.wall_waiters);
             return woke;
         }
         let mut i = 0;

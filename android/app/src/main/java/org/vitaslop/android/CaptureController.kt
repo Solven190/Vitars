@@ -320,7 +320,12 @@ class CaptureController(private val context: Context) {
                 imageReader = reader
                 val lastFrameNs = AtomicLong(0)
                 reader.setOnImageAvailableListener({ r ->
-                    val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                    val image = try {
+                        r.acquireLatestImage()
+                    } catch (e: Exception) {
+                        Log.w("vitaslop", "camera frame failed", e)
+                        return@setOnImageAvailableListener
+                    } ?: return@setOnImageAvailableListener
                     try {
                         if (token != cameraToken) return@setOnImageAvailableListener
                         if (!hasPermission(Manifest.permission.CAMERA)) {
@@ -344,7 +349,7 @@ class CaptureController(private val context: Context) {
                     } catch (e: Exception) {
                         Log.w("vitaslop", "camera frame failed", e)
                     } finally {
-                        image.close()
+                        try { image.close() } catch (e: Exception) { }
                     }
                 }, handler)
                 manager.openCamera(id, object : CameraDevice.StateCallback() {

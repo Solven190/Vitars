@@ -1347,6 +1347,7 @@ pub struct VitaState {
     pub(crate) screenshot_param: Option<(Option<String>, Option<String>, Option<String>)>,
     pub(crate) screenshot_overlay: Option<(String, Vec<u8>, i32, i32)>,
     pub(crate) screenshot_notification: bool,
+    capture_waiters: Vec<state_storage::CaptureWaiter>,
     /// The shell's shared framebuffer, once a system-mode homebrew opens it:
     /// `(uid, base of two 960x544 RGBA8 buffers)`.
     pub shared_fb: Option<(i32, u32, u8)>,
@@ -1611,6 +1612,7 @@ mod state_precomputed;
 mod state_resolve;
 mod state_shaders;
 mod state_storage;
+pub(crate) use state_storage::CaptureWaitKind;
 mod state_store_windows;
 mod state_sync;
 mod state_threads;

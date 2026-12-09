@@ -1391,6 +1391,9 @@ pub fn dispatch(
     if st.has_net_waiters() {
         st.pump_net_waiters(false);
     }
+    if st.has_capture_waiters() {
+        st.pump_capture_waiters();
+    }
     let outcome = if library_nid == crate::nid::lib::SCE_GXM && st.is_deferred_context(ctx.arg(0)) {
         let prev = st.swap_gxm_context(ctx.arg(0));
         let outcome = dispatch_inner(library_nid, func_nid, ctx, st);
@@ -1985,7 +1988,7 @@ fn dispatch_inner(
         audioin_nid::RELEASE_PORT => cont!(audioin::in_release_port(ctx, st)),
         audioin_nid::INPUT => audioin::in_input(ctx, st),
         audioin_nid::GET_ADOPT => cont!(audioin::in_get_adopt(ctx, st)),
-        audioin_nid::GET_STATUS => cont!(audioin::in_get_status(ctx, st)),
+        audioin_nid::GET_STATUS => audioin::in_get_status(ctx, st),
 
         // --- SceLiveAreaUtil: the gate the title's own package declares. -----------
         livearea_nid::GET_FRAME_REVISION => cont!(livearea::get_frame_revision(ctx, st)),
@@ -3050,9 +3053,9 @@ fn dispatch_inner(
         sv_nid::SCREENSHOT_SET_PARAM => cont!(services::app_util::screenshot_set_param(ctx, st)),
         sv_nid::SCREENSHOT_SET_OVERLAY_IMAGE => cont!(services::app_util::screenshot_set_overlay(ctx, st)),
         sv_nid::SCREENSHOT_ENABLE_NOTIFICATION => cont!(services::app_util::screenshot_enable_notification(ctx, st)),
-        sv_nid::SCREENSHOT_CAPTURE => cont!(services::app_util::screenshot_capture(ctx, st)),
-        sv_nid::PHOTO_EXPORT_FROM_DATA => cont!(services::app_util::photo_export_from_data(ctx, st)),
-        sv_nid::PHOTO_EXPORT_FROM_FILE => cont!(services::app_util::photo_export_from_file(ctx, st)),
+        sv_nid::SCREENSHOT_CAPTURE => services::app_util::screenshot_capture(ctx, st),
+        sv_nid::PHOTO_EXPORT_FROM_DATA => services::app_util::photo_export_from_data(ctx, st),
+        sv_nid::PHOTO_EXPORT_FROM_FILE => services::app_util::photo_export_from_file(ctx, st),
         sv_nid::PHOTO_EXPORT_IS_AVAILABLE_FROM_DATA => {
             cont!(services::app_util::photo_export_is_available_from_data(ctx, st))
         }
@@ -3392,7 +3395,7 @@ fn dispatch_inner(
         sv_nid::CAMERA_CLOSE => cont!(camera::close(ctx, st)),
         sv_nid::CAMERA_START => cont!(camera::start(ctx, st)),
         sv_nid::CAMERA_STOP => cont!(camera::stop(ctx, st)),
-        sv_nid::CAMERA_READ => cont!(camera::read(ctx, st)),
+        sv_nid::CAMERA_READ => camera::read(ctx, st),
         sv_nid::CAMERA_GET_REVERSE => cont!(camera::get_reverse(ctx, st)),
         sv_nid::CAMERA_SET_REVERSE => cont!(camera::set_reverse(ctx, st)),
         sv_nid::CAMERA_SET_BACKLIGHT => cont!(camera::set_backlight(ctx, st)),

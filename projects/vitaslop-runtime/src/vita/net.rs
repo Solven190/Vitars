@@ -598,7 +598,8 @@ pub(super) fn setsockopt(
     optval: Ptr,
     optlen: u32,
 ) -> i32 {
-    if optval.is_null() || optlen < 4 {
+    let wide = (level == 0xffff && optname == 0x80) || (level == 0 && matches!(optname, 12 | 13));
+    if optval.is_null() || optlen < if wide { 8 } else { 4 } {
         fail(st, SCE_NET_EINVAL)
     } else if !valid_sockopt(level, optname)
         || (level == 0xffff && (optname == 0x1007 || optname == 0x1008))
@@ -606,10 +607,14 @@ pub(super) fn setsockopt(
         fail(st, 42)
     } else {
         let v = ctx.read_u32(optval.addr());
-        if st.net_set_opt(s, level, optname, v) {
-            0
+        let extra = if wide {
+            ctx.read_u32(optval.addr() + 4)
         } else {
-            fail(st, SCE_NET_EBADF)
+            0
+        };
+        match st.net_set_opt(s, level, optname, v, extra) {
+            Ok(()) => 0,
+            Err(e) => fail(st, e),
         }
     }
 }
@@ -634,11 +639,17 @@ pub(super) fn getsockopt(
         fail(st, 42)
     } else {
         match st.net_get_opt(s, level, optname) {
-            None => fail(st, SCE_NET_EBADF),
-            Some(v) => {
-                let cap = (ctx.read_u32(optlen.addr()) as usize).min(4);
-                ctx.write_bytes(optval.addr(), &v.to_le_bytes()[..cap]);
-                ctx.write_u32(optlen.addr(), 4);
+            Err(e) => fail(st, e),
+            Ok((v, extra)) => {
+                let wide = (level == 0xffff && optname == 0x80)
+                    || (level == 0 && matches!(optname, 12 | 13));
+                let len = if wide { 8 } else { 4 };
+                let cap = (ctx.read_u32(optlen.addr()) as usize).min(len);
+                let mut bytes = [0u8; 8];
+                bytes[..4].copy_from_slice(&v.to_le_bytes());
+                bytes[4..].copy_from_slice(&extra.to_le_bytes());
+                ctx.write_bytes(optval.addr(), &bytes[..cap]);
+                ctx.write_u32(optlen.addr(), len as u32);
                 0
             }
         }
@@ -1211,7 +1222,7 @@ pub(super) fn epoll_wait(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
         ctx.ret(fail(st, SCE_NET_EINTR) as u32);
         return SvcOutcome::Continue;
     }
-    let ready = st.net_epoll_ready(eid);
+    let ready = st.net_epoll_ready(eid, maxevents as usize);
     if !ready.is_empty() {
         let n = ready.len().min(maxevents as usize);
         for (i, (mask, data)) in ready.iter().take(n).enumerate() {

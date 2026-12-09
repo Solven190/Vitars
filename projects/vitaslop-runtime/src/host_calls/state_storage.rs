@@ -816,3 +816,172 @@ impl VitaState {
         self.savedata.remove(mount, slot_id)
     }
 }
+
+pub(crate) enum CaptureWaitKind {
+    Photo {
+        path: String,
+        bytes: Vec<u8>,
+        out_path: u32,
+        pad: [u8; 3],
+    },
+    Screenshot,
+}
+
+pub(crate) struct CaptureWaiter {
+    thid: i32,
+    token: u64,
+    kind: CaptureWaitKind,
+    success: i32,
+    failure: i32,
+    deadline: std::time::Instant,
+    next_check: std::time::Instant,
+    cancelling: bool,
+}
+
+const CAPTURE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const CAPTURE_RECHECK: std::time::Duration = std::time::Duration::from_millis(10);
+
+impl VitaState {
+    pub(crate) fn capture_park(
+        &mut self,
+        token: u64,
+        kind: CaptureWaitKind,
+        success: i32,
+        failure: i32,
+    ) {
+        let now = std::time::Instant::now();
+        self.forget_capture_waiter(self.current);
+        self.capture_waiters.push(CaptureWaiter {
+            thid: self.current,
+            token,
+            kind,
+            success,
+            failure,
+            deadline: now + CAPTURE_WAIT,
+            next_check: now + CAPTURE_RECHECK,
+            cancelling: false,
+        });
+        self.park_for_us(10_000);
+    }
+
+    pub fn has_capture_waiters(&self) -> bool {
+        !self.capture_waiters.is_empty()
+    }
+
+    pub fn forget_capture_waiter(&mut self, thid: i32) {
+        let mut i = 0;
+        while i < self.capture_waiters.len() {
+            if self.capture_waiters[i].thid == thid {
+                let waiter = self.capture_waiters.remove(i);
+                self.world.abandon_capture(waiter.token);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub fn pump_capture_waiters(&mut self) {
+        if self.capture_waiters.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut i = 0;
+        while i < self.capture_waiters.len() {
+            let mut waiter = self.capture_waiters.remove(i);
+            let outcome = if now < waiter.next_check && now < waiter.deadline {
+                None
+            } else if let Some(success) = self.world.capture_outcome(waiter.token) {
+                Some(success)
+            } else if !waiter.cancelling && now >= waiter.deadline {
+                waiter.cancelling = true;
+                waiter.deadline = now + CAPTURE_WAIT;
+                waiter.next_check = now;
+                match self.world.cancel_capture(waiter.token) {
+                    crate::world::CaptureCancel::Outcome(success) => Some(success),
+                    crate::world::CaptureCancel::InProgress => {
+                        waiter.next_check = now + CAPTURE_RECHECK;
+                        None
+                    }
+                }
+            } else if waiter.cancelling && now >= waiter.deadline {
+                Some(self.world.abandon_capture(waiter.token))
+            } else if waiter.cancelling {
+                waiter.next_check = now + CAPTURE_RECHECK;
+                match self.world.cancel_capture(waiter.token) {
+                    crate::world::CaptureCancel::Outcome(success) => Some(success),
+                    crate::world::CaptureCancel::InProgress => None,
+                }
+            } else {
+                waiter.next_check = now + CAPTURE_RECHECK;
+                None
+            };
+            match outcome {
+                Some(success) => {
+                    let thid = waiter.thid;
+                    self.sleep_waiters.retain(|&(t, _)| t != thid);
+                    self.wall_waiters.retain(|&(t, _)| t != thid);
+                    note_next_wall_park(&self.wall_waiters);
+                    if success
+                        && let CaptureWaitKind::Photo {
+                            path,
+                            bytes,
+                            out_path,
+                            pad,
+                        } = waiter.kind
+                    {
+                        self.add_file(&path, bytes);
+                        if out_path != 0 {
+                            let mut buf = path.into_bytes();
+                            buf.push(0);
+                            self.pending_stat_writes
+                                .extend(super::net::word_writes(out_path, &buf, pad));
+                        }
+                    }
+                    let code = if success {
+                        waiter.success
+                    } else {
+                        waiter.failure
+                    };
+                    self.pending_resume_codes.push((thid, code as u32));
+                    push_wake!(self, thid);
+                }
+                None => {
+                    self.capture_waiters.insert(i, waiter);
+                    i += 1;
+                }
+            }
+        }
+        let thids: Vec<i32> = self.capture_waiters.iter().map(|w| w.thid).collect();
+        if wall_parks_served()
+            && let Some(now_us) = host_wall_us()
+        {
+            for thid in thids {
+                match self.wall_waiters.iter_mut().find(|(t, _)| *t == thid) {
+                    Some(entry) => {
+                        if entry.1 <= now_us {
+                            entry.1 = now_us.saturating_add(10_000);
+                        }
+                    }
+                    None => self
+                        .wall_waiters
+                        .push((thid, now_us.saturating_add(10_000))),
+                }
+            }
+            note_next_wall_park(&self.wall_waiters);
+        } else {
+            let now_us = self.virtual_us;
+            for thid in thids {
+                match self.sleep_waiters.iter_mut().find(|(t, _)| *t == thid) {
+                    Some(entry) => {
+                        if entry.1 <= now_us {
+                            entry.1 = now_us.saturating_add(10_000);
+                        }
+                    }
+                    None => self
+                        .sleep_waiters
+                        .push((thid, now_us.saturating_add(10_000))),
+                }
+            }
+        }
+    }
+}

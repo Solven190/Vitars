@@ -348,7 +348,9 @@ impl VitaState {
             self.guest_calls.forget_thread(thid);
             self.sleep_waiters.retain(|&(t, _)| t != thid);
             self.wall_waiters.retain(|&(t, _)| t != thid);
+            note_next_wall_park(&self.wall_waiters);
             self.forget_net_waiter(thid);
+            self.forget_capture_waiter(thid);
             self.signal_waiters.retain(|&t| t != thid);
             self.join_waiters.retain(|&(t, _, _)| t != thid);
             self.sync.forget_lwcond_waiter(thid);

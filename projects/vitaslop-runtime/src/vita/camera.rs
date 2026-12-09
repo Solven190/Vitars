@@ -5,6 +5,7 @@
 //! When a host supplies frames they arrive as RGBA8 and are converted
 //! here into the format the guest opened.
 
+use crate::SvcOutcome;
 use crate::host_calls::{GuestCtx, Ptr, VitaState};
 use crate::hostcall;
 use crate::world::CameraRequest;
@@ -293,23 +294,29 @@ fn convert(
 }
 
 /// int sceCameraRead(int devnum, SceCameraRead *pRead)
-#[hostcall]
-pub(super) fn read(ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32, read: Ptr) -> i32 {
-    read_inner(ctx, st, devnum, read)
+pub(super) fn read(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    let (code, pace) = read_inner(ctx, st, ctx.arg(0), Ptr(ctx.arg(1)));
+    ctx.ret(code as u32);
+    if pace && st.is_preemptive() {
+        st.park_for_us(2_000);
+        SvcOutcome::Block
+    } else {
+        SvcOutcome::Continue
+    }
 }
-fn read_inner(ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32, read: Ptr) -> i32 {
+fn read_inner(ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32, read: Ptr) -> (i32, bool) {
     if devnum > 1 || read.is_null() {
-        return ERR_PARAM;
+        return (ERR_PARAM, false);
     }
     let d = st.camera.devices[devnum as usize];
     if !d.open {
-        return ERR_NOT_OPEN;
+        return (ERR_NOT_OPEN, false);
     }
     if !d.started {
-        return ERR_NOT_START;
+        return (ERR_NOT_START, false);
     }
     if st.world.camera_failed(devnum) {
-        return ERR_NOT_MOUNTED;
+        return (ERR_NOT_MOUNTED, false);
     }
     let frame = st
         .world
@@ -318,9 +325,8 @@ fn read_inner(ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32, read: Ptr) ->
     let Some(frame) = frame else {
         // No new frame yet (permission pending or sensor warming up):
         // report already-read so the title retries, paced briefly.
-        std::thread::sleep(std::time::Duration::from_millis(2));
         ctx.write_u32(read.addr() + 12, 1);
-        return 0;
+        return (0, true);
     };
     let planes = convert(
         d.format,
@@ -351,7 +357,7 @@ fn read_inner(ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32, read: Ptr) ->
         ctx.write_u32(base + size_off + 4 * i as u32, d.sizes[i]);
         ctx.write_u32(base + ptr_off + 4 * i as u32, d.buffers[i]);
     }
-    0
+    (0, false)
 }
 
 fn get_value(ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32, out: Ptr, slot: usize) -> i32 {

@@ -756,7 +756,7 @@ impl VitaState {
     /// its mutex before resuming (it may re-block on the mutex first).
     pub fn advance_time_to(&mut self, to_us: u64) {
         if matches!(self.clock_source, ClockSource::Idle)
-            && self.has_net_waiters()
+            && (self.has_net_waiters() || self.has_capture_waiters())
             && !wall_parks_served()
         {
             #[cfg(not(target_arch = "wasm32"))]
@@ -808,6 +808,7 @@ impl VitaState {
         // successful completion, not a timed-out wait: wake it with its return value
         // (0) unchanged - no resume code.
         self.pump_net_waiters(true);
+        self.pump_capture_waiters();
         self.sleep_waiters.retain(|&(thid, deadline)| {
             if deadline <= now {
                 push_wake!(self, thid);

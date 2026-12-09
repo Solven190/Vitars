@@ -383,12 +383,15 @@ fn the_offline_socket_table_keeps_local_state() {
     let mut n = NetState::default();
     let s = n.socket("udp", 2, 2, 0);
     assert!(s >= 0x1000);
-    assert!(n.bind(s, 0x0100_007f, 3658) && n.set_opt(s, 1, 4, 9));
+    assert!(n.bind(s, 0x0100_007f, 3658) && n.set_opt(s, 0xffff, 0x1100, 9, 0).is_ok());
     assert_eq!(n.local_addr(s), Some((0x0100_007f, 3658)));
-    assert_eq!((n.get_opt(s, 1, 4), n.get_opt(s, 1, 5)), (Some(9), Some(0)));
+    assert_eq!(
+        (n.get_opt(s, 0xffff, 0x1100), n.get_opt(s, 0xffff, 0x1005)),
+        (Ok((1, 0)), Ok((0, 0)))
+    );
     assert!(n.close(s));
     assert!(!n.socket_exists(s) && !n.bind(s, 0, 0));
-    assert_eq!(n.get_opt(s, 1, 4), None);
+    assert_eq!(n.get_opt(s, 0xffff, 0x1100), Err(9));
 }
 
 /// Deleting an http template frees everything under it, and ids are never reused.
