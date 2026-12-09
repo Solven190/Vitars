@@ -7,9 +7,8 @@ const MOTION_STATE_SIZE: usize = 0xF8;
 const MOTION_SENSOR_STATE_SIZE: usize = 0x40;
 const MAX_SENSOR_RECORDS: i32 = 64;
 const NOT_SAMPLING: i32 = 0x8036_0206u32 as i32;
-const NULL_PARAMETER: i32 = 0x8036_0209u32 as i32;
+const NULL_PARAMETER: i32 = 0x8036_0200u32 as i32;
 const OUT_OF_BOUNDS: i32 = 0x8036_0205u32 as i32;
-const ANGLE_OUT_OF_RANGE: i32 = 0x8036_020au32 as i32;
 
 fn put_f32(buf: &mut [u8], off: usize, v: f32) {
     buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
@@ -68,7 +67,7 @@ fn rotation_matrix(q: [f32; 4]) -> [f32; 16] {
     ]
 }
 
-// Acceleration is the gravity vector, so basic orientation is its opposite.
+// Proper acceleration points along the dominant device axis at rest.
 fn basic_orientation(accel: [f32; 3], threshold_deg: f32) -> [f32; 3] {
     let mag = accel.iter().map(|x| x * x).sum::<f32>().sqrt();
     if mag < 0.1 {
@@ -79,7 +78,7 @@ fn basic_orientation(accel: [f32; 3], threshold_deg: f32) -> [f32; 3] {
     let axis = (0..3).max_by(|&a, &b| unit[a].abs().total_cmp(&unit[b].abs())).unwrap();
     let mut out = [0.0; 3];
     if unit[axis].abs() >= limit {
-        out[axis] = -unit[axis].signum();
+        out[axis] = unit[axis].signum();
     }
     out
 }
@@ -177,7 +176,7 @@ pub(in crate::vita) fn motion_get_sensor_state(ctx: &mut GuestCtx, st: &mut Vita
     if !st.motion.sampling {
         ctx.ret(NOT_SAMPLING as u32); return;
     }
-    if num_records <= 0 || num_records >= MAX_SENSOR_RECORDS {
+    if num_records <= 0 || num_records > MAX_SENSOR_RECORDS {
         ctx.ret(OUT_OF_BOUNDS as u32); return;
     }
     if state.is_null() {
@@ -310,10 +309,10 @@ pub(in crate::vita) fn motion_magnetometer_set(ctx: &mut GuestCtx, st: &mut Vita
 
 #[hostcall]
 pub(in crate::vita) fn motion_set_angle_threshold(ctx: &mut GuestCtx, st: &mut VitaState, angle: f32) -> i32 {
-    if !angle.is_finite() || angle > 45.0 {
-        ctx.ret(ANGLE_OUT_OF_RANGE as u32); return;
+    if !angle.is_finite() || !(0.0..=45.0).contains(&angle) {
+        ctx.ret(OUT_OF_BOUNDS as u32); return;
     }
-    st.motion.angle_threshold = angle.max(0.0).to_bits();
+    st.motion.angle_threshold = angle.to_bits();
     0
 }
 
@@ -375,8 +374,8 @@ mod tests {
 
     #[test]
     fn basic_orientation_faces_up() {
-        assert_eq!(basic_orientation([0.0, 0.0, -1.0], 20.0), [0.0, 0.0, 1.0]);
-        assert_eq!(basic_orientation([0.0, 0.1, -0.99], 20.0), [0.0, 0.0, 1.0]);
+        assert_eq!(basic_orientation([0.0, 0.0, 1.0], 20.0), [0.0, 0.0, 1.0]);
+        assert_eq!(basic_orientation([0.0, 0.1, 0.99], 20.0), [0.0, 0.0, 1.0]);
     }
 
     #[test]

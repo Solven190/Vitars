@@ -165,7 +165,7 @@ fun PlayerScreen(
         if (!NativeBridge.libraryLoaded) return
         val rotation = (context as? android.app.Activity)?.windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
         val q = rotatedMotionQuat(lastRawMotionQuatRef.get(), rotation)
-        NativeBridge.nativeSetMotion(0f, 0f, -1f, 0f, 0f, 0f, q[0], q[1], q[2], q[3])
+        NativeBridge.nativeSetMotion(0f, 0f, 1f, 0f, 0f, 0f, q[0], q[1], q[2], q[3])
     }
     var inputResetGeneration by remember { mutableStateOf(0) }
     val rearHeldState = rememberUpdatedState(rearHeld)
@@ -511,7 +511,7 @@ fun PlayerScreen(
         }
         val manager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         if (manager == null) return@DisposableEffect onDispose {}
-        var accel = floatArrayOf(0f, 0f, -1f)
+        var accel = floatArrayOf(0f, 0f, 1f)
         var gyro = floatArrayOf(0f, 0f, 0f)
         var quat = lastRawMotionQuatRef.get()
         var accelAt = 0L
@@ -522,7 +522,7 @@ fun PlayerScreen(
             if (!NativeBridge.libraryLoaded) return
             val rotation = (context as? android.app.Activity)?.windowManager?.defaultDisplay?.rotation ?: displayRotation
             val now = android.os.SystemClock.elapsedRealtimeNanos()
-            val liveAccel = if (accelAt != 0L && now - accelAt > 1_000_000_000L) floatArrayOf(0f, 0f, -1f) else accel
+            val liveAccel = if (accelAt != 0L && now - accelAt > 1_000_000_000L) floatArrayOf(0f, 0f, 1f) else accel
             val liveGyro = if (gyroAt == 0L || now - gyroAt > 250_000_000L) floatArrayOf(0f, 0f, 0f) else gyro
             val liveQuat = if (quatAt != 0L && now - quatAt > 1_000_000_000L) lastRawMotionQuatRef.get() else quat
             val (ax, ay) = when (rotation) {
@@ -544,7 +544,7 @@ fun PlayerScreen(
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
             override fun onSensorChanged(event: SensorEvent) {
                 when (event.sensor.type) {
-                    Sensor.TYPE_ACCELEROMETER -> { accel = floatArrayOf(-event.values[0] / 9.80665f, -event.values[1] / 9.80665f, -event.values[2] / 9.80665f); accelAt = android.os.SystemClock.elapsedRealtimeNanos() }
+                    Sensor.TYPE_ACCELEROMETER -> { accel = floatArrayOf(event.values[0] / 9.80665f, event.values[1] / 9.80665f, event.values[2] / 9.80665f); accelAt = android.os.SystemClock.elapsedRealtimeNanos() }
                     Sensor.TYPE_GYROSCOPE -> { gyro = floatArrayOf(event.values[0], event.values[1], event.values[2]); gyroAt = android.os.SystemClock.elapsedRealtimeNanos() }
                     Sensor.TYPE_GAME_ROTATION_VECTOR, Sensor.TYPE_ROTATION_VECTOR -> {
                         val q = FloatArray(4)

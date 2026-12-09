@@ -87,7 +87,7 @@ pub struct MotionFrame {
     pub quaternion: [f32; 4],
 }
 impl Default for MotionFrame {
-    fn default() -> Self { Self { acceleration:[0.0,0.0,-1.0], angular_velocity:[0.0;3], quaternion:[0.0,0.0,0.0,1.0] } }
+    fn default() -> Self { Self { acceleration:[0.0,0.0,1.0], angular_velocity:[0.0;3], quaternion:[0.0,0.0,0.0,1.0] } }
 }
 impl MotionFrame {
     pub fn sanitized(self) -> Self {
