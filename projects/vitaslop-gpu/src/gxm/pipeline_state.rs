@@ -347,10 +347,17 @@ pub(super) fn gxm_blend_factor(f: u8) -> wgpu::BlendFactor {
     }
 }
 
-/// Map a `SceGxmBlendFunc` pair (func, src, dst) to a wgpu blend component. `MIN`/`MAX`
-/// ignore the factors, exactly as the hardware does.
+/// Map a `SceGxmBlendFunc` pair (func, src, dst) to a wgpu blend component. `NONE`
+/// replaces this component and `MIN`/`MAX` ignore the factors, exactly as the hardware does.
 pub(super) fn gxm_blend_component(func: u8, src: u8, dst: u8) -> wgpu::BlendComponent {
     use wgpu::BlendOperation as O;
+    if func == 0 {
+        return wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::Zero,
+            operation: O::Add,
+        };
+    }
     let operation = match func {
         2 => O::Subtract,
         3 => O::ReverseSubtract,

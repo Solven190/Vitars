@@ -82,6 +82,31 @@ mod color_mask_tests {
 }
 
 #[cfg(test)]
+mod blend_mapping_tests {
+    use super::gxm_blend_state;
+    use wgpu::{BlendFactor as F, BlendOperation as O};
+
+    #[test]
+    fn a_none_blend_func_replaces_only_its_own_component() {
+        // Colour NONE with alpha ADD, then the reverse; the NONE side's factors are
+        // deliberately not ONE/ZERO, as a title may leave them unset.
+        let color_none = gxm_blend_state([15, 0, 1, 4, 5, 1, 5]).unwrap();
+        assert_eq!(color_none.color.src_factor, F::One);
+        assert_eq!(color_none.color.dst_factor, F::Zero);
+        assert_eq!(color_none.color.operation, O::Add);
+        assert_eq!(color_none.alpha.src_factor, F::One);
+        assert_eq!(color_none.alpha.dst_factor, F::OneMinusSrcAlpha);
+
+        let alpha_none = gxm_blend_state([15, 1, 0, 4, 5, 4, 5]).unwrap();
+        assert_eq!(alpha_none.color.src_factor, F::SrcAlpha);
+        assert_eq!(alpha_none.color.dst_factor, F::OneMinusSrcAlpha);
+        assert_eq!(alpha_none.alpha.src_factor, F::One);
+        assert_eq!(alpha_none.alpha.dst_factor, F::Zero);
+        assert_eq!(alpha_none.alpha.operation, O::Add);
+    }
+}
+
+#[cfg(test)]
 mod fallback_evidence_tests {
     /// The base64 in a fatal refusal is hand-rolled (this crate has no encoder and one
     /// dependency for one diagnostic is not a trade worth making), so it is checked against
