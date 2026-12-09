@@ -34,7 +34,7 @@ use jni::JavaVM;
 use vitaslop_frontend::settings::effective;
 use vitaslop_native::{
     BootContent, RunReport, SaveStore, ThreadedScheduler, VitaEnv, boot_retail_exec_content,
-    compile_cache::CompileCache,
+    compile_cache::{COMPAT_EPOCH, CompileCache},
 };
 use vitaslop_platform::knobs::{OVERRIDABLE, set_override};
 use vitaslop_runtime::capture::Scene;
@@ -513,13 +513,12 @@ fn native_boot(
         state.booting.store(true, Ordering::Release);
     }
     let _booting = ClearBootingOnDrop(lock_bridge().booting.clone());
-    let (input, audio_ring, renderer, version, epoch, files_dir) = {
+    let (input, audio_ring, renderer, epoch, files_dir) = {
         let state = lock_bridge();
         (
             state.input.clone(),
             state.audio_ring.clone(),
             state.renderer.clone(),
-            state.version.clone(),
             state.boot_epoch,
             state.files_dir.clone(),
         )
@@ -547,14 +546,13 @@ fn native_boot(
         vitaslop_frontend::settings::Scaling::Fit => gfx::Scaling::Fit,
     };
     let world = AndroidWorld::new(input);
-    // Compiled modules are cached under the game dir, keyed on the app
-    // version: the app process binary never changes across updates, so the
-    // default exe-based token would reuse a stale build's cache.
+    // Compiled modules are cached under the game dir, keyed on the
+    // compatibility epoch so app updates reuse them while it is unchanged.
     let (content, suffix) = boot_content(&files_dir, &game_dir);
     let cache = CompileCache::new_with_token(
         std::path::Path::new(&game_dir),
         &format!("eboot.bin{suffix}"),
-        &version,
+        COMPAT_EPOCH,
     );
     // PC tracking names a trap's block by guest PC.
     vitaslop_transpiler::set_track_pc(true);
@@ -793,7 +791,6 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
             flush_save(&mut state.save, &mut old, true);
         }
         let game_dir = state.game_dir.clone();
-        let version = state.version.clone();
         let save_root = state.save_root.clone();
         let files_dir = state.files_dir.clone();
         let input = state.input.clone();
@@ -804,10 +801,10 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
         state.booting.store(true, Ordering::Release);
         state.summary_emitted = false;
         Some((
-            path, game_dir, version, save_root, files_dir, input, audio_ring, renderer,
+            path, game_dir, save_root, files_dir, input, audio_ring, renderer,
         ))
     };
-    let Some((path, game_dir, version, save_root, files_dir, input, audio_ring, renderer)) =
+    let Some((path, game_dir, save_root, files_dir, input, audio_ring, renderer)) =
         load_exec
     else {
         set_error(
@@ -823,7 +820,7 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
     let cache = CompileCache::new_with_token(
         std::path::Path::new(&game_dir),
         &format!("{path}{suffix}"),
-        &version,
+        COMPAT_EPOCH,
     );
     // PC tracking on for this run.
     vitaslop_transpiler::set_track_pc(true);

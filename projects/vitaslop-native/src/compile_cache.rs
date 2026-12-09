@@ -1,5 +1,5 @@
-//! The desktop's COMPILE CACHE: a title's transpiled AND Cranelift-compiled guest module, kept
-//! beside the game so only the first boot after a build pays for them - MEASURED on one retail
+//! The COMPILE CACHE: a title's transpiled AND Cranelift-compiled guest module, kept
+//! beside the game so only the first boot for a build or epoch pays for them - MEASURED on one retail
 //! title, 58 s of transpile + validate + compile before the first frame.
 //!
 //! Layout, inside the game's own directory (so deleting the game deletes it):
@@ -12,9 +12,9 @@
 //! The layout also carries a format version; an entry written under another version is a
 //! miss, never a misparse under the new spelling.
 //! `<name>` = `<build>-<settings>-<exec>`:
-//!   build     this executable's identity (its size and modified time), so every new build of
-//!             the emulator invalidates every stored module - the browser keys the same way on its
-//!             bundle's build stamp (vitaslop-web's README);
+//!   build     this executable's identity (its size and modified time) on desktop, so every
+//!             new build invalidates stored modules there; Android passes [`COMPAT_EPOCH`]
+//!             instead, so an app update reuses modules while the epoch is unchanged;
 //!   settings  the transpiler's resolved emit settings (`codegen_fingerprint`), fuel included;
 //!   exec      which executable of the game this is (a title can chain-load another), plus the
 //!             code hash of a rePatch overlay replacing its executables when one is on.
@@ -41,13 +41,16 @@ const LAYOUT_VERSION: u32 = 2;
 /// The cache's directory name inside a game directory. A walker of the game's files skips it.
 pub const DIR: &str = "vitaslop-transpiled";
 
+/// Android cache compatibility epoch. Bump in the same commit as any
+/// transpiler, linker, inline, layout or engine-config semantic change.
+pub const COMPAT_EPOCH: &str = "epoch1";
+
 /// Where one game's compiled modules live, and which of its executables is booting.
 pub struct CompileCache {
     dir: PathBuf,
     exec: String,
     /// Build identity baked into entry names. The default is [`build_token`];
-    /// a host whose executable never changes across its own updates (an
-    /// Android app process) passes its app version instead.
+    /// Android passes [`COMPAT_EPOCH`] instead.
     build: String,
 }
 
@@ -285,7 +288,7 @@ impl Entry {
             return None;
         }
         // SAFETY: the file is one this module wrote with `Module::serialize` into the game's own
-        // cache directory, under a name that includes this executable's build, and the layout's
+        // cache directory, under a name that includes the build or compatibility epoch, and the layout's
         // hash just tied its contents to that layout; wasmtime also checks that it was compiled
         // by a compatible engine and refuses it otherwise. `deserialize_file` maps the file, so
         // it must not change under the module: this cache only ever replaces an entry by atomic
@@ -401,6 +404,26 @@ mod tests {
         assert_eq!(got.stubbed, want.stubbed);
         assert_eq!(got.stub_wasm_indices, want.stub_wasm_indices);
         assert_eq!(got.decode_gaps, want.decode_gaps);
+    }
+
+    #[test]
+    fn compat_epoch_names_entries_and_evicts_other_epochs() {
+        let dir = std::env::temp_dir().join(format!("vitaslop-cache-epoch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Engine::default();
+        let module = Module::new(&engine, "(module)").expect("empty module compiles");
+        let old = CompileCache::new_with_token(&dir, "eboot.bin", "epoch0").entry("settings");
+        old.store(&module, &layout());
+        assert!(old.path("cwasm").exists());
+        let current =
+            CompileCache::new_with_token(&dir, "eboot.bin", COMPAT_EPOCH).entry("settings");
+        assert!(current.name.starts_with(&format!("{COMPAT_EPOCH}-")));
+        current.store(&module, &layout());
+        assert!(!old.path("cwasm").exists());
+        assert!(!old.path("layout").exists());
+        assert!(current.path("cwasm").exists());
+        assert!(current.load(&engine).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
