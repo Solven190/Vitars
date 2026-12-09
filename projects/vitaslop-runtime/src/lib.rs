@@ -61,8 +61,9 @@ pub use sched::{
 };
 pub use timeline::{InputSegment, SharedTimeline, Timeline, TimelineWorld};
 pub use world::{
-    CameraFrame, CameraRequest, CtrlFrame, DeterministicWorld, HostNetwork, HostPower, LocationFix, LocationPermission, MAX_TOUCH_POINTS, MotionFrame, Record,
-    Replay, TouchFrame, TouchPoint, World, WorldEvent,
+    CameraFrame, CameraRequest, CaptureCancel, CtrlFrame, DeterministicWorld, HostNetwork,
+    HostPower, LocationFix, LocationPermission, MAX_TOUCH_POINTS, MotionFrame, Record, Replay,
+    ScreenshotConfig, TouchFrame, TouchPoint, World, WorldEvent,
 };
 
 /// Write a Vita host handler as a typed function; the macro generates the AAPCS-

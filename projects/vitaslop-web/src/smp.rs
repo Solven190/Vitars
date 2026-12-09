@@ -1376,7 +1376,9 @@ impl State {
             .filter(|&i| !rt_only || self.threads[i].rt)
             .collect();
         if mine.is_empty() {
-            self.core_idle[w] = true;
+            if !rt_only {
+                self.core_idle[w] = true;
+            }
             return None;
         }
         if let Some(win) = lockstep().filter(|_| !rt_only) {
@@ -1387,11 +1389,12 @@ impl State {
                 .map(|v| self.core_work[v])
                 .min();
             if let Some(lag) = lag {
-                if self.core_idle[w] {
-                    self.core_work[w] = self.core_work[w].max(lag);
-                } else if self.core_work[w] > lag.saturating_add(win) {
+                if self.core_work[w] > lag.saturating_add(win) {
                     self.lockstep_waits += 1;
                     return None;
+                }
+                if self.core_idle[w] {
+                    self.core_work[w] = self.core_work[w].max(lag);
                 }
             }
             self.core_idle[w] = false;
@@ -2137,7 +2140,14 @@ async fn helper_loop(sh: &Arc<Shared>, engine: &BrowserEngine, w: usize) {
                 Job::Run(i, t.birth.take(), t.patch.take(), t.thid, t.priority)
             } else if st.globally_idle() {
                 st.idle_step(sh, engine);
-                Job::Again
+                if st.verdict.is_none()
+                    && st.globally_idle()
+                    && vitaslop_runtime::host_calls::next_wall_park_us().is_some()
+                {
+                    Job::Wait(false)
+                } else {
+                    Job::Again
+                }
             } else {
                 if trace().is_some() {
                     let mut c = [st.running as u16, 0, 0, st.forwards.len() as u16, st.early.len() as u16];
@@ -3068,6 +3078,7 @@ impl SmpRun {
             // and calling it while `st` is held deadlocked the run at f0.
             let tl = now_ms();
             let mut idle_span: Option<(f64, f64)> = None;
+            let mut wait_ms: Option<f64> = None;
             let got_lock_at;
             {
                 let mut st = self.sh.state.lock().unwrap();
@@ -3103,17 +3114,26 @@ impl SmpRun {
                     let ti = now_ms();
                     st.idle_step(&self.sh, &self.engine);
                     idle_span = Some((ti, now_ms()));
+                    if st.verdict.is_none()
+                        && st.globally_idle()
+                        && let Some(t) = vitaslop_runtime::host_calls::next_wall_park_us()
+                    {
+                        let now = (abs_ms() * 1000.0) as u64;
+                        wait_ms = Some((t.saturating_sub(now) as f64 / 1000.0).clamp(0.1, 50.0));
+                    }
                 }
             }
             trace_w0(b'l', tl, got_lock_at);
             if let Some((a, b)) = idle_span {
                 trace_w0(b'i', a, b);
-                continue;
+                if wait_ms.is_none() {
+                    continue;
+                }
             }
             // `z`: this worker asleep on its bell; the `V` inside one and the span's end are the
             // flip-to-notice latency.
             let tz = now_ms();
-            wait_async(&self.sh.bells[0], bell, 4.0).await;
+            wait_async(&self.sh.bells[0], bell, wait_ms.unwrap_or(4.0)).await;
             trace_w0(b'z', tz, now_ms());
         }
     }

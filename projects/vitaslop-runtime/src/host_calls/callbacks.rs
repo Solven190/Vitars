@@ -233,6 +233,12 @@ impl OneShotCallback {
         self.delivered = false;
     }
 
+    pub(super) fn rearm(&mut self) {
+        if self.registered.is_some() {
+            self.delivered = false;
+        }
+    }
+
     pub(super) fn mark_delivered(&mut self) {
         self.delivered = true;
     }

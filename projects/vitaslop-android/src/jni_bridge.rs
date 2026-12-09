@@ -3,10 +3,12 @@
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use vitaslop_runtime::world::{ImeDialogAnswer, TextKey};
-use vitaslop_runtime::world::{CameraFrame, CameraRequest, HostNetwork, HostPower};
+use vitaslop_runtime::world::{
+    CameraFrame, CameraRequest, CaptureCancel, HostNetwork, HostPower, ImeDialogAnswer,
+    ScreenshotConfig, TextKey,
+};
 use vitaslop_runtime::{CtrlFrame, MotionFrame, TouchFrame, World};
 
 /// The guest keyboard's longest text (`SceImeParam.maxTextLength` is capped
@@ -57,6 +59,28 @@ pub struct SharedInput {
     capture: Mutex<CaptureState>,
 }
 
+pub const CAPTURE_RUNNING: u8 = 0;
+pub const CAPTURE_DENIED: u8 = 1;
+pub const CAPTURE_ERROR: u8 = 2;
+pub const CAPTURE_STOPPED: u8 = 3;
+const CAPTURE_UNKNOWN: u8 = 4;
+const CAPTURE_TOKEN_MAX: usize = 256;
+const CAPTURE_OUTCOME_RETAIN: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureTokenState {
+    Pending,
+    Claimed,
+    Completed(bool),
+    Cancelled,
+}
+
+struct CaptureToken {
+    state: CaptureTokenState,
+    awaited: bool,
+    finished_at: Option<Instant>,
+}
+
 #[derive(Default)]
 struct CaptureState {
     available: [bool; 3],
@@ -64,13 +88,207 @@ struct CaptureState {
     camera_gen: u64,
     camera_frames: [Option<CameraFrame>; 2],
     camera_seq: u64,
+    camera_state: u8,
+    camera_running_since: Option<Instant>,
+    camera_last_frame_at: Option<Instant>,
     mic_freq: Option<u32>,
     mic_gen: u64,
     mic_ring: std::collections::VecDeque<i16>,
+    mic_ring_start: u64,
+    mic_total: u64,
+    mic_ports: Vec<(i32, u32)>,
+    mic_cursors: std::collections::HashMap<i32, u64>,
+    mic_state: u8,
     power: HostPower,
     network: Option<HostNetwork>,
-    photos: std::collections::VecDeque<(String, Vec<u8>)>,
-    screenshots: u64,
+    photos: std::collections::VecDeque<(u64, String, Vec<u8>)>,
+    screenshots: std::collections::VecDeque<(u64, ScreenshotConfig)>,
+    capture_next_token: u64,
+    capture_tokens: std::collections::HashMap<u64, CaptureToken>,
+    capture_token_order: std::collections::VecDeque<u64>,
+}
+
+impl CaptureState {
+    fn next_capture_token(&mut self) -> u64 {
+        loop {
+            self.capture_next_token = self.capture_next_token.wrapping_add(1);
+            if self.capture_next_token == 0 {
+                self.capture_next_token = 1;
+            }
+            if !self.capture_tokens.contains_key(&self.capture_next_token) {
+                return self.capture_next_token;
+            }
+        }
+    }
+
+    fn evict_capture_tokens(&mut self) {
+        self.capture_token_order
+            .retain(|token| self.capture_tokens.contains_key(token));
+        while self.capture_tokens.len() >= CAPTURE_TOKEN_MAX {
+            let position = self.capture_token_order.iter().position(|old| {
+                self.capture_tokens.get(old).is_some_and(|token| {
+                    !token.awaited
+                        && matches!(
+                            token.state,
+                            CaptureTokenState::Completed(_) | CaptureTokenState::Cancelled
+                        )
+                        && token
+                            .finished_at
+                            .is_some_and(|at| at.elapsed() >= CAPTURE_OUTCOME_RETAIN)
+                })
+            });
+            let Some(position) = position else {
+                break;
+            };
+            if let Some(old) = self.capture_token_order.remove(position) {
+                self.capture_tokens.remove(&old);
+            }
+        }
+    }
+
+    fn register_capture_token(&mut self) -> Option<u64> {
+        self.evict_capture_tokens();
+        if self.capture_tokens.len() >= CAPTURE_TOKEN_MAX {
+            return None;
+        }
+        let token = self.next_capture_token();
+        self.capture_tokens.insert(
+            token,
+            CaptureToken {
+                state: CaptureTokenState::Pending,
+                awaited: false,
+                finished_at: None,
+            },
+        );
+        self.capture_token_order.push_back(token);
+        Some(token)
+    }
+
+    fn record_capture_outcome(&mut self, token: u64, success: bool) {
+        if let Some(entry) = self.capture_tokens.get_mut(&token)
+            && matches!(
+                entry.state,
+                CaptureTokenState::Pending | CaptureTokenState::Claimed
+            )
+        {
+            entry.state = CaptureTokenState::Completed(success);
+            entry.finished_at = Some(Instant::now());
+        }
+        self.evict_capture_tokens();
+    }
+
+    fn capture_outcome(&mut self, token: u64) -> Option<bool> {
+        match self.capture_tokens.get_mut(&token) {
+            Some(entry) => match entry.state {
+                CaptureTokenState::Completed(success) => {
+                    self.capture_tokens.remove(&token);
+                    Some(success)
+                }
+                CaptureTokenState::Cancelled => {
+                    self.capture_tokens.remove(&token);
+                    Some(false)
+                }
+                CaptureTokenState::Pending | CaptureTokenState::Claimed => {
+                    entry.awaited = true;
+                    None
+                }
+            },
+            None => None,
+        }
+    }
+
+    fn claim_capture(&mut self, token: u64) -> bool {
+        match self.capture_tokens.get_mut(&token) {
+            Some(entry) => match entry.state {
+                CaptureTokenState::Pending => {
+                    entry.state = CaptureTokenState::Claimed;
+                    true
+                }
+                CaptureTokenState::Claimed => true,
+                CaptureTokenState::Completed(_) | CaptureTokenState::Cancelled => false,
+            },
+            None => false,
+        }
+    }
+
+    fn release_capture_claim(&mut self, token: u64) {
+        if let Some(entry) = self.capture_tokens.get_mut(&token)
+            && entry.state == CaptureTokenState::Claimed
+        {
+            entry.state = CaptureTokenState::Pending;
+        }
+    }
+
+    fn cancel_capture(&mut self, token: u64) -> CaptureCancel {
+        match self.capture_tokens.get_mut(&token) {
+            Some(entry) => match entry.state {
+                CaptureTokenState::Completed(success) => {
+                    self.capture_tokens.remove(&token);
+                    CaptureCancel::Outcome(success)
+                }
+                CaptureTokenState::Cancelled => {
+                    self.capture_tokens.remove(&token);
+                    CaptureCancel::Outcome(false)
+                }
+                CaptureTokenState::Pending => {
+                    entry.state = CaptureTokenState::Cancelled;
+                    entry.finished_at = Some(Instant::now());
+                    self.photos.retain(|(queued, _, _)| *queued != token);
+                    self.screenshots.retain(|(queued, _)| *queued != token);
+                    CaptureCancel::Outcome(false)
+                }
+                CaptureTokenState::Claimed => {
+                    entry.awaited = true;
+                    CaptureCancel::InProgress
+                }
+            },
+            None => CaptureCancel::Outcome(false),
+        }
+    }
+
+    fn abandon_capture(&mut self, token: u64) -> bool {
+        match self.capture_tokens.get_mut(&token) {
+            Some(entry) => match entry.state {
+                CaptureTokenState::Completed(success) => {
+                    self.capture_tokens.remove(&token);
+                    success
+                }
+                CaptureTokenState::Cancelled => {
+                    self.capture_tokens.remove(&token);
+                    false
+                }
+                CaptureTokenState::Pending | CaptureTokenState::Claimed => {
+                    entry.state = CaptureTokenState::Cancelled;
+                    entry.awaited = false;
+                    entry.finished_at = Some(Instant::now());
+                    self.photos.retain(|(queued, _, _)| *queued != token);
+                    self.screenshots.retain(|(queued, _)| *queued != token);
+                    false
+                }
+            },
+            None => false,
+        }
+    }
+
+    fn reset_mic_timeline(&mut self) {
+        self.mic_ring.clear();
+        self.mic_ring_start = 0;
+        self.mic_total = 0;
+        self.mic_cursors.clear();
+    }
+
+    fn refresh_mic_freq(&mut self) {
+        let freq = self.mic_ports.iter().map(|(_, freq)| *freq).max();
+        if freq != self.mic_freq {
+            self.mic_freq = freq;
+            self.mic_gen = self.mic_gen.wrapping_add(1);
+            self.mic_state = CAPTURE_UNKNOWN;
+            self.reset_mic_timeline();
+            for (port, _) in &self.mic_ports {
+                self.mic_cursors.insert(*port, 0);
+            }
+        }
+    }
 }
 
 /// Guest text-entry state under one lock, so checking a session and
@@ -117,7 +335,11 @@ impl Default for SharedInput {
             touch: Mutex::new([TouchFrame::default(); 2]),
             motion: Mutex::new((MotionFrame::default(), Instant::now())),
             ime: Mutex::new(ImeState::default()),
-            capture: Mutex::new(CaptureState::default()),
+            capture: Mutex::new(CaptureState {
+                camera_state: CAPTURE_UNKNOWN,
+                mic_state: CAPTURE_UNKNOWN,
+                ..CaptureState::default()
+            }),
         }
     }
 }
@@ -238,33 +460,88 @@ impl SharedInput {
         self.lock_capture().available = [front, back, mic];
     }
 
-    /// [cameraGen, device, width, height, active, micGen, micFreq]
-    pub fn capture_request(&self) -> [i32; 7] {
+    /// [cameraGen, device, width, height, active, micGen, micFreq, framerate]
+    pub fn capture_request(&self) -> [i64; 8] {
         let c = self.lock_capture();
-        let (dev, w, h, active) = match c.camera_request {
-            Some(r) => (r.device as i32, r.width as i32, r.height as i32, i32::from(r.active)),
-            None => (-1, 0, 0, 0),
+        let (dev, w, h, active, framerate) = match c.camera_request {
+            Some(r) => (
+                i64::from(r.device),
+                i64::from(r.width),
+                i64::from(r.height),
+                i64::from(r.active),
+                i64::from(r.framerate),
+            ),
+            None => (-1, 0, 0, 0, 0),
         };
         [
-            c.camera_gen as i32,
+            c.camera_gen as i64,
             dev,
             w,
             h,
             active,
-            c.mic_gen as i32,
-            c.mic_freq.unwrap_or(0) as i32,
+            c.mic_gen as i64,
+            i64::from(c.mic_freq.unwrap_or(0)),
+            framerate,
         ]
     }
 
-    pub fn push_camera_frame(&self, device: usize, generation: u64, width: u32, height: u32, rgba: Vec<u8>) {
+    pub fn report_capture_state(&self, kind: u8, generation: u64, state: u8) {
+        let mut c = self.lock_capture();
+        match kind {
+            0 if generation == c.camera_gen => {
+                if state == CAPTURE_RUNNING && c.camera_state != CAPTURE_RUNNING {
+                    c.camera_running_since = Some(Instant::now());
+                    c.camera_last_frame_at = None;
+                }
+                c.camera_state = state;
+                if state != CAPTURE_RUNNING {
+                    c.camera_frames = [None, None];
+                    c.camera_running_since = None;
+                    c.camera_last_frame_at = None;
+                }
+            }
+            1 if generation == c.mic_gen => {
+                c.mic_state = state;
+                if state != CAPTURE_RUNNING {
+                    c.mic_ring.clear();
+                    c.mic_ring_start = c.mic_total;
+                    let total = c.mic_total;
+                    for cursor in c.mic_cursors.values_mut() {
+                        *cursor = total;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn push_camera_frame(
+        &self,
+        device: usize,
+        generation: u64,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    ) {
         let mut c = self.lock_capture();
         if generation != c.camera_gen || device > 1 {
             return;
         }
-        if rgba.len() != (width as usize).saturating_mul(height as usize).saturating_mul(4) {
+        if !c
+            .camera_request
+            .is_some_and(|r| r.active && r.device as usize == device)
+        {
             return;
         }
-        c.camera_seq += 1;
+        if rgba.len()
+            != (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(4)
+        {
+            return;
+        }
+        c.camera_last_frame_at = Some(Instant::now());
+        c.camera_seq = c.camera_seq.wrapping_add(1);
         let seq = c.camera_seq;
         c.camera_frames[device] = Some(CameraFrame {
             width,
@@ -283,9 +560,13 @@ impl SharedInput {
         if generation != c.mic_gen {
             return;
         }
+        let Some(freq) = c.mic_freq else { return };
         c.mic_ring.extend(samples.iter().copied());
-        while c.mic_ring.len() > 96_000 {
+        c.mic_total = c.mic_total.wrapping_add(samples.len() as u64);
+        let cap = (freq as usize).saturating_mul(4).max(96_000);
+        while c.mic_ring.len() > cap {
             c.mic_ring.pop_front();
+            c.mic_ring_start = c.mic_ring_start.wrapping_add(1);
         }
     }
 
@@ -297,15 +578,32 @@ impl SharedInput {
         self.lock_capture().network = network;
     }
 
-    pub fn take_photo(&self) -> Option<(String, Vec<u8>)> {
+    pub fn take_photo(&self) -> Option<(u64, String, Vec<u8>)> {
         self.lock_capture().photos.pop_front()
     }
 
-    pub fn take_screenshots(&self) -> u64 {
-        let mut c = self.lock_capture();
-        let n = c.screenshots;
-        c.screenshots = 0;
-        n
+    pub fn take_screenshot(&self) -> Option<(u64, ScreenshotConfig)> {
+        self.lock_capture().screenshots.pop_front()
+    }
+
+    pub fn requeue_photo(&self, item: (u64, String, Vec<u8>)) {
+        self.lock_capture().photos.push_front(item);
+    }
+
+    pub fn requeue_screenshot(&self, item: (u64, ScreenshotConfig)) {
+        self.lock_capture().screenshots.push_front(item);
+    }
+
+    pub fn report_capture_outcome(&self, token: u64, success: bool) {
+        self.lock_capture().record_capture_outcome(token, success);
+    }
+
+    pub fn claim_capture(&self, token: u64) -> bool {
+        self.lock_capture().claim_capture(token)
+    }
+
+    pub fn release_capture_claim(&self, token: u64) {
+        self.lock_capture().release_capture_claim(token);
     }
 
     /// Zero pad and touch state, back to neutral sticks and no touches, and
@@ -326,13 +624,24 @@ impl SharedInput {
         {
             let mut c = self.lock_capture();
             c.camera_request = None;
-            c.camera_gen += 1;
+            c.camera_gen = c.camera_gen.wrapping_add(1);
             c.camera_frames = [None, None];
+            c.camera_state = CAPTURE_UNKNOWN;
+            c.camera_running_since = None;
+            c.camera_last_frame_at = None;
             c.mic_freq = None;
-            c.mic_gen += 1;
-            c.mic_ring.clear();
-            c.photos.clear();
-            c.screenshots = 0;
+            c.mic_gen = c.mic_gen.wrapping_add(1);
+            c.mic_state = CAPTURE_UNKNOWN;
+            c.mic_ports.clear();
+            c.reset_mic_timeline();
+            // Queued photo exports are finished images, not session state:
+            // keep them for the next drain instead of dropping them on quit.
+            // Screenshot requests name the old picture, so they do not carry;
+            // their tokens complete as failed rather than pending forever.
+            let dropped: Vec<u64> = c.screenshots.drain(..).map(|(token, _)| token).collect();
+            for token in dropped {
+                c.record_capture_outcome(token, false);
+            }
         }
         let mut ime = self.lock_ime();
         ime.text.clear();
@@ -410,11 +719,7 @@ impl World for AndroidWorld {
     }
 
     fn poll_motion(&mut self) -> MotionFrame {
-        let motion = self
-            .input
-            .motion
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let motion = self.input.motion.lock().unwrap_or_else(|e| e.into_inner());
         if motion.1.elapsed() > std::time::Duration::from_millis(750) {
             MotionFrame {
                 quaternion: motion.0.quaternion,
@@ -446,52 +751,141 @@ impl World for AndroidWorld {
         let mut c = self.input.lock_capture();
         if c.camera_request != request {
             c.camera_request = request;
-            c.camera_gen += 1;
+            c.camera_gen = c.camera_gen.wrapping_add(1);
             c.camera_frames = [None, None];
+            c.camera_state = CAPTURE_UNKNOWN;
+            c.camera_running_since = None;
+            c.camera_last_frame_at = None;
         }
     }
 
     fn poll_camera(&mut self, device: u32) -> Option<CameraFrame> {
-        self.input
-            .lock_capture()
-            .camera_frames
-            .get(device as usize)
-            .cloned()
-            .flatten()
+        let mut c = self.input.lock_capture();
+        if !c
+            .camera_request
+            .is_some_and(|r| r.active && r.device == device)
+        {
+            return None;
+        }
+        c.camera_frames.get_mut(device as usize)?.take()
     }
 
-    fn set_mic_request(&mut self, freq: Option<u32>) {
-        let mut c = self.input.lock_capture();
-        if c.mic_freq != freq {
-            c.mic_freq = freq;
-            c.mic_gen += 1;
-            c.mic_ring.clear();
+    fn camera_failed(&mut self, device: u32) -> bool {
+        let c = self.input.lock_capture();
+        c.camera_request.is_some_and(|r| r.device == device)
+            && matches!(c.camera_state, CAPTURE_DENIED | CAPTURE_ERROR)
+    }
+
+    fn camera_active(&mut self, device: u32) -> bool {
+        let c = self.input.lock_capture();
+        let Some(request) = c.camera_request.filter(|r| r.active && r.device == device) else {
+            return false;
+        };
+        match c.camera_state {
+            CAPTURE_DENIED | CAPTURE_ERROR | CAPTURE_STOPPED => false,
+            CAPTURE_RUNNING => {
+                let stall_ms = (4_000 / u64::from(request.framerate.max(1))).max(1_500);
+                c.camera_last_frame_at
+                    .or(c.camera_running_since)
+                    .is_some_and(|at| at.elapsed() <= Duration::from_millis(stall_ms))
+            }
+            _ => true,
         }
+    }
+
+    fn mic_port_opened(&mut self, port: i32, freq: u32) {
+        let mut c = self.input.lock_capture();
+        c.mic_ports.retain(|(p, _)| *p != port);
+        c.mic_ports.push((port, freq));
+        let total = c.mic_total;
+        c.mic_cursors.entry(port).or_insert(total);
+        c.refresh_mic_freq();
+    }
+
+    fn mic_port_closed(&mut self, port: i32, _freq: u32) {
+        let mut c = self.input.lock_capture();
+        c.mic_ports.retain(|(p, _)| *p != port);
+        c.mic_cursors.remove(&port);
+        c.refresh_mic_freq();
     }
 
     fn mic_active(&mut self) -> bool {
         let c = self.input.lock_capture();
-        c.available[2] && c.mic_freq.is_some()
+        c.available[2]
+            && !matches!(
+                c.mic_state,
+                CAPTURE_DENIED | CAPTURE_ERROR | CAPTURE_STOPPED
+            )
     }
 
-    fn poll_mic(&mut self, max_samples: usize) -> Vec<i16> {
+    fn poll_mic(&mut self, port: i32, max_samples: usize, freq: u32) -> Vec<i16> {
         let mut c = self.input.lock_capture();
-        let n = max_samples.min(c.mic_ring.len());
-        c.mic_ring.drain(..n).collect()
+        let Some(capture_freq) = c.mic_freq else {
+            return Vec::new();
+        };
+        if freq == 0 || capture_freq == 0 || max_samples == 0 {
+            return Vec::new();
+        }
+        let total = c.mic_total;
+        let ring_start = c.mic_ring_start;
+        let cursor = c.mic_cursors.entry(port).or_insert(total);
+        if *cursor < ring_start {
+            *cursor = ring_start;
+        }
+        let start = *cursor;
+        let needed = (max_samples as u64)
+            .saturating_mul(u64::from(capture_freq))
+            .div_ceil(u64::from(freq));
+        let take = needed.min(total.saturating_sub(start));
+        if take == 0 {
+            return Vec::new();
+        }
+        let out_len = ((take * u64::from(freq)) / u64::from(capture_freq)) as usize;
+        let out_len = out_len.min(max_samples);
+        let base = (start - c.mic_ring_start) as usize;
+        let mut out = Vec::with_capacity(out_len);
+        for i in 0..out_len {
+            let pos = (i as u64 * u64::from(capture_freq)) / u64::from(freq);
+            let idx = base + (pos.min(take - 1) as usize);
+            out.push(c.mic_ring.get(idx).copied().unwrap_or(0));
+        }
+        if let Some(cursor) = c.mic_cursors.get_mut(&port) {
+            *cursor = start + take;
+        }
+        out
     }
 
-    fn submit_photo(&mut self, name: &str, bytes: &[u8]) -> bool {
+    fn submit_photo_tracked(&mut self, name: &str, bytes: &[u8]) -> Option<u64> {
         let mut c = self.input.lock_capture();
         if c.photos.len() >= 8 {
-            return false;
+            return None;
         }
-        c.photos.push_back((name.to_string(), bytes.to_vec()));
-        true
+        let token = c.register_capture_token()?;
+        c.photos
+            .push_back((token, name.to_string(), bytes.to_vec()));
+        Some(token)
     }
 
-    fn request_screenshot(&mut self) -> bool {
-        self.input.lock_capture().screenshots += 1;
-        true
+    fn request_screenshot_tracked(&mut self, config: &ScreenshotConfig) -> Option<u64> {
+        let mut c = self.input.lock_capture();
+        if c.screenshots.len() >= 16 {
+            return None;
+        }
+        let token = c.register_capture_token()?;
+        c.screenshots.push_back((token, config.clone()));
+        Some(token)
+    }
+
+    fn capture_outcome(&mut self, token: u64) -> Option<bool> {
+        self.input.lock_capture().capture_outcome(token)
+    }
+
+    fn cancel_capture(&mut self, token: u64) -> CaptureCancel {
+        self.input.lock_capture().cancel_capture(token)
+    }
+
+    fn abandon_capture(&mut self, token: u64) -> bool {
+        self.input.lock_capture().abandon_capture(token)
     }
 
     fn poll_text(&mut self) -> Vec<TextKey> {
@@ -711,5 +1105,191 @@ mod tests {
             assert_ne!(input.ime_generation(), generation);
             assert!(world.poll_text().is_empty());
         }
+    }
+
+    #[test]
+    fn camera_frames_are_consumed_once_and_denial_fails_the_device() {
+        let input = Arc::new(SharedInput::default());
+        let mut world = AndroidWorld::new(input.clone());
+        input.set_availability(true, true, true);
+        world.set_camera_request(Some(CameraRequest {
+            device: 0,
+            width: 2,
+            height: 1,
+            active: true,
+            framerate: 30,
+        }));
+        let request = input.capture_request();
+        let generation = request[0] as u64;
+        assert_eq!(request[7], 30);
+        input.push_camera_frame(0, generation, 2, 1, vec![0; 8]);
+        let frame = world.poll_camera(0).expect("first frame");
+        assert_eq!(frame.sequence, 1);
+        assert!(world.poll_camera(0).is_none(), "same frame twice");
+        input.report_capture_state(0, generation.wrapping_add(1), CAPTURE_DENIED);
+        assert!(!world.camera_failed(0), "stale generation report");
+        input.push_camera_frame(0, generation, 2, 1, vec![0; 8]);
+        input.report_capture_state(0, generation, CAPTURE_DENIED);
+        assert!(world.camera_failed(0));
+        assert!(world.poll_camera(0).is_none(), "queued frame after denial");
+        world.set_camera_request(None);
+        assert!(!world.camera_failed(0));
+    }
+
+    #[test]
+    fn mic_ports_at_different_rates_read_the_same_timeline() {
+        let input = Arc::new(SharedInput::default());
+        let mut world = AndroidWorld::new(input.clone());
+        input.set_availability(false, false, true);
+        world.mic_port_opened(0x100, 8_000);
+        world.mic_port_opened(0x101, 48_000);
+        let request = input.capture_request();
+        assert_eq!(request[6], 48_000);
+        let generation = request[5] as u64;
+        let samples: Vec<i16> = (0..48_000).map(|i| (i % 30_000) as i16).collect();
+        input.push_mic(generation, &samples);
+        assert_eq!(world.poll_mic(0x101, 480, 48_000).len(), 480);
+        let low = world.poll_mic(0x100, 80, 8_000);
+        assert_eq!(low.len(), 80);
+        assert_eq!(low[1], 6);
+        world.mic_port_closed(0x101, 48_000);
+        let request = input.capture_request();
+        assert_eq!(request[6], 8_000);
+        assert_ne!(request[5] as u64, generation);
+        input.push_mic(request[5] as u64, &[7; 800]);
+        assert_eq!(world.poll_mic(0x100, 80, 8_000), vec![7; 80]);
+        input.report_capture_state(1, request[5] as u64, CAPTURE_DENIED);
+        assert!(!world.mic_active());
+        world.mic_port_closed(0x100, 8_000);
+        assert!(world.mic_active(), "denial clears with the last port");
+    }
+
+    #[test]
+    fn clear_keeps_photo_exports_and_drops_screenshot_requests() {
+        let input = Arc::new(SharedInput::default());
+        let mut world = AndroidWorld::new(input.clone());
+        let photo_token = world.submit_photo_tracked("a.jpg", &[1, 2, 3]).unwrap();
+        let shot_token = world
+            .request_screenshot_tracked(&ScreenshotConfig {
+                photo_title: Some("Title".to_string()),
+                notification: true,
+                ..ScreenshotConfig::default()
+            })
+            .unwrap();
+        assert_ne!(photo_token, shot_token);
+        assert_eq!(world.capture_outcome(photo_token), None);
+        input.clear();
+        assert_eq!(world.capture_outcome(shot_token), Some(false));
+        assert!(input.take_screenshot().is_none());
+        let (token, name, bytes) = input.take_photo().unwrap();
+        assert_eq!(
+            (token, name.as_str(), bytes),
+            (photo_token, "a.jpg", vec![1, 2, 3])
+        );
+        input.report_capture_outcome(photo_token, true);
+        assert_eq!(world.capture_outcome(photo_token), Some(true));
+        for _ in 0..16 {
+            assert!(world.request_screenshot());
+        }
+        assert!(!world.request_screenshot());
+    }
+
+    #[test]
+    fn camera_active_tracks_host_stopped_and_stalled() {
+        let input = Arc::new(SharedInput::default());
+        let mut world = AndroidWorld::new(input.clone());
+        input.set_availability(true, true, true);
+        world.set_camera_request(Some(CameraRequest {
+            device: 0,
+            width: 2,
+            height: 1,
+            active: true,
+            framerate: 30,
+        }));
+        let generation = input.capture_request()[0] as u64;
+        assert!(world.camera_active(0));
+        input.report_capture_state(0, generation, CAPTURE_STOPPED);
+        assert!(!world.camera_active(0));
+        input.report_capture_state(0, generation, CAPTURE_RUNNING);
+        assert!(world.camera_active(0));
+        input.push_camera_frame(0, generation, 2, 1, vec![0; 8]);
+        assert!(world.camera_active(0));
+        input.lock_capture().camera_last_frame_at = Some(Instant::now() - Duration::from_secs(2));
+        assert!(!world.camera_active(0));
+        input.report_capture_state(0, generation, CAPTURE_DENIED);
+        assert!(!world.camera_active(0));
+    }
+
+    #[test]
+    fn capture_cancel_only_cancels_unclaimed_work() {
+        let input = Arc::new(SharedInput::default());
+        let mut world = AndroidWorld::new(input.clone());
+        let pending = world.submit_photo_tracked("a.jpg", &[1]).unwrap();
+        assert_eq!(world.capture_outcome(pending), None);
+        assert_eq!(world.cancel_capture(pending), CaptureCancel::Outcome(false));
+        assert!(input.take_photo().is_none());
+        assert!(!input.claim_capture(pending));
+        input.report_capture_outcome(pending, true);
+        assert_eq!(world.capture_outcome(pending), Some(false));
+
+        let claimed = world
+            .request_screenshot_tracked(&ScreenshotConfig::default())
+            .unwrap();
+        assert!(input.claim_capture(claimed));
+        assert_eq!(world.cancel_capture(claimed), CaptureCancel::InProgress);
+        input.release_capture_claim(claimed);
+        assert_eq!(world.cancel_capture(claimed), CaptureCancel::Outcome(false));
+        assert!(input.take_screenshot().is_none());
+
+        let completed = world.submit_photo_tracked("b.jpg", &[2]).unwrap();
+        assert!(input.claim_capture(completed));
+        input.report_capture_outcome(completed, true);
+        input.report_capture_outcome(completed, false);
+        assert_eq!(
+            world.cancel_capture(completed),
+            CaptureCancel::Outcome(true)
+        );
+    }
+
+    #[test]
+    fn abandoning_claimed_capture_ignores_the_late_ack() {
+        let input = Arc::new(SharedInput::default());
+        let mut world = AndroidWorld::new(input.clone());
+        let claimed = world
+            .request_screenshot_tracked(&ScreenshotConfig::default())
+            .unwrap();
+        assert!(input.claim_capture(claimed));
+        assert_eq!(world.capture_outcome(claimed), None);
+        assert_eq!(world.cancel_capture(claimed), CaptureCancel::InProgress);
+        assert!(!world.abandon_capture(claimed));
+        input.report_capture_outcome(claimed, true);
+        assert_eq!(world.capture_outcome(claimed), Some(false));
+        assert!(!input.claim_capture(claimed));
+    }
+
+    #[test]
+    fn capture_outcome_eviction_keeps_awaited_and_young() {
+        let mut state = CaptureState {
+            camera_state: CAPTURE_UNKNOWN,
+            mic_state: CAPTURE_UNKNOWN,
+            ..CaptureState::default()
+        };
+        let awaited = state.register_capture_token().unwrap();
+        state.capture_tokens.get_mut(&awaited).unwrap().awaited = true;
+        state.record_capture_outcome(awaited, true);
+        for _ in 1..CAPTURE_TOKEN_MAX {
+            let token = state.register_capture_token().unwrap();
+            state.record_capture_outcome(token, false);
+            state.capture_tokens.get_mut(&token).unwrap().finished_at =
+                Some(Instant::now() - Duration::from_secs(11));
+        }
+        assert!(state.register_capture_token().is_some());
+        for entry in state.capture_tokens.values_mut() {
+            if matches!(entry.state, CaptureTokenState::Completed(_)) {
+                entry.finished_at = Some(Instant::now());
+            }
+        }
+        assert!(state.register_capture_token().is_none());
+        assert_eq!(state.capture_outcome(awaited), Some(true));
     }
 }

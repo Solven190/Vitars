@@ -347,6 +347,8 @@ impl VitaState {
             self.pending_resume_codes.retain(|&(t, _)| t != thid);
             self.guest_calls.forget_thread(thid);
             self.sleep_waiters.retain(|&(t, _)| t != thid);
+            self.wall_waiters.retain(|&(t, _)| t != thid);
+            self.forget_net_waiter(thid);
             self.signal_waiters.retain(|&t| t != thid);
             self.join_waiters.retain(|&(t, _, _)| t != thid);
             self.sync.forget_lwcond_waiter(thid);
@@ -584,7 +586,11 @@ impl VitaState {
                 )
             })
             .collect();
-        if recs.is_empty() { "no record".to_string() } else { recs.join(" ") }
+        if recs.is_empty() {
+            "no record".to_string()
+        } else {
+            recs.join(" ")
+        }
     }
 
     /// `sceFiberGetInfo(fiber, SceFiberInfo *out)`: entry, argOnInitialize, context and
@@ -638,10 +644,7 @@ impl VitaState {
             Some((t.stack.0, t.stack.0.wrapping_add(t.stack.1)))
         } else if thid == MAIN_THID {
             let top = self.base.wrapping_add(self.mem_bytes);
-            Some((
-                top.wrapping_sub(Self::MAIN_STACK_RESERVE_BYTES),
-                top,
-            ))
+            Some((top.wrapping_sub(Self::MAIN_STACK_RESERVE_BYTES), top))
         } else {
             None
         }

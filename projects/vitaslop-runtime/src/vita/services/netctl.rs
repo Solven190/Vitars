@@ -1,8 +1,8 @@
-//! SceNetCtl: offline network-control state (disconnected by design).
+//! SceNetCtl: host network-control state.
 
 use super::*;
 
-use super::common::{SCE_COMMON_DIALOG_ERROR_NOT_FINISHED};
+use super::common::SCE_COMMON_DIALOG_ERROR_NOT_FINISHED;
 
 /// SceNetCtl connection state: disconnected (no link).
 const SCE_NETCTL_STATE_DISCONNECTED: u32 = 0;
@@ -10,26 +10,28 @@ const SCE_NETCTL_STATE_DISCONNECTED: u32 = 0;
 /// int sceNetCtlInetGetState(int *state)
 /// Always disconnected: there is no network link.
 #[hostcall]
-pub(in crate::vita) fn netctl_inet_get_state(ctx: &mut GuestCtx, st: &mut VitaState, state: Ptr) -> i32 {
-    if !state.is_null() {
-        ctx.write_u32(state.addr(), if st.world.poll_network().map(|n| n.connected).unwrap_or(false) { 3 } else { SCE_NETCTL_STATE_DISCONNECTED });
+pub(in crate::vita) fn netctl_inet_get_state(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    state: Ptr,
+) -> i32 {
+    if state.is_null() {
+        SCE_NET_CTL_ERROR_EINVAL
+    } else {
+        let value = match st.world.poll_network() {
+            Some(n) if n.connected && n.ip != 0 => 3,
+            _ => SCE_NETCTL_STATE_DISCONNECTED,
+        };
+        ctx.write_u32(state.addr(), value);
+        0
     }
-    0
 }
 
 /// `SCE_NET_CTL_ERROR_NOT_CONNECTED` - no network link to describe (psdevwiki error codes).
 const SCE_NET_CTL_ERROR_NOT_CONNECTED: i32 = 0x8041_2108u32 as i32;
+const SCE_NET_CTL_ERROR_EINVAL: i32 = 0x8041_0116u32 as i32;
 
 /// int sceNetCtlInetGetInfo(SceNetCtlInfoType code, SceNetCtlInfo *info)
-/// Every query is about a connection that does not exist - [`netctl_inet_get_state`]
-/// reports DISCONNECTED - so this reports NOT_CONNECTED, which is what a console with its
-/// interface down answers.
-///
-/// The output union is deliberately left UNTOUCHED. Writing a zeroed IP address or an
-/// empty SSID alongside an error is a lie a caller that ignores the return code cannot
-/// detect, and "0.0.0.0" reads as a real answer; leaving the buffer alone means such a
-/// caller sees whatever it initialized. The requested `code` is logged so a title that
-/// needs a specific field answered shows up as a diagnostic rather than as a mystery.
 #[hostcall]
 pub(in crate::vita) fn netctl_inet_get_info(
     ctx: &mut GuestCtx,
@@ -40,31 +42,37 @@ pub(in crate::vita) fn netctl_inet_get_info(
     netctl_inet_get_info_inner(ctx, st, code, info)
 }
 fn netctl_inet_get_info_inner(ctx: &mut GuestCtx, st: &mut VitaState, code: u32, info: Ptr) -> i32 {
-    if let Some(net) = st.world.poll_network()
-        && net.connected && !info.is_null() {
-            match code {
-                15 => {
-                    let b = net.ip.to_le_bytes();
-                    let text = format!("{}.{}.{}.{}\0", b[0], b[1], b[2], b[3]);
-                    ctx.write_bytes(info.addr(), text.as_bytes());
-                    return 0;
-                }
-                5 => {
-                    ctx.write_u32(info.addr(), 1);
-                    return 0;
-                }
-                4 => {
-                    ctx.write_u32(info.addr(), 1500);
-                    return 0;
-                }
-                _ => {}
-            }
+    if info.is_null() || !(1..=22).contains(&code) {
+        return SCE_NET_CTL_ERROR_EINVAL;
     }
-    tracing::debug!(
-        target: "vitaslop::err",
-        code,
-        "sceNetCtlInetGetInfo: no network link, reporting NOT_CONNECTED"
-    );
+    if let Some(net) = st.world.poll_network()
+        && net.connected
+        && net.ip != 0
+    {
+        match code {
+            15 => {
+                let b = net.ip.to_le_bytes();
+                let text = format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]);
+                let mut buf = [0u8; 16];
+                buf[..text.len()].copy_from_slice(text.as_bytes());
+                ctx.write_bytes(info.addr(), &buf);
+                return 0;
+            }
+            5 => {
+                ctx.write_u32(info.addr(), if net.wifi { 1 } else { 2 });
+                return 0;
+            }
+            3 => {
+                ctx.write_bytes(info.addr(), &NET_MAC_ADDRESS);
+                return 0;
+            }
+            20 => {
+                ctx.write_u32(info.addr(), 0);
+                return 0;
+            }
+            _ => {}
+        }
+    }
     SCE_NET_CTL_ERROR_NOT_CONNECTED
 }
 
@@ -77,20 +85,30 @@ fn netctl_inet_get_info_inner(ctx: &mut GuestCtx, st: &mut VitaState, code: u32,
 pub(in crate::vita) fn netctl_adhoc_get_in_addr(
     _ctx: &mut GuestCtx,
     _st: &mut VitaState,
-    _inaddr: Ptr,
+    inaddr: Ptr,
 ) -> i32 {
-    SCE_NET_CTL_ERROR_NOT_CONNECTED
+    if inaddr.is_null() {
+        SCE_NET_CTL_ERROR_EINVAL
+    } else {
+        SCE_NET_CTL_ERROR_NOT_CONNECTED
+    }
 }
 
 /// int sceNetCtlAdhocGetState(int *state)
 /// The ad-hoc link state, reported DISCONNECTED for the same reason
 /// [`netctl_inet_get_state`] is: there is no radio here.
 #[hostcall]
-pub(in crate::vita) fn netctl_adhoc_get_state(ctx: &mut GuestCtx, _st: &mut VitaState, state: Ptr) -> i32 {
-    if !state.is_null() {
+pub(in crate::vita) fn netctl_adhoc_get_state(
+    ctx: &mut GuestCtx,
+    _st: &mut VitaState,
+    state: Ptr,
+) -> i32 {
+    if state.is_null() {
+        SCE_NET_CTL_ERROR_EINVAL
+    } else {
         ctx.write_u32(state.addr(), SCE_NETCTL_STATE_DISCONNECTED);
+        0
     }
-    0
 }
 
 /// int sceNetCtlAdhocGetPeerList(unsigned int *buflen, void *buf)
@@ -110,10 +128,12 @@ pub(in crate::vita) fn netctl_adhoc_get_peer_list(
     buflen: Ptr,
     _buf: Ptr,
 ) -> i32 {
-    if !buflen.is_null() {
+    if buflen.is_null() {
+        SCE_NET_CTL_ERROR_EINVAL
+    } else {
         ctx.write_u32(buflen.addr(), 0);
+        0
     }
-    0
 }
 
 /// int sceNetCtlAdhocDisconnect(void)
@@ -137,12 +157,15 @@ pub(in crate::vita) fn netctl_register_callback(
     arg: Ptr,
     cid: Ptr,
 ) -> i32 {
-    st.set_net_inet_callback(func.addr(), arg.addr());
-    tracing::debug!(target: "vitaslop::cb", func = format_args!("{:#x}", func.addr()), arg = format_args!("{:#x}", arg.addr()), "netCtlRegisterCallback");
-    if !cid.is_null() {
-        ctx.write_u32(cid.addr(), 0);
+    if func.is_null() {
+        SCE_NET_CTL_ERROR_EINVAL
+    } else {
+        st.set_net_inet_callback(func.addr(), arg.addr());
+        if !cid.is_null() {
+            ctx.write_u32(cid.addr(), 0);
+        }
+        0
     }
-    0
 }
 
 /// SceNetCtlState the callback reports: no link off-console.
@@ -155,8 +178,12 @@ const SCE_NETCTL_STATE_DISCONNECTED_EVT: u32 = 0;
 /// under the preemptive scheduler (see [`VitaState::pump_net_callback`]).
 #[hostcall]
 pub(in crate::vita) fn net_check_callback(_ctx: &mut GuestCtx, st: &mut VitaState) -> i32 {
-    let evt = if st.world.poll_network().map(|n| n.connected).unwrap_or(false) { 3 } else { SCE_NETCTL_STATE_DISCONNECTED_EVT };
-    st.pump_net_callback(evt);
+    let evt = match st.world.poll_network() {
+        Some(n) if n.connected && n.ip != 0 => 3,
+        _ => SCE_NETCTL_STATE_DISCONNECTED_EVT,
+    };
+    st.net_epoll_wake_ready();
+    st.pump_net_callback_event(evt);
     0
 }
 
@@ -169,14 +196,18 @@ pub(in crate::vita) fn net_check_callback(_ctx: &mut GuestCtx, st: &mut VitaStat
 pub(in crate::vita) fn netctl_adhoc_register_callback(
     ctx: &mut GuestCtx,
     _st: &mut VitaState,
-    _func: Ptr,
+    func: Ptr,
     _arg: Ptr,
     cid: Ptr,
 ) -> i32 {
-    if !cid.is_null() {
-        ctx.write_u32(cid.addr(), 0);
+    if func.is_null() {
+        SCE_NET_CTL_ERROR_EINVAL
+    } else {
+        if !cid.is_null() {
+            ctx.write_u32(cid.addr(), 0);
+        }
+        0
     }
-    0
 }
 
 // ---------------------------------------------------------------------------
@@ -210,10 +241,12 @@ pub(in crate::vita) fn net_ctl_get_result(
     _event_type: i32,
     error_code: Ptr,
 ) -> i32 {
-    if !error_code.is_null() {
+    if error_code.is_null() {
+        SCE_NET_CTL_ERROR_EINVAL
+    } else {
         ctx.write_u32(error_code.addr(), 0);
+        0
     }
-    0
 }
 
 /// int sceNetCtlGetNatInfo(SceNetCtlNatInfo *natinfo)
@@ -227,8 +260,16 @@ pub(in crate::vita) fn net_ctl_get_result(
 /// beside an error reads as a real answer to a caller that ignores the return code, and NAT
 /// type 1 (open) is the value a title would act on most eagerly.
 #[hostcall]
-pub(in crate::vita) fn netctl_get_nat_info(_ctx: &mut GuestCtx, _st: &mut VitaState, _natinfo: Ptr) -> i32 {
-    SCE_NET_CTL_ERROR_NOT_CONNECTED
+pub(in crate::vita) fn netctl_get_nat_info(
+    _ctx: &mut GuestCtx,
+    _st: &mut VitaState,
+    natinfo: Ptr,
+) -> i32 {
+    if natinfo.is_null() {
+        SCE_NET_CTL_ERROR_EINVAL
+    } else {
+        SCE_NET_CTL_ERROR_NOT_CONNECTED
+    }
 }
 
 /// int sceNetCheckDialogGetPS3ConnectInfo(SceNetCheckDialogPS3ConnectInfo *info)

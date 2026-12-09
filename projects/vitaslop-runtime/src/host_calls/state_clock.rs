@@ -405,6 +405,7 @@ impl VitaState {
     /// Returns the threads it woke - the scheduler treats a thread that waits on real time as a
     /// real-time thread (see `smp`'s gate).
     pub fn expire_wall_parks(&mut self, now_wall_us: u64) -> Vec<i32> {
+        self.pump_net_waiters_at(true, Some(now_wall_us));
         let mut woke = Vec::new();
         if self.wall_waiters.is_empty() {
             return woke;

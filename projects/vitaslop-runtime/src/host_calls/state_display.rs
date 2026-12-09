@@ -155,7 +155,8 @@ impl VitaState {
     /// picture it replaces had.
     pub fn present_blackout(&mut self) {
         let (w, h) = self.display_size();
-        self.capture.set_display_frame(crate::capture::DisplayFrame::blackout(w, h));
+        self.capture
+            .set_display_frame(crate::capture::DisplayFrame::blackout(w, h));
         self.flip_pacer.note_present();
     }
 
@@ -335,13 +336,13 @@ impl VitaState {
 
     pub(super) fn pump_display_callback(&mut self) {
         let next_uid = &mut self.next_uid;
-        let Some((data, stack_top, thid)) = self
-            .display_callbacks
-            .start_next(Self::DISPLAY_CB_STACK_BYTES, || {
-                let uid = *next_uid;
-                *next_uid += 1;
-                uid
-            })
+        let Some((data, stack_top, thid)) =
+            self.display_callbacks
+                .start_next(Self::DISPLAY_CB_STACK_BYTES, || {
+                    let uid = *next_uid;
+                    *next_uid += 1;
+                    uid
+                })
         else {
             return;
         };
@@ -501,9 +502,8 @@ impl VitaState {
     /// [`Self::set_thread_exit`] when the in-flight one ends.
     pub(super) fn pump_ngs_callback(&mut self) {
         let next_uid = &mut self.next_uid;
-        let Some(((entry, info), stack_top, thid)) = self
-            .ngs_callbacks
-            .start_next(Self::NGS_CB_STACK_BYTES, || {
+        let Some(((entry, info), stack_top, thid)) =
+            self.ngs_callbacks.start_next(Self::NGS_CB_STACK_BYTES, || {
                 let uid = *next_uid;
                 *next_uid += 1;
                 uid
@@ -755,6 +755,13 @@ impl VitaState {
     /// delay elapsing is not a timeout. A timed-out cond wait additionally re-acquires
     /// its mutex before resuming (it may re-block on the mutex first).
     pub fn advance_time_to(&mut self, to_us: u64) {
+        if matches!(self.clock_source, ClockSource::Idle)
+            && self.has_net_waiters()
+            && !wall_parks_served()
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         // WHERE the game clock's time came from, cumulatively. See
         // [`clock_sources`](Self::clock_sources): a total alone cannot say whether one
         // engine's clock runs slower because it charges less per quantum or because it
@@ -800,18 +807,15 @@ impl VitaState {
         // A pure sleep (sceKernelDelayThread / audio grain pacing) that elapses is a
         // successful completion, not a timed-out wait: wake it with its return value
         // (0) unchanged - no resume code.
-        let mut slept: Vec<i32> = Vec::new();
+        self.pump_net_waiters(true);
         self.sleep_waiters.retain(|&(thid, deadline)| {
             if deadline <= now {
                 push_wake!(self, thid);
-                slept.push(thid);
                 false
             } else {
                 true
             }
         });
-        // A timed `sceNetEpollWait` that ran out is no longer a waiter an abort can interrupt.
-        self.net.forget_timed_out_epoll_waiters(&slept);
         let clock = (
             self.clock_from_quanta_us,
             self.clock_from_wall_us,

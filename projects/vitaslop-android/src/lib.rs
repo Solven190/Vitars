@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
-use jni::objects::{JByteArray, JClass, JIntArray, JObject, JShortArray, JString};
+use jni::objects::{JByteArray, JClass, JIntArray, JLongArray, JObject, JShortArray, JString};
 use jni::sys::{jboolean, jint, jlong};
 use jni::{Env, EnvUnowned, Outcome};
 // Android only: used solely by the feature-gated java_vm helper below.
@@ -1244,7 +1244,7 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSetCa
     })
 }
 
-/// Fill [cameraGen, device, width, height, active, micGen, micFreq].
+/// Fill [cameraGen, device, width, height, active, micGen, micFreq, framerate].
 ///
 /// # Safety
 /// Called by the JVM through JNI with valid arguments.
@@ -1252,7 +1252,7 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSetCa
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePollCaptureRequest(
     mut env: EnvUnowned,
     _class: JClass,
-    out: JIntArray,
+    out: JLongArray,
 ) {
     guard("nativePollCaptureRequest", (), move || {
         let req = lock_bridge().input.capture_request();
@@ -1273,7 +1273,7 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePushC
     mut env: EnvUnowned,
     _class: JClass,
     device: jint,
-    generation: jint,
+    generation: jlong,
     width: jint,
     height: jint,
     rgba: JByteArray,
@@ -1291,11 +1291,14 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePushC
             Outcome::Ok(Some(b)) => b,
             _ => return,
         };
+        if !(0..=1).contains(&device) || width <= 0 || height <= 0 {
+            return;
+        }
         lock_bridge().input.push_camera_frame(
-            device.max(0) as usize,
-            generation.max(0) as u64,
-            width.max(0) as u32,
-            height.max(0) as u32,
+            device as usize,
+            generation as u64,
+            width as u32,
+            height as u32,
             bytes,
         );
     })
@@ -1309,7 +1312,7 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePushC
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePushMic(
     mut env: EnvUnowned,
     _class: JClass,
-    generation: jint,
+    generation: jlong,
     samples: JShortArray,
     count: jint,
 ) {
@@ -1326,7 +1329,29 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePushM
             Outcome::Ok(Some(d)) => d,
             _ => return,
         };
-        lock_bridge().input.push_mic(generation.max(0) as u64, &data);
+        lock_bridge().input.push_mic(generation as u64, &data);
+    })
+}
+
+/// Report capture state: kind 0 camera / 1 mic, state 0 running,
+/// 1 denied, 2 error, 3 stopped, for a capture generation.
+///
+/// # Safety
+/// Called by the JVM through JNI with valid arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeReportCaptureState(
+    _env: EnvUnowned,
+    _class: JClass,
+    kind: jint,
+    generation: jlong,
+    state: jint,
+) {
+    guard("nativeReportCaptureState", (), move || {
+        if (0..=1).contains(&kind) && (0..=3).contains(&state) {
+            lock_bridge()
+                .input
+                .report_capture_state(kind as u8, generation as u64, state as u8);
+        }
     })
 }
 
@@ -1380,7 +1405,7 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSetNe
     })
 }
 
-/// Next photo export as [nameLen, name..., bytes...], empty when none.
+/// Next photo export as [token i64, nameLen, name..., bytes...].
 ///
 /// # Safety
 /// Called by the JVM through JNI with valid arguments.
@@ -1390,12 +1415,17 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePollP
     _class: JClass<'local>,
 ) -> JByteArray<'local> {
     guard("nativePollPhotoExport", JByteArray::null(), move || {
-        let Some((name, bytes)) = lock_bridge().input.take_photo() else {
+        let Some((token, name, bytes)) = lock_bridge().input.take_photo() else {
             return JByteArray::null();
         };
-        let mut payload = Vec::with_capacity(1 + name.len() + bytes.len());
-        payload.push(name.len().min(255) as u8);
-        payload.extend_from_slice(&name.as_bytes()[..name.len().min(255)]);
+        let mut name_len = name.len().min(255);
+        while name_len > 0 && !name.is_char_boundary(name_len) {
+            name_len -= 1;
+        }
+        let mut payload = Vec::with_capacity(9 + name_len + bytes.len());
+        payload.extend_from_slice(&token.to_le_bytes());
+        payload.push(name_len as u8);
+        payload.extend_from_slice(&name.as_bytes()[..name_len]);
         payload.extend_from_slice(&bytes);
         match env
             .with_env(|env| {
@@ -1406,22 +1436,106 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePollP
             .into_outcome()
         {
             Outcome::Ok(array) => array,
-            _ => JByteArray::null(),
+            _ => {
+                lock_bridge().input.requeue_photo((token, name, bytes));
+                JByteArray::null()
+            }
         }
     })
 }
 
-/// Take pending guest screenshot requests.
+/// Next screenshot request as [token i64, notification u8, overlayX i32,
+/// overlayY i32, titleLen u16, title, gameLen u16, game, commentLen u16,
+/// comment, overlay bytes...], all little-endian.
 ///
 /// # Safety
 /// Called by the JVM through JNI with valid arguments.
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePollScreenshotRequest(
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePollScreenshotExport<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JByteArray<'local> {
+    guard("nativePollScreenshotExport", JByteArray::null(), move || {
+        let Some((token, config)) = lock_bridge().input.take_screenshot() else {
+            return JByteArray::null();
+        };
+        let (overlay, overlay_x, overlay_y) = match &config.overlay {
+            Some((bytes, x, y)) => (bytes.as_slice(), *x, *y),
+            None => (&[][..], 0, 0),
+        };
+        let mut payload = Vec::with_capacity(64 + overlay.len());
+        payload.extend_from_slice(&token.to_le_bytes());
+        payload.push(u8::from(config.notification));
+        payload.extend_from_slice(&overlay_x.to_le_bytes());
+        payload.extend_from_slice(&overlay_y.to_le_bytes());
+        for text in [&config.photo_title, &config.game_title, &config.comment] {
+            let text = text.as_deref().unwrap_or("");
+            let mut len = text.len().min(u16::MAX as usize);
+            while len > 0 && !text.is_char_boundary(len) {
+                len -= 1;
+            }
+            payload.extend_from_slice(&(len as u16).to_le_bytes());
+            payload.extend_from_slice(&text.as_bytes()[..len]);
+        }
+        payload.extend_from_slice(overlay);
+        match env
+            .with_env(|env| {
+                let r = env.byte_array_from_slice(&payload);
+                clear_pending(env);
+                r
+            })
+            .into_outcome()
+        {
+            Outcome::Ok(array) => array,
+            _ => {
+                lock_bridge().input.requeue_screenshot((token, config));
+                JByteArray::null()
+            }
+        }
+    })
+}
+
+/// Report a tracked photo/screenshot outcome: saved or failed.
+///
+/// # Safety
+/// Called by the JVM through JNI with valid arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeReportCaptureOutcome(
     _env: EnvUnowned,
     _class: JClass,
-) -> jint {
-    guard("nativePollScreenshotRequest", 0, move || {
-        lock_bridge().input.take_screenshots().min(i32::MAX as u64) as jint
+    token: jlong,
+    success: jboolean,
+) {
+    guard("nativeReportCaptureOutcome", (), move || {
+        lock_bridge()
+            .input
+            .report_capture_outcome(token as u64, success);
+    })
+}
+
+/// # Safety
+/// Called by the JVM through JNI with valid arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeClaimCapture(
+    _env: EnvUnowned,
+    _class: JClass,
+    token: jlong,
+) -> jboolean {
+    guard("nativeClaimCapture", jboolean::from(false), move || {
+        jboolean::from(lock_bridge().input.claim_capture(token as u64))
+    })
+}
+
+/// # Safety
+/// Called by the JVM through JNI with valid arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeReleaseCaptureClaim(
+    _env: EnvUnowned,
+    _class: JClass,
+    token: jlong,
+) {
+    guard("nativeReleaseCaptureClaim", (), move || {
+        lock_bridge().input.release_capture_claim(token as u64);
     })
 }
 

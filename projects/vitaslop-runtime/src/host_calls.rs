@@ -1344,6 +1344,9 @@ pub struct VitaState {
     pub(crate) power: crate::vita::services::power::PowerState,
     pub(crate) camera: crate::vita::camera::CameraState,
     pub(crate) screenshot_enabled: bool,
+    pub(crate) screenshot_param: Option<(Option<String>, Option<String>, Option<String>)>,
+    pub(crate) screenshot_overlay: Option<(String, Vec<u8>, i32, i32)>,
+    pub(crate) screenshot_notification: bool,
     /// The shell's shared framebuffer, once a system-mode homebrew opens it:
     /// `(uid, base of two 960x544 RGBA8 buffers)`.
     pub shared_fb: Option<(i32, u32, u8)>,

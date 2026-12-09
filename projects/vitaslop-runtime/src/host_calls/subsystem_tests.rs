@@ -405,17 +405,15 @@ fn deleting_an_http_template_frees_its_children() {
     assert_ne!(t2, t, "a deleted id is not handed out again");
 }
 
-/// An epoll's waiters are handed back in the order they parked, and a timed-out one is no
-/// longer a waiter an abort can reach.
+/// An epoll's waiters are handed back in the order they parked.
 #[test]
-fn epoll_waiters_are_taken_in_order_and_timed_out_ones_forgotten() {
+fn epoll_waiters_are_taken_in_order() {
     let mut n = NetState::default();
     let e = n.epoll_create();
     n.add_epoll_waiter(3, e);
     n.add_epoll_waiter(4, e);
     n.add_epoll_waiter(5, e);
-    n.forget_timed_out_epoll_waiters(&[4]);
-    assert_eq!(n.take_epoll_waiters(e), vec![3, 5]);
+    assert_eq!(n.take_epoll_waiters(e), vec![3, 4, 5]);
     assert!(n.take_epoll_waiters(e).is_empty());
     assert!(n.epoll_latch_abort(e) && n.epoll_take_abort(e) && !n.epoll_take_abort(e));
     assert!(n.epoll_destroy(e) && !n.epoll_exists(e));
@@ -444,17 +442,28 @@ fn colour_surface_gamma_falls_back_to_the_data_address() {
     c.set(0x100, surface(0x8000_0000));
     c.set_gamma(0x100, 0x8000_0000, 1);
     assert_eq!(c.gamma_mode(0x100, 0), 1, "the pointer answers exactly");
-    assert_eq!(c.gamma_mode(0x200, 0x8000_0000), 1, "a copy answers by its buffer");
+    assert_eq!(
+        c.gamma_mode(0x200, 0x8000_0000),
+        1,
+        "a copy answers by its buffer"
+    );
     assert_eq!(c.gamma_mode(0x200, 0x9000_0000), 0);
     c.set_gamma(0x300, 0, 1);
     assert_eq!(c.gamma_mode(0x400, 0), 0, "a NULL buffer never matches");
     c.set_gamma(0x500, 0x8000_0000, 0);
-    assert_eq!(c.gamma_mode(0x100, 0x8000_0000), 1, "the pointer still outvotes the buffer");
+    assert_eq!(
+        c.gamma_mode(0x100, 0x8000_0000),
+        1,
+        "the pointer still outvotes the buffer"
+    );
     assert_eq!(c.get(0x100).map(|s| s.data_addr), Some(0x8000_0000));
     assert_eq!(c.clip(0x100), None);
     c.set_clip(0x100, (1, 2, 3, 4));
     c.set_dither(0x100, 1);
-    assert_eq!((c.clip(0x100), c.dither(0x100), c.dither(0x200)), (Some((1, 2, 3, 4)), 1, 0));
+    assert_eq!(
+        (c.clip(0x100), c.dither(0x100), c.dither(0x200)),
+        (Some((1, 2, 3, 4)), 1, 0)
+    );
 }
 
 // --- TextureRegistry ---
@@ -467,14 +476,26 @@ fn texture_registry_records_formats_and_memoises_the_nearby_search() {
     assert!(t.set_format(0x1000, 7) && !t.set_format(0x1000, 7) && t.set_format(0x1000, 8));
     t.set_format(0x1100, 9);
     assert_eq!(t.nearest(0x1010, 0x100), Some((-0x10, 8)));
-    assert_eq!(t.nearest(0x1000, 0x80), None, "the address itself is not its own neighbour");
+    assert_eq!(
+        t.nearest(0x1000, 0x80),
+        None,
+        "the address itself is not its own neighbour"
+    );
     t.memo_nearby(0x1010, 0x100);
     t.memo_nearby(0x1000, 0x100);
     assert_eq!(t.nearby(0x1010), Some((-0x10, 8)));
-    assert_eq!(t.nearby(0x1000), None, "a handle with a format is never searched");
+    assert_eq!(
+        t.nearby(0x1000),
+        None,
+        "a handle with a format is never searched"
+    );
     t.set_format(0x1008, 1);
     t.memo_nearby(0x1010, 0x100);
-    assert_eq!(t.nearby(0x1010), Some((-0x10, 8)), "a memoised answer is not re-derived");
+    assert_eq!(
+        t.nearby(0x1010),
+        Some((-0x10, 8)),
+        "a memoised answer is not re-derived"
+    );
     t.set_palette(0x1000, 0xabc);
     assert_eq!((t.palette(0x1000), t.palette(0x1100)), (0xabc, 0));
 }
@@ -529,9 +550,17 @@ fn storage_clock_parks_charges_and_nets_flips() {
     assert_eq!(s.earliest_remaining(), Some(100));
     assert!(s.charge(60).is_empty());
     assert_eq!(s.deadline_of(1), Some(100));
-    assert_eq!(s.frame(100), vec![1], "the flip owes 40 after the 60 charged: now 100");
+    assert_eq!(
+        s.frame(100),
+        vec![1],
+        "the flip owes 40 after the 60 charged: now 100"
+    );
     assert_eq!(s.now(), 100);
-    assert_eq!(s.frame(50), Vec::<i32>::new(), "nothing charged since: a full 50");
+    assert_eq!(
+        s.frame(50),
+        Vec::<i32>::new(),
+        "nothing charged since: a full 50"
+    );
     assert_eq!(s.release_earliest(), Some(vec![2]));
     assert_eq!(s.now(), 300);
     assert!(s.release_earliest().is_none() && !s.has_waiters());
@@ -551,8 +580,15 @@ fn precomputed_records_claim_blocks_ladder_and_shadow() {
     p.claim_block(0x100, 0x20);
     assert_eq!(p.block_owner(0x100), Some(0x20));
     let printed: Vec<Option<u32>> = (0..6).map(|_| p.note_state_init((1, 1))).collect();
-    assert_eq!(printed, vec![Some(1), Some(2), Some(3), Some(4), None, None]);
-    assert_eq!(p.note_state_init((2, 1)), Some(7), "a new program always prints");
+    assert_eq!(
+        printed,
+        vec![Some(1), Some(2), Some(3), Some(4), None, None]
+    );
+    assert_eq!(
+        p.note_state_init((2, 1)),
+        Some(7),
+        "a new program always prints"
+    );
     assert_eq!(p.note_state_init((2, 1)), Some(8), "a power of two prints");
     let mut words = [0u32; pdraw::WORDS as usize];
     p.shadow_draw(0x400, words);

@@ -673,7 +673,9 @@ impl State {
             .filter(|&i| !rt_only || self.threads[i].rt)
             .collect();
         if mine.is_empty() {
-            self.core_idle[w] = true;
+            if !rt_only {
+                self.core_idle[w] = true;
+            }
             return None;
         }
         if let Some(win) = lockstep().filter(|_| !rt_only) {
@@ -684,11 +686,12 @@ impl State {
                 .map(|v| self.core_work[v])
                 .min();
             if let Some(lag) = lag {
-                if self.core_idle[w] {
-                    self.core_work[w] = self.core_work[w].max(lag);
-                } else if self.core_work[w] > lag.saturating_add(win) {
+                if self.core_work[w] > lag.saturating_add(win) {
                     self.lockstep_waits += 1;
                     return None;
+                }
+                if self.core_idle[w] {
+                    self.core_work[w] = self.core_work[w].max(lag);
                 }
             }
             self.core_idle[w] = false;
@@ -1048,7 +1051,14 @@ fn helper_loop(sh: &Arc<Shared>, w: usize) {
                 Job::Run(i, t.birth.take(), t.thid, t.priority, t.words.clone())
             } else if st.globally_idle() {
                 st.idle_step(sh);
-                Job::Again
+                if st.verdict.is_none()
+                    && st.globally_idle()
+                    && vitaslop_runtime::host_calls::next_wall_park_us().is_some()
+                {
+                    Job::Wait
+                } else {
+                    Job::Again
+                }
             } else {
                 Job::Wait
             };
@@ -1456,6 +1466,7 @@ impl SmpRun {
             if let Some(why) = self.sh.failed.get() {
                 return RunReport::Error(why.clone());
             }
+            let mut timeout = Duration::from_millis(4);
             {
                 let mut st = self.sh.state.lock().unwrap();
                 if let Some(v) = st.verdict.clone() {
@@ -1483,10 +1494,17 @@ impl SmpRun {
                 }
                 if st.frames < st.gate && st.globally_idle() {
                     st.idle_step(&self.sh);
-                    continue;
+                    match vitaslop_runtime::host_calls::next_wall_park_us() {
+                        Some(t) if st.verdict.is_none() && st.globally_idle() => {
+                            let now = (abs_ms() * 1000.0) as u64;
+                            timeout =
+                                Duration::from_micros(t.saturating_sub(now).clamp(100, 50_000));
+                        }
+                        _ => continue,
+                    }
                 }
             }
-            self.sh.bells[0].wait(bell, Duration::from_millis(4));
+            self.sh.bells[0].wait(bell, timeout);
         }
     }
 }
@@ -1636,6 +1654,24 @@ mod lockstep_tests {
         assert_eq!(st.pick(2, false), Some(1));
         assert_eq!(st.core_work[2], LOCKSTEP_DEFAULT * 5);
         assert!(!st.core_idle[2]);
+    }
+
+    #[test]
+    fn an_ahead_idle_worker_waits_for_the_lagging_core_on_reentry() {
+        let mut st = two_workers();
+        st.core_idle[2] = false;
+        st.core_work[2] = LOCKSTEP_DEFAULT * 3;
+        assert_eq!(st.pick(2, true), None);
+        assert!(!st.core_idle[2]);
+        st.core_idle[2] = true;
+        assert_eq!(st.pick(2, false), None);
+        assert_eq!(st.lockstep_waits, 1);
+        assert!(st.core_idle[2]);
+        assert_eq!(st.core_work[2], LOCKSTEP_DEFAULT * 3);
+        st.core_work[1] = LOCKSTEP_DEFAULT * 2;
+        assert_eq!(st.pick(2, false), Some(1));
+        assert!(!st.core_idle[2]);
+        assert_eq!(st.core_work[2], LOCKSTEP_DEFAULT * 3);
     }
 
     #[test]

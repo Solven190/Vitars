@@ -151,11 +151,15 @@ object NativeBridge {
     external fun nativeImportProgress(): String
 
     external fun nativeSetCaptureAvailability(front: Boolean, back: Boolean, mic: Boolean)
-    external fun nativePollCaptureRequest(out: IntArray)
-    external fun nativePushCameraFrame(device: Int, gen: Int, width: Int, height: Int, rgba: ByteArray)
-    external fun nativePushMic(gen: Int, samples: ShortArray, count: Int)
+    external fun nativePollCaptureRequest(out: LongArray)
+    external fun nativePushCameraFrame(device: Int, gen: Long, width: Int, height: Int, rgba: ByteArray)
+    external fun nativePushMic(gen: Long, samples: ShortArray, count: Int)
+    external fun nativeReportCaptureState(kind: Int, gen: Long, state: Int)
     external fun nativeSetPower(percent: Int, charging: Boolean, online: Boolean, present: Boolean, tempTenths: Int, voltageMv: Int)
     external fun nativeSetNetwork(connected: Boolean, wifi: Boolean, ip: Int)
     external fun nativePollPhotoExport(): ByteArray?
-    external fun nativePollScreenshotRequest(): Int
+    external fun nativePollScreenshotExport(): ByteArray?
+    external fun nativeReportCaptureOutcome(token: Long, success: Boolean)
+    external fun nativeClaimCapture(token: Long): Boolean
+    external fun nativeReleaseCaptureClaim(token: Long)
 }

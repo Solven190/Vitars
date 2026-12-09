@@ -1388,6 +1388,9 @@ pub fn dispatch(
     // A GXM call that names a DEFERRED context acts on that context: the host paths that act
     // on "the" context (precomputed-state binds, default-uniform reserves, ...) are pointed at
     // it for the call. Free unless the title has made a deferred context at all.
+    if st.has_net_waiters() {
+        st.pump_net_waiters(false);
+    }
     let outcome = if library_nid == crate::nid::lib::SCE_GXM && st.is_deferred_context(ctx.arg(0)) {
         let prev = st.swap_gxm_context(ctx.arg(0));
         let outcome = dispatch_inner(library_nid, func_nid, ctx, st);
@@ -2265,13 +2268,13 @@ fn dispatch_inner(
         net_nid::SOCKET_CLOSE => cont!(net::socket_close(ctx, st)),
         net_nid::BIND => cont!(net::bind(ctx, st)),
         net_nid::LISTEN => cont!(net::listen(ctx, st)),
-        net_nid::ACCEPT => cont!(net::accept(ctx, st)),
-        net_nid::CONNECT => cont!(net::connect(ctx, st)),
-        net_nid::SEND => cont!(net::send(ctx, st, false)),
-        net_nid::SENDTO => cont!(net::send(ctx, st, true)),
-        net_nid::SENDMSG => cont!(net::sendmsg(ctx, st)),
-        net_nid::RECV => cont!(net::recv(ctx, st, false)),
-        net_nid::RECVFROM => cont!(net::recv(ctx, st, true)),
+        net_nid::ACCEPT => net::accept(ctx, st),
+        net_nid::CONNECT => net::connect(ctx, st),
+        net_nid::SEND => net::send(ctx, st, false),
+        net_nid::SENDTO => net::send(ctx, st, true),
+        net_nid::SENDMSG => net::sendmsg(ctx, st),
+        net_nid::RECV => net::recv(ctx, st, false),
+        net_nid::RECVFROM => net::recv(ctx, st, true),
         net_nid::SHUTDOWN => cont!(net::shutdown(ctx, st)),
         net_nid::GETSOCKNAME => cont!(net::getsockname(ctx, st)),
         net_nid::GETPEERNAME => cont!(net::getpeername(ctx, st)),
@@ -2316,8 +2319,8 @@ fn dispatch_inner(
         net_nid::RESOLVER_CREATE => cont!(net::resolver_create(ctx, st)),
         net_nid::RESOLVER_DESTROY => cont!(net::resolver_destroy(ctx, st)),
         net_nid::RESOLVER_ABORT => cont!(net::resolver_abort(ctx, st)),
-        net_nid::RESOLVER_START_NTOA => cont!(net::resolver_start(ctx, st, false)),
-        net_nid::RESOLVER_START_ATON => cont!(net::resolver_start(ctx, st, true)),
+        net_nid::RESOLVER_START_NTOA => net::resolver_start(ctx, st, false),
+        net_nid::RESOLVER_START_ATON => net::resolver_start(ctx, st, true),
         net_nid::RESOLVER_GET_ERROR => cont!(net::resolver_get_error(ctx, st)),
         net_nid::EPOLL_CREATE => cont!(net::epoll_create(ctx, st)),
         net_nid::EPOLL_DESTROY => cont!(net::epoll_destroy(ctx, st)),

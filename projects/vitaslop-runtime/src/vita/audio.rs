@@ -224,8 +224,6 @@ impl AudioState {
             .map(|p| (p.grain, p.freq))
     }
 
-    pub(crate) fn in_count(&self) -> usize { self.in_ports.len() }
-
     /// Whether a port of `ty` is open (`sceAudioInGetAdopt`).
     pub(crate) fn in_adopted(&self, ty: i32) -> bool {
         self.in_ports.iter().any(|p| p.ty == ty)
@@ -408,12 +406,7 @@ const SCE_AUDIO_OUT_ERROR_INVALID_PORT: i32 = 0x8026_0003u32 as i32;
 pub(super) fn out_get_rest_sample(_ctx: &mut GuestCtx, st: &mut VitaState, port: i32) -> i32 {
     let wall = audio_wall_pacing(st);
     let now = st.now_us();
-    match st
-        .audio_state
-        .ports
-        .iter()
-        .find(|p| p.guest_port == port)
-    {
+    match st.audio_state.ports.iter().find(|p| p.guest_port == port) {
         Some(p) => {
             let left_us = match wall {
                 Some(now_w) if p.play_end_wall_us != 0 => p.play_end_wall_us.saturating_sub(now_w),

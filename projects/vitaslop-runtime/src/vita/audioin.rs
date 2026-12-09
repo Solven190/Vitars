@@ -42,7 +42,6 @@ const SCE_AUDIO_IN_ERROR_INVALID_PORT_PARAM: i32 = 0x8026_0106u32 as i32;
 /// hardware would tell it about, so this refuses rather than quietly resampling nothing.
 const VALID_FREQS: [i32; 3] = [16_000, 48_000, 8_000];
 
-
 /// int sceAudioInOpenPort(SceAudioInPortType portType, int grain, int freq,
 ///                        SceAudioInParam param)
 ///
@@ -68,17 +67,19 @@ pub(super) fn in_open_port(
     } else if !VALID_FREQS.contains(&freq) {
         SCE_AUDIO_IN_ERROR_INVALID_SAMPLE_FREQ
     } else {
-        st.world.set_mic_request(Some(freq as u32));
-        st.audio_state.in_open(ty, grain as u32, freq as u32)
+        let port = st.audio_state.in_open(ty, grain as u32, freq as u32);
+        st.world.mic_port_opened(port, freq as u32);
+        port
     }
 }
 
 /// int sceAudioInReleasePort(int port)
 #[hostcall]
 pub(super) fn in_release_port(_ctx: &mut GuestCtx, st: &mut VitaState, port: i32) -> i32 {
+    let freq = st.audio_state.in_format(port).map(|(_, freq)| freq);
     if st.audio_state.in_close(port) {
-        if st.audio_state.in_count() == 0 {
-            st.world.set_mic_request(None);
+        if let Some(freq) = freq {
+            st.world.mic_port_closed(port, freq);
         }
         0
     } else {
@@ -106,17 +107,25 @@ pub(super) fn in_input(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
         ctx.ret(SCE_AUDIO_IN_ERROR_INVALID_POINTER as u32);
         return SvcOutcome::Continue;
     }
-    let samples = st.world.poll_mic(grain as usize);
+    let active = st.world.mic_active();
+    let samples = if active {
+        st.world.poll_mic(port, grain as usize, freq)
+    } else {
+        Vec::new()
+    };
     let mut buf = vec![0u8; grain as usize * 2];
     for (i, sample) in samples.iter().take(grain as usize).enumerate() {
         buf[i * 2..i * 2 + 2].copy_from_slice(&sample.to_le_bytes());
     }
     ctx.write_bytes(dest, &buf);
     ctx.ret(0);
-    // One grain is captured in `grain / freq` seconds; park for exactly that, so a
-    // capture loop runs at the microphone's rate instead of spinning.
+    // Park only for the part of the grain that has not been captured yet:
+    // samples already in the host ring have waited their turn, and parking
+    // for them again would add a grain of latency on every read. A muted
+    // microphone delivers a full grain of silence at the same rate.
+    let delivered = samples.len().min(grain as usize) as u64;
     let paced_us = if freq > 0 {
-        (u64::from(grain) * 1_000_000) / u64::from(freq)
+        ((u64::from(grain) - delivered) * 1_000_000) / u64::from(freq)
     } else {
         0
     };
@@ -142,6 +151,11 @@ pub(super) fn in_get_adopt(_ctx: &mut GuestCtx, st: &mut VitaState, ty: i32) -> 
 /// state [`in_input`]'s paced silence describes. See the module notes for what answering muted
 /// cost.
 #[hostcall]
-pub(super) fn in_get_status(_ctx: &mut GuestCtx, _st: &mut VitaState, _select: i32) -> i32 {
-    0
+pub(super) fn in_get_status(_ctx: &mut GuestCtx, st: &mut VitaState, select: i32) -> i32 {
+    if select == 1 && !st.world.mic_active() {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        1
+    } else {
+        0
+    }
 }

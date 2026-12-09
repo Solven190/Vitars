@@ -27,6 +27,7 @@ struct Device {
     format: u16,
     width: u32,
     height: u32,
+    framerate: u32,
     buffers: [u32; 3],
     sizes: [u32; 3],
     settings: [i32; 24],
@@ -79,6 +80,7 @@ fn request(st: &mut VitaState) {
             width: d.width,
             height: d.height,
             active: d.started,
+            framerate: d.framerate,
         });
     st.world.set_camera_request(req);
 }
@@ -136,6 +138,7 @@ fn open_inner(ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32, info: Ptr) ->
         format,
         width,
         height,
+        framerate: u32::from(framerate),
         buffers,
         sizes,
         ..Device::default()
@@ -224,7 +227,15 @@ fn rgb_to_yuv(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
     )
 }
 
-fn convert(format: u16, w: u32, h: u32, src_w: u32, src_h: u32, rgba: &[u8]) -> [Vec<u8>; 3] {
+fn convert(
+    format: u16,
+    w: u32,
+    h: u32,
+    src_w: u32,
+    src_h: u32,
+    rgba: &[u8],
+    reverse: bool,
+) -> [Vec<u8>; 3] {
     let sizes = plane_sizes(format, w, h).unwrap_or([0; 3]);
     let mut planes = [
         vec![0u8; sizes[0] as usize],
@@ -235,6 +246,11 @@ fn convert(format: u16, w: u32, h: u32, src_w: u32, src_h: u32, rgba: &[u8]) -> 
         if src_w == 0 || src_h == 0 {
             return [0, 0, 0, 255];
         }
+        let x = if reverse {
+            w.saturating_sub(1).saturating_sub(x)
+        } else {
+            x
+        };
         let sx = (u64::from(x) * u64::from(src_w) / u64::from(w.max(1))) as u32;
         let sy = (u64::from(y) * u64::from(src_h) / u64::from(h.max(1))) as u32;
         let i = ((sy.min(src_h - 1) * src_w + sx.min(src_w - 1)) * 4) as usize;
@@ -264,10 +280,10 @@ fn convert(format: u16, w: u32, h: u32, src_w: u32, src_h: u32, rgba: &[u8]) -> 
                     }
                 }
                 2 if x % 2 == 0 => {
-                        let [r2, g2, b2, _] = px((x + 1).min(w - 1), y);
-                        let (y0, u, v) = rgb_to_yuv(r, g, b);
-                        let (y1, _, _) = rgb_to_yuv(r2, g2, b2);
-                        planes[0][i * 2..i * 2 + 4].copy_from_slice(&[y0, u, y1, v]);
+                    let [r2, g2, b2, _] = px((x + 1).min(w - 1), y);
+                    let (y0, u, v) = rgb_to_yuv(r, g, b);
+                    let (y1, _, _) = rgb_to_yuv(r2, g2, b2);
+                    planes[0][i * 2..i * 2 + 4].copy_from_slice(&[y0, u, y1, v]);
                 }
                 _ => {}
             }
@@ -292,14 +308,29 @@ fn read_inner(ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32, read: Ptr) ->
     if !d.started {
         return ERR_NOT_START;
     }
-    let Some(frame) = st.world.poll_camera(devnum) else {
+    if st.world.camera_failed(devnum) {
+        return ERR_NOT_MOUNTED;
+    }
+    let frame = st
+        .world
+        .poll_camera(devnum)
+        .filter(|f| f.sequence > d.last_sequence);
+    let Some(frame) = frame else {
         // No new frame yet (permission pending or sensor warming up):
         // report already-read so the title retries, paced briefly.
         std::thread::sleep(std::time::Duration::from_millis(2));
         ctx.write_u32(read.addr() + 12, 1);
         return 0;
     };
-    let planes = convert(d.format, d.width, d.height, frame.width, frame.height, &frame.rgba);
+    let planes = convert(
+        d.format,
+        d.width,
+        d.height,
+        frame.width,
+        frame.height,
+        &frame.rgba,
+        d.reverse != 0,
+    );
     for i in 0..3 {
         if d.buffers[i] != 0 && !planes[i].is_empty() {
             ctx.write_bytes(d.buffers[i], &planes[i]);
@@ -311,7 +342,11 @@ fn read_inner(ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32, read: Ptr) ->
     ctx.write_bytes(base + 16, &frame.sequence.to_le_bytes());
     ctx.write_bytes(base + 24, &frame.timestamp_us.to_le_bytes());
     let struct_size = ctx.read_u32(base);
-    let (size_off, ptr_off) = if struct_size >= 72 { (48, 60) } else { (32, 44) };
+    let (size_off, ptr_off) = if struct_size >= 72 {
+        (48, 60)
+    } else {
+        (32, 44)
+    };
     for i in 0..3 {
         ctx.write_u32(base + size_off + 4 * i as u32, d.sizes[i]);
         ctx.write_u32(base + ptr_off + 4 * i as u32, d.buffers[i]);
@@ -329,8 +364,9 @@ fn get_value(ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32, out: Ptr, slot
     }
     let v = match slot {
         0 => d.reverse,
-        1 => d.backlight,
-        2 => d.white_balance,
+        1 | 5 => d.backlight,
+        2 | 20 => d.white_balance,
+        8 => devnum as i32,
         n => d.settings.get(n).copied().unwrap_or(0),
     };
     ctx.write_u32(out.addr(), v as u32);
@@ -341,16 +377,16 @@ fn set_value(st: &mut VitaState, devnum: u32, value: u32, slot: usize) -> i32 {
     if devnum > 1 {
         return ERR_PARAM;
     }
-    let d = &mut st.camera.devices[devnum as usize];
-    if !d.open {
+    if !st.camera.devices[devnum as usize].open {
         return ERR_NOT_OPEN;
     }
-    match slot {
-        0 => d.reverse = value as i32,
-        1 => d.backlight = value as i32,
-        2 => d.white_balance = value as i32,
-        n => { if let Some(slot) = d.settings.get_mut(n) { *slot = value as i32; } }
+    // Reverse is applied in `convert`. The remaining settings have no host
+    // mapping here, so refuse them instead of storing a value nothing uses.
+    if slot != 0 || value > 1 {
+        return ERR_PARAM;
     }
+    st.camera.devices[devnum as usize].reverse = value as i32;
+    request(st);
     0
 }
 
@@ -387,12 +423,12 @@ pub(super) fn set_setting(ctx: &mut GuestCtx, st: &mut VitaState, slot: usize) {
 /// SceBool sceCameraIsActive(int devnum)
 #[hostcall]
 pub(super) fn is_active(_ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32) -> u32 {
-    u32::from(
-        st.camera
-            .devices
-            .get(devnum as usize)
-            .is_some_and(|d| d.started),
-    )
+    let started = st
+        .camera
+        .devices
+        .get(devnum as usize)
+        .is_some_and(|d| d.started);
+    u32::from(started && st.world.camera_active(devnum))
 }
 
 #[cfg(test)]
@@ -408,8 +444,14 @@ mod tests {
     }
 
     #[test]
+    fn reverse_flips_horizontally() {
+        let planes = convert(5, 2, 1, 2, 1, &[1, 0, 0, 255, 2, 0, 0, 255], true);
+        assert_eq!(planes[0], vec![2, 0, 0, 255, 1, 0, 0, 255]);
+    }
+
+    #[test]
     fn argb_conversion_swaps_channels() {
-        let planes = convert(4, 1, 1, 1, 1, &[10, 20, 30, 40]);
+        let planes = convert(4, 1, 1, 1, 1, &[10, 20, 30, 40], false);
         assert_eq!(planes[0], vec![30, 20, 10, 40]);
     }
 }

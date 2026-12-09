@@ -95,6 +95,7 @@ import org.vitaslop.android.data.effective
 import org.vitaslop.android.ui.theme.GlassSurface
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
@@ -140,57 +141,214 @@ fun PlayerScreen(
     val surfaceReadyRef = remember { AtomicBoolean(false) }
     val presentFailuresRef = remember { AtomicInteger(0) }
     val capture = remember { CaptureController(context) }
-    val cameraAsked = remember { AtomicBoolean(false) }
-    val micAsked = remember { AtomicBoolean(false) }
-    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
-    val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val cameraAskedGen = remember { AtomicLong(Long.MIN_VALUE) }
+    val micAskedGen = remember { AtomicLong(Long.MIN_VALUE) }
+    val cameraWasGranted = remember { AtomicBoolean(false) }
+    val micWasGranted = remember { AtomicBoolean(false) }
+    val cameraAwaiting = remember { AtomicBoolean(false) }
+    val micAwaiting = remember { AtomicBoolean(false) }
+    val cameraPendingGen = remember { AtomicLong(0) }
+    val micPendingGen = remember { AtomicLong(0) }
+    var foreground by remember { mutableStateOf(true) }
+    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { grantedResult ->
+        cameraAwaiting.set(false)
+        if (!grantedResult) {
+            capture.stopCamera()
+            capture.reportCameraDenied(cameraPendingGen.get())
+        }
+    }
+    val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { grantedResult ->
+        micAwaiting.set(false)
+        if (!grantedResult) {
+            capture.stopMic()
+            capture.reportMicDenied(micPendingGen.get())
+        }
+    }
     fun granted(permission: String) =
         context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
-    LaunchedEffect(booted) {
-        if (!booted) return@LaunchedEffect
-        val request = IntArray(7)
+    fun drainExports() {
+        if (!NativeBridge.libraryLoaded) return
+        fun leLong(bytes: ByteArray, offset: Int): Long {
+            var value = 0L
+            for (i in 0 until 8) value = value or ((bytes[offset + i].toLong() and 0xFF) shl (8 * i))
+            return value
+        }
+        fun leInt(bytes: ByteArray, offset: Int): Int {
+            var value = 0
+            for (i in 0 until 4) value = value or ((bytes[offset + i].toInt() and 0xFF) shl (8 * i))
+            return value
+        }
+        fun strictUtf8(bytes: ByteArray, offset: Int, length: Int): String =
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(java.nio.ByteBuffer.wrap(bytes, offset, length))
+                .toString()
+        fun ackMalformed(token: Long) {
+            if (token != 0L) NativeBridge.nativeReportCaptureOutcome(token, false)
+        }
+        while (true) {
+            val photo = NativeBridge.nativePollPhotoExport() ?: break
+            var token = 0L
+            try {
+                if (photo.size < 10) {
+                    if (photo.size >= 8) ackMalformed(leLong(photo, 0))
+                    continue
+                }
+                token = leLong(photo, 0)
+                val nameLen = photo[8].toInt() and 0xFF
+                if (token == 0L || nameLen == 0 || photo.size <= 9 + nameLen) {
+                    ackMalformed(token)
+                    continue
+                }
+                val name = strictUtf8(photo, 9, nameLen)
+                val bytes = photo.copyOfRange(9 + nameLen, photo.size)
+                val jpeg = bytes.size >= 3 &&
+                    bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()
+                val png = bytes.size >= 8 &&
+                    bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() &&
+                    bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte() &&
+                    bytes[4] == 0x0D.toByte() && bytes[5] == 0x0A.toByte() &&
+                    bytes[6] == 0x1A.toByte() && bytes[7] == 0x0A.toByte()
+                if (name.isBlank() || name.contains('/') || name.contains('\\') || (!jpeg && !png)) {
+                    ackMalformed(token)
+                    continue
+                }
+                capture.saveToGallery(
+                    if (png) name.replace(".jpg", ".png") else name.replace(".png", ".jpg"),
+                    if (png) "image/png" else "image/jpeg",
+                    bytes,
+                    token
+                )
+            } catch (e: Exception) {
+                ackMalformed(token)
+            }
+        }
+        while (true) {
+            val shot = NativeBridge.nativePollScreenshotExport() ?: break
+            var token = 0L
+            try {
+                if (shot.size < 17) {
+                    if (shot.size >= 8) ackMalformed(leLong(shot, 0))
+                    continue
+                }
+                token = leLong(shot, 0)
+                if (token == 0L || (shot[8].toInt() != 0 && shot[8].toInt() != 1)) {
+                    ackMalformed(token)
+                    continue
+                }
+                val notification = shot[8].toInt() != 0
+                val overlayX = leInt(shot, 9)
+                val overlayY = leInt(shot, 13)
+                var offset = 17
+                val texts = ArrayList<String>()
+                var malformed = false
+                repeat(3) {
+                    if (offset + 2 > shot.size) {
+                        malformed = true
+                    } else {
+                        val len = (shot[offset].toInt() and 0xFF) or ((shot[offset + 1].toInt() and 0xFF) shl 8)
+                        offset += 2
+                        if (offset + len > shot.size) {
+                            malformed = true
+                        } else {
+                            texts.add(strictUtf8(shot, offset, len))
+                            offset += len
+                        }
+                    }
+                }
+                if (malformed || texts.size != 3) {
+                    ackMalformed(token)
+                } else {
+                    capture.screenshot(
+                        surfaceViewRef.get(),
+                        token,
+                        notification,
+                        shot.copyOfRange(offset, shot.size),
+                        overlayX,
+                        overlayY,
+                        texts[0],
+                        texts[1],
+                        texts[2]
+                    )
+                }
+            } catch (e: Exception) {
+                ackMalformed(token)
+            }
+        }
+        capture.drainPending(surfaceViewRef.get())
+    }
+    LaunchedEffect(Unit) {
+        val request = LongArray(8)
         var tick = 0
         while (isActive) {
             if (NativeBridge.libraryLoaded) {
                 NativeBridge.nativePollCaptureRequest(request)
-                if (request[4] != 0 && request[1] >= 0) {
+                val captureLive = booted && foreground && !paused && !autoPaused
+                if (captureLive && request[4] != 0L && request[1] >= 0) {
                     if (granted(Manifest.permission.CAMERA)) {
-                        capture.startCamera(request[1], request[0], request[2], request[3])
-                    } else if (cameraAsked.compareAndSet(false, true)) {
-                        cameraPermission.launch(Manifest.permission.CAMERA)
+                        cameraWasGranted.set(true)
+                        capture.startCamera(
+                            request[1].toInt(), request[0], request[2].toInt(),
+                            request[3].toInt(), request[7].toInt()
+                        )
+                    } else {
+                        capture.stopCamera()
+                        val revoked = cameraWasGranted.getAndSet(false)
+                        if (!cameraAwaiting.get() && (revoked || cameraAskedGen.get() != request[0])) {
+                            cameraAskedGen.set(request[0])
+                            cameraPendingGen.set(request[0])
+                            cameraAwaiting.set(true)
+                            try {
+                                cameraPermission.launch(Manifest.permission.CAMERA)
+                            } catch (e: Exception) {
+                                cameraAwaiting.set(false)
+                                capture.reportCameraDenied(request[0])
+                            }
+                        } else if (!cameraAwaiting.get()) {
+                            capture.reportCameraDenied(request[0])
+                        }
                     }
                 } else {
                     capture.stopCamera()
-                    cameraAsked.set(false)
+                    if (request[4] != 0L && request[1] >= 0) {
+                        capture.reportCameraStopped(request[0])
+                    }
                 }
-                if (request[6] > 0) {
+                if (captureLive && request[6] > 0) {
                     if (granted(Manifest.permission.RECORD_AUDIO)) {
-                        capture.startMic(request[5], request[6])
-                    } else if (micAsked.compareAndSet(false, true)) {
-                        micPermission.launch(Manifest.permission.RECORD_AUDIO)
+                        micWasGranted.set(true)
+                        capture.startMic(request[5], request[6].toInt())
+                    } else {
+                        capture.stopMic()
+                        val revoked = micWasGranted.getAndSet(false)
+                        if (!micAwaiting.get() && (revoked || micAskedGen.get() != request[5])) {
+                            micAskedGen.set(request[5])
+                            micPendingGen.set(request[5])
+                            micAwaiting.set(true)
+                            try {
+                                micPermission.launch(Manifest.permission.RECORD_AUDIO)
+                            } catch (e: Exception) {
+                                micAwaiting.set(false)
+                                capture.reportMicDenied(request[5])
+                            }
+                        } else if (!micAwaiting.get()) {
+                            capture.reportMicDenied(request[5])
+                        }
                     }
                 } else {
                     capture.stopMic()
-                    micAsked.set(false)
-                }
-                while (true) {
-                    val photo = NativeBridge.nativePollPhotoExport() ?: break
-                    if (photo.isNotEmpty()) {
-                        val nameLen = photo[0].toInt() and 0xFF
-                        if (photo.size > 1 + nameLen) {
-                            val name = String(photo, 1, nameLen, Charsets.UTF_8)
-                            val bytes = photo.copyOfRange(1 + nameLen, photo.size)
-                            val png = bytes.size > 4 && bytes[0] == 0x89.toByte()
-                            capture.saveToGallery(if (png) name.replace(".jpg", ".png") else name, if (png) "image/png" else "image/jpeg", bytes)
-                        }
+                    if (request[6] > 0) {
+                        capture.reportMicStopped(request[5])
                     }
                 }
-                if (NativeBridge.nativePollScreenshotRequest() > 0) {
-                    capture.screenshot(surfaceViewRef.get())
-                }
+                drainExports()
                 if (tick % 10 == 0) {
                     capture.publishPower()
                     capture.publishNetwork()
+                }
+                if (tick % 50 == 0) {
+                    capture.publishAvailability()
                 }
                 tick++
             }
@@ -198,7 +356,10 @@ fun PlayerScreen(
         }
     }
     DisposableEffect(Unit) {
-        onDispose { capture.stopAll() }
+        onDispose {
+            drainExports()
+            capture.stopAll()
+        }
     }
     val activeTouch = remember { mutableMapOf<Int, TouchPoint>() }
     val globalSettings = remember { settingsStore.loadGlobal() }
@@ -340,7 +501,7 @@ fun PlayerScreen(
         if (lifecycle == null) return@DisposableEffect onDispose {}
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_PAUSE -> { resetInput(); if (settings.pauseOnBlur) {
+                Lifecycle.Event.ON_PAUSE -> { foreground = false; capture.stopCamera(); capture.stopMic(); resetInput(); if (settings.pauseOnBlur) {
                     autoPaused = true
                     if (booted) {
                         NativeBridge.nativePause()
@@ -348,6 +509,7 @@ fun PlayerScreen(
                     } }
                 }
                 Lifecycle.Event.ON_RESUME -> {
+                    foreground = true
                     autoPaused = false
                     retryAudioFocus()
                     if (autoPauseActive.getAndSet(false) && booted && !paused) {

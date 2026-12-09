@@ -1,6 +1,9 @@
+use super::net::{NetAttempt, NetWaitOp, NetWaiter};
 use super::*;
 
-// The offline network API the NID handlers call. The state and the logic are [`NetState`]'s
+const NET_RECHECK_US: u64 = 2_000;
+
+// The network API the NID handlers call. The state and the logic are [`NetState`]'s
 // (`host/net.rs`); every method here forwards, and composes in the scheduler where a call
 // parks or wakes a thread.
 impl VitaState {
@@ -55,11 +58,7 @@ impl VitaState {
         self.net.adhoc_matching_delete(id)
     }
 
-    // --- SceNet: the offline socket table ------------------------------------
-    //
-    // Real descriptors and real local state, no host sockets. See `vita::net` for what
-    // is modelled and why. Everything here is a pure function of the guest's own call
-    // sequence, so two runs of the same input produce identical socket ids.
+    // --- SceNet sockets ---
 
     /// `sceNetSocket`: allocate a descriptor. Ids start above the file-descriptor range
     /// so a socket id mistakenly passed to `sceIoClose` cannot close a file.
@@ -75,7 +74,9 @@ impl VitaState {
 
     #[inline]
     pub fn net_close(&mut self, id: i32) -> bool {
-        self.net.close(id)
+        let r = self.net.close(id);
+        self.pump_net_waiters(true);
+        r
     }
 
     #[inline]
@@ -94,25 +95,118 @@ impl VitaState {
     }
 
     pub fn net_bind_real(&mut self, id: i32, a: std::net::SocketAddrV4) -> Result<(), i32> {
-        self.net.bind_real(id, a)
+        let r = self.net.bind_real(id, a);
+        self.pump_net_waiters(true);
+        r
     }
     pub fn net_connect_real(&mut self, id: i32, a: std::net::SocketAddrV4) -> Result<(), i32> {
-        self.net.connect_real(id, a)
+        let r = self.net.connect_real(id, a);
+        self.pump_net_waiters(true);
+        r
     }
-    pub fn net_send_real(&mut self, id: i32, d: &[u8], dest: Option<std::net::SocketAddrV4>) -> Result<usize, i32> {
-        self.net.send_real(id, d, dest)
+    pub fn net_send_real(
+        &mut self,
+        id: i32,
+        d: &[u8],
+        dest: Option<std::net::SocketAddrV4>,
+        flags: i32,
+    ) -> Result<usize, i32> {
+        let r = self.net.send_real(id, d, dest, flags);
+        self.pump_net_waiters(true);
+        r
     }
-    pub fn net_recv_real(&mut self, id: i32, b: &mut [u8]) -> Result<(usize, Option<std::net::SocketAddrV4>), i32> {
-        self.net.recv_real(id, b)
+    pub fn net_recv_real(
+        &mut self,
+        id: i32,
+        b: &mut [u8],
+        flags: i32,
+    ) -> Result<(usize, Option<std::net::SocketAddrV4>), i32> {
+        let r = self.net.recv_real(id, b, flags);
+        self.pump_net_waiters(true);
+        r
     }
-    pub fn net_accept_real(&mut self, id: i32) -> Result<(i32, Option<std::net::SocketAddrV4>), i32> {
-        self.net.accept_real(id)
+    pub fn net_accept_real(
+        &mut self,
+        id: i32,
+    ) -> Result<(i32, Option<std::net::SocketAddrV4>), i32> {
+        let r = self.net.accept_real(id);
+        self.pump_net_waiters(true);
+        r
     }
-    pub fn net_peer_addr(&self, id: i32) -> Option<Option<std::net::SocketAddrV4>> {
+    pub fn net_connect_start(
+        &mut self,
+        id: i32,
+        a: std::net::SocketAddrV4,
+    ) -> Result<NetAttempt<()>, i32> {
+        let r = self.net.connect_start(id, a);
+        self.pump_net_waiters(true);
+        r
+    }
+    pub fn net_send_once(
+        &mut self,
+        id: i32,
+        d: &[u8],
+        dest: Option<std::net::SocketAddrV4>,
+        flags: i32,
+    ) -> Result<NetAttempt<usize>, i32> {
+        let r = self.net.send_once(id, d, dest, flags);
+        self.pump_net_waiters(true);
+        r
+    }
+    pub fn net_recv_once(
+        &mut self,
+        id: i32,
+        b: &mut [u8],
+        flags: i32,
+    ) -> Result<NetAttempt<(usize, Option<std::net::SocketAddrV4>)>, i32> {
+        let r = self.net.recv_once(id, b, flags);
+        self.pump_net_waiters(true);
+        r
+    }
+    pub fn net_accept_once(
+        &mut self,
+        id: i32,
+    ) -> Result<NetAttempt<(i32, Option<std::net::SocketAddrV4>)>, i32> {
+        let r = self.net.accept_once(id);
+        self.pump_net_waiters(true);
+        r
+    }
+    pub fn net_socket_nonblocking(&self, id: i32) -> Option<bool> {
+        self.net.socket_nonblocking(id)
+    }
+    pub fn net_socket_ty(&self, id: i32) -> Option<i32> {
+        self.net.socket_ty(id)
+    }
+    pub fn net_socket_timeout_us(&self, id: i32, send: bool) -> Option<u64> {
+        self.net.socket_timeout_us(id, send)
+    }
+    pub fn net_peer_addr(&mut self, id: i32) -> Option<Option<std::net::SocketAddrV4>> {
         self.net.peer_addr(id)
     }
-    pub fn net_shutdown_real(&mut self, id: i32, how: i32) -> bool {
-        self.net.shutdown_real(id, how)
+    pub fn net_shutdown_real(&mut self, id: i32, how: i32) -> Result<(), i32> {
+        let r = self.net.shutdown_real(id, how);
+        self.pump_net_waiters(true);
+        r
+    }
+    pub fn net_listen_real(&mut self, id: i32, backlog: i32) -> Result<(), i32> {
+        let r = self.net.listen_real(id, backlog);
+        self.pump_net_waiters(true);
+        r
+    }
+    pub fn net_abort_real(&mut self, id: i32, flags: i32) -> Result<(), i32> {
+        let r = self.net.abort_real(id, flags);
+        self.pump_net_waiters(true);
+        r
+    }
+    pub(crate) fn net_sock_info(&mut self, id: i32) -> Option<super::net::SockInfo> {
+        self.net.sock_info(id)
+    }
+    pub(crate) fn net_sock_infos(&mut self) -> Vec<super::net::SockInfo> {
+        self.net.sock_infos()
+    }
+    pub fn net_local_addr_real(&mut self, id: i32) -> Option<(u32, u16)> {
+        self.net.poll_connect(id);
+        self.net.local_addr(id)
     }
 
     #[inline]
@@ -124,7 +218,7 @@ impl VitaState {
     /// title queries here. `None` means the DESCRIPTOR is bad, which is a different
     /// answer from "the option is zero" and must not be conflated.
     #[inline]
-    pub fn net_get_opt(&self, id: i32, level: i32, name: i32) -> Option<u32> {
+    pub fn net_get_opt(&mut self, id: i32, level: i32, name: i32) -> Option<u32> {
         self.net.get_opt(id, level, name)
     }
 
@@ -248,6 +342,10 @@ impl VitaState {
         self.net.resolver_destroy(rid)
     }
 
+    pub fn net_resolver_busy(&mut self, rid: i32) -> bool {
+        self.net.resolver_busy(rid)
+    }
+
     #[inline]
     pub fn net_resolver_set_error(&mut self, rid: i32, code: i32) {
         self.net.resolver_set_error(rid, code)
@@ -256,6 +354,48 @@ impl VitaState {
     #[inline]
     pub fn net_resolver_error(&self, rid: i32) -> Option<i32> {
         self.net.resolver_error(rid)
+    }
+
+    pub fn net_resolver_abort(&mut self, rid: i32, flags: i32) -> bool {
+        let r = self.net.resolver_abort(rid, flags);
+        if r {
+            self.pump_net_waiters(true);
+        }
+        r
+    }
+
+    pub fn net_resolver_begin(
+        &mut self,
+        rid: i32,
+        host: &str,
+        disable_ip: bool,
+    ) -> Result<NetAttempt<std::net::Ipv4Addr>, i32> {
+        self.net.resolver_begin(rid, host, disable_ip)
+    }
+
+    pub fn net_resolver_resolve(
+        &mut self,
+        rid: i32,
+        host: &str,
+        wait: std::time::Duration,
+        retry: i32,
+        disable_ip: bool,
+    ) -> Result<std::net::Ipv4Addr, i32> {
+        self.net
+            .resolver_resolve(rid, host, wait, retry, disable_ip)
+    }
+
+    pub fn pump_net_callback_event(&mut self, event: u32) {
+        if self.net.netctl_last_event == Some(event) && self.net_inet_cb.undelivered().is_none() {
+            return;
+        }
+        if self.net.netctl_last_event != Some(event) {
+            self.net_inet_cb.rearm();
+        }
+        self.pump_net_callback(event);
+        if self.net_inet_cb.undelivered().is_none() {
+            self.net.netctl_last_event = Some(event);
+        }
     }
 
     #[inline]
@@ -282,29 +422,177 @@ impl VitaState {
 
     pub fn net_epoll_destroy(&mut self, eid: i32) -> bool {
         let existed = self.net.epoll_destroy(eid);
-        self.net_epoll_wake(eid, crate::vita::net::NET_FAIL as u32);
+        if existed {
+            self.net_epoll_wake(eid, crate::vita::net::NET_FAIL as u32);
+        }
         existed
     }
 
-    /// Park the current thread in `sceNetEpollWait` on `eid`: for `timeout_us` of guest time
-    /// (it then returns the 0 events already in its `r0`), or with `None` until an abort or a
-    /// destroy wakes it.
-    pub fn net_epoll_park(&mut self, eid: i32, timeout_us: Option<u64>) {
-        self.net.add_epoll_waiter(self.current, eid);
-        if let Some(us) = timeout_us {
-            self.sleep_park(us);
+    fn net_wall_mode(&self) -> bool {
+        wall_parks_served() && host_wall_us().is_some()
+    }
+
+    fn net_deadlines(&self, timeout_us: Option<u64>) -> (Option<std::time::Instant>, Option<u64>) {
+        (
+            timeout_us.map(|us| {
+                std::time::Instant::now() + std::time::Duration::from_micros(us.min(86_400_000_000))
+            }),
+            timeout_us.map(|us| self.virtual_us.saturating_add(us)),
+        )
+    }
+
+    fn net_register_recheck(&mut self, timeout_us: Option<u64>) {
+        let recheck = timeout_us.map_or(NET_RECHECK_US, |us| us.clamp(1, NET_RECHECK_US));
+        if self.net_wall_mode() {
+            let now = host_wall_us().unwrap_or(0);
+            self.wall_park(now.saturating_add(recheck));
+        } else {
+            self.sleep_park(recheck);
         }
     }
 
-    /// Wake every thread waiting on `eid`, each returning `code`. Returns how many woke.
+    pub fn net_park(&mut self, op: NetWaitOp, timeout_us: Option<u64>) {
+        let (deadline, virtual_deadline) = self.net_deadlines(timeout_us);
+        self.net.add_waiter(NetWaiter {
+            thid: self.current,
+            op,
+            deadline,
+            virtual_deadline,
+        });
+        self.net_register_recheck(timeout_us);
+    }
+
+    pub fn has_net_waiters(&self) -> bool {
+        self.net.has_waiters()
+    }
+
+    pub fn forget_net_waiter(&mut self, thid: i32) {
+        self.net.forget_waiter(thid);
+    }
+
+    pub fn net_waiter_state(&self, thid: i32) -> Option<String> {
+        self.net
+            .waiter_thids()
+            .contains(&thid)
+            .then(|| "blocked in a SceNet call".to_string())
+    }
+
+    fn push_net_errno_write(&mut self, thid: i32, code: i32) {
+        let logical = self.logical_thread(thid);
+        let addr = match self.net.errno_slot(logical) {
+            Some(addr) => addr,
+            None => {
+                let addr = self.galloc(4, 4);
+                if addr != 0 {
+                    self.net.set_errno_slot(logical, addr);
+                }
+                addr
+            }
+        };
+        if addr != 0 {
+            self.pending_stat_writes.push((addr, code as u32));
+        }
+    }
+
+    pub fn pump_net_waiters(&mut self, force: bool) {
+        self.pump_net_waiters_at(force, None);
+    }
+
+    pub fn pump_net_waiters_at(&mut self, force: bool, wall_now: Option<u64>) {
+        if !self.net.has_waiters() {
+            return;
+        }
+        let wall_mode = self.net_wall_mode();
+        let completions = self.net.pump_waiters(self.virtual_us, wall_mode, force);
+        for completion in completions {
+            let thid = completion.thid;
+            self.sleep_waiters.retain(|&(t, _)| t != thid);
+            self.wall_waiters.retain(|&(t, _)| t != thid);
+            self.pending_stat_writes.extend(completion.writes);
+            if let Some(errno) = completion.errno {
+                self.push_net_errno_write(thid, errno);
+            }
+            self.pending_resume_codes.push((thid, completion.ret));
+            push_wake!(self, thid);
+        }
+        let thids = self.net.waiter_thids();
+        if wall_mode {
+            let now = wall_now.or_else(host_wall_us).unwrap_or(0);
+            for thid in thids {
+                match self.wall_waiters.iter_mut().find(|(t, _)| *t == thid) {
+                    Some(entry) => {
+                        if entry.1 <= now {
+                            entry.1 = now.saturating_add(NET_RECHECK_US);
+                        }
+                    }
+                    None => self
+                        .wall_waiters
+                        .push((thid, now.saturating_add(NET_RECHECK_US))),
+                }
+            }
+            note_next_wall_park(&self.wall_waiters);
+        } else {
+            let now = self.virtual_us;
+            for thid in thids {
+                match self.sleep_waiters.iter_mut().find(|(t, _)| *t == thid) {
+                    Some(entry) => {
+                        if entry.1 <= now {
+                            entry.1 = now.saturating_add(NET_RECHECK_US);
+                        }
+                    }
+                    None => self
+                        .sleep_waiters
+                        .push((thid, now.saturating_add(NET_RECHECK_US))),
+                }
+            }
+        }
+    }
+
+    pub fn net_epoll_park(&mut self, eid: i32, timeout_us: Option<u64>) {
+        let (deadline, virtual_deadline) = self.net_deadlines(timeout_us);
+        self.net
+            .add_epoll_waiter_at(self.current, eid, 0, 0, deadline, virtual_deadline);
+        self.net_register_recheck(timeout_us);
+    }
+
+    pub fn net_epoll_park_at(
+        &mut self,
+        eid: i32,
+        events: u32,
+        maxevents: i32,
+        timeout_us: Option<u64>,
+    ) {
+        let (deadline, virtual_deadline) = self.net_deadlines(timeout_us);
+        self.net.add_epoll_waiter_at(
+            self.current,
+            eid,
+            events,
+            maxevents,
+            deadline,
+            virtual_deadline,
+        );
+        self.net_register_recheck(timeout_us);
+    }
+
     pub fn net_epoll_wake(&mut self, eid: i32, code: u32) -> usize {
         let woken = self.net.take_epoll_waiters(eid);
         for &thid in &woken {
             self.sleep_waiters.retain(|&(t, _)| t != thid);
+            self.wall_waiters.retain(|&(t, _)| t != thid);
+            if code == crate::vita::net::NET_FAIL as u32 {
+                self.push_net_errno_write(thid, crate::vita::net::SCE_NET_EINTR);
+            }
             self.pending_resume_codes.push((thid, code));
             push_wake!(self, thid);
         }
+        if !woken.is_empty() {
+            note_next_wall_park(&self.wall_waiters);
+        }
         woken.len()
+    }
+
+    pub fn net_epoll_wake_ready(&mut self) {
+        self.pump_net_waiters(true);
     }
 
     /// `SCE_NET_EPOLL_CTL_ADD` (1) / `MOD` (2) / `DEL` (3) over the registered set.
@@ -312,7 +600,18 @@ impl VitaState {
     pub fn net_epoll_ready(&mut self, eid: i32) -> Vec<(u32, u64)> {
         self.net.epoll_ready(eid)
     }
-    pub fn net_epoll_control(&mut self, eid: i32, op: i32, id: i32, mask: u32, data: u64) -> bool {
-        self.net.epoll_control(eid, op, id, mask, data)
+    pub fn net_epoll_control(
+        &mut self,
+        eid: i32,
+        op: i32,
+        id: i32,
+        mask: u32,
+        data: u64,
+    ) -> Result<(), i32> {
+        let r = self.net.epoll_control(eid, op, id, mask, data);
+        if r.is_ok() {
+            self.pump_net_waiters(true);
+        }
+        r
     }
 }

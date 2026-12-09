@@ -3,6 +3,7 @@
 use super::*;
 
 use super::common::{APP_EVENT_PARAM_SIZE, SCE_SYSTEM_PARAM_LANG_ENGLISH_US};
+use crate::world::{CaptureCancel, ScreenshotConfig};
 
 /// SceAppUtil system-parameter IDs (from the MIT `psp2/system_param.h`).
 const SCE_SYSTEM_PARAM_ID_LANG: u32 = 1;
@@ -111,7 +112,11 @@ pub(in crate::vita) fn apputil_drm_open(
 /// The 0x2C-byte status (type, add-ons ready / not ready to install, license ready, reserved)
 /// all zero: no background download exists, so none is pending or finished.
 #[hostcall]
-pub(in crate::vita) fn apputil_bgdl_get_status(ctx: &mut GuestCtx, _st: &mut VitaState, stat: Ptr) -> i32 {
+pub(in crate::vita) fn apputil_bgdl_get_status(
+    ctx: &mut GuestCtx,
+    _st: &mut VitaState,
+    stat: Ptr,
+) -> i32 {
     if stat.is_null() {
         SCE_APPUTIL_ERROR_PARAMETER
     } else {
@@ -379,10 +384,7 @@ pub(in crate::vita) fn apputil_savedata_slot_search(
         let mut slot_list = ctx.read_u32(result.addr() + SLOT_SEARCH_RESULT_SLOT_LIST_OFF);
         if !work_buf.is_null() {
             slot_list = ctx.read_u32(work_buf.addr() + SLOT_SEARCH_WORK_BUF_OFF);
-            ctx.write_u32(
-                result.addr() + SLOT_SEARCH_RESULT_SLOT_LIST_OFF,
-                slot_list,
-            );
+            ctx.write_u32(result.addr() + SLOT_SEARCH_RESULT_SLOT_LIST_OFF, slot_list);
         }
         ctx.write_u32(result.addr() + SLOT_SEARCH_RESULT_HIT_NUM_OFF, 0);
         let mut hit_num: u32 = 0;
@@ -807,6 +809,35 @@ pub(in crate::vita) fn apputil_photo_umount(st: &mut VitaState) -> i32 {
     }
 }
 
+const CAPTURE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+const CAPTURE_POLL_ATTEMPTS: usize = 500;
+
+fn await_capture_outcome(st: &mut VitaState, token: u64) -> bool {
+    await_capture_outcome_attempts(st, token, CAPTURE_POLL_ATTEMPTS)
+}
+
+fn await_capture_outcome_attempts(st: &mut VitaState, token: u64, attempts: usize) -> bool {
+    for attempt in 0..attempts {
+        match st.world.capture_outcome(token) {
+            Some(success) => return success,
+            None if attempt + 1 < attempts => std::thread::sleep(CAPTURE_POLL_INTERVAL),
+            None => {}
+        }
+    }
+    for _ in 0..attempts {
+        match st.world.cancel_capture(token) {
+            CaptureCancel::Outcome(success) => return success,
+            CaptureCancel::InProgress => {
+                std::thread::sleep(CAPTURE_POLL_INTERVAL);
+                if let Some(success) = st.world.capture_outcome(token) {
+                    return success;
+                }
+            }
+        }
+    }
+    st.world.abandon_capture(token)
+}
+
 /// Store exported image bytes in the console's photo library and hand the path
 /// back through `out_path`. Shared by [`photo_export_from_data`] and
 /// [`photo_export_from_file`]: both land in `photo0:/exportNNNN.jpg`, numbered per
@@ -818,13 +849,29 @@ fn photo_export_store(
     out_path: Ptr,
     out_path_size: u32,
 ) -> i32 {
+    if !is_exportable_image(&bytes) {
+        return SCE_APPUTIL_ERROR_PARAMETER;
+    }
+    let ext = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "jpg"
+    } else {
+        "png"
+    };
     let index = st.next_photo_export_index();
-    let path = format!("photo0:/export{index:04}.jpg");
-    let _ = st.world.submit_photo(&format!("export{index:04}.jpg"), &bytes);
+    let name = format!("export{index:04}.{ext}");
+    let path = format!("photo0:/{name}");
+    if !out_path.is_null() && (out_path_size as usize) < path.len() + 1 {
+        return SCE_APPUTIL_ERROR_PARAMETER;
+    }
+    let Some(token) = st.world.submit_photo_tracked(&name, &bytes) else {
+        return SCE_APPUTIL_ERROR_NO_PERMISSION;
+    };
+    if !await_capture_outcome(st, token) {
+        return SCE_APPUTIL_ERROR_NO_PERMISSION;
+    }
     st.add_file(&path, bytes);
-    if !out_path.is_null() && out_path_size > 1 {
+    if !out_path.is_null() {
         let mut buf = path.into_bytes();
-        buf.truncate(out_path_size as usize - 1);
         buf.push(0);
         ctx.write_bytes(out_path.addr(), &buf);
     }
@@ -1090,6 +1137,8 @@ mod savedata_slot_tests {
 }
 
 const SCE_SCREENSHOT_ERROR_INVALID_ARGUMENT: i32 = 0x8010_2F01u32 as i32;
+const SCE_SCREENSHOT_ERROR_FILE_NOT_FOUND: i32 = 0x8010_2F03u32 as i32;
+const SCE_SCREENSHOT_ERROR_NOT_SUPPORTED_FORMAT: i32 = 0x8010_2F04u32 as i32;
 const SCE_SCREENSHOT_ERROR_INTERNAL: i32 = 0x8010_2F06u32 as i32;
 
 /// int sceScreenShotEnable(void) / sceScreenShotDisable(void)
@@ -1107,35 +1156,90 @@ pub(in crate::vita) fn screenshot_disable(st: &mut VitaState) -> i32 {
 
 /// int sceScreenShotSetParam(const SceScreenShotParam *param)
 #[hostcall]
-pub(in crate::vita) fn screenshot_set_param(param: Ptr) -> i32 {
-    if param.is_null() {
-        SCE_SCREENSHOT_ERROR_INVALID_ARGUMENT
-    } else {
-        0
+pub(in crate::vita) fn screenshot_set_param(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    param: Ptr,
+) -> i32 {
+    screenshot_set_param_inner(ctx, st, param)
+}
+fn read_wchar32(ctx: &GuestCtx, addr: u32, max_len: usize) -> Option<Option<String>> {
+    if addr == 0 {
+        return Some(None);
+    }
+    let mut text = String::new();
+    for i in 0..=max_len {
+        let unit = ctx.read_u32(addr.wrapping_add((i * 4) as u32));
+        if unit == 0 {
+            return Some(Some(text));
+        }
+        if i == max_len {
+            return None;
+        }
+        text.push(char::from_u32(unit)?);
+    }
+    None
+}
+fn screenshot_set_param_inner(ctx: &GuestCtx, st: &mut VitaState, param: Ptr) -> i32 {
+    if param.is_null() || ctx.read_u32(param.addr().wrapping_add(12)) != 0 {
+        return SCE_SCREENSHOT_ERROR_INVALID_ARGUMENT;
+    }
+    let parsed = (|| {
+        Some((
+            read_wchar32(ctx, ctx.read_u32(param.addr()), 64)?,
+            read_wchar32(ctx, ctx.read_u32(param.addr().wrapping_add(4)), 64)?,
+            read_wchar32(ctx, ctx.read_u32(param.addr().wrapping_add(8)), 128)?,
+        ))
+    })();
+    match parsed {
+        Some(value) => {
+            st.screenshot_param = Some(value);
+            0
+        }
+        None => SCE_SCREENSHOT_ERROR_INVALID_ARGUMENT,
     }
 }
 
 /// int sceScreenShotSetOverlayImage(const char *filepath, int x, int y)
 #[hostcall]
-pub(in crate::vita) fn screenshot_set_overlay(ctx: &mut GuestCtx, st: &mut VitaState, path: Ptr) -> i32 {
-    screenshot_set_overlay_inner(ctx, st, path)
+pub(in crate::vita) fn screenshot_set_overlay(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    path: Ptr,
+    x: i32,
+    y: i32,
+) -> i32 {
+    screenshot_set_overlay_inner(ctx, st, path, x, y)
 }
-fn screenshot_set_overlay_inner(ctx: &mut GuestCtx, st: &mut VitaState, path: Ptr) -> i32 {
+fn screenshot_set_overlay_inner(
+    ctx: &GuestCtx,
+    st: &mut VitaState,
+    path: Ptr,
+    x: i32,
+    y: i32,
+) -> i32 {
     if path.is_null() {
         return SCE_SCREENSHOT_ERROR_INVALID_ARGUMENT;
     }
     let name = ctx.read_cstr(path.addr(), 1024);
-    if st.read_file(&name).is_some() {
-        0
-    } else {
-        0x8010_2F03u32 as i32
+    if name.is_empty() || name.len() >= 1024 {
+        return SCE_SCREENSHOT_ERROR_INVALID_ARGUMENT;
+    }
+    match st.read_file(&name) {
+        Some(bytes) if is_exportable_image(&bytes) => {
+            st.screenshot_overlay = Some((name, bytes, x, y));
+            0
+        }
+        Some(_) => SCE_SCREENSHOT_ERROR_NOT_SUPPORTED_FORMAT,
+        None => SCE_SCREENSHOT_ERROR_FILE_NOT_FOUND,
     }
 }
 
 /// int sceScreenShotEnableNotification(void): accepted; the host
 /// capture path reports through the gallery, not a guest event.
 #[hostcall]
-pub(in crate::vita) fn screenshot_enable_notification() -> i32 {
+pub(in crate::vita) fn screenshot_enable_notification(st: &mut VitaState) -> i32 {
+    st.screenshot_notification = true;
     0
 }
 
@@ -1149,9 +1253,318 @@ fn screenshot_capture_inner(st: &mut VitaState) -> i32 {
     if !st.screenshot_enabled {
         return SCE_SCREENSHOT_ERROR_INVALID_ARGUMENT;
     }
-    if st.world.request_screenshot() {
+    let (photo_title, game_title, comment) =
+        st.screenshot_param.clone().unwrap_or((None, None, None));
+    let config = ScreenshotConfig {
+        photo_title,
+        game_title,
+        comment,
+        overlay: st
+            .screenshot_overlay
+            .as_ref()
+            .map(|(_, bytes, x, y)| (bytes.clone(), *x, *y)),
+        notification: st.screenshot_notification,
+    };
+    let Some(token) = st.world.request_screenshot_tracked(&config) else {
+        return SCE_SCREENSHOT_ERROR_INTERNAL;
+    };
+    if await_capture_outcome(st, token) {
         0
     } else {
         SCE_SCREENSHOT_ERROR_INTERNAL
+    }
+}
+
+#[cfg(test)]
+mod screenshot_photo_tests {
+    use super::*;
+    use crate::world::World;
+    use crate::{CtrlFrame, SliceMemory, VFP_ARG_COUNT};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[derive(Default)]
+    struct GalleryShared {
+        config: Option<ScreenshotConfig>,
+        token: Option<u64>,
+        polled_token: Option<u64>,
+        polls: usize,
+        cancels: usize,
+        abandons: usize,
+    }
+
+    struct GalleryWorld {
+        accept: bool,
+        outcomes: VecDeque<Option<bool>>,
+        cancels: VecDeque<CaptureCancel>,
+        shared: Arc<Mutex<GalleryShared>>,
+    }
+    impl World for GalleryWorld {
+        fn monotonic_us(&mut self) -> u64 {
+            0
+        }
+        fn wall_us(&mut self) -> u64 {
+            0
+        }
+        fn poll_ctrl(&mut self, _port: u32) -> CtrlFrame {
+            CtrlFrame::default()
+        }
+        fn fill_random(&mut self, buf: &mut [u8]) {
+            buf.fill(0);
+        }
+        fn submit_photo_tracked(&mut self, _name: &str, _bytes: &[u8]) -> Option<u64> {
+            self.shared.lock().unwrap().token = self.accept.then_some(7);
+            self.accept.then_some(7)
+        }
+        fn request_screenshot_tracked(&mut self, config: &ScreenshotConfig) -> Option<u64> {
+            let mut shared = self.shared.lock().unwrap();
+            shared.config = Some(config.clone());
+            shared.token = self.accept.then_some(7);
+            self.accept.then_some(7)
+        }
+        fn capture_outcome(&mut self, token: u64) -> Option<bool> {
+            let mut shared = self.shared.lock().unwrap();
+            shared.polled_token = Some(token);
+            shared.polls += 1;
+            drop(shared);
+            self.outcomes.pop_front().unwrap_or(None)
+        }
+        fn cancel_capture(&mut self, _token: u64) -> CaptureCancel {
+            self.shared.lock().unwrap().cancels += 1;
+            self.cancels
+                .pop_front()
+                .unwrap_or(CaptureCancel::Outcome(false))
+        }
+        fn abandon_capture(&mut self, _token: u64) -> bool {
+            self.shared.lock().unwrap().abandons += 1;
+            false
+        }
+    }
+
+    fn state(accept: bool) -> VitaState {
+        state_with(accept, vec![None, Some(true)]).0
+    }
+    fn state_with(
+        accept: bool,
+        outcomes: Vec<Option<bool>>,
+    ) -> (VitaState, Arc<Mutex<GalleryShared>>) {
+        state_with_cancels(accept, outcomes, Vec::new())
+    }
+    fn state_with_cancels(
+        accept: bool,
+        outcomes: Vec<Option<bool>>,
+        cancels: Vec<CaptureCancel>,
+    ) -> (VitaState, Arc<Mutex<GalleryShared>>) {
+        let shared = Arc::new(Mutex::new(GalleryShared::default()));
+        let st = VitaState::new(
+            0,
+            4096,
+            Box::new(GalleryWorld {
+                accept,
+                outcomes: outcomes.into(),
+                cancels: cancels.into(),
+                shared: Arc::clone(&shared),
+            }),
+        );
+        (st, shared)
+    }
+    fn with_ctx<R>(bytes: &mut [u8], f: impl FnOnce(&mut GuestCtx) -> R) -> R {
+        let mut regs = [0u32; REG_COUNT];
+        let mut vfp = [0u32; VFP_ARG_COUNT];
+        let mut mem = SliceMemory(bytes);
+        let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        f(&mut ctx)
+    }
+
+    #[test]
+    fn photo_export_failure_stores_nothing() {
+        let mut bytes = vec![0u8; 0x1000];
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0];
+        let mut st = state(false);
+        let result = with_ctx(&mut bytes, |ctx| {
+            photo_export_store(ctx, &mut st, jpeg.to_vec(), Ptr(0x800), 64)
+        });
+        assert_eq!(result, SCE_APPUTIL_ERROR_NO_PERMISSION);
+        assert!(st.read_file("photo0:/export0000.jpg").is_none());
+        assert_eq!(&bytes[0x800..0x804], &[0, 0, 0, 0]);
+
+        let mut st = state(true);
+        let result = with_ctx(&mut bytes, |ctx| {
+            photo_export_store(ctx, &mut st, jpeg.to_vec(), Ptr(0x800), 64)
+        });
+        assert_eq!(result, 0);
+        assert_eq!(
+            st.read_file("photo0:/export0000.jpg").as_deref(),
+            Some(&jpeg[..])
+        );
+        assert_eq!(&bytes[0x800..0x800 + 23], b"photo0:/export0000.jpg\0");
+    }
+
+    #[test]
+    fn photo_export_rejects_non_image_and_short_out_path() {
+        let mut bytes = vec![0u8; 0x1000];
+        let mut st = state(true);
+        let result = with_ctx(&mut bytes, |ctx| {
+            photo_export_store(ctx, &mut st, b"nope".to_vec(), Ptr(0), 0)
+        });
+        assert_eq!(result, SCE_APPUTIL_ERROR_PARAMETER);
+        let png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        let result = with_ctx(&mut bytes, |ctx| {
+            photo_export_store(ctx, &mut st, png.to_vec(), Ptr(0x800), 8)
+        });
+        assert_eq!(result, SCE_APPUTIL_ERROR_PARAMETER);
+        assert!(st.read_file("photo0:/export0001.png").is_none());
+    }
+
+    #[test]
+    fn screenshot_param_and_overlay_are_validated_and_stored() {
+        let mut bytes = vec![0u8; 0x1000];
+        for (i, unit) in [b'H' as u32, b'i' as u32, 0].iter().enumerate() {
+            bytes[0x200 + i * 4..0x204 + i * 4].copy_from_slice(&unit.to_le_bytes());
+        }
+        bytes[0x100..0x104].copy_from_slice(&0x200u32.to_le_bytes());
+        let mut st = state(true);
+        let result = with_ctx(&mut bytes, |ctx| {
+            screenshot_set_param_inner(ctx, &mut st, Ptr(0x100))
+        });
+        assert_eq!(result, 0);
+        assert_eq!(
+            st.screenshot_param,
+            Some((Some("Hi".to_string()), None, None))
+        );
+        bytes[0x10C..0x110].copy_from_slice(&1u32.to_le_bytes());
+        let result = with_ctx(&mut bytes, |ctx| {
+            screenshot_set_param_inner(ctx, &mut st, Ptr(0x100))
+        });
+        assert_eq!(result, SCE_SCREENSHOT_ERROR_INVALID_ARGUMENT);
+        assert_eq!(
+            st.screenshot_param,
+            Some((Some("Hi".to_string()), None, None))
+        );
+
+        st.add_file(
+            "app0:/overlay.png",
+            vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+        );
+        bytes[0x300..0x300 + 18].copy_from_slice(b"app0:/overlay.png\0");
+        let result = with_ctx(&mut bytes, |ctx| {
+            screenshot_set_overlay_inner(ctx, &mut st, Ptr(0x300), -2, 3)
+        });
+        assert_eq!(result, 0);
+        assert_eq!(
+            st.screenshot_overlay
+                .as_ref()
+                .map(|o| (o.0.as_str(), o.2, o.3)),
+            Some(("app0:/overlay.png", -2, 3))
+        );
+        bytes[0x300..0x300 + 18].copy_from_slice(b"app0:/missing.png\0");
+        let result = with_ctx(&mut bytes, |ctx| {
+            screenshot_set_overlay_inner(ctx, &mut st, Ptr(0x300), 0, 0)
+        });
+        assert_eq!(result, SCE_SCREENSHOT_ERROR_FILE_NOT_FOUND);
+    }
+
+    #[test]
+    fn screenshot_capture_reports_queue_failure_and_disabled() {
+        let mut st = state(false);
+        assert_eq!(
+            screenshot_capture_inner(&mut st),
+            SCE_SCREENSHOT_ERROR_INTERNAL
+        );
+        let mut st = state(true);
+        assert_eq!(screenshot_capture_inner(&mut st), 0);
+        st.screenshot_enabled = false;
+        assert_eq!(
+            screenshot_capture_inner(&mut st),
+            SCE_SCREENSHOT_ERROR_INVALID_ARGUMENT
+        );
+    }
+
+    #[test]
+    fn photo_export_outcome_failure_stores_nothing() {
+        let mut bytes = vec![0u8; 0x1000];
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0];
+        let (mut st, shared) = state_with(true, vec![None, Some(false)]);
+        let result = with_ctx(&mut bytes, |ctx| {
+            photo_export_store(ctx, &mut st, jpeg.to_vec(), Ptr(0x800), 64)
+        });
+        assert_eq!(result, SCE_APPUTIL_ERROR_NO_PERMISSION);
+        assert!(st.read_file("photo0:/export0000.jpg").is_none());
+        assert_eq!(&bytes[0x800..0x804], &[0, 0, 0, 0]);
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.token, Some(7));
+        assert_eq!(shared.polled_token, Some(7));
+        assert_eq!(shared.polls, 2);
+    }
+
+    #[test]
+    fn screenshot_capture_passes_stored_snapshot_and_waits_for_outcome() {
+        let overlay = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        let (mut st, shared) = state_with(true, vec![None, Some(true)]);
+        st.screenshot_param = Some((
+            Some("Photo".to_string()),
+            Some("Game".to_string()),
+            Some("Comment".to_string()),
+        ));
+        st.screenshot_overlay = Some(("app0:/overlay.png".to_string(), overlay.clone(), -2, 3));
+        st.screenshot_notification = true;
+        assert_eq!(screenshot_capture_inner(&mut st), 0);
+        let shared = shared.lock().unwrap();
+        assert_eq!(
+            shared.config,
+            Some(ScreenshotConfig {
+                photo_title: Some("Photo".to_string()),
+                game_title: Some("Game".to_string()),
+                comment: Some("Comment".to_string()),
+                overlay: Some((overlay, -2, 3)),
+                notification: true,
+            })
+        );
+        assert_eq!(shared.token, Some(7));
+        assert_eq!(shared.polled_token, Some(7));
+        assert_eq!(shared.polls, 2);
+    }
+
+    #[test]
+    fn screenshot_capture_outcome_failure_is_internal() {
+        let (mut st, _shared) = state_with(true, vec![Some(false)]);
+        assert_eq!(
+            screenshot_capture_inner(&mut st),
+            SCE_SCREENSHOT_ERROR_INTERNAL
+        );
+    }
+
+    #[test]
+    fn capture_outcome_timeout_is_bounded_by_attempts() {
+        let (mut st, shared) = state_with(true, vec![]);
+        assert!(!await_capture_outcome_attempts(&mut st, 7, 3));
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.polls, 3);
+        assert_eq!(shared.cancels, 1);
+    }
+
+    #[test]
+    fn capture_claimed_work_that_never_acks_is_abandoned() {
+        let (mut st, shared) = state_with_cancels(
+            true,
+            vec![],
+            vec![CaptureCancel::InProgress, CaptureCancel::InProgress],
+        );
+        assert!(!await_capture_outcome_attempts(&mut st, 7, 2));
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.cancels, 2);
+        assert_eq!(shared.abandons, 1);
+    }
+
+    #[test]
+    fn capture_outcome_timeout_waits_for_claimed_work() {
+        let (mut st, shared) = state_with_cancels(
+            true,
+            vec![None, None, Some(true)],
+            vec![CaptureCancel::InProgress],
+        );
+        assert!(await_capture_outcome_attempts(&mut st, 7, 2));
+        assert_eq!(shared.lock().unwrap().cancels, 1);
     }
 }

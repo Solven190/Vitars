@@ -11,7 +11,13 @@ impl VitaState {
             return state;
         }
         if let Some(deadline) = self.storage.deadline_of(thid) {
-            return format!("awaiting storage io_us={deadline} (now {})", self.storage.now());
+            return format!(
+                "awaiting storage io_us={deadline} (now {})",
+                self.storage.now()
+            );
+        }
+        if let Some(state) = self.net_waiter_state(thid) {
+            return state;
         }
         if let Some((_, deadline)) = self.sleep_waiters.iter().find(|(t, _)| *t == thid) {
             return format!("sleeping until_us={deadline} (now {})", self.virtual_us);
