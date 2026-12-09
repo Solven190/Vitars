@@ -1857,10 +1857,10 @@ impl GxmRenderer {
                     bounds.push(i);
                     split_pairs.push(k);
                     // Every cut takes the destination copy (see the segment loop), so every
-                    // cut restarts the tracking. A multisampled copy is a draw over the whole
-                    // attachment and is never narrowed.
+                    // cut restarts the tracking. A multisampled copy is a draw, narrowed by
+                    // scissor to the same region a single-sample copy would cover.
                     let region = dirty.take_copy();
-                    copy_regions.push(if coalesce && samples == 1 { region } else { None });
+                    copy_regions.push(if coalesce { region } else { None });
                 }
                 if geom_budget.is_none() {
                     dirty.wrote(fp);

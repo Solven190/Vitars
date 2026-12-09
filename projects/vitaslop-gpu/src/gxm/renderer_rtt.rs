@@ -707,10 +707,17 @@ impl GxmRenderer {
         shape: (u32, u32, wgpu::TextureFormat, u32),
         // `Some([x0, y0, x1, y1))`: only this rectangle is stale in the copy (see
         // `DestDirty`), so only it is copied - an empty one copies nothing. `None`: everything.
-        // Ignored for a multisampled copy, which is always whole.
+        // A multisampled copy is narrowed to it by scissor, keeping the rest loaded.
         region: Option<[u32; 4]>,
     ) {
         let Some(d) = self.dest_colors.get(&shape) else { return };
+        let [x0, y0, x1, y1] = match region {
+            Some([x0, y0, x1, y1]) => [x0.min(d.width), y0.min(d.height), x1.min(d.width), y1.min(d.height)],
+            None => [0, 0, d.width, d.height],
+        };
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         // >>> A MULTISAMPLED ATTACHMENT IS COPIED SAMPLE FOR SAMPLE BY A DRAW. A texture
         // copy of a multisampled source is not portable (Metal has none), and a resolve is
         // not what the ROP feeds back - each sample's program reads that SAMPLE's colour.
@@ -742,16 +749,11 @@ impl GxmRenderer {
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bg, &[]);
+            pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
             pass.draw(0..3, 0..1);
             return;
         }
-        let [x0, y0, x1, y1] = match region {
-            Some([x0, y0, x1, y1]) => [x0.min(d.width), y0.min(d.height), x1.min(d.width), y1.min(d.height)],
-            None => [0, 0, d.width, d.height],
-        };
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }        let origin = wgpu::Origin3d { x: x0, y: y0, z: 0 };
+        let origin = wgpu::Origin3d { x: x0, y: y0, z: 0 };
         encoder.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo { texture: source, mip_level: 0, origin, aspect: wgpu::TextureAspect::All },
             wgpu::TexelCopyTextureInfo { texture: &d.texture, mip_level: 0, origin, aspect: wgpu::TextureAspect::All },
