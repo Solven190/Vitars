@@ -97,11 +97,11 @@ object NativeBridge {
     /** Select [slotId] for save-data dialog [generation], or cancel with -1. */
     external fun nativeSaveDataDialogAnswer(generation: Int, slotId: Int)
 
-    /** Pause the guest and flush saves. */
-    external fun nativePause()
+    /** Pause the guest and flush saves. [epoch] is the [nativeBoot] token. */
+    external fun nativePause(epoch: Long)
 
-    /** Resume the guest after a pause. */
-    external fun nativeResume()
+    /** Resume the guest after a pause. [epoch] is the [nativeBoot] token. */
+    external fun nativeResume(epoch: Long)
 
     /** Set one overridable knob; false when the name is not overridable. */
     external fun nativeSetKnob(name: String, value: String): Boolean

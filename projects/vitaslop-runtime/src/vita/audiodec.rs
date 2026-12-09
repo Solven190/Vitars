@@ -189,7 +189,7 @@ pub(super) fn audiodec_get_context_size(
 }
 
 pub(crate) fn do_get_context_size(st: &mut VitaState, codec_type: u32) -> i32 {
-    if codec_type != TYPE_AAC {
+    if codec_type != TYPE_AAC && codec_type != TYPE_AT9 {
         report_unsupported_codec(st, codec_type);
         return 0;
     }
@@ -209,9 +209,13 @@ pub(super) fn audiodec_create_decoder_external(
     p_ctrl: Ptr,
     codec_type: u32,
     va_context: u32,
-    _context_size: u32,
+    context_size: u32,
 ) -> i32 {
-    do_create_decoder_external(ctx, st, p_ctrl, codec_type, va_context)
+    if va_context == 0 || context_size < CONTEXT_SIZE {
+        ERROR_INVALID_PTR
+    } else {
+        do_create_decoder_external(ctx, st, p_ctrl, codec_type, va_context)
+    }
 }
 
 pub(crate) fn do_create_decoder_external(
@@ -223,6 +227,9 @@ pub(crate) fn do_create_decoder_external(
 ) -> i32 {
     if p_ctrl.addr() == 0 {
         return ERROR_INVALID_PTR;
+    }
+    if codec_type == TYPE_AT9 {
+        return create_at9_decoder(ctx, st, p_ctrl.addr(), va_context);
     }
     if codec_type != TYPE_AAC {
         report_unsupported_codec(st, codec_type);
@@ -380,17 +387,20 @@ pub(super) fn audiodec_create_decoder(
     } else if !st.audiodec.initialised.contains(&codec_type) {
         ERROR_NOT_INITIALIZED
     } else {
-        create_at9_decoder(ctx, st, p_ctrl.addr())
+        create_at9_decoder(ctx, st, p_ctrl.addr(), 0)
     }
 }
 
 /// The body of [`audiodec_create_decoder`] once the arguments are known good.
-fn create_at9_decoder(ctx: &mut GuestCtx, st: &mut VitaState, ctrl_addr: u32) -> i32 {
+fn create_at9_decoder(ctx: &mut GuestCtx, st: &mut VitaState, ctrl_addr: u32, context: u32) -> i32 {
     let info = ctx.read_u32(ctrl_addr + ctrl::P_INFO);
     if info == 0 {
         return ERROR_INVALID_PTR;
     }
     let cfg = ctx.read_bytes(info + info_at9::CONFIG_DATA, 4);
+    if cfg.len() < 4 {
+        return ERROR_INVALID_PTR;
+    }
     let config = [cfg[0], cfg[1], cfg[2], cfg[3]];
     let decoder = match vitaslop_atrac9::Atrac9Decoder::new(config) {
         Ok(d) => d,
@@ -436,7 +446,7 @@ fn create_at9_decoder(ctx: &mut GuestCtx, st: &mut VitaState, ctrl_addr: u32) ->
         sample_rate: geom.sample_rate as u32,
         is_adts: false,
         is_sbr: false,
-        context: 0,
+        context,
         delivered: 0,
         refused: 0,
         at9: Some(decoder),
@@ -886,6 +896,7 @@ pub(crate) fn do_delete_decoder_external(
         .map(|s| s.context)
         .unwrap_or(0);
     st.audiodec.sessions.retain(|s| s.handle != handle);
+    ctx.write_u32(ctrl_addr + ctrl::HANDLE, 0);
     if pva_context.addr() != 0 {
         ctx.write_u32(pva_context.addr(), context);
     }
@@ -1025,5 +1036,66 @@ mod smp_route_tests {
         ));
         // Still in the forwarded family: the per-call route only ever NARROWS it.
         assert!(crate::vita::smp_owner_only(ad::DECODE));
+    }
+
+    #[test]
+    fn at9_context_size_and_external_decoder() {
+        let mut st = VitaState::new(
+            BASE,
+            0x1000,
+            Box::new(crate::world::DeterministicWorld::default()),
+        );
+        assert_eq!(do_get_context_size(&mut st, TYPE_AT9), CONTEXT_SIZE as i32);
+        assert_eq!(do_get_context_size(&mut st, TYPE_AAC), CONTEXT_SIZE as i32);
+        assert_eq!(do_get_context_size(&mut st, 0x9999), 0);
+
+        const INFO_AT: u32 = BASE + 0x200;
+        const CONTEXT_AT: u32 = BASE + 0x800;
+        const OUT_AT: u32 = BASE + 0x300;
+        let mut bytes = vec![0u8; 0x1000];
+        let put = |bytes: &mut [u8], addr: u32, value: u32| {
+            let off = (addr - BASE) as usize;
+            bytes[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        put(&mut bytes, CTRL_AT + ctrl::P_INFO, INFO_AT);
+        let cfg_off = (INFO_AT - BASE + info_at9::CONFIG_DATA) as usize;
+        bytes[cfg_off..cfg_off + 4].copy_from_slice(&[0xFE, 0x70, 0x07, 0xF0]);
+
+        let mut regs = [0u32; vitaslop_transpiler::abi::REG_COUNT];
+        let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
+        {
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, BASE);
+            assert_eq!(
+                do_create_decoder_external(&mut ctx, &mut st, Ptr(CTRL_AT), TYPE_AT9, CONTEXT_AT),
+                0
+            );
+            assert_eq!(clear_at9_context(&mut ctx, &mut st, CTRL_AT), 0);
+        }
+        let get = |bytes: &[u8], addr: u32| {
+            let off = (addr - BASE) as usize;
+            u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+        };
+        assert_eq!(get(&bytes, CTRL_AT + ctrl::HANDLE), 1);
+        assert_eq!(get(&bytes, INFO_AT + info_at9::CH), 1);
+        assert_eq!(get(&bytes, INFO_AT + info_at9::SAMPLING_RATE), 48_000);
+        assert_eq!(get(&bytes, INFO_AT + info_at9::SUPER_FRAME_SIZE), 256);
+        assert_eq!(get(&bytes, INFO_AT + info_at9::FRAMES_IN_SUPER_FRAME), 4);
+        assert_eq!(st.audiodec.sessions.len(), 1);
+        assert_eq!(st.audiodec.sessions[0].codec, TYPE_AT9);
+        assert_eq!(st.audiodec.sessions[0].context, CONTEXT_AT);
+        assert!(st.audiodec.sessions[0].at9.is_some());
+        assert!(judged(&st, 1, CTRL_AT));
+
+        {
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, BASE);
+            assert_eq!(
+                do_delete_decoder_external(&mut ctx, &mut st, Ptr(CTRL_AT), Ptr(OUT_AT)),
+                0
+            );
+        }
+        assert_eq!(get(&bytes, OUT_AT), CONTEXT_AT);
+        assert!(st.audiodec.sessions.is_empty());
     }
 }

@@ -128,6 +128,7 @@ fun PlayerScreen(
     onQuit: () -> Unit
 ) {
     val context = LocalContext.current
+    var bootToken by remember { mutableStateOf(0L) }
     var booted by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     var finished by remember { mutableStateOf(false) }
@@ -369,6 +370,7 @@ fun PlayerScreen(
     val activeTouch = remember { mutableMapOf<Int, TouchPoint>() }
     val globalSettings = remember { settingsStore.loadGlobal() }
     var settings by remember { mutableStateOf(globalSettings.effective(settingsStore.loadPatch(title.titleId))) }
+    val frozenScaling = remember(title.titleId) { settings.scaling }
     var uiPrefs by remember { mutableStateOf(uiPrefsStore.load()) }
     val touchCtrlRef = remember { AtomicReference(CtrlState()) }
     val physicalKeysRef = remember { AtomicReference<Map<Int, Set<Int>>>(emptyMap()) }
@@ -509,7 +511,7 @@ fun PlayerScreen(
                 Lifecycle.Event.ON_PAUSE -> { foreground = false; capture.stopCamera(); capture.stopMic(); resetInput(); if (settings.pauseOnBlur) {
                     autoPaused = true
                     if (booted) {
-                        NativeBridge.nativePause()
+                        NativeBridge.nativePause(bootToken)
                         autoPauseActive.set(true)
                     } }
                 }
@@ -518,7 +520,7 @@ fun PlayerScreen(
                     autoPaused = false
                     retryAudioFocus()
                     if (autoPauseActive.getAndSet(false) && booted && !paused) {
-                        NativeBridge.nativeResume()
+                        NativeBridge.nativeResume(bootToken)
                     }
                 }
                 else -> {}
@@ -533,7 +535,8 @@ fun PlayerScreen(
         track.setVolume(focusGain.get())
         track.play()
         val running = AtomicBoolean(true)
-        val bootToken = NativeBridge.nextBootToken()
+        val token = NativeBridge.nextBootToken()
+        bootToken = token
         val job = CoroutineScope(Dispatchers.Default).launch {
             try {
                 if (!NativeBridge.libraryLoaded) {
@@ -549,7 +552,7 @@ fun PlayerScreen(
                 capture.publishAvailability()
                 capture.publishPower()
                 capture.publishNetwork()
-                val okBoot = NativeBridge.nativeBoot(library.gameDir(title.titleId).absolutePath, settingsStore.toJson(settings), library.saveRoot().absolutePath, bootToken)
+                val okBoot = NativeBridge.nativeBoot(library.gameDir(title.titleId).absolutePath, settingsStore.toJson(settings), library.saveRoot().absolutePath, token)
                 if (!okBoot) {
                     error = NativeBridge.nativeLastError().ifEmpty { context.getString(R.string.boot_failed) }
                     return@launch
@@ -651,7 +654,7 @@ fun PlayerScreen(
             focusGain.set(0f)
             CoroutineScope(Dispatchers.Default).launch {
                 withTimeoutOrNull(SHUTDOWN_JOIN_TIMEOUT_MS) { job.join() }
-                NativeBridge.nativeShutdown(bootToken)
+                NativeBridge.nativeShutdown(token)
             }
         }
     }
@@ -832,7 +835,7 @@ fun PlayerScreen(
         )
         // Front touch: game-surface region, below the pad and menu button.
         Box(
-            modifier = Modifier.fillMaxSize().pointerInput(settings.scaling) {
+            modifier = Modifier.fillMaxSize().pointerInput(frozenScaling) {
                 val active = activeTouch
                 awaitPointerEventScope {
                     while (true) {
@@ -843,7 +846,7 @@ fun PlayerScreen(
                             if (change.changedToUp() || !change.pressed) {
                                 if (active.remove(id) != null) changed = true
                             } else {
-                                val point = toPanelPoint(change.position.x, change.position.y, size.width, size.height, settings.scaling)
+                                val point = toPanelPoint(change.position.x, change.position.y, size.width, size.height, frozenScaling)
                                 if (point != null) {
                                     val existing = active[id]
                                     val port = existing?.port ?: if (rearTouchState.value && rearHeldState.value) 1 else 0
@@ -914,7 +917,7 @@ fun PlayerScreen(
                     .clickable {
                         resetInput()
                         if (!paused) {
-                            NativeBridge.nativePause()
+                            NativeBridge.nativePause(bootToken)
                             paused = true
                             menuPaused = true
                         }
@@ -952,10 +955,10 @@ fun PlayerScreen(
             onPauseResume = {
                 if (paused) {
                     retryAudioFocus()
-                    NativeBridge.nativeResume()
+                    NativeBridge.nativeResume(bootToken)
                     paused = false
                 } else {
-                    NativeBridge.nativePause()
+                    NativeBridge.nativePause(bootToken)
                     paused = true
                 }
                 menuPaused = false
@@ -970,7 +973,7 @@ fun PlayerScreen(
             },
             onQuit = {
                 if (!paused) {
-                    NativeBridge.nativePause()
+                    NativeBridge.nativePause(bootToken)
                     paused = true
                 }
                 onQuit()
@@ -979,7 +982,7 @@ fun PlayerScreen(
                 showMenu = false
                 if (menuPaused && paused) {
                     retryAudioFocus()
-                    NativeBridge.nativeResume()
+                    NativeBridge.nativeResume(bootToken)
                     paused = false
                 }
                 menuPaused = false
@@ -1020,6 +1023,48 @@ private fun SaveDataSlotDialog(
     val generation = request.optInt("generation", 0)
     if (generation == 0 || generation == dismissedGeneration) return
     val slots = request.optJSONArray("slots") ?: return
+    if (request.optString("kind") == "confirm") {
+        val slot = slots.optJSONObject(0) ?: return
+        val slotId = slot.optInt("id", -1)
+        if (slotId < 0) return
+        val message = stringResource(
+            when (request.optInt("dispType", 0)) {
+                1 -> R.string.save_slot_confirm
+                2 -> R.string.load_slot_confirm
+                3 -> R.string.delete_slot_confirm
+                else -> R.string.savedata_confirm
+            },
+            slotId
+        )
+        val slotTitle = slot.optString("title")
+        val slotSubtitle = slot.optString("subtitle")
+        AlertDialog(
+            onDismissRequest = { onAnswer(generation, -1) },
+            title = { Text(stringResource(R.string.savedata_confirm_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(message)
+                    if (slotTitle.isNotEmpty()) {
+                        Text(slotTitle, style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (slotSubtitle.isNotEmpty()) {
+                        Text(slotSubtitle, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { onAnswer(generation, slotId) }) {
+                    Text(stringResource(R.string.yes))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { onAnswer(generation, -1) }) {
+                    Text(stringResource(R.string.no))
+                }
+            }
+        )
+        return
+    }
     val guestTitle = request.optString("title")
     val title = guestTitle.ifEmpty {
         stringResource(

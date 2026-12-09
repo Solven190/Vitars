@@ -678,6 +678,13 @@ pub(in crate::vita) fn msg_dialog_term(ctx: &mut GuestCtx, st: &mut VitaState) {
     ctx.ret(0);
 }
 
+/// Save-data page kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveDataDialogPageKind {
+    List,
+    Confirm,
+}
+
 /// One slot offered by a save-data list page.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SaveDataSlotChoice {
@@ -707,7 +714,8 @@ pub struct SaveDataDialogState {
     finishing: bool,
     /// Abort/SubClose forced the current phase finished ahead of its span.
     forced_finished: bool,
-    /// A LIST page is waiting for the person to choose or cancel.
+    page_kind: SaveDataDialogPageKind,
+    /// A page is waiting for the person to answer.
     awaiting_answer: bool,
     choices: Vec<SaveDataSlotChoice>,
     list_title: String,
@@ -734,6 +742,10 @@ impl SaveDataDialogState {
     pub fn choices(&self) -> &[SaveDataSlotChoice] {
         &self.choices
     }
+
+    pub fn page_kind(&self) -> SaveDataDialogPageKind {
+        self.page_kind
+    }
 }
 
 impl Default for SaveDataDialogState {
@@ -748,6 +760,7 @@ impl Default for SaveDataDialogState {
             mount: "savedata0:".to_string(),
             finishing: false,
             forced_finished: false,
+            page_kind: SaveDataDialogPageKind::List,
             awaiting_answer: false,
             choices: Vec::new(),
             list_title: String::new(),
@@ -778,6 +791,36 @@ fn read_slot_param_text(bytes: &[u8], offset: usize, max_units: usize) -> String
     String::from_utf16_lossy(&units)
 }
 
+// Confirm page setup.
+fn savedata_confirm_page(state: &mut SaveDataDialogState, st: &VitaState) {
+    if state.slot_id < 0 {
+        tracing::info!(
+            target: "vitaslop::status",
+            "sceSaveDataDialog confirm page has no target slot; reporting USER_CANCELED"
+        );
+        state.button = 2;
+        state.result = DIALOG_RESULT_USER_CANCELED;
+        return;
+    }
+    let stored = st.savedata_slot_get(&state.mount, state.slot_id as u32);
+    let (title, subtitle) = match &stored {
+        Some(bytes) => (
+            read_slot_param_text(bytes, 4, 32),
+            read_slot_param_text(bytes, 68, 64),
+        ),
+        None => (String::new(), String::new()),
+    };
+    state.page_kind = SaveDataDialogPageKind::Confirm;
+    state.choices = vec![SaveDataSlotChoice {
+        id: state.slot_id,
+        exists: stored.is_some(),
+        title,
+        subtitle,
+    }];
+    state.awaiting_answer = true;
+    state.sessions = state.sessions.wrapping_add(1);
+}
+
 /// Read a `SceSaveDataDialogParam` into dialog state, or the parameter error for a
 /// mode/sub-parameter the dialog cannot open with. Layout: mode +0x50, dispType
 /// +0x54, fixed/list/user/sys/error/progress/slot-config pointers
@@ -786,10 +829,8 @@ fn read_slot_param_text(bytes: &[u8], offset: usize, max_units: usize) -> String
 ///
 /// A parameter that itself specifies the slot (FIXED, and the
 /// message/progress pages naming their target slot) is honoured as the
-/// choice. A LIST captures the offered slots and waits for the front end's
-/// person to choose or cancel; a world with nobody to ask cancels it. A
-/// YES/NO page still completes as USER_CANCELED rather than inventing a
-/// confirmation the title would then save over.
+/// choice. LIST and YES/NO pages wait for the front end's person to
+/// answer; a world with nobody to ask cancels them.
 fn savedata_dialog_parse(
     ctx: &GuestCtx,
     st: &VitaState,
@@ -906,10 +947,7 @@ fn savedata_dialog_parse(
             state.slot_id = ctx.read_u32(user + 8) as i32;
             match ctx.read_u32(user) as i32 {
                 0 => state.button = 1,
-                1 => {
-                    state.button = 2;
-                    state.result = DIALOG_RESULT_USER_CANCELED;
-                }
+                1 => savedata_confirm_page(&mut state, st),
                 2 => {}
                 _ => return Err(SAVEDATA_DIALOG_ERROR_PARAM),
             }
@@ -924,10 +962,7 @@ fn savedata_dialog_parse(
             }
             state.slot_id = ctx.read_u32(sys + 8) as i32;
             match ctx.read_u32(sys) as i32 {
-                2 | 3 | 7 => {
-                    state.button = 2;
-                    state.result = DIALOG_RESULT_USER_CANCELED;
-                }
+                2 | 3 | 7 => savedata_confirm_page(&mut state, st),
                 5 => {}
                 1 | 4 | 6 | 8 | 9 | 12 => state.button = 1,
                 _ => return Err(SAVEDATA_DIALOG_ERROR_PARAM),
@@ -1002,6 +1037,10 @@ fn savedata_dialog_poll(st: &mut VitaState) {
             st.savedata_dialog.slot_id = slot_id;
             st.savedata_dialog.result = DIALOG_RESULT_OK;
             st.savedata_dialog.button = 1;
+        }
+        _ if st.savedata_dialog.page_kind == SaveDataDialogPageKind::Confirm => {
+            st.savedata_dialog.result = DIALOG_RESULT_USER_CANCELED;
+            st.savedata_dialog.button = 2;
         }
         _ => {
             st.savedata_dialog.slot_id = -1;
@@ -1207,6 +1246,7 @@ pub(in crate::vita) fn savedata_dialog_term(ctx: &mut GuestCtx, st: &mut VitaSta
 mod unnamed_terms_dialog_tests {
     //! The unnamed terms-acceptance family through the real dispatch: it opens, finishes, an
     //! abort leaves it to finish, the result is "nothing accepted", and term closes it.
+    use super::SaveDataDialogPageKind;
     use crate::host_calls::{GuestCtx, VitaState};
     use crate::nid::services as sv;
     use crate::world::DeterministicWorld;
@@ -1567,7 +1607,7 @@ mod unnamed_terms_dialog_tests {
 
     #[test]
     fn savedata_list_and_yesno_cancel_without_a_user() {
-        for (mode, kind) in [(2, 0), (3, 1), (4, 3)] {
+        for (mode, kind) in [(2, 0), (3, 1), (4, 2), (4, 3), (4, 7)] {
             let mut st = VitaState::new(0, 0x800, Box::new(DeterministicWorld::default()));
             let mut b = vec![0u8; 0x800];
             write_savedata_param(&mut b, mode, kind);
@@ -1666,6 +1706,136 @@ mod unnamed_terms_dialog_tests {
             (get32(&b, 0x304), get32(&b, 0x308), get32(&b, 0x30C)),
             (0, 1, 3),
             "OK, OK button, chosen slot"
+        );
+    }
+
+    #[test]
+    fn savedata_confirm_waits_and_reports_yes_or_no() {
+        for (mode, kind) in [(3, 1), (4, 2), (4, 3), (4, 7)] {
+            for yes in [true, false] {
+                let answer = std::sync::Arc::new(std::sync::Mutex::new(None));
+                let mut st = VitaState::new(
+                    0,
+                    0x800,
+                    Box::new(Answering(Default::default(), answer.clone())),
+                );
+                let mut stored = vec![0u8; 880];
+                for (i, unit) in "Chapter One".encode_utf16().enumerate() {
+                    stored[4 + i * 2..6 + i * 2].copy_from_slice(&unit.to_le_bytes());
+                }
+                for (i, unit) in "Hard mode".encode_utf16().enumerate() {
+                    stored[68 + i * 2..70 + i * 2].copy_from_slice(&unit.to_le_bytes());
+                }
+                st.savedata_slot_put("savedata0:", 7, stored);
+                let mut b = vec![0u8; 0x800];
+                write_savedata_param(&mut b, mode, kind);
+                assert_eq!(call(&mut st, &mut b, sv::SAVEDATA_DIALOG_INIT, 0x100), 0);
+                assert!(st.savedata_dialog.awaiting_answer());
+                assert_eq!(
+                    st.savedata_dialog.page_kind(),
+                    SaveDataDialogPageKind::Confirm
+                );
+                assert_eq!(st.savedata_dialog.session_count(), 1);
+                assert_eq!(st.savedata_dialog.choices().len(), 1);
+                assert_eq!(st.savedata_dialog.choices()[0].id, 7);
+                assert!(st.savedata_dialog.choices()[0].exists);
+                assert_eq!(st.savedata_dialog.choices()[0].title, "Chapter One");
+                assert_eq!(st.savedata_dialog.choices()[0].subtitle, "Hard mode");
+                assert_eq!(
+                    call(&mut st, &mut b, sv::SAVEDATA_DIALOG_GET_STATUS, 0),
+                    1,
+                    "overall RUNNING while confirming"
+                );
+                *answer.lock().unwrap() = Some(if yes {
+                    crate::world::SaveDataDialogAnswer::Selected(7)
+                } else {
+                    crate::world::SaveDataDialogAnswer::Canceled
+                });
+                assert_eq!(
+                    call(&mut st, &mut b, sv::SAVEDATA_DIALOG_GET_RESULT, 0x300),
+                    0
+                );
+                assert_eq!(
+                    (get32(&b, 0x304), get32(&b, 0x308), get32(&b, 0x30C)),
+                    if yes { (0, 1, 7) } else { (1, 2, 7) },
+                    "mode {mode} kind {kind} yes {yes}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn savedata_confirm_without_a_target_slot_cancels() {
+        for (mode, kind) in [(3, 1), (4, 2)] {
+            let answer = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let mut st = VitaState::new(
+                0,
+                0x800,
+                Box::new(Answering(Default::default(), answer.clone())),
+            );
+            let mut b = vec![0u8; 0x800];
+            write_savedata_param(&mut b, mode, kind);
+            put32(&mut b, 0x208, u32::MAX);
+            assert_eq!(call(&mut st, &mut b, sv::SAVEDATA_DIALOG_INIT, 0x100), 0);
+            assert!(!st.savedata_dialog.awaiting_answer());
+            assert_eq!(st.savedata_dialog.session_count(), 0);
+            assert_eq!(
+                call(&mut st, &mut b, sv::SAVEDATA_DIALOG_GET_STATUS, 0),
+                2,
+                "canceled page finishes"
+            );
+            assert_eq!(
+                call(&mut st, &mut b, sv::SAVEDATA_DIALOG_GET_RESULT, 0x300),
+                0
+            );
+            assert_eq!(
+                (get32(&b, 0x304), get32(&b, 0x308), get32(&b, 0x30C)),
+                (1, 2, u32::MAX),
+                "mode {mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn savedata_list_then_confirm_get_distinct_sessions() {
+        let answer = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut st = VitaState::new(
+            0,
+            0x800,
+            Box::new(Answering(Default::default(), answer.clone())),
+        );
+        let mut b = vec![0u8; 0x800];
+        write_savedata_param(&mut b, 2, 0);
+        assert_eq!(call(&mut st, &mut b, sv::SAVEDATA_DIALOG_INIT, 0x100), 0);
+        assert_eq!(st.savedata_dialog.page_kind(), SaveDataDialogPageKind::List);
+        let list_session = st.savedata_dialog.session_count();
+        *answer.lock().unwrap() = Some(crate::world::SaveDataDialogAnswer::Selected(3));
+        assert_eq!(
+            call(&mut st, &mut b, sv::SAVEDATA_DIALOG_GET_SUB_STATUS, 0),
+            2
+        );
+        write_savedata_param(&mut b, 3, 1);
+        assert_eq!(
+            call(&mut st, &mut b, sv::SAVEDATA_DIALOG_CONTINUE, 0x100),
+            0
+        );
+        assert!(st.savedata_dialog.awaiting_answer());
+        assert_eq!(
+            st.savedata_dialog.page_kind(),
+            SaveDataDialogPageKind::Confirm
+        );
+        assert_eq!(st.savedata_dialog.session_count(), list_session + 1);
+        assert_eq!(st.savedata_dialog.choices().len(), 1);
+        assert_eq!(st.savedata_dialog.choices()[0].id, 7);
+        assert!(!st.savedata_dialog.choices()[0].exists);
+        *answer.lock().unwrap() = Some(crate::world::SaveDataDialogAnswer::Canceled);
+        assert_eq!(
+            call(&mut st, &mut b, sv::SAVEDATA_DIALOG_GET_RESULT, 0x300),
+            0
+        );
+        assert_eq!(
+            (get32(&b, 0x304), get32(&b, 0x308), get32(&b, 0x30C)),
+            (1, 2, 7)
         );
     }
 

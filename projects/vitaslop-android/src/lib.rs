@@ -38,11 +38,13 @@ use vitaslop_native::{
 };
 use vitaslop_platform::knobs::{OVERRIDABLE, set_override};
 use vitaslop_runtime::capture::Scene;
+use vitaslop_runtime::vita::services::common_dialog::SaveDataDialogPageKind;
 
 use audio::{AudioRing, DEVICE_CHANNELS, DEVICE_SAMPLE_RATE, JniAudioSink};
 use gfx::Gfx;
 use jni_bridge::{
-    AndroidWorld, ImeSessionKind, SaveDataDialogRequest, SaveDataSlotRequest, SharedInput,
+    AndroidWorld, ImeSessionKind, SaveDataDialogKind, SaveDataDialogRequest, SaveDataSlotRequest,
+    SharedInput,
 };
 
 /// Fuel units per scheduler quantum, matching the desktop retail value
@@ -823,6 +825,10 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
                 let savedata_session = if savedata.awaiting_answer() {
                     (
                         Some(SaveDataDialogRequest {
+                            kind: match savedata.page_kind() {
+                                SaveDataDialogPageKind::List => SaveDataDialogKind::List,
+                                SaveDataDialogPageKind::Confirm => SaveDataDialogKind::Confirm,
+                            },
                             disp_type: savedata.disp_type(),
                             title: savedata.list_title().to_string(),
                             slots: savedata
@@ -851,9 +857,15 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
             };
             logging::write_bytes(&stdout);
             // Kotlin polls this to show the text entry dialog; recording it
-            // here keeps that poll off the scheduler lock.
-            input.set_ime_session(ime_session.0, ime_session.1);
-            input.set_savedata_session(savedata_session.0, savedata_session.1);
+            // here keeps that poll off the scheduler lock. The bridge lock
+            // makes the epoch check and the publish atomic against shutdown.
+            {
+                let state = lock_bridge();
+                if state.boot_epoch == epoch {
+                    input.set_ime_session(ime_session.0, ime_session.1);
+                    input.set_savedata_session(savedata_session.0, savedata_session.1);
+                }
+            }
             if chunk_exec.is_some() {
                 exec = chunk_exec;
             }
@@ -1158,8 +1170,19 @@ fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: ji
         let mut host = sched.host();
         let display = host.state.display_size();
         let scenes = host.state.capture.take_frame_scenes();
-        let presents = host.state.capture.presents.clone();
-        host.state.capture.presents.clear();
+        // Bound retained presents: a scene-less title must not grow this
+        // without limit while waiting for scenes that may never come.
+        if scenes.is_empty() && host.state.capture.presents.len() > 4096 {
+            let excess = host.state.capture.presents.len() - 4096;
+            host.state.capture.presents.drain(..excess);
+        }
+        let presents = if scenes.is_empty() {
+            Vec::new()
+        } else {
+            let presents = host.state.capture.presents.clone();
+            host.state.capture.presents.clear();
+            presents
+        };
         let cpu_frame = host.state.capture.take_display_frame();
         // A rebuilt Gfx has no retained picture; refill it from the bridge
         // copy so a static CPU frame survives device/surface rebuilds.
@@ -1818,12 +1841,16 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeSaveD
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativePause(
     _env: EnvUnowned,
     _class: JClass,
+    epoch: jlong,
 ) {
-    guard("nativePause", (), native_pause)
+    guard("nativePause", (), move || native_pause(epoch))
 }
 
-fn native_pause() {
+fn native_pause(epoch: jlong) {
     let mut state = lock_bridge();
+    if epoch <= 0 || epoch as u64 != state.boot_epoch {
+        return;
+    }
     state.paused.store(true, Ordering::Release);
     reset_stall(&mut state);
     let BridgeState { sched, save, .. } = &mut *state;
@@ -1845,12 +1872,16 @@ fn native_pause() {
 pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeResume(
     _env: EnvUnowned,
     _class: JClass,
+    epoch: jlong,
 ) {
-    guard("nativeResume", (), native_resume)
+    guard("nativeResume", (), move || native_resume(epoch))
 }
 
-fn native_resume() {
+fn native_resume(epoch: jlong) {
     let mut state = lock_bridge();
+    if epoch <= 0 || epoch as u64 != state.boot_epoch {
+        return;
+    }
     state.paused.store(false, Ordering::Release);
     reset_stall(&mut state);
     if let Some(sched) = state.sched.as_ref() {

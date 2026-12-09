@@ -1176,6 +1176,8 @@ pub struct VitaState {
     /// The modules in the linked image (from [`crate::link::LinkedProgram`]), which
     /// is what the kernel's module queries answer from. Set once before the run.
     modules: Vec<crate::link::LoadedModule>,
+    // Sysmodule unload state
+    pub(crate) sysmodule_unloaded: Vec<u32>,
     /// The title's function imports with no dispatch arm (from
     /// [`crate::link::LinkedProgram::unhandled_imports`]), so the report of the one that
     /// stopped the run can name every other one the title could stop on.

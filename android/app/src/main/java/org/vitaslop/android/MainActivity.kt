@@ -61,6 +61,11 @@ object PhysicalInput {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Native init.
+        if (NativeBridge.libraryLoaded) {
+            val version = BuildConfig.VERSION_NAME + "-" + BuildConfig.VERSION_CODE + "-" + BuildConfig.BUILD_ID
+            NativeBridge.nativeInit(filesDir.absolutePath, cacheDir.absolutePath, version)
+        }
         applyOrientation()
         setContent {
             val context = LocalContext.current

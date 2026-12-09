@@ -4,6 +4,8 @@ use super::*;
 
 /// SceSysmodule "module is loaded" status.
 const SCE_SYSMODULE_LOADED: i32 = 0;
+/// `SCE_SYSMODULE_ERROR_UNLOADED`: a valid module currently unloaded.
+const SCE_SYSMODULE_ERROR_UNLOADED: i32 = 0x805A_1001u32 as i32;
 /// `SCE_SYSMODULE_ERROR_INVALID_VALUE`: an id outside the module table.
 const SCE_SYSMODULE_ERROR_INVALID_VALUE: i32 = 0x805A_1000u32 as i32;
 /// The highest valid `SceSysmoduleModuleId`.
@@ -34,31 +36,54 @@ fn census(op: &'static str, id: u32) {
     }
 }
 
+// Load state
+fn is_loaded(unloaded: &[u32], id: u32) -> i32 {
+    if let Some(error) = invalid_id(id) {
+        error
+    } else if unloaded.contains(&id) {
+        SCE_SYSMODULE_ERROR_UNLOADED
+    } else {
+        SCE_SYSMODULE_LOADED
+    }
+}
+
+fn load(unloaded: &mut Vec<u32>, id: u32) -> i32 {
+    if let Some(error) = invalid_id(id) {
+        return error;
+    }
+    unloaded.retain(|&loaded_id| loaded_id != id);
+    0
+}
+
+fn unload(unloaded: &mut Vec<u32>, id: u32) -> i32 {
+    if let Some(error) = invalid_id(id) {
+        return error;
+    }
+    if !unloaded.contains(&id) {
+        unloaded.push(id);
+    }
+    0
+}
+
 /// int sceSysmoduleIsLoaded(SceSysmoduleModuleId id)
-/// Report every valid module as already loaded, so the title does not block on
-/// a load we cannot perform (the modules it needs are linked in already).
 #[hostcall]
-pub(in crate::vita) fn sysmodule_is_loaded(_st: &mut VitaState, id: u32) -> i32 {
+pub(in crate::vita) fn sysmodule_is_loaded(st: &mut VitaState, id: u32) -> i32 {
     census("is-loaded", id);
-    invalid_id(id).unwrap_or(SCE_SYSMODULE_LOADED)
+    is_loaded(&st.sysmodule_unloaded, id)
 }
 
 /// int sceSysmoduleLoadModule(SceSysmoduleModuleId id)
-/// The requested module is already linked into the image, so a load of a valid
-/// id succeeds; an out-of-table id is refused.
 #[hostcall]
-pub(in crate::vita) fn sysmodule_load_module(_st: &mut VitaState, id: u32) -> i32 {
+pub(in crate::vita) fn sysmodule_load_module(st: &mut VitaState, id: u32) -> i32 {
     census("load", id);
-    invalid_id(id).unwrap_or(0)
+    load(&mut st.sysmodule_unloaded, id)
 }
 
 /// int sceSysmoduleUnloadModule(SceSysmoduleModuleId id)
-/// Unloading is accepted for a valid id (nothing was separately loaded, so
-/// nothing has to be handed back); an out-of-table id is refused.
 #[hostcall]
-pub(in crate::vita) fn sysmodule_unload_module(_st: &mut VitaState, id: u32) -> i32 {
+pub(in crate::vita) fn sysmodule_unload_module(st: &mut VitaState, id: u32) -> i32 {
     census("unload", id);
-    invalid_id(id).unwrap_or(0)
+    unload(&mut st.sysmodule_unloaded, id)
 }
 
 #[cfg(test)]
@@ -72,5 +97,42 @@ mod tests {
         assert_eq!(invalid_id(0x55), None);
         assert_eq!(invalid_id(0x56), Some(SCE_SYSMODULE_ERROR_INVALID_VALUE));
         assert_eq!(SCE_SYSMODULE_ERROR_INVALID_VALUE as u32, 0x805A_1000);
+        assert_eq!(SCE_SYSMODULE_ERROR_UNLOADED as u32, 0x805A_1001);
+    }
+
+    #[test]
+    fn unload_and_load_state() {
+        let mut st = VitaState::new(
+            0,
+            0x1000,
+            Box::new(crate::world::DeterministicWorld::default()),
+        );
+        assert!(st.sysmodule_unloaded.is_empty());
+        assert_eq!(is_loaded(&st.sysmodule_unloaded, 1), SCE_SYSMODULE_LOADED);
+        assert_eq!(unload(&mut st.sysmodule_unloaded, 1), 0);
+        assert_eq!(unload(&mut st.sysmodule_unloaded, 1), 0);
+        assert_eq!(st.sysmodule_unloaded, vec![1]);
+        assert_eq!(
+            is_loaded(&st.sysmodule_unloaded, 1),
+            SCE_SYSMODULE_ERROR_UNLOADED
+        );
+        assert_eq!(is_loaded(&st.sysmodule_unloaded, 2), SCE_SYSMODULE_LOADED);
+        assert_eq!(load(&mut st.sysmodule_unloaded, 1), 0);
+        assert_eq!(is_loaded(&st.sysmodule_unloaded, 1), SCE_SYSMODULE_LOADED);
+        for id in [0, 0x56] {
+            assert_eq!(
+                is_loaded(&st.sysmodule_unloaded, id),
+                SCE_SYSMODULE_ERROR_INVALID_VALUE
+            );
+            assert_eq!(
+                unload(&mut st.sysmodule_unloaded, id),
+                SCE_SYSMODULE_ERROR_INVALID_VALUE
+            );
+            assert_eq!(
+                load(&mut st.sysmodule_unloaded, id),
+                SCE_SYSMODULE_ERROR_INVALID_VALUE
+            );
+        }
+        assert!(st.sysmodule_unloaded.is_empty());
     }
 }

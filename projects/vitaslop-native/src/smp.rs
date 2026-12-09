@@ -1167,6 +1167,12 @@ fn helper_loop(sh: &Arc<Shared>, w: usize) {
 /// new run had just set. A run clears them only while it is still the newest.
 static RUN_GEN: AtomicU64 = AtomicU64::new(0);
 
+/// Whether an idle step that loops without waiting may honour `interrupt`:
+/// only while no verdict is pending and the target frame is still ahead.
+fn idle_step_may_interrupt(verdict_is_none: bool, frames: u64, target: u64) -> bool {
+    verdict_is_none && frames < target
+}
+
 /// The presenter's handle on a parallel run.
 pub struct SmpRun {
     sh: Arc<Shared>,
@@ -1479,6 +1485,10 @@ impl SmpRun {
                 return RunReport::Error(why.clone());
             }
             let mut timeout = Duration::from_millis(4);
+            // Set when an idle step loops straight back instead of waiting on
+            // the bell: whether `interrupt` may fire on that path. A verdict
+            // or a reached target keeps precedence over the interrupt.
+            let mut idle_loop: Option<bool> = None;
             {
                 let mut st = self.sh.state.lock().unwrap();
                 if let Some(v) = st.verdict.clone() {
@@ -1512,9 +1522,18 @@ impl SmpRun {
                             timeout =
                                 Duration::from_micros(t.saturating_sub(now).clamp(100, 50_000));
                         }
-                        _ => continue,
+                        _ => {
+                            idle_loop =
+                                Some(idle_step_may_interrupt(st.verdict.is_none(), st.frames, target));
+                        }
                     }
                 }
+            }
+            if let Some(may_interrupt) = idle_loop {
+                if may_interrupt && interrupt() {
+                    return RunReport::RoundLimit;
+                }
+                continue;
             }
             if interrupt() {
                 return RunReport::RoundLimit;
@@ -1690,6 +1709,14 @@ mod lockstep_tests {
         assert_eq!(st.pick(2, false), Some(1));
         assert!(!st.core_idle[2]);
         assert_eq!(st.core_work[2], LOCKSTEP_DEFAULT * 3);
+    }
+
+    #[test]
+    fn an_idle_step_honours_interrupt_only_before_a_verdict_or_the_target() {
+        assert!(idle_step_may_interrupt(true, 3, 4));
+        assert!(!idle_step_may_interrupt(false, 3, 4), "a verdict wins");
+        assert!(!idle_step_may_interrupt(true, 4, 4), "the target wins");
+        assert!(!idle_step_may_interrupt(true, 5, 4), "past the target wins");
     }
 
     #[test]

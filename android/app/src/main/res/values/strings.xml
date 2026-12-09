@@ -136,6 +136,13 @@
     <string name="save_slot_number">Slot %1$d</string>
     <string name="save_slot_empty">Empty</string>
     <string name="save_slot_existing">Existing save</string>
+    <string name="savedata_confirm_title">Confirmation</string>
+    <string name="save_slot_confirm">Save to slot %1$d?</string>
+    <string name="load_slot_confirm">Load slot %1$d?</string>
+    <string name="delete_slot_confirm">Delete slot %1$d?</string>
+    <string name="savedata_confirm">Continue with slot %1$d?</string>
+    <string name="yes">Yes</string>
+    <string name="no">No</string>
     <string name="ime_title">Enter text</string>
     <string name="ime_hint">Type here</string>
     <string name="ime_done">Done</string>

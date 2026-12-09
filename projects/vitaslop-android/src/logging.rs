@@ -3,12 +3,12 @@
 //! that kills the process still leaves its cause behind.
 //!
 //! The file lives in the app files dir (`vitaslop.log`), capped at
-//! [`MAX_LOG_BYTES`]: on install the head is dropped when it grows past the
-//! cap, keeping the tail (the most recent run, panic included). Logcat keeps
-//! receiving the same events.
+//! [`MAX_LOG_BYTES`]: on install and during the run the head is dropped when
+//! it grows past the cap, keeping the tail (the most recent run, panic
+//! included). Logcat keeps receiving the same events.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -17,15 +17,20 @@ use tracing_subscriber::fmt::MakeWriter;
 /// Log file name inside the app files dir.
 pub const LOG_FILE_NAME: &str = "vitaslop.log";
 
-/// Cap on the log file; past it the head is dropped on the next install,
-/// keeping the tail.
+/// Cap on the log file; past it the head is dropped, keeping the tail.
 const MAX_LOG_BYTES: u64 = 512 * 1024;
 
 /// Bytes kept when the file is trimmed.
 const KEEP_TAIL_BYTES: usize = 256 * 1024;
 
+// Log file and its tracked length.
+struct LogState {
+    file: File,
+    len: u64,
+}
+
 /// The shared log file, set once by [`install`].
-static LOG_FILE: OnceLock<Arc<Mutex<File>>> = OnceLock::new();
+static LOG_FILE: OnceLock<Arc<Mutex<LogState>>> = OnceLock::new();
 
 /// Append bytes to the run log; a no-op before install or on any write error.
 /// Logging must never break the run, so a contended lock drops the write
@@ -35,28 +40,92 @@ pub fn write_bytes(bytes: &[u8]) {
         return;
     }
     if let Some(file) = LOG_FILE.get()
-        && let Ok(mut file) = file.try_lock()
+        && let Ok(mut state) = file.try_lock()
     {
-        let _ = file.write_all(bytes);
+        append_capped(&mut state, bytes);
+    }
+}
+
+// First whole-line offset.
+fn line_boundary(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .position(|b| *b == b'\n')
+        .map(|p| p + 1)
+        .unwrap_or(0)
+}
+
+// Tail read.
+fn read_tail(file: &mut File, len: u64) -> std::io::Result<Vec<u8>> {
+    let keep = len.min(KEEP_TAIL_BYTES as u64) as usize;
+    let mut tail = vec![0; keep];
+    file.seek(SeekFrom::Start(len - keep as u64))?;
+    file.read_exact(&mut tail)?;
+    Ok(tail)
+}
+
+// In-place rotation to the tail.
+fn rotate_to_tail(state: &mut LogState) -> std::io::Result<()> {
+    let tail = read_tail(&mut state.file, state.len)?;
+    let tail = &tail[line_boundary(&tail)..];
+    state.file.seek(SeekFrom::Start(0))?;
+    state.file.write_all(tail)?;
+    state.file.set_len(tail.len() as u64)?;
+    state.file.seek(SeekFrom::Start(tail.len() as u64))?;
+    state.len = tail.len() as u64;
+    Ok(())
+}
+
+// Rotation past the cap.
+fn rotate_log(state: &mut LogState) -> std::io::Result<()> {
+    if state.len <= MAX_LOG_BYTES {
+        return Ok(());
+    }
+    rotate_to_tail(state)
+}
+
+// Length resync after an error.
+fn resync_log(state: &mut LogState) {
+    if let Ok(len) = state.file.seek(SeekFrom::End(0)) {
+        state.len = len;
+    }
+}
+
+// Capped append; caller holds the lock.
+fn append_capped(state: &mut LogState, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    // Only the tail of a huge write can survive rotation.
+    let sliced = state.len.saturating_add(bytes.len() as u64) > MAX_LOG_BYTES
+        && bytes.len() > KEEP_TAIL_BYTES;
+    let bytes = if sliced {
+        &bytes[bytes.len() - KEEP_TAIL_BYTES..]
+    } else {
+        bytes
+    };
+    if state.file.write_all(bytes).is_err() {
+        resync_log(state);
+        return;
+    }
+    state.len = state.len.saturating_add(bytes.len() as u64);
+    if (sliced || state.len > MAX_LOG_BYTES) && rotate_to_tail(state).is_err() {
+        resync_log(state);
     }
 }
 
 /// Trim the log file to its tail when it grows past the cap, starting at a
-/// line boundary so the kept text starts with a whole line.
+/// line boundary so the kept text starts with a whole line. Only the tail
+/// is read, however large the file grew.
 fn trim_log(path: &Path) {
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(file) = File::options().read(true).write(true).open(path) else {
         return;
     };
-    if (bytes.len() as u64) <= MAX_LOG_BYTES {
+    let Ok(len) = file.metadata().map(|meta| meta.len()) else {
         return;
-    }
-    let start = bytes.len().saturating_sub(KEEP_TAIL_BYTES);
-    let start = bytes[start..]
-        .iter()
-        .position(|b| *b == b'\n')
-        .map(|p| start + p + 1)
-        .unwrap_or(start);
-    let _ = std::fs::write(path, &bytes[start..]);
+    };
+    let mut state = LogState { file, len };
+    let _ = rotate_log(&mut state);
 }
 
 /// Write every panic, with its backtrace, to the run log before the default
@@ -96,8 +165,20 @@ pub fn install(files_dir: &str) {
     INSTALL.call_once(|| {
         let path = PathBuf::from(files_dir).join(LOG_FILE_NAME);
         trim_log(&path);
-        if let Ok(file) = File::options().create(true).append(true).open(&path) {
-            let _ = LOG_FILE.set(Arc::new(Mutex::new(file)));
+        // Read/write, not append: rotation rewrites the head in place.
+        if let Ok(mut file) = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            && let Ok(len) = file.seek(SeekFrom::End(0))
+        {
+            let mut state = LogState { file, len };
+            if rotate_log(&mut state).is_err() {
+                resync_log(&mut state);
+            }
+            let _ = LOG_FILE.set(Arc::new(Mutex::new(state)));
         }
         install_panic_hook();
         init_subscriber();
@@ -119,7 +200,7 @@ fn init_subscriber() {
 struct TeeWriter {
     #[cfg(target_os = "android")]
     logcat: logcat::LogcatWriter,
-    file: Option<Arc<Mutex<File>>>,
+    file: Option<Arc<Mutex<LogState>>>,
 }
 
 impl Write for TeeWriter {
@@ -127,9 +208,9 @@ impl Write for TeeWriter {
         #[cfg(target_os = "android")]
         let _ = self.logcat.write(bytes);
         if let Some(file) = &self.file
-            && let Ok(mut file) = file.try_lock()
+            && let Ok(mut state) = file.try_lock()
         {
-            let _ = file.write_all(bytes);
+            append_capped(&mut state, bytes);
         }
         Ok(bytes.len())
     }
@@ -245,5 +326,109 @@ mod logcat {
         fn drop(&mut self) {
             let _ = self.flush();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "vitaslop-logging-{name}-{}-{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn line(index: usize) -> String {
+        format!("line {index:06} {}\n", "x".repeat(48))
+    }
+
+    fn lines(count: usize) -> String {
+        (0..count).map(line).collect()
+    }
+
+    fn open_state(path: &Path) -> LogState {
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .unwrap();
+        let len = file.seek(SeekFrom::End(0)).unwrap();
+        LogState { file, len }
+    }
+
+    // Bounded tail at a line boundary.
+    fn assert_tail(path: &Path, count: usize, cap: u64) {
+        let bytes = std::fs::read(path).unwrap();
+        assert!(
+            bytes.len() as u64 <= cap,
+            "size {} over cap {cap}",
+            bytes.len()
+        );
+        assert!(bytes.starts_with(b"line "), "kept text starts mid-line");
+        assert!(
+            bytes.ends_with(line(count - 1).as_bytes()),
+            "last line lost"
+        );
+        assert!(
+            !bytes
+                .windows(line(0).len())
+                .any(|window| window == line(0).as_bytes()),
+            "first line kept"
+        );
+    }
+
+    #[test]
+    fn append_past_cap_stays_bounded_and_keeps_tail() {
+        let path = temp_path("append");
+        let count = 20_000;
+        let mut state = open_state(&path);
+        for chunk in lines(count).as_bytes().chunks(4096) {
+            append_capped(&mut state, chunk);
+            assert!(state.len <= MAX_LOG_BYTES, "len {} over cap", state.len);
+        }
+        assert_eq!(state.len, std::fs::metadata(&path).unwrap().len());
+        drop(state);
+        assert_tail(&path, count, MAX_LOG_BYTES);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn huge_single_append_stays_bounded_and_keeps_tail() {
+        let path = temp_path("huge-append");
+        let count = 40_000;
+        let mut state = open_state(&path);
+        append_capped(&mut state, lines(count).as_bytes());
+        assert!(state.len <= KEEP_TAIL_BYTES as u64);
+        drop(state);
+        assert_tail(&path, count, KEEP_TAIL_BYTES as u64);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn trim_huge_file_keeps_tail() {
+        let path = temp_path("trim");
+        let count = 100_000;
+        std::fs::write(&path, lines(count)).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > MAX_LOG_BYTES);
+        trim_log(&path);
+        assert_tail(&path, count, KEEP_TAIL_BYTES as u64);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn trim_under_cap_keeps_file() {
+        let path = temp_path("trim-small");
+        std::fs::write(&path, lines(10)).unwrap();
+        trim_log(&path);
+        assert_eq!(std::fs::read(&path).unwrap(), lines(10).as_bytes());
+        let _ = std::fs::remove_file(&path);
     }
 }

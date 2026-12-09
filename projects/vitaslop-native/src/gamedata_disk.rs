@@ -20,7 +20,7 @@
 //! be able to leave a half-written container where a whole one was. `rename` over an
 //! existing file is atomic enough for that on both platforms this builds for.
 
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -174,8 +174,14 @@ impl SaveStore {
         }
         std::fs::create_dir_all(&self.dir)?;
         let part = self.dir.join(PART);
-        std::fs::write(&part, &bytes)?;
+        let mut file = std::fs::File::create(&part)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
         std::fs::rename(&part, self.path())?;
+        if let Ok(dir) = std::fs::File::open(&self.dir) {
+            let _ = dir.sync_all();
+        }
         // ONLY after the bytes are in place. Clearing the flag first and then failing to
         // write takes the record of the change with it, and the next frame sees a clean
         // save that was never stored.

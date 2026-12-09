@@ -38,6 +38,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import java.io.File
+import java.io.RandomAccessFile
 import org.vitaslop.android.NativeBridge
 import org.vitaslop.android.R
 import org.vitaslop.android.ui.theme.GlassSurface
@@ -77,15 +78,25 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
     }
     fun shareLog() {
         val file = File(context.filesDir, LOG_FILE_NAME)
-        val bytes = try {
-            file.readBytes()
+        // Bounded tail read.
+        val (bytes, truncated) = try {
+            RandomAccessFile(file, "r").use { log ->
+                val length = log.length()
+                val count = minOf(length, MAX_SHARE_BYTES.toLong()).toInt()
+                val tail = ByteArray(count)
+                log.seek(length - count)
+                log.readFully(tail)
+                tail to (length > count)
+            }
         } catch (e: Exception) {
             return
         }
         if (bytes.isEmpty()) return
-        var start = (bytes.size - MAX_SHARE_BYTES).coerceAtLeast(0)
-        while (start < bytes.size && bytes[start] != '\n'.code.toByte()) start++
-        if (start < bytes.size) start++
+        var start = 0
+        if (truncated) {
+            while (start < bytes.size && bytes[start] != '\n'.code.toByte()) start++
+            if (start < bytes.size) start++
+        }
         val text = String(bytes, start, bytes.size - start, Charsets.UTF_8)
         // Fault summary first, then the tail.
         val marker = "fault summary:"

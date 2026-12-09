@@ -131,6 +131,7 @@ impl VitaState {
             main_priority: DEFAULT_THREAD_PRIORITY,
             main_affinity: 0,
             modules: Vec::new(),
+            sysmodule_unloaded: Vec::new(),
             unhandled_imports: Vec::new(),
             tls: ThreadLocalStorage::default(),
             bound_textures: Vec::new(),

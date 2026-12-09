@@ -1999,18 +1999,27 @@ impl GxmRenderer {
                 }
                 if seg > 0 {
                     let region = copy_regions[seg];
+                    let extent = dest_copy_extent(region, att_w, att_h);
+                    let issued = dest_source.is_some()
+                        && extent.is_some()
+                        && self.dest_colors.contains_key(&dest_shape)
+                        && (samples <= 1
+                            || self.dest_ms_copy.contains_key(&(target_format, samples)));
                     if let Some(tex) = dest_source {
                         self.copy_attachment_to_dest(device, encoder, tex, dest_shape, region);
                     }
                     splits_taken += 1;
-                    enc(&ENC.dest_splits, 1);
-                    enc(
-                        &ENC.dest_split_bytes,
-                        match region {
-                            Some([x0, y0, x1, y1]) => texture_bytes(x1.saturating_sub(x0), y1.saturating_sub(y0)),
-                            None => texture_bytes(att_w, att_h),
-                        } as u64,
-                    );
+                    if issued {
+                        enc(&ENC.dest_splits, 1);
+                        if let Some(bytes) =
+                            extent.and_then(|e| dest_copy_bytes(e, target_format))
+                        {
+                            enc(
+                                &ENC.dest_split_bytes,
+                                bytes.saturating_mul(u64::from(samples.max(1))),
+                            );
+                        }
+                    }
                 }
                 // Timestamps belong to the pass as a whole, so the first segment carries
                 // them and the rest run untimed rather than each claiming a pair.
@@ -2677,6 +2686,23 @@ fn own_pixels(vp: (f32, f32, f32, f32), clip: vitaslop_platform::gpu::RegionClip
     vp
 }
 
+// Destination copy metric
+fn dest_copy_extent(region: Option<[u32; 4]>, att_w: u32, att_h: u32) -> Option<(u32, u32)> {
+    let [x0, y0, x1, y1] = match region {
+        Some([x0, y0, x1, y1]) => [x0.min(att_w), y0.min(att_h), x1.min(att_w), y1.min(att_h)],
+        None => [0, 0, att_w, att_h],
+    };
+    (x1 > x0 && y1 > y0).then_some((x1 - x0, y1 - y0))
+}
+
+fn dest_copy_bytes(extent: (u32, u32), format: wgpu::TextureFormat) -> Option<u64> {
+    let block_bytes = u64::from(format.block_copy_size(None)?);
+    let (block_w, block_h) = format.block_dimensions();
+    let blocks_w = u64::from(extent.0.div_ceil(block_w.max(1)));
+    let blocks_h = u64::from(extent.1.div_ceil(block_h.max(1)));
+    Some(blocks_w * blocks_h * block_bytes)
+}
+
 /// Whether the `w` x `h` window at `(x0, y0)` overlaps the rectangle `own` a draw writes - a
 /// window the draw itself covers, which a tile GPU reads from memory as the scene found it.
 fn window_under(own: (f32, f32, f32, f32), x0: u32, y0: u32, w: u32, h: u32) -> bool {
@@ -2699,7 +2725,7 @@ struct SelfCopy {
 
 #[cfg(test)]
 mod self_window_tests {
-    use super::{own_pixels, window_under};
+    use super::{dest_copy_bytes, dest_copy_extent, own_pixels, window_under};
     use vitaslop_platform::gpu::RegionClip;
 
     const FULL: (f32, f32, f32, f32) = (0.0, 0.0, 384.0, 192.0);
@@ -2728,5 +2754,29 @@ mod self_window_tests {
         assert!(!window_under(level1, 0, 0, 256, 128));
         // Touching edges are not an overlap.
         assert!(!window_under((256.0, 0.0, 384.0, 64.0), 0, 0, 256, 64));
+    }
+
+    #[test]
+    fn dest_copy_metric_extent_and_format_bytes() {
+        assert_eq!(dest_copy_extent(None, 64, 32), Some((64, 32)));
+        assert_eq!(dest_copy_extent(Some([8, 4, 24, 20]), 64, 32), Some((16, 16)));
+        assert_eq!(dest_copy_extent(Some([8, 4, 8, 20]), 64, 32), None);
+        assert_eq!(dest_copy_extent(Some([60, 30, 80, 40]), 64, 32), Some((4, 2)));
+        assert_eq!(
+            dest_copy_bytes((16, 16), wgpu::TextureFormat::Rgba8Unorm),
+            Some(16 * 16 * 4)
+        );
+        assert_eq!(
+            dest_copy_bytes((16, 16), wgpu::TextureFormat::Rgba16Float),
+            Some(16 * 16 * 8)
+        );
+        assert_eq!(
+            dest_copy_bytes((16, 16), wgpu::TextureFormat::R8Unorm),
+            Some(16 * 16)
+        );
+        assert_eq!(
+            dest_copy_bytes((16, 16), wgpu::TextureFormat::Rgba32Float),
+            Some(16 * 16 * 16)
+        );
     }
 }

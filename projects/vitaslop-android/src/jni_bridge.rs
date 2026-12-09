@@ -337,8 +337,24 @@ pub struct SaveDataSlotRequest {
     pub subtitle: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveDataDialogKind {
+    List,
+    Confirm,
+}
+
+impl SaveDataDialogKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Confirm => "confirm",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SaveDataDialogRequest {
+    pub kind: SaveDataDialogKind,
     pub disp_type: i32,
     pub title: String,
     pub slots: Vec<SaveDataSlotRequest>,
@@ -510,6 +526,7 @@ impl SharedInput {
         };
         serde_json::json!({
             "generation": savedata.generation,
+            "kind": request.kind.as_str(),
             "dispType": request.disp_type,
             "title": request.title,
             "slots": request.slots.iter().map(|slot| serde_json::json!({
@@ -1121,6 +1138,7 @@ mod tests {
         let input = Arc::new(SharedInput::default());
         let mut world = AndroidWorld::new(input.clone());
         let request = SaveDataDialogRequest {
+            kind: SaveDataDialogKind::List,
             disp_type: 1,
             title: String::new(),
             slots: vec![SaveDataSlotRequest {
@@ -1134,6 +1152,7 @@ mod tests {
         assert_eq!(world.poll_savedata_dialog(), None);
         let json = input.savedata_request_json();
         assert!(json.contains("\"generation\":1"));
+        assert!(json.contains("\"kind\":\"list\""));
         assert!(json.contains("\"id\":3"));
         input.answer_savedata(1, SaveDataDialogAnswer::Selected(9));
         assert_eq!(world.poll_savedata_dialog(), None, "unoffered slot");
@@ -1147,6 +1166,43 @@ mod tests {
         assert_eq!(world.poll_savedata_dialog(), None);
         input.set_savedata_session(Some(request), 2);
         assert!(input.savedata_request_json().contains("\"generation\":2"));
+    }
+
+    #[test]
+    fn a_savedata_confirm_publishes_its_kind_and_validates_answers() {
+        let input = Arc::new(SharedInput::default());
+        let mut world = AndroidWorld::new(input.clone());
+        let request = SaveDataDialogRequest {
+            kind: SaveDataDialogKind::Confirm,
+            disp_type: 1,
+            title: String::new(),
+            slots: vec![SaveDataSlotRequest {
+                id: 7,
+                exists: true,
+                title: "Chapter One".to_string(),
+                subtitle: String::new(),
+            }],
+        };
+        input.set_savedata_session(Some(request.clone()), 1);
+        let json = input.savedata_request_json();
+        assert!(json.contains("\"kind\":\"confirm\""));
+        assert!(json.contains("\"id\":7"));
+        input.answer_savedata(1, SaveDataDialogAnswer::Selected(3));
+        assert_eq!(world.poll_savedata_dialog(), None, "unoffered slot");
+        input.answer_savedata(2, SaveDataDialogAnswer::Selected(7));
+        assert_eq!(world.poll_savedata_dialog(), None, "stale generation");
+        input.answer_savedata(1, SaveDataDialogAnswer::Selected(7));
+        assert_eq!(
+            world.poll_savedata_dialog(),
+            Some(SaveDataDialogAnswer::Selected(7))
+        );
+        input.set_savedata_session(None, 0);
+        input.set_savedata_session(Some(request), 2);
+        input.answer_savedata(2, SaveDataDialogAnswer::Canceled);
+        assert_eq!(
+            world.poll_savedata_dialog(),
+            Some(SaveDataDialogAnswer::Canceled)
+        );
     }
 
     #[test]
