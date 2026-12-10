@@ -1385,7 +1385,7 @@ pub fn emit_body_marked(shader: &Shader) -> Result<String, EmitError> {
         shader.instrs.len(),
         guard_internal_reads,
         &mut internal_written,
-        None,
+        &[],
         1,
         &mut prelude,
         None,
@@ -1565,7 +1565,7 @@ fn emit_range(
     exit: usize,
     guard_internal_reads: &[[bool; 4]],
     internal_written: &mut [bool; INTERNAL_LANES],
-    open_loop: Option<(usize, usize)>,
+    loops: &[(usize, usize)],
     depth: usize,
     prelude: &mut String,
     // `cond_start`: the instruction at which the OUTERMOST enclosing conditional region begins,
@@ -1590,10 +1590,9 @@ fn emit_range(
         // A loop is recognised by its BACK EDGE, and the instruction the back edge lands on is
         // this one - so the check belongs here, before the instruction is emitted as ordinary
         // straight-line code.
-        // `open_loop` names the back edge of the loop this range is already the body of, and a
-        // back edge points at its own head - so finding it here means `index` is that head and
-        // the loop is already open. Anything else is a new loop starting here.
-        match back_edge_to(shader, index).filter(|&tail| open_loop.is_none_or(|(_, t)| t != tail)) {
+        // `loops` holds the enclosing loops, innermost last. A back edge to an enclosing
+        // head is that loop's own edge, not a new loop starting here.
+        match back_edge_to(shader, index).filter(|&tail| loops.iter().all(|&(_, t)| t != tail)) {
             Some(tail) if tail >= end => {
                 return Err(EmitError::Blocked {
                     index: tail,
@@ -1610,6 +1609,7 @@ fn emit_range(
                     tail,
                     guard_internal_reads,
                     internal_written,
+                    loops,
                     depth,
                     prelude,
                     cond_start,
@@ -1642,9 +1642,26 @@ fn emit_range(
         };
         let blocked = |reason| Err(EmitError::Blocked { index, byte_offset, reason, raw: instr.raw });
         let target = index as i64 + rel as i64;
-        // A backward branch to the innermost loop's head is a CONTINUE: it restarts the
-        // body, bypassing the tail predicate exactly as the original branch does.
-        if open_loop.is_some_and(|(head, _)| target == head as i64) {
+        // Loop exits and continues. A branch to the enclosing loop's head or exit
+        // sets a flag and breaks the inner loop; `emit_loop` acts on it outside.
+        let inner = loops.last().copied();
+        let parent = loops.iter().rev().nth(1).copied();
+        let loop_stmt = match (inner, parent) {
+            (Some((head, _)), _) if target == head as i64 => Some("continue;".to_string()),
+            (Some((head, _)), Some((parent_head, _))) if target == parent_head as i64 => {
+                Some(format!("lc{head} = true; break;"))
+            }
+            (Some((_, tail)), _) if target == tail as i64 + 1 && target > end as i64 => {
+                Some("break;".to_string())
+            }
+            (Some((head, _)), Some((_, parent_tail)))
+                if target == parent_tail as i64 + 1 && target > end as i64 =>
+            {
+                Some(format!("lb{head} = true; break;"))
+            }
+            _ => None,
+        };
+        if let Some(stmt) = loop_stmt {
             let taken = match instr.pred {
                 Predicate::Always => None,
                 Predicate::IfP(n) => Some(format!("p[{n}]")),
@@ -1656,11 +1673,11 @@ fn emit_range(
             let pad = "  ".repeat(depth);
             match taken {
                 Some(c) => {
-                    let _ = writeln!(body, "{pad}if ({c}) {{ continue; }}");
+                    let _ = writeln!(body, "{pad}if ({c}) {{ {stmt} }}");
                     index += 1;
                 }
                 None => {
-                    let _ = writeln!(body, "{pad}continue;");
+                    let _ = writeln!(body, "{pad}{stmt}");
                     index = end;
                 }
             }
@@ -1668,37 +1685,6 @@ fn emit_range(
         }
         if target <= index as i64 {
             return blocked("0xF8 BR jumps backward - a USSE loop is not reconstructed");
-        }
-        // A forward branch to the instruction after the innermost loop's back edge is a BREAK.
-        // It is only reachable here when it leaves the current range - every range inside a loop
-        // body ends at or before the back edge - so this never re-reads a target the ordinary
-        // skip already expresses.
-        if open_loop.is_some_and(|(_, tail)| target as usize == tail + 1) && target > end as i64 {
-            // The branch's own predicate is the condition under which it is TAKEN, which is the
-            // condition under which the loop is left - the opposite polarity from the skip form
-            // below, where the guarded range is what runs when the branch is not taken.
-            let taken = match instr.pred {
-                Predicate::Always => None,
-                Predicate::IfP(n) => Some(format!("p[{n}]")),
-                Predicate::IfNotP(n) => Some(format!("!p[{n}]")),
-                Predicate::Raw(_) => {
-                    return blocked("0xF8 BR carries an unresolved predicate encoding")
-                }
-            };
-            let pad = "  ".repeat(depth);
-            match taken {
-                Some(c) => {
-                    let _ = writeln!(body, "{pad}if ({c}) {{ break; }}");
-                    index += 1;
-                }
-                None => {
-                    // Unconditional: everything after it in this range is unreachable, so
-                    // emitting nothing for it is exact rather than a dropped instruction.
-                    let _ = writeln!(body, "{pad}break;");
-                    index = end;
-                }
-            }
-            continue;
         }
         // A branch to this range's own exit point stops the range, which `end` already is.
         // See the `exit` note above: this is a re-indexing of the same control flow, not a
@@ -1821,7 +1807,7 @@ fn emit_range(
                         then_exit,
                         guard_internal_reads,
                         internal_written,
-                        open_loop,
+                        loops,
                         depth + 1,
                         inner,
                         inner_start,
@@ -1841,7 +1827,7 @@ fn emit_range(
                                 e,
                                 guard_internal_reads,
                                 internal_written,
-                                open_loop,
+                                loops,
                                 depth + 1,
                                 inner,
                                 inner_start,
@@ -1912,7 +1898,7 @@ fn back_edge_to(shader: &Shader, head: usize) -> Option<usize> {
 ///
 /// which is exactly a WGSL `loop { ... }` whose exit branches become `break`. Nothing is
 /// reordered and no condition is re-derived: the body is emitted by the same [`emit_range`]
-/// that emits straight-line code, with `open_loop` set to this back edge so a branch to the
+/// that emits straight-line code, with this loop added to `loops` so a branch to the
 /// instruction after it becomes the `break` it already is.
 ///
 /// A CONDITIONAL back edge (`br cond -> head`) means "go round again if cond", so falling out
@@ -1943,11 +1929,13 @@ fn emit_loop(
     tail: usize,
     guard_internal_reads: &[[bool; 4]],
     internal_written: &mut [bool; INTERNAL_LANES],
+    loops: &[(usize, usize)],
     depth: usize,
     prelude: &mut String,
     cond_start: Option<usize>,
     enclosing: &[Enclosing],
 ) -> Result<(), EmitError> {
+    let parent = loops.last().copied();
     let back = &shader.instrs[tail];
     let blocked = |reason| {
         Err(EmitError::Blocked { index: tail, byte_offset: tail * 8, reason, raw: back.raw })
@@ -1966,7 +1954,8 @@ fn emit_loop(
                 let nested = target > head as i64
                     && back_edge_to(shader, target as usize)
                         .is_some_and(|t| at <= t && t <= tail);
-                if target != head as i64 && !nested {
+                let parent_continue = parent.is_some_and(|(h, _)| target == h as i64);
+                if target != head as i64 && !nested && !parent_continue {
                     return Err(EmitError::Blocked {
                         index: at,
                         byte_offset: at * 8,
@@ -1975,7 +1964,9 @@ fn emit_loop(
                     });
                 }
             }
-            if target < head as i64 || target > tail as i64 + 1 {
+            let parent_target =
+                parent.is_some_and(|(h, t)| target == h as i64 || target == t as i64 + 1);
+            if (target < head as i64 || target > tail as i64 + 1) && !parent_target {
                 return blocked("0xF8 BR: a loop body branches somewhere that is neither inside \
                                 the loop nor its exit");
             }
@@ -1992,9 +1983,32 @@ fn emit_loop(
         Predicate::Raw(_) => return blocked("0xF8 BR carries an unresolved predicate encoding"),
     };
     let pad = "  ".repeat(depth);
+    let (cross_break, cross_continue) = match parent {
+        Some((parent_head, parent_tail)) => {
+            let targets: Vec<i64> = shader.instrs[head..=tail]
+                .iter()
+                .enumerate()
+                .filter_map(|(i, instr)| match instr.op {
+                    Op::Branch { rel } => Some((head + i) as i64 + rel as i64),
+                    _ => None,
+                })
+                .collect();
+            (
+                targets.contains(&(parent_tail as i64 + 1)),
+                targets.contains(&(parent_head as i64)),
+            )
+        }
+        None => (false, false),
+    };
     // Buffered for the reason the branch arms are: a derivative hoisted out of the body has to
     // land ABOVE the loop, where control flow is still uniform.
     let mut arms = String::new();
+    if cross_break {
+        let _ = writeln!(arms, "{pad}var lb{head}: bool = false;");
+    }
+    if cross_continue {
+        let _ = writeln!(arms, "{pad}var lc{head}: bool = false;");
+    }
     let mut block_prelude = String::new();
     let inner_start = cond_start.or(Some(head));
     // A LOOP is an enclosing region a derivative cannot cut a uniform gap into: closing it
@@ -2017,7 +2031,11 @@ fn emit_loop(
             tail,
             guard_internal_reads,
             internal_written,
-            Some((head, tail)),
+            &loops
+                .iter()
+                .copied()
+                .chain([(head, tail)])
+                .collect::<Vec<_>>(),
             depth + 1,
             inner,
             inner_start,
@@ -2030,6 +2048,12 @@ fn emit_loop(
         let _ = writeln!(body, "{pad}  if ({c}) {{ break; }}");
     }
     let _ = writeln!(body, "{pad}}}");
+    if cross_break {
+        let _ = writeln!(body, "{pad}if (lb{head}) {{ break; }}");
+    }
+    if cross_continue {
+        let _ = writeln!(body, "{pad}if (lc{head}) {{ continue; }}");
+    }
     Ok(())
 }
 
@@ -6839,21 +6863,80 @@ mod tests {
         assert!(wgsl.contains("r[8] ="), "got:\n{wgsl}");
     }
 
-    /// A branch from inside an inner loop to the OUTER head is a cross-loop continue,
-    /// which WGSL cannot express - so it hard-fails.
     #[test]
-    fn a_branch_from_an_inner_loop_to_the_outer_head_hard_fails() {
+    fn a_branch_from_an_inner_loop_to_the_outer_head_continues_the_outer_loop() {
         // 0: mov r0             <- outer head
         // 1: mov r2             <- inner head
         // 2: br if p0 -> 0      (cross-loop continue)
         // 3: br       -> 1      (inner back edge)
-        // 4: br if p1 -> 0      (outer back edge)
-        let err = emit_fragment(&shader(vec![
+        // 4: mov r4             <- outer tail
+        // 5: br if p1 -> 0      (outer back edge)
+        let wgsl = emit_fragment(&shader(vec![
             mov(0),
             mov(2),
             branch(-2, Predicate::IfP(0)),
             branch(-2, Predicate::Always),
-            branch(-4, Predicate::IfP(1)),
+            mov(4),
+            branch(-5, Predicate::IfP(1)),
+        ]))
+        .unwrap();
+        assert!(wgsl.contains("var lc1: bool = false;"), "got:\n{wgsl}");
+        assert!(
+            wgsl.contains("if (p[0]) { lc1 = true; break; }"),
+            "got:\n{wgsl}"
+        );
+        let after_inner = wgsl.split("if (lc1) { continue; }").nth(1).unwrap();
+        assert!(after_inner.contains("r[4] ="), "got:\n{wgsl}");
+    }
+
+    #[test]
+    fn a_branch_from_an_inner_loop_to_the_outer_exit_breaks_the_outer_loop() {
+        // 0: mov r0             <- outer head
+        // 1: mov r2             <- inner head
+        // 2: br if p0 -> 6      (cross-loop break)
+        // 3: br       -> 1      (inner back edge)
+        // 4: mov r4             <- outer tail
+        // 5: br if p1 -> 0      (outer back edge)
+        // 6: mov r6
+        let wgsl = emit_fragment(&shader(vec![
+            mov(0),
+            mov(2),
+            branch(4, Predicate::IfP(0)),
+            branch(-2, Predicate::Always),
+            mov(4),
+            branch(-5, Predicate::IfP(1)),
+            mov(6),
+        ]))
+        .unwrap();
+        assert!(wgsl.contains("var lb1: bool = false;"), "got:\n{wgsl}");
+        assert!(
+            wgsl.contains("if (p[0]) { lb1 = true; break; }"),
+            "got:\n{wgsl}"
+        );
+        assert!(wgsl.contains("if (lb1) { break; }"), "got:\n{wgsl}");
+    }
+
+    #[test]
+    fn a_branch_across_two_loop_levels_hard_fails() {
+        // 0: mov r0             <- outer head
+        // 1: mov r2             <- middle head
+        // 2: mov r4             <- inner head
+        // 3: br if p0 -> 8      (across two levels)
+        // 4: br       -> 2      (inner back edge)
+        // 5: br       -> 1      (middle back edge)
+        // 6: br if p1 -> 0      (outer back edge)
+        // 7: mov r6
+        // 8: mov r8
+        let err = emit_fragment(&shader(vec![
+            mov(0),
+            mov(2),
+            mov(4),
+            branch(5, Predicate::IfP(0)),
+            branch(-2, Predicate::Always),
+            branch(-4, Predicate::Always),
+            branch(-6, Predicate::IfP(1)),
+            mov(6),
+            mov(8),
         ]))
         .unwrap_err();
         assert!(matches!(err, EmitError::Blocked { .. }), "got {err:?}");
