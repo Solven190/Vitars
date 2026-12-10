@@ -636,3 +636,59 @@ fn fpscr_mul_acc_and_sqrt_raise_ioc() {
     assert_eq!(run64(0xeeb1, 0x2bc0, one, 0xfff8_0000_0000_0000, 0), 0);
     assert_eq!(run64(0xeeb1, 0x2bc0, one, 0x7ff0_0000_0000_0001, 0), IOC);
 }
+
+#[test]
+fn fpscr_conversions_raise_ioc() {
+    const IOC: u32 = 1;
+    // vcvt forms into s7/d2 from s0/d0; vmrs r0, fpscr; bx lr
+    let run32 = |hw1: u16, hw2: u16, a: u32| {
+        let code: Vec<u8> = [hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_s(0, f32::from_bits(a));
+        vm.call(BASE).expect("run");
+        vm.get_reg(0) & IOC
+    };
+    let one = 1.0f32.to_bits();
+    let inf = f32::INFINITY.to_bits();
+    // vcvt.s32.f32 / vcvt.u32.f32: any NaN or infinity signals; finite does not.
+    assert_eq!(run32(0xeefd, 0x3ac0, 0x7fc0_0000), IOC);
+    assert_eq!(run32(0xeefd, 0x3ac0, 0x7f80_0001), IOC);
+    assert_eq!(run32(0xeefc, 0x3ac0, inf), IOC);
+    assert_eq!(run32(0xeefd, 0x3ac0, inf | 0x8000_0000), IOC);
+    assert_eq!(run32(0xeefd, 0x3ac0, one), 0);
+    // vcvt.f64.f32: only a signaling NaN signals.
+    assert_eq!(run32(0xeeb7, 0x2ac0, 0x7f80_0001), IOC);
+    assert_eq!(run32(0xeeb7, 0x2ac0, 0x7fc0_0000), 0);
+    assert_eq!(run32(0xeeb7, 0x2ac0, inf), 0);
+    assert_eq!(run32(0xeeb7, 0x2ac0, one), 0);
+
+    let run64 = |hw1: u16, hw2: u16, a: u64| {
+        let code: Vec<u8> = [hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_s(0, f32::from_bits(a as u32));
+        vm.set_s(1, f32::from_bits((a >> 32) as u32));
+        vm.call(BASE).expect("run");
+        vm.get_reg(0) & IOC
+    };
+    let one = 1.0f64.to_bits();
+    let inf = f64::INFINITY.to_bits();
+    // vcvt.s32.f64 / vcvt.u32.f64: any NaN or infinity signals; finite does not.
+    assert_eq!(run64(0xeefd, 0x3bc0, 0x7ff8_0000_0000_0000), IOC);
+    assert_eq!(run64(0xeefc, 0x3bc0, inf), IOC);
+    assert_eq!(run64(0xeefd, 0x3bc0, one), 0);
+    // vcvt.f32.f64: only a signaling NaN signals.
+    assert_eq!(run64(0xeef7, 0x3bc0, 0x7ff0_0000_0000_0001), IOC);
+    assert_eq!(run64(0xeef7, 0x3bc0, 0x7ff8_0000_0000_0000), 0);
+    assert_eq!(run64(0xeef7, 0x3bc0, inf), 0);
+    assert_eq!(run64(0xeef7, 0x3bc0, one), 0);
+}

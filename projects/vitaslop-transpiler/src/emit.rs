@@ -6092,6 +6092,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(&W::GlobalSet(abi::fpscr_rest_global()));
         }
         CvtToInt { rd, rm, signed } => {
+            emit_cvt_int_flags32(f, *rm);
             // Round toward zero, saturating (matches ARM vcvt.{s,u}32.f32).
             get_s_f32(f, *rm);
             f.instruction(if *signed { &W::I32TruncSatF32S } else { &W::I32TruncSatF32U });
@@ -6167,16 +6168,21 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             set_d_f64(f, *d);
         }
         CvtIntFromF64 { s, d, signed } => {
+            emit_cvt_int_flags64(f, *d);
             get_d_f64(f, *d);
             f.instruction(if *signed { &W::I32TruncSatF64S } else { &W::I32TruncSatF64U });
             f.instruction(&W::GlobalSet(abi::vfp_s_global(*s)));
         }
         CvtF64FromF32 { d, s } => {
+            emit_snan32(f, *s);
+            emit_ioc_or(f);
             get_s_f32(f, *s);
             f.instruction(&W::F64PromoteF32);
             set_d_f64(f, *d);
         }
         CvtF32FromF64 { s, d } => {
+            emit_snan64(f, *d);
+            emit_ioc_or(f);
             get_d_f64(f, *d);
             f.instruction(&W::F32DemoteF64);
             set_s_f32(f, *s);
@@ -6571,6 +6577,26 @@ fn emit_mul_acc_flags64(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bo
     }
     f.instruction(&W::I32And);
     f.instruction(&W::I32Or);
+    emit_ioc_or(f);
+}
+
+/// Raise FPSCR.IOC for `vcvt.{s,u}32.f32` on a NaN or infinite operand.
+fn emit_cvt_int_flags32(f: &mut Body, rm: u8) {
+    f.instruction(&W::GlobalGet(abi::vfp_s_global(rm)));
+    f.instruction(&W::I32Const(0x7fff_ffff));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(0x7f80_0000));
+    f.instruction(&W::I32GeU);
+    emit_ioc_or(f);
+}
+
+/// Raise FPSCR.IOC for `vcvt.{s,u}32.f64` on a NaN or infinite operand.
+fn emit_cvt_int_flags64(f: &mut Body, d: u8) {
+    get_d_bits(f, d);
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+    f.instruction(&W::I64GeU);
     emit_ioc_or(f);
 }
 
