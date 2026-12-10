@@ -37,14 +37,27 @@ impl ThreadLocalStorage {
         // The init image cannot be larger than the block it seeds: a template
         // claiming so would copy past every thread's block. Clamp to the block
         // size and say so, rather than trusting the module header.
-        if filesz > memsz {
+        let filesz = if filesz > memsz {
             tracing::error!(
                 target: "vitaslop::err",
                 "TLS template filesz {filesz} exceeds memsz {memsz}; clamped to the block size"
             );
-            self.template = (src, memsz, memsz);
+            memsz
         } else {
-            self.template = template;
+            filesz
+        };
+        // A seed range that starts nowhere or wraps the address space cannot
+        // be copied from: drop the seed (the block stays zero) rather than
+        // handing the engine a range outside guest memory to copy. The linker
+        // validates the range against the image; this is the last gate.
+        if filesz != 0 && (src == 0 || src.checked_add(filesz).is_none()) {
+            tracing::error!(
+                target: "vitaslop::err",
+                "TLS template seed {src:#x}+{filesz} is not a guest range; seed dropped"
+            );
+            self.template = (src, 0, memsz);
+        } else {
+            self.template = (src, filesz, memsz);
         }
     }
 
@@ -66,7 +79,12 @@ impl ThreadLocalStorage {
         // 16-byte aligned: the block holds whatever `__thread` variables the
         // module declares, up to a NEON vector.
         let base = galloc(memsz, 16);
-        self.bases.push((thid, base));
+        // Do not cache an allocation failure: a cached 0 would pin this
+        // thread's pointer at NULL for the whole run even if a later request
+        // could be served. Same policy as `slot_addr`.
+        if base != 0 {
+            self.bases.push((thid, base));
+        }
         base
     }
 

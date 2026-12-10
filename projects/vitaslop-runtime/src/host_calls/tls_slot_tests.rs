@@ -68,3 +68,26 @@ fn template_filesz_is_clamped_and_blocks_are_aligned() {
     assert_ne!(base, 0);
     assert_eq!(base % 16, 0);
 }
+
+/// A seed range that wraps or starts at NULL is dropped, not copied from
+/// outside guest memory; the block itself is still allocated.
+#[test]
+fn template_seed_range_must_be_a_guest_range() {
+    let mut st = state();
+    st.set_tls_template((0xffff_ffc0, 0x40, 0x40));
+    assert_eq!(st.tls_init_image().1, 0, "wrapping seed dropped");
+    st.set_tls_template((0, 0x40, 0x40));
+    assert_eq!(st.tls_init_image().1, 0, "NULL seed dropped");
+    assert_ne!(st.ensure_tls_block(0x40), 0, "block still allocated");
+}
+
+/// An allocation failure is not cached: the next request retries instead of
+/// pinning the thread pointer at NULL for the whole run.
+#[test]
+fn block_allocation_failure_is_not_cached() {
+    let mut tls = super::tls::ThreadLocalStorage::default();
+    tls.set_template((0x2000, 0x10, 0x40));
+    assert_eq!(tls.block(0x40, |_, _| 0), 0, "arena refused");
+    assert_eq!(tls.block(0x40, |_, _| 0x3000), 0x3000, "retry is served");
+    assert_eq!(tls.block(0x40, |_, _| 0), 0x3000, "success is cached");
+}

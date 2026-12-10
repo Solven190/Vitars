@@ -212,6 +212,8 @@ pub struct LoadedModule {
     /// Only the main module's template drives per-thread storage (see
     /// [`LinkedProgram::tls_template`]); a non-main module's is carried here so
     /// the kernel's module query can report it, and its discard is logged.
+    /// `tls_filesz` is the validated seedable length (see `tls_seed_len`), not
+    /// the raw header value: a seed outside the image reports 0.
     pub tls_vaddr: u32,
     pub tls_filesz: u32,
     pub tls_memsz: u32,
@@ -326,6 +328,24 @@ impl LinkedProgram {
 /// Round `v` up to a multiple of `align` (a power of two).
 fn align_up(v: u32, align: u32) -> u32 {
     (v + align - 1) & !(align - 1)
+}
+
+/// The seedable byte count of a module's TLS template: `filesz` clamped to
+/// the block size, and dropped to 0 when the init image is not a range
+/// inside the linked image. The engine copies the seed out of guest memory
+/// at thread instantiation, so a malformed header naming a range outside
+/// the image would copy from outside guest memory (a host panic), not seed
+/// a block. Dropping the seed leaves the block zeroed; the caller logs it once.
+fn tls_seed_len(src: u32, filesz: u32, memsz: u32, image_len: usize) -> u32 {
+    let filesz = filesz.min(memsz);
+    if filesz == 0 {
+        return 0;
+    }
+    let inside = src
+        .checked_sub(IMAGE_BASE)
+        .and_then(|off| (off as usize).checked_add(filesz as usize))
+        .is_some_and(|end| end <= image_len);
+    if inside { filesz } else { 0 }
 }
 
 /// Link `modules` (in load order - shared libraries first, the main executable
@@ -833,10 +853,30 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitaslop_loader::
     // The main executable's TLS template drives per-thread thread-local storage. A
     // shared library's own TLS is reached through the key-based `sceKernelGetTLSAddr`
     // path instead, so only the eboot's static template is needed here.
+    // Each module's seedable TLS length, computed once: the main module's
+    // drives per-thread seeding and every module's is what the kernel query
+    // reports, so both consumers share the one validated value.
+    let tls_seed_lens: Vec<u32> = modules
+        .iter()
+        .map(|m| {
+            let len = tls_seed_len(m.tls_vaddr, m.tls_filesz, m.tls_memsz, image.len());
+            if len == 0 && m.tls_filesz.min(m.tls_memsz) != 0 {
+                tracing::error!(
+                    target: "vitaslop::err",
+                    "link: module {} TLS template seed {:#x}+{} is outside the linked \
+                     image; seed dropped",
+                    m.name,
+                    m.tls_vaddr,
+                    m.tls_filesz.min(m.tls_memsz),
+                );
+            }
+            len
+        })
+        .collect();
     let tls_template = modules
         .last()
         .filter(|m| m.tls_memsz != 0)
-        .map(|m| (m.tls_vaddr, m.tls_filesz.min(m.tls_memsz), m.tls_memsz))
+        .map(|m| (m.tls_vaddr, *tls_seed_lens.last().unwrap_or(&0), m.tls_memsz))
         .unwrap_or((0, 0, 0));
 
     if std::env::var("VITASLOP_DUMP_EXPORTS").is_ok() {
@@ -891,7 +931,8 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitaslop_loader::
     // will actually run at.
     let loaded_modules: Vec<LoadedModule> = modules
         .iter()
-        .map(|m| LoadedModule {
+        .zip(&tls_seed_lens)
+        .map(|(m, &tls_filesz)| LoadedModule {
             name: m.name.clone(),
             module_nid: m.module_nid,
             entry: m.entry,
@@ -901,7 +942,7 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitaslop_loader::
             extab_top: m.extab_top,
             extab_bottom: m.extab_bottom,
             tls_vaddr: m.tls_vaddr,
-            tls_filesz: m.tls_filesz.min(m.tls_memsz),
+            tls_filesz,
             tls_memsz: m.tls_memsz,
             segments: m
                 .segments
@@ -1501,5 +1542,17 @@ mod tests {
         let main = &linked.loaded_modules[1];
         assert_eq!(main.tls_memsz, 32);
         assert_eq!(linked.tls_template.2, 32, "only the main template drives TLS");
+    }
+
+    /// A main-module TLS seed naming a range outside the linked image is
+    /// dropped, not copied from outside guest memory; the block size stays.
+    #[test]
+    fn tls_seed_outside_the_image_is_dropped() {
+        let mut main = synthetic_module("eboot.bin", 32);
+        main.tls_vaddr = IMAGE_BASE + 0x4000_0000;
+        let linked = link(vec![main]).expect("link");
+        assert_eq!(linked.tls_template.1, 0, "seed dropped");
+        assert_eq!(linked.tls_template.2, 32, "block size kept");
+        assert_eq!(linked.loaded_modules[0].tls_filesz, 0);
     }
 }
