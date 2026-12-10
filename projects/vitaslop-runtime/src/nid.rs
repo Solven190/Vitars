@@ -479,6 +479,12 @@ pub mod libkernel {
     pub const CLIB_STRCMP: u32 = 0xA2FB_4D9D;
     pub const CLIB_STRRCHR: u32 = 0x6E72_8AAE;
     pub const CLIB_STRNCASECMP: u32 = 0xB54C_0BE4;
+    pub const CLIB_STRNCAT: u32 = 0xA37E_6383;
+    pub const CLIB_STRCHR: u32 = 0x6140_76B7;
+    pub const CLIB_STRSTR: u32 = 0xE265_498B;
+    pub const CLIB_MEMCHR: u32 = 0x407D_6153;
+    pub const CLIB_TOLOWER: u32 = 0x4C54_71BC;
+    pub const CLIB_TOUPPER: u32 = 0xB033_5388;
     // clib memory spaces: a general allocator over a block of the title's own memory.
     pub const CLIB_MSPACE_CREATE: u32 = 0x3B9E_301A;
     pub const CLIB_MSPACE_DESTROY: u32 = 0xAE1A_21EC;
@@ -2712,6 +2718,12 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::CLIB_STRCMP => "sceClibStrcmp",
         lk::CLIB_STRRCHR => "sceClibStrrchr",
         lk::CLIB_STRNCASECMP => "sceClibStrncasecmp",
+        lk::CLIB_STRNCAT => "sceClibStrncat",
+        lk::CLIB_STRCHR => "sceClibStrchr",
+        lk::CLIB_STRSTR => "sceClibStrstr",
+        lk::CLIB_MEMCHR => "sceClibMemchr",
+        lk::CLIB_TOLOWER => "sceClibTolower",
+        lk::CLIB_TOUPPER => "sceClibToupper",
         lk::CLIB_MSPACE_CREATE => "sceClibMspaceCreate",
         lk::CLIB_MSPACE_DESTROY => "sceClibMspaceDestroy",
         lk::CLIB_MSPACE_MALLOC => "sceClibMspaceMalloc",

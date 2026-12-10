@@ -1425,6 +1425,79 @@ pub(super) fn clib_strncasecmp(ctx: &mut GuestCtx, a: Ptr, b: Ptr, n: u32) -> i3
     result
 }
 
+/// char *sceClibStrncat(char *dst, const char *src, SceSize len)
+/// Append at most `len` bytes of `src`, then a terminator; returns `dst`.
+#[hostcall]
+pub(super) fn clib_strncat(ctx: &mut GuestCtx, dst: Ptr, src: Ptr, len: u32) -> Ptr {
+    let dst_len = read_cstr_bytes(ctx, dst.addr()).len();
+    let src_bytes = ctx.read_bytes(src.addr(), len as usize);
+    let take = src_bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(src_bytes.len());
+    let mut out = src_bytes[..take].to_vec();
+    out.push(0);
+    ctx.write_bytes(dst.addr() + dst_len as u32, &out);
+    dst
+}
+
+/// char *sceClibStrchr(const char *s, int ch)
+/// The FIRST occurrence of `ch` in `s`, or NULL; the terminator is searchable.
+#[hostcall]
+pub(super) fn clib_strchr(ctx: &mut GuestCtx, s: Ptr, c: i32) -> Ptr {
+    let bytes = read_cstr_bytes(ctx, s.addr());
+    let needle = c as u8;
+    match needle {
+        0 => Ptr(s.addr() + bytes.len() as u32),
+        _ => match bytes.iter().position(|&b| b == needle) {
+            Some(i) => Ptr(s.addr() + i as u32),
+            None => Ptr(0),
+        },
+    }
+}
+
+/// char *sceClibStrstr(const char *s1, const char *s2)
+/// The first occurrence of `s2` in `s1`, or NULL; an empty `s2` matches at once.
+#[hostcall]
+pub(super) fn clib_strstr(ctx: &mut GuestCtx, s1: Ptr, s2: Ptr) -> Ptr {
+    let haystack = read_cstr_bytes(ctx, s1.addr());
+    let needle = read_cstr_bytes(ctx, s2.addr());
+    if needle.is_empty() {
+        s1
+    } else {
+        match haystack
+            .windows(needle.len())
+            .position(|window| window == needle.as_slice())
+        {
+            Some(i) => Ptr(s1.addr() + i as u32),
+            None => Ptr(0),
+        }
+    }
+}
+
+/// void *sceClibMemchr(const void *src, int ch, SceSize len)
+/// The first occurrence of `ch` within `len` raw bytes, or NULL.
+#[hostcall]
+pub(super) fn clib_memchr(ctx: &mut GuestCtx, src: Ptr, c: i32, len: u32) -> Ptr {
+    let bytes = ctx.read_bytes(src.addr(), len as usize);
+    match bytes.iter().position(|&b| b == c as u8) {
+        Some(i) => Ptr(src.addr() + i as u32),
+        None => Ptr(0),
+    }
+}
+
+/// int sceClibTolower(char ch)
+#[hostcall]
+pub(super) fn clib_tolower(_ctx: &mut GuestCtx, ch: i32) -> i32 {
+    (ch as u8).to_ascii_lowercase() as i32
+}
+
+/// int sceClibToupper(char ch)
+#[hostcall]
+pub(super) fn clib_toupper(_ctx: &mut GuestCtx, ch: i32) -> i32 {
+    (ch as u8).to_ascii_uppercase() as i32
+}
+
 // ---------------------------------------------------------------------------
 // sceClibMspace*: a general allocator over a block of the title's OWN memory.
 //
@@ -1709,6 +1782,54 @@ mod atomic_tests {
         assert!(!op(&mut b, AtomicOp::AddAndGet, 32, [WORD + 2, 1, 0]).1);
         assert!(!op(&mut b, AtomicOp::AddAndGet, 16, [WORD + 1, 1, 0]).1);
         assert!(op(&mut b, AtomicOp::AddAndGet, 8, [WORD + 3, 1, 0]).1);
+    }
+}
+
+#[cfg(test)]
+mod clib_search_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn clib_search_and_case_forms_follow_c_semantics() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        b[0x100..0x10a].copy_from_slice(b"AbcaBC\0xyz");
+        b[0x120..0x123].copy_from_slice(b"BC\0");
+        b[0x140..0x141].copy_from_slice(b"\0");
+        b[0x160..0x165].copy_from_slice(b"dst\0\0");
+        b[0x180..0x186].copy_from_slice(b"append");
+        let mut run = |b: &mut [u8], nid: u32, args: [u32; 3]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..3].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(matches!(outcome, SvcOutcome::Continue), "{nid:#010x}");
+            ctx.regs[0]
+        };
+        // sceClibStrchr: first match, terminator, and absence.
+        assert_eq!(run(&mut b, 0x6140_76B7, [0x100, b'c' as u32, 0]), 0x102);
+        assert_eq!(run(&mut b, 0x6140_76B7, [0x100, 0, 0]), 0x106);
+        assert_eq!(run(&mut b, 0x6140_76B7, [0x100, b'z' as u32, 0]), 0);
+        // sceClibStrstr: substring, empty needle, and absence.
+        assert_eq!(run(&mut b, 0xE265_498B, [0x100, 0x120, 0]), 0x104);
+        assert_eq!(run(&mut b, 0xE265_498B, [0x100, 0x140, 0]), 0x100);
+        assert_eq!(run(&mut b, 0xE265_498B, [0x120, 0x100, 0]), 0);
+        // sceClibMemchr searches raw bytes only within the given length.
+        assert_eq!(run(&mut b, 0x407D_6153, [0x100, 0, 10]), 0x106);
+        assert_eq!(run(&mut b, 0x407D_6153, [0x100, b'x' as u32, 6]), 0);
+        // sceClibStrncat appends at most len bytes and always terminates.
+        assert_eq!(run(&mut b, 0xA37E_6383, [0x160, 0x180, 3]), 0x160);
+        assert_eq!(&b[0x160..0x168], b"dstapp\0\0");
+        // sceClibTolower / sceClibToupper fold ASCII and leave other bytes alone.
+        assert_eq!(run(&mut b, 0x4C54_71BC, [b'Q' as u32, 0, 0]), b'q' as u32);
+        assert_eq!(run(&mut b, 0xB033_5388, [b'q' as u32, 0, 0]), b'Q' as u32);
+        assert_eq!(run(&mut b, 0x4C54_71BC, [0xC3, 0, 0]), 0xC3);
+        assert_eq!(run(&mut b, 0xB033_5388, [b'7' as u32, 0, 0]), b'7' as u32);
     }
 }
 
