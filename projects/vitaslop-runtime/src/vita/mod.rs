@@ -1693,7 +1693,7 @@ fn dispatch_inner(
         sync_nid::POLL_SEMA => cont!(sync::poll_sema(ctx, st)),
         sync_nid::DELETE_SEMA => cont!(sync::delete_sema(ctx, st)),
         sync_nid::CREATE_COND => cont!(sync::create_cond(ctx, st)),
-        sync_nid::WAIT_COND => sync::wait_cond(ctx, st),
+        sync_nid::WAIT_COND | sync_nid::WAIT_COND_CB => sync::wait_cond(ctx, st),
         sync_nid::SIGNAL_COND => cont!(sync::signal_cond(ctx, st, false)),
         sync_nid::SIGNAL_COND_ALL => cont!(sync::signal_cond(ctx, st, true)),
         sync_nid::SIGNAL_COND_TO => cont!(sync::signal_cond_to(ctx, st)),
@@ -1789,8 +1789,12 @@ fn dispatch_inner(
         cd_nid::UNREGISTER_COREDUMP_HANDLER => cont!(services::coredump::unregister_coredump_handler(ctx, st)),
         cd_nid::WRITE_USER_DATA => cont!(services::coredump::write_user_data(ctx, st)),
         lk_nid::GET_RW_LOCK_INFO => cont!(sync::get_rwlock_info(ctx, st)),
-        lk_nid::SEND_MSG_PIPE | lk_nid::TRY_SEND_MSG_PIPE => cont!(libkernel::msg_pipe_send(ctx, st)),
-        lk_nid::RECEIVE_MSG_PIPE => libkernel::msg_pipe_receive(ctx, st, false),
+        lk_nid::SEND_MSG_PIPE | lk_nid::SEND_MSG_PIPE_CB | lk_nid::TRY_SEND_MSG_PIPE => {
+            cont!(libkernel::msg_pipe_send(ctx, st))
+        }
+        lk_nid::RECEIVE_MSG_PIPE | lk_nid::RECEIVE_MSG_PIPE_CB => {
+            libkernel::msg_pipe_receive(ctx, st, false)
+        }
         lk_nid::TRY_RECEIVE_MSG_PIPE => libkernel::msg_pipe_receive(ctx, st, true),
         lk_nid::GET_THREAD_TLS_ADDR => cont!(libkernel::get_thread_tls_addr(ctx, st)),
         lk_nid::GET_RANDOM_NUMBER => cont!(libkernel::get_random_number(ctx, st)),

@@ -492,7 +492,9 @@ pub mod libkernel {
     // Message pipes: a byte FIFO between threads.
     pub const CREATE_MSG_PIPE: u32 = 0x0A10_C1C8;
     pub const SEND_MSG_PIPE: u32 = 0x0CA7_1EA2;
+    pub const SEND_MSG_PIPE_CB: u32 = 0xA5CA_74AC;
     pub const RECEIVE_MSG_PIPE: u32 = 0x4E81_DD5C;
+    pub const RECEIVE_MSG_PIPE_CB: u32 = 0x33AF_829B;
     pub const TRY_SEND_MSG_PIPE: u32 = 0xDFC6_70E0;
     pub const TRY_RECEIVE_MSG_PIPE: u32 = 0x5615_B006;
     /// `sceKernelGetMsgPipeInfo`: a message pipe's creation and live state.
@@ -2266,6 +2268,7 @@ pub mod sync {
     // Condition variables (SceLibKernel create/wait + SceThreadmgr signal/delete).
     pub const CREATE_COND: u32 = 0x5057_2FDA;
     pub const WAIT_COND: u32 = 0xC88D_44AD;
+    pub const WAIT_COND_CB: u32 = 0x4CE4_2CE2;
     pub const SIGNAL_COND: u32 = 0x6ED2_E2DC;
     pub const SIGNAL_COND_ALL: u32 = 0xC2E7_AC22;
     pub const SIGNAL_COND_TO: u32 = 0x1269_F4EC;
@@ -2707,7 +2710,9 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::GET_EVENT_FLAG_INFO => "sceKernelGetEventFlagInfo",
         lk::CREATE_MSG_PIPE => "sceKernelCreateMsgPipe",
         lk::SEND_MSG_PIPE => "sceKernelSendMsgPipe",
+        lk::SEND_MSG_PIPE_CB => "sceKernelSendMsgPipeCB",
         lk::RECEIVE_MSG_PIPE => "sceKernelReceiveMsgPipe",
+        lk::RECEIVE_MSG_PIPE_CB => "sceKernelReceiveMsgPipeCB",
         lk::TRY_SEND_MSG_PIPE => "sceKernelTrySendMsgPipe",
         lk::TRY_RECEIVE_MSG_PIPE => "sceKernelTryReceiveMsgPipe",
         lk::GET_MSG_PIPE_INFO => "sceKernelGetMsgPipeInfo",
@@ -3390,6 +3395,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sy::GET_SYSTEM_TIME_WIDE => "sceKernelGetSystemTimeWide",
         sy::CREATE_COND => "sceKernelCreateCond",
         sy::WAIT_COND => "sceKernelWaitCond",
+        sy::WAIT_COND_CB => "sceKernelWaitCondCB",
         sy::SIGNAL_COND => "sceKernelSignalCond",
         sy::SIGNAL_COND_ALL => "sceKernelSignalCondAll",
         sy::SIGNAL_COND_TO => "sceKernelSignalCondTo",

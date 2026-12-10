@@ -2328,6 +2328,47 @@ mod zero_timeout_tests {
         }
     }
 
+    /// The callback spelling of the cond wait is the same wait: a live cond
+    /// polls with WAIT_TIMEOUT, unknown and deleted ids are refused.
+    #[test]
+    fn waiting_on_a_cond_with_callbacks_is_the_same_wait() {
+        // First call through dispatch with the raw NID: unhandled before this batch.
+        with(|ctx, st| {
+            let mutex = st.create_mutex(ctx, "m", 0, 0);
+            let id = st.create_cond("", 0, mutex);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = TIMEOUT_PTR;
+            assert!(matches!(
+                super::super::dispatch(0, 0x4CE4_2CE2, ctx, st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+        });
+        with(|ctx, st| {
+            ctx.regs[0] = 0x7777;
+            ctx.regs[1] = 0;
+            assert!(matches!(
+                super::super::dispatch(0, 0x4CE4_2CE2, ctx, st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
+        });
+        with(|ctx, st| {
+            let mutex = st.create_mutex(ctx, "m", 0, 0);
+            let id = st.create_cond("", 0, mutex);
+            ctx.regs[0] = id as u32;
+            delete_cond(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0;
+            assert!(matches!(
+                super::super::dispatch(0, 0x4CE4_2CE2, ctx, st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
+        });
+    }
+
     /// Cancelling a mutex releases its parked lockers with WAIT_CANCEL and resets
     /// the lock to the caller's count; refusals write nothing and leave it untouched.
     #[test]

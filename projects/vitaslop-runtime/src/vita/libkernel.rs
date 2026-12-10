@@ -1733,6 +1733,45 @@ mod msg_pipe_tests {
         );
     }
 
+    /// The callback spellings of send/receive move the same bytes through
+    /// the same pipe; unknown ids refuse with the msg-pipe family error.
+    #[test]
+    fn msg_pipe_callback_spellings_move_the_same_bytes() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        let mut b = vec![0u8; 0x400];
+        let uid = call(&mut st, &mut b, msg_pipe_create, &[0, 0, 0, 0x100]) as i32;
+        b[0x200..0x203].copy_from_slice(&[9u8, 8, 7]);
+        // Stack args: result pointer at [sp], timeout pointer at [sp + 4].
+        let dispatch6 = |st: &mut VitaState, b: &mut [u8], nid: u32, args: [u32; 4]| {
+            b[0x300..0x304].copy_from_slice(&0x210u32.to_le_bytes());
+            b[0x304..0x308].copy_from_slice(&0u32.to_le_bytes());
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            regs[13] = 0x300;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, st);
+            (outcome, ctx.regs[0])
+        };
+        // First call through dispatch with the raw NID: unhandled before this batch.
+        let (outcome, ret) = dispatch6(&mut st, &mut b, 0xA5CA_74AC, [uid as u32, 0x200, 3, 0]);
+        assert!(matches!(outcome, SvcOutcome::Continue));
+        assert_eq!(ret, 0);
+        assert_eq!(u32::from_le_bytes(b[0x210..0x214].try_into().unwrap()), 3);
+        let (outcome, ret) = dispatch6(&mut st, &mut b, 0x33AF_829B, [uid as u32, 0x220, 3, 0]);
+        assert!(matches!(outcome, SvcOutcome::Continue));
+        assert_eq!(ret, 0);
+        assert_eq!(&b[0x220..0x223], &[9u8, 8, 7]);
+        assert_eq!(u32::from_le_bytes(b[0x210..0x214].try_into().unwrap()), 3);
+        for nid in [0xA5CA_74ACu32, 0x33AF_829B] {
+            let (outcome, ret) = dispatch6(&mut st, &mut b, nid, [0x7777, 0x200, 3, 0]);
+            assert!(matches!(outcome, SvcOutcome::Continue));
+            assert_eq!(ret, SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID);
+        }
+    }
+
     /// A cancel wakes each parked receiver with WAIT_CANCEL, counts them (and the senders,
     /// which never park), and empties the pipe; a delete wakes the rest with WAIT_DELETE.
     #[test]
