@@ -201,6 +201,8 @@ pub const SCE_KERNEL_ERROR_WAIT_TIMEOUT: u32 = 0x8002_8005;
 /// `SCE_KERNEL_ERROR_WAIT_DELETE` (vitasdk `psp2/kernel/error.h`): the object a parked thread
 /// waited on was deleted under it.
 pub const SCE_KERNEL_ERROR_WAIT_DELETE: u32 = 0x8002_8006;
+/// The pattern bit a fired timer event reports to `sceKernelWaitEvent`.
+pub const TIMER_EVENT_PATTERN: u32 = 0x0000_8000;
 
 /// `SCE_KERNEL_ERROR_NOT_DORMANT` - a thread operation that requires the thread to be
 /// stopped was asked of a running one.
@@ -766,6 +768,8 @@ pub enum IdleKind {
     MsgPipe,
     /// A timed `sceKernelLockReadRWLock` / `sceKernelLockWriteRWLock`.
     RwLock,
+    /// A `sceKernelWaitEvent` parked on an armed timer event.
+    Timer,
 }
 
 impl IdleKind {
@@ -780,6 +784,7 @@ impl IdleKind {
             IdleKind::Mutex => "mutex",
             IdleKind::MsgPipe => "msgpipe",
             IdleKind::RwLock => "rwlock",
+            IdleKind::Timer => "timer",
         }
     }
 }

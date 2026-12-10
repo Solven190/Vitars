@@ -2827,6 +2827,12 @@ fn dispatch_inner(
         lk_nid::SET_TIMER_TIME => cont!(sync::set_timer_time(ctx, st)),
         lk_nid::GET_TIMER_BASE => cont!(sync::get_timer_base(ctx, st)),
         lk_nid::CANCEL_TIMER => cont!(sync::cancel_timer(ctx, st)),
+        lk_nid::SET_TIMER_EVENT | tm_nid::SET_TIMER_EVENT => {
+            cont!(sync::set_timer_event(ctx, st))
+        }
+        lk_nid::GET_TIMER_EVENT_REMAINING_TIME | tm_nid::GET_TIMER_EVENT_REMAINING_TIME => {
+            cont!(sync::get_timer_event_remaining_time(ctx, st))
+        }
         sync_nid::OPEN_SEMA => cont!(sync::open_sema(ctx, st)),
         tm_nid::CHANGE_THREAD_PRIORITY => cont!(threadmgr::change_thread_priority(ctx, st)),
         tm_nid::CHANGE_THREAD_PRIORITY2 => cont!(threadmgr::change_thread_priority2(ctx, st)),

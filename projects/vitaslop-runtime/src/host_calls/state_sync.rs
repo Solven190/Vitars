@@ -676,6 +676,10 @@ impl VitaState {
     /// Destroy event flag `uid`, releasing its parked waiters with WAIT_DELETE.
     /// `false` for an unknown uid.
     pub fn delete_event_flag(&mut self, uid: i32) -> bool {
+        // A timer shares the pattern storage but is its own family.
+        if self.timer_exists(uid) {
+            return false;
+        }
         let mut cx = sched!(self);
         self.sync.delete_event_flag(&mut cx, uid)
     }
@@ -683,6 +687,9 @@ impl VitaState {
     /// `sceKernelCancelEventFlag`: release the waiters with WAIT_CANCEL and
     /// set the pattern. `None` when `uid` is not an event flag.
     pub fn cancel_event_flag(&mut self, uid: i32, set_pattern: u32) -> Option<i32> {
+        if self.timer_exists(uid) {
+            return None;
+        }
         let mut cx = sched!(self);
         self.sync.cancel_event_flag(&mut cx, uid, set_pattern)
     }

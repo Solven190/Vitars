@@ -14,7 +14,28 @@ impl VitaState {
     pub fn create_timer(&mut self, name: &str, attr: u32) -> i32 {
         let uid = self.new_uid();
         self.timers.create(uid, name, attr);
+        // A timer is an event object: its pattern record is what WaitEvent parks on.
+        self.sync.create_event_flag(uid, 0);
         uid
+    }
+
+    pub fn timer_exists(&self, uid: i32) -> bool {
+        self.timers.exists(uid)
+    }
+
+    /// The event-flag wait mode a timer's wait uses, or `None` if `uid` is no timer.
+    pub fn timer_event_mode(&self, uid: i32) -> Option<u32> {
+        // OR wait, plus clear-on-match when created with the auto-reset attr bit.
+        const EVF_WAITOR: u32 = 1;
+        const EVF_WAITCLEAR: u32 = 2;
+        self.timers.exists(uid).then(|| {
+            EVF_WAITOR
+                | if self.timers.attr(uid) & Self::SIMPLE_EVENT_AUTO_RESET != 0 {
+                    EVF_WAITCLEAR
+                } else {
+                    0
+                }
+        })
     }
 
     /// The SceUID of an existing timer with this name, for `sceKernelOpenTimer`.
@@ -50,10 +71,72 @@ impl VitaState {
         self.timers.set_time_us(uid, us, self.virtual_us)
     }
 
-    /// Forget a timer (`sceKernelDeleteTimer`). Returns whether it existed.
-    #[inline]
+    /// Forget a timer (`sceKernelDeleteTimer`), releasing its waiters with
+    /// WAIT_DELETE. Returns whether it existed.
     pub fn timer_delete(&mut self, uid: i32) -> bool {
-        self.timers.delete(uid)
+        if !self.timers.delete(uid) {
+            return false;
+        }
+        self.sync.drop_event_record(uid);
+        let mut cx = sched!(self);
+        self.sync
+            .release_evf_waiters(&mut cx, uid, SCE_KERNEL_ERROR_WAIT_DELETE);
+        true
+    }
+
+    /// Arm a timer event; see `KernelTimers::set_event`.
+    pub fn timer_set_event(
+        &mut self,
+        uid: i32,
+        pulse: bool,
+        interval: u64,
+        repeat: bool,
+    ) -> Option<()> {
+        self.timers
+            .set_event(uid, pulse, interval, repeat, self.virtual_us)
+    }
+
+    /// Remaining counts before the armed event; outer `None` is an unknown uid.
+    pub fn timer_event_remaining(&self, uid: i32) -> Option<Option<u64>> {
+        self.timers.event_remaining(uid, self.virtual_us)
+    }
+
+    /// Disarm the event and release its waiters with WAIT_CANCEL, returning how
+    /// many were released. `None` for an unknown uid.
+    pub fn timer_cancel(&mut self, uid: i32) -> Option<usize> {
+        self.timers.cancel_event(uid)?;
+        let mut cx = sched!(self);
+        Some(
+            self.sync
+                .release_evf_waiters(&mut cx, uid, sync::SCE_KERNEL_ERROR_WAIT_CANCEL),
+        )
+    }
+
+    /// Fire every timer event whose schedule the clock has reached.
+    pub fn pump_timer_events(&mut self) {
+        for (uid, pulse) in self.timers.due_events(self.virtual_us) {
+            let mut cx = sched!(self);
+            if pulse {
+                self.sync.event_pulse_wake(&mut cx, uid, TIMER_EVENT_PATTERN);
+            } else {
+                self.sync.event_set_wake(&mut cx, uid, TIMER_EVENT_PATTERN);
+            }
+        }
+    }
+
+    /// Earliest armed timer-event deadline with a parked waiter: `(deadline, thid)`.
+    pub fn timer_event_deadline(&self) -> Option<(u64, i32)> {
+        self.timers
+            .event_deadlines(self.virtual_us)
+            .into_iter()
+            .filter_map(|(deadline, uid)| {
+                self.sync.evf_first_waiter(uid).map(|thid| (deadline, thid))
+            })
+            .min_by_key(|&(d, _)| d)
+    }
+
+    pub fn timer_waiter_count(&self, uid: i32) -> u32 {
+        self.sync.evf_waiter_count(uid)
     }
 
     /// The guest's name for a timer, for reports.
@@ -76,7 +159,11 @@ impl VitaState {
 
     // Timer info fields
     #[inline]
-    pub fn timer_info(&self, uid: i32) -> Option<(&str, u32, bool, u64, u64)> {
+    #[allow(clippy::type_complexity)]
+    pub fn timer_info(
+        &self,
+        uid: i32,
+    ) -> Option<(&str, u32, bool, u64, u64, u64, u64, bool, bool)> {
         self.timers.info(uid, self.virtual_us)
     }
 

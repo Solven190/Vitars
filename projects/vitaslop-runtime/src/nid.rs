@@ -553,6 +553,10 @@ pub mod libkernel {
     pub const SET_TIMER_TIME: u32 = 0xFFAD_717F;
     pub const GET_TIMER_BASE: u32 = 0x1F59_E04D;
     pub const CANCEL_TIMER: u32 = 0x9CCF_768C;
+    /// `sceKernelSetTimerEvent`: arm a timer event after a relative interval.
+    pub const SET_TIMER_EVENT: u32 = 0x621D_293B;
+    /// `sceKernelGetTimerEventRemainingTime`: counts before the armed event.
+    pub const GET_TIMER_EVENT_REMAINING_TIME: u32 = 0x75B1_EB3E;
     // Per-thread signals (sceKernelSendSignal's counterpart).
     pub const WAIT_SIGNAL: u32 = 0xADCA_94E5;
     // Callback-processing variants of the blocking waits. Same wait, plus a point at
@@ -2086,6 +2090,10 @@ pub mod threadmgr {
     /// built with the SDK imports.
     pub const STOP_TIMER: u32 = 0x869E_9F20;
     pub const DELETE_TIMER: u32 = 0xAB1E_42C4;
+    /// `_sceKernelSetTimerEvent`: the ThreadMgr spelling of the same arm call.
+    pub const SET_TIMER_EVENT: u32 = 0xE2C0_BFEF;
+    /// `_sceKernelGetTimerEventRemainingTime`: the ThreadMgr spelling.
+    pub const GET_TIMER_EVENT_REMAINING_TIME: u32 = 0x215F_D24D;
     /// `int sceKernelCheckCallback(void)`: run the calling thread's pending callbacks.
     /// See `vita::threadmgr::check_callback` for why the honest answer here is "none
     /// were pending" rather than a stub.
@@ -3395,6 +3403,8 @@ pub fn name(func_nid: u32) -> &'static str {
         tm::GET_TIMER_BASE_WIDE => "sceKernelGetTimerBaseWide",
         tm::SET_TIMER_TIME_WIDE => "sceKernelSetTimerTimeWide",
         tm::STOP_TIMER => "sceKernelStopTimer",
+        tm::SET_TIMER_EVENT => "_sceKernelSetTimerEvent",
+        tm::GET_TIMER_EVENT_REMAINING_TIME => "_sceKernelGetTimerEventRemainingTime",
         tm::DELAY_THREAD => "sceKernelDelayThread",
         tm::DELETE_MSG_PIPE => "sceKernelDeleteMsgPipe",
         tm::CLOSE_MSG_PIPE => "sceKernelCloseMsgPipe",
@@ -3978,6 +3988,8 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::SET_TIMER_TIME => "sceKernelSetTimerTime",
         lk::GET_TIMER_BASE => "sceKernelGetTimerBase",
         lk::CANCEL_TIMER => "sceKernelCancelTimer",
+        lk::SET_TIMER_EVENT => "sceKernelSetTimerEvent",
+        lk::GET_TIMER_EVENT_REMAINING_TIME => "sceKernelGetTimerEventRemainingTime",
         lk::WAIT_SIGNAL => "sceKernelWaitSignal",
         lk::WAIT_SEMA_CB => "sceKernelWaitSemaCB",
         lk::WAIT_THREAD_END_CB => "sceKernelWaitThreadEndCB",

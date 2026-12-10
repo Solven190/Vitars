@@ -27,7 +27,7 @@ const SCE_KERNEL_ERROR_WAIT_DELETE_LW_COND: u32 = 0x8002_81C3;
 
 /// `SCE_KERNEL_ERROR_WAIT_CANCEL` (`psp2/kernel/error.h`): a parked wait was
 /// cancelled by its object's cancel call.
-const SCE_KERNEL_ERROR_WAIT_CANCEL: u32 = 0x8002_8007;
+pub(super) const SCE_KERNEL_ERROR_WAIT_CANCEL: u32 = 0x8002_8007;
 
 /// `SCE_KERNEL_ERROR_ILLEGAL_COUNT`: a lock depth a non-recursive mutex cannot hold.
 const SCE_KERNEL_ERROR_ILLEGAL_COUNT: u32 = 0x8002_000F;
@@ -1846,6 +1846,59 @@ impl SyncObjects {
             }
             wake!(cx, w.thid);
         }
+    }
+
+    /// Pulse `bits` on `uid`: release satisfied waiters without leaving the bits set.
+    pub(super) fn event_pulse_wake(&mut self, cx: &mut Sched, uid: i32, bits: u32) {
+        loop {
+            let pattern = self.event_pattern(uid) | bits;
+            let next = self
+                .evf_waiters
+                .iter()
+                .position(|w| w.uid == uid && Self::evf_satisfied(pattern, w.bits, w.mode));
+            let Some(idx) = next else { break };
+            let w = self.evf_waiters.remove(idx);
+            if w.mode & Self::EVF_WAITCLEAR != 0 {
+                self.event_clear(uid, 0);
+            } else if w.mode & Self::EVF_WAITCLEAR_PAT != 0 {
+                self.event_clear(uid, !w.bits);
+            }
+            if w.out_addr != 0 {
+                cx.stat_write(w.out_addr, pattern);
+            }
+            if w.user_data_addr != 0 {
+                cx.stat_write(w.user_data_addr, 0);
+                cx.stat_write(w.user_data_addr + 4, 0);
+            }
+            wake!(cx, w.thid);
+            // A clear-on-match waiter consumes the pulse: one release per firing.
+            if w.mode & (Self::EVF_WAITCLEAR | Self::EVF_WAITCLEAR_PAT) != 0 {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn evf_waiter_count(&self, uid: i32) -> u32 {
+        self.evf_waiters.iter().filter(|w| w.uid == uid).count() as u32
+    }
+
+    pub(super) fn evf_first_waiter(&self, uid: i32) -> Option<i32> {
+        self.evf_waiters.iter().find(|w| w.uid == uid).map(|w| w.thid)
+    }
+
+    /// Release every waiter on `uid` with `code`, returning how many were released.
+    pub(super) fn release_evf_waiters(&mut self, cx: &mut Sched, uid: i32, code: u32) -> usize {
+        let waiters = self.take_evf_waiters(uid);
+        for &thid in &waiters {
+            wake!(cx, thid);
+            cx.resume_code(thid, code);
+        }
+        waiters.len()
+    }
+
+    /// Drop the pattern record for `uid` without touching its waiters.
+    pub(super) fn drop_event_record(&mut self, uid: i32) {
+        self.event_flags.retain(|(u, _)| *u != uid);
     }
 
     pub(super) fn event_clear(&mut self, uid: i32, bits: u32) {

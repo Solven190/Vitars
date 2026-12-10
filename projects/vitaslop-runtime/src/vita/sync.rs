@@ -852,7 +852,7 @@ pub(super) fn set_event_flag(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, bi
         lr = format_args!("{:#010x}", ctx.regs[14]).to_string(),
         "evf set"
     );
-    if !st.evf_exists(id) {
+    if !st.evf_exists(id) || st.timer_exists(id) {
         SCE_KERNEL_ERROR_UNKNOWN_EVF_ID as i32
     } else {
         if st.is_preemptive() {
@@ -875,7 +875,12 @@ const EVENT_FLAG_INFO_BYTES: u32 = 0x38;
 /// declares a shorter struct is not overrun. An unknown uid is `UNKNOWN_EVF_ID`.
 pub(super) fn get_event_flag_info(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
     let (uid, info) = (ctx.arg(0) as i32, ctx.arg(1));
-    let Some((attr, init, current, waiters)) = st.event_flag_info(uid) else {
+    let info_rec = if st.timer_exists(uid) {
+        None
+    } else {
+        st.event_flag_info(uid)
+    };
+    let Some((attr, init, current, waiters)) = info_rec else {
         ctx.ret(SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
         return SvcOutcome::Continue;
     };
@@ -902,7 +907,7 @@ pub(super) fn get_event_flag_info(ctx: &mut GuestCtx, st: &mut VitaState) -> Svc
 /// int sceKernelClearEventFlag(SceUID evid, unsigned int bitPattern)
 #[hostcall]
 pub(super) fn clear_event_flag(st: &mut VitaState, id: i32, bits: u32) -> i32 {
-    if !st.evf_exists(id) {
+    if !st.evf_exists(id) || st.timer_exists(id) {
         SCE_KERNEL_ERROR_UNKNOWN_EVF_ID as i32
     } else {
         st.event_clear(id, bits);
@@ -964,7 +969,7 @@ pub(super) fn wait_event_flag(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutc
     let timeout_ptr = ctx.arg(4);
     // A wait on an event flag that does not exist is not a wait - see
     // [`SCE_KERNEL_ERROR_UNKNOWN_EVF_ID`], which is where the measurement is.
-    if st.is_preemptive() && !st.evf_exists(id) {
+    if st.timer_exists(id) || (st.is_preemptive() && !st.evf_exists(id)) {
         report_wait_on_unknown_evf(id, bits, mode);
         ctx.ret(SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
         return SvcOutcome::Continue;
@@ -1068,7 +1073,7 @@ pub(super) fn set_event(ctx: &mut GuestCtx, st: &mut VitaState) {
 pub(super) fn clear_event(ctx: &mut GuestCtx, st: &mut VitaState) {
     let uid = ctx.arg(0) as i32;
     let keep = ctx.arg(1);
-    if st.simple_event_mode(uid).is_none() {
+    if st.simple_event_mode(uid).is_none() && !st.timer_exists(uid) {
         ctx.ret(SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
         return;
     }
@@ -1082,7 +1087,11 @@ pub(super) fn wait_event(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
     let uid = ctx.arg(0) as i32;
     let bits = ctx.arg(1);
     let (out, user_data, timeout_ptr) = (ctx.arg(2), ctx.arg(3), ctx.arg(4));
-    let Some(mode) = st.simple_event_mode(uid) else {
+    st.pump_timer_events();
+    let Some(mode) = st
+        .simple_event_mode(uid)
+        .or_else(|| st.timer_event_mode(uid))
+    else {
         ctx.ret(SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
         return SvcOutcome::Continue;
     };
@@ -1125,7 +1134,11 @@ pub(super) fn poll_event(ctx: &mut GuestCtx, st: &mut VitaState) {
     let uid = ctx.arg(0) as i32;
     let bits = ctx.arg(1);
     let (out, user_data) = (ctx.arg(2), ctx.arg(3));
-    let Some(mode) = st.simple_event_mode(uid) else {
+    st.pump_timer_events();
+    let Some(mode) = st
+        .simple_event_mode(uid)
+        .or_else(|| st.timer_event_mode(uid))
+    else {
         ctx.ret(SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
         return;
     };
@@ -1203,7 +1216,7 @@ fn do_poll_event_flag(
     mode: u32,
     out: u32,
 ) -> i32 {
-    if !st.evf_exists(id) {
+    if !st.evf_exists(id) || st.timer_exists(id) {
         return SCE_KERNEL_ERROR_UNKNOWN_EVF_ID as i32;
     }
     if !st.is_preemptive() {
@@ -1501,7 +1514,7 @@ pub(super) fn close_sema(st: &mut VitaState, id: i32) -> i32 {
 pub(super) fn close_event_flag(st: &mut VitaState, id: i32) -> i32 {
     // A simple event shares event-flag storage but is its own family.
     close_known(
-        st.evf_exists(id) && st.simple_event_mode(id).is_none(),
+        st.evf_exists(id) && st.simple_event_mode(id).is_none() && !st.timer_exists(id),
         SCE_KERNEL_ERROR_UNKNOWN_EVF_ID,
     )
 }
@@ -1534,12 +1547,12 @@ const SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID: u32 = 0x8002_8241;
 
 // --- virtual timers ---
 //
-// A Vita timer is a stopwatch, not an alarm: create it, start it, read it back. The
+// A Vita timer is a stopwatch and an event object: create it, start it, read it back,
+// or arm an event on it and wait. The
 // titles seen so far use it exactly that way (the one that brought this family in
 // creates one called "System Debug Timer" and reads it for its own profiling), so the
-// counting half is implemented and the EVENT half - `sceKernelSetTimerEvent`, which
-// wakes a thread on a schedule - deliberately is not. Nothing imports it, and a stub
-// that accepted one would be a timer that silently never fires.
+// counting half is implemented and so is the EVENT half: an armed event fires at
+// its logical count and a thread waits on the timer with `sceKernelWaitEvent`.
 //
 // The count is DERIVED from `st.now_us()` rather than ticked, so it is exact under a
 // scheduler that does not run in real time. See `VitaState::timer_time_us`.
@@ -1614,6 +1627,7 @@ pub(super) fn start_timer(_ctx: &mut GuestCtx, st: &mut VitaState, id: i32) -> i
 /// int sceKernelStopTimer(SceUID timerId)
 #[hostcall]
 pub(super) fn stop_timer(_ctx: &mut GuestCtx, st: &mut VitaState, id: i32) -> i32 {
+    st.pump_timer_events();
     match st.timer_stop(id) {
         Some(true) => 0,
         Some(false) => SCE_KERNEL_ERROR_TIMER_STOPPED as i32,
@@ -1654,6 +1668,7 @@ pub(super) fn set_timer_time(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, ti
             let us = u64::from(ctx.read_u32(addr)) | (u64::from(ctx.read_u32(addr + 4)) << 32);
             match st.timer_set_time_us(id, us) {
                 Some(before) => {
+                    st.pump_timer_events();
                     ctx.write_u32(addr, before as u32);
                     ctx.write_u32(addr + 4, (before >> 32) as u32);
                     0
@@ -1674,7 +1689,7 @@ pub(super) fn set_timer_time(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, ti
 pub(super) fn get_timer_base(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, out: Ptr) -> i32 {
     match (out.addr(), st.timer_info(id)) {
         (0, _) => SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID as i32,
-        (addr, Some((_, _, active, base, _))) => {
+        (addr, Some((_, _, active, base, ..))) => {
             let base = if active { base } else { 0 };
             ctx.write_u32(addr, base as u32);
             ctx.write_u32(addr + 4, (base >> 32) as u32);
@@ -1686,16 +1701,16 @@ pub(super) fn get_timer_base(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, ou
 
 /// int sceKernelCancelTimer(SceUID timerId, SceUInt32 *numWaitThreads)
 ///
-/// Disarms a timer event and cancels waits on the timer. No event can be armed
-/// (`sceKernelSetTimerEvent` is unhandled) and no wait on a timer exists, so a
-/// live timer truthfully reports zero canceled waits and keeps counting; the
-/// count pointer is optional. An unknown uid is refused and writes nothing.
+/// Disarms a timer event and cancels waits on the timer, releasing waiters with
+/// WAIT_CANCEL; the timer keeps counting. The count pointer is optional. An
+/// unknown uid is refused and writes nothing.
 #[hostcall]
 pub(super) fn cancel_timer(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, out: Ptr) -> i32 {
-    match st.timer_time_us(id) {
-        Some(_) => {
+    st.pump_timer_events();
+    match st.timer_cancel(id) {
+        Some(waiters) => {
             if out.addr() != 0 {
-                ctx.write_u32(out.addr(), 0);
+                ctx.write_u32(out.addr(), waiters as u32);
             }
             0
         }
@@ -1731,7 +1746,7 @@ pub(super) fn get_timer_time_wide(ctx: &mut GuestCtx, st: &mut VitaState) {
 pub(super) fn get_timer_base_wide(ctx: &mut GuestCtx, st: &mut VitaState) {
     let id = ctx.arg(0) as i32;
     let base = match st.timer_info(id) {
-        Some((_, _, true, base, _)) => base,
+        Some((_, _, true, base, ..)) => base,
         Some(_) => 0,
         None => {
             timer_not_found(st, id, "sceKernelGetTimerBaseWide");
@@ -1751,7 +1766,10 @@ pub(super) fn set_timer_time_wide(ctx: &mut GuestCtx, st: &mut VitaState) {
     let id = ctx.arg(0) as i32;
     let us = u64::from(ctx.arg(2)) | (u64::from(ctx.arg(3)) << 32);
     ctx.regs[0] = match st.timer_set_time_us(id, us) {
-        Some(_) => 0,
+        Some(_) => {
+            st.pump_timer_events();
+            0
+        }
         None => timer_not_found(st, id, "sceKernelSetTimerTimeWide") as u32,
     };
 }
@@ -1795,6 +1813,7 @@ fn note_timer_step(st: &VitaState, id: i32, us: u64) {
 /// int sceKernelDeleteTimer(SceUID timerId)
 #[hostcall]
 pub(super) fn delete_timer(_ctx: &mut GuestCtx, st: &mut VitaState, id: i32) -> i32 {
+    st.pump_timer_events();
     if st.timer_delete(id) {
         0
     } else {
@@ -1807,12 +1826,14 @@ const TIMER_INFO_SIZE: u32 = 0x60;
 
 /// int sceKernelGetTimerInfo(SceUID timerId, SceKernelTimerInfo *info)
 ///
-/// The caller's `size` bounds the copy, as the header states. No timer event is
-/// ever armed here, so schedule, interval, type, repeat and waiter count are 0.
+/// The caller's `size` bounds the copy, as the header states.
 #[hostcall]
 pub(super) fn get_timer_info(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, info: Ptr) -> i32 {
+    st.pump_timer_events();
     match st.timer_info(id) {
-        Some((name, attr, active, base, current)) if info.addr() != 0 => {
+        Some((name, attr, active, base, current, schedule, interval, pulse, repeat))
+            if info.addr() != 0 =>
+        {
             let addr = info.addr();
             let declared = ctx.read_u32(addr);
             let mut bytes = [0u8; TIMER_INFO_SIZE as usize];
@@ -1825,11 +1846,71 @@ pub(super) fn get_timer_info(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, in
             bytes[44..48].copy_from_slice(&(active as u32).to_le_bytes());
             bytes[48..56].copy_from_slice(&base.to_le_bytes());
             bytes[56..64].copy_from_slice(&current.to_le_bytes());
+            bytes[64..72].copy_from_slice(&schedule.to_le_bytes());
+            bytes[72..80].copy_from_slice(&interval.to_le_bytes());
+            bytes[80..84].copy_from_slice(&(pulse as u32).to_le_bytes());
+            bytes[84..88].copy_from_slice(&(repeat as u32).to_le_bytes());
+            bytes[88..92].copy_from_slice(&st.timer_waiter_count(id).to_le_bytes());
             let size = declared.min(TIMER_INFO_SIZE) as usize;
             ctx.write_bytes(addr, &bytes[..size]);
             0
         }
         _ => SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID as i32,
+    }
+}
+
+const SCE_KERNEL_ERROR_ILLEGAL_ADDR: u32 = 0x8002_0006;
+const SCE_KERNEL_ERROR_ILLEGAL_TYPE: u32 = 0x8002_000C;
+
+/// int sceKernelSetTimerEvent(SceUID timerId, SceKernelTimerType type,
+///     const SceKernelSysClock *interval, SceBool repeat)
+///
+/// Arms the event `interval` counts from the current count, replacing any armed
+/// one. A zero interval fires at once while running.
+#[hostcall]
+pub(super) fn set_timer_event(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    id: i32,
+    kind: u32,
+    interval: Ptr,
+    repeat: u32,
+) -> i32 {
+    st.pump_timer_events();
+    match (st.timer_exists(id), interval.addr(), kind) {
+        (false, _, _) => timer_not_found(st, id, "sceKernelSetTimerEvent"),
+        (true, 0, _) => SCE_KERNEL_ERROR_ILLEGAL_ADDR as i32,
+        (true, _, k) if k > 1 => SCE_KERNEL_ERROR_ILLEGAL_TYPE as i32,
+        (true, addr, k) => {
+            let us = u64::from(ctx.read_u32(addr)) | (u64::from(ctx.read_u32(addr + 4)) << 32);
+            st.timer_set_event(id, k == 1, us, repeat != 0);
+            st.pump_timer_events();
+            0
+        }
+    }
+}
+
+/// int sceKernelGetTimerEventRemainingTime(SceUID timerId,
+///     SceKernelSysClock *remainingTime)
+///
+/// Counts before the armed event fires; zero when none is armed.
+#[hostcall]
+pub(super) fn get_timer_event_remaining_time(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    id: i32,
+    out: Ptr,
+) -> i32 {
+    st.pump_timer_events();
+    match (out.addr(), st.timer_event_remaining(id)) {
+        (0, Some(_)) => SCE_KERNEL_ERROR_ILLEGAL_ADDR as i32,
+        (addr, Some(remaining)) => {
+            let remaining = remaining.unwrap_or(0);
+            ctx.write_u32(addr, remaining as u32);
+            ctx.write_u32(addr + 4, (remaining >> 32) as u32);
+            0
+        }
+        (_, None) => timer_not_found(st, id, "sceKernelGetTimerEventRemainingTime"),
     }
 }
 
@@ -3402,7 +3483,7 @@ mod timer_info_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use vitaslop_transpiler::abi::{REG_COUNT, SP};
 
     const INFO: u32 = 0x1000;
 
@@ -3698,6 +3779,198 @@ mod timer_info_tests {
             "a deleted timer is unknown again"
         );
         assert_eq!(word(&bytes), 42);
+    }
+
+
+    #[test]
+    fn timer_event_arms_fires_repeats_pulses_and_cancels() {
+        const INFO: u32 = 0x1000;
+        fn call(
+            bytes: &mut [u8],
+            st: &mut VitaState,
+            nid: u32,
+            regs_in: [u32; 5],
+        ) -> (SvcOutcome, [u32; 5]) {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..5].copy_from_slice(&regs_in);
+            regs[SP] = 0xA00;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            (out, regs[..5].try_into().unwrap())
+        }
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let timer = st.create_timer("t", 0) as u32;
+        let sema = st.create_sema("s", 0, 0, 1) as u32;
+        let mut bytes = vec![0u8; 0x4000];
+        let put = |b: &mut [u8], v: u64| {
+            b[INFO as usize..INFO as usize + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        let get = |b: &[u8]| {
+            u64::from_le_bytes(b[INFO as usize..INFO as usize + 8].try_into().unwrap())
+        };
+        assert_eq!(st.timer_start(timer as i32), Some(false));
+
+        // First call through dispatch with the raw NID: unhandled before this batch.
+        put(&mut bytes, 5_000);
+        let (out, regs) = call(&mut bytes, &mut st, 0x621D_293B, [timer, 0, INFO, 1, 0]);
+        assert!(matches!(out, SvcOutcome::Continue));
+        assert_eq!(regs[0], 0);
+        let (_, regs) = call(&mut bytes, &mut st, 0x75B1_EB3E, [timer, INFO, 0, 0, 0]);
+        assert_eq!(regs[0], 0);
+        assert_eq!(get(&bytes), 5_000, "remaining before firing");
+
+        // Poll before the deadline, then park a waiter on the timer.
+        let (_, regs) = call(&mut bytes, &mut st, 0x241F_3634, [timer, 0x8000, INFO, 0, 0]);
+        assert_eq!(regs[0], SCE_KERNEL_ERROR_EVF_COND);
+        let (out, _) = call(&mut bytes, &mut st, 0x120F_03AF, [timer, 0x8000, INFO, 0, 0]);
+        assert!(matches!(out, SvcOutcome::Block), "wait parks");
+        assert_eq!(
+            st.earliest_lwcond_deadline(),
+            Some(st.now_us() + 5_000),
+            "the armed event is a scheduler deadline"
+        );
+        st.advance_time_to(st.now_us() + 5_000);
+        assert_eq!(st.take_wakes(), vec![1], "the event woke the waiter");
+        let (_, regs) = call(&mut bytes, &mut st, 0x241F_3634, [timer, 0x8000, INFO, 0, 0]);
+        assert_eq!(regs[0], 0, "set-type event leaves the pattern set");
+
+        // Repeat: clear, let two intervals elapse at once, it fires again.
+        let (_, regs) = call(&mut bytes, &mut st, 0x7B2A_4B28, [timer, 0, 0, 0, 0]);
+        assert_eq!(regs[0], 0);
+        st.advance_time_to(st.now_us() + 10_000);
+        let (_, regs) = call(&mut bytes, &mut st, 0x241F_3634, [timer, 0x8000, INFO, 0, 0]);
+        assert_eq!(regs[0], 0, "repeating event fired again");
+        let (_, _) = call(&mut bytes, &mut st, 0x75B1_EB3E, [timer, INFO, 0, 0, 0]);
+        assert!((1..=5_000).contains(&get(&bytes)), "next schedule is ahead");
+
+        // Pulse: wakes the waiter without leaving the pattern set.
+        call(&mut bytes, &mut st, 0x7B2A_4B28, [timer, 0, 0, 0, 0]);
+        put(&mut bytes, 3_000);
+        let (_, regs) = call(&mut bytes, &mut st, 0x621D_293B, [timer, 1, INFO, 0, 0]);
+        assert_eq!(regs[0], 0);
+        st.set_current(2);
+        let (out, _) = call(&mut bytes, &mut st, 0x120F_03AF, [timer, 0x8000, INFO, 0, 0]);
+        assert!(matches!(out, SvcOutcome::Block));
+        st.advance_time_to(st.now_us() + 3_000);
+        assert_eq!(st.take_wakes(), vec![2], "pulse woke the waiter");
+        let (_, regs) = call(&mut bytes, &mut st, 0x241F_3634, [timer, 0x8000, INFO, 0, 0]);
+        assert_eq!(regs[0], SCE_KERNEL_ERROR_EVF_COND, "pulse leaves nothing set");
+
+        // Cancel disarms and releases the waiter with WAIT_CANCEL.
+        put(&mut bytes, 60_000);
+        call(&mut bytes, &mut st, 0x621D_293B, [timer, 0, INFO, 0, 0]);
+        st.set_current(3);
+        let (out, _) = call(&mut bytes, &mut st, 0x120F_03AF, [timer, 0x8000, INFO, 0, 0]);
+        assert!(matches!(out, SvcOutcome::Block));
+        let (_, regs) = call(&mut bytes, &mut st, 0x9CCF_768C, [timer, INFO, 0, 0, 0]);
+        assert_eq!(regs[0], 0);
+        assert_eq!(
+            u32::from_le_bytes(bytes[INFO as usize..INFO as usize + 4].try_into().unwrap()),
+            1,
+            "one waiter cancelled"
+        );
+        assert_eq!(st.take_wakes(), vec![3]);
+        assert_eq!(st.take_resume_code(3), Some(0x8002_8007));
+        call(&mut bytes, &mut st, 0x75B1_EB3E, [timer, INFO, 0, 0, 0]);
+        assert_eq!(get(&bytes), 0, "disarmed");
+
+        // Refusals write nothing and arm nothing.
+        put(&mut bytes, 1_000);
+        for (id, kind, addr) in [(0x7777, 0, INFO), (sema, 0, INFO), (timer, 0, 0), (timer, 2, INFO)] {
+            let (_, regs) = call(&mut bytes, &mut st, 0x621D_293B, [id, kind, addr, 0, 0]);
+            assert_ne!(regs[0], 0, "refused arm id={id:#x} kind={kind}");
+        }
+        let (_, regs) = call(&mut bytes, &mut st, 0x75B1_EB3E, [timer, 0, 0, 0, 0]);
+        assert_ne!(regs[0], 0, "null remaining pointer refused");
+        // A timer is not an event flag.
+        let (_, regs) = call(&mut bytes, &mut st, 0xEC94_DFF7, [timer, 0x8000, 0, 0, 0]);
+        assert_eq!(regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+
+        // Stopped: the schedule pauses with the count.
+        assert_eq!(st.timer_stop(timer as i32), Some(true));
+        put(&mut bytes, 4_000);
+        call(&mut bytes, &mut st, 0x621D_293B, [timer, 0, INFO, 0, 0]);
+        st.advance_time_to(st.now_us() + 100_000);
+        let (_, regs) = call(&mut bytes, &mut st, 0x241F_3634, [timer, 0x8000, INFO, 0, 0]);
+        assert_eq!(regs[0], SCE_KERNEL_ERROR_EVF_COND, "stopped timer does not fire");
+        assert_eq!(st.timer_start(timer as i32), Some(false));
+        st.advance_time_to(st.now_us() + 4_000);
+        let (_, regs) = call(&mut bytes, &mut st, 0x241F_3634, [timer, 0x8000, INFO, 0, 0]);
+        assert_eq!(regs[0], 0, "fires once the count reaches the schedule");
+
+        // Delete releases a waiter with WAIT_DELETE; the uid is unknown after.
+        call(&mut bytes, &mut st, 0x7B2A_4B28, [timer, 0, 0, 0, 0]);
+        put(&mut bytes, 60_000);
+        call(&mut bytes, &mut st, 0x621D_293B, [timer, 0, INFO, 0, 0]);
+        st.set_current(4);
+        let (out, _) = call(&mut bytes, &mut st, 0x120F_03AF, [timer, 0x8000, INFO, 0, 0]);
+        assert!(matches!(out, SvcOutcome::Block));
+        assert!(st.timer_delete(timer as i32));
+        assert_eq!(st.take_wakes(), vec![4]);
+        assert_eq!(st.take_resume_code(4), Some(0x8002_8006));
+        let (_, regs) = call(&mut bytes, &mut st, 0x241F_3634, [timer, 0x8000, INFO, 0, 0]);
+        assert_eq!(regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+    }
+
+
+    #[test]
+    fn timer_event_deadline_and_pulse_auto_reset() {
+        const INFO: u32 = 0x1000;
+        fn call(bytes: &mut [u8], st: &mut VitaState, nid: u32, regs_in: [u32; 4]) -> (SvcOutcome, u32) {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&regs_in);
+            regs[SP] = 0xA00;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            (out, regs[0])
+        }
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let mut bytes = vec![0u8; 0x4000];
+        let put = |b: &mut [u8], v: u64| {
+            b[INFO as usize..INFO as usize + 8].copy_from_slice(&v.to_le_bytes());
+        };
+
+        // The earliest armed timer has no waiter; the later one's deadline must
+        // still reach the scheduler.
+        let early = st.create_timer("early", 0);
+        let late = st.create_timer("late", 0);
+        assert_eq!(st.timer_start(early), Some(false));
+        assert_eq!(st.timer_start(late), Some(false));
+        put(&mut bytes, 1_000);
+        call(&mut bytes, &mut st, 0x621D_293B, [early as u32, 0, INFO, 0]);
+        put(&mut bytes, 9_000);
+        call(&mut bytes, &mut st, 0x621D_293B, [late as u32, 0, INFO, 0]);
+        let (out, _) = call(&mut bytes, &mut st, 0x120F_03AF, [late as u32, 0x8000, INFO, 0]);
+        assert!(matches!(out, SvcOutcome::Block));
+        assert_eq!(st.earliest_lwcond_deadline(), Some(st.now_us() + 9_000));
+
+        // Exact refusal codes from psp2/kernel/error.h.
+        let (_, r) = call(&mut bytes, &mut st, 0x621D_293B, [late as u32, 0, 0, 0]);
+        assert_eq!(r, 0x8002_0006, "ILLEGAL_ADDR");
+        put(&mut bytes, 1_000);
+        let (_, r) = call(&mut bytes, &mut st, 0x621D_293B, [late as u32, 2, INFO, 0]);
+        assert_eq!(r, 0x8002_000C, "ILLEGAL_TYPE");
+
+        // Pulse on an auto-reset timer releases one waiter, not every waiter.
+        let auto = st.create_timer("auto", 0x100);
+        assert_eq!(st.timer_start(auto), Some(false));
+        put(&mut bytes, 2_000);
+        call(&mut bytes, &mut st, 0x621D_293B, [auto as u32, 1, INFO, 0]);
+        for thid in [2, 3] {
+            st.set_current(thid);
+            let (out, _) = call(&mut bytes, &mut st, 0x120F_03AF, [auto as u32, 0x8000, INFO, 0]);
+            assert!(matches!(out, SvcOutcome::Block));
+        }
+        st.advance_time_to(st.now_us() + 2_000);
+        assert_eq!(st.take_wakes(), vec![2], "one pulse, one waiter");
     }
 
     #[test]

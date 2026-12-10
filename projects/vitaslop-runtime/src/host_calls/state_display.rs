@@ -711,7 +711,27 @@ impl VitaState {
                 },
             )
         });
-        self.sync.earliest_deadline_owner(sleepers)
+        let sync_earliest = self.sync.earliest_deadline_owner(sleepers);
+        // An armed timer event with a parked waiter is a deadline like any other:
+        // omitted, the scheduler would never jump the clock to fire it.
+        match (sync_earliest, self.timer_event_deadline()) {
+            (Some(a), Some((d, thid))) if d < a.0 => Some((
+                d,
+                IdleOwner {
+                    kind: IdleKind::Timer,
+                    thid,
+                },
+            )),
+            (Some(a), _) => Some(a),
+            (None, Some((d, thid))) => Some((
+                d,
+                IdleOwner {
+                    kind: IdleKind::Timer,
+                    thid,
+                },
+            )),
+            (None, None) => None,
+        }
     }
 
     /// Where the idle-path clock time went, as `(owner, microseconds, jumps)`, largest first.
@@ -796,6 +816,8 @@ impl VitaState {
         self.clock_source = ClockSource::Idle;
         self.virtual_us = self.virtual_us.max(to_us);
         let now = self.virtual_us;
+        // Timer events fire at their deadline, before timed waits expire at it.
+        self.pump_timer_events();
         // Every wake pushed below is released by TIME - see `take_timeout_wakes`.
         let wakes_before = self.pending_wakes.len();
         // The sync objects' timed waits expire in two halves with the pure sleeps between
