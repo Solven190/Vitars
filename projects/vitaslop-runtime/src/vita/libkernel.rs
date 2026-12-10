@@ -1489,6 +1489,80 @@ pub(super) fn clib_strlcat(ctx: &mut GuestCtx, dst: Ptr, src: Ptr, size: u32) ->
     (dst_len + bytes.len()) as u32
 }
 
+/// Parse a signed 64-bit integer; overflow saturates and no conversion leaves `endptr` at `str`.
+pub(super) fn clib_strtoll(ctx: &mut GuestCtx, _st: &mut VitaState) -> SvcOutcome {
+    let (str_addr, endptr, base_arg) = (ctx.arg(0), ctx.arg(1), ctx.arg(2) as i32);
+    let bytes = read_cstr_bytes(ctx, str_addr);
+    let mut value = 0i64;
+    let mut end = str_addr;
+    if base_arg == 0 || (2..=36).contains(&base_arg) {
+        let mut i = 0;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t'..=b'\r') {
+            i += 1;
+        }
+        let negative = i < bytes.len() && bytes[i] == b'-';
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let digit = |b: u8| match b {
+            b'0'..=b'9' => Some((b - b'0') as u64),
+            b'a'..=b'z' => Some((b - b'a' + 10) as u64),
+            b'A'..=b'Z' => Some((b - b'A' + 10) as u64),
+            _ => None,
+        };
+        let mut base = base_arg as u64;
+        if (base == 0 || base == 16)
+            && bytes.get(i) == Some(&b'0')
+            && matches!(bytes.get(i + 1), Some(b'x' | b'X'))
+            && bytes.get(i + 2).is_some_and(|&b| digit(b).is_some_and(|d| d < 16))
+        {
+            base = 16;
+            i += 2;
+        } else if base == 0 {
+            base = if bytes.get(i) == Some(&b'0') { 8 } else { 10 };
+        }
+        let limit = if negative {
+            1u64 << 63
+        } else {
+            i64::MAX as u64
+        };
+        let (mut magnitude, mut overflow, mut any) = (0u64, false, false);
+        while i < bytes.len() {
+            let Some(d) = digit(bytes[i]).filter(|&d| d < base) else {
+                break;
+            };
+            any = true;
+            if !overflow {
+                match magnitude
+                    .checked_mul(base)
+                    .and_then(|m| m.checked_add(d))
+                    .filter(|&m| m <= limit)
+                {
+                    Some(m) => magnitude = m,
+                    None => overflow = true,
+                }
+            }
+            i += 1;
+        }
+        if any {
+            end = str_addr + i as u32;
+            value = if overflow {
+                if negative { i64::MIN } else { i64::MAX }
+            } else if negative {
+                (magnitude as i64).wrapping_neg()
+            } else {
+                magnitude as i64
+            };
+        }
+    }
+    if endptr != 0 {
+        ctx.write_u32(endptr, end);
+    }
+    ctx.regs[0] = value as u32;
+    ctx.regs[1] = (value >> 32) as u32;
+    SvcOutcome::Continue
+}
+
 /// char *sceClibStrchr(const char *s, int ch)
 /// The FIRST occurrence of `ch` in `s`, or NULL; the terminator is searchable.
 #[hostcall]
@@ -2099,6 +2173,57 @@ mod clib_strl_tests {
         assert_eq!(&b[0x140..0x147], b"abcab\0\xee");
         assert_eq!(run(&mut b, 0x70CB_C2D5, [0x180, 0x100, 4]), 11);
         assert_eq!(&b[0x180..0x184], b"abcd");
+    }
+}
+
+#[cfg(test)]
+mod clib_strtoll_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn strtoll_parses_bases_signs_and_saturates() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        let put = |b: &mut [u8], at: usize, s: &[u8]| {
+            b[at..at + s.len()].copy_from_slice(s);
+            b[at + s.len()] = 0;
+        };
+        put(&mut b, 0x100, b"  -0x1Fz");
+        put(&mut b, 0x140, b"9223372036854775808");
+        put(&mut b, 0x180, b"-9223372036854775809");
+        put(&mut b, 0x1c0, b"  +1012");
+        put(&mut b, 0x200, b"xyz");
+        put(&mut b, 0x240, b"010");
+        put(&mut b, 0x280, b"0x");
+        let mut run = |b: &mut [u8], args: [u32; 3]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..3].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, 0x2E58_1B88, &mut ctx, &mut st);
+            assert!(matches!(outcome, SvcOutcome::Continue));
+            ((ctx.regs[1] as u64) << 32 | ctx.regs[0] as u64) as i64
+        };
+        let end = |b: &[u8]| u32::from_le_bytes(b[0x300..0x304].try_into().unwrap());
+        assert_eq!(run(&mut b, [0x100, 0x300, 0]), -31);
+        assert_eq!(end(&b), 0x107);
+        assert_eq!(run(&mut b, [0x140, 0x300, 10]), i64::MAX);
+        assert_eq!(end(&b), 0x153);
+        assert_eq!(run(&mut b, [0x180, 0x300, 10]), i64::MIN);
+        assert_eq!(end(&b), 0x194);
+        assert_eq!(run(&mut b, [0x1c0, 0x300, 2]), 5);
+        assert_eq!(end(&b), 0x1c6);
+        assert_eq!(run(&mut b, [0x200, 0x300, 10]), 0);
+        assert_eq!(end(&b), 0x200);
+        assert_eq!(run(&mut b, [0x240, 0, 0]), 8);
+        assert_eq!(run(&mut b, [0x280, 0x300, 0]), 0);
+        assert_eq!(end(&b), 0x281);
+        assert_eq!(run(&mut b, [0x240, 0x300, 1]), 0);
+        assert_eq!(end(&b), 0x240);
     }
 }
 
