@@ -6497,11 +6497,22 @@ fn emit_mul_ixc32(f: &mut Body, rn: u8, rm: u8) {
     emit_ixc_or(f);
 }
 
-/// Push D`n` rescaled to exponent zero, keeping sign and mantissa. The
-/// two-product error is zero for the rescaled operands exactly when it is
+/// Push the raw f64 bits of D`n`, or of the i64 scratch local for `None`
+/// (a computed quotient or root staged there by the flag code).
+fn emit_d_bits_src(f: &mut Body, src: Option<u8>) {
+    match src {
+        Some(n) => get_d_bits(f, n),
+        None => {
+            f.instruction(&W::LocalGet(L_D64));
+        }
+    }
+}
+
+/// Push an f64 operand rescaled to exponent zero, keeping sign and mantissa.
+/// The two-product error is zero for the rescaled operands exactly when it is
 /// zero for the originals, and splitting cannot overflow.
-fn emit_scaled64(f: &mut Body, n: u8) {
-    get_d_bits(f, n);
+fn emit_scaled64(f: &mut Body, src: Option<u8>) {
+    emit_d_bits_src(f, src);
     f.instruction(&W::I64Const(0x800f_ffff_ffff_ffffu64 as i64));
     f.instruction(&W::I64And);
     f.instruction(&W::I64Const(0x3ff0_0000_0000_0000));
@@ -6509,24 +6520,73 @@ fn emit_scaled64(f: &mut Body, n: u8) {
     f.instruction(&W::F64ReinterpretI64);
 }
 
-/// Push the high half of D`n` under Dekker splitting.
-fn emit_split_hi64(f: &mut Body, n: u8) {
+/// Push the high half of an f64 operand under Dekker splitting.
+fn emit_split_hi64(f: &mut Body, src: Option<u8>) {
     f.instruction(&W::F64Const(134_217_729.0f64.into()));
-    emit_scaled64(f, n);
+    emit_scaled64(f, src);
     f.instruction(&W::F64Mul);
     f.instruction(&W::F64Const(134_217_729.0f64.into()));
-    emit_scaled64(f, n);
+    emit_scaled64(f, src);
     f.instruction(&W::F64Mul);
-    emit_scaled64(f, n);
+    emit_scaled64(f, src);
     f.instruction(&W::F64Sub);
     f.instruction(&W::F64Sub);
 }
 
-/// Push the low half of D`n` under Dekker splitting.
-fn emit_split_lo64(f: &mut Body, n: u8) {
-    emit_scaled64(f, n);
-    emit_split_hi64(f, n);
+/// Push the low half of an f64 operand under Dekker splitting.
+fn emit_split_lo64(f: &mut Body, src: Option<u8>) {
+    emit_scaled64(f, src);
+    emit_split_hi64(f, src);
     f.instruction(&W::F64Sub);
+}
+
+/// Push whether the Dekker two-product error term of two f64 operands is
+/// nonzero: `((ah*bh - p) + ah*bl + al*bh) + al*bl != 0` on the rescaled
+/// operands. Both operands must be zero or normal for the rescaling to keep
+/// the error's zeroness.
+fn emit_two_product_err_ne64(f: &mut Body, a: Option<u8>, b: Option<u8>) {
+    emit_split_hi64(f, a);
+    emit_split_hi64(f, b);
+    f.instruction(&W::F64Mul);
+    emit_scaled64(f, a);
+    emit_scaled64(f, b);
+    f.instruction(&W::F64Mul);
+    f.instruction(&W::F64Sub);
+    emit_split_hi64(f, a);
+    emit_split_lo64(f, b);
+    f.instruction(&W::F64Mul);
+    f.instruction(&W::F64Add);
+    emit_split_lo64(f, a);
+    emit_split_hi64(f, b);
+    f.instruction(&W::F64Mul);
+    f.instruction(&W::F64Add);
+    emit_split_lo64(f, a);
+    emit_split_lo64(f, b);
+    f.instruction(&W::F64Mul);
+    f.instruction(&W::F64Add);
+    f.instruction(&W::F64Const(0.0f64.into()));
+    f.instruction(&W::F64Ne);
+}
+
+/// Push whether an f64 operand is zero or normal (not subnormal, infinite,
+/// or NaN).
+fn emit_zero_or_normal64(f: &mut Body, src: Option<u8>) {
+    emit_d_bits_src(f, src);
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Eqz);
+    emit_d_bits_src(f, src);
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Const(0x0010_0000_0000_0000));
+    f.instruction(&W::I64GeU);
+    emit_d_bits_src(f, src);
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+    f.instruction(&W::I64LtU);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
 }
 
 /// Raise FPSCR.IXC when an f64 product with a normal finite result is
@@ -6567,28 +6627,7 @@ fn emit_mul_ixc64(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
     f.instruction(&W::I64LtU);
     f.instruction(&W::I32And);
-    // ((ah*bh - p) + ah*bl + al*bh) + al*bl != 0
-    emit_split_hi64(f, rn);
-    emit_split_hi64(f, rm);
-    f.instruction(&W::F64Mul);
-    emit_scaled64(f, rn);
-    emit_scaled64(f, rm);
-    f.instruction(&W::F64Mul);
-    f.instruction(&W::F64Sub);
-    emit_split_hi64(f, rn);
-    emit_split_lo64(f, rm);
-    f.instruction(&W::F64Mul);
-    f.instruction(&W::F64Add);
-    emit_split_lo64(f, rn);
-    emit_split_hi64(f, rm);
-    f.instruction(&W::F64Mul);
-    f.instruction(&W::F64Add);
-    emit_split_lo64(f, rn);
-    emit_split_lo64(f, rm);
-    f.instruction(&W::F64Mul);
-    f.instruction(&W::F64Add);
-    f.instruction(&W::F64Const(0.0f64.into()));
-    f.instruction(&W::F64Ne);
+    emit_two_product_err_ne64(f, Some(rn), Some(rm));
     f.instruction(&W::I32And);
     emit_ixc_or(f);
 }
@@ -6677,6 +6716,124 @@ fn emit_addsub_ixc(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
     emit_ixc_or(f);
 }
 
+/// Raise FPSCR.IXC when a finite f32 quotient is inexact. The f64 product
+/// of the rounded quotient and the divisor is exact, so it differs from the
+/// dividend exactly when the division discarded bits. Overflow already
+/// raises IXC.
+fn emit_div_ixc32(f: &mut Body, rn: u8, rm: u8) {
+    emit_finite32(f, rn);
+    emit_finite32(f, rm);
+    f.instruction(&W::I32And);
+    emit_class32(f, rm, 0);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32And);
+    get_s_f32(f, rn);
+    get_s_f32(f, rm);
+    f.instruction(&W::F32Div);
+    f.instruction(&W::I32ReinterpretF32);
+    f.instruction(&W::I32Const(0x7fff_ffff));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(0x7f80_0000));
+    f.instruction(&W::I32LtU);
+    f.instruction(&W::I32And);
+    get_s_f32(f, rn);
+    get_s_f32(f, rm);
+    f.instruction(&W::F32Div);
+    f.instruction(&W::F64PromoteF32);
+    get_s_f32(f, rm);
+    f.instruction(&W::F64PromoteF32);
+    f.instruction(&W::F64Mul);
+    get_s_f32(f, rn);
+    f.instruction(&W::F64PromoteF32);
+    f.instruction(&W::F64Ne);
+    f.instruction(&W::I32And);
+    emit_ixc_or(f);
+}
+
+/// Raise FPSCR.IXC when an f64 quotient is inexact: the rounded quotient
+/// times the divisor differs from the dividend, shown by the product
+/// rounding away from the dividend or by a nonzero two-product error term.
+/// Overflow already raises IXC; a subnormal quotient or divisor is not
+/// covered here.
+fn emit_div_ixc64(f: &mut Body, rn: u8, rm: u8) {
+    // Stage the quotient in the i64 scratch for the splitting helpers.
+    get_d_f64(f, rn);
+    get_d_f64(f, rm);
+    f.instruction(&W::F64Div);
+    f.instruction(&W::I64ReinterpretF64);
+    f.instruction(&W::LocalSet(L_D64));
+    emit_finite64(f, rn);
+    emit_zero_or_normal64(f, Some(rm));
+    f.instruction(&W::I32And);
+    emit_class64(f, rm, 0);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32And);
+    emit_zero_or_normal64(f, None);
+    f.instruction(&W::I32And);
+    f.instruction(&W::LocalGet(L_D64));
+    f.instruction(&W::F64ReinterpretI64);
+    get_d_f64(f, rm);
+    f.instruction(&W::F64Mul);
+    get_d_f64(f, rn);
+    f.instruction(&W::F64Ne);
+    emit_two_product_err_ne64(f, None, Some(rm));
+    f.instruction(&W::I32Or);
+    f.instruction(&W::I32And);
+    emit_ixc_or(f);
+}
+
+/// Raise FPSCR.IXC when a finite f32 root is inexact. The f64 square of the
+/// rounded root is exact, so it differs from the operand exactly when the
+/// root discarded bits.
+fn emit_sqrt_ixc32(f: &mut Body, rm: u8) {
+    emit_finite32(f, rm);
+    get_s_f32(f, rm);
+    f.instruction(&W::F32Sqrt);
+    f.instruction(&W::I32ReinterpretF32);
+    f.instruction(&W::I32Const(0x7fff_ffff));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(0x7f80_0000));
+    f.instruction(&W::I32LtU);
+    f.instruction(&W::I32And);
+    get_s_f32(f, rm);
+    f.instruction(&W::F32Sqrt);
+    f.instruction(&W::F64PromoteF32);
+    get_s_f32(f, rm);
+    f.instruction(&W::F32Sqrt);
+    f.instruction(&W::F64PromoteF32);
+    f.instruction(&W::F64Mul);
+    get_s_f32(f, rm);
+    f.instruction(&W::F64PromoteF32);
+    f.instruction(&W::F64Ne);
+    f.instruction(&W::I32And);
+    emit_ixc_or(f);
+}
+
+/// Raise FPSCR.IXC when an f64 root is inexact: the rounded root squared
+/// differs from the operand, shown by the square rounding away from the
+/// operand or by a nonzero two-product error term.
+fn emit_sqrt_ixc64(f: &mut Body, rm: u8) {
+    // Stage the root in the i64 scratch for the splitting helpers.
+    get_d_f64(f, rm);
+    f.instruction(&W::F64Sqrt);
+    f.instruction(&W::I64ReinterpretF64);
+    f.instruction(&W::LocalSet(L_D64));
+    emit_finite64(f, rm);
+    emit_zero_or_normal64(f, None);
+    f.instruction(&W::I32And);
+    f.instruction(&W::LocalGet(L_D64));
+    f.instruction(&W::F64ReinterpretI64);
+    f.instruction(&W::LocalGet(L_D64));
+    f.instruction(&W::F64ReinterpretI64);
+    f.instruction(&W::F64Mul);
+    get_d_f64(f, rm);
+    f.instruction(&W::F64Ne);
+    emit_two_product_err_ne64(f, None, None);
+    f.instruction(&W::I32Or);
+    f.instruction(&W::I32And);
+    emit_ixc_or(f);
+}
+
 /// Raise FPSCR.IOC/DZC/OFC/IXC for `vdiv.f32`, before the result overwrites either operand.
 fn emit_div_flags32(f: &mut Body, rn: u8, rm: u8) {
     emit_snan32(f, rn);
@@ -6696,6 +6853,7 @@ fn emit_div_flags32(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::I32And);
     emit_cumulative_or(f, 1);
     emit_overflow_flags32(f, crate::ir::FBinOp::Div, rn, rm);
+    emit_div_ixc32(f, rn, rm);
 }
 
 /// Raise FPSCR.IOC/DZC/OFC/IXC for `vdiv.f64`, before the result overwrites either operand.
@@ -6717,6 +6875,7 @@ fn emit_div_flags64(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::I32And);
     emit_cumulative_or(f, 1);
     emit_overflow_flags64(f, crate::ir::FBinOp::Div, rn, rm);
+    emit_div_ixc64(f, rn, rm);
 }
 
 /// Push whether S`rn` and S`rm` have different signs.
@@ -7073,7 +7232,7 @@ fn emit_cvt_int_flags64(f: &mut Body, d: u8, signed: bool) {
     emit_ixc_or(f);
 }
 
-/// Raise FPSCR.IOC for `vsqrt.f32`, before the result overwrites the operand.
+/// Raise FPSCR.IOC/IXC for `vsqrt.f32`, before the result overwrites the operand.
 fn emit_sqrt_flags32(f: &mut Body, rm: u8) {
     emit_snan32(f, rm);
     emit_sign32(f, rm);
@@ -7091,9 +7250,10 @@ fn emit_sqrt_flags32(f: &mut Body, rm: u8) {
     f.instruction(&W::I32And);
     f.instruction(&W::I32Or);
     emit_ioc_or(f);
+    emit_sqrt_ixc32(f, rm);
 }
 
-/// Raise FPSCR.IOC for `vsqrt.f64`, before the result overwrites the operand.
+/// Raise FPSCR.IOC/IXC for `vsqrt.f64`, before the result overwrites the operand.
 fn emit_sqrt_flags64(f: &mut Body, rm: u8) {
     emit_snan64(f, rm);
     emit_sign64(f, rm);
@@ -7111,6 +7271,7 @@ fn emit_sqrt_flags64(f: &mut Body, rm: u8) {
     f.instruction(&W::I32And);
     f.instruction(&W::I32Or);
     emit_ioc_or(f);
+    emit_sqrt_ixc64(f, rm);
 }
 
 /// Push whether S`n` holds a signaling NaN.

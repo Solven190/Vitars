@@ -1148,3 +1148,113 @@ fn fpscr_add_sub_inexact_raises_ixc() {
     assert_eq!(run64(0x2b01, 0x7ff8_0000_0000_0000, one), 0);
 }
 
+#[test]
+fn fpscr_div_sqrt_inexact_raises_ixc() {
+    const IOC: u32 = 1;
+    const DZC: u32 = 1 << 1;
+    const OFC: u32 = 1 << 2;
+    const IXC: u32 = 1 << 4;
+    const MASK: u32 = IOC | DZC | OFC | IXC;
+    // vdiv.f32 s7, s0, s1 and vsqrt.f32 s7, s0; vmrs r0, fpscr; bx lr
+    let run32 = |hw1: u16, hw2: u16, a: u32, b: u32| {
+        let code: Vec<u8> = [hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        vm.get_reg(0) & MASK
+    };
+    let div32 = |a: u32, b: u32| run32(0xeec0, 0x3a20, a, b);
+    let sqrt32 = |a: u32| run32(0xeef1, 0x3ac0, a, 0);
+    let one = 1.0f32.to_bits();
+    let inf = f32::INFINITY.to_bits();
+    // An inexact quotient raises IXC; an exact one raises nothing.
+    assert_eq!(div32(one, 3.0f32.to_bits()), IXC);
+    assert_eq!(div32((-1.0f32).to_bits(), 3.0f32.to_bits()), IXC);
+    assert_eq!(div32(one, 2.0f32.to_bits()), 0);
+    assert_eq!(div32(3.0f32.to_bits(), 2.0f32.to_bits()), 0);
+    assert_eq!(div32(0, 3.0f32.to_bits()), 0);
+    assert_eq!(div32(one, inf), 0);
+    // An exact subnormal quotient is silent; an inexact one raises IXC.
+    let min_normal = 2f32.powi(-126).to_bits();
+    assert_eq!(div32(min_normal, 2.0f32.to_bits()), 0);
+    assert_eq!(div32(min_normal, 3.0f32.to_bits()), IXC);
+    // Overflow, divide-by-zero, invalid, and NaN cases keep only their flags.
+    assert_eq!(div32(f32::MAX.to_bits(), 0.5f32.to_bits()), OFC | IXC);
+    assert_eq!(div32(one, 0), DZC);
+    assert_eq!(div32(0, 0), IOC);
+    assert_eq!(div32(inf, inf), IOC);
+    assert_eq!(div32(inf, 2.0f32.to_bits()), 0);
+    assert_eq!(div32(0x7f80_0001, one), IOC); // sNaN
+    assert_eq!(div32(0x7fc0_0000, one), 0); // qNaN
+    // An inexact root raises IXC; an exact one raises nothing.
+    assert_eq!(sqrt32(2.0f32.to_bits()), IXC);
+    assert_eq!(sqrt32(f32::MAX.to_bits()), IXC);
+    assert_eq!(sqrt32(1), IXC); // root of the minimum subnormal
+    assert_eq!(sqrt32(4.0f32.to_bits()), 0);
+    assert_eq!(sqrt32(0.25f32.to_bits()), 0);
+    assert_eq!(sqrt32(0), 0);
+    assert_eq!(sqrt32(0x8000_0000), 0);
+    assert_eq!(sqrt32(inf), 0);
+    assert_eq!(sqrt32(one | 0x8000_0000), IOC);
+    assert_eq!(sqrt32(0x7f80_0001), IOC); // sNaN
+    assert_eq!(sqrt32(0x7fc0_0000), 0); // qNaN
+
+    // vdiv.f64 d2, d0, d1 and vsqrt.f64 d2, d0; vmrs r0, fpscr; bx lr
+    let run64 = |hw1: u16, hw2: u16, a: u64, b: u64| {
+        let code: Vec<u8> = [hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        for (n, w) in [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]
+            .iter()
+            .enumerate()
+        {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        vm.get_reg(0) & MASK
+    };
+    let div64 = |a: u64, b: u64| run64(0xee80, 0x2b01, a, b);
+    let sqrt64 = |a: u64| run64(0xeeb1, 0x2bc0, a, 0);
+    let one = 1.0f64.to_bits();
+    let inf = f64::INFINITY.to_bits();
+    // 1/3 rounds back to 1 when multiplied out, so only the residual shows it.
+    assert_eq!(div64(one, 3.0f64.to_bits()), IXC);
+    assert_eq!(div64((-1.0f64).to_bits(), 3.0f64.to_bits()), IXC);
+    assert_eq!(div64(one, 2.0f64.to_bits()), 0);
+    assert_eq!(div64(3.0f64.to_bits(), 2.0f64.to_bits()), 0);
+    assert_eq!(div64(0, 3.0f64.to_bits()), 0);
+    assert_eq!(div64(one, inf), 0);
+    assert_eq!(div64(f64::MAX.to_bits(), 2.0f64.to_bits()), 0);
+    let min_normal = 2f64.powi(-1022).to_bits();
+    assert_eq!(div64(min_normal, 2.0f64.to_bits()), 0);
+    assert_eq!(div64(f64::MAX.to_bits(), 0.5f64.to_bits()), OFC | IXC);
+    assert_eq!(div64(one, 0), DZC);
+    assert_eq!(div64(0, 0), IOC);
+    assert_eq!(div64(inf, inf), IOC);
+    assert_eq!(div64(inf, 2.0f64.to_bits()), 0);
+    assert_eq!(div64(0x7ff0_0000_0000_0001, one), IOC); // sNaN
+    assert_eq!(div64(0x7ff8_0000_0000_0000, one), 0); // qNaN
+    assert_eq!(sqrt64(2.0f64.to_bits()), IXC);
+    assert_eq!(sqrt64(f64::MAX.to_bits()), IXC);
+    // The root of 3 subnormal ulps is inexact; of 1 ulp it is exact.
+    assert_eq!(sqrt64(3), IXC);
+    assert_eq!(sqrt64(1), 0);
+    assert_eq!(sqrt64(4.0f64.to_bits()), 0);
+    assert_eq!(sqrt64(0.25f64.to_bits()), 0);
+    assert_eq!(sqrt64(0), 0);
+    assert_eq!(sqrt64(0x8000_0000_0000_0000), 0);
+    assert_eq!(sqrt64(inf), 0);
+    assert_eq!(sqrt64(one | 0x8000_0000_0000_0000), IOC);
+    assert_eq!(sqrt64(0x7ff0_0000_0000_0001), IOC); // sNaN
+    assert_eq!(sqrt64(0x7ff8_0000_0000_0000), 0); // qNaN
+}
