@@ -637,7 +637,9 @@ pub(super) fn signal_sema(st: &mut VitaState, id: i32, signal: i32) -> i32 {
 /// thread waiting on it with `SCE_KERNEL_ERROR_WAIT_CANCEL`. The release is done by
 /// signalling the waiters' worth of count first (the same wake path `sceKernelSignalSema`
 /// takes), then setting the count; a waiter that wakes this way returns 0 rather than the
-/// cancel error, which is the one deviation and is REPORTED when it happens.
+/// cancel error, which is the one deviation and is REPORTED when it happens. An id
+/// that names no semaphore is refused with the family's unknown-id error and
+/// writes nothing.
 #[hostcall]
 pub(super) fn cancel_sema(
     ctx: &mut GuestCtx,
@@ -660,7 +662,7 @@ pub(super) fn cancel_sema(
             }
             0
         }
-        None => uid_not_found(st, id, "sceKernelCancelSema"),
+        None => SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID as i32,
     }
 }
 
@@ -1563,7 +1565,7 @@ pub(super) fn start_timer(_ctx: &mut GuestCtx, st: &mut VitaState, id: i32) -> i
     match st.timer_start(id) {
         Some(false) => 0,
         Some(true) => SCE_KERNEL_ERROR_TIMER_COUNTING as i32,
-        None => uid_not_found(st, id, "sceKernelStartTimer"),
+        None => timer_not_found(st, id, "sceKernelStartTimer"),
     }
 }
 
@@ -1573,7 +1575,7 @@ pub(super) fn stop_timer(_ctx: &mut GuestCtx, st: &mut VitaState, id: i32) -> i3
     match st.timer_stop(id) {
         Some(true) => 0,
         Some(false) => SCE_KERNEL_ERROR_TIMER_STOPPED as i32,
-        None => uid_not_found(st, id, "sceKernelStopTimer"),
+        None => timer_not_found(st, id, "sceKernelStopTimer"),
     }
 }
 
@@ -1593,7 +1595,7 @@ pub(super) fn get_timer_time(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, ou
             }
             0
         }
-        None => uid_not_found(st, id, "sceKernelGetTimerTime"),
+        None => timer_not_found(st, id, "sceKernelGetTimerTime"),
     }
 }
 
@@ -1614,10 +1616,10 @@ pub(super) fn set_timer_time(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, ti
                     ctx.write_u32(addr + 4, (before >> 32) as u32);
                     0
                 }
-                None => uid_not_found(st, id, "sceKernelSetTimerTime"),
+                None => timer_not_found(st, id, "sceKernelSetTimerTime"),
             }
         }
-        (_, None) => uid_not_found(st, id, "sceKernelSetTimerTime"),
+        (_, None) => timer_not_found(st, id, "sceKernelSetTimerTime"),
     }
 }
 
@@ -1636,7 +1638,7 @@ pub(super) fn get_timer_base(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, ou
             ctx.write_u32(addr + 4, (base >> 32) as u32);
             0
         }
-        (_, None) => uid_not_found(st, id, "sceKernelGetTimerBase"),
+        (_, None) => timer_not_found(st, id, "sceKernelGetTimerBase"),
     }
 }
 
@@ -1655,7 +1657,7 @@ pub(super) fn cancel_timer(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, out:
             }
             0
         }
-        None => uid_not_found(st, id, "sceKernelCancelTimer"),
+        None => timer_not_found(st, id, "sceKernelCancelTimer"),
     }
 }
 
@@ -1670,7 +1672,7 @@ pub(super) fn get_timer_time_wide(ctx: &mut GuestCtx, st: &mut VitaState) {
     let us = match st.timer_time_us(id) {
         Some(us) => us,
         None => {
-            uid_not_found(st, id, "sceKernelGetTimerTimeWide");
+            timer_not_found(st, id, "sceKernelGetTimerTimeWide");
             0
         }
     };
@@ -1690,7 +1692,7 @@ pub(super) fn get_timer_base_wide(ctx: &mut GuestCtx, st: &mut VitaState) {
         Some((_, _, true, base, _)) => base,
         Some(_) => 0,
         None => {
-            uid_not_found(st, id, "sceKernelGetTimerBaseWide");
+            timer_not_found(st, id, "sceKernelGetTimerBaseWide");
             0
         }
     };
@@ -1708,7 +1710,7 @@ pub(super) fn set_timer_time_wide(ctx: &mut GuestCtx, st: &mut VitaState) {
     let us = u64::from(ctx.arg(2)) | (u64::from(ctx.arg(3)) << 32);
     ctx.regs[0] = match st.timer_set_time_us(id, us) {
         Some(_) => 0,
-        None => uid_not_found(st, id, "sceKernelSetTimerTimeWide") as u32,
+        None => timer_not_found(st, id, "sceKernelSetTimerTimeWide") as u32,
     };
 }
 
@@ -1754,7 +1756,7 @@ pub(super) fn delete_timer(_ctx: &mut GuestCtx, st: &mut VitaState, id: i32) -> 
     if st.timer_delete(id) {
         0
     } else {
-        uid_not_found(st, id, "sceKernelDeleteTimer")
+        timer_not_found(st, id, "sceKernelDeleteTimer")
     }
 }
 
@@ -1792,7 +1794,7 @@ pub(super) fn get_timer_info(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, in
 /// The one report for a timer call naming a uid that does not exist. It is a WARNING:
 /// either the title opened a timer we failed to create, or it is using a uid from a
 /// family we have not implemented, and both are ours to fix.
-fn uid_not_found(st: &VitaState, id: i32, what: &str) -> i32 {
+fn timer_not_found(st: &VitaState, id: i32, what: &str) -> i32 {
     tracing::warn!(
         target: "vitaslop::warning",
         id = format_args!("{id:#x}").to_string(), thread = st.current_thread(),
@@ -2208,6 +2210,56 @@ mod zero_timeout_tests {
             ctx.regs[2] = OUT_PTR;
             cancel_event_flag(ctx, st);
             assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
+        });
+    }
+
+    /// Cancelling a semaphore sets its count; an id that names no semaphore is
+    /// refused with the semaphore family's unknown-id error and writes nothing.
+    #[test]
+    fn cancelling_a_semaphore_refuses_ids_that_name_no_semaphore() {
+        // A live semaphore still cancels and reports no waiters.
+        with(|ctx, st| {
+            let id = st.create_sema("s", 0, 0, 2);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = OUT_PTR;
+            cancel_sema(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(OUT_PTR), 0, "no waiters reported");
+            assert_eq!(st.sema_info(id).expect("a live semaphore").3, 1);
+        });
+        // Unknown, wrong-family and deleted ids report the semaphore error.
+        with(|ctx, st| {
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = 0x7777;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = OUT_PTR;
+            cancel_sema(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
+        });
+        with(|ctx, st| {
+            let timer = st.create_timer("t", 0);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = timer as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = OUT_PTR;
+            cancel_sema(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
+            assert!(st.timer_time_us(timer).is_some(), "the timer is untouched");
+        });
+        with(|ctx, st| {
+            let id = st.create_sema("s", 0, 0, 1);
+            assert!(st.delete_sema(id));
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = OUT_PTR;
+            cancel_sema(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
             assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
         });
     }
