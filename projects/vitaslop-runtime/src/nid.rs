@@ -2132,6 +2132,8 @@ pub mod sync {
     /// close drops nothing - and a title that only ever closes (never deletes) must not
     /// lose the object under its other threads.
     pub const CLOSE_MUTEX: u32 = 0x03E2_3AF6;
+    /// `sceKernelOpenMutex`: resolve a live openable mutex by creation name.
+    pub const OPEN_MUTEX: u32 = 0x52E1_7182;
     pub const CREATE_SEMA: u32 = 0x1BD6_7366;
     /// `sceKernelCreateSema_16XX`: the pre-3.60 firmware NID for the same call the
     /// SDK later re-exported as `CREATE_SEMA`. Titles built against an older SDK
@@ -2141,6 +2143,8 @@ pub mod sync {
     /// rest SceThreadmgr.
     pub const CREATE_RW_LOCK: u32 = 0x8667_951D;
     pub const DELETE_RW_LOCK: u32 = 0xE736_49CA;
+    /// `sceKernelOpenRWLock`: resolve a live openable reader/writer lock by name.
+    pub const OPEN_RW_LOCK: u32 = 0xCE51_0196;
     pub const LOCK_READ_RW_LOCK: u32 = 0xFA67_0F0F;
     pub const LOCK_WRITE_RW_LOCK: u32 = 0x67A1_87BB;
     pub const TRY_LOCK_READ_RW_LOCK: u32 = 0xEFDD_A456;
@@ -2182,6 +2186,8 @@ pub mod sync {
     pub const POLL_EVENT_FLAG: u32 = 0x1FBB_0FE1;
     pub const CLEAR_EVENT_FLAG: u32 = 0x4CB8_7CA7;
     pub const DELETE_EVENT_FLAG: u32 = 0x5840_162C;
+    /// `sceKernelOpenEventFlag`: resolve a live openable event flag by name.
+    pub const OPEN_EVENT_FLAG: u32 = 0xBC19_F8A1;
 
     // --- SIMPLE EVENTS: create/delete/set/wait/poll are dispatched since a fighting title CALLS them and its
     // call sites pin the argument positions (see `vita::sync::create_simple_event`); poll is
@@ -2226,6 +2232,8 @@ pub mod sync {
     pub const SIGNAL_COND_ALL: u32 = 0xC2E7_AC22;
     pub const SIGNAL_COND_TO: u32 = 0x1269_F4EC;
     pub const DELETE_COND: u32 = 0x879E_6EBD;
+    /// `sceKernelOpenCond`: resolve a live openable condition variable by name.
+    pub const OPEN_COND: u32 = 0x76BD_A02F;
 }
 
 /// SceNgsUser: the NGS software synthesizer. A title creates a system, then racks
@@ -3290,9 +3298,11 @@ pub fn name(func_nid: u32) -> &'static str {
         sy::UNLOCK_MUTEX => "sceKernelUnlockMutex",
         sy::DELETE_MUTEX => "sceKernelDeleteMutex",
         sy::CLOSE_MUTEX => "sceKernelCloseMutex",
+        sy::OPEN_MUTEX => "sceKernelOpenMutex",
         sy::CREATE_SEMA | sy::CREATE_SEMA_16XX => "sceKernelCreateSema",
         sy::CREATE_RW_LOCK => "sceKernelCreateRWLock",
         sy::DELETE_RW_LOCK => "sceKernelDeleteRWLock",
+        sy::OPEN_RW_LOCK => "sceKernelOpenRWLock",
         sy::LOCK_READ_RW_LOCK => "sceKernelLockReadRWLock",
         sy::LOCK_WRITE_RW_LOCK => "sceKernelLockWriteRWLock",
         sy::TRY_LOCK_READ_RW_LOCK => "sceKernelTryLockReadRWLock",
@@ -3313,6 +3323,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sy::POLL_EVENT_FLAG => "sceKernelPollEventFlag",
         sy::CLEAR_EVENT_FLAG => "sceKernelClearEventFlag",
         sy::DELETE_EVENT_FLAG => "sceKernelDeleteEventFlag",
+        sy::OPEN_EVENT_FLAG => "sceKernelOpenEventFlag",
         sy::CREATE_SIMPLE_EVENT => "sceKernelCreateSimpleEvent",
         sy::DELETE_SIMPLE_EVENT => "sceKernelDeleteSimpleEvent",
         sy::OPEN_SIMPLE_EVENT => "sceKernelOpenSimpleEvent",
@@ -3329,6 +3340,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sy::SIGNAL_COND_ALL => "sceKernelSignalCondAll",
         sy::SIGNAL_COND_TO => "sceKernelSignalCondTo",
         sy::DELETE_COND => "sceKernelDeleteCond",
+        sy::OPEN_COND => "sceKernelOpenCond",
         // GXM render-state setters, getters, cube texture, sampler-state setters.
         g::SET_CULL_MODE => "sceGxmSetCullMode",
         g::SET_TWO_SIDED_ENABLE => "sceGxmSetTwoSidedEnable",

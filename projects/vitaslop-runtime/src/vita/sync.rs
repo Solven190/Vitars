@@ -236,17 +236,51 @@ pub(super) fn create_sema(
 /// modules sharing a semaphore do it this way - one creates it named, the other opens
 /// it - so returning a fresh object here would hand them two independent counters that
 /// look right and synchronize nothing. A name that names nothing is an error.
-#[hostcall]
-pub(super) fn open_sema(ctx: &mut GuestCtx, st: &mut VitaState, name: Ptr) -> i32 {
-    let name = if name.addr() == 0 {
+fn read_open_name(ctx: &mut GuestCtx, name: crate::Ptr) -> String {
+    if name.addr() == 0 {
         String::new()
     } else {
         super::iofilemgr::read_cstr(ctx, name.addr())
-    };
-    match st.sema_by_name(&name) {
-        Some(uid) => uid,
-        None => SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID as i32,
     }
+}
+
+#[hostcall]
+pub(super) fn open_sema(ctx: &mut GuestCtx, st: &mut VitaState, name: Ptr) -> i32 {
+    let name = read_open_name(ctx, name);
+    st.sema_by_name(&name)
+        .unwrap_or(SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID as i32)
+}
+
+/// SceUID sceKernelOpenMutex(const char *name)
+#[hostcall]
+pub(super) fn open_mutex(ctx: &mut GuestCtx, st: &mut VitaState, name: Ptr) -> i32 {
+    let name = read_open_name(ctx, name);
+    st.mutex_by_name(&name)
+        .unwrap_or(SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID as i32)
+}
+
+/// SceUID sceKernelOpenCond(const char *name)
+#[hostcall]
+pub(super) fn open_cond(ctx: &mut GuestCtx, st: &mut VitaState, name: Ptr) -> i32 {
+    let name = read_open_name(ctx, name);
+    st.cond_by_name(&name)
+        .unwrap_or(SCE_KERNEL_ERROR_UNKNOWN_COND_ID as i32)
+}
+
+/// SceUID sceKernelOpenRWLock(const char *name)
+#[hostcall]
+pub(super) fn open_rwlock(ctx: &mut GuestCtx, st: &mut VitaState, name: Ptr) -> i32 {
+    let name = read_open_name(ctx, name);
+    st.rwlock_by_name(&name)
+        .unwrap_or(SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID as i32)
+}
+
+/// SceUID sceKernelOpenEventFlag(const char *name)
+#[hostcall]
+pub(super) fn open_event_flag(ctx: &mut GuestCtx, st: &mut VitaState, name: Ptr) -> i32 {
+    let name = read_open_name(ctx, name);
+    st.event_flag_by_name(&name)
+        .unwrap_or(SCE_KERNEL_ERROR_UNKNOWN_EVF_ID as i32)
 }
 
 /// Byte size of a guest `SceKernelSemaInfo`, and the offset of each field after the
@@ -608,13 +642,15 @@ pub(super) fn cancel_sema(
 ///     const SceKernelCondOptParam *option)
 #[hostcall]
 pub(super) fn create_cond(
+    ctx: &mut GuestCtx,
     st: &mut VitaState,
-    _name: Ptr,
-    _attr: u32,
+    name: Ptr,
+    attr: u32,
     mutex: i32,
     _opt: Ptr,
 ) -> i32 {
-    st.create_cond(mutex)
+    let name = read_open_name(ctx, name);
+    st.create_cond(&name, attr, mutex)
 }
 
 /// int sceKernelWaitCond(SceUID condId, unsigned int *timeout)
@@ -1710,7 +1746,7 @@ mod zero_timeout_tests {
             assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
 
             let mutex = st.create_mutex(ctx, "m", 0, 0);
-            let id = st.create_cond(mutex);
+            let id = st.create_cond("", 0, mutex);
             ctx.regs[0] = id as u32;
             signal_cond(ctx, st, false);
             assert_eq!(ctx.regs[0], 0, "a live cond signals fine");
@@ -1897,7 +1933,7 @@ mod zero_timeout_tests {
         // Cond: waiter released with WAIT_DELETE_COND holding its mutex again.
         with(|ctx, st| {
             let mutex = st.create_mutex(ctx, "m", 0, 0);
-            let id = st.create_cond(mutex);
+            let id = st.create_cond("", 0, mutex);
             st.set_current(2);
             assert!(st.mutex_lock(ctx, mutex));
             st.cond_wait(ctx, id, 0);
@@ -1937,7 +1973,7 @@ mod zero_timeout_tests {
         // re-acquiring keeps exactly its WAIT_DELETE_COND code, no stale second code.
         with(|ctx, st| {
             let mutex = st.create_mutex(ctx, "m", 0, 0);
-            let cond = st.create_cond(mutex);
+            let cond = st.create_cond("", 0, mutex);
             st.set_current(2);
             assert!(st.mutex_lock(ctx, mutex));
             st.cond_wait(ctx, cond, 0);
@@ -1977,7 +2013,7 @@ mod zero_timeout_tests {
     fn a_cond_poll_times_out_without_releasing_the_mutex() {
         with(|ctx, st| {
             let mutex = st.create_mutex(ctx, "m", 0, 0);
-            let id = st.create_cond(mutex);
+            let id = st.create_cond("", 0, mutex);
             assert!(st.mutex_lock(ctx, mutex), "the caller holds it going in");
             ctx.write_u32(TIMEOUT_PTR, 0);
             ctx.regs[0] = id as u32;
@@ -2365,5 +2401,99 @@ mod simple_event_poll_tests {
             }
             assert_eq!(poll(ctx, st, uid, 0x1), SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
         });
+    }
+}
+
+#[cfg(test)]
+mod open_sync_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    const OPENABLE: u32 = 0x80;
+    const NAME: u32 = 0x900;
+
+    fn call(
+        bytes: &mut [u8],
+        st: &mut VitaState,
+        handler: fn(&mut GuestCtx, &mut VitaState),
+        args: [u32; 4],
+    ) -> u32 {
+        let mut regs = [0u32; REG_COUNT];
+        regs[..4].copy_from_slice(&args);
+        let mut vfp = [0u32; VFP_ARG_COUNT];
+        let mut mem = SliceMemory(bytes);
+        let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        handler(&mut ctx, st);
+        regs[0]
+    }
+
+    /// Open-by-name resolves only a live object created openable: a private
+    /// same-name object neither shadows it nor becomes visible after delete.
+    #[test]
+    fn open_resolves_only_live_openable_named_sync_objects() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let mut bytes = vec![0u8; 0x4000];
+        bytes[NAME as usize..NAME as usize + 7].copy_from_slice(b"shared\0");
+
+        let _private_sema = st.create_sema("shared", 0, 0, 1);
+        let sema = st.create_sema("shared", OPENABLE, 0, 1);
+        let (mutex, _private_mutex) = {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let private = st.create_mutex(&mut ctx, "shared", 0, 0);
+            let open = st.create_mutex(&mut ctx, "shared", OPENABLE, 0);
+            (open, private)
+        };
+        let _private_rwlock = st.create_rwlock("shared", 0);
+        let rwlock = st.create_rwlock("shared", OPENABLE);
+        let _private_cond = st.create_cond("shared", 0, mutex);
+        let cond = call(
+            &mut bytes,
+            &mut st,
+            create_cond,
+            [NAME, OPENABLE, mutex as u32, 0],
+        ) as i32;
+        let private_evf = st.create_event_flag(0);
+        st.name_event_flag(private_evf, "shared");
+        st.record_event_flag_params(private_evf, 0, 0);
+        let evf = st.create_event_flag(0);
+        st.name_event_flag(evf, "shared");
+        st.record_event_flag_params(evf, OPENABLE, 0);
+
+        assert_eq!(call(&mut bytes, &mut st, open_sema, [NAME, 0, 0, 0]), sema as u32);
+        assert_eq!(call(&mut bytes, &mut st, open_mutex, [NAME, 0, 0, 0]), mutex as u32);
+        assert_eq!(call(&mut bytes, &mut st, open_cond, [NAME, 0, 0, 0]), cond as u32);
+        assert_eq!(call(&mut bytes, &mut st, open_rwlock, [NAME, 0, 0, 0]), rwlock as u32);
+        assert_eq!(
+            call(&mut bytes, &mut st, open_event_flag, [NAME, 0, 0, 0]),
+            evf as u32
+        );
+        assert_eq!(
+            call(&mut bytes, &mut st, open_mutex, [0, 0, 0, 0]),
+            SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID
+        );
+
+        assert!(st.delete_sema(sema));
+        assert!(st.delete_rwlock(rwlock));
+        assert!(st.delete_event_flag(evf));
+        {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert!(st.delete_cond(&mut ctx, cond));
+            assert!(st.delete_mutex(&mut ctx, mutex));
+        }
+        assert_eq!(st.sema_by_name("shared"), None);
+        assert_eq!(st.mutex_by_name("shared"), None);
+        assert_eq!(st.cond_by_name("shared"), None);
+        assert_eq!(st.rwlock_by_name("shared"), None);
+        assert_eq!(st.event_flag_by_name("shared"), None);
     }
 }

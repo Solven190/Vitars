@@ -181,6 +181,12 @@ impl VitaState {
         self.sync.mutex_exists(uid)
     }
 
+    /// The live openable mutex created with this name, if any.
+    #[inline]
+    pub fn mutex_by_name(&self, name: &str) -> Option<i32> {
+        self.sync.mutex_by_name(name)
+    }
+
     /// Destroy mutex `uid`, freeing its table entry and releasing its parked lockers
     /// with WAIT_DELETE. `false` for an unknown uid.
     pub fn delete_mutex(&mut self, w: &mut dyn GuestWords, uid: i32) -> bool {
@@ -249,6 +255,12 @@ impl VitaState {
     pub fn delete_rwlock(&mut self, uid: i32) -> bool {
         let mut cx = sched!(self);
         self.sync.delete_rwlock(&mut cx, uid)
+    }
+
+    /// The live openable reader/writer lock created with this name, if any.
+    #[inline]
+    pub fn rwlock_by_name(&self, name: &str) -> Option<i32> {
+        self.sync.rwlock_by_name(name)
     }
 
     /// Take reader/writer lock `uid` for the current thread, for reading or writing, if it can
@@ -441,10 +453,16 @@ impl VitaState {
     // --- condition variables (preemptive mode) ---
 
     /// Create a condition variable bound to mutex `mutex_uid`.
-    pub fn create_cond(&mut self, mutex_uid: i32) -> i32 {
+    pub fn create_cond(&mut self, name: &str, attr: u32, mutex_uid: i32) -> i32 {
         let uid = self.new_uid();
-        self.sync.create_cond(uid, mutex_uid);
+        self.sync.create_cond(uid, name, attr, mutex_uid);
         uid
+    }
+
+    /// The live openable condition variable created with this name, if any.
+    #[inline]
+    pub fn cond_by_name(&self, name: &str) -> Option<i32> {
+        self.sync.cond_by_name(name)
     }
 
     /// Whether a condition variable with this uid exists. The companion of
@@ -585,6 +603,12 @@ impl VitaState {
     #[inline]
     pub fn event_flag_name(&self, uid: i32) -> &str {
         self.sync.event_flag_name(uid)
+    }
+
+    /// The live openable event flag created with this name, if any.
+    #[inline]
+    pub fn event_flag_by_name(&self, name: &str) -> Option<i32> {
+        self.sync.event_flag_by_name(name)
     }
 
     /// Set (OR in) bits on an event flag.

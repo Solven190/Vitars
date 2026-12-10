@@ -1661,9 +1661,11 @@ fn dispatch_inner(
         sync_nid::UNLOCK_MUTEX => cont!(sync::unlock_mutex(ctx, st)),
         sync_nid::DELETE_MUTEX => cont!(sync::delete_mutex(ctx, st)),
         sync_nid::CLOSE_MUTEX => cont!(sync::close_object(ctx, st)),
+        sync_nid::OPEN_MUTEX => cont!(sync::open_mutex(ctx, st)),
         sync_nid::CREATE_SEMA | sync_nid::CREATE_SEMA_16XX => cont!(sync::create_sema(ctx, st)),
         sync_nid::CREATE_RW_LOCK => cont!(sync::create_rwlock(ctx, st)),
         sync_nid::DELETE_RW_LOCK => cont!(sync::delete_rwlock(ctx, st)),
+        sync_nid::OPEN_RW_LOCK => cont!(sync::open_rwlock(ctx, st)),
         // The two locks can park; everything else answers at once.
         sync_nid::LOCK_READ_RW_LOCK => sync::lock_rwlock(ctx, st, false),
         sync_nid::LOCK_WRITE_RW_LOCK => sync::lock_rwlock(ctx, st, true),
@@ -1687,6 +1689,7 @@ fn dispatch_inner(
         sync_nid::SIGNAL_COND_ALL => cont!(sync::signal_cond(ctx, st, true)),
         sync_nid::SIGNAL_COND_TO => cont!(sync::signal_cond_to(ctx, st)),
         sync_nid::DELETE_COND => cont!(sync::delete_cond(ctx, st)),
+        sync_nid::OPEN_COND => cont!(sync::open_cond(ctx, st)),
         sync_nid::CREATE_EVENT_FLAG => cont!(sync::create_event_flag(ctx, st)),
         sync_nid::SET_EVENT_FLAG => cont!(sync::set_event_flag(ctx, st)),
         // A real wait: parks under the preemptive scheduler until SetEventFlag
@@ -1695,6 +1698,7 @@ fn dispatch_inner(
         sync_nid::POLL_EVENT_FLAG => cont!(sync::poll_event_flag(ctx, st)),
         sync_nid::CLEAR_EVENT_FLAG => cont!(sync::clear_event_flag(ctx, st)),
         sync_nid::DELETE_EVENT_FLAG => cont!(sync::delete_event_flag(ctx, st)),
+        sync_nid::OPEN_EVENT_FLAG => cont!(sync::open_event_flag(ctx, st)),
         sync_nid::GET_SYSTEM_TIME_WIDE => cont!(sync::get_system_time_wide(ctx, st)),
         // Virtual timers: a stopwatch the guest starts and reads. `Open`/`Start`/`Stop`
         // are SceThreadmgr spellings, `Create`/`GetTime` SceLibKernel ones - one family,

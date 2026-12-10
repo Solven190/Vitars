@@ -13,6 +13,10 @@ use super::*;
 /// variable was deleted (the cond family's own spelling of WAIT_DELETE).
 const SCE_KERNEL_ERROR_WAIT_DELETE_COND: u32 = 0x8002_81A4;
 
+/// `SCE_KERNEL_ATTR_OPENABLE`: a sync object may be resolved by name through
+/// `sceKernelOpen*`.
+const SCE_KERNEL_ATTR_OPENABLE: u32 = 0x80;
+
 /// `SCE_KERNEL_ERROR_WAIT_DELETE_LW_MUTEX`: a lightweight-mutex locker released
 /// because the mutex was deleted.
 const SCE_KERNEL_ERROR_WAIT_DELETE_LW_MUTEX: u32 = 0x8002_81C2;
@@ -163,6 +167,9 @@ struct LwMutexWaiter {
 /// memory: a signal with no waiter is lost.
 struct CondRec {
     uid: i32,
+    /// Creation name and attributes, kept for `sceKernelOpenCond`.
+    name: String,
+    attr: u32,
     mutex: i32,
     waiters: Vec<CondWaiter>,
 }
@@ -351,9 +358,12 @@ impl SyncObjects {
     }
 
     pub(super) fn sema_by_name(&self, name: &str) -> Option<i32> {
+        if name.is_empty() {
+            return None;
+        }
         self.semaphores
             .iter()
-            .find(|s| s.name == name)
+            .find(|s| s.name == name && s.attr & SCE_KERNEL_ATTR_OPENABLE != 0)
             .map(|s| s.uid)
     }
 
@@ -602,6 +612,16 @@ impl SyncObjects {
         self.mutexes.iter().any(|m| m.uid == uid)
     }
 
+    pub(super) fn mutex_by_name(&self, name: &str) -> Option<i32> {
+        if name.is_empty() {
+            return None;
+        }
+        self.mutexes
+            .iter()
+            .find(|m| m.name == name && m.attr & SCE_KERNEL_ATTR_OPENABLE != 0)
+            .map(|m| m.uid)
+    }
+
     /// Destroy mutex `uid`: drop the record, free its kernel-mutex-table entry (so the
     /// emitted inline form refuses it and a later colliding uid can claim the entry),
     /// and release every parked locker with `SCE_KERNEL_ERROR_WAIT_DELETE`. `false`
@@ -846,6 +866,16 @@ impl SyncObjects {
             return RwLockResult::Done;
         }
         RwLockResult::Busy
+    }
+
+    pub(super) fn rwlock_by_name(&self, name: &str) -> Option<i32> {
+        if name.is_empty() {
+            return None;
+        }
+        self.rwlocks
+            .iter()
+            .find(|l| l.name == name && l.attr & SCE_KERNEL_ATTR_OPENABLE != 0)
+            .map(|l| l.uid)
     }
 
     pub(super) fn rwlock_info(&self, uid: i32) -> Option<(&str, u32, u32, i32, u32, u32)> {
@@ -1279,9 +1309,11 @@ impl SyncObjects {
 
     // --- condition variables ---
 
-    pub(super) fn create_cond(&mut self, uid: i32, mutex_uid: i32) {
+    pub(super) fn create_cond(&mut self, uid: i32, name: &str, attr: u32, mutex_uid: i32) {
         self.conds.push(CondRec {
             uid,
+            name: name.to_string(),
+            attr,
             mutex: mutex_uid,
             waiters: Vec::new(),
         });
@@ -1289,6 +1321,16 @@ impl SyncObjects {
 
     pub(super) fn cond_exists(&self, uid: i32) -> bool {
         self.conds.iter().any(|c| c.uid == uid)
+    }
+
+    pub(super) fn cond_by_name(&self, name: &str) -> Option<i32> {
+        if name.is_empty() {
+            return None;
+        }
+        self.conds
+            .iter()
+            .find(|c| c.name == name && c.attr & SCE_KERNEL_ATTR_OPENABLE != 0)
+            .map(|c| c.uid)
     }
 
     pub(super) fn cond_wait(
@@ -1532,6 +1574,19 @@ impl SyncObjects {
             .get(&uid)
             .map(String::as_str)
             .unwrap_or("")
+    }
+
+    pub(super) fn event_flag_by_name(&self, name: &str) -> Option<i32> {
+        if name.is_empty() {
+            return None;
+        }
+        self.event_flags.iter().find_map(|&(uid, _)| {
+            let openable = self
+                .event_flag_params
+                .get(&uid)
+                .is_some_and(|&(attr, _)| attr & SCE_KERNEL_ATTR_OPENABLE != 0);
+            (openable && self.event_flag_name(uid) == name).then_some(uid)
+        })
     }
 
     pub(super) fn event_set(&mut self, uid: i32, bits: u32) {

@@ -570,7 +570,7 @@ fn timed_cond_wait_times_out_reacquires_free_mutex_and_returns_code() {
     // The KERNEL MUTEX TABLE lives in guest memory; these tests supply a stub for it.
     let kw = &mut Words::default();
     let m = st.create_mutex(kw, "test", 0, 0);
-    let cv = st.create_cond(m);
+    let cv = st.create_cond("", 0, m);
     // Thread 1 holds the mutex, then waits with a 500 us timeout: the wait releases
     // the mutex, parks, and registers a deadline.
     st.set_current(1);
@@ -606,7 +606,7 @@ fn timed_cond_wait_timeout_queues_behind_a_held_mutex() {
     // The KERNEL MUTEX TABLE lives in guest memory; these tests supply a stub for it.
     let kw = &mut Words::default();
     let m = st.create_mutex(kw, "test", 0, 0);
-    let cv = st.create_cond(m);
+    let cv = st.create_cond("", 0, m);
     // Thread 1 waits with a timeout (releasing the mutex as it parks).
     st.set_current(1);
     assert!(st.mutex_lock(kw, m));
@@ -1126,7 +1126,7 @@ fn cond_wait_releases_the_mutex_and_signal_hands_it_back() {
     // The KERNEL MUTEX TABLE lives in guest memory; these tests supply a stub for it.
     let kw = &mut Words::default();
     let m = st.create_mutex(kw, "test", 0, 0);
-    let cv = st.create_cond(m);
+    let cv = st.create_cond("", 0, m);
 
     // Thread 1 holds the mutex, then waits on the condition: the wait releases
     // the mutex (so another thread can take it) and parks thread 1.
@@ -1160,7 +1160,7 @@ fn cond_signal_with_free_mutex_wakes_immediately() {
     // The KERNEL MUTEX TABLE lives in guest memory; these tests supply a stub for it.
     let kw = &mut Words::default();
     let m = st.create_mutex(kw, "test", 0, 0);
-    let cv = st.create_cond(m);
+    let cv = st.create_cond("", 0, m);
     st.set_current(1);
     assert!(st.mutex_lock(kw, m));
     st.cond_wait(kw, cv, 0); // releases m, parks thread 1
@@ -1181,7 +1181,7 @@ fn cond_signal_all_wakes_every_waiter() {
     // The KERNEL MUTEX TABLE lives in guest memory; these tests supply a stub for it.
     let kw = &mut Words::default();
     let m = st.create_mutex(kw, "test", 0, 0);
-    let cv = st.create_cond(m);
+    let cv = st.create_cond("", 0, m);
     // Two threads wait (neither holds the mutex at wait's end - a plain park).
     for t in [1, 2] {
         st.set_current(t);
@@ -1205,7 +1205,7 @@ fn cond_signal_to_releases_only_the_named_waiter() {
     let mut st = state();
     let kw = &mut Words::default();
     let m = st.create_mutex(kw, "test", 0, 0);
-    let cv = st.create_cond(m);
+    let cv = st.create_cond("", 0, m);
     for t in [1, 2] {
         st.set_current(t);
         assert!(st.mutex_lock(kw, m));
