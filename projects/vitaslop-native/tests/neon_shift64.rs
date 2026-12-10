@@ -1255,6 +1255,17 @@ fn fpscr_div_sqrt_inexact_raises_ixc() {
     assert_eq!(div64(f64::MAX.to_bits(), 2.0f64.to_bits()), 0);
     let min_normal = 2f64.powi(-1022).to_bits();
     assert_eq!(div64(min_normal, 2.0f64.to_bits()), 0);
+    // Inexact subnormal quotients and subnormal divisors raise IXC,
+    // including underflow of 1 ulp / 2 to zero; exact ones stay silent.
+    assert_eq!(div64(min_normal, 3.0f64.to_bits()), IXC);
+    assert_eq!(div64(2, 1.5f64.to_bits()), IXC);
+    assert_eq!(div64(2 | (1 << 63), 1.5f64.to_bits()), IXC);
+    assert_eq!(div64(3, 2.0f64.to_bits()), IXC);
+    assert_eq!(div64(1, 2.0f64.to_bits()), IXC);
+    assert_eq!(div64(6, 2.0f64.to_bits()), 0);
+    assert_eq!(div64(1, 3), IXC);
+    assert_eq!(div64(2, 1), 0);
+    assert_eq!(div64(0, 1), 0);
     assert_eq!(div64(f64::MAX.to_bits(), 0.5f64.to_bits()), OFC | IXC);
     assert_eq!(div64(one, 0), DZC);
     assert_eq!(div64(0, 0), IOC);

@@ -6620,29 +6620,29 @@ fn emit_zero_or_normal64(f: &mut Body, src: Option<u8>) {
 /// granularity: with significands `ma`, `mb` and exponents `ea`, `eb` (a
 /// subnormal counts as exponent -1022), the exact product is a multiple of
 /// the minimum subnormal exactly when `ea + eb + 970 + tz(ma) + tz(mb) >= 0`.
-fn emit_mul_granularity_loss64(f: &mut Body, rn: u8, rm: u8) {
+fn emit_mul_granularity_loss64(f: &mut Body, rn: Option<u8>, rm: Option<u8>) {
     for (i, n) in [rn, rm].into_iter().enumerate() {
         // Exponent: -1022 for a subnormal or zero, else field - 1023.
         f.instruction(&W::I64Const(-1022));
-        get_d_bits(f, n);
+        emit_d_bits_src(f, n);
         f.instruction(&W::I64Const(52));
         f.instruction(&W::I64ShrU);
         f.instruction(&W::I64Const(0x7ff));
         f.instruction(&W::I64And);
         f.instruction(&W::I64Const(1023));
         f.instruction(&W::I64Sub);
-        get_d_bits(f, n);
+        emit_d_bits_src(f, n);
         f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
         f.instruction(&W::I64And);
         f.instruction(&W::I64Eqz);
         f.instruction(&W::Select);
         // Trailing zeros of the significand, implicit bit included if normal.
-        get_d_bits(f, n);
+        emit_d_bits_src(f, n);
         f.instruction(&W::I64Const(0x000f_ffff_ffff_ffff));
         f.instruction(&W::I64And);
         f.instruction(&W::I64Const(0x0010_0000_0000_0000));
         f.instruction(&W::I64Const(0));
-        get_d_bits(f, n);
+        emit_d_bits_src(f, n);
         f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
         f.instruction(&W::I64And);
         f.instruction(&W::I64Eqz);
@@ -6659,10 +6659,20 @@ fn emit_mul_granularity_loss64(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::I64Add);
     f.instruction(&W::I64Const(0));
     f.instruction(&W::I64LtS);
-    emit_class64(f, rn, 2);
-    f.instruction(&W::I32And);
-    emit_class64(f, rm, 2);
-    f.instruction(&W::I32And);
+    for src in [rn, rm] {
+        emit_d_bits_src(f, src);
+        f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+        f.instruction(&W::I64And);
+        f.instruction(&W::I64Eqz);
+        f.instruction(&W::I32Eqz);
+        emit_d_bits_src(f, src);
+        f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+        f.instruction(&W::I64And);
+        f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+        f.instruction(&W::I64LtU);
+        f.instruction(&W::I32And);
+        f.instruction(&W::I32And);
+    }
 }
 
 /// Raise FPSCR.IXC when a finite f64 product is inexact: the Dekker
@@ -6683,7 +6693,7 @@ fn emit_mul_ixc64(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::I64LtU);
     f.instruction(&W::I32And);
     emit_two_product_err_ne64(f, Some(rn), Some(rm));
-    emit_mul_granularity_loss64(f, rn, rm);
+    emit_mul_granularity_loss64(f, Some(rn), Some(rm));
     f.instruction(&W::I32Or);
     f.instruction(&W::I32And);
     emit_ixc_or(f);
@@ -6809,9 +6819,8 @@ fn emit_div_ixc32(f: &mut Body, rn: u8, rm: u8) {
 
 /// Raise FPSCR.IXC when an f64 quotient is inexact: the rounded quotient
 /// times the divisor differs from the dividend, shown by the product
-/// rounding away from the dividend or by a nonzero two-product error term.
-/// Overflow already raises IXC; a subnormal quotient or divisor is not
-/// covered here.
+/// rounding away from the dividend, a nonzero two-product error term, or
+/// subnormal granularity loss in that product. Overflow already raises IXC.
 fn emit_div_ixc64(f: &mut Body, rn: u8, rm: u8) {
     // Stage the quotient in the i64 scratch for the splitting helpers.
     get_d_f64(f, rn);
@@ -6820,12 +6829,16 @@ fn emit_div_ixc64(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::I64ReinterpretF64);
     f.instruction(&W::LocalSet(L_D64));
     emit_finite64(f, rn);
-    emit_zero_or_normal64(f, Some(rm));
+    emit_finite64(f, rm);
     f.instruction(&W::I32And);
     emit_class64(f, rm, 0);
     f.instruction(&W::I32Eqz);
     f.instruction(&W::I32And);
-    emit_zero_or_normal64(f, None);
+    f.instruction(&W::LocalGet(L_D64));
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+    f.instruction(&W::I64LtU);
     f.instruction(&W::I32And);
     f.instruction(&W::LocalGet(L_D64));
     f.instruction(&W::F64ReinterpretI64);
@@ -6834,6 +6847,8 @@ fn emit_div_ixc64(f: &mut Body, rn: u8, rm: u8) {
     get_d_f64(f, rn);
     f.instruction(&W::F64Ne);
     emit_two_product_err_ne64(f, None, Some(rm));
+    f.instruction(&W::I32Or);
+    emit_mul_granularity_loss64(f, None, Some(rm));
     f.instruction(&W::I32Or);
     f.instruction(&W::I32And);
     emit_ixc_or(f);
