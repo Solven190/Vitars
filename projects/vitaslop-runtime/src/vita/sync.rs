@@ -1608,6 +1608,37 @@ pub(super) fn delete_timer(_ctx: &mut GuestCtx, st: &mut VitaState, id: i32) -> 
     }
 }
 
+// Timer info layout
+const TIMER_INFO_SIZE: u32 = 0x60;
+
+/// int sceKernelGetTimerInfo(SceUID timerId, SceKernelTimerInfo *info)
+///
+/// The caller's `size` bounds the copy, as the header states. No timer event is
+/// ever armed here, so schedule, interval, type, repeat and waiter count are 0.
+#[hostcall]
+pub(super) fn get_timer_info(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, info: Ptr) -> i32 {
+    match st.timer_info(id) {
+        Some((name, attr, active, base, current)) if info.addr() != 0 => {
+            let addr = info.addr();
+            let declared = ctx.read_u32(addr);
+            let mut bytes = [0u8; TIMER_INFO_SIZE as usize];
+            bytes[0..4].copy_from_slice(&declared.to_le_bytes());
+            bytes[4..8].copy_from_slice(&id.to_le_bytes());
+            let name = name.as_bytes();
+            let n = name.len().min(31);
+            bytes[8..8 + n].copy_from_slice(&name[..n]);
+            bytes[40..44].copy_from_slice(&attr.to_le_bytes());
+            bytes[44..48].copy_from_slice(&(active as u32).to_le_bytes());
+            bytes[48..56].copy_from_slice(&base.to_le_bytes());
+            bytes[56..64].copy_from_slice(&current.to_le_bytes());
+            let size = declared.min(TIMER_INFO_SIZE) as usize;
+            ctx.write_bytes(addr, &bytes[..size]);
+            0
+        }
+        _ => SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID as i32,
+    }
+}
+
 /// The one report for a timer call naming a uid that does not exist. It is a WARNING:
 /// either the title opened a timer we failed to create, or it is using a uid from a
 /// family we have not implemented, and both are ours to fix.
@@ -2527,6 +2558,111 @@ mod cond_info_tests {
             info(&mut bytes, &mut st, cond as u32, INFO),
             SCE_KERNEL_ERROR_UNKNOWN_COND_ID,
             "a deleted cond is unknown again"
+        );
+    }
+}
+
+#[cfg(test)]
+mod timer_info_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    const INFO: u32 = 0x1000;
+
+    #[test]
+    fn info_reports_live_fields_and_refuses_unknown_ids() {
+        fn info(bytes: &mut [u8], st: &mut VitaState, id: u32, addr: u32) -> u32 {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            (regs[0], regs[1]) = (id, addr);
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            get_timer_info(&mut ctx, st);
+            regs[0]
+        }
+        let word = |b: &[u8], a: u32| {
+            u32::from_le_bytes(b[a as usize..a as usize + 4].try_into().unwrap())
+        };
+        let wide = |b: &[u8], a: u32| {
+            u64::from_le_bytes(b[a as usize..a as usize + 8].try_into().unwrap())
+        };
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.charge_cpu_quantum(100_000);
+        let timer = st.create_timer("12345678901234567890123456789012345", 0x1234);
+        let sema = st.create_sema("s", 0, 0, 1);
+        assert_eq!(st.timer_set_time_us(timer, 7_000), Some(0));
+        let mut bytes = vec![0xffu8; 0x4000];
+        bytes[INFO as usize..INFO as usize + 4].copy_from_slice(&TIMER_INFO_SIZE.to_le_bytes());
+        let end = (INFO + TIMER_INFO_SIZE) as usize;
+        bytes[end..end + 4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            (regs[0], regs[1]) = (timer as u32, INFO);
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert!(matches!(
+                super::super::dispatch(0, 0x7E35_E10A, &mut ctx, &mut st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(regs[0], 0);
+        }
+        assert_eq!(word(&bytes, INFO), TIMER_INFO_SIZE);
+        assert_eq!(word(&bytes, INFO + 4), timer as u32);
+        assert_eq!(
+            &bytes[INFO as usize + 8..INFO as usize + 40],
+            b"1234567890123456789012345678901\0"
+        );
+        assert_eq!(word(&bytes, INFO + 40), 0x1234, "attr");
+        assert_eq!(word(&bytes, INFO + 44), 0, "active while stopped");
+        assert_eq!(wide(&bytes, INFO + 48), 7_000, "base while stopped");
+        assert_eq!(wide(&bytes, INFO + 56), 7_000, "current while stopped");
+        for at in [64, 72] {
+            assert_eq!(wide(&bytes, INFO + at), 0, "no event armed");
+        }
+        for at in [80, 84, 88, 92] {
+            assert_eq!(word(&bytes, INFO + at), 0);
+        }
+        assert_eq!(word(&bytes, INFO + TIMER_INFO_SIZE), 0xdead_beef);
+
+        assert_eq!(st.timer_start(timer), Some(false));
+        st.charge_cpu_quantum(5_000);
+        assert_eq!(info(&mut bytes, &mut st, timer as u32, INFO), 0);
+        assert_eq!(word(&bytes, INFO + 44), 1, "active while running");
+        assert_eq!(wide(&bytes, INFO + 48), 93_000, "base while running");
+        assert_eq!(wide(&bytes, INFO + 56), 12_000, "current while running");
+
+        assert_eq!(st.timer_stop(timer), Some(true));
+        assert_eq!(info(&mut bytes, &mut st, timer as u32, INFO), 0);
+        assert_eq!(word(&bytes, INFO + 44), 0);
+        assert_eq!(wide(&bytes, INFO + 48), 12_000, "base banks on stop");
+        assert_eq!(wide(&bytes, INFO + 56), 12_000);
+
+        // A shorter declared struct bounds the copy and keeps its size word.
+        bytes[INFO as usize..INFO as usize + 16].fill(0xff);
+        bytes[INFO as usize..INFO as usize + 4].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(info(&mut bytes, &mut st, timer as u32, INFO), 0);
+        assert_eq!(word(&bytes, INFO), 8);
+        assert_eq!(word(&bytes, INFO + 4), timer as u32);
+        assert_eq!(bytes[INFO as usize + 8], 0xff, "past the declared size");
+
+        for id in [0x7777, sema as u32] {
+            assert_eq!(
+                info(&mut bytes, &mut st, id, INFO),
+                SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID
+            );
+        }
+        assert_eq!(
+            info(&mut bytes, &mut st, timer as u32, 0),
+            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID
+        );
+        assert!(st.timer_delete(timer));
+        assert_eq!(
+            info(&mut bytes, &mut st, timer as u32, INFO),
+            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID,
+            "a deleted timer is unknown again"
         );
     }
 }

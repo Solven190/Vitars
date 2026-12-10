@@ -519,6 +519,7 @@ pub mod libkernel {
     pub const GET_SEMA_INFO: u32 = 0x595D_3FA6;
     pub const GET_MUTEX_INFO: u32 = 0x9A6C_43CA;
     pub const GET_COND_INFO: u32 = 0x6864_DCE2;
+    pub const GET_TIMER_INFO: u32 = 0x7E35_E10A;
     // Per-thread signals (sceKernelSendSignal's counterpart).
     pub const WAIT_SIGNAL: u32 = 0xADCA_94E5;
     // Callback-processing variants of the blocking waits. Same wait, plus a point at
@@ -3874,6 +3875,7 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::GET_SEMA_INFO => "sceKernelGetSemaInfo",
         lk::GET_MUTEX_INFO => "sceKernelGetMutexInfo",
         lk::GET_COND_INFO => "sceKernelGetCondInfo",
+        lk::GET_TIMER_INFO => "sceKernelGetTimerInfo",
         lk::WAIT_SIGNAL => "sceKernelWaitSignal",
         lk::WAIT_SEMA_CB => "sceKernelWaitSemaCB",
         lk::WAIT_THREAD_END_CB => "sceKernelWaitThreadEndCB",

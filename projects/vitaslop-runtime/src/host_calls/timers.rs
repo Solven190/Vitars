@@ -115,4 +115,18 @@ impl KernelTimers {
     pub(super) fn running(&self, uid: i32) -> bool {
         self.timers.iter().any(|t| t.uid == uid && t.running)
     }
+
+    // Timer info fields: name, attr, active, base time, current time.
+    pub(super) fn info(&self, uid: i32, now: u64) -> Option<(&str, u32, bool, u64, u64)> {
+        let t = self.timers.iter().find(|t| t.uid == uid)?;
+        let (base, current) = if t.running {
+            (
+                t.started_us.saturating_sub(t.accrued_us),
+                t.accrued_us + now.saturating_sub(t.started_us),
+            )
+        } else {
+            (t.accrued_us, t.accrued_us)
+        };
+        Some((t.name.as_str(), t.attr, t.running, base, current))
+    }
 }

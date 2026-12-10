@@ -74,6 +74,12 @@ impl VitaState {
         self.timers.running(uid)
     }
 
+    // Timer info fields
+    #[inline]
+    pub fn timer_info(&self, uid: i32) -> Option<(&str, u32, bool, u64, u64)> {
+        self.timers.info(uid, self.virtual_us)
+    }
+
     /// A shader-patcher program was created: it now holds one reference. See
     /// [`ProgramRefs`] for why references are counted.
     #[inline]
