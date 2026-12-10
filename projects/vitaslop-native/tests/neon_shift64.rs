@@ -661,6 +661,15 @@ fn fpscr_conversions_raise_ioc() {
     assert_eq!(run32(0xeefc, 0x3ac0, inf), IOC);
     assert_eq!(run32(0xeefd, 0x3ac0, inf | 0x8000_0000), IOC);
     assert_eq!(run32(0xeefd, 0x3ac0, one), 0);
+    // Finite overflow signals; the truncating boundary values do not.
+    assert_eq!(run32(0xeefd, 0x3ac0, 2_147_483_648.0f32.to_bits()), IOC);
+    assert_eq!(run32(0xeefd, 0x3ac0, 0x4eff_ffff), 0);
+    assert_eq!(run32(0xeefd, 0x3ac0, (-2_147_483_648.0f32).to_bits()), 0);
+    assert_eq!(run32(0xeefd, 0x3ac0, 0xcf00_0001), IOC);
+    assert_eq!(run32(0xeefc, 0x3ac0, 4_294_967_296.0f32.to_bits()), IOC);
+    assert_eq!(run32(0xeefc, 0x3ac0, 0x4f7f_ffff), 0);
+    assert_eq!(run32(0xeefc, 0x3ac0, (-1.0f32).to_bits()), IOC);
+    assert_eq!(run32(0xeefc, 0x3ac0, (-0.5f32).to_bits()), 0);
     // vcvt.f64.f32: only a signaling NaN signals.
     assert_eq!(run32(0xeeb7, 0x2ac0, 0x7f80_0001), IOC);
     assert_eq!(run32(0xeeb7, 0x2ac0, 0x7fc0_0000), 0);
@@ -686,6 +695,14 @@ fn fpscr_conversions_raise_ioc() {
     assert_eq!(run64(0xeefd, 0x3bc0, 0x7ff8_0000_0000_0000), IOC);
     assert_eq!(run64(0xeefc, 0x3bc0, inf), IOC);
     assert_eq!(run64(0xeefd, 0x3bc0, one), 0);
+    // Finite overflow signals; fractions truncating into range do not.
+    assert_eq!(run64(0xeefd, 0x3bc0, 2_147_483_648.0f64.to_bits()), IOC);
+    assert_eq!(run64(0xeefd, 0x3bc0, (-2_147_483_648.5f64).to_bits()), 0);
+    assert_eq!(run64(0xeefd, 0x3bc0, (-2_147_483_649.0f64).to_bits()), IOC);
+    assert_eq!(run64(0xeefc, 0x3bc0, 4_294_967_296.0f64.to_bits()), IOC);
+    assert_eq!(run64(0xeefc, 0x3bc0, 4_294_967_295.5f64.to_bits()), 0);
+    assert_eq!(run64(0xeefc, 0x3bc0, (-1.0f64).to_bits()), IOC);
+    assert_eq!(run64(0xeefc, 0x3bc0, (-0.5f64).to_bits()), 0);
     // vcvt.f32.f64: only a signaling NaN signals.
     assert_eq!(run64(0xeef7, 0x3bc0, 0x7ff0_0000_0000_0001), IOC);
     assert_eq!(run64(0xeef7, 0x3bc0, 0x7ff8_0000_0000_0000), 0);

@@ -6092,7 +6092,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(&W::GlobalSet(abi::fpscr_rest_global()));
         }
         CvtToInt { rd, rm, signed } => {
-            emit_cvt_int_flags32(f, *rm);
+            emit_cvt_int_flags32(f, *rm, *signed);
             // Round toward zero, saturating (matches ARM vcvt.{s,u}32.f32).
             get_s_f32(f, *rm);
             f.instruction(if *signed { &W::I32TruncSatF32S } else { &W::I32TruncSatF32U });
@@ -6168,7 +6168,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             set_d_f64(f, *d);
         }
         CvtIntFromF64 { s, d, signed } => {
-            emit_cvt_int_flags64(f, *d);
+            emit_cvt_int_flags64(f, *d, *signed);
             get_d_f64(f, *d);
             f.instruction(if *signed { &W::I32TruncSatF64S } else { &W::I32TruncSatF64U });
             f.instruction(&W::GlobalSet(abi::vfp_s_global(*s)));
@@ -6580,23 +6580,49 @@ fn emit_mul_acc_flags64(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bo
     emit_ioc_or(f);
 }
 
-/// Raise FPSCR.IOC for `vcvt.{s,u}32.f32` on a NaN or infinite operand.
-fn emit_cvt_int_flags32(f: &mut Body, rm: u8) {
+/// Raise FPSCR.IOC for `vcvt.{s,u}32.f32` on a NaN, infinite, or overflowing operand.
+fn emit_cvt_int_flags32(f: &mut Body, rm: u8, signed: bool) {
     f.instruction(&W::GlobalGet(abi::vfp_s_global(rm)));
     f.instruction(&W::I32Const(0x7fff_ffff));
     f.instruction(&W::I32And);
     f.instruction(&W::I32Const(0x7f80_0000));
     f.instruction(&W::I32GeU);
+    let (hi, lo) = if signed {
+        (2_147_483_648.0f32, -2_147_483_648.0f32)
+    } else {
+        (4_294_967_296.0f32, -1.0f32)
+    };
+    get_s_f32(f, rm);
+    f.instruction(&W::F32Const(hi.into()));
+    f.instruction(&W::F32Ge);
+    f.instruction(&W::I32Or);
+    get_s_f32(f, rm);
+    f.instruction(&W::F32Const(lo.into()));
+    f.instruction(if signed { &W::F32Lt } else { &W::F32Le });
+    f.instruction(&W::I32Or);
     emit_ioc_or(f);
 }
 
-/// Raise FPSCR.IOC for `vcvt.{s,u}32.f64` on a NaN or infinite operand.
-fn emit_cvt_int_flags64(f: &mut Body, d: u8) {
+/// Raise FPSCR.IOC for `vcvt.{s,u}32.f64` on a NaN, infinite, or overflowing operand.
+fn emit_cvt_int_flags64(f: &mut Body, d: u8, signed: bool) {
     get_d_bits(f, d);
     f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
     f.instruction(&W::I64And);
     f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
     f.instruction(&W::I64GeU);
+    let (hi, lo) = if signed {
+        (2_147_483_648.0f64, -2_147_483_649.0f64)
+    } else {
+        (4_294_967_296.0f64, -1.0f64)
+    };
+    get_d_f64(f, d);
+    f.instruction(&W::F64Const(hi.into()));
+    f.instruction(&W::F64Ge);
+    f.instruction(&W::I32Or);
+    get_d_f64(f, d);
+    f.instruction(&W::F64Const(lo.into()));
+    f.instruction(&W::F64Le);
+    f.instruction(&W::I32Or);
     emit_ioc_or(f);
 }
 
