@@ -13,6 +13,14 @@ use super::*;
 /// variable was deleted (the cond family's own spelling of WAIT_DELETE).
 const SCE_KERNEL_ERROR_WAIT_DELETE_COND: u32 = 0x8002_81A4;
 
+/// `SCE_KERNEL_ERROR_WAIT_DELETE_LW_MUTEX`: a lightweight-mutex locker released
+/// because the mutex was deleted.
+const SCE_KERNEL_ERROR_WAIT_DELETE_LW_MUTEX: u32 = 0x8002_81C2;
+
+/// `SCE_KERNEL_ERROR_WAIT_DELETE_LW_COND`: a lightweight-cond waiter released
+/// because the cond was deleted.
+const SCE_KERNEL_ERROR_WAIT_DELETE_LW_COND: u32 = 0x8002_81C3;
+
 /// What a sync operation needs from the scheduler: the clock, the calling thread, and the
 /// queues a release feeds. Built per call by `sched!` from `VitaState`'s fields - borrows only,
 /// so building one costs a few pointer copies.
@@ -1155,9 +1163,33 @@ impl SyncObjects {
         }
     }
 
-    pub(super) fn lwmutex_delete(&mut self, w: &mut dyn GuestWords, work: u32) {
+    /// Destroy the lightweight mutex at `work`: clear its identity stamp, drop
+    /// the record, and release every parked locker with
+    /// `SCE_KERNEL_ERROR_WAIT_DELETE_LW_MUTEX`. A locker that is really a
+    /// lightweight-cond waiter re-acquiring this mutex already carries its
+    /// resume code, so no second code is queued for it.
+    pub(super) fn lwmutex_delete(&mut self, cx: &mut Sched, w: &mut dyn GuestWords, work: u32) {
         lwwork::clear(w, work);
-        self.lwmutexes.retain(|m| m.work != work);
+        let mut waiters = Vec::new();
+        if let Some(idx) = self.lwmutexes.iter().position(|m| m.work == work) {
+            waiters = self.lwmutexes.remove(idx).waiters;
+        }
+        // Deferred cond re-acquires owed this mutex are released the same way;
+        // they already carry their timeout code.
+        self.pending_lwmutex_acquires.retain(|&(pending_work, thid)| {
+            if pending_work == work {
+                wake!(cx, thid);
+                false
+            } else {
+                true
+            }
+        });
+        for waiter in waiters {
+            wake!(cx, waiter.thid);
+            if !cx.resume_codes.iter().any(|&(t, _)| t == waiter.thid) {
+                cx.resume_code(waiter.thid, SCE_KERNEL_ERROR_WAIT_DELETE_LW_MUTEX);
+            }
+        }
     }
 
     /// Acquire the lightweight mutex at `work` on behalf of thread `thid` (not the
@@ -1172,6 +1204,13 @@ impl SyncObjects {
         work: u32,
         thid: i32,
     ) {
+        // The bound mutex was deleted while this waiter was parked: wake it
+        // without taking or queueing on the dead work area, which would
+        // resurrect the mutex or park the waiter on it for good.
+        if !lwwork::is_mutex(w, work) {
+            wake!(cx, thid);
+            return;
+        }
         if self.lwmutex_take_for(w, work, thid, 1) {
             wake!(cx, thid);
             return;
@@ -1350,6 +1389,36 @@ impl SyncObjects {
                 }
             }
         }
+    }
+
+    /// Destroy lightweight cond `work`: drop its binding and release every
+    /// parked waiter with `SCE_KERNEL_ERROR_WAIT_DELETE_LW_COND`, re-acquiring
+    /// the bound mutex for each first - a cond wait returns holding its mutex,
+    /// on an error path as on a signal. `false` for an unknown cond.
+    pub(super) fn lwcond_delete(
+        &mut self,
+        cx: &mut Sched,
+        w: &mut dyn GuestWords,
+        work: u32,
+    ) -> bool {
+        let Some(idx) = self.lwcond_mutex.iter().position(|&(c, _)| c == work) else {
+            return false;
+        };
+        let (_, mutex_work) = self.lwcond_mutex.remove(idx);
+        let mut woken = Vec::new();
+        self.lwcond_waiters.retain(|&(thid, cond, _)| {
+            if cond == work {
+                woken.push(thid);
+                false
+            } else {
+                true
+            }
+        });
+        for thid in woken {
+            cx.resume_code(thid, SCE_KERNEL_ERROR_WAIT_DELETE_LW_COND);
+            self.lwmutex_acquire_for(cx, w, mutex_work, thid);
+        }
+        true
     }
 
     /// Drop `thid` from the lightweight-cond wait list - its thread is gone.

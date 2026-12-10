@@ -271,15 +271,12 @@ fn resolve_mutex(ctx: &mut GuestCtx, st: &mut VitaState, work: u32) -> u32 {
 /// this id to map the copy back to the canonical cond.
 pub(super) fn create_lw_cond(ctx: &mut GuestCtx, st: &mut VitaState) {
     let cond_work = ctx.arg(0);
-    let mutex_work = ctx.arg(3);
+    // Resolve a possibly-copied mutex work area to its canonical mutex, so
+    // the binding names the same object lock/unlock/delete operate on.
+    let mutex_work = resolve_mutex(ctx, st, ctx.arg(3));
     st.lwcond_bind_mutex(cond_work, mutex_work);
     ctx.write_bytes(cond_work, &[0u8; LW_COND_WORK_SIZE]);
     ctx.write_u32(cond_work, cond_work);
-    ctx.ret(0);
-}
-
-/// The shared lock/unlock/wait/signal/delete outcome: success.
-pub(super) fn succeed(ctx: &mut GuestCtx) {
     ctx.ret(0);
 }
 
@@ -506,12 +503,23 @@ pub(super) fn unlock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
     ctx.ret(0);
 }
 
-/// int sceKernelDeleteLwMutex(SceKernelLwMutexWork *pWork): clear the work area's identity
-/// stamp and forget the parked queue.
+/// int sceKernelDeleteLwMutex(SceKernelLwMutexWork *pWork): clear the work area's
+/// identity stamp and release parked lockers with WAIT_DELETE_LW_MUTEX.
 pub(super) fn delete_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
     let work = resolve_mutex(ctx, st, ctx.arg(0));
     st.lwmutex_delete(ctx, work);
     ctx.ret(0);
+}
+
+/// int sceKernelDeleteLwCond(SceKernelLwCondWork *pWork): drop the cond and
+/// release parked waiters with WAIT_DELETE_LW_COND, re-acquiring the bound
+/// mutex for each. An unknown cond reports itself instead of succeeding.
+pub(super) fn delete_lw_cond(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let work = ctx.arg(0);
+    match resolve_cond(ctx, st, work) {
+        Some(canonical) if st.lwcond_delete(ctx, canonical) => ctx.ret(0),
+        _ => ctx.ret(ERR_UNKNOWN_LW_COND_ID),
+    }
 }
 
 #[cfg(test)]

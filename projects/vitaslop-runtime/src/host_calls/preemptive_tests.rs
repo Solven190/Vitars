@@ -1004,6 +1004,63 @@ fn lightweight_cond_wait_releases_and_reacquires_its_bound_mutex() {
 }
 
 #[test]
+fn deleting_lightweight_sync_releases_its_waiters() {
+    let mut st = state();
+    let w = &mut Words::default();
+    let mutex_work = 0x8000;
+    let cond_work = 0x8100;
+    created_lwmutex(&mut st, w, mutex_work);
+    st.lwcond_bind_mutex(cond_work, mutex_work);
+    // Thread 1 holds the mutex and waits on the cond; thread 2 then holds it,
+    // and thread 3 parks locking it.
+    st.set_current(1);
+    assert!(st.lwmutex_lock(w, mutex_work, None));
+    assert!(st.lwcond_wait(w, cond_work, 0));
+    st.set_current(2);
+    assert!(st.lwmutex_lock(w, mutex_work, None));
+    st.set_current(3);
+    assert!(!st.lwmutex_lock(w, mutex_work, None), "parked behind 2");
+    // Deleting the cond queues thread 1 behind thread 2 to re-acquire, with
+    // its WAIT_DELETE_LW_COND code; it is not runnable yet.
+    assert!(st.lwcond_delete(w, cond_work));
+    assert!(st.take_wakes().is_empty(), "cond waiter re-acquires first");
+    assert!(!st.lwcond_delete(w, cond_work), "second delete is unknown");
+    // Deleting the mutex releases both queued threads. Thread 3's lock
+    // answers WAIT_DELETE_LW_MUTEX; thread 1 keeps exactly its cond code.
+    st.lwmutex_delete(w, mutex_work);
+    let mut wakes = st.take_wakes();
+    wakes.sort_unstable();
+    assert_eq!(wakes, vec![1, 3]);
+    assert_eq!(st.take_resume_code(3), Some(0x8002_81C2));
+    assert_eq!(st.take_resume_code(3), None);
+    assert_eq!(st.take_resume_code(1), Some(0x8002_81C3));
+    assert_eq!(st.take_resume_code(1), None, "no stale second code");
+}
+
+#[test]
+fn deleting_a_cond_bound_mutex_does_not_resurrect_it_on_cond_delete() {
+    let mut st = state();
+    let w = &mut Words::default();
+    let mutex_work = 0x8000;
+    let cond_work = 0x8100;
+    created_lwmutex(&mut st, w, mutex_work);
+    st.lwcond_bind_mutex(cond_work, mutex_work);
+    st.set_current(1);
+    assert!(st.lwmutex_lock(w, mutex_work, None));
+    assert!(st.lwcond_wait(w, cond_work, 0));
+    // The mutex is deleted while the cond waiter is parked on the cond.
+    st.set_current(2);
+    st.lwmutex_delete(w, mutex_work);
+    assert!(st.take_wakes().is_empty(), "cond waiter still parked");
+    // Deleting the cond wakes the waiter with its code, without taking or
+    // recreating the dead mutex.
+    assert!(st.lwcond_delete(w, cond_work));
+    assert_eq!(st.take_wakes(), vec![1]);
+    assert_eq!(st.take_resume_code(1), Some(0x8002_81C3));
+    assert!(!st.lwmutex_is_known(mutex_work), "mutex stays deleted");
+}
+
+#[test]
 fn mutex_is_recursive_for_the_owner() {
     let mut st = state();
     // The KERNEL MUTEX TABLE lives in guest memory; these tests supply a stub for it.

@@ -1651,10 +1651,7 @@ fn dispatch_inner(
             cont!(lwsync::unlock_lw_mutex(ctx, st))
         }
         lw_nid::DELETE_LW_MUTEX => cont!(lwsync::delete_lw_mutex(ctx, st)),
-        // A lightweight cond has no persistent host record beyond its parked waiters
-        // (keyed by work address in `wait_lw_cond`/`signal_lw_cond`), so delete is a
-        // bare success.
-        lw_nid::DELETE_LW_COND => cont!(lwsync::succeed(ctx)),
+        lw_nid::DELETE_LW_COND => cont!(lwsync::delete_lw_cond(ctx, st)),
 
         // --- sync: heavyweight mutex / sema / cond / event flag -----------------
         sync_nid::CREATE_MUTEX => cont!(sync::create_mutex(ctx, st)),

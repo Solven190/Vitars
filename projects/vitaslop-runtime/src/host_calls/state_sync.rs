@@ -402,12 +402,13 @@ impl VitaState {
         self.sync.lwmutex_unlock(&mut cx, w, work, count)
     }
 
-    /// Forget the lightweight mutex at `work` (`sceKernelDeleteLwMutex`), clearing the
-    /// identity stamp so a guest that kept the pointer cannot take the stale work area
-    /// inline.
-    #[inline]
+    /// Destroy the lightweight mutex at `work` (`sceKernelDeleteLwMutex`), clearing
+    /// the identity stamp so a guest that kept the pointer cannot take the stale
+    /// work area inline, and releasing parked lockers with
+    /// `SCE_KERNEL_ERROR_WAIT_DELETE_LW_MUTEX`.
     pub fn lwmutex_delete(&mut self, w: &mut dyn GuestWords, work: u32) {
-        self.sync.lwmutex_delete(w, work)
+        let mut cx = sched!(self);
+        self.sync.lwmutex_delete(&mut cx, w, work)
     }
 
     /// Resolve the deferred lightweight-mutex handoffs queued where no guest memory was
@@ -517,6 +518,14 @@ impl VitaState {
     pub fn lwcond_signal(&mut self, w: &mut dyn GuestWords, work: u32, all: bool) {
         let mut cx = sched!(self);
         self.sync.lwcond_signal(&mut cx, w, work, all)
+    }
+
+    /// Destroy lightweight cond `work`, releasing its parked waiters with
+    /// `SCE_KERNEL_ERROR_WAIT_DELETE_LW_COND` after re-acquiring the bound
+    /// mutex for each. `false` for an unknown cond.
+    pub fn lwcond_delete(&mut self, w: &mut dyn GuestWords, work: u32) -> bool {
+        let mut cx = sched!(self);
+        self.sync.lwcond_delete(&mut cx, w, work)
     }
 
     // --- event flags ---
