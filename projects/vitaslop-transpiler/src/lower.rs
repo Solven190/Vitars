@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use yaxpeax_arch::{Decoder, U8Reader};
 use yaxpeax_arm::armv7::{
-    ConditionCode, InstDecoder, Instruction, NeonOp, Opcode, Operand, Reg, RegShift, RegShiftStyle,
-    SIMDDataType, SIMDElement, SIMDSizeCode, ShiftStyle, VfpType,
+    Bank, ConditionCode, InstDecoder, Instruction, NeonOp, Opcode, Operand, Reg, RegShift,
+    RegShiftStyle, SIMDDataType, SIMDElement, SIMDSizeCode, ShiftStyle, StatusRegMask, VfpType,
 };
 
 use crate::{DecodeGap, DecodeGapReason, Error};
@@ -3236,6 +3236,33 @@ fn lower_effects(inst: &Instruction, addr: u32, in_it: bool) -> Result<Vec<Stmt>
             }
         }
 
+        // `mrs Rd, APSR` / `msr APSR_<fields>, Rn|#imm`: the application-level
+        // status register (NZCV, Q, GE). The decoder names the A32 read CPSR
+        // (the same encoding at application level) and the T32 read a banked
+        // r8_usr; SPSR and the privileged CPSR fields stay unsupported.
+        MRS => {
+            let rd = regnum(&ops[0]).ok_or_else(err)?;
+            let apsr = match &ops[1] {
+                Operand::APSR | Operand::CPSR => true,
+                Operand::BankedReg(Bank::Usr, r) => r.number() == 8,
+                _ => false,
+            };
+            if !apsr {
+                return Err(Error::Unsupported { addr, opcode: inst.opcode });
+            }
+            out.push(Stmt::MrsApsr { rd });
+        }
+        MSR => {
+            let (nzcvq, ge) = match &ops[0] {
+                Operand::StatusRegMask(StatusRegMask::APSR_NZCVQ) => (true, false),
+                Operand::StatusRegMask(StatusRegMask::APSR_G) => (false, true),
+                Operand::StatusRegMask(StatusRegMask::APSR_NZCVQG) => (true, true),
+                _ => return Err(Error::Unsupported { addr, opcode: inst.opcode }),
+            };
+            let src = operand_value(&ops[1], pc_const).ok_or_else(err)?;
+            out.push(Stmt::MsrApsr { src, nzcvq, ge });
+        }
+
         ADR => {
             // adr rd, label => rd = pc-relative constant. pc is addr+8 in ARM,
             // (addr+4) word-aligned in Thumb. Const-folded.
@@ -3609,13 +3636,24 @@ fn lower_effects(inst: &Instruction, addr: u32, in_it: bool) -> Result<Vec<Stmt>
             }
         }
         // qadd rd, rm, rn = sat(rm + rn); qsub = sat(rm - rn); the `d` forms double rn first,
-        // saturating that too. The Q flag they set is not modelled (nothing here reads it).
+        // saturating that too. Either saturation sets APSR.Q.
         QADD | QSUB | QDADD | QDSUB => {
             let rd = regnum(&ops[0]).ok_or_else(err)?;
             let rm = operand_value(&ops[1], pc_const).ok_or_else(err)?;
             let rn = operand_value(&ops[2], pc_const).ok_or_else(err)?;
-            let rn = if matches!(inst.opcode, QDADD | QDSUB) { sat_add(rn.clone(), rn) } else { rn };
-            let value = if matches!(inst.opcode, QADD | QDADD) { sat_add(rm, rn) } else { sat_sub(rm, rn) };
+            let (rn, doubled_ovf) = if matches!(inst.opcode, QDADD | QDSUB) {
+                let (v, ovf) = sat_add(rn.clone(), rn);
+                (v, Some(ovf))
+            } else {
+                (rn, None)
+            };
+            let (value, ovf) =
+                if matches!(inst.opcode, QADD | QDADD) { sat_add(rm, rn) } else { sat_sub(rm, rn) };
+            let ovf = match doubled_ovf {
+                Some(d) => bin(BinOp::Or, d, ovf),
+                None => ovf,
+            };
+            out.push(Stmt::SetQ(bin(BinOp::Lsr, ovf, Value::Imm(31))));
             out.push(Stmt::SetReg(rd, value));
         }
         // clz rd, rm.
@@ -3906,11 +3944,8 @@ fn lower_effects(inst: &Instruction, addr: u32, in_it: bool) -> Result<Vec<Stmt>
             //   * the clamped value for `ssat` is `(x >> 31) ^ max`: 0 ^ max = max for a
             //     positive x, and ~max = min for a negative one. No compare needed.
             //
-            // **The Q flag is NOT set.** ARM makes saturation sticky in APSR.Q, and this
-            // engine models only N/Z/C/V, so a title that reads Q back (via `mrs`) would
-            // see it clear. That is a real gap rather than a silent approximation of the
-            // RESULT, which is exact; nothing observed so far reads Q, and modelling it
-            // means a fifth flag global.
+            // Saturation in either half sets APSR.Q (sticky), via the all-ones
+            // overflow mask each clamp already computes.
             let rd = regnum(&ops[0]).ok_or_else(err)?;
             let n = imm(&ops[1]).ok_or_else(err)?;
             // The Thumb decoder's 5-bit field can name widths the architecture does not
@@ -3954,11 +3989,12 @@ fn lower_effects(inst: &Instruction, addr: u32, in_it: bool) -> Result<Vec<Stmt>
                     let over = nonzero_mask(bin(BinOp::Xor, sat, x.clone()));
                     let clamped =
                         bin(BinOp::Xor, bin(BinOp::Asr, x.clone(), Value::Imm(31)), Value::Imm(max));
-                    bin(
+                    let value = bin(
                         BinOp::Or,
                         bin(BinOp::And, x, Value::Not(Box::new(over.clone()))),
-                        bin(BinOp::And, clamped, over),
-                    )
+                        bin(BinOp::And, clamped, over.clone()),
+                    );
+                    (value, over)
                 } else {
                     // n is 0..=31 (0..=15 for the dual form); the range is [0, 2^n - 1].
                     // A negative source clamps to 0 and anything with a bit at or above n
@@ -3970,23 +4006,30 @@ fn lower_effects(inst: &Instruction, addr: u32, in_it: bool) -> Result<Vec<Stmt>
                     let picked = bin(
                         BinOp::Or,
                         bin(BinOp::And, x, Value::Not(Box::new(over.clone()))),
-                        bin(BinOp::And, Value::Imm(max), over),
+                        bin(BinOp::And, Value::Imm(max), over.clone()),
                     );
-                    bin(BinOp::And, picked, Value::Not(Box::new(neg)))
+                    let value = bin(BinOp::And, picked, Value::Not(Box::new(neg.clone())));
+                    (value, bin(BinOp::Or, over, neg))
                 }
             };
             let rm = operand_value(&ops[2], pc_const).ok_or_else(err)?;
-            let result = if matches!(inst.opcode, SSAT16 | USAT16) {
+            let (result, over) = if matches!(inst.opcode, SSAT16 | USAT16) {
                 let lo = bin(BinOp::Asr, bin(BinOp::Shl, rm.clone(), Value::Imm(16)), Value::Imm(16));
                 let hi = bin(BinOp::Asr, rm, Value::Imm(16));
-                bin(
-                    BinOp::Or,
-                    bin(BinOp::And, saturate(lo), Value::Imm(0xFFFF)),
-                    bin(BinOp::Shl, saturate(hi), Value::Imm(16)),
+                let (lo, lo_over) = saturate(lo);
+                let (hi, hi_over) = saturate(hi);
+                (
+                    bin(
+                        BinOp::Or,
+                        bin(BinOp::And, lo, Value::Imm(0xFFFF)),
+                        bin(BinOp::Shl, hi, Value::Imm(16)),
+                    ),
+                    bin(BinOp::Or, lo_over, hi_over),
                 )
             } else {
                 saturate(rm)
             };
+            out.push(Stmt::SetQ(over));
             out.push(Stmt::SetReg(rd, result));
         }
 
@@ -4563,18 +4606,18 @@ fn long_nz(lo: u8, hi: u8) -> Value {
 /// differs from the sum's), when it is the bound on `a`'s side - `(a >> 31) ^ 0x7fffffff`
 /// is 0x7fffffff for a non-negative `a` and 0x80000000 for a negative one. Selected with a
 /// mask, `s ^ ((s ^ bound) & -overflow)`, since the IR has no select.
-fn sat_add(a: Value, b: Value) -> Value {
+fn sat_add(a: Value, b: Value) -> (Value, Value) {
     let s = bin(BinOp::Add, a.clone(), b.clone());
     let ovf = bin(BinOp::And, bin(BinOp::Xor, a.clone(), s.clone()), bin(BinOp::Xor, b, s.clone()));
-    saturate(a, s, ovf)
+    (saturate(a, s, ovf.clone()), ovf)
 }
 
 /// Signed saturating `a - b`: overflow when the operands' signs differ and the result's
 /// differs from `a`'s.
-fn sat_sub(a: Value, b: Value) -> Value {
+fn sat_sub(a: Value, b: Value) -> (Value, Value) {
     let s = bin(BinOp::Sub, a.clone(), b.clone());
     let ovf = bin(BinOp::And, bin(BinOp::Xor, a.clone(), b), bin(BinOp::Xor, a.clone(), s.clone()));
-    saturate(a, s, ovf)
+    (saturate(a, s, ovf.clone()), ovf)
 }
 
 /// `s`, or the bound on `a`'s side when bit 31 of `ovf` is set.

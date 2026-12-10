@@ -289,3 +289,97 @@ fn thumb2_shift_by_32_is_not_a_shift_by_0() {
     // add.w r0, r1, r2, asr #32  ->  5 + (-1)
     assert_eq!(t32(0xeb01, 0x0022, regs), 4);
 }
+
+/// Run a short ARM-state sequence with r0..r3 seeded, returning r0.
+fn arm_seq(words: &[u32], regs: [u32; 4]) -> u32 {
+    let code: Vec<u8> = words.iter().chain([BX_LR].iter()).flat_map(|w| w.to_le_bytes()).collect();
+    let abi = HostAbi::default();
+    let mut vm = Vm::new(&code, BASE, false, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    for (i, v) in regs.iter().enumerate() {
+        vm.set_reg(i, *v);
+    }
+    vm.call(BASE).expect("run");
+    vm.get_reg(0)
+}
+
+/// Run a short Thumb sequence with r0..r3 seeded, returning r0.
+fn thumb_seq(halfwords: &[u16], regs: [u32; 4]) -> u32 {
+    let code: Vec<u8> =
+        halfwords.iter().chain([0x4770].iter()).flat_map(|h| h.to_le_bytes()).collect();
+    let abi = HostAbi::default();
+    let mut vm = Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    for (i, v) in regs.iter().enumerate() {
+        vm.set_reg(i, *v);
+    }
+    vm.call(BASE).expect("run");
+    vm.get_reg(0)
+}
+
+const MRS_R0_APSR: u32 = 0xe10f_0000; // mrs r0, apsr
+const Q_BIT: u32 = 1 << 27;
+
+#[test]
+fn apsr_q_tracks_integer_saturation() {
+    // ssat r2, #8, r1 saturating / not, then read the APSR back.
+    assert_eq!(arm_seq(&[0xe6a7_2011, MRS_R0_APSR], [0, 300, 0, 0]) & Q_BIT, Q_BIT);
+    assert_eq!(arm_seq(&[0xe6a7_2011, MRS_R0_APSR], [0, 100, 0, 0]) & Q_BIT, 0);
+    // usat r2, #8, r1 of a negative value clamps to 0 and sets Q.
+    assert_eq!(arm_seq(&[0xe6e8_2011, MRS_R0_APSR], [0, (-5i32) as u32, 0, 0]) & Q_BIT, Q_BIT);
+    // Q is sticky: a later non-saturating ssat (r3 = 100) leaves it set.
+    assert_eq!(
+        arm_seq(&[0xe6a7_2011, 0xe6a7_2013, MRS_R0_APSR], [0, 300, 0, 100]) & Q_BIT,
+        Q_BIT
+    );
+    // qadd r2, r1, r2 overflowing sets Q; landing on the maximum does not.
+    assert_eq!(
+        arm_seq(&[0xe102_2051, MRS_R0_APSR], [0, 0x7fff_ffff, 1, 0]) & Q_BIT,
+        Q_BIT
+    );
+    assert_eq!(arm_seq(&[0xe102_2051, MRS_R0_APSR], [0, 0x7fff_fffe, 1, 0]) & Q_BIT, 0);
+    // uqadd8 r2, r1, r2 with one lane clamping sets Q.
+    assert_eq!(
+        arm_seq(&[0xe661_2f92, MRS_R0_APSR], [0, 0xff00_0000, 0x0100_0000, 0]) & Q_BIT,
+        Q_BIT
+    );
+    assert_eq!(arm_seq(&[0xe661_2f92, MRS_R0_APSR], [0, 0x0102_0304, 0x0101_0101, 0]) & Q_BIT, 0);
+}
+
+#[test]
+fn msr_apsr_writes_named_fields_only() {
+    // msr apsr_nzcvq, r1 then mrs: NZCVQ read back exactly, GE untouched (0).
+    assert_eq!(arm_seq(&[0xe128_f001, MRS_R0_APSR], [0, 0xf800_0000, 0, 0]), 0xf800_0000);
+    // Clearing through msr after a saturating ssat clears Q.
+    assert_eq!(
+        arm_seq(&[0xe6a7_2011, 0xe128_f003, MRS_R0_APSR], [0, 300, 0, 0]) & Q_BIT,
+        0
+    );
+    // msr apsr_g, r3 writes GE[19:16] and leaves Q (set by the ssat) alone.
+    assert_eq!(
+        arm_seq(&[0xe6a7_2011, 0xe124_f003, MRS_R0_APSR], [0, 300, 0, 0x0005_0000]),
+        Q_BIT | 0x0005_0000
+    );
+    // A modulo parallel add deposits GE, and mrs reads it in bits [19:16].
+    assert_eq!(
+        arm_seq(&[0xe651_2f92, MRS_R0_APSR], [0, 0xff01_7f80, 0x0101_0180, 0]) & 0x000f_0000,
+        0x0009_0000
+    );
+    // GE is architectural state across a guest call, both ways: msr apsr_g in
+    // the caller is read by mrs in the callee, and a uadd8 in the callee is
+    // read by mrs back in the caller. (each bl steps over the caller's bx lr.)
+    assert_eq!(
+        arm_seq(
+            &[0xe124_f003, 0xeb00_0000, BX_LR, MRS_R0_APSR, BX_LR],
+            [0, 0, 0, 0x0005_0000]
+        ) & 0x000f_0000,
+        0x0005_0000
+    );
+    assert_eq!(
+        arm_seq(
+            &[0xeb00_0001, MRS_R0_APSR, BX_LR, 0xe651_2f92, BX_LR],
+            [0, 0xff01_7f80, 0x0101_0180, 0]
+        ) & 0x000f_0000,
+        0x0009_0000
+    );
+    // Thumb forms: msr apsr_nzcvq, r1 / mrs r0, apsr.
+    assert_eq!(thumb_seq(&[0xf381, 0x8800, 0xf3ef, 0x8000], [0, Q_BIT, 0, 0]), Q_BIT);
+}

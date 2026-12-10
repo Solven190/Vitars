@@ -635,14 +635,24 @@ pub enum Stmt {
     /// An ARMv6 parallel add/subtract (`uadd8`, `uqsub8`, `shadd16`, `qasx`, ...): the
     /// register is split into byte or halfword lanes and each lane is added or
     /// subtracted independently - see [`ParallelOp`]. The modulo forms set the APSR GE
-    /// bits (held in a scratch local for a later [`Sel`] to consume); the saturating and
-    /// halving forms leave GE alone. `uadd8`/`sel` and `uqsub8` against `0x01010101` are
+    /// bits (held in their own global for a later [`Sel`] to consume); the saturating
+    /// forms set APSR.Q on a lane clamp and leave GE alone, as do the halving forms. `uadd8`/`sel` and `uqsub8` against `0x01010101` are
     /// the word-at-a-time zero-byte searches of optimized `strlen`/`strcpy`/`memchr`.
     Parallel { op: ParallelOp, rd: u8, rn: u8, rm: u8 },
     /// Byte-wise select by the GE flags (`sel`): for each byte, `rd.byte[i] =
     /// GE[i] ? rn.byte[i] : rm.byte[i]`, reading the GE bits a preceding parallel
     /// add/sub (a modulo [`Parallel`]) deposited.
     Sel { rd: u8, rn: u8, rm: u8 },
+    /// Set APSR.Q (sticky) when `value` is nonzero: an integer saturating form
+    /// saturated. Q is only ever set this way and cleared by [`Stmt::MsrApsr`].
+    SetQ(Value),
+    /// Read the APSR into `rd` (`mrs Rd, APSR`): NZCV in bits [31:28], Q in
+    /// bit 27, GE in bits [19:16], every other bit zero.
+    MrsApsr { rd: u8 },
+    /// Write the APSR fields `msr APSR_<fields>, <src>` names: `nzcvq` writes
+    /// N/Z/C/V/Q from bits [31:27], `ge` writes GE from bits [19:16]. At least
+    /// one of the two is set; no other APSR bit is writable at application level.
+    MsrApsr { src: Value, nzcvq: bool, ge: bool },
     /// A register-controlled shift (`lsl/lsr/asr Rd, Rn, Rm`) where the amount is a
     /// runtime value (ARM uses `Rm[7:0]`, range 0..255). Both the result and the
     /// shifter carry-out depend on the amount in a way wasm's mod-32-masked shifts

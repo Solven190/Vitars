@@ -212,9 +212,20 @@ fn stmt_effect(s: &Stmt) -> (FlagMask, FlagMask) {
         Stmt::Neon(NeonStmt::ElemMem { addr, .. }) => (value_reads(addr), FlagMask::NONE),
         Stmt::Neon(_) => (FlagMask::NONE, FlagMask::NONE),
         // A modulo parallel add/sub writes the APSR GE bits and `sel` reads them. GE is modelled separately
-        // from NZCV - it lives in a scratch local, not in a flag global - so neither
-        // touches anything here. Both take register numbers, not expressions.
+        // from NZCV - its own global, not a flag global - so neither touches
+        // anything here. Both take register numbers, not expressions.
         Stmt::Parallel { .. } | Stmt::Sel { .. } => (FlagMask::NONE, FlagMask::NONE),
+        // APSR.Q is not one of the four: setting it reads and writes no NZCV flag.
+        Stmt::SetQ(v) => (value_reads(v), FlagMask::NONE),
+        // `mrs Rd, APSR` reads all four into the register, so a writer feeding it
+        // is live however far back it sits.
+        Stmt::MrsApsr { .. } => (FlagMask::ALL, FlagMask::NONE),
+        // `msr APSR_nzcvq, Rn` overwrites all four; the `APSR_g` form touches
+        // only GE. The source expression is evaluated either way.
+        Stmt::MsrApsr { src, nzcvq, .. } => (
+            value_reads(src),
+            if *nzcvq { FlagMask::ALL } else { FlagMask::NONE },
+        ),
         // Everything that leaves this function - a host call, a guest call, an svc - is
         // treated as reading all four. The callee is not analysed, the host marshals the
         // flags as part of the register file, and a wrong answer here is a miscompile
@@ -276,6 +287,7 @@ fn for_each_value(s: &Stmt, f: &mut impl FnMut(&Value)) {
         Stmt::VfpMem { addr, .. } => f(addr),
         Stmt::Neon(NeonStmt::ElemMem { addr, .. }) => f(addr),
         Stmt::CallIndirect { addr, .. } => f(addr),
+        Stmt::SetQ(v) | Stmt::MsrApsr { src: v, .. } => f(v),
         Stmt::Guard(_, inner) => {
             for s in inner {
                 for_each_value(s, f);
@@ -286,6 +298,7 @@ fn for_each_value(s: &Stmt, f: &mut impl FnMut(&Value)) {
         | Stmt::Neon(_)
         | Stmt::Parallel { .. }
         | Stmt::Sel { .. }
+        | Stmt::MrsApsr { .. }
         | Stmt::Import(_)
         | Stmt::Svc(_)
         | Stmt::Call { .. } => {}

@@ -135,6 +135,7 @@ pub enum StmtKind {
     SetThreadPtr,
     Parallel,
     Sel,
+    Apsr,
     ShiftRegFlags,
     /// Arming or clearing the exclusive monitor (`LDREX`/`STREX`).
     ExclSet,
@@ -145,7 +146,7 @@ pub enum StmtKind {
 }
 
 impl StmtKind {
-    pub const COUNT: usize = 22;
+    pub const COUNT: usize = 23;
 
     pub const ALL: [StmtKind; Self::COUNT] = [
         StmtKind::SetReg,
@@ -166,6 +167,7 @@ impl StmtKind {
         StmtKind::SetThreadPtr,
         StmtKind::Parallel,
         StmtKind::Sel,
+        StmtKind::Apsr,
         StmtKind::ShiftRegFlags,
         StmtKind::ExclSet,
         StmtKind::Exclusive,
@@ -200,6 +202,7 @@ impl StmtKind {
             Stmt::SetThreadPtr(..) => StmtKind::SetThreadPtr,
             Stmt::Parallel { .. } => StmtKind::Parallel,
             Stmt::Sel { .. } => StmtKind::Sel,
+            Stmt::SetQ(..) | Stmt::MrsApsr { .. } | Stmt::MsrApsr { .. } => StmtKind::Apsr,
             Stmt::ShiftRegFlags { .. } | Stmt::Shifter { .. } => StmtKind::ShiftRegFlags,
             Stmt::SetRet(..) => StmtKind::SetReg,
         }
@@ -225,6 +228,7 @@ impl StmtKind {
             StmtKind::SetThreadPtr => "set-thread-ptr",
             StmtKind::Parallel => "parallel add/sub",
             StmtKind::Sel => "sel",
+            StmtKind::Apsr => "apsr",
             StmtKind::ShiftRegFlags => "shift-reg-flags",
             StmtKind::ExclSet => "excl-set",
             StmtKind::Exclusive => "exclusive (smp)",
@@ -2305,41 +2309,26 @@ const L_T2: u32 = 3;
 /// Fourth i32 scratch: the carry-in of add/sub-family flag computation (an
 /// immediate, or the C flag for adc/sbc).
 const L_T3: u32 = 4;
-/// The four APSR `GE` bits (bits [3:0]) that a byte-wise parallel add/sub
-/// (`uadd8`, any modulo [`Stmt::Parallel`]) deposits and a later `sel` reads. A dedicated local, not one of the
-/// `L_T*` scratches, because `sel` can be several instructions after the
-/// `uadd8` and the scratches are clobbered in between (the byte-search loop in
-/// `strlen` interleaves loads).
-const L_GE: u32 = 5;
-/// The rebased address of a store, held across the guest-store dirty mark
-/// ([`emit_dirty_mark`]) so the mark can index the map and still hand the address to
-/// the store. Its own local, not one of the `L_T*` scratches, because a store's
-/// address is on the stack at points where those are live (the watchpoint path parks
-/// the address in `L_T0` and the value in `L_T1`).
-///
-/// Declared even in a build with tracking off, where nothing reads it: a wasm local is
-/// inert and the engine drops it, and making the declaration conditional would make
-/// every index after it depend on a knob.
-const L_DIRTY: u32 = 6;
+const L_DIRTY: u32 = 5;
 /// The decremented vblank-spin budget, held between the store that writes it back and the
 /// test that reads it ([`crate::InlineOp::LoadMirrorParking`]). Its own local rather than
 /// one of the `L_T*` scratches for the same reason [`L_DIRTY`] is: those are live inside a
 /// single instruction's lowering, and nothing here should have to reason about which
 /// instruction an inlined import happens to sit next to.
-const L_PARK: u32 = 7;
+const L_PARK: u32 = 6;
 /// The rebased DESTINATION address of one slot inside a per-slot state copy
 /// ([`crate::BindStateLayout::copy_slot_stride`]), held so the store watchpoint can be tested
 /// against the slot actually being written rather than against the whole array. Its own local
 /// for the same reason [`L_DIRTY`] and [`L_PARK`] are: the `L_T*` scratches are live inside a
 /// single instruction's lowering, and the copy loop's other three are all already spoken for
 /// (context, state struct, arrays block).
-const L_SLOT: u32 = 8;
+const L_SLOT: u32 = 7;
 /// The operand and carry-out a [`Stmt::Shifter`] computed, read back as [`Value::ShifterOut`]
 /// and [`Value::ShifterCarry`] by the instruction that follows it. Their own locals because
 /// that instruction's lowering uses the `L_T*` scratches for its own flags.
-const L_SHV: u32 = 9;
-const L_SHC: u32 = 10;
-const L_I32_COUNT: u32 = 11;
+const L_SHV: u32 = 8;
+const L_SHC: u32 = 9;
+const L_I32_COUNT: u32 = 10;
 /// i64 scratch, used to split/merge a double register across its two aliased
 /// single-register halves. Index follows the i32 locals.
 const L_D64: u32 = L_I32_COUNT;
@@ -2735,6 +2724,8 @@ fn state_exports(exports: &mut ExportSection, globals: u32) {
         exports.export(abi::fp_flag_export(f), ExportKind::Global, abi::fp_flag_global(f));
     }
     exports.export(abi::FP_QC_EXPORT, ExportKind::Global, abi::fp_qc_global());
+    exports.export(abi::APSR_Q_EXPORT, ExportKind::Global, abi::apsr_q_global());
+    exports.export(abi::APSR_GE_EXPORT, ExportKind::Global, abi::apsr_ge_global());
     // The guest-PC tracker, so the host can read the faulting block address on a trap
     // (zero unless `VITASLOP_TRACK_PC` is set at emit time; see `track_pc`).
     exports.export(abi::GUEST_PC_EXPORT, ExportKind::Global, GUEST_PC_GLOBAL);
@@ -2831,11 +2822,13 @@ fn module_globals(mirror_off: Option<u64>) -> Vec<(GlobalType, ConstExpr)> {
     let mut g = Vec::new();
     // Globals, in ABI order: 16 registers + 4 integer flags (i32), then the VFP/NEON
     // register file - 32 single-precision S registers (raw-bit i32) and 8 upper
-    // quad registers Q8..Q15 (v128) - then 5 FP status flags (i32).
+    // quad registers Q8..Q15 (v128) - then 5 FP status flags and APSR.Q/GE (i32).
     g.extend((0..abi::GLOBAL_COUNT).map(|_| zero()));
     g.extend((0..abi::VFP_S_COUNT).map(|_| zero()));
     g.extend((0..abi::VFP_Q_HI_COUNT).map(|_| (v128_global, ConstExpr::v128_const(0))));
     g.extend((0..abi::FP_FLAG_COUNT).map(|_| zero()));
+    g.push(zero()); // APSR.Q
+    g.push(zero()); // APSR GE
     // Three extra i32 globals, always present so their indices are stable and unused
     // (zero, no runtime cost) in a normal build: the store watchpoint's "armed" latch
     // (see `watch_store_addr`), the guest-PC tracker (see `track_pc`), and the
@@ -3298,10 +3291,12 @@ fn emit_reset() -> Function {
         f.instruction(&W::GlobalSet(g));
         g += 1;
     }
-    // The 5 FP status flags.
+    // The 5 FP status flags, then APSR.Q and GE.
     for _ in 0..abi::FP_FLAG_COUNT {
         zero_i32(&mut f, &mut g);
     }
+    zero_i32(&mut f, &mut g);
+    zero_i32(&mut f, &mut g);
     // The diagnostic latches, `tp`, and the store-watchpoint counter, in the order
     // `emit_module` declares them: WATCH_ARMED, GUEST_PC, WATCH_READ_COUNT, TP,
     // WATCH_STORE_COUNT. `tp` is among them: it is per-THREAD, so a reused instance that
@@ -5009,6 +5004,63 @@ fn emit_stmt_inner(
         }
         Stmt::Parallel { op, rd, rn, rm } => emit_parallel(f, *op, *rd, *rn, *rm),
         Stmt::Sel { rd, rn, rm } => emit_sel(f, *rd, *rn, *rm),
+        Stmt::SetQ(v) => {
+            // Q |= (v != 0); sticky until an `msr APSR_nzcvq` writes it.
+            emit_value(f, v, base);
+            f.instruction(&W::I32Eqz);
+            f.instruction(&W::I32Eqz);
+            f.instruction(&W::GlobalGet(abi::apsr_q_global()));
+            f.instruction(&W::I32Or);
+            f.instruction(&W::GlobalSet(abi::apsr_q_global()));
+        }
+        Stmt::MrsApsr { rd } => {
+            // rd = NZCV[31:28] | Q[27] | GE[19:16]; other bits zero.
+            for (i, flag) in [abi::Flag::N, abi::Flag::Z, abi::Flag::C, abi::Flag::V].iter().enumerate() {
+                f.instruction(&W::GlobalGet(abi::flag_global(*flag)));
+                f.instruction(&W::I32Const(31 - i as i32));
+                f.instruction(&W::I32Shl);
+                if i > 0 {
+                    f.instruction(&W::I32Or);
+                }
+            }
+            f.instruction(&W::GlobalGet(abi::apsr_q_global()));
+            f.instruction(&W::I32Const(27));
+            f.instruction(&W::I32Shl);
+            f.instruction(&W::I32Or);
+            f.instruction(&W::GlobalGet(abi::apsr_ge_global()));
+            f.instruction(&W::I32Const(0xf));
+            f.instruction(&W::I32And);
+            f.instruction(&W::I32Const(16));
+            f.instruction(&W::I32Shl);
+            f.instruction(&W::I32Or);
+            f.instruction(&W::GlobalSet(abi::reg_global(*rd as usize)));
+        }
+        Stmt::MsrApsr { src, nzcvq, ge } => {
+            if *nzcvq {
+                for (i, flag) in [abi::Flag::N, abi::Flag::Z, abi::Flag::C, abi::Flag::V].iter().enumerate() {
+                    emit_value(f, src, base);
+                    f.instruction(&W::I32Const(31 - i as i32));
+                    f.instruction(&W::I32ShrU);
+                    f.instruction(&W::I32Const(1));
+                    f.instruction(&W::I32And);
+                    f.instruction(&W::GlobalSet(abi::flag_global(*flag)));
+                }
+                emit_value(f, src, base);
+                f.instruction(&W::I32Const(27));
+                f.instruction(&W::I32ShrU);
+                f.instruction(&W::I32Const(1));
+                f.instruction(&W::I32And);
+                f.instruction(&W::GlobalSet(abi::apsr_q_global()));
+            }
+            if *ge {
+                emit_value(f, src, base);
+                f.instruction(&W::I32Const(16));
+                f.instruction(&W::I32ShrU);
+                f.instruction(&W::I32Const(0xf));
+                f.instruction(&W::I32And);
+                f.instruction(&W::GlobalSet(abi::apsr_ge_global()));
+            }
+        }
         Stmt::ShiftRegFlags { kind, rd, rn, amount, set_flags, live } => {
             emit_shift_reg_flags(f, *kind, *rd, rn, amount, *set_flags, *live, base)
         }
@@ -5262,8 +5314,9 @@ fn push_reg_lane(f: &mut Body, r: u8, shift: u32, bits: u32, signed: bool) {
 /// clamped or halved there, and is or-ed into the result in `L_T2`. A modulo form also
 /// builds the GE mask in `L_T1` - per lane `sum >= 0` signed, the carry-out for an
 /// unsigned add, no borrow for an unsigned subtract, one GE bit per byte and two per
-/// halfword - and moves it to `L_GE` only at the end. Both are staged before `rd` is
-/// written, so `rd` aliasing `rn`/`rm` (e.g. `uadd8 r2, r2, ip`) is safe.
+/// halfword - and moves it to the APSR GE global only at the end. Both are staged before `rd` is
+/// written, so `rd` aliasing `rn`/`rm` (e.g. `uadd8 r2, r2, ip`) is safe. A saturating
+/// form accumulates any lane clamp in `L_T1` and sets APSR.Q from it at the end.
 fn emit_parallel(f: &mut Body, op: ParallelOp, rd: u8, rn: u8, rm: u8) {
     use ParallelLanes as L;
     // Per lane: (lane shift, rn's lane shift, rm's lane shift, add?).
@@ -5277,9 +5330,10 @@ fn emit_parallel(f: &mut Body, op: ParallelOp, rd: u8, rn: u8, rm: u8) {
     };
     let bits = if matches!(op.lanes, L::Add8 | L::Sub8) { 8 } else { 16 };
     let sets_ge = op.kind == ParallelKind::Modulo;
+    let saturates = op.kind == ParallelKind::Saturate;
     f.instruction(&W::I32Const(0));
     f.instruction(&W::LocalSet(L_T2));
-    if sets_ge {
+    if sets_ge || saturates {
         f.instruction(&W::I32Const(0));
         f.instruction(&W::LocalSet(L_T1));
     }
@@ -5310,6 +5364,17 @@ fn emit_parallel(f: &mut Body, op: ParallelOp, rd: u8, rn: u8, rm: u8) {
                 } else {
                     (0, (1i32 << bits) - 1)
                 };
+                // Any clamp in this lane sets APSR.Q (accumulated in L_T1).
+                f.instruction(&W::LocalGet(L_T0));
+                f.instruction(&W::I32Const(hi));
+                f.instruction(&W::I32GtS);
+                f.instruction(&W::LocalGet(L_T0));
+                f.instruction(&W::I32Const(lo));
+                f.instruction(&W::I32LtS);
+                f.instruction(&W::I32Or);
+                f.instruction(&W::LocalGet(L_T1));
+                f.instruction(&W::I32Or);
+                f.instruction(&W::LocalSet(L_T1));
                 // L_T0 = min(L_T0, hi), then max(L_T0, lo) - signed compares, the exact
                 // result is a small signed i32 either way.
                 for (bound, cmp) in [(hi, W::I32GtS), (lo, W::I32LtS)] {
@@ -5344,13 +5409,19 @@ fn emit_parallel(f: &mut Body, op: ParallelOp, rd: u8, rn: u8, rm: u8) {
     }
     if sets_ge {
         f.instruction(&W::LocalGet(L_T1));
-        f.instruction(&W::LocalSet(L_GE));
+        f.instruction(&W::GlobalSet(abi::apsr_ge_global()));
+    }
+    if saturates {
+        f.instruction(&W::LocalGet(L_T1));
+        f.instruction(&W::GlobalGet(abi::apsr_q_global()));
+        f.instruction(&W::I32Or);
+        f.instruction(&W::GlobalSet(abi::apsr_q_global()));
     }
     f.instruction(&W::LocalGet(L_T2));
     f.instruction(&W::GlobalSet(abi::reg_global(rd as usize)));
 }
 
-/// `sel rd, rn, rm`: for each byte, pick `rn`'s byte where the GE bit (in `L_GE`)
+/// `sel rd, rn, rm`: for each byte, pick `rn`'s byte where the GE bit
 /// is set, else `rm`'s. Branchless per byte via a 0x00/0xff mask; staged in
 /// `L_T2` before writing `rd` so aliasing is safe.
 fn emit_sel(f: &mut Body, rd: u8, rn: u8, rm: u8) {
@@ -5359,7 +5430,7 @@ fn emit_sel(f: &mut Body, rd: u8, rn: u8, rm: u8) {
     for i in 0..4u32 {
         // L_T1 = mask = 0 - ((GE >> i) & 1)   (0x00000000 or 0xffffffff)
         f.instruction(&W::I32Const(0));
-        f.instruction(&W::LocalGet(L_GE));
+        f.instruction(&W::GlobalGet(abi::apsr_ge_global()));
         if i != 0 {
             f.instruction(&W::I32Const(i as i32));
             f.instruction(&W::I32ShrU);

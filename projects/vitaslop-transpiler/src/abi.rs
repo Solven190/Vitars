@@ -155,13 +155,33 @@ pub const fn fp_qc_global() -> u32 {
 /// Export name of FPSCR.QC.
 pub const FP_QC_EXPORT: &str = "fpqc";
 
+/// WASM global index of APSR.Q, the sticky integer saturation flag (APSR bit 27).
+/// Appended after the FP status flags so the register, integer-flag and VFP
+/// indices above it stay put; the diagnostic globals after it shift by one.
+pub const fn apsr_q_global() -> u32 {
+    CORE_GLOBALS + VFP_S_COUNT as u32 + VFP_Q_HI_COUNT as u32 + FP_FLAG_COUNT as u32
+}
+
+/// Export name of APSR.Q.
+pub const APSR_Q_EXPORT: &str = "apsrq";
+
+/// WASM global index of the APSR GE bits (APSR bits [19:16], held in [3:0]):
+/// architectural state like Q, so it survives guest calls and host re-entry.
+pub const fn apsr_ge_global() -> u32 {
+    apsr_q_global() + 1
+}
+
+/// Export name of the APSR GE bits.
+pub const APSR_GE_EXPORT: &str = "apsrge";
+
 /// Total number of registers + integer flags (the i32-only core block, exported
 /// under their `r*`/`nf`.. names and seeded/read by the host).
 pub const GLOBAL_COUNT: u32 = CORE_GLOBALS;
 
-/// Total number of globals including the VFP/NEON register file and FP flags.
+/// Total number of globals including the VFP/NEON register file, the FP flags
+/// and APSR.Q/GE.
 pub const TOTAL_GLOBAL_COUNT: u32 =
-    CORE_GLOBALS + VFP_S_COUNT as u32 + VFP_Q_HI_COUNT as u32 + FP_FLAG_COUNT as u32;
+    CORE_GLOBALS + VFP_S_COUNT as u32 + VFP_Q_HI_COUNT as u32 + FP_FLAG_COUNT as u32 + 2;
 
 /// Export name of single-precision register S`n`.
 pub fn vfp_s_export(n: u8) -> String {
