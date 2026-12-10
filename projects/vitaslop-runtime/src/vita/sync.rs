@@ -1058,7 +1058,10 @@ const SCE_KERNEL_ERROR_UNKNOWN_EVF_ID: u32 = 0x8002_80E1;
 ///
 /// In the non-preemptive single-thread model there is nothing that could set the bits
 /// later, so - exactly as [`wait_event_flag`] argues - whatever would have set them has
-/// already run, and the current pattern is reported as a success.
+/// already run, and the current pattern is reported as a success. An unknown uid is
+/// refused in both models, as set, clear, info and delete already do: a poll never
+/// parks, so it needs no degenerate answer, and `EVF_COND` would claim a live flag
+/// whose bits are merely unset.
 #[hostcall]
 pub(super) fn poll_event_flag(
     ctx: &mut GuestCtx,
@@ -1080,6 +1083,9 @@ fn do_poll_event_flag(
     mode: u32,
     out: u32,
 ) -> i32 {
+    if !st.evf_exists(id) {
+        return SCE_KERNEL_ERROR_UNKNOWN_EVF_ID as i32;
+    }
     if !st.is_preemptive() {
         let pattern = st.event_pattern(id);
         if out != 0 {
@@ -1726,8 +1732,8 @@ mod zero_timeout_tests {
     }
 
     /// Setting or clearing an event flag that does not exist is refused, as
-    /// info and delete already do; wait and poll keep their degenerate-model
-    /// answers. One hostcall per `with`:
+    /// info and delete already do; the wait keeps its degenerate-model
+    /// answer. One hostcall per `with`:
     /// the argument cursor is per-call in production and does not reset here.
     #[test]
     fn setting_an_unknown_event_flag_is_refused() {
@@ -1766,6 +1772,74 @@ mod zero_timeout_tests {
             ctx.regs[0] = id as u32;
             ctx.regs[1] = 1;
             set_event_flag(ctx, st);
+            assert_eq!(
+                ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID,
+                "a deleted flag is unknown again"
+            );
+        });
+    }
+
+    /// Polling an event flag that does not exist is refused in both models,
+    /// not answered `EVF_COND` or degenerate success; a live flag keeps both
+    /// of its answers. One hostcall per `with`.
+    #[test]
+    fn polling_an_unknown_event_flag_is_refused() {
+        for preemptive in [true, false] {
+            with(|ctx, st| {
+                st.set_preemptive(preemptive);
+                ctx.write_u32(OUT_PTR, 0xdead_beef);
+                ctx.regs[0] = 0x1234;
+                ctx.regs[1] = 1;
+                ctx.regs[2] = 0;
+                ctx.regs[3] = OUT_PTR;
+                poll_event_flag(ctx, st);
+                assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+                assert_eq!(ctx.read_u32(OUT_PTR), 0xdead_beef, "no pattern written");
+            });
+        }
+        with(|ctx, st| {
+            let id = st.create_event_flag(0);
+            ctx.write_u32(OUT_PTR, 0xdead_beef);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = OUT_PTR;
+            poll_event_flag(ctx, st);
+            assert_eq!(
+                ctx.regs[0], SCE_KERNEL_ERROR_EVF_COND,
+                "a live unsatisfied flag still reports its condition"
+            );
+            assert_eq!(ctx.read_u32(OUT_PTR), 0xdead_beef, "no pattern written");
+        });
+        with(|ctx, st| {
+            let id = st.create_event_flag(1);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = OUT_PTR;
+            poll_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], 0, "a live satisfied flag polls fine");
+            assert_eq!(ctx.read_u32(OUT_PTR), 1);
+        });
+        with(|ctx, st| {
+            st.set_preemptive(false);
+            let id = st.create_event_flag(1);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = OUT_PTR;
+            poll_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], 0, "the degenerate live answer is unchanged");
+            assert_eq!(ctx.read_u32(OUT_PTR), 1);
+        });
+        with(|ctx, st| {
+            let id = st.create_event_flag(0);
+            assert!(st.delete_event_flag(id));
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = OUT_PTR;
+            poll_event_flag(ctx, st);
             assert_eq!(
                 ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID,
                 "a deleted flag is unknown again"
