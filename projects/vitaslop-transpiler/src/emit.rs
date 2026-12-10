@@ -6204,6 +6204,33 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(&W::F64Ne);
             f.instruction(&W::I32And);
             emit_ixc_or(f);
+            // Overflow when a finite operand demotes to infinity.
+            get_d_bits(f, *d);
+            f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+            f.instruction(&W::I64And);
+            f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+            f.instruction(&W::I64LtU);
+            get_d_f64(f, *d);
+            f.instruction(&W::F32DemoteF64);
+            f.instruction(&W::I32ReinterpretF32);
+            f.instruction(&W::I32Const(0x7fff_ffff));
+            f.instruction(&W::I32And);
+            f.instruction(&W::I32Const(0x7f80_0000));
+            f.instruction(&W::I32Eq);
+            f.instruction(&W::I32And);
+            emit_cumulative_or(f, 2);
+            // Underflow when tiny before rounding and inexact.
+            get_d_f64(f, *d);
+            f.instruction(&W::F64Abs);
+            f.instruction(&W::F64Const((f32::MIN_POSITIVE as f64).into()));
+            f.instruction(&W::F64Lt);
+            get_d_f64(f, *d);
+            f.instruction(&W::F32DemoteF64);
+            f.instruction(&W::F64PromoteF32);
+            get_d_f64(f, *d);
+            f.instruction(&W::F64Ne);
+            f.instruction(&W::I32And);
+            emit_cumulative_or(f, 3);
             get_d_f64(f, *d);
             f.instruction(&W::F32DemoteF64);
             set_s_f32(f, *s);

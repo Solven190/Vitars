@@ -713,6 +713,8 @@ fn fpscr_conversions_raise_ioc() {
 #[test]
 fn fpscr_conversions_raise_ixc() {
     const IOC: u32 = 1;
+    const OFC: u32 = 1 << 2;
+    const UFC: u32 = 1 << 3;
     const IXC: u32 = 1 << 4;
     // vcvt forms into s7/d2 from s0/d0; vmrs r0, fpscr; bx lr
     let run32 = |hw1: u16, hw2: u16, a: u32| {
@@ -754,7 +756,7 @@ fn fpscr_conversions_raise_ixc() {
         vm.set_s(0, f32::from_bits(a as u32));
         vm.set_s(1, f32::from_bits((a >> 32) as u32));
         vm.call(BASE).expect("run");
-        vm.get_reg(0) & (IOC | IXC)
+        vm.get_reg(0) & (IOC | OFC | UFC | IXC)
     };
     // vcvt.{s,u}32.f64: a discarded fraction is inexact; invalid is not.
     assert_eq!(run64(0xeefd, 0x3bc0, 1.5f64.to_bits()), IXC);
@@ -762,11 +764,40 @@ fn fpscr_conversions_raise_ixc() {
     assert_eq!(run64(0xeefd, 0x3bc0, 2_147_483_648.0f64.to_bits()), IOC);
     assert_eq!(run64(0xeefc, 0x3bc0, 4_294_967_295.5f64.to_bits()), IXC);
     assert_eq!(run64(0xeefc, 0x3bc0, (-1.0f64).to_bits()), IOC);
-    // vcvt.f32.f64: rounding, overflow, and underflow to zero are inexact.
+    // vcvt.f32.f64: rounding is inexact; overflow and underflow add OFC/UFC.
     assert_eq!(run64(0xeef7, 0x3bc0, 1.1f64.to_bits()), IXC);
     assert_eq!(run64(0xeef7, 0x3bc0, 1.5f64.to_bits()), 0);
-    assert_eq!(run64(0xeef7, 0x3bc0, 1e300f64.to_bits()), IXC);
-    assert_eq!(run64(0xeef7, 0x3bc0, 1e-50f64.to_bits()), IXC);
+    assert_eq!(run64(0xeef7, 0x3bc0, 1e300f64.to_bits()), OFC | IXC);
+    assert_eq!(run64(0xeef7, 0x3bc0, (-1e300f64).to_bits()), OFC | IXC);
+    assert_eq!(run64(0xeef7, 0x3bc0, f64::INFINITY.to_bits()), 0);
+    assert_eq!(run64(0xeef7, 0x3bc0, (f32::MAX as f64).to_bits()), 0);
+    // Above f32::MAX but rounding back to it is inexact, not overflow.
+    assert_eq!(
+        run64(0xeef7, 0x3bc0, ((f32::MAX as f64) + 1e30).to_bits()),
+        IXC
+    );
+    assert_eq!(run64(0xeef7, 0x3bc0, 1e-50f64.to_bits()), UFC | IXC);
+    assert_eq!(run64(0xeef7, 0x3bc0, (-1e-50f64).to_bits()), UFC | IXC);
+    // Tiny before rounding, even when it rounds up to the minimum normal.
+    let below_min_normal = (f32::MIN_POSITIVE as f64) * (1.0 - f64::EPSILON);
+    assert_eq!(run64(0xeef7, 0x3bc0, below_min_normal.to_bits()), UFC | IXC);
+    // Exact tiny results do not underflow.
+    assert_eq!(
+        run64(0xeef7, 0x3bc0, (f32::from_bits(1) as f64).to_bits()),
+        0
+    );
+    assert_eq!(
+        run64(
+            0xeef7,
+            0x3bc0,
+            (f32::from_bits(0x007f_ffff) as f64).to_bits()
+        ),
+        0
+    );
+    assert_eq!(
+        run64(0xeef7, 0x3bc0, (f32::MIN_POSITIVE as f64).to_bits()),
+        0
+    );
     assert_eq!(run64(0xeef7, 0x3bc0, 0x7ff8_0000_0000_0000), 0);
     assert_eq!(run64(0xeef7, 0x3bc0, 0x7ff0_0000_0000_0001), IOC);
 }
