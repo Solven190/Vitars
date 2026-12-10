@@ -6509,14 +6509,41 @@ fn emit_d_bits_src(f: &mut Body, src: Option<u8>) {
 }
 
 /// Push an f64 operand rescaled to exponent zero, keeping sign and mantissa.
-/// The two-product error is zero for the rescaled operands exactly when it is
-/// zero for the originals, and splitting cannot overflow.
+/// A subnormal mantissa is shifted up to the implicit bit first, so the
+/// rescaling is by a power of two either way: the two-product error is zero
+/// for the rescaled operands exactly when it is zero for the originals, and
+/// splitting cannot overflow.
 fn emit_scaled64(f: &mut Body, src: Option<u8>) {
+    // Subnormal case: sign, exponent zero, mantissa normalized.
+    emit_d_bits_src(f, src);
+    f.instruction(&W::I64Const(0x8000_0000_0000_0000u64 as i64));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Const(0x3ff0_0000_0000_0000));
+    f.instruction(&W::I64Or);
+    emit_d_bits_src(f, src);
+    f.instruction(&W::I64Const(0x000f_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    emit_d_bits_src(f, src);
+    f.instruction(&W::I64Const(0x000f_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Clz);
+    f.instruction(&W::I64Const(11));
+    f.instruction(&W::I64Sub);
+    f.instruction(&W::I64Shl);
+    f.instruction(&W::I64Const(0x000f_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Or);
+    // Normal case: sign and mantissa kept, exponent zero.
     emit_d_bits_src(f, src);
     f.instruction(&W::I64Const(0x800f_ffff_ffff_ffffu64 as i64));
     f.instruction(&W::I64And);
     f.instruction(&W::I64Const(0x3ff0_0000_0000_0000));
     f.instruction(&W::I64Or);
+    emit_d_bits_src(f, src);
+    f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Eqz);
+    f.instruction(&W::Select);
     f.instruction(&W::F64ReinterpretI64);
 }
 
@@ -6542,8 +6569,8 @@ fn emit_split_lo64(f: &mut Body, src: Option<u8>) {
 
 /// Push whether the Dekker two-product error term of two f64 operands is
 /// nonzero: `((ah*bh - p) + ah*bl + al*bh) + al*bl != 0` on the rescaled
-/// operands. Both operands must be zero or normal for the rescaling to keep
-/// the error's zeroness.
+/// operands. Both operands must be finite for the rescaling to keep the
+/// error's zeroness.
 fn emit_two_product_err_ne64(f: &mut Body, a: Option<u8>, b: Option<u8>) {
     emit_split_hi64(f, a);
     emit_split_hi64(f, b);
@@ -6589,34 +6616,62 @@ fn emit_zero_or_normal64(f: &mut Body, src: Option<u8>) {
     f.instruction(&W::I32Or);
 }
 
-/// Raise FPSCR.IXC when an f64 product with a normal finite result is
-/// inexact, via the Dekker two-product error term. Overflow already raises
-/// IXC; subnormal operands or results are not covered here.
-fn emit_mul_ixc64(f: &mut Body, rn: u8, rm: u8) {
-    // Both operands zero or normal, and the product normal and finite.
+/// Push whether a finite nonzero f64 product loses bits to subnormal
+/// granularity: with significands `ma`, `mb` and exponents `ea`, `eb` (a
+/// subnormal counts as exponent -1022), the exact product is a multiple of
+/// the minimum subnormal exactly when `ea + eb + 970 + tz(ma) + tz(mb) >= 0`.
+fn emit_mul_granularity_loss64(f: &mut Body, rn: u8, rm: u8) {
     for (i, n) in [rn, rm].into_iter().enumerate() {
+        // Exponent: -1022 for a subnormal or zero, else field - 1023.
+        f.instruction(&W::I64Const(-1022));
         get_d_bits(f, n);
-        f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+        f.instruction(&W::I64Const(52));
+        f.instruction(&W::I64ShrU);
+        f.instruction(&W::I64Const(0x7ff));
+        f.instruction(&W::I64And);
+        f.instruction(&W::I64Const(1023));
+        f.instruction(&W::I64Sub);
+        get_d_bits(f, n);
+        f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
         f.instruction(&W::I64And);
         f.instruction(&W::I64Eqz);
+        f.instruction(&W::Select);
+        // Trailing zeros of the significand, implicit bit included if normal.
         get_d_bits(f, n);
-        f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+        f.instruction(&W::I64Const(0x000f_ffff_ffff_ffff));
         f.instruction(&W::I64And);
         f.instruction(&W::I64Const(0x0010_0000_0000_0000));
-        f.instruction(&W::I64GeU);
-        f.instruction(&W::I32Or);
+        f.instruction(&W::I64Const(0));
+        get_d_bits(f, n);
+        f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+        f.instruction(&W::I64And);
+        f.instruction(&W::I64Eqz);
+        f.instruction(&W::I32Eqz);
+        f.instruction(&W::Select);
+        f.instruction(&W::I64Or);
+        f.instruction(&W::I64Ctz);
+        f.instruction(&W::I64Add);
         if i == 1 {
-            f.instruction(&W::I32And);
+            f.instruction(&W::I64Add);
         }
     }
-    get_d_f64(f, rn);
-    get_d_f64(f, rm);
-    f.instruction(&W::F64Mul);
-    f.instruction(&W::I64ReinterpretF64);
-    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
-    f.instruction(&W::I64And);
-    f.instruction(&W::I64Const(0x0010_0000_0000_0000));
-    f.instruction(&W::I64GeU);
+    f.instruction(&W::I64Const(970));
+    f.instruction(&W::I64Add);
+    f.instruction(&W::I64Const(0));
+    f.instruction(&W::I64LtS);
+    emit_class64(f, rn, 2);
+    f.instruction(&W::I32And);
+    emit_class64(f, rm, 2);
+    f.instruction(&W::I32And);
+}
+
+/// Raise FPSCR.IXC when a finite f64 product is inexact: the Dekker
+/// two-product error term covers a significand product over 53 bits, and
+/// the granularity term covers loss below the minimum normal. Overflow
+/// already raises IXC.
+fn emit_mul_ixc64(f: &mut Body, rn: u8, rm: u8) {
+    emit_finite64(f, rn);
+    emit_finite64(f, rm);
     f.instruction(&W::I32And);
     get_d_f64(f, rn);
     get_d_f64(f, rm);
@@ -6628,6 +6683,8 @@ fn emit_mul_ixc64(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::I64LtU);
     f.instruction(&W::I32And);
     emit_two_product_err_ne64(f, Some(rn), Some(rm));
+    emit_mul_granularity_loss64(f, rn, rm);
+    f.instruction(&W::I32Or);
     f.instruction(&W::I32And);
     emit_ixc_or(f);
 }

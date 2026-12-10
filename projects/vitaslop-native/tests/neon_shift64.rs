@@ -1061,6 +1061,24 @@ fn fpscr_mul_inexact_raises_ixc() {
     let big = ((1.0 + 2f64.powi(-27)) * 2f64.powi(500)).to_bits();
     let small = ((1.0 + 2f64.powi(-27)) * 2f64.powi(-500)).to_bits();
     assert_eq!(run64(0x2b01, big, small), IXC);
+    // Subnormal operands and results: granularity loss is inexact even when
+    // the significand product fits, and exact subnormal products are silent.
+    let half = 0.5f64.to_bits();
+    assert_eq!(run64(0x2b01, 1, half), IXC); // underflows to zero
+    assert_eq!(run64(0x2b41, 1, half), IXC); // vnmul
+    assert_eq!(run64(0x2b01, 1 | 0x8000_0000_0000_0000, half), IXC);
+    assert_eq!(run64(0x2b01, 1, 1.5f64.to_bits()), IXC); // 1.5 ulp rounds up
+    assert_eq!(run64(0x2b01, 3, half), IXC);
+    assert_eq!(run64(0x2b01, 0x000f_ffff_ffff_ffff, 1.5f64.to_bits()), IXC);
+    assert_eq!(run64(0x2b01, 0x000f_ffff_ffff_ffff, 2.0f64.to_bits()), 0);
+    assert_eq!(run64(0x2b01, 1 << 51, 3.0f64.to_bits()), 0);
+    let tiny = 2f64.powi(-537).to_bits();
+    assert_eq!(run64(0x2b01, tiny, tiny), 0); // exact subnormal product
+    let min_normal = 2f64.powi(-1022).to_bits();
+    assert_eq!(run64(0x2b01, min_normal, half), 0);
+    assert_eq!(run64(0x2b01, min_normal, 1.5f64.to_bits()), 0);
+    let coarse = ((1.0 + 2f64.powi(-52)) * 2f64.powi(-500)).to_bits();
+    assert_eq!(run64(0x2b01, coarse, 2f64.powi(-600).to_bits()), IXC);
     assert_eq!(
         run64(0x2b01, f64::MAX.to_bits(), 2.0f64.to_bits()),
         OFC | IXC
@@ -1357,6 +1375,8 @@ fn fpscr_mul_acc_inexact_raises_ixc() {
     assert_eq!(run64(0xee00, 0x2b01, one, 2.0f64.to_bits(), 3.0f64.to_bits()), 0);
     assert_eq!(run64(0xee00, 0x2b41, one, one, p53), 0); // 1 - 2^-53 is exact
     assert_eq!(run64(0xee00, 0x2b01, 1, one, 1), 0); // subnormal sum is exact
+    // A subnormal product step that underflows to zero is inexact.
+    assert_eq!(run64(0xee00, 0x2b01, 0, 1, 0.5f64.to_bits()), IXC);
     assert_eq!(run64(0xee00, 0x2b01, inf, 1.1f64.to_bits(), 1.1f64.to_bits()), IXC);
     assert_eq!(run64(0xee00, 0x2b01, one, 0, inf), IOC);
     assert_eq!(run64(0xee00, 0x2b01, one, inf, 2.0f64.to_bits()), 0);
