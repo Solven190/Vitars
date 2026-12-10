@@ -110,11 +110,9 @@ pub fn owns_entry(w: &dyn GuestWords, table: u32, uid: i32) -> bool {
 /// Claim `uid`'s entry, if it is free. Returns whether the claim succeeded; a `false` leaves
 /// the mutex host-resident for its whole life.
 ///
-/// There is no matching release, and that is not an omission: `sceKernelDeleteMutex` is a no-op
-/// in this engine (see `super::sync::delete_object` - nothing destroys a kernel object), so an
-/// entry is claimed once and holds its mutex's state for the run. A title that creates more
-/// than [`ENTRIES`] kernel objects wraps the index and the later mutexes find their entries
-/// taken; they fall back to the host, which is slower and correct.
+/// [`release`] is the matching teardown at `sceKernelDeleteMutex`. A title that creates more
+/// than [`ENTRIES`] live kernel objects wraps the index and the later mutexes find their
+/// entries taken; they fall back to the host, which is slower and correct.
 pub fn claim(w: &mut dyn GuestWords, table: u32, uid: i32) -> bool {
     if table == 0 {
         return false;
@@ -128,6 +126,19 @@ pub fn claim(w: &mut dyn GuestWords, table: u32, uid: i32) -> bool {
     set(w, entry, off::COUNT, 0);
     set(w, entry, off::WAITERS, 0);
     true
+}
+
+/// Free `uid`'s entry at delete, if it holds this mutex. Clearing the id is what stops the
+/// emitted inline form taking a deleted mutex and lets a later colliding uid claim the entry.
+pub fn release(w: &mut dyn GuestWords, table: u32, uid: i32) {
+    if !owns_entry(w, table, uid) {
+        return;
+    }
+    let entry = entry_addr(table, uid);
+    set(w, entry, off::ID, 0);
+    set(w, entry, off::OWNER, 0);
+    set(w, entry, off::COUNT, 0);
+    set(w, entry, off::WAITERS, 0);
 }
 
 /// The recursion depth. Zero means free.

@@ -9,6 +9,10 @@
 //! NID handlers call are thin forwarders in `state_sync.rs`.
 use super::*;
 
+/// `SCE_KERNEL_ERROR_WAIT_DELETE_COND`: a cond waiter released because its condition
+/// variable was deleted (the cond family's own spelling of WAIT_DELETE).
+const SCE_KERNEL_ERROR_WAIT_DELETE_COND: u32 = 0x8002_81A4;
+
 /// What a sync operation needs from the scheduler: the clock, the calling thread, and the
 /// queues a release feeds. Built per call by `sched!` from `VitaState`'s fields - borrows only,
 /// so building one costs a few pointer copies.
@@ -425,6 +429,30 @@ impl SyncObjects {
         Some(waiters)
     }
 
+    /// Destroy semaphore `uid`: drop the record (so the name no longer resolves and
+    /// later operations report the id unknown) and release every parked waiter with
+    /// `SCE_KERNEL_ERROR_WAIT_DELETE`. `false` for an unknown uid.
+    pub(super) fn delete_sema(&mut self, cx: &mut Sched, uid: i32) -> bool {
+        let Some(idx) = self.semaphores.iter().position(|s| s.uid == uid) else {
+            return false;
+        };
+        self.semaphores.remove(idx);
+        let mut waiters = Vec::new();
+        self.sema_waiters.retain(|w| {
+            if w.uid == uid {
+                waiters.push(w.thid);
+                false
+            } else {
+                true
+            }
+        });
+        for thid in waiters {
+            wake!(cx, thid);
+            cx.resume_code(thid, SCE_KERNEL_ERROR_WAIT_DELETE);
+        }
+        true
+    }
+
     // --- heavyweight mutexes ---
 
     pub(super) fn set_mutex_table(&mut self, addr: u32) {
@@ -541,6 +569,28 @@ impl SyncObjects {
 
     pub(super) fn mutex_exists(&self, uid: i32) -> bool {
         self.mutexes.iter().any(|m| m.uid == uid)
+    }
+
+    /// Destroy mutex `uid`: drop the record, free its kernel-mutex-table entry (so the
+    /// emitted inline form refuses it and a later colliding uid can claim the entry),
+    /// and release every parked locker with `SCE_KERNEL_ERROR_WAIT_DELETE`. `false`
+    /// for an unknown uid.
+    pub(super) fn delete_mutex(
+        &mut self,
+        cx: &mut Sched,
+        w: &mut dyn GuestWords,
+        uid: i32,
+    ) -> bool {
+        let Some(idx) = self.mutexes.iter().position(|m| m.uid == uid) else {
+            return false;
+        };
+        let m = self.mutexes.remove(idx);
+        crate::vita::kmutex::release(w, self.mutex_table, uid);
+        for waiter in m.waiters {
+            wake!(cx, waiter.thid);
+            cx.resume_code(waiter.thid, SCE_KERNEL_ERROR_WAIT_DELETE);
+        }
+        true
     }
 
     pub(super) fn mutex_lock(
@@ -1152,6 +1202,27 @@ impl SyncObjects {
         }
     }
 
+    /// Destroy condition variable `uid`: drop the record and release every parked
+    /// waiter with `SCE_KERNEL_ERROR_WAIT_DELETE_COND`, re-acquiring the associated
+    /// mutex for each first - a cond wait returns holding its mutex, on an error path
+    /// as on a signal. `false` for an unknown uid.
+    pub(super) fn delete_cond(
+        &mut self,
+        cx: &mut Sched,
+        w: &mut dyn GuestWords,
+        uid: i32,
+    ) -> bool {
+        let Some(idx) = self.conds.iter().position(|c| c.uid == uid) else {
+            return false;
+        };
+        let c = self.conds.remove(idx);
+        for waiter in c.waiters {
+            cx.resume_code(waiter.thid, SCE_KERNEL_ERROR_WAIT_DELETE_COND);
+            self.mutex_acquire_for(cx, w, c.mutex, waiter.thid);
+        }
+        true
+    }
+
     // --- lightweight condition variables ---
 
     pub(super) fn lwcond_bind_mutex(&mut self, cond_work: u32, mutex_work: u32) {
@@ -1396,6 +1467,24 @@ impl SyncObjects {
             }
         });
         taken
+    }
+
+    /// Destroy event flag `uid`: drop the pattern, its name/params (and any simple-event
+    /// record on the same uid) and release every parked waiter with
+    /// `SCE_KERNEL_ERROR_WAIT_DELETE`. `false` for an unknown uid.
+    pub(super) fn delete_event_flag(&mut self, cx: &mut Sched, uid: i32) -> bool {
+        if !self.evf_exists(uid) {
+            return false;
+        }
+        self.event_flags.retain(|(u, _)| *u != uid);
+        self.event_flag_names.remove(&uid);
+        self.event_flag_params.remove(&uid);
+        self.simple_events.remove(&uid);
+        for thid in self.take_evf_waiters(uid) {
+            wake!(cx, thid);
+            cx.resume_code(thid, SCE_KERNEL_ERROR_WAIT_DELETE);
+        }
+        true
     }
 
     // --- message pipes ---

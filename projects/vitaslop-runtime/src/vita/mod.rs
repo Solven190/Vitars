@@ -1665,8 +1665,8 @@ fn dispatch_inner(
         sync_nid::LOCK_MUTEX | sync_nid::LOCK_MUTEX_CB => sync::lock_mutex(ctx, st, false),
         sync_nid::TRY_LOCK_MUTEX => sync::lock_mutex(ctx, st, true),
         sync_nid::UNLOCK_MUTEX => cont!(sync::unlock_mutex(ctx, st)),
-        sync_nid::DELETE_MUTEX => cont!(sync::delete_object(ctx, st)),
-        sync_nid::CLOSE_MUTEX => cont!(sync::delete_object(ctx, st)),
+        sync_nid::DELETE_MUTEX => cont!(sync::delete_mutex(ctx, st)),
+        sync_nid::CLOSE_MUTEX => cont!(sync::close_object(ctx, st)),
         sync_nid::CREATE_SEMA | sync_nid::CREATE_SEMA_16XX => cont!(sync::create_sema(ctx, st)),
         sync_nid::CREATE_RW_LOCK => cont!(sync::create_rwlock(ctx, st)),
         sync_nid::DELETE_RW_LOCK => cont!(sync::delete_rwlock(ctx, st)),
@@ -1686,12 +1686,12 @@ fn dispatch_inner(
         sync_nid::WAIT_SEMA | lk_nid::WAIT_SEMA_CB => sync::wait_sema(ctx, st),
         sync_nid::SIGNAL_SEMA => cont!(sync::signal_sema(ctx, st)),
         sync_nid::POLL_SEMA => cont!(sync::poll_sema(ctx, st)),
-        sync_nid::DELETE_SEMA => cont!(sync::delete_object(ctx, st)),
+        sync_nid::DELETE_SEMA => cont!(sync::delete_sema(ctx, st)),
         sync_nid::CREATE_COND => cont!(sync::create_cond(ctx, st)),
         sync_nid::WAIT_COND => sync::wait_cond(ctx, st),
         sync_nid::SIGNAL_COND => cont!(sync::signal_cond(ctx, st, false)),
         sync_nid::SIGNAL_COND_ALL => cont!(sync::signal_cond(ctx, st, true)),
-        sync_nid::DELETE_COND => cont!(sync::delete_object(ctx, st)),
+        sync_nid::DELETE_COND => cont!(sync::delete_cond(ctx, st)),
         sync_nid::CREATE_EVENT_FLAG => cont!(sync::create_event_flag(ctx, st)),
         sync_nid::SET_EVENT_FLAG => cont!(sync::set_event_flag(ctx, st)),
         // A real wait: parks under the preemptive scheduler until SetEventFlag
@@ -1699,7 +1699,7 @@ fn dispatch_inner(
         sync_nid::WAIT_EVENT_FLAG | sync_nid::WAIT_EVENT_FLAG_CB => sync::wait_event_flag(ctx, st),
         sync_nid::POLL_EVENT_FLAG => cont!(sync::poll_event_flag(ctx, st)),
         sync_nid::CLEAR_EVENT_FLAG => cont!(sync::clear_event_flag(ctx, st)),
-        sync_nid::DELETE_EVENT_FLAG => cont!(sync::delete_object(ctx, st)),
+        sync_nid::DELETE_EVENT_FLAG => cont!(sync::delete_event_flag(ctx, st)),
         sync_nid::GET_SYSTEM_TIME_WIDE => cont!(sync::get_system_time_wide(ctx, st)),
         // Virtual timers: a stopwatch the guest starts and reads. `Open`/`Start`/`Stop`
         // are SceThreadmgr spellings, `Create`/`GetTime` SceLibKernel ones - one family,
@@ -1864,8 +1864,8 @@ fn dispatch_inner(
         tm_nid::GET_THREAD_CPU_AFFINITY_MASK | tm_nid::GET_THREAD_CPU_AFFINITY_MASK2 => {
             cont!(threadmgr::get_thread_cpu_affinity_mask(ctx, st))
         }
-        // Closing a semaphore invalidates its id, same as deleting it in this model.
-        tm_nid::CLOSE_SEMA | tm_nid::CLOSE_EVENT_FLAG => cont!(sync::delete_object(ctx, st)),
+        // Close releases a reference, not the object - see `sync::close_object`.
+        tm_nid::CLOSE_SEMA | tm_nid::CLOSE_EVENT_FLAG => cont!(sync::close_object(ctx, st)),
         tm_nid::CHANGE_THREAD_VFP_EXCEPTION => cont!(threadmgr::change_thread_vfp_exception(ctx, st)),
         sync_nid::CREATE_SIMPLE_EVENT => cont!(sync::create_simple_event(ctx, st)),
         sync_nid::DELETE_SIMPLE_EVENT => cont!(sync::delete_simple_event(ctx, st)),

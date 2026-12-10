@@ -21,6 +21,13 @@ impl VitaState {
         self.sync.sema_exists(uid)
     }
 
+    /// Destroy semaphore `uid`, releasing its parked waiters with WAIT_DELETE.
+    /// `false` for an unknown uid.
+    pub fn delete_sema(&mut self, uid: i32) -> bool {
+        let mut cx = sched!(self);
+        self.sync.delete_sema(&mut cx, uid)
+    }
+
     /// The SceUID of the live semaphore created with this name, if any.
     /// `sceKernelOpenSema` resolves a name to the existing object rather than making
     /// a new one, so this is the lookup behind it. First match wins, which matches a
@@ -168,6 +175,13 @@ impl VitaState {
     #[inline]
     pub fn mutex_exists(&self, uid: i32) -> bool {
         self.sync.mutex_exists(uid)
+    }
+
+    /// Destroy mutex `uid`, freeing its table entry and releasing its parked lockers
+    /// with WAIT_DELETE. `false` for an unknown uid.
+    pub fn delete_mutex(&mut self, w: &mut dyn GuestWords, uid: i32) -> bool {
+        let mut cx = sched!(self);
+        self.sync.delete_mutex(&mut cx, w, uid)
     }
 
     /// [`mutex_lock`](Self::mutex_lock) with `sceKernelLockMutex`'s timeout:
@@ -420,6 +434,14 @@ impl VitaState {
         self.sync.cond_exists(uid)
     }
 
+    /// Destroy condition variable `uid`, releasing its parked waiters with
+    /// WAIT_DELETE_COND after re-acquiring the associated mutex for each.
+    /// `false` for an unknown uid.
+    pub fn delete_cond(&mut self, w: &mut dyn GuestWords, uid: i32) -> bool {
+        let mut cx = sched!(self);
+        self.sync.delete_cond(&mut cx, w, uid)
+    }
+
     /// `sceKernelWaitCond`: release the associated mutex (handing it to any waiter)
     /// and park the current thread on the condition variable. The caller returns
     /// [`SvcOutcome::Block`]; on wake it has re-acquired the mutex (see
@@ -532,6 +554,13 @@ impl VitaState {
     #[inline]
     pub fn evf_exists(&self, uid: i32) -> bool {
         self.sync.evf_exists(uid)
+    }
+
+    /// Destroy event flag `uid`, releasing its parked waiters with WAIT_DELETE.
+    /// `false` for an unknown uid.
+    pub fn delete_event_flag(&mut self, uid: i32) -> bool {
+        let mut cx = sched!(self);
+        self.sync.delete_event_flag(&mut cx, uid)
     }
 
     /// Try to satisfy an event flag wait without blocking. On a match, applies the

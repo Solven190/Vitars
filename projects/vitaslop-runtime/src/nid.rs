@@ -1996,11 +1996,11 @@ pub mod threadmgr {
     /// `sceKernelGetThreadInfo`. See `vita::threadmgr`.
     pub const CHANGE_THREAD_CPU_AFFINITY_MASK: u32 = 0x1512_9174;
     pub const GET_THREAD_CPU_AFFINITY_MASK: u32 = 0xF1AE_5654;
-    /// `sceKernelCloseSema`: releases a semaphore id (same effect as DeleteSema in
-    /// this model - the id becomes invalid). Routed to the shared delete handler.
+    /// `sceKernelCloseSema`: releases a reference to a semaphore; references are not
+    /// counted here, so the object stays live. See `vita::sync::close_object`.
     pub const CLOSE_SEMA: u32 = 0xA2D8_1F9E;
-    /// `sceKernelCloseEventFlag`: releases an event-flag id, routed to the shared delete
-    /// handler like `CLOSE_SEMA`.
+    /// `sceKernelCloseEventFlag`: releases a reference to an event flag, like
+    /// `CLOSE_SEMA`.
     pub const CLOSE_EVENT_FLAG: u32 = 0x9A68_F547;
     /// `sceKernelChangeThreadVfpException`: sets which VFP/NEON floating-point
     /// exceptions trap for the calling thread. We compute IEEE arithmetic without
@@ -2128,9 +2128,9 @@ pub mod sync {
     pub const UNLOCK_MUTEX: u32 = 0x1A37_2EC8;
     pub const DELETE_MUTEX: u32 = 0xCB78_710D;
     /// `sceKernelCloseMutex`: release this thread's REFERENCE to a mutex, as opposed to
-    /// `DELETE_MUTEX`'s destruction of the object. This engine's mutexes are lightweight
-    /// handles with no per-thread reference count to drop, so both are the same no-op
-    /// teardown - and a title that only ever closes (never deletes) must not hard-fail.
+    /// `DELETE_MUTEX`'s destruction of the object. References are not counted here, so
+    /// close drops nothing - and a title that only ever closes (never deletes) must not
+    /// lose the object under its other threads.
     pub const CLOSE_MUTEX: u32 = 0x03E2_3AF6;
     pub const CREATE_SEMA: u32 = 0x1BD6_7366;
     /// `sceKernelCreateSema_16XX`: the pre-3.60 firmware NID for the same call the

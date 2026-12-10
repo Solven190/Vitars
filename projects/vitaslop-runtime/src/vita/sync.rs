@@ -1214,12 +1214,60 @@ pub(super) fn unlock_rwlock(ctx: &mut GuestCtx, st: &mut VitaState, write: bool)
     ctx.ret(code);
 }
 
-// --- delete (shared: no teardown needed for these lightweight handles) ---
+// --- delete / close ---
 
-/// int sceKernelDelete{Mutex,Sema,EventFlag}(SceUID id), and sceKernelClose{Mutex,Sema,EventFlag} - all
-/// succeed. See `nid::sync::CLOSE_MUTEX` for why close and delete share this.
+/// int sceKernelDeleteMutex(SceUID id): destroy the mutex, releasing parked lockers
+/// with WAIT_DELETE; an unknown id reports itself instead of succeeding.
+pub(super) fn delete_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let id = ctx.arg(0) as i32;
+    let deleted = st.delete_mutex(ctx, id);
+    ctx.ret(if deleted {
+        0
+    } else {
+        SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID
+    });
+}
+
+/// int sceKernelDeleteSema(SceUID id): destroy the semaphore, releasing parked
+/// waiters with WAIT_DELETE; an unknown id reports itself.
 #[hostcall]
-pub(super) fn delete_object(_st: &mut VitaState, _id: i32) -> i32 {
+pub(super) fn delete_sema(st: &mut VitaState, id: i32) -> i32 {
+    if st.delete_sema(id) {
+        0
+    } else {
+        SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID as i32
+    }
+}
+
+/// int sceKernelDeleteCond(SceUID id): destroy the condition variable, releasing
+/// parked waiters with WAIT_DELETE_COND (mutex re-acquired); unknown id reports itself.
+pub(super) fn delete_cond(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let id = ctx.arg(0) as i32;
+    let deleted = st.delete_cond(ctx, id);
+    ctx.ret(if deleted {
+        0
+    } else {
+        SCE_KERNEL_ERROR_UNKNOWN_COND_ID
+    });
+}
+
+/// int sceKernelDeleteEventFlag(SceUID id): destroy the flag, releasing parked
+/// waiters with WAIT_DELETE; an unknown id reports itself.
+#[hostcall]
+pub(super) fn delete_event_flag(st: &mut VitaState, id: i32) -> i32 {
+    if st.delete_event_flag(id) {
+        0
+    } else {
+        SCE_KERNEL_ERROR_UNKNOWN_EVF_ID as i32
+    }
+}
+
+/// int sceKernelClose{Mutex,Sema,EventFlag}(SceUID id): release this thread's
+/// REFERENCE to the object, as opposed to Delete's destruction of it. References are
+/// not counted here, so close drops nothing and the object stays live - a title that
+/// only ever closes must not lose the object under its other threads.
+#[hostcall]
+pub(super) fn close_object(_st: &mut VitaState, _id: i32) -> i32 {
     0
 }
 
@@ -1540,6 +1588,104 @@ mod zero_timeout_tests {
             assert!(
                 matches!(wait_sema(ctx, st), SvcOutcome::Block),
                 "null still parks"
+            );
+        });
+    }
+
+    /// Deleting a kernel object destroys it: parked waiters are released with
+    /// WAIT_DELETE, later operations report the id unknown, and a second delete
+    /// reports it too. Close, by contrast, drops only a reference and keeps the
+    /// object live.
+    #[test]
+    fn deleting_sync_objects_releases_waiters_and_forgets_them() {
+        // Mutex: table entry freed, parked locker released.
+        with(|ctx, st| {
+            st.set_mutex_table(0x8000);
+            let id = st.create_mutex(ctx, "m", 0, 0);
+            assert!(st.mutex_lock(ctx, id), "thread 1 holds it");
+            st.set_current(2);
+            assert!(!st.mutex_lock(ctx, id), "thread 2 parks on it");
+            st.set_current(1);
+            ctx.regs[0] = id as u32;
+            delete_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(st.take_wakes(), vec![2]);
+            assert_eq!(
+                st.take_resume_code(2),
+                Some(crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE)
+            );
+            assert!(st.mutex_info(ctx, id).is_none(), "the record is gone");
+            let entry = crate::vita::kmutex::entry_addr(0x8000, id);
+            assert_eq!(ctx.read_u32(entry), 0, "the table entry is freed");
+            ctx.regs[0] = id as u32;
+            delete_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
+        });
+        // Semaphore: parked waiter released, name no longer resolves.
+        with(|ctx, st| {
+            let id = st.create_sema("s", 0, 0, 1);
+            st.set_current(2);
+            st.sema_block(id, 1, 0);
+            st.set_current(1);
+            assert!(st.delete_sema(id));
+            assert_eq!(st.take_wakes(), vec![2]);
+            assert_eq!(
+                st.take_resume_code(2),
+                Some(crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE)
+            );
+            assert!(!st.sema_exists(id));
+            assert_eq!(st.sema_by_name("s"), None);
+            assert!(!st.delete_sema(id), "a second delete reports unknown");
+            let _ = ctx;
+        });
+        // Cond: waiter released with WAIT_DELETE_COND holding its mutex again.
+        with(|ctx, st| {
+            let mutex = st.create_mutex(ctx, "m", 0, 0);
+            let id = st.create_cond(mutex);
+            st.set_current(2);
+            assert!(st.mutex_lock(ctx, mutex));
+            st.cond_wait(ctx, id, 0);
+            st.set_current(1);
+            ctx.regs[0] = id as u32;
+            delete_cond(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(st.take_wakes(), vec![2]);
+            assert_eq!(st.take_resume_code(2), Some(0x8002_81A4));
+            assert_eq!(
+                st.mutex_info(ctx, mutex).expect("a live mutex").4,
+                2,
+                "the waiter re-acquired its mutex before resuming"
+            );
+            assert!(!st.cond_exists(id));
+            ctx.regs[0] = id as u32;
+            delete_cond(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
+        });
+        // Event flag: parked waiter released, flag forgotten.
+        with(|ctx, st| {
+            let id = st.create_event_flag(0);
+            st.set_current(2);
+            st.evf_block(id, 1, 0, 0, 0);
+            st.set_current(1);
+            assert!(st.delete_event_flag(id));
+            assert_eq!(st.take_wakes(), vec![2]);
+            assert_eq!(
+                st.take_resume_code(2),
+                Some(crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE)
+            );
+            assert!(!st.evf_exists(id));
+            assert!(!st.delete_event_flag(id));
+            let _ = ctx;
+        });
+        // Close keeps the object live.
+        with(|ctx, st| {
+            let id = st.create_mutex(ctx, "m", 0, 0);
+            ctx.regs[0] = id as u32;
+            close_object(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert!(
+                st.mutex_exists(id),
+                "close drops a reference, not the object"
             );
         });
     }
