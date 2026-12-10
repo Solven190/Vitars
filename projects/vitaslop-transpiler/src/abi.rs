@@ -174,14 +174,32 @@ pub const fn apsr_ge_global() -> u32 {
 /// Export name of the APSR GE bits.
 pub const APSR_GE_EXPORT: &str = "apsrge";
 
+/// WASM global index of the FPSCR bits outside NZCV/QC that a `vmsr fpscr`
+/// write preserves for a later `vmrs`: AHP/DN/FZ/RMode/Stride/Len and the
+/// cumulative exception flags IDC/IXC/UFC/OFC/DZC/IOC (see
+/// [`FPSCR_REST_MASK`]). Appended after APSR GE so earlier indices stay put.
+pub const fn fpscr_rest_global() -> u32 {
+    apsr_ge_global() + 1
+}
+
+/// Export name of the preserved FPSCR bits outside NZCV/QC.
+pub const FPSCR_REST_EXPORT: &str = "fpscrrest";
+
+/// FPSCR bits preserved across a write/read round trip outside the separately
+/// tracked NZCV (31:28) and QC (27): AHP (26), DN (25), FZ (24), RMode
+/// (23:22), Stride (21:20), Len (18:16), IDC (7) and IXC/UFC/OFC/DZC/IOC
+/// (4:0). The Cortex-A9 reserved bits (19, 15:8, 6:5) read as zero, so a
+/// write of all ones reads back `0xfff7_009f`.
+pub const FPSCR_REST_MASK: u32 = 0x07f7_009f;
+
 /// Total number of registers + integer flags (the i32-only core block, exported
 /// under their `r*`/`nf`.. names and seeded/read by the host).
 pub const GLOBAL_COUNT: u32 = CORE_GLOBALS;
 
-/// Total number of globals including the VFP/NEON register file, the FP flags
-/// and APSR.Q/GE.
+/// Total number of globals including the VFP/NEON register file, the FP flags,
+/// APSR.Q/GE and the preserved FPSCR bits.
 pub const TOTAL_GLOBAL_COUNT: u32 =
-    CORE_GLOBALS + VFP_S_COUNT as u32 + VFP_Q_HI_COUNT as u32 + FP_FLAG_COUNT as u32 + 2;
+    CORE_GLOBALS + VFP_S_COUNT as u32 + VFP_Q_HI_COUNT as u32 + FP_FLAG_COUNT as u32 + 3;
 
 /// Export name of single-precision register S`n`.
 pub fn vfp_s_export(n: u8) -> String {

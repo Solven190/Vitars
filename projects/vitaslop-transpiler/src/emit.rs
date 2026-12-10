@@ -2726,6 +2726,7 @@ fn state_exports(exports: &mut ExportSection, globals: u32) {
     exports.export(abi::FP_QC_EXPORT, ExportKind::Global, abi::fp_qc_global());
     exports.export(abi::APSR_Q_EXPORT, ExportKind::Global, abi::apsr_q_global());
     exports.export(abi::APSR_GE_EXPORT, ExportKind::Global, abi::apsr_ge_global());
+    exports.export(abi::FPSCR_REST_EXPORT, ExportKind::Global, abi::fpscr_rest_global());
     // The guest-PC tracker, so the host can read the faulting block address on a trap
     // (zero unless `VITASLOP_TRACK_PC` is set at emit time; see `track_pc`).
     exports.export(abi::GUEST_PC_EXPORT, ExportKind::Global, GUEST_PC_GLOBAL);
@@ -2822,13 +2823,15 @@ fn module_globals(mirror_off: Option<u64>) -> Vec<(GlobalType, ConstExpr)> {
     let mut g = Vec::new();
     // Globals, in ABI order: 16 registers + 4 integer flags (i32), then the VFP/NEON
     // register file - 32 single-precision S registers (raw-bit i32) and 8 upper
-    // quad registers Q8..Q15 (v128) - then 5 FP status flags and APSR.Q/GE (i32).
+    // quad registers Q8..Q15 (v128) - then 5 FP status flags, APSR.Q/GE and the
+    // preserved FPSCR bits (i32).
     g.extend((0..abi::GLOBAL_COUNT).map(|_| zero()));
     g.extend((0..abi::VFP_S_COUNT).map(|_| zero()));
     g.extend((0..abi::VFP_Q_HI_COUNT).map(|_| (v128_global, ConstExpr::v128_const(0))));
     g.extend((0..abi::FP_FLAG_COUNT).map(|_| zero()));
     g.push(zero()); // APSR.Q
     g.push(zero()); // APSR GE
+    g.push(zero()); // FPSCR bits outside NZCV/QC
     // Three extra i32 globals, always present so their indices are stable and unused
     // (zero, no runtime cost) in a normal build: the store watchpoint's "armed" latch
     // (see `watch_store_addr`), the guest-PC tracker (see `track_pc`), and the
@@ -3291,10 +3294,11 @@ fn emit_reset() -> Function {
         f.instruction(&W::GlobalSet(g));
         g += 1;
     }
-    // The 5 FP status flags, then APSR.Q and GE.
+    // The 5 FP status flags, then APSR.Q, GE and the preserved FPSCR bits.
     for _ in 0..abi::FP_FLAG_COUNT {
         zero_i32(&mut f, &mut g);
     }
+    zero_i32(&mut f, &mut g);
     zero_i32(&mut f, &mut g);
     zero_i32(&mut f, &mut g);
     // The diagnostic latches, `tp`, and the store-watchpoint counter, in the order
@@ -6036,8 +6040,8 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             }
         }
         MrsFpscr { rt } => {
-            // rt = (N<<31) | (Z<<30) | (C<<29) | (V<<28) | (QC<<27);
-            // other FPSCR bits zero.
+            // rt = (N<<31) | (Z<<30) | (C<<29) | (V<<28) | (QC<<27) | rest,
+            // where rest is the preserved control/cumulative bits.
             for (i, flag) in [abi::Flag::N, abi::Flag::Z, abi::Flag::C, abi::Flag::V].iter().enumerate() {
                 f.instruction(&W::GlobalGet(abi::fp_flag_global(*flag)));
                 f.instruction(&W::I32Const(31 - i as i32));
@@ -6049,6 +6053,8 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(&W::GlobalGet(abi::fp_qc_global()));
             f.instruction(&W::I32Const(27));
             f.instruction(&W::I32Shl);
+            f.instruction(&W::I32Or);
+            f.instruction(&W::GlobalGet(abi::fpscr_rest_global()));
             f.instruction(&W::I32Or);
             f.instruction(&W::GlobalSet(abi::reg_global(*rt as usize)));
         }
@@ -6067,6 +6073,11 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(&W::I32Const(1));
             f.instruction(&W::I32And);
             f.instruction(&W::GlobalSet(abi::fp_qc_global()));
+            // Preserve the control/cumulative bits; reserved bits read as zero.
+            f.instruction(&W::GlobalGet(abi::reg_global(*rt as usize)));
+            f.instruction(&W::I32Const(abi::FPSCR_REST_MASK as i32));
+            f.instruction(&W::I32And);
+            f.instruction(&W::GlobalSet(abi::fpscr_rest_global()));
         }
         CvtToInt { rd, rm, signed } => {
             // Round toward zero, saturating (matches ARM vcvt.{s,u}32.f32).

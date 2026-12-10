@@ -4403,18 +4403,17 @@ fn lower_effects(inst: &Instruction, addr: u32, in_it: bool) -> Result<Vec<Stmt>
         }
         VMRS => {
             // `vmrs APSR_nzcv, fpscr` (Rt == 15) moves the FP flags into NZCV;
-            // `vmrs Rt, fpscr` reads the FPSCR into a core register (we synthesize
-            // it from the tracked NZCV and QC flags, other bits zero - rounding and
-            // exception state is not modeled, matching the fixed round-to-nearest engine).
+            // `vmrs Rt, fpscr` reads the FPSCR into a core register (synthesized
+            // from the tracked NZCV/QC flags and the preserved control/cumulative
+            // bits; their effect on arithmetic is not modeled).
             match regnum(&ops[0]) {
                 Some(15) => out.push(Stmt::Vfp(VfpOp::MrsNzcv)),
                 Some(rt) => out.push(Stmt::Vfp(VfpOp::MrsFpscr { rt })),
                 None => return Err(Error::Unsupported { addr, opcode: inst.opcode }),
             }
         }
-        // `vmsr fpscr, Rt`: update the modelled NZCV and QC status bits. Writes to
-        // other FP system registers, and FPSCR control/exception bits, remain no-ops
-        // on the fixed-mode engine.
+        // `vmsr fpscr, Rt`: update NZCV/QC and preserve the control/cumulative
+        // bits for readback. Writes to other FP system registers remain no-ops.
         VMSR => {
             if matches!(ops[0], Operand::Imm(1)) {
                 let rt = regnum(&ops[1]).ok_or_else(err)?;

@@ -324,3 +324,30 @@ fn fpscr_qc_tracks_saturation_and_write_clears_it() {
         assert_eq!(vm.get_reg(0), want);
     }
 }
+
+#[test]
+fn fpscr_control_and_cumulative_bits_round_trip() {
+    // vmsr fpscr, r1; vmrs r0, fpscr; bx lr
+    let run = |seed: u32| {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.call(BASE).expect("run");
+        vm.get_reg(0)
+    };
+    // AHP/DN/FZ/RMode and the cumulative exception flags survive the round
+    // trip, so a rounding-mode write reads back as written.
+    assert_eq!(run(0x07c0_009f), 0x07c0_009f);
+    assert_eq!(run(0x0040_0000), 0x0040_0000); // RMode = round towards +inf
+    // Stride/Len are preserved too; the Cortex-A9 reserved bits (19, 15:8,
+    // 6:5) read as zero even when written as ones.
+    assert_eq!(run(u32::MAX), 0xfff7_009f);
+    assert_eq!(run(0x0008_ff60), 0);
+    // Clearing the register clears every preserved bit.
+    assert_eq!(run(0), 0);
+}
