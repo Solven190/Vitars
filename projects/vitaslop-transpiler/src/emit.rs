@@ -5972,6 +5972,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             set_s_f32(f, *rd);
         }
         MulAcc32 { rd, rn, rm, sub, neg } => {
+            emit_mul_acc_flags32(f, *rd, *rn, *rm, *sub, *neg);
             // rd = (-rd if neg else rd) +/- (rn * rm), non-fused.
             get_s_f32(f, *rd);
             if *neg {
@@ -5984,6 +5985,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             set_s_f32(f, *rd);
         }
         NegMul32 { rd, rn, rm } => {
+            emit_arith_flags32(f, crate::ir::FBinOp::Mul, *rn, *rm);
             get_s_f32(f, *rn);
             get_s_f32(f, *rm);
             f.instruction(&W::F32Mul);
@@ -6001,6 +6003,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             set_s_f32(f, *rd);
         }
         Sqrt32 { rd, rm } => {
+            emit_sqrt_flags32(f, *rm);
             get_s_f32(f, *rm);
             f.instruction(&W::F32Sqrt);
             set_s_f32(f, *rd);
@@ -6113,6 +6116,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             set_d_f64(f, *rd);
         }
         MulAcc64 { rd, rn, rm, sub, neg } => {
+            emit_mul_acc_flags64(f, *rd, *rn, *rm, *sub, *neg);
             get_d_f64(f, *rd);
             if *neg {
                 f.instruction(&W::F64Neg);
@@ -6124,6 +6128,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             set_d_f64(f, *rd);
         }
         NegMul64 { rd, rn, rm } => {
+            emit_arith_flags64(f, crate::ir::FBinOp::Mul, *rn, *rm);
             get_d_f64(f, *rn);
             get_d_f64(f, *rm);
             f.instruction(&W::F64Mul);
@@ -6141,6 +6146,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             set_d_f64(f, *rd);
         }
         Sqrt64 { rd, rm } => {
+            emit_sqrt_flags64(f, *rm);
             get_d_f64(f, *rm);
             f.instruction(&W::F64Sqrt);
             set_d_f64(f, *rd);
@@ -6455,6 +6461,155 @@ fn emit_arith_flags64(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
         }
         Div => unreachable!(),
     }
+    f.instruction(&W::I32Or);
+    emit_ioc_or(f);
+}
+
+/// Push the sign bit of S`n`.
+fn emit_sign32(f: &mut Body, n: u8) {
+    f.instruction(&W::GlobalGet(abi::vfp_s_global(n)));
+    f.instruction(&W::I32Const(31));
+    f.instruction(&W::I32ShrU);
+}
+
+/// Push the sign bit of D`n`.
+fn emit_sign64(f: &mut Body, n: u8) {
+    get_d_bits(f, n);
+    f.instruction(&W::I64Const(63));
+    f.instruction(&W::I64ShrU);
+    f.instruction(&W::I32WrapI64);
+}
+
+/// Push whether the f32 product S`rn` * S`rm` is infinite from infinite operands.
+fn emit_product_inf32(f: &mut Body, rn: u8, rm: u8) {
+    emit_class32(f, rn, 1);
+    emit_class32(f, rm, 2);
+    emit_class32(f, rm, 1);
+    f.instruction(&W::I32Or);
+    f.instruction(&W::I32And);
+    emit_class32(f, rm, 1);
+    emit_class32(f, rn, 2);
+    emit_class32(f, rn, 1);
+    f.instruction(&W::I32Or);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+}
+
+/// Push whether the f64 product D`rn` * D`rm` is infinite from infinite operands.
+fn emit_product_inf64(f: &mut Body, rn: u8, rm: u8) {
+    emit_class64(f, rn, 1);
+    emit_class64(f, rm, 2);
+    emit_class64(f, rm, 1);
+    f.instruction(&W::I32Or);
+    f.instruction(&W::I32And);
+    emit_class64(f, rm, 1);
+    emit_class64(f, rn, 2);
+    emit_class64(f, rn, 1);
+    f.instruction(&W::I32Or);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+}
+
+/// Raise FPSCR.IOC for an f32 multiply-accumulate, before the result overwrites an operand.
+fn emit_mul_acc_flags32(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
+    emit_snan32(f, rd);
+    emit_snan32(f, rn);
+    f.instruction(&W::I32Or);
+    emit_snan32(f, rm);
+    f.instruction(&W::I32Or);
+    emit_class32(f, rn, 0);
+    emit_class32(f, rm, 1);
+    f.instruction(&W::I32And);
+    emit_class32(f, rn, 1);
+    emit_class32(f, rm, 0);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+    f.instruction(&W::I32Or);
+    emit_class32(f, rd, 1);
+    emit_product_inf32(f, rn, rm);
+    f.instruction(&W::I32And);
+    emit_sign32(f, rd);
+    emit_sign32(f, rn);
+    f.instruction(&W::I32Xor);
+    emit_sign32(f, rm);
+    f.instruction(&W::I32Xor);
+    if sub ^ neg {
+        f.instruction(&W::I32Const(1));
+        f.instruction(&W::I32Xor);
+    }
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+    emit_ioc_or(f);
+}
+
+/// Raise FPSCR.IOC for an f64 multiply-accumulate, before the result overwrites an operand.
+fn emit_mul_acc_flags64(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
+    emit_snan64(f, rd);
+    emit_snan64(f, rn);
+    f.instruction(&W::I32Or);
+    emit_snan64(f, rm);
+    f.instruction(&W::I32Or);
+    emit_class64(f, rn, 0);
+    emit_class64(f, rm, 1);
+    f.instruction(&W::I32And);
+    emit_class64(f, rn, 1);
+    emit_class64(f, rm, 0);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+    f.instruction(&W::I32Or);
+    emit_class64(f, rd, 1);
+    emit_product_inf64(f, rn, rm);
+    f.instruction(&W::I32And);
+    emit_sign64(f, rd);
+    emit_sign64(f, rn);
+    f.instruction(&W::I32Xor);
+    emit_sign64(f, rm);
+    f.instruction(&W::I32Xor);
+    if sub ^ neg {
+        f.instruction(&W::I32Const(1));
+        f.instruction(&W::I32Xor);
+    }
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+    emit_ioc_or(f);
+}
+
+/// Raise FPSCR.IOC for `vsqrt.f32`, before the result overwrites the operand.
+fn emit_sqrt_flags32(f: &mut Body, rm: u8) {
+    emit_snan32(f, rm);
+    emit_sign32(f, rm);
+    f.instruction(&W::GlobalGet(abi::vfp_s_global(rm)));
+    f.instruction(&W::I32Const(0x7fff_ffff));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32And);
+    f.instruction(&W::GlobalGet(abi::vfp_s_global(rm)));
+    f.instruction(&W::I32Const(0x7fff_ffff));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(0x7f80_0000));
+    f.instruction(&W::I32LeU);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+    emit_ioc_or(f);
+}
+
+/// Raise FPSCR.IOC for `vsqrt.f64`, before the result overwrites the operand.
+fn emit_sqrt_flags64(f: &mut Body, rm: u8) {
+    emit_snan64(f, rm);
+    emit_sign64(f, rm);
+    get_d_bits(f, rm);
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Eqz);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32And);
+    get_d_bits(f, rm);
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+    f.instruction(&W::I64LeU);
+    f.instruction(&W::I32And);
     f.instruction(&W::I32Or);
     emit_ioc_or(f);
 }

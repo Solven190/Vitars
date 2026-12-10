@@ -547,3 +547,92 @@ fn fpscr_arithmetic_raises_ioc() {
     assert_eq!(run64(0xee20, 0x2b01, 0x7ff8_0000_0000_0000, 0), 0);
     assert_eq!(run64(0xee30, 0x2b01, one, one), 0);
 }
+
+#[test]
+fn fpscr_mul_acc_and_sqrt_raise_ioc() {
+    const IOC: u32 = 1;
+    // vmla family/vnmul.f32 s7, s0, s1 and vsqrt.f32 s7, s0; vmrs r0, fpscr; bx lr
+    let run32 = |hw1: u16, hw2: u16, acc: u32, a: u32, b: u32| {
+        let code: Vec<u8> = [hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_s(7, f32::from_bits(acc));
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        vm.get_reg(0) & IOC
+    };
+    let one = 1.0f32.to_bits();
+    let inf = f32::INFINITY.to_bits();
+    let ninf = inf | 0x8000_0000;
+    // vmla: accumulator and product infinities signal only with opposite signs.
+    assert_eq!(run32(0xee40, 0x3a20, inf, one, ninf), IOC);
+    assert_eq!(run32(0xee40, 0x3a20, inf, one, inf), 0);
+    assert_eq!(run32(0xee40, 0x3a20, one, 0, inf), IOC);
+    assert_eq!(run32(0xee40, 0x3a20, 0x7f80_0001, one, one), IOC);
+    assert_eq!(run32(0xee40, 0x3a20, 0x7fc0_0000, one, inf), 0);
+    // vmls subtracts the product; vnmla negates both terms; vnmls negates
+    // only the accumulator.
+    assert_eq!(run32(0xee40, 0x3a60, inf, one, inf), IOC);
+    assert_eq!(run32(0xee40, 0x3a60, inf, one, ninf), 0);
+    assert_eq!(run32(0xee50, 0x3a60, inf, one, inf), 0);
+    assert_eq!(run32(0xee50, 0x3a60, inf, one, ninf), IOC);
+    assert_eq!(run32(0xee50, 0x3a20, inf, one, inf), IOC);
+    assert_eq!(run32(0xee50, 0x3a20, ninf, one, inf), 0);
+    // vnmul follows vmul invalid rules.
+    assert_eq!(run32(0xee60, 0x3a60, one, 0, inf), IOC);
+    assert_eq!(run32(0xee60, 0x3a60, one, 0x7fc0_0000, 0), 0);
+    assert_eq!(run32(0xee60, 0x3a60, one, one, 0x7f80_0001), IOC);
+    assert_eq!(run32(0xee60, 0x3a60, one, one, one), 0);
+    // vsqrt: negative nonzero signals; -0 and quiet NaN do not.
+    assert_eq!(run32(0xeef1, 0x3ac0, one, one | 0x8000_0000, 0), IOC);
+    assert_eq!(run32(0xeef1, 0x3ac0, one, ninf, 0), IOC);
+    assert_eq!(run32(0xeef1, 0x3ac0, one, 0x8000_0000, 0), 0);
+    assert_eq!(run32(0xeef1, 0x3ac0, one, 0xffc0_0000, 0), 0);
+    assert_eq!(run32(0xeef1, 0x3ac0, one, 0x7f80_0001, 0), IOC);
+    assert_eq!(run32(0xeef1, 0x3ac0, one, one, 0), 0);
+
+    // vmla family/vnmul.f64 d2, d0, d1 and vsqrt.f64 d2, d0; vmrs r0, fpscr; bx lr
+    let run64 = |hw1: u16, hw2: u16, acc: u64, a: u64, b: u64| {
+        let code: Vec<u8> = [hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        for (n, w) in [
+            a as u32,
+            (a >> 32) as u32,
+            b as u32,
+            (b >> 32) as u32,
+            acc as u32,
+            (acc >> 32) as u32,
+        ]
+        .iter()
+        .enumerate()
+        {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        vm.get_reg(0) & IOC
+    };
+    let one = 1.0f64.to_bits();
+    let inf = f64::INFINITY.to_bits();
+    let ninf = inf | 0x8000_0000_0000_0000;
+    assert_eq!(run64(0xee00, 0x2b01, inf, one, ninf), IOC);
+    assert_eq!(run64(0xee00, 0x2b01, inf, one, inf), 0);
+    assert_eq!(run64(0xee10, 0x2b01, inf, one, inf), IOC);
+    assert_eq!(run64(0xee00, 0x2b01, one, 0, inf), IOC);
+    assert_eq!(run64(0xee00, 0x2b01, 0x7ff8_0000_0000_0000, one, inf), 0);
+    assert_eq!(run64(0xee20, 0x2b41, one, 0, inf), IOC);
+    assert_eq!(run64(0xee20, 0x2b41, one, one, 0x7ff0_0000_0000_0001), IOC);
+    assert_eq!(run64(0xeeb1, 0x2bc0, one, one | 0x8000_0000_0000_0000, 0), IOC);
+    assert_eq!(run64(0xeeb1, 0x2bc0, one, 0x8000_0000_0000_0000, 0), 0);
+    assert_eq!(run64(0xeeb1, 0x2bc0, one, 0xfff8_0000_0000_0000, 0), 0);
+    assert_eq!(run64(0xeeb1, 0x2bc0, one, 0x7ff0_0000_0000_0001, 0), IOC);
+}
