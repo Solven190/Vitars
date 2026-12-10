@@ -1713,6 +1713,8 @@ fn dispatch_inner(
         tm_nid::OPEN_TIMER => cont!(sync::open_timer(ctx, st)),
         tm_nid::START_TIMER => cont!(sync::start_timer(ctx, st)),
         tm_nid::GET_TIMER_TIME_WIDE => cont!(sync::get_timer_time_wide(ctx, st)),
+        tm_nid::GET_TIMER_BASE_WIDE => cont!(sync::get_timer_base_wide(ctx, st)),
+        tm_nid::SET_TIMER_TIME_WIDE => cont!(sync::set_timer_time_wide(ctx, st)),
         tm_nid::STOP_TIMER => cont!(sync::stop_timer(ctx, st)),
         tm_nid::DELETE_TIMER => cont!(sync::delete_timer(ctx, st)),
         tm_nid::CLOSE_TIMER => cont!(sync::close_timer(ctx, st)),

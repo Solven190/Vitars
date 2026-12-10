@@ -1624,6 +1624,39 @@ pub(super) fn get_timer_time_wide(ctx: &mut GuestCtx, st: &mut VitaState) {
     note_timer_step(st, id, us);
 }
 
+/// SceUInt64 sceKernelGetTimerBaseWide(SceUID timerId)
+///
+/// The same reference process time as `sceKernelGetTimerBase`, RETURNED in r0:r1;
+/// 0 while stopped, even with a banked count. The unknown-uid case has no error
+/// channel - the return IS the value - so it is reported and reads as zero.
+pub(super) fn get_timer_base_wide(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let id = ctx.arg(0) as i32;
+    let base = match st.timer_info(id) {
+        Some((_, _, true, base, _)) => base,
+        Some(_) => 0,
+        None => {
+            uid_not_found(st, id, "sceKernelGetTimerBaseWide");
+            0
+        }
+    };
+    ctx.regs[0] = base as u32;
+    ctx.regs[1] = (base >> 32) as u32;
+}
+
+/// int sceKernelSetTimerTimeWide(SceUID timerId, SceUInt64 time)
+///
+/// The same count set as `sceKernelSetTimerTime`, taken from the aligned register
+/// pair r2:r3 with no previous count written back. A running timer keeps counting
+/// from the new count; a stopped one just banks it. An unknown uid is refused.
+pub(super) fn set_timer_time_wide(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let id = ctx.arg(0) as i32;
+    let us = u64::from(ctx.arg(2)) | (u64::from(ctx.arg(3)) << 32);
+    ctx.regs[0] = match st.timer_set_time_us(id, us) {
+        Some(_) => 0,
+        None => uid_not_found(st, id, "sceKernelSetTimerTimeWide") as u32,
+    };
+}
+
 /// >>> A THREAD WHOSE TIMER STEPS FAR BETWEEN TWO OF ITS OWN READS, said once per (thread,
 /// timer). A title's front end that polls a kernel timer every tick and treats a long step as
 /// "the app was suspended" stops updating - a stall with every thread idle and nothing
@@ -2925,6 +2958,66 @@ mod timer_info_tests {
             "a deleted timer is unknown again"
         );
         assert_eq!(word(&bytes), 42);
+    }
+
+    #[test]
+    fn wide_base_and_set_time_round_trip_and_refuse_unknown() {
+        fn call(st: &mut VitaState, nid: u32, regs_in: [u32; 4]) -> [u32; 4] {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&regs_in);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut bytes = vec![0u8; 0x4000];
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert!(matches!(
+                super::super::dispatch(0, nid, &mut ctx, st),
+                SvcOutcome::Continue
+            ));
+            regs[..4].try_into().unwrap()
+        }
+        let wide = |r: [u32; 4]| u64::from(r[0]) | (u64::from(r[1]) << 32);
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.charge_cpu_quantum(100_000);
+        let timer = st.create_timer("t", 0);
+        let sema = st.create_sema("s", 0, 0, 1);
+
+        // First calls through dispatch with the raw NIDs: unhandled before this batch.
+        // The set takes its count from r2:r3, high word included.
+        let banked = (3u64 << 32) | 7_000;
+        let r = call(
+            &mut st,
+            0x273B_4A4D,
+            [timer as u32, 0, banked as u32, (banked >> 32) as u32],
+        );
+        assert_eq!(r[0], 0);
+        assert_eq!(st.timer_time_us(timer), Some(banked));
+        let r = call(&mut st, 0x5DBC_1960, [timer as u32, 0, 0, 0]);
+        assert_eq!(wide(r), 0, "stopped with a banked count");
+
+        assert_eq!(st.timer_set_time_us(timer, 7_000), Some(banked));
+        assert_eq!(st.timer_start(timer), Some(false));
+        st.charge_cpu_quantum(5_000);
+        let r = call(&mut st, 0x5DBC_1960, [timer as u32, 0, 0, 0]);
+        assert_eq!(wide(r), 93_000, "100000 start less 7000 banked");
+        let r = call(&mut st, 0x273B_4A4D, [timer as u32, 0, 1_000, 0]);
+        assert_eq!(r[0], 0);
+        st.charge_cpu_quantum(2_000);
+        assert_eq!(st.timer_time_us(timer), Some(3_000), "keeps counting");
+        assert_eq!(st.timer_stop(timer), Some(true));
+        let r = call(&mut st, 0x5DBC_1960, [timer as u32, 0, 0, 0]);
+        assert_eq!(wide(r), 0, "stopped again");
+
+        for id in [0x7777, sema as u32] {
+            let r = call(&mut st, 0x5DBC_1960, [id, 0, 0, 0]);
+            assert_eq!(wide(r), 0, "unknown base reads zero");
+            let r = call(&mut st, 0x273B_4A4D, [id, 0, 1, 0]);
+            assert_eq!(r[0], SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID);
+        }
+        assert!(st.timer_delete(timer));
+        let r = call(&mut st, 0x5DBC_1960, [timer as u32, 0, 0, 0]);
+        assert_eq!(wide(r), 0, "a deleted timer is unknown again");
+        let r = call(&mut st, 0x273B_4A4D, [timer as u32, 0, 1, 0]);
+        assert_eq!(r[0], SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID);
     }
 }
 

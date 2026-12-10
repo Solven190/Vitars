@@ -2042,6 +2042,12 @@ pub mod threadmgr {
     /// RETURNED as a 64-bit value in r0:r1, not written through a pointer. A football
     /// title reads its frame timer this way at boot.
     pub const GET_TIMER_TIME_WIDE: u32 = 0x3EFD_3165;
+    /// `SceUInt64 sceKernelGetTimerBaseWide(SceUID timerId)`: the reference process
+    /// time RETURNED as a 64-bit value in r0:r1; 0 while stopped.
+    pub const GET_TIMER_BASE_WIDE: u32 = 0x5DBC_1960;
+    /// `int sceKernelSetTimerTimeWide(SceUID timerId, SceUInt64 time)`: set the count
+    /// from the aligned register pair r2:r3, no previous count written back.
+    pub const SET_TIMER_TIME_WIDE: u32 = 0x273B_4A4D;
     /// `int sceKernelStopTimer(SceUID timerId)`: stop counting, banking what it counted.
     /// `int sceKernelDeleteTimer(SceUID timerId)`: release the uid.
     ///
@@ -3312,6 +3318,8 @@ pub fn name(func_nid: u32) -> &'static str {
         tm::DELETE_TIMER => "sceKernelDeleteTimer",
         tm::START_TIMER => "sceKernelStartTimer",
         tm::GET_TIMER_TIME_WIDE => "sceKernelGetTimerTimeWide",
+        tm::GET_TIMER_BASE_WIDE => "sceKernelGetTimerBaseWide",
+        tm::SET_TIMER_TIME_WIDE => "sceKernelSetTimerTimeWide",
         tm::STOP_TIMER => "sceKernelStopTimer",
         tm::DELAY_THREAD => "sceKernelDelayThread",
         tm::DELETE_MSG_PIPE => "sceKernelDeleteMsgPipe",
