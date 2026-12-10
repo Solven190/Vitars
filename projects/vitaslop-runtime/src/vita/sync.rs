@@ -759,12 +759,16 @@ pub(super) fn set_event_flag(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, bi
         lr = format_args!("{:#010x}", ctx.regs[14]).to_string(),
         "evf set"
     );
-    if st.is_preemptive() {
-        st.event_set_wake(id, bits);
+    if !st.evf_exists(id) {
+        SCE_KERNEL_ERROR_UNKNOWN_EVF_ID as i32
     } else {
-        st.event_set(id, bits);
+        if st.is_preemptive() {
+            st.event_set_wake(id, bits);
+        } else {
+            st.event_set(id, bits);
+        }
+        0
     }
-    0
 }
 
 /// `SceKernelEventFlagInfo` (psp2common/kernel/threadmgr.h): size, evfId, name[32], attr,
@@ -805,8 +809,12 @@ pub(super) fn get_event_flag_info(ctx: &mut GuestCtx, st: &mut VitaState) -> Svc
 /// int sceKernelClearEventFlag(SceUID evid, unsigned int bitPattern)
 #[hostcall]
 pub(super) fn clear_event_flag(st: &mut VitaState, id: i32, bits: u32) -> i32 {
-    st.event_clear(id, bits);
-    0
+    if !st.evf_exists(id) {
+        SCE_KERNEL_ERROR_UNKNOWN_EVF_ID as i32
+    } else {
+        st.event_clear(id, bits);
+        0
+    }
 }
 
 /// int sceKernelWaitEventFlag(SceUID evid, unsigned int bits, unsigned int wait,
@@ -1713,6 +1721,54 @@ mod zero_timeout_tests {
             assert_eq!(
                 ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_COND_ID,
                 "a deleted cond is unknown again"
+            );
+        });
+    }
+
+    /// Setting or clearing an event flag that does not exist is refused, as
+    /// info and delete already do; wait and poll keep their degenerate-model
+    /// answers. One hostcall per `with`:
+    /// the argument cursor is per-call in production and does not reset here.
+    #[test]
+    fn setting_an_unknown_event_flag_is_refused() {
+        with(|ctx, st| {
+            st.set_preemptive(false);
+            ctx.regs[0] = 0x1234;
+            ctx.regs[1] = 1;
+            set_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+        });
+        with(|ctx, st| {
+            ctx.regs[0] = 0x1234;
+            ctx.regs[1] = 0;
+            clear_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+        });
+        with(|ctx, st| {
+            let id = st.create_event_flag(0);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            set_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], 0, "a live flag sets fine");
+            assert_eq!(st.event_pattern(id), 1);
+        });
+        with(|ctx, st| {
+            let id = st.create_event_flag(1);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0;
+            clear_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], 0, "a live flag clears fine");
+            assert_eq!(st.event_pattern(id), 0);
+        });
+        with(|ctx, st| {
+            let id = st.create_event_flag(0);
+            assert!(st.delete_event_flag(id));
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            set_event_flag(ctx, st);
+            assert_eq!(
+                ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID,
+                "a deleted flag is unknown again"
             );
         });
     }
