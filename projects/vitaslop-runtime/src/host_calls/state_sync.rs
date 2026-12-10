@@ -319,8 +319,21 @@ impl VitaState {
         work: u32,
         timeout_us: Option<u32>,
     ) -> bool {
+        self.lwmutex_lock_count(w, work, 1, timeout_us)
+    }
+
+    /// [`lwmutex_lock`](Self::lwmutex_lock) acquiring `count` levels at once.
+    #[inline]
+    pub fn lwmutex_lock_count(
+        &mut self,
+        w: &mut dyn GuestWords,
+        work: u32,
+        count: i32,
+        timeout_us: Option<u32>,
+    ) -> bool {
         let deadline = timeout_us.map(|us| self.virtual_us + us as u64);
-        self.sync.lwmutex_lock(w, work, self.current, deadline)
+        self.sync
+            .lwmutex_lock(w, work, self.current, count, deadline)
     }
 
     /// Whether locking the lightweight mutex at `work` now would contend (another
@@ -337,14 +350,30 @@ impl VitaState {
     /// was promised it would not wait.
     #[inline]
     pub fn lwmutex_try_lock(&mut self, w: &mut dyn GuestWords, work: u32) -> bool {
-        self.sync.lwmutex_try_lock(w, work, self.current)
+        self.lwmutex_try_lock_count(w, work, 1)
+    }
+
+    /// [`lwmutex_try_lock`](Self::lwmutex_try_lock) acquiring `count` levels at once.
+    #[inline]
+    pub fn lwmutex_try_lock_count(
+        &mut self,
+        w: &mut dyn GuestWords,
+        work: u32,
+        count: i32,
+    ) -> bool {
+        self.sync.lwmutex_try_lock(w, work, self.current, count)
     }
 
     /// Unlock the lightweight mutex at `work`. On full release, hand ownership to the
     /// next parked waiter (FIFO) and wake it.
     pub fn lwmutex_unlock(&mut self, w: &mut dyn GuestWords, work: u32) {
+        self.lwmutex_unlock_count(w, work, 1)
+    }
+
+    /// [`lwmutex_unlock`](Self::lwmutex_unlock) releasing `count` levels at once.
+    pub fn lwmutex_unlock_count(&mut self, w: &mut dyn GuestWords, work: u32, count: i32) {
         let mut cx = sched!(self);
-        self.sync.lwmutex_unlock(&mut cx, w, work)
+        self.sync.lwmutex_unlock(&mut cx, w, work, count)
     }
 
     /// Forget the lightweight mutex at `work` (`sceKernelDeleteLwMutex`), clearing the

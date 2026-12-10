@@ -133,6 +133,8 @@ struct LwMutexRec {
 struct LwMutexWaiter {
     thid: i32,
     deadline: Option<u64>,
+    /// Recursion depth this waiter's lock asked for, granted whole on handoff.
+    count: i32,
 }
 
 /// A condition variable's state (preemptive mode only). `mutex` is the associated
@@ -901,18 +903,20 @@ impl SyncObjects {
         w: &mut dyn GuestWords,
         work: u32,
         cur: i32,
+        count: i32,
         deadline: Option<u64>,
     ) -> bool {
-        if lwwork::fast_lock(w, work, cur, 1) {
+        if lwwork::fast_lock(w, work, cur, count as u32) {
             return true;
         }
-        if self.lwmutex_take_for(w, work, cur) {
+        if self.lwmutex_take_for(w, work, cur, count) {
             return true;
         }
         let m = self.lwmutex_rec(work);
         m.waiters.push(LwMutexWaiter {
             thid: cur,
             deadline,
+            count,
         });
         let parked = m.waiters.len();
         lwwork::set_waiters(w, work, parked);
@@ -931,21 +935,28 @@ impl SyncObjects {
     /// single-baton backing every swap succeeds and this is the old one-pass decision.
     ///
     /// Taking a free mutex past parked threads (`queued`) is the host's barge, as before.
-    fn lwmutex_take_for(&mut self, w: &mut dyn GuestWords, work: u32, thid: i32) -> bool {
+    fn lwmutex_take_for(
+        &mut self,
+        w: &mut dyn GuestWords,
+        work: u32,
+        thid: i32,
+        count: i32,
+    ) -> bool {
         let queued = self.lwmutex_queued(work);
         loop {
             let raw = lwwork::count_word(w, work);
             let held = raw & !lwwork::CONTENDED;
             if held == 0 {
-                if lwwork::take_free(w, work, thid, queued) {
+                if lwwork::take_free(w, work, thid, count as u32, queued) {
                     return true;
                 }
                 continue;
             }
             if lwwork::owner(w, work) == thid {
                 // `thid` is not running guest code (it is this call's caller, or parked), and
-                // only the owner changes a held count - a plain store is exact.
-                lwwork::set_held(w, work, held + 1, queued);
+                // only the owner changes a held count - a plain store is exact. The handler
+                // refused a depth that would overflow before this could wrap.
+                lwwork::set_held(w, work, held + count as u32, queued);
                 return true;
             }
             if raw & lwwork::CONTENDED != 0 || lwwork::mark_contended(w, work, raw) {
@@ -954,8 +965,14 @@ impl SyncObjects {
         }
     }
 
-    pub(super) fn lwmutex_try_lock(&mut self, w: &mut dyn GuestWords, work: u32, cur: i32) -> bool {
-        if lwwork::fast_lock(w, work, cur, 1) {
+    pub(super) fn lwmutex_try_lock(
+        &mut self,
+        w: &mut dyn GuestWords,
+        work: u32,
+        cur: i32,
+        count: i32,
+    ) -> bool {
+        if lwwork::fast_lock(w, work, cur, count as u32) {
             return true;
         }
         let queued = self.lwmutex_queued(work);
@@ -963,20 +980,26 @@ impl SyncObjects {
             let raw = lwwork::count_word(w, work);
             let held = raw & !lwwork::CONTENDED;
             if held == 0 {
-                if lwwork::take_free(w, work, cur, queued) {
+                if lwwork::take_free(w, work, cur, count as u32, queued) {
                     return true;
                 }
                 continue;
             }
             if lwwork::owner(w, work) == cur {
-                lwwork::set_held(w, work, held + 1, queued);
+                lwwork::set_held(w, work, held + count as u32, queued);
                 return true;
             }
             return false;
         }
     }
 
-    pub(super) fn lwmutex_unlock(&mut self, cx: &mut Sched, w: &mut dyn GuestWords, work: u32) {
+    pub(super) fn lwmutex_unlock(
+        &mut self,
+        cx: &mut Sched,
+        w: &mut dyn GuestWords,
+        work: u32,
+        count: i32,
+    ) {
         let held = lwwork::count(w, work);
         if held == 0 {
             // An unlock with nothing held. The old host-side record silently ignored this
@@ -990,7 +1013,7 @@ impl SyncObjects {
             );
             return;
         }
-        let remaining = held - 1;
+        let remaining = held.saturating_sub(count as u32);
         if remaining != 0 {
             let queued = self.lwmutex_queued(work);
             lwwork::set_held(w, work, remaining, queued);
@@ -1001,13 +1024,16 @@ impl SyncObjects {
         // and park again, forever.
         let (next, still_queued) = {
             let m = self.lwmutex_rec(work);
-            let next = (!m.waiters.is_empty()).then(|| m.waiters.remove(0).thid);
+            let next = (!m.waiters.is_empty()).then(|| {
+                let waiter = m.waiters.remove(0);
+                (waiter.thid, waiter.count)
+            });
             lwwork::set_waiters(w, work, m.waiters.len());
             (next, !m.waiters.is_empty())
         };
         match next {
-            Some(thid) => {
-                lwwork::hand_to(w, work, thid, still_queued);
+            Some((thid, depth)) => {
+                lwwork::hand_to(w, work, thid, depth as u32, still_queued);
                 wake!(cx, thid);
             }
             None => lwwork::release(w, work),
@@ -1031,7 +1057,7 @@ impl SyncObjects {
         work: u32,
         thid: i32,
     ) {
-        if self.lwmutex_take_for(w, work, thid) {
+        if self.lwmutex_take_for(w, work, thid, 1) {
             wake!(cx, thid);
             return;
         }
@@ -1041,6 +1067,7 @@ impl SyncObjects {
         m.waiters.push(LwMutexWaiter {
             thid,
             deadline: None,
+            count: 1,
         });
         let parked = m.waiters.len();
         lwwork::set_waiters(w, work, parked);
@@ -1151,7 +1178,7 @@ impl SyncObjects {
         let Some(mutex_work) = self.lwcond_mutex_of(work) else {
             return false;
         };
-        self.lwmutex_unlock(cx, w, mutex_work);
+        self.lwmutex_unlock(cx, w, mutex_work, 1);
         self.lwcond_waiters.push((cx.current, work, deadline));
         true
     }

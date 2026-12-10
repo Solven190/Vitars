@@ -26,11 +26,16 @@ const ERR_LW_MUTEX_FAILED_TO_OWN: u32 = 0x8002_8185;
 /// mutex already at the depth ceiling.
 const ERR_LW_MUTEX_LOCK_OVF: u32 = 0x8002_8183;
 
-/// Whether `work` is held by the current thread at the depth ceiling, where
-/// one more level would wrap the count word. Only the owner changes a held
+/// `SCE_KERNEL_ERROR_ILLEGAL_COUNT`: a lock/unlock count below one.
+const ERR_ILLEGAL_COUNT: u32 = 0x8002_000F;
+
+/// Whether deepening `work` by `count` levels for its current owner would pass
+/// the depth ceiling and wrap the count word. Only the owner changes a held
 /// count, so this cannot go stale under the caller.
-fn lwmutex_at_ceiling(ctx: &GuestCtx, st: &VitaState, work: u32) -> bool {
-    lwwork::count(ctx, work) == i32::MAX as u32 && lwwork::owner(ctx, work) == st.current_thread()
+fn lwmutex_lock_overflows(ctx: &GuestCtx, st: &VitaState, work: u32, count: i32) -> bool {
+    lwwork::count(ctx, work) != 0
+        && lwwork::owner(ctx, work) == st.current_thread()
+        && lwwork::count(ctx, work) as i64 + count as i64 > i32::MAX as i64
 }
 
 /// `SCE_KERNEL_ERROR_UNKNOWN_LW_COND_ID`: `sceKernelWaitLwCond`/`SignalLwCond` on a
@@ -357,8 +362,13 @@ const NOT_INLINABLE: &[(u32, &str)] = &[
 /// answers - so past that check the take always succeeds, and it is asked with no timeout, so
 /// there is no deadline to overwrite the answer later either.
 pub(super) fn try_lock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let count = ctx.arg(1) as i32;
+    if count < 1 {
+        ctx.ret(ERR_ILLEGAL_COUNT);
+        return;
+    }
     let work = resolve_mutex(ctx, st, ctx.arg(0));
-    if lwmutex_at_ceiling(ctx, st, work) {
+    if lwmutex_lock_overflows(ctx, st, work, count) {
         ctx.ret(ERR_LW_MUTEX_LOCK_OVF);
         return;
     }
@@ -366,7 +376,7 @@ pub(super) fn try_lock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
     // followed by a separate take was exact with one baton, but under the parallel run an
     // inline take on another worker can land between the two, and the take would then QUEUE
     // a caller that was promised no wait.
-    let acquired = st.lwmutex_try_lock(ctx, work);
+    let acquired = st.lwmutex_try_lock_count(ctx, work, count);
     ctx.ret(if acquired {
         0
     } else {
@@ -388,9 +398,9 @@ pub(super) fn try_lock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
 /// than one - and every one of those is a case only the host can settle. That split is the
 /// device's own: on hardware this call is userspace until it contends.
 ///
-/// `lockCount` is still a single acquisition here, unlike the heavyweight mutex. The inline
-/// form refuses any count but one for exactly that reason, so the two paths agree wherever
-/// both can run.
+/// `lockCount` acquires that many levels at once, as the heavyweight mutex does, and a
+/// parked waiter is granted its whole depth on handoff. The inline form refuses any count
+/// but one, so multi-level takes always arrive here.
 ///
 /// # The TIMEOUT is real, and ignoring it was a hang
 /// `pTimeout` points at a microsecond timeout, or is null for "wait forever". A title that
@@ -405,8 +415,13 @@ pub(super) fn try_lock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
 /// (`ERR_LW_MUTEX_FAILED_TO_OWN`), not an infinite wait - reading it as one is the same
 /// mistake as ignoring the pointer, one value narrower.
 pub(super) fn lock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    let count = ctx.arg(1) as i32;
+    if count < 1 {
+        ctx.ret(ERR_ILLEGAL_COUNT);
+        return SvcOutcome::Continue;
+    }
     let work = resolve_mutex(ctx, st, ctx.arg(0));
-    if lwmutex_at_ceiling(ctx, st, work) {
+    if lwmutex_lock_overflows(ctx, st, work, count) {
         ctx.ret(ERR_LW_MUTEX_LOCK_OVF);
         return SvcOutcome::Continue;
     }
@@ -415,7 +430,7 @@ pub(super) fn lock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcom
     // A zero timeout is a try-lock spelled the other way; the non-blocking spelling itself is
     // [`try_lock_lw_mutex`], which returns nothing because it cannot park.
     if timeout_us == Some(0) {
-        let acquired = st.lwmutex_try_lock(ctx, work);
+        let acquired = st.lwmutex_try_lock_count(ctx, work, count);
         ctx.ret(if acquired {
             0
         } else {
@@ -428,7 +443,7 @@ pub(super) fn lock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcom
     // when the deadline passes (`VitaState::advance_time_to`).
     ctx.ret(0);
     let (pre_count, pre_owner) = (lwwork::count_word(ctx, work), lwwork::owner(ctx, work));
-    let acquired = st.lwmutex_lock(ctx, work, timeout_us.filter(|&us| us != 0));
+    let acquired = st.lwmutex_lock_count(ctx, work, count, timeout_us.filter(|&us| us != 0));
     // >>> WHAT THIS TRACE CAN AND CANNOT SEE. Only the SLOW half arrives here, so an
     // uncontended take - the common case, emitted as `InlineOp::LwMutexLock` straight into guest
     // code - produces NO trace line at all. An empty lwmutex log therefore means "never
@@ -456,8 +471,14 @@ pub(super) fn lock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcom
 }
 
 /// int sceKernelUnlockLwMutex(SceKernelLwMutexWork *pWork, int unlockCount) and the
-/// `...2` variant: release the lightweight mutex, waking the next parked waiter.
+/// `...2` variant: release `unlockCount` levels of the lightweight mutex, waking the
+/// next parked waiter only when the depth reaches zero.
 pub(super) fn unlock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let count = ctx.arg(1) as i32;
+    if count < 1 {
+        ctx.ret(ERR_ILLEGAL_COUNT);
+        return;
+    }
     let work = resolve_mutex(ctx, st, ctx.arg(0));
     tracing::trace!(
         target: "vitaslop::sema",
@@ -469,7 +490,7 @@ pub(super) fn unlock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
         n = ctx.arg(1),
         "lwmutex unlock (host path)"
     );
-    st.lwmutex_unlock(ctx, work);
+    st.lwmutex_unlock_count(ctx, work, count);
     ctx.ret(0);
 }
 
@@ -568,6 +589,74 @@ mod tests {
                 i32::MAX as u32,
                 "the count word is unchanged, not wrapped"
             );
+        });
+    }
+
+    /// `lockCount`/`unlockCount` move the whole depth: a multi-level take is released
+    /// level by level, a parked waiter is granted the depth it asked for on handoff, and
+    /// a count below one or past the ceiling is refused without touching the state.
+    #[test]
+    fn lock_and_unlock_counts_move_the_whole_depth() {
+        with(|ctx, st| {
+            st.set_current(3);
+            create(ctx, st, WORK);
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 2;
+            ctx.regs[2] = 0;
+            assert!(matches!(lock_lw_mutex(ctx, st), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(lwwork::count(ctx, WORK), 2, "both levels taken at once");
+            // Another thread parks asking for three levels.
+            st.set_current(4);
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 3;
+            ctx.regs[2] = 0;
+            assert!(matches!(lock_lw_mutex(ctx, st), SvcOutcome::Block));
+            // A partial release wakes nobody.
+            st.set_current(3);
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 1;
+            unlock_lw_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(lwwork::count(ctx, WORK), 1);
+            assert_eq!(lwwork::owner(ctx, WORK), 3, "still the owner's");
+            // The last level hands the waiter its whole requested depth.
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 1;
+            unlock_lw_mutex(ctx, st);
+            assert_eq!(lwwork::owner(ctx, WORK), 4);
+            assert_eq!(lwwork::count(ctx, WORK), 3, "granted whole on handoff");
+            st.set_current(4);
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 3;
+            unlock_lw_mutex(ctx, st);
+            assert_eq!(lwwork::count(ctx, WORK), 0, "released whole");
+            // Illegal counts change nothing.
+            for bad in [0, -1] {
+                ctx.regs[0] = WORK;
+                ctx.regs[1] = bad as u32;
+                ctx.regs[2] = 0;
+                assert!(matches!(lock_lw_mutex(ctx, st), SvcOutcome::Continue));
+                assert_eq!(ctx.regs[0], ERR_ILLEGAL_COUNT);
+                ctx.regs[0] = WORK;
+                ctx.regs[1] = bad as u32;
+                try_lock_lw_mutex(ctx, st);
+                assert_eq!(ctx.regs[0], ERR_ILLEGAL_COUNT);
+                ctx.regs[0] = WORK;
+                ctx.regs[1] = bad as u32;
+                unlock_lw_mutex(ctx, st);
+                assert_eq!(ctx.regs[0], ERR_ILLEGAL_COUNT);
+                assert_eq!(lwwork::count(ctx, WORK), 0);
+            }
+            // Deepening past the ceiling by more than one is refused whole.
+            ctx.write_u32(WORK + lwwork::off::OWNER, 4);
+            ctx.write_u32(WORK + lwwork::off::COUNT, i32::MAX as u32 - 1);
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 2;
+            ctx.regs[2] = 0;
+            assert!(matches!(lock_lw_mutex(ctx, st), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], ERR_LW_MUTEX_LOCK_OVF);
+            assert_eq!(lwwork::count(ctx, WORK), i32::MAX as u32 - 1);
         });
     }
 

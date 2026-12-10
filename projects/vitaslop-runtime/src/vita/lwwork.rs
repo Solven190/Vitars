@@ -33,12 +33,11 @@
 //! serve itself) from "somebody is" (the case only the host can). Treat it as a projection
 //! of the host's queue, not as a second home for it.
 //!
-//! # The lockCount argument is NOT modelled, here or before
+//! # The lockCount argument is the handler's, not the fast path's
 //! `sceKernelLockLwMutex(work, lockCount, timeout)` can acquire a recursive mutex several
-//! times at once. The handlers have always performed exactly one acquisition per call and
-//! still do; what changed is only WHERE the count is kept. The fast paths below therefore
+//! times at once, and the handlers model that depth whole. The fast paths below still
 //! refuse any count but 1 and let the handler answer, so the two agree exactly wherever
-//! both can run. Fixing the argument properly is a separate change with its own test.
+//! both can run.
 
 use crate::host_calls::GuestWords;
 use vitaslop_transpiler::LwMutexLayout;
@@ -151,12 +150,18 @@ pub fn count_word(w: &dyn GuestWords, work: u32) -> u32 {
 /// `contended` states the [`CONTENDED`] bit to leave behind (the host's queue is not empty -
 /// a barge past parked threads). Returns false if the mutex was not free when the swap ran;
 /// the caller re-reads and decides again.
-pub fn take_free(w: &mut dyn GuestWords, work: u32, thid: i32, contended: bool) -> bool {
+pub fn take_free(
+    w: &mut dyn GuestWords,
+    work: u32,
+    thid: i32,
+    depth: u32,
+    contended: bool,
+) -> bool {
     let raw = get(w, work, off::COUNT);
     if raw & !CONTENDED != 0 {
         return false;
     }
-    let new = 1 | if contended { CONTENDED } else { 0 };
+    let new = depth | if contended { CONTENDED } else { 0 };
     if w.cas_word(work.wrapping_add(off::COUNT), raw, new) != raw {
         return false;
     }
@@ -202,12 +207,13 @@ pub fn set_waiters(w: &mut dyn GuestWords, work: u32, n: usize) {
     set(w, work, off::WAITERS, n as u32);
 }
 
-/// HAND a mutex the releasing caller still holds to the parked thread `thid`, at depth 1.
-/// The count never passes through zero, so no take can slip in between: the owner word
-/// changes first, then the count (with the [`CONTENDED`] bit as the queue now stands).
-pub fn hand_to(w: &mut dyn GuestWords, work: u32, thid: i32, contended: bool) {
+/// HAND a mutex the releasing caller still holds to the parked thread `thid`, at the
+/// depth its lock asked for. The count never passes through zero, so no take can slip in
+/// between: the owner word changes first, then the count (with the [`CONTENDED`] bit as
+/// the queue now stands).
+pub fn hand_to(w: &mut dyn GuestWords, work: u32, thid: i32, depth: u32, contended: bool) {
     set(w, work, off::OWNER, thid as u32);
-    set_held(w, work, 1, contended);
+    set_held(w, work, depth, contended);
 }
 
 /// Take the mutex without the host's help, if it is uncontended and this pointer is the
@@ -230,7 +236,7 @@ pub fn fast_lock(w: &mut dyn GuestWords, work: u32, thid: i32, lock_count: u32) 
     if held == 0 {
         // A compare-and-swap, so the host's take is atomic against the inline parallel form
         // (a single-baton backing's swap is a plain read and write - the same thing there).
-        return take_free(w, work, thid, false);
+        return take_free(w, work, thid, 1, false);
     }
     if get(w, work, off::OWNER) != thid as u32 {
         return false;
