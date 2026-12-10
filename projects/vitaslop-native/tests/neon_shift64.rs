@@ -801,3 +801,97 @@ fn fpscr_conversions_raise_ixc() {
     assert_eq!(run64(0xeef7, 0x3bc0, 0x7ff8_0000_0000_0000), 0);
     assert_eq!(run64(0xeef7, 0x3bc0, 0x7ff0_0000_0000_0001), IOC);
 }
+
+#[test]
+fn fpscr_arithmetic_overflow_raises_ofc_and_ixc() {
+    const IOC: u32 = 1;
+    const DZC: u32 = 1 << 1;
+    const OFC: u32 = 1 << 2;
+    const IXC: u32 = 1 << 4;
+    const MASK: u32 = IOC | DZC | OFC | IXC;
+    // vadd/vsub/vmul/vdiv/vnmul.f32 s7, s0, s1; vmrs r0, fpscr; bx lr
+    let run32 = |hw1: u16, hw2: u16, a: u32, b: u32| {
+        let code: Vec<u8> = [hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        vm.get_reg(0) & MASK
+    };
+    let max = f32::MAX.to_bits();
+    let nmax = max | 0x8000_0000;
+    let one = 1.0f32.to_bits();
+    let two = 2.0f32.to_bits();
+    let half = 0.5f32.to_bits();
+    let inf = f32::INFINITY.to_bits();
+    let ninf = inf | 0x8000_0000;
+    // Finite operands overflowing to infinity raise OFC with IXC.
+    assert_eq!(run32(0xee70, 0x3a20, max, max), OFC | IXC); // vadd
+    assert_eq!(run32(0xee70, 0x3a20, nmax, nmax), OFC | IXC);
+    assert_eq!(run32(0xee70, 0x3a60, max, nmax), OFC | IXC); // vsub
+    assert_eq!(run32(0xee60, 0x3a20, max, two), OFC | IXC); // vmul
+    assert_eq!(run32(0xee60, 0x3a60, max, two), OFC | IXC); // vnmul
+    assert_eq!(run32(0xeec0, 0x3a20, max, half), OFC | IXC); // vdiv
+    // An infinite result from an infinite operand is not overflow.
+    assert_eq!(run32(0xee70, 0x3a20, inf, one), 0);
+    assert_eq!(run32(0xee60, 0x3a20, inf, two), 0);
+    assert_eq!(run32(0xeec0, 0x3a20, inf, one), 0);
+    // Invalid and divide-by-zero results raise only their own flag.
+    assert_eq!(run32(0xee70, 0x3a20, inf, ninf), IOC);
+    assert_eq!(run32(0xee60, 0x3a20, 0, inf), IOC);
+    assert_eq!(run32(0xeec0, 0x3a20, one, 0), DZC);
+    assert_eq!(run32(0xee70, 0x3a20, 0x7f80_0001, one), IOC); // sNaN
+    assert_eq!(run32(0xee70, 0x3a20, 0x7fc0_0000, one), 0); // qNaN
+    // Finite results at the range edge raise nothing here.
+    assert_eq!(run32(0xee70, 0x3a20, max, 0), 0);
+    assert_eq!(run32(0xee60, 0x3a20, max, one), 0);
+    assert_eq!(run32(0xeec0, 0x3a20, max, one), 0);
+
+    // vadd/vsub/vmul/vdiv/vnmul.f64 d2, d0, d1; vmrs r0, fpscr; bx lr
+    let run64 = |hw1: u16, hw2: u16, a: u64, b: u64| {
+        let code: Vec<u8> = [hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        for (n, w) in [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]
+            .iter()
+            .enumerate()
+        {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        vm.get_reg(0) & MASK
+    };
+    let max = f64::MAX.to_bits();
+    let nmax = max | 0x8000_0000_0000_0000;
+    let one = 1.0f64.to_bits();
+    let two = 2.0f64.to_bits();
+    let half = 0.5f64.to_bits();
+    let inf = f64::INFINITY.to_bits();
+    let ninf = inf | 0x8000_0000_0000_0000;
+    assert_eq!(run64(0xee30, 0x2b01, max, max), OFC | IXC); // vadd
+    assert_eq!(run64(0xee30, 0x2b01, nmax, nmax), OFC | IXC);
+    assert_eq!(run64(0xee30, 0x2b41, max, nmax), OFC | IXC); // vsub
+    assert_eq!(run64(0xee20, 0x2b01, max, two), OFC | IXC); // vmul
+    assert_eq!(run64(0xee20, 0x2b41, max, two), OFC | IXC); // vnmul
+    assert_eq!(run64(0xee80, 0x2b01, max, half), OFC | IXC); // vdiv
+    assert_eq!(run64(0xee30, 0x2b01, inf, one), 0);
+    assert_eq!(run64(0xee20, 0x2b01, inf, two), 0);
+    assert_eq!(run64(0xee80, 0x2b01, inf, one), 0);
+    assert_eq!(run64(0xee30, 0x2b01, inf, ninf), IOC);
+    assert_eq!(run64(0xee20, 0x2b01, 0, inf), IOC);
+    assert_eq!(run64(0xee80, 0x2b01, one, 0), DZC);
+    assert_eq!(run64(0xee30, 0x2b01, 0x7ff0_0000_0000_0001, one), IOC);
+    assert_eq!(run64(0xee30, 0x2b01, 0x7ff8_0000_0000_0000, one), 0);
+    assert_eq!(run64(0xee30, 0x2b01, max, 0), 0);
+    assert_eq!(run64(0xee20, 0x2b01, max, one), 0);
+    assert_eq!(run64(0xee80, 0x2b01, max, one), 0);
+}

@@ -6401,7 +6401,73 @@ fn emit_class64(f: &mut Body, n: u8, kind: u8) {
     }
 }
 
-/// Raise FPSCR.IOC/DZC for `vdiv.f32` operands, before the result overwrites either.
+/// Push whether S`n` is finite.
+fn emit_finite32(f: &mut Body, n: u8) {
+    f.instruction(&W::GlobalGet(abi::vfp_s_global(n)));
+    f.instruction(&W::I32Const(0x7fff_ffff));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(0x7f80_0000));
+    f.instruction(&W::I32LtU);
+}
+
+/// Push whether D`n` is finite.
+fn emit_finite64(f: &mut Body, n: u8) {
+    get_d_bits(f, n);
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+    f.instruction(&W::I64LtU);
+}
+
+/// Raise FPSCR.OFC/IXC when finite f32 operands overflow to infinity.
+fn emit_overflow_flags32(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
+    for bit in [2, 4] {
+        emit_finite32(f, rn);
+        emit_finite32(f, rm);
+        f.instruction(&W::I32And);
+        if matches!(op, crate::ir::FBinOp::Div) {
+            emit_class32(f, rm, 0);
+            f.instruction(&W::I32Eqz);
+            f.instruction(&W::I32And);
+        }
+        get_s_f32(f, rn);
+        get_s_f32(f, rm);
+        f.instruction(&fbinop(op));
+        f.instruction(&W::I32ReinterpretF32);
+        f.instruction(&W::I32Const(0x7fff_ffff));
+        f.instruction(&W::I32And);
+        f.instruction(&W::I32Const(0x7f80_0000));
+        f.instruction(&W::I32Eq);
+        f.instruction(&W::I32And);
+        emit_cumulative_or(f, bit);
+    }
+}
+
+/// Raise FPSCR.OFC/IXC when finite f64 operands overflow to infinity.
+fn emit_overflow_flags64(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
+    for bit in [2, 4] {
+        emit_finite64(f, rn);
+        emit_finite64(f, rm);
+        f.instruction(&W::I32And);
+        if matches!(op, crate::ir::FBinOp::Div) {
+            emit_class64(f, rm, 0);
+            f.instruction(&W::I32Eqz);
+            f.instruction(&W::I32And);
+        }
+        get_d_f64(f, rn);
+        get_d_f64(f, rm);
+        f.instruction(&fbinop64(op));
+        f.instruction(&W::I64ReinterpretF64);
+        f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+        f.instruction(&W::I64And);
+        f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+        f.instruction(&W::I64Eq);
+        f.instruction(&W::I32And);
+        emit_cumulative_or(f, bit);
+    }
+}
+
+/// Raise FPSCR.IOC/DZC/OFC/IXC for `vdiv.f32`, before the result overwrites either operand.
 fn emit_div_flags32(f: &mut Body, rn: u8, rm: u8) {
     emit_snan32(f, rn);
     emit_snan32(f, rm);
@@ -6419,9 +6485,10 @@ fn emit_div_flags32(f: &mut Body, rn: u8, rm: u8) {
     emit_class32(f, rm, 0);
     f.instruction(&W::I32And);
     emit_cumulative_or(f, 1);
+    emit_overflow_flags32(f, crate::ir::FBinOp::Div, rn, rm);
 }
 
-/// Raise FPSCR.IOC/DZC for `vdiv.f64` operands, before the result overwrites either.
+/// Raise FPSCR.IOC/DZC/OFC/IXC for `vdiv.f64`, before the result overwrites either operand.
 fn emit_div_flags64(f: &mut Body, rn: u8, rm: u8) {
     emit_snan64(f, rn);
     emit_snan64(f, rm);
@@ -6439,6 +6506,7 @@ fn emit_div_flags64(f: &mut Body, rn: u8, rm: u8) {
     emit_class64(f, rm, 0);
     f.instruction(&W::I32And);
     emit_cumulative_or(f, 1);
+    emit_overflow_flags64(f, crate::ir::FBinOp::Div, rn, rm);
 }
 
 /// Push whether S`rn` and S`rm` have different signs.
@@ -6460,7 +6528,7 @@ fn emit_sign_diff64(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::I32WrapI64);
 }
 
-/// Raise FPSCR.IOC for `vadd`/`vsub`/`vmul.f32`, before the result overwrites either operand.
+/// Raise FPSCR.IOC/OFC/IXC for `vadd`/`vsub`/`vmul.f32`, before the result overwrites either operand.
 fn emit_arith_flags32(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     use crate::ir::FBinOp::*;
     emit_snan32(f, rn);
@@ -6490,9 +6558,10 @@ fn emit_arith_flags32(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     }
     f.instruction(&W::I32Or);
     emit_ioc_or(f);
+    emit_overflow_flags32(f, op, rn, rm);
 }
 
-/// Raise FPSCR.IOC for `vadd`/`vsub`/`vmul.f64`, before the result overwrites either operand.
+/// Raise FPSCR.IOC/OFC/IXC for `vadd`/`vsub`/`vmul.f64`, before the result overwrites either operand.
 fn emit_arith_flags64(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     use crate::ir::FBinOp::*;
     emit_snan64(f, rn);
@@ -6522,6 +6591,7 @@ fn emit_arith_flags64(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     }
     f.instruction(&W::I32Or);
     emit_ioc_or(f);
+    emit_overflow_flags64(f, op, rn, rm);
 }
 
 /// Push the sign bit of S`n`.
