@@ -1747,6 +1747,8 @@ fn dispatch_inner(
         lk_nid::CLIB_SNPRINTF => cont!(libkernel::clib_snprintf(ctx, st)),
         lk_nid::CLIB_VSNPRINTF => cont!(libkernel::clib_vsnprintf(ctx, st)),
         lk_nid::CLIB_VPRINTF => cont!(libkernel::clib_vprintf(ctx, st)),
+        lk_nid::CLIB_DPRINTF => cont!(libkernel::clib_dprintf(ctx, st)),
+        lk_nid::CLIB_VDPRINTF => cont!(libkernel::clib_vdprintf(ctx, st)),
         // memmove shares memcpy's read-then-write impl (tolerates overlap).
         lk_nid::CLIB_MEMCPY | lk_nid::CLIB_MEMMOVE | lk_nid::CLIB_MEMCPY_SAFE => {
             cont!(libkernel::clib_memcpy(ctx, st))

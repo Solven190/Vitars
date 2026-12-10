@@ -462,6 +462,8 @@ pub mod libkernel {
     // clib print family.
     pub const CLIB_PRINTF: u32 = 0xFA26_BC62;
     pub const CLIB_VPRINTF: u32 = 0x5EA3_B6CE;
+    pub const CLIB_DPRINTF: u32 = 0x4340_EF77;
+    pub const CLIB_VDPRINTF: u32 = 0xABC6_893C;
     pub const CLIB_SNPRINTF: u32 = 0x8CBA_03D5;
     pub const CLIB_VSNPRINTF: u32 = 0xFA6B_E467;
     // clib memory/string family (pure, everything uses them).
@@ -2711,6 +2713,8 @@ pub fn name(func_nid: u32) -> &'static str {
         s::SYNC_VM_DOMAIN => "sceKernelSyncVMDomain",
         lk::CLIB_PRINTF => "sceClibPrintf",
         lk::CLIB_VPRINTF => "sceClibVprintf",
+        lk::CLIB_DPRINTF => "sceClibDprintf",
+        lk::CLIB_VDPRINTF => "sceClibVdprintf",
         lk::CLIB_SNPRINTF => "sceClibSnprintf",
         lk::CLIB_VSNPRINTF => "sceClibVsnprintf",
         lk::CLIB_MEMCPY => "sceClibMemcpy",

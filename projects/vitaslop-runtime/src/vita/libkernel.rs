@@ -1286,6 +1286,26 @@ pub(super) fn clib_vprintf(ctx: &mut GuestCtx, st: &mut VitaState) {
     ctx.ret(n);
 }
 
+/// Writes formatted output to `fd`; returns bytes written, or EBADF.
+fn clib_write_formatted(ctx: &mut GuestCtx, st: &mut VitaState, fd: i32, out: &[u8]) {
+    match st.io_write(fd, out) {
+        Some(n) => ctx.ret(n as u32),
+        None => ctx.ret(0x8001_0009),
+    }
+}
+
+pub(super) fn clib_dprintf(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let mut out = Vec::new();
+    cfmt::format_into(&mut out, ctx, ctx.arg(1), 2);
+    clib_write_formatted(ctx, st, ctx.arg(0) as i32, &out);
+}
+
+pub(super) fn clib_vdprintf(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let mut out = Vec::new();
+    cfmt::format_into_va(&mut out, ctx, ctx.arg(1), ctx.arg(2));
+    clib_write_formatted(ctx, st, ctx.arg(0) as i32, &out);
+}
+
 /// void *sceClibMemcpy(void *dst, const void *src, SceSize len)
 #[hostcall]
 pub(super) fn clib_memcpy(ctx: &mut GuestCtx, dst: Ptr, src: Ptr, len: u32) -> Ptr {
@@ -2016,6 +2036,42 @@ mod clib_search_tests {
         assert_eq!(run(&mut b, 0xB033_5388, [b'q' as u32, 0, 0]), b'Q' as u32);
         assert_eq!(run(&mut b, 0x4C54_71BC, [0xC3, 0, 0]), 0xC3);
         assert_eq!(run(&mut b, 0xB033_5388, [b'7' as u32, 0, 0]), b'7' as u32);
+    }
+}
+
+#[cfg(test)]
+mod clib_dprintf_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn dprintf_forms_write_to_the_named_descriptor() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        b[0x100..0x109].copy_from_slice(b"n=%d %s\n\0");
+        b[0x140..0x143].copy_from_slice(b"ok\0");
+        b[0x180..0x186].copy_from_slice(b"v=%d\n\0");
+        b[0x1c0..0x1c4].copy_from_slice(&7u32.to_le_bytes());
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(matches!(outcome, SvcOutcome::Continue), "{nid:#010x}");
+            ctx.regs[0]
+        };
+
+        assert_eq!(run(&mut st, &mut b, 0x4340_EF77, [2, 0x100, 42, 0x140]), 8);
+        assert_eq!(st.capture.stderr, b"n=42 ok\n");
+        assert_eq!(run(&mut st, &mut b, 0xABC6_893C, [1, 0x180, 0x1c0, 0]), 4);
+        assert_eq!(st.capture.stdout, b"v=7\n");
+        assert_eq!(run(&mut st, &mut b, 0x4340_EF77, [0x7777, 0x100, 1, 0x140]), 0x8001_0009);
+        assert_eq!(st.capture.stdout, b"v=7\n");
+        assert_eq!(st.capture.stderr, b"n=42 ok\n");
     }
 }
 
