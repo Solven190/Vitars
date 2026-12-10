@@ -1665,6 +1665,192 @@ pub(super) fn clib_mspace_free(_ctx: &mut GuestCtx, st: &mut VitaState, msp: Ptr
     }
 }
 
+/// void *sceClibMspaceCalloc(SceClibMspace mspace, SceSize num, SceSize size)
+#[hostcall]
+pub(super) fn clib_mspace_calloc(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    msp: Ptr,
+    num: u32,
+    size: u32,
+) -> Ptr {
+    match num.checked_mul(size) {
+        Some(total) => {
+            let ptr = mspace_alloc(st, msp, total, 0, "sceClibMspaceCalloc");
+            if ptr != 0 && total != 0 {
+                let zeros = [0u8; 4096];
+                let mut written = 0u32;
+                while written < total {
+                    let chunk = (total - written).min(zeros.len() as u32);
+                    ctx.write_bytes(ptr + written, &zeros[..chunk as usize]);
+                    written += chunk;
+                }
+            }
+            Ptr(ptr)
+        }
+        None => Ptr(0),
+    }
+}
+
+fn mspace_realloc(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    msp: Ptr,
+    ptr: Ptr,
+    size: u32,
+    align: u32,
+    what: &str,
+) -> u32 {
+    if ptr.is_null() {
+        return mspace_alloc(st, msp, size, align, what);
+    }
+    let Some(old_size) = st
+        .mspaces
+        .get(msp.addr())
+        .and_then(|space| space.usable_size(ptr.addr()))
+    else {
+        tracing::warn!(
+            target: "vitaslop::err",
+            thid = st.current_thread(),
+            msp = format_args!("{:#x}", msp.addr()),
+            ptr = format_args!("{:#x}", ptr.addr()),
+            "{what}: pointer is not a live allocation of this space -> NULL"
+        );
+        return 0;
+    };
+    if size == 0 {
+        let freed = st
+            .mspaces
+            .get_mut(msp.addr())
+            .is_some_and(|space| space.free(ptr.addr()));
+        debug_assert!(freed);
+        return 0;
+    }
+    let new_ptr = mspace_alloc(st, msp, size, align, what);
+    if new_ptr == 0 {
+        return 0;
+    }
+    let bytes = ctx.read_bytes(ptr.addr(), old_size.min(size) as usize);
+    ctx.write_bytes(new_ptr, &bytes);
+    let freed = st
+        .mspaces
+        .get_mut(msp.addr())
+        .is_some_and(|space| space.free(ptr.addr()));
+    debug_assert!(freed);
+    new_ptr
+}
+
+/// void *sceClibMspaceRealloc(SceClibMspace mspace, void *ptr, SceSize size)
+#[hostcall]
+pub(super) fn clib_mspace_realloc(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    msp: Ptr,
+    ptr: Ptr,
+    size: u32,
+) -> Ptr {
+    Ptr(mspace_realloc(
+        ctx,
+        st,
+        msp,
+        ptr,
+        size,
+        0,
+        "sceClibMspaceRealloc",
+    ))
+}
+
+/// void *sceClibMspaceReallocalign(SceClibMspace mspace, void *ptr, SceSize size,
+///     SceSize alignment)
+#[hostcall]
+pub(super) fn clib_mspace_reallocalign(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    msp: Ptr,
+    ptr: Ptr,
+    size: u32,
+    alignment: u32,
+) -> Ptr {
+    Ptr(mspace_realloc(
+        ctx,
+        st,
+        msp,
+        ptr,
+        size,
+        alignment,
+        "sceClibMspaceReallocalign",
+    ))
+}
+
+/// SceSize sceClibMspaceMallocUsableSize(void *ptr)
+#[hostcall]
+pub(super) fn clib_mspace_malloc_usable_size(
+    _ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    ptr: Ptr,
+) -> u32 {
+    match st.mspaces.usable_size(ptr.addr()) {
+        Some(size) => size,
+        None => {
+            if !ptr.is_null() {
+                tracing::warn!(
+                    target: "vitaslop::err",
+                    thid = st.current_thread(),
+                    ptr = format_args!("{:#x}", ptr.addr()),
+                    "sceClibMspaceMallocUsableSize: not a live mspace allocation -> 0"
+                );
+            }
+            0
+        }
+    }
+}
+
+/// SceBool sceClibMspaceIsHeapEmpty(SceClibMspace mspace)
+#[hostcall]
+pub(super) fn clib_mspace_is_heap_empty(_ctx: &mut GuestCtx, st: &mut VitaState, msp: Ptr) -> i32 {
+    match st.mspaces.get(msp.addr()) {
+        Some(space) => i32::from(space.is_empty()),
+        None => {
+            tracing::warn!(
+                target: "vitaslop::err",
+                thid = st.current_thread(),
+                msp = format_args!("{:#x}", msp.addr()),
+                "sceClibMspaceIsHeapEmpty: no such memory space -> false"
+            );
+            0
+        }
+    }
+}
+
+/// void sceClibMspaceMallocStats(SceClibMspace mspace, SceClibMspaceStats *stats)
+/// void sceClibMspaceMallocStatsFast(SceClibMspace mspace, SceClibMspaceStats *stats)
+#[hostcall]
+pub(super) fn clib_mspace_malloc_stats(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    msp: Ptr,
+    stats: Ptr,
+) {
+    match st.mspaces.get(msp.addr()) {
+        Some(space) if !stats.is_null() => {
+            let (capacity, peak, current) = space.stats();
+            ctx.write_u32(stats.addr(), capacity);
+            ctx.write_u32(stats.addr().wrapping_add(4), capacity);
+            ctx.write_u32(stats.addr().wrapping_add(8), peak);
+            ctx.write_u32(stats.addr().wrapping_add(12), current);
+        }
+        _ => {
+            tracing::warn!(
+                target: "vitaslop::err",
+                thid = st.current_thread(),
+                msp = format_args!("{:#x}", msp.addr()),
+                stats = format_args!("{:#x}", stats.addr()),
+                "sceClibMspaceMallocStats: unknown space or null stats"
+            );
+        }
+    }
+}
+
 /// Read a bounded NUL-terminated byte string from guest memory.
 pub(super) fn read_cstr_bytes(ctx: &GuestCtx, addr: u32) -> Vec<u8> {
     let bytes = ctx.read_bytes(addr, MAX_STR);
@@ -1830,6 +2016,105 @@ mod clib_search_tests {
         assert_eq!(run(&mut b, 0xB033_5388, [b'q' as u32, 0, 0]), b'Q' as u32);
         assert_eq!(run(&mut b, 0x4C54_71BC, [0xC3, 0, 0]), 0xC3);
         assert_eq!(run(&mut b, 0xB033_5388, [b'7' as u32, 0, 0]), b'7' as u32);
+    }
+}
+
+#[cfg(test)]
+mod clib_mspace_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn remaining_mspace_forms_allocate_report_and_refuse() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x4000];
+        b[0x1000..0x1800].fill(0xAA);
+        b[0x80..0x90].fill(0x5A);
+        let mut run = |b: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(matches!(outcome, SvcOutcome::Continue), "{nid:#010x}");
+            ctx.regs[0]
+        };
+        let word = |b: &[u8], a: usize| u32::from_le_bytes(b[a..a + 4].try_into().unwrap());
+
+        assert_eq!(run(&mut b, 0x3B9E_301A, [0x1000, 0x800, 0, 0]), 0x1000);
+        assert_eq!(run(&mut b, 0xD1D5_9701, [0x1000, 0, 0, 0]), 1);
+
+        let p = run(&mut b, 0x6783_74AD, [0x1000, 4, 8, 0]) as usize;
+        assert_ne!(p, 0);
+        assert!(b[p..p + 32].iter().all(|&x| x == 0));
+        assert_eq!(run(&mut b, 0x46A0_2279, [p as u32, 0, 0, 0]), 32);
+        assert_eq!(run(&mut b, 0xD1D5_9701, [0x1000, 0, 0, 0]), 0);
+        for i in 0..32 {
+            b[p + i] = i as u8;
+        }
+        run(&mut b, 0x8CC1_D38E, [0x1000, 0x80, 0, 0]);
+        assert_eq!(
+            [
+                word(&b, 0x80),
+                word(&b, 0x84),
+                word(&b, 0x88),
+                word(&b, 0x8c)
+            ],
+            [0x800, 0x800, 32, 32]
+        );
+
+        let q = run(&mut b, 0x7748_91D6, [0x1000, p as u32, 64, 0]) as usize;
+        assert_ne!(q, 0);
+        assert_eq!(&b[q..q + 32], &(0u8..32).collect::<Vec<_>>()[..]);
+        assert_eq!(run(&mut b, 0x46A0_2279, [q as u32, 0, 0, 0]), 64);
+
+        let r = run(&mut b, 0x586A_C68D, [0x1000, q as u32, 48, 256]) as usize;
+        assert_ne!(r, 0);
+        assert_eq!(r % 256, 0);
+        assert_eq!(&b[r..r + 32], &(0u8..32).collect::<Vec<_>>()[..]);
+
+        assert_eq!(run(&mut b, 0x6783_74AD, [0x1000, 0x4000_0001, 4, 0]), 0);
+        assert_eq!(run(&mut b, 0x7748_91D6, [0x1000, 0x3000, 16, 0]), 0);
+        assert_eq!(run(&mut b, 0x7748_91D6, [0x1000, r as u32, 0x1_0000, 0]), 0);
+        assert_eq!(run(&mut b, 0x46A0_2279, [r as u32, 0, 0, 0]), 48);
+        assert_eq!(run(&mut b, 0x6783_74AD, [0x1000, 1, 0xFFFF_FFFF, 0]), 0);
+        assert_eq!(run(&mut b, 0x7748_91D6, [0x1000, r as u32, 0xFFFF_FFFF, 0]), 0);
+        assert_eq!(
+            run(&mut b, 0x586A_C68D, [0x1000, r as u32, 16, 0x8000_0001]),
+            0
+        );
+        assert_eq!(
+            run(&mut b, 0x586A_C68D, [0x1000, r as u32, 16, 0x8000_0000]),
+            0
+        );
+        assert_eq!(run(&mut b, 0x46A0_2279, [r as u32, 0, 0, 0]), 48);
+        run(&mut b, 0x8CC1_D38E, [0x1000, 0xFFFF_FFF8, 0, 0]);
+        assert_eq!(run(&mut b, 0x46A0_2279, [0, 0, 0, 0]), 0);
+        assert_eq!(run(&mut b, 0x46A0_2279, [0x3000, 0, 0, 0]), 0);
+        assert_eq!(run(&mut b, 0xD1D5_9701, [0x9999, 0, 0, 0]), 0);
+        b[0x80..0x90].fill(0x5A);
+        run(&mut b, 0x738E_0322, [0x9999, 0x80, 0, 0]);
+        assert!(b[0x80..0x90].iter().all(|&x| x == 0x5A));
+
+        run(&mut b, 0x9C56_B4D1, [0x1000, r as u32, 0, 0]);
+        assert_eq!(run(&mut b, 0xD1D5_9701, [0x1000, 0, 0, 0]), 1);
+        run(&mut b, 0x738E_0322, [0x1000, 0x80, 0, 0]);
+        assert_eq!(
+            [word(&b, 0x80), word(&b, 0x84), word(&b, 0x8c)],
+            [0x800, 0x800, 0]
+        );
+        assert!(word(&b, 0x88) >= 64);
+
+        let s = run(&mut b, 0x7748_91D6, [0x1000, 0, 16, 0]);
+        assert_ne!(s, 0);
+        assert_eq!(run(&mut b, 0x7748_91D6, [0x1000, s, 0, 0]), 0);
+        assert_eq!(run(&mut b, 0xD1D5_9701, [0x1000, 0, 0, 0]), 1);
+        assert_eq!(run(&mut b, 0x3B9E_301A, [0xFFFF_FFF0, 0x20, 0, 0]), 0);
+        assert_eq!(run(&mut b, 0x3B9E_301A, [1, 0xFFFF_FFFE, 0, 0]), 1);
+        assert_eq!(run(&mut b, 0x6783_74AD, [1, 1, 0xFFFF_FFFE, 0]), 0);
     }
 }
 

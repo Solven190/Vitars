@@ -1771,6 +1771,20 @@ fn dispatch_inner(
         lk_nid::CLIB_MSPACE_MALLOC => cont!(libkernel::clib_mspace_malloc(ctx, st)),
         lk_nid::CLIB_MSPACE_MEMALIGN => cont!(libkernel::clib_mspace_memalign(ctx, st)),
         lk_nid::CLIB_MSPACE_FREE => cont!(libkernel::clib_mspace_free(ctx, st)),
+        lk_nid::CLIB_MSPACE_CALLOC => cont!(libkernel::clib_mspace_calloc(ctx, st)),
+        lk_nid::CLIB_MSPACE_REALLOC => cont!(libkernel::clib_mspace_realloc(ctx, st)),
+        lk_nid::CLIB_MSPACE_REALLOCALIGN => {
+            cont!(libkernel::clib_mspace_reallocalign(ctx, st))
+        }
+        lk_nid::CLIB_MSPACE_MALLOC_USABLE_SIZE => {
+            cont!(libkernel::clib_mspace_malloc_usable_size(ctx, st))
+        }
+        lk_nid::CLIB_MSPACE_IS_HEAP_EMPTY => {
+            cont!(libkernel::clib_mspace_is_heap_empty(ctx, st))
+        }
+        lk_nid::CLIB_MSPACE_MALLOC_STATS | lk_nid::CLIB_MSPACE_MALLOC_STATS_FAST => {
+            cont!(libkernel::clib_mspace_malloc_stats(ctx, st))
+        }
         lk_nid::CREATE_THREAD => cont!(libkernel::create_thread(ctx, st)),
         lk_nid::START_THREAD => libkernel::start_thread(ctx, st),
         // Join can block under the preemptive scheduler.

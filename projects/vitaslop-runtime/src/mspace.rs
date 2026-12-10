@@ -100,16 +100,23 @@ impl Mspace {
     /// Returns the guest pointer, or `None` when the space cannot satisfy it - which is
     /// `malloc` returning NULL, a result the caller is expected to handle.
     pub fn alloc(&mut self, size: u32, align: u32) -> Option<u32> {
-        let align = align.max(MIN_ALIGN).next_power_of_two();
-        let size = size.max(1).next_multiple_of(MIN_ALIGN);
+        if size > self.capacity {
+            return None;
+        }
+        let align = align.max(MIN_ALIGN).checked_next_power_of_two()?;
+        let size = size.max(1).checked_next_multiple_of(MIN_ALIGN)?;
+        let aligned_ptr = |start: u32, len: u32| {
+            let align = u64::from(align);
+            let ptr = u64::from(start).div_ceil(align) * align;
+            let pad = ptr - u64::from(start);
+            (pad + u64::from(size) <= u64::from(len)).then_some(ptr as u32)
+        };
 
         // Best fit first: the smallest run that fits with no alignment padding. An
         // aligned request may still need padding, so the candidate is re-checked.
         let mut chosen: Option<(u32, u32, u32)> = None; // (run start, run len, aligned ptr)
         for &(len, start) in self.free_by_size.range((size, 0)..) {
-            let ptr = start.next_multiple_of(align);
-            let pad = ptr - start;
-            if pad.checked_add(size).is_some_and(|need| need <= len) {
+            if let Some(ptr) = aligned_ptr(start, len) {
                 chosen = Some((start, len, ptr));
                 break;
             }
@@ -119,9 +126,7 @@ impl Mspace {
         // allows.
         if chosen.is_none() {
             for &(len, start) in self.free_by_size.iter() {
-                let ptr = start.next_multiple_of(align);
-                let pad = ptr - start;
-                if pad.checked_add(size).is_some_and(|need| need <= len) {
+                if let Some(ptr) = aligned_ptr(start, len) {
                     chosen = Some((start, len, ptr));
                     break;
                 }
@@ -201,6 +206,18 @@ impl Mspace {
     pub fn owns(&self, ptr: u32) -> bool {
         self.used.contains_key(&ptr)
     }
+
+    pub fn usable_size(&self, ptr: u32) -> Option<u32> {
+        self.used.get(&ptr).copied()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.used.is_empty()
+    }
+
+    pub fn stats(&self) -> (u32, u32, u32) {
+        (self.capacity, self.peak_used, self.used_bytes())
+    }
 }
 
 /// Every live memory space, keyed by the handle the guest holds.
@@ -225,7 +242,7 @@ impl MspaceStore {
     /// Create a space over `[base, base + capacity)` and return its handle, or `None` if
     /// the request is degenerate (the guest handed over nothing to allocate from).
     pub fn create(&mut self, base: u32, capacity: u32) -> Option<u32> {
-        if base == 0 || capacity < MIN_ALIGN {
+        if base == 0 || capacity < MIN_ALIGN || base.checked_add(capacity).is_none() {
             return None;
         }
         self.spaces.insert(base, Mspace::new(base, capacity));
@@ -252,6 +269,12 @@ impl MspaceStore {
 
     pub fn get(&self, handle: u32) -> Option<&Mspace> {
         self.spaces.get(&handle)
+    }
+
+    pub fn usable_size(&self, ptr: u32) -> Option<u32> {
+        self.spaces
+            .values()
+            .find_map(|space| space.usable_size(ptr))
     }
 
     /// Every live space's [`Mspace::report`], for the end of a run.

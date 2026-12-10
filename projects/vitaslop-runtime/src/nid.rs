@@ -491,6 +491,13 @@ pub mod libkernel {
     pub const CLIB_MSPACE_MALLOC: u32 = 0x86EF_7680;
     pub const CLIB_MSPACE_FREE: u32 = 0x9C56_B4D1;
     pub const CLIB_MSPACE_MEMALIGN: u32 = 0x3C84_7D57;
+    pub const CLIB_MSPACE_CALLOC: u32 = 0x6783_74AD;
+    pub const CLIB_MSPACE_REALLOC: u32 = 0x7748_91D6;
+    pub const CLIB_MSPACE_REALLOCALIGN: u32 = 0x586A_C68D;
+    pub const CLIB_MSPACE_MALLOC_USABLE_SIZE: u32 = 0x46A0_2279;
+    pub const CLIB_MSPACE_IS_HEAP_EMPTY: u32 = 0xD1D5_9701;
+    pub const CLIB_MSPACE_MALLOC_STATS: u32 = 0x8CC1_D38E;
+    pub const CLIB_MSPACE_MALLOC_STATS_FAST: u32 = 0x738E_0322;
     // Thread-local storage: a per-thread pointer slot indexed by key.
     pub const GET_TLS_ADDR: u32 = 0xB295_EB61;
     /// `sceKernelGetEventFlagInfo`: an event flag's attributes and current pattern.
@@ -2729,6 +2736,13 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::CLIB_MSPACE_MALLOC => "sceClibMspaceMalloc",
         lk::CLIB_MSPACE_FREE => "sceClibMspaceFree",
         lk::CLIB_MSPACE_MEMALIGN => "sceClibMspaceMemalign",
+        lk::CLIB_MSPACE_CALLOC => "sceClibMspaceCalloc",
+        lk::CLIB_MSPACE_REALLOC => "sceClibMspaceRealloc",
+        lk::CLIB_MSPACE_REALLOCALIGN => "sceClibMspaceReallocalign",
+        lk::CLIB_MSPACE_MALLOC_USABLE_SIZE => "sceClibMspaceMallocUsableSize",
+        lk::CLIB_MSPACE_IS_HEAP_EMPTY => "sceClibMspaceIsHeapEmpty",
+        lk::CLIB_MSPACE_MALLOC_STATS => "sceClibMspaceMallocStats",
+        lk::CLIB_MSPACE_MALLOC_STATS_FAST => "sceClibMspaceMallocStatsFast",
         lk::GET_TLS_ADDR => "sceKernelGetTLSAddr",
         lk::GET_EVENT_FLAG_INFO => "sceKernelGetEventFlagInfo",
         lk::CREATE_MSG_PIPE => "sceKernelCreateMsgPipe",
