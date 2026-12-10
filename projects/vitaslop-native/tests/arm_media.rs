@@ -345,6 +345,61 @@ fn apsr_q_tracks_integer_saturation() {
 }
 
 #[test]
+fn apsr_q_tracks_multiply_accumulate_overflow() {
+    // smlabb r0, r1, r2, r3: 32767*32767 accumulated past the maximum overflows.
+    assert_eq!(
+        arm_seq(&[0xe100_3281, MRS_R0_APSR], [0, 0x7fff, 0x7fff, 0x4001_0000]) & Q_BIT,
+        Q_BIT
+    );
+    assert_eq!(arm_seq(&[0xe100_3281, MRS_R0_APSR], [0, 0x7fff, 0x7fff, 0]) & Q_BIT, 0);
+    // A negative product accumulated onto the minimum overflows the other way.
+    assert_eq!(
+        arm_seq(&[0xe100_3281, MRS_R0_APSR], [0, 0x8000, 0x7fff, 0x8000_0000]) & Q_BIT,
+        Q_BIT
+    );
+    // smlawb r0, r1, r2, r3: the wide product's top word accumulated past the
+    // maximum overflows.
+    assert_eq!(
+        arm_seq(&[0xe120_3281, MRS_R0_APSR], [0, 0x7fff_ffff, 0x7fff, 0x4001_0000]) & Q_BIT,
+        Q_BIT
+    );
+    assert_eq!(
+        arm_seq(&[0xe120_3281, MRS_R0_APSR], [0, 0x7fff_ffff, 0x7fff, 0]) & Q_BIT,
+        0
+    );
+    // smuad r0, r1, r2: (-32768)*(-32768) twice sums to exactly 2^31.
+    assert_eq!(
+        arm_seq(&[0xe700_f211, MRS_R0_APSR], [0, 0x8000_8000, 0x8000_8000, 0]) & Q_BIT,
+        Q_BIT
+    );
+    assert_eq!(
+        arm_seq(&[0xe700_f211, MRS_R0_APSR], [0, 0x8000_8000, 0x8000_7fff, 0]) & Q_BIT,
+        0
+    );
+    // smlad r0, r1, r2, r3: the same 2^31 of products brought back into range
+    // by an accumulate of -1 is not an overflow; with 0 it is.
+    assert_eq!(
+        arm_seq(&[0xe700_3211, MRS_R0_APSR], [0, 0x8000_8000, 0x8000_8000, 0xffff_ffff])
+            & Q_BIT,
+        0
+    );
+    assert_eq!(
+        arm_seq(&[0xe700_3211, MRS_R0_APSR], [0, 0x8000_8000, 0x8000_8000, 0]) & Q_BIT,
+        Q_BIT
+    );
+    // smlsd r0, r1, r2, r3: a difference just inside the range, then pushed out
+    // by the accumulate.
+    assert_eq!(
+        arm_seq(&[0xe700_3251, MRS_R0_APSR], [0, 0x7fff_8000, 0x8000_8000, 0]) & Q_BIT,
+        0
+    );
+    assert_eq!(
+        arm_seq(&[0xe700_3251, MRS_R0_APSR], [0, 0x7fff_8000, 0x8000_8000, 100_000]) & Q_BIT,
+        Q_BIT
+    );
+}
+
+#[test]
 fn msr_apsr_writes_named_fields_only() {
     // msr apsr_nzcvq, r1 then mrs: NZCVQ read back exactly, GE untouched (0).
     assert_eq!(arm_seq(&[0xe128_f001, MRS_R0_APSR], [0, 0xf800_0000, 0, 0]), 0xf800_0000);

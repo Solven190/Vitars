@@ -3669,8 +3669,9 @@ fn lower_effects(inst: &Instruction, addr: u32, in_it: bool) -> Result<Vec<Stmt>
             out.push(Stmt::Rbit { rd, rm });
         }
         // Signed halfword multiplies (DSP): rd = sext16(rn.half) * sext16(rm.half),
-        // plus ra for the accumulating form. The Q flag these can set is not modelled
-        // (nothing here reads it). smulw/smlaw: rd = (rn * sext16(rm.half)) >> 16.
+        // plus ra for the accumulating form, which sets APSR.Q when the accumulate
+        // overflows (the product itself always fits). smulw/smlaw likewise, with
+        // rd = (rn * sext16(rm.half)) >> 16.
         SMUL(n_top, m_top) | SMLA(n_top, m_top) => {
             let rd = regnum(&ops[0]).ok_or_else(err)?;
             let rn = operand_value(&ops[1], pc_const).ok_or_else(err)?;
@@ -3685,7 +3686,9 @@ fn lower_effects(inst: &Instruction, addr: u32, in_it: bool) -> Result<Vec<Stmt>
             let prod = bin(BinOp::Mul, half(rn, n_top), half(rm, m_top));
             let result = if matches!(inst.opcode, SMLA(..)) {
                 let ra = operand_value(&ops[3], pc_const).ok_or_else(err)?;
-                bin(BinOp::Add, prod, ra)
+                let result = bin(BinOp::Add, prod.clone(), ra.clone());
+                out.push(Stmt::SetQ(add_overflow(prod, ra, result.clone())));
+                result
             } else {
                 prod
             };
@@ -3712,15 +3715,17 @@ fn lower_effects(inst: &Instruction, addr: u32, in_it: bool) -> Result<Vec<Stmt>
             );
             let result = if matches!(inst.opcode, SMLAW(..)) {
                 let ra = operand_value(&ops[3], pc_const).ok_or_else(err)?;
-                bin(BinOp::Add, word, ra)
+                let result = bin(BinOp::Add, word.clone(), ra.clone());
+                out.push(Stmt::SetQ(add_overflow(word, ra, result.clone())));
+                result
             } else {
                 word
             };
             out.push(Stmt::SetReg(rd, result));
         }
         // Dual signed 16x16 multiplies: rd = lo(rn)*lo(m) +/- hi(rn)*hi(m) [+ ra], where m is
-        // rm with its halves exchanged for the `x` forms. The 32-bit wrap is ARM's result;
-        // only the Q flag an overflow sets is not modelled (nothing here reads Q).
+        // rm with its halves exchanged for the `x` forms. The 32-bit wrap is ARM's result,
+        // and APSR.Q is set when the exact total overflows a signed 32-bit value.
         SMUAD | SMUADX | SMLAD | SMLADX | SMUSD | SMUSDX | SMLSD | SMLSDX => {
             let rd = regnum(&ops[0]).ok_or_else(err)?;
             let rn = operand_value(&ops[1], pc_const).ok_or_else(err)?;
@@ -3734,15 +3739,30 @@ fn lower_effects(inst: &Instruction, addr: u32, in_it: bool) -> Result<Vec<Stmt>
             let hi = |v: Value| bin(BinOp::Asr, v, Value::Imm(16));
             let p_lo = bin(BinOp::Mul, lo(rn.clone()), lo(m.clone()));
             let p_hi = bin(BinOp::Mul, hi(rn), hi(m));
-            let dual = if matches!(inst.opcode, SMUSD | SMUSDX | SMLSD | SMLSDX) {
-                bin(BinOp::Sub, p_lo, p_hi)
+            let sub = matches!(inst.opcode, SMUSD | SMUSDX | SMLSD | SMLSDX);
+            let dual = if sub {
+                bin(BinOp::Sub, p_lo.clone(), p_hi.clone())
             } else {
-                bin(BinOp::Add, p_lo, p_hi)
+                bin(BinOp::Add, p_lo.clone(), p_hi.clone())
+            };
+            // Each product fits in 31 bits, so the difference never overflows and
+            // the sum overflows only at exactly 2^31. With an accumulate the exact
+            // total overflows precisely when exactly one staged addition does: a
+            // wrapped 2^31 brought back into range by a negative ra is not an
+            // overflow, and the second staged addition reports the opposite.
+            let dual_ovf = if sub {
+                sub_overflow(p_lo, p_hi, dual.clone())
+            } else {
+                add_overflow(p_lo, p_hi, dual.clone())
             };
             let result = if matches!(inst.opcode, SMLAD | SMLADX | SMLSD | SMLSDX) {
                 let ra = operand_value(&ops[3], pc_const).ok_or_else(err)?;
-                bin(BinOp::Add, dual, ra)
+                let result = bin(BinOp::Add, dual.clone(), ra.clone());
+                let ovf = bin(BinOp::Xor, dual_ovf, add_overflow(dual, ra, result.clone()));
+                out.push(Stmt::SetQ(ovf));
+                result
             } else {
+                out.push(Stmt::SetQ(dual_ovf));
                 dual
             };
             out.push(Stmt::SetReg(rd, result));
@@ -4600,6 +4620,20 @@ fn long_nz(lo: u8, hi: u8) -> Value {
     let lo = Value::Reg(lo);
     let any = bin(BinOp::Or, lo.clone(), bin(BinOp::Sub, Value::Imm(0), lo));
     bin(BinOp::Or, Value::Reg(hi), bin(BinOp::Lsr, any, Value::Imm(1)))
+}
+
+/// 1 when the signed `a + b` overflows, given its wrapped sum: both operands' sign
+/// differs from the sum's.
+fn add_overflow(a: Value, b: Value, sum: Value) -> Value {
+    let ovf = bin(BinOp::And, bin(BinOp::Xor, a, sum.clone()), bin(BinOp::Xor, b, sum));
+    bin(BinOp::Lsr, ovf, Value::Imm(31))
+}
+
+/// 1 when the signed `a - b` overflows, given its wrapped difference: the operands'
+/// signs differ and the difference's differs from `a`'s.
+fn sub_overflow(a: Value, b: Value, diff: Value) -> Value {
+    let ovf = bin(BinOp::And, bin(BinOp::Xor, a.clone(), b), bin(BinOp::Xor, a, diff));
+    bin(BinOp::Lsr, ovf, Value::Imm(31))
 }
 
 /// Signed saturating `a + b`: the wrapped sum, unless it overflowed (both operands' sign
