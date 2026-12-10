@@ -6031,7 +6031,11 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
                 set_d_bits(f, *d);
             }
         }
-        Cmp32 { rn, rm } => emit_vfp_cmp(f, *rn, *rm),
+        Cmp32 {
+            rn,
+            rm,
+            signaling,
+        } => emit_vfp_cmp(f, *rn, *rm, *signaling),
         MrsNzcv => {
             // Copy FP flags -> integer NZCV.
             for flag in [abi::Flag::N, abi::Flag::Z, abi::Flag::C, abi::Flag::V] {
@@ -6136,7 +6140,11 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             get_d_bits(f, *rm);
             set_d_bits(f, *rd);
         }
-        Cmp64 { rn, rm } => emit_vfp_cmp64(f, *rn, *rm),
+        Cmp64 {
+            rn,
+            rm,
+            signaling,
+        } => emit_vfp_cmp64(f, *rn, *rm, *signaling),
         CvtF64FromInt { d, s, signed } => {
             f.instruction(&W::GlobalGet(abi::vfp_s_global(*s)));
             f.instruction(if *signed { &W::F64ConvertI32S } else { &W::F64ConvertI32U });
@@ -6250,9 +6258,48 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
     }
 }
 
+/// OR an i32 condition on the stack into FPSCR.IOC.
+fn emit_ioc_or(f: &mut Body) {
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::I32And);
+    f.instruction(&W::GlobalGet(abi::fpscr_rest_global()));
+    f.instruction(&W::I32Or);
+    f.instruction(&W::GlobalSet(abi::fpscr_rest_global()));
+}
+
+/// Push whether S`n` holds a signaling NaN.
+fn emit_snan32(f: &mut Body, n: u8) {
+    f.instruction(&W::GlobalGet(abi::vfp_s_global(n)));
+    f.instruction(&W::I32Const(0x7fc0_0000));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(0x7f80_0000));
+    f.instruction(&W::I32Eq);
+    f.instruction(&W::GlobalGet(abi::vfp_s_global(n)));
+    f.instruction(&W::I32Const(0x003f_ffff));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32And);
+}
+
+/// Push whether D`n` holds a signaling NaN.
+fn emit_snan64(f: &mut Body, n: u8) {
+    get_d_bits(f, n);
+    f.instruction(&W::I64Const(0x7ff8_0000_0000_0000));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+    f.instruction(&W::I64Eq);
+    get_d_bits(f, n);
+    f.instruction(&W::I64Const(0x0007_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Eqz);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32And);
+}
+
 /// Set the FP condition flags from comparing D`rn` against D`rm` (or `+0.0`), the
 /// f64 twin of [`emit_vfp_cmp`]. N=less, Z=equal, C=not-less, V=unordered.
-fn emit_vfp_cmp64(f: &mut Body, rn: u8, rm: Option<u8>) {
+fn emit_vfp_cmp64(f: &mut Body, rn: u8, rm: Option<u8>, signaling: bool) {
     let push_b = |f: &mut Body| match rm {
         Some(m) => get_d_f64(f, m),
         None => {
@@ -6280,11 +6327,21 @@ fn emit_vfp_cmp64(f: &mut Body, rn: u8, rm: Option<u8>) {
     f.instruction(&W::F64Ne);
     f.instruction(&W::I32Or);
     f.instruction(&W::GlobalSet(abi::fp_flag_global(abi::Flag::V)));
+    if signaling {
+        f.instruction(&W::GlobalGet(abi::fp_flag_global(abi::Flag::V)));
+    } else {
+        emit_snan64(f, rn);
+        if let Some(m) = rm {
+            emit_snan64(f, m);
+            f.instruction(&W::I32Or);
+        }
+    }
+    emit_ioc_or(f);
 }
 
 /// Set the FP condition flags (FPSCR N,Z,C,V) from comparing S`rn` against S`rm`
 /// (or +0.0 when `rm` is `None`). N=less, Z=equal, C=not-less, V=unordered.
-fn emit_vfp_cmp(f: &mut Body, rn: u8, rm: Option<u8>) {
+fn emit_vfp_cmp(f: &mut Body, rn: u8, rm: Option<u8>, signaling: bool) {
     let push_b = |f: &mut Body| match rm {
         Some(m) => get_s_f32(f, m),
         None => {
@@ -6316,6 +6373,16 @@ fn emit_vfp_cmp(f: &mut Body, rn: u8, rm: Option<u8>) {
     f.instruction(&W::F32Ne);
     f.instruction(&W::I32Or);
     f.instruction(&W::GlobalSet(abi::fp_flag_global(abi::Flag::V)));
+    if signaling {
+        f.instruction(&W::GlobalGet(abi::fp_flag_global(abi::Flag::V)));
+    } else {
+        emit_snan32(f, rn);
+        if let Some(m) = rm {
+            emit_snan32(f, m);
+            f.instruction(&W::I32Or);
+        }
+    }
+    emit_ioc_or(f);
 }
 
 /// One VFP register <-> memory transfer. S = 4-byte raw i32; D = 8-byte raw i64.

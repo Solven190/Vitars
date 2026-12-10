@@ -351,3 +351,72 @@ fn fpscr_control_and_cumulative_bits_round_trip() {
     // Clearing the register clears every preserved bit.
     assert_eq!(run(0), 0);
 }
+
+#[test]
+fn fpscr_ioc_tracks_signaling_compare_nan() {
+    const IOC: u32 = 1;
+    const V: u32 = 1 << 28;
+    let run32 = |hw1: u16, hw2: u16, a: u32, b: u32| {
+        let code: Vec<u8> = [hw1, hw2, 0xeef1u16, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        vm.get_reg(0)
+    };
+    let qnan = 0x7fc0_0000;
+    let snan = 0x7f80_0001;
+    let one = 1.0f32.to_bits();
+    // vcmp.f32 s0, s1: quiet NaN is unordered without IOC; signaling NaN sets IOC.
+    assert_eq!(run32(0xeeb4, 0x0a60, qnan, one) & (V | IOC), V);
+    assert_eq!(run32(0xeeb4, 0x0a60, 0x7fc0_0001, one) & (V | IOC), V);
+    assert_eq!(run32(0xeeb4, 0x0a60, one, snan) & (V | IOC), V | IOC);
+    // vcmpe.f32 s0, s1 signals for either NaN kind.
+    assert_eq!(run32(0xeeb4, 0x0ae0, qnan, one) & (V | IOC), V | IOC);
+    // vcmpe.f32 s0, #0 with a finite operand sets neither.
+    assert_eq!(run32(0xeeb5, 0x0ac0, one, 0) & (V | IOC), 0);
+    // The #0 forms follow the same rule, and a negative sNaN still signals.
+    assert_eq!(run32(0xeeb5, 0x0a40, qnan, 0) & (V | IOC), V);
+    assert_eq!(run32(0xeeb5, 0x0a40, snan | 0x8000_0000, 0) & (V | IOC), V | IOC);
+    assert_eq!(run32(0xeeb5, 0x0ac0, qnan, 0) & (V | IOC), V | IOC);
+
+    let run64 = |hw2: u16, a: u64, b: u64| {
+        let code: Vec<u8> = [0xeeb4u16, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        for (n, w) in [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]
+            .iter()
+            .enumerate()
+        {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        vm.get_reg(0)
+    };
+    // vcmp.f64 d0, d1 and vcmpe.f64 d0, d1 follow the same rule.
+    assert_eq!(
+        run64(0x0b41, 0x7ff8_0000_0000_0000, 1.0f64.to_bits()) & (V | IOC),
+        V
+    );
+    assert_eq!(
+        run64(0x0b41, 0x7ff8_0000_0000_0001, 1.0f64.to_bits()) & (V | IOC),
+        V
+    );
+    assert_eq!(
+        run64(0x0b41, 0x7ff0_0000_0000_0001, 1.0f64.to_bits()) & (V | IOC),
+        V | IOC
+    );
+    assert_eq!(
+        run64(0x0bc1, 0x7ff8_0000_0000_0000, 1.0f64.to_bits()) & (V | IOC),
+        V | IOC
+    );
+}

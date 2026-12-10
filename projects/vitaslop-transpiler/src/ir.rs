@@ -485,7 +485,11 @@ pub enum VfpOp {
     SetImmD { d: u8, lo: u32, hi: u32 },
     /// Compare `rn` against `rm` (or `+0.0` when `rm` is `None`), setting the FP
     /// condition flags (vcmp/vcmpe).
-    Cmp32 { rn: u8, rm: Option<u8> },
+    Cmp32 {
+        rn: u8,
+        rm: Option<u8>,
+        signaling: bool,
+    },
     /// Copy FP condition flags into the integer NZCV flags (`vmrs APSR_nzcv`).
     MrsNzcv,
     /// Read the FPSCR into core register `rt` (`vmrs Rt, fpscr`): reconstruct the
@@ -519,7 +523,11 @@ pub enum VfpOp {
     Mov64 { rd: u8, rm: u8 },
     /// Compare `rn` against `rm` (or `+0.0` when `None`), setting the FP flags
     /// (vcmp/vcmpe, f64).
-    Cmp64 { rn: u8, rm: Option<u8> },
+    Cmp64 {
+        rn: u8,
+        rm: Option<u8>,
+        signaling: bool,
+    },
     /// Convert a 32-bit integer in S`s` to f64 in D`d` (vcvt.f64.s32/u32).
     CvtF64FromInt { d: u8, s: u8, signed: bool },
     /// Convert f64 in D`d` to a 32-bit integer in S`s`, round toward zero,

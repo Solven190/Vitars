@@ -4381,7 +4381,7 @@ fn lower_effects(inst: &Instruction, addr: u32, in_it: bool) -> Result<Vec<Stmt>
                 }
             }
         }
-        VCMP(_) => {
+        VCMP(signaling) => {
             if is_double(&ops[0]) {
                 let rn = d_num(&ops[0]).ok_or_else(err)?;
                 let rm = match &ops[1] {
@@ -4389,7 +4389,11 @@ fn lower_effects(inst: &Instruction, addr: u32, in_it: bool) -> Result<Vec<Stmt>
                     Operand::Imm(0) => None,
                     _ => return Err(err()),
                 };
-                out.push(Stmt::Vfp(VfpOp::Cmp64 { rn, rm }));
+                out.push(Stmt::Vfp(VfpOp::Cmp64 {
+                    rn,
+                    rm,
+                    signaling,
+                }));
             } else {
                 let rn = s_num(&ops[0]).ok_or_else(err)?;
                 // Second operand is either a register or `#0.0` (Imm(0)).
@@ -4398,7 +4402,11 @@ fn lower_effects(inst: &Instruction, addr: u32, in_it: bool) -> Result<Vec<Stmt>
                     Operand::Imm(0) => None,
                     _ => return Err(err()),
                 };
-                out.push(Stmt::Vfp(VfpOp::Cmp32 { rn, rm }));
+                out.push(Stmt::Vfp(VfpOp::Cmp32 {
+                    rn,
+                    rm,
+                    signaling,
+                }));
             }
         }
         VMRS => {
