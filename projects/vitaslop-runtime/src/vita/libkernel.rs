@@ -698,6 +698,8 @@ pub(super) fn get_random_number(
 /// the WHOLE size (FULL) rather than whatever is there (ASAP), and `0x10` is DONT_WAIT.
 const MPP_MODE_FULL: u32 = 0x01;
 const MPP_MODE_DONT_WAIT: u32 = 0x10;
+/// `SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID` (`psp2/kernel/error.h`).
+const SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID: u32 = 0x8002_8221;
 
 /// SceUID sceKernelCreateMsgPipe(const char *name, int type, int attr, unsigned int bufSize, void *opt)
 /// A byte FIFO between threads. Receives BLOCK (see [`msg_pipe_receive`]); sends always
@@ -720,7 +722,7 @@ pub(super) fn msg_pipe_delete(ctx: &mut GuestCtx, st: &mut VitaState) {
         st.msgpipe_release(uid, crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE);
         0
     } else {
-        0x8002_0005
+        SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
     });
 }
 
@@ -855,7 +857,7 @@ pub(super) fn msg_pipe_cancel(ctx: &mut GuestCtx, st: &mut VitaState) {
     let uid = ctx.arg(0) as i32;
     let (psend, precv) = (ctx.arg(1), ctx.arg(2));
     let code = match st.msg_pipe_mut(uid) {
-        None => 0x8002_0005,
+        None => SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID,
         Some(pipe) => {
             pipe.clear();
             let woken = st.msgpipe_release(uid, SCE_KERNEL_ERROR_WAIT_CANCEL);
@@ -878,7 +880,7 @@ pub(super) fn msg_pipe_send(ctx: &mut GuestCtx, st: &mut VitaState) {
     let uid = ctx.arg(0) as i32;
     let (buf, size, result) = (ctx.arg(1), ctx.arg(2), ctx.arg(4));
     let Some(pipe) = st.msg_pipe_mut(uid) else {
-        ctx.ret(0x8002_0005);
+        ctx.ret(SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID);
         return;
     };
     let bytes = ctx.read_bytes(buf, size as usize);
@@ -907,7 +909,7 @@ pub(super) fn msg_pipe_receive(
     let timeout_ptr = if try_form { 0 } else { ctx.arg(5) };
     let full = mode & MPP_MODE_FULL != 0;
     let Some(pipe) = st.msg_pipe_mut(uid) else {
-        ctx.ret(0x8002_0005);
+        ctx.ret(SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID);
         return SvcOutcome::Continue;
     };
     let ready = if full {
@@ -1698,7 +1700,67 @@ mod msg_pipe_tests {
         );
         assert_eq!(
             call(&mut st, &mut b, msg_pipe_cancel, &[uid as u32, 0, 0]),
-            0x8002_0005
+            SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
+        );
+    }
+
+    /// Every call on a pipe that does not exist - never created or already
+    /// deleted - answers UNKNOWN_MSG_PIPE_ID, not a generic argument error;
+    /// a live pipe still sends, receives, and deletes cleanly.
+    #[test]
+    fn unknown_message_pipe_is_refused_by_every_call() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        let unknown = 0x7777u32;
+        let receive = |st: &mut VitaState, b: &mut [u8], uid: u32, try_form: bool| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&[uid, 0x200, 4, 0]);
+            regs[13] = 0x300;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = msg_pipe_receive(&mut ctx, st, try_form);
+            assert!(matches!(outcome, SvcOutcome::Continue));
+            ctx.regs[0]
+        };
+
+        assert_eq!(
+            call(&mut st, &mut b, msg_pipe_delete, &[unknown]),
+            SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
+        );
+        assert_eq!(
+            call(&mut st, &mut b, msg_pipe_cancel, &[unknown, 0, 0]),
+            SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
+        );
+        assert_eq!(
+            call(&mut st, &mut b, msg_pipe_send, &[unknown, 0x200, 4, 0]),
+            SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
+        );
+        assert_eq!(
+            receive(&mut st, &mut b, unknown, false),
+            SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
+        );
+        assert_eq!(
+            receive(&mut st, &mut b, unknown, true),
+            SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
+        );
+
+        let uid = call(&mut st, &mut b, msg_pipe_create, &[0, 0, 0, 0x100]);
+        b[0x200..0x204].copy_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(
+            call(&mut st, &mut b, msg_pipe_send, &[uid, 0x200, 4, 0]),
+            0
+        );
+        assert_eq!(receive(&mut st, &mut b, uid, true), 0);
+        assert_eq!(&b[0x200..0x204], &[1, 2, 3, 4]);
+        assert_eq!(call(&mut st, &mut b, msg_pipe_delete, &[uid]), 0);
+        assert_eq!(
+            call(&mut st, &mut b, msg_pipe_delete, &[uid]),
+            SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
+        );
+        assert_eq!(
+            call(&mut st, &mut b, msg_pipe_send, &[uid, 0x200, 4, 0]),
+            SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
         );
     }
 }
