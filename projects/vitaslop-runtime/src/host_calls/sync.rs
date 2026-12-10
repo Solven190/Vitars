@@ -588,7 +588,12 @@ impl SyncObjects {
         crate::vita::kmutex::release(w, self.mutex_table, uid);
         for waiter in m.waiters {
             wake!(cx, waiter.thid);
-            cx.resume_code(waiter.thid, SCE_KERNEL_ERROR_WAIT_DELETE);
+            // A cond waiter re-acquiring this mutex already carries its resume code
+            // (WAIT_DELETE_COND / WAIT_TIMEOUT); a second code would stay pending and
+            // corrupt that thread's next wait, so exactly one code remains.
+            if !cx.resume_codes.iter().any(|&(t, _)| t == waiter.thid) {
+                cx.resume_code(waiter.thid, SCE_KERNEL_ERROR_WAIT_DELETE);
+            }
         }
         true
     }

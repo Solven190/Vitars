@@ -1600,8 +1600,10 @@ mod zero_timeout_tests {
     fn deleting_sync_objects_releases_waiters_and_forgets_them() {
         // Mutex: table entry freed, parked locker released.
         with(|ctx, st| {
-            st.set_mutex_table(0x8000);
+            st.set_mutex_table(0x2000);
             let id = st.create_mutex(ctx, "m", 0, 0);
+            let entry = crate::vita::kmutex::entry_addr(0x2000, id);
+            assert_eq!(ctx.read_u32(entry), id as u32, "the entry is claimed");
             assert!(st.mutex_lock(ctx, id), "thread 1 holds it");
             st.set_current(2);
             assert!(!st.mutex_lock(ctx, id), "thread 2 parks on it");
@@ -1615,7 +1617,6 @@ mod zero_timeout_tests {
                 Some(crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE)
             );
             assert!(st.mutex_info(ctx, id).is_none(), "the record is gone");
-            let entry = crate::vita::kmutex::entry_addr(0x8000, id);
             assert_eq!(ctx.read_u32(entry), 0, "the table entry is freed");
             ctx.regs[0] = id as u32;
             delete_mutex(ctx, st);
@@ -1676,6 +1677,29 @@ mod zero_timeout_tests {
             assert!(!st.evf_exists(id));
             assert!(!st.delete_event_flag(id));
             let _ = ctx;
+        });
+        // Cond deleted under contention, then its mutex deleted: the waiter queued
+        // re-acquiring keeps exactly its WAIT_DELETE_COND code, no stale second code.
+        with(|ctx, st| {
+            let mutex = st.create_mutex(ctx, "m", 0, 0);
+            let cond = st.create_cond(mutex);
+            st.set_current(2);
+            assert!(st.mutex_lock(ctx, mutex));
+            st.cond_wait(ctx, cond, 0);
+            st.set_current(1);
+            assert!(
+                st.mutex_lock(ctx, mutex),
+                "thread 1 takes the released mutex"
+            );
+            ctx.regs[0] = cond as u32;
+            delete_cond(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            ctx.regs[0] = mutex as u32;
+            delete_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(st.take_wakes(), vec![2]);
+            assert_eq!(st.take_resume_code(2), Some(0x8002_81A4));
+            assert_eq!(st.take_resume_code(2), None, "no stale second code");
         });
         // Close keeps the object live.
         with(|ctx, st| {
