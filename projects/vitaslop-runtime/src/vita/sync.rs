@@ -1349,13 +1349,53 @@ pub(super) fn delete_event_flag(st: &mut VitaState, id: i32) -> i32 {
     }
 }
 
-/// int sceKernelClose{Mutex,Sema,EventFlag}(SceUID id): release this thread's
-/// REFERENCE to the object, as opposed to Delete's destruction of it. References are
-/// not counted here, so close drops nothing and the object stays live - a title that
-/// only ever closes must not lose the object under its other threads.
+/// Close releases this thread's REFERENCE to an object, as opposed to Delete's
+/// destruction of it. References are not counted here, so closing a live object drops
+/// nothing and it stays live - a title that only ever closes must not lose the object
+/// under its other threads. An id naming no object of the family is refused with the
+/// family's unknown-id error, as delete and info already refuse it.
+fn close_known(exists: bool, unknown: u32) -> i32 {
+    if exists { 0 } else { unknown as i32 }
+}
+
+/// int sceKernelCloseMutex(SceUID mutexid)
 #[hostcall]
-pub(super) fn close_object(_st: &mut VitaState, _id: i32) -> i32 {
-    0
+pub(super) fn close_mutex(st: &mut VitaState, id: i32) -> i32 {
+    close_known(st.mutex_exists(id), SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID)
+}
+
+/// int sceKernelCloseSema(SceUID semaid)
+#[hostcall]
+pub(super) fn close_sema(st: &mut VitaState, id: i32) -> i32 {
+    close_known(st.sema_exists(id), SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID)
+}
+
+/// int sceKernelCloseEventFlag(SceUID evfId)
+#[hostcall]
+pub(super) fn close_event_flag(st: &mut VitaState, id: i32) -> i32 {
+    // A simple event shares event-flag storage but is its own family.
+    close_known(
+        st.evf_exists(id) && st.simple_event_mode(id).is_none(),
+        SCE_KERNEL_ERROR_UNKNOWN_EVF_ID,
+    )
+}
+
+/// int sceKernelCloseCond(SceUID condId)
+#[hostcall]
+pub(super) fn close_cond(st: &mut VitaState, id: i32) -> i32 {
+    close_known(st.cond_exists(id), SCE_KERNEL_ERROR_UNKNOWN_COND_ID)
+}
+
+/// int sceKernelCloseRWLock(SceUID rwlock_id)
+#[hostcall]
+pub(super) fn close_rwlock(st: &mut VitaState, id: i32) -> i32 {
+    close_known(st.rwlock_info(id).is_some(), SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID)
+}
+
+/// int sceKernelCloseTimer(SceUID timerId)
+#[hostcall]
+pub(super) fn close_timer(st: &mut VitaState, id: i32) -> i32 {
+    close_known(st.timer_time_us(id).is_some(), SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID)
 }
 
 /// Timer errors, from `psp2/kernel/error.h`:
@@ -1996,12 +2036,119 @@ mod zero_timeout_tests {
         with(|ctx, st| {
             let id = st.create_mutex(ctx, "m", 0, 0);
             ctx.regs[0] = id as u32;
-            close_object(ctx, st);
+            close_mutex(ctx, st);
             assert_eq!(ctx.regs[0], 0);
             assert!(
                 st.mutex_exists(id),
                 "close drops a reference, not the object"
             );
+        });
+    }
+
+    /// Closing a live object drops only a reference, so it stays live; closing an id
+    /// that names no object of the family - never created or already deleted - is
+    /// refused with that family's unknown-id error. One hostcall per fresh context,
+    /// as dispatch builds one: the marshalling cursor is per-call state.
+    #[test]
+    fn closing_an_unknown_sync_object_is_refused() {
+        // Live objects close cleanly and stay live.
+        with(|ctx, st| {
+            let id = st.create_sema("s", 0, 0, 1);
+            ctx.regs[0] = id as u32;
+            close_sema(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert!(st.sema_exists(id));
+        });
+        with(|ctx, st| {
+            let id = st.create_event_flag(0);
+            ctx.regs[0] = id as u32;
+            close_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert!(st.evf_exists(id));
+        });
+        with(|ctx, st| {
+            let mutex = st.create_mutex(ctx, "m", 0, 0);
+            let id = st.create_cond("", 0, mutex);
+            ctx.regs[0] = id as u32;
+            close_cond(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert!(st.cond_exists(id));
+        });
+        with(|ctx, st| {
+            let id = st.create_rwlock("r", 0);
+            ctx.regs[0] = id as u32;
+            close_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert!(st.rwlock_info(id).is_some());
+        });
+        with(|ctx, st| {
+            let id = st.create_timer("t", 0);
+            ctx.regs[0] = id as u32;
+            close_timer(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert!(st.timer_time_us(id).is_some());
+        });
+        // Unknown ids are refused per family.
+        with(|ctx, st| {
+            ctx.regs[0] = 0x7777;
+            close_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
+        });
+        with(|ctx, st| {
+            ctx.regs[0] = 0x7777;
+            close_sema(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
+        });
+        with(|ctx, st| {
+            ctx.regs[0] = 0x7777;
+            close_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+        });
+        with(|ctx, st| {
+            ctx.regs[0] = 0x7777;
+            close_cond(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
+        });
+        with(|ctx, st| {
+            ctx.regs[0] = 0x7777;
+            close_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
+        });
+        with(|ctx, st| {
+            ctx.regs[0] = 0x7777;
+            close_timer(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID);
+        });
+        // A simple event is not an event flag, despite the shared storage.
+        with(|ctx, st| {
+            let id = st.create_simple_event(0, 0);
+            ctx.regs[0] = id as u32;
+            close_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+            assert!(st.simple_event_mode(id).is_some());
+        });
+        // A deleted object is unknown again.
+        with(|ctx, st| {
+            let mutex = st.create_mutex(ctx, "m", 0, 0);
+            let id = st.create_cond("", 0, mutex);
+            assert!(st.delete_cond(ctx, id));
+            ctx.regs[0] = id as u32;
+            close_cond(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
+        });
+        with(|ctx, st| {
+            let id = st.create_rwlock("r", 0);
+            assert!(st.delete_rwlock(id));
+            ctx.regs[0] = id as u32;
+            close_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
+        });
+        with(|ctx, st| {
+            let id = st.create_timer("t", 0);
+            assert!(st.timer_delete(id));
+            ctx.regs[0] = id as u32;
+            close_timer(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID);
         });
     }
 

@@ -1660,12 +1660,13 @@ fn dispatch_inner(
         sync_nid::TRY_LOCK_MUTEX => sync::lock_mutex(ctx, st, true),
         sync_nid::UNLOCK_MUTEX => cont!(sync::unlock_mutex(ctx, st)),
         sync_nid::DELETE_MUTEX => cont!(sync::delete_mutex(ctx, st)),
-        sync_nid::CLOSE_MUTEX => cont!(sync::close_object(ctx, st)),
+        sync_nid::CLOSE_MUTEX => cont!(sync::close_mutex(ctx, st)),
         sync_nid::OPEN_MUTEX => cont!(sync::open_mutex(ctx, st)),
         sync_nid::CREATE_SEMA | sync_nid::CREATE_SEMA_16XX => cont!(sync::create_sema(ctx, st)),
         sync_nid::CREATE_RW_LOCK => cont!(sync::create_rwlock(ctx, st)),
         sync_nid::DELETE_RW_LOCK => cont!(sync::delete_rwlock(ctx, st)),
         sync_nid::OPEN_RW_LOCK => cont!(sync::open_rwlock(ctx, st)),
+        sync_nid::CLOSE_RW_LOCK => cont!(sync::close_rwlock(ctx, st)),
         // The two locks can park; everything else answers at once.
         sync_nid::LOCK_READ_RW_LOCK => sync::lock_rwlock(ctx, st, false),
         sync_nid::LOCK_WRITE_RW_LOCK => sync::lock_rwlock(ctx, st, true),
@@ -1690,6 +1691,7 @@ fn dispatch_inner(
         sync_nid::SIGNAL_COND_TO => cont!(sync::signal_cond_to(ctx, st)),
         sync_nid::DELETE_COND => cont!(sync::delete_cond(ctx, st)),
         sync_nid::OPEN_COND => cont!(sync::open_cond(ctx, st)),
+        sync_nid::CLOSE_COND => cont!(sync::close_cond(ctx, st)),
         sync_nid::CREATE_EVENT_FLAG => cont!(sync::create_event_flag(ctx, st)),
         sync_nid::SET_EVENT_FLAG => cont!(sync::set_event_flag(ctx, st)),
         // A real wait: parks under the preemptive scheduler until SetEventFlag
@@ -1710,6 +1712,7 @@ fn dispatch_inner(
         tm_nid::GET_TIMER_TIME_WIDE => cont!(sync::get_timer_time_wide(ctx, st)),
         tm_nid::STOP_TIMER => cont!(sync::stop_timer(ctx, st)),
         tm_nid::DELETE_TIMER => cont!(sync::delete_timer(ctx, st)),
+        tm_nid::CLOSE_TIMER => cont!(sync::close_timer(ctx, st)),
         sync_nid::GET_TIMER_TIME => cont!(sync::get_timer_time(ctx, st)),
 
         // --- SceVoice: no microphone, no session (see `vita::voice`) -----------
@@ -1863,8 +1866,9 @@ fn dispatch_inner(
         tm_nid::GET_THREAD_CPU_AFFINITY_MASK | tm_nid::GET_THREAD_CPU_AFFINITY_MASK2 => {
             cont!(threadmgr::get_thread_cpu_affinity_mask(ctx, st))
         }
-        // Close releases a reference, not the object - see `sync::close_object`.
-        tm_nid::CLOSE_SEMA | tm_nid::CLOSE_EVENT_FLAG => cont!(sync::close_object(ctx, st)),
+        // Close releases a reference, not the object - see `sync::close_sema`.
+        tm_nid::CLOSE_SEMA => cont!(sync::close_sema(ctx, st)),
+        tm_nid::CLOSE_EVENT_FLAG => cont!(sync::close_event_flag(ctx, st)),
         tm_nid::CHANGE_THREAD_VFP_EXCEPTION => cont!(threadmgr::change_thread_vfp_exception(ctx, st)),
         sync_nid::CREATE_SIMPLE_EVENT => cont!(sync::create_simple_event(ctx, st)),
         sync_nid::DELETE_SIMPLE_EVENT => cont!(sync::delete_simple_event(ctx, st)),

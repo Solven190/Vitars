@@ -1997,7 +1997,7 @@ pub mod threadmgr {
     pub const CHANGE_THREAD_CPU_AFFINITY_MASK: u32 = 0x1512_9174;
     pub const GET_THREAD_CPU_AFFINITY_MASK: u32 = 0xF1AE_5654;
     /// `sceKernelCloseSema`: releases a reference to a semaphore; references are not
-    /// counted here, so the object stays live. See `vita::sync::close_object`.
+    /// counted here, so the object stays live. See `vita::sync::close_sema`.
     pub const CLOSE_SEMA: u32 = 0xA2D8_1F9E;
     /// `sceKernelCloseEventFlag`: releases a reference to an event flag, like
     /// `CLOSE_SEMA`.
@@ -2017,6 +2017,8 @@ pub mod threadmgr {
     /// `SceUID sceKernelOpenTimer(const char *name)`: resolve an EXISTING timer by the
     /// name it was created with. Not a create, the same way `OPEN_SEMA` is not.
     pub const OPEN_TIMER: u32 = 0xB6E2_86E7;
+    /// `sceKernelCloseTimer`: release a reference to a timer, like `CLOSE_SEMA`.
+    pub const CLOSE_TIMER: u32 = 0xACE6_0E4A;
     /// `int sceKernelStartTimer(SceUID timerId)`: begin counting. A timer is created
     /// stopped, so a title that never calls this must read a count of zero.
     pub const START_TIMER: u32 = 0x4809_1E0C;
@@ -2145,6 +2147,8 @@ pub mod sync {
     pub const DELETE_RW_LOCK: u32 = 0xE736_49CA;
     /// `sceKernelOpenRWLock`: resolve a live openable reader/writer lock by name.
     pub const OPEN_RW_LOCK: u32 = 0xCE51_0196;
+    /// `sceKernelCloseRWLock`: release a reference to a reader/writer lock.
+    pub const CLOSE_RW_LOCK: u32 = 0xFD5B_D5C1;
     pub const LOCK_READ_RW_LOCK: u32 = 0xFA67_0F0F;
     pub const LOCK_WRITE_RW_LOCK: u32 = 0x67A1_87BB;
     pub const TRY_LOCK_READ_RW_LOCK: u32 = 0xEFDD_A456;
@@ -2234,6 +2238,8 @@ pub mod sync {
     pub const DELETE_COND: u32 = 0x879E_6EBD;
     /// `sceKernelOpenCond`: resolve a live openable condition variable by name.
     pub const OPEN_COND: u32 = 0x76BD_A02F;
+    /// `sceKernelCloseCond`: release a reference to a condition variable.
+    pub const CLOSE_COND: u32 = 0x15C6_90E0;
 }
 
 /// SceNgsUser: the NGS software synthesizer. A title creates a system, then racks
@@ -3282,6 +3288,7 @@ pub fn name(func_nid: u32) -> &'static str {
         vo::SET_MUTE_FLAG => "sceVoiceSetMuteFlag",
         vo::SET_VOLUME => "sceVoiceSetVolume",
         tm::OPEN_TIMER => "sceKernelOpenTimer",
+        tm::CLOSE_TIMER => "sceKernelCloseTimer",
         tm::DELETE_TIMER => "sceKernelDeleteTimer",
         tm::START_TIMER => "sceKernelStartTimer",
         tm::GET_TIMER_TIME_WIDE => "sceKernelGetTimerTimeWide",
@@ -3303,6 +3310,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sy::CREATE_RW_LOCK => "sceKernelCreateRWLock",
         sy::DELETE_RW_LOCK => "sceKernelDeleteRWLock",
         sy::OPEN_RW_LOCK => "sceKernelOpenRWLock",
+        sy::CLOSE_RW_LOCK => "sceKernelCloseRWLock",
         sy::LOCK_READ_RW_LOCK => "sceKernelLockReadRWLock",
         sy::LOCK_WRITE_RW_LOCK => "sceKernelLockWriteRWLock",
         sy::TRY_LOCK_READ_RW_LOCK => "sceKernelTryLockReadRWLock",
@@ -3341,6 +3349,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sy::SIGNAL_COND_TO => "sceKernelSignalCondTo",
         sy::DELETE_COND => "sceKernelDeleteCond",
         sy::OPEN_COND => "sceKernelOpenCond",
+        sy::CLOSE_COND => "sceKernelCloseCond",
         // GXM render-state setters, getters, cube texture, sampler-state setters.
         g::SET_CULL_MODE => "sceGxmSetCullMode",
         g::SET_TWO_SIDED_ENABLE => "sceGxmSetTwoSidedEnable",
