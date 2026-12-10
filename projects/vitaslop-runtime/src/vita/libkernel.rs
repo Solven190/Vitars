@@ -726,6 +726,20 @@ pub(super) fn msg_pipe_delete(ctx: &mut GuestCtx, st: &mut VitaState) {
     });
 }
 
+/// int sceKernelCloseMsgPipe(SceUID uid)
+///
+/// Close releases a reference, not the pipe: references are not counted here, so a
+/// live pipe stays live, as for every other sync family. An id naming no pipe is
+/// refused with UNKNOWN_MSG_PIPE_ID.
+pub(super) fn msg_pipe_close(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let uid = ctx.arg(0) as i32;
+    ctx.ret(if st.msg_pipe(uid).is_some() {
+        0
+    } else {
+        SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
+    });
+}
+
 /// `SCE_KERNEL_BACKTRACE_MODE_DONT_EXCEED` (henkaku wiki, SceKernelModulemgr): stop at the end
 /// of the buffer and return SCE_OK instead of the stack depth.
 const BACKTRACE_MODE_DONT_EXCEED: i32 = 0x2;
@@ -1760,6 +1774,36 @@ mod msg_pipe_tests {
         );
         assert_eq!(
             call(&mut st, &mut b, msg_pipe_send, &[uid, 0x200, 4, 0]),
+            SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
+        );
+    }
+
+    /// Closing a live pipe succeeds and leaves it usable; closing an id that
+    /// names no pipe - never created, deleted, or another family's object -
+    /// answers UNKNOWN_MSG_PIPE_ID.
+    #[test]
+    fn close_message_pipe_keeps_live_pipe_and_refuses_unknown() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        assert_eq!(
+            call(&mut st, &mut b, msg_pipe_close, &[0x7777]),
+            SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
+        );
+        let sema = st.create_sema("s", 0, 0, 1);
+        assert_eq!(
+            call(&mut st, &mut b, msg_pipe_close, &[sema as u32]),
+            SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
+        );
+
+        let uid = call(&mut st, &mut b, msg_pipe_create, &[0, 0, 0, 0x100]);
+        assert_eq!(call(&mut st, &mut b, msg_pipe_close, &[uid]), 0);
+        b[0x200..0x204].copy_from_slice(&[5, 6, 7, 8]);
+        assert_eq!(call(&mut st, &mut b, msg_pipe_send, &[uid, 0x200, 4, 0]), 0);
+        assert_eq!(st.msg_pipe(uid as i32).unwrap().len(), 4);
+
+        assert_eq!(call(&mut st, &mut b, msg_pipe_delete, &[uid]), 0);
+        assert_eq!(
+            call(&mut st, &mut b, msg_pipe_close, &[uid]),
             SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
         );
     }

@@ -1979,6 +1979,8 @@ pub mod atomic {
 pub mod threadmgr {
     pub const DELAY_THREAD: u32 = 0x4B67_5D05;
     pub const DELETE_MSG_PIPE: u32 = 0xE78B_CCF7;
+    /// `sceKernelCloseMsgPipe`: release a reference to a message pipe.
+    pub const CLOSE_MSG_PIPE: u32 = 0x1305_A065;
     pub const EXIT_DELETE_THREAD: u32 = 0x1D17_DECF;
     pub const DELETE_THREAD: u32 = 0x1BBD_E3D9;
     pub const EXIT_THREAD: u32 = 0x0C8A_38E1;
@@ -3295,6 +3297,7 @@ pub fn name(func_nid: u32) -> &'static str {
         tm::STOP_TIMER => "sceKernelStopTimer",
         tm::DELAY_THREAD => "sceKernelDelayThread",
         tm::DELETE_MSG_PIPE => "sceKernelDeleteMsgPipe",
+        tm::CLOSE_MSG_PIPE => "sceKernelCloseMsgPipe",
         tm::EXIT_DELETE_THREAD => "sceKernelExitDeleteThread",
         tm::DELETE_THREAD => "sceKernelDeleteThread",
         tm::EXIT_THREAD => "sceKernelExitThread",
