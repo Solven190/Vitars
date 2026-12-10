@@ -630,7 +630,7 @@ fn timed_cond_wait_timeout_queues_behind_a_held_mutex() {
     );
     // Thread 2 unlocks: thread 1 finally gets the mutex, is woken, and the owed
     // timeout code is delivered when it resumes.
-    st.mutex_unlock(kw, m);
+    let _ = st.mutex_unlock(kw, m);
     assert_eq!(st.take_wakes(), vec![1]);
     assert_eq!(st.take_resume_code(1), Some(SCE_KERNEL_ERROR_WAIT_TIMEOUT));
 }
@@ -644,6 +644,7 @@ fn timed_lwcond_wait_times_out_with_code_but_a_signal_returns_zero() {
     created_lwmutex(&mut st, w, 0x9100);
     st.lwcond_bind_mutex(0x9000, 0x9100);
     st.set_current(1);
+    assert!(st.lwmutex_lock(w, 0x9100, None), "a cond wait holds its mutex");
     assert!(st.lwcond_wait(w, 0x9000, 250)); // work-area address, 250 us timeout
     assert_eq!(st.earliest_lwcond_deadline(), Some(250));
     st.advance_time_to(250);
@@ -659,7 +660,10 @@ fn timed_lwcond_wait_times_out_with_code_but_a_signal_returns_zero() {
     assert_eq!(st.take_wakes(), vec![1]);
     assert_eq!(st.take_resume_code(1), Some(SCE_KERNEL_ERROR_WAIT_TIMEOUT));
     // A timed wait released by a signal instead returns 0 (no resume code).
+    // Thread 1 re-acquired the mutex on timeout; it releases it for thread 2.
+    assert_eq!(st.lwmutex_unlock(w, 0x9100), Ok(()));
     st.set_current(2);
+    assert!(st.lwmutex_lock(w, 0x9100, None));
     assert!(st.lwcond_wait(w, 0x9000, 250));
     st.set_current(3);
     st.lwcond_signal(w, 0x9000, false);
@@ -682,7 +686,7 @@ fn mutex_hands_ownership_to_the_next_waiter_on_unlock() {
     assert!(st.take_wakes().is_empty());
     // Thread 1 unlocks: ownership passes to thread 2, which is woken.
     st.set_current(1);
-    st.mutex_unlock(kw, m);
+    let _ = st.mutex_unlock(kw, m);
     assert_eq!(st.take_wakes(), vec![2]);
     // Thread 2 now owns it, so thread 3 would contend.
     st.set_current(3);
@@ -713,7 +717,7 @@ fn timed_kernel_mutex_lock_expires_and_leaves_the_queue() {
     assert_eq!(st.earliest_lwcond_deadline(), None);
     // The expired waiter is gone: the owner's unlock wakes nobody and frees it.
     st.set_current(1);
-    st.mutex_unlock(kw, m);
+    let _ = st.mutex_unlock(kw, m);
     assert!(st.take_wakes().is_empty());
     assert_eq!(kw.word(waiters_word), 0, "expiry is republished on unlock");
     st.set_current(3);
@@ -735,18 +739,18 @@ fn kernel_mutex_lock_and_unlock_counts_move_the_whole_depth() {
     assert!(!st.mutex_lock_timed(kw, m, 2, None), "contended: parks");
     // Releasing two of three levels keeps thread 1 the owner and wakes nobody.
     st.set_current(1);
-    st.mutex_unlock_count(kw, m, 2);
+    let _ = st.mutex_unlock_count(kw, m, 2);
     assert_eq!(depth(&st, kw), Some((1, 1)));
     assert!(st.take_wakes().is_empty());
     // The last level hands thread 2 its whole requested depth.
-    st.mutex_unlock_count(kw, m, 1);
+    let _ = st.mutex_unlock_count(kw, m, 1);
     assert_eq!(st.take_wakes(), vec![2]);
     assert_eq!(depth(&st, kw), Some((2, 2)));
     // One release still leaves thread 2 holding; the next frees the mutex.
     st.set_current(2);
-    st.mutex_unlock_count(kw, m, 1);
+    let _ = st.mutex_unlock_count(kw, m, 1);
     assert_eq!(depth(&st, kw), Some((1, 2)));
-    st.mutex_unlock_count(kw, m, 1);
+    let _ = st.mutex_unlock_count(kw, m, 1);
     assert_eq!(depth(&st, kw), Some((0, 0)));
     // Deepening past the depth ceiling is reported, not wrapped.
     assert!(st.mutex_lock_timed(kw, m, i32::MAX, None));
@@ -777,8 +781,8 @@ fn a_mutex_created_held_starts_at_its_init_depth() {
     assert!(st.lwmutex_contended(w, 0xD000));
     // One release of each still leaves the creator holding.
     st.set_current(1);
-    st.mutex_unlock(w, m);
-    st.lwmutex_unlock(w, 0xD000);
+    let _ = st.mutex_unlock(w, m);
+    let _ = st.lwmutex_unlock(w, 0xD000);
     st.set_current(2);
     assert!(st.mutex_contended(w, m), "one of two levels released");
     assert!(
@@ -787,8 +791,8 @@ fn a_mutex_created_held_starts_at_its_init_depth() {
     );
     // The second release frees both.
     st.set_current(1);
-    st.mutex_unlock(w, m);
-    st.lwmutex_unlock(w, 0xD000);
+    let _ = st.mutex_unlock(w, m);
+    let _ = st.lwmutex_unlock(w, 0xD000);
     st.set_current(2);
     assert!(!st.mutex_contended(w, m));
     assert!(!st.lwmutex_contended(w, 0xD000));
@@ -807,7 +811,7 @@ fn a_mutex_created_held_starts_at_its_init_depth() {
         0,
         "CONTENDED bit restored"
     );
-    st.lwmutex_unlock(w, 0xD000);
+    let _ = st.lwmutex_unlock(w, 0xD000);
     assert_eq!(
         st.take_wakes(),
         vec![2],
@@ -885,7 +889,7 @@ fn recreating_a_lightweight_mutex_never_publishes_it_free_over_a_queue() {
     );
     assert_eq!(w.word(WORK + 0x0c), 2, "both waiters still queued");
     // Release hands to thread 2, thread 3 still queued behind it.
-    st.lwmutex_unlock(w, WORK);
+    let _ = st.lwmutex_unlock(w, WORK);
     assert_eq!(st.take_wakes(), vec![2]);
     // Free re-create over the remaining queue: no stamped free moment.
     w.snapshots.clear();
@@ -925,7 +929,7 @@ fn lightweight_mutex_blocks_and_hands_over_keyed_by_work_address() {
     assert_eq!(w.word(work + lwwork::off::WAITERS), 1);
     // Thread 1 unlocks: ownership passes to thread 2, which is woken.
     st.set_current(1);
-    st.lwmutex_unlock(w, work);
+    let _ = st.lwmutex_unlock(w, work);
     assert_eq!(st.take_wakes(), vec![2]);
     assert_eq!(
         w.word(work + lwwork::off::WAITERS),
@@ -951,14 +955,14 @@ fn lightweight_mutex_is_recursive_for_the_owner() {
     st.set_current(1);
     assert!(st.lwmutex_lock(w, work, None)); // count 1
     assert!(st.lwmutex_lock(w, work, None)); // count 2 (recursive, same owner)
-    st.lwmutex_unlock(w, work); // count 1, still owned
+    let _ = st.lwmutex_unlock(w, work); // count 1, still owned
     st.set_current(2);
     assert!(
         st.lwmutex_contended(w, work),
         "still held after one of two unlocks"
     );
     st.set_current(1);
-    st.lwmutex_unlock(w, work); // count 0, released
+    let _ = st.lwmutex_unlock(w, work); // count 0, released
     st.set_current(2);
     assert!(
         !st.lwmutex_contended(w, work),
@@ -994,7 +998,7 @@ fn lightweight_cond_wait_releases_and_reacquires_its_bound_mutex() {
         "waiter must re-acquire the lwmutex first"
     );
     // Thread 2 unlocks: ownership passes to the waiter, which is finally woken.
-    st.lwmutex_unlock(w, mutex_work);
+    let _ = st.lwmutex_unlock(w, mutex_work);
     assert_eq!(st.take_wakes(), vec![1]);
     st.set_current(3);
     assert!(
@@ -1069,16 +1073,51 @@ fn mutex_is_recursive_for_the_owner() {
     st.set_current(1);
     assert!(st.mutex_lock(kw, m)); // count 1
     assert!(st.mutex_lock(kw, m)); // count 2 (recursive, same owner)
-    st.mutex_unlock(kw, m); // count 1, still owned
+    let _ = st.mutex_unlock(kw, m); // count 1, still owned
     st.set_current(2);
     assert!(
         st.mutex_contended(kw, m),
         "still held after one of two unlocks"
     );
     st.set_current(1);
-    st.mutex_unlock(kw, m); // count 0, released
+    let _ = st.mutex_unlock(kw, m); // count 0, released
     st.set_current(2);
     assert!(!st.mutex_contended(kw, m), "free after the matching unlock");
+}
+
+#[test]
+fn unlocking_a_mutex_you_do_not_own_is_refused() {
+    let mut st = state();
+    let w = &mut Words::default();
+    st.set_mutex_table(0x8000);
+    let m = st.create_mutex(w, "test", 0x02, 0);
+    // 0xD000, clear of the kernel mutex table at 0x8000..0xC000.
+    st.lwmutex_register(w, 0xD000);
+    // A free mutex is owned by nobody: NOT_OWNED in both families.
+    st.set_current(1);
+    assert_eq!(st.mutex_unlock(w, m), Err(0x8002_8146));
+    assert_eq!(st.lwmutex_unlock(w, 0xD000), Err(0x8002_8186));
+    // Thread 1 holds both two levels deep; thread 2 cannot release either,
+    // and the refusals leave owner and depth untouched.
+    assert!(st.mutex_lock_timed(w, m, 2, None));
+    assert!(st.lwmutex_lock_count(w, 0xD000, 2, None));
+    st.set_current(2);
+    assert_eq!(st.mutex_unlock(w, m), Err(0x8002_8146));
+    assert_eq!(st.lwmutex_unlock(w, 0xD000), Err(0x8002_8186));
+    assert_eq!(st.mutex_info(w, m).map(|info| (info.3, info.4)), Some((2, 1)));
+    assert_eq!((lwwork::count(w, 0xD000), lwwork::owner(w, 0xD000)), (2, 1));
+    // The owner releasing past its depth is UNLOCK_UDF, also untouched.
+    st.set_current(1);
+    assert_eq!(st.mutex_unlock_count(w, m, 3), Err(0x8002_8144));
+    assert_eq!(st.lwmutex_unlock_count(w, 0xD000, 3), Err(0x8002_8184));
+    assert_eq!(st.mutex_info(w, m).map(|info| (info.3, info.4)), Some((2, 1)));
+    assert_eq!(lwwork::count(w, 0xD000), 2);
+    // Releasing exactly the held depth still succeeds and frees both.
+    assert_eq!(st.mutex_unlock_count(w, m, 2), Ok(()));
+    assert_eq!(st.lwmutex_unlock_count(w, 0xD000, 2), Ok(()));
+    st.set_current(2);
+    assert!(!st.mutex_contended(w, m));
+    assert!(!st.lwmutex_contended(w, 0xD000));
 }
 
 #[test]
@@ -1108,7 +1147,7 @@ fn cond_wait_releases_the_mutex_and_signal_hands_it_back() {
     );
 
     // Thread 2 unlocks: ownership passes to the waiter, which is finally woken.
-    st.mutex_unlock(kw, m);
+    let _ = st.mutex_unlock(kw, m);
     assert_eq!(st.take_wakes(), vec![1]);
     // Thread 1 now owns the mutex again (the wait re-acquired it).
     st.set_current(3);
@@ -1148,7 +1187,7 @@ fn cond_signal_all_wakes_every_waiter() {
         st.set_current(t);
         st.mutex_lock(kw, m);
         st.cond_wait(kw, cv, 0);
-        st.mutex_unlock(kw, m); // no-op: wait already released it
+        let _ = st.mutex_unlock(kw, m); // no-op: wait already released it
     }
     st.set_current(3);
     st.cond_signal(kw, cv, true);
@@ -1157,7 +1196,7 @@ fn cond_signal_all_wakes_every_waiter() {
     // it and is woken when the first unlocks.
     assert_eq!(st.take_wakes(), vec![1]);
     st.set_current(1);
-    st.mutex_unlock(kw, m);
+    let _ = st.mutex_unlock(kw, m);
     assert_eq!(st.take_wakes(), vec![2]);
 }
 

@@ -152,11 +152,15 @@ pub(super) fn unlock_mutex(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, coun
         SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID as i32
     } else if count < 1 {
         SCE_KERNEL_ERROR_ILLEGAL_COUNT as i32
-    } else {
-        if st.is_preemptive() {
-            tracing::trace!(target: "vitaslop::sema", id, thread = st.current_thread(), "mutex unlock");
-            st.mutex_unlock_count(ctx, id, count);
+    } else if st.is_preemptive() {
+        tracing::trace!(target: "vitaslop::sema", id, thread = st.current_thread(), "mutex unlock");
+        // Ownership is only tracked preemptively; the single-thread model
+        // keeps its unconditional success below.
+        match st.mutex_unlock_count(ctx, id, count) {
+            Ok(()) => 0,
+            Err(code) => code as i32,
         }
+    } else {
         0
     }
 }

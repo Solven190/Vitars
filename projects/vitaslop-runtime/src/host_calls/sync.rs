@@ -21,6 +21,13 @@ const SCE_KERNEL_ERROR_WAIT_DELETE_LW_MUTEX: u32 = 0x8002_81C2;
 /// because the cond was deleted.
 const SCE_KERNEL_ERROR_WAIT_DELETE_LW_COND: u32 = 0x8002_81C3;
 
+/// Unlock refusal codes (`psp2/kernel/error.h`): releasing a mutex the caller
+/// does not own, and releasing more levels than the owner holds.
+pub(super) const SCE_KERNEL_ERROR_MUTEX_UNLOCK_UDF: u32 = 0x8002_8144;
+pub(super) const SCE_KERNEL_ERROR_MUTEX_NOT_OWNED: u32 = 0x8002_8146;
+pub(super) const SCE_KERNEL_ERROR_LW_MUTEX_UNLOCK_UDF: u32 = 0x8002_8184;
+pub(super) const SCE_KERNEL_ERROR_LW_MUTEX_NOT_OWNED: u32 = 0x8002_8186;
+
 /// What a sync operation needs from the scheduler: the clock, the calling thread, and the
 /// queues a release feeds. Built per call by `sched!` from `VitaState`'s fields - borrows only,
 /// so building one costs a few pointer copies.
@@ -678,17 +685,26 @@ impl SyncObjects {
         matches!(self.mutex_owner(w, uid), Some(o) if o != cur)
     }
 
+    /// Release `count` levels of `uid` for the current thread. `Err` is the
+    /// kernel refusal code when the caller does not own it or asks to release
+    /// more than it holds; the state is then untouched.
     pub(super) fn mutex_unlock(
         &mut self,
         cx: &mut Sched,
         w: &mut dyn GuestWords,
         uid: i32,
         count: i32,
-    ) {
+    ) -> Result<(), u32> {
         use crate::vita::kmutex;
         let mut wake = None;
         let in_table = self.mutex_in_table(w, uid);
         if self.mutexes.iter().any(|m| m.uid == uid) {
+            if self.mutex_owner(w, uid) != Some(cx.current) {
+                return Err(SCE_KERNEL_ERROR_MUTEX_NOT_OWNED);
+            }
+            if count > self.mutex_depth(w, uid) {
+                return Err(SCE_KERNEL_ERROR_MUTEX_UNLOCK_UDF);
+            }
             let remaining = if in_table {
                 let n = (kmutex::count(w, self.mutex_table, uid) - count).max(0);
                 kmutex::set_count(w, self.mutex_table, uid, n);
@@ -742,6 +758,7 @@ impl SyncObjects {
             tracing::trace!(target: "vitaslop::sema", id = uid, thread = next, "mutex GRANTED on wake");
             wake!(cx, next);
         }
+        Ok(())
     }
 
     /// Acquire mutex `uid` on behalf of thread `thid` (not the current thread).
@@ -1116,14 +1133,29 @@ impl SyncObjects {
         }
     }
 
+    /// Release `count` levels of the lightweight mutex at `work` for the
+    /// current thread, with the same refusal codes as the kernel family.
     pub(super) fn lwmutex_unlock(
         &mut self,
         cx: &mut Sched,
         w: &mut dyn GuestWords,
         work: u32,
         count: i32,
-    ) {
+    ) -> Result<(), u32> {
         let held = lwwork::count(w, work);
+        if held != 0 && lwwork::owner(w, work) != cx.current {
+            return Err(SCE_KERNEL_ERROR_LW_MUTEX_NOT_OWNED);
+        }
+        if count as u32 > held {
+            // A free mutex is not owned by the caller either; the kernel
+            // spells that NOT_OWNED, reserving UNLOCK_UDF for an owner
+            // releasing past its own depth.
+            return Err(if held == 0 {
+                SCE_KERNEL_ERROR_LW_MUTEX_NOT_OWNED
+            } else {
+                SCE_KERNEL_ERROR_LW_MUTEX_UNLOCK_UDF
+            });
+        }
         if held == 0 {
             // An unlock with nothing held. The old host-side record silently ignored this
             // and so does this, but say so: it is either a title bug or a mutex we failed
@@ -1134,13 +1166,13 @@ impl SyncObjects {
                 thread = format_args!("{:#x}", cx.current),
                 "sceKernelUnlockLwMutex on a mutex nothing holds"
             );
-            return;
+            return Ok(());
         }
         let remaining = held.saturating_sub(count as u32);
         if remaining != 0 {
             let queued = self.lwmutex_queued(work);
             lwwork::set_held(w, work, remaining, queued);
-            return;
+            return Ok(());
         }
         // Fully released. Hand it straight to the next parked thread rather than freeing
         // it - a woken waiter that had to race for it could lose to a barging inline take
@@ -1161,6 +1193,7 @@ impl SyncObjects {
             }
             None => lwwork::release(w, work),
         }
+        Ok(())
     }
 
     /// Destroy the lightweight mutex at `work`: clear its identity stamp, drop
@@ -1268,7 +1301,7 @@ impl SyncObjects {
         let Some(mutex) = self.conds.iter().find(|c| c.uid == uid).map(|c| c.mutex) else {
             return;
         };
-        self.mutex_unlock(cx, w, mutex, 1);
+        let _ = self.mutex_unlock(cx, w, mutex, 1);
         let cur = cx.current;
         if let Some(c) = self.conds.iter_mut().find(|c| c.uid == uid) {
             c.waiters.push(CondWaiter {
@@ -1353,7 +1386,7 @@ impl SyncObjects {
         let Some(mutex_work) = self.lwcond_mutex_of(work) else {
             return false;
         };
-        self.lwmutex_unlock(cx, w, mutex_work, 1);
+        let _ = self.lwmutex_unlock(cx, w, mutex_work, 1);
         self.lwcond_waiters.push((cx.current, work, deadline));
         true
     }

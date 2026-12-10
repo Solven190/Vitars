@@ -219,12 +219,17 @@ impl VitaState {
 
     /// Unlock mutex `uid`. When the recursion count reaches zero, hand ownership to
     /// the next parked waiter (FIFO) and wake it.
-    pub fn mutex_unlock(&mut self, w: &mut dyn GuestWords, uid: i32) {
+    pub fn mutex_unlock(&mut self, w: &mut dyn GuestWords, uid: i32) -> Result<(), u32> {
         self.mutex_unlock_count(w, uid, 1)
     }
 
     /// [`mutex_unlock`](Self::mutex_unlock) releasing `count` levels at once.
-    pub fn mutex_unlock_count(&mut self, w: &mut dyn GuestWords, uid: i32, count: i32) {
+    pub fn mutex_unlock_count(
+        &mut self,
+        w: &mut dyn GuestWords,
+        uid: i32,
+        count: i32,
+    ) -> Result<(), u32> {
         let mut cx = sched!(self);
         self.sync.mutex_unlock(&mut cx, w, uid, count)
     }
@@ -392,12 +397,17 @@ impl VitaState {
 
     /// Unlock the lightweight mutex at `work`. On full release, hand ownership to the
     /// next parked waiter (FIFO) and wake it.
-    pub fn lwmutex_unlock(&mut self, w: &mut dyn GuestWords, work: u32) {
+    pub fn lwmutex_unlock(&mut self, w: &mut dyn GuestWords, work: u32) -> Result<(), u32> {
         self.lwmutex_unlock_count(w, work, 1)
     }
 
     /// [`lwmutex_unlock`](Self::lwmutex_unlock) releasing `count` levels at once.
-    pub fn lwmutex_unlock_count(&mut self, w: &mut dyn GuestWords, work: u32, count: i32) {
+    pub fn lwmutex_unlock_count(
+        &mut self,
+        w: &mut dyn GuestWords,
+        work: u32,
+        count: i32,
+    ) -> Result<(), u32> {
         let mut cx = sched!(self);
         self.sync.lwmutex_unlock(&mut cx, w, work, count)
     }

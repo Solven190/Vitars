@@ -499,8 +499,10 @@ pub(super) fn unlock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
         n = ctx.arg(1),
         "lwmutex unlock (host path)"
     );
-    st.lwmutex_unlock_count(ctx, work, count);
-    ctx.ret(0);
+    match st.lwmutex_unlock_count(ctx, work, count) {
+        Ok(()) => ctx.ret(0),
+        Err(code) => ctx.ret(code),
+    }
 }
 
 /// int sceKernelDeleteLwMutex(SceKernelLwMutexWork *pWork): clear the work area's
