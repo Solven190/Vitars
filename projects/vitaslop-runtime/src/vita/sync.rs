@@ -1585,6 +1585,25 @@ pub(super) fn get_timer_base(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, ou
     }
 }
 
+/// int sceKernelCancelTimer(SceUID timerId, SceUInt32 *numWaitThreads)
+///
+/// Disarms a timer event and cancels waits on the timer. No event can be armed
+/// (`sceKernelSetTimerEvent` is unhandled) and no wait on a timer exists, so a
+/// live timer truthfully reports zero canceled waits and keeps counting; the
+/// count pointer is optional. An unknown uid is refused and writes nothing.
+#[hostcall]
+pub(super) fn cancel_timer(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, out: Ptr) -> i32 {
+    match st.timer_time_us(id) {
+        Some(_) => {
+            if out.addr() != 0 {
+                ctx.write_u32(out.addr(), 0);
+            }
+            0
+        }
+        None => uid_not_found(st, id, "sceKernelCancelTimer"),
+    }
+}
+
 /// SceUInt64 sceKernelGetTimerTimeWide(SceUID timerId)
 ///
 /// The same count as `sceKernelGetTimerTime`, RETURNED in r0:r1 (a 64-bit return, which
@@ -2847,6 +2866,65 @@ mod timer_info_tests {
             "a deleted timer is unknown again"
         );
         assert_eq!(wide(&bytes), 42);
+    }
+
+    #[test]
+    fn cancel_reports_no_waits_and_keeps_counting() {
+        fn cancel(bytes: &mut [u8], st: &mut VitaState, id: u32, addr: u32) -> u32 {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            (regs[0], regs[1]) = (id, addr);
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            cancel_timer(&mut ctx, st);
+            regs[0]
+        }
+        let word =
+            |b: &[u8]| u32::from_le_bytes(b[INFO as usize..INFO as usize + 4].try_into().unwrap());
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let timer = st.create_timer("t", 0);
+        let sema = st.create_sema("s", 0, 0, 1);
+        let mut bytes = vec![0xffu8; 0x4000];
+
+        // First call through dispatch with the raw NID: unhandled before this batch.
+        {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            (regs[0], regs[1]) = (timer as u32, INFO);
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert!(matches!(
+                super::super::dispatch(0, 0x9CCF_768C, &mut ctx, &mut st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(regs[0], 0);
+        }
+        assert_eq!(word(&bytes), 0, "no waits exist to cancel");
+
+        // Cancel does not stop the count, and the count pointer is optional.
+        assert_eq!(st.timer_start(timer), Some(false));
+        st.charge_cpu_quantum(5_000);
+        assert_eq!(cancel(&mut bytes, &mut st, timer as u32, 0), 0);
+        st.charge_cpu_quantum(2_000);
+        assert_eq!(st.timer_time_us(timer), Some(7_000), "still counting");
+        assert_eq!(st.timer_stop(timer), Some(true));
+
+        for id in [0x7777, sema as u32] {
+            bytes[INFO as usize..INFO as usize + 4].copy_from_slice(&42u32.to_le_bytes());
+            assert_eq!(
+                cancel(&mut bytes, &mut st, id, INFO),
+                SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID
+            );
+            assert_eq!(word(&bytes), 42, "refusal writes nothing");
+        }
+        assert!(st.timer_delete(timer));
+        bytes[INFO as usize..INFO as usize + 4].copy_from_slice(&42u32.to_le_bytes());
+        assert_eq!(
+            cancel(&mut bytes, &mut st, timer as u32, INFO),
+            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID,
+            "a deleted timer is unknown again"
+        );
+        assert_eq!(word(&bytes), 42);
     }
 }
 
