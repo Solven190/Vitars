@@ -4341,18 +4341,23 @@ fn lower_effects(inst: &Instruction, addr: u32, in_it: bool) -> Result<Vec<Stmt>
         VMRS => {
             // `vmrs APSR_nzcv, fpscr` (Rt == 15) moves the FP flags into NZCV;
             // `vmrs Rt, fpscr` reads the FPSCR into a core register (we synthesize
-            // it from the tracked NZCV flags, other bits zero - rounding/exception
-            // state is not modeled, matching the fixed round-to-nearest engine).
+            // it from the tracked NZCV and QC flags, other bits zero - rounding and
+            // exception state is not modeled, matching the fixed round-to-nearest engine).
             match regnum(&ops[0]) {
                 Some(15) => out.push(Stmt::Vfp(VfpOp::MrsNzcv)),
                 Some(rt) => out.push(Stmt::Vfp(VfpOp::MrsFpscr { rt })),
                 None => return Err(Error::Unsupported { addr, opcode: inst.opcode }),
             }
         }
-        // `vmsr fpscr, Rt`: the only observable FPSCR state we model is the NZCV
-        // flags (set by vcmp, read back by vmrs), so writing rounding / flush-to-
-        // zero / exception control is a no-op on the fixed-mode engine.
-        VMSR => {}
+        // `vmsr fpscr, Rt`: update the modelled NZCV and QC status bits. Writes to
+        // other FP system registers, and FPSCR control/exception bits, remain no-ops
+        // on the fixed-mode engine.
+        VMSR => {
+            if matches!(ops[0], Operand::Imm(1)) {
+                let rt = regnum(&ops[1]).ok_or_else(err)?;
+                out.push(Stmt::Vfp(VfpOp::MsrFpscr { rt }));
+            }
+        }
         VCVT { to, from, .. } => {
             use VfpType::{F32, F64, S32, U32};
             match (to, from) {
@@ -5466,8 +5471,7 @@ fn neon_emittable(s: &NeonStmt) -> bool {
             }
         }
         // Per-lane variable shift is emitted lane-by-lane (over i64 for the 64-bit form - see
-        // `emit_shift_reg_64`), saturating included. FPSCR.QC is not modelled, as with the
-        // other saturating NEON forms.
+        // `emit_shift_reg_64`), saturating included.
         NeonStmt::ShiftReg { .. } => true,
         // The decoder gives no 64-bit element for vclz/vcls; refuse one rather than guess.
         NeonStmt::CountLeading { bits, .. } => *bits != 64,

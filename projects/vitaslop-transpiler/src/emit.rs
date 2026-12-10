@@ -2353,6 +2353,9 @@ const L_V128B: u32 = L_D64 + 2;
 /// first result register while the second is computed and written (a plain low-bank `neon_set`
 /// itself reuses `L_V128A`, so the staged result must live elsewhere).
 const L_V128C: u32 = L_D64 + 3;
+/// A fourth `v128` scratch, used to reduce a NEON saturation mask to FPSCR.QC
+/// without disturbing the operand/result staging in the first three.
+const L_V128D: u32 = L_D64 + 4;
 /// >>> THE LOW NEON BANK, HELD IN `v128` LOCALS ACROSS A RUN OF VECTOR STATEMENTS.
 ///
 /// Eight `v128` locals, one per low-bank quad Q0..Q7, following the scratch locals. See
@@ -2361,7 +2364,7 @@ const L_V128C: u32 = L_D64 + 3;
 /// vector operand there cost a GATHER of four globals and a result a SCATTER of four - and
 /// the hottest guest function in a retail racer's race is a straight-line NEON kernel that
 /// lives almost entirely in Q0..Q7.
-const L_NQ0: u32 = L_V128C + 1;
+const L_NQ0: u32 = L_V128D + 1;
 /// How many low-bank quads there are (Q0..Q7), and therefore how many cache locals.
 const NQ_COUNT: u32 = crate::abi::VFP_Q_HI_FIRST as u32;
 
@@ -2731,6 +2734,7 @@ fn state_exports(exports: &mut ExportSection, globals: u32) {
     for f in [abi::Flag::N, abi::Flag::Z, abi::Flag::C, abi::Flag::V] {
         exports.export(abi::fp_flag_export(f), ExportKind::Global, abi::fp_flag_global(f));
     }
+    exports.export(abi::FP_QC_EXPORT, ExportKind::Global, abi::fp_qc_global());
     // The guest-PC tracker, so the host can read the faulting block address on a trap
     // (zero unless `VITASLOP_TRACK_PC` is set at emit time; see `track_pc`).
     exports.export(abi::GUEST_PC_EXPORT, ExportKind::Global, GUEST_PC_GLOBAL);
@@ -2827,7 +2831,7 @@ fn module_globals(mirror_off: Option<u64>) -> Vec<(GlobalType, ConstExpr)> {
     let mut g = Vec::new();
     // Globals, in ABI order: 16 registers + 4 integer flags (i32), then the VFP/NEON
     // register file - 32 single-precision S registers (raw-bit i32) and 8 upper
-    // quad registers Q8..Q15 (v128) - then 4 FP condition flags (i32).
+    // quad registers Q8..Q15 (v128) - then 5 FP status flags (i32).
     g.extend((0..abi::GLOBAL_COUNT).map(|_| zero()));
     g.extend((0..abi::VFP_S_COUNT).map(|_| zero()));
     g.extend((0..abi::VFP_Q_HI_COUNT).map(|_| (v128_global, ConstExpr::v128_const(0))));
@@ -3294,7 +3298,7 @@ fn emit_reset() -> Function {
         f.instruction(&W::GlobalSet(g));
         g += 1;
     }
-    // The 4 FP condition flags.
+    // The 5 FP status flags.
     for _ in 0..abi::FP_FLAG_COUNT {
         zero_i32(&mut f, &mut g);
     }
@@ -3762,16 +3766,16 @@ fn emit_func(
 }
 
 /// The locals a guest function declares: `$bb` plus the i32 scratch temps used by flag
-/// computation, one i64 scratch (double-register split/merge), three v128 scratches (NEON
+/// computation, one i64 scratch (double-register split/merge), four v128 scratches (NEON
 /// quad staging), the optional CSR-guard snapshot, and finally - when this build promotes
 /// the register file - one i32 per core global.
 ///
 /// The promoted group goes LAST so every existing local index is unchanged, which is what
 /// lets an unpromoted build stay byte-identical.
 fn func_locals(promoted: u32) -> Vec<(u32, ValType)> {
-    // Three v128 scratches, then the eight low-bank NEON cache quads (`L_NQ0`..).
+    // Four v128 scratches, then the eight low-bank NEON cache quads (`L_NQ0`..).
     let mut locals =
-        vec![(L_I32_COUNT, ValType::I32), (1, ValType::I64), (3 + NQ_COUNT, ValType::V128)];
+        vec![(L_I32_COUNT, ValType::I32), (1, ValType::I64), (4 + NQ_COUNT, ValType::V128)];
     if guard_reg().is_some() {
         locals.push((1, ValType::I32)); // L_GUARD: pre-call snapshot for the CSR guard
     }
@@ -5961,7 +5965,8 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             }
         }
         MrsFpscr { rt } => {
-            // rt = (N<<31) | (Z<<30) | (C<<29) | (V<<28); other FPSCR bits zero.
+            // rt = (N<<31) | (Z<<30) | (C<<29) | (V<<28) | (QC<<27);
+            // other FPSCR bits zero.
             for (i, flag) in [abi::Flag::N, abi::Flag::Z, abi::Flag::C, abi::Flag::V].iter().enumerate() {
                 f.instruction(&W::GlobalGet(abi::fp_flag_global(*flag)));
                 f.instruction(&W::I32Const(31 - i as i32));
@@ -5970,7 +5975,27 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
                     f.instruction(&W::I32Or);
                 }
             }
+            f.instruction(&W::GlobalGet(abi::fp_qc_global()));
+            f.instruction(&W::I32Const(27));
+            f.instruction(&W::I32Shl);
+            f.instruction(&W::I32Or);
             f.instruction(&W::GlobalSet(abi::reg_global(*rt as usize)));
+        }
+        MsrFpscr { rt } => {
+            for (i, flag) in [abi::Flag::N, abi::Flag::Z, abi::Flag::C, abi::Flag::V].iter().enumerate() {
+                f.instruction(&W::GlobalGet(abi::reg_global(*rt as usize)));
+                f.instruction(&W::I32Const(31 - i as i32));
+                f.instruction(&W::I32ShrU);
+                f.instruction(&W::I32Const(1));
+                f.instruction(&W::I32And);
+                f.instruction(&W::GlobalSet(abi::fp_flag_global(*flag)));
+            }
+            f.instruction(&W::GlobalGet(abi::reg_global(*rt as usize)));
+            f.instruction(&W::I32Const(27));
+            f.instruction(&W::I32ShrU);
+            f.instruction(&W::I32Const(1));
+            f.instruction(&W::I32And);
+            f.instruction(&W::GlobalSet(abi::fp_qc_global()));
         }
         CvtToInt { rd, rm, signed } => {
             // Round toward zero, saturating (matches ARM vcvt.{s,u}32.f32).
@@ -6293,6 +6318,49 @@ fn emit_vfp_mem(
 // onto the wasm `extend_low` / `extmul_low` / `extadd_pairwise` primitives, which
 // widen the low 64 bits of a `v128` - exactly the NEON long/wide semantics.
 
+/// OR an i32 saturation condition on the stack into FPSCR.QC.
+fn emit_qc_or_i32(f: &mut Body) {
+    f.instruction(&W::GlobalGet(abi::fp_qc_global()));
+    f.instruction(&W::I32Or);
+    f.instruction(&W::GlobalSet(abi::fp_qc_global()));
+}
+
+/// OR a v128 saturation mask on the stack into FPSCR.QC.
+fn emit_qc_from_mask(f: &mut Body) {
+    f.instruction(&W::LocalTee(L_V128D));
+    f.instruction(&W::I64x2ExtractLane(0));
+    f.instruction(&W::LocalGet(L_V128D));
+    f.instruction(&W::I64x2ExtractLane(1));
+    f.instruction(&W::I64Or);
+    f.instruction(&W::I64Eqz);
+    f.instruction(&W::I32Eqz);
+    emit_qc_or_i32(f);
+}
+
+/// Set FPSCR.QC when any lane in `L_V128A` lies outside the destination range of
+/// a saturating narrow from `2 * esize` bits to `esize` bits (esize 8 or 16).
+fn emit_qc_narrow_range(f: &mut Body, esize: u8, src_signed: bool, dst_signed: bool) {
+    let wide = esize * 2;
+    let (lo, hi): (i32, i32) = if dst_signed {
+        (-(1i32 << (esize - 1)), (1i32 << (esize - 1)) - 1)
+    } else {
+        (0, (1i32 << esize) - 1)
+    };
+    let splat = if esize == 8 { W::I16x8Splat } else { W::I32x4Splat };
+    f.instruction(&W::LocalGet(L_V128A));
+    f.instruction(&W::I32Const(hi));
+    f.instruction(&splat);
+    f.instruction(&simd_cmp_gt(wide, src_signed));
+    if src_signed {
+        f.instruction(&W::I32Const(lo));
+        f.instruction(&splat);
+        f.instruction(&W::LocalGet(L_V128A));
+        f.instruction(&simd_cmp_gt(wide, true));
+        f.instruction(&W::V128Or);
+    }
+    emit_qc_from_mask(f);
+}
+
 /// The value a saturating left shift (`vqshl`) clamps to, for the lane in `L_T1`:
 /// the lane maximum, the lane minimum for a negative
 /// signed lane - `(x >> 31) ^ max` - and 0 for a zero lane, which a shift by the lane
@@ -6384,6 +6452,10 @@ fn emit_shift_reg_64(
             f.instruction(&W::I32GeS);
             f.instruction(&W::If(BlockType::Result(ValType::I64)));
             if sat {
+                f.instruction(&W::LocalGet(L_D64));
+                f.instruction(&W::I64Eqz);
+                f.instruction(&W::I32Eqz);
+                emit_qc_or_i32(f);
                 emit_sat_clamp_i64(f, signed);
             } else {
                 f.instruction(&W::I64Const(0));
@@ -6406,6 +6478,8 @@ fn emit_shift_reg_64(
                 f.instruction(&W::LocalGet(L_D64));
                 f.instruction(&W::I64Ne);
                 f.instruction(&W::If(BlockType::Result(ValType::I64)));
+                f.instruction(&W::I32Const(1));
+                emit_qc_or_i32(f);
                 emit_sat_clamp_i64(f, signed);
                 f.instruction(&W::Else);
                 shifted(f);
@@ -6463,6 +6537,16 @@ fn emit_narrow_sat_64_to_32(f: &mut Body, src_signed: bool, dst_signed: bool) {
         f.instruction(&W::LocalGet(L_V128A));
         f.instruction(&W::I64x2ExtractLane(k));
         f.instruction(&W::LocalSet(L_D64));
+        f.instruction(&W::LocalGet(L_D64));
+        f.instruction(&W::I64Const(hi));
+        f.instruction(&if src_signed { W::I64GtS } else { W::I64GtU });
+        emit_qc_or_i32(f);
+        if src_signed {
+            f.instruction(&W::LocalGet(L_D64));
+            f.instruction(&W::I64Const(lo));
+            f.instruction(&W::I64LtS);
+            emit_qc_or_i32(f);
+        }
         // Above the destination maximum, in the source's own reading.
         f.instruction(&W::LocalGet(L_D64));
         f.instruction(&W::I64Const(hi));
@@ -7120,6 +7204,17 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
                             f.instruction(&W::LocalGet(L_V128A));
                             f.instruction(&W::LocalGet(L_V128B));
                             f.instruction(&W::V128Not);
+                            f.instruction(&W::I32x4GtU);
+                        } else {
+                            f.instruction(&W::LocalGet(L_V128B));
+                            f.instruction(&W::LocalGet(L_V128A));
+                            f.instruction(&W::I32x4GtU);
+                        }
+                        emit_qc_from_mask(f);
+                        if add {
+                            f.instruction(&W::LocalGet(L_V128A));
+                            f.instruction(&W::LocalGet(L_V128B));
+                            f.instruction(&W::V128Not);
                             f.instruction(&W::I32x4MinU);
                             f.instruction(&W::LocalGet(L_V128B));
                             f.instruction(&W::I32x4Add);
@@ -7138,6 +7233,25 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
                         f.instruction(&W::LocalGet(L_V128B));
                         f.instruction(&if add { W::I32x4Add } else { W::I32x4Sub });
                         f.instruction(&W::LocalSet(L_V128C));
+                        if add {
+                            f.instruction(&W::LocalGet(L_V128A));
+                            f.instruction(&W::LocalGet(L_V128C));
+                            f.instruction(&W::V128Xor);
+                            f.instruction(&W::LocalGet(L_V128B));
+                            f.instruction(&W::LocalGet(L_V128C));
+                            f.instruction(&W::V128Xor);
+                        } else {
+                            f.instruction(&W::LocalGet(L_V128A));
+                            f.instruction(&W::LocalGet(L_V128B));
+                            f.instruction(&W::V128Xor);
+                            f.instruction(&W::LocalGet(L_V128A));
+                            f.instruction(&W::LocalGet(L_V128C));
+                            f.instruction(&W::V128Xor);
+                        }
+                        f.instruction(&W::V128And);
+                        f.instruction(&W::I32Const(31));
+                        f.instruction(&W::I32x4ShrS);
+                        emit_qc_from_mask(f);
                         // sat = (a >>s 31) ^ 0x7fffffff
                         f.instruction(&W::LocalGet(L_V128A));
                         f.instruction(&W::I32Const(31));
@@ -7185,6 +7299,44 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
                     f.instruction(&W::LocalGet(L_V128B));
                     f.instruction(&if add { W::I64x2Add } else { W::I64x2Sub });
                     f.instruction(&W::LocalSet(L_V128C));
+                    if ty.signed {
+                        if add {
+                            f.instruction(&W::LocalGet(L_V128A));
+                            f.instruction(&W::LocalGet(L_V128C));
+                            f.instruction(&W::V128Xor);
+                            f.instruction(&W::LocalGet(L_V128B));
+                            f.instruction(&W::LocalGet(L_V128C));
+                            f.instruction(&W::V128Xor);
+                        } else {
+                            f.instruction(&W::LocalGet(L_V128A));
+                            f.instruction(&W::LocalGet(L_V128B));
+                            f.instruction(&W::V128Xor);
+                            f.instruction(&W::LocalGet(L_V128A));
+                            f.instruction(&W::LocalGet(L_V128C));
+                            f.instruction(&W::V128Xor);
+                        }
+                        f.instruction(&W::V128And);
+                        f.instruction(&W::I32Const(63));
+                        f.instruction(&W::I64x2ShrS);
+                        emit_qc_from_mask(f);
+                    } else {
+                        let flip = |f: &mut Body, local: u32| {
+                            f.instruction(&W::LocalGet(local));
+                            f.instruction(&W::V128Const(i128::from_le_bytes(
+                                [0, 0, 0, 0, 0, 0, 0, 0x80].repeat(2).try_into().expect("16 bytes"),
+                            )));
+                            f.instruction(&W::V128Xor);
+                        };
+                        if add {
+                            flip(f, L_V128C);
+                            flip(f, L_V128A);
+                        } else {
+                            flip(f, L_V128A);
+                            flip(f, L_V128B);
+                        }
+                        f.instruction(&W::I64x2LtS);
+                        emit_qc_from_mask(f);
+                    }
                     if ty.signed {
                         f.instruction(&W::LocalGet(L_V128A));
                         f.instruction(&W::I32Const(63));
@@ -7241,7 +7393,11 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
                     // wasm has the saturating add/sub directly for 8- and 16-bit lanes, in
                     // both signednesses; the 32-bit arm above builds what it does not have.
                     neon_get(f, *a);
+                    f.instruction(&W::LocalSet(L_V128A));
                     neon_get(f, *b);
+                    f.instruction(&W::LocalSet(L_V128B));
+                    f.instruction(&W::LocalGet(L_V128A));
+                    f.instruction(&W::LocalGet(L_V128B));
                     f.instruction(&match (matches!(bop, QAdd), ty.bits, ty.signed) {
                         (true, 8, true) => W::I8x16AddSatS,
                         (true, 8, false) => W::I8x16AddSatU,
@@ -7252,6 +7408,19 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
                         (false, _, true) => W::I16x8SubSatS,
                         (false, _, false) => W::I16x8SubSatU,
                     });
+                    f.instruction(&W::LocalSet(L_V128C));
+                    f.instruction(&W::LocalGet(L_V128C));
+                    f.instruction(&W::LocalGet(L_V128A));
+                    f.instruction(&W::LocalGet(L_V128B));
+                    f.instruction(&if matches!(bop, QAdd) {
+                        simd_add(ty.bits)
+                    } else {
+                        simd_sub(ty.bits)
+                    });
+                    f.instruction(&simd_cmp_eq(ty.bits));
+                    f.instruction(&W::V128Not);
+                    emit_qc_from_mask(f);
+                    f.instruction(&W::LocalGet(L_V128C));
                     neon_set(f, *dst);
                 }
                 HAdd | HSub | RHAdd => {
@@ -7838,6 +8007,10 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
                     f.instruction(&W::I32GeS);
                     f.instruction(&W::If(BlockType::Result(ValType::I32)));
                     if sat {
+                        f.instruction(&W::LocalGet(L_T1));
+                        f.instruction(&W::I32Eqz);
+                        f.instruction(&W::I32Eqz);
+                        emit_qc_or_i32(f);
                         emit_sat_clamp_i32(f, signed, w);
                     } else {
                         f.instruction(&W::I32Const(0));
@@ -7869,6 +8042,8 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
                         f.instruction(&W::LocalGet(L_T1));
                         f.instruction(&W::I32Ne);
                         f.instruction(&W::If(BlockType::Result(ValType::I32)));
+                        f.instruction(&W::I32Const(1));
+                        emit_qc_or_i32(f);
                         emit_sat_clamp_i32(f, signed, w);
                         f.instruction(&W::Else);
                         f.instruction(&W::LocalGet(L_T3));
@@ -7944,6 +8119,11 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
                 f.instruction(&simd_add(wide));
             }
             f.instruction(&W::LocalSet(L_V128A));
+            if let Some((s_signed, d_signed)) = sat
+                && *esize != 32
+            {
+                emit_qc_narrow_range(f, *esize, *s_signed, *d_signed);
+            }
             match sat {
                 None => {
                     // Truncating: a pure byte gather of each lane's low `esize` bits into
@@ -8066,6 +8246,10 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
             let max = min - 1;
             neon_get(f, *src);
             f.instruction(&W::LocalSet(L_V128A));
+            f.instruction(&W::LocalGet(L_V128A));
+            f.instruction(&W::V128Const(splat_lane_mask(bits, min)));
+            f.instruction(&simd_cmp_eq(bits));
+            emit_qc_from_mask(f);
             // `v128.bitselect` takes (whenSet, whenClear, mask), so MAX - the value the
             // clamped lanes want - has to be pushed FIRST, under the plain result.
             f.instruction(&W::V128Const(splat_lane_mask(bits, max)));
@@ -8174,18 +8358,20 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
             // clamped to the result's maximum first, after which every value is small and
             // positive and the signed reading agrees.
             neon_get(f, *src);
+            f.instruction(&W::LocalSet(L_V128A));
             if *esize == 32 {
-                f.instruction(&W::LocalSet(L_V128A));
                 emit_narrow_sat_64_to_32(f, *src_signed, *dst_signed);
                 neon_set(f, *dst);
             } else {
+            emit_qc_narrow_range(f, *esize, *src_signed, *dst_signed);
             if !src_signed {
                 let max = ((1u32 << *esize) - 1) as i32;
+                f.instruction(&W::LocalGet(L_V128A));
                 f.instruction(&W::I32Const(max));
                 f.instruction(&if *esize == 8 { W::I16x8Splat } else { W::I32x4Splat });
                 f.instruction(&if *esize == 8 { W::I16x8MinU } else { W::I32x4MinU });
+                f.instruction(&W::LocalSet(L_V128A));
             }
-            f.instruction(&W::LocalSet(L_V128A));
             f.instruction(&W::LocalGet(L_V128A));
             f.instruction(&W::LocalGet(L_V128A));
             f.instruction(&match (*esize, *dst_signed) {

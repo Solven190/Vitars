@@ -114,8 +114,9 @@ pub const fn flag_global(f: Flag) -> u32 {
 //   `emit::NqState`); the globals stay the architectural state wherever a host, the
 //   scheduler or another guest function can see it.
 //
-// Floating-point compare results (FPSCR N,Z,C,V) live in four more i32 globals;
-// `vmrs APSR_nzcv, fpscr` copies them into the integer condition flags.
+// Floating-point compare results (FPSCR N,Z,C,V) and the cumulative saturation
+// flag (FPSCR.QC) live in five more i32 globals; `vmrs APSR_nzcv, fpscr` copies
+// the compare flags into the integer condition flags.
 
 /// Number of single-precision VFP registers (S0..S31), stored as raw-bit i32.
 pub const VFP_S_COUNT: usize = 32;
@@ -125,8 +126,8 @@ pub const VFP_D_HI_FIRST: usize = 16;
 pub const VFP_Q_HI_FIRST: usize = 8;
 /// Number of upper quad registers (Q8..Q15), stored as `v128` globals.
 pub const VFP_Q_HI_COUNT: usize = 8;
-/// Number of floating-point condition-flag globals (FPSCR N,Z,C,V).
-pub const FP_FLAG_COUNT: usize = 4;
+/// Number of floating-point status-flag globals (FPSCR N,Z,C,V,QC).
+pub const FP_FLAG_COUNT: usize = 5;
 
 /// Base global index of the register + integer-flag block (r0..r15, nf..vf).
 const CORE_GLOBALS: u32 = REG_COUNT as u32 + FLAG_COUNT as u32;
@@ -145,6 +146,14 @@ pub const fn vfp_qhi_global(q: u8) -> u32 {
 pub const fn fp_flag_global(f: Flag) -> u32 {
     CORE_GLOBALS + VFP_S_COUNT as u32 + VFP_Q_HI_COUNT as u32 + f as u32
 }
+
+/// WASM global index of FPSCR.QC, the cumulative Advanced SIMD saturation flag.
+pub const fn fp_qc_global() -> u32 {
+    CORE_GLOBALS + VFP_S_COUNT as u32 + VFP_Q_HI_COUNT as u32 + 4
+}
+
+/// Export name of FPSCR.QC.
+pub const FP_QC_EXPORT: &str = "fpqc";
 
 /// Total number of registers + integer flags (the i32-only core block, exported
 /// under their `r*`/`nf`.. names and seeded/read by the host).

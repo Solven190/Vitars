@@ -261,3 +261,66 @@ fn vqshrn_64_to_32_shifts_then_clamps() {
     // vqrshrn.s64 d2, q0, #1: the rounding bit rounds 3>>1 up to 2.
     assert_eq!(neon64(0xefbf, 0x2950, 3, 5), pack32([2, 3]));
 }
+
+/// Run one Thumb NEON instruction, then `vmrs r0, fpscr; bx lr`, returning FPSCR.
+fn fpscr_after_neon64(hw1: u16, hw2: u16, lo: u64, hi: u64) -> u32 {
+    let code: Vec<u8> = [hw1, hw2, 0xeef1u16, 0x0a10, 0x4770]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+    let abi = HostAbi::default();
+    let mut vm = Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    for (n, w) in [lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32].iter().enumerate() {
+        vm.set_s(n as u8, f32::from_bits(*w));
+    }
+    vm.call(BASE).expect("run");
+    vm.get_reg(0)
+}
+
+#[test]
+fn fpscr_qc_tracks_saturation_and_write_clears_it() {
+    const QC: u32 = 1 << 27;
+    let max = i64::MAX as u64;
+    // vqadd.s64 landing exactly on the maximum does not saturate; one past it does.
+    assert_eq!(fpscr_after_neon64(0xef30, 0x2011, max - 1, 1) & QC, 0);
+    assert_eq!(fpscr_after_neon64(0xef30, 0x2011, max, 1) & QC, QC);
+    // Ordinary signed 32/64-bit add/sub results do not saturate: only the sign bit
+    // of their overflow-test mask signals saturation, not its low bits.
+    assert_eq!(fpscr_after_neon64(0xef20, 0x2011, pack32([5, 5]), pack32([3, 3])) & QC, 0);
+    assert_eq!(fpscr_after_neon64(0xef20, 0x2211, pack32([5, 5]), pack32([3, 3])) & QC, 0);
+    assert_eq!(fpscr_after_neon64(0xef30, 0x2011, 5, 3) & QC, 0);
+    assert_eq!(fpscr_after_neon64(0xef30, 0x2211, 5, 3) & QC, 0);
+    // vqadd.s8 saturation in a narrow lane sets it too.
+    assert_eq!(fpscr_after_neon64(0xef00, 0x2011, 127, 1) & QC, QC);
+    // vqmovn.s64 exact i32 bounds do not saturate; a clamped lane does.
+    assert_eq!(
+        fpscr_after_neon64(0xffba, 0x2280, i64::from(i32::MAX) as u64, i64::from(i32::MIN) as u64)
+            & QC,
+        0
+    );
+    assert_eq!(fpscr_after_neon64(0xffba, 0x2280, 0x1_0000_0000, 0) & QC, QC);
+
+    // Saturate, run a non-saturating vqadd (QC is sticky), clear FPSCR from r1 = 0,
+    // then read it back. A second sequence writes NZCV+QC and reads the same bits.
+    for (seed, want) in [(0u32, 0u32), (0xf800_0000, 0xf800_0000)] {
+        let code: Vec<u8> = [
+            0xef30u16, 0x2011, // vqadd.s64 d2, d0, d1 (saturates for the seeds below)
+            0xef33, 0x2013, // vqadd.s64 d2, d3, d3 (zero; QC is sticky)
+            0xeee1, 0x1a10, // vmsr fpscr, r1
+            0xeef1, 0x0a10, // vmrs r0, fpscr
+            0x4770,
+        ]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_s(0, f32::from_bits(max as u32));
+        vm.set_s(1, f32::from_bits((max >> 32) as u32));
+        vm.set_s(2, f32::from_bits(1));
+        vm.set_reg(1, seed);
+        vm.call(BASE).expect("run");
+        assert_eq!(vm.get_reg(0), want);
+    }
+}

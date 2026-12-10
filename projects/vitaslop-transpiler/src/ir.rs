@@ -489,8 +489,11 @@ pub enum VfpOp {
     /// Copy FP condition flags into the integer NZCV flags (`vmrs APSR_nzcv`).
     MrsNzcv,
     /// Read the FPSCR into core register `rt` (`vmrs Rt, fpscr`): reconstruct the
-    /// NZCV bits [31:28] from the FP flags; all other bits read as zero.
+    /// NZCV bits [31:28] and QC bit [27] from the FP flags; other bits read as zero.
     MrsFpscr { rt: u8 },
+    /// Write the modelled FPSCR status bits (N,Z,C,V,QC) from core register `rt`
+    /// (`vmsr fpscr, Rt`); control and exception bits remain unmodelled.
+    MsrFpscr { rt: u8 },
     /// Convert f32 in `rm` to a 32-bit integer in `rd` (round toward zero,
     /// saturating), signed or unsigned (vcvt.s32/u32.f32).
     CvtToInt { rd: u8, rm: u8, signed: bool },
