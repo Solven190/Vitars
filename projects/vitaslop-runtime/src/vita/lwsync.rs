@@ -293,9 +293,48 @@ pub(super) fn create_lw_cond(ctx: &mut GuestCtx, st: &mut VitaState) {
     // Resolve a possibly-copied mutex work area to its canonical mutex, so
     // the binding names the same object lock/unlock/delete operate on.
     let mutex_work = resolve_mutex(ctx, st, ctx.arg(3));
+    let name = if ctx.arg(1) != 0 {
+        ctx.read_cstr(ctx.arg(1), 31)
+    } else {
+        String::new()
+    };
     st.lwcond_bind_mutex(cond_work, mutex_work);
+    st.lwcond_set_meta(cond_work, name, ctx.arg(2));
     ctx.write_bytes(cond_work, &[0u8; LW_COND_WORK_SIZE]);
     ctx.write_u32(cond_work, cond_work);
+    ctx.ret(0);
+}
+
+/// int sceKernelGetLwCondInfo(SceKernelLwCondWork *pWork, SceKernelLwCondInfo *pInfo)
+///
+/// `SceKernelLwCondInfo` (0x38 bytes): size, lwcond_id, name[0x20], attr, work, lwmutex,
+/// num_wait_threads. The id of a lightweight cond here is its canonical work address
+/// (the identity stamped in the work area), as for the lightweight mutex info.
+pub(super) fn get_lw_cond_info(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let work = ctx.arg(0);
+    let info = ctx.arg(1);
+    let Some(canonical) = resolve_cond(ctx, st, work) else {
+        ctx.ret(ERR_UNKNOWN_LW_COND_ID);
+        return;
+    };
+    let Some((name, attr, mutex_work, waiting)) = st.lwcond_info(canonical) else {
+        ctx.ret(ERR_UNKNOWN_LW_COND_ID);
+        return;
+    };
+    if info == 0 {
+        ctx.ret(ERR_UNKNOWN_LW_COND_ID);
+        return;
+    }
+    let mut name_buf = [0u8; 32];
+    let n = name.len().min(31);
+    name_buf[..n].copy_from_slice(&name.as_bytes()[..n]);
+    ctx.write_u32(info, 0x38);
+    ctx.write_u32(info + 0x04, canonical);
+    ctx.write_bytes(info + 0x08, &name_buf);
+    ctx.write_u32(info + 0x28, attr);
+    ctx.write_u32(info + 0x2c, canonical);
+    ctx.write_u32(info + 0x30, mutex_work);
+    ctx.write_u32(info + 0x34, waiting as u32);
     ctx.ret(0);
 }
 
@@ -949,6 +988,81 @@ mod tests {
             assert_eq!(ctx.regs[0], 0);
             ctx.regs[0] = COND;
             signal_lw_cond(ctx, st, true);
+            assert_eq!(
+                ctx.regs[0], ERR_UNKNOWN_LW_COND_ID,
+                "a deleted cond is unknown again"
+            );
+        });
+    }
+
+    /// `sceKernelGetLwCondInfo` reports the creation name/attr, the bound mutex and the
+    /// live waiter count; unknown, null-info and deleted conds are refused.
+    #[test]
+    fn lwcond_info_reports_live_fields_and_refuses_unknown() {
+        const COND: u32 = 0x820;
+        const COPY: u32 = 0x840;
+        const NAME: u32 = 0x900;
+        const INFO: u32 = 0x1000;
+        with(|ctx, st| {
+            st.set_current(3);
+            create(ctx, st, WORK);
+            ctx.write_bytes(NAME, b"12345678901234567890123456789012345\0");
+            ctx.regs[0] = COND;
+            ctx.regs[1] = NAME;
+            ctx.regs[2] = 0x2002;
+            ctx.regs[3] = WORK;
+            create_lw_cond(ctx, st);
+            // Park one waiter: hold the bound mutex, then wait on the cond.
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 1;
+            assert!(matches!(lock_lw_mutex(ctx, st), SvcOutcome::Continue));
+            ctx.regs[0] = COND;
+            ctx.regs[1] = 0;
+            assert!(matches!(wait_lw_cond(ctx, st), SvcOutcome::Block));
+
+            ctx.write_u32(INFO + 0x38, 0xdead_beef);
+            ctx.regs[0] = COND;
+            ctx.regs[1] = INFO;
+            assert!(matches!(
+                super::super::dispatch(0, 0xE4DF_36A0, ctx, st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(INFO), 0x38, "size");
+            assert_eq!(ctx.read_u32(INFO + 0x04), COND, "lwcond_id");
+            assert_eq!(
+                ctx.read_cstr(INFO + 0x08, 32),
+                "1234567890123456789012345678901",
+                "name truncated to 31 bytes"
+            );
+            assert_eq!(ctx.read_u32(INFO + 0x24) >> 24, 0, "name NUL-terminated");
+            assert_eq!(ctx.read_u32(INFO + 0x28), 0x2002, "attr");
+            assert_eq!(ctx.read_u32(INFO + 0x2c), COND, "work");
+            assert_eq!(ctx.read_u32(INFO + 0x30), WORK, "lwmutex");
+            assert_eq!(ctx.read_u32(INFO + 0x34), 1, "num_wait_threads");
+            assert_eq!(ctx.read_u32(INFO + 0x38), 0xdead_beef, "nothing past the struct");
+
+            // A byte copy resolves to the canonical cond.
+            ctx.write_u32(COPY, COND);
+            ctx.regs[0] = COPY;
+            ctx.regs[1] = INFO;
+            get_lw_cond_info(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(INFO + 0x04), COND);
+
+            for (work, info) in [(0x7777, INFO), (COND, 0)] {
+                ctx.regs[0] = work;
+                ctx.regs[1] = info;
+                get_lw_cond_info(ctx, st);
+                assert_eq!(ctx.regs[0], ERR_UNKNOWN_LW_COND_ID);
+            }
+
+            ctx.regs[0] = COND;
+            delete_lw_cond(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            ctx.regs[0] = COND;
+            ctx.regs[1] = INFO;
+            get_lw_cond_info(ctx, st);
             assert_eq!(
                 ctx.regs[0], ERR_UNKNOWN_LW_COND_ID,
                 "a deleted cond is unknown again"

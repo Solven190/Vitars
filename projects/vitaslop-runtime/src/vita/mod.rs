@@ -1649,6 +1649,7 @@ fn dispatch_inner(
         }
         lw_nid::DELETE_LW_MUTEX => cont!(lwsync::delete_lw_mutex(ctx, st)),
         lw_nid::DELETE_LW_COND => cont!(lwsync::delete_lw_cond(ctx, st)),
+        lw_nid::GET_LW_COND_INFO => cont!(lwsync::get_lw_cond_info(ctx, st)),
 
         // --- sync: heavyweight mutex / sema / cond / event flag -----------------
         sync_nid::CREATE_MUTEX => cont!(sync::create_mutex(ctx, st)),

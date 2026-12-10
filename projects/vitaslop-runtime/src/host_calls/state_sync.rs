@@ -526,6 +526,15 @@ impl VitaState {
         self.sync.lwcond_bind_mutex(cond_work, mutex_work)
     }
 
+    pub fn lwcond_set_meta(&mut self, cond_work: u32, name: String, attr: u32) {
+        self.sync.lwcond_set_meta(cond_work, name, attr)
+    }
+
+    /// `(name, attr, bound mutex work, live waiter count)` for `sceKernelGetLwCondInfo`.
+    pub fn lwcond_info(&self, cond_work: u32) -> Option<(String, u32, u32, usize)> {
+        self.sync.lwcond_info(cond_work)
+    }
+
     /// Whether `cond_work` is a lightweight cond we recorded at `sceKernelCreateLwCond`
     /// (every created cond binds a mutex, so a recorded binding is its existence).
     #[inline]

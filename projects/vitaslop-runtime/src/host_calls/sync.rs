@@ -325,6 +325,9 @@ pub(super) struct SyncObjects {
     /// thread runs - exactly like the heavyweight cond/mutex pair. Without it a thread
     /// would hold the mutex across the wait and deadlock any thread that then locks it.
     lwcond_mutex: Vec<(u32, u32)>,
+    /// Each lightweight cond's creation `(name, attr)`, for `sceKernelGetLwCondInfo`.
+    /// Kept beside `lwcond_mutex` so no wait/signal path pays for a string it never reads.
+    lwcond_meta: Vec<(u32, String, u32)>,
 }
 
 impl SyncObjects {
@@ -1447,6 +1450,29 @@ impl SyncObjects {
             .map(|&(_, m)| m)
     }
 
+    pub(super) fn lwcond_set_meta(&mut self, cond_work: u32, name: String, attr: u32) {
+        self.lwcond_meta.retain(|&(c, _, _)| c != cond_work);
+        self.lwcond_meta.push((cond_work, name, attr));
+    }
+
+    /// `(name, attr, bound mutex work, live waiter count)` for a created lightweight
+    /// cond, for `sceKernelGetLwCondInfo`. `None` when no binding was recorded.
+    pub(super) fn lwcond_info(&self, cond_work: u32) -> Option<(String, u32, u32, usize)> {
+        let mutex_work = self.lwcond_mutex_of(cond_work)?;
+        let (name, attr) = self
+            .lwcond_meta
+            .iter()
+            .find(|&&(c, _, _)| c == cond_work)
+            .map(|(_, n, a)| (n.clone(), *a))
+            .unwrap_or_default();
+        let waiting = self
+            .lwcond_waiters
+            .iter()
+            .filter(|&&(_, w, _)| w == cond_work)
+            .count();
+        Some((name, attr, mutex_work, waiting))
+    }
+
     pub(super) fn lwcond_wait(
         &mut self,
         cx: &mut Sched,
@@ -1533,6 +1559,7 @@ impl SyncObjects {
             return false;
         };
         let (_, mutex_work) = self.lwcond_mutex.remove(idx);
+        self.lwcond_meta.retain(|&(c, _, _)| c != work);
         let mut woken = Vec::new();
         self.lwcond_waiters.retain(|&(thid, cond, _)| {
             if cond == work {
