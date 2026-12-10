@@ -736,8 +736,14 @@ impl VitaState {
 
     /// Create the (empty) byte FIFO of message pipe `uid`.
     #[inline]
-    pub fn msg_pipe_create(&mut self, uid: i32) {
-        self.sync.msg_pipe_create(uid)
+    pub fn msg_pipe_create(&mut self, uid: i32, name: &str, attr: u32) {
+        self.sync.msg_pipe_create(uid, name, attr)
+    }
+
+    /// The live openable message pipe created with this name, if any.
+    #[inline]
+    pub fn msg_pipe_by_name(&self, name: &str) -> Option<i32> {
+        self.sync.msg_pipe_by_name(name)
     }
 
     /// Destroy message pipe `uid`'s FIFO. Whether it existed.

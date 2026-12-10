@@ -706,9 +706,31 @@ const SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID: u32 = 0x8002_8221;
 /// complete at once, because the buffer is not bounded here - a sender that relies on a full
 /// pipe parking it is not modelled, and would show up as a pipe that only ever grows.
 pub(super) fn msg_pipe_create(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let name = if ctx.arg(0) == 0 {
+        String::new()
+    } else {
+        super::iofilemgr::read_cstr(ctx, ctx.arg(0))
+    };
     let uid = st.new_uid();
-    st.msg_pipe_create(uid);
+    st.msg_pipe_create(uid, &name, ctx.arg(2));
     ctx.ret(uid as u32);
+}
+
+/// SceUID sceKernelOpenMsgPipe(const char *name)
+///
+/// Resolve an existing openable message pipe by name; it does NOT create one, as
+/// for every other sync family. A name that names nothing is refused with
+/// UNKNOWN_MSG_PIPE_ID.
+pub(super) fn msg_pipe_open(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let name = if ctx.arg(0) == 0 {
+        String::new()
+    } else {
+        super::iofilemgr::read_cstr(ctx, ctx.arg(0))
+    };
+    ctx.ret(
+        st.msg_pipe_by_name(&name)
+            .map_or(SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID, |uid| uid as u32),
+    );
 }
 
 /// int sceKernelDeleteMsgPipe(SceUID uid)
@@ -1804,6 +1826,46 @@ mod msg_pipe_tests {
         assert_eq!(call(&mut st, &mut b, msg_pipe_delete, &[uid]), 0);
         assert_eq!(
             call(&mut st, &mut b, msg_pipe_close, &[uid]),
+            SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
+        );
+    }
+
+    /// Opening resolves only a live pipe created openable under that name: an
+    /// unknown or null name, a non-openable pipe, another family's object with
+    /// the same name, and a deleted pipe all answer UNKNOWN_MSG_PIPE_ID.
+    #[test]
+    fn open_message_pipe_resolves_only_openable_live_pipe() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        b[0x300..0x305].copy_from_slice(b"pipe\0");
+        b[0x320..0x325].copy_from_slice(b"nope\0");
+        b[0x340..0x345].copy_from_slice(b"shut\0");
+        assert_eq!(
+            call(&mut st, &mut b, msg_pipe_open, &[0x320]),
+            SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
+        );
+        assert_eq!(
+            call(&mut st, &mut b, msg_pipe_open, &[0]),
+            SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
+        );
+
+        let sema = st.create_sema("pipe", 0x80, 0, 1);
+        let shut = call(&mut st, &mut b, msg_pipe_create, &[0x340, 0, 0, 0x100]);
+        assert_ne!(shut, sema as u32);
+        assert_eq!(
+            call(&mut st, &mut b, msg_pipe_open, &[0x340]),
+            SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
+        );
+
+        let uid = call(&mut st, &mut b, msg_pipe_create, &[0x300, 0, 0x80, 0x100]);
+        assert_eq!(call(&mut st, &mut b, msg_pipe_open, &[0x300]), uid);
+        b[0x200..0x204].copy_from_slice(&[5, 6, 7, 8]);
+        assert_eq!(call(&mut st, &mut b, msg_pipe_send, &[uid, 0x200, 4, 0]), 0);
+        assert_eq!(st.msg_pipe(uid as i32).unwrap().len(), 4);
+
+        assert_eq!(call(&mut st, &mut b, msg_pipe_delete, &[uid]), 0);
+        assert_eq!(
+            call(&mut st, &mut b, msg_pipe_open, &[0x300]),
             SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
         );
     }

@@ -1765,6 +1765,7 @@ fn dispatch_inner(
         lk_nid::CREATE_MSG_PIPE => cont!(libkernel::msg_pipe_create(ctx, st)),
         tm_nid::DELETE_MSG_PIPE => cont!(libkernel::msg_pipe_delete(ctx, st)),
         tm_nid::CLOSE_MSG_PIPE => cont!(libkernel::msg_pipe_close(ctx, st)),
+        tm_nid::OPEN_MSG_PIPE => cont!(libkernel::msg_pipe_open(ctx, st)),
         lk_nid::CANCEL_MSG_PIPE => cont!(libkernel::msg_pipe_cancel(ctx, st)),
         lk_nid::BACKTRACE_SELF => cont!(libkernel::backtrace_self(ctx, st)),
         lk_nid::BACKTRACE => cont!(libkernel::backtrace(ctx, st)),
