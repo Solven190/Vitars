@@ -465,6 +465,12 @@ impl VitaState {
         self.sync.cond_by_name(name)
     }
 
+    // Cond info fields
+    #[inline]
+    pub fn cond_info(&self, uid: i32) -> Option<(&str, u32, i32, i32)> {
+        self.sync.cond_info(uid)
+    }
+
     /// Whether a condition variable with this uid exists. The companion of
     /// [`Self::sema_exists`] and [`Self::evf_exists`]: `cond_wait` silently does NOTHING for an
     /// unknown uid while its caller parks the thread regardless, so without this the wait is a

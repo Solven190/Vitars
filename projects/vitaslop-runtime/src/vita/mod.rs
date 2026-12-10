@@ -2770,6 +2770,7 @@ fn dispatch_inner(
         lk_nid::GET_THREAD_INFO => cont!(libkernel::get_thread_info(ctx, st)),
         lk_nid::GET_SEMA_INFO => cont!(sync::get_sema_info(ctx, st)),
         lk_nid::GET_MUTEX_INFO => cont!(sync::get_mutex_info(ctx, st)),
+        lk_nid::GET_COND_INFO => cont!(sync::get_cond_info(ctx, st)),
         sync_nid::OPEN_SEMA => cont!(sync::open_sema(ctx, st)),
         tm_nid::CHANGE_THREAD_PRIORITY => cont!(threadmgr::change_thread_priority(ctx, st)),
         tm_nid::CHANGE_THREAD_PRIORITY2 => cont!(threadmgr::change_thread_priority2(ctx, st)),

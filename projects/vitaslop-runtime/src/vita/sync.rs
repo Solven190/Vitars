@@ -653,6 +653,33 @@ pub(super) fn create_cond(
     st.create_cond(&name, attr, mutex)
 }
 
+// Cond info layout
+const COND_INFO_SIZE: u32 = 0x34;
+const COND_INFO_NAME: u32 = 8;
+const COND_INFO_ATTR: u32 = 40;
+
+/// int sceKernelGetCondInfo(SceUID condId, SceKernelCondInfo *info)
+#[hostcall]
+pub(super) fn get_cond_info(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, info: Ptr) -> i32 {
+    match st.cond_info(id) {
+        Some((name, attr, mutex, waiting)) if info.addr() != 0 => {
+            let addr = info.addr();
+            let mut name_buf = [0u8; 32];
+            let bytes = name.as_bytes();
+            let n = bytes.len().min(31);
+            name_buf[..n].copy_from_slice(&bytes[..n]);
+            ctx.write_u32(addr, COND_INFO_SIZE);
+            ctx.write_u32(addr + 4, id as u32);
+            ctx.write_bytes(addr + COND_INFO_NAME, &name_buf);
+            ctx.write_u32(addr + COND_INFO_ATTR, attr);
+            ctx.write_u32(addr + COND_INFO_ATTR + 4, mutex as u32);
+            ctx.write_u32(addr + COND_INFO_ATTR + 8, waiting as u32);
+            0
+        }
+        _ => SCE_KERNEL_ERROR_UNKNOWN_COND_ID as i32,
+    }
+}
+
 /// int sceKernelWaitCond(SceUID condId, unsigned int *timeout)
 ///
 /// Single-thread model: nothing else can signal, so the wait returns immediately
@@ -2399,6 +2426,107 @@ mod rwlock_info_tests {
         assert_eq!(
             info(&mut bytes, &mut st, 0x7777),
             SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID
+        );
+    }
+}
+
+#[cfg(test)]
+mod cond_info_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    const INFO: u32 = 0x1000;
+
+    #[test]
+    fn info_reports_live_fields_and_refuses_unknown_ids() {
+        fn info(bytes: &mut [u8], st: &mut VitaState, id: u32, addr: u32) -> u32 {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            (regs[0], regs[1]) = (id, addr);
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            get_cond_info(&mut ctx, st);
+            regs[0]
+        }
+        let word = |b: &[u8], a: u32| {
+            u32::from_le_bytes(b[a as usize..a as usize + 4].try_into().unwrap())
+        };
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        let mut bytes = vec![0xffu8; 0x4000];
+        let (mutex, cond, sema) = {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let mutex = st.create_mutex(&mut ctx, "m", 0, 0);
+            let cond = st.create_cond("12345678901234567890123456789012345", 0x2002, mutex);
+            let sema = st.create_sema("s", 0, 0, 1);
+            st.set_current(2);
+            st.cond_wait(&mut ctx, cond, 0);
+            st.set_current(3);
+            st.cond_wait(&mut ctx, cond, 0);
+            (mutex, cond, sema)
+        };
+        let end = (INFO + COND_INFO_SIZE) as usize;
+        bytes[end..end + 4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            (regs[0], regs[1]) = (cond as u32, INFO);
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert!(matches!(
+                super::super::dispatch(0, 0x6864_DCE2, &mut ctx, &mut st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(regs[0], 0);
+        }
+        assert_eq!(word(&bytes, INFO), COND_INFO_SIZE);
+        assert_eq!(word(&bytes, INFO + 4), cond as u32);
+        assert_eq!(
+            &bytes[INFO as usize + 8..INFO as usize + 40],
+            b"1234567890123456789012345678901\0"
+        );
+        assert_eq!(word(&bytes, INFO + 0x28), 0x2002, "attr");
+        assert_eq!(word(&bytes, INFO + 0x2c), mutex as u32, "mutexId");
+        assert_eq!(word(&bytes, INFO + 0x30), 2, "numWaitThreads");
+        assert_eq!(word(&bytes, INFO + COND_INFO_SIZE), 0xdead_beef);
+
+        {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            st.cond_signal(&mut ctx, cond, false);
+        }
+        assert_eq!(info(&mut bytes, &mut st, cond as u32, INFO), 0);
+        assert_eq!(word(&bytes, INFO + 0x30), 1, "waiter count is live");
+
+        for id in [0x7777, mutex as u32, sema as u32] {
+            assert_eq!(
+                info(&mut bytes, &mut st, id, INFO),
+                SCE_KERNEL_ERROR_UNKNOWN_COND_ID
+            );
+        }
+        assert_eq!(
+            info(&mut bytes, &mut st, cond as u32, 0),
+            SCE_KERNEL_ERROR_UNKNOWN_COND_ID
+        );
+
+        {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert!(st.delete_cond(&mut ctx, cond));
+        }
+        assert_eq!(
+            info(&mut bytes, &mut st, cond as u32, INFO),
+            SCE_KERNEL_ERROR_UNKNOWN_COND_ID,
+            "a deleted cond is unknown again"
         );
     }
 }

@@ -1335,6 +1335,12 @@ impl SyncObjects {
             .map(|c| c.uid)
     }
 
+    // Cond info fields
+    pub(super) fn cond_info(&self, uid: i32) -> Option<(&str, u32, i32, i32)> {
+        let c = self.conds.iter().find(|c| c.uid == uid)?;
+        Some((c.name.as_str(), c.attr, c.mutex, c.waiters.len() as i32))
+    }
+
     pub(super) fn cond_wait(
         &mut self,
         cx: &mut Sched,
