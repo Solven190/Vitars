@@ -1642,24 +1642,23 @@ fn emit_range(
         };
         let blocked = |reason| Err(EmitError::Blocked { index, byte_offset, reason, raw: instr.raw });
         let target = index as i64 + rel as i64;
-        // Loop exits and continues. A branch to the enclosing loop's head or exit
+        // Loop exits and continues. A branch to an ancestor loop's head or exit
         // sets a flag and breaks the inner loop; `emit_loop` acts on it outside.
-        let inner = loops.last().copied();
-        let parent = loops.iter().rev().nth(1).copied();
-        let loop_stmt = match (inner, parent) {
-            (Some((head, _)), _) if target == head as i64 => Some("continue;".to_string()),
-            (Some((head, _)), Some((parent_head, _))) if target == parent_head as i64 => {
-                Some(format!("lc{head} = true; break;"))
-            }
-            (Some((_, tail)), _) if target == tail as i64 + 1 && target > end as i64 => {
+        let loop_stmt = match loops.last().copied() {
+            Some((head, _)) if target == head as i64 => Some("continue;".to_string()),
+            Some((_, tail)) if target == tail as i64 + 1 && target > end as i64 => {
                 Some("break;".to_string())
             }
-            (Some((head, _)), Some((_, parent_tail)))
-                if target == parent_tail as i64 + 1 && target > end as i64 =>
-            {
-                Some(format!("lb{head} = true; break;"))
-            }
-            _ => None,
+            Some((head, _)) => loops[..loops.len() - 1].iter().find_map(|&(dest, dest_tail)| {
+                if target == dest as i64 {
+                    Some(format!("lc{head}_{dest} = true; break;"))
+                } else if target == dest_tail as i64 + 1 && target > end as i64 {
+                    Some(format!("lb{head}_{dest} = true; break;"))
+                } else {
+                    None
+                }
+            }),
+            None => None,
         };
         if let Some(stmt) = loop_stmt {
             let taken = match instr.pred {
@@ -1914,8 +1913,8 @@ fn back_edge_to(shader: &Shader, head: usize) -> Option<usize> {
 ///  * every backward branch in the region is the back edge, a `continue` to this head, or
 ///    the back edge of a properly contained nested loop. Any other one is a second loop
 ///    sharing this body, which a single `loop` cannot express.
-///  * every branch in the region targets `[head, tail + 1]`. A jump anywhere else leaves the
-///    loop for somewhere that is not its exit, which `break` does not mean.
+///  * every branch in the region targets `[head, tail + 1]` or an ancestor loop's head or
+///    exit. A jump anywhere else leaves the loop for somewhere `break` does not mean.
 ///  * no branch from OUTSIDE the region targets STRICTLY INSIDE it. A jump into the middle of
 ///    a loop body is a second entry, and a `loop` has one.
 ///
@@ -1954,8 +1953,8 @@ fn emit_loop(
                 let nested = target > head as i64
                     && back_edge_to(shader, target as usize)
                         .is_some_and(|t| at <= t && t <= tail);
-                let parent_continue = parent.is_some_and(|(h, _)| target == h as i64);
-                if target != head as i64 && !nested && !parent_continue {
+                let ancestor_continue = loops.iter().any(|&(h, _)| target == h as i64);
+                if target != head as i64 && !nested && !ancestor_continue {
                     return Err(EmitError::Blocked {
                         index: at,
                         byte_offset: at * 8,
@@ -1964,9 +1963,10 @@ fn emit_loop(
                     });
                 }
             }
-            let parent_target =
-                parent.is_some_and(|(h, t)| target == h as i64 || target == t as i64 + 1);
-            if (target < head as i64 || target > tail as i64 + 1) && !parent_target {
+            let ancestor_target = loops
+                .iter()
+                .any(|&(h, t)| target == h as i64 || target == t as i64 + 1);
+            if (target < head as i64 || target > tail as i64 + 1) && !ancestor_target {
                 return blocked("0xF8 BR: a loop body branches somewhere that is neither inside \
                                 the loop nor its exit");
             }
@@ -1983,31 +1983,34 @@ fn emit_loop(
         Predicate::Raw(_) => return blocked("0xF8 BR carries an unresolved predicate encoding"),
     };
     let pad = "  ".repeat(depth);
-    let (cross_break, cross_continue) = match parent {
-        Some((parent_head, parent_tail)) => {
-            let targets: Vec<i64> = shader.instrs[head..=tail]
-                .iter()
-                .enumerate()
-                .filter_map(|(i, instr)| match instr.op {
-                    Op::Branch { rel } => Some((head + i) as i64 + rel as i64),
-                    _ => None,
-                })
-                .collect();
-            (
-                targets.contains(&(parent_tail as i64 + 1)),
-                targets.contains(&(parent_head as i64)),
-            )
-        }
-        None => (false, false),
-    };
+    // Cross-loop flags, one per ancestor this body branches to. The flag names
+    // its destination so `emit_loop` can propagate it level by level.
+    let targets: Vec<i64> = shader.instrs[head..=tail]
+        .iter()
+        .enumerate()
+        .filter_map(|(i, instr)| match instr.op {
+            Op::Branch { rel } => Some((head + i) as i64 + rel as i64),
+            _ => None,
+        })
+        .collect();
+    let cross: Vec<(usize, bool, bool)> = loops
+        .iter()
+        .filter_map(|&(dest, dest_tail)| {
+            let brk = targets.contains(&(dest_tail as i64 + 1));
+            let cont = targets.contains(&(dest as i64));
+            (brk || cont).then_some((dest, brk, cont))
+        })
+        .collect();
     // Buffered for the reason the branch arms are: a derivative hoisted out of the body has to
     // land ABOVE the loop, where control flow is still uniform.
     let mut arms = String::new();
-    if cross_break {
-        let _ = writeln!(arms, "{pad}var lb{head}: bool = false;");
-    }
-    if cross_continue {
-        let _ = writeln!(arms, "{pad}var lc{head}: bool = false;");
+    for &(dest, brk, cont) in &cross {
+        if brk {
+            let _ = writeln!(arms, "{pad}var lb{head}_{dest}: bool = false;");
+        }
+        if cont {
+            let _ = writeln!(arms, "{pad}var lc{head}_{dest}: bool = false;");
+        }
     }
     let mut block_prelude = String::new();
     let inner_start = cond_start.or(Some(head));
@@ -2048,11 +2051,25 @@ fn emit_loop(
         let _ = writeln!(body, "{pad}  if ({c}) {{ break; }}");
     }
     let _ = writeln!(body, "{pad}}}");
-    if cross_break {
-        let _ = writeln!(body, "{pad}if (lb{head}) {{ break; }}");
-    }
-    if cross_continue {
-        let _ = writeln!(body, "{pad}if (lc{head}) {{ continue; }}");
+    for &(dest, brk, cont) in &cross {
+        // The destination is the parent: act on it here. Otherwise hand the
+        // flag to the parent loop and break out to it.
+        let (on_break, on_continue) = match parent {
+            Some((parent_head, _)) if dest == parent_head => {
+                ("break;".to_string(), "continue;".to_string())
+            }
+            Some((parent_head, _)) => (
+                format!("lb{parent_head}_{dest} = true; break;"),
+                format!("lc{parent_head}_{dest} = true; break;"),
+            ),
+            None => unreachable!("a cross flag names an ancestor, so a parent exists"),
+        };
+        if brk {
+            let _ = writeln!(body, "{pad}if (lb{head}_{dest}) {{ {on_break} }}");
+        }
+        if cont {
+            let _ = writeln!(body, "{pad}if (lc{head}_{dest}) {{ {on_continue} }}");
+        }
     }
     Ok(())
 }
@@ -6880,12 +6897,12 @@ mod tests {
             branch(-5, Predicate::IfP(1)),
         ]))
         .unwrap();
-        assert!(wgsl.contains("var lc1: bool = false;"), "got:\n{wgsl}");
+        assert!(wgsl.contains("var lc1_0: bool = false;"), "got:\n{wgsl}");
         assert!(
-            wgsl.contains("if (p[0]) { lc1 = true; break; }"),
+            wgsl.contains("if (p[0]) { lc1_0 = true; break; }"),
             "got:\n{wgsl}"
         );
-        let after_inner = wgsl.split("if (lc1) { continue; }").nth(1).unwrap();
+        let after_inner = wgsl.split("if (lc1_0) { continue; }").nth(1).unwrap();
         assert!(after_inner.contains("r[4] ="), "got:\n{wgsl}");
     }
 
@@ -6908,20 +6925,95 @@ mod tests {
             mov(6),
         ]))
         .unwrap();
-        assert!(wgsl.contains("var lb1: bool = false;"), "got:\n{wgsl}");
+        assert!(wgsl.contains("var lb1_0: bool = false;"), "got:\n{wgsl}");
         assert!(
-            wgsl.contains("if (p[0]) { lb1 = true; break; }"),
+            wgsl.contains("if (p[0]) { lb1_0 = true; break; }"),
             "got:\n{wgsl}"
         );
-        assert!(wgsl.contains("if (lb1) { break; }"), "got:\n{wgsl}");
+        assert!(wgsl.contains("if (lb1_0) { break; }"), "got:\n{wgsl}");
     }
 
     #[test]
-    fn a_branch_across_two_loop_levels_hard_fails() {
+    fn a_branch_across_two_levels_to_the_outer_exit_breaks_the_outer_loop() {
         // 0: mov r0             <- outer head
         // 1: mov r2             <- middle head
         // 2: mov r4             <- inner head
-        // 3: br if p0 -> 8      (across two levels)
+        // 3: br if p0 -> 9      (cross-loop break, two levels)
+        // 4: br       -> 2      (inner back edge)
+        // 5: mov r6             <- middle tail
+        // 6: br       -> 1      (middle back edge)
+        // 7: mov r8             <- outer tail
+        // 8: br if p1 -> 0      (outer back edge)
+        // 9: mov r6
+        let wgsl = emit_fragment(&shader(vec![
+            mov(0),
+            mov(2),
+            mov(4),
+            branch(6, Predicate::IfP(0)),
+            branch(-2, Predicate::Always),
+            mov(6),
+            branch(-5, Predicate::Always),
+            mov(8),
+            branch(-8, Predicate::IfP(1)),
+            mov(6),
+        ]))
+        .unwrap();
+        assert!(wgsl.contains("var lb2_0: bool = false;"), "got:\n{wgsl}");
+        assert!(
+            wgsl.contains("if (p[0]) { lb2_0 = true; break; }"),
+            "got:\n{wgsl}"
+        );
+        // The flag propagates through the middle loop before its tail runs.
+        let propagated = wgsl
+            .split("if (lb2_0) { lb1_0 = true; break; }")
+            .nth(1)
+            .unwrap();
+        assert!(propagated.contains("r[6] ="), "got:\n{wgsl}");
+        assert!(wgsl.contains("if (lb1_0) { break; }"), "got:\n{wgsl}");
+    }
+
+    #[test]
+    fn a_branch_across_two_levels_to_the_outer_head_continues_the_outer_loop() {
+        // 0: mov r0             <- outer head
+        // 1: mov r2             <- middle head
+        // 2: mov r4             <- inner head
+        // 3: br if p0 -> 0      (cross-loop continue, two levels)
+        // 4: br       -> 2      (inner back edge)
+        // 5: mov r6             <- middle tail
+        // 6: br       -> 1      (middle back edge)
+        // 7: mov r8             <- outer tail
+        // 8: br if p1 -> 0      (outer back edge)
+        let wgsl = emit_fragment(&shader(vec![
+            mov(0),
+            mov(2),
+            mov(4),
+            branch(-3, Predicate::IfP(0)),
+            branch(-2, Predicate::Always),
+            mov(6),
+            branch(-5, Predicate::Always),
+            mov(8),
+            branch(-8, Predicate::IfP(1)),
+        ]))
+        .unwrap();
+        assert!(wgsl.contains("var lc2_0: bool = false;"), "got:\n{wgsl}");
+        assert!(
+            wgsl.contains("if (p[0]) { lc2_0 = true; break; }"),
+            "got:\n{wgsl}"
+        );
+        let propagated = wgsl
+            .split("if (lc2_0) { lc1_0 = true; break; }")
+            .nth(1)
+            .unwrap();
+        assert!(propagated.contains("r[6] ="), "got:\n{wgsl}");
+        assert!(wgsl.contains("if (lc1_0) { continue; }"), "got:\n{wgsl}");
+    }
+
+    #[test]
+    fn a_branch_past_the_outer_exit_hard_fails() {
+        // 0: mov r0             <- outer head
+        // 1: mov r2             <- middle head
+        // 2: mov r4             <- inner head
+        // 3: br if p0 -> 8      (past the outer exit at 7)
         // 4: br       -> 2      (inner back edge)
         // 5: br       -> 1      (middle back edge)
         // 6: br if p1 -> 0      (outer back edge)
