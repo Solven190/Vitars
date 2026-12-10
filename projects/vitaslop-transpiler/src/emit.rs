@@ -6467,10 +6467,10 @@ fn emit_overflow_flags64(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     }
 }
 
-/// Raise FPSCR.IXC when a finite f32 product is inexact. The f64 product of
-/// two f32 operands is exact, so it differs from the rounded f32 product
-/// exactly when rounding discarded bits. Overflow already raises IXC.
-fn emit_mul_ixc32(f: &mut Body, rn: u8, rm: u8) {
+/// Push whether a finite f32 product is inexact. The f64 product of two
+/// f32 operands is exact, so it differs from the rounded f32 product
+/// exactly when rounding discarded bits. Overflow is not inexact here.
+fn emit_mul_inexact32(f: &mut Body, rn: u8, rm: u8) {
     emit_finite32(f, rn);
     emit_finite32(f, rm);
     f.instruction(&W::I32And);
@@ -6494,7 +6494,28 @@ fn emit_mul_ixc32(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::F64PromoteF32);
     f.instruction(&W::F64Ne);
     f.instruction(&W::I32And);
+}
+
+/// Raise FPSCR.IXC when a finite f32 product is inexact.
+fn emit_mul_ixc32(f: &mut Body, rn: u8, rm: u8) {
+    emit_mul_inexact32(f, rn, rm);
     emit_ixc_or(f);
+}
+
+/// Raise FPSCR.UFC when a finite f32 product is tiny before rounding and
+/// inexact. The exact f64 product decides tininess at the minimum normal.
+fn emit_mul_ufc32(f: &mut Body, rn: u8, rm: u8) {
+    emit_mul_inexact32(f, rn, rm);
+    get_s_f32(f, rn);
+    f.instruction(&W::F64PromoteF32);
+    get_s_f32(f, rm);
+    f.instruction(&W::F64PromoteF32);
+    f.instruction(&W::F64Mul);
+    f.instruction(&W::F64Abs);
+    f.instruction(&W::F64Const((f32::MIN_POSITIVE as f64).into()));
+    f.instruction(&W::F64Lt);
+    f.instruction(&W::I32And);
+    emit_cumulative_or(f, 3);
 }
 
 /// Push the raw f64 bits of D`n`, or of the i64 scratch local for `None`
@@ -6567,11 +6588,10 @@ fn emit_split_lo64(f: &mut Body, src: Option<u8>) {
     f.instruction(&W::F64Sub);
 }
 
-/// Push whether the Dekker two-product error term of two f64 operands is
-/// nonzero: `((ah*bh - p) + ah*bl + al*bh) + al*bl != 0` on the rescaled
-/// operands. Both operands must be finite for the rescaling to keep the
-/// error's zeroness.
-fn emit_two_product_err_ne64(f: &mut Body, a: Option<u8>, b: Option<u8>) {
+/// Push the Dekker two-product error term of two f64 operands:
+/// `((ah*bh - p) + ah*bl + al*bh) + al*bl` on the rescaled operands. Both
+/// operands must be finite for the rescaling to keep the error's zeroness.
+fn emit_two_product_err64(f: &mut Body, a: Option<u8>, b: Option<u8>) {
     emit_split_hi64(f, a);
     emit_split_hi64(f, b);
     f.instruction(&W::F64Mul);
@@ -6591,6 +6611,11 @@ fn emit_two_product_err_ne64(f: &mut Body, a: Option<u8>, b: Option<u8>) {
     emit_split_lo64(f, b);
     f.instruction(&W::F64Mul);
     f.instruction(&W::F64Add);
+}
+
+/// Push whether the Dekker two-product error term is nonzero.
+fn emit_two_product_err_ne64(f: &mut Body, a: Option<u8>, b: Option<u8>) {
+    emit_two_product_err64(f, a, b);
     f.instruction(&W::F64Const(0.0f64.into()));
     f.instruction(&W::F64Ne);
 }
@@ -6675,11 +6700,11 @@ fn emit_mul_granularity_loss64(f: &mut Body, rn: Option<u8>, rm: Option<u8>) {
     }
 }
 
-/// Raise FPSCR.IXC when a finite f64 product is inexact: the Dekker
-/// two-product error term covers a significand product over 53 bits, and
-/// the granularity term covers loss below the minimum normal. Overflow
-/// already raises IXC.
-fn emit_mul_ixc64(f: &mut Body, rn: u8, rm: u8) {
+/// Push whether a finite f64 product is inexact: the Dekker two-product
+/// error term covers a significand product over 53 bits, and the
+/// granularity term covers loss below the minimum normal. Overflow is
+/// not inexact here.
+fn emit_mul_inexact64(f: &mut Body, rn: u8, rm: u8) {
     emit_finite64(f, rn);
     emit_finite64(f, rm);
     f.instruction(&W::I32And);
@@ -6696,7 +6721,104 @@ fn emit_mul_ixc64(f: &mut Body, rn: u8, rm: u8) {
     emit_mul_granularity_loss64(f, Some(rn), Some(rm));
     f.instruction(&W::I32Or);
     f.instruction(&W::I32And);
+}
+
+/// Raise FPSCR.IXC when a finite f64 product is inexact.
+fn emit_mul_ixc64(f: &mut Body, rn: u8, rm: u8) {
+    emit_mul_inexact64(f, rn, rm);
     emit_ixc_or(f);
+}
+
+/// Push the exponent of an f64 operand rescaled to a significand in
+/// [1, 2): the field less the bias, or lower for a subnormal mantissa.
+fn emit_effective_exp64(f: &mut Body, n: u8) {
+    // Subnormal case: -1011 - clz(mantissa).
+    f.instruction(&W::I64Const(-1011));
+    get_d_bits(f, n);
+    f.instruction(&W::I64Const(0x000f_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Clz);
+    f.instruction(&W::I64Sub);
+    // Normal case: exponent field - 1023.
+    get_d_bits(f, n);
+    f.instruction(&W::I64Const(52));
+    f.instruction(&W::I64ShrU);
+    f.instruction(&W::I64Const(0x7ff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Const(1023));
+    f.instruction(&W::I64Sub);
+    get_d_bits(f, n);
+    f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Eqz);
+    f.instruction(&W::Select);
+}
+
+/// Push whether the exact f64 product is tiny before rounding. A rounded
+/// product below the minimum normal is tiny; one equal to it is tiny only
+/// when the rescaled exact product, shown by its rounding and two-product
+/// error sign, falls below the matching power of two.
+fn emit_mul_tiny64(f: &mut Body, rn: u8, rm: u8) {
+    get_d_f64(f, rn);
+    get_d_f64(f, rm);
+    f.instruction(&W::F64Mul);
+    f.instruction(&W::I64ReinterpretF64);
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Const(0x0010_0000_0000_0000));
+    f.instruction(&W::I64LtU);
+    // Boundary: the rounded product is the minimum normal.
+    get_d_f64(f, rn);
+    get_d_f64(f, rm);
+    f.instruction(&W::F64Mul);
+    f.instruction(&W::I64ReinterpretF64);
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Const(0x0010_0000_0000_0000));
+    f.instruction(&W::I64Eq);
+    // The rescaled product rounds below the threshold power of two.
+    let threshold = |f: &mut Body| {
+        f.instruction(&W::I64Const(1));
+        emit_effective_exp64(f, rn);
+        emit_effective_exp64(f, rm);
+        f.instruction(&W::I64Add);
+        f.instruction(&W::I64Sub);
+        f.instruction(&W::I64Const(52));
+        f.instruction(&W::I64Shl);
+        f.instruction(&W::F64ReinterpretI64);
+    };
+    emit_scaled64(f, Some(rn));
+    emit_scaled64(f, Some(rm));
+    f.instruction(&W::F64Mul);
+    f.instruction(&W::F64Abs);
+    threshold(f);
+    f.instruction(&W::F64Lt);
+    // Or it rounds to the threshold with an error term that shrinks its
+    // magnitude: negative for a positive product, positive for a negative one.
+    emit_scaled64(f, Some(rn));
+    emit_scaled64(f, Some(rm));
+    f.instruction(&W::F64Mul);
+    f.instruction(&W::F64Abs);
+    threshold(f);
+    f.instruction(&W::F64Eq);
+    emit_two_product_err64(f, Some(rn), Some(rm));
+    f.instruction(&W::F64Const(0.0f64.into()));
+    f.instruction(&W::F64Lt);
+    emit_sign_diff64(f, rn, rm);
+    f.instruction(&W::I32Xor);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+}
+
+/// Raise FPSCR.UFC when a finite f64 product is tiny before rounding and
+/// inexact.
+fn emit_mul_ufc64(f: &mut Body, rn: u8, rm: u8) {
+    emit_mul_inexact64(f, rn, rm);
+    emit_mul_tiny64(f, rn, rm);
+    f.instruction(&W::I32And);
+    emit_cumulative_or(f, 3);
 }
 
 /// Raise FPSCR.IXC when a finite scalar add/subtract result is inexact, via
@@ -6996,7 +7118,7 @@ fn emit_sign_diff64(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::I32WrapI64);
 }
 
-/// Raise FPSCR.IOC/OFC/IXC for `vadd`/`vsub`/`vmul.f32`, before the result overwrites either operand.
+/// Raise FPSCR.IOC/OFC/UFC/IXC for `vadd`/`vsub`/`vmul.f32`, before the result overwrites either operand.
 fn emit_arith_flags32(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     use crate::ir::FBinOp::*;
     emit_snan32(f, rn);
@@ -7030,12 +7152,15 @@ fn emit_arith_flags32(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     match op {
         Add => emit_addsub_ixc(f, false, rn, rm, false),
         Sub => emit_addsub_ixc(f, true, rn, rm, false),
-        Mul => emit_mul_ixc32(f, rn, rm),
+        Mul => {
+            emit_mul_ixc32(f, rn, rm);
+            emit_mul_ufc32(f, rn, rm);
+        }
         Div => unreachable!(),
     }
 }
 
-/// Raise FPSCR.IOC/OFC/IXC for `vadd`/`vsub`/`vmul.f64`, before the result overwrites either operand.
+/// Raise FPSCR.IOC/OFC/UFC/IXC for `vadd`/`vsub`/`vmul.f64`, before the result overwrites either operand.
 fn emit_arith_flags64(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     use crate::ir::FBinOp::*;
     emit_snan64(f, rn);
@@ -7069,7 +7194,10 @@ fn emit_arith_flags64(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     match op {
         Add => emit_addsub_ixc(f, false, rn, rm, true),
         Sub => emit_addsub_ixc(f, true, rn, rm, true),
-        Mul => emit_mul_ixc64(f, rn, rm),
+        Mul => {
+            emit_mul_ixc64(f, rn, rm);
+            emit_mul_ufc64(f, rn, rm);
+        }
         Div => unreachable!(),
     }
 }
@@ -7325,7 +7453,7 @@ fn emit_mul_acc_ixc(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool, 
     emit_ixc_or(f);
 }
 
-/// Raise FPSCR.IOC/OFC/IXC for an f32 multiply-accumulate, before the result overwrites an operand.
+/// Raise FPSCR.IOC/OFC/UFC/IXC for an f32 multiply-accumulate, before the result overwrites an operand.
 fn emit_mul_acc_flags32(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
     emit_snan32(f, rd);
     emit_snan32(f, rn);
@@ -7357,10 +7485,11 @@ fn emit_mul_acc_flags32(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bo
     emit_ioc_or(f);
     emit_mul_acc_overflow_flags32(f, rd, rn, rm, sub, neg);
     emit_mul_ixc32(f, rn, rm);
+    emit_mul_ufc32(f, rn, rm);
     emit_mul_acc_ixc(f, rd, rn, rm, sub, neg, false);
 }
 
-/// Raise FPSCR.IOC/OFC/IXC for an f64 multiply-accumulate, before the result overwrites an operand.
+/// Raise FPSCR.IOC/OFC/UFC/IXC for an f64 multiply-accumulate, before the result overwrites an operand.
 fn emit_mul_acc_flags64(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
     emit_snan64(f, rd);
     emit_snan64(f, rn);
@@ -7392,6 +7521,7 @@ fn emit_mul_acc_flags64(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bo
     emit_ioc_or(f);
     emit_mul_acc_overflow_flags64(f, rd, rn, rm, sub, neg);
     emit_mul_ixc64(f, rn, rm);
+    emit_mul_ufc64(f, rn, rm);
     emit_mul_acc_ixc(f, rd, rn, rm, sub, neg, true);
 }
 

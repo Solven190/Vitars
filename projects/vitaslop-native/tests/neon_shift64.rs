@@ -987,8 +987,9 @@ fn fpscr_mul_acc_overflow_raises_ofc_ixc_and_ioc() {
 fn fpscr_mul_inexact_raises_ixc() {
     const IOC: u32 = 1;
     const OFC: u32 = 1 << 2;
+    const UFC: u32 = 1 << 3;
     const IXC: u32 = 1 << 4;
-    const MASK: u32 = IOC | OFC | IXC;
+    const MASK: u32 = IOC | OFC | UFC | IXC;
     // vmul/vnmul.f32 s7, s0, s1; vmrs r0, fpscr; bx lr
     let run32 = |hw2: u16, a: u32, b: u32| {
         let code: Vec<u8> = [0xee60, hw2, 0xeef1, 0x0a10, 0x4770]
@@ -1011,8 +1012,18 @@ fn fpscr_mul_inexact_raises_ixc() {
     assert_eq!(run32(0x3a20, (-1.1f32).to_bits(), 1.1f32.to_bits()), IXC);
     assert_eq!(run32(0x3a20, 1.5f32.to_bits(), 1.5f32.to_bits()), 0);
     assert_eq!(run32(0x3a20, 0, 1.1f32.to_bits()), 0);
-    // A subnormal result rounded from 1.5 ulp is inexact.
-    assert_eq!(run32(0x3a20, 1, 1.5f32.to_bits()), IXC);
+    // A subnormal result rounded from 1.5 ulp is tiny and inexact.
+    assert_eq!(run32(0x3a20, 1, 1.5f32.to_bits()), UFC | IXC);
+    assert_eq!(run32(0x3a60, 1, 0.5f32.to_bits()), UFC | IXC); // vnmul to zero
+    // An exact tiny product does not underflow.
+    assert_eq!(run32(0x3a20, 2, 0.5f32.to_bits()), 0);
+    assert_eq!(run32(0x3a20, 2f32.powi(-126).to_bits(), 0.5f32.to_bits()), 0);
+    // Rounding up to the minimum normal underflows only when the exact
+    // product is below it, not when it is above it.
+    let above_min = (f32::MIN_POSITIVE * (1.0 + f32::EPSILON)).to_bits();
+    assert_eq!(run32(0x3a20, above_min, (1.0 - 2f32.powi(-23)).to_bits()), UFC | IXC);
+    assert_eq!(run32(0x3a20, above_min, (1.0 - 2f32.powi(-24)).to_bits()), IXC);
+    assert_eq!(run32(0x3a20, f32::MIN_POSITIVE.to_bits(), one), 0);
     // Overflow, invalid, and NaN cases keep only their own flags.
     assert_eq!(
         run32(0x3a20, f32::MAX.to_bits(), 2.0f32.to_bits()),
@@ -1064,12 +1075,12 @@ fn fpscr_mul_inexact_raises_ixc() {
     // Subnormal operands and results: granularity loss is inexact even when
     // the significand product fits, and exact subnormal products are silent.
     let half = 0.5f64.to_bits();
-    assert_eq!(run64(0x2b01, 1, half), IXC); // underflows to zero
-    assert_eq!(run64(0x2b41, 1, half), IXC); // vnmul
-    assert_eq!(run64(0x2b01, 1 | 0x8000_0000_0000_0000, half), IXC);
-    assert_eq!(run64(0x2b01, 1, 1.5f64.to_bits()), IXC); // 1.5 ulp rounds up
-    assert_eq!(run64(0x2b01, 3, half), IXC);
-    assert_eq!(run64(0x2b01, 0x000f_ffff_ffff_ffff, 1.5f64.to_bits()), IXC);
+    assert_eq!(run64(0x2b01, 1, half), UFC | IXC); // underflows to zero
+    assert_eq!(run64(0x2b41, 1, half), UFC | IXC); // vnmul
+    assert_eq!(run64(0x2b01, 1 | 0x8000_0000_0000_0000, half), UFC | IXC);
+    assert_eq!(run64(0x2b01, 1, 1.5f64.to_bits()), UFC | IXC); // 1.5 ulp rounds up
+    assert_eq!(run64(0x2b01, 3, half), UFC | IXC);
+    assert_eq!(run64(0x2b01, 0x000f_ffff_ffff_ffff, 1.5f64.to_bits()), IXC); // exact above minimum normal
     assert_eq!(run64(0x2b01, 0x000f_ffff_ffff_ffff, 2.0f64.to_bits()), 0);
     assert_eq!(run64(0x2b01, 1 << 51, 3.0f64.to_bits()), 0);
     let tiny = 2f64.powi(-537).to_bits();
@@ -1077,8 +1088,21 @@ fn fpscr_mul_inexact_raises_ixc() {
     let min_normal = 2f64.powi(-1022).to_bits();
     assert_eq!(run64(0x2b01, min_normal, half), 0);
     assert_eq!(run64(0x2b01, min_normal, 1.5f64.to_bits()), 0);
+    // Rounding up to the minimum normal underflows only when the exact
+    // product is below it, not when it is above it.
+    let above_min = (f64::MIN_POSITIVE * (1.0 + f64::EPSILON)).to_bits();
+    assert_eq!(run64(0x2b01, above_min, (1.0 - 2f64.powi(-52)).to_bits()), UFC | IXC);
+    assert_eq!(run64(0x2b01, above_min, (1.0 - 2f64.powi(-53)).to_bits()), IXC);
+    // The boundary test is sign-symmetric: a negative product above the
+    // minimum normal in magnitude rounds to it without underflowing.
+    let nabove_min = above_min | 0x8000_0000_0000_0000;
+    assert_eq!(run64(0x2b01, nabove_min, (1.0 - 2f64.powi(-52)).to_bits()), UFC | IXC);
+    assert_eq!(run64(0x2b01, nabove_min, (1.0 - 2f64.powi(-53)).to_bits()), IXC);
+    assert_eq!(run64(0x2b01, above_min, (-(1.0 - 2f64.powi(-52))).to_bits()), UFC | IXC);
+    assert_eq!(run64(0x2b41, nabove_min, (1.0 - 2f64.powi(-53)).to_bits()), IXC); // vnmul flips the sign
+    assert_eq!(run64(0x2b01, min_normal, one), 0);
     let coarse = ((1.0 + 2f64.powi(-52)) * 2f64.powi(-500)).to_bits();
-    assert_eq!(run64(0x2b01, coarse, 2f64.powi(-600).to_bits()), IXC);
+    assert_eq!(run64(0x2b01, coarse, 2f64.powi(-600).to_bits()), UFC | IXC);
     assert_eq!(
         run64(0x2b01, f64::MAX.to_bits(), 2.0f64.to_bits()),
         OFC | IXC
@@ -1295,8 +1319,9 @@ fn fpscr_div_sqrt_inexact_raises_ixc() {
 fn fpscr_mul_acc_inexact_raises_ixc() {
     const IOC: u32 = 1;
     const OFC: u32 = 1 << 2;
+    const UFC: u32 = 1 << 3;
     const IXC: u32 = 1 << 4;
-    const MASK: u32 = IOC | OFC | IXC;
+    const MASK: u32 = IOC | OFC | UFC | IXC;
     // vmla family.f32 s7, s0, s1; vmrs r0, fpscr; bx lr
     let run32 = |hw1: u16, hw2: u16, acc: u32, a: u32, b: u32| {
         let code: Vec<u8> = [hw1, hw2, 0xeef1, 0x0a10, 0x4770]
@@ -1329,8 +1354,10 @@ fn fpscr_mul_acc_inexact_raises_ixc() {
     assert_eq!(run32(0xee40, 0x3a20, one, 2.0f32.to_bits(), 3.0f32.to_bits()), 0);
     assert_eq!(run32(0xee40, 0x3a60, one, one, p24), 0); // 1 - 2^-24 is exact
     assert_eq!(run32(0xee40, 0x3a20, 1, one, 1), 0); // subnormal sum is exact
-    // A subnormal product that rounds raises IXC.
-    assert_eq!(run32(0xee40, 0x3a20, 0, 3, 0.5f32.to_bits()), IXC);
+    // A subnormal product that rounds raises UFC with IXC, regardless of
+    // the accumulator.
+    assert_eq!(run32(0xee40, 0x3a20, 0, 3, 0.5f32.to_bits()), UFC | IXC);
+    assert_eq!(run32(0xee40, 0x3a20, inf, 3, 0.5f32.to_bits()), UFC | IXC);
     // The product step signals regardless of the accumulator.
     assert_eq!(run32(0xee40, 0x3a20, inf, 1.1f32.to_bits(), 1.1f32.to_bits()), IXC);
     assert_eq!(run32(0xee40, 0x3a20, 0x7fc0_0000, 1.1f32.to_bits(), 1.1f32.to_bits()), IXC);
@@ -1386,8 +1413,13 @@ fn fpscr_mul_acc_inexact_raises_ixc() {
     assert_eq!(run64(0xee00, 0x2b01, one, 2.0f64.to_bits(), 3.0f64.to_bits()), 0);
     assert_eq!(run64(0xee00, 0x2b41, one, one, p53), 0); // 1 - 2^-53 is exact
     assert_eq!(run64(0xee00, 0x2b01, 1, one, 1), 0); // subnormal sum is exact
-    // A subnormal product step that underflows to zero is inexact.
-    assert_eq!(run64(0xee00, 0x2b01, 0, 1, 0.5f64.to_bits()), IXC);
+    // A subnormal product step that underflows to zero raises UFC/IXC.
+    assert_eq!(run64(0xee00, 0x2b01, 0, 1, 0.5f64.to_bits()), UFC | IXC);
+    // The f64 product-step boundary is sign-symmetric in magnitude.
+    let above_min = (f64::MIN_POSITIVE * (1.0 + f64::EPSILON)).to_bits();
+    let nabove_min = above_min | 0x8000_0000_0000_0000;
+    assert_eq!(run64(0xee00, 0x2b01, 0, nabove_min, (1.0 - 2f64.powi(-52)).to_bits()), UFC | IXC);
+    assert_eq!(run64(0xee00, 0x2b01, 0, nabove_min, (1.0 - 2f64.powi(-53)).to_bits()), IXC);
     assert_eq!(run64(0xee00, 0x2b01, inf, 1.1f64.to_bits(), 1.1f64.to_bits()), IXC);
     assert_eq!(run64(0xee00, 0x2b01, one, 0, inf), IOC);
     assert_eq!(run64(0xee00, 0x2b01, one, inf, 2.0f64.to_bits()), 0);
