@@ -21,7 +21,7 @@
 //! (the caller reads a size or a name out of the wrong offset), which is why it is
 //! worth taking rather than refusing the calls.
 
-use crate::host_calls::{FiosOverlay, FiosOverlayModifyError, GuestCtx};
+use crate::host_calls::{FiosOverlay, FiosOverlayModifyError, FiosResolveIntent, GuestCtx};
 use crate::hostcall;
 
 use super::iofilemgr::read_cstr;
@@ -384,25 +384,29 @@ fn write_resolved_to(ctx: &mut GuestCtx, out: u32, max: u32, resolved: &str) -> 
     }
 }
 
-/// int _sceFiosKernelOverlayResolveSync(SceUID pid, int resolve_flag,
+/// The resolve intent a guest `resolve_for_write` selects.
+fn intent(resolve_for_write: i32) -> FiosResolveIntent {
+    if resolve_for_write != 0 {
+        FiosResolveIntent::Write
+    } else {
+        FiosResolveIntent::Read
+    }
+}
+
+/// int _sceFiosKernelOverlayResolveSync(SceUID pid, int resolve_for_write,
 ///     const char *in_path, SceFiosResolveSyncSyscallArgs *args)
 ///
 /// Run a path through every registered overlay and hand back what the filesystem
 /// should actually see. This is the call the whole layer exists for: FIOS2's user
-/// half resolves here and then opens the result with ordinary `sceIo*`.
-///
-/// `resolve_flag`'s bit meanings are not published, so it is not consulted and
-/// every guest resolve is a READ resolve. That is a deliberate limit: guessing
-/// which bit means "for writing" could send reads into a writable overlay's
-/// `src` before anything is written there. The write intent exists internally
-/// (`VitaState::fios_resolve_with_intent`) for a caller that knows it is
-/// resolving a write; this surface does not claim to know.
+/// half resolves here and then opens the result with ordinary `sceIo*`. A nonzero
+/// `resolve_for_write` selects the write intent, so a writable overlay lands in
+/// its `src` even before anything is written there.
 #[hostcall]
 pub(super) fn overlay_resolve_sync(
     ctx: &mut GuestCtx,
     st: &mut VitaState,
     pid: i32,
-    _resolve_flag: i32,
+    resolve_for_write: i32,
     in_path: Ptr,
     args: Ptr,
 ) -> i32 {
@@ -410,7 +414,8 @@ pub(super) fn overlay_resolve_sync(
         EINVAL
     } else {
         let path = read_cstr(ctx, in_path.addr());
-        let resolved = st.fios_resolve(&path, ORDER_MIN, ORDER_MAX);
+        let resolved =
+            st.fios_resolve_with_intent(&path, ORDER_MIN, ORDER_MAX, intent(resolve_for_write));
         tracing::trace!(target: "vitaslop::io", path, resolved, "fios2 resolve");
         st.journal(|| {
             format!(
@@ -422,7 +427,7 @@ pub(super) fn overlay_resolve_sync(
     }
 }
 
-/// int _sceFiosKernelOverlayResolveWithRangeSync(SceUID pid, int resolve_flag,
+/// int _sceFiosKernelOverlayResolveWithRangeSync(SceUID pid, int resolve_for_write,
 ///     const char *in_path, SceFiosResolveWithRangeSyncSyscallArgs *args)
 ///
 /// The same resolve restricted to an `order` window, which is how a caller asks
@@ -434,7 +439,7 @@ pub(super) fn overlay_resolve_with_range_sync(
     ctx: &mut GuestCtx,
     st: &mut VitaState,
     pid: i32,
-    _resolve_flag: i32,
+    resolve_for_write: i32,
     in_path: Ptr,
     args: Ptr,
 ) -> i32 {
@@ -444,15 +449,16 @@ pub(super) fn overlay_resolve_with_range_sync(
         let orders = ctx.read_u32(args.addr() + RESOLVE_RANGE_ORDERS);
         let (min_order, max_order) = (orders as u8, (orders >> 8) as u8);
         let path = read_cstr(ctx, in_path.addr());
-        let resolved = st.fios_resolve(&path, min_order, max_order);
+        let resolved =
+            st.fios_resolve_with_intent(&path, min_order, max_order, intent(resolve_for_write));
         st.journal(|| format!("fios resolve [{min_order}..{max_order}] {path:?} -> {resolved:?}"));
         write_resolved(ctx, args.addr(), &resolved)
     }
 }
 
-/// int sceFiosOverlayResolveSync02(SceUID pid, int resolve_flag, const char *in_path,
+/// int sceFiosOverlayResolveSync02(SceUID pid, int resolve_for_write, const char *in_path,
 ///     char *out_path, SceSize max_path)
-/// int sceFiosOverlayResolveWithRangeSync02(SceUID pid, int resolve_flag,
+/// int sceFiosOverlayResolveWithRangeSync02(SceUID pid, int resolve_for_write,
 ///     const char *in_path, char *out_path, SceSize max_path, SceUInt8 min_order,
 ///     SceUInt8 max_order)
 ///
@@ -472,7 +478,7 @@ pub(super) fn overlay_resolve_sync02(
     ctx: &mut GuestCtx,
     st: &mut VitaState,
     pid: i32,
-    _resolve_flag: i32,
+    resolve_for_write: i32,
     in_path: Ptr,
     out_path: Ptr,
     max_path: u32,
@@ -481,7 +487,8 @@ pub(super) fn overlay_resolve_sync02(
         EINVAL
     } else {
         let path = read_cstr(ctx, in_path.addr());
-        let resolved = st.fios_resolve(&path, ORDER_MIN, ORDER_MAX);
+        let resolved =
+            st.fios_resolve_with_intent(&path, ORDER_MIN, ORDER_MAX, intent(resolve_for_write));
         st.journal(|| format!("fios resolve02 {path:?} -> {resolved:?}"));
         write_resolved_to(ctx, out_path.addr(), max_path, &resolved)
     }
@@ -493,7 +500,7 @@ pub(super) fn overlay_resolve_with_range_sync02(
     ctx: &mut GuestCtx,
     st: &mut VitaState,
     pid: i32,
-    _resolve_flag: i32,
+    resolve_for_write: i32,
     in_path: Ptr,
     out_path: Ptr,
     max_path: u32,
@@ -505,7 +512,8 @@ pub(super) fn overlay_resolve_with_range_sync02(
     } else {
         let (min_order, max_order) = (min_order as u8, max_order as u8);
         let path = read_cstr(ctx, in_path.addr());
-        let resolved = st.fios_resolve(&path, min_order, max_order);
+        let resolved =
+            st.fios_resolve_with_intent(&path, min_order, max_order, intent(resolve_for_write));
         st.journal(|| format!("fios resolve02 [{min_order}..{max_order}] {path:?} -> {resolved:?}"));
         write_resolved_to(ctx, out_path.addr(), max_path, &resolved)
     }
@@ -701,6 +709,66 @@ mod tests {
         let mut slice = SliceMemory(mem);
         let mut ctx = GuestCtx::new(regs, &mut vfp, &mut slice, 0);
         f(&mut ctx)
+    }
+
+    #[test]
+    fn resolve_for_write_lands_in_writable_overlay_src() {
+        let mut st = state();
+        st.add_file("app0:data/file", b"dst".to_vec());
+        st.fios_overlay_add(FiosOverlay {
+            id: 0,
+            kind: 3,
+            order: 0,
+            pid: 0,
+            dst: "app0:data".into(),
+            src: "ux0:overlay".into(),
+        })
+        .unwrap();
+        let mut mem = vec![0u8; 8192];
+        mem[100..115].copy_from_slice(b"app0:data/file\0");
+        // Args block at 200 names the output at 300; range bounds at +8.
+        mem[200..204].copy_from_slice(&300u32.to_le_bytes());
+        mem[204..208].copy_from_slice(&128u32.to_le_bytes());
+        mem[208] = 0;
+        mem[209] = 255;
+        let out = |mem: &[u8]| {
+            let end = mem[300..].iter().position(|&b| b == 0).unwrap();
+            String::from_utf8(mem[300..300 + end].to_vec()).unwrap()
+        };
+        for (for_write, want) in [(0, "app0:data/file"), (1, "ux0:overlay/file")] {
+            for range in [false, true] {
+                let mut regs = [0u32; 16];
+                regs[1] = for_write;
+                regs[2] = 100;
+                regs[3] = 200;
+                with_ctx(&mut regs, &mut mem, |ctx| {
+                    if range {
+                        overlay_resolve_with_range_sync(ctx, &mut st)
+                    } else {
+                        overlay_resolve_sync(ctx, &mut st)
+                    }
+                });
+                assert_eq!(regs[0], 0);
+                assert_eq!(out(&mem), want, "args form range={range}");
+                let mut regs = [0u32; 16];
+                regs[1] = for_write;
+                regs[2] = 100;
+                regs[3] = 300;
+                regs[13] = 4000;
+                mem[4000..4004].copy_from_slice(&128u32.to_le_bytes());
+                mem[4004..4008].copy_from_slice(&0u32.to_le_bytes());
+                mem[4008..4012].copy_from_slice(&255u32.to_le_bytes());
+                with_ctx(&mut regs, &mut mem, |ctx| {
+                    if range {
+                        overlay_resolve_with_range_sync02(ctx, &mut st)
+                    } else {
+                        overlay_resolve_sync02(ctx, &mut st)
+                    }
+                });
+                assert_eq!(regs[0], 0);
+                assert_eq!(out(&mem), want, "flat form range={range}");
+            }
+        }
     }
 
     #[test]
