@@ -1070,3 +1070,81 @@ fn fpscr_mul_inexact_raises_ixc() {
     assert_eq!(run64(0x2b01, 0x7ff0_0000_0000_0001, one), IOC); // sNaN
     assert_eq!(run64(0x2b01, 0x7ff8_0000_0000_0000, one), 0); // qNaN
 }
+
+#[test]
+fn fpscr_add_sub_inexact_raises_ixc() {
+    const IOC: u32 = 1;
+    const OFC: u32 = 1 << 2;
+    const IXC: u32 = 1 << 4;
+    const MASK: u32 = IOC | OFC | IXC;
+    // vadd/vsub.f32 s7, s0, s1; vmrs r0, fpscr; bx lr
+    let run32 = |hw2: u16, a: u32, b: u32| {
+        let code: Vec<u8> = [0xee70, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        vm.get_reg(0) & MASK
+    };
+    let one = 1.0f32.to_bits();
+    let inf = f32::INFINITY.to_bits();
+    // 1 + 2^-24 is a tie that rounds back to 1; 1 + 2^-23 is exact.
+    assert_eq!(run32(0x3a20, one, 2f32.powi(-24).to_bits()), IXC);
+    assert_eq!(run32(0x3a20, one, 2f32.powi(-23).to_bits()), 0);
+    // A tiny operand lost entirely is still inexact, either operation.
+    assert_eq!(run32(0x3a20, one, 1), IXC);
+    assert_eq!(run32(0x3a60, one, 1), IXC);
+    assert_eq!(run32(0x3a60, one, 2f32.powi(-24).to_bits()), 0); // exact below 1
+    assert_eq!(run32(0x3a60, one, 2f32.powi(-25).to_bits()), IXC);
+    assert_eq!(run32(0x3a60, 1.5f32.to_bits(), 0.5f32.to_bits()), 0);
+    assert_eq!(run32(0x3a20, f32::MAX.to_bits(), one), IXC);
+    // Overflow, invalid, and NaN cases keep only their own flags.
+    assert_eq!(run32(0x3a20, f32::MAX.to_bits(), f32::MAX.to_bits()), OFC | IXC);
+    assert_eq!(run32(0x3a20, inf, inf | 0x8000_0000), IOC);
+    assert_eq!(run32(0x3a20, inf, one), 0);
+    assert_eq!(run32(0x3a20, 0x7f80_0001, one), IOC);
+    assert_eq!(run32(0x3a20, 0x7fc0_0000, one), 0);
+
+    // vadd/vsub.f64 d2, d0, d1; vmrs r0, fpscr; bx lr
+    let run64 = |hw2: u16, a: u64, b: u64| {
+        let code: Vec<u8> = [0xee30, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        for (n, w) in [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]
+            .iter()
+            .enumerate()
+        {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        vm.get_reg(0) & MASK
+    };
+    let one = 1.0f64.to_bits();
+    let inf = f64::INFINITY.to_bits();
+    assert_eq!(run64(0x2b01, one, 2f64.powi(-53).to_bits()), IXC);
+    assert_eq!(run64(0x2b01, one, 2f64.powi(-52).to_bits()), 0);
+    assert_eq!(run64(0x2b01, one, 1), IXC);
+    assert_eq!(run64(0x2b41, one, 1), IXC);
+    assert_eq!(run64(0x2b41, one, 2f64.powi(-53).to_bits()), 0); // exact below 1
+    assert_eq!(run64(0x2b41, one, 2f64.powi(-54).to_bits()), IXC);
+    assert_eq!(run64(0x2b41, 1.5f64.to_bits(), 0.5f64.to_bits()), 0);
+    assert_eq!(run64(0x2b01, f64::MAX.to_bits(), one), IXC);
+    // Cancellation to a subnormal is exact: both operands are multiples of it.
+    let min_normal = 2f64.powi(-1022).to_bits();
+    assert_eq!(run64(0x2b41, min_normal, min_normal - 1), 0);
+    assert_eq!(run64(0x2b01, f64::MAX.to_bits(), f64::MAX.to_bits()), OFC | IXC);
+    assert_eq!(run64(0x2b01, inf, inf | 0x8000_0000_0000_0000), IOC);
+    assert_eq!(run64(0x2b01, inf, one), 0);
+    assert_eq!(run64(0x2b01, 0x7ff0_0000_0000_0001, one), IOC);
+    assert_eq!(run64(0x2b01, 0x7ff8_0000_0000_0000, one), 0);
+}
+
