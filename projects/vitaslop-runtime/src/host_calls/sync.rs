@@ -1339,6 +1339,27 @@ impl SyncObjects {
         }
     }
 
+    /// `sceKernelSignalCondTo`: release only the named waiter, wherever it sits
+    /// in the queue. A target that is not waiting on this cond releases nobody;
+    /// the signal is not remembered for a later wait.
+    pub(super) fn cond_signal_to(
+        &mut self,
+        cx: &mut Sched,
+        w: &mut dyn GuestWords,
+        uid: i32,
+        target: i32,
+    ) {
+        let Some(c) = self.conds.iter_mut().find(|c| c.uid == uid) else {
+            return;
+        };
+        let Some(pos) = c.waiters.iter().position(|waiter| waiter.thid == target) else {
+            return;
+        };
+        c.waiters.remove(pos);
+        let mutex = c.mutex;
+        self.mutex_acquire_for(cx, w, mutex, target);
+    }
+
     /// Destroy condition variable `uid`: drop the record and release every parked
     /// waiter with `SCE_KERNEL_ERROR_WAIT_DELETE_COND`, re-acquiring the associated
     /// mutex for each first - a cond wait returns holding its mutex, on an error path
@@ -1421,6 +1442,30 @@ impl SyncObjects {
                     wake!(cx, t);
                 }
             }
+        }
+    }
+
+    /// `sceKernelSignalLwCondTo`: the lightweight twin of
+    /// [`cond_signal_to`](Self::cond_signal_to) - only the named waiter is
+    /// released, and it re-acquires the bound mutex before it runs.
+    pub(super) fn lwcond_signal_to(
+        &mut self,
+        cx: &mut Sched,
+        w: &mut dyn GuestWords,
+        work: u32,
+        target: i32,
+    ) {
+        let Some(pos) = self
+            .lwcond_waiters
+            .iter()
+            .position(|&(thid, cond, _)| thid == target && cond == work)
+        else {
+            return;
+        };
+        self.lwcond_waiters.remove(pos);
+        match self.lwcond_mutex_of(work) {
+            Some(mutex_work) => self.lwmutex_acquire_for(cx, w, mutex_work, target),
+            None => wake!(cx, target),
         }
     }
 

@@ -1200,6 +1200,58 @@ fn cond_signal_all_wakes_every_waiter() {
     assert_eq!(st.take_wakes(), vec![2]);
 }
 
+#[test]
+fn cond_signal_to_releases_only_the_named_waiter() {
+    let mut st = state();
+    let kw = &mut Words::default();
+    let m = st.create_mutex(kw, "test", 0, 0);
+    let cv = st.create_cond(m);
+    for t in [1, 2] {
+        st.set_current(t);
+        assert!(st.mutex_lock(kw, m));
+        st.cond_wait(kw, cv, 0);
+    }
+    // Naming a thread that is not waiting releases nobody, and the signal is
+    // not remembered for a later wait.
+    st.set_current(3);
+    st.cond_signal_to(kw, cv, 99);
+    assert!(st.take_wakes().is_empty());
+    // Naming the second waiter releases it ahead of the first: it takes the
+    // free mutex and wakes, while thread 1 stays parked on the cond.
+    st.cond_signal_to(kw, cv, 2);
+    assert_eq!(st.take_wakes(), vec![2]);
+    st.set_current(3);
+    assert!(st.mutex_contended(kw, m), "thread 2 re-acquired the mutex");
+    // Thread 1 is still there to be signalled, and queues behind thread 2.
+    st.cond_signal_to(kw, cv, 1);
+    assert!(st.take_wakes().is_empty());
+    st.set_current(2);
+    let _ = st.mutex_unlock(kw, m);
+    assert_eq!(st.take_wakes(), vec![1]);
+
+    // The lightweight twin: two waiters, signal the second by name.
+    let w = &mut Words::default();
+    let mutex_work = 0x8000;
+    let cond_work = 0x8100;
+    created_lwmutex(&mut st, w, mutex_work);
+    st.lwcond_bind_mutex(cond_work, mutex_work);
+    for t in [4, 5] {
+        st.set_current(t);
+        assert!(st.lwmutex_lock(w, mutex_work, None));
+        assert!(st.lwcond_wait(w, cond_work, 0));
+    }
+    st.set_current(6);
+    st.lwcond_signal_to(w, cond_work, 99);
+    assert!(st.take_wakes().is_empty());
+    st.lwcond_signal_to(w, cond_work, 5);
+    assert_eq!(st.take_wakes(), vec![5]);
+    st.lwcond_signal_to(w, cond_work, 4);
+    assert!(st.take_wakes().is_empty(), "thread 4 queues behind thread 5");
+    st.set_current(5);
+    assert_eq!(st.lwmutex_unlock(w, mutex_work), Ok(()));
+    assert_eq!(st.take_wakes(), vec![4]);
+}
+
 /// `cpuAffinityMask` 0 is "inherit calling thread affinity mask": a thread the main thread
 /// creates with 0 gets main's mask (from the title's `SceProcessParam`), a grandchild
 /// created with 0 gets its creator's, and a named mask is kept as named.

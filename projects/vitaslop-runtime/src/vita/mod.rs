@@ -1634,11 +1634,8 @@ fn dispatch_inner(
         lw_nid::CREATE_LW_COND => cont!(lwsync::create_lw_cond(ctx, st)),
         lw_nid::WAIT_LW_COND | lw_nid::WAIT_LW_COND_CB => lwsync::wait_lw_cond(ctx, st),
         lw_nid::SIGNAL_LW_COND => cont!(lwsync::signal_lw_cond(ctx, st, false)),
-        // SignalLwCondAll wakes every waiter; SignalLwCondTo targets one thread,
-        // approximated by a broadcast (a spurious wake re-checks and re-waits).
-        lw_nid::SIGNAL_LW_COND_ALL | lw_nid::SIGNAL_LW_COND_TO => {
-            cont!(lwsync::signal_lw_cond(ctx, st, true))
-        }
+        lw_nid::SIGNAL_LW_COND_ALL => cont!(lwsync::signal_lw_cond(ctx, st, true)),
+        lw_nid::SIGNAL_LW_COND_TO => cont!(lwsync::signal_lw_cond_to(ctx, st)),
         // A lightweight mutex genuinely blocks on contention and enforces mutual
         // exclusion (keyed by its guest work-area address). The `_CB` lock variant
         // additionally processes pending callbacks - none are queued in this model, so
@@ -1688,6 +1685,7 @@ fn dispatch_inner(
         sync_nid::WAIT_COND => sync::wait_cond(ctx, st),
         sync_nid::SIGNAL_COND => cont!(sync::signal_cond(ctx, st, false)),
         sync_nid::SIGNAL_COND_ALL => cont!(sync::signal_cond(ctx, st, true)),
+        sync_nid::SIGNAL_COND_TO => cont!(sync::signal_cond_to(ctx, st)),
         sync_nid::DELETE_COND => cont!(sync::delete_cond(ctx, st)),
         sync_nid::CREATE_EVENT_FLAG => cont!(sync::create_event_flag(ctx, st)),
         sync_nid::SET_EVENT_FLAG => cont!(sync::set_event_flag(ctx, st)),

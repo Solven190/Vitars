@@ -2224,6 +2224,7 @@ pub mod sync {
     pub const WAIT_COND: u32 = 0xC88D_44AD;
     pub const SIGNAL_COND: u32 = 0x6ED2_E2DC;
     pub const SIGNAL_COND_ALL: u32 = 0xC2E7_AC22;
+    pub const SIGNAL_COND_TO: u32 = 0x1269_F4EC;
     pub const DELETE_COND: u32 = 0x879E_6EBD;
 }
 
@@ -3326,6 +3327,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sy::WAIT_COND => "sceKernelWaitCond",
         sy::SIGNAL_COND => "sceKernelSignalCond",
         sy::SIGNAL_COND_ALL => "sceKernelSignalCondAll",
+        sy::SIGNAL_COND_TO => "sceKernelSignalCondTo",
         sy::DELETE_COND => "sceKernelDeleteCond",
         // GXM render-state setters, getters, cube texture, sampler-state setters.
         g::SET_CULL_MODE => "sceGxmSetCullMode",

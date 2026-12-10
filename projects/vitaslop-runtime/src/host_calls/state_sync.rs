@@ -485,6 +485,13 @@ impl VitaState {
         self.sync.cond_signal(&mut cx, w, uid, all)
     }
 
+    /// `sceKernelSignalCondTo`: wake only `target` if it is parked on cond
+    /// `uid`, re-acquiring the cond's mutex first.
+    pub fn cond_signal_to(&mut self, w: &mut dyn GuestWords, uid: i32, target: i32) {
+        let mut cx = sched!(self);
+        self.sync.cond_signal_to(&mut cx, w, uid, target)
+    }
+
     // --- lightweight condition variables ---
 
     /// Record a lightweight condition variable's associated lightweight mutex at
@@ -528,6 +535,13 @@ impl VitaState {
     pub fn lwcond_signal(&mut self, w: &mut dyn GuestWords, work: u32, all: bool) {
         let mut cx = sched!(self);
         self.sync.lwcond_signal(&mut cx, w, work, all)
+    }
+
+    /// `sceKernelSignalLwCondTo`: wake only `target` if it is parked on cond
+    /// `work`, re-acquiring the bound mutex first.
+    pub fn lwcond_signal_to(&mut self, w: &mut dyn GuestWords, work: u32, target: i32) {
+        let mut cx = sched!(self);
+        self.sync.lwcond_signal_to(&mut cx, w, work, target)
     }
 
     /// Destroy lightweight cond `work`, releasing its parked waiters with

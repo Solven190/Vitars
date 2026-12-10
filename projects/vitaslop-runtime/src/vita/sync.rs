@@ -685,6 +685,17 @@ pub(super) fn signal_cond(ctx: &mut GuestCtx, st: &mut VitaState, all: bool) {
     ctx.ret(0);
 }
 
+/// int sceKernelSignalCondTo(SceUID condId, SceUID threadId)
+pub(super) fn signal_cond_to(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let id = ctx.arg(0) as i32;
+    let target = ctx.arg(1) as i32;
+    tracing::trace!(target: "vitaslop::sema", cond = id, target, thread = st.current_thread(), lr = format_args!("{:#010x}", ctx.regs[14]), "cond SIGNAL TO");
+    if st.is_preemptive() {
+        st.cond_signal_to(ctx, id, target);
+    }
+    ctx.ret(0);
+}
+
 // --- event flag ---
 
 /// SceUID sceKernelCreateEventFlag(const char *name, int attr, int initPattern,

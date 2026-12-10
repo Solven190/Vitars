@@ -129,6 +129,18 @@ pub(super) fn signal_lw_cond(ctx: &mut GuestCtx, st: &mut VitaState, all: bool) 
     ctx.ret(0);
 }
 
+/// int sceKernelSignalLwCondTo(SceKernelLwCondWork *work, SceUID threadId)
+pub(super) fn signal_lw_cond_to(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let work = ctx.arg(0);
+    let target = ctx.arg(1) as i32;
+    if st.is_preemptive()
+        && let Some(canonical) = resolve_cond(ctx, st, work)
+    {
+        st.lwcond_signal_to(ctx, canonical, target);
+    }
+    ctx.ret(0);
+}
+
 /// Diagnostic: capture the first few `sceKernelWaitLwCond(work, *timeout)` calls -
 /// the cond work pointer and the timeout (0 = infinite wait). Distinguishes a
 /// producer/consumer wait from a timed delay loop. Capped, then free.
