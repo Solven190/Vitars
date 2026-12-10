@@ -25,6 +25,16 @@ const SCE_KERNEL_ERROR_WAIT_DELETE_LW_MUTEX: u32 = 0x8002_81C2;
 /// because the cond was deleted.
 const SCE_KERNEL_ERROR_WAIT_DELETE_LW_COND: u32 = 0x8002_81C3;
 
+/// `SCE_KERNEL_ERROR_WAIT_CANCEL` (`psp2/kernel/error.h`): a parked wait was
+/// cancelled by its object's cancel call.
+const SCE_KERNEL_ERROR_WAIT_CANCEL: u32 = 0x8002_8007;
+
+/// `SCE_KERNEL_ERROR_ILLEGAL_COUNT`: a lock depth a non-recursive mutex cannot hold.
+const SCE_KERNEL_ERROR_ILLEGAL_COUNT: u32 = 0x8002_000F;
+
+/// `SCE_KERNEL_MUTEX_ATTR_RECURSIVE`: the attribute bit a depth above one requires.
+const SCE_KERNEL_MUTEX_ATTR_RECURSIVE: u32 = 0x02;
+
 /// Unlock refusal codes (`psp2/kernel/error.h`): releasing a mutex the caller
 /// does not own, and releasing more levels than the owner holds.
 pub(super) const SCE_KERNEL_ERROR_MUTEX_UNLOCK_UDF: u32 = 0x8002_8144;
@@ -652,6 +662,64 @@ impl SyncObjects {
             }
         }
         true
+    }
+
+    /// Cancel mutex `uid` (`sceKernelCancelMutex`): release every parked locker with
+    /// `SCE_KERNEL_ERROR_WAIT_CANCEL`, then reset the lock to `new_count` - at or below
+    /// zero it is left free, above zero the CALLER owns it at exactly that depth,
+    /// replacing whoever held it. `owner` is the caller in the preemptive model and
+    /// `None` in the single-thread one, where ownership is not tracked and seeding a
+    /// depth would freeze it in the info report (the create rule). Returns how many
+    /// waiters were released; `None` for an unknown uid, `Err` for a depth above one
+    /// on a non-recursive mutex, and either refusal leaves the mutex untouched.
+    pub(super) fn mutex_cancel(
+        &mut self,
+        cx: &mut Sched,
+        w: &mut dyn GuestWords,
+        uid: i32,
+        new_count: i32,
+        owner: Option<i32>,
+    ) -> Option<Result<i32, u32>> {
+        let idx = self.mutexes.iter().position(|m| m.uid == uid)?;
+        if new_count > 1 && self.mutexes[idx].attr & SCE_KERNEL_MUTEX_ATTR_RECURSIVE == 0 {
+            return Some(Err(SCE_KERNEL_ERROR_ILLEGAL_COUNT));
+        }
+        let waiters = std::mem::take(&mut self.mutexes[idx].waiters);
+        let released = waiters.len() as i32;
+        // Reset exactly one home, the one `mutex_in_table` names.
+        if self.mutex_in_table(w, uid) {
+            use crate::vita::kmutex;
+            if new_count > 0
+                && let Some(owner) = owner
+            {
+                kmutex::set_owner(w, self.mutex_table, uid, owner);
+                kmutex::set_count(w, self.mutex_table, uid, new_count);
+            } else {
+                // `count == 0` IS free in the table; the owner word is then unread.
+                kmutex::set_count(w, self.mutex_table, uid, 0);
+            }
+            kmutex::set_waiters(w, self.mutex_table, uid, 0);
+        } else if let Some(m) = self.mutexes.iter_mut().find(|m| m.uid == uid) {
+            match (new_count > 0).then_some(owner).flatten() {
+                Some(owner) => {
+                    m.owner = Some(owner);
+                    m.count = new_count;
+                }
+                None => {
+                    m.owner = None;
+                    m.count = 0;
+                }
+            }
+        }
+        for waiter in waiters {
+            wake!(cx, waiter.thid);
+            // A cond waiter re-acquiring this mutex already carries its resume code;
+            // a second code would stay pending and corrupt its next wait, as at delete.
+            if !cx.resume_codes.iter().any(|&(t, _)| t == waiter.thid) {
+                cx.resume_code(waiter.thid, SCE_KERNEL_ERROR_WAIT_CANCEL);
+            }
+        }
+        Some(Ok(released))
     }
 
     pub(super) fn mutex_lock(

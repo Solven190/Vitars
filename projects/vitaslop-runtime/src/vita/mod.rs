@@ -1665,6 +1665,7 @@ fn dispatch_inner(
         sync_nid::DELETE_MUTEX => cont!(sync::delete_mutex(ctx, st)),
         sync_nid::CLOSE_MUTEX => cont!(sync::close_mutex(ctx, st)),
         sync_nid::OPEN_MUTEX => cont!(sync::open_mutex(ctx, st)),
+        sync_nid::CANCEL_MUTEX => cont!(sync::cancel_mutex(ctx, st)),
         sync_nid::CREATE_SEMA | sync_nid::CREATE_SEMA_16XX => cont!(sync::create_sema(ctx, st)),
         sync_nid::CREATE_RW_LOCK => cont!(sync::create_rwlock(ctx, st)),
         sync_nid::DELETE_RW_LOCK => cont!(sync::delete_rwlock(ctx, st)),

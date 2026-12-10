@@ -2158,6 +2158,10 @@ pub mod sync {
     pub const CLOSE_MUTEX: u32 = 0x03E2_3AF6;
     /// `sceKernelOpenMutex`: resolve a live openable mutex by creation name.
     pub const OPEN_MUTEX: u32 = 0x52E1_7182;
+    /// `int sceKernelCancelMutex(SceUID mutexid, int newCount, int *numWaitThreads)`:
+    /// release every waiter with `SCE_KERNEL_ERROR_WAIT_CANCEL` and reset the lock to
+    /// `newCount` for the caller (free at or below zero).
+    pub const CANCEL_MUTEX: u32 = 0x2144_890D;
     pub const CREATE_SEMA: u32 = 0x1BD6_7366;
     /// `sceKernelCreateSema_16XX`: the pre-3.60 firmware NID for the same call the
     /// SDK later re-exported as `CREATE_SEMA`. Titles built against an older SDK
@@ -3336,6 +3340,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sy::DELETE_MUTEX => "sceKernelDeleteMutex",
         sy::CLOSE_MUTEX => "sceKernelCloseMutex",
         sy::OPEN_MUTEX => "sceKernelOpenMutex",
+        sy::CANCEL_MUTEX => "sceKernelCancelMutex",
         sy::CREATE_SEMA | sy::CREATE_SEMA_16XX => "sceKernelCreateSema",
         sy::CREATE_RW_LOCK => "sceKernelCreateRWLock",
         sy::DELETE_RW_LOCK => "sceKernelDeleteRWLock",

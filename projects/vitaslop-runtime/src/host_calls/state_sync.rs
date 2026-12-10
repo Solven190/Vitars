@@ -194,6 +194,20 @@ impl VitaState {
         self.sync.delete_mutex(&mut cx, w, uid)
     }
 
+    /// `sceKernelCancelMutex`: release the parked lockers with WAIT_CANCEL, then reset
+    /// the lock to `new_count` for the caller (free at or below zero). `None` when
+    /// `uid` is not a mutex; `Err` is the refusal code for an impossible depth.
+    pub fn mutex_cancel(
+        &mut self,
+        w: &mut dyn GuestWords,
+        uid: i32,
+        new_count: i32,
+    ) -> Option<Result<i32, u32>> {
+        let owner = self.is_preemptive().then_some(self.current);
+        let mut cx = sched!(self);
+        self.sync.mutex_cancel(&mut cx, w, uid, new_count, owner)
+    }
+
     /// [`mutex_lock`](Self::mutex_lock) with `sceKernelLockMutex`'s timeout:
     /// a parked caller wakes with `SCE_KERNEL_ERROR_WAIT_TIMEOUT` at the deadline.
     #[inline]

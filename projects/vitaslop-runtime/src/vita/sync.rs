@@ -165,6 +165,34 @@ pub(super) fn unlock_mutex(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, coun
     }
 }
 
+/// int sceKernelCancelMutex(SceUID mutexid, int newCount, int *numWaitThreads)
+///
+/// Releases every thread waiting on the mutex with `SCE_KERNEL_ERROR_WAIT_CANCEL`
+/// and resets the lock: `newCount` at or below zero leaves it free, above zero the
+/// caller owns it at that depth, replacing the previous owner. `numWaitThreads`
+/// may be NULL; when given it receives how many waiters were released. An id that
+/// names no mutex is refused with the family's unknown-id error and writes nothing.
+#[hostcall]
+pub(super) fn cancel_mutex(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    id: i32,
+    new_count: i32,
+    out: Ptr,
+) -> i32 {
+    // Expression-bodied, for the reason `get_sema_info` states.
+    match st.mutex_cancel(ctx, id, new_count) {
+        Some(Ok(waiters)) => {
+            if !out.is_null() {
+                ctx.write_u32(out.addr(), waiters as u32);
+            }
+            0
+        }
+        Some(Err(code)) => code as i32,
+        None => SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID as i32,
+    }
+}
+
 /// Which of this module's NIDs the transpiler may emit INLINE.
 ///
 /// Only the uncontended take and release of a KERNEL MUTEX, and only under the preemptive
@@ -2073,6 +2101,161 @@ mod zero_timeout_tests {
                 ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID,
                 "a deleted flag is unknown again"
             );
+        });
+    }
+
+    /// Cancelling a mutex releases its parked lockers with WAIT_CANCEL and resets
+    /// the lock to the caller's count; refusals write nothing and leave it untouched.
+    #[test]
+    fn cancelling_a_mutex_releases_waiters_and_resets_the_lock() {
+        // First call through dispatch with the raw NID: unhandled before this batch.
+        // A third party cancels a held, contended table mutex to a depth of one.
+        with(|ctx, st| {
+            st.set_mutex_table(0x2000);
+            let id = st.create_mutex(ctx, "m", 0, 0);
+            assert!(st.mutex_lock(ctx, id), "thread 1 holds it");
+            st.set_current(2);
+            assert!(!st.mutex_lock(ctx, id), "thread 2 parks on it");
+            st.set_current(3);
+            assert!(!st.mutex_lock(ctx, id), "thread 3 parks on it");
+            st.set_current(9);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = OUT_PTR;
+            assert!(matches!(
+                super::super::dispatch(0, 0x2144_890D, ctx, st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(OUT_PTR), 2, "both waiters reported");
+            assert_eq!(st.take_wakes(), vec![2, 3]);
+            assert_eq!(st.take_resume_code(2), Some(0x8002_8007), "WAIT_CANCEL");
+            assert_eq!(st.take_resume_code(3), Some(0x8002_8007), "WAIT_CANCEL");
+            let info = st.mutex_info(ctx, id).expect("a live mutex");
+            assert_eq!((info.3, info.4, info.5), (1, 9, 0), "caller owns it now");
+            let entry = crate::vita::kmutex::entry_addr(0x2000, id);
+            assert_eq!(
+                ctx.read_u32(entry + crate::vita::kmutex::off::WAITERS),
+                0,
+                "the table waiter count is republished"
+            );
+        });
+        // A count at or below zero leaves the mutex free, whoever held it.
+        for new_count in [0, -1] {
+            with(|ctx, st| {
+                let id = st.create_mutex(ctx, "m", 0, 0);
+                assert!(st.mutex_lock(ctx, id));
+                st.set_current(2);
+                assert!(!st.mutex_lock(ctx, id));
+                st.set_current(9);
+                ctx.regs[0] = id as u32;
+                ctx.regs[1] = new_count as u32;
+                ctx.regs[2] = OUT_PTR;
+                cancel_mutex(ctx, st);
+                assert_eq!(ctx.regs[0], 0);
+                assert_eq!(ctx.read_u32(OUT_PTR), 1);
+                assert_eq!(st.take_resume_code(2), Some(0x8002_8007));
+                let info = st.mutex_info(ctx, id).expect("a live mutex");
+                assert_eq!((info.3, info.4, info.5), (0, 0, 0), "free, nobody waiting");
+            });
+        }
+        // A recursive mutex resets to the deeper count; a non-recursive one refuses
+        // that depth, writes nothing, and keeps its owner and waiter.
+        with(|ctx, st| {
+            let id = st.create_mutex(ctx, "m", SCE_KERNEL_MUTEX_ATTR_RECURSIVE, 0);
+            st.set_current(9);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 2;
+            ctx.regs[2] = 0; // the count pointer is optional
+            cancel_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            let info = st.mutex_info(ctx, id).expect("a live mutex");
+            assert_eq!((info.3, info.4), (2, 9));
+        });
+        with(|ctx, st| {
+            let id = st.create_mutex(ctx, "m", 0, 0);
+            assert!(st.mutex_lock(ctx, id), "thread 1 holds it");
+            st.set_current(2);
+            assert!(!st.mutex_lock(ctx, id), "thread 2 parks on it");
+            st.set_current(9);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 2;
+            ctx.regs[2] = OUT_PTR;
+            cancel_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_ILLEGAL_COUNT);
+            assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
+            assert!(st.take_wakes().is_empty(), "the waiter stays parked");
+            let info = st.mutex_info(ctx, id).expect("a live mutex");
+            assert_eq!((info.3, info.4, info.5), (1, 1, 1), "untouched");
+        });
+        // Unknown, wrong-family and deleted ids report the mutex family's error.
+        with(|ctx, st| {
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = 0x7777;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = OUT_PTR;
+            cancel_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
+        });
+        with(|ctx, st| {
+            let sema = st.create_sema("s", 0, 0, 1);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = sema as u32;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = OUT_PTR;
+            cancel_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
+            assert!(st.sema_exists(sema), "the semaphore is untouched");
+        });
+        with(|ctx, st| {
+            let id = st.create_mutex(ctx, "m", 0, 0);
+            assert!(st.delete_mutex(ctx, id));
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = OUT_PTR;
+            cancel_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
+        });
+        // Single-thread model: ownership is not tracked, so a positive count is
+        // accepted and reported with no waiters, but no depth is seeded.
+        with(|ctx, st| {
+            st.set_preemptive(false);
+            let id = st.create_mutex(ctx, "m", 0, 0);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = OUT_PTR;
+            cancel_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(OUT_PTR), 0);
+            let info = st.mutex_info(ctx, id).expect("a live mutex");
+            assert_eq!((info.3, info.4), (0, 0), "no frozen depth");
+        });
+        // A cond waiter queued re-acquiring keeps its own resume code, as at delete.
+        with(|ctx, st| {
+            let mutex = st.create_mutex(ctx, "m", 0, 0);
+            let cond = st.create_cond("", 0, mutex);
+            st.set_current(2);
+            assert!(st.mutex_lock(ctx, mutex));
+            st.cond_wait(ctx, cond, 0);
+            st.set_current(1);
+            assert!(st.mutex_lock(ctx, mutex), "thread 1 takes the released mutex");
+            assert!(st.delete_cond(ctx, cond));
+            st.set_current(9);
+            ctx.regs[0] = mutex as u32;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = OUT_PTR;
+            cancel_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(OUT_PTR), 1);
+            assert_eq!(st.take_wakes(), vec![2]);
+            assert_eq!(st.take_resume_code(2), Some(0x8002_81A4));
+            assert_eq!(st.take_resume_code(2), None, "no stale second code");
         });
     }
 
