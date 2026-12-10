@@ -6609,37 +6609,109 @@ fn emit_sign64(f: &mut Body, n: u8) {
     f.instruction(&W::I32WrapI64);
 }
 
-/// Push whether the f32 product S`rn` * S`rm` is infinite from infinite operands.
+/// Push whether the f32 product S`rn` * S`rm` is infinite, by overflow or operand.
 fn emit_product_inf32(f: &mut Body, rn: u8, rm: u8) {
-    emit_class32(f, rn, 1);
-    emit_class32(f, rm, 2);
-    emit_class32(f, rm, 1);
-    f.instruction(&W::I32Or);
+    get_s_f32(f, rn);
+    get_s_f32(f, rm);
+    f.instruction(&W::F32Mul);
+    f.instruction(&W::I32ReinterpretF32);
+    f.instruction(&W::I32Const(0x7fff_ffff));
     f.instruction(&W::I32And);
-    emit_class32(f, rm, 1);
-    emit_class32(f, rn, 2);
-    emit_class32(f, rn, 1);
-    f.instruction(&W::I32Or);
-    f.instruction(&W::I32And);
-    f.instruction(&W::I32Or);
+    f.instruction(&W::I32Const(0x7f80_0000));
+    f.instruction(&W::I32Eq);
 }
 
-/// Push whether the f64 product D`rn` * D`rm` is infinite from infinite operands.
+/// Push whether the f64 product D`rn` * D`rm` is infinite, by overflow or operand.
 fn emit_product_inf64(f: &mut Body, rn: u8, rm: u8) {
-    emit_class64(f, rn, 1);
-    emit_class64(f, rm, 2);
-    emit_class64(f, rm, 1);
-    f.instruction(&W::I32Or);
-    f.instruction(&W::I32And);
-    emit_class64(f, rm, 1);
-    emit_class64(f, rn, 2);
-    emit_class64(f, rn, 1);
-    f.instruction(&W::I32Or);
-    f.instruction(&W::I32And);
-    f.instruction(&W::I32Or);
+    get_d_f64(f, rn);
+    get_d_f64(f, rm);
+    f.instruction(&W::F64Mul);
+    f.instruction(&W::I64ReinterpretF64);
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+    f.instruction(&W::I64Eq);
 }
 
-/// Raise FPSCR.IOC for an f32 multiply-accumulate, before the result overwrites an operand.
+/// Raise FPSCR.OFC/IXC when an f32 multiply-accumulate step overflows.
+fn emit_mul_acc_overflow_flags32(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
+    for bit in [2, 4] {
+        // The product step overflows from finite operands.
+        emit_finite32(f, rn);
+        emit_finite32(f, rm);
+        f.instruction(&W::I32And);
+        emit_product_inf32(f, rn, rm);
+        f.instruction(&W::I32And);
+        // The accumulate step overflows from a finite accumulator and product.
+        emit_finite32(f, rd);
+        get_s_f32(f, rn);
+        get_s_f32(f, rm);
+        f.instruction(&W::F32Mul);
+        f.instruction(&W::I32ReinterpretF32);
+        f.instruction(&W::I32Const(0x7fff_ffff));
+        f.instruction(&W::I32And);
+        f.instruction(&W::I32Const(0x7f80_0000));
+        f.instruction(&W::I32LtU);
+        f.instruction(&W::I32And);
+        get_s_f32(f, rd);
+        if neg {
+            f.instruction(&W::F32Neg);
+        }
+        get_s_f32(f, rn);
+        get_s_f32(f, rm);
+        f.instruction(&W::F32Mul);
+        f.instruction(if sub { &W::F32Sub } else { &W::F32Add });
+        f.instruction(&W::I32ReinterpretF32);
+        f.instruction(&W::I32Const(0x7fff_ffff));
+        f.instruction(&W::I32And);
+        f.instruction(&W::I32Const(0x7f80_0000));
+        f.instruction(&W::I32Eq);
+        f.instruction(&W::I32And);
+        f.instruction(&W::I32Or);
+        emit_cumulative_or(f, bit);
+    }
+}
+
+/// Raise FPSCR.OFC/IXC when an f64 multiply-accumulate step overflows.
+fn emit_mul_acc_overflow_flags64(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
+    for bit in [2, 4] {
+        // The product step overflows from finite operands.
+        emit_finite64(f, rn);
+        emit_finite64(f, rm);
+        f.instruction(&W::I32And);
+        emit_product_inf64(f, rn, rm);
+        f.instruction(&W::I32And);
+        // The accumulate step overflows from a finite accumulator and product.
+        emit_finite64(f, rd);
+        get_d_f64(f, rn);
+        get_d_f64(f, rm);
+        f.instruction(&W::F64Mul);
+        f.instruction(&W::I64ReinterpretF64);
+        f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+        f.instruction(&W::I64And);
+        f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+        f.instruction(&W::I64LtU);
+        f.instruction(&W::I32And);
+        get_d_f64(f, rd);
+        if neg {
+            f.instruction(&W::F64Neg);
+        }
+        get_d_f64(f, rn);
+        get_d_f64(f, rm);
+        f.instruction(&W::F64Mul);
+        f.instruction(if sub { &W::F64Sub } else { &W::F64Add });
+        f.instruction(&W::I64ReinterpretF64);
+        f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+        f.instruction(&W::I64And);
+        f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+        f.instruction(&W::I64Eq);
+        f.instruction(&W::I32And);
+        f.instruction(&W::I32Or);
+        emit_cumulative_or(f, bit);
+    }
+}
+
+/// Raise FPSCR.IOC/OFC/IXC for an f32 multiply-accumulate, before the result overwrites an operand.
 fn emit_mul_acc_flags32(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
     emit_snan32(f, rd);
     emit_snan32(f, rn);
@@ -6669,9 +6741,10 @@ fn emit_mul_acc_flags32(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bo
     f.instruction(&W::I32And);
     f.instruction(&W::I32Or);
     emit_ioc_or(f);
+    emit_mul_acc_overflow_flags32(f, rd, rn, rm, sub, neg);
 }
 
-/// Raise FPSCR.IOC for an f64 multiply-accumulate, before the result overwrites an operand.
+/// Raise FPSCR.IOC/OFC/IXC for an f64 multiply-accumulate, before the result overwrites an operand.
 fn emit_mul_acc_flags64(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
     emit_snan64(f, rd);
     emit_snan64(f, rn);
@@ -6701,6 +6774,7 @@ fn emit_mul_acc_flags64(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bo
     f.instruction(&W::I32And);
     f.instruction(&W::I32Or);
     emit_ioc_or(f);
+    emit_mul_acc_overflow_flags64(f, rd, rn, rm, sub, neg);
 }
 
 /// Raise FPSCR.IOC/IXC for `vcvt.{s,u}32.f32` on a NaN, infinite, or overflowing operand.

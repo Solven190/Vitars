@@ -895,3 +895,90 @@ fn fpscr_arithmetic_overflow_raises_ofc_and_ixc() {
     assert_eq!(run64(0xee20, 0x2b01, max, one), 0);
     assert_eq!(run64(0xee80, 0x2b01, max, one), 0);
 }
+
+#[test]
+fn fpscr_mul_acc_overflow_raises_ofc_ixc_and_ioc() {
+    const IOC: u32 = 1;
+    const OFC: u32 = 1 << 2;
+    const IXC: u32 = 1 << 4;
+    const MASK: u32 = IOC | OFC | IXC;
+    // vmla family.f32 s7, s0, s1; vmrs r0, fpscr; bx lr
+    let run32 = |hw1: u16, hw2: u16, acc: u32, a: u32, b: u32| {
+        let code: Vec<u8> = [hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_s(7, f32::from_bits(acc));
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        vm.get_reg(0) & MASK
+    };
+    let max = f32::MAX.to_bits();
+    let nmax = max | 0x8000_0000;
+    let one = 1.0f32.to_bits();
+    let two = 2.0f32.to_bits();
+    let inf = f32::INFINITY.to_bits();
+    let ninf = inf | 0x8000_0000;
+    // A finite product overflowing to infinity raises OFC with IXC.
+    assert_eq!(run32(0xee40, 0x3a20, one, max, two), OFC | IXC); // vmla
+    // Against an opposite-sign infinite accumulator it also raises IOC.
+    assert_eq!(run32(0xee40, 0x3a20, ninf, max, two), IOC | OFC | IXC);
+    assert_eq!(run32(0xee40, 0x3a20, inf, max, two), OFC | IXC);
+    assert_eq!(run32(0xee40, 0x3a60, inf, max, two), IOC | OFC | IXC); // vmls
+    // A finite accumulator and product whose sum overflows raises OFC/IXC.
+    assert_eq!(run32(0xee40, 0x3a20, max, one, max), OFC | IXC);
+    assert_eq!(run32(0xee40, 0x3a60, max, one, nmax), OFC | IXC); // vmls
+    assert_eq!(run32(0xee50, 0x3a60, nmax, one, nmax), OFC | IXC); // vnmla
+    assert_eq!(run32(0xee50, 0x3a20, nmax, one, max), OFC | IXC); // vnmls
+    // An infinite product from an infinite operand is not overflow.
+    assert_eq!(run32(0xee40, 0x3a20, one, inf, two), 0);
+    assert_eq!(run32(0xee40, 0x3a20, inf, one, one), 0);
+    // Invalid product and signaling accumulator keep their IOC.
+    assert_eq!(run32(0xee40, 0x3a20, one, 0, inf), IOC);
+    assert_eq!(run32(0xee40, 0x3a20, 0x7f80_0001, max, two), IOC | OFC | IXC);
+    assert_eq!(run32(0xee40, 0x3a20, 0x7fc0_0000, max, two), OFC | IXC);
+
+    // vmla/vmls.f64 d2, d0, d1; vmrs r0, fpscr; bx lr
+    let run64 = |hw1: u16, hw2: u16, acc: u64, a: u64, b: u64| {
+        let code: Vec<u8> = [hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        for (n, w) in [
+            a as u32,
+            (a >> 32) as u32,
+            b as u32,
+            (b >> 32) as u32,
+            acc as u32,
+            (acc >> 32) as u32,
+        ]
+        .iter()
+        .enumerate()
+        {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        vm.get_reg(0) & MASK
+    };
+    let max = f64::MAX.to_bits();
+    let nmax = max | 0x8000_0000_0000_0000;
+    let one = 1.0f64.to_bits();
+    let two = 2.0f64.to_bits();
+    let inf = f64::INFINITY.to_bits();
+    let ninf = inf | 0x8000_0000_0000_0000;
+    assert_eq!(run64(0xee00, 0x2b01, one, max, two), OFC | IXC); // vmla
+    assert_eq!(run64(0xee00, 0x2b01, ninf, max, two), IOC | OFC | IXC);
+    assert_eq!(run64(0xee00, 0x2b01, inf, max, two), OFC | IXC);
+    assert_eq!(run64(0xee00, 0x2b01, max, one, max), OFC | IXC);
+    assert_eq!(run64(0xee10, 0x2b01, max, one, nmax), OFC | IXC); // vmls
+    assert_eq!(run64(0xee00, 0x2b01, one, inf, two), 0);
+    assert_eq!(run64(0xee00, 0x2b01, inf, one, one), 0);
+    assert_eq!(run64(0xee00, 0x2b01, one, 0, inf), IOC);
+}
