@@ -1682,6 +1682,7 @@ fn dispatch_inner(
         sync_nid::TRY_LOCK_WRITE_RW_LOCK => cont!(sync::try_lock_rwlock(ctx, st, true)),
         sync_nid::UNLOCK_READ_RW_LOCK => cont!(sync::unlock_rwlock(ctx, st, false)),
         sync_nid::UNLOCK_WRITE_RW_LOCK => cont!(sync::unlock_rwlock(ctx, st, true)),
+        sync_nid::CANCEL_RW_LOCK => cont!(sync::cancel_rwlock(ctx, st)),
         // `sceKernelWaitSemaCB` is the same wait, at which the kernel also delivers
         // the calling thread's pending async callbacks. Callback delivery here is
         // driven by the scheduler (the display queue runs its callbacks on its own

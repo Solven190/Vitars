@@ -2187,6 +2187,11 @@ pub mod sync {
     pub const TRY_LOCK_WRITE_RW_LOCK: u32 = 0x206C_BB66;
     pub const UNLOCK_READ_RW_LOCK: u32 = 0x3EF9_1145;
     pub const UNLOCK_WRITE_RW_LOCK: u32 = 0xB415_1397;
+    /// `int sceKernelCancelRWLock(SceUID rwLockId, SceUInt32 *pNumReadWaitThreads,
+    /// SceUInt32 *pNumWriteWaitThreads, SceInt32 flag)`: release every waiter with
+    /// `SCE_KERNEL_ERROR_WAIT_CANCEL` and reset the lock; flag 1 leaves the caller
+    /// holding it for writing.
+    pub const CANCEL_RW_LOCK: u32 = 0x190C_A94B;
     /// `sceKernelOpenSema`: resolve an EXISTING openable semaphore by name. Not a
     /// create - two modules share one semaphore this way.
     pub const OPEN_SEMA: u32 = 0xCBE2_35C7;
@@ -3367,6 +3372,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sy::TRY_LOCK_WRITE_RW_LOCK => "sceKernelTryLockWriteRWLock",
         sy::UNLOCK_READ_RW_LOCK => "sceKernelUnlockReadRWLock",
         sy::UNLOCK_WRITE_RW_LOCK => "sceKernelUnlockWriteRWLock",
+        sy::CANCEL_RW_LOCK => "sceKernelCancelRWLock",
         sy::WAIT_SEMA => "sceKernelWaitSema",
         sy::SIGNAL_SEMA => "sceKernelSignalSema",
         sy::POLL_SEMA => "sceKernelPollSema",

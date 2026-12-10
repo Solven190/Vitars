@@ -1385,6 +1385,48 @@ pub(super) fn unlock_rwlock(ctx: &mut GuestCtx, st: &mut VitaState, write: bool)
     ctx.ret(code);
 }
 
+/// int sceKernelCancelRWLock(SceUID rwLockId, SceUInt32 *pNumReadWaitThreads,
+///     SceUInt32 *pNumWriteWaitThreads, SceInt32 flag)
+///
+/// Releases every thread waiting on the lock with `SCE_KERNEL_ERROR_WAIT_CANCEL`
+/// and resets it, dropping every current holder: `flag` 0 leaves it free, `flag`
+/// 1 (`SCE_KERNEL_RW_LOCK_CANCEL_WITH_WRITE_LOCK`) leaves the caller holding it
+/// for writing at depth one, and any other flag is refused with
+/// `SCE_KERNEL_ERROR_INVALID_FLAGS`. Either count pointer may be NULL; when
+/// given it receives how many waiters of that mode were released, and both read
+/// 0 when the cancel fails - an id naming no reader/writer lock, or a bad flag.
+#[hostcall]
+pub(super) fn cancel_rwlock(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    id: i32,
+    read_out: Ptr,
+    write_out: Ptr,
+    flag: i32,
+) -> i32 {
+    // The counts read 0 if the cancel fails, so they are cleared before it runs.
+    if !read_out.is_null() {
+        ctx.write_u32(read_out.addr(), 0);
+    }
+    if !write_out.is_null() {
+        ctx.write_u32(write_out.addr(), 0);
+    }
+    // Expression-bodied, for the reason `get_sema_info` states.
+    match st.rwlock_cancel(id, flag) {
+        Some(Ok((read_waiters, write_waiters))) => {
+            if !read_out.is_null() {
+                ctx.write_u32(read_out.addr(), read_waiters);
+            }
+            if !write_out.is_null() {
+                ctx.write_u32(write_out.addr(), write_waiters);
+            }
+            0
+        }
+        Some(Err(code)) => code as i32,
+        None => SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID as i32,
+    }
+}
+
 // --- delete / close ---
 
 /// int sceKernelDeleteMutex(SceUID id): destroy the mutex, releasing parked lockers
@@ -2521,6 +2563,256 @@ mod zero_timeout_tests {
             assert_eq!(st.take_wakes(), vec![2]);
             assert_eq!(st.take_resume_code(2), Some(0x8002_81A4));
             assert_eq!(st.take_resume_code(2), None, "no stale second code");
+        });
+    }
+
+    /// Cancelling a reader/writer lock releases its parked lockers with
+    /// WAIT_CANCEL, split by mode, and resets the lock; a failed cancel zeroes
+    /// both counts and leaves the lock untouched.
+    #[test]
+    fn cancelling_an_rwlock_releases_waiters_and_resets_the_lock() {
+        use crate::host_calls::RwLockResult as R;
+        // First call through dispatch with the raw NID: unhandled before this batch.
+        // A third party cancels a read-held lock with writers and a reader parked.
+        with(|ctx, st| {
+            let id = st.create_rwlock("rw", 0);
+            assert_eq!(st.rwlock_try(id, false), R::Done, "thread 1 reads");
+            st.set_current(2);
+            assert_eq!(st.rwlock_try(id, true), R::Busy);
+            st.rwlock_block(id, true, None);
+            st.set_current(3);
+            assert_eq!(st.rwlock_try(id, false), R::Busy, "a writer is queued");
+            st.rwlock_block(id, false, None);
+            st.set_current(4);
+            assert_eq!(st.rwlock_try(id, true), R::Busy);
+            st.rwlock_block(id, true, None);
+            st.set_current(9);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.write_u32(OUT_PTR + 4, 43);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = OUT_PTR;
+            ctx.regs[2] = OUT_PTR + 4;
+            ctx.regs[3] = 0;
+            assert!(matches!(
+                super::super::dispatch(0, 0x190C_A94B, ctx, st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(OUT_PTR), 1, "one reader released");
+            assert_eq!(ctx.read_u32(OUT_PTR + 4), 2, "two writers released");
+            assert_eq!(st.take_wakes(), vec![2, 4, 3], "writers first");
+            for thid in [2, 3, 4] {
+                assert_eq!(st.take_resume_code(thid), Some(0x8002_8007), "WAIT_CANCEL");
+                assert_eq!(st.take_resume_code(thid), None, "no stale second code");
+            }
+            let info = st.rwlock_info(id).expect("a live rwlock");
+            assert_eq!((info.2, info.3, info.4, info.5), (0, 0, 0, 0), "free");
+            st.set_current(1);
+            assert_eq!(st.rwlock_unlock(id, false), R::NotOwned, "holders dropped");
+            st.set_current(5);
+            assert_eq!(st.rwlock_try(id, true), R::Done, "a writer gets in now");
+        });
+        // Flag 1 leaves the caller holding the write lock, whoever held it; the
+        // count pointers are optional.
+        with(|ctx, st| {
+            let id = st.create_rwlock("rw", 0);
+            assert_eq!(st.rwlock_try(id, false), R::Done, "thread 1 reads");
+            st.set_current(2);
+            assert_eq!(st.rwlock_try(id, false), R::Done, "thread 2 reads");
+            st.set_current(3);
+            assert_eq!(st.rwlock_try(id, true), R::Busy);
+            st.rwlock_block(id, true, None);
+            st.set_current(9);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = 1;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(st.take_wakes(), vec![3]);
+            assert_eq!(st.take_resume_code(3), Some(0x8002_8007));
+            let info = st.rwlock_info(id).expect("a live rwlock");
+            assert_eq!((info.2, info.3), (1, 9), "the caller writes now");
+            st.set_current(1);
+            assert_eq!(st.rwlock_unlock(id, false), R::NotOwned, "readers dropped");
+            st.set_current(9);
+            assert_eq!(st.rwlock_unlock(id, true), R::Done);
+        });
+        // The caller already holding it is no obstacle, recursive or not: the
+        // reset replaces its hold with exactly one write level under flag 1.
+        with(|ctx, st| {
+            let id = st.create_rwlock("rw", 0);
+            st.set_current(9);
+            assert_eq!(st.rwlock_try(id, false), R::Done, "the caller reads");
+            st.set_current(2);
+            assert_eq!(st.rwlock_try(id, true), R::Busy);
+            st.rwlock_block(id, true, None);
+            st.set_current(9);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = OUT_PTR;
+            ctx.regs[3] = 1;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(OUT_PTR), 1, "one writer released");
+            let info = st.rwlock_info(id).expect("a live rwlock");
+            assert_eq!((info.2, info.3), (1, 9), "read hold replaced by write");
+        });
+        with(|ctx, st| {
+            let id = st.create_rwlock("rw", 0x02);
+            st.set_current(9);
+            assert_eq!(st.rwlock_try(id, true), R::Done);
+            assert_eq!(st.rwlock_try(id, true), R::Done);
+            assert_eq!(st.rwlock_try(id, false), R::Done);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = 1;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            let info = st.rwlock_info(id).expect("a live rwlock");
+            assert_eq!((info.2, info.3), (1, 9), "depth reset to one");
+        });
+        // Flag 0 frees a lock the caller itself writes.
+        with(|ctx, st| {
+            let id = st.create_rwlock("rw", 0);
+            st.set_current(9);
+            assert_eq!(st.rwlock_try(id, true), R::Done);
+            st.set_current(2);
+            assert_eq!(st.rwlock_try(id, false), R::Busy);
+            st.rwlock_block(id, false, None);
+            st.set_current(9);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = OUT_PTR;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = 0;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(OUT_PTR), 1, "one reader released");
+            let info = st.rwlock_info(id).expect("a live rwlock");
+            assert_eq!((info.2, info.3), (0, 0), "free");
+        });
+        // A flag outside 0 and 1 is refused, compared unsigned; the counts read
+        // 0 and the holder and waiter are untouched.
+        for flag in [2u32, (-1i32) as u32] {
+            with(|ctx, st| {
+                let id = st.create_rwlock("rw", 0);
+                assert_eq!(st.rwlock_try(id, true), R::Done, "thread 1 writes");
+                st.set_current(2);
+                assert_eq!(st.rwlock_try(id, false), R::Busy);
+                st.rwlock_block(id, false, None);
+                st.set_current(9);
+                ctx.write_u32(OUT_PTR, 42);
+                ctx.write_u32(OUT_PTR + 4, 43);
+                ctx.regs[0] = id as u32;
+                ctx.regs[1] = OUT_PTR;
+                ctx.regs[2] = OUT_PTR + 4;
+                ctx.regs[3] = flag;
+                cancel_rwlock(ctx, st);
+                assert_eq!(ctx.regs[0], 0x8002_000A, "INVALID_FLAGS");
+                assert_eq!(ctx.read_u32(OUT_PTR), 0, "counts read 0 on failure");
+                assert_eq!(ctx.read_u32(OUT_PTR + 4), 0, "counts read 0 on failure");
+                assert!(st.take_wakes().is_empty(), "the waiter stays parked");
+                let info = st.rwlock_info(id).expect("a live rwlock");
+                assert_eq!((info.2, info.3, info.4), (1, 1, 1), "untouched");
+            });
+        }
+        // Unknown, wrong-family and deleted ids report the rwlock family's
+        // error and zero the counts. The flag is checked once the uid names an
+        // object and before its class: a wrong-family uid with a bad flag
+        // reports the flag, a uid naming nothing reports itself unknown.
+        with(|ctx, st| {
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.write_u32(OUT_PTR + 4, 43);
+            ctx.regs[0] = 0x7777;
+            ctx.regs[1] = OUT_PTR;
+            ctx.regs[2] = OUT_PTR + 4;
+            ctx.regs[3] = 0;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 0);
+            assert_eq!(ctx.read_u32(OUT_PTR + 4), 0);
+        });
+        with(|ctx, st| {
+            ctx.regs[0] = 0x7777;
+            ctx.regs[1] = OUT_PTR;
+            ctx.regs[2] = OUT_PTR + 4;
+            ctx.regs[3] = 2;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
+        });
+        with(|ctx, st| {
+            let sema = st.create_sema("s", 0, 0, 1);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = sema as u32;
+            ctx.regs[1] = OUT_PTR;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = 0;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 0);
+            assert!(st.sema_exists(sema), "the semaphore is untouched");
+        });
+        with(|ctx, st| {
+            let sema = st.create_sema("s", 0, 0, 1);
+            ctx.regs[0] = sema as u32;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = 2;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], 0x8002_000A, "INVALID_FLAGS");
+            assert!(st.sema_exists(sema), "the semaphore is untouched");
+        });
+        with(|ctx, st| {
+            let timer = st.create_timer("t", 0);
+            ctx.regs[0] = timer as u32;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = 2;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], 0x8002_000A, "INVALID_FLAGS");
+            assert!(st.timer_time_us(timer).is_some(), "the timer is untouched");
+        });
+        with(|ctx, st| {
+            let id = st.create_rwlock("rw", 0);
+            assert!(st.delete_rwlock(id));
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = OUT_PTR;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = 2;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 0);
+        });
+        // Single-thread model: ownership is not tracked, so flag 1 is accepted
+        // and reports no waiters, but no write hold is seeded; an unknown id is
+        // still refused.
+        with(|ctx, st| {
+            st.set_preemptive(false);
+            let id = st.create_rwlock("rw", 0);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.write_u32(OUT_PTR + 4, 43);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = OUT_PTR;
+            ctx.regs[2] = OUT_PTR + 4;
+            ctx.regs[3] = 1;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(OUT_PTR), 0);
+            assert_eq!(ctx.read_u32(OUT_PTR + 4), 0);
+            let info = st.rwlock_info(id).expect("a live rwlock");
+            assert_eq!((info.2, info.3), (0, 0), "no frozen hold");
+        });
+        with(|ctx, st| {
+            st.set_preemptive(false);
+            ctx.regs[0] = 0x7777;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = 0;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
         });
     }
 

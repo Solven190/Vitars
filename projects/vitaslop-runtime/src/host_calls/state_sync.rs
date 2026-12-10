@@ -312,6 +312,25 @@ impl VitaState {
         self.sync.rwlock_unlock(&mut cx, uid, write)
     }
 
+    /// `sceKernelCancelRWLock`: release the parked lockers with WAIT_CANCEL and
+    /// reset the lock - free, or write-held by the caller when `flag` asks for
+    /// it. `None` when `uid` is not a reader/writer lock; `Err` is the refusal
+    /// code for a flag outside 0 and 1. The flag is checked once the uid names
+    /// an object and before its class, so a timer or thread uid with a bad flag
+    /// reports the flag; the synchronization families are checked the same way
+    /// inside [`SyncObjects::rwlock_cancel`].
+    pub fn rwlock_cancel(&mut self, uid: i32, flag: i32) -> Option<Result<(u32, u32), u32>> {
+        if flag as u32 > 1
+            && self.sync.rwlock_info(uid).is_none()
+            && (self.timer_time_us(uid).is_some() || self.thread_exists(uid))
+        {
+            return Some(Err(super::sync::SCE_KERNEL_ERROR_INVALID_FLAGS));
+        }
+        let owner = self.is_preemptive().then_some(self.current);
+        let mut cx = sched!(self);
+        self.sync.rwlock_cancel(&mut cx, uid, flag, owner)
+    }
+
     // --- lightweight mutexes, whose state lives in the GUEST WORK AREA ---
 
     /// Register the lightweight mutex at `work` and lay its state out there

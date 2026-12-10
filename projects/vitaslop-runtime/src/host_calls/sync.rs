@@ -32,6 +32,10 @@ const SCE_KERNEL_ERROR_WAIT_CANCEL: u32 = 0x8002_8007;
 /// `SCE_KERNEL_ERROR_ILLEGAL_COUNT`: a lock depth a non-recursive mutex cannot hold.
 const SCE_KERNEL_ERROR_ILLEGAL_COUNT: u32 = 0x8002_000F;
 
+/// `SCE_KERNEL_ERROR_INVALID_FLAGS` (`psp2/kernel/error.h`): a flag word outside the
+/// values the call defines.
+pub(super) const SCE_KERNEL_ERROR_INVALID_FLAGS: u32 = 0x8002_000A;
+
 /// `SCE_KERNEL_MUTEX_ATTR_RECURSIVE`: the attribute bit a depth above one requires.
 const SCE_KERNEL_MUTEX_ATTR_RECURSIVE: u32 = 0x02;
 
@@ -907,6 +911,75 @@ impl SyncObjects {
             cx.resume_code(w.thid, SCE_KERNEL_ERROR_WAIT_DELETE);
         }
         true
+    }
+
+    /// Whether `uid` names any live synchronization object, of whatever family.
+    /// A cancel call checks its flag only once the uid names an object and before
+    /// it checks the object's class, so a wrong-family uid with a bad flag reports
+    /// the flag, while a uid naming nothing reports itself unknown.
+    pub(super) fn sync_object_exists(&self, uid: i32) -> bool {
+        self.sema_exists(uid)
+            || self.mutex_exists(uid)
+            || self.cond_exists(uid)
+            || self.evf_exists(uid)
+            || self.rwlocks.iter().any(|l| l.uid == uid)
+            || self.msg_pipe_params.contains_key(&uid)
+    }
+
+    /// Cancel reader/writer lock `uid` (`sceKernelCancelRWLock`): release every
+    /// parked locker with `SCE_KERNEL_ERROR_WAIT_CANCEL` - the writers first, then
+    /// the readers - and reset the lock, dropping every current holder. `flag` 1
+    /// (`SCE_KERNEL_RW_LOCK_CANCEL_WITH_WRITE_LOCK`) leaves the CALLER holding it
+    /// for writing at depth one; `flag` 0 leaves it free. Any other flag, compared
+    /// unsigned, is refused with `SCE_KERNEL_ERROR_INVALID_FLAGS` and leaves the
+    /// lock untouched. `owner` is the caller in the preemptive model and `None`
+    /// in the single-thread one, where ownership is not tracked and seeding a
+    /// depth would freeze it in the info report (the mutex cancel rule). Returns
+    /// the released `(readers, writers)`; `None` for a uid naming no
+    /// synchronization object, or naming one of another family with a valid flag.
+    pub(super) fn rwlock_cancel(
+        &mut self,
+        cx: &mut Sched,
+        uid: i32,
+        flag: i32,
+        owner: Option<i32>,
+    ) -> Option<Result<(u32, u32), u32>> {
+        let Some(idx) = self.rwlocks.iter().position(|l| l.uid == uid) else {
+            return (flag as u32 > 1 && self.sync_object_exists(uid))
+                .then_some(Err(SCE_KERNEL_ERROR_INVALID_FLAGS));
+        };
+        if flag as u32 > 1 {
+            return Some(Err(SCE_KERNEL_ERROR_INVALID_FLAGS));
+        }
+        let waiters = std::mem::take(&mut self.rwlocks[idx].waiters);
+        let write_waiters = waiters.iter().filter(|w| w.write).count() as u32;
+        let read_waiters = waiters.len() as u32 - write_waiters;
+        let l = &mut self.rwlocks[idx];
+        l.readers.clear();
+        match (flag == 1).then_some(owner).flatten() {
+            Some(owner) => {
+                l.writer = Some(owner);
+                l.write_count = 1;
+            }
+            None => {
+                l.writer = None;
+                l.write_count = 0;
+            }
+        }
+        for waiter in waiters
+            .iter()
+            .filter(|w| w.write)
+            .chain(waiters.iter().filter(|w| !w.write))
+        {
+            wake!(cx, waiter.thid);
+            // A waiter already carrying a resume code keeps exactly that one; a
+            // second code would stay pending and corrupt its next wait, as at
+            // the mutex cancel.
+            if !cx.resume_codes.iter().any(|&(t, _)| t == waiter.thid) {
+                cx.resume_code(waiter.thid, SCE_KERNEL_ERROR_WAIT_CANCEL);
+            }
+        }
+        Some(Ok((read_waiters, write_waiters)))
     }
 
     pub(super) fn rwlock_try(&mut self, uid: i32, write: bool, cur: i32) -> RwLockResult {
