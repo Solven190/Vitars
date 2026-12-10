@@ -1566,6 +1566,25 @@ pub(super) fn set_timer_time(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, ti
     }
 }
 
+/// int sceKernelGetTimerBase(SceUID timerId, SceKernelSysClock *baseTime)
+///
+/// The reference process time a running timer is measured from; 0 while stopped,
+/// even with a banked count. An unknown uid or a null pointer is refused and
+/// writes nothing.
+#[hostcall]
+pub(super) fn get_timer_base(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, out: Ptr) -> i32 {
+    match (out.addr(), st.timer_info(id)) {
+        (0, _) => SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID as i32,
+        (addr, Some((_, _, active, base, _))) => {
+            let base = if active { base } else { 0 };
+            ctx.write_u32(addr, base as u32);
+            ctx.write_u32(addr + 4, (base >> 32) as u32);
+            0
+        }
+        (_, None) => uid_not_found(st, id, "sceKernelGetTimerBase"),
+    }
+}
+
 /// SceUInt64 sceKernelGetTimerTimeWide(SceUID timerId)
 ///
 /// The same count as `sceKernelGetTimerTime`, RETURNED in r0:r1 (a 64-bit return, which
@@ -2761,6 +2780,73 @@ mod timer_info_tests {
             "a deleted timer is unknown again"
         );
         assert_eq!(get(&bytes), 42);
+    }
+
+    #[test]
+    fn base_is_zero_stopped_and_reference_time_running() {
+        fn base(bytes: &mut [u8], st: &mut VitaState, id: u32, addr: u32) -> u32 {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            (regs[0], regs[1]) = (id, addr);
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            get_timer_base(&mut ctx, st);
+            regs[0]
+        }
+        let wide = |b: &[u8]| {
+            u64::from_le_bytes(b[INFO as usize..INFO as usize + 8].try_into().unwrap())
+        };
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.charge_cpu_quantum(100_000);
+        let timer = st.create_timer("t", 0);
+        let sema = st.create_sema("s", 0, 0, 1);
+        assert_eq!(st.timer_set_time_us(timer, 7_000), Some(0));
+        let mut bytes = vec![0xffu8; 0x4000];
+
+        // First call through dispatch with the raw NID: unhandled before this batch.
+        {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            (regs[0], regs[1]) = (timer as u32, INFO);
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert!(matches!(
+                super::super::dispatch(0, 0x1F59_E04D, &mut ctx, &mut st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(regs[0], 0);
+        }
+        assert_eq!(wide(&bytes), 0, "stopped with a banked count");
+
+        assert_eq!(st.timer_start(timer), Some(false));
+        st.charge_cpu_quantum(5_000);
+        assert_eq!(base(&mut bytes, &mut st, timer as u32, INFO), 0);
+        assert_eq!(wide(&bytes), 93_000, "100000 start less 7000 banked");
+
+        assert_eq!(st.timer_stop(timer), Some(true));
+        assert_eq!(base(&mut bytes, &mut st, timer as u32, INFO), 0);
+        assert_eq!(wide(&bytes), 0, "stopped again");
+
+        for id in [0x7777, sema as u32] {
+            bytes[INFO as usize..INFO as usize + 8].copy_from_slice(&42u64.to_le_bytes());
+            assert_eq!(
+                base(&mut bytes, &mut st, id, INFO),
+                SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID
+            );
+            assert_eq!(wide(&bytes), 42, "refusal writes nothing");
+        }
+        assert_eq!(
+            base(&mut bytes, &mut st, timer as u32, 0),
+            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID
+        );
+        assert!(st.timer_delete(timer));
+        bytes[INFO as usize..INFO as usize + 8].copy_from_slice(&42u64.to_le_bytes());
+        assert_eq!(
+            base(&mut bytes, &mut st, timer as u32, INFO),
+            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID,
+            "a deleted timer is unknown again"
+        );
+        assert_eq!(wide(&bytes), 42);
     }
 }
 

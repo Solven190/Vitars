@@ -523,6 +523,7 @@ pub mod libkernel {
     /// `sceKernelSetTimerTime`: set a timer's count, returning the previous count
     /// through the same pointer.
     pub const SET_TIMER_TIME: u32 = 0xFFAD_717F;
+    pub const GET_TIMER_BASE: u32 = 0x1F59_E04D;
     // Per-thread signals (sceKernelSendSignal's counterpart).
     pub const WAIT_SIGNAL: u32 = 0xADCA_94E5;
     // Callback-processing variants of the blocking waits. Same wait, plus a point at
@@ -3886,6 +3887,7 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::GET_COND_INFO => "sceKernelGetCondInfo",
         lk::GET_TIMER_INFO => "sceKernelGetTimerInfo",
         lk::SET_TIMER_TIME => "sceKernelSetTimerTime",
+        lk::GET_TIMER_BASE => "sceKernelGetTimerBase",
         lk::WAIT_SIGNAL => "sceKernelWaitSignal",
         lk::WAIT_SEMA_CB => "sceKernelWaitSemaCB",
         lk::WAIT_THREAD_END_CB => "sceKernelWaitThreadEndCB",
