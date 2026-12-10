@@ -834,6 +834,75 @@ fn a_mutex_created_held_starts_at_its_init_depth() {
     );
 }
 
+/// A re-create over a parked queue must never PUBLISH the work area free or
+/// uncontended, even for one write: under the parallel run the inline form on
+/// another worker reads it while the create runs, and a stamped, free,
+/// uncontended moment is a take the handoff would then clobber, leaving two
+/// holders. The snapshots are every intermediate state a parallel reader
+/// could observe.
+#[test]
+fn recreating_a_lightweight_mutex_never_publishes_it_free_over_a_queue() {
+    struct Recording {
+        inner: Words,
+        work: u32,
+        snapshots: Vec<(bool, u32)>,
+    }
+    impl GuestWords for Recording {
+        fn word(&self, addr: u32) -> u32 {
+            self.inner.word(addr)
+        }
+        fn set_word(&mut self, addr: u32, value: u32) {
+            self.inner.set_word(addr, value);
+            self.snapshots.push((
+                lwwork::is_mutex(&self.inner, self.work),
+                lwwork::count_word(&self.inner, self.work),
+            ));
+        }
+    }
+    const WORK: u32 = 0xD000;
+    let mut st = state();
+    let w = &mut Recording {
+        inner: Words::default(),
+        work: WORK,
+        snapshots: Vec::new(),
+    };
+    st.set_current(1);
+    st.lwmutex_register_init(w, WORK, 1);
+    st.set_current(2);
+    assert!(!st.lwmutex_lock(w, WORK, None), "thread 2 parks");
+    st.set_current(3);
+    assert!(!st.lwmutex_lock(w, WORK, None), "thread 3 parks");
+    // Held re-create over the queue: no stamped moment without the bit.
+    w.snapshots.clear();
+    st.set_current(1);
+    st.lwmutex_register_init(w, WORK, 1);
+    assert!(
+        w.snapshots
+            .iter()
+            .all(|&(stamped, word)| !stamped || word & lwwork::CONTENDED != 0),
+        "held re-create published uncontended over a queue: {:?}",
+        w.snapshots
+    );
+    assert_eq!(w.word(WORK + 0x0c), 2, "both waiters still queued");
+    // Release hands to thread 2, thread 3 still queued behind it.
+    st.lwmutex_unlock(w, WORK);
+    assert_eq!(st.take_wakes(), vec![2]);
+    // Free re-create over the remaining queue: no stamped free moment.
+    w.snapshots.clear();
+    st.lwmutex_register(w, WORK);
+    assert!(
+        w.snapshots
+            .iter()
+            .all(|&(stamped, word)| !stamped || word & !lwwork::CONTENDED != 0),
+        "free re-create published free over a queue: {:?}",
+        w.snapshots
+    );
+    assert_eq!(st.take_wakes(), vec![3], "handed to the head waiter");
+    assert_eq!(lwwork::owner(w, WORK), 3);
+    assert_eq!(lwwork::count(w, WORK), 1);
+    assert_eq!(w.word(WORK + 0x0c), 0, "queue drained");
+}
+
 #[test]
 fn lightweight_mutex_blocks_and_hands_over_keyed_by_work_address() {
     let mut st = state();

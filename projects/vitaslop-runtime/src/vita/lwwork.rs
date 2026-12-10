@@ -109,21 +109,34 @@ fn set(w: &mut dyn GuestWords, work: u32, offset: u32, value: u32) {
 /// and so a fast path that reached it mid-init would see `id != work` and defer to the
 /// host rather than take a lock whose count word is still whatever the guest left there.
 pub fn init(w: &mut dyn GuestWords, work: u32) {
-    init_held(w, work, NO_OWNER as i32, 0);
+    init_held(w, work, NO_OWNER as i32, 0, 0);
 }
 
 /// [`init`] for a mutex created already held: `owner` holds it at depth `count`
-/// (`sceKernelCreateLwMutex`'s `initCount`). A zero count is the free form, owner
-/// word included, so the two creates cannot lay the work area out differently.
-pub fn init_held(w: &mut dyn GuestWords, work: u32, owner: i32, count: u32) {
+/// (`sceKernelCreateLwMutex`'s `initCount`), with `waiters` threads already parked
+/// on it. A zero count is the free form, owner word included, so the two creates
+/// cannot lay the work area out differently.
+///
+/// The parked-queue projections - the [`off::WAITERS`] word and the [`CONTENDED`]
+/// bit - are part of the layout written BEFORE the identity stamp, never
+/// republished after it: under the parallel run the inline form on another worker
+/// reads this work area while the create runs, and a moment where it reads
+/// stamped, free and uncontended over a parked queue is a moment it may take a
+/// mutex the host is about to hand to the head waiter.
+pub fn init_held(w: &mut dyn GuestWords, work: u32, owner: i32, count: u32, waiters: usize) {
     set(
         w,
         work,
         off::OWNER,
         if count == 0 { NO_OWNER } else { owner as u32 },
     );
-    set(w, work, off::COUNT, count);
-    set(w, work, off::WAITERS, 0);
+    set(
+        w,
+        work,
+        off::COUNT,
+        count | if waiters > 0 { CONTENDED } else { 0 },
+    );
+    set(w, work, off::WAITERS, waiters as u32);
     set(w, work, off::ID, work);
 }
 

@@ -957,36 +957,38 @@ impl SyncObjects {
         creator: i32,
     ) {
         let depth = init.max(0) as u32;
-        lwwork::init_held(w, work, creator, depth);
         if depth == 0 {
             // A free re-create over parked waiters must not orphan them on a
             // mutex nobody holds, waiting for an unlock that cannot come:
-            // hand it to the head of the queue, as a release would.
+            // hand it to the head of the queue, as a release would. The
+            // handoff is decided BEFORE anything is published and the work
+            // area is laid out already held by that waiter - publishing a
+            // free, uncontended mutex first would open a window where the
+            // parallel inline form takes it on another worker, only for the
+            // handoff to clobber that take and leave two holders.
             let next = {
                 let m = self.lwmutex_rec(work);
                 let next = (!m.waiters.is_empty()).then(|| {
                     let waiter = m.waiters.remove(0);
                     (waiter.thid, waiter.count)
                 });
-                lwwork::set_waiters(w, work, m.waiters.len());
-                next.map(|(thid, count)| (thid, count, !m.waiters.is_empty()))
+                next.map(|(thid, count)| (thid, count, m.waiters.len()))
             };
-            if let Some((thid, count, still_queued)) = next {
-                lwwork::hand_to(w, work, thid, count as u32, still_queued);
-                wake!(cx, thid);
+            match next {
+                Some((thid, count, remaining)) => {
+                    lwwork::init_held(w, work, thid, count as u32, remaining);
+                    wake!(cx, thid);
+                }
+                None => lwwork::init_held(w, work, creator, 0, 0),
             }
             return;
         }
-        // Re-creating held over parked waiters must not orphan them:
-        // republish both projections the init just cleared - the queue length
-        // the single-baton inline form reads and the CONTENDED bit the parallel
-        // inline form reads - so both stay off their fast paths and the host
-        // unlock hands off to the waiters.
+        // Re-creating held over parked waiters must not orphan them: the
+        // queue projections go into the layout itself, so there is no window
+        // where the CONTENDED bit the parallel inline form reads is cleared
+        // over a parked queue and the host unlock is bypassed.
         let waiters = self.lwmutex_rec(work).waiters.len();
-        lwwork::set_waiters(w, work, waiters);
-        if waiters > 0 {
-            lwwork::set_held(w, work, depth, true);
-        }
+        lwwork::init_held(w, work, creator, depth, waiters);
     }
 
     pub(super) fn lwmutex_set_meta(&mut self, work: u32, name: String, attr: u32, init: i32) {
