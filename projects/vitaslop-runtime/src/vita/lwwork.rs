@@ -109,8 +109,20 @@ fn set(w: &mut dyn GuestWords, work: u32, offset: u32, value: u32) {
 /// and so a fast path that reached it mid-init would see `id != work` and defer to the
 /// host rather than take a lock whose count word is still whatever the guest left there.
 pub fn init(w: &mut dyn GuestWords, work: u32) {
-    set(w, work, off::OWNER, NO_OWNER);
-    set(w, work, off::COUNT, 0);
+    init_held(w, work, NO_OWNER as i32, 0);
+}
+
+/// [`init`] for a mutex created already held: `owner` holds it at depth `count`
+/// (`sceKernelCreateLwMutex`'s `initCount`). A zero count is the free form, owner
+/// word included, so the two creates cannot lay the work area out differently.
+pub fn init_held(w: &mut dyn GuestWords, work: u32, owner: i32, count: u32) {
+    set(
+        w,
+        work,
+        off::OWNER,
+        if count == 0 { NO_OWNER } else { owner as u32 },
+    );
+    set(w, work, off::COUNT, count);
     set(w, work, off::WAITERS, 0);
     set(w, work, off::ID, work);
 }

@@ -755,6 +755,86 @@ fn kernel_mutex_lock_and_unlock_counts_move_the_whole_depth() {
 }
 
 #[test]
+fn a_mutex_created_held_starts_at_its_init_depth() {
+    let mut st = state();
+    let w = &mut Words::default();
+    st.set_mutex_table(0x8000);
+    // Thread 1 creates both mutexes already holding them two levels deep.
+    st.set_current(1);
+    let m = st.create_mutex(w, "test", 0x02, 2);
+    // 0xD000, clear of the kernel mutex table at 0x8000..0xC000.
+    st.lwmutex_register_init(w, 0xD000, 2);
+    assert_eq!(
+        st.mutex_info(w, m).map(|info| (info.2, info.3, info.4)),
+        Some((2, 2, 1)),
+        "initCount is the starting depth, held by the creator"
+    );
+    assert_eq!(lwwork::count(w, 0xD000), 2);
+    assert_eq!(lwwork::owner(w, 0xD000), 1);
+    // Everyone else contends on both from the moment of creation.
+    st.set_current(2);
+    assert!(st.mutex_contended(w, m));
+    assert!(st.lwmutex_contended(w, 0xD000));
+    // One release of each still leaves the creator holding.
+    st.set_current(1);
+    st.mutex_unlock(w, m);
+    st.lwmutex_unlock(w, 0xD000);
+    st.set_current(2);
+    assert!(st.mutex_contended(w, m), "one of two levels released");
+    assert!(
+        st.lwmutex_contended(w, 0xD000),
+        "one of two levels released"
+    );
+    // The second release frees both.
+    st.set_current(1);
+    st.mutex_unlock(w, m);
+    st.lwmutex_unlock(w, 0xD000);
+    st.set_current(2);
+    assert!(!st.mutex_contended(w, m));
+    assert!(!st.lwmutex_contended(w, 0xD000));
+    // Re-creating the lightweight mutex held, over a parked waiter, must not
+    // orphan the waiter: the creator's releases hand off to it.
+    st.set_current(1);
+    st.lwmutex_register_init(w, 0xD000, 1);
+    st.set_current(2);
+    assert!(!st.lwmutex_lock(w, 0xD000, None), "thread 2 parks");
+    st.set_current(1);
+    st.lwmutex_register_init(w, 0xD000, 1);
+    // Both inline projections see the parked waiter again.
+    assert_eq!(w.word(0xD000 + 0x0c), 1, "waiters word republished");
+    assert_ne!(
+        lwwork::count_word(w, 0xD000) & lwwork::CONTENDED,
+        0,
+        "CONTENDED bit restored"
+    );
+    st.lwmutex_unlock(w, 0xD000);
+    assert_eq!(
+        st.take_wakes(),
+        vec![2],
+        "the parked waiter is handed the mutex"
+    );
+    assert_eq!(lwwork::owner(w, 0xD000), 2);
+    // The free re-create hands the mutex to the parked waiter instead of
+    // leaving it asleep on a mutex nobody holds.
+    st.set_current(1);
+    assert!(!st.lwmutex_lock(w, 0xD000, None), "thread 1 parks");
+    st.lwmutex_register(w, 0xD000);
+    assert_eq!(
+        st.take_wakes(),
+        vec![1],
+        "the parked waiter is handed the mutex"
+    );
+    assert_eq!(lwwork::owner(w, 0xD000), 1);
+    assert_eq!(lwwork::count(w, 0xD000), 1, "held at the waiter's depth");
+    assert_eq!(w.word(0xD000 + 0x0c), 0, "queue drained");
+    assert_eq!(
+        lwwork::count_word(w, 0xD000) & lwwork::CONTENDED,
+        0,
+        "no waiter left to contend"
+    );
+}
+
+#[test]
 fn lightweight_mutex_blocks_and_hands_over_keyed_by_work_address() {
     let mut st = state();
     let w = &mut Words::default();

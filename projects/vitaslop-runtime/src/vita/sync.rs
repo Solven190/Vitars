@@ -25,8 +25,12 @@ const SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID: u32 = 0x8002_8141;
 /// `SCE_KERNEL_ERROR_MUTEX_LOCK_OVF`: a lock whose count would overflow the
 /// recursion depth. From the same error table.
 const SCE_KERNEL_ERROR_MUTEX_LOCK_OVF: u32 = 0x8002_8143;
-/// `SCE_KERNEL_ERROR_ILLEGAL_COUNT`: a lock/unlock count below one.
+/// `SCE_KERNEL_ERROR_ILLEGAL_COUNT`: a lock/unlock count below one, or a
+/// creation `initCount` below zero / above one on a non-recursive mutex.
 const SCE_KERNEL_ERROR_ILLEGAL_COUNT: u32 = 0x8002_000F;
+/// `SCE_KERNEL_MUTEX_ATTR_RECURSIVE`: the attribute bit a creation depth
+/// above one requires.
+const SCE_KERNEL_MUTEX_ATTR_RECURSIVE: u32 = 0x02;
 
 /// `SCE_KERNEL_ERROR_UNKNOWN_COND_ID` (`psp2/kernel/error.h`): a wait on a condition-variable
 /// uid that names no condition variable.
@@ -52,13 +56,19 @@ pub(super) fn create_mutex(
     // immediate path there) and necessary for preemptive blocking.
     // `ctx` is here for the KERNEL MUTEX TABLE, not for an argument: the mutex claims its
     // entry in guest memory at create ([`crate::vita::kmutex`]).
-    // The name, attributes and initial count are kept for `sceKernelGetMutexInfo`.
-    let name = if name.addr() == 0 {
-        String::new()
+    // `initCount` is the depth the creating thread starts out holding, so an
+    // impossible depth is refused before any uid is spent on it.
+    let id = if init < 0 || (init > 1 && attr & SCE_KERNEL_MUTEX_ATTR_RECURSIVE == 0) {
+        SCE_KERNEL_ERROR_ILLEGAL_COUNT as i32
     } else {
-        super::iofilemgr::read_cstr(ctx, name.addr())
+        // The name, attributes and initial count are kept for `sceKernelGetMutexInfo`.
+        let name = if name.addr() == 0 {
+            String::new()
+        } else {
+            super::iofilemgr::read_cstr(ctx, name.addr())
+        };
+        st.create_mutex(ctx, &name, attr, init)
     };
-    let id = st.create_mutex(ctx, &name, attr, init);
     // `attr` carries the waiter discipline (TH_FIFO 0x0000 vs TH_PRIO 0x2000) and the
     // recursion/ceiling bits. It is traced rather than dropped because "which discipline did
     // the guest ask for" is the first question any thread-ordering investigation asks, and a
@@ -1538,6 +1548,51 @@ mod zero_timeout_tests {
                 assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_ILLEGAL_COUNT);
             });
         }
+    }
+
+    #[test]
+    fn a_mutex_init_count_the_kernel_refuses_creates_nothing() {
+        for (attr, init) in [(0u32, -1i32), (0, 2)] {
+            with(|ctx, st| {
+                ctx.regs[0] = 0; // no name
+                ctx.regs[1] = attr;
+                ctx.regs[2] = init as u32;
+                ctx.regs[3] = 0;
+                create_mutex(ctx, st);
+                assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_ILLEGAL_COUNT);
+            });
+        }
+        // The same depth with the recursive attribute is a held mutex.
+        with(|ctx, st| {
+            st.set_current(1);
+            ctx.regs[0] = 0;
+            ctx.regs[1] = SCE_KERNEL_MUTEX_ATTR_RECURSIVE;
+            ctx.regs[2] = 2;
+            ctx.regs[3] = 0;
+            create_mutex(ctx, st);
+            let id = ctx.regs[0] as i32;
+            assert!(id > 0, "created, got {id:#x}");
+            assert_eq!(
+                st.mutex_info(ctx, id).map(|info| (info.2, info.3, info.4)),
+                Some((2, 2, 1))
+            );
+        });
+        // Single-thread model: ownership is not tracked, so the depth is
+        // recorded but not seeded - it must not freeze in the info report.
+        with(|ctx, st| {
+            st.set_preemptive(false);
+            ctx.regs[0] = 0;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = 1;
+            ctx.regs[3] = 0;
+            create_mutex(ctx, st);
+            let id = ctx.regs[0] as i32;
+            assert!(id > 0, "created, got {id:#x}");
+            assert_eq!(
+                st.mutex_info(ctx, id).map(|info| (info.2, info.3, info.4)),
+                Some((1, 0, 0))
+            );
+        });
     }
 
     /// >>> THE WHOLE POINT. A POINTER TO ZERO IS NOT A NULL POINTER.

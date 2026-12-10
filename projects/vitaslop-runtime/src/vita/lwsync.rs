@@ -26,8 +26,13 @@ const ERR_LW_MUTEX_FAILED_TO_OWN: u32 = 0x8002_8185;
 /// mutex already at the depth ceiling.
 const ERR_LW_MUTEX_LOCK_OVF: u32 = 0x8002_8183;
 
-/// `SCE_KERNEL_ERROR_ILLEGAL_COUNT`: a lock/unlock count below one.
+/// `SCE_KERNEL_ERROR_ILLEGAL_COUNT`: a lock/unlock count below one, or a
+/// creation `initCount` below zero / above one on a non-recursive mutex.
 const ERR_ILLEGAL_COUNT: u32 = 0x8002_000F;
+
+/// `SCE_KERNEL_MUTEX_ATTR_RECURSIVE`: the attribute bit a creation depth
+/// above one requires (the lightweight family shares the attribute word).
+const ATTR_RECURSIVE: u32 = 0x02;
 
 /// Whether deepening `work` by `count` levels for its current owner would pass
 /// the depth ceiling and wrap the count word. Only the owner changes a held
@@ -145,7 +150,10 @@ pub(super) fn sample_wait(st: &mut VitaState, work: u32, timeout_ptr: u32, timeo
 /// kernel keeps an id inside the work area, and a caller may stage the struct elsewhere and
 /// operate on the copy.
 ///
-/// `initCount` (a mutex created already-held) is not modeled; every mutex starts free.
+/// `initCount` is the depth the creating thread starts out holding, so the
+/// mutex is contended for everyone else until that many levels are released;
+/// a negative depth, or one above one without the recursive attribute, is
+/// refused and the work area is left untouched.
 ///
 /// The rest of the 32-byte work area is zeroed as it always was: it is the guest's storage
 /// and we own all of it, so leaving whatever the caller happened to have there would make
@@ -153,13 +161,17 @@ pub(super) fn sample_wait(st: &mut VitaState, work: u32, timeout_ptr: u32, timeo
 pub(super) fn create_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
     let work = ctx.arg(0);
     let (name_ptr, attr, init) = (ctx.arg(1), ctx.arg(2), ctx.arg(3) as i32);
+    if init < 0 || (init > 1 && attr & ATTR_RECURSIVE == 0) {
+        ctx.ret(ERR_ILLEGAL_COUNT);
+        return;
+    }
     let name = if name_ptr != 0 {
         ctx.read_cstr(name_ptr, 31)
     } else {
         String::new()
     };
     ctx.write_bytes(work, &[0u8; lwwork::WORK_SIZE as usize]);
-    st.lwmutex_register(ctx, work);
+    st.lwmutex_register_init(ctx, work, init);
     st.lwmutex_set_meta(work, name, attr, init);
     ctx.ret(0);
 }
@@ -663,6 +675,31 @@ mod tests {
     /// `sceKernelCreateLwMutex` must leave a work area the fast path recognises, or every
     /// lock the title makes crosses to the host and the whole change buys nothing. That is
     /// a silent failure - correct, just slow - so it is asserted rather than assumed.
+    #[test]
+    fn a_mutex_created_held_is_held_by_its_creator() {
+        with(|ctx, st| {
+            st.set_current(3);
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 0; // no name
+            ctx.regs[2] = ATTR_RECURSIVE;
+            ctx.regs[3] = 2; // initCount
+            create_lw_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(lwwork::count(ctx, WORK), 2);
+            assert_eq!(lwwork::owner(ctx, WORK), 3);
+            // An impossible depth is refused and leaves the work area alone.
+            for (attr, init) in [(0, -1), (0, 2)] {
+                ctx.regs[0] = WORK + 0x40;
+                ctx.regs[1] = 0;
+                ctx.regs[2] = attr;
+                ctx.regs[3] = init as u32;
+                create_lw_mutex(ctx, st);
+                assert_eq!(ctx.regs[0], ERR_ILLEGAL_COUNT);
+                assert!(!lwwork::is_mutex(ctx, WORK + 0x40), "nothing created");
+            }
+        });
+    }
+
     #[test]
     fn a_created_mutex_is_takeable_inline() {
         with(|ctx, st| {

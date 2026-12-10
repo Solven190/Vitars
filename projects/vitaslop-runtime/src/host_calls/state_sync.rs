@@ -147,7 +147,11 @@ impl VitaState {
         init: i32,
     ) -> i32 {
         let uid = self.new_uid();
-        self.sync.create_mutex(w, uid, name, attr, init);
+        // Ownership is preemptive-mode state: in the single-thread model lock
+        // and unlock are no-ops, so seeding the creation depth there would
+        // freeze it in the info report. `init` is still recorded as given.
+        let creator = self.is_preemptive().then_some(self.current);
+        self.sync.create_mutex(w, uid, name, attr, init, creator);
         uid
     }
 
@@ -282,9 +286,17 @@ impl VitaState {
     /// Register the lightweight mutex at `work` and lay its state out there
     /// (`sceKernelCreateLwMutex`). Idempotent as a record; the work area is re-initialized,
     /// which is what a re-create means.
-    #[inline]
     pub fn lwmutex_register(&mut self, w: &mut dyn GuestWords, work: u32) {
-        self.sync.lwmutex_register(w, work)
+        let mut cx = sched!(self);
+        self.sync.lwmutex_register(&mut cx, w, work)
+    }
+
+    /// [`lwmutex_register`](Self::lwmutex_register) held `init` levels deep by
+    /// the creating thread (`sceKernelCreateLwMutex`'s `initCount`).
+    pub fn lwmutex_register_init(&mut self, w: &mut dyn GuestWords, work: u32, init: i32) {
+        let mut cx = sched!(self);
+        self.sync
+            .lwmutex_register_init(&mut cx, w, work, init, self.current)
     }
 
     /// Record the create arguments of the lightweight mutex at `work`. See the record's `meta`.
@@ -314,9 +326,9 @@ impl VitaState {
     /// `sceKernelCreateLwMutex` ever touched. Statically-initialized mutexes are ordinary
     /// in libc, and this is the same lazy-by-address behaviour the host record has always
     /// had - just written down where the guest can see it.
-    #[inline]
     pub fn lwmutex_adopt(&mut self, w: &mut dyn GuestWords, work: u32) {
-        self.sync.lwmutex_register(w, work)
+        let mut cx = sched!(self);
+        self.sync.lwmutex_register(&mut cx, w, work)
     }
 
     /// Lock the lightweight mutex at `work` for the current thread. Returns true if

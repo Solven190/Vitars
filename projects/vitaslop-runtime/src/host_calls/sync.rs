@@ -532,15 +532,31 @@ impl SyncObjects {
         name: &str,
         attr: u32,
         init: i32,
+        creator: Option<i32>,
     ) {
+        // `initCount` is a depth the CREATING thread already holds, not a label:
+        // a mutex created with it is contended for everyone else until the
+        // creator releases that many levels. The handler refused a negative
+        // count, and a depth above one without the recursive attribute.
+        // `creator` is `None` in the single-thread model, where ownership is
+        // not tracked and the depth must not be seeded.
+        let held = if creator.is_some() { init.max(0) } else { 0 };
         crate::vita::kmutex::claim(w, self.mutex_table, uid);
+        // Seed exactly one home: the table when claimed, the record otherwise.
+        // Writing both would freeze the host copy at the creation depth while
+        // every later take/release writes only the table.
+        let in_table = crate::vita::kmutex::owns_entry(w, self.mutex_table, uid);
+        if held > 0 && in_table {
+            crate::vita::kmutex::set_owner(w, self.mutex_table, uid, creator.unwrap());
+            crate::vita::kmutex::set_count(w, self.mutex_table, uid, held);
+        }
         self.mutexes.push(MutexRec {
             uid,
             name: name.to_string(),
             attr,
             init,
-            owner: None,
-            count: 0,
+            owner: if in_table { None } else { creator.filter(|_| held > 0) },
+            count: if in_table { 0 } else { held },
             waiters: Vec::new(),
         });
     }
@@ -926,9 +942,51 @@ impl SyncObjects {
             .expect("just inserted")
     }
 
-    pub(super) fn lwmutex_register(&mut self, w: &mut dyn GuestWords, work: u32) {
-        let _ = self.lwmutex_rec(work);
-        lwwork::init(w, work);
+    pub(super) fn lwmutex_register(&mut self, cx: &mut Sched, w: &mut dyn GuestWords, work: u32) {
+        self.lwmutex_register_init(cx, w, work, 0, cx.current);
+    }
+
+    /// [`lwmutex_register`](Self::lwmutex_register) at a creation depth: the
+    /// creating thread holds the mutex `init` levels deep from the start.
+    pub(super) fn lwmutex_register_init(
+        &mut self,
+        cx: &mut Sched,
+        w: &mut dyn GuestWords,
+        work: u32,
+        init: i32,
+        creator: i32,
+    ) {
+        let depth = init.max(0) as u32;
+        lwwork::init_held(w, work, creator, depth);
+        if depth == 0 {
+            // A free re-create over parked waiters must not orphan them on a
+            // mutex nobody holds, waiting for an unlock that cannot come:
+            // hand it to the head of the queue, as a release would.
+            let next = {
+                let m = self.lwmutex_rec(work);
+                let next = (!m.waiters.is_empty()).then(|| {
+                    let waiter = m.waiters.remove(0);
+                    (waiter.thid, waiter.count)
+                });
+                lwwork::set_waiters(w, work, m.waiters.len());
+                next.map(|(thid, count)| (thid, count, !m.waiters.is_empty()))
+            };
+            if let Some((thid, count, still_queued)) = next {
+                lwwork::hand_to(w, work, thid, count as u32, still_queued);
+                wake!(cx, thid);
+            }
+            return;
+        }
+        // Re-creating held over parked waiters must not orphan them:
+        // republish both projections the init just cleared - the queue length
+        // the single-baton inline form reads and the CONTENDED bit the parallel
+        // inline form reads - so both stay off their fast paths and the host
+        // unlock hands off to the waiters.
+        let waiters = self.lwmutex_rec(work).waiters.len();
+        lwwork::set_waiters(w, work, waiters);
+        if waiters > 0 {
+            lwwork::set_held(w, work, depth, true);
+        }
     }
 
     pub(super) fn lwmutex_set_meta(&mut self, work: u32, name: String, attr: u32, init: i32) {
