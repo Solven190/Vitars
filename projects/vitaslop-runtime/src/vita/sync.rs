@@ -908,6 +908,33 @@ pub(super) fn clear_event_flag(st: &mut VitaState, id: i32, bits: u32) -> i32 {
     }
 }
 
+/// int sceKernelCancelEventFlag(SceUID evid, unsigned int setPattern,
+///     int *numWaitThreads)
+///
+/// Releases every thread waiting on the flag with `SCE_KERNEL_ERROR_WAIT_CANCEL`
+/// and sets the pattern to `setPattern`. `numWaitThreads` may be NULL; when
+/// given it receives how many waiters were released. An id that names no event
+/// flag is refused with the family's unknown-id error and writes nothing.
+#[hostcall]
+pub(super) fn cancel_event_flag(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    id: i32,
+    set_pattern: u32,
+    out: Ptr,
+) -> i32 {
+    // Expression-bodied, for the reason `get_sema_info` states.
+    match st.cancel_event_flag(id, set_pattern) {
+        Some(waiters) => {
+            if !out.is_null() {
+                ctx.write_u32(out.addr(), waiters as u32);
+            }
+            0
+        }
+        None => SCE_KERNEL_ERROR_UNKNOWN_EVF_ID as i32,
+    }
+}
+
 /// int sceKernelWaitEventFlag(SceUID evid, unsigned int bits, unsigned int wait,
 ///     unsigned int *outBits, SceUInt *timeout)
 ///
@@ -2101,6 +2128,87 @@ mod zero_timeout_tests {
                 ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID,
                 "a deleted flag is unknown again"
             );
+        });
+    }
+
+    /// Cancelling an event flag releases its parked waiters with WAIT_CANCEL
+    /// and sets the pattern; refusals write nothing.
+    #[test]
+    fn cancelling_an_event_flag_releases_waiters_and_sets_the_pattern() {
+        // First call through dispatch with the raw NID: unhandled before this batch.
+        with(|ctx, st| {
+            let id = st.create_event_flag(0b0001);
+            st.set_current(2);
+            st.evf_block(id, 0b0010, 0, OUT_PTR, 0);
+            st.set_current(3);
+            st.evf_block(id, 0b0100, 0, OUT_PTR, 0);
+            st.set_current(9);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0b1000;
+            ctx.regs[2] = OUT_PTR;
+            assert!(matches!(
+                super::super::dispatch(0, 0x2A12_D9B7, ctx, st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(OUT_PTR), 2, "both waiters reported");
+            assert_eq!(st.take_wakes(), vec![2, 3]);
+            assert_eq!(st.take_resume_code(2), Some(0x8002_8007), "WAIT_CANCEL");
+            assert_eq!(st.take_resume_code(3), Some(0x8002_8007), "WAIT_CANCEL");
+            assert_eq!(st.event_pattern(id), 0b1000, "the pattern is replaced");
+        });
+        // The count pointer is optional, and a flag with no waiters reports none.
+        with(|ctx, st| {
+            let id = st.create_event_flag(0);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0b0110;
+            ctx.regs[2] = 0;
+            cancel_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(st.event_pattern(id), 0b0110);
+        });
+        // Unknown, wrong-family, simple-event and deleted ids are refused.
+        with(|ctx, st| {
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = 0x7777;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = OUT_PTR;
+            cancel_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
+        });
+        with(|ctx, st| {
+            let sema = st.create_sema("s", 0, 0, 1);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = sema as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = OUT_PTR;
+            cancel_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
+        });
+        with(|ctx, st| {
+            let id = st.create_simple_event(0, 0);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = OUT_PTR;
+            cancel_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
+            assert_eq!(st.event_pattern(id), 0, "the simple event is untouched");
+        });
+        with(|ctx, st| {
+            let id = st.create_event_flag(0);
+            assert!(st.delete_event_flag(id));
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = OUT_PTR;
+            cancel_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
         });
     }
 

@@ -1857,6 +1857,30 @@ impl SyncObjects {
         true
     }
 
+    /// Cancel event flag `uid`: release every parked waiter with
+    /// `SCE_KERNEL_ERROR_WAIT_CANCEL` and set the pattern to `set_pattern`,
+    /// returning how many waiters were released. `None` for an unknown uid or
+    /// a simple event, which shares this storage but is its own family.
+    pub(super) fn cancel_event_flag(
+        &mut self,
+        cx: &mut Sched,
+        uid: i32,
+        set_pattern: u32,
+    ) -> Option<i32> {
+        if !self.evf_exists(uid) || self.simple_events.contains_key(&uid) {
+            return None;
+        }
+        if let Some((_, p)) = self.event_flags.iter_mut().find(|(u, _)| *u == uid) {
+            *p = set_pattern;
+        }
+        let waiters = self.take_evf_waiters(uid);
+        for &thid in &waiters {
+            wake!(cx, thid);
+            cx.resume_code(thid, SCE_KERNEL_ERROR_WAIT_CANCEL);
+        }
+        Some(waiters.len() as i32)
+    }
+
     // --- message pipes ---
 
     pub(super) fn msg_pipe_create(&mut self, uid: i32, name: &str, attr: u32, buf_size: u32) {

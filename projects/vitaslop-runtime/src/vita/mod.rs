@@ -1704,6 +1704,7 @@ fn dispatch_inner(
         sync_nid::POLL_EVENT_FLAG => cont!(sync::poll_event_flag(ctx, st)),
         sync_nid::CLEAR_EVENT_FLAG => cont!(sync::clear_event_flag(ctx, st)),
         sync_nid::DELETE_EVENT_FLAG => cont!(sync::delete_event_flag(ctx, st)),
+        sync_nid::CANCEL_EVENT_FLAG => cont!(sync::cancel_event_flag(ctx, st)),
         sync_nid::OPEN_EVENT_FLAG => cont!(sync::open_event_flag(ctx, st)),
         sync_nid::GET_SYSTEM_TIME_WIDE => cont!(sync::get_system_time_wide(ctx, st)),
         // Virtual timers: a stopwatch the guest starts and reads. `Open`/`Start`/`Stop`

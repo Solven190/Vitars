@@ -661,6 +661,13 @@ impl VitaState {
         self.sync.delete_event_flag(&mut cx, uid)
     }
 
+    /// `sceKernelCancelEventFlag`: release the waiters with WAIT_CANCEL and
+    /// set the pattern. `None` when `uid` is not an event flag.
+    pub fn cancel_event_flag(&mut self, uid: i32, set_pattern: u32) -> Option<i32> {
+        let mut cx = sched!(self);
+        self.sync.cancel_event_flag(&mut cx, uid, set_pattern)
+    }
+
     /// Try to satisfy an event flag wait without blocking. On a match, applies the
     /// mode's clear op and returns the pattern AT the match (what `outBits` should
     /// report); `None` means the caller must park ([`Self::evf_block`]).
