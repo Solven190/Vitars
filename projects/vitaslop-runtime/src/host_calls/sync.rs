@@ -305,8 +305,8 @@ pub(super) struct SyncObjects {
     mutex_table: u32,
     /// Message pipes by uid: a byte FIFO each.
     msg_pipes: std::collections::BTreeMap<i32, std::collections::VecDeque<u8>>,
-    /// Each message pipe's creation `(name, attr)`, for `sceKernelOpenMsgPipe`.
-    msg_pipe_names: std::collections::BTreeMap<i32, (String, u32)>,
+    /// Each message pipe's creation `(name, attr, bufSize)`, for open and info.
+    msg_pipe_params: std::collections::BTreeMap<i32, (String, u32, u32)>,
     /// Simple events: `uid -> (attr, user data)`. The pattern and the waiters are the event
     /// flag's own (`event_flags`, `evf_waiters`) - see [`VitaState::create_simple_event`].
     simple_events: std::collections::HashMap<i32, (u32, u64)>,
@@ -1758,14 +1758,15 @@ impl SyncObjects {
 
     // --- message pipes ---
 
-    pub(super) fn msg_pipe_create(&mut self, uid: i32, name: &str, attr: u32) {
+    pub(super) fn msg_pipe_create(&mut self, uid: i32, name: &str, attr: u32, buf_size: u32) {
         self.msg_pipes
             .insert(uid, std::collections::VecDeque::new());
-        self.msg_pipe_names.insert(uid, (name.to_string(), attr));
+        self.msg_pipe_params
+            .insert(uid, (name.to_string(), attr, buf_size));
     }
 
     pub(super) fn msg_pipe_remove(&mut self, uid: i32) -> bool {
-        self.msg_pipe_names.remove(&uid);
+        self.msg_pipe_params.remove(&uid);
         self.msg_pipes.remove(&uid).is_some()
     }
 
@@ -1773,14 +1774,29 @@ impl SyncObjects {
         if name.is_empty() {
             return None;
         }
-        self.msg_pipe_names
+        self.msg_pipe_params
             .iter()
-            .find(|(uid, (n, attr))| {
+            .find(|(uid, (n, attr, _))| {
                 n == name
                     && attr & SCE_KERNEL_ATTR_OPENABLE != 0
                     && self.msg_pipes.contains_key(uid)
             })
             .map(|(uid, _)| *uid)
+    }
+
+    /// `(name, attr, bufSize, freeSize, receive waiters)` for a live pipe.
+    pub(super) fn msg_pipe_info(&self, uid: i32) -> Option<(&str, u32, u32, u32, u32)> {
+        let pipe = self.msg_pipes.get(&uid)?;
+        let (name, attr, buf_size) = self.msg_pipe_params.get(&uid)?;
+        let held = u32::try_from(pipe.len()).unwrap_or(u32::MAX);
+        let waiters = self.msgpipe_waiters.iter().filter(|w| w.uid == uid).count() as u32;
+        Some((
+            name.as_str(),
+            *attr,
+            *buf_size,
+            buf_size.saturating_sub(held),
+            waiters,
+        ))
     }
 
     pub(super) fn msg_pipe(&self, uid: i32) -> Option<&std::collections::VecDeque<u8>> {

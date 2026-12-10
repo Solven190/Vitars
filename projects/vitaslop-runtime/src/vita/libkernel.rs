@@ -712,7 +712,7 @@ pub(super) fn msg_pipe_create(ctx: &mut GuestCtx, st: &mut VitaState) {
         super::iofilemgr::read_cstr(ctx, ctx.arg(0))
     };
     let uid = st.new_uid();
-    st.msg_pipe_create(uid, &name, ctx.arg(2));
+    st.msg_pipe_create(uid, &name, ctx.arg(2), ctx.arg(3));
     ctx.ret(uid as u32);
 }
 
@@ -760,6 +760,43 @@ pub(super) fn msg_pipe_close(ctx: &mut GuestCtx, st: &mut VitaState) {
     } else {
         SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
     });
+}
+
+/// Layout of `SceKernelMppInfo`: `{ size, mppId, name[32], attr, bufSize,
+/// freeSize, numSendWaitThreads, numReceiveWaitThreads }` - 0x3C bytes.
+const MSG_PIPE_INFO_SIZE: u32 = 0x3C;
+const MSG_PIPE_INFO_NAME: u32 = 8;
+const MSG_PIPE_INFO_ATTR: u32 = 40;
+
+/// int sceKernelGetMsgPipeInfo(SceUID uid, SceKernelMppInfo *info)
+///
+/// The [`super::sync::get_sema_info`] shape: creation name, attr and bufSize
+/// plus live free space and receive waiters. Senders never park here (the
+/// buffer is unbounded, see [`msg_pipe_create`]), so the send-wait count is a
+/// true 0 and freeSize floors at 0 once buffered bytes pass bufSize. An id
+/// naming no pipe, or a NULL info, is refused with UNKNOWN_MSG_PIPE_ID, as
+/// for the other sync families' info calls.
+pub(super) fn msg_pipe_info(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let (uid, info) = (ctx.arg(0) as i32, ctx.arg(1));
+    let code = match st.msg_pipe_info(uid) {
+        Some((name, attr, buf_size, free_size, receive_waiters)) if info != 0 => {
+            let mut name_buf = [0u8; 32];
+            let bytes = name.as_bytes();
+            let n = bytes.len().min(31);
+            name_buf[..n].copy_from_slice(&bytes[..n]);
+            ctx.write_u32(info, MSG_PIPE_INFO_SIZE);
+            ctx.write_u32(info + 4, uid as u32);
+            ctx.write_bytes(info + MSG_PIPE_INFO_NAME, &name_buf);
+            ctx.write_u32(info + MSG_PIPE_INFO_ATTR, attr);
+            ctx.write_u32(info + MSG_PIPE_INFO_ATTR + 4, buf_size);
+            ctx.write_u32(info + MSG_PIPE_INFO_ATTR + 8, free_size);
+            ctx.write_u32(info + MSG_PIPE_INFO_ATTR + 12, 0);
+            ctx.write_u32(info + MSG_PIPE_INFO_ATTR + 16, receive_waiters);
+            0
+        }
+        _ => SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID,
+    };
+    ctx.ret(code);
 }
 
 /// `SCE_KERNEL_BACKTRACE_MODE_DONT_EXCEED` (henkaku wiki, SceKernelModulemgr): stop at the end
@@ -1866,6 +1903,69 @@ mod msg_pipe_tests {
         assert_eq!(call(&mut st, &mut b, msg_pipe_delete, &[uid]), 0);
         assert_eq!(
             call(&mut st, &mut b, msg_pipe_open, &[0x300]),
+            SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
+        );
+    }
+
+    /// Info reports the creation name, attr and bufSize with live free space
+    /// and receive waiters; freeSize floors at 0 past bufSize, and an unknown
+    /// id, another family's object, a NULL info and a deleted pipe all answer
+    /// UNKNOWN_MSG_PIPE_ID.
+    #[test]
+    fn message_pipe_info_reports_creation_and_live_state() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        let mut b = vec![0xAAu8; 0x400];
+        b[0x300..0x305].copy_from_slice(b"pipe\0");
+        let w = |b: &[u8], a: usize| u32::from_le_bytes(b[a..a + 4].try_into().unwrap());
+
+        let sema = st.create_sema("pipe", 0x80, 0, 1);
+        assert_eq!(
+            call(&mut st, &mut b, msg_pipe_info, &[0x7777, 0x100]),
+            SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
+        );
+        assert_eq!(
+            call(&mut st, &mut b, msg_pipe_info, &[sema as u32, 0x100]),
+            SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
+        );
+
+        let uid = call(&mut st, &mut b, msg_pipe_create, &[0x300, 0, 0x80, 0x10]);
+        assert_eq!(
+            call(&mut st, &mut b, msg_pipe_info, &[uid, 0]),
+            SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
+        );
+        b[0x200..0x204].copy_from_slice(&[5, 6, 7, 8]);
+        assert_eq!(call(&mut st, &mut b, msg_pipe_send, &[uid, 0x200, 4, 0]), 0);
+        st.set_current(7);
+        st.msgpipe_block(uid as i32, 0x220, 4, true, 0, None);
+
+        assert_eq!(call(&mut st, &mut b, msg_pipe_info, &[uid, 0x100]), 0);
+        assert_eq!((w(&b, 0x100), w(&b, 0x104)), (0x3C, uid));
+        assert_eq!(&b[0x108..0x10D], b"pipe\0");
+        assert!(b[0x10D..0x128].iter().all(|&x| x == 0));
+        // attr, bufSize, freeSize (0x10 - 4 buffered), send waiters, receive waiters.
+        assert_eq!(
+            (
+                w(&b, 0x128),
+                w(&b, 0x12C),
+                w(&b, 0x130),
+                w(&b, 0x134),
+                w(&b, 0x138)
+            ),
+            (0x80, 0x10, 0xC, 0, 1)
+        );
+
+        // Buffered past bufSize: freeSize floors at 0, never wraps.
+        assert_eq!(call(&mut st, &mut b, msg_pipe_cancel, &[uid, 0, 0]), 0);
+        for _ in 0..5 {
+            assert_eq!(call(&mut st, &mut b, msg_pipe_send, &[uid, 0x200, 4, 0]), 0);
+        }
+        assert_eq!(call(&mut st, &mut b, msg_pipe_info, &[uid, 0x100]), 0);
+        assert_eq!(w(&b, 0x130), 0);
+
+        assert_eq!(call(&mut st, &mut b, msg_pipe_delete, &[uid]), 0);
+        assert_eq!(
+            call(&mut st, &mut b, msg_pipe_info, &[uid, 0x100]),
             SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
         );
     }

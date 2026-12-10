@@ -736,8 +736,14 @@ impl VitaState {
 
     /// Create the (empty) byte FIFO of message pipe `uid`.
     #[inline]
-    pub fn msg_pipe_create(&mut self, uid: i32, name: &str, attr: u32) {
-        self.sync.msg_pipe_create(uid, name, attr)
+    pub fn msg_pipe_create(&mut self, uid: i32, name: &str, attr: u32, buf_size: u32) {
+        self.sync.msg_pipe_create(uid, name, attr, buf_size)
+    }
+
+    /// Message pipe `uid`'s info fields, if it is live.
+    #[inline]
+    pub fn msg_pipe_info(&self, uid: i32) -> Option<(&str, u32, u32, u32, u32)> {
+        self.sync.msg_pipe_info(uid)
     }
 
     /// The live openable message pipe created with this name, if any.

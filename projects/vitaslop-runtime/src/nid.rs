@@ -495,6 +495,8 @@ pub mod libkernel {
     pub const RECEIVE_MSG_PIPE: u32 = 0x4E81_DD5C;
     pub const TRY_SEND_MSG_PIPE: u32 = 0xDFC6_70E0;
     pub const TRY_RECEIVE_MSG_PIPE: u32 = 0x5615_B006;
+    /// `sceKernelGetMsgPipeInfo`: a message pipe's creation and live state.
+    pub const GET_MSG_PIPE_INFO: u32 = 0x4046_D16B;
     pub const GET_THREAD_TLS_ADDR: u32 = 0xBACA_6891;
     pub const GET_RANDOM_NUMBER: u32 = 0xB270_0165;
     // Process/thread timing and status.
@@ -2680,6 +2682,7 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::RECEIVE_MSG_PIPE => "sceKernelReceiveMsgPipe",
         lk::TRY_SEND_MSG_PIPE => "sceKernelTrySendMsgPipe",
         lk::TRY_RECEIVE_MSG_PIPE => "sceKernelTryReceiveMsgPipe",
+        lk::GET_MSG_PIPE_INFO => "sceKernelGetMsgPipeInfo",
         lk::GET_THREAD_TLS_ADDR => "sceKernelGetThreadTLSAddr",
         lk::GET_RANDOM_NUMBER => "sceKernelGetRandomNumber",
         lk::GET_PROCESS_TIME => "sceKernelGetProcessTime",
