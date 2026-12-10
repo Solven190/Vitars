@@ -1763,6 +1763,8 @@ fn dispatch_inner(
         lk_nid::CLIB_STRRCHR => cont!(libkernel::clib_strrchr(ctx, st)),
         lk_nid::CLIB_STRNCASECMP => cont!(libkernel::clib_strncasecmp(ctx, st)),
         lk_nid::CLIB_STRNCAT => cont!(libkernel::clib_strncat(ctx, st)),
+        lk_nid::CLIB_STRLCPY => cont!(libkernel::clib_strlcpy(ctx, st)),
+        lk_nid::CLIB_STRLCAT => cont!(libkernel::clib_strlcat(ctx, st)),
         lk_nid::CLIB_STRCHR => cont!(libkernel::clib_strchr(ctx, st)),
         lk_nid::CLIB_STRSTR => cont!(libkernel::clib_strstr(ctx, st)),
         lk_nid::CLIB_MEMCHR => cont!(libkernel::clib_memchr(ctx, st)),

@@ -482,6 +482,8 @@ pub mod libkernel {
     pub const CLIB_STRRCHR: u32 = 0x6E72_8AAE;
     pub const CLIB_STRNCASECMP: u32 = 0xB54C_0BE4;
     pub const CLIB_STRNCAT: u32 = 0xA37E_6383;
+    pub const CLIB_STRLCPY: u32 = 0x2CDF_CD1C;
+    pub const CLIB_STRLCAT: u32 = 0x70CB_C2D5;
     pub const CLIB_STRCHR: u32 = 0x6140_76B7;
     pub const CLIB_STRSTR: u32 = 0xE265_498B;
     pub const CLIB_MEMCHR: u32 = 0x407D_6153;
@@ -2730,6 +2732,8 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::CLIB_STRRCHR => "sceClibStrrchr",
         lk::CLIB_STRNCASECMP => "sceClibStrncasecmp",
         lk::CLIB_STRNCAT => "sceClibStrncat",
+        lk::CLIB_STRLCPY => "sceClibStrlcpy",
+        lk::CLIB_STRLCAT => "sceClibStrlcat",
         lk::CLIB_STRCHR => "sceClibStrchr",
         lk::CLIB_STRSTR => "sceClibStrstr",
         lk::CLIB_MEMCHR => "sceClibMemchr",

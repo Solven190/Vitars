@@ -1461,6 +1461,34 @@ pub(super) fn clib_strncat(ctx: &mut GuestCtx, dst: Ptr, src: Ptr, len: u32) -> 
     dst
 }
 
+/// Bounded copy into a `size`-byte destination; returns the source length.
+#[hostcall]
+pub(super) fn clib_strlcpy(ctx: &mut GuestCtx, dst: Ptr, src: Ptr, size: u32) -> u32 {
+    let bytes = read_cstr_bytes(ctx, src.addr());
+    if size > 0 {
+        let take = bytes.len().min((size - 1) as usize);
+        let mut out = bytes[..take].to_vec();
+        out.push(0);
+        ctx.write_bytes(dst.addr(), &out);
+    }
+    bytes.len() as u32
+}
+
+/// Bounded append within a `size`-byte destination; returns the attempted length.
+#[hostcall]
+pub(super) fn clib_strlcat(ctx: &mut GuestCtx, dst: Ptr, src: Ptr, size: u32) -> u32 {
+    let existing = ctx.read_bytes(dst.addr(), size as usize);
+    let bytes = read_cstr_bytes(ctx, src.addr());
+    let dst_len = existing.iter().position(|&b| b == 0).unwrap_or(size as usize);
+    if dst_len < size as usize {
+        let take = bytes.len().min(size as usize - dst_len - 1);
+        let mut out = bytes[..take].to_vec();
+        out.push(0);
+        ctx.write_bytes(dst.addr() + dst_len as u32, &out);
+    }
+    (dst_len + bytes.len()) as u32
+}
+
 /// char *sceClibStrchr(const char *s, int ch)
 /// The FIRST occurrence of `ch` in `s`, or NULL; the terminator is searchable.
 #[hostcall]
@@ -2036,6 +2064,41 @@ mod clib_search_tests {
         assert_eq!(run(&mut b, 0xB033_5388, [b'q' as u32, 0, 0]), b'Q' as u32);
         assert_eq!(run(&mut b, 0x4C54_71BC, [0xC3, 0, 0]), 0xC3);
         assert_eq!(run(&mut b, 0xB033_5388, [b'7' as u32, 0, 0]), b'7' as u32);
+    }
+}
+
+#[cfg(test)]
+mod clib_strl_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn strl_forms_bound_and_terminate() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        b[0x100..0x108].copy_from_slice(b"abcdefg\0");
+        b[0x140..0x145].copy_from_slice(b"xy\0zz");
+        b[0x180..0x184].copy_from_slice(b"abcd");
+        let mut run = |b: &mut [u8], nid: u32, args: [u32; 3]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..3].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(matches!(outcome, SvcOutcome::Continue), "{nid:#010x}");
+            ctx.regs[0]
+        };
+        assert_eq!(run(&mut b, 0x2CDF_CD1C, [0x140, 0x100, 4]), 7);
+        assert_eq!(&b[0x140..0x147], b"abc\0z\xee\xee");
+        assert_eq!(run(&mut b, 0x2CDF_CD1C, [0x140, 0x100, 0]), 7);
+        assert_eq!(&b[0x140..0x144], b"abc\0");
+        assert_eq!(run(&mut b, 0x70CB_C2D5, [0x140, 0x100, 6]), 10);
+        assert_eq!(&b[0x140..0x147], b"abcab\0\xee");
+        assert_eq!(run(&mut b, 0x70CB_C2D5, [0x180, 0x100, 4]), 11);
+        assert_eq!(&b[0x180..0x184], b"abcd");
     }
 }
 
