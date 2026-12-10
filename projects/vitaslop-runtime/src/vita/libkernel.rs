@@ -1013,6 +1013,108 @@ pub(super) fn msg_pipe_receive(
     SvcOutcome::Block
 }
 
+/// The `{ message, size }` entries a vector message-pipe call names: `count` of them at
+/// `table`, each a pointer and a byte count (the kernel form's `MsgPipeSendData` /
+/// `MsgPipeRecvData`, `psp2kern/kernel/threadmgr/msg_pipe.h`). A table running past the
+/// end of guest memory reads short, like every other guest read here.
+fn msg_pipe_segments(ctx: &GuestCtx, table: u32, count: u32) -> Vec<(u32, u32)> {
+    let bytes = ctx.read_bytes(table, (count as usize).saturating_mul(8));
+    bytes
+        .chunks_exact(8)
+        .map(|e| {
+            (
+                u32::from_le_bytes(e[..4].try_into().expect("8-byte entry")),
+                u32::from_le_bytes(e[4..].try_into().expect("8-byte entry")),
+            )
+        })
+        .collect()
+}
+
+/// int sceKernelSendMsgPipeVector(SceUID uid, const MsgPipeSendData *v, unsigned int n, int mode, unsigned int *result, unsigned int *timeout)
+///
+/// The gather form of [`msg_pipe_send`]: every segment's bytes enter the pipe in order,
+/// as one send, and `result` reports their total. The TRY and callback spellings share
+/// it - sends never park here, the buffer being unbounded (see [`msg_pipe_create`]).
+pub(super) fn msg_pipe_send_vector(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let uid = ctx.arg(0) as i32;
+    let (table, count, result) = (ctx.arg(1), ctx.arg(2), ctx.arg(4));
+    if st.msg_pipe(uid).is_none() {
+        ctx.ret(SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID);
+        return;
+    }
+    let segs = msg_pipe_segments(ctx, table, count);
+    let mut total = 0u32;
+    let mut bytes = Vec::new();
+    for (buf, size) in segs {
+        total = total.saturating_add(size);
+        bytes.extend(ctx.read_bytes(buf, size as usize));
+    }
+    st.msg_pipe_mut(uid).expect("checked above").extend(bytes);
+    if result != 0 {
+        ctx.write_u32(result, total);
+    }
+    st.msgpipe_service(ctx, uid);
+    ctx.ret(0);
+}
+
+/// int sceKernelReceiveMsgPipeVector(SceUID uid, const MsgPipeRecvData *v, unsigned int n, int mode, unsigned int *result, unsigned int *timeout)
+/// int sceKernelTryReceiveMsgPipeVector(SceUID uid, const MsgPipeRecvData *v, unsigned int n, int mode, unsigned int *result)
+///
+/// The scatter form of [`msg_pipe_receive`]: the segments' total is what the mode asks
+/// for (FULL: all of it; ASAP: any), and the bytes received fill the segments in order.
+/// A blocking receive that cannot be satisfied parks with its segment list, so a later
+/// send scatters into it exactly as an immediate receive would.
+pub(super) fn msg_pipe_receive_vector(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    try_form: bool,
+) -> SvcOutcome {
+    let uid = ctx.arg(0) as i32;
+    let (table, count, mode, result) = (ctx.arg(1), ctx.arg(2), ctx.arg(3), ctx.arg(4));
+    let timeout_ptr = if try_form { 0 } else { ctx.arg(5) };
+    let full = mode & MPP_MODE_FULL != 0;
+    let Some(pipe) = st.msg_pipe_mut(uid) else {
+        ctx.ret(SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID);
+        return SvcOutcome::Continue;
+    };
+    let segs = msg_pipe_segments(ctx, table, count);
+    let size = segs.iter().fold(0u32, |a, &(_, s)| a.saturating_add(s));
+    let ready = if full {
+        pipe.len() >= size as usize
+    } else {
+        !pipe.is_empty()
+    };
+    if ready {
+        let n = (size as usize).min(pipe.len());
+        let bytes: Vec<u8> = pipe.drain(..n).collect();
+        let mut off = 0usize;
+        for (buf, seg) in &segs {
+            let take = (*seg as usize).min(bytes.len() - off);
+            ctx.write_bytes(*buf, &bytes[off..off + take]);
+            off += take;
+            if off == bytes.len() {
+                break;
+            }
+        }
+        if result != 0 {
+            ctx.write_u32(result, n as u32);
+        }
+        ctx.ret(0);
+        return SvcOutcome::Continue;
+    }
+    let timeout = (timeout_ptr != 0).then(|| ctx.read_u32(timeout_ptr));
+    if try_form || mode & MPP_MODE_DONT_WAIT != 0 || !st.is_preemptive() || timeout == Some(0) {
+        if result != 0 {
+            ctx.write_u32(result, 0);
+        }
+        ctx.ret(0x8002_8005); // SCE_KERNEL_ERROR_WAIT_TIMEOUT
+        return SvcOutcome::Continue;
+    }
+    st.msgpipe_block_vector(uid, segs, size, full, result, timeout);
+    ctx.ret(0);
+    SvcOutcome::Block
+}
+
 /// The read-modify-write each `sceKernelAtomic<Op><8|16|32>` performs (psp2/kernel/cpu.h).
 /// `XAndGet` returns the NEW value, `GetAndX` the OLD one; `Clear` is `& !value`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1770,6 +1872,92 @@ mod msg_pipe_tests {
             assert!(matches!(outcome, SvcOutcome::Continue));
             assert_eq!(ret, SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID);
         }
+    }
+
+    /// The vector forms gather on send and scatter on receive, in segment order, with
+    /// the total in `result`; the callback and TRY spellings share them, a TRY receive
+    /// on an empty pipe times out, and unknown ids refuse. A blocking vector receive
+    /// parks and a later plain send scatters into its segments.
+    #[test]
+    fn msg_pipe_vector_forms_gather_and_scatter() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        let mut b = vec![0u8; 0x400];
+        let uid = call(&mut st, &mut b, msg_pipe_create, &[0, 0, 0, 0x100]) as i32;
+        let put = |b: &mut [u8], a: usize, v: u32| {
+            b[a..a + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let word = |b: &[u8], a: usize| u32::from_le_bytes(b[a..a + 4].try_into().unwrap());
+        // Send table at 0x280: {0x200, 2}, {0x210, 3}. Receive table at 0x290:
+        // {0x220, 4}, {0x230, 4}. Result at 0x2A0, stack args at 0x300.
+        b[0x200..0x202].copy_from_slice(&[1u8, 2]);
+        b[0x210..0x213].copy_from_slice(&[3u8, 4, 5]);
+        for (a, v) in [(0x280, 0x200), (0x284, 2), (0x288, 0x210), (0x28c, 3)] {
+            put(&mut b, a, v);
+        }
+        for (a, v) in [(0x290, 0x220), (0x294, 4), (0x298, 0x230), (0x29c, 4)] {
+            put(&mut b, a, v);
+        }
+        let dispatch6 = |st: &mut VitaState, b: &mut [u8], nid: u32, args: [u32; 4]| {
+            b[0x300..0x304].copy_from_slice(&0x2A0u32.to_le_bytes());
+            b[0x304..0x308].copy_from_slice(&0u32.to_le_bytes());
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            regs[13] = 0x300;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, st);
+            (outcome, ctx.regs[0])
+        };
+        // First call through dispatch with the raw NID: unhandled before this batch.
+        let (outcome, ret) = dispatch6(&mut st, &mut b, 0x94D5_06F7, [uid as u32, 0x280, 2, 0]);
+        assert!(matches!(outcome, SvcOutcome::Continue));
+        assert_eq!(ret, 0);
+        assert_eq!(word(&b, 0x2A0), 5);
+        // ASAP scatter: 5 bytes fill the first segment and one byte of the second.
+        let (outcome, ret) = dispatch6(&mut st, &mut b, 0x9F89_9087, [uid as u32, 0x290, 2, 0]);
+        assert!(matches!(outcome, SvcOutcome::Continue));
+        assert_eq!(ret, 0);
+        assert_eq!(word(&b, 0x2A0), 5);
+        assert_eq!(&b[0x220..0x224], &[1u8, 2, 3, 4]);
+        assert_eq!(b[0x230], 5);
+        // Callback send, TRY receive; then TRY send, callback receive.
+        let (_, ret) = dispatch6(&mut st, &mut b, 0x9C6F_7F79, [uid as u32, 0x280, 2, 0]);
+        assert_eq!(ret, 0);
+        let (_, ret) = dispatch6(&mut st, &mut b, 0x86EC_C0FF, [uid as u32, 0x290, 2, 0]);
+        assert_eq!(ret, 0);
+        assert_eq!(word(&b, 0x2A0), 5);
+        let (_, ret) = dispatch6(&mut st, &mut b, 0x60DB_346F, [uid as u32, 0x280, 2, 0]);
+        assert_eq!(ret, 0);
+        let (_, ret) = dispatch6(&mut st, &mut b, 0xBE5B_3E27, [uid as u32, 0x290, 2, 0]);
+        assert_eq!(ret, 0);
+        assert_eq!(word(&b, 0x2A0), 5);
+        // TRY receive on the now-empty pipe times out with nothing received.
+        put(&mut b, 0x2A0, 0xFFFF);
+        let (outcome, ret) = dispatch6(&mut st, &mut b, 0x86EC_C0FF, [uid as u32, 0x290, 2, 0]);
+        assert!(matches!(outcome, SvcOutcome::Continue));
+        assert_eq!(ret, 0x8002_8005);
+        assert_eq!(word(&b, 0x2A0), 0);
+        // Unknown ids refuse on both vector forms.
+        for nid in [0x94D5_06F7u32, 0x9F89_9087] {
+            let (outcome, ret) = dispatch6(&mut st, &mut b, nid, [0x7777, 0x280, 2, 0]);
+            assert!(matches!(outcome, SvcOutcome::Continue));
+            assert_eq!(ret, SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID);
+        }
+        // A FULL vector receive for 8 bytes parks on the empty pipe; a plain send of
+        // 8 bytes then scatters across both segments and reports the total.
+        b[0x220..0x238].fill(0);
+        let (outcome, _) = dispatch6(&mut st, &mut b, 0x9F89_9087, [uid as u32, 0x290, 2, 1]);
+        assert!(matches!(outcome, SvcOutcome::Block));
+        b[0x200..0x208].copy_from_slice(&[10u8, 11, 12, 13, 14, 15, 16, 17]);
+        assert_eq!(
+            call(&mut st, &mut b, msg_pipe_send, &[uid as u32, 0x200, 8, 0]),
+            0
+        );
+        assert_eq!(&b[0x220..0x224], &[10u8, 11, 12, 13]);
+        assert_eq!(&b[0x230..0x234], &[14u8, 15, 16, 17]);
+        assert_eq!(word(&b, 0x2A0), 8);
     }
 
     /// A cancel wakes each parked receiver with WAIT_CANCEL, counts them (and the senders,

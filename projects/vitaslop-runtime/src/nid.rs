@@ -497,6 +497,12 @@ pub mod libkernel {
     pub const RECEIVE_MSG_PIPE_CB: u32 = 0x33AF_829B;
     pub const TRY_SEND_MSG_PIPE: u32 = 0xDFC6_70E0;
     pub const TRY_RECEIVE_MSG_PIPE: u32 = 0x5615_B006;
+    pub const SEND_MSG_PIPE_VECTOR: u32 = 0x94D5_06F7;
+    pub const SEND_MSG_PIPE_VECTOR_CB: u32 = 0x9C6F_7F79;
+    pub const RECEIVE_MSG_PIPE_VECTOR: u32 = 0x9F89_9087;
+    pub const RECEIVE_MSG_PIPE_VECTOR_CB: u32 = 0xBE5B_3E27;
+    pub const TRY_SEND_MSG_PIPE_VECTOR: u32 = 0x60DB_346F;
+    pub const TRY_RECEIVE_MSG_PIPE_VECTOR: u32 = 0x86EC_C0FF;
     /// `sceKernelGetMsgPipeInfo`: a message pipe's creation and live state.
     pub const GET_MSG_PIPE_INFO: u32 = 0x4046_D16B;
     pub const GET_THREAD_TLS_ADDR: u32 = 0xBACA_6891;
@@ -2720,6 +2726,12 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::RECEIVE_MSG_PIPE_CB => "sceKernelReceiveMsgPipeCB",
         lk::TRY_SEND_MSG_PIPE => "sceKernelTrySendMsgPipe",
         lk::TRY_RECEIVE_MSG_PIPE => "sceKernelTryReceiveMsgPipe",
+        lk::SEND_MSG_PIPE_VECTOR => "sceKernelSendMsgPipeVector",
+        lk::SEND_MSG_PIPE_VECTOR_CB => "sceKernelSendMsgPipeVectorCB",
+        lk::RECEIVE_MSG_PIPE_VECTOR => "sceKernelReceiveMsgPipeVector",
+        lk::RECEIVE_MSG_PIPE_VECTOR_CB => "sceKernelReceiveMsgPipeVectorCB",
+        lk::TRY_SEND_MSG_PIPE_VECTOR => "sceKernelTrySendMsgPipeVector",
+        lk::TRY_RECEIVE_MSG_PIPE_VECTOR => "sceKernelTryReceiveMsgPipeVector",
         lk::GET_MSG_PIPE_INFO => "sceKernelGetMsgPipeInfo",
         lk::GET_THREAD_TLS_ADDR => "sceKernelGetThreadTLSAddr",
         lk::GET_RANDOM_NUMBER => "sceKernelGetRandomNumber",

@@ -1797,6 +1797,15 @@ fn dispatch_inner(
             libkernel::msg_pipe_receive(ctx, st, false)
         }
         lk_nid::TRY_RECEIVE_MSG_PIPE => libkernel::msg_pipe_receive(ctx, st, true),
+        lk_nid::SEND_MSG_PIPE_VECTOR
+        | lk_nid::SEND_MSG_PIPE_VECTOR_CB
+        | lk_nid::TRY_SEND_MSG_PIPE_VECTOR => cont!(libkernel::msg_pipe_send_vector(ctx, st)),
+        lk_nid::RECEIVE_MSG_PIPE_VECTOR | lk_nid::RECEIVE_MSG_PIPE_VECTOR_CB => {
+            libkernel::msg_pipe_receive_vector(ctx, st, false)
+        }
+        lk_nid::TRY_RECEIVE_MSG_PIPE_VECTOR => {
+            libkernel::msg_pipe_receive_vector(ctx, st, true)
+        }
         lk_nid::GET_THREAD_TLS_ADDR => cont!(libkernel::get_thread_tls_addr(ctx, st)),
         lk_nid::GET_RANDOM_NUMBER => cont!(libkernel::get_random_number(ctx, st)),
         lk_nid::GET_PROCESS_TIME => libkernel::get_process_time(ctx, st),

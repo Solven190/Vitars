@@ -252,11 +252,13 @@ pub enum RwLockResult {
 }
 
 /// A thread parked in `sceKernelReceiveMsgPipe` until the pipe holds what it asked for.
-/// `full`: the FULL mode wants all `size` bytes; otherwise (ASAP) any bytes will do.
+/// `full`: the FULL mode wants all `size` bytes; otherwise (ASAP) any bytes will do. The
+/// destination is the segment list the receive named - one segment for the plain form, the
+/// caller's `{ message, size }` entries for the vector form - filled in order.
 struct MsgPipeWaiter {
     uid: i32,
     thid: i32,
-    buf: u32,
+    segs: Vec<(u32, u32)>,
     size: u32,
     full: bool,
     result: u32,
@@ -2010,7 +2012,7 @@ impl SyncObjects {
         &mut self,
         uid: i32,
         thid: i32,
-        buf: u32,
+        segs: Vec<(u32, u32)>,
         size: u32,
         full: bool,
         result: u32,
@@ -2019,7 +2021,7 @@ impl SyncObjects {
         self.msgpipe_waiters.push(MsgPipeWaiter {
             uid,
             thid,
-            buf,
+            segs,
             size,
             full,
             result,
@@ -2066,7 +2068,15 @@ impl SyncObjects {
                 .expect("held > 0")
                 .drain(..n)
                 .collect();
-            ctx.write_bytes(x.buf, &bytes);
+            let mut off = 0usize;
+            for (buf, seg) in &x.segs {
+                let take = (*seg as usize).min(bytes.len() - off);
+                ctx.write_bytes(*buf, &bytes[off..off + take]);
+                off += take;
+                if off == bytes.len() {
+                    break;
+                }
+            }
             if x.result != 0 {
                 ctx.write_u32(x.result, n as u32);
             }

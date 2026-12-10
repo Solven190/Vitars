@@ -835,9 +835,23 @@ impl VitaState {
         result: u32,
         timeout_us: Option<u32>,
     ) {
+        self.msgpipe_block_vector(uid, vec![(buf, size)], size, full, result, timeout_us)
+    }
+
+    /// Park the current thread in a vector message-pipe receive: `segs` are the
+    /// `{ message, size }` destinations, filled in order, `size` their total.
+    pub fn msgpipe_block_vector(
+        &mut self,
+        uid: i32,
+        segs: Vec<(u32, u32)>,
+        size: u32,
+        full: bool,
+        result: u32,
+        timeout_us: Option<u32>,
+    ) {
         let deadline = timeout_us.map(|t| self.virtual_us + t as u64);
         self.sync
-            .msgpipe_block(uid, self.current, buf, size, full, result, deadline)
+            .msgpipe_block(uid, self.current, segs, size, full, result, deadline)
     }
 
     /// Release every receiver parked on pipe `uid` with `code` as its wait's result (the
