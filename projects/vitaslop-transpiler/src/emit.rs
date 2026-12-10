@@ -6467,6 +6467,132 @@ fn emit_overflow_flags64(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     }
 }
 
+/// Raise FPSCR.IXC when a finite f32 product is inexact. The f64 product of
+/// two f32 operands is exact, so it differs from the rounded f32 product
+/// exactly when rounding discarded bits. Overflow already raises IXC.
+fn emit_mul_ixc32(f: &mut Body, rn: u8, rm: u8) {
+    emit_finite32(f, rn);
+    emit_finite32(f, rm);
+    f.instruction(&W::I32And);
+    get_s_f32(f, rn);
+    get_s_f32(f, rm);
+    f.instruction(&W::F32Mul);
+    f.instruction(&W::I32ReinterpretF32);
+    f.instruction(&W::I32Const(0x7fff_ffff));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(0x7f80_0000));
+    f.instruction(&W::I32LtU);
+    f.instruction(&W::I32And);
+    get_s_f32(f, rn);
+    f.instruction(&W::F64PromoteF32);
+    get_s_f32(f, rm);
+    f.instruction(&W::F64PromoteF32);
+    f.instruction(&W::F64Mul);
+    get_s_f32(f, rn);
+    get_s_f32(f, rm);
+    f.instruction(&W::F32Mul);
+    f.instruction(&W::F64PromoteF32);
+    f.instruction(&W::F64Ne);
+    f.instruction(&W::I32And);
+    emit_ixc_or(f);
+}
+
+/// Push D`n` rescaled to exponent zero, keeping sign and mantissa. The
+/// two-product error is zero for the rescaled operands exactly when it is
+/// zero for the originals, and splitting cannot overflow.
+fn emit_scaled64(f: &mut Body, n: u8) {
+    get_d_bits(f, n);
+    f.instruction(&W::I64Const(0x800f_ffff_ffff_ffffu64 as i64));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Const(0x3ff0_0000_0000_0000));
+    f.instruction(&W::I64Or);
+    f.instruction(&W::F64ReinterpretI64);
+}
+
+/// Push the high half of D`n` under Dekker splitting.
+fn emit_split_hi64(f: &mut Body, n: u8) {
+    f.instruction(&W::F64Const(134_217_729.0f64.into()));
+    emit_scaled64(f, n);
+    f.instruction(&W::F64Mul);
+    f.instruction(&W::F64Const(134_217_729.0f64.into()));
+    emit_scaled64(f, n);
+    f.instruction(&W::F64Mul);
+    emit_scaled64(f, n);
+    f.instruction(&W::F64Sub);
+    f.instruction(&W::F64Sub);
+}
+
+/// Push the low half of D`n` under Dekker splitting.
+fn emit_split_lo64(f: &mut Body, n: u8) {
+    emit_scaled64(f, n);
+    emit_split_hi64(f, n);
+    f.instruction(&W::F64Sub);
+}
+
+/// Raise FPSCR.IXC when an f64 product with a normal finite result is
+/// inexact, via the Dekker two-product error term. Overflow already raises
+/// IXC; subnormal operands or results are not covered here.
+fn emit_mul_ixc64(f: &mut Body, rn: u8, rm: u8) {
+    // Both operands zero or normal, and the product normal and finite.
+    for (i, n) in [rn, rm].into_iter().enumerate() {
+        get_d_bits(f, n);
+        f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+        f.instruction(&W::I64And);
+        f.instruction(&W::I64Eqz);
+        get_d_bits(f, n);
+        f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+        f.instruction(&W::I64And);
+        f.instruction(&W::I64Const(0x0010_0000_0000_0000));
+        f.instruction(&W::I64GeU);
+        f.instruction(&W::I32Or);
+        if i == 1 {
+            f.instruction(&W::I32And);
+        }
+    }
+    get_d_f64(f, rn);
+    get_d_f64(f, rm);
+    f.instruction(&W::F64Mul);
+    f.instruction(&W::I64ReinterpretF64);
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Const(0x0010_0000_0000_0000));
+    f.instruction(&W::I64GeU);
+    f.instruction(&W::I32And);
+    get_d_f64(f, rn);
+    get_d_f64(f, rm);
+    f.instruction(&W::F64Mul);
+    f.instruction(&W::I64ReinterpretF64);
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+    f.instruction(&W::I64LtU);
+    f.instruction(&W::I32And);
+    // ((ah*bh - p) + ah*bl + al*bh) + al*bl != 0
+    emit_split_hi64(f, rn);
+    emit_split_hi64(f, rm);
+    f.instruction(&W::F64Mul);
+    emit_scaled64(f, rn);
+    emit_scaled64(f, rm);
+    f.instruction(&W::F64Mul);
+    f.instruction(&W::F64Sub);
+    emit_split_hi64(f, rn);
+    emit_split_lo64(f, rm);
+    f.instruction(&W::F64Mul);
+    f.instruction(&W::F64Add);
+    emit_split_lo64(f, rn);
+    emit_split_hi64(f, rm);
+    f.instruction(&W::F64Mul);
+    f.instruction(&W::F64Add);
+    emit_split_lo64(f, rn);
+    emit_split_lo64(f, rm);
+    f.instruction(&W::F64Mul);
+    f.instruction(&W::F64Add);
+    f.instruction(&W::F64Const(0.0f64.into()));
+    f.instruction(&W::F64Ne);
+    f.instruction(&W::I32And);
+    emit_ixc_or(f);
+}
+
 /// Raise FPSCR.IOC/DZC/OFC/IXC for `vdiv.f32`, before the result overwrites either operand.
 fn emit_div_flags32(f: &mut Body, rn: u8, rm: u8) {
     emit_snan32(f, rn);
@@ -6559,6 +6685,9 @@ fn emit_arith_flags32(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     f.instruction(&W::I32Or);
     emit_ioc_or(f);
     emit_overflow_flags32(f, op, rn, rm);
+    if matches!(op, Mul) {
+        emit_mul_ixc32(f, rn, rm);
+    }
 }
 
 /// Raise FPSCR.IOC/OFC/IXC for `vadd`/`vsub`/`vmul.f64`, before the result overwrites either operand.
@@ -6592,6 +6721,9 @@ fn emit_arith_flags64(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     f.instruction(&W::I32Or);
     emit_ioc_or(f);
     emit_overflow_flags64(f, op, rn, rm);
+    if matches!(op, Mul) {
+        emit_mul_ixc64(f, rn, rm);
+    }
 }
 
 /// Push the sign bit of S`n`.

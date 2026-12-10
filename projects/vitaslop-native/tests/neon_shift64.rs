@@ -982,3 +982,91 @@ fn fpscr_mul_acc_overflow_raises_ofc_ixc_and_ioc() {
     assert_eq!(run64(0xee00, 0x2b01, inf, one, one), 0);
     assert_eq!(run64(0xee00, 0x2b01, one, 0, inf), IOC);
 }
+
+#[test]
+fn fpscr_mul_inexact_raises_ixc() {
+    const IOC: u32 = 1;
+    const OFC: u32 = 1 << 2;
+    const IXC: u32 = 1 << 4;
+    const MASK: u32 = IOC | OFC | IXC;
+    // vmul/vnmul.f32 s7, s0, s1; vmrs r0, fpscr; bx lr
+    let run32 = |hw2: u16, a: u32, b: u32| {
+        let code: Vec<u8> = [0xee60, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        vm.get_reg(0) & MASK
+    };
+    let one = 1.0f32.to_bits();
+    let inf = f32::INFINITY.to_bits();
+    // An inexact product raises IXC; an exact one raises nothing.
+    assert_eq!(run32(0x3a20, 1.1f32.to_bits(), 1.1f32.to_bits()), IXC);
+    assert_eq!(run32(0x3a60, 1.1f32.to_bits(), 1.1f32.to_bits()), IXC); // vnmul
+    assert_eq!(run32(0x3a20, (-1.1f32).to_bits(), 1.1f32.to_bits()), IXC);
+    assert_eq!(run32(0x3a20, 1.5f32.to_bits(), 1.5f32.to_bits()), 0);
+    assert_eq!(run32(0x3a20, 0, 1.1f32.to_bits()), 0);
+    // A subnormal result rounded from 1.5 ulp is inexact.
+    assert_eq!(run32(0x3a20, 1, 1.5f32.to_bits()), IXC);
+    // Overflow, invalid, and NaN cases keep only their own flags.
+    assert_eq!(
+        run32(0x3a20, f32::MAX.to_bits(), 2.0f32.to_bits()),
+        OFC | IXC
+    );
+    assert_eq!(run32(0x3a20, inf, one), 0);
+    assert_eq!(run32(0x3a20, 0, inf), IOC);
+    assert_eq!(run32(0x3a20, 0x7f80_0001, one), IOC); // sNaN
+    assert_eq!(run32(0x3a20, 0x7fc0_0000, one), 0); // qNaN
+
+    // vmul/vnmul.f64 d2, d0, d1; vmrs r0, fpscr; bx lr
+    let run64 = |hw2: u16, a: u64, b: u64| {
+        let code: Vec<u8> = [0xee20, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        for (n, w) in [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]
+            .iter()
+            .enumerate()
+        {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        vm.get_reg(0) & MASK
+    };
+    let one = 1.0f64.to_bits();
+    let inf = f64::INFINITY.to_bits();
+    assert_eq!(run64(0x2b01, 1.1f64.to_bits(), 1.1f64.to_bits()), IXC);
+    assert_eq!(run64(0x2b41, 1.1f64.to_bits(), 1.1f64.to_bits()), IXC); // vnmul
+    // Same-register operands (squaring) take the same path.
+    assert_eq!(run64(0x2b00, 1.1f64.to_bits(), 1.1f64.to_bits()), IXC);
+    assert_eq!(run64(0x2b40, 1.1f64.to_bits(), 1.1f64.to_bits()), IXC);
+    assert_eq!(run64(0x2b01, (-1.1f64).to_bits(), 1.1f64.to_bits()), IXC);
+    assert_eq!(run64(0x2b01, 1.5f64.to_bits(), 1.5f64.to_bits()), 0);
+    // (1 + 2^-26)^2 fits in 53 bits; (1 + 2^-27)^2 does not.
+    let edge = (1.0 + 2f64.powi(-26)).to_bits();
+    assert_eq!(run64(0x2b01, edge, edge), 0);
+    let past = (1.0 + 2f64.powi(-27)).to_bits();
+    assert_eq!(run64(0x2b01, past, past), IXC);
+    assert_eq!(run64(0x2b01, 0, 1.1f64.to_bits()), 0);
+    // A large operand scaled by a power of two stays exact or inexact by mantissa.
+    assert_eq!(run64(0x2b01, f64::MAX.to_bits(), 0.5f64.to_bits()), 0);
+    let big = ((1.0 + 2f64.powi(-27)) * 2f64.powi(500)).to_bits();
+    let small = ((1.0 + 2f64.powi(-27)) * 2f64.powi(-500)).to_bits();
+    assert_eq!(run64(0x2b01, big, small), IXC);
+    assert_eq!(
+        run64(0x2b01, f64::MAX.to_bits(), 2.0f64.to_bits()),
+        OFC | IXC
+    );
+    assert_eq!(run64(0x2b01, inf, one), 0);
+    assert_eq!(run64(0x2b01, 0, inf), IOC);
+    assert_eq!(run64(0x2b01, 0x7ff0_0000_0000_0001, one), IOC); // sNaN
+    assert_eq!(run64(0x2b01, 0x7ff8_0000_0000_0000, one), 0); // qNaN
+}
