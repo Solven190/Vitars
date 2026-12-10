@@ -709,3 +709,64 @@ fn fpscr_conversions_raise_ioc() {
     assert_eq!(run64(0xeef7, 0x3bc0, inf), 0);
     assert_eq!(run64(0xeef7, 0x3bc0, one), 0);
 }
+
+#[test]
+fn fpscr_conversions_raise_ixc() {
+    const IOC: u32 = 1;
+    const IXC: u32 = 1 << 4;
+    // vcvt forms into s7/d2 from s0/d0; vmrs r0, fpscr; bx lr
+    let run32 = |hw1: u16, hw2: u16, a: u32| {
+        let code: Vec<u8> = [hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_s(0, f32::from_bits(a));
+        vm.call(BASE).expect("run");
+        vm.get_reg(0) & (IOC | IXC)
+    };
+    // vcvt.{s,u}32.f32: a discarded fraction is inexact; invalid is not.
+    assert_eq!(run32(0xeefd, 0x3ac0, 1.5f32.to_bits()), IXC);
+    assert_eq!(run32(0xeefd, 0x3ac0, (-0.5f32).to_bits()), IXC);
+    assert_eq!(run32(0xeefd, 0x3ac0, 1.0f32.to_bits()), 0);
+    assert_eq!(run32(0xeefd, 0x3ac0, 2_147_483_648.0f32.to_bits()), IOC);
+    assert_eq!(run32(0xeefd, 0x3ac0, 0x7fc0_0000), IOC);
+    assert_eq!(run32(0xeefc, 0x3ac0, (-0.5f32).to_bits()), IXC);
+    assert_eq!(run32(0xeefc, 0x3ac0, (-1.0f32).to_bits()), IOC);
+    // vcvt.f32.{s,u}32: an integer past f32 precision rounds inexactly.
+    assert_eq!(run32(0xeef8, 0x3ac0, 16_777_217), IXC);
+    assert_eq!(run32(0xeef8, 0x3ac0, 16_777_216), 0);
+    assert_eq!(run32(0xeef8, 0x3a40, u32::MAX), IXC);
+    assert_eq!(run32(0xeef8, 0x3a40, 1), 0);
+    // vcvt.f64.f32 widening is exact.
+    assert_eq!(run32(0xeeb7, 0x2ac0, 1.1f32.to_bits()), 0);
+
+    let run64 = |hw1: u16, hw2: u16, a: u64| {
+        let code: Vec<u8> = [hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_s(0, f32::from_bits(a as u32));
+        vm.set_s(1, f32::from_bits((a >> 32) as u32));
+        vm.call(BASE).expect("run");
+        vm.get_reg(0) & (IOC | IXC)
+    };
+    // vcvt.{s,u}32.f64: a discarded fraction is inexact; invalid is not.
+    assert_eq!(run64(0xeefd, 0x3bc0, 1.5f64.to_bits()), IXC);
+    assert_eq!(run64(0xeefd, 0x3bc0, (-2_147_483_648.5f64).to_bits()), IXC);
+    assert_eq!(run64(0xeefd, 0x3bc0, 2_147_483_648.0f64.to_bits()), IOC);
+    assert_eq!(run64(0xeefc, 0x3bc0, 4_294_967_295.5f64.to_bits()), IXC);
+    assert_eq!(run64(0xeefc, 0x3bc0, (-1.0f64).to_bits()), IOC);
+    // vcvt.f32.f64: rounding, overflow, and underflow to zero are inexact.
+    assert_eq!(run64(0xeef7, 0x3bc0, 1.1f64.to_bits()), IXC);
+    assert_eq!(run64(0xeef7, 0x3bc0, 1.5f64.to_bits()), 0);
+    assert_eq!(run64(0xeef7, 0x3bc0, 1e300f64.to_bits()), IXC);
+    assert_eq!(run64(0xeef7, 0x3bc0, 1e-50f64.to_bits()), IXC);
+    assert_eq!(run64(0xeef7, 0x3bc0, 0x7ff8_0000_0000_0000), 0);
+    assert_eq!(run64(0xeef7, 0x3bc0, 0x7ff0_0000_0000_0001), IOC);
+}

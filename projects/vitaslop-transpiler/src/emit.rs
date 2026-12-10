@@ -6099,6 +6099,14 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(&W::GlobalSet(abi::vfp_s_global(*rd)));
         }
         CvtFromInt { rd, rm, signed } => {
+            // Inexact when the integer is not representable in f32.
+            f.instruction(&W::GlobalGet(abi::vfp_s_global(*rm)));
+            f.instruction(if *signed { &W::F32ConvertI32S } else { &W::F32ConvertI32U });
+            f.instruction(&W::F64PromoteF32);
+            f.instruction(&W::GlobalGet(abi::vfp_s_global(*rm)));
+            f.instruction(if *signed { &W::F64ConvertI32S } else { &W::F64ConvertI32U });
+            f.instruction(&W::F64Ne);
+            emit_ixc_or(f);
             f.instruction(&W::GlobalGet(abi::vfp_s_global(*rm)));
             f.instruction(if *signed { &W::F32ConvertI32S } else { &W::F32ConvertI32U });
             set_s_f32(f, *rd);
@@ -6183,6 +6191,19 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
         CvtF32FromF64 { s, d } => {
             emit_snan64(f, *d);
             emit_ioc_or(f);
+            // Inexact when a finite operand does not survive the demotion.
+            get_d_bits(f, *d);
+            f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+            f.instruction(&W::I64And);
+            f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+            f.instruction(&W::I64LtU);
+            get_d_f64(f, *d);
+            f.instruction(&W::F32DemoteF64);
+            f.instruction(&W::F64PromoteF32);
+            get_d_f64(f, *d);
+            f.instruction(&W::F64Ne);
+            f.instruction(&W::I32And);
+            emit_ixc_or(f);
             get_d_f64(f, *d);
             f.instruction(&W::F32DemoteF64);
             set_s_f32(f, *s);
@@ -6294,6 +6315,11 @@ fn emit_cumulative_or(f: &mut Body, bit: u32) {
 /// OR an i32 condition on the stack into FPSCR.IOC.
 fn emit_ioc_or(f: &mut Body) {
     emit_cumulative_or(f, 0);
+}
+
+/// OR an i32 condition on the stack into FPSCR.IXC.
+fn emit_ixc_or(f: &mut Body) {
+    emit_cumulative_or(f, 4);
 }
 
 /// Push whether S`n` is zero, infinite, or finite and nonzero (`kind` 0, 1, 2).
@@ -6580,7 +6606,7 @@ fn emit_mul_acc_flags64(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bo
     emit_ioc_or(f);
 }
 
-/// Raise FPSCR.IOC for `vcvt.{s,u}32.f32` on a NaN, infinite, or overflowing operand.
+/// Raise FPSCR.IOC/IXC for `vcvt.{s,u}32.f32` on a NaN, infinite, or overflowing operand.
 fn emit_cvt_int_flags32(f: &mut Body, rm: u8, signed: bool) {
     f.instruction(&W::GlobalGet(abi::vfp_s_global(rm)));
     f.instruction(&W::I32Const(0x7fff_ffff));
@@ -6601,9 +6627,23 @@ fn emit_cvt_int_flags32(f: &mut Body, rm: u8, signed: bool) {
     f.instruction(if signed { &W::F32Lt } else { &W::F32Le });
     f.instruction(&W::I32Or);
     emit_ioc_or(f);
+    // In range with a discarded fraction is inexact; invalid is not.
+    get_s_f32(f, rm);
+    f.instruction(&W::F32Const(hi.into()));
+    f.instruction(&W::F32Lt);
+    get_s_f32(f, rm);
+    f.instruction(&W::F32Const(lo.into()));
+    f.instruction(if signed { &W::F32Ge } else { &W::F32Gt });
+    f.instruction(&W::I32And);
+    get_s_f32(f, rm);
+    f.instruction(&W::F32Trunc);
+    get_s_f32(f, rm);
+    f.instruction(&W::F32Ne);
+    f.instruction(&W::I32And);
+    emit_ixc_or(f);
 }
 
-/// Raise FPSCR.IOC for `vcvt.{s,u}32.f64` on a NaN, infinite, or overflowing operand.
+/// Raise FPSCR.IOC/IXC for `vcvt.{s,u}32.f64` on a NaN, infinite, or overflowing operand.
 fn emit_cvt_int_flags64(f: &mut Body, d: u8, signed: bool) {
     get_d_bits(f, d);
     f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
@@ -6624,6 +6664,20 @@ fn emit_cvt_int_flags64(f: &mut Body, d: u8, signed: bool) {
     f.instruction(&W::F64Le);
     f.instruction(&W::I32Or);
     emit_ioc_or(f);
+    // In range with a discarded fraction is inexact; invalid is not.
+    get_d_f64(f, d);
+    f.instruction(&W::F64Const(hi.into()));
+    f.instruction(&W::F64Lt);
+    get_d_f64(f, d);
+    f.instruction(&W::F64Const(lo.into()));
+    f.instruction(&W::F64Gt);
+    f.instruction(&W::I32And);
+    get_d_f64(f, d);
+    f.instruction(&W::F64Trunc);
+    get_d_f64(f, d);
+    f.instruction(&W::F64Ne);
+    f.instruction(&W::I32And);
+    emit_ixc_or(f);
 }
 
 /// Raise FPSCR.IOC for `vsqrt.f32`, before the result overwrites the operand.
