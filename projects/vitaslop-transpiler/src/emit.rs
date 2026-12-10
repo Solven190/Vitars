@@ -5963,6 +5963,8 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
         Bin32 { op, rd, rn, rm } => {
             if matches!(*op, crate::ir::FBinOp::Div) {
                 emit_div_flags32(f, *rn, *rm);
+            } else {
+                emit_arith_flags32(f, *op, *rn, *rm);
             }
             get_s_f32(f, *rn);
             get_s_f32(f, *rm);
@@ -6102,6 +6104,8 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
         Bin64 { op, rd, rn, rm } => {
             if matches!(*op, crate::ir::FBinOp::Div) {
                 emit_div_flags64(f, *rn, *rm);
+            } else {
+                emit_arith_flags64(f, *op, *rn, *rm);
             }
             get_d_f64(f, *rn);
             get_d_f64(f, *rm);
@@ -6370,6 +6374,89 @@ fn emit_div_flags64(f: &mut Body, rn: u8, rm: u8) {
     emit_class64(f, rm, 0);
     f.instruction(&W::I32And);
     emit_cumulative_or(f, 1);
+}
+
+/// Push whether S`rn` and S`rm` have different signs.
+fn emit_sign_diff32(f: &mut Body, rn: u8, rm: u8) {
+    f.instruction(&W::GlobalGet(abi::vfp_s_global(rn)));
+    f.instruction(&W::GlobalGet(abi::vfp_s_global(rm)));
+    f.instruction(&W::I32Xor);
+    f.instruction(&W::I32Const(31));
+    f.instruction(&W::I32ShrU);
+}
+
+/// Push whether D`rn` and D`rm` have different signs.
+fn emit_sign_diff64(f: &mut Body, rn: u8, rm: u8) {
+    get_d_bits(f, rn);
+    get_d_bits(f, rm);
+    f.instruction(&W::I64Xor);
+    f.instruction(&W::I64Const(63));
+    f.instruction(&W::I64ShrU);
+    f.instruction(&W::I32WrapI64);
+}
+
+/// Raise FPSCR.IOC for `vadd`/`vsub`/`vmul.f32`, before the result overwrites either operand.
+fn emit_arith_flags32(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
+    use crate::ir::FBinOp::*;
+    emit_snan32(f, rn);
+    emit_snan32(f, rm);
+    f.instruction(&W::I32Or);
+    match op {
+        Add | Sub => {
+            emit_class32(f, rn, 1);
+            emit_class32(f, rm, 1);
+            f.instruction(&W::I32And);
+            emit_sign_diff32(f, rn, rm);
+            if matches!(op, Sub) {
+                f.instruction(&W::I32Eqz);
+            }
+            f.instruction(&W::I32And);
+        }
+        Mul => {
+            emit_class32(f, rn, 0);
+            emit_class32(f, rm, 1);
+            f.instruction(&W::I32And);
+            emit_class32(f, rn, 1);
+            emit_class32(f, rm, 0);
+            f.instruction(&W::I32And);
+            f.instruction(&W::I32Or);
+        }
+        Div => unreachable!(),
+    }
+    f.instruction(&W::I32Or);
+    emit_ioc_or(f);
+}
+
+/// Raise FPSCR.IOC for `vadd`/`vsub`/`vmul.f64`, before the result overwrites either operand.
+fn emit_arith_flags64(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
+    use crate::ir::FBinOp::*;
+    emit_snan64(f, rn);
+    emit_snan64(f, rm);
+    f.instruction(&W::I32Or);
+    match op {
+        Add | Sub => {
+            emit_class64(f, rn, 1);
+            emit_class64(f, rm, 1);
+            f.instruction(&W::I32And);
+            emit_sign_diff64(f, rn, rm);
+            if matches!(op, Sub) {
+                f.instruction(&W::I32Eqz);
+            }
+            f.instruction(&W::I32And);
+        }
+        Mul => {
+            emit_class64(f, rn, 0);
+            emit_class64(f, rm, 1);
+            f.instruction(&W::I32And);
+            emit_class64(f, rn, 1);
+            emit_class64(f, rm, 0);
+            f.instruction(&W::I32And);
+            f.instruction(&W::I32Or);
+        }
+        Div => unreachable!(),
+    }
+    f.instruction(&W::I32Or);
+    emit_ioc_or(f);
 }
 
 /// Push whether S`n` holds a signaling NaN.
