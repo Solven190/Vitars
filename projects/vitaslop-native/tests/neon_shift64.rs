@@ -420,3 +420,62 @@ fn fpscr_ioc_tracks_signaling_compare_nan() {
         V | IOC
     );
 }
+
+#[test]
+fn fpscr_division_raises_dzc_and_ioc() {
+    const IOC: u32 = 1;
+    const DZC: u32 = 1 << 1;
+    // vdiv.f32 s7, s0, s1; vmrs r0, fpscr; bx lr
+    let run32 = |a: u32, b: u32| {
+        let code: Vec<u8> = [0xeec0u16, 0x3a20, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        vm.get_reg(0)
+    };
+    let one = 1.0f32.to_bits();
+    let inf = f32::INFINITY.to_bits();
+    assert_eq!(run32(one, 0) & (IOC | DZC), DZC);
+    assert_eq!(run32(one | 0x8000_0000, 0x8000_0000) & (IOC | DZC), DZC);
+    assert_eq!(run32(1, 0) & (IOC | DZC), DZC); // denormal dividend
+    assert_eq!(run32(0, 0) & (IOC | DZC), IOC);
+    assert_eq!(run32(inf, inf) & (IOC | DZC), IOC);
+    assert_eq!(run32(inf, 0) & (IOC | DZC), 0);
+    assert_eq!(run32(0x7fc0_0000, 0) & (IOC | DZC), 0); // quiet NaN
+    assert_eq!(run32(one, 0x7f80_0001) & (IOC | DZC), IOC); // signaling NaN
+    assert_eq!(run32(one, one) & (IOC | DZC), 0);
+
+    // vdiv.f64 d2, d0, d1; vmrs r0, fpscr; bx lr
+    let run64 = |a: u64, b: u64| {
+        let code: Vec<u8> = [0xee80u16, 0x2b01, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        for (n, w) in [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]
+            .iter()
+            .enumerate()
+        {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        vm.get_reg(0)
+    };
+    let one = 1.0f64.to_bits();
+    let inf = f64::INFINITY.to_bits();
+    assert_eq!(run64(one, 0) & (IOC | DZC), DZC);
+    assert_eq!(run64(0, 0) & (IOC | DZC), IOC);
+    assert_eq!(run64(inf, inf) & (IOC | DZC), IOC);
+    assert_eq!(run64(inf, 0) & (IOC | DZC), 0);
+    assert_eq!(run64(0x7ff8_0000_0000_0000, 0) & (IOC | DZC), 0);
+    assert_eq!(run64(one, 0x7ff0_0000_0000_0001) & (IOC | DZC), IOC);
+    assert_eq!(run64(one, one) & (IOC | DZC), 0);
+}

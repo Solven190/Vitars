@@ -5961,6 +5961,9 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
     use crate::ir::VfpOp::*;
     match op {
         Bin32 { op, rd, rn, rm } => {
+            if matches!(*op, crate::ir::FBinOp::Div) {
+                emit_div_flags32(f, *rn, *rm);
+            }
             get_s_f32(f, *rn);
             get_s_f32(f, *rm);
             f.instruction(&fbinop(*op));
@@ -6097,6 +6100,9 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
 
         // --- Double precision (f64) ---
         Bin64 { op, rd, rn, rm } => {
+            if matches!(*op, crate::ir::FBinOp::Div) {
+                emit_div_flags64(f, *rn, *rm);
+            }
             get_d_f64(f, *rn);
             get_d_f64(f, *rm);
             f.instruction(&fbinop64(*op));
@@ -6258,13 +6264,112 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
     }
 }
 
-/// OR an i32 condition on the stack into FPSCR.IOC.
-fn emit_ioc_or(f: &mut Body) {
+/// OR an i32 condition on the stack into a cumulative FPSCR flag bit.
+fn emit_cumulative_or(f: &mut Body, bit: u32) {
     f.instruction(&W::I32Const(1));
     f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(bit as i32));
+    f.instruction(&W::I32Shl);
     f.instruction(&W::GlobalGet(abi::fpscr_rest_global()));
     f.instruction(&W::I32Or);
     f.instruction(&W::GlobalSet(abi::fpscr_rest_global()));
+}
+
+/// OR an i32 condition on the stack into FPSCR.IOC.
+fn emit_ioc_or(f: &mut Body) {
+    emit_cumulative_or(f, 0);
+}
+
+/// Push whether S`n` is zero, infinite, or finite and nonzero (`kind` 0, 1, 2).
+fn emit_class32(f: &mut Body, n: u8, kind: u8) {
+    f.instruction(&W::GlobalGet(abi::vfp_s_global(n)));
+    f.instruction(&W::I32Const(0x7fff_ffff));
+    f.instruction(&W::I32And);
+    match kind {
+        0 => {
+            f.instruction(&W::I32Eqz);
+        }
+        1 => {
+            f.instruction(&W::I32Const(0x7f80_0000));
+            f.instruction(&W::I32Eq);
+        }
+        _ => {
+            f.instruction(&W::I32Eqz);
+            f.instruction(&W::I32Eqz);
+            f.instruction(&W::GlobalGet(abi::vfp_s_global(n)));
+            f.instruction(&W::I32Const(0x7fff_ffff));
+            f.instruction(&W::I32And);
+            f.instruction(&W::I32Const(0x7f80_0000));
+            f.instruction(&W::I32LtU);
+            f.instruction(&W::I32And);
+        }
+    }
+}
+
+/// Push whether D`n` is zero, infinite, or finite and nonzero (`kind` 0, 1, 2).
+fn emit_class64(f: &mut Body, n: u8, kind: u8) {
+    get_d_bits(f, n);
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    match kind {
+        0 => {
+            f.instruction(&W::I64Eqz);
+        }
+        1 => {
+            f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+            f.instruction(&W::I64Eq);
+        }
+        _ => {
+            f.instruction(&W::I64Eqz);
+            f.instruction(&W::I32Eqz);
+            get_d_bits(f, n);
+            f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+            f.instruction(&W::I64And);
+            f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+            f.instruction(&W::I64LtU);
+            f.instruction(&W::I32And);
+        }
+    }
+}
+
+/// Raise FPSCR.IOC/DZC for `vdiv.f32` operands, before the result overwrites either.
+fn emit_div_flags32(f: &mut Body, rn: u8, rm: u8) {
+    emit_snan32(f, rn);
+    emit_snan32(f, rm);
+    f.instruction(&W::I32Or);
+    emit_class32(f, rn, 0);
+    emit_class32(f, rm, 0);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+    emit_class32(f, rn, 1);
+    emit_class32(f, rm, 1);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+    emit_ioc_or(f);
+    emit_class32(f, rn, 2);
+    emit_class32(f, rm, 0);
+    f.instruction(&W::I32And);
+    emit_cumulative_or(f, 1);
+}
+
+/// Raise FPSCR.IOC/DZC for `vdiv.f64` operands, before the result overwrites either.
+fn emit_div_flags64(f: &mut Body, rn: u8, rm: u8) {
+    emit_snan64(f, rn);
+    emit_snan64(f, rm);
+    f.instruction(&W::I32Or);
+    emit_class64(f, rn, 0);
+    emit_class64(f, rm, 0);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+    emit_class64(f, rn, 1);
+    emit_class64(f, rm, 1);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+    emit_ioc_or(f);
+    emit_class64(f, rn, 2);
+    emit_class64(f, rm, 0);
+    f.instruction(&W::I32And);
+    emit_cumulative_or(f, 1);
 }
 
 /// Push whether S`n` holds a signaling NaN.
