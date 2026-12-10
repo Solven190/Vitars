@@ -32,8 +32,8 @@ const SCE_KERNEL_ERROR_ILLEGAL_COUNT: u32 = 0x8002_000F;
 /// above one requires.
 const SCE_KERNEL_MUTEX_ATTR_RECURSIVE: u32 = 0x02;
 
-/// `SCE_KERNEL_ERROR_UNKNOWN_COND_ID` (`psp2/kernel/error.h`): a wait on a condition-variable
-/// uid that names no condition variable.
+/// `SCE_KERNEL_ERROR_UNKNOWN_COND_ID` (`psp2/kernel/error.h`): a wait or signal on a
+/// condition-variable uid that names no condition variable.
 const SCE_KERNEL_ERROR_UNKNOWN_COND_ID: u32 = 0x8002_81A1;
 /// `SCE_KERNEL_ERROR_SEMA_OVF`: a `sceKernelSignalSema` whose count would exceed the
 /// semaphore's `maxCount`. From vitasdk `psp2/kernel/error.h`.
@@ -676,9 +676,17 @@ fn report_wait_on_unknown_cond(id: i32) {
 }
 
 /// int sceKernelSignalCond(SceUID condId) / sceKernelSignalCondAll(SceUID condId)
+///
+/// A signal on a uid that names no condition variable is refused with
+/// `UNKNOWN_COND_ID`, as the wait and delete are - answering 0 would claim a
+/// wake was delivered to an object that does not exist.
 pub(super) fn signal_cond(ctx: &mut GuestCtx, st: &mut VitaState, all: bool) {
     let id = ctx.arg(0) as i32;
     tracing::trace!(target: "vitaslop::sema", cond = id, all, thread = st.current_thread(), lr = format_args!("{:#010x}", ctx.regs[14]), "cond SIGNAL");
+    if !st.cond_exists(id) {
+        ctx.ret(SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
+        return;
+    }
     if st.is_preemptive() {
         st.cond_signal(ctx, id, all);
     }
@@ -690,6 +698,10 @@ pub(super) fn signal_cond_to(ctx: &mut GuestCtx, st: &mut VitaState) {
     let id = ctx.arg(0) as i32;
     let target = ctx.arg(1) as i32;
     tracing::trace!(target: "vitaslop::sema", cond = id, target, thread = st.current_thread(), lr = format_args!("{:#010x}", ctx.regs[14]), "cond SIGNAL TO");
+    if !st.cond_exists(id) {
+        ctx.ret(SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
+        return;
+    }
     if st.is_preemptive() {
         st.cond_signal_to(ctx, id, target);
     }
@@ -1658,6 +1670,49 @@ mod zero_timeout_tests {
             assert!(
                 matches!(wait_sema(ctx, st), SvcOutcome::Block),
                 "null still parks"
+            );
+        });
+    }
+
+    /// Signalling a cond that does not exist is refused, in every variant -
+    /// never-created and deleted alike - while a live cond signals fine.
+    #[test]
+    fn signalling_an_unknown_cond_is_refused() {
+        with(|ctx, st| {
+            // The refusal is not gated on the preemptive model.
+            st.set_preemptive(false);
+            ctx.regs[0] = 0x1234;
+            signal_cond(ctx, st, false);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
+            st.set_preemptive(true);
+            for all in [false, true] {
+                ctx.regs[0] = 0x1234;
+                signal_cond(ctx, st, all);
+                assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
+            }
+            ctx.regs[0] = 0x1234;
+            ctx.regs[1] = 2;
+            signal_cond_to(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
+
+            let mutex = st.create_mutex(ctx, "m", 0, 0);
+            let id = st.create_cond(mutex);
+            ctx.regs[0] = id as u32;
+            signal_cond(ctx, st, false);
+            assert_eq!(ctx.regs[0], 0, "a live cond signals fine");
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 2;
+            signal_cond_to(ctx, st);
+            assert_eq!(ctx.regs[0], 0, "a live cond signals to a non-waiter fine");
+
+            ctx.regs[0] = id as u32;
+            delete_cond(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            ctx.regs[0] = id as u32;
+            signal_cond(ctx, st, true);
+            assert_eq!(
+                ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_COND_ID,
+                "a deleted cond is unknown again"
             );
         });
     }

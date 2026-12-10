@@ -117,14 +117,19 @@ pub(super) fn wait_lw_cond(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome
 }
 
 /// int sceKernelSignalLwCond(SceKernelLwCondWork *work) and friends.
+///
+/// A signal on a work area that names no created cond is refused with
+/// `UNKNOWN_LW_COND_ID`, as the wait and delete are.
 pub(super) fn signal_lw_cond(ctx: &mut GuestCtx, st: &mut VitaState, all: bool) {
     let work = ctx.arg(0);
+    // Resolve a possibly-copied work area to the canonical cond so waiters parked
+    // via the original (or another copy) are woken.
+    let Some(canonical) = resolve_cond(ctx, st, work) else {
+        ctx.ret(ERR_UNKNOWN_LW_COND_ID);
+        return;
+    };
     if st.is_preemptive() {
-        // Resolve a possibly-copied work area to the canonical cond so waiters parked
-        // via the original (or another copy) are woken.
-        if let Some(canonical) = resolve_cond(ctx, st, work) {
-            st.lwcond_signal(ctx, canonical, all);
-        }
+        st.lwcond_signal(ctx, canonical, all);
     }
     ctx.ret(0);
 }
@@ -133,9 +138,11 @@ pub(super) fn signal_lw_cond(ctx: &mut GuestCtx, st: &mut VitaState, all: bool) 
 pub(super) fn signal_lw_cond_to(ctx: &mut GuestCtx, st: &mut VitaState) {
     let work = ctx.arg(0);
     let target = ctx.arg(1) as i32;
-    if st.is_preemptive()
-        && let Some(canonical) = resolve_cond(ctx, st, work)
-    {
+    let Some(canonical) = resolve_cond(ctx, st, work) else {
+        ctx.ret(ERR_UNKNOWN_LW_COND_ID);
+        return;
+    };
+    if st.is_preemptive() {
         st.lwcond_signal_to(ctx, canonical, target);
     }
     ctx.ret(0);
@@ -895,6 +902,56 @@ mod tests {
             assert!(
                 matches!(wait_lw_cond(ctx, st), SvcOutcome::Block),
                 "null still parks"
+            );
+        });
+    }
+
+    /// Signalling a lightweight cond that was never created (or was deleted) is
+    /// refused in every variant, while a live cond - original or byte copy -
+    /// signals fine.
+    #[test]
+    fn signalling_an_unknown_lwcond_is_refused() {
+        const COND: u32 = 0x820;
+        const COPY: u32 = 0x840;
+        with(|ctx, st| {
+            // The refusal is not gated on the preemptive model.
+            st.set_preemptive(false);
+            ctx.regs[0] = COND;
+            signal_lw_cond(ctx, st, false);
+            assert_eq!(ctx.regs[0], ERR_UNKNOWN_LW_COND_ID);
+            st.set_preemptive(true);
+            for all in [false, true] {
+                ctx.regs[0] = COND;
+                signal_lw_cond(ctx, st, all);
+                assert_eq!(ctx.regs[0], ERR_UNKNOWN_LW_COND_ID);
+            }
+            ctx.regs[0] = COND;
+            ctx.regs[1] = 2;
+            signal_lw_cond_to(ctx, st);
+            assert_eq!(ctx.regs[0], ERR_UNKNOWN_LW_COND_ID);
+
+            create(ctx, st, WORK);
+            ctx.regs[0] = COND;
+            ctx.regs[3] = WORK;
+            create_lw_cond(ctx, st);
+            ctx.regs[0] = COND;
+            signal_lw_cond(ctx, st, false);
+            assert_eq!(ctx.regs[0], 0, "a live cond signals fine");
+            // A byte copy carries the identity word and resolves canonical.
+            ctx.write_u32(COPY, COND);
+            ctx.regs[0] = COPY;
+            ctx.regs[1] = 2;
+            signal_lw_cond_to(ctx, st);
+            assert_eq!(ctx.regs[0], 0, "a copy of a live cond signals fine");
+
+            ctx.regs[0] = COND;
+            delete_lw_cond(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            ctx.regs[0] = COND;
+            signal_lw_cond(ctx, st, true);
+            assert_eq!(
+                ctx.regs[0], ERR_UNKNOWN_LW_COND_ID,
+                "a deleted cond is unknown again"
             );
         });
     }
