@@ -1921,6 +1921,8 @@ pub mod lwsync {
     pub const SIGNAL_LW_COND_TO: u32 = 0xFC1A_48EB;
     pub const GET_LW_MUTEX_INFO: u32 = 0xF7D8_F1FC;
     pub const GET_LW_COND_INFO: u32 = 0xE4DF_36A0;
+    pub const GET_LW_MUTEX_INFO_BY_ID: u32 = 0x4846_613D;
+    pub const GET_LW_COND_INFO_BY_ID: u32 = 0x971F_1DE8;
 }
 
 /// SceLibKernel's `sceKernelAtomic<Op><8|16|32>` family (psp2/kernel/cpu.h), all served by
@@ -3250,6 +3252,7 @@ pub fn name(func_nid: u32) -> &'static str {
         lw::CREATE_LW_MUTEX => "sceKernelCreateLwMutex",
         lw::DELETE_LW_MUTEX => "sceKernelDeleteLwMutex",
         lw::GET_LW_MUTEX_INFO => "sceKernelGetLwMutexInfo",
+        lw::GET_LW_MUTEX_INFO_BY_ID => "sceKernelGetLwMutexInfoById",
         lw::LOCK_LW_MUTEX => "sceKernelLockLwMutex",
         lw::LOCK_LW_MUTEX_CB => "sceKernelLockLwMutexCB",
         lw::LOCK_LW_MUTEX_0 => "sceKernelLockLwMutex_0",
@@ -3265,6 +3268,7 @@ pub fn name(func_nid: u32) -> &'static str {
         lw::SIGNAL_LW_COND_ALL => "sceKernelSignalLwCondAll",
         lw::SIGNAL_LW_COND_TO => "sceKernelSignalLwCondTo",
         lw::GET_LW_COND_INFO => "sceKernelGetLwCondInfo",
+        lw::GET_LW_COND_INFO_BY_ID => "sceKernelGetLwCondInfoById",
         lk::CREATE_THREAD => "sceKernelCreateThread",
         lk::START_THREAD => "sceKernelStartThread",
         lk::WAIT_THREAD_END => "sceKernelWaitThreadEnd",

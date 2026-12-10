@@ -1631,6 +1631,7 @@ fn dispatch_inner(
         // --- lwsync: lightweight mutex / cond (the hottest surface) --------------
         lw_nid::CREATE_LW_MUTEX => cont!(lwsync::create_lw_mutex(ctx, st)),
         lw_nid::GET_LW_MUTEX_INFO => cont!(lwsync::get_lw_mutex_info(ctx, st)),
+        lw_nid::GET_LW_MUTEX_INFO_BY_ID => cont!(lwsync::get_lw_mutex_info_by_id(ctx, st)),
         lw_nid::CREATE_LW_COND => cont!(lwsync::create_lw_cond(ctx, st)),
         lw_nid::WAIT_LW_COND | lw_nid::WAIT_LW_COND_CB => lwsync::wait_lw_cond(ctx, st),
         lw_nid::SIGNAL_LW_COND => cont!(lwsync::signal_lw_cond(ctx, st, false)),
@@ -1650,6 +1651,7 @@ fn dispatch_inner(
         lw_nid::DELETE_LW_MUTEX => cont!(lwsync::delete_lw_mutex(ctx, st)),
         lw_nid::DELETE_LW_COND => cont!(lwsync::delete_lw_cond(ctx, st)),
         lw_nid::GET_LW_COND_INFO => cont!(lwsync::get_lw_cond_info(ctx, st)),
+        lw_nid::GET_LW_COND_INFO_BY_ID => cont!(lwsync::get_lw_cond_info_by_id(ctx, st)),
 
         // --- sync: heavyweight mutex / sema / cond / event flag -----------------
         sync_nid::CREATE_MUTEX => cont!(sync::create_mutex(ctx, st)),

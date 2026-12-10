@@ -206,9 +206,19 @@ const ERR_UNKNOWN_LW_MUTEX_ID: u32 = 0x8002_8181;
 /// work area's own words - the same ones the inline lock updates - and the waiter count is
 /// the host's parked queue.
 pub(super) fn get_lw_mutex_info(ctx: &mut GuestCtx, st: &mut VitaState) {
-    let work = ctx.arg(0);
-    let info = ctx.arg(1);
-    let canonical = resolve_mutex(ctx, st, work);
+    let canonical = resolve_mutex(ctx, st, ctx.arg(0));
+    write_lw_mutex_info(ctx, st, canonical, ctx.arg(1));
+}
+
+/// int sceKernelGetLwMutexInfoById(SceUID lightweight_mutex_id, SceKernelLwMutexInfo *info)
+///
+/// The id is the one the info query reports - here the canonical work address - so it is
+/// looked up as-is: no work-area resolution and no adoption of a never-created address.
+pub(super) fn get_lw_mutex_info_by_id(ctx: &mut GuestCtx, st: &mut VitaState) {
+    write_lw_mutex_info(ctx, st, ctx.arg(0), ctx.arg(1));
+}
+
+fn write_lw_mutex_info(ctx: &mut GuestCtx, st: &mut VitaState, canonical: u32, info: u32) {
     let Some((name, attr, init, waiting)) = st.lwmutex_meta(canonical) else {
         ctx.ret(ERR_UNKNOWN_LW_MUTEX_ID);
         return;
@@ -311,12 +321,22 @@ pub(super) fn create_lw_cond(ctx: &mut GuestCtx, st: &mut VitaState) {
 /// num_wait_threads. The id of a lightweight cond here is its canonical work address
 /// (the identity stamped in the work area), as for the lightweight mutex info.
 pub(super) fn get_lw_cond_info(ctx: &mut GuestCtx, st: &mut VitaState) {
-    let work = ctx.arg(0);
-    let info = ctx.arg(1);
-    let Some(canonical) = resolve_cond(ctx, st, work) else {
+    let Some(canonical) = resolve_cond(ctx, st, ctx.arg(0)) else {
         ctx.ret(ERR_UNKNOWN_LW_COND_ID);
         return;
     };
+    write_lw_cond_info(ctx, st, canonical, ctx.arg(1));
+}
+
+/// int sceKernelGetLwCondInfoById(SceUID lwcond_id, SceKernelLwCondInfo *info)
+///
+/// The id is the one the info query reports - here the canonical work address - so it is
+/// looked up as-is, without resolving a work area.
+pub(super) fn get_lw_cond_info_by_id(ctx: &mut GuestCtx, st: &mut VitaState) {
+    write_lw_cond_info(ctx, st, ctx.arg(0), ctx.arg(1));
+}
+
+fn write_lw_cond_info(ctx: &mut GuestCtx, st: &mut VitaState, canonical: u32, info: u32) {
     let Some((name, attr, mutex_work, waiting)) = st.lwcond_info(canonical) else {
         ctx.ret(ERR_UNKNOWN_LW_COND_ID);
         return;
@@ -1067,6 +1087,77 @@ mod tests {
                 ctx.regs[0], ERR_UNKNOWN_LW_COND_ID,
                 "a deleted cond is unknown again"
             );
+        });
+    }
+
+    /// The ById info queries answer for the id the plain queries report (the canonical
+    /// work address) and refuse unknown, null-info and deleted ids without adopting a
+    /// never-created address.
+    #[test]
+    fn lw_info_by_id_reports_and_refuses_unknown() {
+        const COND: u32 = 0x820;
+        const INFO: u32 = 0x1000;
+        with(|ctx, st| {
+            st.set_current(3);
+            create(ctx, st, WORK);
+            ctx.regs[0] = COND;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = 0x2002;
+            ctx.regs[3] = WORK;
+            create_lw_cond(ctx, st);
+
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = INFO;
+            assert!(matches!(
+                super::super::dispatch(0, 0x4846_613D, ctx, st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(INFO), 0x40, "mutex size");
+            assert_eq!(ctx.read_u32(INFO + 0x04), WORK, "mutex uid");
+            assert_eq!(ctx.read_u32(INFO + 0x2c), WORK, "mutex work");
+
+            ctx.regs[0] = COND;
+            ctx.regs[1] = INFO;
+            assert!(matches!(
+                super::super::dispatch(0, 0x971F_1DE8, ctx, st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(INFO), 0x38, "cond size");
+            assert_eq!(ctx.read_u32(INFO + 0x04), COND, "lwcond_id");
+            assert_eq!(ctx.read_u32(INFO + 0x30), WORK, "lwmutex");
+
+            // Unknown ids and null info are refused, and a never-created address is
+            // not adopted by asking about it.
+            for (id, info) in [(0x7777, INFO), (WORK, 0)] {
+                ctx.regs[0] = id;
+                ctx.regs[1] = info;
+                get_lw_mutex_info_by_id(ctx, st);
+                assert_eq!(ctx.regs[0], ERR_UNKNOWN_LW_MUTEX_ID);
+            }
+            assert!(!st.lwmutex_is_known(0x7777), "no adoption by query");
+            for (id, info) in [(0x7777, INFO), (COND, 0)] {
+                ctx.regs[0] = id;
+                ctx.regs[1] = info;
+                get_lw_cond_info_by_id(ctx, st);
+                assert_eq!(ctx.regs[0], ERR_UNKNOWN_LW_COND_ID);
+            }
+
+            ctx.regs[0] = COND;
+            delete_lw_cond(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            ctx.regs[0] = COND;
+            ctx.regs[1] = INFO;
+            get_lw_cond_info_by_id(ctx, st);
+            assert_eq!(ctx.regs[0], ERR_UNKNOWN_LW_COND_ID, "deleted cond");
+            ctx.regs[0] = WORK;
+            delete_lw_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = INFO;
+            get_lw_mutex_info_by_id(ctx, st);
+            assert_eq!(ctx.regs[0], ERR_UNKNOWN_LW_MUTEX_ID, "deleted mutex");
         });
     }
 
