@@ -6809,13 +6809,35 @@ fn emit_sqrt_ixc32(f: &mut Body, rm: u8) {
     emit_ixc_or(f);
 }
 
+/// Push whether D`n` is subnormal.
+fn emit_subnormal64(f: &mut Body, n: u8) {
+    get_d_bits(f, n);
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Eqz);
+    f.instruction(&W::I32Eqz);
+    get_d_bits(f, n);
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Const(0x0010_0000_0000_0000));
+    f.instruction(&W::I64LtU);
+    f.instruction(&W::I32And);
+}
+
 /// Raise FPSCR.IXC when an f64 root is inexact: the rounded root squared
 /// differs from the operand, shown by the square rounding away from the
-/// operand or by a nonzero two-product error term.
+/// operand or by a nonzero two-product error term. A subnormal operand and
+/// its root are rescaled by 2^128 and 2^64 first, so an exact coarse square
+/// between subnormal values still compares unequal.
 fn emit_sqrt_ixc64(f: &mut Body, rm: u8) {
     // Stage the root in the i64 scratch for the splitting helpers.
     get_d_f64(f, rm);
     f.instruction(&W::F64Sqrt);
+    f.instruction(&W::F64Const(f64::from_bits(0x43f0_0000_0000_0000).into()));
+    f.instruction(&W::F64Const(1.0f64.into()));
+    emit_subnormal64(f, rm);
+    f.instruction(&W::Select);
+    f.instruction(&W::F64Mul);
     f.instruction(&W::I64ReinterpretF64);
     f.instruction(&W::LocalSet(L_D64));
     emit_finite64(f, rm);
@@ -6827,6 +6849,11 @@ fn emit_sqrt_ixc64(f: &mut Body, rm: u8) {
     f.instruction(&W::F64ReinterpretI64);
     f.instruction(&W::F64Mul);
     get_d_f64(f, rm);
+    f.instruction(&W::F64Const(f64::from_bits(0x47f0_0000_0000_0000).into()));
+    f.instruction(&W::F64Const(1.0f64.into()));
+    emit_subnormal64(f, rm);
+    f.instruction(&W::Select);
+    f.instruction(&W::F64Mul);
     f.instruction(&W::F64Ne);
     emit_two_product_err_ne64(f, None, None);
     f.instruction(&W::I32Or);

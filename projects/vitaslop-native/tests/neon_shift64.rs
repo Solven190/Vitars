@@ -1249,6 +1249,9 @@ fn fpscr_div_sqrt_inexact_raises_ixc() {
     // The root of 3 subnormal ulps is inexact; of 1 ulp it is exact.
     assert_eq!(sqrt64(3), IXC);
     assert_eq!(sqrt64(1), 0);
+    // A coarse root whose exact square falls between subnormal values.
+    assert_eq!(sqrt64(0x0000_0000_0400_0002), IXC);
+    assert_eq!(sqrt64(1 << 50), 0); // exact coarse root of a subnormal
     assert_eq!(sqrt64(4.0f64.to_bits()), 0);
     assert_eq!(sqrt64(0.25f64.to_bits()), 0);
     assert_eq!(sqrt64(0), 0);
