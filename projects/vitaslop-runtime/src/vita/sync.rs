@@ -2264,6 +2264,70 @@ mod zero_timeout_tests {
         });
     }
 
+    /// The callback spellings of the rwlock locks take the same lock as the
+    /// plain ones; ids naming no rwlock are refused with the family error.
+    #[test]
+    fn locking_an_rwlock_with_callbacks_takes_the_same_lock() {
+        // First call through dispatch with the raw NID: unhandled before this batch.
+        with(|ctx, st| {
+            let id = st.create_rwlock("rw", 0);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0;
+            assert!(matches!(
+                super::super::dispatch(0, 0x2D4A_62B7, ctx, st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(st.rwlock_info(id).expect("a live rwlock").2, 1);
+        });
+        with(|ctx, st| {
+            let id = st.create_rwlock("rw", 0);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0;
+            assert!(matches!(
+                super::super::dispatch(0, 0xA477_7082, ctx, st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], 0);
+            let info = st.rwlock_info(id).expect("a live rwlock");
+            assert_eq!((info.2, info.3), (1, 1), "the caller holds the write lock");
+        });
+        // Unknown, wrong-family and deleted ids report the rwlock error.
+        for nid in [0x2D4A_62B7u32, 0xA477_7082] {
+            with(|ctx, st| {
+                ctx.regs[0] = 0x7777;
+                ctx.regs[1] = 0;
+                assert!(matches!(
+                    super::super::dispatch(0, nid, ctx, st),
+                    SvcOutcome::Continue
+                ));
+                assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
+            });
+            with(|ctx, st| {
+                let timer = st.create_timer("t", 0);
+                ctx.regs[0] = timer as u32;
+                ctx.regs[1] = 0;
+                assert!(matches!(
+                    super::super::dispatch(0, nid, ctx, st),
+                    SvcOutcome::Continue
+                ));
+                assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
+                assert!(st.timer_time_us(timer).is_some(), "the timer is untouched");
+            });
+            with(|ctx, st| {
+                let id = st.create_rwlock("rw", 0);
+                assert!(st.delete_rwlock(id));
+                ctx.regs[0] = id as u32;
+                ctx.regs[1] = 0;
+                assert!(matches!(
+                    super::super::dispatch(0, nid, ctx, st),
+                    SvcOutcome::Continue
+                ));
+                assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
+            });
+        }
+    }
+
     /// Cancelling a mutex releases its parked lockers with WAIT_CANCEL and resets
     /// the lock to the caller's count; refusals write nothing and leave it untouched.
     #[test]

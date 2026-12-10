@@ -1672,8 +1672,12 @@ fn dispatch_inner(
         sync_nid::OPEN_RW_LOCK => cont!(sync::open_rwlock(ctx, st)),
         sync_nid::CLOSE_RW_LOCK => cont!(sync::close_rwlock(ctx, st)),
         // The two locks can park; everything else answers at once.
-        sync_nid::LOCK_READ_RW_LOCK => sync::lock_rwlock(ctx, st, false),
-        sync_nid::LOCK_WRITE_RW_LOCK => sync::lock_rwlock(ctx, st, true),
+        sync_nid::LOCK_READ_RW_LOCK | sync_nid::LOCK_READ_RW_LOCK_CB => {
+            sync::lock_rwlock(ctx, st, false)
+        }
+        sync_nid::LOCK_WRITE_RW_LOCK | sync_nid::LOCK_WRITE_RW_LOCK_CB => {
+            sync::lock_rwlock(ctx, st, true)
+        }
         sync_nid::TRY_LOCK_READ_RW_LOCK => cont!(sync::try_lock_rwlock(ctx, st, false)),
         sync_nid::TRY_LOCK_WRITE_RW_LOCK => cont!(sync::try_lock_rwlock(ctx, st, true)),
         sync_nid::UNLOCK_READ_RW_LOCK => cont!(sync::unlock_rwlock(ctx, st, false)),

@@ -2177,6 +2177,10 @@ pub mod sync {
     pub const CLOSE_RW_LOCK: u32 = 0xFD5B_D5C1;
     pub const LOCK_READ_RW_LOCK: u32 = 0xFA67_0F0F;
     pub const LOCK_WRITE_RW_LOCK: u32 = 0x67A1_87BB;
+    /// `sceKernelLockReadRWLockCB` / `sceKernelLockWriteRWLockCB`: the same locks,
+    /// additionally callback-delivery points.
+    pub const LOCK_READ_RW_LOCK_CB: u32 = 0x2D4A_62B7;
+    pub const LOCK_WRITE_RW_LOCK_CB: u32 = 0xA477_7082;
     pub const TRY_LOCK_READ_RW_LOCK: u32 = 0xEFDD_A456;
     pub const TRY_LOCK_WRITE_RW_LOCK: u32 = 0x206C_BB66;
     pub const UNLOCK_READ_RW_LOCK: u32 = 0x3EF9_1145;
@@ -3352,6 +3356,8 @@ pub fn name(func_nid: u32) -> &'static str {
         sy::CLOSE_RW_LOCK => "sceKernelCloseRWLock",
         sy::LOCK_READ_RW_LOCK => "sceKernelLockReadRWLock",
         sy::LOCK_WRITE_RW_LOCK => "sceKernelLockWriteRWLock",
+        sy::LOCK_READ_RW_LOCK_CB => "sceKernelLockReadRWLockCB",
+        sy::LOCK_WRITE_RW_LOCK_CB => "sceKernelLockWriteRWLockCB",
         sy::TRY_LOCK_READ_RW_LOCK => "sceKernelTryLockReadRWLock",
         sy::TRY_LOCK_WRITE_RW_LOCK => "sceKernelTryLockWriteRWLock",
         sy::UNLOCK_READ_RW_LOCK => "sceKernelUnlockReadRWLock",
