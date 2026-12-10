@@ -1261,3 +1261,104 @@ fn fpscr_div_sqrt_inexact_raises_ixc() {
     assert_eq!(sqrt64(0x7ff0_0000_0000_0001), IOC); // sNaN
     assert_eq!(sqrt64(0x7ff8_0000_0000_0000), 0); // qNaN
 }
+
+#[test]
+fn fpscr_mul_acc_inexact_raises_ixc() {
+    const IOC: u32 = 1;
+    const OFC: u32 = 1 << 2;
+    const IXC: u32 = 1 << 4;
+    const MASK: u32 = IOC | OFC | IXC;
+    // vmla family.f32 s7, s0, s1; vmrs r0, fpscr; bx lr
+    let run32 = |hw1: u16, hw2: u16, acc: u32, a: u32, b: u32| {
+        let code: Vec<u8> = [hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_s(7, f32::from_bits(acc));
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        vm.get_reg(0) & MASK
+    };
+    let one = 1.0f32.to_bits();
+    let neg_one = one | 0x8000_0000;
+    let inf = f32::INFINITY.to_bits();
+    let p24 = 2f32.powi(-24).to_bits();
+    let p25 = 2f32.powi(-25).to_bits();
+    // An inexact product raises IXC even when the accumulate step is exact.
+    assert_eq!(run32(0xee40, 0x3a20, 0, 1.1f32.to_bits(), 1.1f32.to_bits()), IXC);
+    // An inexact accumulate step raises IXC even when the product is exact.
+    assert_eq!(run32(0xee40, 0x3a20, one, one, p24), IXC); // 1 + 2^-24 ties
+    assert_eq!(run32(0xee40, 0x3a20, one, one, 1), IXC); // tiny product lost
+    assert_eq!(run32(0xee40, 0x3a60, one, one, p25), IXC); // vmls: 1 - 2^-25
+    assert_eq!(run32(0xee50, 0x3a60, one, one, p24), IXC); // vnmla: -1 - 2^-24
+    assert_eq!(run32(0xee50, 0x3a20, neg_one, one, p24), IXC); // vnmls: 1 + 2^-24
+    // Exact product and accumulate steps raise nothing.
+    assert_eq!(run32(0xee40, 0x3a20, one, 2.0f32.to_bits(), 3.0f32.to_bits()), 0);
+    assert_eq!(run32(0xee40, 0x3a60, one, one, p24), 0); // 1 - 2^-24 is exact
+    assert_eq!(run32(0xee40, 0x3a20, 1, one, 1), 0); // subnormal sum is exact
+    // A subnormal product that rounds raises IXC.
+    assert_eq!(run32(0xee40, 0x3a20, 0, 3, 0.5f32.to_bits()), IXC);
+    // The product step signals regardless of the accumulator.
+    assert_eq!(run32(0xee40, 0x3a20, inf, 1.1f32.to_bits(), 1.1f32.to_bits()), IXC);
+    assert_eq!(run32(0xee40, 0x3a20, 0x7fc0_0000, 1.1f32.to_bits(), 1.1f32.to_bits()), IXC);
+    assert_eq!(
+        run32(0xee40, 0x3a20, 0x7f80_0001, 1.1f32.to_bits(), 1.1f32.to_bits()),
+        IOC | IXC
+    );
+    // Invalid or infinite products keep only their existing flags.
+    assert_eq!(run32(0xee40, 0x3a20, one, 0, inf), IOC);
+    assert_eq!(run32(0xee40, 0x3a20, one, inf, 2.0f32.to_bits()), 0);
+    assert_eq!(run32(0xee40, 0x3a20, inf, one, one), 0);
+    assert_eq!(
+        run32(0xee40, 0x3a20, f32::MAX.to_bits(), one, f32::MAX.to_bits()),
+        OFC | IXC
+    );
+
+    // vmla family.f64 d2, d0, d1; vmrs r0, fpscr; bx lr
+    let run64 = |hw1: u16, hw2: u16, acc: u64, a: u64, b: u64| {
+        let code: Vec<u8> = [hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        for (n, w) in [
+            a as u32,
+            (a >> 32) as u32,
+            b as u32,
+            (b >> 32) as u32,
+            acc as u32,
+            (acc >> 32) as u32,
+        ]
+        .iter()
+        .enumerate()
+        {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        vm.get_reg(0) & MASK
+    };
+    let one = 1.0f64.to_bits();
+    let neg_one = one | 0x8000_0000_0000_0000;
+    let inf = f64::INFINITY.to_bits();
+    let p53 = 2f64.powi(-53).to_bits();
+    let p54 = 2f64.powi(-54).to_bits();
+    assert_eq!(run64(0xee00, 0x2b01, 0, 1.1f64.to_bits(), 1.1f64.to_bits()), IXC);
+    assert_eq!(run64(0xee00, 0x2b01, one, one, p53), IXC); // 1 + 2^-53 ties
+    assert_eq!(run64(0xee00, 0x2b01, one, one, 1), IXC); // tiny product lost
+    assert_eq!(run64(0xee00, 0x2b41, one, one, p54), IXC); // vmls: 1 - 2^-54
+    assert_eq!(run64(0xee10, 0x2b41, one, one, p53), IXC); // vnmla
+    assert_eq!(run64(0xee10, 0x2b01, neg_one, one, p53), IXC); // vnmls
+    assert_eq!(run64(0xee00, 0x2b01, one, 2.0f64.to_bits(), 3.0f64.to_bits()), 0);
+    assert_eq!(run64(0xee00, 0x2b41, one, one, p53), 0); // 1 - 2^-53 is exact
+    assert_eq!(run64(0xee00, 0x2b01, 1, one, 1), 0); // subnormal sum is exact
+    assert_eq!(run64(0xee00, 0x2b01, inf, 1.1f64.to_bits(), 1.1f64.to_bits()), IXC);
+    assert_eq!(run64(0xee00, 0x2b01, one, 0, inf), IOC);
+    assert_eq!(run64(0xee00, 0x2b01, one, inf, 2.0f64.to_bits()), 0);
+    assert_eq!(run64(0xee00, 0x2b01, inf, one, one), 0);
+}
