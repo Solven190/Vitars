@@ -1211,6 +1211,23 @@ pub(super) fn atomic(ctx: &mut GuestCtx, op: AtomicOp, bits: u32) -> SvcOutcome 
     SvcOutcome::Continue
 }
 
+/// End the run as a guest abort; hardware does not return.
+pub(super) fn clib_abort(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    let message = format!(
+        "sceClibAbort: thread {:#x} called abort, returning to {:#010x}",
+        st.current_thread(),
+        ctx.regs[14]
+    );
+    st.record_fault(
+        crate::fault::FaultKind::GuestAbort,
+        st.current_thread() as u32,
+        Some(st.cur_frame()),
+        format!("{:#010x}", ctx.regs[14]),
+        message.clone(),
+    );
+    SvcOutcome::Fatal(message)
+}
+
 /// int sceClibPrintf(const char *fmt, ...)
 /// Formats to the debug console. Returns the number of bytes produced.
 pub(super) fn clib_printf(ctx: &mut GuestCtx, st: &mut VitaState) {
@@ -1605,6 +1622,23 @@ pub(super) fn clib_memchr(ctx: &mut GuestCtx, src: Ptr, c: i32, len: u32) -> Ptr
     match bytes.iter().position(|&b| b == c as u8) {
         Some(i) => Ptr(src.addr() + i as u32),
         None => Ptr(0),
+    }
+}
+
+/// Return the ASCII class bits for `ch`, or 0 outside ASCII.
+#[hostcall]
+pub(super) fn clib_look_ctype_table(_ctx: &mut GuestCtx, ch: i32) -> i32 {
+    match ch {
+        0..=8 | 14..=31 | 127 => 0x20,
+        9..=13 => 0x08,
+        32 => 0x18,
+        48..=57 => 0x04,
+        65..=70 => 0x41,
+        71..=90 => 0x01,
+        97..=102 => 0x42,
+        103..=122 => 0x02,
+        33..=47 | 58..=64 | 91..=96 | 123..=126 => 0x10,
+        _ => 0,
     }
 }
 
@@ -2224,6 +2258,56 @@ mod clib_strtoll_tests {
         assert_eq!(end(&b), 0x281);
         assert_eq!(run(&mut b, [0x240, 0x300, 1]), 0);
         assert_eq!(end(&b), 0x240);
+    }
+}
+
+#[cfg(test)]
+mod clib_abort_ctype_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn abort_is_fatal_and_ctype_lookup_classifies_ascii() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        let mut run = |b: &mut [u8], nid: u32, arg: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = arg;
+            regs[14] = 0x1234;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            (outcome, ctx.regs[0])
+        };
+        for (ch, class) in [
+            (0, 0x20),
+            (b'\t' as u32, 0x08),
+            (b' ' as u32, 0x18),
+            (b'!' as u32, 0x10),
+            (b'5' as u32, 0x04),
+            (b'A' as u32, 0x41),
+            (b'G' as u32, 0x01),
+            (b'a' as u32, 0x42),
+            (b'g' as u32, 0x02),
+            (127, 0x20),
+            (128, 0),
+            (u32::MAX, 0),
+        ] {
+            let (outcome, got) = run(&mut b, 0xD8EB_BB7E, ch);
+            assert!(matches!(outcome, SvcOutcome::Continue), "{ch}");
+            assert_eq!(got, class, "{ch}");
+        }
+        let (outcome, _) = run(&mut b, 0x2F2C_6046, 0);
+        assert!(matches!(
+            outcome,
+            SvcOutcome::Fatal(message) if message.starts_with("sceClibAbort:")
+        ));
+        let summary = st.faults.summary();
+        assert!(summary.contains("guest abort"), "{summary}");
+        assert!(summary.contains("at 0x00001234: sceClibAbort:"), "{summary}");
     }
 }
 

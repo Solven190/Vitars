@@ -1743,6 +1743,8 @@ fn dispatch_inner(
         voice_nid::SET_VOLUME => cont!(voice::set_volume(ctx, st)),
 
         // --- libkernel: clib string/mem, threads, process ----------------------
+        lk_nid::CLIB_ABORT => libkernel::clib_abort(ctx, st),
+        lk_nid::CLIB_LOOK_CTYPE_TABLE => cont!(libkernel::clib_look_ctype_table(ctx, st)),
         lk_nid::CLIB_PRINTF => cont!(libkernel::clib_printf(ctx, st)),
         lk_nid::CLIB_SNPRINTF => cont!(libkernel::clib_snprintf(ctx, st)),
         lk_nid::CLIB_VSNPRINTF => cont!(libkernel::clib_vsnprintf(ctx, st)),

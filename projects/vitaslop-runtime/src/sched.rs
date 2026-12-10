@@ -1179,7 +1179,8 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                     text,
                 );
             }
-            None if message.starts_with(crate::fault::ABORT_MESSAGE_PREFIX) => {}
+            None if message.starts_with(crate::fault::ABORT_MESSAGE_PREFIX)
+                || message.starts_with(crate::fault::CLIB_ABORT_MESSAGE_PREFIX) => {}
             None => {
                 self.faults.record(
                     FaultKind::Host,

@@ -460,6 +460,8 @@ pub mod coredump {
 
 pub mod libkernel {
     // clib print family.
+    pub const CLIB_ABORT: u32 = 0x2F2C_6046;
+    pub const CLIB_LOOK_CTYPE_TABLE: u32 = 0xD8EB_BB7E;
     pub const CLIB_PRINTF: u32 = 0xFA26_BC62;
     pub const CLIB_VPRINTF: u32 = 0x5EA3_B6CE;
     pub const CLIB_DPRINTF: u32 = 0x4340_EF77;
@@ -2714,6 +2716,8 @@ pub fn name(func_nid: u32) -> &'static str {
         s::OPEN_VM_DOMAIN => "sceKernelOpenVMDomain",
         s::CLOSE_VM_DOMAIN => "sceKernelCloseVMDomain",
         s::SYNC_VM_DOMAIN => "sceKernelSyncVMDomain",
+        lk::CLIB_ABORT => "sceClibAbort",
+        lk::CLIB_LOOK_CTYPE_TABLE => "sceClibLookCtypeTable",
         lk::CLIB_PRINTF => "sceClibPrintf",
         lk::CLIB_VPRINTF => "sceClibVprintf",
         lk::CLIB_DPRINTF => "sceClibDprintf",

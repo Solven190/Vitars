@@ -6,9 +6,9 @@
 //! from their handlers. The log is capped and best-effort: recording never
 //! panics and never blocks, so logging can never break a run.
 
-/// The start of the guest-abort message (`processmgr` builds it), used to tell
-/// an abort that already recorded itself from any other fatal pass-through.
+/// Starts of guest-abort messages that already recorded themselves.
 pub const ABORT_MESSAGE_PREFIX: &str = "sceKernelCallAbortHandler";
+pub const CLIB_ABORT_MESSAGE_PREFIX: &str = "sceClibAbort:";
 
 /// What kind of fault ended (or marked) a run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
