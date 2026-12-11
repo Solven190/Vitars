@@ -9829,11 +9829,19 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
             f.instruction(&W::LocalSet(L_V128B));
             f.instruction(&W::LocalGet(L_V128A));
             f.instruction(&W::LocalGet(L_V128B));
-            f.instruction(&simd_max(w, ty.signed));
-            f.instruction(&W::LocalGet(L_V128A));
-            f.instruction(&W::LocalGet(L_V128B));
-            f.instruction(&simd_min(w, ty.signed));
-            f.instruction(&simd_sub(w));
+            if w == 64 {
+                // wasm has no `i64x2` min/max, so the 32-bit widened form
+                // subtracts and takes the absolute value instead: the widened
+                // difference always fits, so the absolute value cannot overflow.
+                f.instruction(&simd_sub(w));
+                f.instruction(&simd_abs(w));
+            } else {
+                f.instruction(&simd_max(w, ty.signed));
+                f.instruction(&W::LocalGet(L_V128A));
+                f.instruction(&W::LocalGet(L_V128B));
+                f.instruction(&simd_min(w, ty.signed));
+                f.instruction(&simd_sub(w));
+            }
             if *acc {
                 f.instruction(&W::LocalSet(L_V128A));
                 neon_get(f, *dst);

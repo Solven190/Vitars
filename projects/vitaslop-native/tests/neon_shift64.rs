@@ -2356,3 +2356,161 @@ fn neon_ftz_vabd_f32() {
     assert_eq!((lo, hi), (pack32([two, 4.0f32.to_bits()]), pack32([0, three])));
     assert_eq!(flags, IDC);
 }
+
+/// Run `vabdl/vabal.{s,u}32 q2, d0, d1; bx lr`, returning Q2 as two i64 lanes.
+/// Thumb 3-different-lengths form (yaxpeax-arm rev `1f09ab4`, `decode_neon_3diff`):
+/// `hw1 = (U ? 0xffa0 : 0xefa0) | Vn`, `hw2 = 0x4000 | (B << 8) | Vm`, with
+/// U = bit12 of hw1 (the sign), size `0b10` (32-bit), B = 0b0111 for VABDL and
+/// 0b0101 for VABAL, Vd = 4 (Q2), Vn = 0 (d0), Vm = 1 (d1), bit6 of hw2 = 0
+/// (the 3-diff route). Q2 is used so the VABAL accumulator does not overlap
+/// either source; the aliasing case below uses Q0 on purpose.
+fn vabd_wide32(signed: bool, acc: bool, a: [u32; 2], b: [u32; 2], acc_init: [u64; 2]) -> [u64; 2] {
+    let hw1: u16 = if signed { 0xefa0 } else { 0xffa0 };
+    let hw2: u16 = 0x4000 | ((if acc { 0b0101 } else { 0b0111 }) << 8) | 0x0001;
+    let code: Vec<u8> = [hw1, hw2, 0x4770]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+    let abi = HostAbi::default();
+    let mut vm =
+        Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    // S0-S1 = a (d0), S2-S3 = b (d1), S8-S11 = the destination (Q2), which is
+    // also the VABAL accumulator.
+    for (n, w) in [0u8, 1, 2, 3, 8, 9, 10, 11].iter().zip(
+        [
+            a[0],
+            a[1],
+            b[0],
+            b[1],
+            acc_init[0] as u32,
+            (acc_init[0] >> 32) as u32,
+            acc_init[1] as u32,
+            (acc_init[1] >> 32) as u32,
+        ]
+        .iter(),
+    ) {
+        vm.set_s(*n, f32::from_bits(*w));
+    }
+    vm.call(BASE).expect("run");
+    [
+        u64::from(vm.get_s_bits(8)) | (u64::from(vm.get_s_bits(9)) << 32),
+        u64::from(vm.get_s_bits(10)) | (u64::from(vm.get_s_bits(11)) << 32),
+    ]
+}
+
+#[test]
+fn neon_wide_abd_s32_u32() {
+    // Expected values are computed here from the widened difference, not copied
+    // from the emitter: s32 lanes sign-extend, u32 lanes zero-extend, the
+    // difference is taken in i64 (it always fits), then the absolute value.
+    let expect = |signed: bool, a: [u32; 2], b: [u32; 2], acc: [u64; 2]| {
+        let mut out = [0u64; 2];
+        for lane in 0..2 {
+            let d = if signed {
+                (a[lane] as i32 as i64 - b[lane] as i32 as i64).unsigned_abs()
+            } else {
+                (a[lane] as i64 - b[lane] as i64).unsigned_abs()
+            };
+            out[lane] = acc[lane].wrapping_add(d);
+        }
+        out
+    };
+    let zero = [0u64; 2];
+    // s32 VABDL: ordinary values both orders, equal inputs, zero.
+    assert_eq!(
+        vabd_wide32(true, false, [3, (-1i32) as u32], [1, 3], zero),
+        expect(true, [3, (-1i32) as u32], [1, 3], zero)
+    );
+    assert_eq!(
+        vabd_wide32(true, false, [1, 3], [3, (-1i32) as u32], zero),
+        [2, 4]
+    );
+    assert_eq!(vabd_wide32(true, false, [5, 5], [5, 5], zero), [0, 0]);
+    assert_eq!(vabd_wide32(true, false, [0, 0], [0, 0], zero), [0, 0]);
+    // s32 VABDL: the INT32_MIN extremes. |INT32_MIN - 0| = 2^31, and
+    // |INT32_MIN - INT32_MAX| = 2^32 - 1: both need the full 64-bit lane, and
+    // neither fits in the 32-bit element the narrow VABD would produce.
+    assert_eq!(
+        vabd_wide32(
+            true,
+            false,
+            [i32::MIN as u32, i32::MAX as u32],
+            [0, 0],
+            zero
+        ),
+        [0x8000_0000, 0x7fff_ffff]
+    );
+    assert_eq!(
+        vabd_wide32(
+            true,
+            false,
+            [i32::MIN as u32, 5],
+            [i32::MAX as u32, (-5i32) as u32],
+            zero
+        ),
+        [0xffff_ffff, 10]
+    );
+    assert_eq!(
+        vabd_wide32(true, false, [0, (-1i32) as u32], [0, 0], zero),
+        [0, 1]
+    );
+    // u32 VABDL: the unsigned extremes mirror the signed ones.
+    assert_eq!(
+        vabd_wide32(false, false, [0, 5], [u32::MAX, 0], zero),
+        [0xffff_ffff, 5]
+    );
+    assert_eq!(
+        vabd_wide32(false, false, [0x8000_0000, 1], [0, u32::MAX], zero),
+        [0x8000_0000, 0xffff_fffe]
+    );
+    assert_eq!(vabd_wide32(false, false, [7, 7], [7, 7], zero), [0, 0]);
+    // s32 VABAL: the accumulator adds the widened difference, including an
+    // INT32_MIN lane and a wrap past i64::MAX (VABAL wraps, it does not saturate).
+    assert_eq!(
+        vabd_wide32(true, true, [3, (-1i32) as u32], [1, 3], [100, 1000]),
+        [102, 1004]
+    );
+    assert_eq!(
+        vabd_wide32(
+            true,
+            true,
+            [i32::MIN as u32, i32::MIN as u32],
+            [0, 0],
+            [0, 5]
+        ),
+        [0x8000_0000, 0x8000_0005]
+    );
+    assert_eq!(
+        vabd_wide32(true, true, [1, 0], [0, 0], [i64::MAX as u64, 7]),
+        [i64::MIN as u64, 7]
+    );
+    // u32 VABAL, including a wrap past u64::MAX.
+    assert_eq!(
+        vabd_wide32(false, true, [0, 10], [u32::MAX, 0], [1, 2]),
+        [0x1_0000_0000, 12]
+    );
+    assert_eq!(
+        vabd_wide32(false, true, [1, 0], [0, 0], [u64::MAX, 0]),
+        [0, 0]
+    );
+    // Aliasing: `vabal.s32 q0, d0, d1` reads the accumulator from Q0 itself,
+    // whose low half IS the first source (d0). The emitter copies both sources
+    // to locals before reading the accumulator, so the accumulate must see the
+    // original Q0: low lane = d0's bits as an i64, high lane = d1's bits.
+    // (0xefa0, 0x0501): VABAL, Vd = 0 (Q0), Vm = 1 (d1).
+    let code: Vec<u8> = [0xefa0u16, 0x0501, 0x4770]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+    let abi = HostAbi::default();
+    let mut vm =
+        Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    for (n, w) in [3u32, (-1i32) as u32, 1, 3].iter().enumerate() {
+        vm.set_s(n as u8, f32::from_bits(*w));
+    }
+    vm.call(BASE).expect("run");
+    let lo = u64::from(vm.get_s_bits(0)) | (u64::from(vm.get_s_bits(1)) << 32);
+    let hi = u64::from(vm.get_s_bits(2)) | (u64::from(vm.get_s_bits(3)) << 32);
+    assert_eq!(lo, 0xffff_ffff_0000_0003u64.wrapping_add(2));
+    assert_eq!(hi, 0x0000_0003_0000_0001u64.wrapping_add(4));
+}

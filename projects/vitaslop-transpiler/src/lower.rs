@@ -5537,8 +5537,10 @@ fn neon_emittable(s: &NeonStmt) -> bool {
         },
         // VSHLL widens with wasm's `extend_low`, which covers 8->16, 16->32 and 32->64.
         NeonStmt::WidenShift { esize, .. } => *esize == 8 || *esize == 16 || *esize == 32,
-        // the widened `|a-b|` needs 16/32-bit min/max, so the source is 8/16-bit.
-        NeonStmt::WideAbd { ty, .. } => ty.bits == 8 || ty.bits == 16,
+        // the widened `|a-b|` needs 16/32-bit min/max, so the source is 8/16-bit;
+        // the 32-bit form widens to 64-bit, where wasm has no min/max, so the
+        // emitter subtracts and takes the absolute value instead.
+        NeonStmt::WideAbd { ty, .. } => ty.bits == 8 || ty.bits == 16 || ty.bits == 32,
         // Float compares are f32x4 only; wasm has no unsigned 64-bit lane compare, so
         // a 64-bit unsigned ordered compare has no direct primitive.
         NeonStmt::Cmp { op, ty, .. } => {
