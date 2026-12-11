@@ -4428,17 +4428,17 @@ fn lower_effects(inst: &Instruction, addr: u32, in_it: bool) -> Result<Vec<Stmt>
                 out.push(Stmt::Vfp(VfpOp::MsrFpscr { rt }));
             }
         }
-        VCVT { to, from, .. } => {
+        VCVT { to, from, round } => {
             use VfpType::{F32, F64, S32, U32};
             match (to, from) {
                 // Single precision: f32 <-> 32-bit integer (S registers).
                 (S32, F32) => {
                     let (rd, rm) = (s_num(&ops[0]).ok_or_else(err)?, s_num(&ops[1]).ok_or_else(err)?);
-                    out.push(Stmt::Vfp(VfpOp::CvtToInt { rd, rm, signed: true }));
+                    out.push(Stmt::Vfp(VfpOp::CvtToInt { rd, rm, signed: true, round }));
                 }
                 (U32, F32) => {
                     let (rd, rm) = (s_num(&ops[0]).ok_or_else(err)?, s_num(&ops[1]).ok_or_else(err)?);
-                    out.push(Stmt::Vfp(VfpOp::CvtToInt { rd, rm, signed: false }));
+                    out.push(Stmt::Vfp(VfpOp::CvtToInt { rd, rm, signed: false, round }));
                 }
                 (F32, S32) => {
                     let (rd, rm) = (s_num(&ops[0]).ok_or_else(err)?, s_num(&ops[1]).ok_or_else(err)?);
@@ -4455,7 +4455,7 @@ fn lower_effects(inst: &Instruction, addr: u32, in_it: bool) -> Result<Vec<Stmt>
                 }
                 (S32, F64) | (U32, F64) => {
                     let (s, d) = (s_num(&ops[0]).ok_or_else(err)?, d_num(&ops[1]).ok_or_else(err)?);
-                    out.push(Stmt::Vfp(VfpOp::CvtIntFromF64 { s, d, signed: to == S32 }));
+                    out.push(Stmt::Vfp(VfpOp::CvtIntFromF64 { s, d, signed: to == S32, round }));
                 }
                 // Single <-> double width conversion.
                 (F64, F32) => {

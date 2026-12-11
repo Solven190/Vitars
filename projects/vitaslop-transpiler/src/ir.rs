@@ -501,9 +501,10 @@ pub enum VfpOp {
     /// their flags and the control/cumulative bits are preserved for readback.
     /// Their effect on arithmetic remains unmodelled.
     MsrFpscr { rt: u8 },
-    /// Convert f32 in `rm` to a 32-bit integer in `rd` (round toward zero,
-    /// saturating), signed or unsigned (vcvt.s32/u32.f32).
-    CvtToInt { rd: u8, rm: u8, signed: bool },
+    /// Convert f32 in `rm` to a 32-bit integer in `rd`, saturating,
+    /// signed or unsigned (vcvt.s32/u32.f32). `round` selects `vcvtr`
+    /// (round per FPSCR.RMode) over `vcvt` (round toward zero).
+    CvtToInt { rd: u8, rm: u8, signed: bool, round: bool },
     /// Convert a 32-bit integer in `rm` to f32 in `rd` (vcvt.f32.s32/u32).
     CvtFromInt { rd: u8, rm: u8, signed: bool },
 
@@ -531,9 +532,10 @@ pub enum VfpOp {
     },
     /// Convert a 32-bit integer in S`s` to f64 in D`d` (vcvt.f64.s32/u32).
     CvtF64FromInt { d: u8, s: u8, signed: bool },
-    /// Convert f64 in D`d` to a 32-bit integer in S`s`, round toward zero,
-    /// saturating (vcvt.s32/u32.f64).
-    CvtIntFromF64 { s: u8, d: u8, signed: bool },
+    /// Convert f64 in D`d` to a 32-bit integer in S`s`, saturating
+    /// (vcvt.s32/u32.f64). `round` selects `vcvtr` (round per FPSCR.RMode)
+    /// over `vcvt` (round toward zero).
+    CvtIntFromF64 { s: u8, d: u8, signed: bool, round: bool },
     /// Widen f32 in S`s` to f64 in D`d` (vcvt.f64.f32).
     CvtF64FromF32 { d: u8, s: u8 },
     /// Narrow f64 in D`d` to f32 in S`s` (vcvt.f32.f64).

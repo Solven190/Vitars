@@ -3836,3 +3836,361 @@ fn fpscr_flush_to_zero_convert() {
         (0x0001, 0)
     );
 }
+
+#[test]
+fn fpscr_rmode_vcvtr() {
+    const IOC: u32 = 1;
+    const IXC: u32 = 1 << 4;
+    const IDC: u32 = 1 << 7;
+    const FZ: u32 = 1 << 24;
+    const RN: u32 = 0;
+    const RP: u32 = 1 << 22;
+    const RM: u32 = 2 << 22;
+    const RZ: u32 = 3 << 22;
+    const FLAGS: u32 = IOC | IXC | IDC;
+    const MODES: [u32; 4] = [RN, RP, RM, RZ];
+    // Run `vmsr fpscr, r1` (seed), one vcvtr writing s7, `vmrs r0, fpscr`.
+    // Returns (s7 bits, fpscr, s0 bits). `vcvtr` is `vcvt` with word bit 7
+    // clear, so the encodings below are the `vcvt` ones with 0x80 less in
+    // the second halfword.
+    let run32 = |hw1: u16, hw2: u16, seed: u32, a: u32| -> (u32, u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(7), vm.get_reg(0) & FLAGS, vm.get_s_bits(0))
+    };
+    // f64-source vcvtr from d0 writing s7: (s7 bits, fpscr, s0, s1).
+    let run64 = |hw1: u16, hw2: u16, seed: u32, a: u64| -> (u32, u32, u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a as u32));
+        vm.set_s(1, f32::from_bits((a >> 32) as u32));
+        vm.call(BASE).expect("run");
+        (
+            vm.get_s_bits(7),
+            vm.get_reg(0) & FLAGS,
+            vm.get_s_bits(0),
+            vm.get_s_bits(1),
+        )
+    };
+    // Aliasing with a seed: s0 = a, s1 = b, one conversion, (s0, s1, fpscr).
+    let run32a = |hw1: u16, hw2: u16, seed: u32, a: u32, b: u32| -> (u32, u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(0), vm.get_s_bits(1), vm.get_reg(0) & FLAGS)
+    };
+    // f64 aliasing with a seed: d0 = (s1, s0), one conversion, (s0, s1, fpscr).
+    let run64a = |hw1: u16, hw2: u16, seed: u32, lo: u32, hi: u32| -> (u32, u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(lo));
+        vm.set_s(1, f32::from_bits(hi));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(0), vm.get_s_bits(1), vm.get_reg(0) & FLAGS)
+    };
+    // vcvtr.s32.f32 s7, s0 (0xeefd, 0x3a40): exact .5 ties under every
+    // mode. RN ties to even (0.5 -> 0, 1.5 -> 2, 2.5 -> 2, 3.5 -> 4);
+    // RP/RM round up/down; RZ truncates like vcvt. Every tie is inexact.
+    for (a, want) in [
+        (0x3fc0_0000, [2, 2, 1, 1]), // 1.5
+        (0x3f00_0000u32, [0u32, 1, 0, 0]), // 0.5
+        (0x4020_0000, [2, 3, 2, 2]), // 2.5
+        (0x4060_0000, [4, 4, 3, 3]), // 3.5
+        (0xbf00_0000, [0, 0, 0xffff_ffff, 0]), // -0.5
+        (0xbfc0_0000, [0xffff_fffe, 0xffff_ffff, 0xffff_fffe, 0xffff_ffff]), // -1.5
+        (0xc020_0000, [0xffff_fffe, 0xffff_fffe, 0xffff_fffd, 0xffff_fffe]), // -2.5
+        (0xc060_0000, [0xffff_fffc, 0xffff_fffd, 0xffff_fffc, 0xffff_fffd]), // -3.5
+    ] {
+        for (i, mode) in MODES.iter().enumerate() {
+            assert_eq!(run32(0xeefd, 0x3a40, *mode, a), (want[i], IXC, a));
+        }
+    }
+    // Exact integers round to themselves with no flags, in every mode.
+    for mode in MODES {
+        assert_eq!(
+            run32(0xeefd, 0x3a40, mode, 1.0f32.to_bits()),
+            (1, 0, 1.0f32.to_bits())
+        );
+        assert_eq!(
+            run32(0xeefd, 0x3a40, mode, (-1.0f32).to_bits()),
+            (0xffff_ffff, 0, (-1.0f32).to_bits())
+        );
+        assert_eq!(run32(0xeefd, 0x3a40, mode, 0), (0, 0, 0));
+        assert_eq!(run32(0xeefd, 0x3a40, mode, 0x8000_0000), (0, 0, 0x8000_0000));
+    }
+    // Overflow is judged on the rounded value: 2^31 and just below -2^31
+    // are IOC in every mode; the largest f32 below 2^31 is exact.
+    for mode in MODES {
+        assert_eq!(
+            run32(0xeefd, 0x3a40, mode, 2_147_483_648.0f32.to_bits()),
+            (0x7fff_ffff, IOC, 2_147_483_648.0f32.to_bits())
+        );
+        assert_eq!(
+            run32(0xeefd, 0x3a40, mode, 0xcf00_0001),
+            (0x8000_0000, IOC, 0xcf00_0001)
+        );
+    }
+    assert_eq!(run32(0xeefd, 0x3a40, RN, 0x4eff_ffff), (0x7fff_ff80, 0, 0x4eff_ffff));
+    assert_eq!(
+        run32(0xeefd, 0x3a40, RN, (-2_147_483_648.0f32).to_bits()),
+        (0x8000_0000, 0, (-2_147_483_648.0f32).to_bits())
+    );
+    // NaN and infinities are IOC with the saturating result, in every mode.
+    assert_eq!(run32(0xeefd, 0x3a40, RN, 0x7fc0_0000), (0, IOC, 0x7fc0_0000));
+    assert_eq!(run32(0xeefd, 0x3a40, RP, 0x7f80_0001), (0, IOC, 0x7f80_0001));
+    assert_eq!(
+        run32(0xeefd, 0x3a40, RM, f32::INFINITY.to_bits()),
+        (0x7fff_ffff, IOC, f32::INFINITY.to_bits())
+    );
+    assert_eq!(
+        run32(0xeefd, 0x3a40, RZ, (-f32::INFINITY).to_bits()),
+        (0x8000_0000, IOC, (-f32::INFINITY).to_bits())
+    );
+    // A subnormal rounds like any tiny value with FZ=0 (RP rounds 2^-149
+    // up to 1, RM rounds -2^-149 down to -1); with FZ=1 it flushes to a
+    // signed zero first, so every mode gives 0 with IDC and no IXC.
+    assert_eq!(run32(0xeefd, 0x3a40, RN, 1), (0, IXC, 1));
+    assert_eq!(run32(0xeefd, 0x3a40, RP, 1), (1, IXC, 1));
+    assert_eq!(run32(0xeefd, 0x3a40, RM, 1), (0, IXC, 1));
+    assert_eq!(run32(0xeefd, 0x3a40, RZ, 1), (0, IXC, 1));
+    assert_eq!(run32(0xeefd, 0x3a40, RP, 0x007f_ffff), (1, IXC, 0x007f_ffff));
+    assert_eq!(run32(0xeefd, 0x3a40, RM, 0x8000_0001), (0xffff_ffff, IXC, 0x8000_0001));
+    assert_eq!(run32(0xeefd, 0x3a40, RP, 0x8000_0001), (0, IXC, 0x8000_0001));
+    for mode in MODES {
+        assert_eq!(run32(0xeefd, 0x3a40, FZ | mode, 1), (0, IDC, 1));
+        assert_eq!(
+            run32(0xeefd, 0x3a40, FZ | mode, 0x007f_ffff),
+            (0, IDC, 0x007f_ffff)
+        );
+        assert_eq!(
+            run32(0xeefd, 0x3a40, FZ | mode, 0x8000_0001),
+            (0, IDC, 0x8000_0001)
+        );
+    }
+    // vcvtr.u32.f32 s7, s0 (0xeefc, 0x3a40): a negative value that rounds
+    // to -1 is IOC, one that rounds to -0 is IXC.
+    for (a, want) in [
+        (0x3f00_0000u32, [(0u32, IXC), (1, IXC), (0, IXC), (0, IXC)]), // 0.5
+        (0x3fc0_0000, [(2, IXC), (2, IXC), (1, IXC), (1, IXC)]), // 1.5
+        (0xbf00_0000, [(0, IXC), (0, IXC), (0, IOC), (0, IXC)]), // -0.5
+        (0xbf66_6666, [(0, IOC), (0, IXC), (0, IOC), (0, IXC)]), // -0.9
+    ] {
+        for (i, mode) in MODES.iter().enumerate() {
+            assert_eq!(run32(0xeefc, 0x3a40, *mode, a), (want[i].0, want[i].1, a));
+        }
+    }
+    assert_eq!(run32(0xeefc, 0x3a40, RN, (-1.0f32).to_bits()), (0, IOC, (-1.0f32).to_bits()));
+    assert_eq!(run32(0xeefc, 0x3a40, RN, 0x4f7f_ffff), (0xffff_ff00, 0, 0x4f7f_ffff));
+    for mode in MODES {
+        assert_eq!(
+            run32(0xeefc, 0x3a40, mode, 4_294_967_296.0f32.to_bits()),
+            (0xffff_ffff, IOC, 4_294_967_296.0f32.to_bits())
+        );
+    }
+    assert_eq!(run32(0xeefc, 0x3a40, RN, 0x7fc0_0000), (0, IOC, 0x7fc0_0000));
+    assert_eq!(
+        run32(0xeefc, 0x3a40, RP, f32::INFINITY.to_bits()),
+        (0xffff_ffff, IOC, f32::INFINITY.to_bits())
+    );
+    assert_eq!(
+        run32(0xeefc, 0x3a40, RM, (-f32::INFINITY).to_bits()),
+        (0, IOC, (-f32::INFINITY).to_bits())
+    );
+    assert_eq!(run32(0xeefc, 0x3a40, RN, 1), (0, IXC, 1));
+    assert_eq!(run32(0xeefc, 0x3a40, RP, 1), (1, IXC, 1));
+    assert_eq!(run32(0xeefc, 0x3a40, RP, 0x8000_0001), (0, IXC, 0x8000_0001));
+    assert_eq!(run32(0xeefc, 0x3a40, RM, 0x8000_0001), (0, IOC, 0x8000_0001));
+    for mode in MODES {
+        assert_eq!(run32(0xeefc, 0x3a40, FZ | mode, 1), (0, IDC, 1));
+        assert_eq!(run32(0xeefc, 0x3a40, FZ | mode, 0x8000_0001), (0, IDC, 0x8000_0001));
+    }
+    // vcvtr.s32.f64 s7, d0 (0xeefd, 0x3b40): the f64 ties, and the
+    // overflow edge 2147483647.5, which RN/RP round out of range (IOC)
+    // while RM/RZ keep in range (IXC).
+    for (a, want) in [
+        (0x3fe0_0000_0000_0000u64, [0u32, 1, 0, 0]), // 0.5
+        (0x3ff8_0000_0000_0000, [2, 2, 1, 1]), // 1.5
+        (0x4004_0000_0000_0000, [2, 3, 2, 2]), // 2.5
+        (0xbfe0_0000_0000_0000, [0, 0, 0xffff_ffff, 0]), // -0.5
+        (0xbff8_0000_0000_0000, [0xffff_fffe, 0xffff_ffff, 0xffff_fffe, 0xffff_ffff]), // -1.5
+    ] {
+        for (i, mode) in MODES.iter().enumerate() {
+            assert_eq!(
+                run64(0xeefd, 0x3b40, *mode, a),
+                (want[i], IXC, a as u32, (a >> 32) as u32)
+            );
+        }
+    }
+    for (i, mode) in MODES.iter().enumerate() {
+        let want = [
+            (0x7fff_ffffu32, IOC),
+            (0x7fff_ffff, IOC),
+            (0x7fff_ffff, IXC),
+            (0x7fff_ffff, IXC),
+        ][i];
+        assert_eq!(
+            run64(0xeefd, 0x3b40, *mode, 0x41df_ffff_ffe0_0000),
+            (want.0, want.1, 0xffe0_0000, 0x41df_ffff)
+        );
+    }
+    for (i, mode) in MODES.iter().enumerate() {
+        let want = [
+            (0x8000_0000u32, IXC),
+            (0x8000_0000, IXC),
+            (0x8000_0000, IOC),
+            (0x8000_0000, IXC),
+        ][i];
+        assert_eq!(
+            run64(0xeefd, 0x3b40, *mode, 0xc1e0_0000_0010_0000),
+            (want.0, want.1, 0x0010_0000, 0xc1e0_0000)
+        );
+    }
+    for mode in MODES {
+        assert_eq!(
+            run64(0xeefd, 0x3b40, mode, 0xc1e0_0000_0020_0000),
+            (0x8000_0000, IOC, 0x0020_0000, 0xc1e0_0000)
+        );
+        assert_eq!(
+            run64(0xeefd, 0x3b40, mode, 2_147_483_648.0f64.to_bits()),
+            (0x7fff_ffff, IOC, 0, 0x41e0_0000)
+        );
+    }
+    assert_eq!(
+        run64(0xeefd, 0x3b40, RN, 0x7ff8_0000_0000_0000),
+        (0, IOC, 0, 0x7ff8_0000)
+    );
+    assert_eq!(
+        run64(0xeefd, 0x3b40, RP, f64::INFINITY.to_bits()),
+        (0x7fff_ffff, IOC, 0, 0x7ff0_0000)
+    );
+    assert_eq!(
+        run64(0xeefd, 0x3b40, RM, (-f64::INFINITY).to_bits()),
+        (0x8000_0000, IOC, 0, 0xfff0_0000)
+    );
+    assert_eq!(run64(0xeefd, 0x3b40, RN, 1), (0, IXC, 1, 0));
+    assert_eq!(run64(0xeefd, 0x3b40, RP, 1), (1, IXC, 1, 0));
+    assert_eq!(run64(0xeefd, 0x3b40, RM, 0x8000_0000_0000_0001), (0xffff_ffff, IXC, 1, 0x8000_0000));
+    assert_eq!(run64(0xeefd, 0x3b40, RP, 0x8000_0000_0000_0001), (0, IXC, 1, 0x8000_0000));
+    for mode in MODES {
+        assert_eq!(run64(0xeefd, 0x3b40, FZ | mode, 1), (0, IDC, 1, 0));
+        assert_eq!(
+            run64(0xeefd, 0x3b40, FZ | mode, 0x8000_0000_0000_0001),
+            (0, IDC, 1, 0x8000_0000)
+        );
+    }
+    // vcvtr.u32.f64 s7, d0 (0xeefc, 0x3b40): the unsigned f64 edges.
+    for (a, want) in [
+        (0x3fe0_0000_0000_0000u64, [(0u32, IXC), (1, IXC), (0, IXC), (0, IXC)]), // 0.5
+        (0x3ff8_0000_0000_0000, [(2, IXC), (2, IXC), (1, IXC), (1, IXC)]), // 1.5
+        (0xbfe0_0000_0000_0000, [(0, IXC), (0, IXC), (0, IOC), (0, IXC)]), // -0.5
+        (0xbfeccccc_cccccccd, [(0, IOC), (0, IXC), (0, IOC), (0, IXC)]), // -0.9
+    ] {
+        for (i, mode) in MODES.iter().enumerate() {
+            assert_eq!(
+                run64(0xeefc, 0x3b40, *mode, a),
+                (want[i].0, want[i].1, a as u32, (a >> 32) as u32)
+            );
+        }
+    }
+    assert_eq!(
+        run64(0xeefc, 0x3b40, RN, (-1.0f64).to_bits()),
+        (0, IOC, 0, 0xbff0_0000)
+    );
+    for (i, mode) in MODES.iter().enumerate() {
+        let want = [
+            (0xffff_ffffu32, IOC),
+            (0xffff_ffff, IOC),
+            (0xffff_ffff, IXC),
+            (0xffff_ffff, IXC),
+        ][i];
+        assert_eq!(
+            run64(0xeefc, 0x3b40, *mode, 0x41ef_ffff_fff0_0000),
+            (want.0, want.1, 0xfff0_0000, 0x41ef_ffff)
+        );
+    }
+    assert_eq!(
+        run64(0xeefc, 0x3b40, RN, 0x41ef_ffff_ffff_ffff),
+        (0xffff_ffff, IOC, 0xffff_ffff, 0x41ef_ffff)
+    );
+    assert_eq!(
+        run64(0xeefc, 0x3b40, RM, 0x41ef_ffff_ffff_ffff),
+        (0xffff_ffff, IXC, 0xffff_ffff, 0x41ef_ffff)
+    );
+    assert_eq!(
+        run64(0xeefc, 0x3b40, RN, 4_294_967_296.0f64.to_bits()),
+        (0xffff_ffff, IOC, 0, 0x41f0_0000)
+    );
+    assert_eq!(
+        run64(0xeefc, 0x3b40, RN, 0x7ff8_0000_0000_0000),
+        (0, IOC, 0, 0x7ff8_0000)
+    );
+    assert_eq!(
+        run64(0xeefc, 0x3b40, RP, f64::INFINITY.to_bits()),
+        (0xffff_ffff, IOC, 0, 0x7ff0_0000)
+    );
+    assert_eq!(run64(0xeefc, 0x3b40, RP, 1), (1, IXC, 1, 0));
+    assert_eq!(run64(0xeefc, 0x3b40, RM, 0x8000_0000_0000_0001), (0, IOC, 1, 0x8000_0000));
+    for mode in MODES {
+        assert_eq!(run64(0xeefc, 0x3b40, FZ | mode, 1), (0, IDC, 1, 0));
+        assert_eq!(
+            run64(0xeefc, 0x3b40, FZ | mode, 0x8000_0000_0000_0001),
+            (0, IDC, 1, 0x8000_0000)
+        );
+    }
+    // Plain `vcvt` ignores RMode: it still truncates, even with RP/RM set.
+    assert_eq!(
+        run32(0xeefd, 0x3ac0, RP, 1.5f32.to_bits()),
+        (1, IXC, 1.5f32.to_bits())
+    );
+    assert_eq!(
+        run32(0xeefd, 0x3ac0, RM, (-0.5f32).to_bits()),
+        (0, IXC, (-0.5f32).to_bits())
+    );
+    assert_eq!(
+        run64(0xeefd, 0x3bc0, RP, 0x41df_ffff_ffe0_0000),
+        (0x7fff_ffff, IXC, 0xffe0_0000, 0x41df_ffff)
+    );
+    // Aliasing: the destination may be the source. vcvtr.s32.f32 s0, s0
+    // is (0xeebd, 0x0a40) and s1, s0 is (0xeefd, 0x0a40); the rounded
+    // result lands in the destination and the source keeps its bits when
+    // it is not the destination.
+    assert_eq!(run32a(0xeebd, 0x0a40, RP, 1.5f32.to_bits(), 0), (2, 0, IXC));
+    assert_eq!(
+        run32a(0xeefd, 0x0a40, RP, 1.5f32.to_bits(), 0),
+        (1.5f32.to_bits(), 2, IXC)
+    );
+    assert_eq!(run32a(0xeebd, 0x0a40, FZ | RM, 1, 0), (0, 0, IDC));
+    // vcvtr.s32.f64 s0, d0 is (0xeebd, 0x0b40) and s1, d0 is (0xeefd,
+    // 0x0b40): the destination is one half of the source double, and the
+    // other half keeps its bits.
+    assert_eq!(run64a(0xeebd, 0x0b40, RM, 0, 0xbff8_0000), (0xffff_fffe, 0xbff8_0000, IXC));
+    assert_eq!(run64a(0xeefd, 0x0b40, FZ | RN, 1, 0x8000_0000), (1, 0, IDC));
+}

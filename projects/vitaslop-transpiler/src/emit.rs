@@ -2348,18 +2348,27 @@ const L_FZ_TINY: u32 = L_I32_COUNT + 2;
 /// product flushes between the steps, so the two steps flush
 /// independently, and a flushed product makes the accumulate step exact.
 const L_FZ_TINY_ACC: u32 = L_I32_COUNT + 3;
+/// Rounding-mode scratch: the bits of the flushed float input of one
+/// `vcvtr`, saved before the in-place rounding so the flag call can
+/// judge inexactness against the unrounded input (the rounded value is
+/// integral, so comparing it against itself would never be inexact).
+/// Its own local because the flag call reads it after the rounding
+/// step overwrote the source register.
+const L_RND_S0: u32 = L_I32_COUNT + 4;
 /// i64 scratch, used to split/merge a double register across its two aliased
 /// single-register halves. Index follows the i32 locals.
-const L_D64: u32 = L_I32_COUNT + 4;
+const L_D64: u32 = L_I32_COUNT + 5;
 /// Flush-to-zero scratch: the saved bits of the first and second f64 source
 /// operands, the double-precision twins of `L_FZ_S0`/`L_FZ_S1`.
 const L_FZ_D0: u32 = L_D64 + 1;
 const L_FZ_D1: u32 = L_D64 + 2;
+/// Rounding-mode scratch, the f64 twin of `L_RND_S0`.
+const L_RND_D0: u32 = L_D64 + 3;
 /// Two `v128` scratch locals, used by NEON emission to hold a quad register for
 /// read-modify-write (writing one D lane of an upper-bank quad) and to stage the
 /// two operands of the ops that read each twice (`vabd`/`vabdl`). Follow the i64
 /// scratch.
-const L_V128A: u32 = L_FZ_D1 + 1;
+const L_V128A: u32 = L_RND_D0 + 1;
 const L_V128B: u32 = L_V128A + 1;
 /// A third `v128` scratch, used by the two-register permutes (`vtrn`/`vzip`/`vuzp`) to stash the
 /// first result register while the second is computed and written (a plain low-bank `neon_set`
@@ -3797,8 +3806,8 @@ fn emit_func(
 fn func_locals(promoted: u32) -> Vec<(u32, ValType)> {
     // Four v128 scratches, then the eight low-bank NEON cache quads (`L_NQ0`..).
     let mut locals = vec![
-        (L_I32_COUNT + 4, ValType::I32),
-        (3, ValType::I64),
+        (L_I32_COUNT + 5, ValType::I32),
+        (4, ValType::I64),
         (4 + NQ_COUNT, ValType::V128),
     ];
     if guard_reg().is_some() {
@@ -6011,6 +6020,73 @@ fn emit_fz_bit(f: &mut Body) {
     f.instruction(&W::I32And);
 }
 
+/// Push FPSCR.RMode (bits 23:22) as 0..=3: 0 RN (nearest, ties to even),
+/// 1 RP (toward +inf), 2 RM (toward -inf), 3 RZ (toward zero). Read live
+/// from the preserved FPSCR bits, so a guest `vmsr` between two
+/// instructions changes the next conversion's rounding.
+fn emit_rmode(f: &mut Body) {
+    f.instruction(&W::GlobalGet(abi::fpscr_rest_global()));
+    f.instruction(&W::I32Const(22));
+    f.instruction(&W::I32ShrU);
+    f.instruction(&W::I32Const(3));
+    f.instruction(&W::I32And);
+}
+
+/// Round the f32 in S`n` in place per FPSCR.RMode, for `vcvtr`. The four
+/// candidates are computed from the still-unrounded register and selected
+/// branchlessly: nearest for RN, ceil for RP, floor for RM, trunc for RZ.
+/// NaN and infinities pass through unchanged (each rounding op preserves
+/// them), so the flag call still sees the right class.
+fn emit_rmode_round_s32(f: &mut Body, n: u8) {
+    get_s_f32(f, n);
+    f.instruction(&W::F32Nearest);
+    get_s_f32(f, n);
+    f.instruction(&W::F32Ceil);
+    get_s_f32(f, n);
+    f.instruction(&W::F32Floor);
+    get_s_f32(f, n);
+    f.instruction(&W::F32Trunc);
+    emit_rmode(f);
+    f.instruction(&W::I32Const(2));
+    f.instruction(&W::I32Eq);
+    f.instruction(&W::Select);
+    emit_rmode(f);
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::I32Eq);
+    f.instruction(&W::Select);
+    emit_rmode(f);
+    f.instruction(&W::I32Const(0));
+    f.instruction(&W::I32Eq);
+    f.instruction(&W::Select);
+    set_s_f32(f, n);
+}
+
+/// The f64 twin of [`emit_rmode_round_s32`]: round the f64 in D`n` in
+/// place per FPSCR.RMode.
+fn emit_rmode_round_d64(f: &mut Body, n: u8) {
+    get_d_f64(f, n);
+    f.instruction(&W::F64Nearest);
+    get_d_f64(f, n);
+    f.instruction(&W::F64Ceil);
+    get_d_f64(f, n);
+    f.instruction(&W::F64Floor);
+    get_d_f64(f, n);
+    f.instruction(&W::F64Trunc);
+    emit_rmode(f);
+    f.instruction(&W::I32Const(2));
+    f.instruction(&W::I32Eq);
+    f.instruction(&W::Select);
+    emit_rmode(f);
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::I32Eq);
+    f.instruction(&W::Select);
+    emit_rmode(f);
+    f.instruction(&W::I32Const(0));
+    f.instruction(&W::I32Eq);
+    f.instruction(&W::Select);
+    set_d_f64(f, n);
+}
+
 /// Flush S`n` to a signed zero when FZ is set and it holds a subnormal,
 /// ORing IDC when a flush happens. The original bits are saved in `save`
 /// first when one is given; the caller restores them after the operation.
@@ -6070,6 +6146,51 @@ fn emit_fz_flush_d64(f: &mut Body, n: u8, save: Option<u32>) {
     f.instruction(&W::I32Const(1));
     emit_cumulative_or(f, 7);
     f.instruction(&W::End);
+    f.instruction(&W::End);
+}
+
+/// Push 1 when FPSCR.FZ is clear (the complement of [`emit_fz_bit`]).
+fn emit_fz_clear_bit(f: &mut Body) {
+    emit_fz_bit(f);
+    f.instruction(&W::I32Eqz);
+}
+
+/// Restore S`n` from `save` when FZ is clear. The `vcvtr` rounding step
+/// overwrites the source in place, and the FZ restore only runs when FZ
+/// is set, so the unflushed case needs its own restore; the saved
+/// unrounded input is the original when nothing flushed.
+fn emit_rmode_restore_s32(f: &mut Body, n: u8, save: u32) {
+    emit_fz_clear_bit(f);
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::LocalGet(save));
+    f.instruction(&W::GlobalSet(abi::vfp_s_global(n)));
+    f.instruction(&W::End);
+}
+
+/// Restore D`n` from `save` when FZ is clear, the f64 twin of
+/// [`emit_rmode_restore_s32`].
+fn emit_rmode_restore_d64(f: &mut Body, n: u8, save: u32) {
+    emit_fz_clear_bit(f);
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::LocalGet(save));
+    set_d_bits(f, n);
+    f.instruction(&W::End);
+}
+
+/// Restore one half of D`n` from `save` when FZ is clear, the twin of
+/// [`emit_fz_restore_d64_half`]: the low half (S`2n`) when `high` is
+/// false, the high half (S`2n+1`) when true.
+fn emit_rmode_restore_d64_half(f: &mut Body, n: u8, save: u32, high: bool) {
+    let s = 2 * n + u8::from(high);
+    emit_fz_clear_bit(f);
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::LocalGet(save));
+    if high {
+        f.instruction(&W::I64Const(32));
+        f.instruction(&W::I64ShrU);
+    }
+    f.instruction(&W::I32WrapI64);
+    f.instruction(&W::GlobalSet(abi::vfp_s_global(s)));
     f.instruction(&W::End);
 }
 
@@ -6419,18 +6540,37 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(&W::I32And);
             f.instruction(&W::GlobalSet(abi::fpscr_rest_global()));
         }
-        CvtToInt { rd, rm, signed } => {
+        CvtToInt { rd, rm, signed, round } => {
             // A subnormal input flushes to a signed zero (IDC); the flags
             // are judged on the flushed input, so a flushed value converts
             // to 0 with no IOC and no IXC.
             emit_fz_flush_s32(f, *rm, Some(L_FZ_S0));
-            emit_cvt_int_flags32(f, *rm, *signed);
-            // Round toward zero, saturating (matches ARM vcvt.{s,u}32.f32).
+            if *round {
+                // `vcvtr` rounds the flushed input per FPSCR.RMode before
+                // the conversion; the flags are judged on the rounded
+                // value, with inexactness against the unrounded input.
+                f.instruction(&W::GlobalGet(abi::vfp_s_global(*rm)));
+                f.instruction(&W::LocalSet(L_RND_S0));
+                emit_rmode_round_s32(f, *rm);
+            }
+            emit_cvt_int_flags32(
+                f,
+                *rm,
+                *signed,
+                if *round { Some(L_RND_S0) } else { None },
+            );
+            // The value in S`rm` is already rounded (toward zero for
+            // `vcvt`, per RMode for `vcvtr`); saturate it into the integer.
             get_s_f32(f, *rm);
             f.instruction(if *signed { &W::I32TruncSatF32S } else { &W::I32TruncSatF32U });
             f.instruction(&W::GlobalSet(abi::vfp_s_global(*rd)));
             if *rd != *rm {
                 emit_fz_restore_s32(f, *rm, L_FZ_S0);
+                if *round {
+                    // The rounding step overwrote the source in place;
+                    // the FZ restore only runs when FZ is set.
+                    emit_rmode_restore_s32(f, *rm, L_RND_S0);
+                }
             }
         }
         CvtFromInt { rd, rm, signed } => {
@@ -6552,11 +6692,23 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(if *signed { &W::F64ConvertI32S } else { &W::F64ConvertI32U });
             set_d_f64(f, *d);
         }
-        CvtIntFromF64 { s, d, signed } => {
+        CvtIntFromF64 { s, d, signed, round } => {
             // A subnormal input flushes to a signed zero (IDC); the flags
             // are judged on the flushed input, as in `CvtToInt`.
             emit_fz_flush_d64(f, *d, Some(L_FZ_D0));
-            emit_cvt_int_flags64(f, *d, *signed);
+            if *round {
+                // `vcvtr`: round the flushed input per FPSCR.RMode, as in
+                // `CvtToInt`.
+                get_d_bits(f, *d);
+                f.instruction(&W::LocalSet(L_RND_D0));
+                emit_rmode_round_d64(f, *d);
+            }
+            emit_cvt_int_flags64(
+                f,
+                *d,
+                *signed,
+                if *round { Some(L_RND_D0) } else { None },
+            );
             get_d_f64(f, *d);
             f.instruction(if *signed { &W::I32TruncSatF64S } else { &W::I32TruncSatF64U });
             f.instruction(&W::GlobalSet(abi::vfp_s_global(*s)));
@@ -6566,8 +6718,16 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             // bits, so only that half is restored.
             if s_aliases_d(*s, *d) {
                 emit_fz_restore_d64_half(f, *d, L_FZ_D0, *s == 2 * *d);
+                if *round {
+                    // The rounding step overwrote the source in place;
+                    // the FZ restore only runs when FZ is set.
+                    emit_rmode_restore_d64_half(f, *d, L_RND_D0, *s == 2 * *d);
+                }
             } else {
                 emit_fz_restore_d64(f, *d, L_FZ_D0);
+                if *round {
+                    emit_rmode_restore_d64(f, *d, L_RND_D0);
+                }
             }
         }
         CvtF64FromF32 { d, s } => {
@@ -8360,7 +8520,10 @@ fn emit_mul_acc_flags64(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bo
 }
 
 /// Raise FPSCR.IOC/IXC for `vcvt.{s,u}32.f32` on a NaN, infinite, or overflowing operand.
-fn emit_cvt_int_flags32(f: &mut Body, rm: u8, signed: bool) {
+/// `rounded_from` is the local holding the unrounded input bits for a `vcvtr`: the
+/// value in S`rm` is already rounded there, so inexactness is judged against the
+/// saved input instead of a truncation that would never be inexact.
+fn emit_cvt_int_flags32(f: &mut Body, rm: u8, signed: bool, rounded_from: Option<u32>) {
     f.instruction(&W::GlobalGet(abi::vfp_s_global(rm)));
     f.instruction(&W::I32Const(0x7fff_ffff));
     f.instruction(&W::I32And);
@@ -8381,6 +8544,8 @@ fn emit_cvt_int_flags32(f: &mut Body, rm: u8, signed: bool) {
     f.instruction(&W::I32Or);
     emit_ioc_or(f);
     // In range with a discarded fraction is inexact; invalid is not.
+    // For `vcvtr` the discarded fraction is the difference between the
+    // rounded value and the unrounded input.
     get_s_f32(f, rm);
     f.instruction(&W::F32Const(hi.into()));
     f.instruction(&W::F32Lt);
@@ -8388,16 +8553,28 @@ fn emit_cvt_int_flags32(f: &mut Body, rm: u8, signed: bool) {
     f.instruction(&W::F32Const(lo.into()));
     f.instruction(if signed { &W::F32Ge } else { &W::F32Gt });
     f.instruction(&W::I32And);
-    get_s_f32(f, rm);
-    f.instruction(&W::F32Trunc);
-    get_s_f32(f, rm);
-    f.instruction(&W::F32Ne);
+    match rounded_from {
+        Some(save) => {
+            get_s_f32(f, rm);
+            f.instruction(&W::LocalGet(save));
+            f.instruction(&W::F32ReinterpretI32);
+            f.instruction(&W::F32Ne);
+        }
+        None => {
+            get_s_f32(f, rm);
+            f.instruction(&W::F32Trunc);
+            get_s_f32(f, rm);
+            f.instruction(&W::F32Ne);
+        }
+    }
     f.instruction(&W::I32And);
     emit_ixc_or(f);
 }
 
 /// Raise FPSCR.IOC/IXC for `vcvt.{s,u}32.f64` on a NaN, infinite, or overflowing operand.
-fn emit_cvt_int_flags64(f: &mut Body, d: u8, signed: bool) {
+/// `rounded_from` is the local holding the unrounded input bits for a `vcvtr`, as in
+/// [`emit_cvt_int_flags32`].
+fn emit_cvt_int_flags64(f: &mut Body, d: u8, signed: bool, rounded_from: Option<u32>) {
     get_d_bits(f, d);
     f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
     f.instruction(&W::I64And);
@@ -8418,6 +8595,8 @@ fn emit_cvt_int_flags64(f: &mut Body, d: u8, signed: bool) {
     f.instruction(&W::I32Or);
     emit_ioc_or(f);
     // In range with a discarded fraction is inexact; invalid is not.
+    // For `vcvtr` the discarded fraction is the difference between the
+    // rounded value and the unrounded input.
     get_d_f64(f, d);
     f.instruction(&W::F64Const(hi.into()));
     f.instruction(&W::F64Lt);
@@ -8425,10 +8604,20 @@ fn emit_cvt_int_flags64(f: &mut Body, d: u8, signed: bool) {
     f.instruction(&W::F64Const(lo.into()));
     f.instruction(&W::F64Gt);
     f.instruction(&W::I32And);
-    get_d_f64(f, d);
-    f.instruction(&W::F64Trunc);
-    get_d_f64(f, d);
-    f.instruction(&W::F64Ne);
+    match rounded_from {
+        Some(save) => {
+            get_d_f64(f, d);
+            f.instruction(&W::LocalGet(save));
+            f.instruction(&W::F64ReinterpretI64);
+            f.instruction(&W::F64Ne);
+        }
+        None => {
+            get_d_f64(f, d);
+            f.instruction(&W::F64Trunc);
+            get_d_f64(f, d);
+            f.instruction(&W::F64Ne);
+        }
+    }
     f.instruction(&W::I32And);
     emit_ixc_or(f);
 }
