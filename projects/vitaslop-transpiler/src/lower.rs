@@ -5484,8 +5484,11 @@ fn neon_emittable(s: &NeonStmt) -> bool {
             // float min/max map straight to f32x4.min/max; wasm has no 64-bit
             // lanewise integer min/max.
             NeonBin::Max | NeonBin::Min => ty.float || ty.bits != 64,
-            // `abd` (|a-b|) is emitted from integer min/max/sub only.
-            NeonBin::Abd => !ty.float && ty.bits != 64,
+            // `abd` (|a-b|) is emitted from integer min/max/sub only; the f32 form
+            // subtracts, flags the difference exactly as `vsub` does, then takes
+            // the absolute value. f64 stays refused: the flag machinery below is
+            // f32-only.
+            NeonBin::Abd => (!ty.float && ty.bits != 64) || (ty.float && ty.bits == 32),
             NeonBin::Add | NeonBin::Sub => true,
             // wasm's saturating add/sub exist for 8- and 16-bit lanes only; the
             // 32- and 64-bit forms are built in the emitter.

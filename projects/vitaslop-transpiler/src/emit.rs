@@ -9626,20 +9626,43 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
                     neon_set(f, *dst);
                 }
                 Abd => {
-                    // |a - b| = max(a, b) - min(a, b), avoiding the overflow of a
-                    // straight sub-then-abs. Both operands are read twice.
-                    neon_get(f, *a);
-                    f.instruction(&W::LocalSet(L_V128A));
-                    neon_get(f, *b);
-                    f.instruction(&W::LocalSet(L_V128B));
-                    f.instruction(&W::LocalGet(L_V128A));
-                    f.instruction(&W::LocalGet(L_V128B));
-                    f.instruction(&simd_max(ty.bits, ty.signed));
-                    f.instruction(&W::LocalGet(L_V128A));
-                    f.instruction(&W::LocalGet(L_V128B));
-                    f.instruction(&simd_min(ty.bits, ty.signed));
-                    f.instruction(&simd_sub(ty.bits));
-                    neon_set(f, *dst);
+                    if ty.float && ty.bits == 32 {
+                        // NEON FP always flushes denormals (FTZ regardless of FPSCR.FZ):
+                        // flush both inputs, subtract, flag the difference exactly as
+                        // `vsub` does, then take the absolute value of the flushed
+                        // result the flag helper leaves on the stack. A tiny negative
+                        // difference flushes to -0, so |.| gives +0 with UFC, no IXC.
+                        emit_neon_flags_init(f);
+                        neon_get(f, *a);
+                        f.instruction(&W::LocalSet(L_V128A));
+                        emit_neon_flush_f32(f, L_V128A);
+                        neon_get(f, *b);
+                        f.instruction(&W::LocalSet(L_V128B));
+                        emit_neon_flush_f32(f, L_V128B);
+                        f.instruction(&W::LocalGet(L_V128A));
+                        f.instruction(&W::LocalGet(L_V128B));
+                        f.instruction(&W::F32x4Sub);
+                        f.instruction(&W::LocalSet(L_V128C));
+                        emit_neon_f32_binop_flags(f, crate::ir::NeonBin::Sub);
+                        f.instruction(&W::F32x4Abs);
+                        neon_set(f, *dst);
+                        emit_neon_flags_commit(f);
+                    } else {
+                        // |a - b| = max(a, b) - min(a, b), avoiding the overflow of a
+                        // straight sub-then-abs. Both operands are read twice.
+                        neon_get(f, *a);
+                        f.instruction(&W::LocalSet(L_V128A));
+                        neon_get(f, *b);
+                        f.instruction(&W::LocalSet(L_V128B));
+                        f.instruction(&W::LocalGet(L_V128A));
+                        f.instruction(&W::LocalGet(L_V128B));
+                        f.instruction(&simd_max(ty.bits, ty.signed));
+                        f.instruction(&W::LocalGet(L_V128A));
+                        f.instruction(&W::LocalGet(L_V128B));
+                        f.instruction(&simd_min(ty.bits, ty.signed));
+                        f.instruction(&simd_sub(ty.bits));
+                        neon_set(f, *dst);
+                    }
                 }
             }
         }

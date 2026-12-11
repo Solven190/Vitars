@@ -2177,3 +2177,182 @@ fn neon_ftz_conversions_and_abs_neg() {
         (pack32([0x7f80_0001, 1.0f32.to_bits()]), 0)
     );
 }
+
+#[test]
+fn neon_ftz_vabd_f32() {
+    const IDC: u32 = 1 << 7;
+    const IOC: u32 = 1;
+    const OFC: u32 = 1 << 2;
+    const UFC: u32 = 1 << 3;
+    const IXC: u32 = 1 << 4;
+    let one = 1.0f32.to_bits();
+    let two = 2.0f32.to_bits();
+    let three = 3.0f32.to_bits();
+    let inf = f32::INFINITY.to_bits();
+    let sub_min = 1u32; // 2^-149, the smallest subnormal
+    let sub_max = 0x007f_ffff; // 2^-126 - 2^-149, the largest subnormal
+    let min_norm = 0x0080_0000; // 2^-126
+    let nan = |bits: u32| (bits & 0x7fff_ffff) > 0x7f80_0000;
+    // vabd.f32 d2, d0, d1 (0xff20, 0x2d01): |a - b|, the difference judged exactly
+    // as for vsub, then the absolute value. Lane 1 is the (1, 1) -> +0 control.
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2d01, pack32([three, one]), pack32([one, one])),
+        (pack32([two, 0]), 0)
+    );
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2d01, pack32([one, one]), pack32([three, one])),
+        (pack32([two, 0]), 0)
+    );
+    // A subnormal in either slot flushes to signed zero and raises IDC only; the
+    // flushed difference is an exact zero either way.
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2d01, pack32([sub_min, one]), pack32([0, one])),
+        (pack32([0, 0]), IDC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2d01, pack32([0, one]), pack32([sub_min, one])),
+        (pack32([0, 0]), IDC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2d01, pack32([sub_max, one]), pack32([0, one])),
+        (pack32([0, 0]), IDC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2d01, pack32([sub_min | 0x8000_0000, one]), pack32([0, one])),
+        (pack32([0, 0]), IDC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2d01, pack32([0, one]), pack32([sub_max | 0x8000_0000, one])),
+        (pack32([0, 0]), IDC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2d01, pack32([sub_max, one]), pack32([sub_min, one])),
+        (pack32([0, 0]), IDC)
+    );
+    // Overflow: |MAX - (-MAX)| is +inf with OFC and IXC together, either sign order.
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2d01, pack32([f32::MAX.to_bits(), one]), pack32([f32::MAX.to_bits() | 0x8000_0000, one])),
+        (pack32([inf, 0]), OFC | IXC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2d01, pack32([f32::MAX.to_bits() | 0x8000_0000, one]), pack32([f32::MAX.to_bits(), one])),
+        (pack32([inf, 0]), OFC | IXC)
+    );
+    // Opposite infinities subtract to an infinity: no OFC (an input is not finite).
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2d01, pack32([inf, one]), pack32([inf | 0x8000_0000, one])),
+        (pack32([inf, 0]), 0)
+    );
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2d01, pack32([inf | 0x8000_0000, one]), pack32([inf, one])),
+        (pack32([inf, 0]), 0)
+    );
+    // Equal infinities subtract to NaN: IOC, no IDC.
+    let (r, flags) =
+        neon_fpscr64(0xff20, 0x2d01, pack32([inf, one]), pack32([inf, one]));
+    assert!(nan((r & 0xffff_ffff) as u32));
+    assert_eq!(flags, IOC);
+    let (r, flags) = neon_fpscr64(
+        0xff20,
+        0x2d01,
+        pack32([inf | 0x8000_0000, one]),
+        pack32([inf | 0x8000_0000, one]),
+    );
+    assert!(nan((r & 0xffff_ffff) as u32));
+    assert_eq!(flags, IOC);
+    // A signaling NaN input raises IOC (and only IOC); a quiet NaN raises nothing.
+    let (r, flags) =
+        neon_fpscr64(0xff20, 0x2d01, pack32([0x7f80_0001, one]), pack32([one, one]));
+    assert!(nan((r & 0xffff_ffff) as u32));
+    assert_eq!(flags, IOC);
+    let (r, flags) =
+        neon_fpscr64(0xff20, 0x2d01, pack32([one, one]), pack32([0x7f80_0001, one]));
+    assert!(nan((r & 0xffff_ffff) as u32));
+    assert_eq!(flags, IOC);
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2d01, pack32([0x7fc0_0000, one]), pack32([one, one])).1,
+        0
+    );
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2d01, pack32([one, one]), pack32([0x7fc0_0000, one])).1,
+        0
+    );
+    // An exact tiny difference flushes to +0 with UFC and NO IXC, either sign:
+    // (2^-126 + 2^-149) - 2^-126 = 2^-149, and the reverse is -2^-149.
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2d01, pack32([0x0080_0001, one]), pack32([min_norm, one])),
+        (pack32([0, 0]), UFC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2d01, pack32([min_norm, one]), pack32([0x0080_0001, one])),
+        (pack32([0, 0]), UFC)
+    );
+    // Just above the minimum normal the difference is exact and raises nothing.
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2d01, pack32([0x0080_0001, one]), pack32([0, one])),
+        (pack32([0x0080_0001, 0]), 0)
+    );
+    // Equal inputs give +0 silently, whatever the zeros' signs.
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2d01, pack32([one, one]), pack32([one, one])),
+        (pack32([0, 0]), 0)
+    );
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2d01, pack32([0x8000_0000, one]), pack32([0, one])),
+        (pack32([0, 0]), 0)
+    );
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2d01, pack32([0, one]), pack32([0x8000_0000, one])),
+        (pack32([0, 0]), 0)
+    );
+    // An inexact normal difference raises IXC only: 1 - (-2^-24) ties to 1.0, and
+    // (2^-126 + 2^-149) - (-2^-126) = 2^-125 + 2^-149 ties to 2^-125.
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2d01, pack32([one, one]), pack32([0x3380_0000 | 0x8000_0000, one])),
+        (pack32([one, 0]), IXC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2d01, pack32([0x0080_0001, one]), pack32([min_norm | 0x8000_0000, one])),
+        (pack32([0x0100_0000, 0]), IXC)
+    );
+    // Q form, all four lanes: vabd.f32 q2, q0, q1 (0xff20, 0x4d42). Q1 needs seeding
+    // too, so this runs its own closure over S0-S7 and reads back Q2 (S8-S11).
+    let run_q = |a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64| {
+        let code: Vec<u8> = [0xff20u16, 0x4d42, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        for (n, w) in [
+            a_lo as u32,
+            (a_lo >> 32) as u32,
+            a_hi as u32,
+            (a_hi >> 32) as u32,
+            b_lo as u32,
+            (b_lo >> 32) as u32,
+            b_hi as u32,
+            (b_hi >> 32) as u32,
+        ]
+        .iter()
+        .enumerate()
+        {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        (
+            u64::from(vm.get_s_bits(8)) | (u64::from(vm.get_s_bits(9)) << 32),
+            u64::from(vm.get_s_bits(10)) | (u64::from(vm.get_s_bits(11)) << 32),
+            vm.get_reg(0),
+        )
+    };
+    let (lo, hi, flags) = run_q(
+        pack32([three, (-1.0f32).to_bits()]),
+        pack32([sub_min, (-2.0f32).to_bits()]),
+        pack32([one, three]),
+        pack32([0, (-5.0f32).to_bits()]),
+    );
+    assert_eq!((lo, hi), (pack32([two, 4.0f32.to_bits()]), pack32([0, three])));
+    assert_eq!(flags, IDC);
+}
