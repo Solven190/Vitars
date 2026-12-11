@@ -6957,11 +6957,11 @@ fn emit_addsub_ufc(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
     emit_cumulative_or(f, 3);
 }
 
-/// Raise FPSCR.IXC when a finite f32 quotient is inexact. The f64 product
-/// of the rounded quotient and the divisor is exact, so it differs from the
+/// Push whether a finite f32 quotient is inexact. The f64 product of the
+/// rounded quotient and the divisor is exact, so it differs from the
 /// dividend exactly when the division discarded bits. Overflow already
 /// raises IXC.
-fn emit_div_ixc32(f: &mut Body, rn: u8, rm: u8) {
+fn emit_div_inexact32(f: &mut Body, rn: u8, rm: u8) {
     emit_finite32(f, rn);
     emit_finite32(f, rm);
     f.instruction(&W::I32And);
@@ -6988,14 +6988,42 @@ fn emit_div_ixc32(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::F64PromoteF32);
     f.instruction(&W::F64Ne);
     f.instruction(&W::I32And);
+}
+
+/// Raise FPSCR.IXC when a finite f32 quotient is inexact.
+fn emit_div_ixc32(f: &mut Body, rn: u8, rm: u8) {
+    emit_div_inexact32(f, rn, rm);
     emit_ixc_or(f);
 }
 
-/// Raise FPSCR.IXC when an f64 quotient is inexact: the rounded quotient
-/// times the divisor differs from the dividend, shown by the product
-/// rounding away from the dividend, a nonzero two-product error term, or
-/// subnormal granularity loss in that product. Overflow already raises IXC.
-fn emit_div_ixc64(f: &mut Body, rn: u8, rm: u8) {
+/// Push whether the exact f32 quotient is tiny: the dividend magnitude is
+/// below the divisor magnitude scaled by the minimum normal, compared in
+/// f64 where the scaling is exact.
+fn emit_div_tiny32(f: &mut Body, rn: u8, rm: u8) {
+    get_s_f32(f, rn);
+    f.instruction(&W::F64PromoteF32);
+    f.instruction(&W::F64Abs);
+    get_s_f32(f, rm);
+    f.instruction(&W::F64PromoteF32);
+    f.instruction(&W::F64Abs);
+    f.instruction(&W::F64Const((f32::MIN_POSITIVE as f64).into()));
+    f.instruction(&W::F64Mul);
+    f.instruction(&W::F64Lt);
+}
+
+/// Raise FPSCR.UFC when a finite f32 quotient is tiny before rounding and inexact.
+fn emit_div_ufc32(f: &mut Body, rn: u8, rm: u8) {
+    emit_div_inexact32(f, rn, rm);
+    emit_div_tiny32(f, rn, rm);
+    f.instruction(&W::I32And);
+    emit_cumulative_or(f, 3);
+}
+
+/// Push whether an f64 quotient is inexact: the rounded quotient times the
+/// divisor differs from the dividend, shown by the product rounding away
+/// from the dividend, a nonzero two-product error term, or subnormal
+/// granularity loss in that product. Overflow already raises IXC.
+fn emit_div_inexact64(f: &mut Body, rn: u8, rm: u8) {
     // Stage the quotient in the i64 scratch for the splitting helpers.
     get_d_f64(f, rn);
     get_d_f64(f, rm);
@@ -7025,13 +7053,50 @@ fn emit_div_ixc64(f: &mut Body, rn: u8, rm: u8) {
     emit_mul_granularity_loss64(f, None, Some(rm));
     f.instruction(&W::I32Or);
     f.instruction(&W::I32And);
+}
+
+/// Raise FPSCR.IXC when an f64 quotient is inexact.
+fn emit_div_ixc64(f: &mut Body, rn: u8, rm: u8) {
+    emit_div_inexact64(f, rn, rm);
     emit_ixc_or(f);
 }
 
-/// Raise FPSCR.IXC when a finite f32 root is inexact. The f64 square of the
+/// Push whether the exact f64 quotient is tiny: below the minimum normal.
+/// With effective exponents ea, eb the quotient is tiny when ea - eb is
+/// below -1022, and at -1022 exactly when the dividend significand
+/// magnitude is smaller.
+fn emit_div_tiny64(f: &mut Body, rn: u8, rm: u8) {
+    emit_effective_exp64(f, rn);
+    emit_effective_exp64(f, rm);
+    f.instruction(&W::I64Sub);
+    f.instruction(&W::I64Const(-1022));
+    f.instruction(&W::I64LtS);
+    emit_effective_exp64(f, rn);
+    emit_effective_exp64(f, rm);
+    f.instruction(&W::I64Sub);
+    f.instruction(&W::I64Const(-1022));
+    f.instruction(&W::I64Eq);
+    emit_scaled64(f, Some(rn));
+    f.instruction(&W::F64Abs);
+    emit_scaled64(f, Some(rm));
+    f.instruction(&W::F64Abs);
+    f.instruction(&W::F64Lt);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+}
+
+/// Raise FPSCR.UFC when a finite f64 quotient is tiny before rounding and inexact.
+fn emit_div_ufc64(f: &mut Body, rn: u8, rm: u8) {
+    emit_div_inexact64(f, rn, rm);
+    emit_div_tiny64(f, rn, rm);
+    f.instruction(&W::I32And);
+    emit_cumulative_or(f, 3);
+}
+
+/// Push whether a finite f32 root is inexact. The f64 square of the
 /// rounded root is exact, so it differs from the operand exactly when the
 /// root discarded bits.
-fn emit_sqrt_ixc32(f: &mut Body, rm: u8) {
+fn emit_sqrt_inexact32(f: &mut Body, rm: u8) {
     emit_finite32(f, rm);
     get_s_f32(f, rm);
     f.instruction(&W::F32Sqrt);
@@ -7052,7 +7117,33 @@ fn emit_sqrt_ixc32(f: &mut Body, rm: u8) {
     f.instruction(&W::F64PromoteF32);
     f.instruction(&W::F64Ne);
     f.instruction(&W::I32And);
+}
+
+/// Raise FPSCR.IXC when a finite f32 root is inexact.
+fn emit_sqrt_ixc32(f: &mut Body, rm: u8) {
+    emit_sqrt_inexact32(f, rm);
     emit_ixc_or(f);
+}
+
+/// Push whether the rounded f32 root is tiny: below the minimum normal.
+/// The root of the smallest subnormal is far above it, so this never fires.
+fn emit_sqrt_tiny32(f: &mut Body, rm: u8) {
+    get_s_f32(f, rm);
+    f.instruction(&W::F32Sqrt);
+    f.instruction(&W::I32ReinterpretF32);
+    f.instruction(&W::I32Const(0x7fff_ffff));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(0x0080_0000));
+    f.instruction(&W::I32LtU);
+}
+
+/// Raise FPSCR.UFC when a finite f32 root is tiny before rounding and
+/// inexact. This never fires; it is wired so the flag handling stays uniform.
+fn emit_sqrt_ufc32(f: &mut Body, rm: u8) {
+    emit_sqrt_inexact32(f, rm);
+    emit_sqrt_tiny32(f, rm);
+    f.instruction(&W::I32And);
+    emit_cumulative_or(f, 3);
 }
 
 /// Push whether D`n` is subnormal.
@@ -7070,12 +7161,12 @@ fn emit_subnormal64(f: &mut Body, n: u8) {
     f.instruction(&W::I32And);
 }
 
-/// Raise FPSCR.IXC when an f64 root is inexact: the rounded root squared
-/// differs from the operand, shown by the square rounding away from the
-/// operand or by a nonzero two-product error term. A subnormal operand and
-/// its root are rescaled by 2^128 and 2^64 first, so an exact coarse square
-/// between subnormal values still compares unequal.
-fn emit_sqrt_ixc64(f: &mut Body, rm: u8) {
+/// Push whether an f64 root is inexact: the rounded root squared differs
+/// from the operand, shown by the square rounding away from the operand or
+/// by a nonzero two-product error term. A subnormal operand and its root
+/// are rescaled by 2^128 and 2^64 first, so an exact coarse square between
+/// subnormal values still compares unequal.
+fn emit_sqrt_inexact64(f: &mut Body, rm: u8) {
     // Stage the root in the i64 scratch for the splitting helpers.
     get_d_f64(f, rm);
     f.instruction(&W::F64Sqrt);
@@ -7104,10 +7195,40 @@ fn emit_sqrt_ixc64(f: &mut Body, rm: u8) {
     emit_two_product_err_ne64(f, None, None);
     f.instruction(&W::I32Or);
     f.instruction(&W::I32And);
+}
+
+/// Raise FPSCR.IXC when an f64 root is inexact.
+fn emit_sqrt_ixc64(f: &mut Body, rm: u8) {
+    emit_sqrt_inexact64(f, rm);
     emit_ixc_or(f);
 }
 
-/// Raise FPSCR.IOC/DZC/OFC/IXC for `vdiv.f32`, before the result overwrites either operand.
+/// Push whether the rounded f64 root is tiny: below the minimum normal.
+/// Reads the plain root staged in L_D64 by the caller. The root of the
+/// smallest subnormal is far above it, so this never fires.
+fn emit_sqrt_tiny64(f: &mut Body) {
+    f.instruction(&W::LocalGet(L_D64));
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Const(0x0010_0000_0000_0000));
+    f.instruction(&W::I64LtU);
+}
+
+/// Raise FPSCR.UFC when a finite f64 root is tiny before rounding and
+/// inexact. This never fires; it is wired so the flag handling stays uniform.
+fn emit_sqrt_ufc64(f: &mut Body, rm: u8) {
+    emit_sqrt_inexact64(f, rm);
+    // Stage the plain root in the i64 scratch for the tiny test.
+    get_d_f64(f, rm);
+    f.instruction(&W::F64Sqrt);
+    f.instruction(&W::I64ReinterpretF64);
+    f.instruction(&W::LocalSet(L_D64));
+    emit_sqrt_tiny64(f);
+    f.instruction(&W::I32And);
+    emit_cumulative_or(f, 3);
+}
+
+/// Raise FPSCR.IOC/DZC/OFC/UFC/IXC for `vdiv.f32`, before the result overwrites either operand.
 fn emit_div_flags32(f: &mut Body, rn: u8, rm: u8) {
     emit_snan32(f, rn);
     emit_snan32(f, rm);
@@ -7127,9 +7248,10 @@ fn emit_div_flags32(f: &mut Body, rn: u8, rm: u8) {
     emit_cumulative_or(f, 1);
     emit_overflow_flags32(f, crate::ir::FBinOp::Div, rn, rm);
     emit_div_ixc32(f, rn, rm);
+    emit_div_ufc32(f, rn, rm);
 }
 
-/// Raise FPSCR.IOC/DZC/OFC/IXC for `vdiv.f64`, before the result overwrites either operand.
+/// Raise FPSCR.IOC/DZC/OFC/UFC/IXC for `vdiv.f64`, before the result overwrites either operand.
 fn emit_div_flags64(f: &mut Body, rn: u8, rm: u8) {
     emit_snan64(f, rn);
     emit_snan64(f, rm);
@@ -7149,6 +7271,7 @@ fn emit_div_flags64(f: &mut Body, rn: u8, rm: u8) {
     emit_cumulative_or(f, 1);
     emit_overflow_flags64(f, crate::ir::FBinOp::Div, rn, rm);
     emit_div_ixc64(f, rn, rm);
+    emit_div_ufc64(f, rn, rm);
 }
 
 /// Push whether S`rn` and S`rm` have different signs.
@@ -7663,7 +7786,7 @@ fn emit_cvt_int_flags64(f: &mut Body, d: u8, signed: bool) {
     emit_ixc_or(f);
 }
 
-/// Raise FPSCR.IOC/IXC for `vsqrt.f32`, before the result overwrites the operand.
+/// Raise FPSCR.IOC/UFC/IXC for `vsqrt.f32`, before the result overwrites the operand.
 fn emit_sqrt_flags32(f: &mut Body, rm: u8) {
     emit_snan32(f, rm);
     emit_sign32(f, rm);
@@ -7682,9 +7805,10 @@ fn emit_sqrt_flags32(f: &mut Body, rm: u8) {
     f.instruction(&W::I32Or);
     emit_ioc_or(f);
     emit_sqrt_ixc32(f, rm);
+    emit_sqrt_ufc32(f, rm);
 }
 
-/// Raise FPSCR.IOC/IXC for `vsqrt.f64`, before the result overwrites the operand.
+/// Raise FPSCR.IOC/UFC/IXC for `vsqrt.f64`, before the result overwrites the operand.
 fn emit_sqrt_flags64(f: &mut Body, rm: u8) {
     emit_snan64(f, rm);
     emit_sign64(f, rm);
@@ -7703,6 +7827,7 @@ fn emit_sqrt_flags64(f: &mut Body, rm: u8) {
     f.instruction(&W::I32Or);
     emit_ioc_or(f);
     emit_sqrt_ixc64(f, rm);
+    emit_sqrt_ufc64(f, rm);
 }
 
 /// Push whether S`n` holds a signaling NaN.

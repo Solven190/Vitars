@@ -1278,8 +1278,9 @@ fn fpscr_div_sqrt_inexact_raises_ixc() {
     const IOC: u32 = 1;
     const DZC: u32 = 1 << 1;
     const OFC: u32 = 1 << 2;
+    const UFC: u32 = 1 << 3;
     const IXC: u32 = 1 << 4;
-    const MASK: u32 = IOC | DZC | OFC | IXC;
+    const MASK: u32 = IOC | DZC | OFC | UFC | IXC;
     // vdiv.f32 s7, s0, s1 and vsqrt.f32 s7, s0; vmrs r0, fpscr; bx lr
     let run32 = |hw1: u16, hw2: u16, a: u32, b: u32| {
         let code: Vec<u8> = [hw1, hw2, 0xeef1, 0x0a10, 0x4770]
@@ -1305,10 +1306,20 @@ fn fpscr_div_sqrt_inexact_raises_ixc() {
     assert_eq!(div32(3.0f32.to_bits(), 2.0f32.to_bits()), 0);
     assert_eq!(div32(0, 3.0f32.to_bits()), 0);
     assert_eq!(div32(one, inf), 0);
-    // An exact subnormal quotient is silent; an inexact one raises IXC.
+    // A tiny inexact quotient raises IXC and UFC; an exact tiny one is silent.
     let min_normal = 2f32.powi(-126).to_bits();
     assert_eq!(div32(min_normal, 2.0f32.to_bits()), 0);
-    assert_eq!(div32(min_normal, 3.0f32.to_bits()), IXC);
+    assert_eq!(div32(min_normal, 3.0f32.to_bits()), IXC | UFC);
+    assert_eq!(div32(1, 2.0f32.to_bits()), IXC | UFC); // minimum subnormal / 2 underflows to zero
+    assert_eq!(div32(1, 3.0f32.to_bits()), IXC | UFC);
+    assert_eq!(div32(1, 3), IXC); // subnormal divisor; quotient 1/3 is normal
+    assert_eq!(div32(2, 3), IXC); // subnormal divisor; quotient 2/3 is normal
+    assert_eq!(div32(6, 2.0f32.to_bits()), 0); // exact 3 subnormal ulps
+    assert_eq!(div32(1 | 0x8000_0000, 2.0f32.to_bits()), IXC | UFC); // negative
+    assert_eq!(div32(min_normal, 1.0f32.to_bits()), 0); // quotient is exactly the minimum normal
+    // Exact quotient half a subnormal ulp below the minimum normal rounds up
+    // to it, and is still tiny and inexact.
+    assert_eq!(div32(0x00ff_ffff, 2.0f32.to_bits()), IXC | UFC);
     // Overflow, divide-by-zero, invalid, and NaN cases keep only their flags.
     assert_eq!(div32(f32::MAX.to_bits(), 0.5f32.to_bits()), OFC | IXC);
     assert_eq!(div32(one, 0), DZC);
@@ -1317,10 +1328,13 @@ fn fpscr_div_sqrt_inexact_raises_ixc() {
     assert_eq!(div32(inf, 2.0f32.to_bits()), 0);
     assert_eq!(div32(0x7f80_0001, one), IOC); // sNaN
     assert_eq!(div32(0x7fc0_0000, one), 0); // qNaN
-    // An inexact root raises IXC; an exact one raises nothing.
+    // An inexact root raises IXC; an exact one raises nothing. No root is
+    // tiny: the root of the smallest subnormal is far above the minimum
+    // normal, so UFC stays silent.
     assert_eq!(sqrt32(2.0f32.to_bits()), IXC);
     assert_eq!(sqrt32(f32::MAX.to_bits()), IXC);
     assert_eq!(sqrt32(1), IXC); // root of the minimum subnormal
+    assert_eq!(sqrt32(3), IXC); // inexact root of a subnormal
     assert_eq!(sqrt32(4.0f32.to_bits()), 0);
     assert_eq!(sqrt32(0.25f32.to_bits()), 0);
     assert_eq!(sqrt32(0), 0);
@@ -1362,17 +1376,60 @@ fn fpscr_div_sqrt_inexact_raises_ixc() {
     assert_eq!(div64(f64::MAX.to_bits(), 2.0f64.to_bits()), 0);
     let min_normal = 2f64.powi(-1022).to_bits();
     assert_eq!(div64(min_normal, 2.0f64.to_bits()), 0);
-    // Inexact subnormal quotients and subnormal divisors raise IXC,
-    // including underflow of 1 ulp / 2 to zero; exact ones stay silent.
-    assert_eq!(div64(min_normal, 3.0f64.to_bits()), IXC);
-    assert_eq!(div64(2, 1.5f64.to_bits()), IXC);
-    assert_eq!(div64(2 | (1 << 63), 1.5f64.to_bits()), IXC);
-    assert_eq!(div64(3, 2.0f64.to_bits()), IXC);
-    assert_eq!(div64(1, 2.0f64.to_bits()), IXC);
+    // Tiny inexact quotients raise IXC and UFC, including underflow of
+    // 1 ulp / 2 to zero; exact ones stay silent. Subnormal divisors give
+    // normal quotients, so they raise IXC only.
+    assert_eq!(div64(min_normal, 3.0f64.to_bits()), IXC | UFC);
+    assert_eq!(div64(2, 1.5f64.to_bits()), IXC | UFC);
+    assert_eq!(div64(2 | (1 << 63), 1.5f64.to_bits()), IXC | UFC);
+    assert_eq!(div64(3, 2.0f64.to_bits()), IXC | UFC);
+    assert_eq!(div64(1, 2.0f64.to_bits()), IXC | UFC);
     assert_eq!(div64(6, 2.0f64.to_bits()), 0);
     assert_eq!(div64(1, 3), IXC);
+    assert_eq!(div64(2, 3), IXC);
     assert_eq!(div64(2, 1), 0);
     assert_eq!(div64(0, 1), 0);
+    assert_eq!(div64(min_normal, 1.0f64.to_bits()), 0); // quotient is exactly the minimum normal
+    // Exact quotient half a subnormal ulp below the minimum normal rounds up
+    // to it, and is still tiny and inexact.
+    assert_eq!(div64(0x001f_ffff_ffff_ffff, 2.0f64.to_bits()), IXC | UFC);
+    // At the d == -1022 boundary the tiny test compares significand
+    // magnitudes: 1.75/3.0 gives |q| = (7/6)*2^-1022 (not tiny, IXC
+    // only) and 1.25/3.0 gives |q| = (5/6)*2^-1022 (tiny, IXC | UFC),
+    // in every sign combination. The signed compare used to invert the
+    // both-negative case and decide the mixed-sign cases by sign alone.
+    let neg = 1u64 << 63;
+    assert_eq!(div64(0x002c_0000_0000_0000, 0x4008_0000_0000_0000), IXC);
+    assert_eq!(
+        div64(0x0024_0000_0000_0000, 0x4008_0000_0000_0000),
+        IXC | UFC
+    );
+    assert_eq!(
+        div64(0x002c_0000_0000_0000 | neg, 0x4008_0000_0000_0000 | neg),
+        IXC
+    );
+    assert_eq!(
+        div64(0x0024_0000_0000_0000 | neg, 0x4008_0000_0000_0000 | neg),
+        IXC | UFC
+    );
+    assert_eq!(
+        div64(0x002c_0000_0000_0000 | neg, 0x4008_0000_0000_0000),
+        IXC
+    );
+    assert_eq!(
+        div64(0x0024_0000_0000_0000 | neg, 0x4008_0000_0000_0000),
+        IXC | UFC
+    );
+    assert_eq!(
+        div64(0x002c_0000_0000_0000, 0x4008_0000_0000_0000 | neg),
+        IXC
+    );
+    assert_eq!(
+        div64(0x0024_0000_0000_0000, 0x4008_0000_0000_0000 | neg),
+        IXC | UFC
+    );
+    // Tiny quotient from a subnormal dividend and a small divisor.
+    assert_eq!(div64(2, 0x3cc2_0000_0000_0000), IXC | UFC);
     assert_eq!(div64(f64::MAX.to_bits(), 0.5f64.to_bits()), OFC | IXC);
     assert_eq!(div64(one, 0), DZC);
     assert_eq!(div64(0, 0), IOC);
@@ -1382,7 +1439,9 @@ fn fpscr_div_sqrt_inexact_raises_ixc() {
     assert_eq!(div64(0x7ff8_0000_0000_0000, one), 0); // qNaN
     assert_eq!(sqrt64(2.0f64.to_bits()), IXC);
     assert_eq!(sqrt64(f64::MAX.to_bits()), IXC);
-    // The root of 3 subnormal ulps is inexact; of 1 ulp it is exact.
+    // The root of 3 subnormal ulps is inexact; of 1 ulp it is exact. No root
+    // is tiny: the root of the smallest subnormal is far above the minimum
+    // normal, so UFC stays silent.
     assert_eq!(sqrt64(3), IXC);
     assert_eq!(sqrt64(1), 0);
     // A coarse root whose exact square falls between subnormal values.
