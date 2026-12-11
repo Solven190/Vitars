@@ -8853,6 +8853,395 @@ fn emit_shift_imm(
     }
 }
 
+/// A `v128` constant with the same f64 bit pattern in both lanes.
+fn f64x2_splat(bits: u64) -> i128 {
+    let b = bits.to_le_bytes();
+    i128::from_le_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6],
+        b[7],
+    ])
+}
+
+/// The shuffle that moves lanes 2,3 of a `v128` down to lanes 0,1 (high half to low).
+const HI_HALF_SHUFFLE: [u8; 16] = [8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7];
+
+/// The shuffle that converts an f64x2 per-lane mask into the matching f32x4 mask for the
+/// low half (lanes 0,1) or the high half (lanes 2,3). An f64 lane's 64 mask bits cover two
+/// f32 lanes, so the low 32 bits of each f64 lane are taken into their f32 lane's position
+/// and the other half is zeroed (the second shuffle operand).
+fn f64_mask_to_f32_shuffle(hi: bool) -> [u8; 16] {
+    if hi {
+        [16, 17, 18, 19, 20, 21, 22, 23, 0, 1, 2, 3, 8, 9, 10, 11]
+    } else {
+        [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 20, 21, 22, 23]
+    }
+}
+
+/// Zero the NEON FP flag accumulator (`L_T0`) at the start of a float arm.
+fn emit_neon_flags_init(f: &mut Body) {
+    f.instruction(&W::I32Const(0));
+    f.instruction(&W::LocalSet(L_T0));
+}
+
+/// OR the FPSCR-bits mask in `L_T0` into the cumulative exception flags.
+fn emit_neon_flags_commit(f: &mut Body) {
+    f.instruction(&W::LocalGet(L_T0));
+    f.instruction(&W::GlobalGet(abi::fpscr_rest_global()));
+    f.instruction(&W::I32Or);
+    f.instruction(&W::GlobalSet(abi::fpscr_rest_global()));
+}
+
+/// OR the v128 mask on the stack into one FPSCR cumulative bit of `L_T0`.
+fn emit_neon_flag_from_mask(f: &mut Body, bit: u32) {
+    f.instruction(&W::V128AnyTrue);
+    f.instruction(&W::I32Const(bit as i32));
+    f.instruction(&W::I32Shl);
+    f.instruction(&W::LocalGet(L_T0));
+    f.instruction(&W::I32Or);
+    f.instruction(&W::LocalSet(L_T0));
+}
+
+/// Flush the f32 lanes of the `v128` in `local` to signed zero where subnormal, ORing IDC
+/// (FPSCR bit 7) into `L_T0` when any lane flushed. Advanced SIMD always flushes,
+/// whatever FPSCR.FZ says. Clobbers `L_V128D`.
+fn emit_neon_flush_f32(f: &mut Body, local: u32) {
+    // Subnormal mask: (|x| - 1) <u 0x007fffff, i.e. 1 <= |x| <= 0x007fffff.
+    f.instruction(&W::LocalGet(local));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff_ffff)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::I32x4Splat);
+    f.instruction(&W::I32x4Sub);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x007f_ffff)));
+    f.instruction(&W::I32x4LtU);
+    f.instruction(&W::LocalTee(L_V128D));
+    emit_neon_flag_from_mask(f, 7);
+    // bitselect(sign bits, input, mask): the sign survives the flush.
+    f.instruction(&W::LocalGet(local));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x8000_0000)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::LocalGet(local));
+    f.instruction(&W::LocalGet(L_V128D));
+    f.instruction(&W::V128Bitselect);
+    f.instruction(&W::LocalSet(local));
+}
+
+/// Push the sNaN mask for the f32 lanes of the `v128` in `local`: exponent all ones, top
+/// mantissa bit clear, mantissa nonzero — `0x7f800000 < |x| < 0x7fc00000`.
+fn emit_neon_snan_mask(f: &mut Body, local: u32) {
+    f.instruction(&W::LocalGet(local));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff_ffff)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7f80_0000)));
+    f.instruction(&W::I32x4GtU);
+    f.instruction(&W::LocalGet(local));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff_ffff)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fc0_0000)));
+    f.instruction(&W::I32x4LtU);
+    f.instruction(&W::V128And);
+}
+
+/// Raise FPSCR.IOC when any listed `v128` local holds a signaling NaN lane. The only IOC
+/// a max/min or compare can raise (their result is an input or a true/false, never a fresh
+/// NaN from finite inputs).
+fn emit_neon_snan_ioc(f: &mut Body, locals: &[u32]) {
+    let mut first = true;
+    for local in locals {
+        emit_neon_snan_mask(f, *local);
+        if !first {
+            f.instruction(&W::V128Or);
+        }
+        first = false;
+    }
+    emit_neon_flag_from_mask(f, 0);
+}
+
+/// The cumulative-flag half of a NEON f32 add/sub/mul: `L_V128A` and `L_V128B` hold the
+/// flushed operands, `L_V128C` the rounded f32x4 result. ORs OFC/UFC/IXC/IOC into `L_T0`
+/// and leaves the result-flushed value on the stack. Clobbers `L_V128C`, `L_V128D`.
+fn emit_neon_f32_binop_flags(f: &mut Body, op: crate::ir::NeonBin) {
+    use crate::ir::NeonBin::*;
+    let sub = matches!(op, Sub);
+    let mul = matches!(op, Mul);
+    // Push the f64x2 of one half's lanes of `local` (low half, or lanes 2,3 shuffled down).
+    let push_half = |f: &mut Body, local: u32, hi: bool| {
+        if hi {
+            f.instruction(&W::LocalGet(local));
+            f.instruction(&W::LocalGet(local));
+            f.instruction(&W::I8x16Shuffle(HI_HALF_SHUFFLE));
+        } else {
+            f.instruction(&W::LocalGet(local));
+        }
+        f.instruction(&W::F64x2PromoteLowF32x4);
+    };
+    // OFC: result infinite while both inputs finite.
+    f.instruction(&W::LocalGet(L_V128C));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff_ffff)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7f80_0000)));
+    f.instruction(&W::I32x4Eq);
+    f.instruction(&W::LocalGet(L_V128A));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff_ffff)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7f80_0000)));
+    f.instruction(&W::I32x4LtU);
+    f.instruction(&W::LocalGet(L_V128B));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff_ffff)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7f80_0000)));
+    f.instruction(&W::I32x4LtU);
+    f.instruction(&W::V128And);
+    f.instruction(&W::V128And);
+    // Overflow raises OFC and IXC together: the infinite result differs from the exact
+    // finite one, and the per-half IXC below excludes infinite results by design.
+    f.instruction(&W::V128AnyTrue);
+    f.instruction(&W::I32Const((1 << 2) | (1 << 4)));
+    f.instruction(&W::I32Mul);
+    f.instruction(&W::LocalGet(L_T0));
+    f.instruction(&W::I32Or);
+    f.instruction(&W::LocalSet(L_T0));
+    // IOC: a signaling NaN input, or a NaN result from non-NaN inputs (0 x inf, inf - inf).
+    emit_neon_snan_mask(f, L_V128A);
+    emit_neon_snan_mask(f, L_V128B);
+    f.instruction(&W::V128Or);
+    f.instruction(&W::LocalGet(L_V128C));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff_ffff)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7f80_0000)));
+    f.instruction(&W::I32x4GtU);
+    f.instruction(&W::LocalGet(L_V128A));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff_ffff)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7f80_0000)));
+    f.instruction(&W::I32x4GtU);
+    f.instruction(&W::LocalGet(L_V128B));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff_ffff)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7f80_0000)));
+    f.instruction(&W::I32x4GtU);
+    f.instruction(&W::V128Or);
+    f.instruction(&W::V128Not);
+    f.instruction(&W::V128And);
+    f.instruction(&W::V128Or);
+    emit_neon_flag_from_mask(f, 0);
+    for hi in [false, true] {
+        // s = exact f64 sum/product of this half, in L_V128D. A subtract negates the
+        // second operand first, the way the scalar TwoSum does.
+        push_half(f, L_V128A, hi);
+        push_half(f, L_V128B, hi);
+        if sub {
+            f.instruction(&W::F64x2Neg);
+        }
+        f.instruction(&if mul { W::F64x2Mul } else { W::F64x2Add });
+        f.instruction(&W::LocalSet(L_V128D));
+        // UFC mask (f64x2): 0 < |s| < 2^-126, converted to the f32x4 half-mask. It stays
+        // on the stack under the IXC work.
+        f.instruction(&W::LocalGet(L_V128D));
+        f.instruction(&W::F64x2Abs);
+        f.instruction(&W::V128Const(0));
+        f.instruction(&W::F64x2Gt);
+        f.instruction(&W::LocalGet(L_V128D));
+        f.instruction(&W::F64x2Abs);
+        f.instruction(&W::V128Const(f64x2_splat(0x3810_0000_0000_0000)));
+        f.instruction(&W::F64x2Lt);
+        f.instruction(&W::V128And);
+        f.instruction(&W::V128Const(0));
+        f.instruction(&W::I8x16Shuffle(f64_mask_to_f32_shuffle(hi)));
+        // IXC raw mask (f64x2).
+        if mul {
+            f.instruction(&W::LocalGet(L_V128D));
+            push_half(f, L_V128C, hi);
+            f.instruction(&W::F64x2Ne);
+        } else {
+            // TwoSum error term: err = (a - (s - bb)) + (b - bb), bb = s - a. A naive
+            // f64-sum-vs-f32-result compare is wrong for add/sub (2^100 + 2^-49).
+            push_half(f, L_V128A, hi);
+            f.instruction(&W::LocalGet(L_V128D));
+            f.instruction(&W::LocalGet(L_V128D));
+            push_half(f, L_V128A, hi);
+            f.instruction(&W::F64x2Sub);
+            f.instruction(&W::F64x2Sub);
+            f.instruction(&W::F64x2Sub);
+            push_half(f, L_V128B, hi);
+            if sub {
+                f.instruction(&W::F64x2Neg);
+            }
+            f.instruction(&W::LocalGet(L_V128D));
+            push_half(f, L_V128A, hi);
+            f.instruction(&W::F64x2Sub);
+            f.instruction(&W::F64x2Sub);
+            f.instruction(&W::F64x2Add);
+            // err != 0, or the f64-exact sum still rounds when narrowed to the f32 result.
+            f.instruction(&W::V128Const(0));
+            f.instruction(&W::F64x2Ne);
+            f.instruction(&W::LocalGet(L_V128D));
+            push_half(f, L_V128C, hi);
+            f.instruction(&W::F64x2Ne);
+            f.instruction(&W::V128Or);
+        }
+        // not-tiny: |s| >= MinNorm or s == 0 — a flushed lane never raises IXC.
+        f.instruction(&W::LocalGet(L_V128D));
+        f.instruction(&W::F64x2Abs);
+        f.instruction(&W::V128Const(f64x2_splat(0x3810_0000_0000_0000)));
+        f.instruction(&W::F64x2Ge);
+        f.instruction(&W::LocalGet(L_V128D));
+        f.instruction(&W::V128Const(0));
+        f.instruction(&W::F64x2Eq);
+        f.instruction(&W::V128Or);
+        f.instruction(&W::V128And);
+        // Exact finite: |s| < inf (the exact product/sum of finite f32s fits in f64).
+        f.instruction(&W::LocalGet(L_V128D));
+        f.instruction(&W::F64x2Abs);
+        f.instruction(&W::V128Const(f64x2_splat(0x7ff0_0000_0000_0000)));
+        f.instruction(&W::F64x2Lt);
+        f.instruction(&W::V128And);
+        // To f32x4 granularity — a 64-bit mask lane would leak one f32 lane's condition
+        // into its neighbour's byte positions — then AND the result-finite mask.
+        f.instruction(&W::V128Const(0));
+        f.instruction(&W::I8x16Shuffle(f64_mask_to_f32_shuffle(hi)));
+        f.instruction(&W::LocalGet(L_V128C));
+        f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff_ffff)));
+        f.instruction(&W::V128And);
+        f.instruction(&W::V128Const(splat_lane_mask(32, 0x7f80_0000)));
+        f.instruction(&W::I32x4LtU);
+        f.instruction(&W::V128And);
+        emit_neon_flag_from_mask(f, 4);
+        // The UFC mask waited underneath: stash, flag, flush this half of the result.
+        f.instruction(&W::LocalSet(L_V128D));
+        f.instruction(&W::LocalGet(L_V128D));
+        emit_neon_flag_from_mask(f, 3);
+        f.instruction(&W::LocalGet(L_V128C));
+        f.instruction(&W::V128Const(splat_lane_mask(32, 0x8000_0000)));
+        f.instruction(&W::V128And);
+        f.instruction(&W::LocalGet(L_V128C));
+        f.instruction(&W::LocalGet(L_V128D));
+        f.instruction(&W::V128Bitselect);
+        f.instruction(&W::LocalSet(L_V128C));
+    }
+    f.instruction(&W::LocalGet(L_V128C));
+}
+
+/// The cumulative-flag half of a NEON f32 reciprocal estimate: `L_V128A` holds the flushed
+/// source, `L_V128C` the rounded result (`1/x`, or `1/sqrt(x)` when `sqrt`). ORs
+/// DZC/IOC/UFC/IXC into `L_T0` and leaves the result-flushed value on the stack. UFC and
+/// the flush apply to `vrecpe` only — `1/sqrt(x)` can never underflow. Clobbers `L_V128D`.
+fn emit_neon_f32_recip_flags(f: &mut Body, sqrt: bool) {
+    // DZC: flushed source is zero (a denormalized operand counts: it was flushed to zero).
+    f.instruction(&W::LocalGet(L_V128A));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff_ffff)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::V128Const(0));
+    f.instruction(&W::I32x4Eq);
+    emit_neon_flag_from_mask(f, 1);
+    // IOC: signaling NaN source, or a NaN result from a non-NaN source (sqrt of a negative).
+    emit_neon_snan_mask(f, L_V128A);
+    f.instruction(&W::LocalGet(L_V128C));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff_ffff)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7f80_0000)));
+    f.instruction(&W::I32x4GtU);
+    f.instruction(&W::LocalGet(L_V128A));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff_ffff)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7f80_0000)));
+    f.instruction(&W::I32x4GtU);
+    f.instruction(&W::V128Not);
+    f.instruction(&W::V128And);
+    f.instruction(&W::V128Or);
+    emit_neon_flag_from_mask(f, 0);
+    if !sqrt {
+        // UFC: finite |x| > 2^126, so 0 < |1/x| < 2^-126. The mask doubles as the flush.
+        f.instruction(&W::LocalGet(L_V128A));
+        f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff_ffff)));
+        f.instruction(&W::V128And);
+        f.instruction(&W::V128Const(splat_lane_mask(32, 0x7e80_0000)));
+        f.instruction(&W::I32x4GtU);
+        f.instruction(&W::LocalGet(L_V128A));
+        f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff_ffff)));
+        f.instruction(&W::V128And);
+        f.instruction(&W::V128Const(splat_lane_mask(32, 0x7f80_0000)));
+        f.instruction(&W::I32x4LtU);
+        f.instruction(&W::V128And);
+        f.instruction(&W::LocalSet(L_V128D));
+        f.instruction(&W::LocalGet(L_V128D));
+        emit_neon_flag_from_mask(f, 3);
+    }
+    if sqrt {
+        // IXC: finite positive x that is not a power of four — 1/sqrt(x) is exact exactly
+        // for powers of four (significand zero and the exponent field odd).
+        f.instruction(&W::LocalGet(L_V128A));
+        f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff_ffff)));
+        f.instruction(&W::V128And);
+        f.instruction(&W::V128Const(0));
+        f.instruction(&W::I32x4GtU);
+        f.instruction(&W::LocalGet(L_V128A));
+        f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff_ffff)));
+        f.instruction(&W::V128And);
+        f.instruction(&W::V128Const(splat_lane_mask(32, 0x7f80_0000)));
+        f.instruction(&W::I32x4LtU);
+        f.instruction(&W::V128And);
+        f.instruction(&W::LocalGet(L_V128A));
+        f.instruction(&W::V128Const(splat_lane_mask(32, 0x8000_0000)));
+        f.instruction(&W::V128And);
+        f.instruction(&W::V128Const(0));
+        f.instruction(&W::I32x4Eq);
+        f.instruction(&W::V128And);
+        // NOT (mantissa == 0 AND exponent field odd).
+        f.instruction(&W::LocalGet(L_V128A));
+        f.instruction(&W::V128Const(splat_lane_mask(32, 0x007f_ffff)));
+        f.instruction(&W::V128And);
+        f.instruction(&W::V128Const(0));
+        f.instruction(&W::I32x4Eq);
+        f.instruction(&W::LocalGet(L_V128A));
+        f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff_ffff)));
+        f.instruction(&W::V128And);
+        f.instruction(&W::I32Const(23));
+        f.instruction(&W::I32x4ShrU);
+        f.instruction(&W::V128Const(splat_lane_mask(32, 1)));
+        f.instruction(&W::V128And);
+        f.instruction(&W::V128Const(splat_lane_mask(32, 1)));
+        f.instruction(&W::I32x4Eq);
+        f.instruction(&W::V128And);
+        f.instruction(&W::V128Not);
+        f.instruction(&W::V128And);
+        emit_neon_flag_from_mask(f, 4);
+    } else {
+        // IXC: finite nonzero x with a nonzero mantissa (1/x is exact exactly for powers
+        // of two), excluding flushed (UFC) lanes.
+        f.instruction(&W::LocalGet(L_V128A));
+        f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff_ffff)));
+        f.instruction(&W::V128And);
+        f.instruction(&W::V128Const(0));
+        f.instruction(&W::I32x4GtU);
+        f.instruction(&W::LocalGet(L_V128A));
+        f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff_ffff)));
+        f.instruction(&W::V128And);
+        f.instruction(&W::V128Const(splat_lane_mask(32, 0x7f80_0000)));
+        f.instruction(&W::I32x4LtU);
+        f.instruction(&W::V128And);
+        f.instruction(&W::LocalGet(L_V128A));
+        f.instruction(&W::V128Const(splat_lane_mask(32, 0x007f_ffff)));
+        f.instruction(&W::V128And);
+        f.instruction(&W::V128Const(0));
+        f.instruction(&W::I32x4Ne);
+        f.instruction(&W::V128And);
+        f.instruction(&W::LocalGet(L_V128D));
+        f.instruction(&W::V128Not);
+        f.instruction(&W::V128And);
+        emit_neon_flag_from_mask(f, 4);
+        // Flush the result through the UFC mask.
+        f.instruction(&W::LocalGet(L_V128C));
+        f.instruction(&W::V128Const(splat_lane_mask(32, 0x8000_0000)));
+        f.instruction(&W::V128And);
+        f.instruction(&W::LocalGet(L_V128C));
+        f.instruction(&W::LocalGet(L_V128D));
+        f.instruction(&W::V128Bitselect);
+        f.instruction(&W::LocalSet(L_V128C));
+    }
+    f.instruction(&W::LocalGet(L_V128C));
+}
+
 fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) {
     use crate::ir::NeonStmt::*;
     match op {
@@ -8864,28 +9253,77 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
                     neon_set(f, *dst);
                 }
                 Add | Sub | Mul => {
-                    neon_get(f, *a);
-                    neon_get(f, *b);
-                    f.instruction(&match (bop, ty.float) {
-                        (Add, true) => simd_fadd(ty.bits),
-                        (Sub, true) => simd_fsub(ty.bits),
-                        (_, true) => simd_fmul(ty.bits),
-                        (Add, false) => simd_add(ty.bits),
-                        (Sub, false) => simd_sub(ty.bits),
-                        (_, false) => simd_mul(ty.bits),
-                    });
-                    neon_set(f, *dst);
+                    if ty.float && ty.bits == 32 {
+                        // NEON FP always flushes denormals (FTZ regardless of FPSCR.FZ):
+                        // flush both inputs, then flag the rounded result.
+                        emit_neon_flags_init(f);
+                        neon_get(f, *a);
+                        f.instruction(&W::LocalSet(L_V128A));
+                        emit_neon_flush_f32(f, L_V128A);
+                        neon_get(f, *b);
+                        f.instruction(&W::LocalSet(L_V128B));
+                        emit_neon_flush_f32(f, L_V128B);
+                        f.instruction(&W::LocalGet(L_V128A));
+                        f.instruction(&W::LocalGet(L_V128B));
+                        f.instruction(&match (bop, ty.float) {
+                            (Add, true) => simd_fadd(ty.bits),
+                            (Sub, true) => simd_fsub(ty.bits),
+                            (_, true) => simd_fmul(ty.bits),
+                            (Add, false) => simd_add(ty.bits),
+                            (Sub, false) => simd_sub(ty.bits),
+                            (_, false) => simd_mul(ty.bits),
+                        });
+                        f.instruction(&W::LocalSet(L_V128C));
+                        emit_neon_f32_binop_flags(f, *bop);
+                        neon_set(f, *dst);
+                        emit_neon_flags_commit(f);
+                    } else {
+                        neon_get(f, *a);
+                        neon_get(f, *b);
+                        f.instruction(&match (bop, ty.float) {
+                            (Add, true) => simd_fadd(ty.bits),
+                            (Sub, true) => simd_fsub(ty.bits),
+                            (_, true) => simd_fmul(ty.bits),
+                            (Add, false) => simd_add(ty.bits),
+                            (Sub, false) => simd_sub(ty.bits),
+                            (_, false) => simd_mul(ty.bits),
+                        });
+                        neon_set(f, *dst);
+                    }
                 }
                 Max | Min => {
-                    neon_get(f, *a);
-                    neon_get(f, *b);
-                    f.instruction(&match (matches!(bop, Max), ty.float) {
-                        (true, true) => simd_fmax(ty.bits),
-                        (false, true) => simd_fmin(ty.bits),
-                        (true, false) => simd_max(ty.bits, ty.signed),
-                        (false, false) => simd_min(ty.bits, ty.signed),
-                    });
-                    neon_set(f, *dst);
+                    if ty.float && ty.bits == 32 {
+                        emit_neon_flags_init(f);
+                        neon_get(f, *a);
+                        f.instruction(&W::LocalSet(L_V128A));
+                        emit_neon_flush_f32(f, L_V128A);
+                        neon_get(f, *b);
+                        f.instruction(&W::LocalSet(L_V128B));
+                        emit_neon_flush_f32(f, L_V128B);
+                        f.instruction(&W::LocalGet(L_V128A));
+                        f.instruction(&W::LocalGet(L_V128B));
+                        f.instruction(&match (matches!(bop, Max), ty.float) {
+                            (true, true) => simd_fmax(ty.bits),
+                            (false, true) => simd_fmin(ty.bits),
+                            (true, false) => simd_max(ty.bits, ty.signed),
+                            (false, false) => simd_min(ty.bits, ty.signed),
+                        });
+                        // A max/min result is an input (or a NaN): only a signaling NaN
+                        // input can raise IOC, and nothing can overflow or underflow.
+                        emit_neon_snan_ioc(f, &[L_V128A, L_V128B]);
+                        neon_set(f, *dst);
+                        emit_neon_flags_commit(f);
+                    } else {
+                        neon_get(f, *a);
+                        neon_get(f, *b);
+                        f.instruction(&match (matches!(bop, Max), ty.float) {
+                            (true, true) => simd_fmax(ty.bits),
+                            (false, true) => simd_fmin(ty.bits),
+                            (true, false) => simd_max(ty.bits, ty.signed),
+                            (false, false) => simd_min(ty.bits, ty.signed),
+                        });
+                        neon_set(f, *dst);
+                    }
                 }
                 // >>> THE 32-BIT LANE HAS NO WASM INSTRUCTION AND IS BUILT HERE.
                 //
@@ -9206,21 +9644,52 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
             }
         }
         MulAcc { ty, dst, a, b, sub } => {
-            neon_get(f, *dst);
-            if !ty.float && ty.bits == 8 {
-                emit_mul_i8(f, *a, *b);
-            } else {
+            if ty.float && ty.bits == 32 {
+                // Two FP operations, each flushed and flagged: the product, then the
+                // accumulate step with the flushed addend and the flushed product.
+                emit_neon_flags_init(f);
                 neon_get(f, *a);
+                f.instruction(&W::LocalSet(L_V128A));
+                emit_neon_flush_f32(f, L_V128A);
                 neon_get(f, *b);
-                f.instruction(&if ty.float { simd_fmul(ty.bits) } else { simd_mul(ty.bits) });
+                f.instruction(&W::LocalSet(L_V128B));
+                emit_neon_flush_f32(f, L_V128B);
+                f.instruction(&W::LocalGet(L_V128A));
+                f.instruction(&W::LocalGet(L_V128B));
+                f.instruction(&W::F32x4Mul);
+                f.instruction(&W::LocalSet(L_V128C));
+                emit_neon_f32_binop_flags(f, crate::ir::NeonBin::Mul);
+                f.instruction(&W::LocalSet(L_V128B));
+                neon_get(f, *dst);
+                f.instruction(&W::LocalSet(L_V128A));
+                emit_neon_flush_f32(f, L_V128A);
+                f.instruction(&W::LocalGet(L_V128A));
+                f.instruction(&W::LocalGet(L_V128B));
+                f.instruction(&if *sub { W::F32x4Sub } else { W::F32x4Add });
+                f.instruction(&W::LocalSet(L_V128C));
+                emit_neon_f32_binop_flags(
+                    f,
+                    if *sub { crate::ir::NeonBin::Sub } else { crate::ir::NeonBin::Add },
+                );
+                neon_set(f, *dst);
+                emit_neon_flags_commit(f);
+            } else {
+                neon_get(f, *dst);
+                if !ty.float && ty.bits == 8 {
+                    emit_mul_i8(f, *a, *b);
+                } else {
+                    neon_get(f, *a);
+                    neon_get(f, *b);
+                    f.instruction(&if ty.float { simd_fmul(ty.bits) } else { simd_mul(ty.bits) });
+                }
+                f.instruction(&match (*sub, ty.float) {
+                    (true, true) => simd_fsub(ty.bits),
+                    (false, true) => simd_fadd(ty.bits),
+                    (true, false) => simd_sub(ty.bits),
+                    (false, false) => simd_add(ty.bits),
+                });
+                neon_set(f, *dst);
             }
-            f.instruction(&match (*sub, ty.float) {
-                (true, true) => simd_fsub(ty.bits),
-                (false, true) => simd_fadd(ty.bits),
-                (true, false) => simd_sub(ty.bits),
-                (false, false) => simd_add(ty.bits),
-            });
-            neon_set(f, *dst);
         }
         PairAdd { ty, dst, a, b } => {
             // No wasm horizontal add: gather the even and odd source elements of the
@@ -9250,9 +9719,29 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
             f.instruction(&W::LocalGet(L_V128A));
             f.instruction(&W::LocalGet(L_V128B));
             f.instruction(&W::I8x16Shuffle(ymask));
-            // `vpadd.f32` adds the same gathered even/odd lanes with float arithmetic.
-            f.instruction(&if ty.float { simd_fadd(ty.bits) } else { simd_add(ty.bits) });
-            neon_set(f, *dst);
+            // The odd gather is on top: store it first, the even gather stays below.
+            f.instruction(&W::LocalSet(L_V128B));
+            f.instruction(&W::LocalSet(L_V128A));
+            if ty.float && ty.bits == 32 {
+                // The add's inputs are the gathered pairs: flush them, then flag the add.
+                emit_neon_flags_init(f);
+                emit_neon_flush_f32(f, L_V128A);
+                emit_neon_flush_f32(f, L_V128B);
+                f.instruction(&W::LocalGet(L_V128A));
+                f.instruction(&W::LocalGet(L_V128B));
+                f.instruction(&simd_fadd(ty.bits));
+                f.instruction(&W::LocalSet(L_V128C));
+                emit_neon_f32_binop_flags(f, crate::ir::NeonBin::Add);
+                neon_set(f, *dst);
+                emit_neon_flags_commit(f);
+            } else {
+                // Float forms add the gathered even/odd lanes with float arithmetic,
+                // integer forms with integer arithmetic.
+                f.instruction(&W::LocalGet(L_V128A));
+                f.instruction(&W::LocalGet(L_V128B));
+                f.instruction(&if ty.float { simd_fadd(ty.bits) } else { simd_add(ty.bits) });
+                neon_set(f, *dst);
+            }
         }
         Widen { ty, dst, a } => {
             neon_get(f, *a);
@@ -9519,7 +10008,17 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
             neon_set(f, *dst);
         }
         CvtFloatInt { to_int, signed, frac, dst, src } => {
-            neon_get(f, *src);
+            if *to_int {
+                // Float-to-int unpacks the source: a subnormal input flushes (IDC).
+                // The int-to-float direction has no FP input and raises nothing.
+                emit_neon_flags_init(f);
+                neon_get(f, *src);
+                f.instruction(&W::LocalSet(L_V128A));
+                emit_neon_flush_f32(f, L_V128A);
+                f.instruction(&W::LocalGet(L_V128A));
+            } else {
+                neon_get(f, *src);
+            }
             // The fixed-point forms differ from the integer ones by ONE multiply: the
             // integer side counts in units of `2^-frac`, so scale before truncating and
             // after converting. `2^frac` is exact in f32 for every frac the encoding can
@@ -9541,11 +10040,26 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
                 f.instruction(&W::F32x4Mul);
             }
             neon_set(f, *dst);
+            if *to_int {
+                emit_neon_flags_commit(f);
+            }
         }
         Cmp { op, ty, dst, a, b } => {
             use crate::ir::NeonCmp::*;
-            neon_get(f, *a);
-            neon_get(f, *b);
+            if ty.float {
+                emit_neon_flags_init(f);
+                neon_get(f, *a);
+                f.instruction(&W::LocalSet(L_V128A));
+                emit_neon_flush_f32(f, L_V128A);
+                neon_get(f, *b);
+                f.instruction(&W::LocalSet(L_V128B));
+                emit_neon_flush_f32(f, L_V128B);
+                f.instruction(&W::LocalGet(L_V128A));
+                f.instruction(&W::LocalGet(L_V128B));
+            } else {
+                neon_get(f, *a);
+                neon_get(f, *b);
+            }
             f.instruction(&match (op, ty.float) {
                 (Eq, true) => W::F32x4Eq,
                 (Gt, true) => W::F32x4Gt,
@@ -9557,7 +10071,15 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
                 // register-register `Cmp`, since the assembler folds them into Ge/Gt.
                 (Le, _) | (Lt, _) => unreachable!("vcle/vclt only exist against #0"),
             });
+            if ty.float {
+                // A compare raises IOC only on a signaling NaN input; a quiet NaN just
+                // reads as unordered (false).
+                emit_neon_snan_ioc(f, &[L_V128A, L_V128B]);
+            }
             neon_set(f, *dst);
+            if ty.float {
+                emit_neon_flags_commit(f);
+            }
         }
         CmpZero { op, ty, dst, src } => {
             use crate::ir::NeonCmp::*;
@@ -9565,7 +10087,19 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
             // (`src <= 0` is `0 >= src`, `src < 0` is `0 > src`), so no le/lt op is needed.
             let zero = W::V128Const(0);
             let swap = matches!(op, Le | Lt);
-            if swap {
+            if ty.float {
+                emit_neon_flags_init(f);
+                neon_get(f, *src);
+                f.instruction(&W::LocalSet(L_V128A));
+                emit_neon_flush_f32(f, L_V128A);
+                if swap {
+                    f.instruction(&zero);
+                    f.instruction(&W::LocalGet(L_V128A));
+                } else {
+                    f.instruction(&W::LocalGet(L_V128A));
+                    f.instruction(&zero);
+                }
+            } else if swap {
                 f.instruction(&zero);
                 neon_get(f, *src);
             } else {
@@ -9580,16 +10114,32 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
                 (Gt, false) | (Lt, false) => simd_cmp_gt(ty.bits, ty.signed),
                 (Ge, false) | (Le, false) => simd_cmp_ge(ty.bits, ty.signed),
             });
+            if ty.float {
+                emit_neon_snan_ioc(f, &[L_V128A]);
+            }
             neon_set(f, *dst);
+            if ty.float {
+                emit_neon_flags_commit(f);
+            }
         }
         CmpAbs { ge, dst, a, b } => {
-            // `|a| >= |b|` / `|a| > |b|`, f32 lanes.
+            // `|a| >= |b|` / `|a| > |b|`, f32 lanes. The inputs flush before the abs:
+            // abs preserves subnormality, and the compare unpacks the abs values.
+            emit_neon_flags_init(f);
             neon_get(f, *a);
-            f.instruction(&W::F32x4Abs);
+            f.instruction(&W::LocalSet(L_V128A));
+            emit_neon_flush_f32(f, L_V128A);
             neon_get(f, *b);
+            f.instruction(&W::LocalSet(L_V128B));
+            emit_neon_flush_f32(f, L_V128B);
+            f.instruction(&W::LocalGet(L_V128A));
+            f.instruction(&W::F32x4Abs);
+            f.instruction(&W::LocalGet(L_V128B));
             f.instruction(&W::F32x4Abs);
             f.instruction(&if *ge { W::F32x4Ge } else { W::F32x4Gt });
+            emit_neon_snan_ioc(f, &[L_V128A, L_V128B]);
             neon_set(f, *dst);
+            emit_neon_flags_commit(f);
         }
         PairMinMax { ty, min, dst, a, b } => {
             // Pairwise max/min, doubleword only: gather the even and odd elements of the
@@ -9622,13 +10172,37 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
             f.instruction(&W::LocalGet(L_V128A));
             f.instruction(&W::LocalGet(L_V128B));
             f.instruction(&W::I8x16Shuffle(ymask));
-            f.instruction(&match (ty.float, *min) {
-                (true, true) => simd_fmin(ty.bits),
-                (true, false) => simd_fmax(ty.bits),
-                (false, true) => simd_min(ty.bits, ty.signed),
-                (false, false) => simd_max(ty.bits, ty.signed),
-            });
-            neon_set(f, *dst);
+            // The odd gather is on top: store it first, the even gather stays below.
+            f.instruction(&W::LocalSet(L_V128B));
+            f.instruction(&W::LocalSet(L_V128A));
+            if ty.float && ty.bits == 32 {
+                // The reduce's inputs are the gathered pairs: flush them; only a
+                // signaling NaN input can raise IOC.
+                emit_neon_flags_init(f);
+                emit_neon_flush_f32(f, L_V128A);
+                emit_neon_flush_f32(f, L_V128B);
+                f.instruction(&W::LocalGet(L_V128A));
+                f.instruction(&W::LocalGet(L_V128B));
+                f.instruction(&match (ty.float, *min) {
+                    (true, true) => simd_fmin(ty.bits),
+                    (true, false) => simd_fmax(ty.bits),
+                    (false, true) => simd_min(ty.bits, ty.signed),
+                    (false, false) => simd_max(ty.bits, ty.signed),
+                });
+                emit_neon_snan_ioc(f, &[L_V128A, L_V128B]);
+                neon_set(f, *dst);
+                emit_neon_flags_commit(f);
+            } else {
+                f.instruction(&W::LocalGet(L_V128A));
+                f.instruction(&W::LocalGet(L_V128B));
+                f.instruction(&match (ty.float, *min) {
+                    (true, true) => simd_fmin(ty.bits),
+                    (true, false) => simd_fmax(ty.bits),
+                    (false, true) => simd_min(ty.bits, ty.signed),
+                    (false, false) => simd_max(ty.bits, ty.signed),
+                });
+                neon_set(f, *dst);
+            }
         }
         Rev { esize, container, dst, src } => {
             // Reverse the `esize`-bit elements within each `container`-bit group: a pure byte
@@ -10032,13 +10606,21 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
             // "close enough" is not available: the goldens in
             // `vitaslop-conformance-suite-arm` come from qemu and pin the tie-breaking,
             // the overflow to infinity, the NaN preservation and the subnormal boundary.
+            //
+            // The f32 source flushes first (IDC): a subnormal converts to f16 zero
+            // either way, and half-precision results are exempt from flush-to-zero.
+            emit_neon_flags_init(f);
             neon_get(f, *src);
+            f.instruction(&W::LocalSet(L_V128A));
+            emit_neon_flush_f32(f, L_V128A);
+            f.instruction(&W::LocalGet(L_V128A));
             f32x4_to_f16_lanes(f);
             // Pack the four 16-bit results into the low 8 bytes - the `Dd` destination.
             f.instruction(&W::LocalTee(L_V128A));
             f.instruction(&W::LocalGet(L_V128A));
             f.instruction(&W::I8x16Shuffle([0, 1, 4, 5, 8, 9, 12, 13, 0, 0, 0, 0, 0, 0, 0, 0]));
             neon_set(f, *dst);
+            emit_neon_flags_commit(f);
         }
         Narrow { esize, dst, src } => {
             // Truncate each `2*esize`-bit source element to its low `esize` bits, packing the results
@@ -10134,58 +10716,121 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
             neon_set(f, crate::ir::NeonReg::D(*dst));
         }
         MulScalar { ty, dst, a, src, lane, acc, sub } => {
-            // dst = [dst -/+] a * broadcast(D[src].lane). Push the accumulator first (if any) so it
-            // sits under the product for the trailing add/sub.
-            if *acc {
-                neon_get(f, *dst);
-            }
-            neon_get(f, *a);
-            // Broadcast the scalar lane: `neon_get(D)` splats the doubleword, so the wanted lane
-            // sits at index `lane` of the low half; extract it and splat across the vector.
-            neon_get(f, crate::ir::NeonReg::D(*src));
-            match ty.bits {
-                16 => {
-                    f.instruction(&W::I16x8ExtractLaneU(*lane));
-                    f.instruction(&W::I16x8Splat);
+            if ty.float && ty.bits == 32 {
+                // Two FP operations when accumulating (mul, then add/sub with the flushed
+                // addend and the flushed product), one otherwise. The broadcast scalar
+                // is a single FP value: it flushes once, like any other input.
+                emit_neon_flags_init(f);
+                neon_get(f, *a);
+                f.instruction(&W::LocalSet(L_V128A));
+                emit_neon_flush_f32(f, L_V128A);
+                // Broadcast the scalar lane: `neon_get(D)` splats the doubleword, so the wanted lane
+                // sits at index `lane` of the low half; extract it and splat across the vector.
+                neon_get(f, crate::ir::NeonReg::D(*src));
+                f.instruction(&W::I32x4ExtractLane(*lane));
+                f.instruction(&W::I32x4Splat);
+                f.instruction(&W::LocalSet(L_V128B));
+                emit_neon_flush_f32(f, L_V128B);
+                f.instruction(&W::LocalGet(L_V128A));
+                f.instruction(&W::LocalGet(L_V128B));
+                f.instruction(&W::F32x4Mul);
+                f.instruction(&W::LocalSet(L_V128C));
+                emit_neon_f32_binop_flags(f, crate::ir::NeonBin::Mul);
+                if *acc {
+                    f.instruction(&W::LocalSet(L_V128B));
+                    neon_get(f, *dst);
+                    f.instruction(&W::LocalSet(L_V128A));
+                    emit_neon_flush_f32(f, L_V128A);
+                    f.instruction(&W::LocalGet(L_V128A));
+                    f.instruction(&W::LocalGet(L_V128B));
+                    f.instruction(&if *sub { W::F32x4Sub } else { W::F32x4Add });
+                    f.instruction(&W::LocalSet(L_V128C));
+                    emit_neon_f32_binop_flags(
+                        f,
+                        if *sub { crate::ir::NeonBin::Sub } else { crate::ir::NeonBin::Add },
+                    );
                 }
-                _ => {
-                    f.instruction(&W::I32x4ExtractLane(*lane));
-                    f.instruction(&W::I32x4Splat);
+                neon_set(f, *dst);
+                emit_neon_flags_commit(f);
+            } else {
+                // dst = [dst -/+] a * broadcast(D[src].lane). Push the accumulator first (if any) so it
+                // sits under the product for the trailing add/sub.
+                if *acc {
+                    neon_get(f, *dst);
                 }
+                neon_get(f, *a);
+                // Broadcast the scalar lane: `neon_get(D)` splats the doubleword, so the wanted lane
+                // sits at index `lane` of the low half; extract it and splat across the vector.
+                neon_get(f, crate::ir::NeonReg::D(*src));
+                match ty.bits {
+                    16 => {
+                        f.instruction(&W::I16x8ExtractLaneU(*lane));
+                        f.instruction(&W::I16x8Splat);
+                    }
+                    _ => {
+                        f.instruction(&W::I32x4ExtractLane(*lane));
+                        f.instruction(&W::I32x4Splat);
+                    }
+                }
+                f.instruction(&if ty.float { simd_fmul(ty.bits) } else { simd_mul(ty.bits) });
+                if *acc {
+                    f.instruction(&match (*sub, ty.float) {
+                        (true, true) => simd_fsub(ty.bits),
+                        (false, true) => simd_fadd(ty.bits),
+                        (true, false) => simd_sub(ty.bits),
+                        (false, false) => simd_add(ty.bits),
+                    });
+                }
+                neon_set(f, *dst);
             }
-            f.instruction(&if ty.float { simd_fmul(ty.bits) } else { simd_mul(ty.bits) });
-            if *acc {
-                f.instruction(&match (*sub, ty.float) {
-                    (true, true) => simd_fsub(ty.bits),
-                    (false, true) => simd_fadd(ty.bits),
-                    (true, false) => simd_sub(ty.bits),
-                    (false, false) => simd_add(ty.bits),
-                });
-            }
-            neon_set(f, *dst);
         }
         ReciprocalEstimate { sqrt, dst, src } => {
-            // Full-precision reciprocal: 1 / (sqrt?)(src). f32x4 only.
-            f.instruction(&f32x4_splat_const(1.0));
+            // Full-precision reciprocal: 1 / (sqrt?)(src). f32x4 only. The source flushes
+            // first (IDC), then the estimate's own DZC/IOC/UFC/IXC are flagged.
+            emit_neon_flags_init(f);
             neon_get(f, *src);
+            f.instruction(&W::LocalSet(L_V128A));
+            emit_neon_flush_f32(f, L_V128A);
+            f.instruction(&f32x4_splat_const(1.0));
+            f.instruction(&W::LocalGet(L_V128A));
             if *sqrt {
                 f.instruction(&W::F32x4Sqrt);
             }
             f.instruction(&W::F32x4Div);
+            f.instruction(&W::LocalSet(L_V128C));
+            emit_neon_f32_recip_flags(f, *sqrt);
             neon_set(f, *dst);
+            emit_neon_flags_commit(f);
         }
         RecipStep { sqrt, dst, a, b } => {
-            // vrecps: 2 - a*b. vrsqrts: (3 - a*b) / 2 (multiply by 0.5, exact). Non-fused.
-            f.instruction(&f32x4_splat_const(if *sqrt { 3.0 } else { 2.0 }));
+            // vrecps: 2 - a*b. vrsqrts: (3 - a*b) / 2 (multiply by 0.5, exact). Non-fused:
+            // the multiply step is flushed and flagged, then the subtract step.
+            emit_neon_flags_init(f);
             neon_get(f, *a);
+            f.instruction(&W::LocalSet(L_V128A));
+            emit_neon_flush_f32(f, L_V128A);
             neon_get(f, *b);
+            f.instruction(&W::LocalSet(L_V128B));
+            emit_neon_flush_f32(f, L_V128B);
+            f.instruction(&W::LocalGet(L_V128A));
+            f.instruction(&W::LocalGet(L_V128B));
             f.instruction(&W::F32x4Mul);
+            f.instruction(&W::LocalSet(L_V128C));
+            emit_neon_f32_binop_flags(f, crate::ir::NeonBin::Mul);
+            f.instruction(&W::LocalSet(L_V128B));
+            f.instruction(&f32x4_splat_const(if *sqrt { 3.0 } else { 2.0 }));
+            f.instruction(&W::LocalSet(L_V128A));
+            f.instruction(&W::LocalGet(L_V128A));
+            f.instruction(&W::LocalGet(L_V128B));
             f.instruction(&W::F32x4Sub);
+            f.instruction(&W::LocalSet(L_V128C));
+            emit_neon_f32_binop_flags(f, crate::ir::NeonBin::Sub);
             if *sqrt {
                 f.instruction(&f32x4_splat_const(0.5));
                 f.instruction(&W::F32x4Mul);
             }
             neon_set(f, *dst);
+            emit_neon_flags_commit(f);
         }
         Permute { op, esize, a, b } => {
             // Two shuffles of the concatenation `a:b` produce the two result registers. Both results

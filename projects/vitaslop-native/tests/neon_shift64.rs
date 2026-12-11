@@ -1567,3 +1567,613 @@ fn fpscr_mul_acc_inexact_raises_ixc() {
     assert_eq!(run64(0xee00, 0x2b01, one, inf, 2.0f64.to_bits()), 0);
     assert_eq!(run64(0xee00, 0x2b01, inf, one, one), 0);
 }
+
+// NEON flush-to-zero probes: Advanced SIMD always flushes denormal inputs and results,
+// whatever FPSCR.FZ says (DDI0406C "Flush-to-zero"). Every probe runs one Thumb NEON
+// instruction and reads back both the D2 result bits and FPSCR, so one run asserts the
+// flushed value and the cumulative flags together.
+//
+// Encodings below are the Thumb forms, verified against the yaxpeax-arm decoder source
+// (the same crate the transpiler uses) and sanity-checked with normal values first:
+// 3-same `hw1 = (U? 0xFF00: 0xEF00) | (D<<6) | (size<<4) | Vn`, `hw2 = (Vd<<12) |
+// (opc<<8) | (N<<7) | (Q<<6) | (M<<5) | (o1<<4) | Vm`; 2-misc `hw1 = 0xFFB0 |
+// (D<<6) | (size<<2) | B`, `hw2 = (Vd<<12) | (sub<<7) | (Q<<6) | (M<<5) | Vm`.
+
+/// Run one Thumb NEON instruction, then `vmrs r0, fpscr; bx lr`, returning the D2 result
+/// bits and FPSCR. Seeds S0-S3 from `lo`/`hi` (D0/D1 = Q0).
+fn neon_fpscr64(hw1: u16, hw2: u16, lo: u64, hi: u64) -> (u64, u32) {
+    let code: Vec<u8> = [hw1, hw2, 0xeef1u16, 0x0a10, 0x4770]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+    let abi = HostAbi::default();
+    let mut vm =
+        Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    for (n, w) in [lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32].iter().enumerate() {
+        vm.set_s(n as u8, f32::from_bits(*w));
+    }
+    vm.call(BASE).expect("run");
+    (
+        u64::from(vm.get_s_bits(4)) | (u64::from(vm.get_s_bits(5)) << 32),
+        vm.get_reg(0),
+    )
+}
+
+/// Same as [`neon_fpscr64`], but the result is a quadword (Q1 = D2/D3 = S4-S7).
+fn neon_fpscr_q(hw1: u16, hw2: u16, lo: u64, hi: u64) -> (u64, u64, u32) {
+    let code: Vec<u8> = [hw1, hw2, 0xeef1u16, 0x0a10, 0x4770]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+    let abi = HostAbi::default();
+    let mut vm =
+        Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    for (n, w) in [lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32].iter().enumerate() {
+        vm.set_s(n as u8, f32::from_bits(*w));
+    }
+    vm.call(BASE).expect("run");
+    (
+        u64::from(vm.get_s_bits(4)) | (u64::from(vm.get_s_bits(5)) << 32),
+        u64::from(vm.get_s_bits(6)) | (u64::from(vm.get_s_bits(7)) << 32),
+        vm.get_reg(0),
+    )
+}
+
+#[test]
+fn neon_ftz_add_sub_mul_flush_subnormal_inputs() {
+    const IDC: u32 = 1 << 7;
+    const IOC: u32 = 1;
+    const IXC: u32 = 1 << 4;
+    let one = 1.0f32.to_bits();
+    let two = 2.0f32.to_bits();
+    let three = 3.0f32.to_bits();
+    let inf = f32::INFINITY.to_bits();
+    let sub_min = 1u32; // 2^-149, the smallest subnormal
+    let sub_max = 0x007f_ffff; // 2^-126 - 2^-149, the largest subnormal
+    let nan = |bits: u32| (bits & 0x7fff_ffff) > 0x7f80_0000;
+    // vadd.f32 d2, d0, d1 (0xef00, 0x2d01)
+    assert_eq!(neon_fpscr64(0xef00, 0x2d01, pack32([one, one]), pack32([two, 0])), (pack32([three, one]), 0));
+    // A subnormal in either slot flushes to signed zero and raises IDC only.
+    assert_eq!(
+        neon_fpscr64(0xef00, 0x2d01, pack32([sub_min, one]), pack32([0, 0])),
+        (pack32([0, one]), IDC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xef00, 0x2d01, pack32([one, one]), pack32([sub_max, 0])),
+        (pack32([one, one]), IDC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xef00, 0x2d01, pack32([sub_max, sub_min]), pack32([sub_min, sub_max])),
+        (pack32([0, 0]), IDC)
+    );
+    // A negative subnormal flushes to -0; (-0) + (+0) is +0, and IDC still fires.
+    assert_eq!(
+        neon_fpscr64(0xef00, 0x2d01, pack32([sub_min | 0x8000_0000, one]), pack32([0, 0])),
+        (pack32([0, one]), IDC)
+    );
+    // vsub.f32 d2, d0, d1 (0xef20, 0x2d01)
+    assert_eq!(
+        neon_fpscr64(0xef20, 0x2d01, pack32([one, one]), pack32([sub_min, 0])),
+        (pack32([one, one]), IDC)
+    );
+    // vmul.f32 d2, d0, d1 (0xff00, 0x2d11)
+    assert_eq!(
+        neon_fpscr64(0xff00, 0x2d11, pack32([sub_min, one]), pack32([two, one])),
+        (pack32([0, one]), IDC)
+    );
+    // Subnormal x inf is 0 x inf: NaN, IDC and IOC together.
+    let (r, flags) =
+        neon_fpscr64(0xff00, 0x2d11, pack32([sub_min, one]), pack32([inf, one]));
+    assert!(nan((r & 0xffff_ffff) as u32));
+    assert_eq!(flags, IDC | IOC);
+    // A signaling NaN input raises IOC (and only IOC); a quiet NaN raises nothing.
+    let (r, flags) =
+        neon_fpscr64(0xef00, 0x2d01, pack32([0x7f80_0001, one]), pack32([one, one]));
+    assert!(nan((r & 0xffff_ffff) as u32));
+    assert_eq!(flags, IOC);
+    assert_eq!(
+        neon_fpscr64(0xef00, 0x2d01, pack32([0x7fc0_0000, one]), pack32([one, one])).1,
+        0
+    );
+    // inf + (-inf) is an invalid operation: NaN and IOC, no IDC.
+    let (r, flags) =
+        neon_fpscr64(0xef00, 0x2d01, pack32([inf, one]), pack32([inf | 0x8000_0000, one]));
+    assert!(nan((r & 0xffff_ffff) as u32));
+    assert_eq!(flags, IOC);
+    // The TwoSum discriminator: 2^100 + 2^-49 loses the tiny operand in f32 (IXC), and a
+    // naive f64-sum-vs-f32-result compare would miss it (the f64 sum rounds to 2^100 too).
+    assert_eq!(
+        neon_fpscr64(0xef00, 0x2d01, pack32([0x7180_0000, one]), pack32([0x2700_0000, one])),
+        (pack32([0x7180_0000, two]), IXC)
+    );
+    // 1 + 2^-24 ties to even (1.0) and is inexact; 1 + 2^-23 is exact.
+    assert_eq!(
+        neon_fpscr64(0xef00, 0x2d01, pack32([one, one]), pack32([0x3380_0000, one])),
+        (pack32([one, two]), IXC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xef00, 0x2d01, pack32([one, one]), pack32([0x3400_0000, one])),
+        (pack32([0x3f80_0001, two]), 0)
+    );
+    // Q form, all four lanes: a subnormal in lane 3 flushes there only.
+    let (lo, hi, flags) = neon_fpscr_q(
+        0xef00,
+        0x2d40, // vadd.f32 q1, q0, q0
+        pack32([one, two]),
+        pack32([three, sub_min]),
+    );
+    assert_eq!((lo, hi), (pack32([two, 4.0f32.to_bits()]), pack32([6.0f32.to_bits(), 0])));
+    assert_eq!(flags, IDC);
+}
+
+#[test]
+fn neon_ftz_mul_underflow_flushes_result_without_ixc() {
+    const UFC: u32 = 1 << 3;
+    const IXC: u32 = 1 << 4;
+    const OFC: u32 = 1 << 2;
+    let one = 1.0f32.to_bits();
+    let two = 2.0f32.to_bits();
+    let three = 3.0f32.to_bits();
+    let min_norm = 0x0080_0000; // 2^-126
+    let half = 0.5f32.to_bits();
+    // vmul.f32 d2, d0, d1 (0xff00, 0x2d11)
+    assert_eq!(
+        neon_fpscr64(0xff00, 0x2d11, pack32([two, one]), pack32([three, one])),
+        (pack32([6.0f32.to_bits(), one]), 0)
+    );
+    // 2^-126 * 0.5 = 2^-127: tiny, flushed to zero with UFC and NO IXC. Scalar FP would
+    // raise UFC|IXC here; FTZ underflow never raises IXC.
+    assert_eq!(
+        neon_fpscr64(0xff00, 0x2d11, pack32([min_norm, one]), pack32([half, one])),
+        (pack32([0, one]), UFC)
+    );
+    // 2^-126 * 1.0 is exactly the minimum normal: no flags at all.
+    assert_eq!(
+        neon_fpscr64(0xff00, 0x2d11, pack32([min_norm, one]), pack32([one, one])),
+        (pack32([min_norm, one]), 0)
+    );
+    // 2^-125 * 0.5 = 2^-126, exact: no flags.
+    assert_eq!(
+        neon_fpscr64(0xff00, 0x2d11, pack32([0x0100_0000, one]), pack32([half, one])),
+        (pack32([min_norm, one]), 0)
+    );
+    // The tie that rounds UP to the minimum normal still flushes: the exact product
+    // 2^-126 - 2^-150 sits halfway between 2^-126 - 2^-149 and 2^-126, so without FTZ
+    // it would round to 2^-126 — but FTZ judges the exact result, which is tiny.
+    let a = 0x1d52_0000u32; // 105 * 2^-75
+    let b = 0x229c_09c0u32; // 159783 * 2^-75
+    let exact = f32::from_bits(a) as f64 * f32::from_bits(b) as f64;
+    assert_eq!(exact, 2f64.powi(-126) - 2f64.powi(-150));
+    assert_eq!(
+        neon_fpscr64(0xff00, 0x2d11, pack32([a, one]), pack32([b, one])),
+        (pack32([0, one]), UFC)
+    );
+    // An inexact normal product raises IXC only.
+    assert_eq!(
+        neon_fpscr64(0xff00, 0x2d11, pack32([1.1f32.to_bits(), one]), pack32([1.1f32.to_bits(), one])).1,
+        IXC
+    );
+    // Overflow raises OFC and IXC together.
+    assert_eq!(
+        neon_fpscr64(0xff00, 0x2d11, pack32([f32::MAX.to_bits(), one]), pack32([two, one])),
+        (pack32([f32::INFINITY.to_bits(), one]), OFC | IXC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xef00, 0x2d01, pack32([f32::MAX.to_bits(), one]), pack32([f32::MAX.to_bits(), one])).1,
+        OFC | IXC
+    );
+    // An exact tiny sum by cancellation flushes with UFC only; an exact zero raises nothing.
+    // (2^-126 + 2^-149) + (-2^-126) = 2^-149; 2^-126 + (-2^-126) = 0.
+    assert_eq!(
+        neon_fpscr64(0xef00, 0x2d01, pack32([0x0080_0001, one]), pack32([0x8080_0000, one])),
+        (pack32([0, two]), UFC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xef00, 0x2d01, pack32([min_norm, one]), pack32([0x8080_0000, one])),
+        (pack32([0, two]), 0)
+    );
+    // vsub.f32: (2^-126 + 2^-149) - 2^-126 = 2^-149, flushed with UFC only.
+    assert_eq!(
+        neon_fpscr64(0xef20, 0x2d01, pack32([0x0080_0001, one]), pack32([min_norm, one])),
+        (pack32([0, 0]), UFC)
+    );
+}
+
+#[test]
+fn neon_ftz_max_min_pair_and_compares_flush() {
+    const IDC: u32 = 1 << 7;
+    const IOC: u32 = 1;
+    let one = 1.0f32.to_bits();
+    let two = 2.0f32.to_bits();
+    let three = 3.0f32.to_bits();
+    let sub_min = 1u32;
+    let sub_max = 0x007f_ffff;
+    let nan = |bits: u32| (bits & 0x7fff_ffff) > 0x7f80_0000;
+    // vmax.f32 d2, d0, d1 (0xef00, 0x2f01): max(0, -1) = 0 after the flush.
+    assert_eq!(
+        neon_fpscr64(0xef00, 0x2f01, pack32([sub_max, two]), pack32([1.0f32.to_bits() | 0x8000_0000, one])),
+        (pack32([0, two]), IDC)
+    );
+    // vmin.f32 d2, d0, d1 (0xef20, 0x2f01): min(0, 1) = 0 after the flush.
+    assert_eq!(
+        neon_fpscr64(0xef20, 0x2f01, pack32([sub_min, two]), pack32([one, three])),
+        (pack32([0, two]), IDC)
+    );
+    // A signaling NaN raises IOC on max; a quiet NaN raises nothing.
+    let (r, flags) =
+        neon_fpscr64(0xef00, 0x2f01, pack32([0x7f80_0001, one]), pack32([two, three]));
+    assert!(nan((r & 0xffff_ffff) as u32));
+    assert_eq!(flags, IOC);
+    assert_eq!(
+        neon_fpscr64(0xef00, 0x2f01, pack32([0x7fc0_0000, one]), pack32([two, three])).1,
+        0
+    );
+    // vpadd.f32 d2, d0, d1 (0xff00, 0x2d01): (0 + 1, 2 + 0) after the flush.
+    assert_eq!(
+        neon_fpscr64(0xff00, 0x2d01, pack32([sub_min, one]), pack32([two, sub_min])),
+        (pack32([one, two]), IDC)
+    );
+    // vpmax.f32 d2, d0, d1 (0xff00, 0x2f01) / vpmin.f32 (0xff20, 0x2f01).
+    assert_eq!(
+        neon_fpscr64(0xff00, 0x2f01, pack32([sub_min, one]), pack32([two, three])),
+        (pack32([one, three]), IDC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xff20, 0x2f01, pack32([sub_min, one]), pack32([two, three])),
+        (pack32([0, two]), IDC)
+    );
+    // vceq.f32 d2, d0, d1 (0xef00, 0x2e01): a flushed subnormal equals zero.
+    assert_eq!(
+        neon_fpscr64(0xef00, 0x2e01, pack32([sub_min, one]), pack32([0, one])),
+        (pack32([0xffff_ffff, 0xffff_ffff]), IDC)
+    );
+    // vcgt.f32 d2, d1, #0 (0xffb9, 0x2401): a flushed subnormal is not greater than zero.
+    assert_eq!(
+        neon_fpscr64(0xffb9, 0x2401, 0, pack32([sub_min, sub_min | 0x8000_0000])),
+        (pack32([0, 0]), IDC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffb9, 0x2401, 0, pack32([one, one | 0x8000_0000])),
+        (pack32([0xffff_ffff, 0]), 0)
+    );
+    // vceq.f32 d2, d1, #0 (0xffb9, 0x2501): a flushed subnormal equals zero.
+    assert_eq!(
+        neon_fpscr64(0xffb9, 0x2501, 0, pack32([sub_min, one])),
+        (pack32([0xffff_ffff, 0]), IDC)
+    );
+    // vacge.f32 d2, d0, d1 (0xff00, 0x2e11): |flushed -0| >= |0|.
+    assert_eq!(
+        neon_fpscr64(0xff00, 0x2e11, pack32([sub_min | 0x8000_0000, one]), pack32([0, two])),
+        (pack32([0xffff_ffff, 0]), IDC)
+    );
+    // A signaling NaN raises IOC on a compare; a quiet NaN just reads as unordered.
+    let (r, flags) =
+        neon_fpscr64(0xef00, 0x2e01, pack32([0x7f80_0001, one]), pack32([one, one]));
+    assert_eq!(r, pack32([0, 0xffff_ffff]));
+    assert_eq!(flags, IOC);
+    assert_eq!(
+        neon_fpscr64(0xef00, 0x2e01, pack32([0x7fc0_0000, one]), pack32([one, one])),
+        (pack32([0, 0xffff_ffff]), 0)
+    );
+}
+
+#[test]
+fn neon_ftz_mul_acc_and_recip_steps() {
+    const IDC: u32 = 1 << 7;
+    const IXC: u32 = 1 << 4;
+    const UFC: u32 = 1 << 3;
+    let one = 1.0f32.to_bits();
+    let two = 2.0f32.to_bits();
+    let three = 3.0f32.to_bits();
+    let sub_min = 1u32;
+    // vmla/vmls.f32 d2, d0, d1: the accumulator is D2, so it needs seeding too.
+    let run_acc = |hw1: u16, hw2: u16, acc: u64, a: u64, b: u64| {
+        let code: Vec<u8> = [hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        for (n, w) in [
+            a as u32,
+            (a >> 32) as u32,
+            b as u32,
+            (b >> 32) as u32,
+            acc as u32,
+            (acc >> 32) as u32,
+        ]
+        .iter()
+        .enumerate()
+        {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        (
+            u64::from(vm.get_s_bits(4)) | (u64::from(vm.get_s_bits(5)) << 32),
+            vm.get_reg(0),
+        )
+    };
+    // vmla.f32 d2, d0, d1 (0xef00, 0x2d11): a subnormal factor flushes the product (IDC),
+    // the accumulate step then adds 1 + 0.
+    assert_eq!(
+        run_acc(0xef00, 0x2d11, pack32([one, 0]), pack32([one, 0]), pack32([sub_min, 0])),
+        (pack32([one, 0]), IDC)
+    );
+    // A subnormal accumulator flushes before the add.
+    assert_eq!(
+        run_acc(0xef00, 0x2d11, pack32([sub_min, 0]), pack32([two, 0]), pack32([three, 0])),
+        (pack32([6.0f32.to_bits(), 0]), IDC)
+    );
+    // A tiny product underflows (UFC) before the accumulate step sees it.
+    assert_eq!(
+        run_acc(
+            0xef00,
+            0x2d11,
+            pack32([one, 0]),
+            pack32([0x0080_0000, 0]),
+            pack32([0.5f32.to_bits(), 0])
+        ),
+        (pack32([one, 0]), UFC)
+    );
+    // An inexact product raises IXC even when the accumulate step is exact.
+    assert_eq!(
+        run_acc(
+            0xef00,
+            0x2d11,
+            pack32([0, 0]),
+            pack32([1.1f32.to_bits(), 0]),
+            pack32([1.1f32.to_bits(), 0])
+        )
+        .1,
+        IXC
+    );
+    // vmls.f32 d2, d0, d1 (0xef20, 0x2d11): 1 - 2^-24 is exact (0x3f7fffff).
+    assert_eq!(
+        run_acc(
+            0xef20,
+            0x2d11,
+            pack32([one, 0]),
+            pack32([one, 0]),
+            pack32([0x3380_0000, 0])
+        ),
+        (pack32([0x3f7f_ffff, 0]), 0)
+    );
+    // vmul.f32 q1, q0, d1[0] (0xffa0, 0x2941): Q0 = [1, 2, 3, 4], d1[0] = 3.0.
+    let (lo, hi, flags) = neon_fpscr_q(
+        0xffa0,
+        0x2941,
+        pack32([one, two]),
+        pack32([three, 4.0f32.to_bits()]),
+    );
+    assert_eq!((lo, hi), (pack32([three, 6.0f32.to_bits()]), pack32([9.0f32.to_bits(), 12.0f32.to_bits()])));
+    assert_eq!(flags, 0);
+    // The same, with a subnormal scalar: it flushes once (IDC) and every lane
+    // multiplies by the flushed zero.
+    let (lo, hi, flags) = neon_fpscr_q(
+        0xffa0,
+        0x2941,
+        pack32([one, two]),
+        pack32([sub_min, 0]),
+    );
+    assert_eq!((lo, hi), (pack32([0, 0]), pack32([0, 0])));
+    assert_eq!(flags, IDC);
+    // vmul.f32 q1, q0, d1[1] (0xffa0, 0x2961): lane 1 of D1 is the scalar.
+    let (lo, hi, flags) = neon_fpscr_q(
+        0xffa0,
+        0x2961,
+        pack32([one, two]),
+        pack32([three, 4.0f32.to_bits()]),
+    );
+    assert_eq!((lo, hi), (pack32([4.0f32.to_bits(), 8.0f32.to_bits()]), pack32([12.0f32.to_bits(), 16.0f32.to_bits()])));
+    assert_eq!(flags, 0);
+    // vrecps.f32 d2, d0, d1 (0xef00, 0x2f11): 2 - 1.1*1.1, inexact product only.
+    let (r, flags) = neon_fpscr64(
+        0xef00,
+        0x2f11,
+        pack32([1.1f32.to_bits(), 0]),
+        pack32([1.1f32.to_bits(), 0]),
+    );
+    assert_eq!(r & 0xffff_ffff, (2.0f32 - (1.1f32 * 1.1f32)).to_bits() as u64);
+    assert_eq!(flags, IXC);
+    assert_eq!(
+        neon_fpscr64(0xef00, 0x2f11, pack32([sub_min, 0]), pack32([two, 0])),
+        (pack32([two, two]), IDC)
+    );
+    // vrsqrts.f32 d2, d0, d1 (0xef20, 0x2f11): (3 - 0)/2 after the flushed product.
+    assert_eq!(
+        neon_fpscr64(0xef20, 0x2f11, pack32([sub_min, 0]), pack32([one, 0])),
+        (pack32([1.5f32.to_bits(), 1.5f32.to_bits()]), IDC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xef20, 0x2f11, pack32([one, 0]), pack32([one, 0])),
+        (pack32([one, 1.5f32.to_bits()]), 0)
+    );
+}
+
+#[test]
+fn neon_ftz_recip_estimates() {
+    const IDC: u32 = 1 << 7;
+    const IOC: u32 = 1;
+    const DZC: u32 = 1 << 1;
+    const UFC: u32 = 1 << 3;
+    const IXC: u32 = 1 << 4;
+    let one = 1.0f32.to_bits();
+    let two = 2.0f32.to_bits();
+    let three = 3.0f32.to_bits();
+    let four = 4.0f32.to_bits();
+    let sub_min = 1u32;
+    let inf = f32::INFINITY.to_bits();
+    let nan = |bits: u32| (bits & 0x7fff_ffff) > 0x7f80_0000;
+    // vrecpe.f32 d2, d1 (0xffbb, 0x2501)
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2501, 0, pack32([two, one])),
+        (pack32([0.5f32.to_bits(), one]), 0)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2501, 0, pack32([four, one])),
+        (pack32([0.25f32.to_bits(), one]), 0)
+    );
+    // Zero gives infinity and DZC; a subnormal flushes to zero first (IDC + DZC).
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2501, 0, pack32([0, one])),
+        (pack32([inf, one]), DZC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2501, 0, pack32([0x8000_0000, one])),
+        (pack32([inf | 0x8000_0000, one]), DZC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2501, 0, pack32([sub_min, one])),
+        (pack32([inf, one]), IDC | DZC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2501, 0, pack32([sub_min | 0x8000_0000, one])),
+        (pack32([inf | 0x8000_0000, one]), IDC | DZC)
+    );
+    // 1/2^127 is tiny: flushed to zero with UFC and no IXC. 1/2^126 is exactly the
+    // minimum normal: no flags. 1/inf is zero, exact.
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2501, 0, pack32([0x7f00_0000, one])),
+        (pack32([0, one]), UFC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2501, 0, pack32([0x7e80_0000, one])),
+        (pack32([0x0080_0000, one]), 0)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2501, 0, pack32([inf, one])),
+        (pack32([0, one]), 0)
+    );
+    // 1/3 is inexact; 1/2 is exact. A signaling NaN raises IOC; a quiet NaN does not.
+    assert_eq!(neon_fpscr64(0xffbb, 0x2501, 0, pack32([three, one])).1, IXC);
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2501, 0, pack32([three | 0x8000_0000, one])).1,
+        IXC
+    );
+    assert_eq!(neon_fpscr64(0xffbb, 0x2501, 0, pack32([two, one])).1, 0);
+    let (r, flags) = neon_fpscr64(0xffbb, 0x2501, 0, pack32([0x7f80_0001, one]));
+    assert!(nan((r & 0xffff_ffff) as u32));
+    assert_eq!(flags, IOC);
+    assert_eq!(neon_fpscr64(0xffbb, 0x2501, 0, pack32([0x7fc0_0000, one])).1, 0);
+    // vrsqrte.f32 d2, d1 (0xffbb, 0x2581)
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2581, 0, pack32([four, one])),
+        (pack32([0.5f32.to_bits(), one]), 0)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2581, 0, pack32([one, one])),
+        (pack32([one, one]), 0)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2581, 0, pack32([0, one])),
+        (pack32([inf, one]), DZC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2581, 0, pack32([sub_min, one])),
+        (pack32([inf, one]), IDC | DZC)
+    );
+    // sqrt of a negative is a NaN (IOC); sqrt(-0) is -0, so 1/-0 is -inf (DZC, no IOC).
+    let (r, flags) = neon_fpscr64(0xffbb, 0x2581, 0, pack32([four | 0x8000_0000, one]));
+    assert!(nan((r & 0xffff_ffff) as u32));
+    assert_eq!(flags, IOC);
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2581, 0, pack32([0x8000_0000, one])),
+        (pack32([inf | 0x8000_0000, one]), DZC)
+    );
+    // 1/sqrt(x) is exact exactly for powers of four: 2 and 8 are inexact, 4 and 16
+    // and 1/4 are exact. It can never underflow, so no UFC anywhere here.
+    assert_eq!(neon_fpscr64(0xffbb, 0x2581, 0, pack32([two, one])).1, IXC);
+    assert_eq!(neon_fpscr64(0xffbb, 0x2581, 0, pack32([8.0f32.to_bits(), one])).1, IXC);
+    assert_eq!(neon_fpscr64(0xffbb, 0x2581, 0, pack32([three, one])).1, IXC);
+    assert_eq!(neon_fpscr64(0xffbb, 0x2581, 0, pack32([four, one])).1, 0);
+    assert_eq!(neon_fpscr64(0xffbb, 0x2581, 0, pack32([16.0f32.to_bits(), one])).1, 0);
+    assert_eq!(neon_fpscr64(0xffbb, 0x2581, 0, pack32([0.25f32.to_bits(), one])).1, 0);
+    let (r, flags) = neon_fpscr64(0xffbb, 0x2581, 0, pack32([0x7f80_0001, one]));
+    assert!(nan((r & 0xffff_ffff) as u32));
+    assert_eq!(flags, IOC);
+    assert_eq!(neon_fpscr64(0xffbb, 0x2581, 0, pack32([0x7fc0_0000, one])).1, 0);
+}
+
+#[test]
+fn neon_ftz_conversions_and_abs_neg() {
+    const IDC: u32 = 1 << 7;
+    let sub_min = 1u32;
+    let sub_max = 0x007f_ffff;
+    // vcvt.s32.f32 d2, d1 (0xffbb, 0x2701): subnormal inputs flush to zero (IDC).
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2701, 0, pack32([sub_min, sub_max | 0x8000_0000])),
+        (pack32([0, 0]), IDC)
+    );
+    assert_eq!(
+        neon_fpscr64(
+            0xffbb,
+            0x2701,
+            0,
+            pack32([1.5f32.to_bits(), (-1.5f32).to_bits()])
+        ),
+        (pack32([1, (-1i32) as u32]), 0)
+    );
+    // vcvt.u32.f32 d2, d1 (0xffbb, 0x2781).
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2781, 0, pack32([sub_min, 2.5f32.to_bits()])),
+        (pack32([0, 2]), IDC)
+    );
+    // vcvt.f32.s32 d2, d1 (0xffbb, 0x2601): integer inputs raise nothing, even when
+    // their bit patterns look subnormal as floats.
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2601, 0, pack32([1, (-1i32) as u32])),
+        (pack32([1.0f32.to_bits(), (-1.0f32).to_bits()]), 0)
+    );
+    // vcvt.f16.f32 d2, q0 (0xffb6, 0x2600): subnormals become f16 zero (IDC); 2^-14 is
+    // the smallest normal half.
+    assert_eq!(
+        neon_fpscr64(
+            0xffb6,
+            0x2600,
+            pack32([sub_min, 1.0f32.to_bits()]),
+            pack32([sub_min | 0x8000_0000, 0x3880_0000])
+        ),
+        (0x0400_8000_3c00_0000, IDC)
+    );
+    assert_eq!(
+        neon_fpscr64(
+            0xffb6,
+            0x2600,
+            pack32([1.0f32.to_bits(), 2.0f32.to_bits()]),
+            pack32([0.5f32.to_bits(), (-1.0f32).to_bits()])
+        ),
+        (0xbc00_3800_4000_3c00, 0)
+    );
+    // vcvt.f32.f16 q1, d1 (0xffb6, 0x2701): half inputs NEVER flush — the smallest
+    // subnormal half converts to 2^-24 with no IDC.
+    let (lo, hi, flags) = neon_fpscr_q(
+        0xffb6,
+        0x2701,
+        0,
+        0x0000_8001_3c00_0001, // halves [0x0001, 0x3c00, 0x8001, 0x0000]
+    );
+    assert_eq!(
+        (lo, hi),
+        (
+            pack32([0x3380_0000, 0x3f80_0000]),
+            pack32([0xb380_0000, 0])
+        )
+    );
+    assert_eq!(flags, 0);
+    // vabs.f32 d2, d1 (0xffb9, 0x2701) and vneg.f32 d2, d1 (0xffb9, 0x2781) are not
+    // floating-point operations: subnormals survive, untouched, with no flags — not
+    // even IDC, and no IOC for a signaling NaN.
+    assert_eq!(
+        neon_fpscr64(0xffb9, 0x2701, 0, pack32([sub_min | 0x8000_0000, 1.0f32.to_bits()])),
+        (pack32([sub_min, 1.0f32.to_bits()]), 0)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffb9, 0x2781, 0, pack32([sub_min, (-1.0f32).to_bits()])),
+        (pack32([sub_min | 0x8000_0000, 1.0f32.to_bits()]), 0)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffb9, 0x2701, 0, pack32([0x7f80_0001, 1.0f32.to_bits()])),
+        (pack32([0x7f80_0001, 1.0f32.to_bits()]), 0)
+    );
+}
