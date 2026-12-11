@@ -6155,6 +6155,64 @@ fn emit_fz_clear_bit(f: &mut Body) {
     f.instruction(&W::I32Eqz);
 }
 
+// --- Scalar default NaN (FPSCR.DN, bit 25) -----------------------------
+//
+// With DN set, any scalar VFP arithmetic operation that produces a NaN
+// result returns the default NaN instead (f32 0x7FC00000, f64
+// 0x7FF8000000000000): a NaN propagated from an input, quieted or not,
+// and a NaN from an invalid operation (0 * inf, inf - inf, 0 / 0,
+// sqrt of a negative). The exception flags are unchanged: a signaling
+// NaN input and an invalid operation still raise IOC, and DN never
+// changes a non-NaN result. ARM ARM DDI0406C, "Default NaN". The
+// canonicalization runs after the operation and after the FZ result
+// flush: a NaN result is never tiny, so the flush cannot have replaced
+// it, and a flushed subnormal input reads as a signed zero, never a
+// NaN. Only the arithmetic arms canonicalize: `vabs`/`vneg`/`vmov`
+// are not floating-point operations and pass NaN payloads through,
+// and comparisons and conversions are later batches.
+
+/// Push FPSCR.DN as 0/1.
+fn emit_dn_bit(f: &mut Body) {
+    f.instruction(&W::GlobalGet(abi::fpscr_rest_global()));
+    f.instruction(&W::I32Const(25));
+    f.instruction(&W::I32ShrU);
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::I32And);
+}
+
+/// Replace the f32 result in S`rd` with the default NaN when FPSCR.DN
+/// is set and the result is a NaN. No-op when DN is clear, so the
+/// common DN=0 path pays only the bit test and the class test.
+fn emit_dn_canonicalize_s32(f: &mut Body, rd: u8) {
+    emit_dn_bit(f);
+    f.instruction(&W::GlobalGet(abi::vfp_s_global(rd)));
+    f.instruction(&W::I32Const(0x7fff_ffff));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(0x7f80_0000));
+    f.instruction(&W::I32GtU);
+    f.instruction(&W::I32And);
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::I32Const(0x7fc0_0000));
+    f.instruction(&W::GlobalSet(abi::vfp_s_global(rd)));
+    f.instruction(&W::End);
+}
+
+/// Replace the f64 result in D`rd` with the default NaN, the f64 twin
+/// of [`emit_dn_canonicalize_s32`].
+fn emit_dn_canonicalize_d64(f: &mut Body, rd: u8) {
+    emit_dn_bit(f);
+    get_d_bits(f, rd);
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+    f.instruction(&W::I64GtU);
+    f.instruction(&W::I32And);
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::I64Const(0x7ff8_0000_0000_0000u64 as i64));
+    set_d_bits(f, rd);
+    f.instruction(&W::End);
+}
+
 /// Restore S`n` from `save` when FZ is clear. The `vcvtr` rounding step
 /// overwrites the source in place, and the FZ restore only runs when FZ
 /// is set, so the unflushed case needs its own restore; the saved
@@ -6380,6 +6438,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(&fbinop(*op));
             set_s_f32(f, *rd);
             emit_fz_flush_result_s32(f, *rd, L_FZ_TINY);
+            emit_dn_canonicalize_s32(f, *rd);
             emit_fz_restore_s32_pair(f, *rn, *rm, *rd);
         }
         MulAcc32 { rd, rn, rm, sub, neg } => {
@@ -6408,6 +6467,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(if *sub { &W::F32Sub } else { &W::F32Add });
             set_s_f32(f, *rd);
             emit_fz_flush_result_s32(f, *rd, L_FZ_TINY_ACC);
+            emit_dn_canonicalize_s32(f, *rd);
             emit_fz_restore_s32_pair(f, *rn, *rm, *rd);
         }
         NegMul32 { rd, rn, rm } => {
@@ -6419,6 +6479,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(&W::F32Neg);
             set_s_f32(f, *rd);
             emit_fz_flush_result_s32(f, *rd, L_FZ_TINY);
+            emit_dn_canonicalize_s32(f, *rd);
             emit_fz_restore_s32_pair(f, *rn, *rm, *rd);
         }
         Neg32 { rd, rm } => {
@@ -6439,6 +6500,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             set_s_f32(f, *rd);
             // No result flush: a root of a flushed (normal or zero) input is
             // never tiny. The flag call does not set `L_FZ_TINY`.
+            emit_dn_canonicalize_s32(f, *rd);
             if *rm != *rd {
                 emit_fz_restore_s32(f, *rm, L_FZ_S0);
             }
@@ -6602,6 +6664,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(&fbinop64(*op));
             set_d_f64(f, *rd);
             emit_fz_flush_result_d64(f, *rd, L_FZ_TINY);
+            emit_dn_canonicalize_d64(f, *rd);
             emit_fz_restore_d64_pair(f, *rn, *rm, *rd);
         }
         MulAcc64 { rd, rn, rm, sub, neg } => {
@@ -6626,6 +6689,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(if *sub { &W::F64Sub } else { &W::F64Add });
             set_d_f64(f, *rd);
             emit_fz_flush_result_d64(f, *rd, L_FZ_TINY_ACC);
+            emit_dn_canonicalize_d64(f, *rd);
             emit_fz_restore_d64_pair(f, *rn, *rm, *rd);
         }
         NegMul64 { rd, rn, rm } => {
@@ -6637,6 +6701,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(&W::F64Neg);
             set_d_f64(f, *rd);
             emit_fz_flush_result_d64(f, *rd, L_FZ_TINY);
+            emit_dn_canonicalize_d64(f, *rd);
             emit_fz_restore_d64_pair(f, *rn, *rm, *rd);
         }
         Neg64 { rd, rm } => {
@@ -6657,6 +6722,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             set_d_f64(f, *rd);
             // No result flush: a root of a flushed (normal or zero) input is
             // never tiny. The flag call does not set `L_FZ_TINY`.
+            emit_dn_canonicalize_d64(f, *rd);
             if *rm != *rd {
                 emit_fz_restore_d64(f, *rm, L_FZ_D0);
             }
@@ -7584,8 +7650,15 @@ fn emit_div_ixc32(f: &mut Body, rn: u8, rm: u8) {
 
 /// Push whether the exact f32 quotient is tiny: the dividend magnitude is
 /// below the divisor magnitude scaled by the minimum normal, compared in
-/// f64 where the scaling is exact.
+/// f64 where the scaling is exact. Only a finite quotient can be tiny:
+/// an infinite divisor makes the quotient an exact zero (not tiny, so
+/// no UFC), and a NaN operand makes it a NaN (never flushed to a
+/// signed zero). Without the guard, `|rn| < |inf| * min_normal` is
+/// true and a zero result would wrongly raise UFC.
 fn emit_div_tiny32(f: &mut Body, rn: u8, rm: u8) {
+    emit_finite32(f, rn);
+    emit_finite32(f, rm);
+    f.instruction(&W::I32And);
     get_s_f32(f, rn);
     f.instruction(&W::F64PromoteF32);
     f.instruction(&W::F64Abs);
@@ -7595,6 +7668,7 @@ fn emit_div_tiny32(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::F64Const((f32::MIN_POSITIVE as f64).into()));
     f.instruction(&W::F64Mul);
     f.instruction(&W::F64Lt);
+    f.instruction(&W::I32And);
 }
 
 /// Raise FPSCR.UFC when a finite f32 quotient is tiny before rounding and inexact.
@@ -7650,8 +7724,15 @@ fn emit_div_ixc64(f: &mut Body, rn: u8, rm: u8) {
 /// Push whether the exact f64 quotient is tiny: below the minimum normal.
 /// With effective exponents ea, eb the quotient is tiny when ea - eb is
 /// below -1022, and at -1022 exactly when the dividend significand
-/// magnitude is smaller.
+/// magnitude is smaller. Only a finite quotient can be tiny: a NaN
+/// divisor has effective exponent 1024, so a finite dividend below 4.0
+/// would wrongly read as tiny and a NaN quotient would flush to a
+/// signed zero; an infinite divisor makes the quotient an exact zero
+/// (not tiny, so no UFC).
 fn emit_div_tiny64(f: &mut Body, rn: u8, rm: u8) {
+    emit_finite64(f, rn);
+    emit_finite64(f, rm);
+    f.instruction(&W::I32And);
     emit_effective_exp64(f, rn);
     emit_effective_exp64(f, rm);
     f.instruction(&W::I64Sub);
@@ -7669,6 +7750,7 @@ fn emit_div_tiny64(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::F64Lt);
     f.instruction(&W::I32And);
     f.instruction(&W::I32Or);
+    f.instruction(&W::I32And);
 }
 
 /// Raise FPSCR.UFC when a finite f64 quotient is tiny before rounding and inexact.

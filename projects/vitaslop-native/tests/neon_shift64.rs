@@ -3483,6 +3483,715 @@ fn fpscr_flush_to_zero_mulacc() {
 }
 
 #[test]
+fn fpscr_default_nan_scalar() {
+    const IOC: u32 = 1;
+    const DZC: u32 = 1 << 1;
+    const OFC: u32 = 1 << 2;
+    const UFC: u32 = 1 << 3;
+    const IXC: u32 = 1 << 4;
+    const IDC: u32 = 1 << 7;
+    const DN: u32 = 1 << 25;
+    const FZ: u32 = 1 << 24;
+    const FLAGS: u32 = IOC | DZC | OFC | UFC | IXC | IDC;
+    const DEF_NAN32: u32 = 0x7fc0_0000;
+    const DEF_NAN64: u64 = 0x7ff8_0000_0000_0000;
+    // Run `vmsr fpscr, r1` (seed), one f32 op writing s7, `vmrs r0, fpscr`.
+    // Returns (s7 bits, fpscr, s0 bits, s1 bits): the last two pin that a
+    // flushed source register keeps its subnormal bits.
+    let run32 = |hw1: u16, hw2: u16, seed: u32, a: u32, b: u32| -> (u32, u32, u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        (
+            vm.get_s_bits(7),
+            vm.get_reg(0) & FLAGS,
+            vm.get_s_bits(0),
+            vm.get_s_bits(1),
+        )
+    };
+    let flags32 = |hw1: u16, hw2: u16, seed: u32, a: u32, b: u32| -> u32 {
+        run32(hw1, hw2, seed, a, b).1 & FLAGS
+    };
+    let is_nan32 = |bits: u32| (bits & 0x7f80_0000) == 0x7f80_0000 && (bits & 0x007f_ffff) != 0;
+    let one = 1.0f32.to_bits();
+    let two = 2.0f32.to_bits();
+    let inf = f32::INFINITY.to_bits();
+    let ninf = 0xff80_0000u32;
+    let qnan = 0x7fc0_0001u32;
+    let qnan_all = 0x7fff_ffffu32;
+    let qnan_neg = 0xffc0_0001u32;
+    let snan = 0x7f80_0001u32;
+    let snan_big = 0x7fbfffffu32;
+    let snan_neg = 0xff80_0001u32;
+    // vadd.f32 s7, s0, s1 (0xee70, 0x3a20): a NaN input gives the default
+    // NaN under DN, whatever its sign or payload; a signaling NaN also
+    // raises IOC, a quiet one does not.
+    assert_eq!(run32(0xee70, 0x3a20, DN, qnan, one), (DEF_NAN32, 0, qnan, one));
+    assert_eq!(
+        run32(0xee70, 0x3a20, DN, qnan_all, one),
+        (DEF_NAN32, 0, qnan_all, one)
+    );
+    assert_eq!(
+        run32(0xee70, 0x3a20, DN, qnan_neg, one),
+        (DEF_NAN32, 0, qnan_neg, one)
+    );
+    assert_eq!(run32(0xee70, 0x3a20, DN, one, qnan), (DEF_NAN32, 0, one, qnan));
+    assert_eq!(run32(0xee70, 0x3a20, DN, qnan, qnan), (DEF_NAN32, 0, qnan, qnan));
+    assert_eq!(
+        run32(0xee70, 0x3a20, DN, snan, one),
+        (DEF_NAN32, IOC, snan, one)
+    );
+    assert_eq!(
+        run32(0xee70, 0x3a20, DN, snan_big, one),
+        (DEF_NAN32, IOC, snan_big, one)
+    );
+    assert_eq!(
+        run32(0xee70, 0x3a20, DN, snan_neg, one),
+        (DEF_NAN32, IOC, snan_neg, one)
+    );
+    assert_eq!(run32(0xee70, 0x3a20, DN, one, snan), (DEF_NAN32, IOC, one, snan));
+    // An invalid add (opposite infinities) gives the default NaN with IOC.
+    assert_eq!(
+        run32(0xee70, 0x3a20, DN, inf, ninf),
+        (DEF_NAN32, IOC, inf, ninf)
+    );
+    assert_eq!(
+        run32(0xee70, 0x3a20, DN, ninf, inf),
+        (DEF_NAN32, IOC, ninf, inf)
+    );
+    // Same-sign infinities and ordinary values are untouched by DN.
+    assert_eq!(run32(0xee70, 0x3a20, DN, inf, inf), (inf, 0, inf, inf));
+    assert_eq!(run32(0xee70, 0x3a20, DN, one, inf), (inf, 0, one, inf));
+    assert_eq!(run32(0xee70, 0x3a20, DN, one, two), (0x4040_0000, 0, one, two));
+    assert_eq!(run32(0xee70, 0x3a20, DN, 0, 0x8000_0000), (0, 0, 0, 0x8000_0000));
+    assert_eq!(
+        run32(0xee70, 0x3a20, DN, 0x8000_0000, 0x8000_0000),
+        (0x8000_0000, 0, 0x8000_0000, 0x8000_0000)
+    );
+    // vsub.f32 s7, s0, s1 (0xee70, 0x3a60): same NaN rules, invalid on
+    // same-sign infinities.
+    assert_eq!(run32(0xee70, 0x3a60, DN, qnan, one), (DEF_NAN32, 0, qnan, one));
+    assert_eq!(run32(0xee70, 0x3a60, DN, one, qnan), (DEF_NAN32, 0, one, qnan));
+    assert_eq!(
+        run32(0xee70, 0x3a60, DN, snan, one),
+        (DEF_NAN32, IOC, snan, one)
+    );
+    assert_eq!(
+        run32(0xee70, 0x3a60, DN, inf, inf),
+        (DEF_NAN32, IOC, inf, inf)
+    );
+    assert_eq!(run32(0xee70, 0x3a60, DN, inf, ninf), (inf, 0, inf, ninf));
+    assert_eq!(run32(0xee70, 0x3a60, DN, one, two), (0xbf80_0000, 0, one, two));
+    assert_eq!(run32(0xee70, 0x3a60, DN, 0, 0), (0, 0, 0, 0));
+    assert_eq!(
+        run32(0xee70, 0x3a60, DN, 0x8000_0000, 0),
+        (0x8000_0000, 0, 0x8000_0000, 0)
+    );
+    // vmul.f32 s7, s0, s1 (0xee60, 0x3a20): 0 * inf is invalid.
+    assert_eq!(run32(0xee60, 0x3a20, DN, qnan, one), (DEF_NAN32, 0, qnan, one));
+    assert_eq!(run32(0xee60, 0x3a20, DN, one, qnan), (DEF_NAN32, 0, one, qnan));
+    assert_eq!(
+        run32(0xee60, 0x3a20, DN, snan, one),
+        (DEF_NAN32, IOC, snan, one)
+    );
+    assert_eq!(
+        run32(0xee60, 0x3a20, DN, 0, inf),
+        (DEF_NAN32, IOC, 0, inf)
+    );
+    assert_eq!(
+        run32(0xee60, 0x3a20, DN, inf, 0),
+        (DEF_NAN32, IOC, inf, 0)
+    );
+    assert_eq!(run32(0xee60, 0x3a20, DN, inf, two), (inf, 0, inf, two));
+    assert_eq!(run32(0xee60, 0x3a20, DN, one, two), (two, 0, one, two));
+    // vnmul.f32 s7, s0, s1 (0xee60, 0x3a60): the negated product's NaN
+    // is still the (positive) default NaN under DN.
+    assert_eq!(run32(0xee60, 0x3a60, DN, qnan, one), (DEF_NAN32, 0, qnan, one));
+    assert_eq!(
+        run32(0xee60, 0x3a60, DN, snan, one),
+        (DEF_NAN32, IOC, snan, one)
+    );
+    assert_eq!(
+        run32(0xee60, 0x3a60, DN, 0, inf),
+        (DEF_NAN32, IOC, 0, inf)
+    );
+    assert_eq!(run32(0xee60, 0x3a60, DN, one, inf), (ninf, 0, one, inf));
+    assert_eq!(run32(0xee60, 0x3a60, DN, one, two), (0xC000_0000, 0, one, two));
+    // vdiv.f32 s7, s0, s1 (0xeec0, 0x3a20): 0/0 and inf/inf are invalid;
+    // a finite dividend over zero divides by zero, over infinity is an
+    // exact zero.
+    assert_eq!(run32(0xeec0, 0x3a20, DN, qnan, one), (DEF_NAN32, 0, qnan, one));
+    assert_eq!(run32(0xeec0, 0x3a20, DN, one, qnan), (DEF_NAN32, 0, one, qnan));
+    assert_eq!(
+        run32(0xeec0, 0x3a20, DN, snan, one),
+        (DEF_NAN32, IOC, snan, one)
+    );
+    assert_eq!(run32(0xeec0, 0x3a20, DN, 0, 0), (DEF_NAN32, IOC, 0, 0));
+    assert_eq!(
+        run32(0xeec0, 0x3a20, DN, inf, inf),
+        (DEF_NAN32, IOC, inf, inf)
+    );
+    assert_eq!(run32(0xeec0, 0x3a20, DN, one, 0), (inf, DZC, one, 0));
+    assert_eq!(run32(0xeec0, 0x3a20, DN, one, inf), (0, 0, one, inf));
+    assert_eq!(run32(0xeec0, 0x3a20, DN, 0, inf), (0, 0, 0, inf));
+    assert_eq!(run32(0xeec0, 0x3a20, DN, inf, one), (inf, 0, inf, one));
+    assert_eq!(run32(0xeec0, 0x3a20, DN, one, one), (one, 0, one, one));
+    // vsqrt.f32 s7, s0 (0xeef1, 0x3ac0): a negative operand is invalid;
+    // infinities and zeros pass through.
+    assert_eq!(run32(0xeef1, 0x3ac0, DN, qnan, 0), (DEF_NAN32, 0, qnan, 0));
+    assert_eq!(run32(0xeef1, 0x3ac0, DN, snan, 0), (DEF_NAN32, IOC, snan, 0));
+    assert_eq!(
+        run32(0xeef1, 0x3ac0, DN, 0xbf80_0000, 0),
+        (DEF_NAN32, IOC, 0xbf80_0000, 0)
+    );
+    assert_eq!(
+        run32(0xeef1, 0x3ac0, DN, ninf, 0),
+        (DEF_NAN32, IOC, ninf, 0)
+    );
+    assert_eq!(run32(0xeef1, 0x3ac0, DN, inf, 0), (inf, 0, inf, 0));
+    assert_eq!(run32(0xeef1, 0x3ac0, DN, 0, 0), (0, 0, 0, 0));
+    assert_eq!(
+        run32(0xeef1, 0x3ac0, DN, 0x8000_0000, 0),
+        (0x8000_0000, 0, 0x8000_0000, 0)
+    );
+    assert_eq!(run32(0xeef1, 0x3ac0, DN, one, 0), (one, 0, one, 0));
+    assert_eq!(
+        run32(0xeef1, 0x3ac0, DN, two, 0),
+        (0x3fb5_04f3, IXC, two, 0)
+    );
+    // DN=0 controls: the same NaN cases give a NaN (payload unspecified)
+    // with the same flags, so DN changes the result bits, never the flags.
+    assert!(is_nan32(run32(0xee70, 0x3a20, 0, qnan, one).0));
+    assert_eq!(flags32(0xee70, 0x3a20, 0, qnan, one), 0);
+    assert!(is_nan32(run32(0xee70, 0x3a20, 0, snan, one).0));
+    assert_eq!(flags32(0xee70, 0x3a20, 0, snan, one), IOC);
+    assert!(is_nan32(run32(0xee60, 0x3a20, 0, 0, inf).0));
+    assert_eq!(flags32(0xee60, 0x3a20, 0, 0, inf), IOC);
+    assert!(is_nan32(run32(0xeec0, 0x3a20, 0, 0, 0).0));
+    assert_eq!(flags32(0xeec0, 0x3a20, 0, 0, 0), IOC);
+    assert!(is_nan32(run32(0xeef1, 0x3ac0, 0, 0xbf80_0000, 0).0));
+    assert_eq!(flags32(0xeef1, 0x3ac0, 0, 0xbf80_0000, 0), IOC);
+    assert!(is_nan32(run32(0xee60, 0x3a60, 0, qnan, one).0));
+    // FZ interaction: a flushed subnormal input reads as a signed zero
+    // with IDC and never becomes a NaN; a flushed input can still make
+    // the operation invalid, and then DN canonicalizes that NaN.
+    assert_eq!(
+        run32(0xee70, 0x3a20, DN | FZ, 1, one),
+        (one, IDC, 1, one)
+    );
+    assert_eq!(
+        run32(0xee70, 0x3a20, DN | FZ, 0x8000_0001, 0),
+        (0, IDC, 0x8000_0001, 0)
+    );
+    assert_eq!(
+        run32(0xee60, 0x3a20, DN | FZ, 1, inf),
+        (DEF_NAN32, IOC | IDC, 1, inf)
+    );
+    assert_eq!(
+        run32(0xeec0, 0x3a20, DN | FZ, one, 1),
+        (inf, DZC | IDC, one, 1)
+    );
+    assert_eq!(
+        run32(0xeec0, 0x3a20, DN | FZ, one, qnan),
+        (DEF_NAN32, 0, one, qnan)
+    );
+    assert_eq!(
+        run32(0xeec0, 0x3a20, DN | FZ, one, inf),
+        (0, 0, one, inf)
+    );
+    assert_eq!(
+        run32(0xeef1, 0x3ac0, DN | FZ, 0x8000_0001, 0),
+        (0x8000_0000, IDC, 0x8000_0001, 0)
+    );
+    // A tiny product still flushes to a signed zero with UFC under
+    // DN|FZ: it is a zero, not a NaN.
+    let min_normal = 2f32.powi(-126).to_bits();
+    assert_eq!(
+        run32(0xee60, 0x3a20, DN | FZ, min_normal, 0.5f32.to_bits()),
+        (0, UFC, min_normal, 0.5f32.to_bits())
+    );
+    // The destination may be an operand: vadd.f32 s0, s0, s1 is
+    // (0xee30, 0x0a20) and vadd.f32 s1, s0, s1 is (0xee70, 0x0a20).
+    // The default NaN lands in the destination, the other operand
+    // keeps its bits.
+    let run32_alias = |hw1: u16, hw2: u16, seed: u32, a: u32, b: u32| -> (u32, u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(0), vm.get_s_bits(1), vm.get_reg(0) & FLAGS)
+    };
+    assert_eq!(
+        run32_alias(0xee30, 0x0a20, DN, qnan, one),
+        (DEF_NAN32, one, 0)
+    );
+    assert_eq!(
+        run32_alias(0xee70, 0x0a20, DN, one, qnan),
+        (one, DEF_NAN32, 0)
+    );
+    // The DN bit itself survives the operation: 1 + 2 is exact, so the raw
+    // FPSCR after it is exactly the vmsr seed.
+    let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xee70, 0x3a20, 0xeef1, 0x0a10, 0x4770]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+    let abi = HostAbi::default();
+    let mut vm =
+        Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    vm.set_reg(1, DN);
+    vm.set_s(0, f32::from_bits(one));
+    vm.set_s(1, f32::from_bits(two));
+    vm.call(BASE).expect("run");
+    assert_eq!(vm.get_s_bits(7), 0x4040_0000);
+    assert_eq!(vm.get_reg(0), DN);
+
+    // Double precision: vadd/vsub/vmul/vdiv/vnmul.f64 d2, d0, d1;
+    // vsqrt.f64 d2, d0.
+    let run64 = |hw1: u16, hw2: u16, seed: u32, a: u64, b: u64| -> (u64, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        for (n, w) in [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]
+            .iter()
+            .enumerate()
+        {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        (
+            u64::from(vm.get_s_bits(4)) | (u64::from(vm.get_s_bits(5)) << 32),
+            vm.get_reg(0) & FLAGS,
+        )
+    };
+    let flags64 = |hw1: u16, hw2: u16, seed: u32, a: u64, b: u64| -> u32 {
+        run64(hw1, hw2, seed, a, b).1 & FLAGS
+    };
+    let is_nan64 =
+        |bits: u64| (bits & 0x7ff0_0000_0000_0000) == 0x7ff0_0000_0000_0000 && (bits & 0x000f_ffff_ffff_ffff) != 0;
+    let one64 = 1.0f64.to_bits();
+    let two64 = 2.0f64.to_bits();
+    let inf64 = f64::INFINITY.to_bits();
+    let ninf64 = 0xfff0_0000_0000_0000u64;
+    let qnan64 = 0x7ff8_0000_0000_0001u64;
+    let qnan64_all = 0x7fff_ffff_ffff_ffffu64;
+    let qnan64_neg = 0xfff8_0000_0000_0001u64;
+    let snan64 = 0x7ff0_0000_0000_0001u64;
+    let snan64_big = 0x7ff7_ffff_ffff_ffffu64;
+    let snan64_neg = 0xfff0_0000_0000_0001u64;
+    // vadd.f64 (0xee30, 0x2b01).
+    assert_eq!(
+        run64(0xee30, 0x2b01, DN, qnan64, one64),
+        (DEF_NAN64, 0)
+    );
+    assert_eq!(
+        run64(0xee30, 0x2b01, DN, qnan64_all, one64),
+        (DEF_NAN64, 0)
+    );
+    assert_eq!(
+        run64(0xee30, 0x2b01, DN, qnan64_neg, one64),
+        (DEF_NAN64, 0)
+    );
+    assert_eq!(
+        run64(0xee30, 0x2b01, DN, one64, qnan64),
+        (DEF_NAN64, 0)
+    );
+    assert_eq!(
+        run64(0xee30, 0x2b01, DN, snan64, one64),
+        (DEF_NAN64, IOC)
+    );
+    assert_eq!(
+        run64(0xee30, 0x2b01, DN, snan64_big, one64),
+        (DEF_NAN64, IOC)
+    );
+    assert_eq!(
+        run64(0xee30, 0x2b01, DN, snan64_neg, one64),
+        (DEF_NAN64, IOC)
+    );
+    assert_eq!(
+        run64(0xee30, 0x2b01, DN, inf64, ninf64),
+        (DEF_NAN64, IOC)
+    );
+    assert_eq!(run64(0xee30, 0x2b01, DN, inf64, inf64), (inf64, 0));
+    assert_eq!(
+        run64(0xee30, 0x2b01, DN, one64, two64),
+        (0x4008_0000_0000_0000, 0)
+    );
+    // vsub.f64 (0xee30, 0x2b41).
+    assert_eq!(
+        run64(0xee30, 0x2b41, DN, qnan64, one64),
+        (DEF_NAN64, 0)
+    );
+    assert_eq!(
+        run64(0xee30, 0x2b41, DN, snan64, one64),
+        (DEF_NAN64, IOC)
+    );
+    assert_eq!(
+        run64(0xee30, 0x2b41, DN, inf64, inf64),
+        (DEF_NAN64, IOC)
+    );
+    assert_eq!(run64(0xee30, 0x2b41, DN, inf64, ninf64), (inf64, 0));
+    assert_eq!(
+        run64(0xee30, 0x2b41, DN, one64, two64),
+        (0xbff0_0000_0000_0000, 0)
+    );
+    // vmul.f64 (0xee20, 0x2b01).
+    assert_eq!(
+        run64(0xee20, 0x2b01, DN, qnan64, one64),
+        (DEF_NAN64, 0)
+    );
+    assert_eq!(
+        run64(0xee20, 0x2b01, DN, snan64, one64),
+        (DEF_NAN64, IOC)
+    );
+    assert_eq!(run64(0xee20, 0x2b01, DN, 0, inf64), (DEF_NAN64, IOC));
+    assert_eq!(run64(0xee20, 0x2b01, DN, inf64, 0), (DEF_NAN64, IOC));
+    assert_eq!(run64(0xee20, 0x2b01, DN, inf64, two64), (inf64, 0));
+    // vnmul.f64 (0xee20, 0x2b41): the negated NaN is the positive default.
+    assert_eq!(
+        run64(0xee20, 0x2b41, DN, qnan64, one64),
+        (DEF_NAN64, 0)
+    );
+    assert_eq!(
+        run64(0xee20, 0x2b41, DN, 0, inf64),
+        (DEF_NAN64, IOC)
+    );
+    assert_eq!(
+        run64(0xee20, 0x2b41, DN, one64, inf64),
+        (ninf64, 0)
+    );
+    // vdiv.f64 (0xee80, 0x2b01).
+    assert_eq!(
+        run64(0xee80, 0x2b01, DN, qnan64, one64),
+        (DEF_NAN64, 0)
+    );
+    assert_eq!(
+        run64(0xee80, 0x2b01, DN, one64, qnan64),
+        (DEF_NAN64, 0)
+    );
+    assert_eq!(
+        run64(0xee80, 0x2b01, DN, snan64, one64),
+        (DEF_NAN64, IOC)
+    );
+    assert_eq!(run64(0xee80, 0x2b01, DN, 0, 0), (DEF_NAN64, IOC));
+    assert_eq!(run64(0xee80, 0x2b01, DN, inf64, inf64), (DEF_NAN64, IOC));
+    assert_eq!(run64(0xee80, 0x2b01, DN, one64, 0), (inf64, DZC));
+    assert_eq!(run64(0xee80, 0x2b01, DN, one64, inf64), (0, 0));
+    assert_eq!(run64(0xee80, 0x2b01, DN, 0, inf64), (0, 0));
+    assert_eq!(run64(0xee80, 0x2b01, DN, inf64, one64), (inf64, 0));
+    // vsqrt.f64 (0xeeb1, 0x2bc0).
+    assert_eq!(
+        run64(0xeeb1, 0x2bc0, DN, qnan64, 0),
+        (DEF_NAN64, 0)
+    );
+    assert_eq!(
+        run64(0xeeb1, 0x2bc0, DN, snan64, 0),
+        (DEF_NAN64, IOC)
+    );
+    assert_eq!(
+        run64(0xeeb1, 0x2bc0, DN, 0xbff0_0000_0000_0000, 0),
+        (DEF_NAN64, IOC)
+    );
+    assert_eq!(
+        run64(0xeeb1, 0x2bc0, DN, ninf64, 0),
+        (DEF_NAN64, IOC)
+    );
+    assert_eq!(run64(0xeeb1, 0x2bc0, DN, inf64, 0), (inf64, 0));
+    assert_eq!(run64(0xeeb1, 0x2bc0, DN, 0, 0), (0, 0));
+    assert_eq!(
+        run64(0xeeb1, 0x2bc0, DN, 0x8000_0000_0000_0000, 0),
+        (0x8000_0000_0000_0000, 0)
+    );
+    assert_eq!(run64(0xeeb1, 0x2bc0, DN, one64, 0), (one64, 0));
+    assert_eq!(
+        run64(0xeeb1, 0x2bc0, DN, two64, 0),
+        (0x3ff6_a09e_667f_3bcd, IXC)
+    );
+    // DN=0 controls: a NaN with the same flags.
+    assert!(is_nan64(run64(0xee30, 0x2b01, 0, qnan64, one64).0));
+    assert_eq!(flags64(0xee30, 0x2b01, 0, qnan64, one64), 0);
+    assert!(is_nan64(run64(0xee30, 0x2b01, 0, snan64, one64).0));
+    assert_eq!(flags64(0xee30, 0x2b01, 0, snan64, one64), IOC);
+    assert!(is_nan64(run64(0xee80, 0x2b01, 0, 0, 0).0));
+    assert_eq!(flags64(0xee80, 0x2b01, 0, 0, 0), IOC);
+    // FZ interaction: a NaN divisor at FZ=1 is not tiny, so the quotient
+    // stays a NaN (and DN canonicalizes it); an infinite divisor gives
+    // an exact zero with no spurious UFC.
+    assert_eq!(
+        run64(0xee80, 0x2b01, DN | FZ, one64, qnan64),
+        (DEF_NAN64, 0)
+    );
+    assert_eq!(
+        run64(0xee80, 0x2b01, DN | FZ, one64, snan64),
+        (DEF_NAN64, IOC)
+    );
+    assert_eq!(
+        run64(0xee80, 0x2b01, DN | FZ, one64, inf64),
+        (0, 0)
+    );
+    assert_eq!(
+        run64(0xee80, 0x2b01, DN | FZ, one64, 1),
+        (inf64, DZC | IDC)
+    );
+    assert_eq!(
+        run64(0xeeb1, 0x2bc0, DN | FZ, 0x8000_0000_0000_0001, 0),
+        (0x8000_0000_0000_0000, IDC)
+    );
+    let min_normal64 = 2f64.powi(-1022).to_bits();
+    assert_eq!(
+        run64(0xee20, 0x2b01, DN | FZ, min_normal64, 0.5f64.to_bits()),
+        (0, UFC)
+    );
+    // The destination may be an operand: vadd.f64 d0, d0, d1 is
+    // (0xee30, 0x0b01) and vdiv.f64 d0, d0, d1 is (0xee80, 0x0b01).
+    let run64_alias = |hw1: u16, hw2: u16, seed: u32, a: u64, b: u64| -> (u64, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        for (n, w) in [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]
+            .iter()
+            .enumerate()
+        {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        (
+            u64::from(vm.get_s_bits(0)) | (u64::from(vm.get_s_bits(1)) << 32),
+            vm.get_reg(0) & FLAGS,
+        )
+    };
+    assert_eq!(
+        run64_alias(0xee30, 0x0b01, DN, qnan64, one64),
+        (DEF_NAN64, 0)
+    );
+    assert_eq!(
+        run64_alias(0xee80, 0x0b01, DN, one64, 0),
+        (inf64, DZC)
+    );
+
+    // Multiply-accumulate, f32: vmla/vmls/vnmla/vnmls.f32 s7, s0, s1 are
+    // (0xee40, 0x3a20), (0xee40, 0x3a60), (0xee50, 0x3a60), (0xee50, 0x3a20).
+    let run32_acc =
+        |hw1: u16, hw2: u16, seed: u32, acc: u32, a: u32, b: u32| -> (u32, u32, u32, u32) {
+            let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+                .iter()
+                .flat_map(|h| h.to_le_bytes())
+                .collect();
+            let abi = HostAbi::default();
+            let mut vm = Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi)
+                .expect("build vm");
+            vm.set_reg(1, seed);
+            vm.set_s(7, f32::from_bits(acc));
+            vm.set_s(0, f32::from_bits(a));
+            vm.set_s(1, f32::from_bits(b));
+            vm.call(BASE).expect("run");
+            (
+                vm.get_s_bits(7),
+                vm.get_reg(0) & FLAGS,
+                vm.get_s_bits(0),
+                vm.get_s_bits(1),
+            )
+        };
+    // A NaN in any of the three operands gives the default NaN.
+    assert_eq!(
+        run32_acc(0xee40, 0x3a20, DN, qnan, one, one),
+        (DEF_NAN32, 0, one, one)
+    );
+    assert_eq!(
+        run32_acc(0xee40, 0x3a20, DN, one, qnan, one),
+        (DEF_NAN32, 0, qnan, one)
+    );
+    assert_eq!(
+        run32_acc(0xee40, 0x3a20, DN, one, one, qnan),
+        (DEF_NAN32, 0, one, qnan)
+    );
+    assert_eq!(
+        run32_acc(0xee40, 0x3a20, DN, snan, one, one),
+        (DEF_NAN32, IOC, one, one)
+    );
+    assert_eq!(
+        run32_acc(0xee40, 0x3a20, DN, one, snan, one),
+        (DEF_NAN32, IOC, snan, one)
+    );
+    assert_eq!(
+        run32_acc(0xee40, 0x3a20, DN, one, one, snan),
+        (DEF_NAN32, IOC, one, snan)
+    );
+    // An invalid product (0 * inf) and an invalid accumulate step
+    // (infinite accumulator against an opposite-sign infinite product)
+    // both give the default NaN with IOC.
+    assert_eq!(
+        run32_acc(0xee40, 0x3a20, DN, one, 0, inf),
+        (DEF_NAN32, IOC, 0, inf)
+    );
+    assert_eq!(
+        run32_acc(0xee40, 0x3a20, DN, inf, ninf, one),
+        (DEF_NAN32, IOC, ninf, one)
+    );
+    assert_eq!(
+        run32_acc(0xee40, 0x3a60, DN, inf, inf, one),
+        (DEF_NAN32, IOC, inf, one)
+    );
+    // A same-sign infinite accumulate is an infinity. An infinite
+    // product from an infinite operand is not overflow, so no OFC/IXC;
+    // a finite product overflowing to infinity raises OFC|IXC.
+    assert_eq!(
+        run32_acc(0xee40, 0x3a20, DN, inf, one, inf),
+        (inf, 0, one, inf)
+    );
+    assert_eq!(
+        run32_acc(0xee40, 0x3a20, DN, inf, f32::MAX.to_bits(), two),
+        (inf, OFC | IXC, f32::MAX.to_bits(), two)
+    );
+    assert_eq!(
+        run32_acc(0xee40, 0x3a20, DN, one, f32::MAX.to_bits(), two),
+        (inf, OFC | IXC, f32::MAX.to_bits(), two)
+    );
+    assert_eq!(
+        run32_acc(0xee40, 0x3a20, DN, one, one, one),
+        (two, 0, one, one)
+    );
+    assert_eq!(
+        run32_acc(0xee40, 0x3a60, DN, one, one, one),
+        (0, 0, one, one)
+    );
+    assert_eq!(
+        run32_acc(0xee50, 0x3a20, DN, one, one, one),
+        (0, 0, one, one)
+    );
+    assert_eq!(
+        run32_acc(0xee50, 0x3a60, DN, one, one, one),
+        (0xC000_0000, 0, one, one)
+    );
+    // DN=0 control: a NaN accumulator gives a NaN with no flags.
+    assert!(is_nan32(run32_acc(0xee40, 0x3a20, 0, qnan, one, one).0));
+    // FZ interaction: a flushed subnormal accumulator or product operand
+    // keeps the sum finite, and a tiny product still flushes with UFC.
+    assert_eq!(
+        run32_acc(0xee40, 0x3a20, DN | FZ, 1, one, one),
+        (one, IDC, one, one)
+    );
+    assert_eq!(
+        run32_acc(0xee40, 0x3a20, DN | FZ, one, 1, inf),
+        (DEF_NAN32, IOC | IDC, 1, inf)
+    );
+    assert_eq!(
+        run32_acc(0xee40, 0x3a20, DN | FZ, 0, min_normal, 0.5f32.to_bits()),
+        (0, UFC, min_normal, 0.5f32.to_bits())
+    );
+    // The destination may be an operand: vmla.f32 s0, s0, s1 is
+    // (0xee00, 0x0a20): the accumulator is also a product operand, so a
+    // NaN there poisons both steps and the default NaN lands in s0.
+    assert_eq!(
+        run32_alias(0xee00, 0x0a20, DN, qnan, one),
+        (DEF_NAN32, one, 0)
+    );
+
+    // Multiply-accumulate, f64: vmla/vmls/vnmla/vnmls.f64 d2, d0, d1 are
+    // (0xee00, 0x2b01), (0xee00, 0x2b41), (0xee10, 0x2b41), (0xee10, 0x2b01).
+    let run64_acc =
+        |hw1: u16, hw2: u16, seed: u32, acc: u64, a: u64, b: u64| -> (u64, u32) {
+            let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+                .iter()
+                .flat_map(|h| h.to_le_bytes())
+                .collect();
+            let abi = HostAbi::default();
+            let mut vm = Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi)
+                .expect("build vm");
+            vm.set_reg(1, seed);
+            for (n, w) in [
+                a as u32,
+                (a >> 32) as u32,
+                b as u32,
+                (b >> 32) as u32,
+                acc as u32,
+                (acc >> 32) as u32,
+            ]
+            .iter()
+            .enumerate()
+            {
+                vm.set_s(n as u8, f32::from_bits(*w));
+            }
+            vm.call(BASE).expect("run");
+            (
+                u64::from(vm.get_s_bits(4)) | (u64::from(vm.get_s_bits(5)) << 32),
+                vm.get_reg(0) & FLAGS,
+            )
+        };
+    assert_eq!(
+        run64_acc(0xee00, 0x2b01, DN, qnan64, one64, one64),
+        (DEF_NAN64, 0)
+    );
+    assert_eq!(
+        run64_acc(0xee00, 0x2b01, DN, one64, qnan64, one64),
+        (DEF_NAN64, 0)
+    );
+    assert_eq!(
+        run64_acc(0xee00, 0x2b01, DN, snan64, one64, one64),
+        (DEF_NAN64, IOC)
+    );
+    assert_eq!(
+        run64_acc(0xee00, 0x2b01, DN, one64, 0, inf64),
+        (DEF_NAN64, IOC)
+    );
+    assert_eq!(
+        run64_acc(0xee00, 0x2b01, DN, inf64, ninf64, one64),
+        (DEF_NAN64, IOC)
+    );
+    assert_eq!(
+        run64_acc(0xee00, 0x2b41, DN, inf64, inf64, one64),
+        (DEF_NAN64, IOC)
+    );
+    assert_eq!(
+        run64_acc(0xee00, 0x2b01, DN, one64, one64, one64),
+        (two64, 0)
+    );
+    assert_eq!(
+        run64_acc(0xee10, 0x2b41, DN, one64, one64, one64),
+        (0xc000_0000_0000_0000, 0)
+    );
+    assert!(is_nan64(run64_acc(0xee00, 0x2b01, 0, qnan64, one64, one64).0));
+    assert_eq!(
+        run64_acc(0xee00, 0x2b01, DN | FZ, 1, one64, one64),
+        (one64, IDC)
+    );
+    assert_eq!(
+        run64_acc(0xee00, 0x2b01, DN | FZ, 0, min_normal64, 0.5f64.to_bits()),
+        (0, UFC)
+    );
+    // The destination may be an operand: vmla.f64 d0, d0, d1 is
+    // (0xee00, 0x0b01).
+    assert_eq!(
+        run64_alias(0xee00, 0x0b01, DN, qnan64, one64),
+        (DEF_NAN64, 0)
+    );
+}
+
+#[test]
 fn fpscr_flush_to_zero_convert() {
     const IOC: u32 = 1;
     const OFC: u32 = 1 << 2;
