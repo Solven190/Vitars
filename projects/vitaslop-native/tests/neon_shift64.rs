@@ -3481,3 +3481,358 @@ fn fpscr_flush_to_zero_mulacc() {
         (one64, IXC)
     );
 }
+
+#[test]
+fn fpscr_flush_to_zero_convert() {
+    const IOC: u32 = 1;
+    const OFC: u32 = 1 << 2;
+    const UFC: u32 = 1 << 3;
+    const IXC: u32 = 1 << 4;
+    const IDC: u32 = 1 << 7;
+    const FZ: u32 = 1 << 24;
+    const FLAGS: u32 = IOC | OFC | UFC | IXC | IDC;
+    // Run `vmsr fpscr, r1` (seed), one f32-source conversion writing s7,
+    // `vmrs r0, fpscr`. Returns (s7 bits, fpscr, s0 bits): the last pins
+    // that a flushed source register keeps its subnormal bits.
+    let run32 = |hw1: u16, hw2: u16, seed: u32, a: u32| -> (u32, u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(7), vm.get_reg(0) & FLAGS, vm.get_s_bits(0))
+    };
+    // f32-source conversion widening to d2: (d2 low, d2 high, fpscr, s0).
+    let run32to64 = |hw1: u16, hw2: u16, seed: u32, a: u32| -> (u32, u32, u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.call(BASE).expect("run");
+        (
+            vm.get_s_bits(4),
+            vm.get_s_bits(5),
+            vm.get_reg(0) & FLAGS,
+            vm.get_s_bits(0),
+        )
+    };
+    // f64-source conversion from d0 writing s7: (s7 bits, fpscr, s0, s1).
+    let run64 = |hw1: u16, hw2: u16, seed: u32, a: u64| -> (u32, u32, u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a as u32));
+        vm.set_s(1, f32::from_bits((a >> 32) as u32));
+        vm.call(BASE).expect("run");
+        (
+            vm.get_s_bits(7),
+            vm.get_reg(0) & FLAGS,
+            vm.get_s_bits(0),
+            vm.get_s_bits(1),
+        )
+    };
+    // Integer-source conversion widening to d2: (d2 low, d2 high, fpscr).
+    let runint64 = |hw1: u16, hw2: u16, seed: u32, a: u32| -> (u32, u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(4), vm.get_s_bits(5), vm.get_reg(0) & FLAGS)
+    };
+    // Aliasing: seed FZ, s0 = a, s1 = b, one conversion, (s0, s1, fpscr).
+    let run32_alias = |hw1: u16, hw2: u16, a: u32, b: u32| -> (u32, u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, FZ);
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(0), vm.get_s_bits(1), vm.get_reg(0) & FLAGS)
+    };
+    // f64 aliasing: seed FZ, d0 = (s1, s0), one conversion, (s0, s1, fpscr).
+    let run64_alias = |hw1: u16, hw2: u16, lo: u32, hi: u32| -> (u32, u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, FZ);
+        vm.set_s(0, f32::from_bits(lo));
+        vm.set_s(1, f32::from_bits(hi));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(0), vm.get_s_bits(1), vm.get_reg(0) & FLAGS)
+    };
+    let one = 1.0f32.to_bits();
+    let inf = f32::INFINITY.to_bits();
+    // vcvt.s32.f32 s7, s0 (0xeefd, 0x3ac0): a flushed subnormal converts to
+    // 0 with IDC and no IXC; without FZ the same value converts to 0 with
+    // IXC (the fraction is discarded), which is the discriminator.
+    assert_eq!(run32(0xeefd, 0x3ac0, FZ, 1), (0, IDC, 1));
+    assert_eq!(run32(0xeefd, 0x3ac0, FZ, 0x8000_0001), (0, IDC, 0x8000_0001));
+    assert_eq!(run32(0xeefd, 0x3ac0, FZ, 0x007f_ffff), (0, IDC, 0x007f_ffff));
+    assert_eq!(run32(0xeefd, 0x3ac0, FZ, 1.5f32.to_bits()), (1, IXC, 1.5f32.to_bits()));
+    assert_eq!(
+        run32(0xeefd, 0x3ac0, FZ, 2_147_483_648.0f32.to_bits()),
+        (0x7fff_ffff, IOC, 2_147_483_648.0f32.to_bits())
+    );
+    assert_eq!(run32(0xeefd, 0x3ac0, FZ, (-0.5f32).to_bits()), (0, IXC, (-0.5f32).to_bits()));
+    assert_eq!(run32(0xeefd, 0x3ac0, 0, 1), (0, IXC, 1));
+    assert_eq!(run32(0xeefd, 0x3ac0, 0, 0x8000_0001), (0, IXC, 0x8000_0001));
+    // vcvt.u32.f32 s7, s0 (0xeefc, 0x3ac0): a flushed negative subnormal
+    // is -0, not a negative value, so no IOC; without FZ it is IXC.
+    assert_eq!(run32(0xeefc, 0x3ac0, FZ, 1), (0, IDC, 1));
+    assert_eq!(run32(0xeefc, 0x3ac0, FZ, 0x8000_0001), (0, IDC, 0x8000_0001));
+    assert_eq!(run32(0xeefc, 0x3ac0, FZ, (-0.5f32).to_bits()), (0, IXC, (-0.5f32).to_bits()));
+    assert_eq!(run32(0xeefc, 0x3ac0, FZ, (-1.0f32).to_bits()), (0, IOC, (-1.0f32).to_bits()));
+    assert_eq!(run32(0xeefc, 0x3ac0, 0, 1), (0, IXC, 1));
+    // vcvt.f32.s32 / vcvt.f32.u32 s7, s0 (0xeef8, 0x3ac0 / 0x3a40): the
+    // input is an integer, so FZ changes nothing and raises nothing new.
+    assert_eq!(
+        run32(0xeef8, 0x3ac0, FZ, 16_777_217),
+        (16_777_216.0f32.to_bits(), IXC, 16_777_217)
+    );
+    assert_eq!(run32(0xeef8, 0x3ac0, FZ, 1), (one, 0, 1));
+    assert_eq!(
+        run32(0xeef8, 0x3a40, FZ, u32::MAX),
+        (4_294_967_296.0f32.to_bits(), IXC, u32::MAX)
+    );
+    // vcvt.f64.f32 d2, s0 (0xeeb7, 0x2ac0): a flushed subnormal widens to
+    // a signed zero with IDC; widening itself is exact and raises nothing.
+    assert_eq!(run32to64(0xeeb7, 0x2ac0, FZ, 1), (0, 0, IDC, 1));
+    assert_eq!(
+        run32to64(0xeeb7, 0x2ac0, FZ, 0x8000_0001),
+        (0, 0x8000_0000, IDC, 0x8000_0001)
+    );
+    assert_eq!(
+        run32to64(0xeeb7, 0x2ac0, FZ, 0x7f80_0001),
+        (0x2000_0000, 0x7ff8_0000, IOC, 0x7f80_0001)
+    );
+    assert_eq!(
+        run32to64(0xeeb7, 0x2ac0, FZ, 1.1f32.to_bits()),
+        (0xa000_0000, 0x3ff1_9999, 0, 1.1f32.to_bits())
+    );
+    // Without FZ the subnormal survives the widening exactly (2^-149).
+    assert_eq!(
+        run32to64(0xeeb7, 0x2ac0, 0, 1),
+        (0, 0x36a0_0000, 0, 1)
+    );
+    // vcvt.s32.f64 s7, d0 (0xeefd, 0x3bc0) and vcvt.u32.f64 (0xeefc, 0x3bc0):
+    // the f64 twins of the f32 int conversions, with the same flush rule.
+    assert_eq!(run64(0xeefd, 0x3bc0, FZ, 1), (0, IDC, 1, 0));
+    assert_eq!(
+        run64(0xeefd, 0x3bc0, FZ, 0x8000_0000_0000_0001),
+        (0, IDC, 1, 0x8000_0000)
+    );
+    assert_eq!(
+        run64(0xeefd, 0x3bc0, FZ, 2_147_483_648.0f64.to_bits()),
+        (0x7fff_ffff, IOC, 0, 0x41e0_0000)
+    );
+    assert_eq!(run64(0xeefd, 0x3bc0, FZ, 1.5f64.to_bits()), (1, IXC, 0, 0x3ff8_0000));
+    assert_eq!(run64(0xeefd, 0x3bc0, 0, 1), (0, IXC, 1, 0));
+    assert_eq!(
+        run64(0xeefd, 0x3bc0, FZ, (-0.5f64).to_bits()),
+        (0, IXC, 0, 0xbfe0_0000)
+    );
+    assert_eq!(run64(0xeefc, 0x3bc0, FZ, 1), (0, IDC, 1, 0));
+    assert_eq!(
+        run64(0xeefc, 0x3bc0, FZ, 0x8000_0000_0000_0001),
+        (0, IDC, 1, 0x8000_0000)
+    );
+    assert_eq!(run64(0xeefc, 0x3bc0, FZ, (-1.0f64).to_bits()), (0, IOC, 0, 0xbff0_0000));
+    assert_eq!(run64(0xeefc, 0x3bc0, 0, 1), (0, IXC, 1, 0));
+    // vcvt.f32.f64 s7, d0 (0xeef7, 0x3bc0): the narrowing. An exact-tiny
+    // value flushes with UFC and no IXC; so does an inexact-tiny one, and
+    // the IXC a non-FZ run raises is suppressed. A subnormal f64 input
+    // flushes first (IDC), so its result is an exact zero with no UFC.
+    let below_min = (f32::MIN_POSITIVE as f64) * (1.0 - f64::EPSILON);
+    assert_eq!(
+        run64(0xeef7, 0x3bc0, FZ, (2f64.powi(-127)).to_bits()),
+        (0, UFC, 0, 0x3800_0000)
+    );
+    assert_eq!(
+        run64(0xeef7, 0x3bc0, FZ, (-2f64.powi(-127)).to_bits()),
+        (0x8000_0000, UFC, 0, 0xb800_0000)
+    );
+    assert_eq!(
+        run64(0xeef7, 0x3bc0, FZ, below_min.to_bits()),
+        (0, UFC, 0xffff_fffe, 0x380f_ffff)
+    );
+    assert_eq!(run64(0xeef7, 0x3bc0, FZ, 1e-50f64.to_bits()), (0, UFC, 0x4ad4_b81f, 0x358d_ee7a));
+    assert_eq!(run64(0xeef7, 0x3bc0, FZ, 1), (0, IDC, 1, 0));
+    assert_eq!(
+        run64(0xeef7, 0x3bc0, FZ, 0x8000_0000_0000_0001),
+        (0x8000_0000, IDC, 1, 0x8000_0000)
+    );
+    assert_eq!(
+        run64(0xeef7, 0x3bc0, FZ, (f32::MIN_POSITIVE as f64).to_bits()),
+        (0x0080_0000, 0, 0, 0x3810_0000)
+    );
+    assert_eq!(
+        run64(0xeef7, 0x3bc0, FZ, 1e300f64.to_bits()),
+        (inf, OFC | IXC, 0x8800_759c, 0x7e37_e43c)
+    );
+    assert_eq!(
+        run64(0xeef7, 0x3bc0, FZ, 1.1f64.to_bits()),
+        (1.1f32.to_bits(), IXC, 0x9999_999a, 0x3ff1_9999)
+    );
+    assert_eq!(
+        run64(0xeef7, 0x3bc0, FZ, 1.5f64.to_bits()),
+        (1.5f32.to_bits(), 0, 0, 0x3ff8_0000)
+    );
+    assert_eq!(
+        run64(0xeef7, 0x3bc0, FZ, 0x7ff0_0000_0000_0001),
+        (0x7fc0_0000, IOC, 1, 0x7ff0_0000)
+    );
+    assert_eq!(
+        run64(0xeef7, 0x3bc0, FZ, 0x7ff8_0000_0000_0000),
+        (0x7fc0_0000, 0, 0, 0x7ff8_0000)
+    );
+    assert_eq!(
+        run64(0xeef7, 0x3bc0, FZ, f64::INFINITY.to_bits()),
+        (inf, 0, 0, 0x7ff0_0000)
+    );
+    assert_eq!(
+        run64(0xeef7, 0x3bc0, FZ, (-0.0f64).to_bits()),
+        (0x8000_0000, 0, 0, 0x8000_0000)
+    );
+    assert_eq!(
+        run64(
+            0xeef7,
+            0x3bc0,
+            FZ,
+            (f32::from_bits(0x007f_ffff) as f64).to_bits()
+        ),
+        (0, UFC, 0xc000_0000, 0x380f_ffff)
+    );
+    // FZ=0 controls for the narrowing: exact-tiny survives with no flags,
+    // inexact-tiny raises UFC|IXC, and a subnormal input demotes to zero
+    // with UFC|IXC (tiny before rounding and inexact).
+    assert_eq!(
+        run64(0xeef7, 0x3bc0, 0, (2f64.powi(-127)).to_bits()),
+        (0x0040_0000, 0, 0, 0x3800_0000)
+    );
+    assert_eq!(
+        run64(0xeef7, 0x3bc0, 0, below_min.to_bits()),
+        (0x0080_0000, UFC | IXC, 0xffff_fffe, 0x380f_ffff)
+    );
+    assert_eq!(
+        run64(0xeef7, 0x3bc0, 0, 1e-50f64.to_bits()),
+        (0, UFC | IXC, 0x4ad4_b81f, 0x358d_ee7a)
+    );
+    assert_eq!(run64(0xeef7, 0x3bc0, 0, 1), (0, UFC | IXC, 1, 0));
+    assert_eq!(
+        run64(
+            0xeef7,
+            0x3bc0,
+            0,
+            (f32::from_bits(0x007f_ffff) as f64).to_bits()
+        ),
+        (0x007f_ffff, 0, 0xc000_0000, 0x380f_ffff)
+    );
+    // vcvt.f64.s32 / vcvt.f64.u32 d2, s0 (0xeeb8, 0x2bc0 / 0x2b00): the
+    // integer input is never flushed and the conversion is always exact.
+    assert_eq!(runint64(0xeeb8, 0x2bc0, FZ, 3), (0, 0x4008_0000, 0));
+    assert_eq!(
+        runint64(0xeeb8, 0x2bc0, FZ, (-2i32) as u32),
+        (0, 0xc000_0000, 0)
+    );
+    assert_eq!(
+        runint64(0xeeb8, 0x2b40, FZ, u32::MAX),
+        (0xffe0_0000, 0x41ef_ffff, 0)
+    );
+    // Aliasing: the destination may be the source. vcvt.s32.f32 s0, s0 is
+    // (0xeebd, 0x0ac0) and s1, s1 is (0xeefd, 0x0ae0); the flushed result
+    // lands in the destination and the restore must not overwrite it.
+    assert_eq!(run32_alias(0xeebd, 0x0ac0, 1, 0), (0, 0, IDC));
+    assert_eq!(run32_alias(0xeefd, 0x0ae0, 0, 1), (0, 0, IDC));
+    assert_eq!(run32_alias(0xeebd, 0x0ae0, 0, 1), (0, 1, IDC));
+    // vcvt.s32.f64 s0, d0 is (0xeebd, 0x0bc0) and s1, d0 is (0xeefd,
+    // 0x0b80): s0/s1 are the halves of d0, so restoring d0 after the
+    // conversion would overwrite the integer result.
+    assert_eq!(run64_alias(0xeebd, 0x0bc0, 1, 0), (0, 0, IDC));
+    assert_eq!(run64_alias(0xeefd, 0x0bc0, 1, 0x8000_0000), (1, 0, IDC));
+    // The other half of the source double is untouched by the
+    // conversion and keeps its bits: s0, d0 with d0 = -2^-1074 leaves
+    // s1 = 0x80000000 (the flushed high half is restored, not the
+    // result in s0).
+    assert_eq!(
+        run64_alias(0xeebd, 0x0bc0, 1, 0x8000_0000),
+        (0, 0x8000_0000, IDC)
+    );
+    // vcvt.f64.f32 d0, s0 is (0xeeb7, 0x0ac0) and d0, s1 is (0xeeb7,
+    // 0x0ae0): the source is a half of the destination double, so
+    // restoring it would corrupt the widened zero.
+    assert_eq!(run64_alias(0xeeb7, 0x0ac0, 1, 0), (0, 0, IDC));
+    assert_eq!(run64_alias(0xeeb7, 0x0ae0, 0, 1), (0, 0, IDC));
+    // vcvt.f32.f64 s0, d0 is (0xeeb7, 0x0bc0) and s1, d0 is (0xeef7,
+    // 0x0b80): the destination is a half of the source double, so
+    // restoring the double would overwrite the narrowed result.
+    assert_eq!(run64_alias(0xeeb7, 0x0bc0, 1, 0), (0, 0, IDC));
+    assert_eq!(
+        run64_alias(0xeef7, 0x0bc0, 0, 0x3800_0000),
+        (0, 0, UFC)
+    );
+    // The other half of the source double keeps its bits here too:
+    // s0, d0 with d0 = 2^-127 leaves s1 = 0x38000000.
+    assert_eq!(
+        run64_alias(0xeeb7, 0x0bc0, 0, 0x3800_0000),
+        (0, 0x3800_0000, UFC)
+    );
+    // Half-precision conversions: FZ has no effect on them (the control
+    // is FZ16, ARMv8-only), so a subnormal half widens exactly with no
+    // IDC, and a value that is a subnormal half survives the narrowing.
+    // vcvtb.f32.f16 s7, s0 (0xeef2, 0x3a40): 0x0001 -> 2^-24.
+    assert_eq!(run32(0xeef2, 0x3a40, FZ, 1), (0x3380_0000, 0, 1));
+    assert_eq!(run32(0xeef2, 0x3a40, 0, 1), (0x3380_0000, 0, 1));
+    // vcvtb.f16.f32 s7, s0 (0xeef3, 0x3a40): 2^-24 -> 0x0001 in the low
+    // half of s7.
+    let half32 = |hw1: u16, hw2: u16, seed: u32, a: u32| -> (u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(7) & 0xffff, vm.get_reg(0) & FLAGS)
+    };
+    assert_eq!(
+        half32(0xeef3, 0x3a40, FZ, (2f32.powi(-24)).to_bits()),
+        (0x0001, 0)
+    );
+    assert_eq!(
+        half32(0xeef3, 0x3a40, 0, (2f32.powi(-24)).to_bits()),
+        (0x0001, 0)
+    );
+}

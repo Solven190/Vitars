@@ -5994,9 +5994,13 @@ fn fbinop64(op: crate::ir::FBinOp) -> W<'static> {
 // is also the destination. `vabs`/`vneg`/`vmov` are not floating-point
 // operations and never flush. Multiply-accumulate flushes in two steps:
 // the product flushes between the steps and the accumulate sum flushes
-// after it, so it has its own tiny flag (`L_FZ_TINY_ACC`). The
-// conversions are a separate batch: their flag calls do not set either
-// tiny flag, so no arm reads them for them.
+// after it, so it has its own tiny flag (`L_FZ_TINY_ACC`). Conversions
+// flush their float input the same way; only the f64-to-f32 narrowing
+// has a result that can be tiny, so only it sets `L_FZ_TINY` (an
+// exact-tiny value flushes too, not just an inexact-tiny one, because
+// the exact result of a demotion is the f64 value itself). Integer
+// inputs never flush, and half-precision conversions are governed by
+// FZ16, not FZ, so FZ has no effect on them.
 
 /// Push FPSCR.FZ as 0/1.
 fn emit_fz_bit(f: &mut Body) {
@@ -6085,6 +6089,25 @@ fn emit_fz_restore_d64(f: &mut Body, n: u8, save: u32) {
     f.instruction(&W::If(BlockType::Empty));
     f.instruction(&W::LocalGet(save));
     set_d_bits(f, n);
+    f.instruction(&W::End);
+}
+
+/// Restore one half of D`n` from `save` when FZ is set: the low half
+/// (S`2n`) when `high` is false, the high half (S`2n+1`) when true. For
+/// a conversion whose destination is the other half of its source
+/// double, where a whole-double restore would overwrite the result and
+/// skipping the restore would leave the other half flushed.
+fn emit_fz_restore_d64_half(f: &mut Body, n: u8, save: u32, high: bool) {
+    let s = 2 * n + u8::from(high);
+    emit_fz_bit(f);
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::LocalGet(save));
+    if high {
+        f.instruction(&W::I64Const(32));
+        f.instruction(&W::I64ShrU);
+    }
+    f.instruction(&W::I32WrapI64);
+    f.instruction(&W::GlobalSet(abi::vfp_s_global(s)));
     f.instruction(&W::End);
 }
 
@@ -6181,6 +6204,32 @@ fn emit_fz_guarded_ixc2(f: &mut Body, tiny_a: u32, tiny_b: u32, emit_ixc: impl F
 fn emit_fz_flush_ufc(f: &mut Body, tiny: u32) {
     f.instruction(&W::LocalGet(tiny));
     emit_cumulative_or(f, 3);
+}
+
+/// Whether S`s` is one of the two halves of D`d`: only low-bank doubles
+/// overlap the S registers, so a restore of D`d` after a conversion that
+/// wrote S`s` would overwrite the result when the two overlap.
+fn s_aliases_d(s: u8, d: u8) -> bool {
+    (d as u16) < 16 && ((s as u16) == 2 * (d as u16) || (s as u16) == 2 * (d as u16) + 1)
+}
+
+/// Set `L_FZ_TINY` when FZ is set and the f64 in D`n` is tiny before
+/// rounding to f32: nonzero and below the f32 minimum normal. The exact
+/// result of a demotion is the f64 value itself, so this catches exact-tiny
+/// values too, unlike the inexact-tiny UFC predicate in the demote arm.
+fn emit_fz_tiny_demote64(f: &mut Body, n: u8) {
+    emit_fz_bit(f);
+    get_d_f64(f, n);
+    f.instruction(&W::F64Abs);
+    f.instruction(&W::F64Const(0.0f64.into()));
+    f.instruction(&W::F64Gt);
+    get_d_f64(f, n);
+    f.instruction(&W::F64Abs);
+    f.instruction(&W::F64Const((f32::MIN_POSITIVE as f64).into()));
+    f.instruction(&W::F64Lt);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32And);
+    f.instruction(&W::LocalSet(L_FZ_TINY));
 }
 
 /// Push whether S`n` is nonzero.
@@ -6371,13 +6420,22 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(&W::GlobalSet(abi::fpscr_rest_global()));
         }
         CvtToInt { rd, rm, signed } => {
+            // A subnormal input flushes to a signed zero (IDC); the flags
+            // are judged on the flushed input, so a flushed value converts
+            // to 0 with no IOC and no IXC.
+            emit_fz_flush_s32(f, *rm, Some(L_FZ_S0));
             emit_cvt_int_flags32(f, *rm, *signed);
             // Round toward zero, saturating (matches ARM vcvt.{s,u}32.f32).
             get_s_f32(f, *rm);
             f.instruction(if *signed { &W::I32TruncSatF32S } else { &W::I32TruncSatF32U });
             f.instruction(&W::GlobalSet(abi::vfp_s_global(*rd)));
+            if *rd != *rm {
+                emit_fz_restore_s32(f, *rm, L_FZ_S0);
+            }
         }
         CvtFromInt { rd, rm, signed } => {
+            // No flush: the input is an integer, and the smallest nonzero
+            // result (1.0) is never tiny, so FZ changes nothing here.
             // Inexact when the integer is not representable in f32.
             f.instruction(&W::GlobalGet(abi::vfp_s_global(*rm)));
             f.instruction(if *signed { &W::F32ConvertI32S } else { &W::F32ConvertI32U });
@@ -6488,39 +6546,69 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             }
         }
         CvtF64FromInt { d, s, signed } => {
+            // No flush: the input is an integer and the conversion to f64
+            // is always exact.
             f.instruction(&W::GlobalGet(abi::vfp_s_global(*s)));
             f.instruction(if *signed { &W::F64ConvertI32S } else { &W::F64ConvertI32U });
             set_d_f64(f, *d);
         }
         CvtIntFromF64 { s, d, signed } => {
+            // A subnormal input flushes to a signed zero (IDC); the flags
+            // are judged on the flushed input, as in `CvtToInt`.
+            emit_fz_flush_d64(f, *d, Some(L_FZ_D0));
             emit_cvt_int_flags64(f, *d, *signed);
             get_d_f64(f, *d);
             f.instruction(if *signed { &W::I32TruncSatF64S } else { &W::I32TruncSatF64U });
             f.instruction(&W::GlobalSet(abi::vfp_s_global(*s)));
+            // The result lives in S`s`; a whole-double restore of D`d`
+            // would overwrite it when the two overlap, but the other
+            // half of D`d` is untouched by the conversion and keeps its
+            // bits, so only that half is restored.
+            if s_aliases_d(*s, *d) {
+                emit_fz_restore_d64_half(f, *d, L_FZ_D0, *s == 2 * *d);
+            } else {
+                emit_fz_restore_d64(f, *d, L_FZ_D0);
+            }
         }
         CvtF64FromF32 { d, s } => {
+            // A subnormal f32 input flushes to a signed zero (IDC);
+            // widening is exact, so no other flag can fire.
+            emit_fz_flush_s32(f, *s, Some(L_FZ_S0));
             emit_snan32(f, *s);
             emit_ioc_or(f);
             get_s_f32(f, *s);
             f.instruction(&W::F64PromoteF32);
             set_d_f64(f, *d);
+            // The result lives in D`d`; restoring S`s` would overwrite
+            // one of its halves when the two overlap.
+            if !s_aliases_d(*s, *d) {
+                emit_fz_restore_s32(f, *s, L_FZ_S0);
+            }
         }
         CvtF32FromF64 { s, d } => {
+            // A subnormal f64 input flushes to a signed zero (IDC); the
+            // other flags are judged on the flushed input. A result tiny
+            // before rounding flushes with UFC and never IXC.
+            emit_fz_flush_d64(f, *d, Some(L_FZ_D0));
+            emit_fz_tiny_demote64(f, *d);
             emit_snan64(f, *d);
             emit_ioc_or(f);
-            // Inexact when a finite operand does not survive the demotion.
-            get_d_bits(f, *d);
-            f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
-            f.instruction(&W::I64And);
-            f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
-            f.instruction(&W::I64LtU);
-            get_d_f64(f, *d);
-            f.instruction(&W::F32DemoteF64);
-            f.instruction(&W::F64PromoteF32);
-            get_d_f64(f, *d);
-            f.instruction(&W::F64Ne);
-            f.instruction(&W::I32And);
-            emit_ixc_or(f);
+            // Inexact when a finite operand does not survive the demotion,
+            // unless the result flushed (see `emit_fz_guarded_ixc`).
+            emit_fz_guarded_ixc(f, L_FZ_TINY, |f| {
+                get_d_bits(f, *d);
+                f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+                f.instruction(&W::I64And);
+                f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+                f.instruction(&W::I64LtU);
+                get_d_f64(f, *d);
+                f.instruction(&W::F32DemoteF64);
+                f.instruction(&W::F64PromoteF32);
+                get_d_f64(f, *d);
+                f.instruction(&W::F64Ne);
+                f.instruction(&W::I32And);
+                emit_ixc_or(f);
+            });
             // Overflow when a finite operand demotes to infinity.
             get_d_bits(f, *d);
             f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
@@ -6548,13 +6636,27 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(&W::F64Ne);
             f.instruction(&W::I32And);
             emit_cumulative_or(f, 3);
+            // A flushed result raises UFC whether or not it is inexact.
+            emit_fz_flush_ufc(f, L_FZ_TINY);
             get_d_f64(f, *d);
             f.instruction(&W::F32DemoteF64);
             set_s_f32(f, *s);
+            emit_fz_flush_result_s32(f, *s, L_FZ_TINY);
+            // The result lives in S`s`; a whole-double restore of D`d`
+            // would overwrite it when the two overlap, but the other
+            // half of D`d` is untouched by the conversion and keeps its
+            // bits, so only that half is restored.
+            if s_aliases_d(*s, *d) {
+                emit_fz_restore_d64_half(f, *d, L_FZ_D0, *s == 2 * *d);
+            } else {
+                emit_fz_restore_d64(f, *d, L_FZ_D0);
+            }
         }
         CvtF32FromHalf { sd, sm, top } => {
             // IEEE f16 -> f32, branchless (Giesen): scale the exponent/mantissa bits by
             // a float multiply, force the exponent for inf/NaN, then splice the sign.
+            // FZ has no effect on half-precision calculations (FPSCR.FZ governs f32/f64
+            // only; the half-precision control FZ16 is ARMv8-only), so no flush here.
             // Magic 0x7780_0000 = 2^112 (the f16->f32 exponent bias difference); the
             // inf/NaN threshold 0x4780_0000 = 65536.0.
             const MAGIC: i32 = 0x7780_0000u32 as i32;
@@ -6604,7 +6706,8 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
         CvtHalfFromF32 { sd, sm, top } => {
             // f32 -> f16 (RNE) into ONE 16-bit half of S`sd`; the other half is kept, as the
             // architecture specifies for `vcvtb`/`vcvtt`. The rounding is the vector
-            // narrow's own, on a splat, so scalar and NEON cannot disagree.
+            // narrow's own, on a splat, so scalar and NEON cannot disagree. FZ has no
+            // effect on half-precision calculations (see `CvtF32FromHalf`), so no flush here.
             f.instruction(&W::GlobalGet(abi::vfp_s_global(*sm)));
             f.instruction(&W::I32x4Splat);
             f32x4_to_f16_lanes(f);
