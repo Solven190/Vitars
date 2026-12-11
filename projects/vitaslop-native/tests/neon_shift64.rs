@@ -2738,3 +2738,74 @@ fn neon_pairlong_s32_u32() {
         0
     );
 }
+
+/// True when the transpiler refuses to build a VM for one Thumb NEON
+/// instruction (the whole block fails at build time, it does not trap at run).
+fn neon_refused(hw1: u16, hw2: u16) -> bool {
+    let code: Vec<u8> = [hw1, hw2, 0x4770]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+    let abi = HostAbi::default();
+    Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).is_err()
+}
+
+/// `vabs.s64` / `vneg.s64` are not ARMv7 NEON instructions: the decoder lifts
+/// them as `Unary` with a 64-bit element, but the assembler rejects both, and
+/// the emitter would run them as `i64x2.abs` / `i64x2.neg`. The gate refuses
+/// the 64-bit form. Thumb two-register-misc form (yaxpeax-arm rev `1f09ab4`,
+/// `decode_neon_2misc`): `hw1 = 0xffbd` (size bits[3:2] = `0b11` -> 64-bit,
+/// B bits[1:0] = `0b01`), `hw2 = (Vd << 12) | (sub << 7) | Vm` with sub
+/// `0b00110` for VABS and `0b00111` for VNEG. The rejected words below are the
+/// s32 control words with only the size field changed, cross-checked against
+/// NDK r28c clang objdump output for the s32 forms.
+#[test]
+fn vabs_vneg_s64_refused_while_s32_and_f32_run() {
+    assert!(neon_refused(0xffbd, 0x2300)); // vabs.s64 d2, d0
+    assert!(neon_refused(0xffbd, 0x2380)); // vneg.s64 d2, d0
+    assert!(neon_refused(0xffbd, 0x2340)); // vabs.s64 q2, q0 (Q bit set)
+
+    // Controls: the 32-bit integer and f32 forms still build and run.
+    assert_eq!(
+        neon64(0xffb9, 0x2300, pack32([(-5i32) as u32, 7]), 0),
+        pack32([5, 7])
+    );
+    assert_eq!(
+        neon64(0xffb9, 0x2380, pack32([(-5i32) as u32, 7]), 0),
+        pack32([5, (-7i32) as u32])
+    );
+    assert_eq!(
+        neon64(
+            0xffb9,
+            0x2700,
+            pack32([(-1.5f32).to_bits(), 2.5f32.to_bits()]),
+            0
+        ),
+        pack32([(1.5f32).to_bits(), 2.5f32.to_bits()])
+    );
+}
+
+/// `vacge.f16` / `vacgt.f16` are not ARMv7 NEON instructions on this target
+/// (no half-precision arithmetic): the decoder lifts them as `CmpAbs`, but
+/// the assembler rejects both, and the emitter would run them as f32 lane
+/// compares over f16 lanes. The gate refuses the f16 form. Thumb
+/// three-same form (yaxpeax-arm rev `1f09ab4`, `decode_neon_3same` compare
+/// table): `hw1 = 0xff10` for VACGE / `0xff30` for VACGT (size bits[5:4] =
+/// `0b01` / `0b11` -> f16, U bit12 set), `hw2 = 0x2e11` (Vd = 2, B = `1110`,
+/// bit4 = 1, Vm = 1). The rejected words below are the f32 control words
+/// with only the size field changed, cross-checked against NDK r28c clang
+/// objdump output for the f32 forms.
+#[test]
+fn vacge_vacgt_f16_refused_while_f32_runs() {
+    assert!(neon_refused(0xff10, 0x2e11)); // vacge.f16 d2, d0, d1
+    assert!(neon_refused(0xff30, 0x2e11)); // vacgt.f16 d2, d0, d1
+    assert!(neon_refused(0xff10, 0x2e51)); // vacge.f16 q2, q0, q1 (Q bit set)
+
+    // Controls: the f32 forms still build and run: a = [2.0, 1.0],
+    // b = [1.0, 1.0], so `|a| >= |b|` is [true, true] and `|a| > |b|` is
+    // [true, false].
+    let a = pack32([2.0f32.to_bits(), 1.0f32.to_bits()]);
+    let b = pack32([1.0f32.to_bits(), 1.0f32.to_bits()]);
+    assert_eq!(neon64(0xff00, 0x2e11, a, b), pack32([u32::MAX, u32::MAX]));
+    assert_eq!(neon64(0xff20, 0x2e11, a, b), pack32([u32::MAX, 0]));
+}

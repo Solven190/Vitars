@@ -10185,7 +10185,7 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
                 emit_neon_flags_commit(f);
             }
         }
-        CmpAbs { ge, dst, a, b } => {
+        CmpAbs { ge, dst, a, b, .. } => {
             // `|a| >= |b|` / `|a| > |b|`, f32 lanes. The inputs flush before the abs:
             // abs preserves subnormality, and the compare unpacks the abs values.
             emit_neon_flags_init(f);

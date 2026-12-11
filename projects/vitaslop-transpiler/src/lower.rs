@@ -5366,8 +5366,8 @@ fn lower_neon(op: NeonOp, dt: SIMDDataType, ops: &[Operand]) -> Option<NeonStmt>
         }
         VCLE => NeonStmt::CmpZero { op: crate::ir::NeonCmp::Le, ty, dst: r(0)?, src: r(1)? },
         VCLT => NeonStmt::CmpZero { op: crate::ir::NeonCmp::Lt, ty, dst: r(0)?, src: r(1)? },
-        VACGE => NeonStmt::CmpAbs { ge: true, dst: r(0)?, a: r(1)?, b: r(2)? },
-        VACGT => NeonStmt::CmpAbs { ge: false, dst: r(0)?, a: r(1)?, b: r(2)? },
+        VACGE => NeonStmt::CmpAbs { ge: true, ty, dst: r(0)?, a: r(1)?, b: r(2)? },
+        VACGT => NeonStmt::CmpAbs { ge: false, ty, dst: r(0)?, a: r(1)?, b: r(2)? },
         VPMAX => NeonStmt::PairMinMax { ty, min: false, dst: r(0)?, a: r(1)?, b: r(2)? },
         VPMIN => NeonStmt::PairMinMax { ty, min: true, dst: r(0)?, a: r(1)?, b: r(2)? },
         VREV16 => NeonStmt::Rev { esize: ty.bits, container: 16, dst: r(0)?, src: r(1)? },
@@ -5525,6 +5525,11 @@ fn neon_emittable(s: &NeonStmt) -> bool {
         // The saturating abs/negate need a lanewise compare and negate, which wasm has for
         // 8/16/32-bit lanes; the encoding does not produce a 64-bit element anyway.
         NeonStmt::SatAbsNeg { ty, .. } => ty.bits != 64,
+        // `vabs`/`vneg` are emitted lanewise; the 64-bit integer form has no
+        // ARMv7 encoding (the assembler rejects `vabs.s64`/`vneg.s64`), so
+        // refuse it rather than run it as `i64x2.abs`/`i64x2.neg`. The float
+        // form is f32 only (the decoder never produces a float 64-bit form).
+        NeonStmt::Unary { ty, .. } => ty.bits != 64,
         // The saturating narrows use wasm's `narrow` pair for 16->8 and 32->16;
         // 64->32 is clamped lane by lane in the emitter.
         NeonStmt::NarrowSat { esize, .. } => *esize == 8 || *esize == 16 || *esize == 32,
@@ -5543,6 +5548,10 @@ fn neon_emittable(s: &NeonStmt) -> bool {
         // the 32-bit form widens to 64-bit, where wasm has no min/max, so the
         // emitter subtracts and takes the absolute value instead.
         NeonStmt::WideAbd { ty, .. } => ty.bits == 8 || ty.bits == 16 || ty.bits == 32,
+        // `vacge`/`vacgt` compare f32 lanes; the f16 form has no ARMv7
+        // encoding on this target and no wasm half-precision primitive, so
+        // refuse it rather than run it as an f32 compare over f16 lanes.
+        NeonStmt::CmpAbs { ty, .. } => ty.float && ty.bits == 32,
         // Float compares are f32x4 only; wasm has no unsigned 64-bit lane compare, so
         // a 64-bit unsigned ordered compare has no direct primitive.
         NeonStmt::Cmp { op, ty, .. } => {

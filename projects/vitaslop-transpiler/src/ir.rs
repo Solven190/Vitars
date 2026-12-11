@@ -268,9 +268,10 @@ pub enum NeonStmt {
     /// Vector compare against zero (`vceq`/`vcgt`/`vcge`/`vcle`/`vclt` with a `#0`
     /// operand): each `dst` lane is all-ones when `src <rel> 0` and zero otherwise.
     CmpZero { op: NeonCmp, ty: NeonType, dst: NeonReg, src: NeonReg },
-    /// Absolute-value f32 compare (`vacge`/`vacgt`): `dst` lane is all-ones when
+    /// Absolute-value float compare (`vacge`/`vacgt`): `dst` lane is all-ones when
     /// `|a| >= |b|` (`ge = true`) or `|a| > |b|` (`ge = false`), zero otherwise.
-    CmpAbs { ge: bool, dst: NeonReg, a: NeonReg, b: NeonReg },
+    /// `ty` carries the float element size; the gate admits f32 only.
+    CmpAbs { ge: bool, ty: NeonType, dst: NeonReg, a: NeonReg, b: NeonReg },
     /// Pairwise max/min (`vpmax`/`vpmin`): adjacent element pairs within the
     /// concatenation `a : b` are reduced (`min` picks min over max). Doubleword only.
     /// `ty` carries the element size and whether it is the f32 or the integer form -
