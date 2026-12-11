@@ -2329,22 +2329,38 @@ const L_SLOT: u32 = 7;
 const L_SHV: u32 = 8;
 const L_SHC: u32 = 9;
 const L_I32_COUNT: u32 = 10;
+/// Flush-to-zero scratch: the saved bits of the first and second f32 source
+/// operands of one scalar operation, and whether that operation flushed its
+/// result. Their own locals because the flag call and the arm both need them
+/// and the helpers between them use the `L_T*` scratches for their own
+/// flags: nothing here should have to reason about which helper an inlined
+/// flush happens to sit next to.
+const L_FZ_S0: u32 = L_I32_COUNT;
+const L_FZ_S1: u32 = L_I32_COUNT + 1;
+/// Whether the current scalar operation flushed its result (FZ set and the
+/// exact result tiny before rounding). Set by the flag call, read by the arm
+/// to replace the result with a signed zero.
+const L_FZ_TINY: u32 = L_I32_COUNT + 2;
 /// i64 scratch, used to split/merge a double register across its two aliased
 /// single-register halves. Index follows the i32 locals.
-const L_D64: u32 = L_I32_COUNT;
+const L_D64: u32 = L_I32_COUNT + 3;
+/// Flush-to-zero scratch: the saved bits of the first and second f64 source
+/// operands, the double-precision twins of `L_FZ_S0`/`L_FZ_S1`.
+const L_FZ_D0: u32 = L_D64 + 1;
+const L_FZ_D1: u32 = L_D64 + 2;
 /// Two `v128` scratch locals, used by NEON emission to hold a quad register for
 /// read-modify-write (writing one D lane of an upper-bank quad) and to stage the
 /// two operands of the ops that read each twice (`vabd`/`vabdl`). Follow the i64
 /// scratch.
-const L_V128A: u32 = L_D64 + 1;
-const L_V128B: u32 = L_D64 + 2;
+const L_V128A: u32 = L_FZ_D1 + 1;
+const L_V128B: u32 = L_V128A + 1;
 /// A third `v128` scratch, used by the two-register permutes (`vtrn`/`vzip`/`vuzp`) to stash the
 /// first result register while the second is computed and written (a plain low-bank `neon_set`
 /// itself reuses `L_V128A`, so the staged result must live elsewhere).
-const L_V128C: u32 = L_D64 + 3;
+const L_V128C: u32 = L_V128A + 2;
 /// A fourth `v128` scratch, used to reduce a NEON saturation mask to FPSCR.QC
 /// without disturbing the operand/result staging in the first three.
-const L_V128D: u32 = L_D64 + 4;
+const L_V128D: u32 = L_V128A + 3;
 /// >>> THE LOW NEON BANK, HELD IN `v128` LOCALS ACROSS A RUN OF VECTOR STATEMENTS.
 ///
 /// Eight `v128` locals, one per low-bank quad Q0..Q7, following the scratch locals. See
@@ -3773,8 +3789,11 @@ fn emit_func(
 /// lets an unpromoted build stay byte-identical.
 fn func_locals(promoted: u32) -> Vec<(u32, ValType)> {
     // Four v128 scratches, then the eight low-bank NEON cache quads (`L_NQ0`..).
-    let mut locals =
-        vec![(L_I32_COUNT, ValType::I32), (1, ValType::I64), (4 + NQ_COUNT, ValType::V128)];
+    let mut locals = vec![
+        (L_I32_COUNT + 3, ValType::I32),
+        (3, ValType::I64),
+        (4 + NQ_COUNT, ValType::V128),
+    ];
     if guard_reg().is_some() {
         locals.push((1, ValType::I32)); // L_GUARD: pre-call snapshot for the CSR guard
     }
@@ -5957,10 +5976,201 @@ fn fbinop64(op: crate::ir::FBinOp) -> W<'static> {
     }
 }
 
+// --- Scalar flush-to-zero (FPSCR.FZ, bit 24) ---------------------------
+//
+// With FZ set, a subnormal input reads as a signed zero (IDC, bit 7), every
+// other exception is judged on the flushed inputs, and a result that is tiny
+// before rounding is replaced by a signed zero (UFC, bit 3, and never IXC).
+// ARM ARM DDI0406C, "Floating-point exceptions" and "Flush-to-zero". The
+// source register is not altered: the arm saves the original bits before
+// flushing and restores them after the operation, skipping a register that
+// is also the destination. `vabs`/`vneg`/`vmov` are not floating-point
+// operations and never flush. Multiply-accumulate and the conversions are a
+// separate batch: their flag calls do not set `L_FZ_TINY`, so no arm reads
+// it for them.
+
+/// Push FPSCR.FZ as 0/1.
+fn emit_fz_bit(f: &mut Body) {
+    f.instruction(&W::GlobalGet(abi::fpscr_rest_global()));
+    f.instruction(&W::I32Const(24));
+    f.instruction(&W::I32ShrU);
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::I32And);
+}
+
+/// Flush S`n` to a signed zero when FZ is set and it holds a subnormal,
+/// ORing IDC when a flush happens. The original bits are saved in `save`
+/// first; the caller restores them after the operation. No-op when FZ is
+/// clear, so the common FZ=0 path pays only the one bit test.
+fn emit_fz_flush_s32(f: &mut Body, n: u8, save: u32) {
+    emit_fz_bit(f);
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::GlobalGet(abi::vfp_s_global(n)));
+    f.instruction(&W::LocalSet(save));
+    // Subnormal: 1 <= |x| <= 0x007fffff, i.e. (|x| - 1) <u 0x007fffff.
+    f.instruction(&W::GlobalGet(abi::vfp_s_global(n)));
+    f.instruction(&W::I32Const(0x7fff_ffff));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::I32Sub);
+    f.instruction(&W::I32Const(0x007f_ffff));
+    f.instruction(&W::I32LtU);
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::GlobalGet(abi::vfp_s_global(n)));
+    f.instruction(&W::I32Const(0x8000_0000u32 as i32));
+    f.instruction(&W::I32And);
+    f.instruction(&W::GlobalSet(abi::vfp_s_global(n)));
+    f.instruction(&W::I32Const(1));
+    emit_cumulative_or(f, 7);
+    f.instruction(&W::End);
+    f.instruction(&W::End);
+}
+
+/// Flush D`n` to a signed zero when FZ is set and it holds a subnormal, the
+/// f64 twin of [`emit_fz_flush_s32`]. Reads and writes through
+/// `get_d_bits`/`set_d_bits`, like every other scalar double access.
+fn emit_fz_flush_d64(f: &mut Body, n: u8, save: u32) {
+    emit_fz_bit(f);
+    f.instruction(&W::If(BlockType::Empty));
+    get_d_bits(f, n);
+    f.instruction(&W::LocalSet(save));
+    // Subnormal: 1 <= |x| <= 0x000fffffffffffff.
+    get_d_bits(f, n);
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Const(1));
+    f.instruction(&W::I64Sub);
+    f.instruction(&W::I64Const(0x000f_ffff_ffff_ffff));
+    f.instruction(&W::I64LtU);
+    f.instruction(&W::If(BlockType::Empty));
+    get_d_bits(f, n);
+    f.instruction(&W::I64Const(0x8000_0000_0000_0000u64 as i64));
+    f.instruction(&W::I64And);
+    set_d_bits(f, n);
+    f.instruction(&W::I32Const(1));
+    emit_cumulative_or(f, 7);
+    f.instruction(&W::End);
+    f.instruction(&W::End);
+}
+
+/// Restore S`n` from `save` when FZ is set (the save only happened then).
+fn emit_fz_restore_s32(f: &mut Body, n: u8, save: u32) {
+    emit_fz_bit(f);
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::LocalGet(save));
+    f.instruction(&W::GlobalSet(abi::vfp_s_global(n)));
+    f.instruction(&W::End);
+}
+
+/// Restore D`n` from `save` when FZ is set, the f64 twin of
+/// [`emit_fz_restore_s32`].
+fn emit_fz_restore_d64(f: &mut Body, n: u8, save: u32) {
+    emit_fz_bit(f);
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::LocalGet(save));
+    set_d_bits(f, n);
+    f.instruction(&W::End);
+}
+
+/// Flush two f32 source registers for one operation (once when they alias).
+fn emit_fz_flush_s32_pair(f: &mut Body, rn: u8, rm: u8) {
+    emit_fz_flush_s32(f, rn, L_FZ_S0);
+    if rm != rn {
+        emit_fz_flush_s32(f, rm, L_FZ_S1);
+    }
+}
+
+/// Flush two f64 source registers for one operation (once when they alias).
+fn emit_fz_flush_d64_pair(f: &mut Body, rn: u8, rm: u8) {
+    emit_fz_flush_d64(f, rn, L_FZ_D0);
+    if rm != rn {
+        emit_fz_flush_d64(f, rm, L_FZ_D1);
+    }
+}
+
+/// Restore two f32 source registers, skipping the destination (its result
+/// lives there now).
+fn emit_fz_restore_s32_pair(f: &mut Body, rn: u8, rm: u8, rd: u8) {
+    if rn != rd {
+        emit_fz_restore_s32(f, rn, L_FZ_S0);
+    }
+    if rm != rn && rm != rd {
+        emit_fz_restore_s32(f, rm, L_FZ_S1);
+    }
+}
+
+/// Restore two f64 source registers, skipping the destination.
+fn emit_fz_restore_d64_pair(f: &mut Body, rn: u8, rm: u8, rd: u8) {
+    if rn != rd {
+        emit_fz_restore_d64(f, rn, L_FZ_D0);
+    }
+    if rm != rn && rm != rd {
+        emit_fz_restore_d64(f, rm, L_FZ_D1);
+    }
+}
+
+/// Replace the f32 result in S`rd` with a signed zero when the flag call
+/// set `L_FZ_TINY` (FZ set and the exact result tiny before rounding).
+/// The sign comes from the computed result, which has the right sign in
+/// every flushed case (including the boundary case, where the rounded
+/// result is the minimum normal).
+fn emit_fz_flush_result_s32(f: &mut Body, rd: u8) {
+    f.instruction(&W::LocalGet(L_FZ_TINY));
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::GlobalGet(abi::vfp_s_global(rd)));
+    f.instruction(&W::I32Const(0x8000_0000u32 as i32));
+    f.instruction(&W::I32And);
+    f.instruction(&W::GlobalSet(abi::vfp_s_global(rd)));
+    f.instruction(&W::End);
+}
+
+/// Replace the f64 result in D`rd` with a signed zero when the flag call
+/// set `L_FZ_TINY`, the f64 twin of [`emit_fz_flush_result_s32`].
+fn emit_fz_flush_result_d64(f: &mut Body, rd: u8) {
+    f.instruction(&W::LocalGet(L_FZ_TINY));
+    f.instruction(&W::If(BlockType::Empty));
+    get_d_bits(f, rd);
+    f.instruction(&W::I64Const(0x8000_0000_0000_0000u64 as i64));
+    f.instruction(&W::I64And);
+    set_d_bits(f, rd);
+    f.instruction(&W::End);
+}
+
+/// Run `emit_ixc` unless the result was flushed (`L_FZ_TINY` set): a
+/// flushed result raises UFC, never IXC (DDI0406C, "Floating-point
+/// exceptions").
+fn emit_fz_guarded_ixc(f: &mut Body, emit_ixc: impl FnOnce(&mut Body)) {
+    f.instruction(&W::LocalGet(L_FZ_TINY));
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::If(BlockType::Empty));
+    emit_ixc(f);
+    f.instruction(&W::End);
+}
+
+/// OR `L_FZ_TINY` into FPSCR.UFC: a flushed result raises UFC whether or
+/// not it is inexact.
+fn emit_fz_flush_ufc(f: &mut Body) {
+    f.instruction(&W::LocalGet(L_FZ_TINY));
+    emit_cumulative_or(f, 3);
+}
+
+/// Push whether S`n` is nonzero.
+fn emit_nonzero32(f: &mut Body, n: u8) {
+    emit_class32(f, n, 0);
+    f.instruction(&W::I32Eqz);
+}
+
+/// Push whether D`n` is nonzero.
+fn emit_nonzero64(f: &mut Body, n: u8) {
+    emit_class64(f, n, 0);
+    f.instruction(&W::I32Eqz);
+}
+
 fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
     use crate::ir::VfpOp::*;
     match op {
         Bin32 { op, rd, rn, rm } => {
+            emit_fz_flush_s32_pair(f, *rn, *rm);
             if matches!(*op, crate::ir::FBinOp::Div) {
                 emit_div_flags32(f, *rn, *rm);
             } else {
@@ -5970,6 +6180,8 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             get_s_f32(f, *rm);
             f.instruction(&fbinop(*op));
             set_s_f32(f, *rd);
+            emit_fz_flush_result_s32(f, *rd);
+            emit_fz_restore_s32_pair(f, *rn, *rm, *rd);
         }
         MulAcc32 { rd, rn, rm, sub, neg } => {
             emit_mul_acc_flags32(f, *rd, *rn, *rm, *sub, *neg);
@@ -5985,12 +6197,15 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             set_s_f32(f, *rd);
         }
         NegMul32 { rd, rn, rm } => {
+            emit_fz_flush_s32_pair(f, *rn, *rm);
             emit_arith_flags32(f, crate::ir::FBinOp::Mul, *rn, *rm);
             get_s_f32(f, *rn);
             get_s_f32(f, *rm);
             f.instruction(&W::F32Mul);
             f.instruction(&W::F32Neg);
             set_s_f32(f, *rd);
+            emit_fz_flush_result_s32(f, *rd);
+            emit_fz_restore_s32_pair(f, *rn, *rm, *rd);
         }
         Neg32 { rd, rm } => {
             get_s_f32(f, *rm);
@@ -6003,10 +6218,16 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             set_s_f32(f, *rd);
         }
         Sqrt32 { rd, rm } => {
+            emit_fz_flush_s32(f, *rm, L_FZ_S0);
             emit_sqrt_flags32(f, *rm);
             get_s_f32(f, *rm);
             f.instruction(&W::F32Sqrt);
             set_s_f32(f, *rd);
+            // No result flush: a root of a flushed (normal or zero) input is
+            // never tiny. The flag call does not set `L_FZ_TINY`.
+            if *rm != *rd {
+                emit_fz_restore_s32(f, *rm, L_FZ_S0);
+            }
         }
         Mov32 { rd, rm } => {
             // Raw bit copy (no float interpretation).
@@ -6043,7 +6264,21 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             rn,
             rm,
             signaling,
-        } => emit_vfp_cmp(f, *rn, *rm, *signaling),
+        } => {
+            emit_fz_flush_s32(f, *rn, L_FZ_S0);
+            if let Some(m) = rm
+                && *m != *rn
+            {
+                emit_fz_flush_s32(f, *m, L_FZ_S1);
+            }
+            emit_vfp_cmp(f, *rn, *rm, *signaling);
+            emit_fz_restore_s32(f, *rn, L_FZ_S0);
+            if let Some(m) = rm
+                && *m != *rn
+            {
+                emit_fz_restore_s32(f, *m, L_FZ_S1);
+            }
+        }
         MrsNzcv => {
             // Copy FP flags -> integer NZCV.
             for flag in [abi::Flag::N, abi::Flag::Z, abi::Flag::C, abi::Flag::V] {
@@ -6114,6 +6349,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
 
         // --- Double precision (f64) ---
         Bin64 { op, rd, rn, rm } => {
+            emit_fz_flush_d64_pair(f, *rn, *rm);
             if matches!(*op, crate::ir::FBinOp::Div) {
                 emit_div_flags64(f, *rn, *rm);
             } else {
@@ -6123,6 +6359,8 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             get_d_f64(f, *rm);
             f.instruction(&fbinop64(*op));
             set_d_f64(f, *rd);
+            emit_fz_flush_result_d64(f, *rd);
+            emit_fz_restore_d64_pair(f, *rn, *rm, *rd);
         }
         MulAcc64 { rd, rn, rm, sub, neg } => {
             emit_mul_acc_flags64(f, *rd, *rn, *rm, *sub, *neg);
@@ -6137,12 +6375,15 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             set_d_f64(f, *rd);
         }
         NegMul64 { rd, rn, rm } => {
+            emit_fz_flush_d64_pair(f, *rn, *rm);
             emit_arith_flags64(f, crate::ir::FBinOp::Mul, *rn, *rm);
             get_d_f64(f, *rn);
             get_d_f64(f, *rm);
             f.instruction(&W::F64Mul);
             f.instruction(&W::F64Neg);
             set_d_f64(f, *rd);
+            emit_fz_flush_result_d64(f, *rd);
+            emit_fz_restore_d64_pair(f, *rn, *rm, *rd);
         }
         Neg64 { rd, rm } => {
             get_d_f64(f, *rm);
@@ -6155,10 +6396,16 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             set_d_f64(f, *rd);
         }
         Sqrt64 { rd, rm } => {
+            emit_fz_flush_d64(f, *rm, L_FZ_D0);
             emit_sqrt_flags64(f, *rm);
             get_d_f64(f, *rm);
             f.instruction(&W::F64Sqrt);
             set_d_f64(f, *rd);
+            // No result flush: a root of a flushed (normal or zero) input is
+            // never tiny. The flag call does not set `L_FZ_TINY`.
+            if *rm != *rd {
+                emit_fz_restore_d64(f, *rm, L_FZ_D0);
+            }
         }
         Mov64 { rd, rm } => {
             // Raw 64-bit copy (no float interpretation).
@@ -6169,7 +6416,21 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             rn,
             rm,
             signaling,
-        } => emit_vfp_cmp64(f, *rn, *rm, *signaling),
+        } => {
+            emit_fz_flush_d64(f, *rn, L_FZ_D0);
+            if let Some(m) = rm
+                && *m != *rn
+            {
+                emit_fz_flush_d64(f, *m, L_FZ_D1);
+            }
+            emit_vfp_cmp64(f, *rn, *rm, *signaling);
+            emit_fz_restore_d64(f, *rn, L_FZ_D0);
+            if let Some(m) = rm
+                && *m != *rn
+            {
+                emit_fz_restore_d64(f, *m, L_FZ_D1);
+            }
+        }
         CvtF64FromInt { d, s, signed } => {
             f.instruction(&W::GlobalGet(abi::vfp_s_global(*s)));
             f.instruction(if *signed { &W::F64ConvertI32S } else { &W::F64ConvertI32U });
@@ -6502,10 +6763,9 @@ fn emit_mul_ixc32(f: &mut Body, rn: u8, rm: u8) {
     emit_ixc_or(f);
 }
 
-/// Raise FPSCR.UFC when a finite f32 product is tiny before rounding and
-/// inexact. The exact f64 product decides tininess at the minimum normal.
-fn emit_mul_ufc32(f: &mut Body, rn: u8, rm: u8) {
-    emit_mul_inexact32(f, rn, rm);
+/// Push whether the exact f32 product is tiny: below the minimum normal.
+/// The f64 product of two f32 operands is exact.
+fn emit_mul_tiny32(f: &mut Body, rn: u8, rm: u8) {
     get_s_f32(f, rn);
     f.instruction(&W::F64PromoteF32);
     get_s_f32(f, rm);
@@ -6514,6 +6774,13 @@ fn emit_mul_ufc32(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::F64Abs);
     f.instruction(&W::F64Const((f32::MIN_POSITIVE as f64).into()));
     f.instruction(&W::F64Lt);
+}
+
+/// Raise FPSCR.UFC when a finite f32 product is tiny before rounding and
+/// inexact. The exact f64 product decides tininess at the minimum normal.
+fn emit_mul_ufc32(f: &mut Body, rn: u8, rm: u8) {
+    emit_mul_inexact32(f, rn, rm);
+    emit_mul_tiny32(f, rn, rm);
     f.instruction(&W::I32And);
     emit_cumulative_or(f, 3);
 }
@@ -7247,8 +7514,18 @@ fn emit_div_flags32(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::I32And);
     emit_cumulative_or(f, 1);
     emit_overflow_flags32(f, crate::ir::FBinOp::Div, rn, rm);
-    emit_div_ixc32(f, rn, rm);
+    // Flush-to-zero: FZ set and the exact quotient tiny before rounding and
+    // nonzero (see `emit_arith_flags32`). The quotient is zero exactly when
+    // the dividend is: a zero divisor makes it infinite or NaN, never tiny.
+    emit_fz_bit(f);
+    emit_div_tiny32(f, rn, rm);
+    emit_nonzero32(f, rn);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32And);
+    f.instruction(&W::LocalSet(L_FZ_TINY));
+    emit_fz_guarded_ixc(f, |f| emit_div_ixc32(f, rn, rm));
     emit_div_ufc32(f, rn, rm);
+    emit_fz_flush_ufc(f);
 }
 
 /// Raise FPSCR.IOC/DZC/OFC/UFC/IXC for `vdiv.f64`, before the result overwrites either operand.
@@ -7270,8 +7547,18 @@ fn emit_div_flags64(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::I32And);
     emit_cumulative_or(f, 1);
     emit_overflow_flags64(f, crate::ir::FBinOp::Div, rn, rm);
-    emit_div_ixc64(f, rn, rm);
+    // Flush-to-zero: FZ set and the exact quotient tiny before rounding and
+    // nonzero (see `emit_arith_flags32`). The quotient is zero exactly when
+    // the dividend is: a zero divisor makes it infinite or NaN, never tiny.
+    emit_fz_bit(f);
+    emit_div_tiny64(f, rn, rm);
+    emit_nonzero64(f, rn);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32And);
+    f.instruction(&W::LocalSet(L_FZ_TINY));
+    emit_fz_guarded_ixc(f, |f| emit_div_ixc64(f, rn, rm));
     emit_div_ufc64(f, rn, rm);
+    emit_fz_flush_ufc(f);
 }
 
 /// Push whether S`rn` and S`rm` have different signs.
@@ -7324,21 +7611,55 @@ fn emit_arith_flags32(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     f.instruction(&W::I32Or);
     emit_ioc_or(f);
     emit_overflow_flags32(f, op, rn, rm);
+    // Flush-to-zero: FZ set and the exact result tiny before rounding and
+    // nonzero. A zero exact result is not tiny: it is already a signed zero,
+    // and flushing it must not raise UFC. The arm reads `L_FZ_TINY` to
+    // replace the result with a signed zero; the IXC call is skipped when
+    // it is set (a flushed result never raises IXC) and UFC is raised for
+    // it whether or not the result is inexact.
+    emit_fz_bit(f);
+    match op {
+        Add | Sub => {
+            emit_addsub_tiny32(f, matches!(op, Sub), rn, rm);
+            // Nonzero: the rounded sum is zero exactly when the exact sum is
+            // (exact sums are multiples of the minimum subnormal).
+            get_s_f32(f, rn);
+            get_s_f32(f, rm);
+            f.instruction(&fbinop(op));
+            f.instruction(&W::I32ReinterpretF32);
+            f.instruction(&W::I32Const(0x7fff_ffff));
+            f.instruction(&W::I32And);
+            f.instruction(&W::I32Eqz);
+            f.instruction(&W::I32Eqz);
+        }
+        Mul => {
+            emit_mul_tiny32(f, rn, rm);
+            // Nonzero: the exact product is zero exactly when an operand is.
+            emit_nonzero32(f, rn);
+            emit_nonzero32(f, rm);
+            f.instruction(&W::I32And);
+        }
+        Div => unreachable!(),
+    }
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32And);
+    f.instruction(&W::LocalSet(L_FZ_TINY));
     match op {
         Add => {
-            emit_addsub_ixc(f, false, rn, rm, false);
+            emit_fz_guarded_ixc(f, |f| emit_addsub_ixc(f, false, rn, rm, false));
             emit_addsub_ufc(f, false, rn, rm, false);
         }
         Sub => {
-            emit_addsub_ixc(f, true, rn, rm, false);
+            emit_fz_guarded_ixc(f, |f| emit_addsub_ixc(f, true, rn, rm, false));
             emit_addsub_ufc(f, true, rn, rm, false);
         }
         Mul => {
-            emit_mul_ixc32(f, rn, rm);
+            emit_fz_guarded_ixc(f, |f| emit_mul_ixc32(f, rn, rm));
             emit_mul_ufc32(f, rn, rm);
         }
         Div => unreachable!(),
     }
+    emit_fz_flush_ufc(f);
 }
 
 /// Raise FPSCR.IOC/OFC/UFC/IXC for `vadd`/`vsub`/`vmul.f64`, before the result overwrites either operand.
@@ -7372,21 +7693,50 @@ fn emit_arith_flags64(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     f.instruction(&W::I32Or);
     emit_ioc_or(f);
     emit_overflow_flags64(f, op, rn, rm);
+    // Flush-to-zero: FZ set and the exact result tiny before rounding and
+    // nonzero (see `emit_arith_flags32`).
+    emit_fz_bit(f);
+    match op {
+        Add | Sub => {
+            emit_addsub_tiny64(f, matches!(op, Sub), rn, rm);
+            // Nonzero: the rounded sum is zero exactly when the exact sum is.
+            get_d_f64(f, rn);
+            get_d_f64(f, rm);
+            f.instruction(&fbinop64(op));
+            f.instruction(&W::I64ReinterpretF64);
+            f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+            f.instruction(&W::I64And);
+            f.instruction(&W::I64Eqz);
+            f.instruction(&W::I32Eqz);
+        }
+        Mul => {
+            emit_mul_tiny64(f, rn, rm);
+            // Nonzero: the exact product is zero exactly when an operand is.
+            emit_nonzero64(f, rn);
+            emit_nonzero64(f, rm);
+            f.instruction(&W::I32And);
+        }
+        Div => unreachable!(),
+    }
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32And);
+    f.instruction(&W::LocalSet(L_FZ_TINY));
     match op {
         Add => {
-            emit_addsub_ixc(f, false, rn, rm, true);
+            emit_fz_guarded_ixc(f, |f| emit_addsub_ixc(f, false, rn, rm, true));
             emit_addsub_ufc(f, false, rn, rm, true);
         }
         Sub => {
-            emit_addsub_ixc(f, true, rn, rm, true);
+            emit_fz_guarded_ixc(f, |f| emit_addsub_ixc(f, true, rn, rm, true));
             emit_addsub_ufc(f, true, rn, rm, true);
         }
         Mul => {
-            emit_mul_ixc64(f, rn, rm);
+            emit_fz_guarded_ixc(f, |f| emit_mul_ixc64(f, rn, rm));
             emit_mul_ufc64(f, rn, rm);
         }
         Div => unreachable!(),
     }
+    emit_fz_flush_ufc(f);
 }
 
 /// Push the sign bit of S`n`.

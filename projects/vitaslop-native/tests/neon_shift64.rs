@@ -2809,3 +2809,333 @@ fn vacge_vacgt_f16_refused_while_f32_runs() {
     assert_eq!(neon64(0xff00, 0x2e11, a, b), pack32([u32::MAX, u32::MAX]));
     assert_eq!(neon64(0xff20, 0x2e11, a, b), pack32([u32::MAX, 0]));
 }
+
+/// Scalar FPSCR flush-to-zero (`FZ`, bit 24): with FZ=1 a subnormal input is
+/// read as a signed zero (IDC), every other exception is judged on the
+/// flushed inputs, and a result that is tiny before rounding is replaced by
+/// a signed zero (UFC, never IXC). With FZ=0 nothing flushes. ARM ARM
+/// DDI0406C, "Floating-point exceptions" and "Flush-to-zero": the IOC/DZC
+/// tests are made after flush-to-zero processing, a flushed output raises
+/// UFC, and the inexact criteria differ in flush-to-zero mode (no IXC for
+/// a flushed result). `vabs`/`vneg`/`vmov` are not floating-point
+/// operations and are untouched; multiply-accumulate and the conversions
+/// are a separate batch.
+#[test]
+fn fpscr_flush_to_zero_scalar() {
+    const IOC: u32 = 1;
+    const DZC: u32 = 1 << 1;
+    const OFC: u32 = 1 << 2;
+    const UFC: u32 = 1 << 3;
+    const IXC: u32 = 1 << 4;
+    const IDC: u32 = 1 << 7;
+    const FZ: u32 = 1 << 24;
+    const N: u32 = 1 << 31;
+    const Z: u32 = 1 << 30;
+    const C: u32 = 1 << 29;
+    const V: u32 = 1 << 28;
+    const FLAGS: u32 = IOC | DZC | OFC | UFC | IXC | IDC;
+    // Run `vmsr fpscr, r1` (seed), one f32 op writing s7, `vmrs r0, fpscr`.
+    // Returns (s7 bits, fpscr, s0 bits, s1 bits): the last two pin that a
+    // flushed source register keeps its subnormal bits.
+    let run32 = |hw1: u16, hw2: u16, seed: u32, a: u32, b: u32| -> (u32, u32, u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        (
+            vm.get_s_bits(7),
+            vm.get_reg(0) & FLAGS,
+            vm.get_s_bits(0),
+            vm.get_s_bits(1),
+        )
+    };
+    let flags32 = |hw1: u16, hw2: u16, seed: u32, a: u32, b: u32| -> u32 {
+        run32(hw1, hw2, seed, a, b).1 & FLAGS
+    };
+    let one = 1.0f32.to_bits();
+    let inf = f32::INFINITY.to_bits();
+    let min_normal = 2f32.powi(-126).to_bits();
+    // vadd.f32 s7, s0, s1 (0xee70, 0x3a20); vsub (0xee70, 0x3a60).
+    // A flushed input reads as a signed zero; the source keeps its bits.
+    assert_eq!(run32(0xee70, 0x3a20, FZ, 1, 0), (0, IDC, 1, 0));
+    assert_eq!(
+        run32(0xee70, 0x3a20, FZ, 0x8000_0001, 0),
+        (0, IDC, 0x8000_0001, 0)
+    );
+    assert_eq!(run32(0xee70, 0x3a20, FZ, 1, 0x8000_0001), (0, IDC, 1, 0x8000_0001));
+    // vsub.f32 s7, s0, s1 (0xee70, 0x3a60): the same flush rules, via the
+    // subtraction path. An exact tiny difference flushes with UFC, no IXC.
+    assert_eq!(
+        flags32(0xee70, 0x3a60, FZ, min_normal, 0x0080_0001),
+        UFC
+    );
+    assert_eq!(
+        run32(0xee70, 0x3a60, FZ, min_normal, 0x0080_0001).0,
+        0x8000_0000
+    );
+    assert_eq!(run32(0xee70, 0x3a60, FZ, 1, 1), (0, IDC, 1, 1));
+    // An exact tiny sum flushes with UFC and no IXC. min_normal plus
+    // -(min_normal + 2^-149) is exactly -2^-149; both operands are normal.
+    assert_eq!(
+        flags32(0xee70, 0x3a20, FZ, min_normal, 0x8080_0001),
+        UFC
+    );
+    assert_eq!(
+        run32(0xee70, 0x3a20, FZ, min_normal, 0x8080_0001).0,
+        0x8000_0000
+    );
+    // A normal sum is untouched by FZ: inexact just above the minimum
+    // normal raises IXC only, exactly as with FZ=0. (2^-125 plus the normal
+    // 2^-126 + 2^-149 is a half-ULP tie, so it is inexact but not tiny.)
+    assert_eq!(
+        flags32(0xee70, 0x3a20, FZ, 2f32.powi(-125).to_bits(), 0x0080_0001),
+        IXC
+    );
+    assert_eq!(flags32(0xee70, 0x3a20, FZ, one, 2f32.to_bits()), 0);
+    // vmul.f32 s7, s0, s1 (0xee60, 0x3a20).
+    // Exact tiny product: flush, UFC, no IXC, no IDC.
+    assert_eq!(
+        run32(0xee60, 0x3a20, FZ, min_normal, 0.5f32.to_bits()),
+        (0, UFC, min_normal, 0.5f32.to_bits())
+    );
+    // Inexact tiny product: flush, UFC, and the IXC a non-FZ run raises is
+    // suppressed. (1 + 2^-23) * 2^-64 * 2^-64 = 2^-128 + 2^-151.
+    assert_eq!(
+        flags32(0xee60, 0x3a20, FZ, 0x1f80_0001, 0x1f80_0000),
+        UFC
+    );
+    assert_eq!(run32(0xee60, 0x3a20, FZ, 0x1f80_0001, 0x1f80_0000).0, 0);
+    // Boundary: exact product 2^-126 - 2^-150 rounds (ties to even) to the
+    // minimum normal without FZ, but it is tiny before rounding, so FZ
+    // flushes it with UFC and no IXC. a = (2^24 - 1) * 2^-87, b = 2^-63.
+    assert_eq!(
+        flags32(0xee60, 0x3a20, FZ, 0x1fff_ffff, 0x2000_0000),
+        UFC
+    );
+    assert_eq!(run32(0xee60, 0x3a20, FZ, 0x1fff_ffff, 0x2000_0000).0, 0);
+    assert_eq!(flags32(0xee60, 0x3a20, 0, 0x1fff_ffff, 0x2000_0000), UFC | IXC);
+    assert_eq!(run32(0xee60, 0x3a20, 0, 0x1fff_ffff, 0x2000_0000).0, min_normal);
+    // A flushed input turns 0 * inf into an invalid operation.
+    assert_eq!(flags32(0xee60, 0x3a20, FZ, 1, inf), IOC | IDC);
+    // vnmul.f32 s7, s0, s1 (0xee60, 0x3a60): the flushed product negates.
+    assert_eq!(
+        run32(0xee60, 0x3a60, FZ, 0x1f80_0001, 0x1f80_0000),
+        (0x8000_0000, UFC, 0x1f80_0001, 0x1f80_0000)
+    );
+    assert_eq!(
+        run32(0xee60, 0x3a60, FZ, min_normal, 0.5f32.to_bits()),
+        (0x8000_0000, UFC, min_normal, 0.5f32.to_bits())
+    );
+    // vdiv.f32 s7, s0, s1 (0xeec0, 0x3a20).
+    // A flushed divisor divides by zero; a flushed dividend is zero.
+    assert_eq!(
+        run32(0xeec0, 0x3a20, FZ, one, 1),
+        (inf, DZC | IDC, one, 1)
+    );
+    assert_eq!(run32(0xeec0, 0x3a20, FZ, 1, one), (0, IDC, 1, one));
+    assert_eq!(flags32(0xeec0, 0x3a20, FZ, one, 0), DZC);
+    // Inexact tiny quotient: (1 + 2^-23) * 2^-100 / 2^30 flushes, UFC, no IXC.
+    assert_eq!(
+        flags32(0xeec0, 0x3a20, FZ, 0x0d80_0001, 0x4e80_0000),
+        UFC
+    );
+    assert_eq!(run32(0xeec0, 0x3a20, FZ, 0x0d80_0001, 0x4e80_0000).0, 0);
+    // vsqrt.f32 s7, s0 (0xeef1, 0x3ac0).
+    // A negative subnormal flushes to -0, so the root is -0 with no IOC.
+    assert_eq!(run32(0xeef1, 0x3ac0, FZ, 1, 0), (0, IDC, 1, 0));
+    assert_eq!(
+        run32(0xeef1, 0x3ac0, FZ, 0x8000_0001, 0),
+        (0x8000_0000, IDC, 0x8000_0001, 0)
+    );
+    assert_eq!(flags32(0xeef1, 0x3ac0, FZ, 0x8000_0001, 0), IDC);
+    assert_eq!(flags32(0xeef1, 0x3ac0, 0, 0x8000_0001, 0), IOC);
+    // A normal inexact root still raises IXC only.
+    assert_eq!(flags32(0xeef1, 0x3ac0, FZ, 2f32.to_bits(), 0), IXC);
+    // vcmp.f32 s0, s1 (0xeeb4, 0x0a60): flushed inputs compare as zeros.
+    let cmp32 = |seed: u32, a: u32, b: u32| -> u32 {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xeeb4, 0x0a60, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        vm.get_reg(0)
+    };
+    assert_eq!(cmp32(FZ, 1, 0) & (N | Z | C | V | IDC), Z | C | IDC);
+    assert_eq!(cmp32(FZ, 1, 0x8000_0001) & (N | Z | C | V | IDC), Z | C | IDC);
+    assert_eq!(cmp32(FZ, one, 2f32.to_bits()) & (N | Z | C | V | IDC), N);
+    assert_eq!(cmp32(FZ, 0x7f80_0001, one) & (V | IOC | IDC), V | IOC);
+    assert_eq!(cmp32(0, 1, 0) & (N | Z | C | V | IDC), C);
+    // The destination may be an operand: vadd.f32 s0, s0, s1 is
+    // (0xee30, 0x0a20) and vadd.f32 s1, s0, s1 is (0xee70, 0x0a20)
+    // (yaxpeax-arm `decode_vfp`: Sd = (Vd << 1) | D, D = word bit 22).
+    // The result lands in the destination, the other operand keeps its bits.
+    let run32_alias = |hw1: u16, hw2: u16, a: u32, b: u32| -> (u32, u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, FZ);
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(0), vm.get_s_bits(1), vm.get_reg(0) & FLAGS)
+    };
+    assert_eq!(run32_alias(0xee30, 0x0a20, 1, 0), (0, 0, IDC));
+    assert_eq!(
+        run32_alias(0xee70, 0x0a20, one, 1),
+        (one, one, IDC)
+    );
+    // The FZ bit itself survives the operation: 1 + 2 is exact, so the raw
+    // FPSCR after it is exactly the vmsr seed.
+    let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xee70, 0x3a20, 0xeef1, 0x0a10, 0x4770]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+    let abi = HostAbi::default();
+    let mut vm =
+        Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    vm.set_reg(1, FZ);
+    vm.set_s(0, f32::from_bits(one));
+    vm.set_s(1, f32::from_bits(2f32.to_bits()));
+    vm.call(BASE).expect("run");
+    assert_eq!(vm.get_s_bits(7), 3f32.to_bits());
+    assert_eq!(vm.get_reg(0), FZ);
+    // FZ=0 controls: nothing flushes, subnormals survive, no IDC.
+    assert_eq!(
+        run32(0xee60, 0x3a20, 0, min_normal, 0.5f32.to_bits()),
+        (0x0040_0000, 0, min_normal, 0.5f32.to_bits())
+    );
+    assert_eq!(run32(0xee70, 0x3a20, 0, 1, 0), (1, 0, 1, 0));
+    assert_eq!(flags32(0xeec0, 0x3a20, 0, one, 1), OFC | IXC);
+    assert_eq!(flags32(0xee60, 0x3a20, 0, 0x1f80_0001, 0x1f80_0000), UFC | IXC);
+
+    // Double precision: vadd/vsub/vmul/vdiv/vnmul.f64 d2, d0, d1;
+    // vsqrt.f64 d2, d0; vcmp.f64 d0, d1.
+    let run64 = |hw1: u16, hw2: u16, seed: u32, a: u64, b: u64| -> (u64, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        for (n, w) in [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]
+            .iter()
+            .enumerate()
+        {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        (
+            u64::from(vm.get_s_bits(4)) | (u64::from(vm.get_s_bits(5)) << 32),
+            vm.get_reg(0) & FLAGS,
+        )
+    };
+    let one64 = 1.0f64.to_bits();
+    let inf64 = f64::INFINITY.to_bits();
+    let min_normal64 = 2f64.powi(-1022).to_bits();
+    // vadd.f64 (0xee30, 0x2b01): exact tiny sum flushes, UFC, no IXC.
+    // min_normal plus -(min_normal + 2^-1074) is exactly -2^-1074.
+    assert_eq!(
+        run64(0xee30, 0x2b01, FZ, min_normal64, 0x8010_0000_0000_0001),
+        (0x8000_0000_0000_0000, UFC)
+    );
+    // vmul.f64 (0xee20, 0x2b01): exact and inexact tiny products flush.
+    assert_eq!(
+        run64(0xee20, 0x2b01, FZ, min_normal64, 0.5f64.to_bits()),
+        (0, UFC)
+    );
+    assert_eq!(
+        run64(
+            0xee20,
+            0x2b01,
+            FZ,
+            0x1ff0_0000_0000_0001,
+            0x1ff0_0000_0000_0000
+        ),
+        (0, UFC)
+    );
+    // A flushed input turns 0 * inf into an invalid operation.
+    assert_eq!(
+        run64(0xee20, 0x2b01, FZ, 1, inf64).1,
+        IOC | IDC
+    );
+    // vnmul.f64 (0xee20, 0x2b41): the flushed product negates to -0.
+    assert_eq!(
+        run64(0xee20, 0x2b41, FZ, min_normal64, 0.5f64.to_bits()),
+        (0x8000_0000_0000_0000, UFC)
+    );
+    // vdiv.f64 (0xee80, 0x2b01): a flushed divisor divides by zero.
+    assert_eq!(
+        run64(0xee80, 0x2b01, FZ, one64, 1),
+        (inf64, DZC | IDC)
+    );
+    assert_eq!(run64(0xee80, 0x2b01, FZ, 1, one64), (0, IDC));
+    // vsqrt.f64 (0xeeb1, 0x2bc0): a negative subnormal flushes to -0.
+    assert_eq!(
+        run64(0xeeb1, 0x2bc0, FZ, 0x8000_0000_0000_0001, 0),
+        (0x8000_0000_0000_0000, IDC)
+    );
+    assert_eq!(run64(0xeeb1, 0x2bc0, 0, 0x8000_0000_0000_0001, 0).1, IOC);
+    // vcmp.f64 d0, d1 (0xeeb4, 0x0b41): flushed inputs compare as zeros.
+    let cmp64 = |seed: u32, a: u64, b: u64| -> u32 {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xeeb4, 0x0b41, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        for (n, w) in [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]
+            .iter()
+            .enumerate()
+        {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        vm.get_reg(0)
+    };
+    assert_eq!(cmp64(FZ, 1, 0) & (N | Z | C | V | IDC), Z | C | IDC);
+    assert_eq!(cmp64(0, 1, 0) & (N | Z | C | V | IDC), C);
+    // The destination may be an operand: vadd.f64 d0, d0, d1 is
+    // (0xee30, 0x0b01); the flushed sum lands in d0.
+    let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xee30, 0x0b01, 0xeef1, 0x0a10, 0x4770]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+    let abi = HostAbi::default();
+    let mut vm =
+        Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    vm.set_reg(1, FZ);
+    vm.set_s(0, f32::from_bits(1));
+    vm.set_s(1, f32::from_bits(0));
+    vm.set_s(2, f32::from_bits(0));
+    vm.set_s(3, f32::from_bits(0));
+    vm.call(BASE).expect("run");
+    assert_eq!(vm.get_s_bits(0), 0);
+    assert_eq!(vm.get_s_bits(1), 0);
+    assert_eq!(vm.get_reg(0) & FLAGS, IDC);
+    // FZ=0 control: the tiny product survives as a subnormal, silently.
+    assert_eq!(
+        run64(0xee20, 0x2b01, 0, min_normal64, 0.5f64.to_bits()),
+        (0x0008_0000_0000_0000, 0)
+    );
+}
