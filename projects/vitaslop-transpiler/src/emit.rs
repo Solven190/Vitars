@@ -6821,10 +6821,29 @@ fn emit_mul_ufc64(f: &mut Body, rn: u8, rm: u8) {
     emit_cumulative_or(f, 3);
 }
 
-/// Raise FPSCR.IXC when a finite scalar add/subtract result is inexact, via
-/// the TwoSum error term. Overflow already raises IXC. The f32 sum is formed
-/// in f64, where a lost tiny operand still leaves a nonzero error term.
-fn emit_addsub_ixc(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
+/// Push one scalar add/subtract operand as f64, promoting an f32 operand
+/// and negating the second operand for subtraction.
+fn emit_addsub_operand64(f: &mut Body, first: bool, sub: bool, rn: u8, rm: u8, double: bool) {
+    if double {
+        get_d_f64(f, if first { rn } else { rm });
+    } else {
+        get_s_f32(f, if first { rn } else { rm });
+        f.instruction(&W::F64PromoteF32);
+    }
+    if !first && sub {
+        f.instruction(&W::F64Neg);
+    }
+}
+
+/// Push the exact f64 sum (difference for `sub`) of the operands.
+fn emit_addsub_sum64(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
+    emit_addsub_operand64(f, true, sub, rn, rm, double);
+    emit_addsub_operand64(f, false, sub, rn, rm, double);
+    f.instruction(&W::F64Add);
+}
+
+/// Push whether both operands are finite and the rounded result is finite.
+fn emit_addsub_guard(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
     if double {
         emit_finite64(f, rn);
         emit_finite64(f, rm);
@@ -6854,38 +6873,26 @@ fn emit_addsub_ixc(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
         f.instruction(&W::I32LtU);
     }
     f.instruction(&W::I32And);
-    let operand = |f: &mut Body, first: bool| {
-        if double {
-            get_d_f64(f, if first { rn } else { rm });
-        } else {
-            get_s_f32(f, if first { rn } else { rm });
-            f.instruction(&W::F64PromoteF32);
-        }
-        if !first && sub {
-            f.instruction(&W::F64Neg);
-        }
-    };
-    macro_rules! push_sum {
-        () => {{
-            operand(f, true);
-            operand(f, false);
-            f.instruction(&W::F64Add);
-        }};
-    }
+}
+
+/// Push whether a finite scalar add/subtract result is inexact, via the
+/// TwoSum error term. The f32 sum is formed in f64, where a lost tiny
+/// operand still leaves a nonzero error term.
+fn emit_addsub_inexact(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
     macro_rules! push_bb {
         () => {{
-            push_sum!();
-            operand(f, true);
+            emit_addsub_sum64(f, sub, rn, rm, double);
+            emit_addsub_operand64(f, true, sub, rn, rm, double);
             f.instruction(&W::F64Sub);
         }};
     }
     // err = (a - (s - bb)) + (b - bb), with s = a + b and bb = s - a.
-    operand(f, true);
-    push_sum!();
+    emit_addsub_operand64(f, true, sub, rn, rm, double);
+    emit_addsub_sum64(f, sub, rn, rm, double);
     push_bb!();
     f.instruction(&W::F64Sub);
     f.instruction(&W::F64Sub);
-    operand(f, false);
+    emit_addsub_operand64(f, false, sub, rn, rm, double);
     push_bb!();
     f.instruction(&W::F64Sub);
     f.instruction(&W::F64Add);
@@ -6893,7 +6900,7 @@ fn emit_addsub_ixc(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
     f.instruction(&W::F64Ne);
     if !double {
         // The exact f64 sum can also round when narrowed to the f32 result.
-        push_sum!();
+        emit_addsub_sum64(f, sub, rn, rm, double);
         get_s_f32(f, rn);
         get_s_f32(f, rm);
         f.instruction(if sub { &W::F32Sub } else { &W::F32Add });
@@ -6901,8 +6908,53 @@ fn emit_addsub_ixc(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
         f.instruction(&W::F64Ne);
         f.instruction(&W::I32Or);
     }
+}
+
+/// Raise FPSCR.IXC when a finite scalar add/subtract result is inexact.
+/// Overflow already raises IXC.
+fn emit_addsub_ixc(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
+    emit_addsub_guard(f, sub, rn, rm, double);
+    emit_addsub_inexact(f, sub, rn, rm, double);
     f.instruction(&W::I32And);
     emit_ixc_or(f);
+}
+
+/// Push whether the exact f32 sum is tiny: its magnitude is below the
+/// minimum normal.
+fn emit_addsub_tiny32(f: &mut Body, sub: bool, rn: u8, rm: u8) {
+    emit_addsub_sum64(f, sub, rn, rm, false);
+    f.instruction(&W::F64Abs);
+    f.instruction(&W::F64Const((f32::MIN_POSITIVE as f64).into()));
+    f.instruction(&W::F64Lt);
+}
+
+/// Push whether the rounded f64 result is tiny: its magnitude is below the
+/// minimum normal. A result equal to the minimum normal is exact, since the
+/// exact sum is a multiple of the minimum subnormal.
+fn emit_addsub_tiny64(f: &mut Body, sub: bool, rn: u8, rm: u8) {
+    get_d_f64(f, rn);
+    get_d_f64(f, rm);
+    f.instruction(if sub { &W::F64Sub } else { &W::F64Add });
+    f.instruction(&W::I64ReinterpretF64);
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Const(0x0010_0000_0000_0000));
+    f.instruction(&W::I64LtU);
+}
+
+/// Raise FPSCR.UFC when a finite scalar add/subtract result is tiny before
+/// rounding and inexact.
+fn emit_addsub_ufc(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
+    emit_addsub_guard(f, sub, rn, rm, double);
+    emit_addsub_inexact(f, sub, rn, rm, double);
+    if double {
+        emit_addsub_tiny64(f, sub, rn, rm);
+    } else {
+        emit_addsub_tiny32(f, sub, rn, rm);
+    }
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32And);
+    emit_cumulative_or(f, 3);
 }
 
 /// Raise FPSCR.IXC when a finite f32 quotient is inexact. The f64 product
@@ -7150,8 +7202,14 @@ fn emit_arith_flags32(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     emit_ioc_or(f);
     emit_overflow_flags32(f, op, rn, rm);
     match op {
-        Add => emit_addsub_ixc(f, false, rn, rm, false),
-        Sub => emit_addsub_ixc(f, true, rn, rm, false),
+        Add => {
+            emit_addsub_ixc(f, false, rn, rm, false);
+            emit_addsub_ufc(f, false, rn, rm, false);
+        }
+        Sub => {
+            emit_addsub_ixc(f, true, rn, rm, false);
+            emit_addsub_ufc(f, true, rn, rm, false);
+        }
         Mul => {
             emit_mul_ixc32(f, rn, rm);
             emit_mul_ufc32(f, rn, rm);
@@ -7192,8 +7250,14 @@ fn emit_arith_flags64(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     emit_ioc_or(f);
     emit_overflow_flags64(f, op, rn, rm);
     match op {
-        Add => emit_addsub_ixc(f, false, rn, rm, true),
-        Sub => emit_addsub_ixc(f, true, rn, rm, true),
+        Add => {
+            emit_addsub_ixc(f, false, rn, rm, true);
+            emit_addsub_ufc(f, false, rn, rm, true);
+        }
+        Sub => {
+            emit_addsub_ixc(f, true, rn, rm, true);
+            emit_addsub_ufc(f, true, rn, rm, true);
+        }
         Mul => {
             emit_mul_ixc64(f, rn, rm);
             emit_mul_ufc64(f, rn, rm);

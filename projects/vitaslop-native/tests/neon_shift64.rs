@@ -1117,8 +1117,9 @@ fn fpscr_mul_inexact_raises_ixc() {
 fn fpscr_add_sub_inexact_raises_ixc() {
     const IOC: u32 = 1;
     const OFC: u32 = 1 << 2;
+    const UFC: u32 = 1 << 3;
     const IXC: u32 = 1 << 4;
-    const MASK: u32 = IOC | OFC | IXC;
+    const MASK: u32 = IOC | OFC | UFC | IXC;
     // vadd/vsub.f32 s7, s0, s1; vmrs r0, fpscr; bx lr
     let run32 = |hw2: u16, a: u32, b: u32| {
         let code: Vec<u8> = [0xee70, hw2, 0xeef1, 0x0a10, 0x4770]
@@ -1151,6 +1152,44 @@ fn fpscr_add_sub_inexact_raises_ixc() {
     assert_eq!(run32(0x3a20, inf, one), 0);
     assert_eq!(run32(0x3a20, 0x7f80_0001, one), IOC);
     assert_eq!(run32(0x3a20, 0x7fc0_0000, one), 0);
+    // Tiny exact results are silent: no UFC on add/sub, either sign or operation.
+    let min_normal = 2f32.powi(-126).to_bits();
+    let max_subnormal = min_normal - 1;
+    // Cancellation to one subnormal ulp, both signs and both operations.
+    assert_eq!(run32(0x3a60, min_normal, max_subnormal), 0);
+    assert_eq!(run32(0x3a20, min_normal, max_subnormal | 0x8000_0000), 0);
+    assert_eq!(run32(0x3a20, min_normal | 0x8000_0000, max_subnormal), 0);
+    assert_eq!(
+        run32(
+            0x3a60,
+            min_normal | 0x8000_0000,
+            max_subnormal | 0x8000_0000
+        ),
+        0
+    );
+    // The minimum normal itself, reached from below or above, both signs.
+    assert_eq!(run32(0x3a20, max_subnormal, 1), 0);
+    assert_eq!(
+        run32(0x3a20, max_subnormal | 0x8000_0000, 1 | 0x8000_0000),
+        0
+    );
+    assert_eq!(run32(0x3a60, min_normal, 1), 0);
+    assert_eq!(run32(0x3a20, min_normal | 0x8000_0000, 1), 0);
+    assert_eq!(run32(0x3a20, min_normal, 1), 0);
+    // Inexact just above the minimum normal raises IXC only, both signs.
+    assert_eq!(run32(0x3a20, 2f32.powi(-125).to_bits(), 1), IXC);
+    assert_eq!(
+        run32(
+            0x3a20,
+            2f32.powi(-125).to_bits() | 0x8000_0000,
+            1 | 0x8000_0000
+        ),
+        IXC
+    );
+    // Underflow to zero and subnormal sums are exact, hence silent.
+    assert_eq!(run32(0x3a20, 1, 1 | 0x8000_0000), 0);
+    assert_eq!(run32(0x3a60, 1, 1), 0);
+    assert_eq!(run32(0x3a20, 1, 1), 0);
 
     // vadd/vsub.f64 d2, d0, d1; vmrs r0, fpscr; bx lr
     let run64 = |hw2: u16, a: u64, b: u64| {
@@ -1183,6 +1222,50 @@ fn fpscr_add_sub_inexact_raises_ixc() {
     // Cancellation to a subnormal is exact: both operands are multiples of it.
     let min_normal = 2f64.powi(-1022).to_bits();
     assert_eq!(run64(0x2b41, min_normal, min_normal - 1), 0);
+    // Tiny exact results are silent: no UFC on add/sub, either sign or operation.
+    let max_subnormal = min_normal - 1;
+    assert_eq!(
+        run64(0x2b01, min_normal, max_subnormal | 0x8000_0000_0000_0000),
+        0
+    );
+    assert_eq!(
+        run64(0x2b01, min_normal | 0x8000_0000_0000_0000, max_subnormal),
+        0
+    );
+    assert_eq!(
+        run64(
+            0x2b41,
+            min_normal | 0x8000_0000_0000_0000,
+            max_subnormal | 0x8000_0000_0000_0000
+        ),
+        0
+    );
+    // The minimum normal itself, reached from below or above, both signs.
+    assert_eq!(run64(0x2b01, max_subnormal, 1), 0);
+    assert_eq!(
+        run64(
+            0x2b01,
+            max_subnormal | 0x8000_0000_0000_0000,
+            1 | 0x8000_0000_0000_0000
+        ),
+        0
+    );
+    assert_eq!(run64(0x2b01, min_normal | 0x8000_0000_0000_0000, 1), 0);
+    assert_eq!(run64(0x2b01, min_normal, 1), 0);
+    // Inexact just above the minimum normal raises IXC only, both signs.
+    assert_eq!(run64(0x2b01, 2f64.powi(-1021).to_bits(), 1), IXC);
+    assert_eq!(
+        run64(
+            0x2b01,
+            2f64.powi(-1021).to_bits() | 0x8000_0000_0000_0000,
+            1 | 0x8000_0000_0000_0000
+        ),
+        IXC
+    );
+    // Underflow to zero and subnormal sums are exact, hence silent.
+    assert_eq!(run64(0x2b01, 1, 1 | 0x8000_0000_0000_0000), 0);
+    assert_eq!(run64(0x2b41, 1, 1), 0);
+    assert_eq!(run64(0x2b01, 1, 1), 0);
     assert_eq!(run64(0x2b01, f64::MAX.to_bits(), f64::MAX.to_bits()), OFC | IXC);
     assert_eq!(run64(0x2b01, inf, inf | 0x8000_0000_0000_0000), IOC);
     assert_eq!(run64(0x2b01, inf, one), 0);
