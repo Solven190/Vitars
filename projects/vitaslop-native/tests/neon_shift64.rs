@@ -3139,3 +3139,345 @@ fn fpscr_flush_to_zero_scalar() {
         (0x0008_0000_0000_0000, 0)
     );
 }
+
+#[test]
+fn fpscr_flush_to_zero_mulacc() {
+    const IOC: u32 = 1;
+    const OFC: u32 = 1 << 2;
+    const UFC: u32 = 1 << 3;
+    const IXC: u32 = 1 << 4;
+    const IDC: u32 = 1 << 7;
+    const FZ: u32 = 1 << 24;
+    const FLAGS: u32 = IOC | OFC | UFC | IXC | IDC;
+    // Run `vmsr fpscr, r1` (seed), one f32 mul-acc writing s7, `vmrs r0,
+    // fpscr`. Returns (s7 bits, fpscr, s0 bits, s1 bits): the last two pin
+    // that a flushed source register keeps its subnormal bits.
+    let run32 = |hw1: u16, hw2: u16, seed: u32, acc: u32, a: u32, b: u32| -> (u32, u32, u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(7, f32::from_bits(acc));
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        (
+            vm.get_s_bits(7),
+            vm.get_reg(0) & FLAGS,
+            vm.get_s_bits(0),
+            vm.get_s_bits(1),
+        )
+    };
+    let flags32 = |hw1: u16, hw2: u16, seed: u32, acc: u32, a: u32, b: u32| -> u32 {
+        run32(hw1, hw2, seed, acc, a, b).1 & FLAGS
+    };
+    let one = 1.0f32.to_bits();
+    let inf = f32::INFINITY.to_bits();
+    let min_normal = 2f32.powi(-126).to_bits();
+    // vmla.f32 s7, s0, s1 (0xee40, 0x3a20); vmls (0xee40, 0x3a60);
+    // vnmla (0xee50, 0x3a60); vnmls (0xee50, 0x3a20).
+    // A subnormal product operand flushes to a signed zero with IDC, and
+    // a subnormal accumulator does too; both sources keep their bits.
+    assert_eq!(run32(0xee40, 0x3a20, FZ, 0, 1, one), (0, IDC, 1, one));
+    assert_eq!(
+        run32(0xee40, 0x3a20, FZ, 1, one, one),
+        (one, IDC, one, one)
+    );
+    assert_eq!(
+        run32(0xee40, 0x3a20, FZ, 0x8000_0001, one, one),
+        (one, IDC, one, one)
+    );
+    assert_eq!(run32(0xee40, 0x3a20, FZ, 1, 1, one), (0, IDC, 1, one));
+    // An exact tiny product flushes between the steps: the accumulate
+    // step sees a signed zero, so acc + 0 is exact and raises UFC only.
+    assert_eq!(
+        run32(0xee40, 0x3a20, FZ, 0, min_normal, 0.5f32.to_bits()),
+        (0, UFC, min_normal, 0.5f32.to_bits())
+    );
+    assert_eq!(
+        run32(0xee40, 0x3a20, FZ, one, min_normal, 0.5f32.to_bits()),
+        (one, UFC, min_normal, 0.5f32.to_bits())
+    );
+    // An inexact tiny product flushes the same way: the IXC the
+    // accumulate step would raise for the lost tiny product is
+    // suppressed, because the accumulate step runs on the flushed zero.
+    // (1 + 2^-23) * 2^-64 * 2^-64 = 2^-128 + 2^-151.
+    assert_eq!(
+        run32(0xee40, 0x3a20, FZ, 0, 0x1f80_0001, 0x1f80_0000),
+        (0, UFC, 0x1f80_0001, 0x1f80_0000)
+    );
+    assert_eq!(
+        run32(0xee40, 0x3a20, FZ, one, 0x1f80_0001, 0x1f80_0000),
+        (one, UFC, 0x1f80_0001, 0x1f80_0000)
+    );
+    assert_eq!(
+        run32(0xee40, 0x3a60, FZ, one, 0x1f80_0001, 0x1f80_0000),
+        (one, UFC, 0x1f80_0001, 0x1f80_0000)
+    );
+    // An exact tiny accumulate sum flushes with UFC and no IXC: the
+    // product itself is normal, only the sum is tiny. min_normal plus
+    // -(min_normal + 2^-149) is exactly -2^-149. This is the case the
+    // old dead-slice proof said could never fire at FZ=0; at FZ=1 the
+    // flush makes it UFC.
+    assert_eq!(
+        run32(0xee40, 0x3a20, FZ, min_normal, 0x8080_0001, one),
+        (0x8000_0000, UFC, 0x8080_0001, one)
+    );
+    assert_eq!(
+        run32(0xee40, 0x3a60, FZ, min_normal, 0x0080_0001, one),
+        (0x8000_0000, UFC, 0x0080_0001, one)
+    );
+    assert_eq!(
+        run32(0xee50, 0x3a60, FZ, 0x8080_0000, 0x0080_0001, one),
+        (0x8000_0000, UFC, 0x0080_0001, one)
+    );
+    assert_eq!(
+        run32(0xee50, 0x3a20, FZ, 0x8080_0000, 0x8080_0001, one),
+        (0x8000_0000, UFC, 0x8080_0001, one)
+    );
+    assert_eq!(
+        run32(0xee40, 0x3a20, 0, min_normal, 0x8080_0001, one),
+        (0x8000_0001, 0, 0x8080_0001, one)
+    );
+    // A flushed input turns 0 * inf into an invalid operation, and an
+    // infinite accumulator against an opposite-sign infinite product
+    // does the same, with no IDC.
+    assert_eq!(
+        flags32(0xee40, 0x3a20, FZ, one, 1, inf),
+        IOC | IDC
+    );
+    assert_eq!(
+        flags32(0xee40, 0x3a20, FZ, inf, 0xff80_0000, one),
+        IOC
+    );
+    assert_eq!(
+        flags32(0xee40, 0x3a60, FZ, inf, inf, one),
+        IOC
+    );
+    // Boundary product: exact 2^-126 - 2^-150 rounds (ties to even) to
+    // the minimum normal without FZ, but it is tiny before rounding, so
+    // FZ flushes it with UFC and no IXC. a = (2^24 - 1) * 2^-87,
+    // b = 2^-63.
+    assert_eq!(
+        run32(0xee40, 0x3a20, FZ, 0, 0x1fff_ffff, 0x2000_0000),
+        (0, UFC, 0x1fff_ffff, 0x2000_0000)
+    );
+    assert_eq!(
+        run32(0xee40, 0x3a20, FZ, one, 0x1fff_ffff, 0x2000_0000),
+        (one, UFC, 0x1fff_ffff, 0x2000_0000)
+    );
+    assert_eq!(
+        run32(0xee40, 0x3a20, 0, 0, 0x1fff_ffff, 0x2000_0000),
+        (min_normal, UFC | IXC, 0x1fff_ffff, 0x2000_0000)
+    );
+    // A non-tiny inexact accumulate step still raises IXC under FZ.
+    assert_eq!(
+        run32(0xee40, 0x3a20, FZ, one, one, 2f32.powi(-24).to_bits()),
+        (one, IXC, one, 2f32.powi(-24).to_bits())
+    );
+    // vnmla/vnmls sign of the flushed product: -0 - (+0) is -0,
+    // -0 + (+0) is +0 under round-to-nearest.
+    assert_eq!(
+        run32(0xee50, 0x3a60, FZ, 0, min_normal, 0.5f32.to_bits()),
+        (0x8000_0000, UFC, min_normal, 0.5f32.to_bits())
+    );
+    assert_eq!(
+        run32(0xee50, 0x3a20, FZ, 0, min_normal, 0.5f32.to_bits()),
+        (0, UFC, min_normal, 0.5f32.to_bits())
+    );
+    // The destination may be an operand: vmla.f32 s0, s0, s1 is
+    // (0xee00, 0x0a20) and vmla.f32 s1, s0, s1 is (0xee40, 0x0a20).
+    // The accumulator is also the product operand there, so the flush
+    // and restore must not corrupt it before the add, and must not
+    // restore over the result.
+    let run32_alias = |hw1: u16, hw2: u16, a: u32, b: u32| -> (u32, u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, FZ);
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(0), vm.get_s_bits(1), vm.get_reg(0) & FLAGS)
+    };
+    assert_eq!(run32_alias(0xee00, 0x0a20, 1, one), (0, one, IDC));
+    assert_eq!(run32_alias(0xee40, 0x0a20, 1, one), (1, one, IDC));
+    assert_eq!(
+        run32_alias(0xee00, 0x0a20, min_normal, 0xbf80_0001),
+        (0x8000_0000, 0xbf80_0001, UFC)
+    );
+    assert_eq!(
+        run32_alias(0xee40, 0x0a20, 0xbf80_0001, min_normal),
+        (0xbf80_0001, 0x8000_0000, UFC)
+    );
+    // FZ=0 controls: nothing flushes, tiny products and sums survive.
+    assert_eq!(
+        run32(0xee40, 0x3a20, 0, 0, min_normal, 0.5f32.to_bits()),
+        (0x0040_0000, 0, min_normal, 0.5f32.to_bits())
+    );
+    assert_eq!(
+        run32(0xee40, 0x3a20, 0, 0, 0x1f80_0001, 0x1f80_0000),
+        (0x0020_0000, UFC | IXC, 0x1f80_0001, 0x1f80_0000)
+    );
+    assert_eq!(
+        run32(0xee40, 0x3a20, 0, one, one, 2f32.powi(-24).to_bits()),
+        (one, IXC, one, 2f32.powi(-24).to_bits())
+    );
+
+    // Double precision: vmla/vmls/vnmla/vnmls.f64 d2, d0, d1 are
+    // (0xee00, 0x2b01), (0xee00, 0x2b41), (0xee10, 0x2b41), (0xee10, 0x2b01).
+    let run64 = |hw1: u16, hw2: u16, seed: u32, acc: u64, a: u64, b: u64| -> (u64, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        for (n, w) in [
+            a as u32,
+            (a >> 32) as u32,
+            b as u32,
+            (b >> 32) as u32,
+            acc as u32,
+            (acc >> 32) as u32,
+        ]
+        .iter()
+        .enumerate()
+        {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        (
+            u64::from(vm.get_s_bits(4)) | (u64::from(vm.get_s_bits(5)) << 32),
+            vm.get_reg(0) & FLAGS,
+        )
+    };
+    let flags64 = |hw1: u16, hw2: u16, seed: u32, acc: u64, a: u64, b: u64| -> u32 {
+        run64(hw1, hw2, seed, acc, a, b).1 & FLAGS
+    };
+    let one64 = 1.0f64.to_bits();
+    let inf64 = f64::INFINITY.to_bits();
+    let min_normal64 = 2f64.powi(-1022).to_bits();
+    assert_eq!(run64(0xee00, 0x2b01, FZ, 0, 1, one64), (0, IDC));
+    assert_eq!(
+        run64(0xee00, 0x2b01, FZ, 1, one64, one64),
+        (one64, IDC)
+    );
+    assert_eq!(
+        run64(0xee00, 0x2b01, FZ, 0, min_normal64, 0.5f64.to_bits()),
+        (0, UFC)
+    );
+    assert_eq!(
+        run64(0xee00, 0x2b01, FZ, one64, min_normal64, 0.5f64.to_bits()),
+        (one64, UFC)
+    );
+    assert_eq!(
+        run64(
+            0xee00,
+            0x2b01,
+            FZ,
+            0,
+            0x1ff0_0000_0000_0001,
+            0x1ff0_0000_0000_0000
+        ),
+        (0, UFC)
+    );
+    assert_eq!(
+        run64(
+            0xee00,
+            0x2b01,
+            FZ,
+            one64,
+            0x1ff0_0000_0000_0001,
+            0x1ff0_0000_0000_0000
+        ),
+        (one64, UFC)
+    );
+    // min_normal plus -(min_normal + 2^-1074) is exactly -2^-1074.
+    assert_eq!(
+        run64(0xee00, 0x2b01, FZ, min_normal64, 0x8010_0000_0000_0001, one64),
+        (0x8000_0000_0000_0000, UFC)
+    );
+    assert_eq!(
+        run64(0xee00, 0x2b41, FZ, min_normal64, 0x0010_0000_0000_0001, one64),
+        (0x8000_0000_0000_0000, UFC)
+    );
+    assert_eq!(
+        run64(0xee10, 0x2b41, FZ, 0x8010_0000_0000_0000, 0x0010_0000_0000_0001, one64),
+        (0x8000_0000_0000_0000, UFC)
+    );
+    assert_eq!(
+        run64(0xee00, 0x2b01, 0, min_normal64, 0x8010_0000_0000_0001, one64),
+        (0x8000_0000_0000_0001, 0)
+    );
+    assert_eq!(
+        flags64(0xee00, 0x2b01, FZ, one64, 1, inf64),
+        IOC | IDC
+    );
+    // Boundary product: above_min * (1 - 2^-52) is tiny and inexact, so
+    // it flushes under FZ and raises UFC|IXC without it; above_min *
+    // (1 - 2^-53) is above the minimum normal, so IXC only either way.
+    let above_min = (f64::MIN_POSITIVE * (1.0 + f64::EPSILON)).to_bits();
+    assert_eq!(
+        run64(0xee00, 0x2b01, FZ, 0, above_min, (1.0 - 2f64.powi(-52)).to_bits()),
+        (0, UFC)
+    );
+    assert_eq!(
+        run64(0xee00, 0x2b01, FZ, one64, above_min, (1.0 - 2f64.powi(-52)).to_bits()),
+        (one64, UFC)
+    );
+    assert_eq!(
+        run64(0xee00, 0x2b01, 0, 0, above_min, (1.0 - 2f64.powi(-52)).to_bits()),
+        (min_normal64, UFC | IXC)
+    );
+    assert_eq!(
+        run64(0xee00, 0x2b01, FZ, 0, above_min, (1.0 - 2f64.powi(-53)).to_bits()),
+        (min_normal64, IXC)
+    );
+    // The destination may be an operand: vmla.f64 d0, d0, d1 is
+    // (0xee00, 0x0b01); the flushed accumulate sum lands in d0.
+    let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xee00, 0x0b01, 0xeef1, 0x0a10, 0x4770]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+    let abi = HostAbi::default();
+    let mut vm =
+        Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    vm.set_reg(1, FZ);
+    for (n, w) in [
+        min_normal64 as u32,
+        (min_normal64 >> 32) as u32,
+        0x0000_0001,
+        0xbff0_0000,
+    ]
+    .iter()
+    .enumerate()
+    {
+        vm.set_s(n as u8, f32::from_bits(*w));
+    }
+    vm.call(BASE).expect("run");
+    assert_eq!(
+        u64::from(vm.get_s_bits(0)) | (u64::from(vm.get_s_bits(1)) << 32),
+        0x8000_0000_0000_0000
+    );
+    assert_eq!(vm.get_reg(0) & FLAGS, UFC);
+    // FZ=0 controls: the tiny product and sum survive as subnormals.
+    assert_eq!(
+        run64(0xee00, 0x2b01, 0, 0, min_normal64, 0.5f64.to_bits()),
+        (0x0008_0000_0000_0000, 0)
+    );
+    assert_eq!(
+        run64(0xee00, 0x2b01, FZ, one64, one64, 2f64.powi(-53).to_bits()),
+        (one64, IXC)
+    );
+}

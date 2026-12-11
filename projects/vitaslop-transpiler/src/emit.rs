@@ -2341,9 +2341,16 @@ const L_FZ_S1: u32 = L_I32_COUNT + 1;
 /// exact result tiny before rounding). Set by the flag call, read by the arm
 /// to replace the result with a signed zero.
 const L_FZ_TINY: u32 = L_I32_COUNT + 2;
+/// Whether the current multiply-accumulate flushed its accumulate-step
+/// result (FZ set and the exact accumulate sum tiny before rounding). Set
+/// by the mul-acc flag call, read by the arm to replace the result with a
+/// signed zero. Distinct from `L_FZ_TINY`, which is the product step: the
+/// product flushes between the steps, so the two steps flush
+/// independently, and a flushed product makes the accumulate step exact.
+const L_FZ_TINY_ACC: u32 = L_I32_COUNT + 3;
 /// i64 scratch, used to split/merge a double register across its two aliased
 /// single-register halves. Index follows the i32 locals.
-const L_D64: u32 = L_I32_COUNT + 3;
+const L_D64: u32 = L_I32_COUNT + 4;
 /// Flush-to-zero scratch: the saved bits of the first and second f64 source
 /// operands, the double-precision twins of `L_FZ_S0`/`L_FZ_S1`.
 const L_FZ_D0: u32 = L_D64 + 1;
@@ -3790,7 +3797,7 @@ fn emit_func(
 fn func_locals(promoted: u32) -> Vec<(u32, ValType)> {
     // Four v128 scratches, then the eight low-bank NEON cache quads (`L_NQ0`..).
     let mut locals = vec![
-        (L_I32_COUNT + 3, ValType::I32),
+        (L_I32_COUNT + 4, ValType::I32),
         (3, ValType::I64),
         (4 + NQ_COUNT, ValType::V128),
     ];
@@ -5985,9 +5992,11 @@ fn fbinop64(op: crate::ir::FBinOp) -> W<'static> {
 // source register is not altered: the arm saves the original bits before
 // flushing and restores them after the operation, skipping a register that
 // is also the destination. `vabs`/`vneg`/`vmov` are not floating-point
-// operations and never flush. Multiply-accumulate and the conversions are a
-// separate batch: their flag calls do not set `L_FZ_TINY`, so no arm reads
-// it for them.
+// operations and never flush. Multiply-accumulate flushes in two steps:
+// the product flushes between the steps and the accumulate sum flushes
+// after it, so it has its own tiny flag (`L_FZ_TINY_ACC`). The
+// conversions are a separate batch: their flag calls do not set either
+// tiny flag, so no arm reads them for them.
 
 /// Push FPSCR.FZ as 0/1.
 fn emit_fz_bit(f: &mut Body) {
@@ -6000,13 +6009,18 @@ fn emit_fz_bit(f: &mut Body) {
 
 /// Flush S`n` to a signed zero when FZ is set and it holds a subnormal,
 /// ORing IDC when a flush happens. The original bits are saved in `save`
-/// first; the caller restores them after the operation. No-op when FZ is
-/// clear, so the common FZ=0 path pays only the one bit test.
-fn emit_fz_flush_s32(f: &mut Body, n: u8, save: u32) {
+/// first when one is given; the caller restores them after the operation.
+/// With no save slot the bits are lost, so that form is only for a
+/// register the operation overwrites anyway (the multiply-accumulate
+/// accumulator). No-op when FZ is clear, so the common FZ=0 path pays only
+/// the one bit test.
+fn emit_fz_flush_s32(f: &mut Body, n: u8, save: Option<u32>) {
     emit_fz_bit(f);
     f.instruction(&W::If(BlockType::Empty));
-    f.instruction(&W::GlobalGet(abi::vfp_s_global(n)));
-    f.instruction(&W::LocalSet(save));
+    if let Some(save) = save {
+        f.instruction(&W::GlobalGet(abi::vfp_s_global(n)));
+        f.instruction(&W::LocalSet(save));
+    }
     // Subnormal: 1 <= |x| <= 0x007fffff, i.e. (|x| - 1) <u 0x007fffff.
     f.instruction(&W::GlobalGet(abi::vfp_s_global(n)));
     f.instruction(&W::I32Const(0x7fff_ffff));
@@ -6029,11 +6043,13 @@ fn emit_fz_flush_s32(f: &mut Body, n: u8, save: u32) {
 /// Flush D`n` to a signed zero when FZ is set and it holds a subnormal, the
 /// f64 twin of [`emit_fz_flush_s32`]. Reads and writes through
 /// `get_d_bits`/`set_d_bits`, like every other scalar double access.
-fn emit_fz_flush_d64(f: &mut Body, n: u8, save: u32) {
+fn emit_fz_flush_d64(f: &mut Body, n: u8, save: Option<u32>) {
     emit_fz_bit(f);
     f.instruction(&W::If(BlockType::Empty));
-    get_d_bits(f, n);
-    f.instruction(&W::LocalSet(save));
+    if let Some(save) = save {
+        get_d_bits(f, n);
+        f.instruction(&W::LocalSet(save));
+    }
     // Subnormal: 1 <= |x| <= 0x000fffffffffffff.
     get_d_bits(f, n);
     f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
@@ -6074,17 +6090,17 @@ fn emit_fz_restore_d64(f: &mut Body, n: u8, save: u32) {
 
 /// Flush two f32 source registers for one operation (once when they alias).
 fn emit_fz_flush_s32_pair(f: &mut Body, rn: u8, rm: u8) {
-    emit_fz_flush_s32(f, rn, L_FZ_S0);
+    emit_fz_flush_s32(f, rn, Some(L_FZ_S0));
     if rm != rn {
-        emit_fz_flush_s32(f, rm, L_FZ_S1);
+        emit_fz_flush_s32(f, rm, Some(L_FZ_S1));
     }
 }
 
 /// Flush two f64 source registers for one operation (once when they alias).
 fn emit_fz_flush_d64_pair(f: &mut Body, rn: u8, rm: u8) {
-    emit_fz_flush_d64(f, rn, L_FZ_D0);
+    emit_fz_flush_d64(f, rn, Some(L_FZ_D0));
     if rm != rn {
-        emit_fz_flush_d64(f, rm, L_FZ_D1);
+        emit_fz_flush_d64(f, rm, Some(L_FZ_D1));
     }
 }
 
@@ -6110,12 +6126,12 @@ fn emit_fz_restore_d64_pair(f: &mut Body, rn: u8, rm: u8, rd: u8) {
 }
 
 /// Replace the f32 result in S`rd` with a signed zero when the flag call
-/// set `L_FZ_TINY` (FZ set and the exact result tiny before rounding).
+/// set `tiny` (FZ set and the exact result tiny before rounding).
 /// The sign comes from the computed result, which has the right sign in
 /// every flushed case (including the boundary case, where the rounded
 /// result is the minimum normal).
-fn emit_fz_flush_result_s32(f: &mut Body, rd: u8) {
-    f.instruction(&W::LocalGet(L_FZ_TINY));
+fn emit_fz_flush_result_s32(f: &mut Body, rd: u8, tiny: u32) {
+    f.instruction(&W::LocalGet(tiny));
     f.instruction(&W::If(BlockType::Empty));
     f.instruction(&W::GlobalGet(abi::vfp_s_global(rd)));
     f.instruction(&W::I32Const(0x8000_0000u32 as i32));
@@ -6125,9 +6141,9 @@ fn emit_fz_flush_result_s32(f: &mut Body, rd: u8) {
 }
 
 /// Replace the f64 result in D`rd` with a signed zero when the flag call
-/// set `L_FZ_TINY`, the f64 twin of [`emit_fz_flush_result_s32`].
-fn emit_fz_flush_result_d64(f: &mut Body, rd: u8) {
-    f.instruction(&W::LocalGet(L_FZ_TINY));
+/// set `tiny`, the f64 twin of [`emit_fz_flush_result_s32`].
+fn emit_fz_flush_result_d64(f: &mut Body, rd: u8, tiny: u32) {
+    f.instruction(&W::LocalGet(tiny));
     f.instruction(&W::If(BlockType::Empty));
     get_d_bits(f, rd);
     f.instruction(&W::I64Const(0x8000_0000_0000_0000u64 as i64));
@@ -6136,21 +6152,34 @@ fn emit_fz_flush_result_d64(f: &mut Body, rd: u8) {
     f.instruction(&W::End);
 }
 
-/// Run `emit_ixc` unless the result was flushed (`L_FZ_TINY` set): a
+/// Run `emit_ixc` unless the result was flushed (`tiny` set): a
 /// flushed result raises UFC, never IXC (DDI0406C, "Floating-point
 /// exceptions").
-fn emit_fz_guarded_ixc(f: &mut Body, emit_ixc: impl FnOnce(&mut Body)) {
-    f.instruction(&W::LocalGet(L_FZ_TINY));
+fn emit_fz_guarded_ixc(f: &mut Body, tiny: u32, emit_ixc: impl FnOnce(&mut Body)) {
+    f.instruction(&W::LocalGet(tiny));
     f.instruction(&W::I32Eqz);
     f.instruction(&W::If(BlockType::Empty));
     emit_ixc(f);
     f.instruction(&W::End);
 }
 
-/// OR `L_FZ_TINY` into FPSCR.UFC: a flushed result raises UFC whether or
+/// Run `emit_ixc` unless either step of a multiply-accumulate flushed:
+/// a flushed product makes the accumulate step exact (it adds a signed
+/// zero), and a flushed accumulate result never raises IXC either.
+fn emit_fz_guarded_ixc2(f: &mut Body, tiny_a: u32, tiny_b: u32, emit_ixc: impl FnOnce(&mut Body)) {
+    f.instruction(&W::LocalGet(tiny_a));
+    f.instruction(&W::LocalGet(tiny_b));
+    f.instruction(&W::I32Or);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::If(BlockType::Empty));
+    emit_ixc(f);
+    f.instruction(&W::End);
+}
+
+/// OR `tiny` into FPSCR.UFC: a flushed result raises UFC whether or
 /// not it is inexact.
-fn emit_fz_flush_ufc(f: &mut Body) {
-    f.instruction(&W::LocalGet(L_FZ_TINY));
+fn emit_fz_flush_ufc(f: &mut Body, tiny: u32) {
+    f.instruction(&W::LocalGet(tiny));
     emit_cumulative_or(f, 3);
 }
 
@@ -6180,21 +6209,36 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             get_s_f32(f, *rm);
             f.instruction(&fbinop(*op));
             set_s_f32(f, *rd);
-            emit_fz_flush_result_s32(f, *rd);
+            emit_fz_flush_result_s32(f, *rd, L_FZ_TINY);
             emit_fz_restore_s32_pair(f, *rn, *rm, *rd);
         }
         MulAcc32 { rd, rn, rm, sub, neg } => {
+            emit_fz_flush_s32_pair(f, *rn, *rm);
+            // The accumulator flushes in place: the result overwrites it,
+            // so its original bits are never needed again.
+            emit_fz_flush_s32(f, *rd, None);
             emit_mul_acc_flags32(f, *rd, *rn, *rm, *sub, *neg);
-            // rd = (-rd if neg else rd) +/- (rn * rm), non-fused.
+            // rd = (-rd if neg else rd) +/- (rn * rm), non-fused. The
+            // product flushes between the steps when the flag call set
+            // `L_FZ_TINY`: the selected zero takes the product's sign.
             get_s_f32(f, *rd);
             if *neg {
                 f.instruction(&W::F32Neg);
             }
+            f.instruction(&W::F32Const(0.0f32.into()));
             get_s_f32(f, *rn);
             get_s_f32(f, *rm);
             f.instruction(&W::F32Mul);
+            f.instruction(&W::F32Copysign);
+            get_s_f32(f, *rn);
+            get_s_f32(f, *rm);
+            f.instruction(&W::F32Mul);
+            f.instruction(&W::LocalGet(L_FZ_TINY));
+            f.instruction(&W::Select);
             f.instruction(if *sub { &W::F32Sub } else { &W::F32Add });
             set_s_f32(f, *rd);
+            emit_fz_flush_result_s32(f, *rd, L_FZ_TINY_ACC);
+            emit_fz_restore_s32_pair(f, *rn, *rm, *rd);
         }
         NegMul32 { rd, rn, rm } => {
             emit_fz_flush_s32_pair(f, *rn, *rm);
@@ -6204,7 +6248,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(&W::F32Mul);
             f.instruction(&W::F32Neg);
             set_s_f32(f, *rd);
-            emit_fz_flush_result_s32(f, *rd);
+            emit_fz_flush_result_s32(f, *rd, L_FZ_TINY);
             emit_fz_restore_s32_pair(f, *rn, *rm, *rd);
         }
         Neg32 { rd, rm } => {
@@ -6218,7 +6262,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             set_s_f32(f, *rd);
         }
         Sqrt32 { rd, rm } => {
-            emit_fz_flush_s32(f, *rm, L_FZ_S0);
+            emit_fz_flush_s32(f, *rm, Some(L_FZ_S0));
             emit_sqrt_flags32(f, *rm);
             get_s_f32(f, *rm);
             f.instruction(&W::F32Sqrt);
@@ -6265,11 +6309,11 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             rm,
             signaling,
         } => {
-            emit_fz_flush_s32(f, *rn, L_FZ_S0);
+            emit_fz_flush_s32(f, *rn, Some(L_FZ_S0));
             if let Some(m) = rm
                 && *m != *rn
             {
-                emit_fz_flush_s32(f, *m, L_FZ_S1);
+                emit_fz_flush_s32(f, *m, Some(L_FZ_S1));
             }
             emit_vfp_cmp(f, *rn, *rm, *signaling);
             emit_fz_restore_s32(f, *rn, L_FZ_S0);
@@ -6359,20 +6403,32 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             get_d_f64(f, *rm);
             f.instruction(&fbinop64(*op));
             set_d_f64(f, *rd);
-            emit_fz_flush_result_d64(f, *rd);
+            emit_fz_flush_result_d64(f, *rd, L_FZ_TINY);
             emit_fz_restore_d64_pair(f, *rn, *rm, *rd);
         }
         MulAcc64 { rd, rn, rm, sub, neg } => {
+            emit_fz_flush_d64_pair(f, *rn, *rm);
+            // The accumulator flushes in place (see `MulAcc32`).
+            emit_fz_flush_d64(f, *rd, None);
             emit_mul_acc_flags64(f, *rd, *rn, *rm, *sub, *neg);
             get_d_f64(f, *rd);
             if *neg {
                 f.instruction(&W::F64Neg);
             }
+            f.instruction(&W::F64Const(0.0f64.into()));
             get_d_f64(f, *rn);
             get_d_f64(f, *rm);
             f.instruction(&W::F64Mul);
+            f.instruction(&W::F64Copysign);
+            get_d_f64(f, *rn);
+            get_d_f64(f, *rm);
+            f.instruction(&W::F64Mul);
+            f.instruction(&W::LocalGet(L_FZ_TINY));
+            f.instruction(&W::Select);
             f.instruction(if *sub { &W::F64Sub } else { &W::F64Add });
             set_d_f64(f, *rd);
+            emit_fz_flush_result_d64(f, *rd, L_FZ_TINY_ACC);
+            emit_fz_restore_d64_pair(f, *rn, *rm, *rd);
         }
         NegMul64 { rd, rn, rm } => {
             emit_fz_flush_d64_pair(f, *rn, *rm);
@@ -6382,7 +6438,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(&W::F64Mul);
             f.instruction(&W::F64Neg);
             set_d_f64(f, *rd);
-            emit_fz_flush_result_d64(f, *rd);
+            emit_fz_flush_result_d64(f, *rd, L_FZ_TINY);
             emit_fz_restore_d64_pair(f, *rn, *rm, *rd);
         }
         Neg64 { rd, rm } => {
@@ -6396,7 +6452,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             set_d_f64(f, *rd);
         }
         Sqrt64 { rd, rm } => {
-            emit_fz_flush_d64(f, *rm, L_FZ_D0);
+            emit_fz_flush_d64(f, *rm, Some(L_FZ_D0));
             emit_sqrt_flags64(f, *rm);
             get_d_f64(f, *rm);
             f.instruction(&W::F64Sqrt);
@@ -6417,11 +6473,11 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             rm,
             signaling,
         } => {
-            emit_fz_flush_d64(f, *rn, L_FZ_D0);
+            emit_fz_flush_d64(f, *rn, Some(L_FZ_D0));
             if let Some(m) = rm
                 && *m != *rn
             {
-                emit_fz_flush_d64(f, *m, L_FZ_D1);
+                emit_fz_flush_d64(f, *m, Some(L_FZ_D1));
             }
             emit_vfp_cmp64(f, *rn, *rm, *signaling);
             emit_fz_restore_d64(f, *rn, L_FZ_D0);
@@ -7523,9 +7579,9 @@ fn emit_div_flags32(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::I32And);
     f.instruction(&W::I32And);
     f.instruction(&W::LocalSet(L_FZ_TINY));
-    emit_fz_guarded_ixc(f, |f| emit_div_ixc32(f, rn, rm));
+    emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_div_ixc32(f, rn, rm));
     emit_div_ufc32(f, rn, rm);
-    emit_fz_flush_ufc(f);
+    emit_fz_flush_ufc(f, L_FZ_TINY);
 }
 
 /// Raise FPSCR.IOC/DZC/OFC/UFC/IXC for `vdiv.f64`, before the result overwrites either operand.
@@ -7556,9 +7612,9 @@ fn emit_div_flags64(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::I32And);
     f.instruction(&W::I32And);
     f.instruction(&W::LocalSet(L_FZ_TINY));
-    emit_fz_guarded_ixc(f, |f| emit_div_ixc64(f, rn, rm));
+    emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_div_ixc64(f, rn, rm));
     emit_div_ufc64(f, rn, rm);
-    emit_fz_flush_ufc(f);
+    emit_fz_flush_ufc(f, L_FZ_TINY);
 }
 
 /// Push whether S`rn` and S`rm` have different signs.
@@ -7646,20 +7702,20 @@ fn emit_arith_flags32(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     f.instruction(&W::LocalSet(L_FZ_TINY));
     match op {
         Add => {
-            emit_fz_guarded_ixc(f, |f| emit_addsub_ixc(f, false, rn, rm, false));
+            emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_addsub_ixc(f, false, rn, rm, false));
             emit_addsub_ufc(f, false, rn, rm, false);
         }
         Sub => {
-            emit_fz_guarded_ixc(f, |f| emit_addsub_ixc(f, true, rn, rm, false));
+            emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_addsub_ixc(f, true, rn, rm, false));
             emit_addsub_ufc(f, true, rn, rm, false);
         }
         Mul => {
-            emit_fz_guarded_ixc(f, |f| emit_mul_ixc32(f, rn, rm));
+            emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_mul_ixc32(f, rn, rm));
             emit_mul_ufc32(f, rn, rm);
         }
         Div => unreachable!(),
     }
-    emit_fz_flush_ufc(f);
+    emit_fz_flush_ufc(f, L_FZ_TINY);
 }
 
 /// Raise FPSCR.IOC/OFC/UFC/IXC for `vadd`/`vsub`/`vmul.f64`, before the result overwrites either operand.
@@ -7723,20 +7779,20 @@ fn emit_arith_flags64(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     f.instruction(&W::LocalSet(L_FZ_TINY));
     match op {
         Add => {
-            emit_fz_guarded_ixc(f, |f| emit_addsub_ixc(f, false, rn, rm, true));
+            emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_addsub_ixc(f, false, rn, rm, true));
             emit_addsub_ufc(f, false, rn, rm, true);
         }
         Sub => {
-            emit_fz_guarded_ixc(f, |f| emit_addsub_ixc(f, true, rn, rm, true));
+            emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_addsub_ixc(f, true, rn, rm, true));
             emit_addsub_ufc(f, true, rn, rm, true);
         }
         Mul => {
-            emit_fz_guarded_ixc(f, |f| emit_mul_ixc64(f, rn, rm));
+            emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_mul_ixc64(f, rn, rm));
             emit_mul_ufc64(f, rn, rm);
         }
         Div => unreachable!(),
     }
-    emit_fz_flush_ufc(f);
+    emit_fz_flush_ufc(f, L_FZ_TINY);
 }
 
 /// Push the sign bit of S`n`.
@@ -7776,6 +7832,84 @@ fn emit_product_inf64(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::I64And);
     f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
     f.instruction(&W::I64Eq);
+}
+
+/// Push the exact f64 sum of the signed f32 accumulator and the signed
+/// rounded f32 product. The f64 sum of two f32 values is exact, like
+/// [`emit_addsub_sum64`]; the caller applies the product-flush guard, so
+/// this always reads the rounded product, which is the accumulate operand
+/// whenever the product did not flush.
+fn emit_mul_acc_exact_sum64(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
+    get_s_f32(f, rd);
+    if neg {
+        f.instruction(&W::F32Neg);
+    }
+    f.instruction(&W::F64PromoteF32);
+    get_s_f32(f, rn);
+    get_s_f32(f, rm);
+    f.instruction(&W::F32Mul);
+    if sub {
+        f.instruction(&W::F32Neg);
+    }
+    f.instruction(&W::F64PromoteF32);
+    f.instruction(&W::F64Add);
+}
+
+/// Push whether the exact f32 accumulate sum is tiny: its magnitude is
+/// below the minimum normal.
+fn emit_mul_acc_tiny32(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
+    emit_mul_acc_exact_sum64(f, rd, rn, rm, sub, neg);
+    f.instruction(&W::F64Abs);
+    f.instruction(&W::F64Const((f32::MIN_POSITIVE as f64).into()));
+    f.instruction(&W::F64Lt);
+}
+
+/// Push whether the exact f32 accumulate sum is nonzero.
+fn emit_mul_acc_nonzero32(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
+    emit_mul_acc_exact_sum64(f, rd, rn, rm, sub, neg);
+    f.instruction(&W::F64Const(0.0f64.into()));
+    f.instruction(&W::F64Ne);
+}
+
+/// Push the rounded f64 accumulate sum: the signed accumulator plus or
+/// minus the rounded product.
+fn emit_mul_acc_rounded_sum64(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
+    get_d_f64(f, rd);
+    if neg {
+        f.instruction(&W::F64Neg);
+    }
+    get_d_f64(f, rn);
+    get_d_f64(f, rm);
+    f.instruction(&W::F64Mul);
+    if sub {
+        f.instruction(&W::F64Neg);
+    }
+    f.instruction(&W::F64Add);
+}
+
+/// Push whether the exact f64 accumulate sum is tiny: the rounded sum is
+/// below the minimum normal. A rounded sum equal to the minimum normal is
+/// exact, since the exact sum is a multiple of the minimum subnormal (the
+/// same grid argument as [`emit_addsub_tiny64`]).
+fn emit_mul_acc_tiny64(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
+    emit_mul_acc_rounded_sum64(f, rd, rn, rm, sub, neg);
+    f.instruction(&W::I64ReinterpretF64);
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Const(0x0010_0000_0000_0000));
+    f.instruction(&W::I64LtU);
+}
+
+/// Push whether the exact f64 accumulate sum is nonzero: the rounded sum
+/// is zero exactly when the exact sum is (a nonzero exact sum is a
+/// multiple of the minimum subnormal, so it rounds to a nonzero value).
+fn emit_mul_acc_nonzero64(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
+    emit_mul_acc_rounded_sum64(f, rd, rn, rm, sub, neg);
+    f.instruction(&W::I64ReinterpretF64);
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+    f.instruction(&W::I64Eqz);
+    f.instruction(&W::I32Eqz);
 }
 
 /// Raise FPSCR.OFC/IXC when an f32 multiply-accumulate step overflows.
@@ -8021,9 +8155,45 @@ fn emit_mul_acc_flags32(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bo
     f.instruction(&W::I32Or);
     emit_ioc_or(f);
     emit_mul_acc_overflow_flags32(f, rd, rn, rm, sub, neg);
-    emit_mul_ixc32(f, rn, rm);
+    // Flush-to-zero, product step: FZ set and the exact product tiny
+    // before rounding and nonzero (see `emit_arith_flags32`). The arm
+    // reads `L_FZ_TINY` to replace the product with a signed zero before
+    // the add; the IXC call is skipped when it is set and UFC is raised
+    // for it whether or not the product is inexact.
+    emit_fz_bit(f);
+    emit_mul_tiny32(f, rn, rm);
+    // Nonzero: the exact product is zero exactly when an operand is.
+    emit_nonzero32(f, rn);
+    emit_nonzero32(f, rm);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32And);
+    f.instruction(&W::LocalSet(L_FZ_TINY));
+    emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_mul_ixc32(f, rn, rm));
     emit_mul_ufc32(f, rn, rm);
-    emit_mul_acc_ixc(f, rd, rn, rm, sub, neg, false);
+    emit_fz_flush_ufc(f, L_FZ_TINY);
+    // Flush-to-zero, accumulate step: FZ set, the product did not flush,
+    // and the exact accumulate sum tiny before rounding and nonzero. A
+    // flushed product makes the accumulate step exact (it adds a signed
+    // zero), so the product-flush guard is load-bearing: without it an
+    // exact-tiny sum computed from the rounded product would wrongly
+    // flush when the product itself flushed. A tiny exact sum is never
+    // inexact (both accumulate operands are values of the target
+    // precision, so the sum is a multiple of the minimum subnormal), so
+    // at FZ=0 this never fires and at FZ=1 the flush itself raises UFC.
+    emit_fz_bit(f);
+    f.instruction(&W::LocalGet(L_FZ_TINY));
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32And);
+    emit_mul_acc_tiny32(f, rd, rn, rm, sub, neg);
+    f.instruction(&W::I32And);
+    emit_mul_acc_nonzero32(f, rd, rn, rm, sub, neg);
+    f.instruction(&W::I32And);
+    f.instruction(&W::LocalSet(L_FZ_TINY_ACC));
+    emit_fz_guarded_ixc2(f, L_FZ_TINY, L_FZ_TINY_ACC, |f| {
+        emit_mul_acc_ixc(f, rd, rn, rm, sub, neg, false)
+    });
+    emit_fz_flush_ufc(f, L_FZ_TINY_ACC);
 }
 
 /// Raise FPSCR.IOC/OFC/UFC/IXC for an f64 multiply-accumulate, before the result overwrites an operand.
@@ -8057,9 +8227,33 @@ fn emit_mul_acc_flags64(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bo
     f.instruction(&W::I32Or);
     emit_ioc_or(f);
     emit_mul_acc_overflow_flags64(f, rd, rn, rm, sub, neg);
-    emit_mul_ixc64(f, rn, rm);
+    // Flush-to-zero, product step (see `emit_mul_acc_flags32`).
+    emit_fz_bit(f);
+    emit_mul_tiny64(f, rn, rm);
+    // Nonzero: the exact product is zero exactly when an operand is.
+    emit_nonzero64(f, rn);
+    emit_nonzero64(f, rm);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32And);
+    f.instruction(&W::LocalSet(L_FZ_TINY));
+    emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_mul_ixc64(f, rn, rm));
     emit_mul_ufc64(f, rn, rm);
-    emit_mul_acc_ixc(f, rd, rn, rm, sub, neg, true);
+    emit_fz_flush_ufc(f, L_FZ_TINY);
+    // Flush-to-zero, accumulate step (see `emit_mul_acc_flags32`).
+    emit_fz_bit(f);
+    f.instruction(&W::LocalGet(L_FZ_TINY));
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32And);
+    emit_mul_acc_tiny64(f, rd, rn, rm, sub, neg);
+    f.instruction(&W::I32And);
+    emit_mul_acc_nonzero64(f, rd, rn, rm, sub, neg);
+    f.instruction(&W::I32And);
+    f.instruction(&W::LocalSet(L_FZ_TINY_ACC));
+    emit_fz_guarded_ixc2(f, L_FZ_TINY, L_FZ_TINY_ACC, |f| {
+        emit_mul_acc_ixc(f, rd, rn, rm, sub, neg, true)
+    });
+    emit_fz_flush_ufc(f, L_FZ_TINY_ACC);
 }
 
 /// Raise FPSCR.IOC/IXC for `vcvt.{s,u}32.f32` on a NaN, infinite, or overflowing operand.
