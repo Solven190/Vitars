@@ -446,8 +446,8 @@ enum BootFiles {
 
 /// The title's data files, served a read at a time from handles opened once.
 struct DumpBacking {
-    /// normalised key -> (storage spelling, open handle, length)
-    entries: HashMap<String, (String, File, usize)>,
+    /// normalised key -> (storage spelling, open handle, length, host mtime)
+    entries: HashMap<String, (String, File, usize, Option<std::time::SystemTime>)>,
 }
 
 impl DumpBacking {
@@ -467,8 +467,10 @@ impl DumpBacking {
                 );
                 continue;
             };
-            let len = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
-            entries.insert(vfs_key(&rel), (rel, f, len));
+            let meta = f.metadata().ok();
+            let len = meta.as_ref().map(|m| m.len() as usize).unwrap_or(0);
+            let mtime = meta.and_then(|m| m.modified().ok());
+            entries.insert(vfs_key(&rel), (rel, f, len, mtime));
         }
         DumpBacking { entries }
     }
@@ -476,11 +478,11 @@ impl DumpBacking {
 
 impl FileBacking for DumpBacking {
     fn len(&self, key: &str) -> Option<usize> {
-        self.entries.get(key).map(|(_, _, n)| *n)
+        self.entries.get(key).map(|(_, _, n, _)| *n)
     }
 
     fn read_at(&self, key: &str, off: usize, buf: &mut [u8]) -> usize {
-        let Some((_, f, n)) = self.entries.get(key) else {
+        let Some((_, f, n, _)) = self.entries.get(key) else {
             return 0;
         };
         if off >= *n {
@@ -493,8 +495,12 @@ impl FileBacking for DumpBacking {
     fn keys(&self) -> Vec<String> {
         self.entries
             .values()
-            .map(|(rel, _, _)| rel.clone())
+            .map(|(rel, _, _, _)| rel.clone())
             .collect()
+    }
+
+    fn mtime(&self, key: &str) -> Option<std::time::SystemTime> {
+        self.entries.get(key).and_then(|(_, _, _, t)| *t)
     }
 }
 

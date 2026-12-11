@@ -165,8 +165,7 @@ pub(in crate::vita) fn rtc_get_tick(ctx: &mut GuestCtx, _st: &mut VitaState, tim
 /// dates are valid - two copies of this validation would eventually accept a date in one
 /// call and reject it in the other, and a title comparing the results would see time move
 /// backwards.
-fn rtc_decode_broken_down(ctx: &mut GuestCtx, time: Ptr) -> Result<(i64, i64), i32> {
-    let raw = ctx.read_bytes(time.addr(), 16);
+fn broken_down_to_unix(raw: &[u8; 16]) -> Result<(i64, i64), i32> {
     let u16_at = |off: usize| u16::from_le_bytes([raw[off], raw[off + 1]]) as i64;
     let (year, month, day) = (u16_at(0), u16_at(2), u16_at(4));
     let (hour, minute, second) = (u16_at(6), u16_at(8), u16_at(10));
@@ -197,6 +196,21 @@ fn rtc_decode_broken_down(ctx: &mut GuestCtx, time: Ptr) -> Result<(i64, i64), i
         days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second,
         micro,
     ))
+}
+
+/// A stored broken-down mtime as UNIX microseconds, or `None` when a field is out
+/// of range. FIOS2 NEWER compares a chstat override and a stored real mtime on this
+/// one timeline; an invalid override is unknowable, never a garbage ordering.
+pub(crate) fn datetime_raw_to_unix_us(raw: &[u8; 16]) -> Option<i64> {
+    let (secs, micro) = broken_down_to_unix(raw).ok()?;
+    Some(secs * 1_000_000 + micro)
+}
+
+fn rtc_decode_broken_down(ctx: &mut GuestCtx, time: Ptr) -> Result<(i64, i64), i32> {
+    let raw = ctx.read_bytes(time.addr(), 16);
+    let mut buf = [0u8; 16];
+    buf.copy_from_slice(&raw);
+    broken_down_to_unix(&buf)
 }
 
 /// Civil date `(year, month, day)` from a day count since 1970-01-01 - the exact inverse

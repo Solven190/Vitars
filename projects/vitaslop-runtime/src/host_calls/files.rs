@@ -174,6 +174,14 @@ pub trait FileBacking: Send {
     /// Every key served, as STORAGE spells them, so existence checks and directory
     /// listings see them all with their real names.
     fn keys(&self) -> Vec<String>;
+    /// Modification time of `key` as the host recorded it, or `None` when this
+    /// backing cannot say - a sync-access handle carries no timestamp, so the
+    /// browser's OPFS backing has nothing to report. `key` is the normalised
+    /// [`vfs_key`], as for `len`/`read_at`. FIOS2 NEWER compares it; a file
+    /// without one is never "newer", it is not old.
+    fn mtime(&self, _key: &str) -> Option<std::time::SystemTime> {
+        None
+    }
 }
 
 /// A [`FileBacking`] whose keys are another backing's, moved under a mount prefix: what puts
@@ -217,6 +225,9 @@ impl FileBacking for MountedBacking {
             .into_iter()
             .map(|k| format!("{}/{}", self.prefix, k.trim_start_matches('/')))
             .collect()
+    }
+    fn mtime(&self, key: &str) -> Option<std::time::SystemTime> {
+        self.inner.mtime(self.inner_key(key)?)
     }
 }
 
@@ -265,6 +276,12 @@ pub struct FileTable {
     /// synthesized" (a plain readable regular file); present means the guest set it,
     /// and a later `sceIoGetstat` must report what was set.
     pub(super) stats: std::collections::HashMap<String, FileStatOverride>,
+    /// Per-file modification time in microseconds since the Unix epoch: the host's
+    /// at ingest (a backing's [`FileBacking::mtime`]) or the guest's at its last
+    /// write (see `VitaState`'s write stamps). The one clock FIOS2 NEWER compares
+    /// on, and the time `sceIoGetstat` reports when no chstat override shadows it.
+    /// Absent means "age unknown" - a file without one is never newer, it is not old.
+    pub(super) mtimes: std::collections::HashMap<String, i64>,
     /// Whether anything on a PERSISTED mount has changed since the flag was last
     /// cleared - see [`FileTable::touch`]. This is the whole "does the save need
     /// writing out?" question, answered by a bool rather than by hashing the save every
@@ -506,6 +523,14 @@ pub fn is_persisted_mount(key: &str) -> bool {
     key.starts_with("savedata") || key.starts_with("ux0:")
 }
 
+/// `SystemTime` as microseconds since the Unix epoch, or `None` for a time
+/// before it. A host file dated before 1970 is pathological; "unknown" is the
+/// honest answer, and NEWER treats unknown as never-newer rather than old.
+fn system_time_to_unix_us(t: std::time::SystemTime) -> Option<i64> {
+    let d = t.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(d.as_micros()).ok()
+}
+
 impl FileTable {
     pub(super) fn new() -> Self {
         FileTable {
@@ -542,6 +567,11 @@ impl FileTable {
             };
             if self.backed.contains_key(&key) {
                 continue;
+            }
+            // A later backing never takes over a key an earlier one serves, and the
+            // mtime follows the same rule: the first backing's age is the file's age.
+            if let Some(t) = backing.mtime(&key).and_then(system_time_to_unix_us) {
+                self.mtimes.insert(key.clone(), t);
             }
             // Keep the as-supplied spelling too: a directory listing hands names back to
             // the title's own glob matching, and a lowercased name would not match.
@@ -1103,6 +1133,7 @@ impl FileTable {
         self.dirs.remove(&key);
         self.originals.remove(&key);
         self.stats.remove(&key);
+        self.mtimes.remove(&key);
         self.touch(&key);
         0
     }
@@ -1131,6 +1162,7 @@ impl FileTable {
         self.archived.remove(&key);
         self.originals.remove(&key);
         self.stats.remove(&key);
+        self.mtimes.remove(&key);
         self.touch(&key);
         0
     }
@@ -1184,6 +1216,9 @@ impl FileTable {
             if let Some(s) = self.stats.remove(&from) {
                 self.stats.insert(to.clone(), s);
             }
+            if let Some(t) = self.mtimes.remove(&from) {
+                self.mtimes.insert(to.clone(), t);
+            }
             // BOTH ends: a move OFF a persisted mount changes the save just as much as a
             // move onto one, and marking only the destination would leave the departure
             // unflushed.
@@ -1193,6 +1228,11 @@ impl FileTable {
         }
         if !self.is_dir(&from) {
             return SCE_ERROR_ERRNO_ENOENT;
+        }
+        // The directory's own mtime moves with it, like a file's; the stats
+        // override for the directory itself is not moved by the existing code.
+        if let Some(t) = self.mtimes.remove(&from) {
+            self.mtimes.insert(to.clone(), t);
         }
         // A directory: re-key the directory itself and everything beneath it.
         let old_prefix = format!("{from}/");
@@ -1217,7 +1257,10 @@ impl FileTable {
                     .insert(nk.clone(), format!("{new_orig}{tail}"));
             }
             if let Some(s) = self.stats.remove(&k) {
-                self.stats.insert(nk, s);
+                self.stats.insert(nk.clone(), s);
+            }
+            if let Some(t) = self.mtimes.remove(&k) {
+                self.mtimes.insert(nk, t);
             }
         }
         let moved_dirs: Vec<String> = self
@@ -1298,6 +1341,16 @@ impl FileTable {
     /// The chstat overrides recorded for a path, if any.
     pub(super) fn stat_override(&self, path: &str) -> Option<&FileStatOverride> {
         self.stats.get(&vfs_key(path))
+    }
+
+    /// The stored real mtime of `path` in unix microseconds, if one was recorded.
+    pub(super) fn mtime_of(&self, path: &str) -> Option<i64> {
+        self.mtimes.get(&vfs_key(path)).copied()
+    }
+
+    /// Record `mtime_us` (unix microseconds) for `path`.
+    pub(super) fn set_mtime(&mut self, path: &str, mtime_us: i64) {
+        self.mtimes.insert(vfs_key(path), mtime_us);
     }
 
     /// Close a directory descriptor (sceIoDclose); returns 0 or a negative errno.

@@ -18,6 +18,8 @@ struct MapBacking {
     stored: Vec<(String, Vec<u8>)>,
     /// Normalised key -> index into `stored`.
     by_key: std::collections::HashMap<String, usize>,
+    /// Normalised key -> host mtime, unix microseconds.
+    mtimes: std::collections::HashMap<String, i64>,
 }
 
 impl MapBacking {
@@ -31,7 +33,19 @@ impl MapBacking {
             .enumerate()
             .map(|(i, (p, _))| (vfs_key(p), i))
             .collect();
-        MapBacking { stored, by_key }
+        MapBacking {
+            stored,
+            by_key,
+            mtimes: std::collections::HashMap::new(),
+        }
+    }
+    /// A backing whose files carry host mtimes, for the NEWER tests.
+    fn with_mtimes(files: &[(&str, Vec<u8>)], mtimes: &[(&str, i64)]) -> Self {
+        let mut b = Self::new(files);
+        for (p, t) in mtimes {
+            b.mtimes.insert(vfs_key(p), *t);
+        }
+        b
     }
     fn get(&self, key: &str) -> Option<&[u8]> {
         self.by_key.get(key).map(|&i| self.stored[i].1.as_slice())
@@ -51,6 +65,11 @@ impl FileBacking for MapBacking {
     }
     fn keys(&self) -> Vec<String> {
         self.stored.iter().map(|(p, _)| p.clone()).collect()
+    }
+    fn mtime(&self, key: &str) -> Option<std::time::SystemTime> {
+        let us = u64::try_from(*self.mtimes.get(key)?).ok()?;
+        std::time::SystemTime::UNIX_EPOCH
+            .checked_add(std::time::Duration::from_micros(us))
     }
 }
 
@@ -454,6 +473,156 @@ fn newer_overlay_compares_stored_mtimes_and_ties_to_dst() {
     assert_eq!(st.io_chstat("ux0:overlay/file", mtime_override(2020)), 0);
     assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "app0:data/file");
     assert_eq!(st.io_chstat("ux0:overlay/file", mtime_override(2019)), 0);
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "app0:data/file");
+}
+
+// Unix microseconds: 2024-01-01T00:00:00Z and 2025-01-01T00:00:00Z.
+const MTIME_2024: i64 = 1_704_067_200_000_000;
+const MTIME_2025: i64 = 1_735_689_600_000_000;
+
+fn newer_overlay() -> FiosOverlay {
+    overlay_rec(SCE_FIOS_OVERLAY_TYPE_NEWER, "app0:data", "ux0:overlay")
+}
+
+#[test]
+fn newer_overlay_compares_real_mtimes_and_ties_to_dst() {
+    let mut st = state();
+    st.add_file_with_mtime("app0:data/file", b"dst".to_vec(), Some(MTIME_2024));
+    st.add_file_with_mtime("ux0:overlay/file", b"src".to_vec(), Some(MTIME_2025));
+    st.fios_overlay_add(newer_overlay()).unwrap();
+    // The newer copy wins, whichever side holds it.
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "ux0:overlay/file");
+    st.add_file_with_mtime("app0:data/file", b"dst".to_vec(), Some(MTIME_2025));
+    st.add_file_with_mtime("ux0:overlay/file", b"src".to_vec(), Some(MTIME_2024));
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "app0:data/file");
+    // Equal mtimes tie to dst - the vitasdk wording is "use the source path
+    // when it is newer ...; otherwise use the destination path".
+    st.add_file_with_mtime("ux0:overlay/file", b"src".to_vec(), Some(MTIME_2025));
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "app0:data/file");
+}
+
+#[test]
+fn newer_overlay_with_a_missing_mtime_on_either_side_keeps_dst() {
+    let mut st = state();
+    st.add_file_with_mtime("app0:data/file", b"dst".to_vec(), Some(MTIME_2024));
+    st.add_file("ux0:overlay/file", b"src".to_vec());
+    st.fios_overlay_add(newer_overlay()).unwrap();
+    // src's age is unknown: it is never "newer".
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "app0:data/file");
+    // And the other way round: dst's age unknown, src dated, still dst.
+    st.add_file("app0:data/file", b"dst".to_vec());
+    st.add_file_with_mtime("ux0:overlay/file", b"src".to_vec(), Some(MTIME_2025));
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "app0:data/file");
+}
+
+#[test]
+fn newer_overlay_with_one_copy_missing_takes_the_copy_that_exists() {
+    let mut st = state();
+    st.add_file_with_mtime("ux0:overlay/file", b"src".to_vec(), Some(MTIME_2025));
+    st.fios_overlay_add(newer_overlay()).unwrap();
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "ux0:overlay/file");
+    let mut st = state();
+    st.add_file_with_mtime("app0:data/file", b"dst".to_vec(), Some(MTIME_2024));
+    st.fios_overlay_add(newer_overlay()).unwrap();
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "app0:data/file");
+}
+
+#[test]
+fn newer_overlay_compares_backed_files_by_their_host_mtimes() {
+    let mut st = state();
+    st.add_file_with_mtime("app0:data/file", b"dst".to_vec(), Some(MTIME_2025));
+    st.set_file_backing(Box::new(MapBacking::with_mtimes(
+        &[("ux0:overlay/file", b"src".to_vec())],
+        &[("ux0:overlay/file", MTIME_2024)],
+    )));
+    st.fios_overlay_add(newer_overlay()).unwrap();
+    // The backed copy is older: dst wins.
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "app0:data/file");
+    let mut st = state();
+    st.add_file_with_mtime("app0:data/file", b"dst".to_vec(), Some(MTIME_2024));
+    st.set_file_backing(Box::new(MapBacking::with_mtimes(
+        &[("ux0:overlay/file", b"src".to_vec())],
+        &[("ux0:overlay/file", MTIME_2025)],
+    )));
+    st.fios_overlay_add(newer_overlay()).unwrap();
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "ux0:overlay/file");
+}
+
+#[test]
+fn a_chstat_override_shadows_the_real_mtime_for_newer() {
+    let mut st = state();
+    st.add_file_with_mtime("app0:data/file", b"dst".to_vec(), Some(MTIME_2025));
+    st.add_file_with_mtime("ux0:overlay/file", b"src".to_vec(), Some(MTIME_2024));
+    st.fios_overlay_add(newer_overlay()).unwrap();
+    // Real mtimes say dst is newer.
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "app0:data/file");
+    // An override dating src to 2030 shadows its older real mtime.
+    assert_eq!(st.io_chstat("ux0:overlay/file", mtime_override(2030)), 0);
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "ux0:overlay/file");
+    // And an override dating dst to 2031 shadows back.
+    assert_eq!(st.io_chstat("app0:data/file", mtime_override(2031)), 0);
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "app0:data/file");
+}
+
+#[test]
+fn an_invalid_chstat_mtime_is_unknowable_not_old() {
+    let mut st = state();
+    st.add_file_with_mtime("app0:data/file", b"dst".to_vec(), Some(MTIME_2024));
+    st.add_file_with_mtime("ux0:overlay/file", b"src".to_vec(), Some(MTIME_2025));
+    st.fios_overlay_add(newer_overlay()).unwrap();
+    // Real mtimes say src is newer.
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "ux0:overlay/file");
+    // An override with month 13 is not a date: it is ignored, and the real
+    // mtime underneath still decides.
+    let mut bad = mtime_override(2030);
+    bad.times[2].as_mut().unwrap()[2..4].copy_from_slice(&13u16.to_le_bytes());
+    assert_eq!(st.io_chstat("ux0:overlay/file", bad), 0);
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "ux0:overlay/file");
+}
+
+#[test]
+fn newer_overlay_resolves_directories_by_mtime_too() {
+    let mut st = state();
+    assert_eq!(st.io_mkdir("app0:data/dir"), 0);
+    assert_eq!(st.io_mkdir("ux0:overlay/dir"), 0);
+    st.fios_overlay_add(newer_overlay()).unwrap();
+    // Both directories were just created on the same unmoving test clock, so
+    // their stamps tie and dst wins.
+    assert_eq!(st.fios_resolve("app0:data/dir", 0, 255), "app0:data/dir");
+    // A chstat mtime on the src directory makes it newer.
+    assert_eq!(st.io_chstat("ux0:overlay/dir", mtime_override(2030)), 0);
+    assert_eq!(st.fios_resolve("app0:data/dir", 0, 255), "ux0:overlay/dir");
+    // Equal overrides tie back to dst.
+    assert_eq!(st.io_chstat("app0:data/dir", mtime_override(2030)), 0);
+    assert_eq!(st.fios_resolve("app0:data/dir", 0, 255), "app0:data/dir");
+}
+
+#[test]
+fn a_guest_write_stamps_the_file_newer_than_an_older_write() {
+    let mut st = state();
+    st.set_preemptive(true);
+    st.add_file("app0:data/file", b"dst".to_vec());
+    st.add_file("ux0:overlay/file", b"src".to_vec());
+    st.fios_overlay_add(newer_overlay()).unwrap();
+    // Neither copy has an age: dst wins.
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "app0:data/file");
+    // Writing dst stamps it; advancing the guest clock and writing src
+    // stamps src newer, and the same again the other way round.
+    let fd = st.io_open("app0:data/file", SCE_O_RDWR);
+    assert!(fd >= 3);
+    assert_eq!(st.io_write(fd, b"dst"), Some(3));
+    st.io_close(fd);
+    st.charge_cpu_quantum(1_000_000);
+    let fd = st.io_open("ux0:overlay/file", SCE_O_RDWR);
+    assert!(fd >= 3);
+    assert_eq!(st.io_write(fd, b"src"), Some(3));
+    st.io_close(fd);
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "ux0:overlay/file");
+    st.charge_cpu_quantum(1_000_000);
+    let fd = st.io_open("app0:data/file", SCE_O_RDWR);
+    assert!(fd >= 3);
+    assert_eq!(st.io_write(fd, b"dst"), Some(3));
+    st.io_close(fd);
     assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "app0:data/file");
 }
 

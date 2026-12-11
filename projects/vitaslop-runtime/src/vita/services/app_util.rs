@@ -605,7 +605,9 @@ pub(in crate::vita) fn apputil_savedata_data_save(
             cur.resize(end, 0);
         }
         cur[offset as usize..end].copy_from_slice(&data);
-        st.add_file(&full, cur);
+        // A whole-file guest write stamps like an fd write: the save is new now.
+        let now = st.guest_wall_us() as i64;
+        st.add_file_with_mtime(&full, cur, Some(now));
         // The egress ledger's commit point for THIS path. `io_close` cannot see it - nothing
         // was ever opened - so without this a title that autosaves through this API persists
         // state with the ledger reporting none, and `@assert egress SaveWrite` can never
@@ -916,7 +918,9 @@ fn photo_export_store(
     } else if !await_capture_outcome(st, token) {
         return CaptureStart::Done(SCE_APPUTIL_ERROR_NO_PERMISSION);
     }
-    st.add_file(&path, bytes);
+    // The captured image is a guest-authored file: its age is now.
+    let now = st.guest_wall_us() as i64;
+    st.add_file_with_mtime(&path, bytes, Some(now));
     if !out_path.is_null() {
         let mut buf = path.into_bytes();
         buf.push(0);
@@ -1701,5 +1705,56 @@ mod screenshot_photo_tests {
             Some(&jpeg[..])
         );
         assert_eq!(shared.lock().unwrap().polls, 2);
+    }
+
+    #[test]
+    fn a_parked_photo_export_is_stamped_like_an_immediate_one() {
+        let mut bytes = vec![0u8; 0x1000];
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0];
+        let (mut st, _shared) = state_with(true, vec![None, Some(true)]);
+        // Unix microseconds: 2010-01-01T00:00:00Z, older than the 2017-era
+        // guest wall clock, so a stamped parked photo is NEWER than it.
+        const MTIME_2010: i64 = 1_262_304_000_000_000;
+        st.add_file_with_mtime(
+            "app0:data/export0000.jpg",
+            b"old".to_vec(),
+            Some(MTIME_2010),
+        );
+        st.fios_overlay_add(crate::host_calls::FiosOverlay {
+            id: 0,
+            kind: crate::host_calls::SCE_FIOS_OVERLAY_TYPE_NEWER,
+            order: 0,
+            pid: 0,
+            dst: "app0:data".into(),
+            src: "photo0:".into(),
+        })
+        .unwrap();
+        // No parked photo yet: the older dst copy is the only one, so it wins.
+        assert_eq!(
+            st.fios_resolve("app0:data/export0000.jpg", 0, 255),
+            "app0:data/export0000.jpg"
+        );
+        st.set_preemptive(true);
+        let start = with_ctx(&mut bytes, |ctx| {
+            photo_export_store(ctx, &mut st, jpeg.to_vec(), Ptr(0x800), 64)
+        });
+        assert!(matches!(start, CaptureStart::Parked));
+        assert!(st.has_capture_waiters());
+        let stamped_at = st.guest_wall_us() as i64;
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        st.pump_capture_waiters();
+        assert!(!st.has_capture_waiters());
+        assert_eq!(
+            st.read_file("photo0:/export0000.jpg").as_deref(),
+            Some(&jpeg[..])
+        );
+        // The parked completion stamps with the guest wall clock, exactly as
+        // the immediate completion does: getstat and NEWER see a real age.
+        assert_eq!(st.io_mtime_us("photo0:/export0000.jpg"), Some(stamped_at));
+        assert!(stamped_at > MTIME_2010);
+        assert_eq!(
+            st.fios_resolve("app0:data/export0000.jpg", 0, 255),
+            "photo0:/export0000.jpg"
+        );
     }
 }

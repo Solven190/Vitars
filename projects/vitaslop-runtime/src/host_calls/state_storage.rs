@@ -133,12 +133,31 @@ impl VitaState {
     /// written and the run's progress was gone at the next reload - the file was there,
     /// the whole time, and nothing asked for it to be saved.
     pub fn add_file(&mut self, path: &str, bytes: Vec<u8>) {
+        self.add_file_with_mtime(path, bytes, None);
+    }
+
+    /// Put a whole file into the virtual filesystem at once, with a known
+    /// modification time in unix microseconds (`None` = age unknown). The
+    /// loader uses the plain form for a title's own files: their container
+    /// carries no times, and stamping them with load time would make every
+    /// shipped copy nearly equal and destroy the real ordering NEWER exists to
+    /// compare. A re-add clears a mtime a backing recorded for the key: the
+    /// bytes are new, the old age is stale.
+    pub fn add_file_with_mtime(&mut self, path: &str, bytes: Vec<u8>, mtime_us: Option<i64>) {
         let key = vfs_key(path);
         self.fs.originals.insert(
             key.clone(),
             strip_app0(path).trim_start_matches('/').to_string(),
         );
         self.fs.files.insert(key.clone(), bytes);
+        match mtime_us {
+            Some(t) => {
+                self.fs.mtimes.insert(key.clone(), t);
+            }
+            None => {
+                self.fs.mtimes.remove(&key);
+            }
+        }
         self.fs.touch(&key);
         // An archive arrives as an ordinary file, so this is where a resident one is
         // mounted. `mount_archives` ignores a key it has already seen, so re-adding a file
@@ -213,7 +232,21 @@ impl VitaState {
         if path.eq_ignore_ascii_case("tty0:") {
             return self.fs.open_console(flags);
         }
+        // A create or a truncate is a write even before any bytes arrive: the
+        // file is new, or its contents are gone, so its age is now. Asked of
+        // the table directly, not through `io_size`: that call journals a
+        // "getstat" line, and an open is not a getstat.
+        let key = vfs_key(path);
+        let existed = self.fs.has(&key) || self.fs.is_dir(&key);
         let fd = self.fs.open(path, flags);
+        if fd >= 0
+            && (!existed
+                || flags & super::files::SCE_O_TRUNC != 0
+                    && flags & super::files::SCE_O_WRONLY != 0)
+        {
+            let now = self.guest_wall_us() as i64;
+            self.fs.set_mtime(path, now);
+        }
         tracing::trace!(target: "vitaslop::io", path, flags = format_args!("{flags:#x}"), fd, "open");
         io_journal::push(|| {
             format!(
@@ -303,7 +336,19 @@ impl VitaState {
 
     /// sceIoPwrite: positioned write at `offset` that leaves the cursor untouched.
     pub fn io_pwrite(&mut self, fd: i32, offset: u64, bytes: &[u8]) -> Option<usize> {
-        self.fs.pwrite(fd, offset, bytes)
+        let n = self.fs.pwrite(fd, offset, bytes)?;
+        self.stamp_write(fd);
+        Some(n)
+    }
+
+    /// Stamp the file behind `fd` with the guest wall clock: a write is what
+    /// makes a file newer, and NEWER has to see it. The guest clock, never the
+    /// host wall: host time would make two runs of the same guest differ.
+    fn stamp_write(&mut self, fd: i32) {
+        if let Some(path) = self.io_fd_path(fd) {
+            let now = self.guest_wall_us() as i64;
+            self.fs.set_mtime(&path, now);
+        }
     }
 
     /// sceIoWrite: fd 1/2 go to the captured console; other fds to the vfs.
@@ -323,7 +368,11 @@ impl VitaState {
                 self.capture.stdout.extend_from_slice(bytes);
                 Some(bytes.len())
             }
-            _ => self.fs.write(fd, bytes),
+            _ => {
+                let n = self.fs.write(fd, bytes)?;
+                self.stamp_write(fd);
+                Some(n)
+            }
         }
     }
 
@@ -564,9 +613,12 @@ impl VitaState {
     ///   in `src`: falling back to `dst` would write into the tree the overlay
     ///   exists to shadow, and the new file would never appear in `src`.
     /// - `NEWER` picks whichever copy has the later modification time, comparing
-    ///   the `sceIoChstat` mtime overrides when both copies carry one (a tie, or
-    ///   a missing override, keeps `dst` - the type's documented tie-break).
-    ///   When only one copy exists, that copy wins.
+    ///   the EFFECTIVE mtime - the `sceIoChstat` override when one is set, else
+    ///   the stored real mtime (host ingest or guest write). A tie, or a missing
+    ///   mtime on either side, keeps `dst`: vitasdk's wording is "use the source
+    ///   path when it is newer ...; otherwise use the destination path", so a
+    ///   copy that is not strictly newer never wins. When only one copy exists,
+    ///   that copy wins.
     ///
     /// Overlays compose: a rewritten path is fed to the next overlay in order, so
     /// a chain of them behaves as a stack.
@@ -601,8 +653,8 @@ impl VitaState {
                 SCE_FIOS_OVERLAY_TYPE_NEWER => {
                     match (exists(&cur), exists(&candidate)) {
                         (true, true) => {
-                            let dst_mtime = self.io_mtime_override(&cur);
-                            let src_mtime = self.io_mtime_override(&candidate);
+                            let dst_mtime = self.io_mtime_us(&cur);
+                            let src_mtime = self.io_mtime_us(&candidate);
                             match (dst_mtime, src_mtime) {
                                 (Some(dst), Some(src)) if src > dst => candidate,
                                 _ => cur,
@@ -620,25 +672,31 @@ impl VitaState {
         cur
     }
 
-    /// The `sceIoChstat` mtime override recorded for `path` as a comparable
-    /// broken-down tuple, if one was set.
-    fn io_mtime_override(&self, path: &str) -> Option<(u16, u16, u16, u16, u16, u16, u32)> {
+    /// The `sceIoChstat` mtime override recorded for `path` in unix microseconds,
+    /// if one was set and its fields are a valid date. An invalid override is
+    /// unknowable, not old: NEWER falls through to the stored real mtime.
+    fn io_mtime_override_us(&self, path: &str) -> Option<i64> {
         let raw = self.io_stat_override(path)?.times[2]?;
-        let u16_at = |off: usize| u16::from_le_bytes([raw[off], raw[off + 1]]);
-        Some((
-            u16_at(0),
-            u16_at(2),
-            u16_at(4),
-            u16_at(6),
-            u16_at(8),
-            u16_at(10),
-            u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
-        ))
+        crate::vita::services::rtc::datetime_raw_to_unix_us(&raw)
+    }
+
+    /// The file's EFFECTIVE mtime in unix microseconds: the chstat override when
+    /// one is set, else the stored real mtime (host ingest or guest write).
+    /// `None` when neither exists - the age is unknown, and NEWER treats unknown
+    /// as never-newer rather than old.
+    pub(crate) fn io_mtime_us(&self, path: &str) -> Option<i64> {
+        self.io_mtime_override_us(path)
+            .or_else(|| self.fs.mtime_of(path))
     }
 
     /// int sceIoMkdir: create a directory (see [`FileTable::mkdir`]).
     pub fn io_mkdir(&mut self, path: &str) -> i32 {
-        self.fs.mkdir(path)
+        let ret = self.fs.mkdir(path);
+        if ret == 0 {
+            let now = self.guest_wall_us() as i64;
+            self.fs.set_mtime(path, now);
+        }
+        ret
     }
 
     /// int sceIoRmdir: remove an empty directory (see [`FileTable::rmdir`]).
@@ -929,7 +987,11 @@ impl VitaState {
                             pad,
                         } = waiter.kind
                     {
-                        self.add_file(&path, bytes);
+                        // The captured image is a guest-authored file: its age is
+                        // now, the same guest-wall stamp as the immediate
+                        // completion in `photo_export_store`.
+                        let now = self.guest_wall_us() as i64;
+                        self.add_file_with_mtime(&path, bytes, Some(now));
                         if out_path != 0 {
                             let mut buf = path.into_bytes();
                             buf.push(0);

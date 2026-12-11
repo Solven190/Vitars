@@ -125,8 +125,8 @@ impl Vfs for DiskVfs {
 /// way, and a backing that maps the received key straight onto its storage misses every
 /// mixed-case path - silently, because a missing length only skips the file.
 pub struct DiskBacking {
-    /// normalised key -> (storage spelling, open handle, length)
-    entries: HashMap<String, (String, File, usize)>,
+    /// normalised key -> (storage spelling, open handle, length, host mtime)
+    entries: HashMap<String, (String, File, usize, Option<std::time::SystemTime>)>,
 }
 
 impl DiskBacking {
@@ -146,15 +146,17 @@ impl DiskBacking {
                 );
                 continue;
             };
-            let len = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
-            entries.insert(vfs_key(&rel), (rel, f, len));
+            let meta = f.metadata().ok();
+            let len = meta.as_ref().map(|m| m.len() as usize).unwrap_or(0);
+            let mtime = meta.and_then(|m| m.modified().ok());
+            entries.insert(vfs_key(&rel), (rel, f, len, mtime));
         }
         DiskBacking { entries }
     }
 
     /// Total bytes the backing serves - the figure that used to be resident.
     pub fn total_bytes(&self) -> u64 {
-        self.entries.values().map(|(_, _, n)| *n as u64).sum()
+        self.entries.values().map(|(_, _, n, _)| *n as u64).sum()
     }
 
     /// How many files it serves.
@@ -165,11 +167,11 @@ impl DiskBacking {
 
 impl FileBacking for DiskBacking {
     fn len(&self, key: &str) -> Option<usize> {
-        self.entries.get(key).map(|(_, _, n)| *n)
+        self.entries.get(key).map(|(_, _, n, _)| *n)
     }
 
     fn read_at(&self, key: &str, off: usize, buf: &mut [u8]) -> usize {
-        let Some((_, f, n)) = self.entries.get(key) else { return 0 };
+        let Some((_, f, n, _)) = self.entries.get(key) else { return 0 };
         if off >= *n {
             return 0;
         }
@@ -178,7 +180,11 @@ impl FileBacking for DiskBacking {
     }
 
     fn keys(&self) -> Vec<String> {
-        self.entries.values().map(|(rel, _, _)| rel.clone()).collect()
+        self.entries.values().map(|(rel, _, _, _)| rel.clone()).collect()
+    }
+
+    fn mtime(&self, key: &str) -> Option<std::time::SystemTime> {
+        self.entries.get(key).and_then(|(_, _, _, t)| *t)
     }
 }
 

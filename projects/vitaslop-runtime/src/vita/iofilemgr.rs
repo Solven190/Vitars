@@ -200,11 +200,44 @@ const STAT_MODE_REGULAR_READABLE: u32 = 0o20000 | 0o400 | 0o4;
 /// SceIoStat `st_attr` for a regular file: SCE_SO_IFREG.
 const STAT_ATTR_REGULAR: u32 = 0x0020;
 
+/// Unix microseconds as a 16-byte `SceDateTime`, or `None` when the year falls
+/// outside 1..=9999. The guest struct has no room for a wider range, so an
+/// out-of-range mtime stays zero rather than wrapping into a wrong date.
+fn datetime_bytes(us: i64) -> Option<[u8; 16]> {
+    let secs = us.div_euclid(1_000_000);
+    let micro = us.rem_euclid(1_000_000);
+    let (y, m, d) =
+        crate::vita::services::rtc::civil_from_days(secs.div_euclid(86_400));
+    if !(1..=9999).contains(&y) {
+        return None;
+    }
+    let sod = secs.rem_euclid(86_400);
+    let mut buf = [0u8; 16];
+    for (i, f) in [
+        y as u16,
+        m as u16,
+        d as u16,
+        (sod / 3600) as u16,
+        (sod / 60 % 60) as u16,
+        (sod % 60) as u16,
+    ]
+    .iter()
+    .enumerate()
+    {
+        buf[i * 2..i * 2 + 2].copy_from_slice(&f.to_le_bytes());
+    }
+    buf[12..16].copy_from_slice(&(micro as u32).to_le_bytes());
+    Some(buf)
+}
+
 /// Fill a guest SceIoStat for a readable regular file of `size` bytes. The whole
 /// 88-byte struct is written (zeroed, then filled) so timestamps and private
 /// words never leak the caller's stale buffer back as file status. Shared by
 /// the by-path and by-fd stat handlers so both report a file identically.
-fn write_file_stat(ctx: &mut GuestCtx, stat_addr: u32, size: u64) {
+/// The mtime slot carries the file's effective mtime when one is known (a
+/// chstat override applied on top still wins); ctime/atime stay zero, there
+/// is no source for them anywhere.
+fn write_file_stat(ctx: &mut GuestCtx, stat_addr: u32, size: u64, mtime_us: Option<i64>) {
     if stat_addr == 0 {
         return;
     }
@@ -213,6 +246,12 @@ fn write_file_stat(ctx: &mut GuestCtx, stat_addr: u32, size: u64) {
     buf[4..8].copy_from_slice(&STAT_ATTR_REGULAR.to_le_bytes());
     buf[STAT_SIZE_OFFSET as usize..STAT_SIZE_OFFSET as usize + 8]
         .copy_from_slice(&size.to_le_bytes());
+    if let Some(us) = mtime_us
+        && let Some(t) = datetime_bytes(us)
+    {
+        let at = STAT_CTIME_OFFSET as usize + 2 * 16;
+        buf[at..at + 16].copy_from_slice(&t);
+    }
     ctx.write_bytes(stat_addr, &buf);
 }
 
@@ -441,7 +480,7 @@ pub(super) fn io_getstat(ctx: &mut GuestCtx, st: &mut VitaState, file: Ptr, stat
     let path = read_cstr(ctx, file.addr());
     match st.io_size(&path) {
         Some(size) => {
-            write_file_stat(ctx, stat.addr(), size);
+            write_file_stat(ctx, stat.addr(), size, st.io_mtime_us(&path));
             apply_stat_override(ctx, st, &path, stat.addr());
             0
         }
@@ -484,9 +523,15 @@ pub(super) fn io_getstat(ctx: &mut GuestCtx, st: &mut VitaState, file: Ptr, stat
 pub(super) fn io_getstat_by_fd(ctx: &mut GuestCtx, st: &mut VitaState, fd: i32, stat: Ptr) -> i32 {
     match st.io_size_fd(fd) {
         Some(size) => {
-            write_file_stat(ctx, stat.addr(), size);
+            let path = st.io_fd_path(fd);
+            write_file_stat(
+                ctx,
+                stat.addr(),
+                size,
+                path.as_deref().and_then(|p| st.io_mtime_us(p)),
+            );
             if stat.addr() != 0
-                && let Some(path) = st.io_fd_path(fd)
+                && let Some(path) = path
             {
                 apply_stat_override(ctx, st, &path, stat.addr());
             }
@@ -551,9 +596,15 @@ pub(super) fn write_dirent(ctx: &mut GuestCtx, st: &mut VitaState, fd: i32, dire
             let n = name.len().min(255); // keep the trailing NUL
             buf[STAT_SIZE..STAT_SIZE + n].copy_from_slice(&name[..n]);
             // The entry's stat carries the same chstat overrides a by-path
-            // stat of the entry would report.
+            // stat of the entry would report, over the same real mtime base.
             if let Some(dir) = &dir_path {
                 let entry_path = format!("{}/{}", dir.trim_end_matches('/'), entry.name);
+                if let Some(us) = st.io_mtime_us(&entry_path)
+                    && let Some(t) = datetime_bytes(us)
+                {
+                    let at = STAT_CTIME_OFFSET as usize + 2 * 16;
+                    buf[at..at + 16].copy_from_slice(&t);
+                }
                 if let Some(over) = st.io_stat_override(&entry_path) {
                     if let Some(mode) = over.mode {
                         buf[0..4].copy_from_slice(&mode.to_le_bytes());
@@ -578,8 +629,9 @@ pub(super) fn write_dirent(ctx: &mut GuestCtx, st: &mut VitaState, fd: i32, dire
 }
 
 /// Write a directory's `SceIoStat` at `addr`: the whole 88-byte struct zeroed
-/// then filled, with any chstat overrides recorded for `path` applied. Shared
-/// with `SceFios2Kernel`'s `SceFiosNativeStat`, which is this same structure.
+/// then filled, with the real mtime as the base and any chstat overrides
+/// recorded for `path` applied on top. Shared with `SceFios2Kernel`'s
+/// `SceFiosNativeStat`, which is this same structure.
 pub(super) fn write_dir_stat(ctx: &mut GuestCtx, st: &VitaState, addr: u32, path: &str) {
     if addr == 0 {
         return;
@@ -587,6 +639,12 @@ pub(super) fn write_dir_stat(ctx: &mut GuestCtx, st: &VitaState, addr: u32, path
     let mut buf = [0u8; STAT_SIZE];
     buf[0..4].copy_from_slice(&STAT_MODE_DIR.to_le_bytes());
     buf[4..8].copy_from_slice(&STAT_ATTR_DIR.to_le_bytes());
+    if let Some(us) = st.io_mtime_us(path)
+        && let Some(t) = datetime_bytes(us)
+    {
+        let at = STAT_CTIME_OFFSET as usize + 2 * 16;
+        buf[at..at + 16].copy_from_slice(&t);
+    }
     ctx.write_bytes(addr, &buf);
     apply_stat_override(ctx, st, path, addr);
 }
@@ -1045,6 +1103,36 @@ mod tests {
         assert!(mem[316..348].iter().all(|&b| b == 0));
         assert!(mem[348..364].iter().all(|&b| b == 7));
         assert!(mem[364..388].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn getstat_reports_the_real_mtime_newer_reads() {
+        let mut st = state();
+        // 2024-01-01T00:00:00Z in unix microseconds.
+        st.add_file_with_mtime("ux0:data/file", b"12345".to_vec(), Some(1_704_067_200_000_000));
+        st.add_file("ux0:data/plain", b"x".to_vec());
+        let mut mem = vec![0xAAu8; 4096];
+        mem[200..214].copy_from_slice(b"ux0:data/file\0");
+        mem[214..229].copy_from_slice(b"ux0:data/plain\0");
+        // The dated file reports 2024-01-01; the undated one reports zeros.
+        let mut regs = [0u32; 16];
+        regs[0] = 200;
+        regs[1] = 100;
+        with_ctx(&mut regs, &mut mem, |ctx| io_getstat(ctx, &mut st));
+        assert_eq!(regs[0], 0);
+        assert_eq!(&mem[108..116], &5u64.to_le_bytes());
+        assert!(mem[116..148].iter().all(|&b| b == 0), "ctime/atime stay zero");
+        let mtime = &mem[148..164];
+        assert_eq!(&mtime[0..2], &2024u16.to_le_bytes());
+        assert_eq!(&mtime[2..4], &1u16.to_le_bytes());
+        assert_eq!(&mtime[4..6], &1u16.to_le_bytes());
+        assert!(mtime[6..16].iter().all(|&b| b == 0), "midnight UTC");
+        let mut regs = [0u32; 16];
+        regs[0] = 214;
+        regs[1] = 300;
+        with_ctx(&mut regs, &mut mem, |ctx| io_getstat(ctx, &mut st));
+        assert_eq!(regs[0], 0);
+        assert!(mem[348..364].iter().all(|&b| b == 0), "no mtime, no date");
     }
 
     #[test]
