@@ -5518,8 +5518,10 @@ fn neon_emittable(s: &NeonStmt) -> bool {
         // Polynomial long multiply is carry-less, not the integer widening
         // multiply the emitter builds; refuse it rather than approximate.
         NeonStmt::WideMul { ty, .. } => !ty.poly,
-        // `extadd_pairwise` widens only 8->16 and 16->32.
-        NeonStmt::PairLong { ty, .. } => ty.bits == 8 || ty.bits == 16,
+        // `extadd_pairwise` widens only 8->16 and 16->32; the 32-bit form
+        // widens to 64-bit, where wasm has no pairwise primitive, so the
+        // emitter adds each widened pair by hand instead.
+        NeonStmt::PairLong { ty, .. } => ty.bits == 8 || ty.bits == 16 || ty.bits == 32,
         // The saturating abs/negate need a lanewise compare and negate, which wasm has for
         // 8/16/32-bit lanes; the encoding does not produce a 64-bit element anyway.
         NeonStmt::SatAbsNeg { ty, .. } => ty.bits != 64,

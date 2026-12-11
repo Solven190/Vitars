@@ -9851,8 +9851,40 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
             neon_set(f, *dst);
         }
         PairLong { acc, ty, dst, a } => {
-            neon_get(f, *a);
-            f.instruction(&simd_extadd_pairwise(ty.bits, ty.signed));
+            if ty.bits == 32 {
+                // wasm has no `i64x2.extadd_pairwise_i32x4`: widen each
+                // adjacent pair by hand. A D source yields one i64 lane, a Q
+                // source two; the parked source survives the accumulate read
+                // below, so a destination overlapping the source is safe.
+                neon_get(f, *a);
+                f.instruction(&W::LocalSet(L_V128B));
+                f.instruction(&W::V128Const(0));
+                f.instruction(&W::LocalSet(L_V128C));
+                let lanes = match dst {
+                    crate::ir::NeonReg::Q(_) => 2,
+                    crate::ir::NeonReg::D(_) => 1,
+                };
+                for lane in 0..lanes {
+                    f.instruction(&W::LocalGet(L_V128B));
+                    f.instruction(&W::I32x4ExtractLane(2 * lane));
+                    f.instruction(&if ty.signed { W::I64ExtendI32S } else { W::I64ExtendI32U });
+                    f.instruction(&W::LocalSet(L_D64));
+                    f.instruction(&W::LocalGet(L_V128B));
+                    f.instruction(&W::I32x4ExtractLane(2 * lane + 1));
+                    f.instruction(&if ty.signed { W::I64ExtendI32S } else { W::I64ExtendI32U });
+                    f.instruction(&W::LocalGet(L_D64));
+                    f.instruction(&W::I64Add);
+                    f.instruction(&W::LocalSet(L_D64));
+                    f.instruction(&W::LocalGet(L_V128C));
+                    f.instruction(&W::LocalGet(L_D64));
+                    f.instruction(&W::I64x2ReplaceLane(lane));
+                    f.instruction(&W::LocalSet(L_V128C));
+                }
+                f.instruction(&W::LocalGet(L_V128C));
+            } else {
+                neon_get(f, *a);
+                f.instruction(&simd_extadd_pairwise(ty.bits, ty.signed));
+            }
             if *acc {
                 f.instruction(&W::LocalSet(L_V128A));
                 neon_get(f, *dst);

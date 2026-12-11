@@ -2514,3 +2514,227 @@ fn neon_wide_abd_s32_u32() {
     assert_eq!(lo, 0xffff_ffff_0000_0003u64.wrapping_add(2));
     assert_eq!(hi, 0x0000_0003_0000_0001u64.wrapping_add(4));
 }
+
+/// Run `vpaddl/vpadal.{s,u}32 d2, d0; bx lr`, returning d2 as one i64 lane.
+/// Thumb two-register-misc form (yaxpeax-arm rev `1f09ab4`,
+/// `decode_neon_2misc`): `hw1 = 0xffb8` (size bits[3:2] = `0b10` -> 32-bit,
+/// class bit set), `hw2 = (Vd << 12) | (sub << 7) | Vm`, with sub `0b00100` /
+/// `0b00101` for VPADDL s/u and `0b01100` / `0b01101` for VPADAL s/u. All four
+/// D-form words below are cross-checked against NDK r28c clang
+/// `-march=armv7-a -mfpu=neon` objdump output.
+fn vpadl32_d(signed: bool, acc: bool, a: [u32; 2], acc_init: u64) -> u64 {
+    let sub: u16 = match (acc, signed) {
+        (false, true) => 0b00100,
+        (false, false) => 0b00101,
+        (true, true) => 0b01100,
+        (true, false) => 0b01101,
+    };
+    let hw2: u16 = (2 << 12) | (sub << 7);
+    let code: Vec<u8> = [0xffb8u16, hw2, 0x4770]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+    let abi = HostAbi::default();
+    let mut vm =
+        Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    // S0-S1 = a (d0), S4-S5 = the destination (d2), also the VPADAL accumulator.
+    for (n, w) in [a[0], a[1], acc_init as u32, (acc_init >> 32) as u32]
+        .iter()
+        .enumerate()
+    {
+        let s = if n < 2 { n } else { n + 2 };
+        vm.set_s(s as u8, f32::from_bits(*w));
+    }
+    vm.call(BASE).expect("run");
+    u64::from(vm.get_s_bits(4)) | (u64::from(vm.get_s_bits(5)) << 32)
+}
+
+/// Run `vpaddl/vpadal.{s,u}32 q2, q0; bx lr`, returning Q2 as two i64 lanes.
+/// Same encoding as `vpadl32_d` with the Q bit (hw2 bit6) set and Vd = 4 (Q2).
+fn vpadl32_q(signed: bool, acc: bool, a: [u32; 4], acc_init: [u64; 2]) -> [u64; 2] {
+    let sub: u16 = match (acc, signed) {
+        (false, true) => 0b00100,
+        (false, false) => 0b00101,
+        (true, true) => 0b01100,
+        (true, false) => 0b01101,
+    };
+    let hw2: u16 = (4 << 12) | (sub << 7) | (1 << 6);
+    let code: Vec<u8> = [0xffb8u16, hw2, 0x4770]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+    let abi = HostAbi::default();
+    let mut vm =
+        Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    // S0-S3 = a (q0), S8-S11 = the destination (Q2), also the VPADAL accumulator.
+    for (n, w) in [0u8, 1, 2, 3, 8, 9, 10, 11].iter().zip(
+        [
+            a[0],
+            a[1],
+            a[2],
+            a[3],
+            acc_init[0] as u32,
+            (acc_init[0] >> 32) as u32,
+            acc_init[1] as u32,
+            (acc_init[1] >> 32) as u32,
+        ]
+        .iter(),
+    ) {
+        vm.set_s(*n, f32::from_bits(*w));
+    }
+    vm.call(BASE).expect("run");
+    [
+        u64::from(vm.get_s_bits(8)) | (u64::from(vm.get_s_bits(9)) << 32),
+        u64::from(vm.get_s_bits(10)) | (u64::from(vm.get_s_bits(11)) << 32),
+    ]
+}
+
+#[test]
+fn neon_pairlong_s32_u32() {
+    // Expected values are computed here from the widened pairwise sums, not
+    // copied from the emitter: s32 lanes sign-extend, u32 lanes zero-extend,
+    // each adjacent pair adds in i64 (it always fits), VPADAL adds the
+    // accumulator with wrapping arithmetic.
+    let expect = |signed: bool, a: &[u32], acc: &[u64]| -> Vec<u64> {
+        a.chunks(2)
+            .enumerate()
+            .map(|(j, pair)| {
+                let ext = |w: u32| -> i64 {
+                    if signed {
+                        w as i32 as i64
+                    } else {
+                        w as i64
+                    }
+                };
+                acc[j].wrapping_add((ext(pair[0]) + ext(pair[1])) as u64)
+            })
+            .collect()
+    };
+    let zero1 = [0u64; 1];
+    let zero2 = [0u64; 2];
+    // D-form VPADDL s32: ordinary values both orders, equal inputs, zero.
+    assert_eq!(
+        vpadl32_d(true, false, [3, (-1i32) as u32], 0),
+        expect(true, &[3, (-1i32) as u32], &zero1)[0]
+    );
+    assert_eq!(vpadl32_d(true, false, [(-1i32) as u32, 3], 0), 2);
+    assert_eq!(vpadl32_d(true, false, [5, 5], 0), 10);
+    assert_eq!(vpadl32_d(true, false, [0, 0], 0), 0);
+    // D-form VPADDL s32: the INT32_MIN extremes. [MIN, MIN] sums to -2^32,
+    // [MIN, MAX] to -1, [MAX, MAX] to 2^32 - 2: none fits in the 32-bit
+    // element the narrow VPADD would produce.
+    assert_eq!(
+        vpadl32_d(true, false, [i32::MIN as u32, i32::MIN as u32], 0),
+        0xffff_ffff_0000_0000
+    );
+    assert_eq!(
+        vpadl32_d(true, false, [i32::MIN as u32, i32::MAX as u32], 0),
+        u64::MAX
+    );
+    assert_eq!(
+        vpadl32_d(true, false, [i32::MAX as u32, i32::MAX as u32], 0),
+        0xffff_fffe
+    );
+    assert_eq!(
+        vpadl32_d(true, false, [i32::MIN as u32, 0], 0),
+        0xffff_ffff_8000_0000
+    );
+    // D-form VPADDL u32: the unsigned extremes mirror the signed ones.
+    assert_eq!(vpadl32_d(false, false, [0, u32::MAX], 0), 0xffff_ffff);
+    assert_eq!(
+        vpadl32_d(false, false, [u32::MAX, u32::MAX], 0),
+        0x1_ffff_fffe
+    );
+    assert_eq!(vpadl32_d(false, false, [0x8000_0000, 0], 0), 0x8000_0000);
+    assert_eq!(vpadl32_d(false, false, [7, 7], 0), 14);
+    // D-form VPADAL s32: the accumulator adds the widened sum, including a
+    // wrap past i64::MAX (VPADAL wraps, it does not saturate).
+    assert_eq!(
+        vpadl32_d(true, true, [3, (-1i32) as u32], 100),
+        expect(true, &[3, (-1i32) as u32], &[100])[0]
+    );
+    assert_eq!(
+        vpadl32_d(true, true, [i32::MIN as u32, i32::MIN as u32], 0),
+        0xffff_ffff_0000_0000
+    );
+    assert_eq!(
+        vpadl32_d(true, true, [1, 0], i64::MAX as u64),
+        i64::MIN as u64
+    );
+    assert_eq!(vpadl32_d(true, true, [1, 1], u64::MAX), 1);
+    // D-form VPADAL u32, including a wrap past u64::MAX.
+    assert_eq!(vpadl32_d(false, true, [0, u32::MAX], 1), 0x1_0000_0000);
+    assert_eq!(vpadl32_d(false, true, [1, 0], u64::MAX), 0);
+    // Q-form VPADDL: four lanes widen into two i64 lanes.
+    // [MIN, MAX] -> -1, [3, -1] -> 2.
+    assert_eq!(
+        vpadl32_q(
+            true,
+            false,
+            [i32::MIN as u32, i32::MAX as u32, 3, (-1i32) as u32],
+            zero2
+        ),
+        [u64::MAX, 2]
+    );
+    assert_eq!(
+        vpadl32_q(false, false, [0, u32::MAX, u32::MAX, u32::MAX], zero2),
+        [0xffff_ffff, 0x1_ffff_fffe]
+    );
+    // Q-form VPADAL, including a wrap in the high lane only.
+    assert_eq!(vpadl32_q(true, true, [1, 2, 3, 4], [10, 20]), [13, 27]);
+    assert_eq!(
+        vpadl32_q(true, true, [0, 0, 1, 0], [0, i64::MAX as u64]),
+        [0, i64::MIN as u64]
+    );
+    // Aliasing: `vpadal.s32 d0, d0` reads the accumulator from d0 itself, whose
+    // bits ARE the source lanes. The emitter parks the source before reading
+    // the accumulator, so the accumulate must see the original d0:
+    // low = 0xffff_ffff_0000_0003 + 2. (0xffb8, 0x0600): VPADAL, Vd = 0, Vm = 0.
+    let code: Vec<u8> = [0xffb8u16, 0x0600, 0x4770]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+    let abi = HostAbi::default();
+    let mut vm =
+        Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    for (n, w) in [3u32, (-1i32) as u32].iter().enumerate() {
+        vm.set_s(n as u8, f32::from_bits(*w));
+    }
+    vm.call(BASE).expect("run");
+    assert_eq!(
+        u64::from(vm.get_s_bits(0)) | (u64::from(vm.get_s_bits(1)) << 32),
+        0xffff_ffff_0000_0005
+    );
+    // Aliasing, Q-form: `vpadal.s32 q0, q0` (0xffb8, 0x0640). Accumulator
+    // lanes are the original q0 as i64s; pair sums are [2, 4].
+    let code: Vec<u8> = [0xffb8u16, 0x0640, 0x4770]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+    let mut vm =
+        Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    for (n, w) in [3u32, (-1i32) as u32, 1, 3].iter().enumerate() {
+        vm.set_s(n as u8, f32::from_bits(*w));
+    }
+    vm.call(BASE).expect("run");
+    assert_eq!(
+        u64::from(vm.get_s_bits(0)) | (u64::from(vm.get_s_bits(1)) << 32),
+        0xffff_ffff_0000_0005
+    );
+    assert_eq!(
+        u64::from(vm.get_s_bits(2)) | (u64::from(vm.get_s_bits(3)) << 32),
+        0x0000_0003_0000_0005
+    );
+    // 8/16-bit control: the pre-existing path is untouched.
+    // `vpaddl.s16 d2, d0`: lanes [1, 2, 3, 4] widen into [3, 7].
+    assert_eq!(
+        neon64(0xffb4, 0x2200, pack16([1, 2, 3, 4]), 0),
+        pack32([3, 7])
+    );
+    // Integer NEON never touches the FPSCR cumulative bits: a VPADDL over
+    // subnormal float bit patterns leaves FPSCR at 0.
+    assert_eq!(
+        fpscr_after_neon64(0xffb8, 0x2200, 0x0000_0001_0000_0001, 0),
+        0
+    );
+}
