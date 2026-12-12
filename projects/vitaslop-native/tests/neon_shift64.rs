@@ -6095,6 +6095,347 @@ fn fpscr_half_narrow_rmode() {
 }
 
 #[test]
+fn fpscr_add_sub_rmode() {
+    // FPSCR.RMode (bits 23:22) for scalar vadd/vsub, f32 and f64,
+    // DDI0406C "Floating-point arithmetic" and "Floating-point
+    // exceptions": RN ties to even, RP toward +inf, RM toward -inf,
+    // RZ toward zero. Overflow is judged on the result after
+    // rounding with unbounded exponent range, so the threshold
+    // moves: RN at the midpoint above the maximum finite value, a
+    // ceil-magnitude mode just above the maximum (to infinity), a
+    // truncate-magnitude mode at the next grid point past it (to
+    // the maximum, Table 2.8's MaxNorm default; below that grid
+    // point the maximum with IXC only). IXC is mode-independent,
+    // UFC keeps tininess before rounding (an inexact tiny sum
+    // cannot occur: an exact sum below the minimum normal is a
+    // multiple of the minimum subnormal), and an exact zero from
+    // opposite-sign operands is -0 under RM, +0 otherwise. FZ
+    // flushes inputs first (IDC) and a tiny exact result after
+    // (UFC, no IXC); DN canonicalizes NaN results in every mode;
+    // NEON add/subtract stays RN under the standard FPSCR value.
+    // Expectations pre-computed with exact arithmetic over
+    // structured and random operand pairs in all modes
+    // (stage2-fpscr-rmodeadd-sim.py).
+    const IOC: u32 = 1;
+    const OFC: u32 = 1 << 2;
+    const UFC: u32 = 1 << 3;
+    const IXC: u32 = 1 << 4;
+    const IDC: u32 = 1 << 7;
+    const DN: u32 = 1 << 25;
+    const FZ: u32 = 1 << 24;
+    const RP: u32 = 1 << 22;
+    const RM: u32 = 2 << 22;
+    const RZ: u32 = 3 << 22;
+    const FLAGS: u32 = IOC | (1 << 1) | OFC | UFC | IXC | IDC;
+    // vmsr fpscr, r1; vadd/vsub.f32 s7, s0, s1; vmrs r0, fpscr; bx lr
+    let add32 = |seed: u32, sub: bool, a: u32, b: u32| -> (u32, u32) {
+        let hw2: u16 = if sub { 0x3a60 } else { 0x3a20 };
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xee70, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(7), vm.get_reg(0) & FLAGS)
+    };
+    // vmsr fpscr, r1; vadd/vsub.f64 d2, d0, d1; vmrs r0, fpscr; bx lr
+    let add64 = |seed: u32, sub: bool, a: u64, b: u64| -> (u64, u32) {
+        let hw2: u16 = if sub { 0x2b41 } else { 0x2b01 };
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xee30, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        for (n, w) in [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]
+            .iter()
+            .enumerate()
+        {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        (
+            u64::from(vm.get_s_bits(4)) | (u64::from(vm.get_s_bits(5)) << 32),
+            vm.get_reg(0) & FLAGS,
+        )
+    };
+    let one = 0x3f80_0000u32;
+    let max = 0x7f7f_ffffu32;
+    let inf = 0x7f80_0000u32;
+    // Controls: exact results and RN are unchanged in every mode.
+    assert_eq!(add32(0, false, one, 0x3380_0000), (one, IXC)); // RN tie to even
+    assert_eq!(add32(RP, false, one, one), (0x4000_0000, 0));
+    assert_eq!(add32(RM, true, one, 0x3f00_0000), (0x3f00_0000, 0));
+    assert_eq!(add32(RZ, false, max, 0), (max, 0));
+    assert_eq!(add32(RP, false, 0x0080_0000, 0x007f_ffff), (0x00ff_ffff, 0));
+    // Ties and lost tiny operands, both signs: the directed modes
+    // break the tie toward their infinity or toward zero, and a
+    // tiny operand lost under RN still steps the directed result.
+    assert_eq!(add32(RP, false, one, 0x3380_0000), (one + 1, IXC)); // 1 + 2^-24
+    assert_eq!(add32(RM, false, one, 0x3380_0000), (one, IXC));
+    assert_eq!(add32(RZ, false, one, 0x3380_0000), (one, IXC));
+    assert_eq!(add32(RP, false, one + 1, 0x3380_0000), (one + 2, IXC)); // tie, odd kept
+    assert_eq!(add32(RZ, false, one + 1, 0x3380_0000), (one + 1, IXC));
+    assert_eq!(add32(RM, false, one + 1, 0x3380_0000), (one + 1, IXC));
+    assert_eq!(add32(RP, false, one, 0x3380_0001), (one + 1, IXC)); // past the tie
+    assert_eq!(add32(RZ, false, one, 0x3380_0001), (one, IXC));
+    assert_eq!(add32(RP, false, one, 1), (one + 1, IXC)); // 1 + min subnormal
+    assert_eq!(add32(RZ, false, one, 1), (one, IXC));
+    assert_eq!(add32(RM, true, one, 0x3300_0000), (0x3f7f_ffff, IXC)); // 1 - 2^-25
+    assert_eq!(add32(RP, true, one, 0x3300_0000), (one, IXC));
+    assert_eq!(add32(RZ, true, one, 0x3300_0000), (0x3f7f_ffff, IXC));
+    assert_eq!(add32(RM, true, one | 0x8000_0000, 1), (0xbf80_0001, IXC)); // -1 - tiny
+    assert_eq!(add32(RP, true, one | 0x8000_0000, 1), (0xbf80_0000, IXC));
+    assert_eq!(add32(RZ, true, one | 0x8000_0000, 1), (0xbf80_0000, IXC));
+    assert_eq!(add32(RP, true, one | 0x8000_0000, 0x3380_0000), (0xbf80_0000, IXC));
+    assert_eq!(add32(RM, true, one | 0x8000_0000, 0x3380_0000), (0xbf80_0001, IXC));
+    assert_eq!(add32(RZ, true, one | 0x8000_0000, 0x3380_0000), (0xbf80_0000, IXC));
+    // Overflow: just above the maximum overflows only rounding
+    // away from zero; the midpoint only under RN and away from
+    // zero; the next grid point in every mode, to infinity or the
+    // maximum. 2^102/2^103/2^104 are the quarter/half/full ulp of
+    // the maximum.
+    assert_eq!(add32(RP, false, max, 0x7280_0000), (inf, OFC | IXC));
+    assert_eq!(add32(RM, false, max, 0x7280_0000), (max, IXC));
+    assert_eq!(add32(RZ, false, max, 0x7280_0000), (max, IXC));
+    assert_eq!(add32(RP, false, max, one), (inf, OFC | IXC));
+    assert_eq!(add32(RP, false, max, 0x7300_0000), (inf, OFC | IXC)); // midpoint
+    assert_eq!(add32(RM, false, max, 0x7300_0000), (max, IXC));
+    assert_eq!(add32(RZ, false, max, 0x7300_0000), (max, IXC));
+    assert_eq!(add32(0, false, max, 0x7300_0000), (inf, OFC | IXC));
+    assert_eq!(add32(RP, false, max, 0x7380_0000), (inf, OFC | IXC)); // next grid
+    assert_eq!(add32(RM, false, max, 0x7380_0000), (max, OFC | IXC));
+    assert_eq!(add32(RZ, false, max, 0x7380_0000), (max, OFC | IXC));
+    assert_eq!(add32(RZ, false, max, max), (max, OFC | IXC));
+    assert_eq!(add32(RP, false, max, max), (inf, OFC | IXC));
+    assert_eq!(add32(RP, true, max | 0x8000_0000, 0x7280_0000), (max | 0x8000_0000, IXC));
+    assert_eq!(add32(RM, true, max | 0x8000_0000, 0x7280_0000), (inf | 0x8000_0000, OFC | IXC));
+    assert_eq!(add32(RZ, true, max | 0x8000_0000, 0x7300_0000), (max | 0x8000_0000, IXC));
+    assert_eq!(add32(RP, true, max | 0x8000_0000, 0x7380_0000), (max | 0x8000_0000, OFC | IXC));
+    assert_eq!(add32(RM, true, max | 0x8000_0000, max), (inf | 0x8000_0000, OFC | IXC));
+    // Tiny and subnormal results are exact in every mode: no UFC,
+    // no IXC, no step. Inexact just above the minimum normal
+    // raises IXC only.
+    assert_eq!(add32(RP, true, 0x0080_0000, 0x007f_ffff), (1, 0));
+    assert_eq!(add32(RM, true, 0x0080_0000, 0x007f_ffff), (1, 0));
+    assert_eq!(add32(RZ, false, 0x007f_ffff, 1), (0x0080_0000, 0));
+    assert_eq!(add32(RP, false, 0x0100_0000, 1), (0x0100_0001, IXC));
+    assert_eq!(add32(RZ, false, 0x0100_0000, 1), (0x0100_0000, IXC));
+    assert_eq!(add32(RM, true, 0x0100_0000, 1), (0x00ff_ffff, 0));
+    // Exact zeros: opposite-sign operands give -0 under RM only;
+    // same-sign zeros keep their sign in every mode.
+    assert_eq!(add32(RM, true, one, one), (0x8000_0000, 0));
+    assert_eq!(add32(RP, true, one, one), (0, 0));
+    assert_eq!(add32(RZ, true, one, one), (0, 0));
+    assert_eq!(add32(0, true, one, one), (0, 0));
+    assert_eq!(add32(RM, false, 0, 0x8000_0000), (0x8000_0000, 0));
+    assert_eq!(add32(RP, false, 0, 0x8000_0000), (0, 0));
+    assert_eq!(add32(RM, false, 0x8000_0000, 0x8000_0000), (0x8000_0000, 0));
+    assert_eq!(add32(RZ, false, 0x8000_0000, 0x8000_0000), (0x8000_0000, 0));
+    assert_eq!(add32(RM, true, 0x8000_0000, 0), (0x8000_0000, 0));
+    assert_eq!(add32(RM, true, 0, 0x8000_0000), (0, 0)); // +0 - (-0) = +0
+    // Infinity and NaN operands ignore RMode; DN canonicalizes
+    // the NaN result in every mode, IOC unchanged.
+    assert_eq!(add32(RZ, false, inf, one), (inf, 0));
+    assert_eq!(add32(RM, false, inf, one), (inf, 0));
+    assert_eq!(add32(RP, false, inf | 0x8000_0000, one), (inf | 0x8000_0000, 0));
+    let (r, flags) = add32(RP, true, inf, inf);
+    assert!((r & 0x7fff_ffff) > inf);
+    assert_eq!(flags, IOC);
+    assert_eq!(add32(DN | RP, true, inf, inf), (0x7fc0_0000, IOC));
+    assert_eq!(add32(DN | RZ, false, 0x7f80_0001, one), (0x7fc0_0000, IOC));
+    assert_eq!(add32(DN | RM, false, 0xffc0_0001, one), (0x7fc0_0000, 0));
+    let (r, flags) = add32(RZ, false, 0x7f80_0001, one);
+    assert!((r & 0x7fff_ffff) > inf);
+    assert_eq!(flags, IOC);
+    // FZ composes: inputs flush first (IDC, judged on the flushed
+    // operands), a tiny exact result flushes after with UFC and
+    // no IXC, its sign the exact sum's in every mode.
+    assert_eq!(add32(FZ | RP, false, 1, one), (one, IDC));
+    assert_eq!(add32(FZ | RM, true, 0x0080_0000, 0x007f_ffff), (0x0080_0000, IDC));
+    assert_eq!(add32(FZ | RP, true, 0x0100_0000, 0x00ff_ffff), (0, UFC));
+    assert_eq!(add32(FZ | RM, true, 0x0100_0000, 0x00ff_ffff), (0, UFC));
+    assert_eq!(add32(FZ | RM, false, 0x8100_0000, 0x00ff_ffff), (0x8000_0000, UFC));
+    assert_eq!(add32(FZ | RP, false, 0x8100_0000, 0x00ff_ffff), (0x8000_0000, UFC));
+    assert_eq!(add32(FZ | RM, true, one, one), (0x8000_0000, 0));
+    assert_eq!(add32(FZ | DN | RP, true, inf, inf), (0x7fc0_0000, IOC));
+    // Aliasing: the destination may be either operand, including
+    // the RM exact-zero case.
+    let alias32 = |seed: u32, hw1: u16, hw2: u16, a: u32, b: u32| -> (u32, u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(0), vm.get_s_bits(1), vm.get_reg(0) & FLAGS)
+    };
+    // vadd.f32 s0, s0, s1 (0xee30, 0x0a20); vadd.f32 s1, s0, s1
+    // (0xee70, 0x0a20); vsub forms differ by 0x40 in the second
+    // halfword.
+    assert_eq!(alias32(RP, 0xee30, 0x0a20, one, 0x3380_0000), (one + 1, 0x3380_0000, IXC));
+    assert_eq!(alias32(RP, 0xee70, 0x0a20, one, 1), (one, one + 1, IXC));
+    assert_eq!(alias32(RM, 0xee30, 0x0a60, one, one), (0x8000_0000, one, 0));
+    assert_eq!(alias32(RZ, 0xee70, 0x0a20, max, 0x7300_0000), (max, max, IXC));
+    // vmul stays RN (RMode residual there): (1 + 2^-12)^2 ties
+    // below 1 + 2^-11 + 2^-23 and RN keeps the even neighbour.
+    let mul32 = |seed: u32, a: u32, b: u32| -> (u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xee60, 0x3a20, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(7), vm.get_reg(0) & FLAGS)
+    };
+    assert_eq!(mul32(RP, 0x3f80_0800, 0x3f80_0800), (0x3f80_1000, IXC));
+
+    // Double precision: the same rules on the f64 grid.
+    let one64 = 0x3ff0_0000_0000_0000u64;
+    let max64 = 0x7fef_ffff_ffff_ffffu64;
+    let inf64 = 0x7ff0_0000_0000_0000u64;
+    assert_eq!(add64(0, false, one64, 0x3ca0_0000_0000_0000), (one64, IXC)); // RN tie
+    assert_eq!(add64(RP, false, one64, one64), (0x4000_0000_0000_0000, 0));
+    assert_eq!(add64(RP, false, one64, 0x3ca0_0000_0000_0000), (one64 + 1, IXC));
+    assert_eq!(add64(RM, false, one64, 0x3ca0_0000_0000_0000), (one64, IXC));
+    assert_eq!(add64(RZ, false, one64 + 1, 0x3ca0_0000_0000_0000), (one64 + 1, IXC));
+    assert_eq!(add64(RP, false, one64 + 1, 0x3ca0_0000_0000_0000), (one64 + 2, IXC));
+    assert_eq!(add64(RP, false, one64, 1), (one64 + 1, IXC)); // 1 + min subnormal
+    assert_eq!(add64(RM, true, one64, 0x3c90_0000_0000_0000), (0x3fef_ffff_ffff_ffff, IXC));
+    assert_eq!(add64(RP, true, one64, 0x3c90_0000_0000_0000), (one64, IXC));
+    // Overflow: 2^969/2^970/2^971 are the quarter/half/full ulp of
+    // the maximum.
+    assert_eq!(add64(RP, false, max64, 0x7c80_0000_0000_0000), (inf64, OFC | IXC));
+    assert_eq!(add64(RM, false, max64, 0x7c80_0000_0000_0000), (max64, IXC));
+    assert_eq!(add64(RZ, false, max64, 0x7c90_0000_0000_0000), (max64, IXC)); // midpoint
+    assert_eq!(add64(0, false, max64, 0x7c90_0000_0000_0000), (inf64, OFC | IXC));
+    assert_eq!(add64(RZ, false, max64, 0x7ca0_0000_0000_0000), (max64, OFC | IXC));
+    assert_eq!(add64(RM, false, max64, max64), (max64, OFC | IXC));
+    assert_eq!(add64(RP, true, max64 | 0x8000_0000_0000_0000, 0x7c80_0000_0000_0000),
+        (max64 | 0x8000_0000_0000_0000, IXC));
+    assert_eq!(add64(RM, true, max64 | 0x8000_0000_0000_0000, 0x7c80_0000_0000_0000),
+        (inf64 | 0x8000_0000_0000_0000, OFC | IXC));
+    assert_eq!(add64(RP, true, max64 | 0x8000_0000_0000_0000, 0x7ca0_0000_0000_0000),
+        (max64 | 0x8000_0000_0000_0000, OFC | IXC));
+    // Near-maximum opposite-sign cancellation: the exact sum is a
+    // tie half an ulp below the RN result in magnitude, with one
+    // operand at the maximum. The TwoSum intermediate `s - a`
+    // overflows when the smaller operand comes first, so the
+    // direction must not be read from an unordered error term;
+    // both operand orders, add and subtract forms, and all modes
+    // must agree. Flags are IXC throughout (no OFC: the sum is
+    // far below the overflow threshold).
+    let near = 0x7fd0_0000_0000_0003u64;
+    let sign64 = 0x8000_0000_0000_0000u64;
+    assert_eq!(add64(RP, true, near, max64), (0xffe7_ffff_ffff_fffd, IXC));
+    assert_eq!(add64(RZ, true, near, max64), (0xffe7_ffff_ffff_fffd, IXC));
+    assert_eq!(add64(RM, true, near, max64), (0xffe7_ffff_ffff_fffe, IXC));
+    assert_eq!(add64(0, true, near, max64), (0xffe7_ffff_ffff_fffe, IXC));
+    assert_eq!(add64(RP, false, near, max64 | sign64), (0xffe7_ffff_ffff_fffd, IXC));
+    assert_eq!(add64(RZ, false, near, max64 | sign64), (0xffe7_ffff_ffff_fffd, IXC));
+    assert_eq!(add64(RM, false, near, max64 | sign64), (0xffe7_ffff_ffff_fffe, IXC));
+    assert_eq!(add64(RM, true, near | sign64, max64 | sign64), (0x7fe7_ffff_ffff_fffd, IXC));
+    assert_eq!(add64(RZ, true, near | sign64, max64 | sign64), (0x7fe7_ffff_ffff_fffd, IXC));
+    assert_eq!(add64(RP, true, near | sign64, max64 | sign64), (0x7fe7_ffff_ffff_fffe, IXC));
+    assert_eq!(add64(RM, false, near | sign64, max64), (0x7fe7_ffff_ffff_fffd, IXC));
+    assert_eq!(add64(RZ, false, near | sign64, max64), (0x7fe7_ffff_ffff_fffd, IXC));
+    assert_eq!(add64(RP, false, near | sign64, max64), (0x7fe7_ffff_ffff_fffe, IXC));
+    // Same sums with the maximum first.
+    assert_eq!(add64(RM, true, max64, near), (0x7fe7_ffff_ffff_fffd, IXC));
+    assert_eq!(add64(RZ, true, max64, near), (0x7fe7_ffff_ffff_fffd, IXC));
+    assert_eq!(add64(RP, true, max64, near), (0x7fe7_ffff_ffff_fffe, IXC));
+    assert_eq!(add64(RP, false, max64 | sign64, near), (0xffe7_ffff_ffff_fffd, IXC));
+    assert_eq!(add64(RZ, false, max64 | sign64, near), (0xffe7_ffff_ffff_fffd, IXC));
+    assert_eq!(add64(RM, false, max64 | sign64, near), (0xffe7_ffff_ffff_fffe, IXC));
+    assert_eq!(add64(RP, true, max64 | sign64, near | sign64), (0xffe7_ffff_ffff_fffd, IXC));
+    assert_eq!(add64(RZ, true, max64 | sign64, near | sign64), (0xffe7_ffff_ffff_fffd, IXC));
+    // Other exponents and fractions in the same family.
+    assert_eq!(add64(RP, true, 0x7fc0_0000_0000_0006, max64), (0xffeb_ffff_ffff_fffd, IXC));
+    assert_eq!(add64(RZ, true, 0x7fc0_0000_0000_0006, max64), (0xffeb_ffff_ffff_fffd, IXC));
+    assert_eq!(add64(RP, true, 0x7fd0_0000_0000_0007, max64), (0xffe7_ffff_ffff_fffb, IXC));
+    assert_eq!(add64(RZ, false, 0x7fd8_0000_0000_0003, max64 | sign64),
+        (0xffe3_ffff_ffff_fffd, IXC));
+    // Tiny exact, exact zero, infinity and NaN as in f32.
+    assert_eq!(add64(RP, true, 0x0010_0000_0000_0000, 0x000f_ffff_ffff_ffff), (1, 0));
+    assert_eq!(add64(RP, false, 0x0020_0000_0000_0000, 1), (0x0020_0000_0000_0001, IXC));
+    assert_eq!(add64(RM, true, one64, one64), (0x8000_0000_0000_0000, 0));
+    assert_eq!(add64(RP, false, 0, 0x8000_0000_0000_0000), (0, 0));
+    assert_eq!(add64(RZ, false, inf64, one64), (inf64, 0));
+    assert_eq!(add64(DN | RM, true, inf64, inf64), (0x7ff8_0000_0000_0000, IOC));
+    assert_eq!(add64(DN | RP, false, 0x7ff0_0000_0000_0001, one64),
+        (0x7ff8_0000_0000_0000, IOC));
+    assert_eq!(add64(FZ | RP, false, 1, one64), (one64, IDC));
+    assert_eq!(add64(FZ | RM, false, 0x8020_0000_0000_0000, 0x001f_ffff_ffff_ffff),
+        (0x8000_0000_0000_0000, UFC));
+    // Aliasing vadd.f64 d0, d0, d1 (0xee30, 0x0b01).
+    let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xee30, 0x0b01, 0xeef1, 0x0a10, 0x4770]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+    let abi = HostAbi::default();
+    let mut vm =
+        Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    vm.set_reg(1, RP);
+    for (n, w) in [one64 as u32, (one64 >> 32) as u32, 1, 0].iter().enumerate() {
+        vm.set_s(n as u8, f32::from_bits(*w));
+    }
+    vm.call(BASE).expect("run");
+    assert_eq!(
+        u64::from(vm.get_s_bits(0)) | (u64::from(vm.get_s_bits(1)) << 32),
+        one64 + 1
+    );
+    assert_eq!(vm.get_reg(0) & FLAGS, IXC);
+    // NEON vadd.f32 d2, d0, d1 (0xef00, 0x2d01) stays RN under a
+    // seeded RMode, lanes bit-identical to the RN result.
+    let neon = |seed: u32, lo: u64, hi: u64| -> (u64, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xef00, 0x2d01, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        for (n, w) in [lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32]
+            .iter()
+            .enumerate()
+        {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        (
+            u64::from(vm.get_s_bits(4)) | (u64::from(vm.get_s_bits(5)) << 32),
+            vm.get_reg(0) & FLAGS,
+        )
+    };
+    assert_eq!(
+        neon(RP, pack32([one, max]), pack32([0x3380_0000, 0x7280_0000])),
+        (pack32([one, max]), IXC)
+    );
+    assert_eq!(
+        neon(RM, pack32([one, 0]), pack32([one | 0x8000_0000, 0x8000_0000])),
+        (pack32([0, 0]), 0)
+    );
+}
+
+#[test]
 fn fpscr_flush_to_zero_convert() {
     const IOC: u32 = 1;
     const OFC: u32 = 1 << 2;
