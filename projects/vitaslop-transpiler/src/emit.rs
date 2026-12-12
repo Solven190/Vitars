@@ -6177,11 +6177,18 @@ fn emit_fz_clear_bit(f: &mut Body) {
 // without reading DN) and int->float can never produce one; compares
 // produce flags only (FPCompare never reads DN). Half-precision
 // conversions DO read DN in the pseudocode (FPHalfToSingle /
-// FPSingleToHalf test fpscr_val<25>), but their arms are left
-// untouched in this batch: the f16->f32 arm matches the spec DN=0
-// propagation exactly and the f32->f16 arm canonicalizes through its
-// SIMD narrow, so both need their own batch (with the signaling-NaN
-// IOC gap measured there); see the probe and the impl note.
+// FPSingleToHalf test fpscr_val<25>), and their arms handle it: the
+// f16->f32 arm quiets a NaN input (the Giesen multiply leaves a
+// signaling NaN signaling, so the quiet bit is ORed in for a NaN
+// input) and canonicalizes to the default NaN under DN, and the
+// f32->f16 arm canonicalizes a NaN input to the default half NaN
+// under DN. A signaling NaN input raises IOC in both arms, DN or
+// not. The f16->f32 arm's DN=0 propagation is exact only for quiet
+// NaNs: a signaling half NaN 0x7C01 widens to the quieted
+// 0x7FC02000, not to the 0x7F802000 the raw multiply gives; see the
+// probe. The f32->f16 arm keeps the SIMD narrow's payload
+// truncation under DN=0 (0x7FFFFFFF -> 0x7E00, where the spec wants
+// 0x7FFF): a measured residual, not fixed here.
 
 /// Push FPSCR.DN as 0/1.
 fn emit_dn_bit(f: &mut Body) {
@@ -6904,6 +6911,15 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             // only; the half-precision control FZ16 is ARMv8-only), so no flush here.
             // Magic 0x7780_0000 = 2^112 (the f16->f32 exponent bias difference); the
             // inf/NaN threshold 0x4780_0000 = 65536.0.
+            //
+            // FPHalfToSingle (DDI0406C A2-90) reads DN: under DN a NaN input gives the
+            // default NaN 0x7FC00000, and a signaling NaN input raises IOC, DN or not.
+            // The multiply leaves a signaling NaN signaling - the f32 quiet bit is bit
+            // 22, which the <<13 shift sets only from the half's quiet bit (bit 9), so
+            // a signaling half NaN widens to 0x7F802000 instead of the spec's quieted
+            // 0x7FC02000. The NaN case ORs the quiet bit in; a quiet NaN already has
+            // it, so its DN=0 result is bit-identical to before. The input half sits
+            // in L_T1, so this also holds when `sd` aliases `sm`.
             const MAGIC: i32 = 0x7780_0000u32 as i32;
             const INF_NAN_THRESHOLD: i32 = 0x4780_0000u32 as i32;
             // h = the selected 16-bit half of sm, in the low bits (rest zero).
@@ -6946,19 +6962,58 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(&W::I32Const(16));
             f.instruction(&W::I32Shl);
             f.instruction(&W::I32Or);
+            f.instruction(&W::LocalSet(L_T0)); // result
+            // A signaling NaN input raises IOC, DN or not.
+            emit_snan16_local(f, L_T1);
+            emit_ioc_or(f);
+            // Quiet a NaN result: the multiply's shift drops the quiet
+            // bit for a signaling input (0x7C01 -> 0x7FC02000), and is
+            // a no-op for a quiet NaN, whose bit 22 is already set.
+            emit_nan16_local(f, L_T1);
+            f.instruction(&W::If(BlockType::Empty));
+            f.instruction(&W::LocalGet(L_T0));
+            f.instruction(&W::I32Const(0x0040_0000));
+            f.instruction(&W::I32Or);
+            f.instruction(&W::LocalSet(L_T0));
+            f.instruction(&W::End);
+            f.instruction(&W::LocalGet(L_T0));
             f.instruction(&W::GlobalSet(abi::vfp_s_global(*sd)));
+            // A NaN input widens to the default NaN under DN (the
+            // quieted propagation above is the DN=0 rule).
+            emit_dn_canonicalize_s32(f, *sd);
         }
         CvtHalfFromF32 { sd, sm, top } => {
             // f32 -> f16 (RNE) into ONE 16-bit half of S`sd`; the other half is kept, as the
             // architecture specifies for `vcvtb`/`vcvtt`. The rounding is the vector
             // narrow's own, on a splat, so scalar and NEON cannot disagree. FZ has no
             // effect on half-precision calculations (see `CvtF32FromHalf`), so no flush here.
+            //
+            // FPSingleToHalf (DDI0406C A2-91) reads DN: under DN a NaN input gives the
+            // default NaN 0x7E00, and a signaling NaN input raises IOC, DN or not. The
+            // input bits sit in L_T0, so both tests read the input even when `sd`
+            // aliases `sm`. The narrow already yields 0x7E00 for a positive NaN, so
+            // under DN only a negative NaN changes value (0xFE00 -> 0x7E00); under DN=0
+            // the narrow's result is kept exactly, payload truncation included.
             f.instruction(&W::GlobalGet(abi::vfp_s_global(*sm)));
+            f.instruction(&W::LocalTee(L_T0)); // input bits, kept for the NaN tests
             f.instruction(&W::I32x4Splat);
             f32x4_to_f16_lanes(f);
             f.instruction(&W::I32x4ExtractLane(0));
             f.instruction(&W::I32Const(0xffff));
             f.instruction(&W::I32And);
+            // A signaling NaN input raises IOC, DN or not.
+            emit_snan32_local(f, L_T0);
+            emit_ioc_or(f);
+            // Under DN a NaN input narrows to the default NaN 0x7E00.
+            f.instruction(&W::LocalTee(L_T1)); // half result
+            emit_dn_bit(f);
+            emit_nan32_local(f, L_T0);
+            f.instruction(&W::I32And);
+            f.instruction(&W::If(BlockType::Empty));
+            f.instruction(&W::I32Const(0x7e00));
+            f.instruction(&W::LocalSet(L_T1));
+            f.instruction(&W::End);
+            f.instruction(&W::LocalGet(L_T1));
             if *top {
                 f.instruction(&W::I32Const(16));
                 f.instruction(&W::I32Shl);
@@ -8793,6 +8848,72 @@ fn emit_snan64(f: &mut Body, n: u8) {
     f.instruction(&W::I64Const(0x0007_ffff_ffff_ffff));
     f.instruction(&W::I64And);
     f.instruction(&W::I64Eqz);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32And);
+}
+
+/// Push whether the i32 in `local` holds a signaling f16 NaN in its low
+/// 16 bits: exponent all ones, quiet bit (bit 9) clear, payload nonzero.
+/// The low 9 payload bits must be checked separately: bit 9 clear with
+/// the rest zero is an infinity, not a NaN.
+fn emit_snan16_local(f: &mut Body, local: u32) {
+    f.instruction(&W::LocalGet(local));
+    f.instruction(&W::I32Const(0x7e00));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(0x7c00));
+    f.instruction(&W::I32Eq);
+    f.instruction(&W::LocalGet(local));
+    f.instruction(&W::I32Const(0x01ff));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32And);
+}
+
+/// Push whether the i32 in `local` holds any f16 NaN in its low 16 bits:
+/// exponent all ones, mantissa nonzero.
+fn emit_nan16_local(f: &mut Body, local: u32) {
+    f.instruction(&W::LocalGet(local));
+    f.instruction(&W::I32Const(0x7c00));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(0x7c00));
+    f.instruction(&W::I32Eq);
+    f.instruction(&W::LocalGet(local));
+    f.instruction(&W::I32Const(0x03ff));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32And);
+}
+
+/// Push whether the i32 in `local` holds a signaling f32 NaN, the
+/// local twin of [`emit_snan32`].
+fn emit_snan32_local(f: &mut Body, local: u32) {
+    f.instruction(&W::LocalGet(local));
+    f.instruction(&W::I32Const(0x7fc0_0000));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(0x7f80_0000));
+    f.instruction(&W::I32Eq);
+    f.instruction(&W::LocalGet(local));
+    f.instruction(&W::I32Const(0x003f_ffff));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32And);
+}
+
+/// Push whether the i32 in `local` holds any f32 NaN: exponent all
+/// ones, mantissa nonzero.
+fn emit_nan32_local(f: &mut Body, local: u32) {
+    f.instruction(&W::LocalGet(local));
+    f.instruction(&W::I32Const(0x7f80_0000));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(0x7f80_0000));
+    f.instruction(&W::I32Eq);
+    f.instruction(&W::LocalGet(local));
+    f.instruction(&W::I32Const(0x007f_ffff));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Eqz);
     f.instruction(&W::I32Eqz);
     f.instruction(&W::I32And);
 }
