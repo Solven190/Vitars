@@ -10,8 +10,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: android-${{ github.ref }}
-  cancel-in-progress: true
+  group: android-${{ github.run_id }}
+  cancel-in-progress: false
 
 env:
   RUST_VERSION: '1.98.0'
