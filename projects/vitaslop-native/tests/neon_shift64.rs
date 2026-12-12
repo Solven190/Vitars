@@ -4806,10 +4806,9 @@ fn fpscr_default_nan_convert() {
     // Under DN=0 the f16->f32 arm propagates a quiet NaN exactly
     // (sign : exp : 1 : operand<8:0> : Zeros(13)) and quiets a
     // signaling one (0x7C01 -> 0x7FC02000, not the 0x7F802000 the raw
-    // multiply gives). The f32->f16 arm canonicalizes through its SIMD
-    // narrow, so under DN=0 a NaN's payload is truncated (0x7FFFFFFF
-    // -> 0x7E00, where the spec wants 0x7FFF): a measured residual,
-    // pinned below, not fixed in this batch.
+    // multiply gives). The f32->f16 arm propagates the NaN payload
+    // under DN=0 (sign : '11111' : '1' : operand<21:13>, so
+    // 0x7FFFFFFF -> 0x7FFF).
     // vcvtb.f32.f16 s7, s0 (0xeef2, 0x3a40): the half is the low 16
     // bits of s0.
     assert_eq!(run32(0xeef2, 0x3a40, DN, 0x7e00), (DEF_NAN32, 0, 0x7e00));
@@ -4838,11 +4837,11 @@ fn fpscr_default_nan_convert() {
     assert_eq!(half32(0xeef3, 0x3a40, DN, qnan), (0x7e00, 0));
     assert_eq!(half32(0xeef3, 0x3a40, 0, qnan), (0x7e00, 0));
     assert_eq!(half32(0xeef3, 0x3a40, DN, qnan_all), (0x7e00, 0));
-    assert_eq!(half32(0xeef3, 0x3a40, 0, qnan_all), (0x7e00, 0));
+    assert_eq!(half32(0xeef3, 0x3a40, 0, qnan_all), (0x7fff, 0));
     assert_eq!(half32(0xeef3, 0x3a40, DN, snan), (0x7e00, IOC));
     assert_eq!(half32(0xeef3, 0x3a40, 0, snan), (0x7e00, IOC));
     assert_eq!(half32(0xeef3, 0x3a40, DN, snan_big), (0x7e00, IOC));
-    assert_eq!(half32(0xeef3, 0x3a40, 0, snan_big), (0x7e00, IOC));
+    assert_eq!(half32(0xeef3, 0x3a40, 0, snan_big), (0x7fff, IOC));
     assert_eq!(half32(0xeef3, 0x3a40, DN, qnan_neg), (0x7e00, 0));
     assert_eq!(half32(0xeef3, 0x3a40, 0, qnan_neg), (0xfe00, 0));
     assert_eq!(half32(0xeef3, 0x3a40, DN, snan_neg), (0x7e00, IOC));
@@ -5024,10 +5023,9 @@ fn fpscr_default_nan_half() {
     assert_eq!(run_narrow(0xeef3, 0x3a40, DN, inf), (0x7c00, 0));
     assert_eq!(run_narrow(0xeef3, 0x3a40, DN, 0xff80_0000), (0xfc00, 0));
     assert_eq!(run_narrow(0xeef3, 0x3a40, DN, one), (0x3c00, 0));
-    // DN=0 controls: the narrow's result is kept exactly, payload
-    // truncation included (0x7FFFFFFF -> 0x7E00, spec wants 0x7FFF).
+    // DN=0 controls: the NaN payload propagates (operand<21:13>).
     assert_eq!(run_narrow(0xeef3, 0x3a40, 0, 0x7fc0_0000), (0x7e00, 0));
-    assert_eq!(run_narrow(0xeef3, 0x3a40, 0, 0x7fff_ffff), (0x7e00, 0));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, 0, 0x7fff_ffff), (0x7fff, 0));
     assert_eq!(run_narrow(0xeef3, 0x3a40, 0, qnan_neg), (0xfe00, 0));
     assert_eq!(run_narrow(0xeef3, 0x3a40, 0, snan), (0x7e00, IOC));
     assert_eq!(run_narrow(0xeef3, 0x3a40, 0, snan_neg), (0xfe00, IOC));
@@ -5253,13 +5251,12 @@ fn fpscr_alternative_half() {
     // RMode in scalar arithmetic is still unmodelled). Under RP the
     // 65568 tie would round up to 0x7C01.
     assert_eq!(run_narrow(0xeef3, 0x3a40, AHP | RP, 0x4780_1000), (0x7c00, 0));
-    // AHP=0 controls: IEEE behavior, DN, and the payload-truncation
-    // residual are all bit-identical to the stacked base.
+    // AHP=0 controls: IEEE behavior, DN, and NaN payload propagation.
     assert_eq!(run_narrow(0xeef3, 0x3a40, 0, inf), (0x7c00, 0));
     assert_eq!(run_narrow(0xeef3, 0x3a40, 0, 0x4780_0000), (0x7c00, 0));
     assert_eq!(run_narrow(0xeef3, 0x3a40, 0, qnan_neg), (0xfe00, 0));
     assert_eq!(run_narrow(0xeef3, 0x3a40, DN, qnan_neg), (0x7e00, 0));
-    assert_eq!(run_narrow(0xeef3, 0x3a40, 0, 0x7fff_ffff), (0x7e00, 0));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, 0, 0x7fff_ffff), (0x7fff, 0));
     // vcvtt.f16.f32 s7, s0 (0xeef3, 0x3ac0) writes the TOP half and
     // keeps the low half of s7 (here 0xBEEF).
     assert_eq!(
@@ -5279,6 +5276,118 @@ fn fpscr_alternative_half() {
     assert_eq!(run_alias(0xeeb3, 0x0a40, AHP, qnan_neg), (0xffc0_0000, IOC));
     assert_eq!(run_alias(0xeeb3, 0x0a40, AHP, inf), (0x7f80_7fff, IOC));
     assert_eq!(run_alias(0xeeb3, 0x0a40, AHP, 0x4780_2000), (0x4780_7c01, 0));
+}
+
+#[test]
+fn fpscr_half_nan_payload() {
+    // Scalar f32->f16 NaN payload propagation, FPSingleToHalf
+    // (DDI0406C A2-91): with AHP=0 and DN=0 a NaN input narrows to
+    // sign : '11111' : '1' : operand<21:13> - the quiet bit is forced
+    // (a signaling NaN quiets and raises IOC), the low 13 payload
+    // bits are dropped, and the fraction is never zero. DN=1 gives
+    // the default NaN 0x7E00 and AHP=1 gives zero with IOC, whatever
+    // the payload. Expectations pre-computed exhaustively over every
+    // f32 NaN fraction, both signs (stage2-fpscr-halfpayload-sim.py).
+    // The NEON lanes are out of scope and keep the vector narrow's
+    // own NaN result.
+    const IOC: u32 = 1;
+    const AHP: u32 = 1 << 26;
+    const DN: u32 = 1 << 25;
+    const FZ: u32 = 1 << 24;
+    const FLAGS: u32 = IOC | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 7);
+    // Narrowing vcvtb.f16.f32 s7, s0 (0xeef3, 0x3a40) to the low half
+    // of s7: (s7 low half, fpscr flags).
+    let run_narrow = |seed: u32, a: u32| -> (u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xeef3, 0x3a40, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(7) & 0xffff, vm.get_reg(0) & FLAGS)
+    };
+    // Narrowing vcvtt.f16.f32 s7, s0 (0xeef3, 0x3ac0) to the TOP half
+    // of s7 with s7 preset: (s7 bits, fpscr flags).
+    let run_narrow_top = |seed: u32, a: u32, s7init: u32| -> (u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xeef3, 0x3ac0, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(7, f32::from_bits(s7init));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(7), vm.get_reg(0) & FLAGS)
+    };
+    // Aliasing vcvtb.f16.f32 s0, s0 (0xeeb3, 0x0a40): (s0 bits, flags).
+    let run_alias = |seed: u32, a: u32| -> (u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xeeb3, 0x0a40, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(0), vm.get_reg(0) & FLAGS)
+    };
+
+    // Controls the stacked base already got right: the smallest quiet
+    // NaN and a payload entirely in the dropped low 13 bits.
+    assert_eq!(run_narrow(0, 0x7fc0_0000), (0x7e00, 0));
+    assert_eq!(run_narrow(0, 0x7fc0_1fff), (0x7e00, 0));
+    // Payload extremes and single payload bits, both signs.
+    assert_eq!(run_narrow(0, 0x7fff_ffff), (0x7fff, 0));
+    assert_eq!(run_narrow(0, 0xffff_ffff), (0xffff, 0));
+    assert_eq!(run_narrow(0, 0x7fc0_2000), (0x7e01, 0));
+    assert_eq!(run_narrow(0, 0x7fe0_0000), (0x7f00, 0));
+    assert_eq!(run_narrow(0, 0xffc0_0001), (0xfe00, 0));
+    // Signaling NaNs quiet with IOC; the payload still propagates.
+    assert_eq!(run_narrow(0, 0x7f80_0001), (0x7e00, IOC));
+    assert_eq!(run_narrow(0, 0x7fbf_ffff), (0x7fff, IOC));
+    assert_eq!(run_narrow(0, 0x7f9f_ffff), (0x7eff, IOC));
+    assert_eq!(run_narrow(0, 0xffbf_ffff), (0xffff, IOC));
+    assert_eq!(run_narrow(0, 0xff80_0001), (0xfe00, IOC));
+    // DN=1: the default NaN wins over any payload, sign included.
+    assert_eq!(run_narrow(DN, 0x7fff_ffff), (0x7e00, 0));
+    assert_eq!(run_narrow(DN, 0xffff_ffff), (0x7e00, 0));
+    assert_eq!(run_narrow(DN, 0x7fbf_ffff), (0x7e00, IOC));
+    // AHP=1: zero with IOC wins over the payload and over DN.
+    assert_eq!(run_narrow(AHP, 0x7fff_ffff), (0x0000, IOC));
+    assert_eq!(run_narrow(AHP | DN, 0xffff_ffff), (0x0000, IOC));
+    // FZ has no effect on half-precision: payload and subnormal kept.
+    assert_eq!(run_narrow(FZ, 0x7fff_ffff), (0x7fff, 0));
+    assert_eq!(
+        run_narrow(FZ, (2f32.powi(-24)).to_bits()),
+        (0x0001, 0)
+    );
+    // Finite values and infinities are untouched by the fixup.
+    assert_eq!(run_narrow(0, 0x7f80_0000), (0x7c00, 0));
+    assert_eq!(run_narrow(0, 0xff80_0000), (0xfc00, 0));
+    assert_eq!(run_narrow(0, 0x477f_e000), (0x7bff, 0));
+    assert_eq!(run_narrow(0, 1.0f32.to_bits()), (0x3c00, 0));
+    // vcvtt writes the top half and keeps the low half of s7.
+    assert_eq!(
+        run_narrow_top(0, 0x7fff_ffff, 0xbeef),
+        (0x7fff_beef, 0)
+    );
+    assert_eq!(
+        run_narrow_top(DN, 0x7fff_ffff, 0xbeef),
+        (0x7e00_beef, 0)
+    );
+    // Aliasing: the input is read before s0 is overwritten, and the
+    // other half of s0 keeps its bits.
+    assert_eq!(run_alias(0, 0xffdf_ffff), (0xffdf_feff, 0));
+    assert_eq!(run_alias(0, 0x7fbf_ffff), (0x7fbf_7fff, IOC));
 }
 
 #[test]

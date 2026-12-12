@@ -6186,9 +6186,10 @@ fn emit_fz_clear_bit(f: &mut Body) {
 // not. The f16->f32 arm's DN=0 propagation is exact only for quiet
 // NaNs: a signaling half NaN 0x7C01 widens to the quieted
 // 0x7FC02000, not to the 0x7F802000 the raw multiply gives; see the
-// probe. The f32->f16 arm keeps the SIMD narrow's payload
-// truncation under DN=0 (0x7FFFFFFF -> 0x7E00, where the spec wants
-// 0x7FFF): a measured residual, not fixed here.
+// probe. The f32->f16 arm propagates the NaN payload under DN=0
+// (sign : '11111' : '1' : operand<21:13>, so 0x7FFFFFFF -> 0x7FFF)
+// in a scalar fixup after the shared SIMD narrow; the NEON lanes
+// keep the narrow's own NaN result.
 
 /// Push FPSCR.DN as 0/1.
 fn emit_dn_bit(f: &mut Body) {
@@ -6932,7 +6933,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             }
         }
         CvtF32FromHalf { sd, sm, top } => {
-            // IEEE f16 -> f32, branchless (Giesen): scale the exponent/mantissa bits by
+            // Scalar f16 -> f32, branchless (Giesen): scale the exponent/mantissa bits by
             // a float multiply, force the exponent for inf/NaN, then splice the sign.
             // FZ has no effect on half-precision calculations (FPSCR.FZ governs f32/f64
             // only; the half-precision control FZ16 is ARMv8-only), so no flush here.
@@ -7052,17 +7053,19 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             emit_dn_canonicalize_s32(f, *sd);
         }
         CvtHalfFromF32 { sd, sm, top } => {
-            // f32 -> f16 (RNE) into ONE 16-bit half of S`sd`; the other half is kept, as the
-            // architecture specifies for `vcvtb`/`vcvtt`. The rounding is the vector
-            // narrow's own, on a splat, so scalar and NEON cannot disagree. FZ has no
-            // effect on half-precision calculations (see `CvtF32FromHalf`), so no flush here.
+            // Scalar f32 -> f16 (RNE) into ONE 16-bit half of S`sd`; the other half is
+            // kept, as the architecture specifies for `vcvtb`/`vcvtt`. The finite
+            // rounding is the vector narrow's own, on a splat; the NaN, DN and AHP
+            // fixups below are scalar-only, so this arm can differ from NEON there.
+            // FZ has no effect on half-precision calculations (see
+            // `CvtF32FromHalf`), so no flush here.
             //
             // FPSingleToHalf (DDI0406C A2-91) reads DN: under DN a NaN input gives the
-            // default NaN 0x7E00, and a signaling NaN input raises IOC, DN or not. The
-            // input bits sit in L_T0, so both tests read the input even when `sd`
-            // aliases `sm`. The narrow already yields 0x7E00 for a positive NaN, so
-            // under DN only a negative NaN changes value (0xFE00 -> 0x7E00); under DN=0
-            // the narrow's result is kept exactly, payload truncation included.
+            // default NaN 0x7E00, and a signaling NaN input raises IOC, DN or not.
+            // Under DN=0 the NaN payload propagates as sign : '11111' : '1' :
+            // operand<21:13> - the quiet bit is forced, so a signaling NaN quiets and
+            // the fraction is never zero. The input bits sit in L_T0, so every test
+            // reads the input even when `sd` aliases `sm`.
             //
             // It also reads AHP, which wins over DN: a NaN input gives zero with IOC
             // (the alternative format has no NaN to select), an infinity or a finite
@@ -7081,10 +7084,30 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             // A signaling NaN input raises IOC, DN or not.
             emit_snan32_local(f, L_T0);
             emit_ioc_or(f);
+            f.instruction(&W::LocalTee(L_T1)); // half result
+            // NaN payload propagation: sign : 0x7E00 : operand<21:13>.
+            // The DN replace and the AHP fixup below overwrite this
+            // when their bits are set, so it needs no DN/AHP test.
+            emit_nan32_local(f, L_T0);
+            f.instruction(&W::If(BlockType::Empty));
+            f.instruction(&W::LocalGet(L_T0));
+            f.instruction(&W::I32Const(16));
+            f.instruction(&W::I32ShrU);
+            f.instruction(&W::I32Const(0x8000));
+            f.instruction(&W::I32And);
+            f.instruction(&W::I32Const(0x7e00));
+            f.instruction(&W::I32Or);
+            f.instruction(&W::LocalGet(L_T0));
+            f.instruction(&W::I32Const(13));
+            f.instruction(&W::I32ShrU);
+            f.instruction(&W::I32Const(0x01ff));
+            f.instruction(&W::I32And);
+            f.instruction(&W::I32Or);
+            f.instruction(&W::LocalSet(L_T1));
+            f.instruction(&W::End);
             // Under DN a NaN input narrows to the default NaN 0x7E00.
             // The AHP fixup below runs after this and overwrites it, so
             // AHP wins when both bits are set.
-            f.instruction(&W::LocalTee(L_T1)); // half result
             emit_dn_bit(f);
             emit_nan32_local(f, L_T0);
             f.instruction(&W::I32And);
@@ -7112,9 +7135,8 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             // An infinity, or a finite value at or past 131040 (the
             // midpoint above the 131008 maximum, where round-to-nearest
             // overflows), saturates to the largest half with IOC.
-            // |input| >= 0x47FF_F000 covers both, NaNs excluded above
-            // by their larger magnitude but already replaced with zero;
-            // the NaN test is repeated here so a NaN cannot saturate.
+            // |input| >= 0x47FF_F000 covers both; the NaN test keeps a
+            // NaN (larger magnitude still) on the zero result above.
             emit_ahp_bit(f);
             f.instruction(&W::LocalGet(L_T2));
             f.instruction(&W::I32Const(0x47ff_f000));
