@@ -582,6 +582,18 @@ pub mod libkernel {
     pub const AEABI_UIDIVMOD: u32 = 0xC333_91D1;
     pub const AEABI_LDIVMOD: u32 = 0x6CBB_0E84;
     pub const AEABI_ULDIVMOD: u32 = 0xCDF7_708E;
+    // The remaining ARM EABI helpers: 64-bit multiply, shifts and compares,
+    // and float/double to 64-bit integer conversions.
+    pub const AEABI_LMUL: u32 = 0x141B_C4CE;
+    pub const AEABI_LLSL: u32 = 0xA5DB_3A86;
+    pub const AEABI_LLSR: u32 = 0xCBDA_815C;
+    pub const AEABI_LASR: u32 = 0x21FF_67B9;
+    pub const AEABI_LCMP: u32 = 0x0D4F_0635;
+    pub const AEABI_ULCMP: u32 = 0x317B_3774;
+    pub const AEABI_F2LZ: u32 = 0xAA1F_1B50;
+    pub const AEABI_F2ULZ: u32 = 0x609C_A961;
+    pub const AEABI_D2LZ: u32 = 0x5024_AB91;
+    pub const AEABI_D2ULZ: u32 = 0x6BB8_38EF;
     // File operations SceLibKernel re-exports on top of SceIofilemgr.
     pub const IO_CHSTAT: u32 = 0x2948_2F7F;
     pub const IO_DEVCTL: u32 = 0x04B3_0CB2;
@@ -4014,6 +4026,16 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::AEABI_UIDIVMOD => "__aeabi_uidivmod",
         lk::AEABI_LDIVMOD => "__aeabi_ldivmod",
         lk::AEABI_ULDIVMOD => "__aeabi_uldivmod",
+        lk::AEABI_LMUL => "__aeabi_lmul",
+        lk::AEABI_LLSL => "__aeabi_llsl",
+        lk::AEABI_LLSR => "__aeabi_llsr",
+        lk::AEABI_LASR => "__aeabi_lasr",
+        lk::AEABI_LCMP => "__aeabi_lcmp",
+        lk::AEABI_ULCMP => "__aeabi_ulcmp",
+        lk::AEABI_F2LZ => "__aeabi_f2lz",
+        lk::AEABI_F2ULZ => "__aeabi_f2ulz",
+        lk::AEABI_D2LZ => "__aeabi_d2lz",
+        lk::AEABI_D2ULZ => "__aeabi_d2ulz",
         lk::IO_CHSTAT => "sceIoChstat",
         lk::IO_DEVCTL => "sceIoDevctl",
         lk::IO_IOCTL => "sceIoIoctl",

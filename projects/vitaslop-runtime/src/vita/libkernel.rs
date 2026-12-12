@@ -700,6 +700,76 @@ pub(super) fn aeabi_ldivmod(ctx: &mut GuestCtx, signed: bool) {
     ctx.regs[3] = (rem >> 32) as u32;
 }
 
+// 64-bit pair in r0:r1 / r2:r3, little-endian halves.
+fn aeabi_pair(ctx: &GuestCtx, lo: usize) -> u64 {
+    (ctx.regs[lo] as u64) | ((ctx.regs[lo + 1] as u64) << 32)
+}
+
+fn aeabi_ret_pair(ctx: &mut GuestCtx, value: u64) {
+    ctx.regs[0] = value as u32;
+    ctx.regs[1] = (value >> 32) as u32;
+}
+
+/// `__aeabi_lmul`: the wrapping 64-bit product of r0:r1 and r2:r3.
+pub(super) fn aeabi_lmul(ctx: &mut GuestCtx) {
+    let product = aeabi_pair(ctx, 0).wrapping_mul(aeabi_pair(ctx, 2));
+    aeabi_ret_pair(ctx, product);
+}
+
+/// `__aeabi_llsl` / `llsr` / `lasr`: shift r0:r1 by the count in r2. A
+/// count of 64 or more shifts the value out entirely (a negative count
+/// reads as a huge one and does the same); `lasr` keeps the sign.
+pub(super) fn aeabi_lshift(ctx: &mut GuestCtx, left: bool, arithmetic: bool) {
+    let value = aeabi_pair(ctx, 0);
+    let count = ctx.regs[2];
+    let shifted = if count >= 64 {
+        if arithmetic && (value as i64) < 0 {
+            u64::MAX
+        } else {
+            0
+        }
+    } else if left {
+        value << count
+    } else if arithmetic {
+        ((value as i64) >> count) as u64
+    } else {
+        value >> count
+    };
+    aeabi_ret_pair(ctx, shifted);
+}
+
+/// `__aeabi_lcmp` / `ulcmp`: compare r0:r1 with r2:r3, returning -1, 0
+/// or 1 in r0.
+pub(super) fn aeabi_lcmp(ctx: &mut GuestCtx, signed: bool) {
+    let (a, b) = (aeabi_pair(ctx, 0), aeabi_pair(ctx, 2));
+    let ordering = if signed {
+        (a as i64).cmp(&(b as i64))
+    } else {
+        a.cmp(&b)
+    };
+    ctx.regs[0] = match ordering {
+        std::cmp::Ordering::Less => u32::MAX,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    };
+}
+
+/// `__aeabi_f2lz` / `f2ulz` / `d2lz` / `d2ulz`: convert to a 64-bit
+/// integer in r0:r1, truncating toward zero; NaN yields 0 and an
+/// out-of-range value saturates at the type's extreme. The RTABI passes
+/// the float's bits in r0 and the double's in r0:r1, in core registers
+/// even under the VFP procedure call standard.
+pub(super) fn aeabi_float_to_long(ctx: &mut GuestCtx, double: bool, signed: bool) {
+    let value = if double {
+        let v = f64::from_bits(aeabi_pair(ctx, 0));
+        if signed { v as i64 as u64 } else { v as u64 }
+    } else {
+        let v = f32::from_bits(ctx.regs[0]);
+        if signed { v as i64 as u64 } else { v as u64 }
+    };
+    aeabi_ret_pair(ctx, value);
+}
+
 /// void *sceKernelGetTLSAddr(int key)
 /// Returns this thread's storage slot for `key`, word `key` of a stable zero-initialized
 /// per-thread array (see [`VitaState::tls_addr_of`]).
@@ -2411,6 +2481,148 @@ mod aeabi_div_tests {
         assert_eq!(
             run(&mut b, 0xCDF7_708E, [5, 0, 0, 0]),
             [0xFFFF_FFFF, 0xFFFF_FFFF, 5, 0]
+        );
+    }
+
+    #[test]
+    fn aeabi_long_long_and_conversion_helpers_follow_rtabi() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        let mut run = |b: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(matches!(outcome, SvcOutcome::Continue), "{nid:#010x}");
+            [ctx.regs[0], ctx.regs[1], ctx.regs[2], ctx.regs[3]]
+        };
+        let pair = |v: u64| [v as u32, (v >> 32) as u32];
+        let two = |a: u64, c: u64| [pair(a)[0], pair(a)[1], pair(c)[0], pair(c)[1]];
+        // __aeabi_lmul: wrapping 64-bit product in r0:r1.
+        assert_eq!(
+            run(&mut b, 0x141B_C4CE, two(0x1_0000_0001, 3))[..2],
+            pair(0x3_0000_0003)
+        );
+        assert_eq!(
+            run(&mut b, 0x141B_C4CE, two(u64::MAX, u64::MAX))[..2],
+            pair(1)
+        );
+        assert_eq!(
+            run(&mut b, 0x141B_C4CE, two(0x8000_0000_0000_0000, u64::MAX))[..2],
+            pair(0x8000_0000_0000_0000)
+        );
+        // __aeabi_llsl / llsr / lasr: value in r0:r1, count in r2. A count
+        // of 64 or more (a negative count reads the same way) shifts the
+        // value out entirely; lasr keeps the sign.
+        let shift = |v: u64, n: i32| [pair(v)[0], pair(v)[1], n as u32, 0];
+        assert_eq!(run(&mut b, 0xA5DB_3A86, shift(1, 63))[..2], pair(1 << 63));
+        assert_eq!(
+            run(&mut b, 0xA5DB_3A86, shift(0xFFFF_FFFF, 32))[..2],
+            pair(0xFFFF_FFFF_0000_0000)
+        );
+        assert_eq!(run(&mut b, 0xA5DB_3A86, shift(1, 64))[..2], pair(0));
+        assert_eq!(run(&mut b, 0xA5DB_3A86, shift(1, -1))[..2], pair(0));
+        assert_eq!(
+            run(&mut b, 0xCBDA_815C, shift(0x8000_0000_0000_0000, 63))[..2],
+            pair(1)
+        );
+        assert_eq!(
+            run(&mut b, 0xCBDA_815C, shift(u64::MAX - 7, 2))[..2],
+            pair(0x3FFF_FFFF_FFFF_FFFE)
+        );
+        assert_eq!(run(&mut b, 0xCBDA_815C, shift(u64::MAX, 64))[..2], pair(0));
+        assert_eq!(
+            run(&mut b, 0x21FF_67B9, shift(u64::MAX - 7, 2))[..2],
+            pair(u64::MAX - 1)
+        );
+        assert_eq!(
+            run(&mut b, 0x21FF_67B9, shift(0x8000_0000_0000_0000, 63))[..2],
+            pair(u64::MAX)
+        );
+        assert_eq!(
+            run(&mut b, 0x21FF_67B9, shift(u64::MAX, 64))[..2],
+            pair(u64::MAX)
+        );
+        assert_eq!(
+            run(&mut b, 0x21FF_67B9, shift(0x7FFF_FFFF_FFFF_FFFF, 64))[..2],
+            pair(0)
+        );
+        // __aeabi_lcmp / ulcmp: -1, 0 or 1 in r0.
+        assert_eq!(run(&mut b, 0x0D4F_0635, two(u64::MAX, 1))[0], u32::MAX);
+        assert_eq!(run(&mut b, 0x0D4F_0635, two(5, 5))[0], 0);
+        assert_eq!(run(&mut b, 0x0D4F_0635, two(6, 5))[0], 1);
+        assert_eq!(
+            run(
+                &mut b,
+                0x0D4F_0635,
+                two(0x8000_0000_0000_0000, 0x7FFF_FFFF_FFFF_FFFF)
+            )[0],
+            u32::MAX
+        );
+        assert_eq!(run(&mut b, 0x317B_3774, two(u64::MAX, 1))[0], 1);
+        assert_eq!(run(&mut b, 0x317B_3774, two(5, 5))[0], 0);
+        assert_eq!(run(&mut b, 0x317B_3774, two(0, u64::MAX))[0], u32::MAX);
+        // __aeabi_f2lz / f2ulz: the float's bits arrive in r0 (the RTABI
+        // core-register convention, not s0), the result returns in r0:r1.
+        // Truncation toward zero, NaN to 0, saturation at the extremes.
+        let farg = |v: f32| [v.to_bits(), 0, 0, 0];
+        assert_eq!(
+            run(&mut b, 0xAA1F_1B50, farg(-2.9))[..2],
+            pair(u64::MAX - 1)
+        );
+        assert_eq!(run(&mut b, 0xAA1F_1B50, farg(f32::NAN))[..2], pair(0));
+        assert_eq!(
+            run(&mut b, 0xAA1F_1B50, farg(f32::INFINITY))[..2],
+            pair(0x7FFF_FFFF_FFFF_FFFF)
+        );
+        assert_eq!(
+            run(&mut b, 0xAA1F_1B50, farg(f32::NEG_INFINITY))[..2],
+            pair(0x8000_0000_0000_0000)
+        );
+        assert_eq!(
+            run(&mut b, 0xAA1F_1B50, farg(1e30))[..2],
+            pair(0x7FFF_FFFF_FFFF_FFFF)
+        );
+        assert_eq!(run(&mut b, 0x609C_A961, farg(-1.5))[..2], pair(0));
+        assert_eq!(run(&mut b, 0x609C_A961, farg(3.9))[..2], pair(3));
+        assert_eq!(
+            run(&mut b, 0x609C_A961, farg(f32::INFINITY))[..2],
+            pair(u64::MAX)
+        );
+        assert_eq!(run(&mut b, 0x609C_A961, farg(f32::NAN))[..2], pair(0));
+        // __aeabi_d2lz / d2ulz: the double's bits arrive in r0:r1.
+        let darg = |v: f64| [pair(v.to_bits())[0], pair(v.to_bits())[1], 0, 0];
+        assert_eq!(
+            run(&mut b, 0x5024_AB91, darg(-2.9))[..2],
+            pair(u64::MAX - 1)
+        );
+        assert_eq!(
+            run(&mut b, 0x5024_AB91, darg(4611686018427387904.0))[..2],
+            pair(1 << 62)
+        );
+        assert_eq!(
+            run(&mut b, 0x5024_AB91, darg(-9223372036854775808.0))[..2],
+            pair(0x8000_0000_0000_0000)
+        );
+        assert_eq!(
+            run(&mut b, 0x5024_AB91, darg(1e30))[..2],
+            pair(0x7FFF_FFFF_FFFF_FFFF)
+        );
+        assert_eq!(run(&mut b, 0x5024_AB91, darg(f64::NAN))[..2], pair(0));
+        assert_eq!(run(&mut b, 0x6BB8_38EF, darg(-0.5))[..2], pair(0));
+        assert_eq!(
+            run(&mut b, 0x6BB8_38EF, darg(9223372036854775808.0))[..2],
+            pair(0x8000_0000_0000_0000)
+        );
+        assert_eq!(
+            run(&mut b, 0x6BB8_38EF, darg(18446744073709551616.0))[..2],
+            pair(u64::MAX)
+        );
+        assert_eq!(
+            run(&mut b, 0x6BB8_38EF, darg(f64::NEG_INFINITY))[..2],
+            pair(0)
         );
     }
 }

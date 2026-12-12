@@ -2855,6 +2855,17 @@ fn dispatch_inner(
         lk_nid::AEABI_UIDIVMOD => cont!(libkernel::aeabi_idiv(ctx, false, true)),
         lk_nid::AEABI_LDIVMOD => cont!(libkernel::aeabi_ldivmod(ctx, true)),
         lk_nid::AEABI_ULDIVMOD => cont!(libkernel::aeabi_ldivmod(ctx, false)),
+        // The remaining ARM EABI helpers: pure register arithmetic.
+        lk_nid::AEABI_LMUL => cont!(libkernel::aeabi_lmul(ctx)),
+        lk_nid::AEABI_LLSL => cont!(libkernel::aeabi_lshift(ctx, true, false)),
+        lk_nid::AEABI_LLSR => cont!(libkernel::aeabi_lshift(ctx, false, false)),
+        lk_nid::AEABI_LASR => cont!(libkernel::aeabi_lshift(ctx, false, true)),
+        lk_nid::AEABI_LCMP => cont!(libkernel::aeabi_lcmp(ctx, true)),
+        lk_nid::AEABI_ULCMP => cont!(libkernel::aeabi_lcmp(ctx, false)),
+        lk_nid::AEABI_F2LZ => cont!(libkernel::aeabi_float_to_long(ctx, false, true)),
+        lk_nid::AEABI_F2ULZ => cont!(libkernel::aeabi_float_to_long(ctx, false, false)),
+        lk_nid::AEABI_D2LZ => cont!(libkernel::aeabi_float_to_long(ctx, true, true)),
+        lk_nid::AEABI_D2ULZ => cont!(libkernel::aeabi_float_to_long(ctx, true, false)),
 
         // --- SceFios2Kernel: the path overlay layer under FIOS2 ------------------
         fios2_nid::OVERLAY_ADD => cont!(fios2::overlay_add(ctx, st)),
