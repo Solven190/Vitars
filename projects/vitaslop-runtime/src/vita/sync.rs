@@ -4506,4 +4506,71 @@ mod open_sync_tests {
             0b010
         );
     }
+
+    #[test]
+    fn underscore_rwlock_spellings_dispatch_like_sce_forms() {
+        // Underscore rwlock exports: same signatures as the sce forms.
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let mut bytes = vec![0u8; 0x4000];
+        bytes[0x100..0x103].copy_from_slice(b"rw\0");
+        // Timeout word at 0x300 stays zero: a poll, answered WAIT_TIMEOUT.
+        let run = |st: &mut VitaState, bytes: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        // _sceKernelCreateRWLock, recursive, no options.
+        let id = run(&mut st, &mut bytes, 0xB187_7F5E, [0x100, 2, 0, 0]);
+        assert!(id > 0, "create rwlock {id:#x}");
+        // Both read spellings take the lock, depth two for this thread.
+        assert_eq!(run(&mut st, &mut bytes, 0x7EB9_E8B5, [id as u32, 0, 0, 0]), 0);
+        assert_eq!(run(&mut st, &mut bytes, 0x5D86_D763, [id as u32, 0, 0, 0]), 0);
+        let info = st.rwlock_info(id).expect("a live rwlock");
+        assert_eq!((info.2, info.3), (2, 0), "two reads, no writer");
+        // Both write spellings upgrade the same recursive lock.
+        assert_eq!(run(&mut st, &mut bytes, 0x8019_1FAA, [id as u32, 0, 0, 0]), 0);
+        assert_eq!(run(&mut st, &mut bytes, 0xDBD0_9B09, [id as u32, 0, 0, 0]), 0);
+        let info = st.rwlock_info(id).expect("a live rwlock");
+        assert_eq!((info.2, info.3), (2, 1), "write depth two, caller owns it");
+        // No underscore unlock exists: the sce forms release both depths.
+        for _ in 0..2 {
+            assert_eq!(run(&mut st, &mut bytes, 0xB415_1397, [id as u32, 0, 0, 0]), 0);
+            assert_eq!(run(&mut st, &mut bytes, 0x3EF9_1145, [id as u32, 0, 0, 0]), 0);
+        }
+        assert_eq!(st.rwlock_info(id).expect("a live rwlock").2, 0);
+        // Another thread writes; this one polls both CB spellings in vain.
+        st.set_current(2);
+        assert_eq!(run(&mut st, &mut bytes, 0x8019_1FAA, [id as u32, 0, 0, 0]), 0);
+        st.set_current(1);
+        let timeout = SCE_KERNEL_ERROR_WAIT_TIMEOUT as i32;
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x5D86_D763, [id as u32, 0x300, 0, 0]),
+            timeout
+        );
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xDBD0_9B09, [id as u32, 0x300, 0, 0]),
+            timeout
+        );
+        // Once released, the plain read spelling takes it again.
+        st.set_current(2);
+        assert_eq!(run(&mut st, &mut bytes, 0xB415_1397, [id as u32, 0, 0, 0]), 0);
+        st.set_current(1);
+        assert_eq!(run(&mut st, &mut bytes, 0x7EB9_E8B5, [id as u32, 0, 0, 0]), 0);
+        assert_eq!(run(&mut st, &mut bytes, 0x3EF9_1145, [id as u32, 0, 0, 0]), 0);
+        // An unknown id is refused with the family error, not success.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x7EB9_E8B5, [0x7777, 0, 0, 0]),
+            SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID as i32
+        );
+    }
 }

@@ -2250,17 +2250,23 @@ pub mod sync {
     /// Reader/writer locks: create and the two blocking locks are SceLibKernel wrappers, the
     /// rest SceThreadmgr.
     pub const CREATE_RW_LOCK: u32 = 0x8667_951D;
+    /// Underscore spellings, same signatures as the sce forms.
+    pub const CREATE_RW_LOCK_UNDERSCORE: u32 = 0xB187_7F5E;
     pub const DELETE_RW_LOCK: u32 = 0xE736_49CA;
     /// `sceKernelOpenRWLock`: resolve a live openable reader/writer lock by name.
     pub const OPEN_RW_LOCK: u32 = 0xCE51_0196;
     /// `sceKernelCloseRWLock`: release a reference to a reader/writer lock.
     pub const CLOSE_RW_LOCK: u32 = 0xFD5B_D5C1;
     pub const LOCK_READ_RW_LOCK: u32 = 0xFA67_0F0F;
+    pub const LOCK_READ_RW_LOCK_UNDERSCORE: u32 = 0x7EB9_E8B5;
     pub const LOCK_WRITE_RW_LOCK: u32 = 0x67A1_87BB;
+    pub const LOCK_WRITE_RW_LOCK_UNDERSCORE: u32 = 0x8019_1FAA;
     /// `sceKernelLockReadRWLockCB` / `sceKernelLockWriteRWLockCB`: the same locks,
     /// additionally callback-delivery points.
     pub const LOCK_READ_RW_LOCK_CB: u32 = 0x2D4A_62B7;
+    pub const LOCK_READ_RW_LOCK_CB_UNDERSCORE: u32 = 0x5D86_D763;
     pub const LOCK_WRITE_RW_LOCK_CB: u32 = 0xA477_7082;
+    pub const LOCK_WRITE_RW_LOCK_CB_UNDERSCORE: u32 = 0xDBD0_9B09;
     pub const TRY_LOCK_READ_RW_LOCK: u32 = 0xEFDD_A456;
     pub const TRY_LOCK_WRITE_RW_LOCK: u32 = 0x206C_BB66;
     pub const UNLOCK_READ_RW_LOCK: u32 = 0x3EF9_1145;
@@ -3497,13 +3503,18 @@ pub fn name(func_nid: u32) -> &'static str {
         sy::CANCEL_MUTEX => "sceKernelCancelMutex",
         sy::CREATE_SEMA | sy::CREATE_SEMA_16XX => "sceKernelCreateSema",
         sy::CREATE_RW_LOCK => "sceKernelCreateRWLock",
+        sy::CREATE_RW_LOCK_UNDERSCORE => "_sceKernelCreateRWLock",
         sy::DELETE_RW_LOCK => "sceKernelDeleteRWLock",
         sy::OPEN_RW_LOCK => "sceKernelOpenRWLock",
         sy::CLOSE_RW_LOCK => "sceKernelCloseRWLock",
         sy::LOCK_READ_RW_LOCK => "sceKernelLockReadRWLock",
+        sy::LOCK_READ_RW_LOCK_UNDERSCORE => "_sceKernelLockReadRWLock",
         sy::LOCK_WRITE_RW_LOCK => "sceKernelLockWriteRWLock",
+        sy::LOCK_WRITE_RW_LOCK_UNDERSCORE => "_sceKernelLockWriteRWLock",
         sy::LOCK_READ_RW_LOCK_CB => "sceKernelLockReadRWLockCB",
+        sy::LOCK_READ_RW_LOCK_CB_UNDERSCORE => "_sceKernelLockReadRWLockCB",
         sy::LOCK_WRITE_RW_LOCK_CB => "sceKernelLockWriteRWLockCB",
+        sy::LOCK_WRITE_RW_LOCK_CB_UNDERSCORE => "_sceKernelLockWriteRWLockCB",
         sy::TRY_LOCK_READ_RW_LOCK => "sceKernelTryLockReadRWLock",
         sy::TRY_LOCK_WRITE_RW_LOCK => "sceKernelTryLockWriteRWLock",
         sy::UNLOCK_READ_RW_LOCK => "sceKernelUnlockReadRWLock",

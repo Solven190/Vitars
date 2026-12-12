@@ -1679,17 +1679,21 @@ fn dispatch_inner(
         sync_nid::OPEN_MUTEX => cont!(sync::open_mutex(ctx, st)),
         sync_nid::CANCEL_MUTEX => cont!(sync::cancel_mutex(ctx, st)),
         sync_nid::CREATE_SEMA | sync_nid::CREATE_SEMA_16XX => cont!(sync::create_sema(ctx, st)),
-        sync_nid::CREATE_RW_LOCK => cont!(sync::create_rwlock(ctx, st)),
+        sync_nid::CREATE_RW_LOCK | sync_nid::CREATE_RW_LOCK_UNDERSCORE => {
+            cont!(sync::create_rwlock(ctx, st))
+        }
         sync_nid::DELETE_RW_LOCK => cont!(sync::delete_rwlock(ctx, st)),
         sync_nid::OPEN_RW_LOCK => cont!(sync::open_rwlock(ctx, st)),
         sync_nid::CLOSE_RW_LOCK => cont!(sync::close_rwlock(ctx, st)),
         // The two locks can park; everything else answers at once.
-        sync_nid::LOCK_READ_RW_LOCK | sync_nid::LOCK_READ_RW_LOCK_CB => {
-            sync::lock_rwlock(ctx, st, false)
-        }
-        sync_nid::LOCK_WRITE_RW_LOCK | sync_nid::LOCK_WRITE_RW_LOCK_CB => {
-            sync::lock_rwlock(ctx, st, true)
-        }
+        sync_nid::LOCK_READ_RW_LOCK
+        | sync_nid::LOCK_READ_RW_LOCK_UNDERSCORE
+        | sync_nid::LOCK_READ_RW_LOCK_CB
+        | sync_nid::LOCK_READ_RW_LOCK_CB_UNDERSCORE => sync::lock_rwlock(ctx, st, false),
+        sync_nid::LOCK_WRITE_RW_LOCK
+        | sync_nid::LOCK_WRITE_RW_LOCK_UNDERSCORE
+        | sync_nid::LOCK_WRITE_RW_LOCK_CB
+        | sync_nid::LOCK_WRITE_RW_LOCK_CB_UNDERSCORE => sync::lock_rwlock(ctx, st, true),
         sync_nid::TRY_LOCK_READ_RW_LOCK => cont!(sync::try_lock_rwlock(ctx, st, false)),
         sync_nid::TRY_LOCK_WRITE_RW_LOCK => cont!(sync::try_lock_rwlock(ctx, st, true)),
         sync_nid::UNLOCK_READ_RW_LOCK => cont!(sync::unlock_rwlock(ctx, st, false)),
