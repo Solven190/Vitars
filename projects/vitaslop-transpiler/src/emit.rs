@@ -12954,6 +12954,83 @@ fn emit_neon_f32_recip_flags(f: &mut Body, sqrt: bool) {
     f.instruction(&W::LocalGet(L_V128C));
 }
 
+/// The cumulative-flag half of a NEON float-to-int conversion: `L_V128B`
+/// holds the flushed input scaled by `2^frac` (exact unless it overflowed
+/// to infinity, which is invalid anyway). ORs IOC/IXC into `L_T0`;
+/// clobbers `L_V128C`. IOC on a NaN, an infinity, or a scaled value whose
+/// truncation leaves the integer range; IXC on a discarded fraction in
+/// range. The signed low test is `s < -2^31`, not `s <= -2^31 - 1`: no
+/// f32 grid point lies between them, and the scaled value is on that grid.
+fn emit_neon_cvt_to_int_flags(f: &mut Body, signed: bool) {
+    // IOC mask: |s| >= infinity bits, s >= hi, or s past the low bound.
+    f.instruction(&W::LocalGet(L_V128B));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff_ffff)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7f80_0000)));
+    f.instruction(&W::I32x4GeU);
+    f.instruction(&W::LocalGet(L_V128B));
+    f.instruction(&W::V128Const(f32_splat(if signed {
+        2_147_483_648.0
+    } else {
+        4_294_967_296.0
+    })));
+    f.instruction(&W::F32x4Ge);
+    f.instruction(&W::V128Or);
+    f.instruction(&W::LocalGet(L_V128B));
+    if signed {
+        f.instruction(&W::V128Const(f32_splat(-2_147_483_648.0)));
+        f.instruction(&W::F32x4Lt);
+    } else {
+        f.instruction(&W::V128Const(f32_splat(-1.0)));
+        f.instruction(&W::F32x4Le);
+    }
+    f.instruction(&W::V128Or);
+    f.instruction(&W::LocalSet(L_V128C));
+    f.instruction(&W::LocalGet(L_V128C));
+    emit_neon_flag_from_mask(f, 0);
+    // IXC mask: s != trunc(s) outside the invalid lanes.
+    f.instruction(&W::LocalGet(L_V128B));
+    f.instruction(&W::F32x4Trunc);
+    f.instruction(&W::LocalGet(L_V128B));
+    f.instruction(&W::F32x4Ne);
+    f.instruction(&W::LocalGet(L_V128C));
+    f.instruction(&W::V128Not);
+    f.instruction(&W::V128And);
+    emit_neon_flag_from_mask(f, 4);
+}
+
+/// The cumulative-flag half of a NEON int-to-float conversion: `L_V128A`
+/// holds the integer lanes, `L_V128B` the plain (unscaled) f32 result.
+/// ORs IXC into `L_T0` when a lane's integer is not exact in f32, judged
+/// per half in f64 where both sides are exact. The fixed-point scale is
+/// a power of two and exact, so it cannot change inexactness.
+fn emit_neon_cvt_from_int_flags(f: &mut Body, signed: bool) {
+    for hi in [false, true] {
+        // Exact integer lanes of this half, in f64.
+        f.instruction(&W::LocalGet(L_V128A));
+        if hi {
+            f.instruction(&W::LocalGet(L_V128A));
+            f.instruction(&W::I8x16Shuffle(HI_HALF_SHUFFLE));
+        }
+        f.instruction(&if signed {
+            W::F64x2ConvertLowI32x4S
+        } else {
+            W::F64x2ConvertLowI32x4U
+        });
+        // Promoted result lanes of this half.
+        f.instruction(&W::LocalGet(L_V128B));
+        if hi {
+            f.instruction(&W::LocalGet(L_V128B));
+            f.instruction(&W::I8x16Shuffle(HI_HALF_SHUFFLE));
+        }
+        f.instruction(&W::F64x2PromoteLowF32x4);
+        f.instruction(&W::F64x2Ne);
+        f.instruction(&W::V128Const(0));
+        f.instruction(&W::I8x16Shuffle(f64_mask_to_f32_shuffle(hi)));
+        emit_neon_flag_from_mask(f, 4);
+    }
+}
+
 fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) {
     use crate::ir::NeonStmt::*;
     match op {
@@ -13783,41 +13860,48 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
             neon_set(f, *dst);
         }
         CvtFloatInt { to_int, signed, frac, dst, src } => {
-            if *to_int {
-                // Float-to-int unpacks the source: a subnormal input flushes (IDC).
-                // The int-to-float direction has no FP input and raises nothing.
-                emit_neon_flags_init(f);
-                neon_get(f, *src);
-                f.instruction(&W::LocalSet(L_V128A));
-                emit_neon_flush_f32(f, L_V128A);
-                f.instruction(&W::LocalGet(L_V128A));
-            } else {
-                neon_get(f, *src);
-            }
             // The fixed-point forms differ from the integer ones by ONE multiply: the
             // integer side counts in units of `2^-frac`, so scale before truncating and
             // after converting. `2^frac` is exact in f32 for every frac the encoding can
             // express (1..32), so the scale itself introduces no error.
-            if *frac != 0 && *to_int {
-                f.instruction(&W::V128Const(f32_splat(exp2f(*frac as i32))));
-                f.instruction(&W::F32x4Mul);
-            }
-            f.instruction(&match (to_int, signed) {
+            emit_neon_flags_init(f);
+            neon_get(f, *src);
+            f.instruction(&W::LocalSet(L_V128A));
+            if *to_int {
+                // Float-to-int unpacks the source: a subnormal input flushes (IDC).
+                emit_neon_flush_f32(f, L_V128A);
+                f.instruction(&W::LocalGet(L_V128A));
+                if *frac != 0 {
+                    f.instruction(&W::V128Const(f32_splat(exp2f(*frac as i32))));
+                    f.instruction(&W::F32x4Mul);
+                }
+                f.instruction(&W::LocalSet(L_V128B));
+                emit_neon_cvt_to_int_flags(f, *signed);
+                f.instruction(&W::LocalGet(L_V128B));
                 // Float->int rounds toward zero; wasm's saturating trunc matches NEON's
                 // out-of-range clamping (NEON VCVT saturates rather than wrapping).
-                (true, true) => W::I32x4TruncSatF32x4S,
-                (true, false) => W::I32x4TruncSatF32x4U,
-                (false, true) => W::F32x4ConvertI32x4S,
-                (false, false) => W::F32x4ConvertI32x4U,
-            });
-            if *frac != 0 && !*to_int {
-                f.instruction(&W::V128Const(f32_splat(exp2f(-(*frac as i32)))));
-                f.instruction(&W::F32x4Mul);
+                f.instruction(&if *signed {
+                    W::I32x4TruncSatF32x4S
+                } else {
+                    W::I32x4TruncSatF32x4U
+                });
+            } else {
+                f.instruction(&W::LocalGet(L_V128A));
+                f.instruction(&if *signed {
+                    W::F32x4ConvertI32x4S
+                } else {
+                    W::F32x4ConvertI32x4U
+                });
+                f.instruction(&W::LocalSet(L_V128B));
+                emit_neon_cvt_from_int_flags(f, *signed);
+                f.instruction(&W::LocalGet(L_V128B));
+                if *frac != 0 {
+                    f.instruction(&W::V128Const(f32_splat(exp2f(-(*frac as i32)))));
+                    f.instruction(&W::F32x4Mul);
+                }
             }
             neon_set(f, *dst);
-            if *to_int {
-                emit_neon_flags_commit(f);
-            }
+            emit_neon_flags_commit(f);
         }
         Cmp { op, ty, dst, a, b } => {
             use crate::ir::NeonCmp::*;

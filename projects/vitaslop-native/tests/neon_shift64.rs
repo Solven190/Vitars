@@ -2112,12 +2112,12 @@ fn neon_ftz_conversions_and_abs_neg() {
             0,
             pack32([1.5f32.to_bits(), (-1.5f32).to_bits()])
         ),
-        (pack32([1, (-1i32) as u32]), 0)
+        (pack32([1, (-1i32) as u32]), 1 << 4)
     );
     // vcvt.u32.f32 d2, d1 (0xffbb, 0x2781).
     assert_eq!(
         neon_fpscr64(0xffbb, 0x2781, 0, pack32([sub_min, 2.5f32.to_bits()])),
-        (pack32([0, 2]), IDC)
+        (pack32([0, 2]), IDC | (1 << 4))
     );
     // vcvt.f32.s32 d2, d1 (0xffbb, 0x2601): integer inputs raise nothing, even when
     // their bit patterns look subnormal as floats.
@@ -8618,7 +8618,7 @@ fn fpscr_intconv_rmode() {
     // NEON vcvt.f32.s32 q1, q0 (0xffbb, 0x2640), vcvt.f32.u32
     // (0xffbb, 0x26c0) and fixed-point vcvt.f32.s32 q1, q0, #8
     // (0xefb8, 0x2e50) stay RN under a seeded RMode, lanes
-    // bit-identical to the RN result, and raise no flags.
+    // bit-identical to the RN result, raising IXC for the inexact lanes.
     let neon = |hw1: u16, hw2: u16, seed: u32, lanes: [u32; 4]| -> ([u32; 4], u32) {
         let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
             .iter()
@@ -8644,11 +8644,11 @@ fn fpscr_intconv_rmode() {
     };
     let lanes = [16_777_217, (-16_777_217i32) as u32, 16_777_219, 0];
     let rn_lanes = [0x4b80_0000, 0xcb80_0000, 0x4b80_0002, 0];
-    assert_eq!(neon(0xffbb, 0x2640, RP, lanes), (rn_lanes, 0));
-    assert_eq!(neon(0xffbb, 0x2640, RM, lanes), (rn_lanes, 0));
+    assert_eq!(neon(0xffbb, 0x2640, RP, lanes), (rn_lanes, IXC));
+    assert_eq!(neon(0xffbb, 0x2640, RM, lanes), (rn_lanes, IXC));
     assert_eq!(
         neon(0xffbb, 0x26c0, RZ, [u32::MAX, 16_777_217, 1, 0]),
-        ([0x4f80_0000, 0x4b80_0000, 0x3f80_0000, 0], 0)
+        ([0x4f80_0000, 0x4b80_0000, 0x3f80_0000, 0], IXC)
     );
     // Fixed-point #8: 16777217/256 is a tie at 65536, RN even.
     assert_eq!(
@@ -8658,6 +8658,259 @@ fn fpscr_intconv_rmode() {
             RP,
             [16_777_217, 256, 0, (-16_777_217i32) as u32]
         ),
-        ([0x4780_0000, 0x3f80_0000, 0, 0xc780_0000], 0)
+        ([0x4780_0000, 0x3f80_0000, 0, 0xc780_0000], IXC)
+    );
+}
+
+#[test]
+fn neon_vcvt_int_flags() {
+    const IOC: u32 = 1;
+    const IXC: u32 = 1 << 4;
+    const IDC: u32 = 1 << 7;
+    let f = |x: f32| x.to_bits();
+    let inf = f32::INFINITY.to_bits();
+    let qnan = 0x7fc0_0000;
+    let snan = 0x7f80_0001;
+    // vcvt.s32.f32 d2, d1 (0xffbb, 0x2701): a discarded fraction is
+    // inexact; an exact lane raises nothing.
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2701, 0, pack32([f(1.5), f(-1.5)])),
+        (pack32([1, (-1i32) as u32]), IXC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2701, 0, pack32([f(2.0), f(-2.0)])),
+        (pack32([2, (-2i32) as u32]), 0)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2701, 0, pack32([f(-0.5), f(0.5)])),
+        (pack32([0, 0]), IXC)
+    );
+    // Any NaN or infinity is invalid, never inexact; the result
+    // saturates (NaN to zero).
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2701, 0, pack32([qnan, inf])),
+        (pack32([0, i32::MAX as u32]), IOC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2701, 0, pack32([snan, inf | 0x8000_0000])),
+        (pack32([0, i32::MIN as u32]), IOC)
+    );
+    // 2^31 overflows the signed range; -2^31 is exact. The largest
+    // f32 below 2^31 converts exactly; the next below -2^31 is
+    // invalid and saturates.
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2701, 0, pack32([f(2_147_483_648.0), f(-2_147_483_648.0)])),
+        (pack32([i32::MAX as u32, i32::MIN as u32]), IOC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2701, 0, pack32([0x4eff_ffff, 0xcf00_0001])),
+        (pack32([2_147_483_520, i32::MIN as u32]), IOC)
+    );
+    // A flushed subnormal lane adds IDC beside the other lane's IXC.
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2701, 0, pack32([1, f(1.5)])),
+        (pack32([0, 1]), IDC | IXC)
+    );
+    // vcvt.u32.f32 d2, d1 (0xffbb, 0x2781): -1 is invalid, -0.5
+    // truncates into range and is only inexact.
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2781, 0, pack32([f(-1.0), f(2.0)])),
+        (pack32([0, 2]), IOC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2781, 0, pack32([f(-0.5), f(2.0)])),
+        (pack32([0, 2]), IXC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2781, 0, pack32([f(4_294_967_296.0), 0x4f7f_ffff])),
+        (pack32([u32::MAX, 4_294_967_040]), IOC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2781, 0, pack32([qnan, inf | 0x8000_0000])),
+        (pack32([0, 0]), IOC)
+    );
+    // Quadword lanes accumulate across both halves.
+    assert_eq!(
+        neon_fpscr_q(
+            0xffbb,
+            0x2740,
+            pack32([f(1.5), f(2.0)]),
+            pack32([qnan, 1])
+        ),
+        (pack32([1, 2]), pack32([0, 0]), IOC | IXC | IDC)
+    );
+    // Fixed-point vcvt.s32.f32 q1, q0, #8 (0xefb8, 0x2f50): the
+    // scaled value 1.5 truncates inexactly, 1.0 exactly.
+    assert_eq!(
+        neon_fpscr_q(
+            0xefb8,
+            0x2f50,
+            pack32([f(1.5 / 256.0), f(1.0 / 256.0)]),
+            pack32([f(-1.5 / 256.0), 0])
+        ),
+        (pack32([1, 1]), pack32([(-1i32) as u32, 0]), IXC)
+    );
+    // Scaled 2^31 is invalid; scaled -2^31 is exact.
+    assert_eq!(
+        neon_fpscr_q(
+            0xefb8,
+            0x2f50,
+            pack32([f(8_388_608.0), f(-8_388_608.0)]),
+            pack32([f(1.0 / 256.0), 0])
+        ),
+        (
+            pack32([i32::MAX as u32, i32::MIN as u32]),
+            pack32([1, 0]),
+            IOC
+        )
+    );
+    // Fixed-point #32: 0.5 scales to 2^31 (invalid), -0.5 to the
+    // exact minimum, 2^-33 to a discarded half.
+    assert_eq!(
+        neon_fpscr_q(
+            0xefa0,
+            0x2f50,
+            pack32([f(0.5), f(-0.5)]),
+            pack32([0x2e80_0000, 0])
+        ),
+        (
+            pack32([i32::MAX as u32, i32::MIN as u32]),
+            pack32([0, 0]),
+            IOC | IXC
+        )
+    );
+    // A scale that overflows f32 still saturates with IOC only.
+    assert_eq!(
+        neon_fpscr_q(
+            0xefa0,
+            0x2f50,
+            pack32([f(1.0e30), f(-1.0e30)]),
+            pack32([0, 0])
+        ),
+        (
+            pack32([i32::MAX as u32, i32::MIN as u32]),
+            pack32([0, 0]),
+            IOC
+        )
+    );
+    // Fixed-point vcvt.u32.f32 q1, q0, #8 (0xffb8, 0x2f50): scaled
+    // -1 is invalid; scaled -0.5 is only inexact.
+    assert_eq!(
+        neon_fpscr_q(
+            0xffb8,
+            0x2f50,
+            pack32([f(-1.0 / 256.0), f(2.0 / 256.0)]),
+            pack32([0, 0])
+        ),
+        (pack32([0, 2]), pack32([0, 0]), IOC)
+    );
+    assert_eq!(
+        neon_fpscr_q(
+            0xffb8,
+            0x2f50,
+            pack32([f(-0.5 / 256.0), f(2.0 / 256.0)]),
+            pack32([0, 0])
+        ),
+        (pack32([0, 2]), pack32([0, 0]), IXC)
+    );
+    // vcvt.f32.s32 d2, d1 (0xffbb, 0x2601): an integer that does not
+    // fit the f32 significand is inexact, the power of two is exact.
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2601, 0, pack32([16_777_217, 16_777_216])),
+        (pack32([0x4b80_0000, 0x4b80_0000]), IXC)
+    );
+    assert_eq!(
+        neon_fpscr64(
+            0xffbb,
+            0x2601,
+            0,
+            pack32([i32::MAX as u32, i32::MIN as u32])
+        ),
+        (pack32([0x4f00_0000, 0xcf00_0000]), IXC)
+    );
+    // vcvt.f32.u32 d2, d1 (0xffbb, 0x2681).
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2681, 0, pack32([u32::MAX, 16_777_217])),
+        (pack32([0x4f80_0000, 0x4b80_0000]), IXC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2681, 0, pack32([1, 0])),
+        (pack32([f(1.0), 0]), 0)
+    );
+    // An inexact lane in either quadword half raises IXC.
+    assert_eq!(
+        neon_fpscr_q(
+            0xffbb,
+            0x2640,
+            pack32([1, 2]),
+            pack32([3, 16_777_217])
+        ),
+        (pack32([f(1.0), f(2.0)]), pack32([f(3.0), 0x4b80_0000]), IXC)
+    );
+    assert_eq!(
+        neon_fpscr_q(
+            0xffbb,
+            0x2640,
+            pack32([1, 16_777_217]),
+            pack32([3, 4])
+        ),
+        (pack32([f(1.0), 0x4b80_0000]), pack32([f(3.0), f(4.0)]), IXC)
+    );
+    // Fixed-point vcvt.f32.s32 q1, q0, #8 (0xefb8, 0x2e50): the exact
+    // power-of-two scale keeps the plain inexactness.
+    assert_eq!(
+        neon_fpscr_q(
+            0xefb8,
+            0x2e50,
+            pack32([16_777_217, 256]),
+            pack32([0, (-16_777_217i32) as u32])
+        ),
+        (pack32([0x4780_0000, f(1.0)]), pack32([0, 0xc780_0000]), IXC)
+    );
+    // Fixed-point #32: 1 scales exactly to 2^-32; the inexact lane
+    // still raises IXC and lands on 2^-8.
+    assert_eq!(
+        neon_fpscr_q(
+            0xefa0,
+            0x2e50,
+            pack32([1, 16_777_217]),
+            pack32([0, 0])
+        ),
+        (pack32([0x2f80_0000, 0x3b80_0000]), pack32([0, 0]), IXC)
+    );
+    // Aliasing q0, q0 in both directions, with a seeded cumulative
+    // IOC that an exact conversion must preserve.
+    let alias = |hw1: u16, hw2: u16, seed: u32, lanes: [u32; 4]| -> ([u32; 4], u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        for (n, w) in lanes.iter().enumerate() {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        (
+            [
+                vm.get_s_bits(0),
+                vm.get_s_bits(1),
+                vm.get_s_bits(2),
+                vm.get_s_bits(3),
+            ],
+            vm.get_reg(0),
+        )
+    };
+    // vcvt.s32.f32 q0, q0 (0xffbb, 0x0740).
+    assert_eq!(
+        alias(0xffbb, 0x0740, IOC, [f(2.0), f(-2.0), 0, f(0.5)]),
+        ([2, (-2i32) as u32, 0, 0], IOC | IXC)
+    );
+    // vcvt.f32.s32 q0, q0 (0xffbb, 0x0640).
+    assert_eq!(
+        alias(0xffbb, 0x0640, IOC, [2, (-2i32) as u32, 0, 16_777_217]),
+        ([f(2.0), f(-2.0), 0, 0x4b80_0000], IOC | IXC)
     );
 }
