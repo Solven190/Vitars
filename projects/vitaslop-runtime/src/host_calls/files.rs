@@ -1186,7 +1186,14 @@ impl FileTable {
         if self.has(&to) || self.is_dir(&to) {
             return SCE_ERROR_ERRNO_EEXIST;
         }
-        let new_orig = new.trim_end_matches('/').to_string();
+        if self.is_dir(&from) && to.starts_with(&format!("{from}/")) {
+            return SCE_ERROR_ERRNO_EINVAL;
+        }
+        // Original spellings are key-aligned (`app0:` stripped), as `add_file`
+        // records them, so a listing can split them at the key's depth.
+        let new_orig = strip_app0(new.trim_end_matches('/'))
+            .trim_start_matches('/')
+            .to_string();
 
         // A rename re-keys the file, and the backing only knows its ORIGINAL key - so a
         // backed file has to be faulted in first or its new name would read as empty.
@@ -1229,11 +1236,6 @@ impl FileTable {
         if !self.is_dir(&from) {
             return SCE_ERROR_ERRNO_ENOENT;
         }
-        // The directory's own mtime moves with it, like a file's; the stats
-        // override for the directory itself is not moved by the existing code.
-        if let Some(t) = self.mtimes.remove(&from) {
-            self.mtimes.insert(to.clone(), t);
-        }
         // A directory: re-key the directory itself and everything beneath it.
         let old_prefix = format!("{from}/");
         let rekey = |k: &str| format!("{to}{}", &k[from.len()..]);
@@ -1272,6 +1274,36 @@ impl FileTable {
         for d in moved_dirs {
             self.dirs.remove(&d);
             self.dirs.insert(rekey(&d));
+        }
+        // Directory metadata: the files above carried theirs, so what remains
+        // under the prefix is the directory itself and its subdirectories
+        // (explicit, or implied by their contents). Their chstat overrides,
+        // mtimes and original spellings move too, or the renamed tree reads
+        // as undated and the old path keeps them for a later directory.
+        let mut metadata: Vec<String> = self
+            .stats
+            .keys()
+            .chain(self.mtimes.keys())
+            .chain(self.originals.keys())
+            .filter(|k| *k == &from || k.starts_with(&old_prefix))
+            .cloned()
+            .collect();
+        metadata.sort();
+        metadata.dedup();
+        for k in metadata {
+            let nk = rekey(&k);
+            if let Some(s) = self.stats.remove(&k) {
+                self.stats.insert(nk.clone(), s);
+            }
+            if let Some(t) = self.mtimes.remove(&k) {
+                self.mtimes.insert(nk.clone(), t);
+            }
+            if k != from
+                && let Some(orig) = self.originals.remove(&k)
+            {
+                let tail = strip_app0(&orig).get(from.len()..).unwrap_or_default();
+                self.originals.insert(nk, format!("{new_orig}{tail}"));
+            }
         }
         self.originals.remove(&from);
         self.touch(&from);

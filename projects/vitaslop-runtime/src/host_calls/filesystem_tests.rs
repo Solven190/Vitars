@@ -597,6 +597,91 @@ fn newer_overlay_resolves_directories_by_mtime_too() {
     assert_eq!(st.fios_resolve("app0:data/dir", 0, 255), "app0:data/dir");
 }
 
+/// Renaming a directory moves its metadata with it, as a file rename does:
+/// the chstat override and mtime of the directory itself, of an explicit
+/// subdirectory, and of a subdirectory only implied by its contents. Left
+/// behind, the override would vanish from the renamed tree (FIOS2 NEWER and
+/// `sceIoGetstat` would read the directory as undated) and a directory later
+/// created at the old path would inherit it.
+#[test]
+fn directory_rename_carries_chstat_and_mtime() {
+    let mut st = state();
+    assert_eq!(st.io_mkdir("ux0:/old"), 0);
+    assert_eq!(st.io_mkdir("ux0:/old/sub"), 0);
+    assert_eq!(st.io_mkdir("ux0:/old/plain"), 0);
+    assert_eq!(st.io_mkdir("ux0:/old/SubDir"), 0);
+    st.add_file("ux0:/old/sub/file", b"x".to_vec());
+    st.add_file("ux0:/old/implied/file", b"y".to_vec());
+    let mut root = mtime_override(2030);
+    root.mode = Some(0o40755);
+    assert_eq!(st.io_chstat("ux0:/old", root.clone()), 0);
+    assert_eq!(st.io_chstat("ux0:/old/sub", mtime_override(2031)), 0);
+    assert_eq!(st.io_chstat("ux0:/old/implied", mtime_override(2032)), 0);
+    st.fs.set_mtime("ux0:/old", MTIME_2024);
+    st.fs.set_mtime("ux0:/old/plain", MTIME_2025);
+    let root_mtime = st.io_mtime_us("ux0:/old");
+    let sub_mtime = st.io_mtime_us("ux0:/old/sub");
+    let implied_mtime = st.io_mtime_us("ux0:/old/implied");
+
+    assert_eq!(st.io_rename("ux0:/old", "ux0:/new"), 0);
+
+    assert_eq!(st.io_stat_override("ux0:/new"), Some(&root));
+    assert_eq!(st.io_mtime_us("ux0:/new"), root_mtime);
+    assert_eq!(
+        st.io_stat_override("ux0:/new/sub"),
+        Some(&mtime_override(2031))
+    );
+    assert_eq!(st.io_mtime_us("ux0:/new/sub"), sub_mtime);
+    assert_eq!(
+        st.io_stat_override("ux0:/new/implied"),
+        Some(&mtime_override(2032))
+    );
+    assert_eq!(st.io_mtime_us("ux0:/new/implied"), implied_mtime);
+    // A subdirectory with no override keeps its real mtime, not the clock's.
+    assert_eq!(st.io_mtime_us("ux0:/new/plain"), Some(MTIME_2025));
+    assert_eq!(st.file_bytes("ux0:/new/sub/file"), Some(&b"x"[..]));
+    // An empty subdirectory keeps its original-case listing name too.
+    let fd = st.io_dopen("ux0:/new");
+    assert!(fd >= 3);
+    let mut names = Vec::new();
+    while let Some(entry) = st.io_dread(fd).expect("a valid dir fd") {
+        names.push(entry.name);
+    }
+    assert!(
+        names.iter().any(|n| n == "SubDir"),
+        "listing names: {names:?}"
+    );
+    // Nothing is left at the old path for a later directory to inherit.
+    for old in [
+        "ux0:/old",
+        "ux0:/old/sub",
+        "ux0:/old/plain",
+        "ux0:/old/implied",
+    ] {
+        assert_eq!(st.io_stat_override(old), None, "{old} override left behind");
+        assert_eq!(st.io_mtime_us(old), None, "{old} mtime left behind");
+    }
+    // A directory cannot be renamed into its own subtree.
+    assert_eq!(
+        st.io_rename("ux0:/new", "ux0:/new/inner"),
+        SCE_ERROR_ERRNO_EINVAL
+    );
+    assert_eq!(st.io_stat_override("ux0:/new"), Some(&root));
+    // The same under `app0:`, whose mount the keys strip.
+    assert_eq!(st.io_mkdir("app0:/old2"), 0);
+    assert_eq!(st.io_mkdir("app0:/old2/Sub2"), 0);
+    assert_eq!(st.io_chstat("app0:/old2/Sub2", mtime_override(2033)), 0);
+    assert_eq!(st.io_rename("app0:/old2", "app0:/new2"), 0);
+    assert_eq!(
+        st.io_stat_override("app0:/new2/Sub2"),
+        Some(&mtime_override(2033))
+    );
+    let fd = st.io_dopen("app0:/new2");
+    assert!(fd >= 3);
+    let entry = st.io_dread(fd).expect("a valid dir fd").expect("one entry");
+    assert_eq!(entry.name, "Sub2");
+}
+
 #[test]
 fn a_guest_write_stamps_the_file_newer_than_an_older_write() {
     let mut st = state();
