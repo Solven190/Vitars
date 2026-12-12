@@ -1701,7 +1701,10 @@ fn dispatch_inner(
         // serialized path), so there is no separate pump to run at this point - but
         // the WAIT itself is the load-bearing behaviour and must be identical, which
         // is why it shares the handler rather than getting a weaker one.
-        sync_nid::WAIT_SEMA | lk_nid::WAIT_SEMA_CB => sync::wait_sema(ctx, st),
+        sync_nid::WAIT_SEMA
+        | sync_nid::WAIT_SEMA_UNDERSCORE
+        | lk_nid::WAIT_SEMA_CB
+        | sync_nid::WAIT_SEMA_CB_UNDERSCORE => sync::wait_sema(ctx, st),
         sync_nid::SIGNAL_SEMA => cont!(sync::signal_sema(ctx, st)),
         sync_nid::POLL_SEMA => cont!(sync::poll_sema(ctx, st)),
         sync_nid::DELETE_SEMA => cont!(sync::delete_sema(ctx, st)),
@@ -1732,7 +1735,9 @@ fn dispatch_inner(
         // Virtual timers: a stopwatch the guest starts and reads. `Open`/`Start`/`Stop`
         // are SceThreadmgr spellings, `Create`/`GetTime` SceLibKernel ones - one family,
         // two exporting libraries, which is why the arms sit together.
-        sync_nid::CANCEL_SEMA => cont!(sync::cancel_sema(ctx, st)),
+        sync_nid::CANCEL_SEMA | sync_nid::CANCEL_SEMA_UNDERSCORE => {
+            cont!(sync::cancel_sema(ctx, st))
+        }
         sync_nid::CREATE_TIMER => cont!(sync::create_timer(ctx, st)),
         tm_nid::OPEN_TIMER => cont!(sync::open_timer(ctx, st)),
         tm_nid::START_TIMER => cont!(sync::start_timer(ctx, st)),

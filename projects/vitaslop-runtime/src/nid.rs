@@ -2268,6 +2268,9 @@ pub mod sync {
     /// create - two modules share one semaphore this way.
     pub const OPEN_SEMA: u32 = 0xCBE2_35C7;
     pub const WAIT_SEMA: u32 = 0x0C7B_834B;
+    /// Underscore spellings, same signatures as the sce forms.
+    pub const WAIT_SEMA_UNDERSCORE: u32 = 0x4538_9B6B;
+    pub const WAIT_SEMA_CB_UNDERSCORE: u32 = 0xF8E0_6784;
     pub const SIGNAL_SEMA: u32 = 0xE6B7_61D1;
     pub const POLL_SEMA: u32 = 0x866E_F048;
     pub const DELETE_SEMA: u32 = 0xDB32_948A;
@@ -2275,6 +2278,7 @@ pub mod sync {
     /// the count (`setCount` < 0 means the initial count) and release every waiter with
     /// `SCE_KERNEL_ERROR_WAIT_CANCEL`.
     pub const CANCEL_SEMA: u32 = 0x66D6_BF05;
+    pub const CANCEL_SEMA_UNDERSCORE: u32 = 0x1CAF_805D;
     /// The virtual timer family. A timer is a stopwatch the guest starts, stops and
     /// reads; the two spellings below are the SceLibKernel ones, and `SceThreadmgr`
     /// exports its own NIDs for `Open` and `Start` (see [`super::threadmgr`]).
@@ -3492,10 +3496,13 @@ pub fn name(func_nid: u32) -> &'static str {
         sy::UNLOCK_WRITE_RW_LOCK => "sceKernelUnlockWriteRWLock",
         sy::CANCEL_RW_LOCK => "sceKernelCancelRWLock",
         sy::WAIT_SEMA => "sceKernelWaitSema",
+        sy::WAIT_SEMA_UNDERSCORE => "_sceKernelWaitSema",
+        sy::WAIT_SEMA_CB_UNDERSCORE => "_sceKernelWaitSemaCB",
         sy::SIGNAL_SEMA => "sceKernelSignalSema",
         sy::POLL_SEMA => "sceKernelPollSema",
         sy::DELETE_SEMA => "sceKernelDeleteSema",
         sy::CANCEL_SEMA => "sceKernelCancelSema",
+        sy::CANCEL_SEMA_UNDERSCORE => "_sceKernelCancelSema",
         sy::CREATE_TIMER => "sceKernelCreateTimer",
         sy::GET_TIMER_TIME => "sceKernelGetTimerTime",
         sy::CREATE_EVENT_FLAG => "sceKernelCreateEventFlag",

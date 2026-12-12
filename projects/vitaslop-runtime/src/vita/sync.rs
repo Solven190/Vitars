@@ -4360,4 +4360,65 @@ mod open_sync_tests {
             timeout
         );
     }
+
+    #[test]
+    fn underscore_sema_spellings_dispatch_like_sce_forms() {
+        // Underscore semaphore exports: same signatures as the sce forms.
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let mut bytes = vec![0u8; 0x4000];
+        bytes[0x100..0x105].copy_from_slice(b"sema\0");
+        // Timeout word at 0x300 stays zero: a poll, answered WAIT_TIMEOUT.
+        // Waiter word at 0x304 starts as a sentinel the cancel must overwrite.
+        bytes[0x304..0x308].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        let run = |st: &mut VitaState, bytes: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        // sceKernelCreateSema, init 2 of max 4; both wait spellings take one.
+        let sema = run(&mut st, &mut bytes, 0x1BD6_7366, [0x100, 0, 2, 4]);
+        assert!(sema > 0, "create sema {sema:#x}");
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x4538_9B6B, [sema as u32, 1, 0x300, 0]),
+            0
+        );
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xF8E0_6784, [sema as u32, 1, 0x300, 0]),
+            0
+        );
+        // Count is now zero: both spellings poll to WAIT_TIMEOUT.
+        let timeout = SCE_KERNEL_ERROR_WAIT_TIMEOUT as i32;
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x4538_9B6B, [sema as u32, 1, 0x300, 0]),
+            timeout
+        );
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xF8E0_6784, [sema as u32, 1, 0x300, 0]),
+            timeout
+        );
+        // _sceKernelCancelSema resets the count to 3, reporting no waiters.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x1CAF_805D, [sema as u32, 3, 0x304, 0]),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[0x304..0x308].try_into().unwrap()),
+            0
+        );
+        // The reset count is really there: a wait for 3 succeeds at once.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x4538_9B6B, [sema as u32, 3, 0x300, 0]),
+            0
+        );
+    }
 }
