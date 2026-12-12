@@ -6219,10 +6219,11 @@ fn emit_dn_bit(f: &mut Body) {
 // pseudocode (A2-90/91). The NEON half conversions read AHP too:
 // the standard FPSCR value carries the real AHP bit (only DN, FZ and
 // RMode are forced), so their arms apply the same alternative-format
-// rules per lane. The narrowing arms round to nearest even as before:
-// FPSCR.RMode in scalar arithmetic and in this conversion is a
-// pre-existing residual, in both AHP modes, so the cumulative flags
-// below follow the nearest-even result actually produced.
+// rules per lane. The scalar narrowing rounds per FPSCR.RMode
+// (bits 23:22) in both AHP modes, as FPSingleToHalf specifies; the
+// NEON narrowing stays round-to-nearest-even under the standard
+// FPSCR value. FPSCR.RMode in scalar arithmetic is still a
+// pre-existing residual.
 
 /// Push FPSCR.AHP as 0/1.
 fn emit_ahp_bit(f: &mut Body) {
@@ -6231,6 +6232,78 @@ fn emit_ahp_bit(f: &mut Body) {
     f.instruction(&W::I32ShrU);
     f.instruction(&W::I32Const(1));
     f.instruction(&W::I32And);
+}
+
+/// Push whether FPSCR.RMode rounds the scalar narrow input in `L_T0`
+/// away from zero in magnitude: RP (toward +inf) on a positive input
+/// or RM (toward -inf) on a negative one. RN and the truncating
+/// combinations push 0.
+fn emit_half_ceil_mag(f: &mut Body) {
+    emit_rmode(f);
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::I32Eq);
+    f.instruction(&W::LocalGet(L_T0));
+    f.instruction(&W::I32Const(31));
+    f.instruction(&W::I32ShrU);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32And);
+    emit_rmode(f);
+    f.instruction(&W::I32Const(2));
+    f.instruction(&W::I32Eq);
+    f.instruction(&W::LocalGet(L_T0));
+    f.instruction(&W::I32Const(31));
+    f.instruction(&W::I32ShrU);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+}
+
+/// Push whether FPSCR.RMode truncates the scalar narrow input in
+/// `L_T0` in magnitude: RZ (toward zero) on either sign, RP on a
+/// negative input, or RM on a positive one. RN pushes 0, so exactly
+/// one of this and [`emit_half_ceil_mag`] holds off RN.
+fn emit_half_trunc_mag(f: &mut Body) {
+    emit_rmode(f);
+    f.instruction(&W::I32Const(3));
+    f.instruction(&W::I32Eq);
+    emit_rmode(f);
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::I32Eq);
+    f.instruction(&W::LocalGet(L_T0));
+    f.instruction(&W::I32Const(31));
+    f.instruction(&W::I32ShrU);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+    emit_rmode(f);
+    f.instruction(&W::I32Const(2));
+    f.instruction(&W::I32Eq);
+    f.instruction(&W::LocalGet(L_T0));
+    f.instruction(&W::I32Const(31));
+    f.instruction(&W::I32ShrU);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+}
+
+/// Push the `|input|` bit threshold at or past which the scalar
+/// narrow overflows (AHP clear) or saturates (AHP set), selected by
+/// RMode and the input sign in `L_T0`. Overflow and saturation are
+/// judged on the result produced after rounding with unbounded
+/// exponent range (DDI0406C, "Floating-point exceptions"), so the
+/// threshold moves with the mode: RN at the midpoint above the
+/// maximum (65520 / 131040), a ceil-magnitude mode just above the
+/// maximum itself (65504 / 131008, hence the maximum's bits plus
+/// one), and a truncate-magnitude mode at the next grid point above
+/// the maximum (65536 / 131072), where the truncated result first
+/// exceeds it. Between the maximum and that grid point a truncating
+/// mode yields the maximum with IXC only.
+fn emit_half_threshold(f: &mut Body, rn: i32, ceil: i32, trunc: i32) {
+    f.instruction(&W::I32Const(trunc));
+    f.instruction(&W::I32Const(ceil));
+    f.instruction(&W::I32Const(rn));
+    emit_half_ceil_mag(f);
+    f.instruction(&W::Select);
+    emit_half_trunc_mag(f);
+    f.instruction(&W::Select);
 }
 
 /// Raise FPSCR.OFC/UFC/IXC for the scalar f32 -> f16 narrow whose input
@@ -6247,8 +6320,11 @@ fn emit_ahp_bit(f: &mut Body) {
 /// 11 significand bits, so its low 13 mantissa bits must vanish; a
 /// tiny input must be a multiple of 2^-24 (the subnormal half ulp),
 /// so the significand must lose `126 - exponent` low bits, capped at
-/// 31 where every nonzero input is inexact. Overflow to infinity is
-/// inexact even when the dropped bits vanish (65536 itself).
+/// 31 where every nonzero input is inexact. Overflow is inexact even
+/// when the dropped bits vanish (65536 itself under RZ, say).
+/// RMode moves only the overflow/saturation thresholds (see
+/// [`emit_half_threshold`]): tininess is judged before rounding and
+/// inexactness is mode-independent, so UFC is unchanged.
 fn emit_half_narrow_flags(f: &mut Body) {
     // Shift count in L_T3: 13 in the normal range, else 126 - exponent
     // capped at 31.
@@ -6292,8 +6368,9 @@ fn emit_half_narrow_flags(f: &mut Body) {
     f.instruction(&W::I32Eqz);
     f.instruction(&W::I32Eqz);
     f.instruction(&W::LocalSet(L_T3)); // dropped
-    // OFC: AHP clear, finite, at or past 65520 (the midpoint above
-    // the 65504 maximum, where nearest-even overflows to infinity).
+    // OFC: AHP clear, finite, at or past the mode's overflow
+    // threshold (65520 under RN, just above 65504 when rounding
+    // away from zero, 65536 when truncating).
     emit_ahp_bit(f);
     f.instruction(&W::I32Eqz);
     f.instruction(&W::LocalGet(L_T2));
@@ -6301,7 +6378,7 @@ fn emit_half_narrow_flags(f: &mut Body) {
     f.instruction(&W::I32LtU); // finite
     f.instruction(&W::I32And);
     f.instruction(&W::LocalGet(L_T2));
-    f.instruction(&W::I32Const(0x477f_f000)); // 65520
+    emit_half_threshold(f, 0x477f_f000, 0x477f_e001, 0x4780_0000);
     f.instruction(&W::I32GeU);
     f.instruction(&W::I32And);
     emit_cumulative_or(f, 2);
@@ -6315,14 +6392,16 @@ fn emit_half_narrow_flags(f: &mut Body) {
     f.instruction(&W::I32And);
     emit_cumulative_or(f, 3);
     // IXC: finite and inexact, overflow included, but not an AHP
-    // saturation at or past 131040 (IOC only, above).
+    // saturation at or past the mode's threshold (131040 under RN,
+    // just above 131008 when rounding away from zero, 131072 when
+    // truncating; IOC only, above).
     f.instruction(&W::LocalGet(L_T2));
     f.instruction(&W::I32Const(0x7f80_0000));
     f.instruction(&W::I32LtU); // finite
     emit_ahp_bit(f);
     f.instruction(&W::I32Eqz);
     f.instruction(&W::LocalGet(L_T2));
-    f.instruction(&W::I32Const(0x47ff_f000)); // 131040
+    emit_half_threshold(f, 0x47ff_f000, 0x47ff_e001, 0x4800_0000);
     f.instruction(&W::I32LtU);
     f.instruction(&W::I32Or); // not saturating
     f.instruction(&W::I32And);
@@ -6330,12 +6409,227 @@ fn emit_half_narrow_flags(f: &mut Body) {
     emit_ahp_bit(f);
     f.instruction(&W::I32Eqz);
     f.instruction(&W::LocalGet(L_T2));
-    f.instruction(&W::I32Const(0x477f_f000)); // 65520
+    emit_half_threshold(f, 0x477f_f000, 0x477f_e001, 0x4780_0000);
     f.instruction(&W::I32GeU);
     f.instruction(&W::I32And); // overflow, inexact by itself
     f.instruction(&W::I32Or);
     f.instruction(&W::I32And);
     emit_ixc_or(f);
+}
+
+/// Push the dropped-bits shift for the scalar narrow input whose
+/// magnitude sits in `L_T2`: 13 in the normal range, else
+/// `126 - exponent` capped at 31 (the flags helper's shift, without
+/// its `L_T3` tee, so it can run while `L_T3` holds the dropped
+/// field).
+fn emit_half_shift(f: &mut Body) {
+    f.instruction(&W::I32Const(13));
+    f.instruction(&W::I32Const(31));
+    f.instruction(&W::I32Const(126));
+    f.instruction(&W::LocalGet(L_T2));
+    f.instruction(&W::I32Const(23));
+    f.instruction(&W::I32ShrU); // exponent field
+    f.instruction(&W::I32Sub); // 126 - exponent
+    f.instruction(&W::LocalGet(L_T2));
+    f.instruction(&W::I32Const(23));
+    f.instruction(&W::I32ShrU);
+    f.instruction(&W::I32Const(95));
+    f.instruction(&W::I32LtU);
+    f.instruction(&W::Select); // min(126 - exponent, 31)
+    f.instruction(&W::LocalGet(L_T2));
+    f.instruction(&W::I32Const(0x3880_0000)); // 2^-14
+    f.instruction(&W::I32GeU);
+    f.instruction(&W::Select);
+}
+
+/// Push the scalar narrow input's significand (mantissa with the
+/// implicit bit restored for a normal f32), from `L_T0`/`L_T2`.
+fn emit_half_significand(f: &mut Body) {
+    f.instruction(&W::LocalGet(L_T0));
+    f.instruction(&W::I32Const(0x007f_ffff));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(0x0080_0000));
+    f.instruction(&W::I32Const(0));
+    f.instruction(&W::LocalGet(L_T2));
+    f.instruction(&W::I32Const(23));
+    f.instruction(&W::I32ShrU);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::Select); // implicit bit, normal f32 only
+    f.instruction(&W::I32Or);
+}
+
+/// Adjust the scalar narrow's nearest-even half result in `L_T1` to
+/// FPSCR.RMode, for the input bits in `L_T0` and `|input|` in
+/// `L_T2`; clobbers `L_T3`. Runs after the NaN/DN/AHP fixups, so
+/// `L_T1` is the RN result in the selected format (the exponent-31
+/// encodings included); NaN and infinity inputs are gated out by
+/// the finite test and keep their fixup results in every mode.
+///
+/// A directed result differs from the RN result by at most one
+/// magnitude ulp: a ceil-magnitude mode adds one when the input is
+/// inexact and RN rounded down (a tie to even included), and a
+/// truncate-magnitude mode subtracts one when RN rounded up. The
+/// boundaries need their own rules, because the RN encoding stops
+/// at infinity or the saturation maximum while the unbounded
+/// rounded result keeps growing: a ceil-magnitude step clamps at
+/// infinity (AHP clear) or the largest half (AHP set), a truncating
+/// mode at or past 65536 under AHP=0 yields the 65504 maximum
+/// (Table 2.8's overflow default, and the plain truncated result
+/// below the overflow threshold), and a truncating mode at or past
+/// 131040 under AHP=1 yields the 131008 maximum (inexact below
+/// 131072, saturation at and past it; the flags helper and the
+/// saturation arm tell those apart). RN itself adjusts nothing.
+fn emit_half_narrow_rmode(f: &mut Body) {
+    // Dropped field into L_T3: significand masked to the shift's
+    // low bits, as in the flags helper.
+    emit_half_significand(f);
+    f.instruction(&W::I32Const(1));
+    emit_half_shift(f);
+    f.instruction(&W::I32Shl);
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::I32Sub); // (1 << shift) - 1
+    f.instruction(&W::I32And);
+    f.instruction(&W::LocalSet(L_T3)); // dropped
+    // Delta into L_T3: +1, -1, or 0. Whether RN rounded up in
+    // magnitude is dropped past the half-ulp point, or exactly on
+    // it with the kept bit odd.
+    let rn_up = |f: &mut Body| {
+        f.instruction(&W::LocalGet(L_T3));
+        f.instruction(&W::I32Const(1));
+        emit_half_shift(f);
+        f.instruction(&W::I32Const(1));
+        f.instruction(&W::I32Sub);
+        f.instruction(&W::I32Shl); // half ulp
+        f.instruction(&W::I32GtU);
+        f.instruction(&W::LocalGet(L_T3));
+        f.instruction(&W::I32Const(1));
+        emit_half_shift(f);
+        f.instruction(&W::I32Const(1));
+        f.instruction(&W::I32Sub);
+        f.instruction(&W::I32Shl);
+        f.instruction(&W::I32Eq); // tie
+        emit_half_significand(f);
+        emit_half_shift(f);
+        f.instruction(&W::I32ShrU);
+        f.instruction(&W::I32Const(1));
+        f.instruction(&W::I32And); // kept bit
+        f.instruction(&W::I32And);
+        f.instruction(&W::I32Or);
+    };
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::I32Const(-1));
+    f.instruction(&W::I32Const(0));
+    emit_half_trunc_mag(f);
+    rn_up(f);
+    f.instruction(&W::I32And);
+    f.instruction(&W::Select); // truncating and RN up: -1
+    emit_half_ceil_mag(f);
+    f.instruction(&W::LocalGet(L_T3));
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32Eqz); // inexact
+    f.instruction(&W::I32And);
+    rn_up(f);
+    f.instruction(&W::I32Eqz); // RN rounded down
+    f.instruction(&W::I32And);
+    f.instruction(&W::Select); // ceil-magnitude step: +1
+    f.instruction(&W::LocalSet(L_T3)); // delta
+    // Finite test, shared by every adjustment below.
+    let finite = |f: &mut Body| {
+        f.instruction(&W::LocalGet(L_T2));
+        f.instruction(&W::I32Const(0x7f80_0000));
+        f.instruction(&W::I32LtU);
+    };
+    // Ceil-magnitude step: magnitude plus one, clamped at infinity
+    // or the largest alternative half.
+    let cap = |f: &mut Body| {
+        f.instruction(&W::I32Const(0x7fff));
+        f.instruction(&W::I32Const(0x7c00));
+        emit_ahp_bit(f);
+        f.instruction(&W::Select);
+    };
+    finite(f);
+    f.instruction(&W::LocalGet(L_T3));
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::I32Eq);
+    f.instruction(&W::I32And);
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::LocalGet(L_T1));
+    f.instruction(&W::I32Const(0x8000));
+    f.instruction(&W::I32And); // sign
+    f.instruction(&W::LocalGet(L_T1));
+    f.instruction(&W::I32Const(0x7fff));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::I32Add); // magnitude + 1
+    cap(f);
+    f.instruction(&W::LocalGet(L_T1));
+    f.instruction(&W::I32Const(0x7fff));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::I32Add);
+    cap(f);
+    f.instruction(&W::I32LeU);
+    f.instruction(&W::Select); // min(magnitude + 1, cap)
+    f.instruction(&W::I32Or);
+    f.instruction(&W::LocalSet(L_T1));
+    f.instruction(&W::End);
+    // Truncate-magnitude step: magnitude minus one. RN rounding up
+    // implies a nonzero RN magnitude, so this cannot underflow.
+    finite(f);
+    f.instruction(&W::LocalGet(L_T3));
+    f.instruction(&W::I32Const(-1));
+    f.instruction(&W::I32Eq);
+    f.instruction(&W::I32And);
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::LocalGet(L_T1));
+    f.instruction(&W::I32Const(0x8000));
+    f.instruction(&W::I32And); // sign
+    f.instruction(&W::LocalGet(L_T1));
+    f.instruction(&W::I32Const(0x7fff));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::I32Sub); // magnitude - 1
+    f.instruction(&W::I32Or);
+    f.instruction(&W::LocalSet(L_T1));
+    f.instruction(&W::End);
+    // Boundary forces, overriding the step above: truncating at or
+    // past 65536 (AHP clear) or 131040 (AHP set) yields the maximum.
+    finite(f);
+    emit_half_trunc_mag(f);
+    f.instruction(&W::I32And);
+    emit_ahp_bit(f);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32And);
+    f.instruction(&W::LocalGet(L_T2));
+    f.instruction(&W::I32Const(0x4780_0000)); // 65536
+    f.instruction(&W::I32GeU);
+    f.instruction(&W::I32And);
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::LocalGet(L_T1));
+    f.instruction(&W::I32Const(0x8000));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(0x7bff));
+    f.instruction(&W::I32Or);
+    f.instruction(&W::LocalSet(L_T1));
+    f.instruction(&W::End);
+    finite(f);
+    emit_half_trunc_mag(f);
+    f.instruction(&W::I32And);
+    emit_ahp_bit(f);
+    f.instruction(&W::I32And);
+    f.instruction(&W::LocalGet(L_T2));
+    f.instruction(&W::I32Const(0x47ff_f000)); // 131040
+    f.instruction(&W::I32GeU);
+    f.instruction(&W::I32And);
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::LocalGet(L_T1));
+    f.instruction(&W::I32Const(0x8000));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(0x7fff));
+    f.instruction(&W::I32Or);
+    f.instruction(&W::LocalSet(L_T1));
+    f.instruction(&W::End);
 }
 
 /// Replace the f32 result in S`rd` with the default NaN when FPSCR.DN
@@ -7164,11 +7458,13 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             emit_dn_canonicalize_s32(f, *sd);
         }
         CvtHalfFromF32 { sd, sm, top } => {
-            // Scalar f32 -> f16 (RNE) into ONE 16-bit half of S`sd`; the other half is
+            // Scalar f32 -> f16 into ONE 16-bit half of S`sd`; the other half is
             // kept, as the architecture specifies for `vcvtb`/`vcvtt`. The finite
-            // rounding is the vector narrow's own, on a splat; the NaN, DN and AHP
-            // fixups below read the real FPSCR, where the NEON arm's standard value
-            // forces DN, so the two can differ on a NaN lane at DN=0.
+            // rounding starts from the vector narrow's nearest-even result, on a
+            // splat, and `emit_half_narrow_rmode` below adjusts it to FPSCR.RMode;
+            // the NaN, DN and AHP fixups below read the real FPSCR, where the NEON
+            // arm's standard value forces DN and RN, so the two can differ on a
+            // NaN lane at DN=0 and on any inexact lane off RN.
             // FZ has no effect on half-precision calculations (see
             // `CvtF32FromHalf`), so no flush here.
             //
@@ -7181,11 +7477,12 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             //
             // It also reads AHP, which wins over DN: a NaN input gives zero with IOC
             // (the alternative format has no NaN to select), an infinity or a finite
-            // value past the 131040 rounding threshold saturates to the largest half
-            // 0x7FFF / 0xFFFF with IOC, and a finite value from 65536 up rounds into
-            // the exponent-31 encodings. Below 65536 the narrow's result is already
-            // the alternative encoding, including 65520..65535 rounding to 0x7C00,
-            // which is 65536 in this format.
+            // value past the mode's saturation threshold (131040 under RN) saturates
+            // to the largest half 0x7FFF / 0xFFFF with IOC, and a finite value from
+            // 65536 up rounds into the exponent-31 encodings. Below 65536 the
+            // narrow's result is already the alternative encoding, including
+            // 65520..65535 rounding to 0x7C00 under RN, which is 65536 in this
+            // format. RMode does not change the NaN or infinity results.
             f.instruction(&W::GlobalGet(abi::vfp_s_global(*sm)));
             f.instruction(&W::LocalTee(L_T0)); // input bits, kept for the NaN tests
             f.instruction(&W::I32x4Splat);
@@ -7247,14 +7544,16 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(&W::I32Const(1));
             emit_ioc_or(f);
             f.instruction(&W::End);
-            // An infinity, or a finite value at or past 131040 (the
-            // midpoint above the 131008 maximum, where round-to-nearest
-            // overflows), saturates to the largest half with IOC.
-            // |input| >= 0x47FF_F000 covers both; the NaN test keeps a
-            // NaN (larger magnitude still) on the zero result above.
+            // An infinity, or a finite value at or past the mode's
+            // saturation threshold (131040 under RN, the midpoint
+            // above the 131008 maximum), saturates to the largest
+            // half with IOC. The threshold test covers both, since
+            // infinity's magnitude bits pass every threshold; the NaN
+            // test keeps a NaN (larger magnitude still) on the zero
+            // result above.
             emit_ahp_bit(f);
             f.instruction(&W::LocalGet(L_T2));
-            f.instruction(&W::I32Const(0x47ff_f000));
+            emit_half_threshold(f, 0x47ff_f000, 0x47ff_e001, 0x4800_0000);
             f.instruction(&W::I32GeU);
             f.instruction(&W::I32And);
             emit_nan32_local(f, L_T0);
@@ -7275,9 +7574,12 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             // A finite value in [65536, 131040) rounds into the
             // exponent-31 encodings: the f32 exponent field is 143
             // throughout, so only the mantissa rounds, to nearest even
-            // (add 0x0FFF plus the kept bit, then drop 13 bits). The
-            // saturation test above has already taken the values whose
-            // rounding would carry past 0x7FFF.
+            // (add 0x0FFF plus the kept bit, then drop 13 bits), as
+            // the base the RMode adjustment below steps from. A
+            // ceil-magnitude saturation inside this range rewrites
+            // the same 0x7FFF the saturation arm set; a truncating
+            // value at or past 131040 falls to the adjustment's
+            // boundary force instead.
             emit_ahp_bit(f);
             f.instruction(&W::LocalGet(L_T2));
             f.instruction(&W::I32Const(0x4780_0000));
@@ -7312,6 +7614,9 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(&W::I32Or);
             f.instruction(&W::LocalSet(L_T1));
             f.instruction(&W::End);
+            // Adjust the nearest-even result to FPSCR.RMode; NaN and
+            // infinity inputs keep their fixup results above.
+            emit_half_narrow_rmode(f);
             f.instruction(&W::LocalGet(L_T1));
             if *top {
                 f.instruction(&W::I32Const(16));

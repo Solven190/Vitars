@@ -5248,11 +5248,9 @@ fn fpscr_alternative_half() {
         (0x0001, 0)
     );
     assert_eq!(run_narrow(0xeef3, 0x3a40, AHP | FZ, qnan), (0x0000, IOC));
-    // RMode residual, pinned: the scalar narrow rounds to nearest
-    // even whatever FPSCR.RMode says (pre-existing, both AHP modes;
-    // RMode in scalar arithmetic is still unmodelled). Under RP the
-    // 65568 tie would round up to 0x7C01.
-    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP | RP, 0x4780_1000), (0x7c00, IXC));
+    // RMode applies in the alternative format too: under RP the
+    // 65568 tie rounds up to 0x7C01.
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP | RP, 0x4780_1000), (0x7c01, IXC));
     // AHP=0 controls: IEEE behavior, DN, and NaN payload propagation.
     assert_eq!(run_narrow(0xeef3, 0x3a40, 0, inf), (0x7c00, 0));
     assert_eq!(run_narrow(0xeef3, 0x3a40, 0, 0x4780_0000), (0x7c00, OFC | IXC));
@@ -5643,12 +5641,11 @@ fn fpscr_half_narrow_flags() {
     // normal half (65520 and up, AHP=0), UFC when the result is
     // tiny before rounding (below 2^-14) and inexact, IXC when it
     // is inexact. The only combinations are OFC+IXC and UFC+IXC,
-    // so an AHP saturation raises IOC only, as do NaN and infinity
-    // inputs in either mode. Widening is exact and raises none of
-    // them. Expectations pre-computed with exact arithmetic over
-    // boundary binades and random finite values
-    // (stage2-fpscr-halfflags-sim.py). Values are unchanged from
-    // the stacked base; this probe pins flags only.
+    // so an AHP saturation raises IOC only; an infinity or quiet
+    // NaN input under AHP=0 raises none of them. Widening is exact
+    // and raises none of them. Expectations pre-computed with exact
+    // arithmetic over boundary binades and random finite values
+    // (stage2-fpscr-halfflags-sim.py).
     const IOC: u32 = 1;
     const OFC: u32 = 1 << 2;
     const UFC: u32 = 1 << 3;
@@ -5728,12 +5725,11 @@ fn fpscr_half_narrow_flags() {
     assert_eq!(narrow(0, 0xc77f_f000), (0xfc00, OFC | IXC)); // -65520
     assert_eq!(narrow(0, 0x7f7f_ffff), (0x7c00, OFC | IXC)); // max f32
     assert_eq!(narrow(DN, 0x477f_f000), (0x7c00, OFC | IXC));
-    // Inexact normal results: ties at 1.0 round to even. RMode is
-    // still unmodelled in the scalar narrow (RN always), and the
-    // flags follow the result actually produced.
+    // Inexact normal results: ties at 1.0 round to even under RN,
+    // and up under RP.
     assert_eq!(narrow(0, 0x3f80_1000), (0x3c00, IXC));
     assert_eq!(narrow(0, 0x3f80_3000), (0x3c02, IXC));
-    assert_eq!(narrow(RP, 0x3f80_1000), (0x3c00, IXC));
+    assert_eq!(narrow(RP, 0x3f80_1000), (0x3c01, IXC));
     assert_eq!(narrow(0, 0x3fc0_0000), (0x3e00, 0)); // 1.5, exact
     // Underflow: tininess is judged before rounding, so the
     // midpoint below 2^-14 rounds up to the minimum normal and
@@ -5855,6 +5851,247 @@ fn fpscr_half_narrow_flags() {
     assert_eq!(vm.get_s_bits(0), 0x0000_7c00);
     assert_eq!(vm.get_s_bits(2), 0x3f80_0000);
     assert_eq!(vm.get_reg(0) & FLAGS, OFC | UFC | IXC);
+}
+
+#[test]
+fn fpscr_half_narrow_rmode() {
+    // FPSCR.RMode (bits 23:22) for the scalar f32 -> f16 narrow,
+    // DDI0406C FPSingleToHalf (A2-91) and "Floating-point
+    // exceptions": RN ties to even, RP toward +inf, RM toward -inf,
+    // RZ toward zero, in both AHP modes. Overflow is judged on the
+    // result after rounding with unbounded exponent range, so the
+    // threshold moves: RN at 65520, rounding away from zero just
+    // above the 65504 maximum, truncating at 65536 (Table 2.8's
+    // MaxNorm default); AHP saturation likewise at 131040, just
+    // above 131008, or 131072, raising IOC only. Tininess is
+    // judged before rounding, so UFC is mode-independent. NaN and
+    // infinity inputs do not read RMode, widening is exact in every
+    // mode, and NEON stays RN under the standard FPSCR value.
+    // Expectations pre-computed with exact arithmetic over
+    // structured, boundary and random finite values in all modes
+    // (stage2-fpscr-halfrmode-sim.py).
+    const IOC: u32 = 1;
+    const OFC: u32 = 1 << 2;
+    const UFC: u32 = 1 << 3;
+    const IXC: u32 = 1 << 4;
+    const IDC: u32 = 1 << 7;
+    const AHP: u32 = 1 << 26;
+    const DN: u32 = 1 << 25;
+    const RP: u32 = 1 << 22;
+    const RM: u32 = 2 << 22;
+    const RZ: u32 = 3 << 22;
+    const FLAGS: u32 = IOC | (1 << 1) | OFC | UFC | IXC | IDC;
+    // Scalar narrowing vcvtb.f16.f32 s7, s0 (0xeef3, 0x3a40).
+    let narrow = |seed: u32, a: u32| -> (u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xeef3, 0x3a40, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(7) & 0xffff, vm.get_reg(0) & FLAGS)
+    };
+    // Scalar narrowing vcvtt.f16.f32 s7, s0 (0xeef3, 0x3ac0), top
+    // half, s7 preset.
+    let narrow_top = |seed: u32, a: u32, s7init: u32| -> (u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xeef3, 0x3ac0, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(7, f32::from_bits(s7init));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(7), vm.get_reg(0) & FLAGS)
+    };
+    // Aliasing vcvtb.f16.f32 s0, s0 (0xeeb3, 0x0a40).
+    let alias = |seed: u32, a: u32| -> (u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xeeb3, 0x0a40, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(0), vm.get_reg(0) & FLAGS)
+    };
+    // Scalar widening vcvtb.f32.f16 s7, s0 (0xeef2, 0x3a40).
+    let widen = |seed: u32, a: u32| -> (u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xeef2, 0x3a40, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(7), vm.get_reg(0) & FLAGS)
+    };
+
+    // Controls: exact values raise no IXC in any mode, and RN is
+    // unchanged.
+    assert_eq!(narrow(0, 0x3f80_1000), (0x3c00, IXC)); // RN tie to even
+    assert_eq!(narrow(RP, 0x3f80_0000), (0x3c00, 0)); // 1.0 exact
+    assert_eq!(narrow(RM, 0xbf80_0000), (0xbc00, 0));
+    assert_eq!(narrow(RP, 0x477f_e000), (0x7bff, 0)); // 65504 exact
+    assert_eq!(narrow(RM, 0xc77f_e000), (0xfbff, 0));
+    assert_eq!(narrow(RZ, 0x8000_0000), (0x8000, 0)); // -0
+    // Ties and inexact normals, both signs: the directed modes
+    // break the tie toward their infinity or toward zero.
+    assert_eq!(narrow(RP, 0x3f80_1000), (0x3c01, IXC));
+    assert_eq!(narrow(RM, 0x3f80_1000), (0x3c00, IXC));
+    assert_eq!(narrow(RZ, 0x3f80_1000), (0x3c00, IXC));
+    assert_eq!(narrow(RP, 0xbf80_1000), (0xbc00, IXC));
+    assert_eq!(narrow(RM, 0xbf80_1000), (0xbc01, IXC));
+    assert_eq!(narrow(RZ, 0xbf80_1000), (0xbc00, IXC));
+    assert_eq!(narrow(RP, 0x3f80_3000), (0x3c02, IXC)); // tie, odd kept
+    assert_eq!(narrow(RZ, 0x3f80_3000), (0x3c01, IXC));
+    assert_eq!(narrow(RP, 0xbf80_3000), (0xbc01, IXC));
+    assert_eq!(narrow(RM, 0xbf80_3000), (0xbc02, IXC));
+    assert_eq!(narrow(RP, 0x3f80_0800), (0x3c01, IXC)); // below the tie
+    assert_eq!(narrow(RZ, 0x3f80_0800), (0x3c00, IXC));
+    assert_eq!(narrow(RM, 0xbf80_0800), (0xbc01, IXC));
+    assert_eq!(narrow(RZ, 0x3f80_1800), (0x3c00, IXC)); // past the tie
+    // Overflow, AHP=0: just above 65504 overflows only when
+    // rounding away from zero; 65520 only under RN and away from
+    // zero; 65536 in every mode, to infinity or the maximum.
+    assert_eq!(narrow(RP, 0x477f_e001), (0x7c00, OFC | IXC));
+    assert_eq!(narrow(RM, 0x477f_e001), (0x7bff, IXC));
+    assert_eq!(narrow(RZ, 0x477f_e001), (0x7bff, IXC));
+    assert_eq!(narrow(RP, 0xc77f_e001), (0xfbff, IXC));
+    assert_eq!(narrow(RM, 0xc77f_e001), (0xfc00, OFC | IXC));
+    assert_eq!(narrow(RZ, 0xc77f_e001), (0xfbff, IXC));
+    assert_eq!(narrow(RP, 0x477f_f000), (0x7c00, OFC | IXC)); // 65520
+    assert_eq!(narrow(RM, 0x477f_f000), (0x7bff, IXC));
+    assert_eq!(narrow(RZ, 0x477f_f000), (0x7bff, IXC));
+    assert_eq!(narrow(RP, 0xc77f_f000), (0xfbff, IXC));
+    assert_eq!(narrow(RM, 0xc77f_f000), (0xfc00, OFC | IXC));
+    assert_eq!(narrow(RZ, 0xc77f_f000), (0xfbff, IXC));
+    assert_eq!(narrow(RP, 0x4780_0000), (0x7c00, OFC | IXC)); // 65536
+    assert_eq!(narrow(RM, 0x4780_0000), (0x7bff, OFC | IXC));
+    assert_eq!(narrow(RZ, 0x4780_0000), (0x7bff, OFC | IXC));
+    assert_eq!(narrow(RP, 0xc780_0000), (0xfbff, OFC | IXC));
+    assert_eq!(narrow(RM, 0xc780_0000), (0xfc00, OFC | IXC));
+    assert_eq!(narrow(RZ, 0xc780_0000), (0xfbff, OFC | IXC));
+    assert_eq!(narrow(RZ, 0x4780_1000), (0x7bff, OFC | IXC)); // 65568
+    assert_eq!(narrow(RZ, 0x7f7f_ffff), (0x7bff, OFC | IXC)); // max f32
+    assert_eq!(narrow(RP, 0xff7f_ffff), (0xfbff, OFC | IXC));
+    assert_eq!(narrow(RM, 0xff7f_ffff), (0xfc00, OFC | IXC));
+    // Tiny inputs: tininess before rounding in every mode, so
+    // UFC+IXC throughout; the directed result may be the minimum
+    // subnormal, the minimum normal, or a signed zero.
+    assert_eq!(narrow(RP, 0x387f_e000), (0x0400, UFC | IXC)); // midpoint
+    assert_eq!(narrow(RM, 0x387f_e000), (0x03ff, UFC | IXC));
+    assert_eq!(narrow(RZ, 0x387f_e000), (0x03ff, UFC | IXC));
+    assert_eq!(narrow(RP, 0xb87f_e000), (0x83ff, UFC | IXC));
+    assert_eq!(narrow(RM, 0xb87f_e000), (0x8400, UFC | IXC));
+    assert_eq!(narrow(RZ, 0xb87f_e000), (0x83ff, UFC | IXC));
+    assert_eq!(narrow(RP, 0x3300_0000), (0x0001, UFC | IXC)); // 2^-25
+    assert_eq!(narrow(RM, 0x3300_0000), (0x0000, UFC | IXC));
+    assert_eq!(narrow(RZ, 0x3300_0000), (0x0000, UFC | IXC));
+    assert_eq!(narrow(RP, 0xb300_0000), (0x8000, UFC | IXC));
+    assert_eq!(narrow(RM, 0xb300_0000), (0x8001, UFC | IXC));
+    assert_eq!(narrow(RP, 0x0000_0001), (0x0001, UFC | IXC)); // f32 subnormal
+    assert_eq!(narrow(RZ, 0x0000_0001), (0x0000, UFC | IXC));
+    assert_eq!(narrow(RM, 0x8000_0001), (0x8001, UFC | IXC));
+    assert_eq!(narrow(RP, 0x8000_0001), (0x8000, UFC | IXC));
+    assert_eq!(narrow(RP, 0x3380_0000), (0x0001, 0)); // 2^-24 exact
+    assert_eq!(narrow(RM, 0x387f_c000), (0x03ff, 0)); // max subnormal
+    assert_eq!(narrow(RZ, 0x3880_0080), (0x0400, IXC)); // above 2^-14
+    assert_eq!(narrow(RP, 0x3880_0080), (0x0401, IXC));
+    assert_eq!(narrow(RP, 0xb880_0080), (0x8400, IXC));
+    assert_eq!(narrow(RZ, 0x33c0_0000), (0x0001, UFC | IXC)); // 3*2^-25
+    assert_eq!(narrow(RP, 0x33c0_0000), (0x0002, UFC | IXC));
+    // AHP: directed rounding in the exponent-31 range, and the
+    // saturation threshold moves as the overflow one does; a
+    // truncating value between 131008 and 131072 yields the
+    // maximum with IXC only, saturation itself IOC only.
+    assert_eq!(narrow(AHP | RP, 0x4780_1000), (0x7c01, IXC)); // 65568 tie
+    assert_eq!(narrow(AHP | RZ, 0x4780_1000), (0x7c00, IXC));
+    assert_eq!(narrow(AHP | RM, 0xc780_1000), (0xfc01, IXC));
+    assert_eq!(narrow(AHP | RP, 0xc780_1000), (0xfc00, IXC));
+    assert_eq!(narrow(AHP | RP, 0x477f_e001), (0x7c00, IXC)); // past 65504
+    assert_eq!(narrow(AHP | RZ, 0x477f_f000), (0x7bff, IXC)); // 65520
+    assert_eq!(narrow(AHP | RP, 0x477f_f000), (0x7c00, IXC));
+    assert_eq!(narrow(AHP | RM, 0xc77f_f000), (0xfc00, IXC));
+    assert_eq!(narrow(AHP | RP, 0xc77f_f000), (0xfbff, IXC));
+    assert_eq!(narrow(AHP | RP, 0x47ff_e001), (0x7fff, IOC)); // past 131008
+    assert_eq!(narrow(AHP | RM, 0x47ff_e001), (0x7fff, IXC));
+    assert_eq!(narrow(AHP | RZ, 0x47ff_e001), (0x7fff, IXC));
+    assert_eq!(narrow(AHP | RP, 0xc7ff_e001), (0xffff, IXC));
+    assert_eq!(narrow(AHP | RM, 0xc7ff_e001), (0xffff, IOC));
+    assert_eq!(narrow(AHP | RP, 0x47ff_f000), (0x7fff, IOC)); // 131040
+    assert_eq!(narrow(AHP | RZ, 0x47ff_f000), (0x7fff, IXC));
+    assert_eq!(narrow(AHP | RP, 0xc7ff_f000), (0xffff, IXC));
+    assert_eq!(narrow(AHP | RM, 0xc7ff_f000), (0xffff, IOC));
+    assert_eq!(narrow(AHP | RZ, 0x4800_0000), (0x7fff, IOC)); // 131072
+    assert_eq!(narrow(AHP | RP, 0x4800_0000), (0x7fff, IOC));
+    assert_eq!(narrow(AHP | RP, 0xc800_0000), (0xffff, IOC));
+    assert_eq!(narrow(AHP | RP, 0x47ff_e000), (0x7fff, 0)); // 131008 exact
+    assert_eq!(narrow(AHP | RP, 0x3300_0000), (0x0001, UFC | IXC));
+    assert_eq!(narrow(AHP | RM, 0xb300_0000), (0x8001, UFC | IXC));
+    // NaN and infinity inputs ignore RMode, DN and AHP included.
+    assert_eq!(narrow(RP, 0x7f80_0000), (0x7c00, 0));
+    assert_eq!(narrow(RZ, 0xff80_0000), (0xfc00, 0));
+    assert_eq!(narrow(RM, 0x7fc0_0001), (0x7e00, 0));
+    assert_eq!(narrow(RP, 0x7f80_0001), (0x7e00, IOC)); // signaling
+    assert_eq!(narrow(DN | RZ, 0xffc0_0001), (0x7e00, 0));
+    assert_eq!(narrow(AHP | RP, 0x7f80_0000), (0x7fff, IOC));
+    assert_eq!(narrow(AHP | RZ, 0xff80_0000), (0xffff, IOC));
+    assert_eq!(narrow(AHP | RM, 0x7fc0_0001), (0x0000, IOC));
+    // vcvtt keeps the low half; aliasing reads the input first.
+    assert_eq!(narrow_top(RP, 0x3f80_1000, 0xbeef), (0x3c01_beef, IXC));
+    assert_eq!(narrow_top(AHP | RZ, 0x47ff_f000, 0xbeef), (0x7fff_beef, IXC));
+    assert_eq!(alias(RP, 0x3f80_1000), (0x3f80_3c01, IXC));
+    assert_eq!(alias(RZ, 0x4780_0000), (0x4780_7bff, OFC | IXC));
+    // Widening is exact: RMode changes neither value nor flags.
+    assert_eq!(widen(RP, 0x3c01), (0x3f80_2000, 0));
+    assert_eq!(widen(RZ, 0x0001), (0x3380_0000, 0));
+    assert_eq!(widen(AHP | RM, 0x7fff), (0x47ff_e000, 0));
+    assert_eq!(widen(RP, 0x7c00), (0x7f80_0000, 0));
+    // NEON vcvt.f16.f32 d2, q0 (0xffb6, 0x2600) stays RN under a
+    // seeded RMode, lanes bit-identical to the RN result.
+    let neon = |seed: u32, lanes: [u32; 4]| -> ([u16; 4], u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xffb6, 0x2600, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        for (n, w) in lanes.iter().enumerate() {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.set_s(4, f32::from_bits(0xdead_beef));
+        vm.set_s(5, f32::from_bits(0xdead_beef));
+        vm.call(BASE).expect("run");
+        let (lo, hi) = (vm.get_s_bits(4), vm.get_s_bits(5));
+        (
+            [lo as u16, (lo >> 16) as u16, hi as u16, (hi >> 16) as u16],
+            vm.get_reg(0) & FLAGS,
+        )
+    };
+    assert_eq!(
+        neon(RP, [0x3f80_1000, 0x477f_e001, 0x3300_0000, 0xbf80_1000]),
+        ([0x3c00, 0x7bff, 0x0000, 0xbc00], IXC | UFC)
+    );
+    assert_eq!(
+        neon(AHP | RZ, [0x47ff_e001, 0x4780_1000, 0x3f80_0000, 0x8000_0000]),
+        ([0x7fff, 0x7c00, 0x3c00, 0x8000], IXC)
+    );
 }
 
 #[test]
