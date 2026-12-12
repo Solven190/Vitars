@@ -1956,8 +1956,12 @@ pub mod services {
 /// in the single-thread-of-control mode (see [`crate::vita::sync`]).
 pub mod lwsync {
     pub const CREATE_LW_MUTEX: u32 = 0xDA6E_C8EF;
+    /// Underscore spellings, same signatures as the sce forms.
+    pub const CREATE_LW_MUTEX_UNDERSCORE: u32 = 0xB84E_F718;
     pub const DELETE_LW_MUTEX: u32 = 0x244E_76D2;
+    pub const DELETE_LW_MUTEX_UNDERSCORE: u32 = 0x9126_2C5F;
     pub const LOCK_LW_MUTEX: u32 = 0x46E7_BE7B;
+    pub const LOCK_LW_MUTEX_UNDERSCORE: u32 = 0x9C57_2180;
     pub const LOCK_LW_MUTEX_CB: u32 = 0x3148_C6B6;
     /// SceLibKernel's second export of the same call (Vita3K `sceKernelLockLwMutex_0`, which
     /// forwards to the one implementation). Imported by a 2011 fighting title at its first call.
@@ -2210,10 +2214,14 @@ pub mod iofilemgr {
 /// they are grouped by concept here rather than by module.
 pub mod sync {
     pub const CREATE_MUTEX: u32 = 0xED53_334A;
+    /// Underscore spellings, same signatures as the sce forms.
+    pub const CREATE_MUTEX_UNDERSCORE: u32 = 0x9266_7AE5;
     pub const LOCK_MUTEX: u32 = 0x1D8D_7945;
+    pub const LOCK_MUTEX_UNDERSCORE: u32 = 0x7FA9_45AD;
     /// `sceKernelLockMutexCB`: the same lock, additionally a callback-delivery point.
     /// A separate NID, so a title that links only this spelling must not hard-fail.
     pub const LOCK_MUTEX_CB: u32 = 0x2BDA_A524;
+    pub const LOCK_MUTEX_CB_UNDERSCORE: u32 = 0xDB9F_5333;
     pub const TRY_LOCK_MUTEX: u32 = 0x72FC_1F54;
     pub const UNLOCK_MUTEX: u32 = 0x1A37_2EC8;
     pub const DELETE_MUTEX: u32 = 0xCB78_710D;
@@ -3373,10 +3381,13 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::SYSMODULE_LOAD_MODULE => "sceSysmoduleLoadModule",
         sv::APPUTIL_SYSTEM_PARAM_GET_STRING => "sceAppUtilSystemParamGetString",
         lw::CREATE_LW_MUTEX => "sceKernelCreateLwMutex",
+        lw::CREATE_LW_MUTEX_UNDERSCORE => "_sceKernelCreateLwMutex",
         lw::DELETE_LW_MUTEX => "sceKernelDeleteLwMutex",
+        lw::DELETE_LW_MUTEX_UNDERSCORE => "_sceKernelDeleteLwMutex",
         lw::GET_LW_MUTEX_INFO => "sceKernelGetLwMutexInfo",
         lw::GET_LW_MUTEX_INFO_BY_ID => "sceKernelGetLwMutexInfoById",
         lw::LOCK_LW_MUTEX => "sceKernelLockLwMutex",
+        lw::LOCK_LW_MUTEX_UNDERSCORE => "_sceKernelLockLwMutex",
         lw::LOCK_LW_MUTEX_CB => "sceKernelLockLwMutexCB",
         lw::LOCK_LW_MUTEX_0 => "sceKernelLockLwMutex_0",
         lw::TRY_LOCK_LW_MUTEX | lw::TRY_LOCK_LW_MUTEX_16XX => "sceKernelTryLockLwMutex",
@@ -3451,8 +3462,11 @@ pub fn name(func_nid: u32) -> &'static str {
         tm::DELETE_THREAD => "sceKernelDeleteThread",
         tm::EXIT_THREAD => "sceKernelExitThread",
         sy::CREATE_MUTEX => "sceKernelCreateMutex",
+        sy::CREATE_MUTEX_UNDERSCORE => "_sceKernelCreateMutex",
         sy::LOCK_MUTEX => "sceKernelLockMutex",
+        sy::LOCK_MUTEX_UNDERSCORE => "_sceKernelLockMutex",
         sy::LOCK_MUTEX_CB => "sceKernelLockMutexCB",
+        sy::LOCK_MUTEX_CB_UNDERSCORE => "_sceKernelLockMutexCB",
         sy::TRY_LOCK_MUTEX => "sceKernelTryLockMutex",
         sy::UNLOCK_MUTEX => "sceKernelUnlockMutex",
         sy::DELETE_MUTEX => "sceKernelDeleteMutex",

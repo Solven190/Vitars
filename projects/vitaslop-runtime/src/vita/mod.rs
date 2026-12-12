@@ -1629,7 +1629,9 @@ fn dispatch_inner(
     }
     let outcome = match func_nid {
         // --- lwsync: lightweight mutex / cond (the hottest surface) --------------
-        lw_nid::CREATE_LW_MUTEX => cont!(lwsync::create_lw_mutex(ctx, st)),
+        lw_nid::CREATE_LW_MUTEX | lw_nid::CREATE_LW_MUTEX_UNDERSCORE => {
+            cont!(lwsync::create_lw_mutex(ctx, st))
+        }
         lw_nid::GET_LW_MUTEX_INFO => cont!(lwsync::get_lw_mutex_info(ctx, st)),
         lw_nid::GET_LW_MUTEX_INFO_BY_ID => cont!(lwsync::get_lw_mutex_info_by_id(ctx, st)),
         lw_nid::CREATE_LW_COND => cont!(lwsync::create_lw_cond(ctx, st)),
@@ -1641,25 +1643,35 @@ fn dispatch_inner(
         // exclusion (keyed by its guest work-area address). The `_CB` lock variant
         // additionally processes pending callbacks - none are queued in this model, so
         // it takes the same path.
-        lw_nid::LOCK_LW_MUTEX | lw_nid::LOCK_LW_MUTEX_CB | lw_nid::LOCK_LW_MUTEX_0 => {
+        lw_nid::LOCK_LW_MUTEX
+        | lw_nid::LOCK_LW_MUTEX_UNDERSCORE
+        | lw_nid::LOCK_LW_MUTEX_CB
+        | lw_nid::LOCK_LW_MUTEX_0 => {
             lwsync::lock_lw_mutex(ctx, st)
         }
         lw_nid::TRY_LOCK_LW_MUTEX | lw_nid::TRY_LOCK_LW_MUTEX_16XX => cont!(lwsync::try_lock_lw_mutex(ctx, st)),
         lw_nid::UNLOCK_LW_MUTEX | lw_nid::UNLOCK_LW_MUTEX2 | lw_nid::UNLOCK_LW_MUTEX_0 => {
             cont!(lwsync::unlock_lw_mutex(ctx, st))
         }
-        lw_nid::DELETE_LW_MUTEX => cont!(lwsync::delete_lw_mutex(ctx, st)),
+        lw_nid::DELETE_LW_MUTEX | lw_nid::DELETE_LW_MUTEX_UNDERSCORE => {
+            cont!(lwsync::delete_lw_mutex(ctx, st))
+        }
         lw_nid::DELETE_LW_COND => cont!(lwsync::delete_lw_cond(ctx, st)),
         lw_nid::GET_LW_COND_INFO => cont!(lwsync::get_lw_cond_info(ctx, st)),
         lw_nid::GET_LW_COND_INFO_BY_ID => cont!(lwsync::get_lw_cond_info_by_id(ctx, st)),
 
         // --- sync: heavyweight mutex / sema / cond / event flag -----------------
-        sync_nid::CREATE_MUTEX => cont!(sync::create_mutex(ctx, st)),
+        sync_nid::CREATE_MUTEX | sync_nid::CREATE_MUTEX_UNDERSCORE => {
+            cont!(sync::create_mutex(ctx, st))
+        }
         // Lock and wait can block under the preemptive scheduler (Block parks).
         // The `CB` spelling shares the handler, for the reason given at the display
         // waits: this engine delivers callbacks at host-call boundaries, so every wait is
         // already a delivery point and the distinction hardware draws does not exist here.
-        sync_nid::LOCK_MUTEX | sync_nid::LOCK_MUTEX_CB => sync::lock_mutex(ctx, st, false),
+        sync_nid::LOCK_MUTEX
+        | sync_nid::LOCK_MUTEX_UNDERSCORE
+        | sync_nid::LOCK_MUTEX_CB
+        | sync_nid::LOCK_MUTEX_CB_UNDERSCORE => sync::lock_mutex(ctx, st, false),
         sync_nid::TRY_LOCK_MUTEX => sync::lock_mutex(ctx, st, true),
         sync_nid::UNLOCK_MUTEX => cont!(sync::unlock_mutex(ctx, st)),
         sync_nid::DELETE_MUTEX => cont!(sync::delete_mutex(ctx, st)),

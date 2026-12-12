@@ -4274,4 +4274,45 @@ mod open_sync_tests {
         assert_eq!(st.rwlock_by_name("shared"), None);
         assert_eq!(st.event_flag_by_name("shared"), None);
     }
+
+    #[test]
+    fn underscore_mutex_spellings_dispatch_like_sce_forms() {
+        // Underscore mutex exports: same signatures as the sce forms.
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let mut bytes = vec![0u8; 0x4000];
+        bytes[0x100..0x104].copy_from_slice(b"mtx\0");
+        let run = |st: &mut VitaState, bytes: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        // _sceKernelCreateMutex (recursive, init 0), lock both spellings.
+        let id = run(&mut st, &mut bytes, 0x9266_7AE5, [0x100, 2, 0, 0]);
+        assert!(id > 0, "create mutex {id:#x}");
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x7FA9_45AD, [id as u32, 1, 0, 0]),
+            0
+        );
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xDB9F_5333, [id as u32, 1, 0, 0]),
+            0
+        );
+        // _sceKernelCreateLwMutex / LockLwMutex / DeleteLwMutex.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xB84E_F718, [0x400, 0x100, 2, 0]),
+            0
+        );
+        assert_eq!(run(&mut st, &mut bytes, 0x9C57_2180, [0x400, 1, 0, 0]), 0);
+        assert_eq!(run(&mut st, &mut bytes, 0x9126_2C5F, [0x400, 0, 0, 0]), 0);
+    }
 }
