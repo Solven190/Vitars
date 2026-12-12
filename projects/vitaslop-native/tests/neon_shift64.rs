@@ -1997,59 +1997,61 @@ fn neon_ftz_recip_estimates() {
     const IOC: u32 = 1;
     const DZC: u32 = 1 << 1;
     const UFC: u32 = 1 << 3;
-    const IXC: u32 = 1 << 4;
     let one = 1.0f32.to_bits();
     let two = 2.0f32.to_bits();
     let three = 3.0f32.to_bits();
     let four = 4.0f32.to_bits();
     let sub_min = 1u32;
+    // The seed for 1.0, in the second lane of most cases below.
+    let seed_one = 0x3f7f_8000;
     let inf = f32::INFINITY.to_bits();
     let nan = |bits: u32| (bits & 0x7fff_ffff) > 0x7f80_0000;
     // vrecpe.f32 d2, d1 (0xffbb, 0x2501)
     assert_eq!(
         neon_fpscr64(0xffbb, 0x2501, 0, pack32([two, one])),
-        (pack32([0.5f32.to_bits(), one]), 0)
+        (pack32([0x3eff_8000, seed_one]), 0)
     );
     assert_eq!(
         neon_fpscr64(0xffbb, 0x2501, 0, pack32([four, one])),
-        (pack32([0.25f32.to_bits(), one]), 0)
+        (pack32([0x3e7f_8000, seed_one]), 0)
     );
     // Zero gives infinity and DZC; a subnormal flushes to zero first (IDC + DZC).
     assert_eq!(
         neon_fpscr64(0xffbb, 0x2501, 0, pack32([0, one])),
-        (pack32([inf, one]), DZC)
+        (pack32([inf, seed_one]), DZC)
     );
     assert_eq!(
         neon_fpscr64(0xffbb, 0x2501, 0, pack32([0x8000_0000, one])),
-        (pack32([inf | 0x8000_0000, one]), DZC)
+        (pack32([inf | 0x8000_0000, seed_one]), DZC)
     );
     assert_eq!(
         neon_fpscr64(0xffbb, 0x2501, 0, pack32([sub_min, one])),
-        (pack32([inf, one]), IDC | DZC)
+        (pack32([inf, seed_one]), IDC | DZC)
     );
     assert_eq!(
         neon_fpscr64(0xffbb, 0x2501, 0, pack32([sub_min | 0x8000_0000, one])),
-        (pack32([inf | 0x8000_0000, one]), IDC | DZC)
+        (pack32([inf | 0x8000_0000, seed_one]), IDC | DZC)
     );
-    // 1/2^127 is tiny: flushed to zero with UFC and no IXC. 1/2^126 is exactly the
-    // minimum normal: no flags. 1/inf is zero, exact.
+    // At |x| >= 2^126 the seed is below the minimum normal: flushed
+    // to zero with UFC and no IXC. 1/inf is zero, exact.
     assert_eq!(
         neon_fpscr64(0xffbb, 0x2501, 0, pack32([0x7f00_0000, one])),
-        (pack32([0, one]), UFC)
+        (pack32([0, seed_one]), UFC)
     );
     assert_eq!(
         neon_fpscr64(0xffbb, 0x2501, 0, pack32([0x7e80_0000, one])),
-        (pack32([0x0080_0000, one]), 0)
+        (pack32([0, seed_one]), UFC)
     );
     assert_eq!(
         neon_fpscr64(0xffbb, 0x2501, 0, pack32([inf, one])),
-        (pack32([0, one]), 0)
+        (pack32([0, seed_one]), 0)
     );
-    // 1/3 is inexact; 1/2 is exact. A signaling NaN raises IOC; a quiet NaN does not.
-    assert_eq!(neon_fpscr64(0xffbb, 0x2501, 0, pack32([three, one])).1, IXC);
+    // The estimate raises no IXC, however inexact the seed. A
+    // signaling NaN raises IOC; a quiet NaN does not.
+    assert_eq!(neon_fpscr64(0xffbb, 0x2501, 0, pack32([three, one])).1, 0);
     assert_eq!(
         neon_fpscr64(0xffbb, 0x2501, 0, pack32([three | 0x8000_0000, one])).1,
-        IXC
+        0
     );
     assert_eq!(neon_fpscr64(0xffbb, 0x2501, 0, pack32([two, one])).1, 0);
     let (r, flags) = neon_fpscr64(0xffbb, 0x2501, 0, pack32([0x7f80_0001, one]));
@@ -2059,19 +2061,19 @@ fn neon_ftz_recip_estimates() {
     // vrsqrte.f32 d2, d1 (0xffbb, 0x2581)
     assert_eq!(
         neon_fpscr64(0xffbb, 0x2581, 0, pack32([four, one])),
-        (pack32([0.5f32.to_bits(), one]), 0)
+        (pack32([0x3eff_8000, seed_one]), 0)
     );
     assert_eq!(
         neon_fpscr64(0xffbb, 0x2581, 0, pack32([one, one])),
-        (pack32([one, one]), 0)
+        (pack32([seed_one, seed_one]), 0)
     );
     assert_eq!(
         neon_fpscr64(0xffbb, 0x2581, 0, pack32([0, one])),
-        (pack32([inf, one]), DZC)
+        (pack32([inf, seed_one]), DZC)
     );
     assert_eq!(
         neon_fpscr64(0xffbb, 0x2581, 0, pack32([sub_min, one])),
-        (pack32([inf, one]), IDC | DZC)
+        (pack32([inf, seed_one]), IDC | DZC)
     );
     // sqrt of a negative is a NaN (IOC); sqrt(-0) is -0, so 1/-0 is -inf (DZC, no IOC).
     let (r, flags) = neon_fpscr64(0xffbb, 0x2581, 0, pack32([four | 0x8000_0000, one]));
@@ -2079,13 +2081,12 @@ fn neon_ftz_recip_estimates() {
     assert_eq!(flags, IOC);
     assert_eq!(
         neon_fpscr64(0xffbb, 0x2581, 0, pack32([0x8000_0000, one])),
-        (pack32([inf | 0x8000_0000, one]), DZC)
+        (pack32([inf | 0x8000_0000, seed_one]), DZC)
     );
-    // 1/sqrt(x) is exact exactly for powers of four: 2 and 8 are inexact, 4 and 16
-    // and 1/4 are exact. It can never underflow, so no UFC anywhere here.
-    assert_eq!(neon_fpscr64(0xffbb, 0x2581, 0, pack32([two, one])).1, IXC);
-    assert_eq!(neon_fpscr64(0xffbb, 0x2581, 0, pack32([8.0f32.to_bits(), one])).1, IXC);
-    assert_eq!(neon_fpscr64(0xffbb, 0x2581, 0, pack32([three, one])).1, IXC);
+    // No IXC and no UFC anywhere here: the seed is never tiny.
+    assert_eq!(neon_fpscr64(0xffbb, 0x2581, 0, pack32([two, one])).1, 0);
+    assert_eq!(neon_fpscr64(0xffbb, 0x2581, 0, pack32([8.0f32.to_bits(), one])).1, 0);
+    assert_eq!(neon_fpscr64(0xffbb, 0x2581, 0, pack32([three, one])).1, 0);
     assert_eq!(neon_fpscr64(0xffbb, 0x2581, 0, pack32([four, one])).1, 0);
     assert_eq!(neon_fpscr64(0xffbb, 0x2581, 0, pack32([16.0f32.to_bits(), one])).1, 0);
     assert_eq!(neon_fpscr64(0xffbb, 0x2581, 0, pack32([0.25f32.to_bits(), one])).1, 0);
@@ -2093,6 +2094,130 @@ fn neon_ftz_recip_estimates() {
     assert!(nan((r & 0xffff_ffff) as u32));
     assert_eq!(flags, IOC);
     assert_eq!(neon_fpscr64(0xffbb, 0x2581, 0, pack32([0x7fc0_0000, one])).1, 0);
+}
+
+#[test]
+fn neon_recip_estimate_seed() {
+    // The architected ~8-bit seed, not full precision: the estimate
+    // depends only on the top fraction bits, so 1.0 seeds 0.998046875
+    // and a Newton step is what refines it. No IXC/OFC is ever raised;
+    // UFC starts at |x| >= 2^126 (the seed itself is below 2^-126
+    // there). NaN results are the default NaN (DN forced). Values
+    // from the exact integer pseudocode (stage2-neonrecipest-sim.py);
+    // encodings cross-checked with clang -mcpu=cortex-a9.
+    const IOC: u32 = 1;
+    const DZC: u32 = 1 << 1;
+    const UFC: u32 = 1 << 3;
+    const IDC: u32 = 1 << 7;
+    let one = 1.0f32.to_bits();
+    // vrecpe.f32 d2, d1 (0xffbb, 0x2501)
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2501, 0, pack32([one, 2.0f32.to_bits()])),
+        (pack32([0x3f7f_8000, 0x3eff_8000]), 0)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2501, 0, pack32([3.0f32.to_bits(), 0.5f32.to_bits()])),
+        (pack32([0x3eaa_8000, 0x3fff_8000]), 0)
+    );
+    // Only the top eight fraction bits reach the seed.
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2501, 0, pack32([0x3f80_7fff, 0x3f80_8000])),
+        (pack32([0x3f7f_8000, 0x3f7e_8000]), 0)
+    );
+    // 2^126 seeds below the minimum normal: flushed, UFC, no IXC.
+    // Just below it the seed is a normal just above 2^-126.
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2501, 0, pack32([0x7e80_0000, 0xfe80_0000])),
+        (pack32([0, 0x8000_0000]), UFC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2501, 0, pack32([0x7e7f_ffff, one])).1,
+        0
+    );
+    // Smallest normal seeds near 2^126, no overflow; zero and the
+    // flushed subnormal give signed infinity with DZC (and IDC).
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2501, 0, pack32([0x0080_0000, one])),
+        (pack32([0x7e7f_8000, 0x3f7f_8000]), 0)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2501, 0, pack32([0x7f80_0001, 0xffc0_0000])),
+        (pack32([0x7fc0_0000, 0x7fc0_0000]), IOC)
+    );
+    // vrsqrte.f32 d2, d1 (0xffbb, 0x2581): exponent parity picks the
+    // scaled range, so 2.0 and 8.0 seed through the odd arm.
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2581, 0, pack32([one, 2.0f32.to_bits()])),
+        (pack32([0x3f7f_8000, 0x3f34_8000]), 0)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2581, 0, pack32([4.0f32.to_bits(), 16.0f32.to_bits()])),
+        (pack32([0x3eff_8000, 0x3e7f_8000]), 0)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2581, 0, pack32([3.0f32.to_bits(), 8.0f32.to_bits()])),
+        (pack32([0x3f13_8000, 0x3eb4_8000]), 0)
+    );
+    // Negative finite and -inf are the default NaN with IOC; -0 and a
+    // flushed negative subnormal are -inf with DZC (and IDC), no IOC.
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2581, 0, pack32([0xc080_0000, 0xff80_0000])),
+        (pack32([0x7fc0_0000, 0x7fc0_0000]), IOC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2581, 0, pack32([0x8000_0000, 0x8000_0001])),
+        (pack32([0xff80_0000, 0xff80_0000]), DZC | IDC)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2581, 0, pack32([0x7f80_0000, one])),
+        (pack32([0, 0x3f7f_8000]), 0)
+    );
+    // Unsigned forms share the seed core and raise no flags:
+    // vrecpe.u32 d2, d1 (0xffbb, 0x2401), vrsqrte.u32 (0xffbb, 0x2481).
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2401, 0, pack32([0x8000_0000, 0xc000_0000])),
+        (pack32([0xff80_0000, 0xaa80_0000]), 0)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2401, 0, pack32([0x7fff_ffff, 0xffff_ffff])),
+        (pack32([0xffff_ffff, 0x8000_0000]), 0)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2481, 0, pack32([0x4000_0000, 0x8000_0000])),
+        (pack32([0xff80_0000, 0xb480_0000]), 0)
+    );
+    assert_eq!(
+        neon_fpscr64(0xffbb, 0x2481, 0, pack32([0x3fff_ffff, 0xffff_ffff])),
+        (pack32([0xffff_ffff, 0x8000_0000]), 0)
+    );
+    // Quad forms: vrecpe.f32 q1, q0 (0xffbb, 0x2540) and
+    // vrecpe.u32 q1, q0 (0xffbb, 0x2440), all four lanes seeded.
+    assert_eq!(
+        neon_fpscr_q(
+            0xffbb,
+            0x2540,
+            pack32([one, 2.0f32.to_bits()]),
+            pack32([4.0f32.to_bits(), 0.5f32.to_bits()])
+        ),
+        (
+            pack32([0x3f7f_8000, 0x3eff_8000]),
+            pack32([0x3e7f_8000, 0x3fff_8000]),
+            0
+        )
+    );
+    assert_eq!(
+        neon_fpscr_q(
+            0xffbb,
+            0x2440,
+            pack32([0x8000_0000, 0]),
+            pack32([0xc000_0000, 0xffff_ffff])
+        ),
+        (
+            pack32([0xff80_0000, 0xffff_ffff]),
+            pack32([0xaa80_0000, 0x8000_0000]),
+            0
+        )
+    );
 }
 
 #[test]
@@ -7192,7 +7317,7 @@ fn fpscr_div_sqrt_rmode() {
     assert_eq!(neon(RP, 0x2501, pack32([three, one])), neon(0, 0x2501, pack32([three, one])));
     assert_eq!(neon(RM, 0x2581, pack32([three, one])), neon(0, 0x2581, pack32([three, one])));
     assert_eq!(neon(RZ, 0x2501, pack32([0x4000_0000, one])),
-        (pack32([0x3f00_0000, one]), 0));
+        (pack32([0x3eff_8000, 0x3f7f_8000]), 0));
 }
 
 #[test]

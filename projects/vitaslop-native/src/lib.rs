@@ -1492,7 +1492,7 @@ mod switch_tests {
 
     #[test]
     fn neon_reciprocal_estimate_and_step() {
-        // vrecpe/vrsqrte: full-precision 1/x and 1/sqrt(x). vrecps/vrsqrts: the NR refinement steps.
+        // vrecpe/vrsqrte: the architected ~8-bit seed. vrecps/vrsqrts: the NR refinement steps.
         let vrecpe = [
             0x41, 0xec, 0x10, 0x0b, 0xbb, 0xff, 0x00, 0x05, 0x51, 0xec, 0x10, 0x0b, 0x70, 0x47,
         ];
@@ -1509,21 +1509,10 @@ mod switch_tests {
         ];
         let (x0, x1) = (2.0f32, 4.0f32);
         let r = run1(&vrecpe, &[(0, x0.to_bits()), (1, x1.to_bits())]);
-        assert_eq!(
-            (r[0], r[1]),
-            ((1.0f32 / x0).to_bits(), (1.0f32 / x1).to_bits()),
-            "vrecpe.f32"
-        );
+        assert_eq!((r[0], r[1]), (0x3eff_8000, 0x3e7f_8000), "vrecpe.f32");
         let (q0, q1) = (4.0f32, 16.0f32);
         let r = run1(&vrsqrte, &[(0, q0.to_bits()), (1, q1.to_bits())]);
-        assert_eq!(
-            (r[0], r[1]),
-            (
-                (1.0f32 / q0.sqrt()).to_bits(),
-                (1.0f32 / q1.sqrt()).to_bits()
-            ),
-            "vrsqrte.f32"
-        );
+        assert_eq!((r[0], r[1]), (0x3eff_8000, 0x3e7f_8000), "vrsqrte.f32");
         // vrecps d0,d0,d1 = 2 - a*b (per lane).
         let (a0, a1, b0, b1) = (3.0f32, 2.0f32, 0.5f32, 0.25f32);
         let ins = [

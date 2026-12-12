@@ -5373,8 +5373,19 @@ fn lower_neon(op: NeonOp, dt: SIMDDataType, ops: &[Operand]) -> Option<NeonStmt>
         VREV16 => NeonStmt::Rev { esize: ty.bits, container: 16, dst: r(0)?, src: r(1)? },
         VREV32 => NeonStmt::Rev { esize: ty.bits, container: 32, dst: r(0)?, src: r(1)? },
         VREV64 => NeonStmt::Rev { esize: ty.bits, container: 64, dst: r(0)?, src: r(1)? },
-        VRECPE => NeonStmt::ReciprocalEstimate { sqrt: false, dst: r(0)?, src: r(1)? },
-        VRSQRTE => NeonStmt::ReciprocalEstimate { sqrt: true, dst: r(0)?, src: r(1)? },
+        // Only the f32 and u32 forms exist on this core; anything else
+        // the decoder names (f16) stays unlowered.
+        VRECPE | VRSQRTE => {
+            if ty.bits != 32 || (!ty.float && ty.signed) {
+                return None;
+            }
+            NeonStmt::ReciprocalEstimate {
+                sqrt: op == VRSQRTE,
+                unsigned: !ty.float,
+                dst: r(0)?,
+                src: r(1)?,
+            }
+        }
         VRECPS => NeonStmt::RecipStep { sqrt: false, dst: r(0)?, a: r(1)?, b: r(2)? },
         VRSQRTS => NeonStmt::RecipStep { sqrt: true, dst: r(0)?, a: r(1)?, b: r(2)? },
         // The permutes read and write both register operands (ops[0], ops[1]).

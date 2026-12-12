@@ -190,12 +190,10 @@ pub enum NeonStmt {
     /// (`vmul`/`vmla`/`vmls` by scalar). `acc` enables the accumulate; `sub` picks its sign. `ty`
     /// gives the element size (16 or 32) and float-ness, which also drives how the lane is extracted.
     MulScalar { ty: NeonType, dst: NeonReg, a: NeonReg, src: u8, lane: u8, acc: bool, sub: bool },
-    /// Reciprocal (`sqrt = false`) or reciprocal-square-root (`sqrt = true`) of each f32 lane
-    /// (`vrecpe`/`vrsqrte`). Computed to full f32 precision (`1/x` / `1/sqrt(x)`) rather than
-    /// NEON's ~8-bit table seed: the Newton-Raphson steps that accompany it converge to this same
-    /// value, and code consuming the estimate directly only gains accuracy. Deterministic across
-    /// our backends (the conformance requirement); not bit-identical to Cortex-A9 hardware.
-    ReciprocalEstimate { sqrt: bool, dst: NeonReg, src: NeonReg },
+    /// Reciprocal (`sqrt = false`) or reciprocal-square-root (`sqrt = true`) estimate of each
+    /// 32-bit lane (`vrecpe`/`vrsqrte`), f32 or u32 (`unsigned`). The architected ~8-bit seed:
+    /// only the top significand bits reach it, and the Newton-Raphson steps refine from there.
+    ReciprocalEstimate { sqrt: bool, unsigned: bool, dst: NeonReg, src: NeonReg },
     /// Newton-Raphson refinement step, f32 (`vrecps`/`vrsqrts`): `2 - a*b` (`sqrt = false`) or
     /// `(3 - a*b) / 2` (`sqrt = true`). Non-fused, matching the two-rounding NEON definition.
     RecipStep { sqrt: bool, dst: NeonReg, a: NeonReg, b: NeonReg },
