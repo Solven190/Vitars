@@ -7196,6 +7196,345 @@ fn fpscr_div_sqrt_rmode() {
 }
 
 #[test]
+fn fpscr_mul_acc_rmode() {
+    // FPSCR.RMode (bits 23:22) for scalar multiply-accumulate
+    // (vmla/vmls/vnmla/vnmls, f32 and f64), DDI0406C: the
+    // product rounds first under its own sign, the accumulate
+    // step is FPAdd of the possibly negated accumulator and the
+    // possibly negated rounded product, and each step rounds
+    // per RMode with its own overflow threshold, IXC and UFC.
+    // A negation flips an already-rounded product, so RP/RM
+    // are never swapped for the subtract forms. The accumulate
+    // IOC test reads the directed product: a truncating
+    // overflow product is the maximum against an opposite
+    // infinity (no IOC), a ceil-magnitude one is an infinity
+    // (IOC) even when RN kept the maximum. An exact zero sum
+    // of opposite-sign terms is -0 under RM only. FZ flushes
+    // inputs first, a tiny product between the steps and a
+    // tiny exact sum after it (UFC, no IXC for the flushed
+    // step); DN canonicalizes NaN results in every mode; NEON
+    // multiply-accumulate stays RN under the standard FPSCR
+    // value. Expectations pre-computed with exact arithmetic
+    // (stage2-fpscr-rmodemac-sim.py).
+    const IOC: u32 = 1;
+    const OFC: u32 = 1 << 2;
+    const UFC: u32 = 1 << 3;
+    const IXC: u32 = 1 << 4;
+    const IDC: u32 = 1 << 7;
+    const DN: u32 = 1 << 25;
+    const FZ: u32 = 1 << 24;
+    const RP: u32 = 1 << 22;
+    const RM: u32 = 2 << 22;
+    const RZ: u32 = 3 << 22;
+    const FLAGS: u32 = IOC | (1 << 1) | OFC | UFC | IXC | IDC;
+    // vmsr fpscr, r1; vmla family.f32 s7, s0, s1; vmrs r0, fpscr.
+    // Form: 0 vmla, 1 vmls, 2 vnmla, 3 vnmls.
+    let mac32 = |seed: u32, form: usize, acc: u32, a: u32, b: u32| -> (u32, u32) {
+        let (hw1, hw2): (u16, u16) = match form {
+            0 => (0xee40, 0x3a20),
+            1 => (0xee40, 0x3a60),
+            2 => (0xee50, 0x3a60),
+            _ => (0xee50, 0x3a20),
+        };
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(7, f32::from_bits(acc));
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(7), vm.get_reg(0) & FLAGS)
+    };
+    // vmsr fpscr, r1; vmla family.f64 d2, d0, d1; vmrs r0, fpscr.
+    let mac64 = |seed: u32, form: usize, acc: u64, a: u64, b: u64| -> (u64, u32) {
+        let (hw1, hw2): (u16, u16) = match form {
+            0 => (0xee00, 0x2b01),
+            1 => (0xee00, 0x2b41),
+            2 => (0xee10, 0x2b41),
+            _ => (0xee10, 0x2b01),
+        };
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        for (n, w) in [
+            a as u32,
+            (a >> 32) as u32,
+            b as u32,
+            (b >> 32) as u32,
+            acc as u32,
+            (acc >> 32) as u32,
+        ]
+        .iter()
+        .enumerate()
+        {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        (
+            u64::from(vm.get_s_bits(4)) | (u64::from(vm.get_s_bits(5)) << 32),
+            vm.get_reg(0) & FLAGS,
+        )
+    };
+    let one = 0x3f80_0000u32;
+    let max = 0x7f7f_ffffu32;
+    let inf = 0x7f80_0000u32;
+    let sign = 0x8000_0000u32;
+    let tie = 0x3f80_0800u32; // 1 + 2^-12; squared ties half an ulp up
+    // Controls: exact steps and RN are unchanged in every mode.
+    assert_eq!(mac32(RP, 0, one, one, one), (0x4000_0000, 0));
+    assert_eq!(mac32(RP, 1, one, one, one), (0, 0));
+    assert_eq!(mac32(0, 0, 0, tie, tie), (0x3f80_1000, IXC)); // RN product tie
+    // Product step: RP steps the positive product up before the
+    // accumulate step, and the subtract forms negate that
+    // rounded product (bf80_1001, not the bf80_1000 rounding
+    // the negated exact product toward +inf would give).
+    assert_eq!(mac32(RP, 0, 0, tie, tie), (0x3f80_1001, IXC));
+    assert_eq!(mac32(RM, 0, 0, tie, tie), (0x3f80_1000, IXC));
+    assert_eq!(mac32(RZ, 0, 0, tie, tie), (0x3f80_1000, IXC));
+    assert_eq!(mac32(RP, 1, 0, tie, tie), (0xbf80_1001, IXC));
+    assert_eq!(mac32(RM, 1, 0, tie, tie), (0xbf80_1000, IXC));
+    assert_eq!(mac32(RP, 2, 0, tie, tie), (0xbf80_1001, IXC));
+    assert_eq!(mac32(RM, 2, 0, tie, tie), (0xbf80_1000, IXC));
+    assert_eq!(mac32(RP, 3, 0, tie, tie), (0x3f80_1001, IXC));
+    assert_eq!(mac32(RZ, 3, 0, tie, tie), (0x3f80_1000, IXC));
+    // Accumulate step: 1 + 2^-24 ties; vnmla is -1 - 2^-24.
+    assert_eq!(mac32(RP, 0, one, one, 0x3380_0000), (one + 1, IXC));
+    assert_eq!(mac32(RM, 0, one, one, 0x3380_0000), (one, IXC));
+    assert_eq!(mac32(RZ, 0, one, one, 0x3380_0000), (one, IXC));
+    assert_eq!(mac32(RP, 2, one, one, 0x3380_0000), (one | sign, IXC));
+    assert_eq!(mac32(RM, 2, one, one, 0x3380_0000), ((one + 1) | sign, IXC));
+    assert_eq!(mac32(RP, 1, one, one, 0x3380_0000), (0x3f7f_ffff, 0)); // exact
+    // Both steps inexact: the directed product feeds the sum,
+    // and for vnmla the two roundings pull opposite ways.
+    assert_eq!(mac32(RP, 0, one, tie, tie), (0x4000_0801, IXC));
+    assert_eq!(mac32(RM, 0, one, tie, tie), (0x4000_0800, IXC));
+    assert_eq!(mac32(RP, 2, one, tie, tie), (0xc000_0800, IXC));
+    assert_eq!(mac32(RM, 2, one, tie, tie), (0xc000_0800, IXC));
+    // Product overflow: (max - 1 ulp) * (1 + 2^-23) is past the
+    // midpoint above the maximum. Truncating modes give the
+    // maximum with IXC only, and against an opposite infinity
+    // that maximum does not signal IOC; RN/RP give infinity
+    // with OFC|IXC and do signal.
+    assert_eq!(mac32(0, 0, 0, max - 1, one + 1), (inf, OFC | IXC));
+    assert_eq!(mac32(RP, 0, 0, max - 1, one + 1), (inf, OFC | IXC));
+    assert_eq!(mac32(RM, 0, 0, max - 1, one + 1), (max, IXC));
+    assert_eq!(mac32(RZ, 0, 0, max - 1, one + 1), (max, IXC));
+    let (r, flags) = mac32(RP, 0, inf | sign, max - 1, one + 1);
+    assert!((r & 0x7fff_ffff) > inf); // NaN class; payload is wasm's at DN=0
+    assert_eq!(flags, IOC | OFC | IXC);
+    assert_eq!(mac32(RM, 0, inf | sign, max - 1, one + 1), (inf | sign, IXC));
+    assert_eq!(mac32(RZ, 1, inf, max - 1, one + 1), (inf, IXC));
+    let (r, flags) = mac32(RP, 1, inf, max - 1, one + 1);
+    assert!((r & 0x7fff_ffff) > inf);
+    assert_eq!(flags, IOC | OFC | IXC);
+    // Just above the maximum (max + 0.26 ulp): only the
+    // ceil-magnitude mode overflows, and only it signals
+    // against the opposite infinity.
+    assert_eq!(mac32(RP, 0, 0, 0x5f41_4c34, 0x5fa9_855b), (inf, OFC | IXC));
+    assert_eq!(mac32(RM, 0, 0, 0x5f41_4c34, 0x5fa9_855b), (max, IXC));
+    let (r, flags) = mac32(RP, 0, inf | sign, 0x5f41_4c34, 0x5fa9_855b);
+    assert!((r & 0x7fff_ffff) > inf);
+    assert_eq!(flags, IOC | OFC | IXC);
+    assert_eq!(mac32(0, 0, inf | sign, 0x5f41_4c34, 0x5fa9_855b), (inf | sign, IXC));
+    // Accumulate overflow: maximum plus a quarter/half/full
+    // ulp of the maximum (exact products).
+    assert_eq!(mac32(RP, 0, max, one, 0x7280_0000), (inf, OFC | IXC));
+    assert_eq!(mac32(RM, 0, max, one, 0x7280_0000), (max, IXC));
+    assert_eq!(mac32(0, 0, max, one, 0x7300_0000), (inf, OFC | IXC)); // midpoint
+    assert_eq!(mac32(RZ, 0, max, one, 0x7300_0000), (max, IXC));
+    assert_eq!(mac32(RZ, 0, max, one, 0x7380_0000), (max, OFC | IXC)); // next grid
+    assert_eq!(mac32(RP, 0, max, one, 0x7380_0000), (inf, OFC | IXC));
+    // Both steps overflow: truncating product is the maximum,
+    // then maximum + maximum overflows the accumulate step.
+    assert_eq!(mac32(RZ, 0, max, max - 1, one + 1), (max, OFC | IXC));
+    assert_eq!(mac32(RP, 0, max, max - 1, one + 1), (inf, OFC | IXC));
+    // Tiny products: UFC|IXC in every mode, including a
+    // ceil-magnitude step to the minimum normal and a
+    // truncating step to a signed zero; the directed product
+    // then feeds the accumulate step (1 + tiny steps under RP).
+    assert_eq!(mac32(RP, 0, 0, 0x0080_0000, 0x3f7f_ffff), (0x0080_0000, UFC | IXC));
+    assert_eq!(mac32(RM, 0, 0, 0x0080_0000, 0x3f7f_ffff), (0x007f_ffff, UFC | IXC));
+    assert_eq!(mac32(RP, 0, one, 0x0080_0000, 0x3f7f_ffff), (one + 1, UFC | IXC));
+    assert_eq!(mac32(RM, 0, one, 0x0080_0000, 0x3f7f_ffff), (one, UFC | IXC));
+    assert_eq!(mac32(RP, 0, 0, 1, 0x3f7f_ffff), (1, UFC | IXC));
+    assert_eq!(mac32(RM, 0, 0, 1, 0x3f7f_ffff), (0, UFC | IXC));
+    assert_eq!(mac32(RP, 0, 0, 3, 0x3f00_0000), (2, UFC | IXC)); // subnormal tie
+    assert_eq!(mac32(RZ, 0, 0, 3, 0x3f00_0000), (1, UFC | IXC));
+    // Exact zero sums: opposite-sign terms give -0 under RM
+    // only, same-sign zeros keep their sign in every mode.
+    assert_eq!(mac32(RM, 1, one, one, one), (sign, 0)); // 1 - 1
+    assert_eq!(mac32(RP, 1, one, one, one), (0, 0));
+    assert_eq!(mac32(RM, 3, one, one, one), (sign, 0)); // -1 + 1
+    assert_eq!(mac32(RZ, 3, one, one, one), (0, 0));
+    assert_eq!(mac32(RM, 0, sign, 0, one), (sign, 0)); // -0 + +0
+    assert_eq!(mac32(RP, 0, sign, 0, one), (0, 0));
+    assert_eq!(mac32(RM, 2, 0, 0, one), (sign, 0)); // -0 + -0
+    assert_eq!(mac32(RP, 2, 0, 0, one), (sign, 0));
+    assert_eq!(mac32(RM, 1, sign, 0, one), (sign, 0)); // -0 + -0
+    // FZ composes in both steps: subnormal inputs flush
+    // (IDC), a tiny product flushes between the steps and a
+    // tiny exact sum after it (UFC, no IXC), in every mode.
+    assert_eq!(mac32(FZ | RP, 0, 0, 0x0080_0000, 0x3f00_0000), (0, UFC));
+    assert_eq!(mac32(FZ | RM, 0, 0, 0x0080_0000, 0x3f7f_ffff), (0, UFC));
+    assert_eq!(mac32(FZ | RP, 0, 1, one, one), (one, IDC)); // subnormal acc
+    assert_eq!(mac32(FZ | RM, 0, 0, 1, one), (0, IDC)); // subnormal factor
+    assert_eq!(mac32(FZ | RP, 0, 0x0080_0000, 0x8080_0001, one), (sign, UFC));
+    assert_eq!(mac32(FZ | RM, 3, 0, 0x0080_0000, 0x3f00_0000), (sign, UFC));
+    assert_eq!(mac32(FZ | RP, 3, 0, 0x0080_0000, 0x3f00_0000), (0, UFC));
+    assert_eq!(mac32(FZ | RP, 2, 0, 0x0080_0000, 0x3f00_0000), (sign, UFC));
+    // Infinity and NaN operands ignore RMode; DN
+    // canonicalizes the NaN result; the product step still
+    // raises IXC against a quiet-NaN accumulator.
+    assert_eq!(mac32(RZ, 0, one, inf, 0x4000_0000), (inf, 0));
+    assert_eq!(mac32(RP, 0, inf, one, inf), (inf, 0));
+    assert_eq!(mac32(DN | RP, 0, one, 0, inf), (0x7fc0_0000, IOC));
+    assert_eq!(mac32(DN | RZ, 0, 0x7f80_0001, one, one), (0x7fc0_0000, IOC));
+    assert_eq!(mac32(RP, 0, 0x7fc0_0001, tie, tie).1, IXC);
+    let (r, flags) = mac32(RZ, 0, one, 0, inf);
+    assert!((r & 0x7fff_ffff) > inf);
+    assert_eq!(flags, IOC);
+    // Aliasing: the accumulator may be a product operand.
+    // vmla.f32 s0, s0, s1 (0xee00, 0x0a20); vmla.f32 s1, s0, s1
+    // is (0xee40, 0x0a20) with the result in s1.
+    let alias32 = |seed: u32, hw1: u16, hw2: u16, a: u32, b: u32| -> (u32, u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.set_s(1, f32::from_bits(b));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(0), vm.get_s_bits(1), vm.get_reg(0) & FLAGS)
+    };
+    assert_eq!(alias32(RP, 0xee00, 0x0a20, tie, tie), (0x4000_0c01, tie, IXC));
+    assert_eq!(alias32(RP, 0xee40, 0x0a20, tie, tie), (tie, 0x4000_0c01, IXC));
+
+    // Double precision: the same rules on the f64 grid.
+    let one64 = 0x3ff0_0000_0000_0000u64;
+    let max64 = 0x7fef_ffff_ffff_ffffu64;
+    let inf64 = 0x7ff0_0000_0000_0000u64;
+    let sign64 = 0x8000_0000_0000_0000u64;
+    // (1 + 2^-26)(1 + 2^-27) ties half an ulp above the even
+    // neighbour 1 + 3 * 2^-27.
+    let tie_a = 0x3ff0_0000_0400_0000u64;
+    let tie_b = 0x3ff0_0000_0200_0000u64;
+    assert_eq!(mac64(0, 0, 0, tie_a, tie_b), (0x3ff0_0000_0600_0000, IXC));
+    assert_eq!(mac64(RP, 0, 0, tie_a, tie_b), (0x3ff0_0000_0600_0001, IXC));
+    assert_eq!(mac64(RM, 0, 0, tie_a, tie_b), (0x3ff0_0000_0600_0000, IXC));
+    assert_eq!(mac64(RP, 1, 0, tie_a, tie_b), (0xbff0_0000_0600_0001, IXC));
+    assert_eq!(mac64(RP, 2, 0, tie_a, tie_b), (0xbff0_0000_0600_0001, IXC));
+    assert_eq!(mac64(RM, 3, 0, tie_a, tie_b), (0x3ff0_0000_0600_0000, IXC));
+    // Accumulate tie 1 + 2^-53, and both steps inexact.
+    assert_eq!(mac64(RP, 0, one64, one64, 0x3ca0_0000_0000_0000), (one64 + 1, IXC));
+    assert_eq!(mac64(RM, 0, one64, one64, 0x3ca0_0000_0000_0000), (one64, IXC));
+    assert_eq!(mac64(RM, 2, one64, one64, 0x3ca0_0000_0000_0000),
+        ((one64 + 1) | sign64, IXC));
+    assert_eq!(mac64(RP, 0, one64, tie_a, tie_b), (0x4000_0000_0300_0001, IXC));
+    assert_eq!(mac64(RM, 0, one64, tie_a, tie_b), (0x4000_0000_0300_0000, IXC));
+    // Product overflow against an opposite infinity, and
+    // accumulate overflow at the quarter/midpoint ulp.
+    let (r, flags) = mac64(RP, 0, inf64 | sign64, max64 - 1, one64 + 1);
+    assert!((r & 0x7fff_ffff_ffff_ffff) > inf64);
+    assert_eq!(flags, IOC | OFC | IXC);
+    assert_eq!(mac64(RM, 0, inf64 | sign64, max64 - 1, one64 + 1), (inf64 | sign64, IXC));
+    assert_eq!(mac64(RP, 0, max64, one64, 0x7c80_0000_0000_0000), (inf64, OFC | IXC));
+    assert_eq!(mac64(RM, 0, max64, one64, 0x7c80_0000_0000_0000), (max64, IXC));
+    assert_eq!(mac64(RZ, 0, max64, one64, 0x7c90_0000_0000_0000), (max64, IXC));
+    // Tiny products, both-subnormal included: a
+    // ceil-magnitude mode steps up to the minimum subnormal
+    // (negated after rounding for vnmla), truncating modes
+    // keep the signed zero; UFC|IXC in every mode.
+    assert_eq!(mac64(RP, 0, 0, 1, 1), (1, UFC | IXC));
+    assert_eq!(mac64(RM, 0, 0, 1, 1), (0, UFC | IXC));
+    assert_eq!(mac64(RP, 2, 0, 1, 1), (sign64 | 1, UFC | IXC));
+    assert_eq!(mac64(RZ, 2, 0, 1, 1), (sign64, UFC | IXC));
+    assert_eq!(mac64(RP, 0, one64, 1, 1), (one64 + 1, UFC | IXC));
+    assert_eq!(mac64(RM, 0, 0, 0x0010_0000_0000_0000, 0x3fef_ffff_ffff_ffff),
+        (0x000f_ffff_ffff_ffff, UFC | IXC));
+    // Exact zero sign and FZ composition, as in f32.
+    assert_eq!(mac64(RM, 1, one64, one64, one64), (sign64, 0));
+    assert_eq!(mac64(RP, 1, one64, one64, one64), (0, 0));
+    assert_eq!(mac64(FZ | RP, 0, 0, 0x0010_0000_0000_0000, 0x3fe0_0000_0000_0000),
+        (0, UFC));
+    assert_eq!(mac64(FZ | RM, 0, 0x0010_0000_0000_0000, 0x8010_0000_0000_0001, one64),
+        (sign64, UFC));
+    assert_eq!(mac64(DN | RP, 0, one64, 0, inf64), (0x7ff8_0000_0000_0000, IOC));
+    // Aliasing vmla.f64 d0, d0, d1 (0xee00, 0x0b01).
+    let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xee00, 0x0b01, 0xeef1, 0x0a10, 0x4770]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+    let abi = HostAbi::default();
+    let mut vm =
+        Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    vm.set_reg(1, RP);
+    for (n, w) in [tie_a as u32, (tie_a >> 32) as u32, tie_b as u32, (tie_b >> 32) as u32]
+        .iter()
+        .enumerate()
+    {
+        vm.set_s(n as u8, f32::from_bits(*w));
+    }
+    vm.call(BASE).expect("run");
+    assert_eq!(
+        u64::from(vm.get_s_bits(0)) | (u64::from(vm.get_s_bits(1)) << 32),
+        0x4000_0000_0500_0001
+    );
+    assert_eq!(vm.get_reg(0) & FLAGS, IXC);
+    // NEON vmla.f32 d2, d0, d1 (0xef00, 0x2d11) stays RN
+    // under a seeded RMode, lanes bit-identical to RN.
+    let neon = |seed: u32, acc: u64, a: u64, b: u64| -> (u64, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xef00, 0x2d11, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        for (n, w) in [
+            a as u32,
+            (a >> 32) as u32,
+            b as u32,
+            (b >> 32) as u32,
+            acc as u32,
+            (acc >> 32) as u32,
+        ]
+        .iter()
+        .enumerate()
+        {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        (
+            u64::from(vm.get_s_bits(4)) | (u64::from(vm.get_s_bits(5)) << 32),
+            vm.get_reg(0) & FLAGS,
+        )
+    };
+    assert_eq!(
+        neon(RP, pack32([0, one]), pack32([tie, one]), pack32([tie, 0x3380_0000])),
+        (pack32([0x3f80_1000, one]), IXC)
+    );
+    assert_eq!(
+        neon(RM, pack32([0, one]), pack32([tie, one]), pack32([tie, 0x3380_0000])),
+        (pack32([0x3f80_1000, one]), IXC)
+    );
+}
+
+#[test]
 fn fpscr_flush_to_zero_convert() {
     const IOC: u32 = 1;
     const OFC: u32 = 1 << 2;

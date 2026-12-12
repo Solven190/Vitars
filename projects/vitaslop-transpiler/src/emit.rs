@@ -2353,7 +2353,10 @@ const L_FZ_TINY_ACC: u32 = L_I32_COUNT + 3;
 /// judge inexactness against the unrounded input (the rounded value is
 /// integral, so comparing it against itself would never be inexact).
 /// Its own local because the flag call reads it after the rounding
-/// step overwrote the source register.
+/// step overwrote the source register. A multiply-accumulate stages
+/// its directed product addend here instead (the two uses never
+/// overlap in one instruction), so the accumulate-step predicates
+/// and the store read the rounded product, not the RN one.
 const L_RND_S0: u32 = L_I32_COUNT + 4;
 /// i64 scratch, used to split/merge a double register across its two aliased
 /// single-register halves. Index follows the i32 locals.
@@ -6223,10 +6226,10 @@ fn emit_dn_bit(f: &mut Body) {
 // (bits 23:22) in both AHP modes, as FPSingleToHalf specifies; the
 // NEON narrowing stays round-to-nearest-even under the standard
 // FPSCR value. FPSCR.RMode in scalar `vadd`/`vsub`,
-// `vmul`/`vnmul` and `vdiv`/`vsqrt` is modelled (see
-// `emit_addsub_rmode_ofc`, `emit_mul_rmode_ofc` and
-// `emit_div_rmode_ofc`); in the remaining scalar arithmetic
-// (multiply-accumulate and the f64-to-f32 narrowing) it is
+// `vmul`/`vnmul`, `vdiv`/`vsqrt` and multiply-accumulate is
+// modelled (see `emit_addsub_rmode_ofc`, `emit_mul_rmode_ofc`,
+// `emit_div_rmode_ofc` and `emit_mul_acc_flags32`); in the
+// remaining scalar arithmetic (the f64-to-f32 narrowing) it is
 // still a pre-existing residual.
 
 /// Push FPSCR.AHP as 0/1.
@@ -6906,7 +6909,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
                 f.instruction(&W::LocalGet(L_T0));
                 f.instruction(&W::I32Add);
                 emit_rmode_is(f, 2);
-                emit_addsub_result_mag_eq(f, sub, *rn, *rm, false, 0);
+                emit_addsub_result_mag_eq(f, AddSubOps::regs(sub, *rn, *rm), false, 0);
                 f.instruction(&W::I32And);
                 emit_sign_diff32(f, *rn, *rm);
                 if sub {
@@ -6942,25 +6945,16 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             // so its original bits are never needed again.
             emit_fz_flush_s32(f, *rd, None);
             emit_mul_acc_flags32(f, *rd, *rn, *rm, *sub, *neg);
-            // rd = (-rd if neg else rd) +/- (rn * rm), non-fused. The
-            // product flushes between the steps when the flag call set
-            // `L_FZ_TINY`: the selected zero takes the product's sign.
-            get_s_f32(f, *rd);
-            if *neg {
-                f.instruction(&W::F32Neg);
-            }
-            f.instruction(&W::F32Const(0.0f32.into()));
-            get_s_f32(f, *rn);
-            get_s_f32(f, *rm);
-            f.instruction(&W::F32Mul);
-            f.instruction(&W::F32Copysign);
-            get_s_f32(f, *rn);
-            get_s_f32(f, *rm);
-            f.instruction(&W::F32Mul);
-            f.instruction(&W::LocalGet(L_FZ_TINY));
+            // Directed accumulate: staged addend, delta in `L_T0`,
+            // RM exact-zero select; operands read before `rd`.
+            f.instruction(&W::I32Const(0x8000_0000u32 as i32));
+            emit_addsub_rn_result(f, AddSubOps::mac(*rd, *neg), false);
+            f.instruction(&W::I32ReinterpretF32);
+            f.instruction(&W::LocalGet(L_T0));
+            f.instruction(&W::I32Add);
+            emit_mul_acc_zero_sign(f, *rd, *neg, false);
             f.instruction(&W::Select);
-            f.instruction(if *sub { &W::F32Sub } else { &W::F32Add });
-            set_s_f32(f, *rd);
+            f.instruction(&W::GlobalSet(abi::vfp_s_global(*rd)));
             emit_fz_flush_result_s32(f, *rd, L_FZ_TINY_ACC);
             emit_dn_canonicalize_s32(f, *rd);
             emit_fz_restore_s32_pair(f, *rn, *rm, *rd);
@@ -7181,7 +7175,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
                 f.instruction(&W::LocalGet(L_D64));
                 f.instruction(&W::I64Add);
                 emit_rmode_is(f, 2);
-                emit_addsub_result_mag_eq(f, sub, *rn, *rm, true, 0);
+                emit_addsub_result_mag_eq(f, AddSubOps::regs(sub, *rn, *rm), true, 0);
                 f.instruction(&W::I32And);
                 emit_sign_diff64(f, *rn, *rm);
                 if sub {
@@ -7216,22 +7210,16 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             // The accumulator flushes in place (see `MulAcc32`).
             emit_fz_flush_d64(f, *rd, None);
             emit_mul_acc_flags64(f, *rd, *rn, *rm, *sub, *neg);
-            get_d_f64(f, *rd);
-            if *neg {
-                f.instruction(&W::F64Neg);
-            }
-            f.instruction(&W::F64Const(0.0f64.into()));
-            get_d_f64(f, *rn);
-            get_d_f64(f, *rm);
-            f.instruction(&W::F64Mul);
-            f.instruction(&W::F64Copysign);
-            get_d_f64(f, *rn);
-            get_d_f64(f, *rm);
-            f.instruction(&W::F64Mul);
-            f.instruction(&W::LocalGet(L_FZ_TINY));
+            // Directed accumulate: staged addend, delta in `L_D64`
+            // consumed before `set_d_bits` reuses that local.
+            f.instruction(&W::I64Const(0x8000_0000_0000_0000u64 as i64));
+            emit_addsub_rn_result(f, AddSubOps::mac(*rd, *neg), true);
+            f.instruction(&W::I64ReinterpretF64);
+            f.instruction(&W::LocalGet(L_D64));
+            f.instruction(&W::I64Add);
+            emit_mul_acc_zero_sign(f, *rd, *neg, true);
             f.instruction(&W::Select);
-            f.instruction(if *sub { &W::F64Sub } else { &W::F64Add });
-            set_d_f64(f, *rd);
+            set_d_bits(f, *rd);
             emit_fz_flush_result_d64(f, *rd, L_FZ_TINY_ACC);
             emit_dn_canonicalize_d64(f, *rd);
             emit_fz_restore_d64_pair(f, *rn, *rm, *rd);
@@ -7875,12 +7863,6 @@ fn emit_mul_inexact32(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::I32And);
 }
 
-/// Raise FPSCR.IXC when a finite f32 product is inexact.
-fn emit_mul_ixc32(f: &mut Body, rn: u8, rm: u8) {
-    emit_mul_inexact32(f, rn, rm);
-    emit_ixc_or(f);
-}
-
 /// Push whether the exact f32 product is tiny: below the minimum normal.
 /// The f64 product of two f32 operands is exact.
 fn emit_mul_tiny32(f: &mut Body, rn: u8, rm: u8) {
@@ -8108,12 +8090,6 @@ fn emit_mul_inexact64(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::I32And);
 }
 
-/// Raise FPSCR.IXC when a finite f64 product is inexact.
-fn emit_mul_ixc64(f: &mut Body, rn: u8, rm: u8) {
-    emit_mul_inexact64(f, rn, rm);
-    emit_ixc_or(f);
-}
-
 /// Push the exponent of an f64 operand rescaled to a significand in
 /// [1, 2): the field less the bias, or lower for a subnormal mantissa.
 /// The operand is D`n`, or the i64 scratch local for `None` (a computed
@@ -8208,52 +8184,180 @@ fn emit_mul_ufc64(f: &mut Body, rn: u8, rm: u8) {
     emit_cumulative_or(f, 3);
 }
 
-/// Push one scalar add/subtract operand as f64, promoting an f32 operand
-/// and negating the second operand for subtraction.
-fn emit_addsub_operand64(f: &mut Body, first: bool, sub: bool, rn: u8, rm: u8, double: bool) {
-    if double {
-        get_d_f64(f, if first { rn } else { rm });
-    } else {
-        get_s_f32(f, if first { rn } else { rm });
-        f.instruction(&W::F64PromoteF32);
+/// The second effective operand of a scalar add/subtract step:
+/// a register, negated for `vsub`, or the directed product
+/// addend a multiply-accumulate staged in `L_RND_S0`/`L_RND_D0`
+/// (already negated for the subtract forms, so the accumulate
+/// step is a plain `FPAdd`).
+#[derive(Clone, Copy)]
+enum AddSubSecond {
+    Reg { rm: u8, sub: bool },
+    Staged,
+}
+
+/// Effective operands of one add/subtract step: `vadd`/`vsub`
+/// via [`AddSubOps::regs`], multiply-accumulate accumulate via
+/// [`AddSubOps::mac`] (first operand negated for `vnmla`/`vnmls`).
+#[derive(Clone, Copy)]
+struct AddSubOps {
+    first: u8,
+    neg_first: bool,
+    second: AddSubSecond,
+}
+
+impl AddSubOps {
+    fn regs(sub: bool, rn: u8, rm: u8) -> Self {
+        AddSubOps {
+            first: rn,
+            neg_first: false,
+            second: AddSubSecond::Reg { rm, sub },
+        }
     }
-    if !first && sub {
-        f.instruction(&W::F64Neg);
+
+    fn mac(rd: u8, neg: bool) -> Self {
+        AddSubOps {
+            first: rd,
+            neg_first: neg,
+            second: AddSubSecond::Staged,
+        }
     }
 }
 
-/// Push the RN f64 sum (difference for `sub`) of the operands,
-/// promoting f32 operands first.
-fn emit_addsub_sum64(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
-    emit_addsub_operand64(f, true, sub, rn, rm, double);
-    emit_addsub_operand64(f, false, sub, rn, rm, double);
+/// Push one effective add/subtract operand in its native
+/// precision, negations applied.
+fn emit_addsub_operand(f: &mut Body, first: bool, ops: AddSubOps, double: bool) {
+    if first {
+        if double {
+            get_d_f64(f, ops.first);
+        } else {
+            get_s_f32(f, ops.first);
+        }
+        if ops.neg_first {
+            f.instruction(if double { &W::F64Neg } else { &W::F32Neg });
+        }
+    } else {
+        match ops.second {
+            AddSubSecond::Reg { rm, sub } => {
+                if double {
+                    get_d_f64(f, rm);
+                } else {
+                    get_s_f32(f, rm);
+                }
+                if sub {
+                    f.instruction(if double { &W::F64Neg } else { &W::F32Neg });
+                }
+            }
+            AddSubSecond::Staged => {
+                if double {
+                    f.instruction(&W::LocalGet(L_RND_D0));
+                    f.instruction(&W::F64ReinterpretI64);
+                } else {
+                    f.instruction(&W::LocalGet(L_RND_S0));
+                    f.instruction(&W::F32ReinterpretI32);
+                }
+            }
+        }
+    }
+}
+
+/// Push one scalar add/subtract operand as f64, promoting an f32
+/// operand and applying the effective negation after promotion,
+/// as the original register-only form did.
+fn emit_addsub_operand64(f: &mut Body, first: bool, ops: AddSubOps, double: bool) {
+    if first {
+        if double {
+            get_d_f64(f, ops.first);
+        } else {
+            get_s_f32(f, ops.first);
+            f.instruction(&W::F64PromoteF32);
+        }
+        if ops.neg_first {
+            f.instruction(&W::F64Neg);
+        }
+    } else {
+        match ops.second {
+            AddSubSecond::Reg { rm, sub } => {
+                if double {
+                    get_d_f64(f, rm);
+                } else {
+                    get_s_f32(f, rm);
+                    f.instruction(&W::F64PromoteF32);
+                }
+                if sub {
+                    f.instruction(&W::F64Neg);
+                }
+            }
+            AddSubSecond::Staged => {
+                emit_addsub_operand(f, false, ops, double);
+                if !double {
+                    f.instruction(&W::F64PromoteF32);
+                }
+            }
+        }
+    }
+}
+
+/// Push the RN sum of the effective operands in native precision.
+fn emit_addsub_rn_result(f: &mut Body, ops: AddSubOps, double: bool) {
+    emit_addsub_operand(f, true, ops, double);
+    emit_addsub_operand(f, false, ops, double);
+    f.instruction(if double { &W::F64Add } else { &W::F32Add });
+}
+
+/// Push whether both effective operands are finite.
+fn emit_addsub_finite(f: &mut Body, ops: AddSubOps, double: bool) {
+    if double {
+        emit_finite64(f, ops.first);
+    } else {
+        emit_finite32(f, ops.first);
+    }
+    match ops.second {
+        AddSubSecond::Reg { rm, .. } => {
+            if double {
+                emit_finite64(f, rm);
+            } else {
+                emit_finite32(f, rm);
+            }
+        }
+        AddSubSecond::Staged => {
+            if double {
+                f.instruction(&W::LocalGet(L_RND_D0));
+                f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+                f.instruction(&W::I64And);
+                f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+                f.instruction(&W::I64LtU);
+            } else {
+                f.instruction(&W::LocalGet(L_RND_S0));
+                f.instruction(&W::I32Const(0x7fff_ffff));
+                f.instruction(&W::I32And);
+                f.instruction(&W::I32Const(0x7f80_0000));
+                f.instruction(&W::I32LtU);
+            }
+        }
+    }
+    f.instruction(&W::I32And);
+}
+
+/// Push the RN f64 sum of the operands, promoting f32 operands
+/// first.
+fn emit_addsub_sum64(f: &mut Body, ops: AddSubOps, double: bool) {
+    emit_addsub_operand64(f, true, ops, double);
+    emit_addsub_operand64(f, false, ops, double);
     f.instruction(&W::F64Add);
 }
 
 /// Push whether both operands are finite and the rounded result is finite.
-fn emit_addsub_guard(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
-    if double {
-        emit_finite64(f, rn);
-        emit_finite64(f, rm);
-    } else {
-        emit_finite32(f, rn);
-        emit_finite32(f, rm);
-    }
-    f.instruction(&W::I32And);
+fn emit_addsub_guard(f: &mut Body, ops: AddSubOps, double: bool) {
+    emit_addsub_finite(f, ops, double);
     // The rounded result is finite.
+    emit_addsub_rn_result(f, ops, double);
     if double {
-        get_d_f64(f, rn);
-        get_d_f64(f, rm);
-        f.instruction(if sub { &W::F64Sub } else { &W::F64Add });
         f.instruction(&W::I64ReinterpretF64);
         f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
         f.instruction(&W::I64And);
         f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
         f.instruction(&W::I64LtU);
     } else {
-        get_s_f32(f, rn);
-        get_s_f32(f, rm);
-        f.instruction(if sub { &W::F32Sub } else { &W::F32Add });
         f.instruction(&W::I32ReinterpretF32);
         f.instruction(&W::I32Const(0x7fff_ffff));
         f.instruction(&W::I32And);
@@ -8270,13 +8374,11 @@ fn emit_addsub_guard(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
 fn emit_addsub_operand64_scaled(
     f: &mut Body,
     first: bool,
-    sub: bool,
-    rn: u8,
-    rm: u8,
+    ops: AddSubOps,
     double: bool,
     halve: bool,
 ) {
-    emit_addsub_operand64(f, first, sub, rn, rm, double);
+    emit_addsub_operand64(f, first, ops, double);
     if halve {
         f.instruction(&W::F64Const(0.5f64.into()));
         f.instruction(&W::F64Mul);
@@ -8284,9 +8386,9 @@ fn emit_addsub_operand64_scaled(
 }
 
 /// Push the f64 sum of the optionally halved operands.
-fn emit_addsub_sum64_scaled(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool, halve: bool) {
-    emit_addsub_operand64_scaled(f, true, sub, rn, rm, double, halve);
-    emit_addsub_operand64_scaled(f, false, sub, rn, rm, double, halve);
+fn emit_addsub_sum64_scaled(f: &mut Body, ops: AddSubOps, double: bool, halve: bool) {
+    emit_addsub_operand64_scaled(f, true, ops, double, halve);
+    emit_addsub_operand64_scaled(f, false, ops, double, halve);
     f.instruction(&W::F64Add);
 }
 
@@ -8294,12 +8396,12 @@ fn emit_addsub_sum64_scaled(f: &mut Body, sub: bool, rn: u8, rm: u8, double: boo
 /// f64 add/subtract operand. Ties, including equal infinities, keep
 /// the first operand as the larger; a NaN operand compares false
 /// and lands in the smaller slot, so the error term stays NaN.
-fn emit_addsub_operand64_ordered(f: &mut Body, big: bool, sub: bool, rn: u8, rm: u8) {
-    emit_addsub_operand64(f, big, sub, rn, rm, true);
-    emit_addsub_operand64(f, !big, sub, rn, rm, true);
-    emit_addsub_operand64(f, true, sub, rn, rm, true);
+fn emit_addsub_operand64_ordered(f: &mut Body, big: bool, ops: AddSubOps) {
+    emit_addsub_operand64(f, big, ops, true);
+    emit_addsub_operand64(f, !big, ops, true);
+    emit_addsub_operand64(f, true, ops, true);
     f.instruction(&W::F64Abs);
-    emit_addsub_operand64(f, false, sub, rn, rm, true);
+    emit_addsub_operand64(f, false, ops, true);
     f.instruction(&W::F64Abs);
     f.instruction(&W::F64Ge);
     f.instruction(&W::Select);
@@ -8321,25 +8423,25 @@ fn emit_addsub_operand64_ordered(f: &mut Body, big: bool, sub: bool, rn: u8, rm:
 /// The f32 and halved paths cannot overflow the intermediate (the
 /// f32 sum sits far inside f64 range, halved operands halve the
 /// bound) and keep the original operand order.
-fn emit_addsub_err64_scaled(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool, halve: bool) {
+fn emit_addsub_err64_scaled(f: &mut Body, ops: AddSubOps, double: bool, halve: bool) {
     macro_rules! push_operand {
         ($first:expr) => {{
             if double && !halve {
-                emit_addsub_operand64_ordered(f, $first, sub, rn, rm);
+                emit_addsub_operand64_ordered(f, $first, ops);
             } else {
-                emit_addsub_operand64_scaled(f, $first, sub, rn, rm, double, halve);
+                emit_addsub_operand64_scaled(f, $first, ops, double, halve);
             }
         }};
     }
     macro_rules! push_bb {
         () => {{
-            emit_addsub_sum64_scaled(f, sub, rn, rm, double, halve);
+            emit_addsub_sum64_scaled(f, ops, double, halve);
             push_operand!(true);
             f.instruction(&W::F64Sub);
         }};
     }
     push_operand!(true);
-    emit_addsub_sum64_scaled(f, sub, rn, rm, double, halve);
+    emit_addsub_sum64_scaled(f, ops, double, halve);
     push_bb!();
     f.instruction(&W::F64Sub);
     f.instruction(&W::F64Sub);
@@ -8351,16 +8453,14 @@ fn emit_addsub_err64_scaled(f: &mut Body, sub: bool, rn: u8, rm: u8, double: boo
 
 /// Push whether a finite scalar add/subtract result is inexact, via the
 /// TwoSum error term.
-fn emit_addsub_inexact(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
-    emit_addsub_err64_scaled(f, sub, rn, rm, double, false);
+fn emit_addsub_inexact(f: &mut Body, ops: AddSubOps, double: bool) {
+    emit_addsub_err64_scaled(f, ops, double, false);
     f.instruction(&W::F64Const(0.0f64.into()));
     f.instruction(&W::F64Ne);
     if !double {
         // The exact f64 sum can also round when narrowed to the f32 result.
-        emit_addsub_sum64(f, sub, rn, rm, double);
-        get_s_f32(f, rn);
-        get_s_f32(f, rm);
-        f.instruction(if sub { &W::F32Sub } else { &W::F32Add });
+        emit_addsub_sum64(f, ops, double);
+        emit_addsub_rn_result(f, ops, false);
         f.instruction(&W::F64PromoteF32);
         f.instruction(&W::F64Ne);
         f.instruction(&W::I32Or);
@@ -8372,24 +8472,15 @@ fn emit_addsub_inexact(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
 /// exact sum is representable or it is not), and an RN result of
 /// infinity is always inexact, including the truncating modes whose
 /// result is the maximum finite value.
-fn emit_addsub_ixc(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
-    if double {
-        emit_finite64(f, rn);
-        emit_finite64(f, rm);
-    } else {
-        emit_finite32(f, rn);
-        emit_finite32(f, rm);
-    }
-    f.instruction(&W::I32And);
+fn emit_addsub_ixc(f: &mut Body, ops: AddSubOps, double: bool) {
+    emit_addsub_finite(f, ops, double);
     emit_addsub_result_mag_eq(
         f,
-        sub,
-        rn,
-        rm,
+        ops,
         double,
         if double { 0x7ff0_0000_0000_0000 } else { 0x7f80_0000 },
     );
-    emit_addsub_inexact(f, sub, rn, rm, double);
+    emit_addsub_inexact(f, ops, double);
     f.instruction(&W::I32Or);
     f.instruction(&W::I32And);
     emit_ixc_or(f);
@@ -8397,8 +8488,8 @@ fn emit_addsub_ixc(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
 
 /// Push whether the exact f32 sum is tiny: its magnitude is below the
 /// minimum normal.
-fn emit_addsub_tiny32(f: &mut Body, sub: bool, rn: u8, rm: u8) {
-    emit_addsub_sum64(f, sub, rn, rm, false);
+fn emit_addsub_tiny32(f: &mut Body, ops: AddSubOps) {
+    emit_addsub_sum64(f, ops, false);
     f.instruction(&W::F64Abs);
     f.instruction(&W::F64Const((f32::MIN_POSITIVE as f64).into()));
     f.instruction(&W::F64Lt);
@@ -8407,10 +8498,8 @@ fn emit_addsub_tiny32(f: &mut Body, sub: bool, rn: u8, rm: u8) {
 /// Push whether the rounded f64 result is tiny: its magnitude is below the
 /// minimum normal. A result equal to the minimum normal is exact, since the
 /// exact sum is a multiple of the minimum subnormal.
-fn emit_addsub_tiny64(f: &mut Body, sub: bool, rn: u8, rm: u8) {
-    get_d_f64(f, rn);
-    get_d_f64(f, rm);
-    f.instruction(if sub { &W::F64Sub } else { &W::F64Add });
+fn emit_addsub_tiny64(f: &mut Body, ops: AddSubOps) {
+    emit_addsub_rn_result(f, ops, true);
     f.instruction(&W::I64ReinterpretF64);
     f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
     f.instruction(&W::I64And);
@@ -8420,13 +8509,13 @@ fn emit_addsub_tiny64(f: &mut Body, sub: bool, rn: u8, rm: u8) {
 
 /// Raise FPSCR.UFC when a finite scalar add/subtract result is tiny before
 /// rounding and inexact.
-fn emit_addsub_ufc(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
-    emit_addsub_guard(f, sub, rn, rm, double);
-    emit_addsub_inexact(f, sub, rn, rm, double);
+fn emit_addsub_ufc(f: &mut Body, ops: AddSubOps, double: bool) {
+    emit_addsub_guard(f, ops, double);
+    emit_addsub_inexact(f, ops, double);
     if double {
-        emit_addsub_tiny64(f, sub, rn, rm);
+        emit_addsub_tiny64(f, ops);
     } else {
-        emit_addsub_tiny32(f, sub, rn, rm);
+        emit_addsub_tiny32(f, ops);
     }
     f.instruction(&W::I32And);
     f.instruction(&W::I32And);
@@ -8477,7 +8566,8 @@ fn emit_addsub_ufc(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
 // the flushed operands; a tiny exact result still flushes to a
 // signed zero of the exact sum's sign after the store. NEON
 // add/subtract runs under the standard FPSCR value (RMode RN) and
-// is untouched.
+// is untouched. The multiply-accumulate accumulate step shares
+// this machinery on its staged addend (`emit_mul_acc_flags32`).
 
 /// Push whether FPSCR.RMode equals `mode` (0 RN, 1 RP, 2 RM, 3 RZ).
 fn emit_rmode_is(f: &mut Body, mode: i32) {
@@ -8487,19 +8577,14 @@ fn emit_rmode_is(f: &mut Body, mode: i32) {
 }
 
 /// Push the sign bit of the RN add/subtract result.
-fn emit_addsub_result_sign(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
+fn emit_addsub_result_sign(f: &mut Body, ops: AddSubOps, double: bool) {
+    emit_addsub_rn_result(f, ops, double);
     if double {
-        get_d_f64(f, rn);
-        get_d_f64(f, rm);
-        f.instruction(if sub { &W::F64Sub } else { &W::F64Add });
         f.instruction(&W::I64ReinterpretF64);
         f.instruction(&W::I64Const(63));
         f.instruction(&W::I64ShrU);
         f.instruction(&W::I32WrapI64);
     } else {
-        get_s_f32(f, rn);
-        get_s_f32(f, rm);
-        f.instruction(if sub { &W::F32Sub } else { &W::F32Add });
         f.instruction(&W::I32ReinterpretF32);
         f.instruction(&W::I32Const(31));
         f.instruction(&W::I32ShrU);
@@ -8507,20 +8592,15 @@ fn emit_addsub_result_sign(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool
 }
 
 /// Push whether the RN add/subtract result magnitude equals `mag`.
-fn emit_addsub_result_mag_eq(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool, mag: i64) {
+fn emit_addsub_result_mag_eq(f: &mut Body, ops: AddSubOps, double: bool, mag: i64) {
+    emit_addsub_rn_result(f, ops, double);
     if double {
-        get_d_f64(f, rn);
-        get_d_f64(f, rm);
-        f.instruction(if sub { &W::F64Sub } else { &W::F64Add });
         f.instruction(&W::I64ReinterpretF64);
         f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
         f.instruction(&W::I64And);
         f.instruction(&W::I64Const(mag));
         f.instruction(&W::I64Eq);
     } else {
-        get_s_f32(f, rn);
-        get_s_f32(f, rm);
-        f.instruction(if sub { &W::F32Sub } else { &W::F32Add });
         f.instruction(&W::I32ReinterpretF32);
         f.instruction(&W::I32Const(0x7fff_ffff));
         f.instruction(&W::I32And);
@@ -8532,52 +8612,48 @@ fn emit_addsub_result_mag_eq(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bo
 /// Push whether RMode rounds this sum away from zero in magnitude:
 /// RP on a positive result or RM on a negative one. The result sign
 /// is the exact sum's sign whenever the delta can be nonzero.
-fn emit_addsub_ceil_mag(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
+fn emit_addsub_ceil_mag(f: &mut Body, ops: AddSubOps, double: bool) {
     emit_rmode_is(f, 1);
-    emit_addsub_result_sign(f, sub, rn, rm, double);
+    emit_addsub_result_sign(f, ops, double);
     f.instruction(&W::I32Eqz);
     f.instruction(&W::I32And);
     emit_rmode_is(f, 2);
-    emit_addsub_result_sign(f, sub, rn, rm, double);
+    emit_addsub_result_sign(f, ops, double);
     f.instruction(&W::I32And);
     f.instruction(&W::I32Or);
 }
 
 /// Push whether RMode truncates this sum in magnitude: RZ on either
 /// sign, RP on a negative result, or RM on a positive one.
-fn emit_addsub_trunc_mag(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
+fn emit_addsub_trunc_mag(f: &mut Body, ops: AddSubOps, double: bool) {
     emit_rmode_is(f, 3);
     emit_rmode_is(f, 1);
-    emit_addsub_result_sign(f, sub, rn, rm, double);
+    emit_addsub_result_sign(f, ops, double);
     f.instruction(&W::I32And);
     f.instruction(&W::I32Or);
     emit_rmode_is(f, 2);
-    emit_addsub_result_sign(f, sub, rn, rm, double);
+    emit_addsub_result_sign(f, ops, double);
     f.instruction(&W::I32Eqz);
     f.instruction(&W::I32And);
     f.instruction(&W::I32Or);
 }
 
 /// Push whether the exact sum is greater than the RN result.
-fn emit_addsub_exact_gt(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
+fn emit_addsub_exact_gt(f: &mut Body, ops: AddSubOps, double: bool) {
     if double {
-        emit_addsub_err64_scaled(f, sub, rn, rm, double, false);
+        emit_addsub_err64_scaled(f, ops, double, false);
         f.instruction(&W::F64Const(0.0f64.into()));
         f.instruction(&W::F64Gt);
     } else {
-        emit_addsub_sum64(f, sub, rn, rm, double);
-        get_s_f32(f, rn);
-        get_s_f32(f, rm);
-        f.instruction(if sub { &W::F32Sub } else { &W::F32Add });
+        emit_addsub_sum64(f, ops, double);
+        emit_addsub_rn_result(f, ops, false);
         f.instruction(&W::F64PromoteF32);
         f.instruction(&W::F64Gt);
-        emit_addsub_sum64(f, sub, rn, rm, double);
-        get_s_f32(f, rn);
-        get_s_f32(f, rm);
-        f.instruction(if sub { &W::F32Sub } else { &W::F32Add });
+        emit_addsub_sum64(f, ops, double);
+        emit_addsub_rn_result(f, ops, false);
         f.instruction(&W::F64PromoteF32);
         f.instruction(&W::F64Eq);
-        emit_addsub_err64_scaled(f, sub, rn, rm, double, false);
+        emit_addsub_err64_scaled(f, ops, double, false);
         f.instruction(&W::F64Const(0.0f64.into()));
         f.instruction(&W::F64Gt);
         f.instruction(&W::I32And);
@@ -8586,25 +8662,21 @@ fn emit_addsub_exact_gt(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
 }
 
 /// Push whether the exact sum is less than the RN result.
-fn emit_addsub_exact_lt(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
+fn emit_addsub_exact_lt(f: &mut Body, ops: AddSubOps, double: bool) {
     if double {
-        emit_addsub_err64_scaled(f, sub, rn, rm, double, false);
+        emit_addsub_err64_scaled(f, ops, double, false);
         f.instruction(&W::F64Const(0.0f64.into()));
         f.instruction(&W::F64Lt);
     } else {
-        emit_addsub_sum64(f, sub, rn, rm, double);
-        get_s_f32(f, rn);
-        get_s_f32(f, rm);
-        f.instruction(if sub { &W::F32Sub } else { &W::F32Add });
+        emit_addsub_sum64(f, ops, double);
+        emit_addsub_rn_result(f, ops, false);
         f.instruction(&W::F64PromoteF32);
         f.instruction(&W::F64Lt);
-        emit_addsub_sum64(f, sub, rn, rm, double);
-        get_s_f32(f, rn);
-        get_s_f32(f, rm);
-        f.instruction(if sub { &W::F32Sub } else { &W::F32Add });
+        emit_addsub_sum64(f, ops, double);
+        emit_addsub_rn_result(f, ops, false);
         f.instruction(&W::F64PromoteF32);
         f.instruction(&W::F64Eq);
-        emit_addsub_err64_scaled(f, sub, rn, rm, double, false);
+        emit_addsub_err64_scaled(f, ops, double, false);
         f.instruction(&W::F64Const(0.0f64.into()));
         f.instruction(&W::F64Lt);
         f.instruction(&W::I32And);
@@ -8614,13 +8686,13 @@ fn emit_addsub_exact_lt(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
 
 /// Push whether the exact sum magnitude exceeds the RN result
 /// magnitude, so a ceil-magnitude mode steps one ulp up.
-fn emit_addsub_mag_up(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
-    emit_addsub_result_sign(f, sub, rn, rm, double);
+fn emit_addsub_mag_up(f: &mut Body, ops: AddSubOps, double: bool) {
+    emit_addsub_result_sign(f, ops, double);
     f.instruction(&W::I32Eqz);
-    emit_addsub_exact_gt(f, sub, rn, rm, double);
+    emit_addsub_exact_gt(f, ops, double);
     f.instruction(&W::I32And);
-    emit_addsub_result_sign(f, sub, rn, rm, double);
-    emit_addsub_exact_lt(f, sub, rn, rm, double);
+    emit_addsub_result_sign(f, ops, double);
+    emit_addsub_exact_lt(f, ops, double);
     f.instruction(&W::I32And);
     f.instruction(&W::I32Or);
 }
@@ -8631,17 +8703,17 @@ fn emit_addsub_mag_up(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
 /// step lands on the maximum finite value. (For f32 the direction
 /// predicates already say so against the promoted infinity; for f64
 /// the error term is NaN there, hence the explicit test.)
-fn emit_addsub_mag_down(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
-    emit_addsub_result_sign(f, sub, rn, rm, double);
+fn emit_addsub_mag_down(f: &mut Body, ops: AddSubOps, double: bool) {
+    emit_addsub_result_sign(f, ops, double);
     f.instruction(&W::I32Eqz);
-    emit_addsub_exact_lt(f, sub, rn, rm, double);
+    emit_addsub_exact_lt(f, ops, double);
     f.instruction(&W::I32And);
-    emit_addsub_result_sign(f, sub, rn, rm, double);
-    emit_addsub_exact_gt(f, sub, rn, rm, double);
+    emit_addsub_result_sign(f, ops, double);
+    emit_addsub_exact_gt(f, ops, double);
     f.instruction(&W::I32And);
     f.instruction(&W::I32Or);
     if double {
-        emit_addsub_result_mag_eq(f, sub, rn, rm, double, 0x7ff0_0000_0000_0000);
+        emit_addsub_result_mag_eq(f, ops, double, 0x7ff0_0000_0000_0000);
         f.instruction(&W::I32Or);
     }
 }
@@ -8652,7 +8724,7 @@ fn emit_addsub_mag_down(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
 /// error term compare as a pair against 2^128; the f64 test halves
 /// the operands first (exact for the large operands that can reach
 /// the threshold) and compares the halved pair against 2^1023.
-fn emit_addsub_ge_next_grid(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
+fn emit_addsub_ge_next_grid(f: &mut Body, ops: AddSubOps, double: bool) {
     let threshold = if double {
         f64::from_bits(0x7fe0_0000_0000_0000)
     } else {
@@ -8660,16 +8732,16 @@ fn emit_addsub_ge_next_grid(f: &mut Body, sub: bool, rn: u8, rm: u8, double: boo
     };
     for negative in [false, true] {
         let bound = if negative { -threshold } else { threshold };
-        emit_addsub_sum64_scaled(f, sub, rn, rm, double, double);
+        emit_addsub_sum64_scaled(f, ops, double, double);
         f.instruction(&W::F64Const(bound.into()));
         f.instruction(if negative { &W::F64Lt } else { &W::F64Gt });
         if negative {
             f.instruction(&W::I32Or);
         }
-        emit_addsub_sum64_scaled(f, sub, rn, rm, double, double);
+        emit_addsub_sum64_scaled(f, ops, double, double);
         f.instruction(&W::F64Const(bound.into()));
         f.instruction(&W::F64Eq);
-        emit_addsub_err64_scaled(f, sub, rn, rm, double, double);
+        emit_addsub_err64_scaled(f, ops, double, double);
         f.instruction(&W::F64Const(0.0f64.into()));
         f.instruction(if negative { &W::F64Le } else { &W::F64Ge });
         f.instruction(&W::I32And);
@@ -8682,17 +8754,8 @@ fn emit_addsub_ge_next_grid(f: &mut Body, sub: bool, rn: u8, rm: u8, double: boo
 /// result store reads it, and raise FPSCR.OFC at the mode's overflow
 /// threshold. Nothing between this call and the store writes either
 /// local: the remaining flag predicates are stack-only.
-fn emit_addsub_rmode_ofc(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) {
-    let finite = |f: &mut Body| {
-        if double {
-            emit_finite64(f, rn);
-            emit_finite64(f, rm);
-        } else {
-            emit_finite32(f, rn);
-            emit_finite32(f, rm);
-        }
-        f.instruction(&W::I32And);
-    };
+fn emit_addsub_rmode_ofc(f: &mut Body, ops: AddSubOps, double: bool) {
+    let finite = |f: &mut Body| emit_addsub_finite(f, ops, double);
     // delta = ceil-magnitude step up, else truncate-magnitude step
     // down, else 0; gated on finite operands so infinity and NaN
     // results never step.
@@ -8700,15 +8763,15 @@ fn emit_addsub_rmode_ofc(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) 
     f.instruction(&W::I32Const(-1));
     f.instruction(&W::I32Const(0));
     finite(f);
-    emit_addsub_trunc_mag(f, sub, rn, rm, double);
+    emit_addsub_trunc_mag(f, ops, double);
     f.instruction(&W::I32And);
-    emit_addsub_mag_down(f, sub, rn, rm, double);
+    emit_addsub_mag_down(f, ops, double);
     f.instruction(&W::I32And);
     f.instruction(&W::Select);
     finite(f);
-    emit_addsub_ceil_mag(f, sub, rn, rm, double);
+    emit_addsub_ceil_mag(f, ops, double);
     f.instruction(&W::I32And);
-    emit_addsub_mag_up(f, sub, rn, rm, double);
+    emit_addsub_mag_up(f, ops, double);
     f.instruction(&W::I32And);
     f.instruction(&W::Select);
     if double {
@@ -8722,13 +8785,11 @@ fn emit_addsub_rmode_ofc(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) 
     // infinity, or a truncate-magnitude sum at the next grid point).
     finite(f);
     emit_rmode_is(f, 0);
-    emit_addsub_ceil_mag(f, sub, rn, rm, double);
+    emit_addsub_ceil_mag(f, ops, double);
     f.instruction(&W::I32Or);
     emit_addsub_result_mag_eq(
         f,
-        sub,
-        rn,
-        rm,
+        ops,
         double,
         if double { 0x7ff0_0000_0000_0000 } else { 0x7f80_0000 },
     );
@@ -8744,16 +8805,14 @@ fn emit_addsub_rmode_ofc(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) 
     }
     emit_addsub_result_mag_eq(
         f,
-        sub,
-        rn,
-        rm,
+        ops,
         double,
         if double { 0x7fef_ffff_ffff_ffff } else { 0x7f7f_ffff },
     );
     f.instruction(&W::I32And);
     f.instruction(&W::I32Or);
-    emit_addsub_trunc_mag(f, sub, rn, rm, double);
-    emit_addsub_ge_next_grid(f, sub, rn, rm, double);
+    emit_addsub_trunc_mag(f, ops, double);
+    emit_addsub_ge_next_grid(f, ops, double);
     f.instruction(&W::I32And);
     f.instruction(&W::I32Or);
     f.instruction(&W::I32And);
@@ -8826,8 +8885,8 @@ fn emit_addsub_rmode_ofc(f: &mut Body, sub: bool, rn: u8, rm: u8, double: bool) 
 // result in every mode. A NaN or infinity operand never steps
 // (the delta is gated on finite nonzero operands). NEON multiply
 // runs under the standard FPSCR value (RMode RN) and is
-// untouched; multiply-accumulate keeps its own flag path and
-// stays a residual.
+// untouched; multiply-accumulate reuses this product step and
+// the add/subtract step (see `emit_mul_acc_flags32`).
 
 /// Push whether the RN multiply result magnitude equals `mag`.
 fn emit_mul_result_mag_eq(f: &mut Body, rn: u8, rm: u8, double: bool, mag: i64) {
@@ -9247,7 +9306,7 @@ fn emit_mul_rmode_ofc(f: &mut Body, rn: u8, rm: u8, double: bool) {
 /// an RN result of infinity is always inexact, including the
 /// truncate-magnitude band between the midpoint and the next grid
 /// point whose result is the maximum finite value with IXC only.
-/// The multiply-accumulate product step keeps `emit_mul_ixc32`.
+/// The multiply-accumulate product step shares this predicate.
 fn emit_mul_scalar_ixc32(f: &mut Body, rn: u8, rm: u8) {
     emit_mul_inexact32(f, rn, rm);
     emit_finite32(f, rn);
@@ -9381,8 +9440,9 @@ fn emit_mul_scalar_ixc64(f: &mut Body, rn: u8, rm: u8) {
 // to the maximum; only an overflow infinity steps. NEON divide
 // does not exist and the reciprocal estimates run under the
 // standard FPSCR value (RMode RN) and are untouched;
-// multiply-accumulate keeps its own flag path and stays a
-// residual, as does the f64-to-f32 narrowing.
+// multiply-accumulate reuses the multiply and add/subtract
+// steps (see `emit_mul_acc_flags32`); the f64-to-f32 narrowing
+// stays a residual.
 
 /// Push whether the RN divide result magnitude equals `mag`.
 fn emit_div_result_mag_eq(f: &mut Body, rn: u8, rm: u8, double: bool, mag: i64) {
@@ -10347,8 +10407,8 @@ fn emit_arith_flags32(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     match op {
         // Add/subtract overflow follows RMode and stages the result
         // delta; IXC is raised below with the other inexact cases.
-        Add => emit_addsub_rmode_ofc(f, false, rn, rm, false),
-        Sub => emit_addsub_rmode_ofc(f, true, rn, rm, false),
+        Add => emit_addsub_rmode_ofc(f, AddSubOps::regs(false, rn, rm), false),
+        Sub => emit_addsub_rmode_ofc(f, AddSubOps::regs(true, rn, rm), false),
         // Multiply overflow follows RMode and stages the result
         // delta; IXC is raised below with the other inexact cases.
         Mul => emit_mul_rmode_ofc(f, rn, rm, false),
@@ -10363,7 +10423,7 @@ fn emit_arith_flags32(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     emit_fz_bit(f);
     match op {
         Add | Sub => {
-            emit_addsub_tiny32(f, matches!(op, Sub), rn, rm);
+            emit_addsub_tiny32(f, AddSubOps::regs(matches!(op, Sub), rn, rm));
             // Nonzero: the rounded sum is zero exactly when the exact sum is
             // (exact sums are multiples of the minimum subnormal).
             get_s_f32(f, rn);
@@ -10389,12 +10449,12 @@ fn emit_arith_flags32(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     f.instruction(&W::LocalSet(L_FZ_TINY));
     match op {
         Add => {
-            emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_addsub_ixc(f, false, rn, rm, false));
-            emit_addsub_ufc(f, false, rn, rm, false);
+            emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_addsub_ixc(f, AddSubOps::regs(false, rn, rm), false));
+            emit_addsub_ufc(f, AddSubOps::regs(false, rn, rm), false);
         }
         Sub => {
-            emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_addsub_ixc(f, true, rn, rm, false));
-            emit_addsub_ufc(f, true, rn, rm, false);
+            emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_addsub_ixc(f, AddSubOps::regs(true, rn, rm), false));
+            emit_addsub_ufc(f, AddSubOps::regs(true, rn, rm), false);
         }
         Mul => {
             emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_mul_scalar_ixc32(f, rn, rm));
@@ -10436,8 +10496,8 @@ fn emit_arith_flags64(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     f.instruction(&W::I32Or);
     emit_ioc_or(f);
     match op {
-        Add => emit_addsub_rmode_ofc(f, false, rn, rm, true),
-        Sub => emit_addsub_rmode_ofc(f, true, rn, rm, true),
+        Add => emit_addsub_rmode_ofc(f, AddSubOps::regs(false, rn, rm), true),
+        Sub => emit_addsub_rmode_ofc(f, AddSubOps::regs(true, rn, rm), true),
         Mul => emit_mul_rmode_ofc(f, rn, rm, true),
         Div => unreachable!(),
     }
@@ -10446,7 +10506,7 @@ fn emit_arith_flags64(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     emit_fz_bit(f);
     match op {
         Add | Sub => {
-            emit_addsub_tiny64(f, matches!(op, Sub), rn, rm);
+            emit_addsub_tiny64(f, AddSubOps::regs(matches!(op, Sub), rn, rm));
             // Nonzero: the rounded sum is zero exactly when the exact sum is.
             get_d_f64(f, rn);
             get_d_f64(f, rm);
@@ -10471,12 +10531,12 @@ fn emit_arith_flags64(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
     f.instruction(&W::LocalSet(L_FZ_TINY));
     match op {
         Add => {
-            emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_addsub_ixc(f, false, rn, rm, true));
-            emit_addsub_ufc(f, false, rn, rm, true);
+            emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_addsub_ixc(f, AddSubOps::regs(false, rn, rm), true));
+            emit_addsub_ufc(f, AddSubOps::regs(false, rn, rm), true);
         }
         Sub => {
-            emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_addsub_ixc(f, true, rn, rm, true));
-            emit_addsub_ufc(f, true, rn, rm, true);
+            emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_addsub_ixc(f, AddSubOps::regs(true, rn, rm), true));
+            emit_addsub_ufc(f, AddSubOps::regs(true, rn, rm), true);
         }
         Mul => {
             emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_mul_scalar_ixc64(f, rn, rm));
@@ -10502,322 +10562,132 @@ fn emit_sign64(f: &mut Body, n: u8) {
     f.instruction(&W::I32WrapI64);
 }
 
-/// Push whether the f32 product S`rn` * S`rm` is infinite, by overflow or operand.
-fn emit_product_inf32(f: &mut Body, rn: u8, rm: u8) {
+// --- Scalar multiply-accumulate rounding mode (FPSCR.RMode) ---
+//
+// Two rounded steps, never fused: the product rounds under its
+// own sign (`emit_mul_rmode_ofc`), the directed product is
+// staged as the accumulate addend (flushed to a signed zero
+// between the steps under FZ, negated after rounding for
+// `vmls`/`vnmla`), and the accumulate step is `FPAdd` of the
+// possibly negated accumulator and that addend, sharing the
+// add/subtract machinery. Each step raises its own OFC/IXC/UFC
+// at its own mode threshold; the accumulate IOC test reads the
+// directed addend, so a truncating overflow product (the
+// maximum) against an opposite infinity does not signal and a
+// ceil-magnitude one (infinity) does. NEON multiply-accumulate
+// runs under the standard FPSCR value (RMode RN), untouched.
+
+/// Stage the directed f32 product addend in `L_RND_S0`: RN
+/// product bits plus the product delta in `L_T0`, the FZ flush
+/// select, then the subtract-form sign flip.
+fn emit_mul_acc_stage_product32(f: &mut Body, rn: u8, rm: u8, sub: bool) {
     get_s_f32(f, rn);
     get_s_f32(f, rm);
     f.instruction(&W::F32Mul);
     f.instruction(&W::I32ReinterpretF32);
-    f.instruction(&W::I32Const(0x7fff_ffff));
+    f.instruction(&W::LocalGet(L_T0));
+    f.instruction(&W::I32Add);
+    f.instruction(&W::LocalTee(L_RND_S0));
+    f.instruction(&W::I32Const(0x8000_0000u32 as i32));
     f.instruction(&W::I32And);
-    f.instruction(&W::I32Const(0x7f80_0000));
-    f.instruction(&W::I32Eq);
+    f.instruction(&W::LocalGet(L_RND_S0));
+    f.instruction(&W::LocalGet(L_FZ_TINY));
+    f.instruction(&W::Select);
+    if sub {
+        f.instruction(&W::I32Const(0x8000_0000u32 as i32));
+        f.instruction(&W::I32Xor);
+    }
+    f.instruction(&W::LocalSet(L_RND_S0));
 }
 
-/// Push whether the f64 product D`rn` * D`rm` is infinite, by overflow or operand.
-fn emit_product_inf64(f: &mut Body, rn: u8, rm: u8) {
+/// Stage the directed f64 product addend in `L_RND_D0`, the
+/// twin of [`emit_mul_acc_stage_product32`] with the product
+/// delta in `L_D64`.
+fn emit_mul_acc_stage_product64(f: &mut Body, rn: u8, rm: u8, sub: bool) {
     get_d_f64(f, rn);
     get_d_f64(f, rm);
     f.instruction(&W::F64Mul);
     f.instruction(&W::I64ReinterpretF64);
-    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::LocalGet(L_D64));
+    f.instruction(&W::I64Add);
+    f.instruction(&W::LocalTee(L_RND_D0));
+    f.instruction(&W::I64Const(0x8000_0000_0000_0000u64 as i64));
     f.instruction(&W::I64And);
-    f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
-    f.instruction(&W::I64Eq);
-}
-
-/// Push the exact f64 sum of the signed f32 accumulator and the signed
-/// rounded f32 product. The f64 sum of two f32 values is exact, like
-/// [`emit_addsub_sum64`]; the caller applies the product-flush guard, so
-/// this always reads the rounded product, which is the accumulate operand
-/// whenever the product did not flush.
-fn emit_mul_acc_exact_sum64(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
-    get_s_f32(f, rd);
-    if neg {
-        f.instruction(&W::F32Neg);
-    }
-    f.instruction(&W::F64PromoteF32);
-    get_s_f32(f, rn);
-    get_s_f32(f, rm);
-    f.instruction(&W::F32Mul);
+    f.instruction(&W::LocalGet(L_RND_D0));
+    f.instruction(&W::LocalGet(L_FZ_TINY));
+    f.instruction(&W::Select);
     if sub {
-        f.instruction(&W::F32Neg);
+        f.instruction(&W::I64Const(0x8000_0000_0000_0000u64 as i64));
+        f.instruction(&W::I64Xor);
     }
-    f.instruction(&W::F64PromoteF32);
-    f.instruction(&W::F64Add);
+    f.instruction(&W::LocalSet(L_RND_D0));
 }
 
-/// Push whether the exact f32 accumulate sum is tiny: its magnitude is
-/// below the minimum normal.
-fn emit_mul_acc_tiny32(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
-    emit_mul_acc_exact_sum64(f, rd, rn, rm, sub, neg);
-    f.instruction(&W::F64Abs);
-    f.instruction(&W::F64Const((f32::MIN_POSITIVE as f64).into()));
-    f.instruction(&W::F64Lt);
-}
-
-/// Push whether the exact f32 accumulate sum is nonzero.
-fn emit_mul_acc_nonzero32(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
-    emit_mul_acc_exact_sum64(f, rd, rn, rm, sub, neg);
-    f.instruction(&W::F64Const(0.0f64.into()));
-    f.instruction(&W::F64Ne);
-}
-
-/// Push the rounded f64 accumulate sum: the signed accumulator plus or
-/// minus the rounded product.
-fn emit_mul_acc_rounded_sum64(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
-    get_d_f64(f, rd);
+/// Push whether the effective accumulator and the staged addend
+/// have different signs.
+fn emit_mul_acc_sign_diff(f: &mut Body, rd: u8, neg: bool, double: bool) {
+    if double {
+        emit_sign64(f, rd);
+    } else {
+        emit_sign32(f, rd);
+    }
     if neg {
-        f.instruction(&W::F64Neg);
+        f.instruction(&W::I32Const(1));
+        f.instruction(&W::I32Xor);
     }
-    get_d_f64(f, rn);
-    get_d_f64(f, rm);
-    f.instruction(&W::F64Mul);
-    if sub {
-        f.instruction(&W::F64Neg);
+    if double {
+        f.instruction(&W::LocalGet(L_RND_D0));
+        f.instruction(&W::I64Const(63));
+        f.instruction(&W::I64ShrU);
+        f.instruction(&W::I32WrapI64);
+    } else {
+        f.instruction(&W::LocalGet(L_RND_S0));
+        f.instruction(&W::I32Const(31));
+        f.instruction(&W::I32ShrU);
     }
-    f.instruction(&W::F64Add);
+    f.instruction(&W::I32Xor);
 }
 
-/// Push whether the exact f64 accumulate sum is tiny: the rounded sum is
-/// below the minimum normal. A rounded sum equal to the minimum normal is
-/// exact, since the exact sum is a multiple of the minimum subnormal (the
-/// same grid argument as [`emit_addsub_tiny64`]).
-fn emit_mul_acc_tiny64(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
-    emit_mul_acc_rounded_sum64(f, rd, rn, rm, sub, neg);
-    f.instruction(&W::I64ReinterpretF64);
-    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
-    f.instruction(&W::I64And);
-    f.instruction(&W::I64Const(0x0010_0000_0000_0000));
-    f.instruction(&W::I64LtU);
-}
-
-/// Push whether the exact f64 accumulate sum is nonzero: the rounded sum
-/// is zero exactly when the exact sum is (a nonzero exact sum is a
-/// multiple of the minimum subnormal, so it rounds to a nonzero value).
-fn emit_mul_acc_nonzero64(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
-    emit_mul_acc_rounded_sum64(f, rd, rn, rm, sub, neg);
-    f.instruction(&W::I64ReinterpretF64);
-    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
-    f.instruction(&W::I64And);
-    f.instruction(&W::I64Eqz);
-    f.instruction(&W::I32Eqz);
-}
-
-/// Raise FPSCR.OFC/IXC when an f32 multiply-accumulate step overflows.
-fn emit_mul_acc_overflow_flags32(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
-    for bit in [2, 4] {
-        // The product step overflows from finite operands.
-        emit_finite32(f, rn);
-        emit_finite32(f, rm);
-        f.instruction(&W::I32And);
-        emit_product_inf32(f, rn, rm);
-        f.instruction(&W::I32And);
-        // The accumulate step overflows from a finite accumulator and product.
-        emit_finite32(f, rd);
-        get_s_f32(f, rn);
-        get_s_f32(f, rm);
-        f.instruction(&W::F32Mul);
-        f.instruction(&W::I32ReinterpretF32);
-        f.instruction(&W::I32Const(0x7fff_ffff));
-        f.instruction(&W::I32And);
-        f.instruction(&W::I32Const(0x7f80_0000));
-        f.instruction(&W::I32LtU);
-        f.instruction(&W::I32And);
-        get_s_f32(f, rd);
-        if neg {
-            f.instruction(&W::F32Neg);
-        }
-        get_s_f32(f, rn);
-        get_s_f32(f, rm);
-        f.instruction(&W::F32Mul);
-        f.instruction(if sub { &W::F32Sub } else { &W::F32Add });
-        f.instruction(&W::I32ReinterpretF32);
-        f.instruction(&W::I32Const(0x7fff_ffff));
-        f.instruction(&W::I32And);
-        f.instruction(&W::I32Const(0x7f80_0000));
-        f.instruction(&W::I32Eq);
-        f.instruction(&W::I32And);
-        f.instruction(&W::I32Or);
-        emit_cumulative_or(f, bit);
-    }
-}
-
-/// Raise FPSCR.OFC/IXC when an f64 multiply-accumulate step overflows.
-fn emit_mul_acc_overflow_flags64(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
-    for bit in [2, 4] {
-        // The product step overflows from finite operands.
-        emit_finite64(f, rn);
-        emit_finite64(f, rm);
-        f.instruction(&W::I32And);
-        emit_product_inf64(f, rn, rm);
-        f.instruction(&W::I32And);
-        // The accumulate step overflows from a finite accumulator and product.
-        emit_finite64(f, rd);
-        get_d_f64(f, rn);
-        get_d_f64(f, rm);
-        f.instruction(&W::F64Mul);
-        f.instruction(&W::I64ReinterpretF64);
-        f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
-        f.instruction(&W::I64And);
-        f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
-        f.instruction(&W::I64LtU);
-        f.instruction(&W::I32And);
-        get_d_f64(f, rd);
-        if neg {
-            f.instruction(&W::F64Neg);
-        }
-        get_d_f64(f, rn);
-        get_d_f64(f, rm);
-        f.instruction(&W::F64Mul);
-        f.instruction(if sub { &W::F64Sub } else { &W::F64Add });
-        f.instruction(&W::I64ReinterpretF64);
+/// Raise FPSCR.IOC for opposite infinities in the accumulate
+/// step, judged on the directed staged addend.
+fn emit_mul_acc_ioc_acc(f: &mut Body, rd: u8, neg: bool, double: bool) {
+    if double {
+        emit_class64(f, rd, 1);
+        f.instruction(&W::LocalGet(L_RND_D0));
         f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
         f.instruction(&W::I64And);
         f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
         f.instruction(&W::I64Eq);
-        f.instruction(&W::I32And);
-        f.instruction(&W::I32Or);
-        emit_cumulative_or(f, bit);
-    }
-}
-
-/// Raise FPSCR.IXC when a multiply-accumulate accumulate step is inexact,
-/// via the TwoSum error term on the signed accumulator and product. The f32
-/// sum is formed in f64, where a lost tiny product still leaves a nonzero
-/// error term; overflow already raises IXC.
-fn emit_mul_acc_ixc(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool, double: bool) {
-    if double {
-        emit_finite64(f, rd);
     } else {
-        emit_finite32(f, rd);
-    }
-    // The rounded product is finite.
-    if double {
-        get_d_f64(f, rn);
-        get_d_f64(f, rm);
-        f.instruction(&W::F64Mul);
-        f.instruction(&W::I64ReinterpretF64);
-        f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
-        f.instruction(&W::I64And);
-        f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
-        f.instruction(&W::I64LtU);
-    } else {
-        get_s_f32(f, rn);
-        get_s_f32(f, rm);
-        f.instruction(&W::F32Mul);
-        f.instruction(&W::I32ReinterpretF32);
+        emit_class32(f, rd, 1);
+        f.instruction(&W::LocalGet(L_RND_S0));
         f.instruction(&W::I32Const(0x7fff_ffff));
         f.instruction(&W::I32And);
         f.instruction(&W::I32Const(0x7f80_0000));
-        f.instruction(&W::I32LtU);
+        f.instruction(&W::I32Eq);
     }
     f.instruction(&W::I32And);
-    // The rounded result is finite.
-    if double {
-        get_d_f64(f, rd);
-        if neg {
-            f.instruction(&W::F64Neg);
-        }
-        get_d_f64(f, rn);
-        get_d_f64(f, rm);
-        f.instruction(&W::F64Mul);
-        f.instruction(if sub { &W::F64Sub } else { &W::F64Add });
-        f.instruction(&W::I64ReinterpretF64);
-        f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
-        f.instruction(&W::I64And);
-        f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
-        f.instruction(&W::I64LtU);
-    } else {
-        get_s_f32(f, rd);
-        if neg {
-            f.instruction(&W::F32Neg);
-        }
-        get_s_f32(f, rn);
-        get_s_f32(f, rm);
-        f.instruction(&W::F32Mul);
-        f.instruction(if sub { &W::F32Sub } else { &W::F32Add });
-        f.instruction(&W::I32ReinterpretF32);
-        f.instruction(&W::I32Const(0x7fff_ffff));
-        f.instruction(&W::I32And);
-        f.instruction(&W::I32Const(0x7f80_0000));
-        f.instruction(&W::I32LtU);
-    }
+    emit_mul_acc_sign_diff(f, rd, neg, double);
     f.instruction(&W::I32And);
-    let operand = |f: &mut Body, first: bool| {
-        if first {
-            if double {
-                get_d_f64(f, rd);
-            } else {
-                get_s_f32(f, rd);
-                f.instruction(&W::F64PromoteF32);
-            }
-            if neg {
-                f.instruction(&W::F64Neg);
-            }
-        } else {
-            if double {
-                get_d_f64(f, rn);
-                get_d_f64(f, rm);
-                f.instruction(&W::F64Mul);
-            } else {
-                get_s_f32(f, rn);
-                get_s_f32(f, rm);
-                f.instruction(&W::F32Mul);
-                f.instruction(&W::F64PromoteF32);
-            }
-            if sub {
-                f.instruction(&W::F64Neg);
-            }
-        }
-    };
-    macro_rules! push_sum {
-        () => {{
-            operand(f, true);
-            operand(f, false);
-            f.instruction(&W::F64Add);
-        }};
-    }
-    macro_rules! push_bb {
-        () => {{
-            push_sum!();
-            operand(f, true);
-            f.instruction(&W::F64Sub);
-        }};
-    }
-    // err = (a - (s - bb)) + (b - bb), with s = a + b and bb = s - a.
-    operand(f, true);
-    push_sum!();
-    push_bb!();
-    f.instruction(&W::F64Sub);
-    f.instruction(&W::F64Sub);
-    operand(f, false);
-    push_bb!();
-    f.instruction(&W::F64Sub);
-    f.instruction(&W::F64Add);
-    f.instruction(&W::F64Const(0.0f64.into()));
-    f.instruction(&W::F64Ne);
-    if !double {
-        // The exact f64 sum can also round when narrowed to the f32 result.
-        push_sum!();
-        get_s_f32(f, rd);
-        if neg {
-            f.instruction(&W::F32Neg);
-        }
-        get_s_f32(f, rn);
-        get_s_f32(f, rm);
-        f.instruction(&W::F32Mul);
-        f.instruction(if sub { &W::F32Sub } else { &W::F32Add });
-        f.instruction(&W::F64PromoteF32);
-        f.instruction(&W::F64Ne);
-        f.instruction(&W::I32Or);
-    }
-    f.instruction(&W::I32And);
-    emit_ixc_or(f);
+    emit_ioc_or(f);
 }
 
-/// Raise FPSCR.IOC/OFC/UFC/IXC for an f32 multiply-accumulate, before the result overwrites an operand.
+/// Push whether the accumulate store selects -0: RM, an exact
+/// zero sum, and opposite-sign terms.
+fn emit_mul_acc_zero_sign(f: &mut Body, rd: u8, neg: bool, double: bool) {
+    emit_rmode_is(f, 2);
+    emit_addsub_result_mag_eq(f, AddSubOps::mac(rd, neg), double, 0);
+    f.instruction(&W::I32And);
+    emit_mul_acc_sign_diff(f, rd, neg, double);
+    f.instruction(&W::I32And);
+}
+
+/// Raise FPSCR.IOC/OFC/UFC/IXC for an f32 multiply-accumulate
+/// and stage the directed addend and accumulate delta, before
+/// the result overwrites an operand.
 fn emit_mul_acc_flags32(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
+    let ops = AddSubOps::mac(rd, neg);
+    // IOC: sNaN operands and 0 * inf.
     emit_snan32(f, rd);
     emit_snan32(f, rn);
     f.instruction(&W::I32Or);
@@ -10831,65 +10701,51 @@ fn emit_mul_acc_flags32(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bo
     f.instruction(&W::I32And);
     f.instruction(&W::I32Or);
     f.instruction(&W::I32Or);
-    emit_class32(f, rd, 1);
-    emit_product_inf32(f, rn, rm);
-    f.instruction(&W::I32And);
-    emit_sign32(f, rd);
-    emit_sign32(f, rn);
-    f.instruction(&W::I32Xor);
-    emit_sign32(f, rm);
-    f.instruction(&W::I32Xor);
-    if sub ^ neg {
-        f.instruction(&W::I32Const(1));
-        f.instruction(&W::I32Xor);
-    }
-    f.instruction(&W::I32And);
-    f.instruction(&W::I32Or);
     emit_ioc_or(f);
-    emit_mul_acc_overflow_flags32(f, rd, rn, rm, sub, neg);
-    // Flush-to-zero, product step: FZ set and the exact product tiny
-    // before rounding and nonzero (see `emit_arith_flags32`). The arm
-    // reads `L_FZ_TINY` to replace the product with a signed zero before
-    // the add; the IXC call is skipped when it is set and UFC is raised
-    // for it whether or not the product is inexact.
+    // Product flush staging: FZ and a tiny nonzero exact product.
     emit_fz_bit(f);
     emit_mul_tiny32(f, rn, rm);
-    // Nonzero: the exact product is zero exactly when an operand is.
     emit_nonzero32(f, rn);
     emit_nonzero32(f, rm);
     f.instruction(&W::I32And);
     f.instruction(&W::I32And);
     f.instruction(&W::I32And);
     f.instruction(&W::LocalSet(L_FZ_TINY));
-    emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_mul_ixc32(f, rn, rm));
+    // Product directed rounding, OFC and the staged addend.
+    emit_mul_rmode_ofc(f, rn, rm, false);
+    emit_mul_acc_stage_product32(f, rn, rm, sub);
+    emit_mul_acc_ioc_acc(f, rd, neg, false);
+    // Product IXC/UFC; a flushed product raises UFC, never IXC.
+    emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_mul_scalar_ixc32(f, rn, rm));
     emit_mul_ufc32(f, rn, rm);
     emit_fz_flush_ufc(f, L_FZ_TINY);
-    // Flush-to-zero, accumulate step: FZ set, the product did not flush,
-    // and the exact accumulate sum tiny before rounding and nonzero. A
-    // flushed product makes the accumulate step exact (it adds a signed
-    // zero), so the product-flush guard is load-bearing: without it an
-    // exact-tiny sum computed from the rounded product would wrongly
-    // flush when the product itself flushed. A tiny exact sum is never
-    // inexact (both accumulate operands are values of the target
-    // precision, so the sum is a multiple of the minimum subnormal), so
-    // at FZ=0 this never fires and at FZ=1 the flush itself raises UFC.
+    // Accumulate flush staging: FZ, no product flush, and a
+    // tiny nonzero exact sum (exact, so the flush raises UFC).
     emit_fz_bit(f);
     f.instruction(&W::LocalGet(L_FZ_TINY));
     f.instruction(&W::I32Eqz);
     f.instruction(&W::I32And);
-    emit_mul_acc_tiny32(f, rd, rn, rm, sub, neg);
+    emit_addsub_tiny32(f, ops);
     f.instruction(&W::I32And);
-    emit_mul_acc_nonzero32(f, rd, rn, rm, sub, neg);
+    emit_addsub_result_mag_eq(f, ops, false, 0);
+    f.instruction(&W::I32Eqz);
     f.instruction(&W::I32And);
     f.instruction(&W::LocalSet(L_FZ_TINY_ACC));
+    // Accumulate IXC, skipped when either step flushed.
     emit_fz_guarded_ixc2(f, L_FZ_TINY, L_FZ_TINY_ACC, |f| {
-        emit_mul_acc_ixc(f, rd, rn, rm, sub, neg, false)
+        emit_addsub_ixc(f, ops, false)
     });
     emit_fz_flush_ufc(f, L_FZ_TINY_ACC);
+    // Accumulate directed rounding and OFC, staged last: the
+    // delta in `L_T0` must survive until the store.
+    emit_addsub_rmode_ofc(f, ops, false);
 }
 
-/// Raise FPSCR.IOC/OFC/UFC/IXC for an f64 multiply-accumulate, before the result overwrites an operand.
+/// Raise FPSCR.IOC/OFC/UFC/IXC for an f64 multiply-accumulate,
+/// the twin of [`emit_mul_acc_flags32`].
 fn emit_mul_acc_flags64(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bool) {
+    let ops = AddSubOps::mac(rd, neg);
+    // IOC: sNaN operands and 0 * inf.
     emit_snan64(f, rd);
     emit_snan64(f, rn);
     f.instruction(&W::I32Or);
@@ -10903,49 +10759,43 @@ fn emit_mul_acc_flags64(f: &mut Body, rd: u8, rn: u8, rm: u8, sub: bool, neg: bo
     f.instruction(&W::I32And);
     f.instruction(&W::I32Or);
     f.instruction(&W::I32Or);
-    emit_class64(f, rd, 1);
-    emit_product_inf64(f, rn, rm);
-    f.instruction(&W::I32And);
-    emit_sign64(f, rd);
-    emit_sign64(f, rn);
-    f.instruction(&W::I32Xor);
-    emit_sign64(f, rm);
-    f.instruction(&W::I32Xor);
-    if sub ^ neg {
-        f.instruction(&W::I32Const(1));
-        f.instruction(&W::I32Xor);
-    }
-    f.instruction(&W::I32And);
-    f.instruction(&W::I32Or);
     emit_ioc_or(f);
-    emit_mul_acc_overflow_flags64(f, rd, rn, rm, sub, neg);
-    // Flush-to-zero, product step (see `emit_mul_acc_flags32`).
+    // Product flush staging (see `emit_mul_acc_flags32`).
     emit_fz_bit(f);
     emit_mul_tiny64(f, rn, rm);
-    // Nonzero: the exact product is zero exactly when an operand is.
     emit_nonzero64(f, rn);
     emit_nonzero64(f, rm);
     f.instruction(&W::I32And);
     f.instruction(&W::I32And);
     f.instruction(&W::I32And);
     f.instruction(&W::LocalSet(L_FZ_TINY));
-    emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_mul_ixc64(f, rn, rm));
+    // Product directed rounding, OFC and the staged addend.
+    emit_mul_rmode_ofc(f, rn, rm, true);
+    emit_mul_acc_stage_product64(f, rn, rm, sub);
+    emit_mul_acc_ioc_acc(f, rd, neg, true);
+    // Product IXC/UFC; a flushed product raises UFC, never IXC.
+    emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_mul_scalar_ixc64(f, rn, rm));
     emit_mul_ufc64(f, rn, rm);
     emit_fz_flush_ufc(f, L_FZ_TINY);
-    // Flush-to-zero, accumulate step (see `emit_mul_acc_flags32`).
+    // Accumulate flush staging (see `emit_mul_acc_flags32`).
     emit_fz_bit(f);
     f.instruction(&W::LocalGet(L_FZ_TINY));
     f.instruction(&W::I32Eqz);
     f.instruction(&W::I32And);
-    emit_mul_acc_tiny64(f, rd, rn, rm, sub, neg);
+    emit_addsub_tiny64(f, ops);
     f.instruction(&W::I32And);
-    emit_mul_acc_nonzero64(f, rd, rn, rm, sub, neg);
+    emit_addsub_result_mag_eq(f, ops, true, 0);
+    f.instruction(&W::I32Eqz);
     f.instruction(&W::I32And);
     f.instruction(&W::LocalSet(L_FZ_TINY_ACC));
+    // Accumulate IXC, skipped when either step flushed.
     emit_fz_guarded_ixc2(f, L_FZ_TINY, L_FZ_TINY_ACC, |f| {
-        emit_mul_acc_ixc(f, rd, rn, rm, sub, neg, true)
+        emit_addsub_ixc(f, ops, true)
     });
     emit_fz_flush_ufc(f, L_FZ_TINY_ACC);
+    // Accumulate directed rounding and OFC, staged last: the
+    // delta in `L_D64` must survive until the store.
+    emit_addsub_rmode_ofc(f, ops, true);
 }
 
 /// Raise FPSCR.IOC/IXC for `vcvt.{s,u}32.f32` on a NaN, infinite, or overflowing operand.
