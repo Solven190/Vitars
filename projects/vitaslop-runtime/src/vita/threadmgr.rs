@@ -471,4 +471,67 @@ mod thread_event_tests {
             st.set_thread_exit(worker, code);
         }
     }
+
+    #[test]
+    fn underscore_thread_spellings_dispatch_like_sce_forms() {
+        // Underscore thread exports: same signatures as the sce forms.
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut bytes = vec![0u8; 0x4000];
+        bytes[0x100..0x107].copy_from_slice(b"worker\0");
+        // Exit-status words start as sentinels the waits must overwrite.
+        bytes[0x300..0x304].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        bytes[0x304..0x308].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        let run = |st: &mut VitaState, bytes: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            // Stack arguments (attr/cpu/opt) are the zero words at sp.
+            regs[SP] = 0x800;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        // sceKernelCreateThread: name, entry, priority, stack size.
+        let worker = run(&mut st, &mut bytes, 0xC5C1_1EE7, [0x100, 0x2000, 0x100, 0x1000]);
+        assert!(worker > 0, "create thread {worker:#x}");
+        // _sceKernelGetThreadCpuAffinityMask: created with cpu 0 (inherit),
+        // so the getter names the full user core set, like the sce form.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x212E_6C35, [worker as u32, 0, 0, 0]),
+            super::CPU_MASK_USER_ALL
+        );
+        // Both wait spellings on the still-dormant worker complete at once
+        // and write the exit status (0) over the sentinels.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xEA5C_52F5, [worker as u32, 0x300, 0, 0]),
+            0
+        );
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xFA3D_4491, [worker as u32, 0x304, 0, 0]),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[0x300..0x304].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[0x304..0x308].try_into().unwrap()),
+            0
+        );
+        // _sceKernelStartThread starts it; a second start is refused
+        // NOT_DORMANT, proving the first really changed the state.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xC30B_1745, [worker as u32, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xC30B_1745, [worker as u32, 0, 0, 0]),
+            crate::host_calls::SCE_KERNEL_ERROR_NOT_DORMANT as i32
+        );
+    }
 }

@@ -537,6 +537,10 @@ pub mod libkernel {
     pub const CREATE_THREAD: u32 = 0xC5C1_1EE7;
     pub const START_THREAD: u32 = 0xF08D_E149;
     pub const WAIT_THREAD_END: u32 = 0xDDB3_95A9;
+    /// Underscore spellings, same signatures as the sce forms.
+    pub const START_THREAD_UNDERSCORE: u32 = 0xC30B_1745;
+    pub const WAIT_THREAD_END_UNDERSCORE: u32 = 0xEA5C_52F5;
+    pub const WAIT_THREAD_END_CB_UNDERSCORE: u32 = 0xFA3D_4491;
     pub const GET_THREAD_ID: u32 = 0x0FB9_72F9;
     /// An unnamed SceLibKernel export the title imports (present in no vita-headers
     /// revision, any firmware). Serviced as a clib no-op success (return 0) so the
@@ -2068,6 +2072,8 @@ pub mod threadmgr {
     /// `sceKernelGetThreadInfo`. See `vita::threadmgr`.
     pub const CHANGE_THREAD_CPU_AFFINITY_MASK: u32 = 0x1512_9174;
     pub const GET_THREAD_CPU_AFFINITY_MASK: u32 = 0xF1AE_5654;
+    /// Underscore spelling, same signature as the sce form.
+    pub const GET_THREAD_CPU_AFFINITY_MASK_UNDERSCORE: u32 = 0x212E_6C35;
     /// `sceKernelCloseSema`: releases a reference to a semaphore; references are not
     /// counted here, so the object stays live. See `vita::sync::close_sema`.
     pub const CLOSE_SEMA: u32 = 0xA2D8_1F9E;
@@ -3414,6 +3420,9 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::CREATE_THREAD => "sceKernelCreateThread",
         lk::START_THREAD => "sceKernelStartThread",
         lk::WAIT_THREAD_END => "sceKernelWaitThreadEnd",
+        lk::START_THREAD_UNDERSCORE => "_sceKernelStartThread",
+        lk::WAIT_THREAD_END_UNDERSCORE => "_sceKernelWaitThreadEnd",
+        lk::WAIT_THREAD_END_CB_UNDERSCORE => "_sceKernelWaitThreadEndCB",
         lk::GET_THREAD_ID => "sceKernelGetThreadId",
         io::IO_OPEN => "sceIoOpen",
         io::IO_CLOSE => "sceIoClose",
@@ -3776,6 +3785,7 @@ pub fn name(func_nid: u32) -> &'static str {
         tm::UNREGISTER_THREAD_EVENT_HANDLER => "sceKernelUnregisterThreadEventHandler",
         tm::CHANGE_THREAD_CPU_AFFINITY_MASK => "sceKernelChangeThreadCpuAffinityMask",
         tm::GET_THREAD_CPU_AFFINITY_MASK => "sceKernelGetThreadCpuAffinityMask",
+        tm::GET_THREAD_CPU_AFFINITY_MASK_UNDERSCORE => "_sceKernelGetThreadCpuAffinityMask",
         tm::CLOSE_SEMA => "sceKernelCloseSema",
         tm::CLOSE_EVENT_FLAG => "sceKernelCloseEventFlag",
         tm::CHANGE_THREAD_VFP_EXCEPTION => "sceKernelChangeThreadVfpException",

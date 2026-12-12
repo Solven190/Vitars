@@ -1815,10 +1815,13 @@ fn dispatch_inner(
             cont!(libkernel::clib_mspace_malloc_stats(ctx, st))
         }
         lk_nid::CREATE_THREAD => cont!(libkernel::create_thread(ctx, st)),
-        lk_nid::START_THREAD => libkernel::start_thread(ctx, st),
+        lk_nid::START_THREAD | lk_nid::START_THREAD_UNDERSCORE => libkernel::start_thread(ctx, st),
         // Join can block under the preemptive scheduler.
         // ...CB is the same join with callback delivery; see `WAIT_SEMA_CB` above.
-        lk_nid::WAIT_THREAD_END | lk_nid::WAIT_THREAD_END_CB => libkernel::wait_thread_end(ctx, st),
+        lk_nid::WAIT_THREAD_END
+        | lk_nid::WAIT_THREAD_END_CB
+        | lk_nid::WAIT_THREAD_END_UNDERSCORE
+        | lk_nid::WAIT_THREAD_END_CB_UNDERSCORE => libkernel::wait_thread_end(ctx, st),
         lk_nid::GET_THREAD_ID => cont!(libkernel::get_thread_id(ctx, st)),
         lk_nid::GET_THREAD_EXIT_STATUS => cont!(libkernel::get_thread_exit_status(ctx, st)),
         lk_nid::GET_TLS_ADDR => cont!(libkernel::get_tls_addr(ctx, st)),
@@ -1940,7 +1943,9 @@ fn dispatch_inner(
         tm_nid::CHANGE_THREAD_CPU_AFFINITY_MASK => {
             cont!(threadmgr::change_thread_cpu_affinity_mask(ctx, st))
         }
-        tm_nid::GET_THREAD_CPU_AFFINITY_MASK | tm_nid::GET_THREAD_CPU_AFFINITY_MASK2 => {
+        tm_nid::GET_THREAD_CPU_AFFINITY_MASK
+        | tm_nid::GET_THREAD_CPU_AFFINITY_MASK2
+        | tm_nid::GET_THREAD_CPU_AFFINITY_MASK_UNDERSCORE => {
             cont!(threadmgr::get_thread_cpu_affinity_mask(ctx, st))
         }
         // Close releases a reference, not the object - see `sync::close_sema`.
