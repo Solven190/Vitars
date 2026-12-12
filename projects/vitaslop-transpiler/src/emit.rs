@@ -12008,6 +12008,59 @@ fn emit_mul_i8(f: &mut Body, a: crate::ir::NeonReg, b: crate::ir::NeonReg) {
     ]));
 }
 
+/// `vmul.p8` / `vmull.p8` widening product: the carry-less (GF(2))
+/// polynomial product of each byte pair, as 16-bit lanes. For each bit
+/// `k` of the second operand, XOR in the first operand shifted by `k`
+/// where that bit is set; no carries and no reduction, so the result
+/// fits 15 bits. `high` picks the high eight byte pairs over the low
+/// eight. Leaves the product on the stack; clobbers `L_V128A..C`.
+fn emit_polymul_p8_wide(f: &mut Body, a: crate::ir::NeonReg, b: crate::ir::NeonReg, high: bool) {
+    let extend = if high { W::I16x8ExtendHighI8x16U } else { W::I16x8ExtendLowI8x16U };
+    neon_get(f, a);
+    f.instruction(&extend);
+    f.instruction(&W::LocalSet(L_V128A));
+    neon_get(f, b);
+    f.instruction(&extend);
+    f.instruction(&W::LocalSet(L_V128B));
+    f.instruction(&W::V128Const(0));
+    f.instruction(&W::LocalSet(L_V128C));
+    for k in 0..8 {
+        f.instruction(&W::LocalGet(L_V128C));
+        // mask = 0 - bit k of b, per lane
+        f.instruction(&W::V128Const(0));
+        f.instruction(&W::LocalGet(L_V128B));
+        if k > 0 {
+            f.instruction(&W::I32Const(k));
+            f.instruction(&W::I16x8ShrU);
+        }
+        f.instruction(&W::V128Const(splat_lane_mask(16, 1)));
+        f.instruction(&W::V128And);
+        f.instruction(&W::I16x8Sub);
+        f.instruction(&W::LocalGet(L_V128A));
+        if k > 0 {
+            f.instruction(&W::I32Const(k));
+            f.instruction(&W::I16x8Shl);
+        }
+        f.instruction(&W::V128And);
+        f.instruction(&W::V128Xor);
+        f.instruction(&W::LocalSet(L_V128C));
+    }
+    f.instruction(&W::LocalGet(L_V128C));
+}
+
+/// `vmul.p8` product: both widening halves, keeping each product's low
+/// byte (the same gather as `emit_mul_i8`). Leaves the product on the
+/// stack; clobbers `L_V128A..D`.
+fn emit_polymul_p8(f: &mut Body, a: crate::ir::NeonReg, b: crate::ir::NeonReg) {
+    emit_polymul_p8_wide(f, a, b, false);
+    f.instruction(&W::LocalSet(L_V128D));
+    f.instruction(&W::LocalGet(L_V128D));
+    emit_polymul_p8_wide(f, a, b, true);
+    f.instruction(&W::I8x16Shuffle([
+        0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30,
+    ]));
+}
+
 /// Lanewise floating-point `f{bits}x{n}.{add|sub|mul}` for a NEON `.f32`/`.f64`
 /// vector op. NEON float SIMD is F32 (and F16, which wasm SIMD has no lanewise
 /// arithmetic for - filtered out at lift).
@@ -13156,6 +13209,10 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
         Bin { op: bop, ty, dst, a, b } => {
             use crate::ir::NeonBin::*;
             match bop {
+                Mul if ty.poly => {
+                    emit_polymul_p8(f, *a, *b);
+                    neon_set(f, *dst);
+                }
                 Mul if !ty.float && ty.bits == 8 => {
                     emit_mul_i8(f, *a, *b);
                     neon_set(f, *dst);
@@ -13691,16 +13748,22 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
             neon_set(f, *dst);
         }
         WideMul { acc, sub, ty, dst, a, b } => {
-            if *acc {
-                neon_get(f, *dst);
+            if ty.poly {
+                // `vmull.p8`: carry-less widening product, no accumulate.
+                emit_polymul_p8_wide(f, *a, *b, false);
+                neon_set(f, *dst);
+            } else {
+                if *acc {
+                    neon_get(f, *dst);
+                }
+                neon_get(f, *a);
+                neon_get(f, *b);
+                f.instruction(&simd_extmul_low(ty.bits, ty.signed));
+                if *acc {
+                    f.instruction(&if *sub { simd_sub(ty.bits * 2) } else { simd_add(ty.bits * 2) });
+                }
+                neon_set(f, *dst);
             }
-            neon_get(f, *a);
-            neon_get(f, *b);
-            f.instruction(&simd_extmul_low(ty.bits, ty.signed));
-            if *acc {
-                f.instruction(&if *sub { simd_sub(ty.bits * 2) } else { simd_add(ty.bits * 2) });
-            }
-            neon_set(f, *dst);
         }
         WideMulScalar { acc, sub, ty, dst, a, src, lane } => {
             // Like `WideMul`, with the second operand a broadcast lane (the `MulScalar`

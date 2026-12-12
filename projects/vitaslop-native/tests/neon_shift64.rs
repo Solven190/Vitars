@@ -2221,6 +2221,94 @@ fn neon_recip_estimate_seed() {
 }
 
 #[test]
+fn neon_polynomial_multiply_p8() {
+    // Carry-less (GF(2)) byte multiply: each result bit is the XOR of the
+    // operand bit pairs at that degree, no carries. `vmul.p8` keeps the low
+    // byte, `vmull.p8` widens each pair to a 16-bit lane. Integer operation:
+    // FPSCR is untouched. Encodings cross-checked with clang -mcpu=cortex-a9.
+    let a = u64::from_le_bytes([0xff, 0x80, 0x57, 0x01, 0x00, 0x53, 0x1b, 0x80]);
+    let b = u64::from_le_bytes([0xff, 0x80, 0x83, 0xff, 0xff, 0xca, 0x02, 0x02]);
+    // vmul.p8 d2, d0, d1 (0xff00, 0x2911): low bytes of
+    // 0x5555, 0x4000, 0x2b79, 0x00ff, 0, 0x3f7e, 0x0036, 0x0100.
+    assert_eq!(
+        neon_fpscr64(0xff00, 0x2911, a, b),
+        (
+            u64::from_le_bytes([0x55, 0x00, 0x79, 0xff, 0x00, 0x7e, 0x36, 0x00]),
+            0
+        )
+    );
+    // vmull.p8 q1, d0, d1 (0xef80, 0x2e01): the full widening products,
+    // one 16-bit lane per byte pair, in order.
+    assert_eq!(
+        neon_fpscr_q(0xef80, 0x2e01, a, b),
+        (
+            u64::from_le_bytes([0x55, 0x55, 0x00, 0x40, 0x79, 0x2b, 0xff, 0x00]),
+            u64::from_le_bytes([0x00, 0x00, 0x7e, 0x3f, 0x36, 0x00, 0x00, 0x01]),
+            0
+        )
+    );
+    // vmul.p8 q2, q0, q1 (0xff00, 0x4952): all sixteen lanes, and the
+    // aliased vmul.p8 q0, q0, q1 (0xff00, 0x0952) reads both sources
+    // before writing the destination.
+    let qa: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let qb: [u8; 16] = [
+        0xff, 0x80, 0x83, 0x01, 0x53, 0xca, 0x1b, 0x02, 0xff, 0x80, 0x83, 0x01, 0x53, 0xca, 0x1b,
+        0x02,
+    ];
+    let want: [u8; 16] = [
+        0x00, 0x80, 0x06, 0x03, 0x4c, 0xe2, 0x5a, 0x0e, 0xf8, 0x80, 0x1e, 0x0b, 0xd4, 0xb2, 0x82,
+        0x1e,
+    ];
+    for (hw2, dst) in [(0x4952u16, 8u8), (0x0952, 0)] {
+        let code: Vec<u8> = [0xff00, hw2, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        for (n, bytes) in qa.chunks(4).chain(qb.chunks(4)).enumerate() {
+            vm.set_s(
+                n as u8,
+                f32::from_bits(u32::from_le_bytes(bytes.try_into().unwrap())),
+            );
+        }
+        vm.call(BASE).expect("run");
+        for (n, bytes) in want.chunks(4).enumerate() {
+            assert_eq!(
+                vm.get_s_bits(dst + n as u8),
+                u32::from_le_bytes(bytes.try_into().unwrap())
+            );
+        }
+    }
+    // The same word in ARM mode: vmul.p8 d2, d0, d1; bx lr.
+    let code: Vec<u8> = [0xf300_2911u32, 0xe12f_ff1e]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let abi = HostAbi::default();
+    let mut vm =
+        Vm::new(&code, BASE, false, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    for (n, w) in [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]
+        .iter()
+        .enumerate()
+    {
+        vm.set_s(n as u8, f32::from_bits(*w));
+    }
+    vm.call(BASE).expect("run");
+    assert_eq!(
+        u64::from(vm.get_s_bits(4)) | (u64::from(vm.get_s_bits(5)) << 32),
+        u64::from_le_bytes([0x55, 0x00, 0x79, 0xff, 0x00, 0x7e, 0x36, 0x00])
+    );
+    // No .p16 form exists on this core, and the long form has no U variant:
+    // size != 0 or U set stays refused rather than running as something else.
+    assert!(neon_refused(0xff10, 0x2911)); // vmul.p16 shape (size 01)
+    assert!(neon_refused(0xef90, 0x2e01)); // vmull.p16 shape (size 01)
+    assert!(neon_refused(0xff80, 0x2e01)); // vmull.p8 with U set
+    assert!(neon_refused(0xef80, 0x2d01)); // vmull opcode 1101, unallocated
+}
+
+#[test]
 fn neon_ftz_conversions_and_abs_neg() {
     const IDC: u32 = 1 << 7;
     let sub_min = 1u32;

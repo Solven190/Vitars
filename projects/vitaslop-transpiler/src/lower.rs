@@ -175,7 +175,9 @@ fn decode_at(
     let mut reader = U8Reader::new(&code[off..]);
     let mut inst = match decoder.decode(&mut reader) {
         Ok(inst) => inst,
-        Err(_) if !thumb => arm_decoder_refusal(decoder, &code[off..off + 4]).ok_or(Error::Decode { addr })?,
+        Err(_) if off + 4 <= code.len() => neon_poly_refusal(decoder, &code[off..off + 4], thumb)
+            .or_else(|| (!thumb).then(|| arm_decoder_refusal(decoder, &code[off..off + 4])).flatten())
+            .ok_or(Error::Decode { addr })?,
         Err(_) => return Err(Error::Decode { addr }),
     };
     // >>> THE ARM DECODER NAMES BOTH `add rd, pc, #imm` AND `sub rd, pc, #imm` `adr`, and the
@@ -261,6 +263,50 @@ fn arm_decoder_refusal(decoder: &InstDecoder, bytes: &[u8]) -> Option<Instructio
         }
     }
     None
+}
+
+/// The polynomial NEON multiplies the decoder refuses: `vmul.p8` (three-same,
+/// `P` = bit24 set, size 00) and `vmull.p8` (three-different, opcode bits
+/// [11:8] = 1110, size 00, `U` clear). No `.p16` or by-scalar form exists on
+/// this core, so size != 0 and the scalar class stay refused. Each is decoded
+/// as its integer counterpart (the `P` bit cleared, the long opcode 1110
+/// turned into 1100), which yields the same operands, then retyped
+/// `Poly(8)` so lowering and emission run the carry-less product. The
+/// Thumb form (`111 U 1111 ...`) shares bits [23:0] with the A32 form
+/// (`1111 001 U ...`), so it is normalized to A32 to match, and the
+/// counterpart is encoded back into the caller's mode to decode.
+fn neon_poly_refusal(decoder: &InstDecoder, bytes: &[u8], thumb: bool) -> Option<Instruction> {
+    let le = u32::from_le_bytes(bytes.try_into().ok()?);
+    let word = if thumb {
+        let t = le.rotate_left(16);
+        if t & 0xef00_0000 != 0xef00_0000 {
+            return None;
+        }
+        0xf200_0000 | (((t >> 28) & 1) << 24) | (t & 0x00ff_ffff)
+    } else {
+        le
+    };
+    let (counterpart, op) = if word & 0xffb0_0f10 == 0xf300_0910 {
+        (word & !(1 << 24), NeonOp::VMUL)
+    } else if word & 0xffb0_0f50 == 0xf280_0e00 {
+        (word & !(1 << 9), NeonOp::VMULL)
+    } else {
+        return None;
+    };
+    let encoded = if thumb {
+        let t = 0xef00_0000 | (((counterpart >> 24) & 1) << 28) | (counterpart & 0x00ff_ffff);
+        t.rotate_left(16).to_le_bytes()
+    } else {
+        counterpart.to_le_bytes()
+    };
+    let mut inst = decoder.decode(&mut U8Reader::new(&encoded)).ok()?;
+    match inst.opcode {
+        Opcode::Neon { op: got, .. } if got == op => {
+            inst.opcode = Opcode::Neon { op, dt: SIMDDataType::Poly(8) };
+            Some(inst)
+        }
+        _ => None,
+    }
 }
 
 /// The control-flow shape of a decoded instruction, used to find successors.
@@ -5489,9 +5535,14 @@ fn neon_emittable(s: &NeonStmt) -> bool {
     match s {
         NeonStmt::Bin { op, ty, .. } => match op {
             // wasm has no `i8x16.mul`; the integer `.i8` form is built from
-            // widening multiplies in the emitter. Polynomial `.p8` is a
-            // different operation and stays refused.
-            NeonBin::Mul => !ty.poly && (ty.float || ty.bits == 8 || ty.bits == 16 || ty.bits == 32 || ty.bits == 64),
+            // widening multiplies in the emitter. Polynomial `.p8` is the
+            // carry-less product the emitter builds the same way; no wider
+            // polynomial form exists.
+            NeonBin::Mul => {
+                (ty.poly && ty.bits == 8)
+                    || (!ty.poly
+                        && (ty.float || ty.bits == 8 || ty.bits == 16 || ty.bits == 32 || ty.bits == 64))
+            }
             // float min/max map straight to f32x4.min/max; wasm has no 64-bit
             // lanewise integer min/max.
             NeonBin::Max | NeonBin::Min => ty.float || ty.bits != 64,
@@ -5523,12 +5574,12 @@ fn neon_emittable(s: &NeonStmt) -> bool {
         NeonStmt::MulAcc { ty, .. } => !ty.poly && (ty.float || ty.bits == 8 || ty.bits == 16 || ty.bits == 32 || ty.bits == 64),
         // by-scalar multiply is decoded only for 16/32-bit elements (f32 or integer), all of which
         // have a wasm lane-multiply; the 8-bit form does not exist in this encoding class.
-        NeonStmt::MulScalar { ty, .. } => ty.float || ty.bits != 8,
+        NeonStmt::MulScalar { ty, .. } => !ty.poly && (ty.float || ty.bits != 8),
         // The same lane extract as `MulScalar`, then `extmul_low`: 16- and 32-bit sources only.
         NeonStmt::WideMulScalar { ty, .. } => !ty.float && (ty.bits == 16 || ty.bits == 32),
-        // Polynomial long multiply is carry-less, not the integer widening
-        // multiply the emitter builds; refuse it rather than approximate.
-        NeonStmt::WideMul { ty, .. } => !ty.poly,
+        // Polynomial long multiply is the carry-less widening product; it
+        // has no accumulate form, so only the plain `.p8` form lifts.
+        NeonStmt::WideMul { acc, ty, .. } => !ty.poly || (ty.bits == 8 && !acc),
         // `extadd_pairwise` widens only 8->16 and 16->32; the 32-bit form
         // widens to 64-bit, where wasm has no pairwise primitive, so the
         // emitter adds each widened pair by hand instead.
