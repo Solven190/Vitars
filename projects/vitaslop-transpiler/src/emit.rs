@@ -6161,15 +6161,27 @@ fn emit_fz_clear_bit(f: &mut Body) {
 // result returns the default NaN instead (f32 0x7FC00000, f64
 // 0x7FF8000000000000): a NaN propagated from an input, quieted or not,
 // and a NaN from an invalid operation (0 * inf, inf - inf, 0 / 0,
-// sqrt of a negative). The exception flags are unchanged: a signaling
-// NaN input and an invalid operation still raise IOC, and DN never
-// changes a non-NaN result. ARM ARM DDI0406C, "Default NaN". The
-// canonicalization runs after the operation and after the FZ result
-// flush: a NaN result is never tiny, so the flush cannot have replaced
-// it, and a flushed subnormal input reads as a signed zero, never a
-// NaN. Only the arithmetic arms canonicalize: `vabs`/`vneg`/`vmov`
-// are not floating-point operations and pass NaN payloads through,
-// and comparisons and conversions are later batches.
+// sqrt of a negative). The same rule covers the float<->float
+// conversions (FPSingleToDouble / FPDoubleToSingle): a NaN input gives
+// the default NaN under DN, the sign-and-payload propagation otherwise.
+// The exception flags are unchanged: a signaling NaN input and an
+// invalid operation still raise IOC, and DN never changes a non-NaN
+// result. ARM ARM DDI0406C, "Default NaN" (A2.7.6) and the conversion
+// pseudocode (A2-90/91). The canonicalization runs after the operation
+// and after the FZ result flush: a NaN result is never tiny, so the
+// flush cannot have replaced it, and a flushed subnormal input reads
+// as a signed zero, never a NaN. Only the arithmetic arms and the
+// f32<->f64 conversion arms canonicalize: `vabs`/`vneg`/`vmov` are
+// not floating-point operations and pass NaN payloads through;
+// float->int never produces a NaN (FPToFixed raises IOC and yields 0
+// without reading DN) and int->float can never produce one; compares
+// produce flags only (FPCompare never reads DN). Half-precision
+// conversions DO read DN in the pseudocode (FPHalfToSingle /
+// FPSingleToHalf test fpscr_val<25>), but their arms are left
+// untouched in this batch: the f16->f32 arm matches the spec DN=0
+// propagation exactly and the f32->f16 arm canonicalizes through its
+// SIMD narrow, so both need their own batch (with the signaling-NaN
+// IOC gap measured there); see the probe and the impl note.
 
 /// Push FPSCR.DN as 0/1.
 fn emit_dn_bit(f: &mut Body) {
@@ -6805,6 +6817,9 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             get_s_f32(f, *s);
             f.instruction(&W::F64PromoteF32);
             set_d_f64(f, *d);
+            // A NaN input widens to the default NaN under DN (the
+            // sign-and-payload propagation above is the DN=0 rule).
+            emit_dn_canonicalize_d64(f, *d);
             // The result lives in D`d`; restoring S`s` would overwrite
             // one of its halves when the two overlap.
             if !s_aliases_d(*s, *d) {
@@ -6868,6 +6883,10 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(&W::F32DemoteF64);
             set_s_f32(f, *s);
             emit_fz_flush_result_s32(f, *s, L_FZ_TINY);
+            // A NaN input narrows to the default NaN under DN (the
+            // sign-and-payload propagation above is the DN=0 rule); a
+            // NaN is never tiny, so the flush cannot have replaced it.
+            emit_dn_canonicalize_s32(f, *s);
             // The result lives in S`s`; a whole-double restore of D`d`
             // would overwrite it when the two overlap, but the other
             // half of D`d` is untouched by the conversion and keeps its
