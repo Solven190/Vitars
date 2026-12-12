@@ -5064,6 +5064,224 @@ fn fpscr_default_nan_half() {
 }
 
 #[test]
+fn fpscr_alternative_half() {
+    // FPSCR.AHP (bit 26) for the scalar half-precision conversions,
+    // DDI0406C A2-90/91 (FPHalfToSingle / FPSingleToHalf). With AHP set
+    // the half format has no infinity or NaN encoding: exponent 31 is a
+    // large normal up to 131008. Every expectation was pre-computed
+    // with exact arithmetic (see stage2-fpscr-ahphalf-sim.py): widening
+    // was checked exhaustively over all 65536 halves at both AHP and DN
+    // values, narrowing exhaustively over the 65536..131072 binade.
+    const IOC: u32 = 1;
+    const AHP: u32 = 1 << 26;
+    const DN: u32 = 1 << 25;
+    const FZ: u32 = 1 << 24;
+    const RP: u32 = 1 << 22;
+    const FLAGS: u32 = IOC | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 7);
+    // Run `vmsr fpscr, r1`, one half conversion writing s7, `vmrs r0,
+    // fpscr`. Returns (s7 bits, fpscr flags, s0 bits).
+    let run_wide = |hw1: u16, hw2: u16, seed: u32, a: u32| -> (u32, u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(7), vm.get_reg(0) & FLAGS, vm.get_s_bits(0))
+    };
+    // Narrowing to the low half of s7: (s7 low half, fpscr flags).
+    let run_narrow = |hw1: u16, hw2: u16, seed: u32, a: u32| -> (u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(7) & 0xffff, vm.get_reg(0) & FLAGS)
+    };
+    // Narrowing to the TOP half of s7 with s7 preset: (s7 bits, flags).
+    let run_narrow_top =
+        |hw1: u16, hw2: u16, seed: u32, a: u32, s7init: u32| -> (u32, u32) {
+            let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+                .iter()
+                .flat_map(|h| h.to_le_bytes())
+                .collect();
+            let abi = HostAbi::default();
+            let mut vm = Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi)
+                .expect("build vm");
+            vm.set_reg(1, seed);
+            vm.set_s(0, f32::from_bits(a));
+            vm.set_s(7, f32::from_bits(s7init));
+            vm.call(BASE).expect("run");
+            (vm.get_s_bits(7), vm.get_reg(0) & FLAGS)
+        };
+    // Aliasing: one conversion writing the source register itself.
+    // Returns (s0 bits, fpscr flags).
+    let run_alias = |hw1: u16, hw2: u16, seed: u32, a: u32| -> (u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(0), vm.get_reg(0) & FLAGS)
+    };
+    let one = 1.0f32.to_bits();
+    let inf = f32::INFINITY.to_bits();
+    let qnan = 0x7fc0_0001u32;
+    let qnan_neg = 0xffc0_0001u32;
+    let snan = 0x7f80_0001u32;
+    let snan_neg = 0xff80_0001u32;
+
+    // Widening: vcvtb.f32.f16 s7, s0 (0xeef2, 0x3a40). Under AHP an
+    // exponent-31 half is a large normal: 0x7C00 is 65536, not an
+    // infinity, and 0x7FFF is the 131008 maximum. No IOC is raised for
+    // the pattern itself, and DN changes nothing (no NaN result).
+    assert_eq!(run_wide(0xeef2, 0x3a40, AHP, 0x7c00), (0x4780_0000, 0, 0x7c00));
+    assert_eq!(run_wide(0xeef2, 0x3a40, AHP, 0x7fff), (0x47ff_e000, 0, 0x7fff));
+    assert_eq!(run_wide(0xeef2, 0x3a40, AHP, 0xfc00), (0xc780_0000, 0, 0xfc00));
+    assert_eq!(run_wide(0xeef2, 0x3a40, AHP, 0xffff), (0xc7ff_e000, 0, 0xffff));
+    assert_eq!(run_wide(0xeef2, 0x3a40, AHP, 0x7c01), (0x4780_2000, 0, 0x7c01));
+    assert_eq!(run_wide(0xeef2, 0x3a40, AHP, 0x7e00), (0x47c0_0000, 0, 0x7e00));
+    assert_eq!(run_wide(0xeef2, 0x3a40, AHP, 0xfe01), (0xc7c0_2000, 0, 0xfe01));
+    assert_eq!(
+        run_wide(0xeef2, 0x3a40, AHP | DN, 0x7c01),
+        (0x4780_2000, 0, 0x7c01)
+    );
+    assert_eq!(
+        run_wide(0xeef2, 0x3a40, AHP | DN, 0x7fff),
+        (0x47ff_e000, 0, 0x7fff)
+    );
+    // Below exponent 31 AHP changes nothing, and FZ still has no
+    // effect on half-precision.
+    assert_eq!(run_wide(0xeef2, 0x3a40, AHP, 0x7bff), (0x477f_e000, 0, 0x7bff));
+    assert_eq!(run_wide(0xeef2, 0x3a40, AHP, 0x3c00), (one, 0, 0x3c00));
+    assert_eq!(
+        run_wide(0xeef2, 0x3a40, AHP | FZ, 0x0001),
+        (0x3380_0000, 0, 0x0001)
+    );
+    // AHP=0 controls: the stacked-base IEEE behavior is bit-identical.
+    assert_eq!(run_wide(0xeef2, 0x3a40, 0, 0x7c00), (inf, 0, 0x7c00));
+    assert_eq!(run_wide(0xeef2, 0x3a40, 0, 0x7c01), (0x7fc0_2000, IOC, 0x7c01));
+    assert_eq!(run_wide(0xeef2, 0x3a40, DN, 0x7fff), (0x7fc0_0000, 0, 0x7fff));
+    // vcvtt.f32.f16 s7, s0 (0xeef2, 0x3ac0) reads the TOP half: the
+    // bottom half is ignored, exponent-31 or not.
+    assert_eq!(
+        run_wide(0xeef2, 0x3ac0, AHP, 0x7fff_3c00),
+        (0x47ff_e000, 0, 0x7fff_3c00)
+    );
+    assert_eq!(
+        run_wide(0xeef2, 0x3ac0, AHP, 0x3c00_7fff),
+        (one, 0, 0x3c00_7fff)
+    );
+    // Aliasing: vcvtb.f32.f16 s0, s0 (0xeeb2, 0x0a40).
+    assert_eq!(run_alias(0xeeb2, 0x0a40, AHP, 0x7fff), (0x47ff_e000, 0));
+    assert_eq!(run_alias(0xeeb2, 0x0a40, AHP | DN, 0x7c01), (0x4780_2000, 0));
+    // The AHP bit itself survives the conversion: widening 1.0 is
+    // exact, so the raw FPSCR after it is exactly the vmsr seed.
+    let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xeef2, 0x3a40, 0xeef1, 0x0a10, 0x4770]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+    let abi = HostAbi::default();
+    let mut vm =
+        Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    vm.set_reg(1, AHP | DN);
+    vm.set_s(0, f32::from_bits(0x3c00));
+    vm.call(BASE).expect("run");
+    assert_eq!(vm.get_s_bits(7), one);
+    assert_eq!(vm.get_reg(0), AHP | DN);
+
+    // Narrowing: vcvtb.f16.f32 s7, s0 (0xeef3, 0x3a40). Under AHP a
+    // NaN input gives zero with IOC, whatever its sign, payload, or
+    // the DN bit; an infinity saturates to the largest half with IOC.
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, qnan), (0x0000, IOC));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, qnan_neg), (0x0000, IOC));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, snan), (0x0000, IOC));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, snan_neg), (0x0000, IOC));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, 0x7fff_ffff), (0x0000, IOC));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP | DN, qnan), (0x0000, IOC));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP | DN, qnan_neg), (0x0000, IOC));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, inf), (0x7fff, IOC));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, 0xff80_0000), (0xffff, IOC));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP | DN, inf), (0x7fff, IOC));
+    // Finite values: the IEEE maximum and the 65520 rounding boundary
+    // behave as before (0x7C00 is 65536 in this format), then the
+    // exponent-31 encodings take over up to the 131008 maximum.
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, one), (0x3c00, 0));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, 0x477f_e000), (0x7bff, 0));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, 0x477f_efff), (0x7bff, 0));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, 0x477f_f000), (0x7c00, 0));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, 0x4780_0000), (0x7c00, 0));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, 0x4780_2000), (0x7c01, 0));
+    // Round-to-nearest-even ties in the exponent-31 binade (spacing
+    // 64): 65568 ties to the even 0x7C00, 65632 ties to the even
+    // 0x7C02.
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, 0x4780_1000), (0x7c00, 0));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, 0x4780_3000), (0x7c02, 0));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, 0xc780_0000), (0xfc00, 0));
+    // The maximum itself and values just below the 131040 overflow
+    // threshold round to it with no IOC; at and past the threshold
+    // the result saturates with IOC.
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, 0x47ff_e000), (0x7fff, 0));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, 0x47ff_efff), (0x7fff, 0));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, 0xc7ff_e000), (0xffff, 0));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, 0x47ff_f000), (0x7fff, IOC));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, 0x4800_0000), (0x7fff, IOC));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, 0x7f7f_ffff), (0x7fff, IOC));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP, 0xc7ff_f000), (0xffff, IOC));
+    // FZ has no effect here either.
+    assert_eq!(
+        run_narrow(0xeef3, 0x3a40, AHP | FZ, (2f32.powi(-24)).to_bits()),
+        (0x0001, 0)
+    );
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP | FZ, qnan), (0x0000, IOC));
+    // RMode residual, pinned: the scalar narrow rounds to nearest
+    // even whatever FPSCR.RMode says (pre-existing, both AHP modes;
+    // RMode in scalar arithmetic is still unmodelled). Under RP the
+    // 65568 tie would round up to 0x7C01.
+    assert_eq!(run_narrow(0xeef3, 0x3a40, AHP | RP, 0x4780_1000), (0x7c00, 0));
+    // AHP=0 controls: IEEE behavior, DN, and the payload-truncation
+    // residual are all bit-identical to the stacked base.
+    assert_eq!(run_narrow(0xeef3, 0x3a40, 0, inf), (0x7c00, 0));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, 0, 0x4780_0000), (0x7c00, 0));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, 0, qnan_neg), (0xfe00, 0));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, DN, qnan_neg), (0x7e00, 0));
+    assert_eq!(run_narrow(0xeef3, 0x3a40, 0, 0x7fff_ffff), (0x7e00, 0));
+    // vcvtt.f16.f32 s7, s0 (0xeef3, 0x3ac0) writes the TOP half and
+    // keeps the low half of s7 (here 0xBEEF).
+    assert_eq!(
+        run_narrow_top(0xeef3, 0x3ac0, AHP, qnan_neg, 0xbeef),
+        (0x0000_beef, IOC)
+    );
+    assert_eq!(
+        run_narrow_top(0xeef3, 0x3ac0, AHP, inf, 0xbeef),
+        (0x7fff_beef, IOC)
+    );
+    assert_eq!(
+        run_narrow_top(0xeef3, 0x3ac0, AHP, 0x4780_2000, 0xbeef),
+        (0x7c01_beef, 0)
+    );
+    // Aliasing: vcvtb.f16.f32 s0, s0 (0xeeb3, 0x0a40) reads the f32
+    // before overwriting it and keeps the other half of s0.
+    assert_eq!(run_alias(0xeeb3, 0x0a40, AHP, qnan_neg), (0xffc0_0000, IOC));
+    assert_eq!(run_alias(0xeeb3, 0x0a40, AHP, inf), (0x7f80_7fff, IOC));
+    assert_eq!(run_alias(0xeeb3, 0x0a40, AHP, 0x4780_2000), (0x4780_7c01, 0));
+}
+
+#[test]
 fn fpscr_flush_to_zero_convert() {
     const IOC: u32 = 1;
     const OFC: u32 = 1 << 2;

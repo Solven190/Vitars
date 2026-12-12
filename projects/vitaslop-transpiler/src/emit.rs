@@ -6199,6 +6199,33 @@ fn emit_dn_bit(f: &mut Body) {
     f.instruction(&W::I32And);
 }
 
+// --- Alternative half-precision (FPSCR.AHP, bit 26) --------------------
+//
+// With AHP set the half format has no infinity and no NaN encoding:
+// exponent field 31 encodes large normals, (1.frac) * 2^16, up to
+// 131008 (0x7FFF). FPHalfToSingle therefore widens exponent-31 halves
+// to large finite singles and raises no IOC for the pattern itself,
+// and DN has nothing to canonicalize. FPSingleToHalf saturates an
+// infinity or an overflowing finite value to the largest half
+// (0x7FFF / 0xFFFF) and converts a NaN to zero, raising IOC in each
+// case; DN does not change either result, because the alternative
+// format has no NaN for DN to select. ARM ARM DDI0406C, conversion
+// pseudocode (A2-90/91). Only the scalar half arms read AHP; the NEON
+// half conversions use the standard FPSCR value (AHP clear) and are
+// untouched. The narrowing arm rounds to nearest even as before:
+// FPSCR.RMode in scalar arithmetic and in this conversion is a
+// pre-existing residual, in both AHP modes, and the overflow/inexact
+// cumulative flags of the narrowing arm stay unmodelled as before.
+
+/// Push FPSCR.AHP as 0/1.
+fn emit_ahp_bit(f: &mut Body) {
+    f.instruction(&W::GlobalGet(abi::fpscr_rest_global()));
+    f.instruction(&W::I32Const(26));
+    f.instruction(&W::I32ShrU);
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::I32And);
+}
+
 /// Replace the f32 result in S`rd` with the default NaN when FPSCR.DN
 /// is set and the result is a NaN. No-op when DN is clear, so the
 /// common DN=0 path pays only the bit test and the class test.
@@ -6920,6 +6947,11 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             // 0x7FC02000. The NaN case ORs the quiet bit in; a quiet NaN already has
             // it, so its DN=0 result is bit-identical to before. The input half sits
             // in L_T1, so this also holds when `sd` aliases `sm`.
+            //
+            // It also reads AHP: with AHP set an exponent-31 half is a large normal,
+            // (1.frac) * 2^16, never an infinity or NaN, so the IOC and the quiet-bit
+            // OR are suppressed and the result is rebuilt as sign : (31 + 112) :
+            // frac:Zeros(13). DN then has no NaN to canonicalize.
             const MAGIC: i32 = 0x7780_0000u32 as i32;
             const INF_NAN_THRESHOLD: i32 = 0x4780_0000u32 as i32;
             // h = the selected 16-bit half of sm, in the low bits (rest zero).
@@ -6963,16 +6995,53 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(&W::I32Shl);
             f.instruction(&W::I32Or);
             f.instruction(&W::LocalSet(L_T0)); // result
-            // A signaling NaN input raises IOC, DN or not.
+            // A signaling NaN input raises IOC, DN or not. Under AHP
+            // there is no NaN encoding, so the pattern is a large
+            // normal and raises nothing.
             emit_snan16_local(f, L_T1);
+            emit_ahp_bit(f);
+            f.instruction(&W::I32Eqz);
+            f.instruction(&W::I32And);
             emit_ioc_or(f);
             // Quiet a NaN result: the multiply's shift drops the quiet
             // bit for a signaling input (0x7C01 -> 0x7FC02000), and is
             // a no-op for a quiet NaN, whose bit 22 is already set.
+            // Suppressed under AHP, where the fraction bits are a
+            // mantissa, not a NaN payload.
             emit_nan16_local(f, L_T1);
+            emit_ahp_bit(f);
+            f.instruction(&W::I32Eqz);
+            f.instruction(&W::I32And);
             f.instruction(&W::If(BlockType::Empty));
             f.instruction(&W::LocalGet(L_T0));
             f.instruction(&W::I32Const(0x0040_0000));
+            f.instruction(&W::I32Or);
+            f.instruction(&W::LocalSet(L_T0));
+            f.instruction(&W::End);
+            // Under AHP an exponent-31 half widens to the large normal
+            // sign : 0x4780_0000 (2^16) : frac:Zeros(13), replacing the
+            // infinity/NaN the multiply forced above (0x7C00 -> 65536,
+            // 0x7FFF -> 131008).
+            emit_ahp_bit(f);
+            f.instruction(&W::LocalGet(L_T1));
+            f.instruction(&W::I32Const(0x7c00));
+            f.instruction(&W::I32And);
+            f.instruction(&W::I32Const(0x7c00));
+            f.instruction(&W::I32Eq);
+            f.instruction(&W::I32And);
+            f.instruction(&W::If(BlockType::Empty));
+            f.instruction(&W::LocalGet(L_T1));
+            f.instruction(&W::I32Const(0x8000));
+            f.instruction(&W::I32And);
+            f.instruction(&W::I32Const(16));
+            f.instruction(&W::I32Shl);
+            f.instruction(&W::I32Const(0x4780_0000));
+            f.instruction(&W::I32Or);
+            f.instruction(&W::LocalGet(L_T1));
+            f.instruction(&W::I32Const(0x03ff));
+            f.instruction(&W::I32And);
+            f.instruction(&W::I32Const(13));
+            f.instruction(&W::I32Shl);
             f.instruction(&W::I32Or);
             f.instruction(&W::LocalSet(L_T0));
             f.instruction(&W::End);
@@ -6994,6 +7063,14 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             // aliases `sm`. The narrow already yields 0x7E00 for a positive NaN, so
             // under DN only a negative NaN changes value (0xFE00 -> 0x7E00); under DN=0
             // the narrow's result is kept exactly, payload truncation included.
+            //
+            // It also reads AHP, which wins over DN: a NaN input gives zero with IOC
+            // (the alternative format has no NaN to select), an infinity or a finite
+            // value past the 131040 rounding threshold saturates to the largest half
+            // 0x7FFF / 0xFFFF with IOC, and a finite value from 65536 up rounds into
+            // the exponent-31 encodings. Below 65536 the narrow's result is already
+            // the alternative encoding, including 65520..65535 rounding to 0x7C00,
+            // which is 65536 in this format.
             f.instruction(&W::GlobalGet(abi::vfp_s_global(*sm)));
             f.instruction(&W::LocalTee(L_T0)); // input bits, kept for the NaN tests
             f.instruction(&W::I32x4Splat);
@@ -7005,12 +7082,97 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             emit_snan32_local(f, L_T0);
             emit_ioc_or(f);
             // Under DN a NaN input narrows to the default NaN 0x7E00.
+            // The AHP fixup below runs after this and overwrites it, so
+            // AHP wins when both bits are set.
             f.instruction(&W::LocalTee(L_T1)); // half result
             emit_dn_bit(f);
             emit_nan32_local(f, L_T0);
             f.instruction(&W::I32And);
             f.instruction(&W::If(BlockType::Empty));
             f.instruction(&W::I32Const(0x7e00));
+            f.instruction(&W::LocalSet(L_T1));
+            f.instruction(&W::End);
+            // AHP fixup. L_T2 holds |input| for the range tests; the
+            // input bits stay in L_T0 for the sign and mantissa.
+            f.instruction(&W::LocalGet(L_T0));
+            f.instruction(&W::I32Const(0x7fff_ffff));
+            f.instruction(&W::I32And);
+            f.instruction(&W::LocalSet(L_T2)); // |input|
+            // A NaN input gives zero with IOC, whatever its sign or
+            // payload and whatever DN says.
+            emit_ahp_bit(f);
+            emit_nan32_local(f, L_T0);
+            f.instruction(&W::I32And);
+            f.instruction(&W::If(BlockType::Empty));
+            f.instruction(&W::I32Const(0));
+            f.instruction(&W::LocalSet(L_T1));
+            f.instruction(&W::I32Const(1));
+            emit_ioc_or(f);
+            f.instruction(&W::End);
+            // An infinity, or a finite value at or past 131040 (the
+            // midpoint above the 131008 maximum, where round-to-nearest
+            // overflows), saturates to the largest half with IOC.
+            // |input| >= 0x47FF_F000 covers both, NaNs excluded above
+            // by their larger magnitude but already replaced with zero;
+            // the NaN test is repeated here so a NaN cannot saturate.
+            emit_ahp_bit(f);
+            f.instruction(&W::LocalGet(L_T2));
+            f.instruction(&W::I32Const(0x47ff_f000));
+            f.instruction(&W::I32GeU);
+            f.instruction(&W::I32And);
+            emit_nan32_local(f, L_T0);
+            f.instruction(&W::I32Eqz);
+            f.instruction(&W::I32And);
+            f.instruction(&W::If(BlockType::Empty));
+            f.instruction(&W::LocalGet(L_T0));
+            f.instruction(&W::I32Const(16));
+            f.instruction(&W::I32ShrU);
+            f.instruction(&W::I32Const(0x8000));
+            f.instruction(&W::I32And);
+            f.instruction(&W::I32Const(0x7fff));
+            f.instruction(&W::I32Or);
+            f.instruction(&W::LocalSet(L_T1));
+            f.instruction(&W::I32Const(1));
+            emit_ioc_or(f);
+            f.instruction(&W::End);
+            // A finite value in [65536, 131040) rounds into the
+            // exponent-31 encodings: the f32 exponent field is 143
+            // throughout, so only the mantissa rounds, to nearest even
+            // (add 0x0FFF plus the kept bit, then drop 13 bits). The
+            // saturation test above has already taken the values whose
+            // rounding would carry past 0x7FFF.
+            emit_ahp_bit(f);
+            f.instruction(&W::LocalGet(L_T2));
+            f.instruction(&W::I32Const(0x4780_0000));
+            f.instruction(&W::I32GeU);
+            f.instruction(&W::I32And);
+            f.instruction(&W::LocalGet(L_T2));
+            f.instruction(&W::I32Const(0x47ff_f000));
+            f.instruction(&W::I32LtU);
+            f.instruction(&W::I32And);
+            f.instruction(&W::If(BlockType::Empty));
+            f.instruction(&W::LocalGet(L_T0));
+            f.instruction(&W::I32Const(16));
+            f.instruction(&W::I32ShrU);
+            f.instruction(&W::I32Const(0x8000));
+            f.instruction(&W::I32And);
+            f.instruction(&W::I32Const(0x7c00));
+            f.instruction(&W::I32Or);
+            // Rounded fraction: ((mant + 0x0FFF + ((mant >> 13) & 1)) >> 13)
+            f.instruction(&W::LocalGet(L_T0));
+            f.instruction(&W::I32Const(0x007f_ffff));
+            f.instruction(&W::I32And);
+            f.instruction(&W::I32Const(0x0fff));
+            f.instruction(&W::I32Add);
+            f.instruction(&W::LocalGet(L_T0));
+            f.instruction(&W::I32Const(13));
+            f.instruction(&W::I32ShrU);
+            f.instruction(&W::I32Const(1));
+            f.instruction(&W::I32And);
+            f.instruction(&W::I32Add);
+            f.instruction(&W::I32Const(13));
+            f.instruction(&W::I32ShrU);
+            f.instruction(&W::I32Or);
             f.instruction(&W::LocalSet(L_T1));
             f.instruction(&W::End);
             f.instruction(&W::LocalGet(L_T1));
