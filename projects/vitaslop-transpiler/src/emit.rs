@@ -6188,8 +6188,13 @@ fn emit_fz_clear_bit(f: &mut Body) {
 // 0x7FC02000, not to the 0x7F802000 the raw multiply gives; see the
 // probe. The f32->f16 arm propagates the NaN payload under DN=0
 // (sign : '11111' : '1' : operand<21:13>, so 0x7FFFFFFF -> 0x7FFF)
-// in a scalar fixup after the shared SIMD narrow; the NEON lanes
-// keep the narrow's own NaN result.
+// in a scalar fixup after the shared SIMD narrow. The NEON half
+// conversions are different: Advanced SIMD runs with the standard
+// FPSCR value, '00000' : FPSCR.AHP : '11' : Zeros(24), so DN and FZ
+// are always set and RMode is always RN whatever FPSCR holds, while
+// AHP is the real bit. A NEON NaN lane therefore always gives the
+// default NaN (sign and payload dropped) under AHP=0, and the seeded
+// DN bit cannot change it; see the NEON half arms.
 
 /// Push FPSCR.DN as 0/1.
 fn emit_dn_bit(f: &mut Body) {
@@ -6211,9 +6216,10 @@ fn emit_dn_bit(f: &mut Body) {
 // (0x7FFF / 0xFFFF) and converts a NaN to zero, raising IOC in each
 // case; DN does not change either result, because the alternative
 // format has no NaN for DN to select. ARM ARM DDI0406C, conversion
-// pseudocode (A2-90/91). Only the scalar half arms read AHP; the NEON
-// half conversions use the standard FPSCR value (AHP clear) and are
-// untouched. The narrowing arm rounds to nearest even as before:
+// pseudocode (A2-90/91). The NEON half conversions read AHP too:
+// the standard FPSCR value carries the real AHP bit (only DN, FZ and
+// RMode are forced), so their arms apply the same alternative-format
+// rules per lane. The narrowing arms round to nearest even as before:
 // FPSCR.RMode in scalar arithmetic and in this conversion is a
 // pre-existing residual, in both AHP modes, and the overflow/inexact
 // cumulative flags of the narrowing arm stay unmodelled as before.
@@ -7056,7 +7062,8 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             // Scalar f32 -> f16 (RNE) into ONE 16-bit half of S`sd`; the other half is
             // kept, as the architecture specifies for `vcvtb`/`vcvtt`. The finite
             // rounding is the vector narrow's own, on a splat; the NaN, DN and AHP
-            // fixups below are scalar-only, so this arm can differ from NEON there.
+            // fixups below read the real FPSCR, where the NEON arm's standard value
+            // forces DN, so the two can differ on a NaN lane at DN=0.
             // FZ has no effect on half-precision calculations (see
             // `CvtF32FromHalf`), so no flush here.
             //
@@ -10199,6 +10206,163 @@ fn emit_neon_snan_ioc(f: &mut Body, locals: &[u32]) {
     emit_neon_flag_from_mask(f, 0);
 }
 
+/// Push `|x|` for the f32 lanes of the `v128` in `local`.
+fn emit_neon_abs_f32(f: &mut Body, local: u32) {
+    f.instruction(&W::LocalGet(local));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff_ffff)));
+    f.instruction(&W::V128And);
+}
+
+/// NEON half widening fixup: `L_V128A` holds the four halves zero-extended,
+/// `L_V128B` the base IEEE widening, `L_T0` the flag accumulator. Advanced
+/// SIMD uses the standard FPSCR value (real AHP, DN and FZ forced set), so
+/// under AHP=0 every NaN lane gives the default NaN 0x7FC00000 - sign and
+/// payload dropped, whatever FPSCR.DN holds - and a signaling NaN lane
+/// raises IOC. Under AHP=1 an exponent-31 lane is a large normal,
+/// sign : 0x4780_0000 : frac:Zeros(13), and raises nothing. Half subnormals
+/// never flush (FZ16 is ARMv8-only), so no IDC here.
+fn emit_neon_half_widen_fixup(f: &mut Body) {
+    emit_ahp_bit(f);
+    f.instruction(&W::If(BlockType::Empty));
+    // Large-normal candidate, selected in the exponent-31 lanes.
+    f.instruction(&W::LocalGet(L_V128A));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x8000)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::I32Const(16));
+    f.instruction(&W::I32x4Shl);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x4780_0000)));
+    f.instruction(&W::V128Or);
+    f.instruction(&W::LocalGet(L_V128A));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x03ff)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::I32Const(13));
+    f.instruction(&W::I32x4Shl);
+    f.instruction(&W::V128Or);
+    f.instruction(&W::LocalGet(L_V128B));
+    f.instruction(&W::LocalGet(L_V128A));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7c00)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7c00)));
+    f.instruction(&W::I32x4Eq);
+    f.instruction(&W::V128Bitselect);
+    f.instruction(&W::LocalSet(L_V128B));
+    f.instruction(&W::Else);
+    // IOC from any signaling NaN lane: 0x7C00 < |h| < 0x7E00.
+    f.instruction(&W::LocalGet(L_V128A));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7c00)));
+    f.instruction(&W::I32x4GtU);
+    f.instruction(&W::LocalGet(L_V128A));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7e00)));
+    f.instruction(&W::I32x4LtU);
+    f.instruction(&W::V128And);
+    emit_neon_flag_from_mask(f, 0);
+    // Default NaN in every NaN lane: |h| > 0x7C00.
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fc0_0000)));
+    f.instruction(&W::LocalGet(L_V128B));
+    f.instruction(&W::LocalGet(L_V128A));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7c00)));
+    f.instruction(&W::I32x4GtU);
+    f.instruction(&W::V128Bitselect);
+    f.instruction(&W::LocalSet(L_V128B));
+    f.instruction(&W::End);
+}
+
+/// NEON half narrowing fixup: `L_V128D` holds the flushed f32 input lanes,
+/// `L_V128A` the base narrow's halves, `L_T0` the flag accumulator. The
+/// standard FPSCR value forces DN, so under AHP=0 every NaN lane gives the
+/// default half NaN 0x7E00 (the base narrow keeps the sign) and a signaling
+/// NaN lane raises IOC. Under AHP=1 a NaN lane gives zero, an infinity or a
+/// finite lane at or past 131040 saturates to 0x7FFF / 0xFFFF, IOC in each
+/// case, and a finite lane in [65536, 131040) rounds to nearest even into
+/// the exponent-31 encodings. The overflow/inexact flags of a finite narrow
+/// stay unmodelled, as in the scalar arm.
+fn emit_neon_half_narrow_fixup(f: &mut Body) {
+    emit_ahp_bit(f);
+    f.instruction(&W::If(BlockType::Empty));
+    // IOC from any lane at or past the saturation threshold: a NaN, an
+    // infinity, or a finite overflow all sit there.
+    emit_neon_abs_f32(f, L_V128D);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x47ff_f000)));
+    f.instruction(&W::I32x4GeU);
+    emit_neon_flag_from_mask(f, 0);
+    // Exponent-31 candidate: sign | 0x7C00 | RN-even rounded fraction. The
+    // f32 exponent field is 143 throughout [65536, 131040), so only the
+    // mantissa rounds, and it cannot carry past 0x7FFF there.
+    f.instruction(&W::LocalGet(L_V128D));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x8000_0000)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::I32Const(16));
+    f.instruction(&W::I32x4ShrU);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7c00)));
+    f.instruction(&W::V128Or);
+    f.instruction(&W::LocalGet(L_V128D));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x007f_ffff)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x0fff)));
+    f.instruction(&W::I32x4Add);
+    f.instruction(&W::LocalGet(L_V128D));
+    f.instruction(&W::I32Const(13));
+    f.instruction(&W::I32x4ShrU);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 1)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::I32x4Add);
+    f.instruction(&W::I32Const(13));
+    f.instruction(&W::I32x4ShrU);
+    f.instruction(&W::V128Or);
+    f.instruction(&W::LocalGet(L_V128A));
+    emit_neon_abs_f32(f, L_V128D);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x4780_0000)));
+    f.instruction(&W::I32x4GeU);
+    emit_neon_abs_f32(f, L_V128D);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x47ff_f000)));
+    f.instruction(&W::I32x4LtU);
+    f.instruction(&W::V128And);
+    f.instruction(&W::V128Bitselect);
+    f.instruction(&W::LocalSet(L_V128A));
+    // Saturation candidate, selected at or past 131040 (NaN lanes included,
+    // replaced with zero below).
+    f.instruction(&W::LocalGet(L_V128D));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x8000_0000)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::I32Const(16));
+    f.instruction(&W::I32x4ShrU);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7fff)));
+    f.instruction(&W::V128Or);
+    f.instruction(&W::LocalGet(L_V128A));
+    emit_neon_abs_f32(f, L_V128D);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x47ff_f000)));
+    f.instruction(&W::I32x4GeU);
+    f.instruction(&W::V128Bitselect);
+    f.instruction(&W::LocalSet(L_V128A));
+    // A NaN lane gives zero, whatever its sign or payload.
+    f.instruction(&W::V128Const(0));
+    f.instruction(&W::LocalGet(L_V128A));
+    emit_neon_abs_f32(f, L_V128D);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7f80_0000)));
+    f.instruction(&W::I32x4GtU);
+    f.instruction(&W::V128Bitselect);
+    f.instruction(&W::LocalSet(L_V128A));
+    f.instruction(&W::Else);
+    // IOC from any signaling NaN lane.
+    emit_neon_snan_mask(f, L_V128D);
+    emit_neon_flag_from_mask(f, 0);
+    // Default NaN in every NaN lane, sign dropped.
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7e00)));
+    f.instruction(&W::LocalGet(L_V128A));
+    emit_neon_abs_f32(f, L_V128D);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7f80_0000)));
+    f.instruction(&W::I32x4GtU);
+    f.instruction(&W::V128Bitselect);
+    f.instruction(&W::LocalSet(L_V128A));
+    f.instruction(&W::End);
+}
+
 /// The cumulative-flag half of a NEON f32 add/sub/mul: `L_V128A` and `L_V128B` hold the
 /// flushed operands, `L_V128C` the rounded f32x4 result. ORs OFC/UFC/IXC/IOC into `L_T0`
 /// and leaves the result-flushed value on the stack. Clobbers `L_V128C`, `L_V128D`.
@@ -11860,13 +12024,16 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
             neon_set(f, *dst);
         }
         CvtHalfToFloat { dst, src } => {
-            // IEEE f16 -> f32 on four lanes at once, the same branchless conversion the
+            // f16 -> f32 on four lanes at once, the same branchless conversion the
             // scalar `CvtF32FromHalf` uses (Giesen), lifted to SIMD: scale the
             // exponent/mantissa bits by a float multiply, force the exponent for
-            // inf/NaN, then splice the sign back in. Nothing here branches, so all four
-            // lanes take the same path whatever they hold.
+            // inf/NaN, then splice the sign back in. The standard FPSCR value then
+            // applies per lane (see `emit_neon_half_widen_fixup`): DN is forced, so
+            // a NaN lane gives the default NaN, and the real AHP bit selects the
+            // alternative format. Half subnormals never flush.
             const MAGIC: i32 = 0x7780_0000u32 as i32; // 2^112, the f16->f32 bias difference
             const INF_NAN_THRESHOLD: i32 = 0x4780_0000u32 as i32; // 65536.0
+            emit_neon_flags_init(f);
             // h = the four halves, zero-extended to i32 lanes. `extend_low` takes exactly
             // the low 64 bits, which is the `Dm` operand.
             neon_get(f, *src);
@@ -11899,29 +12066,42 @@ fn emit_neon(f: &mut Body, op: &crate::ir::NeonStmt, base: u32, func_addr: u32) 
             f.instruction(&W::I32Const(16));
             f.instruction(&W::I32x4Shl);
             f.instruction(&W::V128Or);
+            f.instruction(&W::LocalSet(L_V128B)); // base result
+            emit_neon_half_widen_fixup(f);
+            f.instruction(&W::LocalGet(L_V128B));
             neon_set(f, *dst);
+            emit_neon_flags_commit(f);
         }
         CvtFloatToHalf { dst, src } => {
-            // IEEE f32 -> f16, round-to-nearest-even, four lanes at once and branchless
+            // f32 -> f16, round-to-nearest-even, four lanes at once and branchless
             // (Giesen float_to_half_fast3_rtne, restated in SIMD). Every lane computes
             // all three candidate results - inf/NaN, subnormal, normal - and selects
-            // between them with masks, because a vector cannot branch per lane.
+            // between them with masks, because a vector cannot branch per lane. The
+            // standard FPSCR value then applies per lane (see
+            // `emit_neon_half_narrow_fixup`): DN is forced, so a NaN lane gives the
+            // default half NaN, and the real AHP bit selects the alternative format.
             //
             // A retail title executes this to store animation data as half-float, so
             // "close enough" is not available: the goldens in
             // `vitaslop-conformance-suite-arm` come from qemu and pin the tie-breaking,
             // the overflow to infinity, the NaN preservation and the subnormal boundary.
             //
-            // The f32 source flushes first (IDC): a subnormal converts to f16 zero
-            // either way, and half-precision results are exempt from flush-to-zero.
+            // The f32 source flushes first (IDC): the standard value forces FZ, a
+            // subnormal converts to f16 zero either way, and half-precision results
+            // are exempt from flush-to-zero.
             emit_neon_flags_init(f);
             neon_get(f, *src);
             f.instruction(&W::LocalSet(L_V128A));
             emit_neon_flush_f32(f, L_V128A);
+            // Keep the flushed input for the fixup: the narrow clobbers A..C.
+            f.instruction(&W::LocalGet(L_V128A));
+            f.instruction(&W::LocalSet(L_V128D));
             f.instruction(&W::LocalGet(L_V128A));
             f32x4_to_f16_lanes(f);
+            f.instruction(&W::LocalSet(L_V128A)); // base halves
+            emit_neon_half_narrow_fixup(f);
             // Pack the four 16-bit results into the low 8 bytes - the `Dd` destination.
-            f.instruction(&W::LocalTee(L_V128A));
+            f.instruction(&W::LocalGet(L_V128A));
             f.instruction(&W::LocalGet(L_V128A));
             f.instruction(&W::I8x16Shuffle([0, 1, 4, 5, 8, 9, 12, 13, 0, 0, 0, 0, 0, 0, 0, 0]));
             neon_set(f, *dst);

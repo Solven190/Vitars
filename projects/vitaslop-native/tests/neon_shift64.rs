@@ -4831,7 +4831,7 @@ fn fpscr_default_nan_convert() {
     // vcvtb.f16.f32 s7, s0 (0xeef3, 0x3a40): the half lands in the low
     // 16 bits of s7. Under DN a NaN input gives the default half NaN
     // 0x7E00 whatever its sign or payload; a signaling NaN also
-    // raises IOC. Under DN=0 the narrow's result is kept exactly.
+    // raises IOC. Under DN=0 the NaN payload propagates instead.
     assert_eq!(half32(0xeef3, 0x3a40, DN, 0x7fc0_0000), (0x7e00, 0));
     assert_eq!(half32(0xeef3, 0x3a40, 0, 0x7fc0_0000), (0x7e00, 0));
     assert_eq!(half32(0xeef3, 0x3a40, DN, qnan), (0x7e00, 0));
@@ -5288,8 +5288,8 @@ fn fpscr_half_nan_payload() {
     // the default NaN 0x7E00 and AHP=1 gives zero with IOC, whatever
     // the payload. Expectations pre-computed exhaustively over every
     // f32 NaN fraction, both signs (stage2-fpscr-halfpayload-sim.py).
-    // The NEON lanes are out of scope and keep the vector narrow's
-    // own NaN result.
+    // The NEON lanes differ: their standard FPSCR value forces DN,
+    // so no payload propagates there (see fpscr_neon_half).
     const IOC: u32 = 1;
     const AHP: u32 = 1 << 26;
     const DN: u32 = 1 << 25;
@@ -5388,6 +5388,246 @@ fn fpscr_half_nan_payload() {
     // other half of s0 keeps its bits.
     assert_eq!(run_alias(0, 0xffdf_ffff), (0xffdf_feff, 0));
     assert_eq!(run_alias(0, 0x7fbf_ffff), (0x7fbf_7fff, IOC));
+}
+
+#[test]
+fn fpscr_neon_half() {
+    // NEON half conversions (vcvt.f32.f16 Qd, Dm and vcvt.f16.f32
+    // Dd, Qm; there is no two-lane form) run with the standard FPSCR
+    // value '00000' : FPSCR.AHP : '11' : Zeros(24): AHP is the real
+    // bit, DN and FZ are always set, RMode is always RN. So a NaN
+    // lane always gives the default NaN under AHP=0 (sign and payload
+    // dropped, seeded DN irrelevant), a signaling NaN lane raises
+    // IOC once however many lanes signal, and under AHP=1 the
+    // alternative format applies per lane exactly as in the scalar
+    // arms. Lanes are independent. Half subnormals never flush;
+    // f32 subnormal inputs flush with IDC. Expectations
+    // pre-computed exhaustively (stage2-fpscr-neonhalf-sim.py).
+    const IOC: u32 = 1;
+    const IDC: u32 = 1 << 7;
+    const FLAGS: u32 = IOC | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | IDC;
+    const AHP: u32 = 1 << 26;
+    const DN: u32 = 1 << 25;
+    const FZ: u32 = 1 << 24;
+    const RP: u32 = 1 << 22;
+    const DEF32: u32 = 0x7fc0_0000;
+    // vcvt.f32.f16 q1, d1 (0xffb6, 0x2701): halves in d1, f32 lanes
+    // in q1. Returns (lanes, fpscr flags).
+    let widen = |seed: u32, halves: [u16; 4]| -> ([u32; 4], u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xffb6, 0x2701, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(2, f32::from_bits(u32::from(halves[0]) | (u32::from(halves[1]) << 16)));
+        vm.set_s(3, f32::from_bits(u32::from(halves[2]) | (u32::from(halves[3]) << 16)));
+        for n in 4..8 {
+            vm.set_s(n, f32::from_bits(0xdead_beef));
+        }
+        vm.call(BASE).expect("run");
+        (
+            [vm.get_s_bits(4), vm.get_s_bits(5), vm.get_s_bits(6), vm.get_s_bits(7)],
+            vm.get_reg(0) & FLAGS,
+        )
+    };
+    // vcvt.f16.f32 d2, q0 (0xffb6, 0x2600): f32 lanes in q0, halves
+    // in d2. Returns (halves, fpscr flags).
+    let narrow = |seed: u32, lanes: [u32; 4]| -> ([u16; 4], u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xffb6, 0x2600, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        for (n, w) in lanes.iter().enumerate() {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.set_s(4, f32::from_bits(0xdead_beef));
+        vm.set_s(5, f32::from_bits(0xdead_beef));
+        vm.call(BASE).expect("run");
+        let (lo, hi) = (vm.get_s_bits(4), vm.get_s_bits(5));
+        (
+            [lo as u16, (lo >> 16) as u16, hi as u16, (hi >> 16) as u16],
+            vm.get_reg(0) & FLAGS,
+        )
+    };
+
+    // Controls: finite, infinity and subnormal-half lanes.
+    assert_eq!(
+        widen(0, [0x3c00, 0x7c00, 0xfc00, 0x0001]),
+        ([0x3f80_0000, 0x7f80_0000, 0xff80_0000, 0x3380_0000], 0)
+    );
+    assert_eq!(
+        narrow(0, [0x7f80_0000, 0xff80_0000, 0x3f80_0000, 0x8000_0000]),
+        ([0x7c00, 0xfc00, 0x3c00, 0x8000], 0)
+    );
+    // Mixed NaN lanes: every NaN gives the default NaN, the finite
+    // lane is exact, and the one signaling lane raises IOC.
+    assert_eq!(
+        widen(0, [0x7fff, 0x7c01, 0xfe00, 0x3c00]),
+        ([DEF32, DEF32, DEF32, 0x3f80_0000], IOC)
+    );
+    // The seeded DN, FZ and RMode cannot change that: DN is forced.
+    assert_eq!(
+        widen(DN | FZ | RP, [0x7fff, 0x7c01, 0xfe00, 0x3c00]),
+        ([DEF32, DEF32, DEF32, 0x3f80_0000], IOC)
+    );
+    // Quiet NaNs alone raise nothing, payload extremes included.
+    assert_eq!(
+        widen(0, [0x7e00, 0x7fff, 0xfe00, 0xffff]),
+        ([DEF32, DEF32, DEF32, DEF32], 0)
+    );
+    // A signaling NaN in one lane only: IOC, other lanes exact.
+    assert_eq!(
+        widen(0, [0x3c00, 0x4000, 0x7c01, 0xbc00]),
+        ([0x3f80_0000, 0x4000_0000, DEF32, 0xbf80_0000], IOC)
+    );
+    // AHP widening: exponent-31 lanes are large normals, no IOC,
+    // and DN seeded alongside changes nothing.
+    assert_eq!(
+        widen(AHP, [0x7c00, 0x7fff, 0xfc01, 0xffff]),
+        ([0x4780_0000, 0x47ff_e000, 0xc780_2000, 0xc7ff_e000], 0)
+    );
+    assert_eq!(
+        widen(AHP | DN, [0x7c00, 0x7fff, 0xfc01, 0xffff]),
+        ([0x4780_0000, 0x47ff_e000, 0xc780_2000, 0xc7ff_e000], 0)
+    );
+    // AHP with FZ seeded: half subnormals still never flush.
+    assert_eq!(
+        widen(AHP | FZ, [0x0001, 0x8001, 0x03ff, 0x0400]),
+        ([0x3380_0000, 0xb380_0000, 0x387f_c000, 0x3880_0000], 0)
+    );
+    assert_eq!(
+        widen(AHP, [0x8000, 0x0000, 0x7bff, 0xfbff]),
+        ([0x8000_0000, 0, 0x477f_e000, 0xc77f_e000], 0)
+    );
+
+    // Narrowing mixed NaN lanes: default half NaN, sign dropped.
+    assert_eq!(
+        narrow(0, [0x7fff_ffff, 0xffc0_0000, 0x7f80_0001, 0x3f80_0000]),
+        ([0x7e00, 0x7e00, 0x7e00, 0x3c00], IOC)
+    );
+    assert_eq!(
+        narrow(DN | FZ | RP, [0x7fff_ffff, 0xffc0_0000, 0x7f80_0001, 0x3f80_0000]),
+        ([0x7e00, 0x7e00, 0x7e00, 0x3c00], IOC)
+    );
+    // Quiet NaNs alone raise nothing.
+    assert_eq!(
+        narrow(0, [0x7fc0_0000, 0xffff_ffff, 0x7fe0_0000, 0xffc0_2000]),
+        ([0x7e00, 0x7e00, 0x7e00, 0x7e00], 0)
+    );
+    // A signaling NaN in one lane only: IOC, other lanes exact.
+    assert_eq!(
+        narrow(0, [0x3f80_0000, 0x4000_0000, 0x7f9f_ffff, 0xbf80_0000]),
+        ([0x3c00, 0x4000, 0x7e00, 0xbc00], IOC)
+    );
+    // Finite overflow to infinity (65520 ties up). OFC/IXC of the
+    // narrow stay unmodelled, as in the scalar arm: flags pin that.
+    assert_eq!(
+        narrow(0, [0x7f80_0000, 0xff80_0000, 0x477f_f000, 0x477f_e000]),
+        ([0x7c00, 0xfc00, 0x7c00, 0x7bff], 0)
+    );
+    // f32 subnormal inputs flush with IDC even with FZ seeded clear;
+    // the smallest normal half and 2^-24 stay exact.
+    assert_eq!(
+        narrow(0, [0x0000_0001, 0x8000_0001, 0x3880_0000, 0x3380_0000]),
+        ([0x0000, 0x8000, 0x0400, 0x0001], IDC)
+    );
+    // RMode is forced to RN: ties at 1.0 round to even under RP.
+    assert_eq!(
+        narrow(RP, [0x3f80_1000, 0x3f80_3000, 0x3f80_0000, 0xbf80_1000]),
+        ([0x3c00, 0x3c02, 0x3c00, 0xbc00], 0)
+    );
+    // AHP narrowing: NaN to zero, infinity and the 131040 threshold
+    // saturate, IOC in each case.
+    assert_eq!(
+        narrow(AHP, [0x7fff_ffff, 0x7f80_0000, 0xff80_0000, 0x47ff_f000]),
+        ([0x0000, 0x7fff, 0xffff, 0x7fff], IOC)
+    );
+    assert_eq!(
+        narrow(AHP | DN, [0xffff_ffff, 0xc7ff_f000, 0x4780_0000, 0xc780_0000]),
+        ([0x0000, 0xffff, 0x7c00, 0xfc00], IOC)
+    );
+    // AHP exponent-31 rounding: RN ties to even (65568, 65632), the
+    // 65520 midpoint rounds to 0x7C00, just below 131040 rounds to
+    // the maximum; none of these raises IOC.
+    assert_eq!(
+        narrow(AHP, [0x4780_1000, 0x4780_3000, 0x477f_f000, 0x47ff_efff]),
+        ([0x7c00, 0x7c02, 0x7c00, 0x7fff], 0)
+    );
+    // AHP negative saturation boundary and a flushed subnormal lane:
+    // IDC only, the saturated-looking lane below 131040 is exact.
+    assert_eq!(
+        narrow(AHP, [0xc7ff_efff, 0x477f_e000, 0x3f80_0000, 0x0000_0001]),
+        ([0xffff, 0x7bff, 0x3c00, 0x0000], IDC)
+    );
+
+    // Aliasing widening vcvt.f32.f16 q0, d0 (0xffb6, 0x0700): the
+    // destination quadword covers the source doubleword.
+    let widen_alias = |seed: u32, halves: [u16; 4]| -> ([u32; 4], u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xffb6, 0x0700, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(u32::from(halves[0]) | (u32::from(halves[1]) << 16)));
+        vm.set_s(1, f32::from_bits(u32::from(halves[2]) | (u32::from(halves[3]) << 16)));
+        vm.set_s(2, f32::from_bits(0xdead_beef));
+        vm.set_s(3, f32::from_bits(0xdead_beef));
+        vm.call(BASE).expect("run");
+        (
+            [vm.get_s_bits(0), vm.get_s_bits(1), vm.get_s_bits(2), vm.get_s_bits(3)],
+            vm.get_reg(0) & FLAGS,
+        )
+    };
+    assert_eq!(
+        widen_alias(0, [0x7c01, 0x3c00, 0xffff, 0x7c00]),
+        ([DEF32, 0x3f80_0000, DEF32, 0x7f80_0000], IOC)
+    );
+    assert_eq!(
+        widen_alias(AHP, [0x7c01, 0x3c00, 0xffff, 0x7c00]),
+        ([0x4780_2000, 0x3f80_0000, 0xc7ff_e000, 0x4780_0000], 0)
+    );
+    // Aliasing narrowing vcvt.f16.f32 d0, q0 (0xffb6, 0x0600): the
+    // destination doubleword is the low half of the source quadword;
+    // the high half (s2, s3) keeps its bits.
+    let narrow_alias = |seed: u32, lanes: [u32; 4]| -> ([u16; 4], u32, u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xffb6, 0x0600, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        for (n, w) in lanes.iter().enumerate() {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        let (lo, hi) = (vm.get_s_bits(0), vm.get_s_bits(1));
+        (
+            [lo as u16, (lo >> 16) as u16, hi as u16, (hi >> 16) as u16],
+            vm.get_reg(0) & FLAGS,
+            vm.get_s_bits(2),
+            vm.get_s_bits(3),
+        )
+    };
+    assert_eq!(
+        narrow_alias(0, [0x7f80_0001, 0x3f80_0000, 0xffff_ffff, 0x7f80_0000]),
+        ([0x7e00, 0x3c00, 0x7e00, 0x7c00], IOC, 0xffff_ffff, 0x7f80_0000)
+    );
+    assert_eq!(
+        narrow_alias(AHP, [0x7f80_0001, 0x4780_0000, 0xffff_ffff, 0x7f80_0000]),
+        ([0x0000, 0x7c00, 0x0000, 0x7fff], IOC, 0xffff_ffff, 0x7f80_0000)
+    );
 }
 
 #[test]
