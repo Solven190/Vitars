@@ -8469,3 +8469,195 @@ fn fpscr_narrow_rmode() {
         ([0x3c00, 0x7bff, 0x0000, 0xbc00], IXC | UFC)
     );
 }
+
+#[test]
+fn fpscr_intconv_rmode() {
+    // FPSCR.RMode (bits 23:22) for scalar vcvt.f32.s32/u32,
+    // DDI0406C: RN nearest ties-to-even, RP toward +inf, RM
+    // toward -inf, RZ toward zero. IXC iff inexact, in every
+    // mode; no OFC or UFC (a nonzero result magnitude is in
+    // [1, 2^32]); FZ and DN change nothing (no denormal or NaN
+    // is possible); zero is positive. vcvt.f64.s32/u32 is exact
+    // in every mode and raises nothing. NEON integer-to-float,
+    // plain and fixed-point, stays RN under the standard FPSCR
+    // value. Expectations pre-computed with exact arithmetic
+    // (stage2-fpscr-rmodeintconv-sim.py).
+    const IOC: u32 = 1;
+    const OFC: u32 = 1 << 2;
+    const UFC: u32 = 1 << 3;
+    const IXC: u32 = 1 << 4;
+    const IDC: u32 = 1 << 7;
+    const DN: u32 = 1 << 25;
+    const FZ: u32 = 1 << 24;
+    const RN: u32 = 0;
+    const RP: u32 = 1 << 22;
+    const RM: u32 = 2 << 22;
+    const RZ: u32 = 3 << 22;
+    const FLAGS: u32 = IOC | OFC | UFC | IXC | IDC;
+    // vmsr fpscr, r1; vcvt.f32.s32 s7, s0 (0xeef8, 0x3ac0) or
+    // vcvt.f32.u32 s7, s0 (0xeef8, 0x3a40); vmrs r0, fpscr.
+    // Returns (s7 bits, fpscr flags, s0 bits).
+    let conv32 = |hw2: u16, seed: u32, a: u32| -> (u32, u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xeef8, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(7), vm.get_reg(0) & FLAGS, vm.get_s_bits(0))
+    };
+    let s32c = |seed: u32, a: i32| conv32(0x3ac0, seed, a as u32);
+    let u32c = |seed: u32, a: u32| conv32(0x3a40, seed, a);
+    // Exact and RN controls first: exact integers never step or
+    // raise IXC in any mode, and zero is positive.
+    for mode in [RN, RP, RM, RZ] {
+        assert_eq!(s32c(mode, 0), (0, 0, 0));
+        assert_eq!(s32c(mode, 1), (0x3f80_0000, 0, 1));
+        assert_eq!(s32c(mode, -1), (0xbf80_0000, 0, u32::MAX));
+        assert_eq!(s32c(mode, 16_777_216), (0x4b80_0000, 0, 16_777_216));
+        assert_eq!(s32c(mode, 16_777_218), (0x4b80_0001, 0, 16_777_218));
+        assert_eq!(s32c(mode, i32::MIN), (0xcf00_0000, 0, 0x8000_0000));
+        assert_eq!(u32c(mode, 0), (0, 0, 0));
+        assert_eq!(u32c(mode, 1 << 31), (0x4f00_0000, 0, 1 << 31));
+    }
+    assert_eq!(s32c(RN, 16_777_217), (0x4b80_0000, IXC, 16_777_217)); // tie
+    // Directed direction, both signs: ties and near-ties. A
+    // negative input truncates in magnitude under RP and ceils
+    // under RM, the mirror of a positive one.
+    assert_eq!(s32c(RP, 16_777_217).0, 0x4b80_0001);
+    assert_eq!(s32c(RM, 16_777_217).0, 0x4b80_0000);
+    assert_eq!(s32c(RZ, 16_777_217).0, 0x4b80_0000);
+    assert_eq!(s32c(RP, -16_777_217).0, 0xcb80_0000);
+    assert_eq!(s32c(RM, -16_777_217).0, 0xcb80_0001);
+    assert_eq!(s32c(RZ, -16_777_217).0, 0xcb80_0000);
+    assert_eq!(s32c(RN, 16_777_219).0, 0x4b80_0002); // tie, odd
+    assert_eq!(s32c(RP, 16_777_219).0, 0x4b80_0002);
+    assert_eq!(s32c(RM, 16_777_219).0, 0x4b80_0001);
+    assert_eq!(s32c(RZ, -16_777_219).0, 0xcb80_0001);
+    assert_eq!(s32c(RP, -16_777_219).0, 0xcb80_0001);
+    assert_eq!(s32c(RM, -16_777_219).0, 0xcb80_0002);
+    // Below half an ulp RN rounds down; above half it rounds up.
+    assert_eq!(s32c(RN, 100_663_298).0, 0x4cc0_0000);
+    assert_eq!(s32c(RP, 100_663_298).0, 0x4cc0_0001);
+    assert_eq!(s32c(RM, -100_663_298).0, 0xccc0_0001);
+    assert_eq!(s32c(RN, 1_073_741_889).0, 0x4e80_0001);
+    assert_eq!(s32c(RZ, 1_073_741_889).0, 0x4e80_0000);
+    assert_eq!(s32c(RP, -1_073_741_889).0, 0xce80_0000);
+    // Range edges: s32 max and u32 max round up to a power of
+    // two under RN/RP and step down under RM/RZ, IXC only, no
+    // OFC; s32 min is exact (above).
+    for mode in [RN, RP] {
+        assert_eq!(s32c(mode, i32::MAX).0, 0x4f00_0000);
+        assert_eq!(u32c(mode, u32::MAX).0, 0x4f80_0000);
+    }
+    for mode in [RM, RZ] {
+        assert_eq!(s32c(mode, i32::MAX), (0x4eff_ffff, IXC, i32::MAX as u32));
+        assert_eq!(u32c(mode, u32::MAX), (0x4f7f_ffff, IXC, u32::MAX));
+        assert_eq!(u32c(mode, u32::MAX - 1).0, 0x4f7f_ffff);
+    }
+    assert_eq!(s32c(RP, i32::MIN + 1).0, 0xceff_ffff);
+    assert_eq!(s32c(RM, i32::MIN + 1).0, 0xcf00_0000);
+    assert_eq!(s32c(RZ, i32::MIN + 1).0, 0xceff_ffff);
+    // IXC is mode-independent and nothing else fires, under FZ
+    // and DN as well; the directed value still steps.
+    for mode in [RN, RP, RM, RZ] {
+        assert_eq!(s32c(FZ | DN | mode, 16_777_217).1, IXC);
+        assert_eq!(u32c(FZ | DN | mode, u32::MAX).1, IXC);
+        assert_eq!(s32c(FZ | DN | mode, 1).1, 0);
+    }
+    assert_eq!(s32c(FZ | DN | RP, 16_777_217).0, 0x4b80_0001);
+    assert_eq!(s32c(FZ | DN | RM, -16_777_217).0, 0xcb80_0001);
+    // vcvt.f64.s32 d2, s0 (0xeeb8, 0x2bc0) and vcvt.f64.u32
+    // (0xeeb8, 0x2b40) are exact in every mode: no step, no IXC,
+    // even for values inexact in f32 and at the range edges.
+    let conv64 = |hw2: u16, seed: u32, a: u32| -> (u32, u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, 0xeeb8, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(0, f32::from_bits(a));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(4), vm.get_s_bits(5), vm.get_reg(0) & FLAGS)
+    };
+    for mode in [RN, RP, RM, RZ] {
+        assert_eq!(
+            conv64(0x2bc0, mode, 16_777_217),
+            (0x1000_0000, 0x4170_0000, 0)
+        );
+        assert_eq!(conv64(0x2bc0, mode, i32::MIN as u32), (0, 0xc1e0_0000, 0));
+        assert_eq!(conv64(0x2bc0, mode, i32::MAX as u32), (0xffc0_0000, 0x41df_ffff, 0));
+        assert_eq!(conv64(0x2b40, mode, u32::MAX), (0xffe0_0000, 0x41ef_ffff, 0));
+        assert_eq!(conv64(0x2b40, FZ | DN | mode, 0), (0, 0, 0));
+    }
+    // Aliasing: vcvt.f32.s32 s0, s0 is (0xeeb8, 0x0ac0) and
+    // vcvt.f32.u32 s1, s1 is (0xeef8, 0x0a60); the operand is
+    // read before the destination is written.
+    let alias = |hw1: u16, hw2: u16, seed: u32, a: u32, which: u8| -> (u32, u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        vm.set_s(which, f32::from_bits(a));
+        vm.call(BASE).expect("run");
+        (vm.get_s_bits(which), vm.get_reg(0) & FLAGS)
+    };
+    assert_eq!(alias(0xeeb8, 0x0ac0, RP, 16_777_217, 0), (0x4b80_0001, IXC));
+    assert_eq!(alias(0xeef8, 0x0a60, RZ, u32::MAX, 1), (0x4f7f_ffff, IXC));
+    // NEON vcvt.f32.s32 q1, q0 (0xffbb, 0x2640), vcvt.f32.u32
+    // (0xffbb, 0x26c0) and fixed-point vcvt.f32.s32 q1, q0, #8
+    // (0xefb8, 0x2e50) stay RN under a seeded RMode, lanes
+    // bit-identical to the RN result, and raise no flags.
+    let neon = |hw1: u16, hw2: u16, seed: u32, lanes: [u32; 4]| -> ([u32; 4], u32) {
+        let code: Vec<u8> = [0xeee1u16, 0x1a10, hw1, hw2, 0xeef1, 0x0a10, 0x4770]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let abi = HostAbi::default();
+        let mut vm =
+            Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+        vm.set_reg(1, seed);
+        for (n, w) in lanes.iter().enumerate() {
+            vm.set_s(n as u8, f32::from_bits(*w));
+        }
+        vm.call(BASE).expect("run");
+        (
+            [
+                vm.get_s_bits(4),
+                vm.get_s_bits(5),
+                vm.get_s_bits(6),
+                vm.get_s_bits(7),
+            ],
+            vm.get_reg(0) & FLAGS,
+        )
+    };
+    let lanes = [16_777_217, (-16_777_217i32) as u32, 16_777_219, 0];
+    let rn_lanes = [0x4b80_0000, 0xcb80_0000, 0x4b80_0002, 0];
+    assert_eq!(neon(0xffbb, 0x2640, RP, lanes), (rn_lanes, 0));
+    assert_eq!(neon(0xffbb, 0x2640, RM, lanes), (rn_lanes, 0));
+    assert_eq!(
+        neon(0xffbb, 0x26c0, RZ, [u32::MAX, 16_777_217, 1, 0]),
+        ([0x4f80_0000, 0x4b80_0000, 0x3f80_0000, 0], 0)
+    );
+    // Fixed-point #8: 16777217/256 is a tie at 65536, RN even.
+    assert_eq!(
+        neon(
+            0xefb8,
+            0x2e50,
+            RP,
+            [16_777_217, 256, 0, (-16_777_217i32) as u32]
+        ),
+        ([0x4780_0000, 0x3f80_0000, 0, 0xc780_0000], 0)
+    );
+}

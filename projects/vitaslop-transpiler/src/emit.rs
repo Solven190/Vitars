@@ -6874,9 +6874,9 @@ fn emit_fz_tiny_demote64(f: &mut Body, n: u8) {
 // `vcvt.f32.f64` rounds the exact f64 input per RMode (DDI0406C,
 // "Floating-point arithmetic" and "Floating-point exceptions"): RN
 // nearest ties-to-even, RP toward +inf, RM toward -inf, RZ toward
-// zero. It is the only scalar narrowing reaching the decoder; the
-// NEON half narrowing stays RN under the standard FPSCR value and
-// widening `vcvt.f64.f32` is exact in every mode. The wasm demote
+// zero. It is the only scalar f64-to-f32 narrowing reaching the
+// decoder; the NEON half narrowing stays RN under the standard
+// FPSCR value and widening `vcvt.f64.f32` is exact in every mode. The wasm demote
 // rounds RN only, so the directed result is the RN result stepped
 // one ulp in magnitude when the mode rounds away from it: a
 // ceil-magnitude mode (RP on a positive input, RM on a negative
@@ -7032,6 +7032,127 @@ fn emit_narrow_rmode_ofc(f: &mut Body, d: u8) {
     f.instruction(&W::I32Or);
     f.instruction(&W::I32And);
     emit_cumulative_or(f, 2);
+}
+
+// --- Scalar integer-to-f32 conversion rounding mode (FPSCR.RMode) ---
+//
+// `vcvt.f32.s32/u32` rounds the exact integer per RMode
+// (DDI0406C): RN nearest ties-to-even, RP toward +inf, RM toward
+// -inf, RZ toward zero. These are the only scalar
+// integer-to-float forms reaching the decoder with a rounding
+// choice: `vcvt.f64.s32/u32` is exact in every mode (a 32-bit
+// integer fits the 53-bit f64 significand, so it never steps and
+// never raises IXC), there is no scalar s64/u64 or fixed-point
+// form in the decoder, and the NEON integer-to-float conversions
+// (plain and fixed-point) stay RN under the standard FPSCR
+// value. As in the narrowing above, the directed result is the
+// RN result stepped one ulp in magnitude when the mode rounds
+// away from it: a ceil-magnitude mode (RP on a positive input,
+// RM on a negative one) steps up iff RN rounded down in
+// magnitude, and a truncate-magnitude mode (RZ, or RP/RM against
+// the sign) steps down iff RN rounded up. Direction is exact
+// with no double rounding: the integer is exact in f64 and the
+// promoted RN f32 result is exact in f64, so comparing their
+// magnitudes decides the integer against the f32 grid directly,
+// and a tie is the unequal case. An exact integer and zero
+// never step, so zero keeps its positive sign. No OFC or UFC
+// can fire: a nonzero result magnitude is at least 1 and at
+// most 2^32, far inside the normal range, so FZ has no
+// denormal input or result to flush and DN no NaN to
+// canonicalize. IXC is mode-independent and stays in the arm:
+// inexactness is the same in every mode.
+
+/// Push whether the integer in S`rm` is negative: the sign bit
+/// for a signed conversion, never for an unsigned one.
+fn emit_intconv_negative(f: &mut Body, rm: u8, signed: bool) {
+    if signed {
+        f.instruction(&W::GlobalGet(abi::vfp_s_global(rm)));
+        f.instruction(&W::I32Const(31));
+        f.instruction(&W::I32ShrU);
+    } else {
+        f.instruction(&W::I32Const(0));
+    }
+}
+
+/// Push whether FPSCR.RMode rounds the integer in S`rm` away
+/// from zero in magnitude: RP on a positive input or RM on a
+/// negative one.
+fn emit_intconv_ceil_mag(f: &mut Body, rm: u8, signed: bool) {
+    emit_rmode_is(f, 1);
+    emit_intconv_negative(f, rm, signed);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32And);
+    emit_rmode_is(f, 2);
+    emit_intconv_negative(f, rm, signed);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+}
+
+/// Push whether FPSCR.RMode truncates the integer in S`rm` in
+/// magnitude: RZ on either sign, RP on a negative input, or RM
+/// on a positive one. RN pushes 0, so exactly one of this and
+/// [`emit_intconv_ceil_mag`] holds off RN.
+fn emit_intconv_trunc_mag(f: &mut Body, rm: u8, signed: bool) {
+    emit_rmode_is(f, 3);
+    emit_rmode_is(f, 1);
+    emit_intconv_negative(f, rm, signed);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+    emit_rmode_is(f, 2);
+    emit_intconv_negative(f, rm, signed);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+}
+
+/// Push whether the RN conversion of the integer in S`rm`
+/// rounded up in magnitude: the promoted RN result magnitude
+/// exceeds the exact integer magnitude, both exact in f64. An
+/// exact integer and zero push 0.
+fn emit_intconv_rn_up(f: &mut Body, rm: u8, signed: bool) {
+    f.instruction(&W::GlobalGet(abi::vfp_s_global(rm)));
+    f.instruction(if signed { &W::F32ConvertI32S } else { &W::F32ConvertI32U });
+    f.instruction(&W::F64PromoteF32);
+    f.instruction(&W::F64Abs);
+    f.instruction(&W::GlobalGet(abi::vfp_s_global(rm)));
+    f.instruction(if signed { &W::F64ConvertI32S } else { &W::F64ConvertI32U });
+    f.instruction(&W::F64Abs);
+    f.instruction(&W::F64Gt);
+}
+
+/// Push whether the RN conversion of the integer in S`rm`
+/// rounded down in magnitude, the twin of
+/// [`emit_intconv_rn_up`].
+fn emit_intconv_rn_down(f: &mut Body, rm: u8, signed: bool) {
+    f.instruction(&W::GlobalGet(abi::vfp_s_global(rm)));
+    f.instruction(if signed { &W::F32ConvertI32S } else { &W::F32ConvertI32U });
+    f.instruction(&W::F64PromoteF32);
+    f.instruction(&W::F64Abs);
+    f.instruction(&W::GlobalGet(abi::vfp_s_global(rm)));
+    f.instruction(if signed { &W::F64ConvertI32S } else { &W::F64ConvertI32U });
+    f.instruction(&W::F64Abs);
+    f.instruction(&W::F64Lt);
+}
+
+/// Stage the integer-conversion magnitude delta (-1/0/+1) in
+/// `L_T0`. The arm adds the delta to the sign-magnitude RN bits
+/// at the store; IXC stays in the arm, mode-independent, and no
+/// OFC or UFC can fire at this range.
+fn emit_intconv_rmode_delta(f: &mut Body, rm: u8, signed: bool) {
+    // Delta: ceil-magnitude step up, else truncate-magnitude
+    // step down, else 0.
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::I32Const(-1));
+    f.instruction(&W::I32Const(0));
+    emit_intconv_trunc_mag(f, rm, signed);
+    emit_intconv_rn_up(f, rm, signed);
+    f.instruction(&W::I32And);
+    f.instruction(&W::Select);
+    emit_intconv_ceil_mag(f, rm, signed);
+    emit_intconv_rn_down(f, rm, signed);
+    f.instruction(&W::I32And);
+    f.instruction(&W::Select);
+    f.instruction(&W::LocalSet(L_T0));
 }
 
 /// Push whether S`n` is nonzero.
@@ -7304,8 +7425,10 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
         }
         CvtFromInt { rd, rm, signed } => {
             // No flush: the input is an integer, and the smallest nonzero
-            // result (1.0) is never tiny, so FZ changes nothing here.
-            // Inexact when the integer is not representable in f32.
+            // result (1.0) is never tiny, so FZ changes nothing here, and
+            // DN has no NaN to canonicalize. The result rounds per
+            // FPSCR.RMode. Inexact when the integer is not representable
+            // in f32, in every mode; no OFC or UFC at this range.
             f.instruction(&W::GlobalGet(abi::vfp_s_global(*rm)));
             f.instruction(if *signed { &W::F32ConvertI32S } else { &W::F32ConvertI32U });
             f.instruction(&W::F64PromoteF32);
@@ -7313,9 +7436,17 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(if *signed { &W::F64ConvertI32S } else { &W::F64ConvertI32U });
             f.instruction(&W::F64Ne);
             emit_ixc_or(f);
+            // Directed rounding: stage the magnitude delta in
+            // `L_T0`, then add it to the sign-magnitude RN bits.
+            // The operand is read before `rd` is written, so
+            // aliasing is safe.
+            emit_intconv_rmode_delta(f, *rm, *signed);
             f.instruction(&W::GlobalGet(abi::vfp_s_global(*rm)));
             f.instruction(if *signed { &W::F32ConvertI32S } else { &W::F32ConvertI32U });
-            set_s_f32(f, *rd);
+            f.instruction(&W::I32ReinterpretF32);
+            f.instruction(&W::LocalGet(L_T0));
+            f.instruction(&W::I32Add);
+            f.instruction(&W::GlobalSet(abi::vfp_s_global(*rd)));
         }
 
         // --- Double precision (f64) ---
@@ -7460,7 +7591,8 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
         }
         CvtF64FromInt { d, s, signed } => {
             // No flush: the input is an integer and the conversion to f64
-            // is always exact.
+            // is always exact in every RMode, so it never steps and
+            // raises no IXC.
             f.instruction(&W::GlobalGet(abi::vfp_s_global(*s)));
             f.instruction(if *signed { &W::F64ConvertI32S } else { &W::F64ConvertI32U });
             set_d_f64(f, *d);
