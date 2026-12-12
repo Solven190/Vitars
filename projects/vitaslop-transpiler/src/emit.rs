@@ -6222,11 +6222,12 @@ fn emit_dn_bit(f: &mut Body) {
 // rules per lane. The scalar narrowing rounds per FPSCR.RMode
 // (bits 23:22) in both AHP modes, as FPSingleToHalf specifies; the
 // NEON narrowing stays round-to-nearest-even under the standard
-// FPSCR value. FPSCR.RMode in scalar `vadd`/`vsub` and
-// `vmul`/`vnmul` is modelled (see `emit_addsub_rmode_ofc` and
-// `emit_mul_rmode_ofc`); in the remaining scalar arithmetic
-// (`vdiv`/`vsqrt`/multiply-accumulate and the f64-to-f32
-// narrowing) it is still a pre-existing residual.
+// FPSCR value. FPSCR.RMode in scalar `vadd`/`vsub`,
+// `vmul`/`vnmul` and `vdiv`/`vsqrt` is modelled (see
+// `emit_addsub_rmode_ofc`, `emit_mul_rmode_ofc` and
+// `emit_div_rmode_ofc`); in the remaining scalar arithmetic
+// (multiply-accumulate and the f64-to-f32 narrowing) it is
+// still a pre-existing residual.
 
 /// Push FPSCR.AHP as 0/1.
 fn emit_ahp_bit(f: &mut Body) {
@@ -6914,13 +6915,13 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
                 f.instruction(&W::I32And);
                 f.instruction(&W::Select);
                 f.instruction(&W::GlobalSet(abi::vfp_s_global(*rd)));
-            } else if matches!(*op, crate::ir::FBinOp::Mul) {
+            } else if matches!(*op, crate::ir::FBinOp::Mul | crate::ir::FBinOp::Div) {
                 // Directed rounding, as in add/subtract: the flag
                 // call staged the magnitude delta in `L_T0`; adding
                 // it to the sign-magnitude RN bits steps one ulp.
                 get_s_f32(f, *rn);
                 get_s_f32(f, *rm);
-                f.instruction(&W::F32Mul);
+                f.instruction(&fbinop(*op));
                 f.instruction(&W::I32ReinterpretF32);
                 f.instruction(&W::LocalGet(L_T0));
                 f.instruction(&W::I32Add);
@@ -6996,9 +6997,16 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
         Sqrt32 { rd, rm } => {
             emit_fz_flush_s32(f, *rm, Some(L_FZ_S0));
             emit_sqrt_flags32(f, *rm);
+            // Directed rounding: the flag call staged the magnitude
+            // delta in `L_T0`; adding it to the sign-magnitude RN
+            // bits steps one ulp (the operand is read before `rd`
+            // is written, so aliasing is safe).
             get_s_f32(f, *rm);
             f.instruction(&W::F32Sqrt);
-            set_s_f32(f, *rd);
+            f.instruction(&W::I32ReinterpretF32);
+            f.instruction(&W::LocalGet(L_T0));
+            f.instruction(&W::I32Add);
+            f.instruction(&W::GlobalSet(abi::vfp_s_global(*rd)));
             // No result flush: a root of a flushed (normal or zero) input is
             // never tiny. The flag call does not set `L_FZ_TINY`.
             emit_dn_canonicalize_s32(f, *rd);
@@ -7182,13 +7190,13 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
                 f.instruction(&W::I32And);
                 f.instruction(&W::Select);
                 set_d_bits(f, *rd);
-            } else if matches!(*op, crate::ir::FBinOp::Mul) {
+            } else if matches!(*op, crate::ir::FBinOp::Mul | crate::ir::FBinOp::Div) {
                 // Directed rounding, as in `Bin32`; the delta is
                 // staged in `L_D64` and consumed into the result
                 // bits before `set_d_bits` reuses that local.
                 get_d_f64(f, *rn);
                 get_d_f64(f, *rm);
-                f.instruction(&W::F64Mul);
+                f.instruction(&fbinop64(*op));
                 f.instruction(&W::I64ReinterpretF64);
                 f.instruction(&W::LocalGet(L_D64));
                 f.instruction(&W::I64Add);
@@ -7258,9 +7266,15 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
         Sqrt64 { rd, rm } => {
             emit_fz_flush_d64(f, *rm, Some(L_FZ_D0));
             emit_sqrt_flags64(f, *rm);
+            // Directed rounding, as in `Sqrt32`; the delta is
+            // staged in `L_D64` and consumed into the result bits
+            // before `set_d_bits` reuses that local.
             get_d_f64(f, *rm);
             f.instruction(&W::F64Sqrt);
-            set_d_f64(f, *rd);
+            f.instruction(&W::I64ReinterpretF64);
+            f.instruction(&W::LocalGet(L_D64));
+            f.instruction(&W::I64Add);
+            set_d_bits(f, *rd);
             // No result flush: a root of a flushed (normal or zero) input is
             // never tiny. The flag call does not set `L_FZ_TINY`.
             emit_dn_canonicalize_d64(f, *rd);
@@ -7832,54 +7846,6 @@ fn emit_finite64(f: &mut Body, n: u8) {
     f.instruction(&W::I64LtU);
 }
 
-/// Raise FPSCR.OFC/IXC when finite f32 operands overflow to infinity.
-fn emit_overflow_flags32(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
-    for bit in [2, 4] {
-        emit_finite32(f, rn);
-        emit_finite32(f, rm);
-        f.instruction(&W::I32And);
-        if matches!(op, crate::ir::FBinOp::Div) {
-            emit_class32(f, rm, 0);
-            f.instruction(&W::I32Eqz);
-            f.instruction(&W::I32And);
-        }
-        get_s_f32(f, rn);
-        get_s_f32(f, rm);
-        f.instruction(&fbinop(op));
-        f.instruction(&W::I32ReinterpretF32);
-        f.instruction(&W::I32Const(0x7fff_ffff));
-        f.instruction(&W::I32And);
-        f.instruction(&W::I32Const(0x7f80_0000));
-        f.instruction(&W::I32Eq);
-        f.instruction(&W::I32And);
-        emit_cumulative_or(f, bit);
-    }
-}
-
-/// Raise FPSCR.OFC/IXC when finite f64 operands overflow to infinity.
-fn emit_overflow_flags64(f: &mut Body, op: crate::ir::FBinOp, rn: u8, rm: u8) {
-    for bit in [2, 4] {
-        emit_finite64(f, rn);
-        emit_finite64(f, rm);
-        f.instruction(&W::I32And);
-        if matches!(op, crate::ir::FBinOp::Div) {
-            emit_class64(f, rm, 0);
-            f.instruction(&W::I32Eqz);
-            f.instruction(&W::I32And);
-        }
-        get_d_f64(f, rn);
-        get_d_f64(f, rm);
-        f.instruction(&fbinop64(op));
-        f.instruction(&W::I64ReinterpretF64);
-        f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
-        f.instruction(&W::I64And);
-        f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
-        f.instruction(&W::I64Eq);
-        f.instruction(&W::I32And);
-        emit_cumulative_or(f, bit);
-    }
-}
-
 /// Push whether a finite f32 product is inexact. The f64 product of two
 /// f32 operands is exact, so it differs from the rounded f32 product
 /// exactly when rounding discarded bits. Overflow is not inexact here.
@@ -8150,23 +8116,25 @@ fn emit_mul_ixc64(f: &mut Body, rn: u8, rm: u8) {
 
 /// Push the exponent of an f64 operand rescaled to a significand in
 /// [1, 2): the field less the bias, or lower for a subnormal mantissa.
-fn emit_effective_exp64(f: &mut Body, n: u8) {
+/// The operand is D`n`, or the i64 scratch local for `None` (a computed
+/// quotient or root staged there by the flag code).
+fn emit_effective_exp64(f: &mut Body, src: Option<u8>) {
     // Subnormal case: -1011 - clz(mantissa).
     f.instruction(&W::I64Const(-1011));
-    get_d_bits(f, n);
+    emit_d_bits_src(f, src);
     f.instruction(&W::I64Const(0x000f_ffff_ffff_ffff));
     f.instruction(&W::I64And);
     f.instruction(&W::I64Clz);
     f.instruction(&W::I64Sub);
     // Normal case: exponent field - 1023.
-    get_d_bits(f, n);
+    emit_d_bits_src(f, src);
     f.instruction(&W::I64Const(52));
     f.instruction(&W::I64ShrU);
     f.instruction(&W::I64Const(0x7ff));
     f.instruction(&W::I64And);
     f.instruction(&W::I64Const(1023));
     f.instruction(&W::I64Sub);
-    get_d_bits(f, n);
+    emit_d_bits_src(f, src);
     f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
     f.instruction(&W::I64And);
     f.instruction(&W::I64Eqz);
@@ -8198,8 +8166,8 @@ fn emit_mul_tiny64(f: &mut Body, rn: u8, rm: u8) {
     // The rescaled product rounds below the threshold power of two.
     let threshold = |f: &mut Body| {
         f.instruction(&W::I64Const(1));
-        emit_effective_exp64(f, rn);
-        emit_effective_exp64(f, rm);
+        emit_effective_exp64(f, Some(rn));
+        emit_effective_exp64(f, Some(rm));
         f.instruction(&W::I64Add);
         f.instruction(&W::I64Sub);
         f.instruction(&W::I64Const(52));
@@ -8966,8 +8934,8 @@ fn emit_mul_err_mag_neg64(f: &mut Body, rn: u8, rm: u8) {
 /// Push k, the sum of the f64 operands' effective exponents: the
 /// exact product is the rescaled exact product times 2^k.
 fn emit_mul_k64(f: &mut Body, rn: u8, rm: u8) {
-    emit_effective_exp64(f, rn);
-    emit_effective_exp64(f, rm);
+    emit_effective_exp64(f, Some(rn));
+    emit_effective_exp64(f, Some(rm));
     f.instruction(&W::I64Add);
 }
 
@@ -9303,10 +9271,684 @@ fn emit_mul_scalar_ixc64(f: &mut Body, rn: u8, rm: u8) {
     emit_ixc_or(f);
 }
 
+// --- Scalar divide/square-root rounding mode (FPSCR.RMode) --------
+//
+// `vdiv` and `vsqrt` round the exact quotient/root per RMode
+// (DDI0406C, "Floating-point arithmetic" and "Floating-point
+// exceptions"): RN nearest ties-to-even, RP toward +inf, RM toward
+// -inf, RZ toward zero. As in add/subtract and multiply, the wasm
+// divide/square-root rounds RN only, so the directed result is the
+// RN result stepped one ulp in magnitude when the mode rounds away
+// from it: ceil-magnitude steps up iff the exact result magnitude
+// exceeds the RN result magnitude (from the maximum finite value
+// onto infinity for divide; a root never reaches it), and
+// truncate-magnitude steps down iff it falls below it (from an RN
+// infinity back to the maximum for divide). For divide the result
+// sign is the xor of the operand signs, so ceil-magnitude is RP on
+// a positive quotient or RM on a negative one, as in multiply. For
+// square root the result of a positive operand is positive, so
+// ceil-magnitude is RP alone and RM/RZ both truncate; `sqrt(-0)`
+// is `-0` in every mode (the delta is gated on a positive nonzero
+// operand, so the signed zero never steps). A quotient tie is
+// possible only on the subnormal grid (3/2 of a subnormal ulp
+// from `3 / 2` in ulp units): a normal-grid midpoint has an odd
+// significand one bit wider than the format, and equating it to a
+// quotient of format significands fails on the power of two
+// dividing each side. A tie is the unequal case with the exact
+// quotient midway. A root tie is impossible: a midpoint between
+// adjacent grid points has an odd significand one bit wider than
+// the format, so its square needs an odd significand wider than
+// the format in the normal range, and below the minimum normal
+// its square is below the minimum subnormal operand; an exact
+// root therefore never steps, in any mode.
+//
+// Direction is exact, with no double rounding. For f32 the f64
+// product of the promoted RN quotient and divisor is exact (48
+// significand bits, exponents far inside f64 range), so comparing
+// its magnitude against the promoted dividend decides the exact
+// quotient against the RN quotient; an RN infinity gives an
+// infinite product (the divisor is finite and nonzero wherever the
+// delta can be nonzero) and an RN zero gives a zero product below
+// any nonzero dividend. The f32 root square in f64 is exact the
+// same way, compared against the promoted operand. For f64 the RN
+// result is staged in `L_D64` and every value rescales to a
+// significand in [1, 2) (`emit_scaled64`, subnormals normalized):
+// with effective exponents `er` for the RN result, `ea`/`eb` for
+// the dividend/divisor and `ex` for the root operand, the exact
+// comparison `|RN * divisor|` against `|dividend|` (resp.
+// `RN^2` against the operand) is the rescaled Dekker two-product
+// pair (RN product, error term) scaled by `2^d` against the
+// rescaled target magnitude in [1, 2), for `d = er + eb - ea`
+// (resp. `d = 2*er - ex`). The pair magnitude lies in [1, 4), so
+// `d >= 1` puts it strictly above the target and `d <= -2`
+// strictly below it, whatever the operands; only `d` in {-1, 0}
+// needs the pair itself, scaled by 1/2 or 1 (exact at these
+// magnitudes, splitting included), with the error sign breaking
+// an exact tie of the RN product against the target. No bound on
+// `d` is assumed: both-tiny and both-huge operand families, a
+// subnormal RN result and a near-maximum RN result all decide by
+// the same three cases. An RN zero quotient is below the exact
+// quotient and an RN infinity above it, handled explicitly since
+// the rescaling of a zero or infinity is not a significand; a
+// finite root is never infinite (the root of the maximum is far
+// below it) and is zero only for a zero operand, which the delta
+// gate excludes. The truncate-magnitude overflow threshold for
+// divide, the exact quotient reaching `2^128`/`2^1024`, is the
+// exact f64 comparison `|dividend| >= 2^128 * |divisor|` for f32,
+// and for f64 the exponent difference alone except at the
+// boundary: `ea - eb >= 1025` always reaches it (the significand
+// ratio exceeds 1/2), `ea - eb <= 1023` never does (the ratio is
+// below 2), and at `ea - eb = 1024` it is the rescaled significand
+// comparison `|A| >= |B|`, equality included.
+//
+// Divide overflow is judged on the result after rounding with
+// unbounded exponent range, so its threshold moves with the mode
+// as in add/subtract and multiply: RN at the midpoint above the
+// maximum, a ceil-magnitude mode just above the maximum (to
+// infinity), a truncate-magnitude mode at the next grid point
+// past it (to the maximum; below it the maximum with IXC only).
+// For divide the band between the maximum and the next grid point
+// is in fact empty: with rescaled significands in [1, 2) an
+// exponent difference of `emax` caps the quotient at the maximum
+// exactly, and one more puts it below the maximum or at/past the
+// next grid point (a significand ratio below 1 is at most
+// `1 - 2^-p` for `p` significand bits), so every mode overflows
+// exactly at the next grid point and the generic threshold
+// formula below collapses to that; the ceil step from the maximum
+// onto infinity likewise never fires for divide. A root cannot
+// overflow, so `vsqrt` raises no OFC in any mode.
+// IXC is mode-independent and includes the RN-infinity divide
+// case (see `emit_div_scalar_ixc32`); UFC keeps tininess before
+// rounding: an inexact tiny quotient raises UFC|IXC in every mode,
+// even when a ceil-magnitude mode rounds it up to the minimum
+// normal or a truncating mode down to a signed zero, while a root
+// is never tiny (the root of the minimum subnormal is far above
+// the minimum normal) and raises no UFC. DZC (a finite nonzero
+// dividend over a zero divisor) and IOC (0/0, inf/inf, a negative
+// root operand, sNaN operands) do not read the mode. An exact zero
+// quotient keeps the xor sign in every mode (the RM -0 rule is
+// add/subtract only), and a tiny quotient rounding to zero keeps
+// that sign. FZ flushes inputs first (IDC): a flushed divisor
+// divides by zero (DZC, or IOC for a flushed dividend too), a
+// flushed root operand roots as a signed zero (a negative
+// subnormal gives `-0` with IDC and no IOC), and a tiny exact
+// quotient still flushes after the directed store (UFC, never
+// IXC, signed zero of the quotient sign); every predicate reads
+// the flushed operands. DN canonicalizes a NaN result in every
+// mode. A NaN or infinity operand never steps (the delta is gated
+// on finite nonzero operands for divide, a finite positive
+// operand for root), so an operand infinity is never pulled back
+// to the maximum; only an overflow infinity steps. NEON divide
+// does not exist and the reciprocal estimates run under the
+// standard FPSCR value (RMode RN) and are untouched;
+// multiply-accumulate keeps its own flag path and stays a
+// residual, as does the f64-to-f32 narrowing.
+
+/// Push whether the RN divide result magnitude equals `mag`.
+fn emit_div_result_mag_eq(f: &mut Body, rn: u8, rm: u8, double: bool, mag: i64) {
+    if double {
+        get_d_f64(f, rn);
+        get_d_f64(f, rm);
+        f.instruction(&W::F64Div);
+        f.instruction(&W::I64ReinterpretF64);
+        f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+        f.instruction(&W::I64And);
+        f.instruction(&W::I64Const(mag));
+        f.instruction(&W::I64Eq);
+    } else {
+        get_s_f32(f, rn);
+        get_s_f32(f, rm);
+        f.instruction(&W::F32Div);
+        f.instruction(&W::I32ReinterpretF32);
+        f.instruction(&W::I32Const(0x7fff_ffff));
+        f.instruction(&W::I32And);
+        f.instruction(&W::I32Const(mag as i32));
+        f.instruction(&W::I32Eq);
+    }
+}
+
+/// Push whether RMode rounds this quotient away from zero in
+/// magnitude: RP on a positive quotient or RM on a negative one.
+/// The quotient sign is the xor of the operand signs.
+fn emit_div_ceil_mag(f: &mut Body, rn: u8, rm: u8, double: bool) {
+    emit_rmode_is(f, 1);
+    if double {
+        emit_sign_diff64(f, rn, rm);
+    } else {
+        emit_sign_diff32(f, rn, rm);
+    }
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32And);
+    emit_rmode_is(f, 2);
+    if double {
+        emit_sign_diff64(f, rn, rm);
+    } else {
+        emit_sign_diff32(f, rn, rm);
+    }
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+}
+
+/// Push whether RMode truncates this quotient in magnitude: RZ on
+/// either sign, RP on a negative quotient, or RM on a positive one.
+fn emit_div_trunc_mag(f: &mut Body, rn: u8, rm: u8, double: bool) {
+    emit_rmode_is(f, 3);
+    emit_rmode_is(f, 1);
+    if double {
+        emit_sign_diff64(f, rn, rm);
+    } else {
+        emit_sign_diff32(f, rn, rm);
+    }
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+    emit_rmode_is(f, 2);
+    if double {
+        emit_sign_diff64(f, rn, rm);
+    } else {
+        emit_sign_diff32(f, rn, rm);
+    }
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+}
+
+/// Push the magnitude bits of the f64 result staged in `L_D64`.
+fn emit_staged_mag64(f: &mut Body) {
+    f.instruction(&W::LocalGet(L_D64));
+    f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
+    f.instruction(&W::I64And);
+}
+
+/// Push the magnitude of the RN rescaled f64 product of the staged
+/// result and `other` (`None` squares the staged result).
+fn emit_pair_pmag64(f: &mut Body, other: Option<u8>) {
+    emit_scaled64(f, None);
+    emit_scaled64(f, other);
+    f.instruction(&W::F64Mul);
+    f.instruction(&W::F64Abs);
+}
+
+/// Push whether the Dekker error term grows the rescaled product
+/// magnitude. The product sign is the sign of D`flip` (the dividend
+/// for divide, whose sign the RN quotient times divisor carries),
+/// or positive for `None` (a square).
+fn emit_pair_err_mag_pos64(f: &mut Body, other: Option<u8>, flip: Option<u8>) {
+    emit_two_product_err64(f, None, other);
+    f.instruction(&W::F64Const(0.0f64.into()));
+    f.instruction(&W::F64Gt);
+    if let Some(n) = flip {
+        emit_sign64(f, n);
+        f.instruction(&W::I32Xor);
+    }
+    emit_two_product_err_ne64(f, None, other);
+    f.instruction(&W::I32And);
+}
+
+/// Push whether the Dekker error term shrinks the rescaled product
+/// magnitude, the twin of [`emit_pair_err_mag_pos64`].
+fn emit_pair_err_mag_neg64(f: &mut Body, other: Option<u8>, flip: Option<u8>) {
+    emit_two_product_err64(f, None, other);
+    f.instruction(&W::F64Const(0.0f64.into()));
+    f.instruction(&W::F64Lt);
+    if let Some(n) = flip {
+        emit_sign64(f, n);
+        f.instruction(&W::I32Xor);
+    }
+    emit_two_product_err_ne64(f, None, other);
+    f.instruction(&W::I32And);
+}
+
+/// Push the rescaled product magnitude scaled by `2^d` for `d` in
+/// {-1, 0} (halved or not); other `d` values are decided by the
+/// bounds in the pair comparisons and never read this.
+fn emit_pair_scaled_pmag64(f: &mut Body, other: Option<u8>, d: &dyn Fn(&mut Body)) {
+    emit_pair_pmag64(f, other);
+    f.instruction(&W::F64Const(0.5f64.into()));
+    f.instruction(&W::F64Mul);
+    emit_pair_pmag64(f, other);
+    d(f);
+    f.instruction(&W::I64Const(-1));
+    f.instruction(&W::I64Eq);
+    f.instruction(&W::Select);
+}
+
+/// Push whether `d` is in {-1, 0}, the range where the rescaled
+/// pair itself decides the comparison.
+fn emit_pair_d_in_range64(f: &mut Body, d: &dyn Fn(&mut Body)) {
+    d(f);
+    f.instruction(&W::I64Const(0));
+    f.instruction(&W::I64Eq);
+    d(f);
+    f.instruction(&W::I64Const(-1));
+    f.instruction(&W::I64Eq);
+    f.instruction(&W::I32Or);
+}
+
+/// Push whether the exact rescaled product magnitude, scaled by
+/// `2^d`, exceeds the rescaled target magnitude: by the bounds for
+/// `d >= 1`, by the pair for `d` in {-1, 0}, and never for
+/// `d <= -2` (see the section comment). The staged result and
+/// `other` must be finite and nonzero for the rescaling to hold.
+fn emit_pair_gt64(
+    f: &mut Body,
+    other: Option<u8>,
+    flip: Option<u8>,
+    target: Option<u8>,
+    d: &dyn Fn(&mut Body),
+) {
+    d(f);
+    f.instruction(&W::I64Const(1));
+    f.instruction(&W::I64GeS);
+    emit_pair_d_in_range64(f, d);
+    emit_pair_scaled_pmag64(f, other, d);
+    emit_scaled64(f, target);
+    f.instruction(&W::F64Abs);
+    f.instruction(&W::F64Gt);
+    emit_pair_scaled_pmag64(f, other, d);
+    emit_scaled64(f, target);
+    f.instruction(&W::F64Abs);
+    f.instruction(&W::F64Eq);
+    emit_pair_err_mag_pos64(f, other, flip);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+}
+
+/// Push whether the exact rescaled product magnitude, scaled by
+/// `2^d`, falls below the rescaled target magnitude, the twin of
+/// [`emit_pair_gt64`]: by the bounds for `d <= -2`, by the pair
+/// for `d` in {-1, 0}, and never for `d >= 1`.
+fn emit_pair_lt64(
+    f: &mut Body,
+    other: Option<u8>,
+    flip: Option<u8>,
+    target: Option<u8>,
+    d: &dyn Fn(&mut Body),
+) {
+    d(f);
+    f.instruction(&W::I64Const(-2));
+    f.instruction(&W::I64LeS);
+    emit_pair_d_in_range64(f, d);
+    emit_pair_scaled_pmag64(f, other, d);
+    emit_scaled64(f, target);
+    f.instruction(&W::F64Abs);
+    f.instruction(&W::F64Lt);
+    emit_pair_scaled_pmag64(f, other, d);
+    emit_scaled64(f, target);
+    f.instruction(&W::F64Abs);
+    f.instruction(&W::F64Eq);
+    emit_pair_err_mag_neg64(f, other, flip);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+}
+
+/// Push `d = er + eb - ea` for divide, the exponent scaling the
+/// rescaled `|RN * divisor|` pair against the rescaled dividend.
+/// The RN quotient is staged in `L_D64`.
+fn emit_div_d64(f: &mut Body, rn: u8, rm: u8) {
+    emit_effective_exp64(f, None);
+    emit_effective_exp64(f, Some(rm));
+    f.instruction(&W::I64Add);
+    emit_effective_exp64(f, Some(rn));
+    f.instruction(&W::I64Sub);
+}
+
+/// Push `d = 2*er - ex` for square root, the exponent scaling the
+/// rescaled `RN^2` pair against the rescaled operand. The RN root
+/// is staged in `L_D64`.
+fn emit_sqrt_d64(f: &mut Body, rm: u8) {
+    emit_effective_exp64(f, None);
+    f.instruction(&W::I64Const(2));
+    f.instruction(&W::I64Mul);
+    emit_effective_exp64(f, Some(rm));
+    f.instruction(&W::I64Sub);
+}
+
+/// Push the exact f64 magnitude of `|RN quotient * divisor|` for
+/// f32 divide (see the section comment).
+fn emit_div_prod_mag64(f: &mut Body, rn: u8, rm: u8) {
+    get_s_f32(f, rn);
+    get_s_f32(f, rm);
+    f.instruction(&W::F32Div);
+    f.instruction(&W::F64PromoteF32);
+    f.instruction(&W::F64Abs);
+    get_s_f32(f, rm);
+    f.instruction(&W::F64PromoteF32);
+    f.instruction(&W::F64Abs);
+    f.instruction(&W::F64Mul);
+}
+
+/// Push whether the exact quotient magnitude exceeds the RN
+/// quotient magnitude, so a ceil-magnitude mode steps one ulp up.
+/// The operands are finite and nonzero wherever the delta can be
+/// nonzero; an RN zero quotient counts (the exact quotient is
+/// nonzero), an RN infinity does not.
+fn emit_div_mag_up(f: &mut Body, rn: u8, rm: u8, double: bool) {
+    if double {
+        emit_staged_mag64(f);
+        f.instruction(&W::I64Eqz);
+        emit_staged_mag64(f);
+        f.instruction(&W::I64Eqz);
+        f.instruction(&W::I32Eqz);
+        emit_staged_mag64(f);
+        f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+        f.instruction(&W::I64LtU);
+        f.instruction(&W::I32And);
+        emit_pair_lt64(f, Some(rm), Some(rn), Some(rn), &|f| emit_div_d64(f, rn, rm));
+        f.instruction(&W::I32And);
+        f.instruction(&W::I32Or);
+    } else {
+        emit_div_prod_mag64(f, rn, rm);
+        get_s_f32(f, rn);
+        f.instruction(&W::F64PromoteF32);
+        f.instruction(&W::F64Abs);
+        f.instruction(&W::F64Lt);
+    }
+}
+
+/// Push whether the exact quotient magnitude is below the RN
+/// quotient magnitude, so a truncate-magnitude mode steps one ulp
+/// down. An RN infinity counts: the finite exact quotient is below
+/// it, and the step lands on the maximum finite value.
+fn emit_div_mag_down(f: &mut Body, rn: u8, rm: u8, double: bool) {
+    if double {
+        emit_staged_mag64(f);
+        f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+        f.instruction(&W::I64Eq);
+        emit_staged_mag64(f);
+        f.instruction(&W::I64Eqz);
+        f.instruction(&W::I32Eqz);
+        emit_staged_mag64(f);
+        f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
+        f.instruction(&W::I64LtU);
+        f.instruction(&W::I32And);
+        emit_pair_gt64(f, Some(rm), Some(rn), Some(rn), &|f| emit_div_d64(f, rn, rm));
+        f.instruction(&W::I32And);
+        f.instruction(&W::I32Or);
+    } else {
+        emit_div_prod_mag64(f, rn, rm);
+        get_s_f32(f, rn);
+        f.instruction(&W::F64PromoteF32);
+        f.instruction(&W::F64Abs);
+        f.instruction(&W::F64Gt);
+    }
+}
+
+/// Push whether the exact quotient magnitude reaches the next grid
+/// point past the maximum finite value (2^128 for f32, 2^1024 for
+/// f64), the truncate-magnitude overflow threshold.
+fn emit_div_ge_next_grid(f: &mut Body, rn: u8, rm: u8, double: bool) {
+    if double {
+        emit_effective_exp64(f, Some(rn));
+        emit_effective_exp64(f, Some(rm));
+        f.instruction(&W::I64Sub);
+        f.instruction(&W::I64Const(1025));
+        f.instruction(&W::I64GeS);
+        emit_effective_exp64(f, Some(rn));
+        emit_effective_exp64(f, Some(rm));
+        f.instruction(&W::I64Sub);
+        f.instruction(&W::I64Const(1024));
+        f.instruction(&W::I64Eq);
+        emit_scaled64(f, Some(rn));
+        f.instruction(&W::F64Abs);
+        emit_scaled64(f, Some(rm));
+        f.instruction(&W::F64Abs);
+        f.instruction(&W::F64Ge);
+        f.instruction(&W::I32And);
+        f.instruction(&W::I32Or);
+    } else {
+        get_s_f32(f, rn);
+        f.instruction(&W::F64PromoteF32);
+        f.instruction(&W::F64Abs);
+        get_s_f32(f, rm);
+        f.instruction(&W::F64PromoteF32);
+        f.instruction(&W::F64Abs);
+        f.instruction(&W::F64Const(f64::from_bits(0x47f0_0000_0000_0000).into()));
+        f.instruction(&W::F64Mul);
+        f.instruction(&W::F64Ge);
+    }
+}
+
+/// Stage the directed-rounding magnitude delta (-1, 0 or +1) for a
+/// scalar divide in `L_T0` (f32) or `L_D64` (f64), where the result
+/// store reads it, and raise FPSCR.OFC at the mode's overflow
+/// threshold. This runs last in the flag call: the f64 inexactness
+/// predicates stage the quotient in `L_D64` themselves, and the
+/// direction predicates here read that staging, so nothing between
+/// this call and the store may write either local. IXC is raised
+/// separately (see `emit_div_scalar_ixc32`), including in the
+/// overflow cases.
+fn emit_div_rmode_ofc(f: &mut Body, rn: u8, rm: u8, double: bool) {
+    if double {
+        // Stage the RN quotient for the direction predicates; the
+        // delta overwrites it below.
+        get_d_f64(f, rn);
+        get_d_f64(f, rm);
+        f.instruction(&W::F64Div);
+        f.instruction(&W::I64ReinterpretF64);
+        f.instruction(&W::LocalSet(L_D64));
+    }
+    let finite_nonzero = |f: &mut Body| {
+        if double {
+            emit_finite64(f, rn);
+            emit_finite64(f, rm);
+            f.instruction(&W::I32And);
+            emit_nonzero64(f, rn);
+            emit_nonzero64(f, rm);
+        } else {
+            emit_finite32(f, rn);
+            emit_finite32(f, rm);
+            f.instruction(&W::I32And);
+            emit_nonzero32(f, rn);
+            emit_nonzero32(f, rm);
+        }
+        f.instruction(&W::I32And);
+        f.instruction(&W::I32And);
+    };
+    // delta = ceil-magnitude step up, else truncate-magnitude step
+    // down, else 0; gated on finite nonzero operands so infinity,
+    // NaN and exact-zero results never step.
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::I32Const(-1));
+    f.instruction(&W::I32Const(0));
+    finite_nonzero(f);
+    emit_div_trunc_mag(f, rn, rm, double);
+    f.instruction(&W::I32And);
+    emit_div_mag_down(f, rn, rm, double);
+    f.instruction(&W::I32And);
+    f.instruction(&W::Select);
+    finite_nonzero(f);
+    emit_div_ceil_mag(f, rn, rm, double);
+    f.instruction(&W::I32And);
+    emit_div_mag_up(f, rn, rm, double);
+    f.instruction(&W::I32And);
+    f.instruction(&W::Select);
+    if double {
+        f.instruction(&W::I64ExtendI32S);
+        f.instruction(&W::LocalSet(L_D64));
+    } else {
+        f.instruction(&W::LocalSet(L_T0));
+    }
+    // OFC: finite nonzero operands and (RN or ceil-magnitude with
+    // an RN infinity, a ceil step from the maximum finite value
+    // onto infinity, or a truncate-magnitude quotient at the next
+    // grid point).
+    finite_nonzero(f);
+    emit_rmode_is(f, 0);
+    emit_div_ceil_mag(f, rn, rm, double);
+    f.instruction(&W::I32Or);
+    emit_div_result_mag_eq(
+        f,
+        rn,
+        rm,
+        double,
+        if double { 0x7ff0_0000_0000_0000 } else { 0x7f80_0000 },
+    );
+    f.instruction(&W::I32And);
+    if double {
+        f.instruction(&W::LocalGet(L_D64));
+        f.instruction(&W::I64Const(1));
+        f.instruction(&W::I64Eq);
+    } else {
+        f.instruction(&W::LocalGet(L_T0));
+        f.instruction(&W::I32Const(1));
+        f.instruction(&W::I32Eq);
+    }
+    emit_div_result_mag_eq(
+        f,
+        rn,
+        rm,
+        double,
+        if double { 0x7fef_ffff_ffff_ffff } else { 0x7f7f_ffff },
+    );
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+    emit_div_trunc_mag(f, rn, rm, double);
+    emit_div_ge_next_grid(f, rn, rm, double);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+    f.instruction(&W::I32And);
+    emit_cumulative_or(f, 2);
+}
+
+/// Raise FPSCR.IXC when a finite scalar f32 quotient is inexact in
+/// the current rounding mode. Inexactness is mode-independent, and
+/// an RN result of infinity is always inexact, including the
+/// truncate-magnitude band between the midpoint and the next grid
+/// point whose result is the maximum finite value with IXC only.
+/// A zero divisor is DZC, not IXC, so the infinity case requires a
+/// nonzero divisor.
+fn emit_div_scalar_ixc32(f: &mut Body, rn: u8, rm: u8) {
+    emit_div_inexact32(f, rn, rm);
+    emit_finite32(f, rn);
+    emit_finite32(f, rm);
+    f.instruction(&W::I32And);
+    emit_nonzero32(f, rm);
+    f.instruction(&W::I32And);
+    emit_div_result_mag_eq(f, rn, rm, false, 0x7f80_0000);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+    emit_ixc_or(f);
+}
+
+/// The f64 twin of [`emit_div_scalar_ixc32`].
+fn emit_div_scalar_ixc64(f: &mut Body, rn: u8, rm: u8) {
+    emit_div_inexact64(f, rn, rm);
+    emit_finite64(f, rn);
+    emit_finite64(f, rm);
+    f.instruction(&W::I32And);
+    emit_nonzero64(f, rm);
+    f.instruction(&W::I32And);
+    emit_div_result_mag_eq(f, rn, rm, true, 0x7ff0_0000_0000_0000);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+    emit_ixc_or(f);
+}
+
+/// Push whether the exact root exceeds the RN root, so RP steps
+/// one ulp up. The operand is finite and positive wherever the
+/// delta can be nonzero.
+fn emit_sqrt_mag_up(f: &mut Body, rm: u8, double: bool) {
+    if double {
+        emit_pair_lt64(f, None, None, Some(rm), &|f| emit_sqrt_d64(f, rm));
+    } else {
+        get_s_f32(f, rm);
+        f.instruction(&W::F32Sqrt);
+        f.instruction(&W::F64PromoteF32);
+        get_s_f32(f, rm);
+        f.instruction(&W::F32Sqrt);
+        f.instruction(&W::F64PromoteF32);
+        f.instruction(&W::F64Mul);
+        get_s_f32(f, rm);
+        f.instruction(&W::F64PromoteF32);
+        f.instruction(&W::F64Lt);
+    }
+}
+
+/// Push whether the exact root is below the RN root, so RM/RZ step
+/// one ulp down.
+fn emit_sqrt_mag_down(f: &mut Body, rm: u8, double: bool) {
+    if double {
+        emit_pair_gt64(f, None, None, Some(rm), &|f| emit_sqrt_d64(f, rm));
+    } else {
+        get_s_f32(f, rm);
+        f.instruction(&W::F32Sqrt);
+        f.instruction(&W::F64PromoteF32);
+        get_s_f32(f, rm);
+        f.instruction(&W::F32Sqrt);
+        f.instruction(&W::F64PromoteF32);
+        f.instruction(&W::F64Mul);
+        get_s_f32(f, rm);
+        f.instruction(&W::F64PromoteF32);
+        f.instruction(&W::F64Gt);
+    }
+}
+
+/// Stage the directed-rounding magnitude delta (-1, 0 or +1) for a
+/// scalar square root in `L_T0` (f32) or `L_D64` (f64), where the
+/// result store reads it. This runs last in the flag call, as in
+/// [`emit_div_rmode_ofc`]: the f64 inexactness predicates stage the
+/// root in `L_D64` themselves. A root cannot overflow, so there is
+/// no OFC half.
+fn emit_sqrt_rmode(f: &mut Body, rm: u8, double: bool) {
+    if double {
+        // Stage the RN root for the direction predicates; the
+        // delta overwrites it below.
+        get_d_f64(f, rm);
+        f.instruction(&W::F64Sqrt);
+        f.instruction(&W::I64ReinterpretF64);
+        f.instruction(&W::LocalSet(L_D64));
+    }
+    let positive_finite_nonzero = |f: &mut Body| {
+        if double {
+            emit_finite64(f, rm);
+            emit_nonzero64(f, rm);
+            f.instruction(&W::I32And);
+            emit_sign64(f, rm);
+        } else {
+            emit_finite32(f, rm);
+            emit_nonzero32(f, rm);
+            f.instruction(&W::I32And);
+            emit_sign32(f, rm);
+        }
+        f.instruction(&W::I32Eqz);
+        f.instruction(&W::I32And);
+    };
+    // delta = RP step up, else RM/RZ step down, else 0; gated on a
+    // finite positive operand so NaN, infinity, a negative operand
+    // and the signed zeros never step.
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::I32Const(-1));
+    f.instruction(&W::I32Const(0));
+    positive_finite_nonzero(f);
+    emit_rmode_is(f, 2);
+    emit_rmode_is(f, 3);
+    f.instruction(&W::I32Or);
+    f.instruction(&W::I32And);
+    emit_sqrt_mag_down(f, rm, double);
+    f.instruction(&W::I32And);
+    f.instruction(&W::Select);
+    positive_finite_nonzero(f);
+    emit_rmode_is(f, 1);
+    f.instruction(&W::I32And);
+    emit_sqrt_mag_up(f, rm, double);
+    f.instruction(&W::I32And);
+    f.instruction(&W::Select);
+    if double {
+        f.instruction(&W::I64ExtendI32S);
+        f.instruction(&W::LocalSet(L_D64));
+    } else {
+        f.instruction(&W::LocalSet(L_T0));
+    }
+}
+
 /// Push whether a finite f32 quotient is inexact. The f64 product of the
 /// rounded quotient and the divisor is exact, so it differs from the
-/// dividend exactly when the division discarded bits. Overflow already
-/// raises IXC.
+/// dividend exactly when the division discarded bits. Overflow is
+/// inexact here only through `emit_div_scalar_ixc32`.
 fn emit_div_inexact32(f: &mut Body, rn: u8, rm: u8) {
     emit_finite32(f, rn);
     emit_finite32(f, rm);
@@ -9336,11 +9978,6 @@ fn emit_div_inexact32(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::I32And);
 }
 
-/// Raise FPSCR.IXC when a finite f32 quotient is inexact.
-fn emit_div_ixc32(f: &mut Body, rn: u8, rm: u8) {
-    emit_div_inexact32(f, rn, rm);
-    emit_ixc_or(f);
-}
 
 /// Push whether the exact f32 quotient is tiny: the dividend magnitude is
 /// below the divisor magnitude scaled by the minimum normal, compared in
@@ -9376,7 +10013,8 @@ fn emit_div_ufc32(f: &mut Body, rn: u8, rm: u8) {
 /// Push whether an f64 quotient is inexact: the rounded quotient times the
 /// divisor differs from the dividend, shown by the product rounding away
 /// from the dividend, a nonzero two-product error term, or subnormal
-/// granularity loss in that product. Overflow already raises IXC.
+/// granularity loss in that product. Overflow is inexact here only
+/// through `emit_div_scalar_ixc64`.
 fn emit_div_inexact64(f: &mut Body, rn: u8, rm: u8) {
     // Stage the quotient in the i64 scratch for the splitting helpers.
     get_d_f64(f, rn);
@@ -9409,11 +10047,6 @@ fn emit_div_inexact64(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::I32And);
 }
 
-/// Raise FPSCR.IXC when an f64 quotient is inexact.
-fn emit_div_ixc64(f: &mut Body, rn: u8, rm: u8) {
-    emit_div_inexact64(f, rn, rm);
-    emit_ixc_or(f);
-}
 
 /// Push whether the exact f64 quotient is tiny: below the minimum normal.
 /// With effective exponents ea, eb the quotient is tiny when ea - eb is
@@ -9427,13 +10060,13 @@ fn emit_div_tiny64(f: &mut Body, rn: u8, rm: u8) {
     emit_finite64(f, rn);
     emit_finite64(f, rm);
     f.instruction(&W::I32And);
-    emit_effective_exp64(f, rn);
-    emit_effective_exp64(f, rm);
+    emit_effective_exp64(f, Some(rn));
+    emit_effective_exp64(f, Some(rm));
     f.instruction(&W::I64Sub);
     f.instruction(&W::I64Const(-1022));
     f.instruction(&W::I64LtS);
-    emit_effective_exp64(f, rn);
-    emit_effective_exp64(f, rm);
+    emit_effective_exp64(f, Some(rn));
+    emit_effective_exp64(f, Some(rm));
     f.instruction(&W::I64Sub);
     f.instruction(&W::I64Const(-1022));
     f.instruction(&W::I64Eq);
@@ -9608,7 +10241,6 @@ fn emit_div_flags32(f: &mut Body, rn: u8, rm: u8) {
     emit_class32(f, rm, 0);
     f.instruction(&W::I32And);
     emit_cumulative_or(f, 1);
-    emit_overflow_flags32(f, crate::ir::FBinOp::Div, rn, rm);
     // Flush-to-zero: FZ set and the exact quotient tiny before rounding and
     // nonzero (see `emit_arith_flags32`). The quotient is zero exactly when
     // the dividend is: a zero divisor makes it infinite or NaN, never tiny.
@@ -9618,9 +10250,12 @@ fn emit_div_flags32(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::I32And);
     f.instruction(&W::I32And);
     f.instruction(&W::LocalSet(L_FZ_TINY));
-    emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_div_ixc32(f, rn, rm));
+    emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_div_scalar_ixc32(f, rn, rm));
     emit_div_ufc32(f, rn, rm);
     emit_fz_flush_ufc(f, L_FZ_TINY);
+    // Directed rounding and overflow follow RMode and stage the
+    // result delta; this runs last (see `emit_div_rmode_ofc`).
+    emit_div_rmode_ofc(f, rn, rm, false);
 }
 
 /// Raise FPSCR.IOC/DZC/OFC/UFC/IXC for `vdiv.f64`, before the result overwrites either operand.
@@ -9641,7 +10276,6 @@ fn emit_div_flags64(f: &mut Body, rn: u8, rm: u8) {
     emit_class64(f, rm, 0);
     f.instruction(&W::I32And);
     emit_cumulative_or(f, 1);
-    emit_overflow_flags64(f, crate::ir::FBinOp::Div, rn, rm);
     // Flush-to-zero: FZ set and the exact quotient tiny before rounding and
     // nonzero (see `emit_arith_flags32`). The quotient is zero exactly when
     // the dividend is: a zero divisor makes it infinite or NaN, never tiny.
@@ -9651,9 +10285,14 @@ fn emit_div_flags64(f: &mut Body, rn: u8, rm: u8) {
     f.instruction(&W::I32And);
     f.instruction(&W::I32And);
     f.instruction(&W::LocalSet(L_FZ_TINY));
-    emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_div_ixc64(f, rn, rm));
+    emit_fz_guarded_ixc(f, L_FZ_TINY, |f| emit_div_scalar_ixc64(f, rn, rm));
     emit_div_ufc64(f, rn, rm);
     emit_fz_flush_ufc(f, L_FZ_TINY);
+    // Directed rounding and overflow follow RMode and stage the
+    // result delta; this runs last, after the inexactness
+    // predicates staged the quotient in `L_D64` (see
+    // `emit_div_rmode_ofc`).
+    emit_div_rmode_ofc(f, rn, rm, true);
 }
 
 /// Push whether S`rn` and S`rm` have different signs.
@@ -10432,6 +11071,9 @@ fn emit_sqrt_flags32(f: &mut Body, rm: u8) {
     emit_ioc_or(f);
     emit_sqrt_ixc32(f, rm);
     emit_sqrt_ufc32(f, rm);
+    // Directed rounding follows RMode and stages the result delta;
+    // this runs last (see `emit_sqrt_rmode`).
+    emit_sqrt_rmode(f, rm, false);
 }
 
 /// Raise FPSCR.IOC/UFC/IXC for `vsqrt.f64`, before the result overwrites the operand.
@@ -10454,6 +11096,10 @@ fn emit_sqrt_flags64(f: &mut Body, rm: u8) {
     emit_ioc_or(f);
     emit_sqrt_ixc64(f, rm);
     emit_sqrt_ufc64(f, rm);
+    // Directed rounding follows RMode and stages the result delta;
+    // this runs last, after the inexactness predicates staged the
+    // root in `L_D64` (see `emit_sqrt_rmode`).
+    emit_sqrt_rmode(f, rm, true);
 }
 
 /// Push whether S`n` holds a signaling NaN.
