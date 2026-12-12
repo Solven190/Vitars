@@ -2344,8 +2344,12 @@ pub mod sync {
     pub const GET_SYSTEM_TIME_WIDE: u32 = 0xF4EE_4FA9;
     // Condition variables (SceLibKernel create/wait + SceThreadmgr signal/delete).
     pub const CREATE_COND: u32 = 0x5057_2FDA;
+    /// Underscore spellings, same signatures as the sce forms.
+    pub const CREATE_COND_UNDERSCORE: u32 = 0xCC14_FA59;
     pub const WAIT_COND: u32 = 0xC88D_44AD;
+    pub const WAIT_COND_UNDERSCORE: u32 = 0x0407_95C7;
     pub const WAIT_COND_CB: u32 = 0x4CE4_2CE2;
+    pub const WAIT_COND_CB_UNDERSCORE: u32 = 0x452B_0AB3;
     pub const SIGNAL_COND: u32 = 0x6ED2_E2DC;
     pub const SIGNAL_COND_ALL: u32 = 0xC2E7_AC22;
     pub const SIGNAL_COND_TO: u32 = 0x1269_F4EC;
@@ -3514,8 +3518,11 @@ pub fn name(func_nid: u32) -> &'static str {
         sy::CANCEL_EVENT => "sceKernelCancelEvent",
         sy::GET_SYSTEM_TIME_WIDE => "sceKernelGetSystemTimeWide",
         sy::CREATE_COND => "sceKernelCreateCond",
+        sy::CREATE_COND_UNDERSCORE => "_sceKernelCreateCond",
         sy::WAIT_COND => "sceKernelWaitCond",
+        sy::WAIT_COND_UNDERSCORE => "_sceKernelWaitCond",
         sy::WAIT_COND_CB => "sceKernelWaitCondCB",
+        sy::WAIT_COND_CB_UNDERSCORE => "_sceKernelWaitCondCB",
         sy::SIGNAL_COND => "sceKernelSignalCond",
         sy::SIGNAL_COND_ALL => "sceKernelSignalCondAll",
         sy::SIGNAL_COND_TO => "sceKernelSignalCondTo",

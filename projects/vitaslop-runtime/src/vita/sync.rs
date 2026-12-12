@@ -4315,4 +4315,49 @@ mod open_sync_tests {
         assert_eq!(run(&mut st, &mut bytes, 0x9C57_2180, [0x400, 1, 0, 0]), 0);
         assert_eq!(run(&mut st, &mut bytes, 0x9126_2C5F, [0x400, 0, 0, 0]), 0);
     }
+
+    #[test]
+    fn underscore_cond_spellings_dispatch_like_sce_forms() {
+        // Underscore cond exports: same signatures as the sce forms.
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let mut bytes = vec![0u8; 0x4000];
+        bytes[0x100..0x104].copy_from_slice(b"mtx\0");
+        bytes[0x200..0x205].copy_from_slice(b"cond\0");
+        // Timeout word at 0x300 stays zero: a poll, answered WAIT_TIMEOUT.
+        let run = |st: &mut VitaState, bytes: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        // sceKernelCreateMutex, then _sceKernelCreateCond on it.
+        let mutex = run(&mut st, &mut bytes, 0xED53_334A, [0x100, 2, 0, 0]);
+        assert!(mutex > 0, "create mutex {mutex:#x}");
+        let cond = run(
+            &mut st,
+            &mut bytes,
+            0xCC14_FA59,
+            [0x200, 0, mutex as u32, 0],
+        );
+        assert!(cond > 0, "create cond {cond:#x}");
+        // Both wait spellings poll to WAIT_TIMEOUT without parking.
+        let timeout = SCE_KERNEL_ERROR_WAIT_TIMEOUT as i32;
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x0407_95C7, [cond as u32, 0x300, 0, 0]),
+            timeout
+        );
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x452B_0AB3, [cond as u32, 0x300, 0, 0]),
+            timeout
+        );
+    }
 }

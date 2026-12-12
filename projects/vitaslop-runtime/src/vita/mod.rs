@@ -1705,8 +1705,13 @@ fn dispatch_inner(
         sync_nid::SIGNAL_SEMA => cont!(sync::signal_sema(ctx, st)),
         sync_nid::POLL_SEMA => cont!(sync::poll_sema(ctx, st)),
         sync_nid::DELETE_SEMA => cont!(sync::delete_sema(ctx, st)),
-        sync_nid::CREATE_COND => cont!(sync::create_cond(ctx, st)),
-        sync_nid::WAIT_COND | sync_nid::WAIT_COND_CB => sync::wait_cond(ctx, st),
+        sync_nid::CREATE_COND | sync_nid::CREATE_COND_UNDERSCORE => {
+            cont!(sync::create_cond(ctx, st))
+        }
+        sync_nid::WAIT_COND
+        | sync_nid::WAIT_COND_UNDERSCORE
+        | sync_nid::WAIT_COND_CB
+        | sync_nid::WAIT_COND_CB_UNDERSCORE => sync::wait_cond(ctx, st),
         sync_nid::SIGNAL_COND => cont!(sync::signal_cond(ctx, st, false)),
         sync_nid::SIGNAL_COND_ALL => cont!(sync::signal_cond(ctx, st, true)),
         sync_nid::SIGNAL_COND_TO => cont!(sync::signal_cond_to(ctx, st)),
