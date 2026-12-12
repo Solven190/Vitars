@@ -2789,7 +2789,7 @@ fn dispatch_inner(
         }
 
         // --- iofilemgr: file IO -------------------------------------------------
-        io_nid::IO_OPEN => cont!(iofilemgr::io_open(ctx, st)),
+        io_nid::IO_OPEN | io_nid::IO_OPEN_UNDERSCORE => cont!(iofilemgr::io_open(ctx, st)),
         io_nid::IO_CLOSE => cont!(iofilemgr::io_close(ctx, st)),
         // Reads park the caller for their modelled transfer time, so these two arms
         // return the outcome directly instead of forcing `Continue`.
@@ -2797,15 +2797,15 @@ fn dispatch_inner(
         io_nid::IO_WRITE => cont!(iofilemgr::io_write(ctx, st)),
         io_nid::IO_LSEEK32 => cont!(iofilemgr::io_lseek32(ctx, st)),
         io_nid::IO_LSEEK => cont!(iofilemgr::io_lseek(ctx, st)),
-        io_nid::IO_PREAD => iofilemgr::io_pread(ctx, st),
-        io_nid::IO_PWRITE => cont!(iofilemgr::io_pwrite(ctx, st)),
-        io_nid::IO_GETSTAT => cont!(iofilemgr::io_getstat(ctx, st)),
-        io_nid::IO_GETSTAT_BY_FD => cont!(iofilemgr::io_getstat_by_fd(ctx, st)),
+        io_nid::IO_PREAD | io_nid::IO_PREAD_UNDERSCORE => iofilemgr::io_pread(ctx, st),
+        io_nid::IO_PWRITE | io_nid::IO_PWRITE_UNDERSCORE => cont!(iofilemgr::io_pwrite(ctx, st)),
+        io_nid::IO_GETSTAT | io_nid::IO_GETSTAT_UNDERSCORE => cont!(iofilemgr::io_getstat(ctx, st)),
+        io_nid::IO_GETSTAT_BY_FD | io_nid::IO_GETSTAT_BY_FD_UNDERSCORE => cont!(iofilemgr::io_getstat_by_fd(ctx, st)),
         io_nid::IO_CHSTAT_BY_FD => cont!(iofilemgr::io_chstat_by_fd(ctx, st)),
-        io_nid::IO_MKDIR => cont!(iofilemgr::io_mkdir(ctx, st)),
+        io_nid::IO_MKDIR | io_nid::IO_MKDIR_UNDERSCORE => cont!(iofilemgr::io_mkdir(ctx, st)),
         io_nid::IO_REMOVE => cont!(iofilemgr::io_remove(ctx, st)),
-        io_nid::IO_DOPEN => cont!(iofilemgr::io_dopen(ctx, st)),
-        io_nid::IO_DREAD => cont!(iofilemgr::io_dread(ctx, st)),
+        io_nid::IO_DOPEN | io_nid::IO_DOPEN_UNDERSCORE => cont!(iofilemgr::io_dopen(ctx, st)),
+        io_nid::IO_DREAD | io_nid::IO_DREAD_UNDERSCORE => cont!(iofilemgr::io_dread(ctx, st)),
         io_nid::IO_DCLOSE => cont!(iofilemgr::io_dclose(ctx, st)),
         io_nid::IO_SYNC_BY_FD => cont!(iofilemgr::io_sync_by_fd(ctx, st)),
         // The same file operations, re-exported by SceLibKernel under its own NIDs.

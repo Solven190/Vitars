@@ -1157,4 +1157,64 @@ mod tests {
         assert_eq!(&mem[100..104], &0x4321u32.to_le_bytes());
         assert_eq!(&mem[100 + STAT_SIZE..100 + STAT_SIZE + 4], b"file");
     }
+
+    #[test]
+    fn underscore_iofilemgr_spellings_dispatch_like_sce_forms() {
+        // SceIofilemgr's own `_sceIo*` exports: same signatures as the
+        // SceLibKernel `sceIo*` spellings already dispatched.
+        let mut st = state();
+        st.add_file("ux0:data/file", b"0123456789".to_vec());
+        let mut mem = vec![0u8; 8192];
+        mem[100..114].copy_from_slice(b"ux0:data/file\0");
+        mem[120..133].copy_from_slice(b"ux0:data/sub\0");
+        mem[140..149].copy_from_slice(b"ux0:data\0");
+        mem[200..202].copy_from_slice(b"XY");
+        let run = |st: &mut VitaState, mem: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; 16];
+            regs[..4].copy_from_slice(&args);
+            regs[13] = 4096;
+            let out = with_ctx(&mut regs, mem, |ctx| {
+                super::super::dispatch(0, nid, ctx, st)
+            });
+            assert!(
+                matches!(out, SvcOutcome::Continue | SvcOutcome::Block),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        // _sceIoOpen / _sceIoPread / _sceIoPwrite.
+        let fd = run(&mut st, &mut mem, 0xCC67_B6FD, [100, 3, 0, 0]);
+        assert!(fd >= 3, "open fd {fd}");
+        mem[4096..4100].copy_from_slice(&2u32.to_le_bytes());
+        mem[4100..4104].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(run(&mut st, &mut mem, 0x539F_D5C4, [fd as u32, 300, 3, 0]), 3);
+        assert_eq!(&mem[300..303], b"234");
+        mem[4096..4100].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(run(&mut st, &mut mem, 0x9654_094B, [fd as u32, 200, 2, 0]), 2);
+        mem[4096..4100].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(run(&mut st, &mut mem, 0x539F_D5C4, [fd as u32, 300, 2, 0]), 2);
+        assert_eq!(&mem[300..302], b"XY");
+        // _sceIoGetstat / _sceIoGetstatByFd: size at stat+8.
+        assert_eq!(run(&mut st, &mut mem, 0x8E7E_11F2, [100, 500, 0, 0]), 0);
+        assert_eq!(&mem[508..516], &10u64.to_le_bytes());
+        assert_eq!(run(&mut st, &mut mem, 0xE6C5_3567, [fd as u32, 700, 0, 0]), 0);
+        assert_eq!(&mem[708..716], &10u64.to_le_bytes());
+        // _sceIoMkdir, then _sceIoDopen / _sceIoDread list both entries.
+        assert_eq!(run(&mut st, &mut mem, 0x8F1A_CC32, [120, 0, 0, 0]), 0);
+        let dir = run(&mut st, &mut mem, 0xE6E6_14B5, [140, 0, 0, 0]);
+        assert!(dir >= 3, "dopen fd {dir}");
+        let mut names = Vec::new();
+        loop {
+            let r = run(&mut st, &mut mem, 0x8713_D662, [dir as u32, 1000, 0, 0]);
+            if r == 0 {
+                break;
+            }
+            assert_eq!(r, 1);
+            let name = &mem[1000 + STAT_SIZE..1000 + STAT_SIZE + 16];
+            let n = name.iter().position(|&b| b == 0).unwrap();
+            names.push(String::from_utf8_lossy(&name[..n]).into_owned());
+        }
+        names.sort();
+        assert_eq!(names, ["file", "sub"]);
+    }
 }

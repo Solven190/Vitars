@@ -2192,6 +2192,16 @@ pub mod iofilemgr {
     pub const IO_DREAD: u32 = 0x9C8B_6624;
     pub const IO_DCLOSE: u32 = 0x422A_221A;
     pub const IO_SYNC_BY_FD: u32 = 0x1651_2F59;
+    // SceIofilemgr's own `_sceIo*` spellings of the calls above, with the
+    // same signatures; a title linking that library directly imports these.
+    pub const IO_OPEN_UNDERSCORE: u32 = 0xCC67_B6FD;
+    pub const IO_PREAD_UNDERSCORE: u32 = 0x539F_D5C4;
+    pub const IO_PWRITE_UNDERSCORE: u32 = 0x9654_094B;
+    pub const IO_GETSTAT_UNDERSCORE: u32 = 0x8E7E_11F2;
+    pub const IO_GETSTAT_BY_FD_UNDERSCORE: u32 = 0xE6C5_3567;
+    pub const IO_MKDIR_UNDERSCORE: u32 = 0x8F1A_CC32;
+    pub const IO_DOPEN_UNDERSCORE: u32 = 0xE6E6_14B5;
+    pub const IO_DREAD_UNDERSCORE: u32 = 0x8713_D662;
 }
 
 /// Synchronization primitives (mutex, semaphore, event flag) and system time.
@@ -3401,6 +3411,14 @@ pub fn name(func_nid: u32) -> &'static str {
         io::IO_REMOVE => "sceIoRemove",
         io::IO_DOPEN => "sceIoDopen",
         io::IO_DREAD => "sceIoDread",
+        io::IO_OPEN_UNDERSCORE => "_sceIoOpen",
+        io::IO_PREAD_UNDERSCORE => "_sceIoPread",
+        io::IO_PWRITE_UNDERSCORE => "_sceIoPwrite",
+        io::IO_GETSTAT_UNDERSCORE => "_sceIoGetstat",
+        io::IO_GETSTAT_BY_FD_UNDERSCORE => "_sceIoGetstatByFd",
+        io::IO_MKDIR_UNDERSCORE => "_sceIoMkdir",
+        io::IO_DOPEN_UNDERSCORE => "_sceIoDopen",
+        io::IO_DREAD_UNDERSCORE => "_sceIoDread",
         io::IO_DCLOSE => "sceIoDclose",
         vo::INIT => "sceVoiceInit",
         vo::END => "sceVoiceEnd",
