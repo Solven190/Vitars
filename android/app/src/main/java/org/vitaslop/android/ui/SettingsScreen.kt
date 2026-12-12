@@ -200,6 +200,13 @@ fun SettingsScreen(
                     onChange = { update(current.copy(motion = it)) }
                 )
             },
+            SettingRowDef(stringResource(R.string.pad_enabled)) {
+                SwitchRow(
+                    label = stringResource(R.string.pad_enabled),
+                    checked = current.pad.enabled,
+                    onChange = { update(current.copy(pad = current.pad.copy(enabled = it))) }
+                )
+            },
             SettingRowDef(stringResource(R.string.pad_opacity)) {
                 SliderRow(
                     label = stringResource(R.string.pad_opacity),

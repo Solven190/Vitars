@@ -77,6 +77,7 @@ private fun readTextCandidates(file: File): List<String> {
 
 // Settings record: same JSON shape as the frontend Settings.
 data class PadSettings(
+    @SerializedName("enabled") val enabled: Boolean = true,
     @SerializedName("opacity") val opacity: Float = 0.55f,
     @SerializedName("scale") val scale: Float = 1.0f,
     @SerializedName("vibrate") val vibrate: Boolean = true

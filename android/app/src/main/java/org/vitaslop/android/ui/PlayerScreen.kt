@@ -909,8 +909,8 @@ fun PlayerScreen(
         if (booted) {
             Box(
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(8.dp)
+                    .align(Alignment.TopCenter)
+                    .padding(top = 8.dp)
                     .size(40.dp)
                     .clickable {
                         resetInput()
@@ -930,7 +930,7 @@ fun PlayerScreen(
                 }
             }
         }
-        if (booted) {
+        if (booted && settings.pad.enabled) {
             key(inputResetGeneration) {
             TouchPad(
                 settingsScale = settings.pad.scale,
@@ -938,8 +938,17 @@ fun PlayerScreen(
                 vibrate = settings.pad.vibrate,
                 rearTouch = settings.rearTouch,
                 onRearHold = { rearHeld = it },
+                onMenu = {
+                    resetInput()
+                    if (!paused) {
+                        NativeBridge.nativePause(bootToken)
+                        paused = true
+                        menuPaused = true
+                    }
+                    showMenu = true
+                },
                 onCtrl = { buttons, lx, ly, rx, ry -> touchCtrlRef.set(CtrlState(buttons, lx, ly, rx, ry)); publishCtrl() },
-                modifier = Modifier.align(Alignment.BottomCenter).alpha(settings.pad.opacity)
+                modifier = Modifier.fillMaxSize().alpha(settings.pad.opacity)
             )
             }
         }
