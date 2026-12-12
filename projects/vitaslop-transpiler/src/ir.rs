@@ -319,10 +319,8 @@ pub enum NeonStmt {
     /// `shift`. `vmovl` is the `shift == 0` case and has its own node.
     WidenShift { esize: u8, dst: NeonReg, src: NeonReg, shift: u8, signed: bool },
     /// Vector half-precision widen (`vcvt.f32.f16 Qd, Dm`): the four IEEE binary16
-    /// values in the low 64 bits of `src` become four f32 lanes in `dst`.
-    ///
-    /// The narrowing direction (`vcvt.f16.f32`) is deliberately absent - see the note
-    /// in `lower.rs`, and the matching one on the scalar `VfpOp::CvtF32FromHalf`.
+    /// values in the low 64 bits of `src` become four f32 lanes in `dst`. The
+    /// narrowing direction is [`NeonStmt::CvtFloatToHalf`] below.
     CvtHalfToFloat { dst: NeonReg, src: NeonReg },
     /// Vector half-precision narrow (`vcvt.f16.f32 Dd, Qm`): the four f32 lanes of
     /// `src` become four IEEE binary16 values in the low 64 bits of `dst`, rounded to

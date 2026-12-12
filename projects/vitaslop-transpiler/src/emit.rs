@@ -6221,8 +6221,8 @@ fn emit_dn_bit(f: &mut Body) {
 // RMode are forced), so their arms apply the same alternative-format
 // rules per lane. The narrowing arms round to nearest even as before:
 // FPSCR.RMode in scalar arithmetic and in this conversion is a
-// pre-existing residual, in both AHP modes, and the overflow/inexact
-// cumulative flags of the narrowing arm stay unmodelled as before.
+// pre-existing residual, in both AHP modes, so the cumulative flags
+// below follow the nearest-even result actually produced.
 
 /// Push FPSCR.AHP as 0/1.
 fn emit_ahp_bit(f: &mut Body) {
@@ -6231,6 +6231,111 @@ fn emit_ahp_bit(f: &mut Body) {
     f.instruction(&W::I32ShrU);
     f.instruction(&W::I32Const(1));
     f.instruction(&W::I32And);
+}
+
+/// Raise FPSCR.OFC/UFC/IXC for the scalar f32 -> f16 narrow whose input
+/// bits sit in `L_T0` and `|input|` in `L_T2`; clobbers `L_T3`. IOC is
+/// the arm's own (signaling NaN, and the AHP cases). DDI0406C,
+/// "Floating-point exceptions": OFC when the rounded result exceeds
+/// the largest normal half, UFC when the result is tiny before
+/// rounding (below 2^-14) and inexact, IXC when it is inexact; the
+/// only combinations are OFC+IXC and UFC+IXC, so an AHP saturation
+/// (IOC) raises neither OFC nor IXC, and neither does an infinity or
+/// NaN input under AHP=0. Widening is exact and raises none of these.
+///
+/// Inexactness is the dropped-bits test: a normal-range input keeps
+/// 11 significand bits, so its low 13 mantissa bits must vanish; a
+/// tiny input must be a multiple of 2^-24 (the subnormal half ulp),
+/// so the significand must lose `126 - exponent` low bits, capped at
+/// 31 where every nonzero input is inexact. Overflow to infinity is
+/// inexact even when the dropped bits vanish (65536 itself).
+fn emit_half_narrow_flags(f: &mut Body) {
+    // Shift count in L_T3: 13 in the normal range, else 126 - exponent
+    // capped at 31.
+    f.instruction(&W::I32Const(13));
+    f.instruction(&W::I32Const(31));
+    f.instruction(&W::I32Const(126));
+    f.instruction(&W::LocalGet(L_T2));
+    f.instruction(&W::I32Const(23));
+    f.instruction(&W::I32ShrU); // exponent field
+    f.instruction(&W::I32Sub); // 126 - exponent
+    f.instruction(&W::LocalTee(L_T3));
+    f.instruction(&W::LocalGet(L_T3));
+    f.instruction(&W::I32Const(31));
+    f.instruction(&W::I32GtU);
+    f.instruction(&W::Select); // min(126 - exponent, 31)
+    f.instruction(&W::LocalGet(L_T2));
+    f.instruction(&W::I32Const(0x3880_0000)); // 2^-14, minimum normal half
+    f.instruction(&W::I32GeU);
+    f.instruction(&W::Select);
+    f.instruction(&W::LocalSet(L_T3)); // shift
+    // Dropped bits: significand (implicit bit restored for a normal
+    // f32) masked to the shift's low bits, nonzero, into L_T3.
+    f.instruction(&W::LocalGet(L_T0));
+    f.instruction(&W::I32Const(0x007f_ffff));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(0x0080_0000));
+    f.instruction(&W::I32Const(0));
+    f.instruction(&W::LocalGet(L_T2));
+    f.instruction(&W::I32Const(23));
+    f.instruction(&W::I32ShrU);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::Select); // implicit bit, normal f32 only
+    f.instruction(&W::I32Or);
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::LocalGet(L_T3));
+    f.instruction(&W::I32Shl);
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::I32Sub); // (1 << shift) - 1
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::LocalSet(L_T3)); // dropped
+    // OFC: AHP clear, finite, at or past 65520 (the midpoint above
+    // the 65504 maximum, where nearest-even overflows to infinity).
+    emit_ahp_bit(f);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::LocalGet(L_T2));
+    f.instruction(&W::I32Const(0x7f80_0000));
+    f.instruction(&W::I32LtU); // finite
+    f.instruction(&W::I32And);
+    f.instruction(&W::LocalGet(L_T2));
+    f.instruction(&W::I32Const(0x477f_f000)); // 65520
+    f.instruction(&W::I32GeU);
+    f.instruction(&W::I32And);
+    emit_cumulative_or(f, 2);
+    // UFC: tiny before rounding and inexact. An exact subnormal half
+    // (a multiple of 2^-24) raises nothing, and a tiny input that
+    // rounds up to the minimum normal still raises UFC.
+    f.instruction(&W::LocalGet(L_T2));
+    f.instruction(&W::I32Const(0x3880_0000));
+    f.instruction(&W::I32LtU);
+    f.instruction(&W::LocalGet(L_T3));
+    f.instruction(&W::I32And);
+    emit_cumulative_or(f, 3);
+    // IXC: finite and inexact, overflow included, but not an AHP
+    // saturation at or past 131040 (IOC only, above).
+    f.instruction(&W::LocalGet(L_T2));
+    f.instruction(&W::I32Const(0x7f80_0000));
+    f.instruction(&W::I32LtU); // finite
+    emit_ahp_bit(f);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::LocalGet(L_T2));
+    f.instruction(&W::I32Const(0x47ff_f000)); // 131040
+    f.instruction(&W::I32LtU);
+    f.instruction(&W::I32Or); // not saturating
+    f.instruction(&W::I32And);
+    f.instruction(&W::LocalGet(L_T3));
+    emit_ahp_bit(f);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::LocalGet(L_T2));
+    f.instruction(&W::I32Const(0x477f_f000)); // 65520
+    f.instruction(&W::I32GeU);
+    f.instruction(&W::I32And); // overflow, inexact by itself
+    f.instruction(&W::I32Or);
+    f.instruction(&W::I32And);
+    emit_ixc_or(f);
 }
 
 /// Replace the f32 result in S`rd` with the default NaN when FPSCR.DN
@@ -7128,6 +7233,9 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             f.instruction(&W::I32Const(0x7fff_ffff));
             f.instruction(&W::I32And);
             f.instruction(&W::LocalSet(L_T2)); // |input|
+            // OFC/UFC/IXC from the input alone; IOC stays with the
+            // signaling-NaN test above and the AHP fixup below.
+            emit_half_narrow_flags(f);
             // A NaN input gives zero with IOC, whatever its sign or
             // payload and whatever DN says.
             emit_ahp_bit(f);
@@ -10273,6 +10381,80 @@ fn emit_neon_half_widen_fixup(f: &mut Body) {
     f.instruction(&W::End);
 }
 
+/// Raise FPSCR.OFC/UFC/IXC for the NEON f32 -> f16 narrow: `L_V128D`
+/// holds the flushed f32 input lanes, `L_T0` the flag accumulator;
+/// clobbers `L_V128B` and `L_V128C`, preserves `L_V128A` (the base
+/// halves) and `L_V128D`. The per-lane rules are the scalar arm's
+/// (see `emit_half_narrow_flags`), judged on the flushed input, so a
+/// flushed subnormal lane raises IDC only; a flag is raised once if
+/// any lane raises it. IOC stays with the fixup below.
+///
+/// The dropped-bits mask has no per-lane shift in wasm SIMD, so it
+/// splits by range: at or above 2^-14 the low 13 mantissa bits must
+/// vanish, and below it the input must be a multiple of 2^-24, tested
+/// by scaling by 2^24 (exact there, and the flushed input has no f32
+/// subnormal to lose) and comparing against its truncation.
+fn emit_neon_half_narrow_flags(f: &mut Body) {
+    // Normal-range dropped bits: (input & 0x1FFF) != 0.
+    f.instruction(&W::LocalGet(L_V128D));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x1fff)));
+    f.instruction(&W::V128And);
+    f.instruction(&W::V128Const(0));
+    f.instruction(&W::I32x4Ne);
+    // Tiny inexact: input * 2^24 is not an integer.
+    f.instruction(&W::LocalGet(L_V128D));
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x4b80_0000))); // 2^24
+    f.instruction(&W::F32x4Mul);
+    f.instruction(&W::LocalTee(L_V128C)); // scaled
+    f.instruction(&W::F32x4Trunc);
+    f.instruction(&W::LocalGet(L_V128C));
+    f.instruction(&W::F32x4Ne);
+    // Dropped mask into L_V128B, by range.
+    emit_neon_abs_f32(f, L_V128D);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x3880_0000))); // 2^-14
+    f.instruction(&W::I32x4GeU);
+    f.instruction(&W::V128Bitselect);
+    f.instruction(&W::LocalSet(L_V128B)); // dropped
+    // UFC: tiny before rounding and inexact.
+    emit_neon_abs_f32(f, L_V128D);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x3880_0000)));
+    f.instruction(&W::I32x4LtU);
+    f.instruction(&W::LocalGet(L_V128B));
+    f.instruction(&W::V128And);
+    emit_neon_flag_from_mask(f, 3);
+    emit_ahp_bit(f);
+    f.instruction(&W::If(BlockType::Empty));
+    // IXC: finite, below the 131040 saturation threshold (IOC only
+    // at or past it), and inexact.
+    emit_neon_abs_f32(f, L_V128D);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x47ff_f000))); // 131040
+    f.instruction(&W::I32x4LtU);
+    f.instruction(&W::LocalGet(L_V128B));
+    f.instruction(&W::V128And);
+    emit_neon_flag_from_mask(f, 4);
+    f.instruction(&W::Else);
+    // Overflow mask into L_V128C: finite and at or past 65520.
+    emit_neon_abs_f32(f, L_V128D);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7f80_0000)));
+    f.instruction(&W::I32x4LtU);
+    emit_neon_abs_f32(f, L_V128D);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x477f_f000))); // 65520
+    f.instruction(&W::I32x4GeU);
+    f.instruction(&W::V128And);
+    f.instruction(&W::LocalTee(L_V128C)); // overflow
+    emit_neon_flag_from_mask(f, 2);
+    // IXC: finite and inexact, overflow included.
+    emit_neon_abs_f32(f, L_V128D);
+    f.instruction(&W::V128Const(splat_lane_mask(32, 0x7f80_0000)));
+    f.instruction(&W::I32x4LtU);
+    f.instruction(&W::LocalGet(L_V128B));
+    f.instruction(&W::LocalGet(L_V128C));
+    f.instruction(&W::V128Or);
+    f.instruction(&W::V128And);
+    emit_neon_flag_from_mask(f, 4);
+    f.instruction(&W::End);
+}
+
 /// NEON half narrowing fixup: `L_V128D` holds the flushed f32 input lanes,
 /// `L_V128A` the base narrow's halves, `L_T0` the flag accumulator. The
 /// standard FPSCR value forces DN, so under AHP=0 every NaN lane gives the
@@ -10280,9 +10462,10 @@ fn emit_neon_half_widen_fixup(f: &mut Body) {
 /// NaN lane raises IOC. Under AHP=1 a NaN lane gives zero, an infinity or a
 /// finite lane at or past 131040 saturates to 0x7FFF / 0xFFFF, IOC in each
 /// case, and a finite lane in [65536, 131040) rounds to nearest even into
-/// the exponent-31 encodings. The overflow/inexact flags of a finite narrow
-/// stay unmodelled, as in the scalar arm.
+/// the exponent-31 encodings. OFC/UFC/IXC are raised first, as in the
+/// scalar arm.
 fn emit_neon_half_narrow_fixup(f: &mut Body) {
+    emit_neon_half_narrow_flags(f);
     emit_ahp_bit(f);
     f.instruction(&W::If(BlockType::Empty));
     // IOC from any lane at or past the saturation threshold: a NaN, an

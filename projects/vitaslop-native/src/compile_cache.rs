@@ -43,7 +43,7 @@ pub const DIR: &str = "vitaslop-transpiled";
 
 /// Android cache compatibility epoch. Bump in the same commit as any
 /// transpiler, linker, inline, layout or engine-config semantic change.
-pub const COMPAT_EPOCH: &str = "epoch40";
+pub const COMPAT_EPOCH: &str = "epoch41";
 
 /// Where one game's compiled modules live, and which of its executables is booting.
 pub struct CompileCache {
