@@ -6226,11 +6226,10 @@ fn emit_dn_bit(f: &mut Body) {
 // (bits 23:22) in both AHP modes, as FPSingleToHalf specifies; the
 // NEON narrowing stays round-to-nearest-even under the standard
 // FPSCR value. FPSCR.RMode in scalar `vadd`/`vsub`,
-// `vmul`/`vnmul`, `vdiv`/`vsqrt` and multiply-accumulate is
-// modelled (see `emit_addsub_rmode_ofc`, `emit_mul_rmode_ofc`,
-// `emit_div_rmode_ofc` and `emit_mul_acc_flags32`); in the
-// remaining scalar arithmetic (the f64-to-f32 narrowing) it is
-// still a pre-existing residual.
+// `vmul`/`vnmul`, `vdiv`/`vsqrt`, multiply-accumulate and the
+// f64-to-f32 narrowing is modelled (see `emit_addsub_rmode_ofc`,
+// `emit_mul_rmode_ofc`, `emit_div_rmode_ofc`,
+// `emit_mul_acc_flags32` and `emit_narrow_rmode_ofc`).
 
 /// Push FPSCR.AHP as 0/1.
 fn emit_ahp_bit(f: &mut Body) {
@@ -6870,6 +6869,171 @@ fn emit_fz_tiny_demote64(f: &mut Body, n: u8) {
     f.instruction(&W::LocalSet(L_FZ_TINY));
 }
 
+// --- Scalar f64-to-f32 narrowing rounding mode (FPSCR.RMode) --------
+//
+// `vcvt.f32.f64` rounds the exact f64 input per RMode (DDI0406C,
+// "Floating-point arithmetic" and "Floating-point exceptions"): RN
+// nearest ties-to-even, RP toward +inf, RM toward -inf, RZ toward
+// zero. It is the only scalar narrowing reaching the decoder; the
+// NEON half narrowing stays RN under the standard FPSCR value and
+// widening `vcvt.f64.f32` is exact in every mode. The wasm demote
+// rounds RN only, so the directed result is the RN result stepped
+// one ulp in magnitude when the mode rounds away from it: a
+// ceil-magnitude mode (RP on a positive input, RM on a negative
+// one) steps up iff RN rounded down in magnitude, and a
+// truncate-magnitude mode (RZ, or RP/RM against the sign) steps
+// down iff RN rounded up. Direction is exact with no double
+// rounding: the input is an exact f64 value and the promoted RN
+// f32 result is exact in f64, so comparing their magnitudes
+// decides the input against the f32 grid directly (an RN infinity
+// sits above every finite input, an RN zero below every nonzero
+// one, and a tie is the unequal case). An exact input, a zero, an
+// infinity and a NaN never step: the magnitude comparisons are all
+// false there. The step lands on the sign-magnitude RN bits, so a
+// ceil step from the maximum finite value reaches infinity and a
+// truncate step from an RN infinity reaches the maximum, which
+// are exactly the directed overflow results.
+//
+// Overflow is judged on the result after rounding with unbounded
+// exponent range, so its threshold moves with the mode: RN at the
+// midpoint above the maximum finite value (the RN result is
+// infinity), a ceil-magnitude mode just above the maximum itself
+// (to infinity), and a truncate-magnitude mode at the next grid
+// point 2^128, below which it yields the maximum with IXC only
+// (Table 2.8's MaxNorm default) and at or past which the maximum
+// with OFC+IXC. IXC is mode-independent and UFC keeps its
+// tiny-before-rounding predicate, both in the arm: tininess and
+// inexactness do not read the mode, so an inexact tiny input
+// raises UFC+IXC in every mode, including one a directed mode
+// rounds up to the minimum normal, and an exact subnormal
+// multiple raises neither. The FZ input flush has already run, so
+// every predicate reads the flushed input (a subnormal f64 input
+// reads as a signed zero, IDC only); a result tiny before
+// rounding still flushes to a signed zero after the store, UFC
+// and never IXC, even when the directed result is the minimum
+// normal, the same tininess-before-rounding convention as the
+// other scalar operations. DN canonicalizes a NaN result in
+// every mode, and a signaling NaN raises IOC in the arm.
+
+/// Push whether FPSCR.RMode rounds the narrowing input in D`d`
+/// away from zero in magnitude: RP on a positive input or RM on a
+/// negative one.
+fn emit_narrow_ceil_mag(f: &mut Body, d: u8) {
+    emit_rmode_is(f, 1);
+    get_d_bits(f, d);
+    f.instruction(&W::I64Const(63));
+    f.instruction(&W::I64ShrU);
+    f.instruction(&W::I32WrapI64);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32And);
+    emit_rmode_is(f, 2);
+    get_d_bits(f, d);
+    f.instruction(&W::I64Const(63));
+    f.instruction(&W::I64ShrU);
+    f.instruction(&W::I32WrapI64);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+}
+
+/// Push whether FPSCR.RMode truncates the narrowing input in D`d`
+/// in magnitude: RZ on either sign, RP on a negative input, or RM
+/// on a positive one. RN pushes 0, so exactly one of this and
+/// [`emit_narrow_ceil_mag`] holds off RN.
+fn emit_narrow_trunc_mag(f: &mut Body, d: u8) {
+    emit_rmode_is(f, 3);
+    emit_rmode_is(f, 1);
+    get_d_bits(f, d);
+    f.instruction(&W::I64Const(63));
+    f.instruction(&W::I64ShrU);
+    f.instruction(&W::I32WrapI64);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+    emit_rmode_is(f, 2);
+    get_d_bits(f, d);
+    f.instruction(&W::I64Const(63));
+    f.instruction(&W::I64ShrU);
+    f.instruction(&W::I32WrapI64);
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+}
+
+/// Push whether the RN demotion of D`d` rounded up in magnitude:
+/// the promoted RN result magnitude exceeds the input magnitude.
+/// An RN infinity exceeds every finite input; an exact input, a
+/// zero, an infinity and a NaN push 0.
+fn emit_narrow_rn_up(f: &mut Body, d: u8) {
+    get_d_f64(f, d);
+    f.instruction(&W::F64Abs);
+    f.instruction(&W::F32DemoteF64);
+    f.instruction(&W::F64PromoteF32);
+    get_d_f64(f, d);
+    f.instruction(&W::F64Abs);
+    f.instruction(&W::F64Gt);
+}
+
+/// Push whether the RN demotion of D`d` rounded down in
+/// magnitude, the twin of [`emit_narrow_rn_up`].
+fn emit_narrow_rn_down(f: &mut Body, d: u8) {
+    get_d_f64(f, d);
+    f.instruction(&W::F64Abs);
+    f.instruction(&W::F32DemoteF64);
+    f.instruction(&W::F64PromoteF32);
+    get_d_f64(f, d);
+    f.instruction(&W::F64Abs);
+    f.instruction(&W::F64Lt);
+}
+
+/// Stage the narrowing magnitude delta (-1/0/+1) in `L_T0` and
+/// raise FPSCR.OFC for the flushed input in D`d`. The arm adds
+/// the delta to the sign-magnitude RN bits at the store; IXC and
+/// UFC stay in the arm, mode-independent.
+fn emit_narrow_rmode_ofc(f: &mut Body, d: u8) {
+    // Delta: ceil-magnitude step up, else truncate-magnitude
+    // step down, else 0.
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::I32Const(-1));
+    f.instruction(&W::I32Const(0));
+    emit_narrow_trunc_mag(f, d);
+    emit_narrow_rn_up(f, d);
+    f.instruction(&W::I32And);
+    f.instruction(&W::Select);
+    emit_narrow_ceil_mag(f, d);
+    emit_narrow_rn_down(f, d);
+    f.instruction(&W::I32And);
+    f.instruction(&W::Select);
+    f.instruction(&W::LocalSet(L_T0));
+    // OFC: finite input past the mode's overflow threshold (RN
+    // infinity, ceil-magnitude above the maximum, truncate-
+    // magnitude at the next grid point 2^128).
+    emit_finite64(f, d);
+    emit_rmode_is(f, 0);
+    get_d_f64(f, d);
+    f.instruction(&W::F32DemoteF64);
+    f.instruction(&W::I32ReinterpretF32);
+    f.instruction(&W::I32Const(0x7fff_ffff));
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Const(0x7f80_0000));
+    f.instruction(&W::I32Eq);
+    f.instruction(&W::I32And);
+    emit_narrow_ceil_mag(f, d);
+    get_d_f64(f, d);
+    f.instruction(&W::F64Abs);
+    f.instruction(&W::F64Const((f32::MAX as f64).into()));
+    f.instruction(&W::F64Gt);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+    emit_narrow_trunc_mag(f, d);
+    get_d_f64(f, d);
+    f.instruction(&W::F64Abs);
+    f.instruction(&W::F64Const((2f64).powi(128).into()));
+    f.instruction(&W::F64Ge);
+    f.instruction(&W::I32And);
+    f.instruction(&W::I32Or);
+    f.instruction(&W::I32And);
+    emit_cumulative_or(f, 2);
+}
+
 /// Push whether S`n` is nonzero.
 fn emit_nonzero32(f: &mut Body, n: u8) {
     emit_class32(f, n, 0);
@@ -7359,8 +7523,9 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
         }
         CvtF32FromF64 { s, d } => {
             // A subnormal f64 input flushes to a signed zero (IDC); the
-            // other flags are judged on the flushed input. A result tiny
-            // before rounding flushes with UFC and never IXC.
+            // other flags are judged on the flushed input, and the
+            // result rounds per FPSCR.RMode. A result tiny before
+            // rounding flushes with UFC and never IXC.
             emit_fz_flush_d64(f, *d, Some(L_FZ_D0));
             emit_fz_tiny_demote64(f, *d);
             emit_snan64(f, *d);
@@ -7381,21 +7546,10 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
                 f.instruction(&W::I32And);
                 emit_ixc_or(f);
             });
-            // Overflow when a finite operand demotes to infinity.
-            get_d_bits(f, *d);
-            f.instruction(&W::I64Const(0x7fff_ffff_ffff_ffff));
-            f.instruction(&W::I64And);
-            f.instruction(&W::I64Const(0x7ff0_0000_0000_0000));
-            f.instruction(&W::I64LtU);
-            get_d_f64(f, *d);
-            f.instruction(&W::F32DemoteF64);
-            f.instruction(&W::I32ReinterpretF32);
-            f.instruction(&W::I32Const(0x7fff_ffff));
-            f.instruction(&W::I32And);
-            f.instruction(&W::I32Const(0x7f80_0000));
-            f.instruction(&W::I32Eq);
-            f.instruction(&W::I32And);
-            emit_cumulative_or(f, 2);
+            // Directed rounding: stage the magnitude delta in
+            // `L_T0` and raise OFC past the mode's overflow
+            // threshold.
+            emit_narrow_rmode_ofc(f, *d);
             // Underflow when tiny before rounding and inexact.
             get_d_f64(f, *d);
             f.instruction(&W::F64Abs);
@@ -7410,9 +7564,15 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             emit_cumulative_or(f, 3);
             // A flushed result raises UFC whether or not it is inexact.
             emit_fz_flush_ufc(f, L_FZ_TINY);
+            // RN bits plus the staged delta steps one ulp in
+            // magnitude; operands are read before S`s` is written,
+            // so aliasing is safe.
             get_d_f64(f, *d);
             f.instruction(&W::F32DemoteF64);
-            set_s_f32(f, *s);
+            f.instruction(&W::I32ReinterpretF32);
+            f.instruction(&W::LocalGet(L_T0));
+            f.instruction(&W::I32Add);
+            f.instruction(&W::GlobalSet(abi::vfp_s_global(*s)));
             emit_fz_flush_result_s32(f, *s, L_FZ_TINY);
             // A NaN input narrows to the default NaN under DN (the
             // sign-and-payload propagation above is the DN=0 rule); a
@@ -9441,8 +9601,8 @@ fn emit_mul_scalar_ixc64(f: &mut Body, rn: u8, rm: u8) {
 // does not exist and the reciprocal estimates run under the
 // standard FPSCR value (RMode RN) and are untouched;
 // multiply-accumulate reuses the multiply and add/subtract
-// steps (see `emit_mul_acc_flags32`); the f64-to-f32 narrowing
-// stays a residual.
+// steps (see `emit_mul_acc_flags32`), and the f64-to-f32
+// narrowing has its own step (see `emit_narrow_rmode_ofc`).
 
 /// Push whether the RN divide result magnitude equals `mag`.
 fn emit_div_result_mag_eq(f: &mut Body, rn: u8, rm: u8, double: bool, mag: i64) {
