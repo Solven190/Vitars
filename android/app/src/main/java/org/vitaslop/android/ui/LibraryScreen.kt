@@ -38,7 +38,6 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SearchOff
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VideogameAsset
 import androidx.compose.material.icons.filled.ViewList
 import androidx.compose.material.icons.outlined.BugReport
@@ -102,7 +101,6 @@ fun LibraryScreen(
     store: LibraryStore,
     uiPrefsStore: UiPrefsStore,
     onPlay: (TitleInfo) -> Unit,
-    onTitleSettings: (TitleInfo) -> Unit,
     onSaves: (TitleInfo) -> Unit,
     onAddons: (TitleInfo) -> Unit,
     onUpdates: (TitleInfo) -> Unit,
@@ -334,7 +332,6 @@ fun LibraryScreen(
                         onClick = { menuTitle = null; onPlay(menu) }
                     )
                     MenuSeparator()
-                    TitleMenuRow(label = stringResource(R.string.settings), icon = Icons.Filled.Settings, onClick = { menuTitle = null; onTitleSettings(menu) })
                     TitleMenuRow(label = stringResource(R.string.saves), icon = Icons.Filled.Save, onClick = { menuTitle = null; onSaves(menu) })
                     TitleMenuRow(label = stringResource(R.string.addons), icon = Icons.Filled.Extension, onClick = { menuTitle = null; onAddons(menu) })
                     TitleMenuRow(label = stringResource(R.string.updates), icon = Icons.Filled.Extension, onClick = { menuTitle = null; onUpdates(menu) })

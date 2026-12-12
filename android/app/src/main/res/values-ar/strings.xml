@@ -7,7 +7,6 @@
     <string name="import_game">استيراد لعبة</string>
     <string name="play">العب</string>
     <string name="settings">الإعدادات</string>
-    <string name="settings_title">إعدادات هذه اللعبة</string>
     <string name="install_games">تثبيت الألعاب</string>
     <string name="general">عام</string>
     <string name="controls">التحكم</string>
@@ -29,7 +28,6 @@
     <string name="fast_forward">تقديم سريع</string>
     <string name="debug_capture">التقاط تصحيح الأخطاء</string>
     <string name="console_notes">ملاحظات وحدة التحكم</string>
-    <string name="use_global">استخدام الإعدادات العامة</string>
     <string name="cancel">إلغاء</string>
     <string name="remove">حذف</string>
     <string name="remove_confirm">حذف هذه اللعبة من المكتبة؟ الحفظ يبقى.</string>
@@ -39,10 +37,7 @@
     <string name="repatch">rePatch</string>
     <string name="diagnostics">التشخيص</string>
     <string name="about">حول</string>
-    <string name="welcome_title">أهلا بك في vitaslop</string>
-    <string name="welcome_body">محاكي PlayStation Vita يعمل على جهازك. أضف ألعابًا تملكها للبدء.</string>
-    <string name="get_started">ابدأ</string>
-    <string name="welcome_intro">vitaslop محاكي PlayStation Vita لأجهزة Android. يشغّل الألعاب التي تملكها على جهازك، مع التحكم باللمس والحفظ وإعدادات لكل لعبة.</string>
+    <string name="about_body">محاكي PlayStation Vita يعمل على جهازك. أضف ألعابًا تملكها للبدء.</string>
     <string name="pause">إيقاف مؤقت</string>
     <string name="resume">استئناف</string>
     <string name="quit">خروج</string>
@@ -61,6 +56,10 @@
     <string name="clear_search">مسح البحث</string>
     <string name="interface_title">الواجهة</string>
     <string name="theme">السمة</string>
+    <string name="language">اللغة</string>
+    <string name="language_system">لغة النظام</string>
+    <string name="language_english">English</string>
+    <string name="language_arabic">العربية</string>
     <string name="hud_position">موضع مؤشر الأداء</string>
     <string name="hud_layout">تخطيط مؤشر الأداء</string>
     <string name="hud_top_start">أعلى البداية</string>
@@ -76,7 +75,6 @@
     <string name="frame_time">الإطار</string>
     <string name="display">العرض</string>
     <string name="overlay">التراكب</string>
-    <string name="skip">تخطي</string>
     <string name="import_package">حزمة</string>
     <string name="import_folder">مجلد</string>
     <string name="import_zip">Zip</string>

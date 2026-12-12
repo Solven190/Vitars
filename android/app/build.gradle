@@ -24,10 +24,24 @@ android {
         }
     }
 
+    // Release signing: keystore from the environment when present, debug key otherwise.
+    def releaseKeystore = System.getenv('VITARS_KEYSTORE_FILE')
+    signingConfigs {
+        if (releaseKeystore != null) {
+            release {
+                storeFile file(releaseKeystore)
+                storePassword System.getenv('VITARS_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('VITARS_KEY_ALIAS')
+                keyPassword System.getenv('VITARS_KEY_PASSWORD')
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            signingConfig signingConfigs.findByName(releaseKeystore != null ? 'release' : 'debug')
         }
         debug {
             applicationIdSuffix '.debug'

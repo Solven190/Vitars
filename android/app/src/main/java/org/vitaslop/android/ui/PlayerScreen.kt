@@ -94,7 +94,6 @@ import org.vitaslop.android.data.LibraryStore
 import org.vitaslop.android.data.SettingsStore
 import org.vitaslop.android.data.TitleInfo
 import org.vitaslop.android.data.UiPrefsStore
-import org.vitaslop.android.data.effective
 import org.vitaslop.android.ui.theme.GlassSurface
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -368,8 +367,7 @@ fun PlayerScreen(
         }
     }
     val activeTouch = remember { mutableMapOf<Int, TouchPoint>() }
-    val globalSettings = remember { settingsStore.loadGlobal() }
-    var settings by remember { mutableStateOf(globalSettings.effective(settingsStore.loadPatch(title.titleId))) }
+    var settings by remember { mutableStateOf(settingsStore.loadGlobal()) }
     val frozenScaling = remember(title.titleId) { settings.scaling }
     var uiPrefs by remember { mutableStateOf(uiPrefsStore.load()) }
     val touchCtrlRef = remember { AtomicReference(CtrlState()) }
@@ -965,7 +963,7 @@ fun PlayerScreen(
             },
             onSettingsChange = { newSettings ->
                 settings = newSettings
-                settingsStore.persist(title.titleId, globalSettings, newSettings)
+                settingsStore.saveGlobal(newSettings)
             },
             onUiPrefsChange = { newPrefs ->
                 uiPrefs = newPrefs

@@ -7,7 +7,6 @@
     <string name="import_game">Import game</string>
     <string name="play">Play</string>
     <string name="settings">Settings</string>
-    <string name="settings_title">Settings for this title</string>
     <string name="install_games">Install games</string>
     <string name="general">General</string>
     <string name="controls">Controls</string>
@@ -29,7 +28,6 @@
     <string name="fast_forward">Fast forward</string>
     <string name="debug_capture">Debug capture</string>
     <string name="console_notes">Console notes</string>
-    <string name="use_global">Use global settings</string>
     <string name="cancel">Cancel</string>
     <string name="remove">Remove</string>
     <string name="remove_confirm">Remove this game from the library? Saves are kept.</string>
@@ -39,10 +37,7 @@
     <string name="repatch">rePatch</string>
     <string name="diagnostics">Diagnostics</string>
     <string name="about">About</string>
-    <string name="welcome_title">Welcome to vitaslop</string>
-    <string name="welcome_body">A PlayStation Vita emulator that runs on your own device. Add games you own to get started.</string>
-    <string name="get_started">Get started</string>
-    <string name="welcome_intro">vitaslop is a PlayStation Vita emulator for Android. It runs the games you own on your own device, with touch controls, saves and settings for each game.</string>
+    <string name="about_body">A PlayStation Vita emulator that runs on your own device. Add games you own to get started.</string>
     <string name="pause">Pause</string>
     <string name="resume">Resume</string>
     <string name="quit">Quit</string>
@@ -61,6 +56,10 @@
     <string name="clear_search">Clear search</string>
     <string name="interface_title">Interface</string>
     <string name="theme">Theme</string>
+    <string name="language">Language</string>
+    <string name="language_system">System default</string>
+    <string name="language_english">English</string>
+    <string name="language_arabic">العربية</string>
     <string name="hud_position">HUD position</string>
     <string name="hud_layout">HUD layout</string>
     <string name="hud_top_start">Top start</string>
@@ -76,7 +75,6 @@
     <string name="frame_time">Frame</string>
     <string name="display">Display</string>
     <string name="overlay">Overlay</string>
-    <string name="skip">Skip</string>
     <string name="import_package">Package</string>
     <string name="import_folder">Folder</string>
     <string name="import_zip">Zip</string>

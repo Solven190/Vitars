@@ -1,6 +1,8 @@
 package org.vitaslop.android
 
+import android.content.Context
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -34,7 +36,6 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import org.vitaslop.android.data.LibraryStore
 import org.vitaslop.android.data.SettingsStore
-import org.vitaslop.android.data.effective
 import org.vitaslop.android.data.ThemeStore
 import org.vitaslop.android.data.UiPrefsStore
 import org.vitaslop.android.ui.AboutScreen
@@ -47,9 +48,9 @@ import org.vitaslop.android.ui.RepatchScreen
 import org.vitaslop.android.ui.UpdatesScreen
 import org.vitaslop.android.ui.SavesScreen
 import org.vitaslop.android.ui.SettingsScreen
-import org.vitaslop.android.ui.WelcomeScreen
 import org.vitaslop.android.ui.theme.VitaslopTheme
 import org.vitaslop.android.ui.theme.themeByName
+import java.util.Locale
 
 // Physical input handlers registered only while the player is active.
 object PhysicalInput {
@@ -59,6 +60,21 @@ object PhysicalInput {
 
 // Main activity: navigation host. Managers stay Library-only, never from the game menu.
 class MainActivity : ComponentActivity() {
+    // Language: apply the saved choice before any UI is created.
+    override fun attachBaseContext(newBase: Context) {
+        val language = UiPrefsStore(newBase.filesDir).load().language
+        if (language == "system") {
+            super.attachBaseContext(newBase)
+            return
+        }
+        val locale = Locale.forLanguageTag(language)
+        Locale.setDefault(locale)
+        val config = Configuration(newBase.resources.configuration)
+        config.setLocale(locale)
+        config.setLayoutDirection(locale)
+        super.attachBaseContext(newBase.createConfigurationContext(config))
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Native init.
@@ -114,8 +130,7 @@ class MainActivity : ComponentActivity() {
     private fun applyOrientation() {
         requestedOrientation = if (isPlayer) {
             val store = SettingsStore(filesDir)
-            val effective = store.loadGlobal().effective(playerTitleId?.let { store.loadPatch(it) })
-            if (effective.lockLandscape) {
+            if (store.loadGlobal().lockLandscape) {
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             } else {
                 ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -139,16 +154,12 @@ fun VitaslopApp(themeName: String, onThemeChange: (String) -> Unit) {
     val library = remember { LibraryStore(context.filesDir) }
     val settings = remember { SettingsStore(context.filesDir) }
     val uiPrefsStore = remember { UiPrefsStore(context.filesDir) }
-    val start = remember(library, uiPrefsStore) {
-        if (!uiPrefsStore.load().welcomeSeen && library.listTitles().isEmpty()) "welcome" else "library"
-    }
-    NavHost(navController = nav, startDestination = start) {
+    NavHost(navController = nav, startDestination = "library") {
         composable("library") {
             LibraryScreen(
                 store = library,
                 uiPrefsStore = uiPrefsStore,
                 onPlay = { title -> nav.navigate("player/${title.titleId}") },
-                onTitleSettings = { title -> nav.navigate("settings/${title.titleId}") },
                 onSaves = { title -> nav.navigate("saves/${title.titleId}") },
                 onAddons = { title -> nav.navigate("addons/${title.titleId}") },
                 onUpdates = { title -> nav.navigate("updates/${title.titleId}") },
@@ -169,22 +180,6 @@ fun VitaslopApp(themeName: String, onThemeChange: (String) -> Unit) {
             SettingsScreen(
                 store = settings,
                 uiPrefsStore = uiPrefsStore,
-                titleId = null,
-                themeName = themeName,
-                onThemeChange = onThemeChange,
-                onBack = { nav.popBackStack() },
-                onImport = { nav.navigate("import") },
-                onAbout = { nav.navigate("about") }
-            )
-        }
-        composable(
-            "settings/{titleId}",
-            arguments = listOf(navArgument("titleId") { type = NavType.StringType })
-        ) { backStack ->
-            SettingsScreen(
-                store = settings,
-                uiPrefsStore = uiPrefsStore,
-                titleId = backStack.arguments?.getString("titleId"),
                 themeName = themeName,
                 onThemeChange = onThemeChange,
                 onBack = { nav.popBackStack() },
@@ -257,16 +252,6 @@ fun VitaslopApp(themeName: String, onThemeChange: (String) -> Unit) {
         }
         composable("about") {
             AboutScreen(onBack = { nav.popBackStack() })
-        }
-        composable("welcome") {
-            WelcomeScreen(
-                onDone = {
-                    uiPrefsStore.save(uiPrefsStore.load().copy(welcomeSeen = true))
-                    nav.navigate("library") {
-                        popUpTo("welcome") { inclusive = true }
-                    }
-                }
-            )
         }
     }
 }
