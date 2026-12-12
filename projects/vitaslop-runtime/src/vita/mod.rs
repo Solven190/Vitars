@@ -2848,6 +2848,13 @@ fn dispatch_inner(
         // in r0 (r0:r1 for the long form) and the default handler returns it unchanged,
         // so these must not write a return value at all.
         lk_nid::AEABI_IDIV0 | lk_nid::AEABI_LDIV0 => libkernel::aeabi_div0(ctx, st),
+        // The ARM EABI integer division helpers: pure register arithmetic.
+        lk_nid::AEABI_IDIV => cont!(libkernel::aeabi_idiv(ctx, true, false)),
+        lk_nid::AEABI_IDIVMOD => cont!(libkernel::aeabi_idiv(ctx, true, true)),
+        lk_nid::AEABI_UIDIV => cont!(libkernel::aeabi_idiv(ctx, false, false)),
+        lk_nid::AEABI_UIDIVMOD => cont!(libkernel::aeabi_idiv(ctx, false, true)),
+        lk_nid::AEABI_LDIVMOD => cont!(libkernel::aeabi_ldivmod(ctx, true)),
+        lk_nid::AEABI_ULDIVMOD => cont!(libkernel::aeabi_ldivmod(ctx, false)),
 
         // --- SceFios2Kernel: the path overlay layer under FIOS2 ------------------
         fios2_nid::OVERLAY_ADD => cont!(fios2::overlay_add(ctx, st)),

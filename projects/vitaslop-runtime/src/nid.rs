@@ -574,6 +574,14 @@ pub mod libkernel {
     /// The ARM EABI divide-by-zero hooks. Both return their argument unchanged.
     pub const AEABI_IDIV0: u32 = 0x4373_B548;
     pub const AEABI_LDIV0: u32 = 0xFB23_5848;
+    // The ARM EABI integer division helpers the compiler calls on a core
+    // with no hardware divide.
+    pub const AEABI_IDIV: u32 = 0x38D6_2D60;
+    pub const AEABI_IDIVMOD: u32 = 0x6710_4054;
+    pub const AEABI_UIDIV: u32 = 0xFB31_1F87;
+    pub const AEABI_UIDIVMOD: u32 = 0xC333_91D1;
+    pub const AEABI_LDIVMOD: u32 = 0x6CBB_0E84;
+    pub const AEABI_ULDIVMOD: u32 = 0xCDF7_708E;
     // File operations SceLibKernel re-exports on top of SceIofilemgr.
     pub const IO_CHSTAT: u32 = 0x2948_2F7F;
     pub const IO_DEVCTL: u32 = 0x04B3_0CB2;
@@ -4000,6 +4008,12 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::CALL_MODULE_EXIT => "sceKernelCallModuleExit",
         lk::AEABI_IDIV0 => "__sce_aeabi_idiv0",
         lk::AEABI_LDIV0 => "__sce_aeabi_ldiv0",
+        lk::AEABI_IDIV => "__aeabi_idiv",
+        lk::AEABI_IDIVMOD => "__aeabi_idivmod",
+        lk::AEABI_UIDIV => "__aeabi_uidiv",
+        lk::AEABI_UIDIVMOD => "__aeabi_uidivmod",
+        lk::AEABI_LDIVMOD => "__aeabi_ldivmod",
+        lk::AEABI_ULDIVMOD => "__aeabi_uldivmod",
         lk::IO_CHSTAT => "sceIoChstat",
         lk::IO_DEVCTL => "sceIoDevctl",
         lk::IO_IOCTL => "sceIoIoctl",

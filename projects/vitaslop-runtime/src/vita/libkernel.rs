@@ -636,6 +636,70 @@ pub(super) fn aeabi_div0(_ctx: &mut GuestCtx, _st: &mut VitaState) -> SvcOutcome
     SvcOutcome::Continue
 }
 
+/// `__aeabi_idiv` / `__aeabi_uidiv` and their `divmod` forms: the compiler's
+/// integer division on a core with no hardware divide. The quotient truncates
+/// toward zero and the remainder takes the dividend's sign; `INT_MIN / -1`
+/// wraps. A zero divisor yields the RTABI div0 value the default
+/// [`aeabi_div0`] hook returns unchanged - 0 for a zero dividend, otherwise
+/// the type's extreme on the dividend's side - with the dividend itself as
+/// the remainder.
+pub(super) fn aeabi_idiv(ctx: &mut GuestCtx, signed: bool, divmod: bool) {
+    let (a, b) = (ctx.regs[0], ctx.regs[1]);
+    let (quot, rem) = if signed {
+        let (a, b) = (a as i32, b as i32);
+        if b == 0 {
+            let quot = match a.cmp(&0) {
+                std::cmp::Ordering::Greater => i32::MAX,
+                std::cmp::Ordering::Less => i32::MIN,
+                std::cmp::Ordering::Equal => 0,
+            };
+            (quot as u32, a as u32)
+        } else {
+            (a.wrapping_div(b) as u32, a.wrapping_rem(b) as u32)
+        }
+    } else {
+        match a.checked_div(b) {
+            Some(quot) => (quot, a % b),
+            None => (if a == 0 { 0 } else { u32::MAX }, a),
+        }
+    };
+    ctx.regs[0] = quot;
+    if divmod {
+        ctx.regs[1] = rem;
+    }
+}
+
+/// `__aeabi_ldivmod` / `__aeabi_uldivmod`: the 64-bit form. The dividend is
+/// r0:r1 and the divisor r2:r3; the quotient returns in r0:r1 and the
+/// remainder in r2:r3, with the same truncation, wrap and div0 rules as
+/// [`aeabi_idiv`].
+pub(super) fn aeabi_ldivmod(ctx: &mut GuestCtx, signed: bool) {
+    let a = (ctx.regs[0] as u64) | ((ctx.regs[1] as u64) << 32);
+    let b = (ctx.regs[2] as u64) | ((ctx.regs[3] as u64) << 32);
+    let (quot, rem) = if signed {
+        let (a, b) = (a as i64, b as i64);
+        if b == 0 {
+            let quot = match a.cmp(&0) {
+                std::cmp::Ordering::Greater => i64::MAX,
+                std::cmp::Ordering::Less => i64::MIN,
+                std::cmp::Ordering::Equal => 0,
+            };
+            (quot as u64, a as u64)
+        } else {
+            (a.wrapping_div(b) as u64, a.wrapping_rem(b) as u64)
+        }
+    } else {
+        match a.checked_div(b) {
+            Some(quot) => (quot, a % b),
+            None => (if a == 0 { 0 } else { u64::MAX }, a),
+        }
+    };
+    ctx.regs[0] = quot as u32;
+    ctx.regs[1] = (quot >> 32) as u32;
+    ctx.regs[2] = rem as u32;
+    ctx.regs[3] = (rem >> 32) as u32;
+}
+
 /// void *sceKernelGetTLSAddr(int key)
 /// Returns this thread's storage slot for `key`, word `key` of a stable zero-initialized
 /// per-thread array (see [`VitaState::tls_addr_of`]).
@@ -2258,6 +2322,96 @@ mod clib_strtoll_tests {
         assert_eq!(end(&b), 0x281);
         assert_eq!(run(&mut b, [0x240, 0x300, 1]), 0);
         assert_eq!(end(&b), 0x240);
+    }
+}
+
+#[cfg(test)]
+mod aeabi_div_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn aeabi_division_helpers_follow_rtabi() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        let mut run = |b: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(matches!(outcome, SvcOutcome::Continue), "{nid:#010x}");
+            [ctx.regs[0], ctx.regs[1], ctx.regs[2], ctx.regs[3]]
+        };
+        // __aeabi_idiv / __aeabi_idivmod: truncating quotient, remainder
+        // takes the dividend's sign.
+        assert_eq!(
+            run(&mut b, 0x38D6_2D60, [(-7i32) as u32, 2, 0, 0])[0],
+            (-3i32) as u32
+        );
+        assert_eq!(
+            run(&mut b, 0x6710_4054, [(-7i32) as u32, 2, 0, 0])[..2],
+            [(-3i32) as u32, (-1i32) as u32]
+        );
+        assert_eq!(
+            run(&mut b, 0x6710_4054, [7, (-2i32) as u32, 0, 0])[..2],
+            [(-3i32) as u32, 1]
+        );
+        // INT_MIN / -1 wraps to INT_MIN with remainder 0.
+        assert_eq!(
+            run(&mut b, 0x6710_4054, [0x8000_0000, 0xFFFF_FFFF, 0, 0])[..2],
+            [0x8000_0000, 0]
+        );
+        // __aeabi_uidiv / __aeabi_uidivmod.
+        assert_eq!(
+            run(&mut b, 0xFB31_1F87, [0xFFFF_FFFF, 3, 0, 0])[0],
+            0x5555_5555
+        );
+        assert_eq!(run(&mut b, 0xC333_91D1, [10, 3, 0, 0])[..2], [3, 1]);
+        // Division by zero: the RTABI div0 value (0, or the type's extreme
+        // on the dividend's side) and the dividend as remainder.
+        assert_eq!(
+            run(&mut b, 0x6710_4054, [5, 0, 0, 0])[..2],
+            [0x7FFF_FFFF, 5]
+        );
+        assert_eq!(
+            run(&mut b, 0x6710_4054, [(-5i32) as u32, 0, 0, 0])[..2],
+            [0x8000_0000, (-5i32) as u32]
+        );
+        assert_eq!(run(&mut b, 0x6710_4054, [0, 0, 0, 0])[..2], [0, 0]);
+        assert_eq!(
+            run(&mut b, 0xC333_91D1, [5, 0, 0, 0])[..2],
+            [0xFFFF_FFFF, 5]
+        );
+        assert_eq!(run(&mut b, 0x38D6_2D60, [5, 0, 0, 0])[0], 0x7FFF_FFFF);
+        // __aeabi_ldivmod / __aeabi_uldivmod: quotient in r0:r1,
+        // remainder in r2:r3.
+        let lo = |v: i64| v as u32;
+        let hi = |v: i64| (v >> 32) as u32;
+        assert_eq!(
+            run(&mut b, 0x6CBB_0E84, [lo(-7), hi(-7), 2, 0]),
+            [lo(-3), hi(-3), lo(-1), hi(-1)]
+        );
+        assert_eq!(
+            run(
+                &mut b,
+                0x6CBB_0E84,
+                [0, 0x8000_0000, 0xFFFF_FFFF, 0xFFFF_FFFF]
+            ),
+            [0, 0x8000_0000, 0, 0]
+        );
+        assert_eq!(
+            run(&mut b, 0x6CBB_0E84, [lo(-5), hi(-5), 0, 0]),
+            [0, 0x8000_0000, lo(-5), hi(-5)]
+        );
+        assert_eq!(run(&mut b, 0xCDF7_708E, [10, 0, 3, 0]), [3, 0, 1, 0]);
+        assert_eq!(
+            run(&mut b, 0xCDF7_708E, [5, 0, 0, 0]),
+            [0xFFFF_FFFF, 0xFFFF_FFFF, 5, 0]
+        );
     }
 }
 
