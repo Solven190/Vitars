@@ -4421,4 +4421,89 @@ mod open_sync_tests {
             0
         );
     }
+
+    #[test]
+    fn underscore_event_flag_spellings_dispatch_like_sce_forms() {
+        // Underscore event flag exports: same signatures as the sce forms.
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let mut bytes = vec![0u8; 0x4000];
+        bytes[0x100..0x105].copy_from_slice(b"evf\0\0");
+        // Out word at 0x300 and waiter word at 0x304 start as sentinels.
+        // Timeout word at 0x308 stays zero: a poll, answered WAIT_TIMEOUT.
+        bytes[0x300..0x304].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        bytes[0x304..0x308].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        let run = |st: &mut VitaState, bytes: &mut [u8], nid: u32, args: [u32; 5]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args[..4]);
+            // The fifth argument rides the stack.
+            regs[13] = 0x380;
+            bytes[0x380..0x384].copy_from_slice(&args[4].to_le_bytes());
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        // _sceKernelCreateEventFlag, initial pattern 0b101.
+        let evf = run(&mut st, &mut bytes, 0x38AA_5E8E, [0x100, 0, 0b101, 0, 0]);
+        assert!(evf > 0, "create event flag {evf:#x}");
+        // _sceKernelPollEventFlag: bit 0 set, out receives the pattern.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xDAB1_B1C8, [evf as u32, 0b001, 0, 0x300, 0]),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[0x300..0x304].try_into().unwrap()),
+            0b101
+        );
+        // Bit 1 is clear: the poll refuses instead of parking.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xDAB1_B1C8, [evf as u32, 0b010, 0, 0x300, 0]),
+            SCE_KERNEL_ERROR_EVF_COND as i32
+        );
+        // _sceKernelWaitEventFlagCB with a zero timeout word polls the same way.
+        let timeout = SCE_KERNEL_ERROR_WAIT_TIMEOUT as i32;
+        assert_eq!(
+            run(
+                &mut st,
+                &mut bytes,
+                0x401E_0C68,
+                [evf as u32, 0b010, 0, 0x300, 0x308]
+            ),
+            timeout
+        );
+        assert_eq!(
+            run(
+                &mut st,
+                &mut bytes,
+                0x401E_0C68,
+                [evf as u32, 0b100, 0, 0x300, 0x308]
+            ),
+            0
+        );
+        // _sceKernelCancelEventFlag sets the pattern, reporting no waiters.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xF76F_3056, [evf as u32, 0b010, 0x304, 0, 0]),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[0x304..0x308].try_into().unwrap()),
+            0
+        );
+        // The cancel pattern is really there: bit 1 now polls satisfied.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xDAB1_B1C8, [evf as u32, 0b010, 0, 0x300, 0]),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[0x300..0x304].try_into().unwrap()),
+            0b010
+        );
+    }
 }

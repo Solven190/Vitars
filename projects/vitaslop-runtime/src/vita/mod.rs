@@ -1721,15 +1721,23 @@ fn dispatch_inner(
         sync_nid::DELETE_COND => cont!(sync::delete_cond(ctx, st)),
         sync_nid::OPEN_COND => cont!(sync::open_cond(ctx, st)),
         sync_nid::CLOSE_COND => cont!(sync::close_cond(ctx, st)),
-        sync_nid::CREATE_EVENT_FLAG => cont!(sync::create_event_flag(ctx, st)),
+        sync_nid::CREATE_EVENT_FLAG | sync_nid::CREATE_EVENT_FLAG_UNDERSCORE => {
+            cont!(sync::create_event_flag(ctx, st))
+        }
         sync_nid::SET_EVENT_FLAG => cont!(sync::set_event_flag(ctx, st)),
         // A real wait: parks under the preemptive scheduler until SetEventFlag
         // satisfies the pattern (or the timeout passes).
-        sync_nid::WAIT_EVENT_FLAG | sync_nid::WAIT_EVENT_FLAG_CB => sync::wait_event_flag(ctx, st),
-        sync_nid::POLL_EVENT_FLAG => cont!(sync::poll_event_flag(ctx, st)),
+        sync_nid::WAIT_EVENT_FLAG
+        | sync_nid::WAIT_EVENT_FLAG_CB
+        | sync_nid::WAIT_EVENT_FLAG_CB_UNDERSCORE => sync::wait_event_flag(ctx, st),
+        sync_nid::POLL_EVENT_FLAG | sync_nid::POLL_EVENT_FLAG_UNDERSCORE => {
+            cont!(sync::poll_event_flag(ctx, st))
+        }
         sync_nid::CLEAR_EVENT_FLAG => cont!(sync::clear_event_flag(ctx, st)),
         sync_nid::DELETE_EVENT_FLAG => cont!(sync::delete_event_flag(ctx, st)),
-        sync_nid::CANCEL_EVENT_FLAG => cont!(sync::cancel_event_flag(ctx, st)),
+        sync_nid::CANCEL_EVENT_FLAG | sync_nid::CANCEL_EVENT_FLAG_UNDERSCORE => {
+            cont!(sync::cancel_event_flag(ctx, st))
+        }
         sync_nid::OPEN_EVENT_FLAG => cont!(sync::open_event_flag(ctx, st)),
         sync_nid::GET_SYSTEM_TIME_WIDE => cont!(sync::get_system_time_wide(ctx, st)),
         // Virtual timers: a stopwatch the guest starts and reads. `Open`/`Start`/`Stop`

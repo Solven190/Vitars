@@ -2296,10 +2296,13 @@ pub mod sync {
     pub const CREATE_TIMER: u32 = 0x2255_B2A5;
     pub const GET_TIMER_TIME: u32 = 0x381D_C300;
     pub const CREATE_EVENT_FLAG: u32 = 0x8516_D040;
+    /// Underscore spellings, same signatures as the sce forms.
+    pub const CREATE_EVENT_FLAG_UNDERSCORE: u32 = 0x38AA_5E8E;
     /// `int sceKernelCancelEventFlag(SceUID evid, unsigned int setPattern,
     /// int *numWaitThreads)`: release every waiter with
     /// `SCE_KERNEL_ERROR_WAIT_CANCEL` and set the pattern to `setPattern`.
     pub const CANCEL_EVENT_FLAG: u32 = 0x2A12_D9B7;
+    pub const CANCEL_EVENT_FLAG_UNDERSCORE: u32 = 0xF76F_3056;
     pub const SET_EVENT_FLAG: u32 = 0xEC94_DFF7;
     pub const WAIT_EVENT_FLAG: u32 = 0x83C0_E2AF;
     /// `sceKernelWaitEventFlagCB`: identical to `WAIT_EVENT_FLAG` but also pumps the
@@ -2308,9 +2311,11 @@ pub mod sync {
     /// crucial behaviour is that it actually BLOCKS until the bits are set (a stub
     /// that returns success immediately lets a thread race past the worker it waits on).
     pub const WAIT_EVENT_FLAG_CB: u32 = 0xE737_B1DF;
+    pub const WAIT_EVENT_FLAG_CB_UNDERSCORE: u32 = 0x401E_0C68;
     /// `sceKernelPollEventFlag`: the non-blocking `WAIT_EVENT_FLAG`. Reports
     /// `SCE_KERNEL_ERROR_EVF_COND` instead of parking when the pattern does not satisfy.
     pub const POLL_EVENT_FLAG: u32 = 0x1FBB_0FE1;
+    pub const POLL_EVENT_FLAG_UNDERSCORE: u32 = 0xDAB1_B1C8;
     pub const CLEAR_EVENT_FLAG: u32 = 0x4CB8_7CA7;
     pub const DELETE_EVENT_FLAG: u32 = 0x5840_162C;
     /// `sceKernelOpenEventFlag`: resolve a live openable event flag by name.
@@ -3515,11 +3520,15 @@ pub fn name(func_nid: u32) -> &'static str {
         sy::CREATE_TIMER => "sceKernelCreateTimer",
         sy::GET_TIMER_TIME => "sceKernelGetTimerTime",
         sy::CREATE_EVENT_FLAG => "sceKernelCreateEventFlag",
+        sy::CREATE_EVENT_FLAG_UNDERSCORE => "_sceKernelCreateEventFlag",
         sy::CANCEL_EVENT_FLAG => "sceKernelCancelEventFlag",
+        sy::CANCEL_EVENT_FLAG_UNDERSCORE => "_sceKernelCancelEventFlag",
         sy::SET_EVENT_FLAG => "sceKernelSetEventFlag",
         sy::WAIT_EVENT_FLAG => "sceKernelWaitEventFlag",
         sy::WAIT_EVENT_FLAG_CB => "sceKernelWaitEventFlagCB",
+        sy::WAIT_EVENT_FLAG_CB_UNDERSCORE => "_sceKernelWaitEventFlagCB",
         sy::POLL_EVENT_FLAG => "sceKernelPollEventFlag",
+        sy::POLL_EVENT_FLAG_UNDERSCORE => "_sceKernelPollEventFlag",
         sy::CLEAR_EVENT_FLAG => "sceKernelClearEventFlag",
         sy::DELETE_EVENT_FLAG => "sceKernelDeleteEventFlag",
         sy::OPEN_EVENT_FLAG => "sceKernelOpenEventFlag",
