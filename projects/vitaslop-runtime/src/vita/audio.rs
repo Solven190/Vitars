@@ -393,6 +393,7 @@ pub(super) fn out_get_adopt(_ctx: &mut GuestCtx, st: &mut VitaState, ty: i32) ->
 /// `SCE_AUDIO_OUT_ERROR_NOT_OPENED` / `_INVALID_PORT` (`psp2/audioout.h`).
 const SCE_AUDIO_OUT_ERROR_NOT_OPENED: i32 = 0x8026_0001u32 as i32;
 const SCE_AUDIO_OUT_ERROR_INVALID_PORT: i32 = 0x8026_0003u32 as i32;
+const SCE_AUDIO_OUT_ERROR_INVALID_CONF_TYPE: i32 = 0x8026_000Cu32 as i32;
 
 /// int sceAudioOutGetRestSample(int port)
 ///
@@ -414,6 +415,31 @@ pub(super) fn out_get_rest_sample(_ctx: &mut GuestCtx, st: &mut VitaState, port:
             };
             (left_us * u64::from(p.format.sample_rate) / 1_000_000).min(i32::MAX as u64) as i32
         }
+        None if port >= OUT_PORT_BASE && port < OUT_PORT_BASE + st.audio_state.next_guest_port => {
+            SCE_AUDIO_OUT_ERROR_NOT_OPENED
+        }
+        None => SCE_AUDIO_OUT_ERROR_INVALID_PORT,
+    }
+}
+
+/// int sceAudioOutGetConfig(int port, SceAudioOutConfigType type)
+///
+/// One property of the format the port was opened with, selected by `type`:
+/// LEN (0) is its frame count, FREQ (1) its sample rate, and MODE (2) its
+/// channel mode, mono 0 or stereo 1 - the same three values
+/// `sceAudioOutOpenPort` recorded, read back off the port table. A selector
+/// outside those three is `INVALID_CONF_TYPE`; a released port is
+/// `NOT_OPENED` and one never handed out is `INVALID_PORT`, as
+/// [`out_get_rest_sample`] answers for the same port states.
+#[hostcall]
+pub(super) fn out_get_config(_ctx: &mut GuestCtx, st: &mut VitaState, port: i32, ty: i32) -> i32 {
+    match st.audio_state.ports.iter().find(|p| p.guest_port == port) {
+        Some(p) => match ty {
+            0 => p.format.grain as i32,
+            1 => p.format.sample_rate as i32,
+            2 => i32::from(p.format.channels == 2),
+            _ => SCE_AUDIO_OUT_ERROR_INVALID_CONF_TYPE,
+        },
         None if port >= OUT_PORT_BASE && port < OUT_PORT_BASE + st.audio_state.next_guest_port => {
             SCE_AUDIO_OUT_ERROR_NOT_OPENED
         }
@@ -1030,5 +1056,75 @@ mod open_port_tests {
         st.audio_state.ports.clear();
         assert_eq!(rest(&mut st, port), super::SCE_AUDIO_OUT_ERROR_NOT_OPENED);
         assert_eq!(rest(&mut st, 99), super::SCE_AUDIO_OUT_ERROR_INVALID_PORT);
+    }
+}
+
+#[cfg(test)]
+mod get_config_tests {
+    use crate::host_calls::VitaState;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    /// Dispatch `nid` with four register arguments on `st`, returning r0.
+    fn run(st: &mut VitaState, nid: u32, args: [i32; 4]) -> i32 {
+        let mut regs = [0u32; REG_COUNT];
+        for (reg, arg) in regs.iter_mut().zip(args) {
+            *reg = arg as u32;
+        }
+        let mut vfp = [0u32; VFP_ARG_COUNT];
+        let mut bytes = vec![0u8; 64];
+        let mut mem = SliceMemory(&mut bytes);
+        let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        let out = super::super::dispatch(0, nid, &mut ctx, st);
+        assert!(
+            matches!(out, crate::SvcOutcome::Continue),
+            "{nid:#010x} must dispatch, not stop the run"
+        );
+        regs[0] as i32
+    }
+
+    /// `sceAudioOutGetConfig`, dispatched by its raw NID: LEN, FREQ and MODE
+    /// read back the format each port was opened with.
+    #[test]
+    fn get_config_reads_back_the_open_format() {
+        const OPEN_PORT: u32 = 0x5BC3_41E4;
+        const RELEASE_PORT: u32 = 0x69E2_E6B5;
+        const GET_CONFIG: u32 = 0x9C8E_DAEA;
+        let mut st = VitaState::new(0, 64, Box::new(DeterministicWorld::default()));
+        // MAIN, 512 frames, 48 kHz, stereo; then MAIN, 256, 44.1 kHz, mono.
+        let stereo = run(&mut st, OPEN_PORT, [0, 512, 48_000, 1]);
+        let mono = run(&mut st, OPEN_PORT, [0, 256, 44_100, 0]);
+        assert!(stereo > 0 && mono > 0 && stereo != mono);
+        assert_eq!(run(&mut st, GET_CONFIG, [stereo, 0, 0, 0]), 512, "LEN");
+        assert_eq!(run(&mut st, GET_CONFIG, [stereo, 1, 0, 0]), 48_000, "FREQ");
+        assert_eq!(
+            run(&mut st, GET_CONFIG, [stereo, 2, 0, 0]),
+            1,
+            "MODE stereo"
+        );
+        assert_eq!(run(&mut st, GET_CONFIG, [mono, 0, 0, 0]), 256, "LEN");
+        assert_eq!(run(&mut st, GET_CONFIG, [mono, 1, 0, 0]), 44_100, "FREQ");
+        assert_eq!(run(&mut st, GET_CONFIG, [mono, 2, 0, 0]), 0, "MODE mono");
+        // A selector outside LEN/FREQ/MODE, a port never handed out, and a
+        // released port are each refused with their named error.
+        assert_eq!(
+            run(&mut st, GET_CONFIG, [stereo, 3, 0, 0]),
+            0x8026_000Cu32 as i32,
+            "INVALID_CONF_TYPE"
+        );
+        assert_eq!(
+            run(&mut st, GET_CONFIG, [99, 0, 0, 0]),
+            0x8026_0003u32 as i32,
+            "INVALID_PORT"
+        );
+        assert_eq!(run(&mut st, RELEASE_PORT, [stereo, 0, 0, 0]), 0);
+        assert_eq!(
+            run(&mut st, GET_CONFIG, [stereo, 0, 0, 0]),
+            0x8026_0001u32 as i32,
+            "NOT_OPENED"
+        );
+        // The surviving port still answers for itself.
+        assert_eq!(run(&mut st, GET_CONFIG, [mono, 0, 0, 0]), 256);
     }
 }

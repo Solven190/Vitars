@@ -3158,6 +3158,7 @@ fn dispatch_inner(
         audio_nid::OUT_RELEASE_PORT => cont!(audio::out_release_port(ctx, st)),
         audio_nid::OUT_GET_ADOPT => cont!(audio::out_get_adopt(ctx, st)),
         audio_nid::OUT_GET_REST_SAMPLE => cont!(audio::out_get_rest_sample(ctx, st)),
+        audio_nid::OUT_GET_CONFIG => cont!(audio::out_get_config(ctx, st)),
 
         // --- pvf: font library --------------------------------------------------
         pvf_nid::NEW_LIB => cont!(pvf::new_lib(ctx, st)),
