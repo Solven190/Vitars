@@ -1883,6 +1883,9 @@ fn dispatch_inner(
         }
         lk_nid::GET_THREAD_TLS_ADDR => cont!(libkernel::get_thread_tls_addr(ctx, st)),
         lk_nid::GET_RANDOM_NUMBER => cont!(libkernel::get_random_number(ctx, st)),
+        lk_nid::GET_RANDOM_NUMBER_UNDERSCORE => {
+            cont!(libkernel::get_random_number_underscore(ctx, st))
+        }
         lk_nid::GET_PROCESS_TIME => libkernel::get_process_time(ctx, st),
         lk_nid::GET_PROCESS_TIME_WIDE => libkernel::get_process_time_wide(ctx, st),
         lk_nid::EXIT_PROCESS => {

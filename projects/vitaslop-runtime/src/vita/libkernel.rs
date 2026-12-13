@@ -826,6 +826,36 @@ pub(super) fn get_random_number(
     }
 }
 
+/// int _sceKernelGetRandomNumber(void *dst, SceSize length,
+///                                const SceKernelGetRandomNumberParam *param)
+///
+/// The raw form behind the sce wrapper, which sets both sizes equal: generate
+/// `length` bytes (at most 0x40) from the same random source, copy
+/// `param.dst_size` of them (also at most 0x40) to `dst`, and zero-fill any
+/// part of `dst_size` past `length`. The parameter block's reserved word is
+/// ignored. A refused call writes nothing and consumes no random bytes.
+#[hostcall]
+pub(super) fn get_random_number_underscore(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    buf: Ptr,
+    length: u32,
+    param: Ptr,
+) -> i32 {
+    let dst_size = if param.addr() == 0 { u32::MAX } else { ctx.read_u32(param.addr()) };
+    if length > 0x40 || dst_size > 0x40 || (buf.addr() == 0 && dst_size > 0) {
+        SCE_KERNEL_ERROR_INVALID_ARGUMENT as i32
+    } else {
+        let mut bytes = vec![0u8; length as usize];
+        st.world.fill_random(&mut bytes);
+        let mut out = vec![0u8; dst_size as usize];
+        let n = bytes.len().min(out.len());
+        out[..n].copy_from_slice(&bytes[..n]);
+        ctx.write_bytes(buf.addr(), &out);
+        0
+    }
+}
+
 /// `SCE_KERNEL_MSG_PIPE_MODE_*` bits of a send/receive's mode word, as a fighting title's own call sites
 /// use them (a FULL receive of one 4-byte message that dereferences what it got with no
 /// error check; a send of mode `0x11` from a path that must not stall). The low bit asks for
@@ -3337,6 +3367,88 @@ mod module_tests {
             run(&mut b, [0, 0, 0, 0, 0, 0x200]),
             SCE_KERNEL_ERROR_INVALID_ARGUMENT as i32
         );
+    }
+}
+
+#[cfg(test)]
+mod random_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn underscore_get_random_number_honours_dst_size() {
+        // `_sceKernelGetRandomNumber(dst, length, param)` generates `length`
+        // bytes (at most 0x40) and copies `param.dst_size` of them (also at
+        // most 0x40), zero-filling past `length`; the reserved word is
+        // ignored. The sce form sets both sizes equal.
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            regs[13] = 0x300;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(outcome, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            ctx.regs[0]
+        };
+        let fresh = || VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+
+        // length 8, dst_size 4: four bytes land, all eight are consumed.
+        let mut a = fresh();
+        let mut ba = vec![0xA5u8; 0x400];
+        ba[0x200..0x204].copy_from_slice(&4u32.to_le_bytes());
+        ba[0x204..0x208].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(run(&mut a, &mut ba, 0xC37E_818C, [0x100, 8, 0x200, 0]), 0);
+        assert_eq!(run(&mut a, &mut ba, 0xB270_0165, [0x110, 8, 0, 0]), 0);
+        let mut b = fresh();
+        let mut bb = vec![0u8; 0x400];
+        assert_eq!(run(&mut b, &mut bb, 0xB270_0165, [0x100, 8, 0, 0]), 0);
+        assert_eq!(run(&mut b, &mut bb, 0xB270_0165, [0x110, 8, 0, 0]), 0);
+        assert_eq!(&ba[0x100..0x104], &bb[0x100..0x104]);
+        assert!(ba[0x104..0x110].iter().all(|&x| x == 0xA5), "past dst_size");
+        assert_eq!(&ba[0x110..0x118], &bb[0x110..0x118], "length consumed");
+        assert_eq!(&ba[0x204..0x208], &0xDEAD_BEEFu32.to_le_bytes());
+
+        // length 4, dst_size 8: four random bytes, then zeros.
+        let mut c = fresh();
+        let mut bc = vec![0xA5u8; 0x400];
+        bc[0x200..0x204].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(run(&mut c, &mut bc, 0xC37E_818C, [0x100, 4, 0x200, 0]), 0);
+        assert_eq!(&bc[0x100..0x104], &bb[0x100..0x104]);
+        assert!(bc[0x104..0x108].iter().all(|&x| x == 0), "zero fill");
+        assert_eq!(bc[0x108], 0xA5, "past dst_size");
+
+        // Over the 0x40 caps, a null param and a null dst are refused
+        // without touching the buffer or consuming random bytes.
+        let mut d = fresh();
+        let mut bd = vec![0xA5u8; 0x400];
+        bd[0x200..0x204].copy_from_slice(&65u32.to_le_bytes());
+        assert_eq!(
+            run(&mut d, &mut bd, 0xC37E_818C, [0x100, 8, 0x200, 0]),
+            SCE_KERNEL_ERROR_INVALID_ARGUMENT
+        );
+        bd[0x200..0x204].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(
+            run(&mut d, &mut bd, 0xC37E_818C, [0x100, 65, 0x200, 0]),
+            SCE_KERNEL_ERROR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            run(&mut d, &mut bd, 0xC37E_818C, [0x100, 4, 0, 0]),
+            SCE_KERNEL_ERROR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            run(&mut d, &mut bd, 0xC37E_818C, [0, 4, 0x200, 0]),
+            SCE_KERNEL_ERROR_INVALID_ARGUMENT
+        );
+        assert!(bd[0x100..0x110].iter().all(|&x| x == 0xA5), "refused writes");
+        assert_eq!(run(&mut d, &mut bd, 0xB270_0165, [0x100, 4, 0, 0]), 0);
+        assert_eq!(&bd[0x100..0x104], &bb[0x100..0x104], "no consumption");
     }
 }
 
