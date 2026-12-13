@@ -284,6 +284,17 @@ impl FontLibrary {
         if res > 0.0 { pixel * 72.0 / res } else { 0.0 }
     }
 
+    /// `scePvfPointToPixelH/V`: pixel = point * resolution / 72, the exact
+    /// inverse of [`Self::pixel_to_point`]. A missing lib or a non-positive
+    /// resolution yields 0.
+    pub fn point_to_pixel(&self, lib: u32, point: f32, vertical: bool) -> f32 {
+        let Some(l) = self.libs.get(&lib) else {
+            return 0.0;
+        };
+        let res = if vertical { l.v_res } else { l.h_res };
+        if res > 0.0 { point * res / 72.0 } else { 0.0 }
+    }
+
     // --- font lifecycle -------------------------------------------------------
 
     /// `scePvfOpenUserFile`: parse the font bytes and open a font under `lib`.

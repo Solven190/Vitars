@@ -307,6 +307,48 @@ pub(super) fn pixel_to_point_v(
     st.fonts.pixel_to_point(lib, pixel, true)
 }
 
+/// ScePvfFloat32 scePvfPointToPixelH(ScePvfLibId libID, ScePvfFloat32 point,
+///     ScePvfError *errorCode)
+#[hostcall]
+pub(super) fn point_to_pixel_h(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    lib: u32,
+    point: f32,
+    error_code: Ptr,
+) -> f32 {
+    let err = if st.fonts.lib_exists(lib) {
+        0
+    } else {
+        SCE_PVF_ERROR_LIBID
+    };
+    if !error_code.is_null() {
+        ctx.write_u32(error_code.addr(), err as u32);
+    }
+    st.fonts.point_to_pixel(lib, point, false)
+}
+
+/// ScePvfFloat32 scePvfPointToPixelV(ScePvfLibId libID, ScePvfFloat32 point,
+///     ScePvfError *errorCode)
+#[hostcall]
+pub(super) fn point_to_pixel_v(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    lib: u32,
+    point: f32,
+    error_code: Ptr,
+) -> f32 {
+    let err = if st.fonts.lib_exists(lib) {
+        0
+    } else {
+        SCE_PVF_ERROR_LIBID
+    };
+    if !error_code.is_null() {
+        ctx.write_u32(error_code.addr(), err as u32);
+    }
+    st.fonts.point_to_pixel(lib, point, true)
+}
+
 /// Write a ScePvfIGlyphMetricsInfo (0x28: ten 26.6 fixed-point fields) at `off` in a
 /// buffer, from fractional-pixel values in the field order the struct declares.
 fn write_iglyph_metrics(buf: &mut [u8], off: usize, m: &crate::font::GlyphMetrics) {
@@ -559,4 +601,63 @@ fn glyph_image_impl(
         }
     }
     0
+}
+
+#[cfg(test)]
+mod point_to_pixel_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn point_to_pixel_inverts_pixel_to_point() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x4000];
+        let mut run = |b: &mut [u8], nid: u32, args: [u32; 2], fargs: [f32; 2]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..2].copy_from_slice(&args);
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            vfp[0] = fargs[0].to_bits();
+            vfp[1] = fargs[1].to_bits();
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            (ctx.regs[0], f32::from_bits(ctx.vfp[0]))
+        };
+        let err = |b: &[u8]| u32::from_le_bytes(b[0x100..0x104].try_into().unwrap());
+        // scePvfNewLib, then the default 72 dpi: point == pixel both ways.
+        let (lib, _) = run(&mut b, 0x72E5_8672, [0, 0x100], [0.0, 0.0]);
+        assert_ne!(lib, 0);
+        assert_eq!(err(&b), 0);
+        let (_, px) = run(&mut b, 0x91F0_2F9A, [lib, 0x100], [16.0, 0.0]);
+        assert_eq!(px, 16.0, "point to pixel H at 72 dpi");
+        assert_eq!(err(&b), 0);
+        let (_, px) = run(&mut b, 0x3546_5BD7, [lib, 0x100], [16.0, 0.0]);
+        assert_eq!(px, 16.0, "point to pixel V at 72 dpi");
+        // scePvfSetResolution 144x36: H doubles, V halves, and each
+        // result converts straight back through pixel-to-point.
+        let (rc, _) = run(&mut b, 0xC444_4FB3, [lib, 0], [144.0, 36.0]);
+        assert_eq!(rc, 0);
+        let (_, px) = run(&mut b, 0x91F0_2F9A, [lib, 0x100], [16.0, 0.0]);
+        assert_eq!(px, 32.0, "point to pixel H at 144 dpi");
+        let (_, pt) = run(&mut b, 0xF56B_5B9B, [lib, 0x100], [px, 0.0]);
+        assert_eq!(pt, 16.0, "pixel to point H round trip");
+        let (_, px) = run(&mut b, 0x3546_5BD7, [lib, 0x100], [16.0, 0.0]);
+        assert_eq!(px, 8.0, "point to pixel V at 36 dpi");
+        let (_, pt) = run(&mut b, 0xCDA2_82D2, [lib, 0x100], [px, 0.0]);
+        assert_eq!(pt, 16.0, "pixel to point V round trip");
+        // An unknown lib answers 0 with the family's lib-id error, as
+        // pixel-to-point does; a null error pointer is accepted.
+        let (_, px) = run(&mut b, 0x91F0_2F9A, [lib + 1, 0x100], [16.0, 0.0]);
+        assert_eq!(px, 0.0, "unknown lib");
+        assert_eq!(err(&b), SCE_PVF_ERROR_LIBID as u32);
+        let (_, px) = run(&mut b, 0x3546_5BD7, [lib, 0], [16.0, 0.0]);
+        assert_eq!(px, 8.0, "null error pointer");
+    }
 }

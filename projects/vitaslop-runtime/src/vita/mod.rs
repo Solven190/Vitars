@@ -731,6 +731,8 @@ pub fn float_abi(func_nid: u32) -> bool {
             | pvf_nid::SET_SKEW_VALUE
             | pvf_nid::PIXEL_TO_POINT_H
             | pvf_nid::PIXEL_TO_POINT_V
+            | pvf_nid::POINT_TO_PIXEL_H
+            | pvf_nid::POINT_TO_PIXEL_V
             | sv_nid::MOTION_ROTATE_YAW
             | sv_nid::MOTION_SET_ANGLE_THRESHOLD
             | sv_nid::MOTION_GET_ANGLE_THRESHOLD
@@ -3180,6 +3182,8 @@ fn dispatch_inner(
         pvf_nid::GET_CHAR_GLYPH_IMAGE => cont!(pvf::get_char_glyph_image(ctx, st)),
         pvf_nid::PIXEL_TO_POINT_H => cont!(pvf::pixel_to_point_h(ctx, st)),
         pvf_nid::PIXEL_TO_POINT_V => cont!(pvf::pixel_to_point_v(ctx, st)),
+        pvf_nid::POINT_TO_PIXEL_H => cont!(pvf::point_to_pixel_h(ctx, st)),
+        pvf_nid::POINT_TO_PIXEL_V => cont!(pvf::point_to_pixel_v(ctx, st)),
 
         // --- processmgr: process param, std streams, time ----------------------
         pm_nid::GET_PROCESS_PARAM => cont!(processmgr::get_process_param(ctx, st)),
