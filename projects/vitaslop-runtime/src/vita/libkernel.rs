@@ -1032,13 +1032,52 @@ const BACKTRACE_SCAN_WORDS: u32 = 262_144;
 /// depth returned is the total found in the scanned window, even when the buffer
 /// holds fewer frames - that is what the header promises.
 pub(super) fn backtrace(ctx: &mut GuestCtx, st: &mut VitaState) {
-    let (thread_id, buf, size, pnum, mode) = (
+    backtrace_impl(
+        ctx,
+        st,
         ctx.arg(0) as i32,
         ctx.arg(1),
         ctx.arg(2),
         ctx.arg(3),
         ctx.arg(4) as i32,
     );
+}
+
+/// SceInt32 _sceKernelBacktrace(SceUID thread_id, SceKernelCallFrame *call_frame_buffer,
+///                               SceSize num_bytes_buffer, const SceBacktraceArgs *args)
+///
+/// The underscore spelling of the walk above. The published declaration
+/// requires the 0x10-byte args block, whose num_frames (which may be null)
+/// and mode are the sce form's last two arguments and whose reserved words
+/// are unused, so a null args block is refused and a valid call is the sce
+/// form exactly.
+pub(super) fn backtrace_underscore(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let args = ctx.arg(3);
+    if args == 0 {
+        ctx.ret(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+        return;
+    }
+    let (pnum, mode) = (ctx.read_u32(args), ctx.read_u32(args + 4) as i32);
+    backtrace_impl(
+        ctx,
+        st,
+        ctx.arg(0) as i32,
+        ctx.arg(1),
+        ctx.arg(2),
+        pnum,
+        mode,
+    );
+}
+
+fn backtrace_impl(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    thread_id: i32,
+    buf: u32,
+    size: u32,
+    pnum: u32,
+    mode: i32,
+) {
     if (buf == 0 && size != 0) || (buf != 0 && size < CALL_FRAME_SIZE) {
         ctx.ret(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
         return;
@@ -2963,6 +3002,61 @@ mod msg_pipe_tests {
             run(&mut b, [0x777, 0x100, 24, 0x120, 0]),
             SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID
         );
+    }
+
+    #[test]
+    fn underscore_backtrace_unpacks_args() {
+        // `_sceKernelBacktrace(thread_id, buffer, size, args)` requires the
+        // args block, whose num_frames/mode are the sce form's last two
+        // arguments and whose reserved words are unused; a null args block
+        // is refused and num_frames may be null.
+        let mut st = VitaState::new(0x8100_0000, 0x200_000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        let put = |b: &mut [u8], a: usize, v: u32| {
+            b[a..a + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put(&mut b, 0x190, 0x8100_1235);
+        put(&mut b, 0x194, 0x0000_0042);
+        put(&mut b, 0x198, 0x8112_c845);
+        put(&mut b, 0x19c, 0x8105_a366);
+        // Args block below sp: { num_frames = 0x120, mode, reserved, reserved }.
+        put(&mut b, 0x140, 0x120);
+        put(&mut b, 0x148, 0xDEAD_BEEF);
+        put(&mut b, 0x14c, 0xDEAD_BEEF);
+        let mut run = |b: &mut [u8], args_ptr: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&[0, 0x100, 24, args_ptr]);
+            regs[13] = 0x180;
+            regs[14] = 0x8100_1235;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, 0xBF37_1A98, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "0xbf371a98 must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        let w = |b: &[u8], a: usize| u32::from_le_bytes(b[a..a + 4].try_into().unwrap());
+        assert_eq!(run(&mut b, 0), SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+        assert_eq!(w(&b, 0x120), 0, "nothing written on refusal");
+        assert_eq!(run(&mut b, 0x140), 3);
+        assert_eq!(
+            (w(&b, 0x100), w(&b, 0x104), w(&b, 0x108), w(&b, 0x10c)),
+            (0x190, 0x8100_1235, 0x198, 0x8112_c845)
+        );
+        assert_eq!(w(&b, 0x120), 3);
+        // The args block is read, never written.
+        assert_eq!((w(&b, 0x148), w(&b, 0x14c)), (0xDEAD_BEEF, 0xDEAD_BEEF));
+        // DONT_EXCEED through the block's mode returns SCE_OK.
+        put(&mut b, 0x144, 2);
+        assert_eq!(run(&mut b, 0x140), 0);
+        assert_eq!(w(&b, 0x120), 3);
+        // A null num_frames is allowed, as the declaration promises.
+        put(&mut b, 0x140, 0);
+        put(&mut b, 0x144, 0);
+        assert_eq!(run(&mut b, 0x140), 3);
     }
 
     /// The callback spellings of send/receive move the same bytes through

@@ -1860,6 +1860,7 @@ fn dispatch_inner(
         lk_nid::GET_MSG_PIPE_INFO => cont!(libkernel::msg_pipe_info(ctx, st)),
         lk_nid::BACKTRACE_SELF => cont!(libkernel::backtrace_self(ctx, st)),
         lk_nid::BACKTRACE => cont!(libkernel::backtrace(ctx, st)),
+        lk_nid::BACKTRACE_UNDERSCORE => cont!(libkernel::backtrace_underscore(ctx, st)),
         // --- SceCoredump: the crash-handler registration (handlers in `services`).
         // The handler is recorded, never invoked (see `vita::services`): no
         // coredump is ever taken here, so the user-data append always reports that

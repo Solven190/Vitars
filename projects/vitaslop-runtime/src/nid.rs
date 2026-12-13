@@ -623,6 +623,9 @@ pub mod libkernel {
     pub const BACKTRACE_SELF: u32 = 0xD16C_03B0;
     /// `sceKernelBacktrace`: walk another thread's stack (or the caller's).
     pub const BACKTRACE: u32 = 0x8940_37E8;
+    /// Underscore spelling: `(thread_id, buffer, size, args)`, the args
+    /// block carrying the num_frames and mode the sce form takes plainly.
+    pub const BACKTRACE_UNDERSCORE: u32 = 0xBF37_1A98;
     /// `sceKernelCancelMsgPipe`: release every thread waiting on a message pipe.
     pub const CANCEL_MSG_PIPE: u32 = 0xEF14_BA37;
 }
@@ -4393,6 +4396,7 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::GET_RW_LOCK_INFO => "sceKernelGetRWLockInfo",
         lk::BACKTRACE_SELF => "sceKernelBacktraceSelf",
         lk::BACKTRACE => "sceKernelBacktrace",
+        lk::BACKTRACE_UNDERSCORE => "_sceKernelBacktrace",
         cd::REGISTER_COREDUMP_HANDLER => "sceCoredumpRegisterCoredumpHandler",
         cd::UNREGISTER_COREDUMP_HANDLER => "sceCoredumpUnregisterCoredumpHandler",
         cd::WRITE_USER_DATA => "sceCoredumpWriteUserData",
