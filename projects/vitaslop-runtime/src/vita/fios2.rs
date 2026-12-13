@@ -584,10 +584,12 @@ pub(super) fn overlay_resolve_with_range_sync02(
 /// int _sceFiosKernelOverlayThreadIsDisabled(void)
 /// int _sceFiosKernelOverlayThreadSetDisabled(SceInt32 disabled)
 ///
-/// Overlay resolution can be switched off PER THREAD, which is how a loader reaches
-/// the real file underneath a path it has itself overlaid. Per-thread is the whole
-/// point - a process-wide flag would disable it for every other thread mid-load - so
-/// the flag is keyed by the calling thread.
+/// Application-overlay resolution can be switched off PER THREAD, which is how a
+/// loader reaches the real file underneath a path it has itself overlaid.
+/// Per-thread is the whole point - a process-wide flag would disable it for every
+/// other thread mid-load - so the flag is keyed by the calling thread. Only
+/// application orders 0x00..=0x7F are skipped; privileged orders 0x80..=0xFF
+/// remain active (see `fios_resolve_with_intent`).
 #[hostcall]
 pub(super) fn overlay_thread_is_disabled(st: &mut VitaState) -> i32 {
     i32::from(st.fios_overlay_disabled())
@@ -1034,6 +1036,72 @@ mod tests {
         assert_eq!(run(&mut mem, 0x629F_4FE4, 0), 1);
         assert_eq!(run(&mut mem, 0x3E91_72EA, 0), 1);
         assert_eq!(run(&mut mem, 0xD6A4_FDD6, 0), 0);
+    }
+
+    #[test]
+    fn disabled_thread_still_resolves_privileged_overlays() {
+        // Disabling application overlays for a thread skips orders
+        // 0x00..=0x7F only; privileged orders 0x80..=0xFF remain
+        // active, and a range resolve's supplied min_order is
+        // replaced with 0x80. Dispatched by raw NID.
+        let mut st = state();
+        for (order, src) in [(0x10u8, "ux0:app"), (0x80, "ux0:priv")] {
+            st.fios_overlay_add(FiosOverlay {
+                id: 0,
+                kind: 0,
+                order,
+                pid: 0,
+                dst: "app0:data".into(),
+                src: src.into(),
+            })
+            .unwrap();
+        }
+        let mut mem = vec![0u8; 8192];
+        mem[100..115].copy_from_slice(b"app0:data/file\0");
+        // Args block at 200 names the output at 300; range at +8.
+        mem[200..204].copy_from_slice(&300u32.to_le_bytes());
+        mem[204..208].copy_from_slice(&128u32.to_le_bytes());
+        let mut run = |mem: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; 16];
+            regs[..4].copy_from_slice(&args);
+            regs[13] = 0x1F00;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut slice = SliceMemory(mem);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            ctx.regs[0] as i32
+        };
+        let out = |mem: &[u8]| {
+            let end = mem[300..].iter().position(|&b| b == 0).unwrap();
+            String::from_utf8(mem[300..300 + end].to_vec()).unwrap()
+        };
+        // Enabled: the application overlay applies first.
+        assert_eq!(run(&mut mem, 0xE9AE_60FB, [0, 0, 100, 200]), 0);
+        assert_eq!(out(&mem), "ux0:app/file");
+        // Disable application overlays for this thread.
+        assert_eq!(run(&mut mem, 0x7F26_D4DD, [1, 0, 0, 0]), 0);
+        // Disabled: the application order is skipped, the privileged
+        // overlay still applies.
+        assert_eq!(run(&mut mem, 0xE9AE_60FB, [0, 0, 100, 200]), 0);
+        assert_eq!(out(&mem), "ux0:priv/file");
+        // A range capped below the privileged orders applies nothing.
+        mem[208] = 0;
+        mem[209] = 0x7F;
+        assert_eq!(run(&mut mem, 0x8CCA_471A, [0, 0, 100, 200]), 0);
+        assert_eq!(out(&mem), "app0:data/file");
+        // The supplied min_order is replaced with 0x80, even above it.
+        mem[208] = 0x90;
+        mem[209] = 255;
+        assert_eq!(run(&mut mem, 0x8CCA_471A, [0, 0, 100, 200]), 0);
+        assert_eq!(out(&mem), "ux0:priv/file");
+        // Re-enabled: the application overlay applies again.
+        assert_eq!(run(&mut mem, 0x7F26_D4DD, [0, 0, 0, 0]), 0);
+        assert_eq!(run(&mut mem, 0xE9AE_60FB, [0, 0, 100, 200]), 0);
+        assert_eq!(out(&mem), "ux0:app/file");
     }
 
     #[test]

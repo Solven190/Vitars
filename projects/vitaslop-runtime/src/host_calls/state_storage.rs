@@ -622,6 +622,10 @@ impl VitaState {
     ///
     /// Overlays compose: a rewritten path is fed to the next overlay in order, so
     /// a chain of them behaves as a stack.
+    ///
+    /// A thread that disabled application overlays skips orders
+    /// 0x00..=0x7F only: privileged orders 0x80..=0xFF remain active,
+    /// and the supplied `min_order` is replaced with 0x80.
     pub fn fios_resolve_with_intent(
         &self,
         path: &str,
@@ -630,9 +634,11 @@ impl VitaState {
         intent: FiosResolveIntent,
     ) -> String {
         let mut cur = normalize_overlay_path(path);
-        if self.fios_overlay_disabled() {
-            return cur;
-        }
+        let min_order = if self.fios_overlay_disabled() {
+            0x80
+        } else {
+            min_order
+        };
         for o in self.fios_overlays.in_orders(min_order, max_order) {
             let Some(rest) = strip_path_prefix(&cur, &o.dst) else {
                 continue;
