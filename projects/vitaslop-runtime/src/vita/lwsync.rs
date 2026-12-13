@@ -1161,6 +1161,57 @@ mod tests {
         });
     }
 
+    #[test]
+    fn underscore_lwcond_spellings_dispatch_like_sce_forms() {
+        // Underscore LwCond exports: same signatures as the sce forms.
+        const COND: u32 = 0x820;
+        const TIMEOUT: u32 = 0x900;
+        with(|ctx, st| {
+            st.set_current(3);
+            let run = |ctx: &mut GuestCtx, st: &mut VitaState, nid: u32, args: [u32; 2]| {
+                ctx.regs[0] = args[0];
+                ctx.regs[1] = args[1];
+                let out = super::super::dispatch(0, nid, ctx, st);
+                assert!(
+                    matches!(out, SvcOutcome::Continue),
+                    "{nid:#010x} must dispatch, not stop the run"
+                );
+                ctx.regs[0]
+            };
+            // An unknown cond is refused, not adopted or blocked on.
+            assert_eq!(
+                run(ctx, st, 0xC37F_6983, [COND, 0]),
+                ERR_UNKNOWN_LW_COND_ID,
+                "_sceKernelSignalLwCond on a never-created cond"
+            );
+            create(ctx, st, WORK);
+            ctx.regs[0] = COND;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = WORK;
+            create_lw_cond(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(run(ctx, st, 0xC37F_6983, [COND, 0]), 0);
+            assert_eq!(run(ctx, st, 0x07D2_584A, [COND, 0]), 0);
+            // A zero timeout is a poll: refused as timed out, never parked.
+            ctx.write_u32(TIMEOUT, 0);
+            assert_eq!(
+                run(ctx, st, 0x18C6_5756, [COND, TIMEOUT]),
+                SCE_KERNEL_ERROR_WAIT_TIMEOUT
+            );
+            assert_eq!(
+                run(ctx, st, 0x72DB_B96B, [COND, TIMEOUT]),
+                SCE_KERNEL_ERROR_WAIT_TIMEOUT
+            );
+            assert_eq!(run(ctx, st, 0x75FC_F058, [COND, 0]), 0);
+            assert_eq!(
+                run(ctx, st, 0x75FC_F058, [COND, 0]),
+                ERR_UNKNOWN_LW_COND_ID,
+                "a deleted cond is unknown again"
+            );
+        });
+    }
+
     fn create(ctx: &mut GuestCtx, st: &mut VitaState, work: u32) {
         ctx.regs[0] = work;
         create_lw_mutex(ctx, st);

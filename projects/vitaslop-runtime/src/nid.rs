@@ -1993,6 +1993,12 @@ pub mod lwsync {
     pub const WAIT_LW_COND_CB: u32 = 0x8FA5_4B07;
     pub const SIGNAL_LW_COND: u32 = 0x3AC6_3B9A;
     pub const SIGNAL_LW_COND_ALL: u32 = 0xE524_1A0C;
+    /// Underscore spellings, same signatures as the sce forms.
+    pub const DELETE_LW_COND_UNDERSCORE: u32 = 0x75FC_F058;
+    pub const WAIT_LW_COND_UNDERSCORE: u32 = 0x18C6_5756;
+    pub const WAIT_LW_COND_CB_UNDERSCORE: u32 = 0x72DB_B96B;
+    pub const SIGNAL_LW_COND_UNDERSCORE: u32 = 0xC37F_6983;
+    pub const SIGNAL_LW_COND_ALL_UNDERSCORE: u32 = 0x07D2_584A;
     pub const SIGNAL_LW_COND_TO: u32 = 0xFC1A_48EB;
     pub const GET_LW_MUTEX_INFO: u32 = 0xF7D8_F1FC;
     pub const GET_LW_COND_INFO: u32 = 0xE4DF_36A0;
@@ -3448,10 +3454,15 @@ pub fn name(func_nid: u32) -> &'static str {
         lw::UNLOCK_LW_MUTEX_0 => "sceKernelUnlockLwMutex_0",
         lw::CREATE_LW_COND => "sceKernelCreateLwCond",
         lw::DELETE_LW_COND => "sceKernelDeleteLwCond",
+        lw::DELETE_LW_COND_UNDERSCORE => "_sceKernelDeleteLwCond",
         lw::WAIT_LW_COND => "sceKernelWaitLwCond",
+        lw::WAIT_LW_COND_UNDERSCORE => "_sceKernelWaitLwCond",
         lw::WAIT_LW_COND_CB => "sceKernelWaitLwCondCB",
+        lw::WAIT_LW_COND_CB_UNDERSCORE => "_sceKernelWaitLwCondCB",
         lw::SIGNAL_LW_COND => "sceKernelSignalLwCond",
+        lw::SIGNAL_LW_COND_UNDERSCORE => "_sceKernelSignalLwCond",
         lw::SIGNAL_LW_COND_ALL => "sceKernelSignalLwCondAll",
+        lw::SIGNAL_LW_COND_ALL_UNDERSCORE => "_sceKernelSignalLwCondAll",
         lw::SIGNAL_LW_COND_TO => "sceKernelSignalLwCondTo",
         lw::GET_LW_COND_INFO => "sceKernelGetLwCondInfo",
         lw::GET_LW_COND_INFO_BY_ID => "sceKernelGetLwCondInfoById",

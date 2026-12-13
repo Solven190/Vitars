@@ -1635,9 +1635,16 @@ fn dispatch_inner(
         lw_nid::GET_LW_MUTEX_INFO => cont!(lwsync::get_lw_mutex_info(ctx, st)),
         lw_nid::GET_LW_MUTEX_INFO_BY_ID => cont!(lwsync::get_lw_mutex_info_by_id(ctx, st)),
         lw_nid::CREATE_LW_COND => cont!(lwsync::create_lw_cond(ctx, st)),
-        lw_nid::WAIT_LW_COND | lw_nid::WAIT_LW_COND_CB => lwsync::wait_lw_cond(ctx, st),
-        lw_nid::SIGNAL_LW_COND => cont!(lwsync::signal_lw_cond(ctx, st, false)),
-        lw_nid::SIGNAL_LW_COND_ALL => cont!(lwsync::signal_lw_cond(ctx, st, true)),
+        lw_nid::WAIT_LW_COND
+        | lw_nid::WAIT_LW_COND_UNDERSCORE
+        | lw_nid::WAIT_LW_COND_CB
+        | lw_nid::WAIT_LW_COND_CB_UNDERSCORE => lwsync::wait_lw_cond(ctx, st),
+        lw_nid::SIGNAL_LW_COND | lw_nid::SIGNAL_LW_COND_UNDERSCORE => {
+            cont!(lwsync::signal_lw_cond(ctx, st, false))
+        }
+        lw_nid::SIGNAL_LW_COND_ALL | lw_nid::SIGNAL_LW_COND_ALL_UNDERSCORE => {
+            cont!(lwsync::signal_lw_cond(ctx, st, true))
+        }
         lw_nid::SIGNAL_LW_COND_TO => cont!(lwsync::signal_lw_cond_to(ctx, st)),
         // A lightweight mutex genuinely blocks on contention and enforces mutual
         // exclusion (keyed by its guest work-area address). The `_CB` lock variant
@@ -1656,7 +1663,9 @@ fn dispatch_inner(
         lw_nid::DELETE_LW_MUTEX | lw_nid::DELETE_LW_MUTEX_UNDERSCORE => {
             cont!(lwsync::delete_lw_mutex(ctx, st))
         }
-        lw_nid::DELETE_LW_COND => cont!(lwsync::delete_lw_cond(ctx, st)),
+        lw_nid::DELETE_LW_COND | lw_nid::DELETE_LW_COND_UNDERSCORE => {
+            cont!(lwsync::delete_lw_cond(ctx, st))
+        }
         lw_nid::GET_LW_COND_INFO => cont!(lwsync::get_lw_cond_info(ctx, st)),
         lw_nid::GET_LW_COND_INFO_BY_ID => cont!(lwsync::get_lw_cond_info_by_id(ctx, st)),
 
