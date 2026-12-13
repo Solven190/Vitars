@@ -1136,6 +1136,11 @@ pub mod processmgr {
     pub const POWER_UNLOCK: u32 = 0x466C_0CBD;
     pub const GET_CURRENT_PROCESS: u32 = 0xCD24_8267;
     pub const GET_REMOTE_PROCESS_TIME: u32 = 0xE6E9_FCA3;
+    // The Core spellings of the process-time family: same elapsed-microseconds
+    // clock as the plain forms, in pointer / wide / low shapes.
+    pub const GET_PROCESS_TIME_CORE: u32 = 0xD37A_8437;
+    pub const GET_PROCESS_TIME_LOW_CORE: u32 = 0xF5D0_D4C6;
+    pub const GET_PROCESS_TIME_WIDE_CORE: u32 = 0x89DA_0967;
     pub const LIBC_GETTIMEOFDAY: u32 = 0x4B87_9059;
     pub const CALL_ABORT_HANDLER: u32 = 0xEB6E_50BB;
     pub const LIBC_GMTIME_R: u32 = 0xBCA4_37CD;
@@ -2947,6 +2952,9 @@ pub fn name(func_nid: u32) -> &'static str {
         pm::POWER_UNLOCK => "sceKernelPowerUnlock",
         pm::GET_CURRENT_PROCESS => "sceKernelGetCurrentProcess",
         pm::GET_REMOTE_PROCESS_TIME => "sceKernelGetRemoteProcessTime",
+        pm::GET_PROCESS_TIME_CORE => "sceKernelGetProcessTimeCore",
+        pm::GET_PROCESS_TIME_LOW_CORE => "sceKernelGetProcessTimeLowCore",
+        pm::GET_PROCESS_TIME_WIDE_CORE => "sceKernelGetProcessTimeWideCore",
         pm::GET_PROCESS_PARAM => "sceKernelGetProcessParam",
         pm::GET_STDIN => "sceKernelGetStdin",
         pm::GET_STDOUT => "sceKernelGetStdout",

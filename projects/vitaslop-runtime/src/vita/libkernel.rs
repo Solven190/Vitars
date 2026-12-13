@@ -3871,3 +3871,65 @@ mod dmac_tests {
         assert!(b[0x2C0..0x400].iter().all(|&x| x == 0xEE));
     }
 }
+
+#[cfg(test)]
+mod processtimecore_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn process_time_core_spellings_read_the_process_clock() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        // Past the 32-bit boundary, so low/high halves cannot be confused.
+        let t: u64 = 0x1_2345_6789;
+        st.advance_time_to(t);
+        assert_eq!(st.now_us(), t);
+        let mut b = vec![0xEEu8; 0x400];
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, arg: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = arg;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(outcome, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            (regs[0], regs[1])
+        };
+        // sceKernelGetProcessTimeCore writes the 64-bit elapsed microseconds
+        // through its pointer and returns success, writing nothing past it.
+        assert_eq!(run(&mut st, &mut b, 0xD37A_8437, 0x100), (0, 0));
+        assert_eq!(u64::from_le_bytes(b[0x100..0x108].try_into().unwrap()), t);
+        assert!(b[0x108..0x110].iter().all(|&x| x == 0xEE));
+        // sceKernelGetProcessTimeWideCore returns it in r0 (low) / r1 (high).
+        assert_eq!(
+            run(&mut st, &mut b, 0x89DA_0967, 0),
+            (t as u32, (t >> 32) as u32)
+        );
+        // sceKernelGetProcessTimeLowCore returns the wrapping low 32 bits.
+        assert_eq!(run(&mut st, &mut b, 0xF5D0_D4C6, 0).0, t as u32);
+        // The Core spellings agree with the plain spellings on the same clock.
+        assert_eq!(run(&mut st, &mut b, 0x4C46_72BF, 0x180).0, 0);
+        assert_eq!(u64::from_le_bytes(b[0x180..0x188].try_into().unwrap()), t);
+        assert_eq!(
+            run(&mut st, &mut b, 0xB110_C123, 0),
+            (t as u32, (t >> 32) as u32)
+        );
+        assert_eq!(run(&mut st, &mut b, 0xE9F9_73B1, 0).0, t as u32);
+        // And they move with the clock, not a latched snapshot.
+        st.advance_time_to(t + 1_000_000);
+        assert_eq!(
+            run(&mut st, &mut b, 0x89DA_0967, 0),
+            ((t + 1_000_000) as u32, ((t + 1_000_000) >> 32) as u32)
+        );
+        assert_eq!(
+            run(&mut st, &mut b, 0xF5D0_D4C6, 0).0,
+            (t + 1_000_000) as u32
+        );
+    }
+}

@@ -3174,6 +3174,9 @@ fn dispatch_inner(
         pm_nid::POWER_TICK | pm_nid::POWER_LOCK | pm_nid::POWER_UNLOCK => cont!(ctx.ret(0)),
         pm_nid::GET_CURRENT_PROCESS => cont!(threadmgr::get_process_id(ctx, st)),
         pm_nid::GET_REMOTE_PROCESS_TIME => libkernel::get_remote_process_time(ctx, st),
+        pm_nid::GET_PROCESS_TIME_CORE => libkernel::get_process_time(ctx, st),
+        pm_nid::GET_PROCESS_TIME_WIDE_CORE => libkernel::get_process_time_wide(ctx, st),
+        pm_nid::GET_PROCESS_TIME_LOW_CORE => cont!(libkernel::get_process_time_low(ctx, st)),
 
         // --- services: sysmodule / net / http / np / rtc / apputil / touch -----
         sv_nid::SYSMODULE_IS_LOADED => cont!(services::sysmodule::sysmodule_is_loaded(ctx, st)),
