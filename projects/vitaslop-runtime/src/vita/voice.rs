@@ -288,6 +288,24 @@ pub(super) fn set_volume(_ctx: &mut GuestCtx, st: &mut VitaState, id: u32, volum
     }
 }
 
+/// int sceVoiceGetVolume(SceUInt32 portId, float *volume)
+///
+/// The stored volume [`set_volume`] kept on the port, unity until the title
+/// sets it and unclamped as stored; an unknown or deleted port is refused
+/// with the setter's error and writes nothing.
+#[hostcall]
+pub(super) fn get_volume(ctx: &mut GuestCtx, st: &mut VitaState, id: u32, out: Ptr) -> i32 {
+    match st.voice.ports.iter().find(|p| p.id == id) {
+        Some(p) => {
+            if out.addr() != 0 {
+                ctx.write_u32(out.addr(), p.volume.to_bits());
+            }
+            0
+        }
+        None => SCE_VOICE_ERROR_ARG_INVALID,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,5 +400,63 @@ mod tests {
             r.call(set_mute_flag, &[0x100, 1]),
             SCE_VOICE_ERROR_ARG_INVALID
         );
+    }
+
+    /// `sceVoiceGetVolume`, dispatched by its raw NID: a fresh port
+    /// reports the unity volume it opened with, the implemented setter's
+    /// stored value reads back unclamped, and an unknown or deleted port
+    /// is refused with the setter's error and writes nothing.
+    #[test]
+    fn get_volume_reports_the_stored_port_volume() {
+        const INIT: u32 = 0x805C_C20F;
+        const CREATE_PORT: u32 = 0xFA4E_57B1;
+        const DELETE_PORT: u32 = 0xAE46_564D;
+        const SET_VOLUME: u32 = 0xD937_69E6;
+        const GET_VOLUME: u32 = 0x875C_C80D;
+        let mut st = VitaState::new(0, 0x800, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x800];
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, arg0: u32, arg1: u32, vol: f32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = arg0;
+            regs[1] = arg1;
+            regs[13] = 0x700;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            vfp[0] = vol.to_bits();
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        assert_eq!(run(&mut st, &mut b, INIT, 0x100, 100, 0.0), 0);
+        assert_eq!(run(&mut st, &mut b, CREATE_PORT, 0x40, 0x100, 0.0), 0);
+        let port = word(&b, 0x40);
+        assert_eq!(port, 0x100);
+        b[0x80..0x84].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(run(&mut st, &mut b, GET_VOLUME, port, 0x80, 0.0), 0);
+        assert_eq!(f32::from_bits(word(&b, 0x80)), 1.0, "fresh port is unity");
+        assert_eq!(run(&mut st, &mut b, SET_VOLUME, port, 0, 0.5), 0);
+        assert_eq!(run(&mut st, &mut b, GET_VOLUME, port, 0x80, 0.0), 0);
+        assert_eq!(f32::from_bits(word(&b, 0x80)), 0.5);
+        // The setter stores without limiting the range, so 2.5 reads back.
+        assert_eq!(run(&mut st, &mut b, SET_VOLUME, port, 0, 2.5), 0);
+        assert_eq!(run(&mut st, &mut b, GET_VOLUME, port, 0x80, 0.0), 0);
+        assert_eq!(f32::from_bits(word(&b, 0x80)), 2.5);
+        b[0x80..0x84].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(
+            run(&mut st, &mut b, GET_VOLUME, 0x999, 0x80, 0.0),
+            SCE_VOICE_ERROR_ARG_INVALID
+        );
+        assert_eq!(word(&b, 0x80), 0xDEAD_BEEF, "unknown port writes nothing");
+        assert_eq!(run(&mut st, &mut b, DELETE_PORT, port, 0, 0.0), 0);
+        assert_eq!(
+            run(&mut st, &mut b, GET_VOLUME, port, 0x80, 0.0),
+            SCE_VOICE_ERROR_ARG_INVALID
+        );
+        assert_eq!(word(&b, 0x80), 0xDEAD_BEEF, "deleted port writes nothing");
     }
 }
