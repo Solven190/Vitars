@@ -1287,6 +1287,9 @@ pub mod services {
     pub const FIOS_OVERLAY_RESOLVE_WITH_RANGE_SYNC: u32 = 0x61C4_AAC4;
     pub const FIOS_OVERLAY_THREAD_IS_DISABLED: u32 = 0x23B8_DB1D;
     pub const ULOBJ_REGISTER_PROTOCOL_REVISION: u32 = 0x50F2_F2AA;
+    /// sceSblQafManagerDeleteQafTokenForUser: the legacy QAF token delete
+    /// that FW 3.60 turned into a constant refusal.
+    pub const SBL_QAF_DELETE_TOKEN_FOR_USER: u32 = 0xD542_583F;
     // SceAppUtil: app utility init + system parameters (language, button assign, ...).
     pub const APPUTIL_INIT: u32 = 0xDAFF_E671;
     pub const APPUTIL_SYSTEM_PARAM_GET_INT: u32 = 0x5DFB_9CA0;
@@ -3471,6 +3474,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::FIOS_OVERLAY_RESOLVE_WITH_RANGE_SYNC => "sceFiosOverlayResolveWithRangeSync02",
         sv::FIOS_OVERLAY_THREAD_IS_DISABLED => "sceFiosOverlayThreadIsDisabled02",
         sv::ULOBJ_REGISTER_PROTOCOL_REVISION => "_sceUlobjMgrRegisterLibultProtocolRevision",
+        sv::SBL_QAF_DELETE_TOKEN_FOR_USER => "sceSblQafManagerDeleteQafTokenForUser",
         sv::APPUTIL_INIT => "sceAppUtilInit",
         sv::APPUTIL_SYSTEM_PARAM_GET_INT => "sceAppUtilSystemParamGetInt",
         sv::APPUTIL_APP_PARAM_GET_INT => "sceAppUtilAppParamGetInt",

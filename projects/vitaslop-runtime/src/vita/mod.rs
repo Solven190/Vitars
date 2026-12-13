@@ -3981,6 +3981,9 @@ fn dispatch_inner(
         sv_nid::ULOBJ_REGISTER_PROTOCOL_REVISION => {
             cont!(libkernel::ulobj_register_protocol_revision(ctx, st))
         }
+        sv_nid::SBL_QAF_DELETE_TOKEN_FOR_USER => {
+            cont!(libkernel::sbl_qaf_delete_token_for_user(ctx, st))
+        }
         // Everything else here is an init/register that simply succeeds offline.
         sv_nid::NET_CTL_INIT
         | sv_nid::NP_INIT

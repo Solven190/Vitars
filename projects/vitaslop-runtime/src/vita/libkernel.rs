@@ -542,6 +542,16 @@ pub(super) fn ulobj_register_protocol_revision(_st: &mut VitaState, revision: u3
     }
 }
 
+/// int sceSblQafManagerDeleteQafTokenForUser(void)
+///
+/// FW 3.60 does nothing in this export - it does not delete a legacy
+/// QAF token - and always answers 0x80010058. There is no token state
+/// to clear and nothing to validate, so every call answers the same.
+#[hostcall]
+pub(super) fn sbl_qaf_delete_token_for_user(_st: &mut VitaState) -> i32 {
+    0x8001_0058u32 as i32
+}
+
 /// `SCE_KERNEL_ERROR_INVALID_ARGUMENT`.
 const SCE_KERNEL_ERROR_INVALID_ARGUMENT: u32 = 0x8002_0005;
 /// `SCE_KERNEL_ERROR_MODULEMGR_NOENT`: no loaded module covers the address.
@@ -4318,5 +4328,41 @@ mod ulobj_revision_tests {
         assert_eq!(run(&mut st, &mut b, 0), INVALID_ARGUMENT);
         // A refusal stores nothing either: a valid revision still passes.
         assert_eq!(run(&mut st, &mut b, 0x0180_0001), 0);
+    }
+}
+
+#[cfg(test)]
+mod qaf_delete_token_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    /// `sceSblQafManagerDeleteQafTokenForUser`, dispatched by its raw
+    /// NID: FW 3.60 does nothing in this export - it does not delete a
+    /// legacy QAF token - and always answers 0x80010058, so repeated
+    /// calls answer the same and guest memory is untouched.
+    #[test]
+    fn qaf_token_delete_always_answers_the_published_code() {
+        const DELETE_QAF_TOKEN: u32 = 0xD542_583F;
+        const ALWAYS: i32 = 0x8001_0058u32 as i32;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        let mut run = |b: &mut [u8]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, DELETE_QAF_TOKEN, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{DELETE_QAF_TOKEN:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut b), ALWAYS);
+        assert_eq!(run(&mut b), ALWAYS);
+        assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
     }
 }
