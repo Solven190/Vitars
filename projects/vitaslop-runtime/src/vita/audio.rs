@@ -64,6 +64,10 @@ pub struct AudioState {
     /// Open `sceAudioIn` (microphone) ports; see [`AudioInPort`].
     in_ports: Vec<AudioInPort>,
     next_in_port: i32,
+    /// The input route `sceAudioInSelectInput` last recorded, read back
+    /// by `sceAudioInGetInput`. `None` is the state after
+    /// initialization, reported as -1 (`SCE_AUDIO_IN_INPUT_MODE_NONE`).
+    in_route: Option<i32>,
     /// One zeroed guest blob per NGS voice-definition getter, as `(func nid, address)`.
     ///
     /// The title treats these as opaque tokens, so ONE shared blob served them all - and that
@@ -259,6 +263,19 @@ impl AudioState {
     /// Whether a port of `ty` is open (`sceAudioInGetAdopt`).
     pub(crate) fn in_adopted(&self, ty: i32) -> bool {
         self.in_ports.iter().any(|p| p.ty == ty)
+    }
+
+    /// The recorded input route (`sceAudioInGetInput`); -1 while none
+    /// has been selected since initialization.
+    pub(crate) fn in_route(&self) -> i32 {
+        self.in_route.unwrap_or(-1)
+    }
+
+    /// Record `route` as the current input route
+    /// (`sceAudioInSelectInput`). Values outside `SceAudioInInputMode`
+    /// are recorded too; no source is selected for them.
+    pub(crate) fn in_select_route(&mut self, route: i32) {
+        self.in_route = Some(route);
     }
 
     fn format_of(&self, guest_port: i32) -> Option<(i32, AudioFormat)> {

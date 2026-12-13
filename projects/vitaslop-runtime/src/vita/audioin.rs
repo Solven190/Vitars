@@ -242,6 +242,30 @@ pub(super) fn in_set_mic_gain(
     }
 }
 
+/// int sceAudioInGetInput(void)
+///
+/// The current input route: -1 (`SCE_AUDIO_IN_INPUT_MODE_NONE`) until
+/// [`in_select_input`] records one, as after initialization on FW 3.60.
+#[hostcall]
+pub(super) fn in_get_input(_ctx: &mut GuestCtx, st: &mut VitaState) -> i32 {
+    st.audio_state.in_route()
+}
+
+/// int sceAudioInSelectInput(SceAudioInInputMode input_mode)
+///
+/// Record `input_mode` as the current input route. FW 3.60 does not
+/// reject values outside `SceAudioInInputMode`: the worker records the
+/// requested value but does not explicitly select an input source for
+/// it, and this run's capture is the same silence on every route, so
+/// recording is the whole observable effect. Selecting the route that
+/// is already current succeeds, and a change is answered with the
+/// modelled worker's success.
+#[hostcall]
+pub(super) fn in_select_input(_ctx: &mut GuestCtx, st: &mut VitaState, input_mode: i32) -> i32 {
+    st.audio_state.in_select_route(input_mode);
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use crate::host_calls::{GuestCtx, SliceMemory, VFP_ARG_COUNT, VitaState};
@@ -432,5 +456,46 @@ mod tests {
             run(&mut mem, 0x343E_8251, [port as u32, 0x400, 0x800, 0]),
             0x8026_0101u32 as i32
         );
+    }
+
+    #[test]
+    fn input_route_is_recorded_and_read_back() {
+        // sceAudioInGetInput / sceAudioInSelectInput, dispatched by raw
+        // NID: no route is recorded after initialization (-1), selecting
+        // a route records it (values outside SceAudioInInputMode are not
+        // rejected), and reselecting the current route still succeeds.
+        let mut st = VitaState::new(0, 64, Box::new(DeterministicWorld::default()));
+        let mut mem = vec![0u8; 4096];
+        let mut run = |mem: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; 16];
+            regs[..4].copy_from_slice(&args);
+            regs[13] = 0xF00;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut slice = SliceMemory(mem);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            ctx.regs[0] as i32
+        };
+        // SCE_AUDIO_IN_INPUT_MODE_NONE after initialization.
+        assert_eq!(run(&mut mem, 0x0810_5392, [0, 0, 0, 0]), -1);
+        // Built-in microphone (0), then reselecting it.
+        assert_eq!(run(&mut mem, 0xA0EB_852F, [0, 0, 0, 0]), 0);
+        assert_eq!(run(&mut mem, 0x0810_5392, [0, 0, 0, 0]), 0);
+        assert_eq!(run(&mut mem, 0xA0EB_852F, [0, 0, 0, 0]), 0);
+        // Headset (1), Bluetooth (0x10) and Vita TV (0x20) routes.
+        for route in [1, 0x10, 0x20] {
+            assert_eq!(run(&mut mem, 0xA0EB_852F, [route as u32, 0, 0, 0]), 0);
+            assert_eq!(run(&mut mem, 0x0810_5392, [0, 0, 0, 0]), route);
+        }
+        // A value outside the enum is recorded, not rejected, and -1
+        // can be recorded again.
+        assert_eq!(run(&mut mem, 0xA0EB_852F, [0x1234, 0, 0, 0]), 0);
+        assert_eq!(run(&mut mem, 0x0810_5392, [0, 0, 0, 0]), 0x1234);
+        assert_eq!(run(&mut mem, 0xA0EB_852F, [(-1i32) as u32, 0, 0, 0]), 0);
+        assert_eq!(run(&mut mem, 0x0810_5392, [0, 0, 0, 0]), -1);
     }
 }

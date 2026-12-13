@@ -1084,6 +1084,8 @@ pub mod audioin {
     pub const GET_STATUS: u32 = 0x2F94_0377;
     pub const GET_MIC_GAIN: u32 = 0x8611_8097;
     pub const SET_MIC_GAIN: u32 = 0x0F34_DD73;
+    pub const GET_INPUT: u32 = 0x0810_5392;
+    pub const SELECT_INPUT: u32 = 0xA0EB_852F;
 }
 
 /// ScePgf: the PSP-compatible font API (see [`crate::vita::pgf`]). From
@@ -3100,6 +3102,8 @@ pub fn name(func_nid: u32) -> &'static str {
         audioin::GET_STATUS => "sceAudioInGetStatus",
         audioin::GET_MIC_GAIN => "sceAudioInGetMicGain",
         audioin::SET_MIC_GAIN => "sceAudioInSetMicGain",
+        audioin::GET_INPUT => "sceAudioInGetInput",
+        audioin::SELECT_INPUT => "sceAudioInSelectInput",
         livearea::GET_FRAME_REVISION => "sceLiveAreaGetFrameRevision",
         livearea::GET_FRAME_USER_DATA => "sceLiveAreaGetFrameUserData",
         livearea::GET_REVISION => "sceLiveAreaGetRevision",
