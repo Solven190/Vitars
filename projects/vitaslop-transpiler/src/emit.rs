@@ -7876,7 +7876,7 @@ fn emit_vfp(f: &mut Body, op: &crate::ir::VfpOp) {
             // A signaling NaN input raises IOC, DN or not.
             emit_snan32_local(f, L_T0);
             emit_ioc_or(f);
-            f.instruction(&W::LocalTee(L_T1)); // half result
+            f.instruction(&W::LocalSet(L_T1)); // half result
             // NaN payload propagation: sign : 0x7E00 : operand<21:13>.
             // The DN replace and the AHP fixup below overwrite this
             // when their bits are set, so it needs no DN/AHP test.

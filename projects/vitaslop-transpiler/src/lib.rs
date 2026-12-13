@@ -3854,6 +3854,72 @@ mod tests {
         assert_eq!(gap.reason, DecodeGapReason::MissingTarget);
     }
 
+    /// Scalar `vcvtb`/`vcvtt.f16.f32` must leave the Wasm stack balanced.
+    /// The narrow stages its half result in a local for the NaN/DN/AHP/RMode
+    /// fixups; parking it with `local.tee` instead of `local.set` leaked one
+    /// value per conversion, which only surfaces at the end of an enclosing
+    /// block - a snippet ending in `bx lr` still validates, because `return`
+    /// discards what sits under its (empty) result. A title whose conversion
+    /// sat inside a branch or IT block got an invalid module. So each form
+    /// here is followed by a conditional branch and by an IT guard.
+    #[test]
+    fn scalar_half_narrow_leaves_the_stack_balanced() {
+        // vcvtb.f16.f32 s7, s0 (0xeef3, 0x3a40) and vcvtt (0xeef3, 0x3ac0),
+        // each followed by cmp/beq/mov and by an IT guard, then bx lr.
+        for narrow in [[0xf3u8, 0xee, 0x40, 0x3a], [0xf3, 0xee, 0xc0, 0x3a]] {
+            for tail in [
+                // cmp r0, #0; beq +0; mov r1, #1; bx lr
+                [0x00u8, 0x28, 0x00, 0xd0, 0x01, 0x21, 0x70, 0x47],
+                // subs r0, #1; bne back over the narrow; bx lr
+                [0x01, 0x38, 0xfb, 0xd1, 0x70, 0x47, 0x00, 0xbf],
+            ] {
+                let code: Vec<u8> = narrow.iter().chain(tail.iter()).copied().collect();
+                let artifact = transpile(&Program {
+                    code: &code,
+                    base: 0x10000,
+                    thumb: true,
+                    entries: &[0x10000],
+                    arm_entries: &[],
+                    externs: &[],
+                    redirects: &[],
+                    inline_imports: &[],
+                    noreturn_svc: &[],
+                    noreturn_imports: &[],
+                    mem_bytes: 0x20000,
+                    discover_code_pointers: false,
+                    import_memory: false,
+                    host_off: 0,
+                })
+                .expect("transpile");
+                wasmparser::validate(&artifact.wasm).expect("valid wasm");
+            }
+            // it eq; vcvteqb/vcvteqtt.f16.f32 s7, s0; bx lr
+            let code: Vec<u8> = [0x08u8, 0xbf]
+                .iter()
+                .chain(narrow.iter())
+                .chain([0x70u8, 0x47].iter())
+                .copied()
+                .collect();
+            let artifact = transpile(&Program {
+                code: &code,
+                base: 0x10000,
+                thumb: true,
+                entries: &[0x10000],
+                arm_entries: &[],
+                externs: &[],
+                redirects: &[],
+                inline_imports: &[],
+                noreturn_svc: &[],
+                noreturn_imports: &[],
+                mem_bytes: 0x20000,
+                discover_code_pointers: false,
+                import_memory: false,
+                host_off: 0,
+            })
+            .expect("transpile");
+            wasmparser::validate(&artifact.wasm).expect("valid wasm");
+        }
+    }
 }
 
 /// The host-mirror slot the exclusive monitor lives in, re-exported so the runtime can pin
