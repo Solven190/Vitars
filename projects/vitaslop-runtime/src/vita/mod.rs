@@ -52,12 +52,12 @@ use crate::host_calls::{GuestCtx, HttpSwitch, VitaState};
 use crate::nid::{
     atomic as at_nid, audio as audio_nid, audiodec as ad_nid, audioin as audioin_nid,
     avplayer as avp_nid, coredump as cd_nid, ctrl as ctrl_nid, dbg as dbg_nid,
-    display as display_nid, fiber as fiber_nid, fios2 as fios2_nid, gxm as gxm_nid,
-    http as http_nid, ime as ime_nid, iofilemgr as io_nid, json as json_nid, libkernel as lk_nid,
-    livearea as livearea_nid, lwsync as lw_nid, net as net_nid, ngs as ngs_nid, np as np_nid,
-    np_party as party_nid, pgf as pgf_nid, processmgr as pm_nid, pvf as pvf_nid, rudp as rudp_nid,
-    services as sv_nid, sync as sync_nid, sysmem as sm_nid, threadmgr as tm_nid,
-    videodec as vd_nid, voice as voice_nid, xml as xml_nid,
+    display as display_nid, dmac as dmac_nid, fiber as fiber_nid, fios2 as fios2_nid,
+    gxm as gxm_nid, http as http_nid, ime as ime_nid, iofilemgr as io_nid, json as json_nid,
+    libkernel as lk_nid, livearea as livearea_nid, lwsync as lw_nid, net as net_nid,
+    ngs as ngs_nid, np as np_nid, np_party as party_nid, pgf as pgf_nid, processmgr as pm_nid,
+    pvf as pvf_nid, rudp as rudp_nid, services as sv_nid, sync as sync_nid, sysmem as sm_nid,
+    threadmgr as tm_nid, videodec as vd_nid, voice as voice_nid, xml as xml_nid,
 };
 use crate::{SvcOutcome, nid};
 
@@ -1805,6 +1805,8 @@ fn dispatch_inner(
         }
         lk_nid::STACK_CHK_FAIL => libkernel::stack_chk_fail(ctx, st),
         lk_nid::CLIB_MEMSET => cont!(libkernel::clib_memset(ctx, st)),
+        dmac_nid::MEMCPY => cont!(libkernel::dmac_memcpy(ctx, st)),
+        dmac_nid::MEMSET => cont!(libkernel::dmac_memset(ctx, st)),
         lk_nid::CLIB_MEMCMP => cont!(libkernel::clib_memcmp(ctx, st)),
         lk_nid::CLIB_STRNLEN => cont!(libkernel::clib_strnlen(ctx, st)),
         lk_nid::CLIB_STRNCPY => cont!(libkernel::clib_strncpy(ctx, st)),

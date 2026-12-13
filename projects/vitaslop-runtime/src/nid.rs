@@ -672,6 +672,12 @@ pub mod fiber {
     pub const SWITCH: u32 = 0xE428_3144;
 }
 
+/// SceDmacmgr: the user DMA copy/fill pair, the library's whole surface.
+pub mod dmac {
+    pub const MEMCPY: u32 = 0x9B2F_F739;
+    pub const MEMSET: u32 = 0xA4C3_3F11;
+}
+
 /// SceNet: the BSD-sockets surface, modelled OFFLINE (see [`crate::vita::net`]).
 pub mod net {
     pub const SOCKET: u32 = 0xF084_FCE3;
@@ -2593,11 +2599,11 @@ pub const UNKNOWN_NAME: &str = "<unknown>";
 /// the unimplemented-call report. Falls back to the raw NIDs.
 pub fn name(func_nid: u32) -> &'static str {
     use {
-        atomic as at, audio as au, audiodec as ad, audioin, avplayer as avp, ctrl as c,
-        coredump as cd, display as d, fiber as fb, gxm as g, http, ime, iofilemgr as io, json as jn,
-        libkernel as lk, livearea, lwsync as lw, net as nt, ngs as ng, np, np_party, pgf,
-        processmgr as pm, pvf as pv, rudp, services as sv, sync as sy, sysmem as s, threadmgr as tm,
-        videodec as vd, voice as vo, xml,
+        atomic as at, audio as au, audiodec as ad, audioin, avplayer as avp, coredump as cd,
+        ctrl as c, display as d, dmac as dm, fiber as fb, gxm as g, http, ime, iofilemgr as io,
+        json as jn, libkernel as lk, livearea, lwsync as lw, net as nt, ngs as ng, np, np_party,
+        pgf, processmgr as pm, pvf as pv, rudp, services as sv, sync as sy, sysmem as s,
+        threadmgr as tm, videodec as vd, voice as vo, xml,
     };
     match func_nid {
         // SceVideodec / SceAvcdec, and the codec engine's memory.
@@ -2687,6 +2693,9 @@ pub fn name(func_nid: u32) -> &'static str {
         nt::EPOLL_CONTROL => "sceNetEpollControl",
         nt::EPOLL_WAIT => "sceNetEpollWait",
         nt::EPOLL_ABORT => "sceNetEpollAbort",
+        // SceDmacmgr.
+        dm::MEMCPY => "sceDmacMemcpy",
+        dm::MEMSET => "sceDmacMemset",
         // SceFiber.
         fb::OPT_PARAM_INITIALIZE => "sceFiberOptParamInitialize",
         fb::INITIALIZE_IMPL => "_sceFiberInitializeImpl",

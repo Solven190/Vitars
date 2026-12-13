@@ -736,6 +736,14 @@ impl<'a> GuestCtx<'a> {
         self.offset(addr).is_some()
     }
 
+    /// Does the whole `[addr, addr + len)` range fall inside guest memory?
+    pub fn maps_range(&self, addr: u32, len: usize) -> bool {
+        match self.offset(addr) {
+            Some(o) => o.checked_add(len).is_some_and(|end| end <= self.mem.len()),
+            None => false,
+        }
+    }
+
     /// Read a little-endian u32 at guest address `addr` (0 if out of range).
     pub fn read_u32(&self, addr: u32) -> u32 {
         crate::perf::note_word_read();

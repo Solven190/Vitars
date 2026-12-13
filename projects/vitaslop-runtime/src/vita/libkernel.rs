@@ -1561,6 +1561,54 @@ pub(super) fn clib_memset(ctx: &mut GuestCtx, dst: Ptr, ch: i32, len: u32) -> Pt
     dst
 }
 
+/// int sceDmacMemcpy(void *dst, const void *src, SceSize size)
+///
+/// The DMA copy: exactly `size` bytes, success reported as 0. The source is
+/// read whole before anything is written, so an overlapping copy sees the
+/// source as it was. A null pointer or a range that runs out of guest
+/// memory is refused with nothing written; a zero size moves nothing and
+/// succeeds.
+#[hostcall]
+pub(super) fn dmac_memcpy(ctx: &mut GuestCtx, dst: Ptr, src: Ptr, size: u32) -> i32 {
+    if size == 0 {
+        0
+    } else if dst.is_null()
+        || src.is_null()
+        || !ctx.maps_range(dst.addr(), size as usize)
+        || !ctx.maps_range(src.addr(), size as usize)
+    {
+        SCE_KERNEL_ERROR_INVALID_ARGUMENT as i32
+    } else {
+        let bytes = ctx.read_bytes(src.addr(), size as usize);
+        ctx.write_bytes(dst.addr(), &bytes);
+        0
+    }
+}
+
+/// int sceDmacMemset(void *dst, int ch, SceSize size)
+///
+/// The DMA fill: exactly `size` bytes of the low byte of `ch`, success
+/// reported as 0, written in chunks so a large fill allocates nothing. A
+/// null pointer or a range that runs out of guest memory is refused with
+/// nothing written; a zero size fills nothing and succeeds.
+#[hostcall]
+pub(super) fn dmac_memset(ctx: &mut GuestCtx, dst: Ptr, ch: i32, size: u32) -> i32 {
+    if size == 0 {
+        0
+    } else if dst.is_null() || !ctx.maps_range(dst.addr(), size as usize) {
+        SCE_KERNEL_ERROR_INVALID_ARGUMENT as i32
+    } else {
+        let fill = [ch as u8; 4096];
+        let mut done = 0u32;
+        while done < size {
+            let n = (size - done).min(fill.len() as u32) as usize;
+            ctx.write_bytes(dst.addr() + done, &fill[..n]);
+            done += n as u32;
+        }
+        0
+    }
+}
+
 /// int sceClibMemcmp(const void *a, const void *b, SceSize len)
 ///
 /// The answer comes from [`vitaslop_transpiler::mem_compare`] rather than from a loop
@@ -3765,5 +3813,61 @@ mod module_info_tests {
         assert_eq!(word(&ctx, 340 + 16), 0x800, "segment file size");
         assert_eq!(word(&ctx, MODULE_INFO_SIZE - 4), MODULE_STATE_STARTED);
         assert_eq!(word(&ctx, MODULE_INFO_SIZE), 0xdead_beef, "nothing past the struct");
+    }
+}
+
+#[cfg(test)]
+mod dmac_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn dmac_memcpy_and_memset_move_bytes() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        for i in 0..0x40u8 {
+            b[0x100 + i as usize] = i;
+        }
+        let mut run = |b: &mut [u8], nid: u32, args: [u32; 3]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..3].copy_from_slice(&args);
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            ctx.regs[0]
+        };
+        // sceDmacMemcpy copies exactly size bytes and returns success.
+        assert_eq!(run(&mut b, 0x9B2F_F739, [0x200, 0x100, 0x40]), 0);
+        assert_eq!(&b[0x200..0x240], &b[0x100..0x140]);
+        assert!(b[0x240..0x280].iter().all(|&x| x == 0xEE));
+        // An overlapping copy reads the source as it was before the call.
+        assert_eq!(run(&mut b, 0x9B2F_F739, [0x100, 0x102, 8]), 0);
+        assert_eq!(&b[0x100..0x108], &[2, 3, 4, 5, 6, 7, 8, 9]);
+        // sceDmacMemset fills with the low byte of ch, exactly size bytes.
+        assert_eq!(run(&mut b, 0xA4C3_3F11, [0x280, 0x1AB, 0x20]), 0);
+        assert!(b[0x280..0x2A0].iter().all(|&x| x == 0xAB));
+        assert!(b[0x2A0..0x2C0].iter().all(|&x| x == 0xEE));
+        // A zero size is a successful no-op, null pointers included.
+        assert_eq!(run(&mut b, 0x9B2F_F739, [0, 0, 0]), 0);
+        assert_eq!(run(&mut b, 0xA4C3_3F11, [0, 0xAB, 0]), 0);
+        // Null or out-of-range ranges are refused, writing nothing.
+        let invalid = SCE_KERNEL_ERROR_INVALID_ARGUMENT;
+        assert_eq!(run(&mut b, 0x9B2F_F739, [0, 0x100, 0x10]), invalid);
+        assert_eq!(run(&mut b, 0x9B2F_F739, [0x2C0, 0, 0x10]), invalid);
+        assert_eq!(run(&mut b, 0x9B2F_F739, [0x3F0, 0x100, 0x20]), invalid);
+        assert_eq!(run(&mut b, 0x9B2F_F739, [0x2C0, 0x3F0, 0x20]), invalid);
+        assert_eq!(run(&mut b, 0x9B2F_F739, [0x2C0, 0x100, u32::MAX]), invalid);
+        assert_eq!(run(&mut b, 0xA4C3_3F11, [0, 0xAB, 0x10]), invalid);
+        assert_eq!(run(&mut b, 0xA4C3_3F11, [0x3F0, 0xAB, 0x20]), invalid);
+        assert_eq!(run(&mut b, 0xA4C3_3F11, [0x2C0, 0xAB, u32::MAX]), invalid);
+        assert!(b[0x2C0..0x400].iter().all(|&x| x == 0xEE));
     }
 }
