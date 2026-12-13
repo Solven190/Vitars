@@ -2992,6 +2992,9 @@ fn dispatch_inner(
         // --- display ------------------------------------------------------------
         display_nid::SET_FRAME_BUF => cont!(display::set_frame_buf(ctx, st)),
         display_nid::GET_FRAME_BUF => cont!(display::get_frame_buf(ctx, st)),
+        display_nid::GET_FRAME_BUF_UNDERSCORE => {
+            cont!(display::get_frame_buf_underscore(ctx, st))
+        }
         // A real timed vblank wait (parks under the preemptive scheduler).
         //
         // The `CB` spellings share each handler. A `CB` wait additionally runs the

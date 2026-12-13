@@ -354,6 +354,10 @@ fn set_frame_buf_words(ctx: &mut GuestCtx, st: &mut VitaState, param: Ptr, sync:
 /// (`psp2common/display.h`).
 const SCE_DISPLAY_ERROR_INVALID_ADDR: i32 = 0x8029_0002u32 as i32;
 
+/// `SCE_DISPLAY_ERROR_INVALID_VALUE`: the error for a value outside the
+/// accepted set (`psp2common/display.h`).
+const SCE_DISPLAY_ERROR_INVALID_VALUE: i32 = 0x8029_0001u32 as i32;
+
 /// int sceDisplayGetFrameBuf(SceDisplayFrameBuf *pParam, SceDisplaySetBufSync sync)
 ///
 /// Reads back the six-word struct the last [`set_frame_buf`] declared. A title calls it to
@@ -389,4 +393,136 @@ fn get_frame_buf_impl(ctx: &mut GuestCtx, st: &mut VitaState, param: Ptr) -> i32
         ctx.write_u32(param.addr() + i as u32 * 4, *w);
     }
     0
+}
+
+/// int _sceDisplayGetFrameBuf(SceDisplayFrameBuf *frame_buf,
+///     SceDisplaySetBufSync sync, const SceDisplayGetFrameBufOpt *opt)
+///
+/// The underscore spelling of the readback above. The published declaration
+/// requires the opt block, whose `frame_buf_size` FW 3.60 accepts as 0x18
+/// or 0x1C (the ext form still receives only the first 0x18 bytes), or as
+/// 0 when `frame_buf` is NULL, and whose reserved word is ignored, so a
+/// null opt or any other size is refused without writing; a valid call,
+/// and the NULL size-0 encoding, are the sce form exactly.
+#[hostcall]
+pub(super) fn get_frame_buf_underscore(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    param: Ptr,
+    _sync: i32,
+    opt: Ptr,
+) -> i32 {
+    // The null checks want early exits, which a `#[hostcall]` body cannot have.
+    get_frame_buf_underscore_impl(ctx, st, param, opt)
+}
+
+fn get_frame_buf_underscore_impl(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    param: Ptr,
+    opt: Ptr,
+) -> i32 {
+    if opt.is_null() {
+        return SCE_DISPLAY_ERROR_INVALID_ADDR;
+    }
+    let size = ctx.read_u32(opt.addr());
+    if !matches!(size, 0x18 | 0x1C) && !(param.is_null() && size == 0) {
+        return SCE_DISPLAY_ERROR_INVALID_VALUE;
+    }
+    get_frame_buf_impl(ctx, st, param)
+}
+
+#[cfg(test)]
+mod underscore_get_frame_buf_tests {
+    use super::*;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn underscore_get_frame_buf_honours_opt_size() {
+        // `_sceDisplayGetFrameBuf(frame_buf, sync, opt)` requires the opt
+        // block, whose frame_buf_size is 0x18 or 0x1C (the ext form still
+        // receives only the first 0x18 bytes), or 0 when frame_buf is NULL,
+        // and whose reserved word is ignored; a valid call is the sce form
+        // exactly, an invalid one is refused without writing.
+        let mut st = VitaState::new(
+            0,
+            0x400,
+            Box::new(crate::world::DeterministicWorld::default()),
+        );
+        let mut b = vec![0u8; 0x400];
+        let put = |b: &mut [u8], at: usize, words: &[u32]| {
+            for (i, w) in words.iter().enumerate() {
+                b[at + i * 4..at + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        };
+        let get = |b: &[u8], at: usize, n: usize| -> Vec<u32> {
+            (0..n)
+                .map(|i| u32::from_le_bytes(b[at + i * 4..at + i * 4 + 4].try_into().unwrap()))
+                .collect()
+        };
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = crate::vita::dispatch(0, nid, &mut ctx, st);
+            (outcome, ctx.regs[0] as i32)
+        };
+        // Declare a scanout through the sce form (null base: blackout).
+        put(&mut b, 0x80, &[0x18, 0, 960, 0, 960, 544]);
+        let (out, code) = run(&mut st, &mut b, 0x7A41_0B64, [0x80, 0, 0, 0]);
+        assert!(matches!(out, SvcOutcome::Continue));
+        assert_eq!(code, 0);
+        // Valid 0x18: same five reported words as the sce form, the
+        // caller's size word and the reserved opt word untouched.
+        put(&mut b, 0x100, &[0xAAAA_AAAA; 6]);
+        put(&mut b, 0x180, &[0x18, 0xDEAD_BEEF]);
+        let (out, code) = run(&mut st, &mut b, 0xA753_B0CA, [0x100, 1, 0x180, 0]);
+        assert!(
+            matches!(out, SvcOutcome::Continue),
+            "0xa753b0ca must dispatch, not stop the run"
+        );
+        assert_eq!(code, 0);
+        assert_eq!(get(&b, 0x100, 6), [0xAAAA_AAAA, 0, 960, 0, 960, 544]);
+        assert_eq!(get(&b, 0x180, 2), [0x18, 0xDEAD_BEEF]);
+        put(&mut b, 0x100, &[0xAAAA_AAAA; 6]);
+        let (out, code) = run(&mut st, &mut b, 0x42AE_6BBC, [0x100, 1, 0, 0]);
+        assert!(matches!(out, SvcOutcome::Continue));
+        assert_eq!(code, 0);
+        assert_eq!(get(&b, 0x100, 6), [0xAAAA_AAAA, 0, 960, 0, 960, 544]);
+        // Valid 0x1C ext: only the first 0x18 bytes are received.
+        put(&mut b, 0x140, &[0xBBBB_BBBB; 7]);
+        put(&mut b, 0x180, &[0x1C, 0xDEAD_BEEF]);
+        let (out, code) = run(&mut st, &mut b, 0xA753_B0CA, [0x140, 0, 0x180, 0]);
+        assert!(matches!(out, SvcOutcome::Continue));
+        assert_eq!(code, 0);
+        assert_eq!(
+            get(&b, 0x140, 7),
+            [0xBBBB_BBBB, 0, 960, 0, 960, 544, 0xBBBB_BBBB]
+        );
+        // Refusals write nothing: null opt, a size FW 3.60 does not
+        // accept, and size 0 with a non-null frame_buf.
+        for (opt, size, want) in [
+            (0u32, 0u32, 0x8029_0002u32 as i32),
+            (0x180, 0x14, 0x8029_0001u32 as i32),
+            (0x180, 0, 0x8029_0001u32 as i32),
+        ] {
+            put(&mut b, 0x100, &[0xCCCC_CCCC; 6]);
+            put(&mut b, 0x180, &[size, 0xDEAD_BEEF]);
+            let (out, code) = run(&mut st, &mut b, 0xA753_B0CA, [0x100, 0, opt, 0]);
+            assert!(matches!(out, SvcOutcome::Continue));
+            assert_eq!(code, want);
+            assert_eq!(get(&b, 0x100, 6), [0xCCCC_CCCC; 6]);
+        }
+        // Null frame_buf: with a valid opt, and with the documented
+        // size-0 encoding, both get the sce form's invalid-addr.
+        for size in [0x18, 0] {
+            put(&mut b, 0x180, &[size, 0xDEAD_BEEF]);
+            let (out, code) = run(&mut st, &mut b, 0xA753_B0CA, [0, 0, 0x180, 0]);
+            assert!(matches!(out, SvcOutcome::Continue));
+            assert_eq!(code, 0x8029_0002u32 as i32);
+        }
+    }
 }

@@ -396,6 +396,8 @@ pub mod display {
     /// `sceDisplayGetFrameBuf`: read back the framebuffer parameters the last
     /// [`SET_FRAME_BUF`] declared (SceDisplayUser, lib 0x4FAACD11).
     pub const GET_FRAME_BUF: u32 = 0x42AE_6BBC;
+    // Underscore spelling, with a required opt block carrying the size.
+    pub const GET_FRAME_BUF_UNDERSCORE: u32 = 0xA753_B0CA;
 }
 
 /// SceCtrl function NIDs.
@@ -4282,6 +4284,7 @@ pub fn name(func_nid: u32) -> &'static str {
         g::POP_USER_MARKER => "sceGxmPopUserMarker",
         g::SET_USER_MARKER => "sceGxmSetUserMarker",
         d::GET_FRAME_BUF => "sceDisplayGetFrameBuf",
+        d::GET_FRAME_BUF_UNDERSCORE => "_sceDisplayGetFrameBuf",
         tm::CHECK_CALLBACK => "sceKernelCheckCallback",
         tm::CREATE_CALLBACK => "sceKernelCreateCallback",
         tm::CLEAR_EVENT => "sceKernelClearEvent",
