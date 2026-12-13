@@ -1287,6 +1287,8 @@ pub mod services {
     pub const FIOS_OVERLAY_RESOLVE_WITH_RANGE_SYNC: u32 = 0x61C4_AAC4;
     pub const FIOS_OVERLAY_THREAD_IS_DISABLED: u32 = 0x23B8_DB1D;
     pub const ULOBJ_REGISTER_PROTOCOL_REVISION: u32 = 0x50F2_F2AA;
+    /// _sceUlobjMgrStopSupportingUserlevelObject: no registry here.
+    pub const ULOBJ_STOP_SUPPORTING_USERLEVEL_OBJECT: u32 = 0xEF09_284B;
     /// sceSblQafManagerDeleteQafTokenForUser: the legacy QAF token delete
     /// that FW 3.60 turned into a constant refusal.
     pub const SBL_QAF_DELETE_TOKEN_FOR_USER: u32 = 0xD542_583F;
@@ -3480,6 +3482,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::FIOS_OVERLAY_RESOLVE_WITH_RANGE_SYNC => "sceFiosOverlayResolveWithRangeSync02",
         sv::FIOS_OVERLAY_THREAD_IS_DISABLED => "sceFiosOverlayThreadIsDisabled02",
         sv::ULOBJ_REGISTER_PROTOCOL_REVISION => "_sceUlobjMgrRegisterLibultProtocolRevision",
+        sv::ULOBJ_STOP_SUPPORTING_USERLEVEL_OBJECT => "_sceUlobjMgrStopSupportingUserlevelObject",
         sv::SBL_QAF_DELETE_TOKEN_FOR_USER => "sceSblQafManagerDeleteQafTokenForUser",
         sv::ERROR_HISTORY_GET_ERROR => "_sceErrorHistoryGetError",
         sv::ERROR_HISTORY_UPDATE_SEQUENCE_INFO => "_sceErrorHistoryUpdateSequenceInfo",

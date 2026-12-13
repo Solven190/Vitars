@@ -542,6 +542,18 @@ pub(super) fn ulobj_register_protocol_revision(_st: &mut VitaState, revision: u3
     }
 }
 
+/// int _sceUlobjMgrStopSupportingUserlevelObject(void)
+///
+/// Destroy the calling process's user-level object registry. No
+/// registry exists in this runtime - starting one is unhandled, so
+/// none can have been created - and FW 3.60 answers
+/// `SCE_KERNEL_ERROR_INVALID_PID` for a process with no registry,
+/// so every call answers that code and nothing is read or written.
+#[hostcall]
+pub(super) fn ulobj_stop_supporting_userlevel_object(_st: &mut VitaState) -> i32 {
+    0x8002_9001u32 as i32
+}
+
 /// int sceSblQafManagerDeleteQafTokenForUser(void)
 ///
 /// FW 3.60 does nothing in this export - it does not delete a legacy
@@ -4382,6 +4394,43 @@ mod ulobj_revision_tests {
         assert_eq!(run(&mut st, &mut b, 0), INVALID_ARGUMENT);
         // A refusal stores nothing either: a valid revision still passes.
         assert_eq!(run(&mut st, &mut b, 0x0180_0001), 0);
+    }
+}
+
+#[cfg(test)]
+mod ulobj_stop_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    /// `_sceUlobjMgrStopSupportingUserlevelObject`, dispatched by its
+    /// raw NID: no user-level object registry exists in this runtime
+    /// (starting one is unhandled), so FW 3.60's published answer for
+    /// a process with no registry, `SCE_KERNEL_ERROR_INVALID_PID`,
+    /// is the whole behaviour, repeatedly, writing nothing.
+    #[test]
+    fn ulobj_stop_without_a_registry_answers_invalid_pid() {
+        const STOP: u32 = 0xEF09_284B;
+        const INVALID_PID: i32 = 0x8002_9001u32 as i32;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        let mut run = |b: &mut [u8]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, STOP, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{STOP:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut b), INVALID_PID);
+        assert_eq!(run(&mut b), INVALID_PID);
+        assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
     }
 }
 
