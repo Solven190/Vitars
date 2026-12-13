@@ -733,6 +733,11 @@ pub fn float_abi(func_nid: u32) -> bool {
             | pvf_nid::PIXEL_TO_POINT_V
             | pvf_nid::POINT_TO_PIXEL_H
             | pvf_nid::POINT_TO_PIXEL_V
+            | pgf_nid::SET_RESOLUTION
+            | pgf_nid::PIXEL_TO_POINT_H
+            | pgf_nid::PIXEL_TO_POINT_V
+            | pgf_nid::POINT_TO_PIXEL_H
+            | pgf_nid::POINT_TO_PIXEL_V
             | sv_nid::MOTION_ROTATE_YAW
             | sv_nid::MOTION_SET_ANGLE_THRESHOLD
             | sv_nid::MOTION_GET_ANGLE_THRESHOLD
@@ -2111,6 +2116,11 @@ fn dispatch_inner(
         pgf_nid::GET_CHAR_INFO => cont!(pgf::get_char_info(ctx, st)),
         pgf_nid::GET_FONT_INFO => cont!(pgf::get_font_info(ctx, st)),
         pgf_nid::GET_CHAR_GLYPH_IMAGE => cont!(pgf::get_char_glyph_image(ctx, st)),
+        pgf_nid::SET_RESOLUTION => cont!(pgf::set_resolution(ctx, st)),
+        pgf_nid::PIXEL_TO_POINT_H => cont!(pgf::pixel_to_point_h(ctx, st)),
+        pgf_nid::PIXEL_TO_POINT_V => cont!(pgf::pixel_to_point_v(ctx, st)),
+        pgf_nid::POINT_TO_PIXEL_H => cont!(pgf::point_to_pixel_h(ctx, st)),
+        pgf_nid::POINT_TO_PIXEL_V => cont!(pgf::point_to_pixel_v(ctx, st)),
 
         // --- SceAudioIn: the microphone, muted. `Input` PARKS for the grain it
         // reports, so a capture loop runs at the input's rate instead of spinning.

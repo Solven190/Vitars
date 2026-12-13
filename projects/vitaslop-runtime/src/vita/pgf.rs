@@ -104,6 +104,105 @@ pub(super) fn done_lib(_ctx: &mut GuestCtx, st: &mut VitaState, lib: u32) -> i32
     }
 }
 
+/// int sceFontSetResolution(SceFontLibHandle libHandle, float hRes, float vRes)
+#[hostcall]
+pub(super) fn set_resolution(
+    st: &mut VitaState,
+    lib: u32,
+    h_resolution: f32,
+    v_resolution: f32,
+) -> i32 {
+    if st.fonts.set_resolution(lib, h_resolution, v_resolution) {
+        0
+    } else {
+        SCE_FONT_ERROR_INVALID_LIBID
+    }
+}
+
+/// float sceFontPixelToPointH(SceFontLibHandle libHandle, float fontPixelsH,
+///     unsigned int *errorCode)
+#[hostcall]
+pub(super) fn pixel_to_point_h(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    lib: u32,
+    pixel: f32,
+    error_code: Ptr,
+) -> f32 {
+    let err = if st.fonts.lib_exists(lib) {
+        0
+    } else {
+        SCE_FONT_ERROR_INVALID_LIBID
+    };
+    if !error_code.is_null() {
+        ctx.write_u32(error_code.addr(), err as u32);
+    }
+    st.fonts.pixel_to_point(lib, pixel, false)
+}
+
+/// float sceFontPixelToPointV(SceFontLibHandle libHandle, float fontPixelsV,
+///     unsigned int *errorCode)
+#[hostcall]
+pub(super) fn pixel_to_point_v(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    lib: u32,
+    pixel: f32,
+    error_code: Ptr,
+) -> f32 {
+    let err = if st.fonts.lib_exists(lib) {
+        0
+    } else {
+        SCE_FONT_ERROR_INVALID_LIBID
+    };
+    if !error_code.is_null() {
+        ctx.write_u32(error_code.addr(), err as u32);
+    }
+    st.fonts.pixel_to_point(lib, pixel, true)
+}
+
+/// float sceFontPointToPixelH(SceFontLibHandle libHandle, float fontPointsH,
+///     unsigned int *errorCode)
+#[hostcall]
+pub(super) fn point_to_pixel_h(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    lib: u32,
+    point: f32,
+    error_code: Ptr,
+) -> f32 {
+    let err = if st.fonts.lib_exists(lib) {
+        0
+    } else {
+        SCE_FONT_ERROR_INVALID_LIBID
+    };
+    if !error_code.is_null() {
+        ctx.write_u32(error_code.addr(), err as u32);
+    }
+    st.fonts.point_to_pixel(lib, point, false)
+}
+
+/// float sceFontPointToPixelV(SceFontLibHandle libHandle, float fontPointsV,
+///     unsigned int *errorCode)
+#[hostcall]
+pub(super) fn point_to_pixel_v(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    lib: u32,
+    point: f32,
+    error_code: Ptr,
+) -> f32 {
+    let err = if st.fonts.lib_exists(lib) {
+        0
+    } else {
+        SCE_FONT_ERROR_INVALID_LIBID
+    };
+    if !error_code.is_null() {
+        ctx.write_u32(error_code.addr(), err as u32);
+    }
+    st.fonts.point_to_pixel(lib, point, true)
+}
+
 /// SceFontHandle sceFontOpen(SceFontLibHandle libHandle, int index, int mode,
 ///                           unsigned int *errorCode)
 ///
@@ -518,4 +617,64 @@ fn glyph_image(
         }
     }
     0
+}
+
+#[cfg(test)]
+mod unit_conversion_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn unit_conversions_follow_set_resolution() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x4000];
+        let mut run = |b: &mut [u8], nid: u32, args: [u32; 2], fargs: [f32; 2]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..2].copy_from_slice(&args);
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            vfp[0] = fargs[0].to_bits();
+            vfp[1] = fargs[1].to_bits();
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            (ctx.regs[0], f32::from_bits(ctx.vfp[0]))
+        };
+        let err = |b: &[u8]| u32::from_le_bytes(b[0x100..0x104].try_into().unwrap());
+        // sceFontNewLib, then the default 72 dpi: point == pixel both ways.
+        let (lib, _) = run(&mut b, 0x1055_ABA3, [0, 0x100], [0.0, 0.0]);
+        assert_ne!(lib, 0);
+        assert_eq!(err(&b), 0);
+        for nid in [0x9E38_F4D6, 0x7B45_E2D1, 0x39B9_AEFF, 0x03F1_0EC8] {
+            let (_, v) = run(&mut b, nid, [lib, 0x100], [16.0, 0.0]);
+            assert_eq!(v, 16.0, "{nid:#010x} at 72 dpi");
+            assert_eq!(err(&b), 0);
+        }
+        // sceFontSetResolution 144x36: H doubles, V halves, per axis.
+        let (rc, _) = run(&mut b, 0xDE47_674C, [lib, 0], [144.0, 36.0]);
+        assert_eq!(rc, 0);
+        let (_, px) = run(&mut b, 0x39B9_AEFF, [lib, 0x100], [16.0, 0.0]);
+        assert_eq!(px, 32.0, "point to pixel H at 144 dpi");
+        let (_, pt) = run(&mut b, 0x9E38_F4D6, [lib, 0x100], [px, 0.0]);
+        assert_eq!(pt, 16.0, "pixel to point H round trip");
+        let (_, px) = run(&mut b, 0x03F1_0EC8, [lib, 0x100], [16.0, 0.0]);
+        assert_eq!(px, 8.0, "point to pixel V at 36 dpi");
+        let (_, pt) = run(&mut b, 0x7B45_E2D1, [lib, 0x100], [px, 0.0]);
+        assert_eq!(pt, 16.0, "pixel to point V round trip");
+        // An unknown lib is refused with the family's lib-id error, as
+        // sceFontDoneLib refuses it; a null error pointer is accepted.
+        let (rc, _) = run(&mut b, 0xDE47_674C, [lib + 1, 0], [144.0, 36.0]);
+        assert_eq!(rc, SCE_FONT_ERROR_INVALID_LIBID as u32);
+        let (_, v) = run(&mut b, 0x39B9_AEFF, [lib + 1, 0x100], [16.0, 0.0]);
+        assert_eq!(v, 0.0, "unknown lib");
+        assert_eq!(err(&b), SCE_FONT_ERROR_INVALID_LIBID as u32);
+        let (_, v) = run(&mut b, 0x03F1_0EC8, [lib, 0], [16.0, 0.0]);
+        assert_eq!(v, 8.0, "null error pointer");
+    }
 }

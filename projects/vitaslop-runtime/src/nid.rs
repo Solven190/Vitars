@@ -1075,6 +1075,11 @@ pub mod pgf {
     pub const GET_CHAR_INFO: u32 = 0x6FD1_BA65;
     pub const GET_FONT_INFO: u32 = 0xF941_4FA2;
     pub const GET_CHAR_GLYPH_IMAGE: u32 = 0xAB45_AAD3;
+    pub const SET_RESOLUTION: u32 = 0xDE47_674C;
+    pub const PIXEL_TO_POINT_H: u32 = 0x9E38_F4D6;
+    pub const PIXEL_TO_POINT_V: u32 = 0x7B45_E2D1;
+    pub const POINT_TO_PIXEL_H: u32 = 0x39B9_AEFF;
+    pub const POINT_TO_PIXEL_V: u32 = 0x03F1_0EC8;
 }
 
 /// `SceLibXml`: the C++ XML library (see [`crate::vita::sce_xml`]). Every name here is
@@ -3044,6 +3049,11 @@ pub fn name(func_nid: u32) -> &'static str {
         pgf::GET_CHAR_INFO => "sceFontGetCharInfo",
         pgf::GET_FONT_INFO => "sceFontGetFontInfo",
         pgf::GET_CHAR_GLYPH_IMAGE => "sceFontGetCharGlyphImage",
+        pgf::SET_RESOLUTION => "sceFontSetResolution",
+        pgf::PIXEL_TO_POINT_H => "sceFontPixelToPointH",
+        pgf::PIXEL_TO_POINT_V => "sceFontPixelToPointV",
+        pgf::POINT_TO_PIXEL_H => "sceFontPointToPixelH",
+        pgf::POINT_TO_PIXEL_V => "sceFontPointToPixelV",
         audioin::OPEN_PORT => "sceAudioInOpenPort",
         audioin::RELEASE_PORT => "sceAudioInReleasePort",
         audioin::INPUT => "sceAudioInInput",

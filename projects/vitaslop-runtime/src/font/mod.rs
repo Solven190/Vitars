@@ -262,7 +262,7 @@ impl FontLibrary {
         }
     }
 
-    /// `scePvfSetResolution`.
+    /// `scePvfSetResolution` / `sceFontSetResolution`.
     pub fn set_resolution(&mut self, lib: u32, h_res: f32, v_res: f32) -> bool {
         match self.libs.get_mut(&lib) {
             Some(l) => {
@@ -274,7 +274,7 @@ impl FontLibrary {
         }
     }
 
-    /// `scePvfPixelToPointH/V`: point = pixel * 72 / resolution. A missing lib or a
+    /// `scePvfPixelToPointH/V` / `sceFontPixelToPointH/V`: point = pixel * 72 / resolution. A missing lib or a
     /// non-positive resolution yields 0.
     pub fn pixel_to_point(&self, lib: u32, pixel: f32, vertical: bool) -> f32 {
         let Some(l) = self.libs.get(&lib) else {
@@ -284,7 +284,7 @@ impl FontLibrary {
         if res > 0.0 { pixel * 72.0 / res } else { 0.0 }
     }
 
-    /// `scePvfPointToPixelH/V`: pixel = point * resolution / 72, the exact
+    /// `scePvfPointToPixelH/V` / `sceFontPointToPixelH/V`: pixel = point * resolution / 72, the exact
     /// inverse of [`Self::pixel_to_point`]. A missing lib or a non-positive
     /// resolution yields 0.
     pub fn point_to_pixel(&self, lib: u32, point: f32, vertical: bool) -> f32 {
