@@ -86,3 +86,40 @@ pub(super) fn logging_handler(ctx: &mut GuestCtx, st: &mut VitaState) {
     st.write_stdout(format!("{msg}\n").as_bytes());
     ctx.ret(if truncated { -1i32 as u32 } else { 0 });
 }
+
+#[cfg(test)]
+mod razor_capture_tests {
+    use crate::host_calls::{GuestCtx, VitaState};
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, SvcOutcome, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn razor_gpu_capture_hooks_dispatch_and_write_nothing() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        b[0x100..0x10B].copy_from_slice(b"capture.gpu");
+        let mut run = |b: &mut [u8], nid: u32, filename: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = filename;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+        };
+        // Both declared hooks take only a capture filename and return void; with
+        // no debugger attached there is nothing to trigger or salvage into.
+        run(&mut b, 0x9DAA_7E9C, 0x100);
+        run(&mut b, 0xDFBD_CC4C, 0x100);
+        run(&mut b, 0x9DAA_7E9C, 0);
+        run(&mut b, 0xDFBD_CC4C, 0);
+        assert_eq!(&b[0x100..0x10B], b"capture.gpu");
+        assert!(b[..0x100].iter().all(|&x| x == 0xEE));
+        assert!(b[0x10B..].iter().all(|&x| x == 0xEE));
+    }
+}

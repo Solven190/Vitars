@@ -56,7 +56,8 @@ use crate::nid::{
     gxm as gxm_nid, http as http_nid, ime as ime_nid, iofilemgr as io_nid, json as json_nid,
     libkernel as lk_nid, livearea as livearea_nid, lwsync as lw_nid, net as net_nid,
     ngs as ngs_nid, np as np_nid, np_party as party_nid, pgf as pgf_nid, processmgr as pm_nid,
-    pvf as pvf_nid, rudp as rudp_nid, services as sv_nid, sync as sync_nid, sysmem as sm_nid,
+    pvf as pvf_nid, razor as razor_nid, rudp as rudp_nid, services as sv_nid, sync as sync_nid,
+    sysmem as sm_nid,
     threadmgr as tm_nid, videodec as vd_nid, voice as voice_nid, xml as xml_nid,
 };
 use crate::{SvcOutcome, nid};
@@ -3904,6 +3905,12 @@ fn dispatch_inner(
         // attached and there is no capture buffer to append to, so the packet has nowhere
         // to go - which is exactly the retail case the call is written to survive.
         | sv_nid::RAZOR_CPU_WRITE_FIBER_ULT_PKT
+        // SceRazorCapture: trigger a GPU capture next frame, or collect one when the
+        // GPU crashes, into the named file for the Razor debugger. No debugger is
+        // attached and there is no capture to write, so both void hooks have nothing
+        // to do - the same position as the Razor packet above.
+        | razor_nid::GPU_CAPTURE_SET_TRIGGER_NEXT_FRAME
+        | razor_nid::GPU_CAPTURE_ENABLE_SALVAGE
         // SceUlobjDbg: the ULT runtime announcing its objects to a debugger, and taking
         // the announcement back. READ OFF THE TWO CALL SITES, which are the only ones in
         // any module here: `libult.suprx` calls the first at the end of building its

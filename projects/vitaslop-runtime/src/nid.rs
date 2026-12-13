@@ -1107,6 +1107,13 @@ pub mod dbg {
     pub const LOGGING_HANDLER: u32 = 0x6605_AB19;
 }
 
+/// SceRazorCapture: the GPU capture hooks a title calls for the Razor debugger.
+/// These two are the library's whole declared surface.
+pub mod razor {
+    pub const GPU_CAPTURE_SET_TRIGGER_NEXT_FRAME: u32 = 0x9DAA_7E9C;
+    pub const GPU_CAPTURE_ENABLE_SALVAGE: u32 = 0xDFBD_CC4C;
+}
+
 /// SceProcessmgr function NIDs: process parameters and the standard IO handles the
 /// libc crt fetches during startup.
 pub mod processmgr {
@@ -4238,6 +4245,8 @@ pub fn name(func_nid: u32) -> &'static str {
         d::GET_REFRESH_RATE => "sceDisplayGetRefreshRate",
         dbg::ASSERTION_HANDLER => "sceDbgAssertionHandler",
         dbg::LOGGING_HANDLER => "sceDbgLoggingHandler",
+        razor::GPU_CAPTURE_SET_TRIGGER_NEXT_FRAME => "sceRazorGpuCaptureSetTriggerNextFrame",
+        razor::GPU_CAPTURE_ENABLE_SALVAGE => "sceRazorGpuCaptureEnableSalvage",
 
         // --- SceFios2Kernel ---------------------------------------------------
         fios2::OVERLAY_ADD => "_sceFiosKernelOverlayAdd",
