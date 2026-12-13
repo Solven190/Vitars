@@ -2232,6 +2232,14 @@ pub mod iofilemgr {
     pub const IO_MKDIR_UNDERSCORE: u32 = 0x8F1A_CC32;
     pub const IO_DOPEN_UNDERSCORE: u32 = 0xE6E6_14B5;
     pub const IO_DREAD_UNDERSCORE: u32 = 0x8713_D662;
+    // The rest of SceIofilemgr's `_sceIo*` spellings: leading arguments
+    // identical to the sce forms, trailing option block reserved/ignored.
+    pub const IO_CHSTAT_UNDERSCORE: u32 = 0xD2EE_455F;
+    pub const IO_CHSTAT_BY_FD_UNDERSCORE: u32 = 0xE0BE_2A30;
+    pub const IO_REMOVE_UNDERSCORE: u32 = 0x7895_5C65;
+    pub const IO_RENAME_UNDERSCORE: u32 = 0x4912_F748;
+    pub const IO_RMDIR_UNDERSCORE: u32 = 0xFFFB_4D76;
+    pub const IO_SYNC_UNDERSCORE: u32 = 0x5DD8_67F7;
 }
 
 /// Synchronization primitives (mutex, semaphore, event flag) and system time.
@@ -3500,6 +3508,12 @@ pub fn name(func_nid: u32) -> &'static str {
         io::IO_MKDIR_UNDERSCORE => "_sceIoMkdir",
         io::IO_DOPEN_UNDERSCORE => "_sceIoDopen",
         io::IO_DREAD_UNDERSCORE => "_sceIoDread",
+        io::IO_CHSTAT_UNDERSCORE => "_sceIoChstat",
+        io::IO_CHSTAT_BY_FD_UNDERSCORE => "_sceIoChstatByFd",
+        io::IO_REMOVE_UNDERSCORE => "_sceIoRemove",
+        io::IO_RENAME_UNDERSCORE => "_sceIoRename",
+        io::IO_RMDIR_UNDERSCORE => "_sceIoRmdir",
+        io::IO_SYNC_UNDERSCORE => "_sceIoSync",
         io::IO_DCLOSE => "sceIoDclose",
         vo::INIT => "sceVoiceInit",
         vo::END => "sceVoiceEnd",

@@ -1217,4 +1217,65 @@ mod tests {
         names.sort();
         assert_eq!(names, ["file", "sub"]);
     }
+
+    #[test]
+    fn underscore_iofilemgr_rest_dispatch_like_sce_forms() {
+        // The remaining SceIofilemgr `_sceIo*` exports: leading arguments
+        // identical to the sce forms, plus a trailing option block whose
+        // contents are reserved and ignored.
+        let mut st = state();
+        st.add_file("ux0:data/file", b"0123456789".to_vec());
+        st.add_file("ux0:data/gone", b"x".to_vec());
+        assert_eq!(st.io_mkdir("ux0:data/empty"), 0);
+        let fd = st.io_open("ux0:data/file", 1);
+        assert!(fd >= 3, "open fd {fd}");
+        let mut mem = vec![0u8; 8192];
+        mem[100..114].copy_from_slice(b"ux0:data/file\0");
+        mem[120..135].copy_from_slice(b"ux0:data/moved\0");
+        mem[140..154].copy_from_slice(b"ux0:data/gone\0");
+        mem[160..175].copy_from_slice(b"ux0:data/empty\0");
+        mem[180..185].copy_from_slice(b"ux0:\0");
+        mem[900..916].copy_from_slice(&[0xA5; 16]);
+        let run = |st: &mut VitaState, mem: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; 16];
+            regs[..4].copy_from_slice(&args);
+            regs[13] = 4096;
+            let out = with_ctx(&mut regs, mem, |ctx| {
+                super::super::dispatch(0, nid, ctx, st)
+            });
+            assert!(
+                matches!(out, SvcOutcome::Continue | SvcOutcome::Block),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        // _sceIoChstatByFd sets the mode; sceIoGetstat reads it back.
+        mem[500..504].copy_from_slice(&0x1234u32.to_le_bytes());
+        assert_eq!(run(&mut st, &mut mem, 0xE0BE_2A30, [fd as u32, 500, 1, 0]), 0);
+        assert_eq!(run(&mut st, &mut mem, 0xBCA5_B623, [100, 1100, 0, 0]), 0);
+        assert_eq!(&mem[1100..1104], &0x1234u32.to_le_bytes());
+        // _sceIoChstat by path, option block untouched.
+        mem[500..504].copy_from_slice(&0x5678u32.to_le_bytes());
+        assert_eq!(run(&mut st, &mut mem, 0xD2EE_455F, [100, 500, 1, 900]), 0);
+        assert_eq!(run(&mut st, &mut mem, 0xBCA5_B623, [100, 1100, 0, 0]), 0);
+        assert_eq!(&mem[1100..1104], &0x5678u32.to_le_bytes());
+        assert!(mem[900..916].iter().all(|&b| b == 0xA5), "opt untouched");
+        // _sceIoSync.
+        assert_eq!(run(&mut st, &mut mem, 0x5DD8_67F7, [180, 0, 900, 0]), 0);
+        assert!(mem[900..916].iter().all(|&b| b == 0xA5), "opt untouched");
+        // _sceIoRename moves the file; the old path is gone.
+        assert_eq!(run(&mut st, &mut mem, 0x4912_F748, [100, 120, 900, 0]), 0);
+        assert!(run(&mut st, &mut mem, 0xBCA5_B623, [100, 1100, 0, 0]) < 0);
+        assert_eq!(run(&mut st, &mut mem, 0xBCA5_B623, [120, 1100, 0, 0]), 0);
+        assert_eq!(&mem[1108..1116], &10u64.to_le_bytes());
+        assert!(mem[900..916].iter().all(|&b| b == 0xA5), "opt untouched");
+        // _sceIoRemove deletes once, then refuses.
+        assert_eq!(run(&mut st, &mut mem, 0x7895_5C65, [140, 900, 0, 0]), 0);
+        assert!(run(&mut st, &mut mem, 0x7895_5C65, [140, 900, 0, 0]) < 0);
+        assert!(mem[900..916].iter().all(|&b| b == 0xA5), "opt untouched");
+        // _sceIoRmdir removes the empty directory once, then refuses.
+        assert_eq!(run(&mut st, &mut mem, 0xFFFB_4D76, [160, 900, 0, 0]), 0);
+        assert!(run(&mut st, &mut mem, 0xFFFB_4D76, [160, 900, 0, 0]) < 0);
+        assert!(mem[900..916].iter().all(|&b| b == 0xA5), "opt untouched");
+    }
 }
