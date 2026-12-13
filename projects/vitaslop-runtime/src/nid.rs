@@ -675,6 +675,10 @@ pub mod fios2 {
     pub const OVERLAY_MODIFY_FOR_PROCESS_02: u32 = 0x6A97_6528;
     pub const OVERLAY_REMOVE_FOR_PROCESS_02: u32 = 0x50A7_167C;
     pub const OVERLAY_GET_RECOMMENDED_SCHEDULER_02: u32 = 0x26B9_D08A;
+    /// The thread-disable `...02` pair: same per-thread flag as the
+    /// underscore forms, but the setter answers 0, not the previous setting.
+    pub const OVERLAY_THREAD_IS_DISABLED_02: u32 = 0xD6A4_FDD6;
+    pub const OVERLAY_THREAD_SET_DISABLED_02: u32 = 0x7F26_D4DD;
 }
 
 /// SceFiber: cooperative user-level threads on guest-supplied stacks. See
@@ -4379,6 +4383,8 @@ pub fn name(func_nid: u32) -> &'static str {
         fios2::OVERLAY_GET_RECOMMENDED_SCHEDULER_02 => {
             "sceFiosKernelOverlayGetRecommendedScheduler02"
         }
+        fios2::OVERLAY_THREAD_IS_DISABLED_02 => "sceFiosKernelOverlayThreadIsDisabled02",
+        fios2::OVERLAY_THREAD_SET_DISABLED_02 => "sceFiosKernelOverlayThreadSetDisabled02",
 
         // --- the imports a baseball title brought in --------------------------
         // One title's link-time inventory named fifty NIDs with no handler; these are

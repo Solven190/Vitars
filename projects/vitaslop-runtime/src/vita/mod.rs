@@ -3004,8 +3004,13 @@ fn dispatch_inner(
         | fios2_nid::OVERLAY_GET_RECOMMENDED_SCHEDULER_02 => {
             cont!(fios2::overlay_get_recommended_scheduler(ctx, st))
         }
-        fios2_nid::OVERLAY_THREAD_IS_DISABLED => cont!(fios2::overlay_thread_is_disabled(ctx, st)),
+        fios2_nid::OVERLAY_THREAD_IS_DISABLED | fios2_nid::OVERLAY_THREAD_IS_DISABLED_02 => {
+            cont!(fios2::overlay_thread_is_disabled(ctx, st))
+        }
         fios2_nid::OVERLAY_THREAD_SET_DISABLED => cont!(fios2::overlay_thread_set_disabled(ctx, st)),
+        fios2_nid::OVERLAY_THREAD_SET_DISABLED_02 => {
+            cont!(fios2::overlay_thread_set_disabled02(ctx, st))
+        }
         // The user library's `...02` spellings of the same calls, over the same registry: an
         // overlay one side adds is one the other side resolves.
         sv_nid::FIOS_OVERLAY_ADD_FOR_PROCESS => cont!(fios2::overlay_add_for_process(ctx, st)),

@@ -546,6 +546,22 @@ pub(super) fn overlay_thread_set_disabled(st: &mut VitaState, disabled: i32) -> 
     i32::from(was)
 }
 
+/// int sceFiosKernelOverlayThreadIsDisabled02(void)
+/// int sceFiosKernelOverlayThreadSetDisabled02(int disabled)
+///
+/// The kernel `...02` spelling of the pair above, over the same per-thread
+/// flag: the query answers 0 or 1 exactly as the underscore form does, so it
+/// shares that handler. The setter differs only in its answer - 0 on
+/// success, where the underscore form answers the previous setting - and the
+/// published -1 case is the thread-local state being unavailable, which the
+/// modelled per-thread flag never is.
+#[hostcall]
+pub(super) fn overlay_thread_set_disabled02(st: &mut VitaState, disabled: i32) -> i32 {
+    let was = st.fios_overlay_set_disabled(disabled != 0);
+    st.journal(|| format!("fios thread overlay disabled {was} -> {}", disabled != 0));
+    0
+}
+
 /// The scheduler index for a path: 1 for a `host[0-9]:` path when more than one
 /// scheduler is available, otherwise 0.
 pub(super) fn recommended_scheduler(avail: i32, path: &str) -> i32 {
@@ -924,5 +940,44 @@ mod tests {
         assert_eq!(run(&mut mem, 0x50A7_167C, [0x1000, id, 0]), 0);
         assert_eq!(run(&mut mem, 0x111D_CCFA, [0x1000, id, 0x600]), ENOENT);
         assert_eq!(run(&mut mem, 0x50A7_167C, [0x1000, id, 0]), ENOENT);
+    }
+
+    #[test]
+    fn kernel_overlay_thread_disabled_02_forms_share_the_flag() {
+        // sceFiosKernelOverlayThreadIsDisabled02 /
+        // sceFiosKernelOverlayThreadSetDisabled02, dispatched by raw NID:
+        // the same per-thread flag the underscore forms read and write, but
+        // the 02 setter answers 0 on success, not the previous setting.
+        let mut st = state();
+        let mut mem = vec![0u8; 4096];
+        let mut run = |mem: &mut [u8], nid: u32, arg: u32| {
+            let mut regs = [0u32; 16];
+            regs[0] = arg;
+            regs[13] = 0xF00;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut slice = SliceMemory(mem);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            ctx.regs[0] as i32
+        };
+        assert_eq!(run(&mut mem, 0xD6A4_FDD6, 0), 0);
+        assert_eq!(run(&mut mem, 0x7F26_D4DD, 1), 0);
+        assert_eq!(run(&mut mem, 0xD6A4_FDD6, 0), 1);
+        // Setting an already-disabled thread still answers 0, where the
+        // underscore setter would answer the previous setting, 1.
+        assert_eq!(run(&mut mem, 0x7F26_D4DD, 7), 0);
+        assert_eq!(run(&mut mem, 0xD6A4_FDD6, 0), 1);
+        assert_eq!(run(&mut mem, 0x7F26_D4DD, 0), 0);
+        assert_eq!(run(&mut mem, 0xD6A4_FDD6, 0), 0);
+        // One flag: the underscore forms see what the 02 forms set and the
+        // other way round.
+        assert_eq!(run(&mut mem, 0x7F26_D4DD, 1), 0);
+        assert_eq!(run(&mut mem, 0x629F_4FE4, 0), 1);
+        assert_eq!(run(&mut mem, 0x3E91_72EA, 0), 1);
+        assert_eq!(run(&mut mem, 0xD6A4_FDD6, 0), 0);
     }
 }
