@@ -3145,7 +3145,9 @@ fn dispatch_inner(
         sv_nid::NP_BASIC_GET_FRIEND_LIST_ENTRY_COUNT => {
             cont!(services::np::np_basic_get_friend_list_entry_count(ctx, st))
         }
-        sv_nid::RTC_GET_CURRENT_CLOCK => cont!(services::rtc::rtc_get_current_clock(ctx, st)),
+        sv_nid::RTC_GET_CURRENT_CLOCK | sv_nid::RTC_GET_CURRENT_CLOCK_UNDERSCORE => {
+            cont!(services::rtc::rtc_get_current_clock(ctx, st))
+        }
         sv_nid::RTC_SET_TIME64_T => cont!(services::rtc::rtc_set_time64_t(ctx, st)),
         // SceAppUtil: the app-event queue (permanently empty offline) and the savedata
         // remove/quota pair, both of which act on the real guest filesystem.
@@ -3219,20 +3221,27 @@ fn dispatch_inner(
         | sv_nid::NP_AUTH_GET_ENTITLEMENT_BY_ID
         | sv_nid::NP_AUTH_GET_ENTITLEMENT_ID_LIST => cont!(services::np::np_auth_signed_out(ctx, st)),
         sv_nid::NP_ACTIVITY_POST_STATUS => cont!(services::np::np_activity_post_status(ctx, st)),
-        sv_nid::RTC_GET_CURRENT_CLOCK_LOCAL_TIME => {
+        sv_nid::RTC_GET_CURRENT_CLOCK_LOCAL_TIME
+        | sv_nid::RTC_GET_CURRENT_CLOCK_LOCAL_TIME_UNDERSCORE => {
             cont!(services::rtc::rtc_get_current_clock_local_time(ctx, st))
         }
-        sv_nid::RTC_GET_CURRENT_TICK => cont!(services::rtc::rtc_get_current_tick(ctx, st)),
+        sv_nid::RTC_GET_CURRENT_TICK | sv_nid::RTC_GET_CURRENT_TICK_UNDERSCORE => {
+            cont!(services::rtc::rtc_get_current_tick(ctx, st))
+        }
         sv_nid::RTC_GET_ACCUMULATIVE_TIME => cont!(services::rtc::rtc_get_accumulative_time(ctx, st)),
         sv_nid::RTC_GET_TICK_RESOLUTION => cont!(services::rtc::rtc_get_tick_resolution(ctx, st)),
-        sv_nid::RTC_CONVERT_UTC_TO_LOCAL_TIME | sv_nid::RTC_CONVERT_LOCAL_TIME_TO_UTC => {
+        sv_nid::RTC_CONVERT_UTC_TO_LOCAL_TIME
+        | sv_nid::RTC_CONVERT_LOCAL_TIME_TO_UTC
+        | sv_nid::RTC_CONVERT_UTC_TO_LOCAL_TIME_UNDERSCORE
+        | sv_nid::RTC_CONVERT_LOCAL_TIME_TO_UTC_UNDERSCORE => {
             cont!(services::rtc::rtc_convert_time_zone(ctx, st))
         }
         sv_nid::RTC_GET_TICK => cont!(services::rtc::rtc_get_tick(ctx, st)),
         sv_nid::RTC_GET_TIME64_T => cont!(services::rtc::rtc_get_time64_t(ctx, st)),
         sv_nid::RTC_GET_WIN32_FILE_TIME => cont!(services::rtc::rtc_get_win32_file_time(ctx, st)),
         sv_nid::RTC_GET_TIME_T => cont!(services::rtc::rtc_get_time_t(ctx, st)),
-        sv_nid::RTC_GET_CURRENT_NETWORK_TICK => {
+        sv_nid::RTC_GET_CURRENT_NETWORK_TICK
+        | sv_nid::RTC_GET_CURRENT_NETWORK_TICK_UNDERSCORE => {
             cont!(services::rtc::rtc_get_current_network_tick(ctx, st))
         }
         sv_nid::RTC_SET_TICK => cont!(services::rtc::rtc_set_tick(ctx, st)),

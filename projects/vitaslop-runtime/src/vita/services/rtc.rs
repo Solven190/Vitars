@@ -1220,6 +1220,72 @@ mod rtc_call_tests {
     }
 
     #[test]
+    fn underscore_rtc_spellings_dispatch_like_sce_forms() {
+        // Underscore rtc exports: same signatures as the sce forms.
+        let mut r = Rig::new();
+        let run = |r: &mut Rig, nid: u32, args: [u32; 2]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..2].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(&mut r.bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = crate::vita::dispatch(0, nid, &mut ctx, &mut r.st);
+            assert!(
+                matches!(out, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        let tick_at = |r: &mut Rig, a: u32| {
+            u64::from(r.u32_at(a)) | u64::from(r.u32_at(a + 4)) << 32
+        };
+        // Both tick spellings read the one wall clock, past the RTC epoch.
+        assert_eq!(run(&mut r, 0x247E_E33B, [TICK_A, 0]), 0);
+        assert_eq!(run(&mut r, 0x06F7_34FE, [TICK_B, 0]), 0);
+        let tick = tick_at(&mut r, TICK_A);
+        assert!(tick > RTC_UNIX_EPOCH_TICKS, "tick {tick:#x}");
+        assert_eq!(tick_at(&mut r, TICK_B), tick);
+        // Both conversions copy the tick exactly (the zone offset is zero).
+        r.with(&[], |ctx, _| {
+            ctx.write_u32(TICK_A, 0x5566_7788);
+            ctx.write_u32(TICK_A + 4, 0x1122_3344);
+            ctx.write_u32(OUT, 0xFFFF_FFFF);
+            ctx.write_u32(OUT + 4, 0xFFFF_FFFF);
+        });
+        assert_eq!(run(&mut r, 0x1E61_DDA4, [TICK_A, OUT]), 0);
+        assert_eq!(tick_at(&mut r, OUT), 0x1122_3344_5566_7788);
+        assert_eq!(run(&mut r, 0x0FC8_AC41, [OUT, TICK_B]), 0);
+        assert_eq!(tick_at(&mut r, TICK_B), 0x1122_3344_5566_7788);
+        assert_eq!(
+            run(&mut r, 0x1E61_DDA4, [TICK_A, 0]),
+            SCE_RTC_ERROR_INVALID_POINTER
+        );
+        // Both broken-down clocks expand that same tick; +90 shifts it.
+        let unix_us = (tick - RTC_UNIX_EPOCH_TICKS) as i64;
+        let expect = |shift_s: i64| {
+            let secs = unix_us.div_euclid(1_000_000) + shift_s;
+            let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+            let sod = secs.rem_euclid(86_400);
+            [
+                y as u16,
+                m as u16,
+                d as u16,
+                (sod / 3600) as u16,
+                (sod / 60 % 60) as u16,
+                (sod % 60) as u16,
+            ]
+        };
+        assert_eq!(run(&mut r, 0x41A6_C861, [TIME, 0]), 0);
+        assert_eq!(r.date(), expect(0));
+        assert_eq!(run(&mut r, 0x2494_7354, [TIME, 90]), 0);
+        assert_eq!(r.date(), expect(90 * 60));
+        assert_eq!(
+            run(&mut r, 0x41A6_C861, [0, 0]),
+            SCE_RTC_ERROR_INVALID_POINTER
+        );
+    }
+
+    #[test]
     fn days_in_month_and_leap_years_follow_the_gregorian_rules() {
         let mut r = Rig::new();
         {

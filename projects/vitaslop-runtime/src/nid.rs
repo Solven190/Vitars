@@ -1159,6 +1159,13 @@ pub mod services {
     pub const RTC_SET_TICK: u32 = 0xCD89_F464;
     pub const RTC_CONVERT_UTC_TO_LOCAL_TIME: u32 = 0x1282_C436;
     pub const RTC_CONVERT_LOCAL_TIME_TO_UTC: u32 = 0x0A05_E201;
+    // Underscore SceRtc spellings, same signatures as the sce forms.
+    pub const RTC_GET_CURRENT_CLOCK_UNDERSCORE: u32 = 0x2494_7354;
+    pub const RTC_GET_CURRENT_CLOCK_LOCAL_TIME_UNDERSCORE: u32 = 0x41A6_C861;
+    pub const RTC_GET_CURRENT_TICK_UNDERSCORE: u32 = 0x247E_E33B;
+    pub const RTC_GET_CURRENT_NETWORK_TICK_UNDERSCORE: u32 = 0x06F7_34FE;
+    pub const RTC_CONVERT_UTC_TO_LOCAL_TIME_UNDERSCORE: u32 = 0x1E61_DDA4;
+    pub const RTC_CONVERT_LOCAL_TIME_TO_UTC_UNDERSCORE: u32 = 0x0FC8_AC41;
     // The sceRtcTickAdd* family. The count is a 64-bit SceLong64 for the first four and a
     // plain int for the rest - see `rtc_tick_add_fixed`, where that distinction is read.
     pub const RTC_TICK_ADD_TICKS: u32 = 0x4559_E2DB;
@@ -3242,6 +3249,20 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::RTC_TICK_ADD_WEEKS => "sceRtcTickAddWeeks",
         sv::RTC_TICK_ADD_MONTHS => "sceRtcTickAddMonths",
         sv::RTC_TICK_ADD_YEARS => "sceRtcTickAddYears",
+        sv::RTC_GET_CURRENT_CLOCK_UNDERSCORE => "_sceRtcGetCurrentClock",
+        sv::RTC_GET_CURRENT_CLOCK_LOCAL_TIME_UNDERSCORE => {
+            "_sceRtcGetCurrentClockLocalTime"
+        }
+        sv::RTC_GET_CURRENT_TICK_UNDERSCORE => "_sceRtcGetCurrentTick",
+        sv::RTC_GET_CURRENT_NETWORK_TICK_UNDERSCORE => {
+            "_sceRtcGetCurrentNetworkTick"
+        }
+        sv::RTC_CONVERT_UTC_TO_LOCAL_TIME_UNDERSCORE => {
+            "_sceRtcConvertUtcToLocalTime"
+        }
+        sv::RTC_CONVERT_LOCAL_TIME_TO_UTC_UNDERSCORE => {
+            "_sceRtcConvertLocalTimeToUtc"
+        }
         sv::FIOS_OVERLAY_GET_LIST => "sceFiosOverlayGetList02",
         sv::FIOS_OVERLAY_THREAD_SET_DISABLED => "sceFiosOverlayThreadSetDisabled02",
         sv::FIOS_OVERLAY_GET_RECOMMENDED_SCHEDULER => "sceFiosOverlayGetRecommendedScheduler02",
