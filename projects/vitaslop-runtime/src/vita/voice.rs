@@ -342,6 +342,27 @@ pub(super) fn get_volume(ctx: &mut GuestCtx, st: &mut VitaState, id: u32, out: P
     }
 }
 
+/// int sceVoiceGetResourceInfo(SceVoiceResourceInfo *info)
+///
+/// The port limits assigned to this instance: on FW 3.60, seven
+/// encoded input ports, seven encoded output ports, one device input
+/// port, one device output port, and 64 ports in total, written as
+/// the five u16 fields of `SceVoiceResourceInfo`. The limits are the
+/// instance's assignment, not a count of its live ports, so they do
+/// not change as ports open and close.
+#[hostcall]
+pub(super) fn get_resource_info(ctx: &mut GuestCtx, _st: &mut VitaState, out: Ptr) -> i32 {
+    if out.addr() != 0 {
+        let limits: [u16; 5] = [7, 7, 1, 1, 64];
+        let mut bytes = [0u8; 10];
+        for (i, limit) in limits.iter().enumerate() {
+            bytes[i * 2..i * 2 + 2].copy_from_slice(&limit.to_le_bytes());
+        }
+        ctx.write_bytes(out.addr(), &bytes);
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,5 +587,47 @@ mod tests {
             0xDEAD_BEEF,
             "deleted port writes nothing"
         );
+    }
+
+    /// `sceVoiceGetResourceInfo`, dispatched by its raw NID: the port
+    /// limits assigned to this instance are the published FW 3.60 ones
+    /// (seven encoded input, seven encoded output, one device input,
+    /// one device output, 64 in total), written as the five u16 fields
+    /// of `SceVoiceResourceInfo` and nothing past its 0xA bytes.
+    #[test]
+    fn resource_info_reports_the_published_port_limits() {
+        const INIT: u32 = 0x805C_C20F;
+        const GET_RESOURCE_INFO: u32 = 0x6E46_950E;
+        let mut st = VitaState::new(0, 0x800, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x800];
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, arg0: u32, arg1: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = arg0;
+            regs[1] = arg1;
+            regs[13] = 0x700;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        let half = |b: &[u8], at: usize| u16::from_le_bytes(b[at..at + 2].try_into().unwrap());
+        assert_eq!(run(&mut st, &mut b, INIT, 0x100, 100), 0);
+        b[0x80..0x90].copy_from_slice(&[0xEE; 16]);
+        assert_eq!(run(&mut st, &mut b, GET_RESOURCE_INFO, 0x80, 0), 0);
+        assert_eq!(half(&b, 0x80), 7, "encoded input ports");
+        assert_eq!(half(&b, 0x82), 7, "encoded output ports");
+        assert_eq!(half(&b, 0x84), 1, "device input ports");
+        assert_eq!(half(&b, 0x86), 1, "device output ports");
+        assert_eq!(half(&b, 0x88), 64, "ports in total");
+        assert_eq!(&b[0x8A..0x90], &[0xEE; 6], "nothing past the struct");
+        // The limits are the instance's, not a snapshot of its ports:
+        // asking again answers the same.
+        assert_eq!(run(&mut st, &mut b, GET_RESOURCE_INFO, 0x80, 0), 0);
+        assert_eq!(half(&b, 0x88), 64);
     }
 }
