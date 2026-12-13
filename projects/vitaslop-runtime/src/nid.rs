@@ -814,6 +814,8 @@ pub mod http {
     pub const SET_RESOLVE_RETRY: u32 = 0x9AB5_6EA7;
     pub const SET_REQUEST_CONTENT_LENGTH: u32 = 0x37C3_0C90;
     pub const URI_ESCAPE: u32 = 0x1DA2_A673;
+    /// `sceHttpUriUnescape`: the percent-decoding inverse of [`URI_ESCAPE`].
+    pub const URI_UNESCAPE: u32 = 0x1274_D318;
     pub const ADD_REQUEST_HEADER: u32 = 0x7B51_B122;
     pub const REMOVE_REQUEST_HEADER: u32 = 0x5EB5_F548;
     pub const SEND_REQUEST: u32 = 0x9CA5_8B99;
@@ -3230,6 +3232,7 @@ pub fn name(func_nid: u32) -> &'static str {
         http::SET_RESOLVE_RETRY => "sceHttpSetResolveRetry",
         http::SET_REQUEST_CONTENT_LENGTH => "sceHttpSetRequestContentLength",
         http::URI_ESCAPE => "sceHttpUriEscape",
+        http::URI_UNESCAPE => "sceHttpUriUnescape",
         http::ADD_REQUEST_HEADER => "sceHttpAddRequestHeader",
         http::REMOVE_REQUEST_HEADER => "sceHttpRemoveRequestHeader",
         http::SEND_REQUEST => "sceHttpSendRequest",

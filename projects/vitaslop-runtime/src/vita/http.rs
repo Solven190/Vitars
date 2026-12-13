@@ -325,6 +325,69 @@ pub(super) fn uri_escape(
     }
 }
 
+/// int sceHttpUriUnescape(char *out, unsigned int *require, unsigned int prepare,
+///                        const char *in)
+///
+/// The exact inverse of [`uri_escape`], under the same two-call protocol: every `%XX`
+/// (either hex case) becomes the byte it names - including `%00`, a real embedded zero -
+/// and every other byte is copied through, `+` included, because escape writes a space
+/// as `%20` and a plus as `%2B`, so a plus here is a plus. A stray `%` with no two hex
+/// digits after it is copied through too; what the library does with one is not
+/// published, and copying it keeps escape's own output an exact round trip either way.
+/// `*require` is the decoded length INCLUDING the NUL; with no `out` it is a size
+/// query, and a `prepare` too small leaves `out` untouched and answers the same
+/// OUT_OF_SIZE escape answers.
+#[hostcall]
+pub(super) fn uri_unescape(
+    ctx: &mut GuestCtx,
+    _st: &mut VitaState,
+    out: Ptr,
+    require: Ptr,
+    prepare: u32,
+    input: Ptr,
+) -> i32 {
+    const SCE_HTTP_ERROR_OUT_OF_SIZE: i32 = 0x8043_1104u32 as i32;
+    if input.is_null() {
+        SCE_HTTP_ERROR_INVALID_VALUE
+    } else {
+        // Raw bytes, as in escape: a decoded byte need not be ASCII, or even nonzero.
+        let raw = ctx.read_bytes(input.addr(), 8192);
+        let src = &raw[..raw.iter().position(|&b| b == 0).unwrap_or(raw.len())];
+        let hex = |b: u8| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        };
+        let mut dec = Vec::with_capacity(src.len() + 1);
+        let mut i = 0;
+        while i < src.len() {
+            match (src[i], src.get(i + 1), src.get(i + 2)) {
+                (b'%', Some(&hi), Some(&lo)) if hex(hi).is_some() && hex(lo).is_some() => {
+                    dec.push(hex(hi).unwrap() * 16 + hex(lo).unwrap());
+                    i += 3;
+                }
+                (b, _, _) => {
+                    dec.push(b);
+                    i += 1;
+                }
+            }
+        }
+        dec.push(0);
+        if !require.is_null() {
+            ctx.write_u32(require.addr(), dec.len() as u32);
+        }
+        if out.is_null() {
+            0
+        } else if (prepare as usize) < dec.len() {
+            SCE_HTTP_ERROR_OUT_OF_SIZE
+        } else {
+            ctx.write_bytes(out.addr(), &dec);
+            0
+        }
+    }
+}
+
 /// int sceHttpSetRequestContentLength(int reqId, unsigned long long contentLength)
 ///
 /// A request's body length, which only a send consumes - and offline no send reaches the
@@ -1737,5 +1800,91 @@ mod tests {
             r.call(ssl_get_serial_number, &[0x100, 0x200, 0x204]),
             SCE_SSL_ERROR_NOT_FOUND
         );
+    }
+}
+
+#[cfg(test)]
+mod uri_unescape_tests {
+    use super::*;
+    use crate::SvcOutcome;
+    use crate::host_calls::SliceMemory;
+    use crate::world::DeterministicWorld;
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    /// `sceHttpUriUnescape`, dispatched by its raw NID: the exact inverse of
+    /// the implemented `sceHttpUriEscape`, under the same two-call protocol.
+    #[test]
+    fn uri_unescape_inverts_uri_escape() {
+        const URI_UNESCAPE: u32 = 0x1274_D318;
+        const URI_ESCAPE: u32 = 0x1DA2_A673;
+        let mut st = VitaState::new(0, 0x400, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        // "a%20b%2Fc+d" decodes to "a b/c+d": '+' is a literal plus in a URI,
+        // not a space, because escape writes a space as %20 and a plus as %2B.
+        b[0x100..0x100 + 12].copy_from_slice(b"a%20b%2Fc+d\0");
+        // Size query: no out, the required size includes the NUL.
+        assert_eq!(run(&mut st, &mut b, URI_UNESCAPE, [0, 0x80, 0, 0x100]), 0);
+        assert_eq!(word(&b, 0x80), 8);
+        // A short buffer is refused, left untouched, and still reports the size.
+        b[0x200] = 0xAA;
+        assert_eq!(
+            run(&mut st, &mut b, URI_UNESCAPE, [0x200, 0x80, 7, 0x100]),
+            0x8043_1104u32 as i32
+        );
+        assert_eq!(b[0x200], 0xAA);
+        assert_eq!(word(&b, 0x80), 8);
+        // The full call writes the decoded bytes and their NUL.
+        assert_eq!(
+            run(&mut st, &mut b, URI_UNESCAPE, [0x200, 0x80, 8, 0x100]),
+            0
+        );
+        assert_eq!(&b[0x200..0x208], b"a b/c+d\0");
+        // Lowercase hex decodes too, and %00 is a real embedded zero byte.
+        b[0x100..0x100 + 13].copy_from_slice(b"%2f%41%00%42\0");
+        assert_eq!(
+            run(&mut st, &mut b, URI_UNESCAPE, [0x200, 0x80, 8, 0x100]),
+            0
+        );
+        assert_eq!(word(&b, 0x80), 5);
+        assert_eq!(&b[0x200..0x205], b"/A\0B\0");
+        // A stray '%' with no two hex digits after it is copied through.
+        b[0x100..0x100 + 8].copy_from_slice(b"100%zz%\0");
+        assert_eq!(
+            run(&mut st, &mut b, URI_UNESCAPE, [0x200, 0x80, 16, 0x100]),
+            0
+        );
+        assert_eq!(&b[0x200..0x208], b"100%zz%\0");
+        // No input is the library's invalid-value error, as in escape.
+        assert_eq!(
+            run(&mut st, &mut b, URI_UNESCAPE, [0x200, 0x80, 16, 0]),
+            SCE_HTTP_ERROR_INVALID_VALUE
+        );
+        // Round trip: escape's own output unescapes back to the original.
+        b[0x100..0x100 + 8].copy_from_slice(b"a b/c+d\0");
+        assert_eq!(
+            run(&mut st, &mut b, URI_ESCAPE, [0x200, 0x80, 32, 0x100]),
+            0
+        );
+        assert_eq!(&b[0x200..0x200 + 14], b"a%20b%2Fc%2Bd\0");
+        assert_eq!(
+            run(&mut st, &mut b, URI_UNESCAPE, [0x240, 0x80, 32, 0x200]),
+            0
+        );
+        assert_eq!(&b[0x240..0x248], b"a b/c+d\0");
     }
 }

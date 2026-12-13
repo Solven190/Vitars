@@ -2364,6 +2364,7 @@ fn dispatch_inner(
         http_nid::SET_RESOLVE_RETRY => cont!(http::set_timeout(ctx, st, 4)),
         http_nid::SET_REQUEST_CONTENT_LENGTH => cont!(http::set_request_content_length(ctx, st)),
         http_nid::URI_ESCAPE => cont!(http::uri_escape(ctx, st)),
+        http_nid::URI_UNESCAPE => cont!(http::uri_unescape(ctx, st)),
         http_nid::ADD_REQUEST_HEADER => cont!(http::add_request_header(ctx, st)),
         http_nid::REMOVE_REQUEST_HEADER => cont!(http::remove_request_header(ctx, st)),
         http_nid::SEND_REQUEST => cont!(http::send_request(ctx, st)),
