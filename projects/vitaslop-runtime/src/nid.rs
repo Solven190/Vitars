@@ -2261,6 +2261,9 @@ pub mod iofilemgr {
     pub const IO_RENAME_UNDERSCORE: u32 = 0x4912_F748;
     pub const IO_RMDIR_UNDERSCORE: u32 = 0xFFFB_4D76;
     pub const IO_SYNC_UNDERSCORE: u32 = 0x5DD8_67F7;
+    /// Underscore spelling: `(devname, cmd, arg, opt)`, the opt block
+    /// carrying the arglen, bufp and buflen the sce form takes plainly.
+    pub const IO_DEVCTL_UNDERSCORE: u32 = 0x515A_C017;
 }
 
 /// Synchronization primitives (mutex, semaphore, event flag) and system time.
@@ -3538,6 +3541,7 @@ pub fn name(func_nid: u32) -> &'static str {
         io::IO_RENAME_UNDERSCORE => "_sceIoRename",
         io::IO_RMDIR_UNDERSCORE => "_sceIoRmdir",
         io::IO_SYNC_UNDERSCORE => "_sceIoSync",
+        io::IO_DEVCTL_UNDERSCORE => "_sceIoDevctl",
         io::IO_DCLOSE => "sceIoDclose",
         vo::INIT => "sceVoiceInit",
         vo::END => "sceVoiceEnd",

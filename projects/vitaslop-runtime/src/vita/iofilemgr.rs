@@ -838,9 +838,39 @@ fn classify_ioctl(fd_known: bool) -> IoctlClass {
 /// branch on a false premise, and the failure then surfaces somewhere with no
 /// connection to this call.
 pub(super) fn io_devctl(ctx: &mut GuestCtx, _st: &mut VitaState) -> SvcOutcome {
+    let (arg, arglen, bufp, buflen) = (ctx.arg(2), ctx.arg(3), ctx.arg(4), ctx.arg(5));
+    devctl_impl(ctx, "sceIoDevctl", arg, arglen, bufp, buflen)
+}
+
+/// int _sceIoDevctl(const char *devname, int cmd, const void *arg,
+///                   const SceIoDevctlOpt *opt)
+///
+/// The raw export behind [`io_devctl`]: the required opt block carries
+/// the arglen, bufp and buflen the sce form takes as plain arguments,
+/// and its reserved words are ignored. A null opt block is refused
+/// with `EINVAL`, the same answer an invalid device name gets;
+/// otherwise this is the sce form exactly, unknown-command tier
+/// included.
+pub(super) fn io_devctl_underscore(ctx: &mut GuestCtx, _st: &mut VitaState) -> SvcOutcome {
+    let (arg, opt) = (ctx.arg(2), ctx.arg(3));
+    if opt == 0 {
+        ctx.ret(EINVAL as u32);
+        return SvcOutcome::Continue;
+    }
+    let (arglen, bufp, buflen) = (ctx.read_u32(opt), ctx.read_u32(opt + 4), ctx.read_u32(opt + 8));
+    devctl_impl(ctx, "_sceIoDevctl", arg, arglen, bufp, buflen)
+}
+
+fn devctl_impl(
+    ctx: &mut GuestCtx,
+    name: &str,
+    arg: u32,
+    arglen: u32,
+    bufp: u32,
+    buflen: u32,
+) -> SvcOutcome {
     let dev_ptr = ctx.arg(0);
     let cmd = ctx.arg(1);
-    let (arg, arglen, bufp, buflen) = (ctx.arg(2), ctx.arg(3), ctx.arg(4), ctx.arg(5));
     let dev = (dev_ptr != 0).then(|| read_cstr(ctx, dev_ptr));
     match classify_devctl(dev.as_deref()) {
         DevctlClass::Invalid => {
@@ -852,7 +882,7 @@ pub(super) fn io_devctl(ctx: &mut GuestCtx, _st: &mut VitaState) -> SvcOutcome {
             SvcOutcome::Continue
         }
         DevctlClass::UnknownCommand => SvcOutcome::Fatal(format!(
-            "sceIoDevctl: device {:?} command {cmd:#x} arg {arg:#x} arglen {arglen}              bufp {bufp:#x} buflen {buflen} is not implemented - no user-mode              devctl command set is published, so implement this command against what the              title does with the result (no silent stub)",
+            "{name}: device {:?} command {cmd:#x} arg {arg:#x} arglen {arglen}              bufp {bufp:#x} buflen {buflen} is not implemented - no user-mode              devctl command set is published, so implement this command against what the              title does with the result (no silent stub)",
             dev.as_deref().unwrap_or_default()
         )),
     }
@@ -1024,6 +1054,59 @@ mod tests {
             }
             _ => panic!("a real device with an unknown command must stop the run"),
         }
+    }
+
+    #[test]
+    fn underscore_devctl_unpacks_opt() {
+        // `_sceIoDevctl(devname, cmd, arg, opt)` requires the opt block,
+        // whose arglen/bufp/buflen are the sce form's last three
+        // arguments and whose reserved words are ignored.
+        let mut st = state();
+        let mut mem = vec![0u8; 4096];
+        mem[100..105].copy_from_slice(b"ux0:\0");
+        mem[200..206].copy_from_slice(b"nope0\0");
+        // Opt block at 400: { arglen = 7, bufp = 300, buflen = 44, reserved }.
+        for (off, v) in [(400, 7u32), (404, 300), (408, 44), (412, 0xDEAD_BEEF),
+                         (416, 0xDEAD_BEEF), (420, 0xDEAD_BEEF)] {
+            mem[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let run = |st: &mut VitaState, mem: &mut [u8], dev: u32, opt: u32| {
+            let mut regs = [0u32; 16];
+            regs[..4].copy_from_slice(&[dev, 0x1234, 500, opt]);
+            regs[13] = 2048;
+            let out = with_ctx(&mut regs, mem, |ctx| {
+                super::super::dispatch(0, 0x515A_C017, ctx, st)
+            });
+            (out, regs[0] as i32)
+        };
+        let (out, ret) = run(&mut st, &mut mem, 100, 0);
+        assert!(
+            matches!(out, SvcOutcome::Continue) && ret == EINVAL,
+            "0x515ac017 must dispatch and refuse a null opt, got {ret:#x}"
+        );
+        let (out, ret) = run(&mut st, &mut mem, 0, 400);
+        assert!(matches!(out, SvcOutcome::Continue) && ret == EINVAL);
+        let (out, ret) = run(&mut st, &mut mem, 200, 400);
+        assert!(matches!(out, SvcOutcome::Continue) && ret == ENODEV);
+        // A real device reaches the sce form's unknown-command tier with
+        // the lengths unpacked from the opt block, reserved words unread.
+        let (out, _) = run(&mut st, &mut mem, 100, 400);
+        match out {
+            SvcOutcome::Fatal(msg) => {
+                assert!(
+                    msg.contains("_sceIoDevctl")
+                        && msg.contains("ux0:")
+                        && msg.contains("arg 0x1f4")
+                        && msg.contains("arglen 7")
+                        && msg.contains("bufp 0x12c")
+                        && msg.contains("buflen 44"),
+                    "{msg}"
+                );
+            }
+            _ => panic!("a real device with an unknown command must stop the run"),
+        }
+        // The opt block is read, never written.
+        assert_eq!(mem[412..424], [0xEF, 0xBE, 0xAD, 0xDE].repeat(3)[..]);
     }
 
     #[test]

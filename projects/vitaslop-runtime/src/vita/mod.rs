@@ -2878,6 +2878,7 @@ fn dispatch_inner(
         // Device control: a real per-command dispatch that stops the run on a command
         // it does not implement rather than inventing an answer.
         lk_nid::IO_DEVCTL => iofilemgr::io_devctl(ctx, st),
+        io_nid::IO_DEVCTL_UNDERSCORE => iofilemgr::io_devctl_underscore(ctx, st),
         lk_nid::IO_IOCTL => iofilemgr::io_ioctl(ctx, st),
 
         // --- thread and semaphore introspection, signals, module queries ---------
