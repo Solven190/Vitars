@@ -2175,6 +2175,9 @@ pub mod threadmgr {
     pub const NOTIFY_CALLBACK: u32 = 0xA468_3592;
     pub const CANCEL_CALLBACK: u32 = 0x3074_1EF2;
     pub const GET_CALLBACK_COUNT: u32 = 0x0386_44D5;
+    /// Underscore spelling: `(mutex_id, info, opt)`, the opt block
+    /// carrying the info size to copy to and from the info block.
+    pub const GET_MUTEX_INFO_UNDERSCORE: u32 = 0xE8CC_3DF0;
 }
 
 /// SceVoice: voice chat. NIDs from `db/360/SceVoice.yml`; there is no published header
@@ -4165,6 +4168,7 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::GET_THREAD_INFO => "sceKernelGetThreadInfo",
         lk::GET_SEMA_INFO => "sceKernelGetSemaInfo",
         lk::GET_MUTEX_INFO => "sceKernelGetMutexInfo",
+        tm::GET_MUTEX_INFO_UNDERSCORE => "_sceKernelGetMutexInfo",
         lk::GET_COND_INFO => "sceKernelGetCondInfo",
         lk::GET_TIMER_INFO => "sceKernelGetTimerInfo",
         lk::SET_TIMER_TIME => "sceKernelSetTimerTime",

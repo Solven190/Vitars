@@ -22,6 +22,9 @@ const ERR_MUTEX_FAILED_TO_OWN: u32 = 0x8002_8145;
 const SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID: u32 = 0x8002_8101;
 /// `SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID`: the mutex sibling, from the same error table.
 const SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID: u32 = 0x8002_8141;
+/// `SCE_KERNEL_ERROR_INVALID_ARGUMENT`: a required option block is null or
+/// does not name the full info size.
+const ERR_INVALID_ARGUMENT: u32 = 0x8002_0005;
 /// `SCE_KERNEL_ERROR_MUTEX_LOCK_OVF`: a lock whose count would overflow the
 /// recursion depth. From the same error table.
 const SCE_KERNEL_ERROR_MUTEX_LOCK_OVF: u32 = 0x8002_8143;
@@ -394,6 +397,25 @@ pub(super) fn get_mutex_info(
         }
         _ => SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID as i32,
     }
+}
+
+/// int _sceKernelGetMutexInfo(SceUID mutex_id, SceKernelMutexInfo *info,
+///     const _sceKernelGetMutexInfo_opt *opt)
+///
+/// The underscore spelling of the query above. The published declaration
+/// requires the 0x8-byte opt block, whose `info_size` is the number of
+/// bytes to copy to and from `info` and whose unused word is ignored.
+/// Only the full [`MUTEX_INFO_SIZE`] copy is answered: the partial and
+/// oversized copy semantics are not published, so they are refused with
+/// nothing written rather than guessed, as a null opt block is. A valid
+/// call is the sce form exactly, unknown-id answer included.
+pub(super) fn get_mutex_info_underscore(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let opt = ctx.arg(2);
+    if opt == 0 || ctx.read_u32(opt) != MUTEX_INFO_SIZE {
+        ctx.ret(ERR_INVALID_ARGUMENT);
+        return;
+    }
+    get_mutex_info(ctx, st);
 }
 
 /// int sceKernelWaitSema(SceUID semaid, int signal, unsigned int *timeout)
@@ -4611,5 +4633,98 @@ mod open_sync_tests {
         assert_eq!(&bytes[0x500..0x580], &[0u8; 0x80]);
         assert_eq!(bytes[0x580], 0xA5, "past the state is untouched");
         assert_eq!(run(&mut st, &mut bytes, 0x210C_0046, [0, 0x80, 0]), 0);
+    }
+
+    #[test]
+    fn underscore_get_mutex_info_requires_full_info_size() {
+        // `_sceKernelGetMutexInfo(id, info, opt)` requires the opt block,
+        // whose info_size is the number of bytes to copy to and from info
+        // and whose unused word is ignored; only the full 0x3C-byte info
+        // is answered, exactly as the sce form.
+        const INVALID_ARGUMENT: i32 = 0x8002_0005u32 as i32;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let mut bytes = vec![0xA5u8; 0x4000];
+        bytes[0x100..0x104].copy_from_slice(b"mtx\0");
+        let run = |st: &mut VitaState, bytes: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        let w = |bytes: &[u8], a: usize| u32::from_le_bytes(bytes[a..a + 4].try_into().unwrap());
+        let put = |bytes: &mut [u8], a: usize, v: u32| {
+            bytes[a..a + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        // sceKernelCreateMutex, recursive, init count 1.
+        let id = run(&mut st, &mut bytes, 0xED53_334A, [0x100, 2, 1, 0]);
+        assert!(id > 0, "create mutex {id:#x}");
+        // Opt block at 0x400: { info_size, unused sentinel }.
+        put(&mut bytes, 0x404, 0xDEAD_BEEF);
+        // A null opt block is refused, writing nothing.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xE8CC_3DF0, [id as u32, 0x300, 0, 0]),
+            INVALID_ARGUMENT
+        );
+        assert_eq!(&bytes[0x300..0x33C], &[0xA5u8; 0x3C]);
+        // A partial or oversized info_size is refused, writing nothing.
+        for size in [0x38u32, 0x40] {
+            put(&mut bytes, 0x400, size);
+            assert_eq!(
+                run(
+                    &mut st,
+                    &mut bytes,
+                    0xE8CC_3DF0,
+                    [id as u32, 0x300, 0x400, 0]
+                ),
+                INVALID_ARGUMENT
+            );
+            assert_eq!(&bytes[0x300..0x33C], &[0xA5u8; 0x3C]);
+        }
+        // The full size answers exactly as the sce form.
+        put(&mut bytes, 0x400, 0x3C);
+        assert_eq!(
+            run(
+                &mut st,
+                &mut bytes,
+                0xE8CC_3DF0,
+                [id as u32, 0x300, 0x400, 0]
+            ),
+            0
+        );
+        assert_eq!((w(&bytes, 0x300), w(&bytes, 0x304)), (0x3C, id as u32));
+        assert_eq!(&bytes[0x308..0x30C], b"mtx\0");
+        assert_eq!(
+            (
+                w(&bytes, 0x328),
+                w(&bytes, 0x32C),
+                w(&bytes, 0x330),
+                w(&bytes, 0x334),
+                w(&bytes, 0x338)
+            ),
+            (2, 1, 1, 1, 0),
+            "attr, init, current, owner, waiters"
+        );
+        assert_eq!(bytes[0x33C], 0xA5, "past the info is untouched");
+        assert_eq!(w(&bytes, 0x404), 0xDEAD_BEEF, "unused word untouched");
+        // An unknown id and a null info keep the sce form's answer.
+        put(&mut bytes, 0x300, 0xA5A5_A5A5);
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xE8CC_3DF0, [0x7777, 0x300, 0x400, 0]),
+            SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID as i32
+        );
+        assert_eq!(w(&bytes, 0x300), 0xA5A5_A5A5);
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xE8CC_3DF0, [id as u32, 0, 0x400, 0]),
+            SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID as i32
+        );
     }
 }
