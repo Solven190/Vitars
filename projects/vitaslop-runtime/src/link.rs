@@ -53,7 +53,9 @@ const HOST_VARS_BYTES: u32 = 0x1000;
 ///   flag word it points at, both in the image. Unresolved, the import's sites hold whatever
 ///   the image left there and the engine dereferences it - a sports title trapped at frame 0
 ///   right after that read.
-/// * SceLibKernel `__stack_chk_guard` (library `0xcae9ace6`, variable `0x93b8aa67`): the
+/// * SceLibKernel `__stack_chk_guard` (library `0xcae9ace6`, variable `0x93b8aa67`) and
+///   SceLibSsp `sceLibSspStackChkGuard` (library `0x8fa98ef1`, variable `0x1ea375e6`), the
+///   guard variable beside the SceLibSsp alias of `__stack_chk_fail`: the
 ///   stack-protector canary WORD itself (not a pointer). A function built with the stack
 ///   protector copies it into its frame on entry and compares on exit, calling
 ///   `__stack_chk_fail` on a mismatch. The device picks a value per boot; any non-zero value
@@ -74,6 +76,9 @@ fn host_var_exports(image: &mut [u8], base: u32, var_exports: &mut HashMap<(u32,
         .or_insert(base);
     var_exports
         .entry((0xcae9_ace6, 0x93b8_aa67))
+        .or_insert(base + 8);
+    var_exports
+        .entry((0x8fa9_8ef1, 0x1ea3_75e6))
         .or_insert(base + 8);
 }
 
@@ -1554,5 +1559,23 @@ mod tests {
         assert_eq!(linked.tls_template.1, 0, "seed dropped");
         assert_eq!(linked.tls_template.2, 32, "block size kept");
         assert_eq!(linked.loaded_modules[0].tls_filesz, 0);
+    }
+
+    /// The SceLibSsp guard variable binds to the same canary word as
+    /// `__stack_chk_guard`, so a title importing either spelling reads the
+    /// one steady terminator canary.
+    #[test]
+    fn libssp_guard_binds_to_the_canary_word() {
+        let mut image = vec![0u8; 0x1000];
+        let mut exports = HashMap::new();
+        host_var_exports(&mut image, IMAGE_BASE, &mut exports);
+        let plain = exports[&(0xcae9_ace6, 0x93b8_aa67)];
+        let libssp = exports[&(0x8fa9_8ef1, 0x1ea3_75e6)];
+        assert_eq!(libssp, plain);
+        let off = (plain - IMAGE_BASE) as usize;
+        let word = u32::from_le_bytes(image[off..off + 4].try_into().unwrap());
+        assert_eq!(word, STACK_CHK_GUARD);
+        assert_ne!(word, 0);
+        assert_eq!(word & 0xff, 0);
     }
 }

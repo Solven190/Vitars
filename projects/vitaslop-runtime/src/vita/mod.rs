@@ -377,9 +377,13 @@ include!(concat!(env!("OUT_DIR"), "/dispatch_cont_only.rs"));
 /// (or the calling thread for good), so the instructions after a call to one are never reached
 /// from it. The transpiler stops discovery there, as after a noreturn `svc`, instead of walking
 /// the padding and literals behind the call as code. Kept to calls whose handler can ONLY stop:
-/// `__stack_chk_fail` ([`libkernel::stack_chk_fail`]) is a fatal check by definition.
+/// `__stack_chk_fail` ([`libkernel::stack_chk_fail`]) is a fatal check by definition, and
+/// `sceLibSspStackChkFail` is its SceLibSsp alias, the same entry point.
 pub fn never_returns(func_nid: u32) -> bool {
-    matches!(func_nid, lk_nid::STACK_CHK_FAIL)
+    matches!(
+        func_nid,
+        lk_nid::STACK_CHK_FAIL | lk_nid::LIBSSP_STACK_CHK_FAIL
+    )
 }
 
 /// Whether `func_nid`'s handler can only ever CONTINUE, so the transpiler may route the
@@ -1804,7 +1808,9 @@ fn dispatch_inner(
         lk_nid::CLIB_MEMCPY | lk_nid::CLIB_MEMMOVE | lk_nid::CLIB_MEMCPY_SAFE => {
             cont!(libkernel::clib_memcpy(ctx, st))
         }
-        lk_nid::STACK_CHK_FAIL => libkernel::stack_chk_fail(ctx, st),
+        lk_nid::STACK_CHK_FAIL | lk_nid::LIBSSP_STACK_CHK_FAIL => {
+            libkernel::stack_chk_fail(ctx, st)
+        }
         lk_nid::CLIB_MEMSET => cont!(libkernel::clib_memset(ctx, st)),
         dmac_nid::MEMCPY => cont!(libkernel::dmac_memcpy(ctx, st)),
         dmac_nid::MEMSET => cont!(libkernel::dmac_memset(ctx, st)),

@@ -480,6 +480,8 @@ pub mod libkernel {
     pub const CLIB_MEMCPY_SAFE: u32 = 0x2E3B_02A1;
     /// `__stack_chk_fail`: a stack-protector canary check failed - the guest smashed a frame.
     pub const STACK_CHK_FAIL: u32 = 0x3769_1BF8;
+    /// `sceLibSspStackChkFail`: the SceLibSsp alias of `__stack_chk_fail`, same entry point.
+    pub const LIBSSP_STACK_CHK_FAIL: u32 = 0x39AD_080B;
     pub const CLIB_MEMMOVE: u32 = 0x7367_53C8;
     pub const CLIB_MEMSET: u32 = 0x6329_80D7;
     pub const CLIB_MEMCMP: u32 = 0x9CC2_BFDF;
@@ -2897,6 +2899,7 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::CLIB_MEMCPY => "sceClibMemcpy",
         lk::CLIB_MEMCPY_SAFE => "sceClibMemcpy_safe",
         lk::STACK_CHK_FAIL => "__stack_chk_fail",
+        lk::LIBSSP_STACK_CHK_FAIL => "sceLibSspStackChkFail",
         lk::CLIB_MEMMOVE => "sceClibMemmove",
         lk::CLIB_MEMSET => "sceClibMemset",
         lk::CLIB_MEMCMP => "sceClibMemcmp",

@@ -2301,7 +2301,7 @@ pub(super) fn read_cstr_bytes(ctx: &GuestCtx, addr: u32) -> Vec<u8> {
     bytes[..n].to_vec()
 }
 
-/// void __stack_chk_fail(void)
+/// void __stack_chk_fail(void), and its SceLibSsp alias `sceLibSspStackChkFail`.
 /// A stack-protector epilogue found its frame's canary overwritten: the guest smashed its own
 /// stack (or we corrupted it). The device terminates the process, so the run stops here, naming
 /// the function whose check failed - `lr` is the return address inside it.
@@ -3990,5 +3990,41 @@ mod sblacmgrgameprogram_tests {
         for nid in [0x963F_4A99u32, 0x3C17_A7F7] {
             assert_eq!(run(&mut st, &mut b, nid, 0), 0x800F_0916);
         }
+    }
+}
+
+#[cfg(test)]
+mod libssp_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn libssp_stack_chk_fail_is_the_stack_chk_fail_alias() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[13] = 0x3F0;
+            regs[14] = 0x8100_1235;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            match super::super::dispatch(0, nid, &mut ctx, st) {
+                SvcOutcome::Fatal(msg) => msg,
+                _ => panic!("{nid:#010x} must stop the run, not return"),
+            }
+        };
+        // The SceLibSsp spelling is the same entry point as __stack_chk_fail:
+        // both stop the run with the identical canary report naming lr.
+        let alias = run(&mut st, &mut b, 0x39AD_080B);
+        let plain = run(&mut st, &mut b, 0x3769_1BF8);
+        assert_eq!(alias, plain);
+        assert!(alias.contains("__stack_chk_fail"), "{alias}");
+        assert!(alias.contains("0x81001235"), "{alias}");
+        // Discovery stops after either spelling, as after a noreturn call.
+        assert!(super::super::never_returns(0x39AD_080B));
+        assert!(super::super::never_returns(0x3769_1BF8));
     }
 }
