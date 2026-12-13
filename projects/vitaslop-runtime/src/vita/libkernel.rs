@@ -552,6 +552,29 @@ pub(super) fn sbl_qaf_delete_token_for_user(_st: &mut VitaState) -> i32 {
     0x8001_0058u32 as i32
 }
 
+/// int _sceErrorHistoryGetError(SceUInt32 error_idx,
+///     SceErrorHistoryInfo *info)
+///
+/// One of the ten error-history slots (0 newest, 9 oldest). No error
+/// history exists in this runtime - posting an entry is unhandled, so
+/// no slot can hold one - and FW 3.60 returns an empty slot as a
+/// zero-filled 0x1B0-byte record. A NULL output or an index above 9
+/// answers 0x80010016, and the invalid index still zero-fills a
+/// non-NULL output before answering.
+#[hostcall]
+pub(super) fn error_history_get_error(ctx: &mut GuestCtx, error_idx: u32, info: Ptr) -> i32 {
+    if info.is_null() {
+        0x8001_0016u32 as i32
+    } else {
+        ctx.write_bytes(info.addr(), &[0u8; 0x1B0]);
+        if error_idx > 9 {
+            0x8001_0016u32 as i32
+        } else {
+            0
+        }
+    }
+}
+
 /// `SCE_KERNEL_ERROR_INVALID_ARGUMENT`.
 const SCE_KERNEL_ERROR_INVALID_ARGUMENT: u32 = 0x8002_0005;
 /// `SCE_KERNEL_ERROR_MODULEMGR_NOENT`: no loaded module covers the address.
@@ -4364,5 +4387,62 @@ mod qaf_delete_token_tests {
         assert_eq!(run(&mut b), ALWAYS);
         assert_eq!(run(&mut b), ALWAYS);
         assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod error_history_get_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    /// `_sceErrorHistoryGetError`, dispatched by its raw NID: no error
+    /// history exists in this runtime (posting one is unhandled), so
+    /// every slot is the published empty one - a zero-filled 0x1B0-byte
+    /// record. A NULL output and an index above 9 answer 0x80010016,
+    /// and the invalid index still zero-fills a non-NULL output first.
+    #[test]
+    fn error_history_get_answers_the_empty_record() {
+        const GET_ERROR: u32 = 0xF16D_F981;
+        const INVALID: i32 = 0x8001_0016u32 as i32;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x800];
+        let mut run = |b: &mut [u8], idx: u32, info: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = idx;
+            regs[1] = info;
+            regs[13] = 0x7F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, GET_ERROR, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{GET_ERROR:#010x} must be handled"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut b, 0, 0x100), 0);
+        assert!(
+            b[0x100..0x100 + 0x1B0].iter().all(|&x| x == 0),
+            "empty record"
+        );
+        assert_eq!(b[0x100 + 0x1B0], 0xEE, "nothing past the record");
+        b.iter_mut().for_each(|x| *x = 0xEE);
+        assert_eq!(run(&mut b, 9, 0x100), 0);
+        assert!(
+            b[0x100..0x100 + 0x1B0].iter().all(|&x| x == 0),
+            "oldest slot"
+        );
+        b.iter_mut().for_each(|x| *x = 0xEE);
+        assert_eq!(run(&mut b, 10, 0x100), INVALID);
+        assert!(
+            b[0x100..0x100 + 0x1B0].iter().all(|&x| x == 0),
+            "invalid index still zero-fills"
+        );
+        b.iter_mut().for_each(|x| *x = 0xEE);
+        assert_eq!(run(&mut b, 0, 0), INVALID);
+        assert!(b.iter().all(|&x| x == 0xEE), "NULL writes nothing");
     }
 }
