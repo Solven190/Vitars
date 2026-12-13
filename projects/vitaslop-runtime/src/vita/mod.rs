@@ -3147,6 +3147,8 @@ fn dispatch_inner(
         | ngs_nid::VOICE_DEF_GET_TEMPLATE1
         | ngs_nid::VOICE_DEF_GET_ATRAC9_VOICE
         | ngs_nid::VOICE_DEF_GET_SAS_EMU_VOICE
+        | ngs_nid::VOICE_DEF_GET_PAUSER_BUSS
+        | ngs_nid::VOICE_DEF_GET_PITCH_SHIFT_BUSS
         | ngs_nid::VOICE_DEF_GET_ENVELOPE_BUSS => {
             // One blob per definition, keyed by the NID this call arrived on - the pointer
             // is the only thing a rack description says about what it is made of.

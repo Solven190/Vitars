@@ -1734,6 +1734,54 @@ mod lock_params_tests {
         assert!(h.st.audio_state.at9.counted_without_source(source));
     }
 
+    /// `sceNgsVoiceDefGetPauserBuss` and `sceNgsVoiceDefGetPitchShiftBuss`,
+    /// dispatched by raw NID: the last two published voice-definition
+    /// getters. Each hands back its own stable nonzero definition pointer,
+    /// distinct from the other and from a sibling buss, and a rack built
+    /// from either is recognised as a buss rack like every other buss.
+    #[test]
+    fn pauser_and_pitch_shift_buss_definitions_are_distinct_and_stable() {
+        const PAUSER: u32 = 0x2144_85D6;
+        const PITCH_SHIFT: u32 = 0xFBE5_15D4;
+        const MIXER: u32 = 0xE0AC_8776;
+        let mut h = Harness::new();
+        let get = |h: &mut Harness, nid: u32| {
+            h.regs = [0; REG_COUNT];
+            h.regs[13] = 0x700;
+            let mut mem = SliceMemory(&mut h.mem);
+            let mut ctx = GuestCtx::new(&mut h.regs, &mut h.vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, &mut h.st);
+            assert!(
+                matches!(out, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            h.regs[0]
+        };
+        let pauser = get(&mut h, PAUSER);
+        let pitch = get(&mut h, PITCH_SHIFT);
+        let mixer = get(&mut h, MIXER);
+        assert!(pauser != 0 && pitch != 0 && mixer != 0);
+        assert_ne!(pauser, pitch);
+        assert_ne!(pauser, mixer);
+        assert_ne!(pitch, mixer);
+        // The same getter hands back the same definition every time.
+        assert_eq!(get(&mut h, PAUSER), pauser);
+        assert_eq!(get(&mut h, PITCH_SHIFT), pitch);
+        // A rack described with either definition is a buss rack, so its
+        // voice played before routing is not a sound without a source.
+        let (desc, handle, out) = (0x3000u32, 0x3100u32, 0x3200u32);
+        for def in [pauser, pitch] {
+            h.write_u32(desc, def);
+            h.write_u32(desc + 4, 1);
+            h.call(rack_init, [0, 0, desc, handle]);
+            let rack = h.read_u32(handle);
+            h.call(rack_get_voice_handle, [rack, 0, out, 0]);
+            let voice = h.read_u32(out);
+            h.call(voice_play, [voice, 0, 0, 0]);
+            assert!(!h.st.audio_state.at9.counted_without_source(voice));
+        }
+    }
+
     /// The PCM player's params descriptor id and the fields a raw-s16 source needs.
     const PCM_PLAYER_ID: u32 = 0x0101_5ce6;
 

@@ -2594,6 +2594,10 @@ pub mod ngs {
     /// The envelope buss (vita-headers SceNgsUser 3.60). First imported by a 2012 open-world
     /// title.
     pub const VOICE_DEF_GET_ENVELOPE_BUSS: u32 = 0xF6B6_8C31;
+    /// The pauser and pitch-shift busses (vita-headers SceNgsUser 3.60):
+    /// definition getters like the ones above, and the last two published.
+    pub const VOICE_DEF_GET_PAUSER_BUSS: u32 = 0x2144_85D6;
+    pub const VOICE_DEF_GET_PITCH_SHIFT_BUSS: u32 = 0xFBE5_15D4;
     /// `SceInt32 sceNgsSystemSetParamErrorCallback(SceNgsHSynSystem, SceNgsParamsErrorCallbackFunc)`
     /// (vita-headers `ngs_internal.h`, SceNgsUser 3.60): the callback a parameter block that
     /// fails validation is reported to.
@@ -3958,6 +3962,8 @@ pub fn name(func_nid: u32) -> &'static str {
         ng::VOICE_DEF_GET_ATRAC9_VOICE => "sceNgsVoiceDefGetAtrac9Voice",
         ng::VOICE_DEF_GET_SAS_EMU_VOICE => "sceNgsVoiceDefGetSasEmuVoice",
         ng::VOICE_DEF_GET_ENVELOPE_BUSS => "sceNgsVoiceDefGetEnvelopeBuss",
+        ng::VOICE_DEF_GET_PAUSER_BUSS => "sceNgsVoiceDefGetPauserBuss",
+        ng::VOICE_DEF_GET_PITCH_SHIFT_BUSS => "sceNgsVoiceDefGetPitchShiftBuss",
         ng::SYSTEM_SET_PARAM_ERROR_CALLBACK => "sceNgsSystemSetParamErrorCallback",
         ng::VOICE_SET_PARAMS_BLOCK => "sceNgsVoiceSetParamsBlock",
         ng::VOICE_PATCH_SET_VOLUME => "sceNgsVoicePatchSetVolume",
