@@ -3179,6 +3179,21 @@ fn dispatch_inner(
         sv_nid::SYSMODULE_IS_LOADED => cont!(services::sysmodule::sysmodule_is_loaded(ctx, st)),
         sv_nid::SYSMODULE_LOAD_MODULE => cont!(services::sysmodule::sysmodule_load_module(ctx, st)),
         sv_nid::SYSMODULE_UNLOAD_MODULE => cont!(services::sysmodule::sysmodule_unload_module(ctx, st)),
+        sv_nid::SYSMODULE_IS_LOADED_INTERNAL => {
+            cont!(services::sysmodule::sysmodule_is_loaded_internal(ctx, st))
+        }
+        sv_nid::SYSMODULE_LOAD_MODULE_INTERNAL => {
+            cont!(services::sysmodule::sysmodule_load_module_internal(ctx, st))
+        }
+        sv_nid::SYSMODULE_LOAD_MODULE_INTERNAL_WITH_ARG => {
+            cont!(services::sysmodule::sysmodule_load_module_internal_with_arg(ctx, st))
+        }
+        sv_nid::SYSMODULE_UNLOAD_MODULE_INTERNAL => {
+            cont!(services::sysmodule::sysmodule_unload_module_internal(ctx, st))
+        }
+        sv_nid::SYSMODULE_UNLOAD_MODULE_INTERNAL_WITH_ARG => {
+            cont!(services::sysmodule::sysmodule_unload_module_internal_with_arg(ctx, st))
+        }
         sv_nid::NET_CTL_INET_GET_STATE => cont!(services::netctl::netctl_inet_get_state(ctx, st)),
         sv_nid::NET_CTL_INET_GET_INFO => cont!(services::netctl::netctl_inet_get_info(ctx, st)),
         sv_nid::NET_CTL_INET_REGISTER_CALLBACK => cont!(services::netctl::netctl_register_callback(ctx, st)),

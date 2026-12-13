@@ -1149,8 +1149,14 @@ pub mod processmgr {
 /// serviced as "initialized but offline": init succeeds, connection state reads as
 /// disconnected, and callback registration succeeds without ever firing.
 pub mod services {
-    // SceSysmodule.
+    // SceSysmodule, public and internal modules alike: already linked in
+    // off-console, so load/unload/is-loaded share one lifecycle.
     pub const SYSMODULE_IS_LOADED: u32 = 0x5309_9B7A;
+    pub const SYSMODULE_IS_LOADED_INTERNAL: u32 = 0x09A4_AF1D;
+    pub const SYSMODULE_LOAD_MODULE_INTERNAL: u32 = 0x2399_BF45;
+    pub const SYSMODULE_LOAD_MODULE_INTERNAL_WITH_ARG: u32 = 0xC3C2_6339;
+    pub const SYSMODULE_UNLOAD_MODULE_INTERNAL: u32 = 0xFF20_6B19;
+    pub const SYSMODULE_UNLOAD_MODULE_INTERNAL_WITH_ARG: u32 = 0xA2F4_0C4C;
     // SceNet / SceNetCtl.
     pub const NET_INIT: u32 = 0xEB03_E265;
     pub const NET_CTL_INIT: u32 = 0x495C_A1DB;
@@ -2952,6 +2958,11 @@ pub fn name(func_nid: u32) -> &'static str {
         pm::LIBC_CLOCK => "sceKernelLibcClock",
         tm::GET_PROCESS_ID => "sceKernelGetProcessId",
         sv::SYSMODULE_IS_LOADED => "sceSysmoduleIsLoaded",
+        sv::SYSMODULE_IS_LOADED_INTERNAL => "sceSysmoduleIsLoadedInternal",
+        sv::SYSMODULE_LOAD_MODULE_INTERNAL => "sceSysmoduleLoadModuleInternal",
+        sv::SYSMODULE_LOAD_MODULE_INTERNAL_WITH_ARG => "sceSysmoduleLoadModuleInternalWithArg",
+        sv::SYSMODULE_UNLOAD_MODULE_INTERNAL => "sceSysmoduleUnloadModuleInternal",
+        sv::SYSMODULE_UNLOAD_MODULE_INTERNAL_WITH_ARG => "sceSysmoduleUnloadModuleInternalWithArg",
         sv::NET_INIT => "sceNetInit",
         sv::NET_GET_MAC_ADDRESS => "sceNetGetMacAddress",
         sv::NET_CTL_INIT => "sceNetCtlInit",
