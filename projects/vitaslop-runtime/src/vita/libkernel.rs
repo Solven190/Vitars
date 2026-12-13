@@ -575,6 +575,24 @@ pub(super) fn error_history_get_error(ctx: &mut GuestCtx, error_idx: u32, info: 
     }
 }
 
+/// int _sceErrorHistoryUpdateSequenceInfo(
+///     const SceErrorSequenceInfo *info, int zero)
+///
+/// Update the flags of the error-history entry matched by sequence_id
+/// and time. No error history exists in this runtime - posting an
+/// entry is unhandled, so no entry can match - and FW 3.60 answers
+/// 0x80010016 for a NULL record, a nonzero reserved argument, and no
+/// matching entry alike, so every call answers that code and nothing
+/// is read or written.
+#[hostcall]
+pub(super) fn error_history_update_sequence_info(
+    _st: &mut VitaState,
+    _info: Ptr,
+    _zero: i32,
+) -> i32 {
+    0x8001_0016u32 as i32
+}
+
 /// `SCE_KERNEL_ERROR_INVALID_ARGUMENT`.
 const SCE_KERNEL_ERROR_INVALID_ARGUMENT: u32 = 0x8002_0005;
 /// `SCE_KERNEL_ERROR_MODULEMGR_NOENT`: no loaded module covers the address.
@@ -4444,5 +4462,60 @@ mod error_history_get_tests {
         b.iter_mut().for_each(|x| *x = 0xEE);
         assert_eq!(run(&mut b, 0, 0), INVALID);
         assert!(b.iter().all(|&x| x == 0xEE), "NULL writes nothing");
+    }
+}
+
+#[cfg(test)]
+mod error_history_update_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    /// `_sceErrorHistoryUpdateSequenceInfo`, dispatched by its raw NID:
+    /// no error history exists in this runtime (posting one is
+    /// unhandled), so no entry can match the sequence record and every
+    /// call answers the published 0x80010016 - a readable record with
+    /// the reserved argument 0 (no matching entry), a nonzero reserved
+    /// argument, and a NULL record alike - writing nothing.
+    #[test]
+    fn error_history_update_never_finds_an_entry() {
+        const UPDATE_SEQUENCE: u32 = 0x6FBE_4BDC;
+        const INVALID: i32 = 0x8001_0016u32 as i32;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        // A readable 0x20-byte SceErrorSequenceInfo: sequence_id 7,
+        // flags 1, time at offset 8.
+        b[0x100] = 7;
+        b[0x101] = 1;
+        b[0x108..0x110].copy_from_slice(&0x0123_4567_89AB_CDEFu64.to_le_bytes());
+        let before = b.clone();
+        let mut run = |b: &mut [u8], info: u32, zero: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = info;
+            regs[1] = zero;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, UPDATE_SEQUENCE, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{UPDATE_SEQUENCE:#010x} must be handled"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut b, 0x100, 0), INVALID, "no matching entry");
+        assert_eq!(run(&mut b, 0x100, 1), INVALID, "reserved must be 0");
+        assert_eq!(run(&mut b, 0x100, u32::MAX), INVALID);
+        assert_eq!(run(&mut b, 0, 0), INVALID, "NULL record");
+        assert_eq!(run(&mut b, 0, 1), INVALID);
+        // A different sequence_id and time match nothing either.
+        b[0x100] = 0;
+        b[0x108..0x110].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(run(&mut b, 0x100, 0), INVALID);
+        b[0x100] = 7;
+        b[0x108..0x110].copy_from_slice(&0x0123_4567_89AB_CDEFu64.to_le_bytes());
+        assert_eq!(b, before, "nothing is written");
     }
 }

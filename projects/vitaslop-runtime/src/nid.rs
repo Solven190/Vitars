@@ -1292,6 +1292,8 @@ pub mod services {
     pub const SBL_QAF_DELETE_TOKEN_FOR_USER: u32 = 0xD542_583F;
     /// _sceErrorHistoryGetError: one error-history slot, empty here.
     pub const ERROR_HISTORY_GET_ERROR: u32 = 0xF16D_F981;
+    /// _sceErrorHistoryUpdateSequenceInfo: no entry here to update.
+    pub const ERROR_HISTORY_UPDATE_SEQUENCE_INFO: u32 = 0x6FBE_4BDC;
     // SceAppUtil: app utility init + system parameters (language, button assign, ...).
     pub const APPUTIL_INIT: u32 = 0xDAFF_E671;
     pub const APPUTIL_SYSTEM_PARAM_GET_INT: u32 = 0x5DFB_9CA0;
@@ -3478,6 +3480,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::ULOBJ_REGISTER_PROTOCOL_REVISION => "_sceUlobjMgrRegisterLibultProtocolRevision",
         sv::SBL_QAF_DELETE_TOKEN_FOR_USER => "sceSblQafManagerDeleteQafTokenForUser",
         sv::ERROR_HISTORY_GET_ERROR => "_sceErrorHistoryGetError",
+        sv::ERROR_HISTORY_UPDATE_SEQUENCE_INFO => "_sceErrorHistoryUpdateSequenceInfo",
         sv::APPUTIL_INIT => "sceAppUtilInit",
         sv::APPUTIL_SYSTEM_PARAM_GET_INT => "sceAppUtilSystemParamGetInt",
         sv::APPUTIL_APP_PARAM_GET_INT => "sceAppUtilAppParamGetInt",
