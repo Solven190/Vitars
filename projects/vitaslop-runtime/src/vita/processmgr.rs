@@ -195,6 +195,15 @@ pub(super) fn call_abort_handler(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcO
     SvcOutcome::Fatal(message)
 }
 
+/// SceBool sceKernelIsGameBudget(void): 1 - the modelled process is a
+/// retail game on the built-in full-game budget, the same process
+/// `sceAppMgrIsGameProgram` answers yes for and the budget info reports
+/// with the game app mode.
+#[hostcall]
+pub(super) fn is_game_budget(_st: &mut VitaState) -> u32 {
+    1
+}
+
 /// clock_t sceKernelLibcClock(void)
 /// CPU time consumed by the process in CLOCKS_PER_SEC (1 MHz on the Vita's newlib) -
 /// the virtual monotonic clock is the faithful stand-in. A title polls this every
@@ -202,4 +211,47 @@ pub(super) fn call_abort_handler(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcO
 #[hostcall]
 pub(super) fn libc_clock(st: &mut VitaState) -> u32 {
     st.guest_mono_us() as u32
+}
+
+#[cfg(test)]
+mod is_game_budget_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    /// `sceKernelIsGameBudget`, dispatched by its raw NID: the modelled
+    /// process is a retail game on the full-game budget, so the answer is
+    /// yes, agreeing with the game-program query and the budget info's
+    /// game app mode.
+    #[test]
+    fn game_budget_is_the_modelled_budget() {
+        const IS_GAME_BUDGET: u32 = 0xCE0F_02F0;
+        const APP_MGR_IS_GAME_PROGRAM: u32 = 0xFFF8_F7F0;
+        const APP_MGR_GET_BUDGET_INFO: u32 = 0x5F00_F261;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, arg0: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = arg0;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut st, &mut b, IS_GAME_BUDGET, 0), 1);
+        assert_eq!(run(&mut st, &mut b, IS_GAME_BUDGET, 0), 1);
+        // The same process the game-program query describes.
+        assert_eq!(run(&mut st, &mut b, APP_MGR_IS_GAME_PROGRAM, 0), 1);
+        // And the budget info reports the game app mode for it.
+        assert_eq!(run(&mut st, &mut b, APP_MGR_GET_BUDGET_INFO, 0x100), 0);
+        let app_mode = u32::from_le_bytes(b[0x104..0x108].try_into().unwrap());
+        assert_eq!(app_mode, 1);
+    }
 }
