@@ -2565,7 +2565,9 @@ fn dispatch_inner(
         gxm_nid::FRAGMENT_PROGRAM_GET_PROGRAM => cont!(gxm::fragment_program_get_program(ctx, st)),
         gxm_nid::BEGIN_SCENE => cont!(gxm::begin_scene(ctx, st)),
         gxm_nid::BEGIN_SCENE_EX => cont!(gxm::begin_scene_ex(ctx, st)),
-        gxm_nid::MID_SCENE_FLUSH => cont!(gxm::mid_scene_flush(ctx, st)),
+        gxm_nid::MID_SCENE_FLUSH | gxm_nid::MID_SCENE_FLUSH_UNDERSCORE => {
+            cont!(gxm::mid_scene_flush(ctx, st))
+        }
         gxm_nid::END_SCENE => gxm::end_scene(ctx, st),
         gxm_nid::SET_VERTEX_PROGRAM => cont!(gxm::set_vertex_program(ctx, st)),
         gxm_nid::RESERVE_VERTEX_DEFAULT_UNIFORM_BUFFER => cont!(gxm::reserve_vertex_uniforms(ctx, st)),
@@ -2889,7 +2891,9 @@ fn dispatch_inner(
         tm_nid::SEND_SIGNAL => cont!(libkernel::send_signal(ctx, st)),
         lk_nid::WAIT_SIGNAL => libkernel::wait_signal(ctx, st),
         lk_nid::GET_PROCESS_TIME_LOW => cont!(libkernel::get_process_time_low(ctx, st)),
-        lk_nid::GET_OPEN_PS_ID => cont!(libkernel::get_open_ps_id(ctx, st)),
+        lk_nid::GET_OPEN_PS_ID | lk_nid::GET_OPEN_PS_ID_UNDERSCORE => {
+            cont!(libkernel::get_open_ps_id(ctx, st))
+        }
         lk_nid::GET_MODULE_INFO_BY_ADDR => cont!(libkernel::get_module_info_by_addr(ctx, st)),
         // No kernel-module loader exists, so loading a module always fails.
         lk_nid::LOAD_START_MODULE => cont!(libkernel::load_start_module(ctx, st)),

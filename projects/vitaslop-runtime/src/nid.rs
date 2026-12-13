@@ -363,6 +363,8 @@ pub mod gxm {
     pub const BEGIN_SCENE_EX: u32 = 0x4709_CF5A;
     /// `sceGxmMidSceneFlush` - see `vita::gxm::mid_scene_flush`.
     pub const MID_SCENE_FLUSH: u32 = 0x2B5C_0444;
+    /// `_sceGxmMidSceneFlush`, same signature as the sce form.
+    pub const MID_SCENE_FLUSH_UNDERSCORE: u32 = 0x51FE_0899;
     /// `sceGxmTransferFill` - see `vita::gxm::transfer_fill`.
     pub const TRANSFER_FILL: u32 = 0x69DD_FF5E;
     /// `sceGxmProgramIsNativeColorUsed` - see `vita::gxm::program_is_native_color_used`.
@@ -570,6 +572,8 @@ pub mod libkernel {
     // Process/module queries.
     pub const GET_PROCESS_TIME_LOW: u32 = 0xE9F9_73B1;
     pub const GET_OPEN_PS_ID: u32 = 0x261E_2C34;
+    /// `_sceKernelGetOpenPsId`, same 16-byte id pointer as the sce form.
+    pub const GET_OPEN_PS_ID_UNDERSCORE: u32 = 0x6E28_3E2E;
     pub const GET_MODULE_INFO_BY_ADDR: u32 = 0xD11A_5103;
     /// `sceKernelLoadStartModule`: load a module file and start it. This engine has
     /// no kernel-module loader, so it always fails (see `vita::libkernel`).
@@ -4130,6 +4134,7 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::WAIT_THREAD_END_CB => "sceKernelWaitThreadEndCB",
         lk::GET_PROCESS_TIME_LOW => "sceKernelGetProcessTimeLow",
         lk::GET_OPEN_PS_ID => "sceKernelGetOpenPsId",
+        lk::GET_OPEN_PS_ID_UNDERSCORE => "_sceKernelGetOpenPsId",
         lk::GET_MODULE_INFO_BY_ADDR => "sceKernelGetModuleInfoByAddr",
         lk::LOAD_START_MODULE => "sceKernelLoadStartModule",
         lk::CALL_MODULE_EXIT => "sceKernelCallModuleExit",
@@ -4368,6 +4373,7 @@ pub fn name(func_nid: u32) -> &'static str {
             "sceSystemGestureUpdateTouchRecognizerRectangle"
         }
         g::MID_SCENE_FLUSH => "sceGxmMidSceneFlush",
+        g::MID_SCENE_FLUSH_UNDERSCORE => "_sceGxmMidSceneFlush",
         g::BEGIN_SCENE_EX => "sceGxmBeginSceneEx",
         g::TRANSFER_FILL => "sceGxmTransferFill",
         g::PROGRAM_IS_NATIVE_COLOR_USED => "sceGxmProgramIsNativeColorUsed",

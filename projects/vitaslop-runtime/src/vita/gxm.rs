@@ -9057,6 +9057,21 @@ mod scene_ex_fill_native_tests {
             ctx.regs[0]
         }
 
+        fn dispatch(&mut self, nid: u32, args: &[u32]) -> u32 {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..args.len()].copy_from_slice(args);
+            regs[SP] = STACK;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(&mut self.bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, &mut self.st);
+            assert!(
+                matches!(out, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        }
+
         fn word(&self, a: u32) -> u32 {
             u32::from_le_bytes(self.bytes[a as usize..a as usize + 4].try_into().unwrap())
         }
@@ -9180,5 +9195,31 @@ mod scene_ex_fill_native_tests {
         assert_eq!(second.zls_control & DS_FORCE_LOAD_MASK, DS_FORCE_LOAD_MASK);
         assert_eq!(second.depth_addr, 0x300);
         assert_eq!(scenes[1].target_extent, Some((64, 32)));
+    }
+
+    #[test]
+    fn underscore_flush_and_open_ps_id_dispatch_like_sce_forms() {
+        // Underscore flush/open-ps-id exports: same signatures as the sce forms.
+        let mut r = Rig::new();
+        r.set_word(NOTE, NOTE_WORD);
+        r.set_word(NOTE + 4, 7);
+        assert_eq!(
+            r.dispatch(0x51FE_0899, &[0, 0, 0, NOTE]),
+            SCE_GXM_ERROR_NOT_WITHIN_SCENE as u32,
+            "_sceGxmMidSceneFlush outside a scene"
+        );
+        assert_eq!(r.word(NOTE_WORD), 0, "no scene, no signal");
+        r.call(|c, s| s.begin_scene(c, None, None, 0, Some((64, 32))), &[]);
+        assert_eq!(r.dispatch(0x51FE_0899, &[0, 0, 0, NOTE]), 0);
+        assert_eq!(r.word(NOTE_WORD), 7, "the notification fired");
+        assert!(r.st.scene_open(), "the scene carries on");
+        // _sceKernelGetOpenPsId writes the same 16 bytes as the sce form.
+        r.bytes[0x200..0x230].fill(0xA5);
+        assert_eq!(r.dispatch(0x6E28_3E2E, &[0x200]), 0);
+        assert_eq!(r.dispatch(0x261E_2C34, &[0x210]), 0);
+        assert_eq!(r.bytes[0x200..0x210], r.bytes[0x210..0x220]);
+        assert_ne!(r.bytes[0x200..0x210], [0u8; 16], "not all zero");
+        assert_eq!(r.bytes[0x220], 0xA5, "past the id is untouched");
+        assert_eq!(r.dispatch(0x6E28_3E2E, &[0]), 0x8002_0005);
     }
 }
