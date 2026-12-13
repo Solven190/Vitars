@@ -123,6 +123,16 @@ pub(super) fn in_release_port(_ctx: &mut GuestCtx, st: &mut VitaState, port: i32
 }
 
 /// int sceAudioInInput(int port, void *destPtr)
+/// int sceAudioInInputWithInputDeviceState(int port, void *dest_ptr,
+///                                         int *input_device_state)
+///
+/// The second form additionally reports a temporary input-route change, but
+/// only on a port with device-state reporting enabled, such as the camera
+/// profile; for other profiles FW 3.60 does not access the state pointer.
+/// No camera port can exist here - [`open_port`] accepts only the voice, raw
+/// and diagnostic profiles - so on every port this run can open the second
+/// form is exactly the first, state pointer untouched, and both share this
+/// handler so they cannot drift.
 ///
 /// Fill one grain and block for its duration. The buffer is S16 MONO - the one input
 /// format the API defines (`SCE_AUDIO_IN_PARAM_FORMAT_S16_MONO`) - so a grain is
@@ -359,6 +369,68 @@ mod tests {
         assert_eq!(
             run(&mut mem, 0x39B5_0DC1, [14, 256, 16_000, 0]),
             0x8026_0104u32 as i32
+        );
+    }
+
+    #[test]
+    fn input_with_device_state_captures_without_writing_state() {
+        // sceAudioInInputWithInputDeviceState, dispatched by raw NID: on a
+        // port without device-state reporting it captures exactly as
+        // sceAudioInInput does and does not access the state pointer, so a
+        // sentinel there survives and even a null state pointer succeeds.
+        let mut st = VitaState::new(0, 64, Box::new(DeterministicWorld::default()));
+        let mut mem = vec![0u8; 4096];
+        let mut run = |mem: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; 16];
+            regs[..4].copy_from_slice(&args);
+            regs[13] = 0xF00;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut slice = SliceMemory(mem);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            ctx.regs[0] as i32
+        };
+        // sceAudioInOpenPort(VOICE, 256, 16000, 0).
+        let port = run(&mut mem, 0x39B5_0DC1, [0, 256, 16_000, 0]);
+        assert!(port > 0);
+        // One grain of silence lands in the destination; the state word
+        // beside it keeps its sentinel.
+        mem[0x400..0x400 + 512].fill(0xFF);
+        mem[0x800..0x804].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        assert_eq!(
+            run(&mut mem, 0x343E_8251, [port as u32, 0x400, 0x800, 0]),
+            0
+        );
+        assert!(mem[0x400..0x400 + 512].iter().all(|&b| b == 0));
+        assert_eq!(
+            u32::from_le_bytes(mem[0x800..0x804].try_into().unwrap()),
+            0x1122_3344
+        );
+        // The state pointer is not accessed, so null is accepted too.
+        mem[0x400..0x400 + 512].fill(0xFF);
+        assert_eq!(run(&mut mem, 0x343E_8251, [port as u32, 0x400, 0, 0]), 0);
+        assert!(mem[0x400..0x400 + 512].iter().all(|&b| b == 0));
+        // The plain capture form still answers on the same port.
+        assert_eq!(run(&mut mem, 0x638A_DD2D, [port as u32, 0x400, 0, 0]), 0);
+        // A port that is not open and a null destination are refused with
+        // the same errors the plain capture form gives.
+        assert_eq!(
+            run(&mut mem, 0x343E_8251, [0x7FFF, 0x400, 0x800, 0]),
+            0x8026_0101u32 as i32
+        );
+        assert_eq!(
+            run(&mut mem, 0x343E_8251, [port as u32, 0, 0x800, 0]),
+            0x8026_0105u32 as i32
+        );
+        // And so is a released port.
+        assert_eq!(run(&mut mem, 0x3A61_B8C4, [port as u32, 0, 0, 0]), 0);
+        assert_eq!(
+            run(&mut mem, 0x343E_8251, [port as u32, 0x400, 0x800, 0]),
+            0x8026_0101u32 as i32
         );
     }
 }

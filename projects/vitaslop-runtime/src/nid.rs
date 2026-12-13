@@ -1077,6 +1077,8 @@ pub mod audioin {
     pub const OPEN_PORT_FOR_DIAG: u32 = 0xC696_2E84;
     pub const RELEASE_PORT: u32 = 0x3A61_B8C4;
     pub const INPUT: u32 = 0x638A_DD2D;
+    /// Capture with input-device-state reporting (`psp2/audioin.h`).
+    pub const INPUT_WITH_INPUT_DEVICE_STATE: u32 = 0x343E_8251;
     pub const GET_ADOPT: u32 = 0x566A_C433;
     pub const GET_STATUS: u32 = 0x2F94_0377;
     pub const GET_MIC_GAIN: u32 = 0x8611_8097;
@@ -3082,6 +3084,7 @@ pub fn name(func_nid: u32) -> &'static str {
         audioin::OPEN_PORT_FOR_DIAG => "sceAudioInOpenPortForDiag",
         audioin::RELEASE_PORT => "sceAudioInReleasePort",
         audioin::INPUT => "sceAudioInInput",
+        audioin::INPUT_WITH_INPUT_DEVICE_STATE => "sceAudioInInputWithInputDeviceState",
         audioin::GET_ADOPT => "sceAudioInGetAdopt",
         audioin::GET_STATUS => "sceAudioInGetStatus",
         audioin::GET_MIC_GAIN => "sceAudioInGetMicGain",

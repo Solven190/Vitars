@@ -2131,7 +2131,9 @@ fn dispatch_inner(
         audioin_nid::OPEN_PORT => cont!(audioin::in_open_port(ctx, st)),
         audioin_nid::OPEN_PORT_FOR_DIAG => cont!(audioin::in_open_port_for_diag(ctx, st)),
         audioin_nid::RELEASE_PORT => cont!(audioin::in_release_port(ctx, st)),
-        audioin_nid::INPUT => audioin::in_input(ctx, st),
+        audioin_nid::INPUT | audioin_nid::INPUT_WITH_INPUT_DEVICE_STATE => {
+            audioin::in_input(ctx, st)
+        }
         audioin_nid::GET_ADOPT => cont!(audioin::in_get_adopt(ctx, st)),
         audioin_nid::GET_STATUS => audioin::in_get_status(ctx, st),
         audioin_nid::GET_MIC_GAIN => cont!(audioin::in_get_mic_gain(ctx, st)),
