@@ -191,6 +191,9 @@ struct AudioInPort {
     ty: i32,
     grain: u32,
     freq: u32,
+    /// The value `sceAudioInSetMicGain` stores for this port: the low 16 bits
+    /// of what it was handed, starting at 0x1060. Nothing else reads it.
+    mic_gain: i16,
 }
 
 impl AudioState {
@@ -205,6 +208,7 @@ impl AudioState {
             ty,
             grain,
             freq,
+            mic_gain: 0x1060,
         });
         port
     }
@@ -222,6 +226,27 @@ impl AudioState {
             .iter()
             .find(|p| p.port == port)
             .map(|p| (p.grain, p.freq))
+    }
+
+    /// The mic-gain value stored for an open input port, sign-extended
+    /// (`sceAudioInGetMicGain`).
+    pub(crate) fn in_mic_gain(&self, port: i32) -> Option<i32> {
+        self.in_ports
+            .iter()
+            .find(|p| p.port == port)
+            .map(|p| i32::from(p.mic_gain))
+    }
+
+    /// Store the low 16 bits of `gain` for an open input port
+    /// (`sceAudioInSetMicGain`); false if the port is not open.
+    pub(crate) fn in_set_mic_gain(&mut self, port: i32, gain: i32) -> bool {
+        match self.in_ports.iter_mut().find(|p| p.port == port) {
+            Some(p) => {
+                p.mic_gain = gain as i16;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Whether a port of `ty` is open (`sceAudioInGetAdopt`).

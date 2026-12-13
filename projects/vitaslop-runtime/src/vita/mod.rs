@@ -2129,6 +2129,8 @@ fn dispatch_inner(
         audioin_nid::INPUT => audioin::in_input(ctx, st),
         audioin_nid::GET_ADOPT => cont!(audioin::in_get_adopt(ctx, st)),
         audioin_nid::GET_STATUS => audioin::in_get_status(ctx, st),
+        audioin_nid::GET_MIC_GAIN => cont!(audioin::in_get_mic_gain(ctx, st)),
+        audioin_nid::SET_MIC_GAIN => cont!(audioin::in_set_mic_gain(ctx, st)),
 
         // --- SceLiveAreaUtil: the gate the title's own package declares. -----------
         livearea_nid::GET_FRAME_REVISION => cont!(livearea::get_frame_revision(ctx, st)),

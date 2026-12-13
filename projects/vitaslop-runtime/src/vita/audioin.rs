@@ -164,3 +164,89 @@ pub(super) fn in_get_status(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcom
         SvcOutcome::Continue
     }
 }
+
+/// int sceAudioInGetMicGain(int port)
+///
+/// The mic-gain value stored for the port, sign-extended from the 16 bits
+/// [`in_set_mic_gain`] kept. A handle that is not an open port of this process
+/// is `SCE_AUDIO_IN_ERROR_INVALID_PORT_TYPE`, the answer the published header
+/// gives for both halves of the pair.
+#[hostcall]
+pub(super) fn in_get_mic_gain(_ctx: &mut GuestCtx, st: &mut VitaState, port: i32) -> i32 {
+    st.audio_state
+        .in_mic_gain(port)
+        .unwrap_or(SCE_AUDIO_IN_ERROR_INVALID_PORT_TYPE)
+}
+
+/// int sceAudioInSetMicGain(int port, int gain)
+///
+/// Store the low 16 bits of `gain` for the port. The field starts at 0x1060
+/// when the port opens and nothing else in SceAudioin reads it, so this is
+/// bookkeeping a title can read back, not a change to the captured signal.
+#[hostcall]
+pub(super) fn in_set_mic_gain(
+    _ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    port: i32,
+    gain: i32,
+) -> i32 {
+    if st.audio_state.in_set_mic_gain(port, gain) {
+        0
+    } else {
+        SCE_AUDIO_IN_ERROR_INVALID_PORT_TYPE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::host_calls::{GuestCtx, SliceMemory, VFP_ARG_COUNT, VitaState};
+    use crate::world::DeterministicWorld;
+
+    #[test]
+    fn mic_gain_is_stored_per_port() {
+        // sceAudioInGetMicGain / sceAudioInSetMicGain, dispatched by raw NID:
+        // the field starts at 0x1060, stores the low 16 bits, and reads back
+        // sign-extended; a port that is not open is refused.
+        let mut st = VitaState::new(0, 64, Box::new(DeterministicWorld::default()));
+        let mut mem = vec![0u8; 4096];
+        let mut run = |mem: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; 16];
+            regs[..4].copy_from_slice(&args);
+            regs[13] = 0xF00;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut slice = SliceMemory(mem);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            ctx.regs[0] as i32
+        };
+        // sceAudioInOpenPort(VOICE, 256, 48000, 0), twice.
+        let port = run(&mut mem, 0x39B5_0DC1, [0, 256, 48_000, 0]);
+        let other = run(&mut mem, 0x39B5_0DC1, [0, 256, 48_000, 0]);
+        assert!(port > 0 && other > 0 && port != other);
+        // Fresh ports read the published initial value.
+        assert_eq!(run(&mut mem, 0x8611_8097, [port as u32, 0, 0, 0]), 0x1060);
+        assert_eq!(run(&mut mem, 0x8611_8097, [other as u32, 0, 0, 0]), 0x1060);
+        // Only the low 16 bits are stored, sign-extended on the way out, and
+        // the other port is untouched.
+        assert_eq!(
+            run(&mut mem, 0x0F34_DD73, [port as u32, 0x1234_8001, 0, 0]),
+            0
+        );
+        assert_eq!(
+            run(&mut mem, 0x8611_8097, [port as u32, 0, 0, 0]),
+            0x8001u16 as i16 as i32
+        );
+        assert_eq!(run(&mut mem, 0x8611_8097, [other as u32, 0, 0, 0]), 0x1060);
+        // A handle that is not an open port is refused both ways.
+        let invalid = 0x8026_0104u32 as i32;
+        assert_eq!(run(&mut mem, 0x8611_8097, [0x7FFF, 0, 0, 0]), invalid);
+        assert_eq!(run(&mut mem, 0x0F34_DD73, [0x7FFF, 1, 0, 0]), invalid);
+        // And so is a released port.
+        assert_eq!(run(&mut mem, 0x3A61_B8C4, [port as u32, 0, 0, 0]), 0);
+        assert_eq!(run(&mut mem, 0x8611_8097, [port as u32, 0, 0, 0]), invalid);
+    }
+}
