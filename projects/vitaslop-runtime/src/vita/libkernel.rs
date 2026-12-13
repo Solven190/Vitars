@@ -3368,6 +3368,55 @@ mod module_tests {
             SCE_KERNEL_ERROR_INVALID_ARGUMENT as i32
         );
     }
+
+    #[test]
+    fn underscore_load_start_module_dispatches_like_sce_form() {
+        // `_sceKernelLoadStartModule(path, args, argp, flags)` is the sce
+        // form without its trailing option/status arguments, so it answers
+        // the same NOENT (or invalid argument for a null path) and writes
+        // nothing through the stack slots it does not provide.
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        b[0x100..0x10F].copy_from_slice(b"app0:mod.suprx\0");
+        b[0x200..0x204].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        b[0x304..0x308].copy_from_slice(&0x200u32.to_le_bytes());
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            regs[13] = 0x300;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(outcome, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            ctx.regs[0] as i32
+        };
+        assert_eq!(
+            run(&mut st, &mut b, 0x6064_7592, [0x100, 0, 0, 0]),
+            SCE_KERNEL_ERROR_LOAD_MODULE_NOENT as i32
+        );
+        assert_eq!(
+            run(&mut st, &mut b, 0x2DCC_4AFA, [0x100, 0, 0, 0]),
+            SCE_KERNEL_ERROR_LOAD_MODULE_NOENT as i32
+        );
+        assert_eq!(
+            run(&mut st, &mut b, 0x6064_7592, [0, 0, 0, 0]),
+            SCE_KERNEL_ERROR_INVALID_ARGUMENT as i32
+        );
+        assert_eq!(
+            u32::from_le_bytes(b[0x200..0x204].try_into().unwrap()),
+            0xDEAD_BEEF,
+            "no status write"
+        );
+        assert_eq!(
+            u32::from_le_bytes(b[0x304..0x308].try_into().unwrap()),
+            0x200,
+            "stack slots untouched"
+        );
+    }
 }
 
 #[cfg(test)]

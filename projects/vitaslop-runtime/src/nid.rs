@@ -580,6 +580,8 @@ pub mod libkernel {
     /// `sceKernelLoadStartModule`: load a module file and start it. This engine has
     /// no kernel-module loader, so it always fails (see `vita::libkernel`).
     pub const LOAD_START_MODULE: u32 = 0x2DCC_4AFA;
+    /// `_sceKernelLoadStartModule`, without the trailing option/status.
+    pub const LOAD_START_MODULE_UNDERSCORE: u32 = 0x6064_7592;
     pub const CALL_MODULE_EXIT: u32 = 0x15E2_A45D;
     /// The ARM EABI divide-by-zero hooks. Both return their argument unchanged.
     pub const AEABI_IDIV0: u32 = 0x4373_B548;
@@ -4154,6 +4156,7 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::GET_OPEN_PS_ID_UNDERSCORE => "_sceKernelGetOpenPsId",
         lk::GET_MODULE_INFO_BY_ADDR => "sceKernelGetModuleInfoByAddr",
         lk::LOAD_START_MODULE => "sceKernelLoadStartModule",
+        lk::LOAD_START_MODULE_UNDERSCORE => "_sceKernelLoadStartModule",
         lk::CALL_MODULE_EXIT => "sceKernelCallModuleExit",
         lk::AEABI_IDIV0 => "__sce_aeabi_idiv0",
         lk::AEABI_LDIV0 => "__sce_aeabi_ldiv0",
