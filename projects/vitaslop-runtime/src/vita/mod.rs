@@ -2972,19 +2972,28 @@ fn dispatch_inner(
 
         // --- SceFios2Kernel: the path overlay layer under FIOS2 ------------------
         fios2_nid::OVERLAY_ADD => cont!(fios2::overlay_add(ctx, st)),
-        fios2_nid::OVERLAY_ADD_FOR_PROCESS => cont!(fios2::overlay_add_for_process(ctx, st)),
+        fios2_nid::OVERLAY_ADD_FOR_PROCESS | fios2_nid::OVERLAY_ADD_FOR_PROCESS_02 => {
+            cont!(fios2::overlay_add_for_process(ctx, st))
+        }
         fios2_nid::OVERLAY_MODIFY => cont!(fios2::overlay_modify(ctx, st)),
-        fios2_nid::OVERLAY_MODIFY_FOR_PROCESS => cont!(fios2::overlay_modify_for_process(ctx, st)),
+        fios2_nid::OVERLAY_MODIFY_FOR_PROCESS | fios2_nid::OVERLAY_MODIFY_FOR_PROCESS_02 => {
+            cont!(fios2::overlay_modify_for_process(ctx, st))
+        }
         fios2_nid::OVERLAY_REMOVE => cont!(fios2::overlay_remove(ctx, st)),
-        fios2_nid::OVERLAY_REMOVE_FOR_PROCESS => cont!(fios2::overlay_remove_for_process(ctx, st)),
+        fios2_nid::OVERLAY_REMOVE_FOR_PROCESS | fios2_nid::OVERLAY_REMOVE_FOR_PROCESS_02 => {
+            cont!(fios2::overlay_remove_for_process(ctx, st))
+        }
         fios2_nid::OVERLAY_GET_INFO => cont!(fios2::overlay_get_info(ctx, st)),
-        fios2_nid::OVERLAY_GET_INFO_FOR_PROCESS => cont!(fios2::overlay_get_info_for_process(ctx, st)),
+        fios2_nid::OVERLAY_GET_INFO_FOR_PROCESS | fios2_nid::OVERLAY_GET_INFO_FOR_PROCESS_02 => {
+            cont!(fios2::overlay_get_info_for_process(ctx, st))
+        }
         fios2_nid::OVERLAY_GET_LIST => cont!(fios2::overlay_get_list(ctx, st)),
         fios2_nid::OVERLAY_RESOLVE_SYNC => cont!(fios2::overlay_resolve_sync(ctx, st)),
         fios2_nid::OVERLAY_RESOLVE_WITH_RANGE_SYNC => {
             cont!(fios2::overlay_resolve_with_range_sync(ctx, st))
         }
-        fios2_nid::OVERLAY_GET_RECOMMENDED_SCHEDULER => {
+        fios2_nid::OVERLAY_GET_RECOMMENDED_SCHEDULER
+        | fios2_nid::OVERLAY_GET_RECOMMENDED_SCHEDULER_02 => {
             cont!(fios2::overlay_get_recommended_scheduler(ctx, st))
         }
         fios2_nid::OVERLAY_THREAD_IS_DISABLED => cont!(fios2::overlay_thread_is_disabled(ctx, st)),

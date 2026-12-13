@@ -666,6 +666,13 @@ pub mod fios2 {
     pub const DH_CHSTAT_SYNC: u32 = 0xF6A3_E335;
     pub const DH_SYNC_SYNC: u32 = 0x2A97_24C9;
     pub const DH_CLOSE_SYNC: u32 = 0x021B_4AF7;
+    /// The SceFios2Kernel `...02` spellings whose marshalling is identical to
+    /// the underscore forms above (same arguments, same `SceFiosOverlay`).
+    pub const OVERLAY_ADD_FOR_PROCESS_02: u32 = 0xB77C_366D;
+    pub const OVERLAY_GET_INFO_FOR_PROCESS_02: u32 = 0x111D_CCFA;
+    pub const OVERLAY_MODIFY_FOR_PROCESS_02: u32 = 0x6A97_6528;
+    pub const OVERLAY_REMOVE_FOR_PROCESS_02: u32 = 0x50A7_167C;
+    pub const OVERLAY_GET_RECOMMENDED_SCHEDULER_02: u32 = 0x26B9_D08A;
 }
 
 /// SceFiber: cooperative user-level threads on guest-supplied stacks. See
@@ -4347,6 +4354,13 @@ pub fn name(func_nid: u32) -> &'static str {
         fios2::DH_CHSTAT_SYNC => "_sceFiosKernelOverlayDHChstatSync",
         fios2::DH_SYNC_SYNC => "_sceFiosKernelOverlayDHSyncSync",
         fios2::DH_CLOSE_SYNC => "_sceFiosKernelOverlayDHCloseSync",
+        fios2::OVERLAY_ADD_FOR_PROCESS_02 => "sceFiosKernelOverlayAddForProcess02",
+        fios2::OVERLAY_GET_INFO_FOR_PROCESS_02 => "sceFiosKernelOverlayGetInfoForProcess02",
+        fios2::OVERLAY_MODIFY_FOR_PROCESS_02 => "sceFiosKernelOverlayModifyForProcess02",
+        fios2::OVERLAY_REMOVE_FOR_PROCESS_02 => "sceFiosKernelOverlayRemoveForProcess02",
+        fios2::OVERLAY_GET_RECOMMENDED_SCHEDULER_02 => {
+            "sceFiosKernelOverlayGetRecommendedScheduler02"
+        }
 
         // --- the imports a baseball title brought in --------------------------
         // One title's link-time inventory named fifty NIDs with no handler; these are

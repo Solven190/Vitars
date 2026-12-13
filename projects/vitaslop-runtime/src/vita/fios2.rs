@@ -134,6 +134,8 @@ pub(super) fn overlay_add(
 
 /// int _sceFiosKernelOverlayAddForProcess(SceUID target_process,
 ///     const SceFiosKernelOverlay *overlay, SceFiosKernelOverlayID *out_id)
+/// int sceFiosKernelOverlayAddForProcess02(SceUID pid, SceFiosOverlay *overlay,
+///     SceFiosOverlayID *outID)
 ///
 /// The cross-process form. One process exists here, so the only target that can be
 /// named is this one; naming another is an error rather than a silent add to ours,
@@ -190,6 +192,8 @@ pub(super) fn overlay_get_info(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, 
 
 /// int _sceFiosKernelOverlayGetInfoForProcess(SceUID target_process,
 ///     SceFiosKernelOverlayID id, SceFiosKernelOverlay *out_overlay)
+/// int sceFiosKernelOverlayGetInfoForProcess02(SceUID pid, SceFiosOverlayID id,
+///     SceFiosOverlay *out_overlay)
 #[hostcall]
 pub(super) fn overlay_get_info_for_process(
     ctx: &mut GuestCtx,
@@ -236,6 +240,8 @@ pub(super) fn overlay_modify(
 
 /// int _sceFiosKernelOverlayModifyForProcess(SceUID target_process,
 ///     SceFiosKernelOverlayID id, const SceFiosKernelOverlay *new_value)
+/// int sceFiosKernelOverlayModifyForProcess02(SceUID pid, SceFiosOverlayID id,
+///     const SceFiosOverlay *new_value)
 #[hostcall]
 pub(super) fn overlay_modify_for_process(
     ctx: &mut GuestCtx,
@@ -267,6 +273,7 @@ pub(super) fn overlay_remove(st: &mut VitaState, id: i32) -> i32 {
 
 /// int _sceFiosKernelOverlayRemoveForProcess(SceUID target_process,
 ///                                           SceFiosKernelOverlayID id)
+/// int sceFiosKernelOverlayRemoveForProcess02(SceUID pid, SceFiosOverlayID id)
 #[hostcall]
 pub(super) fn overlay_remove_for_process(st: &mut VitaState, target: i32, id: i32) -> i32 {
     if !is_own_process(target) {
@@ -554,9 +561,13 @@ pub(super) fn recommended_scheduler(avail: i32, path: &str) -> i32 {
 
 /// int _sceFiosKernelOverlayGetRecommendedScheduler(int avail,
 ///     const char *partially_resolved_path, SceUInt64 *args)
+/// int sceFiosKernelOverlayGetRecommendedScheduler02(int scheduler_count,
+///     const char *partially_resolved_path,
+///     const sceFiosKernelOverlayGetRecommendedScheduler02_opt *opt)
 ///
-/// The index is the return value. The args block is reserved input, not an
-/// out-parameter, so nothing is written through it.
+/// The index is the return value. The args block (the `...02` form's 8-byte
+/// opt block) is reserved input, not an out-parameter, so nothing is written
+/// through it; it must still be non-null, and the path may be null.
 #[hostcall]
 pub(super) fn overlay_get_recommended_scheduler(
     ctx: &mut GuestCtx,
@@ -851,5 +862,67 @@ mod tests {
         regs[3] = 200;
         with_ctx(&mut regs, &mut mem, |ctx| overlay_get_list(ctx, &mut st));
         assert_eq!(regs[0], 0);
+    }
+
+    #[test]
+    fn kernel_overlay_02_forms_share_the_registry() {
+        // The SceFios2Kernel `...02` spellings whose marshalling is identical to
+        // the implemented underscore forms, dispatched by raw NID.
+        let mut st = state();
+        let mut mem = vec![0u8; 8192];
+        let put_overlay = |mem: &mut [u8], kind: u8, order: u8, dst: &str, src: &str| {
+            mem[0x100..0x358].fill(0);
+            mem[0x100] = kind;
+            mem[0x101] = order;
+            mem[0x102..0x104].copy_from_slice(&(dst.len() as u16).to_le_bytes());
+            mem[0x104..0x106].copy_from_slice(&(src.len() as u16).to_le_bytes());
+            mem[0x110..0x110 + dst.len()].copy_from_slice(dst.as_bytes());
+            mem[0x234..0x234 + src.len()].copy_from_slice(src.as_bytes());
+        };
+        let mut run = |mem: &mut [u8], nid: u32, args: [u32; 3]| {
+            let mut regs = [0u32; 16];
+            regs[..3].copy_from_slice(&args);
+            regs[13] = 0x1F00;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut slice = SliceMemory(mem);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            ctx.regs[0] as i32
+        };
+        let word = |mem: &[u8], at: usize| u32::from_le_bytes(mem[at..at + 4].try_into().unwrap());
+        // sceFiosKernelOverlayAddForProcess02 for this process.
+        put_overlay(&mut mem, 3, 7, "app0:data", "ux0:overlay");
+        assert_eq!(run(&mut mem, 0xB77C_366D, [0x1000, 0x100, 0x400]), 0);
+        let id = word(&mem, 0x400);
+        assert_ne!(id, 0);
+        // Naming another process is refused, as the underscore form refuses it.
+        assert_eq!(run(&mut mem, 0xB77C_366D, [0x2000, 0x100, 0x400]), EINVAL);
+        // sceFiosKernelOverlayGetInfoForProcess02 copies the record back out.
+        assert_eq!(run(&mut mem, 0x111D_CCFA, [0x1000, id, 0x600]), 0);
+        assert_eq!((mem[0x600], mem[0x601]), (3, 7));
+        assert_eq!(word(&mem, 0x60C), id);
+        assert_eq!(&mem[0x610..0x619], b"app0:data");
+        assert_eq!(&mem[0x734..0x73F], b"ux0:overlay");
+        // sceFiosKernelOverlayModifyForProcess02 replaces it under the same id.
+        put_overlay(&mut mem, 3, 9, "app0:data", "ux0:other");
+        assert_eq!(run(&mut mem, 0x6A97_6528, [0x1000, id, 0x100]), 0);
+        assert_eq!(run(&mut mem, 0x111D_CCFA, [0x1000, id, 0x600]), 0);
+        assert_eq!(mem[0x601], 9);
+        assert_eq!(&mem[0x734..0x73D], b"ux0:other");
+        // sceFiosKernelOverlayGetRecommendedScheduler02: 1 for a host path
+        // when more than one scheduler exists, else 0; opt must be non-null.
+        mem[0x900..0x90A].copy_from_slice(b"host0:file");
+        assert_eq!(run(&mut mem, 0x26B9_D08A, [2, 0x900, 0x980]), 1);
+        assert_eq!(run(&mut mem, 0x26B9_D08A, [1, 0x900, 0x980]), 0);
+        assert_eq!(run(&mut mem, 0x26B9_D08A, [2, 0, 0x980]), 0);
+        assert_eq!(run(&mut mem, 0x26B9_D08A, [2, 0x900, 0]), EINVAL);
+        // sceFiosKernelOverlayRemoveForProcess02, then the id no longer resolves.
+        assert_eq!(run(&mut mem, 0x50A7_167C, [0x1000, id, 0]), 0);
+        assert_eq!(run(&mut mem, 0x111D_CCFA, [0x1000, id, 0x600]), ENOENT);
+        assert_eq!(run(&mut mem, 0x50A7_167C, [0x1000, id, 0]), ENOENT);
     }
 }
