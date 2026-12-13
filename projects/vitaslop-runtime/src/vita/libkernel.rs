@@ -500,6 +500,23 @@ pub(super) fn get_open_ps_id(ctx: &mut GuestCtx, out: Ptr) -> i32 {
     }
 }
 
+/// int sceSblACMgrIsGameProgram(SceBool *result), and the underscore
+/// spelling `_sceSblACMgrIsGameProgram(int *result)` it wraps.
+///
+/// Whether the calling process is a game program, written through the
+/// four-byte result: 1 here, the same fact `sceAppMgrIsGameProgram`
+/// reports, since this runtime boots a retail game dump. A null result
+/// pointer is the published refusal, 0x800F0916.
+#[hostcall]
+pub(super) fn sbl_acmgr_is_game_program(ctx: &mut GuestCtx, result: Ptr) -> i32 {
+    if result.is_null() {
+        0x800F_0916u32 as i32
+    } else {
+        ctx.write_u32(result.addr(), 1);
+        0
+    }
+}
+
 /// `SCE_KERNEL_ERROR_INVALID_ARGUMENT`.
 const SCE_KERNEL_ERROR_INVALID_ARGUMENT: u32 = 0x8002_0005;
 /// `SCE_KERNEL_ERROR_MODULEMGR_NOENT`: no loaded module covers the address.
@@ -3931,5 +3948,47 @@ mod processtimecore_tests {
             run(&mut st, &mut b, 0xF5D0_D4C6, 0).0,
             (t + 1_000_000) as u32
         );
+    }
+}
+
+#[cfg(test)]
+mod sblacmgrgameprogram_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn sbl_acmgr_is_game_program_spellings_report_a_game() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, arg: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = arg;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(outcome, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        // Both spellings write the four-byte result 1 (a game program, the
+        // same answer sceAppMgrIsGameProgram gives) and return success,
+        // writing nothing past the result.
+        for (nid, at) in [(0x963F_4A99u32, 0x100usize), (0x3C17_A7F7, 0x180)] {
+            assert_eq!(run(&mut st, &mut b, nid, at as u32), 0);
+            assert_eq!(u32::from_le_bytes(b[at..at + 4].try_into().unwrap()), 1);
+            assert!(b[at + 4..at + 8].iter().all(|&x| x == 0xEE));
+        }
+        // Agreement with the modelled AppMgr spelling on the same fact.
+        assert_eq!(run(&mut st, &mut b, 0xFFF8_F7F0, 0), 1);
+        // A null result pointer is the published refusal for both spellings.
+        for nid in [0x963F_4A99u32, 0x3C17_A7F7] {
+            assert_eq!(run(&mut st, &mut b, nid, 0), 0x800F_0916);
+        }
     }
 }

@@ -628,6 +628,9 @@ pub mod libkernel {
     pub const BACKTRACE_UNDERSCORE: u32 = 0xBF37_1A98;
     /// `sceKernelCancelMsgPipe`: release every thread waiting on a message pipe.
     pub const CANCEL_MSG_PIPE: u32 = 0xEF14_BA37;
+    // Game-program query and its underscore spelling.
+    pub const SBL_ACMGR_IS_GAME_PROGRAM: u32 = 0x963F_4A99;
+    pub const SBL_ACMGR_IS_GAME_PROGRAM_UNDERSCORE: u32 = 0x3C17_A7F7;
 }
 
 /// SceFios2Kernel: the kernel-side path OVERLAY layer beneath FIOS2. Titles ship
@@ -4467,6 +4470,8 @@ pub fn name(func_nid: u32) -> &'static str {
         cd::UNREGISTER_COREDUMP_HANDLER => "sceCoredumpUnregisterCoredumpHandler",
         cd::WRITE_USER_DATA => "sceCoredumpWriteUserData",
         lk::CANCEL_MSG_PIPE => "sceKernelCancelMsgPipe",
+        lk::SBL_ACMGR_IS_GAME_PROGRAM => "sceSblACMgrIsGameProgram",
+        lk::SBL_ACMGR_IS_GAME_PROGRAM_UNDERSCORE => "_sceSblACMgrIsGameProgram",
         sv::RTC_FORMAT_RFC2822_LOCAL_TIME => "sceRtcFormatRFC2822LocalTime",
         nt::GET_STATISTICS_INFO => "sceNetGetStatisticsInfo",
         nt::SHOW_IFCONFIG => "sceNetShowIfconfig",

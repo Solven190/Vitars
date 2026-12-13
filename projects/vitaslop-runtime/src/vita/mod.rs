@@ -2915,6 +2915,9 @@ fn dispatch_inner(
         lk_nid::GET_OPEN_PS_ID | lk_nid::GET_OPEN_PS_ID_UNDERSCORE => {
             cont!(libkernel::get_open_ps_id(ctx, st))
         }
+        lk_nid::SBL_ACMGR_IS_GAME_PROGRAM | lk_nid::SBL_ACMGR_IS_GAME_PROGRAM_UNDERSCORE => {
+            cont!(libkernel::sbl_acmgr_is_game_program(ctx, st))
+        }
         lk_nid::GET_MODULE_INFO_BY_ADDR => cont!(libkernel::get_module_info_by_addr(ctx, st)),
         // No kernel-module loader exists, so loading a module always fails.
         lk_nid::LOAD_START_MODULE | lk_nid::LOAD_START_MODULE_UNDERSCORE => {
