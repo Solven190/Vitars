@@ -1802,6 +1802,8 @@ fn dispatch_inner(
         voice_nid::SET_MUTE_FLAG => cont!(voice::set_mute_flag(ctx, st)),
         voice_nid::SET_VOLUME => cont!(voice::set_volume(ctx, st)),
         voice_nid::GET_VOLUME => cont!(voice::get_volume(ctx, st)),
+        voice_nid::GET_MUTE_FLAG => cont!(voice::get_mute_flag(ctx, st)),
+        voice_nid::SET_MUTE_FLAG_ALL => cont!(voice::set_mute_flag_all(ctx, st)),
 
         // --- libkernel: clib string/mem, threads, process ----------------------
         lk_nid::CLIB_ABORT => libkernel::clib_abort(ctx, st),

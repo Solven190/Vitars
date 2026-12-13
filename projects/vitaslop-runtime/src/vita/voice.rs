@@ -55,6 +55,9 @@ const SCE_VOICE_ERROR_ARG_INVALID: i32 = 0x8010_4001u32 as i32;
 pub struct VoiceState {
     initialised: bool,
     started: bool,
+    /// The process-wide mute-reporting override: while set, every port
+    /// reports muted, whatever its own flag says.
+    mute_all: bool,
     ports: Vec<VoicePort>,
     next_port: u32,
 }
@@ -127,6 +130,7 @@ pub(super) fn init(_ctx: &mut GuestCtx, st: &mut VitaState, _param: Ptr, _versio
 pub(super) fn end(_ctx: &mut GuestCtx, st: &mut VitaState) -> i32 {
     st.voice.initialised = false;
     st.voice.started = false;
+    st.voice.mute_all = false;
     st.voice.ports.clear();
     0
 }
@@ -265,6 +269,38 @@ pub(super) fn set_mute_flag(_ctx: &mut GuestCtx, st: &mut VitaState, id: u32, mu
     match st.voice.port_mut(id) {
         Some(p) => {
             p.muted = mute != 0;
+            0
+        }
+        None => SCE_VOICE_ERROR_ARG_INVALID,
+    }
+}
+
+/// int sceVoiceSetMuteFlagAll(SceBool mute)
+///
+/// The process-wide mute-reporting override: a nonzero value forces
+/// [`get_mute_flag`] to report every port as muted, and zero reports each
+/// port's own flag again. It changes no port's own flag, and the audio
+/// processing reads those directly, so nothing is silenced by it either
+/// way - there is no session here for it to silence.
+#[hostcall]
+pub(super) fn set_mute_flag_all(_ctx: &mut GuestCtx, st: &mut VitaState, mute: u32) -> i32 {
+    st.voice.mute_all = mute != 0;
+    0
+}
+
+/// int sceVoiceGetMuteFlag(SceUInt32 portId, SceUInt16 *mute)
+///
+/// The port's reported mute flag: 1 while the process-wide override is
+/// set or the port's own flag is, 0 otherwise. An unknown or deleted
+/// port is refused with the setter's error and writes nothing.
+#[hostcall]
+pub(super) fn get_mute_flag(ctx: &mut GuestCtx, st: &mut VitaState, id: u32, out: Ptr) -> i32 {
+    match st.voice.ports.iter().find(|p| p.id == id) {
+        Some(p) => {
+            if out.addr() != 0 {
+                let reported: u16 = u16::from(st.voice.mute_all || p.muted);
+                ctx.write_bytes(out.addr(), &reported.to_le_bytes());
+            }
             0
         }
         None => SCE_VOICE_ERROR_ARG_INVALID,
@@ -458,5 +494,77 @@ mod tests {
             SCE_VOICE_ERROR_ARG_INVALID
         );
         assert_eq!(word(&b, 0x80), 0xDEAD_BEEF, "deleted port writes nothing");
+    }
+
+    /// `sceVoiceGetMuteFlag` with `sceVoiceSetMuteFlagAll`, dispatched by
+    /// raw NID: the reported flag is the port's own until the process-wide
+    /// override forces it to one, and an unknown or deleted port is
+    /// refused with the setter's error and writes nothing.
+    #[test]
+    fn get_mute_flag_reports_individual_and_all_override() {
+        const INIT: u32 = 0x805C_C20F;
+        const CREATE_PORT: u32 = 0xFA4E_57B1;
+        const DELETE_PORT: u32 = 0xAE46_564D;
+        const SET_MUTE_FLAG: u32 = 0x0B9E_4AE2;
+        const GET_MUTE_FLAG: u32 = 0xC913_F7E9;
+        const SET_MUTE_FLAG_ALL: u32 = 0xDB90_EAC4;
+        let mut st = VitaState::new(0, 0x800, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x800];
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, arg0: u32, arg1: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = arg0;
+            regs[1] = arg1;
+            regs[13] = 0x700;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        let half = |b: &[u8], at: usize| u16::from_le_bytes(b[at..at + 2].try_into().unwrap());
+        assert_eq!(run(&mut st, &mut b, INIT, 0x100, 100), 0);
+        assert_eq!(run(&mut st, &mut b, CREATE_PORT, 0x40, 0x100), 0);
+        let port = u32::from_le_bytes(b[0x40..0x44].try_into().unwrap());
+        assert_eq!(port, 0x100);
+        b[0x80..0x84].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(run(&mut st, &mut b, GET_MUTE_FLAG, port, 0x80), 0);
+        assert_eq!(half(&b, 0x80), 0, "fresh port is unmuted");
+        assert_eq!(half(&b, 0x82), 0xDEAD, "only the u16 out is written");
+        assert_eq!(run(&mut st, &mut b, SET_MUTE_FLAG, port, 1), 0);
+        assert_eq!(run(&mut st, &mut b, GET_MUTE_FLAG, port, 0x80), 0);
+        assert_eq!(half(&b, 0x80), 1);
+        assert_eq!(run(&mut st, &mut b, SET_MUTE_FLAG, port, 0), 0);
+        // Any nonzero override forces the reported flag to one...
+        assert_eq!(run(&mut st, &mut b, SET_MUTE_FLAG_ALL, 2, 0), 0);
+        assert_eq!(run(&mut st, &mut b, GET_MUTE_FLAG, port, 0x80), 0);
+        assert_eq!(half(&b, 0x80), 1, "override forces reported mute");
+        // ...without changing the port's own flag.
+        assert_eq!(run(&mut st, &mut b, SET_MUTE_FLAG_ALL, 0, 0), 0);
+        assert_eq!(run(&mut st, &mut b, GET_MUTE_FLAG, port, 0x80), 0);
+        assert_eq!(half(&b, 0x80), 0, "individual flag reads back again");
+        b[0x80..0x84].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(
+            run(&mut st, &mut b, GET_MUTE_FLAG, 0x999, 0x80),
+            SCE_VOICE_ERROR_ARG_INVALID
+        );
+        assert_eq!(
+            u32::from_le_bytes(b[0x80..0x84].try_into().unwrap()),
+            0xDEAD_BEEF,
+            "unknown port writes nothing"
+        );
+        assert_eq!(run(&mut st, &mut b, DELETE_PORT, port, 0), 0);
+        assert_eq!(
+            run(&mut st, &mut b, GET_MUTE_FLAG, port, 0x80),
+            SCE_VOICE_ERROR_ARG_INVALID
+        );
+        assert_eq!(
+            u32::from_le_bytes(b[0x80..0x84].try_into().unwrap()),
+            0xDEAD_BEEF,
+            "deleted port writes nothing"
+        );
     }
 }

@@ -2288,6 +2288,8 @@ pub mod voice {
     pub const SET_MUTE_FLAG: u32 = 0x0B9E_4AE2;
     pub const SET_VOLUME: u32 = 0xD937_69E6;
     pub const GET_VOLUME: u32 = 0x875C_C80D;
+    pub const GET_MUTE_FLAG: u32 = 0xC913_F7E9;
+    pub const SET_MUTE_FLAG_ALL: u32 = 0xDB90_EAC4;
 }
 
 /// ScePvf: the Vita font library. A title creates a lib, configures em/resolution/
@@ -3692,6 +3694,8 @@ pub fn name(func_nid: u32) -> &'static str {
         vo::SET_MUTE_FLAG => "sceVoiceSetMuteFlag",
         vo::SET_VOLUME => "sceVoiceSetVolume",
         vo::GET_VOLUME => "sceVoiceGetVolume",
+        vo::GET_MUTE_FLAG => "sceVoiceGetMuteFlag",
+        vo::SET_MUTE_FLAG_ALL => "sceVoiceSetMuteFlagAll",
         tm::OPEN_TIMER => "sceKernelOpenTimer",
         tm::CLOSE_TIMER => "sceKernelCloseTimer",
         tm::DELETE_TIMER => "sceKernelDeleteTimer",
