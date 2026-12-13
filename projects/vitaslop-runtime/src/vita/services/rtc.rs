@@ -544,6 +544,22 @@ pub(in crate::vita) fn rtc_format_rfc2822_local_time(
     rtc_format_rfc2822_impl(ctx, out, tick, 0)
 }
 
+/// int sceRtcFormatRFC2822(char *pszDateTime, const SceRtcTick *utc, int iTimeZoneMinutes)
+///
+/// [`rtc_format_rfc2822_local_time`] at an offset the caller names: the wall-clock fields
+/// are the UTC tick moved by `iTimeZoneMinutes`, weekday included, and the zone printed
+/// is that same amount, so the text names the tick it was given at that offset.
+#[hostcall]
+pub(in crate::vita) fn rtc_format_rfc2822(
+    ctx: &mut GuestCtx,
+    _st: &mut VitaState,
+    out: Ptr,
+    tick: Ptr,
+    tz_minutes: i32,
+) -> i32 {
+    rtc_format_rfc2822_impl(ctx, out, tick, tz_minutes)
+}
+
 fn rtc_format_rfc2822_impl(ctx: &mut GuestCtx, out: Ptr, tick: Ptr, tz_minutes: i32) -> i32 {
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = [
@@ -1406,6 +1422,56 @@ mod rtc_call_tests {
                 SCE_RTC_ERROR_INVALID_POINTER
             );
         }
+    }
+
+    /// `sceRtcFormatRFC2822` at a named offset, dispatched by its raw NID: the
+    /// wall clock and the printed zone move together, agreeing with the local
+    /// form at zero and with the RFC 3339 form at the same offset, and the
+    /// weekday follows the shifted day across midnight.
+    #[test]
+    fn rfc2822_at_an_offset_moves_the_wall_clock_and_zone_together() {
+        const FORMAT_RFC2822: u32 = 0x147F_2138;
+        let mut r = Rig::new();
+        let run = |r: &mut Rig, args: [u32; 3]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..3].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(&mut r.bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = crate::vita::dispatch(0, FORMAT_RFC2822, &mut ctx, &mut r.st);
+            assert!(
+                matches!(out, crate::SvcOutcome::Continue),
+                "{FORMAT_RFC2822:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        let t = RTC_UNIX_EPOCH_TICKS as i64 + 1_760_000_000 * 1_000_000 + 250_000;
+        r.with(&[], |ctx, _| write_tick(ctx, TICK_A, t));
+        // Zero offset is the local form's text exactly.
+        assert_eq!(run(&mut r, [TEXT, TICK_A, 0]), 0);
+        let text = r.with(&[], |ctx, _| ctx.read_cstr(TEXT, 64));
+        assert_eq!(text, "Thu, 09 Oct 2025 08:53:20 +0000");
+        // Half-hour and negative offsets move the clock and print as given.
+        assert_eq!(run(&mut r, [TEXT, TICK_A, 330]), 0);
+        let text = r.with(&[], |ctx, _| ctx.read_cstr(TEXT, 64));
+        assert_eq!(text, "Thu, 09 Oct 2025 14:23:20 +0530");
+        assert_eq!(r.call(&[TEXT, TICK_A, 330], rtc_format_rfc3339), 0);
+        let text = r.with(&[], |ctx, _| ctx.read_cstr(TEXT, 64));
+        assert!(text.starts_with("2025-10-09T14:23:20"), "{text}");
+        assert!(text.ends_with("+05:30"), "{text}");
+        assert_eq!(run(&mut r, [TEXT, TICK_A, (-300i32) as u32]), 0);
+        let text = r.with(&[], |ctx, _| ctx.read_cstr(TEXT, 64));
+        assert_eq!(text, "Thu, 09 Oct 2025 03:53:20 -0500");
+        // Across midnight the weekday and date follow the shifted day.
+        r.with(&[], |ctx, _| {
+            write_tick(ctx, TICK_A, RTC_UNIX_EPOCH_TICKS as i64)
+        });
+        assert_eq!(run(&mut r, [TEXT, TICK_A, (-60i32) as u32]), 0);
+        let text = r.with(&[], |ctx, _| ctx.read_cstr(TEXT, 64));
+        assert_eq!(text, "Wed, 31 Dec 1969 23:00:00 -0100");
+        // Null pointers refuse like the local form.
+        assert_eq!(run(&mut r, [0, TICK_A, 0]), SCE_RTC_ERROR_INVALID_POINTER);
+        assert_eq!(run(&mut r, [TEXT, 0, 0]), SCE_RTC_ERROR_INVALID_POINTER);
     }
 
     #[test]

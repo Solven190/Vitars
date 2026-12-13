@@ -1320,6 +1320,8 @@ pub mod services {
     pub const RTC_FORMAT_RFC3339: u32 = 0xCCEA_2B54;
     /// `sceRtcFormatRFC2822LocalTime`: the same tick, as an RFC 2822 (mail) date in local time.
     pub const RTC_FORMAT_RFC2822_LOCAL_TIME: u32 = 0x42CA_8EB5;
+    /// `sceRtcFormatRFC2822`: the same mail date at a caller-named zone offset.
+    pub const RTC_FORMAT_RFC2822: u32 = 0x147F_2138;
     pub const RTC_GET_DAYS_IN_MONTH: u32 = 0x49EB_4556;
     pub const RTC_IS_LEAP_YEAR: u32 = 0xF17F_D8B5;
     pub const RTC_CHECK_VALID: u32 = 0xD762_2935;
@@ -4482,6 +4484,7 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::SBL_ACMGR_IS_GAME_PROGRAM => "sceSblACMgrIsGameProgram",
         lk::SBL_ACMGR_IS_GAME_PROGRAM_UNDERSCORE => "_sceSblACMgrIsGameProgram",
         sv::RTC_FORMAT_RFC2822_LOCAL_TIME => "sceRtcFormatRFC2822LocalTime",
+        sv::RTC_FORMAT_RFC2822 => "sceRtcFormatRFC2822",
         nt::GET_STATISTICS_INFO => "sceNetGetStatisticsInfo",
         nt::SHOW_IFCONFIG => "sceNetShowIfconfig",
         nt::SHOW_ROUTE => "sceNetShowRoute",

@@ -3374,6 +3374,7 @@ fn dispatch_inner(
         sv_nid::RTC_FORMAT_RFC2822_LOCAL_TIME => {
             cont!(services::rtc::rtc_format_rfc2822_local_time(ctx, st))
         }
+        sv_nid::RTC_FORMAT_RFC2822 => cont!(services::rtc::rtc_format_rfc2822(ctx, st)),
         sv_nid::APPUTIL_SYSTEM_PARAM_GET_INT => cont!(services::app_util::apputil_system_param_get_int(ctx, st)),
         sv_nid::APPUTIL_APP_PARAM_GET_INT => cont!(services::app_util::apputil_app_param_get_int(ctx, st)),
         sv_nid::LIVE_AREA_GET_STATUS => cont!(services::appmgr::live_area_get_status(ctx, st)),
