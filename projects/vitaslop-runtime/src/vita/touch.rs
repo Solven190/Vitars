@@ -309,6 +309,20 @@ pub(super) fn enable_touch_force(_ctx: &mut GuestCtx, st: &mut VitaState, port: 
     }
 }
 
+/// int sceTouchDisableTouchForce(SceUInt32 port)
+/// Switch the FORCE byte of `port`'s reports back off, the counterpart of
+/// [`enable_touch_force`]; the other panel keeps its own setting.
+#[hostcall]
+pub(super) fn disable_touch_force(_ctx: &mut GuestCtx, st: &mut VitaState, port: u32) -> i32 {
+    match st.touch.force.get_mut(port as usize) {
+        Some(on) => {
+            *on = false;
+            0
+        }
+        None => SCE_TOUCH_ERROR_INVALID_ARG,
+    }
+}
+
 /// int sceTouchPeek(SceUInt32 port, SceTouchData *pData, SceUInt32 nBufs)
 /// The non-blocking poll: the newest `nBufs` samples, every slot filled (see `fill_touch`).
 #[hostcall]
@@ -439,5 +453,58 @@ mod tests {
         assert_eq!(panel_ids(&mut st, 0, &[finger(0)])[0], 127);
         panel_ids(&mut st, 0, &[]);
         assert_eq!(panel_ids(&mut st, 0, &[finger(0)])[0], 0, "wraps at 128");
+    }
+
+    #[test]
+    fn disabling_touch_force_zeroes_the_force_byte_again() {
+        // sceTouchDisableTouchForce, dispatched by raw NID beside the
+        // implemented sceTouchEnableTouchForce: force is opt-in per port,
+        // and disabling the port returns its reports to force 0.
+        let shared = std::sync::Arc::new(std::sync::Mutex::new((
+            {
+                let mut f = crate::world::TouchFrame::default();
+                f.points[0] = finger(0);
+                f.count = 1;
+                f
+            },
+            1_000_000u64,
+        )));
+        let mut st = VitaState::new(0, 0x1000, Box::new(Panel(shared)));
+        let mut mem = vec![0u8; 0x1000];
+        let mut run = |mem: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; 16];
+            regs[..4].copy_from_slice(&args);
+            regs[13] = 0xF00;
+            let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
+            let mut slice = crate::host_calls::SliceMemory(mem);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            ctx.regs[0] as i32
+        };
+        // sceTouchRead(front, 0x100, 1): force starts opted out.
+        let force = |mem: &mut [u8], run: &mut dyn FnMut(&mut [u8], u32, [u32; 4]) -> i32| {
+            assert_eq!(run(mem, 0x169A_1D58, [0, 0x100, 1, 0]), 1);
+            mem[0x100 + REPORT_BASE + 1]
+        };
+        assert_eq!(force(&mut mem, &mut run), 0);
+        // sceTouchEnableTouchForce(front), then the report carries force.
+        assert_eq!(run(&mut mem, 0xB183_70C2, [0, 0, 0, 0]), 0);
+        assert_eq!(force(&mut mem, &mut run), 128);
+        // Disabling the other panel leaves the front one on.
+        assert_eq!(run(&mut mem, 0x4119_4411, [1, 0, 0, 0]), 0);
+        assert_eq!(force(&mut mem, &mut run), 128);
+        // sceTouchDisableTouchForce(front): back to force 0, and disabling
+        // an already-off port still succeeds.
+        assert_eq!(run(&mut mem, 0x4119_4411, [0, 0, 0, 0]), 0);
+        assert_eq!(force(&mut mem, &mut run), 0);
+        assert_eq!(run(&mut mem, 0x4119_4411, [0, 0, 0, 0]), 0);
+        // A port with no panel behind it is refused, as enabling it is.
+        let invalid = 0x8035_0001u32 as i32;
+        assert_eq!(run(&mut mem, 0x4119_4411, [2, 0, 0, 0]), invalid);
+        assert_eq!(run(&mut mem, 0xB183_70C2, [2, 0, 0, 0]), invalid);
     }
 }

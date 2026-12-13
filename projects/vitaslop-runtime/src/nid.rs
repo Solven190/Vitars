@@ -1521,6 +1521,7 @@ pub mod services {
     pub const TOUCH_PEEK: u32 = 0xFF08_2DF0;
     pub const TOUCH_GET_PANEL_INFO: u32 = 0x10A2_CA25;
     pub const TOUCH_ENABLE_TOUCH_FORCE: u32 = 0xB183_70C2;
+    pub const TOUCH_DISABLE_TOUCH_FORCE: u32 = 0x4119_4411;
     // SceCamera: the two hardware cameras. Modelled as NOT PRESENT (see `vita::camera`);
     // the prototypes and this NID set are published in `psp2/camera.h`.
     pub const CAMERA_OPEN: u32 = 0xA462_F801;
@@ -3580,6 +3581,7 @@ pub fn name(func_nid: u32) -> &'static str {
             "sceSystemGestureGetPrimitiveTouchEventByPrimitiveID"
         }
         sv::TOUCH_ENABLE_TOUCH_FORCE => "sceTouchEnableTouchForce",
+        sv::TOUCH_DISABLE_TOUCH_FORCE => "sceTouchDisableTouchForce",
         sv::SYSMODULE_LOAD_MODULE => "sceSysmoduleLoadModule",
         sv::APPUTIL_SYSTEM_PARAM_GET_STRING => "sceAppUtilSystemParamGetString",
         lw::CREATE_LW_MUTEX => "sceKernelCreateLwMutex",

@@ -3716,6 +3716,7 @@ fn dispatch_inner(
         sv_nid::LOCATION_SET_THREAD_PARAMETER => cont!(location::set_thread_parameter(ctx, st)),
         sv_nid::TOUCH_SET_SAMPLING_STATE => cont!(touch::set_sampling_state(ctx, st)),
         sv_nid::TOUCH_ENABLE_TOUCH_FORCE => cont!(touch::enable_touch_force(ctx, st)),
+        sv_nid::TOUCH_DISABLE_TOUCH_FORCE => cont!(touch::disable_touch_force(ctx, st)),
         sv_nid::TOUCH_GET_SAMPLING_STATE => cont!(touch::get_sampling_state(ctx, st)),
         sv_nid::TOUCH_READ => cont!(touch::read(ctx, st)),
         sv_nid::TOUCH_PEEK => cont!(touch::peek(ctx, st)),
