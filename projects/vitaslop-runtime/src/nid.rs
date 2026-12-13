@@ -2225,6 +2225,7 @@ pub mod threadmgr {
     pub const NOTIFY_CALLBACK: u32 = 0xA468_3592;
     pub const CANCEL_CALLBACK: u32 = 0x3074_1EF2;
     pub const GET_CALLBACK_COUNT: u32 = 0x0386_44D5;
+    pub const GET_CALLBACK_INFO: u32 = 0x88DD_1BC8;
     /// Underscore spelling: `(mutex_id, info, opt)`, the opt block
     /// carrying the info size to copy to and from the info block.
     pub const GET_MUTEX_INFO_UNDERSCORE: u32 = 0xE8CC_3DF0;
@@ -4399,6 +4400,7 @@ pub fn name(func_nid: u32) -> &'static str {
         tm::NOTIFY_CALLBACK => "sceKernelNotifyCallback",
         tm::CANCEL_CALLBACK => "sceKernelCancelCallback",
         tm::GET_CALLBACK_COUNT => "sceKernelGetCallbackCount",
+        tm::GET_CALLBACK_INFO => "sceKernelGetCallbackInfo",
         d::REGISTER_VBLANK_START_CALLBACK => "sceDisplayRegisterVblankStartCallback",
         d::UNREGISTER_VBLANK_START_CALLBACK => "sceDisplayUnregisterVblankStartCallback",
         nt::SOCKET_ABORT => "sceNetSocketAbort",

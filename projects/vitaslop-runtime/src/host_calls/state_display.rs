@@ -631,6 +631,14 @@ impl VitaState {
             .count(uid, self.virtual_us, crate::vita::display::VBLANK_US)
     }
 
+    /// `sceKernelGetCallbackInfo`: the callback's own record, vblank
+    /// notifications included in its count.
+    #[inline]
+    pub fn kcb_info(&mut self, uid: i32) -> Option<(String, i32, u32, u32, u32, u32)> {
+        self.kcallbacks
+            .info(uid, self.virtual_us, crate::vita::display::VBLANK_US)
+    }
+
     /// `sceDisplayRegisterVblankStartCallback` (`on`) / `...Unregister...` (`!on`).
     #[inline]
     pub fn kcb_vblank(&mut self, uid: i32, on: bool) -> bool {

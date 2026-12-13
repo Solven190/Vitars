@@ -88,6 +88,28 @@ impl KernelCallbacks {
             .map(|c| c.count)
     }
 
+    /// The record of `uid` at `now` for `sceKernelGetCallbackInfo`:
+    /// `(name, owner, func, common, count, notify_arg)`, vblank
+    /// notifications included in the count as [`Self::count`] includes them.
+    pub(super) fn info(
+        &mut self,
+        uid: i32,
+        now: u64,
+        period: u64,
+    ) -> Option<(String, i32, u32, u32, u32, u32)> {
+        self.account_vblanks(now, period);
+        self.callbacks.iter().find(|c| c.uid == uid).map(|c| {
+            (
+                c.name.clone(),
+                c.owner,
+                c.func,
+                c.common,
+                c.count,
+                c.notify_arg,
+            )
+        })
+    }
+
     /// Register `uid` for vblank notifications from `now` (`on`), or stop them.
     pub(super) fn set_vblank(&mut self, uid: i32, on: bool, now: u64) -> bool {
         match self.callbacks.iter_mut().find(|c| c.uid == uid) {

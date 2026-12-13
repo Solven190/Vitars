@@ -2006,6 +2006,7 @@ fn dispatch_inner(
         tm_nid::NOTIFY_CALLBACK => cont!(threadmgr::notify_callback(ctx, st)),
         tm_nid::CANCEL_CALLBACK => cont!(threadmgr::cancel_callback(ctx, st)),
         tm_nid::GET_CALLBACK_COUNT => cont!(threadmgr::get_callback_count(ctx, st)),
+        tm_nid::GET_CALLBACK_INFO => cont!(threadmgr::get_callback_info(ctx, st)),
         display_nid::REGISTER_VBLANK_START_CALLBACK => {
             let uid = ctx.arg(0) as i32;
             ctx.ret(threadmgr::vblank_start_callback_raw(st, uid, true) as u32);

@@ -291,6 +291,44 @@ pub(super) fn get_callback_count(st: &mut VitaState, uid: i32) -> i32 {
         .map_or(ERR_UNKNOWN_CALLBACK_ID, |n| n as i32)
 }
 
+/// Layout of `SceKernelCallbackInfo`: `{ size, callbackId, name[32], threadId,
+/// callback, common, notifyCount, notifyArg }` - 0x3C bytes.
+const CALLBACK_INFO_SIZE: u32 = 0x3C;
+const CALLBACK_INFO_NAME: u32 = 8;
+const CALLBACK_INFO_THREAD: u32 = 40;
+
+/// int sceKernelGetCallbackInfo(SceUID cb, SceKernelCallbackInfo *infop)
+///
+/// The caller sets `infop->size` before the call and the kernel fills the
+/// rest, the same shape as the semaphore, mutex and thread info queries.
+/// Every field is the callback's own record here: the name, function and
+/// common from create, the creating thread, and the pending notification
+/// count and latest argument `sceKernelGetCallbackCount` and delivery
+/// already report, vblank notifications included. An unknown or deleted
+/// uid is `UNKNOWN_CALLBACK_ID` and writes nothing; a null `infop` answers
+/// the same, as those sibling queries answer it.
+pub(super) fn get_callback_info(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let (uid, info) = (ctx.arg(0) as i32, ctx.arg(1));
+    match st.kcb_info(uid) {
+        Some((name, owner, func, common, count, notify_arg)) if info != 0 => {
+            let mut name_buf = [0u8; 32];
+            let bytes = name.as_bytes();
+            let n = bytes.len().min(31); // keep the terminating NUL
+            name_buf[..n].copy_from_slice(&bytes[..n]);
+            ctx.write_u32(info, CALLBACK_INFO_SIZE);
+            ctx.write_u32(info + 4, uid as u32);
+            ctx.write_bytes(info + CALLBACK_INFO_NAME, &name_buf);
+            ctx.write_u32(info + CALLBACK_INFO_THREAD, owner as u32);
+            ctx.write_u32(info + CALLBACK_INFO_THREAD + 4, func);
+            ctx.write_u32(info + CALLBACK_INFO_THREAD + 8, common);
+            ctx.write_u32(info + CALLBACK_INFO_THREAD + 12, count);
+            ctx.write_u32(info + CALLBACK_INFO_THREAD + 16, notify_arg);
+            ctx.ret(0);
+        }
+        _ => ctx.ret(ERR_UNKNOWN_CALLBACK_ID as u32),
+    }
+}
+
 /// int sceDisplayRegisterVblankStartCallback(SceUID uid) / ...Unregister...: every vblank
 /// edge from here on is one notification of `uid`.
 pub(super) fn vblank_start_callback_raw(st: &mut VitaState, uid: i32, on: bool) -> i32 {
@@ -633,6 +671,91 @@ mod thread_event_tests {
         assert_eq!(
             run(&mut st, &mut bytes, 0xC30B_1745, [worker as u32, 0, 0, 0]),
             crate::host_calls::SCE_KERNEL_ERROR_NOT_DORMANT as i32
+        );
+    }
+
+    #[test]
+    fn get_callback_info_reads_back_the_callback_record() {
+        // sceKernelGetCallbackInfo fills SceKernelCallbackInfo (0x3C bytes:
+        // size, callbackId, name[32], threadId, callback, common,
+        // notifyCount, notifyArg) from the record create/notify maintain.
+        let mut st = state();
+        let mut bytes = vec![0xAAu8; 0x1000];
+        bytes[0x100..0x105].copy_from_slice(b"cb60\0");
+        let run = |st: &mut VitaState, bytes: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            regs[SP] = 0x800;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        let word =
+            |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        // sceKernelCreateCallback(name, attr, func, common).
+        let uid = run(&mut st, &mut bytes, 0xB19C_F7E9, [0x100, 0, 0x400, 0x500]);
+        assert!(uid > 0 && uid < 0x8000_0000, "create callback {uid:#x}");
+        // Two notifications: the count accumulates, the arg is the latest.
+        assert_eq!(run(&mut st, &mut bytes, 0xA468_3592, [uid, 0x111, 0, 0]), 0);
+        assert_eq!(run(&mut st, &mut bytes, 0xA468_3592, [uid, 0x222, 0, 0]), 0);
+        // The caller initialises size; the rest is sentinel the query overwrites.
+        bytes[0x200..0x204].copy_from_slice(&0x3Cu32.to_le_bytes());
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x88DD_1BC8, [uid, 0x200, 0, 0]),
+            0,
+            "sceKernelGetCallbackInfo"
+        );
+        assert_eq!(word(&bytes, 0x200), 0x3C, "size");
+        assert_eq!(word(&bytes, 0x204), uid, "callbackId");
+        assert_eq!(&bytes[0x208..0x20D], b"cb60\0", "name");
+        assert!(
+            bytes[0x20D..0x228].iter().all(|b| *b == 0),
+            "name padding is zeroed, not sentinel"
+        );
+        assert_eq!(
+            word(&bytes, 0x228),
+            MAIN_THID as u32,
+            "threadId is the creator"
+        );
+        assert_eq!(word(&bytes, 0x22C), 0x400, "callback");
+        assert_eq!(word(&bytes, 0x230), 0x500, "common");
+        assert_eq!(word(&bytes, 0x234), 2, "notifyCount");
+        assert_eq!(word(&bytes, 0x238), 0x222, "notifyArg is the latest");
+        // Cancel drops the pending notifications; the query reads that back.
+        assert_eq!(run(&mut st, &mut bytes, 0x3074_1EF2, [uid, 0, 0, 0]), 0);
+        assert_eq!(run(&mut st, &mut bytes, 0x88DD_1BC8, [uid, 0x200, 0, 0]), 0);
+        assert_eq!(word(&bytes, 0x234), 0, "notifyCount after cancel");
+        assert_eq!(word(&bytes, 0x238), 0, "notifyArg after cancel");
+        // An unknown uid is UNKNOWN_CALLBACK_ID and writes nothing; a null
+        // info pointer answers the same, as the sema/mutex/thread info
+        // queries answer it.
+        for at in 0x200..0x23C {
+            bytes[at] = 0xAA;
+        }
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x88DD_1BC8, [0x7FFF_0000, 0x200, 0, 0]),
+            0x8002_8190,
+            "SCE_KERNEL_ERROR_UNKNOWN_CALLBACK_ID"
+        );
+        assert!(
+            bytes[0x200..0x23C].iter().all(|b| *b == 0xAA),
+            "nothing written"
+        );
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x88DD_1BC8, [uid, 0, 0, 0]),
+            0x8002_8190
+        );
+        // A deleted callback is unknown again.
+        assert_eq!(run(&mut st, &mut bytes, 0xD469_676B, [uid, 0, 0, 0]), 0);
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x88DD_1BC8, [uid, 0x200, 0, 0]),
+            0x8002_8190
         );
     }
 }
