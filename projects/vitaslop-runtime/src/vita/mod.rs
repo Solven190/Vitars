@@ -2929,6 +2929,7 @@ fn dispatch_inner(
             cont!(libkernel::sbl_acmgr_is_game_program(ctx, st))
         }
         lk_nid::GET_MODULE_INFO_BY_ADDR => cont!(libkernel::get_module_info_by_addr(ctx, st)),
+        lk_nid::GET_MODULE_ID_BY_ADDR => cont!(libkernel::get_module_id_by_addr(ctx, st)),
         // No kernel-module loader exists, so loading a module always fails.
         lk_nid::LOAD_START_MODULE | lk_nid::LOAD_START_MODULE_UNDERSCORE => {
             cont!(libkernel::load_start_module(ctx, st))

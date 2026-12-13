@@ -626,6 +626,21 @@ pub(super) fn get_module_info_by_addr(
     }
 }
 
+/// SceUID sceKernelGetModuleIdByAddr(void *addr)
+///
+/// The module an address belongs to, named by the same SceUID
+/// [`get_module_info_by_addr`] reports in its `modid` field: both answer
+/// from the one segment lookup, so a title can turn an address into a
+/// module id and back into that module's description. An address in no
+/// module is the same NOENT the info query answers.
+#[hostcall]
+pub(super) fn get_module_id_by_addr(_ctx: &mut GuestCtx, st: &mut VitaState, addr: Ptr) -> i32 {
+    match st.module_by_addr(addr.addr()) {
+        Some((uid, _)) => uid,
+        None => SCE_KERNEL_ERROR_MODULEMGR_NOENT as i32,
+    }
+}
+
 /// `SCE_KERNEL_ERROR_MODULEMGR_NOENT` (`psp2/kernel/error.h`): no such module.
 const SCE_KERNEL_ERROR_LOAD_MODULE_NOENT: u32 = 0x8002_D01C;
 
@@ -3839,6 +3854,65 @@ mod module_info_tests {
         assert_eq!(word(&ctx, 340 + 16), 0x800, "segment file size");
         assert_eq!(word(&ctx, MODULE_INFO_SIZE - 4), MODULE_STATE_STARTED);
         assert_eq!(word(&ctx, MODULE_INFO_SIZE), 0xdead_beef, "nothing past the struct");
+    }
+
+    /// sceKernelGetModuleIdByAddr names the module an address belongs to with
+    /// the same SceUID the info query reports in its modid field, and an
+    /// address in no module is the family's NOENT.
+    #[test]
+    fn module_id_by_addr_matches_the_info_query_modid() {
+        let module = |name: &str, base: u32| LoadedModule {
+            name: name.to_string(),
+            module_nid: 0,
+            entry: base | 1,
+            stop_entry: 0,
+            exidx_top: 0,
+            exidx_bottom: 0,
+            extab_top: 0,
+            extab_bottom: 0,
+            tls_vaddr: 0,
+            tls_filesz: 0,
+            tls_memsz: 0,
+            segments: vec![(base, 0x1000, 0x800, true, false)],
+        };
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_modules(vec![
+            module("eboot.bin", 0x8100_0000),
+            module("SceLibc", 0x8200_0000),
+        ]);
+        let mut b = vec![0u8; 0x4000];
+        let mut run = |b: &mut [u8], nid: u32, args: [u32; 2]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..2].copy_from_slice(&args);
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            ctx.regs[0]
+        };
+        // Segment starts and last bytes belong to their module; the two
+        // modules get distinct ids.
+        let first = run(&mut b, 0xF579_8C7C, [0x8100_0000, 0]);
+        let second = run(&mut b, 0xF579_8C7C, [0x8200_0FFF, 0]);
+        assert_ne!(first, second);
+        assert_eq!(run(&mut b, 0xF579_8C7C, [0x8100_0FFF, 0]), first);
+        // The id is the modid sceKernelGetModuleInfoByAddr reports.
+        assert_eq!(run(&mut b, 0xD11A_5103, [0x8200_0100, 0x1000]), 0);
+        assert_eq!(
+            u32::from_le_bytes(b[0x1004..0x1008].try_into().unwrap()),
+            second,
+            "modid field"
+        );
+        // Past a segment, between modules and null are in no module: NOENT.
+        let noent = SCE_KERNEL_ERROR_MODULEMGR_NOENT;
+        assert_eq!(run(&mut b, 0xF579_8C7C, [0x8100_1000, 0]), noent);
+        assert_eq!(run(&mut b, 0xF579_8C7C, [0x8150_0000, 0]), noent);
+        assert_eq!(run(&mut b, 0xF579_8C7C, [0, 0]), noent);
     }
 }
 
