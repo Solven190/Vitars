@@ -2817,6 +2817,7 @@ fn dispatch_inner(
         gxm_nid::SET_REGION_CLIP => cont!(gxm::set_region_clip(ctx, st)),
         gxm_nid::COLOR_SURFACE_GET_FORMAT => cont!(gxm::color_surface_get_format(ctx, st)),
         gxm_nid::COLOR_SURFACE_GET_TYPE => cont!(gxm::color_surface_get_type(ctx, st)),
+        gxm_nid::COLOR_SURFACE_IS_ENABLED => cont!(gxm::color_surface_is_enabled(ctx, st)),
         gxm_nid::COLOR_SURFACE_SET_CLIP => cont!(gxm::color_surface_set_clip(ctx, st)),
         gxm_nid::COLOR_SURFACE_GET_CLIP => cont!(gxm::color_surface_get_clip(ctx, st)),
         gxm_nid::COLOR_SURFACE_SET_FORMAT => cont!(gxm::color_surface_set_format(ctx, st)),

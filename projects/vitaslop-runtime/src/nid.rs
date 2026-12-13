@@ -164,6 +164,7 @@ pub mod gxm {
     // Surface / texture / parameter getters and sampler-state setters.
     pub const COLOR_SURFACE_GET_FORMAT: u32 = 0xF3C1_C6C6;
     pub const COLOR_SURFACE_GET_TYPE: u32 = 0x52FD_E962;
+    pub const COLOR_SURFACE_IS_ENABLED: u32 = 0x0E0E_BB57;
     pub const COLOR_SURFACE_SET_CLIP: u32 = 0x8645_6F7B;
     pub const COLOR_SURFACE_GET_CLIP: u32 = 0x07DF_EE4B;
     pub const COLOR_SURFACE_SET_FORMAT: u32 = 0x5F9A_3A16;
@@ -3738,6 +3739,7 @@ pub fn name(func_nid: u32) -> &'static str {
         g::SET_REGION_CLIP => "sceGxmSetRegionClip",
         g::COLOR_SURFACE_GET_FORMAT => "sceGxmColorSurfaceGetFormat",
         g::COLOR_SURFACE_GET_TYPE => "sceGxmColorSurfaceGetType",
+        g::COLOR_SURFACE_IS_ENABLED => "sceGxmColorSurfaceIsEnabled",
         g::COLOR_SURFACE_GET_CLIP => "sceGxmColorSurfaceGetClip",
         g::COLOR_SURFACE_SET_FORMAT => "sceGxmColorSurfaceSetFormat",
         g::COLOR_SURFACE_GET_GAMMA_MODE => "sceGxmColorSurfaceGetGammaMode",

@@ -3922,6 +3922,21 @@ pub(super) fn color_surface_get_type(ctx: &mut GuestCtx, st: &mut VitaState, sur
         .unwrap_or(0)
 }
 
+/// SceBool sceGxmColorSurfaceIsEnabled(const SceGxmColorSurface *surface)
+///
+/// Whether the surface writes colour: one initialised with data behind it,
+/// not the disabled surface `sceGxmColorSurfaceInitDisabled` stamps, whose
+/// data address is the disabled marker, and not an address holding no
+/// surface at all, which answers false like the other getters' default.
+#[hostcall]
+pub(super) fn color_surface_is_enabled(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    surface: u32,
+) -> u32 {
+    resolve_color_surface(ctx, st, surface).is_some_and(|s| s.data_addr != 0) as u32
+}
+
 /// void sceGxmColorSurfaceSetClip(SceGxmColorSurface *surface, unsigned int xMin,
 ///     unsigned int yMin, unsigned int xMax, unsigned int yMax)
 /// The color-surface clip rectangle constrains where a scene writes. It is RECORDED for
@@ -9221,5 +9236,80 @@ mod scene_ex_fill_native_tests {
         assert_ne!(r.bytes[0x200..0x210], [0u8; 16], "not all zero");
         assert_eq!(r.bytes[0x220], 0xA5, "past the id is untouched");
         assert_eq!(r.dispatch(0x6E28_3E2E, &[0]), 0x8002_0005);
+    }
+}
+
+#[cfg(test)]
+mod gxmcolorsurfaceenabled_tests {
+    use super::*;
+    use crate::host_calls::{SliceMemory, VFP_ARG_COUNT};
+    use crate::world::DeterministicWorld;
+    use vitaslop_transpiler::abi::{REG_COUNT, SP};
+
+    #[test]
+    fn color_surface_is_enabled_reports_the_disabled_marker() {
+        const IS_ENABLED: u32 = 0x0E0E_BB57;
+        const INIT: u32 = 0xED0F_6E25;
+        const INIT_DISABLED: u32 = 0x6136_39FA;
+        const SET_DATA: u32 = 0x537C_A400;
+        const GET_DATA: u32 = 0x2DB6_026C;
+        const DISABLED: u32 = 0x100;
+        const ENABLED: u32 = 0x140;
+        const COPY: u32 = 0x180;
+        const UNINIT: u32 = 0x1C0;
+        const STACK: u32 = 0x800;
+        let mut st = VitaState::new(0, 0x1000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x1000];
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, args: &[u32]| {
+            let mut regs = [0u32; REG_COUNT];
+            for (i, a) in args.iter().enumerate() {
+                if i < 4 {
+                    regs[i] = *a;
+                } else {
+                    let at = STACK as usize + 4 * (i - 4);
+                    b[at..at + 4].copy_from_slice(&a.to_le_bytes());
+                }
+            }
+            regs[SP] = STACK;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(outcome, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        // No surface at all answers false, like the other getters' default.
+        assert_eq!(run(&mut st, &mut b, IS_ENABLED, &[0]), 0);
+        assert_eq!(run(&mut st, &mut b, IS_ENABLED, &[UNINIT]), 0);
+        // The disabled surface a depth-only pass binds is not enabled.
+        assert_eq!(run(&mut st, &mut b, INIT_DISABLED, &[DISABLED]), 0);
+        assert_eq!(run(&mut st, &mut b, IS_ENABLED, &[DISABLED]), 0);
+        // A surface initialised over data is enabled, and so is a copy of
+        // its struct, which resolves from the guest bytes alone.
+        assert_eq!(
+            run(
+                &mut st,
+                &mut b,
+                INIT,
+                &[ENABLED, 0, 0, 0, 0, 64, 32, 64, 0x400]
+            ),
+            0
+        );
+        assert_eq!(run(&mut st, &mut b, IS_ENABLED, &[ENABLED]), 1);
+        let (head, tail) = b.split_at_mut(COPY as usize);
+        tail[..0x30].copy_from_slice(&head[ENABLED as usize..ENABLED as usize + 0x30]);
+        assert_eq!(run(&mut st, &mut b, IS_ENABLED, &[COPY]), 1);
+        // Rebinding the data moves the answer with it, both ways.
+        assert_eq!(run(&mut st, &mut b, SET_DATA, &[ENABLED, 0]), 0);
+        assert_eq!(run(&mut st, &mut b, IS_ENABLED, &[ENABLED]), 0);
+        assert_eq!(run(&mut st, &mut b, SET_DATA, &[ENABLED, 0x500]), 0);
+        assert_eq!(run(&mut st, &mut b, IS_ENABLED, &[ENABLED]), 1);
+        assert_eq!(run(&mut st, &mut b, GET_DATA, &[ENABLED]), 0x500);
+        // Disabling a live surface answers false again.
+        assert_eq!(run(&mut st, &mut b, INIT_DISABLED, &[ENABLED]), 0);
+        assert_eq!(run(&mut st, &mut b, IS_ENABLED, &[ENABLED]), 0);
     }
 }
