@@ -4238,6 +4238,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vitaslop-dynarmic"
+version = "0.1.0"
+dependencies = [
+ "vitaslop-conformance-harness",
+ "vitaslop-conformance-suite-arm",
+ "vitaslop-loader",
+ "vitaslop-runtime",
+]
+
+[[package]]
 name = "vitaslop-frontend"
 version = "0.1.0"
 dependencies = [

@@ -176,6 +176,28 @@ cargo build --release -p vitaslop-desktop --manifest-path projects/Cargo.toml
 cd projects/vitaslop-web && node build.mjs && node serve.mjs
 ```
 
+## Dynarmic experiment
+
+The `dynarmic-engine` branch contains an opt-in Dynarmic CPU backend
+experiment. The Wasm/Cranelift backend remains the default.
+
+Dynarmic is included as a Git submodule at `external/dynarmic`, pointing
+to [Solven190/Vitaks](https://github.com/Solven190/Vitaks), our fork of
+[Vita3K/dynarmic](https://github.com/Vita3K/dynarmic). The submodule is
+pinned to commit `fb742ec477491c48529800b0fc6aca0e09db759a`, which adds
+unprivileged load/store forms, NEON gaps, fault-precision and
+FPSCR fixes on top of the Vita3K fork. Dynarmic is
+licensed under 0BSD; see `external/dynarmic/LICENSE.txt` after initializing
+the submodule and `projects/vitaslop-dynarmic/THIRD_PARTY_NOTICES.md` for
+dependency notices. Vita3K and VitaSharp are references only; no code is
+copied from either project.
+
+Initialize the submodule only when building the experiment:
+
+```
+git submodule update --init external/dynarmic
+```
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
