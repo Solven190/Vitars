@@ -526,6 +526,22 @@ pub(super) fn sbl_acmgr_is_game_program(ctx: &mut GuestCtx, result: Ptr) -> i32 
     }
 }
 
+/// int _sceUlobjMgrRegisterLibultProtocolRevision(SceUInt32 revision)
+///
+/// FW 3.60 only validates the value and keeps no revision state: the
+/// revision must be at least 0x01800000 and its low 16 bits must not
+/// all be zero, and anything else is refused with
+/// `SCE_KERNEL_ERROR_INVALID_ARGUMENT`. Nothing is registered, so a
+/// valid revision succeeds every time it is presented.
+#[hostcall]
+pub(super) fn ulobj_register_protocol_revision(_st: &mut VitaState, revision: u32) -> i32 {
+    if revision >= 0x0180_0000 && revision & 0xFFFF != 0 {
+        0
+    } else {
+        SCE_KERNEL_ERROR_INVALID_ARGUMENT as i32
+    }
+}
+
 /// `SCE_KERNEL_ERROR_INVALID_ARGUMENT`.
 const SCE_KERNEL_ERROR_INVALID_ARGUMENT: u32 = 0x8002_0005;
 /// `SCE_KERNEL_ERROR_MODULEMGR_NOENT`: no loaded module covers the address.
@@ -4254,5 +4270,53 @@ mod getcpuid_tests {
         let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
         assert_eq!(word(&b, 0x300 + 76), 0);
         assert_eq!(word(&b, 0x300 + 80), 0);
+    }
+}
+
+#[cfg(test)]
+mod ulobj_revision_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    /// `_sceUlobjMgrRegisterLibultProtocolRevision`, dispatched by its raw
+    /// NID: FW 3.60 only validates the revision and keeps no state, so a
+    /// revision at or above 0x01800000 with a nonzero low half succeeds
+    /// (repeatedly, since nothing is registered), and every other value
+    /// is refused with `SCE_KERNEL_ERROR_INVALID_ARGUMENT`.
+    #[test]
+    fn libult_protocol_revision_is_validated_not_stored() {
+        const REGISTER_REVISION: u32 = 0x50F2_F2AA;
+        const INVALID_ARGUMENT: i32 = 0x8002_0005u32 as i32;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        let run = |st: &mut VitaState, b: &mut [u8], revision: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = revision;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, REGISTER_REVISION, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{REGISTER_REVISION:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        // The smallest accepted revision, and one above it, twice: no
+        // state is kept, so the second registration cannot conflict.
+        assert_eq!(run(&mut st, &mut b, 0x0180_0001), 0);
+        assert_eq!(run(&mut st, &mut b, 0x0180_0001), 0);
+        assert_eq!(run(&mut st, &mut b, 0x0360_1234), 0);
+        // Below the floor, a zero low half at and above the floor, and
+        // zero itself are all the published refusal.
+        assert_eq!(run(&mut st, &mut b, 0x017F_FFFF), INVALID_ARGUMENT);
+        assert_eq!(run(&mut st, &mut b, 0x0180_0000), INVALID_ARGUMENT);
+        assert_eq!(run(&mut st, &mut b, 0xFFFF_0000), INVALID_ARGUMENT);
+        assert_eq!(run(&mut st, &mut b, 0), INVALID_ARGUMENT);
+        // A refusal stores nothing either: a valid revision still passes.
+        assert_eq!(run(&mut st, &mut b, 0x0180_0001), 0);
     }
 }

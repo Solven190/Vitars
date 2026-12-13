@@ -3976,6 +3976,9 @@ fn dispatch_inner(
             SvcOutcome::Continue
         }
         sv_nid::NET_GET_MAC_ADDRESS => cont!(services::netctl::net_get_mac_address(ctx, st)),
+        sv_nid::ULOBJ_REGISTER_PROTOCOL_REVISION => {
+            cont!(libkernel::ulobj_register_protocol_revision(ctx, st))
+        }
         // Everything else here is an init/register that simply succeeds offline.
         sv_nid::NET_CTL_INIT
         | sv_nid::NP_INIT
@@ -3983,7 +3986,6 @@ fn dispatch_inner(
         | sv_nid::NP_BASIC_REGISTER_HANDLER
         // NpBasic per-frame pump: no presence/friend events exist off-console.
         | sv_nid::NP_BASIC_CHECK_CALLBACK
-        | sv_nid::ULOBJ_REGISTER_PROTOCOL_REVISION
         | sv_nid::APPUTIL_INIT
         // SceAppMgr: claim the shared background-music port. On the console this
         // arbitrates against the system's own music player; nothing else is playing
