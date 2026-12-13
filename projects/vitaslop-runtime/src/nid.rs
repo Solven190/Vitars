@@ -1863,6 +1863,10 @@ pub mod services {
     pub const POWER_IS_LOW_BATTERY: u32 = 0xD307_5926;
     pub const POWER_IS_SUSPEND_REQUIRED: u32 = 0x78A1_A796;
     pub const POWER_GET_BATTERY_LIFE_PERCENT: u32 = 0x2085_D15D;
+    pub const POWER_GET_BATTERY_TEMP: u32 = 0x28E1_2023;
+    pub const POWER_GET_BATTERY_VOLT: u32 = 0x483C_E86B;
+    pub const POWER_GET_BATTERY_REMAIN_CAPACITY: u32 = 0x94F5_A53F;
+    pub const POWER_GET_BATTERY_FULL_CAPACITY: u32 = 0xFD18_A0FF;
     pub const POWER_SET_USING_WIRELESS: u32 = 0x4D69_5C1F;
     pub const POWER_GET_USING_WIRELESS: u32 = 0xD541_FF03;
     // SceCommonDialog: shared config for the dialog families, plus the trophy-setup
@@ -4170,6 +4174,10 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::POWER_IS_LOW_BATTERY => "scePowerIsLowBattery",
         sv::POWER_IS_SUSPEND_REQUIRED => "scePowerIsSuspendRequired",
         sv::POWER_GET_BATTERY_LIFE_PERCENT => "scePowerGetBatteryLifePercent",
+        sv::POWER_GET_BATTERY_TEMP => "scePowerGetBatteryTemp",
+        sv::POWER_GET_BATTERY_VOLT => "scePowerGetBatteryVolt",
+        sv::POWER_GET_BATTERY_REMAIN_CAPACITY => "scePowerGetBatteryRemainCapacity",
+        sv::POWER_GET_BATTERY_FULL_CAPACITY => "scePowerGetBatteryFullCapacity",
         sv::POWER_SET_USING_WIRELESS => "scePowerSetUsingWireless",
         sv::POWER_GET_USING_WIRELESS => "scePowerGetUsingWireless",
         sv::COMMON_DIALOG_SET_CONFIG_PARAM => "sceCommonDialogSetConfigParam",

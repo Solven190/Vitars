@@ -39,7 +39,11 @@ const SCE_POWER_ERROR_NO_BATTERY: u32 = 0x802B_0100;
 const SCE_POWER_ERROR_DETECTING: u32 = 0x802B_0101;
 
 /// Battery/power query from the host world: 0 online, 1 exists,
-/// 2 charging, 3 low, 4 suspend-required, 5 percent.
+/// 2 charging, 3 low, 4 suspend-required, 5 percent, 6 temperature
+/// (degrees Celsius times 100), 7 voltage (mV), 8 remaining capacity
+/// (mAh), 9 full capacity (mAh). The four detail readings answer from
+/// the same host battery the percent does, with the same refusals: no
+/// battery, or a battery whose reading the host has not reported.
 pub(in crate::vita) fn power_query(ctx: &mut GuestCtx, st: &mut VitaState, kind: u32) {
     ctx.ret(power_answer(st.world.poll_power(), kind));
 }
@@ -63,10 +67,23 @@ fn power_answer(p: crate::world::HostPower, kind: u32) -> u32 {
             Err(SCE_POWER_ERROR_NO_BATTERY) => 0,
             Err(error) => error,
         },
-        _ => match percent {
+        5 => match percent {
             Ok(value) => u32::from(value),
             Err(error) => error,
         },
+        _ => {
+            let detail = match kind {
+                6 => p.temp_c.map(|c| (c * 100.0).round() as i32 as u32),
+                7 => p.voltage_mv,
+                8 => p.remain_mah,
+                _ => p.full_mah,
+            };
+            match (p.present, detail) {
+                (false, _) => SCE_POWER_ERROR_NO_BATTERY,
+                (true, None) => SCE_POWER_ERROR_DETECTING,
+                (true, Some(value)) => value,
+            }
+        }
     }
 }
 
@@ -119,5 +136,68 @@ mod power_answer_tests {
         let charging = power(Some(4), true, true, true);
         assert_eq!(power_answer(charging, 2), 1);
         assert_eq!(power_answer(charging, 4), 0);
+    }
+
+    #[test]
+    fn battery_detail_getters_report_the_host_battery() {
+        // scePowerGetBattery{Temp,Volt,RemainCapacity,FullCapacity},
+        // dispatched by raw NID: the host world already carries all four
+        // readings, so each getter answers in its published unit.
+        struct Battery(std::sync::Arc<std::sync::Mutex<HostPower>>);
+        impl crate::world::World for Battery {
+            fn monotonic_us(&mut self) -> u64 {
+                0
+            }
+            fn wall_us(&mut self) -> u64 {
+                0
+            }
+            fn poll_ctrl(&mut self, _port: u32) -> crate::world::CtrlFrame {
+                crate::world::CtrlFrame::default()
+            }
+            fn fill_random(&mut self, _buf: &mut [u8]) {}
+            fn poll_power(&mut self) -> HostPower {
+                *self.0.lock().unwrap()
+            }
+        }
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(HostPower {
+            percent: Some(73),
+            charging: false,
+            online: false,
+            present: true,
+            temp_c: Some(31.5),
+            voltage_mv: Some(4123),
+            remain_mah: Some(1800),
+            full_mah: Some(2210),
+        }));
+        let mut st = VitaState::new(0, 0x1000, Box::new(Battery(shared.clone())));
+        let mut mem = vec![0u8; 0x1000];
+        let mut run = |mem: &mut [u8], nid: u32| {
+            let mut regs = [0u32; 16];
+            regs[13] = 0xF00;
+            let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
+            let mut slice = crate::host_calls::SliceMemory(mem);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
+            let outcome = super::super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            ctx.regs[0]
+        };
+        // Temp is degrees Celsius times 100, volt is mV, capacities mAh.
+        assert_eq!(run(&mut mem, 0x28E1_2023), 3150);
+        assert_eq!(run(&mut mem, 0x483C_E86B), 4123);
+        assert_eq!(run(&mut mem, 0x94F5_A53F), 1800);
+        assert_eq!(run(&mut mem, 0xFD18_A0FF), 2210);
+        // No battery: the same refusal the percent getter gives.
+        shared.lock().unwrap().present = false;
+        for nid in [0x28E1_2023, 0x483C_E86B, 0x94F5_A53F, 0xFD18_A0FF] {
+            assert_eq!(run(&mut mem, nid), SCE_POWER_ERROR_NO_BATTERY);
+        }
+        // Present but unreported: detecting, as an unreported percent is.
+        *shared.lock().unwrap() = power(Some(73), false, false, true);
+        for nid in [0x28E1_2023, 0x483C_E86B, 0x94F5_A53F, 0xFD18_A0FF] {
+            assert_eq!(run(&mut mem, nid), SCE_POWER_ERROR_DETECTING);
+        }
     }
 }
