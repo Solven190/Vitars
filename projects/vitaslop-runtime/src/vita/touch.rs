@@ -10,6 +10,7 @@
 //! (one observed title logs `touchUpdate::351 ret=0` every frame and wedges its input
 //! pipeline on it). Reporting one valid sample keeps that update on its normal path.
 
+use crate::SvcOutcome;
 use crate::host_calls::{GuestCtx, VitaState};
 use crate::hostcall;
 
@@ -32,6 +33,10 @@ pub(crate) struct TouchState {
     /// The last sample each panel handed the guest, `(timestamp us, the SceTouchData bytes)`,
     /// so a read can report the samples taken SINCE it - see [`fill_touch`].
     last: [Option<(u64, Vec<u8>)>; 2],
+    /// Panel period of the last blocking read on each panel, front then back:
+    /// a repeat read of one panel inside its period waits for the next sample,
+    /// while the other panel's sample for that period is already available.
+    last_blocking_read_period: [Option<u64>; 2],
 }
 
 impl Default for TouchState {
@@ -42,6 +47,7 @@ impl Default for TouchState {
             next_id: 0,
             force: [false; 2],
             last: [None, None],
+            last_blocking_read_period: [None, None],
         }
     }
 }
@@ -283,17 +289,40 @@ pub(super) fn get_sampling_state(
 }
 
 /// int sceTouchRead(SceUInt32 port, SceTouchData *pData, SceUInt32 nBufs)
-/// The blocking read; served without parking, like the pad read (the display flip
-/// is the frame-pacing yield).
-#[hostcall]
-pub(super) fn read(
-    ctx: &mut GuestCtx,
-    st: &mut VitaState,
-    _port: u32,
-    data: Ptr,
-    nbufs: u32,
-) -> i32 {
-    fill_touch(ctx, st, _port, data.addr(), nbufs, false)
+///
+/// The blocking read: it parks on the panel's sampling grid, exactly as the pad's
+/// blocking read does (see [`super::ctrl::read_buffer_positive`]). Serving it
+/// immediately left a dedicated touch thread with nothing pacing it before the
+/// first display flip, so it could burn whole scheduler quanta while loading.
+/// The sample is filled and the result written BEFORE parking, because a woken
+/// thread resumes inside the call with the registers it parked with. The
+/// run-to-completion host has no scheduler to park against and keeps continuing;
+/// `sceTouchPeek` is the polling form and never parks. A panel's sample for the
+/// current period is available immediately; only a repeat blocking read of the
+/// same panel inside that period waits for the next sample, so reading the front
+/// and back panels in one update never parks twice.
+pub(super) fn read(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    let (port, data, nbufs) = (ctx.arg(0), ctx.arg(1), ctx.arg(2));
+    if port > 1 {
+        ctx.ret(SCE_TOUCH_ERROR_INVALID_ARG as u32);
+        return SvcOutcome::Continue;
+    }
+    let n = fill_touch(ctx, st, port, data, nbufs, false);
+    ctx.ret(n as u32);
+    if !st.is_preemptive() {
+        return SvcOutcome::Continue;
+    }
+    let period = st.now_us() / PANEL_PERIOD_US;
+    let repeat = st.touch.last_blocking_read_period[port as usize].is_some_and(|last| last >= period);
+    if !repeat {
+        st.touch.last_blocking_read_period[port as usize] = Some(period);
+        return SvcOutcome::Continue;
+    }
+    // The park wakes into the next period and claims it, so a tight loop on one
+    // panel runs at the panel rate, not twice it.
+    st.touch.last_blocking_read_period[port as usize] = Some(period + 1);
+    st.vblank_park(1, PANEL_PERIOD_US);
+    SvcOutcome::Block
 }
 
 /// int sceTouchEnableTouchForce(SceUInt32 port)
@@ -333,7 +362,11 @@ pub(super) fn peek(
     data: Ptr,
     nbufs: u32,
 ) -> i32 {
-    fill_touch(ctx, st, _port, data.addr(), nbufs, true)
+    if _port > 1 {
+        SCE_TOUCH_ERROR_INVALID_ARG
+    } else {
+        fill_touch(ctx, st, _port, data.addr(), nbufs, true)
+    }
 }
 
 #[cfg(test)]
@@ -453,6 +486,92 @@ mod tests {
         assert_eq!(panel_ids(&mut st, 0, &[finger(0)])[0], 127);
         panel_ids(&mut st, 0, &[]);
         assert_eq!(panel_ids(&mut st, 0, &[finger(0)])[0], 0, "wraps at 128");
+    }
+
+    /// The blocking read parks until the next panel sample; the polling peek and a
+    /// run-to-completion host do not. A dedicated touch thread looping on the read
+    /// otherwise has nothing pacing it before the first display flip.
+    #[test]
+    fn a_blocking_read_parks_until_the_next_panel_sample() {
+        let shared = std::sync::Arc::new(std::sync::Mutex::new((
+            crate::world::TouchFrame::default(),
+            1_000_000u64,
+        )));
+        let mut st = VitaState::new(0, 0x1000, Box::new(Panel(shared.clone())));
+        st.set_preemptive(true);
+        let mut mem = vec![0u8; 0x1000];
+        let run = |mem: &mut [u8], st: &mut VitaState, nid: u32, port: u32, nbufs: u32| {
+            let mut regs = [0u32; 16];
+            regs[..3].copy_from_slice(&[port, 0x100, nbufs]);
+            regs[13] = 0xF00;
+            let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
+            let mut slice = crate::host_calls::SliceMemory(mem);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, st);
+            (outcome, ctx.regs[0] as i32)
+        };
+        let stamp = |mem: &[u8]| u64::from_le_bytes(mem[0x100..0x108].try_into().unwrap());
+
+        // Both panels' samples for the current period are available: reading
+        // the front and back panels in one update does not park.
+        let (outcome, n) = run(&mut mem, &mut st, 0x169A_1D58, 0, 1);
+        assert!(matches!(outcome, crate::SvcOutcome::Continue));
+        assert_eq!(n, 1);
+        assert_eq!(stamp(&mem), 0);
+        let (outcome, n) = run(&mut mem, &mut st, 0x169A_1D58, 1, 1);
+        assert!(matches!(outcome, crate::SvcOutcome::Continue));
+        assert_eq!(n, 1);
+
+        // A repeat blocking read of one panel inside its period parks to the
+        // first panel edge strictly after now.
+        let (outcome, n) = run(&mut mem, &mut st, 0x169A_1D58, 0, 1);
+        assert!(matches!(outcome, crate::SvcOutcome::Block), "the blocking read parks");
+        assert_eq!(n, 1);
+        st.advance_time_to(PANEL_PERIOD_US - 1);
+        assert!(st.take_wakes().is_empty(), "not woken before the panel edge");
+        st.advance_time_to(PANEL_PERIOD_US);
+        assert_eq!(st.take_wakes().len(), 1, "woken at the panel edge");
+
+        // The park claimed the period it woke into: a tight loop on one panel
+        // parks again at once, running at the panel rate, not twice it.
+        let (outcome, n) = run(&mut mem, &mut st, 0x169A_1D58, 0, 1);
+        assert!(matches!(outcome, crate::SvcOutcome::Block));
+        assert_eq!(n, 1);
+        assert_eq!(stamp(&mem), PANEL_PERIOD_US);
+        st.advance_time_to(2 * PANEL_PERIOD_US);
+        assert_eq!(st.take_wakes().len(), 1);
+
+        // A read in a later period than the last one claimed is available at
+        // once, as a frame-paced title's once-per-frame read is.
+        st.advance_time_to(4 * PANEL_PERIOD_US);
+        let (outcome, n) = run(&mut mem, &mut st, 0x169A_1D58, 0, 1);
+        assert!(matches!(outcome, crate::SvcOutcome::Continue));
+        assert_eq!(n, 1);
+        assert_eq!(stamp(&mem), 4 * PANEL_PERIOD_US);
+
+        // A port with no panel behind it is refused without parking.
+        let (outcome, n) = run(&mut mem, &mut st, 0x169A_1D58, 2, 1);
+        assert!(matches!(outcome, crate::SvcOutcome::Continue));
+        assert_eq!(n, SCE_TOUCH_ERROR_INVALID_ARG);
+
+        // sceTouchPeek is the polling form: it fills every buffer and continues,
+        // and refuses a port with no panel behind it like the read does.
+        let (outcome, n) = run(&mut mem, &mut st, 0xFF08_2DF0, 0, 4);
+        assert!(matches!(outcome, crate::SvcOutcome::Continue), "peek does not park");
+        assert_eq!(n, 4);
+        let (outcome, n) = run(&mut mem, &mut st, 0xFF08_2DF0, 2, 1);
+        assert!(matches!(outcome, crate::SvcOutcome::Continue));
+        assert_eq!(n, SCE_TOUCH_ERROR_INVALID_ARG);
+
+        // A run-to-completion host has no scheduler to park against, even on a
+        // repeat read inside one period.
+        let mut st = VitaState::new(0, 0x1000, Box::new(Panel(shared)));
+        let (outcome, n) = run(&mut mem, &mut st, 0x169A_1D58, 0, 1);
+        assert!(matches!(outcome, crate::SvcOutcome::Continue));
+        assert_eq!(n, 1);
+        let (outcome, n) = run(&mut mem, &mut st, 0x169A_1D58, 0, 1);
+        assert!(matches!(outcome, crate::SvcOutcome::Continue));
+        assert_eq!(n, 1);
     }
 
     #[test]

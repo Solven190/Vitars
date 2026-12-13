@@ -178,7 +178,7 @@ pub const OVERRIDABLE: &[&str] = &[
     // The TOP arm of the non-suspending-trap A/B: the DERIVED fast set - every `cont!`
     // `VITASLOP_SMP`: serve parked GPU waits before each present, waiting up to <ms> for one; -1 = after it.
     "VITASLOP_EARLY_GRACE_MS",
-    // dispatch arm, ~870 NIDs - instead of the 23 hand-picked ones that are still the default.
+    // dispatch arm, 872 NIDs - instead of the 22 hand-picked ones that are still the default.
     // `1`: an early completion waits for every in-flight readback of its targets (old rule).
     "VITASLOP_EARLY_WAIT_ANY",
     // `1`: guest memory accesses are bounds-checked in code instead of by signal-based
@@ -187,7 +187,7 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITASLOP_EXPLICIT_BOUNDS",
     // Browser-reachable for the same reason `VITASLOP_NO_FAST_IMPORT` is - the two traps only
     // differ there, and the JSPI stack switch this removes is what a phone pays most for - and
-    // together with that knob it gives one build all three points: nothing fast, today's 23,
+    // together with that knob it gives one build all three points: nothing fast, today's 22,
     // and every admissible arm. Read at LINK time; set it before the run, not during it.
     "VITASLOP_FAST_IMPORT_CURATED",
     // `1`: a fiber's backing thread runs at its runner's priority and mask (default: priority 0xA0, any core).

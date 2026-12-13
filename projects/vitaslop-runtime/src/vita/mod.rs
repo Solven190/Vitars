@@ -400,8 +400,8 @@ pub fn never_returns(func_nid: u32) -> bool {
 /// That closes the footgun the hand-written list documented and could not enforce: a handler
 /// that grows a parking path has to start returning its own `SvcOutcome`, which takes its arm
 /// out of the `cont!` shape, which takes it out of this set - one edit, mechanically. And it
-/// closes the other direction, which cost more: the written list named 23 NIDs drawn from ONE
-/// racing title's profile, while 684 arms (873 NIDs) qualify. On a device capture of a fighting title
+/// closes the other direction, which cost more: the written list named 22 NIDs drawn from ONE
+/// racing title's profile, while 683 arms (872 NIDs) qualify. On a device capture of a fighting title
 /// 318 of 456 host calls a frame took the suspending path; nearly all of them are `cont!`
 /// arms that no profile had ever put in front of anyone.
 ///
@@ -435,8 +435,8 @@ pub fn never_returns(func_nid: u32) -> bool {
 /// # The A/B arms, and why the DEFAULT is still the old list
 /// Three points from ONE build, chosen at run time:
 /// - `VITASLOP_NO_FAST_IMPORT=1` - nothing is fast, every call takes the suspending trap;
-/// - the default - the hand-written 23 ([`CURATED_FAST_NIDS`]), i.e. today's behaviour;
-/// - `VITASLOP_FAST_IMPORT_CURATED=1` - the old hand-written 23 (the falsifier; derived is now the default).
+/// - the default - the hand-written 22 ([`CURATED_FAST_NIDS`]), i.e. today's behaviour;
+/// - `VITASLOP_FAST_IMPORT_CURATED=1` - the old hand-written 22 (the falsifier; derived is now the default).
 ///
 /// The derived set is not the default YET, and that is deliberate: it is one of three
 /// independent guest-CPU changes in flight, and they are being priced in ONE batch against a
@@ -605,7 +605,7 @@ pub const FAST_EXCLUDED: &[(u32, &str)] = &[
 
 /// The hand-written fast list as it stood before the set was derived, and still the DEFAULT
 /// until the derived set is priced - it is the middle point of the A/B, so one build can hold
-/// "today's 23" against "all-slow" and "derived" without a second binary in the comparison.
+/// "today's 22" against "all-slow" and "derived" without a second binary in the comparison.
 ///
 /// `the_curated_list_is_a_subset_of_the_derived_one` holds it to the derivation: every name
 /// here must still be admitted by the shape test, so this cannot quietly become a second,
@@ -633,11 +633,10 @@ pub const CURATED_FAST_NIDS: &[u32] = &[
     sv_nid::APP_MGR_GET_APP_STATE,
     sv_nid::SYSTEM_GESTURE_UPDATE_TOUCH_RECOGNIZER,
     sv_nid::SYSTEM_GESTURE_GET_TOUCH_EVENTS_COUNT,
-    sv_nid::TOUCH_READ,
 ];
 
-/// Whether to use the DERIVED fast set - every `cont!` dispatch arm, 873 NIDs over 684 arms -
-/// rather than the 23 hand-picked ones. **DERIVED IS THE DEFAULT**;
+/// Whether to use the DERIVED fast set - every `cont!` dispatch arm, 872 NIDs over 683 arms -
+/// rather than the 22 hand-picked ones. **DERIVED IS THE DEFAULT**;
 /// `VITASLOP_FAST_IMPORT_CURATED=1` is the falsifier that restores the hand-written list.
 /// Read at LINK time, so it must be set for the whole run.
 ///
@@ -3745,7 +3744,7 @@ fn dispatch_inner(
         sv_nid::TOUCH_ENABLE_TOUCH_FORCE => cont!(touch::enable_touch_force(ctx, st)),
         sv_nid::TOUCH_DISABLE_TOUCH_FORCE => cont!(touch::disable_touch_force(ctx, st)),
         sv_nid::TOUCH_GET_SAMPLING_STATE => cont!(touch::get_sampling_state(ctx, st)),
-        sv_nid::TOUCH_READ => cont!(touch::read(ctx, st)),
+        sv_nid::TOUCH_READ => touch::read(ctx, st),
         sv_nid::TOUCH_PEEK => cont!(touch::peek(ctx, st)),
         sv_nid::TOUCH_GET_PANEL_INFO => cont!(touch::get_panel_info(ctx, st)),
         // No online account off-console: identity calls report signed-out so the

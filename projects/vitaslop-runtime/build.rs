@@ -6,7 +6,7 @@
 //! SHAPE of the dispatch arm - `cont!(handler(..))`, an unconditional `Continue` around a
 //! handler that returns nothing, so it cannot block, reschedule, flip or exit - but the list
 //! was WRITTEN OUT, by hand, from one title's host-call profile. That made it wrong in both
-//! directions at once: it named 23 of the ~683 arms that qualify (every other title paid a
+//! directions at once: it named 23 of the ~684 arms that qualified (every other title paid a
 //! JSPI stack switch for calls that provably never suspend), and keeping it right depended on
 //! a human remembering to edit it when a handler grew a parking path.
 //!
