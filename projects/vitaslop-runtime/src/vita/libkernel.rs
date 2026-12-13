@@ -364,6 +364,15 @@ const THREAD_INFO_ATTR: u32 = 40;
 /// a core the thread never touched.
 const ONLY_CPU_ID: u32 = 0;
 
+/// int sceKernelGetCpuId(void)
+///
+/// The CPU the calling thread is running on: [`ONLY_CPU_ID`], the same id
+/// [`get_thread_info`] reports as both current and last-executed.
+#[hostcall]
+pub(super) fn get_cpu_id(_st: &mut VitaState) -> u32 {
+    ONLY_CPU_ID
+}
+
 /// int sceKernelGetThreadInfo(SceUID thid, SceKernelThreadInfo *info)
 ///
 /// Fill the guest's thread-info struct. `thid` 0 is the calling thread. Everything
@@ -4026,5 +4035,56 @@ mod libssp_tests {
         // Discovery stops after either spelling, as after a noreturn call.
         assert!(super::super::never_returns(0x39AD_080B));
         assert!(super::super::never_returns(0x3769_1BF8));
+    }
+}
+
+#[cfg(test)]
+mod getcpuid_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    /// `sceKernelGetCpuId`, dispatched by its raw NID: it names the one CPU
+    /// this scheduler runs guest threads on, the same id thread info reports
+    /// as both the current and the last-executed CPU.
+    #[test]
+    fn get_cpu_id_names_the_one_modelled_cpu() {
+        const GET_CPU_ID: u32 = 0x2704_CFEE;
+        const CREATE_THREAD: u32 = 0xC5C1_1EE7;
+        const GET_THREAD_INFO: u32 = 0x8D9C_5461;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        let mut b = vec![0xFFu8; 0x1000];
+        b[0x100..0x107].copy_from_slice(b"worker\0");
+        // Stack args for create: attr, cpu affinity mask, option.
+        for (at, v) in [(0x600usize, 1u32), (0x604, 0x0001_0000), (0x608, 0)] {
+            b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, args: &[u32]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..args.len()].copy_from_slice(args);
+            regs[13] = 0x600;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut st, &mut b, GET_CPU_ID, &[]), 0);
+        assert_eq!(run(&mut st, &mut b, GET_CPU_ID, &[]), 0);
+        // A created thread's info agrees, over the poisoned buffer:
+        // currentCpuId and lastExecutedCpuId sit past the 32-byte name and
+        // the nine words before them.
+        let id = run(&mut st, &mut b, CREATE_THREAD, &[0x100, 0x2000, 0x40, 0x4000]);
+        assert!(id > 0, "create thread {id:#x}");
+        assert_eq!(run(&mut st, &mut b, GET_THREAD_INFO, &[id as u32, 0x300]), 0);
+        let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        assert_eq!(word(&b, 0x300 + 76), 0);
+        assert_eq!(word(&b, 0x300 + 80), 0);
     }
 }

@@ -443,6 +443,8 @@ pub mod sysmem {
     pub const GET_MODEL: u32 = 0xD0D4_F729;
     pub const GET_MODEL_FOR_CDIALOG: u32 = 0xA2CB_322F;
     pub const IS_PS_VITA_TV: u32 = 0x1453_A5E5;
+    /// The one CPU guest threads run on; see `vita::libkernel::get_cpu_id`.
+    pub const GET_CPU_ID: u32 = 0x2704_CFEE;
     /// `sceKernelGetFreeMemorySize`: what is left in each user partition.
     pub const GET_FREE_MEMORY_SIZE: u32 = 0x87CC_580B;
     /// The JIT interface: a block meant for code the process generates, and the calls that
@@ -3348,6 +3350,7 @@ pub fn name(func_nid: u32) -> &'static str {
         s::GET_MODEL => "sceKernelGetModel",
         s::GET_MODEL_FOR_CDIALOG => "sceKernelGetModelForCDialog",
         s::IS_PS_VITA_TV => "sceKernelIsPSVitaTV",
+        s::GET_CPU_ID => "sceKernelGetCpuId",
         sv::MOTION_GET_STATE => "sceMotionGetState",
         sv::RTC_GET_CURRENT_CLOCK_LOCAL_TIME => "sceRtcGetCurrentClockLocalTime",
         sv::RTC_GET_TICK => "sceRtcGetTick",
