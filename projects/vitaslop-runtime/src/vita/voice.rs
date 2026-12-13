@@ -49,6 +49,12 @@ use crate::hostcall;
 ///   `TOPOLOGY`        - a connection asked for between ports that cannot carry audio
 const SCE_VOICE_ERROR_ARG_INVALID: i32 = 0x8010_4001u32 as i32;
 
+/// The published FW 3.60 codes [`set_port_attr`] answers with: its header
+/// names both, unlike the sibling entry points above, which keep the
+/// modelled code until their own codes are published per function.
+const SCE_VOICE_ERROR_INVALID_PORT_ID: i32 = 0x804E_0804u32 as i32;
+const SCE_VOICE_ERROR_INVALID_ARGUMENT: i32 = 0x804E_0805u32 as i32;
+
 /// Every live port, in creation order. A `Vec` and not a counter: `sceVoiceDeletePort`
 /// has to make an id STOP working, which a high-water mark cannot express.
 #[derive(Default)]
@@ -363,6 +369,30 @@ pub(super) fn get_resource_info(ctx: &mut GuestCtx, _st: &mut VitaState, out: Pt
     0
 }
 
+/// int sceVoiceSetPortAttr(SceVoicePortId port_id, SceVoicePortAttr attr,
+///                          const SceInt32 *value)
+///
+/// Exported, but FW 3.60 rejects every attribute for an existing port
+/// with `SCE_VOICE_ERROR_INVALID_ARGUMENT`; a port id that identifies no
+/// existing port is refused with `SCE_VOICE_ERROR_INVALID_PORT_ID`, the
+/// code the published error enum gives an out-of-range or unallocated
+/// id. Nothing is stored and the value is never read, so the port is
+/// exactly as it was after the call.
+#[hostcall]
+pub(super) fn set_port_attr(
+    _ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    id: u32,
+    _attr: u32,
+    _value: Ptr,
+) -> i32 {
+    if st.voice.has(id) {
+        SCE_VOICE_ERROR_INVALID_ARGUMENT
+    } else {
+        SCE_VOICE_ERROR_INVALID_PORT_ID
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,5 +659,74 @@ mod tests {
         // asking again answers the same.
         assert_eq!(run(&mut st, &mut b, GET_RESOURCE_INFO, 0x80, 0), 0);
         assert_eq!(half(&b, 0x88), 64);
+    }
+
+    /// `sceVoiceSetPortAttr`, dispatched by its raw NID: FW 3.60 rejects
+    /// every attribute for an existing port with the published
+    /// invalid-argument error, and a port id that identifies no existing
+    /// port with the published invalid-port-id error. The rejection
+    /// changes nothing: the port stays usable afterwards.
+    #[test]
+    fn set_port_attr_rejects_every_attribute() {
+        const INIT: u32 = 0x805C_C20F;
+        const CREATE_PORT: u32 = 0xFA4E_57B1;
+        const DELETE_PORT: u32 = 0xAE46_564D;
+        const GET_MUTE_FLAG: u32 = 0xC913_F7E9;
+        const SET_PORT_ATTR: u32 = 0x9B0D_3490;
+        const INVALID_PORT_ID: i32 = 0x804E_0804u32 as i32;
+        const INVALID_ARGUMENT: i32 = 0x804E_0805u32 as i32;
+        let mut st = VitaState::new(0, 0x800, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x800];
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, args: [u32; 3]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..3].copy_from_slice(&args);
+            regs[13] = 0x700;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut st, &mut b, INIT, [0x100, 100, 0]), 0);
+        assert_eq!(run(&mut st, &mut b, CREATE_PORT, [0x40, 0x100, 0]), 0);
+        let port = u32::from_le_bytes(b[0x40..0x44].try_into().unwrap());
+        assert_eq!(port, 0x100);
+        // The one published attribute selector, an unpublished one, and a
+        // null value pointer are all rejected the same way.
+        assert_eq!(
+            run(&mut st, &mut b, SET_PORT_ATTR, [port, 1000, 0x80]),
+            INVALID_ARGUMENT,
+            "published attribute on an existing port"
+        );
+        assert_eq!(
+            run(&mut st, &mut b, SET_PORT_ATTR, [port, 0, 0x80]),
+            INVALID_ARGUMENT,
+            "unpublished attribute on an existing port"
+        );
+        assert_eq!(
+            run(&mut st, &mut b, SET_PORT_ATTR, [port, 1000, 0]),
+            INVALID_ARGUMENT,
+            "null value on an existing port"
+        );
+        // The rejection left the port alone.
+        assert_eq!(run(&mut st, &mut b, GET_MUTE_FLAG, [port, 0x80, 0]), 0);
+        // An id that identifies no existing port, in range or not.
+        for id in [0, 0x999, 0xFFFF_FFFF] {
+            assert_eq!(
+                run(&mut st, &mut b, SET_PORT_ATTR, [id, 1000, 0x80]),
+                INVALID_PORT_ID,
+                "unknown port {id:#x}"
+            );
+        }
+        assert_eq!(run(&mut st, &mut b, DELETE_PORT, [port, 0, 0]), 0);
+        assert_eq!(
+            run(&mut st, &mut b, SET_PORT_ATTR, [port, 1000, 0x80]),
+            INVALID_PORT_ID,
+            "deleted port"
+        );
     }
 }
