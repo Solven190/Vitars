@@ -1324,6 +1324,8 @@ pub mod services {
     /// `sceAppMgrSetNetworkDisconnectionWarningDialogState`: whether the system may warn
     /// when the network drops during this title.
     pub const APP_MGR_SET_NETWORK_DISCONNECTION_WARNING_DIALOG_STATE: u32 = 0xE352_B29C;
+    // Underscore spelling, with a trailing opt_param that must be null.
+    pub const APP_MGR_SET_NETWORK_DISCONNECTION_WARNING_DIALOG_STATE_UNDERSCORE: u32 = 0xD4B0_CDB4;
     // SceNpScore / SceNpManager: online leaderboards and account identity.
     pub const NP_SCORE_INIT: u32 = 0x0433_069F;
     pub const NP_SCORE_TERM: u32 = 0x2050_F98F;
@@ -4387,6 +4389,9 @@ pub fn name(func_nid: u32) -> &'static str {
         http::SSL_GET_SERIAL_NUMBER => "sceSslGetSerialNumber",
         sv::APP_MGR_SET_NETWORK_DISCONNECTION_WARNING_DIALOG_STATE => {
             "sceAppMgrSetNetworkDisconnectionWarningDialogState"
+        }
+        sv::APP_MGR_SET_NETWORK_DISCONNECTION_WARNING_DIALOG_STATE_UNDERSCORE => {
+            "_sceAppMgrSetNetworkDisconnectionWarningDialogState"
         }
         sv::SYSTEM_GESTURE_GET_TOUCH_EVENTS => "sceSystemGestureGetTouchEvents",
         sv::SYSTEM_GESTURE_UPDATE_TOUCH_RECOGNIZER_RECTANGLE => {

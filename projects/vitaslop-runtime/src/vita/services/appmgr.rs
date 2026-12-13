@@ -120,6 +120,30 @@ pub(in crate::vita) fn appmgr_receive_system_event(
     0
 }
 
+/// `SCE_APPMGR_ERROR_PARAM`: invalid parameter.
+const SCE_APPMGR_ERROR_PARAM: i32 = 0x8080_2002u32 as i32;
+
+/// int _sceAppMgrSetNetworkDisconnectionWarningDialogState(SceBool enable,
+///     const SceAppMgrNetworkDisconnectionWarningDialogStateOptParam *opt_param)
+///
+/// The underscore spelling of the network-disconnection warning switch. The
+/// published declaration requires `opt_param` to be null, so a non-null one
+/// is refused; with null, this is the sce form's accepted no-op: a
+/// permission handed to the system's own UI, with no getter and nothing the
+/// title can read back, and no network here to disconnect.
+#[hostcall]
+pub(in crate::vita) fn appmgr_set_network_dialog_state_underscore(
+    _st: &mut VitaState,
+    _enable: i32,
+    opt_param: Ptr,
+) -> i32 {
+    if opt_param.is_null() {
+        0
+    } else {
+        SCE_APPMGR_ERROR_PARAM
+    }
+}
+
 /// int sceAppMgrLoadExec(const char *appPath, char *const argv[],
 ///     const SceAppMgrExecOptParam *optParam)
 ///
@@ -148,4 +172,51 @@ pub(in crate::vita) fn appmgr_load_exec(ctx: &mut GuestCtx, st: &mut VitaState) 
         "sceAppMgrLoadExec(\"{path}\"): the title asked to launch another application and \
          end itself; there is no second application to launch here"
     ))
+}
+
+#[cfg(test)]
+mod network_dialog_tests {
+    use super::*;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn underscore_network_dialog_state_requires_null_opt_param() {
+        // `_sceAppMgrSetNetworkDisconnectionWarningDialogState(enable,
+        // opt_param)` requires opt_param NULL; with it, the call is the
+        // sce form's accepted no-op, and a non-null opt_param is refused
+        // without writing through it.
+        let mut st = VitaState::new(
+            0,
+            0x400,
+            Box::new(crate::world::DeterministicWorld::default()),
+        );
+        let mut b = vec![0u8; 0x400];
+        b[0x100..0x104].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, args: [u32; 2]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..2].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = crate::vita::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(outcome, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            ctx.regs[0] as i32
+        };
+        assert_eq!(run(&mut st, &mut b, 0xD4B0_CDB4, [1, 0]), 0);
+        assert_eq!(run(&mut st, &mut b, 0xD4B0_CDB4, [0, 0]), 0);
+        assert_eq!(run(&mut st, &mut b, 0xE352_B29C, [1, 0]), 0);
+        assert_eq!(
+            run(&mut st, &mut b, 0xD4B0_CDB4, [1, 0x100]),
+            0x8080_2002u32 as i32
+        );
+        assert_eq!(
+            u32::from_le_bytes(b[0x100..0x104].try_into().unwrap()),
+            0xDEAD_BEEF,
+            "opt_param untouched"
+        );
+    }
 }

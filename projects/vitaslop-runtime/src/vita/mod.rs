@@ -3197,6 +3197,9 @@ fn dispatch_inner(
         }
         // Ends the run rather than returning: the title asked to be replaced.
         sv_nid::APPMGR_LOAD_EXEC => services::appmgr::appmgr_load_exec(ctx, st),
+        sv_nid::APP_MGR_SET_NETWORK_DISCONNECTION_WARNING_DIALOG_STATE_UNDERSCORE => {
+            cont!(services::appmgr::appmgr_set_network_dialog_state_underscore(ctx, st))
+        }
         sv_nid::SHUTTER_SOUND_PLAY => cont!(services::app_util::shutter_sound_play(ctx, st)),
         sv_nid::SCREENSHOT_ENABLE => cont!(services::app_util::screenshot_enable(ctx, st)),
         sv_nid::SCREENSHOT_DISABLE => cont!(services::app_util::screenshot_disable(ctx, st)),
