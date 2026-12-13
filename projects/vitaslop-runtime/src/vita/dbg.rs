@@ -68,6 +68,15 @@ pub(super) fn logging_handler(ctx: &mut GuestCtx, st: &mut VitaState) {
     let file = opt_cstr(ctx, ctx.arg(0));
     let line = ctx.arg(1);
     let level = ctx.arg(2);
+    // Below the minimum the title set, the line is not output at all. It was
+    // not truncated either, so the return is the success value.
+    if st
+        .dbg_min_log_level
+        .is_some_and(|minimum| (level as i32) < minimum)
+    {
+        ctx.ret(0);
+        return;
+    }
     let component = opt_cstr(ctx, ctx.arg(3));
     let fmt_addr = ctx.arg(4);
     let mut out = Vec::new();
@@ -85,6 +94,15 @@ pub(super) fn logging_handler(ctx: &mut GuestCtx, st: &mut VitaState) {
     );
     st.write_stdout(format!("{msg}\n").as_bytes());
     ctx.ret(if truncated { -1i32 as u32 } else { 0 });
+}
+
+/// void sceDbgSetMinimumLogLevel(SceDbgLogLevel level)
+///
+/// Set the floor [`logging_handler`] outputs at: TRACE 0 through ERROR 4, and
+/// a line below the floor is not output. Stored as given; the handler compares
+/// against it, so setting it back to TRACE lets every level through again.
+pub(super) fn set_minimum_log_level(ctx: &mut GuestCtx, st: &mut VitaState) {
+    st.dbg_min_log_level = Some(ctx.arg(0) as i32);
 }
 
 #[cfg(test)]
@@ -121,5 +139,66 @@ mod razor_capture_tests {
         assert_eq!(&b[0x100..0x10B], b"capture.gpu");
         assert!(b[..0x100].iter().all(|&x| x == 0xEE));
         assert!(b[0x10B..].iter().all(|&x| x == 0xEE));
+    }
+}
+
+#[cfg(test)]
+mod libdbg_setter_tests {
+    use crate::host_calls::{GuestCtx, VitaState};
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, SvcOutcome, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn libdbg_setters_dispatch_and_minimum_level_filters_logging() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        for (at, msg) in [
+            (0x100usize, &b"before\0"[..]),
+            (0x120, &b"below\0"[..]),
+            (0x140, &b"above\0"[..]),
+            (0x160, &b"warn\0"[..]),
+            (0x180, &b"trace\0"[..]),
+        ] {
+            b[at..at + msg.len()].copy_from_slice(msg);
+        }
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, args: [u32; 5]| -> u32 {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args[..4]);
+            regs[13] = 0x3F0;
+            // The fifth argument word sits on the guest stack.
+            b[0x3F0..0x3F4].copy_from_slice(&args[4].to_le_bytes());
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(outcome, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        // Levels: TRACE 0, DEBUG 1, INFO 2, WARNING 3, ERROR 4. The logging
+        // handler's arguments are file, line, level, component, message.
+        let log = |level: u32, msg: u32| [0, 1, level, 0, msg];
+        assert_eq!(run(&mut st, &mut b, 0x6605_AB19, log(2, 0x100)), 0);
+        assert_eq!(st.capture.stdout, b"before\n");
+        // Raise the minimum to WARNING: an INFO line is not output, an ERROR
+        // line is, and the filtered call still returns success.
+        run(&mut st, &mut b, 0x9416_22FA, [3, 0, 0, 0, 0]);
+        assert_eq!(run(&mut st, &mut b, 0x6605_AB19, log(2, 0x120)), 0);
+        assert_eq!(st.capture.stdout, b"before\n");
+        assert_eq!(run(&mut st, &mut b, 0x6605_AB19, log(4, 0x140)), 0);
+        assert_eq!(st.capture.stdout, b"before\nabove\n");
+        // Both break setters are void; enabling them must not stop a warning
+        // or error line from dispatching and continuing here.
+        run(&mut st, &mut b, 0xED4A_00BA, [1, 0, 0, 0, 0]);
+        run(&mut st, &mut b, 0x3DEA_ECD3, [1, 0, 0, 0, 0]);
+        assert_eq!(run(&mut st, &mut b, 0x6605_AB19, log(3, 0x160)), 0);
+        assert_eq!(st.capture.stdout, b"before\nabove\nwarn\n");
+        // Lowering the minimum back to TRACE lets the lowest level through.
+        run(&mut st, &mut b, 0x9416_22FA, [0, 0, 0, 0, 0]);
+        assert_eq!(run(&mut st, &mut b, 0x6605_AB19, log(0, 0x180)), 0);
+        assert_eq!(st.capture.stdout, b"before\nabove\nwarn\ntrace\n");
     }
 }

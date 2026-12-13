@@ -2987,6 +2987,7 @@ fn dispatch_inner(
         // --- SceLibDbg: the title's own assertions and log lines -----------------
         dbg_nid::ASSERTION_HANDLER => cont!(dbg::assertion_handler(ctx, st)),
         dbg_nid::LOGGING_HANDLER => cont!(dbg::logging_handler(ctx, st)),
+        dbg_nid::SET_MINIMUM_LOG_LEVEL => cont!(dbg::set_minimum_log_level(ctx, st)),
 
         // --- process ------------------------------------------------------------
         pm_nid::LIBC_GETTIMEOFDAY => cont!(processmgr::libc_gettimeofday(ctx, st)),
@@ -3911,6 +3912,12 @@ fn dispatch_inner(
         // to do - the same position as the Razor packet above.
         | razor_nid::GPU_CAPTURE_SET_TRIGGER_NEXT_FRAME
         | razor_nid::GPU_CAPTURE_ENABLE_SALVAGE
+        // SceLibDbg: enter a breakpoint when an error or warning is logged.
+        // Both are void and disabled by default, and there is no debugger here
+        // for a breakpoint to enter - the same position the assertion handler
+        // takes when it logs and lets the title continue.
+        | dbg_nid::SET_BREAK_ON_ERROR_STATE
+        | dbg_nid::SET_BREAK_ON_WARNING_STATE
         // SceUlobjDbg: the ULT runtime announcing its objects to a debugger, and taking
         // the announcement back. READ OFF THE TWO CALL SITES, which are the only ones in
         // any module here: `libult.suprx` calls the first at the end of building its

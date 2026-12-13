@@ -1101,10 +1101,14 @@ pub mod xml {
     pub const STRING_CTOR: u32 = 0xA175_02C1;
 }
 
-/// SceLibDbg: the title's own assertion and logging handlers.
+/// SceLibDbg: the title's own assertion and logging handlers, and the
+/// setters that configure them. These five are the library's whole surface.
 pub mod dbg {
     pub const ASSERTION_HANDLER: u32 = 0x1AF3_678B;
     pub const LOGGING_HANDLER: u32 = 0x6605_AB19;
+    pub const SET_BREAK_ON_ERROR_STATE: u32 = 0xED4A_00BA;
+    pub const SET_BREAK_ON_WARNING_STATE: u32 = 0x3DEA_ECD3;
+    pub const SET_MINIMUM_LOG_LEVEL: u32 = 0x9416_22FA;
 }
 
 /// SceRazorCapture: the GPU capture hooks a title calls for the Razor debugger.
@@ -4245,6 +4249,9 @@ pub fn name(func_nid: u32) -> &'static str {
         d::GET_REFRESH_RATE => "sceDisplayGetRefreshRate",
         dbg::ASSERTION_HANDLER => "sceDbgAssertionHandler",
         dbg::LOGGING_HANDLER => "sceDbgLoggingHandler",
+        dbg::SET_BREAK_ON_ERROR_STATE => "sceDbgSetBreakOnErrorState",
+        dbg::SET_BREAK_ON_WARNING_STATE => "sceDbgSetBreakOnWarningState",
+        dbg::SET_MINIMUM_LOG_LEVEL => "sceDbgSetMinimumLogLevel",
         razor::GPU_CAPTURE_SET_TRIGGER_NEXT_FRAME => "sceRazorGpuCaptureSetTriggerNextFrame",
         razor::GPU_CAPTURE_ENABLE_SALVAGE => "sceRazorGpuCaptureEnableSalvage",
 

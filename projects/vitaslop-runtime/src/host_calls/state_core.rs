@@ -116,6 +116,7 @@ impl VitaState {
             mspaces: crate::mspace::MspaceStore::default(),
             fonts: crate::font::FontLibrary::default(),
             capture: Capture::new(),
+            dbg_min_log_level: None,
             faults: crate::fault::FaultLog::new(),
             world,
             audio: Box::new(crate::audio::NullSink::default()),

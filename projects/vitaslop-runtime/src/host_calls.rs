@@ -1127,6 +1127,11 @@ pub struct VitaState {
     /// the ScePvf NID handlers in `vita/pvf.rs` can drive it.
     pub fonts: crate::font::FontLibrary,
     pub capture: Capture,
+    /// SceLibDbg: the minimum level `sceDbgSetMinimumLogLevel` set, if the
+    /// title set one. `None` until then, so a title that never calls the
+    /// setter keeps the logging handler's current output-everything behaviour;
+    /// once set, lines below it are not output.
+    pub(crate) dbg_min_log_level: Option<i32>,
     /// Faults this run recorded, oldest first (capped) - see [`crate::fault::FaultLog`].
     /// The abort handler, the scheduler's trap record and later handler-side faults
     /// all write here; the run-end summary reads it back.
