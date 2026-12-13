@@ -3071,6 +3071,9 @@ fn dispatch_inner(
         ctrl_nid::SET_SAMPLING_MODE_EXT => cont!(ctrl::set_sampling_mode(ctx, st, 1)),
         ctrl_nid::GET_SAMPLING_MODE => cont!(ctrl::get_sampling_mode(ctx, st, 0)),
         ctrl_nid::GET_SAMPLING_MODE_EXT => cont!(ctrl::get_sampling_mode(ctx, st, 1)),
+        ctrl_nid::IS_MULTI_CONTROLLER_SUPPORTED => {
+            cont!(ctrl::is_multi_controller_supported(ctx, st))
+        }
 
         // --- ngs / audio --------------------------------------------------------
         ngs_nid::SYSTEM_GET_REQUIRED_MEMORY_SIZE => cont!(ngs::system_get_required_memory_size(ctx, st)),

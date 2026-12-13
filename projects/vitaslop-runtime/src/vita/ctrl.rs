@@ -331,6 +331,14 @@ pub(super) fn get_sampling_mode(ctx: &mut GuestCtx, st: &mut VitaState, which: u
     ctx.ret(r as u32);
 }
 
+/// int sceCtrlIsMultiControllerSupported(void): 0 - the modelled machine is
+/// the handheld with its built-in pad, not the TV model external controllers
+/// pair with (see `vita::sysmem::is_ps_vita_tv`).
+#[hostcall]
+pub(super) fn is_multi_controller_supported(_st: &mut VitaState) -> u32 {
+    0
+}
+
 /// `SCE_CTRL_LTRIGGER`/`RTRIGGER` and `SCE_CTRL_L1`/`R1` (psp2common/ctrl.h).
 const LTRIGGER: u32 = 0x0000_0100;
 const RTRIGGER: u32 = 0x0000_0200;
@@ -589,5 +597,43 @@ mod history_tests {
         // A very long gap fills at most a ring's worth.
         h.push(0, 10_000, 10_000 * v, pad(0));
         assert_eq!(h.depth(0), CTRL_MAX_BUFFERS as usize);
+    }
+}
+
+#[cfg(test)]
+mod multicontroller_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    /// `sceCtrlIsMultiControllerSupported`, dispatched by its raw NID: the
+    /// modelled machine is the handheld, so the answer is no, agreeing with
+    /// the model queries that already say so.
+    #[test]
+    fn multi_controller_is_not_supported_on_the_handheld() {
+        const IS_MULTI_CONTROLLER_SUPPORTED: u32 = 0x1FFF_D965;
+        const IS_PS_VITA_TV: u32 = 0x1453_A5E5;
+        const GET_MODEL: u32 = 0xD0D4_F729;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut st, &mut b, IS_MULTI_CONTROLLER_SUPPORTED), 0);
+        assert_eq!(run(&mut st, &mut b, IS_MULTI_CONTROLLER_SUPPORTED), 0);
+        // The same machine the model queries describe: not the TV model.
+        assert_eq!(run(&mut st, &mut b, IS_PS_VITA_TV), 0);
+        assert_eq!(run(&mut st, &mut b, GET_MODEL), 0x1_0000);
     }
 }
