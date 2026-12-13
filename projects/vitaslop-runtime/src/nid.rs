@@ -1065,6 +1065,7 @@ pub mod livearea {
 /// From `vita-headers/db/360/SceAudioin.yml`, library `SceAudioIn` (`0xF8DC_61A3`).
 pub mod audioin {
     pub const OPEN_PORT: u32 = 0x39B5_0DC1;
+    pub const OPEN_PORT_FOR_DIAG: u32 = 0xC696_2E84;
     pub const RELEASE_PORT: u32 = 0x3A61_B8C4;
     pub const INPUT: u32 = 0x638A_DD2D;
     pub const GET_ADOPT: u32 = 0x566A_C433;
@@ -3069,6 +3070,7 @@ pub fn name(func_nid: u32) -> &'static str {
         pgf::POINT_TO_PIXEL_H => "sceFontPointToPixelH",
         pgf::POINT_TO_PIXEL_V => "sceFontPointToPixelV",
         audioin::OPEN_PORT => "sceAudioInOpenPort",
+        audioin::OPEN_PORT_FOR_DIAG => "sceAudioInOpenPortForDiag",
         audioin::RELEASE_PORT => "sceAudioInReleasePort",
         audioin::INPUT => "sceAudioInInput",
         audioin::GET_ADOPT => "sceAudioInGetAdopt",

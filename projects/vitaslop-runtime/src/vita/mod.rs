@@ -2129,6 +2129,7 @@ fn dispatch_inner(
         // --- SceAudioIn: the microphone, muted. `Input` PARKS for the grain it
         // reports, so a capture loop runs at the input's rate instead of spinning.
         audioin_nid::OPEN_PORT => cont!(audioin::in_open_port(ctx, st)),
+        audioin_nid::OPEN_PORT_FOR_DIAG => cont!(audioin::in_open_port_for_diag(ctx, st)),
         audioin_nid::RELEASE_PORT => cont!(audioin::in_release_port(ctx, st)),
         audioin_nid::INPUT => audioin::in_input(ctx, st),
         audioin_nid::GET_ADOPT => cont!(audioin::in_get_adopt(ctx, st)),

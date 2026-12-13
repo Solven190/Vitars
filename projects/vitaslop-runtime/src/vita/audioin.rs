@@ -58,17 +58,52 @@ pub(super) fn in_open_port(
     freq: i32,
     param: i32,
 ) -> i32 {
-    if !matches!(ty, 0 | 2) {
+    open_port(st, ty, grain, freq, param, false)
+}
+
+/// int sceAudioInOpenPortForDiag(SceAudioInPortType port_type, int grain,
+///                               int freq, SceAudioInParam param)
+///
+/// The diagnostic entry point: the same work as [`in_open_port`], except it
+/// also accepts the DIAG profile (14) without validating its grain or rate -
+/// both are still stored in the port configuration. The format parameter
+/// and every other profile keep the normal validation, so a voice or raw
+/// port opened here is refused exactly as the normal entry point refuses it.
+#[hostcall]
+pub(super) fn in_open_port_for_diag(
+    _ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    ty: i32,
+    grain: i32,
+    freq: i32,
+    param: i32,
+) -> i32 {
+    open_port(st, ty, grain, freq, param, true)
+}
+
+fn open_port(st: &mut VitaState, ty: i32, grain: i32, freq: i32, param: i32, diag: bool) -> i32 {
+    // The diagnostic profile is accepted only through the diagnostic entry
+    // point, and only there are its grain and rate left unvalidated.
+    let diag_profile = diag && ty == 14;
+    if !matches!(ty, 0 | 2) && !diag_profile {
         SCE_AUDIO_IN_ERROR_INVALID_PORT_TYPE
     } else if param != 0 {
         SCE_AUDIO_IN_ERROR_INVALID_PORT_PARAM
-    } else if grain <= 0 || grain > 16384 {
+    } else if !diag_profile && (grain <= 0 || grain > 16384) {
         SCE_AUDIO_IN_ERROR_INVALID_SIZE
-    } else if !VALID_FREQS.contains(&freq) {
+    } else if !diag_profile && !VALID_FREQS.contains(&freq) {
         SCE_AUDIO_IN_ERROR_INVALID_SAMPLE_FREQ
     } else {
-        let port = st.audio_state.in_open(ty, grain as u32, freq as u32);
-        st.world.mic_port_opened(port, freq as u32);
+        // Stored as handed over, bounded only where an unvalidated value
+        // would otherwise size a capture allocation: a diagnostic grain
+        // outside the stored range captures that many samples of silence,
+        // and a non-positive rate paces nothing and starts no host capture.
+        let stored_grain = grain.clamp(0, 1_048_576) as u32;
+        let stored_freq = freq.max(0) as u32;
+        let port = st.audio_state.in_open(ty, stored_grain, stored_freq);
+        if stored_freq > 0 {
+            st.world.mic_port_opened(port, stored_freq);
+        }
         port
     }
 }
@@ -248,5 +283,82 @@ mod tests {
         // And so is a released port.
         assert_eq!(run(&mut mem, 0x3A61_B8C4, [port as u32, 0, 0, 0]), 0);
         assert_eq!(run(&mut mem, 0x8611_8097, [port as u32, 0, 0, 0]), invalid);
+    }
+
+    #[test]
+    fn diag_port_opens_without_grain_or_freq_validation() {
+        // sceAudioInOpenPortForDiag, dispatched by raw NID: the diagnostic
+        // profile (14) opens with grain/freq values the normal entry point
+        // refuses, while other profiles keep the normal validation and a
+        // bad format parameter or port type is still refused.
+        let mut st = VitaState::new(0, 64, Box::new(DeterministicWorld::default()));
+        let mut mem = vec![0u8; 4096];
+        let mut run = |mem: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; 16];
+            regs[..4].copy_from_slice(&args);
+            regs[13] = 0xF00;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut slice = SliceMemory(mem);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            ctx.regs[0] as i32
+        };
+        // DIAG with a zero grain and rate opens, is adopted, carries the
+        // stored mic-gain field, captures an empty grain and releases.
+        let diag = run(&mut mem, 0xC696_2E84, [14, 0, 0, 0]);
+        assert!(diag > 0);
+        assert_eq!(run(&mut mem, 0x566A_C433, [14, 0, 0, 0]), 1);
+        assert_eq!(run(&mut mem, 0x8611_8097, [diag as u32, 0, 0, 0]), 0x1060);
+        assert_eq!(run(&mut mem, 0x638A_DD2D, [diag as u32, 0x400, 0, 0]), 0);
+        assert_eq!(run(&mut mem, 0x3A61_B8C4, [diag as u32, 0, 0, 0]), 0);
+        assert_eq!(run(&mut mem, 0x566A_C433, [14, 0, 0, 0]), 0);
+        // Negative grain/rate are likewise not validated for DIAG, and a
+        // capture on such a port answers instead of allocating for them.
+        let neg = run(
+            &mut mem,
+            0xC696_2E84,
+            [14, (-5i32) as u32, (-1i32) as u32, 0],
+        );
+        assert!(neg > 0);
+        assert_eq!(run(&mut mem, 0x638A_DD2D, [neg as u32, 0x400, 0, 0]), 0);
+        assert_eq!(run(&mut mem, 0x3A61_B8C4, [neg as u32, 0, 0, 0]), 0);
+        // A DIAG port with a sane grain captures silence like any port.
+        mem[0x400..0x400 + 512].fill(0xFF);
+        let sane = run(&mut mem, 0xC696_2E84, [14, 256, 16_000, 0]);
+        assert!(sane > 0);
+        assert_eq!(run(&mut mem, 0x638A_DD2D, [sane as u32, 0x400, 0, 0]), 0);
+        assert!(mem[0x400..0x400 + 512].iter().all(|&b| b == 0));
+        assert_eq!(run(&mut mem, 0x3A61_B8C4, [sane as u32, 0, 0, 0]), 0);
+        // The format parameter and the port type are still validated.
+        assert_eq!(
+            run(&mut mem, 0xC696_2E84, [14, 256, 16_000, 1]),
+            0x8026_0106u32 as i32
+        );
+        assert_eq!(
+            run(&mut mem, 0xC696_2E84, [99, 256, 16_000, 0]),
+            0x8026_0104u32 as i32
+        );
+        // Other profiles through the diagnostic entry point keep the
+        // normal grain/rate validation, and open when valid.
+        assert_eq!(
+            run(&mut mem, 0xC696_2E84, [0, 0, 16_000, 0]),
+            0x8026_0102u32 as i32
+        );
+        assert_eq!(
+            run(&mut mem, 0xC696_2E84, [0, 256, 12_345, 0]),
+            0x8026_0103u32 as i32
+        );
+        let voice = run(&mut mem, 0xC696_2E84, [0, 256, 16_000, 0]);
+        assert!(voice > 0);
+        assert_eq!(run(&mut mem, 0x3A61_B8C4, [voice as u32, 0, 0, 0]), 0);
+        // The normal entry point still refuses the diagnostic profile.
+        assert_eq!(
+            run(&mut mem, 0x39B5_0DC1, [14, 256, 16_000, 0]),
+            0x8026_0104u32 as i32
+        );
     }
 }
