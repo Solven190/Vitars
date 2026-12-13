@@ -705,6 +705,8 @@ pub mod net {
     pub const SHOW_NETSTAT: u32 = 0x338E_DC2E;
     pub const HTONL: u32 = 0x4C30_B03C;
     pub const NTOHL: u32 = 0xD2EA_A645;
+    pub const HTONLL: u32 = 0x12C1_9209;
+    pub const NTOHLL: u32 = 0xFB33_36A6;
     pub const HTONS: u32 = 0x9FA3_207B;
     pub const NTOHS: u32 = 0x0784_5128;
     pub const INET_PTON: u32 = 0xD5EE_B048;
@@ -2709,6 +2711,8 @@ pub fn name(func_nid: u32) -> &'static str {
         nt::SHOW_NETSTAT => "sceNetShowNetstat",
         nt::HTONL => "sceNetHtonl",
         nt::NTOHL => "sceNetNtohl",
+        nt::HTONLL => "sceNetHtonll",
+        nt::NTOHLL => "sceNetNtohll",
         nt::HTONS => "sceNetHtons",
         nt::NTOHS => "sceNetNtohs",
         nt::INET_PTON => "sceNetInetPton",

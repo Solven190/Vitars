@@ -2442,6 +2442,7 @@ fn dispatch_inner(
         rudp_nid::POLL_CONTROL => cont!(net::rudp_poll_control(ctx, st)),
         rudp_nid::POLL_WAIT => net::rudp_poll_wait(ctx, st),
         net_nid::HTONL | net_nid::NTOHL => cont!(net::swap32(ctx, st)),
+        net_nid::HTONLL | net_nid::NTOHLL => net::swap64(ctx),
         net_nid::HTONS | net_nid::NTOHS => cont!(net::swap16(ctx, st)),
         net_nid::INET_PTON => cont!(net::inet_pton(ctx, st)),
         net_nid::INET_NTOP => cont!(net::inet_ntop(ctx, st)),

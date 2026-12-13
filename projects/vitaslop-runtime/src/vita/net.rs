@@ -849,6 +849,21 @@ pub(super) fn swap32(n: u32) -> u32 {
     n.swap_bytes()
 }
 
+/// unsigned long long sceNetHtonll(unsigned long long n) / sceNetNtohll(unsigned long long n)
+///
+/// The 64-bit member of the byte-order family above: the value arrives in
+/// r0 (low) / r1 (high) and returns the same way, so it is hand-written
+/// rather than `#[hostcall]`. The guest is little-endian and network order
+/// is big-endian, so both directions are the one full byte swap, exactly
+/// as the 16- and 32-bit pairs already model.
+pub(super) fn swap64(ctx: &mut GuestCtx) -> SvcOutcome {
+    let value = (ctx.regs[0] as u64) | ((ctx.regs[1] as u64) << 32);
+    let swapped = value.swap_bytes();
+    ctx.regs[0] = swapped as u32;
+    ctx.regs[1] = (swapped >> 32) as u32;
+    SvcOutcome::Continue
+}
+
 /// unsigned short sceNetHtons(unsigned short n) / sceNetNtohs(unsigned short n)
 #[hostcall]
 pub(super) fn swap16(n: u32) -> u32 {
@@ -2214,5 +2229,59 @@ mod tests {
         );
         assert_eq!(r.call(rudp_end, &[]), 0);
         assert_eq!(r.call(rudp_end, &[]), SCE_RUDP_ERROR_NOT_INITIALIZED);
+    }
+}
+
+#[cfg(test)]
+mod netbyteorder64_tests {
+    use super::*;
+    use crate::host_calls::{SliceMemory, VFP_ARG_COUNT};
+    use crate::world::DeterministicWorld;
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn net_htonll_ntohll_swap_all_eight_bytes() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, value: u64| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = value as u32;
+            regs[1] = (value >> 32) as u32;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(outcome, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            (regs[0] as u64) | ((regs[1] as u64) << 32)
+        };
+        // Both spellings byte-swap the whole 64-bit value in r0/r1, the
+        // same conversion the modelled 32-bit pair performs on one word.
+        for nid in [0x12C1_9209u32, 0xFB33_36A6] {
+            assert_eq!(
+                run(&mut st, &mut b, nid, 0x0102_0304_0506_0708),
+                0x0807_0605_0403_0201
+            );
+            assert_eq!(run(&mut st, &mut b, nid, 0), 0);
+            assert_eq!(run(&mut st, &mut b, nid, u64::MAX), u64::MAX);
+            assert_eq!(
+                run(&mut st, &mut b, nid, 0x8000_0000_0000_0001),
+                0x0100_0000_0000_0080
+            );
+        }
+        // The pair round-trips, and agrees with sceNetHtonl on a word
+        // whose high half is zero-extended through the swap.
+        let swapped = run(&mut st, &mut b, 0x12C1_9209, 0x1122_3344_5566_7788);
+        assert_eq!(
+            run(&mut st, &mut b, 0xFB33_36A6, swapped),
+            0x1122_3344_5566_7788
+        );
+        assert_eq!(
+            run(&mut st, &mut b, 0x12C1_9209, 0x0102_0304) >> 32,
+            run(&mut st, &mut b, 0x4C30_B03C, 0x0102_0304) as u32 as u64
+        );
     }
 }
