@@ -294,6 +294,10 @@ fn report_geometry_once(pitch: u32, fmt: u32, w: u32, h: u32) {
 /// struct, or a null `base`, blacks the display out.
 #[hostcall]
 pub(super) fn set_frame_buf(ctx: &mut GuestCtx, st: &mut VitaState, param: Ptr, sync: i32) -> i32 {
+    set_frame_buf_impl(ctx, st, param, sync)
+}
+
+fn set_frame_buf_impl(ctx: &mut GuestCtx, st: &mut VitaState, param: Ptr, sync: i32) -> i32 {
     st.set_display_sync(sync as u32);
     // SCE_DISPLAY_SETBUF_IMMEDIATE is 0; NEXTFRAME (1) latches at the next vblank.
     st.note_set_frame_buf(sync == 0);
@@ -432,6 +436,50 @@ fn get_frame_buf_underscore_impl(
     get_frame_buf_impl(ctx, st, param)
 }
 
+/// int _sceDisplaySetFrameBuf(const SceDisplayFrameBuf *frame_buf,
+///     SceDisplaySetBufSync sync, const SceDisplaySetFrameBufOpt *opt)
+///
+/// The underscore spelling of the declaration above. The published
+/// declaration requires the opt block, whose `frame_buf_size` is 0x18
+/// or 0x1C for a declared buffer (the ext form is read as its first
+/// 0x18 bytes) and 0 when `frame_buf` is NULL to disable scanout, and
+/// whose reserved word is ignored, so a null opt or any other size is
+/// refused with the scanout unchanged; a valid call is the sce form
+/// exactly.
+#[hostcall]
+pub(super) fn set_frame_buf_underscore(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    param: Ptr,
+    sync: i32,
+    opt: Ptr,
+) -> i32 {
+    // The null checks want early exits, which a `#[hostcall]` body cannot have.
+    set_frame_buf_underscore_impl(ctx, st, param, sync, opt)
+}
+
+fn set_frame_buf_underscore_impl(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    param: Ptr,
+    sync: i32,
+    opt: Ptr,
+) -> i32 {
+    if opt.is_null() {
+        return SCE_DISPLAY_ERROR_INVALID_ADDR;
+    }
+    let size = ctx.read_u32(opt.addr());
+    let accepted = if param.is_null() {
+        size == 0
+    } else {
+        matches!(size, 0x18 | 0x1C)
+    };
+    if !accepted {
+        return SCE_DISPLAY_ERROR_INVALID_VALUE;
+    }
+    set_frame_buf_impl(ctx, st, param, sync)
+}
+
 #[cfg(test)]
 mod underscore_get_frame_buf_tests {
     use super::*;
@@ -524,5 +572,106 @@ mod underscore_get_frame_buf_tests {
             assert!(matches!(out, SvcOutcome::Continue));
             assert_eq!(code, 0x8029_0002u32 as i32);
         }
+    }
+}
+
+#[cfg(test)]
+mod underscore_set_frame_buf_tests {
+    use super::*;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn underscore_set_frame_buf_honours_opt_size() {
+        // `_sceDisplaySetFrameBuf(frame_buf, sync, opt)` requires the opt
+        // block, whose frame_buf_size is 0x18 or 0x1C for a declared
+        // buffer and 0 when frame_buf is NULL (disable scanout), and
+        // whose reserved word is ignored; a valid call is the sce form
+        // exactly, an invalid one is refused with the scanout unchanged.
+        let mut st = VitaState::new(
+            0,
+            0x400,
+            Box::new(crate::world::DeterministicWorld::default()),
+        );
+        let mut b = vec![0u8; 0x400];
+        let put = |b: &mut [u8], at: usize, words: &[u32]| {
+            for (i, w) in words.iter().enumerate() {
+                b[at + i * 4..at + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        };
+        let get = |b: &[u8], at: usize, n: usize| -> Vec<u32> {
+            (0..n)
+                .map(|i| u32::from_le_bytes(b[at + i * 4..at + i * 4 + 4].try_into().unwrap()))
+                .collect()
+        };
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = crate::vita::dispatch(0, nid, &mut ctx, st);
+            (outcome, ctx.regs[0] as i32)
+        };
+        // Read the scanout back through the sce get form.
+        let readback = |st: &mut VitaState, b: &mut [u8]| -> Vec<u32> {
+            put(b, 0x200, &[0xAAAA_AAAA; 6]);
+            let (out, code) = run(st, b, 0x42AE_6BBC, [0x200, 0, 0, 0]);
+            assert!(matches!(out, SvcOutcome::Continue));
+            assert_eq!(code, 0);
+            get(b, 0x200, 6)
+        };
+        // Valid 0x18: declares the scanout (null base: blackout), the
+        // reserved opt word untouched.
+        put(&mut b, 0x80, &[0x18, 0, 960, 0, 960, 544]);
+        put(&mut b, 0x180, &[0x18, 0xDEAD_BEEF]);
+        let (out, code) = run(&mut st, &mut b, 0xF515_23CB, [0x80, 0, 0x180, 0]);
+        assert!(
+            matches!(out, SvcOutcome::Continue),
+            "0xf51523cb must dispatch, not stop the run"
+        );
+        assert_eq!(code, 0);
+        assert_eq!(get(&b, 0x180, 2), [0x18, 0xDEAD_BEEF]);
+        assert_eq!(
+            readback(&mut st, &mut b),
+            [0xAAAA_AAAA, 0, 960, 0, 960, 544]
+        );
+        // Valid 0x1C ext: only the first 0x18 bytes are read, so the
+        // ext word never reaches the scanout.
+        put(&mut b, 0xC0, &[0x1C, 0, 480, 0, 480, 272, 0xBBBB_BBBB]);
+        put(&mut b, 0x180, &[0x1C, 0xDEAD_BEEF]);
+        let (out, code) = run(&mut st, &mut b, 0xF515_23CB, [0xC0, 1, 0x180, 0]);
+        assert!(matches!(out, SvcOutcome::Continue));
+        assert_eq!(code, 0);
+        assert_eq!(get(&b, 0xC0, 7)[6], 0xBBBB_BBBB);
+        assert_eq!(
+            readback(&mut st, &mut b),
+            [0xAAAA_AAAA, 0, 480, 0, 480, 272]
+        );
+        // Refusals leave the scanout unchanged: null opt, a size the
+        // declaration does not accept, size 0 with a declared buffer,
+        // and a nonzero size with a NULL frame_buf.
+        for (param, opt, size, want) in [
+            (0x80u32, 0u32, 0u32, 0x8029_0002u32 as i32),
+            (0x80, 0x180, 0x14, 0x8029_0001u32 as i32),
+            (0x80, 0x180, 0, 0x8029_0001u32 as i32),
+            (0, 0x180, 0x18, 0x8029_0001u32 as i32),
+        ] {
+            put(&mut b, 0x80, &[0x18, 0, 960, 0, 960, 544]);
+            put(&mut b, 0x180, &[size, 0xDEAD_BEEF]);
+            let (out, code) = run(&mut st, &mut b, 0xF515_23CB, [param, 0, opt, 0]);
+            assert!(matches!(out, SvcOutcome::Continue));
+            assert_eq!(code, want);
+            assert_eq!(
+                readback(&mut st, &mut b),
+                [0xAAAA_AAAA, 0, 480, 0, 480, 272]
+            );
+        }
+        // NULL frame_buf with size 0 disables scanout, as the sce form.
+        put(&mut b, 0x180, &[0, 0xDEAD_BEEF]);
+        let (out, code) = run(&mut st, &mut b, 0xF515_23CB, [0, 0, 0x180, 0]);
+        assert!(matches!(out, SvcOutcome::Continue));
+        assert_eq!(code, 0);
+        assert_eq!(readback(&mut st, &mut b), [0xAAAA_AAAA, 0, 0, 0, 0, 0]);
     }
 }

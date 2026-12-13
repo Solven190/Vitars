@@ -398,6 +398,8 @@ pub mod display {
     pub const GET_FRAME_BUF: u32 = 0x42AE_6BBC;
     // Underscore spelling, with a required opt block carrying the size.
     pub const GET_FRAME_BUF_UNDERSCORE: u32 = 0xA753_B0CA;
+    // Underscore spelling, with a required opt block carrying the size.
+    pub const SET_FRAME_BUF_UNDERSCORE: u32 = 0xF515_23CB;
 }
 
 /// SceCtrl function NIDs.
@@ -4285,6 +4287,7 @@ pub fn name(func_nid: u32) -> &'static str {
         g::SET_USER_MARKER => "sceGxmSetUserMarker",
         d::GET_FRAME_BUF => "sceDisplayGetFrameBuf",
         d::GET_FRAME_BUF_UNDERSCORE => "_sceDisplayGetFrameBuf",
+        d::SET_FRAME_BUF_UNDERSCORE => "_sceDisplaySetFrameBuf",
         tm::CHECK_CALLBACK => "sceKernelCheckCallback",
         tm::CREATE_CALLBACK => "sceKernelCreateCallback",
         tm::CLEAR_EVENT => "sceKernelClearEvent",
