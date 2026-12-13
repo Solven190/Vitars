@@ -184,6 +184,7 @@ impl VitaState {
 
     /// `SCE_FIBER_ERROR_*`, from vitasdk `fiber.h`.
     pub const FIBER_ERROR_NULL: i32 = 0x8059_0001u32 as i32;
+    pub const FIBER_ERROR_ALIGNMENT: i32 = 0x8059_0002u32 as i32;
     pub const FIBER_ERROR_INVALID: i32 = 0x8059_0004u32 as i32;
     pub const FIBER_ERROR_PERMISSION: i32 = 0x8059_0005u32 as i32;
     pub const FIBER_ERROR_STATE: i32 = 0x8059_0006u32 as i32;

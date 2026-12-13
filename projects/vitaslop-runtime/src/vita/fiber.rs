@@ -33,6 +33,27 @@ const INFO_SIZE_CONTEXT: u32 = 0x0c;
 const INFO_NAME: u32 = 0x10;
 const INFO_NAME_LEN: usize = 32;
 
+/// SceInt32 sceFiberOptParamInitialize(SceFiberOptParam *optParam)
+///
+/// The block is 0x80 reserved bytes, 8-byte aligned, with no published
+/// fields: initializing it zeroes the whole block, so a caller never
+/// hands `_sceFiberInitializeImpl` its own uninitialised stack as
+/// options. That call does not consult the block's contents, so the
+/// zeroed block is accepted exactly as any other. A null or
+/// misaligned block is refused with the published fiber error for
+/// that fault, writing nothing.
+#[hostcall]
+pub(super) fn opt_param_initialize(ctx: &mut GuestCtx, opt: Ptr) -> i32 {
+    if opt.is_null() {
+        crate::host_calls::VitaState::FIBER_ERROR_NULL
+    } else if !opt.addr().is_multiple_of(8) {
+        crate::host_calls::VitaState::FIBER_ERROR_ALIGNMENT
+    } else {
+        ctx.write_bytes(opt.addr(), &[0u8; 0x80]);
+        0
+    }
+}
+
 /// SceInt32 _sceFiberInitializeImpl(SceFiber *fiber, char *name, SceFiberEntry *entry,
 ///     SceUInt32 argOnInitialize, void *addrContext, SceSize sizeContext,
 ///     SceFiberOptParam *params)
@@ -266,4 +287,57 @@ pub(super) fn get_info(ctx: &mut GuestCtx, st: &mut VitaState, fiber: u32, out: 
 /// call rather than a statement.
 fn return_null_error() -> i32 {
     crate::host_calls::VitaState::FIBER_ERROR_NULL
+}
+
+#[cfg(test)]
+mod opt_param_tests {
+    use super::*;
+    use crate::host_calls::VitaState;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn fiber_opt_param_initialize_zeroes_reserved_block() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        let mut run = |b: &mut [u8], nid: u32, args: [u32; 4], stack: [u32; 3]| {
+            b[0x300..0x30C].copy_from_slice(
+                &stack
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            );
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            regs[13] = 0x300;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            ctx.regs[0]
+        };
+        // Null and misaligned (the block is 8-byte aligned) are refused
+        // with the published fiber errors, writing nothing.
+        assert_eq!(run(&mut b, 0x801A_B334, [0, 0, 0, 0], [0; 3]), 0x8059_0001);
+        assert_eq!(
+            run(&mut b, 0x801A_B334, [0x104, 0, 0, 0], [0; 3]),
+            0x8059_0002
+        );
+        assert!(b[0x100..0x200].iter().all(|&x| x == 0xEE));
+        // The whole 0x80-byte reserved block is zeroed, nothing past it.
+        assert_eq!(run(&mut b, 0x801A_B334, [0x100, 0, 0, 0], [0; 3]), 0);
+        assert!(b[0x100..0x180].iter().all(|&x| x == 0));
+        assert!(b[0x180..0x200].iter().all(|&x| x == 0xEE));
+        // The initialized block is accepted as the initialize params.
+        assert_eq!(
+            run(&mut b, 0xF24A_298C, [0x200, 0, 0x2000, 0], [0, 0, 0x100]),
+            0
+        );
+        assert_eq!(run(&mut b, 0xE160_F844, [0x200, 0, 0, 0], [0; 3]), 0);
+    }
 }

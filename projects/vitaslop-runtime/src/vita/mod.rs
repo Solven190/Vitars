@@ -2456,6 +2456,7 @@ fn dispatch_inner(
         // --- fiber: cooperative user-level threads -------------------------------
         // Run/Switch/ReturnToThread hand the baton over and PARK the caller, so these
         // return their own outcome rather than going through `cont!`.
+        fiber_nid::OPT_PARAM_INITIALIZE => cont!(fiber::opt_param_initialize(ctx, st)),
         fiber_nid::INITIALIZE_IMPL => cont!(fiber::initialize(ctx, st)),
         fiber_nid::INITIALIZE_WITH_INTERNAL_OPTION_IMPL => {
             cont!(fiber::initialize_with_internal_option(ctx, st))

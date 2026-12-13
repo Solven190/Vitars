@@ -660,6 +660,7 @@ pub mod fios2 {
 /// [`crate::vita::fiber`] for the model and for the two calls whose prototypes are
 /// unpublished.
 pub mod fiber {
+    pub const OPT_PARAM_INITIALIZE: u32 = 0x801A_B334;
     pub const INITIALIZE_IMPL: u32 = 0xF24A_298C;
     pub const INITIALIZE_WITH_INTERNAL_OPTION_IMPL: u32 = 0xC6A3_F9BB;
     pub const ATTACH_CONTEXT_AND_SWITCH: u32 = 0xE00B_9AFE;
@@ -2687,6 +2688,7 @@ pub fn name(func_nid: u32) -> &'static str {
         nt::EPOLL_WAIT => "sceNetEpollWait",
         nt::EPOLL_ABORT => "sceNetEpollAbort",
         // SceFiber.
+        fb::OPT_PARAM_INITIALIZE => "sceFiberOptParamInitialize",
         fb::INITIALIZE_IMPL => "_sceFiberInitializeImpl",
         fb::INITIALIZE_WITH_INTERNAL_OPTION_IMPL => "_sceFiberInitializeWithInternalOptionImpl",
         fb::ATTACH_CONTEXT_AND_SWITCH => "_sceFiberAttachContextAndSwitch",
