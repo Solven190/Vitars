@@ -1242,6 +1242,8 @@ pub mod services {
     pub const NET_CTL_INET_GET_RESULT: u32 = 0x6B20_EC02;
     pub const NET_CTL_ADHOC_GET_RESULT: u32 = 0x7AE0_ED19;
     pub const APPMGR_LOAD_EXEC: u32 = 0xE677_4ABC;
+    // Underscore spelling, with opt_param that must be null and a required opt.
+    pub const APPMGR_LOAD_EXEC_UNDERSCORE: u32 = 0xDC2F_23E0;
     pub const APPMGR_RECEIVE_SYSTEM_EVENT: u32 = 0x10B5_765F;
     // Underscore spellings, same signatures as the sce forms.
     pub const APPMGR_RECEIVE_SYSTEM_EVENT_UNDERSCORE: u32 = 0x7240_375B;
@@ -3194,6 +3196,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::NET_CTL_INET_GET_RESULT => "sceNetCtlInetGetResult",
         sv::NET_CTL_ADHOC_GET_RESULT => "sceNetCtlAdhocGetResult",
         sv::APPMGR_LOAD_EXEC => "sceAppMgrLoadExec",
+        sv::APPMGR_LOAD_EXEC_UNDERSCORE => "_sceAppMgrLoadExec",
         sv::APPMGR_RECEIVE_SYSTEM_EVENT => "sceAppMgrReceiveSystemEvent",
         sv::APPMGR_RECEIVE_SYSTEM_EVENT_UNDERSCORE => "_sceAppMgrReceiveSystemEvent",
         sv::MOTION_SET_DEADBAND => "sceMotionSetDeadband",

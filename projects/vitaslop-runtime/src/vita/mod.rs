@@ -3197,6 +3197,9 @@ fn dispatch_inner(
         }
         // Ends the run rather than returning: the title asked to be replaced.
         sv_nid::APPMGR_LOAD_EXEC => services::appmgr::appmgr_load_exec(ctx, st),
+        sv_nid::APPMGR_LOAD_EXEC_UNDERSCORE => {
+            services::appmgr::appmgr_load_exec_underscore(ctx, st)
+        }
         sv_nid::APP_MGR_SET_NETWORK_DISCONNECTION_WARNING_DIALOG_STATE_UNDERSCORE => {
             cont!(services::appmgr::appmgr_set_network_dialog_state_underscore(ctx, st))
         }

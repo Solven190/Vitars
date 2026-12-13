@@ -174,6 +174,25 @@ pub(in crate::vita) fn appmgr_load_exec(ctx: &mut GuestCtx, st: &mut VitaState) 
     ))
 }
 
+/// int _sceAppMgrLoadExec(const char *app_path, char *const argv[],
+///     const SceAppMgrLoadExecOptParam *opt_param, const SceAppMgrLoadExecOpt *opt)
+///
+/// The underscore spelling of the process replacement above. The published
+/// declaration requires `opt_param` to be null and `opt` to be non-null,
+/// with `opt`'s contents ignored, so a call breaking either rule is refused
+/// with the invalid-parameter error and nothing is recorded or written;
+/// a valid call is the sce form exactly, ending the run the same way.
+pub(in crate::vita) fn appmgr_load_exec_underscore(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+) -> SvcOutcome {
+    if ctx.arg(2) != 0 || ctx.arg(3) == 0 {
+        ctx.ret(SCE_APPMGR_ERROR_PARAM as u32);
+        return SvcOutcome::Continue;
+    }
+    appmgr_load_exec(ctx, st)
+}
+
 #[cfg(test)]
 mod network_dialog_tests {
     use super::*;
@@ -217,6 +236,65 @@ mod network_dialog_tests {
             u32::from_le_bytes(b[0x100..0x104].try_into().unwrap()),
             0xDEAD_BEEF,
             "opt_param untouched"
+        );
+    }
+}
+
+#[cfg(test)]
+mod load_exec_tests {
+    use super::*;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn underscore_load_exec_requires_null_opt_param_and_opt() {
+        // `_sceAppMgrLoadExec(app_path, argv, opt_param, opt)` requires
+        // opt_param NULL and opt non-NULL (contents ignored); a valid call
+        // is the sce form's process replacement, an invalid one is refused
+        // without recording an exec request or writing through opt.
+        let mut st = VitaState::new(
+            0,
+            0x400,
+            Box::new(crate::world::DeterministicWorld::default()),
+        );
+        let mut b = vec![0u8; 0x400];
+        let path = b"app0:eboot.bin\0";
+        b[0x80..0x80 + path.len()].copy_from_slice(path);
+        b[0x100..0x108].copy_from_slice(&0xDEAD_BEEF_CAFE_F00Du64.to_le_bytes());
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = crate::vita::dispatch(0, nid, &mut ctx, st);
+            (outcome, ctx.regs[0] as i32)
+        };
+        // Non-null opt_param: refused, no exec request.
+        let (out, code) = run(&mut st, &mut b, 0xDC2F_23E0, [0x80, 0, 0x100, 0x100]);
+        assert!(
+            matches!(out, SvcOutcome::Continue),
+            "0xdc2f23e0 must dispatch, not stop the run"
+        );
+        assert_eq!(code, 0x8080_2002u32 as i32);
+        assert!(st.exec_request.is_none());
+        // Null opt: refused the same way.
+        let (out, code) = run(&mut st, &mut b, 0xDC2F_23E0, [0x80, 0, 0, 0]);
+        assert!(matches!(out, SvcOutcome::Continue));
+        assert_eq!(code, 0x8080_2002u32 as i32);
+        assert!(st.exec_request.is_none());
+        // Valid: halts with the exec request, exactly like the sce form.
+        let (out, _) = run(&mut st, &mut b, 0xDC2F_23E0, [0x80, 0, 0, 0x100]);
+        assert!(matches!(out, SvcOutcome::Halt));
+        assert_eq!(st.exec_request.as_deref(), Some("app0:eboot.bin"));
+        st.exec_request = None;
+        let (out, _) = run(&mut st, &mut b, 0xE677_4ABC, [0x80, 0, 0, 0]);
+        assert!(matches!(out, SvcOutcome::Halt));
+        assert_eq!(st.exec_request.as_deref(), Some("app0:eboot.bin"));
+        assert_eq!(
+            u64::from_le_bytes(b[0x100..0x108].try_into().unwrap()),
+            0xDEAD_BEEF_CAFE_F00D,
+            "opt untouched"
         );
     }
 }
