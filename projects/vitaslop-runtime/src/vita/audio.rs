@@ -34,6 +34,10 @@ struct AudioPort {
     /// `SceAudioOutPortType` the port was opened with (MAIN 0 / BGM 1 / VOICE 2).
     /// Tracked so `sceAudioOutGetAdopt` can report whether a type is in use.
     ty: i32,
+    /// Whether the port was adopted when it opened: a BGM or voice-profile
+    /// port opened under manual adopt mode is not, every other port is.
+    /// `sceAudioOutGetAdopt` reads this, not mere openness.
+    adopted: bool,
     format: AudioFormat,
     /// Per-channel output volume from `sceAudioOutSetVolume`, 0..=1 (the Vita range is
     /// 0..=32768). Held HERE, in the mixer, rather than in the sink - see
@@ -54,6 +58,9 @@ struct AudioPort {
 pub struct AudioState {
     ports: Vec<AudioPort>,
     next_guest_port: i32,
+    /// `sceAudioOutSetAdoptMode`: false is automatic adoption of newly
+    /// opened BGM and voice-profile ports (the default), true is manual.
+    adopt_manual: bool,
     /// Open `sceAudioIn` (microphone) ports; see [`AudioInPort`].
     in_ports: Vec<AudioInPort>,
     next_in_port: i32,
@@ -386,6 +393,7 @@ pub(super) fn out_open_port(
             guest_port,
             backend_port,
             ty,
+            adopted: !(st.audio_state.adopt_manual && matches!(ty, 1..=3)),
             format,
             gain: [1.0, 1.0],
             play_end_us: 0,
@@ -409,10 +417,23 @@ fn no_ngs_mix() -> bool {
 /// int sceAudioOutGetAdopt(SceAudioOutPortType type)
 /// "Get status of port type": returns (1) if a port of `type` is currently in use
 /// for sound generation, (0) otherwise. A title polls this before opening a port to
-/// see whether the type is already claimed; we report it from the open-port set.
+/// see whether the type is already claimed; we report it from the adopted ports,
+/// so a BGM or voice port opened under manual adopt mode does not claim its type.
 #[hostcall]
 pub(super) fn out_get_adopt(_ctx: &mut GuestCtx, st: &mut VitaState, ty: i32) -> i32 {
-    i32::from(st.audio_state.ports.iter().any(|p| p.ty == ty))
+    i32::from(st.audio_state.ports.iter().any(|p| p.ty == ty && p.adopted))
+}
+
+/// int sceAudioOutSetAdoptMode(SceAudioOutAdoptMode mode)
+///
+/// Select whether newly opened BGM and voice-profile ports are adopted
+/// automatically: mode 0 is automatic, any nonzero value is manual, and
+/// the answer is always 0. The mode governs ports opened after the call
+/// only; a port already open keeps the adoption it opened with.
+#[hostcall]
+pub(super) fn out_set_adopt_mode(_ctx: &mut GuestCtx, st: &mut VitaState, mode: i32) -> i32 {
+    st.audio_state.adopt_manual = mode != 0;
+    0
 }
 
 /// `SCE_AUDIO_OUT_ERROR_NOT_OPENED` / `_INVALID_PORT` (`psp2/audioout.h`).
@@ -1151,5 +1172,48 @@ mod get_config_tests {
         );
         // The surviving port still answers for itself.
         assert_eq!(run(&mut st, GET_CONFIG, [mono, 0, 0, 0]), 256);
+    }
+    /// `sceAudioOutSetAdoptMode`, dispatched by its raw NID: automatic mode
+    /// (the default) adopts a newly opened BGM or voice port, manual mode
+    /// (any nonzero value) leaves it unadopted, and changing the mode does
+    /// not adopt a port that is already open. MAIN is not governed by it.
+    #[test]
+    fn adopt_mode_governs_new_bgm_and_voice_ports() {
+        const OPEN_PORT: u32 = 0x5BC3_41E4;
+        const RELEASE_PORT: u32 = 0x69E2_E6B5;
+        const GET_ADOPT: u32 = 0x12FB_1767;
+        const SET_ADOPT_MODE: u32 = 0xDCC9_0EDB;
+        let mut st = VitaState::new(0, 64, Box::new(DeterministicWorld::default()));
+        // Default automatic: a new BGM port is adopted.
+        let bgm = run(&mut st, OPEN_PORT, [1, 512, 48_000, 1]);
+        assert!(bgm > 0);
+        assert_eq!(run(&mut st, GET_ADOPT, [1, 0, 0, 0]), 1, "automatic BGM");
+        assert_eq!(run(&mut st, RELEASE_PORT, [bgm, 0, 0, 0]), 0);
+        // Manual: a new BGM port is not adopted, MAIN still is, and
+        // switching back to automatic does not adopt the open BGM port.
+        assert_eq!(run(&mut st, SET_ADOPT_MODE, [1, 0, 0, 0]), 0);
+        let bgm = run(&mut st, OPEN_PORT, [1, 512, 48_000, 1]);
+        let main = run(&mut st, OPEN_PORT, [0, 512, 48_000, 1]);
+        assert!(bgm > 0 && main > 0);
+        assert_eq!(run(&mut st, GET_ADOPT, [1, 0, 0, 0]), 0, "manual BGM");
+        assert_eq!(run(&mut st, GET_ADOPT, [0, 0, 0, 0]), 1, "MAIN unaffected");
+        assert_eq!(run(&mut st, SET_ADOPT_MODE, [0, 0, 0, 0]), 0);
+        assert_eq!(
+            run(&mut st, GET_ADOPT, [1, 0, 0, 0]),
+            0,
+            "mode change adopts nothing already open"
+        );
+        assert_eq!(run(&mut st, RELEASE_PORT, [bgm, 0, 0, 0]), 0);
+        assert_eq!(run(&mut st, RELEASE_PORT, [main, 0, 0, 0]), 0);
+        // Any nonzero value is manual, voice included; zero is automatic.
+        assert_eq!(run(&mut st, SET_ADOPT_MODE, [7, 0, 0, 0]), 0);
+        let voice = run(&mut st, OPEN_PORT, [2, 256, 16_000, 0]);
+        assert!(voice > 0);
+        assert_eq!(run(&mut st, GET_ADOPT, [2, 0, 0, 0]), 0, "manual voice");
+        assert_eq!(run(&mut st, RELEASE_PORT, [voice, 0, 0, 0]), 0);
+        assert_eq!(run(&mut st, SET_ADOPT_MODE, [0, 0, 0, 0]), 0);
+        let voice = run(&mut st, OPEN_PORT, [2, 256, 16_000, 0]);
+        assert!(voice > 0);
+        assert_eq!(run(&mut st, GET_ADOPT, [2, 0, 0, 0]), 1, "automatic voice");
     }
 }
