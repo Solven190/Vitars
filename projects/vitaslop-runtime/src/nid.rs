@@ -858,6 +858,9 @@ pub mod http {
     /// field nothing ever asks for.
     pub const GET_COOKIE_ENABLED: u32 = 0x1B6E_F66E;
     pub const SET_COOKIE_RECV_CALLBACK: u32 = 0xD4F3_2A23;
+    /// The send-side counterpart of [`SET_COOKIE_RECV_CALLBACK`]: the hook the
+    /// library calls with the cookie header a request is about to carry.
+    pub const SET_COOKIE_SEND_CALLBACK: u32 = 0x11C0_3867;
     pub const GET_COOKIE: u32 = 0x7022_0BFA;
     /// `sceHttpGetMemoryPoolStats`: the pool `sceHttpInit` was handed, and how much of it is
     /// in use.
@@ -4463,6 +4466,7 @@ pub fn name(func_nid: u32) -> &'static str {
         http::SET_COOKIE_ENABLED => "sceHttpSetCookieEnabled",
         http::GET_COOKIE_ENABLED => "sceHttpGetCookieEnabled",
         http::SET_COOKIE_RECV_CALLBACK => "sceHttpSetCookieRecvCallback",
+        http::SET_COOKIE_SEND_CALLBACK => "sceHttpSetCookieSendCallback",
         http::GET_COOKIE => "sceHttpGetCookie",
         sv::RTC_PARSE_RFC3339 => "sceRtcParseRFC3339",
         sv::SYSTEM_GESTURE_GET_TOUCH_EVENT_BY_EVENT_ID => "sceSystemGestureGetTouchEventByEventID",

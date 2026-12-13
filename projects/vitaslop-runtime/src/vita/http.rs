@@ -1193,8 +1193,8 @@ pub(super) fn ssl_get_ssl_error(
 // against the URL's domain. No reply ever arrives here (`sceHttpSendRequest` fails with the
 // link down), so the jar is empty for the whole run - not broken, EMPTY, which is the state
 // a console is in before its first successful request too. The switch that turns it on and
-// the callback that would filter incoming cookies are local settings and are treated as
-// such.
+// the callbacks that would filter incoming and outgoing cookies are local settings and
+// are treated as such.
 
 /// int sceHttpSetCookieEnabled(int id, int enable)
 /// int sceHttpSetAuthEnabled(int id, int enable)
@@ -1231,16 +1231,18 @@ pub(super) fn get_switch(ctx: &mut GuestCtx, st: &mut VitaState, which: HttpSwit
 }
 
 /// int sceHttpSetCookieRecvCallback(int id, SceHttpCookieRecvCallback cbfunc, void *userArg)
+/// int sceHttpSetCookieSendCallback(int id, SceHttpCookieSendCallback cbfunc, void *userArg)
 ///
-/// Registers the hook the library calls for each `Set-Cookie` header in a response, so the
-/// title can decide whether to keep it. Registered against a valid id and never invoked,
-/// because no response header ever arrives - the same position [`ssl_set_ssl_callback`] is
-/// in, and for the same reason.
+/// Register the hooks the library calls for each `Set-Cookie` header in a response and
+/// with the cookie header a request is about to carry, so the title can decide whether
+/// to keep or send it. Registered against a valid id and never invoked, because no
+/// response header ever arrives to fill the jar and so no request ever carries a cookie
+/// header - the same position [`ssl_set_ssl_callback`] is in, and for the same reason.
 ///
 /// The callback is deliberately NOT stored. Nothing can ever call it, and holding it would
 /// suggest otherwise; what the call has to get right is refusing an id that names no object.
 #[hostcall]
-pub(super) fn set_cookie_recv_callback(st: &mut VitaState, id: i32) -> i32 {
+pub(super) fn set_cookie_callback(st: &mut VitaState, id: i32) -> i32 {
     if st.http_exists(id) {
         0
     } else {
@@ -1253,7 +1255,7 @@ pub(super) fn set_cookie_recv_callback(st: &mut VitaState, id: i32) -> i32 {
 ///
 /// The hooks the library calls when a response asks for credentials (401/407) or redirects
 /// (3xx). Both are invoked only while a response is being processed, and none ever arrives, so
-/// like [`set_cookie_recv_callback`] they are accepted against a live id and not stored.
+/// like [`set_cookie_callback`] they are accepted against a live id and not stored.
 #[hostcall]
 pub(super) fn set_response_callback(st: &mut VitaState, id: i32) -> i32 {
     if st.http_exists(id) {
@@ -1886,5 +1888,94 @@ mod uri_unescape_tests {
             0
         );
         assert_eq!(&b[0x240..0x248], b"a b/c+d\0");
+    }
+}
+
+#[cfg(test)]
+mod cookie_send_callback_tests {
+    use super::*;
+    use crate::SvcOutcome;
+    use crate::host_calls::SliceMemory;
+    use crate::world::DeterministicWorld;
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    /// `sceHttpSetCookieSendCallback`, dispatched by its raw NID: the send-side
+    /// counterpart of the implemented receive callback. The jar is empty (no
+    /// response ever arrives to fill it), so no cookie header is ever sent and
+    /// the hook never fires; registering it against a live object succeeds and
+    /// an id that names nothing is refused, exactly as the receive side does.
+    #[test]
+    fn cookie_send_callback_needs_a_live_object() {
+        const CREATE_TEMPLATE: u32 = 0x6224_1DAB;
+        const DELETE_TEMPLATE: u32 = 0xEC85_ECFB;
+        const SET_COOKIE_RECV_CALLBACK: u32 = 0xD4F3_2A23;
+        const SET_COOKIE_SEND_CALLBACK: u32 = 0x11C0_3867;
+        let mut st = VitaState::new(0, 0x400, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        b[0x10..0x10 + 6].copy_from_slice(b"agent\0");
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        let tmpl = run(&mut st, &mut b, CREATE_TEMPLATE, [0x10, 2, 0, 0]);
+        assert!(tmpl > 0);
+        // Registering (and clearing with a null hook) on the live template
+        // succeeds, as the receive callback does on the same object.
+        assert_eq!(
+            run(
+                &mut st,
+                &mut b,
+                SET_COOKIE_SEND_CALLBACK,
+                [tmpl as u32, 0x1234, 0x10, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            run(
+                &mut st,
+                &mut b,
+                SET_COOKIE_SEND_CALLBACK,
+                [tmpl as u32, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            run(
+                &mut st,
+                &mut b,
+                SET_COOKIE_RECV_CALLBACK,
+                [tmpl as u32, 0x1234, 0x10, 0]
+            ),
+            0
+        );
+        // An id that names nothing is refused with the library's invalid-id
+        // error, and so is the template once it is deleted.
+        assert_eq!(
+            run(&mut st, &mut b, SET_COOKIE_SEND_CALLBACK, [0x7777, 0, 0, 0]),
+            SCE_HTTP_ERROR_INVALID_ID
+        );
+        assert_eq!(
+            run(&mut st, &mut b, DELETE_TEMPLATE, [tmpl as u32, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            run(
+                &mut st,
+                &mut b,
+                SET_COOKIE_SEND_CALLBACK,
+                [tmpl as u32, 0, 0, 0]
+            ),
+            SCE_HTTP_ERROR_INVALID_ID
+        );
     }
 }

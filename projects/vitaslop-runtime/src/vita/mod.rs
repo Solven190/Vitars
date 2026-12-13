@@ -2412,7 +2412,8 @@ fn dispatch_inner(
         http_nid::GET_AUTH_ENABLED => cont!(http::get_switch(ctx, st, HttpSwitch::Auth)),
         http_nid::SET_AUTO_REDIRECT => cont!(http::set_switch(ctx, st, HttpSwitch::AutoRedirect)),
         http_nid::GET_AUTO_REDIRECT => cont!(http::get_switch(ctx, st, HttpSwitch::AutoRedirect)),
-        http_nid::SET_COOKIE_RECV_CALLBACK => cont!(http::set_cookie_recv_callback(ctx, st)),
+        http_nid::SET_COOKIE_RECV_CALLBACK => cont!(http::set_cookie_callback(ctx, st)),
+        http_nid::SET_COOKIE_SEND_CALLBACK => cont!(http::set_cookie_callback(ctx, st)),
         http_nid::GET_COOKIE => cont!(http::get_cookie(ctx, st)),
 
         net_nid::SOCKET => cont!(net::socket(ctx, st)),
