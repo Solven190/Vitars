@@ -160,6 +160,8 @@ impl VitaState {
             render_targets: RenderTargets::default(),
             photo_exports: 0,
             photo_mounted: false,
+            music_mounted: false,
+            cache_mounted: false,
             coredump_handler: None,
             net: NetState::default(),
             motion: Default::default(),

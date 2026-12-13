@@ -3207,10 +3207,14 @@ fn dispatch_inner(
         }
         sv_nid::APPUTIL_SAVEDATA_DATA_REMOVE => cont!(services::app_util::apputil_savedata_data_remove(ctx, st)),
         sv_nid::APPUTIL_SAVEDATA_GET_QUOTA => cont!(services::app_util::apputil_savedata_get_quota(ctx, st)),
-        // SceAppUtil: the photo library mount (`photo0:`) and the PSP savedata import,
-        // both of which act on real host state - see `services`.
+        // SceAppUtil: the photo, music and cache mounts and the PSP savedata import,
+        // all of which act on real host state - see `services`.
         sv_nid::APPUTIL_PHOTO_MOUNT => cont!(services::app_util::apputil_photo_mount(ctx, st)),
         sv_nid::APPUTIL_PHOTO_UMOUNT => cont!(services::app_util::apputil_photo_umount(ctx, st)),
+        sv_nid::APPUTIL_MUSIC_MOUNT => cont!(services::app_util::apputil_music_mount(ctx, st)),
+        sv_nid::APPUTIL_MUSIC_UMOUNT => cont!(services::app_util::apputil_music_umount(ctx, st)),
+        sv_nid::APPUTIL_CACHE_MOUNT => cont!(services::app_util::apputil_cache_mount(ctx, st)),
+        sv_nid::APPUTIL_CACHE_UMOUNT => cont!(services::app_util::apputil_cache_umount(ctx, st)),
         sv_nid::APPUTIL_PSP_SAVE_DATA_LOAD => {
             cont!(services::app_util::apputil_psp_save_data_load(ctx, st))
         }

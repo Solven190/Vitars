@@ -1259,10 +1259,14 @@ pub mod services {
     /// only the one argument the call site shows and reads nothing through it.
     pub const APPUTIL_PSP_SAVE_DATA_LOAD: u32 = 0x7402_C6EA;
     /// `sceAppUtilPhotoMount` / `sceAppUtilPhotoUmount`: mount and unmount the photo
-    /// library as `photo0:`. NIDs from `db/360/SceAppUtil.yml`; both take no
-    /// arguments (`psp2/apputil.h`).
+    /// library as `photo0:`, and the music and cache mounts beside them. NIDs from
+    /// `db/360/SceAppUtil.yml`; all six take no arguments (`psp2/apputil.h`).
     pub const APPUTIL_PHOTO_MOUNT: u32 = 0xEE85_804D;
     pub const APPUTIL_PHOTO_UMOUNT: u32 = 0x9651_B941;
+    pub const APPUTIL_MUSIC_MOUNT: u32 = 0xB5ED_CBFF;
+    pub const APPUTIL_MUSIC_UMOUNT: u32 = 0xA7FE_1BF7;
+    pub const APPUTIL_CACHE_MOUNT: u32 = 0x0AA5_6143;
+    pub const APPUTIL_CACHE_UMOUNT: u32 = 0x72D2_6BF4;
     // SceNetCtl async results, SceAppMgr, SceRtc, SceMotion, and the one-call services.
     pub const NET_CTL_INET_GET_RESULT: u32 = 0x6B20_EC02;
     pub const NET_CTL_ADHOC_GET_RESULT: u32 = 0x7AE0_ED19;
@@ -3237,6 +3241,10 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::APPUTIL_PSP_SAVE_DATA_LOAD => "sceAppUtilPspSaveDataLoad",
         sv::APPUTIL_PHOTO_MOUNT => "sceAppUtilPhotoMount",
         sv::APPUTIL_PHOTO_UMOUNT => "sceAppUtilPhotoUmount",
+        sv::APPUTIL_MUSIC_MOUNT => "sceAppUtilMusicMount",
+        sv::APPUTIL_MUSIC_UMOUNT => "sceAppUtilMusicUmount",
+        sv::APPUTIL_CACHE_MOUNT => "sceAppUtilCacheMount",
+        sv::APPUTIL_CACHE_UMOUNT => "sceAppUtilCacheUmount",
         sv::NET_CTL_INET_GET_RESULT => "sceNetCtlInetGetResult",
         sv::NET_CTL_ADHOC_GET_RESULT => "sceNetCtlAdhocGetResult",
         sv::APPMGR_LOAD_EXEC => "sceAppMgrLoadExec",

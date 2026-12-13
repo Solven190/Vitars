@@ -808,8 +808,7 @@ const SCE_APPUTIL_ERROR_NOT_MOUNTED: i32 = 0x8010_0604u32 as i32;
 /// is simply set again.
 #[hostcall]
 pub(in crate::vita) fn apputil_photo_mount(st: &mut VitaState) -> i32 {
-    st.photo_mounted = true;
-    0
+    mount(&mut st.photo_mounted)
 }
 
 /// int sceAppUtilPhotoUmount(void)
@@ -819,11 +818,57 @@ pub(in crate::vita) fn apputil_photo_mount(st: &mut VitaState) -> i32 {
 /// it is the answer.
 #[hostcall]
 pub(in crate::vita) fn apputil_photo_umount(st: &mut VitaState) -> i32 {
-    if std::mem::replace(&mut st.photo_mounted, false) {
+    umount(&mut st.photo_mounted)
+}
+
+/// Mount one of the SceAppUtil devices. The device itself is the host file store,
+/// which is always present, so the mount always succeeds; mounting twice is a
+/// no-op rather than an error, the flag is simply set again.
+fn mount(mounted: &mut bool) -> i32 {
+    *mounted = true;
+    0
+}
+
+/// Unmount one of the SceAppUtil devices, refusing with the family's own
+/// not-mounted code when there is nothing to unmount.
+fn umount(mounted: &mut bool) -> i32 {
+    if std::mem::replace(mounted, false) {
         0
     } else {
         SCE_APPUTIL_ERROR_NOT_MOUNTED
     }
+}
+
+/// int sceAppUtilMusicMount(void)
+///
+/// Mount the music library, beside the photo mount and with the same lifecycle:
+/// the library here is the host file store, empty of music until a title or the
+/// front end puts some there, and the flag is what the title can observe.
+#[hostcall]
+pub(in crate::vita) fn apputil_music_mount(st: &mut VitaState) -> i32 {
+    mount(&mut st.music_mounted)
+}
+
+/// int sceAppUtilMusicUmount(void)
+#[hostcall]
+pub(in crate::vita) fn apputil_music_umount(st: &mut VitaState) -> i32 {
+    umount(&mut st.music_mounted)
+}
+
+/// int sceAppUtilCacheMount(void)
+///
+/// Mount the title's cache, beside the photo mount and with the same lifecycle:
+/// what a title writes there lands in the host file store for the run, and the
+/// flag is what the title can observe.
+#[hostcall]
+pub(in crate::vita) fn apputil_cache_mount(st: &mut VitaState) -> i32 {
+    mount(&mut st.cache_mounted)
+}
+
+/// int sceAppUtilCacheUmount(void)
+#[hostcall]
+pub(in crate::vita) fn apputil_cache_umount(st: &mut VitaState) -> i32 {
+    umount(&mut st.cache_mounted)
 }
 
 const CAPTURE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
@@ -1756,5 +1801,51 @@ mod screenshot_photo_tests {
             st.fios_resolve("app0:data/export0000.jpg", 0, 255),
             "photo0:/export0000.jpg"
         );
+    }
+}
+
+#[cfg(test)]
+mod apputil_mount_tests {
+    use crate::host_calls::{GuestCtx, VitaState};
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, SvcOutcome, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    #[test]
+    fn apputil_music_and_cache_mounts_dispatch_with_lifecycle() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32| -> i32 {
+            let mut regs = [0u32; REG_COUNT];
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(outcome, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        // SCE_APPUTIL_ERROR_NOT_MOUNTED, the family's published answer for an
+        // unmount with nothing mounted (psp2/apputil.h).
+        let not_mounted = 0x8010_0604u32 as i32;
+        // Music: mounting twice is a no-op, the unmount succeeds, and a
+        // second unmount is refused.
+        assert_eq!(run(&mut st, &mut b, 0xB5ED_CBFF), 0);
+        assert_eq!(run(&mut st, &mut b, 0xB5ED_CBFF), 0);
+        assert_eq!(run(&mut st, &mut b, 0xA7FE_1BF7), 0);
+        assert_eq!(run(&mut st, &mut b, 0xA7FE_1BF7), not_mounted);
+        // Cache is its own mount: the music cycle above leaves it unmounted.
+        assert_eq!(run(&mut st, &mut b, 0x72D2_6BF4), not_mounted);
+        assert_eq!(run(&mut st, &mut b, 0x0AA5_6143), 0);
+        assert_eq!(run(&mut st, &mut b, 0x0AA5_6143), 0);
+        assert_eq!(run(&mut st, &mut b, 0x72D2_6BF4), 0);
+        assert_eq!(run(&mut st, &mut b, 0x72D2_6BF4), not_mounted);
+        // The photo mount beside them keeps its own lifecycle too.
+        assert_eq!(run(&mut st, &mut b, 0xEE85_804D), 0);
+        assert_eq!(run(&mut st, &mut b, 0x9651_B941), 0);
+        assert_eq!(run(&mut st, &mut b, 0x9651_B941), not_mounted);
     }
 }

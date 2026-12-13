@@ -1344,6 +1344,12 @@ pub struct VitaState {
     /// `sceAppUtilPhotoUmount`). The library itself is the host file store, which is
     /// always present; the flag is the mount lifecycle the title can observe.
     pub(crate) photo_mounted: bool,
+    /// Whether the music library is mounted (`sceAppUtilMusicMount` /
+    /// `sceAppUtilMusicUmount`), the same lifecycle as `photo_mounted`.
+    pub(crate) music_mounted: bool,
+    /// Whether the title's cache is mounted (`sceAppUtilCacheMount` /
+    /// `sceAppUtilCacheUmount`), the same lifecycle as `photo_mounted`.
+    pub(crate) cache_mounted: bool,
     /// The coredump handler a title registered (`sceCoredumpRegisterCoredumpHandler`):
     /// `(handler address, stack size, handler argument)`. The handler is never invoked
     /// - no coredump is ever taken - but the registration is real state the title can
