@@ -2101,6 +2101,9 @@ pub mod threadmgr {
     /// (by SceThreadmgr): a function the kernel calls on the thread a START or EXIT event
     /// is about. A C library registers one to free each ending thread's TLS.
     pub const REGISTER_THREAD_EVENT_HANDLER: u32 = 0x6D8C_0F13;
+    /// Underscore spelling: `(name, thid, mask, opt)`, the opt block
+    /// carrying the handler and common the sce form takes as plain arguments.
+    pub const REGISTER_THREAD_EVENT_HANDLER_UNDERSCORE: u32 = 0xCE6B_49D8;
     pub const UNREGISTER_THREAD_EVENT_HANDLER: u32 = 0x2C8E_D6F0;
     /// CPU affinity: RECORDED, not obeyed - this scheduler interleaves on one baton, so
     /// there is no placement to honour. Kept so the getter agrees with the setter and with
@@ -3826,6 +3829,7 @@ pub fn name(func_nid: u32) -> &'static str {
             "sceKernelGetThreadCurrentPriority"
         }
         tm::REGISTER_THREAD_EVENT_HANDLER => "sceKernelRegisterThreadEventHandler",
+        tm::REGISTER_THREAD_EVENT_HANDLER_UNDERSCORE => "_sceKernelRegisterThreadEventHandler",
         at::ADD_AND_GET_16 => "sceKernelAtomicAddAndGet16",
         at::ADD_AND_GET_32 => "sceKernelAtomicAddAndGet32",
         at::ADD_AND_GET_8 => "sceKernelAtomicAddAndGet8",

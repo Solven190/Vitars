@@ -1912,6 +1912,9 @@ fn dispatch_inner(
             }
         }
         tm_nid::REGISTER_THREAD_EVENT_HANDLER => threadmgr::register_thread_event_handler(ctx, st),
+        tm_nid::REGISTER_THREAD_EVENT_HANDLER_UNDERSCORE => {
+            threadmgr::register_thread_event_handler_underscore(ctx, st)
+        }
         at_nid::ADD_AND_GET_16 => libkernel::atomic(ctx, libkernel::AtomicOp::AddAndGet, 16),
         at_nid::ADD_AND_GET_32 => libkernel::atomic(ctx, libkernel::AtomicOp::AddAndGet, 32),
         at_nid::ADD_AND_GET_8 => libkernel::atomic(ctx, libkernel::AtomicOp::AddAndGet, 8),

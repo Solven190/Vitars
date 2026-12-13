@@ -148,14 +148,59 @@ const ERR_UNKNOWN_THREAD_EVENT_ID: i32 = 0x8002_8061_u32 as i32;
 /// event (not delivered yet), a mask with bits outside START|EXIT, a NULL handler, or a
 /// target that is neither "every thread in the process" nor a thread this process has.
 pub(super) fn register_thread_event_handler(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
-    use crate::host_calls::{THREAD_EVENT_ALL_IN_PROCESS, THREAD_EVENT_EXIT, THREAD_EVENT_START};
-    let (name_ptr, target, mask, handler, common) = (
+    register_thread_event_handler_impl(
+        ctx,
+        st,
         ctx.arg(0),
         ctx.arg(1) as i32,
         ctx.arg(2),
         ctx.arg(3),
         ctx.arg(4),
-    );
+    )
+}
+
+/// `SCE_KERNEL_ERROR_INVALID_ARGUMENT`: a required option block is null.
+const ERR_INVALID_ARGUMENT: u32 = 0x8002_0005;
+
+/// SceUID _sceKernelRegisterThreadEventHandler(const char *name, SceUID thid,
+///     SceUInt32 mask, const sceKernelRegisterThreadEventHandlerOpt *opt)
+///
+/// The underscore spelling of the registration above. The published
+/// declaration requires the 0x10-byte opt block, whose handler and common
+/// are the sce form's last two arguments and whose unused words are
+/// ignored, so a null opt is refused with nothing registered and a valid
+/// call is the sce form exactly.
+pub(super) fn register_thread_event_handler_underscore(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+) -> SvcOutcome {
+    let opt = ctx.arg(3);
+    if opt == 0 {
+        ctx.ret(ERR_INVALID_ARGUMENT);
+        return SvcOutcome::Continue;
+    }
+    let (handler, common) = (ctx.read_u32(opt), ctx.read_u32(opt + 4));
+    register_thread_event_handler_impl(
+        ctx,
+        st,
+        ctx.arg(0),
+        ctx.arg(1) as i32,
+        ctx.arg(2),
+        handler,
+        common,
+    )
+}
+
+fn register_thread_event_handler_impl(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    name_ptr: u32,
+    target: i32,
+    mask: u32,
+    handler: u32,
+    common: u32,
+) -> SvcOutcome {
+    use crate::host_calls::{THREAD_EVENT_ALL_IN_PROCESS, THREAD_EVENT_EXIT, THREAD_EVENT_START};
     let name = if name_ptr != 0 {
         ctx.read_cstr(name_ptr, 31)
     } else {
@@ -450,6 +495,62 @@ mod thread_event_tests {
 
         // A thread id the title never created (a delivery thread's) gets nothing.
         assert!(st.thread_exit_event_calls(0x7fff_0000, 3).is_empty());
+    }
+
+    #[test]
+    fn underscore_register_thread_event_handler_unpacks_opt() {
+        // `_sceKernelRegisterThreadEventHandler(name, thid, mask, opt)`
+        // requires the opt block, whose handler/common are the sce form's
+        // last two arguments and whose unused words are ignored; a null
+        // opt is refused with nothing registered.
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x1000];
+        bytes[0x100..0x103].copy_from_slice(b"ev\0");
+        for (off, word) in [
+            (0x200, 0x400u32),
+            (0x204, 0x500),
+            (0x208, 0xDEAD_BEEF),
+            (0x20C, 0xDEAD_BEEF),
+        ] {
+            bytes[off..off + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let run = |st: &mut VitaState, bytes: &mut [u8], opt: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&[0x100, 0, THREAD_EVENT_EXIT, opt]);
+            regs[SP] = 0x800;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, 0xCE6B_49D8, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "0xce6b49d8 must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        assert_eq!(
+            run(&mut st, &mut bytes, 0),
+            0x8002_0005,
+            "SCE_KERNEL_ERROR_INVALID_ARGUMENT"
+        );
+        assert!(st.thread_exit_event_calls(MAIN_THID, 3).is_empty());
+        let uid = run(&mut st, &mut bytes, 0x200) as i32;
+        assert!(uid > 0, "register {uid:#x}");
+        // The opt block is read, never written.
+        assert_eq!(
+            u32::from_le_bytes(bytes[0x208..0x20C].try_into().unwrap()),
+            0xDEAD_BEEF
+        );
+        let calls = st.thread_exit_event_calls(MAIN_THID, 3);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].entry, 0x400);
+        assert_eq!(
+            calls[0].args,
+            vec![THREAD_EVENT_EXIT, MAIN_THID as u32, 3, 0x500, uid as u32]
+        );
+        // The registration is the sce form's: unregistering it works.
+        assert!(st.unregister_thread_event_handler(uid));
+        assert!(st.thread_exit_event_calls(MAIN_THID, 3).is_empty());
     }
 
     /// A thread started, ended, and started again ends twice: each end runs its EXIT
