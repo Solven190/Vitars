@@ -531,6 +531,19 @@ pub(super) fn program_is_depth_replace_used(ctx: &mut GuestCtx, st: &mut VitaSta
     ctx.ret(vitaslop_gxp_shader::fragment_replaces_depth(&blob) as u32);
 }
 
+/// SceBool sceGxmProgramIsSpriteCoordUsed(const SceGxmProgram *program)
+///
+/// Whether the fragment program reads the sprite coordinate, answered from the
+/// program's own varying descriptors: the SPRITECOORD bit of the same
+/// reflection `sceGxmProgramGetFragmentProgramInputs` reports, so the two
+/// cannot disagree about a program. A vertex or null program answers false,
+/// as the inputs reflection answers 0 for both.
+pub(super) fn program_is_sprite_coord_used(ctx: &mut GuestCtx, _st: &mut VitaState) {
+    let program = ctx.arg(0);
+    let inputs = fragment_program_inputs(ctx, program);
+    ctx.ret(u32::from(inputs & FRAGMENT_INPUT_SPRITECOORD != 0));
+}
+
 /// Byte offset, in a GXP program header, of the program TYPE byte (bit 0: fragment), and the
 /// bit of it that says the fragment colour is emitted through the OUTPUT bank in the surface's
 /// native format rather than through a primary-attribute register.
@@ -5538,7 +5551,16 @@ pub(super) fn program_get_fragment_program_inputs(
     _st: &mut VitaState,
     program: u32,
 ) -> u32 {
-    const SPRITECOORD: u32 = 0x4000;
+    fragment_program_inputs(ctx, program)
+}
+
+/// The SPRITECOORD flag in the [`program_get_fragment_program_inputs`] answer.
+const FRAGMENT_INPUT_SPRITECOORD: u32 = 0x4000;
+
+/// The fragment-inputs reflection itself, shared with
+/// [`program_is_sprite_coord_used`].
+fn fragment_program_inputs(ctx: &mut GuestCtx, program: u32) -> u32 {
+    const SPRITECOORD: u32 = FRAGMENT_INPUT_SPRITECOORD;
     let texcoord = |n: u32| 0x10u32 << n;
     if program == 0 || ctx.read_u32(program.wrapping_add(0x14)) & 1 == 0 {
         0
@@ -5931,6 +5953,53 @@ pub(crate) mod inline_op_tests {
         assert_eq!(run(&mut bytes), 0x4000 | 0x4 | 0x20 | 0x10);
         put(&mut bytes, PROG + 0x14, 0);
         assert_eq!(run(&mut bytes), 0, "a vertex program reads no interpolants");
+    }
+
+    /// `sceGxmProgramIsSpriteCoordUsed`, dispatched by its raw NID: the sprite
+    /// coordinate bit of the same varying descriptors the fragment-inputs
+    /// reflection reads, in either descriptor form. A fragment program with
+    /// only ordinary interpolants, a vertex program and a null program all
+    /// answer false.
+    #[test]
+    fn sprite_coord_used_is_read_from_the_varying_descriptors() {
+        const IS_SPRITE_COORD_USED: u32 = 0xE63C_53D8;
+        const PROG: u32 = 0x100;
+        let mut bytes = vec![0u8; 4096];
+        let put = |b: &mut Vec<u8>, at: u32, v: u32| {
+            b[at as usize..at as usize + 4].copy_from_slice(&v.to_le_bytes())
+        };
+        put(&mut bytes, PROG + 0x14, 1);
+        put(&mut bytes, PROG + 0x2c, 0x200 - (PROG + 0x2c));
+        put(&mut bytes, 0x200 + 0x0c, 2);
+        put(&mut bytes, 0x200 + 0x10, 0x300 - 0x210);
+        let run = |bytes: &mut Vec<u8>, prog: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = prog;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut st = VitaState::new(0, 4096, Box::new(DeterministicWorld::default()));
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            super::super::dispatch(
+                crate::nid::lib::SCE_GXM,
+                IS_SPRITE_COORD_USED,
+                &mut ctx,
+                &mut st,
+            );
+            regs[0]
+        };
+        // TEXCOORD1/TEXCOORD0 and COLOR0: no sprite coordinate.
+        put(&mut bytes, 0x300, 0x2cc0_1100);
+        put(&mut bytes, 0x310, 0x0000_af0f);
+        assert_eq!(run(&mut bytes, PROG), 0, "ordinary interpolants only");
+        // The semantic-nibble sprite form.
+        put(&mut bytes, 0x310, 0x4000_0f0f);
+        assert_eq!(run(&mut bytes, PROG), 1, "semantic sprite coordinate");
+        // The texcoord-nibble sprite form.
+        put(&mut bytes, 0x310, 0x0000_f400);
+        assert_eq!(run(&mut bytes, PROG), 1, "texcoord sprite coordinate");
+        put(&mut bytes, PROG + 0x14, 0);
+        assert_eq!(run(&mut bytes, PROG), 0, "a vertex program has none");
+        assert_eq!(run(&mut bytes, 0), 0, "a null program has none");
     }
 
     /// As [`handler_result`], over a caller-supplied record.

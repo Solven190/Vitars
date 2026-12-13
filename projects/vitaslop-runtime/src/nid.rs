@@ -320,6 +320,8 @@ pub mod gxm {
     pub const PROGRAM_IS_DISCARD_USED: u32 = 0x029B_4F1C;
     /// `sceGxmProgramIsDepthReplaceUsed` - see `vita::gxm::program_is_depth_replace_used`.
     pub const PROGRAM_IS_DEPTH_REPLACE_USED: u32 = 0x8961_3EF2;
+    /// `sceGxmProgramIsSpriteCoordUsed` - see `vita::gxm::program_is_sprite_coord_used`.
+    pub const PROGRAM_IS_SPRITE_COORD_USED: u32 = 0xE63C_53D8;
     /// The texture's minimum mip LEVEL, which unlike every other sampler field is split
     /// across control words 2 and 3 (`psp2/gxm.h`'s `lod_min0`/`lod_min1`).
     pub const TEXTURE_SET_LOD_MIN: u32 = 0xB79E_43DD;
@@ -4389,6 +4391,7 @@ pub fn name(func_nid: u32) -> &'static str {
         g::PROGRAM_IS_FRAG_COLOR_USED => "sceGxmProgramIsFragColorUsed",
         g::PROGRAM_IS_DISCARD_USED => "sceGxmProgramIsDiscardUsed",
         g::PROGRAM_IS_DEPTH_REPLACE_USED => "sceGxmProgramIsDepthReplaceUsed",
+        g::PROGRAM_IS_SPRITE_COORD_USED => "sceGxmProgramIsSpriteCoordUsed",
         g::TEXTURE_SET_LOD_MIN => "sceGxmTextureSetLodMin",
         g::TEXTURE_GET_LOD_MIN => "sceGxmTextureGetLodMin",
         g::TEXTURE_SET_MIPMAP_COUNT => "sceGxmTextureSetMipmapCount",

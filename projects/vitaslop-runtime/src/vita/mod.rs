@@ -2569,6 +2569,7 @@ fn dispatch_inner(
         gxm_nid::PROGRAM_IS_FRAG_COLOR_USED => cont!(gxm::program_is_frag_color_used(ctx, st)),
         gxm_nid::PROGRAM_IS_DISCARD_USED => cont!(gxm::program_is_discard_used(ctx, st)),
         gxm_nid::PROGRAM_IS_DEPTH_REPLACE_USED => cont!(gxm::program_is_depth_replace_used(ctx, st)),
+        gxm_nid::PROGRAM_IS_SPRITE_COORD_USED => cont!(gxm::program_is_sprite_coord_used(ctx, st)),
         // The one GXM wait with no published prototype - see `gxm::wait_event`. It gives up
         // the CPU rather than returning inline, so it is not in the `ok` group above.
         gxm_nid::WAIT_EVENT => gxm::wait_event(ctx, st),
