@@ -906,7 +906,7 @@ fun PlayerScreen(
                 PerformanceOverlay(fps = fps, frameTimeMs = frameTimeMs, layout = uiPrefs.hudLayout)
             }
         }
-        if (booted) {
+        if (booted && !settings.pad.enabled) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
