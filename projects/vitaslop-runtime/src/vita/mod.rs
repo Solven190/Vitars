@@ -3990,6 +3990,9 @@ fn dispatch_inner(
         sv_nid::ERROR_HISTORY_UPDATE_SEQUENCE_INFO => {
             cont!(libkernel::error_history_update_sequence_info(ctx, st))
         }
+        sv_nid::ERROR_HISTORY_CLEAR_ERROR => {
+            cont!(libkernel::error_history_clear_error(ctx, st))
+        }
         // Everything else here is an init/register that simply succeeds offline.
         sv_nid::NET_CTL_INIT
         | sv_nid::NP_INIT

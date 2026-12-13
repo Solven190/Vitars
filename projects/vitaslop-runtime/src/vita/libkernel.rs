@@ -593,6 +593,19 @@ pub(super) fn error_history_update_sequence_info(
     0x8001_0016u32 as i32
 }
 
+/// int _sceErrorHistoryClearError(int zero)
+///
+/// Clear the in-memory error history and remove its `vd0:` file. No
+/// error history exists in this runtime - posting an entry is
+/// unhandled and no `vd0:` history file is modelled - so the history
+/// is already empty and FW 3.60's published answers are the whole
+/// behaviour: 0 for the reserved argument 0, 0x80010016 for a
+/// nonzero one, and nothing is read or written.
+#[hostcall]
+pub(super) fn error_history_clear_error(_st: &mut VitaState, zero: i32) -> i32 {
+    if zero == 0 { 0 } else { 0x8001_0016u32 as i32 }
+}
+
 /// `SCE_KERNEL_ERROR_INVALID_ARGUMENT`.
 const SCE_KERNEL_ERROR_INVALID_ARGUMENT: u32 = 0x8002_0005;
 /// `SCE_KERNEL_ERROR_MODULEMGR_NOENT`: no loaded module covers the address.
@@ -4517,5 +4530,47 @@ mod error_history_update_tests {
         b[0x100] = 7;
         b[0x108..0x110].copy_from_slice(&0x0123_4567_89AB_CDEFu64.to_le_bytes());
         assert_eq!(b, before, "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod error_history_clear_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::REG_COUNT;
+
+    /// `_sceErrorHistoryClearError`, dispatched by its raw NID: no
+    /// error history exists in this runtime (posting an entry is
+    /// unhandled, and no `vd0:` history file is modelled), so the
+    /// published clear of an already-empty history succeeds with the
+    /// reserved argument 0 - repeatedly - and a nonzero reserved
+    /// argument answers the published 0x80010016, writing nothing.
+    #[test]
+    fn error_history_clear_succeeds_on_the_empty_history() {
+        const CLEAR_ERROR: u32 = 0xC88F_479E;
+        const INVALID: i32 = 0x8001_0016u32 as i32;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        let mut run = |b: &mut [u8], zero: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = zero;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, CLEAR_ERROR, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{CLEAR_ERROR:#010x} must be handled"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut b, 0), 0, "clearing the empty history");
+        assert_eq!(run(&mut b, 0), 0, "and again");
+        assert_eq!(run(&mut b, 1), INVALID, "reserved must be 0");
+        assert_eq!(run(&mut b, u32::MAX), INVALID);
+        assert_eq!(run(&mut b, 0), 0, "a refused clear changes nothing");
+        assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
     }
 }
