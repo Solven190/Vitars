@@ -573,7 +573,31 @@ pub(super) fn get_module_info_by_addr(
     addr: Ptr,
     info: Ptr,
 ) -> i32 {
-    match st.module_by_addr(addr.addr()) {
+    write_module_info(ctx, st.module_by_addr(addr.addr()), info)
+}
+
+/// int sceKernelGetModuleInfo(SceUID uid, SceKernelModuleInfo *info)
+///
+/// Describe the module `uid` names: the same SceKernelModuleInfo
+/// [`get_module_info_by_addr`] writes for an address in it, through the one
+/// writer below, so the SceUID that query reports in its `modid` field (and
+/// [`get_module_id_by_addr`] answers) round-trips back to the same
+/// description. An id naming no loaded module is the same NOENT, and a null
+/// info pointer the same invalid argument, as the by-address query answers.
+#[hostcall]
+pub(super) fn get_module_info(ctx: &mut GuestCtx, st: &mut VitaState, uid: i32, info: Ptr) -> i32 {
+    write_module_info(ctx, st.module_by_uid(uid), info)
+}
+
+/// Write `found`'s SceKernelModuleInfo at `info`, or answer the module
+/// queries' refusals: NOENT when nothing was found, invalid argument when
+/// the info pointer is null.
+fn write_module_info(
+    ctx: &mut GuestCtx,
+    found: Option<(i32, &crate::link::LoadedModule)>,
+    info: Ptr,
+) -> i32 {
+    match found {
         Some((uid, m)) if info.addr() != 0 => {
             let base = info.addr();
             // The name field is 28 bytes and the path 256; both are NUL-terminated, and
@@ -3913,6 +3937,76 @@ mod module_info_tests {
         assert_eq!(run(&mut b, 0xF579_8C7C, [0x8100_1000, 0]), noent);
         assert_eq!(run(&mut b, 0xF579_8C7C, [0x8150_0000, 0]), noent);
         assert_eq!(run(&mut b, 0xF579_8C7C, [0, 0]), noent);
+    }
+
+    /// sceKernelGetModuleInfo describes the module its SceUID names with
+    /// the same SceKernelModuleInfo the by-address query writes, so an id
+    /// from sceKernelGetModuleIdByAddr round-trips back to its module; an
+    /// id naming no loaded module is the family's NOENT and a null info
+    /// pointer the by-address query's invalid argument.
+    #[test]
+    fn module_info_by_uid_matches_the_by_addr_query() {
+        let module = |name: &str, base: u32| LoadedModule {
+            name: name.to_string(),
+            module_nid: 0,
+            entry: base | 1,
+            stop_entry: 0,
+            exidx_top: 0,
+            exidx_bottom: 0,
+            extab_top: 0,
+            extab_bottom: 0,
+            tls_vaddr: 0,
+            tls_filesz: 0,
+            tls_memsz: 0,
+            segments: vec![(base, 0x1000, 0x800, true, false)],
+        };
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_modules(vec![
+            module("eboot.bin", 0x8100_0000),
+            module("SceLibc", 0x8200_0000),
+        ]);
+        let mut b = vec![0xEEu8; 0x4000];
+        let mut run = |b: &mut [u8], nid: u32, args: [u32; 2]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..2].copy_from_slice(&args);
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            ctx.regs[0]
+        };
+        let size = MODULE_INFO_SIZE as usize;
+        let uid = run(&mut b, 0xF579_8C7C, [0x8200_0100, 0]);
+        assert_eq!(run(&mut b, 0xD11A_5103, [0x8200_0100, 0x1000]), 0);
+        assert_eq!(run(&mut b, 0x3658_5DAF, [uid, 0x2000]), 0);
+        assert_eq!(
+            &b[0x2000..0x2000 + size],
+            &b[0x1000..0x1000 + size],
+            "by-uid info is the by-address info"
+        );
+        assert_eq!(
+            u32::from_le_bytes(b[0x2004..0x2008].try_into().unwrap()),
+            uid,
+            "modid field"
+        );
+        // An id naming no loaded module is NOENT, writing nothing.
+        let noent = SCE_KERNEL_ERROR_MODULEMGR_NOENT;
+        for bad in [0, uid + 99, u32::MAX] {
+            assert_eq!(run(&mut b, 0x3658_5DAF, [bad, 0x3000]), noent);
+        }
+        assert!(b[0x3000..0x3000 + size].iter().all(|&x| x == 0xEE));
+        // A null info pointer is the by-address query's invalid argument,
+        // and the valid query still answers afterwards.
+        assert_eq!(
+            run(&mut b, 0x3658_5DAF, [uid, 0]),
+            SCE_KERNEL_ERROR_INVALID_ARGUMENT
+        );
+        assert_eq!(run(&mut b, 0x3658_5DAF, [uid, 0x2000]), 0);
     }
 }
 

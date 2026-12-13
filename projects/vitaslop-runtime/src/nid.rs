@@ -591,6 +591,7 @@ pub mod libkernel {
     /// `_sceKernelGetOpenPsId`, same 16-byte id pointer as the sce form.
     pub const GET_OPEN_PS_ID_UNDERSCORE: u32 = 0x6E28_3E2E;
     pub const GET_MODULE_INFO_BY_ADDR: u32 = 0xD11A_5103;
+    pub const GET_MODULE_INFO: u32 = 0x3658_5DAF;
     pub const GET_MODULE_ID_BY_ADDR: u32 = 0xF579_8C7C;
     /// `sceKernelLoadStartModule`: load a module file and start it. This engine has
     /// no kernel-module loader, so it always fails (see `vita::libkernel`).
@@ -4318,6 +4319,7 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::GET_OPEN_PS_ID => "sceKernelGetOpenPsId",
         lk::GET_OPEN_PS_ID_UNDERSCORE => "_sceKernelGetOpenPsId",
         lk::GET_MODULE_INFO_BY_ADDR => "sceKernelGetModuleInfoByAddr",
+        lk::GET_MODULE_INFO => "sceKernelGetModuleInfo",
         lk::GET_MODULE_ID_BY_ADDR => "sceKernelGetModuleIdByAddr",
         lk::LOAD_START_MODULE => "sceKernelLoadStartModule",
         lk::LOAD_START_MODULE_UNDERSCORE => "_sceKernelLoadStartModule",

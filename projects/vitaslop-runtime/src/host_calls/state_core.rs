@@ -314,6 +314,15 @@ impl VitaState {
             .map(|i| (MODULE_UID_BASE + i as i32, &self.modules[i]))
     }
 
+    /// The module `uid` names, and that same SceUID, or `None` if it names
+    /// no loaded module. The inverse of [`Self::module_by_addr`]'s naming:
+    /// the index is the uid less the base, checked so an id below the base
+    /// or past the last module names nothing.
+    pub fn module_by_uid(&self, uid: i32) -> Option<(i32, &crate::link::LoadedModule)> {
+        let i = usize::try_from(uid.checked_sub(MODULE_UID_BASE)?).ok()?;
+        self.modules.get(i).map(|m| (uid, m))
+    }
+
     /// The `SceProcessParam` address (0 if the title carries none).
     pub fn process_param(&self) -> u32 {
         self.process_param
