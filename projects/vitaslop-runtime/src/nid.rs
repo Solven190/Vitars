@@ -1988,6 +1988,9 @@ pub mod lwsync {
     pub const CREATE_LW_MUTEX: u32 = 0xDA6E_C8EF;
     /// Underscore spellings, same signatures as the sce forms.
     pub const CREATE_LW_MUTEX_UNDERSCORE: u32 = 0xB84E_F718;
+    /// Double-underscore spelling: `(work, name, attr, opt)`, the opt block
+    /// carrying the initial count the sce form takes as a plain argument.
+    pub const CREATE_LW_MUTEX_DOUBLE_UNDERSCORE: u32 = 0x4BB3_154A;
     pub const DELETE_LW_MUTEX: u32 = 0x244E_76D2;
     pub const DELETE_LW_MUTEX_UNDERSCORE: u32 = 0x9126_2C5F;
     pub const LOCK_LW_MUTEX: u32 = 0x46E7_BE7B;
@@ -3466,6 +3469,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::APPUTIL_SYSTEM_PARAM_GET_STRING => "sceAppUtilSystemParamGetString",
         lw::CREATE_LW_MUTEX => "sceKernelCreateLwMutex",
         lw::CREATE_LW_MUTEX_UNDERSCORE => "_sceKernelCreateLwMutex",
+        lw::CREATE_LW_MUTEX_DOUBLE_UNDERSCORE => "__sceKernelCreateLwMutex",
         lw::DELETE_LW_MUTEX => "sceKernelDeleteLwMutex",
         lw::DELETE_LW_MUTEX_UNDERSCORE => "_sceKernelDeleteLwMutex",
         lw::GET_LW_MUTEX_INFO => "sceKernelGetLwMutexInfo",

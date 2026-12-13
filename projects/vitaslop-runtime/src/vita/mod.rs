@@ -1632,6 +1632,9 @@ fn dispatch_inner(
         lw_nid::CREATE_LW_MUTEX | lw_nid::CREATE_LW_MUTEX_UNDERSCORE => {
             cont!(lwsync::create_lw_mutex(ctx, st))
         }
+        lw_nid::CREATE_LW_MUTEX_DOUBLE_UNDERSCORE => {
+            cont!(lwsync::create_lw_mutex_double_underscore(ctx, st))
+        }
         lw_nid::GET_LW_MUTEX_INFO => cont!(lwsync::get_lw_mutex_info(ctx, st)),
         lw_nid::GET_LW_MUTEX_INFO_BY_ID => cont!(lwsync::get_lw_mutex_info_by_id(ctx, st)),
         lw_nid::CREATE_LW_COND => cont!(lwsync::create_lw_cond(ctx, st)),

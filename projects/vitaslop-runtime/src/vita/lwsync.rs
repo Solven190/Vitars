@@ -30,6 +30,9 @@ const ERR_LW_MUTEX_LOCK_OVF: u32 = 0x8002_8183;
 /// creation `initCount` below zero / above one on a non-recursive mutex.
 const ERR_ILLEGAL_COUNT: u32 = 0x8002_000F;
 
+/// `SCE_KERNEL_ERROR_INVALID_ARGUMENT`: a required option block is null.
+const ERR_INVALID_ARGUMENT: u32 = 0x8002_0005;
+
 /// `SCE_KERNEL_MUTEX_ATTR_RECURSIVE`: the attribute bit a creation depth
 /// above one requires (the lightweight family shares the attribute word).
 const ATTR_RECURSIVE: u32 = 0x02;
@@ -178,8 +181,43 @@ pub(super) fn sample_wait(st: &mut VitaState, work: u32, timeout_ptr: u32, timeo
 /// and we own all of it, so leaving whatever the caller happened to have there would make
 /// an uninitialised read look like state.
 pub(super) fn create_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
-    let work = ctx.arg(0);
-    let (name_ptr, attr, init) = (ctx.arg(1), ctx.arg(2), ctx.arg(3) as i32);
+    create_lw_mutex_impl(
+        ctx,
+        st,
+        ctx.arg(0),
+        ctx.arg(1),
+        ctx.arg(2),
+        ctx.arg(3) as i32,
+    );
+}
+
+/// int __sceKernelCreateLwMutex(SceKernelLwMutexWork *work, const char *name,
+///     SceUInt32 attr, const sceKernelCreateLwMutex_opt *opt)
+///
+/// The double-underscore spelling of the creation above. The published
+/// declaration requires the 0x10-byte opt block, whose `init_count` is the
+/// depth the sce form takes as a plain argument and whose `opt_param` and
+/// unused words are ignored (the sce form ignores its opt-param argument
+/// the same way), so a null opt is refused with nothing created and a
+/// valid call is the sce form exactly.
+pub(super) fn create_lw_mutex_double_underscore(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let opt = ctx.arg(3);
+    if opt == 0 {
+        ctx.ret(ERR_INVALID_ARGUMENT);
+        return;
+    }
+    let init = ctx.read_u32(opt) as i32;
+    create_lw_mutex_impl(ctx, st, ctx.arg(0), ctx.arg(1), ctx.arg(2), init);
+}
+
+fn create_lw_mutex_impl(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    work: u32,
+    name_ptr: u32,
+    attr: u32,
+    init: i32,
+) {
     if init < 0 || (init > 1 && attr & ATTR_RECURSIVE == 0) {
         ctx.ret(ERR_ILLEGAL_COUNT);
         return;
@@ -1209,6 +1247,61 @@ mod tests {
                 ERR_UNKNOWN_LW_COND_ID,
                 "a deleted cond is unknown again"
             );
+        });
+    }
+
+    #[test]
+    fn double_underscore_create_lw_mutex_unpacks_opt() {
+        // `__sceKernelCreateLwMutex(work, name, attr, opt)` requires the
+        // opt block, whose init_count is the creation depth the sce form
+        // takes as a plain argument; opt_param and the unused words are
+        // ignored, and a null opt is refused with nothing created.
+        const OPT: u32 = 0x900;
+        with(|ctx, st| {
+            st.set_current(3);
+            let run = |ctx: &mut GuestCtx, st: &mut VitaState, args: [u32; 4]| {
+                ctx.regs[..4].copy_from_slice(&args);
+                let out = super::super::dispatch(0, 0x4BB3_154A, ctx, st);
+                assert!(
+                    matches!(out, SvcOutcome::Continue),
+                    "0x4bb3154a must dispatch, not stop the run"
+                );
+                ctx.regs[0]
+            };
+            // Recursive, created held at depth two by its creator; the
+            // opt block is read, never written.
+            ctx.write_u32(OPT, 2);
+            ctx.write_u32(OPT + 4, 0x940);
+            ctx.write_u32(OPT + 8, 0xDEAD_BEEF);
+            ctx.write_u32(OPT + 12, 0xDEAD_BEEF);
+            ctx.write_u32(0x940, 0x1234_5678);
+            assert_eq!(run(ctx, st, [WORK, 0, ATTR_RECURSIVE, OPT]), 0);
+            assert_eq!(lwwork::count(ctx, WORK), 2);
+            assert_eq!(lwwork::owner(ctx, WORK), 3);
+            assert_eq!(ctx.read_u32(OPT), 2);
+            assert_eq!(ctx.read_u32(OPT + 4), 0x940);
+            assert_eq!(ctx.read_u32(OPT + 8), 0xDEAD_BEEF);
+            assert_eq!(ctx.read_u32(0x940), 0x1234_5678);
+            // A null opt is refused and the work area is untouched.
+            ctx.write_u32(WORK + 0x40, 0xAAAA_AAAA);
+            assert_eq!(
+                run(ctx, st, [WORK + 0x40, 0, 0, 0]),
+                0x8002_0005,
+                "SCE_KERNEL_ERROR_INVALID_ARGUMENT"
+            );
+            assert_eq!(ctx.read_u32(WORK + 0x40), 0xAAAA_AAAA);
+            assert!(!lwwork::is_mutex(ctx, WORK + 0x40), "nothing created");
+            // An impossible depth keeps the sce form's refusal.
+            for (attr, init) in [(0, -1i32), (0, 2)] {
+                ctx.write_u32(OPT, init as u32);
+                assert_eq!(run(ctx, st, [WORK + 0x80, 0, attr, OPT]), ERR_ILLEGAL_COUNT);
+                assert!(!lwwork::is_mutex(ctx, WORK + 0x80), "nothing created");
+            }
+            // Depth zero creates a free mutex.
+            ctx.write_u32(OPT, 0);
+            assert_eq!(run(ctx, st, [WORK + 0xC0, 0, 0, OPT]), 0);
+            assert_eq!(lwwork::count(ctx, WORK + 0xC0), 0);
+            assert!(lwwork::fast_lock(ctx, WORK + 0xC0, 3, 1));
         });
     }
 
