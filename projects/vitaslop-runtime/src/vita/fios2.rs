@@ -359,6 +359,61 @@ pub(super) fn overlay_get_list02(
     }
 }
 
+/// Offsets within `sceFiosKernelOverlayGetList02_opt` (vitasdk asserts
+/// 0x18): the out-id array, its id capacity, the optional total count,
+/// and the byte bound on the copy to the array; the two reserved words
+/// after them are ignored on FW 3.60.
+const GET_LIST_02_OUT_IDS: u32 = 0;
+const GET_LIST_02_MAX_IDS: u32 = 4;
+const GET_LIST_02_ACTUAL_IDS: u32 = 8;
+const GET_LIST_02_BUFFER_SIZE: u32 = 12;
+
+/// int sceFiosKernelOverlayGetList02(SceUID pid, SceUInt8 min_order,
+///     SceUInt8 max_order, const sceFiosKernelOverlayGetList02_opt *opt)
+///
+/// The kernel `...02` spelling of the overlay enumeration, over the same
+/// registry as every other form: it fills the opt block's array with the
+/// ids in the order range, at most `max_ids` of them and at most
+/// `out_ids_buffer_size` bytes, and reports the total matching through
+/// `actual_ids` when supplied. FW 3.60 refuses a null opt, a null array
+/// with a nonzero capacity, a capacity past 128, and a copy bound past
+/// 0x200; another process is refused as the sibling forms refuse it.
+#[hostcall]
+pub(super) fn overlay_get_list_kernel02(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    pid: i32,
+    min_order: u32,
+    max_order: u32,
+    opt: Ptr,
+) -> i32 {
+    if !is_own_process(pid) || opt.is_null() {
+        EINVAL
+    } else {
+        let out = ctx.read_u32(opt.addr() + GET_LIST_02_OUT_IDS);
+        let max_ids = ctx.read_u32(opt.addr() + GET_LIST_02_MAX_IDS);
+        let actual = ctx.read_u32(opt.addr() + GET_LIST_02_ACTUAL_IDS);
+        let buffer_size = ctx.read_u32(opt.addr() + GET_LIST_02_BUFFER_SIZE);
+        if (out == 0 && max_ids != 0) || max_ids > 128 || buffer_size > 0x200 {
+            EINVAL
+        } else {
+            let ids = st.fios_overlay_ids(min_order as u8, max_order as u8);
+            if actual != 0 {
+                ctx.write_u32(actual, ids.len() as u32);
+            }
+            if out != 0 {
+                let mut bytes = Vec::new();
+                for id in ids.iter().take(max_ids as usize) {
+                    bytes.extend_from_slice(&id.to_le_bytes());
+                }
+                bytes.truncate(buffer_size as usize);
+                ctx.write_bytes(out, &bytes);
+            }
+            0
+        }
+    }
+}
+
 /// Offsets within `SceFiosResolveSyncSyscallArgs` / the with-range variant (both
 /// 0x18): the output path buffer, then its length. The range form additionally
 /// carries the two order bounds as bytes at 0x08 and 0x09.
@@ -979,5 +1034,90 @@ mod tests {
         assert_eq!(run(&mut mem, 0x629F_4FE4, 0), 1);
         assert_eq!(run(&mut mem, 0x3E91_72EA, 0), 1);
         assert_eq!(run(&mut mem, 0xD6A4_FDD6, 0), 0);
+    }
+
+    #[test]
+    fn kernel_overlay_get_list_02_reads_the_opt_block() {
+        // sceFiosKernelOverlayGetList02, dispatched by raw NID: the kernel
+        // 02 spelling takes the published 0x18-byte opt block, unlike the
+        // user library's flat sceFiosOverlayGetList02 arguments.
+        let mut st = state();
+        let mut ids = Vec::new();
+        for order in [5u8, 7, 9] {
+            ids.push(
+                st.fios_overlay_add(FiosOverlay {
+                    id: 0,
+                    kind: 3,
+                    order,
+                    pid: 0,
+                    dst: "app0:data".into(),
+                    src: "ux0:overlay".into(),
+                })
+                .unwrap(),
+            );
+        }
+        let mut mem = vec![0xAAu8; 8192];
+        let mut run = |mem: &mut [u8], args: [u32; 4]| {
+            let mut regs = [0u32; 16];
+            regs[..4].copy_from_slice(&args);
+            regs[13] = 0x1F00;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut slice = SliceMemory(mem);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
+            let outcome = super::super::dispatch(0, 0xD90F_C293, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, crate::SvcOutcome::Continue),
+                "sceFiosKernelOverlayGetList02 must dispatch, not stop the run"
+            );
+            ctx.regs[0] as i32
+        };
+        let word = |mem: &[u8], at: usize| u32::from_le_bytes(mem[at..at + 4].try_into().unwrap());
+        let put_opt = |mem: &mut [u8], out: u32, max: u32, actual: u32, buf: u32| {
+            for (i, v) in [out, max, actual, buf, 0xDEAD_BEEF, 0x1234_5678]
+                .iter()
+                .enumerate()
+            {
+                mem[0xA00 + i * 4..0xA04 + i * 4].copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        // Orders 6..=9 match two overlays; max_ids 1 writes only the first
+        // and actual_ids still reports both. Reserved words are ignored.
+        put_opt(&mut mem, 0xB00, 1, 0xC00, 4);
+        assert_eq!(run(&mut mem, [0x1000, 6, 9, 0xA00]), 0);
+        assert_eq!(word(&mem, 0xB00), ids[1] as u32);
+        assert_eq!(word(&mem, 0xB04), 0xAAAA_AAAA, "nothing past max_ids");
+        assert_eq!(word(&mem, 0xC00), 2);
+        // The byte copy bound is independent: max_ids 2 with a 4-byte
+        // buffer copies one id, actual_ids still reports the total.
+        put_opt(&mut mem, 0xB00, 2, 0xC00, 4);
+        mem[0xB00..0xB08].fill(0xAA);
+        assert_eq!(run(&mut mem, [0x1000, 0, 255, 0xA00]), 0);
+        assert_eq!(word(&mem, 0xB00), ids[0] as u32);
+        assert_eq!(
+            word(&mem, 0xB04),
+            0xAAAA_AAAA,
+            "nothing past the copy bound"
+        );
+        assert_eq!(word(&mem, 0xC00), 3);
+        // A count query: null out_ids with max_ids 0, no actual_ids needed
+        // beyond the one supplied here.
+        put_opt(&mut mem, 0, 0, 0xC00, 0);
+        assert_eq!(run(&mut mem, [0x1000, 0, 255, 0xA00]), 0);
+        assert_eq!(word(&mem, 0xC00), 3);
+        // Refusals: null opt, another process, null out_ids with capacity,
+        // max_ids past 128, and a copy bound past 0x200.
+        assert_eq!(run(&mut mem, [0x1000, 0, 255, 0]), EINVAL);
+        put_opt(&mut mem, 0xB00, 1, 0xC00, 4);
+        assert_eq!(run(&mut mem, [0x2000, 0, 255, 0xA00]), EINVAL);
+        put_opt(&mut mem, 0, 1, 0xC00, 4);
+        assert_eq!(run(&mut mem, [0x1000, 0, 255, 0xA00]), EINVAL);
+        put_opt(&mut mem, 0xB00, 129, 0xC00, 0x200);
+        assert_eq!(run(&mut mem, [0x1000, 0, 255, 0xA00]), EINVAL);
+        put_opt(&mut mem, 0xB00, 1, 0xC00, 0x204);
+        assert_eq!(run(&mut mem, [0x1000, 0, 255, 0xA00]), EINVAL);
+        // The boundary values themselves are accepted.
+        put_opt(&mut mem, 0xB00, 128, 0xC00, 0x200);
+        assert_eq!(run(&mut mem, [0x1000, 0, 255, 0xA00]), 0);
+        assert_eq!(word(&mem, 0xC00), 3);
     }
 }
