@@ -1235,6 +1235,8 @@ pub mod services {
     pub const NET_CTL_ADHOC_GET_RESULT: u32 = 0x7AE0_ED19;
     pub const APPMGR_LOAD_EXEC: u32 = 0xE677_4ABC;
     pub const APPMGR_RECEIVE_SYSTEM_EVENT: u32 = 0x10B5_765F;
+    // Underscore spellings, same signatures as the sce forms.
+    pub const APPMGR_RECEIVE_SYSTEM_EVENT_UNDERSCORE: u32 = 0x7240_375B;
     pub const RTC_SET_TIME64_T: u32 = 0xA6C3_6B6A;
     pub const MOTION_SET_DEADBAND: u32 = 0x917E_A390;
     pub const MOTION_SET_ANGLE_THRESHOLD: u32 = 0xDACB_2A41;
@@ -1309,6 +1311,7 @@ pub mod services {
     pub const NP_AUTH_GET_ENTITLEMENT_ID_LIST: u32 = 0x3377_CD37;
     // SceAppMgr: app-lifecycle state poll (system/app event counts, overlay flag).
     pub const APP_MGR_GET_APP_STATE: u32 = 0x5E86_319A;
+    pub const APP_MGR_GET_APP_STATE_DOUBLE_UNDERSCORE: u32 = 0x210C_0046;
     pub const APP_MGR_IS_GAME_PROGRAM: u32 = 0xFFF8_F7F0;
     /// `sceAppMgrSetNetworkDisconnectionWarningDialogState`: whether the system may warn
     /// when the network drops during this title.
@@ -2307,6 +2310,7 @@ pub mod sync {
     ///   `SceUID sceKernelCreateTimer(const char *name, SceUInt32 attr, const SceKernelTimerOptParam *opt)`
     ///   `int    sceKernelGetTimerTime(SceUID timerId, SceUInt64 *time)`
     pub const CREATE_TIMER: u32 = 0x2255_B2A5;
+    pub const CREATE_TIMER_UNDERSCORE: u32 = 0x79BA_0A6D;
     pub const GET_TIMER_TIME: u32 = 0x381D_C300;
     pub const CREATE_EVENT_FLAG: u32 = 0x8516_D040;
     /// Underscore spellings, same signatures as the sce forms.
@@ -3166,6 +3170,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::NET_CTL_ADHOC_GET_RESULT => "sceNetCtlAdhocGetResult",
         sv::APPMGR_LOAD_EXEC => "sceAppMgrLoadExec",
         sv::APPMGR_RECEIVE_SYSTEM_EVENT => "sceAppMgrReceiveSystemEvent",
+        sv::APPMGR_RECEIVE_SYSTEM_EVENT_UNDERSCORE => "_sceAppMgrReceiveSystemEvent",
         sv::MOTION_SET_DEADBAND => "sceMotionSetDeadband",
         sv::MOTION_SET_ANGLE_THRESHOLD => "sceMotionSetAngleThreshold",
         sv::MOTION_GET_ANGLE_THRESHOLD => "sceMotionGetAngleThreshold",
@@ -3296,6 +3301,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::NP_COMMERCE2_CREATE_SESSION_CREATE_REQ => "sceNpCommerce2CreateSessionCreateReq",
         sv::NP_COMMERCE2_CREATE_SESSION_START => "sceNpCommerce2CreateSessionStart",
         sv::APP_MGR_GET_APP_STATE => "_sceAppMgrGetAppState",
+        sv::APP_MGR_GET_APP_STATE_DOUBLE_UNDERSCORE => "__sceAppMgrGetAppState",
         sv::APP_MGR_IS_GAME_PROGRAM => "sceAppMgrIsGameProgram",
         sv::NET_CTL_CHECK_CALLBACK => "sceNetCtlCheckCallback",
         sv::APPUTIL_DRM_OPEN => "sceAppUtilDrmOpen",
@@ -3550,6 +3556,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sy::CANCEL_SEMA => "sceKernelCancelSema",
         sy::CANCEL_SEMA_UNDERSCORE => "_sceKernelCancelSema",
         sy::CREATE_TIMER => "sceKernelCreateTimer",
+        sy::CREATE_TIMER_UNDERSCORE => "_sceKernelCreateTimer",
         sy::GET_TIMER_TIME => "sceKernelGetTimerTime",
         sy::CREATE_EVENT_FLAG => "sceKernelCreateEventFlag",
         sy::CREATE_EVENT_FLAG_UNDERSCORE => "_sceKernelCreateEventFlag",

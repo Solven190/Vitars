@@ -1750,7 +1750,9 @@ fn dispatch_inner(
         sync_nid::CANCEL_SEMA | sync_nid::CANCEL_SEMA_UNDERSCORE => {
             cont!(sync::cancel_sema(ctx, st))
         }
-        sync_nid::CREATE_TIMER => cont!(sync::create_timer(ctx, st)),
+        sync_nid::CREATE_TIMER | sync_nid::CREATE_TIMER_UNDERSCORE => {
+            cont!(sync::create_timer(ctx, st))
+        }
         tm_nid::OPEN_TIMER => cont!(sync::open_timer(ctx, st)),
         tm_nid::START_TIMER => cont!(sync::start_timer(ctx, st)),
         tm_nid::GET_TIMER_TIME_WIDE => cont!(sync::get_timer_time_wide(ctx, st)),
@@ -3172,7 +3174,9 @@ fn dispatch_inner(
         sv_nid::NET_CTL_INET_GET_RESULT | sv_nid::NET_CTL_ADHOC_GET_RESULT => {
             cont!(services::netctl::net_ctl_get_result(ctx, st))
         }
-        sv_nid::APPMGR_RECEIVE_SYSTEM_EVENT => cont!(services::appmgr::appmgr_receive_system_event(ctx, st)),
+        sv_nid::APPMGR_RECEIVE_SYSTEM_EVENT | sv_nid::APPMGR_RECEIVE_SYSTEM_EVENT_UNDERSCORE => {
+            cont!(services::appmgr::appmgr_receive_system_event(ctx, st))
+        }
         // Ends the run rather than returning: the title asked to be replaced.
         sv_nid::APPMGR_LOAD_EXEC => services::appmgr::appmgr_load_exec(ctx, st),
         sv_nid::SHUTTER_SOUND_PLAY => cont!(services::app_util::shutter_sound_play(ctx, st)),
@@ -3314,7 +3318,9 @@ fn dispatch_inner(
         sv_nid::APPUTIL_SAVEDATA_DATA_SAVE => {
             cont!(services::app_util::apputil_savedata_data_save(ctx, st))
         }
-        sv_nid::APP_MGR_GET_APP_STATE => cont!(services::appmgr::app_mgr_get_app_state(ctx, st)),
+        sv_nid::APP_MGR_GET_APP_STATE | sv_nid::APP_MGR_GET_APP_STATE_DOUBLE_UNDERSCORE => {
+            cont!(services::appmgr::app_mgr_get_app_state(ctx, st))
+        }
         sv_nid::APP_MGR_IS_GAME_PROGRAM => cont!(services::appmgr::app_mgr_is_game_program(ctx, st)),
         sv_nid::FIOS_OVERLAY_GET_RECOMMENDED_SCHEDULER => {
             cont!(services::appmgr::fios_overlay_get_recommended_scheduler(ctx, st))

@@ -4573,4 +4573,43 @@ mod open_sync_tests {
             SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID as i32
         );
     }
+
+    #[test]
+    fn underscore_timer_appmgr_spellings_dispatch_like_sce_forms() {
+        // Underscore timer/appmgr exports: same signatures as the sce forms.
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_current(1);
+        let mut bytes = vec![0xA5u8; 0x4000];
+        bytes[0x100..0x103].copy_from_slice(b"tm\0");
+        let run = |st: &mut VitaState, bytes: &mut [u8], nid: u32, args: [u32; 3]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..3].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        // _sceKernelCreateTimer makes a real timer the sce form can read.
+        let id = run(&mut st, &mut bytes, 0x79BA_0A6D, [0x100, 0, 0]);
+        assert!(id > 0, "create timer {id:#x}");
+        assert_eq!(run(&mut st, &mut bytes, 0x381D_C300, [id as u32, 0x300, 0]), 0);
+        assert_eq!(&bytes[0x300..0x308], &[0u8; 8], "fresh timer reads zero");
+        // _sceAppMgrReceiveSystemEvent zeroes the 64-byte event, no more.
+        assert_eq!(run(&mut st, &mut bytes, 0x7240_375B, [0x400, 0, 0]), 0);
+        assert_eq!(&bytes[0x400..0x440], &[0u8; 64]);
+        assert_eq!(bytes[0x440], 0xA5, "past the event is untouched");
+        // __sceAppMgrGetAppState zeroes len bytes, capped at the struct.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x210C_0046, [0x500, 0x80, 0x0360_0011]),
+            0
+        );
+        assert_eq!(&bytes[0x500..0x580], &[0u8; 0x80]);
+        assert_eq!(bytes[0x580], 0xA5, "past the state is untouched");
+        assert_eq!(run(&mut st, &mut bytes, 0x210C_0046, [0, 0x80, 0]), 0);
+    }
 }
