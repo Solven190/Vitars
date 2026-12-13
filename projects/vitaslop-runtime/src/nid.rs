@@ -2178,6 +2178,9 @@ pub mod threadmgr {
     /// Underscore spelling: `(mutex_id, info, opt)`, the opt block
     /// carrying the info size to copy to and from the info block.
     pub const GET_MUTEX_INFO_UNDERSCORE: u32 = 0xE8CC_3DF0;
+    /// Underscore spelling: `(thread_id, info, opt)`, the opt block
+    /// carrying the info size to copy to and from the info block.
+    pub const GET_THREAD_INFO_UNDERSCORE: u32 = 0xB373_D8A1;
 }
 
 /// SceVoice: voice chat. NIDs from `db/360/SceVoice.yml`; there is no published header
@@ -4169,6 +4172,7 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::GET_SEMA_INFO => "sceKernelGetSemaInfo",
         lk::GET_MUTEX_INFO => "sceKernelGetMutexInfo",
         tm::GET_MUTEX_INFO_UNDERSCORE => "_sceKernelGetMutexInfo",
+        tm::GET_THREAD_INFO_UNDERSCORE => "_sceKernelGetThreadInfo",
         lk::GET_COND_INFO => "sceKernelGetCondInfo",
         lk::GET_TIMER_INFO => "sceKernelGetTimerInfo",
         lk::SET_TIMER_TIME => "sceKernelSetTimerTime",

@@ -411,6 +411,25 @@ pub(super) fn get_thread_info(ctx: &mut GuestCtx, st: &mut VitaState, thid: i32,
     }
 }
 
+/// int _sceKernelGetThreadInfo(SceUID thread_id, SceKernelThreadInfo *info,
+///     const _sceKernelGetThreadInfo_opt *opt)
+///
+/// The underscore spelling of the query above. The published declaration
+/// requires the 0x8-byte opt block, whose `info_size` is the number of
+/// bytes to copy to and from `info` and whose unused word is ignored.
+/// Only the full [`THREAD_INFO_SIZE`] copy is answered: the partial and
+/// oversized copy semantics are not published, so they are refused with
+/// nothing written rather than guessed, as a null opt block is. A valid
+/// call is the sce form exactly, unknown-id answer included.
+pub(super) fn get_thread_info_underscore(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let opt = ctx.arg(2);
+    if opt == 0 || ctx.read_u32(opt) != THREAD_INFO_SIZE {
+        ctx.ret(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+        return;
+    }
+    get_thread_info(ctx, st);
+}
+
 /// The single process this kernel runs, matching `sceKernelGetProcessId`.
 const PROCESS_ID: i32 = 0x1000;
 
@@ -3057,6 +3076,99 @@ mod msg_pipe_tests {
         put(&mut b, 0x140, 0);
         put(&mut b, 0x144, 0);
         assert_eq!(run(&mut b, 0x140), 3);
+    }
+
+    #[test]
+    fn underscore_get_thread_info_requires_full_info_size() {
+        // `_sceKernelGetThreadInfo(id, info, opt)` requires the opt block,
+        // whose info_size is the number of bytes to copy to and from info
+        // and whose unused word is ignored; only the full 0x80-byte info
+        // is answered, exactly as the sce form.
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        let mut b = vec![0xA5u8; 0x1000];
+        b[0x100..0x107].copy_from_slice(b"worker\0");
+        let put = |b: &mut [u8], a: usize, v: u32| {
+            b[a..a + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let w = |b: &[u8], a: usize| u32::from_le_bytes(b[a..a + 4].try_into().unwrap());
+        // Stack args for create: attr, cpu affinity mask, option.
+        put(&mut b, 0x600, 1);
+        put(&mut b, 0x604, 0x0001_0000);
+        put(&mut b, 0x608, 0);
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            regs[13] = 0x600;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        // sceKernelCreateThread: name, entry, priority, stack size.
+        let id = run(&mut st, &mut b, 0xC5C1_1EE7, [0x100, 0x2000, 0x40, 0x4000]) as i32;
+        assert!(id > 0, "create thread {id:#x}");
+        // Opt block at 0x500: { info_size, unused sentinel }.
+        put(&mut b, 0x504, 0xDEAD_BEEF);
+        // A null opt block is refused, writing nothing.
+        assert_eq!(
+            run(&mut st, &mut b, 0xB373_D8A1, [id as u32, 0x300, 0, 0]),
+            SCE_KERNEL_ERROR_INVALID_ARGUMENT
+        );
+        assert_eq!(&b[0x300..0x380], &[0xA5u8; 0x80]);
+        // A partial or oversized info_size is refused, writing nothing.
+        for size in [0x7Cu32, 0x84] {
+            put(&mut b, 0x500, size);
+            assert_eq!(
+                run(&mut st, &mut b, 0xB373_D8A1, [id as u32, 0x300, 0x500, 0]),
+                SCE_KERNEL_ERROR_INVALID_ARGUMENT
+            );
+            assert_eq!(&b[0x300..0x380], &[0xA5u8; 0x80]);
+        }
+        // The full size answers exactly as the sce form.
+        put(&mut b, 0x500, 0x80);
+        assert_eq!(
+            run(&mut st, &mut b, 0xB373_D8A1, [id as u32, 0x300, 0x500, 0]),
+            0
+        );
+        assert_eq!((w(&b, 0x300), w(&b, 0x304)), (0x80, 0x1000));
+        assert_eq!(&b[0x308..0x30F], b"worker\0");
+        assert_eq!(
+            (
+                w(&b, 0x328),
+                w(&b, 0x330),
+                w(&b, 0x338),
+                w(&b, 0x33C),
+                w(&b, 0x340),
+                w(&b, 0x344),
+                w(&b, 0x348)
+            ),
+            (1, 0x2000, 0x4000, 0x40, 0x40, 0x0001_0000, 0x0001_0000),
+            "attr, entry, stack size, priorities, affinity masks"
+        );
+        assert_eq!(b[0x380], 0xA5, "past the info is untouched");
+        assert_eq!(w(&b, 0x504), 0xDEAD_BEEF, "unused word untouched");
+        assert_eq!(
+            run(&mut st, &mut b, 0x8D9C_5461, [id as u32, 0x400, 0, 0]),
+            0
+        );
+        assert_eq!(&b[0x300..0x380], &b[0x400..0x480], "same bytes as sce");
+        // An unknown id and a null info keep the sce form's answer.
+        put(&mut b, 0x300, 0xA5A5_A5A5);
+        assert_eq!(
+            run(&mut st, &mut b, 0xB373_D8A1, [0x7777, 0x300, 0x500, 0]),
+            SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID
+        );
+        assert_eq!(w(&b, 0x300), 0xA5A5_A5A5);
+        assert_eq!(
+            run(&mut st, &mut b, 0xB373_D8A1, [id as u32, 0, 0x500, 0]),
+            SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID
+        );
     }
 
     /// The callback spellings of send/receive move the same bytes through

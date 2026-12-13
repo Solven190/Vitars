@@ -2888,6 +2888,9 @@ fn dispatch_inner(
         tm_nid::GET_MUTEX_INFO_UNDERSCORE => {
             cont!(sync::get_mutex_info_underscore(ctx, st))
         }
+        tm_nid::GET_THREAD_INFO_UNDERSCORE => {
+            cont!(libkernel::get_thread_info_underscore(ctx, st))
+        }
         lk_nid::GET_COND_INFO => cont!(sync::get_cond_info(ctx, st)),
         lk_nid::GET_TIMER_INFO => cont!(sync::get_timer_info(ctx, st)),
         lk_nid::SET_TIMER_TIME => cont!(sync::set_timer_time(ctx, st)),
