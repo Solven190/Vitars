@@ -622,49 +622,61 @@ fn main_seq_halt_fatal_finish_thread_exit_last() {
 }
 
 #[test]
-fn redirect_veneer_patched_and_conflicts_rejected() {
-    let mut code = vec![0u8; 0x400];
+fn redirect_trap_preserves_guest_memory_and_conflicts_rejected() {
+    let mut code = vec![0u8; 0x1_0010];
     arm(&mut code, 0x00, 0xE92D_4000); // push {lr}
     arm(&mut code, 0x04, bl(BASE + 4, STUB)); // bl redirect stub
     arm(&mut code, 0x08, 0xE3A0_0007); // mov r0, #7
     arm(&mut code, 0x0C, 0xE8BD_8000); // pop {pc}
     thumb16(&mut code, 0x100, 0x2005); // thumb target: movs r0, #5
     thumb16(&mut code, 0x102, 0x4770); // bx lr
+    // Sentinels in the stub word and the word after it: the trap
+    // is synthesized on fetch, so neither may be patched.
+    arm(&mut code, (STUB - BASE) as usize, 0x1111_2222);
+    arm(&mut code, (STUB - BASE + 4) as usize, 0x3333_4444);
     let target = BASE + 0x100;
 
     let host = Arc::new(Mutex::new(SeqMock::default()));
-    // Identical duplicates deduplicate, for redirects and externs.
+    // Identical duplicates deduplicate, for redirects and externs;
+    // a Thumb bit on a stub address normalizes away.
     let engine = DynarmicEngine::with_defaults(
         &code,
         BASE,
         0x4_0000,
-        &[(STUB + 0x40, 0), (STUB + 0x40, 0)],
-        &[(STUB, target, true), (STUB, target, true)],
+        &[(STUB + 0x40, 0), (STUB + 0x41, 0)],
+        &[(STUB, target, true), (STUB | 1, target | 1, false)],
         host.clone(),
     )
     .expect("identical duplicates accepted");
-    // The veneer lives in guest memory: ldr pc, [pc, #-4]; literal.
-    let veneer = engine.read_guest(STUB, 8);
     assert_eq!(
-        veneer,
-        [0xE51F_F004u32.to_le_bytes(), (target | 1).to_le_bytes()].concat(),
-        "8-byte ldr pc veneer patched into engine memory"
+        engine.read_guest(STUB, 8),
+        [0x1111_2222u32.to_le_bytes(), 0x3333_4444u32.to_le_bytes()].concat(),
+        "stub and stub+4 keep the image's bytes: no veneer is patched"
     );
-    assert_eq!(engine.try_read_word(STUB + 4), Some(target | 1));
+    assert_eq!(engine.try_read_word(STUB + 4), Some(0x3333_4444));
     let main = engine
         .spawn_main(BASE, STACK_TOP, 0x40, 0xA0)
         .expect("main");
-    let mut scheduler = Scheduler::new(engine, host.clone(), main);
+    let mut scheduler = Scheduler::new(engine.clone(), host.clone(), main);
     assert_eq!(
         scheduler.run_frames(u64::MAX, 10_000),
         RunReport::Finished(7),
-        "redirect veneer reaches the Thumb target and returns"
+        "redirect trap reaches the Thumb target and returns"
+    );
+    assert_eq!(
+        engine.read_guest(STUB, 8),
+        [0x1111_2222u32.to_le_bytes(), 0x3333_4444u32.to_le_bytes()].concat(),
+        "running through the stub does not patch it either"
     );
 
     // Conflicts are rejected at construction.
     let reject = |externs: &[(u32, u32)], redirects: &[(u32, u32, bool)]| {
         DynarmicEngine::with_defaults(&code, BASE, 0x4_0000, externs, redirects, host.clone())
             .is_none()
+    };
+    let accept = |externs: &[(u32, u32)], redirects: &[(u32, u32, bool)]| {
+        DynarmicEngine::with_defaults(&code, BASE, 0x4_0000, externs, redirects, host.clone())
+            .is_some()
     };
     assert!(
         reject(&[], &[(STUB, target, true), (STUB, target + 4, true)]),
@@ -675,40 +687,48 @@ fn redirect_veneer_patched_and_conflicts_rejected() {
         "same stub, different thumb"
     );
     assert!(
-        reject(&[], &[(STUB, target, true), (STUB + 4, target, true)]),
-        "redirect on another's literal"
-    );
-    assert!(
-        reject(&[(STUB + 4, 0)], &[(STUB, target, true)]),
-        "extern on the literal"
-    );
-    assert!(
         reject(&[(STUB, 0)], &[(STUB, target, true)]),
-        "extern on the stub"
+        "extern and redirect share a stub"
     );
     assert!(reject(&[(STUB, 0), (STUB, 1)], &[]), "extern conflict");
     assert!(
-        reject(&[], &[(BASE + 0x3_FFFC, target, true)]),
-        "veneer past memory end"
+        reject(&[], &[(STUB, target, true), (STUB + 2, target, true)]),
+        "two stubs sharing one aligned word"
     );
     assert!(
-        reject(&[], &[(BASE - 4, target, true)]),
-        "veneer below base"
+        reject(&[(STUB + 2, 0)], &[(STUB, target, true)]),
+        "extern 2 bytes from a redirect stub"
     );
-    assert!(reject(&[], &[(STUB + 2, target, true)]), "unaligned stub");
-    // stub+8 is free again: the veneer is only 8 bytes.
     assert!(
-        DynarmicEngine::with_defaults(
-            &code,
-            BASE,
-            0x4_0000,
-            &[(STUB + 8, 0)],
-            &[(STUB, target, true)],
-            host.clone(),
-        )
-        .is_some(),
-        "extern at stub+8 does not conflict"
+        reject(&[(0xFFFF_0000, 0)], &[]),
+        "stub on the return sentinel"
     );
+    assert!(
+        reject(&[], &[(0xFFFF_0002, target, true)]),
+        "stub in the return sentinel's word"
+    );
+    // Neighbours are ordinary stubs now: nothing is patched, so
+    // stub+4 needs no literal slot.
+    assert!(
+        accept(&[(STUB + 4, 0)], &[(STUB, target, true)]),
+        "extern at stub+4"
+    );
+    assert!(
+        accept(&[], &[(STUB, target, true), (STUB + 4, target, true)]),
+        "redirect at stub+4"
+    );
+    assert!(
+        accept(&[], &[(STUB + 2, target, true)]),
+        "a lone 2-mod-4 stub"
+    );
+    // Stubs outside guest memory trap on fetch just the same, and
+    // import indices have no immediate-width limit.
+    assert!(
+        accept(&[], &[(BASE + 0x3_FFFC, target, true)]),
+        "stub at memory end"
+    );
+    assert!(accept(&[], &[(BASE - 4, target, true)]), "stub below base");
+    assert!(accept(&[(STUB, u32::MAX)], &[]), "largest import index");
 }
 
 #[test]
@@ -807,5 +827,532 @@ fn clone_host_and_guest_memory_accessors() {
         scheduler.run_frames(u64::MAX, 10_000),
         RunReport::Finished(21),
         "write through clone is executed after invalidation"
+    );
+}
+
+/// ARM `blx` immediate: switch to Thumb at `target`.
+fn blx_arm(pc: u32, target: u32) -> u32 {
+    let offset = target.wrapping_sub(pc).wrapping_sub(8) as i32;
+    assert!(offset % 2 == 0);
+    0xFA00_0000 | (((offset >> 1) & 1) as u32) << 24 | ((offset >> 2) as u32 & 0x00FF_FFFF)
+}
+
+/// Thumb-32 branch halves. `kind` selects the second-halfword
+/// opcode: BL 0xD000, BLX 0xC000, B.W 0x9000.
+fn thumb32_branch(pc: u32, target: u32, kind: u16) -> [u16; 2] {
+    let offset = if kind == 0xC000 {
+        // BLX measures from Align(pc + 4, 4) and lands word-aligned.
+        assert!(target.is_multiple_of(4));
+        target as i32 - ((pc + 4) & !3) as i32
+    } else {
+        target as i32 - pc as i32 - 4
+    };
+    assert!(offset % 2 == 0, "branch offset {offset:#x}");
+    let field = (offset >> 1) as u32 & 0x00FF_FFFF;
+    let (s, i1, i2) = ((field >> 23) & 1, (field >> 22) & 1, (field >> 21) & 1);
+    let hi = (field >> 11) & 0x3FF;
+    let lo = field & 0x7FF;
+    if kind == 0xC000 {
+        assert!(lo & 1 == 0, "BLX low bit must be zero");
+    }
+    let j1 = u32::from(i1 == s);
+    let j2 = u32::from(i2 == s);
+    [
+        (0xF000 | (s << 10) | hi) as u16,
+        (kind as u32 | (j1 << 13) | (j2 << 11) | lo) as u16,
+    ]
+}
+
+fn bl_thumb(pc: u32, target: u32) -> [u16; 2] {
+    thumb32_branch(pc, target, 0xD000)
+}
+fn blx_thumb(pc: u32, target: u32) -> [u16; 2] {
+    thumb32_branch(pc, target, 0xC000)
+}
+fn b_thumb_w(pc: u32, target: u32) -> [u16; 2] {
+    thumb32_branch(pc, target, 0x9000)
+}
+/// ARM unconditional branch.
+fn b_arm(pc: u32, target: u32) -> u32 {
+    0xEA00_0000 | ((target.wrapping_sub(pc).wrapping_sub(8) >> 2) & 0x00FF_FFFF)
+}
+
+fn put_thumb32(code: &mut [u8], off: usize, halves: [u16; 2]) {
+    thumb16(code, off, halves[0]);
+    thumb16(code, off + 2, halves[1]);
+}
+
+/// Records every dispatch's full register file; each import adds 1
+/// to r0, except index 999, which asks for a guest call once and
+/// then answers with the guest call's result.
+#[derive(Default)]
+struct TrapMock {
+    seen: Vec<(u32, [u32; 16])>,
+    guest_call_entry: u32,
+    guest_call_pending: bool,
+    guest_call_result: Option<(u32, u32)>,
+}
+
+impl ImportDispatch for TrapMock {
+    fn dispatch(
+        &mut self,
+        index: u32,
+        regs: &mut [u32; 16],
+        _vfp: &mut [u32; 16],
+        _mem: &mut dyn RuntimeMemory,
+        _base: u32,
+    ) -> SvcOutcome {
+        self.seen.push((index, *regs));
+        if index == 999 {
+            if let Some((r0, _)) = self.guest_call_result {
+                regs[0] = r0;
+                return SvcOutcome::Continue;
+            }
+            self.guest_call_pending = true;
+            return SvcOutcome::CallGuest;
+        }
+        regs[0] += 1;
+        SvcOutcome::Continue
+    }
+    fn take_guest_call(&mut self, _thid: i32) -> Option<GuestCall> {
+        if self.guest_call_pending {
+            self.guest_call_pending = false;
+            Some(GuestCall {
+                entry: self.guest_call_entry,
+                args: vec![41],
+            })
+        } else {
+            None
+        }
+    }
+    fn guest_call_returned(
+        &mut self,
+        _thid: i32,
+        r0: u32,
+        r1: u32,
+        _mem: &dyn RuntimeMemory,
+        _base: u32,
+    ) {
+        self.guest_call_result = Some((r0, r1));
+    }
+}
+
+#[test]
+fn dual_mode_extern_and_redirect_calls() {
+    // One stub set entered from Thumb and from ARM, by bl and by
+    // the mode-switching blx, including indices past any SVC
+    // immediate, an adjacent stub at stub+4, and 2-mod-4 stubs.
+    const THUMB_FN: u32 = BASE + 0x200;
+    const ARM_FN: u32 = BASE + 0x300;
+    let externs: [(u32, u32); 4] = [
+        (STUB, 300),
+        (STUB + 4, 301),
+        (STUB + 0x10, 70_000),
+        (STUB + 0x42, 303),
+    ];
+    let redirects: [(u32, u32, bool); 4] = [
+        (STUB + 0x20, THUMB_FN, true),
+        (STUB + 0x24, ARM_FN, false),
+        (STUB + 0x30, ARM_FN, false),
+        (STUB + 0x52, THUMB_FN, true),
+    ];
+    let mut code = vec![0u8; (STUB - BASE + 0x60) as usize];
+    // Sentinel pattern over the whole stub region: traps are
+    // synthesized on fetch, so every byte must survive both runs.
+    for off in (0..0x60).step_by(4) {
+        arm(
+            &mut code,
+            (STUB - BASE) as usize + off,
+            0xA500_0000 | off as u32,
+        );
+    }
+    // Thumb callee: r0 += 10, r1 = r12, bx lr.
+    thumb16(&mut code, 0x200, 0x300A); // adds r0, #10
+    thumb16(&mut code, 0x202, 0x4661); // mov r1, r12
+    thumb16(&mut code, 0x204, 0x4770); // bx lr
+    // ARM callee: r0 += 20, r1 = r12, bx lr.
+    arm(&mut code, 0x300, 0xE280_0014);
+    arm(&mut code, 0x304, 0xE1A0_100C);
+    arm(&mut code, 0x308, 0xE12F_FF1E);
+
+    // Thumb main at BASE. r4 = r12 = 0x44 across every call.
+    thumb16(&mut code, 0x00, 0xB500); // push {lr}
+    thumb16(&mut code, 0x02, 0x2444); // movs r4, #0x44
+    thumb16(&mut code, 0x04, 0x46A4); // mov r12, r4
+    thumb16(&mut code, 0x06, 0x2000); // movs r0, #0
+    let thumb_calls: [(usize, [u16; 2]); 8] = [
+        (0x08, bl_thumb(BASE + 0x08, STUB)),
+        (0x0C, bl_thumb(BASE + 0x0C, STUB + 4)),
+        (0x10, blx_thumb(BASE + 0x10, STUB + 0x10)),
+        (0x14, bl_thumb(BASE + 0x14, STUB + 0x20)),
+        (0x18, blx_thumb(BASE + 0x18, STUB + 0x30)),
+        (0x1C, bl_thumb(BASE + 0x1C, STUB + 0x24)),
+        (0x20, bl_thumb(BASE + 0x20, STUB + 0x42)),
+        (0x24, bl_thumb(BASE + 0x24, STUB + 0x52)),
+    ];
+    for (off, halves) in thumb_calls {
+        put_thumb32(&mut code, off, halves);
+    }
+    thumb16(&mut code, 0x28, 0xBD00); // pop {pc}
+
+    // ARM main at BASE+0x80, same sequence mirrored. r4 = r12 = 0x55.
+    arm(&mut code, 0x80, 0xE92D_4000); // push {lr}
+    arm(&mut code, 0x84, 0xE3A0_4055); // mov r4, #0x55
+    arm(&mut code, 0x88, 0xE1A0_C004); // mov r12, r4
+    arm(&mut code, 0x8C, 0xE3A0_0000); // mov r0, #0
+    let arm_calls: [(usize, u32); 8] = [
+        (0x90, bl(BASE + 0x90, STUB)),
+        (0x94, bl(BASE + 0x94, STUB + 4)),
+        (0x98, blx_arm(BASE + 0x98, STUB + 0x10)),
+        (0x9C, blx_arm(BASE + 0x9C, STUB + 0x20)),
+        (0xA0, bl(BASE + 0xA0, STUB + 0x30)),
+        (0xA4, bl(BASE + 0xA4, STUB + 0x24)),
+        // 2-mod-4 stubs are Thumb-entry only (an ARM branch to one
+        // aligns the PC down to stub-2), so ARM reaches them by blx.
+        (0xA8, blx_arm(BASE + 0xA8, STUB + 0x42)),
+        (0xAC, blx_arm(BASE + 0xAC, STUB + 0x52)),
+    ];
+    for (off, word) in arm_calls {
+        arm(&mut code, off, word);
+    }
+    arm(&mut code, 0xB0, 0xE8BD_8000); // pop {pc}
+
+    // 1+1+1 (externs) +10+20+20 (redirects) +1 (2-mod-4 extern)
+    // +10 (2-mod-4 redirect) = 64 either way.
+    for (entry, thumb_main, marker) in [(BASE | 1, true, 0x44u32), (BASE + 0x80, false, 0x55)] {
+        let host = Arc::new(Mutex::new(TrapMock::default()));
+        let engine = DynarmicEngine::with_defaults(
+            &code,
+            BASE,
+            0x4_0000,
+            &externs,
+            &redirects,
+            host.clone(),
+        )
+        .expect("engine");
+        let main = engine
+            .spawn_main(entry, STACK_TOP, 0x40, 0xA0)
+            .expect("main");
+        let mut scheduler = Scheduler::new(engine.clone(), host.clone(), main);
+        assert_eq!(
+            scheduler.run_frames(u64::MAX, 10_000),
+            RunReport::Finished(64),
+            "dual-mode sequence from {} main",
+            if thumb_main { "Thumb" } else { "ARM" }
+        );
+        let mock = host.lock().unwrap();
+        let indices: Vec<u32> = mock.seen.iter().map(|(i, _)| *i).collect();
+        assert_eq!(
+            indices,
+            vec![300, 301, 70_000, 303],
+            "index from PC, not immediate"
+        );
+        // PC past the SVC names the stub: +2 entered in Thumb, +4
+        // in ARM. The blx calls flip which one applies.
+        let want_pcs: Vec<u32> = if thumb_main {
+            vec![STUB + 2, STUB + 6, STUB + 0x14, STUB + 0x44]
+        } else {
+            vec![STUB + 4, STUB + 8, STUB + 0x12, STUB + 0x44]
+        };
+        let pcs: Vec<u32> = mock.seen.iter().map(|(_, regs)| regs[15]).collect();
+        assert_eq!(pcs, want_pcs, "stub identity from PC");
+        for (_, regs) in &mock.seen {
+            assert_eq!(regs[4], marker, "r4 preserved into dispatch");
+            assert_eq!(regs[12], marker, "r12 preserved into dispatch");
+            assert_eq!(
+                regs[14] & 1,
+                u32::from(thumb_main),
+                "lr carries the caller's mode for the return"
+            );
+        }
+        drop(mock);
+        // The stub region's bytes are the image's own after running.
+        let mut want = Vec::new();
+        for off in (0..0x60).step_by(4) {
+            want.extend_from_slice(&(0xA500_0000u32 | off as u32).to_le_bytes());
+        }
+        assert_eq!(engine.read_guest(STUB, 0x60), want, "stub bytes preserved");
+    }
+}
+
+#[test]
+fn tail_branches_to_stubs_return_to_the_caller() {
+    // A tail branch (b / b.w) into a stub leaves lr pointing at
+    // the original caller: the extern dispatch and the redirect
+    // jump must both honour it, in both modes.
+    const THUMB_FN: u32 = BASE + 0x200;
+    const ARM_FN: u32 = BASE + 0x300;
+    let mut code = vec![0u8; 0x400];
+    thumb16(&mut code, 0x200, 0x300A); // adds r0, #10
+    thumb16(&mut code, 0x202, 0x4770); // bx lr
+    arm(&mut code, 0x300, 0xE280_0014); // add r0, r0, #20
+    arm(&mut code, 0x304, 0xE12F_FF1E); // bx lr
+
+    // Thumb main -> tail b.w to extern (r0 5 -> 6).
+    thumb16(&mut code, 0x00, 0xB500); // push {lr}
+    thumb16(&mut code, 0x02, 0x2005); // movs r0, #5
+    put_thumb32(&mut code, 0x04, bl_thumb(BASE + 0x04, BASE + 0x40));
+    thumb16(&mut code, 0x08, 0xBD00); // pop {pc}
+    put_thumb32(&mut code, 0x40, b_thumb_w(BASE + 0x40, STUB));
+    // ARM main -> tail b to redirect-to-Thumb (r0 0 -> 10).
+    arm(&mut code, 0x80, 0xE92D_4000); // push {lr}
+    arm(&mut code, 0x84, 0xE3A0_0000); // mov r0, #0
+    arm(&mut code, 0x88, bl(BASE + 0x88, BASE + 0xC0));
+    arm(&mut code, 0x8C, 0xE8BD_8000); // pop {pc}
+    arm(&mut code, 0xC0, b_arm(BASE + 0xC0, STUB + 0x10));
+    // Thumb main -> tail b.w to redirect-to-ARM (r0 0 -> 20).
+    thumb16(&mut code, 0x100, 0xB500); // push {lr}
+    thumb16(&mut code, 0x102, 0x2000); // movs r0, #0
+    put_thumb32(&mut code, 0x104, bl_thumb(BASE + 0x104, BASE + 0x140));
+    thumb16(&mut code, 0x108, 0xBD00); // pop {pc}
+    put_thumb32(&mut code, 0x140, b_thumb_w(BASE + 0x140, STUB + 0x20));
+    // ARM main -> tail b to extern (r0 5 -> 6).
+    arm(&mut code, 0x180, 0xE92D_4000); // push {lr}
+    arm(&mut code, 0x184, 0xE3A0_0005); // mov r0, #5
+    arm(&mut code, 0x188, bl(BASE + 0x188, BASE + 0x1C0));
+    arm(&mut code, 0x18C, 0xE8BD_8000); // pop {pc}
+    arm(&mut code, 0x1C0, b_arm(BASE + 0x1C0, STUB));
+
+    let externs = [(STUB, 300)];
+    let redirects = [(STUB + 0x10, THUMB_FN, true), (STUB + 0x20, ARM_FN, false)];
+    for (entry, want) in [
+        (BASE | 1, 6),
+        (BASE + 0x80, 10),
+        (BASE + 0x101, 20),
+        (BASE + 0x180, 6),
+    ] {
+        let host = Arc::new(Mutex::new(TrapMock::default()));
+        let engine = DynarmicEngine::with_defaults(
+            &code,
+            BASE,
+            0x4_0000,
+            &externs,
+            &redirects,
+            host.clone(),
+        )
+        .expect("engine");
+        let main = engine
+            .spawn_main(entry, STACK_TOP, 0x40, 0xA0)
+            .expect("main");
+        let mut scheduler = Scheduler::new(engine, host, main);
+        assert_eq!(
+            scheduler.run_frames(u64::MAX, 10_000),
+            RunReport::Finished(want),
+            "tail branch entry {entry:#x}"
+        );
+    }
+}
+
+#[test]
+fn thumb_call_guest_and_mov_pc_lr_return() {
+    // CallGuest from a Thumb caller, guest function in Thumb
+    // returning with `mov pc, lr` (no interworking: the return
+    // sentinel is reached still in Thumb state).
+    let mut code = vec![0u8; 0x400];
+    thumb16(&mut code, 0x00, 0xB500); // push {lr}
+    thumb16(&mut code, 0x02, 0x2001); // movs r0, #1
+    put_thumb32(&mut code, 0x04, bl_thumb(BASE + 0x04, STUB));
+    thumb16(&mut code, 0x08, 0xBD00); // pop {pc}
+    // Guest function at BASE+0x200: r0 += 1; mov pc, lr.
+    thumb16(&mut code, 0x200, 0x3001); // adds r0, #1
+    thumb16(&mut code, 0x202, 0x46F7); // mov pc, lr
+    // Plain Thumb entry returning the same way at BASE+0x40.
+    thumb16(&mut code, 0x40, 0x2009); // movs r0, #9
+    thumb16(&mut code, 0x42, 0x46F7); // mov pc, lr
+
+    let host = Arc::new(Mutex::new(TrapMock {
+        guest_call_entry: (BASE + 0x200) | 1,
+        ..TrapMock::default()
+    }));
+    let engine =
+        DynarmicEngine::with_defaults(&code, BASE, 0x4_0000, &[(STUB, 999)], &[], host.clone())
+            .expect("engine");
+    let main = engine
+        .spawn_main(BASE | 1, STACK_TOP, 0x40, 0xA0)
+        .expect("main");
+    let mut scheduler = Scheduler::new(engine.clone(), host.clone(), main);
+    assert_eq!(
+        scheduler.run_frames(u64::MAX, 10_000),
+        RunReport::Finished(42),
+        "CallGuest round trip from Thumb"
+    );
+    {
+        let mock = host.lock().unwrap();
+        assert_eq!(mock.guest_call_result, Some((42, 0)));
+        assert_eq!(mock.seen.len(), 2, "dispatch, guest call, re-dispatch");
+    }
+    let main = engine
+        .spawn_main(BASE + 0x41, STACK_TOP, 0x40, 0xA0)
+        .expect("main");
+    let mut scheduler = Scheduler::new(engine, host, main);
+    assert_eq!(
+        scheduler.run_frames(u64::MAX, 10_000),
+        RunReport::Finished(9),
+        "Thumb mov pc, lr reaches the return trap"
+    );
+}
+
+#[test]
+fn stubs_outside_guest_memory_and_genuine_svc() {
+    // Stubs need not lie in guest memory: fetch synthesis is the
+    // whole mechanism. A genuine guest SVC, even with a trap
+    // marker immediate, is not a stub and stays an error.
+    let mut code = vec![0u8; 0x400];
+    thumb16(&mut code, 0x00, 0xB500); // push {lr}
+    thumb16(&mut code, 0x02, 0x2000); // movs r0, #0
+    put_thumb32(&mut code, 0x04, bl_thumb(BASE + 0x04, BASE - 0x1000));
+    put_thumb32(&mut code, 0x08, bl_thumb(BASE + 0x08, BASE - 0x0FF0));
+    thumb16(&mut code, 0x0C, 0xBD00); // pop {pc}
+    thumb16(&mut code, 0x200, 0x300A); // adds r0, #10
+    thumb16(&mut code, 0x202, 0x4770); // bx lr
+    // Genuine SVCs: Thumb marker immediate, ARM marker immediate.
+    thumb16(&mut code, 0x40, 0xDFA5); // svc #0xA5
+    thumb16(&mut code, 0x42, 0x4770); // bx lr
+    arm(&mut code, 0x80, 0xEF5A_DFA5); // svc #0x5ADFA5
+    arm(&mut code, 0x84, 0xE12F_FF1E); // bx lr
+
+    let host = Arc::new(Mutex::new(TrapMock::default()));
+    let engine = DynarmicEngine::with_defaults(
+        &code,
+        BASE,
+        0x4_0000,
+        &[(BASE - 0x1000, 300)],
+        &[(BASE - 0x0FF0, BASE + 0x200, true)],
+        host.clone(),
+    )
+    .expect("engine");
+    let main = engine
+        .spawn_main(BASE | 1, STACK_TOP, 0x40, 0xA0)
+        .expect("main");
+    let mut scheduler = Scheduler::new(engine.clone(), host.clone(), main);
+    assert_eq!(
+        scheduler.run_frames(u64::MAX, 10_000),
+        RunReport::Finished(11),
+        "extern and redirect stubs below the image"
+    );
+    for entry in [BASE + 0x41, BASE + 0x80] {
+        let main = engine
+            .spawn_main(entry, STACK_TOP, 0x40, 0xA0)
+            .expect("main");
+        let mut scheduler = Scheduler::new(engine.clone(), host.clone(), main);
+        assert!(
+            matches!(scheduler.run_frames(u64::MAX, 10_000), RunReport::Error(_)),
+            "genuine SVC at {entry:#x} is not a trap"
+        );
+    }
+}
+
+#[test]
+fn dual_mode_same_engine_redirect_chains_and_cycle() {
+    // The same stub entered in both modes on one engine (compiled
+    // blocks are keyed by mode), redirect chains through other
+    // stubs, and a redirect cycle preempting at the quantum
+    // instead of spinning inside one resume.
+    let mut code = vec![0u8; 0x400];
+    // Thumb main: bl extern; pop {pc}
+    thumb16(&mut code, 0x00, 0xB500);
+    thumb16(&mut code, 0x02, 0x2000);
+    put_thumb32(&mut code, 0x04, bl_thumb(BASE + 0x04, STUB));
+    thumb16(&mut code, 0x08, 0xBD00);
+    // ARM main: bl extern; bl redirect-to-extern (Thumb entry);
+    // pop {pc}. r0: 0 -> 1 -> 2.
+    arm(&mut code, 0x40, 0xE92D_4000);
+    arm(&mut code, 0x44, 0xE3A0_0000);
+    arm(&mut code, 0x48, bl(BASE + 0x48, STUB));
+    arm(&mut code, 0x4C, bl(BASE + 0x4C, STUB + 0x10));
+    arm(&mut code, 0x50, 0xE8BD_8000);
+    // Thumb main: bl redirect-to-redirect-to-extern. r0: 0 -> 1.
+    thumb16(&mut code, 0x80, 0xB500);
+    thumb16(&mut code, 0x82, 0x2000);
+    put_thumb32(&mut code, 0x84, bl_thumb(BASE + 0x84, STUB + 0x20));
+    thumb16(&mut code, 0x88, 0xBD00);
+    // ARM entry into a self-redirect cycle.
+    arm(&mut code, 0xC0, bl(BASE + 0xC0, STUB + 0x30));
+
+    let host = Arc::new(Mutex::new(TrapMock::default()));
+    let engine = DynarmicEngine::with_defaults(
+        &code,
+        BASE,
+        0x4_0000,
+        &[(STUB, 300)],
+        &[
+            (STUB + 0x10, STUB, true),
+            (STUB + 0x20, STUB + 0x10, false),
+            (STUB + 0x30, STUB + 0x30, false),
+        ],
+        host.clone(),
+    )
+    .expect("engine");
+    for (entry, want) in [(BASE | 1, 1), (BASE + 0x40, 2), (BASE + 0x81, 1)] {
+        let main = engine
+            .spawn_main(entry, STACK_TOP, 0x40, 0xA0)
+            .expect("main");
+        let mut scheduler = Scheduler::new(engine.clone(), host.clone(), main);
+        assert_eq!(
+            scheduler.run_frames(u64::MAX, 10_000),
+            RunReport::Finished(want),
+            "entry {entry:#x}"
+        );
+    }
+    {
+        let mock = host.lock().unwrap();
+        let pcs: Vec<u32> = mock.seen.iter().map(|(_, regs)| regs[15]).collect();
+        assert_eq!(
+            pcs,
+            vec![STUB + 2, STUB + 4, STUB + 2, STUB + 2],
+            "same stub traps in the mode it was entered in, chains included"
+        );
+    }
+    let main = engine
+        .spawn_main(BASE + 0xC0, STACK_TOP, 0x40, 0xA0)
+        .expect("main");
+    let mut scheduler = Scheduler::new(engine, host, main);
+    assert_eq!(
+        scheduler.run_frames(u64::MAX, 5),
+        RunReport::RoundLimit,
+        "redirect cycle suspends at the quantum"
+    );
+}
+
+#[test]
+fn predicated_branch_to_redirect_stub() {
+    // A predicated tail branch (last IT slot, the only legal
+    // branch-in-IT shape) into a redirect stub reaches the callee
+    // unpredicated: its second instruction runs even though the
+    // first cleared the EQ flag the IT block was predicated on.
+    let mut code = vec![0u8; 0x400];
+    // Thumb main: push {lr}; movs r0, #0; bl tail; adds r0, r0, r1; pop {pc}
+    thumb16(&mut code, 0x00, 0xB500);
+    thumb16(&mut code, 0x02, 0x2000);
+    put_thumb32(&mut code, 0x04, bl_thumb(BASE + 0x04, BASE + 0x40));
+    thumb16(&mut code, 0x08, 0x1840); // adds r0, r0, r1
+    thumb16(&mut code, 0x0A, 0xBD00);
+    // Tail at BASE+0x40: cmp r0, #0; it eq; b.w redirect
+    thumb16(&mut code, 0x40, 0x2800); // cmp r0, #0
+    thumb16(&mut code, 0x42, 0xBF08); // it eq
+    put_thumb32(&mut code, 0x44, b_thumb_w(BASE + 0x44, STUB));
+    // Callee at BASE+0x200: adds r0, #10 (flags -> NE); movs r1, #7; bx lr
+    thumb16(&mut code, 0x200, 0x300A);
+    thumb16(&mut code, 0x202, 0x2107);
+    thumb16(&mut code, 0x204, 0x4770);
+
+    let host = Arc::new(Mutex::new(TrapMock::default()));
+    let engine = DynarmicEngine::with_defaults(
+        &code,
+        BASE,
+        0x4_0000,
+        &[],
+        &[(STUB, BASE + 0x200, true)],
+        host.clone(),
+    )
+    .expect("engine");
+    let main = engine
+        .spawn_main(BASE | 1, STACK_TOP, 0x40, 0xA0)
+        .expect("main");
+    let mut scheduler = Scheduler::new(engine, host, main);
+    assert_eq!(
+        scheduler.run_frames(u64::MAX, 10_000),
+        RunReport::Finished(17),
+        "callee runs unpredicated after the redirect jump"
     );
 }

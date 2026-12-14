@@ -705,42 +705,43 @@ fn dynarmic_stubs(
     linked: &vitaslop_runtime::link::LinkedProgram,
 ) -> Result<(Vec<(u32, u32)>, Vec<(u32, u32, bool)>), String> {
     use std::collections::HashMap;
+    // Stub and target addresses may carry the Thumb bit; the
+    // engine traps on the even address, so normalize before any
+    // conflict check (an odd extern and an even redirect at the
+    // same stub are the same stub). Nothing is patched into guest
+    // memory, so a stub at redirect+4 is an ordinary neighbour.
     let mut externs: HashMap<u32, u32> = HashMap::new();
     for e in &linked.externs {
         let index = e.import;
         if index as usize >= linked.imports.len() {
             return Err(format!("extern at {:#x} has import index {index} out of range", e.addr));
         }
-        match externs.get(&e.addr) {
+        let addr = e.addr & !1;
+        match externs.get(&addr) {
             Some(&old) if linked.imports[old as usize] != linked.imports[index as usize] => {
                 return Err(format!("conflicting externs at {:#x}", e.addr));
             }
             Some(_) => {}
             None => {
-                externs.insert(e.addr, index);
+                externs.insert(addr, index);
             }
         }
     }
     let mut redirects: HashMap<u32, (u32, bool)> = HashMap::new();
     for r in &linked.redirects {
-        if externs.contains_key(&r.addr) {
+        let addr = r.addr & !1;
+        if externs.contains_key(&addr) {
             return Err(format!("extern and redirect share stub {:#x}", r.addr));
         }
-        match redirects.get(&r.addr) {
-            Some(&old) if old != (r.target, r.thumb) => {
+        let target = (r.target & !1, r.thumb || r.target & 1 != 0);
+        match redirects.get(&addr) {
+            Some(&old) if old != target => {
                 return Err(format!("conflicting redirects at {:#x}", r.addr));
             }
             Some(_) => {}
             None => {
-                redirects.insert(r.addr, (r.target, r.thumb));
+                redirects.insert(addr, target);
             }
-        }
-    }
-    for &addr in redirects.keys() {
-        if externs.contains_key(&addr.wrapping_add(4))
-            || redirects.contains_key(&addr.wrapping_add(4))
-        {
-            return Err(format!("stub at redirect+4 for {:#x}", addr));
         }
     }
     let mut externs: Vec<_> = externs.into_iter().collect();
@@ -4163,6 +4164,16 @@ mod tests {
         assert_eq!(externs, [(0x1000, 0)]);
         assert_eq!(redirects, [(0x2000, 0x3000, true)]);
         linked.externs.push(transpiler::Extern { addr: 0x1000, import: 2 });
+        assert!(dynarmic_stubs(&linked).is_err());
+        // Thumb bits normalize away, and a stub at redirect+4 is a
+        // neighbour, not a veneer-literal collision.
+        linked.externs = vec![transpiler::Extern { addr: 0x2005, import: 0 }];
+        linked.redirects = vec![transpiler::Redirect { addr: 0x2001, target: 0x3001, thumb: false }];
+        let (externs, redirects) = dynarmic_stubs(&linked).unwrap();
+        assert_eq!(externs, [(0x2004, 0)]);
+        assert_eq!(redirects, [(0x2000, 0x3000, true)]);
+        // An odd extern on an even redirect's stub still conflicts.
+        linked.externs = vec![transpiler::Extern { addr: 0x2001, import: 0 }];
         assert!(dynarmic_stubs(&linked).is_err());
     }
 

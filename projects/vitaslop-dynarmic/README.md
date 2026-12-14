@@ -114,8 +114,15 @@ model in places; every divergence must be listed, none silent.
 - Hint instructions exit per execution (PLD included); WFI/WFE/
   YIELD suspend as quantum. Guest stores to code without ISB and
   host dispatch writes can leave stale blocks until ISB/write_mem
-  invalidation. Import stubs assume ARM-mode entry (BLX veneer);
-  a Thumb BL into a stub or `mov pc, lr` return is not supported.
+  invalidation. Import/redirect stubs trap on fetch with a
+  dual-mode SVC (identity from the PC, guest memory never
+  patched), so Thumb/ARM `bl`/`blx`, tail branches and
+  `mov pc, lr` returns all work; two stubs sharing one aligned
+  word are refused at construction. A guest store over a stub
+  does not retarget it: the trap is fixed at link time, while
+  data reads see the stored bytes. Branching into the middle of
+  a stub (stub+2) executes the synthesized fetch word's high
+  half, not the image's bytes; only stub entry is defined.
   Unclaimed coprocessor accesses exit as undefined with block-start
   PC. CP15 LDC/STC are no-ops. Per-thread code caches multiply memory
   (8 MiB minimum each, touched at creation) and compile work.

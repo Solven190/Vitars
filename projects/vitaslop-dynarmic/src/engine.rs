@@ -1,17 +1,24 @@
 //! Scheduler/service integration: `DynarmicEngine` implements the
 //! runtime's `GuestEngine`/`GuestThread` seam over the safe backend,
 //! so the existing `Scheduler` policy and `ImportDispatch` service
-//! layer run unchanged. The Wasm backend stays default; nothing
-//! selects this engine yet.
+//! layer run unchanged. Retail boot selects this engine when it
+//! is compiled in; the Wasm backend stays as opt-out/fallback.
 //!
-//! Import stubs are trapped in `read_code32`: fetching a stub
-//! address synthesizes an SVC whose immediate carries the dense
-//! import index, guest memory itself is never patched for them, and
-//! data reads of a stub still see the real bytes. Inter-module
-//! redirects are patched into guest memory at construction as an
-//! 8-byte veneer (`ldr pc, [pc, #-4]` plus the target literal, Thumb
-//! bit included), so code and data reads agree. Entry return uses a
-//! sentinel address outside guest memory with the SVC trick.
+//! Import and redirect stubs are trapped in `read_code32`, never by
+//! patching guest memory, so data reads of a stub (and of the word
+//! after it) still see the real bytes. Fetching a stub synthesizes
+//! one word that decodes as an SVC in both instruction sets: the low
+//! halfword is a Thumb `svc` and the whole word is an ARM `svc`, so
+//! a stub entered by Thumb `bl`, ARM `bl`, either `blx`, a tail
+//! branch or a veneer traps the same way. The SVC immediate is only
+//! a trap-kind marker; the stub's identity comes from the PC Dynarmic
+//! reports past the SVC (stub+2 in Thumb, stub+4 in ARM), so import
+//! indices are not limited by any immediate width. A redirect trap
+//! jumps to its target with every register (lr and r12 included)
+//! preserved; an extern trap dispatches the import and returns
+//! through lr. Entry return uses a sentinel address outside guest
+//! memory with the same dual-mode trap, so `mov pc, lr` in Thumb
+//! returns just like `bx lr` / `pop {pc}`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -24,12 +31,57 @@ use vitaslop_runtime::{ImportDispatch, Reentry, SvcOutcome};
 use crate::backend::{DEFAULT_CODE_CACHE, DynarmicBackend, JitHandle, Monitor};
 use crate::{CpuBackend, CpuState, Exit, GuestMemory, HintKind, MemFault};
 
-/// SVC immediate base for synthesized import traps.
-const IMPORT_IMM_BASE: u32 = 0x80_0000;
-/// SVC immediate for the entry-return sentinel.
-const RETURN_IMM: u32 = 0xFF_FFFF;
 /// Guest address of the return sentinel; outside every Vita mapping.
 const RETURN_ADDR: u32 = 0xFFFF_0000;
+/// CPSR IT-state bits ([26:25] and [15:10]). A trap that transfers
+/// control to a fresh guest function (redirect target, guest call,
+/// EXIT handler, next sequence entry) must not leak the caller's
+/// IT predication into it.
+const CPSR_IT_MASK: u32 = 0x0600_FC00;
+
+/// Which synthesized trap an SVC came from. Each kind has one word
+/// that is an SVC in both modes: low halfword `0xDFxx` is Thumb
+/// `svc #xx`, and the full word `0xEFyyDFxx` is ARM `svc #0xYYDFXX`.
+/// The immediates are markers only; identity comes from the PC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrapKind {
+    Extern,
+    Redirect,
+    Return,
+}
+
+impl TrapKind {
+    fn thumb_imm(self) -> u32 {
+        match self {
+            TrapKind::Extern => 0xA5,
+            TrapKind::Redirect => 0x5A,
+            TrapKind::Return => 0x3C,
+        }
+    }
+    fn arm_imm(self) -> u32 {
+        match self {
+            TrapKind::Extern => 0x5A_DFA5,
+            TrapKind::Redirect => 0xA5_DF5A,
+            TrapKind::Return => 0xC3_DF3C,
+        }
+    }
+    /// The synthesized fetch word at a stub (or the return sentinel).
+    fn word(self) -> u32 {
+        0xEF00_0000 | self.arm_imm()
+    }
+    fn from_imm(imm: u32, thumb: bool) -> Option<Self> {
+        [TrapKind::Extern, TrapKind::Redirect, TrapKind::Return]
+            .into_iter()
+            .find(|kind| {
+                imm == if thumb {
+                    kind.thumb_imm()
+                } else {
+                    kind.arm_imm()
+                }
+            })
+    }
+}
+
 /// Default preemption quantum in guest instructions, matching the
 /// runtime's ARM quantum for the game clock.
 pub const DEFAULT_QUANTUM_TICKS: u64 = 506_586;
@@ -44,6 +96,7 @@ struct Shared<H> {
     base: u32,
     mem_len: usize,
     externs: HashMap<u32, u32>,
+    redirects: HashMap<u32, (u32, bool)>,
     thumb_entries: bool,
     handles: Mutex<Vec<JitHandle>>,
     monitor: Monitor,
@@ -63,6 +116,7 @@ struct MemView<'a> {
     bytes: &'a mut [u8],
     base: u32,
     externs: &'a HashMap<u32, u32>,
+    redirects: &'a HashMap<u32, (u32, bool)>,
 }
 
 impl MemView<'_> {
@@ -108,10 +162,39 @@ macro_rules! mem_impl {
         }
         fn read_code32(&mut self, a: u32) -> Option<u32> {
             if a == RETURN_ADDR {
-                return Some(0xEF00_0000 | RETURN_IMM);
+                return Some(TrapKind::Return.word());
             }
-            if let Some(&index) = self.externs.get(&a) {
-                return Some(0xEF00_0000 | IMPORT_IMM_BASE | index);
+            let trap_at = |addr: u32| {
+                if self.externs.contains_key(&addr) {
+                    Some(TrapKind::Extern)
+                } else if self.redirects.contains_key(&addr) {
+                    Some(TrapKind::Redirect)
+                } else {
+                    None
+                }
+            };
+            if let Some(kind) = trap_at(a) {
+                return Some(kind.word());
+            }
+            // A stub at a+2 (2 mod 4): Thumb fetch aligns down to
+            // `a` and decodes the high halfword, so synthesize that
+            // half as a Thumb SVC and keep the real low halfword,
+            // which preceding Thumb code may legitimately execute or
+            // complete a Thumb-32 instruction with. Such a stub is
+            // Thumb-entry only, as on hardware: an ARM branch to it
+            // aligns the PC down to `a` and executes that word, so
+            // ARM callers reach it by `blx`, never by `bl`. The
+            // one casualty is an ARM word or Thumb-32 instruction
+            // overlapping the stub entry, which no legitimate entry
+            // can be. Construction rejects two stubs sharing one
+            // aligned word, so this never fights an exact trap at
+            // `a`. If the preceding halfword is outside guest memory
+            // it reads as a Thumb UDF; only the stub half is real.
+            if a.is_multiple_of(4)
+                && let Some(kind) = trap_at(a.wrapping_add(2))
+            {
+                let low = self.read32(a).unwrap_or(0xDEFE) & 0xFFFF;
+                return Some(low | ((0xDF00 | kind.thumb_imm()) << 16));
             }
             self.read32(a).ok()
         }
@@ -258,12 +341,18 @@ impl<H> DynarmicEngine<H> {
 impl<H: ImportDispatch> DynarmicEngine<H> {
     /// Stand up shared guest memory seeded with `code` at `base`.
     /// `externs` maps import stub address to dense import index;
-    /// `redirects` maps stub address to `(guest target, thumb)` and
-    /// each stub is patched in guest memory with an 8-byte veneer
-    /// (`ldr pc, [pc, #-4]` plus the target literal). Identical
+    /// `redirects` maps stub address to `(guest target, thumb)`.
+    /// Stubs trap on fetch (see the module docs); guest memory is
+    /// never patched, so a stub need not lie inside guest memory
+    /// and the bytes at and after it stay the image's own. A stub
+    /// or target address may carry the Thumb bit; it is normalized
+    /// away (for a target it also sets `thumb`). Identical
     /// duplicate externs/redirects are deduplicated; conflicting
-    /// ones (same stub, different index/target, or anything landing
-    /// on a redirect stub or its literal at stub+4) are rejected.
+    /// ones are rejected: same stub with a different index/target,
+    /// a stub that is both extern and redirect, two stubs sharing
+    /// one aligned word (2 bytes apart, where no single fetch word
+    /// can trap both in both modes), or a stub inside the return
+    /// sentinel's word. Import indices have no width limit.
     /// `thumb_entries` says every thread entry (spawn, main, entry
     /// sequence) starts in Thumb state even when its address is even:
     /// the retail linker and host strip the Thumb bit from entry
@@ -287,13 +376,10 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
         if (mem_bytes as usize) < code.len() || quantum_ticks == 0 {
             return None;
         }
-        // Reject ambiguous traps and veneers before standing
-        // anything up.
+        // Reject ambiguous traps before standing anything up.
         let mut extern_map: HashMap<u32, u32> = HashMap::new();
         for &(addr, index) in externs {
-            if index >= IMPORT_IMM_BASE || addr == RETURN_ADDR {
-                return None;
-            }
+            let addr = addr & !1;
             match extern_map.get(&addr) {
                 Some(&existing) if existing != index => return None,
                 Some(_) => {}
@@ -304,43 +390,35 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
         }
         let mut redirect_map: HashMap<u32, (u32, bool)> = HashMap::new();
         for &(addr, target, thumb) in redirects {
+            let addr = addr & !1;
+            let target = (target & !1, thumb || target & 1 != 0);
             match redirect_map.get(&addr) {
-                Some(&existing) if existing != (target, thumb) => return None,
+                Some(&existing) if existing != target => return None,
                 Some(_) => {}
                 None => {
-                    redirect_map.insert(addr, (target, thumb));
+                    redirect_map.insert(addr, target);
                 }
             }
         }
-        for &stub in redirect_map.keys() {
-            // The veneer is 8 bytes of real guest memory: it must
-            // fit, be word-aligned, and own both its words. An
-            // extern or another redirect at stub+4 would overwrite
-            // (or be overwritten by) the literal.
-            let off = stub.checked_sub(base)?;
-            if stub % 4 != 0 || u64::from(off) + 8 > u64::from(mem_bytes) {
+        // One trap per aligned word, and none in the return
+        // sentinel's word: a fetch word can carry only one stub's
+        // dual-mode SVC (see `read_code32`).
+        let mut trap_words: HashMap<u32, u32> = HashMap::new();
+        for &stub in extern_map.keys().chain(redirect_map.keys()) {
+            if stub & !3 == RETURN_ADDR {
                 return None;
             }
-            let literal = stub.wrapping_add(4);
-            if extern_map.contains_key(&stub)
-                || extern_map.contains_key(&literal)
-                || redirect_map.contains_key(&literal)
-            {
-                return None;
+            match trap_words.get(&(stub & !3)) {
+                Some(&existing) if existing != stub => return None,
+                Some(_) => return None, // extern and redirect share a stub
+                None => {
+                    trap_words.insert(stub & !3, stub);
+                }
             }
         }
         let monitor = Monitor::new(max_threads)?;
         let mut mem = vec![0u8; mem_bytes as usize];
         mem[..code.len()].copy_from_slice(code);
-        // Patch redirect veneers into engine memory:
-        // `ldr pc, [pc, #-4]` loads the literal at stub+4 into pc,
-        // switching to Thumb when the literal's low bit is set.
-        for (&stub, &(target, thumb)) in &redirect_map {
-            let off = (stub - base) as usize;
-            mem[off..off + 4].copy_from_slice(&0xE51F_F004u32.to_le_bytes());
-            let literal = target | u32::from(thumb);
-            mem[off + 4..off + 8].copy_from_slice(&literal.to_le_bytes());
-        }
         Some(Self {
             shared: Arc::new(Shared {
                 host,
@@ -348,6 +426,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 mem: Mutex::new(mem),
                 base,
                 externs: extern_map,
+                redirects: redirect_map,
                 thumb_entries,
                 handles: Mutex::new(Vec::new()),
                 monitor,
@@ -437,7 +516,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
         let mut state = CpuState::default();
         state.regs[..4].copy_from_slice(if last { &args } else { &[0; 4] });
         state.regs[13] = stack_top;
-        state.regs[14] = RETURN_ADDR; // even: ARM trap regardless of entry mode
+        state.regs[14] = RETURN_ADDR; // dual-mode trap: any return form lands here
         state.regs[15] = first & !1;
         if self.shared.thumb_entries || first & 1 != 0 {
             state.cpsr |= 1 << 5;
@@ -573,8 +652,10 @@ pub struct DynarmicThread<H> {
 
 struct CallFrame {
     saved: CpuState,
-    /// Import to re-dispatch, or `u32::MAX` for EXIT handlers.
-    redispatch: u32,
+    /// Import to re-dispatch, or `None` for EXIT handlers. An
+    /// option, not a sentinel index, so every u32 import index is
+    /// a real one.
+    redispatch: Option<u32>,
     /// Seeded state for EXIT handler frames.
     entry_state: Option<CpuState>,
 }
@@ -678,6 +759,7 @@ impl<H: ImportDispatch> DynarmicThread<H> {
         state.regs[13] = self.stack_top;
         state.regs[14] = RETURN_ADDR;
         state.regs[15] = entry & !1;
+        state.cpsr &= !CPSR_IT_MASK;
         if thumb {
             state.cpsr |= 1 << 5;
         } else {
@@ -685,6 +767,26 @@ impl<H: ImportDispatch> DynarmicThread<H> {
         }
         self.pending_resume_code = false;
         true
+    }
+
+    /// Classify an SVC exit as one of the synthesized traps.
+    /// Dynarmic reports the PC past the SVC (stub+2 in Thumb,
+    /// stub+4 in ARM) and the CPSR Thumb bit as executed, so the
+    /// stub is recovered from the PC and the immediate only has to
+    /// agree on the trap kind. A genuine guest SVC, or a marker
+    /// immediate at an address that is not that kind of stub, is
+    /// not a trap and falls through to the error exit.
+    fn svc_trap(&self, imm: u32) -> Option<(TrapKind, u32)> {
+        let state = self.backend.as_ref().expect("backend present").state();
+        let thumb = state.thumb();
+        let stub = state.pc().wrapping_sub(if thumb { 2 } else { 4 });
+        let kind = TrapKind::from_imm(imm, thumb)?;
+        let known = match kind {
+            TrapKind::Return => stub == RETURN_ADDR,
+            TrapKind::Extern => self.shared.externs.contains_key(&stub),
+            TrapKind::Redirect => self.shared.redirects.contains_key(&stub),
+        };
+        known.then_some((kind, stub))
     }
 
     fn return_to_caller(&mut self) {
@@ -758,6 +860,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     bytes: &mut mem_guard,
                     base: shared.base,
                     externs: &shared.externs,
+                    redirects: &shared.redirects,
                 };
                 self.backend
                     .as_mut()
@@ -804,11 +907,11 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                         .clear_external_halt();
                     return ThreadStep::Suspended(Stop::Quantum);
                 }
-                Exit::Svc { imm } if imm == RETURN_IMM => {
+                Exit::Svc { imm } if matches!(self.svc_trap(imm), Some((TrapKind::Return, _))) => {
                     let r0 = self.backend.as_ref().expect("backend present").state().regs[0];
                     let r1 = self.backend.as_ref().expect("backend present").state().regs[1];
                     if let Some(frame) = self.frames.pop() {
-                        if frame.redispatch == u32::MAX {
+                        if frame.redispatch.is_none() {
                             // EXIT handler finished; restore and either
                             // run the next handler frame or finish.
                             *self.backend.as_mut().expect("backend present").state_mut() =
@@ -835,7 +938,10 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                             let slice = SliceMemory(&mut mem_guard);
                             host.guest_call_returned(self.thid, r0, r1, &slice, self.shared.base);
                         }
-                        match self.handle_outcome(frame.redispatch, &mut mem_guard) {
+                        match self.handle_outcome(
+                            frame.redispatch.expect("guest-call frame"),
+                            &mut mem_guard,
+                        ) {
                             Ok(Some(step)) => return step,
                             Ok(None) => continue,
                             Err(end) => return ThreadStep::Finished(end),
@@ -876,6 +982,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                         regs[15] = call.entry & !1;
                         let mut entry_state = saved.clone();
                         entry_state.regs = regs;
+                        entry_state.cpsr &= !CPSR_IT_MASK;
                         if call.entry & 1 != 0 {
                             entry_state.cpsr |= 1 << 5;
                         } else {
@@ -885,19 +992,42 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                             entry_state.clone();
                         self.frames.push(CallFrame {
                             saved: saved.clone(),
-                            redispatch: u32::MAX,
+                            redispatch: None,
                             entry_state: Some(entry_state),
                         });
                     }
                     continue;
                 }
-                Exit::Svc { imm } if imm >= IMPORT_IMM_BASE => {
-                    let index = imm - IMPORT_IMM_BASE;
+                Exit::Svc { imm } if matches!(self.svc_trap(imm), Some((TrapKind::Extern, _))) => {
+                    let (_, stub) = self.svc_trap(imm).expect("guard classified");
+                    let index = shared.externs[&stub];
                     match self.handle_outcome(index, &mut mem_guard) {
                         Ok(Some(step)) => return step,
                         Ok(None) => continue,
                         Err(end) => return ThreadStep::Finished(end),
                     }
+                }
+                Exit::Svc { imm }
+                    if matches!(self.svc_trap(imm), Some((TrapKind::Redirect, _))) =>
+                {
+                    // Jump to the target as a plain branch would:
+                    // pc and the Thumb bit change, IT predication
+                    // does not leak into the callee, and every other
+                    // register (lr, r12, arguments, flags) is the
+                    // caller's own. The target may itself be a stub;
+                    // the next run traps again. Quantum accounting
+                    // spans the jump, so a redirect cycle preempts.
+                    let (_, stub) = self.svc_trap(imm).expect("guard classified");
+                    let (target, thumb) = shared.redirects[&stub];
+                    let state = self.backend.as_mut().expect("backend present").state_mut();
+                    state.regs[15] = target;
+                    state.cpsr &= !CPSR_IT_MASK;
+                    if thumb {
+                        state.cpsr |= 1 << 5;
+                    } else {
+                        state.cpsr &= !(1 << 5);
+                    }
+                    continue;
                 }
                 other => {
                     self.finished = true;
@@ -963,7 +1093,7 @@ impl<H: ImportDispatch> DynarmicThread<H> {
             }
             SvcOutcome::ThreadExit => {
                 let r0 = self.backend.as_ref().expect("backend present").state().regs[0];
-                if self.frames.iter().any(|f| f.redispatch == u32::MAX) {
+                if self.frames.iter().any(|f| f.redispatch.is_none()) {
                     // An EXIT handler exited the thread itself: it
                     // ends with the code the entry returned, and any
                     // remaining handlers are skipped.
@@ -1009,6 +1139,7 @@ impl<H: ImportDispatch> DynarmicThread<H> {
                 regs[15] = call.entry & !1;
                 let state = backend.state_mut();
                 state.regs = regs;
+                state.cpsr &= !CPSR_IT_MASK;
                 if call.entry & 1 != 0 {
                     state.cpsr |= 1 << 5;
                 } else {
@@ -1016,7 +1147,7 @@ impl<H: ImportDispatch> DynarmicThread<H> {
                 }
                 self.frames.push(CallFrame {
                     saved,
-                    redispatch: index,
+                    redispatch: Some(index),
                     entry_state: None,
                 });
                 Ok(None)
