@@ -14,6 +14,7 @@
 //! sentinel address outside guest memory with the SVC trick.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use vitaslop_runtime::host_calls::{GuestMemory as RuntimeMemory, SliceMemory};
@@ -32,6 +33,10 @@ const RETURN_ADDR: u32 = 0xFFFF_0000;
 /// Default preemption quantum in guest instructions, matching the
 /// runtime's ARM quantum for the game clock.
 pub const DEFAULT_QUANTUM_TICKS: u64 = 506_586;
+/// First-N breadcrumbs (spawns, import dispatches) on the status log:
+/// enough to see how far a title got before dying in its first
+/// seconds, bounded so a healthy run stays quiet.
+const BREADCRUMB_LIMIT: u64 = 8;
 
 struct Shared<H> {
     host: Arc<Mutex<H>>,
@@ -44,6 +49,11 @@ struct Shared<H> {
     monitor: Monitor,
     quantum_ticks: u64,
     code_cache_size: usize,
+    /// Breadcrumb counters; see [`BREADCRUMB_LIMIT`].
+    spawn_count: AtomicU64,
+    import_count: AtomicU64,
+    first_run_logged: AtomicBool,
+    first_exit_logged: AtomicBool,
 }
 
 /// Guest memory view handed to the backend for one resume. Holds the
@@ -343,6 +353,10 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 monitor,
                 quantum_ticks,
                 code_cache_size,
+                spawn_count: AtomicU64::new(0),
+                import_count: AtomicU64::new(0),
+                first_run_logged: AtomicBool::new(false),
+                first_exit_logged: AtomicBool::new(false),
             }),
         })
     }
@@ -469,6 +483,14 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
             host.set_current_thread(thid);
             host.thread_entry_starting(thid, last);
         }
+        let spawns = self.shared.spawn_count.fetch_add(1, Ordering::Relaxed) + 1;
+        if spawns <= BREADCRUMB_LIMIT || (spawns <= 1024 && spawns.is_power_of_two()) {
+            tracing::info!(
+                target: "vitaslop::status",
+                "dynarmic: guest thread spawn #{spawns} thid={thid} entry={first:#x} entries={} sp={stack_top:#x}",
+                entries.len()
+            );
+        }
         Some(DynarmicThread {
             backend: Some(backend),
             shared: self.shared.clone(),
@@ -576,6 +598,20 @@ impl<H: ImportDispatch> DynarmicThread<H> {
     ) -> Result<SvcOutcome, FiberEnd> {
         let backend = self.backend.as_mut().expect("backend present");
         let mut regs = backend.state().regs;
+        // Before dispatch, so the breadcrumb survives a death inside
+        // the host call. The seam carries only the dense index; the
+        // import name lives in the host's dispatch table.
+        let imports = self.shared.import_count.fetch_add(1, Ordering::Relaxed) + 1;
+        if imports <= BREADCRUMB_LIMIT || (imports <= 65_536 && imports % 4096 == 0) {
+            tracing::info!(
+                target: "vitaslop::status",
+                "dynarmic: import dispatch #{imports} index={index} thid={} pc={:#x} lr={:#x} r0={:#x}",
+                self.thid,
+                regs[15],
+                regs[14],
+                regs[0]
+            );
+        }
         let mut vfp = [0u32; 16];
         vfp.copy_from_slice(&backend.state().ext_regs[..16]);
         let outcome = {
@@ -674,6 +710,20 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                 return ThreadStep::Suspended(Stop::Quantum);
             }
             let budget = shared.quantum_ticks - used;
+            if !shared.first_run_logged.load(Ordering::Relaxed)
+                && !shared.first_run_logged.swap(true, Ordering::Relaxed)
+            {
+                let state = self.backend.as_ref().expect("backend present").state();
+                tracing::info!(
+                    target: "vitaslop::status",
+                    "dynarmic: first run entry thid={} pc={:#x} thumb={} sp={:#x} lr={:#x} budget={budget}",
+                    self.thid,
+                    state.pc(),
+                    state.thumb(),
+                    state.regs[13],
+                    state.regs[14]
+                );
+            }
             let exit = {
                 let mut view = MemView {
                     bytes: &mut mem_guard,
@@ -685,6 +735,18 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     .expect("backend present")
                     .run(&mut view, budget)
             };
+            if !shared.first_exit_logged.load(Ordering::Relaxed)
+                && !shared.first_exit_logged.swap(true, Ordering::Relaxed)
+            {
+                let backend = self.backend.as_ref().expect("backend present");
+                tracing::info!(
+                    target: "vitaslop::status",
+                    "dynarmic: first exit {exit:?} thid={} pc={:#x} ticks={}",
+                    self.thid,
+                    backend.state().pc(),
+                    backend.ticks_used_total()
+                );
+            }
             match exit {
                 Exit::Quantum | Exit::CacheInvalidation => {
                     return ThreadStep::Suspended(Stop::Quantum);

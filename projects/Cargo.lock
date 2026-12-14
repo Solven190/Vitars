@@ -4241,6 +4241,7 @@ dependencies = [
 name = "vitaslop-dynarmic"
 version = "0.1.0"
 dependencies = [
+ "tracing",
  "vitaslop-conformance-harness",
  "vitaslop-conformance-suite-arm",
  "vitaslop-loader",

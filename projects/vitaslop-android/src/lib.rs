@@ -1,8 +1,11 @@
 //! Android host: JNI entry points over the native engine.
 //!
 //! Kotlin drives the run from one render thread: `nativeBoot` once, then
-//! `nativeRunFrames` + `nativePresent` per frame. Input arrives on any thread
-//! through the atomic shared state. The guest never calls back into Java.
+//! `nativeRunFrames` + `nativePresent` per frame. Boot and guest execution
+//! run on a dedicated worker thread with a large stack (see
+//! `run_on_guest_worker`); the calling thread blocks for the result. Input
+//! arrives on any thread through the atomic shared state. The guest never
+//! calls back into Java.
 
 /// >>> EVERY ALLOCATION IS COUNTED, as on the desktop.
 ///
@@ -73,6 +76,13 @@ const STALL_MAX_LINES: usize = 80;
 /// Compile pool bounds.
 const COMPILE_WORKERS: usize = 4;
 const COMPILE_WORKER_STACK: usize = 32 * 1024 * 1024;
+
+/// Guest worker stack, matching the compile pool. Boot and guest
+/// execution run here, never on the ART coroutine thread that called
+/// into JNI: that thread has no explicit stack size, while Dynarmic
+/// translation/emission and Rust host dispatch both need deep frames
+/// at different points in a run.
+const GUEST_WORKER_STACK: usize = 32 * 1024 * 1024;
 
 /// The shared PCM ring, reachable without the bridge lock so audio
 /// polling never waits on the guest run.
@@ -177,6 +187,85 @@ fn init_compile_pool() {
             );
         }
     });
+}
+
+type GuestJob = Box<dyn FnOnce() + Send>;
+
+/// The persistent guest worker: one thread for the process, spawned
+/// on first use with [`GUEST_WORKER_STACK`]. `None` when the spawn
+/// failed; callers then run inline rather than fail the boot or run.
+fn guest_worker() -> Option<&'static Mutex<std::sync::mpsc::Sender<GuestJob>>> {
+    static WORKER: OnceLock<Option<Mutex<std::sync::mpsc::Sender<GuestJob>>>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            let (sender, receiver) = std::sync::mpsc::channel::<GuestJob>();
+            let spawned = std::thread::Builder::new()
+                .name("vitars-guest".to_string())
+                .stack_size(GUEST_WORKER_STACK)
+                .spawn(move || {
+                    guest_worker_id().get_or_init(|| std::thread::current().id());
+                    while let Ok(job) = receiver.recv() {
+                        job();
+                    }
+                });
+            match spawned {
+                Ok(_) => {
+                    tracing::info!(
+                        target: "vitaslop::status",
+                        "guest worker: {} MiB stack",
+                        GUEST_WORKER_STACK / (1024 * 1024)
+                    );
+                    Some(Mutex::new(sender))
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target: "vitaslop::status",
+                        "guest worker spawn failed ({error}); running on the caller thread"
+                    );
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+fn guest_worker_id() -> &'static OnceLock<std::thread::ThreadId> {
+    static ID: OnceLock<std::thread::ThreadId> = OnceLock::new();
+    &ID
+}
+
+/// Run `work` on the guest worker and block for its result, so the
+/// caller's blocking, pause/stop and return semantics are unchanged.
+/// A panic on the worker resumes on the caller, where the JNI guard
+/// already turns it into an error code. A nested call from the
+/// worker itself runs inline instead of deadlocking on its own queue.
+fn run_on_guest_worker<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    if guest_worker_id().get() == Some(&std::thread::current().id()) {
+        return work();
+    }
+    let Some(sender) = guest_worker() else {
+        return work();
+    };
+    let (result_sender, result_receiver) =
+        std::sync::mpsc::channel::<Result<T, Box<dyn std::any::Any + Send>>>();
+    let job: GuestJob = Box::new(move || {
+        let result = catch_unwind(AssertUnwindSafe(work));
+        let _ = result_sender.send(result);
+    });
+    {
+        let sender = sender.lock().unwrap_or_else(|e| e.into_inner());
+        if sender.send(job).is_err() {
+            // The worker loop catches every job panic, so a dead
+            // channel means the thread itself is gone; there is no
+            // honest result to return.
+            panic!("guest worker thread is gone");
+        }
+    }
+    match result_receiver.recv() {
+        Ok(Ok(value)) => value,
+        Ok(Err(payload)) => std::panic::resume_unwind(payload),
+        Err(_) => panic!("guest worker thread is gone"),
+    }
 }
 
 /// Apply a knob only when the engine allows it from outside the environment.
@@ -586,6 +675,9 @@ fn native_boot(
     let game_dir = read_string(&mut env, &game_dir);
     let settings_json = read_string(&mut env, &settings_json);
     let save_root = read_string(&mut env, &save_root);
+    // Claim the boot synchronously, before queueing: a shutdown for
+    // this token while the job waits must find the epoch claimed, and
+    // a second boot must reject instead of queueing behind this one.
     {
         let mut state = lock_bridge();
         if state.booting.load(Ordering::Acquire) {
@@ -625,13 +717,25 @@ fn native_boot(
         state.booting.store(true, Ordering::Release);
     }
     let _booting = ClearBootingOnDrop(lock_bridge().booting.clone());
+    // Boot on the guest worker too: it constructs the Dynarmic Jit
+    // (prelude emission included) and spawns the main guest thread on
+    // the same large-stack thread that will run the guest.
+    run_on_guest_worker(move || native_boot_inner(game_dir, settings_json, save_root, token))
+}
+
+fn native_boot_inner(
+    game_dir: String,
+    settings_json: String,
+    save_root: String,
+    token: jlong,
+) -> jboolean {
     let (input, audio_ring, renderer, epoch, files_dir) = {
         let state = lock_bridge();
         (
             state.input.clone(),
             state.audio_ring.clone(),
             state.renderer.clone(),
-            state.boot_epoch,
+            token as u64,
             state.files_dir.clone(),
         )
     };
@@ -758,7 +862,7 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeRunFr
     max_rounds: jlong,
 ) -> jint {
     guard("nativeRunFrames", 2, move || {
-        native_run_frames(max_frames, max_rounds)
+        run_on_guest_worker(move || native_run_frames(max_frames, max_rounds))
     })
 }
 
@@ -2286,6 +2390,29 @@ mod stall_tests {
             STALL_MAX_REPORTS,
             Some(Duration::from_secs(600))
         ));
+    }
+
+    #[test]
+    fn guest_worker_runs_off_caller_and_nests_inline() {
+        let caller = std::thread::current().id();
+        let (worker, nested) = run_on_guest_worker(move || {
+            let worker = std::thread::current().id();
+            // A nested call must not deadlock on the worker queue.
+            let nested = run_on_guest_worker(|| std::thread::current().id());
+            (worker, nested)
+        });
+        assert_ne!(worker, caller);
+        assert_eq!(nested, worker);
+        assert_eq!(run_on_guest_worker(|| 40 + 2), 42);
+    }
+
+    #[test]
+    fn guest_worker_panic_resumes_on_caller() {
+        let result =
+            catch_unwind(|| run_on_guest_worker(|| -> i32 { panic!("guest worker test panic") }));
+        assert!(result.is_err());
+        // The worker survives a panicked job.
+        assert_eq!(run_on_guest_worker(|| 7), 7);
     }
 
     #[test]
