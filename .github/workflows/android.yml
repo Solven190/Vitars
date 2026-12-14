@@ -89,6 +89,7 @@ jobs:
           command -v cmake
           cmake --version
           version="$(cmake --version | head -n 1 | awk '{print $3}')"
+          version="${version%%-*}"
           if [ "$version" != "$CMAKE_VERSION" ]; then
             echo "expected pinned CMake $CMAKE_VERSION, got $version" >&2
             exit 1
