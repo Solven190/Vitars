@@ -1,5 +1,6 @@
 # Android CI: build the vitaslop Android app and its APK.
-# Rust core (vitaslop-android cdylib, aarch64-linux-android) + Kotlin Compose app.
+# Rust core (vitaslop-android cdylib, aarch64-linux-android, Dynarmic
+# backend via --features dynarmic) + Kotlin Compose app.
 # Produces an installable release APK on every run.
 # Signed with the release keystore from secrets when set, debug key otherwise.
 name: Android
@@ -16,10 +17,22 @@ concurrency:
 
 env:
   RUST_VERSION: '1.98.0'
+  # SDK platform package for compileSdk. This is not the NDK API
+  # level: that is VITARS_ANDROID_PLATFORM below (minSdk 29), and
+  # build.rs reads only the VITARS_ name so the two never collide.
   ANDROID_PLATFORM: 'android-37.1'
   ANDROID_BUILD_TOOLS: '37.0.0'
   NDK_VERSION: '28.2.13676358'
+  CMAKE_VERSION: '3.22.1'
   JAVA_VERSION: '21'
+  VITARS_ANDROID_PLATFORM: 'android-29'
+  # Pinned header-only Boost for Dynarmic (ICL + Variant). The
+  # archive is verified against this SHA-256 before extraction;
+  # build.rs/CMake never download anything themselves.
+  BOOST_VERSION: '1.83.0'
+  BOOST_SHA256: 'c0685b68dd44cc46574cce86c4e17c0f611b15e195be9848dfd0769a0a207628'
+  # VITARS_BOOST_DIR is exported in the paths step below, once
+  # $GITHUB_WORKSPACE is known: $GITHUB_WORKSPACE/.cache/boost-1.83.0
 
 jobs:
   android:
@@ -29,6 +42,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # Dynarmic is the pinned external/dynarmic submodule;
+          # the dynarmic feature cannot build without it.
+          submodules: true
 
       - name: Set up Java
         uses: actions/setup-java@v6
@@ -44,9 +61,68 @@ jobs:
             platforms;${{ env.ANDROID_PLATFORM }}
             build-tools;${{ env.ANDROID_BUILD_TOOLS }}
             ndk;${{ env.NDK_VERSION }}
-            cmake;3.22.1
+            cmake;${{ env.CMAKE_VERSION }}
           accept-android-sdk-licenses: 'true'
           log-accepted-android-sdk-licenses: 'false'
+
+      # cargo-ndk, build.rs and Gradle all locate the NDK through
+      # ANDROID_NDK_HOME; the SDK CMake is not on PATH by default,
+      # so export both for every later step.
+      - name: Export NDK and CMake paths
+        run: |
+          set -euo pipefail
+          ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          NDK_PATH="$ANDROID_HOME/ndk/${NDK_VERSION}"
+          test -f "$NDK_PATH/build/cmake/android.toolchain.cmake"
+          test -x "$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          test -x "$ANDROID_HOME/cmake/${CMAKE_VERSION}/bin/cmake"
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "VITARS_BOOST_DIR=$GITHUB_WORKSPACE/.cache/boost-${BOOST_VERSION}" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/cmake/${CMAKE_VERSION}/bin" >> "$GITHUB_PATH"
+
+      # Dynarmic's CMakeLists needs >= 3.20; fail early and loudly
+      # if the SDK CMake on PATH is not the pinned one.
+      - name: Verify CMake
+        run: |
+          set -euo pipefail
+          command -v cmake
+          cmake --version
+          version="$(cmake --version | head -n 1 | awk '{print $3}')"
+          if [ "$version" != "$CMAKE_VERSION" ]; then
+            echo "expected pinned CMake $CMAKE_VERSION, got $version" >&2
+            exit 1
+          fi
+
+      - name: Cache Boost headers
+        id: cache-boost
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.cache/boost-1.83.0
+          key: boost-${{ env.BOOST_VERSION }}-${{ env.BOOST_SHA256 }}-headers-license
+
+      # Only the headers and the license are extracted: Dynarmic
+      # uses header-only Boost, and BoostHeaders.cmake requires
+      # LICENSE_1_0.txt next to boost/version.hpp.
+      - name: Download Boost headers
+        if: steps.cache-boost.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/boost_1_83_0.tar.gz"
+          curl --fail --location --retry 3 --output "$archive" \
+            "https://archives.boost.io/release/${BOOST_VERSION}/source/boost_1_83_0.tar.gz"
+          echo "${BOOST_SHA256}  $archive" | sha256sum --check --strict -
+          mkdir -p "$VITARS_BOOST_DIR"
+          tar -xzf "$archive" -C "$VITARS_BOOST_DIR" --strip-components=1 \
+            boost_1_83_0/boost boost_1_83_0/LICENSE_1_0.txt
+
+      - name: Verify Boost headers
+        run: |
+          set -euo pipefail
+          test -f "$VITARS_BOOST_DIR/boost/version.hpp"
+          test -f "$VITARS_BOOST_DIR/LICENSE_1_0.txt"
+          grep -q '#define BOOST_LIB_VERSION "1_83"' \
+            "$VITARS_BOOST_DIR/boost/version.hpp"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
@@ -70,21 +146,59 @@ jobs:
       # Lint the Android bridge crate for its Android target first: cheapest failure.
       # Plain cargo does not know the NDK compiler, so build scripts of C
       # crates (zstd-sys) fail with "failed to find tool aarch64-linux-android-clang".
-      # Point cc-rs at the NDK clang (API 29 matches minSdk 29).
+      # Point cc-rs at the NDK clang (API 29 matches minSdk 29). The
+      # dynarmic feature also runs build.rs, which needs
+      # ANDROID_NDK_HOME, VITARS_ANDROID_PLATFORM, VITARS_BOOST_DIR
+      # and cmake on PATH, all exported above.
       - name: Clippy (vitaslop-android)
         working-directory: projects
         run: |
           set -euo pipefail
-          NDK_BIN="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android29-clang"
           export CXX_aarch64_linux_android="$NDK_BIN/aarch64-linux-android29-clang++"
           export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
-          cargo clippy -p vitaslop-android --locked --release --target aarch64-linux-android
+          cargo clippy -p vitaslop-android --locked --release \
+            --target aarch64-linux-android --features dynarmic
 
       # Build the Rust core as a shared library into the app's jniLibs dir.
+      # --platform 29 pins the NDK API level to minSdk, matching
+      # VITARS_ANDROID_PLATFORM for the Dynarmic CMake build.
       - name: Build Rust core (cargo-ndk)
         working-directory: projects
-        run: cargo ndk -t arm64-v8a -o ../android/app/src/main/jniLibs build --release -p vitaslop-android --locked
+        run: |
+          set -euo pipefail
+          cargo ndk --platform 29 -t arm64-v8a \
+            -o ../android/app/src/main/jniLibs \
+            build --release -p vitaslop-android --locked --features dynarmic
+
+      # The APK is only correct if the Dynarmic shim actually linked
+      # in, the static STL left no libc++_shared.so dependency (it is
+      # not packaged, so the library would fail to load), and every
+      # LOAD segment is 16 KiB aligned for 16 KiB page devices.
+      - name: Verify native library
+        run: |
+          set -euo pipefail
+          lib=android/app/src/main/jniLibs/arm64-v8a/libvitaslop_android.so
+          test -f "$lib"
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          # Plain nm, not -D: the shim symbol is local (hidden
+          # visibility), so it never appears in the dynamic table.
+          "$NDK_BIN/llvm-nm" --defined-only "$lib" \
+            | grep -w vitars_dynarmic_create
+          needed="$("$NDK_BIN/llvm-readelf" -d "$lib" | grep NEEDED || true)"
+          echo "$needed"
+          if echo "$needed" | grep -q 'libc++_shared'; then
+            echo "DT_NEEDED libc++_shared.so: static STL link regressed" >&2
+            exit 1
+          fi
+          "$NDK_BIN/llvm-readelf" -lW "$lib" | awk '
+            $1 == "LOAD" {
+              found = 1
+              print "LOAD align " $NF
+              if ($NF !~ /^0x([48]000|[1-9a-f][0-9a-f]{4,})$/) bad = 1
+            }
+            END { if (!found || bad) exit 1 }'
 
       - name: Build release APK
         working-directory: android
@@ -96,9 +210,6 @@ jobs:
         run: |
           set -euo pipefail
           ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          NDK_PATH="$ANDROID_HOME/ndk/${NDK_VERSION}"
-          export ANDROID_NDK_HOME="$NDK_PATH"
-          export ANDROID_NDK_ROOT="$NDK_PATH"
           if [ -d "$ANDROID_HOME/platforms/android-37.1" ] && [ ! -e "$ANDROID_HOME/platforms/android-37" ]; then
             ln -s android-37.1 "$ANDROID_HOME/platforms/android-37"
           fi
@@ -109,6 +220,23 @@ jobs:
             export VITARS_KEYSTORE_FILE="$RUNNER_TEMP/release.keystore"
           fi
           ./gradlew assembleRelease --stacktrace
+
+      # Third-party notices for the linked Dynarmic set ship inside
+      # the APK; the packaged asset must be byte-identical to the
+      # checked-in source asset (and to THIRD_PARTY_NOTICES.md).
+      - name: Verify APK contents
+        run: |
+          set -euo pipefail
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          test -f "$apk"
+          unzip -l "$apk" | grep -F 'lib/arm64-v8a/libvitaslop_android.so'
+          unzip -l "$apk" | grep -F 'assets/THIRD_PARTY_NOTICES.txt'
+          unzip -p "$apk" assets/THIRD_PARTY_NOTICES.txt \
+            > "$RUNNER_TEMP/THIRD_PARTY_NOTICES.txt"
+          cmp android/app/src/main/assets/THIRD_PARTY_NOTICES.txt \
+            "$RUNNER_TEMP/THIRD_PARTY_NOTICES.txt"
+          cmp projects/vitaslop-dynarmic/THIRD_PARTY_NOTICES.md \
+            android/app/src/main/assets/THIRD_PARTY_NOTICES.txt
 
       - name: Upload release APK
         uses: actions/upload-artifact@v4
