@@ -773,7 +773,9 @@ pub(super) fn io_chstat_by_fd(
 
 /// Devices this filesystem actually serves, by mount name. A devctl naming
 /// anything else names a device that is not there.
-const KNOWN_DEVICES: [&str; 6] = ["app0", "ux0", "savedata0", "addcont0", "tty0", "host0"];
+const KNOWN_DEVICES: [&str; 9] = [
+    "app0", "ux0", "savedata0", "addcont0", "tty0", "tty1", "tty2", "tty3", "host0",
+];
 
 /// How a `sceIoDevctl` call classifies before any command dispatch.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1107,6 +1109,22 @@ mod tests {
         }
         // The opt block is read, never written.
         assert_eq!(mem[412..424], [0xEF, 0xBE, 0xAD, 0xDE].repeat(3)[..]);
+    }
+
+    #[test]
+    fn every_tty_device_opens_as_console_and_captures_writes() {
+        // SceLibc openStdio opens tty1:/tty2: for stdout/stderr beside
+        // tty0:; refusing them loses the guest's assert text.
+        let mut st = state();
+        // openStdio's own flags: stdin read-only, stdout/stderr
+        // write-only, the fourth device read-write.
+        for (tty, flags) in [("tty0:", 1), ("tty1:", 2), ("tty2:", 2), ("tty3:", 3)] {
+            let fd = st.io_open(tty, flags);
+            assert!(fd >= 3, "{tty} must open as console, got {fd}");
+            assert_eq!(st.io_write(fd, b"assert text\n"), Some(12));
+        }
+        assert_eq!(st.capture.stdout, b"assert text\n".repeat(4));
+        assert!(st.io_open("tty4:", 3) < 0, "no tty4 device exists");
     }
 
     #[test]

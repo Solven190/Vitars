@@ -169,18 +169,47 @@ pub(super) fn call_abort_handler(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcO
     // the module it lands in and the guest return trail. That address is inside the
     // libc abort() that called the handler, not the title's abort() call site itself.
     message.push_str(&super::caller_context(ctx, st));
-    // Dispatch records each call before its handler runs, so the trace tail is the
-    // abort call itself: drop it, then list the calls that decided the abort.
-    let trace = &st.capture.trace;
-    let thids = &st.capture.trace_thid;
-    let end = trace.len().saturating_sub(1);
-    let start = end.saturating_sub(10);
+    // Dispatch records each call before its handler runs, so the ring tail is the
+    // abort call itself: drop it, then list the calls that decided the abort with
+    // the arguments the guest passed and the value each handler returned. A name
+    // alone cannot say whether a call answered what the guest expected.
+    let calls = &st.capture.last_calls;
+    let end = calls.len().saturating_sub(1);
+    let start = end.saturating_sub(40);
     if end > start {
         message.push_str("\nLast calls before the abort:");
-        for i in start..end {
-            let thid = thids.get(i).copied().unwrap_or(0);
-            message.push_str(&format!("\n  t{thid:#x} {}", crate::nid::name(trace[i])));
+        for record in &calls[start..end] {
+            let ret = match record.ret {
+                Some(ret) => format!("{ret:#010x}"),
+                None => "parked".to_string(),
+            };
+            message.push_str(&format!(
+                "\n  t{:#x} {} args={:#010x},{:#010x},{:#010x},{:#010x} lr={:#010x} -> {ret}",
+                record.thid,
+                crate::nid::name(record.func_nid),
+                record.args[0],
+                record.args[1],
+                record.args[2],
+                record.args[3],
+                record.lr,
+            ));
         }
+    }
+    // Whatever the guest printed on its console before aborting: the assert or
+    // malloc-corruption text that names the failing check.
+    let console: Vec<u8> = st
+        .capture
+        .stdout
+        .iter()
+        .chain(st.capture.stderr.iter())
+        .copied()
+        .collect();
+    if !console.is_empty() {
+        let tail = &console[console.len().saturating_sub(500)..];
+        message.push_str(&format!(
+            "\nGuest console tail:\n{}",
+            String::from_utf8_lossy(tail).trim_end()
+        ));
     }
     // One record for the abort, here: the same message flows on as the fiber error,
     // and the scheduler must not record it a second time as a trap.

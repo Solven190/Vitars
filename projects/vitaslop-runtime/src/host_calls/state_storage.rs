@@ -229,7 +229,13 @@ impl VitaState {
         // write open is the captured console stream; a read open is stdin, which holds nothing.
         // Each open is its own descriptor, as on the console: a C library that keeps a table
         // of them reads a small reserved number as an empty slot.
-        if path.eq_ignore_ascii_case("tty0:") {
+        // SceLibc's openStdio opens `tty1:` (stdout) and `tty2:` (stderr)
+        // beside `tty0:` (stdin); refusing them loses every assert and
+        // malloc-corruption message the guest prints before aborting.
+        if ["tty0:", "tty1:", "tty2:", "tty3:"]
+            .iter()
+            .any(|tty| path.eq_ignore_ascii_case(tty))
+        {
             return self.fs.open_console(flags);
         }
         // A create or a truncate is a write even before any bytes arrive: the

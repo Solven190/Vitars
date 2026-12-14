@@ -630,6 +630,12 @@ impl ImportDispatch for VitaEnv {
         }
         let (library_nid, func_nid) = self.imports.get(index as usize).copied().unwrap_or((0, 0));
         self.state.capture.record_call(func_nid, self.state.current);
+        self.state.capture.record_last_call(
+            func_nid,
+            self.state.current,
+            [regs[0], regs[1], regs[2], regs[3]],
+            regs[14],
+        );
         // A playbook's cues and its pad-poll tick - see `crate::observer`.
         if crate::observer::enabled() {
             let frame = self.state.cur_frame();
@@ -718,7 +724,26 @@ impl ImportDispatch for VitaEnv {
         };
         if self.state.guest_call_end() {
             (*regs, *vfp) = saved;
+            // The dispatch replays when the guest call returns and
+            // records itself again then; keeping this copy too would
+            // strand a phantom duplicate in the abort ring.
+            self.state
+                .capture
+                .pop_last_call(func_nid, self.state.current);
             return SvcOutcome::CallGuest;
+        }
+        // Only outcomes that resume the guest with r0 have a return
+        // value yet. A blocked wait's answer arrives through the
+        // resume-code channel; r0 at park time is a placeholder the
+        // handler preset, and recording it would print a false
+        // success in an abort report.
+        if matches!(
+            out,
+            SvcOutcome::Continue | SvcOutcome::Flip | SvcOutcome::Reschedule
+        ) {
+            self.state
+                .capture
+                .finish_last_call(func_nid, self.state.current, regs[0]);
         }
         if crate::call_table::spec().is_some() {
             crate::call_table::record_ret(
@@ -903,7 +928,11 @@ impl ImportDispatch for VitaEnv {
     }
 
     fn take_resume_code(&mut self, thid: i32) -> Option<u32> {
-        self.state.take_resume_code(thid)
+        let code = self.state.take_resume_code(thid);
+        if let Some(code) = code {
+            self.state.capture.finish_resumed_call(thid, code);
+        }
+        code
     }
 
     fn set_mirror_base(&mut self, addr: u32) {
