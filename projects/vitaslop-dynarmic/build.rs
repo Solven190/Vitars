@@ -133,8 +133,28 @@ fn main() {
         // archives that use them. Plain `-lc++` would resolve to
         // libc++_shared.so, which is not packaged in the APK, so
         // the cdylib would fail to load on device.
+        //
+        // The archives live in the sysroot's aarch64-linux-android
+        // directory, which holds only static archives (libc.a,
+        // libm.a, libdl.a) and no shared libraries; the shared
+        // ones sit in the API-level subdirectory. Adding that
+        // directory to the link search path puts it ahead of the
+        // API directory, so `-lc`/`-lm`/`-ldl` resolve to the
+        // static bionic archives instead of libc.so/libm.so/
+        // libdl.so. A cdylib with static bionic linked in crashes
+        // on load: its libc was never initialized. Stage copies
+        // of just the two STL archives in OUT_DIR and search only
+        // there, so nothing else can resolve from that directory.
         if let Some(dir) = android_ndk.as_ref().and_then(|ndk| ndk_stl_dir(ndk)) {
-            println!("cargo:rustc-link-search=native={}", dir.display());
+            let staged = out.join("stl");
+            // Never link stale archives from a previous staging.
+            let _ = std::fs::remove_dir_all(&staged);
+            std::fs::create_dir_all(&staged).expect("create STL staging dir");
+            for name in ["libc++_static.a", "libc++abi.a"] {
+                std::fs::copy(dir.join(name), staged.join(name))
+                    .unwrap_or_else(|e| panic!("stage {name}: {e}"));
+            }
+            println!("cargo:rustc-link-search=native={}", staged.display());
         }
         println!("cargo:rustc-link-lib=static=c++_static");
         println!("cargo:rustc-link-lib=static=c++abi");
@@ -171,10 +191,11 @@ fn android_platform() -> String {
     format!("android-{level}")
 }
 
-/// Directory holding the NDK's static STL archives for arm64, so
-/// `-lc++_static`/`-lc++abi` resolve even when the linker driver
-/// does not add the sysroot library path itself. The prebuilt host
-/// tag varies (linux-x86_64, darwin-x86_64), so probe it.
+/// Directory holding the NDK's static STL archives for arm64. The
+/// archives are copied out of it (see the staging above); the
+/// directory itself must never join the link search path. The
+/// prebuilt host tag varies (linux-x86_64, darwin-x86_64), so
+/// probe it.
 fn ndk_stl_dir(ndk: &Path) -> Option<PathBuf> {
     let prebuilt = ndk.join("toolchains/llvm/prebuilt");
     let entries = std::fs::read_dir(&prebuilt).ok()?;
