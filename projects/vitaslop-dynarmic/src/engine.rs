@@ -173,6 +173,138 @@ fn touches_code_page(code_pages: &[AtomicU64], base: u32, addr: u32, len: usize)
     })
 }
 
+/// Temporary diagnostic (remove after the abort cause is named):
+/// store-exclusive outcomes at the compare-by-value boundary. The
+/// backend only calls `write_exclusive*` when its exclusive monitor
+/// check passes, so these counts are monitor-passing attempts:
+/// `fail` is a value mismatch against the load-exclusive value,
+/// while load-exclusive and monitor-failed store-exclusive
+/// executions have no callback and stay unobservable here. No lock
+/// is taken on this path, which runs under the monitor lock.
+const DIAG_STREX_FAIL_RING: usize = 16;
+
+#[derive(Default)]
+struct DiagStrexFail {
+    seq: AtomicU64,
+    addr: AtomicU64,
+    expected: AtomicU64,
+    actual: AtomicU64,
+    value: AtomicU64,
+    /// `(thid as u32) << 8 | size_bytes`.
+    meta: AtomicU64,
+}
+
+struct DiagExcl {
+    ok: [AtomicU64; 4],
+    fail: [AtomicU64; 4],
+    fault: [AtomicU64; 4],
+    seq: AtomicU64,
+    fails_total: AtomicU64,
+    ring: [DiagStrexFail; DIAG_STREX_FAIL_RING],
+}
+
+impl DiagExcl {
+    fn new() -> Self {
+        Self {
+            ok: std::array::from_fn(|_| AtomicU64::new(0)),
+            fail: std::array::from_fn(|_| AtomicU64::new(0)),
+            fault: std::array::from_fn(|_| AtomicU64::new(0)),
+            seq: AtomicU64::new(0),
+            fails_total: AtomicU64::new(0),
+            ring: std::array::from_fn(|_| DiagStrexFail::default()),
+        }
+    }
+
+    /// Classify strictly by the result the guest observes.
+    fn note(
+        &self,
+        size_idx: usize,
+        thid: i32,
+        addr: u32,
+        expected: u64,
+        value: u64,
+        result: &Result<(bool, u64), MemFault>,
+    ) {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        match result {
+            Ok((true, _)) => {
+                self.ok[size_idx].fetch_add(1, Ordering::Relaxed);
+            }
+            Ok((false, actual)) => {
+                self.fail[size_idx].fetch_add(1, Ordering::Relaxed);
+                let slot_idx = self.fails_total.fetch_add(1, Ordering::Relaxed) as usize
+                    % DIAG_STREX_FAIL_RING;
+                let slot = &self.ring[slot_idx];
+                slot.addr.store(u64::from(addr), Ordering::Relaxed);
+                slot.expected.store(expected, Ordering::Relaxed);
+                slot.actual.store(*actual, Ordering::Relaxed);
+                slot.value.store(value, Ordering::Relaxed);
+                slot.meta.store(
+                    (u64::from(thid as u32) << 8) | (1u64 << size_idx),
+                    Ordering::Relaxed,
+                );
+                slot.seq.store(seq, Ordering::Release);
+            }
+            Err(_) => {
+                self.fault[size_idx].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn summary(&self) -> String {
+        let mut out =
+            String::from("DIAG strex_cb (monitor-passing only; ldrex/monitor-fail unobservable):");
+        for (i, size) in [1u32, 2, 4, 8].iter().enumerate() {
+            let ok = self.ok[i].load(Ordering::Relaxed);
+            let fail = self.fail[i].load(Ordering::Relaxed);
+            let fault = self.fault[i].load(Ordering::Relaxed);
+            out.push_str(&format!(
+                " {size}B att={} ok={ok} fail={fail} fault={fault};",
+                ok + fail + fault
+            ));
+        }
+        let mut fails: Vec<(u64, String)> = Vec::new();
+        for slot in &self.ring {
+            let seq = slot.seq.load(Ordering::Acquire);
+            if seq == 0 {
+                continue;
+            }
+            let addr = slot.addr.load(Ordering::Relaxed);
+            let expected = slot.expected.load(Ordering::Relaxed);
+            let actual = slot.actual.load(Ordering::Relaxed);
+            let value = slot.value.load(Ordering::Relaxed);
+            let meta = slot.meta.load(Ordering::Relaxed);
+            if slot.seq.load(Ordering::Acquire) != seq {
+                continue; // overwritten mid-read; drop the torn entry
+            }
+            fails.push((
+                seq,
+                format!(
+                    "#{seq} t{} addr={addr:#010x} size={} exp={expected:#x} got={actual:#x} val={value:#x}",
+                    (meta >> 8) as u32 as i32,
+                    meta & 0xFF
+                ),
+            ));
+        }
+        fails.sort_by_key(|(seq, _)| *seq);
+        if fails.is_empty() {
+            out.push_str("\nDIAG strex_cb last_failures: none");
+        } else {
+            for chunk in fails.chunks(4) {
+                out.push_str("\nDIAG strex_cb last_failures: ");
+                out.push_str(
+                    &chunk
+                        .iter()
+                        .map(|(_, entry)| entry.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                );
+            }
+        }
+        out
+    }
+}
+
 struct Shared<H> {
     host: Arc<Mutex<H>>,
     mem: Mutex<Vec<u8>>,
@@ -196,6 +328,8 @@ struct Shared<H> {
     first_exit_logged: AtomicBool,
     /// Temporary comprehensive diagnostic exit counters.
     diag_exits: [AtomicU64; 24],
+    /// Temporary diagnostic store-exclusive counters.
+    diag_excl: DiagExcl,
 }
 
 impl<H> Shared<H> {
@@ -320,6 +454,8 @@ struct MemView<'a> {
     externs: &'a HashMap<u32, u32>,
     redirects: &'a HashMap<u32, (u32, bool)>,
     code_pages: &'a [AtomicU64],
+    diag_excl: &'a DiagExcl,
+    thid: i32,
     /// Writes to code pages this run; invalidated by the caller
     /// when the run returns, before anything executes again.
     dirty: DirtyRanges,
@@ -462,36 +598,43 @@ macro_rules! mem_impl {
             self.read32(a).ok()
         }
         fn write_exclusive8(&mut self, a: u32, v: u8, e: u8) -> Result<bool, MemFault> {
-            if self.read8(a)? == e {
-                self.write8(a, v)?;
-                Ok(true)
-            } else {
-                Ok(false)
-            }
+            let result = match self.read8(a) {
+                Ok(actual) if actual == e => self.write8(a, v).map(|()| (true, u64::from(actual))),
+                Ok(actual) => Ok((false, u64::from(actual))),
+                Err(fault) => Err(fault),
+            };
+            self.diag_excl
+                .note(0, self.thid, a, u64::from(e), u64::from(v), &result);
+            result.map(|(done, _)| done)
         }
         fn write_exclusive16(&mut self, a: u32, v: u16, e: u16) -> Result<bool, MemFault> {
-            if self.read16(a)? == e {
-                self.write16(a, v)?;
-                Ok(true)
-            } else {
-                Ok(false)
-            }
+            let result = match self.read16(a) {
+                Ok(actual) if actual == e => self.write16(a, v).map(|()| (true, u64::from(actual))),
+                Ok(actual) => Ok((false, u64::from(actual))),
+                Err(fault) => Err(fault),
+            };
+            self.diag_excl
+                .note(1, self.thid, a, u64::from(e), u64::from(v), &result);
+            result.map(|(done, _)| done)
         }
         fn write_exclusive32(&mut self, a: u32, v: u32, e: u32) -> Result<bool, MemFault> {
-            if self.read32(a)? == e {
-                self.write32(a, v)?;
-                Ok(true)
-            } else {
-                Ok(false)
-            }
+            let result = match self.read32(a) {
+                Ok(actual) if actual == e => self.write32(a, v).map(|()| (true, u64::from(actual))),
+                Ok(actual) => Ok((false, u64::from(actual))),
+                Err(fault) => Err(fault),
+            };
+            self.diag_excl
+                .note(2, self.thid, a, u64::from(e), u64::from(v), &result);
+            result.map(|(done, _)| done)
         }
         fn write_exclusive64(&mut self, a: u32, v: u64, e: u64) -> Result<bool, MemFault> {
-            if self.read64(a)? == e {
-                self.write64(a, v)?;
-                Ok(true)
-            } else {
-                Ok(false)
-            }
+            let result = match self.read64(a) {
+                Ok(actual) if actual == e => self.write64(a, v).map(|()| (true, actual)),
+                Ok(actual) => Ok((false, actual)),
+                Err(fault) => Err(fault),
+            };
+            self.diag_excl.note(3, self.thid, a, e, v, &result);
+            result.map(|(done, _)| done)
         }
     };
 }
@@ -694,6 +837,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 first_run_logged: AtomicBool::new(false),
                 first_exit_logged: AtomicBool::new(false),
                 diag_exits: std::array::from_fn(|_| AtomicU64::new(0)),
+                diag_excl: DiagExcl::new(),
             }),
         })
     }
@@ -1143,6 +1287,8 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     externs: &shared.externs,
                     redirects: &shared.redirects,
                     code_pages: &shared.code_pages,
+                    diag_excl: &shared.diag_excl,
+                    thid: self.thid,
                     dirty: DirtyRanges::default(),
                 };
                 let exit = self
@@ -1392,7 +1538,12 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                             state.fpscr,
                             state.tpidruro,
                             backend.ticks_used_total()
-                        ) + &format!(" DIAG exits: {}", shared.diag_exit_summary()),
+                        ) + &format!(
+                            "\nDIAG exits: {}\n{}\n{}",
+                            shared.diag_exit_summary(),
+                            shared.diag_excl.summary(),
+                            backend.cp15_diag_summary()
+                        ),
                     ));
                 }
             }
@@ -1456,11 +1607,28 @@ impl<H: ImportDispatch> DynarmicThread<H> {
             }
             SvcOutcome::Fatal(msg) => {
                 self.finished = true;
-                tracing::warn!(target: "vitaslop::status", "DIAG cpu exits at fatal thid={}: {}", self.thid, self.shared.diag_exit_summary());
-                Err(FiberEnd::Error(format!(
-                    "{msg}\nDIAG cpu exits: {}",
-                    self.shared.diag_exit_summary()
-                )))
+                let diag = format!(
+                    "DIAG exits: {}\n{}\n{}",
+                    self.shared.diag_exit_summary(),
+                    self.shared.diag_excl.summary(),
+                    self.backend
+                        .as_ref()
+                        .map(|backend| backend.cp15_diag_summary())
+                        .unwrap_or_default()
+                );
+                // Chunked for logcat truncation, as in the abort report.
+                for line in diag.lines() {
+                    let mut rest = line;
+                    loop {
+                        let cut = rest.char_indices().nth(3000).map_or(rest.len(), |(i, _)| i);
+                        tracing::warn!(target: "vitaslop::status", "DIAG| cpu thid={} {}", self.thid, &rest[..cut]);
+                        if cut >= rest.len() {
+                            break;
+                        }
+                        rest = &rest[cut..];
+                    }
+                }
+                Err(FiberEnd::Error(format!("{msg}\n{diag}")))
             }
             SvcOutcome::CallGuest => {
                 let call = {
@@ -1533,6 +1701,35 @@ mod coherence_tests {
         assert!(dirty.overflow, "past the cap, drop the whole cache");
         assert!(dirty.ranges.is_empty());
         assert!(!dirty.is_empty());
+    }
+
+    #[test]
+    fn diag_excl_classifies_and_caps_ring() {
+        let diag = DiagExcl::new();
+        diag.note(2, 7, 0x1000, 1, 2, &Ok((true, 1)));
+        diag.note(2, 7, 0x1000, 1, 2, &Ok((false, 9)));
+        diag.note(0, 7, 0x2000, 1, 2, &Err(MemFault));
+        for i in 0..20u32 {
+            diag.note(3, 8, 0x3000 + i * 8, 1, 2, &Ok((false, 5)));
+        }
+        let summary = diag.summary();
+        assert!(
+            summary.contains("4B att=2 ok=1 fail=1 fault=0"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("1B att=1 ok=0 fail=0 fault=1"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("8B att=20 ok=0 fail=20 fault=0"),
+            "{summary}"
+        );
+        // Ring keeps the last 16 failures, oldest first.
+        assert_eq!(summary.matches("addr=").count(), DIAG_STREX_FAIL_RING);
+        assert!(!summary.contains("addr=0x00001000"), "{summary}");
+        assert!(summary.contains("addr=0x00003098"), "{summary}");
+        assert!(summary.contains("exp=0x1 got=0x5 val=0x2"), "{summary}");
     }
 
     #[test]

@@ -95,6 +95,11 @@ void vitars_dynarmic_clear_halt(void* jit, uint32_t halt_reason);
 void vitars_dynarmic_clear_cache(void* jit);
 void vitars_dynarmic_invalidate(void* jit, uint32_t addr, size_t len);
 void vitars_dynarmic_clear_exclusive(void* jit);
+// Temporary diagnostic (remove after the abort cause is named):
+// process-wide CP15 read summary as NUL-terminated text, distinct
+// register/value with first/last sequence and count, capped with an
+// overflow count. Returns bytes written excluding the NUL.
+size_t vitars_dynarmic_cp15_diag(char* buf, size_t len);
 bool vitars_dynarmic_get_state(void* jit, VitarsDynarmicState* out);
 bool vitars_dynarmic_set_state(void* jit, const VitarsDynarmicState* state);
 // Clear every halt bit and exclusive state, optionally the code

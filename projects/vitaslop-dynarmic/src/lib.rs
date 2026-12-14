@@ -347,6 +347,10 @@ pub mod ffi {
         pub fn vitars_dynarmic_clear_cache(jit: *mut c_void);
         pub fn vitars_dynarmic_invalidate(jit: *mut c_void, addr: u32, len: usize);
         pub fn vitars_dynarmic_clear_exclusive(jit: *mut c_void);
+        /// Temporary diagnostic: process-wide CP15 read summary
+        /// (distinct register/value, first/last/count, overflow),
+        /// written as NUL-terminated text; returns bytes written.
+        pub fn vitars_dynarmic_cp15_diag(buf: *mut u8, len: usize) -> usize;
         pub fn vitars_dynarmic_get_state(jit: *mut c_void, out: *mut ShimState) -> bool;
         pub fn vitars_dynarmic_set_state(jit: *mut c_void, state: *const ShimState) -> bool;
         /// Clear every halt bit, exclusive state and (optionally) the
@@ -733,6 +737,12 @@ pub mod backend {
             })
         }
 
+        /// Temporary diagnostic CP15 read summary from the shim.
+        pub fn cp15_diag_summary(&self) -> String {
+            let mut buf = vec![0u8; 16 * 1024];
+            let written = unsafe { ffi::vitars_dynarmic_cp15_diag(buf.as_mut_ptr(), buf.len()) };
+            String::from_utf8_lossy(&buf[..written.min(buf.len())]).into_owned()
+        }
         pub fn processor_id(&self) -> usize {
             self.processor_id
         }
