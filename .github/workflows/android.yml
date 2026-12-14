@@ -193,6 +193,16 @@ jobs:
             echo "DT_NEEDED libc++_shared.so: static STL link regressed" >&2
             exit 1
           fi
+          # The system libraries must stay shared: if libc/libm/
+          # libdl are missing here, the static bionic archives
+          # were linked into the cdylib instead, and the app
+          # crashes on load because that libc never initialized.
+          for syslib in libc.so libm.so libdl.so; do
+            if ! echo "$needed" | grep -qF "[$syslib]"; then
+              echo "DT_NEEDED $syslib missing: static bionic linked in" >&2
+              exit 1
+            fi
+          done
           "$NDK_BIN/llvm-readelf" -lW "$lib" | awk '
             $1 == "LOAD" {
               found = 1
