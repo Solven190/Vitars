@@ -1727,6 +1727,8 @@ pub(super) fn color_surface_init(ctx: &mut GuestCtx, st: &mut VitaState) {
 
 /// `SCE_GXM_ERROR_INVALID_POINTER` (`psp2/gxm.h`).
 const SCE_GXM_ERROR_INVALID_POINTER: i32 = 0x805B_0004u32 as i32;
+/// `SCE_GXM_ERROR_OUT_OF_MEMORY` (`psp2/gxm.h`).
+const SCE_GXM_ERROR_OUT_OF_MEMORY: i32 = 0x805B_0002u32 as i32;
 
 /// int sceGxmColorSurfaceInitDisabled(SceGxmColorSurface *surface)
 ///
@@ -2147,6 +2149,85 @@ pub(super) fn create_fragment_program(ctx: &mut GuestCtx, st: &mut VitaState) {
     }
     // One reference, for `sceGxmShaderPatcherGetFragmentProgramRefCount`.
     st.note_program_created(handle);
+    ctx.write_u32(out, handle);
+    ctx.ret(0);
+}
+
+/// The `SceGxmProgram` container behind a mask-update fragment program, built here
+/// because the guest supplies no program for the patcher to patch: the hardware's own
+/// program reads no interpolant, no uniform and no texture, and writes no colour - the
+/// draw's whole effect is on the depth/stencil surface. Four `LIMM`s zero the colour
+/// registers so the pair links as an ordinary fragment program (an EMPTY container does
+/// not parse, and a program that writes nothing is read as a passthrough of its primary
+/// attributes); the zero colour mask recorded beside it is what keeps that colour off
+/// the surface.
+fn mask_update_program_bytes() -> Vec<u8> {
+    use vitaslop_gxp_shader::gxpwrite::{self, ProgramSpec};
+    use vitaslop_gxp_shader::ir::Bank;
+    use vitaslop_gxp_shader::usse::asm::{self, Dest};
+    let code = (0..4)
+        .map(|lane| {
+            asm::limm(Dest::new(Bank::Output, lane), 0).expect("a LIMM into o0..o3 assembles")
+        })
+        .collect();
+    gxpwrite::write(&ProgramSpec::fragment(code).with_registers(4, 0, 4))
+}
+
+/// int sceGxmShaderPatcherCreateMaskUpdateFragmentProgram(patcher, fragmentProgram)
+///
+/// The patcher's own fragment program for updating the depth/stencil surface's MASK bit:
+/// a title binds it and draws (typically a quad over the region to keep, with the stencil
+/// function saying whether the mask is set or cleared there), and later draws only land
+/// where the mask is set - it is how a scissor/clip region is expressed on this GPU,
+/// which has no scissor state of its own.
+///
+/// What is modelled here: a real, reference-counted fragment program (shared between
+/// identical creates, as the patcher shares), whose draws rasterise through the renderer
+/// under the guest's depth and stencil state and write NO colour - the zero colour mask
+/// in its recorded blend, which the pipeline turns into an empty write mask with the
+/// colour output masked off at link. What is NOT modelled is the mask plane itself: the
+/// renderer's depth/stencil attachment has no per-pixel mask bit, so a mask-update draw
+/// does not gate the draws after it. That is reported at creation rather than left to
+/// look like a clipping bug in the title.
+pub(super) fn create_mask_update_fragment_program(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let out = ctx.arg(1);
+    if out == 0 {
+        ctx.ret(SCE_GXM_ERROR_INVALID_POINTER as u32);
+        return;
+    }
+    // An identical create returns the live program with one more reference, as the
+    // vertex/fragment creates do. The key's header is 0 - there is no guest program -
+    // and its bytes name this creation, so no guest program's key can collide with it
+    // unless that program also had no header and these exact creation bytes.
+    let share = crate::knobs::var("VITASLOP_GXM_SHARE_PROGRAMS")
+        .map(|v| v.trim() != "0")
+        .unwrap_or(true);
+    let key = share.then(|| (0, b"mask-update-fragment-program".to_vec()));
+    if let Some(handle) = key.as_ref().and_then(|k| st.share_program(k)) {
+        ctx.write_u32(out, handle);
+        ctx.ret(0);
+        return;
+    }
+    let bytes = mask_update_program_bytes();
+    let header = st.galloc(bytes.len() as u32, 16);
+    if header == 0 {
+        ctx.ret(SCE_GXM_ERROR_OUT_OF_MEMORY as u32);
+        return;
+    }
+    ctx.write_bytes(header, &bytes);
+    let handle = st.new_program_handle(ctx, header);
+    if let Some(k) = key {
+        st.remember_shared_program(k, handle);
+    }
+    st.set_mask_update_fragment_program(handle, header);
+    st.note_program_created(handle);
+    tracing::warn!(
+        target: "vitaslop::gxm",
+        handle = format_args!("{handle:#x}"),
+        "gxm mask update: a mask-update fragment program was created - its draws rasterise \
+         with depth/stencil and no colour, but the renderer's depth/stencil surface has no \
+         per-pixel mask bit, so later draws are NOT gated by the mask this program sets"
+    );
     ctx.write_u32(out, handle);
     ctx.ret(0);
 }
@@ -4776,14 +4857,23 @@ pub(super) fn program_get_default_uniform_buffer_size(ctx: &mut GuestCtx, _st: &
 }
 
 /// SceGxmPassType sceGxmFragmentProgramGetPassType(const SceGxmFragmentProgram *fp)
-/// Fragment programs are opaque handles here (no struct is emulated), so we cannot
-/// reflect a stored pass type; return SCE_GXM_PASS_TYPE_OPAQUE (0), the pass type of
-/// the standard opaque/blended fragment programs a title builds. Revisit if a title
-/// is found to branch on a non-opaque pass type.
+///
+/// `SCE_GXM_PASS_TYPE_MASK_UPDATE` for a mask-update program; `SCE_GXM_PASS_TYPE_OPAQUE`
+/// (0) for every other fragment program, including a handle this patcher never created.
+/// The translucent/discard/depth-replace pass types are a property of a guest program's
+/// own code (a discard, a depth write), which nothing here reflects - a title branching
+/// on those still reads opaque, as it did before the mask-update program existed.
 #[hostcall]
-pub(super) fn fragment_program_get_pass_type(_fragment_program: u32) -> u32 {
-    0
+pub(super) fn fragment_program_get_pass_type(st: &mut VitaState, fragment_program: u32) -> u32 {
+    if st.fragment_program_is_mask_update(fragment_program) {
+        SCE_GXM_PASS_TYPE_MASK_UPDATE
+    } else {
+        0
+    }
 }
+
+/// `SCE_GXM_PASS_TYPE_MASK_UPDATE` (`psp2/gxm.h`).
+const SCE_GXM_PASS_TYPE_MASK_UPDATE: u32 = 0x0600_0000;
 
 // --- Precomputed draw family ------------------------------------------------
 
@@ -9380,5 +9470,161 @@ mod gxmcolorsurfaceenabled_tests {
         // Disabling a live surface answers false again.
         assert_eq!(run(&mut st, &mut b, INIT_DISABLED, &[ENABLED]), 0);
         assert_eq!(run(&mut st, &mut b, IS_ENABLED, &[ENABLED]), 0);
+    }
+}
+
+#[cfg(test)]
+mod mask_update_program_tests {
+    //! `sceGxmShaderPatcherCreateMaskUpdateFragmentProgram`: a real fragment program whose
+    //! draws write no colour, shared and reference-counted like the patcher's other
+    //! programs, answering the mask-update pass type.
+
+    use super::*;
+    use crate::nid::gxm as g;
+    use crate::{DeterministicWorld, SliceMemory, VFP_ARG_COUNT};
+    use vitaslop_transpiler::abi::{REG_COUNT, SP};
+
+    const MEM: u32 = 8 * 1024 * 1024;
+    const OUT: u32 = 0x400;
+
+    fn run(st: &mut VitaState, bytes: &mut [u8], func_nid: u32, args: &[u32]) -> u32 {
+        let mut regs = [0u32; REG_COUNT];
+        regs[..args.len()].copy_from_slice(args);
+        regs[SP] = MEM - 0x1000;
+        let mut vfp = [0u32; VFP_ARG_COUNT];
+        let mut mem = SliceMemory(bytes);
+        let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        crate::vita::dispatch(crate::nid::lib::SCE_GXM, func_nid, &mut ctx, st);
+        regs[0]
+    }
+
+    fn word(bytes: &[u8], addr: u32) -> u32 {
+        let a = addr as usize;
+        u32::from_le_bytes(bytes[a..a + 4].try_into().expect("4 bytes"))
+    }
+
+    #[test]
+    fn create_writes_a_shared_reference_counted_program_with_no_colour() {
+        let mut bytes = vec![0u8; MEM as usize];
+        let mut st = VitaState::new(0, MEM, Box::new(DeterministicWorld::default()));
+
+        // A NULL output pointer is refused, and nothing is created for it.
+        assert_eq!(
+            run(
+                &mut st,
+                &mut bytes,
+                g::SHADER_PATCHER_CREATE_MASK_UPDATE_FRAGMENT_PROGRAM,
+                &[0x4000_0004, 0]
+            ),
+            SCE_GXM_ERROR_INVALID_POINTER as u32
+        );
+
+        assert_eq!(
+            run(
+                &mut st,
+                &mut bytes,
+                g::SHADER_PATCHER_CREATE_MASK_UPDATE_FRAGMENT_PROGRAM,
+                &[0x4000_0004, OUT]
+            ),
+            0
+        );
+        let handle = word(&bytes, OUT);
+        assert_ne!(handle, 0, "the create writes a program handle");
+        assert_eq!(st.program_ref_count(handle), Some(1));
+        assert!(st.fragment_program_is_mask_update(handle));
+        assert_eq!(
+            st.fragment_program_blend(handle).color_mask,
+            0,
+            "a mask-update draw writes no colour"
+        );
+        assert_ne!(
+            st.fragment_program_header(handle),
+            0,
+            "the program has a real container behind it, so a draw can link it"
+        );
+        assert_eq!(
+            run(&mut st, &mut bytes, g::FRAGMENT_PROGRAM_GET_PASS_TYPE, &[handle]),
+            SCE_GXM_PASS_TYPE_MASK_UPDATE
+        );
+        assert_eq!(
+            run(&mut st, &mut bytes, g::FRAGMENT_PROGRAM_GET_PASS_TYPE, &[0x1234]),
+            0,
+            "an unknown handle still reads opaque"
+        );
+
+        // An identical create hands back the same program with one more reference, and
+        // releasing once leaves it live.
+        assert_eq!(
+            run(
+                &mut st,
+                &mut bytes,
+                g::SHADER_PATCHER_CREATE_MASK_UPDATE_FRAGMENT_PROGRAM,
+                &[0x4000_0004, OUT + 4]
+            ),
+            0
+        );
+        assert_eq!(word(&bytes, OUT + 4), handle);
+        assert_eq!(st.program_ref_count(handle), Some(2));
+        assert_eq!(
+            run(
+                &mut st,
+                &mut bytes,
+                g::SHADER_PATCHER_RELEASE_FRAGMENT_PROGRAM,
+                &[0x4000_0004, handle]
+            ),
+            0
+        );
+        assert_eq!(st.program_ref_count(handle), Some(1));
+        assert_eq!(
+            run(
+                &mut st,
+                &mut bytes,
+                g::SHADER_PATCHER_GET_FRAGMENT_PROGRAM_REF_COUNT,
+                &[0x4000_0004, handle, OUT + 8]
+            ),
+            0
+        );
+        assert_eq!(word(&bytes, OUT + 8), 1, "the getter writes the count");
+    }
+
+    #[test]
+    fn the_mask_update_container_parses_and_links_with_colour_masked_off() {
+        use vitaslop_gxp_shader::gxpwrite::{self, ParamSpec, ProgramSpec};
+        use vitaslop_gxp_shader::ir::Bank;
+        use vitaslop_gxp_shader::link::{link_programs_with, LinkOptions};
+        use vitaslop_gxp_shader::usse::asm::{self, Dest, Src};
+        use vitaslop_gxp_shader::{Program, ProgramKind};
+
+        let fragment = mask_update_program_bytes();
+        let parsed = Program::parse(&fragment).expect("the container parses");
+        assert_eq!(parsed.kind, ProgramKind::Fragment);
+        assert!(parsed.parameters.is_empty(), "no parameters to reflect");
+        assert_eq!(parsed.default_uniform_regs, 0, "no default uniforms");
+
+        let vertex = gxpwrite::write(
+            &ProgramSpec::vertex(vec![asm::mov(
+                false,
+                Dest::new(Bank::Output, 0),
+                [true; 4],
+                Src::reg(Bank::PrimaryAttr, 0),
+            )
+            .expect("mov assembles")])
+            .with_parameters(vec![ParamSpec::attribute("aPos", 0, 4)])
+            .with_registers(4, 0, 4),
+        );
+        let linked = link_programs_with(
+            &vertex,
+            &fragment,
+            LinkOptions {
+                colour_output_masked_off: true,
+                ..Default::default()
+            },
+        )
+        .expect("the mask-update fragment links against a vertex program");
+        assert_eq!(linked.fragment_varyings, 0, "it reads no interpolant");
+        assert!(
+            linked.fragment_bindings.samplers.is_empty(),
+            "it samples nothing"
+        );
     }
 }

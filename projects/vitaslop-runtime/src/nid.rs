@@ -76,6 +76,9 @@ pub mod gxm {
     pub const TRANSFER_DOWNSCALE: u32 = 0xD10F_7EAD;
     pub const SHADER_PATCHER_CREATE_VERTEX_PROGRAM: u32 = 0xB7BB_A6D5;
     pub const SHADER_PATCHER_CREATE_FRAGMENT_PROGRAM: u32 = 0x4ED2_E49D;
+    /// `sceGxmShaderPatcherCreateMaskUpdateFragmentProgram`: the patcher's own fragment
+    /// program for updating the depth/stencil surface's mask bit (see `vita::gxm`).
+    pub const SHADER_PATCHER_CREATE_MASK_UPDATE_FRAGMENT_PROGRAM: u32 = 0xA443_3427;
     pub const SHADER_PATCHER_RELEASE_VERTEX_PROGRAM: u32 = 0xAC1F_F2DA;
     /// The patcher's own reference counts, which a title reads to decide whether a
     /// program is still shared before releasing it. `psp2/gxm.h` publishes both.
@@ -2887,6 +2890,9 @@ pub fn name(func_nid: u32) -> &'static str {
         g::TRANSFER_DOWNSCALE => "sceGxmTransferDownscale",
         g::SHADER_PATCHER_CREATE_VERTEX_PROGRAM => "sceGxmShaderPatcherCreateVertexProgram",
         g::SHADER_PATCHER_CREATE_FRAGMENT_PROGRAM => "sceGxmShaderPatcherCreateFragmentProgram",
+        g::SHADER_PATCHER_CREATE_MASK_UPDATE_FRAGMENT_PROGRAM => {
+            "sceGxmShaderPatcherCreateMaskUpdateFragmentProgram"
+        }
         g::VERTEX_PROGRAM_GET_PROGRAM => "sceGxmVertexProgramGetProgram",
         g::FRAGMENT_PROGRAM_GET_PROGRAM => "sceGxmFragmentProgramGetProgram",
         g::SHADER_PATCHER_RELEASE_VERTEX_PROGRAM => "sceGxmShaderPatcherReleaseVertexProgram",
