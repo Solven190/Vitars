@@ -144,4 +144,64 @@ jobs:
         run: cargo install cargo-ndk
 
       # Lint the Android bridge crate for its Android target first: cheapest failure.
-      # Plain cargo does not
+      # Plain cargo does not know the NDK compiler, so build scripts of C
+      # crates (zstd-sys) fail with "failed to find tool aarch64-linux-android-clang".
+      # Point cc-rs at the NDK clang (API 29 matches minSdk 29). The
+      # dynarmic feature also runs build.rs, which needs
+      # ANDROID_NDK_HOME, VITARS_ANDROID_PLATFORM, VITARS_BOOST_DIR
+      # and cmake on PATH, all exported above.
+      - name: Clippy (vitaslop-android)
+        working-directory: projects
+        run: |
+          set -euo pipefail
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android29-clang"
+          export CXX_aarch64_linux_android="$NDK_BIN/aarch64-linux-android29-clang++"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          cargo clippy -p vitaslop-android --locked --release \
+            --target aarch64-linux-android --features dynarmic
+
+      # Build the Rust core as a shared library into the app's jniLibs dir.
+      # --platform 29 pins the NDK API level to minSdk, matching
+      # VITARS_ANDROID_PLATFORM for the Dynarmic CMake build.
+      - name: Build Rust core (cargo-ndk)
+        working-directory: projects
+        run: |
+          set -euo pipefail
+          cargo ndk --platform 29 -t arm64-v8a \
+            -o ../android/app/src/main/jniLibs \
+            build --release -p vitaslop-android --locked --features dynarmic
+
+      # The APK is only correct if the Dynarmic shim actually linked
+      # in, the static STL left no libc++_shared.so dependency (it is
+      # not packaged, so the library would fail to load), and every
+      # LOAD segment is 16 KiB aligned for 16 KiB page devices.
+      - name: Verify native library
+        run: |
+          set -euo pipefail
+          lib=android/app/src/main/jniLibs/arm64-v8a/libvitaslop_android.so
+          test -f "$lib"
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          # Plain nm, not -D: the shim symbol is local (hidden
+          # visibility), so it never appears in the dynamic table.
+          "$NDK_BIN/llvm-nm" --defined-only "$lib" \
+            | grep -w vitars_dynarmic_create
+          needed="$("$NDK_BIN/llvm-readelf" -d "$lib" | grep NEEDED || true)"
+          echo "$needed"
+          if echo "$needed" | grep -q 'libc++_shared'; then
+            echo "DT_NEEDED libc++_shared.so: static STL link regressed" >&2
+            exit 1
+          fi
+          "$NDK_BIN/llvm-readelf" -lW "$lib" | awk '
+            $1 == "LOAD" {
+              found = 1
+              print "LOAD align " $NF
+              if ($NF !~ /^0x([48]000|[1-9a-f][0-9a-f]{4,})$/) bad = 1
+            }
+            END { if (!found || bad) exit 1 }'
+
+      - name: Build release APK
+        working-directory: android
+        env:
+          VITARS_KEYSTORE_BASE64: ${{ secrets.VITARS_KEYSTORE_BASE64 }}
+          VITARS_KEYSTORE_PASSWORD: 
