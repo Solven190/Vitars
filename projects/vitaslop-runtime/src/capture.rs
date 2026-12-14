@@ -1031,6 +1031,15 @@ pub struct Capture {
     /// whether a call returned what the guest expected; this ring is
     /// what an abort report prints so the deciding call is visible.
     pub last_calls: Vec<CallRecord>,
+    /// Temporary comprehensive abort diagnostic: every distinct
+    /// error-looking host-call return since boot, first occurrence
+    /// retained with count and last occurrence. Bounded; overflow is
+    /// counted rather than silently dropped.
+    pub diag_errors: Vec<DiagError>,
+    pub diag_error_overflow: u64,
+    diag_last_error: Option<usize>,
+    pub diag_outcomes: [u64; 8],
+    pub diag_seq: u64,
     /// Bytes the guest wrote to the debug console (sceClibPrintf and friends), in
     /// order. This is the blob-free "it printed" signal for the hello corpus: the
     /// Vita has no framebuffer console for these, so the host is the sink. Also fed
@@ -1117,6 +1126,9 @@ pub const TRACE_CAP: usize = 4 << 20;
 /// (`None` while the handler is still running or parked).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CallRecord {
+    pub seq: u64,
+    pub frame: u64,
+    pub library_nid: u32,
     pub func_nid: u32,
     pub thid: i32,
     pub args: [u32; 4],
@@ -1124,9 +1136,17 @@ pub struct CallRecord {
     pub ret: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiagError {
+    pub first: CallRecord,
+    pub last: CallRecord,
+    pub count: u64,
+}
+
 /// Upper bound on retained [`CallRecord`]s; the oldest half drops at
 /// the cap, like the NID trace.
-pub const LAST_CALLS_CAP: usize = 128;
+pub const LAST_CALLS_CAP: usize = 512;
+pub const DIAG_ERRORS_CAP: usize = 192;
 
 /// The FNV-1a offset basis, the seed of the determinism signature fold.
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1861,11 +1881,23 @@ impl Capture {
     /// Record one serviced call's arguments before its handler runs;
     /// [`Capture::finish_last_call`] fills the return value after.
     #[inline]
-    pub fn record_last_call(&mut self, func_nid: u32, thid: i32, args: [u32; 4], lr: u32) {
+    pub fn record_last_call(
+        &mut self,
+        library_nid: u32,
+        func_nid: u32,
+        thid: i32,
+        frame: u64,
+        args: [u32; 4],
+        lr: u32,
+    ) {
+        self.diag_seq += 1;
         if self.last_calls.len() >= LAST_CALLS_CAP {
             self.last_calls.drain(..LAST_CALLS_CAP / 2);
         }
         self.last_calls.push(CallRecord {
+            seq: self.diag_seq,
+            frame,
+            library_nid,
             func_nid,
             thid,
             args,
@@ -1874,34 +1906,105 @@ impl Capture {
         });
     }
 
+    #[inline]
+    pub fn record_diag_outcome(&mut self, index: usize) {
+        if let Some(n) = self.diag_outcomes.get_mut(index) {
+            *n += 1;
+        }
+    }
+
+    fn note_diag_error(&mut self, record: CallRecord) {
+        let Some(ret) = record.ret else { return };
+        let alloc_like = ret == 0
+            && matches!(
+                record.func_nid,
+                0xB9D5_EBDE // sceKernelAllocMemBlock
+                | 0x86EF_7680 // sceClibMspaceMalloc
+                | 0x3C84_7D57 // sceClibMspaceMemalign
+                | 0x6783_74AD // sceClibMspaceCalloc
+                | 0xB295_EB61 // sceKernelGetTLSAddr
+            );
+        // Vita errors are negative / 0x8.......; -1 is also common.
+        // NULL from an allocation/TLS call is a failure
+        // even though NULL is success elsewhere. Keep every distinct
+        // signature, not merely the recent window.
+        // SCE errors live below the 0x81000000 image base; a high
+        // return at/above it is a successful guest pointer, not an
+        // error. Small negative values (-1 and friends) count too.
+        let sce_error = (0x8000_0000..0x8100_0000).contains(&ret) || ret == u32::MAX;
+        if !sce_error && !alloc_like {
+            return;
+        }
+        let hit = self.diag_last_error.filter(|&i| {
+            self.diag_errors.get(i).is_some_and(|e| {
+                e.first.library_nid == record.library_nid
+                    && e.first.func_nid == record.func_nid
+                    && e.first.ret == record.ret
+            })
+        }).or_else(|| self.diag_errors.iter().position(|e| {
+            e.first.library_nid == record.library_nid
+                && e.first.func_nid == record.func_nid
+                && e.first.ret == record.ret
+        }));
+        if let Some(i) = hit {
+            self.diag_last_error = Some(i);
+            self.diag_errors[i].count += 1;
+            self.diag_errors[i].last = record;
+            return;
+        }
+        if self.diag_errors.len() >= DIAG_ERRORS_CAP {
+            self.diag_error_overflow += 1;
+            return;
+        }
+        self.diag_last_error = Some(self.diag_errors.len());
+        self.diag_errors.push(DiagError {
+            first: record,
+            last: record,
+            count: 1,
+        });
+    }
+
     /// Fill the return value of the most recent [`CallRecord`] for
     /// `func_nid` on `thid`. A handler that parks for a guest call
     /// leaves it `None`: the call has not returned to the guest yet.
     #[inline]
     pub fn finish_last_call(&mut self, func_nid: u32, thid: i32, ret: u32) {
-        if let Some(record) = self
+        let done = if let Some(record) = self
             .last_calls
             .iter_mut()
             .rev()
             .find(|r| r.func_nid == func_nid && r.thid == thid && r.ret.is_none())
         {
             record.ret = Some(ret);
+            Some(*record)
+        } else {
+            None
+        };
+        if let Some(record) = done {
+            self.note_diag_error(record);
         }
     }
 
     /// Fill the return value of `thid`'s most recent unfinished call
     /// from the resume-code channel: a blocked wait's real answer
     /// (timeout, deletion, pattern) arrives there, not in r0 at park
-    /// time, where handlers preset a placeholder.
+    /// time, where handlers preset a placeholder. A signal wake has
+    /// no code and finishes with the preset 0.
     #[inline]
     pub fn finish_resumed_call(&mut self, thid: i32, ret: u32) {
-        if let Some(record) = self
+        let done = if let Some(record) = self
             .last_calls
             .iter_mut()
             .rev()
             .find(|r| r.thid == thid && r.ret.is_none())
         {
             record.ret = Some(ret);
+            Some(*record)
+        } else {
+            None
+        };
+        if let Some(record) = done {
+            self.note_diag_error(record);
         }
     }
 
@@ -1940,8 +2043,8 @@ mod display_frame_tests {
     #[test]
     fn last_calls_ring_keeps_args_and_return_and_stays_bounded() {
         let mut capture = Capture::default();
-        capture.record_last_call(0x1111, 0x40, [1, 2, 3, 4], 0x8100_0001);
-        capture.record_last_call(0x2222, 0x40, [5, 6, 7, 8], 0x8100_0003);
+        capture.record_last_call(0, 0x1111, 0x40, 0, [1, 2, 3, 4], 0x8100_0001);
+        capture.record_last_call(0, 0x2222, 0x40, 0, [5, 6, 7, 8], 0x8100_0003);
         capture.finish_last_call(0x1111, 0x40, 0xdead);
         assert_eq!(capture.last_calls[0].args, [1, 2, 3, 4]);
         assert_eq!(capture.last_calls[0].ret, Some(0xdead));
@@ -1950,13 +2053,32 @@ mod display_frame_tests {
         // guest-call replay pops its record instead of duplicating.
         capture.finish_resumed_call(0x40, 0x8002_0000);
         assert_eq!(capture.last_calls[1].ret, Some(0x8002_0000));
-        capture.record_last_call(0x3333, 0x40, [9; 4], 0x8100_0005);
+        capture.record_last_call(0, 0x3333, 0x40, 0, [9; 4], 0x8100_0005);
         capture.pop_last_call(0x3333, 0x40);
         assert_eq!(capture.last_calls.len(), 2);
         for i in 0..(LAST_CALLS_CAP * 2) {
-            capture.record_last_call(i as u32, 0x40, [0; 4], 0);
+            capture.record_last_call(0, i as u32, 0x40, 0, [0; 4], 0);
         }
         assert!(capture.last_calls.len() <= LAST_CALLS_CAP);
+        // Distinct error signatures survive outside the recent ring;
+        // repeats fold into a count, and overflow is explicit.
+        let mut capture = Capture::default();
+        for _ in 0..3 {
+            capture.record_last_call(1, 0x4444, 0x40, 7, [9; 4], 0x8100_0009);
+            capture.finish_last_call(0x4444, 0x40, 0x8002_0005);
+        }
+        assert_eq!(capture.diag_errors.len(), 1);
+        assert_eq!(capture.diag_errors[0].count, 3);
+        assert_eq!(capture.diag_errors[0].first.frame, 7);
+        for i in 0..(DIAG_ERRORS_CAP + 5) {
+            capture.record_last_call(1, 0x5000 + i as u32, 0x40, 0, [i as u32; 4], 0);
+            capture.finish_last_call(0x5000 + i as u32, 0x40, 0x8000_0001);
+        }
+        capture.record_last_call(1, 0x6000, 0x40, 0, [0; 4], 0);
+        capture.finish_last_call(0x6000, 0x40, 0x81b4_001c);
+        assert_eq!(capture.diag_errors.len(), DIAG_ERRORS_CAP);
+        assert!(capture.diag_errors.iter().all(|e| e.first.func_nid != 0x6000));
+        assert!(capture.diag_error_overflow > 0);
     }
 
     #[test]

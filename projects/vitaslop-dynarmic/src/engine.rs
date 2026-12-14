@@ -44,7 +44,7 @@ use vitaslop_runtime::sched::{FiberEnd, GuestEngine, GuestThread, Stop, ThreadHa
 use vitaslop_runtime::{ImportDispatch, Reentry, SvcOutcome};
 
 use crate::backend::{DEFAULT_CODE_CACHE, DynarmicBackend, JitHandle, Monitor};
-use crate::{CpuBackend, CpuState, Exit, GuestMemory, HintKind, MemFault};
+use crate::{CpuBackend, CpuState, ExceptionKind, Exit, GuestMemory, HintKind, MemFault};
 
 /// Guest address of the return sentinel; outside every Vita mapping.
 const RETURN_ADDR: u32 = 0xFFFF_0000;
@@ -194,6 +194,8 @@ struct Shared<H> {
     import_count: AtomicU64,
     first_run_logged: AtomicBool,
     first_exit_logged: AtomicBool,
+    /// Temporary comprehensive diagnostic exit counters.
+    diag_exits: [AtomicU64; 24],
 }
 
 impl<H> Shared<H> {
@@ -216,6 +218,79 @@ impl<H> Shared<H> {
 
     fn clear_all_caches(&self) {
         self.with_handles(|h| h.clear_cache());
+    }
+
+    fn note_diag_exit(&self, exit: &Exit, svc_kind: Option<TrapKind>) -> u64 {
+        let i = match exit {
+            Exit::Quantum => 0,
+            Exit::CacheInvalidation => 1,
+            Exit::CacheMaintenance { addr: Some(_) } => 2,
+            Exit::CacheMaintenance { addr: None } => 3,
+            Exit::InstructionBarrier => 4,
+            Exit::External => 5,
+            Exit::Hint(HintKind::Preload) => 6,
+            Exit::Hint(HintKind::Yield) => 7,
+            Exit::Hint(HintKind::WaitForInterrupt) => 8,
+            Exit::Hint(HintKind::WaitForEvent) => 9,
+            Exit::Hint(HintKind::SendEvent) => 10,
+            Exit::Hint(HintKind::SendEventLocal) => 11,
+            Exit::Svc { .. } => match svc_kind {
+                Some(TrapKind::Extern) => 12,
+                Some(TrapKind::Redirect) => 13,
+                Some(TrapKind::Return) => 14,
+                None => 15,
+            },
+            Exit::MemoryFault { write: false, .. } => 16,
+            Exit::MemoryFault { write: true, .. } => 17,
+            Exit::NoExecute { .. } => 18,
+            Exit::InterpreterFallback { .. } => 19,
+            Exit::HostError => 20,
+            Exit::Exception {
+                kind: ExceptionKind::Undefined,
+                ..
+            } => 21,
+            Exit::Exception {
+                kind: ExceptionKind::Breakpoint,
+                ..
+            } => 22,
+            Exit::Exception { .. } => 23,
+        };
+        self.diag_exits[i].fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn diag_exit_summary(&self) -> String {
+        const NAMES: [&str; 24] = [
+            "quantum",
+            "cache_inv",
+            "cp15_addr",
+            "cp15_all",
+            "isb",
+            "external",
+            "hint_preload",
+            "hint_yield",
+            "hint_wfi",
+            "hint_wfe",
+            "hint_sev",
+            "hint_sevl",
+            "svc_extern",
+            "svc_redirect",
+            "svc_return",
+            "svc_unknown",
+            "memfault_read",
+            "memfault_write",
+            "noexecute",
+            "interpreter",
+            "host_error",
+            "exc_undefined",
+            "exc_breakpoint",
+            "exc_other",
+        ];
+        NAMES
+            .iter()
+            .zip(&self.diag_exits)
+            .map(|(n, c)| format!("{n}={}", c.load(Ordering::Relaxed)))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// Apply the writes tracked since the last boundary. The common
@@ -618,6 +693,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 import_count: AtomicU64::new(0),
                 first_run_logged: AtomicBool::new(false),
                 first_exit_logged: AtomicBool::new(false),
+                diag_exits: std::array::from_fn(|_| AtomicU64::new(0)),
             }),
         })
     }
@@ -1042,6 +1118,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                 .ticks_used_total()
                 .saturating_sub(start_ticks);
             if used >= shared.quantum_ticks {
+                shared.note_diag_exit(&Exit::Quantum, None);
                 return ThreadStep::Suspended(Stop::Quantum);
             }
             let budget = shared.quantum_ticks - used;
@@ -1091,6 +1168,25 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     backend.ticks_used_total()
                 );
             }
+            {
+                let svc_kind = match &exit {
+                    Exit::Svc { imm } => self.svc_trap(*imm).map(|(k, _)| k),
+                    _ => None,
+                };
+                let n = shared.note_diag_exit(&exit, svc_kind);
+                let rare = matches!(
+                    exit,
+                    Exit::CacheInvalidation
+                        | Exit::CacheMaintenance { .. }
+                        | Exit::InstructionBarrier
+                        | Exit::External
+                        | Exit::Hint(_)
+                );
+                if rare && (n == 1 || n.is_power_of_two()) {
+                    let backend = self.backend.as_ref().expect("backend present");
+                    tracing::warn!(target: "vitaslop::status", "DIAG cpu exit #{n} {exit:?} thid={} pc={:#010x} lr={:#010x} sp={:#010x} thumb={} ticks={}", self.thid, backend.state().pc(), backend.state().regs[14], backend.state().regs[13], backend.state().thumb(), backend.ticks_used_total());
+                }
+            }
             match exit {
                 Exit::Quantum => {
                     return ThreadStep::Suspended(Stop::Quantum);
@@ -1109,6 +1205,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     if ticks == last_ticks {
                         stalled_invalidations += 1;
                         if stalled_invalidations > 64 {
+                            shared.note_diag_exit(&Exit::Quantum, None);
                             return ThreadStep::Suspended(Stop::Quantum);
                         }
                     } else {
@@ -1286,15 +1383,17 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                         Some((index, lr)) => format!("last_import={index}@{lr:#x}"),
                         None => "last_import=none".to_string(),
                     };
-                    return ThreadStep::Finished(FiberEnd::Error(format!(
-                        "dynarmic exit {other:?} at pc {:#x} thumb={} cpsr={:#x} fpscr={:#x} tp={:#x} ticks={} {last_import} {regs}",
-                        state.pc(),
-                        state.thumb(),
-                        state.cpsr,
-                        state.fpscr,
-                        state.tpidruro,
-                        backend.ticks_used_total()
-                    )));
+                    return ThreadStep::Finished(FiberEnd::Error(
+                        format!(
+                            "dynarmic exit {other:?} at pc {:#x} thumb={} cpsr={:#x} fpscr={:#x} tp={:#x} ticks={} {last_import} {regs}",
+                            state.pc(),
+                            state.thumb(),
+                            state.cpsr,
+                            state.fpscr,
+                            state.tpidruro,
+                            backend.ticks_used_total()
+                        ) + &format!(" DIAG exits: {}", shared.diag_exit_summary()),
+                    ));
                 }
             }
         }
@@ -1357,7 +1456,11 @@ impl<H: ImportDispatch> DynarmicThread<H> {
             }
             SvcOutcome::Fatal(msg) => {
                 self.finished = true;
-                Err(FiberEnd::Error(msg))
+                tracing::warn!(target: "vitaslop::status", "DIAG cpu exits at fatal thid={}: {}", self.thid, self.shared.diag_exit_summary());
+                Err(FiberEnd::Error(format!(
+                    "{msg}\nDIAG cpu exits: {}",
+                    self.shared.diag_exit_summary()
+                )))
             }
             SvcOutcome::CallGuest => {
                 let call = {
