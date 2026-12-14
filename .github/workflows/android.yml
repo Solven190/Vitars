@@ -204,4 +204,44 @@ jobs:
         working-directory: android
         env:
           VITARS_KEYSTORE_BASE64: ${{ secrets.VITARS_KEYSTORE_BASE64 }}
-          VITARS_KEYSTORE_PASSWORD: 
+          VITARS_KEYSTORE_PASSWORD: ${{ secrets.VITARS_KEYSTORE_PASSWORD }}
+          VITARS_KEY_ALIAS: ${{ secrets.VITARS_KEY_ALIAS }}
+          VITARS_KEY_PASSWORD: ${{ secrets.VITARS_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -d "$ANDROID_HOME/platforms/android-37.1" ] && [ ! -e "$ANDROID_HOME/platforms/android-37" ]; then
+            ln -s android-37.1 "$ANDROID_HOME/platforms/android-37"
+          fi
+          # The API push may not preserve the wrapper's executable bit.
+          chmod +x gradlew
+          if [ -n "${VITARS_KEYSTORE_BASE64:-}" ]; then
+            echo "$VITARS_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            export VITARS_KEYSTORE_FILE="$RUNNER_TEMP/release.keystore"
+          fi
+          ./gradlew assembleRelease --stacktrace
+
+      # Third-party notices for the linked Dynarmic set ship inside
+      # the APK; the packaged asset must be byte-identical to the
+      # checked-in source asset (and to THIRD_PARTY_NOTICES.md).
+      - name: Verify APK contents
+        run: |
+          set -euo pipefail
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          test -f "$apk"
+          unzip -l "$apk" | grep -F 'lib/arm64-v8a/libvitaslop_android.so'
+          unzip -l "$apk" | grep -F 'assets/THIRD_PARTY_NOTICES.txt'
+          unzip -p "$apk" assets/THIRD_PARTY_NOTICES.txt \
+            > "$RUNNER_TEMP/THIRD_PARTY_NOTICES.txt"
+          cmp android/app/src/main/assets/THIRD_PARTY_NOTICES.txt \
+            "$RUNNER_TEMP/THIRD_PARTY_NOTICES.txt"
+          cmp projects/vitaslop-dynarmic/THIRD_PARTY_NOTICES.md \
+            android/app/src/main/assets/THIRD_PARTY_NOTICES.txt
+
+      - name: Upload release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: vitaslop-android-release
+          path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 30
