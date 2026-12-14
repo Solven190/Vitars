@@ -46,14 +46,19 @@ struct Monitor {
     std::size_t processor_count;
 };
 
-// CP15 thread-ID registers. TPIDRURO is host-set and guest read-only;
-// TPIDRURW is guest read/write. Direct-pointer access compiles to a
-// plain load/store of these fields, so they must stay at stable
-// addresses for the Jit's lifetime (the Shim owns this object).
+// CP15 thread-ID registers. TPIDRURW (c13,c0,2) and TPIDRURO
+// (c13,c0,3) are ONE register here: the host seeds it with the
+// thread's TLS base and guest reads/writes through either spelling
+// see the same value. That is the transpiler's model (both spellings
+// read/write its per-thread pointer), and guest code relies on it:
+// a runtime that writes the pointer through one spelling and reads
+// it back through the other must not observe two registers, one of
+// them zero. Direct-pointer access compiles to a plain load/store
+// of this field, so it must stay at a stable address for the Jit's
+// lifetime (the Shim owns this object).
 class Cp15 final : public Dynarmic::A32::Coprocessor {
 public:
-    std::uint32_t tpidruro = 0;
-    std::uint32_t tpidrurw = 0;
+    std::uint32_t thread_ptr = 0;
     std::uint32_t sink = 0;
     std::uint32_t csselr = 0;
     std::uint32_t contextidr = 0;
@@ -86,8 +91,8 @@ public:
                                                Dynarmic::A32::CoprocReg crm,
                                                unsigned opc2) override {
         if (!two && opc1 == 0 && crn == Dynarmic::A32::CoprocReg::C13 &&
-            crm == Dynarmic::A32::CoprocReg::C0 && opc2 == 2) {
-            return &tpidrurw;
+            crm == Dynarmic::A32::CoprocReg::C0 && (opc2 == 2 || opc2 == 3)) {
+            return &thread_ptr;
         }
         if (!two && opc1 == 0 && crn == Dynarmic::A32::CoprocReg::C0 &&
             crm == Dynarmic::A32::CoprocReg::C0 && opc2 == 0) {
@@ -102,7 +107,7 @@ public:
             if (crm == Dynarmic::A32::CoprocReg::C12 && opc2 == 1) return &pmcntenset;
         }
         // All other CP15 writes (cache ops, barriers, config) are
-        // accepted and ignored; TPIDRURO stays read-only by landing here.
+        // accepted and ignored.
         return &sink;
     }
 
@@ -117,11 +122,8 @@ public:
                                               unsigned opc2) override {
         if (!two && opc1 == 0 && crn == Dynarmic::A32::CoprocReg::C13 &&
             crm == Dynarmic::A32::CoprocReg::C0) {
-            if (opc2 == 3) {
-                return &tpidruro;
-            }
-            if (opc2 == 2) {
-                return &tpidrurw;
+            if (opc2 == 2 || opc2 == 3) {
+                return &thread_ptr;
             }
             if (opc2 == 1) {
                 return &contextidr;
@@ -459,8 +461,10 @@ bool vitars_dynarmic_get_state(void* handle, ShimState* out) {
         std::memcpy(out->ext_regs, shim->jit->ExtRegs().data(), sizeof(out->ext_regs));
         out->cpsr = shim->jit->Cpsr();
         out->fpscr = shim->jit->Fpscr();
-        out->tpidruro = shim->cp15->tpidruro;
-        out->tpidrurw = shim->cp15->tpidrurw;
+        // One register, two state fields: both carry it so a state
+        // round-trip cannot resurrect a split.
+        out->tpidruro = shim->cp15->thread_ptr;
+        out->tpidrurw = shim->cp15->thread_ptr;
         return true;
     } catch (...) {
         return false;
@@ -478,8 +482,10 @@ bool vitars_dynarmic_set_state(void* handle, const ShimState* state) {
         // CPSR.E must stay 0 with always_little_endian; mask it out.
         shim->jit->SetCpsr(state->cpsr & ~(1u << 9));
         shim->jit->SetFpscr(state->fpscr);
-        shim->cp15->tpidruro = state->tpidruro;
-        shim->cp15->tpidrurw = state->tpidrurw;
+        // The engine keeps both fields equal; tpidruro is canonical
+        // and tpidrurw only speaks when no TLS base was seeded.
+        shim->cp15->thread_ptr =
+            state->tpidruro != 0 ? state->tpidruro : state->tpidrurw;
         return true;
     } catch (...) {
         return false;

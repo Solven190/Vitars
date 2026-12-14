@@ -22,9 +22,12 @@ pub struct CpuState {
     pub ext_regs: [u32; 64],
     pub cpsr: u32,
     pub fpscr: u32,
-    /// CP15 TPIDRURO: host-set TLS base, guest read-only.
+    /// CP15 thread pointer (TPIDRURO spelling): host-seeded TLS
+    /// base, guest read/write.
     pub tpidruro: u32,
-    /// CP15 TPIDRURW: guest read/write, zeroed at thread start.
+    /// The same thread pointer (TPIDRURW spelling). The two
+    /// spellings alias one register, as in the transpiler; the
+    /// engine keeps both fields equal.
     pub tpidrurw: u32,
 }
 
@@ -1100,5 +1103,38 @@ mod tests {
             backend.run(&mut mem, 1_000_000),
             Exit::Exception { .. } | Exit::InterpreterFallback { .. }
         ));
+    }
+
+    #[cfg(feature = "dynarmic-link")]
+    #[test]
+    fn backend_thread_pointer_spellings_alias() {
+        use super::backend::{DEFAULT_CODE_CACHE, DynarmicBackend, Monitor};
+        let monitor = Monitor::new(2).unwrap();
+        let mut backend = DynarmicBackend::new(&monitor, DEFAULT_CODE_CACHE).unwrap();
+        let mut mem = Mem(vec![0u8; 0x2000]);
+        // mrc r1, TPIDRURW; add r3, r1, #0x100; mcr TPIDRURO, r3;
+        // mrc r4, TPIDRURW; mcr TPIDRURW, r1; mrc r5, TPIDRURO; svc
+        mem.write32(0x00, 0xEE1D_1F50).unwrap();
+        mem.write32(0x04, 0xE281_3C01).unwrap();
+        mem.write32(0x08, 0xEE0D_3F70).unwrap();
+        mem.write32(0x0C, 0xEE1D_4F50).unwrap();
+        mem.write32(0x10, 0xEE0D_1F50).unwrap();
+        mem.write32(0x14, 0xEE1D_5F70).unwrap();
+        mem.write32(0x18, 0xEF00_0000).unwrap();
+        backend.state_mut().tpidruro = 0xABCD_E000;
+        backend.state_mut().tpidrurw = 0xABCD_E000;
+        assert_eq!(backend.run(&mut mem, 1_000_000), Exit::Svc { imm: 0 });
+        let state = backend.state();
+        assert_eq!(state.regs[1], 0xABCD_E000, "TPIDRURW reads the seeded base");
+        assert_eq!(
+            state.regs[4], 0xABCD_E100,
+            "TPIDRURO write seen via TPIDRURW"
+        );
+        assert_eq!(
+            state.regs[5], 0xABCD_E000,
+            "TPIDRURW write seen via TPIDRURO"
+        );
+        assert_eq!(state.tpidruro, 0xABCD_E000);
+        assert_eq!(state.tpidrurw, state.tpidruro, "state fields stay equal");
     }
 }

@@ -108,7 +108,9 @@ model in places; every divergence must be listed, none silent.
   enables read back 0, ASIMD FP can leak cumulative bits, and
   FPSID/FPEXC/MVFR read as undefined. CP15 ID/cache/PMU registers
   are shim-provided; cache maintenance is a no-op in the flat
-  checked-memory model.
+  checked-memory model. TPIDRURW and TPIDRURO alias one
+  host-seeded, guest-writable thread pointer, as in the
+  transpiler.
 - Hint instructions exit per execution (PLD included); WFI/WFE/
   YIELD suspend as quantum. Guest stores to code without ISB and
   host dispatch writes can leave stale blocks until ISB/write_mem

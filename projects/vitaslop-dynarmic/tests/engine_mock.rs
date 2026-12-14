@@ -368,25 +368,27 @@ fn main_seq_return_and_thread_exit_advance() {
     let mut code = vec![0u8; 0x400];
     // TLS init image at BASE+0x200.
     arm(&mut code, 0x200, 0x1111_2222);
-    // Entry 1 (BASE): set r4, bump TLS word, set TPIDRURW, record,
-    // return 11 (discarded).
+    // Entry 1 (BASE): set r4, bump TLS word, move the thread
+    // pointer through TPIDRURW, record, return 11 (discarded).
     arm(&mut code, 0x00, 0xE92D_4000); // push {lr}
     arm(&mut code, 0x04, 0xE3A0_405A); // mov r4, #0x5a
     arm(&mut code, 0x08, 0xEE1D_5F70); // mrc p15, 0, r5, c13, c0, 3 (TP)
     arm(&mut code, 0x0C, 0xE595_6000); // ldr r6, [r5]
     arm(&mut code, 0x10, 0xE286_6001); // add r6, r6, #1
     arm(&mut code, 0x14, 0xE585_6000); // str r6, [r5]
-    arm(&mut code, 0x18, 0xE3A0_0077); // mov r0, #0x77
+    arm(&mut code, 0x18, 0xE285_0004); // add r0, r5, #4
     arm(&mut code, 0x1C, 0xEE0D_0F50); // mcr p15, 0, r0, c13, c0, 2 (TPIDRURW)
     arm(&mut code, 0x20, 0xE3A0_0000); // mov r0, #0
     arm(&mut code, 0x24, bl(BASE + 0x24, STUB)); // import 0: record
     arm(&mut code, 0x28, 0xE3A0_000B); // mov r0, #11
     arm(&mut code, 0x2C, 0xE8BD_8000); // pop {pc}
     // Entry 2 (BASE+0x40): re-read TP/TLS/TPIDRURW, record, then
-    // ThreadExit (import 4) advances to the last entry.
+    // ThreadExit (import 4) advances to the last entry. The two
+    // spellings alias, so TPIDRURO reads entry 1's moved pointer
+    // and the bumped TLS word is at TP-4.
     arm(&mut code, 0x40, 0xE92D_4000); // push {lr}
     arm(&mut code, 0x44, 0xEE1D_5F70); // mrc TP -> r5
-    arm(&mut code, 0x48, 0xE595_6000); // ldr r6, [r5]
+    arm(&mut code, 0x48, 0xE515_6004); // ldr r6, [r5, #-4]
     arm(&mut code, 0x4C, 0xEE1D_7F50); // mrc TPIDRURW -> r7
     arm(&mut code, 0x50, bl(BASE + 0x50, STUB)); // import 0: record
     arm(&mut code, 0x54, bl(BASE + 0x54, STUB + 16)); // import 4: ThreadExit
@@ -454,12 +456,16 @@ fn main_seq_return_and_thread_exit_advance() {
     assert_eq!(e1.r6, 0x1111_2223, "TLS init image seeded, then bumped");
     assert_eq!(e2.args, [0; 4], "args zeroed again on entry 2");
     assert_eq!(e2.r4, 0x5A, "registers preserved across entries");
-    assert_eq!(e2.r5, TLS_BASE, "TP preserved across entries");
+    assert_eq!(
+        e2.r5,
+        TLS_BASE + 4,
+        "TPIDRURW write preserved and read back via TPIDRURO"
+    );
     assert_eq!(
         e2.r6, 0x1111_2223,
         "TLS not re-seeded: entry 1's write survives"
     );
-    assert_eq!(e2.r7, 0x77, "TPIDRURW preserved across entries");
+    assert_eq!(e2.r7, TLS_BASE + 4, "TPIDRURW aliases TPIDRURO");
     assert_eq!(e2.vfp0, 0xABCD_0001, "VFP preserved across entries");
     assert_eq!(exit.index, 4, "entry 2 ended via ThreadExit");
     assert_eq!(e3.args, [0xA0, 0xA1, 0xA2, 0xA3], "args only on last");

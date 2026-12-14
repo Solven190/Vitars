@@ -164,28 +164,37 @@ int main() {
         vitars_dynarmic_destroy(jit);
     }
 
-    // Program 2: TLS via CP15.
-    // mrc p15,0,r1,c13,c0,2 ; mcr p15,0,r1,c13,c0,3 ; mrc p15,0,r2,c13,c0,3 ; svc #1
+    // Program 2: TLS via CP15. TPIDRURW (c13,c0,2) and TPIDRURO
+    // (c13,c0,3) alias one thread pointer: the seeded base reads
+    // back through either spelling and a write through one is seen
+    // through the other.
     {
         Mem mem;
-        mem.Put32(0x0000, 0xEE1D1F70u);  // mrc p15, 0, r1, c13, c0, 3 (TPIDRURO)
-        mem.Put32(0x0004, 0xEE0D1F50u);  // mcr p15, 0, r1, c13, c0, 2 (TPIDRURW)
-        mem.Put32(0x0008, 0xEE1D2F50u);  // mrc p15, 0, r2, c13, c0, 2 (TPIDRURW)
-        mem.Put32(0x000C, 0xEF000001u);  // svc #1
+        mem.Put32(0x0000, 0xEE1D1F50u);  // mrc p15, 0, r1, c13, c0, 2 (TPIDRURW)
+        mem.Put32(0x0004, 0xE2813C01u);  // add r3, r1, #0x100
+        mem.Put32(0x0008, 0xEE0D3F70u);  // mcr p15, 0, r3, c13, c0, 3 (TPIDRURO)
+        mem.Put32(0x000C, 0xEE1D4F50u);  // mrc p15, 0, r4, c13, c0, 2 (TPIDRURW)
+        mem.Put32(0x0010, 0xEE0D1F50u);  // mcr p15, 0, r1, c13, c0, 2 (TPIDRURW)
+        mem.Put32(0x0014, 0xEE1D5F70u);  // mrc p15, 0, r5, c13, c0, 3 (TPIDRURO)
+        mem.Put32(0x0018, 0xEF000001u);  // svc #1
         mem.ticks_remaining = 1000000;
         auto cb = CallbacksFor(mem);
         void* jit = vitars_dynarmic_create(&cb, monitor, 1, 8u << 20);
         VitarsDynarmicState st{};
         st.cpsr = 0x10;
         st.tpidruro = 0xABCDE000u;
+        st.tpidrurw = 0xABCDE000u;
         vitars_dynarmic_set_state(jit, &st);
         const std::uint32_t halt = vitars_dynarmic_run(jit);
         vitars_dynarmic_get_state(jit, &st);
-        std::printf("tls halt=0x%x r1=0x%x r2=0x%x tpidrurw=0x%x exc=%u@0x%x\n", halt,
-                    st.regs[1], st.regs[2], st.tpidrurw, mem.exception_kind, mem.exception_pc);
-        Check(st.regs[1] == 0xABCDE000u, "tpidruro read");
-        Check(st.regs[2] == 0xABCDE000u, "tpidrurw write+read");
-        Check(st.tpidrurw == 0xABCDE000u, "tpidrurw state");
+        std::printf("tls halt=0x%x r1=0x%x r4=0x%x r5=0x%x tpidrurw=0x%x exc=%u@0x%x\n", halt,
+                    st.regs[1], st.regs[4], st.regs[5], st.tpidrurw, mem.exception_kind,
+                    mem.exception_pc);
+        Check(st.regs[1] == 0xABCDE000u, "tpidrurw reads seeded base");
+        Check(st.regs[4] == 0xABCDE100u, "tpidruro write seen via tpidrurw");
+        Check(st.regs[5] == 0xABCDE000u, "tpidrurw write seen via tpidruro");
+        Check(st.tpidruro == 0xABCDE000u && st.tpidrurw == st.tpidruro,
+              "thread pointer state fields equal");
         vitars_dynarmic_destroy(jit);
     }
 

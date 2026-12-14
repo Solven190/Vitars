@@ -456,7 +456,11 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
             host.set_current_thread(thid);
             host.thread_tls_base(thid)
         };
+        // One thread pointer behind both CP15 spellings (see the
+        // shim): seed both state fields so no path can observe a
+        // split register.
         backend.state_mut().tpidruro = tls_base;
+        backend.state_mut().tpidrurw = tls_base;
         if init_len > 0 && tls_base != 0 {
             let mut mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
             let base = self.shared.base;
@@ -504,6 +508,9 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
             pending_entries: rest.iter().rev().copied().collect(),
             seq_args: args,
             stack_top,
+            seeded_tp: tls_base,
+            tp_change_logged: false,
+            last_import: None,
         })
     }
 }
@@ -554,6 +561,14 @@ pub struct DynarmicThread<H> {
     /// Fresh stack top each sequence entry (and EXIT handler)
     /// starts from.
     stack_top: u32,
+    /// Thread pointer the host seeded at spawn. A guest write to
+    /// TPIDRURW/TPIDRURO moves it; the first move is logged once so
+    /// a run shows whether the title manages its own TLS pointer.
+    seeded_tp: u32,
+    tp_change_logged: bool,
+    /// Last import dispatched on this thread, `(index, lr)`, named
+    /// in a fault report so the death can be tied to a service.
+    last_import: Option<(u32, u32)>,
 }
 
 struct CallFrame {
@@ -598,6 +613,20 @@ impl<H: ImportDispatch> DynarmicThread<H> {
     ) -> Result<SvcOutcome, FiberEnd> {
         let backend = self.backend.as_mut().expect("backend present");
         let mut regs = backend.state().regs;
+        self.last_import = Some((index, regs[14]));
+        let tp = backend.state().tpidruro;
+        if tp != self.seeded_tp && !self.tp_change_logged {
+            self.tp_change_logged = true;
+            tracing::info!(
+                target: "vitaslop::status",
+                "dynarmic: guest moved thread pointer thid={} {:#x} -> {:#x} pc={:#x} lr={:#x}",
+                self.thid,
+                self.seeded_tp,
+                tp,
+                regs[15],
+                regs[14]
+            );
+        }
         // Before dispatch, so the breadcrumb survives a death inside
         // the host call. The seam carries only the dense index; the
         // import name lives in the host's dispatch table.
@@ -872,12 +901,27 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                 }
                 other => {
                     self.finished = true;
-                    let state = self.backend.as_ref().expect("backend present").state();
+                    let backend = self.backend.as_ref().expect("backend present");
+                    let state = backend.state();
+                    let regs = state
+                        .regs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| format!("r{i}={v:#x}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let last_import = match self.last_import {
+                        Some((index, lr)) => format!("last_import={index}@{lr:#x}"),
+                        None => "last_import=none".to_string(),
+                    };
                     return ThreadStep::Finished(FiberEnd::Error(format!(
-                        "dynarmic exit {other:?} at pc {:#x} r12={:#x} lr={:#x}",
+                        "dynarmic exit {other:?} at pc {:#x} thumb={} cpsr={:#x} fpscr={:#x} tp={:#x} ticks={} {last_import} {regs}",
                         state.pc(),
-                        state.regs[12],
-                        state.regs[14]
+                        state.thumb(),
+                        state.cpsr,
+                        state.fpscr,
+                        state.tpidruro,
+                        backend.ticks_used_total()
                     )));
                 }
             }
