@@ -19,6 +19,21 @@
 //! through lr. Entry return uses a sentinel address outside guest
 //! memory with the same dual-mode trap, so `mov pc, lr` in Thumb
 //! returns just like `bx lr` / `pop {pc}`.
+//!
+//! Memory coherence matches the old engine as far as a JIT cache
+//! allows. The exclusive monitor is cleared at every resume start
+//! (the old engine's per-resume `CLREX`), so a load-exclusive record
+//! never survives a context switch. Writes that touch a page code
+//! has been fetched from -- guest stores, and host writes through
+//! the dispatch memory -- are tracked as coalesced ranges and the
+//! compiled blocks covering them are invalidated on every thread
+//! before execution next resumes; CP15 I-cache maintenance and ISB
+//! invalidate and continue inside the resume. A guest that patches
+//! code and branches to it with no boundary in between, or with
+//! cache maintenance but no following ISB, can still reach the
+//! stale block for the rest of that run, as it could on hardware
+//! without the full maintenance sequence; the old engine never saw
+//! such a patch at all.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -90,11 +105,83 @@ pub const DEFAULT_QUANTUM_TICKS: u64 = 506_586;
 /// seconds, bounded so a healthy run stays quiet.
 const BREADCRUMB_LIMIT: u64 = 8;
 
+/// Guest page size for the code-page map. A write only needs
+/// compiled-code invalidation if it touches a page code has been
+/// fetched from; every other store (the overwhelming majority)
+/// costs one bitmap test and records nothing.
+const CODE_PAGE_BYTES: usize = 4096;
+/// Cap on tracked dirty ranges between boundaries. Past it the
+/// whole code cache is dropped instead: bounded bookkeeping, and a
+/// guest scattering stores over that many code ranges has made
+/// range invalidation the expensive option anyway.
+const MAX_DIRTY_RANGES: usize = 512;
+
+/// Coalesced `[start, end)` guest ranges written since the last
+/// boundary, restricted to code pages by the caller.
+#[derive(Default)]
+struct DirtyRanges {
+    ranges: Vec<(u32, u32)>,
+    overflow: bool,
+}
+
+impl DirtyRanges {
+    fn record(&mut self, addr: u32, len: usize) {
+        if self.overflow || len == 0 {
+            return;
+        }
+        let start = addr;
+        let end = addr.saturating_add(len.min(u32::MAX as usize) as u32);
+        // Stores cluster: merge with the last range when they touch
+        // or overlap in either direction (ascending copies, stack
+        // pushes), which keeps sequential patching at one range.
+        if let Some(last) = self.ranges.last_mut()
+            && start <= last.1
+            && end >= last.0
+        {
+            last.0 = last.0.min(start);
+            last.1 = last.1.max(end);
+            return;
+        }
+        if self.ranges.len() >= MAX_DIRTY_RANGES {
+            self.overflow = true;
+            self.ranges.clear();
+            return;
+        }
+        self.ranges.push((start, end));
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.overflow && self.ranges.is_empty()
+    }
+}
+
+/// Does `[addr, addr + len)` touch a page marked in `code_pages`
+/// (one bit per `CODE_PAGE_BYTES` page of the guest region)?
+fn touches_code_page(code_pages: &[AtomicU64], base: u32, addr: u32, len: usize) -> bool {
+    let Some(off) = addr.checked_sub(base).map(|o| o as usize) else {
+        return false;
+    };
+    if len == 0 || off >= code_pages.len() * 64 * CODE_PAGE_BYTES {
+        return false;
+    }
+    let first = off / CODE_PAGE_BYTES;
+    let last = (off + len - 1) / CODE_PAGE_BYTES;
+    (first..=last).any(|page| {
+        code_pages
+            .get(page / 64)
+            .is_some_and(|word| word.load(Ordering::Relaxed) >> (page % 64) & 1 != 0)
+    })
+}
+
 struct Shared<H> {
     host: Arc<Mutex<H>>,
     mem: Mutex<Vec<u8>>,
     base: u32,
     mem_len: usize,
+    /// Pages code has been fetched from, one bit per page. Marked
+    /// on fetch, never cleared: a page that once held code may hold
+    /// compiled blocks on some thread until they are invalidated.
+    code_pages: Vec<AtomicU64>,
     externs: HashMap<u32, u32>,
     redirects: HashMap<u32, (u32, bool)>,
     thumb_entries: bool,
@@ -109,6 +196,46 @@ struct Shared<H> {
     first_exit_logged: AtomicBool,
 }
 
+impl<H> Shared<H> {
+    fn with_handles(&self, apply: impl Fn(&JitHandle)) {
+        let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        handles.retain(|h| h.is_alive());
+        for handle in handles.iter() {
+            apply(handle);
+        }
+    }
+
+    /// Invalidate compiled code covering `[addr, addr + len)` on
+    /// every thread. Queued by Dynarmic and performed before that
+    /// thread next runs, so calling this between runs is exact.
+    fn invalidate_range(&self, addr: u32, len: usize) {
+        if len > 0 {
+            self.with_handles(|h| h.invalidate(addr, len));
+        }
+    }
+
+    fn clear_all_caches(&self) {
+        self.with_handles(|h| h.clear_cache());
+    }
+
+    /// Apply the writes tracked since the last boundary. The common
+    /// case (no code page touched) takes no lock at all.
+    fn invalidate_dirty(&self, dirty: DirtyRanges) {
+        if dirty.is_empty() {
+            return;
+        }
+        if dirty.overflow {
+            self.clear_all_caches();
+            return;
+        }
+        self.with_handles(|h| {
+            for &(start, end) in &dirty.ranges {
+                h.invalidate(start, (end - start) as usize);
+            }
+        });
+    }
+}
+
 /// Guest memory view handed to the backend for one resume. Holds the
 /// shared-memory lock for the whole resume, upholding the
 /// scheduler's one-guest-at-a-time invariant.
@@ -117,6 +244,10 @@ struct MemView<'a> {
     base: u32,
     externs: &'a HashMap<u32, u32>,
     redirects: &'a HashMap<u32, (u32, bool)>,
+    code_pages: &'a [AtomicU64],
+    /// Writes to code pages this run; invalidated by the caller
+    /// when the run returns, before anything executes again.
+    dirty: DirtyRanges,
 }
 
 impl MemView<'_> {
@@ -126,7 +257,59 @@ impl MemView<'_> {
     }
     fn slice_mut(&mut self, addr: u32, len: usize) -> Result<&mut [u8], MemFault> {
         let off = addr.checked_sub(self.base).ok_or(MemFault)? as usize;
-        self.bytes.get_mut(off..off + len).ok_or(MemFault)
+        let slice = self.bytes.get_mut(off..off + len).ok_or(MemFault)?;
+        if touches_code_page(self.code_pages, self.base, addr, len) {
+            self.dirty.record(addr, len);
+        }
+        Ok(slice)
+    }
+}
+
+/// Host dispatch memory: `SliceMemory` plus the same code-page
+/// write tracking guest stores get, so a service that patches code
+/// (module load, JIT flush helpers, save-state restore) cannot
+/// leave stale compiled blocks behind. Every other operation is
+/// `SliceMemory`'s own, defaults included.
+struct HostMem<'a> {
+    inner: SliceMemory<'a>,
+    base: u32,
+    code_pages: &'a [AtomicU64],
+    dirty: DirtyRanges,
+}
+
+impl<'a> HostMem<'a> {
+    fn new(bytes: &'a mut [u8], base: u32, code_pages: &'a [AtomicU64]) -> Self {
+        Self {
+            inner: SliceMemory(bytes),
+            base,
+            code_pages,
+            dirty: DirtyRanges::default(),
+        }
+    }
+}
+
+impl RuntimeMemory for HostMem<'_> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+    fn read(&self, off: usize, buf: &mut [u8]) {
+        self.inner.read(off, buf);
+    }
+    fn write(&mut self, off: usize, bytes: &[u8]) {
+        self.inner.write(off, bytes);
+        if let Some(addr) = (off as u64)
+            .checked_add(self.base as u64)
+            .and_then(|a| u32::try_from(a).ok())
+            && touches_code_page(self.code_pages, self.base, addr, bytes.len())
+        {
+            self.dirty.record(addr, bytes.len());
+        }
+    }
+    fn borrow(&self, off: usize, len: usize) -> Option<&[u8]> {
+        self.inner.borrow(off, len)
+    }
+    fn stamp_dirty_pages(&self, off: usize, len: usize) {
+        self.inner.stamp_dirty_pages(off, len);
     }
 }
 
@@ -161,6 +344,11 @@ macro_rules! mem_impl {
             Ok(())
         }
         fn read_code32(&mut self, a: u32) -> Option<u32> {
+            if let Some(off) = a.checked_sub(self.base).map(|o| o as usize)
+                && let Some(word) = self.code_pages.get(off / CODE_PAGE_BYTES / 64)
+            {
+                word.fetch_or(1u64 << (off / CODE_PAGE_BYTES % 64), Ordering::Relaxed);
+            }
             if a == RETURN_ADDR {
                 return Some(TrapKind::Return.word());
             }
@@ -311,15 +499,7 @@ impl<H> DynarmicEngine<H> {
                 return;
             }
         }
-        for handle in self
-            .shared
-            .handles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-        {
-            handle.invalidate(addr, bytes.len());
-        }
+        self.shared.invalidate_range(addr, bytes.len());
     }
 
     /// Guest word at `addr`, or `None` when out of bounds or guest
@@ -419,10 +599,12 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
         let monitor = Monitor::new(max_threads)?;
         let mut mem = vec![0u8; mem_bytes as usize];
         mem[..code.len()].copy_from_slice(code);
+        let code_page_words = mem.len().div_ceil(CODE_PAGE_BYTES).div_ceil(64);
         Some(Self {
             shared: Arc::new(Shared {
                 host,
                 mem_len: mem.len(),
+                code_pages: (0..code_page_words).map(|_| AtomicU64::new(0)).collect(),
                 mem: Mutex::new(mem),
                 base,
                 externs: extern_map,
@@ -550,6 +732,10 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 && dst.checked_add(len).is_some_and(|end| end <= mem.len())
             {
                 mem.copy_within(src..src + len, dst);
+                drop(mem);
+                // Host write like any other: no thread may keep
+                // compiled blocks over the copied bytes.
+                self.shared.invalidate_range(tls_base, len);
             }
         }
         {
@@ -712,7 +898,7 @@ impl<H: ImportDispatch> DynarmicThread<H> {
         // the host call. The seam carries only the dense index; the
         // import name lives in the host's dispatch table.
         let imports = self.shared.import_count.fetch_add(1, Ordering::Relaxed) + 1;
-        if imports <= BREADCRUMB_LIMIT || (imports <= 65_536 && imports % 4096 == 0) {
+        if imports <= BREADCRUMB_LIMIT || (imports <= 65_536 && imports.is_multiple_of(4096)) {
             tracing::info!(
                 target: "vitaslop::status",
                 "dynarmic: import dispatch #{imports} index={index} thid={} pc={:#x} lr={:#x} r0={:#x}",
@@ -727,8 +913,12 @@ impl<H: ImportDispatch> DynarmicThread<H> {
         let outcome = {
             let mut host = self.shared.host.lock().unwrap_or_else(|e| e.into_inner());
             host.set_current_thread(self.thid);
-            let mut slice = SliceMemory(mem_bytes);
-            host.dispatch(index, &mut regs, &mut vfp, &mut slice, self.shared.base)
+            let mut slice = HostMem::new(mem_bytes, self.shared.base, &self.shared.code_pages);
+            let outcome = host.dispatch(index, &mut regs, &mut vfp, &mut slice, self.shared.base);
+            // Before the guest runs again: blocks covering anything
+            // the service wrote into a code page are stale.
+            self.shared.invalidate_dirty(slice.dirty);
+            outcome
         };
         let state = backend.state_mut();
         state.regs = regs;
@@ -806,6 +996,14 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
         if self.finished || self.backend.is_none() {
             return ThreadStep::Finished(FiberEnd::Returned(0));
         }
+        // Context switch: drop any load-exclusive record, exactly
+        // as the old engine's per-resume monitor clear. Exits inside
+        // the resume (imports, guest calls, hints that continue) do
+        // not clear it; only the scheduler boundary does.
+        self.backend
+            .as_mut()
+            .expect("backend present")
+            .clear_exclusive();
         let shared = self.shared.clone();
         let mut mem_guard = shared.mem.lock().unwrap_or_else(|e| e.into_inner());
         if self.pending_resume_code {
@@ -830,6 +1028,12 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
             .as_ref()
             .expect("backend present")
             .ticks_used_total();
+        // Consecutive cache-invalidation exits that retired no
+        // ticks (an external writer invalidating in a flood): cap
+        // them so the resume still suspends and the scheduler, not
+        // the invalidator, decides what runs next.
+        let mut stalled_invalidations = 0u32;
+        let mut last_ticks = start_ticks;
         loop {
             let used = self
                 .backend
@@ -861,11 +1065,19 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     base: shared.base,
                     externs: &shared.externs,
                     redirects: &shared.redirects,
+                    code_pages: &shared.code_pages,
+                    dirty: DirtyRanges::default(),
                 };
-                self.backend
+                let exit = self
+                    .backend
                     .as_mut()
                     .expect("backend present")
-                    .run(&mut view, budget)
+                    .run(&mut view, budget);
+                // Guest stores into code pages this run: drop the
+                // stale blocks on every thread before the exit is
+                // handled and anything executes again.
+                shared.invalidate_dirty(view.dirty);
+                exit
             };
             if !shared.first_exit_logged.load(Ordering::Relaxed)
                 && !shared.first_exit_logged.swap(true, Ordering::Relaxed)
@@ -880,8 +1092,40 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                 );
             }
             match exit {
-                Exit::Quantum | Exit::CacheInvalidation => {
+                Exit::Quantum => {
                     return ThreadStep::Suspended(Stop::Quantum);
+                }
+                Exit::CacheInvalidation => {
+                    // An external invalidation interrupted the run;
+                    // Dynarmic has already performed it. Continue
+                    // inside the resume (the quantum still bounds
+                    // it) unless invalidations arrive with no guest
+                    // progress between them.
+                    let ticks = self
+                        .backend
+                        .as_ref()
+                        .expect("backend present")
+                        .ticks_used_total();
+                    if ticks == last_ticks {
+                        stalled_invalidations += 1;
+                        if stalled_invalidations > 64 {
+                            return ThreadStep::Suspended(Stop::Quantum);
+                        }
+                    } else {
+                        stalled_invalidations = 0;
+                        last_ticks = ticks;
+                    }
+                }
+                Exit::CacheMaintenance { addr } => {
+                    // CP15 I-cache maintenance: broadcast, like
+                    // hardware inner-shareable maintenance, then
+                    // keep running inside this resume.
+                    match addr {
+                        Some(addr) => {
+                            shared.invalidate_range(addr & !31, 32);
+                        }
+                        None => shared.clear_all_caches(),
+                    }
                 }
                 Exit::Hint(HintKind::Preload) => continue,
                 Exit::Hint(HintKind::Yield)
@@ -891,14 +1135,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                 }
                 Exit::Hint(_) => continue,
                 Exit::InstructionBarrier => {
-                    for handle in shared
-                        .handles
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .iter()
-                    {
-                        handle.clear_cache();
-                    }
+                    shared.clear_all_caches();
                 }
                 Exit::External => {
                     self.backend
@@ -975,8 +1212,13 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                         let mut regs = saved.regs;
                         regs[13] = self.stack_top;
                         {
-                            let mut slice = SliceMemory(&mut mem_guard);
+                            let mut slice = HostMem::new(
+                                &mut mem_guard,
+                                self.shared.base,
+                                &self.shared.code_pages,
+                            );
                             call.seed(&mut regs, &mut slice, self.shared.base);
+                            self.shared.invalidate_dirty(slice.dirty);
                         }
                         regs[14] = RETURN_ADDR;
                         regs[15] = call.entry & !1;
@@ -1132,8 +1374,10 @@ impl<H: ImportDispatch> DynarmicThread<H> {
                 let saved = backend.state().clone();
                 let mut regs = saved.regs;
                 {
-                    let mut slice = SliceMemory(mem_bytes);
+                    let mut slice =
+                        HostMem::new(mem_bytes, self.shared.base, &self.shared.code_pages);
                     call.seed(&mut regs, &mut slice, self.shared.base);
+                    self.shared.invalidate_dirty(slice.dirty);
                 }
                 regs[14] = RETURN_ADDR;
                 regs[15] = call.entry & !1;
@@ -1160,3 +1404,55 @@ impl<H: ImportDispatch> DynarmicThread<H> {
 // scope for dispatch signatures.
 #[allow(dead_code)]
 fn _runtime_memory(_: &dyn RuntimeMemory) {}
+
+#[cfg(test)]
+mod coherence_tests {
+    use super::*;
+
+    #[test]
+    fn dirty_ranges_coalesce_and_cap() {
+        let mut dirty = DirtyRanges::default();
+        dirty.record(0x1000, 4);
+        dirty.record(0x1004, 4); // adjacent ascending
+        dirty.record(0x0FFC, 4); // adjacent descending
+        dirty.record(0x1002, 2); // contained
+        assert_eq!(dirty.ranges, vec![(0x0FFC, 0x1008)]);
+        dirty.record(0x2000, 4); // disjoint
+        assert_eq!(dirty.ranges.len(), 2);
+        assert!(!dirty.is_empty());
+
+        let mut dirty = DirtyRanges::default();
+        for i in 0..MAX_DIRTY_RANGES as u32 {
+            dirty.record(i * 0x1000, 4);
+        }
+        assert!(!dirty.overflow);
+        dirty.record(0xFFFF_0000, 4);
+        assert!(dirty.overflow, "past the cap, drop the whole cache");
+        assert!(dirty.ranges.is_empty());
+        assert!(!dirty.is_empty());
+    }
+
+    #[test]
+    fn code_page_filter_is_exact() {
+        let base = 0x1_0000;
+        let pages: Vec<AtomicU64> = (0..4).map(|_| AtomicU64::new(0)).collect();
+        // Mark page 1 (base + 4096) as fetched code.
+        pages[0].store(1 << 1, Ordering::Relaxed);
+        assert!(touches_code_page(&pages, base, base + 0x1000, 4));
+        assert!(
+            touches_code_page(&pages, base, base + 0x0FFE, 4),
+            "straddle in"
+        );
+        assert!(
+            touches_code_page(&pages, base, base + 0x1FFE, 4),
+            "straddle out"
+        );
+        assert!(!touches_code_page(&pages, base, base, 4));
+        assert!(!touches_code_page(&pages, base, base + 0x2000, 4));
+        assert!(
+            !touches_code_page(&pages, base, base - 4, 4),
+            "below region"
+        );
+        assert!(!touches_code_page(&pages, base, base + 0x1000, 0), "empty");
+    }
+}

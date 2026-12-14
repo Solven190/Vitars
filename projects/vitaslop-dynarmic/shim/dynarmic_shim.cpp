@@ -58,6 +58,11 @@ struct Monitor {
 // lifetime (the Shim owns this object).
 class Cp15 final : public Dynarmic::A32::Coprocessor {
 public:
+    // Set by the Shim once the Jit exists, like RustCallbacks::jit:
+    // cache maintenance invalidates this Jit's compiled code and
+    // records the op in Rust for broadcast to other threads.
+    Callbacks cb{};
+    Dynarmic::A32::Jit* jit = nullptr;
     std::uint32_t thread_ptr = 0;
     std::uint32_t sink = 0;
     std::uint32_t csselr = 0;
@@ -69,6 +74,30 @@ public:
 
 private:
     static std::uint64_t Noop(void*, std::uint32_t, std::uint32_t) { return 0; }
+    // Invalidate this Jit's cache directly and record the op in
+    // Rust for broadcast to the other threads. A coprocessor
+    // callback does not end the compiled block, so the run may
+    // execute a few more already-fetched instructions (an SVC
+    // among them) before the halt bit stops it at the block
+    // boundary; recording this as the run's exit would lose that
+    // SVC. Queued invalidation is performed when Run returns, and
+    // the recorded-exit path in Rust stays exact.
+    static std::uint64_t InvalidateAll(void* user, std::uint32_t, std::uint32_t) {
+        auto* self = static_cast<Cp15*>(user);
+        self->cb.cache_maintenance(self->cb.user, 0, true);
+        if (self->jit != nullptr) {
+            self->jit->ClearCache();
+        }
+        return 0;
+    }
+    static std::uint64_t InvalidateByAddr(void* user, std::uint32_t addr, std::uint32_t) {
+        auto* self = static_cast<Cp15*>(user);
+        self->cb.cache_maintenance(self->cb.user, addr, false);
+        if (self->jit != nullptr) {
+            self->jit->InvalidateCacheRange(addr & ~31u, 32);
+        }
+        return 0;
+    }
     static std::uint64_t ReadCounter(void* user, std::uint32_t, std::uint32_t) {
         auto* self = static_cast<Cp15*>(user);
         self->pmccntr += 1024;
@@ -106,7 +135,36 @@ public:
             if (crm == Dynarmic::A32::CoprocReg::C12 && opc2 == 0) return &pmcr;
             if (crm == Dynarmic::A32::CoprocReg::C12 && opc2 == 1) return &pmcntenset;
         }
-        // All other CP15 writes (cache ops, barriers, config) are
+        // I-cache maintenance (c7, c5, plus the inner-shareable
+        // whole-cache forms in c7, c1): the guest is telling every
+        // core that code bytes changed, so compiled blocks covering
+        // them are stale; a direct-pointer sink would silently keep
+        // executing the old code. D-cache and barrier
+        // forms (c7, c6/c10/c14) do not affect instruction fetch in
+        // the unified checked-memory model and stay ignored below.
+        if (!two && opc1 == 0 && crn == Dynarmic::A32::CoprocReg::C7 &&
+            (crm == Dynarmic::A32::CoprocReg::C5 ||
+             crm == Dynarmic::A32::CoprocReg::C1)) {
+            // Whole cache: c7, c5, 0 ICIALLU, 6 BPIALL and the
+            // inner-shareable c7, c1, 0 ICIALLUIS, 6 BPIALLIS.
+            // c7, c5, 4 CP15ISB is only a local barrier, but the
+            // whole-cache drop is stronger and keeps one path.
+            // By address: c7, c5, 1 ICIMVAU, 7 BPIMVA, the line
+            // containing Rt.
+            const bool whole =
+                (crm == Dynarmic::A32::CoprocReg::C5 &&
+                 (opc2 == 0 || opc2 == 4 || opc2 == 6)) ||
+                (crm == Dynarmic::A32::CoprocReg::C1 &&
+                 (opc2 == 0 || opc2 == 6));
+            if (whole) {
+                return Callback{&InvalidateAll, this};
+            }
+            if (crm == Dynarmic::A32::CoprocReg::C5 &&
+                (opc2 == 1 || opc2 == 7)) {
+                return Callback{&InvalidateByAddr, this};
+            }
+        }
+        // All other CP15 writes (D-cache ops, barriers, config) are
         // accepted and ignored.
         return &sink;
     }
@@ -323,6 +381,8 @@ struct Shim {
         // page_table and fastmem_pointer deliberately left unset.
         jit = std::make_unique<Dynarmic::A32::Jit>(conf);
         callbacks.jit = jit.get();
+        cp15->cb = cb;
+        cp15->jit = jit.get();
     }
 };
 
@@ -330,8 +390,8 @@ bool CallbacksComplete(const Callbacks& cb) {
     return cb.read8 && cb.read16 && cb.read32 && cb.read64 && cb.write8 && cb.write16 &&
            cb.write32 && cb.write64 && cb.read_code32 && cb.write_exclusive8 &&
            cb.write_exclusive16 && cb.write_exclusive32 && cb.write_exclusive64 && cb.call_svc &&
-           cb.exception && cb.interpreter_fallback && cb.instruction_barrier && cb.add_ticks &&
-           cb.ticks_remaining;
+           cb.exception && cb.interpreter_fallback && cb.instruction_barrier &&
+           cb.cache_maintenance && cb.add_ticks && cb.ticks_remaining;
 }
 
 }  // namespace

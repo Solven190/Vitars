@@ -33,6 +33,14 @@ typedef struct VitarsDynarmicCallbacks {
     void (*exception)(void*, uint32_t, uint32_t);
     void (*interpreter_fallback)(void*, uint32_t, size_t);
     void (*instruction_barrier)(void*);
+    // CP15 I-cache maintenance (MCR p15, 0, Rt, c7, c5/c1, *):
+    // all=true for whole-cache forms (ICIALLU/BPIALL, CP15ISB, and
+    // inner-shareable ICIALLUIS/BPIALLIS), otherwise addr names the
+    // line. The shim invalidates this Jit's cache itself (queued,
+    // performed when the run returns, halting at the next block
+    // boundary); the callback records the op so the caller can
+    // broadcast the invalidation to other threads' caches.
+    void (*cache_maintenance)(void*, uint32_t addr, bool all);
     void (*add_ticks)(void*, uint64_t);
     uint64_t (*ticks_remaining)(void*);
 } VitarsDynarmicCallbacks;

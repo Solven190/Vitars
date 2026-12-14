@@ -102,21 +102,37 @@ model in places; every divergence must be listed, none silent.
   and retail boot selects this backend when compiled.
 - Data faults halt at the access; earlier transfers of a
   multi-access instruction may have committed. Exclusive writes are
-  compare-by-value, so ABA write-away/write-back can pass where
-  hardware would fail STREX. Plain stores do not clear the monitor.
+  compare-by-value under Dynarmic's monitor, cleared at every
+  resume as in the old engine, so a record never survives a
+  context switch; within one resume an ABA write-away/write-back
+  can still pass where hardware would fail STREX (the old engine's
+  address-only monitor passed it too), and a value-changing plain
+  store fails STREX where the old engine would have stored.
 - FPSCR: mode bits and cumulative bits are modelled, exception
   enables read back 0, ASIMD FP can leak cumulative bits, and
   FPSID/FPEXC/MVFR read as undefined. CP15 ID/cache/PMU registers
-  are shim-provided; cache maintenance is a no-op in the flat
-  checked-memory model. TPIDRURW and TPIDRURO alias one
+  are shim-provided; I-cache maintenance (`c7, c5`, plus the
+  inner-shareable whole-cache `c7, c1` ICIALLUIS/BPIALLIS)
+  invalidates compiled code (own cache in the shim, broadcast by
+  the engine), and CP15ISB (`c7, c5, 4`) takes the same
+  whole-cache path, stronger than its local-barrier meaning.
+  D-cache/barrier forms are no-ops in the flat checked-memory
+  model. TPIDRURW and TPIDRURO alias one
   host-seeded, guest-writable thread pointer, as in the
   transpiler.
 - Hint instructions exit per execution (PLD included); WFI/WFE/
-  YIELD suspend as quantum. Guest stores to code without ISB and
-  host dispatch writes can leave stale blocks until ISB/write_mem
-  invalidation. Import/redirect stubs trap on fetch with a
-  dual-mode SVC (identity from the PC, guest memory never
-  patched), so Thumb/ARM `bl`/`blx`, tail branches and
+  YIELD suspend as quantum. Guest stores and host dispatch writes
+  into a page code was fetched from invalidate the covering blocks
+  on every thread at the next boundary; patching code and
+  branching to it with no boundary, or with cache maintenance but
+  no following ISB, can still reach the stale block for the rest
+  of that run. Maintenance followed in the same compiled block by
+  an SVC or other recorded exit still drops the executing
+  thread's cache, but the broadcast to other threads is skipped
+  then (the patching guest/host write is tracked separately and
+  invalidated at that boundary). Import/redirect stubs trap on
+  fetch with a dual-mode SVC (identity from the PC, guest memory
+  never patched), so Thumb/ARM `bl`/`blx`, tail branches and
   `mov pc, lr` returns all work; two stubs sharing one aligned
   word are refused at construction. A guest store over a stub
   does not retarget it: the trap is fixed at link time, while

@@ -76,6 +76,12 @@ pub enum Exit {
     MemoryFault { addr: u32, write: bool },
     /// ISB executed; caller invalidates compiled code, then resumes.
     InstructionBarrier,
+    /// CP15 I-cache maintenance executed (`MCR p15, 0, Rt, c7, c5/c1,
+    /// *`, including inner-shareable ICIALLUIS/BPIALLIS and CP15ISB):
+    /// caller invalidates compiled code, then resumes. `addr` is the
+    /// by-address form's operand (invalidate its cache line); `None`
+    /// is a whole-cache or branch-predictor invalidation.
+    CacheMaintenance { addr: Option<u32> },
     /// External halt requested through `halt_external`.
     External,
     /// Compiled-code invalidation interrupted the run; resume normally.
@@ -152,8 +158,12 @@ pub enum HintKind {
 /// halts execution at that access with `Exit::MemoryFault` and no
 /// partial read or write is reported to the guest. Code reads fault
 /// separately so no-execute regions never return data. Exclusive
-/// writes are compare-by-value at this boundary; monitor/ABA
-/// semantics are an explicit integration gate, not assumed exact.
+/// writes are compare-by-value at this boundary, under Dynarmic's
+/// monitor: a store-exclusive fails if the value changed since the
+/// load-exclusive, and the engine clears the monitor at every
+/// resume, so a record never survives a context switch. Within one
+/// resume a value restored by an intervening store (ABA) still
+/// succeeds, matching the old engine's address-only monitor.
 /// Callbacks must not block on the exclusive monitor: Dynarmic runs
 /// exclusive callbacks under its monitor lock.
 pub trait GuestMemory {
@@ -201,11 +211,17 @@ pub enum BackendKind {
 
 /// Decode a shim halt mask plus the exit recorded by callbacks.
 /// Priority: host error, recorded exit (SVC/exception/interpreter/
-/// memory fault/ISB), external halt, cache invalidation, quantum.
-/// A recorded exit without its halt bit, or a halt bit without a
+/// memory fault/ISB), external halt, cache maintenance, cache
+/// invalidation, quantum. Cache maintenance is pending state, not
+/// a recorded exit: its callback does not end the compiled block,
+/// so an SVC later in the same block is the real exit and must not
+/// be lost to it (the shim has already invalidated this Jit's
+/// cache; only the broadcast to other threads is skipped then, and
+/// the write that patched the code is tracked separately). A
+/// recorded exit without its halt bit, or a halt bit without a
 /// recorded exit, is a host error rather than a guessed exit.
 #[cfg(feature = "dynarmic-ffi")]
-pub fn decode_halt(mask: u32, recorded: Option<Exit>) -> Exit {
+pub fn decode_halt(mask: u32, recorded: Option<Exit>, maintenance: Option<Option<u32>>) -> Exit {
     use ffi::*;
     if mask & HALT_ERROR != 0 {
         return Exit::HostError;
@@ -223,6 +239,9 @@ pub fn decode_halt(mask: u32, recorded: Option<Exit>) -> Exit {
         return Exit::External;
     }
     if mask & HALT_CACHE_INVALIDATION != 0 {
+        if let Some(addr) = maintenance {
+            return Exit::CacheMaintenance { addr };
+        }
         return Exit::CacheInvalidation;
     }
     Exit::Quantum
@@ -278,6 +297,9 @@ pub mod ffi {
         pub exception: extern "C" fn(*mut c_void, u32, u32),
         pub interpreter_fallback: extern "C" fn(*mut c_void, u32, usize),
         pub instruction_barrier: extern "C" fn(*mut c_void),
+        /// CP15 I-cache maintenance: `all` for whole-cache forms,
+        /// otherwise `addr` names the line to invalidate.
+        pub cache_maintenance: extern "C" fn(*mut c_void, u32, bool),
         pub add_ticks: extern "C" fn(*mut c_void, u64),
         pub ticks_remaining: extern "C" fn(*mut c_void) -> u64,
     }
@@ -413,6 +435,10 @@ pub mod backend {
     struct Context {
         mem: Option<*mut dyn GuestMemory>,
         recorded: Option<Exit>,
+        /// CP15 cache maintenance seen this run: `Some(None)` whole
+        /// cache, `Some(Some(addr))` one line. Merged conservatively
+        /// (see `cb_cache_maintenance`).
+        maintenance: Option<Option<u32>>,
         panicked: bool,
         ticks_remaining: u64,
         ticks_used: u64,
@@ -551,6 +577,17 @@ pub mod backend {
             c.recorded = Some(Exit::InstructionBarrier);
         }
     }
+    extern "C" fn cb_cache_maintenance(user: *mut c_void, addr: u32, all: bool) {
+        let c = ctx(user);
+        // Several ops in one block (an unrolled flush loop): keep
+        // the broadcast exact for one line, whole-cache past that.
+        c.maintenance = match (c.maintenance, all) {
+            (Some(None), _) | (_, true) => Some(None),
+            (Some(Some(prev)), false) if prev & !31 == addr & !31 => Some(Some(prev)),
+            (Some(Some(_)), false) => Some(None),
+            (None, false) => Some(Some(addr)),
+        };
+    }
     extern "C" fn cb_add_ticks(user: *mut c_void, ticks: u64) {
         let c = ctx(user);
         c.ticks_used = c.ticks_used.saturating_add(ticks);
@@ -641,6 +678,7 @@ pub mod backend {
             let mut context = Box::new(Context {
                 mem: None,
                 recorded: None,
+                maintenance: None,
                 panicked: false,
                 ticks_remaining: 0,
                 ticks_used: 0,
@@ -664,6 +702,7 @@ pub mod backend {
                 exception: cb_exception,
                 interpreter_fallback: cb_interpreter,
                 instruction_barrier: cb_isb,
+                cache_maintenance: cb_cache_maintenance,
                 add_ticks: cb_add_ticks,
                 ticks_remaining: cb_ticks_remaining,
             };
@@ -785,6 +824,7 @@ pub mod backend {
                 )
             });
             self.context.recorded = None;
+            self.context.maintenance = None;
             self.context.panicked = false;
             self.context.ticks_remaining = tick_budget;
             self.context.ticks_used = 0;
@@ -796,7 +836,11 @@ pub mod backend {
             if !self.sync_from_jit() || self.context.panicked {
                 return Exit::HostError;
             }
-            let exit = decode_halt(mask, self.context.recorded.take());
+            let exit = decode_halt(
+                mask,
+                self.context.recorded.take(),
+                self.context.maintenance.take(),
+            );
             if let Exit::InterpreterFallback { pc, count } = exit {
                 self.fallback_guard = Some((pc, count));
             }
@@ -978,23 +1022,48 @@ mod tests {
     #[cfg(feature = "dynarmic-ffi")]
     #[test]
     fn halt_masks_decode_with_priority() {
-        assert_eq!(decode_halt(0, None), Exit::Quantum);
-        assert_eq!(decode_halt(ffi::HALT_EXTERNAL, None), Exit::External);
+        assert_eq!(decode_halt(0, None, None), Exit::Quantum);
+        assert_eq!(decode_halt(ffi::HALT_EXTERNAL, None, None), Exit::External);
         assert_eq!(
-            decode_halt(ffi::HALT_CACHE_INVALIDATION, None),
+            decode_halt(ffi::HALT_CACHE_INVALIDATION, None, None),
             Exit::CacheInvalidation
         );
         assert_eq!(
-            decode_halt(ffi::HALT_SVC, Some(Exit::Svc { imm: 7 })),
+            decode_halt(ffi::HALT_SVC, Some(Exit::Svc { imm: 7 }), None),
             Exit::Svc { imm: 7 }
         );
         // Recorded exit without its bit, and bit without a record,
         // are host errors, never guessed exits.
-        assert_eq!(decode_halt(0, Some(Exit::Svc { imm: 7 })), Exit::HostError);
-        assert_eq!(decode_halt(ffi::HALT_SVC, None), Exit::HostError);
         assert_eq!(
-            decode_halt(ffi::HALT_ERROR | ffi::HALT_SVC, Some(Exit::Svc { imm: 7 })),
+            decode_halt(0, Some(Exit::Svc { imm: 7 }), None),
             Exit::HostError
+        );
+        assert_eq!(decode_halt(ffi::HALT_SVC, None, None), Exit::HostError);
+        assert_eq!(
+            decode_halt(
+                ffi::HALT_ERROR | ffi::HALT_SVC,
+                Some(Exit::Svc { imm: 7 }),
+                None
+            ),
+            Exit::HostError
+        );
+        // Pending cache maintenance surfaces only when nothing else
+        // exited: an SVC later in the same block is never lost to it.
+        assert_eq!(
+            decode_halt(ffi::HALT_CACHE_INVALIDATION, None, Some(Some(0x1234))),
+            Exit::CacheMaintenance { addr: Some(0x1234) }
+        );
+        assert_eq!(
+            decode_halt(ffi::HALT_CACHE_INVALIDATION, None, Some(None)),
+            Exit::CacheMaintenance { addr: None }
+        );
+        assert_eq!(
+            decode_halt(
+                ffi::HALT_CACHE_INVALIDATION | ffi::HALT_SVC,
+                Some(Exit::Svc { imm: 7 }),
+                Some(None)
+            ),
+            Exit::Svc { imm: 7 }
         );
     }
 
@@ -1103,6 +1172,73 @@ mod tests {
             backend.run(&mut mem, 1_000_000),
             Exit::Exception { .. } | Exit::InterpreterFallback { .. }
         ));
+    }
+
+    #[cfg(feature = "dynarmic-link")]
+    #[test]
+    fn backend_clear_exclusive_and_cache_maintenance() {
+        use super::backend::{DEFAULT_CODE_CACHE, DynarmicBackend, Monitor};
+        let monitor = Monitor::new(2).unwrap();
+        let mut backend = DynarmicBackend::new(&monitor, DEFAULT_CODE_CACHE).unwrap();
+        let mut mem = Mem(vec![0u8; 0x2000]);
+        mem.write32(0x100, 41).unwrap();
+        mem.write32(0x00, 0xE191_0F9F).unwrap(); // ldrex r0, [r1]
+        mem.write32(0x04, 0xEF00_0000).unwrap(); // svc #0
+        mem.write32(0x08, 0xE280_0001).unwrap(); // add r0, r0, #1
+        mem.write32(0x0C, 0xE181_2F90).unwrap(); // strex r2, r0, [r1]
+        mem.write32(0x10, 0xEF00_0001).unwrap(); // svc #1
+        backend.state_mut().regs[1] = 0x100;
+        assert_eq!(backend.run(&mut mem, 1_000_000), Exit::Svc { imm: 0 });
+        assert_eq!(backend.state().regs[0], 41);
+        // The engine clears the monitor at every resume; the strex
+        // after it must fail and leave the word alone.
+        backend.clear_exclusive();
+        assert_eq!(backend.run(&mut mem, 1_000_000), Exit::Svc { imm: 1 });
+        assert_eq!(backend.state().regs[2], 1, "strex fails after clear");
+        assert_eq!(mem.read32(0x100), Ok(41));
+        // CP15 I-cache maintenance exits at the block boundary
+        // instead of being ignored: by-address carries the operand,
+        // whole-cache carries None.
+        let mut mem = Mem(vec![0u8; 0x2000]);
+        mem.write32(0x00, 0xEE07_1F35).unwrap(); // mcr p15, 0, r1, c7, c5, 1 (ICIMVAU)
+        mem.write32(0x04, 0xEAFF_FFFE).unwrap(); // b .
+        mem.write32(0x08, 0xEE07_0F15).unwrap(); // mcr p15, 0, r0, c7, c5, 0 (ICIALLU)
+        mem.write32(0x0C, 0xEAFF_FFFE).unwrap(); // b .
+        mem.write32(0x10, 0xEE07_0F15).unwrap(); // mcr p15, 0, r0, c7, c5, 0
+        mem.write32(0x14, 0xEF00_0005).unwrap(); // svc #5, same block
+        mem.write32(0x18, 0xEE07_0F11).unwrap(); // mcr p15, 0, r0, c7, c1, 0 (ICIALLUIS)
+        mem.write32(0x1C, 0xEAFF_FFFE).unwrap(); // b .
+        mem.write32(0x20, 0xEE07_0FD1).unwrap(); // mcr p15, 0, r0, c7, c1, 6 (BPIALLIS)
+        mem.write32(0x24, 0xEAFF_FFFE).unwrap(); // b .
+        assert!(backend.reset(CpuState::default()));
+        backend.state_mut().regs[1] = 0x1234;
+        assert_eq!(
+            backend.run(&mut mem, 1_000_000),
+            Exit::CacheMaintenance { addr: Some(0x1234) }
+        );
+        backend.state_mut().regs[15] = 0x08;
+        assert_eq!(
+            backend.run(&mut mem, 1_000_000),
+            Exit::CacheMaintenance { addr: None }
+        );
+        // An SVC after maintenance in the same block is the exit;
+        // the maintenance must not swallow it.
+        backend.state_mut().regs[15] = 0x10;
+        assert_eq!(backend.run(&mut mem, 1_000_000), Exit::Svc { imm: 5 });
+        // Inner-shareable whole-cache forms (c7, c1) exit the same
+        // way instead of falling into the ignored-write sink.
+        backend.state_mut().regs[15] = 0x18;
+        assert_eq!(
+            backend.run(&mut mem, 1_000_000),
+            Exit::CacheMaintenance { addr: None },
+            "ICIALLUIS"
+        );
+        backend.state_mut().regs[15] = 0x20;
+        assert_eq!(
+            backend.run(&mut mem, 1_000_000),
+            Exit::CacheMaintenance { addr: None },
+            "BPIALLIS"
+        );
     }
 
     #[cfg(feature = "dynarmic-link")]

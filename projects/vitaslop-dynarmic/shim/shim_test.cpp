@@ -95,6 +95,7 @@ void Exc(void* u, std::uint32_t pc, std::uint32_t kind) {
 }
 void Interp(void* u, std::uint32_t, std::size_t) { M(u)->interpreter = true; }
 void Isb(void* u) { M(u)->isb = true; }
+void CacheMaint(void* u, std::uint32_t, bool) { M(u)->isb = true; }
 void AddTicks(void* u, std::uint64_t t) {
     M(u)->ticks_used += t;
     M(u)->ticks_remaining = t >= M(u)->ticks_remaining ? 0 : M(u)->ticks_remaining - t;
@@ -109,7 +110,7 @@ VitarsDynarmicCallbacks CallbacksFor(Mem& mem) {
     cb.read_code32 = ReadCode;
     cb.write_exclusive8 = Excl8; cb.write_exclusive16 = Excl16;
     cb.write_exclusive32 = Excl32; cb.write_exclusive64 = Excl64;
-    cb.call_svc = Svc; cb.exception = Exc; cb.interpreter_fallback = Interp; cb.instruction_barrier = Isb;
+    cb.call_svc = Svc; cb.exception = Exc; cb.interpreter_fallback = Interp; cb.instruction_barrier = Isb; cb.cache_maintenance = CacheMaint;
     cb.add_ticks = AddTicks; cb.ticks_remaining = TicksRemaining;
     return cb;
 }

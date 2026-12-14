@@ -1356,3 +1356,249 @@ fn predicated_branch_to_redirect_stub() {
         "callee runs unpredicated after the redirect jump"
     );
 }
+
+/// Host for memory-coherence tests: import 9 patches the guest
+/// function at `GUEST_FN` with `patch_word` through the dispatch
+/// memory; every other import just continues.
+#[derive(Default)]
+struct CoherenceMock {
+    patch_word: u32,
+}
+
+impl ImportDispatch for CoherenceMock {
+    fn dispatch(
+        &mut self,
+        index: u32,
+        _regs: &mut [u32; 16],
+        _vfp: &mut [u32; 16],
+        mem: &mut dyn RuntimeMemory,
+        base: u32,
+    ) -> SvcOutcome {
+        if index == 9 {
+            mem.write((GUEST_FN - base) as usize, &self.patch_word.to_le_bytes());
+        }
+        SvcOutcome::Continue
+    }
+}
+
+fn coherence_engine(
+    code: &[u8],
+    externs: &[(u32, u32)],
+    host: Arc<Mutex<CoherenceMock>>,
+    quantum_ticks: u64,
+) -> DynarmicEngine<CoherenceMock> {
+    DynarmicEngine::new(
+        code,
+        BASE,
+        0x4_0000,
+        externs,
+        &[],
+        false,
+        host,
+        quantum_ticks,
+        DEFAULT_CODE_CACHE,
+        256,
+    )
+    .expect("engine")
+}
+
+fn run_to_finish<H: ImportDispatch>(
+    thread: &mut vitaslop_dynarmic::engine::DynarmicThread<H>,
+) -> u32 {
+    for _ in 0..100_000 {
+        match thread.resume() {
+            ThreadStep::Finished(FiberEnd::Returned(code)) => return code,
+            ThreadStep::Finished(_) => panic!("thread ended without returning"),
+            ThreadStep::Suspended(_) => {}
+        }
+    }
+    panic!("thread never finished");
+}
+
+#[test]
+fn exclusive_monitor_clears_across_resume() {
+    // ldrex, burn several quanta spinning, then strex. The monitor
+    // record must not survive a resume boundary (the old engine
+    // clears it before every resume, as a kernel CLREX would), so
+    // the strex fails and the word is untouched. Inside one resume
+    // the same sequence succeeds, including across an import exit.
+    const DATA: u32 = BASE + 0x800;
+    let mut code = vec![0u8; 0x900];
+    let mut put = |off: usize, word: u32| {
+        code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    };
+    put(0x00, 0xE190_2F9F); // ldrex r2, [r0]
+    put(0x04, 0xE282_2001); // add r2, r2, #1
+    put(0x08, 0xE3A0_40C8); // mov r4, #200
+    put(0x0C, 0xE254_4001); // subs r4, r4, #1
+    put(0x10, 0x1AFF_FFFD); // bne 0x0C
+    put(0x14, 0xE180_3F92); // strex r3, r2, [r0]
+    put(0x18, 0xE1A0_0003); // mov r0, r3
+    put(0x1C, 0xE12F_FF1E); // bx lr
+    put(0x800, 41);
+
+    for (quantum, want_status, want_data) in [(50u64, 1u32, 41u32), (506_586, 0, 42)] {
+        let host = Arc::new(Mutex::new(CoherenceMock::default()));
+        let engine = coherence_engine(&code, &[], host, quantum);
+        let mut main = engine
+            .spawn_main_seq(&[BASE], [DATA, 0, 0, 0], STACK_TOP, 0x40, 0xA0)
+            .expect("main");
+        assert_eq!(
+            run_to_finish(&mut main),
+            want_status,
+            "strex status at quantum {quantum}"
+        );
+        assert_eq!(
+            engine.read_guest(DATA, 4),
+            want_data.to_le_bytes(),
+            "data word at quantum {quantum}"
+        );
+    }
+
+    // An import exit inside one resume is not a context switch:
+    // ldrex; import; strex still succeeds.
+    let mut code = vec![0u8; 0x900];
+    let mut put = |off: usize, word: u32| {
+        code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    };
+    put(0x00, 0xE92D_4000); // push {lr}
+    put(0x04, 0xE190_2F9F); // ldrex r2, [r0]
+    put(0x08, 0xE282_2001); // add r2, r2, #1
+    put(0x0C, bl(BASE + 0x0C, STUB)); // import 0: Continue
+    put(0x10, 0xE180_3F92); // strex r3, r2, [r0]
+    put(0x14, 0xE1A0_0003); // mov r0, r3
+    put(0x18, 0xE8BD_8000); // pop {pc}
+    put(0x800, 41);
+    let host = Arc::new(Mutex::new(CoherenceMock::default()));
+    let engine = coherence_engine(&code, &[(STUB, 0)], host, 506_586);
+    let mut main = engine
+        .spawn_main_seq(&[BASE], [DATA, 0, 0, 0], STACK_TOP, 0x40, 0xA0)
+        .expect("main");
+    assert_eq!(run_to_finish(&mut main), 0, "strex across import succeeds");
+    assert_eq!(engine.read_guest(DATA, 4), 42u32.to_le_bytes());
+}
+
+/// Main that calls `GUEST_FN` (mov r0, #1), patches its first word
+/// to `mov r0, #2`, executes `boundary` at 0x14 (then an ISB when
+/// `isb`, the architecturally required half of a cache-maintenance
+/// sequence), calls it again and returns r0.
+fn patching_code(boundary: u32, isb: bool) -> Vec<u8> {
+    let mut code = vec![0u8; 0x400];
+    let mut put = |off: usize, word: u32| {
+        code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    };
+    put(0x00, 0xE92D_4000); // push {lr}
+    put(0x04, bl(BASE + 4, GUEST_FN));
+    put(0x08, 0xE59F_1018); // ldr r1, [pc, #0x18] -> GUEST_FN
+    put(0x0C, 0xE59F_2018); // ldr r2, [pc, #0x18] -> mov r0, #2
+    put(0x10, 0xE581_2000); // str r2, [r1]
+    put(0x14, boundary);
+    put(0x18, if isb { 0xF57F_F06F } else { 0xE1A0_0000 }); // isb / mov r0, r0
+    put(0x1C, bl(BASE + 0x1C, GUEST_FN));
+    put(0x20, 0xE8BD_8000); // pop {pc}
+    put(0x28, GUEST_FN);
+    put(0x2C, 0xE3A0_0002); // mov r0, #2
+    put(0x100, 0xE3A0_0001); // guest fn: mov r0, #1
+    put(0x104, 0xE12F_FF1E); // bx lr
+    code
+}
+
+#[test]
+fn guest_code_patch_seen_after_boundary() {
+    // Guest store patches already-executed code; after an import
+    // boundary the next call must run the new word, not the stale
+    // compiled block.
+    let code = patching_code(bl(BASE + 0x14, STUB), false);
+    let host = Arc::new(Mutex::new(CoherenceMock::default()));
+    let engine = coherence_engine(&code, &[(STUB, 0)], host, 506_586);
+    let mut main = engine
+        .spawn_main(BASE, STACK_TOP, 0x40, 0xA0)
+        .expect("main");
+    assert_eq!(run_to_finish(&mut main), 2, "patched code executes");
+}
+
+#[test]
+fn host_dispatch_code_patch_seen_on_return() {
+    // The host patches already-executed code through the dispatch
+    // memory; the guest must run the new word after the import
+    // returns.
+    let mut code = vec![0u8; 0x400];
+    let mut put = |off: usize, word: u32| {
+        code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    };
+    put(0x00, 0xE92D_4000); // push {lr}
+    put(0x04, bl(BASE + 4, GUEST_FN));
+    put(0x08, bl(BASE + 8, STUB)); // import 9: host patches guest fn
+    put(0x0C, bl(BASE + 0x0C, GUEST_FN));
+    put(0x10, 0xE8BD_8000); // pop {pc}
+    put(0x100, 0xE3A0_0001); // guest fn: mov r0, #1
+    put(0x104, 0xE12F_FF1E); // bx lr
+    let host = Arc::new(Mutex::new(CoherenceMock {
+        patch_word: 0xE3A0_0003, // mov r0, #3
+    }));
+    let engine = coherence_engine(&code, &[(STUB, 9)], host, 506_586);
+    let mut main = engine
+        .spawn_main(BASE, STACK_TOP, 0x40, 0xA0)
+        .expect("main");
+    assert_eq!(run_to_finish(&mut main), 3, "host-patched code executes");
+}
+
+#[test]
+fn cp15_cache_maintenance_invalidates_code() {
+    // ICIMVAU (by address, r1 = patched function) and ICIALLU
+    // (whole I-cache), each followed by the ISB the architecture
+    // requires, must drop the stale compiled block even with no
+    // import boundary between patch and re-execution.
+    for (name, boundary) in [
+        ("ICIMVAU", 0xEE07_1F35), // mcr p15, 0, r1, c7, c5, 1
+        ("ICIALLU", 0xEE07_0F15), // mcr p15, 0, r0, c7, c5, 0
+    ] {
+        let code = patching_code(boundary, true);
+        let host = Arc::new(Mutex::new(CoherenceMock::default()));
+        let engine = coherence_engine(&code, &[], host, 506_586);
+        let mut main = engine
+            .spawn_main(BASE, STACK_TOP, 0x40, 0xA0)
+            .expect("main");
+        assert_eq!(run_to_finish(&mut main), 2, "{name} invalidates");
+    }
+
+    // Without an ISB, maintenance still takes effect at the next
+    // block boundary: patch, maintenance, branch over a nop to the
+    // call. No import exit and no ISB clear-all can mask a missing
+    // invalidation here; only the CP15 op itself drops the block.
+    // The inner-shareable whole-cache forms (c7, c1) are the ones
+    // real cache-flush sequences use, so they are covered here and
+    // not only behind an ISB.
+    for (name, boundary) in [
+        ("ICIMVAU", 0xEE07_1F35),   // mcr p15, 0, r1, c7, c5, 1
+        ("ICIALLU", 0xEE07_0F15),   // mcr p15, 0, r0, c7, c5, 0
+        ("BPIALL", 0xEE07_0FD5),    // mcr p15, 0, r0, c7, c5, 6
+        ("ICIALLUIS", 0xEE07_0F11), // mcr p15, 0, r0, c7, c1, 0
+        ("BPIALLIS", 0xEE07_0FD1),  // mcr p15, 0, r0, c7, c1, 6
+    ] {
+        let mut code = vec![0u8; 0x400];
+        let mut put = |off: usize, word: u32| {
+            code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+        };
+        put(0x00, 0xE92D_4000); // push {lr}
+        put(0x04, bl(BASE + 4, GUEST_FN));
+        put(0x08, 0xE59F_101C); // ldr r1, [pc, #0x1C] -> GUEST_FN
+        put(0x0C, 0xE59F_201C); // ldr r2, [pc, #0x1C] -> mov r0, #2
+        put(0x10, 0xE581_2000); // str r2, [r1]
+        put(0x14, boundary);
+        put(0x18, 0xEA00_0000); // b 0x20
+        put(0x1C, 0xE1A0_0000); // mov r0, r0 (skipped)
+        put(0x20, bl(BASE + 0x20, GUEST_FN));
+        put(0x24, 0xE8BD_8000); // pop {pc}
+        put(0x2C, GUEST_FN);
+        put(0x30, 0xE3A0_0002); // mov r0, #2
+        put(0x100, 0xE3A0_0001); // guest fn: mov r0, #1
+        put(0x104, 0xE12F_FF1E); // bx lr
+        let host = Arc::new(Mutex::new(CoherenceMock::default()));
+        let engine = coherence_engine(&code, &[], host, 506_586);
+        let mut main = engine
+            .spawn_main(BASE, STACK_TOP, 0x40, 0xA0)
+            .expect("main");
+        assert_eq!(run_to_finish(&mut main), 2, "{name} alone invalidates");
+    }
+}
