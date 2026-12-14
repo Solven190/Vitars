@@ -33,7 +33,7 @@ backend, which also remains the construction-failure fallback.
 Dynarmic is a Git submodule at `external/dynarmic`, pointing to
 [Solven190/Vitaks](https://github.com/Solven190/Vitaks), our fork of
 [Vita3K/dynarmic](https://github.com/Vita3K/dynarmic), pinned to
-`fb742ec477491c48529800b0fc6aca0e09db759a`. This is deliberate: the
+`33526a1e2a79cb6efb20391fefa82242103fb0e5`. This is deliberate: the
 submodule records the exact source and commit, keeps upstream changes
 reviewable, and lets Vitars carry its own Dynarmic fixes in Vitaks without
 vendoring a copied tree. Default builds do not need the submodule.
