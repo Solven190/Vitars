@@ -193,17 +193,9 @@ pub fn boot_retail_exec_content(
         env.state
             .add_addcont(name, Box::new(DumpBacking::new(files.clone())));
     }
-    let (sched, _stubs) = if smp {
-        tracing::info!(
-            target: "vitaslop::status",
-            "boot: PARALLEL guest threads on {} worker(s) (VITASLOP_SMP) - not deterministic",
-            crate::smp::worker_count()
-        );
-        ThreadedScheduler::from_linked_smp(&linked, env, quantum_fuel, cache)
-    } else {
-        ThreadedScheduler::from_linked_with_cache(&linked, env, quantum_fuel, cache)
-    }
-    .map_err(|e| format!("scheduler: {e:?}"))?;
+    let (sched, _stubs) =
+        ThreadedScheduler::from_linked_auto(&linked, env, quantum_fuel, cache, smp)
+            .map_err(|e| format!("scheduler: {e:?}"))?;
     Ok(sched)
 }
 

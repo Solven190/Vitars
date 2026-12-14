@@ -1,8 +1,9 @@
 # vitaslop-dynarmic
 
-Dynarmic CPU backend experiment for Vitars. The Wasm/Cranelift
-backend stays the default and untouched; this crate is opt-in only
-and nothing selects it yet.
+Dynarmic CPU backend for Vitars. Builds that compile it (the
+Android APK, via `--features dynarmic`) select it for retail boot
+by default; `VITASLOP_DYNARMIC=0` forces the Wasm/Cranelift
+backend, which also remains the construction-failure fallback.
 
 ## Layout
 
@@ -56,22 +57,49 @@ benchmark; host numbers from it are not phone performance evidence.
 `VITARS_DYNARMIC_DIR` may override the submodule path for local testing,
 but the pinned submodule is the supported source.
 
-Dynarmic is 0BSD; Boost is BSL-1.0. See `THIRD_PARTY_NOTICES.md`.
-Vita3K and VitaSharp are reference only; no code is copied from
-either (both are GPL, Vitars is MIT).
+## Android build
 
-## Gates before any default switch
+CI (`.github/workflows/android.yml`, every branch) builds the Android
+app with the backend enabled: checkout with submodules, the pinned
+Boost 1.83.0 headers (archive SHA-256
+`c0685b68dd44cc46574cce86c4e17c0f611b15e195be9848dfd0769a0a207628`,
+cached, only `boost/` and `LICENSE_1_0.txt` extracted into
+`VITARS_BOOST_DIR`), `ANDROID_NDK_HOME` exported from the pinned NDK,
+and the SDK CMake put on `PATH` with its version verified. Clippy and
+the `cargo ndk --platform 29` build both pass `--features dynarmic`.
+`build.rs` takes the NDK API level from `VITARS_ANDROID_PLATFORM`
+(default `android-29`, matching minSdk), never from `ANDROID_PLATFORM`,
+which CI uses for the SDK platform and cargo-ndk for a bare API
+number. The CMake build uses `ANDROID_STL=c++_static` and `build.rs`
+links `c++_static`/`c++abi` statically, so the cdylib has no
+`libc++_shared.so` dependency to package. CI then verifies the
+`vitars_dynarmic_create` symbol, the `DT_NEEDED` list, 16 KiB
+(`0x4000`) `LOAD` alignment, and that the APK carries
+`assets/THIRD_PARTY_NOTICES.txt`.
 
-Conformance vectors, runtime service suite, startup/memory/FPS
-benchmarks against the Wasm backend, and phone confirmation.
+`THIRD_PARTY_NOTICES.md` lists the exact arm64 linked set (Dynarmic,
+fmt, mcl, oaknut, tsl::robin_map, Boost headers) with verbatim
+license texts; the identical file is checked in as
+`android/app/src/main/assets/THIRD_PARTY_NOTICES.txt` so it ships in
+the APK. Keep the two copies byte-identical. xbyak, Zydis/Zycore,
+biscuit and Catch2 are not linked into the arm64 build. Vita3K and
+VitaSharp are reference only; no code is copied from either (both
+are GPL, Vitars is MIT).
+
+## Gates before merging to main
+
+This branch selects Dynarmic by default for phone testing.
+Conformance vectors and the runtime service suite pass on host;
+startup/memory/FPS benchmarks against the Wasm backend and phone
+confirmation remain before any merge to main.
 FPSCR in Dynarmic is approximate and weaker than Vitars' tested
 model in places; every divergence must be listed, none silent.
 
 ## Known residuals
 
 - Scheduler/service integration is tested (hello velf, mock
-  Block/Flip/CallGuest/resume-code, Thumb entry and redirects);
-  retail boot wiring does not select this backend yet.
+  Block/Flip/CallGuest/resume-code, Thumb entry and redirects),
+  and retail boot selects this backend when compiled.
 - Data faults halt at the access; earlier transfers of a
   multi-access instruction may have committed. Exclusive writes are
   compare-by-value, so ABA write-away/write-back can pass where
@@ -89,9 +117,11 @@ model in places; every divergence must be listed, none silent.
   Unclaimed coprocessor accesses exit as undefined with block-start
   PC. CP15 LDC/STC are no-ops. Per-thread code caches multiply memory
   (8 MiB minimum each, touched at creation) and compile work.
-- Android arm64 build, SELinux/RWX code cache, 16 KiB pages, APK
-  notice packaging, startup/memory/FPS and phone gates remain
-  unmeasured. The Vitaks pin carries three local fork commits
+- Android arm64 CI build and APK notice packaging are wired with
+  CI gates (symbol, `DT_NEEDED`, `LOAD` alignment, notices
+  asset); SELinux/RWX code cache behaviour, 16 KiB page devices,
+  startup/memory/FPS and phone gates remain unmeasured until a
+  device run. The Vitaks pin carries three local fork commits
   (unprivileged load/store forms; fault checks, FPSCR reload, NEON
   gaps, no host aborts); they must exist in Solven190/Vitaks before
   this branch is pushed.

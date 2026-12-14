@@ -176,10 +176,14 @@ cargo build --release -p vitaslop-desktop --manifest-path projects/Cargo.toml
 cd projects/vitaslop-web && node build.mjs && node serve.mjs
 ```
 
-## Dynarmic experiment
+## Dynarmic engine
 
-The `dynarmic-engine` branch contains an opt-in Dynarmic CPU backend
-experiment. The Wasm/Cranelift backend remains the default.
+The `dynarmic-engine` branch wires Dynarmic into retail boot. The
+Android CI APK compiles it (`--features dynarmic`) and selects it
+by default, so games start without the
+Wasm transpile and Cranelift compile. `VITASLOP_DYNARMIC=0` forces
+the Wasm/Cranelift backend, which also remains the fallback if
+Dynarmic construction fails before guest code runs.
 
 Dynarmic is included as a Git submodule at `external/dynarmic`, pointing
 to [Solven190/Vitaks](https://github.com/Solven190/Vitaks), our fork of
@@ -192,7 +196,7 @@ the submodule and `projects/vitaslop-dynarmic/THIRD_PARTY_NOTICES.md` for
 dependency notices. Vita3K and VitaSharp are references only; no code is
 copied from either project.
 
-Initialize the submodule only when building the experiment:
+Initialize the submodule when building Android or the Dynarmic feature:
 
 ```
 git submodule update --init external/dynarmic

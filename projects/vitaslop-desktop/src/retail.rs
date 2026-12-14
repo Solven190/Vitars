@@ -422,16 +422,9 @@ impl RetailGuest {
                 };
                 vitaslop_native::compile_cache::CompileCache::new(dir, &exec)
             });
-        let (sched, _stubs) = if smp {
-            println!(
-                "loaded: PARALLEL guest threads on {} worker(s) (VITASLOP_SMP) - not deterministic",
-                vitaslop_native::smp::worker_count()
-            );
-            ThreadedScheduler::from_linked_smp(&linked, env, QUANTUM_FUEL, cache.as_ref())
-        } else {
-            ThreadedScheduler::from_linked_with_cache(&linked, env, QUANTUM_FUEL, cache.as_ref())
-        }
-        .map_err(|e| format!("scheduler: {e:?}"))?;
+        let (sched, _stubs) =
+            ThreadedScheduler::from_linked_auto(&linked, env, QUANTUM_FUEL, cache.as_ref(), smp)
+                .map_err(|e| format!("scheduler: {e:?}"))?;
         {
             let (live, peak) = vitaslop_platform::heap::live_peak_mb();
             println!("loaded: RUST HEAP after transpile+instantiate - live {live} MB, TRANSPILE PEAK {peak} MB");

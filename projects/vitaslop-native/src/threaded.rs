@@ -657,7 +657,100 @@ struct MainBirth {
 /// once on OS threads (`crate::smp`, `VITASLOP_SMP`).
 enum Inner<H: ImportDispatch + Send + 'static> {
     Baton(Box<Scheduler<WasmtimeEngine<H>, H>>),
+    #[cfg(feature = "dynarmic")]
+    Dynarmic(Box<Scheduler<vitaslop_dynarmic::engine::DynarmicEngine<H>, H>>),
     Smp(Box<dyn SmpOps<H>>),
+}
+
+/// Whether a compiled Dynarmic backend should be selected. It is the
+/// retail default in builds that compile it; `VITASLOP_DYNARMIC=0`
+/// (or another off spelling) forces the Wasm engine.
+fn dynarmic_selected(value: Option<&str>, compiled: bool) -> bool {
+    compiled
+        && !matches!(
+            value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "false" | "no" | "off")
+        )
+}
+
+fn dynarmic_enabled() -> bool {
+    let value = vitaslop_runtime::knobs::var("VITASLOP_DYNARMIC").ok();
+    if !cfg!(feature = "dynarmic")
+        && matches!(
+            value.as_deref().map(str::trim),
+            Some(v) if !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
+        )
+    {
+        tracing::warn!(
+            target: "vitaslop::status",
+            "VITASLOP_DYNARMIC is set but this build has no Dynarmic backend; using Wasm"
+        );
+    }
+    dynarmic_selected(value.as_deref(), cfg!(feature = "dynarmic"))
+}
+
+/// Convert wasm fuel to Dynarmic guest-instruction ticks at the same
+/// preemption interval.
+fn dynarmic_quantum_ticks(quantum_fuel: u64) -> u64 {
+    const QUANTUM_ARM: u128 = 506_586;
+    let ticks = (quantum_fuel as u128).saturating_mul(QUANTUM_ARM)
+        / vitaslop_runtime::host_calls::QUANTUM_FUEL as u128;
+    u64::try_from(ticks).unwrap_or(u64::MAX).max(1)
+}
+
+/// Deduplicate linked stubs for Dynarmic. Identical repeats are
+/// harmless; conflicting wiring is a construction failure, never a
+/// silent choice.
+fn dynarmic_stubs(
+    linked: &vitaslop_runtime::link::LinkedProgram,
+) -> Result<(Vec<(u32, u32)>, Vec<(u32, u32, bool)>), String> {
+    use std::collections::HashMap;
+    let mut externs: HashMap<u32, u32> = HashMap::new();
+    for e in &linked.externs {
+        let index = e.import;
+        if index as usize >= linked.imports.len() {
+            return Err(format!("extern at {:#x} has import index {index} out of range", e.addr));
+        }
+        match externs.get(&e.addr) {
+            Some(&old) if linked.imports[old as usize] != linked.imports[index as usize] => {
+                return Err(format!("conflicting externs at {:#x}", e.addr));
+            }
+            Some(_) => {}
+            None => {
+                externs.insert(e.addr, index);
+            }
+        }
+    }
+    let mut redirects: HashMap<u32, (u32, bool)> = HashMap::new();
+    for r in &linked.redirects {
+        if externs.contains_key(&r.addr) {
+            return Err(format!("extern and redirect share stub {:#x}", r.addr));
+        }
+        match redirects.get(&r.addr) {
+            Some(&old) if old != (r.target, r.thumb) => {
+                return Err(format!("conflicting redirects at {:#x}", r.addr));
+            }
+            Some(_) => {}
+            None => {
+                redirects.insert(r.addr, (r.target, r.thumb));
+            }
+        }
+    }
+    for &addr in redirects.keys() {
+        if externs.contains_key(&addr.wrapping_add(4))
+            || redirects.contains_key(&addr.wrapping_add(4))
+        {
+            return Err(format!("stub at redirect+4 for {:#x}", addr));
+        }
+    }
+    let mut externs: Vec<_> = externs.into_iter().collect();
+    externs.sort_unstable();
+    let mut redirects: Vec<_> = redirects
+        .into_iter()
+        .map(|(addr, (target, thumb))| (addr, target, thumb))
+        .collect();
+    redirects.sort_unstable();
+    Ok((externs, redirects))
 }
 
 /// What [`ThreadedScheduler`] asks of a parallel run. A trait object because only the title
@@ -699,6 +792,53 @@ impl ThreadedScheduler<vitaslop_runtime::VitaEnv> {
         let (engine, main, stubs) = Self::build_linked(linked, host, quantum_fuel, cache, true)?;
         let run = crate::smp::SmpRun::start(engine, main.entries, main.args, main.sp)?;
         Ok((ThreadedScheduler { inner: Inner::Smp(Box::new(run)) }, stubs))
+    }
+
+    /// Retail engine selection shared by Android and desktop.
+    /// Compiled Dynarmic is default and skips transpile/Cranelift;
+    /// construction failure falls back to the existing Wasm path.
+    pub fn from_linked_auto(
+        linked: &vitaslop_runtime::link::LinkedProgram,
+        host: vitaslop_runtime::VitaEnv,
+        quantum_fuel: u64,
+        cache: Option<&crate::compile_cache::CompileCache>,
+        smp: bool,
+    ) -> Result<(Self, Vec<(u32, u32)>), RunError> {
+        #[cfg(feature = "dynarmic")]
+        let host = if dynarmic_enabled() {
+            match Self::from_linked_dynarmic(linked, host, quantum_fuel) {
+                Ok(done) => {
+                    if smp {
+                        tracing::warn!(
+                            target: "vitaslop::status",
+                            "Dynarmic runs the deterministic baton; VITASLOP_SMP is ignored"
+                        );
+                    }
+                    return Ok(done);
+                }
+                Err((host, why)) => {
+                    tracing::warn!(
+                        target: "vitaslop::status",
+                        "Dynarmic construction failed ({why}); falling back to Wasm"
+                    );
+                    host
+                }
+            }
+        } else {
+            host
+        };
+        #[cfg(not(feature = "dynarmic"))]
+        let _ = dynarmic_enabled();
+        if smp {
+            tracing::info!(
+                target: "vitaslop::status",
+                "boot: PARALLEL guest threads on {} worker(s) (VITASLOP_SMP) - not deterministic",
+                crate::smp::worker_count()
+            );
+            Self::from_linked_smp(linked, host, quantum_fuel, cache)
+        } else {
+            Self::from_linked_with_cache(linked, host, quantum_fuel, cache)
+        }
     }
 }
 
@@ -867,6 +1007,96 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         )?;
         let host = engine.host_handle();
         Ok((ThreadedScheduler { inner: Inner::Baton(Box::new(Scheduler::new(engine, host, main))) }, stubs))
+    }
+
+    /// Stand up a linked title on Dynarmic. No transpile, Cranelift
+    /// compile or compile-cache access happens on this path.
+    #[cfg(feature = "dynarmic")]
+    pub fn from_linked_dynarmic(
+        linked: &vitaslop_runtime::link::LinkedProgram,
+        host: H,
+        quantum_fuel: u64,
+    ) -> Result<(ThreadedScheduler<H>, Vec<(u32, u32)>), (H, String)> {
+        use vitaslop_dynarmic::backend::DEFAULT_CODE_CACHE;
+        use vitaslop_dynarmic::engine::DynarmicEngine;
+
+        if linked.module_inits.is_empty() {
+            return Err((host, "linked title has no module entries".into()));
+        }
+        let (externs, redirects) = match dynarmic_stubs(linked) {
+            Ok(stubs) => stubs,
+            Err(why) => return Err((host, why)),
+        };
+        let priority = host.main_thread_priority();
+        let host = Arc::new(Mutex::new(host));
+        let ticks = dynarmic_quantum_ticks(quantum_fuel);
+        let Some(engine) = DynarmicEngine::new(
+            &linked.image,
+            linked.base,
+            linked.mem_bytes,
+            &externs,
+            &redirects,
+            true,
+            host.clone(),
+            ticks,
+            DEFAULT_CODE_CACHE,
+            256,
+        ) else {
+            return Err((
+                Arc::try_unwrap(host)
+                    .unwrap_or_else(|_| panic!("host still shared after Dynarmic refusal"))
+                    .into_inner()
+                    .unwrap_or_else(|e| e.into_inner()),
+                "Dynarmic engine construction refused".into(),
+            ));
+        };
+        let arg_block: &[u8] = b"app0:/eboot.bin\0";
+        let arg_ptr = linked
+            .base
+            .wrapping_add(linked.mem_bytes)
+            .wrapping_sub(0x1000);
+        engine.write_guest(arg_ptr, arg_block);
+        let Some(main) = engine.spawn_main_seq(
+            &linked.module_inits,
+            [arg_block.len() as u32, arg_ptr, 0, 0],
+            main_stack_top(linked.base, linked.mem_bytes),
+            vitaslop_runtime::host_calls::MAIN_THID,
+            priority,
+        ) else {
+            drop(engine);
+            return Err((
+                Arc::try_unwrap(host)
+                    .unwrap_or_else(|_| panic!("host still shared after Dynarmic spawn refusal"))
+                    .into_inner()
+                    .unwrap_or_else(|e| e.into_inner()),
+                "Dynarmic main thread construction refused".into(),
+            ));
+        };
+        {
+            let h = host.clone();
+            let e = engine.clone();
+            crate::watchdog::register_sync_dump(Box::new(move || match h.try_lock() {
+                Ok(g) => Ok(g.sync_dump_with(&|addr| e.try_read_word(addr).unwrap_or(0))),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    Err("the host lock was held by a thread inside a host call")
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => Err("the host lock is poisoned"),
+            }));
+        }
+        tracing::info!(
+            target: "vitaslop::status",
+            "boot: Dynarmic engine ({} module entries, {} externs, {} redirects, {} ticks/quantum; no transpile or Cranelift compile)",
+            linked.module_inits.len(),
+            externs.len(),
+            redirects.len(),
+            ticks
+        );
+        Ok((
+            ThreadedScheduler {
+                inner: Inner::Dynarmic(Box::new(Scheduler::new(engine, host, main))),
+            },
+            Vec::new(),
+        ))
     }
 
     /// Transpile (or load from `cache`), compile and seed a linked title, and say how its main
@@ -1394,6 +1624,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     pub fn host(&self) -> std::sync::MutexGuard<'_, H> {
         match &self.inner {
             Inner::Baton(b) => b.engine().host.lock().unwrap_or_else(|e| e.into_inner()),
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(b) => b.core().host().lock().unwrap_or_else(|e| e.into_inner()),
             Inner::Smp(s) => s.host(),
         }
     }
@@ -1404,6 +1636,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     pub fn fault_log(&self) -> vitaslop_runtime::fault::FaultLog {
         match &self.inner {
             Inner::Baton(b) => b.core().faults().clone(),
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(b) => b.core().faults().clone(),
             Inner::Smp(_) => vitaslop_runtime::fault::FaultLog::new(),
         }
     }
@@ -1412,6 +1646,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     pub fn runtime_stats(&self) -> crate::RuntimeStats {
         match &self.inner {
             Inner::Baton(b) => b.engine().runtime_stats(),
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(_) => crate::RuntimeStats::default(),
             Inner::Smp(s) => s.runtime_stats(),
         }
     }
@@ -1419,6 +1655,18 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// Whether this run is the PARALLEL engine (`crate::smp`).
     pub fn is_smp(&self) -> bool {
         matches!(self.inner, Inner::Smp(_))
+    }
+
+    /// Whether this run is the Dynarmic engine.
+    pub fn is_dynarmic(&self) -> bool {
+        #[cfg(feature = "dynarmic")]
+        {
+            matches!(self.inner, Inner::Dynarmic(_))
+        }
+        #[cfg(not(feature = "dynarmic"))]
+        {
+            false
+        }
     }
 
     /// Whether a frame's scenes must be taken THROUGH ITS FLIP only - the parallel engine
@@ -1449,6 +1697,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         match &self.inner {
             Inner::Smp(s) => s.frame_advance_us(frame),
             Inner::Baton(_) => None,
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(_) => None,
         }
     }
 
@@ -1458,6 +1708,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         match &self.inner {
             Inner::Smp(s) => s.frame_span_us(from, to),
             Inner::Baton(_) => None,
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(_) => None,
         }
     }
 
@@ -1467,6 +1719,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         match &self.inner {
             Inner::Smp(s) => s.late_handle(),
             Inner::Baton(_) => None,
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(_) => None,
         }
     }
 
@@ -1475,6 +1729,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         match &self.inner {
             Inner::Smp(s) => s.late_opened(),
             Inner::Baton(_) => 0,
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(_) => 0,
         }
     }
 
@@ -1484,6 +1740,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         match &self.inner {
             Inner::Smp(s) => Some(s.report()),
             Inner::Baton(_) => None,
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(_) => None,
         }
     }
 
@@ -1496,6 +1754,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     ) -> R {
         match &mut self.inner {
             Inner::Baton(b) => b.core_mut().with_host_words(f),
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(b) => b.core_mut().with_host_words(f),
             Inner::Smp(s) => {
                 let mut f = Some(f);
                 let mut out = None;
@@ -1515,6 +1775,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     pub fn read_guest(&self, addr: u32, len: usize) -> Vec<u8> {
         match &self.inner {
             Inner::Baton(b) => b.engine().read_guest(addr, len),
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(b) => b.engine().read_guest(addr, len),
             Inner::Smp(s) => s.engine_read_guest(addr, len),
         }
     }
@@ -1523,6 +1785,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     pub fn write_guest(&self, addr: u32, bytes: &[u8]) {
         match &self.inner {
             Inner::Baton(b) => b.engine().write_guest(addr, bytes),
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(b) => b.engine().write_guest(addr, bytes),
             Inner::Smp(s) => s.engine_write_guest(addr, bytes),
         }
     }
@@ -1534,6 +1798,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     pub fn read_guest_into(&self, addr: u32, buf: &mut [u8]) -> bool {
         match &self.inner {
             Inner::Baton(b) => b.engine().read_guest_into(addr, buf),
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(b) => b.engine().read_guest_into(addr, buf),
             Inner::Smp(s) => s.engine_read_guest_into(addr, buf),
         }
     }
@@ -1546,6 +1812,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
                 let e = b.engine();
                 (e.base, e.shared_mem.data().len())
             }
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(b) => b.engine().guest_region(),
             Inner::Smp(s) => s.guest_region(),
         }
     }
@@ -1555,6 +1823,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     pub fn frames(&self) -> u64 {
         match &self.inner {
             Inner::Baton(b) => b.frames(),
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(b) => b.frames(),
             Inner::Smp(s) => s.frames(),
         }
     }
@@ -1564,6 +1834,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     pub fn rounds_total(&self) -> u64 {
         match &self.inner {
             Inner::Baton(b) => b.rounds_total(),
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(b) => b.rounds_total(),
             Inner::Smp(s) => s.resumes(),
         }
     }
@@ -1573,6 +1845,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     pub fn thread_census(&self) -> (usize, usize) {
         match &self.inner {
             Inner::Baton(b) => b.thread_census(),
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(b) => b.thread_census(),
             Inner::Smp(s) => s.census(),
         }
     }
@@ -1582,6 +1856,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     pub fn cpu_share_report(&self) -> String {
         match &self.inner {
             Inner::Baton(b) => b.cpu_share_report(),
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(b) => b.cpu_share_report(),
             Inner::Smp(s) => s.report(),
         }
     }
@@ -1591,6 +1867,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     pub fn runnable_report(&self) -> String {
         match &self.inner {
             Inner::Baton(b) => b.runnable_report(vitaslop_runtime::host_calls::guest_cores()),
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(b) => b.runnable_report(vitaslop_runtime::host_calls::guest_cores()),
             Inner::Smp(s) => s.report(),
         }
     }
@@ -1600,6 +1878,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     pub fn fuel_report(&self) -> (u64, u64, u64) {
         match &self.inner {
             Inner::Baton(b) => b.fuel_report(),
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(b) => b.fuel_report(),
             Inner::Smp(s) => s.fuel_report(),
         }
     }
@@ -1609,6 +1889,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     pub fn arm_report(&self) -> u64 {
         match &self.inner {
             Inner::Baton(b) => b.arm_report(),
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(b) => b.arm_report(),
             Inner::Smp(s) => s.arm_report(),
         }
     }
@@ -1618,6 +1900,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     pub fn run(&mut self) -> RunReport {
         match &mut self.inner {
             Inner::Baton(b) => b.run(),
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(b) => b.run(),
             Inner::Smp(s) => s.run_frames(u64::MAX),
         }
     }
@@ -1627,6 +1911,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     pub fn run_frames(&mut self, max_frames: u64, max_rounds: u64) -> RunReport {
         match &mut self.inner {
             Inner::Baton(b) => b.run_frames(max_frames, max_rounds),
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(b) => b.run_frames(max_frames, max_rounds),
             // No round cap: the parallel engine bounds a run by its frame gate, and a worker
             // that spins is preempted by its own quantum.
             Inner::Smp(s) => s.run_frames(max_frames),
@@ -1644,6 +1930,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     ) -> RunReport {
         match &mut self.inner {
             Inner::Baton(b) => b.run_frames_interruptible(max_frames, max_rounds, interrupt),
+            #[cfg(feature = "dynarmic")]
+            Inner::Dynarmic(b) => b.run_frames_interruptible(max_frames, max_rounds, interrupt),
             Inner::Smp(s) => s.run_frames_interruptible(max_frames, &interrupt),
         }
     }
@@ -3816,6 +4104,91 @@ pub static HOST_CALL_WAIT: LockWait =
 mod tests {
     use super::*;
     use transpiler::DecodeGapReason;
+
+    #[test]
+    fn dynarmic_selection_and_quantum() {
+        assert!(dynarmic_selected(None, true));
+        assert!(dynarmic_selected(Some("1"), true));
+        assert!(!dynarmic_selected(Some("0"), true));
+        assert!(!dynarmic_selected(Some(" off "), true));
+        assert!(!dynarmic_selected(None, false));
+        assert_eq!(dynarmic_quantum_ticks(5_000_000), 506_586);
+        assert_eq!(dynarmic_quantum_ticks(1), 1);
+        assert_eq!(dynarmic_quantum_ticks(u64::MAX), 1_868_972_458_664_845_382);
+    }
+
+    fn linked_for_dynarmic_test() -> vitaslop_runtime::link::LinkedProgram {
+        let base = 0x8100_0000;
+        let mut image = Vec::new();
+        for half in [0x2407u16, 0x4770, 0x4620, 0x4770] {
+            image.extend_from_slice(&half.to_le_bytes());
+        }
+        vitaslop_runtime::link::LinkedProgram {
+            base,
+            image,
+            mem_bytes: 2 * 1024 * 1024,
+            entries: vec![base, base + 4],
+            arm_entries: Vec::new(),
+            externs: Vec::new(),
+            redirects: Vec::new(),
+            imports: Vec::new(),
+            inline_imports: Vec::new(),
+            noreturn_imports: Vec::new(),
+            module_inits: vec![base, base + 4],
+            main_entry: base + 4,
+            process_param: 0,
+            tls_template: (0, 0, 0),
+            alloc_base: base + 0x10000,
+            host_import_count: 0,
+            unresolved_var_imports: Vec::new(),
+            tls_var_imports: Vec::new(),
+            unhandled_imports: Vec::new(),
+            loaded_modules: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn dynarmic_stub_dedup_and_conflicts() {
+        let mut linked = linked_for_dynarmic_test();
+        linked.imports = vec![(1, 2), (1, 2), (1, 3)];
+        linked.externs = vec![
+            transpiler::Extern { addr: 0x1000, import: 0 },
+            transpiler::Extern { addr: 0x1000, import: 1 },
+        ];
+        linked.redirects = vec![
+            transpiler::Redirect { addr: 0x2000, target: 0x3000, thumb: true },
+            transpiler::Redirect { addr: 0x2000, target: 0x3000, thumb: true },
+        ];
+        let (externs, redirects) = dynarmic_stubs(&linked).unwrap();
+        assert_eq!(externs, [(0x1000, 0)]);
+        assert_eq!(redirects, [(0x2000, 0x3000, true)]);
+        linked.externs.push(transpiler::Extern { addr: 0x1000, import: 2 });
+        assert!(dynarmic_stubs(&linked).is_err());
+    }
+
+    #[cfg(feature = "dynarmic")]
+    #[test]
+    fn dynarmic_retail_sequence_runs_through_threaded_scheduler() {
+        let linked = linked_for_dynarmic_test();
+        let host = vitaslop_runtime::VitaEnv::new(
+            Vec::new(),
+            linked.base,
+            linked.mem_bytes,
+            Box::new(vitaslop_runtime::DeterministicWorld::default()),
+        );
+        let (mut sched, stubs) =
+            ThreadedScheduler::from_linked_dynarmic(&linked, host, DEFAULT_QUANTUM_FUEL)
+                .unwrap_or_else(|(_, why)| panic!("Dynarmic construction: {why}"));
+        assert!(sched.is_dynarmic());
+        assert!(stubs.is_empty());
+        assert_eq!(sched.guest_region(), (linked.base, linked.mem_bytes as usize));
+        assert_eq!(sched.read_guest(linked.base, 2), [0x07, 0x24]);
+        sched.write_guest(linked.base + 0x100, &[9, 8, 7]);
+        let mut buf = [0u8; 3];
+        assert!(sched.read_guest_into(linked.base + 0x100, &mut buf));
+        assert_eq!(buf, [9, 8, 7]);
+        assert!(matches!(sched.run(), RunReport::Finished(7)));
+    }
 
     #[test]
     fn compile_module_reports_the_precise_validation_error() {

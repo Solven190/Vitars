@@ -1,12 +1,15 @@
-//! Opt-in Dynarmic build. Default builds do nothing here: the Wasm
-//! backend stays default and needs no CMake, Boost or Dynarmic tree.
+//! Opt-in Dynarmic build. Default builds do nothing here and need
+//! no CMake, Boost or Dynarmic tree; builds that compile the
+//! backend select it by default with Wasm as fallback.
 //!
 //! With the `dynarmic-link` feature, this drives CMake over the
 //! pinned Dynarmic submodule at `external/dynarmic` (or the
 //! `VITARS_DYNARMIC_DIR` override) with pre-fetched Boost headers in
 //! `VITARS_BOOST_DIR`, then links the shim and Dynarmic static
 //! libraries. It never downloads anything: fetching is a CI/local
-//! setup step so Cargo builds stay offline and locked.
+//! setup step so Cargo builds stay offline and locked. Android
+//! builds need `ANDROID_NDK_HOME` (or `NDK_HOME`) and take the NDK
+//! API level from `VITARS_ANDROID_PLATFORM` (default android-29).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,6 +17,9 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-env-changed=VITARS_DYNARMIC_DIR");
     println!("cargo:rerun-if-env-changed=VITARS_BOOST_DIR");
+    println!("cargo:rerun-if-env-changed=VITARS_ANDROID_PLATFORM");
+    println!("cargo:rerun-if-env-changed=ANDROID_NDK_HOME");
+    println!("cargo:rerun-if-env-changed=NDK_HOME");
     if std::env::var_os("CARGO_FEATURE_DYNARMIC_LINK").is_none() {
         return;
     }
@@ -48,6 +54,7 @@ fn main() {
         .env("VITARS_DYNARMIC_DIR", &dynarmic_dir)
         .env("VITARS_BOOST_DIR", &boost_dir);
     // Android cross-build: use the NDK toolchain when cargo-ndk set it up.
+    let mut android_ndk: Option<PathBuf> = None;
     if target.contains("android") {
         if let Ok(ndk) = std::env::var("ANDROID_NDK_HOME").or_else(|_| std::env::var("NDK_HOME")) {
             configure.arg(format!(
@@ -55,9 +62,13 @@ fn main() {
             ));
             configure.arg("-DANDROID_ABI=arm64-v8a");
             configure.arg("-DANDROID_STL=c++_static");
-            let platform =
-                std::env::var("ANDROID_PLATFORM").unwrap_or_else(|_| "android-29".into());
+            // Deliberately not ANDROID_PLATFORM: that name is taken by
+            // the SDK platform in CI (android-37.1) and by cargo-ndk
+            // (a bare API number), neither of which is the NDK API
+            // level this build must pin. Default matches minSdk 29.
+            let platform = android_platform();
             configure.arg(format!("-DANDROID_PLATFORM={platform}"));
+            android_ndk = Some(PathBuf::from(ndk));
         } else {
             panic!("dynarmic-link for Android needs ANDROID_NDK_HOME or NDK_HOME");
         }
@@ -116,8 +127,18 @@ fn main() {
             );
         }
     }
-    if target.contains("apple") || target.contains("android") {
-        // Android NDK and Apple both use libc++.
+    if target.contains("android") {
+        // ANDROID_STL=c++_static above: link the static libc++ and
+        // its ABI library, in that order, after the Dynarmic
+        // archives that use them. Plain `-lc++` would resolve to
+        // libc++_shared.so, which is not packaged in the APK, so
+        // the cdylib would fail to load on device.
+        if let Some(dir) = android_ndk.as_ref().and_then(|ndk| ndk_stl_dir(ndk)) {
+            println!("cargo:rustc-link-search=native={}", dir.display());
+        }
+        println!("cargo:rustc-link-lib=static=c++_static");
+        println!("cargo:rustc-link-lib=static=c++abi");
+    } else if target.contains("apple") {
         println!("cargo:rustc-link-lib=c++");
     } else if !target.contains("windows") {
         println!("cargo:rustc-link-lib=stdc++");
@@ -134,6 +155,36 @@ fn main() {
         dynarmic_dir.join("CMakeLists.txt").display()
     );
     println!("cargo:rerun-if-changed={boost_dir}/boost/version.hpp");
+}
+
+/// NDK API level for the CMake toolchain, from
+/// `VITARS_ANDROID_PLATFORM` (`android-29` or bare `29`), defaulting
+/// to android-29 (minSdk). Anything else is a build error rather
+/// than a silently wrong platform.
+fn android_platform() -> String {
+    let raw = std::env::var("VITARS_ANDROID_PLATFORM").unwrap_or_else(|_| "android-29".into());
+    let level = raw.strip_prefix("android-").unwrap_or(&raw);
+    assert!(
+        !level.is_empty() && level.bytes().all(|b| b.is_ascii_digit()),
+        "VITARS_ANDROID_PLATFORM must be android-<api> or <api>, got {raw:?}"
+    );
+    format!("android-{level}")
+}
+
+/// Directory holding the NDK's static STL archives for arm64, so
+/// `-lc++_static`/`-lc++abi` resolve even when the linker driver
+/// does not add the sysroot library path itself. The prebuilt host
+/// tag varies (linux-x86_64, darwin-x86_64), so probe it.
+fn ndk_stl_dir(ndk: &Path) -> Option<PathBuf> {
+    let prebuilt = ndk.join("toolchains/llvm/prebuilt");
+    let entries = std::fs::read_dir(&prebuilt).ok()?;
+    for entry in entries.flatten() {
+        let dir = entry.path().join("sysroot/usr/lib/aarch64-linux-android");
+        if dir.join("libc++_static.a").is_file() && dir.join("libc++abi.a").is_file() {
+            return Some(dir);
+        }
+    }
+    None
 }
 
 fn run(cmd: &mut Command, what: &str) {

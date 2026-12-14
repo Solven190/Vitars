@@ -14,7 +14,7 @@
 //! perfectly runnable and getting exactly what it asks for, forever.
 //!
 //! So the observer has to be OUTSIDE the guest and keyed on WALL CLOCK. This thread watches
-//! [`crate::threaded::current_frame`], and when it has not moved for `VITASLOP_STALL_WATCHDOG`
+//! [`vitaslop_runtime::sched::current_frame`], and when it has not moved for `VITASLOP_STALL_WATCHDOG`
 //! seconds it prints what is knowable from outside and stops the process.
 //!
 //! # What it prints, and why it is a window and not a total
@@ -138,11 +138,11 @@ pub fn spawn(what: &str) -> Result<bool, String> {
 
 fn watch(secs: u64, what: &str) {
     let budget = Duration::from_secs(secs);
-    let mut last_frame = crate::threaded::current_frame();
+    let mut last_frame = vitaslop_runtime::sched::current_frame();
     let mut last_move = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(500));
-        let f = crate::threaded::current_frame();
+        let f = vitaslop_runtime::sched::current_frame();
         if f != last_frame {
             last_frame = f;
             last_move = Instant::now();

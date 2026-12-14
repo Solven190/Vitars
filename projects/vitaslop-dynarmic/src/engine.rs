@@ -6,10 +6,12 @@
 //!
 //! Import stubs are trapped in `read_code32`: fetching a stub
 //! address synthesizes an SVC whose immediate carries the dense
-//! import index, guest memory itself is never patched, and data
-//! reads of a stub still see the real bytes. Inter-module redirects
-//! synthesize a branch to the target instead. Entry return uses a
-//! sentinel address outside guest memory with the same trick.
+//! import index, guest memory itself is never patched for them, and
+//! data reads of a stub still see the real bytes. Inter-module
+//! redirects are patched into guest memory at construction as an
+//! 8-byte veneer (`ldr pc, [pc, #-4]` plus the target literal, Thumb
+//! bit included), so code and data reads agree. Entry return uses a
+//! sentinel address outside guest memory with the SVC trick.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -35,8 +37,9 @@ struct Shared<H> {
     host: Arc<Mutex<H>>,
     mem: Mutex<Vec<u8>>,
     base: u32,
+    mem_len: usize,
     externs: HashMap<u32, u32>,
-    redirects: HashMap<u32, (u32, bool)>,
+    thumb_entries: bool,
     handles: Mutex<Vec<JitHandle>>,
     monitor: Monitor,
     quantum_ticks: u64,
@@ -50,7 +53,6 @@ struct MemView<'a> {
     bytes: &'a mut [u8],
     base: u32,
     externs: &'a HashMap<u32, u32>,
-    redirects: &'a HashMap<u32, (u32, bool)>,
 }
 
 impl MemView<'_> {
@@ -101,25 +103,6 @@ macro_rules! mem_impl {
             if let Some(&index) = self.externs.get(&a) {
                 return Some(0xEF00_0000 | IMPORT_IMM_BASE | index);
             }
-            // Redirect veneer synthesized as MOVW/MOVT r12, target
-            // (Thumb bit included); BX r12. A literal load would be a
-            // data read and see real guest bytes, not the synthesis.
-            if let Some(&(target, thumb)) = self.redirects.get(&a) {
-                let imm = target | u32::from(thumb);
-                return Some(0xE300_C000 | ((imm >> 12) & 0xF0000) | (imm & 0xFFF));
-            }
-            if let Some(&(target, thumb)) =
-                a.checked_sub(4).and_then(|stub| self.redirects.get(&stub))
-            {
-                let imm = target | u32::from(thumb);
-                return Some(0xE340_C000 | ((imm >> 28) << 16) | ((imm >> 16) & 0xFFF));
-            }
-            if a.checked_sub(8)
-                .and_then(|stub| self.redirects.get(&stub))
-                .is_some()
-            {
-                return Some(0xE12F_FF1C); // bx r12
-            }
             self.read32(a).ok()
         }
         fn write_exclusive8(&mut self, a: u32, v: u8, e: u8) -> Result<bool, MemFault> {
@@ -162,15 +145,122 @@ impl GuestMemory for MemView<'_> {
 }
 
 /// The Dynarmic implementation of the scheduler engine seam.
+/// Cloning shares the same guest memory, host and thread handles,
+/// so a front-end can keep a handle for memory access and host
+/// queries while the scheduler owns another clone.
 pub struct DynarmicEngine<H> {
     shared: Arc<Shared<H>>,
+}
+
+impl<H> Clone for DynarmicEngine<H> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+impl<H> DynarmicEngine<H> {
+    /// The shared host, for a scheduler/front-end that owns the run.
+    pub fn host_handle(&self) -> Arc<Mutex<H>> {
+        self.shared.host.clone()
+    }
+
+    /// `(guest base, bytes)` of the shared guest memory.
+    pub fn guest_region(&self) -> (u32, usize) {
+        (self.shared.base, self.shared.mem_len)
+    }
+
+    fn offset(&self, addr: u32, len: usize) -> Option<usize> {
+        let off = addr.checked_sub(self.shared.base)? as usize;
+        (off.checked_add(len)? <= self.shared.mem_len).then_some(off)
+    }
+
+    /// Read `len` bytes of guest memory at `addr`. Returns an empty
+    /// vec if the range is out of bounds.
+    pub fn read_guest(&self, addr: u32, len: usize) -> Vec<u8> {
+        let Some(off) = self.offset(addr, len) else {
+            return Vec::new();
+        };
+        let mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
+        mem.get(off..off + len)
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default()
+    }
+
+    /// Bulk-read guest memory into `buf`; false (leaving `buf`
+    /// untouched) if the range is out of bounds.
+    pub fn read_guest_into(&self, addr: u32, buf: &mut [u8]) -> bool {
+        let Some(off) = self.offset(addr, buf.len()) else {
+            return false;
+        };
+        let mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
+        match mem.get(off..off + buf.len()) {
+            Some(src) => {
+                buf.copy_from_slice(src);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Write guest memory at `addr`; out-of-range writes are
+    /// dropped. Compiled code covering the range is invalidated.
+    pub fn write_guest(&self, addr: u32, bytes: &[u8]) {
+        let Some(off) = self.offset(addr, bytes.len()) else {
+            return;
+        };
+        {
+            let mut mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(dst) = mem.get_mut(off..off + bytes.len()) {
+                dst.copy_from_slice(bytes);
+            } else {
+                return;
+            }
+        }
+        for handle in self
+            .shared
+            .handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            handle.invalidate(addr, bytes.len());
+        }
+    }
+
+    /// Guest word at `addr`, or `None` when out of bounds or guest
+    /// memory is currently locked by a running resume. Never
+    /// blocks, so a watchdog on another host thread can sample
+    /// guest state while a thread is stalled inside `resume`.
+    pub fn try_read_word(&self, addr: u32) -> Option<u32> {
+        let mem = match self.shared.mem.try_lock() {
+            Ok(mem) => mem,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let off = addr.checked_sub(self.shared.base)? as usize;
+        let bytes: [u8; 4] = mem.get(off..off.checked_add(4)?)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    }
 }
 
 impl<H: ImportDispatch> DynarmicEngine<H> {
     /// Stand up shared guest memory seeded with `code` at `base`.
     /// `externs` maps import stub address to dense import index;
-    /// `redirects` maps stub address to guest target. `host` is the
-    /// same shared host the scheduler holds.
+    /// `redirects` maps stub address to `(guest target, thumb)` and
+    /// each stub is patched in guest memory with an 8-byte veneer
+    /// (`ldr pc, [pc, #-4]` plus the target literal). Identical
+    /// duplicate externs/redirects are deduplicated; conflicting
+    /// ones (same stub, different index/target, or anything landing
+    /// on a redirect stub or its literal at stub+4) are rejected.
+    /// `thumb_entries` says every thread entry (spawn, main, entry
+    /// sequence) starts in Thumb state even when its address is even:
+    /// the retail linker and host strip the Thumb bit from entry
+    /// addresses, so the bit cannot be recovered from the address.
+    /// Guest-call and EXIT-handler entries keep their own Thumb bit
+    /// either way. `host` is the same shared host the scheduler
+    /// holds.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         code: &[u8],
@@ -178,6 +268,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
         mem_bytes: u32,
         externs: &[(u32, u32)],
         redirects: &[(u32, u32, bool)],
+        thumb_entries: bool,
         host: Arc<Mutex<H>>,
         quantum_ticks: u64,
         code_cache_size: usize,
@@ -186,36 +277,68 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
         if (mem_bytes as usize) < code.len() || quantum_ticks == 0 {
             return None;
         }
-        // Reject ambiguous traps: duplicate stubs, extern/redirect
-        // collisions, and anything at redirect stub+4 (the literal).
-        {
-            let mut seen = std::collections::HashSet::new();
-            for &(addr, index) in externs {
-                if index >= IMPORT_IMM_BASE || !seen.insert(addr) {
-                    return None;
+        // Reject ambiguous traps and veneers before standing
+        // anything up.
+        let mut extern_map: HashMap<u32, u32> = HashMap::new();
+        for &(addr, index) in externs {
+            if index >= IMPORT_IMM_BASE || addr == RETURN_ADDR {
+                return None;
+            }
+            match extern_map.get(&addr) {
+                Some(&existing) if existing != index => return None,
+                Some(_) => {}
+                None => {
+                    extern_map.insert(addr, index);
                 }
             }
-            for &(addr, _, _) in redirects {
-                if !seen.insert(addr)
-                    || seen.contains(&addr.wrapping_add(4))
-                    || seen.contains(&addr.wrapping_add(8))
-                {
-                    return None;
+        }
+        let mut redirect_map: HashMap<u32, (u32, bool)> = HashMap::new();
+        for &(addr, target, thumb) in redirects {
+            match redirect_map.get(&addr) {
+                Some(&existing) if existing != (target, thumb) => return None,
+                Some(_) => {}
+                None => {
+                    redirect_map.insert(addr, (target, thumb));
                 }
-                seen.insert(addr.wrapping_add(4));
-                seen.insert(addr.wrapping_add(8));
+            }
+        }
+        for &stub in redirect_map.keys() {
+            // The veneer is 8 bytes of real guest memory: it must
+            // fit, be word-aligned, and own both its words. An
+            // extern or another redirect at stub+4 would overwrite
+            // (or be overwritten by) the literal.
+            let off = stub.checked_sub(base)?;
+            if stub % 4 != 0 || u64::from(off) + 8 > u64::from(mem_bytes) {
+                return None;
+            }
+            let literal = stub.wrapping_add(4);
+            if extern_map.contains_key(&stub)
+                || extern_map.contains_key(&literal)
+                || redirect_map.contains_key(&literal)
+            {
+                return None;
             }
         }
         let monitor = Monitor::new(max_threads)?;
         let mut mem = vec![0u8; mem_bytes as usize];
         mem[..code.len()].copy_from_slice(code);
+        // Patch redirect veneers into engine memory:
+        // `ldr pc, [pc, #-4]` loads the literal at stub+4 into pc,
+        // switching to Thumb when the literal's low bit is set.
+        for (&stub, &(target, thumb)) in &redirect_map {
+            let off = (stub - base) as usize;
+            mem[off..off + 4].copy_from_slice(&0xE51F_F004u32.to_le_bytes());
+            let literal = target | u32::from(thumb);
+            mem[off + 4..off + 8].copy_from_slice(&literal.to_le_bytes());
+        }
         Some(Self {
             shared: Arc::new(Shared {
                 host,
+                mem_len: mem.len(),
                 mem: Mutex::new(mem),
                 base,
-                externs: externs.iter().copied().collect(),
-                redirects: redirects.iter().map(|&(a, t, th)| (a, (t, th))).collect(),
+                externs: extern_map,
+                thumb_entries,
                 handles: Mutex::new(Vec::new()),
                 monitor,
                 quantum_ticks,
@@ -225,6 +348,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
     }
 
     /// Convenience constructor with default quantum and code cache.
+    /// Entries keep their own Thumb bit (`thumb_entries` is false).
     pub fn with_defaults(
         code: &[u8],
         base: u32,
@@ -239,6 +363,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
             mem_bytes,
             externs,
             redirects,
+            false,
             host,
             DEFAULT_QUANTUM_TICKS,
             DEFAULT_CODE_CACHE,
@@ -246,7 +371,8 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
         )
     }
 
-    /// Spawn the main thread at `entry` (Thumb bit preserved).
+    /// Spawn the main thread at `entry` (Thumb bit preserved, or
+    /// forced Thumb by `thumb_entries`).
     pub fn spawn_main(
         &self,
         entry: u32,
@@ -254,51 +380,80 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
         thid: i32,
         priority: i32,
     ) -> Option<DynarmicThread<H>> {
-        self.spawn_entry(&Reentry {
-            entry,
-            arg_len: 0,
-            arg_ptr: 0,
-            r2: 0,
-            r3: 0,
-            stack_top,
-            thid,
-            priority,
-        })
+        self.spawn_seq(&[entry], [0; 4], stack_top, thid, priority)
     }
 
-    fn spawn_entry(&self, reentry: &Reentry) -> Option<DynarmicThread<H>> {
+    /// Spawn the main thread running `entries` in sequence on one
+    /// thread: every `module_start` in load order, then the eboot
+    /// entry last. TLS is allocated and seeded once, before the
+    /// first entry. Only the last entry receives `args` in r0..r3;
+    /// earlier entries start with r0..r3 zeroed, as a loader calls
+    /// `module_start(0, NULL)`. Each entry starts on a fresh stack
+    /// (`stack_top`) but otherwise preserves the register file, VFP
+    /// state and thread pointers the previous entry left. The host
+    /// is told `thread_entry_starting(thid, false)` for each
+    /// intermediate entry and `true` for the last, so EXIT event
+    /// handlers are owed only when the last entry ends. An
+    /// intermediate entry that returns, or ends itself with
+    /// `SvcOutcome::ThreadExit`, advances to the next entry;
+    /// `Halt`/`Fatal` finish the thread. Empty `entries` is
+    /// rejected.
+    pub fn spawn_main_seq(
+        &self,
+        entries: &[u32],
+        args: [u32; 4],
+        stack_top: u32,
+        thid: i32,
+        priority: i32,
+    ) -> Option<DynarmicThread<H>> {
+        self.spawn_seq(entries, args, stack_top, thid, priority)
+    }
+
+    fn spawn_seq(
+        &self,
+        entries: &[u32],
+        args: [u32; 4],
+        stack_top: u32,
+        thid: i32,
+        priority: i32,
+    ) -> Option<DynarmicThread<H>> {
+        let (&first, rest) = entries.split_first()?;
+        let last = rest.is_empty();
         let mut backend = DynarmicBackend::new(&self.shared.monitor, self.shared.code_cache_size)?;
         let mut state = CpuState::default();
-        state.regs[0] = reentry.arg_len;
-        state.regs[1] = reentry.arg_ptr;
-        state.regs[2] = reentry.r2;
-        state.regs[3] = reentry.r3;
-        state.regs[13] = reentry.stack_top;
+        state.regs[..4].copy_from_slice(if last { &args } else { &[0; 4] });
+        state.regs[13] = stack_top;
         state.regs[14] = RETURN_ADDR; // even: ARM trap regardless of entry mode
-        state.regs[15] = reentry.entry & !1;
-        if reentry.entry & 1 != 0 {
+        state.regs[15] = first & !1;
+        if self.shared.thumb_entries || first & 1 != 0 {
             state.cpsr |= 1 << 5;
         }
-        // TLS: host allocates the block and may hand back an init
-        // image to copy into its head.
+        // Reset before asking the host for TLS: that call marks the
+        // block seeded on first handout, so failing construction
+        // after it would leave a fallback engine an unseeded block.
+        // TPIDRURO is filled in below; `run` syncs state to the JIT.
+        if !backend.reset(state) {
+            return None;
+        }
+        // TLS: host allocates the block once for the whole sequence
+        // and may hand back an init image to copy into its head.
         let (tls_base, init_src, init_len) = {
             let mut host = self.shared.host.lock().unwrap_or_else(|e| e.into_inner());
-            host.set_current_thread(reentry.thid);
-            host.thread_tls_base(reentry.thid)
+            host.set_current_thread(thid);
+            host.thread_tls_base(thid)
         };
-        state.tpidruro = tls_base;
-        if init_len > 0 {
+        backend.state_mut().tpidruro = tls_base;
+        if init_len > 0 && tls_base != 0 {
             let mut mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
             let base = self.shared.base;
             let src = init_src.wrapping_sub(base) as usize;
             let dst = tls_base.wrapping_sub(base) as usize;
             let len = init_len as usize;
-            if src + len <= mem.len() && dst + len <= mem.len() {
+            if src.checked_add(len).is_some_and(|end| end <= mem.len())
+                && dst.checked_add(len).is_some_and(|end| end <= mem.len())
+            {
                 mem.copy_within(src..src + len, dst);
             }
-        }
-        if !backend.reset(state) {
-            return None;
         }
         {
             let mut handles = self
@@ -311,17 +466,22 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
         }
         {
             let mut host = self.shared.host.lock().unwrap_or_else(|e| e.into_inner());
-            host.thread_entry_starting(reentry.thid, true);
+            host.set_current_thread(thid);
+            host.thread_entry_starting(thid, last);
         }
         Some(DynarmicThread {
             backend: Some(backend),
             shared: self.shared.clone(),
-            thid: reentry.thid,
-            priority: reentry.priority,
+            thid,
+            priority,
             frames: Vec::new(),
             finished: false,
             pending_resume_code: false,
             return_code: None,
+            // Remaining entries, reversed so `pop` takes the next.
+            pending_entries: rest.iter().rev().copied().collect(),
+            seq_args: args,
+            stack_top,
         })
     }
 }
@@ -330,37 +490,22 @@ impl<H: ImportDispatch> GuestEngine for DynarmicEngine<H> {
     type Thread = DynarmicThread<H>;
 
     fn spawn(&mut self, reentry: &Reentry) -> Result<DynarmicThread<H>, ()> {
-        self.spawn_entry(reentry).ok_or(())
+        self.spawn_seq(
+            &[reentry.entry],
+            [reentry.arg_len, reentry.arg_ptr, reentry.r2, reentry.r3],
+            reentry.stack_top,
+            reentry.thid,
+            reentry.priority,
+        )
+        .ok_or(())
     }
 
     fn write_mem(&mut self, addr: u32, bytes: &[u8]) {
-        let mut mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
-        let off = addr.wrapping_sub(self.shared.base) as usize;
-        if off + bytes.len() <= mem.len() {
-            mem[off..off + bytes.len()].copy_from_slice(bytes);
-        }
-        drop(mem);
-        for handle in self
-            .shared
-            .handles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-        {
-            handle.invalidate(addr, bytes.len());
-        }
+        self.write_guest(addr, bytes);
     }
 
     fn read_mem(&self, addr: u32, out: &mut [u8]) -> bool {
-        let mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
-        let off = addr.wrapping_sub(self.shared.base) as usize;
-        match mem.get(off..off + out.len()) {
-            Some(src) => {
-                out.copy_from_slice(src);
-                true
-            }
-            None => false,
-        }
+        self.read_guest_into(addr, out)
     }
     // mirror_base stays None: inline imports are a transpiler
     // emission; Dynarmic executes the real stubs.
@@ -378,6 +523,15 @@ pub struct DynarmicThread<H> {
     finished: bool,
     pending_resume_code: bool,
     return_code: Option<u32>,
+    /// Entry-sequence entries not yet started, reversed so `pop`
+    /// takes the next. Empty outside a sequence's intermediate
+    /// entries (and for ordinary spawned threads).
+    pending_entries: Vec<u32>,
+    /// Launch arguments, handed to the sequence's last entry only.
+    seq_args: [u32; 4],
+    /// Fresh stack top each sequence entry (and EXIT handler)
+    /// starts from.
+    stack_top: u32,
 }
 
 struct CallFrame {
@@ -398,6 +552,7 @@ impl<H> ThreadHandle for DynarmicThread<H> {
     fn release(&mut self) {
         self.backend = None;
         self.frames.clear();
+        self.pending_entries.clear();
     }
     fn fuel_used(&mut self) -> Option<u64> {
         self.backend.as_ref().map(|b| b.ticks_used_total())
@@ -433,6 +588,38 @@ impl<H: ImportDispatch> DynarmicThread<H> {
         state.regs = regs;
         state.ext_regs[..16].copy_from_slice(&vfp);
         Ok(outcome)
+    }
+
+    /// Start the next entry-sequence entry, if any remains.
+    /// Preserves the full CPU state the previous entry left
+    /// (registers, VFP/NEON, FPSCR, thread pointers) apart from
+    /// r0..r3 (launch args on the last entry, zeroed before it),
+    /// the fresh stack, the return sentinel in lr, pc and the
+    /// Thumb bit. Returns false when the sequence is exhausted.
+    fn advance_seq(&mut self) -> bool {
+        let Some(entry) = self.pending_entries.pop() else {
+            return false;
+        };
+        let last = self.pending_entries.is_empty();
+        {
+            let mut host = self.shared.host.lock().unwrap_or_else(|e| e.into_inner());
+            host.set_current_thread(self.thid);
+            host.thread_entry_starting(self.thid, last);
+        }
+        let thumb = self.shared.thumb_entries || entry & 1 != 0;
+        let args = if last { self.seq_args } else { [0; 4] };
+        let state = self.backend.as_mut().expect("backend present").state_mut();
+        state.regs[..4].copy_from_slice(&args);
+        state.regs[13] = self.stack_top;
+        state.regs[14] = RETURN_ADDR;
+        state.regs[15] = entry & !1;
+        if thumb {
+            state.cpsr |= 1 << 5;
+        } else {
+            state.cpsr &= !(1 << 5);
+        }
+        self.pending_resume_code = false;
+        true
     }
 
     fn return_to_caller(&mut self) {
@@ -492,7 +679,6 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     bytes: &mut mem_guard,
                     base: shared.base,
                     externs: &shared.externs,
-                    redirects: &shared.redirects,
                 };
                 self.backend
                     .as_mut()
@@ -564,7 +750,15 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                             Err(end) => return ThreadStep::Finished(end),
                         }
                     }
-                    // Entry returned: run EXIT event handlers first.
+                    // An intermediate sequence entry returned: advance
+                    // to the next entry, preserving the register
+                    // file, VFP state and thread pointers. EXIT
+                    // handlers are owed only after the last entry.
+                    if self.advance_seq() {
+                        continue;
+                    }
+                    // Last (or only) entry returned: run EXIT event
+                    // handlers first.
                     let handlers = {
                         let mut host = self.shared.host.lock().unwrap_or_else(|e| e.into_inner());
                         host.thread_return_calls(self.thid, r0)
@@ -582,6 +776,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                         .clone();
                     for call in handlers.into_iter().rev() {
                         let mut regs = saved.regs;
+                        regs[13] = self.stack_top;
                         {
                             let mut slice = SliceMemory(&mut mem_guard);
                             call.seed(&mut regs, &mut slice, self.shared.base);
@@ -661,8 +856,25 @@ impl<H: ImportDispatch> DynarmicThread<H> {
                 Err(FiberEnd::ProcessHalt(r0))
             }
             SvcOutcome::ThreadExit => {
-                self.finished = true;
                 let r0 = self.backend.as_ref().expect("backend present").state().regs[0];
+                if self.frames.iter().any(|f| f.redispatch == u32::MAX) {
+                    // An EXIT handler exited the thread itself: it
+                    // ends with the code the entry returned, and any
+                    // remaining handlers are skipped.
+                    self.finished = true;
+                    return Err(FiberEnd::ThreadExit(self.return_code.unwrap_or(r0)));
+                }
+                if !self.pending_entries.is_empty() {
+                    // An intermediate sequence entry ended itself
+                    // (a library `module_start` calling
+                    // sceKernelExitThread): that ends the entry, not
+                    // the thread. Any guest-call frames unwind with
+                    // it, exactly as the fiber stack would.
+                    self.frames.clear();
+                    self.advance_seq();
+                    return Ok(None);
+                }
+                self.finished = true;
                 Err(FiberEnd::ThreadExit(r0))
             }
             SvcOutcome::Fatal(msg) => {

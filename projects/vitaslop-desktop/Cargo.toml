@@ -14,6 +14,9 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+dynarmic = ["vitaslop-native/dynarmic"]
+
 [dependencies]
 # The native wasmtime-backed engine (Vm) plus the loader and the engine-agnostic
 # runtime (host calls, capture, World seam). Same stack the headless render tests

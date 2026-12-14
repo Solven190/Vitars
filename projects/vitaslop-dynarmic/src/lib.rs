@@ -1,8 +1,9 @@
-//! CPU backend seam for a future Dynarmic experiment.
+//! CPU backend seam for the Dynarmic engine.
 //!
 //! Design invariants:
-//! - The Wasm/Cranelift backend stays the default and untouched.
-//! - A Dynarmic backend is selected per process, never per game title.
+//! - Builds that compile Dynarmic select it by default for retail
+//!   boot; the Wasm/Cranelift backend stays as opt-out/fallback.
+//! - The backend is selected per process, never per game title.
 //! - Guest services keep running through the existing runtime dispatch;
 //!   the CPU backend only reports SVC/host-call exits with full state.
 //! - One backend instance per guest thread; no instance is shared.

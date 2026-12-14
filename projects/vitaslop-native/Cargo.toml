@@ -9,7 +9,13 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Dynarmic retail engine. Off by default so ordinary native builds need
+# no CMake, Boost or submodule; Android enables it for the APK.
+dynarmic = ["dep:vitaslop-dynarmic"]
+
 [dependencies]
+vitaslop-dynarmic = { path = "../vitaslop-dynarmic", optional = true, features = ["dynarmic-runtime"] }
 vitaslop-transpiler = { path = "../vitaslop-transpiler" }
 vitaslop-runtime = { path = "../vitaslop-runtime" }
 # SELF/ELF loader. Used by the shared boot path (boot_retail) and the

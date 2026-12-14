@@ -175,6 +175,9 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITASLOP_DRAW_RANGE",
     // The per-draw dump of one display frame, readable from the browser's knob box.
     "VITASLOP_DUMP_DRAW_GXP",
+    // Dynarmic retail engine: compiled builds use it unless this is `0`; the
+    // Wasm engine remains the construction-failure fallback.
+    "VITASLOP_DYNARMIC",
     // The TOP arm of the non-suspending-trap A/B: the DERIVED fast set - every `cont!`
     // `VITASLOP_SMP`: serve parked GPU waits before each present, waiting up to <ms> for one; -1 = after it.
     "VITASLOP_EARLY_GRACE_MS",

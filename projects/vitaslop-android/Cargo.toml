@@ -22,6 +22,7 @@ workspace = true
 default = ["video", "aac"]
 video = ["vitaslop-platform/video"]
 aac = ["vitaslop-platform/aac"]
+dynarmic = ["vitaslop-native/dynarmic"]
 
 [dependencies]
 vitaslop-native = { path = "../vitaslop-native" }
