@@ -3864,6 +3864,7 @@ fn dispatch_inner(
         // surface above, for the synchronous calls and at once for the asynchronous ones
         // (see `vita::np`).
         sv_nid::NP_TUS_DELETE_MULTI_SLOT_DATA_ASYNC
+        | sv_nid::NP_TUS_DELETE_MULTI_SLOT_DATA
         | sv_nid::NP_TUS_SET_MULTI_SLOT_VARIABLE_VUSER_ASYNC
         | sv_nid::NP_TUS_SET_DATA
         | sv_nid::NP_TUS_GET_MULTI_SLOT_VARIABLE
@@ -5212,6 +5213,8 @@ mod np_identity_tests {
             (sv_nid::NP_TUS_CREATE_TITLE_CTX, COMMUNITY_NO_LOGIN),
             (sv_nid::NP_TUS_GET_DATA_ASYNC, COMMUNITY_NO_LOGIN),
             (sv_nid::NP_TUS_SET_DATA_ASYNC, COMMUNITY_NO_LOGIN),
+            (sv_nid::NP_TUS_DELETE_MULTI_SLOT_DATA, COMMUNITY_NO_LOGIN),
+            (sv_nid::NP_TUS_DELETE_MULTI_SLOT_DATA_ASYNC, COMMUNITY_NO_LOGIN),
             (sv_nid::NP_TUS_POLL_ASYNC, COMMUNITY_NOT_INITIALIZED),
             (sv_nid::NP_TUS_WAIT_ASYNC, COMMUNITY_NOT_INITIALIZED),
             (np_nid::NP_WORD_FILTER_POLL_ASYNC, COMMUNITY_NOT_INITIALIZED),
