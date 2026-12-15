@@ -2495,7 +2495,8 @@ pub(super) fn paf_sha1_result(ctx: &mut GuestCtx, context: Ptr, dst: Ptr) -> i32
     0
 }
 
-/// char *sceClibStrncat(char *dst, const char *src, SceSize len)
+/// char *sceClibStrncat(char *dst, const char *src, SceSize len), and the
+/// plain `strncat` exports of SceLibc and SceSysmem (`psp2/libc.h`)
 /// Append at most `len` bytes of `src`, then a terminator; returns `dst`.
 #[hostcall]
 pub(super) fn clib_strncat(ctx: &mut GuestCtx, dst: Ptr, src: Ptr, len: u32) -> Ptr {
@@ -7413,5 +7414,71 @@ mod exit_process_for_user_tests {
             assert_eq!(regs[0], status, "exit status left as the guest set it");
         }
         assert_eq!(b, before, "guest memory is byte-identical");
+    }
+}
+
+#[cfg(test)]
+mod libc_strncat_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// Plain `strncat`, dispatched by both raw NIDs (the SceLibc
+    /// and SceSysmem exports): the published header appends at
+    /// most `count` source characters to the destination string,
+    /// always writes a NUL after the appended characters, and
+    /// returns the destination.
+    #[test]
+    fn plain_strncat_appends_at_most_count_and_terminates() {
+        const LIBC: u32 = 0xFBA6_9BC2;
+        const SYSMEM: u32 = 0xA1D1_C32C;
+        assert_eq!(crate::nid::name(LIBC), "strncat");
+        assert_eq!(crate::nid::name(SYSMEM), "strncat");
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, args: [u32; 3]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..3].copy_from_slice(&args);
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        for nid in [LIBC, SYSMEM] {
+            let mut b = vec![0xEEu8; 0x400];
+            b[0x100..0x104].copy_from_slice(b"dst\0");
+            b[0x180..0x187].copy_from_slice(b"append\0");
+            // At most count characters, then the terminator.
+            assert_eq!(run(&mut st, &mut b, nid, [0x100, 0x180, 3]), 0x100);
+            assert_eq!(&b[0x100..0x109], b"dstapp\0\xEE\xEE");
+            // Count past the source end appends the whole source.
+            assert_eq!(run(&mut st, &mut b, nid, [0x100, 0x180, 99]), 0x100);
+            assert_eq!(&b[0x100..0x10E], b"dstappappend\0\xEE");
+            // A zero count appends nothing and keeps the terminator.
+            let before = b.clone();
+            assert_eq!(run(&mut st, &mut b, nid, [0x100, 0x180, 0]), 0x100);
+            assert_eq!(b, before, "zero count writes only the terminator");
+            // Empty destination and empty source.
+            b[0x200] = 0;
+            b[0x220] = 0;
+            assert_eq!(run(&mut st, &mut b, nid, [0x200, 0x180, 2]), 0x200);
+            assert_eq!(&b[0x200..0x204], b"ap\0\xEE");
+            assert_eq!(run(&mut st, &mut b, nid, [0x200, 0x220, 5]), 0x200);
+            assert_eq!(&b[0x200..0x204], b"ap\0\xEE");
+            // A source NUL inside the count stops the append there.
+            b[0x240..0x245].copy_from_slice(b"ab\0cd");
+            assert_eq!(run(&mut st, &mut b, nid, [0x200, 0x240, 5]), 0x200);
+            assert_eq!(&b[0x200..0x206], b"apab\0\xEE");
+            // Nothing outside the destination strings was written.
+            assert!(b[..0x100].iter().all(|&x| x == 0xEE));
+            assert!(b[0x10E..0x180].iter().all(|&x| x == 0xEE));
+            assert_eq!(&b[0x180..0x187], b"append\0");
+        }
     }
 }

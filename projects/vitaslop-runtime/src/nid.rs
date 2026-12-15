@@ -514,6 +514,10 @@ pub mod libkernel {
     pub const CLIB_STRRCHR: u32 = 0x6E72_8AAE;
     pub const CLIB_STRNCASECMP: u32 = 0xB54C_0BE4;
     pub const CLIB_STRNCAT: u32 = 0xA37E_6383;
+    /// Plain `strncat` as exported by SceLibc.
+    pub const STRNCAT_LIBC: u32 = 0xFBA6_9BC2;
+    /// Plain `strncat` as exported by SceSysmem.
+    pub const STRNCAT_SYSMEM: u32 = 0xA1D1_C32C;
     pub const CLIB_STRLCPY: u32 = 0x2CDF_CD1C;
     pub const CLIB_STRLCAT: u32 = 0x70CB_C2D5;
     pub const CLIB_STRTOLL: u32 = 0x2E58_1B88;
@@ -3174,6 +3178,8 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::CLIB_STRNCASECMP => "sceClibStrncasecmp",
         paf::STRNCASECMP => "sce_paf_strncasecmp",
         lk::CLIB_STRNCAT => "sceClibStrncat",
+        lk::STRNCAT_LIBC => "strncat",
+        lk::STRNCAT_SYSMEM => "strncat",
         lk::CLIB_STRLCPY => "sceClibStrlcpy",
         lk::CLIB_STRLCAT => "sceClibStrlcat",
         lk::CLIB_STRTOLL => "sceClibStrtoll",
