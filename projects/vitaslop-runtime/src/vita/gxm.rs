@@ -1692,6 +1692,29 @@ pub(super) fn shader_patcher_get_program_ref_count(ctx: &mut GuestCtx, st: &mut 
     }
 }
 
+/// int sceGxmShaderPatcherAddRefVertexProgram(patcher, vertexProgram)
+/// int sceGxmShaderPatcherAddRefFragmentProgram(patcher, fragmentProgram)
+///
+/// One more reference to a live patched program: the count the getter
+/// reports rises by one, so a later release leaves the program live
+/// until its last reference goes, as a shared create already does.
+/// A program the patcher does not know is
+/// `SCE_GXM_ERROR_INVALID_VALUE`, the same answer the getter gives
+/// for it, and changes nothing.
+pub(super) fn shader_patcher_add_ref_program(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let program = ctx.arg(1);
+    if st.note_program_add_ref(program) {
+        ctx.ret(0);
+    } else {
+        tracing::warn!(
+            target: "vitaslop::warning",
+            program = format_args!("{program:#010x}").to_string(),
+            "shader patcher: add-ref asked for a program this patcher never created"
+        );
+        ctx.ret(SCE_GXM_ERROR_INVALID_VALUE as u32);
+    }
+}
+
 /// int sceGxmBeginScene(context, flags, renderTarget, validRegion,
 ///     vertexSyncObject, fragmentSyncObject, colorSurface, depthStencil) -- 8 args.
 pub(super) fn begin_scene(ctx: &mut GuestCtx, st: &mut VitaState) {
@@ -8168,6 +8191,63 @@ mod gxmvalidationenable_tests {
                 "must dispatch, not stop the run"
             );
         }
+        assert!(b.iter().all(|&x| x == 0xEE), "guest memory untouched");
+    }
+}
+
+#[cfg(test)]
+mod gxmaddrefprogram_tests {
+    use super::*;
+    use crate::host_calls::{SliceMemory, VFP_ARG_COUNT};
+    use crate::world::DeterministicWorld;
+    use crate::{REG_COUNT, SP};
+
+    /// `sceGxmShaderPatcherAddRef{Vertex,Fragment}Program`, dispatched
+    /// by their raw NIDs: a live program gains one reference, which
+    /// the ref-count state and a later release both see, and a
+    /// program the patcher never created is refused with the same
+    /// invalid-value error the ref-count getter answers.
+    #[test]
+    fn add_ref_program_increments_the_ref_count() {
+        const ADD_REF_VERTEX: u32 = 0x0FD1_E589;
+        const ADD_REF_FRAGMENT: u32 = 0x4CD2_D19F;
+        const RELEASE_VERTEX: u32 = 0xAC1F_F2DA;
+        let invalid = 0x805B_0003u32 as i32;
+        let mut st = VitaState::new(0, 0x1000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x1000];
+        // One reference each, as a create leaves them.
+        st.note_program_created(0x1000);
+        st.note_program_created(0x2000);
+        let mut run = |st: &mut VitaState, nid: u32, program: u32| -> i32 {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = 0x100;
+            regs[1] = program;
+            regs[SP] = 0x800;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(&mut b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(outcome, crate::SvcOutcome::Continue),
+                "must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut st, ADD_REF_VERTEX, 0x1000), 0);
+        assert_eq!(st.program_ref_count(0x1000), Some(2), "vertex add-ref");
+        assert_eq!(run(&mut st, ADD_REF_FRAGMENT, 0x2000), 0);
+        assert_eq!(run(&mut st, ADD_REF_FRAGMENT, 0x2000), 0);
+        assert_eq!(st.program_ref_count(0x2000), Some(3), "fragment add-ref");
+        // A program the patcher never created, and no program at all.
+        for program in [0x9999, 0] {
+            assert_eq!(run(&mut st, ADD_REF_VERTEX, program), invalid);
+            assert_eq!(run(&mut st, ADD_REF_FRAGMENT, program), invalid);
+        }
+        assert_eq!(st.program_ref_count(0x1000), Some(2), "refused vertex");
+        assert_eq!(st.program_ref_count(0x2000), Some(3), "refused fragment");
+        // The added reference is real: one release leaves it live.
+        assert_eq!(run(&mut st, RELEASE_VERTEX, 0x1000), 0);
+        assert_eq!(st.program_ref_count(0x1000), Some(1), "release after add");
         assert!(b.iter().all(|&x| x == 0xEE), "guest memory untouched");
     }
 }

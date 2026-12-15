@@ -85,6 +85,10 @@ pub mod gxm {
     pub const SHADER_PATCHER_GET_VERTEX_PROGRAM_REF_COUNT: u32 = 0xA1A1_6FF6;
     pub const SHADER_PATCHER_GET_FRAGMENT_PROGRAM_REF_COUNT: u32 = 0x2C55_50F0;
     pub const SHADER_PATCHER_RELEASE_FRAGMENT_PROGRAM: u32 = 0xBE27_43D1;
+    /// `sceGxmShaderPatcherAddRef{Vertex,Fragment}Program`: one more
+    /// reference to a live patched program. `psp2/gxm.h` publishes both.
+    pub const SHADER_PATCHER_ADD_REF_VERTEX_PROGRAM: u32 = 0x0FD1_E589;
+    pub const SHADER_PATCHER_ADD_REF_FRAGMENT_PROGRAM: u32 = 0x4CD2_D19F;
     /// The `SceGxmProgram*` a patched program was created from.
     pub const VERTEX_PROGRAM_GET_PROGRAM: u32 = 0xBC52_320E;
     pub const FRAGMENT_PROGRAM_GET_PROGRAM: u32 = 0xE0E3_B3F8;
@@ -2938,6 +2942,8 @@ pub fn name(func_nid: u32) -> &'static str {
             "sceGxmShaderPatcherGetFragmentProgramRefCount"
         }
         g::SHADER_PATCHER_RELEASE_FRAGMENT_PROGRAM => "sceGxmShaderPatcherReleaseFragmentProgram",
+        g::SHADER_PATCHER_ADD_REF_VERTEX_PROGRAM => "sceGxmShaderPatcherAddRefVertexProgram",
+        g::SHADER_PATCHER_ADD_REF_FRAGMENT_PROGRAM => "sceGxmShaderPatcherAddRefFragmentProgram",
         g::PROGRAM_FIND_PARAMETER_BY_NAME => "sceGxmProgramFindParameterByName",
         g::SHADER_PATCHER_GET_PROGRAM_FROM_ID => "sceGxmShaderPatcherGetProgramFromId",
         g::PROGRAM_PARAMETER_GET_RESOURCE_INDEX => "sceGxmProgramParameterGetResourceIndex",

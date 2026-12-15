@@ -182,6 +182,13 @@ impl VitaState {
         self.program_refs.released(handle)
     }
 
+    /// One more reference to a live program. Returns whether the handle
+    /// was known, as [`Self::note_program_released`] does.
+    #[inline]
+    pub fn note_program_add_ref(&mut self, handle: u32) -> bool {
+        self.program_refs.add_ref(handle)
+    }
+
     /// A live program created with exactly these parameters, taking one more reference to it.
     /// See `gxm::create_vertex_program`.
     #[inline]

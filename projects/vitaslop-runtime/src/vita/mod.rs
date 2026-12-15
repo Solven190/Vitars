@@ -1755,6 +1755,10 @@ fn dispatch_inner(
         | gxm_nid::SHADER_PATCHER_GET_FRAGMENT_PROGRAM_REF_COUNT => {
             cont!(gxm::shader_patcher_get_program_ref_count(ctx, st))
         }
+        gxm_nid::SHADER_PATCHER_ADD_REF_VERTEX_PROGRAM
+        | gxm_nid::SHADER_PATCHER_ADD_REF_FRAGMENT_PROGRAM => {
+            cont!(gxm::shader_patcher_add_ref_program(ctx, st))
+        }
         // Record the bound fragment program so a draw can reflect its samplers (albedo
         // selection). The direct-draw path binds it here rather than via a precomputed
         // fragment state.

@@ -36,6 +36,20 @@ impl ProgramRefs {
         }
     }
 
+    /// One more reference to a live program, for
+    /// `sceGxmShaderPatcherAddRef{Vertex,Fragment}Program`. Returns
+    /// whether the handle was known, so an add-ref of something never
+    /// created can be told apart from an ordinary one.
+    pub(super) fn add_ref(&mut self, handle: u32) -> bool {
+        match self.refs.get_mut(&handle) {
+            None => false,
+            Some(n) => {
+                *n = n.saturating_add(1);
+                true
+            }
+        }
+    }
+
     pub(super) fn released(&mut self, handle: u32) -> bool {
         match self.refs.get_mut(&handle) {
             None => false,
