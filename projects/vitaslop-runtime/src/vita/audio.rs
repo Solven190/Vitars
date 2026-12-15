@@ -66,6 +66,12 @@ pub struct AudioState {
     /// title's own state. The preset gains are not applied to the BGM
     /// audio path yet.
     bgm_effect_type: i32,
+    /// `sceAudioOutSetPortVolume_forUser`: the private 0..=256 target
+    /// gain last set for the MAIN, BGM and voice profiles, in that
+    /// order. `None` is a profile the title has not set yet, so no
+    /// default gain is claimed. The gain is not applied to the audio
+    /// path yet, and no ramp is modelled.
+    port_volume: [Option<i32>; 3],
     /// Open `sceAudioIn` (microphone) ports; see [`AudioInPort`].
     in_ports: Vec<AudioInPort>,
     next_in_port: i32,
@@ -484,12 +490,43 @@ pub(super) fn out_set_effect_type(_ctx: &mut GuestCtx, st: &mut VitaState, effec
     }
 }
 
+/// int sceAudioOutSetPortVolume_forUser(int port_mask, SceUInt32 volume,
+///                                       int ramp_length)
+///
+/// Apply a private gain to the selected output profiles of this
+/// process: mask bits MAIN (2), BGM (4) and VOICE (8) select the
+/// profiles, bits outside them are ignored, and a mask selecting
+/// nothing does nothing and answers 0. The target gain runs from 0
+/// through 256; a value outside that is
+/// `SCE_AUDIO_OUT_ERROR_INVALID_VOLUME` and leaves every stored gain
+/// alone. The ramp length is clamped on FW 3.60 and never refused,
+/// so it is accepted as given. The stored gains are kept on the
+/// audio state; they are not applied to the audio path yet and no
+/// ramp is modelled.
+#[hostcall]
+pub(super) fn out_set_port_volume_for_user(_ctx: &mut GuestCtx, st: &mut VitaState, port_mask: i32, volume: i32, _ramp_length: i32) -> i32 {
+    let selected = port_mask & 0b1110;
+    if selected == 0 {
+        0
+    } else if volume as u32 > 256 {
+        SCE_AUDIO_OUT_ERROR_INVALID_VOLUME
+    } else {
+        for (index, bit) in [2, 4, 8].iter().enumerate() {
+            if selected & bit != 0 {
+                st.audio_state.port_volume[index] = Some(volume);
+            }
+        }
+        0
+    }
+}
+
 /// `SCE_AUDIO_OUT_ERROR_NOT_OPENED` / `_INVALID_PORT` (`psp2/audioout.h`).
 const SCE_AUDIO_OUT_ERROR_NOT_OPENED: i32 = 0x8026_0001u32 as i32;
 const SCE_AUDIO_OUT_ERROR_INVALID_PORT: i32 = 0x8026_0003u32 as i32;
 const SCE_AUDIO_OUT_ERROR_INVALID_CONF_TYPE: i32 = 0x8026_000Cu32 as i32;
 const SCE_AUDIO_OUT_ERROR_INVALID_PORT_TYPE: i32 = 0x8026_000Au32 as i32;
 const SCE_AUDIO_OUT_ERROR_INVALID_FX_TYPE: i32 = 0x8026_000Bu32 as i32;
+const SCE_AUDIO_OUT_ERROR_INVALID_VOLUME: i32 = 0x8026_0009u32 as i32;
 
 /// int sceAudioOutGetRestSample(int port)
 ///
@@ -1403,6 +1440,52 @@ mod get_config_tests {
             assert_eq!(
                 st.audio_state.bgm_effect_type, 4,
                 "refused preset {preset} changes nothing"
+            );
+        }
+    }
+
+    /// `sceAudioOutSetPortVolume_forUser`, dispatched by its raw NID:
+    /// the MAIN, BGM and VOICE mask bits store the 0..=256 private
+    /// gain for their profiles, undefined mask bits are ignored, a
+    /// mask selecting nothing does nothing and answers 0, and a gain
+    /// outside the range is refused with `INVALID_VOLUME` and leaves
+    /// the stored gains alone. The ramp length is clamped on
+    /// FW 3.60, so any value is accepted.
+    #[test]
+    fn set_port_volume_for_user_stores_gain_per_profile() {
+        const SET_PORT_VOLUME: u32 = 0x6584_0F3D;
+        let invalid = 0x8026_0009u32 as i32;
+        let mut st = VitaState::new(0, 64, Box::new(DeterministicWorld::default()));
+        assert_eq!(st.audio_state.port_volume, [None, None, None], "unset");
+        // A mask selecting nothing does nothing, whatever the gain.
+        assert_eq!(run(&mut st, SET_PORT_VOLUME, [0, 128, 100, 0]), 0);
+        assert_eq!(run(&mut st, SET_PORT_VOLUME, [1, 999, 100, 0]), 0);
+        assert_eq!(st.audio_state.port_volume, [None, None, None], "no profile");
+        // MAIN and VOICE together, with an undefined bit set as well.
+        assert_eq!(run(&mut st, SET_PORT_VOLUME, [2 | 8 | 16, 256, 0, 0]), 0);
+        assert_eq!(
+            st.audio_state.port_volume,
+            [Some(256), None, Some(256)],
+            "main and voice"
+        );
+        // BGM alone at the bottom of the range, ramp past the clamp.
+        assert_eq!(run(&mut st, SET_PORT_VOLUME, [4, 0, 999_999, 0]), 0);
+        assert_eq!(
+            st.audio_state.port_volume,
+            [Some(256), Some(0), Some(256)],
+            "bgm"
+        );
+        // A gain outside 0..=256 is refused and changes nothing.
+        for volume in [257, -1, i32::MAX] {
+            assert_eq!(
+                run(&mut st, SET_PORT_VOLUME, [2 | 4 | 8, volume, 100, 0]),
+                invalid,
+                "volume {volume}"
+            );
+            assert_eq!(
+                st.audio_state.port_volume,
+                [Some(256), Some(0), Some(256)],
+                "refused volume {volume} changes nothing"
             );
         }
     }

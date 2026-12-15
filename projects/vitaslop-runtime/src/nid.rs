@@ -2661,6 +2661,8 @@ pub mod audio {
     pub const OUT_SET_ADOPT_MODE: u32 = 0xDCC9_0EDB;
     /// `sceAudioOutSetEffectType`: BGM equalizer preset selection.
     pub const OUT_SET_EFFECT_TYPE: u32 = 0xB41F_ACCE;
+    /// `sceAudioOutSetPortVolume_forUser`: private per-profile gain.
+    pub const OUT_SET_PORT_VOLUME_FOR_USER: u32 = 0x6584_0F3D;
 }
 
 /// SceVideodec / SceAvcdec (library `0x163C3727`) and SceCodecEngine (`0x469AB062`):
@@ -2896,6 +2898,7 @@ pub fn name(func_nid: u32) -> &'static str {
         au::OUT_GET_CONFIG => "sceAudioOutGetConfig",
         au::OUT_SET_ADOPT_MODE => "sceAudioOutSetAdoptMode",
         au::OUT_SET_EFFECT_TYPE => "sceAudioOutSetEffectType",
+        au::OUT_SET_PORT_VOLUME_FOR_USER => "sceAudioOutSetPortVolume_forUser",
         g::INITIALIZE => "sceGxmInitialize",
         g::VSH_INITIALIZE => "sceGxmVshInitialize",
         g::TERMINATE => "sceGxmTerminate",
