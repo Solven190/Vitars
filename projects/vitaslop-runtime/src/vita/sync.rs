@@ -1664,12 +1664,13 @@ pub(super) fn set_timer_time(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, ti
 /// int sceKernelGetTimerBase(SceUID timerId, SceKernelSysClock *baseTime)
 ///
 /// The reference process time a running timer is measured from; 0 while stopped,
-/// even with a banked count. An unknown uid or a null pointer is refused and
-/// writes nothing.
+/// even with a banked count. The output pointer must be non-NULL, as the
+/// published header states; a null one is refused with the address error, as
+/// in [`get_timer_time`], and an unknown uid keeps its own error.
 #[hostcall]
 pub(super) fn get_timer_base(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, out: Ptr) -> i32 {
     match (out.addr(), st.timer_info(id)) {
-        (0, _) => SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID as i32,
+        (0, Some(_)) => SCE_KERNEL_ERROR_ILLEGAL_ADDR as i32,
         (addr, Some((_, _, active, base, ..))) => {
             let base = if active { base } else { 0 };
             ctx.write_u32(addr, base as u32);
@@ -3691,7 +3692,7 @@ mod timer_info_tests {
         }
         assert_eq!(
             base(&mut bytes, &mut st, timer as u32, 0),
-            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID
+            SCE_KERNEL_ERROR_ILLEGAL_ADDR
         );
         assert!(st.timer_delete(timer));
         bytes[INFO as usize..INFO as usize + 8].copy_from_slice(&42u64.to_le_bytes());
@@ -4040,6 +4041,55 @@ mod timer_info_tests {
         assert_eq!(
             u64::from_le_bytes(bytes[INFO as usize..INFO as usize + 8].try_into().unwrap()),
             7_000
+        );
+        assert_eq!(
+            run(&mut st, &mut bytes, timer as u32, 0),
+            SCE_KERNEL_ERROR_ILLEGAL_ADDR,
+            "null output refused"
+        );
+        bytes[INFO as usize..INFO as usize + 8].fill(0xA5);
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x7777, INFO),
+            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID
+        );
+        assert!(bytes[INFO as usize..INFO as usize + 8]
+            .iter()
+            .all(|&x| x == 0xA5));
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x7777, 0),
+            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID,
+            "unknown id wins over the null output"
+        );
+    }
+
+    #[test]
+    fn get_timer_base_answers_null_output_with_address_error() {
+        // `sceKernelGetTimerBase(timer_id, base_time)`, dispatched by
+        // raw NID: the published header makes the output pointer
+        // non-NULL, so a null one gets the address error its sibling
+        // timer reads answer, not the unknown-timer error.
+        const GET_TIMER_BASE: u32 = 0x1F59_E04D;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let timer = st.create_timer("t", 0);
+        assert_eq!(st.timer_set_time_us(timer, 7_000), Some(0));
+        let mut bytes = vec![0xA5u8; 0x4000];
+        let run = |st: &mut VitaState, bytes: &mut [u8], id: u32, out: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            (regs[0], regs[1]) = (id, out);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert!(matches!(
+                super::super::dispatch(0, GET_TIMER_BASE, &mut ctx, st),
+                SvcOutcome::Continue
+            ));
+            regs[0]
+        };
+        assert_eq!(run(&mut st, &mut bytes, timer as u32, INFO), 0);
+        assert_eq!(
+            u64::from_le_bytes(bytes[INFO as usize..INFO as usize + 8].try_into().unwrap()),
+            0,
+            "stopped with a banked count"
         );
         assert_eq!(
             run(&mut st, &mut bytes, timer as u32, 0),
