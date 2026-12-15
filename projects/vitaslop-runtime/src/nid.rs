@@ -692,6 +692,10 @@ pub mod fios2 {
     pub const OVERLAY_GET_RECOMMENDED_SCHEDULER_02: u32 = 0x26B9_D08A;
     /// `sceFiosKernelOverlayGetList02`: the opt-block enumeration form.
     pub const OVERLAY_GET_LIST_02: u32 = 0xD90F_C293;
+    /// The kernel resolve `...02` pair: opt-block forms whose copy
+    /// bound is independent of `max_path`.
+    pub const OVERLAY_RESOLVE_SYNC_02: u32 = 0xD76F_046A;
+    pub const OVERLAY_RESOLVE_WITH_RANGE_SYNC_02: u32 = 0x8DAD_1FED;
     /// The thread-disable `...02` pair: same per-thread flag as the
     /// underscore forms, but the setter answers 0, not the previous setting.
     pub const OVERLAY_THREAD_IS_DISABLED_02: u32 = 0xD6A4_FDD6;
@@ -4519,6 +4523,8 @@ pub fn name(func_nid: u32) -> &'static str {
             "sceFiosKernelOverlayGetRecommendedScheduler02"
         }
         fios2::OVERLAY_GET_LIST_02 => "sceFiosKernelOverlayGetList02",
+        fios2::OVERLAY_RESOLVE_SYNC_02 => "sceFiosKernelOverlayResolveSync02",
+        fios2::OVERLAY_RESOLVE_WITH_RANGE_SYNC_02 => "sceFiosKernelOverlayResolveWithRangeSync02",
         fios2::OVERLAY_THREAD_IS_DISABLED_02 => "sceFiosKernelOverlayThreadIsDisabled02",
         fios2::OVERLAY_THREAD_SET_DISABLED_02 => "sceFiosKernelOverlayThreadSetDisabled02",
 

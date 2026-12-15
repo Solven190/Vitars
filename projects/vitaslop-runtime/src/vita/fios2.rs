@@ -581,6 +581,123 @@ pub(super) fn overlay_resolve_with_range_sync02(
     }
 }
 
+/// Offsets within the kernel resolve `...02` opt blocks: the output
+/// path buffer and `max_path` lead both forms; the range form then
+/// carries the order bounds as bytes at 0x08 and 0x09. The copy bound
+/// `out_path_buffer_size` sits at 0x0C in the sync form and 0x10 in
+/// the range form; every reserved word is ignored on FW 3.60.
+const RESOLVE_02_OUT_PATH: u32 = 0;
+const RESOLVE_02_MAX_PATH: u32 = 4;
+const RESOLVE_02_RANGE_ORDERS: u32 = 8;
+const RESOLVE_02_SYNC_BUFFER_SIZE: u32 = 12;
+const RESOLVE_02_RANGE_BUFFER_SIZE: u32 = 16;
+
+/// int sceFiosKernelOverlayResolveSync02(SceUID pid,
+///     int resolve_for_write, const char *in_path,
+///     const sceFiosKernelOverlayResolveSync02_opt *opt)
+/// int sceFiosKernelOverlayResolveWithRangeSync02(SceUID pid,
+///     int resolve_for_write, const char *in_path,
+///     const sceFiosKernelOverlayResolveWithRangeSync02_opt *opt)
+///
+/// The kernel opt-block spellings of the overlay resolve, over the
+/// same registry as every other form. FW 3.60 requires the write flag
+/// to be 0 or 1, a non-null opt, a `max_path` from 1 through 0x400
+/// and a copy bound of at most 0x400; the range form additionally
+/// requires its order window not to be inverted, and a thread that
+/// disabled application overlays has its supplied minimum replaced
+/// with 0x80 inside the resolver, as the underscore range form does.
+/// `max_path` bounds the resolution itself, so a resolved path that
+/// does not fit it with its NUL is `ENAMETOOLONG` and nothing is
+/// written, as the other resolve forms answer; the independent copy
+/// bound then limits how many bytes of the result reach the output
+/// buffer, exactly as the get-list opt form's bound limits its copy.
+/// Another process is refused as the sibling forms refuse it.
+#[hostcall]
+pub(super) fn overlay_resolve_kernel02(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    pid: i32,
+    resolve_for_write: i32,
+    in_path: Ptr,
+    opt: Ptr,
+) -> i32 {
+    overlay_resolve_kernel02_impl(
+        ctx,
+        st,
+        pid,
+        resolve_for_write,
+        in_path.addr(),
+        opt.addr(),
+        false,
+    )
+}
+
+#[hostcall]
+pub(super) fn overlay_resolve_with_range_kernel02(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    pid: i32,
+    resolve_for_write: i32,
+    in_path: Ptr,
+    opt: Ptr,
+) -> i32 {
+    overlay_resolve_kernel02_impl(
+        ctx,
+        st,
+        pid,
+        resolve_for_write,
+        in_path.addr(),
+        opt.addr(),
+        true,
+    )
+}
+
+fn overlay_resolve_kernel02_impl(
+    ctx: &mut GuestCtx,
+    st: &mut crate::VitaState,
+    pid: i32,
+    resolve_for_write: i32,
+    in_path: u32,
+    opt: u32,
+    range: bool,
+) -> i32 {
+    if !is_own_process(pid) || !matches!(resolve_for_write, 0 | 1) || in_path == 0 || opt == 0 {
+        return EINVAL;
+    }
+    let out = ctx.read_u32(opt + RESOLVE_02_OUT_PATH);
+    let max_path = ctx.read_u32(opt + RESOLVE_02_MAX_PATH);
+    let buffer_size = ctx.read_u32(
+        opt + if range {
+            RESOLVE_02_RANGE_BUFFER_SIZE
+        } else {
+            RESOLVE_02_SYNC_BUFFER_SIZE
+        },
+    );
+    let (min_order, max_order) = if range {
+        let orders = ctx.read_u32(opt + RESOLVE_02_RANGE_ORDERS);
+        (orders as u8, (orders >> 8) as u8)
+    } else {
+        (ORDER_MIN, ORDER_MAX)
+    };
+    if out == 0 || !(1..=0x400).contains(&max_path) || buffer_size > 0x400 || min_order > max_order
+    {
+        return EINVAL;
+    }
+    let path = read_cstr(ctx, in_path);
+    let resolved =
+        st.fios_resolve_with_intent(&path, min_order, max_order, intent(resolve_for_write));
+    st.journal(|| format!("fios kernel resolve02 {path:?} -> {resolved:?}"));
+    if resolved.len() + 1 > max_path as usize {
+        ENAMETOOLONG
+    } else {
+        let mut buf = resolved.as_bytes().to_vec();
+        buf.push(0);
+        buf.truncate(buffer_size as usize);
+        ctx.write_bytes(out, &buf);
+        0
+    }
+}
+
 /// int _sceFiosKernelOverlayThreadIsDisabled(void)
 /// int _sceFiosKernelOverlayThreadSetDisabled(SceInt32 disabled)
 ///
@@ -1187,5 +1304,146 @@ mod tests {
         put_opt(&mut mem, 0xB00, 128, 0xC00, 0x200);
         assert_eq!(run(&mut mem, [0x1000, 0, 255, 0xA00]), 0);
         assert_eq!(word(&mem, 0xC00), 3);
+    }
+}
+
+#[cfg(test)]
+mod kernel_resolve02_tests {
+    use super::*;
+    use crate::host_calls::{SliceMemory, VitaState, VFP_ARG_COUNT};
+    use crate::world::DeterministicWorld;
+
+    /// `sceFiosKernelOverlayResolveSync02` and
+    /// `sceFiosKernelOverlayResolveWithRangeSync02`, dispatched by raw
+    /// NID: the kernel opt-block spellings resolve through the same
+    /// overlay registry as every other form. The published opt blocks
+    /// carry the output buffer, a `max_path` from 1 through 0x400 and
+    /// an independent `out_path_buffer_size` copy bound of at most
+    /// 0x400, with reserved words ignored; the range form adds the
+    /// order window, whose bounds must not be inverted.
+    #[test]
+    fn kernel_resolve02_opt_forms_resolve_through_overlays() {
+        const RESOLVE: u32 = 0xD76F_046A;
+        const RESOLVE_RANGE: u32 = 0x8DAD_1FED;
+        let mut st = VitaState::new(0, 64, Box::new(DeterministicWorld::default()));
+        st.add_file("app0:data/file", b"dst".to_vec());
+        st.fios_overlay_add(FiosOverlay {
+            id: 0,
+            kind: 3,
+            order: 7,
+            pid: 0,
+            dst: "app0:data".into(),
+            src: "ux0:overlay".into(),
+        })
+        .unwrap();
+        let mut mem = vec![0xEEu8; 8192];
+        mem[0x100..0x10F].copy_from_slice(b"app0:data/file\0");
+        let put_word = |mem: &mut [u8], at: usize, value: u32| {
+            mem[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        // Sync opt at 0x200: out_path, max_path, reserved, copy bound,
+        // reserved. Reserved words carry garbage and are ignored.
+        let put_sync_opt = |mem: &mut [u8], out: u32, max_path: u32, bound: u32| {
+            put_word(mem, 0x200, out);
+            put_word(mem, 0x204, max_path);
+            put_word(mem, 0x208, 0xDEAD_BEEF);
+            put_word(mem, 0x20C, bound);
+            put_word(mem, 0x210, 0xDEAD_BEEF);
+            put_word(mem, 0x214, 0xDEAD_BEEF);
+        };
+        // Range opt at 0x240: out_path, max_path, order bytes plus
+        // reserved, reserved, copy bound, reserved.
+        let put_range_opt =
+            |mem: &mut [u8], out: u32, max_path: u32, min: u8, max: u8, bound: u32| {
+                put_word(mem, 0x240, out);
+                put_word(mem, 0x244, max_path);
+                mem[0x248] = min;
+                mem[0x249] = max;
+                mem[0x24A] = 0xEE;
+                mem[0x24B] = 0xEE;
+                put_word(mem, 0x24C, 0xDEAD_BEEF);
+                put_word(mem, 0x250, bound);
+                put_word(mem, 0x254, 0xDEAD_BEEF);
+                put_word(mem, 0x258, 0xDEAD_BEEF);
+            };
+        let mut run = |mem: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; 16];
+            regs[..4].copy_from_slice(&args);
+            regs[13] = 0x1F00;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut slice = SliceMemory(mem);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            ctx.regs[0] as i32
+        };
+        let out = |mem: &[u8]| {
+            let end = mem[0x300..].iter().position(|&b| b == 0).unwrap();
+            String::from_utf8(mem[0x300..0x300 + end].to_vec()).unwrap()
+        };
+        // A read resolve keeps the destination spelling; a write
+        // resolve lands in the writable overlay source. Nothing past
+        // the terminating NUL is written.
+        for (for_write, want) in [(0, "app0:data/file"), (1, "ux0:overlay/file")] {
+            mem[0x300..0x340].fill(0xEE);
+            put_sync_opt(&mut mem, 0x300, 0x400, 0x400);
+            assert_eq!(run(&mut mem, RESOLVE, [0x1000, for_write, 0x100, 0x200]), 0);
+            assert_eq!(out(&mem), want);
+            assert_eq!(mem[0x300 + want.len() + 1], 0xEE, "past the NUL");
+        }
+        // The range window selects by overlay order: order 7 is
+        // outside 8..=255 and inside 0..=7.
+        for (min, max, want) in [(8, 255, "app0:data/file"), (0, 7, "ux0:overlay/file")] {
+            mem[0x300..0x340].fill(0xEE);
+            put_range_opt(&mut mem, 0x300, 0x400, min, max, 0x400);
+            assert_eq!(run(&mut mem, RESOLVE_RANGE, [0x1000, 1, 0x100, 0x240]), 0);
+            assert_eq!(out(&mem), want, "range {min}..={max}");
+        }
+        // The copy bound is independent of max_path: a 5-byte bound
+        // copies five bytes and no more, and a zero bound copies
+        // nothing, both succeeding like the get-list opt form.
+        mem[0x300..0x340].fill(0xEE);
+        put_sync_opt(&mut mem, 0x300, 0x400, 5);
+        assert_eq!(run(&mut mem, RESOLVE, [0x1000, 1, 0x100, 0x200]), 0);
+        assert_eq!(&mem[0x300..0x305], b"ux0:o");
+        assert_eq!(mem[0x305], 0xEE, "past the copy bound");
+        mem[0x300..0x340].fill(0xEE);
+        put_sync_opt(&mut mem, 0x300, 0x400, 0);
+        assert_eq!(run(&mut mem, RESOLVE, [0x1000, 1, 0x100, 0x200]), 0);
+        assert!(mem[0x300..0x340].iter().all(|&b| b == 0xEE));
+        // A resolved path that does not fit max_path is an error, not
+        // a truncation, and nothing is written.
+        mem[0x300..0x340].fill(0xEE);
+        put_sync_opt(&mut mem, 0x300, 8, 0x400);
+        assert_eq!(
+            run(&mut mem, RESOLVE, [0x1000, 1, 0x100, 0x200]),
+            ENAMETOOLONG
+        );
+        assert!(mem[0x300..0x340].iter().all(|&b| b == 0xEE));
+        // Refusals: another process, a write flag other than 0 or 1,
+        // null input or opt or output, max_path outside 1..=0x400, a
+        // copy bound past 0x400, and an inverted order window.
+        put_sync_opt(&mut mem, 0x300, 0x400, 0x400);
+        assert_eq!(run(&mut mem, RESOLVE, [0x2000, 1, 0x100, 0x200]), EINVAL);
+        assert_eq!(run(&mut mem, RESOLVE, [0x1000, 2, 0x100, 0x200]), EINVAL);
+        assert_eq!(run(&mut mem, RESOLVE, [0x1000, 1, 0, 0x200]), EINVAL);
+        assert_eq!(run(&mut mem, RESOLVE, [0x1000, 1, 0x100, 0]), EINVAL);
+        put_sync_opt(&mut mem, 0, 0x400, 0x400);
+        assert_eq!(run(&mut mem, RESOLVE, [0x1000, 1, 0x100, 0x200]), EINVAL);
+        put_sync_opt(&mut mem, 0x300, 0, 0x400);
+        assert_eq!(run(&mut mem, RESOLVE, [0x1000, 1, 0x100, 0x200]), EINVAL);
+        put_sync_opt(&mut mem, 0x300, 0x401, 0x400);
+        assert_eq!(run(&mut mem, RESOLVE, [0x1000, 1, 0x100, 0x200]), EINVAL);
+        put_sync_opt(&mut mem, 0x300, 0x400, 0x401);
+        assert_eq!(run(&mut mem, RESOLVE, [0x1000, 1, 0x100, 0x200]), EINVAL);
+        put_range_opt(&mut mem, 0x300, 0x400, 9, 7, 0x400);
+        assert_eq!(
+            run(&mut mem, RESOLVE_RANGE, [0x1000, 1, 0x100, 0x240]),
+            EINVAL
+        );
+        assert!(mem[0x300..0x340].iter().all(|&b| b == 0xEE));
     }
 }

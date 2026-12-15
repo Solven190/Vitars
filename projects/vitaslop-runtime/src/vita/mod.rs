@@ -2217,6 +2217,12 @@ fn dispatch_inner(
         }
         fios2_nid::OVERLAY_GET_LIST => cont!(fios2::overlay_get_list(ctx, st)),
         fios2_nid::OVERLAY_GET_LIST_02 => cont!(fios2::overlay_get_list_kernel02(ctx, st)),
+        fios2_nid::OVERLAY_RESOLVE_SYNC_02 => {
+            cont!(fios2::overlay_resolve_kernel02(ctx, st))
+        }
+        fios2_nid::OVERLAY_RESOLVE_WITH_RANGE_SYNC_02 => {
+            cont!(fios2::overlay_resolve_with_range_kernel02(ctx, st))
+        }
         fios2_nid::OVERLAY_RESOLVE_SYNC => cont!(fios2::overlay_resolve_sync(ctx, st)),
         fios2_nid::OVERLAY_RESOLVE_WITH_RANGE_SYNC => {
             cont!(fios2::overlay_resolve_with_range_sync(ctx, st))
