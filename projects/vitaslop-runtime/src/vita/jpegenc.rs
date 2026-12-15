@@ -46,6 +46,8 @@ const JPEGENC_MAGIC: u32 = 0x4A45_4E43; // "JENC"
 
 /// `SCE_JPEGENC_ERROR_INVALID_POINTER` (`psp2common/jpegenc.h`: 0x80650205).
 const SCE_JPEGENC_ERROR_INVALID_POINTER: i32 = 0x8065_0205u32 as i32;
+/// `SCE_JPEGENC_ERROR_INVALID_HEADER_MODE` (`psp2common/jpegenc.h`: 0x80650204).
+const SCE_JPEGENC_ERROR_INVALID_HEADER_MODE: i32 = 0x8065_0204u32 as i32;
 
 /// int sceJpegEncoderGetContextSize(void)
 ///
@@ -141,6 +143,8 @@ pub(super) fn init_with_param(
 ///
 /// Selects the header the encoder will emit (JPEG or MJPEG). Recorded in the context block next
 /// to the other settings; nothing is encoded here (see the module docs), so it has no effect yet.
+/// A mode outside `SceJpegEncoderHeaderMode` (JPEG 0, MJPEG 1) is
+/// `SCE_JPEGENC_ERROR_INVALID_HEADER_MODE` and is not recorded.
 #[hostcall]
 pub(super) fn set_header_mode(
     ctx: &mut GuestCtx,
@@ -150,6 +154,8 @@ pub(super) fn set_header_mode(
 ) -> i32 {
     if context.is_null() {
         SCE_JPEGENC_ERROR_INVALID_POINTER
+    } else if mode > 1 {
+        SCE_JPEGENC_ERROR_INVALID_HEADER_MODE
     } else {
         // +36, its own slot: +28/+32 are `set_valid_region`'s width and height, and sharing +28
         // let either call overwrite the other's setting.
@@ -729,5 +735,33 @@ mod tests {
             call(&mut bytes, &mut st, sv::JPEGENC_ENCODE, &[CTX, YUV]),
             super::SCE_JPEGENC_ERROR_INSUFFICIENT_BUFFER
         );
+    }
+
+    /// `sceJpegEncoderSetHeaderMode`, dispatched by its raw NID: a mode
+    /// outside `SceJpegEncoderHeaderMode` (JPEG 0, MJPEG 1) is
+    /// `SCE_JPEGENC_ERROR_INVALID_HEADER_MODE` and is not recorded, while
+    /// the named modes are accepted as before.
+    #[test]
+    fn set_header_mode_refuses_a_mode_outside_the_enum() {
+        const SET_HEADER_MODE: u32 = 0x2F58_B12C;
+        let mut bytes = vec![0u8; 0x2000];
+        let mut st = VitaState::new(0, 0x2000, Box::new(DeterministicWorld::default()));
+        let invalid = 0x8065_0204u32 as i32;
+        assert_eq!(call(&mut bytes, &mut st, SET_HEADER_MODE, &[CTX, 1]), 0);
+        assert_eq!(
+            call(&mut bytes, &mut st, SET_HEADER_MODE, &[CTX, 2]),
+            invalid
+        );
+        assert_eq!(
+            call(&mut bytes, &mut st, SET_HEADER_MODE, &[CTX, u32::MAX]),
+            invalid
+        );
+        let recorded = u32::from_le_bytes(
+            bytes[(CTX + 36) as usize..(CTX + 40) as usize]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(recorded, 1, "a refused mode is not recorded");
+        assert_eq!(call(&mut bytes, &mut st, SET_HEADER_MODE, &[CTX, 0]), 0);
     }
 }
