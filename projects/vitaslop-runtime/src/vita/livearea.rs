@@ -264,11 +264,21 @@ pub(super) fn get_frame_revision(
 /// shell runs here and no update has ever completed, so no frame has user data. A
 /// zero-filled buffer would be a title's stored blob that happens to be all zeros -
 /// a different, and false, statement. The caller's buffer is left exactly as it found
-/// it.
+/// it. A NULL frame id, a NULL buffer or a zero buffer size is refused first with
+/// the published invalid-argument code (`psp2/livearea.h`).
 #[hostcall]
-pub(super) fn get_frame_user_data(_st: &mut VitaState) -> i32 {
-    report_unestablished("a frame user data that no title has ever stored");
-    SCE_LIVEAREA_UTIL_ERROR_NOT_FOUND
+pub(super) fn get_frame_user_data(
+    _st: &mut VitaState,
+    frame_id: Ptr,
+    buffer: Ptr,
+    buffer_size: u32,
+) -> i32 {
+    if frame_id.is_null() || buffer.is_null() || buffer_size == 0 {
+        SCE_LIVEAREA_UTIL_ERROR_INVALID_ARGUMENT
+    } else {
+        report_unestablished("a frame user data that no title has ever stored");
+        SCE_LIVEAREA_UTIL_ERROR_NOT_FOUND
+    }
 }
 
 #[cfg(test)]
@@ -361,6 +371,53 @@ mod tests {
         assert_eq!(
             replace_path_error(&"x".repeat(256)),
             Some(0x8010_4002u32 as i32)
+        );
+    }
+
+    /// `sceLiveAreaGetFrameUserData`, dispatched by its raw NID: a NULL
+    /// frame id, a NULL buffer or a zero buffer size is the published
+    /// invalid-argument refusal, while a well-formed call keeps the
+    /// existing no-user-data answer.
+    #[test]
+    fn user_data_refuses_null_or_empty_arguments() {
+        use crate::host_calls::GuestCtx;
+        use crate::{SliceMemory, SvcOutcome, VFP_ARG_COUNT};
+        use crate::REG_COUNT;
+
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        b[0x100..0x107].copy_from_slice(b"frame3\0");
+        let run = |st: &mut VitaState, b: &mut [u8], args: [u32; 3]| -> i32 {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..3].copy_from_slice(&args);
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, 0xD6FD_367F, &mut ctx, st);
+            assert!(matches!(outcome, SvcOutcome::Continue));
+            regs[0] as i32
+        };
+        let invalid = 0x8010_4002u32 as i32;
+        assert_eq!(
+            run(&mut st, &mut b, [0, 0x200, 1024]),
+            invalid,
+            "null frame id"
+        );
+        assert_eq!(
+            run(&mut st, &mut b, [0x100, 0, 1024]),
+            invalid,
+            "null buffer"
+        );
+        assert_eq!(
+            run(&mut st, &mut b, [0x100, 0x200, 0]),
+            invalid,
+            "zero size"
+        );
+        assert_eq!(
+            run(&mut st, &mut b, [0x100, 0x200, 1024]),
+            0x8010_4001u32 as i32,
+            "well-formed call keeps the existing answer"
         );
     }
 }
