@@ -1170,6 +1170,9 @@ pub struct VitaState {
     /// `SceAudiodec` decoders the title created for a movie's sound - see
     /// [`crate::vita::audiodec`].
     pub(crate) audiodec: crate::vita::audiodec::AudiodecState,
+    /// `SceAudioenc` codec libraries the title brought up - see
+    /// [`crate::vita::audioenc`].
+    pub(crate) audioenc: crate::vita::audioenc::AudioencState,
     /// SceLibLocation handles and permission-dialog state (see `vita::location`). The
     /// position itself is never stored here - it is read from [`World`] at each call, so
     /// a fix cannot go stale behind the guest's back.

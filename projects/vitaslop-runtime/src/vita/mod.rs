@@ -5,6 +5,7 @@
 pub mod at9;
 pub mod audio;
 pub mod audiodec;
+pub mod audioenc;
 pub mod audioin;
 pub mod avcdec;
 pub mod avplayer;
@@ -50,7 +51,8 @@ pub mod voice;
 
 use crate::host_calls::{GuestCtx, HttpSwitch, VitaState};
 use crate::nid::{
-    atomic as at_nid, audio as audio_nid, audiodec as ad_nid, audioin as audioin_nid,
+    atomic as at_nid, audio as audio_nid, audiodec as ad_nid, audioenc as ae_nid,
+    audioin as audioin_nid,
     avplayer as avp_nid, coredump as cd_nid, ctrl as ctrl_nid, dbg as dbg_nid,
     display as display_nid, dmac as dmac_nid, fiber as fiber_nid, fios2 as fios2_nid,
     gxm as gxm_nid, http as http_nid, ime as ime_nid, iofilemgr as io_nid, json as json_nid,
@@ -2782,6 +2784,7 @@ fn dispatch_inner(
         ad_nid::DELETE_DECODER_EXTERNAL => {
             cont!(audiodec::audiodec_delete_decoder_external(ctx, st))
         }
+        ae_nid::INIT_LIBRARY => cont!(audioenc::audioenc_init_library(ctx, st)),
         vd_nid::CODEC_ENGINE_OPEN_UNMAP_MEM_BLOCK => {
             cont!(avcdec::codec_engine_open_unmap_mem_block(ctx, st))
         }

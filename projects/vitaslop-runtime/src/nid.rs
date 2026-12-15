@@ -2727,6 +2727,10 @@ pub mod audiodec {
     pub const DECODE_N_FRAMES: u32 = 0x8018_AA9B;
 }
 
+pub mod audioenc {
+    pub const INIT_LIBRARY: u32 = 0x76EE_4DC6;
+}
+
 /// What [`name`] returns for a NID it does not know. A NID gets its name in the same
 /// change that gives it a handler, so link-time import coverage is checked against this
 /// (see `link`), which turns "one missing NID revealed per boot" into one list.
@@ -2736,11 +2740,11 @@ pub const UNKNOWN_NAME: &str = "<unknown>";
 /// the unimplemented-call report. Falls back to the raw NIDs.
 pub fn name(func_nid: u32) -> &'static str {
     use {
-        atomic as at, audio as au, audiodec as ad, audioin, avplayer as avp, coredump as cd,
-        ctrl as c, display as d, dmac as dm, fiber as fb, gxm as g, http, ime, iofilemgr as io,
-        json as jn, libkernel as lk, livearea, lwsync as lw, net as nt, ngs as ng, np, np_party,
-        pgf, processmgr as pm, pvf as pv, rudp, services as sv, sync as sy, sysmem as s,
-        threadmgr as tm, videodec as vd, voice as vo, xml,
+        atomic as at, audio as au, audiodec as ad, audioenc as ae, audioin, avplayer as avp,
+        coredump as cd, ctrl as c, display as d, dmac as dm, fiber as fb, gxm as g, http, ime,
+        iofilemgr as io, json as jn, libkernel as lk, livearea, lwsync as lw, net as nt, ngs as ng,
+        np, np_party, pgf, processmgr as pm, pvf as pv, rudp, services as sv, sync as sy,
+        sysmem as s, threadmgr as tm, videodec as vd, voice as vo, xml,
     };
     match func_nid {
         // SceVideodec / SceAvcdec, and the codec engine's memory.
@@ -2794,6 +2798,8 @@ pub fn name(func_nid: u32) -> &'static str {
         ad::DELETE_DECODER => "sceAudiodecDeleteDecoder",
         ad::CLEAR_CONTEXT => "sceAudiodecClearContext",
         ad::GET_INTERNAL_ERROR => "sceAudiodecGetInternalError",
+        // SceAudioenc.
+        ae::INIT_LIBRARY => "sceAudioencInitLibrary",
         // SceNet, offline.
         nt::SOCKET => "sceNetSocket",
         nt::SOCKET_CLOSE => "sceNetSocketClose",

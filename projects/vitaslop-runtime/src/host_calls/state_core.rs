@@ -128,6 +128,7 @@ impl VitaState {
             jpeg: crate::vita::jpeg::JpegState::default(),
             program_refs: ProgramRefs::default(),
             audiodec: crate::vita::audiodec::AudiodecState::default(),
+            audioenc: crate::vita::audioenc::AudioencState::default(),
             location: crate::vita::location::LocationState::default(),
             halt_on_terminate: false,
             process_param: 0,
