@@ -44,7 +44,7 @@ use vitaslop_runtime::sched::{FiberEnd, GuestEngine, GuestThread, Stop, ThreadHa
 use vitaslop_runtime::{ImportDispatch, Reentry, SvcOutcome};
 
 use crate::backend::{DEFAULT_CODE_CACHE, DynarmicBackend, JitHandle, Monitor};
-use crate::{CpuBackend, CpuState, ExceptionKind, Exit, GuestMemory, HintKind, MemFault};
+use crate::{CpuBackend, CpuState, Exit, GuestMemory, HintKind, MemFault};
 
 /// Guest address of the return sentinel; outside every Vita mapping.
 const RETURN_ADDR: u32 = 0xFFFF_0000;
@@ -173,214 +173,6 @@ fn touches_code_page(code_pages: &[AtomicU64], base: u32, addr: u32, len: usize)
     })
 }
 
-/// Temporary diagnostic (remove after the abort cause is named):
-/// store-exclusive outcomes at the compare-by-value boundary. The
-/// backend only calls `write_exclusive*` when its exclusive monitor
-/// check passes, so these counts are monitor-passing attempts:
-/// `fail` is a value mismatch against the load-exclusive value,
-/// while load-exclusive and monitor-failed store-exclusive
-/// executions have no callback and stay unobservable here. No lock
-/// is taken on this path, which runs under the monitor lock.
-const DIAG_STREX_FAIL_RING: usize = 16;
-
-#[derive(Default)]
-struct DiagStrexFail {
-    seq: AtomicU64,
-    addr: AtomicU64,
-    expected: AtomicU64,
-    actual: AtomicU64,
-    value: AtomicU64,
-    /// `(thid as u32) << 8 | size_bytes`.
-    meta: AtomicU64,
-}
-
-struct DiagExcl {
-    ok: [AtomicU64; 4],
-    fail: [AtomicU64; 4],
-    fault: [AtomicU64; 4],
-    seq: AtomicU64,
-    fails_total: AtomicU64,
-    ring: [DiagStrexFail; DIAG_STREX_FAIL_RING],
-}
-
-impl DiagExcl {
-    fn new() -> Self {
-        Self {
-            ok: std::array::from_fn(|_| AtomicU64::new(0)),
-            fail: std::array::from_fn(|_| AtomicU64::new(0)),
-            fault: std::array::from_fn(|_| AtomicU64::new(0)),
-            seq: AtomicU64::new(0),
-            fails_total: AtomicU64::new(0),
-            ring: std::array::from_fn(|_| DiagStrexFail::default()),
-        }
-    }
-
-    /// Classify strictly by the result the guest observes.
-    fn note(
-        &self,
-        size_idx: usize,
-        thid: i32,
-        addr: u32,
-        expected: u64,
-        value: u64,
-        result: &Result<(bool, u64), MemFault>,
-    ) {
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        match result {
-            Ok((true, _)) => {
-                self.ok[size_idx].fetch_add(1, Ordering::Relaxed);
-            }
-            Ok((false, actual)) => {
-                self.fail[size_idx].fetch_add(1, Ordering::Relaxed);
-                let slot_idx = self.fails_total.fetch_add(1, Ordering::Relaxed) as usize
-                    % DIAG_STREX_FAIL_RING;
-                let slot = &self.ring[slot_idx];
-                slot.addr.store(u64::from(addr), Ordering::Relaxed);
-                slot.expected.store(expected, Ordering::Relaxed);
-                slot.actual.store(*actual, Ordering::Relaxed);
-                slot.value.store(value, Ordering::Relaxed);
-                slot.meta.store(
-                    (u64::from(thid as u32) << 8) | (1u64 << size_idx),
-                    Ordering::Relaxed,
-                );
-                slot.seq.store(seq, Ordering::Release);
-            }
-            Err(_) => {
-                self.fault[size_idx].fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-
-    fn summary(&self) -> String {
-        let mut out =
-            String::from("DIAG strex_cb (monitor-passing only; ldrex/monitor-fail unobservable):");
-        for (i, size) in [1u32, 2, 4, 8].iter().enumerate() {
-            let ok = self.ok[i].load(Ordering::Relaxed);
-            let fail = self.fail[i].load(Ordering::Relaxed);
-            let fault = self.fault[i].load(Ordering::Relaxed);
-            out.push_str(&format!(
-                " {size}B att={} ok={ok} fail={fail} fault={fault};",
-                ok + fail + fault
-            ));
-        }
-        let mut fails: Vec<(u64, String)> = Vec::new();
-        for slot in &self.ring {
-            let seq = slot.seq.load(Ordering::Acquire);
-            if seq == 0 {
-                continue;
-            }
-            let addr = slot.addr.load(Ordering::Relaxed);
-            let expected = slot.expected.load(Ordering::Relaxed);
-            let actual = slot.actual.load(Ordering::Relaxed);
-            let value = slot.value.load(Ordering::Relaxed);
-            let meta = slot.meta.load(Ordering::Relaxed);
-            if slot.seq.load(Ordering::Acquire) != seq {
-                continue; // overwritten mid-read; drop the torn entry
-            }
-            fails.push((
-                seq,
-                format!(
-                    "#{seq} t{} addr={addr:#010x} size={} exp={expected:#x} got={actual:#x} val={value:#x}",
-                    (meta >> 8) as u32 as i32,
-                    meta & 0xFF
-                ),
-            ));
-        }
-        fails.sort_by_key(|(seq, _)| *seq);
-        if fails.is_empty() {
-            out.push_str("\nDIAG strex_cb last_failures: none");
-        } else {
-            for chunk in fails.chunks(4) {
-                out.push_str("\nDIAG strex_cb last_failures: ");
-                out.push_str(
-                    &chunk
-                        .iter()
-                        .map(|(_, entry)| entry.as_str())
-                        .collect::<Vec<_>>()
-                        .join("; "),
-                );
-            }
-        }
-        out
-    }
-}
-
-/// Temporary A/B diagnostic (remove after the abort cause is
-/// named): redirect destinations actually taken, folded by
-/// (stub, target, thumb) with first/last sequence and count.
-/// Bounded; overflow is counted.
-const DIAG_REDIRECTS_CAP: usize = 128;
-
-#[derive(Default)]
-struct DiagRedirects {
-    entries: Vec<(u32, u32, bool, u64, u64, u64)>, // stub, target, thumb, first, last, count
-    seq: u64,
-    overflow: u64,
-    last_hit: Option<usize>,
-}
-
-impl DiagRedirects {
-    fn note(&mut self, stub: u32, target: u32, thumb: bool) {
-        self.seq += 1;
-        let seq = self.seq;
-        let hit = self
-            .last_hit
-            .filter(|&i| {
-                self.entries
-                    .get(i)
-                    .is_some_and(|e| e.0 == stub && e.1 == target && e.2 == thumb)
-            })
-            .or_else(|| {
-                self.entries
-                    .iter()
-                    .position(|e| e.0 == stub && e.1 == target && e.2 == thumb)
-            });
-        if let Some(i) = hit {
-            self.last_hit = Some(i);
-            self.entries[i].4 = seq;
-            self.entries[i].5 += 1;
-            return;
-        }
-        if self.entries.len() >= DIAG_REDIRECTS_CAP {
-            self.overflow += 1;
-            self.last_hit = None;
-            return;
-        }
-        self.last_hit = Some(self.entries.len());
-        self.entries.push((stub, target, thumb, seq, seq, 1));
-    }
-
-    fn summary(&self) -> String {
-        let mut out = format!(
-            "DIAG ab_config hint_hook=off safe_optimizations=on redirects_taken={} distinct_capped={} overflow={} cap={}",
-            self.seq,
-            self.entries.len(),
-            self.overflow,
-            DIAG_REDIRECTS_CAP
-        );
-        for &(stub, target, thumb, first, last, count) in &self.entries {
-            out.push_str(&format!(
-                "\nDIAG redirect stub={stub:#010x} -> target={target:#010x} thumb={thumb} seq={first}..{last} x{count}"
-            ));
-        }
-        out
-    }
-}
-
-/// Temporary A/B diagnostic state dump: CPSR/FPSCR and every
-/// VFP/NEON lane, which the host-call seam (regs + s0..s15) cannot
-/// see at an abort.
-fn diag_cpu_state(state: &CpuState) -> String {
-    let mut out = format!(
-        "DIAG cpu cpsr={:#010x} fpscr={:#010x} tp={:#010x}\nDIAG neon",
-        state.cpsr, state.fpscr, state.tpidruro
-    );
-    for (i, v) in state.ext_regs.iter().enumerate() {
-        out.push_str(&format!(" s{i}={v:#010x}"));
-    }
-    out
-}
-
 struct Shared<H> {
     host: Arc<Mutex<H>>,
     mem: Mutex<Vec<u8>>,
@@ -402,12 +194,6 @@ struct Shared<H> {
     import_count: AtomicU64,
     first_run_logged: AtomicBool,
     first_exit_logged: AtomicBool,
-    /// Temporary comprehensive diagnostic exit counters.
-    diag_exits: [AtomicU64; 24],
-    /// Temporary diagnostic store-exclusive counters.
-    diag_excl: DiagExcl,
-    /// Temporary A/B diagnostic redirect destinations.
-    diag_redirects: Mutex<DiagRedirects>,
 }
 
 impl<H> Shared<H> {
@@ -430,79 +216,6 @@ impl<H> Shared<H> {
 
     fn clear_all_caches(&self) {
         self.with_handles(|h| h.clear_cache());
-    }
-
-    fn note_diag_exit(&self, exit: &Exit, svc_kind: Option<TrapKind>) -> u64 {
-        let i = match exit {
-            Exit::Quantum => 0,
-            Exit::CacheInvalidation => 1,
-            Exit::CacheMaintenance { addr: Some(_) } => 2,
-            Exit::CacheMaintenance { addr: None } => 3,
-            Exit::InstructionBarrier => 4,
-            Exit::External => 5,
-            Exit::Hint(HintKind::Preload) => 6,
-            Exit::Hint(HintKind::Yield) => 7,
-            Exit::Hint(HintKind::WaitForInterrupt) => 8,
-            Exit::Hint(HintKind::WaitForEvent) => 9,
-            Exit::Hint(HintKind::SendEvent) => 10,
-            Exit::Hint(HintKind::SendEventLocal) => 11,
-            Exit::Svc { .. } => match svc_kind {
-                Some(TrapKind::Extern) => 12,
-                Some(TrapKind::Redirect) => 13,
-                Some(TrapKind::Return) => 14,
-                None => 15,
-            },
-            Exit::MemoryFault { write: false, .. } => 16,
-            Exit::MemoryFault { write: true, .. } => 17,
-            Exit::NoExecute { .. } => 18,
-            Exit::InterpreterFallback { .. } => 19,
-            Exit::HostError => 20,
-            Exit::Exception {
-                kind: ExceptionKind::Undefined,
-                ..
-            } => 21,
-            Exit::Exception {
-                kind: ExceptionKind::Breakpoint,
-                ..
-            } => 22,
-            Exit::Exception { .. } => 23,
-        };
-        self.diag_exits[i].fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    fn diag_exit_summary(&self) -> String {
-        const NAMES: [&str; 24] = [
-            "quantum",
-            "cache_inv",
-            "cp15_addr",
-            "cp15_all",
-            "isb",
-            "external",
-            "hint_preload",
-            "hint_yield",
-            "hint_wfi",
-            "hint_wfe",
-            "hint_sev",
-            "hint_sevl",
-            "svc_extern",
-            "svc_redirect",
-            "svc_return",
-            "svc_unknown",
-            "memfault_read",
-            "memfault_write",
-            "noexecute",
-            "interpreter",
-            "host_error",
-            "exc_undefined",
-            "exc_breakpoint",
-            "exc_other",
-        ];
-        NAMES
-            .iter()
-            .zip(&self.diag_exits)
-            .map(|(n, c)| format!("{n}={}", c.load(Ordering::Relaxed)))
-            .collect::<Vec<_>>()
-            .join(" ")
     }
 
     /// Apply the writes tracked since the last boundary. The common
@@ -532,8 +245,6 @@ struct MemView<'a> {
     externs: &'a HashMap<u32, u32>,
     redirects: &'a HashMap<u32, (u32, bool)>,
     code_pages: &'a [AtomicU64],
-    diag_excl: &'a DiagExcl,
-    thid: i32,
     /// Writes to code pages this run; invalidated by the caller
     /// when the run returns, before anything executes again.
     dirty: DirtyRanges,
@@ -676,43 +387,36 @@ macro_rules! mem_impl {
             self.read32(a).ok()
         }
         fn write_exclusive8(&mut self, a: u32, v: u8, e: u8) -> Result<bool, MemFault> {
-            let result = match self.read8(a) {
-                Ok(actual) if actual == e => self.write8(a, v).map(|()| (true, u64::from(actual))),
-                Ok(actual) => Ok((false, u64::from(actual))),
-                Err(fault) => Err(fault),
-            };
-            self.diag_excl
-                .note(0, self.thid, a, u64::from(e), u64::from(v), &result);
-            result.map(|(done, _)| done)
+            if self.read8(a)? == e {
+                self.write8(a, v)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         }
         fn write_exclusive16(&mut self, a: u32, v: u16, e: u16) -> Result<bool, MemFault> {
-            let result = match self.read16(a) {
-                Ok(actual) if actual == e => self.write16(a, v).map(|()| (true, u64::from(actual))),
-                Ok(actual) => Ok((false, u64::from(actual))),
-                Err(fault) => Err(fault),
-            };
-            self.diag_excl
-                .note(1, self.thid, a, u64::from(e), u64::from(v), &result);
-            result.map(|(done, _)| done)
+            if self.read16(a)? == e {
+                self.write16(a, v)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         }
         fn write_exclusive32(&mut self, a: u32, v: u32, e: u32) -> Result<bool, MemFault> {
-            let result = match self.read32(a) {
-                Ok(actual) if actual == e => self.write32(a, v).map(|()| (true, u64::from(actual))),
-                Ok(actual) => Ok((false, u64::from(actual))),
-                Err(fault) => Err(fault),
-            };
-            self.diag_excl
-                .note(2, self.thid, a, u64::from(e), u64::from(v), &result);
-            result.map(|(done, _)| done)
+            if self.read32(a)? == e {
+                self.write32(a, v)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         }
         fn write_exclusive64(&mut self, a: u32, v: u64, e: u64) -> Result<bool, MemFault> {
-            let result = match self.read64(a) {
-                Ok(actual) if actual == e => self.write64(a, v).map(|()| (true, actual)),
-                Ok(actual) => Ok((false, actual)),
-                Err(fault) => Err(fault),
-            };
-            self.diag_excl.note(3, self.thid, a, e, v, &result);
-            result.map(|(done, _)| done)
+            if self.read64(a)? == e {
+                self.write64(a, v)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         }
     };
 }
@@ -914,9 +618,6 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 import_count: AtomicU64::new(0),
                 first_run_logged: AtomicBool::new(false),
                 first_exit_logged: AtomicBool::new(false),
-                diag_exits: std::array::from_fn(|_| AtomicU64::new(0)),
-                diag_excl: DiagExcl::new(),
-                diag_redirects: Mutex::new(DiagRedirects::default()),
             }),
         })
     }
@@ -1341,7 +1042,6 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                 .ticks_used_total()
                 .saturating_sub(start_ticks);
             if used >= shared.quantum_ticks {
-                shared.note_diag_exit(&Exit::Quantum, None);
                 return ThreadStep::Suspended(Stop::Quantum);
             }
             let budget = shared.quantum_ticks - used;
@@ -1366,8 +1066,6 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     externs: &shared.externs,
                     redirects: &shared.redirects,
                     code_pages: &shared.code_pages,
-                    diag_excl: &shared.diag_excl,
-                    thid: self.thid,
                     dirty: DirtyRanges::default(),
                 };
                 let exit = self
@@ -1393,25 +1091,6 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     backend.ticks_used_total()
                 );
             }
-            {
-                let svc_kind = match &exit {
-                    Exit::Svc { imm } => self.svc_trap(*imm).map(|(k, _)| k),
-                    _ => None,
-                };
-                let n = shared.note_diag_exit(&exit, svc_kind);
-                let rare = matches!(
-                    exit,
-                    Exit::CacheInvalidation
-                        | Exit::CacheMaintenance { .. }
-                        | Exit::InstructionBarrier
-                        | Exit::External
-                        | Exit::Hint(_)
-                );
-                if rare && (n == 1 || n.is_power_of_two()) {
-                    let backend = self.backend.as_ref().expect("backend present");
-                    tracing::warn!(target: "vitaslop::status", "DIAG cpu exit #{n} {exit:?} thid={} pc={:#010x} lr={:#010x} sp={:#010x} thumb={} ticks={}", self.thid, backend.state().pc(), backend.state().regs[14], backend.state().regs[13], backend.state().thumb(), backend.ticks_used_total());
-                }
-            }
             match exit {
                 Exit::Quantum => {
                     return ThreadStep::Suspended(Stop::Quantum);
@@ -1430,7 +1109,6 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     if ticks == last_ticks {
                         stalled_invalidations += 1;
                         if stalled_invalidations > 64 {
-                            shared.note_diag_exit(&Exit::Quantum, None);
                             return ThreadStep::Suspended(Stop::Quantum);
                         }
                     } else {
@@ -1583,11 +1261,6 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     // spans the jump, so a redirect cycle preempts.
                     let (_, stub) = self.svc_trap(imm).expect("guard classified");
                     let (target, thumb) = shared.redirects[&stub];
-                    shared
-                        .diag_redirects
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .note(stub, target, thumb);
                     let state = self.backend.as_mut().expect("backend present").state_mut();
                     state.regs[15] = target;
                     state.cpsr &= !CPSR_IT_MASK;
@@ -1613,28 +1286,15 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                         Some((index, lr)) => format!("last_import={index}@{lr:#x}"),
                         None => "last_import=none".to_string(),
                     };
-                    return ThreadStep::Finished(FiberEnd::Error(
-                        format!(
-                            "dynarmic exit {other:?} at pc {:#x} thumb={} cpsr={:#x} fpscr={:#x} tp={:#x} ticks={} {last_import} {regs}",
-                            state.pc(),
-                            state.thumb(),
-                            state.cpsr,
-                            state.fpscr,
-                            state.tpidruro,
-                            backend.ticks_used_total()
-                        ) + &format!(
-                            "\nDIAG exits: {}\n{}\n{}\n{}\n{}",
-                            shared.diag_exit_summary(),
-                            shared.diag_excl.summary(),
-                            backend.cp15_diag_summary(),
-                            shared
-                                .diag_redirects
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .summary(),
-                            diag_cpu_state(state)
-                        ),
-                    ));
+                    return ThreadStep::Finished(FiberEnd::Error(format!(
+                        "dynarmic exit {other:?} at pc {:#x} thumb={} cpsr={:#x} fpscr={:#x} tp={:#x} ticks={} {last_import} {regs}",
+                        state.pc(),
+                        state.thumb(),
+                        state.cpsr,
+                        state.fpscr,
+                        state.tpidruro,
+                        backend.ticks_used_total()
+                    )));
                 }
             }
         }
@@ -1697,37 +1357,7 @@ impl<H: ImportDispatch> DynarmicThread<H> {
             }
             SvcOutcome::Fatal(msg) => {
                 self.finished = true;
-                let diag = format!(
-                    "DIAG exits: {}\n{}\n{}\n{}\n{}",
-                    self.shared.diag_exit_summary(),
-                    self.shared.diag_excl.summary(),
-                    self.backend
-                        .as_ref()
-                        .map(|backend| backend.cp15_diag_summary())
-                        .unwrap_or_default(),
-                    self.shared
-                        .diag_redirects
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .summary(),
-                    self.backend
-                        .as_ref()
-                        .map(|backend| diag_cpu_state(backend.state()))
-                        .unwrap_or_default()
-                );
-                // Chunked for logcat truncation, as in the abort report.
-                for line in diag.lines() {
-                    let mut rest = line;
-                    loop {
-                        let cut = rest.char_indices().nth(3000).map_or(rest.len(), |(i, _)| i);
-                        tracing::warn!(target: "vitaslop::status", "DIAG| cpu thid={} {}", self.thid, &rest[..cut]);
-                        if cut >= rest.len() {
-                            break;
-                        }
-                        rest = &rest[cut..];
-                    }
-                }
-                Err(FiberEnd::Error(format!("{msg}\n{diag}")))
+                Err(FiberEnd::Error(msg))
             }
             SvcOutcome::CallGuest => {
                 let call = {
@@ -1800,65 +1430,6 @@ mod coherence_tests {
         assert!(dirty.overflow, "past the cap, drop the whole cache");
         assert!(dirty.ranges.is_empty());
         assert!(!dirty.is_empty());
-    }
-
-    #[test]
-    fn diag_excl_classifies_and_caps_ring() {
-        let diag = DiagExcl::new();
-        diag.note(2, 7, 0x1000, 1, 2, &Ok((true, 1)));
-        diag.note(2, 7, 0x1000, 1, 2, &Ok((false, 9)));
-        diag.note(0, 7, 0x2000, 1, 2, &Err(MemFault));
-        for i in 0..20u32 {
-            diag.note(3, 8, 0x3000 + i * 8, 1, 2, &Ok((false, 5)));
-        }
-        let summary = diag.summary();
-        assert!(
-            summary.contains("4B att=2 ok=1 fail=1 fault=0"),
-            "{summary}"
-        );
-        assert!(
-            summary.contains("1B att=1 ok=0 fail=0 fault=1"),
-            "{summary}"
-        );
-        assert!(
-            summary.contains("8B att=20 ok=0 fail=20 fault=0"),
-            "{summary}"
-        );
-        // Ring keeps the last 16 failures, oldest first.
-        assert_eq!(summary.matches("addr=").count(), DIAG_STREX_FAIL_RING);
-        assert!(!summary.contains("addr=0x00001000"), "{summary}");
-        assert!(summary.contains("addr=0x00003098"), "{summary}");
-        assert!(summary.contains("exp=0x1 got=0x5 val=0x2"), "{summary}");
-    }
-
-    #[test]
-    fn diag_redirects_fold_and_cap() {
-        let mut diag = DiagRedirects::default();
-        for _ in 0..3 {
-            diag.note(0x1000, 0x2000, true);
-        }
-        diag.note(0x1000, 0x2000, false);
-        for i in 0..(DIAG_REDIRECTS_CAP + 5) {
-            diag.note(0x3000 + i as u32 * 4, 0x4000, true);
-        }
-        let summary = diag.summary();
-        assert!(
-            summary.contains("hint_hook=off safe_optimizations=on"),
-            "{summary}"
-        );
-        assert!(
-            summary.contains("stub=0x00001000 -> target=0x00002000 thumb=true seq=1..3 x3"),
-            "{summary}"
-        );
-        assert_eq!(diag.entries.len(), DIAG_REDIRECTS_CAP);
-        assert!(diag.overflow > 0);
-        let mut state = CpuState::default();
-        state.cpsr = 0x6000_0030;
-        state.fpscr = 0x0040_0000;
-        state.ext_regs[63] = 0xDEAD_BEEF;
-        let dump = diag_cpu_state(&state);
-        assert!(dump.contains("cpsr=0x60000030 fpscr=0x00400000"), "{dump}");
-        assert!(dump.contains("s63=0xdeadbeef"), "{dump}");
     }
 
     #[test]

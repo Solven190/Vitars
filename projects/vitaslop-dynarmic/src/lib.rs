@@ -347,10 +347,6 @@ pub mod ffi {
         pub fn vitars_dynarmic_clear_cache(jit: *mut c_void);
         pub fn vitars_dynarmic_invalidate(jit: *mut c_void, addr: u32, len: usize);
         pub fn vitars_dynarmic_clear_exclusive(jit: *mut c_void);
-        /// Temporary diagnostic: process-wide CP15 read summary
-        /// (distinct register/value, first/last/count, overflow),
-        /// written as NUL-terminated text; returns bytes written.
-        pub fn vitars_dynarmic_cp15_diag(buf: *mut u8, len: usize) -> usize;
         pub fn vitars_dynarmic_get_state(jit: *mut c_void, out: *mut ShimState) -> bool;
         pub fn vitars_dynarmic_set_state(jit: *mut c_void, state: *const ShimState) -> bool;
         /// Clear every halt bit, exclusive state and (optionally) the
@@ -737,12 +733,6 @@ pub mod backend {
             })
         }
 
-        /// Temporary diagnostic CP15 read summary from the shim.
-        pub fn cp15_diag_summary(&self) -> String {
-            let mut buf = vec![0u8; 16 * 1024];
-            let written = unsafe { ffi::vitars_dynarmic_cp15_diag(buf.as_mut_ptr(), buf.len()) };
-            String::from_utf8_lossy(&buf[..written.min(buf.len())]).into_owned()
-        }
         pub fn processor_id(&self) -> usize {
             self.processor_id
         }
@@ -1096,6 +1086,36 @@ mod tests {
         assert_eq!(backend.run(&mut mem, 1_000_000), Exit::Svc { imm: 9 });
         assert_eq!(backend.state().regs[0], 43);
         assert!(backend.ticks_used_total() >= 5);
+    }
+
+    #[cfg(feature = "dynarmic-link")]
+    #[test]
+    fn backend_hints_execute_as_nops() {
+        use super::backend::{DEFAULT_CODE_CACHE, DynarmicBackend, Monitor};
+        let monitor = Monitor::new(2).unwrap();
+        let mut backend = DynarmicBackend::new(&monitor, DEFAULT_CODE_CACHE).unwrap();
+        // ARM: pld [r1]; yield; mov r0, #42; svc #7. One run must
+        // reach the SVC: a hooked hint would exit Exit::Hint first.
+        let mut mem = Mem(vec![0u8; 0x2000]);
+        mem.write32(0x00, 0xF5D1_F000).unwrap(); // pld [r1]
+        mem.write32(0x04, 0xE320_F001).unwrap(); // yield
+        mem.write32(0x08, 0xE3A0_002A).unwrap(); // mov r0, #42
+        mem.write32(0x0C, 0xEF00_0007).unwrap(); // svc #7
+        backend.state_mut().regs[1] = 0x100;
+        assert_eq!(backend.run(&mut mem, 1_000_000), Exit::Svc { imm: 7 });
+        assert_eq!(backend.state().regs[0], 42);
+        // Thumb: pld [r1]; yield; movs r0, #43; svc #9.
+        let mut mem = Mem(vec![0u8; 0x2000]);
+        mem.write16(0x00, 0xF891).unwrap(); // pld [r1], high half
+        mem.write16(0x02, 0xF000).unwrap(); // pld [r1], low half
+        mem.write16(0x04, 0xBF10).unwrap(); // yield
+        mem.write16(0x06, 0x202B).unwrap(); // movs r0, #43
+        mem.write16(0x08, 0xDF09).unwrap(); // svc #9
+        assert!(backend.reset(CpuState::default()));
+        backend.state_mut().cpsr |= 1 << 5;
+        backend.state_mut().regs[1] = 0x100;
+        assert_eq!(backend.run(&mut mem, 1_000_000), Exit::Svc { imm: 9 });
+        assert_eq!(backend.state().regs[0], 43);
     }
 
     #[cfg(feature = "dynarmic-link")]

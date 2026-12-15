@@ -631,10 +631,8 @@ impl ImportDispatch for VitaEnv {
         let (library_nid, func_nid) = self.imports.get(index as usize).copied().unwrap_or((0, 0));
         self.state.capture.record_call(func_nid, self.state.current);
         self.state.capture.record_last_call(
-            library_nid,
             func_nid,
             self.state.current,
-            self.state.cur_frame(),
             [regs[0], regs[1], regs[2], regs[3]],
             regs[14],
         );
@@ -732,7 +730,6 @@ impl ImportDispatch for VitaEnv {
             self.state
                 .capture
                 .pop_last_call(func_nid, self.state.current);
-            self.state.capture.record_diag_outcome(7);
             return SvcOutcome::CallGuest;
         }
         // Only outcomes that resume the guest with r0 have a return
@@ -740,19 +737,6 @@ impl ImportDispatch for VitaEnv {
         // resume-code channel; r0 at park time is a placeholder the
         // handler preset, and recording it would print a false
         // success in an abort report.
-        self.state.capture.record_diag_outcome(match out {
-            SvcOutcome::Continue => 0,
-            SvcOutcome::Flip => 1,
-            SvcOutcome::Block => 2,
-            SvcOutcome::Reschedule => 3,
-            SvcOutcome::Halt => 4,
-            SvcOutcome::ThreadExit => 5,
-            SvcOutcome::Fatal(_) => 6,
-            SvcOutcome::CallGuest => 7,
-        });
-        // Only resuming outcomes leave a guest-visible r0. Block
-        // finishes through resume code; Halt/ThreadExit r0 is an
-        // exit code and Fatal r0 is a leftover argument.
         if matches!(
             out,
             SvcOutcome::Continue | SvcOutcome::Flip | SvcOutcome::Reschedule

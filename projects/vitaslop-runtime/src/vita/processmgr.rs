@@ -169,134 +169,13 @@ pub(super) fn call_abort_handler(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcO
     // the module it lands in and the guest return trail. That address is inside the
     // libc abort() that called the handler, not the title's abort() call site itself.
     message.push_str(&super::caller_context(ctx, st));
-    // Temporary comprehensive diagnostic (remove after the abort
-    // cause is named): every distinct error-looking return since
-    // boot, not only the recent window, plus outcomes, prior faults,
-    // console sizes and bounded thread/module state.
-    message.push_str(&format!(
-        "\nDIAG summary: calls={} seq={} distinct_errors={} error_overflow={} outcomes continue={} flip={} block={} reschedule={} halt={} thread_exit={} fatal={} call_guest={} stdout_bytes={} stderr_bytes={}",
-        st.capture.call_count, st.capture.diag_seq, st.capture.diag_errors.len(), st.capture.diag_error_overflow,
-        st.capture.diag_outcomes[0], st.capture.diag_outcomes[1], st.capture.diag_outcomes[2], st.capture.diag_outcomes[3],
-        st.capture.diag_outcomes[4], st.capture.diag_outcomes[5], st.capture.diag_outcomes[6], st.capture.diag_outcomes[7],
-        st.capture.stdout.len(), st.capture.stderr.len()));
-    if !st.capture.diag_errors.is_empty() {
-        message.push_str("\nDIAG distinct error returns since boot:");
-        for e in st.capture.diag_errors.iter() {
-            let r = &e.first;
-            message.push_str(&format!(
-                "\n  seq={}..{} x{} frame={} t{:#x} {} lib={:#010x} nid={:#010x} args={:#010x},{:#010x},{:#010x},{:#010x} lr={:#010x} -> {:#010x}",
-                r.seq, e.last.seq, e.count, r.frame, r.thid, crate::nid::name(r.func_nid), r.library_nid, r.func_nid,
-                r.args[0], r.args[1], r.args[2], r.args[3], r.lr, r.ret.unwrap_or(0)));
-        }
-    }
-    // Temporary A/B diagnostic: distinct call sites since boot.
-    // Non-loop sites (the calls before the abort loop) print in
-    // full with first/last args and returns; loop sites are named
-    // with their count only, so the report stays bounded.
-    message.push_str(&format!(
-        "\nDIAG distinct_calls={} overflow={} cap={}",
-        st.capture.diag_distinct_calls.len(),
-        st.capture.diag_distinct_overflow,
-        crate::capture::DIAG_DISTINCT_CALLS_CAP
-    ));
-    for e in st.capture.diag_distinct_calls.iter() {
-        let r = &e.first;
-        if e.count < 10 {
-            message.push_str(&format!(
-                "\n  DIAG call seq={}..{} x{} frame={} t{:#x} {} lib={:#010x} nid={:#010x} lr={:#010x} first_args={:#010x},{:#010x},{:#010x},{:#010x} -> {:#010x} last_args={:#010x},{:#010x},{:#010x},{:#010x} -> {:#010x}",
-                r.seq, e.last.seq, e.count, r.frame, r.thid, crate::nid::name(r.func_nid),
-                r.library_nid, r.func_nid, r.lr,
-                r.args[0], r.args[1], r.args[2], r.args[3], r.ret.unwrap_or(0),
-                e.last.args[0], e.last.args[1], e.last.args[2], e.last.args[3],
-                e.last.ret.unwrap_or(0)));
-        } else {
-            message.push_str(&format!(
-                "\n  DIAG loop_call seq={}..{} x{} {} lib={:#010x} nid={:#010x} lr={:#010x} last_args={:#010x},{:#010x},{:#010x},{:#010x} -> {:#010x}",
-                r.seq, e.last.seq, e.count, crate::nid::name(r.func_nid),
-                r.library_nid, r.func_nid, r.lr,
-                e.last.args[0], e.last.args[1], e.last.args[2], e.last.args[3],
-                e.last.ret.unwrap_or(0)));
-        }
-    }
-    message.push_str(&format!("\nDIAG prior faults:\n{}", st.faults.summary()));
-    for (lib, func, name) in st.capture.unimplemented.iter().take(32) {
-        message.push_str(&format!(
-            "\nDIAG called unimplemented lib={lib:#010x} nid={func:#010x} {name}"
-        ));
-    }
-    message.push_str(&format!("\nDIAG {}", st.diag_state_summary()));
-    message.push_str(&format!(
-        "\nDIAG regs: {}",
-        ctx.regs
-            .iter()
-            .enumerate()
-            .map(|(i, v)| format!("r{i}={v:#010x}"))
-            .collect::<Vec<_>>()
-            .join(" ")
-    ));
-    message.push_str(&format!(
-        "\nDIAG stack64: {}",
-        (0..64)
-            .map(|i| format!("{:#010x}", ctx.read_u32(ctx.regs[13].wrapping_add(i * 4))))
-            .collect::<Vec<_>>()
-            .join(" ")
-    ));
-    // Temporary A/B diagnostic: bounded windows over the decisive
-    // structures - the pointer arguments and returns of the last
-    // calls (mutex work areas, TLS slots, table pointers) and the
-    // register file. At most 16 windows of 16 words, mapped only.
-    {
-        let mut candidates: Vec<(String, u32)> = Vec::new();
-        let calls = &st.capture.last_calls;
-        let end = calls.len().saturating_sub(1);
-        for record in calls[end.saturating_sub(10)..end].iter().rev() {
-            for (i, &arg) in record.args.iter().enumerate() {
-                candidates.push((format!("{} arg{i}", crate::nid::name(record.func_nid)), arg));
-            }
-            if let Some(ret) = record.ret {
-                candidates.push((format!("{} ret", crate::nid::name(record.func_nid)), ret));
-            }
-        }
-        for (i, &v) in ctx.regs.iter().enumerate() {
-            candidates.push((format!("r{i}"), v));
-        }
-        let mut seen: Vec<u32> = Vec::new();
-        let mut windows = 0usize;
-        for (label, addr) in candidates {
-            if windows >= 16 {
-                break;
-            }
-            let addr = addr & !3;
-            if addr == 0 || seen.contains(&addr) || !ctx.maps_range(addr, 64) {
-                continue;
-            }
-            seen.push(addr);
-            windows += 1;
-            message.push_str(&format!(
-                "\nDIAG mem {label} @{addr:#010x}: {}",
-                (0..16)
-                    .map(|i| format!("{:#010x}", ctx.read_u32(addr + i * 4)))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ));
-        }
-        message.push_str(&format!(
-            "\nDIAG vfp s0..s15: {}",
-            ctx.vfp
-                .iter()
-                .enumerate()
-                .map(|(i, v)| format!("s{i}={v:#010x}"))
-                .collect::<Vec<_>>()
-                .join(" ")
-        ));
-    }
     // Dispatch records each call before its handler runs, so the ring tail is the
     // abort call itself: drop it, then list the calls that decided the abort with
     // the arguments the guest passed and the value each handler returned. A name
     // alone cannot say whether a call answered what the guest expected.
     let calls = &st.capture.last_calls;
     let end = calls.len().saturating_sub(1);
-    let start = end.saturating_sub(80);
+    let start = end.saturating_sub(40);
     if end > start {
         message.push_str("\nLast calls before the abort:");
         for record in &calls[start..end] {
@@ -305,11 +184,9 @@ pub(super) fn call_abort_handler(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcO
                 None => "parked".to_string(),
             };
             message.push_str(&format!(
-                "\n  seq={} frame={} t{:#x} {} lib={:#010x} nid={:#010x} args={:#010x},{:#010x},{:#010x},{:#010x} lr={:#010x} -> {ret}",
-                record.seq, record.frame, record.thid,
+                "\n  t{:#x} {} args={:#010x},{:#010x},{:#010x},{:#010x} lr={:#010x} -> {ret}",
+                record.thid,
                 crate::nid::name(record.func_nid),
-                record.library_nid,
-                record.func_nid,
                 record.args[0],
                 record.args[1],
                 record.args[2],
@@ -320,29 +197,19 @@ pub(super) fn call_abort_handler(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcO
     }
     // Whatever the guest printed on its console before aborting: the assert or
     // malloc-corruption text that names the failing check.
-    for (label, bytes) in [("stdout", &st.capture.stdout), ("stderr", &st.capture.stderr)] {
-        if !bytes.is_empty() {
-            let tail = &bytes[bytes.len().saturating_sub(2000)..];
-            message.push_str(&format!(
-                "
-Guest console {label} tail:
-{}",
-                String::from_utf8_lossy(tail).trim_end()
-            ));
-        }
-    }
-    // Chunked DIAG lines for logcat, whose per-entry cap would
-    // truncate the single Fatal message; the app log keeps it whole.
-    for line in message.lines() {
-        let mut rest = line;
-        loop {
-            let cut = rest.char_indices().nth(3000).map_or(rest.len(), |(i, _)| i);
-            tracing::warn!(target: "vitaslop::status", "DIAG| {}", &rest[..cut]);
-            if cut >= rest.len() {
-                break;
-            }
-            rest = &rest[cut..];
-        }
+    let console: Vec<u8> = st
+        .capture
+        .stdout
+        .iter()
+        .chain(st.capture.stderr.iter())
+        .copied()
+        .collect();
+    if !console.is_empty() {
+        let tail = &console[console.len().saturating_sub(500)..];
+        message.push_str(&format!(
+            "\nGuest console tail:\n{}",
+            String::from_utf8_lossy(tail).trim_end()
+        ));
     }
     // One record for the abort, here: the same message flows on as the fiber error,
     // and the scheduler must not record it a second time as a trap.

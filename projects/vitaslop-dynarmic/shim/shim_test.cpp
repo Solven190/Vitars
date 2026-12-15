@@ -196,18 +196,6 @@ int main() {
         Check(st.regs[5] == 0xABCDE000u, "tpidrurw write seen via tpidruro");
         Check(st.tpidruro == 0xABCDE000u && st.tpidrurw == st.tpidruro,
               "thread pointer state fields equal");
-        // Temporary diagnostic: the three MRC reads above fold by
-        // register/value (opc2=2 seeded base, opc2=2 written base,
-        // opc2=3 seeded base).
-        char diag[8192];
-        const std::size_t diag_len = vitars_dynarmic_cp15_diag(diag, sizeof(diag));
-        std::printf("cp15 diag:\n%s\n", diag);
-        Check(diag_len > 0 && std::strstr(diag, "DIAG cp15_reads (process-wide) total=3 ") != nullptr,
-              "cp15 diag total");
-        Check(std::strstr(diag, "crn=c13 crm=c0 opc2=2 val=0xabcde000") != nullptr &&
-                  std::strstr(diag, "crn=c13 crm=c0 opc2=2 val=0xabcde100") != nullptr &&
-                  std::strstr(diag, "crn=c13 crm=c0 opc2=3 val=0xabcde000") != nullptr,
-              "cp15 diag distinct reads");
         vitars_dynarmic_destroy(jit);
     }
 

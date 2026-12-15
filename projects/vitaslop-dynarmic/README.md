@@ -121,9 +121,10 @@ model in places; every divergence must be listed, none silent.
   host-seeded, guest-writable thread pointer, as in the
   transpiler.
 - Hint instructions execute as in-block NOPs, as in the old
-  engine: PLD/PLI have no architectural effect in this memory
-  model, and WFI/WFE/YIELD/SEV only tune how a core waits while
-  the guest scheduler preempts spin loops itself. Guest stores and
+  engine: PLD and Thumb PLI have no architectural effect in this
+  memory model (ARM PLI is not decoded by the backend and exits
+  as undefined), and WFI/WFE/YIELD/SEV/SEVL only tune how a core
+  waits while the guest scheduler preempts spin loops itself. Guest stores and
   host dispatch writes into a page code was fetched from invalidate
   the covering blocks on every thread at the next boundary;
   patching code and

@@ -17,19 +17,13 @@
 
 #include "dynarmic_shim.h"
 
-#include <algorithm>
-#include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <map>
 #include <optional>
-#include <string>
 #include <utility>
-#include <vector>
 
 #include "dynarmic/interface/A32/a32.h"
 #include "dynarmic/interface/A32/arch_version.h"
@@ -51,88 +45,6 @@ struct Monitor {
     Dynarmic::ExclusiveMonitor inner;
     std::size_t processor_count;
 };
-
-// Temporary diagnostic (remove after the abort cause is named):
-// every CP15 read, folded process-wide by register identity and
-// returned value with first/last sequence and count. Bounded slots
-// with an overflow count; the hot path is atomics plus a per-Jit
-// last-hit cache, never a lock. Identity packs two/opc1/crn/crm/opc2
-// for MRC (bit 15 clear) or two/opc/crm for MRRC (bit 15 set); the
-// key adds the returned low word, which is the whole value for MRC
-// and both halves for MRRC (both read the same sink word).
-constexpr std::size_t kDiagCp15Slots = 48;
-struct DiagCp15Slot {
-    std::atomic<std::uint64_t> key{0};
-    std::atomic<std::uint64_t> value{0};
-    std::atomic<std::uint64_t> count{0};
-    std::atomic<std::uint64_t> first{0};
-    std::atomic<std::uint64_t> last{0};
-};
-DiagCp15Slot g_diag_cp15[kDiagCp15Slots];
-std::atomic<std::uint64_t> g_diag_cp15_seq{0};
-std::atomic<std::uint64_t> g_diag_cp15_total{0};
-std::atomic<std::uint64_t> g_diag_cp15_overflow{0};
-
-struct DiagCp15Cache {
-    std::uint64_t key = 0;
-    int slot = -1;
-};
-
-// `fold_value` false (the cycle counter, whose value changes every
-// read) folds by identity alone and keeps the latest value, so one
-// polling register cannot fill every slot.
-void DiagCp15Note(DiagCp15Cache& cache, std::uint32_t identity, std::uint64_t value,
-                  bool fold_value = true) {
-    const std::uint64_t key = (1ull << 63) |
-                              (static_cast<std::uint64_t>(identity) << 32) |
-                              (fold_value ? static_cast<std::uint32_t>(value) : 0);
-    const std::uint64_t seq =
-        g_diag_cp15_seq.fetch_add(1, std::memory_order_relaxed) + 1;
-    g_diag_cp15_total.fetch_add(1, std::memory_order_relaxed);
-    if (cache.slot >= 0 && cache.key == key &&
-        g_diag_cp15[cache.slot].key.load(std::memory_order_acquire) == key) {
-        auto& slot = g_diag_cp15[cache.slot];
-        if (!fold_value) {
-            slot.value.store(value, std::memory_order_relaxed);
-        }
-        slot.count.fetch_add(1, std::memory_order_relaxed);
-        slot.last.store(seq, std::memory_order_relaxed);
-        return;
-    }
-    for (std::size_t i = 0; i < kDiagCp15Slots; ++i) {
-        auto& slot = g_diag_cp15[i];
-        std::uint64_t seen = slot.key.load(std::memory_order_acquire);
-        if (seen == key) {
-            if (!fold_value) {
-                slot.value.store(value, std::memory_order_relaxed);
-            }
-            slot.count.fetch_add(1, std::memory_order_relaxed);
-            slot.last.store(seq, std::memory_order_relaxed);
-            cache = {key, static_cast<int>(i)};
-            return;
-        }
-        if (seen == 0 &&
-            slot.key.compare_exchange_strong(seen, key, std::memory_order_acq_rel)) {
-            slot.value.store(value, std::memory_order_relaxed);
-            slot.first.store(seq, std::memory_order_relaxed);
-            slot.last.store(seq, std::memory_order_relaxed);
-            slot.count.fetch_add(1, std::memory_order_relaxed);
-            cache = {key, static_cast<int>(i)};
-            return;
-        }
-        if (slot.key.load(std::memory_order_acquire) == key) {
-            if (!fold_value) {
-                slot.value.store(value, std::memory_order_relaxed);
-            }
-            slot.count.fetch_add(1, std::memory_order_relaxed);
-            slot.last.store(seq, std::memory_order_relaxed);
-            cache = {key, static_cast<int>(i)};
-            return;
-        }
-    }
-    g_diag_cp15_overflow.fetch_add(1, std::memory_order_relaxed);
-    cache = {0, -1};
-}
 
 // CP15 thread-ID registers. TPIDRURW (c13,c0,2) and TPIDRURO
 // (c13,c0,3) are ONE register here: the host seeds it with the
@@ -159,16 +71,6 @@ public:
     std::uint32_t pmcntenset = 0;
     std::uint64_t pmccntr = 0;
     std::map<std::uint32_t, std::uint32_t> id_regs;
-    DiagCp15Cache diag_cache;
-    // Temporary diagnostic read contexts, keyed by identity; the
-    // compiled callback reads through `slot` exactly where the
-    // direct-pointer form read, so returned values are unchanged.
-    struct ReadCtx {
-        Cp15* self;
-        std::uint32_t identity;
-        std::uint32_t* slot;  // nullptr: PMCCNTR counter
-    };
-    std::map<std::uint32_t, ReadCtx> read_ctxs;
 
 private:
     static std::uint64_t Noop(void*, std::uint32_t, std::uint32_t) { return 0; }
@@ -196,30 +98,10 @@ private:
         }
         return 0;
     }
-    static std::uint64_t ReadOne(void* user, std::uint32_t, std::uint32_t) {
-        auto* ctx = static_cast<ReadCtx*>(user);
-        std::uint32_t value;
-        if (ctx->slot != nullptr) {
-            value = *ctx->slot;
-        } else {
-            ctx->self->pmccntr += 1024;
-            value = static_cast<std::uint32_t>(ctx->self->pmccntr);
-        }
-        DiagCp15Note(ctx->self->diag_cache, ctx->identity, value,
-                     ctx->slot != nullptr);
-        return value;
-    }
-    static std::uint64_t ReadTwo(void* user, std::uint32_t, std::uint32_t) {
-        auto* ctx = static_cast<ReadCtx*>(user);
-        const std::uint64_t value =
-            (static_cast<std::uint64_t>(ctx->self->sink) << 32) | ctx->self->sink;
-        DiagCp15Note(ctx->self->diag_cache, ctx->identity, value);
-        return value;
-    }
-    Callback ReadCallback(std::uint32_t identity, std::uint32_t* slot, bool two_words) {
-        auto& ctx = read_ctxs[identity];
-        ctx = ReadCtx{this, identity, slot};
-        return Callback{two_words ? &ReadTwo : &ReadOne, &ctx};
+    static std::uint64_t ReadCounter(void* user, std::uint32_t, std::uint32_t) {
+        auto* self = static_cast<Cp15*>(user);
+        self->pmccntr += 1024;
+        return static_cast<std::uint32_t>(self->pmccntr);
     }
     Callback NoopCallback() { return Callback{&Noop, this}; }
 
@@ -296,30 +178,22 @@ public:
                                               Dynarmic::A32::CoprocReg crn,
                                               Dynarmic::A32::CoprocReg crm,
                                               unsigned opc2) override {
-        const std::uint32_t identity =
-            (two ? 1u << 14 : 0) | (opc1 << 11) |
-            (static_cast<std::uint32_t>(crn) << 7) |
-            (static_cast<std::uint32_t>(crm) << 3) | opc2;
         if (!two && opc1 == 0 && crn == Dynarmic::A32::CoprocReg::C13 &&
             crm == Dynarmic::A32::CoprocReg::C0) {
             if (opc2 == 2 || opc2 == 3) {
-                return ReadCallback(identity, &thread_ptr, false);
+                return &thread_ptr;
             }
             if (opc2 == 1) {
-                return ReadCallback(identity, &contextidr, false);
+                return &contextidr;
             }
         }
         if (!two && opc1 == 0 && crn == Dynarmic::A32::CoprocReg::C9 &&
             crm == Dynarmic::A32::CoprocReg::C13 && opc2 == 0) {
-            return ReadCallback(identity, nullptr, false);  // PMCCNTR
+            return Callback{&ReadCounter, this};  // PMCCNTR
         }
         if (!two && opc1 == 0 && crn == Dynarmic::A32::CoprocReg::C9) {
-            if (crm == Dynarmic::A32::CoprocReg::C12 && opc2 == 0) {
-                return ReadCallback(identity, &pmcr, false);
-            }
-            if (crm == Dynarmic::A32::CoprocReg::C12 && opc2 == 1) {
-                return ReadCallback(identity, &pmcntenset, false);
-            }
+            if (crm == Dynarmic::A32::CoprocReg::C12 && opc2 == 0) return &pmcr;
+            if (crm == Dynarmic::A32::CoprocReg::C12 && opc2 == 1) return &pmcntenset;
         }
         // Constant ID/config registers (Cortex-A9 shaped). Anything not
         // listed reads 0 instead of aborting the host process.
@@ -328,15 +202,12 @@ public:
                                   (static_cast<std::uint32_t>(crm) << 4) | opc2;
         auto& slot = id_regs[key];
         slot = IdRegister(opc1, crn, crm, opc2);
-        return ReadCallback(identity, &slot, false);
+        return &slot;
     }
 
-    CallbackOrAccessTwoWords CompileGetTwoWords(bool two, unsigned opc,
-                                                Dynarmic::A32::CoprocReg crm) override {
-        const std::uint32_t identity = (1u << 15) | (two ? 1u << 14 : 0) |
-                                       (opc << 4) |
-                                       static_cast<std::uint32_t>(crm);
-        return ReadCallback(identity, &sink, true);
+    CallbackOrAccessTwoWords CompileGetTwoWords(bool, unsigned,
+                                                Dynarmic::A32::CoprocReg) override {
+        return std::array<std::uint32_t*, 2>{&sink, &sink};
     }
 
     std::optional<Callback> CompileLoadWords(bool, bool, Dynarmic::A32::CoprocReg,
@@ -500,11 +371,11 @@ struct Shim {
         conf.unsafe_optimizations = false;
         // Safe optimizations stay at the Dynarmic default. Hints
         // execute as in-block NOPs, exactly as in the old engine:
-        // PLD/PLI have no architectural effect in this memory
-        // model, and YIELD/WFE/WFI/SEV only tune how a core waits
-        // while the guest scheduler preempts spin loops itself.
-        // Hooking them forced a full state sync and resume per
-        // PLD in SceLibc copy loops.
+        // PLD and Thumb PLI have no architectural effect in this
+        // model, and YIELD/WFE/WFI/SEV/SEVL only tune how a core
+        // waits while the guest scheduler preempts spin loops
+        // itself. Hooking them forced a full state sync and resume
+        // per PLD in SceLibc copy loops.
         conf.always_little_endian = true;
         conf.enable_cycle_counting = true;
         conf.hook_hint_instructions = false;
@@ -644,78 +515,6 @@ void vitars_dynarmic_clear_exclusive(void* handle) {
             shim->jit->ClearExclusiveState();
         } catch (...) {
         }
-    }
-}
-
-std::size_t vitars_dynarmic_cp15_diag(char* buf, std::size_t len) {
-    if (buf == nullptr || len == 0) {
-        return 0;
-    }
-    try {
-        struct Entry {
-            std::uint64_t first;
-            std::string line;
-        };
-        std::vector<Entry> entries;
-        for (auto& slot : g_diag_cp15) {
-            const std::uint64_t key = slot.key.load(std::memory_order_acquire);
-            if (key == 0) {
-                continue;
-            }
-            const std::uint32_t identity =
-                static_cast<std::uint32_t>(key >> 32) & 0xFFFFu;
-            const std::uint64_t value = slot.value.load(std::memory_order_relaxed);
-            const std::uint64_t count = slot.count.load(std::memory_order_relaxed);
-            const std::uint64_t first = slot.first.load(std::memory_order_relaxed);
-            const std::uint64_t last = slot.last.load(std::memory_order_relaxed);
-            char line[192];
-            if (identity & (1u << 15)) {
-                std::snprintf(line, sizeof(line),
-                              "DIAG cp15 mrrc two=%u opc=%u crm=c%u val=0x%llx "
-                              "seq=%llu..%llu x%llu",
-                              (identity >> 14) & 1, (identity >> 4) & 0xF,
-                              identity & 0xF,
-                              static_cast<unsigned long long>(value),
-                              static_cast<unsigned long long>(first),
-                              static_cast<unsigned long long>(last),
-                              static_cast<unsigned long long>(count));
-            } else {
-                std::snprintf(line, sizeof(line),
-                              "DIAG cp15 mrc two=%u opc1=%u crn=c%u crm=c%u "
-                              "opc2=%u val=0x%08llx seq=%llu..%llu x%llu",
-                              (identity >> 14) & 1, (identity >> 11) & 7,
-                              (identity >> 7) & 0xF, (identity >> 3) & 0xF,
-                              identity & 7,
-                              static_cast<unsigned long long>(value),
-                              static_cast<unsigned long long>(first),
-                              static_cast<unsigned long long>(last),
-                              static_cast<unsigned long long>(count));
-            }
-            entries.push_back({first, line});
-        }
-        std::sort(entries.begin(), entries.end(),
-                  [](const Entry& a, const Entry& b) { return a.first < b.first; });
-        char head[160];
-        std::snprintf(head, sizeof(head),
-                      "DIAG cp15_reads (process-wide) total=%llu distinct_capped=%zu overflow=%llu cap=%zu",
-                      static_cast<unsigned long long>(
-                          g_diag_cp15_total.load(std::memory_order_relaxed)),
-                      entries.size(),
-                      static_cast<unsigned long long>(
-                          g_diag_cp15_overflow.load(std::memory_order_relaxed)),
-                      kDiagCp15Slots);
-        std::string out = head;
-        for (const auto& entry : entries) {
-            out += '\n';
-            out += entry.line;
-        }
-        const std::size_t written = std::min(len - 1, out.size());
-        std::memcpy(buf, out.data(), written);
-        buf[written] = '\0';
-        return written;
-    } catch (...) {
-        buf[0] = '\0';
-        return 0;
     }
 }
 
