@@ -3244,6 +3244,9 @@ fn dispatch_inner(
         sv_nid::SBL_US_INFORM_UPDATE_ONGOING => {
             cont!(libkernel::sbl_us_inform_update_ongoing(ctx, st))
         }
+        sv_nid::COMPAT_IS_POCKET_STATION_TITLE => {
+            cont!(libkernel::compat_is_pocket_station_title(ctx, st))
+        }
         // Everything else here is an init/register that simply succeeds offline.
         sv_nid::NET_CTL_INIT
         | sv_nid::NP_INIT

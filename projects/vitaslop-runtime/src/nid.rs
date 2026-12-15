@@ -1335,6 +1335,8 @@ pub mod services {
     pub const LSDB_QUERY_CONTEXT_TEST_AND_CLEAR_FLAG: u32 = 0x9249_13DF;
     /// sceSblUsInformUpdateOngoing: no system-root callback here.
     pub const SBL_US_INFORM_UPDATE_ONGOING: u32 = 0xD0CB_50AC;
+    /// sceCompatIsPocketStationTitle: Vita title here, never PocketStation.
+    pub const COMPAT_IS_POCKET_STATION_TITLE: u32 = 0x7DCF_BCCE;
     // SceAppUtil: app utility init + system parameters (language, button assign, ...).
     pub const APPUTIL_INIT: u32 = 0xDAFF_E671;
     pub const APPUTIL_SYSTEM_PARAM_GET_INT: u32 = 0x5DFB_9CA0;
@@ -3565,6 +3567,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::LSDB_PARSE_VERSION2 => "sceLsdbParseVersion2",
         sv::LSDB_QUERY_CONTEXT_TEST_AND_CLEAR_FLAG => "sceLsdbQueryContextTestAndClearFlag",
         sv::SBL_US_INFORM_UPDATE_ONGOING => "sceSblUsInformUpdateOngoing",
+        sv::COMPAT_IS_POCKET_STATION_TITLE => "sceCompatIsPocketStationTitle",
         sv::APPUTIL_INIT => "sceAppUtilInit",
         sv::APPUTIL_SYSTEM_PARAM_GET_INT => "sceAppUtilSystemParamGetInt",
         sv::APPUTIL_APP_PARAM_GET_INT => "sceAppUtilAppParamGetInt",

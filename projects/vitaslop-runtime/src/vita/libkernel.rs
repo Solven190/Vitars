@@ -625,6 +625,19 @@ pub(super) fn lsdb_query_context_test_and_clear_flag(
     0
 }
 
+/// int sceCompatIsPocketStationTitle(void)
+///
+/// Check whether the current title is a PocketStation game. The
+/// published header answers 1 when true, 0 when false and a
+/// negative value on error. The title running in this runtime is
+/// a Vita title: no PSP compatibility session is ever started
+/// here, so the current title is never a PocketStation game and
+/// every call answers 0, reading and writing nothing.
+#[hostcall]
+pub(super) fn compat_is_pocket_station_title(_st: &mut VitaState) -> i32 {
+    0
+}
+
 /// int sceSblUsInformUpdateOngoing(SceUInt32 task,
 ///     SceUInt32 percentage)
 ///
@@ -4995,6 +5008,55 @@ mod lsdb_query_context_test_and_clear_flag_tests {
         assert_eq!(run(&mut b, 0x100, 1), 0, "clearing a detached flag");
         assert_eq!(run(&mut b, 0x108, 1), 0, "no attach stored this word");
         assert_eq!(run(&mut b, 0x108, u32::MAX), 0, "any nonzero clear");
+        assert_eq!(b, before, "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod compat_is_pocket_station_title_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceCompatIsPocketStationTitle`, dispatched by its raw NID:
+    /// the published header answers 1 when the current title is a
+    /// PocketStation game and 0 when it is not. The title running
+    /// in this runtime is a Vita title and no PSP compatibility
+    /// session is ever started here, so every call answers 0,
+    /// whatever the argument registers carry, and guest memory is
+    /// untouched.
+    #[test]
+    fn is_pocket_station_title_answers_zero_for_a_vita_title() {
+        const IS_POCKET_STATION: u32 = 0x7DCF_BCCE;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        let before = b.clone();
+        let mut run = |b: &mut [u8], args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, IS_POCKET_STATION, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{IS_POCKET_STATION:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(
+            run(&mut b, [0, 0, 0, 0]),
+            0,
+            "a Vita title is not PocketStation"
+        );
+        assert_eq!(
+            run(&mut b, [1, u32::MAX, 0xDEAD_BEEF, 0x100]),
+            0,
+            "args are unused"
+        );
+        assert_eq!(run(&mut b, [0, 0, 0, 0]), 0, "the answer is stable");
         assert_eq!(b, before, "nothing is written");
     }
 }
