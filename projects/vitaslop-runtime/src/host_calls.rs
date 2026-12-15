@@ -1007,10 +1007,10 @@ pub struct VitaState {
     pub(crate) aborted_dialogs: u32,
     /// The display flip count each dialog family was opened at, indexed like
     /// `open_dialogs`' bits.
-    pub(crate) dialog_opened_flip: [u64; 16],
+    pub(crate) dialog_opened_flip: [u64; 17],
     /// The virtual-clock time each dialog family was opened at, indexed like
     /// `dialog_opened_flip`; the time fallback in `dialog_finished` reads it.
-    pub(crate) dialog_opened_us: [u64; 16],
+    pub(crate) dialog_opened_us: [u64; 17],
     /// The open message dialog's mode/result/button, captured at `sceMsgDialogInit`
     /// (and by Abort/Close) so `sceMsgDialogGetResult` writes the whole result struct
     /// the title asked for, not a bare affirmative button over its zeroed buffer.

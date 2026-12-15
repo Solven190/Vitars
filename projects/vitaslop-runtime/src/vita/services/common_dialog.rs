@@ -117,6 +117,11 @@ pub(in crate::vita) enum DialogFamily {
     /// Its result struct is unpublished (no header declares it), so `GetResult`
     /// leaves the caller's struct as prepared - see [`dialog_ok`].
     Invitation = 15,
+    /// The photo review dialog - "look at this photo". There is no person here
+    /// to review it, so it opens and closes the way the photo picker beside it
+    /// does; its published result struct carries the same leading result word
+    /// as the picker's (see [`dialog_get_result`]).
+    PhotoReview = 16,
 }
 
 /// `int SceCommonDialog_D1858A78(result *)` - the [`DialogFamily::UnnamedTerms`] result read.
@@ -516,8 +521,8 @@ pub(in crate::vita) fn dialog_abort(ctx: &mut GuestCtx, st: &mut VitaState, fami
 /// before the family finishes, and saying so beats handing back the caller's
 /// uninitialised struct as a fabricated completion. On success the struct is
 /// left as the caller prepared it, except where its layout is published: the
-/// net-check result (`result`, `psnModeSucceeded`) and the photo-import
-/// result (`result`) are written as the completed, nothing-chosen outcome
+/// net-check result (`result`, `psnModeSucceeded`) and the photo-import and
+/// photo-review results (`result`) are written as the completed outcome
 /// these offline dialogs report, so an unprepared buffer cannot leak garbage
 /// into either field.
 pub(in crate::vita) fn dialog_get_result(
@@ -548,7 +553,7 @@ pub(in crate::vita) fn dialog_get_result(
             ctx.write_u32(result, outcome as u32);
             ctx.write_u32(result + 4, 0);
         }
-        DialogFamily::PhotoImport => {
+        DialogFamily::PhotoImport | DialogFamily::PhotoReview => {
             ctx.write_u32(result, outcome as u32);
         }
         _ => {}
@@ -1691,6 +1696,71 @@ mod unnamed_terms_dialog_tests {
             assert_eq!(call(&mut st, &mut b, term, 0), 0);
             assert_eq!(call(&mut st, &mut b, status, 0), 0);
         }
+    }
+
+    #[test]
+    fn photo_review_dialog_lifecycle_dispatches_and_reports_result() {
+        // Raw NIDs from db/360 SceCommonDialog.yml.
+        const INIT: u32 = 0xCD99_0375;
+        const GET_STATUS: u32 = 0xF4F6_00CA;
+        const GET_RESULT: u32 = 0xFFA3_5858;
+        const ABORT: u32 = 0x74FF_2A8B;
+        const TERM: u32 = 0xC700_B2DF;
+        assert_eq!(crate::nid::name(INIT), "scePhotoReviewDialogInit");
+        assert_eq!(
+            crate::nid::name(GET_STATUS),
+            "scePhotoReviewDialogGetStatus"
+        );
+        assert_eq!(
+            crate::nid::name(GET_RESULT),
+            "scePhotoReviewDialogGetResult"
+        );
+        assert_eq!(crate::nid::name(ABORT), "scePhotoReviewDialogAbort");
+        assert_eq!(crate::nid::name(TERM), "scePhotoReviewDialogTerm");
+        let mut st = VitaState::new(0, 0x400, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        let mut b = vec![0xAAu8; 0x400];
+        // Nothing open yet.
+        assert_eq!(call(&mut st, &mut b, GET_STATUS, 0), 0, "NONE");
+        assert_eq!(call(&mut st, &mut b, ABORT, 0), 0x8002_0411);
+        assert_eq!(call(&mut st, &mut b, TERM, 0), 0x8002_0411);
+        assert_eq!(call(&mut st, &mut b, GET_RESULT, 0x300), 0x8002_0411);
+        assert_eq!(call(&mut st, &mut b, INIT, 0), 0x8002_0402, "null param");
+        // Open, then refuse a second open and an early result or term.
+        assert_eq!(call(&mut st, &mut b, INIT, 0x100), 0);
+        assert_eq!(call(&mut st, &mut b, INIT, 0x100), 0x8002_0401, "busy");
+        assert_eq!(call(&mut st, &mut b, GET_STATUS, 0), 1, "RUNNING");
+        assert_eq!(call(&mut st, &mut b, sv::COMMON_DIALOG_IS_RUNNING, 0), 1);
+        assert_eq!(call(&mut st, &mut b, GET_RESULT, 0x300), 0x8002_0410);
+        assert_eq!(call(&mut st, &mut b, TERM, 0), 0x8002_0410);
+        assert!(
+            b[0x300..0x324].iter().all(|&x| x == 0xAA),
+            "no early result"
+        );
+        // Abort finishes it now; the result word reports ABORTED and the
+        // rest of the published 0x24-byte struct is left as prepared.
+        assert_eq!(call(&mut st, &mut b, ABORT, 0), 0);
+        assert_eq!(call(&mut st, &mut b, GET_STATUS, 0), 2, "FINISHED");
+        assert_eq!(call(&mut st, &mut b, GET_RESULT, 0), 0x8002_0402);
+        assert_eq!(call(&mut st, &mut b, GET_RESULT, 0x300), 0);
+        assert_eq!(get32(&b, 0x300), 2, "ABORTED");
+        assert!(b[0x304..0x324].iter().all(|&x| x == 0xAA), "tail untouched");
+        assert_eq!(call(&mut st, &mut b, TERM, 0), 0);
+        assert_eq!(call(&mut st, &mut b, GET_STATUS, 0), 0, "NONE again");
+        assert_eq!(call(&mut st, &mut b, TERM, 0), 0x8002_0411);
+        // Reopen and let it finish on its own: the result word reports OK.
+        b[0x300..0x324].fill(0xAA);
+        assert_eq!(call(&mut st, &mut b, INIT, 0x100), 0);
+        st.advance_time_to(st.now_us() + 2 * 1_000_000 / 60);
+        assert_eq!(call(&mut st, &mut b, GET_STATUS, 0), 2, "FINISHED");
+        assert_eq!(call(&mut st, &mut b, GET_RESULT, 0x300), 0);
+        assert_eq!(get32(&b, 0x300), 0, "OK");
+        assert!(b[0x304..0x324].iter().all(|&x| x == 0xAA), "tail untouched");
+        assert_eq!(call(&mut st, &mut b, TERM, 0), 0);
+        assert!(
+            b[0x100..0x200].iter().all(|&x| x == 0xAA),
+            "param untouched"
+        );
     }
 
     /// A SceSaveDataDialogParam at 0x100, sub-parameter at 0x200, naming slot 7

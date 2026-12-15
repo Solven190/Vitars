@@ -1639,6 +1639,11 @@ pub mod services {
     pub const PHOTO_IMPORT_DIALOG_GET_RESULT: u32 = 0xD855_414C;
     pub const PHOTO_IMPORT_DIALOG_ABORT: u32 = 0x4B12_5581;
     pub const PHOTO_IMPORT_DIALOG_TERM: u32 = 0x7FE5_BD77;
+    pub const PHOTO_REVIEW_DIALOG_INIT: u32 = 0xCD99_0375;
+    pub const PHOTO_REVIEW_DIALOG_GET_STATUS: u32 = 0xF4F6_00CA;
+    pub const PHOTO_REVIEW_DIALOG_GET_RESULT: u32 = 0xFFA3_5858;
+    pub const PHOTO_REVIEW_DIALOG_ABORT: u32 = 0x74FF_2A8B;
+    pub const PHOTO_REVIEW_DIALOG_TERM: u32 = 0xC700_B2DF;
     /// `sceCameraImportDialog{Init,GetStatus,GetResult,Abort,Term}`: a football title opens the
     /// camera picker at boot to offer a face capture.
     pub const CAMERA_IMPORT_DIALOG_INIT: u32 = 0xE525_BDB0;
@@ -4624,6 +4629,11 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::PHOTO_IMPORT_DIALOG_GET_RESULT => "scePhotoImportDialogGetResult",
         sv::PHOTO_IMPORT_DIALOG_ABORT => "scePhotoImportDialogAbort",
         sv::PHOTO_IMPORT_DIALOG_TERM => "scePhotoImportDialogTerm",
+        sv::PHOTO_REVIEW_DIALOG_INIT => "scePhotoReviewDialogInit",
+        sv::PHOTO_REVIEW_DIALOG_GET_STATUS => "scePhotoReviewDialogGetStatus",
+        sv::PHOTO_REVIEW_DIALOG_GET_RESULT => "scePhotoReviewDialogGetResult",
+        sv::PHOTO_REVIEW_DIALOG_ABORT => "scePhotoReviewDialogAbort",
+        sv::PHOTO_REVIEW_DIALOG_TERM => "scePhotoReviewDialogTerm",
         sv::CAMERA_IMPORT_DIALOG_INIT => "sceCameraImportDialogInit",
         sv::CAMERA_IMPORT_DIALOG_GET_STATUS => "sceCameraImportDialogGetStatus",
         sv::CAMERA_IMPORT_DIALOG_GET_RESULT => "sceCameraImportDialogGetResult",
