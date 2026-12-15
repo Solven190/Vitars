@@ -188,10 +188,10 @@ Dynarmic construction fails before guest code runs.
 Dynarmic is included as a Git submodule at `external/dynarmic`, pointing
 to [Solven190/Vitaks](https://github.com/Solven190/Vitaks), our fork of
 [Vita3K/dynarmic](https://github.com/Vita3K/dynarmic). The submodule is
-pinned to commit `3bc19321dfdb2b1719cb76ade137f34904a7812a`, which adds
+pinned to commit `024a13694f50cb1771dcf20afeb12f89f8785e65`, which adds
 unprivileged load/store forms, NEON gaps, fault-precision,
-FPSCR, ARM64 halt-read, RSB cache-clear and VQRSHL shift-sign fixes on
-top of the Vita3K fork. Dynarmic is licensed under 0BSD; see
+FPSCR, ARM64 halt-read, RSB cache-clear, VQRSHL shift-sign and
+linked-block halt fixes on top of the Vita3K fork. Dynarmic is licensed under 0BSD; see
 `external/dynarmic/LICENSE.txt` after initializing the submodule and
 `projects/vitaslop-dynarmic/THIRD_PARTY_NOTICES.md` for dependency
 notices. Vita3K and VitaSharp are references only; no code is
