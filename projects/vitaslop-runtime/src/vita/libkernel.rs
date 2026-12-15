@@ -2625,6 +2625,7 @@ pub(super) fn clib_strtoll(ctx: &mut GuestCtx, _st: &mut VitaState) -> SvcOutcom
 
 /// char *sceClibStrchr(const char *s, int ch)
 /// char *sce_paf_strchr(const char *s, int ch)
+/// char *strchr(const char *src, int ch) (SceSysmem)
 /// The FIRST occurrence of `ch` in `s`, or NULL; the terminator is searchable.
 #[hostcall]
 pub(super) fn clib_strchr(ctx: &mut GuestCtx, s: Ptr, c: i32) -> Ptr {
@@ -2660,6 +2661,7 @@ pub(super) fn clib_strstr(ctx: &mut GuestCtx, s1: Ptr, s2: Ptr) -> Ptr {
 
 /// void *sceClibMemchr(const void *src, int ch, SceSize len)
 /// void *sce_paf_memchr(const void *src, int ch, SceSize length)
+/// void *memchr(const void *src, int ch, unsigned int n) (SceSysmem)
 /// The first occurrence of `ch` within `len` raw bytes, or NULL.
 #[hostcall]
 pub(super) fn clib_memchr(ctx: &mut GuestCtx, src: Ptr, c: i32, len: u32) -> Ptr {
@@ -7777,6 +7779,70 @@ mod sysmem_strcmp_tests {
         assert!(run(&mut b, STRNCMP, [0x130, 0x140, 1]) < 0, "empty first");
         assert!(run(&mut b, STRNCMP, [0x150, 0x140, 1]) > 0, "unsigned");
         assert_eq!(run(&mut b, STRNCMP, [0x160, 0x170, 4]), 0, "past end");
+        assert_eq!(b, before, "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod sysmem_strchr_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// The SceSysmem plain `strchr` and `memchr` exports,
+    /// dispatched by their raw NIDs: the first occurrence
+    /// of the byte, converted to a character, or NULL;
+    /// `strchr` stops at the terminator, which is itself
+    /// searchable, and `memchr` searches at most the given
+    /// number of raw bytes, terminators included. Nothing
+    /// is written.
+    #[test]
+    fn sysmem_strchr_and_memchr_find_first_byte() {
+        const STRCHR: u32 = 0x3846_3759;
+        const MEMCHR: u32 = 0x60DA_EA30;
+        assert_eq!(crate::nid::name(STRCHR), "strchr");
+        assert_eq!(crate::nid::name(MEMCHR), "memchr");
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        b[0x100..0x107].copy_from_slice(b"abca\x00zz");
+        b[0x110] = 0;
+        b[0x120..0x124].copy_from_slice(b"\x00a\x00b");
+        b[0x130..0x134].copy_from_slice(b"\xffa\xff\x00");
+        let before = b.clone();
+        let mut r = |b: &mut [u8], nid: u32, args: [u32; 3]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..3].copy_from_slice(&args);
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        let (s, m) = (STRCHR, MEMCHR);
+        assert_eq!(r(&mut b, s, [0x100, b'a' as u32, 0]), 0x100, "first");
+        assert_eq!(r(&mut b, s, [0x100, b'c' as u32, 0]), 0x102, "later");
+        assert_eq!(r(&mut b, s, [0x100, b'z' as u32, 0]), 0, "past end");
+        assert_eq!(r(&mut b, s, [0x100, b'd' as u32, 0]), 0, "absent");
+        assert_eq!(r(&mut b, s, [0x100, 0, 0]), 0x104, "terminator");
+        assert_eq!(r(&mut b, s, [0x110, 0, 0]), 0x110, "empty term");
+        assert_eq!(r(&mut b, s, [0x110, b'a' as u32, 0]), 0, "empty");
+        assert_eq!(r(&mut b, s, [0x120, b'a' as u32, 0]), 0, "term first");
+        assert_eq!(r(&mut b, s, [0x130, 0xFF, 0]), 0x130, "high byte");
+        assert_eq!(r(&mut b, s, [0x100, 0x162, 0]), 0x101, "char conv");
+        assert_eq!(r(&mut b, m, [0x100, b'a' as u32, 7]), 0x100, "first");
+        assert_eq!(r(&mut b, m, [0x100, b'z' as u32, 7]), 0x105, "past term");
+        assert_eq!(r(&mut b, m, [0x100, b'z' as u32, 5]), 0, "past len");
+        assert_eq!(r(&mut b, m, [0x100, b'a' as u32, 0]), 0, "zero len");
+        assert_eq!(r(&mut b, m, [0x120, 0, 4]), 0x120, "nul byte");
+        assert_eq!(r(&mut b, m, [0x120, b'b' as u32, 4]), 0x123, "raw scan");
+        assert_eq!(r(&mut b, m, [0x130, 0xFF, 4]), 0x130, "high byte");
+        assert_eq!(r(&mut b, m, [0x100, 0x163, 7]), 0x102, "char conv");
         assert_eq!(b, before, "nothing is written");
     }
 }

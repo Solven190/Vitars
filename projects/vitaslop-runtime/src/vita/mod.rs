@@ -1055,6 +1055,8 @@ fn dispatch_inner(
         lk_nid::CLIB_STRTOLL => libkernel::clib_strtoll(ctx, st),
         lk_nid::CLIB_STRCHR => cont!(libkernel::clib_strchr(ctx, st)),
         paf_nid::STRCHR => cont!(libkernel::clib_strchr(ctx, st)),
+        lk_nid::STRCHR_SYSMEM => cont!(libkernel::clib_strchr(ctx, st)),
+        lk_nid::MEMCHR_SYSMEM => cont!(libkernel::clib_memchr(ctx, st)),
         lk_nid::CLIB_STRSTR => cont!(libkernel::clib_strstr(ctx, st)),
         lk_nid::CLIB_MEMCHR => cont!(libkernel::clib_memchr(ctx, st)),
         paf_nid::MEMCHR => cont!(libkernel::clib_memchr(ctx, st)),
