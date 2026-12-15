@@ -2939,6 +2939,9 @@ pub mod paf {
     pub const MEMMOVE: u32 = 0x0156_6828;
     pub const MEMSET: u32 = 0xE148_AF94;
     pub const MEMCMP: u32 = 0x79DF_A2A2;
+    pub const BCMP: u32 = 0x1076_722F;
+    pub const BCOPY: u32 = 0x44C0_825D;
+    pub const BZERO: u32 = 0xD214_42B4;
     pub const STRCHR: u32 = 0x1A22_784C;
     pub const STRRCHR: u32 = 0xFA2C_892F;
     pub const STRCMP: u32 = 0x5CD0_8A47;
@@ -3263,6 +3266,9 @@ pub fn name(func_nid: u32) -> &'static str {
         paf::MEMMOVE => "sce_paf_memmove",
         paf::MEMSET => "sce_paf_memset",
         paf::MEMCMP => "sce_paf_memcmp",
+        paf::BCMP => "sce_paf_bcmp",
+        paf::BCOPY => "sce_paf_bcopy",
+        paf::BZERO => "sce_paf_bzero",
         lk::CLIB_STRNLEN => "sceClibStrnlen",
         lk::STRLEN_SYSMEM => "strlen",
         lk::STRNLEN_SYSMEM => "strnlen",

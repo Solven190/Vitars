@@ -2129,6 +2129,7 @@ pub(super) fn clib_vdprintf(ctx: &mut GuestCtx, st: &mut VitaState) {
 /// void *memmove(void *dst, const void *src, unsigned int len) (SceSysmem)
 /// void *sce_paf_memcpy(void *dst, const void *src, SceSize len)
 /// void *sce_paf_memmove(void *dst, const void *src, SceSize len)
+/// void *sce_paf_bcopy(void *dst, const void *src, SceSize n)
 #[hostcall]
 pub(super) fn clib_memcpy(ctx: &mut GuestCtx, dst: Ptr, src: Ptr, len: u32) -> Ptr {
     let bytes = ctx.read_bytes(src.addr(), len as usize);
@@ -2142,6 +2143,17 @@ pub(super) fn clib_memcpy(ctx: &mut GuestCtx, dst: Ptr, src: Ptr, len: u32) -> P
 #[hostcall]
 pub(super) fn clib_memset(ctx: &mut GuestCtx, dst: Ptr, ch: i32, len: u32) -> Ptr {
     let fill = vec![ch as u8; len as usize];
+    ctx.write_bytes(dst.addr(), &fill);
+    dst
+}
+
+/// void *sce_paf_bzero(void *dst, SceSize n)
+///
+/// Zeroes exactly `n` bytes at `dst` and answers `dst`,
+/// the memset sibling with the fill byte fixed at zero.
+#[hostcall]
+pub(super) fn paf_bzero(ctx: &mut GuestCtx, dst: Ptr, len: u32) -> Ptr {
+    let fill = vec![0u8; len as usize];
     ctx.write_bytes(dst.addr(), &fill);
     dst
 }
@@ -2210,6 +2222,7 @@ fn mem_compare(a: &[u8], b: &[u8]) -> i32 {
 /// int sceClibMemcmp(const void *a, const void *b, SceSize len)
 /// int memcmp(const void *s1, const void *s2, unsigned int len) (SceSysmem)
 /// int sce_paf_memcmp(const void *s1, const void *s2, SceSize n)
+/// int sce_paf_bcmp(const void *ptr1, const void *ptr2, SceSize num)
 ///
 /// Expression-bodied (no early `return`): `#[hostcall]` inlines the body into a
 /// `()` wrapper, so a `return` would escape the wrapper, not this handler.
@@ -8244,6 +8257,74 @@ mod paf_memory_tests {
         assert_eq!(run(&mut b, MEMCMP, [0x100, 0x120, 3]) as i32, 0, "past len");
         assert_eq!(run(&mut b, MEMCMP, [0x100, 0x120, 0]) as i32, 0, "zero len");
         assert_eq!(b, before, "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod paf_bsd_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// The ScePaf BSD memory trio, dispatched by their
+    /// raw NIDs: `sce_paf_bcmp` answers zero for equal
+    /// ranges and nonzero otherwise, writing nothing;
+    /// `sce_paf_bcopy` copies exactly the given number
+    /// of bytes to the destination as if through a
+    /// temporary and answers it; `sce_paf_bzero` zeroes
+    /// exactly the given number of bytes and answers
+    /// the destination.
+    #[test]
+    fn paf_bsd_trio_compares_copies_and_zeroes() {
+        const BCMP: u32 = 0x1076_722F;
+        const BCOPY: u32 = 0x44C0_825D;
+        const BZERO: u32 = 0xD214_42B4;
+        assert_eq!(crate::nid::name(BCMP), "sce_paf_bcmp");
+        assert_eq!(crate::nid::name(BCOPY), "sce_paf_bcopy");
+        assert_eq!(crate::nid::name(BZERO), "sce_paf_bzero");
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        b[0x100..0x108].copy_from_slice(b"ab\x00\xffcd\x00z");
+        b[0x110..0x118].copy_from_slice(b"ab\x00\xffcd\x00z");
+        b[0x120..0x128].copy_from_slice(b"ab\x00\x01cd\x00z");
+        b[0x180..0x188].copy_from_slice(b"abcdefgh");
+        let mut run = |b: &mut [u8], nid: u32, args: [u32; 3]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..3].copy_from_slice(&args);
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        let before = b.clone();
+        assert_eq!(run(&mut b, BCMP, [0x100, 0x110, 8]) as i32, 0, "equal");
+        assert_ne!(run(&mut b, BCMP, [0x100, 0x120, 8]) as i32, 0, "differ");
+        assert_ne!(run(&mut b, BCMP, [0x120, 0x100, 8]) as i32, 0, "differ rev");
+        assert_eq!(run(&mut b, BCMP, [0x100, 0x120, 3]) as i32, 0, "past len");
+        assert_eq!(run(&mut b, BCMP, [0x100, 0x120, 0]) as i32, 0, "zero len");
+        assert_eq!(b, before, "nothing is written");
+        assert_eq!(run(&mut b, BCOPY, [0x140, 0x100, 8]), 0x140, "dst answer");
+        assert_eq!(&b[0x140..0x149], b"ab\x00\xffcd\x00z\xEE", "exact bytes");
+        assert_eq!(&b[0x100..0x108], b"ab\x00\xffcd\x00z", "source unchanged");
+        assert_eq!(run(&mut b, BCOPY, [0x150, 0x100, 0]), 0x150, "zero len");
+        assert_eq!(&b[0x150..0x154], b"\xEE\xEE\xEE\xEE", "nothing written");
+        assert_eq!(run(&mut b, BCOPY, [0x182, 0x180, 6]), 0x182, "shift right");
+        assert_eq!(&b[0x180..0x189], b"ababcdef\xEE", "as if through a temporary");
+        assert_eq!(run(&mut b, BCOPY, [0x180, 0x182, 6]), 0x180, "shift left");
+        assert_eq!(&b[0x180..0x189], b"abcdefef\xEE", "as if through a temporary");
+        assert_eq!(run(&mut b, BZERO, [0x1C0, 8, 0]), 0x1C0, "dst answer");
+        assert_eq!(&b[0x1C0..0x1C9], b"\x00\x00\x00\x00\x00\x00\x00\x00\xEE", "exact zeroing");
+        assert_eq!(run(&mut b, BZERO, [0x1D0, 0, 0]), 0x1D0, "zero len");
+        assert_eq!(&b[0x1D0..0x1D4], b"\xEE\xEE\xEE\xEE", "nothing written");
+        assert_eq!(run(&mut b, BZERO, [0x1E0, 1, 0]), 0x1E0, "one byte");
+        assert_eq!(&b[0x1E0..0x1E3], b"\x00\xEE\xEE", "one byte only");
     }
 }
 
