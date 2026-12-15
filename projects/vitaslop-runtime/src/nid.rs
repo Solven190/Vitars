@@ -1348,6 +1348,10 @@ pub mod services {
     pub const LSDB_GET_CONFIG_INT64_FROM_DATABASE: u32 = 0x3358_7611;
     /// sceLsdbSetContentRatingCallback: stores and returns the callback.
     pub const LSDB_SET_CONTENT_RATING_CALLBACK: u32 = 0xAADC_DCFC;
+    /// sceLsdbGetLiveAreaActivityDisabled: ATTRIBUTE bit 15 absent here, answers 0.
+    pub const LSDB_GET_LIVEAREA_ACTIVITY_DISABLED: u32 = 0x85B7_A172;
+    /// sceLsdbGetLiveAreaPreviewDisabled: ATTRIBUTE bit 16 absent here, answers 0.
+    pub const LSDB_GET_LIVEAREA_PREVIEW_DISABLED: u32 = 0xC80B_07C3;
     /// sceAVConfigMuteOn: turns mute on, answers 0.
     pub const AVCONFIG_MUTE_ON: u32 = 0xA16F_1898;
     /// sceSblQafManagerIsAllowKernelDebugForUser: QA flag unset here, answers 0.
@@ -3646,6 +3650,8 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::LSDB_QUERY_GET_CONFIG_INT64 => "sceLsdbQueryGetConfigInt64",
         sv::LSDB_GET_CONFIG_INT64_FROM_DATABASE => "sceLsdbGetConfigInt64FromDatabase",
         sv::LSDB_SET_CONTENT_RATING_CALLBACK => "sceLsdbSetContentRatingCallback",
+        sv::LSDB_GET_LIVEAREA_ACTIVITY_DISABLED => "sceLsdbGetLiveAreaActivityDisabled",
+        sv::LSDB_GET_LIVEAREA_PREVIEW_DISABLED => "sceLsdbGetLiveAreaPreviewDisabled",
         sv::AVCONFIG_MUTE_ON => "sceAVConfigMuteOn",
         sv::SBL_QAF_IS_ALLOW_KERNEL_DEBUG_FOR_USER => "sceSblQafManagerIsAllowKernelDebugForUser",
         sv::SBL_QAF_IS_ALLOW_ALL_DEBUG_MENU_DISPLAY => "sceSblQafMgrIsAllowAllDebugMenuDisplay",

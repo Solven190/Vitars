@@ -3275,6 +3275,10 @@ fn dispatch_inner(
         sv_nid::LSDB_SET_CONTENT_RATING_CALLBACK => {
             cont!(libkernel::lsdb_set_content_rating_callback(ctx, st))
         }
+        sv_nid::LSDB_GET_LIVEAREA_ACTIVITY_DISABLED
+        | sv_nid::LSDB_GET_LIVEAREA_PREVIEW_DISABLED => {
+            cont!(libkernel::lsdb_livearea_disabled_flag(ctx, st))
+        }
         sv_nid::AVCONFIG_MUTE_ON => {
             cont!(libkernel::avconfig_mute_on(ctx, st))
         }

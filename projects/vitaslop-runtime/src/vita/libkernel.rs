@@ -721,6 +721,23 @@ pub(super) fn lsdb_set_content_rating_callback(st: &mut VitaState, callback: u32
     callback
 }
 
+/// SceUInt32 sceLsdbGetLiveAreaActivityDisabled(
+///     SceLsdbAppInfo *app_info) and
+/// int sceLsdbGetLiveAreaPreviewDisabled(SceLsdbAppInfo *app_info)
+///
+/// The two LiveArea disabled-flag getters (`psp2/lsdb.h` lines
+/// 1875-1886 and 1912-1924): each answers its ATTRIBUTE bit (15
+/// for LiveArea activities, 16 for the cached LiveArea preview)
+/// as 0 or 1, and 0 when ATTRIBUTE is absent or not an integer.
+/// No initialized AppInfo object can be obtained in this runtime
+/// - every AppInfo producer is unhandled - so ATTRIBUTE is absent
+/// on every reachable call and both getters answer 0, reading and
+/// writing no guest memory.
+#[hostcall]
+pub(super) fn lsdb_livearea_disabled_flag(_st: &mut VitaState, _app_info: Ptr) -> u32 {
+    0
+}
+
 /// int sceAVConfigMuteOn(void)
 ///
 /// Turns mute on (`psp2/avconfig.h` lines 67-73): the published
@@ -6643,6 +6660,45 @@ mod sbl_qaf_is_allow_tests {
                     "{query:#010x} must dispatch, not stop the run"
                 );
                 assert_eq!(regs[0] as i32, 0, "{query:#010x} answers 0");
+            }
+        }
+        assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod lsdb_livearea_disabled_flag_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// The two `sceLsdbGetLiveArea*Disabled` getters, dispatched by
+    /// their raw NIDs: each published header answers its ATTRIBUTE
+    /// bit (15 for activity, 16 for preview) as 0 or 1, and 0 when
+    /// ATTRIBUTE is absent or not an integer. No AppInfo object can
+    /// be produced in this runtime - every producer is unhandled -
+    /// so ATTRIBUTE is absent and both getters answer 0, whatever
+    /// app_info pointer they carry, writing nothing.
+    #[test]
+    fn livearea_disabled_flag_getters_answer_zero_without_appinfo() {
+        const GETTERS: [u32; 2] = [0x85B7_A172, 0xC80B_07C3];
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        for getter in GETTERS {
+            for app_info in [0x100u32, 0, 0xDEAD_BEEF] {
+                let mut regs = [0u32; REG_COUNT];
+                regs[0] = app_info;
+                regs[13] = 0x3F0;
+                let mut vfp = [0u32; VFP_ARG_COUNT];
+                let mut mem = SliceMemory(&mut b);
+                let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+                let out = super::super::dispatch(0, getter, &mut ctx, &mut st);
+                assert!(
+                    matches!(out, SvcOutcome::Continue),
+                    "{getter:#010x} must dispatch, not stop the run"
+                );
+                assert_eq!(regs[0], 0, "{getter:#010x} answers 0");
             }
         }
         assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
