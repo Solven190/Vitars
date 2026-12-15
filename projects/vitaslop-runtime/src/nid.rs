@@ -164,6 +164,8 @@ pub mod gxm {
     pub const SET_VIEWPORT: u32 = 0x3EB3_380B;
     pub const SET_VIEWPORT_ENABLE: u32 = 0x814F_61EB;
     pub const SET_REGION_CLIP: u32 = 0x70C8_6868;
+    /// `sceGxmSetValidationEnable`: debug-version validation toggle.
+    pub const SET_VALIDATION_ENABLE: u32 = 0x8C6A_24C9;
     // Surface / texture / parameter getters and sampler-state setters.
     pub const COLOR_SURFACE_GET_FORMAT: u32 = 0xF3C1_C6C6;
     pub const COLOR_SURFACE_GET_TYPE: u32 = 0x52FD_E962;
@@ -3842,6 +3844,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sy::CLOSE_COND => "sceKernelCloseCond",
         // GXM render-state setters, getters, cube texture, sampler-state setters.
         g::SET_CULL_MODE => "sceGxmSetCullMode",
+        g::SET_VALIDATION_ENABLE => "sceGxmSetValidationEnable",
         g::SET_TWO_SIDED_ENABLE => "sceGxmSetTwoSidedEnable",
         g::SET_FRONT_DEPTH_FUNC => "sceGxmSetFrontDepthFunc",
         g::SET_FRONT_DEPTH_BIAS => "sceGxmSetFrontDepthBias",

@@ -3227,6 +3227,10 @@ fn dispatch_inner(
         // to do - the same position as the Razor packet above.
         | razor_nid::GPU_CAPTURE_SET_TRIGGER_NEXT_FRAME
         | razor_nid::GPU_CAPTURE_ENABLE_SALVAGE
+        // SceGxm validation toggle: the published header says it has effect
+        // only when the debug version is used, and this is not it, so the
+        // void call has nothing to do and writes nothing.
+        | gxm_nid::SET_VALIDATION_ENABLE
         // SceLibDbg: enter a breakpoint when an error or warning is logged.
         // Both are void and disabled by default, and there is no debugger here
         // for a breakpoint to enter - the same position the assertion handler

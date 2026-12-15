@@ -8138,3 +8138,36 @@ mod mask_update_program_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod gxmvalidationenable_tests {
+    use super::*;
+    use crate::host_calls::{SliceMemory, VFP_ARG_COUNT};
+    use crate::world::DeterministicWorld;
+    use crate::{REG_COUNT, SP};
+
+    /// `sceGxmSetValidationEnable`, dispatched by its raw NID: the
+    /// published header says it has effect only with the debug
+    /// version, so here it dispatches and writes nothing.
+    #[test]
+    fn set_validation_enable_dispatches_and_writes_nothing() {
+        const SET_VALIDATION_ENABLE: u32 = 0x8C6A_24C9;
+        let mut st = VitaState::new(0, 0x1000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x1000];
+        for enable in [0u32, 1, 2, u32::MAX] {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = 0x100;
+            regs[1] = enable;
+            regs[SP] = 0x800;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(&mut b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, SET_VALIDATION_ENABLE, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, crate::SvcOutcome::Continue),
+                "must dispatch, not stop the run"
+            );
+        }
+        assert!(b.iter().all(|&x| x == 0xEE), "guest memory untouched");
+    }
+}
