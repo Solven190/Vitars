@@ -3275,6 +3275,9 @@ fn dispatch_inner(
         sv_nid::LSDB_SET_CONTENT_RATING_CALLBACK => {
             cont!(libkernel::lsdb_set_content_rating_callback(ctx, st))
         }
+        sv_nid::AVCONFIG_MUTE_ON => {
+            cont!(libkernel::avconfig_mute_on(ctx, st))
+        }
         sv_nid::SBL_US_INFORM_UPDATE_ONGOING => {
             cont!(libkernel::sbl_us_inform_update_ongoing(ctx, st))
         }

@@ -1348,6 +1348,8 @@ pub mod services {
     pub const LSDB_GET_CONFIG_INT64_FROM_DATABASE: u32 = 0x3358_7611;
     /// sceLsdbSetContentRatingCallback: stores and returns the callback.
     pub const LSDB_SET_CONTENT_RATING_CALLBACK: u32 = 0xAADC_DCFC;
+    /// sceAVConfigMuteOn: turns mute on, answers 0.
+    pub const AVCONFIG_MUTE_ON: u32 = 0xA16F_1898;
     /// sceSblUsInformUpdateOngoing: no system-root callback here.
     pub const SBL_US_INFORM_UPDATE_ONGOING: u32 = 0xD0CB_50AC;
     /// sceCompatIsPocketStationTitle: Vita title here, never PocketStation.
@@ -3624,6 +3626,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::LSDB_QUERY_GET_CONFIG_INT64 => "sceLsdbQueryGetConfigInt64",
         sv::LSDB_GET_CONFIG_INT64_FROM_DATABASE => "sceLsdbGetConfigInt64FromDatabase",
         sv::LSDB_SET_CONTENT_RATING_CALLBACK => "sceLsdbSetContentRatingCallback",
+        sv::AVCONFIG_MUTE_ON => "sceAVConfigMuteOn",
         sv::SBL_US_INFORM_UPDATE_ONGOING => "sceSblUsInformUpdateOngoing",
         sv::COMPAT_IS_POCKET_STATION_TITLE => "sceCompatIsPocketStationTitle",
         sv::APPUTIL_INIT => "sceAppUtilInit",

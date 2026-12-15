@@ -721,6 +721,19 @@ pub(super) fn lsdb_set_content_rating_callback(st: &mut VitaState, callback: u32
     callback
 }
 
+/// int sceAVConfigMuteOn(void)
+///
+/// Turns mute on (`psp2/avconfig.h` lines 67-73): the published
+/// answer is 0 on success and a negative value on error, and the
+/// call takes no argument that could fail validation. The mute
+/// state is recorded in the runtime state for the audio path that
+/// consumes it, and nothing is read or written in guest memory.
+#[hostcall]
+pub(super) fn avconfig_mute_on(st: &mut VitaState) -> i32 {
+    st.avconfig_mute_on = true;
+    0
+}
+
 /// int sceCompatIsPocketStationTitle(void)
 ///
 /// Check whether the current title is a PocketStation game. The
@@ -6532,6 +6545,43 @@ mod lsdb_set_content_rating_callback_tests {
         assert_eq!(st.lsdb_content_rating_callback, 0x2001, "replaced");
         assert_eq!(run(&mut b, &mut st, 0), 0, "null callback returned");
         assert_eq!(st.lsdb_content_rating_callback, 0, "null is stored");
+        assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod avconfig_mute_on_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceAVConfigMuteOn`, dispatched by its raw NID: the published
+    /// header turns mute on and answers 0 on success, and writes
+    /// nothing to guest memory.
+    #[test]
+    fn mute_on_answers_zero_and_records_the_flag() {
+        const MUTE_ON: u32 = 0xA16F_1898;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        let run = |b: &mut [u8], st: &mut VitaState| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, MUTE_ON, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{MUTE_ON:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert!(!st.avconfig_mute_on, "mute starts off");
+        assert_eq!(run(&mut b, &mut st), 0, "turning mute on succeeds");
+        assert!(st.avconfig_mute_on, "mute is recorded");
+        assert_eq!(run(&mut b, &mut st), 0, "turning it on again succeeds");
+        assert!(st.avconfig_mute_on, "mute stays on");
         assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
     }
 }

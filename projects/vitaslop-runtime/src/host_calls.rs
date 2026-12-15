@@ -1131,6 +1131,9 @@ pub struct VitaState {
     /// SceLsdb: the content-rating callback the title installed with
     /// `sceLsdbSetContentRatingCallback`, 0 until it installs one.
     pub(crate) lsdb_content_rating_callback: u32,
+    /// SceAVConfig: whether `sceAVConfigMuteOn` has turned mute on
+    /// for this process.
+    pub(crate) avconfig_mute_on: bool,
     /// Faults this run recorded, oldest first (capped) - see [`crate::fault::FaultLog`].
     /// The abort handler, the scheduler's trap record and later handler-side faults
     /// all write here; the run-end summary reads it back.
