@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Shim/Dynarmic archives are linked into the Android cdylib.
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # Dynarmic (Solven190/Vitaks, our fork of Vita3K/dynarmic, pinned
-# 73792d2b) supplied by build.rs via VITARS_DYNARMIC_DIR, defaulting to
+# 3bc19321) supplied by build.rs via VITARS_DYNARMIC_DIR, defaulting to
 # the external/dynarmic submodule. Boost headers come from the pinned
 # Vitars shim.
 if(NOT DEFINED ENV{VITARS_DYNARMIC_DIR})
