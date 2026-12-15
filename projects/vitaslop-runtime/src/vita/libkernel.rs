@@ -1719,6 +1719,7 @@ pub(super) fn clib_snprintf(ctx: &mut GuestCtx, _st: &mut VitaState) {
 }
 
 /// int sceClibVsnprintf(char *dst, SceSize dst_max, const char *fmt, va_list ap)
+/// int sce_paf_vsnprintf(char *dst, unsigned int max, const char *fmt, va_list arg)
 ///
 /// The `va_list` spelling of [`clib_snprintf`], and the one a title's OWN logging wrapper
 /// calls: the wrapper takes `(...)`, and hands the list on. Same C99 semantics - at most
@@ -5918,5 +5919,116 @@ mod paf_snprintf_tests {
         );
         assert_eq!(&b[0x100..0x102], b"A\x00", "char bytes");
         assert_eq!(&b[0x200..0x280], &fmt_area[..], "format area unchanged");
+    }
+}
+
+#[cfg(test)]
+mod paf_vsnprintf_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sce_paf_vsnprintf`, dispatched by its raw NID: the
+    /// published declaration is the standard `vsnprintf`
+    /// shape, so the arguments come from the caller's
+    /// `va_list`, at most `max - 1` bytes plus a terminator
+    /// are written and the answer is the length that would
+    /// have been written unbounded.
+    #[test]
+    fn paf_vsnprintf_formats_from_the_va_list_and_bounds_the_write() {
+        const VSNPRINTF: u32 = 0x51C6_6C6E;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        b[0x200..0x206].copy_from_slice(b"%s=%d\x00");
+        b[0x220..0x223].copy_from_slice(b"hp\x00");
+        b[0x230] = 0;
+        b[0x240..0x249].copy_from_slice(b"%u %x %%\x00");
+        b[0x250..0x255].copy_from_slice(b"%.1f\x00");
+        b[0x260..0x263].copy_from_slice(b"%c\x00");
+        let words: [(usize, u32); 5] = [
+            (0x300, 0x220),
+            (0x304, (-7i32) as u32),
+            (0x310, 42),
+            (0x314, 0xAB),
+            (0x340, u32::from(b'A')),
+        ];
+        for (at, word) in words {
+            b[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let bits = 2.5f64.to_bits();
+        // Odd-word va_list base: the double sits at the next
+        // 8-byte aligned address, past one padding word.
+        b[0x324..0x328].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        b[0x328..0x330].copy_from_slice(&bits.to_le_bytes());
+        // Even va_list base: the double starts at the base.
+        b[0x330..0x338].copy_from_slice(&bits.to_le_bytes());
+        let fmt_area = b[0x200..0x280].to_vec();
+        let va_area = b[0x300..0x380].to_vec();
+        let mut run = |b: &mut [u8], max: u32, fmt: u32, ap: u32| {
+            for byte in &mut b[0x100..0x140] {
+                *byte = 0xEE;
+            }
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = 0x100;
+            regs[1] = max;
+            regs[2] = fmt;
+            regs[3] = ap;
+            regs[13] = 0x3C0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, VSNPRINTF, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{VSNPRINTF:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut b, 32, 0x200, 0x300), 5, "full length");
+        assert_eq!(&b[0x100..0x106], b"hp=-7\x00", "formatted bytes");
+        assert_eq!(b[0x106], 0xEE, "nothing past the terminator");
+        assert_eq!(run(&mut b, 4, 0x200, 0x300), 5, "truncated length");
+        assert_eq!(&b[0x100..0x104], b"hp=\x00", "truncated write");
+        assert_eq!(b[0x104], 0xEE, "nothing past the bound");
+        assert_eq!(run(&mut b, 1, 0x200, 0x300), 5, "max one length");
+        assert_eq!(
+            &b[0x100..0x102],
+            b"\x00\xEE",
+            "max one writes only the terminator"
+        );
+        assert_eq!(run(&mut b, 0, 0x200, 0x300), 5, "max zero length");
+        assert!(
+            b[0x100..0x140].iter().all(|&x| x == 0xEE),
+            "max zero writes nothing"
+        );
+        assert_eq!(run(&mut b, 8, 0x230, 0x300), 0, "empty format");
+        assert_eq!(
+            &b[0x100..0x102],
+            b"\x00\xEE",
+            "empty format writes the terminator"
+        );
+        assert_eq!(run(&mut b, 32, 0x240, 0x310), 7, "unsigned hex percent");
+        assert_eq!(
+            &b[0x100..0x108],
+            b"42 ab %\x00",
+            "unsigned hex percent bytes"
+        );
+        assert_eq!(
+            run(&mut b, 32, 0x250, 0x324),
+            3,
+            "double past the padding word"
+        );
+        assert_eq!(
+            &b[0x100..0x104],
+            b"2.5\x00",
+            "double at the aligned address"
+        );
+        assert_eq!(run(&mut b, 32, 0x250, 0x330), 3, "double at the base");
+        assert_eq!(&b[0x100..0x104], b"2.5\x00", "double at the base bytes");
+        assert_eq!(run(&mut b, 32, 0x260, 0x340), 1, "char length");
+        assert_eq!(&b[0x100..0x102], b"A\x00", "char bytes");
+        assert_eq!(&b[0x200..0x280], &fmt_area[..], "format area unchanged");
+        assert_eq!(&b[0x300..0x380], &va_area[..], "va_list area unchanged");
     }
 }
