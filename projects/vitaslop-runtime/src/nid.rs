@@ -440,6 +440,7 @@ pub mod ctrl {
     /// `sceCtrlIsMultiControllerSupported`: whether external controllers
     /// beyond the built-in pad are supported; see `vita::ctrl`.
     pub const IS_MULTI_CONTROLLER_SUPPORTED: u32 = 0x1FFF_D965;
+    pub const GET_CONTROLLER_PORT_INFO: u32 = 0x324F_1B66;
 }
 
 /// SceSysmem (kernel memory) function NIDs.
@@ -3235,6 +3236,7 @@ pub fn name(func_nid: u32) -> &'static str {
         c::READ_BUFFER_POSITIVE_EXT2 => "sceCtrlReadBufferPositiveExt2",
         c::READ_BUFFER_NEGATIVE2 => "sceCtrlReadBufferNegative2",
         c::IS_MULTI_CONTROLLER_SUPPORTED => "sceCtrlIsMultiControllerSupported",
+        c::GET_CONTROLLER_PORT_INFO => "sceCtrlGetControllerPortInfo",
         s::ALLOC_MEM_BLOCK => "sceKernelAllocMemBlock",
         s::GET_MEM_BLOCK_BASE => "sceKernelGetMemBlockBase",
         s::ALLOC_MEM_BLOCK_FOR_VM => "sceKernelAllocMemBlockForVM",

@@ -342,6 +342,27 @@ pub(super) fn is_multi_controller_supported(_st: &mut VitaState) -> u32 {
     0
 }
 
+/// int sceCtrlGetControllerPortInfo(SceCtrlPortInfo *info)
+///
+/// The published struct carries a controller type per port
+/// (`SceCtrlExternalInputMode`) and an unknown tail. The modelled
+/// handheld has its built-in physical pad on port 0 and no paired
+/// external controllers (see [`is_multi_controller_supported`]), so
+/// the port bytes answer PHY then UNPAIRED and the tail is zeroed.
+/// A null info pointer is the ctrl invalid-argument refusal, as the
+/// sampling-mode getter answers it.
+#[hostcall]
+pub(super) fn get_controller_port_info(ctx: &mut GuestCtx, _st: &mut VitaState, info: Ptr) -> i32 {
+    if info.is_null() {
+        SCE_CTRL_ERROR_INVALID_ARG
+    } else {
+        let mut bytes = [0u8; 16];
+        bytes[0] = 1; // SCE_CTRL_TYPE_PHY
+        ctx.write_bytes(info.addr(), &bytes);
+        0
+    }
+}
+
 /// `SCE_CTRL_LTRIGGER`/`RTRIGGER` and `SCE_CTRL_L1`/`R1` (psp2common/ctrl.h).
 const LTRIGGER: u32 = 0x0000_0100;
 const RTRIGGER: u32 = 0x0000_0200;
@@ -638,6 +659,48 @@ mod multicontroller_tests {
         // The same machine the model queries describe: not the TV model.
         assert_eq!(run(&mut st, &mut b, IS_PS_VITA_TV), 0);
         assert_eq!(run(&mut st, &mut b, GET_MODEL), 0x1_0000);
+    }
+
+    /// `sceCtrlGetControllerPortInfo`, dispatched by its
+    /// raw NID: the published SceCtrlPortInfo carries a
+    /// controller type per port, and the modelled
+    /// handheld has its built-in physical pad on port 0
+    /// with no paired external controllers, so the port
+    /// bytes answer PHY then UNPAIRED, the unknown tail
+    /// is zeroed, and a null info pointer is refused
+    /// with the ctrl invalid-argument error.
+    #[test]
+    fn controller_port_info_reports_the_built_in_pad() {
+        const GET_PORT_INFO: u32 = 0x324F_1B66;
+        assert_eq!(
+            crate::nid::name(GET_PORT_INFO),
+            "sceCtrlGetControllerPortInfo"
+        );
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xAAu8; 0x400];
+        let run = |st: &mut VitaState, b: &mut [u8], info: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = info;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, GET_PORT_INFO, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut st, &mut b, 0x100), 0, "success");
+        assert_eq!(&b[0x100..0x105], &[1, 0, 0, 0, 0], "port types");
+        assert_eq!(&b[0x105..0x110], &[0u8; 11], "unknown tail zeroed");
+        assert_eq!(b[0x110], 0xAA, "nothing past the struct");
+        assert_eq!(
+            run(&mut st, &mut b, 0),
+            0x8034_0001u32 as i32,
+            "null info refused"
+        );
     }
 
     /// `sceCtrlSetSamplingMode` and its `...Ext` twin, dispatched by raw

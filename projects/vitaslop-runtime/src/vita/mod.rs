@@ -2397,6 +2397,9 @@ fn dispatch_inner(
         ctrl_nid::IS_MULTI_CONTROLLER_SUPPORTED => {
             cont!(ctrl::is_multi_controller_supported(ctx, st))
         }
+        ctrl_nid::GET_CONTROLLER_PORT_INFO => {
+            cont!(ctrl::get_controller_port_info(ctx, st))
+        }
 
         // --- ngs / audio --------------------------------------------------------
         ngs_nid::SYSTEM_GET_REQUIRED_MEMORY_SIZE
