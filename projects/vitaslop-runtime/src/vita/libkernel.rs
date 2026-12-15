@@ -816,6 +816,27 @@ pub(super) fn lsdb_appinfo_exists(_st: &mut VitaState, _wrapper: Ptr, _title_id:
     0
 }
 
+/// int sceLsdbAppDatabaseBeginTransaction(SceLsdbAppDatabase *database)
+/// and int sceLsdbAppDatabaseEndTransaction(
+///     SceLsdbAppDatabase *database,
+///     SceInt32 database_version_or_rollback)
+///
+/// The AppDB transaction pair (`psp2/lsdb.h` lines 1504-1511 and
+/// 1513-1533): each answers `SCE_LSDB_ERROR_INVALID_HANDLE` when
+/// the database is not open. No AppDB can be open in this runtime
+/// - `sceLsdbOpen` is unhandled - so every call is the not-open
+/// case and answers that error, whatever wrapper pointer and
+/// version or rollback value it carries, reading and writing no
+/// guest memory.
+#[hostcall]
+pub(super) fn lsdb_app_database_transaction(
+    _st: &mut VitaState,
+    _wrapper: Ptr,
+    _version_or_rollback: i32,
+) -> i32 {
+    0x8010_1003u32 as i32
+}
+
 /// int sceAVConfigMuteOn(void)
 ///
 /// Turns mute on (`psp2/avconfig.h` lines 67-73): the published
@@ -6948,6 +6969,51 @@ mod lsdb_appinfo_exists_tests {
                         "{check:#010x} must dispatch, not stop the run"
                     );
                     assert_eq!(regs[0], 0, "{check:#010x} answers 0");
+                }
+            }
+        }
+        assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod lsdb_transaction_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceLsdbAppDatabaseBeginTransaction` and
+    /// `sceLsdbAppDatabaseEndTransaction`, dispatched by their raw
+    /// NIDs: the published header answers
+    /// `SCE_LSDB_ERROR_INVALID_HANDLE` when the database is not
+    /// open, and no AppDB can be open in this runtime, so both
+    /// answer that error whatever wrapper pointer and version or
+    /// rollback value they carry, writing nothing.
+    #[test]
+    fn transaction_pair_answers_invalid_handle_when_closed() {
+        const CALLS: [u32; 2] = [0xC525_B99E, 0xF406_822E];
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        for call in CALLS {
+            for wrapper in [0x100u32, 0, 0xDEAD_BEEF] {
+                for version in [59u32, 0, u32::MAX] {
+                    let mut regs = [0u32; REG_COUNT];
+                    regs[0] = wrapper;
+                    regs[1] = version;
+                    regs[13] = 0x3F0;
+                    let mut vfp = [0u32; VFP_ARG_COUNT];
+                    let mut mem = SliceMemory(&mut b);
+                    let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+                    let out = super::super::dispatch(0, call, &mut ctx, &mut st);
+                    assert!(
+                        matches!(out, SvcOutcome::Continue),
+                        "{call:#010x} must dispatch, not stop the run"
+                    );
+                    assert_eq!(
+                        regs[0], 0x8010_1003,
+                        "{call:#010x} answers the invalid-handle error"
+                    );
                 }
             }
         }

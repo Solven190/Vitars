@@ -3291,6 +3291,10 @@ fn dispatch_inner(
         sv_nid::LSDB_APP_INFO_EXISTS | sv_nid::LSDB_QUERY_APP_INFO_EXISTS => {
             cont!(libkernel::lsdb_appinfo_exists(ctx, st))
         }
+        sv_nid::LSDB_APP_DATABASE_BEGIN_TRANSACTION
+        | sv_nid::LSDB_APP_DATABASE_END_TRANSACTION => {
+            cont!(libkernel::lsdb_app_database_transaction(ctx, st))
+        }
         sv_nid::AVCONFIG_MUTE_ON => {
             cont!(libkernel::avconfig_mute_on(ctx, st))
         }
