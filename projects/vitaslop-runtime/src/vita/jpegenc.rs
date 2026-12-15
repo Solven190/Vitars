@@ -220,6 +220,9 @@ pub(super) fn set_compression_ratio(
     }
 }
 
+/// `SCE_JPEGENCARM_ERROR_INVALID_COMP_RATIO` (`psp2/jpegencarm.h`: 0x80650302).
+const SCE_JPEGENCARM_ERROR_INVALID_COMP_RATIO: i32 = 0x8065_0302u32 as i32;
+
 /// `SCE_JPEGENCARM_ERROR_INVALID_HEADER_MODE` (`psp2/jpegencarm.h`: 0x80650304).
 const SCE_JPEGENCARM_ERROR_INVALID_HEADER_MODE: i32 = 0x8065_0304u32 as i32;
 /// `SCE_JPEGENCARM_ERROR_INVALID_POINTER` (`psp2/jpegencarm.h`: 0x80650305).
@@ -245,6 +248,32 @@ pub(super) fn arm_set_header_mode(
         SCE_JPEGENCARM_ERROR_INVALID_POINTER
     } else if mode > 1 {
         SCE_JPEGENCARM_ERROR_INVALID_HEADER_MODE
+    } else {
+        0
+    }
+}
+
+/// int sceJpegArmEncoderSetCompressionRatio(SceJpegArmEncoderContext context,
+///     SceUInt8 ratio)
+///
+/// The ARM encoder's compression-ratio setter. The published header gives
+/// the range 1 to 255 (`SCE_JPEGENCARM_MIN_COMP_RATIO` to
+/// `SCE_JPEGENCARM_MAX_COMP_RATIO`), `SCE_JPEGENCARM_ERROR_INVALID_COMP_RATIO`
+/// for a ratio outside it, and `SCE_JPEGENCARM_ERROR_INVALID_POINTER` for a
+/// null or badly aligned pointer; the context address must be 4 byte
+/// aligned. The ratio is not recorded yet: no ARM encoder context or
+/// encode exists here, so nothing observable depends on it.
+#[hostcall]
+pub(super) fn arm_set_compression_ratio(
+    _ctx: &mut GuestCtx,
+    _st: &mut VitaState,
+    context: Ptr,
+    ratio: u32,
+) -> i32 {
+    if context.is_null() || !context.addr().is_multiple_of(4) {
+        SCE_JPEGENCARM_ERROR_INVALID_POINTER
+    } else if !(1..=255).contains(&ratio) {
+        SCE_JPEGENCARM_ERROR_INVALID_COMP_RATIO
     } else {
         0
     }
@@ -869,6 +898,45 @@ mod tests {
         );
         assert_eq!(
             call(&mut bytes, &mut st, ARM_SET_HEADER_MODE, &[CTX + 2, 1]),
+            invalid_pointer,
+            "badly aligned context"
+        );
+        assert!(bytes.iter().all(|&x| x == 0xEE), "guest memory untouched");
+    }
+
+    /// `sceJpegArmEncoderSetCompressionRatio`, dispatched by its raw NID:
+    /// a ratio outside the published 1..=255 is
+    /// `SCE_JPEGENCARM_ERROR_INVALID_COMP_RATIO`, a null or badly aligned
+    /// context is `SCE_JPEGENCARM_ERROR_INVALID_POINTER`, and ratios in
+    /// range succeed without writing guest memory.
+    #[test]
+    fn arm_set_compression_ratio_refuses_a_ratio_outside_the_range() {
+        const ARM_SET_RATIO: u32 = 0x32B8_E159;
+        let mut bytes = vec![0xEEu8; 0x2000];
+        let mut st = VitaState::new(0, 0x2000, Box::new(DeterministicWorld::default()));
+        let invalid_ratio = 0x8065_0302u32 as i32;
+        let invalid_pointer = 0x8065_0305u32 as i32;
+        for ratio in [1, 64, 255] {
+            assert_eq!(
+                call(&mut bytes, &mut st, ARM_SET_RATIO, &[CTX, ratio]),
+                0,
+                "ratio {ratio}"
+            );
+        }
+        for ratio in [0, 256, u32::MAX] {
+            assert_eq!(
+                call(&mut bytes, &mut st, ARM_SET_RATIO, &[CTX, ratio]),
+                invalid_ratio,
+                "ratio {ratio}"
+            );
+        }
+        assert_eq!(
+            call(&mut bytes, &mut st, ARM_SET_RATIO, &[0, 64]),
+            invalid_pointer,
+            "null context"
+        );
+        assert_eq!(
+            call(&mut bytes, &mut st, ARM_SET_RATIO, &[CTX + 2, 64]),
             invalid_pointer,
             "badly aligned context"
         );
