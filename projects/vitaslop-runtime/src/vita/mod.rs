@@ -3278,6 +3278,18 @@ fn dispatch_inner(
         sv_nid::AVCONFIG_MUTE_ON => {
             cont!(libkernel::avconfig_mute_on(ctx, st))
         }
+        sv_nid::SBL_QAF_IS_ALLOW_KERNEL_DEBUG_FOR_USER
+        | sv_nid::SBL_QAF_IS_ALLOW_ALL_DEBUG_MENU_DISPLAY
+        | sv_nid::SBL_QAF_IS_ALLOW_FORCE_UPDATE
+        | sv_nid::SBL_QAF_IS_ALLOW_LIMITED_DEBUG_MENU_DISPLAY
+        | sv_nid::SBL_QAF_IS_ALLOW_MINIMUM_DEBUG_MENU_DISPLAY
+        | sv_nid::SBL_QAF_IS_ALLOW_NON_QA_PUP
+        | sv_nid::SBL_QAF_IS_ALLOW_NP_FULL_TEST
+        | sv_nid::SBL_QAF_IS_ALLOW_NP_TEST
+        | sv_nid::SBL_QAF_IS_ALLOW_REMOTE_SYSMODULE_LOAD
+        | sv_nid::SBL_QAF_IS_ALLOW_SCREEN_SHOT_ALWAYS => {
+            cont!(libkernel::sbl_qaf_is_allow(ctx, st))
+        }
         sv_nid::SBL_US_INFORM_UPDATE_ONGOING => {
             cont!(libkernel::sbl_us_inform_update_ongoing(ctx, st))
         }

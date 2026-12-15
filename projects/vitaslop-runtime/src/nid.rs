@@ -1350,6 +1350,26 @@ pub mod services {
     pub const LSDB_SET_CONTENT_RATING_CALLBACK: u32 = 0xAADC_DCFC;
     /// sceAVConfigMuteOn: turns mute on, answers 0.
     pub const AVCONFIG_MUTE_ON: u32 = 0xA16F_1898;
+    /// sceSblQafManagerIsAllowKernelDebugForUser: QA flag unset here, answers 0.
+    pub const SBL_QAF_IS_ALLOW_KERNEL_DEBUG_FOR_USER: u32 = 0x11D3_0766;
+    /// sceSblQafMgrIsAllowAllDebugMenuDisplay: QA flag unset here, answers 0.
+    pub const SBL_QAF_IS_ALLOW_ALL_DEBUG_MENU_DISPLAY: u32 = 0x6684_3305;
+    /// sceSblQafMgrIsAllowForceUpdate: QA flag unset here, answers 0.
+    pub const SBL_QAF_IS_ALLOW_FORCE_UPDATE: u32 = 0x63F2_9BA0;
+    /// sceSblQafMgrIsAllowLimitedDebugMenuDisplay: QA flag unset here, answers 0.
+    pub const SBL_QAF_IS_ALLOW_LIMITED_DEBUG_MENU_DISPLAY: u32 = 0xC456_212D;
+    /// sceSblQafMgrIsAllowMinimumDebugMenuDisplay: QA flag unset here, answers 0.
+    pub const SBL_QAF_IS_ALLOW_MINIMUM_DEBUG_MENU_DISPLAY: u32 = 0xA156_BBD2;
+    /// sceSblQafMgrIsAllowNonQAPup: QA flag unset here, answers 0.
+    pub const SBL_QAF_IS_ALLOW_NON_QA_PUP: u32 = 0xB562_1615;
+    /// sceSblQafMgrIsAllowNpFullTest: QA flag unset here, answers 0.
+    pub const SBL_QAF_IS_ALLOW_NP_FULL_TEST: u32 = 0x7216_8C6E;
+    /// sceSblQafMgrIsAllowNpTest: QA flag unset here, answers 0.
+    pub const SBL_QAF_IS_ALLOW_NP_TEST: u32 = 0xA9EB_CBAC;
+    /// sceSblQafMgrIsAllowRemoteSysmoduleLoad: QA flag unset here, answers 0.
+    pub const SBL_QAF_IS_ALLOW_REMOTE_SYSMODULE_LOAD: u32 = 0xF45A_A706;
+    /// sceSblQafMgrIsAllowScreenShotAlways: QA flag unset here, answers 0.
+    pub const SBL_QAF_IS_ALLOW_SCREEN_SHOT_ALWAYS: u32 = 0xD22A_8731;
     /// sceSblUsInformUpdateOngoing: no system-root callback here.
     pub const SBL_US_INFORM_UPDATE_ONGOING: u32 = 0xD0CB_50AC;
     /// sceCompatIsPocketStationTitle: Vita title here, never PocketStation.
@@ -3627,6 +3647,20 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::LSDB_GET_CONFIG_INT64_FROM_DATABASE => "sceLsdbGetConfigInt64FromDatabase",
         sv::LSDB_SET_CONTENT_RATING_CALLBACK => "sceLsdbSetContentRatingCallback",
         sv::AVCONFIG_MUTE_ON => "sceAVConfigMuteOn",
+        sv::SBL_QAF_IS_ALLOW_KERNEL_DEBUG_FOR_USER => "sceSblQafManagerIsAllowKernelDebugForUser",
+        sv::SBL_QAF_IS_ALLOW_ALL_DEBUG_MENU_DISPLAY => "sceSblQafMgrIsAllowAllDebugMenuDisplay",
+        sv::SBL_QAF_IS_ALLOW_FORCE_UPDATE => "sceSblQafMgrIsAllowForceUpdate",
+        sv::SBL_QAF_IS_ALLOW_LIMITED_DEBUG_MENU_DISPLAY => {
+            "sceSblQafMgrIsAllowLimitedDebugMenuDisplay"
+        }
+        sv::SBL_QAF_IS_ALLOW_MINIMUM_DEBUG_MENU_DISPLAY => {
+            "sceSblQafMgrIsAllowMinimumDebugMenuDisplay"
+        }
+        sv::SBL_QAF_IS_ALLOW_NON_QA_PUP => "sceSblQafMgrIsAllowNonQAPup",
+        sv::SBL_QAF_IS_ALLOW_NP_FULL_TEST => "sceSblQafMgrIsAllowNpFullTest",
+        sv::SBL_QAF_IS_ALLOW_NP_TEST => "sceSblQafMgrIsAllowNpTest",
+        sv::SBL_QAF_IS_ALLOW_REMOTE_SYSMODULE_LOAD => "sceSblQafMgrIsAllowRemoteSysmoduleLoad",
+        sv::SBL_QAF_IS_ALLOW_SCREEN_SHOT_ALWAYS => "sceSblQafMgrIsAllowScreenShotAlways",
         sv::SBL_US_INFORM_UPDATE_ONGOING => "sceSblUsInformUpdateOngoing",
         sv::COMPAT_IS_POCKET_STATION_TITLE => "sceCompatIsPocketStationTitle",
         sv::APPUTIL_INIT => "sceAppUtilInit",

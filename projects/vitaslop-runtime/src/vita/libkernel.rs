@@ -734,6 +734,20 @@ pub(super) fn avconfig_mute_on(st: &mut VitaState) -> i32 {
     0
 }
 
+/// int sceSblQafMgrIsAllow*(void) and
+/// int sceSblQafManagerIsAllowKernelDebugForUser(void)
+///
+/// The ten QA-flag queries (`psp2/sblqafmgr.h` lines 58-128): each
+/// published answer is 1 when its QA flag bit is set and 0
+/// otherwise (the NP-test query also reads the system NP-test
+/// flag). No QAF token can be installed in this runtime - the
+/// token install exports are unhandled - so no QA flag is ever set
+/// and every query answers 0, reading and writing no guest memory.
+#[hostcall]
+pub(super) fn sbl_qaf_is_allow(_st: &mut VitaState) -> i32 {
+    0
+}
+
 /// int sceCompatIsPocketStationTitle(void)
 ///
 /// Check whether the current title is a PocketStation game. The
@@ -6582,6 +6596,55 @@ mod avconfig_mute_on_tests {
         assert!(st.avconfig_mute_on, "mute is recorded");
         assert_eq!(run(&mut b, &mut st), 0, "turning it on again succeeds");
         assert!(st.avconfig_mute_on, "mute stays on");
+        assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod sbl_qaf_is_allow_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// The ten `sceSblQafMgrIsAllow*` queries (and the
+    /// `sceSblQafManagerIsAllowKernelDebugForUser` form), dispatched
+    /// by their raw NIDs: each published header answers 1 only when
+    /// its QA flag bit is set and 0 otherwise, and no QAF token can
+    /// be installed in this runtime, so every query answers 0 and
+    /// writes nothing to guest memory.
+    #[test]
+    fn qaf_is_allow_queries_answer_zero_without_a_token() {
+        const QUERIES: [u32; 10] = [
+            0x11D3_0766,
+            0x6684_3305,
+            0x63F2_9BA0,
+            0xC456_212D,
+            0xA156_BBD2,
+            0xB562_1615,
+            0x7216_8C6E,
+            0xA9EB_CBAC,
+            0xF45A_A706,
+            0xD22A_8731,
+        ];
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        for query in QUERIES {
+            for _ in 0..2 {
+                let mut regs = [0u32; REG_COUNT];
+                regs[0] = 0xDEAD_BEEF;
+                regs[13] = 0x3F0;
+                let mut vfp = [0u32; VFP_ARG_COUNT];
+                let mut mem = SliceMemory(&mut b);
+                let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+                let out = super::super::dispatch(0, query, &mut ctx, &mut st);
+                assert!(
+                    matches!(out, SvcOutcome::Continue),
+                    "{query:#010x} must dispatch, not stop the run"
+                );
+                assert_eq!(regs[0] as i32, 0, "{query:#010x} answers 0");
+            }
+        }
         assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
     }
 }
