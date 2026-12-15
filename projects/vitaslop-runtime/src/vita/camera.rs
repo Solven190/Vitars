@@ -426,15 +426,20 @@ pub(super) fn set_setting(ctx: &mut GuestCtx, st: &mut VitaState, slot: usize) {
     ctx.ret(r as u32);
 }
 
-/// SceBool sceCameraIsActive(int devnum)
+/// int sceCameraIsActive(int devnum)
+///
+/// 1 when the named device is started and active, 0 when it is not. A
+/// device outside `SceCameraDevice` (front 0, back 1) is
+/// `SCE_CAMERA_ERROR_PARAM`, the answer every other camera call gives
+/// for it, not the inactive answer.
 #[hostcall]
-pub(super) fn is_active(_ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32) -> u32 {
-    let started = st
-        .camera
-        .devices
-        .get(devnum as usize)
-        .is_some_and(|d| d.started);
-    u32::from(started && st.world.camera_active(devnum))
+pub(super) fn is_active(_ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32) -> i32 {
+    if devnum > 1 {
+        ERR_PARAM
+    } else {
+        let started = st.camera.devices[devnum as usize].started;
+        i32::from(started && st.world.camera_active(devnum))
+    }
 }
 
 #[cfg(test)]
@@ -453,6 +458,34 @@ mod tests {
     fn reverse_flips_horizontally() {
         let planes = convert(5, 2, 1, 2, 1, &[1, 0, 0, 255, 2, 0, 0, 255], true);
         assert_eq!(planes[0], vec![2, 0, 0, 255, 1, 0, 0, 255]);
+    }
+
+    /// `sceCameraIsActive`, dispatched by its raw NID: a device outside
+    /// `SceCameraDevice` (front 0, back 1) is `SCE_CAMERA_ERROR_PARAM`,
+    /// as every other camera call answers it, while the named devices
+    /// answer 0 when not started.
+    #[test]
+    fn is_active_refuses_a_device_outside_the_enum() {
+        use crate::host_calls::{GuestCtx, SliceMemory, VFP_ARG_COUNT, VitaState};
+        use crate::world::DeterministicWorld;
+        use crate::REG_COUNT;
+        const IS_ACTIVE: u32 = 0x103A_75B8;
+        let mut st = VitaState::new(0, 64, Box::new(DeterministicWorld::default()));
+        let run = |st: &mut VitaState, devnum: i32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = devnum as u32;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut bytes = vec![0u8; 64];
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, IS_ACTIVE, &mut ctx, st);
+            assert!(matches!(out, crate::SvcOutcome::Continue));
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut st, 2), ERR_PARAM, "device 2");
+        assert_eq!(run(&mut st, -1), ERR_PARAM, "device -1");
+        assert_eq!(run(&mut st, 0), 0, "front inactive");
+        assert_eq!(run(&mut st, 1), 0, "back inactive");
     }
 
     #[test]
