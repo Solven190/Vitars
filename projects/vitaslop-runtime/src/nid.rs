@@ -2031,6 +2031,8 @@ pub mod services {
     /// `sceAppUtilBgdlGetStatus`: the state of background (PS Store) downloads for this title.
     /// There is no store off-console, so nothing is ever downloading.
     pub const APPUTIL_BGDL_GET_STATUS: u32 = 0x96F4_78D6;
+    /// `sceBgAppUtilStartBgApp`: start the background application.
+    pub const BGAPP_START: u32 = 0x7C35_25B5;
     /// SceNpBasic: send a title-defined message to another player. Needs a PSN session.
     pub const NP_BASIC_SEND_IN_GAME_DATA_MESSAGE: u32 = 0x7A50_20A5;
     /// SceNpManager: the cached sign-in parameters of the local account. No account
@@ -4553,6 +4555,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::ADHOC_MATCHING_SET_HELLO_OPT => "sceNetAdhocMatchingSetHelloOpt",
         sv::APPUTIL_STORE_BROWSE => "sceAppUtilStoreBrowse",
         sv::APPUTIL_BGDL_GET_STATUS => "sceAppUtilBgdlGetStatus",
+        sv::BGAPP_START => "sceBgAppUtilStartBgApp",
         sv::NP_BASIC_SEND_IN_GAME_DATA_MESSAGE => "sceNpBasicSendInGameDataMessage",
         sv::NP_MANAGER_GET_CACHED_PARAM => "sceNpManagerGetCachedParam",
         sv::NP_LOOKUP_NP_ID_ASYNC => "sceNpLookupNpIdAsync",

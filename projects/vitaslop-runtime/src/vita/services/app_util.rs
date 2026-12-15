@@ -125,6 +125,24 @@ pub(in crate::vita) fn apputil_bgdl_get_status(
     }
 }
 
+/// `SCE_BGAPP_UTIL_ERROR_INVALID_ARG`.
+const SCE_BGAPP_UTIL_ERROR_INVALID_ARG: i32 = 0x8010_6502u32 as i32;
+
+/// int sceBgAppUtilStartBgApp(int mode)
+///
+/// Start the background application. The published header says the mode
+/// must be 1, and its only published error is
+/// `SCE_BGAPP_UTIL_ERROR_INVALID_ARG`, so any other mode is refused with
+/// that error. No background application is started here yet.
+#[hostcall]
+pub(in crate::vita) fn bgapp_start(_st: &mut VitaState, mode: i32) -> i32 {
+    if mode == 1 {
+        0
+    } else {
+        SCE_BGAPP_UTIL_ERROR_INVALID_ARG
+    }
+}
+
 /// int sceAppUtilDrmClose(const SceAppUtilDrmAddcontId *dirName, SceAppUtilMountPoint *mountPoint)
 #[hostcall]
 pub(in crate::vita) fn apputil_drm_close(_st: &mut VitaState, _dir: Ptr, _mount: Ptr) -> i32 {
@@ -1891,5 +1909,31 @@ mod shutter_sound_type_tests {
         assert_eq!(run(&mut st, &mut b, 0), 0, "save image");
         assert_eq!(run(&mut st, &mut b, 1), 0, "save video start");
         assert_eq!(run(&mut st, &mut b, 2), 0, "save video end");
+    }
+
+    /// `sceBgAppUtilStartBgApp`, dispatched by its raw NID: the
+    /// published mode 1 succeeds, and any other mode is
+    /// `SCE_BGAPP_UTIL_ERROR_INVALID_ARG`.
+    #[test]
+    fn start_bg_app_refuses_a_mode_other_than_one() {
+        const START_BG_APP: u32 = 0x7C35_25B5;
+        let invalid = 0x8010_6502u32 as i32;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        let run = |st: &mut VitaState, b: &mut [u8], mode: i32| -> i32 {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = mode as u32;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::super::dispatch(0, START_BG_APP, &mut ctx, st);
+            assert!(matches!(outcome, SvcOutcome::Continue));
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut st, &mut b, 1), 0, "published mode");
+        for mode in [0, 2, -1, i32::MAX] {
+            assert_eq!(run(&mut st, &mut b, mode), invalid, "mode {mode}");
+        }
     }
 }

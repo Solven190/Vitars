@@ -2695,6 +2695,7 @@ fn dispatch_inner(
         sv_nid::NET_CTL_GET_NAT_INFO => cont!(services::netctl::netctl_get_nat_info(ctx, st)),
         sv_nid::APPUTIL_STORE_BROWSE => cont!(services::app_util::apputil_store_browse(ctx, st)),
         sv_nid::APPUTIL_BGDL_GET_STATUS => cont!(services::app_util::apputil_bgdl_get_status(ctx, st)),
+        sv_nid::BGAPP_START => cont!(services::app_util::bgapp_start(ctx, st)),
         sv_nid::NET_CHECK_DIALOG_GET_PS3_CONNECT_INFO => {
             cont!(services::netctl::net_check_dialog_get_ps3_connect_info(ctx, st))
         }
