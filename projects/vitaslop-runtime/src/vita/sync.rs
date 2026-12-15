@@ -1638,13 +1638,15 @@ pub(super) fn get_timer_time(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, ou
 
 /// int sceKernelSetTimerTime(SceUID timerId, SceKernelSysClock *timerTime)
 ///
-/// The pointer carries the new count in and the previous count out. A running
-/// timer keeps counting from the new count; a stopped one just banks it. An
-/// unknown uid or a null pointer is refused and writes nothing.
+/// The pointer carries the new count in and the previous count out, and must
+/// be non-NULL, as the published header states. A running timer keeps
+/// counting from the new count; a stopped one just banks it. A null pointer
+/// is refused with the address error, as in [`get_timer_time`], and an
+/// unknown uid keeps its own error; either refusal writes nothing.
 #[hostcall]
 pub(super) fn set_timer_time(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, time: Ptr) -> i32 {
     match (time.addr(), st.timer_time_us(id)) {
-        (0, _) => SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID as i32,
+        (0, Some(_)) => SCE_KERNEL_ERROR_ILLEGAL_ADDR as i32,
         (addr, Some(_)) => {
             let us = u64::from(ctx.read_u32(addr)) | (u64::from(ctx.read_u32(addr + 4)) << 32);
             match st.timer_set_time_us(id, us) {
@@ -3624,7 +3626,7 @@ mod timer_info_tests {
         }
         assert_eq!(
             set(&mut bytes, &mut st, timer as u32, 0),
-            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID
+            SCE_KERNEL_ERROR_ILLEGAL_ADDR
         );
         assert_eq!(st.timer_time_us(timer), Some(3_000), "null changes nothing");
         assert!(st.timer_delete(timer));
@@ -4108,6 +4110,60 @@ mod timer_info_tests {
             run(&mut st, &mut bytes, 0x7777, 0),
             SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID,
             "unknown id wins over the null output"
+        );
+    }
+
+    #[test]
+    fn set_timer_time_answers_null_pointer_with_address_error() {
+        // `sceKernelSetTimerTime(timer_id, timer_time)`, dispatched by
+        // raw NID: the published header makes the pointer non-NULL, so
+        // a null one gets the address error its sibling timer calls
+        // answer, not the unknown-timer error.
+        const SET_TIMER_TIME: u32 = 0xFFAD_717F;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let timer = st.create_timer("t", 0);
+        assert_eq!(st.timer_set_time_us(timer, 7_000), Some(0));
+        let mut bytes = vec![0xA5u8; 0x4000];
+        bytes[INFO as usize..INFO as usize + 8].copy_from_slice(&9_000u64.to_le_bytes());
+        let run = |st: &mut VitaState, bytes: &mut [u8], id: u32, addr: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            (regs[0], regs[1]) = (id, addr);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert!(matches!(
+                super::super::dispatch(0, SET_TIMER_TIME, &mut ctx, st),
+                SvcOutcome::Continue
+            ));
+            regs[0]
+        };
+        assert_eq!(run(&mut st, &mut bytes, timer as u32, INFO), 0);
+        assert_eq!(
+            u64::from_le_bytes(bytes[INFO as usize..INFO as usize + 8].try_into().unwrap()),
+            7_000,
+            "previous count written back"
+        );
+        assert_eq!(st.timer_time_us(timer), Some(9_000));
+        assert_eq!(
+            run(&mut st, &mut bytes, timer as u32, 0),
+            SCE_KERNEL_ERROR_ILLEGAL_ADDR,
+            "null pointer refused"
+        );
+        assert_eq!(st.timer_time_us(timer), Some(9_000), "null changes nothing");
+        bytes[INFO as usize..INFO as usize + 8].copy_from_slice(&42u64.to_le_bytes());
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x7777, INFO),
+            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID
+        );
+        assert_eq!(
+            u64::from_le_bytes(bytes[INFO as usize..INFO as usize + 8].try_into().unwrap()),
+            42,
+            "refusal writes nothing"
+        );
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x7777, 0),
+            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID,
+            "unknown id wins over the null pointer"
         );
     }
 }
