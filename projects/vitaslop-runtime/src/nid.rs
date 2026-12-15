@@ -1323,6 +1323,8 @@ pub mod services {
     pub const LSDB_CLOSE: u32 = 0x8A28_8259;
     /// sceLsdbIconLayoutClose: icon-layout close at open count zero here.
     pub const LSDB_ICON_LAYOUT_CLOSE: u32 = 0xE05F_71CB;
+    /// sceLsdbParseVersion: exact NN.NN version-string parsing.
+    pub const LSDB_PARSE_VERSION: u32 = 0x19BA_5A0A;
     // SceAppUtil: app utility init + system parameters (language, button assign, ...).
     pub const APPUTIL_INIT: u32 = 0xDAFF_E671;
     pub const APPUTIL_SYSTEM_PARAM_GET_INT: u32 = 0x5DFB_9CA0;
@@ -3549,6 +3551,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::ERROR_HISTORY_CLEAR_ERROR => "_sceErrorHistoryClearError",
         sv::LSDB_CLOSE => "sceLsdbClose",
         sv::LSDB_ICON_LAYOUT_CLOSE => "sceLsdbIconLayoutClose",
+        sv::LSDB_PARSE_VERSION => "sceLsdbParseVersion",
         sv::APPUTIL_INIT => "sceAppUtilInit",
         sv::APPUTIL_SYSTEM_PARAM_GET_INT => "sceAppUtilSystemParamGetInt",
         sv::APPUTIL_APP_PARAM_GET_INT => "sceAppUtilAppParamGetInt",

@@ -576,6 +576,34 @@ pub(super) fn lsdb_icon_layout_close(_st: &mut VitaState) -> i32 {
     -1
 }
 
+/// SceInt32 sceLsdbParseVersion(const SceLsdbString *version)
+///
+/// Parse an exact `NN.NN` version string: the four digits are returned
+/// as one decimal integer (`01.04` is 104), and an invalid length,
+/// digit or separator answers -1. The string object is the published
+/// SceLsdbString layout - data pointer, then length excluding the
+/// terminating NUL, then a reserved word that is not read - and
+/// nothing is written. A missing string object or data reads as an
+/// invalid length or digits in this memory model, so it answers the
+/// same published -1.
+#[hostcall]
+pub(super) fn lsdb_parse_version(ctx: &mut GuestCtx, version: Ptr) -> i32 {
+    if ctx.read_u32(version.addr().wrapping_add(4)) != 5 {
+        -1
+    } else {
+        let data = ctx.read_u32(version.addr());
+        let text = ctx.read_bytes(data, 5);
+        let digit = |byte: u8| byte.is_ascii_digit().then(|| i32::from(byte - b'0'));
+        match text.as_slice() {
+            [a, b, b'.', c, d] => match (digit(*a), digit(*b), digit(*c), digit(*d)) {
+                (Some(a), Some(b), Some(c), Some(d)) => a * 1000 + b * 100 + c * 10 + d,
+                _ => -1,
+            },
+            _ => -1,
+        }
+    }
+}
+
 /// `SCE_KERNEL_ERROR_INVALID_ARGUMENT`.
 const SCE_KERNEL_ERROR_INVALID_ARGUMENT: u32 = 0x8002_0005;
 /// `SCE_KERNEL_ERROR_MODULEMGR_NOENT`: no loaded module covers the address.
@@ -4717,5 +4745,62 @@ mod lsdb_icon_layout_close_tests {
         assert_eq!(run(&mut b), -1);
         assert_eq!(run(&mut b), -1, "open count is still zero");
         assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod lsdb_parse_version_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceLsdbParseVersion`, dispatched by its raw NID: the published
+    /// header parses an exact `NN.NN` SceLsdbString into the four digits
+    /// as one decimal integer (`01.04` is 104) and answers -1 for an
+    /// invalid length, digit or separator, writing nothing.
+    #[test]
+    fn parse_version_reads_exact_nn_dot_nn_and_refuses_the_rest() {
+        const PARSE: u32 = 0x19BA_5A0A;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        let mut run = |b: &mut [u8], version: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = version;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, PARSE, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{PARSE:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        let mut case = |b: &mut [u8], text: &[u8], length: u32| {
+            b[0x100..0x104].copy_from_slice(&0x200u32.to_le_bytes());
+            b[0x104..0x108].copy_from_slice(&length.to_le_bytes());
+            b[0x108..0x10C].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+            b[0x200..0x200 + text.len()].copy_from_slice(text);
+            let before = b.to_vec();
+            let answer = run(b, 0x100);
+            assert_eq!(b, before.as_slice(), "nothing is written");
+            answer
+        };
+        assert_eq!(case(&mut b, b"01.04", 5), 104);
+        assert_eq!(case(&mut b, b"00.00", 5), 0);
+        assert_eq!(case(&mut b, b"99.99", 5), 9999);
+        assert_eq!(case(&mut b, b"12.34", 5), 1234);
+        assert_eq!(case(&mut b, b"01.04", 4), -1, "short length");
+        assert_eq!(case(&mut b, b"01.040", 6), -1, "long length");
+        assert_eq!(case(&mut b, b"", 0), -1, "empty");
+        assert_eq!(case(&mut b, b"01-04", 5), -1, "separator");
+        assert_eq!(case(&mut b, b"0a.04", 5), -1, "digit");
+        assert_eq!(case(&mut b, b"01.0a", 5), -1, "digit");
+        assert_eq!(run(&mut b, 0), -1, "no string object");
+        b[0x100..0x104].copy_from_slice(&0u32.to_le_bytes());
+        b[0x104..0x108].copy_from_slice(&5u32.to_le_bytes());
+        assert_eq!(run(&mut b, 0x100), -1, "no string data");
     }
 }

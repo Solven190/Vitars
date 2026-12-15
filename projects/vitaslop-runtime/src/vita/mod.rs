@@ -3230,6 +3230,7 @@ fn dispatch_inner(
         sv_nid::LSDB_ICON_LAYOUT_CLOSE => {
             cont!(libkernel::lsdb_icon_layout_close(ctx, st))
         }
+        sv_nid::LSDB_PARSE_VERSION => cont!(libkernel::lsdb_parse_version(ctx, st)),
         // Everything else here is an init/register that simply succeeds offline.
         sv_nid::NET_CTL_INIT
         | sv_nid::NP_INIT
