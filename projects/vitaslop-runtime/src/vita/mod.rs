@@ -2869,6 +2869,7 @@ fn dispatch_inner(
             cont!(audiodec::audiodec_delete_decoder_external(ctx, st))
         }
         ae_nid::INIT_LIBRARY => cont!(audioenc::audioenc_init_library(ctx, st)),
+        ae_nid::TERM_LIBRARY => cont!(audioenc::audioenc_term_library(ctx, st)),
         vd_nid::CODEC_ENGINE_OPEN_UNMAP_MEM_BLOCK => {
             cont!(avcdec::codec_engine_open_unmap_mem_block(ctx, st))
         }

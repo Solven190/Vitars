@@ -2911,6 +2911,7 @@ pub mod audiodec {
 
 pub mod audioenc {
     pub const INIT_LIBRARY: u32 = 0x76EE_4DC6;
+    pub const TERM_LIBRARY: u32 = 0xAB32_D022;
 }
 
 pub mod paf {
@@ -3000,6 +3001,7 @@ pub fn name(func_nid: u32) -> &'static str {
         ad::GET_INTERNAL_ERROR => "sceAudiodecGetInternalError",
         // SceAudioenc.
         ae::INIT_LIBRARY => "sceAudioencInitLibrary",
+        ae::TERM_LIBRARY => "sceAudioencTermLibrary",
         // SceNet, offline.
         nt::SOCKET => "sceNetSocket",
         nt::SOCKET_CLOSE => "sceNetSocketClose",

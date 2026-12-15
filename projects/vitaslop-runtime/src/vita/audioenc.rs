@@ -3,11 +3,12 @@
 //! The published header (`psp2/audioenc.h`) names one codec type, CELP
 //! (`SCE_AUDIOENC_TYPE_CELP`), and the library is brought up per codec
 //! type before an encoder is created, exactly as its decoder sibling
-//! `SceAudiodec` is. No encoder exists here yet, so the only entry
-//! point served is the library bring-up itself: it validates its
-//! arguments with the published errors and records that the CELP
-//! library is up, so a repeat bring-up is refused the way hardware
-//! refuses it instead of the first call stopping the run.
+//! `SceAudiodec` is. No encoder exists here yet, so the entry points
+//! served are the library bring-up and teardown themselves: they
+//! validate with the published errors and record whether the CELP
+//! library is up, so a repeat bring-up or a teardown of a library
+//! that is not up is refused the way hardware refuses it instead of
+//! the first call stopping the run.
 
 use crate::hostcall;
 
@@ -22,6 +23,8 @@ const ERROR_INVALID_TYPE: i32 = 0x8086_0001u32 as i32;
 const ERROR_INVALID_INIT_PARAM: i32 = 0x8086_0002u32 as i32;
 /// `SCE_AUDIOENC_ERROR_ALREADY_INITIALIZED`.
 const ERROR_ALREADY_INITIALIZED: i32 = 0x8086_0003u32 as i32;
+/// `SCE_AUDIOENC_ERROR_NOT_INITIALIZED`.
+const ERROR_NOT_INITIALIZED: i32 = 0x8086_0005u32 as i32;
 /// `SCE_AUDIOENC_ERROR_INVALID_PTR`.
 const ERROR_INVALID_PTR: i32 = 0x8086_0008u32 as i32;
 
@@ -87,6 +90,31 @@ pub(super) fn audioenc_init_library(
     }
 }
 
+/// int sceAudioencTermLibrary(unsigned int codecType)
+///
+/// Tears a codec's encoder library down (`psp2/audioenc.h`), the
+/// mirror of the decoder sibling's teardown. Tearing down a library
+/// that was never brought up, or one already torn down, is the
+/// published not-initialized error, not a no-op: a title that terms
+/// twice has a bug and hardware tells it so. A codec type other
+/// than CELP was never brought up either, so it answers the same
+/// refusal, as the sibling's teardown does. No encoder exists here
+/// yet, so a successful teardown only forgets the library, and a
+/// later bring-up succeeds again.
+#[hostcall]
+pub(super) fn audioenc_term_library(
+    _ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    codec_type: u32,
+) -> i32 {
+    if st.audioenc.initialised.contains(&codec_type) {
+        st.audioenc.initialised.retain(|&c| c != codec_type);
+        0
+    } else {
+        ERROR_NOT_INITIALIZED
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::host_calls::VitaState;
@@ -149,6 +177,71 @@ mod tests {
             run(&mut st, &mut b, [0x2006, 0x100]),
             0x8086_0003u32 as i32,
             "repeat init"
+        );
+        assert_eq!(b, before, "guest memory is byte-identical");
+    }
+
+    /// `sceAudioencTermLibrary`, dispatched by its raw NID: tearing
+    /// down a library that was never brought up, or one already torn
+    /// down, is the published not-initialized refusal; tearing down
+    /// the brought-up CELP library answers 0, forgets it so a fresh
+    /// bring-up succeeds, and writes nothing to guest memory.
+    #[test]
+    fn term_library_forgets_the_brought_up_celp_library() {
+        use crate::host_calls::GuestCtx;
+        use crate::{SliceMemory, SvcOutcome, VFP_ARG_COUNT};
+        use crate::REG_COUNT;
+
+        assert_eq!(crate::nid::name(0xAB32_D022), "sceAudioencTermLibrary");
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xA5u8; 0x400];
+        b[0x100..0x104].copy_from_slice(&8u32.to_le_bytes());
+        b[0x104..0x108].copy_from_slice(&1u32.to_le_bytes());
+        let before = b.clone();
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, args: [u32; 2]| -> i32 {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..2].copy_from_slice(&args);
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(matches!(outcome, SvcOutcome::Continue));
+            regs[0] as i32
+        };
+        assert_eq!(
+            run(&mut st, &mut b, 0xAB32_D022, [0x2006, 0]),
+            0x8086_0005u32 as i32,
+            "term before init"
+        );
+        assert_eq!(
+            run(&mut st, &mut b, 0xAB32_D022, [0x2003, 0]),
+            0x8086_0005u32 as i32,
+            "term of a type never brought up"
+        );
+        assert_eq!(
+            run(&mut st, &mut b, 0x76EE_4DC6, [0x2006, 0x100]),
+            0,
+            "CELP init"
+        );
+        assert_eq!(
+            run(&mut st, &mut b, 0xAB32_D022, [0x2006, 0]),
+            0,
+            "CELP term"
+        );
+        assert!(
+            !st.audioenc.initialised.contains(&0x2006),
+            "the CELP library is forgotten"
+        );
+        assert_eq!(
+            run(&mut st, &mut b, 0xAB32_D022, [0x2006, 0]),
+            0x8086_0005u32 as i32,
+            "repeat term"
+        );
+        assert_eq!(
+            run(&mut st, &mut b, 0x76EE_4DC6, [0x2006, 0x100]),
+            0,
+            "init again after term"
         );
         assert_eq!(b, before, "guest memory is byte-identical");
     }
