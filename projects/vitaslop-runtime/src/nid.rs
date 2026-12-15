@@ -1331,6 +1331,8 @@ pub mod services {
     pub const LSDB_PARSE_VERSION: u32 = 0x19BA_5A0A;
     /// sceLsdbParseVersion2: identical to sceLsdbParseVersion.
     pub const LSDB_PARSE_VERSION2: u32 = 0x8717_2F61;
+    /// sceLsdbQueryContextTestAndClearFlag: detached context here.
+    pub const LSDB_QUERY_CONTEXT_TEST_AND_CLEAR_FLAG: u32 = 0x9249_13DF;
     /// sceSblUsInformUpdateOngoing: no system-root callback here.
     pub const SBL_US_INFORM_UPDATE_ONGOING: u32 = 0xD0CB_50AC;
     // SceAppUtil: app utility init + system parameters (language, button assign, ...).
@@ -3561,6 +3563,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::LSDB_ICON_LAYOUT_CLOSE => "sceLsdbIconLayoutClose",
         sv::LSDB_PARSE_VERSION => "sceLsdbParseVersion",
         sv::LSDB_PARSE_VERSION2 => "sceLsdbParseVersion2",
+        sv::LSDB_QUERY_CONTEXT_TEST_AND_CLEAR_FLAG => "sceLsdbQueryContextTestAndClearFlag",
         sv::SBL_US_INFORM_UPDATE_ONGOING => "sceSblUsInformUpdateOngoing",
         sv::APPUTIL_INIT => "sceAppUtilInit",
         sv::APPUTIL_SYSTEM_PARAM_GET_INT => "sceAppUtilSystemParamGetInt",

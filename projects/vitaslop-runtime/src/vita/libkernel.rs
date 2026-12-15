@@ -604,6 +604,27 @@ pub(super) fn lsdb_parse_version(ctx: &mut GuestCtx, version: Ptr) -> i32 {
     }
 }
 
+/// int sceLsdbQueryContextTestAndClearFlag(
+///     SceLsdbQueryContext *context, SceBool clear)
+///
+/// Test the query-context AppInfo-change flag and optionally clear
+/// it. The published header says every AppInfo observer event sets
+/// the flag to 1, a nonzero `clear` atomically changes the exact
+/// value 1 to 0, a zero `clear` only tests it, and a detached
+/// context returns 0. No context can be attached in this runtime -
+/// attaching one is unhandled, so no observer was ever registered
+/// and no flag was ever set - so every call is the detached case
+/// and answers 0, whatever context and clear value it carries, and
+/// nothing is read or written.
+#[hostcall]
+pub(super) fn lsdb_query_context_test_and_clear_flag(
+    _st: &mut VitaState,
+    _context: Ptr,
+    _clear: i32,
+) -> i32 {
+    0
+}
+
 /// int sceSblUsInformUpdateOngoing(SceUInt32 task,
 ///     SceUInt32 percentage)
 ///
@@ -4927,5 +4948,53 @@ mod sbl_us_inform_update_ongoing_tests {
         assert_eq!(run(&mut b, u32::MAX, 101), 0, "no range is validated");
         assert_eq!(run(&mut b, 7, u32::MAX), 0, "values are not used");
         assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod lsdb_query_context_test_and_clear_flag_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceLsdbQueryContextTestAndClearFlag`, dispatched by its raw
+    /// NID: the published header tests the query-context AppInfo-change
+    /// flag and optionally clears it, and a detached context returns
+    /// 0. No context can be attached in this runtime - attaching one
+    /// is unhandled, so no observer ever set a flag - so every call
+    /// answers 0 whatever context word and clear value it carries,
+    /// and guest memory is untouched.
+    #[test]
+    fn test_and_clear_flag_answers_zero_for_a_detached_context() {
+        const TEST_CLEAR: u32 = 0x9249_13DF;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        // A context word naming no attached state, and one carrying a
+        // value no attach in this runtime could have stored.
+        b[0x100..0x104].copy_from_slice(&0u32.to_le_bytes());
+        b[0x108..0x10C].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        let before = b.clone();
+        let mut run = |b: &mut [u8], context: u32, clear: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = context;
+            regs[1] = clear;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, TEST_CLEAR, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{TEST_CLEAR:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut b, 0, 0), 0, "no context is detached");
+        assert_eq!(run(&mut b, 0x100, 0), 0, "a zero state word is detached");
+        assert_eq!(run(&mut b, 0x100, 1), 0, "clearing a detached flag");
+        assert_eq!(run(&mut b, 0x108, 1), 0, "no attach stored this word");
+        assert_eq!(run(&mut b, 0x108, u32::MAX), 0, "any nonzero clear");
+        assert_eq!(b, before, "nothing is written");
     }
 }
