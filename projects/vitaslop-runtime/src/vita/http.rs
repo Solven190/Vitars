@@ -43,6 +43,7 @@ const SCE_HTTP_ERROR_OUT_OF_MEMORY: i32 = 0x8043_1022u32 as i32;
 const SCE_HTTP_ERROR_INVALID_URL: i32 = 0x8043_3060u32 as i32;
 const SCE_HTTP_ERROR_UNKNOWN_SCHEME: i32 = 0x8043_1061u32 as i32;
 const SCE_HTTP_ERROR_UNKNOWN_METHOD: i32 = 0x8043_106Bu32 as i32;
+const SCE_HTTP_ERROR_INVALID_VERSION: i32 = 0x8043_106Au32 as i32;
 const SCE_HTTP_ERROR_PARSE_HTTP_NOT_FOUND: i32 = 0x8043_2025u32 as i32;
 const SCE_HTTP_ERROR_PARSE_HTTP_INVALID_RESPONSE: i32 = 0x8043_2060u32 as i32;
 const SCE_HTTP_ERROR_PARSE_HTTP_INVALID_VALUE: i32 = 0x8043_21FEu32 as i32;
@@ -60,21 +61,27 @@ const LABEL_MAX: usize = 256;
 ///
 /// Allocates a template - the object every connection inherits its settings from. This
 /// is pure local bookkeeping on hardware too (no socket is opened until a request is
-/// sent), so it succeeds on a console with no link.
+/// sent), so it succeeds on a console with no link. `http_ver` is one of
+/// `SceHttpVersion` (1 and 2); a version outside it is
+/// `SCE_HTTP_ERROR_INVALID_VERSION` and allocates nothing.
 #[hostcall]
 pub(super) fn create_template(
     ctx: &mut GuestCtx,
     st: &mut VitaState,
     user_agent: Ptr,
-    _http_ver: i32,
+    http_ver: i32,
     _auto_proxy: i32,
 ) -> i32 {
-    let ua = if user_agent.is_null() {
-        String::new()
+    if !matches!(http_ver, 1 | 2) {
+        SCE_HTTP_ERROR_INVALID_VERSION
     } else {
-        ctx.read_cstr(user_agent.addr(), LABEL_MAX)
-    };
-    st.http_create(HttpKind::Template, 0, &ua, 0)
+        let ua = if user_agent.is_null() {
+            String::new()
+        } else {
+            ctx.read_cstr(user_agent.addr(), LABEL_MAX)
+        };
+        st.http_create(HttpKind::Template, 0, &ua, 0)
+    }
 }
 
 /// int sceHttpDeleteTemplate(int tmplId)
@@ -1976,6 +1983,52 @@ mod cookie_send_callback_tests {
                 [tmpl as u32, 0, 0, 0]
             ),
             SCE_HTTP_ERROR_INVALID_ID
+        );
+    }
+}
+
+#[cfg(test)]
+mod create_template_version_tests {
+    use super::*;
+    use crate::SvcOutcome;
+    use crate::host_calls::SliceMemory;
+    use crate::world::DeterministicWorld;
+    use crate::REG_COUNT;
+
+    /// `sceHttpCreateTemplate`, dispatched by its raw NID: a version
+    /// outside `SceHttpVersion` (1 and 2) is
+    /// `SCE_HTTP_ERROR_INVALID_VERSION` and allocates no template, while
+    /// the named versions allocate as before.
+    #[test]
+    fn create_template_refuses_a_version_outside_the_enum() {
+        const CREATE_TEMPLATE: u32 = 0x6224_1DAB;
+        let mut st = VitaState::new(0, 0x400, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        b[0x100..0x100 + 6].copy_from_slice(b"agent\0");
+        let run = |st: &mut VitaState, b: &mut [u8], version: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..3].copy_from_slice(&[0x100, version, 0]);
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, CREATE_TEMPLATE, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{CREATE_TEMPLATE:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        let invalid = 0x8043_106Au32 as i32;
+        let first = run(&mut st, &mut b, 1);
+        assert!(first > 0, "version 1 allocates a template");
+        assert_eq!(run(&mut st, &mut b, 0), invalid);
+        assert_eq!(run(&mut st, &mut b, 3), invalid);
+        assert_eq!(run(&mut st, &mut b, u32::MAX), invalid);
+        assert_eq!(
+            run(&mut st, &mut b, 2),
+            first + 1,
+            "a refused version allocates no template"
         );
     }
 }
