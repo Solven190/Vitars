@@ -1461,6 +1461,8 @@ pub mod services {
     pub const SBL_QAF_IS_ALLOW_SCREEN_SHOT_ALWAYS: u32 = 0xD22A_8731;
     /// sceSblUsInformUpdateOngoing: no system-root callback here.
     pub const SBL_US_INFORM_UPDATE_ONGOING: u32 = 0xD0CB_50AC;
+    /// sceShaccCgReleaseCompiler: no compiler exists here.
+    pub const SHACCCG_RELEASE_COMPILER: u32 = 0x95F5_7A23;
     /// sceCompatIsPocketStationTitle: Vita title here, never PocketStation.
     pub const COMPAT_IS_POCKET_STATION_TITLE: u32 = 0x7DCF_BCCE;
     // SceAppUtil: app utility init + system parameters (language, button assign, ...).
@@ -3812,6 +3814,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::SBL_QAF_IS_ALLOW_REMOTE_SYSMODULE_LOAD => "sceSblQafMgrIsAllowRemoteSysmoduleLoad",
         sv::SBL_QAF_IS_ALLOW_SCREEN_SHOT_ALWAYS => "sceSblQafMgrIsAllowScreenShotAlways",
         sv::SBL_US_INFORM_UPDATE_ONGOING => "sceSblUsInformUpdateOngoing",
+        sv::SHACCCG_RELEASE_COMPILER => "sceShaccCgReleaseCompiler",
         sv::COMPAT_IS_POCKET_STATION_TITLE => "sceCompatIsPocketStationTitle",
         sv::APPUTIL_INIT => "sceAppUtilInit",
         sv::APPUTIL_SYSTEM_PARAM_GET_INT => "sceAppUtilSystemParamGetInt",

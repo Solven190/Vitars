@@ -3378,6 +3378,9 @@ fn dispatch_inner(
         sv_nid::SBL_US_INFORM_UPDATE_ONGOING => {
             cont!(libkernel::sbl_us_inform_update_ongoing(ctx, st))
         }
+        sv_nid::SHACCCG_RELEASE_COMPILER => {
+            cont!(libkernel::shacccg_release_compiler(ctx, st))
+        }
         sv_nid::COMPAT_IS_POCKET_STATION_TITLE => {
             cont!(libkernel::compat_is_pocket_station_title(ctx, st))
         }

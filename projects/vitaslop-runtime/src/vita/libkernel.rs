@@ -589,6 +589,16 @@ pub(super) fn lsdb_close(_st: &mut VitaState) -> i32 {
     0
 }
 
+/// void sceShaccCgReleaseCompiler(void)
+///
+/// Release the shader compiler. The published declaration takes no
+/// arguments and returns nothing. No compiler can exist in this
+/// runtime - `sceShaccCgCompileProgram` is unhandled, so none can
+/// have been created - so every call releases nothing and does
+/// nothing a title can observe, like the debug LED invoke pair.
+#[hostcall]
+pub(super) fn shacccg_release_compiler() {}
+
 /// int sceLsdbIconLayoutClose(void)
 ///
 /// Decrement the icon-layout open count and release the INI context at
@@ -5372,6 +5382,44 @@ mod lsdb_close_tests {
         };
         assert_eq!(run(&mut b), 0);
         assert_eq!(run(&mut b), 0, "already closed still answers 0");
+        assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod shacccg_release_compiler_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceShaccCgReleaseCompiler`, dispatched by its raw NID: the
+    /// published declaration is void with no arguments, and no compiler
+    /// can exist here because compiling a program is unhandled, so
+    /// repeated calls continue, leave the registers alone and write no
+    /// guest memory.
+    #[test]
+    fn release_compiler_does_nothing_without_a_compiler() {
+        const RELEASE: u32 = 0x95F5_7A23;
+        assert_eq!(crate::nid::name(RELEASE), "sceShaccCgReleaseCompiler");
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        for _ in 0..2 {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = 0x5A5A_5A5A;
+            regs[1] = 0xA5A5_A5A5;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(&mut b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, RELEASE, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{RELEASE:#010x} must dispatch, not stop the run"
+            );
+            assert_eq!(regs[0], 0x5A5A_5A5A, "void call leaves r0 alone");
+            assert_eq!(regs[1], 0xA5A5_A5A5, "void call leaves r1 alone");
+        }
         assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
     }
 }
