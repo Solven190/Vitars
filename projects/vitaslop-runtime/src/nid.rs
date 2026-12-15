@@ -2773,6 +2773,7 @@ pub mod paf {
     pub const STRRCHR: u32 = 0xFA2C_892F;
     pub const STRCMP: u32 = 0x5CD0_8A47;
     pub const STRNCMP: u32 = 0x1E1E_A818;
+    pub const STRNCPY: u32 = 0xE29D_A0BF;
 }
 
 /// What [`name`] returns for a NID it does not know. A NID gets its name in the same
@@ -3074,6 +3075,7 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::CLIB_MEMCMP => "sceClibMemcmp",
         lk::CLIB_STRNLEN => "sceClibStrnlen",
         lk::CLIB_STRNCPY => "sceClibStrncpy",
+        paf::STRNCPY => "sce_paf_strncpy",
         lk::CLIB_STRNCMP => "sceClibStrncmp",
         paf::STRNCMP => "sce_paf_strncmp",
         lk::CLIB_STRCMP => "sceClibStrcmp",

@@ -1878,6 +1878,7 @@ pub(super) fn clib_strnlen(ctx: &mut GuestCtx, s: Ptr, maxlen: u32) -> u32 {
 }
 
 /// char *sceClibStrncpy(char *dst, const char *src, SceSize len)
+/// char *sce_paf_strncpy(char *dst, const char *src, SceSize len)
 /// Copies up to len bytes, zero-filling the remainder if src is shorter.
 #[hostcall]
 pub(super) fn clib_strncpy(ctx: &mut GuestCtx, dst: Ptr, src: Ptr, len: u32) -> Ptr {
@@ -5509,5 +5510,61 @@ mod paf_strncmp_tests {
             "past the terminator is not compared"
         );
         assert_eq!(b, before, "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod paf_strncpy_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sce_paf_strncpy`, dispatched by its raw NID: the published
+    /// declaration is the standard `strncpy` shape, so it copies
+    /// up to `len` bytes, zero-fills the rest of the `len` bytes
+    /// when the source is shorter, adds no terminator when the
+    /// copy reaches `len`, writes nothing outside `len`, and
+    /// returns `dst`.
+    #[test]
+    fn paf_strncpy_copies_and_zero_fills_to_len() {
+        const STRNCPY: u32 = 0xE29D_A0BF;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        b[0x100..0x106].copy_from_slice(b"abc\x00zz");
+        b[0x110..0x116].copy_from_slice(b"abcdef");
+        b[0x120] = 0;
+        let src_before = b[0x100..0x130].to_vec();
+        let mut run = |b: &mut [u8], dst: u32, src: u32, len: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = dst;
+            regs[1] = src;
+            regs[2] = len;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, STRNCPY, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{STRNCPY:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        assert_eq!(run(&mut b, 0x200, 0x100, 6), 0x200, "returns dst");
+        assert_eq!(&b[0x200..0x206], b"abc\x00\x00\x00", "short src zero-fills");
+        assert_eq!(b[0x1FF], 0xEE, "byte before dst untouched");
+        assert_eq!(b[0x206], 0xEE, "byte after len untouched");
+        assert_eq!(run(&mut b, 0x210, 0x110, 4), 0x210, "returns dst");
+        assert_eq!(&b[0x210..0x214], b"abcd", "long src truncated to len");
+        assert_eq!(b[0x214], 0xEE, "no terminator added past len");
+        assert_eq!(run(&mut b, 0x220, 0x110, 6), 0x220, "returns dst");
+        assert_eq!(&b[0x220..0x226], b"abcdef", "exact len copies all");
+        assert_eq!(b[0x226], 0xEE, "exact len adds no terminator");
+        assert_eq!(run(&mut b, 0x230, 0x120, 3), 0x230, "returns dst");
+        assert_eq!(&b[0x230..0x233], b"\x00\x00\x00", "empty src zero-fills");
+        assert_eq!(run(&mut b, 0x240, 0x100, 0), 0x240, "returns dst");
+        assert_eq!(&b[0x240..0x244], &[0xEE; 4], "zero len writes nothing");
+        assert_eq!(&b[0x100..0x130], &src_before[..], "src unchanged");
     }
 }
