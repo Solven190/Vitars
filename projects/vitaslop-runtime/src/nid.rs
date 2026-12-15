@@ -1752,6 +1752,8 @@ pub mod services {
     pub const JPEGENC_SET_COMPRESSION_RATIO: u32 = 0xB2B8_28EC;
     pub const JPEGENC_SET_VALID_REGION: u32 = 0x9511_F3BC;
     pub const JPEGENC_CSC: u32 = 0x824A_7D4F;
+    /// `sceJpegArmEncoderInit(context, width, height, format, out, size)`.
+    pub const JPEGENCARM_INIT: u32 = 0x8C23_875A;
     /// `sceJpegArmEncoderSetHeaderMode(context, mode)`: the ARM encoder's header mode.
     pub const JPEGENCARM_SET_HEADER_MODE: u32 = 0x6D24_A669;
     /// `sceJpegArmEncoderSetCompressionRatio(context, ratio)`: the ARM encoder's ratio.
@@ -3831,6 +3833,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::JPEGENC_SET_COMPRESSION_RATIO => "sceJpegEncoderSetCompressionRatio",
         sv::JPEGENC_SET_VALID_REGION => "sceJpegEncoderSetValidRegion",
         sv::JPEGENC_CSC => "sceJpegEncoderCsc",
+        sv::JPEGENCARM_INIT => "sceJpegArmEncoderInit",
         sv::JPEGENCARM_SET_HEADER_MODE => "sceJpegArmEncoderSetHeaderMode",
         sv::JPEGENCARM_SET_COMPRESSION_RATIO => "sceJpegArmEncoderSetCompressionRatio",
         sv::JPEGENC_ENCODE => "sceJpegEncoderEncode",

@@ -228,6 +228,64 @@ const SCE_JPEGENCARM_ERROR_INVALID_HEADER_MODE: i32 = 0x8065_0304u32 as i32;
 /// `SCE_JPEGENCARM_ERROR_INVALID_POINTER` (`psp2/jpegencarm.h`: 0x80650305).
 const SCE_JPEGENCARM_ERROR_INVALID_POINTER: i32 = 0x8065_0305u32 as i32;
 
+/// `SCE_JPEGENCARM_ERROR_IMAGE_SIZE` (`psp2/jpegencarm.h`: 0x80650300).
+const SCE_JPEGENCARM_ERROR_IMAGE_SIZE: i32 = 0x8065_0300u32 as i32;
+/// `SCE_JPEGENCARM_ERROR_INVALID_PIXELFORMAT` (`psp2/jpegencarm.h`: 0x80650303).
+const SCE_JPEGENCARM_ERROR_INVALID_PIXELFORMAT: i32 = 0x8065_0303u32 as i32;
+
+/// int sceJpegArmEncoderInit(SceJpegArmEncoderContext context,
+///     SceUInt16 inWidth, SceUInt16 inHeight,
+///     SceJpegArmEncoderPixelFormat pixelformat, void *outBuffer,
+///     SceSize outSize)
+///
+/// The ARM encoder's initializer. The published header names the
+/// pixel formats YCbCr420 8 and YCbCr422 9, with
+/// `SCE_JPEGENCARM_ERROR_INVALID_PIXELFORMAT` for a format outside
+/// them; width and height a multiple of 16 up to 65520 for
+/// YCbCr420 and a multiple of 8 up to 65528 for YCbCr422, with
+/// `SCE_JPEGENCARM_ERROR_IMAGE_SIZE` for dimensions the format
+/// does not support; a 4 byte aligned context and an 8 byte
+/// aligned output buffer, with
+/// `SCE_JPEGENCARM_ERROR_INVALID_POINTER` for a null or badly
+/// aligned pointer. The request is not recorded yet: no ARM
+/// encoder context or encode exists here, so nothing observable
+/// depends on it, and the output size is not checked because the
+/// sufficient size is not published.
+#[hostcall]
+pub(super) fn arm_init(
+    _ctx: &mut GuestCtx,
+    _st: &mut VitaState,
+    context: Ptr,
+    in_width: u32,
+    in_height: u32,
+    pixelformat: u32,
+    out_buffer: Ptr,
+    _out_size: u32,
+) -> i32 {
+    let (multiple, maximum) = match pixelformat {
+        8 => (16, 65520),
+        9 => (8, 65528),
+        _ => (0, 0),
+    };
+    if context.is_null() || !context.addr().is_multiple_of(4) {
+        SCE_JPEGENCARM_ERROR_INVALID_POINTER
+    } else if multiple == 0 {
+        SCE_JPEGENCARM_ERROR_INVALID_PIXELFORMAT
+    } else if in_width == 0
+        || in_height == 0
+        || in_width > maximum
+        || in_height > maximum
+        || !in_width.is_multiple_of(multiple)
+        || !in_height.is_multiple_of(multiple)
+    {
+        SCE_JPEGENCARM_ERROR_IMAGE_SIZE
+    } else if out_buffer.is_null() || !out_buffer.addr().is_multiple_of(8) {
+        SCE_JPEGENCARM_ERROR_INVALID_POINTER
+    } else {
+        0
+    }
+}
+
 /// int sceJpegArmEncoderSetHeaderMode(SceJpegArmEncoderContext context,
 ///     SceJpegArmEncoderHeaderMode mode)
 ///
@@ -941,5 +999,83 @@ mod tests {
             "badly aligned context"
         );
         assert!(bytes.iter().all(|&x| x == 0xEE), "guest memory untouched");
+    }
+
+    /// `sceJpegArmEncoderInit`, dispatched by its raw NID: the
+    /// published pixel formats and dimension rules succeed, a format
+    /// outside the enum is
+    /// `SCE_JPEGENCARM_ERROR_INVALID_PIXELFORMAT`, dimensions the
+    /// format does not support are `SCE_JPEGENCARM_ERROR_IMAGE_SIZE`,
+    /// and a null or badly aligned context or output buffer is
+    /// `SCE_JPEGENCARM_ERROR_INVALID_POINTER`, without writing guest
+    /// memory.
+    #[test]
+    fn arm_encoder_init_validates_format_dimensions_and_pointers() {
+        const ARM_INIT: u32 = 0x8C23_875A;
+        let mut bytes = vec![0xEEu8; 0x2000];
+        let mut st = VitaState::new(0, 0x2000, Box::new(DeterministicWorld::default()));
+        let image_size = 0x8065_0300u32 as i32;
+        let invalid_format = 0x8065_0303u32 as i32;
+        let invalid_pointer = 0x8065_0305u32 as i32;
+        assert_eq!(crate::nid::name(ARM_INIT), "sceJpegArmEncoderInit");
+        for (w, h, format) in [(640, 480, 8), (16, 16, 8), (640, 480, 9), (8, 8, 9)] {
+            assert_eq!(
+                call(
+                    &mut bytes,
+                    &mut st,
+                    ARM_INIT,
+                    &[CTX, w, h, format, 0x1000, 0x800]
+                ),
+                0,
+                "{w}x{h} format {format}"
+            );
+        }
+        for format in [0, 7, 10, u32::MAX] {
+            assert_eq!(
+                call(
+                    &mut bytes,
+                    &mut st,
+                    ARM_INIT,
+                    &[CTX, 640, 480, format, 0x1000, 0x800]
+                ),
+                invalid_format,
+                "format {format}"
+            );
+        }
+        for (w, h, format) in [
+            (8, 480, 8),
+            (640, 24, 8),
+            (0, 480, 8),
+            (640, 0, 9),
+            (12, 480, 9),
+        ] {
+            assert_eq!(
+                call(
+                    &mut bytes,
+                    &mut st,
+                    ARM_INIT,
+                    &[CTX, w, h, format, 0x1000, 0x800]
+                ),
+                image_size,
+                "{w}x{h} format {format}"
+            );
+        }
+        for (context, out) in [(0, 0x1000), (CTX + 2, 0x1000), (CTX, 0), (CTX, 0x1004)] {
+            assert_eq!(
+                call(
+                    &mut bytes,
+                    &mut st,
+                    ARM_INIT,
+                    &[context, 640, 480, 8, out, 0x800]
+                ),
+                invalid_pointer,
+                "context {context:#x} out {out:#x}"
+            );
+        }
+        assert!(
+            bytes[..0x1F00].iter().all(|&x| x == 0xEE)
+                && bytes[0x1F08..].iter().all(|&x| x == 0xEE),
+            "guest memory untouched outside the argument stack"
+        );
     }
 }
