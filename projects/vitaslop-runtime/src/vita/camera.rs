@@ -235,7 +235,7 @@ fn convert(
     src_w: u32,
     src_h: u32,
     rgba: &[u8],
-    reverse: bool,
+    reverse: i32,
 ) -> [Vec<u8>; 3] {
     let sizes = plane_sizes(format, w, h).unwrap_or([0; 3]);
     let mut planes = [
@@ -247,10 +247,17 @@ fn convert(
         if src_w == 0 || src_h == 0 {
             return [0, 0, 0, 255];
         }
-        let x = if reverse {
+        // `SceCameraReverse`: mirror (1) reverses the columns and flip
+        // (2) reverses the rows; mirror-plus-flip (3) does both.
+        let x = if reverse & 1 != 0 {
             w.saturating_sub(1).saturating_sub(x)
         } else {
             x
+        };
+        let y = if reverse & 2 != 0 {
+            h.saturating_sub(1).saturating_sub(y)
+        } else {
+            y
         };
         let sx = (u64::from(x) * u64::from(src_w) / u64::from(w.max(1))) as u32;
         let sy = (u64::from(y) * u64::from(src_h) / u64::from(h.max(1))) as u32;
@@ -335,7 +342,7 @@ fn read_inner(ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32, read: Ptr) ->
         frame.width,
         frame.height,
         &frame.rgba,
-        d.reverse != 0,
+        d.reverse,
     );
     for i in 0..3 {
         if d.buffers[i] != 0 && !planes[i].is_empty() {
@@ -388,7 +395,7 @@ fn set_value(st: &mut VitaState, devnum: u32, value: u32, slot: usize) -> i32 {
     }
     // Reverse is applied in `convert`. The remaining settings have no host
     // mapping here, so refuse them instead of storing a value nothing uses.
-    if slot != 0 || value > 1 {
+    if slot != 0 || value > 3 {
         return ERR_PARAM;
     }
     st.camera.devices[devnum as usize].reverse = value as i32;
@@ -400,6 +407,12 @@ fn set_value(st: &mut VitaState, devnum: u32, value: u32, slot: usize) -> i32 {
 pub(super) fn get_reverse(ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32, out: Ptr) -> i32 {
     get_value(ctx, st, devnum, out, 0)
 }
+/// int sceCameraSetReverse(int devnum, int mode)
+///
+/// Record the `SceCameraReverse` mode (off 0, mirror 1, flip 2 and
+/// mirror-plus-flip 3) [`convert`] applies to each frame. A mode
+/// outside the enum is `SCE_CAMERA_ERROR_PARAM` and keeps the
+/// previous mode.
 #[hostcall]
 pub(super) fn set_reverse(_ctx: &mut GuestCtx, st: &mut VitaState, devnum: u32, v: u32) -> i32 {
     set_value(st, devnum, v, 0)
@@ -456,8 +469,17 @@ mod tests {
 
     #[test]
     fn reverse_flips_horizontally() {
-        let planes = convert(5, 2, 1, 2, 1, &[1, 0, 0, 255, 2, 0, 0, 255], true);
+        let planes = convert(5, 2, 1, 2, 1, &[1, 0, 0, 255, 2, 0, 0, 255], 1);
         assert_eq!(planes[0], vec![2, 0, 0, 255, 1, 0, 0, 255]);
+    }
+
+    #[test]
+    fn reverse_flip_flips_vertically() {
+        let frame = [1, 0, 0, 255, 2, 0, 0, 255];
+        let planes = convert(5, 1, 2, 1, 2, &frame, 2);
+        assert_eq!(planes[0], vec![2, 0, 0, 255, 1, 0, 0, 255]);
+        let planes = convert(5, 1, 2, 1, 2, &frame, 0);
+        assert_eq!(planes[0], vec![1, 0, 0, 255, 2, 0, 0, 255]);
     }
 
     /// `sceCameraIsActive`, dispatched by its raw NID: a device outside
@@ -488,9 +510,62 @@ mod tests {
         assert_eq!(run(&mut st, 1), 0, "back inactive");
     }
 
+    /// `sceCameraSetReverse` / `sceCameraGetReverse`, dispatched by raw
+    /// NID: every `SceCameraReverse` mode (off 0, mirror 1, flip 2 and
+    /// mirror-plus-flip 3) is accepted and read back, while a mode
+    /// outside the enum is `SCE_CAMERA_ERROR_PARAM` and keeps the
+    /// previous mode.
+    #[test]
+    fn set_reverse_accepts_every_published_mode() {
+        use crate::host_calls::{GuestCtx, SliceMemory, VFP_ARG_COUNT, VitaState};
+        use crate::world::DeterministicWorld;
+        use crate::REG_COUNT;
+        const GET_REVERSE: u32 = 0x44F6_043F;
+        const SET_REVERSE: u32 = 0x1175_F477;
+        let mut st = VitaState::new(0, 64, Box::new(DeterministicWorld::default()));
+        st.camera.devices[0].open = true;
+        let mut bytes = vec![0u8; 64];
+        let run = |st: &mut VitaState, bytes: &mut [u8], nid: u32, arg: i32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = 0;
+            regs[1] = arg as u32;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(matches!(out, crate::SvcOutcome::Continue));
+            regs[0] as i32
+        };
+        for mode in 0..=3 {
+            assert_eq!(run(&mut st, &mut bytes, SET_REVERSE, mode), 0, "set {mode}");
+            assert_eq!(run(&mut st, &mut bytes, GET_REVERSE, 16), 0, "get {mode}");
+            assert_eq!(
+                u32::from_le_bytes(bytes[16..20].try_into().unwrap()),
+                mode as u32,
+                "read back {mode}"
+            );
+        }
+        assert_eq!(
+            run(&mut st, &mut bytes, SET_REVERSE, 4),
+            ERR_PARAM,
+            "mode 4"
+        );
+        assert_eq!(
+            run(&mut st, &mut bytes, SET_REVERSE, -1),
+            ERR_PARAM,
+            "mode -1"
+        );
+        assert_eq!(run(&mut st, &mut bytes, GET_REVERSE, 16), 0);
+        assert_eq!(
+            u32::from_le_bytes(bytes[16..20].try_into().unwrap()),
+            3,
+            "refused modes keep the previous mode"
+        );
+    }
+
     #[test]
     fn argb_conversion_swaps_channels() {
-        let planes = convert(4, 1, 1, 1, 1, &[10, 20, 30, 40], false);
+        let planes = convert(4, 1, 1, 1, 1, &[10, 20, 30, 40], 0);
         assert_eq!(planes[0], vec![30, 20, 10, 40]);
     }
 }
