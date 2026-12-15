@@ -1026,6 +1026,7 @@ fn dispatch_inner(
         dmac_nid::MEMSET => cont!(libkernel::dmac_memset(ctx, st)),
         lk_nid::CLIB_MEMCMP => cont!(libkernel::clib_memcmp(ctx, st)),
         lk_nid::CLIB_STRNLEN => cont!(libkernel::clib_strnlen(ctx, st)),
+        paf_nid::STRLEN => cont!(libkernel::paf_strlen(ctx, st)),
         lk_nid::CLIB_STRNCPY => cont!(libkernel::clib_strncpy(ctx, st)),
         paf_nid::STRNCPY => cont!(libkernel::clib_strncpy(ctx, st)),
         lk_nid::CLIB_STRNCMP => cont!(libkernel::clib_strncmp(ctx, st)),

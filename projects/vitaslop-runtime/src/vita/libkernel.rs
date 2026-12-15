@@ -1877,6 +1877,13 @@ pub(super) fn clib_strnlen(ctx: &mut GuestCtx, s: Ptr, maxlen: u32) -> u32 {
     bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len()) as u32
 }
 
+/// size_t sce_paf_strlen(const char *s)
+/// The number of bytes before the terminator; the terminator is not counted.
+#[hostcall]
+pub(super) fn paf_strlen(ctx: &mut GuestCtx, s: Ptr) -> u32 {
+    read_cstr_bytes(ctx, s.addr()).len() as u32
+}
+
 /// char *sceClibStrncpy(char *dst, const char *src, SceSize len)
 /// char *sce_paf_strncpy(char *dst, const char *src, SceSize len)
 /// Copies up to len bytes, zero-filling the remainder if src is shorter.
@@ -5644,6 +5651,60 @@ mod paf_strncasecmp_tests {
             run(&mut b, 0x1C0, 0x150, 1) > 0,
             "bytes compare as unsigned char"
         );
+        assert_eq!(b, before, "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod paf_strlen_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sce_paf_strlen`, dispatched by its raw NID: the
+    /// published declaration is the standard `strlen`
+    /// shape, so it answers the number of bytes before
+    /// the terminator, the terminator itself is not
+    /// counted, bytes past it are ignored, and nothing
+    /// is written.
+    #[test]
+    fn paf_strlen_counts_bytes_before_terminator() {
+        const STRLEN: u32 = 0xF5A2_AA0C;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        b[0x100] = 0;
+        b[0x110..0x112].copy_from_slice(b"a\x00");
+        b[0x120..0x126].copy_from_slice(b"hello\x00");
+        b[0x130..0x136].copy_from_slice(b"ab\x00xyz");
+        b[0x140..0x143].copy_from_slice(b"\xC0\xFF\x00");
+        b[0x150..0x158].copy_from_slice(b"a b\tc\nd\x00");
+        for i in 0..300 {
+            b[0x200 + i] = b'x';
+        }
+        b[0x200 + 300] = 0;
+        let before = b.clone();
+        let mut run = |b: &mut [u8], s: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = s;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, STRLEN, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{STRLEN:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        assert_eq!(run(&mut b, 0x100), 0, "empty string");
+        assert_eq!(run(&mut b, 0x110), 1, "one byte");
+        assert_eq!(run(&mut b, 0x120), 5, "hello");
+        assert_eq!(run(&mut b, 0x130), 2, "bytes past terminator ignored");
+        assert_eq!(run(&mut b, 0x140), 2, "high bytes count as bytes");
+        assert_eq!(run(&mut b, 0x150), 7, "spaces and controls count");
+        assert_eq!(run(&mut b, 0x200), 300, "longer string");
         assert_eq!(b, before, "nothing is written");
     }
 }
