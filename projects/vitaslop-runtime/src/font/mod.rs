@@ -290,6 +290,28 @@ impl FontLibrary {
         }
     }
 
+    /// `sceFontSetAltCharacterCode`: record the library's alternate
+    /// character code whole, as its `unsigned int` declaration gives
+    /// it, unlike the 16-bit ScePvf twin above.
+    pub fn set_font_alt_character_code(&mut self, lib: u32, char_code: u32) -> bool {
+        match self.libs.get_mut(&lib) {
+            Some(l) => {
+                l.alt_char = char_code;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The alternate character code recorded for `font`'s library, or
+    /// 0 when none was set or the font is not live.
+    pub fn alt_character_code(&self, font: u32) -> u32 {
+        match self.fonts.get(&font) {
+            Some(f) => self.libs.get(&f.lib).map_or(0, |l| l.alt_char),
+            None => 0,
+        }
+    }
+
     /// `scePvfPixelToPointH/V` / `sceFontPixelToPointH/V`: point = pixel * 72 / resolution. A missing lib or a
     /// non-positive resolution yields 0.
     pub fn pixel_to_point(&self, lib: u32, pixel: f32, vertical: bool) -> f32 {
@@ -594,6 +616,20 @@ mod tests {
         assert!(!f.set_char_size(1, 16.0, 16.0));
         let lib = f.new_lib();
         assert!(f.set_em(lib, 72.0) && f.set_resolution(lib, 72.0, 72.0));
+    }
+
+    #[test]
+    fn alt_character_code_is_recorded_per_library() {
+        let (mut f, _) = lib_with_counter();
+        let lib = f.new_lib();
+        let font = f.open_user_file(lib, b"anything").expect("open");
+        assert_eq!(f.alt_character_code(font), 0, "unset reads as zero");
+        assert!(f.set_font_alt_character_code(lib, 0x1234_5678));
+        assert_eq!(f.alt_character_code(font), 0x1234_5678, "full code kept");
+        assert!(!f.set_font_alt_character_code(lib + 999, '#' as u32));
+        assert_eq!(f.alt_character_code(font + 999), 0, "unknown font");
+        assert!(f.done_lib(lib));
+        assert_eq!(f.alt_character_code(font), 0, "destroyed library");
     }
 
     #[test]

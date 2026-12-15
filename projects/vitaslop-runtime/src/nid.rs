@@ -1130,6 +1130,7 @@ pub mod pgf {
     pub const PIXEL_TO_POINT_V: u32 = 0x7B45_E2D1;
     pub const POINT_TO_PIXEL_H: u32 = 0x39B9_AEFF;
     pub const POINT_TO_PIXEL_V: u32 = 0x03F1_0EC8;
+    pub const SET_ALT_CHARACTER_CODE: u32 = 0x8D5B_44DF;
 }
 
 /// `SceLibXml`: the C++ XML library (see [`crate::vita::sce_xml`]). Every name here is
@@ -3212,6 +3213,7 @@ pub fn name(func_nid: u32) -> &'static str {
         pgf::PIXEL_TO_POINT_V => "sceFontPixelToPointV",
         pgf::POINT_TO_PIXEL_H => "sceFontPointToPixelH",
         pgf::POINT_TO_PIXEL_V => "sceFontPointToPixelV",
+        pgf::SET_ALT_CHARACTER_CODE => "sceFontSetAltCharacterCode",
         audioin::OPEN_PORT => "sceAudioInOpenPort",
         audioin::OPEN_PORT_FOR_DIAG => "sceAudioInOpenPortForDiag",
         audioin::RELEASE_PORT => "sceAudioInReleasePort",

@@ -1342,6 +1342,7 @@ fn dispatch_inner(
         pgf_nid::PIXEL_TO_POINT_V => cont!(pgf::pixel_to_point_v(ctx, st)),
         pgf_nid::POINT_TO_PIXEL_H => cont!(pgf::point_to_pixel_h(ctx, st)),
         pgf_nid::POINT_TO_PIXEL_V => cont!(pgf::point_to_pixel_v(ctx, st)),
+        pgf_nid::SET_ALT_CHARACTER_CODE => cont!(pgf::set_alt_character_code(ctx, st)),
 
         // --- SceAudioIn: the microphone, muted. `Input` PARKS for the grain it
         // reports, so a capture loop runs at the input's rate instead of spinning.

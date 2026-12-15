@@ -52,7 +52,7 @@ fn report_substituted(ch: u32) {
             target: "vitaslop::cb",
             char_code = format_args!("{ch:#06x}"),
             "sceFont: the opened face has no glyph for this character, so the alt character \
-             ('?') was substituted - which is what the library does, but it means the text on \
+             was substituted - which is what the library does, but it means the text on \
              screen is not the text the title asked for"
         );
     });
@@ -68,7 +68,8 @@ fn resolve_char(st: &mut VitaState, font: u32, ch: u32) -> Option<u32> {
         Some(ch)
     } else {
         report_substituted(ch);
-        Some(DEFAULT_ALT_CHAR)
+        let alt = st.fonts.alt_character_code(font);
+        Some(if alt != 0 { alt } else { DEFAULT_ALT_CHAR })
     }
 }
 
@@ -113,6 +114,28 @@ pub(super) fn set_resolution(
     v_resolution: f32,
 ) -> i32 {
     if st.fonts.set_resolution(lib, h_resolution, v_resolution) {
+        0
+    } else {
+        SCE_FONT_ERROR_INVALID_LIBID
+    }
+}
+
+/// int sceFontSetAltCharacterCode(SceFontLibHandle libHandle,
+///     unsigned int charCode)
+///
+/// Record the alternate character code on the library, as
+/// [`set_resolution`] records its setting: the code is a plain
+/// `unsigned int`, so it is kept whole, unlike the 16-bit ScePvf
+/// twin. [`resolve_char`] substitutes it for a character the face
+/// has no glyph for. A library that was never created, or was
+/// already destroyed, is refused with
+/// `SCE_FONT_ERROR_INVALID_LIBID`, the code the published error
+/// enum gives a bad library id and the one the sibling library
+/// setters answer for the same case. Nothing is written to guest
+/// memory.
+#[hostcall]
+pub(super) fn set_alt_character_code(st: &mut VitaState, lib: u32, char_code: u32) -> i32 {
+    if st.fonts.set_font_alt_character_code(lib, char_code) {
         0
     } else {
         SCE_FONT_ERROR_INVALID_LIBID
@@ -676,5 +699,71 @@ mod unit_conversion_tests {
         assert_eq!(err(&b), SCE_FONT_ERROR_INVALID_LIBID as u32);
         let (_, v) = run(&mut b, 0x03F1_0EC8, [lib, 0], [16.0, 0.0]);
         assert_eq!(v, 8.0, "null error pointer");
+    }
+}
+
+#[cfg(test)]
+mod set_alt_character_code_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceFontSetAltCharacterCode`, dispatched by its raw NID: a live
+    /// library records the alternate character code and answers 0, an
+    /// unknown or destroyed library is refused with the published
+    /// lib-id error, and nothing is written to guest memory.
+    #[test]
+    fn font_set_alt_character_code_records_on_a_live_library() {
+        const NEW_LIB: u32 = 0x1055_ABA3;
+        const DONE_LIB: u32 = 0x07EE_1733;
+        const SET_ALT: u32 = 0x8D5B_44DF;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        let before = b.clone();
+        let mut run = |b: &mut [u8], nid: u32, arg0: u32, arg1: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = arg0;
+            regs[1] = arg1;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(out, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(
+            run(&mut b, SET_ALT, 0, '#' as u32),
+            SCE_FONT_ERROR_INVALID_LIBID,
+            "null library"
+        );
+        assert_eq!(
+            run(&mut b, SET_ALT, 0x9999, '#' as u32),
+            SCE_FONT_ERROR_INVALID_LIBID,
+            "unknown library"
+        );
+        let lib = run(&mut b, NEW_LIB, 0, 0) as u32;
+        assert_ne!(lib, 0, "new library handle");
+        assert_eq!(run(&mut b, SET_ALT, lib, '#' as u32), 0, "hash mark");
+        assert_eq!(run(&mut b, SET_ALT, lib, 0), 0, "zero code");
+        assert_eq!(
+            run(&mut b, SET_ALT, lib, 0x1234_5678),
+            0,
+            "code is an unsigned int"
+        );
+        assert_eq!(run(&mut b, DONE_LIB, lib, 0), 0, "destroy library");
+        assert_eq!(
+            run(&mut b, SET_ALT, lib, '#' as u32),
+            SCE_FONT_ERROR_INVALID_LIBID,
+            "destroyed library"
+        );
+        let lib2 = run(&mut b, NEW_LIB, 0, 0) as u32;
+        assert_ne!(lib2, 0, "second library handle");
+        assert_eq!(run(&mut b, SET_ALT, lib2, '@' as u32), 0, "second library");
+        assert_eq!(b, before, "guest memory unchanged");
     }
 }
