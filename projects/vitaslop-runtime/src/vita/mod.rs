@@ -1271,6 +1271,7 @@ fn dispatch_inner(
         sv_nid::POWER_GET_BATTERY_FULL_CAPACITY => cont!(services::power::power_query(ctx, st, 9)),
         sv_nid::POWER_SET_USING_WIRELESS => cont!(services::power::power_using_wireless(ctx, st, true)),
         sv_nid::POWER_GET_USING_WIRELESS => cont!(services::power::power_using_wireless(ctx, st, false)),
+        sv_nid::POWER_REQUEST_DISPLAY_ON => cont!(services::power::power_request_display_on(ctx, st)),
         sv_nid::POWER_GET_BUS_CLOCK => cont!(services::power::power_get_clock(ctx, st, 1)),
         sv_nid::POWER_GET_GPU_CLOCK => cont!(services::power::power_get_clock(ctx, st, 2)),
         sv_nid::POWER_GET_GPU_XBAR_CLOCK => cont!(services::power::power_get_clock(ctx, st, 3)),

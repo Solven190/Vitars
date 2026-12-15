@@ -98,6 +98,13 @@ pub(in crate::vita) fn power_using_wireless(ctx: &mut GuestCtx, st: &mut VitaSta
     }
 }
 
+/// int scePowerRequestDisplayOn(void): always 0, as published. The
+/// modelled display is the lit built-in panel, so the request is
+/// already satisfied and nothing changes.
+pub(in crate::vita) fn power_request_display_on(ctx: &mut GuestCtx, _st: &mut VitaState) {
+    ctx.ret(0);
+}
+
 #[cfg(test)]
 mod power_answer_tests {
     use super::*;
@@ -199,5 +206,35 @@ mod power_answer_tests {
         for nid in [0x28E1_2023, 0x483C_E86B, 0x94F5_A53F, 0xFD18_A0FF] {
             assert_eq!(run(&mut mem, nid), SCE_POWER_ERROR_DETECTING);
         }
+    }
+    #[test]
+    fn request_display_on_answers_zero_on_the_lit_panel() {
+        // scePowerRequestDisplayOn, dispatched by raw NID: the published
+        // header declares it always answers 0, and the modelled display
+        // is the lit built-in panel, so the request is already satisfied.
+        // It takes no argument and writes nothing.
+        let mut st = VitaState::new(
+            0,
+            0x400,
+            Box::new(crate::world::DeterministicWorld::default()),
+        );
+        let mut mem = vec![0xEEu8; 0x400];
+        let mut run = |mem: &mut [u8]| {
+            let mut regs = [0u32; 16];
+            regs[0] = 0xDEAD_BEEF;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
+            let mut slice = crate::host_calls::SliceMemory(mem);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
+            let outcome = super::super::super::dispatch(0, 0x3EA7_5C88, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, crate::SvcOutcome::Continue),
+                "scePowerRequestDisplayOn must dispatch, not stop the run"
+            );
+            ctx.regs[0] as i32
+        };
+        assert_eq!(run(&mut mem), 0);
+        assert_eq!(run(&mut mem), 0);
+        assert!(mem.iter().all(|&x| x == 0xEE));
     }
 }
