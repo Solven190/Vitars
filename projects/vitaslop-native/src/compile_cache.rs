@@ -13,8 +13,9 @@
 //! miss, never a misparse under the new spelling.
 //! `<name>` = `<build>-<settings>-<exec>`:
 //!   build     this executable's identity (its size and modified time) on desktop, so every
-//!             new build invalidates stored modules there; Android passes [`COMPAT_EPOCH`]
-//!             instead, so an app update reuses modules while the epoch is unchanged;
+//!             new build invalidates stored modules there; a host that cannot see its own
+//!             updates passes [`COMPAT_EPOCH`] instead, so an update reuses modules while
+//!             the epoch is unchanged;
 //!   settings  the transpiler's resolved emit settings (`codegen_fingerprint`), fuel included;
 //!   exec      which executable of the game this is (a title can chain-load another), plus the
 //!             code hash of a rePatch overlay replacing its executables when one is on.
@@ -25,10 +26,13 @@
 //!
 //! A cache that cannot be read or written is never an error: the boot transpiles as it always
 //! did, and the reason is logged.
+#[cfg(feature = "wasm")]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "wasm")]
 use vitaslop_transpiler::{DecodeGap, DecodeGapReason};
+#[cfg(feature = "wasm")]
 use wasmtime::{Engine, Module};
 
 /// Layout text format version. Bumped whenever a field's spelling changes,
@@ -36,16 +40,28 @@ use wasmtime::{Engine, Module};
 /// rather than a misparse. Version 2 carries decode gaps as
 /// `addr:raw:reason` triples; version 1 (no version line) carried bare
 /// addresses.
+#[cfg(feature = "wasm")]
 const LAYOUT_VERSION: u32 = 2;
 
 /// The cache's directory name inside a game directory. A walker of the game's files skips it.
 pub const DIR: &str = "vitaslop-transpiled";
 
-/// Android cache compatibility epoch. Bump in the same commit as any
-/// transpiler, linker, inline, layout or engine-config semantic change.
+/// Cache compatibility epoch for hosts that pass it as the build
+/// token. Bump in the same commit as any transpiler, linker, inline,
+/// layout or engine-config semantic change. The shipped Android build
+/// is Dynarmic-only and writes no cache; the constant stays for the
+/// Wasm-engine hosts and so an old cache directory keeps its name.
 pub const COMPAT_EPOCH: &str = "epoch54";
 
 /// Where one game's compiled modules live, and which of its executables is booting.
+///
+/// The type itself is unconditional - the boot path takes one on every
+/// engine build - but only the Wasm engine reads or writes entries. A
+/// Dynarmic-only build (the shipped Android APK) passes `None` and the
+/// fields are never read; [`DIR`] still names the directory a walker
+/// of the game's files must skip, because a cache written by an older
+/// Wasm-engine build may still be sitting there.
+#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
 pub struct CompileCache {
     dir: PathBuf,
     exec: String,
@@ -55,6 +71,7 @@ pub struct CompileCache {
 }
 
 /// One cache entry: a module name inside the game's cache directory.
+#[cfg(feature = "wasm")]
 pub struct Entry {
     dir: PathBuf,
     build: String,
@@ -63,6 +80,7 @@ pub struct Entry {
 }
 
 /// What a run needs from the transpile besides the compiled module itself.
+#[cfg(feature = "wasm")]
 pub struct Layout {
     pub funcs: Vec<u32>,
     pub mem_pages: u32,
@@ -86,6 +104,7 @@ fn fnv(bytes: &[u8]) -> u64 {
 /// [`fnv`] of a file's contents, read in chunks: a stored module is hundreds of
 /// megabytes, and holding it in a `Vec` just to hash it - then copying it again to
 /// deserialize - is memory the boot does not have to spend.
+#[cfg(feature = "wasm")]
 fn fnv_file(path: &Path) -> std::io::Result<u64> {
     let mut file = std::fs::File::open(path)?;
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -129,16 +148,19 @@ impl CompileCache {
     }
 
     /// The entry for a transpile under `fingerprint` (`vitaslop_transpiler::codegen_fingerprint`).
+    #[cfg(feature = "wasm")]
     pub fn entry(&self, fingerprint: &str) -> Entry {
         let name = format!("{}-{:016x}-{}", self.build, fnv(fingerprint.as_bytes()), self.exec);
         Entry { dir: self.dir.clone(), build: self.build.clone(), exec: self.exec.clone(), name }
     }
 }
 
+#[cfg(feature = "wasm")]
 fn hex_list(v: &[u32]) -> String {
     v.iter().map(|x| format!("{x:x}")).collect::<Vec<_>>().join(",")
 }
 
+#[cfg(feature = "wasm")]
 fn parse_list(s: &str) -> Option<Vec<u32>> {
     if s.is_empty() {
         return Some(Vec::new());
@@ -149,6 +171,7 @@ fn parse_list(s: &str) -> Option<Vec<u32>> {
 /// One gap as `addr:raw:reason`, all hex except the reason code. The
 /// unsupported-opcode name rides as its own hex field so no name can break
 /// the field separators.
+#[cfg(feature = "wasm")]
 fn gap_list(v: &[DecodeGap]) -> String {
     v.iter()
         .map(|g| {
@@ -168,6 +191,7 @@ fn gap_list(v: &[DecodeGap]) -> String {
         .join(",")
 }
 
+#[cfg(feature = "wasm")]
 fn parse_gap_list(s: &str) -> Option<Vec<DecodeGap>> {
     if s.is_empty() {
         return Some(Vec::new());
@@ -206,15 +230,18 @@ fn parse_gap_list(s: &str) -> Option<Vec<DecodeGap>> {
         .collect()
 }
 
+#[cfg(feature = "wasm")]
 fn opt(v: Option<u64>) -> String {
     v.map_or_else(|| "-".to_string(), |x| format!("{x:x}"))
 }
 
+#[cfg(feature = "wasm")]
 fn parse_opt(s: &str) -> Option<Option<u64>> {
     if s == "-" { Some(None) } else { u64::from_str_radix(s, 16).ok().map(Some) }
 }
 
 /// The layout text for `layout` paired with the module hash `cwasm`.
+#[cfg(feature = "wasm")]
 fn serialize_layout(layout: &Layout, cwasm: u64) -> String {
     format!(
         "layout_version={LAYOUT_VERSION}\nfuncs={}\nmem_pages={:x}\narm_word_off={}\nmirror_off={}\ndirty_off={}\nruntime_off={:x}\nstubbed={}\nstub_wasm_indices={}\ndecode_gaps={}\ncwasm={cwasm:016x}\n",
@@ -233,6 +260,7 @@ fn serialize_layout(layout: &Layout, cwasm: u64) -> String {
 /// Parse layout text. `None` on any missing/malformed field or a format
 /// version this build does not write - an older entry retranspiles instead
 /// of being read under the new spelling.
+#[cfg(feature = "wasm")]
 fn parse_layout(text: &str) -> Option<Layout> {
     let field = |key: &str| -> Option<&str> {
         text.lines().find_map(|l| l.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
@@ -253,6 +281,7 @@ fn parse_layout(text: &str) -> Option<Layout> {
     })
 }
 
+#[cfg(feature = "wasm")]
 impl Entry {
     fn path(&self, ext: &str) -> PathBuf {
         self.dir.join(format!("{}.{ext}", self.name))
@@ -340,6 +369,7 @@ impl Entry {
 
 /// Write `bytes` to `path` atomically: a temp file in the same directory, fsync,
 /// rename over the destination. A failed write leaves the old file in place.
+#[cfg(feature = "wasm")]
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
@@ -358,7 +388,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     result
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "wasm"))]
 mod tests {
     use super::*;
 

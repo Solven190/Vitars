@@ -22,11 +22,16 @@ workspace = true
 default = ["video", "aac"]
 video = ["vitaslop-platform/video"]
 aac = ["vitaslop-platform/aac"]
+# The shipped APK is Dynarmic-only: the native crate is taken with
+# default-features = false below, so this feature is not optional in
+# practice - without it the native crate has no engine and refuses
+# to compile. CI always builds with --features dynarmic.
 dynarmic = ["vitaslop-native/dynarmic"]
 
 [dependencies]
-vitaslop-native = { path = "../vitaslop-native" }
-vitaslop-transpiler = { path = "../vitaslop-transpiler" }
+# default-features = false drops the Wasm engine (transpiler,
+# wasmtime/Cranelift, rayon) from the APK; Dynarmic is the engine.
+vitaslop-native = { path = "../vitaslop-native", default-features = false }
 vitaslop-platform = { path = "../vitaslop-platform" }
 vitaslop-gpu = { path = "../vitaslop-gpu" }
 vitaslop-frontend = { path = "../vitaslop-frontend" }
@@ -44,9 +49,6 @@ serde_json = "1"
 # JNI bindings for the Kotlin bridge. Pinned to the release already in
 # Cargo.lock through the GPU stack.
 jni = "0.22"
-# Wasmtime parallel compilation pool. Pinned to the release already in
-# Cargo.lock through Wasmtime.
-rayon = "1.12"
 # Raw window/display handles for the surface. The types are platform
 # agnostic; only the Android handle variant is ever constructed (gfx.rs),
 # but the dependency stays unconditional so the crate also compiles on

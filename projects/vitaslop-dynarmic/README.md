@@ -1,9 +1,13 @@
 # vitaslop-dynarmic
 
-Dynarmic CPU backend for Vitars. Builds that compile it (the
-Android APK, via `--features dynarmic`) select it for retail boot
-by default; `VITASLOP_DYNARMIC=0` forces the Wasm/Cranelift
-backend, which also remains the construction-failure fallback.
+Dynarmic CPU backend for Vitars. Builds that compile it select it
+for retail boot by default. The Android APK (via
+`--features dynarmic`) ships it as the only engine - the native
+crate is taken without its default `wasm` feature, so
+wasmtime/Cranelift never reach the APK and a construction failure
+is a boot error. In a build carrying both engines,
+`VITASLOP_DYNARMIC=0` forces the Wasm/Cranelift backend, which
+also remains the construction-failure fallback there.
 
 ## Layout
 
@@ -67,7 +71,9 @@ cached, only `boost/` and `LICENSE_1_0.txt` extracted into
 `VITARS_BOOST_DIR`), `ANDROID_NDK_HOME` exported from the pinned NDK,
 and the SDK CMake put on `PATH` with its version verified. Clippy and
 the `cargo ndk --platform 29` build both pass `--features dynarmic`.
-`build.rs` takes the NDK API level from `VITARS_ANDROID_PLATFORM`
+CI also fails if any wasmtime/Cranelift symbol is defined in the
+native library, so the Dynarmic-only APK cannot silently regain
+the Wasm engine. `build.rs` takes the NDK API level from `VITARS_ANDROID_PLATFORM`
 (default `android-29`, matching minSdk), never from `ANDROID_PLATFORM`,
 which CI uses for the SDK platform and cargo-ndk for a bare API
 number. The CMake build uses `ANDROID_STL=c++_static` and `build.rs`

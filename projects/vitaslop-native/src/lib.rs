@@ -1,12 +1,16 @@
-//! Native host mechanisms shared by every non-browser host (desktop and, one
-//! day, mobile): the wasmtime-backed engine that runs the transpiler's WASM,
-//! and later the mmap image source and worker threads. Never compiled to
-//! wasm32, so no engine cfg gymnastics.
+//! Native host mechanisms shared by every non-browser host (desktop and
+//! Android): the retail boot path, the threaded scheduler over whichever
+//! CPU engine the build carries, and the render/save seams around them.
+//! Never compiled to wasm32.
 //!
-//! The core type is [`Vm`]: a transpiled module instantiated for host-driven
-//! execution - seed guest memory and registers, call exported guest functions
-//! by address, read state back. The browser host will mirror this shape over
-//! `WebAssembly`. [`run`]/[`run_arm`] are thin conformance-oriented wrappers.
+//! Two engines live behind Cargo features. `wasm` (the default) is the
+//! wasmtime-backed engine that runs the transpiler's WASM: `Vm`, a
+//! transpiled module instantiated for host-driven execution, plus the
+//! cooperative `Scheduler` and the parallel `smp` run. `dynarmic` is
+//! the Dynarmic backend the shipped Android build uses instead, with
+//! `wasm` off, so no wasmtime/Cranelift reaches the APK. A build with
+//! neither feature has no engine and refuses to compile (see
+//! `threaded`).
 
 pub use vitaslop_runtime::{
     CtrlFrame, DeterministicWorld, Flags, GuestMemory, ImportDispatch, Record, Replay, RunResult,
@@ -14,13 +18,55 @@ pub use vitaslop_runtime::{
     software_rasterizer,
 };
 
+#[cfg(feature = "wasm")]
 pub mod sched;
+#[cfg(feature = "wasm")]
 pub use sched::{FrameStop, Scheduler};
 
-/// Parallel guest threads on OS threads - see the module docs.
+/// Parallel guest threads on OS threads - see the module docs. The
+/// parallel run is a Wasm-engine shape (shared linear memory, one
+/// instance per thread); a Dynarmic-only build gets the stub below, so
+/// the boot path and the scheduler dispatch keep one spelling and
+/// `VITASLOP_SMP` is reported ignored instead of silently honoured.
+#[cfg(feature = "wasm")]
 pub mod smp;
+#[cfg(not(feature = "wasm"))]
+pub mod smp {
+    /// Whether this run asked for parallel guest threads. Always false
+    /// without the Wasm engine; asking is warned about rather than
+    /// silently dropped.
+    pub fn enabled() -> bool {
+        if vitaslop_runtime::knobs::flag("VITASLOP_SMP") {
+            tracing::warn!(
+                target: "vitaslop::status",
+                "VITASLOP_SMP is set but this build has no Wasm engine; Dynarmic runs the deterministic baton and SMP is ignored"
+            );
+        }
+        false
+    }
+
+    /// The presenter's late-present handle. Never handed out without
+    /// the parallel engine; the type exists so the scheduler dispatch
+    /// keeps one signature across engine builds.
+    pub struct LatePresent {
+        _private: (),
+    }
+
+    impl LatePresent {
+        pub fn begin(&self) {}
+        pub fn end(&self) {}
+    }
+
+    /// Whether presents overlap the next frame's build. Never without
+    /// the parallel engine.
+    pub fn overlap() -> bool {
+        false
+    }
+}
 pub mod threaded;
-pub use threaded::{RunReport, ThreadSpawn, ThreadedScheduler, dump_block_hist};
+pub use threaded::{RunReport, ThreadSpawn, ThreadedScheduler};
+#[cfg(feature = "wasm")]
+pub use threaded::dump_block_hist;
 
 /// The desktop's cache of compiled guest modules, beside each game - see its module docs.
 pub mod compile_cache;
@@ -35,8 +81,14 @@ pub mod watchdog;
 pub mod perf;
 
 /// Code found at run time, translated on a dispatch miss - see the module docs.
+#[cfg(feature = "wasm")]
 pub mod runtime_code;
-pub use runtime_code::{RuntimeCode, RuntimeStats};
+#[cfg(feature = "wasm")]
+pub use runtime_code::RuntimeCode;
+/// What a run has translated at run time. The record itself is the
+/// runtime's; a Dynarmic run translates nothing this way and reports
+/// the default.
+pub use vitaslop_runtime::runtime_code::RuntimeStats;
 
 /// The disk backend for the guest's own saved state. The browser's is OPFS; both go
 /// through `vitaslop_runtime::gamedata`, which is the only thing that decides what a save
@@ -47,8 +99,11 @@ pub use gamedata_disk::SaveStore;
 pub mod boot;
 pub use boot::{BootContent, boot_retail, boot_retail_exec, boot_retail_exec_content};
 
+#[cfg(feature = "wasm")]
 pub use vitaslop_transpiler::abi;
+#[cfg(feature = "wasm")]
 use vitaslop_transpiler::{self as transpiler};
+#[cfg(feature = "wasm")]
 use wasmtime::{Caller, Config, Engine, Instance, Linker, Module, Store, Val};
 
 /// A host `svc`/`import` handler: given the call selector (the `svc` imm or the
@@ -57,6 +112,7 @@ use wasmtime::{Caller, Config, Engine, Instance, Linker, Module, Store, Val};
 /// image `base`, and the output sink, service the call and say whether to
 /// continue or halt. Any register the handler changes is written back to the
 /// guest register file after it returns.
+#[cfg(feature = "wasm")]
 pub type SvcHandler = fn(
     selector: u32,
     regs: &mut [u32; abi::REG_COUNT],
@@ -68,6 +124,7 @@ pub type SvcHandler = fn(
 /// The host ABI a run uses. Injected by the caller so the engine carries no
 /// syscall convention of its own: the arm conformance harness passes a Linux
 /// one, Vita will pass a NID-based one.
+#[cfg(feature = "wasm")]
 pub struct HostAbi<'a> {
     /// Syscall numbers (guest r7) that do not return, so the transpiler can end
     /// decoding at a `svc` with a statically-known one of them.
@@ -78,6 +135,7 @@ pub struct HostAbi<'a> {
     pub import: SvcHandler,
 }
 
+#[cfg(feature = "wasm")]
 fn noop_handler(
     _selector: u32,
     _regs: &mut [u32; abi::REG_COUNT],
@@ -88,6 +146,7 @@ fn noop_handler(
     SvcOutcome::Continue
 }
 
+#[cfg(feature = "wasm")]
 impl Default for HostAbi<'_> {
     fn default() -> Self {
         HostAbi {
@@ -100,12 +159,14 @@ impl Default for HostAbi<'_> {
 
 /// Default guest memory provisioned for a run (image + stack + heap), in bytes
 /// from `base`.
+#[cfg(feature = "wasm")]
 pub const DEFAULT_MEM_BYTES: u32 = 64 * 1024 * 1024;
 
 /// Host state threaded through a run: captured output, the exit flag, and an
 /// optional stateful Vita import environment. When `import_env` is set, the
 /// `env.import` trap routes to it (the Vita NID path); otherwise it falls back to
 /// the fn-pointer handler in `HostAbi` (the ARM/Linux conformance path).
+#[cfg(feature = "wasm")]
 struct Host {
     output: Vec<u8>,
     halted: bool,
@@ -120,6 +181,7 @@ struct Host {
     runtime: Option<(std::sync::Arc<RuntimeCode>, Linker<Host>)>,
 }
 
+#[cfg(feature = "wasm")]
 impl Host {
     fn new(base: u32, import_fn: SvcHandler) -> Host {
         Host {
@@ -134,23 +196,29 @@ impl Host {
     }
 }
 
-/// Errors running a program end to end.
+/// Errors standing a run up. `Wasm` carries the engine's own message;
+/// on a Dynarmic-only build it is also how a construction failure is
+/// reported, there being no second engine to fall back to.
 #[derive(Debug)]
 pub enum RunError {
+    #[cfg(feature = "wasm")]
     Transpile(transpiler::Error),
     Wasm(String),
 }
 
+#[cfg(feature = "wasm")]
 impl From<transpiler::Error> for RunError {
     fn from(e: transpiler::Error) -> Self {
         RunError::Transpile(e)
     }
 }
+#[cfg(feature = "wasm")]
 impl From<wasmtime::Error> for RunError {
     fn from(e: wasmtime::Error) -> Self {
         RunError::Wasm(e.to_string())
     }
 }
+#[cfg(feature = "wasm")]
 impl From<wasmtime::MemoryAccessError> for RunError {
     fn from(e: wasmtime::MemoryAccessError) -> Self {
         RunError::Wasm(e.to_string())
@@ -159,22 +227,27 @@ impl From<wasmtime::MemoryAccessError> for RunError {
 
 /// A sentinel error a host handler returns to unwind the wasm stack on `exit`.
 #[derive(Debug)]
+#[cfg(feature = "wasm")]
 struct HaltUnwind;
+#[cfg(feature = "wasm")]
 impl std::fmt::Display for HaltUnwind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "guest halted")
     }
 }
+#[cfg(feature = "wasm")]
 impl std::error::Error for HaltUnwind {}
 
 /// The error the `dispatch_miss` host trap returns when an indirect call resolves to
 /// no translated function. Carries the faulting target and its caller so the trap
 /// message pinpoints the unmapped `blx`/`bx` target instead of a bare `unreachable`.
 #[derive(Debug)]
+#[cfg(feature = "wasm")]
 struct DispatchMiss {
     target: u32,
     caller: u32,
 }
+#[cfg(feature = "wasm")]
 impl std::fmt::Display for DispatchMiss {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -184,9 +257,11 @@ impl std::fmt::Display for DispatchMiss {
         )
     }
 }
+#[cfg(feature = "wasm")]
 impl std::error::Error for DispatchMiss {}
 
 /// A transpiled module, instantiated and ready for host-driven execution.
+#[cfg(feature = "wasm")]
 pub struct Vm {
     store: Store<Host>,
     instance: Instance,
@@ -201,6 +276,7 @@ pub struct Vm {
 
 /// The result of a fuel-bounded guest call ([`Vm::call_bounded`]).
 #[derive(Debug, PartialEq, Eq)]
+#[cfg(feature = "wasm")]
 pub enum CallOutcome {
     /// The function returned (or a host handler cleanly halted the run).
     Returned,
@@ -210,6 +286,7 @@ pub enum CallOutcome {
     Trap(String),
 }
 
+#[cfg(feature = "wasm")]
 impl Vm {
     /// Transpile `code` (loaded at `base`) and instantiate it under `host_abi`.
     /// The image is seeded into guest memory (rebased) and sp is set to the top
@@ -611,6 +688,7 @@ impl Vm {
 }
 
 /// Bind a host handler (`svc` or `import`) as the named import.
+#[cfg(feature = "wasm")]
 fn bind_host(
     linker: &mut Linker<Host>,
     name: &'static str,
@@ -654,6 +732,7 @@ fn bind_host(
 
 /// Bind the `env.import` NID trap. Routes to the stateful import environment if
 /// one is attached, else to the fn-pointer fallback in `Host`.
+#[cfg(feature = "wasm")]
 fn bind_import(linker: &mut Linker<Host>) -> Result<(), RunError> {
     linker.func_wrap(
         abi::IMPORT_MODULE,
@@ -731,6 +810,7 @@ fn bind_import(linker: &mut Linker<Host>) -> Result<(), RunError> {
 /// unmapped `blx`/`bx` target is a one-line report instead of an opaque
 /// `unreachable`. (A future lazy-discovery path could compile the target and resume
 /// here instead of trapping.)
+#[cfg(feature = "wasm")]
 fn bind_dispatch_miss(linker: &mut Linker<Host>) -> Result<(), RunError> {
     linker.func_wrap(
         abi::IMPORT_MODULE,
@@ -760,6 +840,7 @@ fn bind_dispatch_miss(linker: &mut Linker<Host>) -> Result<(), RunError> {
 
 /// The runtime-code record for a `Vm` over the module `artifact` made from `program` on this
 /// thread - so under this thread's emit settings, which are taken here.
+#[cfg(feature = "wasm")]
 fn runtime_code(
     engine: &Engine,
     program: &transpiler::Program,
@@ -776,6 +857,7 @@ fn runtime_code(
 
 /// Run the guest call the last dispatch of `selector` asked for, then dispatch it again -
 /// the run-to-completion twin of the threaded engine's `run_guest_call`.
+#[cfg(feature = "wasm")]
 fn run_guest_call(
     caller: &mut Caller<'_, Host>,
     selector: u32,
@@ -863,6 +945,7 @@ fn run_guest_call(
 }
 
 /// Run every pending guest re-entry the last import call raised.
+#[cfg(feature = "wasm")]
 fn run_reentries(caller: &mut Caller<'_, Host>) {
     while let Some(re) = caller
         .data_mut()
@@ -914,6 +997,7 @@ fn run_reentries(caller: &mut Caller<'_, Host>) {
     }
 }
 
+#[cfg(feature = "wasm")]
 fn read_reg(caller: &mut Caller<'_, Host>, i: usize) -> u32 {
     caller
         .get_export(&abi::reg_export(i))
@@ -924,6 +1008,7 @@ fn read_reg(caller: &mut Caller<'_, Host>, i: usize) -> u32 {
         .expect("register global is i32") as u32
 }
 
+#[cfg(feature = "wasm")]
 fn write_reg(caller: &mut Caller<'_, Host>, i: usize, v: u32) {
     caller
         .get_export(&abi::reg_export(i))
@@ -933,6 +1018,7 @@ fn write_reg(caller: &mut Caller<'_, Host>, i: usize, v: u32) {
         .expect("register global is mutable i32");
 }
 
+#[cfg(feature = "wasm")]
 fn read_vfp(caller: &mut Caller<'_, Host>, i: usize) -> u32 {
     caller
         .get_export(&abi::vfp_s_export(i as u8))
@@ -943,6 +1029,7 @@ fn read_vfp(caller: &mut Caller<'_, Host>, i: usize) -> u32 {
         .expect("vfp global is i32") as u32
 }
 
+#[cfg(feature = "wasm")]
 fn write_vfp(caller: &mut Caller<'_, Host>, i: usize, v: u32) {
     caller
         .get_export(&abi::vfp_s_export(i as u8))
@@ -954,6 +1041,7 @@ fn write_vfp(caller: &mut Caller<'_, Host>, i: usize, v: u32) {
 
 /// Transpile an ARM code image, run it from `entry`, and return the final
 /// register file, flags, and output. Seeds `(index, value)` registers.
+#[cfg(feature = "wasm")]
 pub fn run_arm(
     code: &[u8],
     base: u32,
@@ -966,6 +1054,7 @@ pub fn run_arm(
 
 /// The general conformance driver: `thumb` selects decode mode, `externs` wires
 /// NID import stubs.
+#[cfg(feature = "wasm")]
 pub fn run(
     code: &[u8],
     base: u32,
@@ -1000,7 +1089,7 @@ pub fn run(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "wasm"))]
 mod switch_tests {
     use super::{HostAbi, run};
 

@@ -4168,7 +4168,6 @@ dependencies = [
  "libc",
  "pollster 1.0.1",
  "raw-window-handle",
- "rayon",
  "serde_json",
  "tracing",
  "tracing-subscriber",
@@ -4178,7 +4177,6 @@ dependencies = [
  "vitaslop-native",
  "vitaslop-platform",
  "vitaslop-runtime",
- "vitaslop-transpiler",
  "wgpu",
 ]
 

@@ -174,7 +174,8 @@ jobs:
             build --release -p vitaslop-android --locked --features dynarmic
 
       # The APK is only correct if the Dynarmic shim actually linked
-      # in, the static STL left no libc++_shared.so dependency (it is
+      # in, no wasmtime/Cranelift symbol did (Dynarmic-only), the
+      # static STL left no libc++_shared.so dependency (it is
       # not packaged, so the library would fail to load), and every
       # LOAD segment is 16 KiB aligned for 16 KiB page devices.
       - name: Verify native library
@@ -185,8 +186,16 @@ jobs:
           NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           # Plain nm, not -D: the shim symbol is local (hidden
           # visibility), so it never appears in the dynamic table.
-          "$NDK_BIN/llvm-nm" --defined-only "$lib" \
-            | grep -w vitars_dynarmic_create
+          symbols="$("$NDK_BIN/llvm-nm" --defined-only "$lib")"
+          printf '%s\n' "$symbols" | grep -w vitars_dynarmic_create
+          # The shipped APK is Dynarmic-only: the Wasm engine
+          # (wasmtime/Cranelift) must not be linked in. Fail if any
+          # defined symbol names it, so a feature-unification or
+          # dependency change cannot silently bring it back.
+          if printf '%s\n' "$symbols" | grep -qiE 'wasmtime|cranelift'; then
+            echo "wasmtime/Cranelift symbols in $lib: the Wasm engine leaked into the Dynarmic-only APK" >&2
+            exit 1
+          fi
           needed="$("$NDK_BIN/llvm-readelf" -d "$lib" | grep NEEDED || true)"
           echo "$needed"
           if echo "$needed" | grep -q 'libc++_shared'; then

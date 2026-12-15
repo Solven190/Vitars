@@ -1,6 +1,14 @@
-//! The preemptive cooperative scheduler: many guest threads, each its own
-//! wasmtime instance on its own fiber, all sharing one guest address space, run
-//! one-at-a-time on a single OS thread and switched at their blocking points.
+//! The preemptive cooperative scheduler: many guest threads sharing one
+//! guest address space, run one-at-a-time on a single OS thread and
+//! switched at their blocking points. [`ThreadedScheduler`] dispatches
+//! over whichever CPU engine the build carries: the Wasm engine
+//! (`wasm` feature, the default - each guest thread its own wasmtime
+//! instance on its own fiber), the Dynarmic engine (`dynarmic`
+//! feature), or both, in which case Dynarmic is the retail default and
+//! the Wasm engine is the fallback. The shipped Android build carries
+//! Dynarmic only. A build with neither engine does not compile - the
+//! `compile_error!` below says so rather than leaving an empty
+//! scheduler that fails at boot.
 //!
 //! # Why one instance per thread
 //! The transpiler keeps the ARM register file in wasm **globals** (see
@@ -44,21 +52,37 @@
 //! are side channels the host and scheduler agree on through
 //! [`ImportDispatch::take_spawns`] / [`take_wakes`](ImportDispatch::take_wakes).
 
+#[cfg(feature = "wasm")]
 use std::future::Future;
+#[cfg(feature = "wasm")]
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "wasm")]
 use std::task::{Context, Poll, Waker};
 
+#[cfg(feature = "wasm")]
 use vitaslop_runtime::fault::TrapSlot;
+use vitaslop_runtime::sched::Scheduler;
+#[cfg(feature = "wasm")]
 use vitaslop_runtime::sched::{
-    FiberEnd, GuestEngine, GuestThread, Scheduler, Stop, ThreadHandle, ThreadStep,
+    FiberEnd, GuestEngine, GuestThread, Stop, ThreadHandle, ThreadStep,
 };
-use vitaslop_runtime::{ImportDispatch, Reentry, SvcOutcome, VFP_ARG_COUNT};
+use vitaslop_runtime::ImportDispatch;
+#[cfg(feature = "wasm")]
+use vitaslop_runtime::{Reentry, SvcOutcome, VFP_ARG_COUNT};
+#[cfg(feature = "wasm")]
 use vitaslop_transpiler::abi;
+#[cfg(feature = "wasm")]
 use vitaslop_transpiler::{self as transpiler};
+#[cfg(feature = "wasm")]
 use wasmtime::{Caller, Config, Engine, Instance, InstancePre, Linker, Module, SharedMemory, Store, Val};
 
 use crate::RunError;
+
+#[cfg(not(any(feature = "wasm", feature = "dynarmic")))]
+compile_error!(
+    "vitaslop-native has no CPU engine: enable the `wasm` feature (the default) or the `dynarmic` feature"
+);
 
 /// The scheduler verdict is shared policy; re-export it so `vitaslop_native`'s public
 /// path (`threaded::RunReport`) is unchanged.
@@ -74,6 +98,7 @@ pub use vitaslop_runtime::sched::RunReport;
 /// guest work against. Two engines that preempt at different intervals may still keep the
 /// same clock - the charge is per unit of fuel - but the clock's calibration is stated
 /// against this one, so it must not drift from it silently.
+#[cfg(any(feature = "wasm", test))]
 const DEFAULT_QUANTUM_FUEL: u64 = vitaslop_runtime::host_calls::QUANTUM_FUEL;
 
 /// Headroom reserved above the main thread's initial stack pointer, below the top
@@ -95,6 +120,7 @@ fn main_stack_top(base: u32, mem_bytes: u32) -> u32 {
 /// fiber, hence inside its store) out to the [`WasmtimeThread::resume`] that polled
 /// it, which cannot otherwise see into the borrowed store. Only the [`Stop`] reason
 /// needs to cross; exit codes and halt/exit kinds ride the fiber's own return value.
+#[cfg(feature = "wasm")]
 struct Signal {
     stop: Stop,
     /// Engine fuel this thread has burned in total, as of the last moment anything could
@@ -130,6 +156,7 @@ struct Signal {
 /// The scheduler's per-thread store data: the shared host, this thread's id, the
 /// shared memory (so a host call can view guest memory), the image base, and the
 /// flags the host-call closure raises for the fiber's return value.
+#[cfg(feature = "wasm")]
 struct ThreadData<H: ImportDispatch + Send + 'static> {
     host: Arc<Mutex<H>>,
     thid: i32,
@@ -182,15 +209,19 @@ struct ThreadData<H: ImportDispatch + Send + 'static> {
 }
 
 /// Compile stack size.
+#[cfg(feature = "wasm")]
 const COMPILE_STACK: usize = 256 * 1024 * 1024;
 
 /// Wasm size above which retail compilation is serial.
+#[cfg(feature = "wasm")]
 const SERIAL_COMPILE_WASM_BYTES: usize = 160 * 1024 * 1024;
 
+#[cfg(feature = "wasm")]
 fn serial_compile(wasm_len: usize) -> bool {
     wasm_len > SERIAL_COMPILE_WASM_BYTES
 }
 
+#[cfg(feature = "wasm")]
 fn retail_engine(explicit_bounds: bool, parallel_compilation: bool) -> Result<Engine, RunError> {
     let mut cfg = Config::new();
     cfg.wasm_threads(true);
@@ -205,6 +236,7 @@ fn retail_engine(explicit_bounds: bool, parallel_compilation: bool) -> Result<En
 
 /// Compile on a large-stack thread. Wasmtime validates while compiling, so a
 /// standalone validation pass runs only on failure, for its precise error.
+#[cfg(feature = "wasm")]
 fn compile_module(engine: &Engine, wasm: Vec<u8>) -> Result<Module, RunError> {
     let engine = engine.clone();
     let handle = std::thread::Builder::new()
@@ -239,6 +271,7 @@ fn compile_module(engine: &Engine, wasm: Vec<u8>) -> Result<Module, RunError> {
 /// do, and the process aborts on the assertion instead of reporting the trap. Explicit
 /// checks make the same access a named trap the run can end on, at the compile cost
 /// above; the opt-in is for runs that need that attribution and can afford it.
+#[cfg(feature = "wasm")]
 fn explicit_bounds() -> bool {
     // Through the knobs table, not the environment directly: Android has no environment
     // to set, so a direct read would make the opt-in unreachable there.
@@ -248,6 +281,7 @@ fn explicit_bounds() -> bool {
 }
 
 /// A run's runtime-code record and the linker its side modules take their host functions from.
+#[cfg(feature = "wasm")]
 pub(crate) struct RuntimeLink<H: ImportDispatch + Send + 'static> {
     code: Arc<crate::RuntimeCode>,
     linker: Linker<ThreadData<H>>,
@@ -255,6 +289,7 @@ pub(crate) struct RuntimeLink<H: ImportDispatch + Send + 'static> {
 
 /// What a thread's host-call closure needs on a parallel run - the native form of the
 /// browser's `SmpHooks` (`vitaslop-web/src/browser_sched.rs`).
+#[cfg(feature = "wasm")]
 pub(crate) struct SmpThread {
     /// The worker this thread is bound to for life (`crate::smp`): it never moves.
     worker: usize,
@@ -278,6 +313,7 @@ pub(crate) struct SmpThread {
     elide: wasmtime::Global,
 }
 
+#[cfg(feature = "wasm")]
 impl SmpThread {
     fn preempt_requested(&self) -> bool {
         // SAFETY: an aligned i32 inside the shared memory's reserved mirror page, which lives
@@ -287,6 +323,7 @@ impl SmpThread {
 }
 
 /// Apply a resume's per-thread words to this instance - see [`SmpThread::words`].
+#[cfg(feature = "wasm")]
 fn apply_smp_words(mut store: impl wasmtime::AsContextMut, s: &SmpThreadGlobals) {
     use std::sync::atomic::Ordering::Relaxed;
     let _ = s.cur_thread.set(&mut store, Val::I32(s.words[0].load(Relaxed) as i32));
@@ -296,6 +333,7 @@ fn apply_smp_words(mut store: impl wasmtime::AsContextMut, s: &SmpThreadGlobals)
 
 /// The handles [`apply_smp_words`] needs, cloned out of [`SmpThread`] so they can be used while
 /// the store is mutably borrowed.
+#[cfg(feature = "wasm")]
 struct SmpThreadGlobals {
     words: Arc<[std::sync::atomic::AtomicU32; 2]>,
     cur_thread: wasmtime::Global,
@@ -303,6 +341,7 @@ struct SmpThreadGlobals {
     elide: wasmtime::Global,
 }
 
+#[cfg(feature = "wasm")]
 impl SmpThread {
     fn globals(&self) -> SmpThreadGlobals {
         SmpThreadGlobals {
@@ -318,6 +357,7 @@ impl SmpThread {
 /// that worker's PREEMPT word as a LAYOUT offset (what the module's back-edge check loads) and
 /// as a linear address (what the host-call closure reads), the runnable counts, and the
 /// per-thread words the inline forms read (`InlineOp::ThreadWord`) - constant for a thread.
+#[cfg(feature = "wasm")]
 pub(crate) struct SmpSpawn {
     pub(crate) worker: usize,
     pub(crate) preempt_off: u32,
@@ -340,11 +380,13 @@ pub(crate) struct SmpSpawn {
 ///
 /// Diagnostic paths (the function tracer, register dumps) still resolve by name: they
 /// run at most thousands of times and the name is what they are reporting.
+#[cfg(feature = "wasm")]
 struct GuestGlobals {
     regs: [wasmtime::Global; abi::REG_COUNT],
     vfp: [wasmtime::Global; VFP_ARG_COUNT],
 }
 
+#[cfg(feature = "wasm")]
 impl GuestGlobals {
     /// Resolve every register and VFP-argument global of `instance`. The transpiler
     /// always emits the full register file and `s0..s31`, so a missing export is a
@@ -369,6 +411,7 @@ impl GuestGlobals {
 /// `call_async`) that owns its store and suspends at each switch point. This is the
 /// wasmtime implementation of the engine-agnostic [`GuestThread`]; the shared
 /// [`Scheduler`] drives it.
+#[cfg(feature = "wasm")]
 pub struct WasmtimeThread {
     thid: i32,
     /// The in-flight guest call; owns its store, suspends at each switch point.
@@ -386,6 +429,7 @@ pub struct WasmtimeThread {
     fuel_interval: u32,
 }
 
+#[cfg(feature = "wasm")]
 impl ThreadHandle for WasmtimeThread {
     fn thid(&self) -> i32 {
         self.thid
@@ -451,6 +495,7 @@ impl ThreadHandle for WasmtimeThread {
     }
 }
 
+#[cfg(feature = "wasm")]
 impl GuestThread for WasmtimeThread {
     fn resume(&mut self) -> ThreadStep {
         // Poll the fiber once: it runs until its next `.await` (a switch point) or
@@ -492,6 +537,7 @@ impl GuestThread for WasmtimeThread {
 /// The wasmtime execution engine: the transpiled module, the one shared memory every
 /// thread instance imports, the shared host, and the knobs to stand up a new thread.
 /// This is the wasmtime implementation of the engine-agnostic [`GuestEngine`].
+#[cfg(feature = "wasm")]
 pub struct WasmtimeEngine<H: ImportDispatch + Send + 'static> {
     engine: Engine,
     /// The raw module. Never read: every instantiation goes through the PRE-INSTANTIATED form
@@ -536,6 +582,7 @@ pub struct WasmtimeEngine<H: ImportDispatch + Send + 'static> {
     runtime: Option<Arc<RuntimeLink<H>>>,
 }
 
+#[cfg(feature = "wasm")]
 impl<H: ImportDispatch + Send + 'static> WasmtimeEngine<H> {
     /// What this run has translated at run time.
     pub fn runtime_stats(&self) -> crate::RuntimeStats {
@@ -544,6 +591,7 @@ impl<H: ImportDispatch + Send + 'static> WasmtimeEngine<H> {
 }
 
 
+#[cfg(feature = "wasm")]
 impl<H: ImportDispatch + Send + 'static> GuestEngine for WasmtimeEngine<H> {
     type Thread = WasmtimeThread;
 
@@ -616,20 +664,24 @@ impl<H: ImportDispatch + Send + 'static> GuestEngine for WasmtimeEngine<H> {
 /// (the qemu-diff snapshot and register trace) that live in this file rather than in
 /// emitted code. True from the start when no frame gate was requested, so an
 /// ungated run behaves exactly as before.
+#[cfg(feature = "wasm")]
 static DIAG_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The frame the run has reached, stamped by [`WasmtimeEngine::on_frame`]. Read by the
 /// host-side diagnostics so every line they print carries a frame number: a block trace
 /// that says only "this happened" cannot be lined up with a crash frame, a playbook cue or
 /// another instrument's output, which is most of what such a trace is for.
+#[cfg(feature = "wasm")]
 static CURRENT_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The frame the run has reached (0 before the first flip).
+#[cfg(feature = "wasm")]
 pub fn current_frame() -> u64 {
     CURRENT_FRAME.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Are the frame-gated diagnostics live yet?
+#[cfg(feature = "wasm")]
 fn diag_armed() -> bool {
     transpiler::arm_at_frame().is_none()
         || DIAG_ARMED.load(std::sync::atomic::Ordering::Relaxed)
@@ -646,6 +698,7 @@ pub struct ThreadedScheduler<H: ImportDispatch + Send + 'static> {
 
 /// How a linked title's main thread starts: every `module_start` in load order then the eboot's
 /// entry, its launch arguments, its stack, and the priority its `SceProcessParam` asks for.
+#[cfg(feature = "wasm")]
 struct MainBirth {
     entries: Vec<u32>,
     args: [u32; 4],
@@ -656,15 +709,19 @@ struct MainBirth {
 /// One guest thread at a time (deterministic - every scripted run, capsule and test), or several at
 /// once on OS threads (`crate::smp`, `VITASLOP_SMP`).
 enum Inner<H: ImportDispatch + Send + 'static> {
+    #[cfg(feature = "wasm")]
     Baton(Box<Scheduler<WasmtimeEngine<H>, H>>),
     #[cfg(feature = "dynarmic")]
     Dynarmic(Box<Scheduler<vitaslop_dynarmic::engine::DynarmicEngine<H>, H>>),
+    #[cfg(feature = "wasm")]
     Smp(Box<dyn SmpOps<H>>),
 }
 
 /// Whether a compiled Dynarmic backend should be selected. It is the
 /// retail default in builds that compile it; `VITASLOP_DYNARMIC=0`
-/// (or another off spelling) forces the Wasm engine.
+/// (or another off spelling) forces the Wasm engine where the build
+/// carries one, and is warned about and ignored where it does not
+/// (the shipped Android build).
 fn dynarmic_selected(value: Option<&str>, compiled: bool) -> bool {
     compiled
         && !matches!(
@@ -675,22 +732,29 @@ fn dynarmic_selected(value: Option<&str>, compiled: bool) -> bool {
 
 fn dynarmic_enabled() -> bool {
     let value = vitaslop_runtime::knobs::var("VITASLOP_DYNARMIC").ok();
-    if !cfg!(feature = "dynarmic")
-        && matches!(
-            value.as_deref().map(str::trim),
-            Some(v) if !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
-        )
-    {
+    let off = matches!(
+        value.as_deref().map(str::trim),
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
+    );
+    if !cfg!(feature = "dynarmic") && value.is_some() && !off {
         tracing::warn!(
             target: "vitaslop::status",
             "VITASLOP_DYNARMIC is set but this build has no Dynarmic backend; using Wasm"
         );
+    }
+    if cfg!(all(feature = "dynarmic", not(feature = "wasm"))) && off {
+        tracing::warn!(
+            target: "vitaslop::status",
+            "VITASLOP_DYNARMIC=0 is set but this build has no Wasm engine; using Dynarmic"
+        );
+        return true;
     }
     dynarmic_selected(value.as_deref(), cfg!(feature = "dynarmic"))
 }
 
 /// Convert wasm fuel to Dynarmic guest-instruction ticks at the same
 /// preemption interval.
+#[cfg(any(feature = "dynarmic", test))]
 fn dynarmic_quantum_ticks(quantum_fuel: u64) -> u64 {
     const QUANTUM_ARM: u128 = 506_586;
     let ticks = (quantum_fuel as u128).saturating_mul(QUANTUM_ARM)
@@ -701,6 +765,7 @@ fn dynarmic_quantum_ticks(quantum_fuel: u64) -> u64 {
 /// Deduplicate linked stubs for Dynarmic. Identical repeats are
 /// harmless; conflicting wiring is a construction failure, never a
 /// silent choice.
+#[cfg(any(feature = "dynarmic", test))]
 fn dynarmic_stubs(
     linked: &vitaslop_runtime::link::LinkedProgram,
 ) -> Result<(Vec<(u32, u32)>, Vec<(u32, u32, bool)>), String> {
@@ -756,6 +821,7 @@ fn dynarmic_stubs(
 
 /// What [`ThreadedScheduler`] asks of a parallel run. A trait object because only the title
 /// host (`VitaEnv`) has the scheduling state a parallel run needs - see `crate::smp`.
+#[cfg(feature = "wasm")]
 pub(crate) trait SmpOps<H>: Send {
     fn host(&self) -> std::sync::MutexGuard<'_, H>;
     fn runtime_stats(&self) -> crate::RuntimeStats;
@@ -784,6 +850,7 @@ impl ThreadedScheduler<vitaslop_runtime::VitaEnv> {
     /// [`Self::from_linked_with_cache`] as a PARALLEL run (`crate::smp`): the module is built for
     /// it, and the guest's threads run at once on [`crate::smp::worker_count`] OS threads. The
     /// link must have been made for it too (`vita::set_smp_linking`), which is the caller's.
+    #[cfg(feature = "wasm")]
     pub fn from_linked_smp(
         linked: &vitaslop_runtime::link::LinkedProgram,
         host: vitaslop_runtime::VitaEnv,
@@ -796,8 +863,12 @@ impl ThreadedScheduler<vitaslop_runtime::VitaEnv> {
     }
 
     /// Retail engine selection shared by Android and desktop.
-    /// Compiled Dynarmic is default and skips transpile/Cranelift;
-    /// construction failure falls back to the existing Wasm path.
+    /// Compiled Dynarmic is default and skips transpile/Cranelift.
+    /// Where the build also carries the Wasm engine, a Dynarmic
+    /// construction failure falls back to it; where it does not (the
+    /// shipped Android build), the failure is the boot error - there
+    /// is no second engine to fall back to, and pretending otherwise
+    /// would hide a broken title behind a missing backend.
     pub fn from_linked_auto(
         linked: &vitaslop_runtime::link::LinkedProgram,
         host: vitaslop_runtime::VitaEnv,
@@ -805,6 +876,30 @@ impl ThreadedScheduler<vitaslop_runtime::VitaEnv> {
         cache: Option<&crate::compile_cache::CompileCache>,
         smp: bool,
     ) -> Result<(Self, Vec<(u32, u32)>), RunError> {
+        #[cfg(all(feature = "dynarmic", not(feature = "wasm")))]
+        {
+            // No compile cache is read or written: that cache holds
+            // transpiled, Cranelift-compiled modules.
+            let _ = cache;
+            // Warns and is ignored if `VITASLOP_DYNARMIC=0` asked for
+            // the engine this build does not carry.
+            let _ = dynarmic_enabled();
+            if smp {
+                tracing::warn!(
+                    target: "vitaslop::status",
+                    "Dynarmic runs the deterministic baton; VITASLOP_SMP is ignored"
+                );
+            }
+            Self::from_linked_dynarmic(linked, host, quantum_fuel).map_err(
+                |(_, why)| {
+                    RunError::Wasm(format!(
+                        "Dynarmic construction failed ({why}); this build has no Wasm engine to fall back to"
+                    ))
+                },
+            )
+        }
+        #[cfg(feature = "wasm")]
+        {
         #[cfg(feature = "dynarmic")]
         let host = if dynarmic_enabled() {
             match Self::from_linked_dynarmic(linked, host, quantum_fuel) {
@@ -840,6 +935,7 @@ impl ThreadedScheduler<vitaslop_runtime::VitaEnv> {
         } else {
             Self::from_linked_with_cache(linked, host, quantum_fuel, cache)
         }
+        }
     }
 }
 
@@ -850,6 +946,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// (its [`ImportDispatch`] provides the spawn/wake/exit signals); `externs`
     /// wires the guest's import stubs to dense host indices.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(feature = "wasm")]
     pub fn new(
         code: &[u8],
         base: u32,
@@ -870,6 +967,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// code-pointer discovery find thread entries, but a caller that already knows
     /// the entry addresses (a test, or a module with an export table) can name them.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(feature = "wasm")]
     pub fn with_quantum(
         code: &[u8],
         base: u32,
@@ -977,6 +1075,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// libraries first, the executable last) before returning control to the
     /// scheduler loop. Returns the scheduler and the addresses that became stubs (as
     /// `(guest addr, wasm function index)`).
+    #[cfg(feature = "wasm")]
     pub fn from_linked(
         linked: &vitaslop_runtime::link::LinkedProgram,
         host: H,
@@ -988,6 +1087,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// [`Self::from_linked`], reusing the COMPILED module from `cache` when this exact build made
     /// one for this program under these transpile settings - see [`crate::compile_cache`]. A hit
     /// skips the transpile, the validation and the whole Cranelift compile.
+    #[cfg(feature = "wasm")]
     pub fn from_linked_with_cache(
         linked: &vitaslop_runtime::link::LinkedProgram,
         host: H,
@@ -1105,6 +1205,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// (`transpiler::set_smp`: atomics, the per-instance exclusive monitor, preempt words) and
     /// is restored afterwards, the transpiler's flag being a thread-local the next build on this
     /// thread would otherwise inherit.
+    #[cfg(feature = "wasm")]
     fn build_linked(
         linked: &vitaslop_runtime::link::LinkedProgram,
         host: H,
@@ -1121,6 +1222,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
 
     /// This process's resident memory, from /proc/self/status (Linux only).
     /// Best-effort: (0, 0) when the file cannot be read, e.g. on desktop OSes.
+    #[cfg(feature = "wasm")]
     fn host_rss_mb() -> (usize, usize) {
         let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
             return (0, 0);
@@ -1148,6 +1250,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// One line of memory state for the compile phase brackets: host RSS and the
     /// Rust heap, both live and peak. A death inside validate or Cranelift compile
     /// leaves the last such line as the only memory reading for the phase.
+    #[cfg(feature = "wasm")]
     fn log_compile_memory(phase: &str) {
         let (rss, hwm) = Self::host_rss_mb();
         let (live, peak) = vitaslop_platform::heap::live_peak_mb();
@@ -1157,6 +1260,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         );
     }
 
+    #[cfg(feature = "wasm")]
     fn build_linked_inner(
         linked: &vitaslop_runtime::link::LinkedProgram,
         host: H,
@@ -1624,9 +1728,11 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// Borrow the shared host (e.g. to read captured output after the run).
     pub fn host(&self) -> std::sync::MutexGuard<'_, H> {
         match &self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Baton(b) => b.engine().host.lock().unwrap_or_else(|e| e.into_inner()),
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(b) => b.core().host().lock().unwrap_or_else(|e| e.into_inner()),
+            #[cfg(feature = "wasm")]
             Inner::Smp(s) => s.host(),
         }
     }
@@ -1636,9 +1742,11 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// from the host state.
     pub fn fault_log(&self) -> vitaslop_runtime::fault::FaultLog {
         match &self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Baton(b) => b.core().faults().clone(),
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(b) => b.core().faults().clone(),
+            #[cfg(feature = "wasm")]
             Inner::Smp(_) => vitaslop_runtime::fault::FaultLog::new(),
         }
     }
@@ -1646,16 +1754,25 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// What this run has translated at run time - see [`crate::runtime_code`].
     pub fn runtime_stats(&self) -> crate::RuntimeStats {
         match &self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Baton(b) => b.engine().runtime_stats(),
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(_) => crate::RuntimeStats::default(),
+            #[cfg(feature = "wasm")]
             Inner::Smp(s) => s.runtime_stats(),
         }
     }
 
     /// Whether this run is the PARALLEL engine (`crate::smp`).
     pub fn is_smp(&self) -> bool {
-        matches!(self.inner, Inner::Smp(_))
+        #[cfg(feature = "wasm")]
+        {
+            matches!(self.inner, Inner::Smp(_))
+        }
+        #[cfg(not(feature = "wasm"))]
+        {
+            false
+        }
     }
 
     /// Whether this run is the Dynarmic engine.
@@ -1673,19 +1790,28 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// Whether a frame's scenes must be taken THROUGH ITS FLIP only - the parallel engine
     /// overlapped (`crate::smp::overlap`), where the next frame's are already arriving.
     pub fn overlapped(&self) -> bool {
-        matches!(self.inner, Inner::Smp(_)) && crate::smp::overlap()
+        #[cfg(feature = "wasm")]
+        {
+            matches!(self.inner, Inner::Smp(_)) && crate::smp::overlap()
+        }
+        #[cfg(not(feature = "wasm"))]
+        {
+            false
+        }
     }
 
     /// Stop the guest at a switch point for a write into memory it may be writing (a render
     /// target's write-back), and let it go again. Nothing on the one-at-a-time engine, where no
     /// guest runs between frames.
     pub fn pause_guest(&mut self) {
+        #[cfg(feature = "wasm")]
         if let Inner::Smp(s) = &mut self.inner {
             s.pause_guest();
         }
     }
 
     pub fn resume_guest(&mut self) {
+        #[cfg(feature = "wasm")]
         if let Inner::Smp(s) = &mut self.inner {
             s.resume_guest();
         }
@@ -1695,8 +1821,12 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// remembers it - see `crate::smp::SmpRun::frame_advance_us`. `None` on the one-at-a-time
     /// engine, where the clock around the step that ran the frame IS that frame's.
     pub fn frame_advance_us(&self, frame: u64) -> Option<u64> {
+        #[cfg(not(feature = "wasm"))]
+        let _ = frame;
         match &self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Smp(s) => s.frame_advance_us(frame),
+            #[cfg(feature = "wasm")]
             Inner::Baton(_) => None,
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(_) => None,
@@ -1706,8 +1836,12 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// The game time from frame `from`'s flip to frame `to`'s on the parallel engine - see
     /// `crate::smp::SmpRun::frame_span_us`. `None` on the one-at-a-time engine.
     pub fn frame_span_us(&self, from: u64, to: u64) -> Option<u64> {
+        #[cfg(not(feature = "wasm"))]
+        let _ = (from, to);
         match &self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Smp(s) => s.frame_span_us(from, to),
+            #[cfg(feature = "wasm")]
             Inner::Baton(_) => None,
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(_) => None,
@@ -1718,7 +1852,9 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// one-at-a-time engine and when it is off.
     pub fn late_handle(&self) -> Option<crate::smp::LatePresent> {
         match &self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Smp(s) => s.late_handle(),
+            #[cfg(feature = "wasm")]
             Inner::Baton(_) => None,
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(_) => None,
@@ -1728,7 +1864,9 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// Frames the guest ran during slow presents (`crate::smp::late_present`).
     pub fn late_opened(&self) -> u64 {
         match &self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Smp(s) => s.late_opened(),
+            #[cfg(feature = "wasm")]
             Inner::Baton(_) => 0,
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(_) => 0,
@@ -1739,7 +1877,9 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// one-at-a-time engine.
     pub fn smp_report(&self) -> Option<String> {
         match &self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Smp(s) => Some(s.report()),
+            #[cfg(feature = "wasm")]
             Inner::Baton(_) => None,
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(_) => None,
@@ -1754,9 +1894,11 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         f: impl FnOnce(&mut H, &mut dyn vitaslop_runtime::host_calls::GuestWords) -> R,
     ) -> R {
         match &mut self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Baton(b) => b.core_mut().with_host_words(f),
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(b) => b.core_mut().with_host_words(f),
+            #[cfg(feature = "wasm")]
             Inner::Smp(s) => {
                 let mut f = Some(f);
                 let mut out = None;
@@ -1775,9 +1917,11 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// fault). Returns an empty vec if the range is out of bounds.
     pub fn read_guest(&self, addr: u32, len: usize) -> Vec<u8> {
         match &self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Baton(b) => b.engine().read_guest(addr, len),
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(b) => b.engine().read_guest(addr, len),
+            #[cfg(feature = "wasm")]
             Inner::Smp(s) => s.engine_read_guest(addr, len),
         }
     }
@@ -1785,9 +1929,11 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// Diagnostic: overwrite guest memory at `addr` (used by the probe's POKE knob).
     pub fn write_guest(&self, addr: u32, bytes: &[u8]) {
         match &self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Baton(b) => b.engine().write_guest(addr, bytes),
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(b) => b.engine().write_guest(addr, bytes),
+            #[cfg(feature = "wasm")]
             Inner::Smp(s) => s.engine_write_guest(addr, bytes),
         }
     }
@@ -1798,9 +1944,11 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// rather than [`read_guest`](Self::read_guest)'s allocate-and-loop.
     pub fn read_guest_into(&self, addr: u32, buf: &mut [u8]) -> bool {
         match &self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Baton(b) => b.engine().read_guest_into(addr, buf),
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(b) => b.engine().read_guest_into(addr, buf),
+            #[cfg(feature = "wasm")]
             Inner::Smp(s) => s.engine_read_guest_into(addr, buf),
         }
     }
@@ -1809,12 +1957,14 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// scanner needs it to know what there is to search.
     pub fn guest_region(&self) -> (u32, usize) {
         match &self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Baton(b) => {
                 let e = b.engine();
                 (e.base, e.shared_mem.data().len())
             }
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(b) => b.engine().guest_region(),
+            #[cfg(feature = "wasm")]
             Inner::Smp(s) => s.guest_region(),
         }
     }
@@ -1823,9 +1973,11 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// steps one frame per redraw via `run_frames(frames() + 1, ..)`.
     pub fn frames(&self) -> u64 {
         match &self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Baton(b) => b.frames(),
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(b) => b.frames(),
+            #[cfg(feature = "wasm")]
             Inner::Smp(s) => s.frames(),
         }
     }
@@ -1834,9 +1986,11 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// to separate the guest's work from the cost of switching between guest threads.
     pub fn rounds_total(&self) -> u64 {
         match &self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Baton(b) => b.rounds_total(),
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(b) => b.rounds_total(),
+            #[cfg(feature = "wasm")]
             Inner::Smp(s) => s.resumes(),
         }
     }
@@ -1845,9 +1999,11 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// [`vitaslop_runtime::sched::SchedCore::thread_census`].
     pub fn thread_census(&self) -> (usize, usize) {
         match &self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Baton(b) => b.thread_census(),
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(b) => b.thread_census(),
+            #[cfg(feature = "wasm")]
             Inner::Smp(s) => s.census(),
         }
     }
@@ -1856,9 +2012,11 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// [`vitaslop_runtime::sched::SchedCore::cpu_share_report`].
     pub fn cpu_share_report(&self) -> String {
         match &self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Baton(b) => b.cpu_share_report(),
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(b) => b.cpu_share_report(),
+            #[cfg(feature = "wasm")]
             Inner::Smp(s) => s.report(),
         }
     }
@@ -1867,9 +2025,11 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// [`vitaslop_runtime::sched::SchedCore::runnable_report`].
     pub fn runnable_report(&self) -> String {
         match &self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Baton(b) => b.runnable_report(vitaslop_runtime::host_calls::guest_cores()),
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(b) => b.runnable_report(vitaslop_runtime::host_calls::guest_cores()),
+            #[cfg(feature = "wasm")]
             Inner::Smp(s) => s.report(),
         }
     }
@@ -1878,9 +2038,11 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// [`vitaslop_runtime::sched::SchedCore::fuel_report`].
     pub fn fuel_report(&self) -> (u64, u64, u64) {
         match &self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Baton(b) => b.fuel_report(),
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(b) => b.fuel_report(),
+            #[cfg(feature = "wasm")]
             Inner::Smp(s) => s.fuel_report(),
         }
     }
@@ -1889,9 +2051,11 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// [`vitaslop_runtime::sched::SchedCore::arm_report`].
     pub fn arm_report(&self) -> u64 {
         match &self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Baton(b) => b.arm_report(),
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(b) => b.arm_report(),
+            #[cfg(feature = "wasm")]
             Inner::Smp(s) => s.arm_report(),
         }
     }
@@ -1900,9 +2064,11 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// deadlocks / errors. Delegates to the shared scheduler policy.
     pub fn run(&mut self) -> RunReport {
         match &mut self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Baton(b) => b.run(),
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(b) => b.run(),
+            #[cfg(feature = "wasm")]
             Inner::Smp(s) => s.run_frames(u64::MAX),
         }
     }
@@ -1911,11 +2077,13 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// caps thread resumes so a busy-waiting guest cannot run unbounded.
     pub fn run_frames(&mut self, max_frames: u64, max_rounds: u64) -> RunReport {
         match &mut self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Baton(b) => b.run_frames(max_frames, max_rounds),
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(b) => b.run_frames(max_frames, max_rounds),
             // No round cap: the parallel engine bounds a run by its frame gate, and a worker
             // that spins is preempted by its own quantum.
+            #[cfg(feature = "wasm")]
             Inner::Smp(s) => s.run_frames(max_frames),
         }
     }
@@ -1930,14 +2098,17 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         interrupt: impl Fn() -> bool,
     ) -> RunReport {
         match &mut self.inner {
+            #[cfg(feature = "wasm")]
             Inner::Baton(b) => b.run_frames_interruptible(max_frames, max_rounds, interrupt),
             #[cfg(feature = "dynarmic")]
             Inner::Dynarmic(b) => b.run_frames_interruptible(max_frames, max_rounds, interrupt),
+            #[cfg(feature = "wasm")]
             Inner::Smp(s) => s.run_frames_interruptible(max_frames, &interrupt),
         }
     }
 }
 
+#[cfg(feature = "wasm")]
 impl<H: ImportDispatch + Send + 'static> WasmtimeEngine<H> {
     /// `(guest base, bytes)` of the shared memory.
     pub(crate) fn region(&self) -> (u32, usize) {
@@ -2325,6 +2496,7 @@ impl<H: ImportDispatch + Send + 'static> WasmtimeEngine<H> {
 /// The pre-instantiated main module, and - given the run's runtime-code record - the link every
 /// thread's side-module installs go through.
 #[allow(clippy::type_complexity)]
+#[cfg(feature = "wasm")]
 fn build_instance_pre<H: ImportDispatch + Send + 'static>(
     engine: &Engine,
     module: &Module,
@@ -2373,6 +2545,7 @@ fn build_instance_pre<H: ImportDispatch + Send + 'static>(
     Ok((pre, link))
 }
 
+#[cfg(feature = "wasm")]
 fn bind_svc<H: ImportDispatch + Send + 'static>(
     linker: &mut Linker<ThreadData<H>>,
 ) -> Result<(), RunError> {
@@ -2467,6 +2640,7 @@ fn bind_svc<H: ImportDispatch + Send + 'static>(
 ///
 /// This is the block tracer's counterpart to [`transpiler::arm_at_frame`], which already
 /// gates the qdiff snapshot and register trace the same way.
+#[cfg(feature = "wasm")]
 fn trace_frame_window() -> &'static Option<(u64, u64)> {
     use std::sync::OnceLock;
     static CELL: OnceLock<Option<(u64, u64)>> = OnceLock::new();
@@ -2487,6 +2661,7 @@ fn trace_frame_window() -> &'static Option<(u64, u64)> {
 ///
 /// Shared by the human block trace and the machine register trace so the two never disagree
 /// about what a word held at the same block entry.
+#[cfg(feature = "wasm")]
 fn watch_words<H: ImportDispatch + Send + 'static>(caller: &mut Caller<'_, ThreadData<H>>) -> String {
     let watch = qdiff_regtrace_watch();
     if watch.is_empty() {
@@ -2525,6 +2700,7 @@ fn watch_words<H: ImportDispatch + Send + 'static>(caller: &mut Caller<'_, Threa
 }
 
 /// Is `frame` inside the [`trace_frame_window`]? True everywhere when no window is set.
+#[cfg(feature = "wasm")]
 fn trace_frame_window_open(frame: u64) -> bool {
     match trace_frame_window() {
         Some((from, to)) => frame >= *from && frame <= *to,
@@ -2544,6 +2720,7 @@ fn trace_frame_window_open(frame: u64) -> bool {
 // covering the window (so the hooks are emitted) plus these two knobs.
 
 /// `VITASLOP_SNAPSHOT=<hexpc>:<path>` - dump full state on first entry to block `hexpc`.
+#[cfg(feature = "wasm")]
 fn qdiff_snapshot() -> &'static Option<(u32, String)> {
     use std::sync::OnceLock;
     static CELL: OnceLock<Option<(u32, String)>> = OnceLock::new();
@@ -2559,6 +2736,7 @@ fn qdiff_snapshot() -> &'static Option<(u32, String)> {
 
 /// `VITASLOP_REGTRACE=<lo>-<hi>:<path>` - append the reg+flag file per block entry in
 /// `[lo,hi]` (starting once the snapshot has fired, or immediately if none is configured).
+#[cfg(feature = "wasm")]
 fn qdiff_regtrace() -> &'static Option<(u32, u32, String)> {
     use std::sync::OnceLock;
     static CELL: OnceLock<Option<(u32, u32, String)>> = OnceLock::new();
@@ -2588,6 +2766,7 @@ fn qdiff_regtrace() -> &'static Option<(u32, u32, String)> {
 /// An entry may be a POINTER CHAIN, `a>o1>o2...` (all hex): the word at `*(*a + o1) + o2`.
 /// A heap object reached through a global has no fixed address to watch, and the chain
 /// reads it where it is at each block entry instead of costing a run per hop.
+#[cfg(feature = "wasm")]
 fn qdiff_regtrace_watch() -> &'static Vec<Vec<u32>> {
     use std::sync::OnceLock;
     static CELL: OnceLock<Vec<Vec<u32>>> = OnceLock::new();
@@ -2607,13 +2786,16 @@ fn qdiff_regtrace_watch() -> &'static Vec<Vec<u32>> {
 
 /// Set once the snapshot block has been dumped, so the register trace records only the
 /// window from the snapshot forward (not earlier passes through the same blocks).
+#[cfg(feature = "wasm")]
 static QDIFF_SNAP_FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// How many matching block entries have been seen (to honor the skip count).
+#[cfg(feature = "wasm")]
 static QDIFF_SNAP_SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// `VITASLOP_SNAPSHOT_SKIP=<n>` - skip the first `n` entries to the snapshot block before
 /// firing (default 0 = first entry). Targets a specific call of a re-entered function
 /// (e.g. the 4th `find` invocation) without the colon-ambiguity of packing it into the path.
+#[cfg(feature = "wasm")]
 fn qdiff_snapshot_skip() -> u32 {
     use std::sync::OnceLock;
     static CELL: OnceLock<u32> = OnceLock::new();
@@ -2627,6 +2809,7 @@ fn qdiff_snapshot_skip() -> u32 {
 
 /// Lazily-opened register-trace file (plain `File`: each line is written straight
 /// through, so no flush is needed at process exit where the static is leaked).
+#[cfg(feature = "wasm")]
 fn qdiff_regtrace_writer() -> &'static Mutex<Option<std::fs::File>> {
     use std::sync::OnceLock;
     static CELL: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
@@ -2635,6 +2818,7 @@ fn qdiff_regtrace_writer() -> &'static Mutex<Option<std::fs::File>> {
 
 /// Dump the full guest state (all non-zero pages + r0..r15 + NZCV) to `path`, in the
 /// simple `VSNP` container the qdiff host tool reads. Fired once, at block `pc`.
+#[cfg(feature = "wasm")]
 fn qdiff_dump_snapshot<H: ImportDispatch + Send + 'static>(
     caller: &mut Caller<'_, ThreadData<H>>,
     pc: u32,
@@ -2726,6 +2910,7 @@ fn qdiff_dump_snapshot<H: ImportDispatch + Send + 'static>(
 /// Bounds the qdiff replay: a host-call-free loop emits millions of in-range blocks, but
 /// a few hundred (a dozen loop iterations) already decide escape-vs-loop, and qdiff single
 /// -continues qemu once per record, so an uncapped trace makes it crawl.
+#[cfg(feature = "wasm")]
 fn qdiff_regtrace_max() -> u64 {
     use std::sync::OnceLock;
     static CELL: OnceLock<u64> = OnceLock::new();
@@ -2736,11 +2921,13 @@ fn qdiff_regtrace_max() -> u64 {
             .unwrap_or(0)
     })
 }
+#[cfg(feature = "wasm")]
 static QDIFF_REGTRACE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Append one `pc r0..r15 n z c v [mADDR=VAL...] tTHID` line (all hex, flags 0/1) to the
 /// register trace. The watched words and the thread come AFTER the 21 fixed columns the
 /// qdiff host tool parses, so both are additive.
+#[cfg(feature = "wasm")]
 fn qdiff_log_regtrace<H: ImportDispatch + Send + 'static>(
     caller: &mut Caller<'_, ThreadData<H>>,
     pc: u32,
@@ -2826,6 +3013,7 @@ fn qdiff_log_regtrace<H: ImportDispatch + Send + 'static>(
 // snapshot for qemu-diff). Enable by transpiling with VITASLOP_TRACE_BLOCKS=lo-hi (so
 // the per-block svc hooks are emitted) plus VITASLOP_BLOCK_HIST=1; dumped at run end by
 // `dump_block_hist`. Zero cost when unset.
+#[cfg(feature = "wasm")]
 struct BlockHist {
     counts: std::collections::HashMap<u32, u64>,
     /// The most recent `SEQ_CAP` block PCs in execution order (a ring buffer, so it
@@ -2837,15 +3025,19 @@ struct BlockHist {
     /// code an input reached (see `dump_block_hist`).
     span: std::collections::HashMap<u32, (u64, u64)>,
 }
+#[cfg(feature = "wasm")]
 const BLOCK_HIST_SEQ_CAP: usize = 8192;
+#[cfg(feature = "wasm")]
 static BLOCK_HIST: Mutex<Option<BlockHist>> = Mutex::new(None);
 
+#[cfg(feature = "wasm")]
 fn block_hist_enabled() -> bool {
     use std::sync::OnceLock;
     static CELL: OnceLock<bool> = OnceLock::new();
     *CELL.get_or_init(|| std::env::var("VITASLOP_BLOCK_HIST").is_ok())
 }
 
+#[cfg(feature = "wasm")]
 fn block_hist_record(pc: u32) {
     let mut g = BLOCK_HIST.lock().unwrap();
     let h = g.get_or_insert_with(|| BlockHist {
@@ -2868,6 +3060,7 @@ fn block_hist_record(pc: u32) {
 /// most-entered block PCs with their counts, the recorded entry-sequence prefix, and
 /// the shortest exact repeating period detected in that prefix (the loop's cycle
 /// length, if it settled into one). Call once after the run.
+#[cfg(feature = "wasm")]
 pub fn dump_block_hist(top: usize) {
     let g = BLOCK_HIST.lock().unwrap();
     let Some(h) = g.as_ref() else {
@@ -2954,6 +3147,7 @@ pub fn dump_block_hist(top: usize) {
 /// unmapped `blx`/`bx` target surfaces as a clear report (with the trapping thread's
 /// register dump, added by `instantiate_thread_seq`) instead of an opaque
 /// `unreachable`.
+#[cfg(feature = "wasm")]
 fn bind_dispatch_miss<H: ImportDispatch + Send + 'static>(
     linker: &mut Linker<ThreadData<H>>,
 ) -> Result<(), RunError> {
@@ -2986,15 +3180,20 @@ fn bind_dispatch_miss<H: ImportDispatch + Send + 'static>(
 }
 
 /// Diagnostic memory watchpoint state (see the poll in `bind_import`).
+#[cfg(feature = "wasm")]
 static POLL_LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(feature = "wasm")]
 static POLL_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Host calls between periodic stall dumps, matching the browser's window so the two
 /// engines' dumps line up call-for-call.
+#[cfg(feature = "wasm")]
 const STALL_DUMP_EVERY: u64 = 250_000;
+#[cfg(feature = "wasm")]
 static STALL_DUMP_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Guest address to sample after each host call, from `VITASLOP_POLL_ADDR` (hex).
+#[cfg(feature = "wasm")]
 fn poll_addr() -> Option<u32> {
     use std::sync::OnceLock;
     static CELL: OnceLock<Option<u32>> = OnceLock::new();
@@ -3008,6 +3207,7 @@ fn poll_addr() -> Option<u32> {
 /// Bind the `env.import` NID trap: read guest state, dispatch to the shared host
 /// as the current thread, write state back, and act on the outcome - suspend for
 /// a block or a frame flip, trap for a thread exit or a process halt.
+#[cfg(feature = "wasm")]
 fn bind_import<H: ImportDispatch + Send + 'static>(
     linker: &mut Linker<ThreadData<H>>,
 ) -> Result<(), RunError> {
@@ -3190,6 +3390,7 @@ fn bind_import<H: ImportDispatch + Send + 'static>(
 /// A parallel thread has just been RESUMED (its suspend in the host-call closure returned):
 /// give the instance this resume's per-thread words - see [`SmpThread::words`]. Nothing on the
 /// one-at-a-time engine, whose mirror refresh covers the same words.
+#[cfg(feature = "wasm")]
 fn resumed_smp<H: ImportDispatch + Send + 'static>(caller: &mut Caller<'_, ThreadData<H>>) {
     if let Some(g) = caller.data().smp.as_ref().map(SmpThread::globals) {
         apply_smp_words(&mut *caller, &g);
@@ -3203,6 +3404,7 @@ fn resumed_smp<H: ImportDispatch + Send + 'static>(caller: &mut Caller<'_, Threa
 /// dispatcher from inside the host call, so guest code that blocks in it suspends this whole
 /// stack, exactly as it would inside any other guest function the thread called. The register
 /// file is saved around it; only r0/r1 (its result) and its effects on memory survive.
+#[cfg(feature = "wasm")]
 async fn run_guest_call<H: ImportDispatch + Send + 'static>(
     caller: &mut Caller<'_, ThreadData<H>>,
     selector: u32,
@@ -3257,6 +3459,7 @@ async fn run_guest_call<H: ImportDispatch + Send + 'static>(
 /// thread has executed. Sampling it HERE - at the switch point, before the scheduler can
 /// look - is what lets the game clock be charged for guest work rather than for the number
 /// of times a thread happened to stop. See [`Signal::fuel`].
+#[cfg(feature = "wasm")]
 fn note_suspend<H: ImportDispatch + Send + 'static>(
     caller: &mut Caller<'_, ThreadData<H>>,
     stop: Stop,
@@ -3283,6 +3486,7 @@ fn note_suspend<H: ImportDispatch + Send + 'static>(
 ///
 /// This is the reading the game clock is billed from - see
 /// [`ThreadHandle::arm_retired`], which is where the unit is argued for.
+#[cfg(feature = "wasm")]
 fn sample_arm_instructions<H: ImportDispatch + Send + 'static>(
     caller: &mut Caller<'_, ThreadData<H>>,
 ) -> Option<u64> {
@@ -3296,10 +3500,12 @@ fn sample_arm_instructions<H: ImportDispatch + Send + 'static>(
 
 /// Times a fiber suspended without any of our code running, on a build where the emitted
 /// work check is the only preemption there is. See [`GuestThread::resume`].
+#[cfg(feature = "wasm")]
 static UNATTRIBUTED_SUSPENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Report a suspend nothing of ours produced, the FIRST time it happens. Silence here
 /// would read as the ordinary path, which is exactly what it is not.
+#[cfg(feature = "wasm")]
 fn note_unattributed_suspend() {
     use std::sync::atomic::Ordering::Relaxed;
     if UNATTRIBUTED_SUSPENDS.fetch_add(1, Relaxed) == 0 {
@@ -3315,12 +3521,14 @@ fn note_unattributed_suspend() {
 
 /// Suspends nothing of ours produced, over the whole run. Zero is the expected reading;
 /// see [`note_unattributed_suspend`].
+#[cfg(feature = "wasm")]
 pub fn unattributed_suspends() -> u64 {
     UNATTRIBUTED_SUSPENDS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Report the one reading that says the software work counter is being read wrong: it
 /// went DOWN between two samples, which can only mean a clear this closure never saw.
+#[cfg(feature = "wasm")]
 fn note_software_fuel_went_backwards(last: i64, now: i64) {
     use std::sync::atomic::Ordering::Relaxed;
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3337,6 +3545,7 @@ fn note_software_fuel_went_backwards(last: i64, now: i64) {
 /// The comparison totals: `(software fuel burned, wasmtime fuel burned over the same
 /// intervals, samples)`. A process-global because it is a whole-run diagnostic and the
 /// threads it is summed over are released as they finish.
+#[cfg(feature = "wasm")]
 static SW_FUEL: [std::sync::atomic::AtomicU64; 3] = [
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
@@ -3370,6 +3579,7 @@ static SW_FUEL: [std::sync::atomic::AtomicU64; 3] = [
 /// a little high - it bills the counter's own `global.get`/`i32.sub`/`global.set`, which
 /// the module native normally runs does not contain. That biases the ratio TOWARDS one,
 /// so a ratio far from one is not an artefact of the experiment.
+#[cfg(feature = "wasm")]
 pub fn software_fuel_report() -> Option<(u64, u64, u64)> {
     use std::sync::atomic::Ordering::Relaxed;
     let samples = SW_FUEL[2].load(Relaxed);
@@ -3382,6 +3592,7 @@ pub fn software_fuel_report() -> Option<(u64, u64, u64)> {
 /// Read this thread's software fuel counter, difference it the way the browser host does,
 /// and accumulate it next to wasmtime's reading for the same interval. A no-op on a build
 /// without software fuel, which is every ordinary native run.
+#[cfg(feature = "wasm")]
 fn sample_software_fuel<H: ImportDispatch + Send + 'static>(
     caller: &mut Caller<'_, ThreadData<H>>,
     wasmtime_total: Option<u64>,
@@ -3433,7 +3644,9 @@ fn sample_software_fuel<H: ImportDispatch + Send + 'static>(
 /// A future that suspends the fiber exactly once (the switch point), then
 /// completes. The scheduler decides when the fiber is polled again - immediately
 /// for a fuel/frame yield, or only after a wake for a block.
+#[cfg(feature = "wasm")]
 struct YieldNow(bool);
+#[cfg(feature = "wasm")]
 impl Future for YieldNow {
     type Output = ();
     fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
@@ -3449,6 +3662,7 @@ impl Future for YieldNow {
 /// A [`GuestMemory`](vitaslop_runtime::GuestMemory) view over the shared linear
 /// memory. Cooperative single-OS-thread scheduling means only one guest thread's
 /// host call touches this at a time, so the unsynchronized access is sound.
+#[cfg(feature = "wasm")]
 struct SharedView {
     ptr: *mut u8,
     len: usize,
@@ -3457,6 +3671,7 @@ struct SharedView {
     dirty_off: Option<u64>,
 }
 
+#[cfg(feature = "wasm")]
 impl SharedView {
     fn new(mem: &SharedMemory, dirty_off: Option<u64>) -> SharedView {
         let data = mem.data();
@@ -3507,6 +3722,7 @@ impl SharedView {
     }
 }
 
+#[cfg(feature = "wasm")]
 impl vitaslop_runtime::GuestMemory for SharedView {
     fn len(&self) -> usize {
         self.len
@@ -3654,6 +3870,7 @@ impl vitaslop_runtime::GuestMemory for SharedView {
 }
 
 /// Write `bytes` into the shared memory at `off` (host-side seeding).
+#[cfg(feature = "wasm")]
 fn write_shared(mem: &SharedMemory, off: usize, bytes: &[u8]) {
     let data = mem.data();
     for (i, &b) in bytes.iter().enumerate() {
@@ -3681,6 +3898,7 @@ fn write_shared(mem: &SharedMemory, off: usize, bytes: &[u8]) {
 /// > > > wrong-looking, which is the worse failure for a diagnostic. The knob is off by default;
 /// > > > if it is ever made the default, this dump has to spill the promoted locals first or say
 /// > > > that it cannot.
+#[cfg(feature = "wasm")]
 fn reg_dump<T>(store: &mut Store<T>, instance: &Instance) -> String {
     // >>> AND SAY SO WHEN THIS DUMP CANNOT BE TRUSTED, rather than printing stale numbers
     // that look exactly like live ones. Under `VITASLOP_PROMOTE_REGS` the register file is
@@ -3750,6 +3968,7 @@ fn reg_dump<T>(store: &mut Store<T>, instance: &Instance) -> String {
 /// the register itself wrong - needs the memory the moment it trapped. A heap object's address
 /// moves between runs under SMP and a trap there is intermittent, so a watch armed by address
 /// in a later run cannot answer it; this does, in the run that fails.
+#[cfg(feature = "wasm")]
 fn reg_pointees<H: ImportDispatch + Send + 'static>(store: &mut Store<ThreadData<H>>, instance: &Instance) -> String {
     let regs: Vec<u32> = (0..13).map(|i| get_reg_store(store, instance, i)).collect();
     let base = store.data().base;
@@ -3782,6 +4001,7 @@ fn reg_pointees<H: ImportDispatch + Send + 'static>(store: &mut Store<ThreadData
 /// Guest address of each transpiled function, indexed by wasm function index minus
 /// [`abi::IMPORT_FUNC_COUNT`]. Recorded when the module is built - and REPLACED when a new one
 /// is, see [`record_function_addresses`].
+#[cfg(feature = "wasm")]
 static FUNC_ADDRS: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new());
 
 /// Record the emitted module's function table so a trap backtrace can name guest code.
@@ -3797,6 +4017,7 @@ static FUNC_ADDRS: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new
 /// table: every frame of every later trap was named from the wrong module. MEASURED on
 /// an action title: a fault in the game's own code read as `wasm function 12901 = dispatcher/reset
 /// (not guest code)`, which sent a whole investigation after the dispatcher.
+#[cfg(feature = "wasm")]
 pub fn record_function_addresses(addrs: Vec<u32>) {
     if let Ok(mut g) = FUNC_ADDRS.write() {
         *g = addrs;
@@ -3806,10 +4027,12 @@ pub fn record_function_addresses(addrs: Vec<u32>) {
 /// Decode-gap addresses of the module just built, sorted for binary search.
 /// Same process-wide slot as [`FUNC_ADDRS`]: a trap needs them where no artifact
 /// reference reaches. Replaced when a new module is built, like the function table.
+#[cfg(feature = "wasm")]
 static DECODE_GAPS: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new());
 
 /// Decode gaps grouped by reason: `(reason, count, first example)`, most
 /// frequent first, ties broken by reason so the census is deterministic.
+#[cfg(feature = "wasm")]
 fn decode_gap_census(
     gaps: &[transpiler::DecodeGap],
 ) -> Vec<(transpiler::DecodeGapReason, usize, transpiler::DecodeGap)> {
@@ -3828,6 +4051,7 @@ fn decode_gap_census(
 }
 
 /// Record the emitted module's decode gaps (see [`record_function_addresses`]).
+#[cfg(feature = "wasm")]
 pub fn record_decode_gaps(mut addrs: Vec<u32>) {
     addrs.sort_unstable();
     addrs.dedup();
@@ -3838,6 +4062,7 @@ pub fn record_decode_gaps(mut addrs: Vec<u32>) {
 
 /// Whether `addr` is exactly a recorded decode gap (equality, not a range: a gap
 /// has no extent).
+#[cfg(feature = "wasm")]
 fn in_decode_gap(addr: u32) -> bool {
     DECODE_GAPS
         .read()
@@ -3847,6 +4072,7 @@ fn in_decode_gap(addr: u32) -> bool {
 
 /// Start of the transpiled function `block` sits in, if any (greatest recorded
 /// function address at or below it).
+#[cfg(feature = "wasm")]
 fn function_start(block: u32) -> Option<u32> {
     FUNC_ADDRS
         .read()
@@ -3858,6 +4084,7 @@ fn function_start(block: u32) -> Option<u32> {
 /// fault record: the tracked block start, whether it is a recorded decode gap,
 /// and the function it sits in. Only a genuine trap sets it; a fatal pass-through
 /// returns before this point, which is how the scheduler tells the two apart.
+#[cfg(feature = "wasm")]
 fn note_trap<H: ImportDispatch + Send + 'static>(
     store: &mut Store<ThreadData<H>>,
     instance: &Instance,
@@ -3893,6 +4120,7 @@ fn note_trap<H: ImportDispatch + Send + 'static>(
 /// `6676 -> 12889 -> 6808` repeating nineteen frames, which reads as noise. Named, the
 /// repeat is a guest routine recursing through the indirect-call dispatcher, which is a
 /// description of the bug.
+#[cfg(feature = "wasm")]
 fn name_guest_frames(s: &str) -> String {
     let Ok(addrs) = FUNC_ADDRS.read() else { return s.to_string() };
     if addrs.is_empty() {
@@ -3922,6 +4150,7 @@ fn name_guest_frames(s: &str) -> String {
     out
 }
 
+#[cfg(feature = "wasm")]
 fn trap_detail(e: &wasmtime::Error) -> String {
     let mut s = match e.downcast_ref::<wasmtime::Trap>() {
         Some(t) => format!("{t:?}: {e}"),
@@ -3956,6 +4185,7 @@ fn trap_detail(e: &wasmtime::Error) -> String {
 /// globals into host arrays, through this thread's cached handles ([`GuestGlobals`]).
 /// This and its write-back counterpart are the whole host-call marshalling cost, so
 /// they take the register file in one call rather than per register.
+#[cfg(feature = "wasm")]
 fn read_guest_regs<H: ImportDispatch + Send + 'static>(
     caller: &mut Caller<'_, ThreadData<H>>,
     regs: &mut [u32; abi::REG_COUNT],
@@ -3981,6 +4211,7 @@ fn read_guest_regs<H: ImportDispatch + Send + 'static>(
 /// couple of instructions where a `Global::set` is a store lookup, a type check and a
 /// `Val` round trip. The typical call returns in r0 and touches nothing else, so this
 /// turns 32 global writes into one.
+#[cfg(feature = "wasm")]
 fn write_guest_regs<H: ImportDispatch + Send + 'static>(
     caller: &mut Caller<'_, ThreadData<H>>,
     before: &([u32; abi::REG_COUNT], [u32; VFP_ARG_COUNT]),
@@ -4001,6 +4232,7 @@ fn write_guest_regs<H: ImportDispatch + Send + 'static>(
     }
 }
 
+#[cfg(feature = "wasm")]
 fn get_reg<T>(caller: &mut Caller<'_, T>, i: usize) -> u32 {
     caller
         .get_export(&abi::reg_export(i))
@@ -4013,6 +4245,7 @@ fn get_reg<T>(caller: &mut Caller<'_, T>, i: usize) -> u32 {
 
 /// Read condition flag `f` (0 or 1) from its wasm global. Absent global (a title that
 /// never uses the flag) reads as 0.
+#[cfg(feature = "wasm")]
 fn get_flag<T>(caller: &mut Caller<'_, T>, f: abi::Flag) -> u32 {
     caller
         .get_export(abi::flag_export(f))
@@ -4021,6 +4254,7 @@ fn get_flag<T>(caller: &mut Caller<'_, T>, f: abi::Flag) -> u32 {
         .unwrap_or(0)
 }
 
+#[cfg(feature = "wasm")]
 fn set_reg_caller<T>(caller: &mut Caller<'_, T>, i: usize, v: u32) {
     caller
         .get_export(&abi::reg_export(i))
@@ -4030,6 +4264,7 @@ fn set_reg_caller<T>(caller: &mut Caller<'_, T>, i: usize, v: u32) {
         .expect("register global is mutable i32");
 }
 
+#[cfg(feature = "wasm")]
 fn set_reg_store<T>(store: &mut Store<T>, instance: &Instance, i: usize, v: u32) {
     instance
         .get_global(&mut *store, &abi::reg_export(i))
@@ -4041,6 +4276,7 @@ fn set_reg_store<T>(store: &mut Store<T>, instance: &Instance, i: usize, v: u32)
 /// Seed the per-thread pointer global (`tp`, ARM `TPIDRURO`) for this thread's
 /// instance. A title with no TLS leaves the export absent and every read of the
 /// thread pointer is dead code, so a missing global is not an error.
+#[cfg(feature = "wasm")]
 fn set_tp_store<T>(store: &mut Store<T>, instance: &Instance, tp: u32) {
     if let Some(g) = instance.get_global(&mut *store, abi::TP_EXPORT) {
         let _ = g.set(&mut *store, Val::I32(tp as i32));
@@ -4051,6 +4287,7 @@ fn set_tp_store<T>(store: &mut Store<T>, instance: &Instance, tp: u32) {
 /// linear offsets). Used to lay a TLS template's initialized data into a thread's
 /// private block. Called only when no fiber is running (thread instantiation), so
 /// there is no concurrent guest access.
+#[cfg(feature = "wasm")]
 fn copy_shared(mem: &SharedMemory, src_off: usize, dst_off: usize, len: usize) {
     let data = mem.data();
     for i in 0..len {
@@ -4062,6 +4299,7 @@ fn copy_shared(mem: &SharedMemory, src_off: usize, dst_off: usize, len: usize) {
     }
 }
 
+#[cfg(feature = "wasm")]
 fn get_reg_store<T>(store: &mut Store<T>, instance: &Instance, i: usize) -> u32 {
     instance
         .get_global(&mut *store, &abi::reg_export(i))
@@ -4084,6 +4322,7 @@ pub struct LockWait {
 }
 
 impl LockWait {
+    #[cfg(feature = "wasm")]
     fn note(&self, since: std::time::Instant) {
         use std::sync::atomic::Ordering::Relaxed;
         self.calls.fetch_add(1, Relaxed);
@@ -4104,6 +4343,11 @@ pub static HOST_CALL_WAIT: LockWait =
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The stub types the Dynarmic dedup test names; without the Wasm
+    // engine they come from the dev-dependency instead of `super`.
+    #[cfg(not(feature = "wasm"))]
+    use vitaslop_transpiler as transpiler;
+    #[cfg(feature = "wasm")]
     use transpiler::DecodeGapReason;
 
     #[test]
@@ -4202,6 +4446,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "wasm")]
     fn compile_module_reports_the_precise_validation_error() {
         let engine = Engine::default();
         let empty = b"\0asm\x01\0\0\0".to_vec();
@@ -4217,12 +4462,14 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "wasm")]
     fn serial_compile_starts_above_the_large_module_threshold() {
         assert!(!serial_compile(SERIAL_COMPILE_WASM_BYTES));
         assert!(serial_compile(SERIAL_COMPILE_WASM_BYTES + 1));
     }
 
     #[test]
+    #[cfg(feature = "wasm")]
     fn serial_compiled_module_loads_under_the_parallel_engine() {
         let serial = retail_engine(false, false).expect("serial engine");
         let module = compile_module(&serial, b"\0asm\x01\0\0\0".to_vec())
@@ -4235,6 +4482,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "wasm")]
     fn decode_gap_census_dedupes_by_reason_with_evidence() {
         let gap = |addr, raw, reason| transpiler::DecodeGap { addr, raw, reason };
         let gaps = vec![
@@ -4257,6 +4505,7 @@ mod tests {
         assert_eq!(census[2].1, 1);
     }
 
+    #[cfg(feature = "wasm")]
     fn run_thumb(halfwords: &[u16]) -> Result<crate::Vm, crate::RunError> {
         let code: Vec<u8> = halfwords.iter().flat_map(|h| h.to_le_bytes()).collect();
         let abi = crate::HostAbi::default();
@@ -4274,6 +4523,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "wasm")]
     fn a_breakpoint_traps_at_runtime_and_a_walk_off_returns() {
         // `bkpt #0; bx lr` must fault, not return.
         assert!(run_thumb(&[0xbe00, 0x4770]).is_err(), "bkpt traps");
@@ -4293,6 +4543,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "wasm")]
     fn vmul_vmla_vmls_i8_compute_wrapping_byte_products() {
         let a: [u8; 16] = [0, 1, 2, 127, 128, 255, 16, 32, 3, 5, 7, 11, 13, 17, 19, 23];
         let b: [u8; 16] =

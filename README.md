@@ -179,11 +179,16 @@ cd projects/vitaslop-web && node build.mjs && node serve.mjs
 ## Dynarmic engine
 
 The `dynarmic-engine` branch wires Dynarmic into retail boot. The
-Android CI APK compiles it (`--features dynarmic`) and selects it
-by default, so games start without the
-Wasm transpile and Cranelift compile. `VITASLOP_DYNARMIC=0` forces
-the Wasm/Cranelift backend, which also remains the fallback if
-Dynarmic construction fails before guest code runs.
+Android CI APK compiles it (`--features dynarmic`) and ships it as
+the only engine: the Android build takes the native crate without
+its default `wasm` feature, so no wasmtime/Cranelift (and no
+transpile or compile cache) reaches the APK, and CI fails if a
+wasmtime/Cranelift symbol appears in the native library. A Dynarmic
+construction failure there is a boot error, not a fallback.
+Desktop and the tools keep the Wasm/Cranelift backend by default;
+a build carrying both engines selects Dynarmic by default,
+`VITASLOP_DYNARMIC=0` forces the Wasm backend there, and a
+construction failure falls back to it.
 
 Dynarmic is included as a Git submodule at `external/dynarmic`, pointing
 to [Solven190/Vitaks](https://github.com/Solven190/Vitaks), our fork of

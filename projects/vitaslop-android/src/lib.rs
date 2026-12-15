@@ -1,4 +1,7 @@
-//! Android host: JNI entry points over the native engine.
+//! Android host: JNI entry points over the native engine. The shipped
+//! build is Dynarmic-only: the native crate is taken without its Wasm
+//! engine, so there is no transpile, no Cranelift compile pool and no
+//! compiled-module cache on this path.
 //!
 //! Kotlin drives the run from one render thread: `nativeBoot` once, then
 //! `nativeRunFrames` + `nativePresent` per frame. Boot and guest execution
@@ -9,8 +12,8 @@
 
 /// >>> EVERY ALLOCATION IS COUNTED, as on the desktop.
 ///
-/// The transpile's `RUST HEAP peaked` line reads these counters; without a
-/// counting allocator here it always reads 0 MB, so a compile that dies for
+/// The boot's `RUST HEAP peaked` line reads these counters; without a
+/// counting allocator here it always reads 0 MB, so a boot that dies for
 /// memory leaves no heap number behind.
 #[global_allocator]
 static ALLOC: vitaslop_platform::heap::Counting<std::alloc::System> =
@@ -25,7 +28,7 @@ mod logging;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use jni::objects::{JByteArray, JClass, JIntArray, JLongArray, JObject, JShortArray, JString};
@@ -37,7 +40,6 @@ use jni::JavaVM;
 use vitaslop_frontend::settings::effective;
 use vitaslop_native::{
     BootContent, RunReport, SaveStore, ThreadedScheduler, VitaEnv, boot_retail_exec_content,
-    compile_cache::{COMPAT_EPOCH, CompileCache},
 };
 use vitaslop_platform::knobs::{OVERRIDABLE, set_override};
 use vitaslop_runtime::capture::Scene;
@@ -73,11 +75,7 @@ const STALL_REPEAT: Duration = Duration::from_secs(60);
 const STALL_MAX_REPORTS: u32 = 3;
 const STALL_MAX_LINES: usize = 80;
 
-/// Compile pool bounds.
-const COMPILE_WORKERS: usize = 4;
-const COMPILE_WORKER_STACK: usize = 32 * 1024 * 1024;
-
-/// Guest worker stack, matching the compile pool. Boot and guest
+/// Guest worker stack. Boot and guest
 /// execution run here, never on the ART coroutine thread that called
 /// into JNI: that thread has no explicit stack size, while Dynarmic
 /// translation/emission and Rust host dispatch both need deep frames
@@ -167,26 +165,6 @@ fn bridge() -> &'static Mutex<BridgeState> {
 
 fn lock_bridge() -> std::sync::MutexGuard<'static, BridgeState> {
     bridge().lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Initialize the compile pool once.
-fn init_compile_pool() {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
-        if let Err(error) = rayon::ThreadPoolBuilder::new()
-            .num_threads(COMPILE_WORKERS)
-            .stack_size(COMPILE_WORKER_STACK)
-            .build_global()
-        {
-            tracing::warn!(target: "vitaslop::android", "compile pool: {error}");
-        } else {
-            tracing::info!(
-                target: "vitaslop::status",
-                "compile pool: {COMPILE_WORKERS} workers, {} MiB stacks",
-                COMPILE_WORKER_STACK / (1024 * 1024)
-            );
-        }
-    });
 }
 
 type GuestJob = Box<dyn FnOnce() + Send>;
@@ -593,7 +571,6 @@ fn native_init(
             ),
         }
     }
-    init_compile_pool();
     // Base knobs for every run; SMP stays off for v1.
     apply_knob("VITASLOP_FRAME_TOPUP", "0");
     apply_knob("VITASLOP_GXP_LIVE", "1");
@@ -624,7 +601,7 @@ pub unsafe extern "system" fn Java_org_vitaslop_android_NativeBridge_nativeBoot(
     })
 }
 
-fn boot_content(files_dir: &str, game_dir: &str) -> (BootContent, String) {
+fn boot_content(files_dir: &str, game_dir: &str) -> BootContent {
     let title_id = std::path::Path::new(game_dir)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -637,32 +614,12 @@ fn boot_content(files_dir: &str, game_dir: &str) -> (BootContent, String) {
     ]);
     let update = root.join("patch").join(&title_id);
     let repatch = root.join("repatch").join(&title_id);
-    let mut suffix = String::new();
-    for (dir, record, label) in [
-        (&update, "update.json", "gp"),
-        (&repatch, "repatch.json", "rp"),
-    ] {
-        if let Ok(text) = std::fs::read_to_string(dir.join(record))
-            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
-            && !value
-                .get("disabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            && let Some(hash) = value.get("codeHash").and_then(|v| v.as_str())
-            && !hash.is_empty()
-        {
-            suffix.push_str(&format!("+{label}{hash}"));
-        }
+    BootContent {
+        title_id: title_id.clone(),
+        addons: Some(root.join("addons").join(&title_id)),
+        update: Some(update),
+        repatch: Some(repatch),
     }
-    (
-        BootContent {
-            title_id: title_id.clone(),
-            addons: Some(root.join("addons").join(&title_id)),
-            update: Some(update),
-            repatch: Some(repatch),
-        },
-        suffix,
-    )
 }
 
 fn native_boot(
@@ -762,22 +719,15 @@ fn native_boot_inner(
         vitaslop_frontend::settings::Scaling::Fit => gfx::Scaling::Fit,
     };
     let world = AndroidWorld::new(input);
-    // Compiled modules are cached under the game dir, keyed on the
-    // compatibility epoch so app updates reuse them while it is unchanged.
-    let (content, suffix) = boot_content(&files_dir, &game_dir);
-    let cache = CompileCache::new_with_token(
-        std::path::Path::new(&game_dir),
-        &format!("eboot.bin{suffix}"),
-        COMPAT_EPOCH,
-    );
-    // PC tracking names a trap's block by guest PC.
-    vitaslop_transpiler::set_track_pc(true);
+    let content = boot_content(&files_dir, &game_dir);
+    // No compile cache: that cache holds transpiled, Cranelift-compiled
+    // modules, and this build carries no Wasm engine to make them.
     let mut sched = match boot_retail_exec_content(
         &game_dir,
         Box::new(world),
         QUANTUM_FUEL,
         None,
-        Some(&cache),
+        None,
         Some(&content),
     ) {
         Ok(sched) => sched,
@@ -1082,20 +1032,13 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
     let _booting = ClearBootingOnDrop(lock_bridge().booting.clone());
     // Boot without the bridge lock, so input, pause, shutdown and
     // Diagnostics are not blocked on it.
-    let (content, suffix) = boot_content(&files_dir, &game_dir);
-    let cache = CompileCache::new_with_token(
-        std::path::Path::new(&game_dir),
-        &format!("{path}{suffix}"),
-        COMPAT_EPOCH,
-    );
-    // PC tracking on for this run.
-    vitaslop_transpiler::set_track_pc(true);
+    let content = boot_content(&files_dir, &game_dir);
     let mut next = match boot_retail_exec_content(
         &game_dir,
         Box::new(AndroidWorld::new(input)),
         QUANTUM_FUEL,
         Some(&path),
-        Some(&cache),
+        None,
         Some(&content),
     ) {
         Ok(next) => next,

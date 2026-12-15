@@ -202,6 +202,8 @@ fn fire(what: &str, frame: u64, stuck: Duration) -> ! {
         Err(e) => eprintln!("watchdog: NO scheduler state - {e}"),
     }
     // The block histogram, if the run was transpiled with the hooks. Silent when it was not.
+    // A Dynarmic-only build has no transpiled blocks to histogram.
+    #[cfg(feature = "wasm")]
     crate::dump_block_hist(TOP);
     eprintln!("=== STALL WATCHDOG: stopping the process (exit {STALL_EXIT_CODE}) ===");
     // Nothing the run would write on the way out gets written - see the module note.
