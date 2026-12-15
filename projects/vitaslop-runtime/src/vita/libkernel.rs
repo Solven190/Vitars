@@ -2113,6 +2113,8 @@ pub(super) fn clib_vdprintf(ctx: &mut GuestCtx, st: &mut VitaState) {
 }
 
 /// void *sceClibMemcpy(void *dst, const void *src, SceSize len)
+/// void *memcpy(void *dst, const void *src, unsigned int len) (SceSysmem)
+/// void *memmove(void *dst, const void *src, unsigned int len) (SceSysmem)
 #[hostcall]
 pub(super) fn clib_memcpy(ctx: &mut GuestCtx, dst: Ptr, src: Ptr, len: u32) -> Ptr {
     let bytes = ctx.read_bytes(src.addr(), len as usize);
@@ -7918,5 +7920,66 @@ mod sysmem_strstr_tests {
         assert_eq!(run(&mut b, STRNCPY, [0x170, 0x180, 3]), 0x170, "exact fit");
         assert_eq!(&b[0x170..0x174], b"hi\x00\xEE", "terminator in length");
         assert_eq!(&b[0x180..0x188], b"hi\x00junk\x00", "source unchanged");
+    }
+}
+
+#[cfg(test)]
+mod sysmem_memcpy_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// The SceSysmem plain `memcpy` and `memmove` exports,
+    /// dispatched by their raw NIDs: each copies exactly
+    /// the given number of bytes and answers the
+    /// destination; `memmove` copies as if through a
+    /// temporary, so overlapping ranges in either
+    /// direction keep the source bytes as they were.
+    #[test]
+    fn sysmem_memcpy_and_memmove_copy_bytes() {
+        const MEMCPY: u32 = 0x40C8_8316;
+        const MEMMOVE: u32 = 0x6CC9_C1A1;
+        assert_eq!(crate::nid::name(MEMCPY), "memcpy");
+        assert_eq!(crate::nid::name(MEMMOVE), "memmove");
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        b[0x100..0x108].copy_from_slice(b"ab\x00\xffcd\x00z");
+        b[0x180..0x188].copy_from_slice(b"abcdefgh");
+        let mut run = |b: &mut [u8], nid: u32, args: [u32; 3]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..3].copy_from_slice(&args);
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        assert_eq!(run(&mut b, MEMCPY, [0x140, 0x100, 8]), 0x140, "dst answer");
+        assert_eq!(&b[0x140..0x149], b"ab\x00\xffcd\x00z\xEE", "exact bytes");
+        assert_eq!(&b[0x100..0x108], b"ab\x00\xffcd\x00z", "source unchanged");
+        assert_eq!(run(&mut b, MEMCPY, [0x150, 0x100, 0]), 0x150, "zero len");
+        assert_eq!(&b[0x150..0x154], b"\xEE\xEE\xEE\xEE", "nothing written");
+        assert_eq!(run(&mut b, MEMCPY, [0x100, 0x100, 8]), 0x100, "self copy");
+        assert_eq!(&b[0x100..0x108], b"ab\x00\xffcd\x00z", "self copy keeps bytes");
+        assert_eq!(run(&mut b, MEMCPY, [0x160, 0x100, 1]), 0x160, "one byte");
+        assert_eq!(&b[0x160..0x163], b"a\xEE\xEE", "one byte only");
+        assert_eq!(run(&mut b, MEMMOVE, [0x1A0, 0x100, 8]), 0x1A0, "dst answer");
+        assert_eq!(&b[0x1A0..0x1A9], b"ab\x00\xffcd\x00z\xEE", "exact bytes");
+        assert_eq!(run(&mut b, MEMMOVE, [0x1B0, 0x100, 0]), 0x1B0, "zero len");
+        assert_eq!(&b[0x1B0..0x1B4], b"\xEE\xEE\xEE\xEE", "nothing written");
+        // Overlap with the destination above the source.
+        assert_eq!(run(&mut b, MEMMOVE, [0x182, 0x180, 6]), 0x182, "shift right");
+        assert_eq!(&b[0x180..0x189], b"ababcdef\xEE", "as if through a temporary");
+        // Overlap with the destination below the source.
+        assert_eq!(run(&mut b, MEMMOVE, [0x180, 0x182, 6]), 0x180, "shift left");
+        assert_eq!(&b[0x180..0x189], b"abcdefef\xEE", "as if through a temporary");
+        assert_eq!(run(&mut b, MEMMOVE, [0x180, 0x180, 8]), 0x180, "self move");
+        assert_eq!(&b[0x180..0x188], b"abcdefef", "self move keeps bytes");
     }
 }
