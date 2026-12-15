@@ -1335,6 +1335,8 @@ pub mod services {
     pub const LSDB_QUERY_CONTEXT_TEST_AND_CLEAR_FLAG: u32 = 0x9249_13DF;
     /// sceLsdbQueryGetConfigInt64: detached context answers the default.
     pub const LSDB_QUERY_GET_CONFIG_INT64: u32 = 0x61F1_7FDA;
+    /// sceLsdbGetConfigInt64FromDatabase: shared database closed here.
+    pub const LSDB_GET_CONFIG_INT64_FROM_DATABASE: u32 = 0x3358_7611;
     /// sceSblUsInformUpdateOngoing: no system-root callback here.
     pub const SBL_US_INFORM_UPDATE_ONGOING: u32 = 0xD0CB_50AC;
     /// sceCompatIsPocketStationTitle: Vita title here, never PocketStation.
@@ -3569,6 +3571,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::LSDB_PARSE_VERSION2 => "sceLsdbParseVersion2",
         sv::LSDB_QUERY_CONTEXT_TEST_AND_CLEAR_FLAG => "sceLsdbQueryContextTestAndClearFlag",
         sv::LSDB_QUERY_GET_CONFIG_INT64 => "sceLsdbQueryGetConfigInt64",
+        sv::LSDB_GET_CONFIG_INT64_FROM_DATABASE => "sceLsdbGetConfigInt64FromDatabase",
         sv::SBL_US_INFORM_UPDATE_ONGOING => "sceSblUsInformUpdateOngoing",
         sv::COMPAT_IS_POCKET_STATION_TITLE => "sceCompatIsPocketStationTitle",
         sv::APPUTIL_INIT => "sceAppUtilInit",

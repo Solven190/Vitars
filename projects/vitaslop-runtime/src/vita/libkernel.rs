@@ -642,6 +642,23 @@ pub(super) fn lsdb_query_get_config_int64(ctx: &mut GuestCtx, _st: &mut VitaStat
     ctx.regs[1] = ctx.arg(3);
 }
 
+/// SceInt64 sceLsdbGetConfigInt64FromDatabase(
+///     SceLsdbAppDatabase *database, SceUInt32 key,
+///     SceInt64 default_value)
+///
+/// Return a 64-bit config value, or the caller's default value when
+/// the key or the process's shared database is unavailable; the
+/// wrapper does not select a separate connection. The shared AppDB
+/// connection is already closed in this runtime and opening it is
+/// unhandled, so every call is the unavailable case and answers
+/// the default value unchanged, whatever wrapper and key it
+/// carries, and nothing is read or written. The marshalling is
+/// the query form's: the 64-bit default arrives in the
+/// even-aligned r2:r3 pair and the answer goes in r0:r1.
+pub(super) fn lsdb_get_config_int64_from_database(ctx: &mut GuestCtx, st: &mut VitaState) {
+    lsdb_query_get_config_int64(ctx, st);
+}
+
 /// int sceCompatIsPocketStationTitle(void)
 ///
 /// Check whether the current title is a PocketStation game. The
@@ -5083,6 +5100,66 @@ mod lsdb_query_get_config_int64_tests {
             run(&mut b, 0xDEAD_BEEF, 7, i64::MIN),
             i64::MIN,
             "no attach stored this context"
+        );
+        assert_eq!(b, before, "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod lsdb_get_config_int64_from_database_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceLsdbGetConfigInt64FromDatabase`, dispatched by its raw
+    /// NID: the published header returns a 64-bit config value, or
+    /// the caller's default value when the key or the process's
+    /// shared database is unavailable, and the wrapper does not
+    /// select a separate connection. The shared AppDB connection
+    /// is already closed in this runtime and opening it is
+    /// unhandled, so every call is the unavailable case and
+    /// answers the default value unchanged in r0:r1, whatever
+    /// wrapper and key it carries, and guest memory is untouched.
+    #[test]
+    fn get_config_int64_from_database_answers_default_when_unavailable() {
+        const GET_CONFIG: u32 = 0x3358_7611;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        b[0x100..0x104].copy_from_slice(&0u32.to_le_bytes());
+        let before = b.clone();
+        let mut run = |b: &mut [u8], database: u32, key: u32, default: i64| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = database;
+            regs[1] = key;
+            regs[2] = default as u32;
+            regs[3] = (default >> 32) as u32;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, GET_CONFIG, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{GET_CONFIG:#010x} must dispatch, not stop the run"
+            );
+            (regs[0] as u64 | (regs[1] as u64) << 32) as i64
+        };
+        assert_eq!(run(&mut b, 0, 0, 0), 0, "no wrapper");
+        assert_eq!(
+            run(&mut b, 0x100, 1, -1),
+            -1,
+            "a zero state word selects no connection"
+        );
+        assert_eq!(
+            run(&mut b, 0x100, u32::MAX, 0x1234_5678_9ABC_DEF0u64 as i64),
+            0x1234_5678_9ABC_DEF0u64 as i64,
+            "both default halves pass through"
+        );
+        assert_eq!(
+            run(&mut b, 0xDEAD_BEEF, 7, i64::MIN),
+            i64::MIN,
+            "no open stored this wrapper"
         );
         assert_eq!(b, before, "nothing is written");
     }

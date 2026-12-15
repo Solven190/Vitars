@@ -3244,6 +3244,9 @@ fn dispatch_inner(
         sv_nid::LSDB_QUERY_GET_CONFIG_INT64 => {
             cont!(libkernel::lsdb_query_get_config_int64(ctx, st))
         }
+        sv_nid::LSDB_GET_CONFIG_INT64_FROM_DATABASE => {
+            cont!(libkernel::lsdb_get_config_int64_from_database(ctx, st))
+        }
         sv_nid::SBL_US_INFORM_UPDATE_ONGOING => {
             cont!(libkernel::sbl_us_inform_update_ongoing(ctx, st))
         }
