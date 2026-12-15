@@ -926,6 +926,37 @@ pub(super) fn lsdb_unregister_app_info_observer(
     0
 }
 
+/// SceLsdbLiveAreaFrameItem *sceLsdbLiveAreaFrameGetItem(
+///     const SceLsdbLiveAreaFrame *frame, SceSize index)
+///
+/// Return one indexed liveitem from a parsed frame, or NULL
+/// (`psp2/lsdb.h` lines 2336-2337). The frame record is the
+/// published 0x48-byte layout (lines 998-1011): its liveitem
+/// vector pointer and count are the record's last-but-one
+/// fields, at byte offsets 56 and 60 once the eight-byte
+/// revision field's alignment is honoured, which is also the
+/// only placement that reaches the published record size. An
+/// index inside the count answers that vector entry unchanged
+/// and every other index answers NULL, reading only the two
+/// tail words and the selected entry and writing nothing. The
+/// header publishes no null-frame answer, so a NULL frame
+/// answers NULL here, stated plainly as the model rather than
+/// a published rule.
+#[hostcall]
+pub(super) fn lsdb_livearea_frame_get_item(
+    ctx: &mut GuestCtx,
+    _st: &mut VitaState,
+    frame: Ptr,
+    index: u32,
+) -> u32 {
+    if frame.is_null() || index >= ctx.read_u32(frame.addr().wrapping_add(60)) {
+        0
+    } else {
+        let items = ctx.read_u32(frame.addr().wrapping_add(56));
+        ctx.read_u32(items.wrapping_add(index.wrapping_mul(4)))
+    }
+}
+
 /// int sceAVConfigMuteOn(void)
 ///
 /// Turns mute on (`psp2/avconfig.h` lines 67-73): the published
@@ -7293,5 +7324,57 @@ mod lsdb_unregister_observer_tests {
             b[..0x100].iter().all(|&x| x == 0xEE),
             "nothing before the record is written"
         );
+    }
+}
+
+#[cfg(test)]
+mod lsdb_frame_get_item_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceLsdbLiveAreaFrameGetItem`, dispatched by its raw NID:
+    /// the published header returns one indexed liveitem from a
+    /// parsed frame, or NULL. The frame record carries its item
+    /// vector and count at the published layout's tail, so an
+    /// in-range index answers that item pointer and every other
+    /// index answers NULL, writing nothing.
+    #[test]
+    fn lsdb_frame_get_item_returns_indexed_liveitem_or_null() {
+        const CALL: u32 = 0x92D3_A2EA;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        // Frame at 0x100: items vector at +56, item count at +60.
+        b[0x138..0x13C].copy_from_slice(&0x180u32.to_le_bytes());
+        b[0x13C..0x140].copy_from_slice(&2u32.to_le_bytes());
+        b[0x180..0x184].copy_from_slice(&0x200u32.to_le_bytes());
+        b[0x184..0x188].copy_from_slice(&0x240u32.to_le_bytes());
+        let before = b.clone();
+        let call = |st: &mut VitaState, b: &mut [u8], frame: u32, index: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = frame;
+            regs[1] = index;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, CALL, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{CALL:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        assert_eq!(call(&mut st, &mut b, 0x100, 0), 0x200, "first liveitem");
+        assert_eq!(call(&mut st, &mut b, 0x100, 1), 0x240, "second liveitem");
+        assert_eq!(call(&mut st, &mut b, 0x100, 2), 0, "past the count is NULL");
+        assert_eq!(
+            call(&mut st, &mut b, 0x100, u32::MAX),
+            0,
+            "huge index is NULL"
+        );
+        assert_eq!(call(&mut st, &mut b, 0, 0), 0, "null frame is NULL");
+        assert_eq!(b, before, "guest memory is byte-identical");
     }
 }

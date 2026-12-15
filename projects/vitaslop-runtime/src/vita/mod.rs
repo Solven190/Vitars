@@ -3307,6 +3307,9 @@ fn dispatch_inner(
         sv_nid::LSDB_UNREGISTER_APP_INFO_OBSERVER => {
             cont!(libkernel::lsdb_unregister_app_info_observer(ctx, st))
         }
+        sv_nid::LSDB_LIVEAREA_FRAME_GET_ITEM => {
+            cont!(libkernel::lsdb_livearea_frame_get_item(ctx, st))
+        }
         sv_nid::AVCONFIG_MUTE_ON => {
             cont!(libkernel::avconfig_mute_on(ctx, st))
         }
