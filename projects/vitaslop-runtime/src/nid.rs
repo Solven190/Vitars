@@ -2365,6 +2365,7 @@ pub mod voice {
     pub const GET_RESOURCE_INFO: u32 = 0x6E46_950E;
     pub const SET_PORT_ATTR: u32 = 0x9B0D_3490;
     pub const RESET_PORT: u32 = 0x5E1C_E910;
+    pub const PAUSE_PORT: u32 = 0x23C6_B16B;
 }
 
 /// ScePvf: the Vita font library. A title creates a lib, configures em/resolution/
@@ -3818,6 +3819,7 @@ pub fn name(func_nid: u32) -> &'static str {
         vo::GET_RESOURCE_INFO => "sceVoiceGetResourceInfo",
         vo::SET_PORT_ATTR => "sceVoiceSetPortAttr",
         vo::RESET_PORT => "sceVoiceResetPort",
+        vo::PAUSE_PORT => "sceVoicePausePort",
         tm::OPEN_TIMER => "sceKernelOpenTimer",
         tm::CLOSE_TIMER => "sceKernelCloseTimer",
         tm::DELETE_TIMER => "sceKernelDeleteTimer",
