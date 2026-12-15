@@ -3288,6 +3288,9 @@ fn dispatch_inner(
         sv_nid::LSDB_IS_LIVEAREA_ACTIVITY_SUPPORTED => {
             cont!(libkernel::lsdb_is_livearea_activity_supported(ctx, st))
         }
+        sv_nid::LSDB_APP_INFO_EXISTS | sv_nid::LSDB_QUERY_APP_INFO_EXISTS => {
+            cont!(libkernel::lsdb_appinfo_exists(ctx, st))
+        }
         sv_nid::AVCONFIG_MUTE_ON => {
             cont!(libkernel::avconfig_mute_on(ctx, st))
         }

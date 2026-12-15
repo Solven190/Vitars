@@ -796,6 +796,26 @@ pub(super) fn lsdb_is_livearea_activity_supported(_st: &mut VitaState, _app_info
     0
 }
 
+/// int sceLsdbAppInfoExists(SceLsdbAppDatabase *database,
+///     const SceLsdbString *title_id) and
+/// int sceLsdbQueryAppInfoExists(SceLsdbQueryContext *context,
+///     const SceLsdbString *title_id)
+///
+/// The AppInfo existence checks (`psp2/lsdb.h` lines 1327-1331
+/// and 1625-1629): each answers nonzero when a title has AppInfo
+/// rows, and 0 rather than `SCE_LSDB_ERROR_INVALID_HANDLE` when
+/// the AppDB is closed or the query context is detached. No
+/// AppDB can be open in this runtime - `sceLsdbOpen` is
+/// unhandled - and no context can be attached, because
+/// `sceLsdbQueryContextOpen` is unhandled too, so every call is
+/// the closed or detached case and answers 0, whatever wrapper,
+/// context and title pointers it carries, reading and writing
+/// no guest memory.
+#[hostcall]
+pub(super) fn lsdb_appinfo_exists(_st: &mut VitaState, _wrapper: Ptr, _title_id: Ptr) -> i32 {
+    0
+}
+
 /// int sceAVConfigMuteOn(void)
 ///
 /// Turns mute on (`psp2/avconfig.h` lines 67-73): the published
@@ -6886,6 +6906,49 @@ mod lsdb_livearea_activity_supported_tests {
                     "{getter:#010x} must dispatch, not stop the run"
                 );
                 assert_eq!(regs[0], 0, "{getter:#010x} answers 0");
+            }
+        }
+        assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod lsdb_appinfo_exists_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceLsdbAppInfoExists` and `sceLsdbQueryAppInfoExists`,
+    /// dispatched by their raw NIDs: the published header answers
+    /// nonzero when a title has AppInfo rows, and 0 rather than
+    /// `SCE_LSDB_ERROR_INVALID_HANDLE` when the AppDB is closed or
+    /// the query context is detached. No AppDB can be open and no
+    /// context can be attached in this runtime, so both checks
+    /// answer 0 whatever wrapper, context and title pointers they
+    /// carry, writing nothing.
+    #[test]
+    fn appinfo_exists_answers_zero_when_database_closed() {
+        const CHECKS: [u32; 2] = [0x76EC_65E3, 0x9B5A_BE3E];
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        for check in CHECKS {
+            for wrapper in [0x100u32, 0, 0xDEAD_BEEF] {
+                for title_id in [0x180u32, 0, 0xDEAD_BEEF] {
+                    let mut regs = [0u32; REG_COUNT];
+                    regs[0] = wrapper;
+                    regs[1] = title_id;
+                    regs[13] = 0x3F0;
+                    let mut vfp = [0u32; VFP_ARG_COUNT];
+                    let mut mem = SliceMemory(&mut b);
+                    let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+                    let out = super::super::dispatch(0, check, &mut ctx, &mut st);
+                    assert!(
+                        matches!(out, SvcOutcome::Continue),
+                        "{check:#010x} must dispatch, not stop the run"
+                    );
+                    assert_eq!(regs[0], 0, "{check:#010x} answers 0");
+                }
             }
         }
         assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
