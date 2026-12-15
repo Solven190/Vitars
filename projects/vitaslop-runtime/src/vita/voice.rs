@@ -399,6 +399,29 @@ pub(super) fn set_port_attr(
     }
 }
 
+/// int sceVoiceResetPort(SceVoicePortId port_id)
+///
+/// Clear one port's buffered data and reset its processing state
+/// (`psp2/voice.h`): an ACTIVE port becomes IDLE and the other
+/// states keep theirs. No port here ever holds buffered data or
+/// reaches ACTIVE - there is no session behind it and its reads
+/// already return zero bytes - so resetting an existing port
+/// answers 0 and changes nothing a title can observe, and the
+/// port stays live with its mute flag and volume. An id that
+/// names no existing port is refused with
+/// `SCE_VOICE_ERROR_INVALID_PORT_ID`, the code the published
+/// error enum gives an out-of-range or unallocated id and the
+/// one [`set_port_attr`] answers for the same case. Nothing is
+/// written to guest memory either way.
+#[hostcall]
+pub(super) fn reset_port(_ctx: &mut GuestCtx, st: &mut VitaState, id: u32) -> i32 {
+    if st.voice.has(id) {
+        0
+    } else {
+        SCE_VOICE_ERROR_INVALID_PORT_ID
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,5 +785,63 @@ mod tests {
         assert_eq!(run(&mut st, &mut b, 101), invalid, "version 101");
         assert_eq!(run(&mut st, &mut b, 0), invalid, "version 0");
         assert_eq!(run(&mut st, &mut b, 100), 0, "published version");
+    }
+
+    /// `sceVoiceResetPort`, dispatched by its raw NID: an unknown
+    /// port id is refused with the published invalid-port-id
+    /// error, an existing port resets to 0 and stays live with
+    /// its settings, and a deleted port is refused again,
+    /// writing nothing to guest memory.
+    #[test]
+    fn reset_port_clears_a_live_port_and_refuses_unknown_ids() {
+        const INIT: u32 = 0x805C_C20F;
+        const CREATE_PORT: u32 = 0xFA4E_57B1;
+        const DELETE_PORT: u32 = 0xAE46_564D;
+        const SET_MUTE_FLAG: u32 = 0x0B9E_4AE2;
+        const GET_MUTE_FLAG: u32 = 0xC913_F7E9;
+        const RESET_PORT: u32 = 0x5E1C_E910;
+        let mut st = VitaState::new(0, 0x800, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xA5u8; 0x800];
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, arg0: u32, arg1: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = arg0;
+            regs[1] = arg1;
+            regs[13] = 0x700;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut st, &mut b, INIT, 0x100, 100), 0);
+        assert_eq!(
+            run(&mut st, &mut b, RESET_PORT, 0x999, 0),
+            0x804E_0804u32 as i32,
+            "unknown port id"
+        );
+        assert_eq!(run(&mut st, &mut b, CREATE_PORT, 0x40, 0x100), 0);
+        let port = u32::from_le_bytes(b[0x40..0x44].try_into().unwrap());
+        assert_eq!(port, 0x100);
+        assert_eq!(run(&mut st, &mut b, SET_MUTE_FLAG, port, 1), 0);
+        let before = b.clone();
+        assert_eq!(run(&mut st, &mut b, RESET_PORT, port, 0), 0, "live port");
+        assert_eq!(b, before, "guest memory is byte-identical");
+        // The port stays live with its settings after the reset.
+        assert_eq!(run(&mut st, &mut b, GET_MUTE_FLAG, port, 0x80), 0);
+        assert_eq!(
+            u16::from_le_bytes(b[0x80..0x82].try_into().unwrap()),
+            1,
+            "mute flag survives the reset"
+        );
+        assert_eq!(run(&mut st, &mut b, DELETE_PORT, port, 0), 0);
+        assert_eq!(
+            run(&mut st, &mut b, RESET_PORT, port, 0),
+            0x804E_0804u32 as i32,
+            "deleted port id"
+        );
     }
 }
