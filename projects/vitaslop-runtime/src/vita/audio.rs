@@ -430,13 +430,18 @@ fn no_ngs_mix() -> bool {
 }
 
 /// int sceAudioOutGetAdopt(SceAudioOutPortType type)
-/// "Get status of port type": returns (1) if a port of `type` is currently in use
-/// for sound generation, (0) otherwise. A title polls this before opening a port to
-/// see whether the type is already claimed; we report it from the adopted ports,
-/// so a BGM or voice port opened under manual adopt mode does not claim its type.
+///
+/// Whether this process adopts the selected profile, read off the adopted
+/// ports, so a BGM or voice port opened under manual adopt mode does not
+/// claim its type. The MAIN selector also answers 1 when the process has
+/// no selected MAIN port, as FW 3.60 does; a MAIN port here is adopted
+/// from the moment it opens, so that case and the open case agree.
 #[hostcall]
 pub(super) fn out_get_adopt(_ctx: &mut GuestCtx, st: &mut VitaState, ty: i32) -> i32 {
-    i32::from(st.audio_state.ports.iter().any(|p| p.ty == ty && p.adopted))
+    let ports = &st.audio_state.ports;
+    let adopted = ports.iter().any(|p| p.ty == ty && p.adopted);
+    let no_main_selected = ty == 0 && !ports.iter().any(|p| p.ty == 0);
+    i32::from(adopted || no_main_selected)
 }
 
 /// int sceAudioOutSetAdoptMode(SceAudioOutAdoptMode mode)
@@ -1230,6 +1235,35 @@ mod get_config_tests {
         let voice = run(&mut st, OPEN_PORT, [2, 256, 16_000, 0]);
         assert!(voice > 0);
         assert_eq!(run(&mut st, GET_ADOPT, [2, 0, 0, 0]), 1, "automatic voice");
+    }
+
+    /// `sceAudioOutGetAdopt`, dispatched by its raw NID: the MAIN selector
+    /// answers 1 when no MAIN port is selected, as well as while an adopted
+    /// MAIN port is open; BGM and voice still answer from their own ports.
+    #[test]
+    fn get_adopt_main_answers_one_without_a_main_port() {
+        const OPEN_PORT: u32 = 0x5BC3_41E4;
+        const RELEASE_PORT: u32 = 0x69E2_E6B5;
+        const GET_ADOPT: u32 = 0x12FB_1767;
+        let mut st = VitaState::new(0, 64, Box::new(DeterministicWorld::default()));
+        // No port selected at all: MAIN answers 1, the others 0.
+        assert_eq!(run(&mut st, GET_ADOPT, [0, 0, 0, 0]), 1, "no MAIN port");
+        assert_eq!(run(&mut st, GET_ADOPT, [1, 0, 0, 0]), 0, "no BGM port");
+        assert_eq!(run(&mut st, GET_ADOPT, [2, 0, 0, 0]), 0, "no voice port");
+        // A BGM port alone does not select a MAIN port.
+        let bgm = run(&mut st, OPEN_PORT, [1, 512, 48_000, 1]);
+        assert!(bgm > 0);
+        assert_eq!(run(&mut st, GET_ADOPT, [0, 0, 0, 0]), 1, "BGM only");
+        assert_eq!(run(&mut st, GET_ADOPT, [1, 0, 0, 0]), 1, "adopted BGM");
+        assert_eq!(run(&mut st, RELEASE_PORT, [bgm, 0, 0, 0]), 0);
+        // An open MAIN port answers 1, and releasing it returns to the
+        // no-selected-MAIN-port answer rather than 0.
+        let main = run(&mut st, OPEN_PORT, [0, 512, 48_000, 1]);
+        assert!(main > 0);
+        assert_eq!(run(&mut st, GET_ADOPT, [0, 0, 0, 0]), 1, "MAIN open");
+        assert_eq!(run(&mut st, RELEASE_PORT, [main, 0, 0, 0]), 0);
+        assert_eq!(run(&mut st, GET_ADOPT, [0, 0, 0, 0]), 1, "MAIN released");
+        assert_eq!(run(&mut st, GET_ADOPT, [1, 0, 0, 0]), 0, "BGM released");
     }
 
     /// `sceAudioOutSetVolume`, dispatched by its raw NID: `vol` always
