@@ -205,6 +205,48 @@ pub(super) fn replace_all_sync(ctx: &mut GuestCtx, st: &mut VitaState, contents_
     }
 }
 
+/// int sceLiveAreaReplaceAllForTitleSync(const char *contents_path,
+///     const char *title_id, const SceRtcTick *last_modified)
+///
+/// Replace all LiveArea data for a title, synchronously
+/// (`psp2/livearea.h`). Selecting this export bypasses the
+/// implicit-title `app0:`/`savedata0:` source allowlist, so an
+/// externally staged source such as `ux0:data` is permitted. A NULL
+/// or over-255-character `contents_path` is the published
+/// invalid-argument refusal, and a source holding no gate
+/// declaration reports UNRESOLVED, as [`replace_all_sync`] does for
+/// a path it cannot resolve. A NULL or empty `title_id` selects the
+/// calling title and a non-empty one the named title; neither
+/// changes the answer here, and `last_modified` (NULL for a zero
+/// tick) is not stored, because on success the call is the same
+/// accepted no-op as [`replace_all_sync`]: there is no home screen
+/// here to show the replaced gate on, and no LiveArea state changes
+/// that a title can read back.
+#[hostcall]
+pub(super) fn replace_all_for_title_sync(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    contents_path: Ptr,
+    _title_id: Ptr,
+    _last_modified: Ptr,
+) -> i32 {
+    if contents_path.is_null() {
+        SCE_LIVEAREA_UTIL_ERROR_INVALID_ARGUMENT
+    } else {
+        let path = ctx.read_cstr(contents_path.addr(), REPLACE_PATH_MAX + 1);
+        if path.len() > REPLACE_PATH_MAX {
+            SCE_LIVEAREA_UTIL_ERROR_INVALID_ARGUMENT
+        } else {
+            let template = format!("{}/template.xml", path.trim_end_matches('/'));
+            if st.read_file(&template).is_none() {
+                SCE_LIVEAREA_UTIL_ERROR_UNRESOLVED
+            } else {
+                0
+            }
+        }
+    }
+}
+
 /// int sceLiveAreaGetFrameRevision(const char *frameName, SceUInt64 *revision)
 ///
 /// # How the shape was established (title at `0x8138a20a`)
@@ -521,6 +563,68 @@ mod tests {
         assert!(st.livearea.bg_app_mode, "flag is recorded");
         assert_eq!(run(&mut st, &mut b), 0, "repeat call");
         assert!(st.livearea.bg_app_mode, "flag stays set");
+        assert_eq!(b, before, "guest memory is byte-identical");
+    }
+
+    /// `sceLiveAreaReplaceAllForTitleSync`, dispatched by its raw
+    /// NID: a NULL or over-255-character source path is the
+    /// published invalid-argument refusal, a source outside the
+    /// implicit-title allowlist holding no gate declaration is
+    /// UNRESOLVED, and the same source holding one answers 0 for a
+    /// named title and for the calling title alike, writing
+    /// nothing to guest memory.
+    #[test]
+    fn replace_all_for_title_sync_bypasses_the_source_allowlist() {
+        use crate::host_calls::GuestCtx;
+        use crate::{SliceMemory, SvcOutcome, VFP_ARG_COUNT};
+        use crate::REG_COUNT;
+
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xA5u8; 0x800];
+        b[0x100..0x112].copy_from_slice(b"ux0:data/livearea\0");
+        b[0x120..0x12A].copy_from_slice(b"PCSE00001\0");
+        for x in &mut b[0x200..0x300] {
+            *x = b'x';
+        }
+        b[0x300] = 0;
+        let before = b.clone();
+        let run = |st: &mut VitaState, b: &mut [u8], args: [u32; 3]| -> i32 {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..3].copy_from_slice(&args);
+            regs[13] = 0x7F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, 0xB057_1F88, &mut ctx, st);
+            assert!(matches!(outcome, SvcOutcome::Continue));
+            regs[0] as i32
+        };
+        let invalid = 0x8010_4002u32 as i32;
+        assert_eq!(run(&mut st, &mut b, [0, 0x120, 0]), invalid, "null path");
+        assert_eq!(
+            run(&mut st, &mut b, [0x200, 0x120, 0]),
+            invalid,
+            "path longer than 255 characters"
+        );
+        assert_eq!(
+            run(&mut st, &mut b, [0x100, 0x120, 0]),
+            0x8010_4003u32 as i32,
+            "allowlist-external source with no gate declaration"
+        );
+        st.add_file(
+            "ux0:data/livearea/template.xml",
+            TEMPLATE.as_bytes().to_vec(),
+        );
+        assert_eq!(
+            run(&mut st, &mut b, [0x100, 0x120, 0x140]),
+            0,
+            "named title, staged source holding a gate"
+        );
+        assert_eq!(
+            run(&mut st, &mut b, [0x100, 0, 0]),
+            0,
+            "calling title, null last-modified"
+        );
         assert_eq!(b, before, "guest memory is byte-identical");
     }
 }

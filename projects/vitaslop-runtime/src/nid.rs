@@ -1080,6 +1080,9 @@ pub mod livearea {
     /// `sceLiveAreaEnableBgAppMode`: foreground-title selection for a
     /// background companion application.
     pub const ENABLE_BG_APP_MODE: u32 = 0x381D_11E6;
+    /// `sceLiveAreaReplaceAllForTitleSync`: replace a title's whole gate
+    /// from a source directory, bypassing the implicit-title allowlist.
+    pub const REPLACE_ALL_FOR_TITLE_SYNC: u32 = 0xB057_1F88;
 }
 
 /// SceAudioIn: the microphone, modelled as MUTED (see [`crate::vita::audioin`]).
@@ -3157,6 +3160,7 @@ pub fn name(func_nid: u32) -> &'static str {
         livearea::GET_REVISION => "sceLiveAreaGetRevision",
         livearea::REPLACE_ALL_SYNC => "sceLiveAreaReplaceAllSync",
         livearea::ENABLE_BG_APP_MODE => "sceLiveAreaEnableBgAppMode",
+        livearea::REPLACE_ALL_FOR_TITLE_SYNC => "sceLiveAreaReplaceAllForTitleSync",
         np::NP_CMP_NP_ID => "sceNpCmpNpId",
         np::NP_SET_PLATFORM_TYPE => "sceNpSetPlatformType",
         np::NP_BASIC_GET_BLOCK_LIST_ENTRY_COUNT => "sceNpBasicGetBlockListEntryCount",
