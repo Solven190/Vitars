@@ -508,6 +508,10 @@ pub mod libkernel {
     pub const CLIB_MEMSET: u32 = 0x6329_80D7;
     pub const CLIB_MEMCMP: u32 = 0x9CC2_BFDF;
     pub const CLIB_STRNLEN: u32 = 0xAC59_5E68;
+    /// Plain `strlen` as exported by SceSysmem.
+    pub const STRLEN_SYSMEM: u32 = 0xCFC6_A9AC;
+    /// Plain `strnlen` as exported by SceSysmem.
+    pub const STRNLEN_SYSMEM: u32 = 0xCD4B_D884;
     pub const CLIB_STRNCPY: u32 = 0xC458_D60A;
     pub const CLIB_STRNCMP: u32 = 0x660D_1F6D;
     pub const CLIB_STRCMP: u32 = 0xA2FB_4D9D;
@@ -3174,6 +3178,8 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::CLIB_MEMSET => "sceClibMemset",
         lk::CLIB_MEMCMP => "sceClibMemcmp",
         lk::CLIB_STRNLEN => "sceClibStrnlen",
+        lk::STRLEN_SYSMEM => "strlen",
+        lk::STRNLEN_SYSMEM => "strnlen",
         paf::STRLEN => "sce_paf_strlen",
         paf::STRCASECMP => "sce_paf_strcasecmp",
         paf::SNPRINTF => "sce_paf_snprintf",

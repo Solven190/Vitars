@@ -2203,6 +2203,7 @@ pub(super) fn clib_memcmp(ctx: &mut GuestCtx, a: Ptr, b: Ptr, len: u32) -> i32 {
 }
 
 /// SceSize sceClibStrnlen(const char *s, SceSize maxlen)
+/// unsigned int strnlen(const char *s, unsigned int n) (SceSysmem)
 #[hostcall]
 pub(super) fn clib_strnlen(ctx: &mut GuestCtx, s: Ptr, maxlen: u32) -> u32 {
     let bytes = ctx.read_bytes(s.addr(), maxlen as usize);
@@ -2210,6 +2211,7 @@ pub(super) fn clib_strnlen(ctx: &mut GuestCtx, s: Ptr, maxlen: u32) -> u32 {
 }
 
 /// size_t sce_paf_strlen(const char *s)
+/// unsigned int strlen(const char *s) (SceSysmem)
 /// The number of bytes before the terminator; the terminator is not counted.
 #[hostcall]
 pub(super) fn paf_strlen(ctx: &mut GuestCtx, s: Ptr) -> u32 {
@@ -7648,5 +7650,63 @@ mod sysmem_aeabi_long_tests {
             0xFFFF_FFFF
         );
         assert_eq!(run(&mut b, ULCMP, [7, 0, 7, 0])[0], 0);
+    }
+}
+
+#[cfg(test)]
+mod sysmem_strlen_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// The SceSysmem plain `strlen` and `strnlen` exports,
+    /// dispatched by their raw NIDs: bytes before the
+    /// terminator, with `strnlen` examining at most the
+    /// given number of bytes, and nothing written.
+    #[test]
+    fn sysmem_strlen_and_strnlen_count_bytes() {
+        const STRLEN: u32 = 0xCFC6_A9AC;
+        const STRNLEN: u32 = 0xCD4B_D884;
+        assert_eq!(crate::nid::name(STRLEN), "strlen");
+        assert_eq!(crate::nid::name(STRNLEN), "strnlen");
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        b[0x100] = 0;
+        b[0x110..0x116].copy_from_slice(b"hello\x00");
+        b[0x120..0x124].copy_from_slice(b"\xC0\xFFa\x00");
+        b[0x130..0x136].copy_from_slice(b"ab\x00xyz");
+        for i in 0..300 {
+            b[0x200 + i] = b'x';
+        }
+        b[0x200 + 300] = 0;
+        let before = b.clone();
+        let mut run = |b: &mut [u8], nid: u32, args: [u32; 2]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..2].copy_from_slice(&args);
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        assert_eq!(run(&mut b, STRLEN, [0x100, 0]), 0, "empty string");
+        assert_eq!(run(&mut b, STRLEN, [0x110, 0]), 5, "hello");
+        assert_eq!(run(&mut b, STRLEN, [0x120, 0]), 3, "high bytes count");
+        assert_eq!(run(&mut b, STRLEN, [0x130, 0]), 2, "past terminator");
+        assert_eq!(run(&mut b, STRLEN, [0x200, 0]), 300, "longer string");
+        assert_eq!(run(&mut b, STRNLEN, [0x110, 0]), 0, "zero limit");
+        assert_eq!(run(&mut b, STRNLEN, [0x110, 3]), 3, "limit inside string");
+        assert_eq!(run(&mut b, STRNLEN, [0x110, 5]), 5, "limit at terminator");
+        assert_eq!(run(&mut b, STRNLEN, [0x110, 99]), 5, "limit past end");
+        assert_eq!(run(&mut b, STRNLEN, [0x100, 99]), 0, "empty string");
+        assert_eq!(run(&mut b, STRNLEN, [0x130, 99]), 2, "end inside limit");
+        assert_eq!(run(&mut b, STRNLEN, [0x200, 300]), 300, "no end in limit");
+        assert_eq!(b, before, "nothing is written");
     }
 }
