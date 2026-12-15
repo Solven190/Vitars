@@ -1094,17 +1094,21 @@ const CALL_FRAME_SIZE: u32 = 8;
 /// and it stays a diagnostic.)
 pub(super) fn backtrace_self(ctx: &mut GuestCtx, _st: &mut VitaState) {
     let (buf, size, pnum, mode) = (ctx.arg(0), ctx.arg(1), ctx.arg(2), ctx.arg(3) as i32);
-    if buf == 0 || pnum == 0 {
+    // The published buffer rules, as [`backtrace_impl`] applies them: a
+    // null buffer only with zero size, a non-null buffer holding at
+    // least one frame, and an optional frame-count pointer.
+    if (buf == 0 && size != 0) || (buf != 0 && size < CALL_FRAME_SIZE) {
         ctx.ret(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
         return;
     }
-    let fits = size >= CALL_FRAME_SIZE;
-    if fits {
+    if buf != 0 {
         let (sp, lr) = (ctx.regs[13], ctx.regs[14]);
         ctx.write_u32(buf, sp);
         ctx.write_u32(buf + 4, lr);
     }
-    ctx.write_u32(pnum, fits as u32);
+    if pnum != 0 {
+        ctx.write_u32(pnum, u32::from(buf != 0));
+    }
     ctx.ret(if mode & BACKTRACE_MODE_DONT_EXCEED != 0 {
         0
     } else {
@@ -3087,9 +3091,65 @@ mod msg_pipe_tests {
         assert_eq!(run(&mut b, [0x100, 0x100, 0x200, 0]), 1);
         assert_eq!((w(&b, 0x100), w(&b, 0x104), w(&b, 0x200)), (0x3F0, 0x8100_1235, 1));
         assert_eq!(run(&mut b, [0x100, 0x100, 0x200, 2]), 0, "DONT_EXCEED returns SCE_OK");
-        assert_eq!(run(&mut b, [0x100, 4, 0x200, 0]), 1);
-        assert_eq!(w(&b, 0x200), 0, "no room for a frame");
         assert_eq!(run(&mut b, [0, 0x100, 0x200, 0]), SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+    }
+
+    /// `sceKernelBacktraceSelf`, dispatched by its raw NID: the published
+    /// declaration allows a null buffer when the size is zero and an
+    /// optional frame-count pointer, and requires a non-null buffer to
+    /// hold at least one frame.
+    #[test]
+    fn backtrace_self_honours_published_buffer_rules() {
+        const BACKTRACE_SELF: u32 = 0xD16C_03B0;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        let mut run = |b: &mut [u8], args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            regs[13] = 0x3F0;
+            regs[14] = 0x8100_1235;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, BACKTRACE_SELF, &mut ctx, &mut st);
+            assert!(matches!(out, SvcOutcome::Continue));
+            regs[0]
+        };
+        let w = |b: &[u8], a: usize| u32::from_le_bytes(b[a..a + 4].try_into().unwrap());
+        let put = |b: &mut [u8], a: usize, v: u32| {
+            b[a..a + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        // Null buffer, zero size: depth only, zero frames written.
+        put(&mut b, 0x200, 0xDEAD_BEEF);
+        assert_eq!(run(&mut b, [0, 0, 0x200, 0]), 1, "depth with no buffer");
+        assert_eq!(w(&b, 0x200), 0, "no frames written");
+        assert_eq!(
+            run(&mut b, [0, 0, 0, 2]),
+            0,
+            "DONT_EXCEED, no count pointer"
+        );
+        // The frame-count pointer is optional with a real buffer too.
+        assert_eq!(run(&mut b, [0x100, 8, 0, 0]), 1);
+        assert_eq!((w(&b, 0x100), w(&b, 0x104)), (0x3F0, 0x8100_1235));
+        // A non-null buffer too small for one frame is refused and
+        // writes nothing, count pointer included.
+        put(&mut b, 0x100, 0xDEAD_BEEF);
+        put(&mut b, 0x200, 0xDEAD_BEEF);
+        for size in [0, 4, 7] {
+            assert_eq!(
+                run(&mut b, [0x100, size, 0x200, 0]),
+                SCE_KERNEL_ERROR_INVALID_ARGUMENT,
+                "buffer size {size}"
+            );
+            assert_eq!(w(&b, 0x100), 0xDEAD_BEEF, "buffer untouched");
+            assert_eq!(w(&b, 0x200), 0xDEAD_BEEF, "count untouched");
+        }
+        // A null buffer with a nonzero size stays refused.
+        assert_eq!(
+            run(&mut b, [0, 8, 0x200, 0]),
+            SCE_KERNEL_ERROR_INVALID_ARGUMENT
+        );
+        assert_eq!(w(&b, 0x200), 0xDEAD_BEEF, "count untouched");
     }
 
     /// The backtrace scans the caller's stack for return addresses in the loaded
