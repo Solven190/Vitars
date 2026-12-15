@@ -6,22 +6,16 @@
 //! Two engines live behind Cargo features. `wasm` (the default) is the
 //! wasmtime-backed engine that runs the transpiler's WASM: `Vm`, a
 //! transpiled module instantiated for host-driven execution, plus the
-//! cooperative `Scheduler` and the parallel `smp` run. `dynarmic` is
-//! the Dynarmic backend the shipped Android build uses instead, with
-//! `wasm` off, so no wasmtime/Cranelift reaches the APK. A build with
-//! neither feature has no engine and refuses to compile (see
-//! `threaded`).
+//! parallel `smp` run. `dynarmic` is the Dynarmic backend the shipped
+//! Android build uses instead, with `wasm` off, so no
+//! wasmtime/Cranelift reaches the APK. A build with neither feature
+//! has no engine and refuses to compile (see `threaded`).
 
 pub use vitaslop_runtime::{
     CtrlFrame, DeterministicWorld, Flags, GuestMemory, ImportDispatch, Record, Replay, RunResult,
     SvcOutcome, TouchFrame, VitaEnv, VitaState, World, WorldEvent, capture, nid,
     software_rasterizer,
 };
-
-#[cfg(feature = "wasm")]
-pub mod sched;
-#[cfg(feature = "wasm")]
-pub use sched::{FrameStop, Scheduler};
 
 /// Parallel guest threads on OS threads - see the module docs. The
 /// parallel run is a Wasm-engine shape (shared linear memory, one

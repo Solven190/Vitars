@@ -51,7 +51,7 @@ fn mirroring() -> bool {
 
 /// Install the subscriber the RIGS get: today's behaviour, unchanged, plus capture.
 ///
-/// `--game`, `--headless`, `import`, `list`, `serve` and `--cube` all land here. Their output
+/// `--game`, `--headless`, `import`, `list` and `serve` all land here. Their output
 /// is read from a terminal by whoever started them, and several recorded repro commands
 /// depend on it, so the mirror is unconditional.
 pub fn init_verbose() {

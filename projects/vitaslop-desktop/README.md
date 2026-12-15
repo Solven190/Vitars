@@ -19,11 +19,10 @@ in a window instead of a canvas.
 
 ## Live, not replayed
 
-- The guest runs on the cooperative scheduler, one frame stepped per redraw, with
-  the real pad injected between frames through the SceCtrl seam. Input genuinely
-  reaches the guest.
+- The guest runs on the threaded scheduler, with the real pad injected through
+  the SceCtrl seam. Input genuinely reaches the guest.
 - `--game <dir>` plays an extracted retail title (decrypt -> link -> transpile);
-  without it, the committed clean-room cube.
+  with no arguments, the shell opens.
 
 ## Headless
 
