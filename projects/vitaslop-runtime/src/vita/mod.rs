@@ -3282,6 +3282,9 @@ fn dispatch_inner(
         sv_nid::LSDB_GET_PARENTAL_LEVEL | sv_nid::LSDB_GET_BOOTABLE => {
             cont!(libkernel::lsdb_parental_bootable(ctx, st))
         }
+        sv_nid::LSDB_GET_EXTENDED_MEMORY_MODE | sv_nid::LSDB_GET_TYPE => {
+            cont!(libkernel::lsdb_extended_memory_type(ctx, st))
+        }
         sv_nid::AVCONFIG_MUTE_ON => {
             cont!(libkernel::avconfig_mute_on(ctx, st))
         }

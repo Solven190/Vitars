@@ -755,6 +755,29 @@ pub(super) fn lsdb_parental_bootable(ctx: &mut GuestCtx, _st: &mut VitaState) {
     ctx.regs[1] = 0xFFFF_FFFF;
 }
 
+/// SceInt64 sceLsdbGetExtendedMemoryMode(
+///     const SceLsdbAppInfo *app_info) and
+/// SceInt32 sceLsdbGetType(const SceLsdbAppInfo *app_info)
+///
+/// The extended-memory mode reads ATTRIBUTE bits 34 through 36
+/// and answers 0 when ATTRIBUTE is absent or not an integer
+/// (`psp2/lsdb.h` lines 1932-1947); the type is game_plugin's
+/// application-type classification, and a missing game_plugin
+/// interface or a failed interface call produces 0 (lines
+/// 1841-1850). No initialized AppInfo object can be obtained in
+/// this runtime - every AppInfo producer is unhandled - so
+/// ATTRIBUTE is absent on every reachable call, and the runtime
+/// has no game_plugin interface, so both getters answer 0,
+/// reading and writing no guest memory. The mode is a 64-bit
+/// answer in r0:r1 and the type a 32-bit answer in r0; the
+/// hostcall macro cannot express a 64-bit value, so both words
+/// are marshalled by hand like the config-int64 getters, which
+/// also clears the caller-saved high word for the type answer.
+pub(super) fn lsdb_extended_memory_type(ctx: &mut GuestCtx, _st: &mut VitaState) {
+    ctx.regs[0] = 0;
+    ctx.regs[1] = 0;
+}
+
 /// int sceAVConfigMuteOn(void)
 ///
 /// Turns mute on (`psp2/avconfig.h` lines 67-73): the published
@@ -6757,6 +6780,51 @@ mod lsdb_parental_bootable_tests {
                 );
                 assert_eq!(regs[0], 0xFFFF_FFFF, "{getter:#010x} low word is -1");
                 assert_eq!(regs[1], 0xFFFF_FFFF, "{getter:#010x} high word is -1");
+            }
+        }
+        assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod lsdb_extended_memory_type_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// The `sceLsdbGetExtendedMemoryMode` and `sceLsdbGetType`
+    /// getters, dispatched by their raw NIDs: the published header
+    /// answers 0 for the extended-memory mode when ATTRIBUTE is
+    /// absent, and 0 for the type when the game_plugin interface
+    /// is missing or its call fails. No AppInfo object can be
+    /// produced in this runtime and it has no game_plugin
+    /// interface, so both getters answer 0, whatever app_info
+    /// pointer they carry, writing nothing. The mode is a 64-bit
+    /// answer, so r1 is preloaded with a sentinel and must come
+    /// back cleared; the shared handler clears it for the 32-bit
+    /// type answer too.
+    #[test]
+    fn extended_memory_mode_and_type_answer_zero_without_appinfo() {
+        const GETTERS: [u32; 2] = [0x4315_3457, 0xDEC3_58E4];
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        for getter in GETTERS {
+            for app_info in [0x100u32, 0, 0xDEAD_BEEF] {
+                let mut regs = [0u32; REG_COUNT];
+                regs[0] = app_info;
+                regs[1] = 0x1234_5678;
+                regs[13] = 0x3F0;
+                let mut vfp = [0u32; VFP_ARG_COUNT];
+                let mut mem = SliceMemory(&mut b);
+                let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+                let out = super::super::dispatch(0, getter, &mut ctx, &mut st);
+                assert!(
+                    matches!(out, SvcOutcome::Continue),
+                    "{getter:#010x} must dispatch, not stop the run"
+                );
+                assert_eq!(regs[0], 0, "{getter:#010x} answers 0");
+                assert_eq!(regs[1], 0, "{getter:#010x} high word is 0");
             }
         }
         assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
