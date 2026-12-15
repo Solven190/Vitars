@@ -4804,3 +4804,66 @@ mod lsdb_parse_version_tests {
         assert_eq!(run(&mut b, 0x100), -1, "no string data");
     }
 }
+
+#[cfg(test)]
+mod lsdb_parse_version2_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceLsdbParseVersion2`, dispatched by its raw NID: the published
+    /// header declares it beside `sceLsdbParseVersion` and states both
+    /// exports have identical behavior, parsing an exact `NN.NN`
+    /// SceLsdbString into the four digits as one decimal integer
+    /// (`01.04` is 104) and answering -1 for an invalid length, digit
+    /// or separator, writing nothing.
+    #[test]
+    fn parse_version2_matches_parse_version_exactly() {
+        const PARSE: u32 = 0x19BA_5A0A;
+        const PARSE2: u32 = 0x8717_2F61;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        let mut run = |b: &mut [u8], nid: u32, version: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = version;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        let mut case = |b: &mut [u8], text: &[u8], length: u32| {
+            b[0x100..0x104].copy_from_slice(&0x200u32.to_le_bytes());
+            b[0x104..0x108].copy_from_slice(&length.to_le_bytes());
+            b[0x108..0x10C].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+            b[0x200..0x200 + text.len()].copy_from_slice(text);
+            let before = b.to_vec();
+            let first = run(b, PARSE, 0x100);
+            assert_eq!(b, before.as_slice(), "nothing is written");
+            let second = run(b, PARSE2, 0x100);
+            assert_eq!(b, before.as_slice(), "nothing is written");
+            assert_eq!(second, first, "identical behavior");
+            second
+        };
+        assert_eq!(case(&mut b, b"01.04", 5), 104);
+        assert_eq!(case(&mut b, b"00.00", 5), 0);
+        assert_eq!(case(&mut b, b"99.99", 5), 9999);
+        assert_eq!(case(&mut b, b"12.34", 5), 1234);
+        assert_eq!(case(&mut b, b"01.04", 4), -1, "short length");
+        assert_eq!(case(&mut b, b"01.040", 6), -1, "long length");
+        assert_eq!(case(&mut b, b"", 0), -1, "empty");
+        assert_eq!(case(&mut b, b"01-04", 5), -1, "separator");
+        assert_eq!(case(&mut b, b"0a.04", 5), -1, "digit");
+        assert_eq!(case(&mut b, b"01.0a", 5), -1, "digit");
+        assert_eq!(run(&mut b, PARSE2, 0), -1, "no string object");
+        b[0x100..0x104].copy_from_slice(&0u32.to_le_bytes());
+        b[0x104..0x108].copy_from_slice(&5u32.to_le_bytes());
+        assert_eq!(run(&mut b, PARSE2, 0x100), -1, "no string data");
+    }
+}
