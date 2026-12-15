@@ -382,7 +382,9 @@ impl AudioState {
 
 /// int sceAudioOutOpenPort(SceAudioOutPortType type, int len, int freq, SceAudioOutMode mode)
 /// `len` is the grain (frames per output), `mode` 0 = mono / 1 = stereo. Returns
-/// the guest port number (from [`OUT_PORT_BASE`], so always > 0).
+/// the guest port number (from [`OUT_PORT_BASE`], so always > 0). A `type`
+/// outside `SceAudioOutPortType` (0 through 3) is `INVALID_PORT_TYPE` and
+/// opens nothing.
 #[hostcall]
 pub(super) fn out_open_port(
     _ctx: &mut GuestCtx,
@@ -398,7 +400,11 @@ pub(super) fn out_open_port(
         sample_rate: freq.max(0) as u32,
         grain: len.max(0) as u32,
     };
-    let backend_port = st.audio.open_port(format);
+    let backend_port = if (0..=3).contains(&ty) {
+        st.audio.open_port(format)
+    } else {
+        SCE_AUDIO_OUT_ERROR_INVALID_PORT_TYPE
+    };
     if backend_port < 0 {
         backend_port
     } else {
@@ -460,6 +466,7 @@ pub(super) fn out_set_adopt_mode(_ctx: &mut GuestCtx, st: &mut VitaState, mode: 
 const SCE_AUDIO_OUT_ERROR_NOT_OPENED: i32 = 0x8026_0001u32 as i32;
 const SCE_AUDIO_OUT_ERROR_INVALID_PORT: i32 = 0x8026_0003u32 as i32;
 const SCE_AUDIO_OUT_ERROR_INVALID_CONF_TYPE: i32 = 0x8026_000Cu32 as i32;
+const SCE_AUDIO_OUT_ERROR_INVALID_PORT_TYPE: i32 = 0x8026_000Au32 as i32;
 
 /// int sceAudioOutGetRestSample(int port)
 ///
@@ -1264,6 +1271,42 @@ mod get_config_tests {
         assert_eq!(run(&mut st, RELEASE_PORT, [main, 0, 0, 0]), 0);
         assert_eq!(run(&mut st, GET_ADOPT, [0, 0, 0, 0]), 1, "MAIN released");
         assert_eq!(run(&mut st, GET_ADOPT, [1, 0, 0, 0]), 0, "BGM released");
+    }
+
+    /// `sceAudioOutOpenPort`, dispatched by its raw NID: a port type
+    /// outside `SceAudioOutPortType` (MAIN 0 through VOICE_COMPRESSED 3)
+    /// is refused with `INVALID_PORT_TYPE` and opens nothing, while the
+    /// named types still open.
+    #[test]
+    fn open_port_refuses_a_type_outside_the_enum() {
+        const OPEN_PORT: u32 = 0x5BC3_41E4;
+        const GET_ADOPT: u32 = 0x12FB_1767;
+        let invalid = 0x8026_000Au32 as i32;
+        let mut st = VitaState::new(0, 64, Box::new(DeterministicWorld::default()));
+        assert_eq!(
+            run(&mut st, OPEN_PORT, [4, 512, 48_000, 1]),
+            invalid,
+            "type 4"
+        );
+        assert_eq!(
+            run(&mut st, OPEN_PORT, [-1, 512, 48_000, 1]),
+            invalid,
+            "type -1"
+        );
+        // Nothing was opened under the refused types.
+        assert_eq!(run(&mut st, GET_ADOPT, [4, 0, 0, 0]), 0, "type 4 unopened");
+        assert_eq!(
+            run(&mut st, GET_ADOPT, [-1, 0, 0, 0]),
+            0,
+            "type -1 unopened"
+        );
+        // The named game types still open.
+        for ty in [0, 1, 2] {
+            assert!(
+                run(&mut st, OPEN_PORT, [ty, 512, 48_000, 1]) > 0,
+                "type {ty}"
+            );
+        }
     }
 
     /// `sceAudioOutSetVolume`, dispatched by its raw NID: `vol` always
