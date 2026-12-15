@@ -2767,6 +2767,10 @@ pub mod audioenc {
     pub const INIT_LIBRARY: u32 = 0x76EE_4DC6;
 }
 
+pub mod paf {
+    pub const MEMCHR: u32 = 0x1D28_6681;
+}
+
 /// What [`name`] returns for a NID it does not know. A NID gets its name in the same
 /// change that gives it a handler, so link-time import coverage is checked against this
 /// (see `link`), which turns "one missing NID revealed per boot" into one list.
@@ -2775,6 +2779,7 @@ pub const UNKNOWN_NAME: &str = "<unknown>";
 /// A human-readable name for a `(library_nid, func_nid)` pair, for logging and
 /// the unimplemented-call report. Falls back to the raw NIDs.
 pub fn name(func_nid: u32) -> &'static str {
+    use paf;
     use {
         atomic as at, audio as au, audiodec as ad, audioenc as ae, audioin, avplayer as avp,
         coredump as cd, ctrl as c, display as d, dmac as dm, fiber as fb, gxm as g, http, ime,
@@ -3076,6 +3081,7 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::CLIB_STRCHR => "sceClibStrchr",
         lk::CLIB_STRSTR => "sceClibStrstr",
         lk::CLIB_MEMCHR => "sceClibMemchr",
+        paf::MEMCHR => "sce_paf_memchr",
         lk::CLIB_TOLOWER => "sceClibTolower",
         lk::CLIB_TOUPPER => "sceClibToupper",
         lk::CLIB_MSPACE_CREATE => "sceClibMspaceCreate",

@@ -2124,6 +2124,7 @@ pub(super) fn clib_strstr(ctx: &mut GuestCtx, s1: Ptr, s2: Ptr) -> Ptr {
 }
 
 /// void *sceClibMemchr(const void *src, int ch, SceSize len)
+/// void *sce_paf_memchr(const void *src, int ch, SceSize length)
 /// The first occurrence of `ch` within `len` raw bytes, or NULL.
 #[hostcall]
 pub(super) fn clib_memchr(ctx: &mut GuestCtx, src: Ptr, c: i32, len: u32) -> Ptr {
@@ -5210,6 +5211,60 @@ mod compat_is_pocket_station_title_tests {
             "args are unused"
         );
         assert_eq!(run(&mut b, [0, 0, 0, 0]), 0, "the answer is stable");
+        assert_eq!(b, before, "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod paf_memchr_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sce_paf_memchr`, dispatched by its raw NID: the published
+    /// declaration is the standard `memchr` shape, so it answers
+    /// the first occurrence of the byte within the given length,
+    /// with `ch` converted to an unsigned char, or NULL when the
+    /// byte does not occur in that range. Guest memory is only
+    /// read, never written.
+    #[test]
+    fn paf_memchr_finds_the_first_byte_within_the_length() {
+        const MEMCHR: u32 = 0x1D28_6681;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        b[0x100..0x108].copy_from_slice(b"abca\x00bca");
+        let before = b.clone();
+        let mut run = |b: &mut [u8], src: u32, ch: u32, len: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = src;
+            regs[1] = ch;
+            regs[2] = len;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, MEMCHR, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{MEMCHR:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        assert_eq!(run(&mut b, 0x100, u32::from(b'a'), 8), 0x100, "first byte");
+        assert_eq!(
+            run(&mut b, 0x100, 0x100 + u32::from(b'b'), 8),
+            0x101,
+            "ch converts to an unsigned char"
+        );
+        assert_eq!(run(&mut b, 0x100, 0, 8), 0x104, "a zero byte is found");
+        assert_eq!(run(&mut b, 0x100, u32::from(b'z'), 8), 0, "absent byte");
+        assert_eq!(
+            run(&mut b, 0x100, u32::from(b'b'), 1),
+            0,
+            "the length bounds the search"
+        );
+        assert_eq!(run(&mut b, 0x100, u32::from(b'a'), 0), 0, "zero length");
         assert_eq!(b, before, "nothing is written");
     }
 }

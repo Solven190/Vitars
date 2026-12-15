@@ -50,6 +50,7 @@ pub mod video;
 pub mod voice;
 
 use crate::host_calls::{GuestCtx, HttpSwitch, VitaState};
+use crate::nid::paf as paf_nid;
 use crate::nid::{
     atomic as at_nid, audio as audio_nid, audiodec as ad_nid, audioenc as ae_nid,
     audioin as audioin_nid,
@@ -1037,6 +1038,7 @@ fn dispatch_inner(
         lk_nid::CLIB_STRCHR => cont!(libkernel::clib_strchr(ctx, st)),
         lk_nid::CLIB_STRSTR => cont!(libkernel::clib_strstr(ctx, st)),
         lk_nid::CLIB_MEMCHR => cont!(libkernel::clib_memchr(ctx, st)),
+        paf_nid::MEMCHR => cont!(libkernel::clib_memchr(ctx, st)),
         lk_nid::CLIB_TOLOWER => cont!(libkernel::clib_tolower(ctx, st)),
         lk_nid::CLIB_TOUPPER => cont!(libkernel::clib_toupper(ctx, st)),
         lk_nid::CLIB_MSPACE_CREATE => cont!(libkernel::clib_mspace_create(ctx, st)),
