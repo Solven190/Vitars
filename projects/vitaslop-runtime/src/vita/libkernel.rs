@@ -2557,6 +2557,8 @@ pub(super) fn clib_strlcat(ctx: &mut GuestCtx, dst: Ptr, src: Ptr, size: u32) ->
 }
 
 /// Parse a signed 64-bit integer; overflow saturates and no conversion leaves `endptr` at `str`.
+/// `long long sceClibStrtoll(const char *str, char **endptr, int base)`
+/// `long long strtoll(const char *str, char **endptr, int base)` (SceSysmem)
 pub(super) fn clib_strtoll(ctx: &mut GuestCtx, _st: &mut VitaState) -> SvcOutcome {
     let (str_addr, endptr, base_arg) = (ctx.arg(0), ctx.arg(1), ctx.arg(2) as i32);
     let bytes = read_cstr_bytes(ctx, str_addr);
@@ -2628,6 +2630,35 @@ pub(super) fn clib_strtoll(ctx: &mut GuestCtx, _st: &mut VitaState) -> SvcOutcom
     ctx.regs[0] = value as u32;
     ctx.regs[1] = (value >> 32) as u32;
     SvcOutcome::Continue
+}
+
+/// `long strtol(const char *str, char **endptr, int base)` (SceSysmem)
+/// The 32-bit `long` form of the scan above: the
+/// saturated 64-bit value clamped to the `long` limits,
+/// with `endptr` written by the shared scan.
+pub(super) fn sysmem_strtol(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    let outcome = clib_strtoll(ctx, st);
+    let value = ((ctx.regs[1] as u64) << 32 | ctx.regs[0] as u64) as i64;
+    ctx.regs[0] = value.clamp(i32::MIN as i64, i32::MAX as i64) as u32;
+    outcome
+}
+
+/// `unsigned long strtoul(const char *str, char **endptr, int base)` (SceSysmem)
+/// The 32-bit `unsigned long` form of the scan above: a
+/// negative value inside the range wraps modulo 2^32,
+/// and anything past either end of the range saturates,
+/// with `endptr` written by the shared scan. The scan's
+/// own saturation keeps an over-range magnitude on the
+/// saturating side of both checks.
+pub(super) fn sysmem_strtoul(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    let outcome = clib_strtoll(ctx, st);
+    let value = ((ctx.regs[1] as u64) << 32 | ctx.regs[0] as u64) as i64;
+    ctx.regs[0] = if value > u32::MAX as i64 || value < -(u32::MAX as i64) {
+        u32::MAX
+    } else {
+        value as u32
+    };
+    outcome
 }
 
 /// char *sceClibStrchr(const char *s, int ch)
@@ -8232,5 +8263,119 @@ mod sysmem_snprintf_tests {
         assert_eq!(&b[0x100..0x102], b"A\x00", "va char bytes");
         assert_eq!(&b[0x200..0x280], &fmt_area[..], "format area unchanged");
         assert_eq!(&b[0x300..0x380], &va_area[..], "va_list area unchanged");
+    }
+}
+
+#[cfg(test)]
+mod sysmem_strto_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// The SceSysmem plain `strtol`, `strtoll` and
+    /// `strtoul` exports, dispatched by their raw NIDs:
+    /// standard parsing with bases, signs and prefixes,
+    /// saturation at the 32-bit or 64-bit limits, the
+    /// unsigned negative wrap, and `endptr` left at the
+    /// first unconverted byte (the string itself when
+    /// nothing converts).
+    #[test]
+    fn sysmem_strtol_strtoll_and_strtoul_parse_and_saturate() {
+        const STRTOL: u32 = 0xAB77_C5AA;
+        const STRTOLL: u32 = 0x87AA_AFA2;
+        const STRTOUL: u32 = 0x4E50_42DA;
+        assert_eq!(crate::nid::name(STRTOL), "strtol");
+        assert_eq!(crate::nid::name(STRTOLL), "strtoll");
+        assert_eq!(crate::nid::name(STRTOUL), "strtoul");
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x800];
+        let put = |b: &mut [u8], at: usize, s: &[u8]| {
+            b[at..at + s.len()].copy_from_slice(s);
+            b[at + s.len()] = 0;
+        };
+        put(&mut b, 0x100, b"  -0x1Fz");
+        put(&mut b, 0x140, b"2147483647");
+        put(&mut b, 0x180, b"2147483648");
+        put(&mut b, 0x1c0, b"-2147483648");
+        put(&mut b, 0x200, b"-2147483649");
+        put(&mut b, 0x240, b"99999999999999999999999");
+        put(&mut b, 0x280, b"010");
+        put(&mut b, 0x2c0, b"0x");
+        put(&mut b, 0x300, b"xyz");
+        put(&mut b, 0x340, b"\t\n+1012");
+        put(&mut b, 0x380, b"z");
+        put(&mut b, 0x3c0, b"4294967295");
+        put(&mut b, 0x400, b"4294967296");
+        put(&mut b, 0x440, b"-1");
+        put(&mut b, 0x480, b"-2");
+        put(&mut b, 0x4c0, b"-4294967296");
+        put(&mut b, 0x500, b"-4294967295");
+        put(&mut b, 0x540, b"0xffffffff");
+        put(&mut b, 0x580, b"-9223372036854775808");
+        put(&mut b, 0x5c0, b"9223372036854775808");
+        put(&mut b, 0x600, b"  +0X10");
+        let src_area = b[0x100..0x640].to_vec();
+        let mut run = |b: &mut [u8], nid: u32, args: [u32; 3]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..3].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(matches!(outcome, SvcOutcome::Continue), "{nid:#010x}");
+            [ctx.regs[0], ctx.regs[1]]
+        };
+        let end = |b: &[u8]| u32::from_le_bytes(b[0x700..0x704].try_into().unwrap());
+        // strtol: 32-bit long, saturation both ways.
+        assert_eq!(run(&mut b, STRTOL, [0x100, 0x700, 0])[0], (-31i32) as u32);
+        assert_eq!(end(&b), 0x107);
+        assert_eq!(run(&mut b, STRTOL, [0x140, 0x700, 10])[0], i32::MAX as u32);
+        assert_eq!(end(&b), 0x14a);
+        assert_eq!(run(&mut b, STRTOL, [0x180, 0x700, 10])[0], i32::MAX as u32);
+        assert_eq!(end(&b), 0x18a);
+        assert_eq!(run(&mut b, STRTOL, [0x1c0, 0x700, 10])[0], i32::MIN as u32);
+        assert_eq!(run(&mut b, STRTOL, [0x200, 0x700, 10])[0], i32::MIN as u32);
+        assert_eq!(end(&b), 0x20b);
+        assert_eq!(run(&mut b, STRTOL, [0x240, 0x700, 10])[0], i32::MAX as u32);
+        assert_eq!(end(&b), 0x257);
+        assert_eq!(run(&mut b, STRTOL, [0x280, 0, 0])[0], 8);
+        assert_eq!(run(&mut b, STRTOL, [0x2c0, 0x700, 0])[0], 0);
+        assert_eq!(end(&b), 0x2c1);
+        assert_eq!(run(&mut b, STRTOL, [0x300, 0x700, 10])[0], 0);
+        assert_eq!(end(&b), 0x300);
+        assert_eq!(run(&mut b, STRTOL, [0x340, 0x700, 2])[0], 5);
+        assert_eq!(end(&b), 0x346);
+        assert_eq!(run(&mut b, STRTOL, [0x380, 0x700, 36])[0], 35);
+        assert_eq!(run(&mut b, STRTOL, [0x280, 0x700, 1])[0], 0);
+        assert_eq!(end(&b), 0x280);
+        assert_eq!(run(&mut b, STRTOL, [0x280, 0x700, 37])[0], 0);
+        assert_eq!(end(&b), 0x280);
+        // strtoul: 32-bit unsigned long, negative wraps,
+        // magnitude past the range saturates.
+        assert_eq!(run(&mut b, STRTOUL, [0x3c0, 0x700, 10])[0], u32::MAX);
+        assert_eq!(end(&b), 0x3ca);
+        assert_eq!(run(&mut b, STRTOUL, [0x400, 0x700, 10])[0], u32::MAX);
+        assert_eq!(run(&mut b, STRTOUL, [0x440, 0x700, 10])[0], u32::MAX);
+        assert_eq!(end(&b), 0x442);
+        assert_eq!(run(&mut b, STRTOUL, [0x480, 0x700, 10])[0], 0xFFFF_FFFE);
+        assert_eq!(run(&mut b, STRTOUL, [0x4c0, 0x700, 10])[0], u32::MAX);
+        assert_eq!(end(&b), 0x4cb);
+        assert_eq!(run(&mut b, STRTOUL, [0x500, 0x700, 10])[0], 1);
+        assert_eq!(run(&mut b, STRTOUL, [0x540, 0, 0])[0], u32::MAX);
+        assert_eq!(run(&mut b, STRTOUL, [0x300, 0x700, 10])[0], 0);
+        assert_eq!(end(&b), 0x300);
+        assert_eq!(run(&mut b, STRTOUL, [0x280, 0x700, 1])[0], 0);
+        assert_eq!(end(&b), 0x280);
+        // strtoll: the 64-bit answer in r0:r1.
+        assert_eq!(run(&mut b, STRTOLL, [0x580, 0x700, 10]), [0, 0x8000_0000]);
+        assert_eq!(end(&b), 0x594);
+        assert_eq!(
+            run(&mut b, STRTOLL, [0x5c0, 0x700, 10]),
+            [u32::MAX, 0x7FFF_FFFF]
+        );
+        assert_eq!(run(&mut b, STRTOLL, [0x600, 0x700, 16]), [16, 0]);
+        assert_eq!(end(&b), 0x607);
+        assert_eq!(&b[0x100..0x640], &src_area[..], "source area unchanged");
     }
 }

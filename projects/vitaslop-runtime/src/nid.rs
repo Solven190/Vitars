@@ -543,6 +543,12 @@ pub mod libkernel {
     pub const CLIB_STRLCPY: u32 = 0x2CDF_CD1C;
     pub const CLIB_STRLCAT: u32 = 0x70CB_C2D5;
     pub const CLIB_STRTOLL: u32 = 0x2E58_1B88;
+    /// Plain `strtol` as exported by SceSysmem.
+    pub const STRTOL_SYSMEM: u32 = 0xAB77_C5AA;
+    /// Plain `strtoll` as exported by SceSysmem.
+    pub const STRTOLL_SYSMEM: u32 = 0x87AA_AFA2;
+    /// Plain `strtoul` as exported by SceSysmem.
+    pub const STRTOUL_SYSMEM: u32 = 0x4E50_42DA;
     pub const CLIB_STRCHR: u32 = 0x6140_76B7;
     /// Plain `strchr` as exported by SceSysmem.
     pub const STRCHR_SYSMEM: u32 = 0x3846_3759;
@@ -3236,6 +3242,9 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::CLIB_STRLCPY => "sceClibStrlcpy",
         lk::CLIB_STRLCAT => "sceClibStrlcat",
         lk::CLIB_STRTOLL => "sceClibStrtoll",
+        lk::STRTOL_SYSMEM => "strtol",
+        lk::STRTOLL_SYSMEM => "strtoll",
+        lk::STRTOUL_SYSMEM => "strtoul",
         lk::CLIB_STRCHR => "sceClibStrchr",
         lk::STRCHR_SYSMEM => "strchr",
         lk::MEMCHR_SYSMEM => "memchr",
