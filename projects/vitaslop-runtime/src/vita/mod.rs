@@ -3227,6 +3227,9 @@ fn dispatch_inner(
             cont!(libkernel::error_history_clear_error(ctx, st))
         }
         sv_nid::LSDB_CLOSE => cont!(libkernel::lsdb_close(ctx, st)),
+        sv_nid::LSDB_ICON_LAYOUT_CLOSE => {
+            cont!(libkernel::lsdb_icon_layout_close(ctx, st))
+        }
         // Everything else here is an init/register that simply succeeds offline.
         sv_nid::NET_CTL_INIT
         | sv_nid::NP_INIT

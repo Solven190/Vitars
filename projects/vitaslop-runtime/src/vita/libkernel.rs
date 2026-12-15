@@ -563,6 +563,19 @@ pub(super) fn lsdb_close(_st: &mut VitaState) -> i32 {
     0
 }
 
+/// int sceLsdbIconLayoutClose(void)
+///
+/// Decrement the icon-layout open count and release the INI context at
+/// zero. The published header says calling this at open count zero
+/// returns -1. The count cannot rise in this runtime -
+/// `sceLsdbIconLayoutOpen` is unhandled, so no open can have succeeded -
+/// so every call is the count-zero case and answers -1, and nothing is
+/// read or written.
+#[hostcall]
+pub(super) fn lsdb_icon_layout_close(_st: &mut VitaState) -> i32 {
+    -1
+}
+
 /// `SCE_KERNEL_ERROR_INVALID_ARGUMENT`.
 const SCE_KERNEL_ERROR_INVALID_ARGUMENT: u32 = 0x8002_0005;
 /// `SCE_KERNEL_ERROR_MODULEMGR_NOENT`: no loaded module covers the address.
@@ -4666,6 +4679,43 @@ mod lsdb_close_tests {
         };
         assert_eq!(run(&mut b), 0);
         assert_eq!(run(&mut b), 0, "already closed still answers 0");
+        assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod lsdb_icon_layout_close_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceLsdbIconLayoutClose`, dispatched by its raw NID: the published
+    /// header says calling it at icon-layout open count zero returns -1,
+    /// and the count cannot rise here because opening the layout is
+    /// unhandled, so repeated calls answer -1 and guest memory is
+    /// untouched.
+    #[test]
+    fn icon_layout_close_answers_minus_one_at_open_count_zero() {
+        const CLOSE: u32 = 0xE05F_71CB;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        let mut run = |b: &mut [u8]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = 0x5A5A_5A5A;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, CLOSE, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{CLOSE:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut b), -1);
+        assert_eq!(run(&mut b), -1, "open count is still zero");
         assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
     }
 }
