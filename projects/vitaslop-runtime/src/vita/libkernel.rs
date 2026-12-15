@@ -625,6 +625,29 @@ pub(super) fn lsdb_query_context_test_and_clear_flag(
     0
 }
 
+/// SceLsdbQueryContext *sceLsdbQueryContextEnd(
+///     SceLsdbQueryContext *context) and its End2 twin
+///
+/// Detach and release a query-context object. The published header
+/// says both entry points perform the same cleanup as
+/// `sceLsdbQueryContextClose` - unregister the context's internal
+/// AppInfo observer, release its four-byte state object and set
+/// `SceLsdbQueryContext::state` to NULL, succeeding when the
+/// context is already detached - but return the context. No
+/// context can be attached in this runtime - attaching one is
+/// unhandled, so no observer was ever registered and no state
+/// object was ever allocated - so every call is the detached
+/// cleanup: the state word is cleared and the context pointer is
+/// returned unchanged. A NULL context returns NULL and writes
+/// nothing, as no error choice is published for it.
+#[hostcall]
+pub(super) fn lsdb_query_context_end(ctx: &mut GuestCtx, _st: &mut VitaState, context: Ptr) -> u32 {
+    if !context.is_null() {
+        ctx.write_u32(context.addr(), 0);
+    }
+    context.addr()
+}
+
 /// SceInt64 sceLsdbQueryGetConfigInt64(SceLsdbQueryContext *context,
 ///     SceUInt32 key, SceInt64 default_value)
 ///
@@ -6300,6 +6323,64 @@ mod paf_sha1_tests {
         assert_eq!(run(&mut b, UPDATE, [ctx_addr, 0, 3]), 0, "null data");
         assert_eq!(run(&mut b, RESULT, [0, dst, 0]), 0, "null context result");
         assert_eq!(run(&mut b, RESULT, [ctx_addr, 0, 0]), 0, "null destination");
+        assert_eq!(b, before, "null calls write nothing");
+    }
+}
+
+#[cfg(test)]
+mod lsdb_query_context_end_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceLsdbQueryContextEnd` and `sceLsdbQueryContextEnd2`,
+    /// dispatched by their raw NIDs: the published header performs
+    /// the query-context cleanup - unregister the internal observer,
+    /// release its state object and set the context state word to
+    /// NULL - and returns the context. No context can be attached in
+    /// this runtime, so the cleanup is the detached case: the state
+    /// word is cleared, the context pointer comes back unchanged,
+    /// and a NULL context returns NULL and writes nothing.
+    #[test]
+    fn query_context_end_returns_context_and_clears_state() {
+        const END: u32 = 0xE210_1B03;
+        const END2: u32 = 0xD13C_E1CD;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        let mut run = |b: &mut [u8], nid: u32, context: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = context;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        let word =
+            |b: &[u8], addr: usize| u32::from_le_bytes(b[addr..addr + 4].try_into().unwrap());
+        // A context carrying a state word is detached and cleared.
+        b[0x100..0x104].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(run(&mut b, END, 0x100), 0x100, "end returns the context");
+        assert_eq!(word(&b, 0x100), 0, "end clears the state word");
+        assert_eq!(b[0x104], 0xEE, "nothing past the state word is written");
+        // Ending an already detached context is the same cleanup.
+        assert_eq!(run(&mut b, END, 0x100), 0x100, "end again returns it");
+        assert_eq!(word(&b, 0x100), 0, "state stays clear");
+        // The second entry point performs the same cleanup.
+        b[0x108..0x10C].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        assert_eq!(run(&mut b, END2, 0x108), 0x108, "end2 returns the context");
+        assert_eq!(word(&b, 0x108), 0, "end2 clears the state word");
+        assert_eq!(run(&mut b, END2, 0x108), 0x108, "end2 again returns it");
+        // A NULL context returns NULL and writes nothing.
+        let before = b.clone();
+        assert_eq!(run(&mut b, END, 0), 0, "null context end");
+        assert_eq!(run(&mut b, END2, 0), 0, "null context end2");
         assert_eq!(b, before, "null calls write nothing");
     }
 }

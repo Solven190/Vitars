@@ -1334,6 +1334,10 @@ pub mod services {
     pub const LSDB_PARSE_VERSION2: u32 = 0x8717_2F61;
     /// sceLsdbQueryContextTestAndClearFlag: detached context here.
     pub const LSDB_QUERY_CONTEXT_TEST_AND_CLEAR_FLAG: u32 = 0x9249_13DF;
+    /// sceLsdbQueryContextEnd: detached cleanup, returns the context.
+    pub const LSDB_QUERY_CONTEXT_END: u32 = 0xE210_1B03;
+    /// sceLsdbQueryContextEnd2: identical cleanup to the first form.
+    pub const LSDB_QUERY_CONTEXT_END2: u32 = 0xD13C_E1CD;
     /// sceLsdbQueryGetConfigInt64: detached context answers the default.
     pub const LSDB_QUERY_GET_CONFIG_INT64: u32 = 0x61F1_7FDA;
     /// sceLsdbGetConfigInt64FromDatabase: shared database closed here.
@@ -3607,6 +3611,8 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::LSDB_PARSE_VERSION => "sceLsdbParseVersion",
         sv::LSDB_PARSE_VERSION2 => "sceLsdbParseVersion2",
         sv::LSDB_QUERY_CONTEXT_TEST_AND_CLEAR_FLAG => "sceLsdbQueryContextTestAndClearFlag",
+        sv::LSDB_QUERY_CONTEXT_END => "sceLsdbQueryContextEnd",
+        sv::LSDB_QUERY_CONTEXT_END2 => "sceLsdbQueryContextEnd2",
         sv::LSDB_QUERY_GET_CONFIG_INT64 => "sceLsdbQueryGetConfigInt64",
         sv::LSDB_GET_CONFIG_INT64_FROM_DATABASE => "sceLsdbGetConfigInt64FromDatabase",
         sv::SBL_US_INFORM_UPDATE_ONGOING => "sceSblUsInformUpdateOngoing",
