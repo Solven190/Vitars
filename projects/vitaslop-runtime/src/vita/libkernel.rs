@@ -1933,6 +1933,7 @@ pub(super) fn clib_strcmp(ctx: &mut GuestCtx, a: Ptr, b: Ptr) -> i32 {
 }
 
 /// char *sceClibStrrchr(const char *s, int c)
+/// char *sce_paf_strrchr(const char *s, int ch)
 /// The LAST occurrence of `c` in `s`, or NULL. Expression-bodied (no early `return`):
 /// `#[hostcall]` inlines the body into a `()` wrapper.
 #[hostcall]
@@ -5307,6 +5308,61 @@ mod paf_strchr_tests {
             regs[0]
         };
         assert_eq!(run(&mut b, 0x100, u32::from(b'a')), 0x100, "first byte");
+        assert_eq!(
+            run(&mut b, 0x100, 0x100 + u32::from(b'b')),
+            0x101,
+            "ch converts to a char"
+        );
+        assert_eq!(run(&mut b, 0x100, 0), 0x104, "the terminator is found");
+        assert_eq!(
+            run(&mut b, 0x100, u32::from(b'z')),
+            0,
+            "past the terminator is not searched"
+        );
+        assert_eq!(run(&mut b, 0x100, u32::from(b'q')), 0, "absent byte");
+        assert_eq!(run(&mut b, 0x200, u32::from(b'a')), 0, "empty string");
+        assert_eq!(run(&mut b, 0x200, 0), 0x200, "empty string terminator");
+        assert_eq!(b, before, "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod paf_strrchr_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sce_paf_strrchr`, dispatched by its raw NID: the published
+    /// declaration is the standard `strrchr` shape, so it answers
+    /// the last occurrence of `ch` in the string, with `ch`
+    /// converted to a char, or NULL when it does not occur. The
+    /// terminating null is part of the string, so searching for
+    /// it finds the terminator. Guest memory is only read.
+    #[test]
+    fn paf_strrchr_finds_the_last_occurrence_in_the_string() {
+        const STRRCHR: u32 = 0xFA2C_892F;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        b[0x100..0x106].copy_from_slice(b"abca\x00z");
+        b[0x200] = 0;
+        let before = b.clone();
+        let mut run = |b: &mut [u8], s: u32, ch: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = s;
+            regs[1] = ch;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, STRRCHR, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{STRRCHR:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        assert_eq!(run(&mut b, 0x100, u32::from(b'a')), 0x103, "last byte");
         assert_eq!(
             run(&mut b, 0x100, 0x100 + u32::from(b'b')),
             0x101,
