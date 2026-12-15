@@ -3241,6 +3241,9 @@ fn dispatch_inner(
         sv_nid::LSDB_QUERY_CONTEXT_TEST_AND_CLEAR_FLAG => {
             cont!(libkernel::lsdb_query_context_test_and_clear_flag(ctx, st))
         }
+        sv_nid::LSDB_QUERY_GET_CONFIG_INT64 => {
+            cont!(libkernel::lsdb_query_get_config_int64(ctx, st))
+        }
         sv_nid::SBL_US_INFORM_UPDATE_ONGOING => {
             cont!(libkernel::sbl_us_inform_update_ongoing(ctx, st))
         }

@@ -625,6 +625,23 @@ pub(super) fn lsdb_query_context_test_and_clear_flag(
     0
 }
 
+/// SceInt64 sceLsdbQueryGetConfigInt64(SceLsdbQueryContext *context,
+///     SceUInt32 key, SceInt64 default_value)
+///
+/// Return a 64-bit config value, or the caller's default value when
+/// the key is absent or the query context is detached. No context
+/// can be attached in this runtime - attaching one is unhandled -
+/// so every call is the detached case and answers the default
+/// value unchanged, whatever context and key it carries, and
+/// nothing is read or written. The 64-bit default arrives in the
+/// even-aligned r2:r3 pair after the context and key words and
+/// the answer goes in r0:r1; the hostcall macro cannot express a
+/// 64-bit value, so it is marshalled by hand.
+pub(super) fn lsdb_query_get_config_int64(ctx: &mut GuestCtx, _st: &mut VitaState) {
+    ctx.regs[0] = ctx.arg(2);
+    ctx.regs[1] = ctx.arg(3);
+}
+
 /// int sceCompatIsPocketStationTitle(void)
 ///
 /// Check whether the current title is a PocketStation game. The
@@ -5008,6 +5025,65 @@ mod lsdb_query_context_test_and_clear_flag_tests {
         assert_eq!(run(&mut b, 0x100, 1), 0, "clearing a detached flag");
         assert_eq!(run(&mut b, 0x108, 1), 0, "no attach stored this word");
         assert_eq!(run(&mut b, 0x108, u32::MAX), 0, "any nonzero clear");
+        assert_eq!(b, before, "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod lsdb_query_get_config_int64_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceLsdbQueryGetConfigInt64`, dispatched by its raw NID: the
+    /// published header returns a 64-bit config value, or the
+    /// caller's default value when the key is absent or the query
+    /// context is detached. No context can be attached in this
+    /// runtime - attaching one is unhandled - so every call is the
+    /// detached case and answers the default value unchanged in
+    /// r0:r1, whatever context and key it carries, and guest
+    /// memory is untouched.
+    #[test]
+    fn query_get_config_int64_answers_default_for_a_detached_context() {
+        const GET_CONFIG: u32 = 0x61F1_7FDA;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        b[0x100..0x104].copy_from_slice(&0u32.to_le_bytes());
+        let before = b.clone();
+        let mut run = |b: &mut [u8], context: u32, key: u32, default: i64| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = context;
+            regs[1] = key;
+            regs[2] = default as u32;
+            regs[3] = (default >> 32) as u32;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, GET_CONFIG, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{GET_CONFIG:#010x} must dispatch, not stop the run"
+            );
+            (regs[0] as u64 | (regs[1] as u64) << 32) as i64
+        };
+        assert_eq!(run(&mut b, 0, 0, 0), 0, "no context is detached");
+        assert_eq!(
+            run(&mut b, 0x100, 1, -1),
+            -1,
+            "a zero state word is detached"
+        );
+        assert_eq!(
+            run(&mut b, 0x100, u32::MAX, 0x1234_5678_9ABC_DEF0u64 as i64),
+            0x1234_5678_9ABC_DEF0u64 as i64,
+            "both default halves pass through"
+        );
+        assert_eq!(
+            run(&mut b, 0xDEAD_BEEF, 7, i64::MIN),
+            i64::MIN,
+            "no attach stored this context"
+        );
         assert_eq!(b, before, "nothing is written");
     }
 }
