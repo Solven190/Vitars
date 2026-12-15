@@ -1349,6 +1349,7 @@ fn dispatch_inner(
         livearea_nid::GET_FRAME_USER_DATA => cont!(livearea::get_frame_user_data(ctx, st)),
         livearea_nid::GET_REVISION => cont!(livearea::get_revision(ctx, st)),
         livearea_nid::REPLACE_ALL_SYNC => cont!(livearea::replace_all_sync(ctx, st)),
+        livearea_nid::ENABLE_BG_APP_MODE => cont!(livearea::enable_bg_app_mode(ctx, st)),
 
         // --- SceIme: the on-screen keyboard, typed from the host's keyboard (see `ime`). ----
         ime_nid::OPEN => cont!(ime::open(ctx, st)),

@@ -286,6 +286,30 @@ pub(super) fn get_frame_user_data(
     }
 }
 
+/// SceLiveAreaUtil process state: the background-application flag
+/// [`enable_bg_app_mode`] sets. There is no function to clear it, so it
+/// lives for the rest of the process.
+#[derive(Default)]
+pub struct LiveAreaState {
+    /// Whether foreground-title selection is on for this process.
+    pub(crate) bg_app_mode: bool,
+}
+
+/// int sceLiveAreaEnableBgAppMode(void)
+///
+/// Enable foreground-title selection for a background companion
+/// application (`psp2/livearea.h`): the published answer is 0 on
+/// FW 3.60, and the call sets a process-wide flag to 1 with no
+/// corresponding disable. The flag is recorded here; the operations
+/// whose target it would retarget still resolve the calling title,
+/// because no `_fg_title_id` relationship or LSDB exists here for the
+/// foreground lookup to read.
+#[hostcall]
+pub(super) fn enable_bg_app_mode(_ctx: &mut GuestCtx, st: &mut VitaState) -> i32 {
+    st.livearea.bg_app_mode = true;
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::{attr, parse_frames, replace_path_error, template_content_rev};
@@ -468,5 +492,35 @@ mod tests {
             0x8010_4001u32 as i32,
             "well-formed call keeps the existing answer"
         );
+    }
+
+    /// `sceLiveAreaEnableBgAppMode`, dispatched by its raw NID: the
+    /// published answer is 0 on FW 3.60, on the first call and on a
+    /// repeat, and guest memory is left byte-identical.
+    #[test]
+    fn enable_bg_app_mode_answers_zero_and_records_the_flag() {
+        use crate::host_calls::GuestCtx;
+        use crate::{SliceMemory, SvcOutcome, VFP_ARG_COUNT};
+        use crate::REG_COUNT;
+
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xA5u8; 0x400];
+        let before = b.clone();
+        let run = |st: &mut VitaState, b: &mut [u8]| -> i32 {
+            let mut regs = [0xDEAD_BEEFu32; REG_COUNT];
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, 0x381D_11E6, &mut ctx, st);
+            assert!(matches!(outcome, SvcOutcome::Continue));
+            regs[0] as i32
+        };
+        assert!(!st.livearea.bg_app_mode, "flag starts clear");
+        assert_eq!(run(&mut st, &mut b), 0, "first call");
+        assert!(st.livearea.bg_app_mode, "flag is recorded");
+        assert_eq!(run(&mut st, &mut b), 0, "repeat call");
+        assert!(st.livearea.bg_app_mode, "flag stays set");
+        assert_eq!(b, before, "guest memory is byte-identical");
     }
 }

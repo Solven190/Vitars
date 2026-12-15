@@ -1158,6 +1158,9 @@ pub struct VitaState {
     /// SceVoice's ports. A console with no microphone and no session: see
     /// [`crate::vita::voice`].
     pub(crate) voice: crate::vita::voice::VoiceState,
+    /// SceLiveAreaUtil's process-wide background-application flag (see
+    /// [`crate::vita::livearea`]).
+    pub(crate) livearea: crate::vita::livearea::LiveAreaState,
     /// SceJpeg's one decode cache, so the colour-space conversion does not have to invert
     /// the planes the decode wrote. See [`crate::vita::jpeg`].
     pub(crate) jpeg: crate::vita::jpeg::JpegState,

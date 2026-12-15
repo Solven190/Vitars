@@ -124,6 +124,7 @@ impl VitaState {
             audio_dec: Box::new(vitaslop_platform::audio_dec::NoAudioDecode),
             audio_state: crate::vita::audio::AudioState::default(),
             voice: crate::vita::voice::VoiceState::default(),
+            livearea: crate::vita::livearea::LiveAreaState::default(),
             jpeg: crate::vita::jpeg::JpegState::default(),
             program_refs: ProgramRefs::default(),
             audiodec: crate::vita::audiodec::AudiodecState::default(),

@@ -1077,6 +1077,9 @@ pub mod livearea {
     pub const GET_REVISION: u32 = 0x833F_5D0A;
     /// `sceLiveAreaReplaceAllSync`: replace the whole gate from a source directory.
     pub const REPLACE_ALL_SYNC: u32 = 0x29C6_5C0B;
+    /// `sceLiveAreaEnableBgAppMode`: foreground-title selection for a
+    /// background companion application.
+    pub const ENABLE_BG_APP_MODE: u32 = 0x381D_11E6;
 }
 
 /// SceAudioIn: the microphone, modelled as MUTED (see [`crate::vita::audioin`]).
@@ -3153,6 +3156,7 @@ pub fn name(func_nid: u32) -> &'static str {
         livearea::GET_FRAME_USER_DATA => "sceLiveAreaGetFrameUserData",
         livearea::GET_REVISION => "sceLiveAreaGetRevision",
         livearea::REPLACE_ALL_SYNC => "sceLiveAreaReplaceAllSync",
+        livearea::ENABLE_BG_APP_MODE => "sceLiveAreaEnableBgAppMode",
         np::NP_CMP_NP_ID => "sceNpCmpNpId",
         np::NP_SET_PLATFORM_TYPE => "sceNpSetPlatformType",
         np::NP_BASIC_GET_BLOCK_LIST_ENTRY_COUNT => "sceNpBasicGetBlockListEntryCount",
