@@ -2220,6 +2220,7 @@ pub(super) fn paf_strlen(ctx: &mut GuestCtx, s: Ptr) -> u32 {
 
 /// char *sceClibStrncpy(char *dst, const char *src, SceSize len)
 /// char *sce_paf_strncpy(char *dst, const char *src, SceSize len)
+/// char *strncpy(char *dst, const char *src, unsigned int n) (SceSysmem)
 /// Copies up to len bytes, zero-filling the remainder if src is shorter.
 #[hostcall]
 pub(super) fn clib_strncpy(ctx: &mut GuestCtx, dst: Ptr, src: Ptr, len: u32) -> Ptr {
@@ -2641,6 +2642,7 @@ pub(super) fn clib_strchr(ctx: &mut GuestCtx, s: Ptr, c: i32) -> Ptr {
 }
 
 /// char *sceClibStrstr(const char *s1, const char *s2)
+/// char *strstr(const char *s1, const char *s2) (SceSysmem)
 /// The first occurrence of `s2` in `s1`, or NULL; an empty `s2` matches at once.
 #[hostcall]
 pub(super) fn clib_strstr(ctx: &mut GuestCtx, s1: Ptr, s2: Ptr) -> Ptr {
@@ -7844,5 +7846,77 @@ mod sysmem_strchr_tests {
         assert_eq!(r(&mut b, m, [0x130, 0xFF, 4]), 0x130, "high byte");
         assert_eq!(r(&mut b, m, [0x100, 0x163, 7]), 0x102, "char conv");
         assert_eq!(b, before, "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod sysmem_strstr_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// The SceSysmem plain `strstr` and `strncpy` exports,
+    /// dispatched by their raw NIDs: `strstr` answers the
+    /// first occurrence of the needle string in the
+    /// haystack, an empty needle matching at once, or
+    /// NULL, writing nothing; `strncpy` copies at most
+    /// the given number of bytes, zero-filling the rest
+    /// when the source is shorter, adding no terminator
+    /// when it is not, and answers the destination.
+    #[test]
+    fn sysmem_strstr_and_strncpy_find_and_copy() {
+        const STRSTR: u32 = 0x1304_A69D;
+        const STRNCPY: u32 = 0x6D28_6146;
+        assert_eq!(crate::nid::name(STRSTR), "strstr");
+        assert_eq!(crate::nid::name(STRNCPY), "strncpy");
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        b[0x100..0x108].copy_from_slice(b"abcabc\x00z");
+        b[0x110..0x113].copy_from_slice(b"bc\x00");
+        b[0x118..0x11C].copy_from_slice(b"abc\x00");
+        b[0x120] = 0;
+        b[0x128..0x12D].copy_from_slice(b"abcd\x00");
+        b[0x130..0x134].copy_from_slice(b"\xffa\xff\x00");
+        b[0x138..0x13B].copy_from_slice(b"a\xff\x00");
+        b[0x180..0x188].copy_from_slice(b"hi\x00junk\x00");
+        b[0x190..0x197].copy_from_slice(b"abcdef\x00");
+        b[0x1A0] = 0;
+        let before = b.clone();
+        let mut run = |b: &mut [u8], nid: u32, args: [u32; 3]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..3].copy_from_slice(&args);
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        assert_eq!(run(&mut b, STRSTR, [0x100, 0x110, 0]), 0x101, "first bc");
+        assert_eq!(run(&mut b, STRSTR, [0x100, 0x118, 0]), 0x100, "first abc");
+        assert_eq!(run(&mut b, STRSTR, [0x100, 0x128, 0]), 0, "absent abcd");
+        assert_eq!(run(&mut b, STRSTR, [0x100, 0x120, 0]), 0x100, "empty ndl");
+        assert_eq!(run(&mut b, STRSTR, [0x120, 0x120, 0]), 0x120, "both empty");
+        assert_eq!(run(&mut b, STRSTR, [0x120, 0x110, 0]), 0, "empty haystack");
+        assert_eq!(run(&mut b, STRSTR, [0x118, 0x128, 0]), 0, "needle longer");
+        assert_eq!(run(&mut b, STRSTR, [0x118, 0x118, 0]), 0x118, "whole");
+        assert_eq!(run(&mut b, STRSTR, [0x130, 0x138, 0]), 0x131, "high byte");
+        assert_eq!(b, before, "strstr writes nothing");
+        assert_eq!(run(&mut b, STRNCPY, [0x140, 0x180, 5]), 0x140, "dst answer");
+        assert_eq!(&b[0x140..0x146], b"hi\x00\x00\x00\xEE", "zero fill");
+        assert_eq!(run(&mut b, STRNCPY, [0x150, 0x190, 3]), 0x150, "dst answer");
+        assert_eq!(&b[0x150..0x154], b"abc\xEE", "no terminator added");
+        assert_eq!(run(&mut b, STRNCPY, [0x160, 0x180, 0]), 0x160, "zero len");
+        assert_eq!(&b[0x160..0x164], b"\xEE\xEE\xEE\xEE", "nothing written");
+        assert_eq!(run(&mut b, STRNCPY, [0x168, 0x1A0, 4]), 0x168, "empty src");
+        assert_eq!(&b[0x168..0x16D], b"\x00\x00\x00\x00\xEE", "all zero fill");
+        assert_eq!(run(&mut b, STRNCPY, [0x170, 0x180, 3]), 0x170, "exact fit");
+        assert_eq!(&b[0x170..0x174], b"hi\x00\xEE", "terminator in length");
+        assert_eq!(&b[0x180..0x188], b"hi\x00junk\x00", "source unchanged");
     }
 }

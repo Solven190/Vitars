@@ -513,6 +513,8 @@ pub mod libkernel {
     /// Plain `strnlen` as exported by SceSysmem.
     pub const STRNLEN_SYSMEM: u32 = 0xCD4B_D884;
     pub const CLIB_STRNCPY: u32 = 0xC458_D60A;
+    /// Plain `strncpy` as exported by SceSysmem.
+    pub const STRNCPY_SYSMEM: u32 = 0x6D28_6146;
     pub const CLIB_STRNCMP: u32 = 0x660D_1F6D;
     pub const CLIB_STRCMP: u32 = 0xA2FB_4D9D;
     /// Plain `strcmp` as exported by SceSysmem.
@@ -535,6 +537,8 @@ pub mod libkernel {
     /// Plain `memchr` as exported by SceSysmem.
     pub const MEMCHR_SYSMEM: u32 = 0x60DA_EA30;
     pub const CLIB_STRSTR: u32 = 0xE265_498B;
+    /// Plain `strstr` as exported by SceSysmem.
+    pub const STRSTR_SYSMEM: u32 = 0x1304_A69D;
     pub const CLIB_MEMCHR: u32 = 0x407D_6153;
     pub const CLIB_TOLOWER: u32 = 0x4C54_71BC;
     pub const CLIB_TOUPPER: u32 = 0xB033_5388;
@@ -3196,6 +3200,7 @@ pub fn name(func_nid: u32) -> &'static str {
         paf::SHA1_UPDATE => "scePafSha1Update",
         paf::SHA1_RESULT => "scePafSha1Result",
         lk::CLIB_STRNCPY => "sceClibStrncpy",
+        lk::STRNCPY_SYSMEM => "strncpy",
         paf::STRNCPY => "sce_paf_strncpy",
         lk::CLIB_STRNCMP => "sceClibStrncmp",
         paf::STRNCMP => "sce_paf_strncmp",
@@ -3218,6 +3223,7 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::MEMCHR_SYSMEM => "memchr",
         paf::STRCHR => "sce_paf_strchr",
         lk::CLIB_STRSTR => "sceClibStrstr",
+        lk::STRSTR_SYSMEM => "strstr",
         lk::CLIB_MEMCHR => "sceClibMemchr",
         paf::MEMCHR => "sce_paf_memchr",
         lk::CLIB_TOLOWER => "sceClibTolower",
