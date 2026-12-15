@@ -550,6 +550,19 @@ pub(super) fn error_history_clear_error(_st: &mut VitaState, zero: i32) -> i32 {
     if zero == 0 { 0 } else { 0x8001_0016u32 as i32 }
 }
 
+/// int sceLsdbClose(void)
+///
+/// Close the process's shared AppDB connection and release its model
+/// helpers. The published wrapper returns 0, including when the
+/// connection is already closed. No connection can be open in this
+/// runtime - `sceLsdbOpen` is unhandled, so none can have been opened -
+/// so every call is the already-closed case and answers 0, and nothing
+/// is read or written.
+#[hostcall]
+pub(super) fn lsdb_close(_st: &mut VitaState) -> i32 {
+    0
+}
+
 /// `SCE_KERNEL_ERROR_INVALID_ARGUMENT`.
 const SCE_KERNEL_ERROR_INVALID_ARGUMENT: u32 = 0x8002_0005;
 /// `SCE_KERNEL_ERROR_MODULEMGR_NOENT`: no loaded module covers the address.
@@ -4616,6 +4629,43 @@ mod error_history_clear_tests {
         assert_eq!(run(&mut b, 1), INVALID, "reserved must be 0");
         assert_eq!(run(&mut b, u32::MAX), INVALID);
         assert_eq!(run(&mut b, 0), 0, "a refused clear changes nothing");
+        assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod lsdb_close_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceLsdbClose`, dispatched by its raw NID: the published wrapper
+    /// returns 0, including when the shared AppDB connection is already
+    /// closed, and no connection can be open here (opening one is
+    /// unhandled), so repeated calls answer 0 and guest memory is
+    /// untouched.
+    #[test]
+    fn lsdb_close_answers_zero_when_already_closed() {
+        const CLOSE: u32 = 0x8A28_8259;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        let mut run = |b: &mut [u8]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = 0x5A5A_5A5A;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, CLOSE, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{CLOSE:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut b), 0);
+        assert_eq!(run(&mut b), 0, "already closed still answers 0");
         assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
     }
 }
