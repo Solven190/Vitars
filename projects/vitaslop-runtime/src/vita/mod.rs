@@ -3263,6 +3263,9 @@ fn dispatch_inner(
         sv_nid::LSDB_QUERY_CONTEXT_END | sv_nid::LSDB_QUERY_CONTEXT_END2 => {
             cont!(libkernel::lsdb_query_context_end(ctx, st))
         }
+        sv_nid::LSDB_APP_DATABASE_END | sv_nid::LSDB_APP_DATABASE_END2 => {
+            cont!(libkernel::lsdb_app_database_end(ctx, st))
+        }
         sv_nid::LSDB_QUERY_GET_CONFIG_INT64 => {
             cont!(libkernel::lsdb_query_get_config_int64(ctx, st))
         }

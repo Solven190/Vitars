@@ -648,6 +648,28 @@ pub(super) fn lsdb_query_context_end(ctx: &mut GuestCtx, _st: &mut VitaState, co
     context.addr()
 }
 
+/// SceLsdbAppDatabase *sceLsdbAppDatabaseEnd(
+///     SceLsdbAppDatabase *database) and its End2 twin
+///
+/// Release an AppDB wrapper's ownership token. The published
+/// header says both entry points free a non-NULL token and return
+/// the wrapper, and that they do not close the process's shared
+/// AppDB or clear `SceLsdbAppDatabase::token`. No token can exist
+/// in this runtime - allocating one is unhandled, so no wrapper
+/// was ever initialized - so there is nothing to free, the shared
+/// connection is already closed here, and every call returns the
+/// wrapper unchanged with its token word intact. A NULL wrapper
+/// returns NULL and writes nothing, as no error choice is
+/// published for it.
+#[hostcall]
+pub(super) fn lsdb_app_database_end(
+    _ctx: &mut GuestCtx,
+    _st: &mut VitaState,
+    database: Ptr,
+) -> u32 {
+    database.addr()
+}
+
 /// SceInt64 sceLsdbQueryGetConfigInt64(SceLsdbQueryContext *context,
 ///     SceUInt32 key, SceInt64 default_value)
 ///
@@ -6381,6 +6403,69 @@ mod lsdb_query_context_end_tests {
         let before = b.clone();
         assert_eq!(run(&mut b, END, 0), 0, "null context end");
         assert_eq!(run(&mut b, END2, 0), 0, "null context end2");
+        assert_eq!(b, before, "null calls write nothing");
+    }
+}
+
+#[cfg(test)]
+mod lsdb_app_database_end_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceLsdbAppDatabaseEnd` and `sceLsdbAppDatabaseEnd2`,
+    /// dispatched by their raw NIDs: the published header frees a
+    /// non-NULL ownership token and returns the wrapper, without
+    /// closing the shared AppDB or clearing the token word. No
+    /// token can exist in this runtime - allocating one is
+    /// unhandled - so the wrapper comes back unchanged with its
+    /// token word intact, and a NULL wrapper returns NULL and
+    /// writes nothing.
+    #[test]
+    fn app_database_end_returns_wrapper_and_keeps_token() {
+        const END: u32 = 0x56D8_DCF0;
+        const END2: u32 = 0x571A_CD2D;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        let mut run = |b: &mut [u8], nid: u32, database: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = database;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        let word =
+            |b: &[u8], addr: usize| u32::from_le_bytes(b[addr..addr + 4].try_into().unwrap());
+        // A wrapper carrying a token word returns itself, token intact:
+        // the header does not clear the token word.
+        b[0x100..0x104].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(run(&mut b, END, 0x100), 0x100, "end returns the wrapper");
+        assert_eq!(word(&b, 0x100), 0xDEAD_BEEF, "token word is not cleared");
+        assert_eq!(b[0x104], 0xEE, "nothing past the token word is written");
+        // Ending again is the same answer.
+        assert_eq!(run(&mut b, END, 0x100), 0x100, "end again returns it");
+        assert_eq!(word(&b, 0x100), 0xDEAD_BEEF, "token word still intact");
+        // The second entry point performs the same release.
+        b[0x108..0x10C].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        assert_eq!(run(&mut b, END2, 0x108), 0x108, "end2 returns the wrapper");
+        assert_eq!(word(&b, 0x108), 0x1234_5678, "end2 keeps the token word");
+        assert_eq!(run(&mut b, END2, 0x108), 0x108, "end2 again returns it");
+        // A wrapper with no token at all ends the same way.
+        b[0x110..0x114].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(run(&mut b, END, 0x110), 0x110, "tokenless wrapper");
+        assert_eq!(word(&b, 0x110), 0, "tokenless word stays clear");
+        // A NULL wrapper returns NULL and writes nothing.
+        let before = b.clone();
+        assert_eq!(run(&mut b, END, 0), 0, "null wrapper end");
+        assert_eq!(run(&mut b, END2, 0), 0, "null wrapper end2");
         assert_eq!(b, before, "null calls write nothing");
     }
 }
