@@ -100,7 +100,12 @@ model in places; every divergence must be listed, none silent.
 - Scheduler/service integration is tested (hello velf, mock
   Block/Flip/CallGuest/resume-code, Thumb entry and redirects),
   and retail boot selects this backend when compiled.
-- Data faults halt at the access; earlier transfers of a
+- Data accesses use Dynarmic's page table for whole guest pages
+  never fetched as code (one shared 8 MiB table per engine);
+  code pages, partial pages, page-boundary straddles and
+  everything outside the guest region fall back to the checked
+  callbacks, so code-page write tracking is unchanged. Data
+  faults halt at the access; earlier transfers of a
   multi-access instruction may have committed. Exclusive writes are
   compare-by-value under Dynarmic's monitor, cleared at every
   resume as in the old engine, so a record never survives a

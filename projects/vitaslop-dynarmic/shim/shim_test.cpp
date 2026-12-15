@@ -137,7 +137,7 @@ int main() {
         mem.Put32(0x0010, 0xEF000009u);  // svc #9
         mem.ticks_remaining = 1000000;
         auto cb = CallbacksFor(mem);
-        void* jit = vitars_dynarmic_create(&cb, monitor, 0, 8u << 20);
+        void* jit = vitars_dynarmic_create(&cb, monitor, 0, 8u << 20, nullptr);
         Check(jit != nullptr, "jit create");
         VitarsDynarmicState st{};
         st.cpsr = 0x10;
@@ -180,7 +180,7 @@ int main() {
         mem.Put32(0x0018, 0xEF000001u);  // svc #1
         mem.ticks_remaining = 1000000;
         auto cb = CallbacksFor(mem);
-        void* jit = vitars_dynarmic_create(&cb, monitor, 1, 8u << 20);
+        void* jit = vitars_dynarmic_create(&cb, monitor, 1, 8u << 20, nullptr);
         VitarsDynarmicState st{};
         st.cpsr = 0x10;
         st.tpidruro = 0xABCDE000u;
@@ -213,7 +213,7 @@ int main() {
         mem.Put32(0x001C, 50000000u);
         mem.ticks_remaining = 1000000000ull;
         auto cb = CallbacksFor(mem);
-        void* jit = vitars_dynarmic_create(&cb, monitor, 2, 8u << 20);
+        void* jit = vitars_dynarmic_create(&cb, monitor, 2, 8u << 20, nullptr);
         VitarsDynarmicState st{};
         st.cpsr = 0x10;
         vitars_dynarmic_set_state(jit, &st);
@@ -234,7 +234,7 @@ int main() {
         mem.Put32(0x0000, 0xE5910000u);  // ldr r0, [r1]
         mem.ticks_remaining = 1000000;
         auto cb = CallbacksFor(mem);
-        void* jit = vitars_dynarmic_create(&cb, monitor, 3, 8u << 20);
+        void* jit = vitars_dynarmic_create(&cb, monitor, 3, 8u << 20, nullptr);
         VitarsDynarmicState st{};
         st.cpsr = 0x10;
         st.regs[1] = 0x80000000u;

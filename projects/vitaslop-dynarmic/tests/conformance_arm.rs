@@ -213,7 +213,7 @@ fn dynarmic_runs_arm_corpus() {
     let cases = vitaslop_conformance_suite_arm::embedded_cases().expect("load arm corpus");
     assert_eq!(cases.len(), 91, "corpus size changed; update the gate");
     let monitor = Monitor::new(1).unwrap();
-    let backend = DynarmicBackend::new(&monitor, DEFAULT_CODE_CACHE).unwrap();
+    let backend = DynarmicBackend::new(&monitor, DEFAULT_CODE_CACHE, None).unwrap();
     let mut engine = DynarmicEngine { backend };
     let mut outcomes = Vec::new();
     for case in &cases {

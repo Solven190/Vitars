@@ -11,8 +11,11 @@
 // - A shared ExclusiveMonitor is mandatory (Dynarmic dereferences it
 //   on LDREX/STREX); it outlives every Jit that uses it.
 // - No C++ exception crosses the C ABI; every entry point catches.
-// - Page table / fastmem stay disabled in the first experiment so
-//   every access goes through the runtime's checked memory model.
+// - The page table maps whole guest data pages for inline access;
+//   code pages and everything outside the guest region stay null
+//   and fall back to the runtime's checked memory callbacks, so
+//   code-page write tracking and precise faults are preserved.
+//   Fastmem stays disabled.
 // - Unsafe optimizations stay off; arch_version is v7 (Cortex-A9).
 
 #include "dynarmic_shim.h"
@@ -361,7 +364,8 @@ struct Shim {
     std::shared_ptr<Cp15> cp15 = std::make_shared<Cp15>();
     std::unique_ptr<Dynarmic::A32::Jit> jit;
 
-    Shim(Callbacks cb, Monitor& monitor, std::size_t processor_id, std::size_t code_cache_size)
+    Shim(Callbacks cb, Monitor& monitor, std::size_t processor_id, std::size_t code_cache_size,
+         const std::uint8_t* const* page_table)
         : callbacks(cb) {
         Dynarmic::A32::UserConfig conf{};
         conf.callbacks = &callbacks;
@@ -380,12 +384,25 @@ struct Shim {
         conf.enable_cycle_counting = true;
         conf.hook_hint_instructions = false;
         conf.hook_isb = true;
-        // Precise data faults over speed in the experiment: check
-        // the halt flag after every data access.
+        // Precise data faults: check the halt flag after every
+        // callback access. Page-table hits cannot fault and emit
+        // no check; only the null-entry fallback does.
         conf.check_halt_on_memory_access = true;
         conf.code_cache_size = code_cache_size;
         conf.coprocessors[15] = cp15;
-        // page_table and fastmem_pointer deliberately left unset.
+        if (page_table != nullptr) {
+            conf.page_table = reinterpret_cast<
+                std::array<std::uint8_t*, Dynarmic::A32::UserConfig::NUM_PAGE_TABLE_ENTRIES>*>(
+                const_cast<std::uint8_t**>(page_table));
+            // Accesses straddling a page boundary keep exact
+            // callback semantics (a straddle into a code page must
+            // record the dirty range, and one past the guest region
+            // must fault, not touch host heap). 128 covers NEON
+            // quadword accesses, which the config comment omits.
+            conf.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
+            conf.only_detect_misalignment_via_page_table_on_page_boundary = true;
+        }
+        // fastmem_pointer deliberately left unset.
         jit = std::make_unique<Dynarmic::A32::Jit>(conf);
         callbacks.jit = jit.get();
         cp15->cb = cb;
@@ -431,7 +448,8 @@ void vitars_dynarmic_monitor_clear(void* monitor) {
 }
 
 void* vitars_dynarmic_create(const Callbacks* callbacks, void* monitor,
-                             std::size_t processor_id, std::size_t code_cache_size) {
+                             std::size_t processor_id, std::size_t code_cache_size,
+                             const std::uint8_t* const* page_table) {
     auto* m = static_cast<Monitor*>(monitor);
     if (callbacks == nullptr || m == nullptr || !CallbacksComplete(*callbacks) ||
         processor_id >= m->processor_count || code_cache_size < kMinCodeCache ||
@@ -439,7 +457,7 @@ void* vitars_dynarmic_create(const Callbacks* callbacks, void* monitor,
         return nullptr;
     }
     try {
-        return new Shim(*callbacks, *m, processor_id, code_cache_size);
+        return new Shim(*callbacks, *m, processor_id, code_cache_size, page_table);
     } catch (...) {
         return nullptr;
     }

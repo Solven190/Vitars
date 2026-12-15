@@ -1602,3 +1602,108 @@ fn cp15_cache_maintenance_invalidates_code() {
         assert_eq!(run_to_finish(&mut main), 2, "{name} alone invalidates");
     }
 }
+
+#[test]
+fn page_table_data_access_and_boundary_fault() {
+    // Data pages are mapped in the page table; code pages, page
+    // straddles and out-of-region accesses keep callback semantics.
+    const DATA: u32 = BASE + 0x8000;
+    let mut code = vec![0u8; 0x100];
+    let mut put = |off: usize, word: u32| {
+        code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    };
+    put(0x00, 0xE1A0_7001); // mov r7, r1 (straddle address)
+    put(0x04, 0xE3A0_102A); // mov r1, #42
+    put(0x08, 0xE580_1000); // str r1, [r0]
+    put(0x0C, 0xE590_2000); // ldr r2, [r0]
+    put(0x10, 0xE280_3A01); // add r3, r0, #0x1000
+    put(0x14, 0xE583_2000); // str r2, [r3]
+    put(0x18, 0xE593_4000); // ldr r4, [r3]
+    put(0x1C, 0xE1C0_10B1); // strh r1, [r0, #1] (unaligned, in-page)
+    put(0x20, 0xE1D0_50B1); // ldrh r5, [r0, #1]
+    put(0x24, 0xE587_1000); // str r1, [r7] (straddles into next page)
+    put(0x28, 0xE597_2000); // ldr r2, [r7]
+    put(0x2C, 0xE352_002A); // cmp r2, #42
+    put(0x30, 0x13A0_0001); // movne r0, #1
+    put(0x34, 0x112F_FF1E); // bxne lr
+    put(0x38, 0xE354_002A); // cmp r4, #42
+    put(0x3C, 0x13A0_0002); // movne r0, #2
+    put(0x40, 0x112F_FF1E); // bxne lr
+    put(0x44, 0xE355_002A); // cmp r5, #42
+    put(0x48, 0x13A0_0003); // movne r0, #3
+    put(0x4C, 0x112F_FF1E); // bxne lr
+    put(0x50, 0xE3A0_0000); // mov r0, #0
+    put(0x54, 0xE12F_FF1E); // bx lr
+    let host = Arc::new(Mutex::new(CoherenceMock::default()));
+    let engine = coherence_engine(&code, &[], host, 506_586);
+    let mut main = engine
+        .spawn_main_seq(&[BASE], [DATA, DATA + 0xFFE, 0, 0], STACK_TOP, 0x40, 0xA0)
+        .expect("main");
+    assert_eq!(run_to_finish(&mut main), 0, "page-table data access");
+    assert_eq!(engine.read_guest(DATA, 4), [42, 42, 0, 0]);
+    // The straddling store's high half overwrote the word at
+    // DATA + 0x1000 with zeros.
+    assert_eq!(engine.read_guest(DATA + 0x1000, 4), [0, 0, 0, 0]);
+    assert_eq!(engine.read_guest(DATA + 0xFFE, 4), 42u32.to_le_bytes());
+
+    // A load just past the guest region faults precisely instead
+    // of reading host heap through a mapped last page.
+    let mut code = vec![0u8; 0x100];
+    code[0..4].copy_from_slice(&0xE590_0000u32.to_le_bytes()); // ldr r0, [r0]
+    code[4..8].copy_from_slice(&0xE12F_FF1Eu32.to_le_bytes()); // bx lr
+    let host = Arc::new(Mutex::new(CoherenceMock::default()));
+    let engine = coherence_engine(&code, &[], host, 506_586);
+    let mut main = engine
+        .spawn_main_seq(&[BASE], [BASE + 0x4_0000, 0, 0, 0], STACK_TOP, 0x40, 0xA0)
+        .expect("main");
+    match main.resume() {
+        ThreadStep::Finished(FiberEnd::Error(why)) => {
+            assert!(why.contains("MemoryFault"), "fault named: {why}");
+        }
+        ThreadStep::Finished(_) => panic!("out-of-region load returned"),
+        ThreadStep::Suspended(_) => panic!("out-of-region load suspended"),
+    }
+
+    // A word store straddling the region end faults atomically:
+    // the in-region half must not commit through the page table.
+    let mut code = vec![0u8; 0x100];
+    code[0..4].copy_from_slice(&0xE3A0_102Au32.to_le_bytes()); // mov r1, #42
+    code[4..8].copy_from_slice(&0xE580_1000u32.to_le_bytes()); // str r1, [r0]
+    code[8..12].copy_from_slice(&0xE12F_FF1Eu32.to_le_bytes()); // bx lr
+    let host = Arc::new(Mutex::new(CoherenceMock::default()));
+    let engine = coherence_engine(&code, &[], host, 506_586);
+    let mut main = engine
+        .spawn_main_seq(
+            &[BASE],
+            [BASE + 0x4_0000 - 2, 0, 0, 0],
+            STACK_TOP,
+            0x40,
+            0xA0,
+        )
+        .expect("main");
+    match main.resume() {
+        ThreadStep::Finished(FiberEnd::Error(why)) => {
+            assert!(why.contains("MemoryFault"), "fault named: {why}");
+        }
+        ThreadStep::Finished(_) => panic!("straddling store returned"),
+        ThreadStep::Suspended(_) => panic!("straddling store suspended"),
+    }
+    assert_eq!(
+        engine.read_guest(BASE + 0x4_0000 - 2, 2),
+        [0, 0],
+        "no partial straddle write"
+    );
+
+    // An unaligned guest base gets no page table and keeps the
+    // callback-only model.
+    let mut code = vec![0u8; 0x100];
+    code[0..4].copy_from_slice(&0xE3A0_002Au32.to_le_bytes()); // mov r0, #42
+    code[4..8].copy_from_slice(&0xE12F_FF1Eu32.to_le_bytes()); // bx lr
+    let host = Arc::new(Mutex::new(Mock::default()));
+    let engine = DynarmicEngine::with_defaults(&code, BASE + 2, 0x4_0000, &[], &[], host)
+        .expect("unaligned-base engine");
+    let mut main = engine
+        .spawn_main(BASE + 2, STACK_TOP, 0x40, 0xA0)
+        .expect("main");
+    assert_eq!(run_to_finish(&mut main), 42, "callback-only fallback runs");
+}

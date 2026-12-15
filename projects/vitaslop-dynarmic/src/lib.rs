@@ -337,6 +337,7 @@ pub mod ffi {
             monitor: *mut c_void,
             processor_id: usize,
             code_cache_size: usize,
+            page_table: *const *mut u8,
         ) -> *mut c_void;
         pub fn vitars_dynarmic_destroy(jit: *mut c_void);
         /// Returns a halt-reason bitmask; SVC/exception detail arrives
@@ -369,6 +370,7 @@ pub mod backend {
     use std::ffi::c_void;
     use std::marker::PhantomData;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, RwLock};
 
     pub const MIN_CODE_CACHE: usize = 8 * 1024 * 1024;
@@ -429,6 +431,60 @@ pub mod backend {
         }
         pub fn clear(&self) {
             unsafe { ffi::vitars_dynarmic_monitor_clear(self.inner.handle) }
+        }
+    }
+
+    /// Guest page size for the page table; Dynarmic's A32 page
+    /// table has one entry per 4 KiB of the 32-bit guest space.
+    pub const PAGE_TABLE_PAGE_BYTES: usize = 4096;
+    pub const PAGE_TABLE_ENTRIES: usize = 1 << 20;
+
+    /// Shared Dynarmic page table: one host pointer per guest page,
+    /// null for callback fallback. Compiled code reloads the entry
+    /// on every access, so entries may be mapped or nulled while
+    /// Jits using the table exist. The table itself is shared by
+    /// every backend of one engine (8 MiB once, not per thread);
+    /// each backend holds an `Arc` so it outlives its Jit. Mapped
+    /// host memory must likewise outlive every Jit and never move:
+    /// the engine's guest region is allocated once and never
+    /// resized, and backends are dropped before it.
+    pub struct PageTable {
+        entries: Box<[AtomicUsize]>,
+    }
+
+    impl PageTable {
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self {
+                entries: (0..PAGE_TABLE_ENTRIES)
+                    .map(|_| AtomicUsize::new(0))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            })
+        }
+
+        /// Map the guest page containing `guest_addr` to `host`
+        /// (the host address of that page's first byte).
+        ///
+        /// # Safety
+        /// `host` must point to `PAGE_TABLE_PAGE_BYTES` readable and
+        /// writable bytes that stay valid and unmoved while any
+        /// backend using this table exists. A page code is fetched
+        /// from must be unmapped before that code runs, or stores
+        /// to it bypass dirty-range tracking.
+        pub unsafe fn map(&self, guest_addr: u32, host: *mut u8) {
+            self.entries[(guest_addr >> 12) as usize].store(host as usize, Ordering::Release);
+        }
+
+        /// Null the entry for the guest page containing
+        /// `guest_addr`: accesses fall back to the checked
+        /// callbacks from the next access on, including in blocks
+        /// compiled while the page was mapped.
+        pub fn unmap(&self, guest_addr: u32) {
+            self.entries[(guest_addr >> 12) as usize].store(0, Ordering::Release);
+        }
+
+        fn as_ptr(&self) -> *const *mut u8 {
+            self.entries.as_ptr() as *const *mut u8
         }
     }
 
@@ -665,12 +721,17 @@ pub mod backend {
         context: Box<Context>,
         fallback_guard: Option<(u32, usize)>,
         ticks_used_total: u64,
+        _page_table: Option<Arc<PageTable>>,
         _not_sync: PhantomData<Cell<()>>,
     }
     unsafe impl Send for DynarmicBackend {}
 
     impl DynarmicBackend {
-        pub fn new(monitor: &Monitor, code_cache_size: usize) -> Option<Self> {
+        pub fn new(
+            monitor: &Monitor,
+            code_cache_size: usize,
+            page_table: Option<Arc<PageTable>>,
+        ) -> Option<Self> {
             if !(MIN_CODE_CACHE..=MAX_CODE_CACHE).contains(&code_cache_size) {
                 return None;
             }
@@ -712,6 +773,9 @@ pub mod backend {
                     monitor.inner.handle,
                     processor_id,
                     code_cache_size,
+                    page_table
+                        .as_ref()
+                        .map_or(std::ptr::null(), |table| table.as_ptr()),
                 )
             };
             if jit.is_null() {
@@ -729,6 +793,7 @@ pub mod backend {
                 context,
                 fallback_guard: None,
                 ticks_used_total: 0,
+                _page_table: page_table,
                 _not_sync: PhantomData,
             })
         }
@@ -1072,7 +1137,7 @@ mod tests {
     fn backend_runs_svc_and_resumes() {
         use super::backend::{DEFAULT_CODE_CACHE, DynarmicBackend, Monitor};
         let monitor = Monitor::new(4).unwrap();
-        let mut backend = DynarmicBackend::new(&monitor, DEFAULT_CODE_CACHE).unwrap();
+        let mut backend = DynarmicBackend::new(&monitor, DEFAULT_CODE_CACHE, None).unwrap();
         let mut mem = Mem(vec![0u8; 0x2000]);
         mem.write32(0x00, 0xE3A0_0028).unwrap(); // mov r0, #40
         mem.write32(0x04, 0xE280_0002).unwrap(); // add r0, r0, #2
@@ -1093,7 +1158,7 @@ mod tests {
     fn backend_hints_execute_as_nops() {
         use super::backend::{DEFAULT_CODE_CACHE, DynarmicBackend, Monitor};
         let monitor = Monitor::new(2).unwrap();
-        let mut backend = DynarmicBackend::new(&monitor, DEFAULT_CODE_CACHE).unwrap();
+        let mut backend = DynarmicBackend::new(&monitor, DEFAULT_CODE_CACHE, None).unwrap();
         // ARM: pld [r1]; yield; mov r0, #42; svc #7. One run must
         // reach the SVC: a hooked hint would exit Exit::Hint first.
         let mut mem = Mem(vec![0u8; 0x2000]);
@@ -1123,7 +1188,7 @@ mod tests {
     fn backend_memory_fault_and_exclusive() {
         use super::backend::{DEFAULT_CODE_CACHE, DynarmicBackend, Monitor};
         let monitor = Monitor::new(2).unwrap();
-        let mut backend = DynarmicBackend::new(&monitor, DEFAULT_CODE_CACHE).unwrap();
+        let mut backend = DynarmicBackend::new(&monitor, DEFAULT_CODE_CACHE, None).unwrap();
         let mut mem = Mem(vec![0u8; 0x2000]);
         // ldr r0, [r1] faults; the store and SVC after it must not
         // execute with dummy data.
@@ -1163,7 +1228,7 @@ mod tests {
     fn backend_cp15_neon_and_cps() {
         use super::backend::{DEFAULT_CODE_CACHE, DynarmicBackend, Monitor};
         let monitor = Monitor::new(2).unwrap();
-        let mut backend = DynarmicBackend::new(&monitor, DEFAULT_CODE_CACHE).unwrap();
+        let mut backend = DynarmicBackend::new(&monitor, DEFAULT_CODE_CACHE, None).unwrap();
         let mut mem = Mem(vec![0u8; 0x2000]);
         mem.write32(0x00, 0xEE10_0F10).unwrap(); // mrc p15, 0, r0, c0, c0, 0 (MIDR)
         mem.write32(0x04, 0xF292_0604).unwrap(); // vsubhn.s16 d0, q1, q2
@@ -1209,7 +1274,7 @@ mod tests {
     fn backend_clear_exclusive_and_cache_maintenance() {
         use super::backend::{DEFAULT_CODE_CACHE, DynarmicBackend, Monitor};
         let monitor = Monitor::new(2).unwrap();
-        let mut backend = DynarmicBackend::new(&monitor, DEFAULT_CODE_CACHE).unwrap();
+        let mut backend = DynarmicBackend::new(&monitor, DEFAULT_CODE_CACHE, None).unwrap();
         let mut mem = Mem(vec![0u8; 0x2000]);
         mem.write32(0x100, 41).unwrap();
         mem.write32(0x00, 0xE191_0F9F).unwrap(); // ldrex r0, [r1]
@@ -1276,7 +1341,7 @@ mod tests {
     fn backend_thread_pointer_spellings_alias() {
         use super::backend::{DEFAULT_CODE_CACHE, DynarmicBackend, Monitor};
         let monitor = Monitor::new(2).unwrap();
-        let mut backend = DynarmicBackend::new(&monitor, DEFAULT_CODE_CACHE).unwrap();
+        let mut backend = DynarmicBackend::new(&monitor, DEFAULT_CODE_CACHE, None).unwrap();
         let mut mem = Mem(vec![0u8; 0x2000]);
         // mrc r1, TPIDRURW; add r3, r1, #0x100; mcr TPIDRURO, r3;
         // mrc r4, TPIDRURW; mcr TPIDRURW, r1; mrc r5, TPIDRURO; svc

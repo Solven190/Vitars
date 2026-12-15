@@ -77,8 +77,16 @@ void vitars_dynarmic_monitor_clear(void* monitor);
 
 // code_cache_size must be within [8 MiB, 128 MiB] (arm64 host limit).
 // processor_id must be unique and below the monitor processor count.
+// page_table is null, or points to 1<<20 entries (one per 4 KiB
+// guest page); a null entry falls back to the memory callbacks, a
+// non-null entry is the host address of that guest page and must
+// stay valid and stable for the Jit's lifetime. Entries may be
+// nulled while the Jit exists (compiled code reloads the entry on
+// every access). Mapping a previously null page is mechanically
+// safe; keeping code pages null is the caller's coherence duty.
 void* vitars_dynarmic_create(const VitarsDynarmicCallbacks* callbacks, void* monitor,
-                             size_t processor_id, size_t code_cache_size);
+                             size_t processor_id, size_t code_cache_size,
+                             const uint8_t* const* page_table);
 // Thread contract: one run at a time per Jit; destroy, state,
 // cache and invalidate calls must not race a run. Only
 // vitars_dynarmic_halt may be called from another thread mid-run.

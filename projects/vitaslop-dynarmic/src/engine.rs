@@ -34,6 +34,16 @@
 //! stale block for the rest of that run, as it could on hardware
 //! without the full maintenance sequence; the old engine never saw
 //! such a patch at all.
+//!
+//! Data accesses go through Dynarmic's page table for whole guest
+//! pages that have never been fetched as code: compiled code loads
+//! the entry on every access and falls back to the checked
+//! callbacks on a null entry. Fetching a page nulls its entry
+//! first, so every store to a code page still records its dirty
+//! range exactly as in the callback-only model, and accesses
+//! straddling a page boundary always take the callback path. Only
+//! a page-aligned guest base gets a table; anything else keeps the
+//! callback-only model unchanged.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -43,7 +53,9 @@ use vitaslop_runtime::host_calls::{GuestMemory as RuntimeMemory, SliceMemory};
 use vitaslop_runtime::sched::{FiberEnd, GuestEngine, GuestThread, Stop, ThreadHandle, ThreadStep};
 use vitaslop_runtime::{ImportDispatch, Reentry, SvcOutcome};
 
-use crate::backend::{DEFAULT_CODE_CACHE, DynarmicBackend, JitHandle, Monitor};
+use crate::backend::{
+    DEFAULT_CODE_CACHE, DynarmicBackend, JitHandle, Monitor, PAGE_TABLE_PAGE_BYTES, PageTable,
+};
 use crate::{CpuBackend, CpuState, Exit, GuestMemory, HintKind, MemFault};
 
 /// Guest address of the return sentinel; outside every Vita mapping.
@@ -109,7 +121,7 @@ const BREADCRUMB_LIMIT: u64 = 8;
 /// compiled-code invalidation if it touches a page code has been
 /// fetched from; every other store (the overwhelming majority)
 /// costs one bitmap test and records nothing.
-const CODE_PAGE_BYTES: usize = 4096;
+const CODE_PAGE_BYTES: usize = PAGE_TABLE_PAGE_BYTES;
 /// Cap on tracked dirty ranges between boundaries. Past it the
 /// whole code cache is dropped instead: bounded bookkeeping, and a
 /// guest scattering stores over that many code ranges has made
@@ -182,6 +194,12 @@ struct Shared<H> {
     /// on fetch, never cleared: a page that once held code may hold
     /// compiled blocks on some thread until they are invalidated.
     code_pages: Vec<AtomicU64>,
+    /// Page table over the guest region, when the base is page
+    /// aligned. Entries for code pages are nulled on first fetch
+    /// (see `read_code32`); the rest point into `mem`, which is
+    /// allocated once and never resized, and every backend holds
+    /// an `Arc` clone so the table outlives its Jit.
+    page_table: Option<Arc<PageTable>>,
     externs: HashMap<u32, u32>,
     redirects: HashMap<u32, (u32, bool)>,
     thumb_entries: bool,
@@ -245,6 +263,7 @@ struct MemView<'a> {
     externs: &'a HashMap<u32, u32>,
     redirects: &'a HashMap<u32, (u32, bool)>,
     code_pages: &'a [AtomicU64],
+    page_table: Option<&'a PageTable>,
     /// Writes to code pages this run; invalidated by the caller
     /// when the run returns, before anything executes again.
     dirty: DirtyRanges,
@@ -347,7 +366,17 @@ macro_rules! mem_impl {
             if let Some(off) = a.checked_sub(self.base).map(|o| o as usize)
                 && let Some(word) = self.code_pages.get(off / CODE_PAGE_BYTES / 64)
             {
-                word.fetch_or(1u64 << (off / CODE_PAGE_BYTES % 64), Ordering::Relaxed);
+                let bit = 1u64 << (off / CODE_PAGE_BYTES % 64);
+                if word.fetch_or(bit, Ordering::Relaxed) & bit == 0
+                    && let Some(table) = self.page_table
+                {
+                    // First fetch from this page: stores to it must
+                    // record dirty ranges, so drop it from the page
+                    // table before any block compiled from it runs.
+                    // Already-compiled blocks reload the entry on
+                    // every access and fall back from here on.
+                    table.unmap(a);
+                }
             }
             if a == RETURN_ADDR {
                 return Some(TrapKind::Return.word());
@@ -600,11 +629,36 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
         let mut mem = vec![0u8; mem_bytes as usize];
         mem[..code.len()].copy_from_slice(code);
         let code_page_words = mem.len().div_ceil(CODE_PAGE_BYTES).div_ceil(64);
+        // Page table over whole guest pages only: a partial last
+        // page stays null so accesses past the region fault in the
+        // callbacks instead of touching host heap, and pages past
+        // the 32-bit wrap are never mapped. `mem` is never resized
+        // after this, so the mapped pointers stay valid for the
+        // engine's lifetime; backends hold an `Arc` clone of the
+        // table and are dropped before the region.
+        let page_table = if (base as usize).is_multiple_of(PAGE_TABLE_PAGE_BYTES) {
+            let table = PageTable::new();
+            let whole_pages = (mem.len() / PAGE_TABLE_PAGE_BYTES)
+                .min(((1u64 << 32) - base as u64) as usize / PAGE_TABLE_PAGE_BYTES);
+            let mem_ptr = mem.as_mut_ptr();
+            for page in 0..whole_pages {
+                let guest = base + (page * PAGE_TABLE_PAGE_BYTES) as u32;
+                // SAFETY: page is a whole page inside `mem`, which
+                // outlives every backend (see above).
+                unsafe {
+                    table.map(guest, mem_ptr.add(page * PAGE_TABLE_PAGE_BYTES));
+                }
+            }
+            Some(table)
+        } else {
+            None
+        };
         Some(Self {
             shared: Arc::new(Shared {
                 host,
                 mem_len: mem.len(),
                 code_pages: (0..code_page_words).map(|_| AtomicU64::new(0)).collect(),
+                page_table,
                 mem: Mutex::new(mem),
                 base,
                 externs: extern_map,
@@ -694,7 +748,11 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
     ) -> Option<DynarmicThread<H>> {
         let (&first, rest) = entries.split_first()?;
         let last = rest.is_empty();
-        let mut backend = DynarmicBackend::new(&self.shared.monitor, self.shared.code_cache_size)?;
+        let mut backend = DynarmicBackend::new(
+            &self.shared.monitor,
+            self.shared.code_cache_size,
+            self.shared.page_table.clone(),
+        )?;
         let mut state = CpuState::default();
         state.regs[..4].copy_from_slice(if last { &args } else { &[0; 4] });
         state.regs[13] = stack_top;
@@ -1066,6 +1124,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     externs: &shared.externs,
                     redirects: &shared.redirects,
                     code_pages: &shared.code_pages,
+                    page_table: shared.page_table.as_deref(),
                     dirty: DirtyRanges::default(),
                 };
                 let exit = self
