@@ -118,6 +118,9 @@ struct LibState {
     /// Horizontal/vertical resolution (DPI) for pixel<->point conversion.
     h_res: f32,
     v_res: f32,
+    /// Alternate character code set by `scePvfSetAltCharacterCode`;
+    /// 0 reads as unset.
+    alt_char: u32,
 }
 
 impl Default for LibState {
@@ -128,6 +131,7 @@ impl Default for LibState {
             em: 0.0,
             h_res: 72.0,
             v_res: 72.0,
+            alt_char: 0,
         }
     }
 }
@@ -268,6 +272,18 @@ impl FontLibrary {
             Some(l) => {
                 l.h_res = h_res;
                 l.v_res = v_res;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `scePvfSetAltCharacterCode`: record the library's alternate
+    /// character code, keeping only the 16-bit `ScePvfCharCode`.
+    pub fn set_alt_character_code(&mut self, lib: u32, char_code: u32) -> bool {
+        match self.libs.get_mut(&lib) {
+            Some(l) => {
+                l.alt_char = char_code & 0xFFFF;
                 true
             }
             None => false,

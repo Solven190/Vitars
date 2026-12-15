@@ -2465,6 +2465,7 @@ fn dispatch_inner(
         pvf_nid::PIXEL_TO_POINT_V => cont!(pvf::pixel_to_point_v(ctx, st)),
         pvf_nid::POINT_TO_PIXEL_H => cont!(pvf::point_to_pixel_h(ctx, st)),
         pvf_nid::POINT_TO_PIXEL_V => cont!(pvf::point_to_pixel_v(ctx, st)),
+        pvf_nid::SET_ALT_CHARACTER_CODE => cont!(pvf::set_alt_character_code(ctx, st)),
 
         // --- processmgr: process param, std streams, time ----------------------
         pm_nid::IS_GAME_BUDGET => cont!(processmgr::is_game_budget(ctx, st)),

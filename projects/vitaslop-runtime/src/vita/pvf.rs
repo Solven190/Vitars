@@ -258,6 +258,25 @@ pub(super) fn set_char_size(st: &mut VitaState, font: u32, h_size: f32, v_size: 
     }
 }
 
+/// ScePvfError scePvfSetAltCharacterCode(ScePvfLibId libID,
+///     ScePvfCharCode charCode)
+///
+/// Record the alternate character code on the library, as
+/// [`set_skew_value`] records its setting on a font: the code is a
+/// 16-bit `ScePvfCharCode`, so only its low half is kept. A library
+/// that was never created, or was already destroyed, is refused
+/// with `SCE_PVF_ERROR_LIBID`, the code the published error enum
+/// gives a bad library id and the one the sibling library setters
+/// answer for the same case. Nothing is written to guest memory.
+#[hostcall]
+pub(super) fn set_alt_character_code(st: &mut VitaState, lib: u32, char_code: u32) -> i32 {
+    if st.fonts.set_alt_character_code(lib, char_code) {
+        0
+    } else {
+        SCE_PVF_ERROR_LIBID
+    }
+}
+
 /// ScePvfBool scePvfIsElement(ScePvfFontId fontID, ScePvfCharCode charCode)
 /// Whether the font can render this character (SCE_PVF_TRUE / SCE_PVF_FALSE).
 #[hostcall]
@@ -659,5 +678,72 @@ mod point_to_pixel_tests {
         assert_eq!(err(&b), SCE_PVF_ERROR_LIBID as u32);
         let (_, px) = run(&mut b, 0x3546_5BD7, [lib, 0], [16.0, 0.0]);
         assert_eq!(px, 8.0, "null error pointer");
+    }
+}
+
+#[cfg(test)]
+mod set_alt_character_code_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `scePvfSetAltCharacterCode`, dispatched by its raw NID: a live
+    /// library records the alternate character code and answers 0, an
+    /// unknown or destroyed library is refused with the published
+    /// lib-id error, and nothing is written to guest memory.
+    #[test]
+    fn set_alt_character_code_records_on_a_live_library() {
+        const NEW_LIB: u32 = 0x72E5_8672;
+        const DONE_LIB: u32 = 0xE177_17EC;
+        const SET_ALT: u32 = 0x8306_25C2;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        let before = b.clone();
+        let mut run = |b: &mut [u8], nid: u32, arg0: u32, arg1: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = arg0;
+            regs[1] = arg1;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(out, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(
+            run(&mut b, SET_ALT, 0, '?' as u32),
+            SCE_PVF_ERROR_LIBID,
+            "null library"
+        );
+        assert_eq!(
+            run(&mut b, SET_ALT, 0x9999, '?' as u32),
+            SCE_PVF_ERROR_LIBID,
+            "unknown library"
+        );
+        let lib = run(&mut b, NEW_LIB, 0, 0) as u32;
+        assert_ne!(lib, 0, "new library handle");
+        assert_eq!(run(&mut b, SET_ALT, lib, '?' as u32), 0, "question mark");
+        assert_eq!(run(&mut b, SET_ALT, lib, 0), 0, "zero code");
+        assert_eq!(run(&mut b, SET_ALT, lib, 0xFFFF), 0, "largest code");
+        assert_eq!(
+            run(&mut b, SET_ALT, lib, 0x1234_5678),
+            0,
+            "code is a 16-bit value"
+        );
+        assert_eq!(run(&mut b, DONE_LIB, lib, 0), 0, "destroy library");
+        assert_eq!(
+            run(&mut b, SET_ALT, lib, '?' as u32),
+            SCE_PVF_ERROR_LIBID,
+            "destroyed library"
+        );
+        let lib2 = run(&mut b, NEW_LIB, 0, 0) as u32;
+        assert_ne!(lib2, 0, "second library handle");
+        assert_eq!(run(&mut b, SET_ALT, lib2, '#' as u32), 0, "second library");
+        assert_eq!(b, before, "guest memory unchanged");
     }
 }

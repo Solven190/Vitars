@@ -2394,6 +2394,7 @@ pub mod pvf {
     pub const PIXEL_TO_POINT_V: u32 = 0xCDA2_82D2;
     pub const POINT_TO_PIXEL_H: u32 = 0x91F0_2F9A;
     pub const POINT_TO_PIXEL_V: u32 = 0x3546_5BD7;
+    pub const SET_ALT_CHARACTER_CODE: u32 = 0x8306_25C2;
 }
 
 /// File IO (SceIoFilemgr). Function NIDs span SceIofilemgr (read/write/close/
@@ -4123,6 +4124,7 @@ pub fn name(func_nid: u32) -> &'static str {
         pv::PIXEL_TO_POINT_V => "scePvfPixelToPointV",
         pv::POINT_TO_PIXEL_H => "scePvfPointToPixelH",
         pv::POINT_TO_PIXEL_V => "scePvfPointToPixelV",
+        pv::SET_ALT_CHARACTER_CODE => "scePvfSetAltCharacterCode",
         // Threadmgr, sysmem, display additions.
         tm::GET_THREAD_CURRENT_PRIORITY | tm::GET_THREAD_CURRENT_PRIORITY_LIBKERNEL => {
             "sceKernelGetThreadCurrentPriority"
