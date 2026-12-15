@@ -199,7 +199,6 @@ impl AudioState {
 /// guest opened it with, which is what paces its reads.
 struct AudioInPort {
     port: i32,
-    ty: i32,
     grain: u32,
     freq: u32,
     /// The value `sceAudioInSetMicGain` stores for this port: the low 16 bits
@@ -211,12 +210,11 @@ impl AudioState {
     /// `sceAudioInOpenPort`: allocate an input port. Ids start at 1, disjoint from the
     /// OUTPUT port numbering, so an input id handed to `sceAudioOutOutput` (or the
     /// reverse) is refused instead of naming somebody else's port.
-    pub(crate) fn in_open(&mut self, ty: i32, grain: u32, freq: u32) -> i32 {
+    pub(crate) fn in_open(&mut self, grain: u32, freq: u32) -> i32 {
         let port = IN_PORT_BASE + self.next_in_port;
         self.next_in_port += 1;
         self.in_ports.push(AudioInPort {
             port,
-            ty,
             grain,
             freq,
             mic_gain: 0x1060,
@@ -260,9 +258,9 @@ impl AudioState {
         }
     }
 
-    /// Whether a port of `ty` is open (`sceAudioInGetAdopt`).
-    pub(crate) fn in_adopted(&self, ty: i32) -> bool {
-        self.in_ports.iter().any(|p| p.ty == ty)
+    /// Whether any input port is open (`sceAudioInGetAdopt`).
+    pub(crate) fn in_owns_port(&self) -> bool {
+        !self.in_ports.is_empty()
     }
 
     /// The recorded input route (`sceAudioInGetInput`); -1 while none

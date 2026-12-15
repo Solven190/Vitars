@@ -100,7 +100,7 @@ fn open_port(st: &mut VitaState, ty: i32, grain: i32, freq: i32, param: i32, dia
         // and a non-positive rate paces nothing and starts no host capture.
         let stored_grain = grain.clamp(0, 1_048_576) as u32;
         let stored_freq = freq.max(0) as u32;
-        let port = st.audio_state.in_open(ty, stored_grain, stored_freq);
+        let port = st.audio_state.in_open(stored_grain, stored_freq);
         if stored_freq > 0 {
             st.world.mic_port_opened(port, stored_freq);
         }
@@ -183,11 +183,18 @@ pub(super) fn in_input(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
 }
 
 /// int sceAudioInGetAdopt(SceAudioInPortType portType)
-/// Whether a port of `portType` is currently open, read off the same table the open and
-/// release calls maintain - the input-side twin of `sceAudioOutGetAdopt`.
+///
+/// Only VOICE (0) and RAW (2) are accepted; the type is validated but
+/// does not otherwise affect the result, which is whether this process
+/// owns an input port, read off the same table the open and release
+/// calls maintain.
 #[hostcall]
 pub(super) fn in_get_adopt(_ctx: &mut GuestCtx, st: &mut VitaState, ty: i32) -> i32 {
-    i32::from(st.audio_state.in_adopted(ty))
+    if matches!(ty, 0 | 2) {
+        i32::from(st.audio_state.in_owns_port())
+    } else {
+        SCE_AUDIO_IN_ERROR_INVALID_PORT_TYPE
+    }
 }
 
 /// int sceAudioInGetStatus(int select)
@@ -341,15 +348,20 @@ mod tests {
             );
             ctx.regs[0] as i32
         };
-        // DIAG with a zero grain and rate opens, is adopted, carries the
+        // DIAG with a zero grain and rate opens, is owned, carries the
         // stored mic-gain field, captures an empty grain and releases.
+        // The adopt query accepts only VOICE and RAW selectors.
         let diag = run(&mut mem, 0xC696_2E84, [14, 0, 0, 0]);
         assert!(diag > 0);
-        assert_eq!(run(&mut mem, 0x566A_C433, [14, 0, 0, 0]), 1);
+        assert_eq!(run(&mut mem, 0x566A_C433, [0, 0, 0, 0]), 1);
+        assert_eq!(
+            run(&mut mem, 0x566A_C433, [14, 0, 0, 0]),
+            0x8026_0104u32 as i32
+        );
         assert_eq!(run(&mut mem, 0x8611_8097, [diag as u32, 0, 0, 0]), 0x1060);
         assert_eq!(run(&mut mem, 0x638A_DD2D, [diag as u32, 0x400, 0, 0]), 0);
         assert_eq!(run(&mut mem, 0x3A61_B8C4, [diag as u32, 0, 0, 0]), 0);
-        assert_eq!(run(&mut mem, 0x566A_C433, [14, 0, 0, 0]), 0);
+        assert_eq!(run(&mut mem, 0x566A_C433, [0, 0, 0, 0]), 0);
         // Negative grain/rate are likewise not validated for DIAG, and a
         // capture on such a port answers instead of allocating for them.
         let neg = run(
@@ -497,5 +509,52 @@ mod tests {
         assert_eq!(run(&mut mem, 0x0810_5392, [0, 0, 0, 0]), 0x1234);
         assert_eq!(run(&mut mem, 0xA0EB_852F, [(-1i32) as u32, 0, 0, 0]), 0);
         assert_eq!(run(&mut mem, 0x0810_5392, [0, 0, 0, 0]), -1);
+    }
+
+    #[test]
+    fn get_adopt_validates_type_without_selecting_by_it() {
+        // sceAudioInGetAdopt, dispatched by raw NID: only VOICE (0) and
+        // RAW (2) are accepted, the type is validated but does not
+        // otherwise affect the result, and owning a port of either
+        // profile answers 1 for both selectors.
+        let mut st = VitaState::new(0, 64, Box::new(DeterministicWorld::default()));
+        let mut mem = vec![0u8; 4096];
+        let mut run = |mem: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; 16];
+            regs[..4].copy_from_slice(&args);
+            regs[13] = 0xF00;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut slice = SliceMemory(mem);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            ctx.regs[0] as i32
+        };
+        let invalid = 0x8026_0104u32 as i32;
+        // No port owned: both accepted selectors answer 0, every other
+        // type is refused.
+        assert_eq!(run(&mut mem, 0x566A_C433, [0, 0, 0, 0]), 0);
+        assert_eq!(run(&mut mem, 0x566A_C433, [2, 0, 0, 0]), 0);
+        for ty in [1, 14, 0x20] {
+            assert_eq!(run(&mut mem, 0x566A_C433, [ty, 0, 0, 0]), invalid);
+        }
+        // A RAW port answers 1 for the VOICE selector too.
+        let raw = run(&mut mem, 0x39B5_0DC1, [2, 256, 16_000, 0]);
+        assert!(raw > 0);
+        assert_eq!(run(&mut mem, 0x566A_C433, [0, 0, 0, 0]), 1, "raw via voice");
+        assert_eq!(run(&mut mem, 0x566A_C433, [2, 0, 0, 0]), 1, "raw via raw");
+        assert_eq!(run(&mut mem, 0x566A_C433, [14, 0, 0, 0]), invalid);
+        assert_eq!(run(&mut mem, 0x3A61_B8C4, [raw as u32, 0, 0, 0]), 0);
+        // A VOICE port answers 1 for the RAW selector too, and
+        // releasing it returns both selectors to 0.
+        let voice = run(&mut mem, 0x39B5_0DC1, [0, 256, 16_000, 0]);
+        assert!(voice > 0);
+        assert_eq!(run(&mut mem, 0x566A_C433, [2, 0, 0, 0]), 1, "voice via raw");
+        assert_eq!(run(&mut mem, 0x3A61_B8C4, [voice as u32, 0, 0, 0]), 0);
+        assert_eq!(run(&mut mem, 0x566A_C433, [0, 0, 0, 0]), 0);
+        assert_eq!(run(&mut mem, 0x566A_C433, [2, 0, 0, 0]), 0);
     }
 }
