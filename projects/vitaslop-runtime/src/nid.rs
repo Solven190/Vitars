@@ -1370,6 +1370,10 @@ pub mod services {
     pub const LSDB_APP_DATABASE_BEGIN_TRANSACTION: u32 = 0xC525_B99E;
     /// sceLsdbAppDatabaseEndTransaction: database never open here, answers invalid handle.
     pub const LSDB_APP_DATABASE_END_TRANSACTION: u32 = 0xF406_822E;
+    /// sceLsdbQueryContextOpen: shared AppDB never open here, answers invalid handle.
+    pub const LSDB_QUERY_CONTEXT_OPEN: u32 = 0xE90B_81CD;
+    /// sceLsdbNewEventDatabaseOpen: shared AppDB never open here, answers invalid handle.
+    pub const LSDB_NEW_EVENT_DATABASE_OPEN: u32 = 0x4C13_7FCC;
     /// sceAVConfigMuteOn: turns mute on, answers 0.
     pub const AVCONFIG_MUTE_ON: u32 = 0xA16F_1898;
     /// sceSblQafManagerIsAllowKernelDebugForUser: QA flag unset here, answers 0.
@@ -3679,6 +3683,8 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::LSDB_QUERY_APP_INFO_EXISTS => "sceLsdbQueryAppInfoExists",
         sv::LSDB_APP_DATABASE_BEGIN_TRANSACTION => "sceLsdbAppDatabaseBeginTransaction",
         sv::LSDB_APP_DATABASE_END_TRANSACTION => "sceLsdbAppDatabaseEndTransaction",
+        sv::LSDB_QUERY_CONTEXT_OPEN => "sceLsdbQueryContextOpen",
+        sv::LSDB_NEW_EVENT_DATABASE_OPEN => "sceLsdbNewEventDatabaseOpen",
         sv::AVCONFIG_MUTE_ON => "sceAVConfigMuteOn",
         sv::SBL_QAF_IS_ALLOW_KERNEL_DEBUG_FOR_USER => "sceSblQafManagerIsAllowKernelDebugForUser",
         sv::SBL_QAF_IS_ALLOW_ALL_DEBUG_MENU_DISPLAY => "sceSblQafMgrIsAllowAllDebugMenuDisplay",

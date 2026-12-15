@@ -837,6 +837,23 @@ pub(super) fn lsdb_app_database_transaction(
     0x8010_1003u32 as i32
 }
 
+/// int sceLsdbQueryContextOpen(SceLsdbQueryContext *context)
+/// and int sceLsdbNewEventDatabaseOpen(
+///     SceLsdbNewEventDatabase *database)
+///
+/// The AppDB attach pair (`psp2/lsdb.h` lines 1598-1612 and
+/// 2144-2158): each attaches its wrapper to the process's
+/// already-open shared AppDB and answers
+/// `SCE_LSDB_ERROR_INVALID_HANDLE` when that shared AppDB is
+/// not open. No AppDB can be open in this runtime -
+/// `sceLsdbOpen` is unhandled - so every call is the not-open
+/// case and answers that error, whatever wrapper pointer it
+/// carries, reading and writing no guest memory.
+#[hostcall]
+pub(super) fn lsdb_attach(_st: &mut VitaState, _wrapper: Ptr) -> i32 {
+    0x8010_1003u32 as i32
+}
+
 /// int sceAVConfigMuteOn(void)
 ///
 /// Turns mute on (`psp2/avconfig.h` lines 67-73): the published
@@ -7015,6 +7032,48 @@ mod lsdb_transaction_tests {
                         "{call:#010x} answers the invalid-handle error"
                     );
                 }
+            }
+        }
+        assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod lsdb_attach_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceLsdbQueryContextOpen` and
+    /// `sceLsdbNewEventDatabaseOpen`, dispatched by their raw
+    /// NIDs: the published header answers
+    /// `SCE_LSDB_ERROR_INVALID_HANDLE` when the process's shared
+    /// AppDB is not open, and no AppDB can be open in this
+    /// runtime, so both answer that error whatever wrapper
+    /// pointer they carry, writing nothing.
+    #[test]
+    fn attach_pair_answers_invalid_handle_when_closed() {
+        const CALLS: [u32; 2] = [0xE90B_81CD, 0x4C13_7FCC];
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        for call in CALLS {
+            for wrapper in [0x100u32, 0, 0xDEAD_BEEF] {
+                let mut regs = [0u32; REG_COUNT];
+                regs[0] = wrapper;
+                regs[13] = 0x3F0;
+                let mut vfp = [0u32; VFP_ARG_COUNT];
+                let mut mem = SliceMemory(&mut b);
+                let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+                let out = super::super::dispatch(0, call, &mut ctx, &mut st);
+                assert!(
+                    matches!(out, SvcOutcome::Continue),
+                    "{call:#010x} must dispatch, not stop the run"
+                );
+                assert_eq!(
+                    regs[0], 0x8010_1003,
+                    "{call:#010x} answers the invalid-handle error"
+                );
             }
         }
         assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
