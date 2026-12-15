@@ -2877,6 +2877,7 @@ fn dispatch_inner(
         sv_nid::JPEGENC_SET_OUTPUT_ADDR => cont!(jpegenc::set_output_addr(ctx, st)),
         sv_nid::JPEGENC_SET_COMPRESSION_RATIO => cont!(jpegenc::set_compression_ratio(ctx, st)),
         sv_nid::JPEGENC_SET_VALID_REGION => cont!(jpegenc::set_valid_region(ctx, st)),
+        sv_nid::JPEGENCARM_SET_HEADER_MODE => cont!(jpegenc::arm_set_header_mode(ctx, st)),
         sv_nid::CAMERA_OPEN => cont!(camera::open(ctx, st)),
         sv_nid::CAMERA_CLOSE => cont!(camera::close(ctx, st)),
         sv_nid::CAMERA_START => cont!(camera::start(ctx, st)),

@@ -220,6 +220,36 @@ pub(super) fn set_compression_ratio(
     }
 }
 
+/// `SCE_JPEGENCARM_ERROR_INVALID_HEADER_MODE` (`psp2/jpegencarm.h`: 0x80650304).
+const SCE_JPEGENCARM_ERROR_INVALID_HEADER_MODE: i32 = 0x8065_0304u32 as i32;
+/// `SCE_JPEGENCARM_ERROR_INVALID_POINTER` (`psp2/jpegencarm.h`: 0x80650305).
+const SCE_JPEGENCARM_ERROR_INVALID_POINTER: i32 = 0x8065_0305u32 as i32;
+
+/// int sceJpegArmEncoderSetHeaderMode(SceJpegArmEncoderContext context,
+///     SceJpegArmEncoderHeaderMode mode)
+///
+/// The ARM encoder's header-mode setter. The published header names the
+/// modes JPEG 0 and MJPEG 1, `SCE_JPEGENCARM_ERROR_INVALID_HEADER_MODE`
+/// for a mode outside them, and `SCE_JPEGENCARM_ERROR_INVALID_POINTER`
+/// for a null or badly aligned pointer; the context address must be
+/// 4 byte aligned. The mode is not recorded yet: no ARM encoder context
+/// or encode exists here, so nothing observable depends on it.
+#[hostcall]
+pub(super) fn arm_set_header_mode(
+    _ctx: &mut GuestCtx,
+    _st: &mut VitaState,
+    context: Ptr,
+    mode: u32,
+) -> i32 {
+    if context.is_null() || !context.addr().is_multiple_of(4) {
+        SCE_JPEGENCARM_ERROR_INVALID_POINTER
+    } else if mode > 1 {
+        SCE_JPEGENCARM_ERROR_INVALID_HEADER_MODE
+    } else {
+        0
+    }
+}
+
 // --- the context block, as `record_init` and the setters lay it out -----------------------
 const CTX_WIDTH: u32 = 4;
 const CTX_HEIGHT: u32 = 8;
@@ -809,5 +839,39 @@ mod tests {
             0x8065_0205u32 as i32,
             "null context keeps its precedence"
         );
+    }
+
+    /// `sceJpegArmEncoderSetHeaderMode`, dispatched by its raw NID: a
+    /// mode outside `SceJpegArmEncoderHeaderMode` (JPEG 0, MJPEG 1) is
+    /// `SCE_JPEGENCARM_ERROR_INVALID_HEADER_MODE`, a null or badly
+    /// aligned context is `SCE_JPEGENCARM_ERROR_INVALID_POINTER`, and
+    /// the named modes succeed without writing guest memory.
+    #[test]
+    fn arm_set_header_mode_refuses_a_mode_outside_the_enum() {
+        const ARM_SET_HEADER_MODE: u32 = 0x6D24_A669;
+        let mut bytes = vec![0xEEu8; 0x2000];
+        let mut st = VitaState::new(0, 0x2000, Box::new(DeterministicWorld::default()));
+        let invalid_mode = 0x8065_0304u32 as i32;
+        let invalid_pointer = 0x8065_0305u32 as i32;
+        assert_eq!(call(&mut bytes, &mut st, ARM_SET_HEADER_MODE, &[CTX, 0]), 0);
+        assert_eq!(call(&mut bytes, &mut st, ARM_SET_HEADER_MODE, &[CTX, 1]), 0);
+        for mode in [2, u32::MAX] {
+            assert_eq!(
+                call(&mut bytes, &mut st, ARM_SET_HEADER_MODE, &[CTX, mode]),
+                invalid_mode,
+                "mode {mode}"
+            );
+        }
+        assert_eq!(
+            call(&mut bytes, &mut st, ARM_SET_HEADER_MODE, &[0, 1]),
+            invalid_pointer,
+            "null context"
+        );
+        assert_eq!(
+            call(&mut bytes, &mut st, ARM_SET_HEADER_MODE, &[CTX + 2, 1]),
+            invalid_pointer,
+            "badly aligned context"
+        );
+        assert!(bytes.iter().all(|&x| x == 0xEE), "guest memory untouched");
     }
 }

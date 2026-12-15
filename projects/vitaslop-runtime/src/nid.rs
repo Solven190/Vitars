@@ -1644,6 +1644,8 @@ pub mod services {
     pub const JPEGENC_SET_COMPRESSION_RATIO: u32 = 0xB2B8_28EC;
     pub const JPEGENC_SET_VALID_REGION: u32 = 0x9511_F3BC;
     pub const JPEGENC_CSC: u32 = 0x824A_7D4F;
+    /// `sceJpegArmEncoderSetHeaderMode(context, mode)`: the ARM encoder's header mode.
+    pub const JPEGENCARM_SET_HEADER_MODE: u32 = 0x6D24_A669;
     pub const JPEGENC_ENCODE: u32 = 0xC60D_E94C;
     // SceJpeg: MJPEG decoder lifecycle only - see `vita::jpeg`.
     pub const JPEG_INIT_MJPEG: u32 = 0xB030_773B;
@@ -3620,6 +3622,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::JPEGENC_SET_COMPRESSION_RATIO => "sceJpegEncoderSetCompressionRatio",
         sv::JPEGENC_SET_VALID_REGION => "sceJpegEncoderSetValidRegion",
         sv::JPEGENC_CSC => "sceJpegEncoderCsc",
+        sv::JPEGENCARM_SET_HEADER_MODE => "sceJpegArmEncoderSetHeaderMode",
         sv::JPEGENC_ENCODE => "sceJpegEncoderEncode",
         sv::JPEG_INIT_MJPEG => "sceJpegInitMJpeg",
         sv::JPEG_INIT_MJPEG_WITH_PARAM => "sceJpegInitMJpegWithParam",
