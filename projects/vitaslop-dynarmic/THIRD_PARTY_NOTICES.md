@@ -17,7 +17,7 @@ Vitars (MIT).
 
 Source: https://github.com/Solven190/Vitaks (Vitars fork of
 https://github.com/Vita3K/dynarmic), Git submodule external/dynarmic,
-pinned commit 33526a1e2a79cb6efb20391fefa82242103fb0e5.
+pinned commit 73792d2b91d2a96147d6680afc1c3102d95cccd3.
 License text: external/dynarmic/LICENSE.txt in that submodule.
 
 Copyright (C) 2017 merryhime <git@mary.rs>
