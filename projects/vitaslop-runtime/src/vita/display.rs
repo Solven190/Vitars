@@ -181,6 +181,17 @@ pub(super) fn get_vcount(st: &mut VitaState) -> u32 {
     vcount(st)
 }
 
+/// int sceDisplayGetPrimaryHead(void)
+///
+/// The primary display index. The published `SceDisplayHead` names the
+/// built-in OLED or LCD panel as 0, HDMI as 1 and the sub-LCD as 2, and
+/// the modelled machine is the handheld, so the primary head is the
+/// built-in panel.
+#[hostcall]
+pub(super) fn get_primary_head(_st: &mut VitaState) -> u32 {
+    0
+}
+
 /// int sceDisplayGetRefreshRate(float *pFps)
 ///
 /// The rate of the vblank grid this engine's clock runs - one edge every [`VBLANK_US`] -
@@ -624,5 +635,44 @@ mod underscore_set_frame_buf_tests {
         assert!(matches!(out, SvcOutcome::Continue));
         assert_eq!(code, 0);
         assert_eq!(readback(&mut st, &mut b), [0xAAAA_AAAA, 0, 0, 0, 0, 0]);
+    }
+}
+
+#[cfg(test)]
+mod primary_head_tests {
+    use super::*;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    #[test]
+    fn primary_head_is_the_built_in_panel() {
+        // `sceDisplayGetPrimaryHead`, dispatched by its raw NID: the
+        // modelled machine is the handheld, so the primary head is
+        // `SCE_DISPLAY_HEAD_MAIN_LCD_OLED` (0), agreeing with the
+        // handheld model `sceKernelGetModel` reports. It takes no
+        // argument and writes nothing.
+        let mut st = VitaState::new(
+            0,
+            0x400,
+            Box::new(crate::world::DeterministicWorld::default()),
+        );
+        let mut b = vec![0xEEu8; 0x400];
+        let run = |st: &mut VitaState, b: &mut [u8]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = 0xDEAD_BEEF;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = crate::vita::dispatch(0, 0x7178_FADA, &mut ctx, st);
+            assert!(
+                matches!(outcome, SvcOutcome::Continue),
+                "0x7178fada must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        assert_eq!(run(&mut st, &mut b), 0);
+        assert_eq!(run(&mut st, &mut b), 0);
+        assert!(b.iter().all(|&x| x == 0xEE));
     }
 }

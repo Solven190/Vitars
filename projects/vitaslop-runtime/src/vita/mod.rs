@@ -2293,6 +2293,7 @@ fn dispatch_inner(
         }
         display_nid::GET_VCOUNT => cont!(display::get_vcount(ctx, st)),
         display_nid::GET_REFRESH_RATE => cont!(display::get_refresh_rate(ctx, st)),
+        display_nid::GET_PRIMARY_HEAD => cont!(display::get_primary_head(ctx, st)),
 
         // --- ctrl: input --------------------------------------------------------
         ctrl_nid::PEEK_BUFFER_POSITIVE | ctrl_nid::PEEK_BUFFER_POSITIVE_EXT => {

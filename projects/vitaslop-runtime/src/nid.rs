@@ -399,6 +399,7 @@ pub mod display {
     pub const WAIT_VBLANK_START_MULTI_CB: u32 = 0x05F2_7764;
     pub const GET_VCOUNT: u32 = 0xB6FD_E0BA;
     pub const GET_REFRESH_RATE: u32 = 0xA08C_A60D;
+    pub const GET_PRIMARY_HEAD: u32 = 0x7178_FADA;
     /// `sceDisplayGetFrameBuf`: read back the framebuffer parameters the last
     /// [`SET_FRAME_BUF`] declared (SceDisplayUser, lib 0x4FAACD11).
     pub const GET_FRAME_BUF: u32 = 0x42AE_6BBC;
@@ -4407,6 +4408,7 @@ pub fn name(func_nid: u32) -> &'static str {
         pm::CALL_ABORT_HANDLER => "sceKernelCallAbortHandler",
         d::GET_VCOUNT => "sceDisplayGetVcount",
         d::GET_REFRESH_RATE => "sceDisplayGetRefreshRate",
+        d::GET_PRIMARY_HEAD => "sceDisplayGetPrimaryHead",
         dbg::ASSERTION_HANDLER => "sceDbgAssertionHandler",
         dbg::LOGGING_HANDLER => "sceDbgLoggingHandler",
         dbg::SET_BREAK_ON_ERROR_STATE => "sceDbgSetBreakOnErrorState",
