@@ -1125,7 +1125,10 @@ fn dispatch_inner(
         }
         lk_nid::GET_PROCESS_TIME => libkernel::get_process_time(ctx, st),
         lk_nid::GET_PROCESS_TIME_WIDE => libkernel::get_process_time_wide(ctx, st),
-        lk_nid::EXIT_PROCESS => {
+        // _sceKernelExitProcessForUser is the raw user export of
+        // the same termination (psp2/kernel/processmgr.h lines
+        // 104-112): it does not return, so it shares this arm.
+        lk_nid::EXIT_PROCESS | pm_nid::EXIT_PROCESS_FOR_USER => {
             // r0 (exit code) is left as the guest set it; any exit is a clean stop.
             libkernel::trace_exit(ctx, st);
             SvcOutcome::Halt

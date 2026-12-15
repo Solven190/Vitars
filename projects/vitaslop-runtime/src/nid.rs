@@ -1222,6 +1222,9 @@ pub mod processmgr {
     pub const LIBC_GMTIME_R: u32 = 0xBCA4_37CD;
     pub const LIBC_LOCALTIME_R: u32 = 0x94F0_41ED;
     pub const LIBC_MKTIME: u32 = 0x890B_DC39;
+    /// _sceKernelExitProcessForUser: raw user export that
+    /// terminates the calling process and does not return.
+    pub const EXIT_PROCESS_FOR_USER: u32 = 0xC053_DC6B;
 }
 
 /// System and online-service NIDs the boot path touches (SceSysmodule, SceNet,
@@ -3232,6 +3235,7 @@ pub fn name(func_nid: u32) -> &'static str {
         pm::LIBC_GMTIME_R => "sceKernelLibcGmtime_r",
         pm::LIBC_LOCALTIME_R => "sceKernelLibcLocaltime_r",
         pm::LIBC_MKTIME => "sceKernelLibcMktime",
+        pm::EXIT_PROCESS_FOR_USER => "_sceKernelExitProcessForUser",
         pm::LIBC_CLOCK => "sceKernelLibcClock",
         tm::GET_PROCESS_ID => "sceKernelGetProcessId",
         sv::SYSMODULE_IS_LOADED => "sceSysmoduleIsLoaded",

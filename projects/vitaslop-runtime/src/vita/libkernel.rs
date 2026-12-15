@@ -7378,3 +7378,40 @@ mod lsdb_frame_get_item_tests {
         assert_eq!(b, before, "guest memory is byte-identical");
     }
 }
+
+#[cfg(test)]
+mod exit_process_for_user_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `_sceKernelExitProcessForUser`, dispatched by its raw
+    /// NID: the published header terminates the calling
+    /// process through the raw user export and does not
+    /// return, so dispatch answers Halt with the exit status
+    /// left as the guest set it and writes nothing.
+    #[test]
+    fn exit_process_for_user_halts_the_run() {
+        const CALL: u32 = 0xC053_DC6B;
+        assert_eq!(crate::nid::name(CALL), "_sceKernelExitProcessForUser");
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        let before = b.clone();
+        for status in [0u32, 7, u32::MAX] {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = status;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(&mut b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, CALL, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Halt),
+                "{CALL:#010x} must halt the run, not continue or fail"
+            );
+            assert_eq!(regs[0], status, "exit status left as the guest set it");
+        }
+        assert_eq!(b, before, "guest memory is byte-identical");
+    }
+}
