@@ -1211,7 +1211,8 @@ pub(super) fn aeabi_div0(_ctx: &mut GuestCtx, _st: &mut VitaState) -> SvcOutcome
     SvcOutcome::Continue
 }
 
-/// `__aeabi_idiv` / `__aeabi_uidiv` and their `divmod` forms: the compiler's
+/// `__aeabi_idiv` / `__aeabi_uidiv` and their `divmod` forms, as exported
+/// by SceLibKernel and SceSysmem: the compiler's
 /// integer division on a core with no hardware divide. The quotient truncates
 /// toward zero and the remainder takes the dividend's sign; `INT_MIN / -1`
 /// wraps. A zero divisor yields the RTABI div0 value the default
@@ -1244,7 +1245,8 @@ pub(super) fn aeabi_idiv(ctx: &mut GuestCtx, signed: bool, divmod: bool) {
     }
 }
 
-/// `__aeabi_ldivmod` / `__aeabi_uldivmod`: the 64-bit form. The dividend is
+/// `__aeabi_ldivmod` / `__aeabi_uldivmod`, as exported by SceLibKernel
+/// and SceSysmem: the 64-bit form. The dividend is
 /// r0:r1 and the divisor r2:r3; the quotient returns in r0:r1 and the
 /// remainder in r2:r3, with the same truncation, wrap and div0 rules as
 /// [`aeabi_idiv`].
@@ -7480,5 +7482,85 @@ mod libc_strncat_tests {
             assert!(b[0x10E..0x180].iter().all(|&x| x == 0xEE));
             assert_eq!(&b[0x180..0x187], b"append\0");
         }
+    }
+}
+
+#[cfg(test)]
+mod sysmem_aeabi_div_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// The SceSysmem exports of the ARM EABI integer division
+    /// helpers, dispatched by their raw NIDs: the same RTABI
+    /// semantics as the SceLibKernel exports, truncating
+    /// quotient, remainder with the dividend's sign, wrap on
+    /// the most negative dividend over -1, and the div0 value
+    /// for a zero divisor.
+    #[test]
+    fn sysmem_aeabi_division_helpers_follow_rtabi() {
+        const IDIV: u32 = 0x2518_CD9E;
+        const IDIVMOD: u32 = 0xAC86_B4BA;
+        const UIDIV: u32 = 0xA9FF_1205;
+        const UIDIVMOD: u32 = 0xA46C_B7DE;
+        const LDIVMOD: u32 = 0x7554_AB04;
+        const ULDIVMOD: u32 = 0x9D14_8CDE;
+        assert_eq!(crate::nid::name(IDIV), "__aeabi_idiv");
+        assert_eq!(crate::nid::name(IDIVMOD), "__aeabi_idivmod");
+        assert_eq!(crate::nid::name(UIDIV), "__aeabi_uidiv");
+        assert_eq!(crate::nid::name(UIDIVMOD), "__aeabi_uidivmod");
+        assert_eq!(crate::nid::name(LDIVMOD), "__aeabi_ldivmod");
+        assert_eq!(crate::nid::name(ULDIVMOD), "__aeabi_uldivmod");
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        let mut run = |b: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            [ctx.regs[0], ctx.regs[1], ctx.regs[2], ctx.regs[3]]
+        };
+        assert_eq!(
+            run(&mut b, IDIV, [(-7i32) as u32, 2, 0, 0])[0],
+            (-3i32) as u32
+        );
+        assert_eq!(
+            run(&mut b, IDIVMOD, [(-7i32) as u32, 2, 0, 0])[..2],
+            [(-3i32) as u32, (-1i32) as u32]
+        );
+        assert_eq!(
+            run(&mut b, IDIVMOD, [0x8000_0000, 0xFFFF_FFFF, 0, 0])[..2],
+            [0x8000_0000, 0]
+        );
+        assert_eq!(run(&mut b, UIDIV, [0xFFFF_FFFF, 3, 0, 0])[0], 0x5555_5555);
+        assert_eq!(run(&mut b, UIDIVMOD, [10, 3, 0, 0])[..2], [3, 1]);
+        assert_eq!(run(&mut b, IDIVMOD, [5, 0, 0, 0])[..2], [0x7FFF_FFFF, 5]);
+        assert_eq!(
+            run(&mut b, IDIVMOD, [(-5i32) as u32, 0, 0, 0])[..2],
+            [0x8000_0000, (-5i32) as u32]
+        );
+        assert_eq!(run(&mut b, UIDIVMOD, [0, 0, 0, 0])[..2], [0, 0]);
+        let lo = |v: i64| v as u32;
+        let hi = |v: i64| (v >> 32) as u32;
+        assert_eq!(
+            run(&mut b, LDIVMOD, [lo(-7), hi(-7), 2, 0]),
+            [lo(-3), hi(-3), lo(-1), hi(-1)]
+        );
+        assert_eq!(
+            run(&mut b, LDIVMOD, [0, 0x8000_0000, 0xFFFF_FFFF, 0xFFFF_FFFF]),
+            [0, 0x8000_0000, 0, 0]
+        );
+        assert_eq!(run(&mut b, ULDIVMOD, [10, 0, 3, 0]), [3, 0, 1, 0]);
+        assert_eq!(
+            run(&mut b, ULDIVMOD, [5, 0, 0, 0]),
+            [0xFFFF_FFFF, 0xFFFF_FFFF, 5, 0]
+        );
     }
 }

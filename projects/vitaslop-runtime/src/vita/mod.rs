@@ -2202,12 +2202,12 @@ fn dispatch_inner(
         // so these must not write a return value at all.
         lk_nid::AEABI_IDIV0 | lk_nid::AEABI_LDIV0 => libkernel::aeabi_div0(ctx, st),
         // The ARM EABI integer division helpers: pure register arithmetic.
-        lk_nid::AEABI_IDIV => cont!(libkernel::aeabi_idiv(ctx, true, false)),
-        lk_nid::AEABI_IDIVMOD => cont!(libkernel::aeabi_idiv(ctx, true, true)),
-        lk_nid::AEABI_UIDIV => cont!(libkernel::aeabi_idiv(ctx, false, false)),
-        lk_nid::AEABI_UIDIVMOD => cont!(libkernel::aeabi_idiv(ctx, false, true)),
-        lk_nid::AEABI_LDIVMOD => cont!(libkernel::aeabi_ldivmod(ctx, true)),
-        lk_nid::AEABI_ULDIVMOD => cont!(libkernel::aeabi_ldivmod(ctx, false)),
+        lk_nid::AEABI_IDIV | lk_nid::AEABI_IDIV_SYSMEM => cont!(libkernel::aeabi_idiv(ctx, true, false)),
+        lk_nid::AEABI_IDIVMOD | lk_nid::AEABI_IDIVMOD_SYSMEM => cont!(libkernel::aeabi_idiv(ctx, true, true)),
+        lk_nid::AEABI_UIDIV | lk_nid::AEABI_UIDIV_SYSMEM => cont!(libkernel::aeabi_idiv(ctx, false, false)),
+        lk_nid::AEABI_UIDIVMOD | lk_nid::AEABI_UIDIVMOD_SYSMEM => cont!(libkernel::aeabi_idiv(ctx, false, true)),
+        lk_nid::AEABI_LDIVMOD | lk_nid::AEABI_LDIVMOD_SYSMEM => cont!(libkernel::aeabi_ldivmod(ctx, true)),
+        lk_nid::AEABI_ULDIVMOD | lk_nid::AEABI_ULDIVMOD_SYSMEM => cont!(libkernel::aeabi_ldivmod(ctx, false)),
         // The remaining ARM EABI helpers: pure register arithmetic.
         lk_nid::AEABI_LMUL => cont!(libkernel::aeabi_lmul(ctx)),
         lk_nid::AEABI_LLSL => cont!(libkernel::aeabi_lshift(ctx, true, false)),

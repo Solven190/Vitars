@@ -628,6 +628,13 @@ pub mod libkernel {
     pub const AEABI_UIDIVMOD: u32 = 0xC333_91D1;
     pub const AEABI_LDIVMOD: u32 = 0x6CBB_0E84;
     pub const AEABI_ULDIVMOD: u32 = 0xCDF7_708E;
+    // The same division helpers as exported by SceSysmem.
+    pub const AEABI_IDIV_SYSMEM: u32 = 0x2518_CD9E;
+    pub const AEABI_IDIVMOD_SYSMEM: u32 = 0xAC86_B4BA;
+    pub const AEABI_UIDIV_SYSMEM: u32 = 0xA9FF_1205;
+    pub const AEABI_UIDIVMOD_SYSMEM: u32 = 0xA46C_B7DE;
+    pub const AEABI_LDIVMOD_SYSMEM: u32 = 0x7554_AB04;
+    pub const AEABI_ULDIVMOD_SYSMEM: u32 = 0x9D14_8CDE;
     // The remaining ARM EABI helpers: 64-bit multiply, shifts and compares,
     // and float/double to 64-bit integer conversions.
     pub const AEABI_LMUL: u32 = 0x141B_C4CE;
@@ -4629,6 +4636,12 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::AEABI_UIDIVMOD => "__aeabi_uidivmod",
         lk::AEABI_LDIVMOD => "__aeabi_ldivmod",
         lk::AEABI_ULDIVMOD => "__aeabi_uldivmod",
+        lk::AEABI_IDIV_SYSMEM => "__aeabi_idiv",
+        lk::AEABI_IDIVMOD_SYSMEM => "__aeabi_idivmod",
+        lk::AEABI_UIDIV_SYSMEM => "__aeabi_uidiv",
+        lk::AEABI_UIDIVMOD_SYSMEM => "__aeabi_uidivmod",
+        lk::AEABI_LDIVMOD_SYSMEM => "__aeabi_ldivmod",
+        lk::AEABI_ULDIVMOD_SYSMEM => "__aeabi_uldivmod",
         lk::AEABI_LMUL => "__aeabi_lmul",
         lk::AEABI_LLSL => "__aeabi_llsl",
         lk::AEABI_LLSR => "__aeabi_llsr",
