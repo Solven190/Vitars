@@ -1368,4 +1368,46 @@ mod tests {
         assert_eq!(state.tpidruro, 0xABCD_E000);
         assert_eq!(state.tpidrurw, state.tpidruro, "state fields stay equal");
     }
+
+    #[cfg(feature = "dynarmic-link")]
+    #[test]
+    fn backend_cp15_csselr_ccsidr_and_sink_storage() {
+        use super::backend::{DEFAULT_CODE_CACHE, DynarmicBackend, Monitor};
+        let monitor = Monitor::new(2).unwrap();
+        let mut backend = DynarmicBackend::new(&monitor, DEFAULT_CODE_CACHE, None).unwrap();
+        let mut mem = Mem(vec![0u8; 0x2000]);
+        // CSSELR is opc1=2 (opc1=0, c0, c0, 0 is MIDR): write level
+        // 1, read it back, then CCSIDR (opc1=1) reports L2 geometry;
+        // select level 0 and CCSIDR reports L1 geometry.
+        mem.write32(0x00, 0xE3A0_1002).unwrap(); // mov r1, #2 (level 1)
+        mem.write32(0x04, 0xEE40_1F10).unwrap(); // mcr p15, 2, r1, c0, c0, 0 (CSSELR)
+        mem.write32(0x08, 0xEE50_2F10).unwrap(); // mrc p15, 2, r2, c0, c0, 0 (CSSELR)
+        mem.write32(0x0C, 0xEE30_3F10).unwrap(); // mrc p15, 1, r3, c0, c0, 0 (CCSIDR)
+        mem.write32(0x10, 0xE3A0_1000).unwrap(); // mov r1, #0 (level 0)
+        mem.write32(0x14, 0xEE40_1F10).unwrap(); // mcr CSSELR, r1
+        mem.write32(0x18, 0xEE30_4F10).unwrap(); // mrc CCSIDR -> r4
+        mem.write32(0x1C, 0xEE10_5F10).unwrap(); // mrc MIDR -> r5 (unchanged)
+        // Unmodelled registers keep per-register storage: writing
+        // c15, c0, 0 must not alias c15, c0, 1 or the two-word pair.
+        mem.write32(0x20, 0xE59F_1078).unwrap(); // ldr r1, [pc, #0x78] -> 0xA0
+        mem.write32(0x24, 0xEE0F_1F10).unwrap(); // mcr p15, 0, r1, c15, c0, 0
+        mem.write32(0x28, 0xEE1F_6F10).unwrap(); // mrc p15, 0, r6, c15, c0, 0
+        mem.write32(0x2C, 0xEE1F_7F30).unwrap(); // mrc p15, 0, r7, c15, c0, 1
+        mem.write32(0x30, 0xE59F_A06C).unwrap(); // ldr r10, [pc, #0x6c] -> 0xA4
+        mem.write32(0x34, 0xEC4A_1F0F).unwrap(); // mcrr p15, 0, r1, r10, c15
+        mem.write32(0x38, 0xEC59_8F0F).unwrap(); // mrrc p15, 0, r8, r9, c15
+        mem.write32(0x3C, 0xEF00_0000).unwrap(); // svc #0
+        mem.write32(0xA0, 0x1111_2222).unwrap();
+        mem.write32(0xA4, 0x3333_4444).unwrap();
+        assert_eq!(backend.run(&mut mem, 1_000_000), Exit::Svc { imm: 0 });
+        let state = backend.state();
+        assert_eq!(state.regs[2], 2, "CSSELR readback");
+        assert_eq!(state.regs[3], 0x70FF_E039, "CCSIDR L2 geometry");
+        assert_eq!(state.regs[4], 0x701F_E019, "CCSIDR L1 geometry");
+        assert_eq!(state.regs[8], 0x1111_2222, "two-word low word");
+        assert_eq!(state.regs[9], 0x3333_4444, "two-word high word");
+        assert_eq!(state.regs[5], 0x410F_C090, "MIDR not CSSELR storage");
+        assert_eq!(state.regs[6], 0x1111_2222, "sink register readback");
+        assert_eq!(state.regs[7], 0, "neighbour sink register not aliased");
+    }
 }

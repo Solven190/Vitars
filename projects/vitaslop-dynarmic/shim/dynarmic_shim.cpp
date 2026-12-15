@@ -67,13 +67,29 @@ public:
     Callbacks cb{};
     Dynarmic::A32::Jit* jit = nullptr;
     std::uint32_t thread_ptr = 0;
-    std::uint32_t sink = 0;
     std::uint32_t csselr = 0;
     std::uint32_t contextidr = 0;
     std::uint32_t pmcr = 0;
     std::uint32_t pmcntenset = 0;
     std::uint64_t pmccntr = 0;
     std::map<std::uint32_t, std::uint32_t> id_regs;
+    // Per-register storage for unmodelled CP15 registers: each
+    // encoding keeps its own value instead of aliasing one sink.
+    std::map<std::uint32_t, std::uint32_t> sink_regs;
+
+    std::uint32_t* SinkSlot(std::uint32_t key) { return &sink_regs[key]; }
+    static std::uint32_t OneWordKey(bool two, unsigned opc1,
+                                    Dynarmic::A32::CoprocReg crn,
+                                    Dynarmic::A32::CoprocReg crm, unsigned opc2) {
+        return (static_cast<std::uint32_t>(two) << 20) | (opc1 << 16) |
+               (static_cast<std::uint32_t>(crn) << 8) |
+               (static_cast<std::uint32_t>(crm) << 4) | opc2;
+    }
+    static std::uint32_t TwoWordKey(bool two, unsigned opc,
+                                    Dynarmic::A32::CoprocReg crm, unsigned word) {
+        return 0x8000'0000u | (static_cast<std::uint32_t>(two) << 16) |
+               (opc << 8) | (static_cast<std::uint32_t>(crm) << 1) | word;
+    }
 
 private:
     static std::uint64_t Noop(void*, std::uint32_t, std::uint32_t) { return 0; }
@@ -101,6 +117,19 @@ private:
         }
         return 0;
     }
+    static std::uint64_t ReadCcsidr(void* user, std::uint32_t, std::uint32_t) {
+        // Geometry follows the CSSELR level: L1 32 KiB 4-way,
+        // L2 512 KiB 8-way, 32-byte lines (Cortex-A9 shaped).
+        const auto* self = static_cast<Cp15*>(user);
+        switch ((self->csselr >> 1) & 0x7) {
+        case 0:
+            return 0x701F'E019;
+        case 1:
+            return 0x70FF'E039;
+        default:
+            return 0;
+        }
+    }
     static std::uint64_t ReadCounter(void* user, std::uint32_t, std::uint32_t) {
         auto* self = static_cast<Cp15*>(user);
         self->pmccntr += 1024;
@@ -126,9 +155,9 @@ public:
             crm == Dynarmic::A32::CoprocReg::C0 && (opc2 == 2 || opc2 == 3)) {
             return &thread_ptr;
         }
-        if (!two && opc1 == 0 && crn == Dynarmic::A32::CoprocReg::C0 &&
+        if (!two && opc1 == 2 && crn == Dynarmic::A32::CoprocReg::C0 &&
             crm == Dynarmic::A32::CoprocReg::C0 && opc2 == 0) {
-            return &csselr;
+            return &csselr;  // CSSELR
         }
         if (!two && opc1 == 0 && crn == Dynarmic::A32::CoprocReg::C13 &&
             crm == Dynarmic::A32::CoprocReg::C0 && opc2 == 1) {
@@ -168,13 +197,14 @@ public:
             }
         }
         // All other CP15 writes (D-cache ops, barriers, config) are
-        // accepted and ignored.
-        return &sink;
+        // accepted into per-register storage.
+        return SinkSlot(OneWordKey(two, opc1, crn, crm, opc2));
     }
 
-    CallbackOrAccessTwoWords CompileSendTwoWords(bool, unsigned,
-                                                 Dynarmic::A32::CoprocReg) override {
-        return std::array<std::uint32_t*, 2>{&sink, &sink};
+    CallbackOrAccessTwoWords CompileSendTwoWords(bool two, unsigned opc,
+                                                 Dynarmic::A32::CoprocReg crm) override {
+        return std::array<std::uint32_t*, 2>{SinkSlot(TwoWordKey(two, opc, crm, 0)),
+                                             SinkSlot(TwoWordKey(two, opc, crm, 1))};
     }
 
     CallbackOrAccessOneWord CompileGetOneWord(bool two, unsigned opc1,
@@ -198,19 +228,33 @@ public:
             if (crm == Dynarmic::A32::CoprocReg::C12 && opc2 == 0) return &pmcr;
             if (crm == Dynarmic::A32::CoprocReg::C12 && opc2 == 1) return &pmcntenset;
         }
-        // Constant ID/config registers (Cortex-A9 shaped). Anything not
-        // listed reads 0 instead of aborting the host process.
-        const std::uint32_t key = (opc1 << 12) |
-                                  (static_cast<std::uint32_t>(crn) << 8) |
-                                  (static_cast<std::uint32_t>(crm) << 4) | opc2;
-        auto& slot = id_regs[key];
-        slot = IdRegister(opc1, crn, crm, opc2);
-        return &slot;
+        if (!two && opc1 == 2 && crn == Dynarmic::A32::CoprocReg::C0 &&
+            crm == Dynarmic::A32::CoprocReg::C0 && opc2 == 0) {
+            return &csselr;  // CSSELR readback
+        }
+        if (!two && opc1 == 1 && crn == Dynarmic::A32::CoprocReg::C0 &&
+            crm == Dynarmic::A32::CoprocReg::C0 && opc2 == 0) {
+            return Callback{&ReadCcsidr, this};  // CCSIDR
+        }
+        // Constant ID/config registers (Cortex-A9 shaped) read their
+        // constant; anything else reads back its own stored value
+        // (0 until written) instead of aborting the host process.
+        const std::uint32_t id = IdRegister(opc1, crn, crm, opc2);
+        if (id != 0) {
+            const std::uint32_t key = (opc1 << 12) |
+                                      (static_cast<std::uint32_t>(crn) << 8) |
+                                      (static_cast<std::uint32_t>(crm) << 4) | opc2;
+            auto& slot = id_regs[key];
+            slot = id;
+            return &slot;
+        }
+        return SinkSlot(OneWordKey(two, opc1, crn, crm, opc2));
     }
 
-    CallbackOrAccessTwoWords CompileGetTwoWords(bool, unsigned,
-                                                Dynarmic::A32::CoprocReg) override {
-        return std::array<std::uint32_t*, 2>{&sink, &sink};
+    CallbackOrAccessTwoWords CompileGetTwoWords(bool two, unsigned opc,
+                                                Dynarmic::A32::CoprocReg crm) override {
+        return std::array<std::uint32_t*, 2>{SinkSlot(TwoWordKey(two, opc, crm, 0)),
+                                             SinkSlot(TwoWordKey(two, opc, crm, 1))};
     }
 
     std::optional<Callback> CompileLoadWords(bool, bool, Dynarmic::A32::CoprocReg,

@@ -233,7 +233,7 @@ fn collect_libs(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
 /// must match it exactly; a non-git tree needs an explicit opt-out
 /// so an unpinned source is never linked silently.
 fn verify_dynarmic_pin(dir: &std::path::Path) {
-    const PIN: &str = "024a13694f50cb1771dcf20afeb12f89f8785e65";
+    const PIN: &str = "430868df13df9d7e305d84424b280cb9ffc5b8ff";
     println!("cargo:rerun-if-env-changed=VITARS_ALLOW_UNPINNED_DYNARMIC");
     let output = Command::new("git")
         .arg("-C")
