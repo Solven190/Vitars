@@ -48,6 +48,8 @@ const JPEGENC_MAGIC: u32 = 0x4A45_4E43; // "JENC"
 const SCE_JPEGENC_ERROR_INVALID_POINTER: i32 = 0x8065_0205u32 as i32;
 /// `SCE_JPEGENC_ERROR_INVALID_HEADER_MODE` (`psp2common/jpegenc.h`: 0x80650204).
 const SCE_JPEGENC_ERROR_INVALID_HEADER_MODE: i32 = 0x8065_0204u32 as i32;
+/// `SCE_JPEGENC_ERROR_INVALID_COMPRATIO` (`psp2common/jpegenc.h`: 0x80650202).
+const SCE_JPEGENC_ERROR_INVALID_COMPRATIO: i32 = 0x8065_0202u32 as i32;
 
 /// int sceJpegEncoderGetContextSize(void)
 ///
@@ -198,7 +200,9 @@ pub(super) fn set_output_addr(
 
 /// int sceJpegEncoderSetCompressionRatio(SceJpegEncoderContext context, int ratio)
 /// Purely a quality setting on a context; recorded, and it changes nothing else because
-/// nothing is encoded.
+/// nothing is encoded. A ratio outside the published 0..=255 is
+/// `SCE_JPEGENC_ERROR_INVALID_COMPRATIO` and is not recorded; a null
+/// context keeps its invalid-pointer answer.
 #[hostcall]
 pub(super) fn set_compression_ratio(
     ctx: &mut GuestCtx,
@@ -208,6 +212,8 @@ pub(super) fn set_compression_ratio(
 ) -> i32 {
     if context.is_null() {
         SCE_JPEGENC_ERROR_INVALID_POINTER
+    } else if ratio > 255 {
+        SCE_JPEGENC_ERROR_INVALID_COMPRATIO
     } else {
         ctx.write_u32(context.addr() + 24, ratio);
         0
@@ -763,5 +769,45 @@ mod tests {
         );
         assert_eq!(recorded, 1, "a refused mode is not recorded");
         assert_eq!(call(&mut bytes, &mut st, SET_HEADER_MODE, &[CTX, 0]), 0);
+    }
+
+    /// `sceJpegEncoderSetCompressionRatio`, dispatched by its raw NID: a
+    /// ratio outside the published 0..=255 is
+    /// `SCE_JPEGENC_ERROR_INVALID_COMPRATIO` and is not recorded, while
+    /// the boundary ratios are accepted as before and a null context
+    /// keeps its invalid-pointer answer.
+    #[test]
+    fn set_compression_ratio_refuses_a_ratio_outside_the_range() {
+        const SET_COMPRESSION_RATIO: u32 = 0xB2B8_28EC;
+        let mut bytes = vec![0u8; 0x2000];
+        let mut st = VitaState::new(0, 0x2000, Box::new(DeterministicWorld::default()));
+        let invalid = 0x8065_0202u32 as i32;
+        assert_eq!(
+            call(&mut bytes, &mut st, SET_COMPRESSION_RATIO, &[CTX, 255]),
+            0
+        );
+        assert_eq!(
+            call(&mut bytes, &mut st, SET_COMPRESSION_RATIO, &[CTX, 256]),
+            invalid
+        );
+        assert_eq!(
+            call(&mut bytes, &mut st, SET_COMPRESSION_RATIO, &[CTX, u32::MAX]),
+            invalid
+        );
+        let recorded = u32::from_le_bytes(
+            bytes[(CTX + 24) as usize..(CTX + 28) as usize]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(recorded, 255, "a refused ratio is not recorded");
+        assert_eq!(
+            call(&mut bytes, &mut st, SET_COMPRESSION_RATIO, &[CTX, 0]),
+            0
+        );
+        assert_eq!(
+            call(&mut bytes, &mut st, SET_COMPRESSION_RATIO, &[0, 256]),
+            0x8065_0205u32 as i32,
+            "null context keeps its precedence"
+        );
     }
 }
