@@ -155,7 +155,9 @@ pub(super) fn delete_connection(st: &mut VitaState, conn: i32) -> i32 {
 ///                                 unsigned long long contentLength)
 ///
 /// `contentLength` is a 64-bit trailing argument and nothing offline consumes it, so it
-/// is not marshalled - it is the LAST argument, so skipping it shifts nothing else.
+/// is not marshalled - it is the LAST argument, so skipping it shifts nothing else. A
+/// method outside `SceHttpMethods` is refused before the URL is looked at, as in
+/// [`create_request`].
 #[hostcall]
 pub(super) fn create_request_with_url(
     ctx: &mut GuestCtx,
@@ -166,6 +168,8 @@ pub(super) fn create_request_with_url(
 ) -> i32 {
     if !st.http_is(conn, HttpKind::Connection) {
         SCE_HTTP_ERROR_INVALID_ID
+    } else if !(0..=METHOD_MAX).contains(&method) {
+        SCE_HTTP_ERROR_UNKNOWN_METHOD
     } else if url.is_null() {
         SCE_HTTP_ERROR_INVALID_VALUE
     } else {
@@ -2029,6 +2033,115 @@ mod create_template_version_tests {
             run(&mut st, &mut b, 2),
             first + 1,
             "a refused version allocates no template"
+        );
+    }
+}
+
+#[cfg(test)]
+mod create_request_with_url_method_tests {
+    use super::*;
+    use crate::SvcOutcome;
+    use crate::host_calls::SliceMemory;
+    use crate::world::DeterministicWorld;
+    use crate::REG_COUNT;
+
+    /// `sceHttpCreateRequestWithURL`, dispatched by its raw NID: a method
+    /// outside `SceHttpMethods` (0 through 7) is
+    /// `SCE_HTTP_ERROR_UNKNOWN_METHOD` and allocates no request, as in
+    /// `sceHttpCreateRequest`; an unknown connection keeps its own error,
+    /// and the named methods allocate as before.
+    #[test]
+    fn create_request_with_url_refuses_a_method_outside_the_enum() {
+        const CREATE_TEMPLATE: u32 = 0x6224_1DAB;
+        const CREATE_CONNECTION_WITH_URL: u32 = 0xC616_C200;
+        const CREATE_REQUEST_WITH_URL: u32 = 0xBD5D_A1D0;
+        let mut st = VitaState::new(0, 0x400, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        b[0x100..0x100 + 6].copy_from_slice(b"agent\0");
+        b[0x140..0x140 + 21].copy_from_slice(b"https://example.com/\0");
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, args: [u32; 3]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..3].copy_from_slice(&args);
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        let tmpl = run(&mut st, &mut b, CREATE_TEMPLATE, [0x100, 2, 0]);
+        assert!(tmpl > 0);
+        let conn = run(
+            &mut st,
+            &mut b,
+            CREATE_CONNECTION_WITH_URL,
+            [tmpl as u32, 0x140, 1],
+        );
+        assert!(conn > 0);
+        let unknown_method = 0x8043_106Bu32 as i32;
+        let first = run(
+            &mut st,
+            &mut b,
+            CREATE_REQUEST_WITH_URL,
+            [conn as u32, 0, 0x140],
+        );
+        assert!(first > 0, "GET allocates a request");
+        assert_eq!(
+            run(
+                &mut st,
+                &mut b,
+                CREATE_REQUEST_WITH_URL,
+                [conn as u32, 8, 0x140]
+            ),
+            unknown_method
+        );
+        assert_eq!(
+            run(
+                &mut st,
+                &mut b,
+                CREATE_REQUEST_WITH_URL,
+                [conn as u32, u32::MAX, 0x140]
+            ),
+            unknown_method
+        );
+        // The method is refused before the URL is looked at, as in the
+        // path form; a named method with no URL keeps the value error.
+        assert_eq!(
+            run(
+                &mut st,
+                &mut b,
+                CREATE_REQUEST_WITH_URL,
+                [conn as u32, 8, 0]
+            ),
+            unknown_method
+        );
+        assert_eq!(
+            run(
+                &mut st,
+                &mut b,
+                CREATE_REQUEST_WITH_URL,
+                [conn as u32, 0, 0]
+            ),
+            0x8043_11FEu32 as i32
+        );
+        // An unknown connection keeps its own error, method or not.
+        assert_eq!(
+            run(&mut st, &mut b, CREATE_REQUEST_WITH_URL, [0x7777, 8, 0x140]),
+            0x8043_1100u32 as i32
+        );
+        assert_eq!(
+            run(
+                &mut st,
+                &mut b,
+                CREATE_REQUEST_WITH_URL,
+                [conn as u32, 7, 0x140]
+            ),
+            first + 1,
+            "a refused method allocates no request"
         );
     }
 }
