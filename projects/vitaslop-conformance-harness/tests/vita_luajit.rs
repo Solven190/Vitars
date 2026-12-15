@@ -55,19 +55,6 @@ concat\t291
 done
 ";
 
-/// `LJ_DUMP=<hex addr>`: the lowered IR of one function of the probe, as the run lifts it.
-#[test]
-#[ignore = "diagnostic"]
-fn dump_function() {
-    let Ok(addr) = std::env::var("LJ_DUMP") else { return };
-    let addr = u32::from_str_radix(addr.trim_start_matches("0x"), 16).expect("hex address");
-    let linked = link(vec![loader::load(LUAJIT).expect("load")]).expect("link");
-    let mut program = linked.program();
-    let arm = [addr];
-    program.arm_entries = &arm;
-    eprintln!("{}", vitaslop_transpiler::dump_func(&program, addr).unwrap_or_default());
-}
-
 /// `LJ_CALL=<hex addr>:<r0>:<r1>:...`: call one ARM function of the probe image with the given
 /// registers (hex) and print r0..r3 after.
 #[test]
@@ -86,7 +73,7 @@ fn call_function() {
         linked.mem_bytes,
         &vitaslop_native::HostAbi::default(),
     )
-    .expect("transpile");
+    .expect("build vm");
     for (i, &v) in parts[1..].iter().enumerate() {
         vm.set_reg(i, v);
     }
@@ -97,10 +84,7 @@ fn call_function() {
 #[test]
 fn luajit_interpreter_runs_its_script() {
     let m = loader::load(LUAJIT).expect("load luajit.velf");
-    vitaslop_runtime::vita::set_preemptive_linking(true);
-    let linked = link(vec![m]);
-    vitaslop_runtime::vita::set_preemptive_linking(false);
-    let linked = linked.expect("link");
+    let linked = link(vec![m]).expect("link");
 
     let mut env = VitaEnv::new(
         linked.imports.clone(),

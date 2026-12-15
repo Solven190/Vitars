@@ -9,8 +9,12 @@ publish.workspace = true
 [lints]
 workspace = true
 
+# No engine features: Dynarmic is the only CPU engine in this crate.
+# Building it needs CMake, Boost headers and the Dynarmic submodule
+# (see the dynarmic crate).
+
 [dependencies]
-vitaslop-transpiler = { path = "../vitaslop-transpiler" }
+vitaslop-dynarmic = { path = "../vitaslop-dynarmic", features = ["dynarmic-runtime"] }
 vitaslop-runtime = { path = "../vitaslop-runtime" }
 # SELF/ELF loader. Used by the shared boot path (boot_retail) and the
 # retail integration tests.
@@ -23,24 +27,15 @@ vitaslop-ingest = { path = "../vitaslop-ingest" }
 # parameter table are different instruments: the second says which uniform is wrong.
 vitaslop-gxp-shader = { path = "../vitaslop-gxp-shader" }
 # The shared cube render pipeline (shader, layout, per-draw encoding). The `gpu`
-# feature pulls in wgpu here; the browser path enables the same feature.
+# feature pulls in wgpu here.
 vitaslop-platform = { path = "../vitaslop-platform", features = ["video", "aac"] }
 vitaslop-gpu = { path = "../vitaslop-gpu" }
-# Native wasm engine. Only ever built for native hosts, so no cfg gating and no
-# effect on the browser blob (which uses the browser's own WebAssembly).
-wasmtime = "46"
-# Precise validation errors on the emitted module (wasmtime only says which
-# function failed to compile, not why).
-wasmparser = "0.253"
-# GPU backend for rendering the captured GXM stream. Native backends here; the
-# browser path mirrors this over WebGPU in the web crate, sharing the pipeline.
+# GPU backend for rendering the captured GXM stream, sharing the pipeline.
 wgpu = { workspace = true }
 pollster = { workspace = true }
 # Installs the fmt/EnvFilter subscriber in the probe tests and CLI tools so the
 # runtime's `tracing` diagnostics surface via RUST_LOG (e.g. vitaslop::io=trace).
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-# This crate emits its own events too - the periodic stall dump in the scheduler,
-# which has to be byte-comparable with the browser's to be worth anything.
+# This crate emits its own events too - the periodic stall dump in the scheduler.
 tracing = { workspace = true }
 serde_json = "1"
-

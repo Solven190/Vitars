@@ -5,7 +5,7 @@
 > never goes stale.
 
 Decodes AAC through the decoder the platform already has - Media Foundation on
-Windows, WebCodecs in the browser - behind one API. A movie's sound track is AAC
+Windows, MediaCodec on Android - behind one API. A movie's sound track is AAC
 and the Vita decodes it in `SceAudiodec`, so this is what that host call reaches.
 
 ## Why not decode it ourselves
@@ -18,8 +18,7 @@ and the Vita decodes it in `SceAudiodec`, so this is what that host call reaches
 
 ## Submit and poll, not decode
 
-- In a browser the decoded audio arrives on a CALLBACK that only runs once the
-  worker returns to the event loop, so no call here can promise "the PCM for this
+- A platform decoder is pipelined, so no call here can promise "the PCM for this
   access unit" on return. The seam is therefore SUBMIT then POLL, the same shape
   the video path uses.
 - A caller that needs PCM synchronously - `sceAudiodecDecode` does - gets it by
@@ -29,7 +28,7 @@ and the Vita decodes it in `SceAudiodec`, so this is what that host call reaches
 
 ## Shape
 
-- Backends under `backend/` (`windows`, `web`); one is selected per target.
+- Backends under `backend/` (`windows`, `android`); one is selected per target.
 - No dependency on any other crate here, and nothing Vita-shaped: the guest's
   frame headers and memory layout belong to the caller.
 - A decode that fails REPORTS. Silence that a caller mistakes for a working

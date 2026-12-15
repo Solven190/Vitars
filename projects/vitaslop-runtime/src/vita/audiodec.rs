@@ -1061,7 +1061,7 @@ mod smp_route_tests {
         let cfg_off = (INFO_AT - BASE + info_at9::CONFIG_DATA) as usize;
         bytes[cfg_off..cfg_off + 4].copy_from_slice(&[0xFE, 0x70, 0x07, 0xF0]);
 
-        let mut regs = [0u32; vitaslop_transpiler::abi::REG_COUNT];
+        let mut regs = [0u32; crate::REG_COUNT];
         let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
         {
             let mut mem = SliceMemory(&mut bytes);

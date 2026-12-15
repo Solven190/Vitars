@@ -1,6 +1,9 @@
-//! Run log for the Android port: every tracing event, every guest print and
-//! every panic goes to one file the Diagnostics screen can share, so a fault
-//! that kills the process still leaves its cause behind.
+//! Run log for the Android port: every tracing event, every guest print,
+//! every panic and (on Android) everything written to native stderr goes
+//! to one file the Diagnostics screen can share, so a fault that kills
+//! the process still leaves its cause behind. Native stderr matters
+//! because Dynarmic diagnostics and C/C++ asserts write there, where
+//! only logcat would otherwise see them.
 //!
 //! The file lives in the app files dir (`vitaslop.log`), capped at
 //! [`MAX_LOG_BYTES`]: on install and during the run the head is dropped when
@@ -182,7 +185,136 @@ pub fn install(files_dir: &str) {
         }
         install_panic_hook();
         init_subscriber();
+        install_stderr_capture();
     });
+}
+
+/// Longest stderr line held before it is flushed in pieces, so a
+/// writer that never emits a newline cannot grow the buffer without
+/// bound.
+#[cfg(any(target_os = "android", test))]
+const STDERR_LINE_CAP: usize = 8192;
+
+/// Split `chunk` (appended to `pending`) into complete lines without
+/// their terminators. A partial tail stays in `pending`, capped at
+/// [`STDERR_LINE_CAP`] by flushing full pieces as lines of their own.
+#[cfg(any(target_os = "android", test))]
+fn drain_stderr_lines(pending: &mut Vec<u8>, chunk: &[u8]) -> Vec<Vec<u8>> {
+    pending.extend_from_slice(chunk);
+    let mut lines = Vec::new();
+    while let Some(pos) = pending.iter().position(|b| *b == b'\n') {
+        let mut line: Vec<u8> = pending.drain(..=pos).collect();
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        lines.push(line);
+    }
+    while pending.len() > STDERR_LINE_CAP {
+        lines.push(pending.drain(..STDERR_LINE_CAP).collect());
+    }
+    lines
+}
+
+/// Redirect native stderr into the run log: fd 2 becomes a pipe whose
+/// reader thread prefixes each line with `stderr:`, appends it to the
+/// log file and forwards it to logcat. Idempotent; any failure leaves
+/// stderr as it was and is reported in the log. C stderr is made
+/// unbuffered so an assert message reaches the pipe before an abort
+/// instead of dying in a stdio buffer.
+#[cfg(target_os = "android")]
+fn install_stderr_capture() {
+    use std::os::fd::FromRawFd;
+
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: pipe2 writes two fresh fds into `fds` on success.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            tracing::warn!(
+                target: "vitaslop::status",
+                "stderr capture: pipe failed ({})",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        // The reader first: if it cannot start, stderr stays untouched
+        // (dropping the closure closes the read end).
+        // SAFETY: read_fd is the fresh pipe read end, owned here.
+        let reader = unsafe { File::from_raw_fd(read_fd) };
+        let spawned = std::thread::Builder::new()
+            .name("stderr-capture".to_string())
+            .stack_size(256 * 1024)
+            .spawn(move || stderr_reader(reader));
+        if let Err(error) = spawned {
+            // SAFETY: write_fd is still ours and not yet dup2'd.
+            unsafe { libc::close(write_fd) };
+            tracing::warn!(
+                target: "vitaslop::status",
+                "stderr capture: reader spawn failed ({error})"
+            );
+            return;
+        }
+        // SAFETY: write_fd is a valid fd; dup2 atomically replaces
+        // fd 2, and the original is closed right after.
+        if unsafe { libc::dup2(write_fd, libc::STDERR_FILENO) } < 0 {
+            let error = std::io::Error::last_os_error();
+            // Closing the write end gives the reader EOF, so it exits.
+            unsafe { libc::close(write_fd) };
+            tracing::warn!(target: "vitaslop::status", "stderr capture: dup2 failed ({error})");
+            return;
+        }
+        unsafe { libc::close(write_fd) };
+        // If the reader ever dies, stderr writes must fail quietly
+        // instead of killing the process with SIGPIPE.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+        // libc exposes no `stderr` stream for Android; bionic declares
+        // it as a plain extern FILE*.
+        unsafe extern "C" {
+            static stderr: *mut libc::FILE;
+        }
+        // SAFETY: stderr is the C stream for fd 2; _IONBF with a null
+        // buffer is the documented unbuffered mode.
+        unsafe { libc::setvbuf(stderr, std::ptr::null_mut(), libc::_IONBF, 0) };
+        tracing::info!(target: "vitaslop::status", "stderr captured into run log");
+    });
+}
+
+#[cfg(not(target_os = "android"))]
+fn install_stderr_capture() {}
+
+/// Pipe reader: lines land in the run log as they arrive. A contended
+/// log lock drops a line instead of blocking, like every other log
+/// write; the reader itself never blocks a stderr writer beyond the
+/// pipe buffer.
+#[cfg(target_os = "android")]
+fn stderr_reader(mut reader: File) {
+    let mut pending: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                for line in drain_stderr_lines(&mut pending, &chunk[..n]) {
+                    emit_stderr_line(&line);
+                }
+            }
+        }
+    }
+    if !pending.is_empty() {
+        emit_stderr_line(&pending);
+    }
+}
+
+#[cfg(target_os = "android")]
+fn emit_stderr_line(line: &[u8]) {
+    if line.is_empty() {
+        return;
+    }
+    let text = String::from_utf8_lossy(line);
+    write_bytes(format!("stderr: {text}\n").as_bytes());
+    logcat::write_line(logcat::LOG_ERROR, c"vitaslop-stderr", &text);
 }
 
 /// Install the fmt subscriber writing to logcat and the run log; inert after
@@ -293,6 +425,19 @@ mod logcat {
         }
     }
 
+    pub(super) fn write_line(prio: libc::c_int, tag: &std::ffi::CStr, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let line = std::ffi::CString::new(text)
+            .unwrap_or_else(|_| std::ffi::CString::new("invalid log line").unwrap());
+        // SAFETY: both pointers are valid NUL-terminated strings for
+        // the duration of the call.
+        unsafe {
+            __android_log_write(prio, tag.as_ptr(), line.as_ptr());
+        }
+    }
+
     pub(super) struct LogcatWriter {
         pub(super) buf: Vec<u8>,
         pub(super) prio: libc::c_int,
@@ -309,14 +454,7 @@ mod logcat {
                 return Ok(());
             }
             let text = String::from_utf8_lossy(&self.buf);
-            let text = text.trim_end();
-            if !text.is_empty() {
-                let line = std::ffi::CString::new(text)
-                    .unwrap_or_else(|_| std::ffi::CString::new("invalid log line").unwrap());
-                unsafe {
-                    __android_log_write(self.prio, c"vitaslop".as_ptr(), line.as_ptr());
-                }
-            }
+            write_line(self.prio, c"vitaslop", text.trim_end());
             self.buf.clear();
             Ok(())
         }
@@ -383,6 +521,22 @@ mod tests {
                 .any(|window| window == line(0).as_bytes()),
             "first line kept"
         );
+    }
+
+    #[test]
+    fn stderr_lines_split_across_chunks_and_cap() {
+        let mut pending = Vec::new();
+        assert!(drain_stderr_lines(&mut pending, b"partial").is_empty());
+        assert_eq!(
+            drain_stderr_lines(&mut pending, b" line\r\nnext\nrest"),
+            vec![b"partial line".to_vec(), b"next".to_vec()]
+        );
+        assert_eq!(pending, b"rest");
+        // A newline-free flood flushes in capped pieces, never grows.
+        let flood = vec![b'x'; STDERR_LINE_CAP * 2 + 10];
+        let lines = drain_stderr_lines(&mut pending, &flood);
+        assert!(lines.iter().all(|line| line.len() <= STDERR_LINE_CAP));
+        assert!(pending.len() <= STDERR_LINE_CAP);
     }
 
     #[test]

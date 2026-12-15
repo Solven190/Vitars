@@ -148,8 +148,6 @@ pub(super) const RESOLVER_ETIMEDOUT: i32 = 0x8041_01E2u32 as i32;
 pub(super) const RESOLVER_EFORMAT: i32 = 0x8041_01E4u32 as i32;
 pub(super) const RESOLVER_ENORECORD: i32 = 0x8041_01E9u32 as i32;
 pub(super) const RESOLVER_EINTERNAL: i32 = 0x8041_01DCu32 as i32;
-#[cfg(target_arch = "wasm32")]
-pub(super) const RESOLVER_ENODNS: i32 = 0x8041_01E1u32 as i32;
 const NET_FAIL: i32 = -1;
 const MSG_PEEK: i32 = 0x2;
 const MSG_WAITALL: i32 = 0x40;
@@ -985,7 +983,7 @@ impl NetState {
         }
     }
 
-    #[cfg(all(not(unix), not(target_arch = "wasm32")))]
+    #[cfg(not(unix))]
     fn spawn_connect(
         addr: std::net::SocketAddrV4,
     ) -> Result<std::sync::mpsc::Receiver<Result<std::net::TcpStream, i32>>, i32> {
@@ -1001,13 +999,6 @@ impl NetState {
             })
             .map_err(|_| 35)?;
         Ok(rx)
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn spawn_connect(
-        _addr: std::net::SocketAddrV4,
-    ) -> Result<std::sync::mpsc::Receiver<Result<std::net::TcpStream, i32>>, i32> {
-        Err(50)
     }
 
     pub(super) fn connect_start(
@@ -2071,7 +2062,6 @@ impl NetState {
         true
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn spawn_dns(
         host: String,
     ) -> Result<std::sync::mpsc::Receiver<Result<std::net::Ipv4Addr, i32>>, i32> {
@@ -2092,13 +2082,6 @@ impl NetState {
             })
             .map_err(|_| RESOLVER_ENOSPACE)?;
         Ok(rx)
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn spawn_dns(
-        _host: String,
-    ) -> Result<std::sync::mpsc::Receiver<Result<std::net::Ipv4Addr, i32>>, i32> {
-        Err(RESOLVER_ENODNS)
     }
 
     pub(super) fn resolver_begin(

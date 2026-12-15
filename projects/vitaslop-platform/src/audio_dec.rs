@@ -1,13 +1,13 @@
 //! Audio decoding, as the engine sees it.
 //!
 //! The counterpart of [`crate::video`], and it exists for the same reason: the engine
-//! compiles to wasm and links no decoder, so it holds a factory supplied by whichever
-//! front-end started it. What crosses this seam is PCM, never a decoder type.
+//! links no decoder itself, so it holds a factory supplied by whichever front-end
+//! started it. What crosses this seam is PCM, never a decoder type.
 //!
 //! # Submit and poll, again
 //!
-//! In a browser the decoded audio arrives on a callback, so nothing here can promise the
-//! PCM for an access unit on return. `sceAudiodecDecode` DOES have to return it, which is
+//! Decoding runs on its own thread, so nothing here can promise the PCM for an access
+//! unit on return. `sceAudiodecDecode` DOES have to return it, which is
 //! why the caller runs ahead: it submits each access unit as the demuxer hands it to the
 //! title, and by the time the title asks for that frame's PCM it is already here. See
 //! `vitaslop_runtime::vita::audiodec`.
@@ -143,31 +143,17 @@ impl AudioDecodeFactory for AacFactory {
         // Android runtime knows about. Opening still waits for the result,
         // so a missing decoder is reported here and codec creation stays
         // serialised with whatever the caller opens next.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            ThreadedAac::spawn(move || {
-                vitaslop_aac::Decoder::new(config)
-                    .map(|inner| AacDecoder { inner, is_adts })
-                    .map_err(|e| (e.is_missing_decoder(), e.to_string()))
-            })
-            .map(|decoder| Box::new(decoder) as Box<dyn AudioDecode>)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let decoder = vitaslop_aac::Decoder::new(config).map_err(|e| {
-                if e.is_missing_decoder() {
-                    AudioDecodeError::NoDecoder(e.to_string())
-                } else {
-                    AudioDecodeError::Stream(e.to_string())
-                }
-            })?;
-            Ok(Box::new(AacDecoder { inner: decoder, is_adts }))
-        }
+        ThreadedAac::spawn(move || {
+            vitaslop_aac::Decoder::new(config)
+                .map(|inner| AacDecoder { inner, is_adts })
+                .map_err(|e| (e.is_missing_decoder(), e.to_string()))
+        })
+        .map(|decoder| Box::new(decoder) as Box<dyn AudioDecode>)
     }
 }
 
 /// Work for the AAC worker thread.
-#[cfg(all(feature = "aac", not(target_arch = "wasm32")))]
+#[cfg(feature = "aac")]
 enum AacJob {
     Submit { es: Vec<u8>, pts: i64 },
     Poll {
@@ -182,14 +168,14 @@ enum AacJob {
 }
 
 /// An AAC decoder owned by a worker thread; see `AacFactory::open_aac`.
-#[cfg(all(feature = "aac", not(target_arch = "wasm32")))]
+#[cfg(feature = "aac")]
 struct ThreadedAac {
     work: Option<std::sync::mpsc::Sender<AacJob>>,
     detail: std::sync::Arc<std::sync::Mutex<String>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
-#[cfg(all(feature = "aac", not(target_arch = "wasm32")))]
+#[cfg(feature = "aac")]
 impl ThreadedAac {
     fn spawn(
         build: impl FnOnce() -> Result<AacDecoder, (bool, String)> + Send + 'static,
@@ -282,7 +268,7 @@ impl ThreadedAac {
     }
 }
 
-#[cfg(all(feature = "aac", not(target_arch = "wasm32")))]
+#[cfg(feature = "aac")]
 impl AudioDecode for ThreadedAac {
     fn submit(&mut self, es: &[u8], pts: i64) -> Result<(), AudioDecodeError> {
         self.send(AacJob::Submit { es: es.to_vec(), pts })
@@ -326,7 +312,7 @@ impl AudioDecode for ThreadedAac {
     }
 }
 
-#[cfg(all(feature = "aac", not(target_arch = "wasm32")))]
+#[cfg(feature = "aac")]
 impl Drop for ThreadedAac {
     fn drop(&mut self) {
         // Dropping the sender ends the worker loop; joining makes the

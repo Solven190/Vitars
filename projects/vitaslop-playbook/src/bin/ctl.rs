@@ -23,11 +23,6 @@
 //!
 //! Exit code is 0 when every command succeeded, 1 otherwise.
 
-// A native tool: the `native` feature is on by default, so a wasm32 build of this crate (CI's
-// one-invocation clippy) still compiles it, without the engine it is built on.
-#![cfg_attr(target_arch = "wasm32", no_main)]
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};

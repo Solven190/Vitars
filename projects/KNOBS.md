@@ -7,24 +7,23 @@ VITASLOP_BLESS_KNOBS=1 cargo test -p vitaslop-runtime --lib knobs
 ```
 
 Every knob the workspace reads, with the file that reads it and the first
-line of that code's own documentation. A knob read at TRANSPILE time only
-takes effect when the module is built, so it must be set for the whole run,
+line of that code's own documentation. A knob read only when a run starts
+(or when its shader or pipeline is built) must be set for the whole run,
 not just the frame you care about. Trapping diagnostics can be held inert
 until a chosen display frame with `VITASLOP_ARM_AT_FRAME`, which is what
 makes a first-hit watchpoint usable deep inside a game instead of firing
 during boot.
 
-608 knobs.
+478 knobs.
 
 | knob | read in | what it does |
 |---|---|---|
 | `VITASLOP_A` | vitaslop-frontend/src/settings.rs | - |
 | `VITASLOP_AAC_DIR` | vitaslop-aac/tests/oracle.rs | The `AudioSpecificConfig` an ADTS header describes: 5 bits of object type, 4 of sample-rate index, 4 of channel configuration, then zero padding. |
-| `VITASLOP_ALLOW_SOFTWARE_GPU` | vitaslop-web/src/lib.rs | Whether a run may proceed on a software rasteriser (`VITASLOP_ALLOW_SOFTWARE_GPU`). |
 | `VITASLOP_AMBIENT_PROBE` | vitaslop-frontend/src/settings.rs | The knobs every run starts from. |
 | `VITASLOP_ARENA_TRIM` | vitaslop-gpu/src/gpu_state.rs | The 2026-09-28 memory bounds, each with its arm back (`=0`): `VITASLOP_SUBRECT_POOL` (reuse sub-rectangle copy textures), `VITASLOP_RESIDENT_COMPACT_EARLY` (compact a resident heap below its budget instead of doubling), `VITASLOP_ARENA_TRIM` (drop idle trailing pass arenas), `VITASLOP_STAGING_TRIM` (destroy surplus free staging chunks). |
 | `VITASLOP_ARENA_UPLOAD_PROBE` | vitaslop-gpu/src/gpu_state.rs | `VITASLOP_ARENA_UPLOAD_PROBE=1` - time the SAME bytes through the other upload path, a handful of times, and say which is cheaper on THIS engine. |
-| `VITASLOP_ARM_AT_FRAME` | vitaslop-native/src/threaded.rs | Linear-memory offset of the "diagnostics armed" word, when this build was transpiled with `VITASLOP_ARM_AT_FRAME` (see [`vitaslop_transpiler::arm_at_frame`]). |
+| `VITASLOP_ARM_AT_FRAME` | vitaslop-runtime/src/sched.rs | The default ignores it; an engine that supports frame-armed diagnostics (`VITASLOP_ARM_AT_FRAME`) uses it to arm them at the requested frame, which is what lets a first-hit trap fire deep inside a run instead of during boot. |
 | `VITASLOP_ARM_FUNC` | vitaslop-native/tests/homebrew_memcpy.rs | Scratch window well past the code: `[SRC, SRC+WIN)` and `[DST, DST+WIN)`. |
 | `VITASLOP_ASYNC_PIPELINES` | vitaslop-gpu/src/gpu_state.rs | >>> PIPELINES ARE STARTED ASYNC, AHEAD OF THE FRAME THAT DRAWS THEM - see >>> `GxmRenderer::warm_pipelines`. |
 | `VITASLOP_AT9_DIR` | vitaslop-atrac9/tests/oracle.rs | Decode a whole AT9 payload the way a superframe consumer does: for each superframe, decode every packed frame, advancing by each frame's byte count. |
@@ -32,24 +31,11 @@ during boot.
 | `VITASLOP_AUDIO_RAW` | vitaslop-runtime/src/vita/audio.rs | Append one grain of a port's PCM to that port's raw-s16le capture file, if `VITASLOP_AUDIO_RAW` names a base path. |
 | `VITASLOP_AUDIO_SCHEDULE` | vitaslop-runtime/src/vita/audio.rs | Whether `sceAudioOutOutput` paces by the port's play-out schedule (the default) - see [`out_output`]. |
 | `VITASLOP_AUDIO_WALL` | vitaslop-runtime/src/vita/audio.rs | The host wall clock in microseconds when `sceAudioOutOutput` should pace on it (see [`out_output`]), else `None`: no clock installed, `VITASLOP_AUDIO_WALL=0`, or the run is still below `VITASLOP_BROWSER_FASTFORWARD` (a fast-forward is not real time by definition). |
-| `VITASLOP_AVCDEC_CATCH_UP_MS` | vitaslop-web/src/smp.rs | `VITASLOP_AVCDEC_CATCH_UP_MS`: how long a forwarded movie decode may wait for its decoder before it is dispatched anyway (default 200; `0` = never wait). |
 | `VITASLOP_B` | vitaslop-frontend/src/settings.rs | - |
 | `VITASLOP_BACKTRACE` | vitaslop-runtime/src/vita/mod.rs | Print the guest call chain the first time a chosen NID is called from each thread (env `VITASLOP_BACKTRACE=<func-nid-hex>[@LO-HI]`, the frame window optional). |
 | `VITASLOP_BLESS_GXMCONF` | vitaslop-gxp-shader/tests/conformance.rs | The checked-in `gxmconf_shaders.h` is exactly what these programs assemble to. |
-| `VITASLOP_BLOCK_HIST` | vitaslop-native/src/threaded.rs | Print the block-visit histogram gathered under `VITASLOP_BLOCK_HIST`: the `top` most-entered block PCs with their counts, the recorded entry-sequence prefix, and the shortest exact repeating period detected in that prefix (the loop's cycle length, if it settled into one). |
-| `VITASLOP_BLOCK_HIST_FIRST` | vitaslop-native/src/threaded.rs | `VITASLOP_BLOCK_HIST_FIRST=<path>` writes them per block, ordered by first frame, so two runs can be diffed by which code an input reached (see `dump_block_hist`). |
-| `VITASLOP_BLOCK_HIST_SEQ` | vitaslop-native/src/threaded.rs | Print the block-visit histogram gathered under `VITASLOP_BLOCK_HIST`: the `top` most-entered block PCs with their counts, the recorded entry-sequence prefix, and the shortest exact repeating period detected in that prefix (the loop's cycle length, if it settled into one). |
-| `VITASLOP_BROWSER_EXIT_UNWIND` | vitaslop-web/src/browser_sched.rs | Whether a guest thread that EXITS through a host call (`sceKernelExitThread`, `sceKernelExitDeleteThread`) has its JSPI stack UNWOUND - resumed into a rejection that runs no guest code and propagates out of the entry - instead of parked forever on a promise that never settles. |
+| `VITASLOP_BLOCK_HIST` | vitaslop-runtime/src/host_calls/state_debug.rs | A thread absent from BOTH this list and the runnable set does not exist; a thread that is runnable and getting nowhere is spinning in guest code, which is a different instrument's question (`VITASLOP_BLOCK_HIST`). |
 | `VITASLOP_BROWSER_FASTFORWARD` | vitaslop-runtime/src/vita/audio.rs | The host wall clock in microseconds when `sceAudioOutOutput` should pace on it (see [`out_output`]), else `None`: no clock installed, `VITASLOP_AUDIO_WALL=0`, or the run is still below `VITASLOP_BROWSER_FASTFORWARD` (a fast-forward is not real time by definition). |
-| `VITASLOP_BROWSER_FUEL` | vitaslop-web/src/browser_sched.rs | Guest work a thread may execute before the browser preempts it, in WASMTIME FUEL UNITS (`VITASLOP_BROWSER_FUEL`, 0 disables software fuel entirely). |
-| `VITASLOP_BROWSER_HEARTBEAT_MS` | vitaslop-web/src/lib.rs | - |
-| `VITASLOP_BROWSER_INSTANCE_POOL` | vitaslop-web/src/browser_sched.rs | Whether a finished thread's module instance may be REUSED by the next thread (`VITASLOP_BROWSER_INSTANCE_POOL=0` to disable). |
-| `VITASLOP_BROWSER_INSTANCE_RESERVE` | vitaslop-web/src/smp.rs | `VITASLOP_BROWSER_INSTANCE_RESERVE`, default 2. |
-| `VITASLOP_BROWSER_QUANTUM_CALLS` | vitaslop-web/src/browser_sched.rs | Host calls one guest thread may make before the browser preempts it (`VITASLOP_BROWSER_QUANTUM_CALLS`, 0 disables preemption entirely). |
-| `VITASLOP_BROWSER_RENDER_FROM` | vitaslop-web/src/lib.rs | Frame from which a FAST-FORWARD still RENDERS (`VITASLOP_BROWSER_RENDER_FROM`), even though it is still unpaced and nobody is watching. |
-| `VITASLOP_BROWSER_SPLIT_MEMORY` | vitaslop-web/src/lib.rs | Returns 0 under `VITASLOP_BROWSER_SPLIT_MEMORY=1`, which keeps the separate, exactly-sized guest memory of before (a guest pointer past its region then TRAPS instead of reaching the emulator's heap - the diagnostic arm for a wild pointer). |
-| `VITASLOP_BROWSER_SUPERSAMPLE` | vitaslop-web/src/lib.rs | Supersample factor for the live browser render (`VITASLOP_BROWSER_SUPERSAMPLE`). |
-| `VITASLOP_BROWSER_UNPACED` | vitaslop-web/src/lib.rs | - |
 | `VITASLOP_BUILD_FASTPATH` | vitaslop-runtime/src/software_rasterizer.rs | `VITASLOP_BUILD_FASTPATH=0`: the NEGATIVE CONTROL arm for what `build` stopped doing. |
 | `VITASLOP_CALLSITES_WINDOW` | vitaslop-desktop/src/retail.rs | Same reason `VITASLOP_CALLSITES_WINDOW` exists for the call tally. |
 | `VITASLOP_CALL_TABLE` | vitaslop-runtime/src/call_table.rs | The frame window, or `None` when the table is off. |
@@ -59,42 +45,27 @@ during boot.
 | `VITASLOP_CAPSULE_DUMP_VERTS` | vitaslop-native/examples/capsule-replay.rs | - |
 | `VITASLOP_CAPSULE_EXTENT` | vitaslop-native/examples/capsule-replay.rs | - |
 | `VITASLOP_CAPSULE_TEX_DIR` | vitaslop-native/examples/capsule-replay.rs | - |
-| `VITASLOP_CARRY_UNPRESENTED` | vitaslop-web/src/lib.rs | `VITASLOP_CARRY_UNPRESENTED=0`: the arm back - drop an unpresented frame's scenes whole. |
 | `VITASLOP_CHAIN_DRAWS` | vitaslop-gpu/src/gxm/renderer_pass.rs | - |
 | `VITASLOP_CHAIN_LIMIT` | vitaslop-native/src/wgpu_render.rs | `VITASLOP_CHAIN_LIMIT=N` renders only the frame's first N scenes, which makes the Nth one the image. |
 | `VITASLOP_CHAIN_SKIP` | vitaslop-native/src/wgpu_render.rs | - |
-| `VITASLOP_CHECK_ADDRS` | vitaslop-native/tests/retail_boot_probe.rs | - |
 | `VITASLOP_CLOCK_EVERY` | vitaslop-desktop/src/session.rs | `VITASLOP_CLOCK_EVERY=<frames>`: every that many guest frames, one line of how far the GAME clock, the WALL and the SOUND moved over the window. |
 | `VITASLOP_CLOCK_TRACE` | vitaslop-runtime/src/sched.rs | - |
-| `VITASLOP_CLOCK_WALL_FLOOR` | vitaslop-native/src/smp.rs | ON by default under SMP, as in the browser; `VITASLOP_CLOCK_WALL_FLOOR=0` is the arm back. |
 | `VITASLOP_CLOCK_WALL_STEP_MS` | vitaslop-runtime/src/host_calls/state_clock.rs | `VITASLOP_CLOCK_WALL_STEP_MS` sets the clamp (default 12). |
 | `VITASLOP_CODE_RANGE` | vitaslop-runtime/src/vita/mod.rs | The guest code range scanned for the game-level caller in [`dispatch`] (env `VITASLOP_CODE_RANGE=lo-hi`, hex). |
 | `VITASLOP_COMPACT_SPARSE` | vitaslop-runtime/src/host_calls/snapshot_cache.rs | `VITASLOP_COMPACT_SPARSE=0` is the NEGATIVE CONTROL for the compaction: the `min..=max` window for every draw, which is what this path did before. |
-| `VITASLOP_COMPILE_CACHE` | vitaslop-desktop/src/retail.rs | - |
-| `VITASLOP_CONSOLE` | vitaslop-web/src/logging.rs | `VITASLOP_CONSOLE=1`: mirror the run's status notes - the setup summary, the adapter and surface lines, the live heartbeat and the tracing status channel - to the browser console. |
+| `VITASLOP_CONSOLE` | vitaslop-frontend/src/settings.rs | The `VITASLOP_*` map a run of these settings is configured with: the base set, then the checkbox-backed knobs, then the person's own knobs LAST so the advanced box can override anything. |
 | `VITASLOP_CPU_SHARE` | vitaslop-desktop/src/retail.rs | - |
 | `VITASLOP_CPU_SHARE_FROM` | vitaslop-runtime/src/sched.rs | `VITASLOP_CPU_SHARE_FROM=<frame>` - see the reset in `SchedCore::on_suspended`. |
 | `VITASLOP_CTRL_READ_NEW` | vitaslop-runtime/src/vita/ctrl.rs | A blocking read returns `count` samples (the default) unless `VITASLOP_CTRL_READ_NEW=1`. |
 | `VITASLOP_DBG_CALLSITES` | vitaslop-runtime/src/vita/mod.rs | Diagnostic call-site profiler (`VITASLOP_DBG_CALLSITES`): counts host calls keyed by (function NID, guest return address). |
-| `VITASLOP_DEBUG_CAPTURE` | vitaslop-web/src/lib.rs | The `VITASLOP_*` map a run of these settings is configured with: the base set, then the checkbox-backed knobs, then the person's own knobs LAST so the advanced box can override anything. |
+| `VITASLOP_DEBUG_CAPTURE` | vitaslop-frontend/src/settings.rs | The `VITASLOP_*` map a run of these settings is configured with: the base set, then the checkbox-backed knobs, then the person's own knobs LAST so the advanced box can override anything. |
 | `VITASLOP_DECODE_CACHE_MB` | vitaslop-runtime/src/software_rasterizer.rs | `VITASLOP_DECODE_CACHE_MB` overrides it; `=256` is the arm back to the old default. |
 | `VITASLOP_DEFER_GEOMETRY` | vitaslop-runtime/src/host_calls/resolve.rs | `VITASLOP_DEFER_GEOMETRY=0` restores the draw-time read. |
 | `VITASLOP_DEFER_WINDOW_BYTES` | vitaslop-runtime/src/host_calls/snapshot_cache.rs | `VITASLOP_DEFER_WINDOW_BYTES=1` - the arm BACK to skipping the draw-time snapshot of a guest-memory window and letting the end-of-scene resolve supply its bytes outright. |
 | `VITASLOP_DELAY_CENSUS` | vitaslop-runtime/src/vita/threadmgr.rs | Diagnostic (`VITASLOP_DELAY_CENSUS=1`): every `sceKernelDelayThread` tallied by (call site, requested microseconds), printed by [`dump_delay_census`] at the end of a run. |
 | `VITASLOP_DEVICE_BUDGET` | vitaslop-desktop/src/retail.rs | `VITASLOP_DEVICE_BUDGET=0` reports without failing. |
 | `VITASLOP_DIALOG_RUNNING_FRAMES` | vitaslop-runtime/src/vita/services/common_dialog.rs | How many display flips an opened dialog reports RUNNING for before FINISHED (`VITASLOP_DIALOG_RUNNING_FRAMES`, default 2; `0` is the old instant completion). |
-| `VITASLOP_DIRTY_MARK_TEST` | vitaslop-transpiler/src/emit.rs | ON for SMP builds; `VITASLOP_DIRTY_MARK_TEST=0` is the arm back to the unconditional store. |
-| `VITASLOP_DIRTY_PAGES` | vitaslop-transpiler/src/emit.rs | ON unless `VITASLOP_DIRTY_PAGES=0` says otherwise - see the block comment above for what it is worth and why it is the default. |
-| `VITASLOP_DIRTY_RUN_MARK` | vitaslop-transpiler/src/emit.rs | Turn the coalesced run-mark on or off for modules emitted on this thread after this call, overriding both the default and `VITASLOP_DIRTY_RUN_MARK`. |
-| `VITASLOP_DIRTY_SP_MARKS` | vitaslop-transpiler/src/emit.rs | `VITASLOP_DIRTY_SP_MARKS=1`: mark SP-relative stores like any other - the arm back from leaving them to the host's stack stamping (see `plan_dirty_run`). |
-| `VITASLOP_DISASM_ARM` | vitaslop-transpiler/tests/disasm_dump.rs | - |
-| `VITASLOP_DISASM_FILE` | vitaslop-transpiler/tests/disasm_dump.rs | - |
-| `VITASLOP_DISASM_RANGE` | vitaslop-transpiler/tests/disasm_dump.rs | - |
-| `VITASLOP_DISPATCH_ALL` | vitaslop-transpiler/src/emit.rs | The ablation arm that prices a dispatch re-entry: `VITASLOP_DISPATCH_ALL=1` sends even a FALLTHROUGH through the function's `br_table` dispatch loop. |
 | `VITASLOP_DISPLAY_SNAPSHOT` | vitaslop-gpu/src/gpu_state.rs | `VITASLOP_DISPLAY_SNAPSHOT=0`: the arm back to a display pass that samples its own buffer reading the guest's bytes there - see `GxmRenderer::snapshot_display`. |
-| `VITASLOP_DRAW_NOTE_AT` | vitaslop-web/src/lib.rs | Render one freshly-executed FRAME - every scene the guest submitted between flips, in order - to the canvas through the general renderer. |
-| `VITASLOP_DRAW_NOTE_TARGET` | vitaslop-web/src/lib.rs | - |
-| `VITASLOP_DRAW_NOTE_TEX` | vitaslop-web/src/lib.rs | - |
 | `VITASLOP_DRAW_ONLY` | vitaslop-runtime/src/software_rasterizer.rs | - |
 | `VITASLOP_DRAW_RANGE` | vitaslop-gpu/src/gpu_state.rs | `VITASLOP_DRAW_RANGE=<lo>-<hi>`: encode only draws `lo..=hi` of every pass. |
 | `VITASLOP_DRAW_STATS` | vitaslop-runtime/src/software_rasterizer.rs | `VITASLOP_DRAW_STATS` (diagnostic), cached: asked per scene and per draw batch. |
@@ -109,11 +80,9 @@ during boot.
 | `VITASLOP_DUMP_EXPORTS` | vitaslop-runtime/src/link.rs | - |
 | `VITASLOP_DUMP_FILES` | vitaslop-ingest/src/pipeline.rs | Comma-separated relative paths come from `VITASLOP_DUMP_FILES`. |
 | `VITASLOP_DUMP_FPROG` | vitaslop-runtime/src/host_calls/reflect.rs | Diagnostic (`VITASLOP_DUMP_FPROG`): dump each fragment program's samplers. |
-| `VITASLOP_DUMP_FUNC` | vitaslop-native/tests/dump_function.rs | - |
 | `VITASLOP_DUMP_GXP_BIN` | vitaslop-runtime/src/host_calls/state_shaders.rs | `VITASLOP_DUMP_GXP_BIN=<dir>`: write the raw `SceGxmProgram` blobs (the whole container - header + parameter table + USSE bytecode) for the bound fragment and vertex programs, named `<type>_<header-addr>.gxp`, deduped by header address. |
 | `VITASLOP_DUMP_IMAGE` | vitaslop-native/tests/retail_boot_probe.rs | - |
-| `VITASLOP_DUMP_IMPORTS` | vitaslop-native/tests/dump_function.rs | - |
-| `VITASLOP_DUMP_IR` | vitaslop-native/tests/homebrew_memcpy.rs | Scratch window well past the code: `[SRC, SRC+WIN)` and `[DST, DST+WIN)`. |
+| `VITASLOP_DUMP_IMPORTS` | vitaslop-native/tests/retail_boot_probe.rs | - |
 | `VITASLOP_DUMP_MAP` | vitaslop-native/tests/retail_boot_probe.rs | - |
 | `VITASLOP_DUMP_MEM` | vitaslop-native/tests/retail_boot_probe.rs | - |
 | `VITASLOP_DUMP_OUT` | vitaslop-native/tests/dump_segment.rs | - |
@@ -125,47 +94,32 @@ during boot.
 | `VITASLOP_DUMP_SLOW_PAIRS` | vitaslop-gxp-shader/tests/corpus.rs | Time each pair a run dumped as a SLOW in-frame translation (`VITASLOP_DUMP_SLOW_PAIRS`: `<key>_vert.gxp` + `<key>_frag.gxp`), one line per pair split by link phase, slowest first. |
 | `VITASLOP_DUMP_STDOUT` | vitaslop-desktop/src/retail.rs | - |
 | `VITASLOP_DUMP_STREAM_BYTES` | vitaslop-runtime/src/host_calls/resolve.rs | `VITASLOP_DUMP_STREAM_BYTES[=<n>]`: with the per-draw dump on, print each vertex stream's raw guest bytes from the window the GATHER reads, and watch every such window for a rewrite. |
-| `VITASLOP_DUMP_STUBS` | vitaslop-native/tests/retail_boot_probe.rs | - |
 | `VITASLOP_DUMP_TEX` | vitaslop-native/tests/retail_boot_probe.rs | - |
 | `VITASLOP_DUMP_TEX_DIR` | vitaslop-runtime/src/host_calls/state_resolve.rs | - |
 | `VITASLOP_DUMP_TEX_MAX_TEXELS` | vitaslop-runtime/src/host_calls/state_resolve.rs | - |
 | `VITASLOP_DUMP_TRIS` | vitaslop-runtime/src/software_rasterizer.rs | - |
 | `VITASLOP_DUMP_VPROG` | vitaslop-runtime/src/host_calls/reflect.rs | Diagnostic (`VITASLOP_DUMP_VPROG`): dump each vertex program's parameter table. |
 | `VITASLOP_DUMP_VUBUF` | vitaslop-runtime/src/host_calls/state_resolve.rs | - |
-| `VITASLOP_DUMP_WASM` | vitaslop-native/tests/transpile_peak.rs | - |
-| `VITASLOP_EAGER_FILES` | vitaslop-desktop/src/retail.rs | Load, decrypt, link, transpile, and instantiate the title in `dir` for live execution over the shared `input` cell (or a playbook run, which owns the pad). |
-| `VITASLOP_EARLY_GRACE_MS` | vitaslop-web/src/lib.rs | `VITASLOP_EARLY_GRACE_MS=<ms>` also waits that long for one to arrive; `-1` is the arm back (served after the present, as before). |
-| `VITASLOP_EARLY_WAIT_ANY` | vitaslop-web/src/lib.rs | `VITASLOP_EARLY_WAIT_ANY=1`: an early completion waits for EVERY in-flight readback of its targets before submitting (the old rule) instead of only for a full slot ring. |
-| `VITASLOP_EXPLICIT_BOUNDS` | vitaslop-native/src/threaded.rs | Off by default on the retail path; `VITASLOP_EXPLICIT_BOUNDS=1` enables explicit bounds. |
-| `VITASLOP_FAST_IMPORT_CURATED` | vitaslop-runtime/src/vita/mod.rs | **DERIVED IS THE DEFAULT**; `VITASLOP_FAST_IMPORT_CURATED=1` is the falsifier that restores the hand-written list. |
+| `VITASLOP_DYNARMIC` | vitaslop-native/src/threaded.rs | Warn when a knob asks for an engine this build does not carry, so a set knob never silently does nothing. |
+| `VITASLOP_EAGER_FILES` | vitaslop-desktop/src/retail.rs | Load, decrypt, link, and stand up the title in `dir` for live execution over the shared `input` cell (or a playbook run, which owns the pad). |
 | `VITASLOP_FIBER_RUNNER_PRIORITY` | vitaslop-runtime/src/host_calls.rs | OFF by default; `VITASLOP_FIBER_RUNNER_PRIORITY=1` turns it on. |
 | `VITASLOP_FIND_WORD` | vitaslop-native/tests/retail_boot_probe.rs | The span `VITASLOP_FIND_WORD` searches: from the image base up through the guest heap. |
-| `VITASLOP_FLAGS_WIDE_C` | vitaslop-transpiler/src/emit.rs | The A/B arm for [`emit_flags_add`]'s carry and overflow forms: `VITASLOP_FLAGS_WIDE_C=1` emits the 64-bit carry, the complement overflow, and the unconditional carry-in add that were there before, so the two lowerings can be interleaved within one build. |
-| `VITASLOP_FLAG_POISON` | vitaslop-transpiler/src/emit.rs | `VITASLOP_FLAG_POISON=0/1` - the FALSIFIER for the flag-liveness pass ([`crate::flags`]). |
 | `VITASLOP_FORCE_READY` | vitaslop-native/tests/retail_boot_probe.rs | - |
 | `VITASLOP_FORCE_READY_V2` | vitaslop-native/tests/retail_boot_probe.rs | - |
-| `VITASLOP_FORCE_RET` | vitaslop-transpiler/src/emit.rs | `VITASLOP_FORCE_RET=<hex addr>:<dec value>[,...]` makes each listed guest function immediately `return value` (value left in the r0 global) as its first action, skipping its body. |
 | `VITASLOP_FRAME_CAPSULE` | vitaslop-runtime/src/capsule.rs | `VITASLOP_FRAME_CAPSULE=<dir>`: write every frame a headless run renders for a SHOT to `<dir>/f<frame>.frame`. |
 | `VITASLOP_FRAME_DIGEST` | vitaslop-desktop/src/retail.rs | The running determinism signature at frame `f`, as the browser prints it: `sigtrace` every `VITASLOP_SIGNATURE_EVERY` frames, and at the one `VITASLOP_FRAME_DIGEST=<frame>[:<draw>]` frame a digest per scene (and that draw's lane hashes and vertex floats), so a cross-engine difference is located to a frame, then a pass, then a draw. |
 | `VITASLOP_FRAME_TOPUP` | vitaslop-runtime/src/host_calls/env.rs | `VITASLOP_FRAME_TOPUP=1`: top the game clock up to a full frame at a display flip. |
-| `VITASLOP_FUEL` | vitaslop-transpiler/src/emit.rs | The fuel interval this build emits with: an explicit [`set_fuel_interval`] if one was made on this thread, else `VITASLOP_FUEL`, else 0 (no fuel). |
 | `VITASLOP_GALLOC_SKEW` | vitaslop-runtime/src/host_calls/arena.rs | Whether `VITASLOP_GALLOC_SKEW` has been applied - see [`GuestArena::galloc`]. |
 | `VITASLOP_GAME_DIR` | vitaslop-ingest/src/lib.rs | Real game bytes are never committed; tests read them from an extracted dump pointed to by `VITASLOP_GAME_DIR` and skip when it is unset or a file is absent, so `cargo test --workspace` stays green without the dump. |
 | `VITASLOP_GAME_PKG` | vitaslop-ingest/src/pipeline.rs | Needs VITASLOP_GAME_PKG + VITASLOP_GAME_WORK; nothing is written into the repo. |
 | `VITASLOP_GAME_WORK` | vitaslop-ingest/src/pipeline.rs | Needs VITASLOP_GAME_PKG + VITASLOP_GAME_WORK; nothing is written into the repo. |
 | `VITASLOP_GAME_ZIP` | vitaslop-ingest/src/lib.rs | - |
-| `VITASLOP_GAP_CAP` | vitaslop-native/tests/retail_boot_probe.rs | - |
 | `VITASLOP_GESTURE_DRAG_SLOP` | vitaslop-runtime/src/vita/gesture.rs | [`DRAG_SLOP`], or `VITASLOP_GESTURE_DRAG_SLOP=<panel units>` to begin a drag only once the primitive has moved that far - the A/B for a title whose taps stop landing while a drag recognizer shares their area. |
 | `VITASLOP_GPU` | vitaslop-native/tests/retail_boot_probe.rs | - |
-| `VITASLOP_GPU_BUDGET` | vitaslop-web/src/lib.rs | >>> THE GPU BUDGET: a present costs the GPU milliseconds the newest timestamp query >>> measured for a frame, and is made only when that much wall time has accrued. |
 | `VITASLOP_GPU_BURN` | vitaslop-gpu/src/gxm/mod.rs | `VITASLOP_GPU_BURN`'s compute work, built on first use - see [`Self::gpu_burn`]. |
 | `VITASLOP_GPU_CHAIN_DIR` | vitaslop-native/src/wgpu_render.rs | `VITASLOP_GPU_CHAIN_DIR=<dir>`: write every offscreen target of the frame just rendered to `<dir>/rtt_<addr>_<w>x<h>.png`. |
-| `VITASLOP_GPU_QUEUE_DEPTH` | vitaslop-web/src/lib.rs | `0` disables the bound entirely (`VITASLOP_GPU_QUEUE_DEPTH=0`), which is the arm that restores the old unbounded behaviour for an A/B. |
-| `VITASLOP_GPU_STALE_OLD` | vitaslop-web/src/lib.rs | `VITASLOP_GPU_STALE_OLD=1`: the stale rule as it was - see the check in `present`. |
 | `VITASLOP_GPU_TIME_ALL` | vitaslop-gpu/src/gpu_state.rs | `VITASLOP_GPU_TIME_ALL=1`: the GPU TIME report lists every pass in frame order, not the costliest five. |
-| `VITASLOP_GUARD_REG` | vitaslop-transpiler/src/emit.rs | When `VITASLOP_GUARD_REG=<n>` (a single ARM register number, e.g. `7`) is set at transpile time, the value of that register is snapshotted into a scratch local immediately before every direct `Call` and indirect `blx`/`bx`, and compared against the register right after the call returns; a mismatch traps (`unreachable`) so the first callee that fails to preserve a callee-saved register (a mislifted push/pop or LDM/STM, or a wrong indirect dispatch) is pinpointed. |
 | `VITASLOP_GUEST_CORES` | vitaslop-runtime/src/host_calls/env.rs | [`GUEST_CORES`], overridable per-run by `VITASLOP_GUEST_CORES` for an A/B. |
-| `VITASLOP_GUEST_PROF` | vitaslop-web/src/smp.rs | `VITASLOP_GUEST_PROF=<from frame>:<frames>` (SMP only): WHICH GUEST CODE each worker runs, measured on the device. |
 | `VITASLOP_GXM` | vitaslop-native/examples/capsule-replay.rs | - |
 | `VITASLOP_GXM_ALPHA_SINGLE` | vitaslop-gpu/src/gpu_state.rs | Whether a guest `SceGxmColorFormat` is a SINGLE-CHANNEL surface that stores the fragment's ALPHA (`U8_A`, `S8_A`: the U8/S8 base with `SWIZZLE1_A`, bit 20). |
 | `VITASLOP_GXM_ARENA_FLOOR_KB` | vitaslop-gpu/src/gpu_state.rs | `VITASLOP_GXM_ARENA_FLOOR_KB=<n>`: the smallest arena buffer the renderer will create. |
@@ -186,7 +140,6 @@ during boot.
 | `VITASLOP_GXM_GUEST_STENCIL` | vitaslop-gpu/src/gpu_state.rs | Whether a scene whose depth-stencil surface FORCE_LOADs a separate STENCIL plane that a fragment program's guest-memory stores wrote loads that plane from the renderer's mirror of the memory, and whether a FORCE_STORE of such a plane writes the mirror back (see `GxmRenderer::load_guest_stencil`). |
 | `VITASLOP_GXM_HOLD_FLIP` | vitaslop-gpu/src/gpu_state.rs | `VITASLOP_GXM_HOLD_FLIP=0` is the old rule. |
 | `VITASLOP_GXM_NO_MULTISAMPLE` | vitaslop-gpu/src/gxm/rtt.rs | A/B instrument: force every pass to ONE sample, whatever the guest asked for. |
-| `VITASLOP_GXM_PVS_BULK_TABLE` | vitaslop-runtime/src/vita/gxm.rs | `VITASLOP_GXM_PVS_BULK_TABLE=1` - restore the VERTEX bind's old WHOLESALE table copy, zeros and all. |
 | `VITASLOP_GXM_RTT_CLEAR_EVERY_FRAME` | vitaslop-gpu/src/gpu_state.rs | `VITASLOP_GXM_RTT_CLEAR_EVERY_FRAME=1` - restore the pre-2026-09-12 behaviour, in which the frame's FIRST pass into an offscreen render target cleared it to transparent black even though earlier frames had rendered into it. |
 | `VITASLOP_GXM_RTT_WRITEBACK` | vitaslop-desktop/src/retail.rs | Empty when the frame drew none (or `VITASLOP_GXM_RTT_WRITEBACK=0`), and when `fresh` is false: a repeat of a frame already presented only re-scales its stage, and its targets were read back the first time. |
 | `VITASLOP_GXM_SHARE_PROGRAMS` | vitaslop-runtime/src/vita/gxm.rs | int sceGxmShaderPatcherCreateFragmentProgram(patcher, programId, outputFormat, multisampleMode, blendInfo, vertexProgram, fragmentProgram)  -- 7 args. |
@@ -213,7 +166,7 @@ during boot.
 | `VITASLOP_GXP_CAPSULE` | vitaslop-runtime/src/capsule.rs | Diagnostic (`VITASLOP_GXP_CAPSULE=<vprog-hash>[,<vprog-hash>]:<dir>[:N]`): write the first `N` (default 1) distinct submissions of each named VERTEX PROGRAM out as capsules. |
 | `VITASLOP_GXP_CAPSULE_MIN_INDICES` | vitaslop-runtime/src/capsule.rs | Diagnostic (`VITASLOP_GXP_CAPSULE_MIN_INDICES=<n>`): only capture draws with at least this many indices. |
 | `VITASLOP_GXP_CAPSULE_SKIP` | vitaslop-runtime/src/capsule.rs | Diagnostic (`VITASLOP_GXP_CAPSULE_SKIP=<n>`): ignore the first `n` matching submissions before capturing anything. |
-| `VITASLOP_GXP_CASES_OUT` | vitaslop-gxp-shader/tests/conformance.rs | ```text VITASLOP_GXP_CASES_OUT=<dir> cargo test -p vitaslop-gxp-shader --test conformance -- --ignored --nocapture node vitaslop-web/e2e/gxpexec.mjs <dir> ``` |
+| `VITASLOP_GXP_CASES_OUT` | vitaslop-gxp-shader/tests/conformance.rs | ```text VITASLOP_GXP_CASES_OUT=<dir> cargo test -p vitaslop-gxp-shader --test conformance -- --ignored --nocapture ``` |
 | `VITASLOP_GXP_CASE_TEX` | vitaslop-gxp-shader/src/wgsl.rs | ON by default; `VITASLOP_GXP_CASE_TEX=const` restores the constant stand-in, which is what every measurement before 2026-09-21c used. |
 | `VITASLOP_GXP_CLAIM_WIDTH` | vitaslop-gxp-shader/src/link.rs | Is the claim WIDTH consistency test in force (`VITASLOP_GXP_CLAIM_WIDTH=0` turns it off)? |
 | `VITASLOP_GXP_CLIP_DUMP_SA` | vitaslop-gpu/src/gxm/clip.rs | - |
@@ -267,7 +220,7 @@ during boot.
 | `VITASLOP_GXP_INPUTS_VERTS` | vitaslop-gpu/src/gxm/inputs.rs | # Why this exists when `VITASLOP_GXP_INPUTS_VERTS` already dumps vertices That dump is deduplicated per distinct INPUT SET, which for a UI pair submitted a thousand times a frame means the element under investigation is almost never the one printed - a trap that cost an hour on a smudged text label ("scanning its output for 'which draw covers this box' silently sees a sample"). |
 | `VITASLOP_GXP_INTERP` | vitaslop-gpu/src/gxm/build_pipeline.rs | - |
 | `VITASLOP_GXP_INT_PAIRS` | vitaslop-gxp-shader/tests/corpus.rs | >>> EVERY CORPUS PAIR, RE-LINKED WITH EVERY ATTRIBUTE DECLARED A PLAIN INTEGER, VALIDATES. |
-| `VITASLOP_GXP_KEEP_MODULES` | vitaslop-gpu/src/gxm/build_pipeline.rs | `VITASLOP_GXP_KEEP_MODULES=1` keeps it, `=0` releases it; unset releases on the browser and keeps on native. |
+| `VITASLOP_GXP_KEEP_MODULES` | vitaslop-gpu/src/gxm/build_pipeline.rs | `VITASLOP_GXP_KEEP_MODULES=1` keeps it, `=0` releases it; unset keeps it: on native, releasing buys nothing (wgpu's pipelines hold their module regardless) and a later pipeline VARIANT of the pair would pay naga's compile again. |
 | `VITASLOP_GXP_KEYCOLOR` | vitaslop-gpu/src/gxm/renderer_warm.rs | Diagnostic (`VITASLOP_GXP_KEYCOLOR`): shade every pair a flat colour derived from its own key, keeping its real geometry, depth and blend. |
 | `VITASLOP_GXP_KEYS` | vitaslop-gpu/src/gxm/gxp_types.rs | Diagnostic (`VITASLOP_GXP_KEYS=<hex>,<hex>`): recompile ONLY these shader-pair keys (the `gxp draw key` value `VITASLOP_GXP_DUMP` prints), letting every other draw fall back. |
 | `VITASLOP_GXP_LIVE` | vitaslop-runtime/src/host_calls/reflect.rs | Whether the GXP->WGSL recompiler capture path is enabled (env `VITASLOP_GXP_LIVE`). |
@@ -335,13 +288,12 @@ during boot.
 | `VITASLOP_GXP_WGSL_DIR` | vitaslop-gxp-shader/tests/corpus.rs | The live renderer can write this with `VITASLOP_GXP_WGSL_DIR`, but that costs a replay to the frame that binds the pair - minutes for a pair only a menu screen reaches. |
 | `VITASLOP_GXP_WGSL_LOG` | vitaslop-gpu/src/gxm/build_pipeline.rs | - |
 | `VITASLOP_GXP_WGSL_OUT` | vitaslop-gxp-shader/tests/corpus.rs | Write ONE linked WGSL module per FRAGMENT blob to `VITASLOP_GXP_WGSL_OUT` - the first vertex in the corpus that links with it, which is enough for any question about the FRAGMENT entry. |
-| `VITASLOP_GXP_WGSL_OVERRIDE_DIR` | vitaslop-gpu/src/gxm/renderer_warm.rs | >>> NATIVE: TRANSLATE AND COMPILE THE PAIRS THE PATCHER NAMED, ON BACKGROUND THREADS, >>> WHILE THE TITLE IS STILL LOADING - so the frame that first draws them finds both. |
-| `VITASLOP_GXP_WGSL_OVERRIDE_TEXT` | vitaslop-gpu/src/gxm/renderer_warm.rs | >>> NATIVE: TRANSLATE AND COMPILE THE PAIRS THE PATCHER NAMED, ON BACKGROUND THREADS, >>> WHILE THE TITLE IS STILL LOADING - so the frame that first draws them finds both. |
+| `VITASLOP_GXP_WGSL_OVERRIDE_DIR` | vitaslop-gpu/src/gxm/renderer_warm.rs | >>> TRANSLATE AND COMPILE THE PAIRS THE PATCHER NAMED, ON BACKGROUND THREADS, >>> WHILE THE TITLE IS STILL LOADING - so the frame that first draws them finds both. |
+| `VITASLOP_GXP_WGSL_OVERRIDE_TEXT` | vitaslop-gpu/src/gxm/renderer_warm.rs | >>> TRANSLATE AND COMPILE THE PAIRS THE PATCHER NAMED, ON BACKGROUND THREADS, >>> WHILE THE TITLE IS STILL LOADING - so the frame that first draws them finds both. |
 | `VITASLOP_GXP_YFLIP` | vitaslop-gpu/src/gxm/gxp_types.rs | Flip clip Y (`VITASLOP_GXP_YFLIP`, default off). |
 | `VITASLOP_GXP_ZFIX` | vitaslop-runtime/src/software_rasterizer.rs | `RenderScene::depth_min`/`depth_scale` are read by exactly two things: the FIXED-FUNCTION MVP pipeline, and the recompiled path under `VITASLOP_GXP_ZFIX=range`. |
 | `VITASLOP_HB_CMP` | vitaslop-native/tests/homebrew_qsort.rs | Block trace for one run: set `VITASLOP_TRACE_BLOCKS=<lo>-<hi>` (emit-time) and `VITASLOP_HB_N=<n>`; every block entry prints the register file. |
 | `VITASLOP_HB_CMP_BIT` | vitaslop-native/tests/homebrew_qsort.rs | - |
-| `VITASLOP_HB_DUMP` | vitaslop-native/tests/homebrew_qsort.rs | - |
 | `VITASLOP_HB_IMAGE` | vitaslop-native/tests/homebrew_qsort.rs | A VM over the whole image (the routines read past string ends in aligned words, so the image, not a slice, is the code), with the routine at `func` as the entry. |
 | `VITASLOP_HB_N` | vitaslop-native/tests/homebrew_qsort.rs | Block trace for one run: set `VITASLOP_TRACE_BLOCKS=<lo>-<hi>` (emit-time) and `VITASLOP_HB_N=<n>`; every block entry prints the register file. |
 | `VITASLOP_HB_QSORT` | vitaslop-native/tests/homebrew_qsort.rs | Block trace for one run: set `VITASLOP_TRACE_BLOCKS=<lo>-<hi>` (emit-time) and `VITASLOP_HB_N=<n>`; every block entry prints the register file. |
@@ -354,10 +306,8 @@ during boot.
 | `VITASLOP_HEADLESS_SHOT_FROM` | vitaslop-desktop/src/retail.rs | - `VITASLOP_HEADLESS_SHOT_FROM` / `VITASLOP_HEADLESS_SHOT_TO` - restrict those shots to an inclusive frame window (default: the whole run). |
 | `VITASLOP_HEADLESS_SHOT_TO` | vitaslop-desktop/src/retail.rs | - `VITASLOP_HEADLESS_SHOT_FROM` / `VITASLOP_HEADLESS_SHOT_TO` - restrict those shots to an inclusive frame window (default: the whole run). |
 | `VITASLOP_HEADLESS_TIMING` | vitaslop-desktop/src/retail.rs | - `VITASLOP_HEADLESS_TIMING` - report per-frame GUEST cost (the emulated CPU work behind one display flip) and the GPU cost of rendering the final captured scene. |
-| `VITASLOP_HEAP_BIG_GROW` | vitaslop-platform/src/heap.rs | New blocks come from this heap from the first allocation ([`route_all_allocations`]; `VITASLOP_HEAP_BIG_GROW=0` is the arm back to std's). |
-| `VITASLOP_HEAP_OWNERS` | vitaslop-platform/src/heap.rs | # The OWNER ledger (`VITASLOP_HEAP_OWNERS=<min KB>`, both engines)  The backtrace ledger above cannot run in the browser - there is no backtrace there - and the browser is where the heap decides whether a title runs at all. |
+| `VITASLOP_HEAP_OWNERS` | vitaslop-platform/src/heap.rs | # The OWNER ledger (`VITASLOP_HEAP_OWNERS=<min KB>`, both engines)  The backtrace ledger above needs a backtrace, which a shipped app may not give. |
 | `VITASLOP_HEAP_TRACE` | vitaslop-platform/src/heap.rs | # The large-allocation ledger (`VITASLOP_HEAP_TRACE=<min MB>`, native only)  The two counters say HOW MUCH is held and never WHO holds it, and a renderer whose named caches add up to 200 MB under a 2,400 MB live figure has 2,200 MB of holders nobody can name from a cache line. |
-| `VITASLOP_HITCH_AT` | vitaslop-web/src/lib.rs | - |
 | `VITASLOP_HOLD_BUTTONS` | vitaslop-native/tests/retail_boot_probe.rs | A minimal host world: a monotonic clock advancing one 60Hz tick per poll, no input, deterministic zero randomness. |
 | `VITASLOP_HOLD_FROM` | vitaslop-native/tests/retail_boot_probe.rs | A minimal host world: a monotonic clock advancing one 60Hz tick per poll, no input, deterministic zero randomness. |
 | `VITASLOP_HOLD_MEM` | vitaslop-native/tests/retail_boot_probe.rs | - |
@@ -370,11 +320,10 @@ during boot.
 | `VITASLOP_INSTANCED_MEMO` | vitaslop-runtime/src/host_calls/snapshot_cache.rs | `VITASLOP_INSTANCED_MEMO=0` - the negative control for the instanced expansion memo, which re-reads and re-expands every frame the way it did before. |
 | `VITASLOP_IO_BANDWIDTH_KIBPS` | vitaslop-runtime/src/vita/iofilemgr.rs | Modelled sequential read bandwidth, in KiB per second (`VITASLOP_IO_BANDWIDTH_KIBPS`; `0` disables the model entirely). |
 | `VITASLOP_IO_JOURNAL_FULL` | vitaslop-runtime/src/host_calls/files.rs | `VITASLOP_IO_JOURNAL_FULL=1`: every read also carries a hash of ALL its bytes. |
-| `VITASLOP_IO_PARK_THRESHOLD_US` | vitaslop-runtime/src/vita/iofilemgr.rs | Every knob below (`VITASLOP_IO_BANDWIDTH_KIBPS`, `VITASLOP_IO_REQUEST_US`, `VITASLOP_IO_PARK_THRESHOLD_US`) used to read `std::env::var` directly, which on wasm32 always returns nothing - so the whole storage model was UNCONFIGURABLE on the one engine where its cost was ever observed, and an A/B against it silently ran a single arm [[vitaslop-a-verdict-over-a-broken-key-is-void]]. |
+| `VITASLOP_IO_PARK_THRESHOLD_US` | vitaslop-runtime/src/vita/iofilemgr.rs | Every knob below (`VITASLOP_IO_BANDWIDTH_KIBPS`, `VITASLOP_IO_REQUEST_US`, `VITASLOP_IO_PARK_THRESHOLD_US`) used to read `std::env::var` directly, which a host embedder supplying knobs through its own table cannot set - so the whole storage model was UNCONFIGURABLE there, and an A/B against it silently ran a single arm [[vitaslop-a-verdict-over-a-broken-key-is-void]]. |
 | `VITASLOP_IO_REQUEST_US` | vitaslop-runtime/src/vita/iofilemgr.rs | Fixed per-request cost in microseconds (`VITASLOP_IO_REQUEST_US`): the command round-trip a read pays whatever its size, so a stream of small reads is not free either. |
 | `VITASLOP_IO_WALL_FLOOR` | vitaslop-runtime/src/host_calls/snapshot_cache.rs | `VITASLOP_IO_WALL_FLOOR` (default on): the wall-clock floor that advances the game clock advances the storage clock too - see `VitaState::wall_floor_tick`. |
 | `VITASLOP_JPEG_BENCH` | vitaslop-runtime/src/vita/jpeg.rs | `VITASLOP_JPEG_BENCH=<path to a .jpg>` selects the image. |
-| `VITASLOP_JS_PROFILE` | vitaslop-web/src/lib.rs | See `VITASLOP_JS_PROFILE`. |
 | `VITASLOP_LATE_RETIRE_SUPERSEDED` | vitaslop-runtime/src/capture.rs | `VITASLOP_LATE_RETIRE_SUPERSEDED=0`: the arm back for [`Capture::retire_oldest_untaken_frame`] - retire every resolved scene of an old untaken frame and keep every pending one. |
 | `VITASLOP_LINK_NO_BODY_MEMO` | vitaslop-gxp-shader/src/link.rs | A stage body's WGSL text, emitted once per distinct program blob: the text is a function of the program alone, and a title links each program into many pairs (22% of a link was this emission, repeated for every pair). |
 | `VITASLOP_LINK_NO_MEMO` | vitaslop-gxp-shader/src/link.rs | >>> A TRANSLATION IS A FUNCTION OF ITS INPUTS, SO IT IS DONE ONCE AND AHEAD WHEN IT CAN BE. |
@@ -383,16 +332,16 @@ during boot.
 | `VITASLOP_LINK_OLD_PARSE` | vitaslop-gxp-shader/src/link.rs | Split `line` into the store it performs, if it is one of the recognised shapes, and the right-hand text that store did not account for. |
 | `VITASLOP_LINK_OLD_REWRITE` | vitaslop-gxp-shader/src/link.rs | [`rewrite_half_line`] appended to `out` - and a line with nothing to rewrite (no kept store, no half read at all) appended AS IS, with no allocation: most lines of a module. |
 | `VITASLOP_LINK_OLD_STRAY` | vitaslop-gxp-shader/src/link.rs | Every bank subscript in `text`: `Ok` names a register, `Err` a bank subscripted by something that is not a literal and therefore reaches anywhere in it. |
-| `VITASLOP_LINK_PROFILE` | vitaslop-gxp-shader/src/link.rs | `VITASLOP_LINK_PROFILE=1` (native only): cumulative microseconds per link phase - `[recompile both, interface+plans, emit bodies, assemble module, post-passes]`. |
+| `VITASLOP_LINK_PROFILE` | vitaslop-gxp-shader/src/link.rs | `VITASLOP_LINK_PROFILE=1`: cumulative microseconds per link phase - `[recompile both, interface+plans, emit bodies, assemble module, post-passes]`. |
 | `VITASLOP_LINK_VAR_ADDEND` | vitaslop-runtime/src/link.rs | `VITASLOP_LINK_VAR_ADDEND=0` drops it, as the linker did before 2026-09-28: an A/B arm. |
-| `VITASLOP_LOG` | vitaslop-web/src/logging.rs | Call AFTER the page's knobs are applied, so `VITASLOP_LOG` is visible. |
-| `VITASLOP_MAIN_EXEC` | vitaslop-web/src/lib.rs | The title's modules with the executable a `sceAppMgrLoadExec` named in the main executable's place, when this run is that exec's process (`VITASLOP_MAIN_EXEC`, set by the page that rebooted the emulator for it). |
+| `VITASLOP_LOG` | vitaslop-desktop/src/log.rs | Not a startup constant: the shell applies a title's knobs when the title starts, so a `VITASLOP_LOG` typed into the advanced settings box has not been set yet when the subscriber is installed. |
+| `VITASLOP_MAIN_EXEC` | vitaslop-native/tests/dump_segment.rs | - |
 | `VITASLOP_MAX_FRAMES` | vitaslop-native/tests/retail_boot_probe.rs | - |
 | `VITASLOP_MAX_ROUNDS` | vitaslop-native/tests/retail_boot_probe.rs | - |
 | `VITASLOP_MEM_CHANGE_WATCH` | vitaslop-runtime/src/host_calls/state_mem_windows.rs | `VITASLOP_MEM_CHANGE_WATCH=<hex addr>:<bytes>[,...]`: at every scene end, report each range whose bytes differ from the last look - the frame and the new head bytes. |
 | `VITASLOP_MEM_DUMP` | vitaslop-runtime/src/host_calls/state_mem_windows.rs | `VITASLOP_MEM_DUMP=<hex addr>:<bytes>[,...]`: write those guest byte ranges to `mem-<addr>.bin` in the working directory, once, at the first END SCENE or window-bearing draw of the display frame named by `VITASLOP_MEM_DUMP_AT` (or immediately if that is unset). |
 | `VITASLOP_MEM_DUMP_AT` | vitaslop-runtime/src/host_calls/state_mem_windows.rs | `VITASLOP_MEM_DUMP=<hex addr>:<bytes>[,...]`: write those guest byte ranges to `mem-<addr>.bin` in the working directory, once, at the first END SCENE or window-bearing draw of the display frame named by `VITASLOP_MEM_DUMP_AT` (or immediately if that is unset). |
-| `VITASLOP_MEM_FIND` | vitaslop-web/src/lib.rs | TEMPORARY TELEMETRY (`VITASLOP_MEM_FIND=<frame>:<hex bytes>[,<hex bytes>...]`): at the first guest frame at or after `<frame>`, scan the whole guest memory for each byte pattern and name up to 24 addresses holding it, with the 16 bytes around each. |
+| `VITASLOP_MEM_FIND` | vitaslop-runtime/src/host_calls/state_mem_windows.rs | The browser has its own (`VITASLOP_MEM_FIND`); this is the desktop's. |
 | `VITASLOP_MEM_SCAN` | vitaslop-runtime/src/host_calls/state_mem_windows.rs | `VITASLOP_MEM_SCAN=<frame>:<hex word>[,<hex word>...]`: at the first scene end at or after `frame`, list every 4-aligned guest address holding each word (64 at most each). |
 | `VITASLOP_MEM_WINDOW_FROM_TARGET` | vitaslop-platform/src/gpu.rs | `VITASLOP_MEM_WINDOW_FROM_TARGET=0`: the arm back to a shader memory window that reads the guest's bytes even where this frame rendered a 64-bit target - see `GxmRenderer::fill_windows_from_raw_targets`. |
 | `VITASLOP_MEM_WINDOW_SKIP_COVERED` | vitaslop-platform/src/gpu.rs | `VITASLOP_MEM_WINDOW_SKIP_COVERED=0`: the arm back to reading, copying and uploading every byte of a memory window the GPU then fills from a raw target (see [`raw_window_fill_cover`]). |
@@ -409,7 +358,6 @@ during boot.
 | `VITASLOP_MP4_READ_AHEAD_MS` | vitaslop-runtime/src/vita/video.rs | [`READ_AHEAD_US`], or `VITASLOP_MP4_READ_AHEAD_MS` - the arm for a player that keeps its own clock and wants a deeper prebuffer than two frames. |
 | `VITASLOP_MP4_UNITS` | vitaslop-runtime/src/vita/video.rs | `VITASLOP_MP4_UNITS=none`: never return an access unit. |
 | `VITASLOP_NAME` | vitaslop-desktop/src/shell.rs | - |
-| `VITASLOP_NEON_CACHE` | vitaslop-transpiler/src/emit.rs | ON by default; `VITASLOP_NEON_CACHE=0` is the A/B arm that restores the per-operand gather and scatter, and the arm the execution test compares against. |
 | `VITASLOP_NGS_BLOCK_STATE` | vitaslop-runtime/src/vita/ngs.rs | SceInt32 sceNgsVoiceSetParamsBlock(SceNgsHVoice voice, const SceNgsModuleParamHeader *pParamData, SceUInt32 uSize, SceInt32 *pnErrorCount)  Apply a whole block of module parameters in one call - the batch form of lock / write / [`voice_unlock_params`], and the form this title's music path uses. |
 | `VITASLOP_NGS_CB_SYNC` | vitaslop-runtime/src/vita/audio.rs | Whether `sceAudioOutOutput` runs the NGS callbacks its mix raised on its own thread before returning (the device's order) - see [`out_output`]. |
 | `VITASLOP_NGS_VOICE_HANDLE_MEMO` | vitaslop-runtime/src/vita/ngs.rs | SceInt32 sceNgsSystemRelease(SceNgsHSynSystem system): every rack goes with the system, so every voice stops - see [`rack_release`]. |
@@ -417,46 +365,23 @@ during boot.
 | `VITASLOP_NGS_VOICE_RAW` | vitaslop-runtime/src/vita/at9.rs | `VITASLOP_NGS_VOICE_RAW=<base>`: every voice's decoded grain, BEFORE any gain, appended to `<base>.<handle>.<channels>ch.raw` as s16le at the port rate, plus one line per voice per grain in `<base>.csv` - `grain,voice,rms,gain` - so a voice's loudness can be read against TIME (the raw files hold only the grains it played). |
 | `VITASLOP_NGS_ZERO_LEVEL` | vitaslop-runtime/src/vita/at9.rs | A level of exactly 0.0 is a field the title never wrote, so unity stands (`VITASLOP_NGS_ZERO_LEVEL=silent` restores taking it literally). |
 | `VITASLOP_NID_DIGEST` | vitaslop-runtime/src/host_calls/env.rs | Inert (and untouched) unless `VITASLOP_NID_DIGEST` asked for it. |
-| `VITASLOP_NONLOCAL_RETURNS` | vitaslop-transpiler/src/emit.rs | A few operators per call; `VITASLOP_NONLOCAL_RETURNS=0` is the arm without them. |
 | `VITASLOP_NO_BC` | vitaslop-runtime/src/software_rasterizer.rs | It matters most on the device that needs it most: a phone GPU with no BC support decodes every compressed guest texture on the CPU [[vitaslop-phone-gpu-has-no-bc]], and MEASURED on a retail golf title under that rig (`VITASLOP_NO_BC=1`) the BC families are **95.9 MB of the run's 270.5 MB of texture decode**. |
-| `VITASLOP_NO_FAST_IMPORT` | vitaslop-runtime/src/vita/mod.rs | # The A/B arms, and why the DEFAULT is still the old list Three points from ONE build, chosen at run time: - `VITASLOP_NO_FAST_IMPORT=1` - nothing is fast, every call takes the suspending trap; - the default - the hand-written 22 ([`CURATED_FAST_NIDS`]), i.e. today's behaviour; - `VITASLOP_FAST_IMPORT_CURATED=1` - the old hand-written 22 (the falsifier; derived is now the default). |
-| `VITASLOP_NO_INLINE_CLIB` | vitaslop-runtime/src/vita/mod.rs | `VITASLOP_NO_INLINE_CLIB`: route `sceClibMemcpy`, `sceClibMemset` and `sceClibMemcmp` through the host, leaving every other inline form on. |
-| `VITASLOP_NO_INLINE_DELAY` | vitaslop-runtime/src/vita/mod.rs | `VITASLOP_NO_INLINE_DELAY`: route every `sceKernelDelayThread` through the host, leaving every other inline form on. |
-| `VITASLOP_NO_INLINE_IMPORTS` | vitaslop-runtime/src/vita/mod.rs | `VITASLOP_NO_INLINE_IMPORTS`: route every host call through the host, even the ones the transpiler could emit inline. |
-| `VITASLOP_NO_INLINE_LWMUTEX` | vitaslop-runtime/src/vita/mod.rs | `VITASLOP_NO_INLINE_LWMUTEX`: route the lightweight-mutex lock and unlock through the host, leaving every other inline form on. |
-| `VITASLOP_NO_INLINE_MUTEX` | vitaslop-runtime/src/vita/mod.rs | `VITASLOP_NO_INLINE_MUTEX`: route `sceKernelLockMutex`/`sceKernelUnlockMutex` through the host, leaving every other inline form on. |
-| `VITASLOP_NO_INLINE_RESERVE` | vitaslop-runtime/src/vita/mod.rs | `VITASLOP_NO_INLINE_RESERVE`: route `sceGxmReserve{Vertex,Fragment}DefaultUniformBuffer` through the host, leaving every other inline form on. |
-| `VITASLOP_NO_INLINE_STUBS` | vitaslop-runtime/src/vita/mod.rs | `VITASLOP_NO_INLINE_STUBS`: route the constant-return stubs through the host, leaving every other inline form on. |
-| `VITASLOP_NO_INLINE_TEXTURE` | vitaslop-runtime/src/vita/mod.rs | `VITASLOP_NO_INLINE_TEXTURE`: route `sceGxmSetFragmentTexture` through the host, leaving every other inline form on. |
-| `VITASLOP_NO_INLINE_UNIFORM_DATA` | vitaslop-runtime/src/vita/mod.rs | `VITASLOP_NO_INLINE_UNIFORM_DATA`: route `sceGxmSetUniformDataF` through the host, leaving every other inline form on. |
 | `VITASLOP_NO_NGS_MIX` | vitaslop-runtime/src/vita/audio.rs | `VITASLOP_NO_NGS_MIX`: skip the NGS decode-and-mix entirely, leaving the guest's output buffer as it found it (silent). |
-| `VITASLOP_OUTPUT_SIZE` | vitaslop-web/src/lib.rs | - |
-| `VITASLOP_PACE_FLOOR_FREE` | vitaslop-web/src/lib.rs | Whether the live loop leaves the wall floor's clock gain out of a frame's charge - see the charge in `run_live`. |
-| `VITASLOP_PACE_REFUND` | vitaslop-web/src/lib.rs | Whether the pacing loop refunds the one-period floor it charged short frames out of later long ones - see the charge in `run_live`. |
 | `VITASLOP_PACKED_CACHE_MB` | vitaslop-gpu/src/gxm/caches.rs | `VITASLOP_PACKED_CACHE_MB` sets it; `=0` removes the byte bound entirely, which is the arm back to the entry cap alone. |
-| `VITASLOP_PARALLEL_PIPELINES` | vitaslop-gpu/src/gpu_state.rs | Native: a frame's new pipelines are built on several threads ahead of the encode - see `GxmRenderer::prebuild_pipelines`. |
+| `VITASLOP_PARALLEL_PIPELINES` | vitaslop-gpu/src/gpu_state.rs | A frame's new pipelines are built on several threads ahead of the encode - see `GxmRenderer::prebuild_pipelines`. |
 | `VITASLOP_PATCH_STUBS` | vitaslop-native/tests/retail_boot_probe.rs | - |
 | `VITASLOP_PAUSE_ON_BLUR` | vitaslop-desktop/src/retail.rs | Run the retail title in `dir` in a live window until the window closes or the guest exits. |
 | `VITASLOP_PEEK` | vitaslop-desktop/src/retail.rs | `VITASLOP_PEEK=<hex addr>[/<dec off>]*:<len>[,...]`: hex-dump guest memory at the END of a headless run, as words with their addresses. |
 | `VITASLOP_PERF` | vitaslop-native/src/perf.rs | Is perf accounting on (`VITASLOP_PERF` set)? |
-| `VITASLOP_PERF_CONSOLE` | vitaslop-web/src/lib.rs | Whether the per-window performance report is also written to the browser CONSOLE (`VITASLOP_PERF_CONSOLE`). |
 | `VITASLOP_PERF_FROM` | vitaslop-desktop/src/retail.rs | `VITASLOP_PERF_FROM=<frame>`: reset the profilers when the guest reaches this frame, so the exit report covers gameplay and not the boot. |
-| `VITASLOP_PIPELINE_DEFER` | vitaslop-web/src/lib.rs | `VITASLOP_PIPELINE_DEFER=0`: the arm back - a present waits for every pipeline still compiling instead of being declined. |
-| `VITASLOP_PIPELINE_DEFER_MAX_MS` | vitaslop-web/src/lib.rs | `VITASLOP_PIPELINE_DEFER_MAX_MS`: overrides [`PIPE_DEFER_MAX_MS_DEFAULT`]. |
 | `VITASLOP_PIPE_LOG` | vitaslop-gpu/src/gxm/gxp_types.rs | `VITASLOP_PIPE_LOG=1`: one status line per pipeline built - the frame, the pair, and the baked state it was built under (format, samples, cull, vertex layout, raster = depth, stencil, blend). |
 | `VITASLOP_PIXEL_TRACE` | vitaslop-runtime/src/software_rasterizer.rs | Draw one scene onto an EXISTING framebuffer and depth buffer, composing with whatever is already there. |
 | `VITASLOP_PKG` | vitaslop-ingest/src/stream.rs | A pkg's item table, read over a source that only ever hands out RANGES (`VITASLOP_PKG=<file>`): every item name resolves, and the names come out of the one batched read the same as they do one at a time. |
 | `VITASLOP_POISON_UNRESOLVED_VARS` | vitaslop-runtime/src/link.rs | - |
 | `VITASLOP_POKE` | vitaslop-native/tests/retail_boot_probe.rs | - |
-| `VITASLOP_POLL_ADDR` | vitaslop-native/src/threaded.rs | Guest address to sample after each host call, from `VITASLOP_POLL_ADDR` (hex). |
 | `VITASLOP_POOL_SMALL_BUFFERS` | vitaslop-gpu/src/gxm/buffers.rs | A buffer of exactly this size and usage, if one is waiting. |
 | `VITASLOP_PREPARE_SPLIT` | vitaslop-gpu/src/gxm/prepare.rs | `VITASLOP_PREPARE_SPLIT=1` asks for them. |
 | `VITASLOP_PREPOKE` | vitaslop-native/tests/retail_boot_probe.rs | - |
-| `VITASLOP_PRESENT_LOG` | vitaslop-web/src/lib.rs | Render one freshly-executed FRAME - every scene the guest submitted between flips, in order - to the canvas through the general renderer. |
-| `VITASLOP_PRESENT_PROBE` | vitaslop-web/src/lib.rs | Reads back WHAT WE PRESENTED, when `VITASLOP_PRESENT_PROBE` asks for it. |
-| `VITASLOP_PRESENT_SHOT` | vitaslop-web/src/lib.rs | If a mapped read is ready, describe it and release the buffer. |
-| `VITASLOP_PROMOTE_POISON` | vitaslop-transpiler/src/emit.rs | `VITASLOP_PROMOTE_POISON=<n>` - the FALSIFIER for register promotion. |
-| `VITASLOP_PROMOTE_REGS` | vitaslop-transpiler/src/emit.rs | `VITASLOP_PROMOTE_REGS=1` - hold the ARM register file in wasm LOCALS along each straight-line run instead of reading and writing its globals every time. |
 | `VITASLOP_PSARC` | vitaslop-runtime/src/psarc.rs | Read a REAL archive: `VITASLOP_PSARC=<path to a .psarc>`, optionally `VITASLOP_PSARC_FILE=<a path inside it>` to dump the head of one entry. |
 | `VITASLOP_PSARC_FILE` | vitaslop-runtime/src/psarc.rs | Read a REAL archive: `VITASLOP_PSARC=<path to a .psarc>`, optionally `VITASLOP_PSARC_FILE=<a path inside it>` to dump the head of one entry. |
 | `VITASLOP_PVRTC_DECODE` | vitaslop-runtime/src/software_rasterizer.rs | # Why the slow path is kept reachable `VITASLOP_PVRTC_DECODE=per-texel` forces every PVRTC texture through [`crate::pvrtc::texel`], the oracle the whole-image pass was written against. |
@@ -465,13 +390,6 @@ during boot.
 | `VITASLOP_RAW_WORD_VIEW` | vitaslop-gpu/src/gpu_state.rs | Whether a sampler reading one 32-bit word of a raw 64-bit surface as a double-width texture is bound to that word view (see the pass encoder). |
 | `VITASLOP_REACH_MEMO` | vitaslop-gxp-shader/src/reach.rs | `VITASLOP_REACH_MEMO=0` walks the program for every draw, the arm back from the answer memo in [`per_draw_extents`]. |
 | `VITASLOP_REGION_CLIP_SCENE` | vitaslop-runtime/src/vita/gxm.rs | - |
-| `VITASLOP_REGTRACE` | vitaslop-native/src/threaded.rs | `VITASLOP_REGTRACE=<lo>-<hi>:<path>` - append the reg+flag file per block entry in `[lo,hi]` (starting once the snapshot has fired, or immediately if none is configured). |
-| `VITASLOP_REGTRACE_MAX` | vitaslop-native/src/threaded.rs | `VITASLOP_REGTRACE_MAX=<n>` caps the register trace at `n` lines (0 = unbounded). |
-| `VITASLOP_REGTRACE_VFP` | vitaslop-native/src/threaded.rs | Append one `pc r0..r15 n z c v [mADDR=VAL...] tTHID` line (all hex, flags 0/1) to the register trace. |
-| `VITASLOP_REGTRACE_WATCH` | vitaslop-native/src/threaded.rs | `VITASLOP_REGTRACE_WATCH=<hex guest addr>[,<hex guest addr>...]` - append the WORD AT each address to every register-trace line, as extra `mNNNNNNNN=VVVVVVVV` fields. |
-| `VITASLOP_REPLAY_BGRA` | vitaslop-web/src/frame_replay.rs | - |
-| `VITASLOP_REPLAY_EARLY` | vitaslop-web/src/frame_replay.rs | - |
-| `VITASLOP_REPLAY_TARGET` | vitaslop-web/src/frame_replay.rs | - |
 | `VITASLOP_RESIDENT_COMPACT_EARLY` | vitaslop-gpu/src/gpu_state.rs | The 2026-09-28 memory bounds, each with its arm back (`=0`): `VITASLOP_SUBRECT_POOL` (reuse sub-rectangle copy textures), `VITASLOP_RESIDENT_COMPACT_EARLY` (compact a resident heap below its budget instead of doubling), `VITASLOP_ARENA_TRIM` (drop idle trailing pass arenas), `VITASLOP_STAGING_TRIM` (destroy surplus free staging chunks). |
 | `VITASLOP_RESIDENT_GEOM` | vitaslop-gpu/src/gxm/gxp_types.rs | `VITASLOP_RESIDENT_GEOM=0` is the A/B arm. |
 | `VITASLOP_RESIDENT_GEOM_MB` | vitaslop-gpu/src/gxm/gxp_types.rs | The byte budget for each of the two heaps (`VITASLOP_RESIDENT_GEOM_MB`, per heap). |
@@ -481,7 +399,6 @@ during boot.
 | `VITASLOP_RTT_BG_CACHE` | vitaslop-gpu/src/gpu_state.rs | `VITASLOP_RTT_BG_CACHE=0` restores the OLD behaviour: a sampler bind group naming a render target is rebuilt every frame instead of being keyed by `rtt_epoch`. |
 | `VITASLOP_RTT_CLEAR_PROBE` | vitaslop-gpu/src/gxm/renderer_chain.rs | - |
 | `VITASLOP_RTT_GAMMA_BY_TEXTURE` | vitaslop-gpu/src/gpu_state.rs | Whether a sampler over a GAMMA-CORRECT render target decodes by the TEXTURE's own gamma mode (the default) rather than always - see the `Bind::RenderedLinear` arm of `make_sampler_bg`. |
-| `VITASLOP_RTT_GRID_FRAMES` | vitaslop-web/src/browser_sched.rs | - |
 | `VITASLOP_RTT_PROBE_FIND` | vitaslop-runtime/src/rtt_writeback.rs | TEMPORARY TELEMETRY (`VITASLOP_RTT_PROBE_FIND=<rrggbb>[+<rrggbb>...]`): name every written-back target that CONTAINS one of those colours - with the first pixel found, how many match, and the frame. |
 | `VITASLOP_RTT_PROBE_LOG` | vitaslop-runtime/src/rtt_writeback.rs | TEMPORARY TELEMETRY (`VITASLOP_RTT_PROBE_LOG=1`): print every written-back target's texel(24,1) EVERY frame, not once. |
 | `VITASLOP_RTT_SELF_WINDOW` | vitaslop-gpu/src/gpu_state.rs | `VITASLOP_RTT_SELF_WINDOW=0` is the arm back for a draw sampling a window of the target its own pass is writing - see the self-window block in `encode_chain`. |
@@ -490,10 +407,7 @@ during boot.
 | `VITASLOP_RTT_SUBRECT` | vitaslop-gpu/src/gpu_state.rs | Whether a sampler naming a SUB-RECTANGLE of a rendered target (an interior address with the target's own pitch) gets that window rather than the whole target - see `encode_pass`. |
 | `VITASLOP_RTT_SUBRECT_HELD` | vitaslop-gpu/src/gpu_state.rs | Whether the sub-rectangle rule also covers a texture at a target's BASE address that is smaller than the target, and a target held from an EARLIER frame - see `encode_pass`. |
 | `VITASLOP_RTT_SUBRECT_HELD_INTERIOR` | vitaslop-conformance-harness/tests/vita_gxmconf_real.rs | The INTERIOR window of a held target is checked only with `VITASLOP_RTT_SUBRECT_HELD_INTERIOR=1` - off by default, see `subrect_held_interior`. |
-| `VITASLOP_RTT_WRITEBACK_DELAY_MS` | vitaslop-web/src/lib.rs | `VITASLOP_RTT_WRITEBACK_DELAY_MS`: a copy is not handed over, and its slot stays mapped, until this long after it was CAPTURED - the desktop rig for a device whose GPU runs hundreds of milliseconds behind (the phone's baseball title read ~400 ms), so the ring's pressure and the probe's staleness can be measured here. |
 | `VITASLOP_RTT_WRITEBACK_FLOAT` | vitaslop-runtime/src/rtt_writeback.rs | The guest's bytes per pixel for a colour format this writeback can produce, or `None` for one it cannot. |
-| `VITASLOP_RTT_WRITEBACK_MAX_AGE_MS` | vitaslop-web/src/lib.rs | >>> THE WRITEBACK AGE BOUND: a present DECLINES while the oldest render-target copy still in flight is older than this many ms (`VITASLOP_RTT_WRITEBACK_MAX_AGE_MS`, DEFAULT 0 = OFF - an arm for the phone, see the last paragraph). |
-| `VITASLOP_RTT_WRITEBACK_SYNC_MS` | vitaslop-web/src/lib.rs | - |
 | `VITASLOP_SAMPLER_NARROW` | vitaslop-runtime/src/host_calls/snapshot_cache.rs | Whether a draw decodes only the texture units its fragment program DECLARES - see [`ProgramReflection::sampler_units`]. |
 | `VITASLOP_SCAN_WORD` | vitaslop-native/tests/retail_boot_probe.rs | - |
 | `VITASLOP_SCENE_LIMIT` | vitaslop-native/tests/retail_boot_probe.rs | - |
@@ -507,36 +421,17 @@ during boot.
 | `VITASLOP_SHELL_SHOT` | vitaslop-desktop/src/shell.rs | `VITASLOP_SHELL_SHOT=<png>` (+ `VITASLOP_SHELL_SCREEN=library/settings/settings:<ID>/import/ import:<tab>/import-pick:<pkg>/<work.bin>/import-go:<pkg>/<licence> (the package tab's Import) or import-go:<path>[/<path>...] (a drop)/diagnostics/about/capture/ title:<ID>/play:<ID>/menu:<ID>`): open that screen - or PLAY that title through the library's own Play path, loading screen and LoadExec included (`menu:` also opens the in-game menu once the title has run `VITASLOP_SHELL_MENU_AT` frames, default 120) - write the window as it SHOWS it after `VITASLOP_SHELL_SHOT_AT` redraws (default 40: egui lays out over a couple of passes, an icon loads in one; for `play:` the count starts when the title runs, for `menu:` when the menu opens), and exit. |
 | `VITASLOP_SHELL_SHOT_AT` | vitaslop-desktop/src/shell.rs | `VITASLOP_SHELL_SHOT=<png>` (+ `VITASLOP_SHELL_SCREEN=library/settings/settings:<ID>/import/ import:<tab>/import-pick:<pkg>/<work.bin>/import-go:<pkg>/<licence> (the package tab's Import) or import-go:<path>[/<path>...] (a drop)/diagnostics/about/capture/ title:<ID>/play:<ID>/menu:<ID>`): open that screen - or PLAY that title through the library's own Play path, loading screen and LoadExec included (`menu:` also opens the in-game menu once the title has run `VITASLOP_SHELL_MENU_AT` frames, default 120) - write the window as it SHOWS it after `VITASLOP_SHELL_SHOT_AT` redraws (default 40: egui lays out over a couple of passes, an icon loads in one; for `play:` the count starts when the title runs, for `menu:` when the menu opens), and exit. |
 | `VITASLOP_SHOT_DIR` | vitaslop-native/tests/retail_boot_probe.rs | Read and format one watched value from current guest memory. |
-| `VITASLOP_SHOT_FRAMES` | vitaslop-web/src/lib.rs | `VITASLOP_SHOT_FRAMES=<f>,<f>,...`: GUEST frames to photograph, oldest first - the first present at or past each one is copied (full size) and posted as a `presentshot` line. |
 | `VITASLOP_SHOT_LAST` | vitaslop-native/tests/retail_boot_probe.rs | - |
 | `VITASLOP_SIGNATURE` | vitaslop-desktop/src/retail.rs | - |
 | `VITASLOP_SIGNATURE_EVERY` | vitaslop-desktop/src/retail.rs | `VITASLOP_SIGNATURE_EVERY=<n>`: print the RUNNING determinism signature every `n` frames, as `sigtrace f<frame> <hash>` (see [`RetailGuest::trace_signature`]). |
-| `VITASLOP_SLOW_FRAME_US` | vitaslop-web/src/lib.rs | A healthy run never reaches it: desktop ~7 ms, and a phone-cost CPU (`VITASLOP_SLOW_FRAME_US=25000`) ~120-130 ms. |
 | `VITASLOP_SLOW_PAIRS` | vitaslop-gxp-shader/tests/corpus.rs | ```text VITASLOP_SLOW_PAIRS=<dir> VITASLOP_LINK_PROFILE=1 \ cargo test --release -p vitaslop-gxp-shader --test corpus -- --ignored --nocapture profile_slow_pairs ``` |
-| `VITASLOP_SMP` | vitaslop-conformance-harness/src/lib.rs | The SAME corpus, transpiled as an SMP build (`VITASLOP_SMP`'s codegen: atomic exclusives over a per-instance monitor, real fences, no dirty-mark coalescing). |
-| `VITASLOP_SMP_ASYNC_RESOLVE` | vitaslop-native/src/smp.rs | The flip's geometry and texture-set reads on a RESOLVER thread of their own, applied by the presenter before it takes the frame - the browser's `VITASLOP_SMP_ASYNC_RESOLVE`, same knob, same default (on whenever [`overlap`] is). |
+| `VITASLOP_SMP` | vitaslop-desktop/src/retail.rs | The parallel engine's per-worker line (`VITASLOP_SMP`), `None` on the one-at-a-time one. |
+| `VITASLOP_SMP_ASYNC_RESOLVE` | vitaslop-runtime/src/host_calls/state_resolve.rs | Called by the presenting worker (`VITASLOP_SMP_ASYNC_RESOLVE`) with the boundary the guest's flip left (see [`Self::resolve_at_flip`]). |
 | `VITASLOP_SMP_DEFER_TEXTURES` | vitaslop-runtime/src/host_calls/resolve.rs | ON whenever a resolver is attached (`VITASLOP_SMP_DEFER_TEXTURES=0` is the arm back), and only on the recompiled path (the fixed-function material reads the list at the draw). |
-| `VITASLOP_SMP_EARLY_PAUSE_ALL` | vitaslop-web/src/smp.rs | Pause every guest worker for a small-target completion's whole render + readback (`VITASLOP_SMP_EARLY_PAUSE_ALL=1`), or - the DEFAULT since 27c - only for its write into guest memory. |
-| `VITASLOP_SMP_FIBER_NEAR` | vitaslop-native/src/smp.rs | `VITASLOP_SMP_FIBER_NEAR=1`: a fiber's backing thread is placed on its runner's worker. |
 | `VITASLOP_SMP_FORWARD` | vitaslop-runtime/src/vita/mod.rs | `VITASLOP_SMP_FORWARD` still wins - it is the bisection override. |
-| `VITASLOP_SMP_GUEST_SLOW` | vitaslop-web/src/smp.rs | `VITASLOP_SMP_GUEST_SLOW`: the extra multiple of each guest slice to spin - see its use in `helper_loop`. |
-| `VITASLOP_SMP_LATE_PRESENT` | vitaslop-native/src/smp.rs | `VITASLOP_SMP_LATE_PRESENT=0` is the arm. |
-| `VITASLOP_SMP_LOCKSTEP` | vitaslop-native/src/smp.rs | `VITASLOP_SMP_LOCKSTEP=<guest instructions>`, default [`LOCKSTEP_DEFAULT`] (one scheduling quantum, ~1.1 ms of Vita time); `0` is the arm back (cores run free). |
-| `VITASLOP_SMP_LWMUTEX_INLINE` | vitaslop-runtime/src/vita/mod.rs | `VITASLOP_SMP_LWMUTEX_INLINE` (default on): whether a parallel link inlines the lightweight mutex as compare-and-swaps (`InlineOp::LwMutexSmp`) rather than refusing it. |
-| `VITASLOP_SMP_OVERLAP` | vitaslop-native/src/smp.rs | ON by default, as in the browser - whose measurement is the reason (the run worker's frame cost went to ~0 there); `VITASLOP_SMP_OVERLAP=0` makes every present wait for every worker to reach a switch point (stop-the-world). |
-| `VITASLOP_SMP_PLACE` | vitaslop-native/src/smp.rs | `VITASLOP_SMP_PLACE` - the browser's placement modes, `apart` the default. |
-| `VITASLOP_SMP_RT_THROUGH_GATE` | vitaslop-native/src/smp.rs | `VITASLOP_SMP_RT_THROUGH_GATE=0`. |
+| `VITASLOP_SMP_GUEST_SLOW` | vitaslop-runtime/src/perf.rs | The SMP guest workers' `VITASLOP_SMP_GUEST_SLOW` spin scales each guest slice; with this set, the time a slice spent in the GXM capture (`record_draw`, the deferred-geometry resolve) is left out of what is scaled - it runs at desktop speed while the guest runs phone-slow, which is what moving that work OFF the guest thread would buy the chain. |
 | `VITASLOP_SMP_SLOW_EXCLUDE_GXM` | vitaslop-runtime/src/perf.rs | `VITASLOP_SMP_SLOW_EXCLUDE_GXM=1` - a MEASUREMENT RIG for the phone proxy only. |
-| `VITASLOP_SMP_SPIN_CAP_US` | vitaslop-web/src/smp.rs | >>> ADAPTIVE SPIN: the ceiling, in microseconds, on how long a guest worker polls its doorbell before sleeping WHEN ITS RECENT MID-FRAME WAITS SAY A HAND-OFF IS COMING (`VITASLOP_SMP_SPIN_CAP_US`, default 400; 0 turns adaptive spinning off). |
-| `VITASLOP_SMP_SPIN_US` | vitaslop-web/src/smp.rs | `VITASLOP_SMP_SPIN_US`: how long a guest worker with nothing to run polls its doorbell before sleeping on it. |
-| `VITASLOP_SMP_TIMEOUT_YIELDS` | vitaslop-native/src/smp.rs | `VITASLOP_SMP_TIMEOUT_YIELDS=0`. |
-| `VITASLOP_SMP_TRACE` | vitaslop-web/src/smp.rs | Whether `VITASLOP_SMP_TRACE` is armed at all - for a caller that would otherwise take clock readings only the trace consumes. |
-| `VITASLOP_SMP_UNPIN_STARVED` | vitaslop-native/src/smp.rs | `VITASLOP_SMP_UNPIN_STARVED=1`: the browser's opt-in starvation unpin. |
-| `VITASLOP_SMP_WORKERS` | vitaslop-native/src/smp.rs | Guest workers: `VITASLOP_SMP_WORKERS`, default 3 - the Vita gives a title three cores, and its threads' affinity masks name them. |
-| `VITASLOP_SNAPSHOT` | vitaslop-native/src/threaded.rs | `VITASLOP_SNAPSHOT=<hexpc>:<path>` - dump full state on first entry to block `hexpc`. |
 | `VITASLOP_SNAPSHOT_BUDGET_MB` | vitaslop-runtime/src/host_calls/snapshot_cache.rs | `VITASLOP_SNAPSHOT_BUDGET_MB` overrides it; `=192` is the arm back to the old default. |
-| `VITASLOP_SNAPSHOT_DENSE` | vitaslop-native/src/threaded.rs | Dump the full guest state (all non-zero pages + r0..r15 + NZCV) to `path`, in the simple `VSNP` container the qdiff host tool reads. |
-| `VITASLOP_SNAPSHOT_SKIP` | vitaslop-native/src/threaded.rs | `VITASLOP_SNAPSHOT_SKIP=<n>` - skip the first `n` entries to the snapshot block before firing (default 0 = first entry). |
 | `VITASLOP_SOFTWARE` | vitaslop-desktop/src/retail.rs | - |
 | `VITASLOP_SSAA` | vitaslop-gpu/src/gxm/renderer_timestamps.rs | This antialiases the geometric aliasing of a heavily-tessellated distant mesh (many sub-pixel triangles per final pixel) and coincident-panel z-fighting - the vehicle-speckle a 1x render shows - and mirrors the software oracle's `VITASLOP_SSAA` / `Framebuffer::downsampled` so both paths stay in lockstep. |
 | `VITASLOP_STAGING_TRIM` | vitaslop-gpu/src/gpu_state.rs | The 2026-09-28 memory bounds, each with its arm back (`=0`): `VITASLOP_SUBRECT_POOL` (reuse sub-rectangle copy textures), `VITASLOP_RESIDENT_COMPACT_EARLY` (compact a resident heap below its budget instead of doubling), `VITASLOP_ARENA_TRIM` (drop idle trailing pass arenas), `VITASLOP_STAGING_TRIM` (destroy surplus free staging chunks). |
@@ -546,16 +441,12 @@ during boot.
 | `VITASLOP_STALL_WAVES` | vitaslop-native/tests/retail_boot_probe.rs | - |
 | `VITASLOP_STAMP_VERIFY` | vitaslop-runtime/src/host_calls/snapshot_cache.rs | `VITASLOP_STAMP_VERIFY=1` - see the check in `TextureSnapshots::get_or_read`. |
 | `VITASLOP_STRICT_DRAWS` | vitaslop-runtime/src/software_rasterizer.rs | `VITASLOP_STRICT_DRAWS`: turn any dropped draw into a hard failure instead of a report. |
-| `VITASLOP_STRUCTURED_CF` | vitaslop-transpiler/src/emit.rs | Multi-block functions emitted as structured control flow (`structured`), and those that kept the dispatch loop (an irreducible graph, a very deep dominator tree, or `VITASLOP_STRUCTURED_CF=0`). |
 | `VITASLOP_SUBRECT_POOL` | vitaslop-gpu/src/gpu_state.rs | The 2026-09-28 memory bounds, each with its arm back (`=0`): `VITASLOP_SUBRECT_POOL` (reuse sub-rectangle copy textures), `VITASLOP_RESIDENT_COMPACT_EARLY` (compact a resident heap below its budget instead of doubling), `VITASLOP_ARENA_TRIM` (drop idle trailing pass arenas), `VITASLOP_STAGING_TRIM` (destroy surplus free staging chunks). |
-| `VITASLOP_SWITCH_WHY` | vitaslop-transpiler/src/lower.rs | Whether the table-branch diagnostic is on for this address (`VITASLOP_SWITCH_WHY=<hex address>` or `all`). |
 | `VITASLOP_SW_CHAIN` | vitaslop-native/src/wgpu_render.rs | The GPU counterpart of the software rasterizer's `VITASLOP_SW_CHAIN`. |
 | `VITASLOP_SW_CHAIN_DIR` | vitaslop-runtime/src/software_rasterizer.rs | - |
 | `VITASLOP_SW_POST` | vitaslop-runtime/src/software_rasterizer.rs | - |
 | `VITASLOP_SYNC_RESOLVE_ASYNC` | vitaslop-runtime/src/host_calls/resolve.rs | `VITASLOP_SYNC_RESOLVE_ASYNC=0` - the arm back to reading a sync point's geometry inline under the host lock. |
-| `VITASLOP_SYNC_RESOLVE_ON_WORKER` | vitaslop-web/src/browser_sched.rs | >>> A SYNC POINT'S RESOLVE-ONLY PARK, SETTLED ON THE GUEST'S OWN WORKER. |
 | `VITASLOP_SYSTEM_FONT` | vitaslop-runtime/src/font/system.rs | The resolved substitute: its bytes and a human-readable account of where they came from. |
-| `VITASLOP_TAIL_CALLS` | vitaslop-transpiler/src/emit.rs | ON by default; `VITASLOP_TAIL_CALLS=0` is the arm that restores call-then-return. |
 | `VITASLOP_TEXENC_SHRINK_SCRATCH` | vitaslop-gpu/src/texenc.rs | [[vitaslop-never-trade-quality]] Whether a texture the kept LARGEST-SEEN scratch cannot fit is given a scratch sized for itself instead of being refused to the CPU (`VITASLOP_TEXENC_SHRINK_SCRATCH=0` is the arm back). |
 | `VITASLOP_TEXTURE_CHECK` | vitaslop-runtime/src/host_calls/snapshot_cache.rs | How a retained texture snapshot is re-validated (`VITASLOP_TEXTURE_CHECK`): `scene` (default, exact), `frame` (faster, not exact) or `bytes` (exact, slower, ignores the guest-store stamps - the A/B that falsifies them). |
 | `VITASLOP_TEX_CACHE_MB` | vitaslop-platform/src/gpu.rs | The texture-cache budget in bytes: [`GAME_RESIDENT_CEILING_MB`] unless `VITASLOP_TEX_CACHE_MB` overrides it. |
@@ -571,22 +462,14 @@ during boot.
 | `VITASLOP_TEX_RETAIN_MB` | vitaslop-gpu/src/gpu_state.rs | `VITASLOP_TEX_RETAIN_MB` overrides it. |
 | `VITASLOP_THREAD_TRAILS_AT` | vitaslop-runtime/src/host_calls/env.rs | `VITASLOP_THREAD_TRAILS_AT=<frame>` - see its use in the host-call dispatch. |
 | `VITASLOP_THREAD_TRAILS_NID` | vitaslop-runtime/src/host_calls/env.rs | `VITASLOP_THREAD_TRAILS_NID=<hex>` - see its use in the host-call dispatch. |
-| `VITASLOP_TRACE_BLOCKS` | vitaslop-transpiler/src/emit.rs | `VITASLOP_TRACE_BLOCKS=<lo>-<hi>` (hex, inclusive) makes every basic block whose guest start address lands in `[lo, hi]` emit `svc #<block address>` as its first instruction, so the host `svc` handler logs the block entry (address + live registers r0..r3, r8, lr) in execution order. |
+| `VITASLOP_TRACE_BLOCKS` | vitaslop-native/tests/homebrew_qsort.rs | Block trace for one run: set `VITASLOP_TRACE_BLOCKS=<lo>-<hi>` (emit-time) and `VITASLOP_HB_N=<n>`; every block entry prints the register file. |
 | `VITASLOP_TRACE_EXIT` | vitaslop-native/tests/retail_boot_probe.rs | - |
 | `VITASLOP_TRACE_FILE` | vitaslop-runtime/src/vita/libkernel.rs | Diagnostic (`RUST_LOG=vitaslop::exit=debug`): when the guest calls `sceKernelExitProcess`, dump the exit code, the immediate caller (LR), and a window of the stack top. |
-| `VITASLOP_TRACE_FRAMES` | vitaslop-native/src/threaded.rs | `VITASLOP_TRACE_FRAMES=<from>-<to>` (decimal display frames, inclusive) - print the per-block `[trace]` lines only inside that frame window. |
-| `VITASLOP_TRACE_FUNCS` | vitaslop-transpiler/src/emit.rs | When `VITASLOP_TRACE_FUNCS=<hex>[,<hex>...]` is set at transpile time, each listed guest function emits `svc #<its own address>` as its first instruction, so the host `svc` handler logs the entry (address + the incoming argument registers) before the body runs. |
-| `VITASLOP_TRACE_INDIRECT` | vitaslop-transpiler/src/emit.rs | `VITASLOP_TRACE_INDIRECT=<lo>-<hi>` (hex, inclusive) makes the module dispatcher log every indirect (`blx`/`bx`) call whose resolved target lands in `[lo, hi]`, by routing the target through the `svc` handler (which prints the target address plus the live argument registers r0..r3 and lr = the caller's return). |
 | `VITASLOP_TRACE_IO` | vitaslop-native/tests/retail_boot_probe.rs | - |
 | `VITASLOP_TRACE_ORDER` | vitaslop-runtime/src/vita/mod.rs | Ordered-timeline trace (env `VITASLOP_TRACE_ORDER`): print every *meaningful* host call live, in global order, with a monotonic index and thread id. |
 | `VITASLOP_TRACE_ORDER_FULL` | vitaslop-runtime/src/vita/mod.rs | - |
-| `VITASLOP_TRACK_PC` | vitaslop-transpiler/src/emit.rs | When `VITASLOP_TRACK_PC` is set, each basic block writes its own guest start address into [`GUEST_PC_GLOBAL`] before executing, so a trap's register dump can report exactly which guest instruction faulted (block granularity - the block is short enough that the fault site is unambiguous once disassembled). |
-| `VITASLOP_TRANSPILE_REPORT` | vitaslop-native/tests/retail_boot_probe.rs | - |
-| `VITASLOP_TRAP_HALT` | vitaslop-transpiler/src/emit.rs | When `VITASLOP_TRAP_HALT` is set, a walk-off halt (a block that ran off the end of decoded code, i.e. an undecoded-op cutoff) traps instead of returning, so the first such cutoff actually reached at runtime faults loudly instead of silently returning an incomplete function. |
-| `VITASLOP_TS_DELAY_MS` | vitaslop-web/src/lib.rs | `VITASLOP_TS_DELAY_MS`: a test rig - see where it holds the poll in `present`. |
 | `VITASLOP_UNIFORM_WATCH` | vitaslop-runtime/src/vita/gxm.rs | `VITASLOP_UNIFORM_WATCH=<hex address>/<parameter name substring>[,...]`: report every `sceGxmSetUniformDataF` that lands on one of those addresses OR writes a parameter whose name matches, with the values the guest passed and the word left behind. |
 | `VITASLOP_UV_DEBUG` | vitaslop-runtime/src/software_rasterizer.rs | Draw one scene onto an EXISTING framebuffer and depth buffer, composing with whatever is already there. |
-| `VITASLOP_VBLANK_PARK` | vitaslop-runtime/src/vita/display.rs | Whether an inlined `sceDisplayGetVcount` carries the spin guard (`VITASLOP_VBLANK_PARK`, default ON; `=0` is the A/B arm that restores the bare mirror read). |
 | `VITASLOP_VERTEX_INTERN` | vitaslop-runtime/src/host_calls/snapshot_cache.rs | A cheap, allocation-free fingerprint of a vertex stream, for [`TextureSnapshots:: vertex_by_content`]'s lookup ONLY. |
 | `VITASLOP_VERTEX_INTERN_USE` | vitaslop-runtime/src/host_calls/snapshot_cache.rs | `VITASLOP_VERTEX_INTERN_USE=0` restores the OLD behaviour: a content-index hit taken on the single-stream snapshot path does NOT count as a use, so the entry that answered it is a candidate for the very next eviction. |
 | `VITASLOP_VIDEO_HARDWARE` | vitaslop-platform/src/video.rs | >>> A GUEST MOVIE DECODES IN SOFTWARE ON THE DESKTOP. |
@@ -594,22 +477,10 @@ during boot.
 | `VITASLOP_VPK` | vitaslop-ingest/src/stream.rs | A homebrew VPK (`VITASLOP_VPK=<file>`): probed as `vpk`, imported as files + a module the loader accepts. |
 | `VITASLOP_WARM_BY_FORMAT` | vitaslop-gpu/src/gpu_state.rs | Whether `warm_pipelines` predicts a never-encoded target's pipelines from its guest colour format (`GxmRenderer::pass_shapes_by_format`). |
 | `VITASLOP_WARM_NEW_TARGETS` | vitaslop-gpu/src/gpu_state.rs | Whether `warm_pipelines` guesses the shape of a target with no recorded one from the offscreen arm's rule (`GxmRenderer::offscreen_shape`) instead of leaving its pipelines to a synchronous build in the encode. |
-| `VITASLOP_WASM_INDICES` | vitaslop-native/src/threaded.rs | The mapping is `funcs[N - IMPORT_FUNC_COUNT]` (the imports occupy the low indices), which is the same arithmetic the retail probe's `VITASLOP_WASM_INDICES` does by hand, applied where the trap is actually printed. |
-| `VITASLOP_WASM_NAMES` | vitaslop-transpiler/src/emit.rs | When `VITASLOP_WASM_NAMES` is set, emit a wasm `name` custom section labelling every function with its guest address (`g_<addr>`), so a wasmtime trap backtrace prints the guest function directly instead of a bare module index that has to be hand-mapped. |
-| `VITASLOP_WATCH_` | vitaslop-transpiler/src/emit.rs | Number of matching store-watchpoint hits to skip before trapping (`VITASLOP_WATCH_ STORE_SKIP`, default 0 = trap on the first). |
 | `VITASLOP_WATCH_FROM` | vitaslop-native/tests/retail_boot_probe.rs | - |
 | `VITASLOP_WATCH_MEM` | vitaslop-native/tests/retail_boot_probe.rs | Parse `VITASLOP_WATCH_MEM=addr:type:label,addr:type:label,...` into watches. |
-| `VITASLOP_WATCH_READ` | vitaslop-transpiler/src/emit.rs | When `VITASLOP_WATCH_READ=<hex guest addr>` is set at transpile time, every load whose address equals that exact guest address AND whose loaded value is non-zero is preceded by an `unreachable`, so the first non-zero reader traps with a full backtrace. |
-| `VITASLOP_WATCH_READ_` | vitaslop-transpiler/src/emit.rs | Optional guest-PC EXCLUDE window for the read watchpoint (`VITASLOP_WATCH_READ_ PC_EXCL=<lo>-<hi>` hex): when set, a match only traps if the currently-executing block's guest address (from `VITASLOP_TRACK_PC`) is OUTSIDE `[lo, hi)`. |
-| `VITASLOP_WATCH_READ_NZ` | vitaslop-transpiler/src/emit.rs | Consumes the value into `L_T1`, traps (`unreachable`) when the offset matches the watched address (and, with `VITASLOP_WATCH_READ_NZ`, the value is non-zero) once more than `VITASLOP_WATCH_READ_SKIP` earlier matches have passed, then leaves the value on the stack. |
-| `VITASLOP_WATCH_READ_PC_EXCL` | vitaslop-transpiler/src/emit.rs | Optional guest-PC EXCLUDE window for the read watchpoint (`VITASLOP_WATCH_READ_ PC_EXCL=<lo>-<hi>` hex): when set, a match only traps if the currently-executing block's guest address (from `VITASLOP_TRACK_PC`) is OUTSIDE `[lo, hi)`. |
-| `VITASLOP_WATCH_READ_SKIP` | vitaslop-transpiler/src/emit.rs | Counts matching loads so `VITASLOP_WATCH_READ_SKIP` can skip the first N (init/idle) hits and trap on a later one - the way to see a consumer that runs every frame without the trap always landing on the first (startup) read. |
-| `VITASLOP_WATCH_STORE` | vitaslop-native/src/threaded.rs | It is deliberately not a watchpoint: `VITASLOP_WATCH_STORE` traps on the first (or Nth) GUEST store to an address, which is useless for a heavily-reused stack slot and blind to host-side writes - a host call writes guest memory straight from Rust and never goes through a lifted store at all. |
-| `VITASLOP_WATCH_STORE_ARM` | vitaslop-transpiler/src/emit.rs | The emit-time knobs [`set_emit_knob`] accepts, so a caller that forwards a whole table can ask for exactly the ones that mean something here - and so a typo in a run script becomes a refusal instead of a silently-off instrument. |
+| `VITASLOP_WATCH_STORE` | vitaslop-runtime/src/host_calls/memory.rs | This is the counterpart `VITASLOP_WATCH_STORE` cannot be. |
 | `VITASLOP_WATCH_STORE_LOG` | vitaslop-runtime/src/capture.rs | In the second case the address is stable enough to point `VITASLOP_WATCH_STORE_LOG` at, which is the one tool that names every guest writer of an address in a single run. |
-| `VITASLOP_WATCH_STORE_MODE` | vitaslop-transpiler/src/emit.rs | Store-watchpoint mode, from `VITASLOP_WATCH_STORE_MODE` (default `any`): `any` traps on any store to the address, `nz` only on a non-zero store, `arm` arms on a non-zero store and traps on a later zero store (catches a field that is set correctly then wrongly cleared). |
-| `VITASLOP_WATCH_STORE_NZ` | vitaslop-transpiler/src/emit.rs | Pairs with [`arm_at_frame`] (the address of a heap object only exists late) and with `VITASLOP_WATCH_STORE_NZ`. |
-| `VITASLOP_WATCH_STORE_SKIP` | vitaslop-transpiler/src/emit.rs | With the counter in a global, `VITASLOP_WATCH_STORE_SKIP` counted separately per thread and a skip that spans threads could never fire: measured on a container bug whose four writes were three from one thread and one from another, where `SKIP=3` never trapped at all because the fourth write was hit number ONE in its own instance. |
 | `VITASLOP_WATCH_UNIFORM_REWRITES` | vitaslop-runtime/src/host_calls/resolve.rs | `VITASLOP_WATCH_UNIFORM_REWRITES=1`: watch every SA uniform buffer a draw read for a guest write between `sceGxmDraw` and `sceGxmEndScene` - see [`UNIFORM_WATCH`]. |
 | `VITASLOP_WHICH_EXPORT` | vitaslop-runtime/src/link.rs | - |
 | `VITASLOP_WINDOW_CENSUS` | vitaslop-runtime/src/host_calls/snapshot_cache.rs | `VITASLOP_WINDOW_CENSUS=1`: measure the census's `slot-blank` count exactly even under the default `blank` rule, which otherwise skips the per-slot scan it needs. |
@@ -620,7 +491,6 @@ during boot.
 | `VITASLOP_WINDOW_SHOT_FROM` | vitaslop-desktop/src/retail.rs | `VITASLOP_WINDOW_SHOT_FROM=<frame>`: the periodic shots start at this frame - a dense sequence around one moment without paying a surface readback on every frame before it. |
 | `VITASLOP_WINDOW_SIZE` | vitaslop-desktop/src/retail.rs | `VITASLOP_WINDOW_SIZE=<w>x<h>`: open a window (the `--game` window or the library shell) at another size - a run sees the SCALED present a resized window does rather than the 1:1 one, and a shot rig sees a whole page. |
 | `VITASLOP_WINDOW_WAIT` | vitaslop-runtime/src/host_calls/snapshot_cache.rs | `VITASLOP_WINDOW_WAIT=1`: the draw-time window capture waits for a busy snapshot lock instead of reading the window uncached - see `capture_mem_windows`. |
-| `VITASLOP_WRITEBACK_AT_FLIP` | vitaslop-web/src/lib.rs | >>> RENDER-TARGET WRITE-BACKS GO INTO GUEST MEMORY AT THE FLIP, NOT AFTER THE PRESENT. |
 | `VITASLOP_X` | vitaslop-frontend/src/settings.rs | Parse a `NAME=VALUE` per line knobs box into a map. |
 | `VITASLOP_XML_DUMP` | vitaslop-runtime/src/vita/sce_xml.rs | `VITASLOP_XML_DUMP=<dir>`: write every document handed to `parse` into `<dir>` as `doc-<n>.xml`, numbered in parse order. |
 | `VITASLOP_Y` | vitaslop-frontend/src/settings.rs | Parse a `NAME=VALUE` per line knobs box into a map. |

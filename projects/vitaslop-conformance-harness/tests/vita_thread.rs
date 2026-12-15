@@ -1,9 +1,9 @@
 //! End-to-end: a program that creates a thread, starts it with an argument,
 //! waits for it, and reads its return value. This proves two hard mechanisms at
 //! once:
-//!   - code-pointer discovery: `worker` is address-taken (passed to
-//!     sceKernelCreateThread), never directly called, so the transpiler must find
-//!     it via the movw/movt materialization, not the direct-call closure, and
+//!   - code-pointer reach: `worker` is address-taken (passed to
+//!     sceKernelCreateThread), never directly called, so the engine must run
+//!     it from that materialized address alone, and
 //!   - guest re-entry: the host runs the worker's own guest code (its printf
 //!     appears, and its return value flows back through sceKernelWaitThreadEnd).
 //!

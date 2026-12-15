@@ -605,7 +605,7 @@ mod multicontroller_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// `sceCtrlIsMultiControllerSupported`, dispatched by its raw NID: the
     /// modelled machine is the handheld, so the answer is no, agreeing with

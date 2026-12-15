@@ -9,7 +9,7 @@
 use crate::fasthash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 
-use vitaslop_transpiler::abi::{REG_COUNT, SP};
+use crate::{REG_COUNT, SP};
 
 use crate::capture::Capture;
 use crate::vita::lwwork;
@@ -120,7 +120,7 @@ struct ThreadRec {
 /// >>> EVERY GUEST STACK THE HOST HAS HANDED OUT, as `[lo, hi)` guest addresses: the main
 /// thread's reserve, each thread's stack, each fiber's context, the two host callback stacks.
 ///
-/// Exists for one reader: the transpiler does not mark SP-relative stores, so
+/// Exists for one reader: SP-relative guest stores are not marked in the dirty map, so
 /// [`TextureSnapshots::stamp_stacks`] stamps these pages at every epoch instead (see
 /// [`GuestMemory::stamp_dirty_pages`]). A LEAF lock of its own, never held while anything else
 /// is taken: a stack is registered under the host lock (thread creation), and read under the
@@ -922,11 +922,7 @@ pub struct VitaState {
     /// "something bound one and a later bind CLEARED it" are opposite bugs that leave the same
     /// zeros [[vitaslop-poison-separates-a-guest-zero-from-an-unwritten-one]].
     ///
-    /// They count the HOST-ROUTED writers only - an inlined `sceGxmSetFragmentTexture` writes
-    /// the slot from emitted code and never reaches this struct
-    /// [[vitaslop-inlined-host-calls-escape-both-watchpoints]] - so read them under
-    /// `VITASLOP_NO_INLINE_TEXTURE=1` (or `VITASLOP_NO_INLINE_IMPORTS=1`), where every bind is
-    /// host-routed and the counts are complete. The report says which.
+    /// Every writer is host-routed, so the counts are complete.
     texture_writes: TextureSlotWrites,
     /// Whether the draw being recorded arrived through `sceGxmDrawPrecomputed`. Set only
     /// around that call; read only by the empty-bindings report.

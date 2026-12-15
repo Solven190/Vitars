@@ -1,8 +1,7 @@
 use super::*;
 
 /// The Vita host environment: the NID import table plus per-run state. Implements
-/// [`ImportDispatch`] so an engine host (native wasmtime or the browser) can
-/// route the `env.import` trap here.
+/// [`ImportDispatch`] so the engine host can route an import trap here.
 pub struct VitaEnv {
     /// (library_nid, func_nid) per dense import index, in loader order.
     pub(super) imports: Vec<(u32, u32)>,
@@ -592,44 +591,14 @@ impl ImportDispatch for VitaEnv {
         mem: &mut dyn GuestMemory,
         base: u32,
     ) -> SvcOutcome {
-        // The transpiler's software fuel point, not a NID: this thread has used its
-        // quantum and is asking to be rescheduled. Intercepted before the import table
-        // because it is not IN the import table - it is a reserved selector above every
-        // real index (see `vitaslop_transpiler::abi::FUEL_SELECTOR`).
-        //
-        // Deliberately NOT recorded as a call: it is host bookkeeping the guest never
-        // asked for, and folding it into the per-NID histogram would put a synthetic
-        // entry at the top of every profile.
-        if index == vitaslop_transpiler::abi::FUEL_SELECTOR {
-            return SvcOutcome::Reschedule;
-        }
-        // >>> THE VBLANK SPIN, PARKED. Also not a NID, and not recorded as a call.
-        //
-        // The emitted `sceDisplayGetVcount` has taken `mirror::SPIN_BUDGET` reads inside one
-        // resume. The mirror cannot change while guest code runs, so every one of those reads
-        // returned the same word: this thread is in a loop it cannot leave until the clock
-        // moves, and while it is runnable the scheduler will not move it - the loop's own
-        // fuel is what drags the clock to the next vblank. So do what the loop is asking for
-        // and park it there, which is the same wait `sceDisplayWaitVblankStart` performs.
-        //
-        // The budget needs no reset here: the block is refreshed before EVERY resume, which
-        // is the same contract that makes the mirror readable at all, so the thread comes
-        // back with a full budget by construction. A host that broke that contract would
-        // leave the counter running negative and simply stop parking - the behaviour this
-        // guard replaced, which is the right way for it to fail.
-        if index == vitaslop_transpiler::abi::VBLANK_PARK_SELECTOR {
-            // Same guard the real vblank wait carries: in the SINGLE-THREAD model there is
-            // nothing to yield to and the clock is host-driven, so a park would block on a
-            // wake nothing can deliver. There the spin is left exactly as it was.
-            if !self.state.is_preemptive() {
-                return SvcOutcome::Continue;
-            }
-            self.state.note_vblank_spin_park();
-            self.state.vblank_park(1, vita::display::VBLANK_US);
-            return SvcOutcome::Block;
-        }
         let (library_nid, func_nid) = self.imports.get(index as usize).copied().unwrap_or((0, 0));
         self.state.capture.record_call(func_nid, self.state.current);
+        self.state.capture.record_last_call(
+            func_nid,
+            self.state.current,
+            [regs[0], regs[1], regs[2], regs[3]],
+            regs[14],
+        );
         // A playbook's cues and its pad-poll tick - see `crate::observer`.
         if crate::observer::enabled() {
             let frame = self.state.cur_frame();
@@ -718,7 +687,26 @@ impl ImportDispatch for VitaEnv {
         };
         if self.state.guest_call_end() {
             (*regs, *vfp) = saved;
+            // The dispatch replays when the guest call returns and
+            // records itself again then; keeping this copy too would
+            // strand a phantom duplicate in the abort ring.
+            self.state
+                .capture
+                .pop_last_call(func_nid, self.state.current);
             return SvcOutcome::CallGuest;
+        }
+        // Only outcomes that resume the guest with r0 have a return
+        // value yet. A blocked wait's answer arrives through the
+        // resume-code channel; r0 at park time is a placeholder the
+        // handler preset, and recording it would print a false
+        // success in an abort report.
+        if matches!(
+            out,
+            SvcOutcome::Continue | SvcOutcome::Flip | SvcOutcome::Reschedule
+        ) {
+            self.state
+                .capture
+                .finish_last_call(func_nid, self.state.current, regs[0]);
         }
         if crate::call_table::spec().is_some() {
             crate::call_table::record_ret(
@@ -868,11 +856,10 @@ impl ImportDispatch for VitaEnv {
         let cores = runnable.clamp(1, guest_cores()) as u64;
         // >>> A QUANTUM OF GUEST WORK, IN THE UNIT THE ENGINE CAN REPORT.
         //
-        // GUEST INSTRUCTIONS when the engine carries the emitted per-block counter, which
-        // is the whole point: an ARM instruction is the same amount of guest work whatever
-        // this transpiler's codegen turns it into, so the emulated console's speed stops
-        // moving every time the codegen improves. Fuel (wasm operators) is the fallback for
-        // an engine with no such counter, and is exactly the pre-2026-08-16 behaviour.
+        // GUEST INSTRUCTIONS when the engine reports a retired count, which is the whole
+        // point: an ARM instruction is the same amount of guest work whatever the engine
+        // turns it into, so the emulated console's speed stops moving every time the
+        // engine improves. Fuel is the fallback for an engine with no such counter.
         let (work, quantum) = match retired {
             Some(r) => (r, QUANTUM_ARM),
             None => (fuel, QUANTUM_FUEL),
@@ -903,7 +890,13 @@ impl ImportDispatch for VitaEnv {
     }
 
     fn take_resume_code(&mut self, thid: i32) -> Option<u32> {
-        self.state.take_resume_code(thid)
+        let code = self.state.take_resume_code(thid);
+        // Called only after a Block: no code means a signal wake,
+        // whose guest-visible answer is the preset r0 = 0.
+        self.state
+            .capture
+            .finish_resumed_call(thid, code.unwrap_or(0));
+        code
     }
 
     fn set_mirror_base(&mut self, addr: u32) {
@@ -1054,8 +1047,8 @@ pub(super) const GUEST_IPC_MILLI: u64 = 1_000;
 /// the hardware. Nothing here is tuned to make a particular title behave.
 ///
 /// **What it replaced, so it is not reintroduced: a hand-fitted 2780.** The clock used to
-/// be billed in wasm OPERATORS, so the emulated console's speed was `fuel rate / code
-/// expansion` - and the expansion is a property of this transpiler's codegen. Every
+/// be billed in host-side OPERATORS, so the emulated console's speed was `fuel rate / code
+/// expansion` - and the expansion is a property of the engine's codegen. Every
 /// codegen improvement therefore made the emulated Vita faster, silently, and had to be
 /// undone by hand: one session cut executed operators 28% and moved this constant 2000 ->
 /// 2780 to put the speed back. That compensation could only ever be right for the

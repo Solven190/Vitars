@@ -664,10 +664,6 @@ impl VitaState {
     /// non-default uniform-buffer table with the state's, wholesale, and bind the state's
     /// default uniform buffer record. A state that was never initialised (no magic) clears
     /// both, exactly as the old table's miss arm did.
-    ///
-    /// This is the HOST side of `InlineOp::BindPrecomputedState` - the fallback for a
-    /// pointer or magic the emitted guard declines, and the definition the inline form is
-    /// held to. It writes exactly the words the inline form writes.
     pub fn bind_precomputed_vertex_state(&mut self, ctx: &mut GuestCtx, state: u32) {
         use crate::vita::{gxmctx, gxmstate};
         let inited = state != 0
@@ -787,9 +783,6 @@ impl VitaState {
         // the whole array. That reading is REFUTED - see the loop below for the measurement -
         // and the difference is only ever visible for a slot the state does not carry.
         //
-        // This is the HOST side of `InlineOp::BindPrecomputedState` - the fallback for a
-        // pointer or magic the emitted guard declines - and it writes exactly the words
-        // the inline form writes.
         let block = ctx.read_u32(state.wrapping_add(gxmstate::off::BLOCK));
         // Counted before the copy, while the source is still distinguishable from what it is
         // about to overwrite: an array whose unit 0 is empty CLEARS that unit, and the zeros it

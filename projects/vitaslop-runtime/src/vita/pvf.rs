@@ -608,7 +608,7 @@ mod point_to_pixel_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     #[test]
     fn point_to_pixel_inverts_pixel_to_point() {

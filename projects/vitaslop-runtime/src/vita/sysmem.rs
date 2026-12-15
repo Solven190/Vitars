@@ -73,9 +73,9 @@ pub(super) fn alloc_mem_block(
 /// here: the guest writes into it like any other block, between `sceKernelOpenVMDomain` (make
 /// it writable) and `sceKernelCloseVMDomain` (make it executable again).
 ///
-/// >>> WHAT IS NOT SUPPORTED IS RUNNING WHAT IS WRITTEN THERE. Code is translated from the
-/// title's own image (see the transpiler's `transpile_side`), and a branch into this block is
-/// a dispatch to an address outside the image, which ends the run by name. An interpreter that
+/// >>> WHAT IS NOT SUPPORTED IS RUNNING WHAT IS WRITTEN THERE. The engine translates the
+/// title's own image, and a branch into this block is a dispatch to an address outside the
+/// image, which ends the run by name. An interpreter that
 /// merely RESERVES the block at start-up and never fills it - LuaJIT with its JIT switched off
 /// - runs, which is the case this exists for today.
 #[hostcall]
@@ -357,7 +357,7 @@ mod tests {
     use super::*;
     use crate::host_calls::{SliceMemory, VFP_ARG_COUNT};
     use crate::world::DeterministicWorld;
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// The guest region the state accounts for: large enough that the arena has headroom
     /// above the main-stack reserve. Nothing is written into it - only the small slice below.

@@ -37,7 +37,7 @@ fn a_strided_texture_takes_its_recorded_byte_stride() {
 fn a_copied_strided_texture_keeps_its_stride() {
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
     const ORIG: u32 = 0x100;
     const COPY: u32 = 0x200;
     let mut st = VitaState::new(0, 0x1000, Box::new(DeterministicWorld::default()));

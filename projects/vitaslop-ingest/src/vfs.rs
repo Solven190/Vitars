@@ -1,8 +1,8 @@
 //! A tiny virtual filesystem seam over container contents.
 //!
 //! Ingestion reads app files by path without caring whether they come from a
-//! directory on disk (native), an in-memory zip (the NoNpDrm zip the user
-//! supplies), OPFS (the browser), or a RAM map (tests). All of those implement
+//! directory on disk, an in-memory zip (the NoNpDrm zip the user
+//! supplies), or a RAM map (tests). All of those implement
 //! [`Vfs`]; the ingest pipeline and the container sniffer take `&dyn Vfs`.
 //!
 //! Paths are '/'-separated and relative to the container root (no leading
@@ -23,23 +23,20 @@ pub trait Vfs {
     /// Take a file's bytes, giving up this backing's own copy when it can.
     ///
     /// The default COPIES (it is just [`read`](Vfs::read)), which is what a backing that
-    /// owns no copy - a directory on disk, OPFS - should do. A backing that holds the
+    /// owns no copy - a directory on disk - should do. A backing that holds the
     /// bytes in memory overrides it to MOVE them out.
     ///
     /// # Why this is not a micro-optimisation
     /// Mounting a decrypted dump reads every file out of the source vfs and into the
-    /// guest filesystem. When both are in-memory - which is the browser, where the whole
-    /// container arrives as bytes - a copying read means the title is resident TWICE at
-    /// once. Measured on a 1719 MB container: Chrome peaked at 8.01 GB and the worker
-    /// was killed, against a wasm32 heap ceiling of 4 GB. Moving instead of copying is
+    /// guest filesystem. When both are in-memory - a container that arrived as bytes -
+    /// a copying read means the title is resident TWICE at once, which on a phone is
     /// the difference between a run that boots and one that cannot.
     fn take(&mut self, path: &str) -> Result<Vec<u8>, Error> {
         self.read(path)
     }
 }
 
-/// An in-memory VFS backed by a path->bytes map. Backs the zip reader, the
-/// browser (bytes handed in from JS), and tests.
+/// An in-memory VFS backed by a path->bytes map. Backs the zip reader and tests.
 #[derive(Default)]
 pub struct MemVfs {
     files: BTreeMap<String, Vec<u8>>,
@@ -93,21 +90,17 @@ impl Vfs for MemVfs {
     }
 }
 
-/// A VFS over a directory on disk (native only - the fixture dump, and the
-/// on-disk decrypt cache).
-#[cfg(not(target_arch = "wasm32"))]
+/// A VFS over a directory on disk (the fixture dump, and the on-disk decrypt cache).
 pub struct DirVfs {
     root: std::path::PathBuf,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl DirVfs {
     pub fn new(root: impl Into<std::path::PathBuf>) -> Self {
         DirVfs { root: root.into() }
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Vfs for DirVfs {
     fn read(&self, path: &str) -> Result<Vec<u8>, Error> {
         let path = normalize(path);
@@ -146,7 +139,6 @@ impl Vfs for DirVfs {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;

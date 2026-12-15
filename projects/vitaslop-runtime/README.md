@@ -4,16 +4,16 @@
 > concepts and the why, not exact type names. Update it as the code changes so it
 > never goes stale.
 
-Engine-agnostic core (compiles to wasm32): guest memory, the NID dispatch, the
-scheduler, the host-call ABI, and the determinism seam. Holds no wasm engine; the
-host supplies one (vitaslop-native or the browser). This README is the
-authoritative design record for the host-call and concurrency model; other crates
+Engine-agnostic core: guest memory, the NID dispatch, the scheduler, the host-call
+ABI, and the determinism seam. Holds no CPU engine; the native host supplies one
+(Dynarmic) and drives this crate through the dispatch/scheduler seams. This README is
+the authoritative design record for the host-call and concurrency model; other crates
 point here.
 
 ## Host-call ABI
 
-- Guest calls a NID import stub, which the transpiler turned into an import trap
-  carrying a dense index. The runtime maps that index to a handler and dispatches.
+- Guest calls a NID import stub; the engine traps to the host carrying a dense
+  import index. The runtime maps that index to a handler and dispatches.
 - **Typed handlers (realized)**: each host function is written as a normal typed
   Rust function tagged `#[hostcall]` (the `vitaslop-hostcall` proc-macro); it
   generates the marshalling glue, so behavior stays hand-written and only the
@@ -75,28 +75,23 @@ program:
 ## Guest re-entry (thread entry, callbacks)
 
 Some host calls must run *guest* code: a thread's entry, a GXM ring callback. The
-engine-agnostic runtime cannot itself re-enter the wasm engine, so it records the
-intent and the engine host performs the call:
+engine-agnostic runtime cannot itself re-enter the engine, so it records the intent
+and the engine host performs the call:
 
 - `sceKernelCreateThread` allocates the thread its own stack and records
   `{entry, stack_top}`; `sceKernelStartThread` raises a `Reentry` (via
   `VitaState::start_thread`).
 - After each dispatch the engine host drains `ImportDispatch::take_reentry`. The
-  native `Vm` **saves the whole register file**, seeds r0/r1/sp for the entry,
-  calls the transpiled `f_<entry>` to completion, captures its r0, then **restores
+  native host **saves the whole register file**, seeds r0/r1/sp for the entry, runs
+  the engine at that guest address to completion, captures its r0, then **restores
   the register file** - so the re-entry is transparent to the interrupted thread.
   The result flows back through `set_thread_exit`, and `sceKernelWaitThreadEnd`
-  reads it. Bring-up model: one thread of control, workers run synchronously at
-  start (a valid cooperative serialization); preemptive multi-thread scheduling
-  over fibers is future work (see Concurrency model).
-- The thread entry is *address-taken* (a function pointer, never directly called),
-  so the transpiler must discover it as a **code pointer**, not via the direct-
-  call closure - see the transpiler README.
+  reads it.
 
 ## Handles vs heap (kept distinct)
 
-- **Heap** = the single shared linear guest arena. Hot path. Native wasm
-  loads/stores. This is what needs to be fast, and it already is.
+- **Heap** = the single shared guest arena. Hot path. This is what needs to be
+  fast, and it already is.
 - **Handles** = opaque IDs returned by create-calls (context, render target, sync
   object). Cold path, created rarely. Small integers into a host-side table. The
   guest never reads inside them.
@@ -106,27 +101,15 @@ intent and the engine host performs the call:
 
 ## Memory model
 
-- One shared linear memory (SharedArrayBuffer-backed in the browser) in every
-  mode, so representation never changes between single- and multi-worker. Other
-  workers (GPU, audio) read the same buffer.
-- Memory is behind an abstraction: shared linear memory in the browser, an mmap or
-  vector arena on native. The fast path (transpiled loads/stores) is identical;
-  only the backing differs.
-- Guest addresses are rebased (see the transpiler README). The CPU worker is the
+- One shared guest memory in every mode, so representation never changes between
+  single- and multi-worker. Other workers (GPU, audio) read the same buffer.
+- Memory is behind an abstraction (`GuestMemory`): the native host lends a
+  zero-copy slice (`SliceMemory`); other backings copy at host-call boundaries,
+  which is cheap because host calls happen only at kernel/GXM boundaries, never in
+  the hot loop.
+- Guest addresses are rebased by the linker (`src/link.rs`). The CPU worker is the
   sole writer; service workers only read at defined sync points, so sharing does
   not introduce races.
-- **Host-call memory seam (realized): `GuestMemory`.** The abstraction above is
-  live for host calls. `ImportDispatch`/`GuestCtx` reach guest memory through the
-  `GuestMemory` trait, not a raw `&mut [u8]`. Native wasmtime shares one address
-  space with the guest, so its impl (`SliceMemory`) is a zero-copy slice. In the
-  browser the guest runs as its **own** `WebAssembly` instance with its own linear
-  memory that this (wasm-bindgen) module cannot borrow as a Rust slice, so the
-  impl copies through a `Uint8Array` over the guest `ArrayBuffer` (in
-  `vitaslop-web::web_vm`). This is cheap because host calls happen only at
-  kernel/GXM boundaries, never in the hot loop. NOTE this is the two-separate-
-  memories model, not yet the single-shared-SharedArrayBuffer vision above:
-  unifying them (so GPU/audio service workers read one buffer) is future work tied
-  to the cooperative scheduler.
 - Leak discipline: guest-internal alloc/free stays inside the one arena (no
   per-object host allocation). Host bookkeeping that can leak - handle tables, the
   capture stream, the World log - is bounded and tied to guest destroy-calls.
@@ -143,18 +126,9 @@ intent and the engine host performs the call:
   threads on a core. A quantum (fixed retired-instruction count) preempts even
   without a blocking call, so guest busy-waits cannot deadlock the worker. The
   fixed quantum keeps this deterministic in single-worker mode.
-- **Realized (native, single guest thread)**: a blocking host call returns
-  `SvcOutcome::Yield` (a hint; run-to-completion hosts treat it as Continue). The
-  native scheduler (`vitaslop-native::Scheduler`) runs the guest on a wasmtime
-  async fiber: `Yield` suspends the fiber, and wasmtime fuel
-  (`fuel_async_yield_interval`) supplies the quantum. The host steps the guest one
-  frame per call (`run_frame`), injecting input between frames - this is what
-  drives the live desktop window. Proven bit-identical to the sync run-to-
-  completion path, and preemption is transparent (see the harness
-  `cube_scheduler` tests). Still future: multiple guest threads / a real run queue
-  (only the main thread exists so far), and the browser mechanism (JSPI or
-  Asyncify - the browser guest is its own WebAssembly instance and cannot suspend
-  mid-call the way a wasmtime fiber can).
+- **Realized (native)**: the threaded scheduler in `vitaslop-native` runs guest
+  threads over Dynarmic, with the shared policy in this crate deciding priority,
+  waits and frame counting.
 - **Sync primitives** (`vita/sync`, dual-mode): mutex, semaphore, event flag, and
   condition variable. Single-thread bring-up: uncontended success (a wait floors
   the count / assumes the bits set), correct for one thread of control plus

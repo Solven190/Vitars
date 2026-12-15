@@ -11,20 +11,18 @@
 //!      follow a byte copy of the work area, which is the exact antipattern that produced
 //!      the "wait on an uncreated LwCond" deadlock - fixed for the cond, still open here
 //!      until now. See `vitaslop-host-call-reference-semantics`.
-//!   2. **A lock whose state lives on the host cannot be inlined.** With the state here,
-//!      the uncontended take is a handful of wasm instructions and the boundary crossing
-//!      is gone; contention still reaches the host, which is the only side that can park
-//!      and wake a thread. Measured on a retail title after the GXM draw state was inlined, the
-//!      lock/unlock pair was the largest single block of host calls left: 101,155 crossings
-//!      in one profile window, 28,316 of each at one call site.
+//!   2. **A lock whose state lives on the host cannot be taken without a crossing.** With
+//!      the state here, the uncontended take is a handful of instructions on the guest's
+//!      own words; contention still reaches the host, which is the only side that can park
+//!      and wake a thread. Measured on a retail title, the lock/unlock pair was the largest
+//!      single block of host calls left: 101,155 crossings in one profile window, 28,316 of
+//!      each at one call site.
 //!
 //! Same move as [`super::gxmctx`], for the same two reasons in the same order.
 //!
 //! # Layout
-//! Four words at the front of the 32-byte work area. They are load-bearing in two places -
-//! the handlers in [`super::lwsync`] and the `InlineOp::LwMutexLock` form the transpiler
-//! emits - so [`layout`] hands the SAME constants to the emitter rather than letting it
-//! carry a second copy.
+//! Four words at the front of the 32-byte work area, defined once here for the handlers
+//! in [`super::lwsync`] and every other reader of the work area.
 //!
 //! # What the host still owns
 //! The parked-waiter QUEUE: a list of thread ids in arrival order, which is not a thing
@@ -40,7 +38,6 @@
 //! both can run.
 
 use crate::host_calls::GuestWords;
-use vitaslop_transpiler::LwMutexLayout;
 
 /// Byte offset of each word from the work-area pointer.
 pub mod off {
@@ -64,16 +61,16 @@ pub const BYTES: u32 = 0x10;
 
 /// >>> THE CONTENDED BIT, the top bit of the COUNT word: the host has a thread parked here.
 ///
-/// Under the browser's parallel run the inline lock and unlock are COMPARE-AND-SWAPS of the
-/// count word on several workers at once (`InlineOp::LwMutexLockSmp`), racing the host's
-/// slow path. A waiter count in a SEPARATE word cannot be made safe against that without a
+/// Under a parallel run the lock and unlock are COMPARE-AND-SWAPS of the count word on
+/// several workers at once, racing the host's slow path. A waiter count in a SEPARATE word
+/// cannot be made safe against that without a
 /// two-word handshake: an owner checking `waiters == 0` and then storing `count = 0` can
 /// interleave with a contender that read the count as held and is about to park - and the
 /// parked thread is never woken. With the bit IN the count word, the contender parks only if
 /// its CAS from the held value it read succeeds, and the owner's release is a CAS from a
 /// value WITHOUT the bit - so exactly one of them wins, and the loser goes to the host, which
 /// settles it under its mutex. Set and cleared only by the host; [`count`] masks it.
-/// [`off::WAITERS`] is still published for the single-baton inline form, which reads it.
+/// [`off::WAITERS`] is still published for single-baton readers.
 pub const CONTENDED: u32 = 1 << 31;
 
 /// The owner word of a free mutex. Every release to zero writes it BEFORE the count, so a
@@ -84,16 +81,6 @@ pub const NO_OWNER: u32 = u32::MAX;
 
 /// Size of `SceKernelLwMutexWork` (`SceInt64 data[4]`), the storage the guest supplies.
 pub const WORK_SIZE: u32 = 32;
-
-/// The offsets, packaged for the transpiler. One definition, two readers.
-pub fn layout() -> LwMutexLayout {
-    LwMutexLayout {
-        id: off::ID,
-        owner: off::OWNER,
-        count: off::COUNT,
-        waiters: off::WAITERS,
-    }
-}
 
 fn get(w: &dyn GuestWords, work: u32, offset: u32) -> u32 {
     w.word(work.wrapping_add(offset))
@@ -244,10 +231,9 @@ pub fn hand_to(w: &mut dyn GuestWords, work: u32, thid: i32, depth: u32, contend
 /// Take the mutex without the host's help, if it is uncontended and this pointer is the
 /// canonical work area. Returns whether it was taken.
 ///
-/// **This is the definition the emitted `InlineOp::LwMutexLock` is held against**, term
-/// for term - see `lwmutex_fast_paths_match_the_emitted_form`. The handler calls it first
-/// for exactly that reason: the inline and host paths then take the same decision from the
-/// same words, and the only thing the host adds is what to do when the answer is no.
+/// The handler calls this first, so the fast and contended paths take the same decision
+/// from the same words, and the only thing the host adds is what to do when the answer
+/// is no.
 pub fn fast_lock(w: &mut dyn GuestWords, work: u32, thid: i32, lock_count: u32) -> bool {
     if lock_count != 1 || !is_mutex(w, work) || get(w, work, off::WAITERS) != 0 {
         return false;
@@ -259,7 +245,7 @@ pub fn fast_lock(w: &mut dyn GuestWords, work: u32, thid: i32, lock_count: u32) 
         return false;
     }
     if held == 0 {
-        // A compare-and-swap, so the host's take is atomic against the inline parallel form
+        // A compare-and-swap, so the host's take is atomic against a parallel take
         // (a single-baton backing's swap is a plain read and write - the same thing there).
         return take_free(w, work, thid, 1, false);
     }
@@ -272,18 +258,16 @@ pub fn fast_lock(w: &mut dyn GuestWords, work: u32, thid: i32, lock_count: u32) 
 }
 
 /// Release a mutex this thread holds, if nothing is parked on it. Returns whether it was
-/// released. The mirror of [`fast_lock`], and the definition
-/// `InlineOp::LwMutexUnlock` is held against.
+/// released. The mirror of [`fast_lock`].
 ///
 /// A release to zero writes [`NO_OWNER`] BEFORE the count, as every release to zero must. It
 /// used to leave the owner stale ("every reader tests the count first"), which stopped being
-/// true once the inline parallel lock existed: that lock reads "held, and the owner is me"
-/// as a RECURSIVE take: thread B releases through here (owner left = B), thread A takes the
-/// mutex inline (count 0 -> 1, owner not yet written), and B, locking again inline in that
-/// window, reads its own stale id and "recurses" into a mutex A holds. (A GPU-heap allocator
-/// crash first blamed on this window was MEASURED to be something else - an occupancy count
-/// kept beside the lock never saw two holders, and the crash reproduced with the inline form
-/// off. See `jpeg::do_get_output_info`.)
+/// true once a parallel lock existed: that lock reads "held, and the owner is me" as a
+/// RECURSIVE take: thread B releases through here (owner left = B), thread A takes the
+/// mutex (count 0 -> 1, owner not yet written), and B, locking again in that window, reads
+/// its own stale id and "recurses" into a mutex A holds. (A GPU-heap allocator crash first
+/// blamed on this window was MEASURED to be something else - an occupancy count kept beside
+/// the lock never saw two holders. See `jpeg::do_get_output_info`.)
 pub fn fast_unlock(w: &mut dyn GuestWords, work: u32, thid: i32, unlock_count: u32) -> bool {
     if unlock_count != 1 || !is_mutex(w, work) || get(w, work, off::WAITERS) != 0 {
         return false;
@@ -352,11 +336,6 @@ mod tests {
         assert!(
             BYTES <= WORK_SIZE,
             "{BYTES} bytes against a SceKernelLwMutexWork of {WORK_SIZE}"
-        );
-        assert_eq!(
-            layout().top() + 4,
-            BYTES,
-            "the emitter's pointer bound covers every word"
         );
     }
 

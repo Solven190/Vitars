@@ -65,15 +65,13 @@ impl VitaState {
     /// The tick `sceRtcGetCurrentTick` writes: microseconds since the SceRtc epoch.
     ///
     /// The SAME expression the handler uses, factored out so the HOST MIRROR block and
-    /// `crate::vita::services::rtc::rtc_get_current_tick` cannot drift - the inline form is a
-    /// second implementation of the call and nothing else in the system would notice them
-    /// disagreeing (`mirror_matches_its_handlers` holds them to it).
+    /// `crate::vita::services::rtc::rtc_get_current_tick` cannot drift
+    /// (`mirror_matches_its_handlers` holds them to it).
     ///
     /// `&self`, unlike [`guest_wall_us`](Self::guest_wall_us), because the mirror snapshot has
-    /// only a shared borrow - which is also the reason the SINGLE-THREAD arm is not mirrored:
-    /// there the wall clock is the host's own and moves while guest code runs, so
-    /// [`crate::vita::services::inline_op`] withholds the inline form rather than serve a value
-    /// the mirror contract does not cover.
+    /// only a shared borrow. Under the SINGLE-THREAD arm the wall clock is the host's own
+    /// and moves while guest code runs, so the handler answers there rather than the block
+    /// serving a value the mirror contract does not cover.
     pub fn guest_wall_tick(&self) -> u64 {
         crate::vita::services::rtc::RTC_UNIX_EPOCH_TICKS
             .wrapping_add(GUEST_WALL_EPOCH_US.wrapping_add(self.virtual_us))
@@ -472,7 +470,7 @@ impl VitaState {
     ///
     /// >>> RAISED 256 -> 4096 (2026-09-17) because a SUSPEND IS THE EXPENSIVE UNIT. MEASURED in
     /// the browser on that football title with the yield inlined: forcing one suspend per 256
-    /// elided yields (`inline_elide_run_at_cap`) added ~37 suspends a frame and ~3.5 ms of
+    /// elided yields added ~37 suspends a frame and ~3.5 ms of
     /// host-call time - about 0.1 ms per JSPI suspend and resume. The fuel preemption still
     /// bounds every deferral; this cap is the safety net behind it, and 4096 iterations of a
     /// pacing spin is ~25 ms of guest time, under the preemption interval's own worst case.
@@ -507,22 +505,6 @@ impl VitaState {
     #[inline]
     pub fn set_mirror_block_base(&mut self, addr: u32) {
         self.yields.set_mirror_base(addr);
-    }
-
-    /// Whether the inlined `DelayYield` has already elided a whole cap of yields this slice
-    /// (the mirror's `SLOT_ELIDE_RUN` word), so the yield that just reached the host is the
-    /// one the cap means to suspend. Resets the host's own count with it: the resume that
-    /// follows republishes zero and the inline form starts a fresh run.
-    pub fn inline_elide_run_at_cap(&mut self, ctx: &GuestCtx) -> bool {
-        let Some(base) = self.yields.mirror_base() else {
-            return false;
-        };
-        let run = ctx.read_u32(base.wrapping_add(vita::mirror::SLOT_ELIDE_RUN * 4));
-        if run < Self::ELIDE_RUN_CAP {
-            return false;
-        }
-        self.yields.reset_run();
-        true
     }
 
     /// Record what the last refresh published for `SLOT_YIELD_FREE`.

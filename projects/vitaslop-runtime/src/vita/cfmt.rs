@@ -586,7 +586,7 @@ mod tests {
     use super::*;
     use crate::VFP_ARG_COUNT;
     use crate::host_calls::{GuestCtx, SliceMemory};
-    use vitaslop_transpiler::abi::{REG_COUNT, SP};
+    use crate::{REG_COUNT, SP};
 
     /// A typed variadic argument, laid out per AAPCS by [`render`].
     enum Arg<'a> {

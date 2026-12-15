@@ -6,8 +6,7 @@
 //! and mute buttons and (on Esc or the menu button) the menu over it in the same command
 //! encoder. The rules - what a setting is, which knob it means, what a title record holds -
 //! are the shared ones in `vitaslop-frontend`; this file is only the drawing and the wiring.
-//! The screens follow the browser front end's (`web/index.html`, `app.js`, `player.js`)
-//! control for control; where the desktop has no use for one (the touch pad) it says so here.
+//! Where the desktop has no use for a control (the touch pad) it says so here.
 
 mod import;
 mod play;
@@ -38,7 +37,7 @@ use crate::retail::{DesktopInput, GameDraw, RetailGfx, RetailGuest, SharedInput}
 use crate::session::{Session, Stats};
 use crate::controller_diagram;
 
-// The browser front end's palette (`web/app.css` `:root`), so the two read as one product.
+// The shell palette.
 pub(crate) const BG: Color32 = Color32::from_rgb(0x0b, 0x0b, 0x12);
 pub(crate) const PANEL: Color32 = Color32::from_rgb(0x14, 0x14, 0x1f);
 pub(crate) const PANEL_2: Color32 = Color32::from_rgb(0x1b, 0x1b, 0x29);
@@ -129,7 +128,7 @@ impl Draft {
     }
 }
 
-/// The guest being built on a thread (decrypt + link + transpile).
+/// The guest being built on a thread (decrypt + link + build).
 struct Loading {
     title_id: String,
     title: String,
@@ -1891,10 +1890,10 @@ impl Shell {
                 });
                 let rear_changed = d.changed("rearTouch");
                 check_row(ui, &mut d.s.rear_touch, "Rear touch panel", Some("For the few games that use the back of the console: drag with the RIGHT mouse button to touch it."), rear_changed);
-                // The browser's "On-screen controls" card, reduced to what a window can do: over
+                // The on-screen controls, reduced to what a window can do: over
                 // the game or not at all (a computer has no touch, so Auto keeps them hidden).
                 let mut on_screen = touchpad::shown(&d.s.pad);
-                if check_row(ui, &mut on_screen, "Show the on-screen controls", Some("The browser's touch controls over the game: they light up as you press keys or pad buttons, the sticks follow your pad, and the mouse can press them."), d.changed("pad")) {
+                if check_row(ui, &mut on_screen, "Show the on-screen controls", Some("Touch controls over the game: they light up as you press keys or pad buttons, the sticks follow your pad, and the mouse can press them."), d.changed("pad")) {
                     d.s.pad.mode = if on_screen { PadMode::Overlay } else { PadMode::Auto };
                 }
                 if on_screen {
@@ -2112,7 +2111,7 @@ impl Shell {
         ui.label(bold("About").size(22.0).color(INK));
         card(ui, |ui| {
             ui.label(format!(
-                "vitaslop is a clean-room PlayStation Vita emulator. This is its desktop app: a title's ARM code is translated to WebAssembly and run natively, its GPU stream is drawn with your graphics card, and everything you import stays in this computer's vitaslop folder ({}). No server, no console firmware, no downloads from anywhere.",
+                "vitaslop is a clean-room PlayStation Vita emulator. This is its desktop app: a title's ARM code runs on the Dynarmic CPU engine, its GPU stream is drawn with your graphics card, and everything you import stays in this computer's vitaslop folder ({}). No server, no console firmware, no downloads from anywhere.",
                 library::home().display()
             ));
             ui.horizontal_wrapped(|ui| {

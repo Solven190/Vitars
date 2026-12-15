@@ -1026,6 +1026,11 @@ pub struct Capture {
     /// (0 outside the preemptive scheduler). Lets a trace be split by thread - e.g. to
     /// see what the main thread did versus a worker.
     pub trace_thid: Vec<i32>,
+    /// The most recent serviced calls with arguments and return value,
+    /// bounded to [`LAST_CALLS_CAP`]. The NID-only trace cannot say
+    /// whether a call returned what the guest expected; this ring is
+    /// what an abort report prints so the deciding call is visible.
+    pub last_calls: Vec<CallRecord>,
     /// Bytes the guest wrote to the debug console (sceClibPrintf and friends), in
     /// order. This is the blob-free "it printed" signal for the hello corpus: the
     /// Vita has no framebuffer console for these, so the host is the sink. Also fed
@@ -1106,6 +1111,22 @@ pub struct Capture {
 /// half is dropped, so memory stays bounded (~32 MB at the cap) while every
 /// consumer keeps at least [`TRACE_CAP`]/2 of recent history.
 pub const TRACE_CAP: usize = 4 << 20;
+
+/// One serviced host call as the guest made it: function, thread,
+/// r0..r3 arguments, return address, and the r0 the handler left
+/// (`None` while the handler is still running or parked).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallRecord {
+    pub func_nid: u32,
+    pub thid: i32,
+    pub args: [u32; 4],
+    pub lr: u32,
+    pub ret: Option<u32>,
+}
+
+/// Upper bound on retained [`CallRecord`]s; the oldest half drops at
+/// the cap, like the NID trace.
+pub const LAST_CALLS_CAP: usize = 128;
 
 /// The FNV-1a offset basis, the seed of the determinism signature fold.
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1837,6 +1858,68 @@ impl Capture {
         self.trace_thid.push(thid);
     }
 
+    /// Record one serviced call's arguments before its handler runs;
+    /// [`Capture::finish_last_call`] fills the return value after.
+    #[inline]
+    pub fn record_last_call(&mut self, func_nid: u32, thid: i32, args: [u32; 4], lr: u32) {
+        if self.last_calls.len() >= LAST_CALLS_CAP {
+            self.last_calls.drain(..LAST_CALLS_CAP / 2);
+        }
+        self.last_calls.push(CallRecord {
+            func_nid,
+            thid,
+            args,
+            lr,
+            ret: None,
+        });
+    }
+
+    /// Fill the return value of the most recent [`CallRecord`] for
+    /// `func_nid` on `thid`. A handler that parks for a guest call
+    /// leaves it `None`: the call has not returned to the guest yet.
+    #[inline]
+    pub fn finish_last_call(&mut self, func_nid: u32, thid: i32, ret: u32) {
+        if let Some(record) = self
+            .last_calls
+            .iter_mut()
+            .rev()
+            .find(|r| r.func_nid == func_nid && r.thid == thid && r.ret.is_none())
+        {
+            record.ret = Some(ret);
+        }
+    }
+
+    /// Fill the return value of `thid`'s most recent unfinished call
+    /// from the resume-code channel: a blocked wait's real answer
+    /// (timeout, deletion, pattern) arrives there, not in r0 at park
+    /// time, where handlers preset a placeholder.
+    #[inline]
+    pub fn finish_resumed_call(&mut self, thid: i32, ret: u32) {
+        if let Some(record) = self
+            .last_calls
+            .iter_mut()
+            .rev()
+            .find(|r| r.thid == thid && r.ret.is_none())
+        {
+            record.ret = Some(ret);
+        }
+    }
+
+    /// Drop the most recent unfinished record for `func_nid` on
+    /// `thid`: a dispatch parking on a guest call is replayed from
+    /// the top when the callback returns, and recording every replay
+    /// would strand identical phantom entries in the ring.
+    #[inline]
+    pub fn pop_last_call(&mut self, func_nid: u32, thid: i32) {
+        if let Some(pos) = self
+            .last_calls
+            .iter()
+            .rposition(|r| r.func_nid == func_nid && r.thid == thid && r.ret.is_none())
+        {
+            self.last_calls.remove(pos);
+        }
+    }
+
     /// Note an unimplemented call once (deduplicated by NID pair).
     pub fn note_unimplemented(&mut self, library_nid: u32, func_nid: u32, name: &str) {
         if !self
@@ -1853,6 +1936,28 @@ impl Capture {
 #[cfg(test)]
 mod display_frame_tests {
     use super::*;
+
+    #[test]
+    fn last_calls_ring_keeps_args_and_return_and_stays_bounded() {
+        let mut capture = Capture::default();
+        capture.record_last_call(0x1111, 0x40, [1, 2, 3, 4], 0x8100_0001);
+        capture.record_last_call(0x2222, 0x40, [5, 6, 7, 8], 0x8100_0003);
+        capture.finish_last_call(0x1111, 0x40, 0xdead);
+        assert_eq!(capture.last_calls[0].args, [1, 2, 3, 4]);
+        assert_eq!(capture.last_calls[0].ret, Some(0xdead));
+        assert_eq!(capture.last_calls[1].ret, None);
+        // A blocked wait finishes through the resume code, and a
+        // guest-call replay pops its record instead of duplicating.
+        capture.finish_resumed_call(0x40, 0x8002_0000);
+        assert_eq!(capture.last_calls[1].ret, Some(0x8002_0000));
+        capture.record_last_call(0x3333, 0x40, [9; 4], 0x8100_0005);
+        capture.pop_last_call(0x3333, 0x40);
+        assert_eq!(capture.last_calls.len(), 2);
+        for i in 0..(LAST_CALLS_CAP * 2) {
+            capture.record_last_call(i as u32, 0x40, [0; 4], 0);
+        }
+        assert!(capture.last_calls.len() <= LAST_CALLS_CAP);
+    }
 
     #[test]
     fn a_cpu_frame_is_repacked_by_pitch_with_opaque_alpha() {

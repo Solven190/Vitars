@@ -25,9 +25,9 @@ pub enum PixelFormat {
     /// No H.264 decoder produces RGB natively - the format is 4:2:0 by construction - so a
     /// frame in this form has already been converted by whoever decoded it. It appears
     /// because a platform decoder is entitled to hand back what suits its own pipeline:
-    /// MEASURED, Chrome on an Android PowerVR device delivers WebCodecs frames as `RGBA`,
-    /// where the same browser on a desktop delivers `I420`. Refusing it means no video on
-    /// that device, so it is carried, and [`Frame::copy_to_i420`] converts back.
+    /// MEASURED on an Android PowerVR device, a platform decoder there delivered
+    /// frames as `RGBA` where a desktop delivered `I420`. Refusing it means no video on
+    /// such a device, so it is carried, and [`Frame::copy_to_i420`] converts back.
     Rgba,
 }
 
@@ -461,8 +461,8 @@ mod rgba_round_trip_tests {
     ///
     /// # Why this test exists at all
     ///
-    /// The RGBA path only happens on a device: Chrome on an Android PowerVR phone delivers
-    /// WebCodecs frames as `RGBA`, and the same browser on this desktop delivers `I420`, so
+    /// The RGBA path only happens on a device: an Android PowerVR phone's decoder
+    /// delivered `RGBA` where this desktop delivers `I420`, so
     /// the conversion cannot be reached by running anything here. Testing it against the
     /// INVERSE conversion needs no device and no decoder - the two matrices either agree or
     /// they do not.

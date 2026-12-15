@@ -82,15 +82,15 @@ const DEFAULT_BANDWIDTH_KIBPS: u64 = 50 * 1024;
 /// round-trip a read pays whatever its size, so a stream of small reads is not free either.
 const DEFAULT_REQUEST_US: u64 = 200;
 
-/// >>> THROUGH THE KNOB SEAM, NOT `std::env` - THE BROWSER HAS NO ENVIRONMENT.
+/// >>> THROUGH THE KNOB SEAM, NOT `std::env` DIRECTLY.
 ///
 /// Every knob below (`VITASLOP_IO_BANDWIDTH_KIBPS`, `VITASLOP_IO_REQUEST_US`,
-/// `VITASLOP_IO_PARK_THRESHOLD_US`) used to read `std::env::var` directly, which on wasm32
-/// always returns nothing - so the whole storage model was UNCONFIGURABLE on the one engine
-/// where its cost was ever observed, and an A/B against it silently ran a single arm
-/// [[vitaslop-a-verdict-over-a-broken-key-is-void]]. Found when a device dump reported
-/// `sceIoPread` at 1,497 us/call: a park paid in >= 2 ms blocks is exactly this model's
-/// shape, and there was no way to switch it off there and see.
+/// `VITASLOP_IO_PARK_THRESHOLD_US`) used to read `std::env::var` directly, which a
+/// host embedder supplying knobs through its own table cannot set - so the whole
+/// storage model was UNCONFIGURABLE there, and an A/B against it silently ran a
+/// single arm [[vitaslop-a-verdict-over-a-broken-key-is-void]]. Found when a device
+/// dump reported `sceIoPread` at 1,497 us/call: a park paid in >= 2 ms blocks is
+/// exactly this model's shape, and there was no way to switch it off there and see.
 ///
 /// Identical on the desktop - `knobs::var` falls through to `std::env::var` - and identical
 /// with no knob set, which is every product run.
@@ -773,7 +773,9 @@ pub(super) fn io_chstat_by_fd(
 
 /// Devices this filesystem actually serves, by mount name. A devctl naming
 /// anything else names a device that is not there.
-const KNOWN_DEVICES: [&str; 6] = ["app0", "ux0", "savedata0", "addcont0", "tty0", "host0"];
+const KNOWN_DEVICES: [&str; 9] = [
+    "app0", "ux0", "savedata0", "addcont0", "tty0", "tty1", "tty2", "tty3", "host0",
+];
 
 /// How a `sceIoDevctl` call classifies before any command dispatch.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1107,6 +1109,22 @@ mod tests {
         }
         // The opt block is read, never written.
         assert_eq!(mem[412..424], [0xEF, 0xBE, 0xAD, 0xDE].repeat(3)[..]);
+    }
+
+    #[test]
+    fn every_tty_device_opens_as_console_and_captures_writes() {
+        // SceLibc openStdio opens tty1:/tty2: for stdout/stderr beside
+        // tty0:; refusing them loses the guest's assert text.
+        let mut st = state();
+        // openStdio's own flags: stdin read-only, stdout/stderr
+        // write-only, the fourth device read-write.
+        for (tty, flags) in [("tty0:", 1), ("tty1:", 2), ("tty2:", 2), ("tty3:", 3)] {
+            let fd = st.io_open(tty, flags);
+            assert!(fd >= 3, "{tty} must open as console, got {fd}");
+            assert_eq!(st.io_write(fd, b"assert text\n"), Some(12));
+        }
+        assert_eq!(st.capture.stdout, b"assert text\n".repeat(4));
+        assert!(st.io_open("tty4:", 3) < 0, "no tty4 device exists");
     }
 
     #[test]

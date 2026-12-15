@@ -6,8 +6,8 @@
 //! `decrypt_container` takes a [`Vfs`](super::vfs::Vfs) whose `read` returns a whole
 //! file, and builds a whole [`Game`](super::pipeline::Game) in memory. That is the
 //! right shape for a test and for a desktop with the title already extracted, and
-//! the wrong shape for the product's import: a retail pkg is up to 3.3 GB, a wasm32
-//! heap is 4 GB with the emulator in it, and a phone has less than that in total.
+//! the wrong shape for the product's import: a retail pkg is up to 3.3 GB, and a
+//! phone has less memory than that in total.
 //! Everything here works in bounded chunks. The pkg layer is AES-CTR, which seeks;
 //! the PFS layer is per-page CBC-CTS with a per-page HMAC, which is why
 //! [`GameData::decrypt_page`] exists; a zip's stored entries are byte ranges.
@@ -20,13 +20,12 @@
 //!
 //! The output is exactly the dump tree `pipeline::dump_entries` writes
 //! (`vitaslop-dump.txt`, `files/...`, `modules/...`), so everything downstream -
-//! `mount_dump_lazy`, the browser's OPFS backing, the desktop's `load_dump` - is
+//! `mount_dump_lazy`, the desktop's `load_dump` - is
 //! unchanged and cannot tell which path produced the tree. The manifest is written
 //! LAST: its presence is what marks the import complete.
 //!
-//! Platform I/O stays behind [`ByteSource`] and [`DumpSink`]. The browser implements
-//! them over `FileReaderSync` + OPFS sync access handles in a worker; the desktop
-//! over `std::fs`.
+//! Platform I/O stays behind [`ByteSource`] and [`DumpSink`], implemented by
+//! each host over its own file access (`std::fs` on desktop and Android).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -94,7 +93,7 @@ pub struct Probe {
     /// will fail at the PFS layer, and the UI should say so before starting.
     pub missing_work_bin: bool,
     /// Every dump-relative path [`import`] MAY write, in order, the manifest last. A
-    /// sink that must open its files asynchronously (OPFS) opens these before the one
+    /// sink that must open its files up front opens these before the one
     /// synchronous import call. A superset: a module-named file that turns out not to
     /// be a SELF is listed under `modules/` and never written.
     pub outputs: Vec<String>,

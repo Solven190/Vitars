@@ -1,15 +1,14 @@
 //! Platform-native AAC decoding, behind one API.
 //!
 //! A movie's sound track is AAC, the Vita decodes it in `SceAudiodec`, and every host this
-//! engine runs on already has an AAC decoder - Media Foundation on Windows, WebCodecs in a
-//! browser. This crate reaches whichever one is there and hands back interleaved signed-16
+//! engine runs on already has an AAC decoder - Media Foundation on Windows, MediaCodec on
+//! Android. This crate reaches whichever one is there and hands back interleaved signed-16
 //! PCM, which is what the guest's own audio path wants.
 //!
 //! # Submit and poll, not decode
 //!
-//! In a browser the decoded audio arrives on a callback that only runs when the worker
-//! returns to the event loop, so no call here can promise "the PCM for this frame" on
-//! return. The seam is therefore the same one the video path uses: SUBMIT an access unit,
+//! A platform decoder is pipelined, so no call here can promise "the PCM for this frame"
+//! on return. The seam is therefore the same one the video path uses: SUBMIT an access unit,
 //! POLL for whatever has come back. A caller that needs the PCM synchronously - and the
 //! guest's `sceAudiodecDecode` does - gets it by running AHEAD, which it can, because the
 //! stream comes out of a container it is already demultiplexing.
@@ -137,8 +136,8 @@ impl Decoder {
 /// wants to know what they say before opening anything.
 ///
 /// Two things make this worth parsing here rather than trusting the container: a track
-/// header can disagree with the config the decoder is actually given, and a browser needs
-/// the sample rate and channel count in its `configure()` call as numbers, not as bytes.
+/// header can disagree with the config the decoder is actually given, and a platform
+/// decoder needs the sample rate and channel count as numbers, not as bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioSpecificConfig {
     /// MPEG-4 Audio Object Type. 2 is AAC-LC, which is what a Vita movie carries.

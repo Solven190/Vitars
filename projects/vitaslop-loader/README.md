@@ -4,9 +4,9 @@
 > concepts and the why, not exact type names. Update it as the code changes so it
 > never goes stale.
 
-Parses a Vita executable into a Module the transpiler can consume: base address,
+Parses a Vita executable into a Module the linker and engine can consume: base address,
 entry point, segments, and resolved NID imports. Pure bounds-checked byte
-reading, no dependencies, wasm-clean.
+reading, no dependencies.
 
 ## Input formats: velf and SELF/fSELF
 
@@ -27,7 +27,7 @@ reading, no dependencies, wasm-clean.
 - **Unencrypted fSELF is loadable, compressed or not** - both `vita-make-fself`
   homebrew forms. Compressed segments are inflated by the loader's own
   dependency-free zlib/DEFLATE (`inflate.rs`), so no zlib crate and still
-  wasm-clean. Encrypted segments (retail titles) return `EncryptedSelf`; a
+  dependency-free. Encrypted segments (retail titles) return `EncryptedSelf`; a
   segment that fails to inflate returns `CompressedSelf`. Retail decryption is
   out of scope (no keys, license posture).
 - `vita-make-fself` patches `module_nid` (sha256 of the velf) into the copy, so
@@ -50,7 +50,7 @@ reading, no dependencies, wasm-clean.
 
 - Yields module name, module NID, base address, entry, segments, and a list of
   imports. Each import is a library NID + function NID + stub address.
-- This feeds the transpiler two things: the entry point(s) to start discovery
+- This feeds the linker and engine two things: the entry point(s) to start
   from, and the stub addresses so a call to a stub becomes a host import trap
   carrying that import's dense index.
 

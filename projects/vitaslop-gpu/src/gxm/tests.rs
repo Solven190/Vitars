@@ -1,23 +1,9 @@
 //! The renderer's unit tests that span its files: GXM enum mappings, the fallback evidence,
-//! the wasm clock rule, the texture budget and its accounting, the cache bounds, and the
+//! the texture budget and its accounting, the cache bounds, and the
 //! content hash.
 
 use super::*;
 
-#[cfg(test)]
-/// `std::time::Instant` must not be constructed anywhere in this file except inside
-/// [`Stopwatch`], because it PANICS on `wasm32-unknown-unknown` and this file is compiled
-/// for the browser.
-///
-/// # Why a source grep rather than a type
-/// The panic is a RUNTIME one: `Instant::now()` compiles for wasm32 perfectly happily and
-/// dies the moment it is called, so neither the wasm build nor the desktop tests can catch
-/// it. It shipped exactly that way - a pipeline-build timer added to `build_gxp_pipeline`
-/// killed the browser's run worker on the first frame it rendered anything, with a stack
-/// reading `time not implemented on this platform`, while `cargo build --target
-/// wasm32-unknown-unknown` was green. The doc comment on `wasm_now` had warned about this
-/// for a whole session before that happened, which is the argument for a test over a
-/// comment.
 /// The guest's stencil enums reach the pipeline unchanged in meaning. A HUD's whole shape
 /// is a `NEVER` quad whose FAIL op REPLACEs a bit and an `EQUAL` fill that tests it; a
 /// misplaced func field or op table draws every masked quad whole.
@@ -143,76 +129,6 @@ mod fallback_evidence_tests {
         assert!(first.contains("dmVydA=="), "carries the vertex container: {first}");
         assert!(first.contains("ZnJhZw=="), "carries the fragment container: {first}");
         assert_eq!(super::blob_evidence(0xAAAA), "", "spent - a second refusal is quiet");
-    }
-}
-
-#[cfg(test)]
-mod wasm_clock_tests {
-    /// The only lines allowed to name it: the `Stopwatch` field, its constructor, and prose.
-    #[test]
-    fn nothing_constructs_a_std_instant_outside_the_stopwatch() {
-        // Spelled in halves so this test's OWN source does not match the needle - the
-        // first version of it failed on itself, which is funny once and then is just a
-        // broken test.
-        let needle = concat!("std::time::", "Instant", "::now()");
-        // EVERY file of the renderer, not one: the module is split across
-        // `gpu_state.rs`, `cube_pipeline.rs`, the platform seam half
-        // (`vitaslop-platform/src/gpu.rs`), and the files under `gxm/`, and a
-        // rule checked against one of them is a rule the rest are free to break.
-        let sources = [
-            ("gpu_state.rs", include_str!("../gpu_state.rs")),
-            ("platform/gpu.rs", include_str!("../../../vitaslop-platform/src/gpu.rs")),
-            ("cube_pipeline.rs", include_str!("../cube_pipeline.rs")),
-            ("gxm/mod.rs", include_str!("mod.rs")),
-            ("gxm/buffers.rs", include_str!("buffers.rs")),
-            ("gxm/build_pipeline.rs", include_str!("build_pipeline.rs")),
-            ("gxm/caches.rs", include_str!("caches.rs")),
-            ("gxm/clip.rs", include_str!("clip.rs")),
-            ("gxm/coverage.rs", include_str!("coverage.rs")),
-            ("gxm/encode.rs", include_str!("encode.rs")),
-            ("gxm/fallback.rs", include_str!("fallback.rs")),
-            ("gxm/gxp_types.rs", include_str!("gxp_types.rs")),
-            ("gxm/inputs.rs", include_str!("inputs.rs")),
-            ("gxm/live.rs", include_str!("live.rs")),
-            ("gxm/live_bind.rs", include_str!("live_bind.rs")),
-            ("gxm/live_prepare.rs", include_str!("live_prepare.rs")),
-            ("gxm/pipeline_state.rs", include_str!("pipeline_state.rs")),
-            ("gxm/prepare.rs", include_str!("prepare.rs")),
-            ("gxm/renderer_chain.rs", include_str!("renderer_chain.rs")),
-            ("gxm/renderer_reports.rs", include_str!("renderer_reports.rs")),
-            ("gxm/renderer_timestamps.rs", include_str!("renderer_timestamps.rs")),
-            ("gxm/renderer_pass.rs", include_str!("renderer_pass.rs")),
-            ("gxm/renderer_resources.rs", include_str!("renderer_resources.rs")),
-            ("gxm/renderer_rtt.rs", include_str!("renderer_rtt.rs")),
-            ("gxm/renderer_warm.rs", include_str!("renderer_warm.rs")),
-            ("gxm/repack.rs", include_str!("repack.rs")),
-            ("gxm/reports.rs", include_str!("reports.rs")),
-            ("gxm/resident.rs", include_str!("resident.rs")),
-            ("gxm/rtt.rs", include_str!("rtt.rs")),
-            ("gxm/tests.rs", include_str!("tests.rs")),
-            ("gxm/textures.rs", include_str!("textures.rs")),
-            ("gxm/timestamps.rs", include_str!("timestamps.rs")),
-            ("gxm/uniforms.rs", include_str!("uniforms.rs")),
-            ("gxm/uploads.rs", include_str!("uploads.rs")),
-            ("gxm/vertex.rs", include_str!("vertex.rs")),
-        ];
-        let offenders: Vec<(&str, usize, &str)> = sources
-            .iter()
-            .flat_map(|(file, src)| {
-                src.lines()
-                    .enumerate()
-                    .filter(|(_, l)| l.contains(needle))
-                    .filter(|(_, l)| !l.contains("Stopwatch { start:"))
-                    // Prose, including the doc comment on this very test.
-                    .filter(|(_, l)| !l.trim_start().starts_with("///"))
-                    .filter(|(_, l)| !l.trim_start().starts_with("//"))
-                    .map(move |(n, l)| (*file, n + 1, l.trim()))
-            })
-            .collect();
-        assert!(
-            offenders.is_empty(),
-            "{needle} panics on wasm32 and this file runs in the browser - use `Stopwatch::start()`. Offending lines: {offenders:?}"
-        );
     }
 }
 

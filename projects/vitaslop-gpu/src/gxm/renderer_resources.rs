@@ -552,30 +552,6 @@ impl GxmRenderer {
                 let Some(size) = wgpu::BufferSize::new(need) else {
                     return;
                 };
-                // >>> ON THE WEB, STRAIGHT INTO THE BROWSER'S MAPPING.
-                //
-                // wgpu's web `BufferViewMut` is a COPY: the first write pulls the whole
-                // mapped range into the wasm heap (`Uint8Array::to_vec`), and the drop
-                // `set`s it all back - three passes over every uploaded byte, MEASURED at
-                // 1.4% + 0.5% of the busy worker on a baseball title. The read view's `Uint8Array` is
-                // the mapped `ArrayBuffer` itself, and WebGPU does not care which kind of
-                // view a mapped range is written through, so one `set` from a view of
-                // `data` does the whole upload. Same allocation, same copy command as
-                // `StagingBelt::write_buffer` issues.
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let four = const { wgpu::BufferSize::new(wgpu::COPY_BUFFER_ALIGNMENT).unwrap() };
-                    let s = belt.allocate(size, four);
-                    encoder.copy_buffer_to_buffer(s.buffer(), s.offset(), buf, at, size.get());
-                    let view = s.get_mapped_range().expect("staging belt chunk is mapped");
-                    // SAFETY: nothing allocates between `view` and `set`, so the wasm memory
-                    // the view borrows cannot move under it.
-                    unsafe {
-                        view.as_uint8array().set(&js_sys::Uint8Array::view(data), 0);
-                    }
-                    return;
-                }
-                #[allow(unreachable_code)]
                 let mut view = belt.write_buffer(encoder, buf, at, size);
                 // `need` is `data.len()` rounded UP to the copy alignment, so the source is
                 // never longer than the view. The tail past the data is padding no draw

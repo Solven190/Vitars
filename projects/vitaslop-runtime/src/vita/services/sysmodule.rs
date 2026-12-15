@@ -221,7 +221,7 @@ mod sysmodule_internal_tests {
     use crate::host_calls::{GuestCtx, VitaState};
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, SvcOutcome, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     #[test]
     fn sysmodule_internal_modules_dispatch_with_lifecycle() {

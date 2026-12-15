@@ -2,9 +2,8 @@
 //! guest address space, run one-at-a-time and switched at their blocking points.
 //!
 //! This is the *policy* half of the preemptive model - the part that is identical
-//! whatever runs the guest code underneath. Native uses wasmtime async fibers; the
-//! browser uses Web Workers over a shared `SharedArrayBuffer`. Both drive this same
-//! loop through two small traits:
+//! whatever runs the guest code underneath. The native host drives this loop through
+//! two small traits:
 //!
 //! - [`GuestThread`] is one suspendable guest thread. [`resume`](GuestThread::resume)
 //!   runs it (servicing however many non-blocking host calls it makes) until it hits
@@ -14,17 +13,16 @@
 //!
 //! The scheduling discipline - strict priority with round-robin within a level,
 //! deadlock detection with a virtual-clock jump for timed waits, and frame counting
-//! at each display flip - lives here and is shared verbatim. See the native
-//! `threaded.rs` (the wasmtime engine) and the browser scheduler for the two
-//! [`GuestEngine`] implementations.
+//! at each display flip - lives here and is shared verbatim. See the native host for
+//! the [`GuestEngine`] implementation.
 //!
 //! # Why cooperative and single-guest-at-a-time
 //! Only one guest thread runs at any instant; a thread yields control only at a host
 //! call (a blocking primitive, or a preemption slice). Because no two guest threads
 //! ever touch memory truly concurrently, the shared memory needs no atomics for
 //! correctness, and scheduling stays deterministic - the same inputs drive the same
-//! interleaving. That invariant is the engine's job to uphold (natively a single OS
-//! thread; in the browser a run baton), and the policy here relies on it: a
+//! interleaving. That invariant is the engine's job to uphold (a single OS thread
+//! holding the baton), and the policy here relies on it: a
 //! [`resume`](GuestThread::resume) call runs exactly one thread to its next switch
 //! point with no other thread live.
 
@@ -234,14 +232,13 @@ pub trait GuestEngine {
     /// what lets a first-hit trap fire deep inside a run instead of during boot.
     fn on_frame(&mut self, _frames: u64) {}
 
-    /// Guest address of the HOST MIRROR block, when this build's inline imports read
-    /// one (`vitaslop_transpiler::InlineOp::LoadMirror`). `None` when the transpiled
-    /// module reserved no block, which is every build that inlines nothing.
+    /// Guest address of the HOST MIRROR block, when the engine reserved one for the
+    /// mirrored values. `None` when it reserved no block.
     ///
-    /// An engine that transpiles a module with a mirror block MUST report it here.
-    /// Failing to is not a lost optimisation, it is a guest reading a word nobody ever
-    /// writes - so [`SchedCore::new`] checks that the block is actually being filled
-    /// and refuses to start otherwise.
+    /// An engine that reserves a mirror block MUST report it here. Failing to is not a
+    /// lost optimisation, it is a consumer reading a word nobody ever writes - so
+    /// [`SchedCore::new`] checks that the block is actually being filled and refuses to
+    /// start otherwise.
     fn mirror_base(&self) -> Option<u32> {
         None
     }
@@ -467,12 +464,10 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             // is shared state the host reads and writes directly - today the kernel mutex
             // table - and it needs the address, not the slot writer.
             core.host.lock().unwrap().set_mirror_base(base);
-            // >>> THE BLOCK EXISTING IS NO LONGER EVIDENCE THAT A READ WAS INLINED. It is
-            // reserved UNCONDITIONALLY now, because the ARM exclusive monitor lives in it
-            // (`EXCL_MIRROR_SLOT`) and every build lowers `LDREX`/`STREX` whether or not any
-            // host call was inlined. A host with no mirror writer is therefore an ordinary
-            // build - a mock in a scheduler test - and not the defect this used to guard, so
-            // the assertion that every such build fills a slot is simply false now.
+            // >>> THE BLOCK EXISTING IS NOT EVIDENCE THAT A READ WAS INLINED, and a host
+            // with no mirror writer is an ordinary build - a mock in a scheduler test -
+            // not the defect this used to guard, so the assertion that every such build
+            // fills a slot would be false.
             let _written = core.refresh_mirror();
         }
         core
@@ -481,9 +476,8 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
     /// Bring the host-mirror block in guest memory up to date, and report how many
     /// slots the host wrote. A no-op when this build reserved no block.
     ///
-    /// Called before every resume: that is the whole contract that makes an inlined
-    /// mirror read equal to the host call it replaced (see
-    /// `vitaslop_transpiler::InlineOp::LoadMirror`).
+    /// Called before every resume: that is the whole contract that makes a mirror read
+    /// equal to the host call it stands in for (see [`crate::vita::mirror`]).
     fn refresh_mirror(&mut self) -> usize {
         let Some(base) = self.engine.mirror_base() else {
             return 0;
@@ -1992,7 +1986,7 @@ mod termination_tests {
     use crate::SvcOutcome;
     use std::cell::Cell;
     use std::rc::Rc;
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     struct MockThread {
         thid: i32,

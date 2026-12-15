@@ -169,10 +169,10 @@ impl VitaState {
 
     /// Serve the guest's read-only files from `backing` instead of loading them.
     ///
-    /// The browser installs OPFS here: a retail container is over a gigabyte and the
-    /// emulator's wasm32 heap tops out at four, so holding a title's assets in memory is
-    /// what put a browser run over the edge. Native leaves this unset and keeps every
-    /// file resident, which is what an in-process host should do.
+    /// A retail container is over a gigabyte, so a host with the title on disk
+    /// installs a backing here rather than holding every asset in memory. Leaving
+    /// this unset keeps every file resident, which is what an in-process host
+    /// with a small fixture should do.
     ///
     /// Call before the guest runs. Anything already added with [`add_file`](Self::add_file)
     /// stays resident and wins over a backed key of the same name.
@@ -197,8 +197,8 @@ impl VitaState {
     }
 
     /// Record the add-on `dir` as installed when its files are already served under
-    /// `addcont0:/<dir>/` by a backing installed some other way (the browser serves a title
-    /// and its add-ons from one storage reader).
+    /// `addcont0:/<dir>/` by a backing installed some other way (one storage reader
+    /// serving a title and its add-ons together).
     pub fn note_addcont(&mut self, dir: &str) {
         if !self.has_addcont(dir) {
             self.addcont.push(dir.to_string());
@@ -229,7 +229,13 @@ impl VitaState {
         // write open is the captured console stream; a read open is stdin, which holds nothing.
         // Each open is its own descriptor, as on the console: a C library that keeps a table
         // of them reads a small reserved number as an empty slot.
-        if path.eq_ignore_ascii_case("tty0:") {
+        // SceLibc's openStdio opens `tty1:` (stdout) and `tty2:` (stderr)
+        // beside `tty0:` (stdin); refusing them loses every assert and
+        // malloc-corruption message the guest prints before aborting.
+        if ["tty0:", "tty1:", "tty2:", "tty3:"]
+            .iter()
+            .any(|tty| path.eq_ignore_ascii_case(tty))
+        {
             return self.fs.open_console(flags);
         }
         // A create or a truncate is a write even before any bytes arrive: the

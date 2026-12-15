@@ -1068,8 +1068,8 @@ const HALF_HELPERS_PACK: &str = include_str!("f16rounding/pack.wgsl");
 /// a backend drops what nothing calls, so splitting them per call site would buy nothing and
 /// would be five more ways for the text to disagree with itself.
 /// The f16 saturation test in the form this build uses - see [`crate::link::F16_FCMP_ARM`]. The
-/// `src/f16rounding` texts carry the CLAMP form (what the phone proved and what the browser
-/// ships): one finite test, and `clamp(v, -65504, 65504)`, which a finite value inside the range
+/// `src/f16rounding` texts carry the CLAMP form (what the phone proved): one finite
+/// test, and `clamp(v, -65504, 65504)`, which a finite value inside the range
 /// clamps to itself. With the arm off the two clamp lines go back to the BIT-pattern test.
 ///
 /// >>> WHY `clamp` AND NOT `sign(v) * 65504` BEHIND TWO COMPARES. The phone's compiler pays for
@@ -7855,7 +7855,6 @@ mod f16_fcmp_tests {
     /// A NATIVE build keeps the bit-pattern saturation test - the oracle must not move - and the
     /// swap back from the shipped float form must hit BOTH clamp lines, or one helper would
     /// silently stay in the other form.
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_native_build_emits_the_bit_test_clamp() {
         for text in [super::HALF_HELPERS_NATIVE, include_str!("f16rounding/q2vec.wgsl")] {

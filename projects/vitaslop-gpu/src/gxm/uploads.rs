@@ -164,34 +164,6 @@ pub(super) fn enc_create_us(us: u64) {
     CREATE_US_THIS_FRAME.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// >>> THE WASM HEAP AT THE START OF THIS FRAME, IN PAGES, AND THE SUSPECT THAT IS LEFT.
-///
-/// Four GPU-side mechanisms have now been timed and refuted for the blocking write - the
-/// texture burst, `destroy`, `create_buffer` and the lazy zero-init - and the queue is
-/// EMPTY at every one of them. What has never been looked at is that the freeze the user
-/// describes is *browser-wide*, which the RENDERER process explains as well as the GPU
-/// process does: growing wasm linear memory by tens of megabytes is a single synchronous
-/// event that stops that process dead, and it lands on whichever call happens to be running
-/// - which on a load frame is the big arena write.
-///
-/// This is the page count at frame start; the stall reports the GROWTH since then. If a
-/// stalling frame grew the heap and a healthy one did not, the write was never the problem
-/// and every fix aimed at the GPU was aimed at the wrong process.
-pub(super) static HEAP_PAGES_AT_FRAME_START: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Wasm linear-memory pages (64 KB each), or 0 where there is no linear memory to ask about.
-pub(super) fn heap_pages_now() -> u64 {
-    #[cfg(target_arch = "wasm32")]
-    {
-        core::arch::wasm32::memory_size(0) as u64
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        0
-    }
-}
-
 pub(super) fn enc_tex_upload(bytes: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     // NOT `enc_tex_upload` - a bulk rename rewrote this line into a call to its own
@@ -546,7 +518,7 @@ pub(super) fn report_upload_stall(kind: UploadKind, us: u64, bytes: u64, nth_thi
          waiting on the queue to drain, not copying. Upload #{nth_this_frame} of the frame, \
          behind {frame_texn} textures / {frame_texkb} KB, {frame_bufs} new buffers, {} \
          pipeline build(s), {} resource(s) destroyed in {:.0} ms, {:.0} ms inside \
-         create_buffer and {} MB of WASM HEAP GROWTH this frame; run \
+         create_buffer this frame; run \
          total {textures} texture expansions in {submits} submits, with {inflight} submit(s)              still IN FLIGHT at the write. \
          See `report_upload_stall`, and the `SLOWEST FRAMES` panel line for the run's census.",
         kind.name(),
@@ -556,13 +528,6 @@ pub(super) fn report_upload_stall(kind: UploadKind, us: u64, bytes: u64, nth_thi
         RESOURCES_DESTROYED_THIS_FRAME.load(std::sync::atomic::Ordering::Relaxed),
         DESTROY_US_THIS_FRAME.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0,
         CREATE_US_THIS_FRAME.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0,
-        // >>> AND WHETHER THE RENDERER PROCESS JUST TOOK PAGES. See
-        // `HEAP_PAGES_AT_FRAME_START`: growing wasm linear memory is synchronous in the
-        // process the page itself runs in, and it would explain a browser-wide freeze that
-        // an idle GPU cannot.
-        heap_pages_now().saturating_sub(
-            HEAP_PAGES_AT_FRAME_START.load(std::sync::atomic::Ordering::Relaxed),
-        ) / 16,
     );
 }
 

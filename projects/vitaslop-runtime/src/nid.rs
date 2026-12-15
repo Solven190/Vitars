@@ -76,6 +76,9 @@ pub mod gxm {
     pub const TRANSFER_DOWNSCALE: u32 = 0xD10F_7EAD;
     pub const SHADER_PATCHER_CREATE_VERTEX_PROGRAM: u32 = 0xB7BB_A6D5;
     pub const SHADER_PATCHER_CREATE_FRAGMENT_PROGRAM: u32 = 0x4ED2_E49D;
+    /// `sceGxmShaderPatcherCreateMaskUpdateFragmentProgram`: the patcher's own fragment
+    /// program for updating the depth/stencil surface's mask bit (see `vita::gxm`).
+    pub const SHADER_PATCHER_CREATE_MASK_UPDATE_FRAGMENT_PROGRAM: u32 = 0xA443_3427;
     pub const SHADER_PATCHER_RELEASE_VERTEX_PROGRAM: u32 = 0xAC1F_F2DA;
     /// The patcher's own reference counts, which a title reads to decide whether a
     /// program is still shared before releasing it. `psp2/gxm.h` publishes both.
@@ -1789,6 +1792,7 @@ pub mod services {
     // Every one of these reads or writes data that lives on the server, so each reports
     // the community block's NO_LOGIN (see `vita::np`).
     pub const NP_TUS_DELETE_MULTI_SLOT_DATA_ASYNC: u32 = 0x0CFA_C523;
+    pub const NP_TUS_DELETE_MULTI_SLOT_DATA: u32 = 0xF6D2_4DF7;
     pub const NP_TUS_SET_MULTI_SLOT_VARIABLE_VUSER_ASYNC: u32 = 0x2E9A_7FD0;
     pub const NP_TUS_SET_DATA: u32 = 0x33E2_9819;
     pub const NP_TUS_GET_MULTI_SLOT_VARIABLE: u32 = 0x5EB0_5C7A;
@@ -2887,6 +2891,9 @@ pub fn name(func_nid: u32) -> &'static str {
         g::TRANSFER_DOWNSCALE => "sceGxmTransferDownscale",
         g::SHADER_PATCHER_CREATE_VERTEX_PROGRAM => "sceGxmShaderPatcherCreateVertexProgram",
         g::SHADER_PATCHER_CREATE_FRAGMENT_PROGRAM => "sceGxmShaderPatcherCreateFragmentProgram",
+        g::SHADER_PATCHER_CREATE_MASK_UPDATE_FRAGMENT_PROGRAM => {
+            "sceGxmShaderPatcherCreateMaskUpdateFragmentProgram"
+        }
         g::VERTEX_PROGRAM_GET_PROGRAM => "sceGxmVertexProgramGetProgram",
         g::FRAGMENT_PROGRAM_GET_PROGRAM => "sceGxmFragmentProgramGetProgram",
         g::SHADER_PATCHER_RELEASE_VERTEX_PROGRAM => "sceGxmShaderPatcherReleaseVertexProgram",
@@ -4656,6 +4663,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::NP_TUS_DELETE_REQUEST => "sceNpTusDeleteRequest",
         sv::NP_TUS_ABORT_REQUEST => "sceNpTusAbortRequest",
         sv::NP_TUS_DELETE_MULTI_SLOT_DATA_ASYNC => "sceNpTusDeleteMultiSlotDataAsync",
+        sv::NP_TUS_DELETE_MULTI_SLOT_DATA => "sceNpTusDeleteMultiSlotData",
         sv::NP_TUS_SET_MULTI_SLOT_VARIABLE_VUSER_ASYNC => {
             "sceNpTusSetMultiSlotVariableVUserAsync"
         }

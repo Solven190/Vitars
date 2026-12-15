@@ -644,7 +644,7 @@ pub(super) fn set_valid_region(
 mod tests {
     use crate::host_calls::VitaState;
     use crate::{DeterministicWorld, SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::{REG_COUNT, SP};
+    use crate::{REG_COUNT, SP};
 
     const CTX: u32 = 0x100;
     const RGBA: u32 = 0x2000;

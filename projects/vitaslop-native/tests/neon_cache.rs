@@ -1,25 +1,13 @@
-//! The low NEON bank held in wasm LOCALS across a run of vector statements must compute
-//! exactly what the same code computes with every operand gathered from and scattered to
-//! its scalar globals - see `transpiler::emit::NqState`.
+//! Low-bank NEON register state across runs of vector statements, on Dynarmic.
 //!
-//! # Why this test exists rather than trusting the corpus
-//! The ARM conformance corpus is one NEON instruction per case, and the compiled NEON
-//! program in the conformance harness is gcc's auto-vectorised output in the UPPER bank.
-//! The cache only does anything across a RUN of low-bank vector statements, and it is
-//! only wrong at the edges of one: where a scalar VFP op, a single-register load or
-//! store, a call or a loop back edge reaches the same registers through the globals.
-//! Those shapes are exactly what a per-instruction corpus never contains, so it passes
-//! with the cache right or wrong.
-//!
-//! # What is checked
-//! Every program runs twice in one process - cache off, then on - and BOTH arms' full
-//! low-bank register file (S0..S31), core registers and a memory window are compared
-//! with each other AND against a hand-computed expectation. Comparing the arms catches a
-//! cache bug; the hand-computed value catches the case where both arms are wrong
-//! together, which a pure differential test would call a pass.
+//! The ARM conformance corpus is one NEON instruction per case. These programs
+//! check the edges a per-instruction corpus never contains: where a scalar VFP
+//! op, a single-register load or store, a call or a loop back edge reaches the
+//! same registers. Every program runs twice and both runs' full low-bank
+//! register file (S0..S31), core registers and a memory window are compared
+//! with each other AND against a hand-computed expectation.
 
-use vitaslop_native::{HostAbi, Vm, DEFAULT_MEM_BYTES};
-use vitaslop_transpiler as transpiler;
+use vitaslop_native::{DEFAULT_MEM_BYTES, HostAbi, Vm};
 
 const BASE: u32 = 0x10000;
 /// A data window the programs load from and store to, well past the code.
@@ -33,10 +21,9 @@ struct State {
     mem: Vec<u8>,
 }
 
-/// Build and run `code` (Thumb, at `BASE`) once with the cache as `on`, seeding S0..S7
+/// Build and run `code` (Thumb, at `BASE`) once, seeding S0..S7
 /// with `q01` (Q0 then Q1), core registers with `regs` and the data window with `data`.
-fn arm(code: &[u8], on: bool, q01: [f32; 8], regs: &[(usize, u32)], data: &[f32]) -> State {
-    transpiler::set_neon_cache(on);
+fn arm(code: &[u8], q01: [f32; 8], regs: &[(usize, u32)], data: &[f32]) -> State {
     let abi = HostAbi::default();
     let mut vm =
         Vm::new(code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
@@ -57,13 +44,11 @@ fn arm(code: &[u8], on: bool, q01: [f32; 8], regs: &[(usize, u32)], data: &[f32]
 
 /// Run both arms, assert they agree exactly, and return the common state.
 fn both_arms(code: &[u8], q01: [f32; 8], regs: &[(usize, u32)], data: &[f32]) -> State {
-    let plain = arm(code, false, q01, regs, data);
-    let cached = arm(code, true, q01, regs, data);
-    // Leave the thread as we found it, so test order cannot change another test's build.
-    transpiler::set_neon_cache(true);
+    let plain = arm(code, q01, regs, data);
+    let again = arm(code, q01, regs, data);
     assert_eq!(
-        plain, cached,
-        "the cached arm diverged from the uncached one\nplain  {plain:x?}\ncached {cached:x?}"
+        plain, again,
+        "the second run diverged from the first\nfirst  {plain:x?}\nsecond {again:x?}"
     );
     plain
 }
@@ -83,7 +68,7 @@ const Q1: [f32; 4] = [0.5, 0.25, 2.0, 8.0];
 const SEED: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 0.5, 0.25, 2.0, 8.0];
 const ONES: u32 = 0xffff_ffff;
 
-/// The case the cache exists for: a straight run of low-bank quad, double and lane
+/// A straight run of low-bank quad, double and lane
 /// operations, with nothing between them, ending in moves to the core registers.
 #[test]
 fn a_straight_run_of_low_bank_vector_ops() {
@@ -108,7 +93,10 @@ fn a_straight_run_of_low_bank_vector_ops() {
     assert_eq!(q(&st, 1), [11.4375, 5.0, 15.6875, 17.0]);
     assert_eq!(q(&st, 2), [12.0; 4]);
     assert_eq!(&st.s[12..16], &[ONES, ONES, ONES, 0]);
-    assert_eq!((st.r[0], st.r[1]), (4.25f32.to_bits(), 11.4375f32.to_bits()));
+    assert_eq!(
+        (st.r[0], st.r[1]),
+        (4.25f32.to_bits(), 11.4375f32.to_bits())
+    );
     assert_eq!((st.r[10], st.r[11]), (ONES, ONES));
 }
 
@@ -133,21 +121,26 @@ fn scalar_ops_and_single_register_memory_see_the_vector_state() {
     let st = both_arms(&code, SEED, &[(8, DATA)], &[100.0, 200.0, 300.0, 400.0]);
     assert_eq!(q(&st, 0), [1.5, 12.0, 200.0, 12.0]);
     assert_eq!(q(&st, 1), [12.0, 200.0, 8.75, 212.0]);
-    let mem: Vec<f32> =
-        st.mem.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let mem: Vec<f32> = st
+        .mem
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
     assert_eq!(mem, [12.0, 200.0, 200.0, 12.0]);
 }
 
-/// A run that ends in a CALL. The callee reaches the same registers, so what the caller
-/// holds has to be written back before the call and re-read after it.
+/// A run that ends in a CALL. The callee reaches the same registers, so the
+/// caller must see the callee's writes after it returns. `lr` is saved
+/// around the call, as real code does.
 #[test]
 fn a_call_sees_and_is_seen_by_the_run_around_it() {
     let code = thumb(&[
         0xef00, 0x0d42, // vadd.f32 q0, q0, q1        q0 = [1.5, 2.25, 5, 12]
-        0xf000, 0xf803, // bl       callee (+10)
+        0xb500, // push     {lr}
+        0xf000, 0xf803, // bl       callee
         0xff00, 0x0d52, // vmul.f32 q0, q0, q1        q0 = callee's q0 * Q1
-        0x4770, // bx lr
-        // callee at BASE + 0xe:
+        0xbd00, // pop      {pc}
+        // callee at BASE + 0x10:
         0xef00, 0x0d40, // vadd.f32 q0, q0, q0        doubles q0
         0x4770, // bx lr
     ]);
@@ -156,8 +149,7 @@ fn a_call_sees_and_is_seen_by_the_run_around_it() {
     assert_eq!(q(&st, 1), Q1);
 }
 
-/// A loop: the back edge leaves the block, so the run's write-back is what the next
-/// iteration reads.
+/// A loop carrying the quad across its back edge.
 #[test]
 fn a_loop_carries_the_quad_across_its_back_edge() {
     let code = thumb(&[

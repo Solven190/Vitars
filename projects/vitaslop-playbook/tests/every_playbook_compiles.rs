@@ -1,9 +1,8 @@
-#![cfg(not(target_arch = "wasm32"))]
 //! Every committed playbook COMPILES, and is filed under a title-id directory; a best-effort one
 //! also says when it last played through.
 //!
 //! Needs no game: a syntax error in a playbook otherwise surfaces only when someone next runs
-//! the title - a boot, a transpile and minutes away.
+//! the title - a boot and minutes away.
 
 use vitaslop_playbook::lua_mlua::MluaVm;
 use vitaslop_playbook::{all_playbooks, is_best_effort, playbook_name, vm};

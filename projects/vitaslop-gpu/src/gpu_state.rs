@@ -1175,9 +1175,8 @@ pub(crate) static DRAWS_PATCHED: std::sync::atomic::AtomicU64 = std::sync::atomi
 pub(crate) static DRAWS_UNPATCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 
-/// Native: a frame's new pipelines are built on several threads ahead of the encode - see
+/// A frame's new pipelines are built on several threads ahead of the encode - see
 /// `GxmRenderer::prebuild_pipelines`. `VITASLOP_PARALLEL_PIPELINES=0` is the arm back.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn parallel_pipelines() -> bool {
     use std::sync::OnceLock;
     static CELL: OnceLock<bool> = OnceLock::new();
@@ -1207,14 +1206,7 @@ pub(crate) static PIPE_LINK_US: std::sync::atomic::AtomicU64 = std::sync::atomic
 pub(crate) static PIPE_PRECOMPILE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 
-/// Takes MILLISECONDS from `crate::gxm::Stopwatch`, never a `std::time::Instant`.
-///
-/// >>> `std::time::Instant::now()` PANICS ON wasm32-unknown-unknown - "time not implemented on
-/// > > > this platform" - and it panics inside `GxpLive::prepare`, i.e. on the first frame the browser
-/// > > > renders anything. It shipped that way for one build and killed the run worker outright.
-/// > > > `Stopwatch` exists a few hundred lines above precisely for this and is the only clock this
-/// > > > module may use. [[vitaslop-count-bytes-when-there-is-no-clock]] is the same lesson from the
-/// > > > other direction: the browser has no phase timer, so reach for a COUNT before a clock.
+/// Takes MILLISECONDS from `crate::gxm::Stopwatch`.
 pub(crate) fn add_build_ms(slot: &std::sync::atomic::AtomicU64, ms: f64) {
     slot.fetch_add((ms * 1000.0).max(0.0) as u64, std::sync::atomic::Ordering::Relaxed);
 }

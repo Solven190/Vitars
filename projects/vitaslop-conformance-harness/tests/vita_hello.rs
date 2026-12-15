@@ -1,4 +1,4 @@
-//! End-to-end: load the hello velf, transpile+execute its CPU code through the
+//! End-to-end: load the hello velf, execute its CPU code on Dynarmic through the
 //! real Vita host, and assert the captured debug-console output. This is the
 //! blob-free "it printed" signal - one rung up from the arm/hello svc case: the
 //! guest reaches the host through the Vita's real NID import mechanism, and the

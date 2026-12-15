@@ -1138,7 +1138,7 @@ pub(in crate::vita) fn apputil_store_browse(_st: &mut VitaState, _param: u32) ->
 mod savedata_slot_tests {
     use super::*;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     const SLOT: u32 = 0x100; // SceAppUtilSaveDataFileSlot
     const PARAM: u32 = 0x200; // its SceAppUtilSaveDataSlotParam
@@ -1431,7 +1431,7 @@ mod screenshot_photo_tests {
     use crate::{CtrlFrame, SliceMemory, VFP_ARG_COUNT};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     #[derive(Default)]
     struct GalleryShared {
@@ -1809,7 +1809,7 @@ mod apputil_mount_tests {
     use crate::host_calls::{GuestCtx, VitaState};
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, SvcOutcome, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     #[test]
     fn apputil_music_and_cache_mounts_dispatch_with_lifecycle() {

@@ -1,5 +1,5 @@
 //! VFP (floating-point) milestone: run a hand-assembled Thumb-2 VFP leaf function
-//! through the transpiler and check the results against IEEE f32 math. This
+//! on Dynarmic and check the results against IEEE f32 math. This
 //! exercises the whole VFP path added for the cube's `main()`: single-precision
 //! arithmetic (vadd/vsub/vmul/vdiv), non-fused multiply-accumulate (vmla/vmls),
 //! vneg/vabs/vsqrt, register move, float<->int convert, and the compare + `vmrs

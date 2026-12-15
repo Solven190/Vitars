@@ -60,12 +60,6 @@ impl YieldElision {
         true
     }
 
-    /// The inlined yield reached the cap on its own: restart the host's run with it.
-    #[inline]
-    pub(super) fn reset_run(&mut self) {
-        self.elided_run = 0;
-    }
-
     #[inline]
     pub(super) fn mirror_base(&self) -> Option<u32> {
         self.mirror_base

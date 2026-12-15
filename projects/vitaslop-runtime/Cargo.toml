@@ -10,42 +10,35 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-vitaslop-transpiler = { path = "../vitaslop-transpiler" }
 vitaslop-loader = { path = "../vitaslop-loader" }
-# ROM ingestion lives in its own crate now (was the `ingest` module here); the
-# engine still reads containers through it (gamedata's zip, the link/mp4/trophy
-# tests' fixtures).
+# ROM ingestion lives in its own crate; the runtime still reads containers
+# through it (gamedata's zip, the link/mp4/trophy tests' fixtures).
 vitaslop-ingest = { path = "../vitaslop-ingest" }
 vitaslop-atrac9 = { path = "../vitaslop-atrac9" }
 vitaslop-platform = { path = "../vitaslop-platform" }
 # Clean-room GXP (SceGxmProgram) -> WGSL shader recompiler. Engaged only in the
 # explicit VITASLOP_GXP_RECOMPILE grind mode; hard-fails naming the unimplemented
-# opcode (never a silent fixed-function fallback). wasm-safe, ships no game data.
+# opcode (never a silent fixed-function fallback). Ships no game data.
 vitaslop-gxp-shader = { path = "../vitaslop-gxp-shader" }
 # The #[hostcall] attribute macro that generates AAPCS-VFP arg marshalling for the
-# Vita host handlers in vita/. A proc-macro crate, so it is host-side only and
-# adds nothing to the guest wasm.
+# Vita host handlers in vita/. A proc-macro crate, so it is host-side only.
 vitaslop-hostcall = { path = "../vitaslop-hostcall" }
 
 # Structured, env-filterable diagnostics (`RUST_LOG=vitaslop::io=trace`, etc.).
 # Zero cost when no subscriber is installed, so the hot NID-dispatch paths can
-# carry trace points without a release-run penalty (wasm32-safe: events are
-# simply dropped in the browser unless a subscriber is set up there).
+# carry trace points without a release-run penalty.
 tracing = { workspace = true }
 
-# Raw DEFLATE for the PSARC container. Permissive (MIT/Apache), pure Rust,
-# wasm-clean - unlike a zlib-crate C dependency. (The ingest crypto set -
-# aes/cbc/ctr/cmac/hmac/sha1/sha2 - moved out with the `ingest` module into
-# the `vitaslop-ingest` crate.)
+# Raw DEFLATE for the PSARC container. Permissive (MIT/Apache), pure Rust -
+# unlike a zlib-crate C dependency. (The ingest crypto set - aes/cbc/ctr/
+# cmac/hmac/sha1/sha2 - lives in the `vitaslop-ingest` crate.)
 miniz_oxide = "0.8"
 skrifa = "0.45.0"
 zeno = "0.3.3"
-# Pure-Rust JPEG decode for SceJpeg (MIT/Apache/Zlib, decoder only, wasm-clean). Its `x86`
+# Pure-Rust JPEG decode for SceJpeg (MIT/Apache/Zlib, decoder only). Its `x86`
 # and `neon` features are ON - they are the crate's own defaults and they are gated by
-# `target_arch` inside it, so they cost the wasm build nothing and buy the native one an
-# AVX2/NEON IDCT and colour convert instead of the scalar one. wasm SIMD would need the
-# crate's `portable_simd` feature, which needs a nightly toolchain, so the browser runs the
-# scalar path [[vitaslop-wasm-simd-must-be-asked-for]].
+# `target_arch` inside it, buying an AVX2/NEON IDCT and colour convert instead of
+# the scalar one.
 zune-jpeg = "0.5.15"
 zune-core = "0.5.3"
 
@@ -53,7 +46,7 @@ zune-core = "0.5.3"
 # >>> A DIAGNOSTIC BUILD, NOT A SHIPPING ONE. Marks a handful of audio-path functions
 # `inline(never)` so a SAMPLING PROFILER can attribute them separately.
 #
-# `out_output` reads as 3.65% of a browser worker's whole thread, and everything the audio
+# `out_output` reads as 3.65% of a worker thread, and everything the audio
 # path does is inlined into it - the mix, the per-voice fill, the resampler - so the profile
 # says "audio is expensive" and cannot say which half. Turning off inlining for those five
 # functions costs a little speed and buys the attribution; the phase timers cannot substitute,
@@ -71,8 +64,6 @@ profile-symbols = []
 vitaslop-platform = { path = "../vitaslop-platform", features = ["aac"] }
 
 # Dev-only: the `disasm` example prints guest instructions when recovering an
-# undocumented library from its call sites. The transpiler already decodes with this.
+# undocumented library from its call sites.
 yaxpeax-arm = { git = "https://github.com/cretz/yaxpeax-arm", rev = "1f09ab41aba2c1991d4c6024c23d80160d71eb8e", default-features = false, features = ["non-exhaustive-enums"] }
 yaxpeax-arch = { version = "0.3.1", default-features = false }
-# Validates the whole-program wasm the linker+transpiler emit, in the fixture tests.
-wasmparser = "0.253"

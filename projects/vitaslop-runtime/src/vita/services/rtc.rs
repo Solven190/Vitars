@@ -1143,7 +1143,7 @@ mod rtc_call_tests {
     //! bug shifts a date silently rather than failing.
     use super::*;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     const TIME: u32 = 0x100; // a SceDateTime
     const TICK_A: u32 = 0x200;

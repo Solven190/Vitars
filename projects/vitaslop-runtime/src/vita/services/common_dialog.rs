@@ -1343,7 +1343,7 @@ mod unnamed_terms_dialog_tests {
     use crate::nid::services as sv;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     fn call(st: &mut VitaState, bytes: &mut [u8], nid: u32, a0: u32) -> u32 {
         let mut regs = [0u32; REG_COUNT];

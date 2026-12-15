@@ -10,12 +10,10 @@
 //! UI quads sampling it as a flat black rectangle over the club list.
 //!
 //! # What this does, and what it does NOT do
-//! It resolves the bytes of a font to STAND IN for the console's, from three places in order:
+//! It resolves the bytes of a font to STAND IN for the console's, from two places in order:
 //!
-//! 1. bytes handed in by the host embedder ([`set_bytes`]) - how the browser build supplies one,
-//!    since it has no filesystem to probe and no environment to read;
-//! 2. `VITASLOP_SYSTEM_FONT=<path>`, an explicit choice;
-//! 3. on a native host only, the first of a short list of well-known host font paths.
+//! 1. `VITASLOP_SYSTEM_FONT=<path>`, an explicit choice;
+//! 2. the first of a short list of well-known host font paths (desktop or Android).
 //!
 //! It does not ship a font, and it does not pretend a substitute is the real thing. The glyph
 //! SHAPES will differ from the console's, and so will the metrics, so text may wrap or centre
@@ -24,12 +22,10 @@
 //! that claims to be the console's font would be worse than both.
 //!
 //! # Why bytes and not a path all the way down
-//! The browser is the target this project is for, and it has neither `std::env` nor a readable
-//! host filesystem. Anything that resolved to a PATH would work on the desktop and be dead code
-//! where it matters, so the interface below the knob is bytes, and the desktop's file read is
-//! just one of the three ways to get them.
+//! The interface below the knob is bytes, and the host file read is just one of the two
+//! ways to get them, so the guest layer never deals in host paths.
 
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 
 /// The pixels-per-em the stand-in is rasterized at.
 ///
@@ -43,22 +39,6 @@ use std::sync::{Arc, OnceLock, RwLock};
 /// What made the text tiny was the maxima, not the size - see [`super::FontLibrary::face_metrics`].
 pub const SUBSTITUTE_PX: f32 = 16.0;
 
-/// Font bytes injected by the embedder, if any. Set before the guest runs.
-static INJECTED: RwLock<Option<Arc<Vec<u8>>>> = RwLock::new(None);
-
-/// Supply the system-font substitute's bytes directly.
-///
-/// This is the browser's route: `vitaslop-web` fetches a font alongside the page and hands the
-/// buffer over before `run_game`, because there is no path to probe and no environment to read
-/// there. Calling it after a font has already been opened has no effect on that open - the
-/// resolution below is cached for the life of the process, so the answer cannot change halfway
-/// through a run and leave two fonts in one frame.
-pub fn set_bytes(bytes: Vec<u8>) {
-    if let Ok(mut slot) = INJECTED.write() {
-        *slot = Some(Arc::new(bytes));
-    }
-}
-
 /// The resolved substitute: its bytes and a human-readable account of where they came from.
 struct Resolved {
     bytes: Arc<Vec<u8>>,
@@ -68,12 +48,6 @@ struct Resolved {
 fn resolve() -> &'static Option<Resolved> {
     static CELL: OnceLock<Option<Resolved>> = OnceLock::new();
     CELL.get_or_init(|| {
-        if let Some(bytes) = INJECTED.read().ok().and_then(|s| s.clone()) {
-            return Some(Resolved {
-                bytes,
-                source: "supplied by the host embedder".to_string(),
-            });
-        }
         // An explicit path wins over any probe: someone who names a font means that font.
         if let Some(path) = crate::knobs::var("VITASLOP_SYSTEM_FONT")
             .ok()
@@ -103,16 +77,8 @@ fn resolve() -> &'static Option<Resolved> {
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn read_file(path: &str) -> Option<Vec<u8>> {
     std::fs::read(path).ok()
-}
-
-/// The browser has no host filesystem, so a path can only ever have come from a knob someone
-/// set by hand - and there is nothing there to open. [`set_bytes`] is the route that works.
-#[cfg(target_arch = "wasm32")]
-fn read_file(_path: &str) -> Option<Vec<u8>> {
-    None
 }
 
 /// The first readable font from a short list of standard host locations.
@@ -121,7 +87,7 @@ fn read_file(_path: &str) -> Option<Vec<u8>> {
 /// not to guess at a match for the console's own face; a longer list would only make which font
 /// a run used less predictable. Nothing here is installed by this project, so on a host with
 /// none of them the answer is `None` and the caller reports the refusal.
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(not(target_os = "android"))]
 fn probe_host_fonts() -> Option<Resolved> {
     const CANDIDATES: &[&str] = &[
         // Windows
@@ -145,11 +111,6 @@ fn probe_host_fonts() -> Option<Resolved> {
             });
         }
     }
-    None
-}
-
-#[cfg(target_arch = "wasm32")]
-fn probe_host_fonts() -> Option<Resolved> {
     None
 }
 

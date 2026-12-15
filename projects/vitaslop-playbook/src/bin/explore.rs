@@ -6,8 +6,8 @@
 //! anything here?") is a search, and every candidate has to re-run the boot prefix
 //! to reach the frame under test. Run them one after another and the search costs
 //! the prefix times the number of candidates - an afternoon. There is no rewind to
-//! avoid that with (a suspended guest thread's state lives partly in a live wasm
-//! call stack, which cannot be serialized), but the prefix runs are INDEPENDENT, so
+//! avoid that with (a suspended guest thread's state lives partly in the
+//! engine's live call stack, which cannot be serialized), but the prefix runs are INDEPENDENT, so
 //! they can all run at once. On a 16-core machine a 24-candidate search costs about
 //! two prefixes of wall-clock instead of 24.
 //!

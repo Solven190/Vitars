@@ -501,7 +501,7 @@ pub fn link_programs_memo(vbytes: &[u8], fbytes: &[u8], opts: LinkOptions) -> Re
 /// Translate a pair AHEAD of any draw - called where the title names it (the shader patcher),
 /// with the options its draws will compute. A wrong guess costs only the work: the draw's own
 /// lookup misses and translates as before. Timed for the panel's "ahead" figure with the
-/// CALLER's millisecond clock (this crate is wasm-safe and has none of its own).
+/// CALLER's millisecond clock (this crate has none of its own).
 pub fn prelink(vbytes: &[u8], fbytes: &[u8], opts: LinkOptions, now_ms: fn() -> f64) {
     if memo_find(vbytes, fbytes, &opts).is_some() {
         return;
@@ -623,40 +623,33 @@ fn body_memo(stage: u8, bytes: &[u8], emit: impl FnOnce() -> Result<String, Link
     Ok(body)
 }
 
-/// `VITASLOP_LINK_PROFILE=1` (native only): cumulative microseconds per link phase -
+/// `VITASLOP_LINK_PROFILE=1`: cumulative microseconds per link phase -
 /// `[recompile both, interface+plans, emit bodies, assemble module, post-passes]`.
 pub static LINK_PROFILE_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 /// ...and the ALLOCATIONS each phase made, when a caller installed [`LINK_ALLOC_COUNTER`] (a
-/// test binary's counting allocator): in the threaded browser build every allocation takes the
+/// test binary's counting allocator): in a threaded build every allocation takes the
 /// one global allocator lock, so a phase's allocation count is a cost of its own there.
 pub static LINK_PROFILE_ALLOCS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 pub static LINK_ALLOC_COUNTER: std::sync::OnceLock<fn() -> u64> = std::sync::OnceLock::new();
 
-#[cfg(not(target_arch = "wasm32"))]
 fn link_profile_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VITASLOP_LINK_PROFILE").is_some())
 }
 
 struct LinkPhase {
-    #[cfg(not(target_arch = "wasm32"))]
     t: Option<std::time::Instant>,
-    #[cfg(not(target_arch = "wasm32"))]
     allocs: u64,
 }
 
 impl LinkPhase {
     fn start() -> LinkPhase {
         LinkPhase {
-            #[cfg(not(target_arch = "wasm32"))]
             t: link_profile_on().then(std::time::Instant::now),
-            #[cfg(not(target_arch = "wasm32"))]
             allocs: LINK_ALLOC_COUNTER.get().map_or(0, |f| f()),
         }
     }
-    #[allow(unused_variables)]
     fn lap(&mut self, i: usize) {
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(t) = self.t {
             LINK_PROFILE_US[i].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             if let Some(f) = LINK_ALLOC_COUNTER.get() {
@@ -5474,12 +5467,13 @@ pub(crate) fn arm_on(name: &str) -> bool {
 
 /// An arm that has more than two positions, as a trimmed static string. `None` is the default.
 ///
-/// # >>> IT MUST BE READABLE IN THE BROWSER, AND THAT IS NOT A CONVENIENCE
-/// `wasm32-unknown-unknown` has no environment, so until [`set_arm`] existed both arms in this
-/// file were hardwired ON in the browser and could not be taken there at all. The bug that made
-/// this urgent - a phone whose driver refused four pipelines and drew a BLACK RACE - would have
-/// been bisected in one run by `VITASLOP_GXP_SIZE_BANKS=0`, and instead cost an offline hunt
-/// through the shader corpus. The engine that ships is the engine that has to be A/B-able.
+/// # >>> IT MUST BE READABLE WITHOUT AN ENVIRONMENT, AND THAT IS NOT A CONVENIENCE
+/// A host embedder (the Android shell) supplies knobs through [`set_arm`] rather than
+/// `std::env`, so an arm readable only from the environment would be hardwired ON there
+/// and could not be taken at all. The bug that made this urgent - a phone whose driver
+/// refused four pipelines and drew a BLACK RACE - would have been bisected in one run by
+/// `VITASLOP_GXP_SIZE_BANKS=0`, and instead cost an offline hunt through the shader
+/// corpus. The engine that ships is the engine that has to be A/B-able.
 ///
 /// Leaked deliberately and once per distinct value: this is read while emitting a shader, the
 /// set of values is the set of arms a human can type, and the alternative is threading a
@@ -5492,20 +5486,15 @@ pub(crate) fn arm(name: &str) -> Option<&'static str> {
     // interpreter's inner loop (every memory load, every integer multiply-add channel), and a
     // fresh `std::env::var` there cost an environment lookup per instruction - and, with the
     // variable set, leaked a new string every time.
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        type EnvArms = std::collections::HashMap<String, Option<&'static str>>;
-        static ENV: std::sync::OnceLock<std::sync::Mutex<EnvArms>> = std::sync::OnceLock::new();
-        let mut env = ENV.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(v) = env.get(name) {
-            return *v;
-        }
-        let v = std::env::var(name).ok().map(|v| &*Box::leak(v.trim().to_string().into_boxed_str()));
-        env.insert(name.to_string(), v);
-        v
+    type EnvArms = std::collections::HashMap<String, Option<&'static str>>;
+    static ENV: std::sync::OnceLock<std::sync::Mutex<EnvArms>> = std::sync::OnceLock::new();
+    let mut env = ENV.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = env.get(name) {
+        return *v;
     }
-    #[cfg(target_arch = "wasm32")]
-    None
+    let v = std::env::var(name).ok().map(|v| &*Box::leak(v.trim().to_string().into_boxed_str()));
+    env.insert(name.to_string(), v);
+    v
 }
 
 type Arms = std::collections::HashMap<String, &'static str>;
@@ -5515,8 +5504,8 @@ fn arms() -> &'static std::sync::Mutex<Arms> {
     ARMS.get_or_init(Default::default)
 }
 
-/// Set one of this crate's emission arms for a platform that has no environment to read it
-/// from - the browser. Takes precedence over `std::env` where there is one, so a harness can
+/// Set one of this crate's emission arms from the host's knob table. Takes precedence
+/// over `std::env`, so a harness can
 /// pin an arm without the process's environment agreeing.
 ///
 /// The names are [`SIZE_BANKS_ARM`] and [`SA_DIRECT_ARM`]; anything else is ignored on purpose,
@@ -5552,10 +5541,9 @@ pub fn set_arm(name: &str, value: &str) {
             //
             // These are the only instruments that can say WHICH term of a lit material is the
             // zero, and until now they were `std::env::var` reads - which means they could be
-            // armed on the desktop and NOWHERE ELSE. That is backwards: a football title's
-            // sideline characters render pure BLACK in the browser and are culled natively at
-            // the same scripted frame, so the engine that can be probed is the engine that does
-            // not have the defect [[vitaslop-web-is-the-product-not-the-tool]].
+            // armed on the desktop and NOWHERE ELSE. That is backwards: the defect can be on
+            // the phone while the desktop culls the same pixels, so the engine that can be
+            // probed must be the engine that has the defect.
             | PROBE_ARM
             | PROBE_SCALE_ARM
             | VPROBE_ARM
@@ -5622,43 +5610,35 @@ pub const INDEXED_REACH_ARM: &str = "VITASLOP_GXP_INDEXED_REACH";
 /// agree bit for bit, and the only thing that can say so is a run of each.
 pub const F16_ROUND_ARM: &str = "VITASLOP_GXP_F16_RTE";
 
-/// `0` narrows an unpacked PAIR store as two scalar round trips again instead of one vector one
-/// - see [`GXP_Q2_VEC`]. Default ON in the BROWSER build only; `1` turns it on natively.
+/// `1` narrows an unpacked PAIR store as one vector round trip instead of two scalar ones
+/// - see [`GXP_Q2_VEC`]. Default OFF; `1` turns it on.
 pub const Q2_VEC_ARM: &str = "VITASLOP_GXP_Q2_VEC";
 
 /// `1`/`0`: the f16 SATURATION as a finite test and a `clamp` (`1`) or as a bit-pattern test
 /// (`0`) - see [`crate::wgsl::f16_clamp_form`] and the measurement at `HALF_HELPERS_NATIVE`.
-/// Default ON in the BROWSER build only, like [`Q2_VEC_ARM`] and for the same reason: the two
-/// forms are identical for every input as helpers (0 mismatches over 2^32 on the phone, for the
-/// two-compare float form and again for the clamp form) and the float forms build faster there
-/// (two compares 13-21%, the clamp a further 17-19%), but a NATIVE replay moved ~11-13 thousand golf pixels
-/// by one level (naga's backends round differently around it), and the native renderer is the
-/// oracle - it must not move.
+/// Default OFF, like [`Q2_VEC_ARM`] and for the same reason: the two forms are identical
+/// for every input as helpers (0 mismatches over 2^32 on the phone, for the two-compare
+/// float form and again for the clamp form) and the float forms build faster there
+/// (two compares 13-21%, the clamp a further 17-19%), but a NATIVE replay moved ~11-13
+/// thousand golf pixels by one level (naga's backends round differently around it), and
+/// the native renderer is the oracle - it must not move.
 pub const F16_FCMP_ARM: &str = "VITASLOP_GXP_F16_FCMP";
 
 pub(crate) fn f16_fcmp_on() -> bool {
-    match arm(F16_FCMP_ARM) {
-        Some("0") => false,
-        Some("1") => true,
-        _ => cfg!(target_arch = "wasm32"),
-    }
+    matches!(arm(F16_FCMP_ARM), Some("1"))
 }
 
 /// Whether [`GXP_Q2_VEC`] is emitted.
 ///
-/// >>> ON WHERE IT IS PROVEN, AND ONLY THERE. The equivalence is a measurement of a COMPILER,
-/// not an identity of the language: `f16-helper-equiv` found 0 mismatches over all 2^32 inputs
-/// under Chrome's Tint on the phone (PowerVR) AND on the desktop (D3D12), but the NATIVE
+/// >>> OFF UNLESS ASKED. The equivalence is a measurement of a COMPILER, not an identity
+/// of the language: `f16-helper-equiv` found 0 mismatches over all 2^32 inputs under
+/// Chrome's Tint on the phone (PowerVR) AND on the desktop (D3D12), but the NATIVE
 /// renderer compiles through naga, and a native frame replay moved 12 pixels by one level
-/// (a football title's kickoff f2300, 2,089,727 bytes; the alias peephole alone left it byte-identical). So
-/// the browser - the product, where the build cost is paid - takes it by default, and the
-/// native renderer, which is the regression oracle, keeps the scalar form unless asked.
+/// (a football title's kickoff f2300, 2,089,727 bytes; the alias peephole alone left it
+/// byte-identical). So the native renderer, which is the regression oracle, keeps the
+/// scalar form unless asked.
 fn q2_vec_on() -> bool {
-    match arm(Q2_VEC_ARM) {
-        Some("0") => false,
-        Some("1") => true,
-        _ => cfg!(target_arch = "wasm32"),
-    }
+    matches!(arm(Q2_VEC_ARM), Some("1"))
 }
 
 /// `const` makes the execution rig's STAND-IN TEXTURE a constant again. It is a function of the

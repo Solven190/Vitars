@@ -7,16 +7,15 @@
 //! * The corpus tests (`tests/corpus.rs`) ask whether a captured blob parses, links, and
 //!   compiles under naga and Tint. Every graphics defect this project has chased was a module
 //!   that did all four perfectly and computed the wrong number.
-//! * The corpus DIFFERENTIAL (`tests/execcases.rs` + `vitaslop-web/e2e/gxpexec.mjs`) runs the
-//!   emitted module on the real GPU and diffs it against the reference interpreter. That is far
-//!   stronger - it found five defects in the reference in one session - but its own header says
-//!   the limit plainly: both halves are our reading of the ISA, so **where both are wrong in the
-//!   same way, they agree**.
+//! * The corpus DIFFERENTIAL (`tests/execcases.rs`) writes the emitted module and the
+//!   reference interpreter's answer out as a case corpus for a GPU run to diff. That
+//!   generation is all that remains here - no GPU runner is bundled - and both halves are
+//!   our reading of the ISA, so **where both are wrong in the same way, they agree**.
 //!
 //! A case here is a program this project WROTE, for a reason, with the answer stated in Rust
-//! before anything runs. Three parties must then agree - the intent, the reference interpreter,
-//! and the real GPU through Tint - and if they do not, the intent says which of the other two is
-//! wrong rather than only that they differ.
+//! before anything runs. The intent and the reference interpreter must agree in this suite,
+//! and the generated corpus carries the intent as its expectation, so a GPU divergence
+//! would say which side is wrong rather than only that they differ.
 //!
 //! # Where each case came from
 //!
@@ -35,16 +34,17 @@
 //!
 //! # What a pass here proves, and what it does not
 //!
-//! It proves the whole shipped path - container parse, USSE decode, link, WGSL emission, Tint,
-//! the GPU - carries a stated meaning through unchanged. It does NOT prove that meaning is the
+//! It proves the shipped path up to emission - container parse, USSE decode, link, WGSL
+//! emission - carries a stated meaning through unchanged, and writes that meaning into
+//! the generated corpus for a GPU run. It does NOT prove that meaning is the
 //! real SGX543's, because the program was ASSEMBLED through this project's own reading of the
 //! ISA: a field we encode wrong we also decode wrong. Closing THAT gap needs a blob a real
 //! `SceShaccCg` produced or a program a real Vita runs, which is the conformance app's job.
 //!
 //! ```text
 //! cargo test -p vitaslop-gxp-shader --test conformance
+//! # Corpus generation only: write the authored cases, intent as expectation, to <dir>.
 //! VITASLOP_GXP_CASES_OUT=<dir> cargo test -p vitaslop-gxp-shader --test conformance -- --ignored --nocapture
-//! node vitaslop-web/e2e/gxpexec.mjs <dir>
 //! ```
 
 use vitaslop_gxp_shader::gxpwrite::{self, ProgramSpec, VertexOutputs};
@@ -117,7 +117,7 @@ fn f16_lane(bank: Bank, lane: usize, low: f32, high: f32) -> Lane {
 /// The arm is read here rather than at the two call sites, because a call site that forgot it
 /// would hand the reference a constant while the module sampled a varying stand-in - and the
 /// Rust suite would stay GREEN, because it runs the reference against the intent and never
-/// touches the emitted WGSL. Only `gxpexec` would see it, on a GPU, later.
+/// touches the emitted WGSL. Only a GPU run of the generated corpus would see it.
 fn case_textures(unit: u8, coord: [f32; 4], lod: interp::TexLodArg) -> Option<[f32; 4]> {
     use vitaslop_gxp_shader::wgsl::{case_tex_varies, case_texture_value, case_texture_value_at};
     Some(if case_tex_varies() {
@@ -3506,8 +3506,8 @@ fn the_seeded_inputs_make_every_case_non_vacuous() {
     );
 }
 
-/// Case names must be unique: they are the stems of the files the GPU runner reads, so a
-/// collision would silently drop one case and report the other twice.
+/// Case names must be unique: they are the stems of the files written to the generated
+/// corpus, so a collision would silently drop one case and report the other twice.
 #[test]
 fn conformance_case_names_are_unique() {
     let mut names: Vec<&str> = all_cases().iter().map(|c| c.name).collect();
@@ -3517,19 +3517,19 @@ fn conformance_case_names_are_unique() {
     assert_eq!(names.len(), before, "two conformance cases share a name");
 }
 
-/// Write every case out for the GPU runner, with the INTENT as the expectation.
+/// Write every case out as a corpus, with the INTENT as the expectation. Corpus
+/// generation only: no GPU runner is bundled, so this writes files and stops.
 ///
 /// The corpus differential writes the interpreter's answer here; this writes the authored one.
-/// That is the whole difference, and it is what turns the GPU run from "the two of them agree"
-/// into "the GPU computes what the program means".
+/// That is the whole difference, and it is what would turn a GPU run from "the two of them
+/// agree" into "the GPU computes what the program means".
 ///
 /// ```text
 /// VITASLOP_GXP_CASES_OUT=<dir> cargo test -p vitaslop-gxp-shader --test conformance -- --ignored --nocapture
-/// node vitaslop-web/e2e/gxpexec.mjs <dir>
 /// ```
 #[test]
-#[ignore = "writes case files for the browser GPU runner; needs VITASLOP_GXP_CASES_OUT"]
-fn write_every_conformance_case_for_the_gpu_runner() {
+#[ignore = "writes the conformance case corpus; needs VITASLOP_GXP_CASES_OUT"]
+fn write_every_conformance_case_corpus() {
     let Some(out) = std::env::var_os("VITASLOP_GXP_CASES_OUT").map(std::path::PathBuf::from) else {
         eprintln!("VITASLOP_GXP_CASES_OUT unset - nothing to do");
         return;
@@ -3661,7 +3661,7 @@ fn write_every_conformance_case_for_the_gpu_runner() {
     println!("\n=== {written} conformance case(s) written to {} ===", out.display());
     println!("  Each carries its AUTHORED intent as the expectation, not the reference's answer,");
     println!("  so a divergence names which side is wrong rather than only that they differ.");
-    println!("\n  run them:  node vitaslop-web/e2e/gxpexec.mjs {}", out.display());
+    println!("  Corpus generation only: no GPU runner is bundled with these cases.");
 }
 
 

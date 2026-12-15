@@ -62,5 +62,5 @@ case produces no diff.
 ## Note
 
 - The cases are also embedded at compile time, so the corpus runs where there is
-  no filesystem - the browser runner executes the exact same committed files as
-  the native path, which is what makes the two engines comparable.
+  no filesystem: the Dynarmic conformance test executes the exact same committed
+  files a filesystem harness would read.

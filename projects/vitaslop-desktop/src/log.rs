@@ -5,8 +5,8 @@
 //! the binary wrote all of it to stderr. For the rigs that is exactly right - `--game` and
 //! `--headless` runs are read from a terminal, and every recorded repro command depends on
 //! their output being what it has always been. For the SHELL it is wrong: opening the
-//! library and pressing Play printed a link-time inventory of unhandled imports, a decode-gap
-//! summary, the transpiler's statement count, then MSAA, texture re-encode, presentation and
+//! library and pressing Play printed a link-time inventory of unhandled imports, then MSAA,
+//! texture re-encode, presentation and
 //! NGS warnings - a wall of text addressed to whoever is implementing the emulator, shown to
 //! whoever is trying to play a game.
 //!
@@ -14,8 +14,7 @@
 //! Lowering these to `debug` would be silencing: a diagnostic nobody sees does not exist, and
 //! this project has met that failure under several names. So nothing is dropped and nothing
 //! is re-levelled. Every event is CAPTURED, in full, into the shared rings
-//! (`vitaslop_platform::diag`) that the browser panel already reads and that the shell's own
-//! Diagnostics view now reads too. Only the stderr MIRROR is conditional, and its condition
+//! (`vitaslop_platform::diag`) that the shell's own Diagnostics view reads. Only the stderr MIRROR is conditional, and its condition
 //! is the one thing that actually distinguishes the two audiences: whether a human named
 //! `VITASLOP_LOG` or `RUST_LOG`.
 
@@ -51,7 +50,7 @@ fn mirroring() -> bool {
 
 /// Install the subscriber the RIGS get: today's behaviour, unchanged, plus capture.
 ///
-/// `--game`, `--headless`, `import`, `list`, `serve` and `--cube` all land here. Their output
+/// `--game`, `--headless`, `import` and `list` all land here. Their output
 /// is read from a terminal by whoever started them, and several recorded repro commands
 /// depend on it, so the mirror is unconditional.
 pub fn init_verbose() {

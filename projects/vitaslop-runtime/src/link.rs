@@ -1,5 +1,5 @@
 //! The multi-module linker: several loaded [`Module`]s into one unified program
-//! image the transpiler compiles as a single wasm module.
+//! image the engine executes.
 //!
 //! A real title is not one executable. A game is typically an `eboot.bin` plus
 //! several shared libraries (`libc`, `libfios2`, `libsmart`, `libult`, `libface`
@@ -14,19 +14,16 @@
 //!    An import another loaded module *exports* is wired as a [`Redirect`] - a
 //!    direct guest-to-guest call, no host round-trip. Everything else is a system
 //!    call the host services, wired as an [`Extern`] to a dense import index.
-//! 3. **Assembles one image** (every segment blitted at its rebased address) and
-//!    the transpiler [`Program`] inputs over it, with every module's entry point
-//!    and static constructors as discovery roots.
+//! 3. **Assembles one image** (every segment blitted at its rebased address) with
+//!    every module's entry point recorded for the host to run.
 //!
-//! The whole set becomes one wasm module with one guest address space and one
-//! register file - faithful to the single ARM core the Vita presents - so an
-//! inter-module call is an ordinary direct call and shared globals resolve for
-//! free.
+//! The whole set runs in one guest address space with one register file - faithful
+//! to the single ARM core the Vita presents - so an inter-module call is an ordinary
+//! direct call and shared globals resolve for free.
 
 use std::collections::HashMap;
 
-use vitaslop_loader::{Module, Segment};
-use vitaslop_transpiler::{Extern, Program, Redirect};
+use vitaslop_loader::{Extern, Module, Redirect, Segment};
 
 /// Guest base the first module is placed at (every Vita module's nominal link
 /// base; the whole unified image begins here).
@@ -112,8 +109,8 @@ pub fn unresolved_var_poison_index(addr: u32) -> Option<usize> {
 /// title can need well over 256 MiB of heap before its first frame.
 pub const GUEST_MEM_BYTES: u32 = 0x2000_0000; // 512 MiB
 
-/// A linked, ready-to-transpile program: the combined image plus everything the
-/// transpiler and the host environment need to compile and run it.
+/// A linked program: the combined image plus everything the engine and the host
+/// environment need to run it.
 pub struct LinkedProgram {
     /// Base guest address of the whole image (== [`IMAGE_BASE`]).
     pub base: u32,
@@ -121,11 +118,6 @@ pub struct LinkedProgram {
     pub image: Vec<u8>,
     /// Guest memory to provision, in bytes from `base`.
     pub mem_bytes: u32,
-    /// Discovery roots: every module entry point and static constructor.
-    pub entries: Vec<u32>,
-    /// ARM-mode discovery roots: even code pointers from relocated tables (see
-    /// [`vitaslop_loader::Module::arm_code_pointers`]). Discovered as ARM, tentatively.
-    pub arm_entries: Vec<u32>,
     /// Host-import wiring: each module import that no loaded module satisfies,
     /// mapped to a dense host-import index.
     pub externs: Vec<Extern>,
@@ -135,14 +127,6 @@ pub struct LinkedProgram {
     /// `(library_nid, func_nid)` per dense host-import index, for the host
     /// environment's NID dispatch (parallel to [`externs`](Self::externs)).
     pub imports: Vec<(u32, u32)>,
-    /// The subset of [`imports`](Self::imports) whose behaviour is one guest-memory
-    /// read, emitted inline by the transpiler instead of trapping to the host. Derived
-    /// from the import table here, because only the runtime knows what a NID means -
-    /// see [`crate::vita::gxm::inline_op`].
-    pub inline_imports: Vec<vitaslop_transpiler::InlineImport>,
-    /// The host imports (dense indices) that never return to the caller, so discovery
-    /// stops after a call to one - see [`crate::vita::never_returns`].
-    pub noreturn_imports: Vec<u32>,
     /// Each module's `module_start` entry, in load order (shared libraries first,
     /// then the eboot): the host runs these before the main entry so a library's
     /// constructors and TLS run before anything calls into it.
@@ -286,47 +270,6 @@ impl LinkedProgram {
         self.unresolved_var_imports
             .get(unresolved_var_poison_index(addr)?)
             .copied()
-    }
-
-    /// Borrow the linked image as a transpiler [`Program`]. The whole program is
-    /// Thumb-2 (Vita user code, confirmed by its Thumb-only relocations); code
-    /// pointers are discovered so address-taken thread entries and callbacks are
-    /// translated.
-    pub fn program(&self) -> Program<'_> {
-        self.program_with(false, 0)
-    }
-
-    /// Like [`program`](Self::program) but with an imported **shared** memory, for
-    /// the preemptive multi-thread scheduler (every thread instance imports one
-    /// shared linear memory - see [`vitaslop_transpiler::Program::import_memory`]).
-    pub fn shared_program(&self) -> Program<'_> {
-        self.program_with(true, 0)
-    }
-
-    /// [`shared_program`](Self::shared_program) laid out `host_off` bytes into the HOST'S
-    /// OWN linear memory - see [`vitaslop_transpiler::Program::host_off`]. The browser
-    /// reserves the region and hands its offset here before it transpiles.
-    pub fn shared_program_at(&self, host_off: u32) -> Program<'_> {
-        self.program_with(true, host_off)
-    }
-
-    fn program_with(&self, import_memory: bool, host_off: u32) -> Program<'_> {
-        Program {
-            code: &self.image,
-            base: self.base,
-            thumb: true,
-            entries: &self.entries,
-            arm_entries: &self.arm_entries,
-            externs: &self.externs,
-            redirects: &self.redirects,
-            inline_imports: &self.inline_imports,
-            noreturn_svc: &[],
-            noreturn_imports: &self.noreturn_imports,
-            mem_bytes: self.mem_bytes,
-            discover_code_pointers: true,
-            import_memory,
-            host_off,
-        }
     }
 }
 
@@ -482,19 +425,17 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitaslop_loader::
     // 3. Assemble the combined image: every segment at its rebased address.
     //
     // The image is allocated DENSE over the whole rebased span, so a module placed far above
-    // the last one costs its own gap in real bytes. On a wasm32 host that gap comes out of a
-    // 4 GiB address space shared with the transpiler, and linear memory never shrinks - so a
-    // link-time high-water mark is carried for the entire run. Report the number rather than
-    // leaving "the browser ran out of memory" to be attributed from a stack trace: MEASURED,
-    // one retail title reached 3,155 MB before transpiling a single instruction.
+    // the last one costs its own gap in real bytes, carried for the entire run. Report the
+    // number rather than leaving an out-of-memory to be attributed from a stack trace:
+    // MEASURED, one retail title reached 3,155 MB before running a single instruction.
     let image_bytes = image_end.wrapping_sub(IMAGE_BASE) as usize;
     // WARN ONLY WHEN THERE IS SOMETHING TO FIX. The number above is a footprint, and a title
     // whose modules pack tightly has a healthy one - 10.9 MB over 4 modules with 5.9 MB of it in
     // segments is not a defect, and reporting it at `warn` claimed it was
     // [[vitaslop-a-warning-means-we-owe-a-fix]]. What IS a defect is the GAP: the image is dense
     // over the whole rebased span, so a module placed far above the last one costs its gap in
-    // real bytes that linear memory never gives back. That is the shape that reached 3,155 MB
-    // before a single instruction was transpiled, and it is worth shouting about.
+    // real bytes for the whole run. That is the shape that reached 3,155 MB before a single
+    // instruction ran, and it is worth shouting about.
     const GAP_WARN_BYTES: usize = 64 * 1024 * 1024;
     let segment_bytes: usize = modules
         .iter()
@@ -506,9 +447,8 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitaslop_loader::
         tracing::warn!(
             target: "vitaslop::link",
             "link: image span {:.1} MB over {} modules ({:#x}..{:#x}) holds only {:.1} MB of \
-             segments, so {:.1} MB is GAP between rebased modules - allocated dense, and on a \
-             wasm32 host it comes out of the address space the transpiler shares and is never \
-             returned",
+             segments, so {:.1} MB is GAP between rebased modules - allocated dense and \
+             held for the whole run",
             image_bytes as f64 / 1e6,
             modules.len(),
             IMAGE_BASE,
@@ -730,7 +670,7 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitaslop_loader::
         for imp in &m.imports {
             if let Some(&target) = exports.get(&(imp.library_nid, imp.func_nid)) {
                 // The export address carries the Thumb bit (any ARM function
-                // pointer does); the transpiler decodes at the even address.
+                // pointer does); the engine executes at the even address.
                 tracing::debug!(
                     target: "vitaslop::imports",
                     stub = format_args!("{:#010x}", imp.stub_addr),
@@ -810,44 +750,9 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitaslop_loader::
         }
     }
 
-    // 5. Discovery roots: every module entry and constructor. The entry addresses
-    //    are even (SCE stores module_start without the Thumb bit); decoding is
-    //    Thumb regardless.
-    let mut entries = Vec::new();
-    let mut arm_entries = Vec::new();
-    let mut module_inits = Vec::new();
-    for m in &modules {
-        entries.push(m.entry & !1);
-        module_inits.push(m.entry & !1);
-        for &p in &m.init_pointers {
-            entries.push(p & !1);
-        }
-        // Function pointers sitting in relocated data tables (vtables, callback
-        // arrays) - reached only via indirect `blx`/`bx`, so they must be seeded
-        // as discovery roots or the dispatcher would trap on them at runtime.
-        for &p in &m.code_pointers {
-            let off = p.wrapping_sub(IMAGE_BASE);
-            if (off as usize) < image.len() {
-                entries.push(p);
-            }
-        }
-        // Even code pointers are ARM-mode functions (a `blx` to an even address a
-        // title reaches through a relocated table). Seeded as tentative ARM
-        // discovery roots so the dispatcher can resolve them instead of trapping.
-        for &p in &m.arm_code_pointers {
-            let off = p.wrapping_sub(IMAGE_BASE);
-            if (off as usize) < image.len() {
-                arm_entries.push(p);
-            }
-        }
-    }
-    // A Thumb function's address must never be seeded as ARM: an even relocated
-    // pointer that happens to equal a known Thumb entry would otherwise decode that
-    // function as ARM (garbage). Thumb discovery wins - drop any such ARM candidate.
-    let thumb_roots: std::collections::HashSet<u32> = entries.iter().copied().collect();
-    arm_entries.retain(|a| !thumb_roots.contains(a));
-    arm_entries.sort_unstable();
-    arm_entries.dedup();
+    // 5. Module inits: every module's entry, in load order. The entry addresses
+    //    are even (SCE stores module_start without the Thumb bit).
+    let module_inits: Vec<u32> = modules.iter().map(|m| m.entry & !1).collect();
 
     // The main executable is the last module in load order (the eboot).
     let main_entry = modules.last().map(|m| m.entry & !1).unwrap_or(0);
@@ -966,71 +871,14 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitaslop_loader::
         .collect();
 
     let host_import_count = imports.len();
-    let noreturn_imports: Vec<u32> = imports
-        .iter()
-        .enumerate()
-        .filter(|&(_, &(_, func_nid))| crate::vita::never_returns(func_nid))
-        .map(|(i, _)| i as u32)
-        .collect();
-    // Which host imports the transpiler may emit inline. Derived from the finished
-    // import table so the index a call site uses and the index carrying the inline op
-    // are the same by construction.
-    let inline_imports: Vec<vitaslop_transpiler::InlineImport> = imports
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &(_, func_nid))| {
-            crate::vita::inline_op(func_nid)
-                // No inline form, but a handler that can only continue: the real call, through
-                // the non-suspending trap. See `vita::fast_nid`.
-                .or_else(|| {
-                    crate::vita::fast_nid(func_nid).then_some(vitaslop_transpiler::InlineOp::Fast)
-                })
-                .map(|op| vitaslop_transpiler::InlineImport {
-                    import: i as u32,
-                    op,
-                })
-        })
-        .collect();
-    // >>> WHICH CALLS WERE EMITTED AS A BARE CONSTANT, SAID ONCE, HERE.
-    //
-    // An inlined call never reaches the host, so it is absent from the call histogram and the
-    // host-call trace - and for a constant-return STUB that is the one place anyone would look
-    // to find out that a title depends on a call nothing implements. Every other inline form
-    // replaces a handler that computes the same answer; these replace a handler that computes
-    // nothing, which is exactly what someone auditing coverage wants to see. So the list is
-    // printed rather than left to be inferred from an empty count, and
-    // `VITASLOP_NO_INLINE_STUBS` puts them all back on the host.
-    let stubbed: Vec<&'static str> = {
-        let mut v: Vec<&'static str> = inline_imports
-            .iter()
-            .filter(|i| matches!(i.op, vitaslop_transpiler::InlineOp::RetConst { .. }))
-            .map(|i| crate::nid::name(imports[i.import as usize].1))
-            .collect();
-        v.sort_unstable();
-        v.dedup();
-        v
-    };
-    if !stubbed.is_empty() {
-        tracing::info!(
-            target: "vitaslop::link",
-            "link: {} constant-return stub(s) emitted INLINE, so they will not appear in the \
-             host-call histogram or trace: {}",
-            stubbed.len(),
-            stubbed.join(", "),
-        );
-    }
 
     Ok(LinkedProgram {
         base: IMAGE_BASE,
         image,
         mem_bytes: GUEST_MEM_BYTES,
-        entries,
-        arm_entries,
         externs,
         redirects,
         imports,
-        inline_imports,
-        noreturn_imports,
         module_inits,
         main_entry,
         alloc_base: align_up(image_end, MODULE_ALIGN),
@@ -1277,122 +1125,6 @@ mod tests {
         // The image spans past the eboot and allocations begin above it.
         assert!(linked.alloc_base > linked.base);
         assert!(linked.image.len() as u32 <= linked.mem_bytes);
-    }
-
-    /// The whole linked program must emit one valid wasm module (with the handful of
-    /// still-unlifted functions as trapping stubs). This is the emit-side counterpart
-    /// to `transpiles_fixture` (which only exercises decode/lower): it proves the
-    /// computed-jump, VFP-double, and NEON-logical emission all validate together on
-    /// the real 800+-function image, not just on unit cases.
-    #[test]
-    #[ignore = "needs fixture"]
-    fn fixture_emits_valid_wasm() {
-        let Some(dir) = testfix::game_dir() else {
-            return;
-        };
-        let game = decrypt_container(&mut DirVfs::new(dir)).expect("decrypt");
-        let modules: Vec<Module> = game
-            .modules
-            .iter()
-            .map(|m| vitaslop_loader::load(&m.elf).expect("load module"))
-            .collect();
-        let linked = link(modules).expect("link");
-        let built = vitaslop_transpiler::transpile_lenient(&linked.program());
-        eprintln!(
-            "emitted {} KiB wasm, {} functions, {} trapping stubs",
-            built.artifact.wasm.len() / 1024,
-            built.artifact.funcs.len(),
-            built.stubbed.len(),
-        );
-        wasmparser::validate(&built.artifact.wasm).expect("linked wasm must validate");
-        // Stubs are the still-unlifted remainder (dominated by NEON structure
-        // load/store); they must stay a small fraction of the whole program.
-        let total = built.artifact.funcs.len();
-        assert!(
-            built.stubbed.len() * 20 < total,
-            "too many stubs: {}/{total}",
-            built.stubbed.len(),
-        );
-    }
-
-    /// Diagnostic: attempt to transpile the whole linked program and report how far
-    /// it gets - success, or the exact address and opcode of the first instruction the
-    /// transpiler cannot yet handle. This is the signal for what CPU work (NEON
-    /// decode/lift, mixed ARM/Thumb, ...) remains. Ignored; run with
-    /// `--ignored --nocapture`.
-    #[test]
-    #[ignore = "diagnostic: needs fixture"]
-    fn transpiles_fixture() {
-        let Some(dir) = testfix::game_dir() else {
-            return;
-        };
-        let game = decrypt_container(&mut DirVfs::new(dir)).expect("decrypt");
-        let modules: Vec<Module> = game
-            .modules
-            .iter()
-            .map(|m| vitaslop_loader::load(&m.elf).expect("load module"))
-            .collect();
-        let linked = link(modules).expect("link");
-        eprintln!(
-            "linked: image={} KiB entries={} host_imports={} redirects={}",
-            linked.image.len() / 1024,
-            linked.entries.len(),
-            linked.imports.len(),
-            linked.redirects.len(),
-        );
-        // Resilient pass: translate every reachable function, bucketing the ones
-        // that fail so the whole remaining CPU gap is visible at once.
-        use std::collections::BTreeMap;
-        let report = vitaslop_transpiler::transpile_report(&linked.program());
-        eprintln!(
-            "report: {} functions translated, {} failed",
-            report.ok.len(),
-            report.failures.len()
-        );
-        // Bucket failures by the instruction that blocked each: error kind, the
-        // coprocessor/SIMD family (the high byte of the first Thumb halfword), and
-        // the exact first halfword.
-        let mut by_family: BTreeMap<(&str, u8), usize> = BTreeMap::new();
-        let mut by_hw1: BTreeMap<(&str, u16), (usize, u32)> = BTreeMap::new();
-        for f in &report.failures {
-            let (kind, addr) = match f.error {
-                vitaslop_transpiler::Error::Decode { addr } => ("decode", addr),
-                vitaslop_transpiler::Error::Unsupported { addr, .. } => ("unsupported", addr),
-                vitaslop_transpiler::Error::Operand { addr } => ("operand", addr),
-                vitaslop_transpiler::Error::Runaway { last, .. } => ("runaway", last),
-            };
-            let off = (addr & !1).wrapping_sub(linked.base) as usize;
-            if off + 2 > linked.image.len() {
-                continue;
-            }
-            let hw1 = u16::from_le_bytes([linked.image[off], linked.image[off + 1]]);
-            *by_family.entry((kind, (hw1 >> 8) as u8)).or_default() += 1;
-            by_hw1.entry((kind, hw1)).or_insert((0, addr & !1)).0 += 1;
-        }
-        eprintln!("-- failures by (kind, hw1>>8 family) --");
-        for ((kind, fam), n) in &by_family {
-            eprintln!("  {kind:<12} family {fam:#04x}: {n}");
-        }
-        eprintln!("-- top distinct first-halfwords --");
-        let mut rows: Vec<_> = by_hw1.iter().collect();
-        rows.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
-        for ((kind, hw1), (n, example)) in rows.iter().take(25) {
-            eprintln!("  {kind:<12} hw1={hw1:#06x} x{n:<5} e.g. {example:#010x}");
-        }
-        // For the "unsupported" failures (decoded but not lifted), the error
-        // carries the exact opcode - the precise list of what to add to the lifter.
-        let mut by_op: BTreeMap<String, usize> = BTreeMap::new();
-        for f in &report.failures {
-            if let vitaslop_transpiler::Error::Unsupported { opcode, .. } = &f.error {
-                *by_op.entry(format!("{opcode:?}")).or_default() += 1;
-            }
-        }
-        eprintln!("-- unsupported opcodes (exact) --");
-        let mut ops: Vec<_> = by_op.iter().collect();
-        ops.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
-        for (op, n) in ops {
-            eprintln!("  {op:<20} x{n}");
-        }
     }
 
     #[test]

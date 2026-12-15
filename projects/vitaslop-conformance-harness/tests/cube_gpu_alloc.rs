@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 
 use vitaslop_loader as loader;
-use vitaslop_native::{abi, DEFAULT_MEM_BYTES, HostAbi, SvcOutcome, Vm};
+use vitaslop_native::{DEFAULT_MEM_BYTES, HostAbi, REG_COUNT, SvcOutcome, Vm};
 
 const CUBE: &[u8] =
     include_bytes!("../../vitaslop-conformance-suite-vita/cube-src/cube.velf");
@@ -27,7 +27,7 @@ thread_local! {
 /// error check in gpu_alloc falls through to the success path.
 fn recording_import(
     selector: u32,
-    regs: &mut [u32; abi::REG_COUNT],
+    regs: &mut [u32; REG_COUNT],
     _mem: &mut [u8],
     _base: u32,
     _out: &mut Vec<u8>,

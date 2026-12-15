@@ -14,7 +14,7 @@
 //! perfectly runnable and getting exactly what it asks for, forever.
 //!
 //! So the observer has to be OUTSIDE the guest and keyed on WALL CLOCK. This thread watches
-//! [`crate::threaded::current_frame`], and when it has not moved for `VITASLOP_STALL_WATCHDOG`
+//! [`vitaslop_runtime::sched::current_frame`], and when it has not moved for `VITASLOP_STALL_WATCHDOG`
 //! seconds it prints what is knowable from outside and stops the process.
 //!
 //! # What it prints, and why it is a window and not a total
@@ -138,11 +138,11 @@ pub fn spawn(what: &str) -> Result<bool, String> {
 
 fn watch(secs: u64, what: &str) {
     let budget = Duration::from_secs(secs);
-    let mut last_frame = crate::threaded::current_frame();
+    let mut last_frame = vitaslop_runtime::sched::current_frame();
     let mut last_move = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(500));
-        let f = crate::threaded::current_frame();
+        let f = vitaslop_runtime::sched::current_frame();
         if f != last_frame {
             last_frame = f;
             last_move = Instant::now();
@@ -197,11 +197,14 @@ fn fire(what: &str, frame: u64, stuck: Duration) -> ! {
     // thread, which the call-site window structurally cannot: a thread that is blocked makes
     // no calls, so it appears in the window as an absence.
     match sync_dump() {
-        Ok(d) => eprintln!("watchdog: the scheduler's view of the stall:
-{d}"),
+        Ok(d) => eprintln!(
+            "watchdog: the scheduler's view of the stall:
+{d}"
+        ),
         Err(e) => eprintln!("watchdog: NO scheduler state - {e}"),
     }
-    // The block histogram, if the run was transpiled with the hooks. Silent when it was not.
+    // Dynarmic keeps no block histogram; this only warns when the
+    // knob asked for one.
     crate::dump_block_hist(TOP);
     eprintln!("=== STALL WATCHDOG: stopping the process (exit {STALL_EXIT_CODE}) ===");
     // Nothing the run would write on the way out gets written - see the module note.
@@ -217,7 +220,10 @@ mod tests {
     /// supposed to catch, discovered a night later.
     #[test]
     fn a_bad_budget_is_refused_rather_than_treated_as_off() {
-        assert!(parse_budget(Some("120s")).is_err(), "a unit suffix must not read as off");
+        assert!(
+            parse_budget(Some("120s")).is_err(),
+            "a unit suffix must not read as off"
+        );
         assert!(parse_budget(Some("yes")).is_err());
         assert!(parse_budget(Some("-1")).is_err());
         assert_eq!(parse_budget(Some("120")).unwrap(), Some(120));

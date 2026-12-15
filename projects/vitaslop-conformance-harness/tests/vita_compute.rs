@@ -1,6 +1,6 @@
 //! End-to-end CPU-core coverage: 64-bit widening multiply (UMULL/SMULL), count-
 //! leading-zeros (CLZ), 64-bit add/sub, and shifts/rotate, each result printed
-//! and asserted. This is the demand-driven transpiler-growth probe - it exists to
+//! and asserted. This is the demand-driven CPU-coverage probe - it exists to
 //! surface and certify the integer instructions real code emits. Run with:
 //!   cargo test -p vitaslop-conformance-harness --test vita_compute
 

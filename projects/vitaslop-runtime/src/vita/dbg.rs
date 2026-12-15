@@ -110,7 +110,7 @@ mod razor_capture_tests {
     use crate::host_calls::{GuestCtx, VitaState};
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, SvcOutcome, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     #[test]
     fn razor_gpu_capture_hooks_dispatch_and_write_nothing() {
@@ -147,7 +147,7 @@ mod libdbg_setter_tests {
     use crate::host_calls::{GuestCtx, VitaState};
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, SvcOutcome, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     #[test]
     fn libdbg_setters_dispatch_and_minimum_level_filters_logging() {

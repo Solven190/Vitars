@@ -111,10 +111,10 @@ struct SemaRec {
 ///
 /// # Ownership lives in the KERNEL MUTEX TABLE, not here - usually
 /// Identity, owner and recursion depth are four words in the table
-/// [`crate::vita::kmutex`] lays out inside the host-mirror block, so the emitted
-/// `InlineOp::KernelMutexLock` and the handler read ONE copy. `owner`/`count` below are the
-/// fallback home for the mutexes that have no entry: a run whose module inlined nothing
-/// reserves no block, and a uid that collides with a live entry is refused one at create. Which
+/// [`crate::vita::kmutex`] lays out inside the host-mirror block, so every reader sees
+/// ONE copy. `owner`/`count` below are the fallback home for the mutexes that have no
+/// entry: a run with no mirror block, and a uid that collides with a live entry is refused
+/// one at create. Which
 /// home applies is decided in one place, [`SyncObjects::mutex_in_table`], never guessed - two
 /// homes that could both be live would be exactly the drift this table exists to end.
 struct MutexRec {
@@ -1245,8 +1245,8 @@ impl SyncObjects {
     /// else mark it [`lwwork::CONTENDED`] so its owner's release comes to the host - in which
     /// case the caller parks `thid`. Returns whether it was taken.
     ///
-    /// >>> A LOOP, because under the parallel run the owner releases and recurses INLINE on
-    /// another worker while this runs (`InlineOp::LwMutexLockSmp`): every decision is a
+    /// >>> A LOOP, because under the parallel run the owner releases and recurses on
+    /// another worker while this runs: every decision is a
     /// compare-and-swap from the word just read, and a lost swap means "decide again". The
     /// park in particular happens only if the mark succeeded from a HELD value - parking on a
     /// mutex released in between would wait for a release that already happened. On a

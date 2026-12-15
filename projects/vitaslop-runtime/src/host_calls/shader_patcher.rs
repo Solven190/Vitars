@@ -31,14 +31,27 @@ pub(super) struct ShaderPatcherRecords {
     /// the fragment map several times each - about 4,000 probes a presented frame. See
     /// [`crate::fasthash`], which the texture maps have used since the same measurement.
     vertex_programs: FxHashMap<u32, VertexProgramInfo>,
-    /// `SceGxmFragmentProgram*` handle -> (its `SceGxmProgram*`, the blend equation it was
-    /// created with), recorded at `sceGxmShaderPatcherCreateFragmentProgram` so a precomputed
-    /// fragment state can size its default uniform buffer and every draw can carry its real
-    /// blend mode. (Vertex programs carry their header in `VertexProgramInfo`.) The third
-    /// field is the `vertexProgram` the create call named - the program the patcher linked this
-    /// fragment's varying iteration AGAINST, which is not always the one a draw binds. See
-    /// `capture::Draw::fprog_patched_vprog`.
-    fragment_programs: HashMap<u32, (u32, BlendState, u32)>,
+    /// `SceGxmFragmentProgram*` handle -> its record, recorded at
+    /// `sceGxmShaderPatcherCreateFragmentProgram` so a precomputed fragment state can size
+    /// its default uniform buffer and every draw can carry its real blend mode. (Vertex
+    /// programs carry their header in `VertexProgramInfo`.)
+    fragment_programs: HashMap<u32, FragmentProgramRecord>,
+}
+
+/// One created `SceGxmFragmentProgram`: the `SceGxmProgram*` it was created from, the
+/// blend equation baked in at creation, and the `vertexProgram` the create call named -
+/// the program the patcher linked this fragment's varying iteration AGAINST, which is not
+/// always the one a draw binds. See `capture::Draw::fprog_patched_vprog`.
+#[derive(Clone, Copy)]
+pub(super) struct FragmentProgramRecord {
+    pub header: u32,
+    pub blend: BlendState,
+    pub patched_vertex_header: u32,
+    /// Created by `sceGxmShaderPatcherCreateMaskUpdateFragmentProgram`: the draw updates
+    /// the depth/stencil surface's mask bit and writes no colour, whatever the sticky
+    /// fragment-program enable says. Its blend carries a zero colour mask, which is what
+    /// the renderer acts on; this flag is what `sceGxmFragmentProgramGetPassType` reads.
+    pub mask_update: bool,
 }
 
 impl ShaderPatcherRecords {
@@ -85,19 +98,12 @@ impl ShaderPatcherRecords {
         self.vertex_programs.insert(handle, info);
     }
 
-    pub(super) fn set_fragment_program(
-        &mut self,
-        handle: u32,
-        program_header: u32,
-        blend: BlendState,
-        patched_vertex_header: u32,
-    ) {
-        self.fragment_programs
-            .insert(handle, (program_header, blend, patched_vertex_header));
+    pub(super) fn set_fragment_program(&mut self, handle: u32, record: FragmentProgramRecord) {
+        self.fragment_programs.insert(handle, record);
     }
 
     #[inline]
-    pub(super) fn fragment_program(&self, handle: u32) -> Option<&(u32, BlendState, u32)> {
+    pub(super) fn fragment_program(&self, handle: u32) -> Option<&FragmentProgramRecord> {
         self.fragment_programs.get(&handle)
     }
 }

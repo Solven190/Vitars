@@ -143,7 +143,7 @@ fn is_litter(segs: &[&str]) -> bool {
 /// Decide where every input goes, for an overlay of `title_id`.
 ///
 /// `paths` are as the input spells them: relative to the picked folder (with `picked_root`,
-/// whose first segment is the picked folder's own name, as a browser folder pick spells it)
+/// whose first segment is the picked folder's own name, as a folder pick spells it)
 /// or to the zip's root. The layouts a player has to hand are all accepted:
 ///
 /// - the device's own tree, anywhere inside the input: `.../rePatch/<id>/...` and

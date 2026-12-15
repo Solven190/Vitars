@@ -197,10 +197,10 @@ pub(super) fn wait_thread_end(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutc
 
 /// The id `sceKernelGetThreadId` reports, as ONE definition.
 ///
-/// Two things compute this now - the handler below and the host-mirror snapshot that backs
-/// its inlined form - and a second implementation of a value is exactly how the inline and
-/// host answers drift apart with nothing in the system to notice. `mirror_matches_its_handlers`
-/// holds them to this function.
+/// Two things compute this - the handler below and the host-mirror snapshot - and a
+/// second implementation of a value is exactly how the two answers drift apart with
+/// nothing in the system to notice. `mirror_matches_its_handlers` holds them to this
+/// function.
 pub(crate) fn thread_id(st: &VitaState) -> i32 {
     if st.is_preemptive() {
         // A fiber reports the thread that ran it, because on hardware it executes on
@@ -236,74 +236,6 @@ pub(super) fn get_thread_exit_status(
         ctx.write_u32(out.addr(), code);
     }
     0
-}
-
-/// The inline form of a SceLibKernel host import, or `None` for the overwhelming
-/// majority that have real behaviour. Reached through [`crate::vita::inline_op`], which
-/// owns the global on/off switch.
-///
-/// Two families qualify, on two different arguments.
-///
-/// **The process-clock family** qualifies for exactly the reason the
-/// [`mirror`](crate::vita::mirror) module doc gives: the value is a pure function of the
-/// virtual clock, and the virtual clock advances only in the scheduler, with no guest
-/// thread live. So a word refreshed before every resume is not an approximation of the
-/// call - it is the answer the call would have given, for as long as the guest can
-/// observe it.
-///
-/// The three spellings differ only in where the answer goes, which is a calling
-/// convention and not behaviour:
-///   - `sceKernelGetProcessTime(SceKernelSysClock *)` writes it through a pointer,
-///   - `...Wide()` returns it in the r0/r1 pair,
-///   - `...Low()` returns its low half in r0.
-///
-/// **The three `sceClibMem*` bulk primitives** qualify on the opposite ground: they touch no
-/// host value at all. Each is a pure function of guest memory, with no handle to resolve, no
-/// kernel object behind it and no `VitaState` field anywhere in its handler - which is what
-/// makes a call inlinable ([[vitaslop-guest-state-is-what-makes-a-call-inlinable]]). They
-/// earn their place by COUNT: 508,181 crossings of a real title's 3.85 M, 13% of every host
-/// call it makes, with 403,687 `sceClibMemcmp`s from a SINGLE call site.
-///
-/// The other `sceClib*` functions are deliberately NOT here. `strncpy` and `strnlen` scan for
-/// a NUL and then behave differently on either side of it, and `snprintf` formats - none is a
-/// bulk move, and each would be a new emitted form for a call count three orders of magnitude
-/// smaller. Their handlers stay the definition.
-///
-/// **Every entry here duplicates a handler below, and the two must agree.** The
-/// `mirror_matches_its_handlers` test holds the clock family to that; the bulk family is held
-/// by `clib_memcmp` calling the shared [`vitaslop_transpiler::mem_compare`] the emitted loop
-/// is asserted against, and by the execution tests in
-/// `vitaslop-native/tests/inline_imports.rs`.
-pub(crate) fn inline_op(func_nid: u32) -> Option<vitaslop_transpiler::InlineOp> {
-    use crate::nid::libkernel as lk;
-    use crate::vita::mirror::{SLOT_CLOCK_LO, SLOT_THREAD_ID};
-    use vitaslop_transpiler::InlineOp::{
-        LoadMirror, LoadMirrorPair, MemCompare, MemCopy, MemFill, StoreMirrorPair,
-    };
-    Some(match func_nid {
-        lk::CLIB_MEMCPY => MemCopy,
-        lk::CLIB_MEMSET => MemFill,
-        lk::CLIB_MEMCMP => MemCompare,
-        lk::GET_PROCESS_TIME => StoreMirrorPair {
-            slot: SLOT_CLOCK_LO,
-        },
-        lk::GET_PROCESS_TIME_WIDE => LoadMirrorPair {
-            slot: SLOT_CLOCK_LO,
-        },
-        lk::GET_PROCESS_TIME_LOW => LoadMirror {
-            slot: SLOT_CLOCK_LO,
-        },
-        // `sceKernelGetThreadId` takes no argument, touches nothing, and returns a value the
-        // guest cannot change: which thread the host handed the baton to. Same terms as the
-        // clock, and it earns its place by COUNT - on a real title's front end it is the
-        // most-called host function of the whole run at 1.64 million crossings, 1.51 million
-        // of them from ONE call site, for a one-word read. See [`SLOT_THREAD_ID`] for why it
-        // reads its own slot and not the scheduler's `current`.
-        lk::GET_THREAD_ID => LoadMirror {
-            slot: SLOT_THREAD_ID,
-        },
-        _ => return None,
-    })
 }
 
 /// SceUInt64 sceKernelGetProcessTimeWide(void)
@@ -1766,26 +1698,30 @@ pub(super) fn dmac_memset(ctx: &mut GuestCtx, dst: Ptr, ch: i32, size: u32) -> i
     }
 }
 
+/// `memcmp` over two byte slices: the first differing byte decides, as the
+/// difference of the zero-extended bytes - `0xff` against `0x01` is +254, not
+/// -2 - which is what C requires the sign of. The shorter slice bounds the
+/// comparison, matching the clamped reads [`clib_memcmp`] feeds it.
+fn mem_compare(a: &[u8], b: &[u8]) -> i32 {
+    for (p, q) in a.iter().zip(b.iter()) {
+        if p != q {
+            return *p as i32 - *q as i32;
+        }
+    }
+    0
+}
+
 /// int sceClibMemcmp(const void *a, const void *b, SceSize len)
-///
-/// The answer comes from [`vitaslop_transpiler::mem_compare`] rather than from a loop
-/// written here, because this call has an INLINE FORM ([`inline_op`]) whose emitted loop has
-/// to compute the same thing. Two hand-written loops in two languages agreeing today is not
-/// the same as their agreeing after either is touched, and the disagreement would be silent:
-/// the inline form serves every ordinary call and the handler only the ones near the end of
-/// guest memory, so a divergence would surface as a rare wrong comparison and nothing else.
 ///
 /// Expression-bodied (no early `return`): `#[hostcall]` inlines the body into a
 /// `()` wrapper, so a `return` would escape the wrapper, not this handler.
 #[hostcall]
 pub(super) fn clib_memcmp(ctx: &mut GuestCtx, a: Ptr, b: Ptr, len: u32) -> i32 {
     // `read_bytes` CLAMPS at the end of guest memory and returns short, so a pointer with
-    // fewer than `len` bytes in front of it compares only what is there. That is this
-    // handler's own behaviour and the inline form does not reproduce it - it hands exactly
-    // that case back here, which is why the two can differ about it without diverging.
+    // fewer than `len` bytes in front of it compares only what is there.
     let x = ctx.read_bytes(a.addr(), len as usize);
     let y = ctx.read_bytes(b.addr(), len as usize);
-    vitaslop_transpiler::mem_compare(&x, &y)
+    mem_compare(&x, &y)
 }
 
 /// SceSize sceClibStrnlen(const char *s, SceSize maxlen)
@@ -2460,7 +2396,7 @@ mod atomic_tests {
     //! sign-extended), and that a narrow store leaves the rest of its word alone.
     use super::*;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     const WORD: u32 = 0x100;
 
@@ -2559,7 +2495,7 @@ mod clib_search_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     #[test]
     fn clib_search_and_case_forms_follow_c_semantics() {
@@ -2607,7 +2543,7 @@ mod clib_strl_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     #[test]
     fn strl_forms_bound_and_terminate() {
@@ -2642,7 +2578,7 @@ mod clib_strtoll_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     #[test]
     fn strtoll_parses_bases_signs_and_saturates() {
@@ -2693,7 +2629,7 @@ mod aeabi_div_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     #[test]
     fn aeabi_division_helpers_follow_rtabi() {
@@ -2925,7 +2861,7 @@ mod clib_abort_ctype_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     #[test]
     fn abort_is_fatal_and_ctype_lookup_classifies_ascii() {
@@ -2975,7 +2911,7 @@ mod clib_dprintf_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     #[test]
     fn dprintf_forms_write_to_the_named_descriptor() {
@@ -3011,7 +2947,7 @@ mod clib_mspace_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     #[test]
     fn remaining_mspace_forms_allocate_report_and_refuse() {
@@ -3110,7 +3046,7 @@ mod msg_pipe_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     const COUNTS: u32 = 0x100;
 
@@ -3744,7 +3680,7 @@ mod module_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// No module loader exists, so every path answers NOENT and `*status` is
     /// left alone; a null path is the caller's error.
@@ -3835,7 +3771,7 @@ mod random_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     #[test]
     fn underscore_get_random_number_honours_dst_size() {
@@ -3918,7 +3854,7 @@ mod module_info_tests {
     use crate::link::LoadedModule;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// Every field lands at its published offset: TLS at 72/76/80, the path at
     /// 84, the segment array at 340 and the state in the last word.
@@ -4107,7 +4043,7 @@ mod dmac_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     #[test]
     fn dmac_memcpy_and_memset_move_bytes() {
@@ -4163,7 +4099,7 @@ mod processtimecore_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     #[test]
     fn process_time_core_spellings_read_the_process_clock() {
@@ -4225,7 +4161,7 @@ mod sblacmgrgameprogram_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     #[test]
     fn sbl_acmgr_is_game_program_spellings_report_a_game() {
@@ -4267,7 +4203,7 @@ mod libssp_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     #[test]
     fn libssp_stack_chk_fail_is_the_stack_chk_fail_alias() {
@@ -4303,7 +4239,7 @@ mod getcpuid_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// `sceKernelGetCpuId`, dispatched by its raw NID: it names the one CPU
     /// this scheduler runs guest threads on, the same id thread info reports
@@ -4354,7 +4290,7 @@ mod ulobj_revision_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// `_sceUlobjMgrRegisterLibultProtocolRevision`, dispatched by its raw
     /// NID: FW 3.60 only validates the revision and keeps no state, so a
@@ -4402,7 +4338,7 @@ mod ulobj_stop_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// `_sceUlobjMgrStopSupportingUserlevelObject`, dispatched by its
     /// raw NID: no user-level object registry exists in this runtime
@@ -4439,7 +4375,7 @@ mod qaf_delete_token_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// `sceSblQafManagerDeleteQafTokenForUser`, dispatched by its raw
     /// NID: FW 3.60 does nothing in this export - it does not delete a
@@ -4475,7 +4411,7 @@ mod error_history_get_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// `_sceErrorHistoryGetError`, dispatched by its raw NID: no error
     /// history exists in this runtime (posting one is unhandled), so
@@ -4532,7 +4468,7 @@ mod error_history_update_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// `_sceErrorHistoryUpdateSequenceInfo`, dispatched by its raw NID:
     /// no error history exists in this runtime (posting one is
@@ -4587,7 +4523,7 @@ mod error_history_clear_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// `_sceErrorHistoryClearError`, dispatched by its raw NID: no
     /// error history exists in this runtime (posting an entry is

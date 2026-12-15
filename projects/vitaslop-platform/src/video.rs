@@ -172,33 +172,22 @@ impl VideoDecodeFactory for H264Factory {
 /// their own, which makes every host the same shape as the hardware and as each other -
 /// and means the desktop is no longer measuring a cost the device does not have.
 ///
-/// wasm gets the decoder unwrapped: there is no thread to move it to, and its backend is
-/// asynchronous already.
-#[cfg(all(feature = "video", not(target_arch = "wasm32")))]
+#[cfg(feature = "video")]
 fn off_thread(
     build: impl FnOnce() -> Result<VideoDecoder, VideoError> + Send + 'static,
 ) -> Result<Box<dyn VideoDecode>, VideoError> {
     Ok(Box::new(ThreadedDecode::spawn(build)?))
 }
 
-#[cfg(all(feature = "video", target_arch = "wasm32"))]
-fn off_thread(
-    build: impl FnOnce() -> Result<VideoDecoder, VideoError> + Send + 'static,
-) -> Result<Box<dyn VideoDecode>, VideoError> {
-    Ok(Box::new(build()?))
-}
-
 /// Video decoding, as the ENGINE declares it.
 ///
-/// The engine (`vitaslop-runtime`) compiles to wasm and links no decoder: it holds one of
-/// these, supplied by whichever front-end started it. That is the same arrangement the
-/// renderer and the audio sink use, and it is what keeps a JS binding out of the engine.
+/// The engine (`vitaslop-runtime`) links no decoder itself: it holds one of these,
+/// supplied by whichever front-end started it.
 pub trait VideoDecode: Send {
     /// Submit one access unit with its presentation timestamp.
     ///
-    /// The picture is NOT returned here. In the browser it does not exist yet - WebCodecs
-    /// answers on a callback - and a trait that promised otherwise would work on the
-    /// desktop and stall in a worker.
+    /// The picture is NOT returned here: decoding runs on its own thread (see
+    /// [`off_thread`]), so it may not exist yet.
     fn submit(&mut self, sample: &[u8], pts: i64) -> Result<(), VideoError>;
 
     /// Take the next decoded picture, if one has arrived.
@@ -351,7 +340,7 @@ impl VideoDecode for VideoDecoder {
 /// which is what a decoder whose output nobody is collecting should do. The drops are counted
 /// and reported, because a silently shortened movie is exactly the kind of thing that would
 /// otherwise be found on a device.
-#[cfg(all(feature = "video", not(target_arch = "wasm32")))]
+#[cfg(feature = "video")]
 pub struct ThreadedDecode {
     work: Option<std::sync::mpsc::Sender<Job>>,
     shared: std::sync::Arc<std::sync::Mutex<Answers>>,
@@ -370,11 +359,11 @@ pub struct ThreadedDecode {
 
 /// How many decoded pictures the worker may hold for a caller that is not collecting them.
 /// Deep enough that no decoder's own pipeline is ever the reason one is dropped.
-#[cfg(all(feature = "video", not(target_arch = "wasm32")))]
+#[cfg(feature = "video")]
 const PICTURE_BACKLOG: usize = 8;
 
 /// What the calling thread asks the decoder thread to do.
-#[cfg(all(feature = "video", not(target_arch = "wasm32")))]
+#[cfg(feature = "video")]
 enum Job {
     Submit { sample: Vec<u8>, pts: i64, epoch: u64 },
     Finish { epoch: u64 },
@@ -383,7 +372,7 @@ enum Job {
 
 /// What the worker has to hand back. Shared rather than sent so that neither side can be made
 /// to wait by the other - see [`ThreadedDecode`].
-#[cfg(all(feature = "video", not(target_arch = "wasm32")))]
+#[cfg(feature = "video")]
 #[derive(Default)]
 struct Answers {
     /// Decoded pictures, oldest first, each with the epoch it was decoded under.
@@ -399,7 +388,7 @@ struct Answers {
     detail: String,
 }
 
-#[cfg(all(feature = "video", not(target_arch = "wasm32")))]
+#[cfg(feature = "video")]
 impl ThreadedDecode {
     /// `build` runs ON the decoder thread: opening a platform decoder is not free - MEASURED
     /// (Media Foundation H.264, this desktop): 212-230 ms for the first in a process and 53-97 ms
@@ -552,7 +541,7 @@ impl ThreadedDecode {
     }
 }
 
-#[cfg(all(feature = "video", not(target_arch = "wasm32")))]
+#[cfg(feature = "video")]
 impl VideoDecode for ThreadedDecode {
     fn submit(&mut self, sample: &[u8], pts: i64) -> Result<(), VideoError> {
         let epoch = self.epoch;
@@ -647,7 +636,7 @@ impl VideoDecode for ThreadedDecode {
     }
 }
 
-#[cfg(all(feature = "video", not(target_arch = "wasm32")))]
+#[cfg(feature = "video")]
 impl Drop for ThreadedDecode {
     fn drop(&mut self) {
         // Dropping the sender ends the worker's `recv` loop; the join then makes the
@@ -662,7 +651,7 @@ impl Drop for ThreadedDecode {
 
 /// Say, once and unconditionally, that decoded pictures were thrown away because nobody
 /// collected them. A movie that quietly loses frames is a fallback like any other.
-#[cfg(all(feature = "video", not(target_arch = "wasm32")))]
+#[cfg(feature = "video")]
 fn report_pictures_dropped(dropped: u64) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -942,7 +931,6 @@ mod tests {
     }
     /// Tail pictures released by `finish` are owed until the worker retires
     /// the Finish job; declaring the movie finished before that loses them.
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn threaded_finish_owes_tail_frames() {
         let stream = vitaslop_h264::synth::synthesize(8, 6, 4);

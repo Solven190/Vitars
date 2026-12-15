@@ -24,7 +24,7 @@ fn a_host_handler_only_reads_registers_the_call_marshals() {
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
-        // The browser scheduler owns the window and names it; the transpiler and the
+        // The scheduler owns the window and names it; the engine and the
         // native engine hold whole register FILES of their own, which are not this.
         // `host_calls.rs` is split across `host_calls/`, and every file of it is a host handler.
         if !rel.starts_with("vitaslop-runtime/src/vita/")

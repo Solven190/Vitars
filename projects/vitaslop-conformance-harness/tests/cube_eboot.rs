@@ -1,5 +1,5 @@
 //! End-to-end from a real title container: load the cube as an fSELF
-//! `eboot.bin` (the form a shipped Vita app actually is), unwrap it, transpile,
+//! `eboot.bin` (the form a shipped Vita app actually is), unwrap it, run it,
 //! execute through the Vita host, and assert the same GXM command stream the
 //! bare-velf path produces. This proves the SELF/fSELF loader closes the gap
 //! between "our hand-made velf" and "a real eboot.bin".

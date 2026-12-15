@@ -5,8 +5,7 @@
 > never goes stale.
 
 Dev-only test runner: the one crate that runs the conformance corpora against the
-real transpile-plus-execute path. Supplies the engine and the corpus's host ABI,
-and exercises the emitted WASM (not an interpreter).
+real native engine (Dynarmic). Supplies the engine and the corpus's host ABI.
 
 ## What it runs
 
@@ -15,7 +14,7 @@ and exercises the emitted WASM (not an interpreter).
   push/pop, shifts, and the arithmetic/logic/memory core.
 - **Real cube tests**: slices of the committed conformance cube (memcpy, memset,
   a gpu-alloc path with IT blocks plus host imports) and a whole-cube
-  transpile-plus-instantiate check, plus a run that records the NID call sequence.
+  construct-and-run check, plus a run that records the NID call sequence.
 
 ## Oracles (why we trust the expected values)
 

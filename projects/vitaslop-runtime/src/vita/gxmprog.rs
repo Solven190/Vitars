@@ -31,9 +31,8 @@ use crate::host_calls::GuestCtx;
 
 /// Byte offset of each field from the handle.
 ///
-/// One definition, read by the handlers in [`super::gxm`] and by the
-/// `InlineOp::ReserveUniformBuffer` form that replaces them, held together by
-/// `the_uniform_reserve_layout_is_closed`.
+/// One definition, read by the handlers in [`super::gxm`]; the reserve record shape
+/// is held by `the_uniform_reserve_layout_is_closed`.
 pub mod off {
     /// Identity stamp, so a handle that never came from a create call - or a pointer that
     /// is not a handle at all - is caught instead of read as a size. See [`super::MAGIC`].
@@ -43,7 +42,7 @@ pub mod off {
     pub const UNIFORM_SIZE: u32 = 0x04;
     /// How many bytes a reserve takes from the ring for it, which is
     /// [`UNIFORM_SIZE`](Self) floored at [`super::super::gxmctx::UNIFORM_MIN_ALLOC`].
-    /// Stored rather than derived so the emitted form needs no `max`.
+    /// Stored rather than derived so a reserve needs no `max`.
     pub const UNIFORM_ALLOC: u32 = 0x08;
     /// The `SceGxmProgram *` this program was created from.
     pub const HEADER: u32 = 0x0c;
@@ -106,7 +105,7 @@ mod tests {
 
     fn with_ctx<R>(f: impl FnOnce(&mut GuestCtx) -> R) -> R {
         use crate::{SliceMemory, VFP_ARG_COUNT};
-        use vitaslop_transpiler::abi::REG_COUNT;
+        use crate::REG_COUNT;
         let mut regs = [0u32; REG_COUNT];
         let mut vfp = [0u32; VFP_ARG_COUNT];
         let mut bytes = vec![0u8; 4096];

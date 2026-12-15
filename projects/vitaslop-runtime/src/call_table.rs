@@ -12,8 +12,8 @@
 //! is a few hundred rows - small enough for the phone runner's result - and two runs (a device
 //! that hangs, a desktop that does not) can be diffed row by row.
 //!
-//! Calls the transpiler inlines (lightweight mutexes, some fast paths) never reach dispatch and
-//! are not here. Off unless the knob is set; the cost when set is one map lookup per call.
+//! Every host call reaches dispatch and is recorded here. Off unless the knob is set; the
+//! cost when set is one map lookup per call.
 
 use std::collections::HashMap;
 use std::sync::Mutex;

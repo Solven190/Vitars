@@ -1303,7 +1303,7 @@ mod tests {
     use super::*;
     use crate::host_calls::{SliceMemory, VFP_ARG_COUNT};
     use crate::world::DeterministicWorld;
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     type Entry = fn(&mut GuestCtx, &mut VitaState);
 
@@ -1811,7 +1811,7 @@ mod uri_unescape_tests {
     use crate::SvcOutcome;
     use crate::host_calls::SliceMemory;
     use crate::world::DeterministicWorld;
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// `sceHttpUriUnescape`, dispatched by its raw NID: the exact inverse of
     /// the implemented `sceHttpUriEscape`, under the same two-call protocol.
@@ -1897,7 +1897,7 @@ mod cookie_send_callback_tests {
     use crate::SvcOutcome;
     use crate::host_calls::SliceMemory;
     use crate::world::DeterministicWorld;
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// `sceHttpSetCookieSendCallback`, dispatched by its raw NID: the send-side
     /// counterpart of the implemented receive callback. The jar is empty (no

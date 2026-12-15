@@ -21,22 +21,14 @@ workspace = true
 
 [dependencies]
 # Platform-native H.264, for the `video` seam. Knows nothing about the Vita; it reaches
-# Media Foundation / Video Toolbox / VA-API / WebCodecs behind one API.
+# Media Foundation / Video Toolbox / VA-API / MediaCodec behind one API.
 vitaslop-h264 = { path = "../vitaslop-h264", optional = true, default-features = false, features = ["synth"] }
 # Platform-native AAC, for the `audio_dec` seam. Same rule: it knows nothing about the Vita.
 vitaslop-aac = { path = "../vitaslop-aac", optional = true }
-# Every renderer diagnostic goes through `tracing`, not `eprintln!`. On wasm32 stderr
-# is a no-op sink, so an `eprintln!` here is invisible in the browser - which meant the
-# recompiler's own fallback report, the one thing that says whether a frame was really
-# drawn, was silently discarded on exactly the engine hardest to inspect.
+# Every renderer diagnostic goes through `tracing`, not `eprintln!`, so the front ends
+# can mirror it into their panels - a shipped app has no terminal to read stderr from.
 tracing = { workspace = true }
 # The clean-room GXP->WGSL recompiler, used only by the GPU `GxmRenderer` to link a
 # guest vertex+fragment shader pair into a live pipeline (falls back to fixed-function
-# on any LinkError). Its lib is wasm-safe, so the web build keeps working.
+# on any LinkError).
 vitaslop-gxp-shader = { path = "../vitaslop-gxp-shader" }
-
-# A second allocator heap with its own lock, for the shader translator in the threads bundle -
-# see `heap::PrivateHeap`. The same crate std's own wasm allocator is.
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-dlmalloc = "0.2"
-

@@ -610,23 +610,10 @@ impl GxmRenderer {
             gxp_arena_slot: 0,
             ts: GpuTimestamps::new(device, queue),
             burn: None,
-            coverage: {
-                let want = vitaslop_platform::knobs::var("VITASLOP_GXM_DRAW_COVERAGE")
-                    .map(|v| v.trim() != "0")
-                    .unwrap_or(false);
-                // NATIVE ONLY, and it says so rather than encoding queries nobody reads.
-                // The readback blocks on `Device::poll`, which the browser does not have -
-                // there the frame's counts would have to come back two frames later through
-                // the asynchronous machinery `GpuTimestamps` uses, and a diagnostic that is
-                // silently inert on the engine the product ships on is worse than one that
-                // refuses by name.
-                if want && cfg!(target_arch = "wasm32") {
-                    report_warn!(
-                        "VITASLOP_GXM_DRAW_COVERAGE is set, but the per-draw occlusion readback blocks on Device::poll and is therefore NATIVE ONLY - this run measures nothing. Take the measurement on the desktop build."
-                    );
-                }
-                (want && !cfg!(target_arch = "wasm32")).then(|| DrawCoverage::new(device))
-            },
+            coverage: vitaslop_platform::knobs::var("VITASLOP_GXM_DRAW_COVERAGE")
+                .map(|v| v.trim() != "0")
+                .unwrap_or(false)
+                .then(|| DrawCoverage::new(device)),
             uniform_stride,
             uniform_align,
             color_format,
@@ -655,9 +642,7 @@ impl GxmRenderer {
             rtt_rendered_raw: HashMap::default(),
             display_images: HashMap::default(),
             display_reads_snapshot: None,
-            #[cfg(not(target_arch = "wasm32"))]
             premodules: std::sync::Arc::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             premodule_seen: HashSet::default(),
             rtt_binds: HashMap::default(),
             offscreen_only: false,

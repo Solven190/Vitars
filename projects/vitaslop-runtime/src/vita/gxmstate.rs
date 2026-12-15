@@ -17,8 +17,7 @@
 //!   first seven): a stage-specific magic, the guest address of the ARRAYS block, the
 //!   program handle and its resolved `SceGxmProgram *`, the default uniform buffer pointer,
 //!   and the stage's MEMOISED uniform size in bytes. The size is a fact of the program,
-//!   fixed when the state is initialised - the same "a fact fixed at creation belongs in
-//!   the handle" move the inlined reserve rests on.
+//!   fixed when the state is initialised - a fact fixed at creation belongs in the handle.
 //! - **The ARRAYS block**, allocated from the emulator's guest heap at `Init` (the title's
 //!   own `memBlock` is NOT used: its size is whatever the real driver's
 //!   `sceGxmGetPrecomputed*StateSize` returned on hardware, which this engine does not
@@ -31,14 +30,12 @@
 //! same arrays - which is exactly what a copied state does on hardware, where the struct
 //! points into driver-owned working memory.
 //!
-//! `sceGxmSetPrecomputed*State` is then a copy between two guest structures, which is what
-//! makes it inlinable (`vitaslop_transpiler::InlineOp::BindPrecomputedState`); the layout
-//! is handed to the transpiler by `gxm::bind_state_layout`, and `layout_is_closed`-style
-//! tests hold the two to one set of numbers.
+//! `sceGxmSetPrecomputed*State` is then a copy between two guest structures, applied by
+//! the handler from this one layout definition.
 
 /// Byte offsets within the state STRUCT. One layout for both stages - the stage is carried
-/// by the magic, so a vertex state handed to the fragment bind falls back to the handler
-/// rather than being read with the wrong meaning.
+/// by the magic, so a vertex state handed to the fragment bind is refused rather than
+/// being read with the wrong meaning.
 pub mod off {
     /// Identity stamp: [`super::MAGIC_VERTEX`] / [`super::MAGIC_FRAGMENT`].
     pub const MAGIC: u32 = 0x00;

@@ -39,7 +39,6 @@
 //! code can tell "nobody is parked" (the case it may serve itself) from "somebody is".
 
 use crate::host_calls::GuestWords;
-use vitaslop_transpiler::LwMutexLayout;
 
 /// Byte offset of each word from an entry's base. The SAME layout the lightweight mutex uses
 /// ([`super::lwwork::off`]), so one emitted form serves both.
@@ -69,16 +68,6 @@ pub const ENTRIES: u32 = 1024;
 
 /// The table's own size in 32-bit mirror slots.
 pub const SLOTS: u32 = ENTRIES * (ENTRY_BYTES / 4);
-
-/// The offsets, packaged for the transpiler. One definition, two readers.
-pub fn layout() -> LwMutexLayout {
-    LwMutexLayout {
-        id: off::ID,
-        owner: off::OWNER,
-        count: off::COUNT,
-        waiters: off::WAITERS,
-    }
-}
 
 /// Which entry `uid` maps to. The emitted form computes exactly this.
 pub fn index_of(uid: i32) -> u32 {
@@ -170,8 +159,7 @@ pub fn set_waiters(w: &mut dyn GuestWords, table: u32, uid: i32, n: usize) {
 /// Take `uid`'s lock at its table `entry`, if nothing is parked on it and it is free or
 /// already this thread's. Returns whether it was taken.
 ///
-/// The DEFINITION `InlineOp::KernelMutexLock` is held against, and the twin of
-/// [`super::lwwork::fast_lock`] with one rule changed: a lightweight work area names ITSELF
+/// The fast take, and the twin of [`super::lwwork::fast_lock`] with one rule changed: a lightweight work area names ITSELF
 /// (`id == its own address`), while a table entry names the UID whose state it holds
 /// (`id == uid`). That difference is the whole of what the collision check is.
 ///
@@ -182,7 +170,7 @@ pub fn fast_lock(w: &mut dyn GuestWords, entry: u32, uid: i32, thid: i32, lock_c
     }
     let held = get(w, entry, off::COUNT);
     // At the depth ceiling the host defines the overflow error; wrapping the
-    // count inline would report success and corrupt the depth.
+    // count here would report success and corrupt the depth.
     if held == i32::MAX as u32 {
         return false;
     }
@@ -197,7 +185,7 @@ pub fn fast_lock(w: &mut dyn GuestWords, entry: u32, uid: i32, thid: i32, lock_c
 }
 
 /// Release a lock this thread holds at `entry`, if nothing is parked on it. The mirror of
-/// [`fast_lock`] and the definition `InlineOp::KernelMutexUnlock` is held against.
+/// [`fast_lock`].
 ///
 /// `owner` is deliberately left alone when the count reaches zero: every reader tests the
 /// count first, so a stale owner is unobservable, and clearing it would need a sentinel that

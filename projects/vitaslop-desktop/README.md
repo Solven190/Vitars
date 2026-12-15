@@ -4,26 +4,23 @@
 > concepts and the why, not exact type names. Update it as the code changes so it
 > never goes stale.
 
-The native app: load -> transpile -> run -> capture -> wgpu, in a live winit
-window with real keyboard and gamepad input. Same stack as the browser, wrapped
-in a window instead of a canvas.
+The native app: load -> Dynarmic -> run -> capture -> wgpu, in a live winit
+window with real keyboard and gamepad input, over the shared runtime, HLE
+and rendering stack. The CPU engine is Dynarmic only.
 
 ## Why it exists
 
-- The browser is the target, but a browser is a poor place to debug a CPU core.
-  This runs the identical path natively, so a difference between the two is a bug
-  rather than a fork.
+- This runs the shared stack natively, where a CPU core is debuggable.
 - It is also the **pixel oracle**: the headless mode renders frames through the
-  same shared pipeline the canvas uses, which is what makes a render claim
+  same shared pipeline the window uses, which is what makes a render claim
   checkable.
 
 ## Live, not replayed
 
-- The guest runs on the cooperative scheduler, one frame stepped per redraw, with
-  the real pad injected between frames through the SceCtrl seam. Input genuinely
-  reaches the guest.
-- `--game <dir>` plays an extracted retail title (decrypt -> link -> transpile);
-  without it, the committed clean-room cube.
+- The guest runs on the threaded scheduler, with the real pad injected through
+  the SceCtrl seam. Input genuinely reaches the guest.
+- `--game <dir>` plays an extracted retail title (decrypt -> link -> Dynarmic);
+  with no arguments, the shell opens.
 
 ## Headless
 
@@ -38,18 +35,13 @@ in a window instead of a canvas.
 - `vitaslop` (the binary this crate builds) with no arguments opens the native shell (egui over the same wgpu
   surface the game presents to): library, title page, settings, import, an Esc menu in
   game, F11 fullscreen.
-- `import <pkg|zip|folder>`, `list`, and `serve [--port N]` (hosts the embedded web
-  bundle with the isolation headers) are the command-line faces of the same library.
+- `import <pkg|zip|folder>` and `list` are the command-line faces of the same
+  library.
 - Data lives under `VITASLOP_HOME` or the per-user data directory: `library/<id>/` (the
   decrypted dump tree plus `meta.json`, `icon0.png`, `pic0.png`), `saves/<profile>/`,
   `settings.json`, `titles/<id>.json` (per-title patches).
-- The COMPILE CACHE lives inside each game directory (library or `--game`):
-  `<game>/vitaslop-transpiled/<build>-<settings>-<exec>.cwasm` (wasmtime's serialized
-  compiled module, hundreds of MB) + `.layout` (written last). `<build>` is this
-  executable's identity (size + mtime), so every new build invalidates; `<settings>` the
-  transpiler's resolved emit settings; `<exec>` which executable of the game. Storing an
-  entry deletes other builds' entries and the same executable's older ones; deleting the
-  game deletes it. A hit skips the transpile and the Cranelift compile (a baseball title: 18.2 s -> 69 ms).
-  `VITASLOP_COMPILE_CACHE=0` bypasses it. See `vitaslop_native::compile_cache`.
+- No compile cache: Dynarmic needs no transpile or Cranelift compile to cache.
+  A `vitaslop-transpiled/` directory an older Wasm-engine build left inside a
+  game directory is ignored and skipped by the file walkers, never read.
 - `--game <dir>` is unchanged and is what the measurement rigs drive; `session.rs` is
   the loop both it and the shell share.

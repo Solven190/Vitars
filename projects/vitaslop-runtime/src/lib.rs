@@ -1,20 +1,36 @@
-//! Executes the transpiler's emitted WASM: guest memory, the guest-address to
-//! wasm-function dispatch map, and the execution driver (later the worker-pool
-//! scheduler, safepoints, and atomics). Hosts the transpiler-to-runtime ABI
-//! and exposes the ROM-to-wasm-blob transform (loader plus transpiler), which
-//! runtime already needs for runtime-loaded modules.
-//!
-//! This crate is engine-agnostic and compiles to wasm32 (the browser blob), so
-//! it holds no wasm engine. The concrete engine (wasmtime on native, the
-//! browser's `WebAssembly` on the web) lives in the host crate. What lives here
-//! is the ABI-level logic both engines share.
-
-use vitaslop_transpiler::abi;
+//! The engine-agnostic Vita runtime: guest memory, the NID host-call dispatch,
+//! the scheduler policy, and the multi-module linker. The concrete CPU engine
+//! (Dynarmic, in `vitaslop-dynarmic`) lives outside this crate and drives it
+//! through the [`ImportDispatch`] / [`GuestThread`] seams; what lives here is
+//! the ABI-level logic every host shares - the register file shape, the host
+//! handlers in [`vita`], and the outcome vocabulary ([`SvcOutcome`]) a handler
+//! answers with.
 
 // So `#[hostcall]`'s generated `::vitaslop_runtime::...` paths resolve inside this
 // crate itself (the handlers in `vita/` that use the macro live here), not only in
 // downstream crates.
 extern crate self as vitaslop_runtime;
+
+/// Guest core registers in the register file a host call arrives with: r0..r15,
+/// with [`SP`] the stack pointer, r14 the link register and r15 the program
+/// counter the engine reports for the call.
+pub const REG_COUNT: usize = 16;
+
+/// Index of the guest stack pointer (r13) in the register file.
+pub const SP: usize = 13;
+
+/// What a run translated at run time - for the report a host prints. The
+/// Dynarmic engine translates on demand and reports no side modules, so a
+/// current run leaves this at its default; the shape is kept because the
+/// hosts' run reports carry it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuntimeStats {
+    pub entries: usize,
+    /// Of `entries`, how many a discovery sweep guessed.
+    pub swept: usize,
+    pub modules: usize,
+    pub busy_us: u64,
+}
 
 pub mod audio;
 pub mod bcenc;
@@ -42,8 +58,6 @@ pub mod psarc;
 pub mod pvrtc;
 pub mod software_rasterizer;
 pub mod rtt_writeback;
-/// Code found at run time, translated on a dispatch miss - the engine-independent half.
-pub mod runtime_code;
 pub mod sched;
 pub mod timeline;
 pub mod trophy;
@@ -82,7 +96,7 @@ pub struct Flags {
 /// Guest state read back after a run: the register file, condition flags, and
 /// captured output.
 pub struct RunResult {
-    pub regs: [u32; abi::REG_COUNT],
+    pub regs: [u32; REG_COUNT],
     pub flags: Flags,
     pub output: Vec<u8>,
 }

@@ -2,12 +2,10 @@
 //!
 //! # Why this is not just a test file
 //!
-//! The checks here were a `tests/` binary, which means they only ever ran on a machine with
-//! a Rust toolchain and a native target. The WebCodecs backend therefore shipped having
-//! never executed at all, and its first three runs in a browser found three separate
-//! defects - a `RefCell` re-entered from a decoder callback, a `copyTo` that refuses an
-//! explicit format, and a frame layout that has to be read back rather than requested.
-//! Every one of them would have been a red line here in seconds.
+//! The checks here were a `tests/` binary, which means they only ever ran where
+//! `cargo test` runs. A backend that only a shipped host exercises can therefore
+//! ship having never executed at all, and its first real runs find the defects a
+//! red line here would have found in seconds.
 //!
 //! So the body lives in the crate, is `async` (which costs a native caller nothing - see
 //! [`crate::Decoder::receive_async`]), and takes no assets: the stream comes from

@@ -168,12 +168,10 @@ pub fn base_knobs() -> BTreeMap<String, String> {
     [
         ("VITASLOP_FRAME_TOPUP", "0"),
         ("VITASLOP_GXP_LIVE", "1"),
-        // The PARALLEL engine (guest threads on three workers, the flip's geometry read on a
-        // fourth). Not instrumentation: it changes where work runs, not what is drawn, and it
-        // is what the phone needs - its frame is the title's serial main -> render chain, and
-        // the proxy measured that chain at -23% with the resolver off it. Deterministic runs
-        // (scripted A/Bs, capsules, bisections) set `VITASLOP_SMP=0`.
-        ("VITASLOP_SMP", "1"),
+        // No `VITASLOP_SMP` here: the parallel engine is the browser's alone now (the
+        // native hosts run Dynarmic's deterministic baton and warn that SMP is ignored),
+        // so the browser front end adds it as its own default. A person's own knob above
+        // still wins on every host.
     ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))

@@ -1,8 +1,7 @@
 # The playbook tools - how a playbook gets written
 
 These are the native tools for finding out what a title responds to and where its state lives,
-before that knowledge goes into a playbook. They need the native engine, so they build with this
-crate's default `native` feature (the browser build turns it off).
+before that knowledge goes into a playbook. They need the native engine.
 
 ## The tools
 
@@ -71,10 +70,9 @@ step, which waits on what the game does instead of on a frame number.
 ### What a session cannot do
 
 A session runs FORWARD only. There is no rewind and no state snapshot, and that is
-not an oversight: the transpiler turns each guest function into a wasm function and
-each guest call into a wasm call, so a suspended guest thread's state lives partly in
-a live wasm call stack, which cannot be serialized and reloaded. Restoring one would
-mean making every translated function re-enterable at every call site and rebuilding
+not an oversight: a suspended guest thread's state lives partly in the engine's
+live call stack, which cannot be serialized and reloaded. Restoring one would
+mean making every guest function re-enterable at every call site and rebuilding
 the whole stack - a project, not a feature.
 
 What recovers the same benefit is running forward in PARALLEL: `explore` starts N
@@ -308,11 +306,11 @@ the guest polled at all before you retime it.
 
 ## Determinism and the signature
 
-The deterministic engine (`VITASLOP_SMP=0`: one guest thread at a time, switched only at host
-calls and frame flips) replays identically headless, on desktop and in the browser. The run's
+The deterministic engine (one guest thread at a time, switched only at host
+calls and frame flips) replays identically headless and on desktop. The run's
 FNV-1a signature over the observable output (the render stream + the egress ledger) is the
 "did these two runs do the same thing" check: the session's `sig` command, or
-`VITASLOP_SIGNATURE=1` / `VITASLOP_SIGNATURE_EVERY=<n>` on a headless or browser run, which print
+`VITASLOP_SIGNATURE=1` / `VITASLOP_SIGNATURE_EVERY=<n>` on a headless run, which print
 it (the latter as `sigtrace` lines, so a divergence is located to its first frame). It covers
 observable output only, so it is engine-independent.
 

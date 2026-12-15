@@ -4,22 +4,22 @@
 //! functions: `main`, worker `A`, worker `B`) and a mock host that speaks the
 //! preemptive `ImportDispatch` protocol (spawn / block / wake / thread-exit /
 //! process-halt). It proves the whole substrate end to end WITHOUT the Vita NID
-//! stack: two workers really run as their own fibers over one shared linear memory
+//! stack: two workers really run as their own guest threads over one shared memory
 //! while `main` is parked, a thread blocks on an empty semaphore and is woken by
 //! another thread's signal, `main` blocks joining a worker and resumes when it
 //! ends, and the observable interleaving is exactly the deterministic order the
 //! cooperative round-robin dictates.
 //!
-//! The guest is pure `bl <stub>` / `bx lr`: the transpiler turns every `bl` to a
-//! stub address in the import map into a host call, and a `bx lr` into a structural
-//! wasm return, so no stack or real veneer is needed - the control flow is exact.
+//! The guest calls stubs with `bl <stub>`: Dynarmic traps every `bl` to a
+//! stub address in the import map as a host call. Each function saves `lr`
+//! on its stack first, as real code does, and returns with `pop {pc}`.
 
 use std::collections::HashSet;
 
 use vitaslop_native::{RunReport, ThreadSpawn, ThreadedScheduler};
 use vitaslop_runtime::{GuestCall, GuestMemory, ImportDispatch, SvcOutcome, VFP_ARG_COUNT};
-use vitaslop_transpiler::abi::REG_COUNT;
-use vitaslop_transpiler::Extern;
+use vitaslop_loader::Extern;
+use vitaslop_runtime::REG_COUNT;
 
 const BASE: u32 = 0x1_0000;
 const MEM_BYTES: u32 = 0x10_0000;
@@ -48,24 +48,22 @@ mod imp {
 }
 
 /// The stub address each import index lives at (any address in the map works; the
-/// `bl` never executes the stub, it becomes a host call). Kept apart from the code
-/// image so it is obviously never decoded.
+/// `bl` traps on fetch at the stub as a host call). Kept apart from the code
+/// image so it is obviously never decoded as guest code.
 const STUB_BASE: u32 = 0x2_0000;
 fn stub(index: u32) -> u32 {
     STUB_BASE + index * 4
 }
 
-/// `bl <target>` (ARM) encoded so the transpiler routes the call to `target`.
-///
-/// The transpiler resolves an ARM `BL`/`B` target as `addr + (off << 2)` where
-/// yaxpeax's `off` already folds the PC+8 prefetch bias in - i.e. the architectural
-/// `addr + 8 + (imm24 << 2)`. So the raw `imm24` encodes `(target - addr - 8) >> 2`.
+/// `bl <target>` (ARM): the architectural target is
+/// `addr + 8 + (imm24 << 2)`, so the raw `imm24` encodes
+/// `(target - addr - 8) >> 2`.
 fn bl(addr: u32, target: u32) -> u32 {
     let imm24 = ((target.wrapping_sub(addr).wrapping_sub(8)) >> 2) & 0x00FF_FFFF;
     0xEB00_0000 | imm24
 }
 
-/// `bx lr` (ARM): a structural return in the transpiler.
+/// `bx lr` (ARM).
 const BX_LR: u32 = 0xE12F_FF1E;
 
 /// Build the guest image: `main` at 0, `A` at 0x100, `B` at 0x200 (offsets from
@@ -79,33 +77,45 @@ fn build_guest() -> Vec<u8> {
     let at = |guest: u32| guest; // offsets equal guest addr - BASE below
 
     // main: spawn A, spawn B, join A, join B, write 'M', exit process.
+    // Each thread saves `lr` around its import calls, as real code does:
+    // a `bl` overwrites it, so a bare `bx lr` at the end would loop.
+    const PUSH_LR: u32 = 0xE92D_4000;
+    const POP_PC: u32 = 0xE8BD_8000;
     let m = at(MAIN - BASE);
-    put(&mut code, m, bl(MAIN, stub(imp::SPAWN_A)));
-    put(&mut code, m + 4, bl(MAIN + 4, stub(imp::SPAWN_B)));
-    put(&mut code, m + 8, bl(MAIN + 8, stub(imp::JOIN_A)));
-    put(&mut code, m + 12, bl(MAIN + 12, stub(imp::JOIN_B)));
-    put(&mut code, m + 16, bl(MAIN + 16, stub(imp::WRITE_M)));
-    put(&mut code, m + 20, bl(MAIN + 20, stub(imp::EXIT)));
-    put(&mut code, m + 24, BX_LR);
+    put(&mut code, m, PUSH_LR);
+    put(&mut code, m + 4, bl(MAIN + 4, stub(imp::SPAWN_A)));
+    put(&mut code, m + 8, bl(MAIN + 8, stub(imp::SPAWN_B)));
+    put(&mut code, m + 12, bl(MAIN + 12, stub(imp::JOIN_A)));
+    put(&mut code, m + 16, bl(MAIN + 16, stub(imp::JOIN_B)));
+    put(&mut code, m + 20, bl(MAIN + 20, stub(imp::WRITE_M)));
+    put(&mut code, m + 24, bl(MAIN + 24, stub(imp::EXIT)));
+    put(&mut code, m + 28, POP_PC);
 
     // A (the waiter): wait on the semaphore, then write 'A'.
     let a = at(WORKER_A - BASE);
-    put(&mut code, a, bl(WORKER_A, stub(imp::WAIT_SEMA)));
-    put(&mut code, a + 4, bl(WORKER_A + 4, stub(imp::WRITE_A)));
-    put(&mut code, a + 8, BX_LR);
+    put(&mut code, a, PUSH_LR);
+    put(&mut code, a + 4, bl(WORKER_A + 4, stub(imp::WAIT_SEMA)));
+    put(&mut code, a + 8, bl(WORKER_A + 8, stub(imp::WRITE_A)));
+    put(&mut code, a + 12, POP_PC);
 
     // B (the signaller): write 'B', then signal the semaphore (waking A).
     let b = at(WORKER_B - BASE);
-    put(&mut code, b, bl(WORKER_B, stub(imp::WRITE_B)));
-    put(&mut code, b + 4, bl(WORKER_B + 4, stub(imp::SIGNAL_SEMA)));
-    put(&mut code, b + 8, BX_LR);
+    put(&mut code, b, PUSH_LR);
+    put(&mut code, b + 4, bl(WORKER_B + 4, stub(imp::WRITE_B)));
+    put(&mut code, b + 8, bl(WORKER_B + 8, stub(imp::SIGNAL_SEMA)));
+    put(&mut code, b + 12, POP_PC);
 
     code
 }
 
 /// The externs table: every stub address -> its dense import index.
 fn build_externs() -> Vec<Extern> {
-    (0..10).map(|i| Extern { addr: stub(i), import: i }).collect()
+    (0..10)
+        .map(|i| Extern {
+            addr: stub(i),
+            import: i,
+        })
+        .collect()
 }
 
 /// The mock host: a tiny kernel that speaks the preemptive `ImportDispatch`
@@ -125,8 +135,7 @@ struct MockKernel {
 }
 
 impl MockKernel {
-    /// A distinct stack top per worker (unused - the guest never pushes - but a
-    /// faithful spawn descriptor carries one).
+    /// A distinct stack top per worker; each guest function pushes `lr`.
     fn stack_for(thid: i32) -> u32 {
         BASE + MEM_BYTES - (thid as u32) * 0x1000
     }
@@ -226,8 +235,10 @@ impl ImportDispatch for MockKernel {
     fn set_thread_exit(&mut self, thid: i32, _code: u32) {
         self.finished.insert(thid);
         // Wake anyone joined on this thread.
-        let (wake, keep): (Vec<_>, Vec<_>) =
-            self.join_waiters.drain(..).partition(|(_, target)| *target == thid);
+        let (wake, keep): (Vec<_>, Vec<_>) = self
+            .join_waiters
+            .drain(..)
+            .partition(|(_, target)| *target == thid);
         self.join_waiters = keep;
         for (waiter, _) in wake {
             self.pending_wakes.push(waiter);
@@ -251,7 +262,11 @@ fn preemptive_block_wake_spawn_ordering() {
     .expect("build scheduler");
 
     let report = sched.run();
-    assert_eq!(report, RunReport::Finished(0), "process should halt cleanly");
+    assert_eq!(
+        report,
+        RunReport::Finished(0),
+        "process should halt cleanly"
+    );
 
     // The only interleaving the cooperative round-robin allows:
     //  - main spawns A and B, then blocks joining A;
@@ -262,7 +277,10 @@ fn preemptive_block_wake_spawn_ordering() {
     // So the shared log is exactly "BAM": B before A (A was blocked on the sema B
     // signalled) and M last (main was blocked joining until both workers ended).
     let log = String::from_utf8(sched.host().log.clone()).unwrap();
-    assert_eq!(log, "BAM", "observed interleaving proves real blocking and wakeups");
+    assert_eq!(
+        log, "BAM",
+        "observed interleaving proves real blocking and wakeups"
+    );
 }
 
 /// A mock host whose one thread owes one EXIT handler when it returns from its entry, and
@@ -297,7 +315,10 @@ impl ImportDispatch for ExitHandlerKernel {
         if std::mem::replace(&mut self.handed_out, true) {
             return Vec::new();
         }
-        vec![GuestCall { entry: HANDLER, args: vec![vitaslop_runtime::host_calls::THREAD_EVENT_EXIT, 0, code, 0] }]
+        vec![GuestCall {
+            entry: HANDLER,
+            args: vec![vitaslop_runtime::host_calls::THREAD_EVENT_EXIT, 0, code, 0],
+        }]
     }
 }
 
@@ -308,7 +329,9 @@ fn exit_handler_process_exit_reports_its_own_code() {
     const MOV_R0_5: u32 = 0xE3A0_0005;
     const MOV_R0_0: u32 = 0xE3A0_0000;
     let mut code = vec![0u8; 0x110];
-    let mut put = |off: u32, word: u32| code[off as usize..off as usize + 4].copy_from_slice(&word.to_le_bytes());
+    let mut put = |off: u32, word: u32| {
+        code[off as usize..off as usize + 4].copy_from_slice(&word.to_le_bytes())
+    };
     // main: return 5.
     put(MAIN - BASE, MOV_R0_5);
     put(MAIN - BASE + 4, BX_LR);
@@ -330,5 +353,9 @@ fn exit_handler_process_exit_reports_its_own_code() {
 
     let report = sched.run();
     assert!(sched.host().handler_ran, "the EXIT handler should have run");
-    assert_eq!(report, RunReport::Finished(0), "the handler's process exit code, not the entry's 5");
+    assert_eq!(
+        report,
+        RunReport::Finished(0),
+        "the handler's process exit code, not the entry's 5"
+    );
 }

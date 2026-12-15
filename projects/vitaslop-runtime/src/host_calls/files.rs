@@ -134,18 +134,15 @@ pub(super) struct OpenFile {
 /// Serves file bytes the host never loaded into memory.
 ///
 /// # Why a title's files cannot simply be bytes
-/// The in-memory map below is the right model for a test fixture and for native, where
-/// the host has an address space to spare. It is the wrong model for the browser: a
-/// retail container is over a gigabyte, and the emulator's wasm32 heap tops out at four.
-/// Measured on a 1719 MB title: Chrome peaked at 8.01 GB during ingest and the worker was
-/// killed mid-boot. So the browser stores the title in OPFS and serves reads from there,
-/// and only what a guest actually asks for is ever resident.
+/// The in-memory map below is the right model for a test fixture, but a retail
+/// container is over a gigabyte and loading it whole makes ingest pay for every byte
+/// whether the guest reads it or not. A backing serves reads from host storage (the
+/// desktop's disk VFS) instead, and only what a guest actually asks for is ever
+/// resident.
 ///
 /// # Reads are synchronous, and that is a requirement rather than a preference
 /// A guest file read happens inside a host call, on a suspended guest stack that cannot
-/// await. OPFS is the only browser storage offering synchronous reads
-/// (`FileSystemSyncAccessHandle`, Workers only), which is why it is the backing and
-/// Cache Storage / IndexedDB are not.
+/// await, so a backing must answer `read_at` synchronously.
 /// # The key an implementation is asked for is NORMALISED
 /// [`keys`](FileBacking::keys) returns paths as the storage spells them, but
 /// [`len`](FileBacking::len) and [`read_at`](FileBacking::read_at) are called with the
@@ -161,11 +158,7 @@ pub(super) struct OpenFile {
 /// map with [`vfs_key`] itself, so the two sides cannot drift.
 ///
 /// `Send` because the native preemptive scheduler moves the whole host between OS
-/// threads, and that guarantee is real there - it must not be weakened for every backing
-/// just because the browser's cannot honour it. The browser's OPFS backing holds JS
-/// handles, which are `!Send`, and asserts `Send` for itself on the grounds that a wasm
-/// worker is single-threaded by construction; that assertion is stated where it is made,
-/// not hidden here.
+/// threads, and that guarantee is real there.
 pub trait FileBacking: Send {
     /// Length of `key`, or `None` if this backing does not serve it.
     fn len(&self, key: &str) -> Option<usize>;
@@ -175,8 +168,7 @@ pub trait FileBacking: Send {
     /// listings see them all with their real names.
     fn keys(&self) -> Vec<String>;
     /// Modification time of `key` as the host recorded it, or `None` when this
-    /// backing cannot say - a sync-access handle carries no timestamp, so the
-    /// browser's OPFS backing has nothing to report. `key` is the normalised
+    /// backing cannot say. `key` is the normalised
     /// [`vfs_key`], as for `len`/`read_at`. FIOS2 NEWER compares it; a file
     /// without one is never "newer", it is not old.
     fn mtime(&self, _key: &str) -> Option<std::time::SystemTime> {
@@ -308,8 +300,8 @@ pub struct FileStatOverride {
 /// (the localized title/subtitle/detail and bookkeeping) to the mounted savedata
 /// partition; this keeps the raw param blob per (mount, slot) in memory so a slot the
 /// title creates is visible to a later get - faithful read-after-write - without touching
-/// a real disk. Deterministic and host-only, like [`FileTable`]. A future backend (native
-/// disk, browser OPFS) can persist these blobs; the offline oracle keeps them in RAM.
+/// a real disk. Deterministic and host-only, like [`FileTable`]. A persistence backend
+/// can write these blobs out; the offline oracle keeps them in RAM.
 #[derive(Default)]
 pub struct SaveDataStore {
     /// (mount name, slot id) -> the exact SceAppUtilSaveDataSlotParam bytes the title
@@ -647,7 +639,7 @@ impl FileTable {
                 continue;
             }
             // The archive's own bytes are read back through this table, which is what lets
-            // the browser serve a 1.6 GB container out of OPFS without ever holding it.
+            // a backing serve a 1.6 GB container without ever holding it.
             let read = |off: usize, len: usize| self.read_range(key, off, len);
             let parsed = match crate::psarc::Psarc::parse(key, &read) {
                 Ok(p) => p,

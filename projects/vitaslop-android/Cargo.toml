@@ -22,10 +22,12 @@ workspace = true
 default = ["video", "aac"]
 video = ["vitaslop-platform/video"]
 aac = ["vitaslop-platform/aac"]
+# Dynarmic is the native crate's only engine; this feature stays as
+# the spelling CI builds with (--features dynarmic).
+dynarmic = []
 
 [dependencies]
 vitaslop-native = { path = "../vitaslop-native" }
-vitaslop-transpiler = { path = "../vitaslop-transpiler" }
 vitaslop-platform = { path = "../vitaslop-platform" }
 vitaslop-gpu = { path = "../vitaslop-gpu" }
 vitaslop-frontend = { path = "../vitaslop-frontend" }
@@ -43,9 +45,6 @@ serde_json = "1"
 # JNI bindings for the Kotlin bridge. Pinned to the release already in
 # Cargo.lock through the GPU stack.
 jni = "0.22"
-# Wasmtime parallel compilation pool. Pinned to the release already in
-# Cargo.lock through Wasmtime.
-rayon = "1.12"
 # Raw window/display handles for the surface. The types are platform
 # agnostic; only the Android handle variant is ever constructed (gfx.rs),
 # but the dependency stays unconditional so the crate also compiles on

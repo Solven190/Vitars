@@ -320,13 +320,12 @@ impl Session {
     }
 
     /// >>> A FRAME COSTS THE WALL TIME OF THE GAME TIME IT ADVANCED - two display periods on a
-    /// 30 fps title, not one. The browser's pacer (`vitaslop-web/src/lib.rs`, the live loop's
-    /// `advanced_ms`), rule for rule.
+    /// 30 fps title, not one.
     ///
     /// This charged a flat 1/60 s per frame, which paced one guest FLIP per display period: a
     /// title whose frame waits for two vblanks ran at twice real time. MEASURED in this window
     /// (a fighting title's menus and cutscenes, 7,000 frames): 59.4 fps with the game clock
-    /// at 127% of the wall. The browser measured the same thing first (`fps 53 (177% speed)`).
+    /// at 127% of the wall.
     ///
     /// - A frame advancing less than a period is charged a whole one, and the overcharge is
     ///   BANKED (to four frames) and refunded out of the frames that advance more - so over any

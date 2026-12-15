@@ -17,7 +17,7 @@ struct Counters {
 
 /// Guest memory with a working dirty map: one byte per page holding the epoch of the last
 /// store into it, and a one-byte epoch - the same shape, and the same `>=` comparison, as
-/// `vitaslop-native`'s `SharedView` and the browser's.
+/// the native host's `SharedView`.
 struct StampedMemory {
     bytes: Vec<u8>,
     map: Vec<Cell<u8>>,
@@ -35,7 +35,7 @@ impl StampedMemory {
         }
     }
 
-    /// A GUEST store: change the bytes and stamp the page, exactly as emitted code does.
+    /// A GUEST store: change the bytes and stamp the page, exactly as guest execution does.
     fn guest_store(&mut self, off: usize, value: u8) {
         self.bytes[off] = value;
         self.map[off >> 12].set(self.epoch.get());
@@ -50,7 +50,7 @@ impl GuestMemory for StampedMemory {
         if len == 0 {
             return;
         }
-        let shift = vitaslop_transpiler::DIRTY_SHIFT;
+        let shift = DIRTY_SHIFT;
         let last = ((off + len - 1) >> shift).min(self.map.len().saturating_sub(1));
         for s in &self.map[(off >> shift).min(last)..=last] {
             s.set(self.epoch.get());
@@ -354,7 +354,7 @@ fn an_instanced_draw_expands_one_row_per_instance_and_vertex() {
 
 /// >>> A VERTEX BUFFER ON A GUEST STACK IS RE-READ AFTER A STORE THAT CARRIED NO MARK.
 ///
-/// The transpiler leaves SP-relative stores unmarked and the host stamps the stacks at every
+/// SP-relative stores are left unmarked and the host stamps the stacks at every
 /// epoch instead (`GuestStacks`). So: bytes changed WITHOUT a stamp, as such a store does.
 /// On a registered stack page the next scene's read must carry the new byte; the same
 /// unstamped change on an ordinary page stays served from the snapshot - which is the

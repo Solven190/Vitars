@@ -1,7 +1,7 @@
 //! End-to-end CPU-core coverage, part 2: byte reverse (REV/REV16), sign/zero
 //! extension (SXTB/UXTB/SXTH), multiply-accumulate (MLA), and bitfield extract
 //! (UBFX) - the bit/byte-manipulation instructions ordinary C emits constantly.
-//! Demand-driven transpiler-growth probe. Run with:
+//! Demand-driven CPU-coverage probe. Run with:
 //!   cargo test -p vitaslop-conformance-harness --test vita_compute2
 
 use std::cell::RefCell;

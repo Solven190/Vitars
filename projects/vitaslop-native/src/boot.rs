@@ -39,23 +39,20 @@ pub fn boot_retail(
     world: Box<dyn vitaslop_runtime::World + Send>,
     quantum_fuel: u64,
 ) -> Result<ThreadedScheduler<VitaEnv>, String> {
-    boot_retail_exec(dir, world, quantum_fuel, None, None)
+    boot_retail_exec(dir, world, quantum_fuel, None)
 }
 
 /// [`boot_retail`] with `main_exec` - an `sceAppMgrLoadExec` path - in the main executable's
 /// place: the process a title's launcher exec'd into. A tool that boots a launcher-style title
 /// takes `state.exec_request` when the run finishes and boots again through this.
 ///
-/// `cache` reuses the compiled modules from a previous run of this exact build; `None`
-/// retranspiles and recompiles every module on every boot.
 pub fn boot_retail_exec(
     dir: &str,
     world: Box<dyn vitaslop_runtime::World + Send>,
     quantum_fuel: u64,
     main_exec: Option<&str>,
-    cache: Option<&crate::compile_cache::CompileCache>,
 ) -> Result<ThreadedScheduler<VitaEnv>, String> {
-    boot_retail_exec_content(dir, world, quantum_fuel, main_exec, cache, None)
+    boot_retail_exec_content(dir, world, quantum_fuel, main_exec, None)
 }
 
 /// [`boot_retail_exec`] with installed add-ons, an official update and a
@@ -66,7 +63,6 @@ pub fn boot_retail_exec_content(
     world: Box<dyn vitaslop_runtime::World + Send>,
     quantum_fuel: u64,
     main_exec: Option<&str>,
-    cache: Option<&crate::compile_cache::CompileCache>,
     content: Option<&BootContent>,
 ) -> Result<ThreadedScheduler<VitaEnv>, String> {
     // A decrypted dump mounts lazily: the manifest and the modules are read, and the data
@@ -125,21 +121,10 @@ pub fn boot_retail_exec_content(
         .iter()
         .map(|m| loader::load(&m.elf).map_err(|e| format!("load module: {e:?}")))
         .collect::<Result<_, _>>()?;
-    // This run stands up the THREADED scheduler, so the host mirror block exists and is
-    // refreshed at its resume point - which is what lets the RTC tick be read inline.
-    // See `vitaslop_runtime::vita::set_preemptive_linking`.
-    vitaslop_runtime::vita::set_preemptive_linking(true);
-    // Parallel guest threads (`VITASLOP_SMP`) refuse the inline forms that assume one
-    // thread runs at a time; the link and the scheduler must agree. See `crate::smp`.
+    // Parallel guest threads (`VITASLOP_SMP`) are warned about and ignored:
+    // Dynarmic runs the deterministic baton. See `crate::smp`.
     let smp = crate::smp::enabled();
-    vitaslop_runtime::vita::set_smp_linking(smp);
-    let linked = link(modules);
-    // Reset at once: the flag is process-wide and read only by `link`, so left set it would
-    // make a later link in this process (a test, a second title) inline a clock read its
-    // scheduler does not refresh.
-    vitaslop_runtime::vita::set_preemptive_linking(false);
-    vitaslop_runtime::vita::set_smp_linking(false);
-    let linked = linked.map_err(|e| format!("link: {e:?}"))?;
+    let linked = link(modules).map_err(|e| format!("link: {e:?}"))?;
     let mut env = VitaEnv::new(linked.imports.clone(), linked.base, linked.mem_bytes, world);
     // >>> EVERY NATIVE TOOL DECODES VIDEO, because the one that did not could not SEE the
     // movie path at all.
@@ -193,17 +178,8 @@ pub fn boot_retail_exec_content(
         env.state
             .add_addcont(name, Box::new(DumpBacking::new(files.clone())));
     }
-    let (sched, _stubs) = if smp {
-        tracing::info!(
-            target: "vitaslop::status",
-            "boot: PARALLEL guest threads on {} worker(s) (VITASLOP_SMP) - not deterministic",
-            crate::smp::worker_count()
-        );
-        ThreadedScheduler::from_linked_smp(&linked, env, quantum_fuel, cache)
-    } else {
-        ThreadedScheduler::from_linked_with_cache(&linked, env, quantum_fuel, cache)
-    }
-    .map_err(|e| format!("scheduler: {e:?}"))?;
+    let (sched, _stubs) = ThreadedScheduler::from_linked_auto(&linked, env, quantum_fuel, smp)
+        .map_err(|e| format!("scheduler: {e:?}"))?;
     Ok(sched)
 }
 

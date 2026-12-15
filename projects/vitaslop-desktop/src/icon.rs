@@ -8,7 +8,7 @@
 
 use winit::window::{Icon, WindowAttributes};
 
-/// `assets/icon.png`, rasterised from the web front end's `icon.svg` like `icon.ico`.
+/// `assets/icon.png`, the same picture `icon.ico` carries.
 const PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 /// The icon as winit takes it, `None` if the embedded PNG cannot be decoded (a window

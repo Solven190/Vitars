@@ -373,14 +373,38 @@ impl VitaState {
         blend: crate::capture::BlendState,
         patched_vertex_header: u32,
     ) {
-        self.shader_patcher
-            .set_fragment_program(handle, program_header, blend, patched_vertex_header);
+        self.shader_patcher.set_fragment_program(
+            handle,
+            FragmentProgramRecord {
+                header: program_header,
+                blend,
+                patched_vertex_header,
+                mask_update: false,
+            },
+        );
+    }
+
+    /// Record a mask-update fragment program: the patcher's own program behind it, a zero
+    /// colour mask, and no vertex program named at creation.
+    pub fn set_mask_update_fragment_program(&mut self, handle: u32, program_header: u32) {
+        self.shader_patcher.set_fragment_program(
+            handle,
+            FragmentProgramRecord {
+                header: program_header,
+                blend: crate::capture::BlendState {
+                    color_mask: 0,
+                    ..Default::default()
+                },
+                patched_vertex_header: 0,
+                mask_update: true,
+            },
+        );
     }
 
     pub(crate) fn fragment_program_header(&self, handle: u32) -> u32 {
         self.shader_patcher
             .fragment_program(handle)
-            .map(|(h, ..)| *h)
+            .map(|r| r.header)
             .unwrap_or(0)
     }
 
@@ -389,17 +413,24 @@ impl VitaState {
     pub(super) fn fragment_program_patched_vertex(&self, handle: u32) -> u32 {
         self.shader_patcher
             .fragment_program(handle)
-            .map(|(_, _, v)| *v)
+            .map(|r| r.patched_vertex_header)
             .unwrap_or(0)
     }
 
     /// The blend equation a fragment program handle was created with. An unknown handle
     /// yields the GXM default (no blending), which is what a NULL `blendInfo` means.
-    pub(super) fn fragment_program_blend(&self, handle: u32) -> crate::capture::BlendState {
+    pub(crate) fn fragment_program_blend(&self, handle: u32) -> crate::capture::BlendState {
         self.shader_patcher
             .fragment_program(handle)
-            .map(|(_, b, _)| *b)
+            .map(|r| r.blend)
             .unwrap_or_default()
+    }
+
+    /// Whether a fragment program handle is a mask-update program.
+    pub(crate) fn fragment_program_is_mask_update(&self, handle: u32) -> bool {
+        self.shader_patcher
+            .fragment_program(handle)
+            .is_some_and(|r| r.mask_update)
     }
 
     /// Record a color surface, keyed by its guest struct address - reporting, once per pair,
@@ -650,9 +681,9 @@ impl VitaState {
     /// The `SceGxmProgram *` header of the bound FRAGMENT program, resolved from the
     /// handle in the context block. 0 when nothing usable is bound.
     ///
-    /// Resolved on read rather than at bind time: the bind is a store the transpiler can
-    /// inline, and a lookup that happens once per draw instead of once per bind is cheaper
-    /// anyway on a title that rebinds the same program repeatedly.
+    /// Resolved on read rather than at bind time: a lookup that happens once per draw
+    /// instead of once per bind is cheaper on a title that rebinds the same program
+    /// repeatedly.
     pub fn bound_fragment_program_header(&self, ctx: &GuestCtx) -> u32 {
         self.fragment_program_header(self.bound_fragment_program(ctx))
     }

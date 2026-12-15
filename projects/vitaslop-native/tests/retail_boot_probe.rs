@@ -1,49 +1,47 @@
 //! Headless boot probe for a real, multi-module retail Vita title.
 //!
-//! This drives one end-to-end run of a linked commercial game through the whole
-//! pipeline: PFS/self2elf decrypt -> multi-module link -> lenient transpile ->
-//! wasm instantiate -> run the shared-library constructors and the executable entry
-//! under a preemptive scheduler -> software-rasterize whatever GXM scenes were
-//! captured to PNGs. It is a *probe*, not a pass/fail conformance test: it always
-//! dumps a reviewable report (how far the boot got, which NIDs are still missing,
-//! how many frames were captured) plus one PNG per captured scene, so progress
-//! toward "it renders" is visible and the exact remaining host-call surface is
-//! enumerated.
+//! This drives one end-to-end run of a linked commercial game through the
+//! whole pipeline: PFS/self2elf decrypt -> multi-module link -> run the
+//! shared-library constructors and the executable entry on Dynarmic under a
+//! preemptive scheduler -> software-rasterize whatever GXM scenes were
+//! captured to PNGs. It is a *probe*, not a pass/fail conformance test: it
+//! always dumps a reviewable report (how far the boot got, which NIDs are
+//! still missing, how many frames were captured) plus one PNG per captured
+//! scene, so progress toward "it renders" is visible and the exact
+//! remaining host-call surface is enumerated.
 //!
-//! The probe is content-free and game-agnostic: it embeds no title, no game bytes,
-//! and no per-game expectations - it runs whatever decrypted app directory the
-//! `VITASLOP_GAME_DIR` fixture points at. It is `#[ignore]`d and skips when that env
-//! var is absent, so `cargo test --workspace` stays green for everyone.
+//! The probe is content-free and game-agnostic: it embeds no title, no game
+//! bytes, and no per-game expectations - it runs whatever decrypted app
+//! directory the `VITASLOP_GAME_DIR` fixture points at. It is `#[ignore]`d
+//! and skips when that env var is absent, so `cargo test --workspace` stays
+//! green for everyone.
 //!
 //! Run:
 //!   VITASLOP_GAME_DIR=/path/to/decrypted/app/<TITLE_ID> \
 //!   VITASLOP_SHOT_DIR=/some/dir/outside/the/repo \
 //!   cargo test -p vitaslop-native --test retail_boot_probe -- --ignored --nocapture
 //!
-//! All file artifacts (frame PNGs, the call trace, an optional image dump) are
-//! written ONLY when `VITASLOP_SHOT_DIR` is set, and only there - the probe never
-//! creates a directory or writes a file inside the repo. Without it, the probe just
-//! prints its report to stderr.
+//! All file artifacts (frame PNGs, the call trace, an optional image dump)
+//! are written ONLY when `VITASLOP_SHOT_DIR` is set, and only there - the
+//! probe never creates a directory or writes a file inside the repo.
+//! Without it, the probe just prints its report to stderr.
 //!
-//! Optional diagnostics (all off by default, zero cost when unset - the reusable
-//! telemetry for bringing up a new title):
-//! - `VITASLOP_TRANSPILE_REPORT` lists the functions the transpiler could not build
-//!   (decode vs lift gaps, with addresses).
-//! - `VITASLOP_DUMP_STUBS` lists the trapping-stub wasm indices.
+//! Optional diagnostics (all off by default, zero cost when unset - the
+//! reusable telemetry for bringing up a new title):
 //! - `VITASLOP_DUMP_IMAGE` writes the combined image to `VITASLOP_SHOT_DIR`.
-//! - `VITASLOP_TRACE_IO` logs every `sceIoOpen` (path, flags, result) - the fastest
-//!   way to spot a title that quits because a required data file is missing (a wrong
-//!   mount prefix or filename case). See `host_calls::vfs_key`.
-//! - `VITASLOP_TRACE_EXIT` dumps, when the guest calls `sceKernelExitProcess`, the
-//!   exit code, the caller (LR) + a stack window with code-range words flagged, and
-//!   the last 30 host calls tagged by thread - so a clean early-exit is traceable to
-//!   the deciding code instead of looking like a crash. (Runtime: `libkernel::trace_exit`.)
-//! - `VITASLOP_TRACE_FILE=<path>` writes the WHOLE thread-tagged call trace there, so
-//!   the pre-exit decision region is examinable, not just the exit-machinery tail.
-//! - `VITASLOP_DUMP_MEM=addr:len,...` / `VITASLOP_CHECK_ADDRS=hex,...` /
-//!   `VITASLOP_WASM_INDICES=n,...` inspect guest memory, ask whether an address is a
-//!   discovered/lifted/stub function, and map a trap backtrace's wasm indices to
-//!   guest addresses (also done automatically for any `RunReport::Error`).
+//! - `VITASLOP_TRACE_IO` logs every `sceIoOpen` (path, flags, result) - the
+//!   fastest way to spot a title that quits because a required data file is
+//!   missing (a wrong mount prefix or filename case). See
+//!   `host_calls::vfs_key`.
+//! - `VITASLOP_TRACE_EXIT` dumps, when the guest calls
+//!   `sceKernelExitProcess`, the exit code, the caller (LR) + a stack window
+//!   with code-range words flagged, and the last 30 host calls tagged by
+//!   thread - so a clean early-exit is traceable to the deciding code
+//!   instead of looking like a crash. (Runtime: `libkernel::trace_exit`.)
+//! - `VITASLOP_TRACE_FILE=<path>` writes the WHOLE thread-tagged call trace
+//!   there, so the pre-exit decision region is examinable, not just the
+//!   exit-machinery tail.
+//! - `VITASLOP_DUMP_MEM=addr:len,...` inspects guest memory after the run.
 
 use vitaslop_loader as loader;
 use vitaslop_native::{software_rasterizer, CtrlFrame, RunReport, ThreadedScheduler, VitaEnv, World};
@@ -235,120 +233,6 @@ fn retail_boot_probe() {
         linked.redirects.len(),
     );
 
-    if std::env::var("VITASLOP_TRANSPILE_REPORT").is_ok() {
-        let report = vitaslop_transpiler::transpile_report(&linked.program());
-        eprintln!("transpile_report: {} ok, {} failed", report.ok.len(), report.failures.len());
-        // Split failures into decode gaps vs lift gaps, and for decode gaps print the
-        // real failing address + bytes (so a misaligned example word cannot mislead).
-        let mut decode_addrs: Vec<u32> = Vec::new();
-        let mut lift_count = 0u32;
-        for f in &report.failures {
-            let a = format!("{:?}", f.error);
-            if let Some(addr) = a
-                .strip_prefix("Decode { addr: ")
-                .and_then(|s| s.trim_end_matches(" }").parse::<u32>().ok())
-            {
-                decode_addrs.push(addr);
-            } else {
-                lift_count += 1;
-            }
-        }
-        decode_addrs.sort_unstable();
-        eprintln!("decode gaps: {}, lift gaps: {}", decode_addrs.len(), lift_count);
-        // Lift gaps: an instruction that decodes but is not lowered yet. Print the
-        // function root, the offending instruction address, and the opcode.
-        for f in &report.failures {
-            let s = format!("{:?}", f.error);
-            if !s.starts_with("Decode") {
-                eprintln!("  lift-gap in g_{:08x}: {s}", f.root);
-            }
-        }
-        let gap_cap: usize = std::env::var("VITASLOP_GAP_CAP")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(60);
-        for addr in decode_addrs.iter().take(gap_cap) {
-            let off = (addr - linked.base) as usize;
-            if off + 4 <= linked.image.len() {
-                let hw1 = u16::from_le_bytes([linked.image[off], linked.image[off + 1]]);
-                let hw2 = u16::from_le_bytes([linked.image[off + 2], linked.image[off + 3]]);
-                eprintln!("  decode-gap @ {addr:#x}: hw1={hw1:#06x} hw2={hw2:#06x}");
-            }
-        }
-    }
-    // Map wasm function indices (from a trap backtrace) to guest addresses. The
-    // lenient build orders functions by address and assigns wasm index
-    // IMPORT_FUNC_COUNT + i, so a fresh build reproduces the same mapping. (Set
-    // VITASLOP_WASM_NAMES to have the backtrace print `g_<addr>` directly instead.)
-    let import_funcs = vitaslop_transpiler::abi::IMPORT_FUNC_COUNT as usize;
-    if let Ok(list) = std::env::var("VITASLOP_WASM_INDICES") {
-        let built = vitaslop_transpiler::transpile_lenient(&linked.shared_program());
-        for tok in list.split(',') {
-            if let Ok(widx) = tok.trim().parse::<usize>() {
-                let addr = widx.checked_sub(import_funcs).and_then(|i| built.artifact.funcs.get(i)).map(|fe| fe.addr);
-                match addr {
-                    Some(a) => eprintln!("  wasm[{widx}] = guest {a:#x}"),
-                    None => eprintln!("  wasm[{widx}] = <out of range>"),
-                }
-            }
-        }
-    }
-    // Report whether specific guest addresses were discovered as functions
-    // (VITASLOP_CHECK_ADDRS=hex,hex,...). Answers "is this indirect-call target in
-    // the dispatcher's table?" - an undiscovered target traps the dispatcher.
-    if let Ok(list) = std::env::var("VITASLOP_CHECK_ADDRS") {
-        let built = vitaslop_transpiler::transpile_lenient(&linked.shared_program());
-        let addrs: std::collections::BTreeSet<u32> =
-            built.artifact.funcs.iter().map(|f| f.addr).collect();
-        let stubs: std::collections::BTreeSet<u32> = built.stubbed.iter().copied().collect();
-        for tok in list.split(',') {
-            let a = u32::from_str_radix(tok.trim().trim_start_matches("0x"), 16).unwrap_or(0);
-            let masked = a & !1;
-            let status = if !addrs.contains(&masked) {
-                "NOT DISCOVERED (dispatcher would trap)"
-            } else if stubs.contains(&masked) {
-                "discovered but STUB (unlifted)"
-            } else {
-                "discovered + lifted"
-            };
-            eprintln!("  check {a:#010x} (masked {masked:#010x}): {status}");
-        }
-    }
-    // Dump a discovered function's lowered IR (VITASLOP_DUMP_FUNC=hex[,hex...]): the
-    // authoritative decode/lowering the emitter uses, so a trap's `guest_block` can be
-    // read against the exact statements (not a naive linear disassembly that may
-    // misalign on undecoded ops). Prints each block's address, statements, terminator.
-    if let Ok(list) = std::env::var("VITASLOP_DUMP_FUNC") {
-        let program = linked.shared_program();
-        if list.trim() == "all" {
-            // Dump every discovered function's IR to <shot_dir>/allfuncs.ir, so a
-            // global address's readers/writers can be found by grep (e.g. who stores
-            // to an uninitialized singleton slot).
-            let built = vitaslop_transpiler::transpile_lenient(&program);
-            let mut all = String::new();
-            for fe in &built.artifact.funcs {
-                if let Some(text) = vitaslop_transpiler::dump_func(&program, fe.addr) {
-                    all.push_str(&text);
-                }
-            }
-            match &shot_dir {
-                Some(dir) => {
-                    let path = format!("{dir}/allfuncs.ir");
-                    std::fs::write(&path, &all).unwrap();
-                    eprintln!("wrote {} funcs IR to {path}", built.artifact.funcs.len());
-                }
-                None => eprintln!("VITASLOP_DUMP_FUNC=all needs VITASLOP_SHOT_DIR"),
-            }
-        } else {
-            for tok in list.split(',') {
-                let want = u32::from_str_radix(tok.trim().trim_start_matches("0x"), 16).unwrap_or(0);
-                match vitaslop_transpiler::dump_func(&program, want) {
-                    Some(text) => eprint!("{text}"),
-                    None => eprintln!("VITASLOP_DUMP_FUNC: no function decodes at {want:#x}"),
-                }
-            }
-        }
-    }
     // Dump host-import index -> (library nid, function nid) for the indices listed in
     // VITASLOP_DUMP_IMPORTS (decimal, comma-separated), so an `Import(N)` seen in a
     // dumped block or trap can be resolved to a NID (and thence a name via the db).
@@ -407,7 +291,7 @@ fn retail_boot_probe() {
     }
     eprintln!("preloaded {preloaded} files into the guest filesystem");
 
-    // 3. Transpile (lenient) + stand up the preemptive scheduler. The main thread
+    // 3. Stand up the preemptive scheduler on Dynarmic. The main thread
     //    runs every module_start in load order, then the executable's; spawned
     //    threads run concurrently, switched at their blocking points and frame flips.
     // VITASLOP_QUANTUM_FUEL overrides the preemption granularity. Set it huge to run
@@ -418,9 +302,9 @@ fn retail_boot_probe() {
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(QUANTUM_FUEL);
-    let (mut sched, stubbed) =
+    let (mut sched, _stubbed) =
         ThreadedScheduler::from_linked(&linked, env, quantum).expect("scheduler");
-    eprintln!("transpiled + instantiated; {} trapping stubs (unlifted funcs)", stubbed.len());
+    eprintln!("scheduler ready on Dynarmic");
     // How many completed scenes to KEEP. The probe used to keep every one, which is fine
     // for a 3-frame bring-up run and ruinous for a long one: this title submits six
     // scenes a frame, so a 30,000-frame boot retained 180,000 of them - gigabytes of
@@ -453,12 +337,12 @@ fn retail_boot_probe() {
     }
     // qemu-diff faithfulness (VITASLOP_PATCH_STUBS): the on-disk inter-module import
     // stubs are unresolved placeholders (e.g. `mvn r0,#0; bx lr` = return -1); our
-    // transpiler resolves those calls by redirection at transpile time and never writes
-    // the resolved target into the guest stub. An external reference CPU (qemu) replaying
+    // engine resolves those calls by redirection and never writes the resolved
+    // target into the guest stub. An external reference CPU (qemu) replaying
     // the raw snapshot would therefore run the placeholder and diverge. Patch each stub
     // with a tiny ARM trampoline to its resolved guest target, so qemu follows the SAME
     // routine our engine reaches. Harmless to our own run - we never execute the memory
-    // stub (the call is redirected in wasm). The trampoline is `ldr pc, [pc, #-4]; .word
+    // stub (the call is redirected by the engine). The trampoline is `ldr pc, [pc, #-4]; .word
     // target|1`: LDR-to-PC interworks (selects Thumb from bit0) in ARMv7 and clobbers NO
     // general register, so it leaves the exact same register state our direct redirect does
     // (a `bx ip` veneer would perturb r12/ip). Assumes the stub is entered in ARM via `blx`
@@ -486,14 +370,6 @@ fn retail_boot_probe() {
             }
         }
     }
-    if std::env::var("VITASLOP_DUMP_STUBS").is_ok() {
-        let stub_by_windex: std::collections::BTreeMap<u32, u32> =
-            stubbed.iter().map(|&(addr, widx)| (widx, addr)).collect();
-        for (widx, addr) in &stub_by_windex {
-            eprintln!("  stub wasm[{widx}] = guest {addr:#x}");
-        }
-    }
-
     // 4. Run until a few frames flip (a title's render loop never returns), or the
     //    process ends / deadlocks. Bounded by rounds so a busy-wait cannot hang.
     //    `VITASLOP_MAX_FRAMES` overrides the frame budget (fewer = faster diagnostics).
@@ -864,29 +740,6 @@ fn retail_boot_probe() {
         .and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(40);
     vitaslop_native::dump_block_hist(hist_top);
-
-    // If the run trapped, auto-map every "wasm function N" in the backtrace to its
-    // guest address, so a fault is immediately readable without a second run.
-    if let RunReport::Error(msg) = &report {
-        let built = vitaslop_transpiler::transpile_lenient(&linked.shared_program());
-        let mut seen = std::collections::BTreeSet::new();
-        let mut rest = msg.as_str();
-        while let Some(p) = rest.find("wasm function ") {
-            rest = &rest[p + "wasm function ".len()..];
-            let n: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(widx) = n.parse::<usize>()
-                && seen.insert(widx) {
-                    let addr = widx
-                        .checked_sub(import_funcs)
-                        .and_then(|i| built.artifact.funcs.get(i))
-                        .map(|fe| fe.addr);
-                    match addr {
-                        Some(a) => eprintln!("  backtrace wasm[{widx}] = guest {a:#010x}"),
-                        None => eprintln!("  backtrace wasm[{widx}] = <dispatcher or out of range>"),
-                    }
-                }
-        }
-    }
 
     // Post-mortem word search: VITASLOP_FIND_WORD=0xVALUE[,0xVALUE...] reports every
     // 4-byte-aligned guest address holding that word. Written for "who holds this

@@ -73,11 +73,11 @@ fn decode_all_with(
     Ok(Some((frames, name)))
 }
 
-/// The SHARED conformance body - the same one the browser runs.
+/// The SHARED conformance body - the same one a shipped host can run.
 ///
-/// The checks below it are native-only by nature (a Windows bitstream-buffer limit, an
+/// The checks below it are platform-specific by nature (a Windows bitstream-buffer limit, an
 /// HD-sized picture, the hardware path); this is the part that must hold on every backend,
-/// and having it here as well means a native `cargo test` and a browser run cannot drift
+/// and having it here as well means `cargo test` and a host run cannot drift
 /// apart into two different suites.
 #[test]
 fn the_shared_suite_passes() {
@@ -87,8 +87,8 @@ fn the_shared_suite_passes() {
 "));
 }
 
-/// Drive a future to completion on this thread. The shared suite is `async` so the browser
-/// can await WebCodecs; natively every await is already ready, so this never parks.
+/// Drive a future to completion on this thread. The shared suite is `async`; every
+/// await in it is already ready, so this never parks.
 fn pollster_lite<F: std::future::Future>(mut future: F) -> F::Output {
     use std::pin::Pin;
     use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
@@ -369,7 +369,7 @@ fn an_oversized_picture_is_refused_rather_than_half_decoded() {
 
 #[test]
 fn decodes_length_prefixed_samples_with_out_of_band_parameter_sets() {
-    // The MP4 / WebCodecs shape: parameter sets in an avcC record, each sample a
+    // The MP4 shape: parameter sets in an avcC record, each sample a
     // length-prefixed access unit with no start codes anywhere.
     let stream = synth::synthesize(6, 4, 4);
 

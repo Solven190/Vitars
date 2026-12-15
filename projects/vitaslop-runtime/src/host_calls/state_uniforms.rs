@@ -26,11 +26,9 @@ impl VitaState {
     /// The cursor resets per scene ([`Self::begin_scene`]), so within one frame every
     /// reserve still gets a distinct address exactly as before - only the growth across
     /// frames is gone.
-    /// This is the FALLBACK half of the bump: the transpiler emits it inline for the
-    /// ordinary case (`InlineOp::ReserveUniformBuffer`), so what reaches here is a context
-    /// with no ring attached yet, a scene that has overrun the ring, or a bound program we
-    /// did not create. The two paths compute the same address from the same three words,
-    /// which is what lets a draw be unable to tell which of them ran.
+    /// The bump itself: a context with no ring attached yet gets one here, a scene that
+    /// has overrun the ring grows it, and a bound program we did not create still gets a
+    /// usable address.
     pub(super) fn alloc_default_uniform_buffer(&mut self, ctx: &mut GuestCtx, size: u32) -> u32 {
         let size = size.max(crate::vita::gxmctx::UNIFORM_MIN_ALLOC);
         let context = self.gxm_context;
@@ -280,9 +278,8 @@ impl VitaState {
     ///
     /// Writes ACCUMULATE within a scene (the bank is cleared in `begin_scene`), because that is
     /// what the guest's own buffer does: two calls setting different uniforms leave both set.
-    /// This is the FALLBACK half: the transpiler emits the same two writes inline
-    /// (`InlineOp::SetUniformData`), so what reaches here is an F16 parameter, a record we
-    /// could not read, or a write past the ceiling.
+    /// An F16 parameter, a record we could not read, or a write past the ceiling is
+    /// dropped here rather than banked.
     pub fn set_uniforms(&mut self, ctx: &mut GuestCtx, at: u32, values: &[f32]) {
         let end = at as usize + values.len();
         // Same ceiling the reserved buffers are clamped to: a register offset past it is a

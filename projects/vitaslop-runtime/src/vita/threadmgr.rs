@@ -364,24 +364,6 @@ pub(super) fn change_thread_priority2(st: &mut VitaState, thid: i32, priority: i
     }
 }
 
-/// The inline form of `sceKernelDelayThread`: a yield (`delay <= 1`) with nobody to yield to
-/// is answered in guest code from the host-mirror block, and everything else reaches
-/// [`delay_thread`] unchanged. Both spellings, as the dispatch routes both to one handler.
-/// See [`vitaslop_transpiler::InlineOp::DelayYield`] for the argument and the measurement.
-pub(crate) fn inline_op(func_nid: u32) -> Option<vitaslop_transpiler::InlineOp> {
-    use crate::vita::mirror::{SLOT_ELIDE_RUN, SLOT_YIELD_FREE};
-    match func_nid {
-        crate::vita::tm_nid::DELAY_THREAD | crate::vita::tm_nid::DELAY_THREAD_CB => {
-            Some(vitaslop_transpiler::InlineOp::DelayYield {
-                free_slot: SLOT_YIELD_FREE,
-                run_slot: SLOT_ELIDE_RUN,
-                cap: VitaState::ELIDE_RUN_CAP,
-            })
-        }
-        _ => None,
-    }
-}
-
 /// int sceKernelDelayThread(SceUInt delay)
 ///
 /// Preemptive: a REAL timed sleep - park the caller until the virtual clock
@@ -416,18 +398,6 @@ pub(super) fn delay_thread(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome
     // thread - 2,377 of them a frame on that title, against 4 on another. See
     // [`VitaState::yield_would_repick_this_thread`] for why the answer is exact.
     if delay_us <= 1 {
-        // >>> A YIELD THAT REACHED THE HOST FROM THE INLINE FORM AT ITS CAP IS DUE A SUSPEND.
-        //
-        // The emitted `DelayYield` elides up to `ELIDE_RUN_CAP` yields a slice in guest code and
-        // falls through here for the next one. Eliding THAT one through the handler's own
-        // (still-zero) count would spend another whole cap of crossings before the suspend
-        // the cap exists to force. MEASURED on a football title's browser frame: 5.0 million
-        // host-elided yields remained after the inline form landed, one crossing each, for
-        // exactly this reason. Reading the run word costs one guest-memory read on this path
-        // only, which is one per cap rather than one per yield.
-        if st.inline_elide_run_at_cap(ctx) {
-            return SvcOutcome::Reschedule;
-        }
         if st.yield_would_repick_this_thread() {
             return SvcOutcome::Continue;
         }
@@ -476,7 +446,7 @@ mod thread_event_tests {
     use crate::host_calls::{MAIN_THID, THREAD_EVENT_ALL_IN_PROCESS, THREAD_EVENT_EXIT, VitaState};
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, SvcOutcome, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::{REG_COUNT, SP};
+    use crate::{REG_COUNT, SP};
 
     fn state() -> VitaState {
         VitaState::new(0, 0x100, Box::new(DeterministicWorld::default()))

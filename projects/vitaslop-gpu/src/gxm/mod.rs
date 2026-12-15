@@ -69,35 +69,18 @@ use uniforms::*;
 pub use uploads::*;
 pub use vertex::*;
 
-/// A CPU stopwatch, on both engines.
-///
-/// Native reads `Instant`. Wasm reads whatever clock the frontend installed with
-/// [`set_wasm_clock`], and 0.0 until one is - see that function for why the browser is
-/// not clockless and only looked it.
+/// A CPU stopwatch.
 #[derive(Clone, Copy)]
 struct Stopwatch {
-    #[cfg(not(target_arch = "wasm32"))]
     start: std::time::Instant,
-    #[cfg(target_arch = "wasm32")]
-    start: f64,
 }
 
 impl Stopwatch {
-    #[cfg(not(target_arch = "wasm32"))]
     fn start() -> Self {
         Stopwatch { start: std::time::Instant::now() }
     }
-    #[cfg(target_arch = "wasm32")]
-    fn start() -> Self {
-        Stopwatch { start: vitaslop_platform::gpu::now_ms() }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
     fn ms(&self) -> f64 {
         self.start.elapsed().as_secs_f64() * 1000.0
-    }
-    #[cfg(target_arch = "wasm32")]
-    fn ms(&self) -> f64 {
-        vitaslop_platform::gpu::now_ms() - self.start
     }
 }
 
@@ -1293,13 +1276,11 @@ pub struct GxmRenderer {
     /// offered to its samplers in place of the attachment. Set and cleared around that one
     /// pass by the display arm - see `snapshot_display`.
     display_reads_snapshot: Option<(u32, wgpu::TextureView)>,
-    /// Native: shader modules built AHEAD on background threads for the pairs the guest's
+    /// Shader modules built AHEAD on background threads for the pairs the guest's
     /// patcher named, `(module key, module)`, waiting to join `GxpLive::modules` - see
     /// [`GxmRenderer::premodule_pairs`].
-    #[cfg(not(target_arch = "wasm32"))]
     premodules: std::sync::Arc<std::sync::Mutex<Vec<(u64, wgpu::ShaderModule)>>>,
     /// The allocation pairs already handed to [`GxmRenderer::premodule_pairs`].
-    #[cfg(not(target_arch = "wasm32"))]
     premodule_seen: HashSet<(usize, usize)>,
     /// Fixed-function bind groups over a rendered target, keyed by (address, linear,
     /// reading-the-snapshot). The snapshot flag is part of the key because the two

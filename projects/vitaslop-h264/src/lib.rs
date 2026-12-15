@@ -1,8 +1,8 @@
-//! Platform-native H.264 decoding for Windows, macOS, Linux and the browser.
+//! Platform-native H.264 decoding for Windows, macOS, Linux and Android.
 //!
 //! This crate does NOT decode H.264. It drives the decoder the platform already has -
-//! Media Foundation on Windows, Video Toolbox on macOS, VA-API on Linux, WebCodecs in the
-//! browser - behind one API, and does the work those four APIs all leave to the caller:
+//! Media Foundation on Windows, Video Toolbox on macOS, VA-API on Linux, MediaCodec on
+//! Android - behind one API, and does the work those four APIs all leave to the caller:
 //! parsing parameter sets, cutting the stream into access units, deriving picture order
 //! counts, and putting frames back into presentation order.
 //!
@@ -100,8 +100,8 @@ pub struct DecoderConfig {
     /// It matters for LATENCY, not correctness. A coded picture is only known to be
     /// complete when the next one starts, so a decoder fed a stream cannot submit a picture
     /// until the packet after it arrives - one frame of added delay. A caller who knows its
-    /// packets are whole access units (an MP4 or MOV sample, a WebCodecs chunk, an RTP
-    /// depacketiser's output) sets this and gets the frame immediately.
+    /// packets are whole access units (an MP4 or MOV sample, an RTP depacketiser's
+    /// output) sets this and gets the frame immediately.
     ///
     /// `None` infers it: length-prefixed input is ISO-BMFF-shaped, where a sample IS an
     /// access unit, so it is assumed to be one; Annex B is assumed to be a stream.
@@ -218,7 +218,7 @@ impl Decoder {
     ///
     /// Fails with [`Error::NoDecoder`] when the machine has none - an "N" edition of
     /// Windows without the Media Feature Pack, a Linux box with no libva or no VA-API
-    /// driver, a browser without WebCodecs. That case is a normal outcome, not a bug.
+    /// driver. That case is a normal outcome, not a bug.
     pub fn new(config: DecoderConfig) -> Result<Decoder> {
         let backend = backend::create(backend::BackendOptions {
             hardware: config.hardware.unwrap_or(true),
@@ -249,7 +249,7 @@ impl Decoder {
     }
 
     /// Which platform decoder is running, for diagnostics: `"MediaFoundation"`,
-    /// `"VideoToolbox"`, `"VA-API"`, `"WebCodecs"`.
+    /// `"VideoToolbox"`, `"VA-API"`, `"MediaCodec"`.
     pub fn backend_name(&self) -> &'static str {
         self.backend.name()
     }
@@ -333,47 +333,18 @@ impl Decoder {
         Ok(Some(frame))
     }
 
-    /// [`Decoder::receive`], waiting for the decoder when it still owes frames.
-    ///
-    /// On the three native platforms this is exactly `receive`: those decoders produce
-    /// their output synchronously inside the call, so there is never anything to wait for
-    /// and the future completes immediately.
-    ///
-    /// In the BROWSER it is the one that works. WebCodecs hands frames back on a callback
-    /// and their pixels become readable only when a second promise settles, so a browser
-    /// caller that only ever calls `receive` sees `None` until it yields to the event loop.
-    /// This waits on the callbacks themselves - not on a timer - and returns `None` only
-    /// when the decoder owes nothing more.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// [`Decoder::receive`] with an `async` signature, for callers written against
+    /// one (the conformance suite). Every backend here produces its output
+    /// synchronously inside the call, so this is exactly `receive` and the future
+    /// completes immediately.
     pub async fn receive_async(&mut self) -> Result<Option<Frame>> {
         self.receive()
-    }
-
-    /// [`Decoder::receive`], waiting for WebCodecs' callbacks when the decoder still owes
-    /// frames. See the native version of this method for what it is for.
-    #[cfg(target_arch = "wasm32")]
-    pub async fn receive_async(&mut self) -> Result<Option<Frame>> {
-        loop {
-            if let Some(frame) = self.receive()? {
-                return Ok(Some(frame));
-            }
-            let Some(event) = self.backend.pending_event() else {
-                return Ok(None);
-            };
-            // A rejected promise is not itself a decode failure: the decoder reports those
-            // through its error callback, which the next `receive` picks up.
-            let _ = wasm_bindgen_futures::JsFuture::from(event).await;
-        }
     }
 
     /// End of stream: decode everything still buffered and hold it for [`Decoder::receive`].
     ///
     /// After this the decoder is ready for more input, so a caller that reached the end of
     /// one file can keep going with the next.
-    ///
-    /// In the browser, `finish` STARTS the flush rather than completing it - WebCodecs'
-    /// own flush is a promise - so a browser caller drains with [`Decoder::receive_async`]
-    /// afterwards, which waits for it.
     pub fn finish(&mut self) -> Result<()> {
         let mut units = std::mem::take(&mut self.au_scratch);
         units.clear();

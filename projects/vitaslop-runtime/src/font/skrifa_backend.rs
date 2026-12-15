@@ -1,6 +1,6 @@
 //! The default pure-Rust font backend: skrifa for table parsing + scaling +
-//! hinting, zeno for coverage rasterization. Compiles identically for native and
-//! `wasm32`, so the browser and desktop render text the same way.
+//! hinting, zeno for coverage rasterization, so desktop and Android render text
+//! the same way.
 //!
 //! Hinting uses skrifa's default [`HintingOptions`] (auto-fallback engine, smooth
 //! normal target), which mirrors FreeType's behavior - the TrueType bytecode

@@ -84,16 +84,17 @@ three cannot say what a program *means*.
 - **Structural** (`tests/corpus.rs`, `tests/wgsl_valid.rs`): does a blob parse, link,
   and compile under naga and Tint? Every graphics defect this project has chased was a
   module that did all four perfectly and computed the wrong number.
-- **Differential** (`tests/execcases.rs` + `vitaslop-web/e2e/gxpexec.mjs`): run the
-  emitted module on the real GPU and diff it against the reference interpreter, over the
-  whole corpus, with no title and no frame. Far stronger - it found five defects in the
-  reference in one session - but both halves are our own reading of the ISA, so **where
-  both are wrong in the same way, they agree**.
+- **Differential corpus** (`tests/execcases.rs`): writes the emitted module and the
+  reference interpreter's answer out as a case corpus over the whole captured corpus,
+  with no title and no frame, for a GPU run to diff. Generating that corpus is all
+  this crate does - no GPU runner is bundled - and both halves are our own reading of
+  the ISA, so **where both are wrong in the same way, they agree**.
 - **Conformance** (`tests/conformance.rs`): programs this project *authored*, with the
-  answer stated in Rust before anything runs. Three parties must agree - the intent, the
-  reference, and the GPU through Tint - so a divergence names which side is wrong rather
-  than only that they differ. It also reaches features no shipped title happens to use,
-  which a corpus by construction cannot. Its completeness is itself a test:
+  answer stated in Rust before anything runs. The intent and the reference must agree
+  in the Rust suite, and the generated case corpus carries the intent as its
+  expectation, so a GPU divergence would name which side is wrong rather than only
+  that they differ. It also reaches features no shipped title happens to use, which a
+  corpus by construction cannot. Its completeness is itself a test:
   `every_emittable_operation_kind_has_an_authored_case` fails unless every operation kind the
   emitter translates - each texture LOD builtin, and the F16 form of every kind that has one -
   is exercised by an authored case.
@@ -105,7 +106,8 @@ The conformance cases are assembled by `usse::asm` (a USSE assembler built over 
 decoder's own field and swizzle tables, round-tripping every word through `decode`
 before returning it) and wrapped by `gxpwrite` (a `SceGxmProgram` container writer). A
 case therefore travels the same path a captured blob does: container parse, USSE decode,
-link, WGSL emission, Tint, the GPU.
+link and WGSL emission, and into the generated corpus in the same shape a captured
+case takes.
 
 What conformance still cannot prove is fidelity to the real SGX543 - the program was
 assembled through this project's own reading of the ISA, so a field we encode wrong we
@@ -115,6 +117,6 @@ ultimately to a blob a real `SceShaccCg` produced.
 
 ```text
 cargo test -p vitaslop-gxp-shader --test conformance
+# Corpus generation only: write the authored cases, intent as expectation, to <dir>.
 VITASLOP_GXP_CASES_OUT=<dir> cargo test -p vitaslop-gxp-shader --test conformance -- --ignored
-node ../vitaslop-web/e2e/gxpexec.mjs <dir>
 ```

@@ -120,11 +120,10 @@ pub(super) fn build_gxp_pipeline<P>(
     {
         report_status!("slow in-frame translation: pair {key:016x} {:.0} ms - memo miss: {why}", t_link.ms());
     }
-    // `VITASLOP_DUMP_SLOW_PAIRS=<dir>` (native): every pair translated IN the frame (a memo
+    // `VITASLOP_DUMP_SLOW_PAIRS=<dir>`: every pair translated IN the frame (a memo
     // miss), as its two containers, so a slow link can be profiled offline
     // (`tests/corpus.rs` `profile_slow_pairs`) by the key the slow line above names, on
     // whichever engine named it.
-    #[cfg(not(target_arch = "wasm32"))]
     if miss.is_some()
         && let Some(dir) = std::env::var_os("VITASLOP_DUMP_SLOW_PAIRS")
     {
@@ -1269,26 +1268,9 @@ pub(super) fn build_gxp_pipeline<P>(
 }
 
 /// Whether a linked pair's shader module stays in `GxpLive::modules` once a pipeline has been
-/// built from it. `VITASLOP_GXP_KEEP_MODULES=1` keeps it, `=0` releases it; unset releases on
-/// the browser and keeps on native.
-///
-/// # >>> A HELD MODULE IS GPU-PROCESS MEMORY THE BROWSER CANNOT GIVE BACK
-/// A WebGPU shader module keeps its parsed shader program alive in the GPU process for as long
-/// as the page holds a handle to it; a pipeline built from it does not need that program again,
-/// and the browser drops it once the last page-side handle goes. This cache held every module
-/// for the life of the run, so it held every parsed program too.
-///
-/// MEASURED on the desktop browser, a first-person shooter's opening level (~940 pipelines from
-/// ~500 modules), one build, this as the only difference: GPU process peak **3.97 GB -> 2.51
-/// GB** private bytes, census `shaderModule live 501 -> 2`, speed 101% -> 102%. That title
-/// crashed the phone's tab; the GPU process was the largest single holder.
-///
-/// What it costs: a later pipeline VARIANT of a pair already built (another format, sample
-/// count or cull) compiles the module again. The text is linked and emitted before this cache
-/// is consulted anyway, so only the browser's own compile repeats - and in the browser that is
-/// the cheap half (`SHADER BUILDS` reads ~100 ms over a whole level). On NATIVE it is naga's
-/// compile, the expensive half, and wgpu's pipelines hold their module regardless, so releasing
-/// there buys nothing and costs compiles: native keeps them.
+/// built from it. `VITASLOP_GXP_KEEP_MODULES=1` keeps it, `=0` releases it; unset keeps it:
+/// on native, releasing buys nothing (wgpu's pipelines hold their module regardless) and a
+/// later pipeline VARIANT of the pair would pay naga's compile again.
 ///
 /// No picture in it: the same WGSL compiles to the same module.
 pub(super) fn keep_linked_modules() -> bool {
@@ -1297,7 +1279,7 @@ pub(super) fn keep_linked_modules() -> bool {
     *CELL.get_or_init(|| match vitaslop_platform::knobs::var("VITASLOP_GXP_KEEP_MODULES").as_deref() {
         Ok("1") => true,
         Ok("0") => false,
-        _ => !cfg!(target_arch = "wasm32"),
+        _ => true,
     })
 }
 

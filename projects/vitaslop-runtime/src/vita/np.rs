@@ -1136,7 +1136,7 @@ pub(super) fn community_completion(ctx: &mut GuestCtx, st: &mut VitaState, s: Se
 
 /// int sceNpTusSetData / GetData / SetDataVUser / GetDataVUser / SetMultiSlotVariable /
 ///     SetMultiSlotVariableVUser / GetMultiSlotVariable / GetMultiSlotVariableVUser /
-///     DeleteMultiSlotDataAsync / SetMultiSlotVariableVUserAsync /
+///     DeleteMultiSlotData / DeleteMultiSlotDataAsync / SetMultiSlotVariableVUserAsync /
 ///     AddAndGetVariableVUserAsync / GetMultiSlotVariableVUserAsync /
 ///     sceNpTssGetData / sceNpTssGetSmallStorageAsync
 /// int sceNpScoreGetBoardInfo / GetFriendsRanking / GetFriendsRankingAsync /
@@ -1580,7 +1580,7 @@ mod tests {
     use super::*;
     use crate::host_calls::{SliceMemory, VFP_ARG_COUNT};
     use crate::world::DeterministicWorld;
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     type Entry = fn(&mut GuestCtx, &mut VitaState);
 

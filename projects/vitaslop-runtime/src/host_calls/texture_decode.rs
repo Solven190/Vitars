@@ -302,9 +302,7 @@ pub(super) static ZERO_TEXTURE_ADDRS: std::sync::Mutex<Option<std::collections::
 /// and a line each would bury everything else.
 pub(super) static VBLANK_SPIN_PARKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// How many vblank spins have been parked so far - see [`report_vblank_spin_parks`]. The
-/// browser reports it on its running status line rather than at run end, because a phone
-/// run is watched while it happens and may never reach an orderly end.
+/// How many vblank spins have been parked so far - see [`report_vblank_spin_parks`].
 pub fn vblank_spin_parks() -> u64 {
     VBLANK_SPIN_PARKS.load(std::sync::atomic::Ordering::Relaxed)
 }

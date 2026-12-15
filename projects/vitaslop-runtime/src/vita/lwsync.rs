@@ -396,90 +396,12 @@ fn write_lw_cond_info(ctx: &mut GuestCtx, st: &mut VitaState, canonical: u32, in
     ctx.ret(0);
 }
 
-/// The inline form of a lightweight-sync host import: the two halves of an UNCONTENDED
-/// lock, emitted straight into guest code. `None` for everything else. Reached through
-/// [`crate::vita::inline_op`], which owns the global on/off switch.
-///
-/// # Why a lock, of all things, may be inlined
-/// Because on the device it is not a system call. `sceKernelLockLwMutex` is a userspace
-/// function that compare-and-swaps the caller's own work area and enters the kernel only on
-/// CONTENTION - which is exactly the split the emitted guard makes. Inlining it is not an
-/// approximation of the call, it is the shape the call has; the fallback arm is the syscall
-/// the hardware would also have made.
-///
-/// # What must be true for this to be safe, and where each part lives
-/// - The state is in the work area, not on the host: [`super::lwwork`].
-/// - The emitted predicate is the same predicate the handler applies:
-///   [`lwwork::fast_lock`] / [`lwwork::fast_unlock`] are what the handler calls first, and
-///   the emitted code is held against them by an execution test.
-/// - Every case the fast path refuses reaches this file, including the ones that report.
-///
-/// # The trade
-/// An inlined call never reaches the host, so it does not appear in the host-call trace or
-/// the call histogram. For this pair that is the whole point of the change, but it means a
-/// run investigating lock traffic wants `VITASLOP_NO_INLINE_IMPORTS=1`.
-pub(crate) fn inline_op(func_nid: u32) -> Option<vitaslop_transpiler::InlineOp> {
-    use crate::nid::lwsync as lw;
-    use crate::vita::mirror::SLOT_CURRENT_THREAD;
-    use vitaslop_transpiler::InlineOp::{LwMutexLock, LwMutexUnlock};
-    let layout = lwwork::layout();
-    Some(match func_nid {
-        // Both spellings of each, exactly as the dispatch routes both to one handler. The
-        // `...CB` lock differs on hardware by also delivering the caller's pending
-        // callbacks; we model no callback delivery for either, so inlining one and not the
-        // other would make two spellings of one call behave differently - which is a worse
-        // answer than the one they already share.
-        lw::LOCK_LW_MUTEX | lw::LOCK_LW_MUTEX_CB | lw::LOCK_LW_MUTEX_0 => LwMutexLock {
-            layout,
-            thread_slot: SLOT_CURRENT_THREAD,
-        },
-        lw::UNLOCK_LW_MUTEX | lw::UNLOCK_LW_MUTEX2 | lw::UNLOCK_LW_MUTEX_0 => LwMutexUnlock {
-            layout,
-            thread_slot: SLOT_CURRENT_THREAD,
-        },
-        _ => return None,
-    })
-}
-
-/// Why the rest of the lightweight-sync calls are NOT inlined. Kept as code rather than a
-/// comment so a future reader adding one has to answer the same question, and so
-/// `only_the_uncontended_lock_is_inlined` can walk the list.
-///
-/// The theme is that a lock is the ONLY member of this family whose common case is a
-/// userspace compare-and-swap. Everything else here parks a thread, wakes one, or allocates
-/// an identity - and an inlined call never reaches the host, so whatever it was going to do
-/// simply stops happening, silently.
-#[cfg(test)]
-const NOT_INLINABLE: &[(u32, &str)] = &[
-    (
-        crate::nid::lwsync::TRY_LOCK_LW_MUTEX,
-        "returns an error code the work area cannot spell",
-    ),
-    (
-        crate::nid::lwsync::CREATE_LW_MUTEX,
-        "stamps an identity and registers a record",
-    ),
-    (
-        crate::nid::lwsync::DELETE_LW_MUTEX,
-        "drops the parked queue",
-    ),
-    (
-        crate::nid::lwsync::WAIT_LW_COND,
-        "parks the caller - that IS the behaviour",
-    ),
-    (
-        crate::nid::lwsync::SIGNAL_LW_COND,
-        "wakes a parked thread, which only the host can do",
-    ),
-];
-
 /// int sceKernelTryLockLwMutex(SceKernelLwMutexWork *pWork, int lockCount)
 ///
 /// The non-blocking spelling, and it is SEPARATE from [`lock_lw_mutex`] for one reason: this
 /// is the only member of the family that cannot park, and a handler that returns NOTHING is
-/// how that is said in a way `fast_nid` can read. Folded into the blocking handler behind a
-/// `try_lock` flag it returned an `SvcOutcome` like its parking sibling, and the old
-/// hand-written fast list had to make an exception for it in prose.
+/// how that is said. Folded into the blocking handler behind a `try_lock` flag it returned
+/// an `SvcOutcome` like its parking sibling.
 ///
 /// It cannot park because the refusal below is the SAME predicate the park is: `lwmutex_lock`
 /// queues the caller exactly when the work area is held by another thread
@@ -516,16 +438,12 @@ pub(super) fn try_lock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
 /// the plain lock parks the caller ([`SvcOutcome::Block`]) while the try-lock returns
 /// `ERR_LW_MUTEX_FAILED_TO_OWN` without blocking.
 ///
-/// # This is the SLOW half
-/// The uncontended take is emitted straight into guest code (`InlineOp::LwMutexLock`) and
-/// never arrives here at all. What does arrive is a contended take, a work area that is a
-/// copy or was never created, a mutex with a thread parked on it, or a `lockCount` other
-/// than one - and every one of those is a case only the host can settle. That split is the
-/// device's own: on hardware this call is userspace until it contends.
+/// The uncontended take is settled by `lwwork`'s fast path inside
+/// `VitaState::lwmutex_lock_count`; what parks here is a contended take. That split is
+/// the device's own: on hardware this call is userspace until it contends.
 ///
 /// `lockCount` acquires that many levels at once, as the heavyweight mutex does, and a
-/// parked waiter is granted its whole depth on handoff. The inline form refuses any count
-/// but one, so multi-level takes always arrive here.
+/// parked waiter is granted its whole depth on handoff.
 ///
 /// # The TIMEOUT is real, and ignoring it was a hang
 /// `pTimeout` points at a microsecond timeout, or is null for "wait forever". A title that
@@ -569,12 +487,8 @@ pub(super) fn lock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcom
     ctx.ret(0);
     let (pre_count, pre_owner) = (lwwork::count_word(ctx, work), lwwork::owner(ctx, work));
     let acquired = st.lwmutex_lock_count(ctx, work, count, timeout_us.filter(|&us| us != 0));
-    // >>> WHAT THIS TRACE CAN AND CANNOT SEE. Only the SLOW half arrives here, so an
-    // uncontended take - the common case, emitted as `InlineOp::LwMutexLock` straight into guest
-    // code - produces NO trace line at all. An empty lwmutex log therefore means "never
-    // contended", NOT "never taken", and reading it the second way is how a lock gets wrongly
-    // ruled out. To see every take, watch the WORK AREA in guest memory instead
-    // (`VITASLOP_WATCH_STORE=<work addr>`, which now covers vector stores too).
+    // The trace names the CONTENDED path only (see the message), so an empty lwmutex
+    // log means "never contended", NOT "never taken".
     tracing::trace!(
         target: "vitaslop::sema",
         work = format_args!("{work:#010x}").to_string(),
@@ -583,7 +497,7 @@ pub(super) fn lock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcom
         acquired,
         count_word = format_args!("{pre_count:#x}").to_string(),
         owner = format_args!("{pre_owner:#x}").to_string(),
-        "lwmutex lock (CONTENDED path only)"
+        "lwmutex lock (contended path only)"
     );
     if acquired || !st.is_preemptive() {
         // The single-thread model has nobody to wake a parked caller, so it cannot park
@@ -646,8 +560,7 @@ mod tests {
     use crate::nid::lwsync as lw;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::InlineOp;
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// A state and a guest image, with the registers a call would arrive with.
     fn with<R>(f: impl FnOnce(&mut GuestCtx, &mut VitaState) -> R) -> R {
@@ -663,18 +576,16 @@ mod tests {
 
     const WORK: u32 = 0x800;
 
-    /// Every inlined NID must reach the SAME decision the handler reaches, from the same
-    /// work area. This is the definition side of the proof; the emitted code is held to
-    /// `lwwork`'s fast paths by an execution test in `vitaslop-native`, and this holds the
-    /// handler to them too - so all three agree by transitivity rather than by inspection.
+    /// The handler must reach the SAME decision `lwwork`'s fast path reaches, from the
+    /// same work area - the fast path is the definition of the uncontended take, and
+    /// the handler is held to it rather than to a second reading of the rules.
     #[test]
-    fn the_handler_takes_exactly_what_the_inline_form_takes() {
-        for nid in [lw::LOCK_LW_MUTEX, lw::LOCK_LW_MUTEX_CB, lw::LOCK_LW_MUTEX_0] {
-            assert!(matches!(inline_op(nid), Some(InlineOp::LwMutexLock { .. })));
+    fn the_handler_takes_exactly_what_the_fast_path_takes() {
+        for _nid in [lw::LOCK_LW_MUTEX, lw::LOCK_LW_MUTEX_CB, lw::LOCK_LW_MUTEX_0] {
             with(|ctx, st| {
                 st.set_current(3);
                 create(ctx, st, WORK);
-                // A free mutex: the inline form would take it, and so must the handler,
+                // A free mutex: the fast path would take it, and so must the handler,
                 // leaving the same words behind.
                 assert!(
                     lwwork::fast_lock(ctx, WORK, 3, 1),
@@ -692,16 +603,6 @@ mod tests {
                 assert_eq!(lwwork::count(ctx, WORK), 1);
                 assert_eq!(lwwork::owner(ctx, WORK), 3);
             });
-        }
-        for nid in [
-            lw::UNLOCK_LW_MUTEX,
-            lw::UNLOCK_LW_MUTEX2,
-            lw::UNLOCK_LW_MUTEX_0,
-        ] {
-            assert!(matches!(
-                inline_op(nid),
-                Some(InlineOp::LwMutexUnlock { .. })
-            ));
         }
     }
 
@@ -827,7 +728,7 @@ mod tests {
     }
 
     #[test]
-    fn a_created_mutex_is_takeable_inline() {
+    fn a_created_mutex_is_takeable() {
         with(|ctx, st| {
             create(ctx, st, WORK);
             assert!(
@@ -922,7 +823,7 @@ mod tests {
     /// Deleting a mutex must make its work area untakeable, or a guest that kept the
     /// pointer keeps locking a mutex nothing tracks - inline, so the host never sees it.
     #[test]
-    fn a_deleted_mutex_cannot_be_taken_inline() {
+    fn a_deleted_mutex_cannot_be_taken() {
         with(|ctx, st| {
             create(ctx, st, WORK);
             ctx.regs[0] = WORK;
@@ -930,20 +831,6 @@ mod tests {
             assert!(!lwwork::is_mutex(ctx, WORK));
             assert!(!lwwork::fast_lock(ctx, WORK, 1, 1));
         });
-    }
-
-    /// Nothing else in this family may be inlined, and each entry says why. An inlined call
-    /// never reaches the host, so for any of these the behaviour would simply stop
-    /// happening - silently, at the one call the title needed it at.
-    #[test]
-    fn only_the_uncontended_lock_is_inlined() {
-        for &(nid, why) in NOT_INLINABLE {
-            assert!(
-                inline_op(nid).is_none(),
-                "{} must stay a host call: {why}",
-                crate::nid::name(nid)
-            );
-        }
     }
 
     /// A lightweight-cond POLL (`*pTimeout == 0`) must time out rather than park, and must

@@ -8,8 +8,8 @@ publish.workspace = true
 
 # The logic both front ends share: the settings schema and its defaults, the
 # per-title override merge, the button names and default input maps, and the
-# title-metadata record the library shows. Pure data, no platform - the browser
-# reaches it through wasm-bindgen exports in vitaslop-web, the desktop directly.
+# title-metadata record the library shows. Pure data, no platform - the Android
+# shell and the desktop both read it directly.
 # Two UIs, one definition of what a setting IS.
 
 [lints]

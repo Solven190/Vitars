@@ -680,8 +680,8 @@ pub enum BlendFactor {
 /// every program keeps its ALU blend, which then needs the destination texture and a render-pass
 /// split - the A/B arm that proves a lowering equivalent by comparing the two frames.
 ///
-/// A static rather than an environment read because this crate is compiled for the browser,
-/// which has no environment; the renderer sets it once from its own knob table.
+/// A static rather than an environment read because the renderer sets it once from its
+/// own knob table.
 /// A MASK over the shapes, not a boolean, so a wrong picture can be bisected to one shape
 /// without a rebuild: bit 0 lerp, bit 1 modulate, bit 2 additive.
 static DEST_BLEND_LOWERING: core::sync::atomic::AtomicU32 =

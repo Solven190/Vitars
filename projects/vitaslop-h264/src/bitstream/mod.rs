@@ -32,7 +32,7 @@ pub struct ParameterSets {
     sps: HashMap<u32, Sps>,
     pps: HashMap<u32, Pps>,
     /// The parameter sets as they arrived, header byte included. Kept because avcC - which
-    /// is what VideoToolbox, WebCodecs and MP4 all want - carries the NALs verbatim, and
+    /// is what VideoToolbox and MP4 want - carries the NALs verbatim, and
     /// re-serialising a parsed SPS would produce a different (if equivalent) bit pattern.
     sps_nal: HashMap<u32, Vec<u8>>,
     pps_nal: HashMap<u32, Vec<u8>>,

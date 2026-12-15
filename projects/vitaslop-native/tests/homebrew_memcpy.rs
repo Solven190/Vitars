@@ -37,25 +37,6 @@ fn newlib_memcpy_copies_every_length_and_alignment() {
         eprintln!("VITASLOP_ARM_FUNC unset or unreadable: skipping");
         return;
     };
-    if std::env::var("VITASLOP_DUMP_IR").is_ok() {
-        let program = vitaslop_transpiler::Program {
-            code: &code,
-            base: func,
-            thumb: false,
-            entries: &[func],
-            arm_entries: &[func],
-            externs: &[],
-            redirects: &[],
-            inline_imports: &[],
-            noreturn_svc: &[],
-            noreturn_imports: &[],
-            mem_bytes: DEFAULT_MEM_BYTES,
-            discover_code_pointers: false,
-            import_memory: false,
-            host_off: 0,
-        };
-        eprintln!("{}", vitaslop_transpiler::dump_func(&program, func).unwrap_or_default());
-    }
     let abi = HostAbi::default();
     let mut vm =
         Vm::new(&code, func, false, &[func], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");

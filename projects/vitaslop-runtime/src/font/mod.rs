@@ -8,7 +8,7 @@
 //!
 //! The default backend ([`skrifa_backend::SkrifaBackend`]) is pure Rust (skrifa for
 //! table parsing + scaling + hinting, zeno for coverage rasterization), so it works
-//! identically on native and `wasm32`. A native-only FreeType backend can implement
+//! identically on desktop and Android. A FreeType backend can implement
 //! the same [`FontBackend`] trait later without touching the guest layer.
 //!
 //! Backend outputs are backend-neutral ([`GlyphMetrics`], [`GlyphBitmap`],

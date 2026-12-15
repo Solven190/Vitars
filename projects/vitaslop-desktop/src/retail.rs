@@ -1,8 +1,7 @@
 //! The retail-title desktop path: load an extracted Vita game directory, run it LIVE
-//! in a native window, and play it with the keyboard + mouse. This is the native twin
-//! of the browser's `run_game` - the same decrypt -> link -> transpile -> preemptive
-//! scheduler -> general GXM->WebGPU render pipeline, wrapped in a winit window instead
-//! of a canvas. The guest is stepped one display frame per 1/60 s of wall time with
+//! in a native window, and play it with the keyboard + mouse: decrypt -> link ->
+//! Dynarmic preemptive scheduler -> general GXM render pipeline, wrapped in a
+//! winit window. The guest is stepped one display frame per 1/60 s of wall time with
 //! real input injected through the `World` seam, so menus (touch, via the mouse) and
 //! gameplay (buttons, via the keyboard/gamepad) reach the guest exactly as on hardware.
 
@@ -219,7 +218,7 @@ pub struct RetailGuest {
     /// which is the default, because a measurement run must not silently start from a
     /// different saved state than the run it is compared against.
     save: Option<vitaslop_native::SaveStore>,
-    /// Decrypt + link + transpile + instantiate time, measured once at construction.
+    /// Decrypt + link + scheduler construction time, measured once.
     pub build_ms: f64,
     /// The GAME time the last [`RetailGuest::advance`] frame took - what a live window paces
     /// its next frame by (see `Session::tick`).
@@ -227,7 +226,7 @@ pub struct RetailGuest {
 }
 
 impl RetailGuest {
-    /// Load, decrypt, link, transpile, and instantiate the title in `dir` for live
+    /// Load, decrypt, link, and stand up the title in `dir` for live
     /// execution over the shared `input` cell (or a playbook run, which owns the pad).
     ///
     /// `main_exec`: the app's executable (an `sceAppMgrLoadExec` path) in
@@ -247,12 +246,10 @@ impl RetailGuest {
         // >>> THE DATA FILES STAY ON DISK. See `crate::diskvfs`.
         //
         // A decrypted-dump tree - which is what every extracted title here is - mounts LAZILY:
-        // the manifest and the loadable modules are read (link and transpile want the whole
+        // the manifest and the loadable modules are read (link wants the whole
         // image, and they are a few megabytes), and the data files are served a read at a time
         // from handles opened once. Reading them all instead held 2,822 MB at frame 0 on one
         // title and peaked at 4,940 MB during the load, for bytes the title had not asked for.
-        // The browser has mounted this way since it had to; the desktop merely could afford not
-        // to, and paid for it on every measurement run.
         //
         // Anything that is NOT a dump (a picked .pkg, a PFS tree) still goes through the eager
         // container decrypt below - that path has to hold its output anyway, and it is not what
@@ -317,31 +314,19 @@ impl RetailGuest {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("load module: {e:?}"))?;
         // The module images are only needed by `load` above; the linked program owns what it
-        // took from them. Dropped here rather than at the end of the function because link and
-        // transpile are the allocation peak of the whole system.
+        // took from them. Dropped here rather than at the end of the function because link is
+        // an allocation peak of the whole system.
         drop(game_modules);
-        // This run stands up the THREADED scheduler, so the host mirror block exists and is
-    // refreshed at its resume point - which is what lets the RTC tick be read inline.
-    // See `vitaslop_runtime::vita::set_preemptive_linking`.
-    vitaslop_runtime::vita::set_preemptive_linking(true);
-    // And whether its guest threads will run AT ONCE (`VITASLOP_SMP`, which the shell's
-    // settings set as the browser's do): that refuses the inline forms that assume one thread
-    // runs at a time. See `vita::set_smp_linking` and `vitaslop_native::smp`.
-    let smp = vitaslop_native::smp::enabled();
-    vitaslop_runtime::vita::set_smp_linking(smp);
-    let linked = link(modules);
-    // Reset at once: the flag is process-wide and read only by `link`, so left set it would
-    // make a later link in this process (a test, a second title) inline a clock read its
-    // scheduler does not refresh.
-    vitaslop_runtime::vita::set_preemptive_linking(false);
-    vitaslop_runtime::vita::set_smp_linking(false);
-    let linked = linked.map_err(|e| format!("link: {e:?}"))?;
+        // Whether its guest threads will run AT ONCE (`VITASLOP_SMP`): never on this
+        // Dynarmic-only build, whose scheduler is the deterministic baton - asking is warned
+        // about and ignored. See `vitaslop_native::smp`.
+        let smp = vitaslop_native::smp::enabled();
+        let linked = link(modules).map_err(|e| format!("link: {e:?}"))?;
 
         let world: Box<dyn World + Send> = Box::new(DesktopWorld::new(input));
         let mut env = VitaEnv::new(linked.imports.clone(), linked.base, linked.mem_bytes, world);
         // Movie playback decodes on this machine's own H.264 decoder. Installing the port
-        // here rather than inside the engine is what keeps the engine free of a decoder:
-        // the browser build installs the WebCodecs-backed one through the same seam.
+        // here rather than inside the engine is what keeps the engine free of a decoder.
         env.state.video = Box::new(vitaslop_platform::video::H264Factory);
         env.state.audio_dec = Box::new(vitaslop_platform::audio_dec::AacFactory);
         env.state.set_alloc_base(linked.alloc_base);
@@ -387,14 +372,12 @@ impl RetailGuest {
 
         // >>> THE BOOT'S OWN RESIDENCY, BRACKETED. See `vitaslop_platform::heap`.
         //
-        // Transpile is the allocation peak of the whole system and nothing said where in the
-        // boot it was paid. These two lines bracket it: whatever the peak rises to between them
-        // is the transpiler's, and the LIVE figure after it is what the run then carries. The
-        // browser's ceiling is 4,096 MB and its transpile happens in a worker of its own, so the
-        // peak here is the number that decides whether a title can be brought up at all.
+        // Scheduler construction is an allocation peak of the boot and nothing said where
+        // it was paid. These two lines bracket it: whatever the peak rises to between them
+        // is construction's, and the LIVE figure after it is what the run then carries.
         {
             let (live, peak) = vitaslop_platform::heap::live_peak_mb();
-            println!("loaded: RUST HEAP before transpile - live {live} MB, peak {peak} MB");
+            println!("loaded: RUST HEAP before scheduler - live {live} MB, peak {peak} MB");
         }
         vitaslop_platform::heap::reset_peak();
         // `VITASLOP_HEAP_TRACE=<min MB>` (or `<min KB>K`): keep a backtrace for every live
@@ -410,38 +393,20 @@ impl RetailGuest {
             vitaslop_platform::heap::trace_large(bytes);
             println!("loaded: heap ledger armed - every live allocation of {} KB or more keeps its backtrace", bytes / 1024);
         }
-        // The compiled module is kept beside the game (see `vitaslop_native::compile_cache`), so
-        // only the first boot after a build pays the transpile and the Cranelift compile.
-        // `VITASLOP_COMPILE_CACHE=0` bypasses it (neither read nor written).
-        let cache = (std::env::var("VITASLOP_COMPILE_CACHE").as_deref() != Ok("0"))
-            .then(|| {
-                let exec = main_exec.unwrap_or("eboot.bin");
-                let exec = match overlay.as_ref().map(|o| o.meta.code_hash.as_str()) {
-                    Some(h) if !h.is_empty() => format!("{exec}+rp{h}"),
-                    _ => exec.to_string(),
-                };
-                vitaslop_native::compile_cache::CompileCache::new(dir, &exec)
-            });
-        let (sched, _stubs) = if smp {
-            println!(
-                "loaded: PARALLEL guest threads on {} worker(s) (VITASLOP_SMP) - not deterministic",
-                vitaslop_native::smp::worker_count()
-            );
-            ThreadedScheduler::from_linked_smp(&linked, env, QUANTUM_FUEL, cache.as_ref())
-        } else {
-            ThreadedScheduler::from_linked_with_cache(&linked, env, QUANTUM_FUEL, cache.as_ref())
-        }
-        .map_err(|e| format!("scheduler: {e:?}"))?;
+        // An old compile-cache directory beside a game is left
+        // alone and skipped by the file walkers.
+        let (sched, _stubs) =
+            ThreadedScheduler::from_linked_auto(&linked, env, QUANTUM_FUEL, smp)
+                .map_err(|e| format!("scheduler: {e:?}"))?;
         {
             let (live, peak) = vitaslop_platform::heap::live_peak_mb();
-            println!("loaded: RUST HEAP after transpile+instantiate - live {live} MB, TRANSPILE PEAK {peak} MB");
+            println!("loaded: RUST HEAP after scheduler - live {live} MB, BOOT PEAK {peak} MB");
         }
         // >>> NO DETERMINISM SIGNATURE unless something will read it. The fold hashes every
         // retired scene's vertices, indices and uniforms - 3.5 MB a frame on a race, MEASURED
-        // at 8.0% of a desktop frame - and this path never prints or compares one. The
-        // BROWSER has been gated since 2026-08-19e; the desktop was not, so `--headless`
-        // renders (the GPU oracle every render decision here is judged by) were paying it.
-        // `VITASLOP_SIGNATURE=1` asks for one back, the same spelling both other engines use.
+        // at 8.0% of a desktop frame - and this path never prints or compares one, so
+        // `--headless` renders (the GPU oracle every render decision here is judged by)
+        // were paying it. `VITASLOP_SIGNATURE=1` asks for one back.
         sched
             .host()
             .state
@@ -1512,7 +1477,7 @@ fn make_depth(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
 /// Headless self-check of the retail path (NO window): load `dir`, optionally drive a
 /// touch script through the shared input cell, and render the final scene via the
 /// native GPU renderer (the same `GxmRenderer`) to `<shot_dir>/desktop.png`. This
-/// exercises the whole load -> decrypt -> link -> transpile -> run -> input -> render
+/// exercises the whole load -> decrypt -> link -> run -> input -> render
 /// chain minus the winit window glue, so the desktop path is verifiable without a
 /// display.
 ///
@@ -2162,7 +2127,7 @@ pub fn headless_check(
     //
     // Armed AFTER the load, because the load is legitimately tens of seconds (13 s of build on
     // one title) and no display frame flips during it - a watchdog armed before it would fire
-    // on the transpiler every time. Everything from here on is supposed to be producing frames.
+    // on the load every time. Everything from here on is supposed to be producing frames.
     //
     // Said out loud either way: "the run is under a 120 s watchdog" and "the run is not" are
     // both things the reader of a log needs, and only one of them is visible from an absence.
@@ -2369,14 +2334,11 @@ pub fn headless_check(
         let f = guest.frames();
         // >>> WHAT THE RUST HEAP HOLDS, EVERY 250 FRAMES, ALWAYS.
         //
-        // The browser's own panel prints `memory_size(0)`, a page count that never falls, and on
-        // one title it read 68 MB for nine thousand frames and 3,412 MB thirty frames later -
-        // against wasm32's 4,096 MB ceiling. A page count cannot say what happened in those
-        // thirty frames. LIVE bytes can, because they come back down: a rise that falls is a
-        // working set and a rise that stays is a leak, and the PEAK beside it is what a wasm
-        // heap took pages for and can never return. This is the desktop reader of the same
-        // counters the panel now carries, so a residency A/B can be run here in a minute
-        // instead of on a phone. See `vitaslop_platform::heap`.
+        // A page count cannot say what happened in thirty frames. LIVE bytes can,
+        // because they come back down: a rise that falls is a working set and a rise
+        // that stays is a leak, and the PEAK beside it is what the heap took pages
+        // for. This is the desktop reader of the counters, so a residency A/B can be
+        // run here in a minute instead of on a phone. See `vitaslop_platform::heap`.
         //
         // Printed on a schedule AND on a JUMP: a 250-frame interval put two samples inside a
         // 100-frame render window and read 270 MB then 2,481 MB, which says a step happened
@@ -2387,8 +2349,7 @@ pub fn headless_check(
             // >>> AND WHICH FRAME RAISED THE RUN'S PEAK. A peak that stands 2 GB above the
             // largest LIVE figure ever printed is a WITHIN-FRAME transient, and a per-frame
             // live sample cannot see one at all: it is allocated and freed between two prints.
-            // On wasm32 a transient costs the device its address space permanently, so it is
-            // worth exactly as much as a leak.
+            // A transient that large is worth exactly as much attention as a leak.
             if peak > last_peak_mb {
                 println!(
                     "headless: frame {f} | RUST HEAP PEAK raised to {peak} MB (live here is {live} MB - the difference is a transient INSIDE this frame)"
@@ -2401,11 +2362,8 @@ pub fn headless_check(
                     "headless: frame {f} | RUST HEAP live {live} MB, peak {peak} MB{}",
                     if jumped { format!(" | JUMPED {} MB since frame {last_heap_frame}", live as i64 - last_heap_mb as i64) } else { String::new() },
                 );
-                // ...and WHAT is holding it, whenever the figure moved. The renderer's cache
-                // line is the browser panel's `RENDERER CACHES`, which the desktop never
-                // printed - so an unbounded cache could be found only from a device dump, on
-                // the one engine where a run costs a minute and the OS reports the process's
-                // working set.
+                // ...and WHAT is holding it, whenever the figure moved: the renderer's
+                // cache line, so an unbounded cache can be found from this log.
                 // >>> ON THE SCHEDULE TOO, NOT ONLY ON A HEAP JUMP. The caches this line prices
                 // are mostly GPU objects, which the RUST heap cannot see at all: the recompiler's
                 // texture VIEW cache was measured on the user's device holding 343 MB of GPU
@@ -2910,11 +2868,6 @@ pub fn headless_check(
     if let Some(line) = vitaslop_runtime::vita::video::movie_audio_report() {
         println!("headless: {line}");
     }
-    // The emitted work counter against wasmtime's own metering, over the same intervals.
-    // Both engines preempt on that counter and the game clock is billed from it, and
-    // nothing in a BROWSER run can say whether it agrees with a real engine - this is
-    // where that is checked. It reads a little under 1.00 by construction: wasmtime bills
-    // the counter's own operators, which the counter does not bill itself.
     // Code found at run time, totalled: the status line only prints at powers of two.
     let rt = guest.runtime_stats();
     if rt.entries > 0 {
@@ -2925,7 +2878,7 @@ pub fn headless_check(
     }
     if let Some((sw, wt, n)) = vitaslop_native::threaded::software_fuel_report() {
         println!(
-            "headless: software fuel {sw} vs wasmtime {wt} over {n} samples (ratio {:.2}x)",
+            "headless: software fuel {sw} vs engine metering {wt} over {n} samples (ratio {:.2}x)",
             sw as f64 / wt.max(1) as f64,
         );
     }
@@ -2967,7 +2920,7 @@ pub fn run(dir: PathBuf, save_dir: Option<PathBuf>, addons: Option<PathBuf>, rep
     if let Some(root) = save_dir.as_deref() {
         guest.persist_to(root, &dir)?;
     }
-    println!("loaded {} (decrypt + link + transpile {:.0} ms)", dir.display(), guest.build_ms);
+    println!("loaded {} (decrypt + link + build {:.0} ms)", dir.display(), guest.build_ms);
     println!("controls: the default keyboard map (see the shell's settings); a gamepad also works; Space pauses, Esc quits");
 
     let pause_on_blur = vitaslop_runtime::knobs::var("VITASLOP_PAUSE_ON_BLUR").map(|v| v.trim() != "0").unwrap_or(true);

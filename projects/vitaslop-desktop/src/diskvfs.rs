@@ -4,14 +4,12 @@
 //! `RetailGuest::new` used to read the whole extracted directory into memory and then hand the
 //! decrypted copy to the guest filesystem. MEASURED on one retail title (2.8 GB of extracted
 //! data): the process held **2,822 MB LIVE at frame 0** and peaked at **4,940 MB** during the
-//! load, every megabyte of it a data file the title had not asked for yet. The browser has never
-//! done this - `mount_dump_lazy` plus an OPFS backing is its product path, and the reason a
-//! gigabyte-plus title fits under wasm32's 4 GB ceiling at all. The desktop is the rig every
-//! render and perf decision in this project is measured on, so it was the one engine paying a
-//! cost the shipping one does not, and every desktop run was tens of seconds of I/O and
-//! gigabytes of footprint before its first frame.
+//! load, every megabyte of it a data file the title had not asked for yet. The desktop is the
+//! rig every render and perf decision in this project is measured on, so paying that cost
+//! made every desktop run tens of seconds of I/O and gigabytes of footprint before its
+//! first frame.
 //!
-//! This is the same mount with the disk in OPFS's place: [`DiskVfs`] answers the manifest and
+//! [`DiskVfs`] answers the manifest and
 //! module reads, [`DiskBacking`] serves the data files a read at a time out of file handles
 //! opened once.
 //!
