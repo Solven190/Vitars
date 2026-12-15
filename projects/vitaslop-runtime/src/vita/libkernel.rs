@@ -2090,6 +2090,7 @@ pub(super) fn clib_strtoll(ctx: &mut GuestCtx, _st: &mut VitaState) -> SvcOutcom
 }
 
 /// char *sceClibStrchr(const char *s, int ch)
+/// char *sce_paf_strchr(const char *s, int ch)
 /// The FIRST occurrence of `ch` in `s`, or NULL; the terminator is searchable.
 #[hostcall]
 pub(super) fn clib_strchr(ctx: &mut GuestCtx, s: Ptr, c: i32) -> Ptr {
@@ -5265,6 +5266,61 @@ mod paf_memchr_tests {
             "the length bounds the search"
         );
         assert_eq!(run(&mut b, 0x100, u32::from(b'a'), 0), 0, "zero length");
+        assert_eq!(b, before, "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod paf_strchr_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sce_paf_strchr`, dispatched by its raw NID: the published
+    /// declaration is the standard `strchr` shape, so it answers
+    /// the first occurrence of `ch` in the string, with `ch`
+    /// converted to a char, or NULL when it does not occur. The
+    /// terminating null is part of the string, so searching for
+    /// it finds the terminator. Guest memory is only read.
+    #[test]
+    fn paf_strchr_finds_the_first_occurrence_in_the_string() {
+        const STRCHR: u32 = 0x1A22_784C;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        b[0x100..0x106].copy_from_slice(b"abca\x00z");
+        b[0x200] = 0;
+        let before = b.clone();
+        let mut run = |b: &mut [u8], s: u32, ch: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = s;
+            regs[1] = ch;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, STRCHR, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{STRCHR:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        assert_eq!(run(&mut b, 0x100, u32::from(b'a')), 0x100, "first byte");
+        assert_eq!(
+            run(&mut b, 0x100, 0x100 + u32::from(b'b')),
+            0x101,
+            "ch converts to a char"
+        );
+        assert_eq!(run(&mut b, 0x100, 0), 0x104, "the terminator is found");
+        assert_eq!(
+            run(&mut b, 0x100, u32::from(b'z')),
+            0,
+            "past the terminator is not searched"
+        );
+        assert_eq!(run(&mut b, 0x100, u32::from(b'q')), 0, "absent byte");
+        assert_eq!(run(&mut b, 0x200, u32::from(b'a')), 0, "empty string");
+        assert_eq!(run(&mut b, 0x200, 0), 0x200, "empty string terminator");
         assert_eq!(b, before, "nothing is written");
     }
 }

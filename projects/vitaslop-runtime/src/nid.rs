@@ -2769,6 +2769,7 @@ pub mod audioenc {
 
 pub mod paf {
     pub const MEMCHR: u32 = 0x1D28_6681;
+    pub const STRCHR: u32 = 0x1A22_784C;
 }
 
 /// What [`name`] returns for a NID it does not know. A NID gets its name in the same
@@ -3079,6 +3080,7 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::CLIB_STRLCAT => "sceClibStrlcat",
         lk::CLIB_STRTOLL => "sceClibStrtoll",
         lk::CLIB_STRCHR => "sceClibStrchr",
+        paf::STRCHR => "sce_paf_strchr",
         lk::CLIB_STRSTR => "sceClibStrstr",
         lk::CLIB_MEMCHR => "sceClibMemchr",
         paf::MEMCHR => "sce_paf_memchr",
