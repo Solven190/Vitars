@@ -778,6 +778,24 @@ pub(super) fn lsdb_extended_memory_type(ctx: &mut GuestCtx, _st: &mut VitaState)
     ctx.regs[1] = 0;
 }
 
+/// int sceLsdbIsLiveAreaActivitySupported(
+///     const SceLsdbAppInfo *app_info)
+///
+/// The LiveArea activity support check (`psp2/lsdb.h` lines
+/// 1896-1906): it answers 1 only when `sceLsdbGetType` returns
+/// 1 and `sceLsdbGetLiveAreaActivityDisabled` returns 0, and 0
+/// otherwise. The type getter answers 0 in this runtime - it
+/// has no game_plugin interface, and a missing interface
+/// produces 0 (lines 1841-1850) - so the type is never 1 and
+/// the check answers 0 on every reachable call, reading and
+/// writing no guest memory. The disabled flag also answers 0
+/// here (ATTRIBUTE absent, lines 1875-1886), but the type
+/// alone already decides the published composition.
+#[hostcall]
+pub(super) fn lsdb_is_livearea_activity_supported(_st: &mut VitaState, _app_info: Ptr) -> i32 {
+    0
+}
+
 /// int sceAVConfigMuteOn(void)
 ///
 /// Turns mute on (`psp2/avconfig.h` lines 67-73): the published
@@ -6825,6 +6843,49 @@ mod lsdb_extended_memory_type_tests {
                 );
                 assert_eq!(regs[0], 0, "{getter:#010x} answers 0");
                 assert_eq!(regs[1], 0, "{getter:#010x} high word is 0");
+            }
+        }
+        assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod lsdb_livearea_activity_supported_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceLsdbIsLiveAreaActivitySupported`, dispatched by its raw
+    /// NID: the published header answers 1 only when
+    /// `sceLsdbGetType` returns 1 and
+    /// `sceLsdbGetLiveAreaActivityDisabled` returns 0, and 0
+    /// otherwise. In this runtime the type getter answers 0 (no
+    /// game_plugin interface) and the disabled flag answers 0
+    /// (ATTRIBUTE absent, no AppInfo producible), so the type is
+    /// never 1 and the check answers 0, whatever app_info pointer
+    /// it carries, writing nothing. The two component getters are
+    /// dispatched first so the composition inputs are pinned.
+    #[test]
+    fn livearea_activity_supported_answers_zero_without_appinfo() {
+        const SUPPORTED: u32 = 0xF432_5AD0;
+        const COMPONENTS: [u32; 2] = [0xDEC3_58E4, 0x85B7_A172];
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        for getter in COMPONENTS.into_iter().chain([SUPPORTED]) {
+            for app_info in [0x100u32, 0, 0xDEAD_BEEF] {
+                let mut regs = [0u32; REG_COUNT];
+                regs[0] = app_info;
+                regs[13] = 0x3F0;
+                let mut vfp = [0u32; VFP_ARG_COUNT];
+                let mut mem = SliceMemory(&mut b);
+                let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+                let out = super::super::dispatch(0, getter, &mut ctx, &mut st);
+                assert!(
+                    matches!(out, SvcOutcome::Continue),
+                    "{getter:#010x} must dispatch, not stop the run"
+                );
+                assert_eq!(regs[0], 0, "{getter:#010x} answers 0");
             }
         }
         assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");

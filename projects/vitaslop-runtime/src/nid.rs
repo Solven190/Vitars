@@ -1360,6 +1360,8 @@ pub mod services {
     pub const LSDB_GET_EXTENDED_MEMORY_MODE: u32 = 0x4315_3457;
     /// sceLsdbGetType: no game_plugin interface here, answers 0.
     pub const LSDB_GET_TYPE: u32 = 0xDEC3_58E4;
+    /// sceLsdbIsLiveAreaActivitySupported: type is never 1 here, answers 0.
+    pub const LSDB_IS_LIVEAREA_ACTIVITY_SUPPORTED: u32 = 0xF432_5AD0;
     /// sceAVConfigMuteOn: turns mute on, answers 0.
     pub const AVCONFIG_MUTE_ON: u32 = 0xA16F_1898;
     /// sceSblQafManagerIsAllowKernelDebugForUser: QA flag unset here, answers 0.
@@ -3664,6 +3666,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::LSDB_GET_BOOTABLE => "sceLsdbGetBootable",
         sv::LSDB_GET_EXTENDED_MEMORY_MODE => "sceLsdbGetExtendedMemoryMode",
         sv::LSDB_GET_TYPE => "sceLsdbGetType",
+        sv::LSDB_IS_LIVEAREA_ACTIVITY_SUPPORTED => "sceLsdbIsLiveAreaActivitySupported",
         sv::AVCONFIG_MUTE_ON => "sceAVConfigMuteOn",
         sv::SBL_QAF_IS_ALLOW_KERNEL_DEBUG_FOR_USER => "sceSblQafManagerIsAllowKernelDebugForUser",
         sv::SBL_QAF_IS_ALLOW_ALL_DEBUG_MENU_DISPLAY => "sceSblQafMgrIsAllowAllDebugMenuDisplay",
