@@ -2780,6 +2780,9 @@ fn dispatch_inner(
         // why the send REFUSES and the cancel succeeds.
         sv_nid::ADHOC_MATCHING_SEND_DATA => cont!(net::adhoc_matching_send_data(ctx, st)),
         sv_nid::ADHOC_MATCHING_CANCEL_TARGET => cont!(net::adhoc_matching_cancel_target(ctx, st)),
+        sv_nid::ADHOC_MATCHING_CANCEL_TARGET_WITH_OPT => {
+            cont!(net::adhoc_matching_cancel_target_with_opt(ctx, st))
+        }
         sv_nid::ADHOC_MATCHING_GET_MEMBERS => cont!(net::adhoc_matching_get_members(ctx, st)),
         sv_nid::ADHOC_MATCHING_SET_HELLO_OPT => cont!(net::adhoc_matching_set_hello_opt(ctx, st)),
         sv_nid::NET_CTL_GET_NAT_INFO => cont!(services::netctl::netctl_get_nat_info(ctx, st)),

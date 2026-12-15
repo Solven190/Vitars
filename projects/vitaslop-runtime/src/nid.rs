@@ -2188,6 +2188,7 @@ pub mod services {
     /// PEER. See the dispatch group and `vita::net` - the radio works and nobody is there.
     pub const ADHOC_MATCHING_TERM: u32 = 0x6E19_5CD1;
     pub const ADHOC_MATCHING_CANCEL_TARGET: u32 = 0x04FF_010C;
+    pub const ADHOC_MATCHING_CANCEL_TARGET_WITH_OPT: u32 = 0x54F6_534D;
     pub const ADHOC_MATCHING_SEND_DATA: u32 = 0x83C0_E435;
     /// The member list and the advertised "hello" payload. Registered with the rest of the
     /// family rather than left to hard-fail: their handlers exist for the same model
@@ -4905,6 +4906,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::NET_CTL_GET_NAT_INFO => "sceNetCtlGetNatInfo",
         sv::ADHOC_MATCHING_TERM => "sceNetAdhocMatchingTerm",
         sv::ADHOC_MATCHING_CANCEL_TARGET => "sceNetAdhocMatchingCancelTarget",
+        sv::ADHOC_MATCHING_CANCEL_TARGET_WITH_OPT => "sceNetAdhocMatchingCancelTargetWithOpt",
         sv::ADHOC_MATCHING_SEND_DATA => "sceNetAdhocMatchingSendData",
         sv::ADHOC_MATCHING_GET_MEMBERS => "sceNetAdhocMatchingGetMembers",
         sv::ADHOC_MATCHING_SET_HELLO_OPT => "sceNetAdhocMatchingSetHelloOpt",

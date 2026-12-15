@@ -1446,6 +1446,30 @@ pub(super) fn adhoc_matching_cancel_target(st: &mut VitaState, id: i32, _target:
     }
 }
 
+/// int sceNetAdhocMatchingCancelTargetWithOpt(int id, SceNetInAddr *target,
+///     int opt_len, char *opt)
+///
+/// Withdraw a pairing request, carrying an option payload for the peer. The
+/// payload changes nothing here: no peer has ever appeared on the context, so
+/// no request is outstanding and the payload goes nowhere, like the hello
+/// payload [`adhoc_matching_set_hello_opt`] accepts. The answer is therefore
+/// the plain cancel's - success on a live context, the published invalid-id
+/// error on one that does not exist.
+#[hostcall]
+pub(super) fn adhoc_matching_cancel_target_with_opt(
+    st: &mut VitaState,
+    id: i32,
+    _target: Ptr,
+    _opt_len: i32,
+    _opt: Ptr,
+) -> i32 {
+    if st.adhoc_matching_live(id) {
+        0
+    } else {
+        SCE_NET_ADHOC_MATCHING_ERROR_INVALID_ID
+    }
+}
+
 /// int sceNetAdhocMatchingGetMembers(int id, unsigned int *members_count,
 ///     struct SceNetAdhocMatchingMember *members)
 ///
@@ -1509,6 +1533,104 @@ pub(super) fn adhoc_matching_select_target(
         SCE_NET_ADHOC_MATCHING_ERROR_UNKNOWN_TARGET
     } else {
         SCE_NET_ADHOC_MATCHING_ERROR_INVALID_ID
+    }
+}
+
+#[cfg(test)]
+mod adhoc_matching_cancel_target_with_opt_tests {
+    use super::*;
+    use crate::host_calls::{SliceMemory, VFP_ARG_COUNT};
+    use crate::world::DeterministicWorld;
+    use crate::REG_COUNT;
+
+    /// `sceNetAdhocMatchingCancelTargetWithOpt`, dispatched by its raw
+    /// NID: the cancel twin of `sceNetAdhocMatchingCancelTarget` with an
+    /// option payload for the peer. No peer has ever appeared here, so
+    /// no pairing request is outstanding and the payload goes nowhere,
+    /// like the hello payload: a live context answers 0 whatever target
+    /// and option it is handed, writing no guest memory, and an id that
+    /// names no live context is refused with the published invalid-id
+    /// error.
+    #[test]
+    fn cancel_target_with_opt_succeeds_live_and_refuses_unknown_ids() {
+        const CANCEL_WITH_OPT: u32 = 0x54F6_534D;
+        const INIT: u32 = 0x8E0E_0EAE;
+        const CREATE: u32 = 0x7BAD_7EA2;
+        const DELETE: u32 = 0x7BCD_D889;
+        const INVALID_ID: u32 = 0x8041_3107;
+        assert_eq!(
+            crate::nid::name(CANCEL_WITH_OPT),
+            "sceNetAdhocMatchingCancelTargetWithOpt"
+        );
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        let call = |st: &mut VitaState, b: &mut Vec<u8>, nid: u32, args: &[u32]| -> u32 {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..args.len()].copy_from_slice(args);
+            regs[13] = 0x300;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        // No context exists yet, so every id is unknown.
+        assert_eq!(
+            call(&mut st, &mut b, CANCEL_WITH_OPT, &[1, 0x100, 4, 0x110]),
+            INVALID_ID
+        );
+        assert_eq!(call(&mut st, &mut b, INIT, &[0x1000, 0x200]), 0);
+        let id = call(&mut st, &mut b, CREATE, &[1, 4, 0, 0]);
+        assert!(id > 0 && id < 0x8000_0000, "a live context id, got {id:#x}");
+        // A live context: the cancel succeeds with a payload, with no
+        // payload, and repeated, because nothing is outstanding.
+        assert_eq!(
+            call(&mut st, &mut b, CANCEL_WITH_OPT, &[id, 0x100, 4, 0x110]),
+            0
+        );
+        assert_eq!(call(&mut st, &mut b, CANCEL_WITH_OPT, &[id, 0, 0, 0]), 0);
+        assert_eq!(
+            call(
+                &mut st,
+                &mut b,
+                CANCEL_WITH_OPT,
+                &[id, 0xDEAD_BEEF, u32::MAX, 0xDEAD_BEEF]
+            ),
+            0
+        );
+        assert_eq!(
+            call(&mut st, &mut b, CANCEL_WITH_OPT, &[id, 0x100, 4, 0x110]),
+            0
+        );
+        // Unknown, zero and negative ids are refused.
+        assert_eq!(
+            call(&mut st, &mut b, CANCEL_WITH_OPT, &[999, 0x100, 4, 0x110]),
+            INVALID_ID
+        );
+        assert_eq!(
+            call(&mut st, &mut b, CANCEL_WITH_OPT, &[0, 0x100, 4, 0x110]),
+            INVALID_ID
+        );
+        assert_eq!(
+            call(
+                &mut st,
+                &mut b,
+                CANCEL_WITH_OPT,
+                &[u32::MAX, 0x100, 4, 0x110]
+            ),
+            INVALID_ID
+        );
+        // After deletion the id names nothing again.
+        assert_eq!(call(&mut st, &mut b, DELETE, &[id]), 0);
+        assert_eq!(
+            call(&mut st, &mut b, CANCEL_WITH_OPT, &[id, 0x100, 4, 0x110]),
+            INVALID_ID
+        );
+        assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
     }
 }
 
