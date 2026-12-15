@@ -2644,6 +2644,8 @@ pub mod audio {
     pub const OUT_GET_CONFIG: u32 = 0x9C8E_DAEA;
     /// `sceAudioOutSetAdoptMode`: new-port adoption behaviour.
     pub const OUT_SET_ADOPT_MODE: u32 = 0xDCC9_0EDB;
+    /// `sceAudioOutSetEffectType`: BGM equalizer preset selection.
+    pub const OUT_SET_EFFECT_TYPE: u32 = 0xB41F_ACCE;
 }
 
 /// SceVideodec / SceAvcdec (library `0x163C3727`) and SceCodecEngine (`0x469AB062`):
@@ -2872,6 +2874,7 @@ pub fn name(func_nid: u32) -> &'static str {
         au::OUT_GET_ADOPT => "sceAudioOutGetAdopt",
         au::OUT_GET_CONFIG => "sceAudioOutGetConfig",
         au::OUT_SET_ADOPT_MODE => "sceAudioOutSetAdoptMode",
+        au::OUT_SET_EFFECT_TYPE => "sceAudioOutSetEffectType",
         g::INITIALIZE => "sceGxmInitialize",
         g::VSH_INITIALIZE => "sceGxmVshInitialize",
         g::TERMINATE => "sceGxmTerminate",

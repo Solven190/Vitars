@@ -61,6 +61,11 @@ pub struct AudioState {
     /// `sceAudioOutSetAdoptMode`: false is automatic adoption of newly
     /// opened BGM and voice-profile ports (the default), true is manual.
     adopt_manual: bool,
+    /// `sceAudioOutSetEffectType`: the BGM equalizer preset the title last
+    /// selected (OFF 0 through UNIQUE 4), kept so the selection is the
+    /// title's own state. The preset gains are not applied to the BGM
+    /// audio path yet.
+    bgm_effect_type: i32,
     /// Open `sceAudioIn` (microphone) ports; see [`AudioInPort`].
     in_ports: Vec<AudioInPort>,
     next_in_port: i32,
@@ -462,11 +467,29 @@ pub(super) fn out_set_adopt_mode(_ctx: &mut GuestCtx, st: &mut VitaState, mode: 
     0
 }
 
+/// int sceAudioOutSetEffectType(SceAudioOutEffectType effect_type)
+///
+/// Select the BGM seven-band graphic-equalizer preset for this process:
+/// OFF (0) through UNIQUE (4) are the published presets, and a value
+/// outside them is `SCE_AUDIO_OUT_ERROR_INVALID_FX_TYPE`, leaving the
+/// stored preset alone. The selection is kept on the audio state; the
+/// preset gains are not applied to the BGM audio path yet.
+#[hostcall]
+pub(super) fn out_set_effect_type(_ctx: &mut GuestCtx, st: &mut VitaState, effect_type: i32) -> i32 {
+    if (0..=4).contains(&effect_type) {
+        st.audio_state.bgm_effect_type = effect_type;
+        0
+    } else {
+        SCE_AUDIO_OUT_ERROR_INVALID_FX_TYPE
+    }
+}
+
 /// `SCE_AUDIO_OUT_ERROR_NOT_OPENED` / `_INVALID_PORT` (`psp2/audioout.h`).
 const SCE_AUDIO_OUT_ERROR_NOT_OPENED: i32 = 0x8026_0001u32 as i32;
 const SCE_AUDIO_OUT_ERROR_INVALID_PORT: i32 = 0x8026_0003u32 as i32;
 const SCE_AUDIO_OUT_ERROR_INVALID_CONF_TYPE: i32 = 0x8026_000Cu32 as i32;
 const SCE_AUDIO_OUT_ERROR_INVALID_PORT_TYPE: i32 = 0x8026_000Au32 as i32;
+const SCE_AUDIO_OUT_ERROR_INVALID_FX_TYPE: i32 = 0x8026_000Bu32 as i32;
 
 /// int sceAudioOutGetRestSample(int port)
 ///
@@ -1351,5 +1374,36 @@ mod get_config_tests {
         // No defined channel selected: nothing changes.
         assert_eq!(set_volume(&mut st, port, 0x4, [0, 0]), 0);
         assert_eq!(st.audio_state.ports[0].gain, [0.5, 0.25], "no channel");
+    }
+
+    /// `sceAudioOutSetEffectType`, dispatched by its raw NID: every
+    /// published BGM equalizer preset (OFF 0 through UNIQUE 4) is
+    /// accepted and stored, and a preset outside the enum is refused
+    /// with `INVALID_FX_TYPE` and leaves the stored preset alone.
+    #[test]
+    fn set_effect_type_refuses_a_preset_outside_the_enum() {
+        const SET_EFFECT_TYPE: u32 = 0xB41F_ACCE;
+        let invalid = 0x8026_000Bu32 as i32;
+        let mut st = VitaState::new(0, 64, Box::new(DeterministicWorld::default()));
+        assert_eq!(st.audio_state.bgm_effect_type, 0, "OFF until set");
+        for preset in 0..=4 {
+            assert_eq!(
+                run(&mut st, SET_EFFECT_TYPE, [preset, 0, 0, 0]),
+                0,
+                "preset {preset}"
+            );
+            assert_eq!(st.audio_state.bgm_effect_type, preset);
+        }
+        for preset in [5, -1, i32::MAX] {
+            assert_eq!(
+                run(&mut st, SET_EFFECT_TYPE, [preset, 0, 0, 0]),
+                invalid,
+                "preset {preset}"
+            );
+            assert_eq!(
+                st.audio_state.bgm_effect_type, 4,
+                "refused preset {preset} changes nothing"
+            );
+        }
     }
 }

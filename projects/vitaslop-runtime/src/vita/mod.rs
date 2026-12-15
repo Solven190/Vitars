@@ -2409,6 +2409,7 @@ fn dispatch_inner(
         audio_nid::OUT_GET_REST_SAMPLE => cont!(audio::out_get_rest_sample(ctx, st)),
         audio_nid::OUT_GET_CONFIG => cont!(audio::out_get_config(ctx, st)),
         audio_nid::OUT_SET_ADOPT_MODE => cont!(audio::out_set_adopt_mode(ctx, st)),
+        audio_nid::OUT_SET_EFFECT_TYPE => cont!(audio::out_set_effect_type(ctx, st)),
 
         // --- pvf: font library --------------------------------------------------
         pvf_nid::NEW_LIB => cont!(pvf::new_lib(ctx, st)),
