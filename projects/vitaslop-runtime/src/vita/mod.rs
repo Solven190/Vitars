@@ -1030,18 +1030,20 @@ fn dispatch_inner(
         | lk_nid::CLIB_MEMMOVE
         | lk_nid::CLIB_MEMCPY_SAFE
         | lk_nid::MEMCPY_SYSMEM
-        | lk_nid::MEMMOVE_SYSMEM => {
+        | lk_nid::MEMMOVE_SYSMEM
+        | paf_nid::MEMCPY
+        | paf_nid::MEMMOVE => {
             cont!(libkernel::clib_memcpy(ctx, st))
         }
         lk_nid::STACK_CHK_FAIL | lk_nid::LIBSSP_STACK_CHK_FAIL => {
             libkernel::stack_chk_fail(ctx, st)
         }
-        lk_nid::CLIB_MEMSET | lk_nid::MEMSET_SYSMEM => {
+        lk_nid::CLIB_MEMSET | lk_nid::MEMSET_SYSMEM | paf_nid::MEMSET => {
             cont!(libkernel::clib_memset(ctx, st))
         }
         dmac_nid::MEMCPY => cont!(libkernel::dmac_memcpy(ctx, st)),
         dmac_nid::MEMSET => cont!(libkernel::dmac_memset(ctx, st)),
-        lk_nid::CLIB_MEMCMP | lk_nid::MEMCMP_SYSMEM => {
+        lk_nid::CLIB_MEMCMP | lk_nid::MEMCMP_SYSMEM | paf_nid::MEMCMP => {
             cont!(libkernel::clib_memcmp(ctx, st))
         }
         lk_nid::CLIB_STRNLEN => cont!(libkernel::clib_strnlen(ctx, st)),

@@ -2935,6 +2935,10 @@ pub mod audioenc {
 
 pub mod paf {
     pub const MEMCHR: u32 = 0x1D28_6681;
+    pub const MEMCPY: u32 = 0x2C5B_6F9C;
+    pub const MEMMOVE: u32 = 0x0156_6828;
+    pub const MEMSET: u32 = 0xE148_AF94;
+    pub const MEMCMP: u32 = 0x79DF_A2A2;
     pub const STRCHR: u32 = 0x1A22_784C;
     pub const STRRCHR: u32 = 0xFA2C_892F;
     pub const STRCMP: u32 = 0x5CD0_8A47;
@@ -3255,6 +3259,10 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::MEMSET_SYSMEM => "memset",
         lk::CLIB_MEMCMP => "sceClibMemcmp",
         lk::MEMCMP_SYSMEM => "memcmp",
+        paf::MEMCPY => "sce_paf_memcpy",
+        paf::MEMMOVE => "sce_paf_memmove",
+        paf::MEMSET => "sce_paf_memset",
+        paf::MEMCMP => "sce_paf_memcmp",
         lk::CLIB_STRNLEN => "sceClibStrnlen",
         lk::STRLEN_SYSMEM => "strlen",
         lk::STRNLEN_SYSMEM => "strnlen",
