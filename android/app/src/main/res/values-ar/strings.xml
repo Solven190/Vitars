@@ -73,7 +73,6 @@
     <string name="hud_vertical">عمودي</string>
     <string name="show_fps_desc">يعرض مؤشر الأداء أثناء اللعب</string>
     <string name="scaling_restart_note">يطبق عند إعادة تشغيل اللعبة</string>
-    <string name="frame_time">الإطار</string>
     <string name="display">العرض</string>
     <string name="overlay">التراكب</string>
     <string name="import_package">حزمة</string>

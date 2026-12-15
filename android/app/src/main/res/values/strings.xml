@@ -73,7 +73,6 @@
     <string name="hud_vertical">Vertical</string>
     <string name="show_fps_desc">Shows the performance overlay while playing</string>
     <string name="scaling_restart_note">Applies when the game restarts</string>
-    <string name="frame_time">Frame</string>
     <string name="display">Display</string>
     <string name="overlay">Overlay</string>
     <string name="import_package">Package</string>

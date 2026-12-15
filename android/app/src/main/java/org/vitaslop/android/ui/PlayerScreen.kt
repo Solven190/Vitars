@@ -73,6 +73,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -1288,8 +1289,7 @@ private fun PerformanceOverlay(fps: Int, frameTimeMs: Int, layout: String) {
                     Text("$fps", fontSize = 11.sp, fontWeight = FontWeight.Medium)
                 }
                 Row(modifier = Modifier.width(180.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(stringResource(R.string.frame_time), fontSize = 11.sp, color = scheme.onSurface.copy(alpha = 0.7f))
-                    Text(if (frameTimeMs > 0) "$frameTimeMs ms" else "-", fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    Text(if (frameTimeMs > 0) "$frameTimeMs ms" else "-", fontSize = 11.sp, fontWeight = FontWeight.Medium, textAlign = TextAlign.End, modifier = Modifier.weight(1f))
                 }
             }
         } else {
@@ -1305,7 +1305,6 @@ private fun PerformanceOverlay(fps: Int, frameTimeMs: Int, layout: String) {
                     Text(stringResource(R.string.fps), fontSize = 10.sp, color = scheme.onSurface.copy(alpha = 0.7f), modifier = Modifier.padding(start = 2.dp))
                 }
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(stringResource(R.string.frame_time), fontSize = 9.sp, color = scheme.onSurface.copy(alpha = 0.7f))
                     Text(if (frameTimeMs > 0) "$frameTimeMs ms" else "-", fontSize = 11.sp, fontWeight = FontWeight.Medium)
                 }
             }

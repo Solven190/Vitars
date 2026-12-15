@@ -26,7 +26,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -72,10 +71,10 @@ object VitaButtons {
 }
 
 // Layout at scale 1.0, landscape, distances from the nearest screen edge:
-// L/R pills 100x40 at top 8, side 14. D-pad and face clusters 144x144 at
-// bottom 148, side 14, buttons 48, in the lower thumb arc. Sticks 124 at
-// bottom 16, side 162, inward and below the clusters. PS 42 at top centre.
-// Select/Start pills 68x32 at bottom 14, centred between the sticks.
+// L/R pills 116x44 at top 10, side 16. D-pad and face clusters 156x156 at
+// bottom 150, side 18, buttons 52. Sticks 128 at bottom 14, side 32, so
+// each stick centre aligns exactly under its cluster centre. PS 44 at
+// bottom centre above Select/Start pills 72x34 at bottom 14.
 @Composable
 fun TouchPad(
     settingsScale: Float,
@@ -91,8 +90,8 @@ fun TouchPad(
     val config = LocalConfiguration.current
     val s = minOf(
         settingsScale,
-        (config.screenHeightDp - 8f) / 348f,
-        config.screenWidthDp / 712f
+        (config.screenHeightDp - 8f) / 372f,
+        config.screenWidthDp / 640f
     ).coerceAtLeast(0.3f)
     val accent = MaterialTheme.colorScheme.primary
     val haptics = LocalHapticFeedback.current
@@ -136,7 +135,6 @@ fun TouchPad(
         Box(
             modifier = mod
                 .size((width * s).dp, (height * s).dp)
-                .shadow((4 * s).dp, shape, clip = false)
                 .clip(shape)
                 .background(glassBrush(accent, down))
                 .border((1.2f * s).dp, glassBorder(accent, down), shape)
@@ -169,12 +167,12 @@ fun TouchPad(
         glyphs: Array<FaceGlyph?> = arrayOf(null, null, null, null),
         mod: Modifier = Modifier
     ) {
-        val clusterPx = with(LocalDensity.current) { (144 * s).dp.toPx() }
+        val clusterPx = with(LocalDensity.current) { (156 * s).dp.toPx() }
         val active = remember { mutableMapOf<Int, Int>() }
         val mask = topBit or leftBit or rightBit or bottomBit
         Box(
             modifier = mod
-                .size((144 * s).dp)
+                .size((156 * s).dp)
                 .pointerInput(clusterPx, mask) {
                     awaitPointerEventScope {
                         while (true) {
@@ -210,20 +208,18 @@ fun TouchPad(
                 Box(
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .size((48 * s).dp, (144 * s).dp)
-                        .shadow((4 * s).dp, RoundedCornerShape((12 * s).dp), clip = false)
-                        .clip(RoundedCornerShape((12 * s).dp))
+                        .size((52 * s).dp, (156 * s).dp)
+                        .clip(RoundedCornerShape((14 * s).dp))
                         .background(glassBrush(accent, false))
-                        .border((1.2f * s).dp, glassBorder(accent, false), RoundedCornerShape((12 * s).dp))
+                        .border((1.2f * s).dp, glassBorder(accent, false), RoundedCornerShape((14 * s).dp))
                 )
                 Box(
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .size((144 * s).dp, (48 * s).dp)
-                        .shadow((4 * s).dp, RoundedCornerShape((12 * s).dp), clip = false)
-                        .clip(RoundedCornerShape((12 * s).dp))
+                        .size((156 * s).dp, (52 * s).dp)
+                        .clip(RoundedCornerShape((14 * s).dp))
                         .background(glassBrush(accent, false))
-                        .border((1.2f * s).dp, glassBorder(accent, false), RoundedCornerShape((12 * s).dp))
+                        .border((1.2f * s).dp, glassBorder(accent, false), RoundedCornerShape((14 * s).dp))
                 )
             }
             diamondArm(topLabel, topBit, crossShape, s, pressed, accent, Modifier.align(Alignment.TopCenter), glyphs[0])
@@ -234,9 +230,9 @@ fun TouchPad(
                 Box(
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .size((18 * s).dp)
+                        .size((20 * s).dp)
                         .clip(CircleShape)
-                        .background(accent.copy(alpha = 0.35f))
+                        .background(Color.White.copy(alpha = 0.18f))
                 )
             }
         }
@@ -246,35 +242,34 @@ fun TouchPad(
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
     Box(modifier = modifier.fillMaxSize()) {
         // Shoulders.
-        pressable("L", VitaButtons.L, 100f, 40f, 20f, 17f,
-            Modifier.align(Alignment.TopStart).padding(start = (14 * s).dp, top = (8 * s).dp))
-        pressable("R", VitaButtons.R, 100f, 40f, 20f, 17f,
-            Modifier.align(Alignment.TopEnd).padding(end = (14 * s).dp, top = (8 * s).dp))
+        pressable("L", VitaButtons.L, 116f, 44f, 22f, 17f,
+            Modifier.align(Alignment.TopStart).padding(start = (16 * s).dp, top = (10 * s).dp))
+        pressable("R", VitaButtons.R, 116f, 44f, 22f, 17f,
+            Modifier.align(Alignment.TopEnd).padding(end = (16 * s).dp, top = (10 * s).dp))
 
         // D-pad left, face buttons right, low in the thumb arc.
         diamond("▲", VitaButtons.UP, "◀", VitaButtons.LEFT, "▶", VitaButtons.RIGHT, "▼", VitaButtons.DOWN,
             crossShape = true,
-            mod = Modifier.align(Alignment.BottomStart).padding(start = (14 * s).dp, bottom = (148 * s).dp))
+            mod = Modifier.align(Alignment.BottomStart).padding(start = (18 * s).dp, bottom = (150 * s).dp))
         diamond("", VitaButtons.TRIANGLE, "", VitaButtons.SQUARE, "", VitaButtons.CIRCLE, "", VitaButtons.CROSS,
             crossShape = false,
             glyphs = arrayOf(FaceGlyph.Triangle, FaceGlyph.Square, FaceGlyph.Circle, FaceGlyph.Cross),
-            mod = Modifier.align(Alignment.BottomEnd).padding(end = (14 * s).dp, bottom = (148 * s).dp))
+            mod = Modifier.align(Alignment.BottomEnd).padding(end = (18 * s).dp, bottom = (150 * s).dp))
 
-        // Sticks, inward and below the clusters.
+        // Sticks, centred under the clusters.
         StickView(label = "L", deadzone = deadzone, scale = s, accent = accent,
             onMove = { x, y -> lx = x; ly = y; push() },
-            modifier = Modifier.align(Alignment.BottomStart).padding(start = (162 * s).dp, bottom = (16 * s).dp))
+            modifier = Modifier.align(Alignment.BottomStart).padding(start = (32 * s).dp, bottom = (14 * s).dp))
         StickView(label = "R", deadzone = deadzone, scale = s, accent = accent,
             onMove = { x, y -> rx = x; ry = y; push() },
-            modifier = Modifier.align(Alignment.BottomEnd).padding(end = (162 * s).dp, bottom = (16 * s).dp))
+            modifier = Modifier.align(Alignment.BottomEnd).padding(end = (32 * s).dp, bottom = (14 * s).dp))
 
         // PS button opens the game menu.
         Box(
             modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = (8 * s).dp)
-                .size((42 * s).dp)
-                .shadow((4 * s).dp, CircleShape, clip = false)
+                .align(Alignment.BottomCenter)
+                .padding(bottom = (58 * s).dp)
+                .size((44 * s).dp)
                 .clip(CircleShape)
                 .background(glassBrush(accent, false))
                 .border((1.2f * s).dp, accent.copy(alpha = 0.65f), CircleShape)
@@ -287,24 +282,23 @@ fun TouchPad(
                 },
             contentAlignment = Alignment.Center
         ) {
-            Text("PS", color = accent, fontSize = (13 * s).sp, fontWeight = FontWeight.Bold)
+            Text("PS", color = Color.White, fontSize = (13 * s).sp, fontWeight = FontWeight.Bold)
         }
 
         // Select and Start, centred at the bottom.
         Row(
             modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = (14 * s).dp)
         ) {
-            pressable("Select", VitaButtons.SELECT, 68f, 32f, 16f, 11f)
-            Box(modifier = Modifier.size((12 * s).dp))
-            pressable("Start", VitaButtons.START, 68f, 32f, 16f, 11f)
+            pressable("Select", VitaButtons.SELECT, 72f, 34f, 17f, 11f)
+            Box(modifier = Modifier.size((14 * s).dp))
+            pressable("Start", VitaButtons.START, 72f, 34f, 17f, 11f)
         }
         if (rearTouch) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = (58 * s).dp)
+                    .padding(top = (62 * s).dp)
                     .size((76 * s).dp, (32 * s).dp)
-                    .shadow((4 * s).dp, RoundedCornerShape((16 * s).dp), clip = false)
                     .clip(RoundedCornerShape((16 * s).dp))
                     .background(glassBrush(accent, false))
                     .border((1.2f * s).dp, glassBorder(accent, false), RoundedCornerShape((16 * s).dp))
@@ -333,9 +327,8 @@ private fun diamondArm(
     val down = pressed and bit != 0
     Box(
         modifier = mod
-            .size((48 * s).dp)
-            .then(if (crossShape) Modifier else Modifier.shadow((4 * s).dp, CircleShape, clip = false))
-            .clip(if (crossShape) RoundedCornerShape((12 * s).dp) else CircleShape)
+            .size((52 * s).dp)
+            .clip(if (crossShape) RoundedCornerShape((14 * s).dp) else CircleShape)
             .then(
                 if (crossShape) {
                     Modifier.background(accent.copy(alpha = if (down) 0.45f else 0f))
@@ -347,9 +340,9 @@ private fun diamondArm(
         contentAlignment = Alignment.Center
     ) {
         if (glyph != null) {
-            FaceGlyphView(glyph, s, down, accent)
+            FaceGlyphView(glyph, s)
         } else {
-            Text(label, color = if (down) accent else Color.White, fontSize = (19 * s).sp, fontWeight = FontWeight.Bold)
+            Text(label, color = Color.White.copy(alpha = 0.92f), fontSize = (19 * s).sp, fontWeight = FontWeight.Bold)
         }
     }
 }
@@ -357,10 +350,10 @@ private fun diamondArm(
 // Glass fill: light sheen over dark tint, accent tint while pressed.
 private fun glassBrush(accent: Color, down: Boolean): Brush =
     if (down) {
-        Brush.verticalGradient(listOf(accent.copy(alpha = 0.75f), accent.copy(alpha = 0.45f)))
+        Brush.verticalGradient(listOf(accent.copy(alpha = 0.60f), accent.copy(alpha = 0.40f)))
     } else {
         Brush.verticalGradient(
-            listOf(Color.White.copy(alpha = 0.20f), Color.Black.copy(alpha = 0.30f))
+            listOf(Color.White.copy(alpha = 0.10f), Color.Black.copy(alpha = 0.38f))
         )
     }
 
@@ -370,20 +363,20 @@ private fun glassBorder(accent: Color, down: Boolean): Brush =
         Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.9f), accent.copy(alpha = 0.9f)))
     } else {
         Brush.verticalGradient(
-            listOf(Color.White.copy(alpha = 0.55f), Color.White.copy(alpha = 0.16f))
+            listOf(Color.White.copy(alpha = 0.38f), Color.White.copy(alpha = 0.20f))
         )
     }
 
 // Face button symbols, drawn as vector outlines on one shared grid:
-// shared optical size centred in the 48dp button, 2.4dp stroke,
+// shared optical size centred in the 52dp button, 2.4dp stroke,
 // round caps and joins, all scaled by the pad scale.
 private enum class FaceGlyph { Triangle, Circle, Cross, Square }
 
 @Composable
-private fun FaceGlyphView(glyph: FaceGlyph, s: Float, down: Boolean, accent: Color) {
-    val color = if (down) Color.White else accent.copy(alpha = 0.95f)
-    Canvas(modifier = Modifier.size((48 * s).dp)) {
-        val u = size.minDimension / 48f
+private fun FaceGlyphView(glyph: FaceGlyph, s: Float) {
+    val color = Color.White.copy(alpha = 0.92f)
+    Canvas(modifier = Modifier.size((52 * s).dp)) {
+        val u = size.minDimension / 52f
         val stroke = Stroke(width = 2.4f * u, cap = StrokeCap.Round, join = StrokeJoin.Round)
         val cx = size.width / 2f
         val cy = size.height / 2f
@@ -451,12 +444,11 @@ fun StickView(label: String, deadzone: Float, scale: Float, accent: Color, onMov
     }
     Box(
         modifier = modifier
-            .size((124 * scale).dp)
-            .shadow((4 * scale).dp, CircleShape, clip = false)
+            .size((128 * scale).dp)
             .clip(CircleShape)
             .background(
                 Brush.verticalGradient(
-                    listOf(Color.White.copy(alpha = 0.12f), Color.Black.copy(alpha = 0.26f))
+                    listOf(Color.White.copy(alpha = 0.08f), Color.Black.copy(alpha = 0.30f))
                 )
             )
             .border((1.2f * scale).dp, glassBorder(accent, false), CircleShape)
@@ -496,13 +488,12 @@ fun StickView(label: String, deadzone: Float, scale: Float, accent: Color, onMov
     ) {
         Box(
             modifier = Modifier
-                .size((56 * scale).dp)
+                .size((58 * scale).dp)
                 .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
-                .shadow((6 * scale).dp, CircleShape, clip = false)
                 .clip(CircleShape)
                 .background(
                     Brush.verticalGradient(
-                        listOf(Color.White.copy(alpha = 0.28f), Color.Black.copy(alpha = 0.42f))
+                        listOf(Color.White.copy(alpha = 0.20f), Color.Black.copy(alpha = 0.40f))
                     )
                 )
                 .border(
