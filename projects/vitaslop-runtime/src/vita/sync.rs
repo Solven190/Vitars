@@ -1618,21 +1618,21 @@ pub(super) fn stop_timer(_ctx: &mut GuestCtx, st: &mut VitaState, id: i32) -> i3
 
 /// int sceKernelGetTimerTime(SceUID timerId, SceUInt64 *time)
 ///
-/// The count in microseconds. The pointer is optional in the sense that a title may
-/// pass null and take the value from the return, which is why the write is guarded.
+/// The count in microseconds. The output pointer must be non-NULL, as
+/// the published header states; a null one is refused, as in
+/// [`get_timer_event_remaining_time`].
 #[hostcall]
 pub(super) fn get_timer_time(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, out: Ptr) -> i32 {
     // One expression, no early return: a `#[hostcall]` body cannot return early - the
     // macro wraps it and the `return` would leave through the wrapper's `()`.
-    match st.timer_time_us(id) {
-        Some(us) => {
-            if out.addr() != 0 {
-                ctx.write_u32(out.addr(), us as u32);
-                ctx.write_u32(out.addr() + 4, (us >> 32) as u32);
-            }
+    match (out.addr(), st.timer_time_us(id)) {
+        (0, Some(_)) => SCE_KERNEL_ERROR_ILLEGAL_ADDR as i32,
+        (addr, Some(us)) => {
+            ctx.write_u32(addr, us as u32);
+            ctx.write_u32(addr + 4, (us >> 32) as u32);
             0
         }
-        None => timer_not_found(st, id, "sceKernelGetTimerTime"),
+        (_, None) => timer_not_found(st, id, "sceKernelGetTimerTime"),
     }
 }
 
@@ -4012,6 +4012,53 @@ mod timer_info_tests {
         assert_eq!(wide(r), 0, "a deleted timer is unknown again");
         let r = call(&mut st, 0x273B_4A4D, [timer as u32, 0, 1, 0]);
         assert_eq!(r[0], SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID);
+    }
+
+    #[test]
+    fn get_timer_time_requires_a_non_null_output() {
+        // `sceKernelGetTimerTime(timer_id, timer_time)`, dispatched by
+        // raw NID: the published header makes the output pointer
+        // non-NULL, so a null one is refused instead of succeeding.
+        const GET_TIMER_TIME: u32 = 0x381D_C300;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let timer = st.create_timer("t", 0);
+        assert_eq!(st.timer_set_time_us(timer, 7_000), Some(0));
+        let mut bytes = vec![0xA5u8; 0x4000];
+        let run = |st: &mut VitaState, bytes: &mut [u8], id: u32, out: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            (regs[0], regs[1]) = (id, out);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert!(matches!(
+                super::super::dispatch(0, GET_TIMER_TIME, &mut ctx, st),
+                SvcOutcome::Continue
+            ));
+            regs[0]
+        };
+        assert_eq!(run(&mut st, &mut bytes, timer as u32, INFO), 0);
+        assert_eq!(
+            u64::from_le_bytes(bytes[INFO as usize..INFO as usize + 8].try_into().unwrap()),
+            7_000
+        );
+        assert_eq!(
+            run(&mut st, &mut bytes, timer as u32, 0),
+            SCE_KERNEL_ERROR_ILLEGAL_ADDR,
+            "null output refused"
+        );
+        bytes[INFO as usize..INFO as usize + 8].fill(0xA5);
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x7777, INFO),
+            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID
+        );
+        assert!(bytes[INFO as usize..INFO as usize + 8]
+            .iter()
+            .all(|&x| x == 0xA5));
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x7777, 0),
+            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID,
+            "unknown id wins over the null output"
+        );
     }
 }
 
