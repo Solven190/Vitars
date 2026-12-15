@@ -1324,6 +1324,8 @@ pub mod services {
     pub const ERROR_HISTORY_UPDATE_SEQUENCE_INFO: u32 = 0x6FBE_4BDC;
     /// _sceErrorHistoryClearError: clearing the empty history here.
     pub const ERROR_HISTORY_CLEAR_ERROR: u32 = 0xC88F_479E;
+    /// _sceErrorHistorySetDefaultFormat: records the default network status here.
+    pub const ERROR_HISTORY_SET_DEFAULT_FORMAT: u32 = 0xB94D_AA2F;
     /// sceLsdbClose: closing the shared AppDB connection, already closed here.
     pub const LSDB_CLOSE: u32 = 0x8A28_8259;
     /// sceLsdbIconLayoutClose: icon-layout close at open count zero here.
@@ -3662,6 +3664,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::ERROR_HISTORY_GET_ERROR => "_sceErrorHistoryGetError",
         sv::ERROR_HISTORY_UPDATE_SEQUENCE_INFO => "_sceErrorHistoryUpdateSequenceInfo",
         sv::ERROR_HISTORY_CLEAR_ERROR => "_sceErrorHistoryClearError",
+        sv::ERROR_HISTORY_SET_DEFAULT_FORMAT => "_sceErrorHistorySetDefaultFormat",
         sv::LSDB_CLOSE => "sceLsdbClose",
         sv::LSDB_ICON_LAYOUT_CLOSE => "sceLsdbIconLayoutClose",
         sv::LSDB_PARSE_VERSION => "sceLsdbParseVersion",

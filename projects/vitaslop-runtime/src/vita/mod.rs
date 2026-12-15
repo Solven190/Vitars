@@ -3251,6 +3251,9 @@ fn dispatch_inner(
         sv_nid::ERROR_HISTORY_CLEAR_ERROR => {
             cont!(libkernel::error_history_clear_error(ctx, st))
         }
+        sv_nid::ERROR_HISTORY_SET_DEFAULT_FORMAT => {
+            cont!(libkernel::error_history_set_default_format(ctx, st))
+        }
         sv_nid::LSDB_CLOSE => cont!(libkernel::lsdb_close(ctx, st)),
         sv_nid::LSDB_ICON_LAYOUT_CLOSE => {
             cont!(libkernel::lsdb_icon_layout_close(ctx, st))

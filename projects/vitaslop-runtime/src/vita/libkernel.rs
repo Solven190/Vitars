@@ -550,6 +550,32 @@ pub(super) fn error_history_clear_error(_st: &mut VitaState, zero: i32) -> i32 {
     if zero == 0 { 0 } else { 0x8001_0016u32 as i32 }
 }
 
+/// int _sceErrorHistorySetDefaultFormat(
+///     const SceErrorDefaultFormat *format)
+///
+/// Install the default network status for error-history entries
+/// posted later (`psp2/error.h` lines 124-134): the record is
+/// the published eight-byte layout, an unvalidated
+/// `network_status` word then an `enable` word that must be
+/// exactly 1, and FW 3.60 answers 0x80010016 for a NULL record
+/// or any other enable value and 0 on success, with no call to
+/// disable the default once enabled. The status is recorded in
+/// the runtime state for the posting path that consumes it,
+/// and nothing is written in guest memory.
+#[hostcall]
+pub(super) fn error_history_set_default_format(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    format: Ptr,
+) -> i32 {
+    if format.is_null() || ctx.read_u32(format.addr().wrapping_add(4)) != 1 {
+        0x8001_0016u32 as i32
+    } else {
+        st.error_history_default_network_status = Some(ctx.read_u32(format.addr()) as i32);
+        0
+    }
+}
+
 /// int sceLsdbClose(void)
 ///
 /// Close the process's shared AppDB connection and release its model
@@ -7133,5 +7159,64 @@ mod lsdb_compat_mode_tests {
             assert_eq!(regs[0], 1, "{CALL:#010x} answers the unspecified mode");
         }
         assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod error_history_default_format_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `_sceErrorHistorySetDefaultFormat`, dispatched by its raw
+    /// NID: the published header answers 0x80010016 for a NULL
+    /// record or an enable value other than 1, and 0 on success,
+    /// recording the unvalidated network status as the default
+    /// for entries posted later. Nothing is written.
+    #[test]
+    fn error_history_default_format_records_network_status() {
+        const CALL: u32 = 0xB94D_AA2F;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        let call = |st: &mut VitaState, b: &mut [u8], format: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = format;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, CALL, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{CALL:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        assert_eq!(st.error_history_default_network_status, None);
+        assert_eq!(call(&mut st, &mut b, 0), 0x8001_0016, "NULL record");
+        for enable in [0i32, 2, -1] {
+            b[0x100..0x104].copy_from_slice(&5i32.to_le_bytes());
+            b[0x104..0x108].copy_from_slice(&enable.to_le_bytes());
+            assert_eq!(
+                call(&mut st, &mut b, 0x100),
+                0x8001_0016,
+                "enable {enable} is refused"
+            );
+            assert_eq!(st.error_history_default_network_status, None);
+        }
+        b[0x100..0x104].copy_from_slice(&5i32.to_le_bytes());
+        b[0x104..0x108].copy_from_slice(&1i32.to_le_bytes());
+        assert_eq!(call(&mut st, &mut b, 0x100), 0, "enable 1 succeeds");
+        assert_eq!(st.error_history_default_network_status, Some(5));
+        b[0x100..0x104].copy_from_slice(&(-7i32).to_le_bytes());
+        b[0x104..0x108].copy_from_slice(&0i32.to_le_bytes());
+        assert_eq!(
+            call(&mut st, &mut b, 0x100),
+            0x8001_0016,
+            "no call disables the default"
+        );
+        assert_eq!(st.error_history_default_network_status, Some(5));
+        assert!(b[0x108..].iter().all(|&x| x == 0xEE), "nothing is written");
     }
 }

@@ -119,6 +119,7 @@ impl VitaState {
             dbg_min_log_level: None,
             lsdb_content_rating_callback: 0,
             avconfig_mute_on: false,
+            error_history_default_network_status: None,
             faults: crate::fault::FaultLog::new(),
             world,
             audio: Box::new(crate::audio::NullSink::default()),

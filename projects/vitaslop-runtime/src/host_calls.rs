@@ -1134,6 +1134,10 @@ pub struct VitaState {
     /// SceAVConfig: whether `sceAVConfigMuteOn` has turned mute on
     /// for this process.
     pub(crate) avconfig_mute_on: bool,
+    /// SceError: the default network status installed with
+    /// `_sceErrorHistorySetDefaultFormat`, `None` until a title
+    /// installs one; FW 3.60 provides no call to disable it.
+    pub(crate) error_history_default_network_status: Option<i32>,
     /// Faults this run recorded, oldest first (capped) - see [`crate::fault::FaultLog`].
     /// The abort handler, the scheduler's trap record and later handler-side faults
     /// all write here; the run-end summary reads it back.
