@@ -1128,6 +1128,9 @@ pub struct VitaState {
     /// setter keeps the logging handler's current output-everything behaviour;
     /// once set, lines below it are not output.
     pub(crate) dbg_min_log_level: Option<i32>,
+    /// SceLsdb: the content-rating callback the title installed with
+    /// `sceLsdbSetContentRatingCallback`, 0 until it installs one.
+    pub(crate) lsdb_content_rating_callback: u32,
     /// Faults this run recorded, oldest first (capped) - see [`crate::fault::FaultLog`].
     /// The abort handler, the scheduler's trap record and later handler-side faults
     /// all write here; the run-end summary reads it back.

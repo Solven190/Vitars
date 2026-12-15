@@ -704,6 +704,23 @@ pub(super) fn lsdb_get_config_int64_from_database(ctx: &mut GuestCtx, st: &mut V
     lsdb_query_get_config_int64(ctx, st);
 }
 
+/// SceLsdbContentRatingCallback
+/// sceLsdbSetContentRatingCallback(
+///     SceLsdbContentRatingCallback callback)
+///
+/// Install the callback used when obtaining content-rating
+/// information. The published header says the supplied callback is
+/// stored process-wide and is also returned, and that the previous
+/// callback is not returned. The callback address is recorded in
+/// the runtime state for the rating query that consumes it, the
+/// supplied value comes back unchanged, and nothing is read or
+/// written in guest memory.
+#[hostcall]
+pub(super) fn lsdb_set_content_rating_callback(st: &mut VitaState, callback: u32) -> u32 {
+    st.lsdb_content_rating_callback = callback;
+    callback
+}
+
 /// int sceCompatIsPocketStationTitle(void)
 ///
 /// Check whether the current title is a PocketStation game. The
@@ -6467,5 +6484,54 @@ mod lsdb_app_database_end_tests {
         assert_eq!(run(&mut b, END, 0), 0, "null wrapper end");
         assert_eq!(run(&mut b, END2, 0), 0, "null wrapper end2");
         assert_eq!(b, before, "null calls write nothing");
+    }
+}
+
+#[cfg(test)]
+mod lsdb_set_content_rating_callback_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceLsdbSetContentRatingCallback`, dispatched by its raw NID:
+    /// the published header stores the supplied callback process-wide
+    /// and returns it, never the previous callback, and writes
+    /// nothing to guest memory.
+    #[test]
+    fn content_rating_callback_is_stored_and_returned() {
+        const SET: u32 = 0xAADC_DCFC;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        let run = |b: &mut [u8], st: &mut VitaState, callback: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = callback;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, SET, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{SET:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        assert_eq!(st.lsdb_content_rating_callback, 0, "none installed yet");
+        assert_eq!(
+            run(&mut b, &mut st, 0x1001),
+            0x1001,
+            "supplied callback returned"
+        );
+        assert_eq!(st.lsdb_content_rating_callback, 0x1001, "and stored");
+        assert_eq!(
+            run(&mut b, &mut st, 0x2001),
+            0x2001,
+            "previous callback is not returned"
+        );
+        assert_eq!(st.lsdb_content_rating_callback, 0x2001, "replaced");
+        assert_eq!(run(&mut b, &mut st, 0), 0, "null callback returned");
+        assert_eq!(st.lsdb_content_rating_callback, 0, "null is stored");
+        assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
     }
 }
