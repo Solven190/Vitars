@@ -344,6 +344,22 @@ pub(super) fn is_ps_vita_tv(_st: &mut VitaState) -> u32 {
     0
 }
 
+/// int sceKernelCheckModelCapability(int capability_index)
+///
+/// FW 3.60 accepts only indices 7 and 10, index 10 identifying the
+/// Teleport-client model, and answers 1 for a present capability, 0 for an
+/// absent one and `SCE_KERNEL_ERROR_INVALID_ARGUMENT` for an unsupported
+/// index. The modelled handheld (see [`get_model`]) is not a Teleport
+/// client, and index 7's purpose is unknown with no caller in the FW 3.60
+/// dumps, so both accepted indices answer absent here.
+#[hostcall]
+pub(super) fn check_model_capability(_st: &mut VitaState, capability_index: i32) -> i32 {
+    match capability_index {
+        7 | 10 => 0,
+        _ => 0x8002_0005u32 as i32,
+    }
+}
+
 /// `SCE_KERNEL_ERROR_BLOCK_ERROR`: the address is in no memory block.
 const SCE_KERNEL_ERROR_BLOCK_ERROR: i32 = 0x8002_D082u32 as i32;
 /// `SCE_KERNEL_ERROR_ILLEGAL_ADDR`: the out-pointer is null.
@@ -460,5 +476,46 @@ mod tests {
             st.gpo, 0x5A5A_5A5A,
             "the GPO register is not the LED handler"
         );
+    }
+
+    /// `sceKernelCheckModelCapability`, dispatched by its
+    /// raw NID: FW 3.60 accepts only indices 7 and 10,
+    /// index 10 identifying the Teleport-client model,
+    /// and answers 1 for a present capability, 0 for an
+    /// absent one and the invalid-argument error for an
+    /// unsupported index. The modelled handheld is
+    /// neither, so both accepted indices answer absent
+    /// and every other index is refused, writing nothing.
+    #[test]
+    fn check_model_capability_answers_absent_for_accepted_indices() {
+        const CHECK: u32 = 0x0144_FBD9;
+        assert_eq!(crate::nid::name(CHECK), "sceKernelCheckModelCapability");
+        let mut st = VitaState::new(0, REGION, Box::new(DeterministicWorld::default()));
+        let mut bytes = vec![0xAAu8; 0x100];
+        let before = bytes.clone();
+        let mut run = |bytes: &mut [u8], index: i32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = index as u32;
+            regs[13] = 0xF0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, CHECK, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, crate::SvcOutcome::Continue),
+                "must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut bytes, 7), 0, "index 7 absent");
+        assert_eq!(run(&mut bytes, 10), 0, "not a Teleport client");
+        for index in [-1, 0, 1, 6, 8, 9, 11, 31, 32, 100] {
+            assert_eq!(
+                run(&mut bytes, index),
+                0x8002_0005u32 as i32,
+                "index {index} unsupported"
+            );
+        }
+        assert_eq!(bytes, before, "guest memory untouched");
     }
 }

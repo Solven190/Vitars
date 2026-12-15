@@ -459,6 +459,7 @@ pub mod sysmem {
     /// ...and describe that block (base, size, cacheability, access, type).
     pub const GET_MEM_BLOCK_INFO_BY_ADDR: u32 = 0x4010_AD65;
     pub const GET_MEM_BLOCK_INFO_BY_RANGE: u32 = 0x006F_3DB4;
+    pub const CHECK_MODEL_CAPABILITY: u32 = 0x0144_FBD9;
     pub const GET_MODEL: u32 = 0xD0D4_F729;
     pub const GET_MODEL_FOR_CDIALOG: u32 = 0xA2CB_322F;
     pub const IS_PS_VITA_TV: u32 = 0x1453_A5E5;
@@ -4749,6 +4750,7 @@ pub fn name(func_nid: u32) -> &'static str {
         s::SET_GPO => "sceKernelSetGPO",
         s::DEBUG_LED_INVOKE_HANDLE0 => "sceDebugLedInvokeHandle0",
         s::DEBUG_LED_INVOKE_HANDLE1 => "sceDebugLedInvokeHandle1",
+        s::CHECK_MODEL_CAPABILITY => "sceKernelCheckModelCapability",
         lk::GET_THREAD_INFO => "sceKernelGetThreadInfo",
         lk::GET_SEMA_INFO => "sceKernelGetSemaInfo",
         lk::GET_MUTEX_INFO => "sceKernelGetMutexInfo",

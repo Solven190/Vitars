@@ -2335,6 +2335,7 @@ fn dispatch_inner(
         sm_nid::GET_MEM_BLOCK_INFO_BY_RANGE => cont!(sysmem::get_mem_block_info_by_range(ctx, st)),
         sm_nid::GET_MODEL | sm_nid::GET_MODEL_FOR_CDIALOG => cont!(sysmem::get_model(ctx, st)),
         sm_nid::IS_PS_VITA_TV => cont!(sysmem::is_ps_vita_tv(ctx, st)),
+        sm_nid::CHECK_MODEL_CAPABILITY => cont!(sysmem::check_model_capability(ctx, st)),
         sm_nid::GET_CPU_ID => cont!(libkernel::get_cpu_id(ctx, st)),
         sm_nid::GET_FREE_MEMORY_SIZE => cont!(sysmem::get_free_memory_size(ctx, st)),
         sm_nid::ALLOC_MEM_BLOCK_FOR_VM => cont!(sysmem::alloc_mem_block_for_vm(ctx, st)),
