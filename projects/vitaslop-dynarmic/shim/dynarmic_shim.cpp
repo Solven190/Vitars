@@ -498,9 +498,16 @@ struct Shim {
         conf.global_monitor = &monitor.inner;
         conf.arch_version = Dynarmic::A32::ArchVersion::v7;
         conf.unsafe_optimizations = false;
+        // Temporary A/B diagnostic (remove after the abort cause is
+        // named): no safe IR/block-linking/RSB optimizations and no
+        // hint hook, so PLD and friends execute as in-block NOPs
+        // exactly as in the old engine. If the abort moves or
+        // vanishes, the fault is in this class; if it is identical,
+        // the class is excluded in one run.
+        conf.optimizations = Dynarmic::no_optimizations;
         conf.always_little_endian = true;
         conf.enable_cycle_counting = true;
-        conf.hook_hint_instructions = true;
+        conf.hook_hint_instructions = false;
         conf.hook_isb = true;
         // Precise data faults over speed in the experiment: check
         // the halt flag after every data access.

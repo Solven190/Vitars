@@ -305,6 +305,82 @@ impl DiagExcl {
     }
 }
 
+/// Temporary A/B diagnostic (remove after the abort cause is
+/// named): redirect destinations actually taken, folded by
+/// (stub, target, thumb) with first/last sequence and count.
+/// Bounded; overflow is counted.
+const DIAG_REDIRECTS_CAP: usize = 128;
+
+#[derive(Default)]
+struct DiagRedirects {
+    entries: Vec<(u32, u32, bool, u64, u64, u64)>, // stub, target, thumb, first, last, count
+    seq: u64,
+    overflow: u64,
+    last_hit: Option<usize>,
+}
+
+impl DiagRedirects {
+    fn note(&mut self, stub: u32, target: u32, thumb: bool) {
+        self.seq += 1;
+        let seq = self.seq;
+        let hit = self
+            .last_hit
+            .filter(|&i| {
+                self.entries
+                    .get(i)
+                    .is_some_and(|e| e.0 == stub && e.1 == target && e.2 == thumb)
+            })
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .position(|e| e.0 == stub && e.1 == target && e.2 == thumb)
+            });
+        if let Some(i) = hit {
+            self.last_hit = Some(i);
+            self.entries[i].4 = seq;
+            self.entries[i].5 += 1;
+            return;
+        }
+        if self.entries.len() >= DIAG_REDIRECTS_CAP {
+            self.overflow += 1;
+            self.last_hit = None;
+            return;
+        }
+        self.last_hit = Some(self.entries.len());
+        self.entries.push((stub, target, thumb, seq, seq, 1));
+    }
+
+    fn summary(&self) -> String {
+        let mut out = format!(
+            "DIAG ab_config hint_hook=off safe_optimizations=off redirects_taken={} distinct_capped={} overflow={} cap={}",
+            self.seq,
+            self.entries.len(),
+            self.overflow,
+            DIAG_REDIRECTS_CAP
+        );
+        for &(stub, target, thumb, first, last, count) in &self.entries {
+            out.push_str(&format!(
+                "\nDIAG redirect stub={stub:#010x} -> target={target:#010x} thumb={thumb} seq={first}..{last} x{count}"
+            ));
+        }
+        out
+    }
+}
+
+/// Temporary A/B diagnostic state dump: CPSR/FPSCR and every
+/// VFP/NEON lane, which the host-call seam (regs + s0..s15) cannot
+/// see at an abort.
+fn diag_cpu_state(state: &CpuState) -> String {
+    let mut out = format!(
+        "DIAG cpu cpsr={:#010x} fpscr={:#010x} tp={:#010x}\nDIAG neon",
+        state.cpsr, state.fpscr, state.tpidruro
+    );
+    for (i, v) in state.ext_regs.iter().enumerate() {
+        out.push_str(&format!(" s{i}={v:#010x}"));
+    }
+    out
+}
+
 struct Shared<H> {
     host: Arc<Mutex<H>>,
     mem: Mutex<Vec<u8>>,
@@ -330,6 +406,8 @@ struct Shared<H> {
     diag_exits: [AtomicU64; 24],
     /// Temporary diagnostic store-exclusive counters.
     diag_excl: DiagExcl,
+    /// Temporary A/B diagnostic redirect destinations.
+    diag_redirects: Mutex<DiagRedirects>,
 }
 
 impl<H> Shared<H> {
@@ -838,6 +916,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 first_exit_logged: AtomicBool::new(false),
                 diag_exits: std::array::from_fn(|_| AtomicU64::new(0)),
                 diag_excl: DiagExcl::new(),
+                diag_redirects: Mutex::new(DiagRedirects::default()),
             }),
         })
     }
@@ -1504,6 +1583,11 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     // spans the jump, so a redirect cycle preempts.
                     let (_, stub) = self.svc_trap(imm).expect("guard classified");
                     let (target, thumb) = shared.redirects[&stub];
+                    shared
+                        .diag_redirects
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .note(stub, target, thumb);
                     let state = self.backend.as_mut().expect("backend present").state_mut();
                     state.regs[15] = target;
                     state.cpsr &= !CPSR_IT_MASK;
@@ -1539,10 +1623,16 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                             state.tpidruro,
                             backend.ticks_used_total()
                         ) + &format!(
-                            "\nDIAG exits: {}\n{}\n{}",
+                            "\nDIAG exits: {}\n{}\n{}\n{}\n{}",
                             shared.diag_exit_summary(),
                             shared.diag_excl.summary(),
-                            backend.cp15_diag_summary()
+                            backend.cp15_diag_summary(),
+                            shared
+                                .diag_redirects
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .summary(),
+                            diag_cpu_state(state)
                         ),
                     ));
                 }
@@ -1608,12 +1698,21 @@ impl<H: ImportDispatch> DynarmicThread<H> {
             SvcOutcome::Fatal(msg) => {
                 self.finished = true;
                 let diag = format!(
-                    "DIAG exits: {}\n{}\n{}",
+                    "DIAG exits: {}\n{}\n{}\n{}\n{}",
                     self.shared.diag_exit_summary(),
                     self.shared.diag_excl.summary(),
                     self.backend
                         .as_ref()
                         .map(|backend| backend.cp15_diag_summary())
+                        .unwrap_or_default(),
+                    self.shared
+                        .diag_redirects
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .summary(),
+                    self.backend
+                        .as_ref()
+                        .map(|backend| diag_cpu_state(backend.state()))
                         .unwrap_or_default()
                 );
                 // Chunked for logcat truncation, as in the abort report.
@@ -1730,6 +1829,36 @@ mod coherence_tests {
         assert!(!summary.contains("addr=0x00001000"), "{summary}");
         assert!(summary.contains("addr=0x00003098"), "{summary}");
         assert!(summary.contains("exp=0x1 got=0x5 val=0x2"), "{summary}");
+    }
+
+    #[test]
+    fn diag_redirects_fold_and_cap() {
+        let mut diag = DiagRedirects::default();
+        for _ in 0..3 {
+            diag.note(0x1000, 0x2000, true);
+        }
+        diag.note(0x1000, 0x2000, false);
+        for i in 0..(DIAG_REDIRECTS_CAP + 5) {
+            diag.note(0x3000 + i as u32 * 4, 0x4000, true);
+        }
+        let summary = diag.summary();
+        assert!(
+            summary.contains("hint_hook=off safe_optimizations=off"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("stub=0x00001000 -> target=0x00002000 thumb=true seq=1..3 x3"),
+            "{summary}"
+        );
+        assert_eq!(diag.entries.len(), DIAG_REDIRECTS_CAP);
+        assert!(diag.overflow > 0);
+        let mut state = CpuState::default();
+        state.cpsr = 0x6000_0030;
+        state.fpscr = 0x0040_0000;
+        state.ext_regs[63] = 0xDEAD_BEEF;
+        let dump = diag_cpu_state(&state);
+        assert!(dump.contains("cpsr=0x60000030 fpscr=0x00400000"), "{dump}");
+        assert!(dump.contains("s63=0xdeadbeef"), "{dump}");
     }
 
     #[test]

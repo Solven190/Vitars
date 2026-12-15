@@ -1040,6 +1040,14 @@ pub struct Capture {
     diag_last_error: Option<usize>,
     pub diag_outcomes: [u64; 8],
     pub diag_seq: u64,
+    /// Temporary A/B diagnostic: every distinct serviced call site
+    /// (library, function, return address) since boot, folded with
+    /// first/last arguments and return. The recent ring is all one
+    /// loop at an abort; this names the non-loop calls before it.
+    /// Bounded; overflow is counted.
+    pub diag_distinct_calls: Vec<DiagCall>,
+    pub diag_distinct_overflow: u64,
+    diag_last_distinct: Option<usize>,
     /// Bytes the guest wrote to the debug console (sceClibPrintf and friends), in
     /// order. This is the blob-free "it printed" signal for the hello corpus: the
     /// Vita has no framebuffer console for these, so the host is the sink. Also fed
@@ -1143,10 +1151,18 @@ pub struct DiagError {
     pub count: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiagCall {
+    pub first: CallRecord,
+    pub last: CallRecord,
+    pub count: u64,
+}
+
 /// Upper bound on retained [`CallRecord`]s; the oldest half drops at
 /// the cap, like the NID trace.
 pub const LAST_CALLS_CAP: usize = 512;
 pub const DIAG_ERRORS_CAP: usize = 192;
+pub const DIAG_DISTINCT_CALLS_CAP: usize = 256;
 
 /// The FNV-1a offset basis, the seed of the determinism signature fold.
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1913,6 +1929,42 @@ impl Capture {
         }
     }
 
+    fn note_diag_distinct_call(&mut self, record: CallRecord) {
+        let hit = self
+            .diag_last_distinct
+            .filter(|&i| {
+                self.diag_distinct_calls.get(i).is_some_and(|e| {
+                    e.first.library_nid == record.library_nid
+                        && e.first.func_nid == record.func_nid
+                        && e.first.lr == record.lr
+                })
+            })
+            .or_else(|| {
+                self.diag_distinct_calls.iter().position(|e| {
+                    e.first.library_nid == record.library_nid
+                        && e.first.func_nid == record.func_nid
+                        && e.first.lr == record.lr
+                })
+            });
+        if let Some(i) = hit {
+            self.diag_last_distinct = Some(i);
+            self.diag_distinct_calls[i].count += 1;
+            self.diag_distinct_calls[i].last = record;
+            return;
+        }
+        if self.diag_distinct_calls.len() >= DIAG_DISTINCT_CALLS_CAP {
+            self.diag_distinct_overflow += 1;
+            self.diag_last_distinct = None;
+            return;
+        }
+        self.diag_last_distinct = Some(self.diag_distinct_calls.len());
+        self.diag_distinct_calls.push(DiagCall {
+            first: record,
+            last: record,
+            count: 1,
+        });
+    }
+
     fn note_diag_error(&mut self, record: CallRecord) {
         let Some(ret) = record.ret else { return };
         let alloc_like = ret == 0
@@ -1981,6 +2033,7 @@ impl Capture {
             None
         };
         if let Some(record) = done {
+            self.note_diag_distinct_call(record);
             self.note_diag_error(record);
         }
     }
@@ -2004,6 +2057,7 @@ impl Capture {
             None
         };
         if let Some(record) = done {
+            self.note_diag_distinct_call(record);
             self.note_diag_error(record);
         }
     }
@@ -2077,8 +2131,32 @@ mod display_frame_tests {
         capture.record_last_call(1, 0x6000, 0x40, 0, [0; 4], 0);
         capture.finish_last_call(0x6000, 0x40, 0x81b4_001c);
         assert_eq!(capture.diag_errors.len(), DIAG_ERRORS_CAP);
-        assert!(capture.diag_errors.iter().all(|e| e.first.func_nid != 0x6000));
+        assert!(
+            capture
+                .diag_errors
+                .iter()
+                .all(|e| e.first.func_nid != 0x6000)
+        );
         assert!(capture.diag_error_overflow > 0);
+        // Distinct call sites fold by (library, function, lr) with
+        // first/last retained, and stay bounded with overflow.
+        let mut capture = Capture::default();
+        for i in 0..3u32 {
+            capture.record_last_call(1, 0x7777, 0x40, 0, [i; 4], 0x8100_0011);
+            capture.finish_last_call(0x7777, 0x40, i);
+        }
+        capture.record_last_call(1, 0x7777, 0x40, 0, [9; 4], 0x8100_0021);
+        capture.finish_last_call(0x7777, 0x40, 9);
+        assert_eq!(capture.diag_distinct_calls.len(), 2);
+        assert_eq!(capture.diag_distinct_calls[0].count, 3);
+        assert_eq!(capture.diag_distinct_calls[0].first.args, [0; 4]);
+        assert_eq!(capture.diag_distinct_calls[0].last.ret, Some(2));
+        for i in 0..(DIAG_DISTINCT_CALLS_CAP + 5) {
+            capture.record_last_call(1, 0x8000 + i as u32, 0x40, 0, [0; 4], 0x8100_0031);
+            capture.finish_last_call(0x8000 + i as u32, 0x40, 0);
+        }
+        assert_eq!(capture.diag_distinct_calls.len(), DIAG_DISTINCT_CALLS_CAP);
+        assert!(capture.diag_distinct_overflow > 0);
     }
 
     #[test]

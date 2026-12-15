@@ -189,9 +189,40 @@ pub(super) fn call_abort_handler(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcO
                 r.args[0], r.args[1], r.args[2], r.args[3], r.lr, r.ret.unwrap_or(0)));
         }
     }
+    // Temporary A/B diagnostic: distinct call sites since boot.
+    // Non-loop sites (the calls before the abort loop) print in
+    // full with first/last args and returns; loop sites are named
+    // with their count only, so the report stays bounded.
+    message.push_str(&format!(
+        "\nDIAG distinct_calls={} overflow={} cap={}",
+        st.capture.diag_distinct_calls.len(),
+        st.capture.diag_distinct_overflow,
+        crate::capture::DIAG_DISTINCT_CALLS_CAP
+    ));
+    for e in st.capture.diag_distinct_calls.iter() {
+        let r = &e.first;
+        if e.count < 10 {
+            message.push_str(&format!(
+                "\n  DIAG call seq={}..{} x{} frame={} t{:#x} {} lib={:#010x} nid={:#010x} lr={:#010x} first_args={:#010x},{:#010x},{:#010x},{:#010x} -> {:#010x} last_args={:#010x},{:#010x},{:#010x},{:#010x} -> {:#010x}",
+                r.seq, e.last.seq, e.count, r.frame, r.thid, crate::nid::name(r.func_nid),
+                r.library_nid, r.func_nid, r.lr,
+                r.args[0], r.args[1], r.args[2], r.args[3], r.ret.unwrap_or(0),
+                e.last.args[0], e.last.args[1], e.last.args[2], e.last.args[3],
+                e.last.ret.unwrap_or(0)));
+        } else {
+            message.push_str(&format!(
+                "\n  DIAG loop_call seq={}..{} x{} {} lib={:#010x} nid={:#010x} lr={:#010x} last_args={:#010x},{:#010x},{:#010x},{:#010x} -> {:#010x}",
+                r.seq, e.last.seq, e.count, crate::nid::name(r.func_nid),
+                r.library_nid, r.func_nid, r.lr,
+                e.last.args[0], e.last.args[1], e.last.args[2], e.last.args[3],
+                e.last.ret.unwrap_or(0)));
+        }
+    }
     message.push_str(&format!("\nDIAG prior faults:\n{}", st.faults.summary()));
     for (lib, func, name) in st.capture.unimplemented.iter().take(32) {
-        message.push_str(&format!("\nDIAG called unimplemented lib={lib:#010x} nid={func:#010x} {name}"));
+        message.push_str(&format!(
+            "\nDIAG called unimplemented lib={lib:#010x} nid={func:#010x} {name}"
+        ));
     }
     message.push_str(&format!("\nDIAG {}", st.diag_state_summary()));
     message.push_str(&format!(
@@ -210,6 +241,55 @@ pub(super) fn call_abort_handler(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcO
             .collect::<Vec<_>>()
             .join(" ")
     ));
+    // Temporary A/B diagnostic: bounded windows over the decisive
+    // structures - the pointer arguments and returns of the last
+    // calls (mutex work areas, TLS slots, table pointers) and the
+    // register file. At most 16 windows of 16 words, mapped only.
+    {
+        let mut candidates: Vec<(String, u32)> = Vec::new();
+        let calls = &st.capture.last_calls;
+        let end = calls.len().saturating_sub(1);
+        for record in calls[end.saturating_sub(10)..end].iter().rev() {
+            for (i, &arg) in record.args.iter().enumerate() {
+                candidates.push((format!("{} arg{i}", crate::nid::name(record.func_nid)), arg));
+            }
+            if let Some(ret) = record.ret {
+                candidates.push((format!("{} ret", crate::nid::name(record.func_nid)), ret));
+            }
+        }
+        for (i, &v) in ctx.regs.iter().enumerate() {
+            candidates.push((format!("r{i}"), v));
+        }
+        let mut seen: Vec<u32> = Vec::new();
+        let mut windows = 0usize;
+        for (label, addr) in candidates {
+            if windows >= 16 {
+                break;
+            }
+            let addr = addr & !3;
+            if addr == 0 || seen.contains(&addr) || !ctx.maps_range(addr, 64) {
+                continue;
+            }
+            seen.push(addr);
+            windows += 1;
+            message.push_str(&format!(
+                "\nDIAG mem {label} @{addr:#010x}: {}",
+                (0..16)
+                    .map(|i| format!("{:#010x}", ctx.read_u32(addr + i * 4)))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
+        }
+        message.push_str(&format!(
+            "\nDIAG vfp s0..s15: {}",
+            ctx.vfp
+                .iter()
+                .enumerate()
+                .map(|(i, v)| format!("s{i}={v:#010x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ));
+    }
     // Dispatch records each call before its handler runs, so the ring tail is the
     // abort call itself: drop it, then list the calls that decided the abort with
     // the arguments the guest passed and the value each handler returned. A name
