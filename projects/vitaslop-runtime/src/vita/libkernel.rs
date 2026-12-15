@@ -2123,6 +2123,7 @@ pub(super) fn clib_memcpy(ctx: &mut GuestCtx, dst: Ptr, src: Ptr, len: u32) -> P
 }
 
 /// void *sceClibMemset(void *dst, int ch, SceSize len)
+/// void *memset(void *dst, int ch, unsigned int len) (SceSysmem)
 #[hostcall]
 pub(super) fn clib_memset(ctx: &mut GuestCtx, dst: Ptr, ch: i32, len: u32) -> Ptr {
     let fill = vec![ch as u8; len as usize];
@@ -2192,6 +2193,7 @@ fn mem_compare(a: &[u8], b: &[u8]) -> i32 {
 }
 
 /// int sceClibMemcmp(const void *a, const void *b, SceSize len)
+/// int memcmp(const void *s1, const void *s2, unsigned int len) (SceSysmem)
 ///
 /// Expression-bodied (no early `return`): `#[hostcall]` inlines the body into a
 /// `()` wrapper, so a `return` would escape the wrapper, not this handler.
@@ -7981,5 +7983,79 @@ mod sysmem_memcpy_tests {
         assert_eq!(&b[0x180..0x189], b"abcdefef\xEE", "as if through a temporary");
         assert_eq!(run(&mut b, MEMMOVE, [0x180, 0x180, 8]), 0x180, "self move");
         assert_eq!(&b[0x180..0x188], b"abcdefef", "self move keeps bytes");
+    }
+}
+
+#[cfg(test)]
+mod sysmem_memset_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// The SceSysmem plain `memset` and `memcmp` exports,
+    /// dispatched by their raw NIDs: `memset` fills exactly
+    /// the given number of bytes with the low byte of its
+    /// character argument and answers the destination;
+    /// `memcmp` answers zero for equal ranges and the sign
+    /// of the first differing byte, compared as unsigned
+    /// char, otherwise, comparing at most the given number
+    /// of bytes and writing nothing.
+    #[test]
+    fn sysmem_memset_and_memcmp_fill_and_compare() {
+        const MEMSET: u32 = 0x0AB9_BF5C;
+        const MEMCMP: u32 = 0xF939_E83D;
+        assert_eq!(crate::nid::name(MEMSET), "memset");
+        assert_eq!(crate::nid::name(MEMCMP), "memcmp");
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        b[0x100..0x108].copy_from_slice(b"ab\x00\xffcd\x00z");
+        b[0x110..0x118].copy_from_slice(b"ab\x00\xffcd\x00z");
+        b[0x120..0x128].copy_from_slice(b"ab\x00\x01cd\x00z");
+        b[0x130..0x138].copy_from_slice(b"ab\x00\xffce\x00a");
+        let mut run = |b: &mut [u8], nid: u32, args: [u32; 3]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..3].copy_from_slice(&args);
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        assert_eq!(run(&mut b, MEMSET, [0x140, 0x41, 8]), 0x140, "dst answer");
+        assert_eq!(&b[0x140..0x149], b"AAAAAAAA\xEE", "exact fill");
+        assert_eq!(run(&mut b, MEMSET, [0x150, 0x41, 0]), 0x150, "zero len");
+        assert_eq!(&b[0x150..0x154], b"\xEE\xEE\xEE\xEE", "nothing written");
+        assert_eq!(run(&mut b, MEMSET, [0x160, 0x1AB, 4]), 0x160, "dst answer");
+        assert_eq!(&b[0x160..0x165], b"\xAB\xAB\xAB\xAB\xEE", "low byte only");
+        assert_eq!(run(&mut b, MEMSET, [0x170, 0xFFFF_FFFF, 3]), 0x170, "dst");
+        assert_eq!(&b[0x170..0x174], b"\xFF\xFF\xFF\xEE", "minus one fills ff");
+        assert_eq!(run(&mut b, MEMSET, [0x180, 0x100, 3]), 0x180, "dst answer");
+        assert_eq!(&b[0x180..0x184], b"\x00\x00\x00\xEE", "wraps to zero");
+        assert_eq!(run(&mut b, MEMSET, [0x190, 0x42, 1]), 0x190, "one byte");
+        assert_eq!(&b[0x190..0x193], b"B\xEE\xEE", "one byte only");
+        let before = b.clone();
+        let cmp =
+            |b: &mut [u8], args: [u32; 3], run: &mut dyn FnMut(&mut [u8], u32, [u32; 3]) -> u32| {
+                run(b, MEMCMP, args) as i32
+            };
+        assert_eq!(cmp(&mut b, [0x100, 0x110, 8], &mut run), 0, "equal");
+        assert_eq!(cmp(&mut b, [0x100, 0x100, 8], &mut run), 0, "self equal");
+        assert!(cmp(&mut b, [0x100, 0x120, 8], &mut run) > 0, "unsigned ff");
+        assert!(cmp(&mut b, [0x120, 0x100, 8], &mut run) < 0, "unsigned 01");
+        assert_eq!(cmp(&mut b, [0x100, 0x120, 3], &mut run), 0, "past len");
+        assert_eq!(cmp(&mut b, [0x100, 0x120, 0], &mut run), 0, "zero len");
+        assert!(cmp(&mut b, [0x100, 0x130, 8], &mut run) < 0, "first diff");
+        assert!(
+            cmp(&mut b, [0x130, 0x100, 8], &mut run) > 0,
+            "first diff rev"
+        );
+        assert_eq!(cmp(&mut b, [0x100, 0x130, 5], &mut run), 0, "diff past len");
+        assert_eq!(b, before, "nothing is written");
     }
 }

@@ -510,7 +510,11 @@ pub mod libkernel {
     /// Plain `memmove` as exported by SceSysmem.
     pub const MEMMOVE_SYSMEM: u32 = 0x6CC9_C1A1;
     pub const CLIB_MEMSET: u32 = 0x6329_80D7;
+    /// Plain `memset` as exported by SceSysmem.
+    pub const MEMSET_SYSMEM: u32 = 0x0AB9_BF5C;
     pub const CLIB_MEMCMP: u32 = 0x9CC2_BFDF;
+    /// Plain `memcmp` as exported by SceSysmem.
+    pub const MEMCMP_SYSMEM: u32 = 0xF939_E83D;
     pub const CLIB_STRNLEN: u32 = 0xAC59_5E68;
     /// Plain `strlen` as exported by SceSysmem.
     pub const STRLEN_SYSMEM: u32 = 0xCFC6_A9AC;
@@ -3194,7 +3198,9 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::CLIB_MEMMOVE => "sceClibMemmove",
         lk::MEMMOVE_SYSMEM => "memmove",
         lk::CLIB_MEMSET => "sceClibMemset",
+        lk::MEMSET_SYSMEM => "memset",
         lk::CLIB_MEMCMP => "sceClibMemcmp",
+        lk::MEMCMP_SYSMEM => "memcmp",
         lk::CLIB_STRNLEN => "sceClibStrnlen",
         lk::STRLEN_SYSMEM => "strlen",
         lk::STRNLEN_SYSMEM => "strnlen",
