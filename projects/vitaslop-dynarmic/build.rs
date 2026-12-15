@@ -86,6 +86,13 @@ fn main() {
         .arg("vitars_dynarmic_shim")
         .arg("-j")
         .arg(jobs.to_string());
+    if target.contains("windows") {
+        // Multi-config generators (Visual Studio) ignore
+        // CMAKE_BUILD_TYPE and default to Debug; pin Release so
+        // the archives match the release CRT Rust links. Single-
+        // config generators (Ninja, Make) ignore --config.
+        build_cmd.arg("--config").arg("Release");
+    }
     run(&mut build_cmd, "cmake build");
 
     // Link the shim first, then Dynarmic libraries in deterministic
@@ -95,23 +102,23 @@ fn main() {
     // Dependency order for static linking: shim, then Dynarmic,
     // then its bundled externals.
     fn rank(path: &Path) -> u8 {
-        match path.file_name().and_then(|n| n.to_str()) {
-            Some("libvitars_dynarmic_shim.a") => 0,
-            Some("libdynarmic.a") => 1,
+        match link_name(path).as_deref() {
+            Some("vitars_dynarmic_shim") => 0,
+            Some("dynarmic") => 1,
             _ => 2,
         }
     }
     libs.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
     assert!(
         libs.iter()
-            .any(|l| l.file_name().is_some_and(|n| n == "libdynarmic.a")),
-        "libdynarmic.a missing from CMake build output"
+            .any(|l| link_name(l).as_deref() == Some("dynarmic")),
+        "dynarmic static library missing from CMake build output"
     );
     let mut seen = std::collections::HashSet::new();
     for lib in &libs {
-        if let Some(name) = lib.file_name() {
+        if let Some(name) = link_name(lib) {
             assert!(
-                seen.insert(name.to_owned()),
+                seen.insert(name.clone()),
                 "duplicate static library {name:?}"
             );
         }
@@ -120,11 +127,8 @@ fn main() {
         if let Some(dir) = lib.parent() {
             println!("cargo:rustc-link-search=native={}", dir.display());
         }
-        if let Some(name) = lib.file_stem().and_then(|s| s.to_str()) {
-            println!(
-                "cargo:rustc-link-lib=static={}",
-                name.strip_prefix("lib").unwrap_or(name)
-            );
+        if let Some(name) = link_name(lib) {
+            println!("cargo:rustc-link-lib=static={name}");
         }
     }
     if target.contains("android") {
@@ -160,6 +164,10 @@ fn main() {
         println!("cargo:rustc-link-lib=static=c++abi");
     } else if target.contains("apple") {
         println!("cargo:rustc-link-lib=c++");
+    } else if target.ends_with("windows-gnu") {
+        // MinGW archives need libstdc++ named explicitly; MSVC
+        // archives carry their CRT in default-lib directives.
+        println!("cargo:rustc-link-lib=stdc++");
     } else if !target.contains("windows") {
         println!("cargo:rustc-link-lib=stdc++");
     }
@@ -215,6 +223,19 @@ fn run(cmd: &mut Command, what: &str) {
     assert!(status.success(), "{what} failed with {status}");
 }
 
+/// Linker name for a collected archive: `libdynarmic.a` and
+/// `dynarmic.lib` both link as `dynarmic`. The `lib` prefix is
+/// stripped only from `.a` names, where it is the Unix convention;
+/// an MSVC `.lib` stem is already the linker name.
+fn link_name(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    if path.extension().is_some_and(|e| e == "a") {
+        Some(stem.strip_prefix("lib").unwrap_or(stem).to_owned())
+    } else {
+        Some(stem.to_owned())
+    }
+}
+
 fn collect_libs(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -223,7 +244,8 @@ fn collect_libs(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
         let path = entry.path();
         if path.is_dir() {
             collect_libs(&path, out);
-        } else if path.extension().is_some_and(|e| e == "a") {
+        } else if path.extension().is_some_and(|e| e == "a" || e == "lib") {
+            // Unix/MinGW archives are .a; MSVC archives are .lib.
             out.push(path);
         }
     }
