@@ -781,19 +781,28 @@ pub(in crate::vita) fn apputil_savedata_get_quota(
     0
 }
 
-/// int sceShutterSoundPlay(int type)
+/// `SCE_SHUTTER_SOUND_ERROR_INVALID_ARGUMENT`.
+const SCE_SHUTTER_SOUND_ERROR_INVALID_ARGUMENT: i32 = 0x8010_5201u32 as i32;
+
+/// int sceShutterSoundPlay(uint32_t type)
 ///
 /// Plays the console's built-in camera shutter sound - a SYSTEM sound, mandated so a
 /// photo cannot be taken silently, and not part of the title's own audio. There is no
 /// camera here and no system sound bank, so nothing plays and the call succeeds, which
 /// is what it does on a console too. Said once, so the silence is accounted for.
+/// `type` is one of `SceShutterSoundType` (0, 1 and 2); a type outside it is
+/// `SCE_SHUTTER_SOUND_ERROR_INVALID_ARGUMENT`.
 #[hostcall]
-pub(in crate::vita) fn shutter_sound_play(_st: &mut VitaState, _kind: i32) -> i32 {
-    static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        tracing::info!(target: "vitaslop::cb", "sceShutterSoundPlay: no system sound bank offline");
+pub(in crate::vita) fn shutter_sound_play(_st: &mut VitaState, kind: i32) -> i32 {
+    if !matches!(kind, 0..=2) {
+        SCE_SHUTTER_SOUND_ERROR_INVALID_ARGUMENT
+    } else {
+        static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(target: "vitaslop::cb", "sceShutterSoundPlay: no system sound bank offline");
+        }
+        0
     }
-    0
 }
 
 /// SCE_APPUTIL_ERROR_NOT_MOUNTED: the device was asked to unmount while not mounted.
@@ -1847,5 +1856,40 @@ mod apputil_mount_tests {
         assert_eq!(run(&mut st, &mut b, 0xEE85_804D), 0);
         assert_eq!(run(&mut st, &mut b, 0x9651_B941), 0);
         assert_eq!(run(&mut st, &mut b, 0x9651_B941), not_mounted);
+    }
+}
+
+#[cfg(test)]
+mod shutter_sound_type_tests {
+    use crate::host_calls::{GuestCtx, VitaState};
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, SvcOutcome, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceShutterSoundPlay`, dispatched by its raw NID: a type outside
+    /// `SceShutterSoundType` (0, 1 and 2) is
+    /// `SCE_SHUTTER_SOUND_ERROR_INVALID_ARGUMENT`, while the named types
+    /// succeed as before.
+    #[test]
+    fn play_refuses_a_type_outside_the_enum() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        let run = |st: &mut VitaState, b: &mut [u8], kind: i32| -> i32 {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = kind as u32;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::super::dispatch(0, 0x7FFB_6D79, &mut ctx, st);
+            assert!(matches!(outcome, SvcOutcome::Continue));
+            regs[0] as i32
+        };
+        let invalid = 0x8010_5201u32 as i32;
+        assert_eq!(run(&mut st, &mut b, 3), invalid, "type 3");
+        assert_eq!(run(&mut st, &mut b, -1), invalid, "type -1");
+        assert_eq!(run(&mut st, &mut b, 0), 0, "save image");
+        assert_eq!(run(&mut st, &mut b, 1), 0, "save video start");
+        assert_eq!(run(&mut st, &mut b, 2), 0, "save video end");
     }
 }
