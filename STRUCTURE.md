@@ -28,7 +28,7 @@ What each top-level directory and each crate in `projects/` is for.
 | `vitaslop-hostcall` | The `#[hostcall]` proc-macro only (AAPCS-VFP marshalling generator). |
 | `vitaslop-ingest` | ROM ingest: SELF/ELF, PKG, PSARC, VPK/ZIP, MP4/trophy parsing; depends on `vitaslop-loader` only. |
 | `vitaslop-loader` | Parse a Vita executable (velf/SELF) into a `Module`. |
-| `vitaslop-native` | The wasmtime host engine: boot, schedulers, wgpu render, observability, tools. |
+| `vitaslop-native` | Native host mechanisms: boot, schedulers over the build's CPU engine (Dynarmic in every shipped host; the wasmtime engine behind the default feature for conformance), wgpu render, observability, tools. |
 | `vitaslop-platform` | Web/native abstraction seam: fasthash, heap, knobs table, diagnostics, and the platform half of the GPU seam (`gpu.rs` stay items); the GXM renderer lives in `vitaslop-gpu`. |
 | `vitaslop-playbook` | Lua playbooks that play titles, plus tapes and session/bench/explore tooling. |
 | `vitaslop-runtime` | The HLE engine: Vita NID handlers (`vita/`), host state (`host_calls/`), scheduler policy, scene capture and software rasterizer, fonts, gamedata, knobs. ROM ingest lives in `vitaslop-ingest`. |

@@ -96,6 +96,11 @@ async function productKnobs() {
   const body = src.match(/pub fn base_knobs\(\)[\s\S]*?\n\}/)?.[0] || "";
   const knobs = Object.fromEntries([...body.matchAll(/\("(VITASLOP_\w+)",\s*"([^"]*)"\)/g)].map((m) => [m[1], m[2]]));
   if (!Object.keys(knobs).length) throw new Error("no base_knobs() found in vitaslop-frontend/src/settings.rs");
+  // The browser front end adds the parallel engine as its own default
+  // (`settings_run_knobs` in vitaslop-web); it is not in the shared base set
+  // because the native hosts have no parallel engine. Mirror it here so a
+  // harness run starts from what the product page starts from.
+  knobs.VITASLOP_SMP = "1";
   return knobs;
 }
 
@@ -576,7 +581,8 @@ async function main() {
     // the live loop runs on the event loop.
     // KNOBS='{"VITASLOP_FRAME_TOPUP":"0"}' - the browser has no environment, so a knob a
     // title needs has to be handed to the page explicitly.
-    // The PRODUCT page starts every run from `base_knobs()` (GXP_LIVE, FRAME_TOPUP, SMP) and
+    // The PRODUCT page starts every run from `base_knobs()` (GXP_LIVE, FRAME_TOPUP) plus
+    // the browser's own SMP default, and
     // layers the person's knobs over it; a harness that starts from nothing runs every draw
     // fixed-function and its shots are junk while the playbook still reports DONE. So this
     // reads the same list out of the source the page is built from, and KNOBS goes on top

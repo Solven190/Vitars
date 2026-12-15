@@ -324,9 +324,9 @@ impl RetailGuest {
     // refreshed at its resume point - which is what lets the RTC tick be read inline.
     // See `vitaslop_runtime::vita::set_preemptive_linking`.
     vitaslop_runtime::vita::set_preemptive_linking(true);
-    // And whether its guest threads will run AT ONCE (`VITASLOP_SMP`, which the shell's
-    // settings set as the browser's do): that refuses the inline forms that assume one thread
-    // runs at a time. See `vita::set_smp_linking` and `vitaslop_native::smp`.
+    // And whether its guest threads will run AT ONCE (`VITASLOP_SMP`): never on this
+    // Dynarmic-only build, whose scheduler is the deterministic baton - asking is warned
+    // about and ignored. See `vita::set_smp_linking` and `vitaslop_native::smp`.
     let smp = vitaslop_native::smp::enabled();
     vitaslop_runtime::vita::set_smp_linking(smp);
     let linked = link(modules);
@@ -410,20 +410,11 @@ impl RetailGuest {
             vitaslop_platform::heap::trace_large(bytes);
             println!("loaded: heap ledger armed - every live allocation of {} KB or more keeps its backtrace", bytes / 1024);
         }
-        // The compiled module is kept beside the game (see `vitaslop_native::compile_cache`), so
-        // only the first boot after a build pays the transpile and the Cranelift compile.
-        // `VITASLOP_COMPILE_CACHE=0` bypasses it (neither read nor written).
-        let cache = (std::env::var("VITASLOP_COMPILE_CACHE").as_deref() != Ok("0"))
-            .then(|| {
-                let exec = main_exec.unwrap_or("eboot.bin");
-                let exec = match overlay.as_ref().map(|o| o.meta.code_hash.as_str()) {
-                    Some(h) if !h.is_empty() => format!("{exec}+rp{h}"),
-                    _ => exec.to_string(),
-                };
-                vitaslop_native::compile_cache::CompileCache::new(dir, &exec)
-            });
+        // No compile cache: that cache holds transpiled, Cranelift-compiled modules, and
+        // this build carries no Wasm engine to make them. An old cache directory beside a
+        // game is left alone and skipped by the file walkers.
         let (sched, _stubs) =
-            ThreadedScheduler::from_linked_auto(&linked, env, QUANTUM_FUEL, cache.as_ref(), smp)
+            ThreadedScheduler::from_linked_auto(&linked, env, QUANTUM_FUEL, None, smp)
                 .map_err(|e| format!("scheduler: {e:?}"))?;
         {
             let (live, peak) = vitaslop_platform::heap::live_peak_mb();

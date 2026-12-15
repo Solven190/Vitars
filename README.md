@@ -166,11 +166,16 @@ than expected.
 
 ## Build
 
-Rust and Node are the only requirements.
+The browser build needs Rust and Node. The desktop build is
+Dynarmic-only, so it also needs a C++ compiler, CMake, the Dynarmic
+submodule and pre-fetched Boost 1.83 headers (see
+[the Dynarmic engine](#dynarmic-engine) below).
 
 ```
 # desktop
-cargo build --release -p vitaslop-desktop --manifest-path projects/Cargo.toml
+git submodule update --init external/dynarmic
+VITARS_BOOST_DIR=/path/to/boost-1.83.0 \
+  cargo build --release -p vitaslop-desktop --manifest-path projects/Cargo.toml
 
 # web (needs the wasm32 target and a matching wasm-bindgen CLI)
 cd projects/vitaslop-web && node build.mjs && node serve.mjs
@@ -178,17 +183,23 @@ cd projects/vitaslop-web && node build.mjs && node serve.mjs
 
 ## Dynarmic engine
 
-The `dynarmic-engine` branch wires Dynarmic into retail boot. The
-Android CI APK compiles it (`--features dynarmic`) and ships it as
-the only engine: the Android build takes the native crate without
-its default `wasm` feature, so no wasmtime/Cranelift (and no
-transpile or compile cache) reaches the APK, and CI fails if a
-wasmtime/Cranelift symbol appears in the native library. A Dynarmic
-construction failure there is a boot error, not a fallback.
-Desktop and the tools keep the Wasm/Cranelift backend by default;
-a build carrying both engines selects Dynarmic by default,
-`VITASLOP_DYNARMIC=0` forces the Wasm backend there, and a
-construction failure falls back to it.
+The `dynarmic-engine` branch wires Dynarmic into retail boot, and
+every shipped host ships it as the only engine: Android (the CI APK
+compiles it with `--features dynarmic`), the desktop app and the
+playbook tools all take the native crate without its default `wasm`
+feature, so no wasmtime/Cranelift (and no transpile or compile
+cache) reaches them, and Android CI fails if a wasmtime/Cranelift
+symbol appears in the native library. A Dynarmic construction
+failure there is a boot error, not a fallback, and
+`VITASLOP_DYNARMIC=0` is warned about and ignored. The Wasm engine
+remains behind the native crate's default feature for the
+conformance harness and the engine tests; a build carrying both
+engines selects Dynarmic by default, `VITASLOP_DYNARMIC=0` forces
+the Wasm backend there, and a construction failure falls back to
+it. The browser build is unchanged: it still transpiles to
+WebAssembly and runs the parallel `VITASLOP_SMP` engine, which the
+native hosts no longer default to (Dynarmic runs the deterministic
+baton; asking for SMP there is warned about and ignored).
 
 Dynarmic is included as a Git submodule at `external/dynarmic`, pointing
 to [Solven190/Vitaks](https://github.com/Solven190/Vitaks), our fork of
@@ -203,7 +214,8 @@ the Vita3K fork. Dynarmic is licensed under 0BSD; see
 notices. Vita3K and VitaSharp are references only; no code is
 copied from either project.
 
-Initialize the submodule when building Android or the Dynarmic feature:
+Initialize the submodule when building Android, desktop, the playbook
+tools or the Dynarmic feature:
 
 ```
 git submodule update --init external/dynarmic

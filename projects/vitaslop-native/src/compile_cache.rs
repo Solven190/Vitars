@@ -48,16 +48,16 @@ pub const DIR: &str = "vitaslop-transpiled";
 
 /// Cache compatibility epoch for hosts that pass it as the build
 /// token. Bump in the same commit as any transpiler, linker, inline,
-/// layout or engine-config semantic change. The shipped Android build
-/// is Dynarmic-only and writes no cache; the constant stays for the
-/// Wasm-engine hosts and so an old cache directory keeps its name.
+/// layout or engine-config semantic change. The shipped hosts are
+/// Dynarmic-only and write no cache; the constant stays for the
+/// Wasm-engine builds and so an old cache directory keeps its name.
 pub const COMPAT_EPOCH: &str = "epoch54";
 
 /// Where one game's compiled modules live, and which of its executables is booting.
 ///
 /// The type itself is unconditional - the boot path takes one on every
 /// engine build - but only the Wasm engine reads or writes entries. A
-/// Dynarmic-only build (the shipped Android APK) passes `None` and the
+/// Dynarmic-only build (every shipped host) passes `None` and the
 /// fields are never read; [`DIR`] still names the directory a walker
 /// of the game's files must skip, because a cache written by an older
 /// Wasm-engine build may still be sitting there.
@@ -66,7 +66,7 @@ pub struct CompileCache {
     dir: PathBuf,
     exec: String,
     /// Build identity baked into entry names. The default is [`build_token`];
-    /// Android passes [`COMPAT_EPOCH`] instead.
+    /// a host that cannot see its own updates passes [`COMPAT_EPOCH`] instead.
     build: String,
 }
 

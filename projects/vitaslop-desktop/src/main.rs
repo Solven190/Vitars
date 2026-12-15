@@ -10,7 +10,7 @@
 ///
 /// The number that decides whether a title runs in a browser at all is the size of the
 /// emulator's linear memory, and the desktop is where it is cheap to watch: same Rust, same
-/// caches, same transpiler, an RSS the OS will report. Wrapping the system allocator here means
+/// caches, an RSS the OS will report. Wrapping the system allocator here means
 /// `heap::live_bytes` reads the same subject on both sides, so a desktop A/B on a cache's
 /// residency transfers to the phone instead of having to be re-measured there.
 #[global_allocator]
@@ -34,23 +34,14 @@ mod shell;
 mod controller_diagram;
 
 fn main() {
-    // `--game <dir>` plays a real extracted retail title (decrypt -> link -> transpile
-    // -> preemptive scheduler -> general GXM renderer) in a live window. With no
-    // argument, the shell opens.
+    // `--game <dir>` plays a real extracted retail title (decrypt -> link -> Dynarmic
+    // scheduler -> general GXM renderer) in a live window. With no argument, the shell opens.
     let args: Vec<String> = std::env::args().collect();
     // Before anything prints: a terminal entry point's output goes where it was started from.
     console::attach_parent(args.len() > 1);
-    // >>> THE PLAYING PRODUCTS RUN THE PARALLEL ENGINE BY DEFAULT, as the browser page does: the
-    // shell and the `--game` window take `VITASLOP_SMP=1` unless the caller set it. Without it a
-    // title runs every guest thread on one, and the flip's draw resolve on the drawing thread -
-    // MEASURED (an action title's ruins, window): 80% of the wall where the parallel engine holds 100%.
-    // `--headless` keeps the one-baton engine: it is the deterministic render and timing oracle.
-    let plays = args.get(1).is_none() || (args.iter().any(|a| a == "--game" || a == "-g") && !args.iter().any(|a| a == "--headless"));
-    if plays && std::env::var_os("VITASLOP_SMP").is_none() {
-        // SAFETY: first statement of `main` after reading the arguments - no other thread
-        // exists yet to read the environment concurrently.
-        unsafe { std::env::set_var("VITASLOP_SMP", "1") };
-    }
+    // No `VITASLOP_SMP=1` default here: the parallel engine was the Wasm engine's shape,
+    // and this build carries Dynarmic only, which runs the deterministic baton. A caller
+    // who sets it anyway is warned that it is ignored (see `vitaslop_native::smp`).
     // >>> A PLAYBOOK OR TAPE RUN PACES AUDIO ON THE GUEST CLOCK unless told otherwise. Wall-paced
     // audio is a wall-clock input: it makes two runs of one playbook differ, and a headless clock
     // races the wall so a movie's audio never drains and the movie never ends.

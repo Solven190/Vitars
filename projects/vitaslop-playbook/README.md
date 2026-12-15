@@ -10,7 +10,9 @@ Lua scripts that play a title by reacting to it, and the tapes their runs record
   not on frame numbers.
 - A deterministic run records a **tape**: exact input on exact input frames, which
   replays byte for byte on the same build.
-- A real-speed (SMP) run adapts to whatever timing and randomness it gets.
+- A real-speed (SMP) run - the browser's parallel engine - adapts to whatever
+  timing and randomness it gets. The native tools run Dynarmic's deterministic
+  baton only; `VITASLOP_SMP` there is warned about and ignored.
 - Holds the engine, the Lua seam, the tape format, the tools, and the playbooks
   (`playbooks/[best-effort/]<TITLE_ID>/*.lua`, see Tiers and Titles).
 - **This crate is the ONLY place a specific game is named** - its playbooks, this README's
@@ -97,7 +99,8 @@ WORKER=1 HEADLESS=1 PLAYBOOK=<path>/<TITLE_ID>/<name>.lua GAME_DIR=<extracted di
 
 - `--headless` is one-baton on the guest clock: **deterministic**. Playbook and tape
   runs also force `VITASLOP_AUDIO_WALL=0` (wall-paced audio is a wall-clock input).
-- `VITASLOP_SMP=1` is **real speed**; the browser page always is.
+- `VITASLOP_SMP=1` is **real speed** in the browser, and the browser page always
+  is. The native desktop and tools have no parallel engine to switch to.
 - The tape header records the mode. Byte comparisons are for deterministic runs;
   real-speed runs are judged on reaching each phase in time, and per-phase speed.
 - **Every frame is rendered** during a playbook run, so shots are faithful (a target

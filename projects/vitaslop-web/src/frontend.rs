@@ -374,7 +374,17 @@ pub fn settings_effective(
 pub fn settings_run_knobs(effective_json: &str) -> Result<JsValue, JsValue> {
     let v: serde_json::Value = serde_json::from_str(effective_json)
         .map_err(|e| JsValue::from_str(&format!("settings: {e}")))?;
-    let knobs: BTreeMap<String, String> = Settings::from_value(&v).run_knobs();
+    let mut knobs: BTreeMap<String, String> = Settings::from_value(&v).run_knobs();
+    // The PARALLEL engine (guest threads on three workers, the flip's geometry read on a
+    // fourth) is the browser's default: it changes where work runs, not what is drawn,
+    // and it is what the phone needs - its frame is the title's serial main -> render
+    // chain, and the proxy measured that chain at -23% with the resolver off it. It lives
+    // here, not in the shared base set, because the native hosts have no parallel engine
+    // to honour it. Deterministic runs set `VITASLOP_SMP=0` in their own knobs, which
+    // `run_knobs` has already merged, so the entry is only filled when nobody set it.
+    knobs
+        .entry("VITASLOP_SMP".to_string())
+        .or_insert_with(|| "1".to_string());
     let out = js_sys::Object::new();
     for (k, v) in knobs {
         set(&out, &k, JsValue::from_str(&v));

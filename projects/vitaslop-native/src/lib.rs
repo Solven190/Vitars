@@ -3,13 +3,15 @@
 //! CPU engine the build carries, and the render/save seams around them.
 //! Never compiled to wasm32.
 //!
-//! Two engines live behind Cargo features. `wasm` (the default) is the
-//! wasmtime-backed engine that runs the transpiler's WASM: `Vm`, a
-//! transpiled module instantiated for host-driven execution, plus the
-//! parallel `smp` run. `dynarmic` is the Dynarmic backend the shipped
-//! Android build uses instead, with `wasm` off, so no
-//! wasmtime/Cranelift reaches the APK. A build with neither feature
-//! has no engine and refuses to compile (see `threaded`).
+//! Two engines live behind Cargo features. `dynarmic` is the backend
+//! every shipped host uses (Android, desktop, the playbook tools),
+//! with `wasm` off, so no wasmtime/Cranelift reaches them. `wasm`
+//! (still this crate's default, for the conformance harness and the
+//! engine tests) is the wasmtime-backed engine that runs the
+//! transpiler's WASM: `Vm`, a transpiled module instantiated for
+//! host-driven execution, plus the parallel `smp` run. A build with
+//! neither feature has no engine and refuses to compile (see
+//! `threaded`).
 
 pub use vitaslop_runtime::{
     CtrlFrame, DeterministicWorld, Flags, GuestMemory, ImportDispatch, Record, Replay, RunResult,
@@ -59,7 +61,6 @@ pub mod smp {
 }
 pub mod threaded;
 pub use threaded::{RunReport, ThreadSpawn, ThreadedScheduler};
-#[cfg(feature = "wasm")]
 pub use threaded::dump_block_hist;
 
 /// The desktop's cache of compiled guest modules, beside each game - see its module docs.

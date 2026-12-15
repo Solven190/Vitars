@@ -721,7 +721,7 @@ enum Inner<H: ImportDispatch + Send + 'static> {
 /// retail default in builds that compile it; `VITASLOP_DYNARMIC=0`
 /// (or another off spelling) forces the Wasm engine where the build
 /// carries one, and is warned about and ignored where it does not
-/// (the shipped Android build).
+/// (the shipped Android, desktop and playbook builds).
 fn dynarmic_selected(value: Option<&str>, compiled: bool) -> bool {
     compiled
         && !matches!(
@@ -862,12 +862,13 @@ impl ThreadedScheduler<vitaslop_runtime::VitaEnv> {
         Ok((ThreadedScheduler { inner: Inner::Smp(Box::new(run)) }, stubs))
     }
 
-    /// Retail engine selection shared by Android and desktop.
-    /// Compiled Dynarmic is default and skips transpile/Cranelift.
-    /// Where the build also carries the Wasm engine, a Dynarmic
-    /// construction failure falls back to it; where it does not (the
-    /// shipped Android build), the failure is the boot error - there
-    /// is no second engine to fall back to, and pretending otherwise
+    /// Retail engine selection shared by Android, desktop and the
+    /// playbook tools. Compiled Dynarmic is default and skips
+    /// transpile/Cranelift. Where the build also carries the Wasm
+    /// engine, a Dynarmic construction failure falls back to it;
+    /// where it does not (every shipped host), the failure is the
+    /// boot error - there is no second engine to fall back to, and
+    /// pretending otherwise
     /// would hide a broken title behind a missing backend.
     pub fn from_linked_auto(
         linked: &vitaslop_runtime::link::LinkedProgram,
@@ -3142,6 +3143,18 @@ pub fn dump_block_hist(top: usize) {
     }
 }
 
+/// Dynarmic-only stand-in: the histogram hooks are emitted into
+/// transpiled code, which this build does not produce. Asking for it
+/// (`VITASLOP_BLOCK_HIST`) is warned about rather than silently
+/// dropped, like `VITASLOP_SMP` on the `smp` stub.
+#[cfg(not(feature = "wasm"))]
+pub fn dump_block_hist(_top: usize) {
+    tracing::warn!(
+        target: "vitaslop::status",
+        "VITASLOP_BLOCK_HIST is set but this build has no Wasm engine; no block histogram was gathered"
+    );
+}
+
 /// Bind `env.dispatch_miss`: an indirect call that resolves to no translated
 /// function traps here with the faulting `(target, caller)` addresses, so an
 /// unmapped `blx`/`bx` target surfaces as a clear report (with the trapping thread's
@@ -3526,6 +3539,14 @@ pub fn unattributed_suspends() -> u64 {
     UNATTRIBUTED_SUSPENDS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Dynarmic-only stand-in: there are no fibers to suspend unattributed,
+/// so the expected reading is the only reading. Keeps the headless
+/// report one spelling across engine builds, like the `smp` stub.
+#[cfg(not(feature = "wasm"))]
+pub fn unattributed_suspends() -> u64 {
+    0
+}
+
 /// Report the one reading that says the software work counter is being read wrong: it
 /// went DOWN between two samples, which can only mean a clear this closure never saw.
 #[cfg(feature = "wasm")]
@@ -3587,6 +3608,14 @@ pub fn software_fuel_report() -> Option<(u64, u64, u64)> {
         return None;
     }
     Some((SW_FUEL[0].load(Relaxed), SW_FUEL[1].load(Relaxed), samples))
+}
+
+/// Dynarmic-only stand-in: no emitted work counter and no wasmtime
+/// metering to compare it against, so there is no report. The
+/// headless caller already prints nothing on `None`.
+#[cfg(not(feature = "wasm"))]
+pub fn software_fuel_report() -> Option<(u64, u64, u64)> {
+    None
 }
 
 /// Read this thread's software fuel counter, difference it the way the browser host does,

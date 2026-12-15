@@ -14,14 +14,12 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
-[features]
-dynarmic = ["vitaslop-native/dynarmic"]
-
 [dependencies]
-# The native wasmtime-backed engine (Vm) plus the loader and the engine-agnostic
-# runtime (host calls, capture, World seam). Same stack the headless render tests
-# drive; here it is wrapped in a live window instead.
-vitaslop-native = { path = "../vitaslop-native" }
+# Dynarmic-only: default-features = false drops the Wasm engine
+# (wasmtime/Cranelift, rayon) from the desktop build,
+# as in the shipped Android build. Building needs the Dynarmic
+# submodule, Boost headers and CMake (see the dynarmic crate).
+vitaslop-native = { path = "../vitaslop-native", default-features = false, features = ["dynarmic"] }
 # Playbook runs under `--headless` (`--playbook`, `--tape`, `--discover`).
 vitaslop-playbook = { path = "../vitaslop-playbook" }
 vitaslop-loader = { path = "../vitaslop-loader" }

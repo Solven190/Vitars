@@ -14,7 +14,7 @@ until a chosen display frame with `VITASLOP_ARM_AT_FRAME`, which is what
 makes a first-hit watchpoint usable deep inside a game instead of firing
 during boot.
 
-609 knobs.
+608 knobs.
 
 | knob | read in | what it does |
 |---|---|---|
@@ -70,7 +70,6 @@ during boot.
 | `VITASLOP_CLOCK_WALL_STEP_MS` | vitaslop-runtime/src/host_calls/state_clock.rs | `VITASLOP_CLOCK_WALL_STEP_MS` sets the clamp (default 12). |
 | `VITASLOP_CODE_RANGE` | vitaslop-runtime/src/vita/mod.rs | The guest code range scanned for the game-level caller in [`dispatch`] (env `VITASLOP_CODE_RANGE=lo-hi`, hex). |
 | `VITASLOP_COMPACT_SPARSE` | vitaslop-runtime/src/host_calls/snapshot_cache.rs | `VITASLOP_COMPACT_SPARSE=0` is the NEGATIVE CONTROL for the compaction: the `min..=max` window for every draw, which is what this path did before. |
-| `VITASLOP_COMPILE_CACHE` | vitaslop-desktop/src/retail.rs | - |
 | `VITASLOP_CONSOLE` | vitaslop-web/src/logging.rs | `VITASLOP_CONSOLE=1`: mirror the run's status notes - the setup summary, the adapter and surface lines, the live heartbeat and the tracing status channel - to the browser console. |
 | `VITASLOP_CPU_SHARE` | vitaslop-desktop/src/retail.rs | - |
 | `VITASLOP_CPU_SHARE_FROM` | vitaslop-runtime/src/sched.rs | `VITASLOP_CPU_SHARE_FROM=<frame>` - see the reset in `SchedCore::on_suspended`. |
@@ -133,7 +132,7 @@ during boot.
 | `VITASLOP_DUMP_VPROG` | vitaslop-runtime/src/host_calls/reflect.rs | Diagnostic (`VITASLOP_DUMP_VPROG`): dump each vertex program's parameter table. |
 | `VITASLOP_DUMP_VUBUF` | vitaslop-runtime/src/host_calls/state_resolve.rs | - |
 | `VITASLOP_DUMP_WASM` | vitaslop-native/tests/transpile_peak.rs | - |
-| `VITASLOP_DYNARMIC` | vitaslop-native/src/threaded.rs | It is the retail default in builds that compile it; `VITASLOP_DYNARMIC=0` (or another off spelling) forces the Wasm engine where the build carries one, and is warned about and ignored where it does not (the shipped Android build). |
+| `VITASLOP_DYNARMIC` | vitaslop-native/src/threaded.rs | It is the retail default in builds that compile it; `VITASLOP_DYNARMIC=0` (or another off spelling) forces the Wasm engine where the build carries one, and is warned about and ignored where it does not (the shipped Android, desktop and playbook builds). |
 | `VITASLOP_EAGER_FILES` | vitaslop-desktop/src/retail.rs | Load, decrypt, link, transpile, and instantiate the title in `dir` for live execution over the shared `input` cell (or a playbook run, which owns the pad). |
 | `VITASLOP_EARLY_GRACE_MS` | vitaslop-web/src/lib.rs | `VITASLOP_EARLY_GRACE_MS=<ms>` also waits that long for one to arrive; `-1` is the arm back (served after the present, as before). |
 | `VITASLOP_EARLY_WAIT_ANY` | vitaslop-web/src/lib.rs | `VITASLOP_EARLY_WAIT_ANY=1`: an early completion waits for EVERY in-flight readback of its targets before submitting (the old rule) instead of only for a full slot ring. |

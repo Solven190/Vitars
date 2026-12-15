@@ -1,13 +1,14 @@
 # vitaslop-dynarmic
 
 Dynarmic CPU backend for Vitars. Builds that compile it select it
-for retail boot by default. The Android APK (via
-`--features dynarmic`) ships it as the only engine - the native
-crate is taken without its default `wasm` feature, so
-wasmtime/Cranelift never reach the APK and a construction failure
-is a boot error. In a build carrying both engines,
-`VITASLOP_DYNARMIC=0` forces the Wasm/Cranelift backend, which
-also remains the construction-failure fallback there.
+for retail boot by default. Every shipped host ships it as the only
+engine - Android (via `--features dynarmic`), the desktop app and
+the playbook tools take the native crate without its default `wasm`
+feature, so wasmtime/Cranelift never reach them and a construction
+failure is a boot error. In a build carrying both engines (the
+conformance harness, the engine tests), `VITASLOP_DYNARMIC=0`
+forces the Wasm/Cranelift backend, which also remains the
+construction-failure fallback there.
 
 ## Layout
 
@@ -40,7 +41,10 @@ Dynarmic is a Git submodule at `external/dynarmic`, pointing to
 `430868df13df9d7e305d84424b280cb9ffc5b8ff`. This is deliberate: the
 submodule records the exact source and commit, keeps upstream changes
 reviewable, and lets Vitars carry its own Dynarmic fixes in Vitaks without
-vendoring a copied tree. Default builds do not need the submodule.
+vendoring a copied tree. Only builds that compile this backend need
+the submodule: Android, desktop, the playbook tools, and this
+crate's `dynarmic-link` tests. A plain native-crate build (the Wasm
+engine, for conformance) does not.
 
 ## Building the experiment
 
