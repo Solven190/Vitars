@@ -1893,6 +1893,7 @@ pub(super) fn clib_strncpy(ctx: &mut GuestCtx, dst: Ptr, src: Ptr, len: u32) -> 
 }
 
 /// int sceClibStrncmp(const char *a, const char *b, SceSize len)
+/// int sce_paf_strncmp(const char *s1, const char *s2, SceSize len)
 #[hostcall]
 pub(super) fn clib_strncmp(ctx: &mut GuestCtx, a: Ptr, b: Ptr, len: u32) -> i32 {
     let x = ctx.read_bytes(a.addr(), len as usize);
@@ -5437,6 +5438,73 @@ mod paf_strcmp_tests {
         );
         assert_eq!(
             run(&mut b, 0x160, 0x170),
+            0,
+            "past the terminator is not compared"
+        );
+        assert_eq!(b, before, "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod paf_strncmp_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sce_paf_strncmp`, dispatched by its raw NID: the published
+    /// declaration is the standard `strncmp` shape, so it compares
+    /// at most `len` bytes, answers zero when the compared bytes
+    /// are equal, and otherwise the sign of the first differing
+    /// byte, compared as unsigned char. Bytes past a terminating
+    /// null are not part of either string. Guest memory is only
+    /// read.
+    #[test]
+    fn paf_strncmp_compares_at_most_len_bytes() {
+        const STRNCMP: u32 = 0x1E1E_A818;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        b[0x100..0x104].copy_from_slice(b"abc\x00");
+        b[0x110..0x114].copy_from_slice(b"abd\x00");
+        b[0x120..0x124].copy_from_slice(b"ab\x00x");
+        b[0x130] = 0;
+        b[0x140..0x142].copy_from_slice(b"a\x00");
+        b[0x150..0x152].copy_from_slice(b"\xff\x00");
+        b[0x160..0x164].copy_from_slice(b"a\x00z\x00");
+        b[0x170..0x174].copy_from_slice(b"a\x00y\x00");
+        let before = b.clone();
+        let mut run = |b: &mut [u8], s1: u32, s2: u32, len: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = s1;
+            regs[1] = s2;
+            regs[2] = len;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, STRNCMP, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{STRNCMP:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut b, 0x100, 0x100, 4), 0, "equal strings");
+        assert_eq!(run(&mut b, 0x100, 0x110, 2), 0, "difference past len");
+        assert!(run(&mut b, 0x100, 0x110, 3) < 0, "c sorts before d");
+        assert!(run(&mut b, 0x110, 0x100, 3) > 0, "d sorts after c");
+        assert_eq!(run(&mut b, 0x100, 0x110, 0), 0, "zero length");
+        assert_eq!(run(&mut b, 0x120, 0x100, 2), 0, "shared prefix only");
+        assert!(run(&mut b, 0x120, 0x100, 3) < 0, "prefix sorts first");
+        assert!(run(&mut b, 0x100, 0x120, 3) > 0, "longer sorts after");
+        assert_eq!(run(&mut b, 0x130, 0x130, 1), 0, "empty strings");
+        assert!(run(&mut b, 0x130, 0x140, 1) < 0, "empty sorts first");
+        assert!(
+            run(&mut b, 0x150, 0x140, 1) > 0,
+            "bytes compare as unsigned char"
+        );
+        assert_eq!(
+            run(&mut b, 0x160, 0x170, 4),
             0,
             "past the terminator is not compared"
         );
