@@ -39,23 +39,20 @@ pub fn boot_retail(
     world: Box<dyn vitaslop_runtime::World + Send>,
     quantum_fuel: u64,
 ) -> Result<ThreadedScheduler<VitaEnv>, String> {
-    boot_retail_exec(dir, world, quantum_fuel, None, None)
+    boot_retail_exec(dir, world, quantum_fuel, None)
 }
 
 /// [`boot_retail`] with `main_exec` - an `sceAppMgrLoadExec` path - in the main executable's
 /// place: the process a title's launcher exec'd into. A tool that boots a launcher-style title
 /// takes `state.exec_request` when the run finishes and boots again through this.
 ///
-/// `cache` reuses the compiled modules from a previous run of this exact build; `None`
-/// retranspiles and recompiles every module on every boot.
 pub fn boot_retail_exec(
     dir: &str,
     world: Box<dyn vitaslop_runtime::World + Send>,
     quantum_fuel: u64,
     main_exec: Option<&str>,
-    cache: Option<&crate::compile_cache::CompileCache>,
 ) -> Result<ThreadedScheduler<VitaEnv>, String> {
-    boot_retail_exec_content(dir, world, quantum_fuel, main_exec, cache, None)
+    boot_retail_exec_content(dir, world, quantum_fuel, main_exec, None)
 }
 
 /// [`boot_retail_exec`] with installed add-ons, an official update and a
@@ -66,7 +63,6 @@ pub fn boot_retail_exec_content(
     world: Box<dyn vitaslop_runtime::World + Send>,
     quantum_fuel: u64,
     main_exec: Option<&str>,
-    cache: Option<&crate::compile_cache::CompileCache>,
     content: Option<&BootContent>,
 ) -> Result<ThreadedScheduler<VitaEnv>, String> {
     // A decrypted dump mounts lazily: the manifest and the modules are read, and the data
@@ -193,9 +189,8 @@ pub fn boot_retail_exec_content(
         env.state
             .add_addcont(name, Box::new(DumpBacking::new(files.clone())));
     }
-    let (sched, _stubs) =
-        ThreadedScheduler::from_linked_auto(&linked, env, quantum_fuel, cache, smp)
-            .map_err(|e| format!("scheduler: {e:?}"))?;
+    let (sched, _stubs) = ThreadedScheduler::from_linked_auto(&linked, env, quantum_fuel, smp)
+        .map_err(|e| format!("scheduler: {e:?}"))?;
     Ok(sched)
 }
 

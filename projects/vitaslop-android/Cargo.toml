@@ -22,16 +22,12 @@ workspace = true
 default = ["video", "aac"]
 video = ["vitaslop-platform/video"]
 aac = ["vitaslop-platform/aac"]
-# The shipped APK is Dynarmic-only: the native crate is taken with
-# default-features = false below, so this feature is not optional in
-# practice - without it the native crate has no engine and refuses
-# to compile. CI always builds with --features dynarmic.
-dynarmic = ["vitaslop-native/dynarmic"]
+# Dynarmic is the native crate's only engine; this feature stays as
+# the spelling CI builds with (--features dynarmic).
+dynarmic = []
 
 [dependencies]
-# default-features = false drops the Wasm engine (transpiler,
-# wasmtime/Cranelift, rayon) from the APK; Dynarmic is the engine.
-vitaslop-native = { path = "../vitaslop-native", default-features = false }
+vitaslop-native = { path = "../vitaslop-native" }
 vitaslop-platform = { path = "../vitaslop-platform" }
 vitaslop-gpu = { path = "../vitaslop-gpu" }
 vitaslop-frontend = { path = "../vitaslop-frontend" }

@@ -184,22 +184,20 @@ cd projects/vitaslop-web && node build.mjs && node serve.mjs
 ## Dynarmic engine
 
 The `dynarmic-engine` branch wires Dynarmic into retail boot, and
-every shipped host ships it as the only engine: Android (the CI APK
-compiles it with `--features dynarmic`), the desktop app and the
-playbook tools all take the native crate without its default `wasm`
-feature, so no wasmtime/Cranelift (and no transpile or compile
-cache) reaches them, and Android CI fails if a wasmtime/Cranelift
-symbol appears in the native library. A Dynarmic construction
-failure there is a boot error, not a fallback, and
-`VITASLOP_DYNARMIC=0` is warned about and ignored. The Wasm engine
-remains behind the native crate's default feature for the
-conformance harness and the engine tests; a build carrying both
-engines selects Dynarmic by default, `VITASLOP_DYNARMIC=0` forces
-the Wasm backend there, and a construction failure falls back to
-it. The browser build is unchanged: it still transpiles to
-WebAssembly and runs the parallel `VITASLOP_SMP` engine, which the
-native hosts no longer default to (Dynarmic runs the deterministic
-baton; asking for SMP there is warned about and ignored).
+it is the only native engine: Android (the CI APK compiles it with
+`--features dynarmic`), the desktop app, the playbook tools, the
+conformance harness and the engine tests all run on it. The native
+crate carries no Wasm engine and no feature switch for one, so no
+wasmtime/Cranelift (and no transpile or compile cache) reaches any
+native build, and Android CI fails if a wasmtime/Cranelift symbol
+appears in the native library. A Dynarmic construction failure is
+a boot error, not a fallback, and `VITASLOP_DYNARMIC=0` is warned
+about and ignored. Building the native crate therefore needs the
+Dynarmic submodule, Boost headers and CMake. The browser build is
+unchanged for now: it still transpiles to WebAssembly and runs the
+parallel `VITASLOP_SMP` engine, which the native hosts no longer
+default to (Dynarmic runs the deterministic baton; asking for SMP
+there is warned about and ignored).
 
 Dynarmic is included as a Git submodule at `external/dynarmic`, pointing
 to [Solven190/Vitaks](https://github.com/Solven190/Vitaks), our fork of

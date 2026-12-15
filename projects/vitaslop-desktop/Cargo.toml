@@ -15,11 +15,9 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-# Dynarmic-only: default-features = false drops the Wasm engine
-# (wasmtime/Cranelift, rayon) from the desktop build,
-# as in the shipped Android build. Building needs the Dynarmic
+# Dynarmic is the only engine. Building needs the Dynarmic
 # submodule, Boost headers and CMake (see the dynarmic crate).
-vitaslop-native = { path = "../vitaslop-native", default-features = false, features = ["dynarmic"] }
+vitaslop-native = { path = "../vitaslop-native" }
 # Playbook runs under `--headless` (`--playbook`, `--tape`, `--discover`).
 vitaslop-playbook = { path = "../vitaslop-playbook" }
 vitaslop-loader = { path = "../vitaslop-loader" }

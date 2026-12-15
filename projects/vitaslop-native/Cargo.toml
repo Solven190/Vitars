@@ -9,21 +9,16 @@ publish.workspace = true
 [lints]
 workspace = true
 
-[features]
-# The Wasm engine: the transpiler plus wasmtime/Cranelift. Still the
-# default here so the conformance harness and engine tests keep it;
-# every shipped host (Android, desktop, playbook tools) turns it off
-# (default-features = false) and ships Dynarmic only, so no
-# wasmtime, Cranelift or rayon reaches them.
-default = ["wasm"]
-wasm = ["dep:wasmtime", "dep:wasmparser", "dep:vitaslop-transpiler"]
-# Dynarmic retail engine. Off by default so a plain native build needs
-# no CMake, Boost or submodule; the shipped hosts enable it.
-dynarmic = ["dep:vitaslop-dynarmic"]
+# No engine features: Dynarmic is the only CPU engine in this crate.
+# Building it needs CMake, Boost headers and the Dynarmic submodule
+# (see the dynarmic crate).
 
 [dependencies]
-vitaslop-dynarmic = { path = "../vitaslop-dynarmic", optional = true, features = ["dynarmic-runtime"] }
-vitaslop-transpiler = { path = "../vitaslop-transpiler", optional = true }
+vitaslop-dynarmic = { path = "../vitaslop-dynarmic", features = ["dynarmic-runtime"] }
+# Stub/ABI types only (Extern, abi): the loader and linker still spell
+# import stubs with them. No transpiled code runs here; the types go
+# with the transpiler itself in its own deletion stage.
+vitaslop-transpiler = { path = "../vitaslop-transpiler" }
 vitaslop-runtime = { path = "../vitaslop-runtime" }
 # SELF/ELF loader. Used by the shared boot path (boot_retail) and the
 # retail integration tests.
@@ -39,13 +34,6 @@ vitaslop-gxp-shader = { path = "../vitaslop-gxp-shader" }
 # feature pulls in wgpu here; the browser path enables the same feature.
 vitaslop-platform = { path = "../vitaslop-platform", features = ["video", "aac"] }
 vitaslop-gpu = { path = "../vitaslop-gpu" }
-# Native wasm engine, behind the `wasm` feature. Only ever built for
-# native hosts, so no effect on the browser blob (which uses the
-# browser's own WebAssembly).
-wasmtime = { version = "46", optional = true }
-# Precise validation errors on the emitted module (wasmtime only says which
-# function failed to compile, not why).
-wasmparser = { version = "0.253", optional = true }
 # GPU backend for rendering the captured GXM stream. Native backends here; the
 # browser path mirrors this over WebGPU in the web crate, sharing the pipeline.
 wgpu = { workspace = true }
@@ -57,59 +45,3 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # which has to be byte-comparable with the browser's to be worth anything.
 tracing = { workspace = true }
 serde_json = "1"
-
-# The Dynarmic-only test build still names transpiler stub types
-# (Extern/Redirect) when checking the linked-stub dedup.
-[dev-dependencies]
-vitaslop-transpiler = { path = "../vitaslop-transpiler" }
-
-# Tests that drive the Wasm engine itself; a Dynarmic-only build
-# skips them instead of failing to compile them.
-
-[[test]]
-name = "arm_media"
-required-features = ["wasm"]
-
-[[test]]
-name = "homebrew_memcpy"
-required-features = ["wasm"]
-
-[[test]]
-name = "homebrew_qsort"
-required-features = ["wasm"]
-
-[[test]]
-name = "homebrew_strings"
-required-features = ["wasm"]
-
-[[test]]
-name = "inline_imports"
-required-features = ["wasm"]
-
-[[test]]
-name = "neon_cache"
-required-features = ["wasm"]
-
-[[test]]
-name = "neon_shift64"
-required-features = ["wasm"]
-
-[[test]]
-name = "register_promotion"
-required-features = ["wasm"]
-
-[[test]]
-name = "retail_boot_probe"
-required-features = ["wasm"]
-
-[[test]]
-name = "runtime_code"
-required-features = ["wasm"]
-
-[[test]]
-name = "smp_atomics"
-required-features = ["wasm"]
-
-[[test]]
-name = "threaded_scheduler"
-required-features = ["wasm"]

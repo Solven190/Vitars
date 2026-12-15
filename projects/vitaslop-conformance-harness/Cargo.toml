@@ -9,9 +9,10 @@ publish.workspace = true
 # Runs the generic conformance corpora against vitaslop's engine. The corpora and
 # their tomls are engine-agnostic (see each suite's README); this crate supplies
 # the corpus's host ABI and the engine-agnostic run/compare loop ([`Engine`],
-# `run_all`), used by BOTH the native (wasmtime) test here and the browser
-# (WebAssembly) runner in vitaslop-web. The lib deps are therefore wasm-safe (no
-# wasmtime); the native engine used by the tests is a dev-dependency only.
+# `run_all`), used by BOTH the native Dynarmic test here and the browser
+# (WebAssembly) runner in vitaslop-web until the browser deletion stage. The
+# lib deps are therefore wasm-safe; the native engine used by the tests is a
+# dev-dependency only.
 [lints]
 workspace = true
 

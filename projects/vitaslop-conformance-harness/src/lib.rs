@@ -1,14 +1,14 @@
 //! The engine-agnostic ARM conformance runner. It runs the generic corpus
 //! (`vitaslop-conformance-suite-arm`) against anything that implements [`Engine`],
-//! comparing each case to its golden. Both the native (wasmtime) test below and
-//! the browser (WebAssembly) runner in `vitaslop-web` drive this same code over
-//! the same embedded corpus, so a green run on both proves the transpiler's output
-//! behaves identically on wasmtime and on the browser's own WebAssembly engine.
+//! comparing each case to its golden. The native test below drives it over
+//! Dynarmic; the browser (WebAssembly) runner in `vitaslop-web` still drives
+//! the same code over the same embedded corpus until the browser deletion
+//! stage, so a green run on both proves the two engines agree on the corpus.
 //!
 //! The corpus uses the Linux ARM EABI as its host I/O convention (so a case runs
 //! identically under qemu, the golden oracle, and our engine). That convention
 //! lives here in [`linux_svc`], defined once and shared by every engine's `svc`
-//! wiring - the engine and transpiler stay free of any syscall convention.
+//! wiring - the engines stay free of any syscall convention.
 
 use vitaslop_conformance_suite_arm::{Case, Expected, Mode};
 use vitaslop_runtime::{Flags, GuestMemory, SvcDispatch, SvcOutcome};
@@ -25,8 +25,8 @@ pub const SYS_EXIT: u32 = 1;
 pub const SYS_WRITE: u32 = 4;
 pub const SYS_EXIT_GROUP: u32 = 248;
 
-/// `svc` numbers (guest r7) that never return, so the transpiler can end decoding
-/// at a `svc` with a statically-known one of them.
+/// `svc` numbers (guest r7) that never return. Kept for the browser
+/// engine's decode; Dynarmic needs no such hint.
 pub const NORETURN_SVC: &[u32] = &[SYS_EXIT, SYS_EXIT_GROUP];
 
 /// The corpus's Linux-EABI host convention as pure logic over guest state:
@@ -85,11 +85,11 @@ pub struct CaseRun {
     pub output: Vec<u8>,
 }
 
-/// An engine that can run one conformance case: transpile `bin` (loaded at
+/// An engine that can run one conformance case: run `bin` (loaded at
 /// [`BASE`], entry [`BASE`], Thumb per `thumb`) over [`MEM_BYTES`] of guest
 /// memory, seed `in_regs`, service the Linux-EABI `svc` convention ([`linux_svc`]),
 /// run to halt, and report the final state. The two implementations are the native
-/// wasmtime `Vm` (test below) and the browser `WebVm` (in `vitaslop-web`).
+/// Dynarmic `Vm` (test below) and the browser `WebVm` (in `vitaslop-web`).
 pub trait Engine {
     fn run_case(
         &mut self,
@@ -114,14 +114,21 @@ pub fn run_all<E: Engine>(engine: &mut E, cases: &[Case]) -> Vec<Outcome> {
     cases
         .iter()
         .map(|case| {
-            let in_regs: Vec<(usize, u32)> =
-                case.in_regs.iter().map(|(&i, &v)| (i as usize, v)).collect();
+            let in_regs: Vec<(usize, u32)> = case
+                .in_regs
+                .iter()
+                .map(|(&i, &v)| (i as usize, v))
+                .collect();
             let thumb = case.mode == Mode::Thumb;
             let detail = match engine.run_case(&case.bin, thumb, &in_regs) {
                 Ok(run) => check(case, &run).err(),
                 Err(e) => Some(format!("run failed: {e}")),
             };
-            Outcome { name: case.name.clone(), pass: detail.is_none(), detail }
+            Outcome {
+                name: case.name.clone(),
+                pass: detail.is_none(),
+                detail,
+            }
         })
         .collect()
 }
@@ -131,7 +138,10 @@ pub fn check(case: &Case, run: &CaseRun) -> Result<(), String> {
     match &case.expected {
         Expected::Output(want) => {
             if run.output != *want {
-                return Err(format!("output mismatch: got {:?} want {:?}", run.output, want));
+                return Err(format!(
+                    "output mismatch: got {:?} want {:?}",
+                    run.output, want
+                ));
             }
         }
         Expected::Regs { regs, flags } => {
@@ -161,10 +171,10 @@ pub fn check(case: &Case, run: &CaseRun) -> Result<(), String> {
 mod tests {
     use super::*;
     use vitaslop_conformance_suite_arm as suite;
-    use vitaslop_native::{run, HostAbi};
+    use vitaslop_native::{HostAbi, run};
     use vitaslop_runtime::SliceMemory;
 
-    /// The native engine's `svc` fn-pointer: wrap wasmtime's rebased memory slice
+    /// The native engine's `svc` fn-pointer: wrap the rebased memory slice
     /// as a `GuestMemory` and delegate to the shared [`linux_svc`] convention.
     fn native_svc(
         _selector: u32,
@@ -177,7 +187,7 @@ mod tests {
         linux_svc(regs, &m, base, out)
     }
 
-    /// The native (wasmtime) engine, driving `vitaslop-native::run`.
+    /// The native Dynarmic engine, driving `vitaslop-native::run`.
     struct NativeEngine;
 
     impl Engine for NativeEngine {
@@ -187,10 +197,18 @@ mod tests {
             thumb: bool,
             in_regs: &[(usize, u32)],
         ) -> Result<CaseRun, String> {
-            let abi = HostAbi { noreturn_svc: NORETURN_SVC, svc: native_svc, ..Default::default() };
-            let r = run(bin, BASE, BASE, thumb, &[], in_regs, &abi)
-                .map_err(|e| format!("{e:?}"))?;
-            Ok(CaseRun { regs: r.regs, flags: r.flags, output: r.output })
+            let abi = HostAbi {
+                noreturn_svc: NORETURN_SVC,
+                svc: native_svc,
+                ..Default::default()
+            };
+            let r =
+                run(bin, BASE, BASE, thumb, &[], in_regs, &abi).map_err(|e| format!("{e:?}"))?;
+            Ok(CaseRun {
+                regs: r.regs,
+                flags: r.flags,
+                output: r.output,
+            })
         }
     }
 
@@ -217,7 +235,9 @@ mod tests {
     #[test]
     #[ignore = "needs ARM_FUZZ_DIR"]
     fn fuzz_dir() {
-        let Some(dir) = std::env::var_os("ARM_FUZZ_DIR") else { return };
+        let Some(dir) = std::env::var_os("ARM_FUZZ_DIR") else {
+            return;
+        };
         let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
             .expect("read ARM_FUZZ_DIR")
             .flatten()
@@ -235,7 +255,10 @@ mod tests {
                 Ok(c) if !c.bin.is_empty() => cases.push(c),
                 Ok(_) => {
                     unusable += 1;
-                    eprintln!("NO GOLDEN {}: no assembled binary - did `regen` finish?", p.display());
+                    eprintln!(
+                        "NO GOLDEN {}: no assembled binary - did `regen` finish?",
+                        p.display()
+                    );
                 }
                 Err(e) => {
                     unusable += 1;
@@ -254,25 +277,5 @@ mod tests {
             outcomes.len()
         );
         assert!(failures.is_empty() && unusable == 0);
-    }
-
-    /// The SAME corpus, transpiled as an SMP build (`VITASLOP_SMP`'s codegen: atomic
-    /// exclusives over a per-instance monitor, real fences, no dirty-mark coalescing). One
-    /// thread runs it, so every golden must still hold exactly - which is what proves the SMP
-    /// lowering equal to the qemu oracle before any second worker is involved.
-    #[test]
-    fn run_cases_smp() {
-        vitaslop_transpiler::set_smp(true);
-        let cases = suite::embedded_cases().expect("load arm corpus");
-        let outcomes = run_all(&mut NativeEngine, &cases);
-        vitaslop_transpiler::set_smp(false);
-        let failures: Vec<&Outcome> = outcomes.iter().filter(|o| !o.pass).collect();
-        assert!(
-            failures.is_empty(),
-            "SMP codegen: {} of {} case(s) failed: {:#?}",
-            failures.len(),
-            outcomes.len(),
-            failures
-        );
     }
 }

@@ -720,13 +720,10 @@ fn native_boot_inner(
     };
     let world = AndroidWorld::new(input);
     let content = boot_content(&files_dir, &game_dir);
-    // No compile cache: that cache holds transpiled, Cranelift-compiled
-    // modules, and this build carries no Wasm engine to make them.
     let mut sched = match boot_retail_exec_content(
         &game_dir,
         Box::new(world),
         QUANTUM_FUEL,
-        None,
         None,
         Some(&content),
     ) {
@@ -1038,7 +1035,6 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
         Box::new(AndroidWorld::new(input)),
         QUANTUM_FUEL,
         Some(&path),
-        None,
         Some(&content),
     ) {
         Ok(next) => next,

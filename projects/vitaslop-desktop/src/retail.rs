@@ -410,11 +410,10 @@ impl RetailGuest {
             vitaslop_platform::heap::trace_large(bytes);
             println!("loaded: heap ledger armed - every live allocation of {} KB or more keeps its backtrace", bytes / 1024);
         }
-        // No compile cache: that cache holds transpiled, Cranelift-compiled modules, and
-        // this build carries no Wasm engine to make them. An old cache directory beside a
-        // game is left alone and skipped by the file walkers.
+        // An old compile-cache directory beside a game is left
+        // alone and skipped by the file walkers.
         let (sched, _stubs) =
-            ThreadedScheduler::from_linked_auto(&linked, env, QUANTUM_FUEL, None, smp)
+            ThreadedScheduler::from_linked_auto(&linked, env, QUANTUM_FUEL, smp)
                 .map_err(|e| format!("scheduler: {e:?}"))?;
         {
             let (live, peak) = vitaslop_platform::heap::live_peak_mb();
