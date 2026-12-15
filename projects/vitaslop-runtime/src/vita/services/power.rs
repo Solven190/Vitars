@@ -105,6 +105,13 @@ pub(in crate::vita) fn power_request_display_on(ctx: &mut GuestCtx, _st: &mut Vi
     ctx.ret(0);
 }
 
+/// int scePowerRequestDisplayOff(void): always 0, as published. The
+/// modelled panel is the host-owned built-in display and stays lit,
+/// so the request changes nothing here.
+pub(in crate::vita) fn power_request_display_off(ctx: &mut GuestCtx, _st: &mut VitaState) {
+    ctx.ret(0);
+}
+
 #[cfg(test)]
 mod power_answer_tests {
     use super::*;
@@ -230,6 +237,37 @@ mod power_answer_tests {
             assert!(
                 matches!(outcome, crate::SvcOutcome::Continue),
                 "scePowerRequestDisplayOn must dispatch, not stop the run"
+            );
+            ctx.regs[0] as i32
+        };
+        assert_eq!(run(&mut mem), 0);
+        assert_eq!(run(&mut mem), 0);
+        assert!(mem.iter().all(|&x| x == 0xEE));
+    }
+
+    #[test]
+    fn request_display_off_answers_zero_and_changes_nothing() {
+        // scePowerRequestDisplayOff, dispatched by raw NID: the published
+        // header declares it always answers 0. The modelled panel is the
+        // host-owned built-in display and stays lit, so nothing changes.
+        // It takes no argument and writes nothing.
+        let mut st = VitaState::new(
+            0,
+            0x400,
+            Box::new(crate::world::DeterministicWorld::default()),
+        );
+        let mut mem = vec![0xEEu8; 0x400];
+        let mut run = |mem: &mut [u8]| {
+            let mut regs = [0u32; 16];
+            regs[0] = 0xDEAD_BEEF;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
+            let mut slice = crate::host_calls::SliceMemory(mem);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
+            let outcome = super::super::super::dispatch(0, 0x160E_B506, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, crate::SvcOutcome::Continue),
+                "scePowerRequestDisplayOff must dispatch, not stop the run"
             );
             ctx.regs[0] as i32
         };

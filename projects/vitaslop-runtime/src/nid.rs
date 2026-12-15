@@ -1907,6 +1907,7 @@ pub mod services {
     pub const POWER_SET_USING_WIRELESS: u32 = 0x4D69_5C1F;
     pub const POWER_GET_USING_WIRELESS: u32 = 0xD541_FF03;
     pub const POWER_REQUEST_DISPLAY_ON: u32 = 0x3EA7_5C88;
+    pub const POWER_REQUEST_DISPLAY_OFF: u32 = 0x160E_B506;
     // SceCommonDialog: shared config for the dialog families, plus the trophy-setup
     // dialog's result read.
     pub const COMMON_DIALOG_SET_CONFIG_PARAM: u32 = 0xBECD_35C8;
@@ -4252,6 +4253,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::POWER_SET_USING_WIRELESS => "scePowerSetUsingWireless",
         sv::POWER_GET_USING_WIRELESS => "scePowerGetUsingWireless",
         sv::POWER_REQUEST_DISPLAY_ON => "scePowerRequestDisplayOn",
+        sv::POWER_REQUEST_DISPLAY_OFF => "scePowerRequestDisplayOff",
         sv::COMMON_DIALOG_SET_CONFIG_PARAM => "sceCommonDialogSetConfigParam",
         sv::COMMON_DIALOG_IS_RUNNING => "sceCommonDialogIsRunning",
         // SceCommonDialog lifecycle. These all had dispatch arms already; without a name
