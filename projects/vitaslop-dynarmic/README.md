@@ -120,10 +120,13 @@ model in places; every divergence must be listed, none silent.
   model. TPIDRURW and TPIDRURO alias one
   host-seeded, guest-writable thread pointer, as in the
   transpiler.
-- Hint instructions exit per execution (PLD included); WFI/WFE/
-  YIELD suspend as quantum. Guest stores and host dispatch writes
-  into a page code was fetched from invalidate the covering blocks
-  on every thread at the next boundary; patching code and
+- Hint instructions execute as in-block NOPs, as in the old
+  engine: PLD/PLI have no architectural effect in this memory
+  model, and WFI/WFE/YIELD/SEV only tune how a core waits while
+  the guest scheduler preempts spin loops itself. Guest stores and
+  host dispatch writes into a page code was fetched from invalidate
+  the covering blocks on every thread at the next boundary;
+  patching code and
   branching to it with no boundary, or with cache maintenance but
   no following ISB, can still reach the stale block for the rest
   of that run. Maintenance followed in the same compiled block by

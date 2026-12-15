@@ -352,7 +352,7 @@ impl DiagRedirects {
 
     fn summary(&self) -> String {
         let mut out = format!(
-            "DIAG ab_config hint_hook=off safe_optimizations=off redirects_taken={} distinct_capped={} overflow={} cap={}",
+            "DIAG ab_config hint_hook=off safe_optimizations=on redirects_taken={} distinct_capped={} overflow={} cap={}",
             self.seq,
             self.entries.len(),
             self.overflow,
@@ -1843,7 +1843,7 @@ mod coherence_tests {
         }
         let summary = diag.summary();
         assert!(
-            summary.contains("hint_hook=off safe_optimizations=off"),
+            summary.contains("hint_hook=off safe_optimizations=on"),
             "{summary}"
         );
         assert!(
