@@ -1954,6 +1954,7 @@ pub(super) fn clib_strrchr(ctx: &mut GuestCtx, s: Ptr, c: i32) -> Ptr {
 }
 
 /// int sceClibStrncasecmp(const char *a, const char *b, SceSize n)
+/// int sce_paf_strncasecmp(const char *s1, const char *s2, SceSize len)
 /// Compare at most `n` bytes, case-insensitively for ASCII. Like the other clib compares
 /// the result is the difference of the first differing (folded) bytes.
 #[hostcall]
@@ -5566,5 +5567,83 @@ mod paf_strncpy_tests {
         assert_eq!(run(&mut b, 0x240, 0x100, 0), 0x240, "returns dst");
         assert_eq!(&b[0x240..0x244], &[0xEE; 4], "zero len writes nothing");
         assert_eq!(&b[0x100..0x130], &src_before[..], "src unchanged");
+    }
+}
+
+#[cfg(test)]
+mod paf_strncasecmp_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sce_paf_strncasecmp`, dispatched by its raw NID: the
+    /// published declaration is the standard `strncasecmp`
+    /// shape, so it compares at most `len` bytes with ASCII
+    /// letters folded to lower case, answers zero when the
+    /// compared bytes are equal, takes the sign of the first
+    /// differing folded byte, never compares past the
+    /// terminator, and writes nothing.
+    #[test]
+    fn paf_strncasecmp_folds_ascii_case_within_len() {
+        const STRNCASECMP: u32 = 0xA601_4289;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        b[0x100..0x104].copy_from_slice(b"AbC\x00");
+        b[0x110..0x114].copy_from_slice(b"aBc\x00");
+        b[0x120..0x124].copy_from_slice(b"abx\x00");
+        b[0x130..0x134].copy_from_slice(b"ABY\x00");
+        b[0x140..0x142].copy_from_slice(b"B\x00");
+        b[0x150..0x152].copy_from_slice(b"a\x00");
+        b[0x160..0x163].copy_from_slice(b"ab\x00");
+        b[0x170..0x174].copy_from_slice(b"ABC\x00");
+        b[0x180] = 0;
+        b[0x190..0x194].copy_from_slice(b"A\x00z\x00");
+        b[0x1A0..0x1A4].copy_from_slice(b"a\x00y\x00");
+        b[0x1B0..0x1B2].copy_from_slice(b"[\x00");
+        b[0x1C0..0x1C2].copy_from_slice(b"\xC0\x00");
+        let before = b.clone();
+        let mut run = |b: &mut [u8], a: u32, c: u32, len: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = a;
+            regs[1] = c;
+            regs[2] = len;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, STRNCASECMP, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{STRNCASECMP:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut b, 0x100, 0x110, 3), 0, "case-only difference");
+        assert_eq!(run(&mut b, 0x120, 0x130, 2), 0, "difference past len");
+        assert!(run(&mut b, 0x120, 0x130, 3) < 0, "x sorts before y");
+        assert!(run(&mut b, 0x130, 0x120, 3) > 0, "y sorts after x");
+        assert!(run(&mut b, 0x140, 0x150, 1) > 0, "folded b sorts after a");
+        assert!(run(&mut b, 0x150, 0x140, 1) < 0, "a sorts before folded b");
+        assert_eq!(run(&mut b, 0x120, 0x130, 0), 0, "zero length");
+        assert_eq!(run(&mut b, 0x160, 0x170, 2), 0, "shared prefix only");
+        assert!(run(&mut b, 0x160, 0x170, 3) < 0, "prefix sorts first");
+        assert!(run(&mut b, 0x170, 0x160, 3) > 0, "longer sorts after");
+        assert_eq!(run(&mut b, 0x180, 0x180, 1), 0, "empty strings");
+        assert!(run(&mut b, 0x180, 0x150, 1) < 0, "empty sorts first");
+        assert_eq!(
+            run(&mut b, 0x190, 0x1A0, 3),
+            0,
+            "past the terminator is not compared"
+        );
+        assert!(
+            run(&mut b, 0x1B0, 0x150, 1) < 0,
+            "non-letters are not folded"
+        );
+        assert!(
+            run(&mut b, 0x1C0, 0x150, 1) > 0,
+            "bytes compare as unsigned char"
+        );
+        assert_eq!(b, before, "nothing is written");
     }
 }
