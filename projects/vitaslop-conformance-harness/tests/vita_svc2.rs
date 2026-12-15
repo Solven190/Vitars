@@ -10,7 +10,7 @@ use vitaslop_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv}
 const SVC2: &[u8] = include_bytes!("../../vitaslop-conformance-suite-vita/svc2-src/svc2.velf");
 
 /// See svc2.c.
-const EXPECTED: &str = "ctrl 0 0 0 2 80340001 1\n\
+const EXPECTED: &str = "ctrl 0 0 0 2 80340022 1\n\
 model 10000 0\n\
 safe 16 4 16 0000a0a1a2a311111111a8a9aaabacad 80100600 80100600 16";
 

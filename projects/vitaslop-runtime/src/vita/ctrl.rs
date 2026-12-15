@@ -302,15 +302,18 @@ const SCE_CTRL_MODE_ANALOG_WIDE: u32 = 2;
 const STICK_CENTRE: u8 = 0x80;
 /// `SCE_CTRL_ERROR_INVALID_ARG`.
 const SCE_CTRL_ERROR_INVALID_ARG: i32 = 0x8034_0001u32 as i32;
+/// `SCE_CTRL_ERROR_INVALID_MODE`.
+const SCE_CTRL_ERROR_INVALID_MODE: i32 = 0x8034_0022u32 as i32;
 
 /// int sceCtrlSetSamplingMode(SceCtrlPadInputMode mode) and its `...Ext` twin: switch the stick
 /// sampling on or off, answering the PREVIOUS mode (psp2/ctrl.h). The two keep their own mode;
 /// which of the sample calls the Ext one governs is not established, so the sticks are sampled
-/// when EITHER mode asks for them.
+/// when EITHER mode asks for them. A mode outside `SceCtrlPadInputMode` (0 through 2) is
+/// `SCE_CTRL_ERROR_INVALID_MODE` and is not recorded.
 pub(super) fn set_sampling_mode(ctx: &mut GuestCtx, st: &mut VitaState, which: usize) {
     let mode = ctx.arg(0);
     let r = if mode > SCE_CTRL_MODE_ANALOG_WIDE {
-        SCE_CTRL_ERROR_INVALID_ARG
+        SCE_CTRL_ERROR_INVALID_MODE
     } else {
         std::mem::replace(&mut st.ctrl.sampling_mode[which], mode) as i32
     };
@@ -635,5 +638,44 @@ mod multicontroller_tests {
         // The same machine the model queries describe: not the TV model.
         assert_eq!(run(&mut st, &mut b, IS_PS_VITA_TV), 0);
         assert_eq!(run(&mut st, &mut b, GET_MODEL), 0x1_0000);
+    }
+
+    /// `sceCtrlSetSamplingMode` and its `...Ext` twin, dispatched by raw
+    /// NID: a mode outside `SceCtrlPadInputMode` (0 through 2) is
+    /// `SCE_CTRL_ERROR_INVALID_MODE` and is not recorded, while the named
+    /// modes answer the previous mode as before.
+    #[test]
+    fn set_sampling_mode_refuses_a_mode_outside_the_enum() {
+        const SET_SAMPLING_MODE: u32 = 0xA497_B150;
+        const SET_SAMPLING_MODE_EXT: u32 = 0xB1DC_4378;
+        const GET_SAMPLING_MODE: u32 = 0xEC75_2AAF;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32, arg: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = arg;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        let invalid = 0x8034_0022u32 as i32;
+        assert_eq!(run(&mut st, &mut b, SET_SAMPLING_MODE, 2), 0);
+        assert_eq!(run(&mut st, &mut b, SET_SAMPLING_MODE, 3), invalid);
+        assert_eq!(run(&mut st, &mut b, SET_SAMPLING_MODE, u32::MAX), invalid);
+        assert_eq!(run(&mut st, &mut b, GET_SAMPLING_MODE, 0x100), 2);
+        assert_eq!(
+            u32::from_le_bytes(b[0x100..0x104].try_into().unwrap()),
+            2,
+            "a refused mode is not recorded"
+        );
+        assert_eq!(run(&mut st, &mut b, SET_SAMPLING_MODE_EXT, 3), invalid);
+        assert_eq!(run(&mut st, &mut b, SET_SAMPLING_MODE_EXT, 1), 0);
     }
 }

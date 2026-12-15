@@ -7,6 +7,6 @@ description = "Service odds and ends: controller sampling mode, console model, A
 # neighbours untouched by a save, out-of-range or NULL refused. Executable form:
 # tests/vita_svc2.rs.
 [out]
-output = """ctrl 0 0 0 2 80340001 1
+output = """ctrl 0 0 0 2 80340022 1
 model 10000 0
 safe 16 4 16 0000a0a1a2a311111111a8a9aaabacad 80100600 80100600 16"""
