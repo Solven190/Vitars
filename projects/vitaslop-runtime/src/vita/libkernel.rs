@@ -899,6 +899,33 @@ pub(super) fn lsdb_livearea_compatibility_mode(_st: &mut VitaState, _title_id: P
     1
 }
 
+/// int sceLsdbUnregisterAppInfoObserver(
+///     SceLsdbAppInfoObserver *observer)
+///
+/// Unregister an AppInfo observer and clear its two fields
+/// (`psp2/lsdb.h` lines 1563-1570): the observer record is the
+/// published eight-byte layout (lines 186-190), a callback word
+/// then a user-data word, it may already be empty, and the
+/// published answer is 0. No observer can be registered in this
+/// runtime - registering one is unhandled, so no registration
+/// exists to remove - so every call is the already-empty case:
+/// both fields are cleared and 0 is answered, and nothing past
+/// the record is written. The header requires a non-NULL
+/// observer and publishes no null answer, so a NULL observer
+/// writes nothing and answers 0 here, stated plainly as the
+/// model rather than a published rule.
+#[hostcall]
+pub(super) fn lsdb_unregister_app_info_observer(
+    ctx: &mut GuestCtx,
+    _st: &mut VitaState,
+    observer: Ptr,
+) -> i32 {
+    if !observer.is_null() {
+        ctx.write_bytes(observer.addr(), &[0u8; 8]);
+    }
+    0
+}
+
 /// int sceAVConfigMuteOn(void)
 ///
 /// Turns mute on (`psp2/avconfig.h` lines 67-73): the published
@@ -7218,5 +7245,53 @@ mod error_history_default_format_tests {
         );
         assert_eq!(st.error_history_default_network_status, Some(5));
         assert!(b[0x108..].iter().all(|&x| x == 0xEE), "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod lsdb_unregister_observer_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceLsdbUnregisterAppInfoObserver`, dispatched by its raw
+    /// NID: the published header clears the observer's two fields
+    /// (callback, then user data, in the eight-byte record) and
+    /// answers 0, including when the observer is already empty.
+    /// Nothing past the record is written.
+    #[test]
+    fn lsdb_unregister_observer_clears_both_fields() {
+        const CALL: u32 = 0x5FCA_F61C;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        let call = |st: &mut VitaState, b: &mut [u8], observer: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = observer;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, CALL, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{CALL:#010x} must dispatch, not stop the run"
+            );
+            regs[0]
+        };
+        b[0x100..0x104].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        b[0x104..0x108].copy_from_slice(&0x9ABC_DEF0u32.to_le_bytes());
+        assert_eq!(call(&mut st, &mut b, 0x100), 0, "unregister succeeds");
+        assert_eq!(&b[0x100..0x108], &[0u8; 8], "both fields are cleared");
+        assert_eq!(call(&mut st, &mut b, 0x100), 0, "already empty succeeds");
+        assert_eq!(&b[0x100..0x108], &[0u8; 8], "still cleared");
+        assert!(
+            b[0x108..].iter().all(|&x| x == 0xEE),
+            "nothing past the record is written"
+        );
+        assert!(
+            b[..0x100].iter().all(|&x| x == 0xEE),
+            "nothing before the record is written"
+        );
     }
 }

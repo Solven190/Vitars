@@ -1378,6 +1378,8 @@ pub mod services {
     pub const LSDB_NEW_EVENT_DATABASE_OPEN: u32 = 0x4C13_7FCC;
     /// sceLsdbGetLiveAreaCompatibilityMode: no compatibility title here, answers the unspecified mode.
     pub const LSDB_GET_LIVEAREA_COMPATIBILITY_MODE: u32 = 0xBE72_A404;
+    /// sceLsdbUnregisterAppInfoObserver: clears both observer fields, answers 0.
+    pub const LSDB_UNREGISTER_APP_INFO_OBSERVER: u32 = 0x5FCA_F61C;
     /// sceAVConfigMuteOn: turns mute on, answers 0.
     pub const AVCONFIG_MUTE_ON: u32 = 0xA16F_1898;
     /// sceSblQafManagerIsAllowKernelDebugForUser: QA flag unset here, answers 0.
@@ -3691,6 +3693,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::LSDB_QUERY_CONTEXT_OPEN => "sceLsdbQueryContextOpen",
         sv::LSDB_NEW_EVENT_DATABASE_OPEN => "sceLsdbNewEventDatabaseOpen",
         sv::LSDB_GET_LIVEAREA_COMPATIBILITY_MODE => "sceLsdbGetLiveAreaCompatibilityMode",
+        sv::LSDB_UNREGISTER_APP_INFO_OBSERVER => "sceLsdbUnregisterAppInfoObserver",
         sv::AVCONFIG_MUTE_ON => "sceAVConfigMuteOn",
         sv::SBL_QAF_IS_ALLOW_KERNEL_DEBUG_FOR_USER => "sceSblQafManagerIsAllowKernelDebugForUser",
         sv::SBL_QAF_IS_ALLOW_ALL_DEBUG_MENU_DISPLAY => "sceSblQafMgrIsAllowAllDebugMenuDisplay",

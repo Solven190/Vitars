@@ -3304,6 +3304,9 @@ fn dispatch_inner(
         sv_nid::LSDB_GET_LIVEAREA_COMPATIBILITY_MODE => {
             cont!(libkernel::lsdb_livearea_compatibility_mode(ctx, st))
         }
+        sv_nid::LSDB_UNREGISTER_APP_INFO_OBSERVER => {
+            cont!(libkernel::lsdb_unregister_app_info_observer(ctx, st))
+        }
         sv_nid::AVCONFIG_MUTE_ON => {
             cont!(libkernel::avconfig_mute_on(ctx, st))
         }
