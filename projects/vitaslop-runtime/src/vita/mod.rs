@@ -3238,6 +3238,9 @@ fn dispatch_inner(
         }
         sv_nid::LSDB_PARSE_VERSION => cont!(libkernel::lsdb_parse_version(ctx, st)),
         sv_nid::LSDB_PARSE_VERSION2 => cont!(libkernel::lsdb_parse_version(ctx, st)),
+        sv_nid::SBL_US_INFORM_UPDATE_ONGOING => {
+            cont!(libkernel::sbl_us_inform_update_ongoing(ctx, st))
+        }
         // Everything else here is an init/register that simply succeeds offline.
         sv_nid::NET_CTL_INIT
         | sv_nid::NP_INIT

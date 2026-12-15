@@ -604,6 +604,26 @@ pub(super) fn lsdb_parse_version(ctx: &mut GuestCtx, version: Ptr) -> i32 {
     }
 }
 
+/// int sceSblUsInformUpdateOngoing(SceUInt32 task,
+///     SceUInt32 percentage)
+///
+/// Report that an update is ongoing. The published header forwards
+/// both arguments unchanged to the registered system-root callback
+/// and, with no callback registered, the call succeeds without
+/// otherwise using the values. No system-root callback can be
+/// registered in this runtime - no registration export is handled
+/// and the modelled process is a retail game, not the system root -
+/// so every call is the no-callback case and answers 0, whatever
+/// task and percentage it carries, and nothing is read or written.
+#[hostcall]
+pub(super) fn sbl_us_inform_update_ongoing(
+    _st: &mut VitaState,
+    _task: u32,
+    _percentage: u32,
+) -> i32 {
+    0
+}
+
 /// `SCE_KERNEL_ERROR_INVALID_ARGUMENT`.
 const SCE_KERNEL_ERROR_INVALID_ARGUMENT: u32 = 0x8002_0005;
 /// `SCE_KERNEL_ERROR_MODULEMGR_NOENT`: no loaded module covers the address.
@@ -4865,5 +4885,47 @@ mod lsdb_parse_version2_tests {
         b[0x100..0x104].copy_from_slice(&0u32.to_le_bytes());
         b[0x104..0x108].copy_from_slice(&5u32.to_le_bytes());
         assert_eq!(run(&mut b, PARSE2, 0x100), -1, "no string data");
+    }
+}
+
+#[cfg(test)]
+mod sbl_us_inform_update_ongoing_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceSblUsInformUpdateOngoing`, dispatched by its raw NID: the
+    /// published header forwards both arguments unchanged to the
+    /// registered system-root callback and, with no callback
+    /// registered, succeeds without otherwise using the values. No
+    /// system-root callback can be registered in this runtime, so
+    /// every task and percentage pair answers 0, including values
+    /// outside any update range, and guest memory is untouched.
+    #[test]
+    fn inform_update_ongoing_answers_zero_without_a_callback() {
+        const INFORM: u32 = 0xD0CB_50AC;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        let mut run = |b: &mut [u8], task: u32, percentage: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = task;
+            regs[1] = percentage;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, INFORM, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{INFORM:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut b, 0, 0), 0);
+        assert_eq!(run(&mut b, 1, 100), 0);
+        assert_eq!(run(&mut b, u32::MAX, 101), 0, "no range is validated");
+        assert_eq!(run(&mut b, 7, u32::MAX), 0, "values are not used");
+        assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
     }
 }
