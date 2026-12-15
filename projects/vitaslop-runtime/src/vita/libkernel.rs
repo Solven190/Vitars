@@ -2236,6 +2236,7 @@ pub(super) fn clib_strncpy(ctx: &mut GuestCtx, dst: Ptr, src: Ptr, len: u32) -> 
 
 /// int sceClibStrncmp(const char *a, const char *b, SceSize len)
 /// int sce_paf_strncmp(const char *s1, const char *s2, SceSize len)
+/// int strncmp(const char *s1, const char *s2, unsigned int n) (SceSysmem)
 #[hostcall]
 pub(super) fn clib_strncmp(ctx: &mut GuestCtx, a: Ptr, b: Ptr, len: u32) -> i32 {
     let x = ctx.read_bytes(a.addr(), len as usize);
@@ -2257,6 +2258,7 @@ pub(super) fn clib_strncmp(ctx: &mut GuestCtx, a: Ptr, b: Ptr, len: u32) -> i32 
 
 /// int sceClibStrcmp(const char *a, const char *b)
 /// int sce_paf_strcmp(const char *s1, const char *s2)
+/// int strcmp(const char *s1, const char *s2) (SceSysmem)
 #[hostcall]
 pub(super) fn clib_strcmp(ctx: &mut GuestCtx, a: Ptr, b: Ptr) -> i32 {
     let x = read_cstr_bytes(ctx, a.addr());
@@ -7707,6 +7709,74 @@ mod sysmem_strlen_tests {
         assert_eq!(run(&mut b, STRNLEN, [0x100, 99]), 0, "empty string");
         assert_eq!(run(&mut b, STRNLEN, [0x130, 99]), 2, "end inside limit");
         assert_eq!(run(&mut b, STRNLEN, [0x200, 300]), 300, "no end in limit");
+        assert_eq!(b, before, "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod sysmem_strcmp_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// The SceSysmem plain `strcmp` and `strncmp` exports,
+    /// dispatched by their raw NIDs: zero for equal strings
+    /// and the sign of the first differing byte, compared
+    /// as unsigned char, otherwise; `strncmp` compares at
+    /// most the given number of bytes. Bytes past a
+    /// terminator are not compared, and nothing is written.
+    #[test]
+    fn sysmem_strcmp_and_strncmp_compare_bytes() {
+        const STRCMP: u32 = 0x0B33_BC43;
+        const STRNCMP: u32 = 0x12CE_E649;
+        assert_eq!(crate::nid::name(STRCMP), "strcmp");
+        assert_eq!(crate::nid::name(STRNCMP), "strncmp");
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        b[0x100..0x104].copy_from_slice(b"abc\x00");
+        b[0x110..0x114].copy_from_slice(b"abd\x00");
+        b[0x120..0x124].copy_from_slice(b"ab\x00x");
+        b[0x130] = 0;
+        b[0x140..0x142].copy_from_slice(b"a\x00");
+        b[0x150..0x152].copy_from_slice(b"\xff\x00");
+        b[0x160..0x164].copy_from_slice(b"a\x00z\x00");
+        b[0x170..0x174].copy_from_slice(b"a\x00y\x00");
+        let before = b.clone();
+        let mut run = |b: &mut [u8], nid: u32, args: [u32; 3]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..3].copy_from_slice(&args);
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut b, STRCMP, [0x100, 0x100, 0]), 0, "equal");
+        assert!(run(&mut b, STRCMP, [0x100, 0x110, 0]) < 0, "c before d");
+        assert!(run(&mut b, STRCMP, [0x110, 0x100, 0]) > 0, "d after c");
+        assert!(run(&mut b, STRCMP, [0x120, 0x100, 0]) < 0, "prefix first");
+        assert!(run(&mut b, STRCMP, [0x100, 0x120, 0]) > 0, "longer after");
+        assert_eq!(run(&mut b, STRCMP, [0x130, 0x130, 0]), 0, "empty");
+        assert!(run(&mut b, STRCMP, [0x130, 0x140, 0]) < 0, "empty first");
+        assert!(run(&mut b, STRCMP, [0x150, 0x140, 0]) > 0, "unsigned");
+        assert_eq!(run(&mut b, STRCMP, [0x160, 0x170, 0]), 0, "past end");
+        assert_eq!(run(&mut b, STRNCMP, [0x100, 0x100, 4]), 0, "equal");
+        assert_eq!(run(&mut b, STRNCMP, [0x100, 0x110, 2]), 0, "past len");
+        assert!(run(&mut b, STRNCMP, [0x100, 0x110, 3]) < 0, "c before d");
+        assert!(run(&mut b, STRNCMP, [0x110, 0x100, 3]) > 0, "d after c");
+        assert_eq!(run(&mut b, STRNCMP, [0x100, 0x110, 0]), 0, "zero len");
+        assert!(run(&mut b, STRNCMP, [0x120, 0x100, 3]) < 0, "prefix first");
+        assert!(run(&mut b, STRNCMP, [0x100, 0x120, 3]) > 0, "longer after");
+        assert_eq!(run(&mut b, STRNCMP, [0x130, 0x130, 1]), 0, "empty");
+        assert!(run(&mut b, STRNCMP, [0x130, 0x140, 1]) < 0, "empty first");
+        assert!(run(&mut b, STRNCMP, [0x150, 0x140, 1]) > 0, "unsigned");
+        assert_eq!(run(&mut b, STRNCMP, [0x160, 0x170, 4]), 0, "past end");
         assert_eq!(b, before, "nothing is written");
     }
 }

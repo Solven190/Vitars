@@ -1041,6 +1041,8 @@ fn dispatch_inner(
         paf_nid::STRNCMP => cont!(libkernel::clib_strncmp(ctx, st)),
         lk_nid::CLIB_STRCMP => cont!(libkernel::clib_strcmp(ctx, st)),
         paf_nid::STRCMP => cont!(libkernel::clib_strcmp(ctx, st)),
+        lk_nid::STRCMP_SYSMEM => cont!(libkernel::clib_strcmp(ctx, st)),
+        lk_nid::STRNCMP_SYSMEM => cont!(libkernel::clib_strncmp(ctx, st)),
         lk_nid::CLIB_STRRCHR => cont!(libkernel::clib_strrchr(ctx, st)),
         paf_nid::STRRCHR => cont!(libkernel::clib_strrchr(ctx, st)),
         lk_nid::CLIB_STRNCASECMP => cont!(libkernel::clib_strncasecmp(ctx, st)),
