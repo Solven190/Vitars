@@ -982,7 +982,8 @@ fn audio_schedule() -> bool {
 }
 
 /// int sceAudioOutSetVolume(int port, SceAudioOutChannelFlag ch, int *vol)
-/// `ch` is a bitmask of channels to set; `vol` points to one value per set channel.
+/// `ch` is a bitmask of channels to set; `vol` always carries the left
+/// value then the right value, and the mask selects which is applied.
 #[hostcall]
 pub(super) fn out_set_volume(
     ctx: &mut GuestCtx,
@@ -993,13 +994,14 @@ pub(super) fn out_set_volume(
 ) -> i32 {
     match st.audio_state.format_of(port) {
         None => -1,
-        Some((backend_port, _)) => {
-            // `vol` carries one entry per bit set in `ch` (L=1, R=2), ascending.
-            let count = (ch & 0x3).count_ones() as usize;
-            if vol.addr() != 0 && count > 0 {
-                let vols: Vec<i32> = (0..count)
-                    .map(|i| ctx.read_u32(vol.addr() + (i as u32) * 4) as i32)
-                    .collect();
+        Some((backend_port, format)) => {
+            // `vol` is the left value then the right value; `ch` bits other
+            // than left (1) and right (2) are ignored.
+            if vol.addr() != 0 && ch & 0x3 != 0 {
+                let vols: [i32; 2] = [
+                    ctx.read_u32(vol.addr()) as i32,
+                    ctx.read_u32(vol.addr() + 4) as i32,
+                ];
                 tracing::debug!(
                     target: "vitaslop::at9",
                     port,
@@ -1012,24 +1014,22 @@ pub(super) fn out_set_volume(
                 // only ever sees the clamped grain. Still handed to the sink as well, for
                 // backends that mix the guest's own untouched PCM - `WebAudioSink` ignores
                 // it now precisely so this is not applied twice.
-                for (c, v) in vols.iter().enumerate().take(2) {
-                    let g = (*v as f32 / 32768.0).clamp(0.0, 1.0);
-                    if let Some(p) = st
-                        .audio_state
-                        .ports
-                        .iter_mut()
-                        .find(|p| p.guest_port == port)
-                    {
-                        p.gain[c] = g;
-                        // A one-channel set on a stereo port applies to both, which is what
-                        // the mask form of `sceAudioOutSetVolume` means when a title sets
-                        // only the left.
-                        if vols.len() == 1 {
-                            p.gain[1] = g;
+                let mut effective = [32768; 2];
+                if let Some(p) = st
+                    .audio_state
+                    .ports
+                    .iter_mut()
+                    .find(|p| p.guest_port == port)
+                {
+                    for (c, v) in vols.iter().enumerate() {
+                        if ch & (1 << c) != 0 {
+                            p.gain[c] = (*v as f32 / 32768.0).clamp(0.0, 1.0);
                         }
                     }
+                    effective = p.gain.map(|g| (g * 32768.0).round() as i32);
                 }
-                st.audio.set_volume(backend_port, &vols);
+                let channels = (format.channels as usize).clamp(1, 2);
+                st.audio.set_volume(backend_port, &effective[..channels]);
             }
             0
         }
@@ -1232,5 +1232,49 @@ mod get_config_tests {
         let voice = run(&mut st, OPEN_PORT, [2, 256, 16_000, 0]);
         assert!(voice > 0);
         assert_eq!(run(&mut st, GET_ADOPT, [2, 0, 0, 0]), 1, "automatic voice");
+    }
+
+    /// `sceAudioOutSetVolume`, dispatched by its raw NID: `vol` always
+    /// carries the left value then the right value, and the channel mask
+    /// selects which of them is applied. Selecting only the right channel
+    /// takes `vol[1]` and leaves the left gain alone, selecting only the
+    /// left takes `vol[0]` and leaves the right gain alone, and mask bits
+    /// other than left and right are ignored.
+    #[test]
+    fn set_volume_mask_selects_from_the_left_right_pair() {
+        const OPEN_PORT: u32 = 0x5BC3_41E4;
+        const SET_VOLUME: u32 = 0x6416_7F11;
+        fn set_volume(st: &mut VitaState, port: i32, ch: i32, vols: [i32; 2]) -> i32 {
+            let mut regs = [0u32; REG_COUNT];
+            (regs[0], regs[1], regs[2]) = (port as u32, ch as u32, 16);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut bytes = vec![0u8; 64];
+            bytes[16..20].copy_from_slice(&vols[0].to_le_bytes());
+            bytes[20..24].copy_from_slice(&vols[1].to_le_bytes());
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, SET_VOLUME, &mut ctx, st);
+            assert!(
+                matches!(out, crate::SvcOutcome::Continue),
+                "set volume must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        }
+        let mut st = VitaState::new(0, 64, Box::new(DeterministicWorld::default()));
+        // MAIN, 512 frames, 48 kHz, stereo.
+        let port = run(&mut st, OPEN_PORT, [0, 512, 48_000, 1]);
+        assert!(port > 0);
+        // Right only: vol[1] is the right value, the left gain stays unity.
+        assert_eq!(set_volume(&mut st, port, 2, [8192, 16384]), 0);
+        assert_eq!(st.audio_state.ports[0].gain, [1.0, 0.5], "right only");
+        // Left only: vol[0] is the left value, the right gain is untouched.
+        assert_eq!(set_volume(&mut st, port, 1, [8192, 32768]), 0);
+        assert_eq!(st.audio_state.ports[0].gain, [0.25, 0.5], "left only");
+        // Both channels, with an undefined mask bit set as well.
+        assert_eq!(set_volume(&mut st, port, 0x7, [16384, 8192]), 0);
+        assert_eq!(st.audio_state.ports[0].gain, [0.5, 0.25], "both channels");
+        // No defined channel selected: nothing changes.
+        assert_eq!(set_volume(&mut st, port, 0x4, [0, 0]), 0);
+        assert_eq!(st.audio_state.ports[0].gain, [0.5, 0.25], "no channel");
     }
 }
