@@ -1,4 +1,4 @@
-//! End-to-end: load the cube velf, transpile+execute its CPU code through the
+//! End-to-end: load the cube velf, execute its CPU code on Dynarmic through the
 //! real Vita host, and assert the captured GXM command stream. This is the
 //! blob-free "it works" signal for milestone 4 - no GPU emulation, no pixels,
 //! just the draw calls and buffers the guest issued.

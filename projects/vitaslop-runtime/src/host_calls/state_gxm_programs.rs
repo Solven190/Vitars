@@ -681,9 +681,9 @@ impl VitaState {
     /// The `SceGxmProgram *` header of the bound FRAGMENT program, resolved from the
     /// handle in the context block. 0 when nothing usable is bound.
     ///
-    /// Resolved on read rather than at bind time: the bind is a store the transpiler can
-    /// inline, and a lookup that happens once per draw instead of once per bind is cheaper
-    /// anyway on a title that rebinds the same program repeatedly.
+    /// Resolved on read rather than at bind time: a lookup that happens once per draw
+    /// instead of once per bind is cheaper on a title that rebinds the same program
+    /// repeatedly.
     pub fn bound_fragment_program_header(&self, ctx: &GuestCtx) -> u32 {
         self.fragment_program_header(self.bound_fragment_program(ctx))
     }

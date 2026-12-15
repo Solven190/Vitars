@@ -84,8 +84,8 @@ pub(super) struct TextureSnapshots {
     /// before this scene has taken one. See [`Self::restamp`] for why a scene shares one.
     pub(super) scene_stamp: u8,
     /// Every guest STACK the host has handed out ([`GuestStacks`]), stamped with every epoch
-    /// this cache advances to ([`Self::stamp_stacks`]), because the transpiler leaves
-    /// SP-relative stores unmarked - see [`GuestMemory::stamp_dirty_pages`].
+    /// this cache advances to ([`Self::stamp_stacks`]), because SP-relative stores
+    /// are left unmarked - see [`GuestMemory::stamp_dirty_pages`].
     pub(super) stacks: GuestStacks,
     /// VERTEX buffer snapshots, by `(guest address, byte length)`.
     ///
@@ -921,100 +921,12 @@ pub(super) fn sampler_narrow_enabled() -> bool {
     *ON.get_or_init(|| crate::knobs::var("VITASLOP_SAMPLER_NARROW").ok().as_deref() != Some("0"))
 }
 
-/// >>> BYTE-SLICE EQUALITY THAT DOES NOT GO THROUGH `memcmp`.
-///
-/// `a == b` on `[u8]` lowers to a `memcmp` LIBCALL, and on `wasm32-unknown-unknown` that is
-/// compiler-builtins' implementation: a byte-at-a-time loop. `-C target-feature=+simd128` does
-/// not change it, because a call into a prebuilt library function is not code LLVM can
-/// vectorise - the flag only helps code it can SEE
-/// [[vitaslop-wasm-simd-must-be-asked-for]].
-///
-/// That matters here because this comparison runs over the whole interleaved vertex buffer of
-/// every multi-stream draw. MEASURED before this existed: the content intern was **2.63 ms of a
-/// 8.20 ms `DRAW TOTAL`** - 32% of all draw work - at an **86.5% HIT RATE**, and a hit is
-/// exactly this comparison. 6.4 MB a frame, one byte per iteration.
-///
-/// Eight bytes at a time instead, with a scalar tail. Identical answer, and the loop is now
-/// something the optimiser can widen further on its own.
-/// # >>> AND IT IS wasm-ONLY, BECAUSE NATIVE `memcmp` IS ALREADY BETTER THAN THIS
-/// On a native target `a == b` calls the platform's `memcmp`, which is hand-written SIMD and
-/// beats an eight-byte Rust loop comfortably. Using this everywhere would have made the desktop
-/// build - the pixel oracle, the headless replay, every test - measurably SLOWER to buy a win
-/// that only exists where the libcall is a byte loop. The `#[cfg]` is the whole point of the
-/// function, not a detail of it.
+/// Byte-slice equality for snapshot comparison. Native `a == b` on `[u8]` calls the
+/// platform's `memcmp`, which is hand-written SIMD and beats a Rust loop, so this is
+/// just that - named so the comparison sites read as one operation.
 #[inline]
 pub(super) fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        a == b
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        bytes_eq_wide(a, b)
-    }
-}
-
-/// The eight-at-a-time comparison itself, compiled on every target so the test below actually
-/// exercises it rather than testing `==` against itself on the host.
-#[inline]
-#[allow(dead_code)]
-pub(super) fn bytes_eq_wide(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let n = a.len();
-    let mut i = 0;
-    while i + 8 <= n {
-        // `try_into` on a fixed-size window compiles to a plain unaligned load; the
-        // `unwrap` cannot fire because the slice is exactly 8 long.
-        let x = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap());
-        let y = u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
-        if x != y {
-            return false;
-        }
-        i += 8;
-    }
-    while i < n {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-#[cfg(test)]
-mod bytes_eq_tests {
-    // The WIDE one by name: `bytes_eq` delegates to `==` off wasm, so testing it on the host
-    // would compare `==` with itself and pass no matter what the eight-byte loop did.
-    use super::bytes_eq_wide as bytes_eq;
-
-    /// The whole point is that it answers exactly what `==` answers, including at every
-    /// boundary of the 8-byte stride and in the scalar tail.
-    #[test]
-    fn it_agrees_with_slice_equality_at_every_length_and_difference() {
-        for len in 0..40usize {
-            let base: Vec<u8> = (0..len).map(|i| (i * 7 + 1) as u8).collect();
-            assert!(bytes_eq(&base, &base.clone()), "len {len}: equal slices");
-            if len > 0 {
-                // At len 0 the "shorter" slice is the same empty slice, so there is nothing to
-                // differ - the case only exists from one byte up.
-                assert!(
-                    !bytes_eq(&base, &base[..len - 1]),
-                    "len {len}: length differs"
-                );
-            }
-            for at in 0..len {
-                let mut other = base.clone();
-                other[at] ^= 0xff;
-                assert!(
-                    !bytes_eq(&base, &other),
-                    "len {len}: a difference at byte {at} was missed - a comparison that reads \
-                     eight bytes at a time must still find a single changed byte anywhere"
-                );
-            }
-        }
-    }
+    a == b
 }
 
 pub(super) fn vertex_fingerprint(bytes: &[u8]) -> u64 {

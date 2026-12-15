@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex};
 use vitaslop_dynarmic::engine::DynarmicEngine;
 use vitaslop_runtime::ImportDispatch;
 use vitaslop_runtime::sched::Scheduler;
-use vitaslop_transpiler::Extern;
+use vitaslop_loader::Extern;
 
 use crate::RunError;
 
@@ -566,7 +566,7 @@ pub use vitaslop_runtime::Reentry as ThreadSpawn;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vitaslop_transpiler as transpiler;
+    use vitaslop_loader as loader;
 
     #[test]
     fn dynarmic_quantum_conversion() {
@@ -585,13 +585,9 @@ mod tests {
             base,
             image,
             mem_bytes: 2 * 1024 * 1024,
-            entries: vec![base, base + 4],
-            arm_entries: Vec::new(),
             externs: Vec::new(),
             redirects: Vec::new(),
             imports: Vec::new(),
-            inline_imports: Vec::new(),
-            noreturn_imports: Vec::new(),
             module_inits: vec![base, base + 4],
             main_entry: base + 4,
             process_param: 0,
@@ -610,22 +606,22 @@ mod tests {
         let mut linked = linked_for_dynarmic_test();
         linked.imports = vec![(1, 2), (1, 2), (1, 3)];
         linked.externs = vec![
-            transpiler::Extern {
+            loader::Extern {
                 addr: 0x1000,
                 import: 0,
             },
-            transpiler::Extern {
+            loader::Extern {
                 addr: 0x1000,
                 import: 1,
             },
         ];
         linked.redirects = vec![
-            transpiler::Redirect {
+            loader::Redirect {
                 addr: 0x2000,
                 target: 0x3000,
                 thumb: true,
             },
-            transpiler::Redirect {
+            loader::Redirect {
                 addr: 0x2000,
                 target: 0x3000,
                 thumb: true,
@@ -634,18 +630,18 @@ mod tests {
         let (externs, redirects) = dynarmic_stubs(&linked).unwrap();
         assert_eq!(externs, [(0x1000, 0)]);
         assert_eq!(redirects, [(0x2000, 0x3000, true)]);
-        linked.externs.push(transpiler::Extern {
+        linked.externs.push(loader::Extern {
             addr: 0x1000,
             import: 2,
         });
         assert!(dynarmic_stubs(&linked).is_err());
         // Thumb bits normalize away, and a stub at redirect+4 is a
         // neighbour, not a veneer-literal collision.
-        linked.externs = vec![transpiler::Extern {
+        linked.externs = vec![loader::Extern {
             addr: 0x2005,
             import: 0,
         }];
-        linked.redirects = vec![transpiler::Redirect {
+        linked.redirects = vec![loader::Redirect {
             addr: 0x2001,
             target: 0x3001,
             thumb: false,
@@ -654,7 +650,7 @@ mod tests {
         assert_eq!(externs, [(0x2004, 0)]);
         assert_eq!(redirects, [(0x2000, 0x3000, true)]);
         // An odd extern on an even redirect's stub still conflicts.
-        linked.externs = vec![transpiler::Extern {
+        linked.externs = vec![loader::Extern {
             addr: 0x2001,
             import: 0,
         }];

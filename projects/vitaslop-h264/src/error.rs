@@ -17,13 +17,13 @@ pub enum Error {
     /// the platform decoder refuses). Never returned for something that was decoded
     /// approximately - nothing here approximates.
     Unsupported(String),
-    /// No platform decoder could be created: no libva on the machine, no WebCodecs in the
-    /// browser, Media Foundation's H.264 MFT missing (an "N" edition of Windows without the
-    /// Media Feature Pack). The caller is expected to fall back on this, so it carries the
+    /// No platform decoder could be created: no libva on the machine, Media Foundation's
+    /// H.264 MFT missing (an "N" edition of Windows without the Media Feature Pack).
+    /// The caller is expected to fall back on this, so it carries the
     /// reason as text rather than dying.
     NoDecoder(String),
     /// The platform decoder was created but failed a call. Carries the platform status code
-    /// where there is one (`HRESULT`, `OSStatus`, `VAStatus`, a DOMException name).
+    /// where there is one (`HRESULT`, `OSStatus`, `VAStatus`).
     Platform {
         /// Which call failed, in the platform's own vocabulary.
         call: &'static str,

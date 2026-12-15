@@ -1,21 +1,19 @@
 //! The desktop's [`AudioSink`]: guest PCM to this machine's speakers, through `cpal`.
 //!
-//! It is the browser's audio path transplanted, not a new design. The producer half is
-//! `vitaslop-web/src/audio.rs` (`WebAudioSink`) and the consumer half is
-//! `vitaslop-web/web/audio-worklet.js`; every policy below - ports SUMMED at their own
-//! positions, the rejoin rules, the carried resample fraction, the sustained-lead cap, the
-//! resume hysteresis, the edge ramps, what counts as an underrun - is theirs, MEASURED there,
-//! and kept identical so a sound difference between the two products is a difference in the
-//! guest's timing and never in how its samples reach a speaker.
+//! Every policy below - ports SUMMED at their own positions, the rejoin rules,
+//! the carried resample fraction, the sustained-lead cap, the resume
+//! hysteresis, the edge ramps, what counts as an underrun - is MEASURED, not
+//! guessed: a sound difference should be a difference in the guest's timing,
+//! never in how its samples reach a speaker.
 //!
-//! Between them sits the same single-producer single-consumer ring the page keeps in a
-//! `SharedArrayBuffer`: interleaved f32 at the DEVICE's rate and channel count, with
-//! monotonic WRITE / READ frame counters. Here it is a slice of atomics shared by an `Arc`.
+//! Between producer and consumer sits a single-producer single-consumer ring:
+//! interleaved f32 at the DEVICE's rate and channel count, with monotonic
+//! WRITE / READ frame counters, a slice of atomics shared by an `Arc`.
 //! `submit` never blocks - the guest's audio thread calls it from inside a host call - and
 //! the device callback never waits on the producer.
 //!
 //! # What it does NOT do
-//! Exactly what the browser's does not: it does not stretch or resync to hide the emulator's
+//! It does not stretch or resync to hide the emulator's
 //! frame rate. A title running below real time starves the device, the callback plays
 //! silence, and that silence is COUNTED ([`AudioStats::underrun_s`]) - the honest report that
 //! the emulator is not fast enough, not an audio fault to paper over.
@@ -28,27 +26,25 @@ use cpal::{FromSample, SizedSample};
 use vitaslop_runtime::audio::{AudioFormat, AudioSink};
 
 /// The rate the Vita's MAIN and BGM ports run at, asked of the device first so the usual
-/// grain is a straight copy (`web/audio.js` asks its AudioContext for the same).
+/// grain is a straight copy.
 const PREFERRED_RATE: u32 = 48_000;
-/// Ring length. `web/audio.js` `RING_SECONDS`.
+/// Ring length, in seconds.
 const RING_SECONDS: f64 = 0.5;
-/// `web/audio-worklet.js` `MAX_LEAD_SECONDS`: the most audio allowed to sit ahead of the
-/// device, judged by the backlog's TROUGH over [`LEAD_WINDOW_SECONDS`] - the sustained lead,
-/// not the height of a burst.
+/// The most audio allowed to sit ahead of the device, judged by the backlog's
+/// TROUGH over [`LEAD_WINDOW_SECONDS`] - the sustained lead, not the height of a burst.
 const MAX_LEAD_SECONDS: f64 = 0.12;
 const LEAD_WINDOW_SECONDS: f64 = 1.0;
 const LEAD_BUCKETS: usize = 16;
-/// `web/audio-worklet.js` `RAMP_FRAMES`: the fade at each gap's edges, so neither is a step.
+/// The fade at each gap's edges, so neither is a step.
 const RAMP_FRAMES: f32 = 64.0;
-/// `web/audio-worklet.js` `RESUME_SECONDS`: once starved, how much must be buffered before
-/// playback resumes. Without it a ring that is chronically nearly empty warbles.
+/// Once starved, how much must be buffered before playback resumes. Without
+/// it a ring that is chronically nearly empty warbles.
 const RESUME_SECONDS: f64 = 0.04;
 
 /// The shared ring. Samples are f32 BITS in atomics: the producer and the device callback run
 /// on different threads, and an atomic per sample is what makes that sound without a lock.
 /// Relaxed per-sample access is enough, because WRITE is published with `Release` after the
-/// samples and READ with `Release` after they were consumed - the same ordering the page's
-/// `Atomics.store` gives it.
+/// samples and READ with `Release` after they were consumed.
 struct Ring {
     data: Box<[AtomicU32]>,
     capacity: u32,
@@ -211,7 +207,7 @@ where
         .map_err(|e| format!("could not open the audio output: {e}"))
 }
 
-/// The device side - `web/audio-worklet.js` `VitaslopAudio.process`, line for line in policy.
+/// The device side: drain the ring into the output stream.
 struct Consumer {
     ring: Arc<Ring>,
     max_lead: u32,
@@ -325,7 +321,7 @@ struct Port {
     cursor: u32,
 }
 
-/// The producer half: `vitaslop-web/src/audio.rs` `WebAudioSink`, over the native ring.
+/// The producer half, over the native ring.
 pub struct NativeAudioSink {
     ring: Arc<Ring>,
     ports: Vec<Port>,
@@ -335,9 +331,8 @@ pub struct NativeAudioSink {
 }
 
 impl NativeAudioSink {
-    /// `WebAudioSink::publish_into`: SUM `frames` of `self.scratch` into the ring at `cursor`
-    /// and return the port's next position. Same rejoin, overrun and frontier rules - see
-    /// the web sink for the measurements behind each.
+    /// SUM `frames` of `self.scratch` into the ring at `cursor` and return the
+    /// port's next position, under the rejoin, overrun and frontier rules below.
     fn publish(&mut self, cursor: u32, frames: u32) -> u32 {
         let r = &*self.ring;
         let write = r.write.load(Relaxed);
@@ -440,7 +435,7 @@ impl AudioSink for NativeAudioSink {
         }
     }
 
-    /// Ignored, as in the browser: `vita::audio::out_output` applies the port volume to the
+    /// Ignored: `vita::audio::out_output` applies the port volume to the
     /// pre-clamp mix, which is the order the hardware runs in.
     fn set_volume(&mut self, port: i32, vols: &[i32]) {
         let _ = (port, vols);
@@ -477,8 +472,8 @@ mod tests {
         NativeAudioSink { ring: r.clone(), ports: Vec::new(), next_port: 0, scratch: Vec::new() }
     }
 
-    /// Two open ports play at the same time and are SUMMED where they overlap - the
-    /// measured defect in the web sink's history was appending them, which took turns.
+    /// Two open ports play at the same time and are SUMMED where they overlap;
+    /// appending them would make them take turns.
     #[test]
     fn two_ports_mix_rather_than_append() {
         let r = ring(4096, 2, 48_000);

@@ -65,156 +65,14 @@ use crate::{SvcOutcome, nid};
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex};
 
-/// The inline form of host import `func_nid` - the code the transpiler emits straight
-/// into the guest instead of trapping to the host - or `None` for every NID with real
-/// behaviour, which is nearly all of them.
+/// >>> THE HOST CALLS THAT MUST RUN ON THE WORKER THAT OWNS THEIR BACKING OBJECT.
 ///
-/// The one place that decides what may be inlined, because only this crate knows what
-/// a NID means. Three shapes qualify and no others:
-/// - a pure read through a guest pointer (the GXM reflection getters);
-/// - a read of a host value that cannot change while guest code runs (the mirror block -
-///   see [`mirror`]);
-/// - a read-modify-write of state the guest OWNS, whose contended cases still reach the
-///   host. That is the GXM context setters ([`gxmctx`]) and the uncontended half of a
-///   lightweight mutex ([`lwwork`]), and the second one is only admissible because on the
-///   device that half is userspace too;
-/// - a BULK move or compare over guest memory and nothing else (the `sceClibMem*` trio in
-///   [`libkernel`]), which is the first shape whose reach the guest chooses rather than the
-///   emitter, and so the first whose guard is arithmetic rather than a constant.
-/// Whether the module about to be linked will run under the PREEMPTIVE scheduler.
-///
-/// The HOST MIRROR block only exists under that scheduler - it is refreshed at its single
-/// resume point - and one mirrored value, the RTC wall tick, is a pure function of the virtual
-/// clock only there ([`crate::vita::mirror::SLOT_RTC_LO`] states the contract). The linker runs
-/// BEFORE any `VitaState` exists, so the answer cannot be read off one; a frontend that stands
-/// up the threaded scheduler says so here first.
-///
-/// Defaults to FALSE, which is the safe direction: an entry point that forgets to set it loses
-/// an optimisation, where the other default would serve a clock the contract does not cover.
-static PREEMPTIVE_LINK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Declare that the next [`link`](crate::link::link) is for a preemptive run. See
-/// [`PREEMPTIVE_LINK`].
-pub fn set_preemptive_linking(on: bool) {
-    PREEMPTIVE_LINK.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether the module about to be linked will run its guest threads AT ONCE on several
-/// workers (the browser's `VITASLOP_SMP=1`). Off by default, like [`PREEMPTIVE_LINK`] and for
-/// the same reason: the linker runs before any `VitaState` exists.
-static SMP_LINK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Declare that the next [`link`](crate::link::link) is for a PARALLEL run. See
-/// [`smp_inline_filter`] for what that refuses.
-pub fn set_smp_linking(on: bool) {
-    SMP_LINK.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether the next link is for a parallel run - see [`set_smp_linking`].
-pub fn smp_linking() -> bool {
-    SMP_LINK.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// >>> WHICH INLINE FORMS SURVIVE PARALLEL GUEST EXECUTION, and what the rest become.
-///
-/// Every inline form was admitted under one of the argument shapes in [`inline_op`]'s doc, and
-/// two of those shapes lean on ONE guest thread running at a time:
-///
-/// - the MIRROR block's contract is "cannot change while guest code runs". Under SMP a
-///   refresh on one worker lands while another worker's thread is mid-slice. A single GLOBAL
-///   word survives that - a vblank count or a constant is simply a newer value, as it is on
-///   hardware - but a PER-THREAD slot does not (`CURRENT_THREAD`, `THREAD_ID`, the spin
-///   budget, the yield flags: there is one block and several current threads), and a two-word
-///   PAIR can tear (the clock's low word from one refresh, its high word from the next).
-/// - the LOCK forms are check-then-store with no compare-and-swap, correct only because nothing
-///   else can run between the check and the store.
-///
-/// So under SMP: plain global mirror reads stay; the vblank read keeps its value but loses its
-/// parking budget (a spin then burns its worker until the fuel preempts it, which on a separate
-/// core costs nobody else anything); every per-thread, paired or lock form is refused and runs
-/// as the host call it always could have been - under the host mutex, which is what makes it
-/// atomic with every other host call. The guest-owned read-modify-writes (GXM context setters,
-/// the uniform ring, `sceClib` bulk ops) are untouched: on hardware those are plain userspace
-/// code too, with exactly the races the guest itself has.
-///
-/// A NID whose handler needs the RUN worker's JavaScript (see
-/// [`smp_owner_only`]) may not take the non-suspending trap either: the parallel scheduler can
-/// only forward a call it is allowed to suspend.
-/// `VITASLOP_SMP_LWMUTEX_INLINE` (default on): whether a parallel link inlines the lightweight
-/// mutex as compare-and-swaps (`InlineOp::LwMutexSmp`) rather than refusing it.
-fn smp_lwmutex_inline() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        crate::knobs::var("VITASLOP_SMP_LWMUTEX_INLINE")
-            .ok()
-            .as_deref()
-            != Some("0")
-    })
-}
-
-fn smp_inline_filter(
-    func_nid: u32,
-    op: vitaslop_transpiler::InlineOp,
-) -> Option<vitaslop_transpiler::InlineOp> {
-    use vitaslop_transpiler::InlineOp as I;
-    let global_slot = |s: u32| s == mirror::SLOT_VCOUNT || s == mirror::SLOT_SA_BANK;
-    // The per-thread and paired forms have SMP spellings (see each `InlineOp`): the thread
-    // words become instance globals, the clocks one atomic 64-bit word, the elided yield a test
-    // of THIS worker's runnable count. Measured reason they are worth it: a football title's
-    // loop threads poll `GetThreadId` / `GetProcessTimeWide` / `DelayThread(0)` ~16,000 times
-    // a frame each, and as host calls that doubled the parallel run's frame (`smp25e`).
-    let clock = |slot: u32| match slot {
-        s if s == mirror::SLOT_CLOCK_LO => Some(false),
-        s if s == mirror::SLOT_RTC_LO => Some(true),
-        _ => None,
-    };
-    match op {
-        I::LoadMirror { slot } if slot == mirror::SLOT_THREAD_ID => {
-            Some(I::ThreadWord { cur: false })
-        }
-        I::LoadMirror { slot } if slot == mirror::SLOT_CURRENT_THREAD => {
-            Some(I::ThreadWord { cur: true })
-        }
-        I::LoadMirror { slot } => global_slot(slot).then_some(op),
-        I::LoadMirrorParking { slot, .. } => global_slot(slot).then_some(I::LoadMirror { slot }),
-        I::LoadMirrorPair { slot } => clock(slot).map(|rtc| I::LoadClock64 { rtc }),
-        I::StoreMirrorPair { slot } => clock(slot).map(|rtc| I::StoreClock64 { rtc }),
-        I::DelayYield { cap, .. } => Some(I::SmpDelayYield { cap }),
-        // The lightweight mutex has a compare-and-swap spelling (see `I::LwMutexSmp` and
-        // `lwwork::CONTENDED`) - the device's own userspace take. `VITASLOP_SMP_LWMUTEX_INLINE=0`
-        // is the arm back to the host call.
-        I::LwMutexLock { layout, .. } if smp_lwmutex_inline() => {
-            Some(I::LwMutexSmp { layout, lock: true })
-        }
-        I::LwMutexUnlock { layout, .. } if smp_lwmutex_inline() => Some(I::LwMutexSmp {
-            layout,
-            lock: false,
-        }),
-        I::LwMutexLock { .. }
-        | I::LwMutexUnlock { .. }
-        | I::KernelMutexLock { .. }
-        | I::KernelMutexUnlock { .. } => None,
-        I::Fast if smp_owner_only(func_nid) => None,
-        other => {
-            // Anything else that names a mirror slot is a form added after this filter was
-            // written; refuse it until someone has made the argument above for it.
-            if other.mirror_slot().is_some_and(|s| !global_slot(s)) {
-                return None;
-            }
-            Some(other)
-        }
-    }
-}
-
-/// >>> THE HOST CALLS THAT MUST RUN ON THE WORKER THAT OWNS THE EMULATOR'S JAVASCRIPT.
-///
-/// Under the parallel browser scheduler a host call normally runs on the worker whose guest
-/// thread made it, under the host mutex. These cannot: their handlers reach an object that
-/// exists in ONE worker's JavaScript heap - a WebCodecs decoder (whose pictures also arrive on
-/// that worker's event loop), the storage worker's synchronous reader, the page relay for
-/// location. From anywhere else the handle names a different object, or none. So the calling
-/// thread is suspended and the call is FORWARDED to the run worker, which dispatches it and
-/// hands the registers back.
+/// Under a parallel scheduler a host call normally runs on the worker whose guest thread
+/// made it, under the host mutex. These cannot: their handlers reach an object that exists
+/// on ONE worker - a media decoder, the storage reader, the location relay. From anywhere
+/// else the handle names a different object, or none. So the calling thread is suspended
+/// and the call is FORWARDED to the owning worker, which dispatches it and hands the
+/// registers back.
 ///
 /// Chosen by LIBRARY rather than call by call: the whole family shares the backing object,
 /// the calls are rare next to a frame's GXM traffic, and a family member left off would be a
@@ -238,12 +96,12 @@ pub fn smp_forwarded(func_nid: u32, storage_on_workers: bool) -> bool {
         "sceAvcdec",
         "sceVideodec",
         "sceMp4",
-        // The whole-movie player decodes through the same WebCodecs decoder the run worker
-        // owns. MEASURED: an SMP guest worker's GetVideoData reached it and panicked.
+        // The whole-movie player decodes through the same decoder the owning worker
+        // holds. MEASURED: an SMP guest worker's GetVideoData reached it and panicked.
         "sceAvPlayer",
         "sceAudiodec",
-        // NOT sceAudioOut: its sink writes a SharedArrayBuffer ring through per-WORKER views
-        // (`vitaslop_web::audio::install_ring`), so it runs on whichever worker calls it.
+        // NOT sceAudioOut: its sink writes a shared ring through per-WORKER views, so it
+        // runs on whichever worker calls it.
         // MEASURED forwarded (tel25f/g): it was the per-frame forward that parked a baseball and
         // a football title's audio threads behind every present.
         "sceAudioIn",
@@ -273,21 +131,21 @@ pub fn smp_forwarded(func_nid: u32, storage_on_workers: bool) -> bool {
         return true;
     }
     // A family's COMMON DIALOG calls (`sceSaveDataDialog*`, `sceNpTrophySetupDialog*`) are the
-    // dialog state machine in `services` - host state only, no file and no JavaScript - and a
+    // dialog state machine in `services` - host state only, no file - and a
     // title polls their status once a frame. Forwarded, each poll parked its thread until the
     // run worker's present was over (a football title: 62 of 158 forwards a window).
     if name.contains("Dialog") {
         return false;
     }
     // The system/app PARAMETER getters answer constants (`services::app_util::apputil_*_param_get_*`) -
-    // no state, no file, no JavaScript - and a title may poll them every frame: MEASURED a fighting
+    // no state, no file - and a title may poll them every frame: MEASURED a fighting
     // title (`sw25r`) 96 forwards a window of `sceAppUtilSystemParamGetInt`.
     if name.starts_with("sceAppUtilSystemParam") || name.starts_with("sceAppUtilAppParam") {
         return false;
     }
-    // The families whose ONLY JavaScript is the storage reader. The others that read files
-    // (`sceAppUtil`, `sceSaveData`, `sceNpTrophy`, `scePvf`, `sceLiveArea`) stay forwarded:
-    // they are rare, and not every call in them has been audited for other JS.
+    // The families whose only owner-only backing is the storage reader. The others that
+    // read files (`sceAppUtil`, `sceSaveData`, `sceNpTrophy`, `scePvf`, `sceLiveArea`) stay
+    // forwarded: they are rare, and not every call in them has been audited.
     if storage_on_workers && (name.starts_with("sceIo") || name.starts_with("sceFios")) {
         return false;
     }
@@ -298,85 +156,20 @@ pub fn smp_forwarded(func_nid: u32, storage_on_workers: bool) -> bool {
 /// [`crate::host_calls::VitaEnv::smp_call_is_self_contained`] under the host lock, runs the call
 /// locally when it says so, and forwards it otherwise.
 ///
-/// `sceAudiodecDecode` serves two codecs under one NID: AT9 (pure Rust) and a movie's AAC (the
-/// run worker's WebCodecs). MEASURED (`sw25r`): 200 AT9 decodes a window were forwarded,
-/// each parking its audio thread until the run worker's present was over.
+/// `sceAudiodecDecode` serves two codecs under one NID: AT9 (pure Rust) and a movie's AAC
+/// (the owning worker's decoder). MEASURED (`sw25r`): 200 AT9 decodes a window were
+/// forwarded, each parking its audio thread until the owner's present was over.
 pub fn smp_forward_per_call(func_nid: u32) -> bool {
     matches!(func_nid, ad_nid::DECODE | ad_nid::DECODE_N_FRAMES)
 }
 
-pub fn inline_op(func_nid: u32) -> Option<vitaslop_transpiler::InlineOp> {
-    let op = inline_op_one_baton(func_nid)?;
-    if smp_linking() {
-        return smp_inline_filter(func_nid, op);
-    }
-    Some(op)
-}
-
-/// [`inline_op`] as the one-baton scheduler has it - every form, under the arguments in the
-/// module docs. [`smp_inline_filter`] narrows this for a parallel run.
-fn inline_op_one_baton(func_nid: u32) -> Option<vitaslop_transpiler::InlineOp> {
-    if no_inline_imports() {
-        return None;
-    }
-    if func_nid == gxm_nid::SET_FRAGMENT_TEXTURE && no_inline_texture() {
-        return None;
-    }
-    if no_inline_clib() && is_clib_bulk(func_nid) {
-        return None;
-    }
-    if is_uniform_reserve(func_nid) && (no_inline_reserve() || uniform_poison()) {
-        return None;
-    }
-    if func_nid == gxm_nid::SET_UNIFORM_DATA_F && (no_inline_uniform_data() || uniform_watch()) {
-        return None;
-    }
-    gxm::inline_op(func_nid)
-        .or_else(|| display::inline_op(func_nid))
-        .or_else(|| libkernel::inline_op(func_nid))
-        .or_else(|| {
-            let preemptive = PREEMPTIVE_LINK.load(std::sync::atomic::Ordering::Relaxed);
-            services::inline_op(func_nid, preemptive).or_else(|| {
-                (!no_inline_mutex())
-                    .then(|| sync::inline_op(func_nid, preemptive))
-                    .flatten()
-            })
-        })
-        .or_else(|| {
-            (!no_inline_lwmutex())
-                .then(|| lwsync::inline_op(func_nid))
-                .flatten()
-        })
-        .or_else(|| {
-            (!no_inline_delay())
-                .then(|| threadmgr::inline_op(func_nid))
-                .flatten()
-        })
-        .or_else(|| {
-            (!no_inline_stubs())
-                .then(|| stub_inline_op(func_nid))
-                .flatten()
-        })
-}
-
-/// `VITASLOP_NO_INLINE_DELAY`: route every `sceKernelDelayThread` through the host, leaving
-/// every other inline form on. The scoped A/B arm for the elided-yield form
-/// ([`vitaslop_transpiler::InlineOp::DelayYield`]), and the way to see every yield in the
-/// host-call histogram again - an inlined one never reaches the host.
-fn no_inline_delay() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::knobs::flag("VITASLOP_NO_INLINE_DELAY"))
-}
-
-// The NIDs whose `dispatch` arm is exactly `cont!(..)`, DERIVED from the dispatch table
-// itself by `build.rs`: `DISPATCH_CONT_ONLY`, `DISPATCH_CONT_ONLY_ARMS` and
-// `dispatch_arm_is_cont_only`. See that script for why the set is generated, not written.
-include!(concat!(env!("OUT_DIR"), "/dispatch_cont_only.rs"));
+// The NIDs the `dispatch` table has an arm for, DERIVED from the table itself by
+// `build.rs`: `dispatch_handles`. See that script for why the set is generated, not written.
+include!(concat!(env!("OUT_DIR"), "/dispatch_handles.rs"));
 
 /// Host functions that never return to their guest caller: the handler always ends the run
 /// (or the calling thread for good), so the instructions after a call to one are never reached
-/// from it. The transpiler stops discovery there, as after a noreturn `svc`, instead of walking
-/// the padding and literals behind the call as code. Kept to calls whose handler can ONLY stop:
+/// from it. Kept to calls whose handler can ONLY stop:
 /// `__stack_chk_fail` ([`libkernel::stack_chk_fail`]) is a fatal check by definition, and
 /// `sceLibSspStackChkFail` is its SceLibSsp alias, the same entry point.
 pub fn never_returns(func_nid: u32) -> bool {
@@ -386,328 +179,17 @@ pub fn never_returns(func_nid: u32) -> bool {
     )
 }
 
-/// Whether `func_nid`'s handler can only ever CONTINUE, so the transpiler may route the
-/// call through the non-suspending trap ([`vitaslop_transpiler::abi::IMPORT_FAST_NAME`]).
-///
-/// # This list is DERIVED, not written
-/// The admissibility test is the SHAPE of the dispatch arm: `cont!(handler(..))` in
-/// [`dispatch`] is an unconditional `Continue` around a handler that returns NOTHING, so it
-/// cannot block, reschedule, flip or exit whatever the guest passes it - a handler returning
-/// `()` has no channel through which to ask for a suspension, because the `SvcOutcome` IS
-/// that channel. `build.rs` reads that shape off `src/vita/mod.rs` and generates
-/// `dispatch_arm_is_cont_only`, so the fast set and the dispatch table cannot disagree.
-///
-/// That closes the footgun the hand-written list documented and could not enforce: a handler
-/// that grows a parking path has to start returning its own `SvcOutcome`, which takes its arm
-/// out of the `cont!` shape, which takes it out of this set - one edit, mechanically. And it
-/// closes the other direction, which cost more: the written list named 22 NIDs drawn from ONE
-/// racing title's profile, while 683 arms (872 NIDs) qualify. On a device capture of a fighting title
-/// 318 of 456 host calls a frame took the suspending path; nearly all of them are `cont!`
-/// arms that no profile had ever put in front of anyone.
-///
-/// # What is NOT in the set, and why nothing has to be excluded by name
-/// Every handler that can park returns its outcome, so the shape test already refuses it:
-/// `sceGxmFinish` and `sceGxmNotificationWait` (a small target's completion parks the thread
-/// there in the browser - `VitaState::complete_scene_async`), `sceGxmDisplayQueueAddEntry` and
-/// `sceSharedFbEnd` (`Flip`), every wait (sema, cond, event flag, thread end, vblank,
-/// framebuffer), `sceKernelDelayThread`, the thread and process exits, the blocking IO reads,
-/// the fibers, and the audio/camera inputs. [`FAST_EXCLUDED`] exists for a handler that IS
-/// `cont!` yet must not be fast anyway, and an entry there needs a named reason.
-///
-/// `sceGxmEndScene` is out for the same structural reason - its arm returns an `SvcOutcome` -
-/// and it is worth saying why that is still right now that the arm happens to return
-/// `Continue` on every path: the completion this area parks for has moved between EndScene
-/// and the guest's own GPU wait twice, and the arm shape is where that choice is expressed.
-///
-/// The one scheduler path that does NOT go through `SvcOutcome` is `VitaState::pending_early`
-/// (the browser drains it after a suspension). It is written in exactly one function,
-/// `gxm::complete_scenes_through`, reached only from those same three handlers - so it cannot
-/// be raised by anything the shape test admits. That is the whole argument for an empty
-/// exclusion list, and it is the thing to re-check if a new handler ever sets that field.
-///
-/// # Preemption, which is the one thing a fast call cannot do
-/// The fast trap cannot suspend, so a host-call quantum that expires on one only raises a flag
-/// for the next suspending call. That is not the browser's only preemption mechanism and never
-/// was: the transpiler emits a SOFTWARE FUEL counter on guest loop BACK EDGES, which is what
-/// reaches a loop making no suspending call at all (see `browser_sched::preempt_note`). A spin
-/// waiting on another thread still yields there.
-///
-/// # The A/B arms, and why the DEFAULT is still the old list
-/// Three points from ONE build, chosen at run time:
-/// - `VITASLOP_NO_FAST_IMPORT=1` - nothing is fast, every call takes the suspending trap;
-/// - the default - the hand-written 22 ([`CURATED_FAST_NIDS`]), i.e. today's behaviour;
-/// - `VITASLOP_FAST_IMPORT_CURATED=1` - the old hand-written 22 (the falsifier; derived is now the default).
-///
-/// The derived set is not the default YET, and that is deliberate: it is one of three
-/// independent guest-CPU changes in flight, and they are being priced in ONE batch against a
-/// SHARED baseline of today's defaults - on a machine whose control spread at the median is
-/// 2.6 ms, three separate batches means three warm-ups and three control spreads for one
-/// question. Flip the default here when that batch has priced it; the derivation, the tests
-/// and the exclusion list do not change when it does.
-pub fn fast_nid(func_nid: u32) -> bool {
-    if no_fast_import() {
-        return false;
-    }
-    // A parallel run forwards these to the run worker, which needs a suspension to do it.
-    if smp_linking() && smp_owner_only(func_nid) {
-        return false;
-    }
-    if fast_import_derived() {
-        return fast_admissible(func_nid);
-    }
-    CURATED_FAST_NIDS.contains(&func_nid)
-}
-
-/// Whether the DERIVED rule admits `func_nid`: its dispatch arm is exactly `cont!(..)` and it
-/// is not held back by name. Separate from [`fast_nid`] because the knob decides which SET is
-/// in use and this decides what is IN the derived one - and the tests have to reach the second
-/// question whatever the first is answering today.
-fn fast_admissible(func_nid: u32) -> bool {
-    dispatch_arm_is_cont_only(func_nid) && !FAST_EXCLUDED.iter().any(|(n, _)| *n == func_nid)
-}
-
-/// A NID whose dispatch arm IS `cont!(..)` and which must still not be routed through the
-/// non-suspending trap, with the reason it is held back.
-///
-/// The parking handlers all return their own `SvcOutcome`, so the shape test refuses them
-/// without help. What lands here is the kind the type system cannot see: a handler that
-/// returns a plain value and can still leave its call unfinished - today, the SceMp4 arms that
-/// call back into the title (`SvcOutcome::CallGuest` is decided by the dispatch wrapper, not
-/// by the arm's shape). A reason in a list beats a reason in a commit message.
-pub const FAST_EXCLUDED: &[(u32, &str)] = &[
-    // SceMp4 reading a movie through the TITLE's own file functions calls back into the guest
-    // mid-call (`SvcOutcome::CallGuest`, see `video::MovieSource::Guest`), and the browser runs
-    // that on a nested JSPI stack the guest's stack has to suspend for. Every arm that can reach
-    // a read - open (the header), the unit fetches, and the two teardowns (the title's close
-    // and its allocator's free) - is `cont!` in shape and must still take the suspending trap.
-    (
-        sv_nid::MP4_OPEN_FILE,
-        "can call the title's file functions (CallGuest)",
-    ),
-    (
-        sv_nid::MP4_CLOSE_FILE,
-        "can call the title's file functions (CallGuest)",
-    ),
-    (
-        sv_nid::MP4_STOP_FILE_STREAMING_C05DFF01,
-        "can call the title's file functions (CallGuest)",
-    ),
-    (
-        sv_nid::MP4_GET_NEXT_UNIT_8BE0E3D3,
-        "can call the title's file functions (CallGuest)",
-    ),
-    (
-        sv_nid::MP4_GET_STREAM_INFO,
-        "can call the title's file functions (CallGuest)",
-    ),
-    // SceAvPlayer calls back into the title from EVERY arm: the event callback (a STOP at the
-    // movie's natural end is delivered from whichever call notices it), the frame allocator,
-    // and the title's own file functions for the source (`avplayer::deliver` and friends).
-    // MEASURED: a title's intro movie aborted the browser run at its first call after
-    // AddSource - "routed through the NON-SUSPENDING trap but its handler returned CallGuest".
-    (
-        avp_nid::INIT,
-        "calls the title's allocator / event callback (CallGuest)",
-    ),
-    (
-        avp_nid::ADD_SOURCE,
-        "calls the title's file functions (CallGuest)",
-    ),
-    (
-        avp_nid::START,
-        "delivers events to the title's callback (CallGuest)",
-    ),
-    (
-        avp_nid::STOP,
-        "delivers events to the title's callback (CallGuest)",
-    ),
-    (
-        avp_nid::PAUSE,
-        "delivers events to the title's callback (CallGuest)",
-    ),
-    (
-        avp_nid::RESUME,
-        "delivers events to the title's callback (CallGuest)",
-    ),
-    (
-        avp_nid::CLOSE,
-        "calls the title's free / file close (CallGuest)",
-    ),
-    (
-        avp_nid::IS_ACTIVE,
-        "can deliver the natural-end STOP event (CallGuest)",
-    ),
-    (
-        avp_nid::CURRENT_TIME,
-        "can deliver the natural-end STOP event (CallGuest)",
-    ),
-    (
-        avp_nid::JUMP_TO_TIME,
-        "reads through the title's file functions (CallGuest)",
-    ),
-    (
-        avp_nid::SET_LOOPING,
-        "can deliver the natural-end STOP event (CallGuest)",
-    ),
-    (
-        avp_nid::STREAM_COUNT,
-        "can deliver the natural-end STOP event (CallGuest)",
-    ),
-    (
-        avp_nid::GET_STREAM_INFO,
-        "can deliver the natural-end STOP event (CallGuest)",
-    ),
-    (
-        avp_nid::ENABLE_STREAM,
-        "can deliver the natural-end STOP event (CallGuest)",
-    ),
-    (
-        avp_nid::DISABLE_STREAM,
-        "can deliver the natural-end STOP event (CallGuest)",
-    ),
-    (
-        avp_nid::GET_VIDEO_DATA,
-        "allocates frames / reads through the title (CallGuest)",
-    ),
-    (
-        avp_nid::GET_AUDIO_DATA,
-        "reads through the title's file functions (CallGuest)",
-    ),
-    // The six typed Value getters can call back into the title through the
-    // null-access callback a title stored with setNullAccessCallback, so
-    // they must take the suspending trap even though their arms are `cont!`
-    // in shape.
-    (
-        json_nid::VALUE_GET_BOOLEAN,
-        "can call the title's null-access callback (CallGuest)",
-    ),
-    (
-        json_nid::VALUE_GET_INTEGER,
-        "can call the title's null-access callback (CallGuest)",
-    ),
-    (
-        json_nid::VALUE_GET_UINTEGER,
-        "can call the title's null-access callback (CallGuest)",
-    ),
-    (
-        json_nid::VALUE_GET_STRING,
-        "can call the title's null-access callback (CallGuest)",
-    ),
-    (
-        json_nid::VALUE_GET_ARRAY,
-        "can call the title's null-access callback (CallGuest)",
-    ),
-    (
-        json_nid::VALUE_GET_OBJECT,
-        "can call the title's null-access callback (CallGuest)",
-    ),
-];
-
-/// The hand-written fast list as it stood before the set was derived, and still the DEFAULT
-/// until the derived set is priced - it is the middle point of the A/B, so one build can hold
-/// "today's 22" against "all-slow" and "derived" without a second binary in the comparison.
-///
-/// `the_curated_list_is_a_subset_of_the_derived_one` holds it to the derivation: every name
-/// here must still be admitted by the shape test, so this cannot quietly become a second,
-/// divergent opinion about what may suspend.
-pub const CURATED_FAST_NIDS: &[u32] = &[
-    gxm_nid::DRAW,
-    gxm_nid::DRAW_PRECOMPUTED,
-    gxm_nid::BEGIN_SCENE,
-    gxm_nid::SET_VISIBILITY_BUFFER,
-    gxm_nid::COLOR_SURFACE_GET_DATA,
-    gxm_nid::COLOR_SURFACE_GET_STRIDE_IN_PIXELS,
-    gxm_nid::PAD_HEARTBEAT,
-    lw_nid::SIGNAL_LW_COND,
-    lw_nid::TRY_LOCK_LW_MUTEX,
-    sync_nid::UNLOCK_MUTEX,
-    sync_nid::SIGNAL_COND,
-    lk_nid::CLIB_MSPACE_MALLOC,
-    lk_nid::CLIB_MSPACE_MEMALIGN,
-    lk_nid::CLIB_MSPACE_FREE,
-    lk_nid::GET_TLS_ADDR,
-    ngs_nid::VOICE_GET_STATE_DATA,
-    ngs_nid::SYSTEM_UPDATE,
-    ngs_nid::VOICE_SET_PARAMS_BLOCK,
-    pm_nid::POWER_TICK,
-    sv_nid::APP_MGR_GET_APP_STATE,
-    sv_nid::SYSTEM_GESTURE_UPDATE_TOUCH_RECOGNIZER,
-    sv_nid::SYSTEM_GESTURE_GET_TOUCH_EVENTS_COUNT,
-];
-
-/// Whether to use the DERIVED fast set - every `cont!` dispatch arm, 872 NIDs over 683 arms -
-/// rather than the 22 hand-picked ones. **DERIVED IS THE DEFAULT**;
-/// `VITASLOP_FAST_IMPORT_CURATED=1` is the falsifier that restores the hand-written list.
-/// Read at LINK time, so it must be set for the whole run.
-///
-/// # Why the default moved, and what it rests on
-/// The old list was hand-written from ONE racing title's host-call profile, so every other
-/// title paid a JSPI stack switch on calls that provably cannot suspend. The derivation is
-/// not a judgement: a handler that returns `()` has no channel through which to ask for a
-/// suspension, because `SvcOutcome` IS that channel - so `cont!(handler(..))` is the whole
-/// admissibility test, and a handler that later grows a parking path must start returning an
-/// outcome, which takes its arm out of the shape and out of the set in the same edit.
-///
-/// MEASURED, desktop browser, a fighting title, seven sampled frames per arm: the share of
-/// host calls taking the NON-SUSPENDING trap goes from a median of ~21% to ~45%, with six of
-/// the seven derived samples above the curated median. The frames are not paired, so that is
-/// a direction and a magnitude rather than a precise figure - but the mechanism is not in
-/// doubt (a suspending call is a stack switch; a fast one is a direct call), and the picture
-/// is unchanged: 72 of 72 shots bit-identical across three titles, one build, a knob per arm.
-/// The wall-clock effect is UNMEASURED - this rig's browser timing could not resolve effects
-/// of this size - so do not quote a millisecond figure for it.
-fn fast_import_derived() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !crate::knobs::flag("VITASLOP_FAST_IMPORT_CURATED"))
-}
-
-fn no_fast_import() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::knobs::flag("VITASLOP_NO_FAST_IMPORT"))
-}
-
-/// The calls whose handler is EXACTLY `ctx.ret(0)` - a constant return and nothing else -
-/// so the transpiler can emit the constant and never cross the boundary
-/// ([`vitaslop_transpiler::InlineOp::RetConst`]).
-///
-/// # Why this list is written out rather than derived
-/// "The handler currently returns 0" is not the admissibility test; "the handler is DEFINED
-/// as a constant return" is. A stub that grows a body later must lose its inline form in the
-/// same edit, and a list in one place is what makes that a visible edit rather than a silent
-/// divergence between a dispatch arm and the code emitted for it. `the_inlined_stubs_are_stubs`
-/// in `vitaslop-native/tests/inline_imports.rs` asserts each one still dispatches to a bare
-/// return.
-///
-/// # What these cost, which is why a no-op is worth inlining at all
-/// MEASURED in desktop Chrome on a retail racer's race: `sceNgsPatchGetInfo` and
-/// `sceNgsVoicePatchSetVolumesMatrix` are **198 calls per guest frame each**, together 32% of
-/// every host call the title makes, at ~1.14 us of pure crossing each.
-///
-/// >>> THE TWO PATCH-VOLUME CALLS ARE NOT HERE ANY MORE, AND THEY NEVER SHOULD HAVE BEEN.
-/// They were listed when they were stubs; they then grew the bodies that apply a routing
-/// volume to the mixer, and stayed listed - so every build that inlines played every NGS
-/// voice at unity while the dispatch arm looked right. MEASURED on a fighting title: the mix
-/// peaked at 3.1x full scale and clipped 16% of its grains, its stage music buried under
-/// full-level crowd and effects. `the_inlined_stubs_are_stubs` could not catch it: the bodies
-/// change only HOST state, and the test compares guest memory.
-///
-/// `sceKernelSetGPO` is here for the same reason and needs one extra word: its handler writes
-/// `VitaState::gpo`, which NOTHING reads - it is a devkit LED - and logs at `vitaslop::gpo`.
-/// It is withheld while that log target is selected, the same way the uniform forms are
-/// withheld while their diagnostics are on: an instrument that reports nothing because the
-/// call it watches was inlined imitates its own subject
-/// [[vitaslop-instrument-failure-imitating-its-subject]].
 /// >>> THE CALLS WHOSE HANDLER READS OR WRITES THE VFP ARGUMENT FILE: a `float`/`double`
 /// parameter (AAPCS-VFP passes it in s0.., not r0..r3) or a float return (s0).
 ///
-/// A frontend that marshals only the core argument registers across a host call - the
-/// browser's traps read r0..r3, sp, lr and pc and leave every other lane ZERO, because a
-/// getter per lane on every call is most of what a call costs there - has to widen the read
-/// for exactly these, or the handler sees 0.0 for every float it is passed. MEASURED on an
-/// action title in the desktop browser: `sceGxmDepthStencilSurfaceSetBackgroundDepth(1.0)`
-/// arrived as 0.0, every world pass cleared its depth to 0 under a LESS test, every draw
-/// failed it, and the picture was its sky alone and then black, forever - while the same
-/// module on the desktop, which passes the whole file, drew the world.
+/// A frontend that marshals only the core argument registers across a host call - reading
+/// r0..r3, sp, lr and pc and leaving every other lane ZERO, because a getter per lane on
+/// every call is most of what a call costs - has to widen the read for exactly these, or
+/// the handler sees 0.0 for every float it is passed. MEASURED on an action title:
+/// `sceGxmDepthStencilSurfaceSetBackgroundDepth(1.0)` arrived as 0.0, every world pass
+/// cleared its depth to 0 under a LESS test, every draw failed it, and the picture was its
+/// sky alone and then black, forever - while the same module with the whole file passed
+/// drew the world.
 ///
 /// The return direction needs it too: a handler RETURNING 0.0 into a lane the frontend
 /// never read compares equal to the zero it started from, so the write-back skips it and the
@@ -742,294 +224,6 @@ pub fn float_abi(func_nid: u32) -> bool {
             | sv_nid::MOTION_GET_ANGLE_THRESHOLD
             | voice_nid::SET_VOLUME
     )
-}
-
-fn stub_inline_op(func_nid: u32) -> Option<vitaslop_transpiler::InlineOp> {
-    use crate::nid::{ngs as n, sysmem as sm};
-    let is_stub = matches!(
-        func_nid,
-        n::SYSTEM_SET_FLAGS
-            | n::VOICE_BYPASS_MODULE
-            | n::VOICE_GET_PARAMS_OUT_OF_RANGE
-            | n::SYSTEM_LOCK
-            | n::SYSTEM_UNLOCK
-    );
-    if is_stub {
-        return Some(vitaslop_transpiler::InlineOp::RetConst { value: 0 });
-    }
-    // `sceKernelSetGPO` returns VOID, so its handler leaves r0 holding the argument - which
-    // makes it a `Nop` and not a `RetConst { value: 0 }`. Handing back 0 where the call used
-    // to hand back its own argument is a different program, and `the_inlined_stubs_are_stubs`
-    // catches exactly that (it did).
-    (func_nid == sm::SET_GPO && !gpo_log_selected()).then_some(vitaslop_transpiler::InlineOp::Nop)
-}
-
-/// Whether the log filter names the `vitaslop::gpo` target, which WITHHOLDS the inline form
-/// for `sceKernelSetGPO`. See [`stub_inline_op`].
-fn gpo_log_selected() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::knobs::log_filter().contains("gpo"))
-}
-
-/// `VITASLOP_NO_INLINE_STUBS`: route the constant-return stubs through the host, leaving
-/// every other inline form on.
-///
-/// A SCOPED A/B switch like the others, and here it is mostly a DIAGNOSTIC switch rather than
-/// a price tag: an inlined call is absent from the call histogram, and the histogram is how
-/// "which unimplemented calls does this title make" gets answered. Set this and every stub is
-/// back on the host and back in the counts. The link line that lists what was inlined says the
-/// same thing without a rerun.
-///
-/// Read through [`crate::knobs`] and listed in `OVERRIDABLE`, so a live page on a PHONE can
-/// throw it between two runs of one build - which is the machine where a crossing is ~20 us and
-/// this family is worth the most. Read at LINK time, so it must be set for the whole run.
-fn no_inline_stubs() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::knobs::flag("VITASLOP_NO_INLINE_STUBS"))
-}
-
-/// The three NIDs [`no_inline_clib`] scopes over. Named here rather than tested against
-/// `libkernel::inline_op`'s output, because the switch is about which CALLS are rerouted and
-/// the answer must not change if a fourth form is ever added to that function for a NID this
-/// switch was never meant to cover.
-fn is_clib_bulk(func_nid: u32) -> bool {
-    use crate::nid::libkernel as lk;
-    matches!(
-        func_nid,
-        lk::CLIB_MEMCPY | lk::CLIB_MEMSET | lk::CLIB_MEMCMP
-    )
-}
-
-/// `VITASLOP_NO_INLINE_CLIB`: route `sceClibMemcpy`, `sceClibMemset` and `sceClibMemcmp`
-/// through the host, leaving every other inline form on.
-///
-/// A SCOPED A/B switch like [`no_inline_lwmutex`], and it is BOTH of the things those two
-/// switches are separately: a price tag and a correctness falsifier.
-///
-/// As a price tag, it is the only way to learn what this family is worth. The three are 13%
-/// of a real title's host calls, so turning the whole mechanism off to measure them buys a
-/// baseline that also moves ~11,000 other calls a frame and every preemption point with them
-/// - against which 500,000 crossings over a run are not separable.
-///
-/// As a falsifier, it is the switch to reach for first if a title ever renders differently
-/// after this change. These forms are the first that WRITE a range the guest sizes, so they
-/// are the first that could plausibly corrupt memory rather than merely answer wrongly - and
-/// they are also the first that owe the guest-store dirty map a range stamp, which is a
-/// browser-only path a desktop run cannot exercise at all. Both arms write the same bytes by
-/// construction (the handler and `emit_dirty_range`'s `memory.copy` do the same move), so a
-/// picture that CHANGES when this is set is a real divergence and one that does not clears
-/// the forms.
-///
-/// Read through [`crate::knobs`] and listed in `OVERRIDABLE`, so a live page on a PHONE can
-/// throw it between two runs of one build - which is the only machine whose answer counts.
-/// Read at LINK time, so it must be set for the whole run.
-fn no_inline_clib() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::knobs::flag("VITASLOP_NO_INLINE_CLIB"))
-}
-
-/// The two NIDs [`no_inline_reserve`] and the poison knob scope over.
-fn is_uniform_reserve(func_nid: u32) -> bool {
-    use crate::nid::gxm as g;
-    matches!(
-        func_nid,
-        g::RESERVE_VERTEX_DEFAULT_UNIFORM_BUFFER | g::RESERVE_FRAGMENT_DEFAULT_UNIFORM_BUFFER
-    )
-}
-
-/// `VITASLOP_NO_INLINE_RESERVE`: route `sceGxmReserve{Vertex,Fragment}DefaultUniformBuffer`
-/// through the host, leaving every other inline form on.
-///
-/// A SCOPED A/B switch like [`no_inline_texture`], and for the same two reasons at once.
-/// As a price tag it is the only way to weigh this family: it is 1,189 crossings a frame on
-/// one title, and the whole-mechanism switch moves ~11,000 and every preemption point with
-/// them, so that baseline cannot separate it. As a falsifier it is the first thing to reach
-/// for if a title's uniforms ever look wrong after this change - both arms compute the same
-/// buffer from the same three words (`gxmctx::UNIFORM_RING_*` and the handle's memoised
-/// size), so a picture that CHANGES when this is set is a real divergence between the two
-/// writers and one that does not clears the form.
-///
-/// Read through [`crate::knobs`] and listed in `OVERRIDABLE`, so a live page on a PHONE can
-/// throw it between two runs of one build. Read at LINK time, so it must be set for the
-/// whole run.
-fn no_inline_reserve() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::knobs::flag("VITASLOP_NO_INLINE_RESERVE"))
-}
-
-/// Whether `VITASLOP_GXM_UNIFORM_POISON` is on, which WITHHOLDS the inline reserve.
-///
-/// Not a knob of its own - it is the diagnostic that fills a freshly reserved vertex buffer
-/// with a quiet NaN so a lane the guest never wrote is distinguishable from one it wrote
-/// zero into (`crate::host_calls::poison_uniform_buffer`). An inlined call never reaches the host,
-/// so the fill would simply stop happening and the instrument would report "the guest wrote
-/// every lane" for every draw - an instrument whose failure imitates its subject
-/// [[vitaslop-instrument-failure-imitating-its-subject]]. So the form is withheld while the
-/// poison is on rather than emitting an approximation of it.
-fn uniform_poison() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::knobs::var_os("VITASLOP_GXM_UNIFORM_POISON").is_some())
-}
-
-/// `VITASLOP_NO_INLINE_UNIFORM_DATA`: route `sceGxmSetUniformDataF` through the host,
-/// leaving every other inline form on.
-///
-/// The scoped A/B switch for the largest single host call a real title has left once the
-/// draw state, the texture binds and the default-uniform reserves are inlined - **1,106
-/// calls a frame on a retail race, 58% of what it still makes.** It is also the
-/// falsifier to reach for first if a title's uniforms ever look wrong after this change,
-/// which matters more here than for the other forms: this one writes the bytes a shader
-/// reads, so a fault in it is a wrong PICTURE rather than a missing one.
-///
-/// Read through [`crate::knobs`] and listed in `OVERRIDABLE`, so a live page on a PHONE can
-/// throw it between two runs of one build. Read at LINK time, so it must be set for the
-/// whole run.
-fn no_inline_uniform_data() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::knobs::flag("VITASLOP_NO_INLINE_UNIFORM_DATA"))
-}
-
-/// Whether `VITASLOP_UNIFORM_WATCH` names anything, which WITHHOLDS the inline form.
-///
-/// The watch names the guest code that wrote a uniform, and it lives inside the handler
-/// (`vita::gxm::report_uniform_write`). An inlined call never reaches the host, so with the
-/// form on, the one instrument for "who wrote this uniform" would report NOTHING and read as
-/// "nobody writes it" - the failure mode
-/// [[vitaslop-instrument-failure-imitating-its-subject]] is about. Same treatment
-/// [`uniform_poison`] gets, and for the same reason.
-fn uniform_watch() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        crate::knobs::var("VITASLOP_UNIFORM_WATCH").is_ok_and(|s| !s.trim().is_empty())
-    })
-}
-
-/// `VITASLOP_NO_INLINE_LWMUTEX`: route the lightweight-mutex lock and unlock through the
-/// host, leaving every other inline form on.
-///
-/// A SCOPED A/B switch, and it exists because the whole-mechanism one
-/// ([`no_inline_imports`]) cannot answer what one family is worth. Turning everything off
-/// changes ~11,000 host calls a frame and moves every preemption point with them; against
-/// that baseline a family worth ~1,000 calls is inside the noise, which is exactly the
-/// position the draw-state work was left in on the browser.
-///
-/// It also has to be reachable from a PHONE, which is the only machine whose answer counts
-/// (a desktop crossing is cheap enough that a count-based win barely registers there). So
-/// it is read through [`crate::knobs`] and listed in `OVERRIDABLE`, and a live page can
-/// throw it between two runs of the same build.
-///
-/// Read at LINK time, so it must be set for the whole run.
-fn no_inline_lwmutex() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::knobs::flag("VITASLOP_NO_INLINE_LWMUTEX"))
-}
-
-/// `VITASLOP_NO_INLINE_MUTEX`: route `sceKernelLockMutex`/`sceKernelUnlockMutex` through the
-/// host, leaving every other inline form on.
-///
-/// The scoped A/B arm for the heavyweight lock pair, and the falsifier for the one change it
-/// rests on - the mutex's ownership moving out of `VitaState` and into guest memory
-/// ([`crate::vita::kmutex`]). With the knob set the emitted form is gone but the TABLE is still
-/// where the state lives, so a run that differs between the arms is the emitted code, and one
-/// that differs from a build before the table is the move. Two questions, and only this
-/// separates them.
-fn no_inline_mutex() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::knobs::flag("VITASLOP_NO_INLINE_MUTEX"))
-}
-
-/// `VITASLOP_NO_INLINE_TEXTURE`: route `sceGxmSetFragmentTexture` through the host,
-/// leaving every other inline form on.
-///
-/// A SCOPED A/B switch like [`no_inline_lwmutex`], but it exists for a different reason, and
-/// the difference is the point: this one is a CORRECTNESS falsifier, not a price tag. The
-/// inline copy form took over a call every fragment texture bind in the title goes through
-/// (1,275 a frame in a race), so it is the one change that can make a texture DISAPPEAR - and
-/// the report that some text went missing came from a phone, against a build whose desktop
-/// "verification" compared two different screens. Without a knob, answering it means
-/// rebuilding an old revision and getting the user to run it; with one, it is a line typed
-/// into the live page's knobs box and one run.
-///
-/// It only answers anything because both paths write the SAME bytes: the handler ends in
-/// `gxmctx::set_texture_binding` and the emitted code writes that slot directly, held together
-/// by `the_texture_binding_layout_is_closed`. So a picture that CHANGES when this is set is a
-/// real divergence between the two writers, and one that does not clears the inline form.
-///
-/// Read at LINK time, so it must be set for the whole run.
-fn no_inline_texture() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::knobs::flag("VITASLOP_NO_INLINE_TEXTURE"))
-}
-
-/// Which of the two writers of the context's texture slots reach the host this run, as
-/// `(direct binds, precomputed-state binds)`.
-///
-/// Read by the empty-bindings report, which counts both and must say which half of its own
-/// tally is complete: a report that presents a partial count as a complete one is worse than no
-/// count [[vitaslop-inlined-host-calls-escape-both-watchpoints]].
-///
-/// **The two knobs are NOT interchangeable, and reading them as if they were cost a run.**
-/// `VITASLOP_NO_INLINE_TEXTURE` routes only `sceGxmSetFragmentTexture`; the
-/// `BindPrecomputedState` form stays inlined under it, so a run with that knob set reports
-/// `0 precomputed-state binds` on a title making thousands of them. Only
-/// `VITASLOP_NO_INLINE_IMPORTS` makes both halves complete.
-pub(crate) fn texture_slot_writers_are_host_routed() -> (bool, bool) {
-    let all = no_inline_imports();
-    (all || no_inline_texture(), all)
-}
-
-/// `VITASLOP_NO_INLINE_IMPORTS`: route every host call through the host, even the
-/// ones the transpiler could emit inline.
-///
-/// This is the A/B switch for the inline mechanism, and it earns its keep because
-/// inlining changes how much wasm the guest executes, which changes fuel consumption,
-/// which changes WHERE the preemptive scheduler switches threads - so an inlined build
-/// legitimately reports a different determinism signature without computing anything
-/// differently. Turning inlining off is how a signature is compared against a
-/// pre-inlining run, which is the only way to tell a real behaviour change from that
-/// re-interleaving. Read at LINK time, so it must be set for the whole run.
-///
-/// Read through [`crate::knobs`], not `std::env`. The browser has no environment
-/// [[vitaslop-browser-has-no-env]], so an `env` read here made the A/B switch for the whole
-/// inline mechanism unreachable on the ONE engine whose host-call cost is the reason the
-/// mechanism exists: a phone pays ~36% of its host-call time in the CROSSING, against a
-/// desktop where inlining ~1,089 calls a frame is worth 3.5%. Measuring what inlining buys
-/// there could only ever be extrapolated from here. Exactly the defect the call-site
-/// profiler below had, and for the same reason.
-///
-/// (Do not name another knob with its literal `VITASLOP_*` token in a doc comment here: the
-/// `KNOBS.md` indexer treats any such token as a READ SITE, and the cross-reference then
-/// overwrites that knob's real entry with this one's summary.)
-fn no_inline_imports() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::knobs::flag("VITASLOP_NO_INLINE_IMPORTS"))
-}
-
-/// >>> EVERY SETTING THAT DECIDES WHICH IMPORTS ARE EMITTED INLINE, as a short token for a
-/// compiled-module cache key. These choices are made here at LINK time and baked into the
-/// module, so a cache named only by the transpiler's own settings served the INLINED module
-/// to a run that had switched an inline family off - MEASURED: a lightweight-mutex A/B
-/// loaded the cached module in 68 ms and measured the very form it meant to remove. Every
-/// reader the link consults belongs in this list; a new one that is missing makes its own
-/// A/B silently void on any cached boot.
-pub fn inline_settings_fingerprint() -> String {
-    let bits = [
-        no_inline_imports(),
-        no_inline_stubs(),
-        no_inline_delay(),
-        no_inline_clib(),
-        no_inline_reserve(),
-        no_inline_uniform_data(),
-        no_inline_lwmutex(),
-        no_inline_mutex(),
-        no_inline_texture(),
-        smp_lwmutex_inline(),
-    ];
-    let word = bits
-        .iter()
-        .enumerate()
-        .fold(0u32, |w, (i, &b)| w | (u32::from(b) << i));
-    format!(";inline{word:x}")
 }
 
 /// Diagnostic call-site profiler (`VITASLOP_DBG_CALLSITES`): counts host calls
@@ -1604,8 +798,8 @@ fn dispatch_inner(
             "call"
         );
     }
-    // Diagnostic (`RUST_LOG=vitaslop::gxmcall=trace`, with `VITASLOP_NO_INLINE_IMPORTS=1` so the
-    // inlined setters reach here too): every GXM call in order with its first four args - the
+    // Diagnostic (`RUST_LOG=vitaslop::gxmcall=trace`): every GXM call in order with its
+    // first four args - the
     // ORDER a title sets programs, reserves uniform buffers and draws in, which is state no
     // single call can show.
     if library_nid == nid::lib::SCE_GXM {
@@ -2657,17 +1851,14 @@ fn dispatch_inner(
         gxm_nid::TEXTURE_GET_FORMAT => cont!(gxm::texture_get_format(ctx, st)),
         // Texture filters: write the min/mag/mip filter into the guest's own control word 0,
         // where the hardware keeps it - so a getter reads it back, a by-value copy of the struct
-        // carries it, and the getter can be INLINED into guest code (see `gxm::texword0`).
+        // carries it (see `gxm::texword0`).
         gxm_nid::TEXTURE_SET_MIN_FILTER => cont!(gxm::texture_set_min_filter(ctx)),
         gxm_nid::TEXTURE_SET_MAG_FILTER => cont!(gxm::texture_set_mag_filter(ctx)),
         gxm_nid::TEXTURE_SET_MIP_FILTER => cont!(gxm::texture_set_mip_filter(ctx)),
         gxm_nid::TEXTURE_SET_GAMMA_MODE => cont!(gxm::texture_set_gamma_mode(ctx, st)),
         gxm_nid::SET_FRAGMENT_UNIFORM_BUFFER => cont!(gxm::set_uniform_buffer(ctx, "fragment")),
         gxm_nid::SET_VERTEX_UNIFORM_BUFFER => cont!(gxm::set_uniform_buffer(ctx, "vertex")),
-        // Texture getters: pure field reads of the guest's control word 0. Every one of these
-        // ALSO has an inline form (`gxm::inline_op`), so on a build that inlines its imports the
-        // guest never reaches these at all - which is the point, since `GetLodBias` alone was the
-        // hottest host call one title makes.
+        // Texture getters: pure field reads of the guest's control word 0.
         gxm_nid::TEXTURE_GET_MIPMAP_COUNT => cont!(gxm::texture_get_mipmap_count(ctx, true)),
         gxm_nid::TEXTURE_GET_MIPMAP_COUNT_UNSAFE => cont!(gxm::texture_get_mipmap_count(ctx, false)),
         gxm_nid::TEXTURE_GET_STRIDE => cont!(gxm::texture_get_stride(ctx, st)),
@@ -4424,7 +3615,7 @@ mod frame_boundary_tests {
     use crate::host_calls::VitaState;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// Dispatch one NID with the given r0..r3 and report the outcome's kind. The
     /// distinction under test is coarse (does this count a display frame or not), so
@@ -4450,265 +3641,6 @@ mod frame_boundary_tests {
             SvcOutcome::CallGuest => "CallGuest",
             SvcOutcome::Fatal(m) => panic!("dispatch refused the call: {m}"),
         }
-    }
-
-    /// >>> THE HANDLERS THAT CAN PARK ARE NOT IN THE DERIVED FAST SET.
-    ///
-    /// The generated table is only as good as the shape test `build.rs` applies to the arms,
-    /// and the failure that would matter is silent: a mis-parse that admitted a PARKING
-    /// handler makes the browser end the run the first time that call blocks. So every
-    /// suspending handler this engine has is named here with the outcome it owes, and
-    /// required to be absent. `sceGxmEndScene` is the one the old hand-written list called
-    /// out in prose; it is here with the other eighteen, and it is excluded now for a
-    /// structural reason rather than a remembered one - its arm returns an `SvcOutcome`.
-    #[test]
-    fn no_parking_handler_is_fast() {
-        let parks: &[(u32, &str)] = &[
-            (
-                gxm_nid::END_SCENE,
-                "a small target's completion parks the thread in the browser",
-            ),
-            (
-                gxm_nid::FINISH,
-                "completes the frame's scenes at the guest's own GPU wait",
-            ),
-            (
-                gxm_nid::NOTIFICATION_WAIT,
-                "the same completion, on one notification",
-            ),
-            (
-                gxm_nid::DISPLAY_QUEUE_ADD_ENTRY,
-                "Flip - the frame ends here",
-            ),
-            (gxm_nid::WAIT_EVENT, "waits on the GXM event"),
-            (
-                sv_nid::SHARED_FB_END,
-                "Flip - a SceSharedFb title's present",
-            ),
-            (lw_nid::WAIT_LW_COND, "parks until signalled"),
-            (lw_nid::LOCK_LW_MUTEX, "parks behind the owner"),
-            (sync_nid::LOCK_MUTEX, "parks behind the owner"),
-            (sync_nid::WAIT_SEMA, "parks until signalled"),
-            (sync_nid::WAIT_COND, "parks until signalled"),
-            (
-                sync_nid::WAIT_EVENT_FLAG,
-                "parks until the pattern is satisfied",
-            ),
-            (tm_nid::DELAY_THREAD, "Reschedule - that IS the call"),
-            (tm_nid::EXIT_THREAD, "ThreadExit"),
-            (lk_nid::EXIT_PROCESS, "Halt"),
-            (lk_nid::WAIT_THREAD_END, "parks until the thread ends"),
-            (lk_nid::START_THREAD, "hands the CPU to the new thread"),
-            (lk_nid::WAIT_SIGNAL, "parks until signalled"),
-            (display_nid::WAIT_VBLANK_START, "parks until the vblank"),
-            (
-                display_nid::WAIT_SET_FRAME_BUF,
-                "parks until the flip is taken",
-            ),
-            (io_nid::IO_READ, "a blocking read"),
-            (audio_nid::OUT_OUTPUT, "parks when the port's queue is full"),
-            (audioin_nid::INPUT, "parks for the capture period"),
-            (fiber_nid::RUN, "switches stacks"),
-            (rudp_nid::POLL_WAIT, "parks for its timeout"),
-        ];
-        for (nid_fn, why) in parks {
-            // Against the DERIVED rule, not against `fast_nid`: which SET is in use is a knob,
-            // and a test that only asked the knob would go quiet on the day the default flips.
-            assert!(
-                !fast_admissible(*nid_fn),
-                "{} is admitted by the derived rule but {why} - a fast call that suspends ENDS \
-                 the run in the browser. Its dispatch arm must return its own SvcOutcome.",
-                nid::name(*nid_fn)
-            );
-            assert!(
-                !fast_nid(*nid_fn),
-                "{} is in the fast set in use but {why}",
-                nid::name(*nid_fn)
-            );
-            assert!(
-                !DISPATCH_CONT_ONLY.contains(nid_fn),
-                "{} was read off the dispatch table as a `cont!` arm and it is not one - \
-                 build.rs has mis-parsed the match",
-                nid::name(*nid_fn)
-            );
-        }
-    }
-
-    /// >>> EVERY NID [`fast_nid`] ROUTES THROUGH THE NON-SUSPENDING TRAP REALLY CANNOT SUSPEND.
-    ///
-    /// The browser binds that trap to a plain function: a handler that returned anything but
-    /// `Continue` there would end the run. So the WHOLE derived set is dispatched here with
-    /// zeroed registers over zeroed memory and required to CONTINUE. The arm shape (`cont!`)
-    /// is what admits a NID and the shape makes this true by construction - which is the
-    /// point: this is that construction checked against the real dispatch, so a generated
-    /// table that named the wrong arm shows up here rather than on a device.
-    ///
-    /// A handler is allowed to PANIC on zeroed arguments (several read a guest struct the
-    /// test never builds); that is not what is under test, so it is caught and counted. What
-    /// is not allowed is returning an outcome that suspends.
-    #[test]
-    fn the_fast_nids_only_continue() {
-        let mut checked = 0usize;
-        let mut panicked = Vec::new();
-        for &nid_fn in DISPATCH_CONT_ONLY {
-            if !fast_admissible(nid_fn) {
-                continue;
-            }
-            let run = std::panic::catch_unwind(|| outcome_of(0, nid_fn, [0, 0, 0, 0]));
-            match run {
-                Ok(outcome) => {
-                    assert_eq!(
-                        outcome,
-                        "Continue",
-                        "{} is routed through the non-suspending trap but did not CONTINUE",
-                        nid::name(nid_fn)
-                    );
-                    checked += 1;
-                }
-                Err(_) => panicked.push(nid::name(nid_fn)),
-            }
-        }
-        assert!(
-            checked > DISPATCH_CONT_ONLY.len() / 2,
-            "only {checked} of {} fast NIDs actually ran - too many panicked on zeroed \
-             arguments for this to be evidence of anything ({panicked:?})",
-            DISPATCH_CONT_ONLY.len()
-        );
-    }
-
-    /// >>> THE DERIVED SET IS THE DISPATCH TABLE'S `cont!` ARMS, AND IT COVERS THE OLD LIST.
-    ///
-    /// Three claims. That the derivation actually ran (a parse that came adrift would leave a
-    /// tiny set, and a tiny set is a silent performance regression). That the set has no
-    /// duplicate NID, which would mean two arms claim one call. And that every NID the
-    /// hand-written list named is still fast - the derived set must be a superset of what it
-    /// replaced, or this change is a regression on the title that list came from.
-    #[test]
-    fn the_curated_list_is_a_subset_of_the_derived_one() {
-        assert!(
-            DISPATCH_CONT_ONLY_ARMS > 600 && DISPATCH_CONT_ONLY.len() > DISPATCH_CONT_ONLY_ARMS,
-            "the derived set is {} NIDs over {DISPATCH_CONT_ONLY_ARMS} arms, which is far \
-             short of the dispatch table - build.rs has come adrift from the source",
-            DISPATCH_CONT_ONLY.len()
-        );
-        let mut seen = std::collections::BTreeSet::new();
-        for &n in DISPATCH_CONT_ONLY {
-            assert!(
-                seen.insert(n),
-                "{} appears twice in the dispatch table",
-                nid::name(n)
-            );
-        }
-        for &n in CURATED_FAST_NIDS {
-            assert!(
-                seen.contains(&n),
-                "{} was on the hand-written fast list but its arm is not `cont!` - the \
-                 derived set would drop it, which is a regression on the title that list \
-                 came from",
-                nid::name(n)
-            );
-            assert!(
-                fast_admissible(n),
-                "{} is no longer admitted by the derived rule",
-                nid::name(n)
-            );
-            assert!(
-                fast_nid(n),
-                "{} is no longer fast at today's default",
-                nid::name(n)
-            );
-            assert!(
-                inline_op(n).is_none(),
-                "{} has an inline form, so routing it through a trap is unreachable",
-                nid::name(n)
-            );
-        }
-        for (n, why) in FAST_EXCLUDED {
-            assert!(
-                seen.contains(n),
-                "{} is on the exclusion list ({why}) but its arm is not `cont!` anyway - an \
-                 exclusion that excludes nothing reads as a fact and is not one",
-                nid::name(*n)
-            );
-            assert!(
-                !fast_admissible(*n),
-                "{} is excluded but still admitted",
-                nid::name(*n)
-            );
-        }
-    }
-
-    /// >>> EVERY NID [`stub_inline_op`] INLINES REALLY IS A BARE CONSTANT RETURN.
-    ///
-    /// The inline form emits `r0 = 0` and never reaches the host, so anything else its
-    /// handler did simply stops happening - silently, and only in a build that inlines. This
-    /// is the admissibility test written down: dispatch each one with poisoned registers over
-    /// poisoned memory and require that it CONTINUES, answers 0, and leaves guest memory
-    /// exactly as it found it. A stub that grows a body later fails here, in the same commit
-    /// that gives it one, rather than being quietly skipped in the browser.
-    #[test]
-    fn the_inlined_stubs_are_stubs() {
-        for nid_fn in [
-            ngs_nid::SYSTEM_SET_FLAGS,
-            ngs_nid::VOICE_BYPASS_MODULE,
-            ngs_nid::VOICE_GET_PARAMS_OUT_OF_RANGE,
-            ngs_nid::SYSTEM_LOCK,
-            ngs_nid::SYSTEM_UNLOCK,
-        ] {
-            assert!(
-                super::stub_inline_op(nid_fn).is_some(),
-                "{} is in the test's list but not in stub_inline_op's",
-                crate::nid::name(nid_fn),
-            );
-            let (outcome, r0, wrote) = stub_probe(crate::nid::lib::SCE_NGS, nid_fn);
-            assert_eq!(
-                outcome,
-                "Continue",
-                "{} suspended",
-                crate::nid::name(nid_fn)
-            );
-            assert_eq!(r0, 0, "{} answered something", crate::nid::name(nid_fn));
-            assert!(!wrote, "{} wrote guest memory", crate::nid::name(nid_fn));
-        }
-        // `sceCtrlSetSamplingMode` is NOT a stub: it records the mode the sticks are sampled in.
-        assert!(super::stub_inline_op(ctrl_nid::SET_SAMPLING_MODE).is_none());
-        // `sceKernelSetGPO` is the VOID one: it leaves r0 exactly as the guest passed it,
-        // which is why it is inlined as a `Nop` rather than as a constant return.
-        let (outcome, r0, wrote) = stub_probe(crate::nid::lib::SCE_SYSMEM, sm_nid::SET_GPO);
-        assert_eq!((outcome, r0, wrote), ("Continue", 0x40, false));
-        assert!(matches!(
-            super::stub_inline_op(sm_nid::SET_GPO),
-            None | Some(vitaslop_transpiler::InlineOp::Nop)
-        ));
-    }
-
-    /// Dispatch one NID with POISONED r0..r3 over POISONED memory, and report
-    /// `(outcome, r0, whether any guest byte changed)`. The poison is what makes the last
-    /// two mean anything: a handler that leaves r0 alone would pass an `r0 == 0` check on a
-    /// zeroed register file for the wrong reason.
-    fn stub_probe(nid_lib: u32, nid_fn: u32) -> (&'static str, u32, bool) {
-        let mut regs = [0xDEAD_BEEFu32; REG_COUNT];
-        let mut vfp = [0u32; VFP_ARG_COUNT];
-        // A pointer argument has to be IN RANGE, or a handler that writes through it would
-        // decline for that reason rather than because it writes nothing.
-        regs[..4].copy_from_slice(&[0x40, 0x80, 0xC0, 0x100]);
-        let before = vec![0xA5u8; 4096];
-        let mut bytes = before.clone();
-        let mut st = VitaState::new(0, 4096, Box::new(DeterministicWorld::default()));
-        st.set_preemptive(true);
-        let mut mem = SliceMemory(&mut bytes);
-        let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
-        let outcome = match dispatch(nid_lib, nid_fn, &mut ctx, &mut st) {
-            SvcOutcome::Continue => "Continue",
-            SvcOutcome::Flip => "Flip",
-            SvcOutcome::Reschedule => "Reschedule",
-            SvcOutcome::Block => "Block",
-            SvcOutcome::Halt => "Halt",
-            SvcOutcome::ThreadExit => "ThreadExit",
-            SvcOutcome::CallGuest => "CallGuest",
-            SvcOutcome::Fatal(m) => panic!("dispatch refused the call: {m}"),
-        };
-        (outcome, regs[0], bytes != before)
     }
 
     /// A voluntary yield is NOT a display frame. `sceKernelDelayThread(0)` and
@@ -4761,8 +3693,8 @@ mod frame_boundary_tests {
     }
 }
 
-/// The parallel run's two policies: which inline forms survive it, and which host calls must
-/// be forwarded to the worker that owns the emulator's JavaScript.
+/// The parallel run's forwarding policy: which host calls must run on the worker
+/// that owns their backing object.
 #[cfg(test)]
 mod smp_policy_tests {
     use super::*;
@@ -4770,19 +3702,18 @@ mod smp_policy_tests {
         audio as au, display as d, gxm as g, iofilemgr as io, lwsync as lw, services as sv,
         videodec as vd,
     };
-    use vitaslop_transpiler::{InlineOp as I, LwMutexLayout};
 
     #[test]
-    fn the_calls_that_reach_run_worker_javascript_are_forwarded_and_the_frame_path_is_not() {
+    fn the_calls_that_reach_the_owning_worker_are_forwarded_and_the_frame_path_is_not() {
         for n in [io::IO_READ, vd::AVCDEC_DECODE, vd::AVCDEC_CREATE_DECODER] {
             assert!(
                 smp_owner_only(n),
-                "{} must run on the run worker",
+                "{} must run on the owning worker",
                 crate::nid::name(n)
             );
         }
         // With a storage view on every guest worker, a file read runs where it is made; the
-        // decoder still needs the run worker's WebCodecs.
+        // decoder still needs the owning worker.
         assert!(
             !smp_forwarded(io::IO_READ, true),
             "a file read is local when storage is shared"
@@ -4812,129 +3743,6 @@ mod smp_policy_tests {
             );
         }
     }
-
-    #[test]
-    fn a_parallel_link_keeps_global_mirror_words_and_refuses_per_thread_and_lock_forms() {
-        let vcount = I::LoadMirror {
-            slot: mirror::SLOT_VCOUNT,
-        };
-        assert_eq!(smp_inline_filter(0, vcount), Some(vcount));
-        let bank = I::LoadMirror {
-            slot: mirror::SLOT_SA_BANK,
-        };
-        assert_eq!(smp_inline_filter(0, bank), Some(bank));
-        // The vblank read keeps its value and loses the per-thread spin budget.
-        assert_eq!(
-            smp_inline_filter(
-                0,
-                I::LoadMirrorParking {
-                    slot: mirror::SLOT_VCOUNT,
-                    budget: mirror::SLOT_SPIN_BUDGET
-                }
-            ),
-            Some(vcount)
-        );
-        // Per-thread slots: one block, several current threads - so each instance carries its
-        // own word instead.
-        assert_eq!(
-            smp_inline_filter(
-                0,
-                I::LoadMirror {
-                    slot: mirror::SLOT_CURRENT_THREAD
-                }
-            ),
-            Some(I::ThreadWord { cur: true })
-        );
-        assert_eq!(
-            smp_inline_filter(
-                0,
-                I::LoadMirror {
-                    slot: mirror::SLOT_THREAD_ID
-                }
-            ),
-            Some(I::ThreadWord { cur: false })
-        );
-        // Pairs would tear across a refresh on another worker: one atomic 64-bit word instead.
-        assert_eq!(
-            smp_inline_filter(
-                0,
-                I::LoadMirrorPair {
-                    slot: mirror::SLOT_CLOCK_LO
-                }
-            ),
-            Some(I::LoadClock64 { rtc: false })
-        );
-        assert_eq!(
-            smp_inline_filter(
-                0,
-                I::StoreMirrorPair {
-                    slot: mirror::SLOT_RTC_LO
-                }
-            ),
-            Some(I::StoreClock64 { rtc: true })
-        );
-        // The elided yield asks about THIS worker's runnable threads.
-        assert_eq!(
-            smp_inline_filter(
-                0,
-                I::DelayYield {
-                    free_slot: 10,
-                    run_slot: 11,
-                    cap: 4
-                }
-            ),
-            Some(I::SmpDelayYield { cap: 4 })
-        );
-        // Check-then-store locks are not atomic across workers: the lightweight mutex becomes
-        // its compare-and-swap spelling, the kernel mutex stays on the host.
-        let layout = LwMutexLayout {
-            id: 0,
-            owner: 4,
-            count: 8,
-            waiters: 12,
-        };
-        let thread_slot = mirror::SLOT_CURRENT_THREAD;
-        assert_eq!(
-            smp_inline_filter(
-                0,
-                I::LwMutexLock {
-                    layout,
-                    thread_slot
-                }
-            ),
-            Some(I::LwMutexSmp { layout, lock: true })
-        );
-        assert_eq!(
-            smp_inline_filter(
-                0,
-                I::LwMutexUnlock {
-                    layout,
-                    thread_slot
-                }
-            ),
-            Some(I::LwMutexSmp {
-                layout,
-                lock: false
-            })
-        );
-        assert_eq!(
-            smp_inline_filter(
-                0,
-                I::KernelMutexLock {
-                    layout,
-                    thread_slot,
-                    table_slot: 0,
-                    entries: 64
-                }
-            ),
-            None
-        );
-        // Guest-owned reads and bulk ops are what they are on hardware: unchanged.
-        assert_eq!(smp_inline_filter(0, I::MemCopy), Some(I::MemCopy));
-        // The non-suspending trap is refused for a call that has to be forwarded.
-        assert_eq!(smp_inline_filter(io::IO_READ, I::Fast), None);
-        assert_eq!(smp_inline_filter(g::DRAW, I::Fast), Some(I::Fast));
-    }
 }
 
 pub use gxm::report_completed_early;
@@ -4945,7 +3753,7 @@ mod precomputed_state_tests {
     use crate::host_calls::VitaState;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     const MEM: usize = 2 << 20;
     const STATE: u32 = 0x1000;
@@ -5030,7 +3838,7 @@ mod np_identity_tests {
     use crate::host_calls::VitaState;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// The NP manager's identity calls answer a console with no account in the MANAGER's own
     /// "not signed up" code and write nothing - not another library's code, which a title does not

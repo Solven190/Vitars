@@ -185,7 +185,6 @@ impl GxmRenderer {
         BUFFERS_MADE_THIS_FRAME.store(0, std::sync::atomic::Ordering::Relaxed);
         PIPELINES_BUILT_THIS_FRAME.store(0, std::sync::atomic::Ordering::Relaxed);
         CREATE_US_THIS_FRAME.store(0, std::sync::atomic::Ordering::Relaxed);
-        HEAP_PAGES_AT_FRAME_START.store(heap_pages_now(), std::sync::atomic::Ordering::Relaxed);
         // >>> THE ONLY PLACE THE RESIDENT HEAPS MAY CHANGE IDENTITY.
         //
         // A prepared draw carries an OFFSET; the buffer it addresses is read at encode time.

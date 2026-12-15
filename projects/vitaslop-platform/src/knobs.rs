@@ -2,14 +2,10 @@
 //! environment to read them from.
 //!
 //! # Why this exists, and why it lives in the LOWEST crate
-//! `wasm32-unknown-unknown` has no environment at all: `std::env::var` always returns
-//! `NotPresent` and `std::env::set_var` fails outright. So in the browser every knob
-//! reads as unset, and there is no way to tell that apart from "the knob is off". That
-//! is not a diagnostic inconvenience - it silently changes what the emulator IS. The
-//! renderer's master switch `VITASLOP_GXP_LIVE` is read this way, so before this table
-//! existed the browser could only ever draw the fixed-function APPROXIMATION, while the
-//! desktop oracle it is supposed to match drew the guest's real shaders. Two different
-//! renderers, no message, and a browser frame that looked plausible and was wrong.
+//! Android gives the app no environment to set knobs from, so a front end there sets them
+//! through this table instead. Without it every knob would read as unset, and there would
+//! be no way to tell that apart from "the knob is off" - which silently changes what the
+//! emulator IS (the renderer's master switch `VITASLOP_GXP_LIVE` is read this way).
 //!
 //! The table lives here rather than in `vitaslop-runtime` because the readers span
 //! crates in both directions: `vitaslop-runtime` depends on `vitaslop-platform`, so the
@@ -28,14 +24,9 @@ use std::sync::{Mutex, OnceLock};
 
 /// Knobs whose readers go through this module, so [`set_override`] can reach them.
 ///
-/// Grouped by what a browser run actually needs:
-/// - `VITASLOP_FRAME_TOPUP` - one retail racer never finishes loading without it.
-/// - `VITASLOP_GXP_*` - the shader recompiler's master switch and its diagnostics. Without
-///   `VITASLOP_GXP_LIVE` the browser renders a different picture than the desktop oracle.
-/// - `VITASLOP_BROWSER_*` - knobs only the browser build reads; they have no environment
-///   to come from by construction.
+/// For example `VITASLOP_FRAME_TOPUP` (one retail racer never finishes loading without
+/// it) and `VITASLOP_GXP_*` (the shader recompiler's master switch and its diagnostics).
 pub const OVERRIDABLE: &[&str] = &[
-    "VITASLOP_ALLOW_SOFTWARE_GPU",
     // `0`: pass arenas are never dropped (grow-only for the run, the old behaviour).
     "VITASLOP_ARENA_TRIM",
     "VITASLOP_ARENA_UPLOAD_PROBE",
@@ -48,39 +39,7 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITASLOP_AUDIO_SCHEDULE",
     // `0`: sceAudioOutOutput paces on the guest's virtual clock instead of the host's wall.
     "VITASLOP_AUDIO_WALL",
-    // Wall-ms cap on the browser SMP run worker's wait for a movie decoder to answer down to
-    // the stream's reorder depth before a decode call; `0` is the arm back (no wait). See
-    // `vitaslop_runtime::vita::avcdec::decoder_behind`.
-    "VITASLOP_AVCDEC_CATCH_UP_MS",
-    // An exiting guest thread's stack is unwound so its instance is pooled (browser_sched
-    // `exit_unwinds`); `0` parks it forever and drops the instance, as before.
-    "VITASLOP_BROWSER_EXIT_UNWIND",
     "VITASLOP_BROWSER_FASTFORWARD",
-    "VITASLOP_BROWSER_FUEL",
-    "VITASLOP_BROWSER_HEARTBEAT_MS",
-    // Whether a finished guest thread's module instance may be reused. On by default and
-    // overridable because it is the single variable that decides whether a title creating
-    // a thread per frame instantiates the whole module sixty times a second.
-    "VITASLOP_BROWSER_INSTANCE_POOL",
-    // How many guest-module instances each SMP worker builds AHEAD of any thread (default 2;
-    // `0` = none): a new thread's first run otherwise pays 9-21 ms of instantiation on a phone.
-    "VITASLOP_BROWSER_INSTANCE_RESERVE",
-    "VITASLOP_BROWSER_QUANTUM_CALLS",
-    // The frame a FAST-FORWARD starts RENDERING at, even while it is still unpaced. The
-    // browser's half of `VITASLOP_HEADLESS_RENDER_FROM`: render history is state, and a run
-    // that renders nothing before its window samples render targets that are empty.
-    "VITASLOP_BROWSER_RENDER_FROM",
-    // `=1`: give the guest a linear memory OF ITS OWN, exactly sized, reached through typed
-    // arrays - the form before the guest region moved inside the emulator's memory (see
-    // `vitaslop_web::reserve_guest_region`). The diagnostic arm: a guest pointer past its
-    // region traps here instead of reading the emulator's heap. Read by the RUN worker
-    // before it reserves, so it must be set for the run, not the link.
-    "VITASLOP_BROWSER_SPLIT_MEMORY",
-    "VITASLOP_BROWSER_SUPERSAMPLE",
-    // `=1`: a measurement mode - the live loop runs the next frame as soon as the last one is
-    // presented, never waiting for the wall clock, so `fps` reads capacity (speed goes past
-    // 100%). How two engines with headroom are compared; audio overruns by design.
-    "VITASLOP_BROWSER_UNPACED",
     // The negative control for what `RenderSceneBuilder` stopped re-deriving and stopped
     // timing every frame - see `software_rasterizer::build_fastpath`. Overridable because the only rig
     // that can price it is a browser run.
@@ -143,18 +102,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // instructions) nor the expansion factor can see it, and V8 wall-clock is the only
     // instrument that can. VALUE-sensitive: anything but `0` is ON.
     "VITASLOP_DIALOG_RUNNING_FRAMES",
-    // `0`: an SMP build's guest-store mark stores unconditionally again (the false-sharing fix
-    // off; transpiler `emit::dirty_mark_tested`).
-    "VITASLOP_DIRTY_MARK_TEST",
-    "VITASLOP_DIRTY_RUN_MARK",
-    // `1`: the transpiler marks SP-relative stores too, instead of leaving them to the host's
-    // stack stamping (`emit::plan_dirty_run`, `host_calls::GuestStacks`).
-    "VITASLOP_DIRTY_SP_MARKS",
-    // The dispatch ABLATION: route even a fallthrough through the function's `br_table`.
-    // Browser-reachable because the question it answers is a V8 branch-prediction question -
-    // the module carries one indirect branch per 10.5 guest instructions and nothing this
-    // project usually counts can price one.
-    "VITASLOP_DISPATCH_ALL",
     // `0` is the arm back to a display pass reading guest bytes for its own buffer - see
     // `snapshot_display`. Reachable from the browser, where the instant replay was black.
     "VITASLOP_DISPLAY_SNAPSHOT",
@@ -175,24 +122,16 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITASLOP_DRAW_RANGE",
     // The per-draw dump of one display frame, readable from the browser's knob box.
     "VITASLOP_DUMP_DRAW_GXP",
-    // Dynarmic retail engine: compiled builds use it unless this is `0`; the
-    // Wasm engine remains the construction-failure fallback.
+    // Dynarmic is the only engine; `0` is warned about and ignored, never a fallback.
     "VITASLOP_DYNARMIC",
-    // The TOP arm of the non-suspending-trap A/B: the DERIVED fast set - every `cont!`
-    // `VITASLOP_SMP`: serve parked GPU waits before each present, waiting up to <ms> for one; -1 = after it.
+    // Serve parked GPU waits before each present, waiting up to <ms> for one; -1 = after it.
     "VITASLOP_EARLY_GRACE_MS",
-    // dispatch arm, 872 NIDs - instead of the 22 hand-picked ones that are still the default.
     // `1`: an early completion waits for every in-flight readback of its targets (old rule).
     "VITASLOP_EARLY_WAIT_ANY",
     // `1`: guest memory accesses are bounds-checked in code instead of by signal-based
     // traps. Read in `vitaslop-native`'s threaded engine; listed so Android, which has
     // no environment to set, can reach the opt-in through the override table.
     "VITASLOP_EXPLICIT_BOUNDS",
-    // Browser-reachable for the same reason `VITASLOP_NO_FAST_IMPORT` is - the two traps only
-    // differ there, and the JSPI stack switch this removes is what a phone pays most for - and
-    // together with that knob it gives one build all three points: nothing fast, today's 22,
-    // and every admissible arm. Read at LINK time; set it before the run, not during it.
-    "VITASLOP_FAST_IMPORT_CURATED",
     // `1`: a fiber's backing thread runs at its runner's priority and mask (default: priority 0xA0, any core).
     "VITASLOP_FIBER_RUNNER_PRIORITY",
     "VITASLOP_FLAGS_WIDE_C",
@@ -227,8 +166,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // The clock's core model, so a browser run can be A/B'd against native without an
     // environment to set it in.
     "VITASLOP_GUEST_CORES",
-    // `VITASLOP_SMP`: `<from frame>:<frames>` samples which guest function each worker runs (on-device profiler).
-    "VITASLOP_GUEST_PROF",
     // The per-pass arena's minimum size in KB. Browser-reachable because the only machine
     // whose `write_buffer` stalls on a growing arena is the user's phone.
     "VITASLOP_GXM_ALPHA_SINGLE",
@@ -375,7 +312,8 @@ pub const OVERRIDABLE: &[&str] = &[
     // in a GPU-bound world pass - so the arm has to be switchable where it is felt.
     "VITASLOP_GXP_ELIDE_NOOP",
     "VITASLOP_GXP_EXCLUDE",
-    // `1`/`0`: the f16 saturation test as float compares (browser default) or the bit test (native).
+    // `1`: the f16 saturation test as a finite test and a `clamp`; `0`/unset (the default)
+    // is the bit-pattern test.
     "VITASLOP_GXP_F16_FCMP",
     // The f16 rounding arm (`vitaslop_gxp_shader::link::F16_ROUND_ARM`): `0` = the device's own
     // `pack2x16float` mode. Missing here, setting it in the browser PANICKED the run worker at
@@ -433,8 +371,7 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITASLOP_GXP_INPUTS_SETS",
     "VITASLOP_GXP_INPUTS_VERTS",
     // `1` keeps every linked shader module for the run, `0` releases each once its pipeline is
-    // built; unset releases on the browser and keeps on native. See
-    // `gpu::gxm::build_pipeline::keep_linked_modules` for the GPU-process measurement.
+    // built; unset keeps them. See `gpu::gxm::build_pipeline::keep_linked_modules`.
     "VITASLOP_GXP_KEEP_MODULES",
     // Shade every pair a flat colour derived from its key, so ONE run says which pair owns
     // which region of the screen. Browser-reachable because that is where the regions that
@@ -562,8 +499,6 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITASLOP_GXP_WGSL_OVERRIDE_TEXT",
     "VITASLOP_GXP_YFLIP",
     "VITASLOP_GXP_ZFIX",
-    // `0`: allocate from std's heap again instead of the 16 MB-step one (threads bundle) - `heap::route_all_allocations`.
-    "VITASLOP_HEAP_BIG_GROW",
     // `<KB>`: arm the Rust heap's OWNER ledger for blocks of at least that size and print who
     // holds them in the MEMORY panel (`heap::owners`). Thrown by the web front end's `set_knob`.
     "VITASLOP_HEAP_OWNERS",
@@ -593,9 +528,9 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITASLOP_LATE_RETIRE_SUPERSEDED",
     "VITASLOP_LINK_VAR_ADDEND",
     "VITASLOP_LOG",
-    // The executable a title's `sceAppMgrLoadExec` replaced the process with - set BY THE
-    // PAGE when it reboots the emulator for that exec (see vitaslop-web `mount_and_link`), the
-    // browser twin of native's `RetailGuest::new_with_exec`. Not a tuning knob.
+    // `app0:<self>`: the executable to boot in the main executable's slot instead of
+    // `eboot.bin` (the `sceAppMgrLoadExec` replacement), read by the native
+    // `dump_segment` tool. Not a tuning knob.
     "VITASLOP_MAIN_EXEC",
     // The SCOPED switch for the three `sceClibMem*` bulk primitives. Reachable from the
     // browser on both counts at once: they are 13% of a real title's host calls, so pricing
@@ -655,62 +590,7 @@ pub const OVERRIDABLE: &[&str] = &[
     // is to line a browser run's frames up against a desktop run's and find the first one
     // that differs, and half of that comparison has no environment to read a knob from.
     "VITASLOP_NID_DIGEST",
-    // `0`: a guest return that lands somewhere other than its caller's next instruction is not
-    // followed (`vitaslop_transpiler::emit::nonlocal_returns`).
-    "VITASLOP_NONLOCAL_RETURNS",
     "VITASLOP_NO_BC",
-    "VITASLOP_NO_FAST_IMPORT",
-    "VITASLOP_NO_INLINE_CLIB",
-    "VITASLOP_NO_INLINE_DELAY",
-    // The A/B switch for the whole inline-import mechanism. Reachable from the browser for the
-    // same reason `VITASLOP_DBG_CALLSITES` is, and more sharply: inlining exists to stop paying
-    // for the host-call CROSSING, the crossing is a large share of a phone frame and a small one
-    // here, so "what did inlining buy" is a question only the browser can answer honestly. It is
-    // read at LINK time, so it must be set before the run starts, not toggled during it.
-    "VITASLOP_NO_INLINE_IMPORTS",
-    // The SCOPED version of the switch above, for the lightweight-mutex lock/unlock pair.
-    // Reachable from the browser for a sharper reason than the whole-mechanism one: turning
-    // everything off moves ~11,000 calls a frame and every preemption point with them, so a
-    // family worth ~1,000 calls cannot be priced against that baseline. This one changes
-    // nothing else. Read at LINK time; set it before the run, not during it.
-    "VITASLOP_NO_INLINE_LWMUTEX",
-    // Route the HEAVYWEIGHT mutex lock/unlock pair through the host instead of emitting it
-    // inline. Browser-reachable because that is where the pair costs what it costs: the pair
-    // is two of the three crossings in each of a title's two movie-phase poll loops, and a
-    // crossing there is twenty times a desktop one.
-    "VITASLOP_NO_INLINE_MUTEX",
-    // Routes every host call back through the SUSPENDING trap (`env.import`) instead of
-    // sending the never-blocking NIDs through `env.import_fast`. Reachable from the browser
-    // because the browser is the only engine where the two traps differ: the JSPI stack
-    // switch per call is what the fast trap removes, and only a phone can price it. Read
-    // at LINK time; set it before the run, not during it.
-    // The SCOPED switch for the two default-uniform RESERVES, which are the largest single
-    // family of host calls a gameplay frame still made before they were inlined (1,189 a
-    // frame on one title, 53% of everything it calls). Reachable from the browser for both
-    // of the reasons the two switches around it are separately: the phone is the only machine
-    // where a count-based win is worth measuring, and this form is the first that hands the
-    // guest an ADDRESS rather than answering a question, so it is the one to fall back to if
-    // a title's uniforms ever look wrong. Read at LINK time; set it before the run.
-    "VITASLOP_NO_INLINE_RESERVE",
-    // The SCOPED switch for the constant-return STUBS (the NGS patch/volume calls and their
-    // neighbours, 32% of a race frame's host calls on one title). Reachable from the browser
-    // for the usual price-tag reason, and for a diagnostic one the other switches do not have:
-    // an inlined call leaves the call histogram, and the histogram is how "which unimplemented
-    // calls does this title make" is answered. Read at LINK time; set it before the run.
-    "VITASLOP_NO_INLINE_STUBS",
-    // The SCOPED switch for the fragment-texture bind. Reachable from the browser because it
-    // is not a perf question at all: the inline copy form replaced a handler that a title's
-    // every texture bind went through, so if a texture goes MISSING on a device, this knob is
-    // the one-run answer to "is it the inline form" - and the device is the only place the
-    // report came from. Read at LINK time; set it before the run, not during it.
-    "VITASLOP_NO_INLINE_TEXTURE",
-    // The SCOPED switch for `sceGxmSetUniformDataF`, which after every other GXM inlining is
-    // the largest single call a real title still makes (1,106 a frame on a race, 58% of the
-    // remainder). Reachable from the browser because that is where a count-based win is
-    // worth having, and because this form writes the bytes a SHADER READS - a fault in it is
-    // a wrong picture, and the phone is where wrong pictures have been reported from. Read
-    // at LINK time; set it before the run.
-    "VITASLOP_NO_INLINE_UNIFORM_DATA",
     // The A/B arm that turns the NGS decode-and-mix OFF. Browser-reachable because that is
     // where the audio path had to be priced - it decodes and mixes up to ~100 voices a grain,
     // which is guest-CPU work on the machine that has the least of it.
@@ -764,13 +644,6 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITASLOP_PRESENT_PROBE",
     // With VITASLOP_PRESENT_PROBE: each sampled surface, half size, as a base64 console line (lib.rs).
     "VITASLOP_PRESENT_SHOT",
-    // Hold the ARM register file in wasm LOCALS along each straight-line run instead of on
-    // its globals (`transpiler::promote`). Reachable from the browser because the browser is
-    // the ONLY place it can be priced: promotion adds operators and removes none, so fuel,
-    // the code-expansion factor and the guest clock are all blind to it by construction, and
-    // matched-frame V8 wall-clock is the only instrument left. An emit-time knob, so it is
-    // read once before the transpile rather than by a running thread.
-    "VITASLOP_PROMOTE_REGS",
     // Whether PVRTC decodes a whole face at a time or one texel at a time. Reachable from
     // the browser because that is where PVRTC decode volume costs the most, so that is where
     // the exactness falsifier has to be runnable.
@@ -890,8 +763,6 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITASLOP_SMP_LATE_PRESENT",
     // `<guest instructions>`: the emulated cores' lockstep window (smp::lockstep).
     "VITASLOP_SMP_LOCKSTEP",
-    // `0`: a parallel link refuses the lightweight-mutex inline form (vita/mod.rs).
-    "VITASLOP_SMP_LWMUTEX_INLINE",
     "VITASLOP_SMP_OVERLAP",
     // `VITASLOP_SMP`: thread placement. `apart` (default) = fewest live threads first, never
     // beside the main thread when the mask allows another worker; `spread` = fewest live
@@ -936,11 +807,7 @@ pub const OVERRIDABLE: &[&str] = &[
     // Path of the font that STANDS IN for the console's system font, which is not shipped.
     // `VITASLOP_SMP`: `0` serves a sync point's resolve-only park on the run worker, not the guest's own.
     "VITASLOP_SYNC_RESOLVE_ON_WORKER",
-    // Listed here so the name is not a browser-boot panic, though the browser cannot open a
-    // path: there it supplies the bytes directly instead (`font::system::set_bytes`).
     "VITASLOP_SYSTEM_FONT",
-    // `0`: guest tail jumps are plain calls, not `return_call` (`vitaslop_transpiler::emit::tail_calls`).
-    "VITASLOP_TAIL_CALLS",
     // The texture-expansion scratch sized to the texture at hand when the kept largest-seen
     // buffers do not fit (texenc.rs `shrink_scratch_to_fit`); `0` = refuse to the CPU, as before.
     "VITASLOP_TEXENC_SHRINK_SCRATCH",
@@ -1001,14 +868,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // function actually take" could not be pointed at the engine whose behaviour DIVERGES
     // from the desktop's, which is the only reason anyone asks.
     "VITASLOP_TRACE_BLOCKS",
-    // Per-block guest-PC tracking, so a TRAP's register dump names the faulting guest
-    // instruction instead of reporting `pc=0`. Browser-reachable for the same reason the
-    // tracer above is - it is emitted at transpile time - and because a browser fault the
-    // desktop does not reproduce is the case where a wasm stack alone leaves you
-    // disassembling by hand.
-    "VITASLOP_TRACK_PC",
-    // `0`: bypass the browser's transpile cache (web/transpile-cache.js) - neither read nor write.
-    "VITASLOP_TRANSPILE_CACHE",
     // Rig: hold a landed GPU timestamp readback until it has been in flight this many ms (a
     // phone's late map callbacks, on a desktop) - see the GPU budget in the web runner.
     "VITASLOP_TS_DELAY_MS",
@@ -1039,7 +898,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // `0`: a target with no recorded pass shape is left to synchronous pipeline builds in the
     // encode instead of being guessed and warmed async (gpu/gxm/renderer_warm.rs).
     "VITASLOP_WARM_NEW_TARGETS",
-    "VITASLOP_WASM_NAMES",
     "VITASLOP_WATCH_READ",
     "VITASLOP_WATCH_READ_SKIP",
     // The emit-time diagnostic family: the store and read watchpoints and the frame gate that
@@ -1120,8 +978,8 @@ pub fn var_os(name: &str) -> Option<String> {
 /// The `tracing` filter directive every vitaslop binary installs: `VITASLOP_LOG` if it is set
 /// and non-empty, else `RUST_LOG`, else nothing.
 ///
-/// `VITASLOP_LOG` is the primary name because it is the only one that works on BOTH engines:
-/// the browser has no environment to read and takes its knobs through the override table
+/// `VITASLOP_LOG` is the primary name because it is the only one that works everywhere:
+/// Android has no environment to read and takes its knobs through the override table
 /// above, which is keyed by `VITASLOP_*` names. Every note and repro command in this project
 /// is written against it, so a desktop binary answering only to `RUST_LOG` turns a documented
 /// invocation into silence - which is indistinguishable from a diagnostic that never fires,
@@ -1215,17 +1073,17 @@ pub fn set_override(name: &str, value: &str) {
         .unwrap_or_else(|e| e.into_inner())
         .insert(name.to_string(), value.to_string());
     // The shader emitter keeps its own arm table: `vitaslop-gxp-shader` has NO dependencies on
-    // purpose (it is the wasm-safe, game-data-free half of the renderer), so it cannot read
-    // this one. Forwarding here is what makes those arms reachable from the browser at all,
-    // and `set_arm` ignores every name it does not own.
+    // purpose (it is the game-data-free half of the renderer), so it cannot read this one.
+    // Forwarding here is what makes those arms reachable from a front end with no
+    // environment, and `set_arm` ignores every name it does not own.
     vitaslop_gxp_shader::link::set_arm(name, value);
 }
 
 /// >>> WHICH SHADER EMISSION ARMS THIS RUN IS ON, for a diagnostic to name itself with.
 ///
 /// Same bridge as [`set_override`] and for the same reason: the emitter's arm table lives in a
-/// crate that depends on nothing, so the only way a browser diagnostic can report the arm it is
-/// running is through here. Without the feature there is no emitter and no arm to report.
+/// crate that depends on nothing, so the only way a diagnostic can report the arm it is
+/// running is through here.
 pub fn shader_arms_line() -> String {
     vitaslop_gxp_shader::link::arms_line()
 }

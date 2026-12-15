@@ -10,8 +10,7 @@
 /// NOT clear themselves: a surface in either state answers the same way for every subsequent
 /// frame, so skipping means the emulator runs at full cost forever against a window that will
 /// never update again, with nothing said. `Validation` is this renderer's own bug and nothing
-/// would ever have printed it. The browser half of this had the same defect and the same fix -
-/// see `vitaslop_web`'s `PresentOutcome`.
+/// would ever have printed it.
 ///
 /// Returns `None` for a frame that is legitimately skipped, having already reconfigured the
 /// surface where that is what recovers it. Panics - which on a CLI is the loud failure - once

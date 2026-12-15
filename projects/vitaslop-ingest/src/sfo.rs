@@ -6,8 +6,8 @@
 //! after the directory the game was extracted into works exactly until two titles are
 //! extracted into directories with the same last component - which the common layout
 //! (`<name>/extracted/`) guarantees for every title at once. The container answers the
-//! question the path only guesses at, and it answers it the same way the browser's launcher
-//! does, so a save written by one backend lands where the other looks for it.
+//! question the path only guesses at, and it answers it the same way every host's
+//! launcher does, so a save written by one host lands where the other looks for it.
 //!
 //! # The layout
 //! Little-endian throughout. A 20-byte header: the magic `\0PSF`, a version word, the byte
@@ -45,7 +45,7 @@ pub fn text_field(blob: &[u8], key: &str) -> Option<String> {
     for i in 0..count {
         let e = 20 + i * 16;
         let entry = blob.get(e..e + 16)?;
-        // CHECKED, not `+`: usize is 32 bits on wasm32, these offsets come out of a game
+        // CHECKED, not `+`: usize can be 32 bits, these offsets come out of a game
         // file, and a wrapping add would index somewhere real instead of failing.
         let key_off = key_table.checked_add(u16::from_le_bytes([entry[0], entry[1]]) as usize)?;
         let fmt = u16::from_le_bytes([entry[2], entry[3]]);

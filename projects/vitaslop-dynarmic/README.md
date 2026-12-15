@@ -1,19 +1,16 @@
 # vitaslop-dynarmic
 
-Dynarmic CPU backend for Vitars. Builds that compile it select it
-for retail boot by default. Every shipped host ships it as the only
-engine - Android (via `--features dynarmic`), the desktop app and
-the playbook tools take the native crate without its default `wasm`
-feature, so wasmtime/Cranelift never reach them and a construction
-failure is a boot error. In a build carrying both engines (the
-conformance harness, the engine tests), `VITASLOP_DYNARMIC=0`
-forces the Wasm/Cranelift backend, which also remains the
-construction-failure fallback there.
+Dynarmic CPU backend for Vitars, and the only CPU engine: Android
+(via `--features dynarmic`), the desktop app, the playbook tools and
+the conformance harness all take it through the native crate, which
+has no engine feature switch. There is no Wasm/Cranelift backend and
+no fallback; a construction failure is a boot error, and
+`VITASLOP_DYNARMIC=0` is warned about and ignored.
 
 ## Layout
 
 - `src/lib.rs` - backend seam (`CpuState`, `Exit`, `GuestMemory`,
-  `CpuBackend`, `BackendKind::Wasm` default), C ABI declarations
+  `CpuBackend`), C ABI declarations
   behind `dynarmic-ffi`, and the safe `backend` wrapper (monitor
   ownership, processor-id allocation, panic-contained trampolines)
   behind `dynarmic-link`.
@@ -41,10 +38,10 @@ Dynarmic is a Git submodule at `external/dynarmic`, pointing to
 `430868df13df9d7e305d84424b280cb9ffc5b8ff`. This is deliberate: the
 submodule records the exact source and commit, keeps upstream changes
 reviewable, and lets Vitars carry its own Dynarmic fixes in Vitaks without
-vendoring a copied tree. Only builds that compile this backend need
-the submodule: Android, desktop, the playbook tools, and this
-crate's `dynarmic-link` tests. A plain native-crate build (the Wasm
-engine, for conformance) does not.
+vendoring a copied tree. Every host build needs the submodule,
+because the native crate always compiles this backend: Android,
+desktop, the playbook tools, the conformance harness, and this
+crate's `dynarmic-link` tests.
 
 ## Building the experiment
 
@@ -98,10 +95,9 @@ are GPL, Vitars is MIT).
 
 ## Gates before merging to main
 
-This branch selects Dynarmic by default for phone testing.
 Conformance vectors and the runtime service suite pass on host;
-startup/memory/FPS benchmarks against the Wasm backend and phone
-confirmation remain before any merge to main.
+startup/memory/FPS measurement and phone confirmation remain before
+any merge to main.
 FPSCR in Dynarmic is approximate and weaker than Vitars' tested
 model in places; every divergence must be listed, none silent.
 
@@ -109,7 +105,7 @@ model in places; every divergence must be listed, none silent.
 
 - Scheduler/service integration is tested (hello velf, mock
   Block/Flip/CallGuest/resume-code, Thumb entry and redirects),
-  and retail boot selects this backend when compiled.
+  and retail boot runs on this backend.
 - Data accesses use Dynarmic's page table for whole guest pages
   never fetched as code (one shared 8 MiB table per engine);
   code pages, partial pages, page-boundary straddles and

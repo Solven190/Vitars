@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "Platform-native AAC audio decoding for Windows, macOS, Linux and the browser"
+description = "Platform-native AAC audio decoding for Windows and Android"
 
 # NOT a Vita crate, and the same rule `vitaslop-h264` states applies here: it carries
 # the workspace prefix because it lives here, it knows nothing about the Vita or about
@@ -17,8 +17,8 @@ description = "Platform-native AAC audio decoding for Windows, macOS, Linux and 
 # solved, patent-encumbered, well-optimised thing that every one of these platforms
 # already ships in native code (and, on a phone, sometimes in hardware). The engine's
 # job is to REACH it. The seam is submit/poll for the same reason the video one is:
-# in a browser the answer arrives on a callback, and no synchronous API can be honest
-# about that.
+# a platform decoder is pipelined, and no synchronous API can promise output for a
+# given input.
 
 [lints]
 workspace = true
@@ -44,11 +44,3 @@ jni = "0.22"
 # Bracket lines around the MediaCodec create/configure steps: the video death
 # leaves no other trace, so the decoder's own log has to name the step it died in.
 tracing = { workspace = true }
-
-# --- Web: WebCodecs -----------------------------------------------------------
-# `AudioDecoder` is declared by hand rather than taken from web-sys for the same
-# reason the video crate declares `VideoDecoder` by hand: those bindings sit behind
-# `--cfg=web_sys_unstable_apis`, which every consumer would then have to set.
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-wasm-bindgen = "=0.2.126"
-js-sys = "0.3"

@@ -184,14 +184,14 @@ pub trait GuestMemory {
     /// bytes.
     ///
     /// The map is a byte per 4 KB page holding the epoch of the last store into it; the
-    /// transpiler writes it (`emit_dirty_mark`, which explains why it is an epoch and
-    /// not a flag) and this reads it. Nothing is ever cleared, so two callers asking
+    /// host stamps it as guest code stores, and this reads it. Nothing is ever cleared,
+    /// so two callers asking
     /// about overlapping pages cannot spoil each other's answer.
     ///
     /// # The one-page overhang
-    /// The transpiler stamps the page a store STARTS in, not every page it touches -
+    /// The stamp lands on the page a store STARTS in, not every page it touches -
     /// widening it costs as much again on the hottest path in the module, and the
-    /// reader gets it for free. The largest translated store is 8 bytes, so a store
+    /// reader gets it for free. The largest guest store is 8 bytes, so a store
     /// reaching into a page can only have started in that page or the one below it.
     /// An implementation therefore examines one page BELOW `off` as well, which makes
     /// the answer exact.
@@ -309,9 +309,9 @@ pub trait GuestMemory {
     /// store into each of them would. A backing with no map does nothing.
     ///
     /// # Why this is the host's job for the STACKS
-    /// The transpiler does not mark a store whose base register is SP (`emit::plan_dirty_run`):
-    /// that was three quarters of every mark a frame paid (a football title's main thread ran
-    /// +8.6% without them). The pages it would have marked are the guest thread stacks, so the
+    /// A store whose base register is SP is not marked: that was three quarters of every
+    /// mark a frame paid (a football title's main thread ran +8.6% without them). The pages
+    /// it would have marked are the guest thread stacks, so the
     /// host stamps them instead, at every epoch it hands out ([`TextureSnapshots::stamp_stacks`]),
     /// and a stack page therefore reads as written-since for every stamp anyone holds. That is
     /// exactly as conservative as a guest that stored into the page every scene - so a vertex
@@ -323,18 +323,22 @@ pub trait GuestMemory {
     fn stamp_dirty_pages(&self, off: usize, len: usize);
 }
 
+/// Dirty-map page size exponent: a page is `1 << DIRTY_SHIFT` bytes. The host that
+/// stamps the map and this scan must agree on it, so it lives with the trait.
+pub const DIRTY_SHIFT: u32 = 12;
+
 /// >>> THE PAGE SCAN BEHIND [`GuestMemory::dirty_runs_since`], written ONCE.
 ///
-/// Both engines answer this question and they had a copy of the loop each - which is how they
-/// came to differ: one of them applied the page-below overhang to the range's FIRST page only.
-/// The rule is stated here, and `stamp_of` is the only thing an engine supplies.
+/// Every backing answers this question, and copies of the loop are how they came to
+/// differ: one applied the page-below overhang to the range's FIRST page only. The rule
+/// is stated here, and `stamp_of` is the only thing a backing supplies.
 ///
 /// `stamp_of` is called for pages `first ..= last` and for `first - 1` when there is one, so a
 /// caller that copies the map must copy the page below the range as well.
 ///
 /// # The overhang, and why EVERY page owes it
 /// A mark stamps the page its extent STARTS in, and an extent may run to
-/// [`vitaslop_transpiler::DIRTY_PAGE_BYTES`] (see `emit::plan_dirty_run`), so a write recorded
+/// `1 << DIRTY_SHIFT` bytes, so a write recorded
 /// against page `p` can reach into `p + 1`. A page is therefore dirty when its OWN stamp
 /// qualifies or its predecessor's does. Applying that to the first page alone leaves a hole in
 /// the middle of any range: a write straddling a boundary INSIDE it stamps the lower page, the
@@ -351,7 +355,7 @@ pub fn dirty_runs_from_pages(
     stamp_of: impl Fn(usize) -> u8,
     out: &mut Vec<(usize, usize)>,
 ) {
-    let shift = vitaslop_transpiler::DIRTY_SHIFT;
+    let shift = DIRTY_SHIFT;
     let page_bytes = 1usize << shift;
     let mut run: Option<(usize, usize)> = None;
     for page in first..=last {

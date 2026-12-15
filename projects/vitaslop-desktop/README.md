@@ -5,17 +5,14 @@
 > never goes stale.
 
 The native app: load -> Dynarmic -> run -> capture -> wgpu, in a live winit
-window with real keyboard and gamepad input. The same runtime, HLE and
-rendering stack as the browser, wrapped in a window instead of a canvas;
-the CPU engine is Dynarmic only, with no Wasm engine in the build.
+window with real keyboard and gamepad input, over the shared runtime, HLE
+and rendering stack. The CPU engine is Dynarmic only.
 
 ## Why it exists
 
-- The browser is the target, but a browser is a poor place to debug a CPU core.
-  This runs the shared stack natively, so a difference between the two outside
-  the CPU engine is a bug rather than a fork.
+- This runs the shared stack natively, where a CPU core is debuggable.
 - It is also the **pixel oracle**: the headless mode renders frames through the
-  same shared pipeline the canvas uses, which is what makes a render claim
+  same shared pipeline the window uses, which is what makes a render claim
   checkable.
 
 ## Live, not replayed
@@ -38,10 +35,8 @@ the CPU engine is Dynarmic only, with no Wasm engine in the build.
 - `vitaslop` (the binary this crate builds) with no arguments opens the native shell (egui over the same wgpu
   surface the game presents to): library, title page, settings, import, an Esc menu in
   game, F11 fullscreen.
-- `import <pkg|zip|folder>`, `list`, and `serve [--port N]` (hosts the embedded web
-  bundle with the isolation headers) are the command-line faces of the same library.
-  `serve` still hosts the browser build, Wasm engine and all; only the native
-  window dropped it.
+- `import <pkg|zip|folder>` and `list` are the command-line faces of the same
+  library.
 - Data lives under `VITASLOP_HOME` or the per-user data directory: `library/<id>/` (the
   decrypted dump tree plus `meta.json`, `icon0.png`, `pic0.png`), `saves/<profile>/`,
   `settings.json`, `titles/<id>.json` (per-title patches).

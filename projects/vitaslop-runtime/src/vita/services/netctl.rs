@@ -334,8 +334,7 @@ pub(in crate::vita) fn net_check_dialog_get_ps3_connect_info(
 // object, a null value). A null `this` on an int-returning call answers
 // `JSON_ERROR_MEM_ALLOC`: this library's error enum has no invalid-argument
 // code. The six typed getters can call back into the title (the null-access
-// callback), so their dispatch arms are on `FAST_EXCLUDED`: the fast trap
-// cannot suspend for a guest call.
+// callback), so their dispatch arms must be able to suspend for a guest call.
 //
 // Two spellings differ from the header: `clear` and `serialize` are const in
 // the export table (and in the NID db) though the header declares them

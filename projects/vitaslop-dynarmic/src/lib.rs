@@ -1,9 +1,7 @@
 //! CPU backend seam for the Dynarmic engine.
 //!
 //! Design invariants:
-//! - Builds that compile Dynarmic select it by default for retail
-//!   boot; the Wasm/Cranelift backend stays as opt-out/fallback.
-//! - The backend is selected per process, never per game title.
+//! - Dynarmic is the only CPU engine; there is no fallback.
 //! - Guest services keep running through the existing runtime dispatch;
 //!   the CPU backend only reports SVC/host-call exits with full state.
 //! - One backend instance per guest thread; no instance is shared.
@@ -198,15 +196,6 @@ pub trait CpuBackend {
     fn clear_cache(&mut self);
     /// Clear this core's exclusive monitor state.
     fn clear_exclusive(&mut self);
-}
-
-/// Backend selection. Default stays Wasm until Dynarmic passes the
-/// conformance, service and phone gates in the design report.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BackendKind {
-    #[default]
-    Wasm,
-    Dynarmic,
 }
 
 /// Decode a shim halt mask plus the exit recorded by callbacks.
@@ -975,11 +964,6 @@ mod tests {
                 kind: ExceptionKind::Unknown
             }
         );
-    }
-
-    #[test]
-    fn wasm_stays_default_backend() {
-        assert_eq!(BackendKind::default(), BackendKind::Wasm);
     }
 
     struct Mem(Vec<u8>);

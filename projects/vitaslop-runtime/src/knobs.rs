@@ -462,8 +462,8 @@ pub fn render_index(knobs: &[Knob]) -> String {
          VITASLOP_BLESS_KNOBS=1 cargo test -p vitaslop-runtime --lib knobs\n\
          ```\n\n\
          Every knob the workspace reads, with the file that reads it and the first\n\
-         line of that code's own documentation. A knob read at TRANSPILE time only\n\
-         takes effect when the module is built, so it must be set for the whole run,\n\
+         line of that code's own documentation. A knob read only when a run starts\n\
+         (or when its shader or pipeline is built) must be set for the whole run,\n\
          not just the frame you care about. Trapping diagnostics can be held inert\n\
          until a chosen display frame with `VITASLOP_ARM_AT_FRAME`, which is what\n\
          makes a first-hit watchpoint usable deep inside a game instead of firing\n\

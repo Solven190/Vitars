@@ -2,8 +2,7 @@
 //! one guest memory, driven function-call by function-call. This is the
 //! conformance/capture shape - no scheduler, no preemption; a host call
 //! that asks for a guest call or a thread re-entry runs it synchronously
-//! to completion before the interrupted call resumes, as the retired
-//! Wasm `Vm` did over its fiber-less instance.
+//! to completion before the interrupted call resumes.
 //!
 //! Import stubs trap on fetch (never by patching guest memory), with the
 //! same dual-mode SVC word the threaded Dynarmic engine synthesizes, so
@@ -17,9 +16,8 @@ use std::collections::{HashMap, HashSet};
 
 use vitaslop_dynarmic::backend::{DEFAULT_CODE_CACHE, DynarmicBackend, Monitor};
 use vitaslop_dynarmic::{CpuBackend, CpuState, Exit, GuestMemory, HintKind, MemFault};
-use vitaslop_runtime::{Flags, ImportDispatch, RunResult, SliceMemory, SvcOutcome};
-use vitaslop_transpiler::Extern;
-use vitaslop_transpiler::abi;
+use vitaslop_loader::Extern;
+use vitaslop_runtime::{Flags, ImportDispatch, REG_COUNT, RunResult, SP, SliceMemory, SvcOutcome};
 
 use crate::RunError;
 
@@ -41,7 +39,7 @@ const SLICE_TICKS: u64 = 1_000_000;
 /// after it returns.
 pub type SvcHandler = fn(
     selector: u32,
-    regs: &mut [u32; abi::REG_COUNT],
+    regs: &mut [u32; REG_COUNT],
     mem: &mut [u8],
     base: u32,
     out: &mut Vec<u8>,
@@ -65,7 +63,7 @@ pub struct HostAbi<'a> {
 
 fn noop_handler(
     _selector: u32,
-    _regs: &mut [u32; abi::REG_COUNT],
+    _regs: &mut [u32; REG_COUNT],
     _mem: &mut [u8],
     _base: u32,
     _out: &mut Vec<u8>,
@@ -369,7 +367,7 @@ impl Vm {
             output: Vec::new(),
             halted: false,
         };
-        vm.set_reg(abi::SP, base.wrapping_add(mem_bytes));
+        vm.set_reg(SP, base.wrapping_add(mem_bytes));
         Ok(vm)
     }
 
@@ -820,7 +818,7 @@ pub fn run(
         vm.set_reg(i, v);
     }
     vm.call(entry)?;
-    let mut regs = [0u32; abi::REG_COUNT];
+    let mut regs = [0u32; REG_COUNT];
     for (i, r) in regs.iter_mut().enumerate() {
         *r = vm.get_reg(i);
     }

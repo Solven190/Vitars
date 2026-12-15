@@ -6,13 +6,11 @@
 //! Native desktop app: the shell (library, settings, play) and the direct
 //! `--game` window, running retail titles through the threaded scheduler.
 
-/// >>> EVERY ALLOCATION IS COUNTED, on the desktop as in the browser.
+/// >>> EVERY ALLOCATION IS COUNTED.
 ///
-/// The number that decides whether a title runs in a browser at all is the size of the
-/// emulator's linear memory, and the desktop is where it is cheap to watch: same Rust, same
-/// caches, an RSS the OS will report. Wrapping the system allocator here means
-/// `heap::live_bytes` reads the same subject on both sides, so a desktop A/B on a cache's
-/// residency transfers to the phone instead of having to be re-measured there.
+/// Wrapping the system allocator here means `heap::live_bytes` reads the same
+/// subject a phone build would, so a desktop A/B on a cache's residency
+/// transfers instead of having to be re-measured there.
 #[global_allocator]
 static ALLOC: vitaslop_platform::heap::Counting<std::alloc::System> =
     vitaslop_platform::heap::Counting(std::alloc::System);
@@ -28,7 +26,6 @@ mod library;
 mod log;
 mod navpad;
 mod retail;
-mod serve;
 mod session;
 mod shell;
 mod controller_diagram;
@@ -83,15 +80,6 @@ fn main() {
             }
             return;
         }
-        Some("serve") => {
-            let port = args.iter().position(|a| a == "--port").and_then(|i| args.get(i + 1)).and_then(|p| p.parse().ok()).unwrap_or(8080u16);
-            let host = args.iter().position(|a| a == "--host").and_then(|i| args.get(i + 1)).cloned().unwrap_or_else(|| "0.0.0.0".into());
-            if let Err(e) = serve::run(&host, port) {
-                eprintln!("error: {e}");
-                std::process::exit(1);
-            }
-            return;
-        }
         Some("import") => {
             let Some(path) = args.get(2) else {
                 eprintln!("usage: vitaslop import <pkg|zip|folder>");
@@ -117,7 +105,6 @@ fn main() {
             println!("vitaslop                         open the shell (library, settings, play)");
             println!("vitaslop import <pkg|zip|folder> add a title to the library ({})", library::library_dir().display());
             println!("vitaslop list                    list the library");
-            println!("vitaslop serve [--port N]        host the web front end from this binary");
             println!("vitaslop --game <dir> [--headless <shot-dir>] [--save-dir <dir>] [--addons <dir>] [--repatch <dir>]");
             println!("vitaslop --game <dir> --headless <out> (--playbook <file.lua> | --tape <file>) [--discover]");
             return;
@@ -132,7 +119,7 @@ fn main() {
         // `--headless <dir>` validates the retail path without opening a window (drive
         // the tutorial + render one frame to a PNG); useful on a display-less box.
         // `--save-dir <root>` keeps the guest's OWN saved state across runs, under
-        // `<root>/<title>/gamedata.zip` - the same container the browser stores in OPFS.
+        // `<root>/<title>/gamedata.zip`.
         // Off unless asked for: a headless run is this project's render and timing oracle,
         // and a title that starts from a save draws a different frame than one that does
         // not, so persistence must never arrive by default in a measurement.

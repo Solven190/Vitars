@@ -14,8 +14,8 @@
 //!
 //! The result is a [`Game`]: a plaintext filesystem the guest's file IO reads
 //! from, plus the loadable module images in a dependency-respecting order. This
-//! is pure and wasm-safe - the browser runs the exact same pipeline into OPFS
-//! that native runs onto disk - so a [`Cache`] seam lets a host persist the
+//! is pure - every host runs the exact same pipeline - so a [`Cache`] seam
+//! lets a host persist the
 //! (expensive) decrypt once and skip it on every later load.
 
 use super::filesdb::FilesDb;
@@ -111,8 +111,8 @@ pub fn exec_rel_path(path: &str) -> &str {
 
 /// Decrypt and unwrap a mounted container into a [`Game`].
 ///
-/// `vfs` is the container filesystem: a directory on disk (native fixture / the
-/// user's extracted dump), the NoNpDrm zip in memory, or OPFS in the browser. Two
+/// `vfs` is the container filesystem: a directory on disk (a fixture / the
+/// user's extracted dump) or the NoNpDrm zip in memory. Two
 /// container shapes are handled:
 ///
 /// - a **PFS app dump** (`sce_pfs/files.db` present), decrypted in place;
@@ -131,8 +131,8 @@ pub fn decrypt_container(vfs: &mut dyn Vfs) -> Result<Game, Error> {
         Container::Pkg { path } => {
             // Taken, not read: for an in-memory backing this is the whole pkg (hundreds
             // of megabytes to over a gigabyte), and holding the source copy alive while
-            // the decrypt allocates its output is what puts a browser run over the
-            // wasm32 ceiling. See `Vfs::take`.
+            // the decrypt allocates its output is what puts a phone run over its
+            // memory ceiling. See `Vfs::take`.
             let pkg_bytes = vfs.take(&path)?;
             let work = sibling_work_bin(&*vfs, &path);
             decrypt_pkg_bytes(&pkg_bytes, work.as_deref())
@@ -146,7 +146,7 @@ pub fn decrypt_container(vfs: &mut dyn Vfs) -> Result<Game, Error> {
 // The expensive part of ingestion is the PFS + SELF crypto over hundreds of
 // megabytes. A decrypted-dump tree is that work persisted: the plaintext
 // filesystem plus the unwrapped module images, laid out so a later load (native
-// or browser, where redoing an 800 MB pkg decrypt in-memory is prohibitive) can
+// where redoing an 800 MB pkg decrypt in-memory is prohibitive) can
 // mount the title with no key material and no crypto. The stored bytes are the
 // user's own decrypted game data - never redistributed, exactly as with any
 // local savegame or backup.
@@ -159,7 +159,7 @@ pub const DUMP_MAGIC: &str = "vitaslop-decrypted-dump v1";
 /// Serialize `game` as the relative `(path, bytes)` entries of a decrypted-dump
 /// tree: the manifest (content id + module load order), every plaintext file under
 /// `files/`, and each unwrapped ELF module under `modules/`. The caller persists
-/// the entries wherever its storage lives (a directory on disk, OPFS, a zip);
+/// the entries wherever its storage lives (a directory on disk, a zip);
 /// [`decrypt_container`] mounts the result directly via [`Container::Dump`].
 pub fn dump_entries(game: &Game) -> Vec<(String, Vec<u8>)> {
     let mut manifest = String::new();
@@ -189,8 +189,8 @@ pub fn dump_entries(game: &Game) -> Vec<(String, Vec<u8>)> {
 /// A decrypted dump mounted WITHOUT reading its data files: the manifest and the
 /// loadable modules only, plus the app-relative paths the caller must serve lazily.
 ///
-/// This is the browser's mount. [`decrypt_container`] reads every file into memory,
-/// which for a retail title is over a gigabyte against a wasm32 ceiling of four - and the
+/// This is the lazy mount. [`decrypt_container`] reads every file into memory,
+/// which for a retail title is over a gigabyte - and the
 /// data files are exactly the part nothing needs up front. The modules DO have to be read
 /// (link and transpile want the whole image), but they are a few megabytes.
 pub struct LazyDump {
@@ -285,7 +285,7 @@ fn load_dump(vfs: &mut dyn Vfs, root: &str) -> Result<Game, Error> {
 
     // MOVED out of the source, one file at a time, rather than copied: a dump mount is
     // the whole title, and copying it means holding a retail container twice at once.
-    // For a backing that owns no copy (a directory, OPFS) `take` is just a read, so this
+    // For a backing that owns no copy (a directory) `take` is just a read, so this
     // costs nothing there. See `Vfs::take`.
     let files_root = under(root, "files");
     let files_prefix = format!("{files_root}/");
@@ -440,8 +440,8 @@ fn is_executable(path: &str, plaintext: &[u8]) -> bool {
 }
 
 /// A persistence seam for the decrypted output, so the expensive PFS+SELF decrypt
-/// runs only on a title's first load. A native host backs this with a directory
-/// on disk; the browser backs it with OPFS. Both store the plaintext filesystem
+/// runs only on a title's first load. A host backs this with a directory
+/// on disk, storing the plaintext filesystem
 /// and the unwrapped module images; a later load reads them straight back with no
 /// key material and no crypto.
 ///

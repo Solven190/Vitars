@@ -35,11 +35,6 @@
 //!
 //! Set `VITASLOP_PERF=1` for the host-call split.
 
-// A native tool: the `native` feature is on by default, so a wasm32 build of this crate (CI's
-// one-invocation clippy) still compiles it, without the engine it is built on.
-#![cfg_attr(target_arch = "wasm32", no_main)]
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::process::ExitCode;
 
 use vitaslop_native::{boot_retail, perf, RunReport, ThreadedScheduler, VitaEnv};
@@ -206,18 +201,18 @@ fn main() -> ExitCode {
 struct Window {
     /// Game clock advanced, in microseconds.
     clock_us: u64,
-    /// Fuel burned - wasm operators executed by translated guest code.
+    /// Fuel burned, in the runtime's calibrated fuel units (the guest clock's
+    /// charge for the window, converted from Dynarmic ticks).
     fuel: u64,
     /// Suspends the fuel was sampled over.
     suspends: u64,
     /// Largest single burn seen in the RUN. A burn above the preemption interval means the
     /// reading is broken, not that the title is busy, so it is carried as the falsifier.
     fuel_max: u64,
-    /// Guest ARM instructions RETIRED over the window. Unlike fuel this does not move when
-    /// the codegen does, so `arm / wall time` is our effective guest MIPS - an ABSOLUTE
-    /// number, against the device's Cortex-A9 at ~444 MHz and ~1-1.5 IPC (~450-650 MIPS).
-    /// Every codegen result this project holds is a RELATIVE one; this is the number that
-    /// says whether there is anything left to win at all.
+    /// Guest ARM instructions RETIRED over the window, so `arm / wall time` is
+    /// our effective guest MIPS - an ABSOLUTE number, against the device's
+    /// Cortex-A9 at ~444 MHz and ~1-1.5 IPC (~450-650 MIPS). This is the
+    /// number that says whether there is anything left to win at all.
     arm: u64,
 }
 
@@ -300,21 +295,18 @@ fn report(
         win.arm as f64 / 1e6 / n,
         mips / DEVICE_MIPS,
     );
-    // >>> CODEGEN DENSITY: wasm operators emitted per guest ARM instruction.
+    // >>> FUEL CHARGE PER INSTRUCTION: a calibration readback, not codegen density.
     //
-    // The two counters above are independent - fuel moves with the codegen, retired ARM
-    // does not - so their RATIO is what this transpiler charges to run one guest
-    // instruction. It is the steering number for codegen work, and the one thing an
-    // operator-count A/B cannot tell you on its own: -28% of a bad ratio is still a bad
-    // ratio. Do NOT read it as time: V8 and cranelift do not charge operators
-    // proportionally, which is exactly why the relative results disappointed.
+    // Fuel is the runtime's calibrated charge, converted from Dynarmic ticks at a
+    // fixed ratio, so fuel/retired-ARM sits at that ratio by construction. It is
+    // printed as a falsifier: a value far from the calibration ratio means a
+    // counter is broken, not that the engine got denser or sparser.
     println!(
-        "bench: codegen density - {:.1} wasm operators per retired ARM instruction",
+        "bench: fuel charge - {:.1} fuel units per retired ARM instruction (calibration ratio)",
         win.fuel as f64 / win.arm.max(1) as f64,
     );
 
-    // What `RenderSceneBuilder::build` did, in the same units the browser reports, so the
-    // two engines' build cost is comparable without comparing two machines' clocks.
+    // What `RenderSceneBuilder::build` did, in work units rather than wall time.
     println!("bench: {}", vitaslop_runtime::software_rasterizer::take_build_work().line(frame_ms.len() as u64));
 
     // The thread TABLE size, beside the resume count, because every scheduler pass is a
@@ -379,7 +371,7 @@ fn report(
         // scheduler is in this bucket too (see the remainder line above), and every host
         // call inlined into emitted code has moved out of `import_ms` and into it.
         // Charged only for the time translated code actually had: host calls out, and the
-        // scheduler's own measured phases out too. This is the transpiler's throughput.
+        // scheduler's own measured phases out too. This is the engine's throughput.
         let code_ms = (rest_ms - sched_ms).max(1e-6);
         println!(
             "bench:   translated-code throughput {:.0} MIPS ({:.2}x a ~{DEVICE_MIPS:.0} MIPS \

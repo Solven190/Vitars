@@ -951,7 +951,7 @@ fn rd_u32(b: &[u8], off: usize) -> Option<u32> {
     b.get(off..off + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-/// FNV-1a 64 over the whole blob - a stable, wasm-safe content key for the pipeline
+/// FNV-1a 64 over the whole blob - a stable content key for the pipeline
 /// cache (identical shader bytes -> identical hash, no `Hash`/`RandomState` needed).
 fn fnv1a64(b: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;

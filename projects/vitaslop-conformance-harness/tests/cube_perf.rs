@@ -1,6 +1,5 @@
-//! A rough CPU-throughput read: run the cube's full frame loop and time it.
-//! Native wasmtime, so this is an optimistic ceiling versus a mobile browser's
-//! wasm engine, and the cube is a light CPU workload (matrix math plus a handful
+//! A rough CPU-throughput read: run the cube's full frame loop and time it
+//! on Dynarmic. The cube is a light CPU workload (matrix math plus a handful
 //! of host calls per frame), so treat it as a floor-of-a-floor, not a verdict.
 //! Run:
 //!   cargo test --release -p vitaslop-conformance-harness --test cube_perf \
@@ -42,7 +41,7 @@ fn cube_cpu_throughput() {
     let imports: Vec<(u32, u32)> =
         m.imports.iter().map(|i| (i.library_nid, i.func_nid)).collect();
 
-    // Time transpile + instantiate (the browser pays this once at module load).
+    // Time VM construction.
     let t0 = Instant::now();
     let mut vm = Vm::new(
         &inputs.code,
@@ -53,7 +52,7 @@ fn cube_cpu_throughput() {
         inputs.mem_bytes,
         &HostAbi::default(),
     )
-    .expect("instantiate");
+    .expect("construct vm");
     let build = t0.elapsed();
 
     let mut env = VitaEnv::new(imports, inputs.base, inputs.mem_bytes, Box::new(Idle));
@@ -70,8 +69,8 @@ fn cube_cpu_throughput() {
     let cap = &env.state.capture;
     let frames = cap.scenes.len().max(1);
 
-    eprintln!("--- cube CPU throughput (native wasmtime, release) ---");
-    eprintln!("transpile + instantiate: {:?}", build);
+    eprintln!("--- cube CPU throughput (Dynarmic, release) ---");
+    eprintln!("vm construction: {:?}", build);
     eprintln!("run: {:?} for {} frames, {} host calls", run, frames, cap.call_count);
     eprintln!("per-frame: {:?}", run / frames as u32);
     eprintln!("frames/sec: {:.0}", frames as f64 / run.as_secs_f64());

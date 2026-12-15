@@ -3154,7 +3154,7 @@ mod tests {
     fn pts_and_time_convert_on_fixed_clocks() {
         use crate::host_calls::{GuestCtx, SliceMemory, VFP_ARG_COUNT, VitaState};
         use crate::world::DeterministicWorld;
-        use vitaslop_transpiler::abi::REG_COUNT;
+        use crate::REG_COUNT;
         let mut st = VitaState::new(0, 0x100, Box::new(DeterministicWorld::default()));
         let mut bytes = vec![0u8; 0x100];
         let mut vfp = [0u32; VFP_ARG_COUNT];
@@ -3189,7 +3189,7 @@ mod movie_audio_tests {
     //! -- --nocapture movie_audio`
 
     use crate::host_calls::{GuestCtx, SliceMemory, VitaState};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// Guest memory for the test: one flat region with the movie's buffers in it.
     const BASE: u32 = 0x8000_0000;

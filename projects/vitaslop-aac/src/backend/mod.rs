@@ -9,9 +9,6 @@ mod windows;
 #[cfg(target_os = "android")]
 pub mod android;
 
-#[cfg(target_arch = "wasm32")]
-mod web;
-
 /// What every platform's decoder has to do. Deliberately the smallest surface that can
 /// serve an asynchronous decoder honestly: nothing here promises output for an input.
 pub(crate) trait Backend: Send {
@@ -41,10 +38,6 @@ pub(crate) fn open(config: &DecoderConfig) -> Result<Box<dyn Backend>> {
     #[cfg(target_os = "android")]
     {
         return Ok(Box::new(android::AndroidAacBackend::new(config)?));
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        return Ok(Box::new(web::WebCodecsAac::new(config)?));
     }
     #[allow(unreachable_code)]
     {

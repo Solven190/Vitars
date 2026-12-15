@@ -624,7 +624,7 @@ mod unit_conversion_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     #[test]
     fn unit_conversions_follow_set_resolution() {

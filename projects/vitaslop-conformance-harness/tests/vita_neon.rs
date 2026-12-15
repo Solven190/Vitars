@@ -1,8 +1,8 @@
 //! End-to-end NEON auto-vectorization coverage: gcc -O2 vectorizes array
 //! reductions into NEON data-processing (vmovl / vaddw / vadd.i / vpadd / vabdl /
-//! vabal / vpadal), which the transpiler lifts to wasm 128-bit SIMD. Each array is
+//! vabal / vpadal), executed by Dynarmic's NEON. Each array is
 //! >= 16 elements so the vector body actually runs; the printed sums prove the
-//! > lift is numerically correct. Run with:
+//! > execution is numerically correct. Run with:
 //! > cargo test -p vitaslop-conformance-harness --test vita_neon
 
 use std::cell::RefCell;

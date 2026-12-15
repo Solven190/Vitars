@@ -295,7 +295,7 @@ mod opt_param_tests {
     use crate::host_calls::VitaState;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     #[test]
     fn fiber_opt_param_initialize_zeroes_reserved_block() {

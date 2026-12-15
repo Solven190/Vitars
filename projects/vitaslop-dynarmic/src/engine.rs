@@ -1,8 +1,8 @@
 //! Scheduler/service integration: `DynarmicEngine` implements the
 //! runtime's `GuestEngine`/`GuestThread` seam over the safe backend,
 //! so the existing `Scheduler` policy and `ImportDispatch` service
-//! layer run unchanged. Retail boot selects this engine when it
-//! is compiled in; the Wasm backend stays as opt-out/fallback.
+//! layer run unchanged. Retail boot runs on this engine; there is
+//! no fallback.
 //!
 //! Import and redirect stubs are trapped in `read_code32`, never by
 //! patching guest memory, so data reads of a stub (and of the word

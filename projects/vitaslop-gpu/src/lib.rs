@@ -11,15 +11,12 @@
 /// A renderer diagnostic, at `debug` on the `vitaslop::gxm` target.
 ///
 /// # Why these are not `eprintln!`
-/// This module is the SHARED render path: the same code draws the native pixel oracle
-/// and the browser canvas. On wasm32 stderr is a no-op sink, so every `eprintln!` here
-/// was discarded in the browser - including the recompiler's own per-scene verdict, the
-/// one line that says whether a frame's draws were really recompiled or quietly fell
-/// back. The engine that is hardest to inspect was the one reporting nothing, and a
-/// black frame there was indistinguishable from a correct one.
+/// Renderer diagnostics go through `tracing` so the Android shell and desktop can
+/// route them by level and target - including the recompiler's own per-scene verdict,
+/// the one line that says whether a frame's draws were really recompiled or quietly
+/// fell back.
 ///
-/// Read them with `RUST_LOG=vitaslop::gxm=debug` natively, or
-/// `VITASLOP_LOG=warn,vitaslop::gxm=debug` in the browser. Anything that means the
+/// Read them with `RUST_LOG=vitaslop::gxm=debug`. Anything that means the
 /// renderer DEGRADED - a fallback, a dropped draw, an approximated state - goes through
 /// [`report_warn`] instead, so it survives the default `warn` filter on both engines
 /// without anyone having to know to ask for it.

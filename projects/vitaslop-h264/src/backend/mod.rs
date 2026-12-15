@@ -2,7 +2,7 @@
 //!
 //! One trait, four implementations, and a rule: a backend NEVER decodes H.264 itself. Each
 //! one drives the decoder the operating system already ships - Media Foundation, Video
-//! Toolbox, VA-API, WebCodecs - because that is the only way to reach the fixed-function
+//! Toolbox, VA-API, MediaCodec - because that is the only way to reach the fixed-function
 //! video block, which is the difference between decoding 1080p on a phone at 3% of a core
 //! and not decoding it at all.
 //!
@@ -22,8 +22,6 @@ pub mod android;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
-#[cfg(target_arch = "wasm32")]
-pub mod web;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
@@ -31,7 +29,7 @@ pub mod windows;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputOrder {
     /// Frames come out in presentation order already: the backend runs its own DPB.
-    /// Media Foundation, WebCodecs and the VA-API backend (whose DPB is ours) all do.
+    /// Media Foundation, MediaCodec and the VA-API backend (whose DPB is ours) all do.
     Presentation,
     /// Frames come out in decode order and the common layer must reorder them. Video
     /// Toolbox does this unless asked to buffer, and asking it to buffer just moves the
@@ -60,7 +58,7 @@ pub enum Acceleration {
 pub struct StreamConfig<'a> {
     /// The active sequence parameter set.
     pub sps: &'a Sps,
-    /// The parameter sets in avcC form - what VideoToolbox and WebCodecs want directly.
+    /// The parameter sets in avcC form - what VideoToolbox wants directly.
     pub avcc: &'a AvcC,
     /// Visible size after cropping.
     pub width: u32,
@@ -115,7 +113,7 @@ pub trait Backend: Send {
     }
 
     /// Anything this backend learned from RUNNING that a caller's one diagnostic line
-    /// should carry - the layout a browser's decoder actually produced, say.
+    /// should carry - the layout the platform decoder actually produced, say.
     ///
     /// It exists because the interesting facts about a platform decoder are not knowable
     /// before it decodes something, and a caller that has to ask for them separately will
@@ -124,16 +122,6 @@ pub trait Backend: Send {
         None
     }
 
-    /// A promise that settles when there may be more output, or `None` when the backend
-    /// owes nothing and waiting cannot help.
-    ///
-    /// Only the browser needs this: WebCodecs delivers frames on a callback, so
-    /// [`crate::Decoder::receive_async`] has to have something to await. The three native
-    /// backends produce their output inside `poll`, so they never return one.
-    #[cfg(target_arch = "wasm32")]
-    fn pending_event(&self) -> Option<js_sys::Promise> {
-        None
-    }
 }
 
 /// Recycled pixel buffers.
@@ -256,16 +244,11 @@ pub fn create(options: BackendOptions) -> Result<Box<dyn Backend>> {
     {
         Ok(Box::new(android::AndroidBackend::new(options)?))
     }
-    #[cfg(target_arch = "wasm32")]
-    {
-        Ok(Box::new(web::WebCodecsBackend::new(options.hardware, options.low_latency)?))
-    }
     #[cfg(not(any(
         target_os = "windows",
         target_os = "macos",
         target_os = "linux",
-        target_os = "android",
-        target_arch = "wasm32"
+        target_os = "android"
     )))]
     {
         Err(crate::error::Error::no_decoder(format!(

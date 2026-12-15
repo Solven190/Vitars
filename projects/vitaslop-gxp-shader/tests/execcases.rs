@@ -19,9 +19,8 @@
 //!   file on the CPU.
 //!
 //! They share the decoder and nothing else. Where they DISAGREE, one of them is wrong, and the
-//! disagreement is visible without anything having to render. This test writes the cases; the
-//! GPU half runs in the browser (`vitaslop-web/e2e/gxpexec.mjs`), because Tint - not naga - is
-//! the compiler the product ships through, and the browser is where the pixels are.
+//! disagreement is visible without anything having to render. This test writes the cases;
+//! no GPU runner is bundled with them.
 //!
 //! # What this can and cannot prove
 //!
@@ -858,7 +857,7 @@ fn write_every_blob_as_an_execution_case() {
         println!("  WARNING: could not write {}: {e}", cov.display());
     }
 
-    println!("\n  run them:  node vitaslop-web/e2e/gxpexec.mjs {}", out.display());
+    println!("\n  corpus written to {}", out.display());
 }
 
 /// >>> A CONDITIONAL WRITE THAT DISAGREES ABOUT A LANE'S VIEW LEAVES IT AMBIGUOUS, and a

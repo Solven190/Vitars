@@ -6,8 +6,8 @@
 //! different fixes, and a single number cannot rank them, so this module splits the
 //! frame into buckets that sum to it:
 //!
-//! - **import** - the whole `env.import` closure: marshalling the register file in
-//!   and out of the wasm globals, plus the handler itself.
+//! - **import** - the whole host-call closure: marshalling the register file in
+//!   and out, plus the handler itself.
 //!   - **dispatch** - the handler alone ([`ImportDispatch::dispatch`]).
 //!   - the difference is MARSHALLING, which is host overhead the guest never asked
 //!     for and is therefore pure waste worth attacking on its own.

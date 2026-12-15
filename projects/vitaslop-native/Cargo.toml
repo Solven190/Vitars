@@ -15,10 +15,6 @@ workspace = true
 
 [dependencies]
 vitaslop-dynarmic = { path = "../vitaslop-dynarmic", features = ["dynarmic-runtime"] }
-# Stub/ABI types only (Extern, abi): the loader and linker still spell
-# import stubs with them. No transpiled code runs here; the types go
-# with the transpiler itself in its own deletion stage.
-vitaslop-transpiler = { path = "../vitaslop-transpiler" }
 vitaslop-runtime = { path = "../vitaslop-runtime" }
 # SELF/ELF loader. Used by the shared boot path (boot_retail) and the
 # retail integration tests.
@@ -31,17 +27,15 @@ vitaslop-ingest = { path = "../vitaslop-ingest" }
 # parameter table are different instruments: the second says which uniform is wrong.
 vitaslop-gxp-shader = { path = "../vitaslop-gxp-shader" }
 # The shared cube render pipeline (shader, layout, per-draw encoding). The `gpu`
-# feature pulls in wgpu here; the browser path enables the same feature.
+# feature pulls in wgpu here.
 vitaslop-platform = { path = "../vitaslop-platform", features = ["video", "aac"] }
 vitaslop-gpu = { path = "../vitaslop-gpu" }
-# GPU backend for rendering the captured GXM stream. Native backends here; the
-# browser path mirrors this over WebGPU in the web crate, sharing the pipeline.
+# GPU backend for rendering the captured GXM stream, sharing the pipeline.
 wgpu = { workspace = true }
 pollster = { workspace = true }
 # Installs the fmt/EnvFilter subscriber in the probe tests and CLI tools so the
 # runtime's `tracing` diagnostics surface via RUST_LOG (e.g. vitaslop::io=trace).
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-# This crate emits its own events too - the periodic stall dump in the scheduler,
-# which has to be byte-comparable with the browser's to be worth anything.
+# This crate emits its own events too - the periodic stall dump in the scheduler.
 tracing = { workspace = true }
 serde_json = "1"

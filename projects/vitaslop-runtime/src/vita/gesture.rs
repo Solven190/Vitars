@@ -1666,7 +1666,7 @@ mod tests {
     use super::*;
     use crate::world::{CtrlFrame, World};
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::{REG_COUNT, SP};
+    use crate::{REG_COUNT, SP};
 
     struct Idle;
     impl World for Idle {

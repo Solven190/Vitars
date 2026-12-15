@@ -1,10 +1,10 @@
 //! Extract a retail container to a decrypted-dump tree, once, on the native host.
 //!
-//! The PFS + SELF decrypt over a large pkg is expensive (and prohibitive to redo
-//! in a browser's memory), so this tool runs the full ingest pipeline one time
-//! and persists the result as the plain tree `decrypt_container` mounts directly
-//! (see `pipeline::dump_entries`). Point the desktop app or the web server at the
-//! output directory and the title loads with no key material and no crypto.
+//! The PFS + SELF decrypt over a large pkg is expensive, so this tool runs
+//! the full ingest pipeline one time and persists the result as the plain
+//! tree `decrypt_container` mounts directly (see `pipeline::dump_entries`).
+//! Point the desktop app at the output directory and the title loads with
+//! no key material and no crypto.
 //!
 //! Usage:
 //!   extract-game --pkg <file.pkg> --work <work.bin> --out <dir>

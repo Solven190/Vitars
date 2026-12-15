@@ -1,9 +1,9 @@
 //! End-to-end CPU milestone: run the cube's own Thumb-2 `memcpy` and `memset`
-//! through the transpiler and verify the bytes they move in guest memory. These
+//! on Dynarmic and verify the bytes they move in guest memory. These
 //! are the simplest complete functions in the cube (no VFP, no host calls), so
 //! they exercise the whole integer + memory + CFG + flags core together: cbz,
 //! subs/cmp with flags, pre-index writeback loads/stores, a backward `bne` loop,
-//! and `bx lr` returning through the wasm call stack.
+//! and `bx lr` returning to the host.
 
 use vitaslop_loader as loader;
 use vitaslop_native::{DEFAULT_MEM_BYTES, HostAbi, Vm};

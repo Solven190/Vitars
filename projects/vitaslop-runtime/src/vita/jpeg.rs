@@ -619,7 +619,7 @@ mod tests {
         use crate::host_calls::VitaState;
         use crate::nid::services as sv;
         use crate::{DeterministicWorld, SliceMemory, VFP_ARG_COUNT};
-        use vitaslop_transpiler::abi::{REG_COUNT, SP};
+        use crate::{REG_COUNT, SP};
         const CTX: u32 = 0x100;
         const STACK: u32 = 0x1F00;
         const RGBA: u32 = 0x2000;

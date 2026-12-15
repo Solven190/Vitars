@@ -9,11 +9,9 @@
 //! request finished, and latches the input every pad read in this display frame returns.
 //!
 //! # Where the playbook runs
-//! Natively the VM is held here and resumed INSIDE the tick, so a request that finishes on
-//! input frame N has its successor's input on frame N - exact in every mode. The browser's VM
-//! lives in JavaScript on the run worker, which a guest worker's tick cannot call; there the
-//! run worker pumps it ([`pump_external`]) once per present, and a request's successor lands
-//! on the first input frame after that pump. See the crate README.
+//! The VM is held here and resumed INSIDE the tick, so a request that finishes on
+//! input frame N has its successor's input on frame N - exact in every mode. A host
+//! holding its own VM can drive it with [`pump_external`] instead. See the crate README.
 //!
 //! # Threads
 //! The tick runs on whichever guest thread reads the pad, under [`ENGINE`]'s lock; the host's
@@ -465,7 +463,7 @@ fn average_rgb(w: u32, h: u32, rgba: &[u8], r: (u32, u32, u32, u32)) -> u32 {
     ((sum[0] / n) as u32) << 16 | ((sum[1] / n) as u32) << 8 | (sum[2] / n) as u32
 }
 
-/// Drive a VM the engine does not hold (the browser's): resume it until it blocks.
+/// Drive a VM the engine does not hold: resume it until it blocks.
 pub fn pump_external(vm: &mut dyn LuaVm) {
     if let Ok(mut g) = ENGINE.lock()
         && let Some(e) = g.as_mut()
@@ -972,7 +970,7 @@ fn read_mem(mem: &dyn GuestRead, ty: crate::cue::MemTy, base: u32, offs: &[u32])
     ty.decode(&b[..w])
 }
 
-#[cfg(all(test, feature = "native", not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::lua_mlua::MluaVm;

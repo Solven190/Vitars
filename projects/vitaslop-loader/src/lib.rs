@@ -8,11 +8,9 @@
 //! the `SceModuleInfo` structure (found via `e_entry`), whose import table lists
 //! each imported library by NID and, per function, a NID plus the guest address
 //! of the stub the module calls. Resolving an import means pointing that stub at
-//! a host implementation - the transpiler's [`Extern`](vitaslop_transpiler::Extern)
-//! wiring.
+//! a host implementation - the [`Extern`] wiring below.
 //!
-//! Parsing is pure, bounds-checked byte reading with no dependencies, so it
-//! builds for wasm as cleanly as native.
+//! Parsing is pure, bounds-checked byte reading with no dependencies.
 //!
 //! Real titles ship as a SELF/fSELF (`eboot.bin`), which wraps this velf in an
 //! SCE container. [`load`] auto-detects the `"SCE\0"` magic and unwraps it (see
@@ -170,7 +168,7 @@ pub struct Module {
     /// `.preinit_array`/`.init_array`/`.fini_array` sections (when the module
     /// keeps section headers). These are reachable only through an indirect call
     /// (`__libc_init_array` walks the table and `blx`es each), so they seed
-    /// transpiler discovery that the direct-call closure alone would miss. Empty
+    /// entry discovery that the direct-call closure alone would miss. Empty
     /// for `-nostdlib` modules and for anything with its section headers stripped.
     pub init_pointers: Vec<u32>,
     /// Absolute function pointers recovered from `R_ARM_ABS32`/`TARGET1`
@@ -179,7 +177,7 @@ pub struct Module {
     /// data tables - vtables, callback arrays, jump tables - reached only through
     /// an indirect `blx`/`bx`, which the `movw`/`movt` code-pointer scan cannot
     /// see. Populated by [`rebase`](Module::rebase) with the Thumb bit stripped;
-    /// empty until then. Seeds transpiler discovery.
+    /// empty until then. Seeds entry discovery.
     pub code_pointers: Vec<u32>,
     /// Absolute pointers (`R_ARM_ABS32`/`TARGET1`) that are *even* (Thumb bit clear)
     /// and land inside an executable segment - i.e. ARM-mode function pointers. A
@@ -468,72 +466,54 @@ pub fn patch_arm_mov(data: &mut [u8], off: usize, imm16: u16) -> Result<(), Erro
     Ok(())
 }
 
-/// Owned inputs for the transpiler, derived from a [`Module`]. Holds the buffers
-/// [`vitaslop_transpiler::Program`] borrows; call [`program`](Self::program) to
-/// view it. This is the loader -> transpiler seam: the executable segment as the
-/// code image, the entry point, and each NID import as an [`Extern`] from its
-/// stub address to a dense import index (the host later maps index -> handler).
+/// A host-import stub: a call to guest address `addr` traps to the host
+/// import with dense index `import` (the host maps index -> handler).
+#[derive(Clone, Copy, Debug)]
+pub struct Extern {
+    pub addr: u32,
+    pub import: u32,
+}
+
+/// An inter-module redirect: a call to import stub `addr` is retargeted to
+/// the guest function at `target` (an export of another module in the same
+/// link), a direct guest call instead of a host import trap.
+#[derive(Clone, Copy, Debug)]
+pub struct Redirect {
+    pub addr: u32,
+    pub target: u32,
+    /// The instruction set `target` is written in, taken from the Thumb bit
+    /// of the exported address (which `target` itself has cleared). It
+    /// cannot be inferred from the call site: the caller reaches an ARM
+    /// veneer, and the veneer is not what runs. A wrongly-moded callee
+    /// decodes into a different function without erroring, so this has to
+    /// travel with the redirect.
+    pub thumb: bool,
+}
+
+/// Owned program inputs derived from a [`Module`]: the executable segment as
+/// the code image, the entry point, and each NID import as an [`Extern`]
+/// from its stub address to a dense import index (the host later maps
+/// index -> handler).
 pub struct ProgramInputs {
     pub code: Vec<u8>,
     pub base: u32,
     pub entries: Vec<u32>,
-    pub externs: Vec<vitaslop_transpiler::Extern>,
-    /// Inter-module redirects (empty for a single-module load; the multi-module
-    /// linker populates them).
-    pub redirects: Vec<vitaslop_transpiler::Redirect>,
-    /// Imports to emit inline rather than as a host trap. The loader does not decide
-    /// this - it has no idea what a NID means - so the runtime fills it in from the
-    /// import table (see `vitaslop_runtime::link`). Empty leaves every import a host
-    /// call, which is what the ARM conformance corpus wants.
-    pub inline_imports: Vec<vitaslop_transpiler::InlineImport>,
+    pub externs: Vec<Extern>,
+    /// Inter-module redirects (empty for a single-module load; the
+    /// multi-module linker populates them).
+    pub redirects: Vec<Redirect>,
     /// True if the entry point is Thumb (entry had bit 0 set).
     pub thumb_entry: bool,
     /// Total guest memory to provision (image + stack + heap), in bytes from
     /// `base`. Chosen by the caller; defaults to [`DEFAULT_MEM_BYTES`].
     pub mem_bytes: u32,
-    /// Emit a module that imports a shared linear memory instead of defining one,
-    /// so several instances can share the guest address space (the preemptive
-    /// multi-thread scheduler). Off by default; single-instance hosts leave it so.
-    pub import_memory: bool,
-    /// Where the guest layout sits inside an imported memory - see
-    /// [`vitaslop_transpiler::Program::host_off`]. 0 unless the host hosts the guest
-    /// region in its own memory.
-    pub host_off: u32,
 }
 
 /// Default guest memory for a loaded module (image + stack + host allocations).
 pub const DEFAULT_MEM_BYTES: u32 = 64 * 1024 * 1024;
 
-impl ProgramInputs {
-    /// Borrow these inputs as a transpiler [`Program`](vitaslop_transpiler::Program).
-    pub fn program(&self) -> vitaslop_transpiler::Program<'_> {
-        vitaslop_transpiler::Program {
-            code: &self.code,
-            base: self.base,
-            thumb: self.thumb_entry,
-            entries: &self.entries,
-            // Single-module loads (the conformance corpus) are whole-program Thumb;
-            // the multi-module retail linker is what seeds ARM code pointers.
-            arm_entries: &[],
-            externs: &self.externs,
-            redirects: &self.redirects,
-            inline_imports: &self.inline_imports,
-            // Vita dispatches host calls through NID stubs (bl/blx to a stub
-            // address), not `svc`, so there is no noreturn-syscall set here.
-            noreturn_svc: &[],
-            noreturn_imports: &[],
-            mem_bytes: self.mem_bytes,
-            // Vita modules take function addresses (thread entries, GXM
-            // callbacks) that the direct-call closure alone would miss.
-            discover_code_pointers: true,
-            import_memory: self.import_memory,
-            host_off: self.host_off,
-        }
-    }
-}
-
 impl Module {
-    /// Lower this module to transpiler inputs: the executable segment becomes the
+    /// Lower this module to program inputs: the executable segment becomes the
     /// code image, the entry (Thumb bit cleared) the sole entry point, and each
     /// import a stub-address -> import-index [`Extern`].
     pub fn program_inputs(&self) -> ProgramInputs {
@@ -546,7 +526,7 @@ impl Module {
             .imports
             .iter()
             .enumerate()
-            .map(|(i, imp)| vitaslop_transpiler::Extern {
+            .map(|(i, imp)| Extern {
                 addr: imp.stub_addr,
                 import: i as u32,
             })
@@ -556,7 +536,7 @@ impl Module {
         // and zero-filled `.bss` live in a second RW segment above the code, and a
         // program that reads a static initializer (or any global) needs those bytes
         // present. Each segment is placed at `vaddr - base`; the gaps and each
-        // segment's `.bss` tail are left zero. The transpiler decodes only the code
+        // segment's `.bss` tail are left zero. The engine executes only the code
         // reachable from the entry, so the trailing data bytes are never mis-decoded.
         let base = exec.vaddr;
         let end = self
@@ -589,11 +569,8 @@ impl Module {
             entries,
             externs,
             redirects: Vec::new(),
-            inline_imports: Vec::new(),
             thumb_entry: self.entry & 1 != 0,
             mem_bytes: DEFAULT_MEM_BYTES,
-            import_memory: false,
-            host_off: 0,
         }
     }
 }
@@ -954,13 +931,12 @@ pub fn load(bytes: &[u8]) -> Result<Module, Error> {
     // A fixed `ET_SCE_EXEC` image ships no SCE relocations, so the code-pointer
     // seeds a RELEXEC gets from its `R_ARM_ABS32` fixups (function pointers sitting
     // in data tables - vtables, callback arrays, jump tables, reached only through
-    // an indirect `blx`/`bx`) are unavailable, and the transpiler's `movw`/`movt`
-    // scan cannot see a pointer that is loaded from memory rather than materialized
-    // as an immediate. Recover them by scanning the image's word-aligned data for
+    // an indirect `blx`/`bx`) are unavailable, and a `movw`/`movt` scan cannot
+    // see a pointer that is loaded from memory rather than materialized as an
+    // immediate. Recover them by scanning the image's word-aligned data for
     // values that address one of its own executable segments: an odd value is a
     // Thumb function pointer, an even one a tentative ARM pointer. Both are
-    // discovery seeds the transpiler verifies (a bad guess fails to decode and is
-    // dropped). A RELEXEC gets these from `rebase` instead, so only scan a fixed
+    // discovery seeds. A RELEXEC gets these from `rebase` instead, so only scan a fixed
     // image here.
     let (code_pointers, arm_code_pointers) = if relocatable {
         (Vec::new(), Vec::new())
@@ -999,7 +975,7 @@ pub fn load(bytes: &[u8]) -> Result<Module, Error> {
 /// Read the constructor/destructor pointer tables (`.preinit_array`,
 /// `.init_array`, `.fini_array`) from the ELF section headers, if present. The
 /// entries are absolute Thumb function pointers (bit 0 set); we return them
-/// verbatim (masking is the transpiler's job). Any structural problem (stripped
+/// verbatim (masking is the caller's job). Any structural problem (stripped
 /// section headers, a table off the end of the file) yields `None`, so a module
 /// without these sections simply contributes no seeds.
 fn read_init_pointers(r: &Reader, bytes: &[u8]) -> Option<Vec<u32>> {
@@ -1174,7 +1150,7 @@ mod tests {
     }
 
     #[test]
-    fn lowers_to_transpiler_inputs() {
+    fn lowers_to_program_inputs() {
         let m = load(CUBE).expect("load cube.velf");
         let inputs = m.program_inputs();
 
@@ -1200,11 +1176,6 @@ mod tests {
             assert_eq!(ext.import, i as u32);
             assert_eq!(ext.addr, m.imports[i].stub_addr);
         }
-
-        // The borrowed Program view is well-formed.
-        let prog = inputs.program();
-        assert_eq!(prog.base, 0x8100_0000);
-        assert_eq!(prog.entries.len(), 1);
     }
 
     #[test]
@@ -1251,8 +1222,8 @@ mod tests {
     }
 
     #[test]
-    fn unwrapped_fself_transpiles_identically() {
-        // The unwrapped image lowers to the same transpiler inputs as the velf,
+    fn unwrapped_fself_lowers_identically() {
+        // The unwrapped image lowers to the same program inputs as the velf,
         // so the whole downstream pipeline is unaffected by the container.
         let m = load(CUBE_EBOOT).expect("load cube.eboot.bin");
         let inputs = m.program_inputs();

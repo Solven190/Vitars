@@ -2007,7 +2007,7 @@ mod tests {
         let pic = picture(format, w, h);
         let bytes = (pitch as usize * height as usize * 3 / 2) + pitch as usize;
         let mut mem = vec![0xa5u8; bytes];
-        let mut regs = [0u32; vitaslop_transpiler::abi::REG_COUNT];
+        let mut regs = [0u32; crate::REG_COUNT];
         let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
         let authored = {
             let mut slice = SliceMemory(&mut mem);
@@ -2024,7 +2024,7 @@ mod tests {
         let mut mem = vec![0u8; 64];
         mem[20..24].copy_from_slice(&960u32.to_le_bytes());
         mem[24..28].copy_from_slice(&544u32.to_le_bytes());
-        let mut regs = [0u32; vitaslop_transpiler::abi::REG_COUNT];
+        let mut regs = [0u32; crate::REG_COUNT];
         let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
         let mut slice = SliceMemory(&mut mem);
         let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);

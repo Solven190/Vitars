@@ -1,9 +1,5 @@
 //! The shared cube render pipeline. The WGSL shader, vertex layout, and per-draw
-//! encoding live here once so the native headless renderer (`vitaslop-native`)
-//! and the browser WebGPU canvas (`vitaslop-web`) draw identically - the native
-//! path stays the pixel oracle for the browser. Only the surrounding host bits
-//! differ: native acquires an adapter headlessly and reads pixels back, the
-//! browser acquires a device from `navigator.gpu` and presents to a canvas.
+//! encoding live here once so every native front end draws identically.
 //!
 //! [`DrawBatch`] is the neutral, GPU-free seam: the runtime turns its captured
 //! GXM scene into a list of these, and [`CubeRenderer`] (behind the `gpu`
@@ -13,15 +9,12 @@
 /// A renderer diagnostic, at `debug` on the `vitaslop::gxm` target.
 ///
 /// # Why these are not `eprintln!`
-/// This module is the SHARED render path: the same code draws the native pixel oracle
-/// and the browser canvas. On wasm32 stderr is a no-op sink, so every `eprintln!` here
-/// was discarded in the browser - including the recompiler's own per-scene verdict, the
-/// one line that says whether a frame's draws were really recompiled or quietly fell
-/// back. The engine that is hardest to inspect was the one reporting nothing, and a
-/// black frame there was indistinguishable from a correct one.
+/// Renderer diagnostics go through `tracing` so the Android shell and desktop can
+/// route them by level and target - including the recompiler's own per-scene verdict,
+/// the one line that says whether a frame's draws were really recompiled or quietly
+/// fell back.
 ///
-/// Read them with `RUST_LOG=vitaslop::gxm=debug` natively, or
-/// `VITASLOP_LOG=warn,vitaslop::gxm=debug` in the browser. Anything that means the
+/// Read them with `RUST_LOG=vitaslop::gxm=debug`. Anything that means the
 /// renderer DEGRADED - a fallback, a dropped draw, an approximated state - goes through
 /// [`report_warn`] instead, so it survives the default `warn` filter on both engines
 /// without anyone having to know to ask for it.
@@ -1733,76 +1726,20 @@ pub struct RenderScene {
 }
 
 
-/// A monotonic millisecond clock on EITHER target, and available whether or not the `gpu`
-/// feature is on.
+/// A monotonic millisecond clock for the scene build and the renderer.
 ///
 /// Here rather than inside `gxm` because the SCENE BUILD lives in another crate and is not part
-/// of the renderer: a build phase that can only be timed natively is a build phase whose cost is
-/// unknown on the one engine that is the product
-/// [[vitaslop-web-is-the-product-not-the-tool]]. On wasm it reads whatever clock the frontend
-/// installed with [`set_wasm_clock`], and 0.0 until one is - a structural zero, which the
-/// caller's own line has to be readable as.
+/// of the renderer: a build phase that can only be timed by the renderer is a build phase whose
+/// cost is unknown to the caller that pays it.
 /// The patcher-time translation figures - see `vitaslop_gxp_shader::prelink_stats`.
 pub use vitaslop_gxp_shader::prelink_stats;
 
 
-/// The millisecond clock the wasm [`Stopwatch`] reads, installed by the frontend.
-///
-/// # Why this is a seam and not a dependency
-/// `std::time::Instant` is not implemented on `wasm32-unknown-unknown` - constructing one
-/// panics at runtime - so for a long time this renderer's phase split was structurally
-/// zero in the browser, and a whole session's conclusion ("the browser cannot split
-/// `encode` at all") was really a statement about `Instant`, not about the browser. The
-/// browser HAS a monotonic clock: `performance.now()`, in a worker as much as on a page.
-/// This crate cannot reach it - it has no `js-sys`, deliberately, because
-/// `vitaslop-runtime` depends on it for the neutral seam types - so the frontend that
-/// already holds a `web_sys::Performance` installs it here instead.
-///
-/// Unset, every wasm phase reads 0.0 exactly as before, and
-/// [`wasm_clock_installed`] is what lets a reporter say so rather than publish zeros
-/// that read as "this phase is free".
-#[cfg(target_arch = "wasm32")]
-static WASM_CLOCK: std::sync::OnceLock<fn() -> f64> = std::sync::OnceLock::new();
-
-
-/// Install the browser's millisecond clock for the renderer's own phase timing. Idempotent;
-/// a second call is ignored (the first installer wins, and both read the same clock).
-#[cfg(target_arch = "wasm32")]
-pub fn set_wasm_clock(f: fn() -> f64) {
-    let _ = WASM_CLOCK.set(f);
-}
-
-
-/// Whether the wasm phase clock has been installed. Native always true (it has `Instant`).
-pub fn wasm_clock_installed() -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        WASM_CLOCK.get().is_some()
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        true
-    }
-}
-
-
-#[cfg(target_arch = "wasm32")]
-fn wasm_now() -> f64 {
-    WASM_CLOCK.get().map(|f| f()).unwrap_or(0.0)
-}
-
-
+/// Milliseconds on a monotonic clock since first call.
 pub fn now_ms() -> f64 {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        use std::sync::OnceLock;
-        static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
-        EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        wasm_now()
-    }
+    use std::sync::OnceLock;
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
 }
 
 

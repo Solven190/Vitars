@@ -5,7 +5,6 @@
 //! no pixel is drawn here; that is the renderer's job over this capture.
 
 use super::gxmctx;
-use super::gxmprog;
 use crate::capture::{ColorSurface, VertexAttribute};
 use crate::host_calls::{GuestCtx, MAX_VERTEX_STREAMS, VitaState};
 use crate::hostcall;
@@ -603,10 +602,6 @@ pub(crate) const GXP_DEFAULT_UNIFORM_BUFFER_COUNT_OFF: u32 = 0x64;
 /// not resolve to a real program, and the size is clamped rather than used to size an
 /// allocation.
 ///
-/// Shared with the inline form ([`inline_op`]) rather than repeated there: the inline
-/// path treats this as the boundary between "answer inline" and "let the handler decide",
-/// so the two drifting apart would put the clamp in one place and not the other - which
-/// reads as a title occasionally truncating its own uniform upload.
 pub(crate) const DEFAULT_UNIFORM_BUFFER_MAX_WORDS: u32 = 4096;
 
 /// Base guest address of the parameter array for `program`.
@@ -623,615 +618,6 @@ fn param_word(ctx: &GuestCtx, param: u32) -> u32 {
 
 /// Byte offset of the packed attribute word within a `SceGxmProgramParameter`.
 const GXM_PARAM_WORD_OFF: u32 = 4;
-/// Byte offset of a parameter's `array_size`.
-const GXM_PARAM_ARRAY_SIZE_OFF: u32 = 8;
-/// Byte offset of a parameter's `resource_index`.
-const GXM_PARAM_RESOURCE_INDEX_OFF: u32 = 0xC;
-
-/// The inline form of a GXM host import, for the pure reflection getters - or `None`
-/// for every NID that has real behaviour and must stay a host call. Reached through
-/// [`crate::vita::inline_op`], which owns the global on/off switch.
-///
-/// These four getters are, together, the majority of every host call a gameplay frame
-/// makes: a title re-reflects its shader parameter tables per material, per frame. Each
-/// is one word load plus a shift and a mask over a guest structure, with no host state
-/// involved at all, so the transpiler can emit it straight into the guest code and skip
-/// the boundary entirely. See [`vitaslop_transpiler::InlineImport`].
-///
-/// **Every entry here duplicates a handler above, and the two must agree.** The
-/// `inline_ops_match_their_handlers` test holds them to that; add nothing here without
-/// extending it.
-pub(crate) fn inline_op(func_nid: u32) -> Option<vitaslop_transpiler::InlineOp> {
-    use crate::nid::gxm as g;
-    use gxmctx::off as ctxoff;
-    use vitaslop_transpiler::InlineOp::{
-        BindPrecomputedState, CopyArgIndexed, LoadScaled, LoadShiftMask, LoadShiftMaskUnless,
-        ReserveUniformBuffer, SetAllUniformBuffers, SetUniformData, StoreArg, StoreArgField,
-        StoreArgFieldChecked, StoreArgFieldInPlace, StoreArgIndexed, StoreArgRun, StoreVfpRun,
-    };
-    // A `void sceGxmSet*(SceGxmContext *context, uint32 value)`: one word of the context
-    // block, at the offset its handler writes.
-    let store = |offset| StoreArg { offset };
-    // The packed word's fields; `param_word` masks the word to 16 bits first, which
-    // the 4-bit field masks below make redundant.
-    let word = |shift| LoadShiftMask {
-        offset: GXM_PARAM_WORD_OFF,
-        shift,
-        mask: 0xf,
-        plus: 0,
-    };
-    // A field of a texture's CONTROL WORD 0, at the pointer itself (offset 0). Every one of
-    // these is now a plain field of the guest's own struct rather than an entry in a host-side
-    // map, which is what makes inlining them possible at all - see [`texword0`].
-    let tex = |(shift, mask): (u32, u32)| LoadShiftMask {
-        offset: 0,
-        shift,
-        mask,
-        plus: 0,
-    };
-    // ...and for the two enums whose values are already IN control-word position, the answer is
-    // the masked word with no shift, so the mask is the field in place. See
-    // [`texture_get_mip_filter`].
-    let tex_in_place = |(shift, mask): (u32, u32)| LoadShiftMask {
-        offset: 0,
-        shift: 0,
-        mask: mask << shift,
-        plus: 0,
-    };
-    // A SETTER of a control-word-0 field: the read-modify-write twin of `tex`, over the SAME
-    // `(shift, mask)` pair, so a setter and its getter cannot disagree about where the field
-    // is. Only the setters that store their argument AS PASSED belong here - see
-    // [`texture_set_mip_filter`] for the one that does not, and why that matters.
-    let tex_set = |(shift, mask): (u32, u32)| StoreArgField {
-        offset: 0,
-        shift,
-        mask,
-    };
-    // The setter twin of `tex_in_place`: for an enum whose values are ALREADY in control-word
-    // position, the stored bits are the argument masked to the field WHERE IT IS. Given the
-    // same `(shift, mask)` pair the getter uses, so the two still cannot disagree about the
-    // field - the shift is folded into the mask here rather than applied to the value.
-    let tex_set_in_place = |(shift, mask): (u32, u32)| StoreArgFieldInPlace {
-        offset: 0,
-        mask: mask << shift,
-    };
-    // The fields a `LINEAR_STRIDED` texture spends on its byte stride (see
-    // [`pack_linear_stride`]): the driver's getters HIDE those bits there and its setters
-    // refuse, so the inline forms hand a strided texture (word 1's type) back to the handler.
-    let (guard_offset, guard_mask, guard_value) = (4, 0x7 << 29, TYPE_LINEAR_STRIDED << 29);
-    let tex_unless_strided = |(shift, mask): (u32, u32)| LoadShiftMaskUnless {
-        offset: 0,
-        shift,
-        mask,
-        guard_offset,
-        guard_mask,
-        guard_value,
-    };
-    // A `sceGxmReserve*DefaultUniformBuffer(context, void **out)`: a bump of the ring in the
-    // context block, recorded into one stage's three-word slot. Which stage is the only
-    // difference between the two, and it is carried by the record's offset.
-    let reserve = |record| ReserveUniformBuffer {
-        layout: uniform_ring_layout(record),
-    };
-    Some(match func_nid {
-        g::PROGRAM_PARAMETER_GET_CATEGORY => word(0),
-        g::PROGRAM_PARAMETER_GET_TYPE => word(4),
-        g::PROGRAM_PARAMETER_GET_COMPONENT_COUNT => word(8),
-        g::PROGRAM_PARAMETER_GET_CONTAINER_INDEX => word(12),
-        g::PROGRAM_PARAMETER_GET_ARRAY_SIZE => LoadShiftMask {
-            offset: GXM_PARAM_ARRAY_SIZE_OFF,
-            shift: 0,
-            mask: u32::MAX,
-            plus: 0,
-        },
-        g::PROGRAM_PARAMETER_GET_RESOURCE_INDEX => LoadShiftMask {
-            offset: GXM_PARAM_RESOURCE_INDEX_OFF,
-            shift: 0,
-            mask: u32::MAX,
-            plus: 0,
-        },
-        // The texture sampler getters. `sceGxmTextureGetLodBias` is the single hottest host call
-        // one title makes - 71,298 in one profile window - and every one of these is one load,
-        // one shift and one mask over a struct the guest already owns.
-        g::TEXTURE_GET_LOD_BIAS => tex_unless_strided(texword0::LOD_BIAS),
-        g::TEXTURE_GET_U_ADDR_MODE_SAFE => tex(texword0::UADDR_MODE),
-        g::TEXTURE_GET_V_ADDR_MODE_SAFE => tex(texword0::VADDR_MODE),
-        g::TEXTURE_GET_MIN_FILTER => tex_unless_strided(texword0::MIN_FILTER),
-        g::TEXTURE_GET_MAG_FILTER => tex(texword0::MAG_FILTER),
-        // NOT the mip count, width or height: the mip field is `count - 1` modulo four bits and
-        // the checked getter answers 0 for a strided texture, and a swizzled or cube texture's
-        // sizes are log2 - none of which is one load, shift and mask.
-        g::TEXTURE_GET_GAMMA_MODE => tex_in_place(texword0::GAMMA_MODE),
-        // The control-word-1 read. `GetType` is the top three bits put back where they came
-        // from (`((w1 >> 29) & 7) << 29`), which is the whole word masked - the same shape
-        // `tex_in_place` has, one word over.
-        g::TEXTURE_GET_TYPE => LoadShiftMask {
-            offset: 4,
-            shift: 0,
-            mask: 0x7 << 29,
-            plus: 0,
-        },
-        // >>> THE DATA POINTER, AND ON ONE TITLE IT IS THE SECOND-BUSIEST HOST CALL THERE IS.
-        //
-        // `texture_get_data` is `read_u32(texture + 8) & 0xffff_fffc` and nothing else - the
-        // first shape this table admits, a pure read through a guest pointer, with the low two
-        // bits masked off because they carry the palette/normalise flags rather than address.
-        //
-        // MEASURED on a retail sports title's gameplay frame, from the device's own panel:
-        // **53,835 calls in a ~30-frame window - about 1,800 A FRAME, ~1.1 ms of a phone's
-        // frame** - second only to `sceGxmDraw`, and every one of them a crossing out of wasm
-        // to run two instructions [[vitaslop-count-calls-not-bytes-across-the-guest-boundary]].
-        // The title calls it around three times per draw, which is what a renderer that walks
-        // its own texture list does; the call is not the title being wasteful, it is an
-        // accessor being charged like a system call.
-        g::TEXTURE_GET_DATA => LoadShiftMask {
-            offset: 8,
-            shift: 0,
-            mask: 0xffff_fffc,
-            plus: 0,
-        },
-        // The control-word-0 SETTERS whose handler is `set_tex_field` and nothing else. Each
-        // is a read-modify-write of ONE field, which is why they need their own form: a whole
-        // word store would clear the seven settings packed beside the one being set, and the
-        // result is a texture that samples wrongly rather than an error anyone can see.
-        //
-        // `...SetGammaMode` is deliberately absent: it also REPORTS to the host, and an inline
-        // form would silently stop that happening.
-        g::TEXTURE_SET_U_ADDR_MODE | g::TEXTURE_SET_U_ADDR_MODE_SAFE => {
-            tex_set(texword0::UADDR_MODE)
-        }
-        g::TEXTURE_SET_V_ADDR_MODE | g::TEXTURE_SET_V_ADDR_MODE_SAFE => {
-            tex_set(texword0::VADDR_MODE)
-        }
-        g::TEXTURE_SET_MIN_FILTER => tex_set(texword0::MIN_FILTER),
-        g::TEXTURE_SET_MAG_FILTER => tex_set(texword0::MAG_FILTER),
-        // The same shape as the four above and simply MISSED when they were listed - its
-        // handler is `set_tex_field(.., LOD_BIAS, bias)` and nothing else, and its GETTER has
-        // been inlined here since the block was written. MEASURED on one of them's
-        // on-track run:
-        // **465.6 calls a frame**, every one of them a boundary crossing to do a
-        // read-modify-write of six bits the guest already owns.
-        // CHECKED: the handler refuses a bias above 63 (INVALID_VALUE) and a strided texture
-        // (UNSUPPORTED) rather than writing over the stride - see [`texture_set_lod_bias`].
-        g::TEXTURE_SET_LOD_BIAS => {
-            let (shift, mask) = texword0::LOD_BIAS;
-            StoreArgFieldChecked {
-                offset: 0,
-                shift,
-                mask,
-                guard_offset,
-                guard_mask,
-                guard_value,
-            }
-        }
-        // ...and the one whose enum is ALREADY in control-word position, so its handler masks
-        // the argument in place rather than shifting it up. That is a different program, which
-        // is why it could not use `tex_set` - see [`texture_set_mip_filter`], and
-        // [`vitaslop_transpiler::InlineOp::StoreArgFieldInPlace`] for the form that matches it.
-        // Another **465.6 calls a frame** on the same title, from the same loop.
-        g::TEXTURE_SET_MIP_FILTER => tex_set_in_place(texword0::MIP_FILTER),
-        // `sceGxmTextureSetData(texture, data)`: control word 2 is the data address with the
-        // two low LOD bits packed under it, and the handler is exactly "keep the two low
-        // bits, store the aligned pointer, return 0" - which IS the in-place field store,
-        // with the field being every bit but those two. The argument arrives already in
-        // field position (a pointer's low two bits are alignment, not payload), so the
-        // in-place form is the right one for the same reason MIP_FILTER's is. MEASURED at
-        // 32 calls per frame on a racing title's race - a texture data swap per animated
-        // texture per frame - each one a full crossing to mask one word.
-        g::TEXTURE_SET_DATA => StoreArgFieldInPlace {
-            offset: 8,
-            mask: 0xffff_fffc,
-        },
-        // The two PROGRAM-pointer reads. Everything above is handed a parameter record;
-        // these are handed the `SceGxmProgram` itself, which changes nothing about the
-        // lowering - an inline form is defined by (pointer argument, offset), and which
-        // structure the pointer names is not the emitter's business.
-        //
-        // Both are called per draw by a title that re-reflects its shader interface every
-        // frame: 21,710 and 24,760 calls in one profile window.
-        g::PROGRAM_GET_PARAMETER_COUNT => LoadShiftMask {
-            offset: GXP_PARAM_COUNT_OFF,
-            shift: 0,
-            mask: u32::MAX,
-            plus: 0,
-        },
-        // `default_uniform_buffer_bytes` is `read(+0x64).min(4096) * 4`. The scale is a
-        // shift; the CLAMP is not, so the inline form covers values at or below the cap
-        // and hands the rest back - see `InlineOp::LoadScaled`. A program whose header we
-        // failed to resolve is exactly the clamped case, so the handler keeps defining the
-        // answer precisely where the answer is least trustworthy.
-        g::PROGRAM_GET_DEFAULT_UNIFORM_BUFFER_SIZE => LoadScaled {
-            offset: GXP_DEFAULT_UNIFORM_BUFFER_COUNT_OFF,
-            max: DEFAULT_UNIFORM_BUFFER_MAX_WORDS,
-            shl: 2,
-        },
-        // The CONTEXT STATE SETTERS - the largest block of host calls a real title makes in
-        // steady gameplay, and the reason `StoreArg` exists at all. Measured on a retail title:
-        // the first five below are 248 calls a frame EACH, and eight draw-state calls share
-        // the single call site every `sceGxmDrawPrecomputed` comes from - nine crossings per
-        // draw, eight of them one-word writes into a structure the hardware keeps in guest
-        // memory anyway.
-        //
-        // Each is `set(context, value)` and its handler is `gxmctx::set(...)` and nothing
-        // else, which is exactly what `StoreArg` emits. See [`gxmctx`] for the layout these
-        // offsets come from - they are the same constants the handlers use, not a second
-        // copy, so the two cannot drift.
-        g::SET_VERTEX_PROGRAM => store(ctxoff::VERTEX_PROGRAM),
-        g::SET_FRAGMENT_PROGRAM => store(ctxoff::FRAGMENT_PROGRAM),
-        g::SET_CULL_MODE => store(ctxoff::CULL_MODE),
-        g::SET_FRONT_DEPTH_FUNC => store(ctxoff::FRONT_DEPTH_FUNC),
-        g::SET_FRONT_DEPTH_WRITE_ENABLE => store(ctxoff::FRONT_DEPTH_WRITE),
-        g::SET_TWO_SIDED_ENABLE => store(ctxoff::TWO_SIDED),
-        g::SET_BACK_DEPTH_FUNC => store(ctxoff::BACK_DEPTH_FUNC),
-        g::SET_BACK_DEPTH_WRITE_ENABLE => store(ctxoff::BACK_DEPTH_WRITE),
-        g::SET_FRONT_FRAGMENT_PROGRAM_ENABLE => store(ctxoff::FRONT_FRAGMENT_PROGRAM_ENABLE),
-        g::SET_BACK_FRAGMENT_PROGRAM_ENABLE => store(ctxoff::BACK_FRAGMENT_PROGRAM_ENABLE),
-        g::SET_FRONT_POLYGON_MODE => store(ctxoff::FRONT_POLYGON_MODE),
-        g::SET_BACK_POLYGON_MODE => store(ctxoff::BACK_POLYGON_MODE),
-        g::SET_FRONT_POINT_LINE_WIDTH => store(ctxoff::FRONT_POINT_LINE_WIDTH),
-        g::SET_FRONT_STENCIL_REF => store(ctxoff::FRONT_STENCIL_REF),
-        g::SET_BACK_STENCIL_REF => store(ctxoff::BACK_STENCIL_REF),
-        g::SET_VIEWPORT_ENABLE => store(ctxoff::VIEWPORT_ENABLE),
-        // `sceGxmSetViewport(context, 6 floats)`: the handler stores the six argument
-        // floats' raw bits into six consecutive context words and returns 0, which is the
-        // VFP run form exactly - the hardfloat AAPCS carries them in s0..s5. ~12 calls per
-        // frame on a racing title's race, each a full crossing to move 24 bytes.
-        g::SET_VIEWPORT => StoreVfpRun {
-            offset: ctxoff::VIEWPORT,
-            count: 6,
-        },
-        // `sceGxmSetRegionClip(context, mode, xMin, yMin, xMax, yMax)`: five argument words
-        // stored as passed into the five consecutive words at REGION_CLIP_MODE (the mode,
-        // then the four bounds at REGION_CLIP = REGION_CLIP_MODE + 4). The last two
-        // arguments ride the guest stack, which the run form reads exactly where
-        // `GuestCtx::arg` does. Another ~12 calls per frame from the same draw loop.
-        g::SET_REGION_CLIP => StoreArgRun {
-            offset: ctxoff::REGION_CLIP_MODE,
-            count: 5,
-        },
-        // `sceGxmSetFrontDepthBias(context, factor, units)`: two argument words stored as
-        // passed into two consecutive context words. The handler casts each `i32 as u32`,
-        // which is the identity on the bits the register already holds, so the run form
-        // stores exactly what it stores.
-        //
-        // MEASURED on a retail sports title, 100 display frames of live play: **271 calls a
-        // frame**, the second-hottest host call it makes after `sceGxmDraw` itself, 18,971
-        // of them from a single call site in its draw loop. On the browser a host call is
-        // 91% marshalling ([[vitaslop-browser-host-call-cost]]), so this is 271 crossings a
-        // frame to move eight bytes into the guest's own context block.
-        g::SET_FRONT_DEPTH_BIAS => StoreArgRun {
-            offset: ctxoff::FRONT_DEPTH_BIAS_FACTOR,
-            count: 2,
-        },
-        // `sceGxmSet{Front,Back}StencilFunc(context, func, fail, depthFail, depthPass,
-        // compareMask, writeMask)`: six argument words stored as passed into six consecutive
-        // context words (the last three ride the guest stack, which the run form reads
-        // exactly where `GuestCtx::arg` does). These used to sit on `NOT_INLINABLE` because
-        // the handler masked the two `unsigned char` words; the narrowing moved to the
-        // READ-BACK (`gxmctx::render_state`), so the handler now stores as passed and the
-        // run form is exact. MEASURED on a retail sports title's round in a browser:
-        // sceGxmSetFrontStencilFunc is its third-hottest host call, ~35 a frame.
-        g::SET_FRONT_STENCIL_FUNC => StoreArgRun {
-            offset: ctxoff::FRONT_STENCIL_FUNC,
-            count: 6,
-        },
-        g::SET_BACK_STENCIL_FUNC => StoreArgRun {
-            offset: ctxoff::BACK_STENCIL_FUNC,
-            count: 6,
-        },
-        // `sceGxmSet{Vertex,Fragment}UniformBuffer(context, index, data)`: a bounded indexed
-        // pointer store, exactly the `SET_VERTEX_STREAM` shape - in range the store IS the
-        // whole call, and an index past `SCE_GXM_MAX_UNIFORM_BUFFERS` falls back to the
-        // handler, which is where the report of it lives. MEASURED on the same round: the
-        // vertex form is the second-hottest host call, ~46 a frame.
-        g::SET_VERTEX_UNIFORM_BUFFER => StoreArgIndexed {
-            offset: ctxoff::VERTEX_UNIFORM_BUFFERS,
-            count: gxmctx::MAX_UNIFORM_BUFFERS as u32,
-        },
-        g::SET_FRAGMENT_UNIFORM_BUFFER => StoreArgIndexed {
-            offset: ctxoff::FRAGMENT_UNIFORM_BUFFERS,
-            count: gxmctx::MAX_UNIFORM_BUFFERS as u32,
-        },
-        // `sceGxmDepthStencilSurfaceSetForce{Load,Store}Mode(surface, mode)`: an in-place
-        // masked field update of the surface's own `zlsControl` word - the argument is the
-        // pre-positioned enum bit, so the store needs no shift, which is the
-        // `StoreArgFieldInPlace` shape exactly (same as `sceGxmTextureSetData`). The
-        // surface struct lives in guest memory, so the store IS the whole call.
-        g::DEPTH_STENCIL_SURFACE_SET_FORCE_LOAD_MODE => StoreArgFieldInPlace {
-            offset: DS_ZLS_CONTROL,
-            mask: DS_FORCE_LOAD_MASK,
-        },
-        g::DEPTH_STENCIL_SURFACE_SET_FORCE_STORE_MODE => StoreArgFieldInPlace {
-            offset: DS_ZLS_CONTROL,
-            mask: DS_FORCE_STORE_MASK,
-        },
-        // The two per-draw-loop state binds: a copy between two guest structures now that
-        // the precomputed state lives in guest memory (`vita::gxmstate`). 24 calls per
-        // frame EACH on a racing title's race - the last non-draw GXM crossings it makes.
-        g::SET_PRECOMPUTED_VERTEX_STATE => BindPrecomputedState {
-            layout: bind_state_layout(false),
-        },
-        g::SET_PRECOMPUTED_FRAGMENT_STATE => BindPrecomputedState {
-            layout: bind_state_layout(true),
-        },
-        // `sceGxmPrecomputed{Vertex,Fragment}StateSetAllUniformBuffers(state, array)`: the
-        // non-default uniform-buffer table copied into the state's own arrays block - the
-        // handler (`precomputed_state_set_all_nondefault_uniform_buffers`) is one read of the
-        // array and one write of the table, and with the state in guest memory both ends are
-        // the guest's. MEASURED on a football title's browser frame: **1,027 calls a frame**,
-        // one per `sceGxmDrawPrecomputed` - the hottest host call left in its draw path once
-        // the yield was inlined. An unstamped struct (the handler allocates its block) and an
-        // array whose tail leaves guest memory (the handler reads zeros) both fall back.
-        g::PRECOMPUTED_VERTEX_STATE_SET_ALL_UNIFORM_BUFFERS => SetAllUniformBuffers {
-            layout: set_all_uniform_buffers_layout(false),
-        },
-        g::PRECOMPUTED_FRAGMENT_STATE_SET_ALL_UNIFORM_BUFFERS => SetAllUniformBuffers {
-            layout: set_all_uniform_buffers_layout(true),
-        },
-        g::SET_FRONT_VISIBILITY_TEST_ENABLE => store(ctxoff::FRONT_VISIBILITY_TEST_ENABLE),
-        g::SET_FRONT_VISIBILITY_TEST_INDEX => store(ctxoff::FRONT_VISIBILITY_TEST_INDEX),
-        g::SET_FRONT_VISIBILITY_TEST_OP => store(ctxoff::FRONT_VISIBILITY_TEST_OP),
-        // The one INDEXED setter that qualifies: a stream binding is a plain pointer, so
-        // storing it is the whole call. An index past the end still reaches the handler,
-        // which is where the report of it lives.
-        g::SET_VERTEX_STREAM => StoreArgIndexed {
-            offset: ctxoff::STREAMS,
-            count: gxmctx::MAX_VERTEX_STREAMS as u32,
-        },
-        // The one COPY: a fragment texture binding is the four control words as they read at
-        // bind time, because GXM copies them by value. That is why this cannot be a store form
-        // - see `CopyArgIndexed` - and it is the largest single block of host calls left in
-        // steady gameplay, at 1,275 crossings a display frame over a live race.
-        //
-        // The handler still runs for every case it defines: an out-of-range unit, and a null
-        // texture (which UNBINDS rather than copying).
-        g::SET_FRAGMENT_TEXTURE => CopyArgIndexed {
-            offset: ctxoff::TEXTURES,
-            stride: gxmctx::TEXTURE_STRIDE,
-            count: gxmctx::MAX_TEXTURE_UNITS as u32,
-            words: gxmctx::TEXTURE_CONTROL_WORDS,
-        },
-        // The two RESERVES. Not a setter and not a getter: an allocation, which is why this
-        // block carried a written-down reason for staying on the host until the facts it
-        // needs were moved to where the hardware keeps them. See
-        // [`vitaslop_transpiler::InlineOp::ReserveUniformBuffer`] for the argument, and
-        // [`gxmprog`] for the size it reads.
-        //
-        // Together the largest remaining item in a gameplay frame's host-call budget:
-        // MEASURED at 1,189 crossings a frame on one title (53% of everything it calls) and
-        // 601 on another, at ~1.4 us of browser marshalling each.
-        g::RESERVE_VERTEX_DEFAULT_UNIFORM_BUFFER => reserve(ctxoff::VERTEX_UNIFORM),
-        g::RESERVE_FRAGMENT_DEFAULT_UNIFORM_BUFFER => reserve(ctxoff::FRAGMENT_UNIFORM),
-        // ...and the call that is left once those are gone: **1,106 a frame on one retail
-        // racer's race, 58% of every host call it still makes.** Two byte copies - into the
-        // buffer the guest names and into the fallback SA bank - over a parameter record the
-        // guest already holds. See [`vitaslop_transpiler::InlineOp::SetUniformData`] for what
-        // it refuses (F16, an unreadable record, a write past the bank) and why each refusal
-        // is a case the handler defines rather than a corner cut here.
-        g::SET_UNIFORM_DATA_F => SetUniformData {
-            layout: uniform_data_layout(),
-        },
-        _ => return None,
-    })
-}
-
-/// The layout an [`vitaslop_transpiler::InlineOp::SetUniformData`] reads.
-///
-/// Every number is the one the HANDLER uses: the GXM parameter record's own field offsets
-/// from the top of this module, the F16 type nibble from the same `ParamType` decode
-/// `set_uniform_data_f` calls, and the bank's layout and ceiling from
-/// [`crate::host`]. `the_uniform_data_layout_is_closed` holds them together.
-fn uniform_data_layout() -> vitaslop_transpiler::UniformDataLayout {
-    vitaslop_transpiler::UniformDataLayout {
-        bank_slot: super::mirror::SLOT_SA_BANK,
-        bank_len_at: 0,
-        bank_data_at: crate::host_calls::SA_BANK_DATA,
-        param_packed_at: GXM_PARAM_WORD_OFF,
-        type_shift: 4,
-        type_mask: 0xf,
-        f16_type: F16_TYPE_BITS,
-        param_index_at: GXM_PARAM_RESOURCE_INDEX_OFF,
-        max_regs: crate::host_calls::MAX_DEFAULT_UNIFORM_REGS,
-    }
-}
-
-/// The `packed` type nibble that means F16 - the one component width
-/// [`set_uniform_data_f`] does not write four bytes for, and therefore the one case the
-/// inline form hands back.
-///
-/// Named here rather than written as `1`, and PINNED against `ParamType::from_bits` by
-/// `the_uniform_data_layout_is_closed`: the emitted code compares a raw nibble, so a
-/// renumbering in the decoder would otherwise leave the two disagreeing about which
-/// parameters are half-precision - and the symptom is every F16 uniform after the first
-/// landing at the wrong offset, which reads as a shader bug.
-const F16_TYPE_BITS: u32 = 1;
-
-/// The layout an [`vitaslop_transpiler::InlineOp::ReserveUniformBuffer`] for `record` reads.
-///
-/// Every number is the constant the HANDLER uses, taken from [`gxmctx`] and [`gxmprog`]
-/// rather than written out again, so the emitted code and the fallback cannot disagree about
-/// where a word lives. `the_uniform_reserve_layout_is_closed` holds the two record offsets to
-/// the shape the emitter assumes (`[buffer, size, header]`, in that order, contiguous).
-fn uniform_ring_layout(record: u32) -> vitaslop_transpiler::UniformRingLayout {
-    vitaslop_transpiler::UniformRingLayout {
-        ctx_magic_at: gxmctx::off::MAGIC,
-        ctx_magic: gxmctx::MAGIC,
-        ctx_program: match record {
-            r if r == gxmctx::off::FRAGMENT_UNIFORM => gxmctx::off::FRAGMENT_PROGRAM,
-            _ => gxmctx::off::VERTEX_PROGRAM,
-        },
-        ctx_ring_base: gxmctx::off::UNIFORM_RING_BASE,
-        ctx_ring_end: gxmctx::off::UNIFORM_RING_END,
-        ctx_ring_cursor: gxmctx::off::UNIFORM_RING_CURSOR,
-        record,
-        prog_magic_at: gxmprog::off::MAGIC,
-        prog_magic: gxmprog::MAGIC,
-        prog_size: gxmprog::off::UNIFORM_SIZE,
-        prog_alloc: gxmprog::off::UNIFORM_ALLOC,
-        prog_header: gxmprog::off::HEADER,
-        align: gxmctx::UNIFORM_ALIGN,
-    }
-}
-
-/// `VITASLOP_GXM_PVS_BULK_TABLE=1` - restore the VERTEX bind's old WHOLESALE table copy, zeros
-/// and all. The control arm for the per-slot change, so both arms are one binary on one machine
-/// [[vitaslop-compare-against-the-same-build-twice]].
-///
-/// Read at TRANSPILE time (the bind is an inlined form), so it must be set for the whole run.
-/// The only title this can distinguish is one that both binds precomputed vertex states and
-/// binds a vertex uniform buffer directly - four of seven captured titles never call
-/// `sceGxmSetPrecomputedVertexState` at all and cannot tell the arms apart.
-fn vertex_table_copied_wholesale() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VITASLOP_GXM_PVS_BULK_TABLE").is_ok_and(|v| v != "0"))
-}
-
-/// Where `InlineOp::BindPrecomputedState` finds everything, per stage - the one place the
-/// context, state-struct and arrays-block offsets meet the emitter. Pinned to the handlers
-/// by the `precomputed_state_binds` tests.
-fn bind_state_layout(fragment: bool) -> vitaslop_transpiler::BindStateLayout {
-    use crate::vita::gxmstate;
-    vitaslop_transpiler::BindStateLayout {
-        ctx_magic_at: gxmctx::off::MAGIC,
-        ctx_magic: gxmctx::MAGIC,
-        st_magic_at: gxmstate::off::MAGIC,
-        st_magic: if fragment {
-            gxmstate::MAGIC_FRAGMENT
-        } else {
-            gxmstate::MAGIC_VERTEX
-        },
-        st_block_at: gxmstate::off::BLOCK,
-        st_buf_at: gxmstate::off::BUF,
-        st_size_at: gxmstate::off::SIZE,
-        st_header_at: gxmstate::off::HEADER,
-        st_handle_at: gxmstate::off::HANDLE,
-        ctx_record: if fragment {
-            gxmctx::off::FRAGMENT_UNIFORM
-        } else {
-            gxmctx::off::VERTEX_UNIFORM
-        },
-        copy_dst: if fragment {
-            gxmctx::off::TEXTURES
-        } else {
-            gxmctx::off::VERTEX_UNIFORM_BUFFERS
-        },
-        copy_bytes: if fragment {
-            // The TEXTURE array alone. The fragment block's uniform-buffer table sits behind
-            // it and goes somewhere else entirely in the context block, so it is applied by
-            // the handler's own loop rather than by this copy.
-            gxmstate::TEXTURE_ARRAY_BYTES
-        } else {
-            // The vertex block's TABLE half only - its texture array behind it is the second
-            // copy below, see `gxmstate::VERTEX_BLOCK_BYTES`.
-            gxmstate::VERTEX_BLOCK_TEXTURES
-        },
-        // An empty slot is this engine's own zero rather than the guest's in BOTH stages, so
-        // both copies skip one - see `BindStateLayout::copy_slot_stride` and the handlers'
-        // matching loops. The vertex table was exempted from this until its zeros were measured
-        // erasing live bindings on a football title (the drops read `none` where a neighbouring
-        // draw read `0=0x953ffe10 2=0x8d599a30`); a slot there is ONE WORD.
-        copy_slot_stride: if fragment {
-            gxmctx::TEXTURE_STRIDE
-        } else if vertex_table_copied_wholesale() {
-            0
-        } else {
-            4
-        },
-        // The fragment block's NON-DEFAULT UNIFORM-BUFFER table, wholesale, where the handler
-        // (`bind_precomputed_fragment_state`) writes it. The vertex stage's table IS its copy
-        // above; its second copy is the state's TEXTURE array onto the context's vertex
-        // sampler block, per slot, as `bind_precomputed_vertex_state` writes it.
-        table_src: if fragment {
-            gxmstate::FRAGMENT_BLOCK_UNIFORM_BUFFERS
-        } else {
-            gxmstate::VERTEX_BLOCK_TEXTURES
-        },
-        table_dst: if fragment {
-            gxmctx::off::FRAGMENT_UNIFORM_BUFFERS
-        } else {
-            gxmctx::off::VERTEX_TEXTURES
-        },
-        table_bytes: if fragment {
-            gxmctx::MAX_UNIFORM_BUFFERS as u32 * 4
-        } else {
-            gxmctx::TEXTURE_ARRAY_BYTES
-        },
-        table_slot_stride: if fragment { 0 } else { gxmctx::TEXTURE_STRIDE },
-        ctx_prog: gxmctx::off::FRAGMENT_PROGRAM,
-        has_prog: fragment,
-    }
-}
-
-/// Where `InlineOp::SetAllUniformBuffers` finds the state struct's stamp and block, and the
-/// table inside the block - the same constants `ensure_state_block` and
-/// `precomputed_state_set_all_nondefault_uniform_buffers` use, so the two cannot drift.
-fn set_all_uniform_buffers_layout(
-    fragment: bool,
-) -> vitaslop_transpiler::SetAllUniformBuffersLayout {
-    use crate::vita::gxmstate;
-    vitaslop_transpiler::SetAllUniformBuffersLayout {
-        st_magic_at: gxmstate::off::MAGIC,
-        st_magic: if fragment {
-            gxmstate::MAGIC_FRAGMENT
-        } else {
-            gxmstate::MAGIC_VERTEX
-        },
-        st_block_at: gxmstate::off::BLOCK,
-        // The vertex block's table is first; the fragment block's sits behind its texture
-        // array - see `gxmstate::VERTEX_BLOCK_BYTES` / `FRAGMENT_BLOCK_BYTES`.
-        table_at: if fragment {
-            gxmstate::FRAGMENT_BLOCK_UNIFORM_BUFFERS
-        } else {
-            0
-        },
-        bytes: gxmctx::MAX_UNIFORM_BUFFERS as u32 * 4,
-    }
-}
-
-/// Why the remaining `sceGxmSet*` calls are NOT inlined. Kept as code rather than a comment
-/// so a future reader adding one has to answer the same question, and so `only_pure_setters_
-/// are_inlined` can walk the list.
-///
-/// One reason survives:
-/// - **The handler does something else.** `sceGxmSetVisibilityBuffer` clears the accumulated
-///   occlusion counts. Inlining silently deletes that, because the handler simply never runs.
-///
-/// "**More than one value word**" used to head this list (`sceGxmSetViewport` six floats,
-/// `sceGxmSetRegionClip` five, `sceGxmSet*StencilFunc` six) - a fact about the FORMS
-/// available, not about the calls, and the run forms (`StoreVfpRun` / `StoreArgRun`) closed
-/// every one of them.
-///
-/// `sceGxmReserve*DefaultUniformBuffer` used to be on this list, under a third reason that
-/// read "the call is not a store at all - it allocates and sizes a buffer from the bound
-/// program's reflected interface, and no amount of moving state into the guest changes
-/// that." The last clause was simply wrong, and it cost the frame 1,189 crossings while it
-/// stood: the SIZE is fixed when the program is created and now lives in the handle
-/// ([`gxmprog`]), and the allocation is a bump of a ring that GXM keeps in the guest's own
-/// memory anyway, so both halves of "real work" turned out to be facts in the wrong place.
-/// See `InlineOp::ReserveUniformBuffer`.
-///
-/// `sceGxmSetFragmentTexture` used to be on this list, for a reason that was correct about
-/// the call and wrong about the conclusion: it copies a texture's control words BY VALUE
-/// (`vitaslop-texture-binding-by-value`), so storing the POINTER would be a different
-/// program. The answer was a COPY form rather than a store form - see
-/// `InlineOp::CopyArgIndexed` - which does what the hardware does, at bind time. "It is not a
-/// plain store" is a reason to widen the closed set by one proven operation, not a reason to
-/// keep crossing 1,275 times a frame.
-#[cfg(test)]
-const NOT_INLINABLE: &[(u32, &str)] = &[
-    // `SET_VIEWPORT` and `SET_REGION_CLIP` used to sit here under "six value words" /
-    // "five value words" - which was a fact about the FORMS available, not about the
-    // calls, and the run forms (`StoreVfpRun` / `StoreArgRun`) closed it.
-    // `SET_FRONT_STENCIL_FUNC` used to sit here too, under "masks two of its six value
-    // words (`& 0xff`), which a run form stores as passed" - a fact about WHERE the
-    // narrowing lived, not about the call. It lives at the read-back now
-    // (`gxmctx::render_state`), the handler stores as passed, and the run form is exact.
-    (
-        crate::nid::gxm::SET_VISIBILITY_BUFFER,
-        "clears the occlusion counters",
-    ),
-];
 
 /// unsigned int sceGxmProgramGetParameterCount(const SceGxmProgram *program)
 pub(super) fn program_get_parameter_count(ctx: &mut GuestCtx) {
@@ -3609,10 +2995,9 @@ const FRAME_US: u64 = 1_000_000 / 60;
 // the guest's own context memory exactly as it does on hardware - see [`gxmctx`]. The state
 // is read back and snapshotted into every draw at record time (`VitaState::record_draw`).
 //
-// The single-word shape is deliberate and load-bearing: it is what
-// `InlineOp::StoreArg { offset }` can emit into guest code, which is how the eight-crossings-
-// per-draw block that used to dominate a gameplay frame stops crossing at all. A setter that
-// wrote a host field could not be inlined however cheap its handler was.
+// The single-word shape is deliberate: one guest-memory store per setter, read back from
+// the same block at draw time. A setter that wrote a host field would split the state
+// between two homes.
 //
 // All return `void` on the Vita - the `-> i32` (0) here just parks a defined value in r0 the
 // caller ignores. The enum arguments are stored verbatim as their raw GXM words.
@@ -3871,11 +3256,9 @@ pub(super) fn set_front_stencil_func(
 ) -> i32 {
     use gxmctx::off;
     // The two mask words are stored AS PASSED, not `& 0xff` as they used to be: the byte
-    // narrowing lives at the READ-BACK (`gxmctx::render_state`) instead, so the inline run
-    // form (`StoreArgRun`, below in `inline_op`) and this handler write identical words.
-    // AAPCS already zero-extends an `unsigned char` argument at the call site, so the
-    // narrowing is belt-and-braces either way - but it has to live on ONE side, and the
-    // read side covers both paths.
+    // narrowing lives at the READ-BACK (`gxmctx::render_state`) instead. AAPCS already
+    // zero-extends an `unsigned char` argument at the call site, so the narrowing is
+    // belt-and-braces either way - but it has to live on ONE side.
     gxmctx::set(ctx, context, off::FRONT_STENCIL_FUNC, func);
     gxmctx::set(ctx, context, off::FRONT_STENCIL_OP_FAIL, stencil_fail);
     gxmctx::set(ctx, context, off::FRONT_STENCIL_OP_DEPTH_FAIL, depth_fail);
@@ -4197,11 +3580,10 @@ pub(super) fn param_get_semantic_index(ctx: &mut GuestCtx, _st: &mut VitaState, 
 ///    copies. Address-keyed state does not survive a copy, so a copied texture silently got
 ///    GXM defaults for its wrap modes and bias instead of the originals. A wrong wrap mode is
 ///    the "colours right, shapes wrong" failure, i.e. visible and hard to attribute.
-/// 2. **A getter whose answer lives in host state cannot be inlined.** These are pure field
-///    reads, which is exactly what [`vitaslop_transpiler::InlineOp::LoadShiftMask`] exists for,
-///    and `sceGxmTextureGetLodBias` is the single hottest host call one title makes - 71,298 in
-///    a profile window, 66,405 of them from one call site. Reading the guest's own word makes
-///    it a load, a shift and a mask emitted straight into the guest code, crossing nothing.
+/// 2. **A getter whose answer lives in host state cannot be a pure field read.** These are
+///    pure field reads, and `sceGxmTextureGetLodBias` is the single hottest host call one
+///    title makes - 71,298 in a profile window, 66,405 of them from one call site. Reading
+///    the guest's own word makes it a load, a shift and a mask over the struct itself.
 ///
 /// # What init writes, and how sure that is
 /// Init clears the struct and then writes CLAMP for both address modes, POINT filters, no mip
@@ -4398,7 +3780,7 @@ pub(super) fn texture_set_v_addr_mode(ctx: &mut GuestCtx) {
 /// The raw 6-bit field (31 = no bias). Refused rather than truncated: a NULL texture is
 /// INVALID_POINTER, a bias above 63 INVALID_VALUE, and a `LINEAR_STRIDED` texture
 /// UNSUPPORTED - those word-0 bits are its byte stride (working-area spec gxm-lod-bias,
-/// gxm-lod-min section 3). The inline form ([`inline_op`]) hands exactly these cases here.
+/// gxm-lod-min section 3).
 pub(super) fn texture_set_lod_bias(ctx: &mut GuestCtx) {
     let texture = ctx.arg(0);
     let bias = ctx.arg(1);
@@ -4996,8 +4378,7 @@ pub(super) fn draw_precomputed(ctx: &mut GuestCtx, st: &mut VitaState) {
 // into a guest struct the game builds once and binds per draw (one title draws
 // almost entirely through this path - `sceGxmSetUniformDataF` is never called). The
 // state lives IN the guest struct plus a guest-heap arrays block (`vita::gxmstate`),
-// so a state the title `memcpy`s keeps working and the per-draw binds are inlinable
-// (`InlineOp::BindPrecomputedState`). `Init`/`SetDefaultUniformBuffer`/`SetTexture`
+// so a state the title `memcpy`s keeps working. `Init`/`SetDefaultUniformBuffer`/`SetTexture`
 // write the bundle; `sceGxmSetPrecomputed{Vertex,Fragment}State` applies it to the
 // context block so `record_draw` snapshots the same uniforms and textures the direct
 // path would.
@@ -5923,87 +5304,16 @@ pub(super) fn precomputed_state_set_uniform_buffer(
 }
 
 #[cfg(test)]
-pub(crate) mod inline_op_tests {
-    use super::*;
+pub(crate) mod program_reflection_tests {
     use crate::host_calls::VitaState;
     use crate::nid::gxm as g;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// Guest address the synthetic `SceGxmProgramParameter` sits at. Word-aligned and
     /// away from 0 so a bug that reads the wrong base shows up as a mismatch.
     pub(crate) const PARAM: u32 = 0x40;
-
-    /// The parameter record: name offset, the packed word, array size, resource index.
-    /// The packed word's nibbles are all DIFFERENT so a getter that reads the wrong
-    /// field, or shifts by the wrong amount, cannot accidentally agree.
-    fn param_record() -> [u32; 4] {
-        [0x1234_5678, 0x0000_9CB6, 0x0000_002A, 0x0000_0007]
-    }
-
-    /// Guest address the synthetic `SceGxmProgram` header sits at. Far enough from
-    /// [`PARAM`] that the two fixtures cannot overlap at any offset either one reads.
-    const PROGRAM: u32 = 0x200;
-
-    /// The program header fields the inline forms read, by byte offset. Only the read
-    /// fields are set; everything else stays zero, which is what a header we failed to
-    /// resolve looks like.
-    fn program_header() -> Vec<(u32, u32)> {
-        vec![
-            (GXP_PARAM_COUNT_OFF, 11),
-            // Comfortably under the clamp, so this is the INLINE case. The clamped case
-            // is checked separately - it is the one the inline form must refuse.
-            (GXP_DEFAULT_UNIFORM_BUFFER_COUNT_OFF, 37),
-        ]
-    }
-
-    /// A guest image holding BOTH fixtures: the parameter record at [`PARAM`] and the
-    /// program header at [`PROGRAM`].
-    ///
-    /// One image rather than two, because an inline form is defined by (pointer argument,
-    /// offset) and nothing else - which structure the pointer names is not something the
-    /// lowering knows or needs to. Keeping both in one image lets the same check cover a
-    /// parameter getter and a program getter without a second harness.
-    fn fixture_image() -> Vec<u8> {
-        let mut bytes = vec![0u8; 4096];
-        for (i, w) in param_record().iter().enumerate() {
-            let off = PARAM as usize + i * 4;
-            bytes[off..off + 4].copy_from_slice(&w.to_le_bytes());
-        }
-        for (off, w) in program_header() {
-            let at = PROGRAM as usize + off as usize;
-            bytes[at..at + 4].copy_from_slice(&w.to_le_bytes());
-        }
-        bytes
-    }
-
-    /// Run a NID through the real dispatch over the fixture image, with `ptr` in r0, and
-    /// return the r0 the guest would see.
-    fn handler_result_at(func_nid: u32, ptr: u32) -> u32 {
-        let mut regs = [0u32; REG_COUNT];
-        regs[0] = ptr;
-        let mut vfp = [0u32; VFP_ARG_COUNT];
-        let mut bytes = fixture_image();
-        let mut st = VitaState::new(0, 4096, Box::new(DeterministicWorld::default()));
-        let mut mem = SliceMemory(&mut bytes);
-        let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
-        super::super::dispatch(crate::nid::lib::SCE_GXM, func_nid, &mut ctx, &mut st);
-        regs[0]
-    }
-
-    /// The word at `ptr + offset` in the fixture image - the word the inline form reads.
-    fn fixture_word(ptr: u32, offset: u32) -> u32 {
-        let bytes = fixture_image();
-        let at = (ptr + offset) as usize;
-        u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
-    }
-
-    /// Run a NID through the real dispatch over a synthetic parameter record and
-    /// return the r0 the guest would see.
-    fn handler_result(func_nid: u32) -> u32 {
-        handler_result_over(func_nid, param_record())
-    }
 
     /// `sceGxmProgramGetFragmentProgramInputs` over a synthetic fragment program with three
     /// varying descriptors: one naming TEXCOORD1 by its semantic nibble and TEXCOORD0 by its
@@ -6109,71 +5419,11 @@ pub(crate) mod inline_op_tests {
         regs[0]
     }
 
-    /// The word an inline op reads, out of the same synthetic record.
-    fn word_at(offset: u32) -> u32 {
-        param_record()[(offset / 4) as usize]
-    }
-
-    /// EVERY NID with an inline form must compute exactly what its host handler
-    /// computes. The inline form is a SECOND implementation of the same call - the
-    /// transpiler emits it into guest code and the host handler never runs - so
-    /// nothing else in the system would notice them drifting apart: the render would
-    /// simply be wrong, in a way that looks like a shader bug.
-    ///
-    /// Every NID this project inlines is listed here explicitly rather than iterated
-    /// from the table, so adding an entry to `inline_op` without a case here leaves
-    /// `every_inlined_nid_is_covered` failing.
+    /// The reserve HANDLER must bump the ring by the aligned size and record the buffer,
+    /// size and header where the draw reads them (`the_uniform_reserve_layout_is_closed`
+    /// pins that record shape).
     #[test]
-    fn inline_ops_match_their_handlers() {
-        for func_nid in COVERED {
-            let op = inline_op(func_nid).expect("listed NID has an inline form");
-            let offset = op
-                .offset()
-                .expect("a GXM getter reads through its pointer argument");
-            assert_eq!(
-                op.eval(word_at(offset)),
-                handler_result(func_nid),
-                "inline form of {} disagrees with its handler",
-                crate::nid::name(func_nid)
-            );
-        }
-    }
-
-    /// The same equivalence for the getters handed a PROGRAM rather than a parameter
-    /// record. Split from the test above only because the pointer differs; the obligation
-    /// is identical, and `every_inlined_nid_is_covered` holds both lists together.
-    #[test]
-    fn program_inline_ops_match_their_handlers() {
-        for func_nid in COVERED_PROGRAM {
-            let op = inline_op(func_nid).expect("listed NID has an inline form");
-            let offset = op
-                .offset()
-                .expect("a program getter reads through its pointer argument");
-            let word = fixture_word(PROGRAM, offset);
-            assert!(
-                !op.falls_back(word),
-                "{} fixture must exercise the INLINE arm",
-                crate::nid::name(func_nid)
-            );
-            assert_eq!(
-                op.eval(word),
-                handler_result_at(func_nid, PROGRAM),
-                "inline form of {} disagrees with its handler",
-                crate::nid::name(func_nid)
-            );
-        }
-    }
-
-    /// The reserve HANDLER must bump the ring exactly as the emitted form does.
-    ///
-    /// The three-part obligation this closes: `the_uniform_reserve_layout_is_closed` proves
-    /// the two read the same WORDS, `inline_imports.rs`'s reserve tests prove the emitted
-    /// code performs the bump, and this proves the handler performs the same one. Without
-    /// the third the handler could drift and nothing would notice - it runs a handful of
-    /// times a run (a ring not yet attached, a scene that overran it), so a difference would
-    /// surface as one draw in ten thousand reading another's uniforms.
-    #[test]
-    fn the_reserve_handler_bumps_the_ring_as_the_inline_form_does() {
+    fn the_reserve_handler_bumps_the_ring() {
         use crate::vita::{gxmctx, gxmprog};
         const CONTEXT: u32 = 0x400;
         const VHANDLE: u32 = 0x800;
@@ -6182,7 +5432,7 @@ pub(crate) mod inline_op_tests {
         const RING: u32 = 0x1000;
         const RING_BYTES: u32 = 0x800;
         // Deliberately not a multiple of the alignment, so a handler that forgot to align
-        // hands the second reserve out at an address the emitted form would never produce.
+        // hands the second reserve out at an unaligned address.
         const VSIZE: u32 = 0x24;
         const VHEADER: u32 = 0x8100_0000;
         const FHEADER: u32 = 0x8200_0000;
@@ -6311,328 +5561,10 @@ pub(crate) mod inline_op_tests {
         assert_eq!(gxmctx::stream(&ctx, CONTEXT, 0), STREAM);
     }
 
-    /// The emitted `sceGxmSetUniformDataF` and the handler behind it must read the SAME
-    /// parameter record and write the SAME bank.
-    ///
-    /// Every number the emitted form is given is a raw offset or a raw nibble - it has no
-    /// access to `ParamType` or to the bank's Rust type - so this is the only place the two
-    /// can be held together. The half-precision nibble is the one that matters most: get it
-    /// wrong and the inline form writes four bytes per component for a uniform the shader
-    /// unpacks as two halves, which is a silent corruption of every component after the
-    /// first and reads as a shader bug.
-    #[test]
-    fn the_uniform_data_layout_is_closed() {
-        let op =
-            inline_op(g::SET_UNIFORM_DATA_F).expect("sceGxmSetUniformDataF has an inline form");
-        let vitaslop_transpiler::InlineOp::SetUniformData { layout: l } = op else {
-            panic!("it must lower to the uniform-copy form, got {op:?}");
-        };
-        assert_eq!(
-            l.param_packed_at, GXM_PARAM_WORD_OFF,
-            "the packed word the handler reads"
-        );
-        assert_eq!(
-            l.param_index_at, GXM_PARAM_RESOURCE_INDEX_OFF,
-            "...and the resource index"
-        );
-        assert_eq!(
-            l.bank_data_at,
-            crate::host_calls::SA_BANK_DATA,
-            "the bank's first float"
-        );
-        assert_eq!(l.bank_len_at, 0, "the high-water word sits before it");
-        assert_eq!(
-            l.max_regs,
-            crate::host_calls::MAX_DEFAULT_UNIFORM_REGS,
-            "the same ceiling both sides"
-        );
-        assert_eq!(
-            l.bank_slot,
-            super::super::mirror::SLOT_SA_BANK,
-            "the slot the host publishes"
-        );
-        // The type field, decoded by the SAME function the handler decodes it with. The
-        // emitted code compares a raw nibble, so this is where a renumbering is caught.
-        assert!(
-            matches!(ParamType::from_bits(l.f16_type as u8), ParamType::F16),
-            "the nibble the inline form refuses must be the one `ParamType` calls F16"
-        );
-        assert!(
-            !matches!(ParamType::from_bits(0), ParamType::F16),
-            "...and F32, the case it DOES answer, must not be"
-        );
-        assert_eq!(
-            (l.type_shift, l.type_mask),
-            (4, 0xf),
-            "the handler's own shift and mask"
-        );
-    }
-
-    /// The clamped default-uniform-buffer case must NOT be answered inline.
-    ///
-    /// This is the whole reason `LoadScaled` carries a value guard. Inline, an unresolved
-    /// header's count would be shifted straight into a huge size; the handler clamps it.
-    /// A title uses this number as the length of its own uniform upload, so a wrong one
-    /// does not fail - it truncates or overruns the block, far from here.
-    #[test]
-    fn an_unresolved_uniform_buffer_count_falls_back_to_the_handler() {
-        let op = inline_op(g::PROGRAM_GET_DEFAULT_UNIFORM_BUFFER_SIZE).expect("has an inline form");
-        assert!(
-            op.falls_back(DEFAULT_UNIFORM_BUFFER_MAX_WORDS + 1),
-            "a count past the clamp must reach the handler"
-        );
-        assert!(
-            !op.falls_back(DEFAULT_UNIFORM_BUFFER_MAX_WORDS),
-            "the clamp itself is still answerable inline"
-        );
-        // ...and where it IS answerable, the two agree at the boundary.
-        assert_eq!(
-            op.eval(DEFAULT_UNIFORM_BUFFER_MAX_WORDS),
-            DEFAULT_UNIFORM_BUFFER_MAX_WORDS * 4,
-            "the scale is four bytes per SA register"
-        );
-    }
-
-    /// The NIDs the parameter-record test checks.
-    const COVERED: [u32; 6] = [
-        g::PROGRAM_PARAMETER_GET_CATEGORY,
-        g::PROGRAM_PARAMETER_GET_TYPE,
-        g::PROGRAM_PARAMETER_GET_COMPONENT_COUNT,
-        g::PROGRAM_PARAMETER_GET_CONTAINER_INDEX,
-        g::PROGRAM_PARAMETER_GET_ARRAY_SIZE,
-        g::PROGRAM_PARAMETER_GET_RESOURCE_INDEX,
-    ];
-
-    /// The NIDs the program-header test checks.
-    const COVERED_PROGRAM: [u32; 2] = [
-        g::PROGRAM_GET_PARAMETER_COUNT,
-        g::PROGRAM_GET_DEFAULT_UNIFORM_BUFFER_SIZE,
-    ];
-
-    /// Only a call with NO host behaviour may be inlined. Inlining is invisible to
-    /// the host - the handler simply never runs - so inlining a NID that touches
-    /// `VitaState` would silently drop that state change, and the symptom would appear
-    /// somewhere else entirely.
-    ///
-    /// The two directions are checked separately: every NID this test claims to cover
-    /// really does have an inline form (so `COVERED` cannot silently go stale against
-    /// `inline_op`), and a sample of NIDs with real behaviour do not.
-    #[test]
-    fn only_calls_with_no_other_behaviour_are_inlined() {
-        for &nid in COVERED
-            .iter()
-            .chain(COVERED_PROGRAM.iter())
-            .chain(COVERED_SETTERS.iter().map(|(n, _)| n))
-        {
-            assert!(
-                inline_op(nid).is_some(),
-                "{} is listed as covered but has no inline form",
-                crate::nid::name(nid)
-            );
-        }
-        assert!(
-            inline_op(g::SET_VERTEX_STREAM).is_some(),
-            "the indexed setter has an inline form"
-        );
-        for nid in [
-            g::DRAW,                       // records a whole draw into the scene
-            g::END_SCENE,                  // completes and folds a frame
-            g::PROGRAM_PARAMETER_GET_NAME, // returns a pointer, not a bitfield
-            g::PROGRAM_GET_PARAMETER,      // computes an address from two reads
-            // A string search over the whole parameter table: pure, but not ONE read.
-            // Memoizing it was tried and reverted - see `find_parameter`.
-            g::PROGRAM_FIND_PARAMETER_BY_NAME,
-        ] {
-            assert!(
-                inline_op(nid).is_none(),
-                "{} does more than one memory access and must not be inlined",
-                crate::nid::name(nid)
-            );
-        }
-        // The setters that were CONSIDERED and refused, each with the reason on the entry.
-        // Listed rather than assumed, because "we did not get round to it" and "it must not
-        // be" look identical from outside `inline_op`.
-        for &(nid, why) in super::NOT_INLINABLE {
-            assert!(
-                inline_op(nid).is_none(),
-                "{} must NOT be inlined: it {why}",
-                crate::nid::name(nid)
-            );
-        }
-    }
-
-    // --- The context-state SETTERS -------------------------------------------
-    //
-    // The obligation is the mirror image of the getters': a getter's inline form must
-    // compute what its handler returns, a setter's must WRITE what its handler writes,
-    // where its handler writes it. Both are second implementations of the same call that
-    // nothing else in the system compares, so both are pinned here.
-
-    /// Guest address of the synthetic context block. Not `PARAM`'s neighbourhood, and not
-    /// zero, so a form that ignored r0 would read a zeroed page instead of agreeing.
-    const CONTEXT: u32 = 0x400;
-
-    /// The value the setter is asked to store. Chosen so no default and no offset could
-    /// coincide with it.
-    const SET_VALUE: u32 = 0xA5A5_1234;
-
-    /// Run a setter NID through the real dispatch with `(r0, r1, r2) = (CONTEXT, a, b)` over
-    /// an initialised context block, and return the whole block afterwards.
-    fn setter_block(func_nid: u32, a: u32, b: u32) -> Vec<u8> {
-        let mut regs = [0u32; REG_COUNT];
-        regs[0] = CONTEXT;
-        regs[1] = a;
-        regs[2] = b;
-        let mut vfp = [0u32; VFP_ARG_COUNT];
-        let mut bytes = vec![0u8; 4096];
-        let mut st = VitaState::new(0, 4096, Box::new(DeterministicWorld::default()));
-        let mut mem = SliceMemory(&mut bytes);
-        {
-            let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
-            // Start from the GXM defaults, so a handler that writes NOTHING is caught by the
-            // field still holding its default rather than by it holding zero - which is the
-            // default for several of these fields.
-            gxmctx::init(&mut ctx, CONTEXT);
-            super::super::dispatch(crate::nid::lib::SCE_GXM, func_nid, &mut ctx, &mut st);
-        }
-        bytes
-    }
-
-    /// The word at `CONTEXT + offset` of a block.
-    fn block_word(block: &[u8], offset: u32) -> u32 {
-        let at = (CONTEXT + offset) as usize;
-        u32::from_le_bytes(block[at..at + 4].try_into().expect("4 bytes"))
-    }
-
-    /// EVERY inlined setter must write exactly the word its inline form claims, at exactly
-    /// the offset its inline form claims, and NOTHING ELSE in the block.
-    ///
-    /// The "nothing else" half is the one that matters. A setter is a second implementation
-    /// of a one-word write; if the handler also touched a neighbouring field, the inline
-    /// form would silently stop doing so, and the guest would read a stale value out of a
-    /// field nobody thought was involved.
-    #[test]
-    fn inlined_setters_write_what_their_inline_forms_claim() {
-        let untouched = setter_block(g::SET_CULL_MODE, 0, 0);
-        for &(func_nid, name) in COVERED_SETTERS {
-            let op = inline_op(func_nid).expect("listed NID has an inline form");
-            let offset = op
-                .store_offset()
-                .expect("a context setter writes through its pointer");
-            let block = setter_block(func_nid, SET_VALUE, 0);
-            assert_eq!(
-                block_word(&block, offset),
-                SET_VALUE,
-                "{name}: the handler must write the value at the offset its inline form uses"
-            );
-            assert_eq!(
-                op.eval(0),
-                0,
-                "{name}: a void setter returns the success code"
-            );
-            // Every OTHER word of the block must be exactly what a no-op left.
-            for w in 0..(gxmctx::BYTES / 4) {
-                let at = w * 4;
-                if at == offset {
-                    continue;
-                }
-                assert_eq!(
-                    block_word(&block, at),
-                    block_word(&untouched, at),
-                    "{name} changed the word at {at:#x}, which its inline form would not"
-                );
-            }
-        }
-    }
-
-    /// The indexed setter, over every index in range and one past the end.
-    ///
-    /// The out-of-range index is the arm the inline form hands BACK to the handler, so what
-    /// is checked there is that the handler declines to write - if it wrote past the array,
-    /// the guarded inline form would be the one behaving differently, not the handler.
-    #[test]
-    fn the_indexed_setter_writes_the_slot_its_inline_form_claims() {
-        let op = inline_op(g::SET_VERTEX_STREAM).expect("has an inline form");
-        let offset = op.store_offset().expect("writes through its pointer");
-        let untouched = setter_block(g::SET_CULL_MODE, 0, 0);
-        for index in 0..gxmctx::MAX_VERTEX_STREAMS as u32 {
-            assert!(!op.falls_back_on_index(index), "index {index} is in range");
-            let block = setter_block(g::SET_VERTEX_STREAM, index, SET_VALUE);
-            assert_eq!(
-                block_word(&block, offset + index * 4),
-                SET_VALUE,
-                "stream {index}"
-            );
-        }
-        let past = gxmctx::MAX_VERTEX_STREAMS as u32;
-        assert!(
-            op.falls_back_on_index(past),
-            "one past the end is the handler's case"
-        );
-        let block = setter_block(g::SET_VERTEX_STREAM, past, SET_VALUE);
-        for w in 0..(gxmctx::BYTES / 4) {
-            assert_eq!(
-                block_word(&block, w * 4),
-                block_word(&untouched, w * 4),
-                "an out-of-range stream index must write NOTHING, not the word past the array"
-            );
-        }
-    }
-
-    /// The inlined setters, and the field each one owns. Written out rather than derived
-    /// from `inline_op`, so adding a setter there without a line here leaves
-    /// `only_calls_with_no_other_behaviour_are_inlined` failing.
-    ///
-    /// `SET_VERTEX_STREAM` is deliberately absent - it is indexed, and it has its own test.
-    const COVERED_SETTERS: &[(u32, &str)] = &[
-        (g::SET_VERTEX_PROGRAM, "sceGxmSetVertexProgram"),
-        (g::SET_FRAGMENT_PROGRAM, "sceGxmSetFragmentProgram"),
-        (g::SET_CULL_MODE, "sceGxmSetCullMode"),
-        (g::SET_FRONT_DEPTH_FUNC, "sceGxmSetFrontDepthFunc"),
-        (
-            g::SET_FRONT_DEPTH_WRITE_ENABLE,
-            "sceGxmSetFrontDepthWriteEnable",
-        ),
-        (g::SET_TWO_SIDED_ENABLE, "sceGxmSetTwoSidedEnable"),
-        (g::SET_BACK_DEPTH_FUNC, "sceGxmSetBackDepthFunc"),
-        (
-            g::SET_BACK_DEPTH_WRITE_ENABLE,
-            "sceGxmSetBackDepthWriteEnable",
-        ),
-        (
-            g::SET_FRONT_FRAGMENT_PROGRAM_ENABLE,
-            "sceGxmSetFrontFragmentProgramEnable",
-        ),
-        (
-            g::SET_BACK_FRAGMENT_PROGRAM_ENABLE,
-            "sceGxmSetBackFragmentProgramEnable",
-        ),
-        (g::SET_FRONT_POLYGON_MODE, "sceGxmSetFrontPolygonMode"),
-        (g::SET_BACK_POLYGON_MODE, "sceGxmSetBackPolygonMode"),
-        (
-            g::SET_FRONT_POINT_LINE_WIDTH,
-            "sceGxmSetFrontPointLineWidth",
-        ),
-        (g::SET_FRONT_STENCIL_REF, "sceGxmSetFrontStencilRef"),
-        (g::SET_BACK_STENCIL_REF, "sceGxmSetBackStencilRef"),
-        (g::SET_VIEWPORT_ENABLE, "sceGxmSetViewportEnable"),
-        (
-            g::SET_FRONT_VISIBILITY_TEST_ENABLE,
-            "sceGxmSetFrontVisibilityTestEnable",
-        ),
-        (
-            g::SET_FRONT_VISIBILITY_TEST_INDEX,
-            "sceGxmSetFrontVisibilityTestIndex",
-        ),
-        (
-            g::SET_FRONT_VISIBILITY_TEST_OP,
-            "sceGxmSetFrontVisibilityTestOp",
-        ),
-    ];
 }
 
 #[cfg(test)]
-mod run_setter_tests {
+mod setter_tests {
     //! The two RUN setters against their handlers: `sceGxmSetViewport` (six VFP argument
     //! floats into six context words) and `sceGxmSetRegionClip` (five core-register/stack
     //! argument words into five context words). The obligation is the store-form one -
@@ -6643,8 +5575,7 @@ mod run_setter_tests {
     use super::*;
     use crate::nid::gxm as g;
     use crate::{DeterministicWorld, SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::InlineOp;
-    use vitaslop_transpiler::abi::{REG_COUNT, SP};
+    use crate::{REG_COUNT, SP};
 
     const CTX: u32 = 0x100;
     const STACK: u32 = 0x800;
@@ -6682,15 +5613,6 @@ mod run_setter_tests {
     /// the inline form claims exactly that run.
     #[test]
     fn set_viewport_stores_the_six_vfp_argument_bit_patterns() {
-        let op = inline_op(g::SET_VIEWPORT).expect("has an inline form");
-        assert_eq!(
-            op,
-            InlineOp::StoreVfpRun {
-                offset: gxmctx::off::VIEWPORT,
-                count: 6
-            },
-            "sceGxmSetViewport lowers to the six-word VFP run at the viewport block"
-        );
         let bits: [u32; 6] = [
             0x3f80_0000, // 1.0
             0xbf00_0000, // -0.5
@@ -6712,11 +5634,6 @@ mod run_setter_tests {
             );
         }
         assert_eq!(regs[0], 0, "the handler returns success");
-        assert_eq!(
-            op.eval(0),
-            0,
-            "the inline form returns the same success code"
-        );
     }
 
     /// The region-clip handler stores its five argument words AS PASSED - the last two off
@@ -6728,15 +5645,6 @@ mod run_setter_tests {
             gxmctx::off::REGION_CLIP,
             gxmctx::off::REGION_CLIP_MODE + 4,
             "the run form stores mode + bounds as ONE contiguous run"
-        );
-        let op = inline_op(g::SET_REGION_CLIP).expect("has an inline form");
-        assert_eq!(
-            op,
-            InlineOp::StoreArgRun {
-                offset: gxmctx::off::REGION_CLIP_MODE,
-                count: 5
-            },
-            "sceGxmSetRegionClip lowers to the five-word argument run at the mode word"
         );
         // Values wider than any plausible clip bound, so a handler that masked one would
         // disagree with the run form and this test is what would say so.
@@ -6764,11 +5672,6 @@ mod run_setter_tests {
             );
         }
         assert_eq!(regs[0], 0, "the handler returns success");
-        assert_eq!(
-            op.eval(0),
-            0,
-            "the inline form returns the same success code"
-        );
     }
 
     /// The depth-bias handler stores its two argument words AS PASSED into two consecutive
@@ -6781,15 +5684,6 @@ mod run_setter_tests {
             gxmctx::off::FRONT_DEPTH_BIAS_UNITS,
             gxmctx::off::FRONT_DEPTH_BIAS_FACTOR + 4,
             "the run form stores factor + units as ONE contiguous run"
-        );
-        let op = inline_op(g::SET_FRONT_DEPTH_BIAS).expect("has an inline form");
-        assert_eq!(
-            op,
-            InlineOp::StoreArgRun {
-                offset: gxmctx::off::FRONT_DEPTH_BIAS_FACTOR,
-                count: 2
-            },
-            "sceGxmSetFrontDepthBias lowers to the two-word argument run at the factor word"
         );
         let args = [(-3i32) as u32, (-129i32) as u32];
         let mut regs = [0u32; REG_COUNT];
@@ -6810,11 +5704,6 @@ mod run_setter_tests {
             );
         }
         assert_eq!(regs[0], 0, "the handler returns success");
-        assert_eq!(
-            op.eval(0),
-            0,
-            "the inline form returns the same success code"
-        );
     }
 
     /// The two stencil-func handlers store their six argument words AS PASSED - the last
@@ -6843,15 +5732,6 @@ mod run_setter_tests {
                     "the six {name}-stencil words are ONE contiguous run"
                 );
             }
-            let op = inline_op(nid).expect("has an inline form");
-            assert_eq!(
-                op,
-                InlineOp::StoreArgRun {
-                    offset: base,
-                    count: 6
-                },
-                "sceGxmSet{name}StencilFunc lowers to the six-word argument run"
-            );
             let args = [
                 0xAAAA_0001u32,
                 0xBBBB_0002,
@@ -6877,11 +5757,6 @@ mod run_setter_tests {
                 );
             }
             assert_eq!(regs[0], 0, "the handler returns success");
-            assert_eq!(
-                op.eval(0),
-                0,
-                "the inline form returns the same success code"
-            );
         }
     }
 
@@ -6903,15 +5778,6 @@ mod run_setter_tests {
                 "store",
             ),
         ] {
-            let op = inline_op(nid).expect("has an inline form");
-            assert_eq!(
-                op,
-                InlineOp::StoreArgFieldInPlace {
-                    offset: super::DS_ZLS_CONTROL,
-                    mask
-                },
-                "force-{name} lowers to the in-place field store of its zlsControl bit"
-            );
             for value in [0u32, mask, 0xFFFF_FFFF] {
                 let before = 0xA5A5_A5A9u32;
                 let mut regs = [0u32; REG_COUNT];
@@ -6935,11 +5801,6 @@ mod run_setter_tests {
                 );
                 assert_eq!(regs[0], 0, "the handler returns success");
             }
-            assert_eq!(
-                op.eval(0),
-                0,
-                "the inline form returns the same success code"
-            );
         }
     }
 
@@ -6948,7 +5809,7 @@ mod run_setter_tests {
     /// The out-of-range index is the arm the inline form hands BACK to the handler, which
     /// declines to write and reports.
     #[test]
-    fn the_uniform_buffer_binds_write_the_slot_their_inline_forms_claim() {
+    fn the_uniform_buffer_binds_write_their_slot() {
         for (nid, base, name) in [
             (
                 g::SET_VERTEX_UNIFORM_BUFFER,
@@ -6961,18 +5822,8 @@ mod run_setter_tests {
                 "fragment",
             ),
         ] {
-            let op = inline_op(nid).expect("has an inline form");
-            assert_eq!(
-                op,
-                InlineOp::StoreArgIndexed {
-                    offset: base,
-                    count: gxmctx::MAX_UNIFORM_BUFFERS as u32
-                },
-                "sceGxmSet{name}UniformBuffer lowers to the bounded indexed store"
-            );
             const ADDR: u32 = 0xA5A5_1234;
             for index in 0..gxmctx::MAX_UNIFORM_BUFFERS as u32 {
-                assert!(!op.falls_back_on_index(index), "index {index} is in range");
                 let mut regs = [0u32; REG_COUNT];
                 regs[0] = CTX;
                 regs[1] = index;
@@ -6986,10 +5837,6 @@ mod run_setter_tests {
                 );
             }
             let past = gxmctx::MAX_UNIFORM_BUFFERS as u32;
-            assert!(
-                op.falls_back_on_index(past),
-                "index {past} must fall back to the handler"
-            );
             let mut regs = [0u32; REG_COUNT];
             regs[0] = CTX;
             regs[1] = past;
@@ -7015,7 +5862,7 @@ mod precomputed_state_binds {
     use crate::nid::gxm as g;
     use crate::vita::gxmstate;
     use crate::{DeterministicWorld, SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     const CTX: u32 = 0x400;
     const VSTATE: u32 = 0x200;
@@ -7433,151 +6280,10 @@ mod precomputed_state_binds {
         assert_eq!(r.word(CTX + gxmctx::off::FRAGMENT_PROGRAM), 0x77);
     }
 
-    /// The SetAll table copy: the handler lands the array in the block at the offset the
-    /// inline layout names, for both stages - the one place the emitted `memory.copy` could
-    /// silently drift from the handler's `write_bytes`. And an unstamped struct is the
-    /// handler's case: it allocates and stamps, which the inline form must never do.
-    #[test]
-    fn the_set_all_uniform_buffers_layout_matches_the_handler() {
-        const ARRAY: u32 = 0x1400;
-        for (nid, init, fragment) in [
-            (
-                g::PRECOMPUTED_VERTEX_STATE_SET_ALL_UNIFORM_BUFFERS,
-                g::PRECOMPUTED_VERTEX_STATE_INIT,
-                false,
-            ),
-            (
-                g::PRECOMPUTED_FRAGMENT_STATE_SET_ALL_UNIFORM_BUFFERS,
-                g::PRECOMPUTED_FRAGMENT_STATE_INIT,
-                true,
-            ),
-        ] {
-            let op = inline_op(nid).expect("the table copy has an inline form");
-            let vitaslop_transpiler::InlineOp::SetAllUniformBuffers { layout: l } = op else {
-                panic!("{} must lower to a table copy", crate::nid::name(nid));
-            };
-            assert_eq!(l, super::set_all_uniform_buffers_layout(fragment));
-            assert_eq!(l.st_magic_at, gxmstate::off::MAGIC);
-            assert_eq!(l.st_block_at, gxmstate::off::BLOCK);
-            assert_eq!(
-                l.st_magic,
-                if fragment {
-                    gxmstate::MAGIC_FRAGMENT
-                } else {
-                    gxmstate::MAGIC_VERTEX
-                }
-            );
-            assert_eq!(l.bytes, gxmctx::MAX_UNIFORM_BUFFERS as u32 * 4);
-            let mut r = Rig::new();
-            let state = if fragment { FSTATE } else { VSTATE };
-            // Fourteen distinct pointers, so a copy landing one word off cannot pass.
-            for k in 0..gxmctx::MAX_UNIFORM_BUFFERS as u32 {
-                let at = (ARRAY + k * 4) as usize;
-                r.bytes[at..at + 4].copy_from_slice(&(0x0B00_0000 + k).to_le_bytes());
-            }
-            // Unstamped: the struct reads as anything but our magic, and the handler must
-            // stamp it and attach a block - the inline form's guard sends this case to it.
-            assert_ne!(
-                r.word(state + gxmstate::off::MAGIC),
-                l.st_magic,
-                "starts unstamped"
-            );
-            r.call(nid, &[state, ARRAY]);
-            assert_eq!(r.regs[0], 0, "{} succeeds", crate::nid::name(nid));
-            assert_eq!(
-                r.word(state + gxmstate::off::MAGIC),
-                l.st_magic,
-                "the handler stamps it"
-            );
-            let block = r.word(state + gxmstate::off::BLOCK);
-            assert_ne!(block, 0, "...and attaches a block");
-            for k in 0..gxmctx::MAX_UNIFORM_BUFFERS as u32 {
-                assert_eq!(
-                    r.word(block + l.table_at + k * 4),
-                    0x0B00_0000 + k,
-                    "{} lands word {k} where the inline layout says the table is",
-                    crate::nid::name(nid)
-                );
-            }
-            // A stamped struct - the inline arm's case - keeps the same block and the
-            // handler overwrites the same words, so the two writers agree on every byte.
-            r.call(init, &[state, 0x77, 0]);
-            assert_eq!(
-                r.word(state + gxmstate::off::BLOCK),
-                block,
-                "init keeps the block"
-            );
-            for k in 0..gxmctx::MAX_UNIFORM_BUFFERS as u32 {
-                let at = (ARRAY + k * 4) as usize;
-                r.bytes[at..at + 4].copy_from_slice(&(0x0C00_0000 + k).to_le_bytes());
-            }
-            r.call(nid, &[state, ARRAY]);
-            for k in 0..gxmctx::MAX_UNIFORM_BUFFERS as u32 {
-                assert_eq!(r.word(block + l.table_at + k * 4), 0x0C00_0000 + k);
-            }
-        }
-    }
-
-    /// The inline layout names exactly the offsets the state writers and binds use - the
-    /// one place the emitted form could silently drift from the handlers.
-    #[test]
-    fn the_inline_layout_matches_the_guest_structures() {
-        for (nid, fragment) in [
-            (g::SET_PRECOMPUTED_VERTEX_STATE, false),
-            (g::SET_PRECOMPUTED_FRAGMENT_STATE, true),
-        ] {
-            let op = inline_op(nid).expect("the bind has an inline form");
-            let vitaslop_transpiler::InlineOp::BindPrecomputedState { layout: l } = op else {
-                panic!("{} must lower to a state bind", crate::nid::name(nid));
-            };
-            assert_eq!(l, super::bind_state_layout(fragment));
-            assert_eq!(l.ctx_magic, gxmctx::MAGIC);
-            assert_eq!(l.st_magic_at, gxmstate::off::MAGIC);
-            assert_eq!(l.st_block_at, gxmstate::off::BLOCK);
-            assert_eq!(
-                (l.st_buf_at, l.st_size_at, l.st_header_at, l.st_handle_at),
-                (
-                    gxmstate::off::BUF,
-                    gxmstate::off::SIZE,
-                    gxmstate::off::HEADER,
-                    gxmstate::off::HANDLE
-                )
-            );
-            if fragment {
-                assert_eq!(l.st_magic, gxmstate::MAGIC_FRAGMENT);
-                assert_eq!(l.copy_dst, gxmctx::off::TEXTURES);
-                assert_eq!(l.copy_bytes, gxmstate::TEXTURE_ARRAY_BYTES);
-                assert!(l.has_prog, "the fragment bind stores the program handle");
-                assert_eq!(l.ctx_prog, gxmctx::off::FRAGMENT_PROGRAM);
-                assert_eq!(l.ctx_record, gxmctx::off::FRAGMENT_UNIFORM);
-            } else {
-                assert_eq!(l.st_magic, gxmstate::MAGIC_VERTEX);
-                assert_eq!(l.copy_dst, gxmctx::off::VERTEX_UNIFORM_BUFFERS);
-                assert_eq!(l.copy_bytes, gxmstate::VERTEX_BLOCK_TEXTURES);
-                // The second copy is the state's texture array onto the vertex sampler block,
-                // slot by slot - the bind applies the textures the state carries.
-                assert_eq!(
-                    (l.table_src, l.table_dst, l.table_bytes, l.table_slot_stride),
-                    (
-                        gxmstate::VERTEX_BLOCK_TEXTURES,
-                        gxmctx::off::VERTEX_TEXTURES,
-                        gxmctx::TEXTURE_ARRAY_BYTES,
-                        gxmctx::TEXTURE_STRIDE
-                    )
-                );
-                assert_eq!(gxmstate::VERTEX_BLOCK_BYTES, gxmstate::VERTEX_BLOCK_TEXTURES + gxmctx::TEXTURE_ARRAY_BYTES);
-                assert!(
-                    !l.has_prog,
-                    "the vertex bind leaves the bound program alone"
-                );
-                assert_eq!(l.ctx_record, gxmctx::off::VERTEX_UNIFORM);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
-mod texture_inline_tests {
+mod texture_field_tests {
     //! The `SceGxmTexture` control-word getters and setters, each against its handler.
     //!
     //! These had no equivalence test at all before the setters were inlined, which was a gap
@@ -7591,12 +6297,11 @@ mod texture_inline_tests {
     //! whose address mode, mip count and LOD bias had all silently gone to zero - a picture
     //! that reads as a decode bug, on a call the host no longer sees.
 
-    use super::inline_op_tests::{PARAM, handler_result_over};
+    use super::program_reflection_tests::{PARAM, handler_result_over};
     use super::*;
     use crate::nid::gxm as g;
     use crate::{DeterministicWorld, SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::InlineOp;
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// A synthetic texture's four control words. Every field a form under test reads holds a
     /// DIFFERENT value, so a form that shifts by the wrong amount or masks the wrong width
@@ -7632,7 +6337,7 @@ mod texture_inline_tests {
         const SP: u32 = 0x800;
         let mut regs = [0u32; REG_COUNT];
         regs[..4].copy_from_slice(&[PARAM, 0x1000, 0x0C00_1000, 64]);
-        regs[vitaslop_transpiler::abi::SP] = SP;
+        regs[crate::SP] = SP;
         let mut vfp = [0u32; VFP_ARG_COUNT];
         let mut bytes = vec![0u8; 4096];
         bytes[SP as usize..SP as usize + 4].copy_from_slice(&32u32.to_le_bytes());
@@ -7666,12 +6371,7 @@ mod texture_inline_tests {
             let w = init_words(nid, 1);
             let raw = (w[0] >> shift) & mask;
             assert_eq!(raw, LOD_BIAS_NONE, "init {nid:#x} wrote lod_bias {raw}");
-            assert_eq!(
-                inline_op(g::TEXTURE_GET_LOD_BIAS)
-                    .expect("inline getter")
-                    .eval(w[0]),
-                31
-            );
+            assert_eq!(handler_result_over(g::TEXTURE_GET_LOD_BIAS, w), 31);
         }
         // A strided texture's bits there are its stride, so init leaves the bias field alone.
         let w = init_words(g::TEXTURE_INIT_LINEAR_STRIDED, 256);
@@ -7680,28 +6380,6 @@ mod texture_inline_tests {
             0,
             "a strided init must not write a bias"
         );
-    }
-
-    /// The word an inline form reads out of [`texture_record`], at its own offset.
-    fn word_at(offset: u32) -> u32 {
-        texture_record()[(offset / 4) as usize]
-    }
-
-    /// Every inlined texture GETTER computes what its handler returns.
-    #[test]
-    fn texture_getters_match_their_handlers() {
-        for func_nid in COVERED_GETTERS {
-            let op = inline_op(func_nid).expect("listed NID has an inline form");
-            let offset = op
-                .offset()
-                .expect("a texture getter reads through its pointer argument");
-            assert_eq!(
-                op.eval(word_at(offset)),
-                handler_result_over(func_nid, texture_record()),
-                "inline form of {} disagrees with its handler",
-                crate::nid::name(func_nid)
-            );
-        }
     }
 
     /// `sceGxmTextureGetWidth`/`GetHeight` return SIZE. Most types store SIZE MINUS ONE in
@@ -7829,58 +6507,6 @@ mod texture_inline_tests {
         out
     }
 
-    /// Every inlined texture SETTER writes exactly the field its inline form claims, and
-    /// leaves every other bit of the control words exactly as it found them.
-    ///
-    /// The value is deliberately WIDER than any field under test, so a form that failed to
-    /// mask it would spill into the neighbouring setting and be caught by the "nothing else
-    /// changed" half rather than by the field itself.
-    #[test]
-    fn texture_setters_write_the_field_their_inline_forms_claim() {
-        const WIDE: u32 = 0xFFFF_FFFF;
-        for &(func_nid, name) in COVERED_SETTERS {
-            let op = inline_op(func_nid).expect("listed NID has an inline form");
-            let (offset, shift, mask) = match op {
-                InlineOp::StoreArgField {
-                    offset,
-                    shift,
-                    mask,
-                }
-                | InlineOp::StoreArgFieldChecked {
-                    offset,
-                    shift,
-                    mask,
-                    ..
-                } => (offset, shift, mask),
-                _ => panic!("{name} must lower to a field store, got {op:?}"),
-            };
-            assert_eq!(offset, 0, "{name}: every one of these is control word 0");
-            for value in [0u32, 1, 2, WIDE] {
-                let got = setter_words(func_nid, value);
-                let before = texture_record();
-                // A checked form refuses a value wider than its field - its handler does too,
-                // and must leave the word alone.
-                let want = if op.falls_back_on_value(value) {
-                    before[0]
-                } else {
-                    (before[0] & !(mask << shift)) | ((value & mask) << shift)
-                };
-                assert_eq!(
-                    got[0], want,
-                    "{name}: the handler must write the field the inline form writes (value {value:#x})"
-                );
-                for i in 1..4 {
-                    assert_eq!(got[i], before[i], "{name} changed control word {i}");
-                }
-            }
-            assert_eq!(
-                op.eval(0),
-                0,
-                "{name}: a void setter returns the success code"
-            );
-        }
-    }
-
     /// A `LINEAR_STRIDED` texture spends its mip filter, min filter, mip count and LOD bias
     /// bits on its byte stride. The driver's getters HIDE them (LOD bias / LOD min 0, mip
     /// filter DISABLED, min filter = the mag filter) and its LOD setters refuse UNSUPPORTED
@@ -7909,24 +6535,6 @@ mod texture_inline_tests {
                 crate::nid::name(nid)
             );
         }
-        for nid in [g::TEXTURE_GET_LOD_BIAS, g::TEXTURE_GET_MIN_FILTER] {
-            let op = inline_op(nid).expect("inline getter");
-            assert!(
-                op.falls_back_on_guard(w[1]),
-                "{} must not answer a strided texture inline",
-                crate::nid::name(nid)
-            );
-            assert!(
-                !op.falls_back_on_guard(texture_record()[1]),
-                "...and must answer any other type inline"
-            );
-        }
-        let set = inline_op(g::TEXTURE_SET_LOD_BIAS).expect("inline setter");
-        assert!(
-            set.falls_back_on_guard(w[1])
-                && set.falls_back_on_value(64)
-                && !set.falls_back_on_value(63)
-        );
         for nid in [g::TEXTURE_SET_LOD_BIAS, g::TEXTURE_SET_LOD_MIN] {
             let (r0, got) = call_over(nid, w, 1);
             assert_eq!(
@@ -8008,76 +6616,28 @@ mod texture_inline_tests {
             ),
             (g::TEXTURE_SET_LOD_BIAS, g::TEXTURE_GET_LOD_BIAS, "lodBias"),
         ] {
-            let get = inline_op(get_nid).expect("the getter has an inline form");
             // A value that fits every field under test, and is not the fixture's own.
             let written = setter_words(set_nid, 2);
             assert_eq!(
-                get.eval(written[0]),
+                handler_result_over(get_nid, written),
                 2,
                 "{name} does not read back what it wrote"
             );
         }
     }
 
-    /// The texture getters this module checks. Written out rather than derived from
-    /// `inline_op`, so a NID added there without a line here is not silently uncovered.
-    const COVERED_GETTERS: [u32; 8] = [
-        g::TEXTURE_GET_DATA,
-        g::TEXTURE_GET_LOD_BIAS,
-        g::TEXTURE_GET_U_ADDR_MODE_SAFE,
-        g::TEXTURE_GET_V_ADDR_MODE_SAFE,
-        g::TEXTURE_GET_MIN_FILTER,
-        g::TEXTURE_GET_MAG_FILTER,
-        g::TEXTURE_GET_GAMMA_MODE,
-        g::TEXTURE_GET_TYPE,
-    ];
-
-    /// The texture setters this module checks, with the safe spellings included: they share a
-    /// handler and must therefore share an inline form, and "they obviously do" is exactly
-    /// the assumption a NID table typo defeats.
-    const COVERED_SETTERS: &[(u32, &str)] = &[
-        (g::TEXTURE_SET_MAG_FILTER, "sceGxmTextureSetMagFilter"),
-        (g::TEXTURE_SET_MIN_FILTER, "sceGxmTextureSetMinFilter"),
-        (g::TEXTURE_SET_U_ADDR_MODE, "sceGxmTextureSetUAddrMode"),
-        (g::TEXTURE_SET_V_ADDR_MODE, "sceGxmTextureSetVAddrMode"),
-        (
-            g::TEXTURE_SET_U_ADDR_MODE_SAFE,
-            "sceGxmTextureSetUAddrModeSafe",
-        ),
-        (
-            g::TEXTURE_SET_V_ADDR_MODE_SAFE,
-            "sceGxmTextureSetVAddrModeSafe",
-        ),
-        (g::TEXTURE_SET_LOD_BIAS, "sceGxmTextureSetLodBias"),
-    ];
-
-    /// The setters whose enum is ALREADY in control-word position, so their handler masks the
-    /// argument in place instead of shifting it up. Held to the same obligation as the list
-    /// above through a different arithmetic - which is the whole reason they are a separate
-    /// inline form.
-    const COVERED_SETTERS_IN_PLACE: &[(u32, &str)] =
-        &[(g::TEXTURE_SET_MIP_FILTER, "sceGxmTextureSetMipFilter")];
-
-    /// `sceGxmTextureSetData` against its handler: the aligned pointer lands in control
-    /// word 2 with the two low LOD bits PRESERVED, nothing else moves, and the inline form
-    /// is the in-place field store over exactly that mask.
+    /// `sceGxmTextureSetData`: the aligned pointer lands in control word 2 with the two
+    /// low LOD bits PRESERVED, and nothing else moves.
     ///
     /// Its own fixture rather than [`texture_record`], because the shared record's word 2
-    /// has zero low bits - a form that failed to preserve the LOD bits would pass over it
-    /// by coincidence, and preserving them is the whole reason this is a FIELD store.
+    /// has zero low bits - a handler that failed to preserve the LOD bits would pass over
+    /// it by coincidence, and preserving them is the whole point of the field store.
     #[test]
     fn texture_set_data_keeps_the_lod_bits_and_stores_the_aligned_pointer() {
-        let op = inline_op(g::TEXTURE_SET_DATA).expect("has an inline form");
-        let InlineOp::StoreArgFieldInPlace { offset, mask } = op else {
-            panic!("sceGxmTextureSetData must lower to an in-place field store, got {op:?}");
-        };
-        assert_eq!(offset, 8, "the data address is control word 2");
-        assert_eq!(
-            mask, 0xffff_fffc,
-            "the field is every bit but the two low LOD bits"
-        );
+        // Every bit but the two low LOD bits.
+        let mask = 0xffff_fffcu32;
         // Word 2 carries LOD bits 0b11 and a data-address bit beside them; the argument
-        // carries dirty low bits, so a form that failed to mask either side would show.
+        // carries dirty low bits, so a handler that failed to mask either side would show.
         let before: [u32; 4] = [0x1111_1111, 0x2222_2222, 0xDEAD_0007, 0x4444_4444];
         let data = 0x1234_5676u32;
         let mut regs = [0u32; REG_COUNT];
@@ -8106,10 +6666,7 @@ mod texture_inline_tests {
             *w = u32::from_le_bytes(bytes[off..off + 4].try_into().expect("4 bytes"));
         }
         let want = (before[2] & !mask) | (data & mask);
-        assert_eq!(
-            after[2], want,
-            "the handler must write what the inline form writes"
-        );
+        assert_eq!(after[2], want, "the handler writes the masked field");
         assert_eq!(
             after[2], 0x1234_5677,
             "aligned pointer over preserved LOD bits 0b11"
@@ -8118,11 +6675,6 @@ mod texture_inline_tests {
             assert_eq!(after[i], before[i], "control word {i} must not move");
         }
         assert_eq!(regs[0], 0, "the handler returns success");
-        assert_eq!(
-            op.eval(0),
-            0,
-            "the inline form returns the same success code"
-        );
     }
 
     /// `sceGxmTextureSetFormat` rewrites the WHOLE format in the words: the 5-bit base in
@@ -8253,48 +6805,6 @@ mod texture_inline_tests {
         );
     }
 
-    /// The in-place twin of [`texture_setters_write_the_field_their_inline_forms_claim`].
-    ///
-    /// >>> AND IT ASSERTS THE THING THAT WOULD GO WRONG. The failure this form exists to avoid
-    /// is not "the field moves"; it is a pre-shifted enum masked as if it were numbered from
-    /// zero, which turns `SCE_GXM_TEXTURE_MIP_FILTER_ENABLED` (`0x200`) into a stored ZERO -
-    /// "disabled", silently, visible only as absent mip filtering. So the values swept below
-    /// include the real enum constant, and the expectation is written as the mask IN PLACE
-    /// rather than as a shifted copy of the other test's arithmetic.
-    #[test]
-    fn in_place_texture_setters_store_the_argument_where_it_already_is() {
-        for &(func_nid, name) in COVERED_SETTERS_IN_PLACE {
-            let op = inline_op(func_nid).expect("listed NID has an inline form");
-            let InlineOp::StoreArgFieldInPlace { offset, mask } = op else {
-                panic!("{name} must lower to an IN-PLACE field store, got {op:?}");
-            };
-            assert_eq!(offset, 0, "{name}: every one of these is control word 0");
-            let (shift, field) = super::texword0::MIP_FILTER;
-            assert_eq!(
-                mask,
-                field << shift,
-                "{name}: the mask must be the field in place"
-            );
-            // 0x200 is `SCE_GXM_TEXTURE_MIP_FILTER_ENABLED` - the value a shifting form loses.
-            for value in [0u32, 0x200, 0xFFFF_FFFF] {
-                let got = setter_words(func_nid, value);
-                let before = texture_record();
-                let want = (before[0] & !mask) | (value & mask);
-                assert_eq!(
-                    got[0], want,
-                    "{name}: the handler must write the field the inline form writes (value {value:#x})"
-                );
-                for i in 1..4 {
-                    assert_eq!(got[i], before[i], "{name} changed control word {i}");
-                }
-            }
-            assert_eq!(
-                op.eval(0),
-                0,
-                "{name}: a void setter returns the success code"
-            );
-        }
-    }
 }
 
 #[cfg(test)]
@@ -8308,7 +6818,7 @@ mod semantic_tests {
     //! held to. A title that builds its vertex-attribute array by matching semantics
     //! renders NOTHING when this split is wrong, and does so silently, so the encoding is
     //! pinned by a test rather than left to a comment.
-    use super::inline_op_tests::handler_result_over;
+    use super::program_reflection_tests::handler_result_over;
     use crate::nid::gxm as g;
 
     /// A parameter record carrying `semantic_word` in the upper half of the +4 word.
@@ -8373,7 +6883,7 @@ mod semantic_tests {
         use crate::host_calls::VitaState;
         use crate::world::DeterministicWorld;
         use crate::{SliceMemory, VFP_ARG_COUNT};
-        use vitaslop_transpiler::abi::REG_COUNT;
+        use crate::REG_COUNT;
         const PROGRAM: u32 = 0x100;
         let table = PROGRAM + 0x40;
         let mut bytes = vec![0u8; 4096];
@@ -9193,7 +7703,7 @@ mod scene_ex_fill_native_tests {
     use super::*;
     use crate::capture::DepthSurface;
     use crate::{DeterministicWorld, SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::{REG_COUNT, SP};
+    use crate::{REG_COUNT, SP};
 
     const STACK: u32 = 0x800;
     const DST: u32 = 0x100;
@@ -9403,7 +7913,7 @@ mod gxmcolorsurfaceenabled_tests {
     use super::*;
     use crate::host_calls::{SliceMemory, VFP_ARG_COUNT};
     use crate::world::DeterministicWorld;
-    use vitaslop_transpiler::abi::{REG_COUNT, SP};
+    use crate::{REG_COUNT, SP};
 
     #[test]
     fn color_surface_is_enabled_reports_the_disabled_marker() {
@@ -9482,7 +7992,7 @@ mod mask_update_program_tests {
     use super::*;
     use crate::nid::gxm as g;
     use crate::{DeterministicWorld, SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::{REG_COUNT, SP};
+    use crate::{REG_COUNT, SP};
 
     const MEM: u32 = 8 * 1024 * 1024;
     const OUT: u32 = 0x400;

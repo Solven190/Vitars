@@ -6,8 +6,9 @@ What each top-level directory and each crate in `projects/` is for.
 
 - `android/` — the Android app (Kotlin + Compose UI). Its Rust core lives in
   `projects/vitaslop-android` and is built as `libvitaslop_android.so`.
-- `projects/` — the Cargo workspace (19 crates, resolver 2). See below.
+- `projects/` — the Cargo workspace (18 crates, resolver 2). See below.
 - `.github/` — issue/PR templates and CI workflows.
+- `external/dynarmic/` — the Dynarmic CPU engine, a Git submodule (Solven190/Vitaks).
 - `README.md`, `LICENSE` — project readme and MIT license.
 
 ## Workspace crates (`projects/`)
@@ -21,6 +22,7 @@ What each top-level directory and each crate in `projects/` is for.
 | `vitaslop-conformance-suite-arm` | Generic ARM/Thumb/NEON/VFP conformance corpus (91 cases) plus regen/fuzz tools. |
 | `vitaslop-conformance-suite-vita` | Vita guest-program corpus: 35 tiny C programs and their committed artifacts. Data, not a crate (no `Cargo.toml`). |
 | `vitaslop-desktop` | Native desktop app (winit + egui shell) over the shared engine. |
+| `vitaslop-dynarmic` | Dynarmic CPU backend seam: the only CPU engine, linked into every host. |
 | `vitaslop-frontend` | Shared front-end logic: settings record, per-title metadata, input names and maps. |
 | `vitaslop-gpu` | GXM renderer (`gxm/`), cube pipeline, texture transcoder (`texenc`), present scaler; the GPU half of the platform seam. |
 | `vitaslop-gxp-shader` | GXP (`SceGxmProgram`) to WGSL shader recompiler (USSE decode to IR to WGSL). |
@@ -29,11 +31,9 @@ What each top-level directory and each crate in `projects/` is for.
 | `vitaslop-ingest` | ROM ingest: SELF/ELF, PKG, PSARC, VPK/ZIP, MP4/trophy parsing; depends on `vitaslop-loader` only. |
 | `vitaslop-loader` | Parse a Vita executable (velf/SELF) into a `Module`. |
 | `vitaslop-native` | Native host mechanisms: boot, schedulers over the Dynarmic CPU engine (the only native engine, shipped hosts and conformance alike), wgpu render, observability, tools. |
-| `vitaslop-platform` | Web/native abstraction seam: fasthash, heap, knobs table, diagnostics, and the platform half of the GPU seam (`gpu.rs` stay items); the GXM renderer lives in `vitaslop-gpu`. |
+| `vitaslop-platform` | Native platform seam: fasthash, heap, knobs table, diagnostics, and the platform half of the GPU seam (`gpu.rs` stay items); the GXM renderer lives in `vitaslop-gpu`. |
 | `vitaslop-playbook` | Lua playbooks that play titles, plus tapes and session/bench/explore tooling. |
 | `vitaslop-runtime` | The HLE engine: Vita NID handlers (`vita/`), host state (`host_calls/`), scheduler policy, scene capture and software rasterizer, fonts, gamedata, knobs. ROM ingest lives in `vitaslop-ingest`. |
-| `vitaslop-transpiler` | ARMv7-A/Thumb-2 (+ NEON/VFP) to WASM transpiler. |
-| `vitaslop-web` | Browser host: wasm-bindgen cdylib, web page, e2e and device-runner harness. |
 
 ## Notes
 

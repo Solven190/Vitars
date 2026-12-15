@@ -47,13 +47,12 @@ pub(crate) fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
 /// value. `iv` is the sector IV.
 ///
 /// THE FULL BLOCKS GO THROUGH `cbc::Decryptor` IN ONE CALL, not a block at a time.
-/// On wasm32 the `aes` crate has no AES instruction to use and compiles to the
+/// Where the `aes` crate has no AES instruction to use it compiles to the
 /// fixslice software backend, whose entire trick is decrypting several blocks
-/// SIMULTANEOUSLY; feeding it one 16-byte block per call throws that away. Measured
-/// on this desktop's browser, the per-block loop this replaced ran at 63 MB/s against
-/// 149 MB/s for the CTR pass over the same bytes with the same cipher, and it is the
-/// slowest stage of the whole import. (`crypto_bench`, via
-/// `web/debug/import-speed.html`.)
+/// SIMULTANEOUSLY; feeding it one 16-byte block per call throws that away. Measured,
+/// the per-block loop this replaced ran at 63 MB/s against 149 MB/s for the CTR pass
+/// over the same bytes with the same cipher, and it is the slowest stage of the
+/// whole import.
 fn cbc_cts_decrypt(key: &[u8; 16], iv: &[u8; 16], ct: &[u8]) -> Vec<u8> {
     let full = ct.len() & !0xF;
     let tail = ct.len() & 0xF;

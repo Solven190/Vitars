@@ -9,9 +9,7 @@
 //! is chosen rather than guessed.
 //!
 //! Gated on `VITASLOP_PERF`, cached in a `OnceLock`, so an ordinary run pays one
-//! relaxed atomic load per phase and no clock read at all. On `wasm32` there is no
-//! `std::time::Instant` (it panics), so the timers compile to nothing and the
-//! counters stay zero - the browser host measures with its own clock.
+//! relaxed atomic load per phase and no clock read at all.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -696,17 +694,15 @@ pub fn word_reads(phase: Phase) -> u64 {
 /// millisecond spent copying is a volume problem (copy less) and a millisecond spent
 /// per call is an overhead problem (call less), and the two have no fix in common.
 ///
-/// # >>> COUNTED ALWAYS, AND ON EVERY TARGET, WHICH IS THE POINT
-/// This used to be gated on [`enabled`], i.e. on `VITASLOP_PERF`, which is an ENVIRONMENT
-/// variable - and the browser has no environment ([[vitaslop-browser-has-no-env]]). Timing is
-/// gated too and is `#[cfg]`-ed out of wasm entirely, because `std::time::Instant` does not work
-/// there. So the ONE engine whose CPU cost decides this project could not report a single phase
-/// figure of any kind, and a device capture showed only two totals with nothing between them.
+/// # >>> COUNTED ALWAYS, WHICH IS THE POINT
+/// This used to be gated on [`enabled`], i.e. on `VITASLOP_PERF`, so a run without the
+/// knob could not report a single phase figure of any kind, and a device capture showed
+/// only two totals with nothing between them.
 ///
 /// That is how a defect that spent **44% of every frame comparing 105.8 MB of texture** survived:
-/// it was invisible on the engine that paid for it and switched off on the engine that did not.
+/// it was invisible where it was paid for and switched off where it was not.
 /// A byte count needs no clock, and there are a handful of these calls per draw against thousands
-/// of operations, so it is counted unconditionally on every target. **Volume is a measurement in
+/// of operations, so it is counted unconditionally. **Volume is a measurement in
 /// its own right** - the 105.8 MB would have named the defect on its own, with no timer at all.
 /// COUNT one occurrence of a phase without timing it.
 ///
@@ -745,9 +741,8 @@ pub fn take_bytes() -> [(Phase, u64); Phase::COUNT] {
 
 /// Is phase timing on (`VITASLOP_PERF`)? Read once and cached.
 ///
-/// Routed through [`crate::knobs`] rather than reading the environment directly, because
-/// the browser HAS no environment ([[vitaslop-browser-has-no-env]]) and this is now the
-/// gate on the browser's phase timers too. That also makes `VITASLOP_PERF=0` mean OFF,
+/// Routed through [`crate::knobs`] rather than reading the environment directly, so a
+/// host embedder's knob table can set it too. That also makes `VITASLOP_PERF=0` mean OFF,
 /// which a bare `var_os(..).is_some()` did not.
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -759,10 +754,6 @@ pub fn enabled() -> bool {
 ///
 /// When timing is off this is `f()` and one atomic load.
 pub fn time<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
-    // One implementation for both targets: `scope` already carries the per-target clock,
-    // and two copies of this drifted once already - wasm's was a bare `f()`, so a phase
-    // wrapped with `time` rather than `scope` was silently untimed on the engine that
-    // needed it most.
     let _guard = scope(phase);
     f()
 }
@@ -776,46 +767,20 @@ pub fn scope(phase: Phase) -> Option<Scope> {
     if !enabled() {
         return None;
     }
-    #[cfg(target_arch = "wasm32")]
-    {
-        // The clock is OPTIONAL here, and that is deliberate: this used to `?` out when no
-        // host had installed one, which silently disabled the COUNTERS as well as the timer -
-        // and the browser spent a session with no clock in its run worker and an empty phase
-        // table that read as "no phase costs anything".
-        Some(Scope {
-            phase,
-            start: clock(),
-            words: local_accesses().0,
-        })
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        Some(Scope {
-            phase,
-            start: std::time::Instant::now(),
-            words: local_accesses().0,
-        })
-    }
+    Some(Scope {
+        phase,
+        start: std::time::Instant::now(),
+        words: local_accesses().0,
+    })
 }
 
 /// Charges its phase when dropped. See [`scope`].
-#[cfg(not(target_arch = "wasm32"))]
 pub struct Scope {
     phase: Phase,
     start: std::time::Instant,
     words: u64,
 }
 
-/// On `wasm32` the start is a MILLISECOND reading from the host's installed clock (see
-/// [`set_clock`]) rather than an `Instant`, which does not exist there.
-#[cfg(target_arch = "wasm32")]
-pub struct Scope {
-    phase: Phase,
-    start: Option<f64>,
-    words: u64,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Scope {
     fn drop(&mut self) {
         let i = self.phase.index();
@@ -823,55 +788,6 @@ impl Drop for Scope {
         HITS[i].fetch_add(1, Relaxed);
         WORD_BY_PHASE[i].fetch_add(local_accesses().0.saturating_sub(self.words), Relaxed);
     }
-}
-
-#[cfg(target_arch = "wasm32")]
-impl Drop for Scope {
-    fn drop(&mut self) {
-        let i = self.phase.index();
-        if let (Some(start), Some(now)) = (self.start, clock()) {
-            // Saturating at zero: a coarsened clock can read the same value twice, and a
-            // negative elapsed cast to u64 would be an eighteen-quintillion-nanosecond
-            // phase - a number that looks like a defect in the thing being measured.
-            let ns = ((now - start) * 1.0e6).max(0.0) as u64;
-            NS[i].fetch_add(ns, Relaxed);
-        }
-        HITS[i].fetch_add(1, Relaxed);
-        WORD_BY_PHASE[i].fetch_add(local_accesses().0.saturating_sub(self.words), Relaxed);
-    }
-}
-
-/// >>> THE HOST'S CLOCK, so `wasm32` can time a phase at all.
-///
-/// There is no `std::time::Instant` on `wasm32-unknown-unknown`, so this module could
-/// count bytes on every target but could only ever time on native - and the engine whose
-/// CPU cost decides this project is the browser. The result was that a browser frame
-/// reported ONE undifferentiated number, and every browser A/B of a change to one part of
-/// it was diluted by all the other parts before anyone read it.
-///
-/// The runtime stays engine-agnostic: it takes a monotonic millisecond clock as a plain
-/// `fn` pointer and the host installs one. The browser passes `performance.now()`.
-///
-/// Idempotent - a second call is ignored, so a host that initialises twice cannot end up
-/// with two clocks whose epochs differ.
-#[cfg(target_arch = "wasm32")]
-static CLOCK: OnceLock<fn() -> f64> = OnceLock::new();
-
-/// Install the host's monotonic millisecond clock. See [`CLOCK`]. A no-op on native,
-/// which has `Instant`, so a host may call it unconditionally.
-#[cfg(target_arch = "wasm32")]
-pub fn set_clock(f: fn() -> f64) {
-    let _ = CLOCK.set(f);
-}
-
-/// Install the host's monotonic millisecond clock. Native times with `Instant` and ignores
-/// this, so the same host code compiles for both.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn set_clock(_f: fn() -> f64) {}
-
-#[cfg(target_arch = "wasm32")]
-fn clock() -> Option<f64> {
-    CLOCK.get().map(|f| f())
 }
 
 /// `VITASLOP_SMP_SLOW_EXCLUDE_GXM=1` - a MEASUREMENT RIG for the phone proxy only. The SMP
@@ -892,9 +808,6 @@ std::thread_local! {
 /// Guard for [`exclude_gxm_enabled`]: the outermost one on a thread adds its wall time to
 /// that thread's excluded total. `None` when the rig is off.
 pub struct ExcludeScope {
-    #[cfg(target_arch = "wasm32")]
-    start: Option<f64>,
-    #[cfg(not(target_arch = "wasm32"))]
     start: std::time::Instant,
 }
 
@@ -902,22 +815,9 @@ pub fn exclude_scope() -> Option<ExcludeScope> {
     if !exclude_gxm_enabled() {
         return None;
     }
-    let outer = EXCLUDE_DEPTH.with(|d| {
-        d.set(d.get() + 1);
-        d.get() == 1
-    });
-    if !outer {
-        return Some(ExcludeScope {
-            #[cfg(target_arch = "wasm32")]
-            start: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            start: std::time::Instant::now(),
-        });
-    }
+    // Depth only: `Drop` bills the outermost guard and ignores the nested ones.
+    EXCLUDE_DEPTH.with(|d| d.set(d.get() + 1));
     Some(ExcludeScope {
-        #[cfg(target_arch = "wasm32")]
-        start: clock(),
-        #[cfg(not(target_arch = "wasm32"))]
         start: std::time::Instant::now(),
     })
 }
@@ -931,12 +831,6 @@ impl Drop for ExcludeScope {
         if !outer {
             return;
         }
-        #[cfg(target_arch = "wasm32")]
-        let ms = match (self.start, clock()) {
-            (Some(s), Some(n)) => (n - s).max(0.0),
-            _ => 0.0,
-        };
-        #[cfg(not(target_arch = "wasm32"))]
         let ms = self.start.elapsed().as_secs_f64() * 1000.0;
         EXCLUDED_MS.with(|e| e.set(e.get() + ms));
     }
@@ -960,12 +854,10 @@ pub fn read(phase: Phase) -> (u64, u64, u64) {
 
 /// The phase table as TEXT, one entry per timed phase, empty when nothing was timed.
 ///
-/// >>> THIS EXISTED ONLY AS A BROWSER PANEL LINE, WHICH IS WHY THE DESKTOP COULD NOT PRINT IT.
-///
-/// The counters are engine-agnostic and native times with `Instant`, so the desktop has had
-/// this data all along and simply never rendered it - the only formatter lived in the browser's
-/// diagnostics panel. A session set `VITASLOP_PERF=1` on a headless run, got nothing, and
-/// concluded the log FILTER was wrong; the table is not emitted on that host at all.
+/// The counters are engine-agnostic, so every host renders the same table from here
+/// rather than formatting its own. A session set `VITASLOP_PERF=1` on a headless run,
+/// got nothing, and concluded the log FILTER was wrong; the table was not emitted on
+/// that host at all.
 ///
 /// Read every row as `ms / entries`, not as `ms`: a scope is two clock reads, and a row at the
 /// instrument's own floor (~0.45 us an entry) is measuring this function rather than its
@@ -1082,23 +974,17 @@ pub fn snaps_waits_by_holder() -> Vec<(&'static str, f64, u64)> {
     v
 }
 
-/// Milliseconds on the installed clock, when there is one (wasm) - for timing a wait whose
-/// bill goes somewhere other than a [`Phase`].
+/// Milliseconds on a monotonic clock - for timing a wait whose bill goes somewhere
+/// other than a [`Phase`]. `Option` is kept for the callers that already handle a
+/// missing reading; native always has one.
 pub fn now_ms() -> Option<f64> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        clock()
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        static T0: OnceLock<std::time::Instant> = OnceLock::new();
-        Some(
-            T0.get_or_init(std::time::Instant::now)
-                .elapsed()
-                .as_secs_f64()
-                * 1000.0,
-        )
-    }
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    Some(
+        T0.get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_secs_f64()
+            * 1000.0,
+    )
 }
 
 pub fn reset() {

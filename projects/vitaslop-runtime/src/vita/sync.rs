@@ -196,47 +196,6 @@ pub(super) fn cancel_mutex(
     }
 }
 
-/// Which of this module's NIDs the transpiler may emit INLINE.
-///
-/// Only the uncontended take and release of a KERNEL MUTEX, and only under the preemptive
-/// scheduler, because that is the only run with a host-mirror block to hold the table and the
-/// only one where a mutex has more than one thread to contend with. See
-/// [`vitaslop_transpiler::InlineOp::KernelMutexLock`] for the state machine and
-/// [`crate::vita::kmutex`] for where the state lives.
-///
-/// `sceKernelTryLockMutex` is deliberately NOT here: its refusal is a return value the handler
-/// defines, and the count argument it does not take makes it a different call, not the same one
-/// with a different name.
-pub(crate) fn inline_op(func_nid: u32, preemptive: bool) -> Option<vitaslop_transpiler::InlineOp> {
-    use crate::nid::sync as sy;
-    use crate::vita::kmutex;
-    use crate::vita::mirror::{SLOT_CURRENT_THREAD, SLOT_MUTEX_TABLE};
-    if !preemptive {
-        return None;
-    }
-    let (layout, thread_slot, table_slot, entries) = (
-        kmutex::layout(),
-        SLOT_CURRENT_THREAD,
-        SLOT_MUTEX_TABLE,
-        kmutex::ENTRIES,
-    );
-    match func_nid {
-        sy::LOCK_MUTEX => Some(vitaslop_transpiler::InlineOp::KernelMutexLock {
-            layout,
-            thread_slot,
-            table_slot,
-            entries,
-        }),
-        sy::UNLOCK_MUTEX => Some(vitaslop_transpiler::InlineOp::KernelMutexUnlock {
-            layout,
-            thread_slot,
-            table_slot,
-            entries,
-        }),
-        _ => None,
-    }
-}
-
 // --- semaphore ---
 
 /// SceUID sceKernelCreateSema(const char *name, SceUInt attr, int initVal,
@@ -1965,7 +1924,7 @@ mod zero_timeout_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::{REG_COUNT, SP};
+    use crate::{REG_COUNT, SP};
 
     /// A preemptive state and a guest image, with the registers a call arrives with.
     fn with<R>(f: impl FnOnce(&mut GuestCtx, &mut VitaState) -> R) -> R {
@@ -3334,7 +3293,7 @@ mod rwlock_info_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     const INFO: u32 = 0x1000;
 
@@ -3404,7 +3363,7 @@ mod cond_info_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     const INFO: u32 = 0x1000;
 
@@ -3505,7 +3464,7 @@ mod timer_info_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::{REG_COUNT, SP};
+    use crate::{REG_COUNT, SP};
 
     const INFO: u32 = 0x1000;
 
@@ -4061,7 +4020,7 @@ mod event_flag_info_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     const INFO: u32 = 0x1000;
 
@@ -4118,7 +4077,7 @@ mod simple_event_poll_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     const OUT: u32 = 0x900;
     const DATA: u32 = 0x910;
@@ -4209,7 +4168,7 @@ mod open_sync_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     const OPENABLE: u32 = 0x80;
     const NAME: u32 = 0x900;

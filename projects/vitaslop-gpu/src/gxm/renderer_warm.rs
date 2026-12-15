@@ -74,7 +74,6 @@ impl GxmRenderer {
                 );
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
         self.premodule_pairs(_device, pairs);
         if !self.gxp.enabled || pairs.is_empty() || !crate::gpu_state::gxp_precompile() {
             return;
@@ -121,22 +120,22 @@ impl GxmRenderer {
     /// >>> START, WITH `createRenderPipelineAsync`, EVERY PIPELINE THESE SCENES WILL NEED
     /// >>> AND DO NOT HAVE - before the frame is encoded. See `async_pipelines`.
     ///
-    /// A synchronous create compiles on the browser's GPU main thread and froze the whole
-    /// browser for seconds on the phone. The encode cannot wait for a promise halfway
-    /// through (a worker cannot block, and abandoning a half-encoded frame would undo RTT,
-    /// residency and write-back state), so the caller awaits [`PipelineWarm::wait`] BEFORE
-    /// encoding and hands the result to [`Self::install_pipelines`]: the encode then finds
-    /// every one of them in the cache.
+    /// A synchronous create compiles on the calling thread and stalls the frame being
+    /// encoded. The encode cannot wait for a future halfway through (abandoning a
+    /// half-encoded frame would undo RTT, residency and write-back state), so a caller
+    /// awaits [`PipelineWarm::wait`] BEFORE encoding and hands the result to
+    /// [`Self::install_pipelines`]: the encode then finds every one of them in the cache.
     ///
     /// The keys are [`GxpLive::pipe_key`] - the same function the encode calls - under the
     /// pass shapes this scene's target was last encoded with (`pass_shapes`). What that
     /// cannot predict builds synchronously in the encode as before and is counted as
     /// `pipelines_unwarmed`, so the prediction's coverage is a number on the panel.
     ///
-    /// # A target never encoded before gets the offscreen arm's shape, as on native
-    /// A synchronous create is not only slow, it is SERIAL: every one compiles on the GPU
-    /// process's main thread, and the async creates queued behind it wait too. MEASURED
-    /// (desktop Chrome trace, a shooter's mission load): 135 synchronous creates - 132 of them
+    /// # A target never encoded before gets the offscreen arm's shape
+    /// A synchronous create is not only slow, it is SERIAL: every one compiles on the
+    /// calling thread, and the async creates queued behind it wait too. MEASURED in the
+    /// deleted browser host (desktop Chrome trace, a shooter's mission load): 135
+    /// synchronous creates - 132 of them
     /// into new 64-bit raw targets - held the GPU main thread for 13.5 s straight (DXC
     /// 100-650 ms each); the worker blocked 6.4 s for wire space meanwhile, and the next
     /// present's 21 async pipelines did not START until the sync run ended, 6-9 s later.
@@ -264,7 +263,7 @@ impl GxmRenderer {
         vitaslop_platform::knobs::var("VITASLOP_GXP_KEYCOLOR").is_ok()
     }
 
-    /// >>> NATIVE: TRANSLATE AND COMPILE THE PAIRS THE PATCHER NAMED, ON BACKGROUND THREADS,
+    /// >>> TRANSLATE AND COMPILE THE PAIRS THE PATCHER NAMED, ON BACKGROUND THREADS,
     /// >>> WHILE THE TITLE IS STILL LOADING - so the frame that first draws them finds both.
     ///
     /// [`Self::prebuild_pipelines`] spreads a frame's new pairs over threads, but the shader
@@ -279,7 +278,6 @@ impl GxmRenderer {
     /// masked colour, an alpha target) computes another key and builds as before - work,
     /// never a different picture. Off under the WGSL override and keycolour diagnostics,
     /// which change the module per pair.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn premodule_pairs(&mut self, device: &wgpu::Device, pairs: &[vitaslop_gxp_shader::PatcherPair]) {
         if !self.gxp.enabled || pairs.is_empty() || !crate::gpu_state::parallel_pipelines() {
             return;
@@ -348,7 +346,6 @@ impl GxmRenderer {
     }
 
     /// Move the modules [`Self::premodule_pairs`] finished into the cache the draws read.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn take_premodules(&mut self) {
         let done = std::mem::take(&mut *self.premodules.lock().unwrap_or_else(|e| e.into_inner()));
         for (k, m) in done {
@@ -373,8 +370,8 @@ impl GxmRenderer {
         (fmt, 1, alpha_single_color_format(t.format))
     }
 
-    /// >>> NATIVE: BUILD EVERY PIPELINE THESE SCENES WILL NEED AND DO NOT HAVE, ON SEVERAL
-    /// >>> THREADS, BEFORE THE ENCODE - the desktop's form of [`Self::warm_pipelines`].
+    /// >>> BUILD EVERY PIPELINE THESE SCENES WILL NEED AND DO NOT HAVE, ON SEVERAL
+    /// >>> THREADS, BEFORE THE ENCODE - the threaded form of [`Self::warm_pipelines`].
     ///
     /// A native device has no asynchronous create, so a frame that introduces a dozen pairs
     /// built them one after another inside the encode, on the one thread the guest's next
@@ -385,10 +382,9 @@ impl GxmRenderer {
     /// pair and a native `wgpu::Device` is thread-safe, so they are split across threads
     /// here, each with its own module map, and merged into the caches the encode reads.
     ///
-    /// Predicted with the same keys and pass shapes as the browser's warm; what that cannot
-    /// predict still builds in the encode exactly as before. A refused pair is cached as
+    /// Predicted with the same keys and pass shapes as [`Self::warm_pipelines`]; what that
+    /// cannot predict still builds in the encode exactly as before. A refused pair is cached as
     /// refused, as the encode would. `VITASLOP_PARALLEL_PIPELINES=0` is the arm back.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn prebuild_pipelines(&mut self, device: &wgpu::Device, scenes: &[RenderScene]) {
         if !self.gxp.enabled || !crate::gpu_state::parallel_pipelines() {
             return;
@@ -425,8 +421,7 @@ impl GxmRenderer {
                 // what the guest waited on - MEASURED (a golf title's course load, window):
                 // 1.1 s of serial pipeline creation in one completion. A wrong guess costs one
                 // wasted build on a helper thread; the encode still builds what it needs.
-                // Native only: in the browser a wrong guess is a whole async compile taking a
-                // slot from the real ones (see the platform README).
+                // A wrong guess costs one wasted build on a helper thread (see above).
                 .or_else(|| scene.target.map(|t| vec![self.offscreen_shape(&t)]))
             else {
                 continue;

@@ -787,7 +787,6 @@ impl VitaState {
             && (self.has_net_waiters() || self.has_capture_waiters())
             && !wall_parks_served()
         {
-            #[cfg(not(target_arch = "wasm32"))]
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         // WHERE the game clock's time came from, cumulatively. See

@@ -18,14 +18,7 @@ fn read_tape(path: &str) -> Result<Tape, String> {
     Tape::parse(&text).map_err(|e| format!("{path}: {e}"))
 }
 
-/// Compiling needs a Lua, and the only one this crate carries is native (a wasm32 build of
-/// this tool exists only because a one-invocation wasm clippy builds every target).
-#[cfg(target_arch = "wasm32")]
-fn check(_: Vec<PathBuf>) -> Result<(), String> {
-    Err("check needs the native Lua backend".into())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
+/// Compile each playbook with the carried Lua backend.
 fn check(paths: Vec<PathBuf>) -> Result<(), String> {
     use vitaslop_playbook::lua_mlua::MluaVm;
     use vitaslop_playbook::{playbook_name, vm};

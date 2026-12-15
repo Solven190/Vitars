@@ -417,7 +417,7 @@ mod tests {
             *shared.lock().unwrap() = (f, t);
         };
         let mut mem = vec![0u8; 0x1000];
-        let mut regs = [0u32; vitaslop_transpiler::abi::REG_COUNT];
+        let mut regs = [0u32; crate::REG_COUNT];
         let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
         let mut slice = crate::host_calls::SliceMemory(&mut mem);
         let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
@@ -449,7 +449,7 @@ mod tests {
         let shared = std::sync::Arc::new(std::sync::Mutex::new((TouchFrame::default(), 1_000_000u64)));
         let mut st = VitaState::new(0, 0x2000, Box::new(Panel(shared.clone())));
         let mut mem = vec![0xa5u8; 0x2000];
-        let mut regs = [0u32; vitaslop_transpiler::abi::REG_COUNT];
+        let mut regs = [0u32; crate::REG_COUNT];
         let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
         let mut slice = crate::host_calls::SliceMemory(&mut mem);
         let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);

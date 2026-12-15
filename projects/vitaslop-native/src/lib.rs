@@ -1,12 +1,10 @@
-//! Native host mechanisms shared by every non-browser host (desktop
-//! and Android): the retail boot path, the threaded scheduler over
-//! the Dynarmic CPU engine, the single-thread run-to-completion
-//! [`Vm`], and the render/save seams around them. Never compiled to
-//! wasm32.
+//! Native host mechanisms shared by the desktop and Android hosts:
+//! the retail boot path, the threaded scheduler over the Dynarmic CPU
+//! engine, the single-thread run-to-completion [`Vm`], and the
+//! render/save seams around them.
 //!
-//! Dynarmic is the only engine here. The Wasm/Cranelift engine that
-//! used to live behind a feature is deleted; a title Dynarmic
-//! refuses to construct is a boot error, not a fallback.
+//! Dynarmic is the only engine here; a title Dynarmic refuses to
+//! construct is a boot error, not a fallback.
 
 pub use vitaslop_runtime::{
     CtrlFrame, DeterministicWorld, Flags, GuestMemory, ImportDispatch, Record, Replay, RunResult,
@@ -73,14 +71,15 @@ pub mod watchdog;
 
 pub mod perf;
 
-/// What a run has translated at run time. The record itself is the
-/// runtime's; a Dynarmic run translates nothing this way and reports
-/// the default.
-pub use vitaslop_runtime::runtime_code::RuntimeStats;
+/// The guest register file's size and stack-pointer index, and what a run
+/// has translated at run time. The records are the runtime's; a Dynarmic
+/// run translates nothing through the runtime-code path and reports the
+/// default stats.
+pub use vitaslop_runtime::{REG_COUNT, RuntimeStats, SP};
 
-/// The disk backend for the guest's own saved state. The browser's is OPFS; both go
-/// through `vitaslop_runtime::gamedata`, which is the only thing that decides what a save
-/// contains.
+/// The disk backend for the guest's own saved state, through
+/// `vitaslop_runtime::gamedata`, which is the only thing that decides what
+/// a save contains.
 pub mod gamedata_disk;
 pub use gamedata_disk::SaveStore;
 
@@ -90,9 +89,6 @@ pub use boot::{BootContent, boot_retail, boot_retail_exec, boot_retail_exec_cont
 pub mod vm;
 pub use vm::{CallOutcome, DEFAULT_MEM_BYTES, HostAbi, SvcHandler, Vm, run, run_arm};
 
-/// Stub/ABI types the loader and linker still spell import stubs
-/// with. No transpiled code runs in this crate.
-pub use vitaslop_transpiler::abi;
 
 /// Errors standing a run up: the engine's own message. There is no
 /// second engine to fall back to, so a construction failure is the

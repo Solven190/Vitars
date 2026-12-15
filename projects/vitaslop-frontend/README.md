@@ -4,7 +4,7 @@
 > concepts and the why, not exact type names. Update it as the code changes so it
 > never goes stale.
 
-What the browser and the desktop front ends SHARE. No UI, no engine - just the
+What the Android and desktop front ends SHARE. No UI, no engine - just the
 records both of them read and write, so the two cannot drift apart.
 
 ## Why it exists
@@ -13,8 +13,8 @@ records both of them read and write, so the two cannot drift apart.
   being defined twice, once per front end. Two definitions of one record is how a
   setting comes to mean something slightly different depending on where it was
   set.
-- Everything here is `serde` JSON, because JSON is what crosses to the page and
-  what the desktop writes beside its library.
+- Everything here is `serde` JSON, because JSON is what crosses to the Android
+  shell and what the desktop writes beside its library.
 
 ## What is in it
 
@@ -23,13 +23,12 @@ records both of them read and write, so the two cannot drift apart.
   uses. Also the knob map a run is launched with, so a per-title knob override is
   the same mechanism on both hosts.
 - **input** - the Vita's buttons by name and bit, and the default keyboard and
-  gamepad maps, expressed in the W3C vocabularies both platforms can speak.
+  gamepad maps, expressed in the W3C vocabularies both front ends can speak.
 - **meta** - the record kept per imported title (what the library lists and
   searches on).
 
 ## Shape
 
-- Pure data and pure functions: no I/O, no window, no renderer. Builds for both
-  native and wasm.
+- Pure data and pure functions: no I/O, no window, no renderer.
 - Holds no game data and names no title: a title appears here only as the id its
   own dump carries.

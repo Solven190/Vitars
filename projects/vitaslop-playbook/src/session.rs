@@ -12,11 +12,9 @@
 //! cost drops to the frames you actually asked for.
 //!
 //! # The one thing it cannot do, and what replaces it
-//! A session runs FORWARD only. The transpiler turns each guest function into a
-//! wasm function and each guest call into a wasm call (see
-//! [`vitaslop_transpiler::abi`]), so a suspended guest thread's state lives partly
-//! in a live wasm call stack, which cannot be serialized and reloaded - there is no
-//! rewind, and a state snapshot is not a small piece of work. What recovers the
+//! A session runs FORWARD only. A suspended guest thread's state lives partly
+//! in the engine's live call stack, which cannot be serialized and reloaded -
+//! there is no rewind, and a state snapshot is not a small piece of work. What recovers the
 //! same benefit is running forward in PARALLEL: several sessions reach the branch
 //! frame at once (the prefix costs one wall-clock minute total, not N), and each
 //! then takes a different input. That is what the explorer does.
@@ -104,7 +102,7 @@ pub struct Session {
     opts: SessionOpts,
     /// The last verdict the scheduler returned. Once it is not `FramesReached`, the
     /// guest is finished and every further step is refused rather than resuming an
-    /// already-completed fiber (which panics inside wasmtime).
+    /// already-completed run.
     last: RunReport,
     /// Per-frame watch samples, accumulated as CSV.
     watch_csv: String,

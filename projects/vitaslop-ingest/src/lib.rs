@@ -16,19 +16,13 @@
 //! 3. **velf.** Handed to [`vitaslop_loader::load`], which the pipeline already
 //!    understands.
 //!
-//! Everything here is pure and wasm-safe (RustCrypto primitives, no OS calls), so
-//! the browser decrypts into OPFS exactly as native does onto disk. Host file
-//! access is abstracted behind [`vfs::Vfs`]; only the concrete disk backend is
-//! native-gated.
+//! Everything here is pure (RustCrypto primitives, no OS calls in the pipeline
+//! itself). Host file access is abstracted behind [`vfs::Vfs`].
 //!
 //! The SELF layer ([`self2elf`]) ports the MIT-licensed `sceutils` (attribution
 //! retained per its license). Embedded keys are bare constants (see [`keys`]).
 
-// Timing the per-byte crypto on the device running it. wasm only: elsewhere the `aes`
-// crate uses the CPU's AES instructions and the question does not arise.
 pub mod addcont;
-#[cfg(target_arch = "wasm32")]
-pub mod bench;
 pub mod filesdb;
 pub mod keys;
 pub mod pfs;

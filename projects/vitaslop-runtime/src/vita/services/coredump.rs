@@ -101,7 +101,7 @@ mod coredump_tests {
     use crate::nid::coredump as cd;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     fn call(st: &mut VitaState, bytes: &mut [u8], lib: u32, nid: u32, args: &[u32]) -> i32 {
         let mut regs = [0u32; REG_COUNT];

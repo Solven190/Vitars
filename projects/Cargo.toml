@@ -21,8 +21,6 @@ members = [
     "vitaslop-platform",
     "vitaslop-playbook",
     "vitaslop-runtime",
-    "vitaslop-transpiler",
-    "vitaslop-web",
 ]
 
 # ---------------------------------------------------------------------------------------
@@ -76,9 +74,8 @@ publish = false
 
 [workspace.dependencies]
 tracing = "0.1"
-# GPU backend. wgpu spans native (Vulkan/Metal/DX) and the browser (WebGPU) from
-# one API, so the cube pipeline is authored once (in vitaslop-platform) and used
-# by both the native headless renderer and the browser canvas.
+# GPU backend. wgpu spans the native graphics APIs (Vulkan/Metal/DX) from one
+# API, so the cube pipeline is authored once and used by every native host.
 wgpu = "30"
 pollster = "1"
 
@@ -90,18 +87,11 @@ pollster = "1"
 [profile.dev]
 debug = "line-tables-only"
 
-# Browser wasm blob. Runtime perf first (opt-level 3 from release), size second.
-[profile.wasm-release]
-inherits = "release"
-lto = "fat"
-codegen-units = 1
-panic = "abort"
-
-# >>> VENDORED wgpu 30.0.0 with two additions: `Device::create_render_pipeline_async`
-# >>> (`GPUDevice.createRenderPipelineAsync`), which wgpu's public API does not expose. A sync
-# >>> `createRenderPipeline` compiles on Chrome's GPU main thread - the compositor - and froze the
-# >>> whole browser for seconds on the phone. And `StagingBelt::trim_free`: the belt's free list
-# >>> never shrinks, so a load burst's chunks (~147 MB measured) stayed mapped for the whole run.
+# >>> VENDORED wgpu 30.0.0 with two additions: `Device::create_render_pipeline_async`,
+# >>> which wgpu's public API does not expose, so pipeline compilation can be started
+# >>> ahead of the frame that needs it instead of blocking that frame. And
+# >>> `StagingBelt::trim_free`: the belt's free list never shrinks, so a load burst's
+# >>> chunks (~147 MB measured) stayed mapped for the whole run.
 # >>> Every change is marked `VITASLOP PATCH`.
 [patch.crates-io]
 wgpu = { path = "vendor/wgpu" }

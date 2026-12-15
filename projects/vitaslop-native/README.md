@@ -4,10 +4,9 @@
 > concepts and the why, not exact type names. Update it as the code changes so it
 > never goes stale.
 
-OS-level mechanisms shared by every non-browser host (desktop and Android):
-the Dynarmic CPU engine wiring, the retail boot path, and the render/save
-seams around them. Never built for wasm32. The browser supplies its own
-equivalents for now; the engine-agnostic core lives in vitaslop-runtime.
+OS-level mechanisms shared by the desktop and Android hosts: the Dynarmic
+CPU engine wiring, the retail boot path, and the render/save seams around
+them. The engine-agnostic core lives in vitaslop-runtime.
 
 ## Host engine
 
@@ -44,5 +43,4 @@ owns the native realization of it.
   shared-memory atomics with wait/notify, never busy-spin. Guest code that
   hand-rolls a busy-wait is handled by the scheduler's quantum preemption, not by
   spinning the host.
-- **Image source**: mmap-backed guest image on native (the browser uses its own
-  asset storage via the platform seam).
+- **Image source**: mmap-backed guest image on native.

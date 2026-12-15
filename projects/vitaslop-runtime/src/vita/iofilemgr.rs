@@ -82,15 +82,15 @@ const DEFAULT_BANDWIDTH_KIBPS: u64 = 50 * 1024;
 /// round-trip a read pays whatever its size, so a stream of small reads is not free either.
 const DEFAULT_REQUEST_US: u64 = 200;
 
-/// >>> THROUGH THE KNOB SEAM, NOT `std::env` - THE BROWSER HAS NO ENVIRONMENT.
+/// >>> THROUGH THE KNOB SEAM, NOT `std::env` DIRECTLY.
 ///
 /// Every knob below (`VITASLOP_IO_BANDWIDTH_KIBPS`, `VITASLOP_IO_REQUEST_US`,
-/// `VITASLOP_IO_PARK_THRESHOLD_US`) used to read `std::env::var` directly, which on wasm32
-/// always returns nothing - so the whole storage model was UNCONFIGURABLE on the one engine
-/// where its cost was ever observed, and an A/B against it silently ran a single arm
-/// [[vitaslop-a-verdict-over-a-broken-key-is-void]]. Found when a device dump reported
-/// `sceIoPread` at 1,497 us/call: a park paid in >= 2 ms blocks is exactly this model's
-/// shape, and there was no way to switch it off there and see.
+/// `VITASLOP_IO_PARK_THRESHOLD_US`) used to read `std::env::var` directly, which a
+/// host embedder supplying knobs through its own table cannot set - so the whole
+/// storage model was UNCONFIGURABLE there, and an A/B against it silently ran a
+/// single arm [[vitaslop-a-verdict-over-a-broken-key-is-void]]. Found when a device
+/// dump reported `sceIoPread` at 1,497 us/call: a park paid in >= 2 ms blocks is
+/// exactly this model's shape, and there was no way to switch it off there and see.
 ///
 /// Identical on the desktop - `knobs::var` falls through to `std::env::var` - and identical
 /// with no knob set, which is every product run.

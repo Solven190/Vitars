@@ -247,7 +247,7 @@ mod is_game_budget_tests {
     use super::*;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// `sceKernelIsGameBudget`, dispatched by its raw NID: the modelled
     /// process is a retail game on the full-game budget, so the answer is

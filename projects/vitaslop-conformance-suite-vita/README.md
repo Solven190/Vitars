@@ -1,13 +1,13 @@
 # vitaslop-conformance-suite-vita
 
 The Vita conformance corpus: real Vita executables (velf) that drive the loader,
-transpiler, and host-module ABI over the actual NID import mechanism, not the
-arm-level `svc` trap.
+the Dynarmic engine, and the host-module ABI over the actual NID import
+mechanism, not the arm-level `svc` trap.
 
 Unlike the arm corpus there is no simple offline oracle (no qemu equivalent for a
 NID program), so each case runs as a hand-written end-to-end test in the harness
-(`vitaslop-conformance-harness/tests/vita_*.rs`), which loads the velf, transpiles
-and runs it, and asserts the captured output or GXM stream. The `cases/*.toml`
+(`vitaslop-conformance-harness/tests/vita_*.rs`), which loads the velf, runs it
+on Dynarmic, and asserts the captured output or GXM stream. The `cases/*.toml`
 files are the human-readable spec (description + golden) alongside each test.
 
 ## Artifacts (`*-src/`)
@@ -24,22 +24,24 @@ Vita toolchain via `$VITASDK`).
   (memcpy/memset/memcmp/strnlen/strncpy/strcmp/strncmp/snprintf) run on real guest
   memory, results printed and checked.
 - **`thread-src/`** (`vita_thread`): create/start/wait threading. Proves two hard
-  mechanisms - code-pointer discovery (the address-taken thread entry the
-  transpiler finds via movw/movt, not the direct-call closure) and synchronous
-  guest re-entry (the host runs the worker's own code and returns its value).
+  mechanisms - code-pointer reach (the address-taken thread entry runs from its
+  materialized address alone, never a direct call) and synchronous guest
+  re-entry (the host runs the worker's own code and returns its value).
 - **`kernel-src/`** (`vita_kernel`): sync + timing primitives - mutex, semaphore,
-  event flag (set/wait/read), and the wide system clock. Forced the transpiler to
-  lift adc/sbc (the 64-bit compare), now qemu-certified in the arm suite.
+  event flag (set/wait/read), and the wide system clock. It surfaced adc/sbc
+  (the 64-bit compare) as an engine gap; both are now qemu-certified in the arm
+  suite.
 - **`compute-src/`** (`vita_compute`): a CPU-core probe with volatile inputs -
   64-bit multiply (UMULL/SMULL), count-leading-zeros (CLZ), wide add/sub, shifts.
-  Surfaced UMULL/SMULL/CLZ as transpiler gaps; now lifted and qemu-certified.
+  Surfaced UMULL/SMULL/CLZ as engine gaps; now covered and qemu-certified.
 - **`compute2-src/`** (`vita_compute2`): a second probe - byte reverse (REV/REV16),
   sign/zero extend (SXTB/UXTB/SXTH), multiply-accumulate (MLA), bitfield extract
-  (UBFX). Surfaced and lifted all of them (+ MLS/UXTH/SBFX), qemu-certified.
-- **`touchlive-src/`** (browser: `vitaslop-web/e2e/touch-live.mjs`): reports each press
-  and lift on the front and rear touch panels (panel + a 4x4 cell), so a browser test can
-  press the player's canvas with a mouse or a finger and check where it landed - the opt-in
-  rear-touch input above all. Ends on a front press in the top-left cell, never on a timer.
+  (UBFX). Surfaced all of them (+ MLS/UXTH/SBFX) as engine gaps; now covered and
+  qemu-certified.
+- **`touchlive-src/`**: reports each press and lift on the front and rear touch
+  panels (panel + a 4x4 cell), so a host driving touch input can check where a
+  press landed - the opt-in rear-touch input above all. Ends on a front press in
+  the top-left cell, never on a timer.
 - **`cube-src/`** (`cube_*`): the minimal GXM spinning cube - the graphics north
   star. See its README; bring-up was work-backwards over this artifact.
 - **`gxmconf-src/`** (`vita_gxmconf`): GXM **pipeline-state** conformance - eight

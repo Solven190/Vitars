@@ -1,6 +1,6 @@
 //! The `AVCDecoderConfigurationRecord` (ISO/IEC 14496-15 5.3.3.1) - "avcC".
 //!
-//! This is how MP4, WebCodecs and VideoToolbox all name a stream's parameter sets, while
+//! This is how MP4 and VideoToolbox name a stream's parameter sets, while
 //! Annex B carries them inline. Every backend needs one form or the other, so the
 //! conversion lives here once.
 
@@ -66,7 +66,7 @@ impl AvcC {
         Ok(rec)
     }
 
-    /// Serialise back to an avcC record - what VideoToolbox and WebCodecs want as
+    /// Serialise back to an avcC record - what VideoToolbox wants as
     /// `description`, and what an MP4 writer stores.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(16 + self.sps.iter().map(|s| s.len() + 2).sum::<usize>());

@@ -1,7 +1,7 @@
 //! End-to-end GXM render conformance on a REAL Vita executable. `gxmtri.velf`
 //! (clean-room, MIT vita-headers, placeholder shaders) drives libgxm through init
 //! -> one offscreen scene -> one indexed triangle draw -> finish -> exit. We run it
-//! through the loader + transpiler + host NID layer under the plain single-thread
+//! through the loader + Dynarmic + host NID layer under the plain single-thread
 //! Vm, then render the CAPTURED GXM scene both ways (software rasterizer, and the
 //! wgpu GPU path when an adapter is present) and assert the triangle appears with
 //! the expected interpolated vertex colors.

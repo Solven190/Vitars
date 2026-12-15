@@ -1,24 +1,14 @@
-//! Web/native abstraction seam. Defines the trait contracts that the frontends
-//! implement: random-access asset storage (OPFS on web, mmap on desktop),
-//! input, and audio. Renderer and window are thin wrappers over wgpu and winit,
-//! which already span web and native from one API.
+//! The neutral seam between the engine and the native front ends: the GPU-free
+//! scene types the runtime captures into ([`gpu`]), the video/audio decoder
+//! contracts, diagnostics, heap accounting, and the knob override table a front
+//! end with no environment (Android) sets knobs through.
 //!
-//! This crate stays dependency-light. It pulls in no wasm-bindgen, js-sys, or
-//! OS-specific crates. Concrete impls live in vitaslop-web and vitaslop-desktop
-//! and are injected into the runtime at startup.
-//!
-//! Trait signatures (starting with the async storage trait) are pinned during
-//! the conformance design pass.
-//!
-//! The GPU seam is live: [`gpu`] holds the shared cube render pipeline and the
-//! neutral [`gpu::DrawBatch`] type. The pipeline itself is behind the `gpu`
-//! feature so the engine-agnostic runtime can depend on this crate for the
-//! neutral types without pulling in wgpu.
+//! This crate stays dependency-light and pulls in no OS-specific crates, so the
+//! runtime can depend on it for the neutral types without pulling in wgpu or a
+//! decoder. The renderer itself lives in `vitaslop-gpu`.
 
 pub mod diag;
-/// What the RUST HEAP holds right now, and the most it has ever held. The only residency
-/// number in the project that is not an estimate, and the one that decides whether a title
-/// fits under wasm32's 4 GiB ceiling - see [`heap`].
+/// What the RUST HEAP holds right now, and the most it has ever held - see [`heap`].
 pub mod heap;
 /// A fast, non-cryptographic hasher for the per-draw maps on both sides of the seam. Here rather
 /// than in the runtime because the renderer's own caches are hit just as often as the capture's,

@@ -7,7 +7,7 @@
 //! before the app".
 //!
 //! # Every other entry point is read from a terminal
-//! `--game`, `--headless`, `import`, `list`, `serve` and the rigs print what they did, and a GUI
+//! `--game`, `--headless`, `import`, `list` and the rigs print what they did, and a GUI
 //! program starts with no console to print to. So when the binary is given arguments, the
 //! console of whoever started it is attached - but ONLY for a stream that has nowhere to go
 //! already. A rig's `> log.txt 2>&1` hands the process valid file handles, and replacing them

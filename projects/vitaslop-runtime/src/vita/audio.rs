@@ -1058,7 +1058,7 @@ mod open_port_tests {
     use crate::host_calls::VitaState;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// `sceAudioOutOpenPort(MAIN, 1024, 48000, MONO)` on `st`, returning r0.
     fn open(st: &mut VitaState) -> i32 {
@@ -1127,7 +1127,7 @@ mod get_config_tests {
     use crate::host_calls::VitaState;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// Dispatch `nid` with four register arguments on `st`, returning r0.
     fn run(st: &mut VitaState, nid: u32, args: [i32; 4]) -> i32 {

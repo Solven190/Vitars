@@ -2992,7 +2992,7 @@ mod buss_tests {
     #[test]
     fn the_mix_is_sample_exact() {
         let mut mem = vec![0u8; 64];
-        let mut regs = [0u32; vitaslop_transpiler::abi::REG_COUNT];
+        let mut regs = [0u32; crate::REG_COUNT];
         let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
         let mut slice = crate::host_calls::SliceMemory(&mut mem);
         let ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);

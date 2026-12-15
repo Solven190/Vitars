@@ -8,19 +8,17 @@
 //! - [`cue`] is what a playbook can inspect and wait on; [`calls`] counts the host calls a
 //!   call cue names, lock-free, from any guest thread.
 //! - [`vm`] is the Lua seam: a backend runs a chunk and calls a string function, nothing more,
-//!   so the Lua implementation can be swapped. [`lua_mlua`] is the native one.
+//!   so the Lua implementation can be swapped. [`lua_mlua`] is the one carried.
 //! - [`tape`] reads and writes tapes and diffs their timelines.
 //!
-//! Hosts (the desktop headless runner, the browser) start a run, report each display frame,
+//! The host (the desktop headless runner) starts a run, reports each display frame,
 //! route the pad through [`engine::input`], write the shots [`engine::take_events`] asks for,
 //! and call [`engine::finish`] for the report.
 pub mod calls;
 pub mod cue;
 pub mod engine;
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub mod lua_mlua;
 pub mod proto;
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub mod session;
 pub mod tape;
 pub mod vm;

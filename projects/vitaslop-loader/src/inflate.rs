@@ -2,7 +2,7 @@
 //!
 //! `vita-make-fself -c` stores each segment as a zlib stream, and compressed
 //! eboots are the common homebrew form. Rather than pull in a decompression
-//! crate (which would break the loader's dependency-free, wasm-clean guarantee),
+//! crate (which would break the loader's dependency-free guarantee),
 //! we carry this minimal inflate. It handles stored, fixed-Huffman, and
 //! dynamic-Huffman blocks - everything a standard zlib deflate emits - and
 //! verifies the trailing Adler-32.

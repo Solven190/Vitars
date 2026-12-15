@@ -558,7 +558,7 @@ mod tests {
     use super::*;
     use crate::host_calls::{SliceMemory, VFP_ARG_COUNT};
     use crate::world::{CtrlFrame, World};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// A world whose keyboard types `keys` once, AFTER the keyboard opened: the first poll is
     /// the open's own drain of anything typed before it (see `open`), which is empty here.

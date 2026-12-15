@@ -29,25 +29,6 @@ fn newlib_qsort_sorts_integers() {
         eprintln!("VITASLOP_HB_IMAGE/VITASLOP_HB_QSORT/VITASLOP_HB_CMP unset: skipping");
         return;
     };
-    if std::env::var("VITASLOP_DUMP_IR").is_ok() {
-        let program = vitaslop_transpiler::Program {
-            code: &image,
-            base,
-            thumb: true,
-            entries: &[qsort, cmp],
-            arm_entries: &[],
-            externs: &[],
-            redirects: &[],
-            inline_imports: &[],
-            noreturn_svc: &[],
-            noreturn_imports: &[],
-            mem_bytes: DEFAULT_MEM_BYTES,
-            discover_code_pointers: false,
-            import_memory: false,
-            host_off: 0,
-        };
-        let d = entry("VITASLOP_HB_DUMP").unwrap_or(qsort); eprintln!("{}", vitaslop_transpiler::dump_func(&program, d).unwrap_or_default());
-    }
     let abi = HostAbi::default();
     let mut vm = Vm::new(&image, base, true, &[qsort, cmp], &[], DEFAULT_MEM_BYTES, &abi)
         .expect("build vm");

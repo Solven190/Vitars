@@ -801,17 +801,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dlmalloc"
-version = "0.2.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f5b01c17f85ee988d832c40e549a64bd89ab2c9f8d8a613bdf5122ae507e294"
-dependencies = [
- "cfg-if",
- "libc",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "document-features"
 version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1372,8 +1361,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
  "foldhash",
- "serde",
- "serde_core",
 ]
 
 [[package]]
@@ -1528,8 +1515,6 @@ checksum = "d466e9454f08e4a911e14806c24e16fba1b4c121d1ea474396f396069cf949d9"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.1",
- "serde",
- "serde_core",
 ]
 
 [[package]]
@@ -1690,12 +1675,6 @@ name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
-
-[[package]]
-name = "leb128fmt"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 
 [[package]]
 name = "libc"
@@ -3628,9 +3607,7 @@ name = "vitaslop-aac"
 version = "0.1.0"
 dependencies = [
  "jni",
- "js-sys",
  "tracing",
- "wasm-bindgen",
  "windows",
 ]
 
@@ -3667,7 +3644,6 @@ dependencies = [
  "vitaslop-loader",
  "vitaslop-native",
  "vitaslop-runtime",
- "vitaslop-transpiler",
 ]
 
 [[package]]
@@ -3732,7 +3708,6 @@ dependencies = [
 name = "vitaslop-gpu"
 version = "0.1.0"
 dependencies = [
- "js-sys",
  "pollster 1.0.1",
  "tracing",
  "vitaslop-gxp-shader",
@@ -3754,11 +3729,8 @@ name = "vitaslop-h264"
 version = "0.1.0"
 dependencies = [
  "jni",
- "js-sys",
  "libc",
  "tracing",
- "wasm-bindgen",
- "wasm-bindgen-futures",
  "windows",
 ]
 
@@ -3790,9 +3762,6 @@ dependencies = [
 [[package]]
 name = "vitaslop-loader"
 version = "0.1.0"
-dependencies = [
- "vitaslop-transpiler",
-]
 
 [[package]]
 name = "vitaslop-native"
@@ -3809,7 +3778,6 @@ dependencies = [
  "vitaslop-loader",
  "vitaslop-platform",
  "vitaslop-runtime",
- "vitaslop-transpiler",
  "wgpu",
 ]
 
@@ -3817,7 +3785,6 @@ dependencies = [
 name = "vitaslop-platform"
 version = "0.1.0"
 dependencies = [
- "dlmalloc",
  "tracing",
  "vitaslop-aac",
  "vitaslop-gxp-shader",
@@ -3848,49 +3815,11 @@ dependencies = [
  "vitaslop-ingest",
  "vitaslop-loader",
  "vitaslop-platform",
- "vitaslop-transpiler",
- "wasmparser",
  "yaxpeax-arch",
  "yaxpeax-arm",
  "zeno",
  "zune-core",
  "zune-jpeg",
-]
-
-[[package]]
-name = "vitaslop-transpiler"
-version = "0.1.0"
-dependencies = [
- "wasm-encoder",
- "wasmparser",
- "yaxpeax-arch",
- "yaxpeax-arm",
-]
-
-[[package]]
-name = "vitaslop-web"
-version = "0.1.0"
-dependencies = [
- "js-sys",
- "serde",
- "serde_json",
- "tracing",
- "tracing-subscriber",
- "vitaslop-conformance-harness",
- "vitaslop-conformance-suite-arm",
- "vitaslop-frontend",
- "vitaslop-gpu",
- "vitaslop-h264",
- "vitaslop-ingest",
- "vitaslop-loader",
- "vitaslop-platform",
- "vitaslop-playbook",
- "vitaslop-runtime",
- "vitaslop-transpiler",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "wgpu",
 ]
 
 [[package]]
@@ -3965,29 +3894,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc1b4cb0cc549fcf58d7dfc081778139b3d283a081644e833e84682ad71cea24"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "wasm-encoder"
-version = "0.253.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59972d6cd272259de647b7c1f1912e45e289c75ffd4be04e10695507cd7e1b59"
-dependencies = [
- "leb128fmt",
- "wasmparser",
-]
-
-[[package]]
-name = "wasmparser"
-version = "0.253.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19db11f87d2486580e1e8b6f494c54df7e0566b87d0b599db843c24019667339"
-dependencies = [
- "bitflags 2.13.0",
- "hashbrown 0.17.1",
- "indexmap",
- "semver",
- "serde",
 ]
 
 [[package]]

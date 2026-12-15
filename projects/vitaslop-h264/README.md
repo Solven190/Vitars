@@ -5,8 +5,8 @@
 > never goes stale.
 
 H.264 video decoding through the decoder the platform already has: Media
-Foundation on Windows, Video Toolbox on macOS, VA-API on Linux, WebCodecs in the
-browser. One API over the four, plus the bitstream work all four leave to the
+Foundation on Windows, Video Toolbox on macOS, VA-API on Linux, MediaCodec on
+Android. One API over the four, plus the bitstream work all four leave to the
 caller.
 
 ## Not a Vita crate
@@ -39,7 +39,7 @@ caller.
   with the stream's own `max_num_reorder_frames`.
 - **The DPB, on Linux only**: VA-API's H.264 entry point is stateless, so
   reference list construction (8.2.4) and reference marking (8.2.5) are ours.
-  The other three platforms do that internally.
+  The other platforms do that internally.
 - **MP4 reading** (`mp4`, default feature): one H.264 track out of a
   non-fragmented file - avcC, sample table, timestamps. Enough that "decode this
   .mp4" needs no demuxer dependency.
@@ -49,8 +49,8 @@ caller.
 - **Unsupported is an error, never an approximation.** 4:2:2 and 4:4:4, 10-bit,
   MVC/SVC, FMO, and interlaced coding on the VA-API path all report rather than
   decode into something plausible.
-- **A missing decoder is a normal outcome.** No libva, an N edition of Windows,
-  a browser without WebCodecs: `Error::NoDecoder`, which a caller falls back on.
+- **A missing decoder is a normal outcome.** No libva, an N edition of Windows:
+  `Error::NoDecoder`, which a caller falls back on.
   libva is `dlopen`ed for exactly this reason - linking it would stop the binary
   starting on a machine that lacks it.
 - **The platform's strides are kept, not normalised.** A frame describes its
@@ -88,17 +88,15 @@ caller.
   10-100 KB, so this only bites pathological input - but since it is silent, the
   backend refuses any picture over `max_hardware_picture_bytes` (512 KiB default)
   instead of returning it, and the error says to use `hardware: Some(false)`.
-- **macOS / Video Toolbox**, **Linux / VA-API**, **browser / WebCodecs**: written
+- **macOS / Video Toolbox**, **Linux / VA-API**: written
   against the platform APIs and compile-checked for their targets
   (`cargo check --target ...`), but not yet run on those platforms. The same
   conformance test is what they should be checked with; it needs no assets.
+- **Android / MediaCodec**: reached through JNI; the JVM is registered once by
+  the Android host crate.
 
 ## Asynchrony
 
-- The three native backends produce output inside the call. WebCodecs does not:
-  frames arrive on a callback and their pixels become readable when a second
-  promise settles.
-- So the browser path has `receive_async`, which waits on those callbacks - not
-  on a timer, because a worker's `setTimeout(0)` is clamped to 4 ms once nested.
-  On native it is the synchronous path with an `async` signature, so one caller
-  works everywhere.
+- Every backend produces output inside the call. `receive_async` is the
+  synchronous path with an `async` signature, so the conformance suite and any
+  caller written against one work unchanged.

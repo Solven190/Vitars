@@ -43,11 +43,6 @@ impl VitaState {
     /// Record `sceGxmSetFragmentTexture(context, unit, texture)`: copy the texture's control
     /// words into sampler `unit`'s slot of the context block. A zero address unbinds it.
     ///
-    /// This is the FALLBACK half of the call. The transpiler emits the copy inline for the
-    /// ordinary case (`InlineOp::CopyArgIndexed`), so what reaches here is a null texture, an
-    /// out-of-range unit, or a pointer outside guest memory - the cases the inline form hands
-    /// back precisely because this side defines them.
-    ///
     /// Decode a list of texture bindings into snapshotted [`crate::capture::BoundTexture`]s.
     ///
     /// Shared by the fragment and vertex stages so the two can never decode a texture
@@ -261,9 +256,8 @@ impl VitaState {
     /// it says the list is empty and cannot say why. The two candidate causes are opposite
     /// fixes - the narrowing mask in `record_draw` dropped the unit, or nothing ever wrote the
     /// context block's slot - and both were guessed at, in that order, before either was
-    /// looked at. `VITASLOP_SAMPLER_NARROW=0` (the mask arm) and `VITASLOP_NO_INLINE_TEXTURE=1`
-    /// (the inline-writer arm) each cleared their own suspect while the draw kept failing, so
-    /// the remaining question is only answerable by the BYTES.
+    /// looked at. `VITASLOP_SAMPLER_NARROW=0` cleared the mask suspect while the draw kept
+    /// failing, so the remaining question is only answerable by the BYTES.
     ///
     /// So this prints what the block actually holds at the failing draw: every non-zero slot,
     /// and the count of zero ones. A block that is entirely zero says no writer ran (or one
@@ -323,7 +317,7 @@ impl VitaState {
              landed an array with unit 0 EMPTY (so they CLEARED it); last direct bind {}. \
              This title has put a texture INTO a precomputed state {} times (a count that is \
              always complete - those setters are never inlined). \
-             {}",
+             Both writers are host-routed, so both counts are COMPLETE.",
             self.cur_frame,
             if self.last_draw_was_precomputed {
                 "sceGxmDrawPrecomputed"
@@ -348,33 +342,14 @@ impl VitaState {
                     if self.texture_writes.last_bind_context == self.gxm_context {
                         " (the SAME block this draw reads)"
                     } else {
-                        " >>> WHICH IS NOT THE BLOCK THIS DRAW READS: the inlined form writes \
-                         through the pointer the guest passes and the handler writes through the \
-                         adopted context, so the two paths are writing DIFFERENT memory"
+                        " >>> WHICH IS NOT THE BLOCK THIS DRAW READS: binds write through \
+                         the pointer the guest passes and the draw reads the adopted \
+                         context, so the two are writing DIFFERENT memory"
                     }
                 ),
                 None => "NEVER HAPPENED".to_string(),
             },
             self.texture_writes.state_texture_sets,
-            match crate::vita::texture_slot_writers_are_host_routed() {
-                (true, true) =>
-                    "Both writers are host-routed in this run, so both counts are \
-                                 COMPLETE.",
-                (true, false) =>
-                    "The direct-bind count is COMPLETE, but an INLINED \
-                                  sceGxmSetPrecomputedFragmentState replaces all sixteen slots \
-                                  without reaching the host - so a precomputed-state count of 0 \
-                                  here means UNCOUNTED, not none. Re-run with \
-                                  VITASLOP_NO_INLINE_IMPORTS=1 for both.",
-                (false, true) =>
-                    "The precomputed-state count is COMPLETE; the direct-bind count \
-                                  is a lower bound (the inlined copy form does not reach the \
-                                  host).",
-                (false, false) =>
-                    "BOTH counts are lower bounds: the inlined copy form and the \
-                                   inlined state bind each write the slots without reaching the \
-                                   host. Re-run with VITASLOP_NO_INLINE_IMPORTS=1.",
-            },
         );
     }
 

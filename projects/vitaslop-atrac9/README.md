@@ -20,7 +20,7 @@ stream's RIFF `fmt ` chunk, then decode a frame at a time into interleaved s16.
 
 ## Shape
 
-- Pure compute: no deps, no I/O. Builds identically for native and wasm.
+- Pure compute: no deps, no I/O, no platform code.
 - Errors mirror the LibAtrac9 status codes; every one means a malformed or
   unsupported bitstream. No lossy fallback - a bad frame reports, it does not
   quietly become noise.

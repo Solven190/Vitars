@@ -15,7 +15,7 @@
 //! decrypt, so those return a clear error. Compressed segments (the common
 //! `vita-make-fself -c` homebrew form) ARE handled, via the loader's own
 //! dependency-free [`inflate`](crate::inflate) - no zlib crate, so the loader
-//! stays wasm-clean.
+//! stays dependency-free.
 //!
 //! Layout facts are from the MIT `vita-toolchain` (`self.h`,
 //! `vita-make-fself.c`), not from any copyleft source.

@@ -1445,7 +1445,7 @@ mod lock_params_tests {
     use super::*;
     use crate::host_calls::{GuestCtx, SliceMemory, VFP_ARG_COUNT};
     use crate::world::DeterministicWorld;
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// The AT9 params descriptor id, as `vita::at9` matches it.
     const AT9_PLAYER_ID: u32 = 0x0101_5caa;

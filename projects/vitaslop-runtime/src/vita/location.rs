@@ -716,7 +716,7 @@ mod tests {
     use crate::host_calls::{SliceMemory, VFP_ARG_COUNT};
     use crate::world::{CtrlFrame, LocationFix, World};
     use std::sync::{Arc, Mutex};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     /// What the test world was ASKED to do, observable while `VitaState` owns it.
     #[derive(Default)]

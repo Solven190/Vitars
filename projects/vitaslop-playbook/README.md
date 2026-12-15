@@ -10,9 +10,8 @@ Lua scripts that play a title by reacting to it, and the tapes their runs record
   not on frame numbers.
 - A deterministic run records a **tape**: exact input on exact input frames, which
   replays byte for byte on the same build.
-- A real-speed (SMP) run - the browser's parallel engine - adapts to whatever
-  timing and randomness it gets. The native tools run Dynarmic's deterministic
-  baton only; `VITASLOP_SMP` there is warned about and ignored.
+- The native tools run Dynarmic's deterministic baton only; `VITASLOP_SMP`
+  is warned about and ignored.
 - Holds the engine, the Lua seam, the tape format, the tools, and the playbooks
   (`playbooks/[best-effort/]<TITLE_ID>/*.lua`, see Tiers and Titles).
 - **This crate is the ONLY place a specific game is named** - its playbooks, this README's
@@ -65,7 +64,7 @@ The title id each playbook directory is named by, and the game it is. The test
 - A frame-numbered input script needs frame N to be the same every run: one-baton on the
   guest clock only, never real speed.
 - They break across builds whenever a CPU-side change shifts guest timing.
-- A playbook that waits on the game works in both modes and survives timing shifts.
+- A playbook that waits on the game survives timing shifts.
 
 ## Running one
 
@@ -85,24 +84,13 @@ vitaslop --game <extracted dir> --headless <out> --tape <out>/playbook.tape
 
 - Exit code is non-zero on failure (timeout, failed `check`, Lua error).
 
-Browser, through the worker-mode harness (`vitaslop-web/e2e`); writes the same files
-into `SHOT_DIR` and ends when the playbook does. It serves the PLAYBOOK BUILD - the shipped
-bundles leave this engine out (`vitaslop-web/playbook-build.mjs`) - so build it first:
-
-```
-node build.mjs --playbook
-WORKER=1 HEADLESS=1 PLAYBOOK=<path>/<TITLE_ID>/<name>.lua GAME_DIR=<extracted dir> \
-  MAX_FRAMES=<cap> TARGET_FRAME=<cap> KNOBS='{"VITASLOP_SMP":"1"}' node e2e/game-boot.mjs
-```
-
 ### Modes
 
 - `--headless` is one-baton on the guest clock: **deterministic**. Playbook and tape
   runs also force `VITASLOP_AUDIO_WALL=0` (wall-paced audio is a wall-clock input).
-- `VITASLOP_SMP=1` is **real speed** in the browser, and the browser page always
-  is. The native desktop and tools have no parallel engine to switch to.
-- The tape header records the mode. Byte comparisons are for deterministic runs;
-  real-speed runs are judged on reaching each phase in time, and per-phase speed.
+- `VITASLOP_SMP=1` asks for a parallel engine that does not exist here; it is
+  warned about and ignored, and the run stays deterministic.
+- The tape header records the mode. Byte comparisons are for deterministic runs.
 - **Every frame is rendered** during a playbook run, so shots are faithful (a target
   painted once and sampled for a thousand frames is only right if that frame was
   rendered). `VITASLOP_HEADLESS_SHOT_EVERY` adds a shot cadence on top.
@@ -121,15 +109,15 @@ vitaslop --game <dir> --headless <out> --discover [--playbook <p.lua>]
   `VITASLOP_MEM_DUMP_AT=<f>,<f>,...` dumps guest memory at each frame; dump twice per screen
   (or across a value's change) and keep the cells constant within a screen and distinct
   across screens.
-- **Prefer a cue in the image's own data.** A heap address can move between runs, and under
-  SMP it has been seen holding garbage; check every memory cue at real speed.
+- **Prefer a cue in the image's own data.** A heap address can move between runs;
+  check every memory cue against the run you mean to drive.
 - **A screen with no call and no cell is answered by repetition**: press its button until the
   NEXT screen's cue happens. Fixed waits are the last resort; say so in a comment when used.
 - **A HUD element with no cell is read off the screen**: `cue.pixels` / `cue.locate` look at the
   presented frame in 960x544 panel coordinates. Measure boxes on shots taken every frame
   (`VITASLOP_HEADLESS_SHOT_FROM/_TO`, `EVERY=1`). Press when a moving marker ENTERS a box short
-  of its target: desktop headless reads the frame it just rendered, the browser a frame or two
-  later. `grep -l cue.pixels playbooks/` finds one driving a shot gauge.
+  of its target: desktop headless reads the frame it just rendered.
+  `grep -l cue.pixels playbooks/` finds one driving a shot gauge.
 
 ## The tools
 
@@ -196,7 +184,7 @@ end)
 - Call cues count from every guest thread, lock-free.
 - Memory and conditions are sampled once per input frame.
 - Pixel cues hold the newest frame the host reported. Declaring one makes every frame of the run
-  rendered and read back (desktop: the frame it already renders; browser: a copy per present).
+  rendered and read back (the frame desktop headless already renders).
 - A cue name that never matched a call is a `WARN` in the report.
 - **A loop that presses while it waits must wait on a CONDITION.** `wait(c)` on a call
   cue fires on the next call after the wait begins, so in
@@ -271,12 +259,7 @@ end 2210 f4120
   into a JSON request yielded from the playbook's coroutine; the engine replies in JSON.
   - A Lua backend is two functions: run a chunk, call a global with a string
     ([`src/vm.rs`](src/vm.rs)). That keeps the implementation swappable.
-  - Native: `mlua` with PUC-Rio Lua 5.4 from source. Browser: wasmoon, the same C Lua
-    5.4 compiled to wasm.
-- **Where the playbook resumes.**
-  - Native: inside the tick. A request finishing on input frame N has its successor's
-    input on frame N, in every mode.
-  - Browser: the VM lives in JS on the run worker, which a guest worker's tick cannot
-    call, so it resumes once per present and a successor lands on the next input frame.
-    The browser is real-speed only, so nothing exact is lost.
+  - `mlua` with PUC-Rio Lua 5.4 from source.
+- **Where the playbook resumes.** Inside the tick. A request finishing on input
+  frame N has its successor's input on frame N, in every mode.
 

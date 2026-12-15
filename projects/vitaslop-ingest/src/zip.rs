@@ -1,13 +1,13 @@
-//! A minimal, wasm-safe ZIP reader for the NoNpDrm app zip.
+//! A minimal ZIP reader for the NoNpDrm app zip.
 //!
 //! The user's primary ROM input is a `.zip` of the raw app dump. Rather than
 //! pull the full `zip` crate (heavier, and its codec stack is more than we need),
 //! this reads the central directory and inflates entries itself - Stored (0) and
 //! Deflate (8), which is everything a normal archiver emits. Raw DEFLATE is
-//! handled by `miniz_oxide`; both are pure Rust and build for wasm.
+//! handled by `miniz_oxide`; both are pure Rust.
 //!
-//! The whole archive is taken as a byte slice, so the same code serves a native
-//! `std::fs::read` and browser bytes handed in from JS. Entries are decompressed
+//! The whole archive is taken as a byte slice, so the same code serves every
+//! host that can hand over the bytes. Entries are decompressed
 //! into a [`MemVfs`](super::vfs::MemVfs).
 
 use super::vfs::{MemVfs, Vfs};
@@ -117,7 +117,7 @@ pub(crate) fn find_eocd(bytes: &[u8]) -> Option<usize> {
 ///
 /// # Why this crate writes its own
 /// The reader above already exists for the ROM path, so the format is understood here and
-/// the alternative is a whole archiver crate in a wasm binary that ships to a phone. What
+/// the alternative is a whole archiver crate in a binary that ships to a phone. What
 /// is emitted is a plain, single-disk archive with Stored and Deflate entries and no
 /// extensions - the subset every archiver on every platform reads, which is the point: a
 /// game-data export is a file the USER handles, so it has to open in Explorer, in Finder,
@@ -125,8 +125,8 @@ pub(crate) fn find_eocd(bytes: &[u8]) -> Option<usize> {
 ///
 /// # STORED, not deflated, and that was MEASURED rather than assumed
 /// Every entry is written uncompressed. Linking miniz_oxide's COMPRESSOR - the reader only
-/// ever needed its inflate half - cost **113 KB of the shipped wasm (5,667,665 ->
-/// 5,783,872 bytes, +2.0%)**, which every user downloads on every cold load, and the
+/// ever needed its inflate half - cost **113 KB of shipped binary** for a
+/// compressor nothing else uses, and the
 /// deflate itself runs on the frame that exports the save, where tens of milliseconds are
 /// a visible hitch. What it would have bought is a smaller copy of a file that is
 /// kilobytes to a few megabytes and is transferred by hand, occasionally. That is the

@@ -2,7 +2,7 @@
 //!
 //! `gxmconf.velf` (clean-room, MIT vita-headers, placeholder shaders) drives libgxm through one
 //! offscreen SCENE PER FEATURE, each drawing axis-aligned NDC quads chosen so that what should
-//! appear is a statement about a RECTANGLE. We run it through the loader + transpiler + host NID
+//! appear is a statement about a RECTANGLE. We run it through the loader + Dynarmic + host NID
 //! layer, then render each captured scene and assert that rectangle.
 //!
 //! # What this checks that nothing else does

@@ -24,11 +24,11 @@ vitaslop-loader = { path = "../vitaslop-loader" }
 # ROM ingestion (container decrypt, rePatch, zip/vfs) for the library and retail boot.
 vitaslop-ingest = { path = "../vitaslop-ingest" }
 vitaslop-runtime = { path = "../vitaslop-runtime" }
-# The settings schema, input maps and title record shared with the browser front end.
+# The settings schema, input maps and title record.
 vitaslop-frontend = { path = "../vitaslop-frontend" }
 # The shared cube pipeline (WGSL + per-draw encoding). The `gpu` feature pulls the
-# wgpu-backed CubeRenderer this window presents through, the same one the browser
-# canvas and the native headless oracle use.
+# wgpu-backed CubeRenderer this window presents through, the same one the native
+# headless oracle uses.
 vitaslop-platform = { path = "../vitaslop-platform", features = ["video", "aac"] }
 vitaslop-gpu = { path = "../vitaslop-gpu" }
 # Installs the fmt/EnvFilter subscriber so the runtime's `tracing` diagnostics
@@ -66,6 +66,3 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Securit
 # taskbar, the title bar). Needs the SDK's rc.exe, which the msvc toolchain brings.
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
-
-[build-dependencies]
-# build.rs embeds the built web bundle so `vitaslop-desktop serve` can host it.

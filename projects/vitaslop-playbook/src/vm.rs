@@ -8,9 +8,8 @@
 //! the user expects to swap implementations, and a seam this narrow is one a new VM can fill
 //! in an afternoon.
 //!
-//! Backends: [`crate::lua_mlua`] (native, PUC-Rio C Lua 5.4 through `mlua`) and the browser's
-//! wasmoon backend in `vitaslop-web` (the same C Lua 5.4 compiled to wasm). Both run the
-//! reference implementation, so a playbook means the same thing in both engines.
+//! Backend: [`crate::lua_mlua`] (PUC-Rio C Lua 5.4 through `mlua`), the
+//! reference implementation.
 
 /// One Lua state. See the module docs for why this is all a backend implements.
 pub trait LuaVm: Send {
@@ -51,7 +50,7 @@ pub fn resume(vm: &mut dyn LuaVm, reply: &str) -> Result<String, String> {
 
 /// The load call takes two arguments where every other call takes one. Rather than widen the
 /// trait for it, the name and the source are passed as one string the prelude splits at its
-/// FIRST newline. Not a NUL: a backend may hand the string to C as a C string (wasmoon does).
+/// FIRST newline. Not a NUL: a backend may hand the string to C as a C string.
 trait LoadCall {
     fn call_load(&mut self, source: &str, name: &str) -> Result<String, String>;
 }

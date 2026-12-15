@@ -18,8 +18,8 @@ use std::collections::HashSet;
 
 use vitaslop_native::{RunReport, ThreadSpawn, ThreadedScheduler};
 use vitaslop_runtime::{GuestCall, GuestMemory, ImportDispatch, SvcOutcome, VFP_ARG_COUNT};
-use vitaslop_transpiler::Extern;
-use vitaslop_transpiler::abi::REG_COUNT;
+use vitaslop_loader::Extern;
+use vitaslop_runtime::REG_COUNT;
 
 const BASE: u32 = 0x1_0000;
 const MEM_BYTES: u32 = 0x10_0000;

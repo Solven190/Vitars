@@ -197,7 +197,7 @@ pub(in crate::vita) fn appmgr_load_exec_underscore(
 mod network_dialog_tests {
     use super::*;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     #[test]
     fn underscore_network_dialog_state_requires_null_opt_param() {
@@ -244,7 +244,7 @@ mod network_dialog_tests {
 mod load_exec_tests {
     use super::*;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use vitaslop_transpiler::abi::REG_COUNT;
+    use crate::REG_COUNT;
 
     #[test]
     fn underscore_load_exec_requires_null_opt_param_and_opt() {

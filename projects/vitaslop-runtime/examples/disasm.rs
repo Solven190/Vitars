@@ -4,8 +4,8 @@
 //!
 //! Recovering an undocumented library means reading its call sites, and reading a call site
 //! means seeing the instructions around it: which registers are set up, what the return
-//! value is compared against, which struct offsets the result is stored into. The transpiler
-//! decodes all of this already - this just prints it.
+//! value is compared against, which struct offsets the result is stored into. This just
+//! prints the decoded instructions.
 
 use yaxpeax_arch::{Decoder, U8Reader};
 use yaxpeax_arm::armv7::InstDecoder;

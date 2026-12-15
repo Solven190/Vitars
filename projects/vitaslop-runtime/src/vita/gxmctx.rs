@@ -8,23 +8,17 @@
 //!
 //!   1. It is not faithful. Two contexts share one host struct, and any handler that has
 //!      only the context pointer cannot tell them apart.
-//!   2. **A setter whose answer lives in host state cannot be inlined.** A `sceGxmSet*`
-//!      that writes guest memory is one wasm store; one that writes a host field is a full
-//!      boundary crossing. That is the entire cost of these calls - the handlers are three
-//!      instructions - and on a phone the crossing is 36% of host-call time against a
-//!      desktop where it barely registers. Measured on a retail title at 248 calls per frame
-//!      EACH, the scalar setters below are the largest single block of host calls left in
-//!      steady gameplay.
-//!
-//! This is the same move that took `sceGxmTextureGetLodBias` from 185,606 calls to zero:
-//! put the state where the hardware puts it, and inlining follows.
+//!   2. **A setter whose answer lives in host state splits the state.** A `sceGxmSet*`
+//!      that writes guest memory is one store into the block the draw reads back; one that
+//!      writes a host field is a second home the draw must reconcile. Measured on a retail
+//!      title at 248 calls per frame EACH, the scalar setters below are the largest single
+//!      block of host calls in steady gameplay, so their cost is the crossing itself.
 //!
 //! # Layout
 //! Word offsets from the context pointer, in the order the fields appear in
 //! [`crate::capture::RenderState`] plus the two bound program handles and the vertex
-//! streams. The numbers are load-bearing in two places at once - the handlers here and the
-//! `InlineOp::StoreArg { offset }` forms in [`super::gxm::inline_op`] - so
-//! [`layout_is_closed`] holds them together and every offset has exactly one definition.
+//! streams. Every offset has exactly one definition here, and [`layout_is_closed`] holds
+//! the layout closed.
 //!
 //! The block is 208 bytes against the `SCE_GXM_MINIMUM_CONTEXT_HOST_MEM_SIZE` of 2048 that
 //! the guest is required to supply, so it always fits; [`init`] checks rather than assumes,
@@ -35,20 +29,17 @@
 //!   `sceGxmSetFragmentTexture` (see `vitaslop-texture-binding-by-value`), so a binding is a
 //!   snapshot, not a pointer. Storing the pointer and reading it at draw time would be a
 //!   different program - one where a texture the guest re-initialised between bind and draw
-//!   renders with its NEW contents. That is a faithfulness regression, not a speedup, so
-//!   those 259 calls a frame stay on the host until an inline form can copy 16 words.
+//!   renders with its NEW contents. That is a faithfulness regression, not a speedup.
 //! - **The multi-argument setters' arguments beyond the first** are written here by their
-//!   handlers like everything else; they simply cannot be INLINED, because a store form
-//!   writes one word. `sceGxmSetViewport` takes six.
+//!   handlers like everything else. `sceGxmSetViewport` takes six.
 
 use crate::host_calls::GuestCtx;
 
 /// Byte offset of each field from the context pointer.
 ///
-/// One definition, read by the handlers in [`super::gxm`] and by the inline forms that
-/// replace them. A constant here that disagrees with an `InlineOp::StoreArg` offset there
-/// is a wrong answer with no symptom - the guest's draw would read the field next door -
-/// which is why [`layout_is_closed`] asserts the two agree rather than trusting them to.
+/// One definition, read by the handlers in [`super::gxm`]. A wrong offset here is a wrong
+/// answer with no symptom - the guest's draw would read the field next door - which is why
+/// [`layout_is_closed`] asserts the layout rather than trusting it.
 pub mod off {
     /// Identity stamp, so a pointer that never came from `sceGxmCreateContext` is caught
     /// instead of read as state. See [`super::MAGIC`].
@@ -316,8 +307,7 @@ pub fn is_context(ctx: &GuestCtx, context: u32) -> bool {
     context != 0 && ctx.read_u32(context.wrapping_add(off::MAGIC)) == MAGIC
 }
 
-/// Write one word of the block. The single spelling every scalar setter uses, and the exact
-/// thing `InlineOp::StoreArg { offset }` emits.
+/// Write one word of the block. The single spelling every scalar setter uses.
 pub fn set(ctx: &mut GuestCtx, context: u32, offset: u32, value: u32) {
     ctx.write_u32(context.wrapping_add(offset), value);
 }
@@ -421,10 +411,8 @@ pub fn set_fragment_uniform_buffer(ctx: &mut GuestCtx, context: u32, index: u32,
 
 /// One fragment sampler binding, as the block holds it.
 ///
-/// The same shape the inline `sceGxmSetFragmentTexture` writes, which is the point: the
-/// handler and the emitted code produce identical bytes, so a draw cannot tell which path
-/// bound a texture. [`super::gxm::inline_op`]'s copy form and [`set_texture_binding`] are
-/// held together by `the_texture_binding_layout_is_closed`.
+/// The shape [`set_texture_binding`] writes and the draw reads; the slot layout is held
+/// by `the_texture_binding_layout_is_closed`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct TexBinding {
     /// The guest `SceGxmTexture *` this came from. IDENTITY ONLY - never re-read for
@@ -444,8 +432,7 @@ fn texture_at(unit: u32) -> u32 {
 
 /// Bind `b` to sampler `unit`. A unit beyond [`MAX_TEXTURE_UNITS`] is not something GXM can
 /// produce, so it is reported rather than folded into a neighbouring slot - the same
-/// treatment [`set_stream`] gives an out-of-range stream, and the same case the inline form
-/// hands back to this handler.
+/// treatment [`set_stream`] gives an out-of-range stream.
 pub fn set_texture_binding(ctx: &mut GuestCtx, context: u32, unit: u32, b: TexBinding) {
     if unit as usize >= MAX_TEXTURE_UNITS {
         tracing::warn!(
@@ -923,9 +910,8 @@ impl<'a> Block<'a> {
             front_stencil_op_depth_fail: r(off::FRONT_STENCIL_OP_DEPTH_FAIL),
             front_stencil_op_depth_pass: r(off::FRONT_STENCIL_OP_DEPTH_PASS),
             // The stencil masks are `unsigned char` in the GXM prototype. The setters store
-            // their argument words AS PASSED - that is what lets them lower to a plain argument
-            // run (`InlineOp::StoreArgRun`) that writes exactly what the handler writes - so the
-            // byte narrowing lives HERE, on the one path every consumer reads through.
+            // their argument words AS PASSED, so the byte narrowing lives HERE, on the one
+            // path every consumer reads through.
             front_stencil_compare_mask: r(off::FRONT_STENCIL_COMPARE_MASK) & 0xff,
             front_stencil_write_mask: r(off::FRONT_STENCIL_WRITE_MASK) & 0xff,
             back_stencil_func: r(off::BACK_STENCIL_FUNC),
@@ -1094,75 +1080,24 @@ mod tests {
         assert_eq!(last + 4, BYTES, "BYTES must end just past {name}");
     }
 
-    /// The inlined `sceGxmSetFragmentTexture` and [`set_texture_binding`] must describe the
-    /// SAME slot.
-    ///
-    /// They are two implementations of one write - the transpiler emits one into guest code,
-    /// the handler performs the other - and after this change the handler runs for a handful
-    /// of binds a run while the emitted code runs 1,275 times a frame. A disagreement about
-    /// the stride or the word count would therefore be invisible in every ordinary bind and
-    /// show up only on the rare fallback, as a texture appearing on the wrong sampler unit
-    /// thousands of frames from the cause.
+    /// A texture slot is exactly its source address, its control words and its
+    /// provenance flag, with nothing left over - the shape both the bind handler
+    /// writes and the draw reads.
     #[test]
     fn the_texture_binding_layout_is_closed() {
-        let op = crate::vita::gxm::inline_op(crate::nid::gxm::SET_FRAGMENT_TEXTURE)
-            .expect("sceGxmSetFragmentTexture has an inline form");
-        let vitaslop_transpiler::InlineOp::CopyArgIndexed {
-            offset,
-            stride,
-            count,
-            words,
-        } = op
-        else {
-            panic!("sceGxmSetFragmentTexture must lower to a copy form, got {op:?}");
-        };
         assert_eq!(
-            offset,
-            off::TEXTURES,
-            "the emitted copy writes the texture array"
-        );
-        assert_eq!(
-            stride, TEXTURE_STRIDE,
-            "one slot per sampler unit, same size both sides"
-        );
-        assert_eq!(
-            count, MAX_TEXTURE_UNITS as u32,
-            "the same unit bound both sides"
-        );
-        assert_eq!(
-            words, TEXTURE_CONTROL_WORDS,
-            "the same control words copied both sides"
-        );
-        // ...and the slot the emitted code writes must be exactly the slot the reader reads:
-        // addr, then `words` control words, then the provenance flag, with nothing left over.
-        assert_eq!(
-            stride,
-            4 + words * 4 + 4,
+            TEXTURE_STRIDE,
+            4 + TEXTURE_CONTROL_WORDS * 4 + 4,
             "a slot is the source address, the control words and the provenance flag"
         );
     }
 
-    /// The emitted `sceGxmReserve*DefaultUniformBuffer` and the handler behind it must
-    /// describe the SAME ring, the SAME record and the SAME program handle.
-    ///
-    /// Two implementations of one bump: the transpiler emits one into guest code and it runs
-    /// hundreds of times a frame; the handler runs a handful of times a run (a context with
-    /// no ring yet, a scene that overran it). A disagreement about any offset would therefore
-    /// be invisible in every ordinary reserve and show up only on the rare fallback, as one
-    /// draw's uniforms appearing on another - which reads as a shader bug thousands of frames
-    /// from the cause.
-    ///
-    /// The record shape is the half the emitter ASSUMES rather than reads: it writes the
-    /// buffer, the size and the header at `record + 0 / 4 / 8`. So that is asserted here
-    /// rather than trusted.
+    /// The uniform reserve record shape the handler writes and the draw reads:
+    /// buffer, size and header at `record + 0 / 4 / 8`, and an alignment the
+    /// ring bump can mask with.
     #[test]
     fn the_uniform_reserve_layout_is_closed() {
-        use crate::vita::gxmprog;
-        assert_eq!(
-            uniform_record::BUF,
-            0,
-            "the emitter writes the buffer at record + 0"
-        );
+        assert_eq!(uniform_record::BUF, 0, "the buffer is at record + 0");
         assert_eq!(uniform_record::SIZE, 4, "...the size at record + 4");
         assert_eq!(uniform_record::HEADER, 8, "...and the header at record + 8");
         assert_eq!(
@@ -1172,56 +1107,14 @@ mod tests {
         );
         assert!(
             UNIFORM_ALIGN.is_power_of_two(),
-            "the emitted mask is `!(align - 1)`"
+            "the ring bump masks with `!(align - 1)`"
         );
         assert_eq!(
             UNIFORM_MIN_ALLOC % UNIFORM_ALIGN,
             0,
             "the floor is a whole number of alignments, so the smallest reserve still \
-             leaves the cursor aligned and the emitted `align` is a no-op rather than a \
-             silent second bump"
+             leaves the cursor aligned"
         );
-        for (nid, record, program) in [
-            (
-                crate::nid::gxm::RESERVE_VERTEX_DEFAULT_UNIFORM_BUFFER,
-                off::VERTEX_UNIFORM,
-                off::VERTEX_PROGRAM,
-            ),
-            (
-                crate::nid::gxm::RESERVE_FRAGMENT_DEFAULT_UNIFORM_BUFFER,
-                off::FRAGMENT_UNIFORM,
-                off::FRAGMENT_PROGRAM,
-            ),
-        ] {
-            let op = crate::vita::gxm::inline_op(nid).expect("the reserve has an inline form");
-            let vitaslop_transpiler::InlineOp::ReserveUniformBuffer { layout: l } = op else {
-                panic!("a reserve must lower to a ring-bump form, got {op:?}");
-            };
-            assert_eq!(l.record, record, "each stage records into its OWN slot");
-            assert_eq!(l.ctx_program, program, "...and reads its OWN bound program");
-            assert_eq!((l.ctx_magic_at, l.ctx_magic), (off::MAGIC, MAGIC));
-            assert_eq!(
-                (l.prog_magic_at, l.prog_magic),
-                (gxmprog::off::MAGIC, gxmprog::MAGIC)
-            );
-            assert_eq!(l.ctx_ring_base, off::UNIFORM_RING_BASE);
-            assert_eq!(l.ctx_ring_end, off::UNIFORM_RING_END);
-            assert_eq!(l.ctx_ring_cursor, off::UNIFORM_RING_CURSOR);
-            assert_eq!(l.prog_size, gxmprog::off::UNIFORM_SIZE);
-            assert_eq!(l.prog_alloc, gxmprog::off::UNIFORM_ALLOC);
-            assert_eq!(l.prog_header, gxmprog::off::HEADER);
-            assert_eq!(l.align, UNIFORM_ALIGN);
-            // Every word the emitted code reaches must be inside the block it is bounded
-            // against, or the guard admits a pointer whose last access lands outside it.
-            assert!(
-                l.ctx_top() + 4 <= BYTES,
-                "the form stays inside the context block"
-            );
-            assert!(
-                l.prog_top() + 4 <= gxmprog::BYTES,
-                "...and inside the program handle block"
-            );
-        }
     }
 
     /// The block fits in the smallest `hostMem` a conforming title can supply. If it ever
@@ -1239,7 +1132,7 @@ mod tests {
 
     fn with_ctx<R>(f: impl FnOnce(&mut GuestCtx) -> R) -> R {
         use crate::{SliceMemory, VFP_ARG_COUNT};
-        use vitaslop_transpiler::abi::REG_COUNT;
+        use crate::REG_COUNT;
         let mut regs = [0u32; REG_COUNT];
         let mut vfp = [0u32; VFP_ARG_COUNT];
         let mut bytes = vec![0u8; 4096];
@@ -1264,7 +1157,7 @@ mod tests {
     #[test]
     fn both_sampler_block_readers_return_the_same_bindings() {
         use crate::{GuestMemory, SliceMemory, VFP_ARG_COUNT};
-        use vitaslop_transpiler::abi::REG_COUNT;
+        use crate::REG_COUNT;
 
         /// A backing that refuses to lend, which is the browser's shape. Everything else
         /// delegates, so the ONLY difference between the two arms is the `borrow`.
@@ -1370,7 +1263,7 @@ mod tests {
     #[test]
     fn load_and_streams_agree_across_the_borrow_and_copy_paths() {
         use crate::{GuestMemory, SliceMemory, VFP_ARG_COUNT};
-        use vitaslop_transpiler::abi::REG_COUNT;
+        use crate::REG_COUNT;
 
         struct NoBorrow<'a>(SliceMemory<'a>, std::cell::Cell<usize>);
         impl GuestMemory for NoBorrow<'_> {

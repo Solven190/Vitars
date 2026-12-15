@@ -1,9 +1,7 @@
-//! The engine-agnostic ARM conformance runner. It runs the generic corpus
-//! (`vitaslop-conformance-suite-arm`) against anything that implements [`Engine`],
-//! comparing each case to its golden. The native test below drives it over
-//! Dynarmic; the browser (WebAssembly) runner in `vitaslop-web` still drives
-//! the same code over the same embedded corpus until the browser deletion
-//! stage, so a green run on both proves the two engines agree on the corpus.
+//! The ARM conformance runner. It runs the generic corpus
+//! (`vitaslop-conformance-suite-arm`) against anything that implements
+//! [`Engine`], comparing each case to its golden. The native test below
+//! drives it over Dynarmic.
 //!
 //! The corpus uses the Linux ARM EABI as its host I/O convention (so a case runs
 //! identically under qemu, the golden oracle, and our engine). That convention
@@ -11,8 +9,7 @@
 //! wiring - the engines stay free of any syscall convention.
 
 use vitaslop_conformance_suite_arm::{Case, Expected, Mode};
-use vitaslop_runtime::{Flags, GuestMemory, SvcDispatch, SvcOutcome};
-use vitaslop_transpiler::abi;
+use vitaslop_runtime::{Flags, GuestMemory, REG_COUNT, SvcDispatch, SvcOutcome};
 
 /// Address every arm case's image loads at (see the suite README).
 pub const BASE: u32 = 0x10000;
@@ -25,8 +22,8 @@ pub const SYS_EXIT: u32 = 1;
 pub const SYS_WRITE: u32 = 4;
 pub const SYS_EXIT_GROUP: u32 = 248;
 
-/// `svc` numbers (guest r7) that never return. Kept for the browser
-/// engine's decode; Dynarmic needs no such hint.
+/// `svc` numbers (guest r7) that never return. Dynarmic needs no such
+/// hint; kept for the callers that spell it.
 pub const NORETURN_SVC: &[u32] = &[SYS_EXIT, SYS_EXIT_GROUP];
 
 /// The corpus's Linux-EABI host convention as pure logic over guest state:
@@ -34,7 +31,7 @@ pub const NORETURN_SVC: &[u32] = &[SYS_EXIT, SYS_EXIT_GROUP];
 /// (r7 = 1 / 248) halt. The `write` fd (r0) is ignored - all writes are captured
 /// output. Shared by every engine's host wiring so the convention is defined once.
 pub fn linux_svc(
-    regs: &[u32; abi::REG_COUNT],
+    regs: &[u32; REG_COUNT],
     mem: &dyn GuestMemory,
     base: u32,
     out: &mut Vec<u8>,
@@ -57,9 +54,9 @@ pub fn linux_svc(
     }
 }
 
-/// A stateful [`SvcDispatch`] implementing [`linux_svc`] and accumulating program
-/// output. An engine that routes `env.svc` through a dispatcher (the browser
-/// `WebVm`) wires one of these; read `output` back after the run.
+/// A stateful [`SvcDispatch`] implementing [`linux_svc`] and accumulating
+/// program output. An engine that routes `env.svc` through a dispatcher
+/// wires one of these; read `output` back after the run.
 #[derive(Default)]
 pub struct LinuxSvc {
     pub output: Vec<u8>,
@@ -69,7 +66,7 @@ impl SvcDispatch for LinuxSvc {
     fn svc(
         &mut self,
         _imm: u32,
-        regs: &mut [u32; abi::REG_COUNT],
+        regs: &mut [u32; REG_COUNT],
         mem: &mut dyn GuestMemory,
         base: u32,
     ) -> SvcOutcome {
@@ -80,7 +77,7 @@ impl SvcDispatch for LinuxSvc {
 /// The final observable state of a case run: the captured register file, NZCV,
 /// and program output.
 pub struct CaseRun {
-    pub regs: [u32; abi::REG_COUNT],
+    pub regs: [u32; REG_COUNT],
     pub flags: Flags,
     pub output: Vec<u8>,
 }
@@ -88,8 +85,8 @@ pub struct CaseRun {
 /// An engine that can run one conformance case: run `bin` (loaded at
 /// [`BASE`], entry [`BASE`], Thumb per `thumb`) over [`MEM_BYTES`] of guest
 /// memory, seed `in_regs`, service the Linux-EABI `svc` convention ([`linux_svc`]),
-/// run to halt, and report the final state. The two implementations are the native
-/// Dynarmic `Vm` (test below) and the browser `WebVm` (in `vitaslop-web`).
+/// run to halt, and report the final state. The implementation is the
+/// native Dynarmic `Vm` (test below).
 pub trait Engine {
     fn run_case(
         &mut self,
@@ -109,7 +106,7 @@ pub struct Outcome {
 
 /// Run every case through `engine`, comparing each to its golden. Never panics: a
 /// run error or a mismatch becomes a `pass = false` outcome with a message, so a
-/// caller (native test or browser runner) can report the full set.
+/// caller can report the full set.
 pub fn run_all<E: Engine>(engine: &mut E, cases: &[Case]) -> Vec<Outcome> {
     cases
         .iter()
@@ -178,7 +175,7 @@ mod tests {
     /// as a `GuestMemory` and delegate to the shared [`linux_svc`] convention.
     fn native_svc(
         _selector: u32,
-        regs: &mut [u32; abi::REG_COUNT],
+        regs: &mut [u32; REG_COUNT],
         mem: &mut [u8],
         base: u32,
         out: &mut Vec<u8>,
@@ -212,8 +209,8 @@ mod tests {
         }
     }
 
-    /// Run the whole embedded corpus through the native engine and diff each case
-    /// against its golden. The browser runs the identical corpus through `WebVm`.
+    /// Run the whole embedded corpus through the native engine and diff each
+    /// case against its golden.
     #[test]
     fn run_cases() {
         let cases = suite::embedded_cases().expect("load arm corpus");

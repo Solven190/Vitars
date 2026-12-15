@@ -1,5 +1,5 @@
-//! The on-screen controls over the game - the browser's `web/touchpad.js` in its landscape
-//! "overlay" placement: L and R at the top corners, the d-pad and left stick at the left, the
+//! The on-screen controls over the game, in landscape "overlay" placement:
+//! L and R at the top corners, the d-pad and left stick at the left, the
 //! faces and right stick at the right, Select and Start at the bottom middle.
 //!
 //! On a desktop there is no touch screen, so the mouse plays the finger: a press on a button
@@ -16,7 +16,7 @@ use vitaslop_runtime::CtrlFrame;
 
 use super::ACCENT;
 
-/// The browser's stick dead zone for a finger (`STICK_DEADZONE` in `touchpad.js`).
+/// The stick dead zone for a finger.
 const STICK_DEADZONE: f32 = 0.14;
 
 /// What the mouse is holding, from its press to its release.

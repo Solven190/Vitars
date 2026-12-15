@@ -121,21 +121,10 @@ pub fn boot_retail_exec_content(
         .iter()
         .map(|m| loader::load(&m.elf).map_err(|e| format!("load module: {e:?}")))
         .collect::<Result<_, _>>()?;
-    // This run stands up the THREADED scheduler, so the host mirror block exists and is
-    // refreshed at its resume point - which is what lets the RTC tick be read inline.
-    // See `vitaslop_runtime::vita::set_preemptive_linking`.
-    vitaslop_runtime::vita::set_preemptive_linking(true);
-    // Parallel guest threads (`VITASLOP_SMP`) refuse the inline forms that assume one
-    // thread runs at a time; the link and the scheduler must agree. See `crate::smp`.
+    // Parallel guest threads (`VITASLOP_SMP`) are warned about and ignored:
+    // Dynarmic runs the deterministic baton. See `crate::smp`.
     let smp = crate::smp::enabled();
-    vitaslop_runtime::vita::set_smp_linking(smp);
-    let linked = link(modules);
-    // Reset at once: the flag is process-wide and read only by `link`, so left set it would
-    // make a later link in this process (a test, a second title) inline a clock read its
-    // scheduler does not refresh.
-    vitaslop_runtime::vita::set_preemptive_linking(false);
-    vitaslop_runtime::vita::set_smp_linking(false);
-    let linked = linked.map_err(|e| format!("link: {e:?}"))?;
+    let linked = link(modules).map_err(|e| format!("link: {e:?}"))?;
     let mut env = VitaEnv::new(linked.imports.clone(), linked.base, linked.mem_bytes, world);
     // >>> EVERY NATIVE TOOL DECODES VIDEO, because the one that did not could not SEE the
     // movie path at all.
