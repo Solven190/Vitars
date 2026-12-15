@@ -450,6 +450,10 @@ pub mod sysmem {
     /// SceDebugLed's user-mode export, declared in the same module as the kernel's
     /// `ksceKernelSetGPO` and sharing its NID.
     pub const SET_GPO: u32 = 0x78E7_02D3;
+    /// SceDebugLed's invoke pair: call a debug LED handler if one is registered.
+    /// Registration is a driver-only export, so none can be registered here.
+    pub const DEBUG_LED_INVOKE_HANDLE0: u32 = 0x2B6E_ABAD;
+    pub const DEBUG_LED_INVOKE_HANDLE1: u32 = 0x0E6B_9890;
     /// Resolve an address back to the memory block that contains it.
     pub const FIND_MEM_BLOCK_BY_ADDR: u32 = 0xA33B_99D1;
     /// ...and describe that block (base, size, cacheability, access, type).
@@ -4404,6 +4408,8 @@ pub fn name(func_nid: u32) -> &'static str {
 
         // --- kernel core -----------------------------------------------------
         s::SET_GPO => "sceKernelSetGPO",
+        s::DEBUG_LED_INVOKE_HANDLE0 => "sceDebugLedInvokeHandle0",
+        s::DEBUG_LED_INVOKE_HANDLE1 => "sceDebugLedInvokeHandle1",
         lk::GET_THREAD_INFO => "sceKernelGetThreadInfo",
         lk::GET_SEMA_INFO => "sceKernelGetSemaInfo",
         lk::GET_MUTEX_INFO => "sceKernelGetMutexInfo",

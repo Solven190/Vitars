@@ -2267,6 +2267,9 @@ fn dispatch_inner(
         sm_nid::GET_MEM_BLOCK_BASE => cont!(sysmem::get_mem_block_base(ctx, st)),
         sm_nid::FREE_MEM_BLOCK => cont!(sysmem::free_mem_block(ctx, st)),
         sm_nid::SET_GPO => cont!(sysmem::set_gpo(ctx, st)),
+        sm_nid::DEBUG_LED_INVOKE_HANDLE0 | sm_nid::DEBUG_LED_INVOKE_HANDLE1 => {
+            cont!(sysmem::debug_led_invoke(ctx, st))
+        }
         sm_nid::FIND_MEM_BLOCK_BY_ADDR => cont!(sysmem::find_mem_block_by_addr(ctx, st)),
         sm_nid::GET_MEM_BLOCK_INFO_BY_ADDR => cont!(sysmem::get_mem_block_info_by_addr(ctx, st)),
         sm_nid::GET_MEM_BLOCK_INFO_BY_RANGE => cont!(sysmem::get_mem_block_info_by_range(ctx, st)),

@@ -230,6 +230,18 @@ pub(super) fn set_gpo(ctx: &mut GuestCtx, st: &mut VitaState, gpo: u32) {
     st.gpo = gpo;
 }
 
+/// void sceDebugLedInvokeHandle0(int arg0, int arg1, int arg2, int arg3)
+/// void sceDebugLedInvokeHandle1(int arg0, int arg1, int arg2, int arg3)
+///
+/// Call a debug LED handler if one is registered. Registering one is a
+/// driver-only export (`ksceDebugLedRegisterHandle0`/`1`), so no handler can
+/// be registered in this process, and even on a development unit a handler
+/// only drives the diagnostic LEDs: nothing a title can observe either way.
+/// Both calls are void and do nothing, like the retail `sceKernelSetGPO`
+/// write beside them; the arguments are not read.
+#[hostcall]
+pub(super) fn debug_led_invoke(_arg0: i32, _arg1: i32, _arg2: i32, _arg3: i32) {}
+
 /// int sceKernelFreeMemBlock(SceUID uid)
 /// Release a memory block. The registry entry is removed so a later
 /// `sceKernelGetMemBlockBase(uid)` no longer resolves it; the deterministic arena
@@ -410,5 +422,43 @@ mod tests {
         assert_eq!(rc, 0);
         assert_eq!(main, st.main_free_bytes());
         assert_eq!(cdram, 0xAAAA_AAAA, "past the declared size is left alone");
+    }
+
+    /// `sceDebugLedInvokeHandle0` and `sceDebugLedInvokeHandle1`, dispatched by
+    /// their raw NIDs: both are void and call a debug LED handler only if one
+    /// is registered, and registration is a driver-only export, so no handler
+    /// can be registered here and each call does nothing a title can observe:
+    /// it continues, writes no guest memory, leaves the argument registers
+    /// and the held GPO register alone.
+    #[test]
+    fn debug_led_invoke_does_nothing_without_a_registered_handler() {
+        const INVOKE_HANDLE0: u32 = 0x2B6E_ABAD;
+        const INVOKE_HANDLE1: u32 = 0x0E6B_9890;
+        let mut st = VitaState::new(0, REGION, Box::new(DeterministicWorld::default()));
+        st.gpo = 0x5A5A_5A5A;
+        let mut bytes = vec![0xAAu8; 0x100];
+        let before = bytes.clone();
+        for nid in [INVOKE_HANDLE0, INVOKE_HANDLE1] {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = 1;
+            regs[1] = 2;
+            regs[2] = 3;
+            regs[3] = 4;
+            regs[13] = 0xF0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            assert_eq!(&regs[0..4], &[1, 2, 3, 4], "void call writes no return");
+        }
+        assert_eq!(bytes, before, "guest memory untouched");
+        assert_eq!(
+            st.gpo, 0x5A5A_5A5A,
+            "the GPO register is not the LED handler"
+        );
     }
 }
