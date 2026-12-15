@@ -1287,13 +1287,15 @@ fn aeabi_ret_pair(ctx: &mut GuestCtx, value: u64) {
     ctx.regs[1] = (value >> 32) as u32;
 }
 
-/// `__aeabi_lmul`: the wrapping 64-bit product of r0:r1 and r2:r3.
+/// `__aeabi_lmul`, as exported by SceLibKernel and SceSysmem: the
+/// wrapping 64-bit product of r0:r1 and r2:r3.
 pub(super) fn aeabi_lmul(ctx: &mut GuestCtx) {
     let product = aeabi_pair(ctx, 0).wrapping_mul(aeabi_pair(ctx, 2));
     aeabi_ret_pair(ctx, product);
 }
 
-/// `__aeabi_llsl` / `llsr` / `lasr`: shift r0:r1 by the count in r2. A
+/// `__aeabi_llsl` / `llsr` / `lasr`, as exported by SceLibKernel and
+/// SceSysmem: shift r0:r1 by the count in r2. A
 /// count of 64 or more shifts the value out entirely (a negative count
 /// reads as a huge one and does the same); `lasr` keeps the sign.
 pub(super) fn aeabi_lshift(ctx: &mut GuestCtx, left: bool, arithmetic: bool) {
@@ -1315,7 +1317,8 @@ pub(super) fn aeabi_lshift(ctx: &mut GuestCtx, left: bool, arithmetic: bool) {
     aeabi_ret_pair(ctx, shifted);
 }
 
-/// `__aeabi_lcmp` / `ulcmp`: compare r0:r1 with r2:r3, returning -1, 0
+/// `__aeabi_lcmp` / `ulcmp`, as exported by SceLibKernel and
+/// SceSysmem: compare r0:r1 with r2:r3, returning -1, 0
 /// or 1 in r0.
 pub(super) fn aeabi_lcmp(ctx: &mut GuestCtx, signed: bool) {
     let (a, b) = (aeabi_pair(ctx, 0), aeabi_pair(ctx, 2));
@@ -7562,5 +7565,88 @@ mod sysmem_aeabi_div_tests {
             run(&mut b, ULDIVMOD, [5, 0, 0, 0]),
             [0xFFFF_FFFF, 0xFFFF_FFFF, 5, 0]
         );
+    }
+}
+
+#[cfg(test)]
+mod sysmem_aeabi_long_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// The SceSysmem exports of the ARM EABI 64-bit multiply,
+    /// shift and compare helpers, dispatched by their raw NIDs:
+    /// the same RTABI semantics as the SceLibKernel exports,
+    /// wrapping product, shifts that empty the value at a count
+    /// of 64 or more with `lasr` keeping the sign, and compares
+    /// answering -1, 0 or 1.
+    #[test]
+    fn sysmem_aeabi_long_helpers_follow_rtabi() {
+        const LMUL: u32 = 0xFEE5_E751;
+        const LLSL: u32 = 0x72D3_1F9D;
+        const LLSR: u32 = 0xE46C_47E6;
+        const LASR: u32 = 0x1D89_F6C0;
+        const LCMP: u32 = 0x7090_77A1;
+        const ULCMP: u32 = 0xFE90_0DE8;
+        assert_eq!(crate::nid::name(LMUL), "__aeabi_lmul");
+        assert_eq!(crate::nid::name(LLSL), "__aeabi_llsl");
+        assert_eq!(crate::nid::name(LLSR), "__aeabi_llsr");
+        assert_eq!(crate::nid::name(LASR), "__aeabi_lasr");
+        assert_eq!(crate::nid::name(LCMP), "__aeabi_lcmp");
+        assert_eq!(crate::nid::name(ULCMP), "__aeabi_ulcmp");
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        let mut run = |b: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(outcome, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            [ctx.regs[0], ctx.regs[1], ctx.regs[2], ctx.regs[3]]
+        };
+        let lo = |v: i64| v as u32;
+        let hi = |v: i64| (v >> 32) as u32;
+        assert_eq!(
+            run(&mut b, LMUL, [lo(-2), hi(-2), 3, 0])[..2],
+            [lo(-6), hi(-6)]
+        );
+        assert_eq!(
+            run(&mut b, LMUL, [0xFFFF_FFFF, 0xFFFF_FFFF, 2, 0])[..2],
+            [0xFFFF_FFFE, 0xFFFF_FFFF]
+        );
+        assert_eq!(run(&mut b, LLSL, [1, 0, 63, 0])[..2], [0, 0x8000_0000]);
+        assert_eq!(
+            run(&mut b, LLSL, [0xFFFF_FFFF, 0xFFFF_FFFF, 64, 0])[..2],
+            [0, 0]
+        );
+        assert_eq!(run(&mut b, LLSR, [0, 0x8000_0000, 63, 0])[..2], [1, 0]);
+        assert_eq!(
+            run(&mut b, LLSR, [0xFFFF_FFFF, 0xFFFF_FFFF, 64, 0])[..2],
+            [0, 0]
+        );
+        assert_eq!(
+            run(&mut b, LASR, [lo(-16), hi(-16), 2, 0])[..2],
+            [lo(-4), hi(-4)]
+        );
+        assert_eq!(
+            run(&mut b, LASR, [0xFFFF_FFFF, 0xFFFF_FFFF, 64, 0])[..2],
+            [0xFFFF_FFFF, 0xFFFF_FFFF]
+        );
+        assert_eq!(run(&mut b, LASR, [0, 0x4000_0000, 64, 0])[..2], [0, 0]);
+        assert_eq!(run(&mut b, LCMP, [lo(-1), hi(-1), 1, 0])[0], 0xFFFF_FFFF);
+        assert_eq!(run(&mut b, LCMP, [5, 0, 5, 0])[0], 0);
+        assert_eq!(run(&mut b, LCMP, [2, 0, lo(-5), hi(-5)])[0], 1);
+        assert_eq!(run(&mut b, ULCMP, [0xFFFF_FFFF, 0xFFFF_FFFF, 1, 0])[0], 1);
+        assert_eq!(
+            run(&mut b, ULCMP, [1, 0, 0xFFFF_FFFF, 0xFFFF_FFFF])[0],
+            0xFFFF_FFFF
+        );
+        assert_eq!(run(&mut b, ULCMP, [7, 0, 7, 0])[0], 0);
     }
 }

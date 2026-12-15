@@ -643,6 +643,13 @@ pub mod libkernel {
     pub const AEABI_LASR: u32 = 0x21FF_67B9;
     pub const AEABI_LCMP: u32 = 0x0D4F_0635;
     pub const AEABI_ULCMP: u32 = 0x317B_3774;
+    // The same 64-bit helpers as exported by SceSysmem.
+    pub const AEABI_LMUL_SYSMEM: u32 = 0xFEE5_E751;
+    pub const AEABI_LLSL_SYSMEM: u32 = 0x72D3_1F9D;
+    pub const AEABI_LLSR_SYSMEM: u32 = 0xE46C_47E6;
+    pub const AEABI_LASR_SYSMEM: u32 = 0x1D89_F6C0;
+    pub const AEABI_LCMP_SYSMEM: u32 = 0x7090_77A1;
+    pub const AEABI_ULCMP_SYSMEM: u32 = 0xFE90_0DE8;
     pub const AEABI_F2LZ: u32 = 0xAA1F_1B50;
     pub const AEABI_F2ULZ: u32 = 0x609C_A961;
     pub const AEABI_D2LZ: u32 = 0x5024_AB91;
@@ -4648,6 +4655,12 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::AEABI_LASR => "__aeabi_lasr",
         lk::AEABI_LCMP => "__aeabi_lcmp",
         lk::AEABI_ULCMP => "__aeabi_ulcmp",
+        lk::AEABI_LMUL_SYSMEM => "__aeabi_lmul",
+        lk::AEABI_LLSL_SYSMEM => "__aeabi_llsl",
+        lk::AEABI_LLSR_SYSMEM => "__aeabi_llsr",
+        lk::AEABI_LASR_SYSMEM => "__aeabi_lasr",
+        lk::AEABI_LCMP_SYSMEM => "__aeabi_lcmp",
+        lk::AEABI_ULCMP_SYSMEM => "__aeabi_ulcmp",
         lk::AEABI_F2LZ => "__aeabi_f2lz",
         lk::AEABI_F2ULZ => "__aeabi_f2ulz",
         lk::AEABI_D2LZ => "__aeabi_d2lz",
