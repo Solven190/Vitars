@@ -2427,6 +2427,7 @@ fn dispatch_inner(
         // The routing volumes: without these every voice mixes at unity and the sum
         // clips. See `ngs::voice_patch_set_volume`.
         ngs_nid::VOICE_PATCH_SET_VOLUME => cont!(ngs::voice_patch_set_volume(ctx, st)),
+        ngs_nid::VOICE_PATCH_SET_VOLUMES => cont!(ngs::voice_patch_set_volumes(ctx, st)),
         ngs_nid::VOICE_PATCH_SET_VOLUMES_MATRIX => {
             cont!(ngs::voice_patch_set_volumes_matrix(ctx, st))
         }

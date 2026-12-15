@@ -1217,6 +1217,43 @@ pub(super) fn voice_patch_set_volume(
     0
 }
 
+/// SceInt32 sceNgsVoicePatchSetVolumes(SceNgsHPatch patch, SceInt32 outputChannel,
+///                                     const SceFloat32 *volumes, SceInt32 volumeCount)
+///
+/// The row form of [`voice_patch_set_volume`]: the published header
+/// (`psp2/ngs.h`) sets the one or two input-channel gains for one
+/// output row of the patch, reading that many `SceFloat32` gains from
+/// the caller's array. Each gain lands in its own cell through the
+/// same path the one-cell form uses, so a gain this engine refuses
+/// there (negative or non-finite) is refused for its cell here and
+/// its neighbour still applies, and a patch this run never created
+/// is dropped the same way. A null array or a count outside the
+/// published one-or-two writes nothing beyond the cells the count
+/// names, as the matrix form's null pointer writes nothing; every
+/// path answers 0, as both sibling forms do.
+#[hostcall]
+pub(super) fn voice_patch_set_volumes(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    patch: u32,
+    output_channel: i32,
+    volumes: Ptr,
+    volume_count: i32,
+) -> i32 {
+    if !volumes.is_null() {
+        for input in 0..volume_count.clamp(0, 2) {
+            let volume = f32::from_bits(ctx.read_u32(volumes.addr() + input as u32 * 4));
+            st.audio_state.set_patch_cells(
+                patch,
+                Some((output_channel.clamp(0, 1) as usize, input as usize)),
+                volume,
+                [[0.0; 2]; 2],
+            );
+        }
+    }
+    0
+}
+
 /// SceInt32 sceNgsVoicePatchSetVolumesMatrix(SceNgsHPatch patch,
 ///                                           const SceNgsVolumeMatrix *matrix)
 ///
@@ -1946,4 +1983,101 @@ mod lock_params_tests {
             "a params buffer with no descriptor id is not an AT9 source and must not play"
         );
     }
+
+    /// `sceNgsVoicePatchSetVolumes`, dispatched by its raw NID: the
+    /// published row form of the patch-volume calls. A mono PCM voice
+    /// routed through a patch mixes at the gains the row names, a
+    /// one-gain row replaces only its first cell, the other output
+    /// row does not touch this source, and a null array, a zero
+    /// count or an unknown patch answers 0 and changes nothing.
+    #[test]
+    fn patch_set_volumes_sets_one_output_row_of_the_patch() {
+        const SET_VOLUMES: u32 = 0xBD6F_57F0;
+        let mut h = Harness::new();
+        let voice = 0x1234u32;
+        // A mono raw-s16 PCM source holding a constant 100.
+        let info = 0x2000u32;
+        h.call(voice_lock_params, [voice, 0, PCM_PLAYER_ID, info]);
+        let buf = h.read_u32(info);
+        let a = 0x0020_0000u32;
+        for i in 0..64u32 {
+            h.mem[(a + i * 2) as usize..(a + i * 2 + 2) as usize]
+                .copy_from_slice(&100i16.to_le_bytes());
+        }
+        h.write_u32(buf + 0x08, a);
+        h.write_u32(buf + 0x0c, 128);
+        h.write_u32(buf + 0x10, 0xffff_0000);
+        h.write_u32(buf + 0x38, 48000.0f32.to_bits());
+        h.write_u32(buf + 0x3c, 1.0f32.to_bits());
+        h.write_u32(buf + 0x4c, 1);
+        h.call(voice_unlock_params, [voice, 0, 0, 0]);
+        // Route the voice through a patch to a destination voice.
+        let (setup, handle) = (0x3300u32, 0x3100u32);
+        h.write_u32(setup, voice);
+        h.write_u32(setup + 0x0c, 0x5678);
+        h.call(patch_create_routing, [setup, handle, 0, 0]);
+        let patch = h.read_u32(handle);
+        assert_ne!(patch, 0, "routing hands back a patch");
+        h.call(voice_play, [voice, 0, 0, 0]);
+        assert!(h.st.audio_state.at9.is_playing(voice));
+        let vols = 0x4000u32;
+        let set = |h: &mut Harness, patch: u32, row: u32, gains: &[f32]| -> i32 {
+            for (i, g) in gains.iter().enumerate() {
+                h.write_u32(vols + i as u32 * 4, g.to_bits());
+            }
+            h.regs = [0; REG_COUNT];
+            h.regs[0] = patch;
+            h.regs[1] = row;
+            h.regs[2] = vols;
+            h.regs[3] = gains.len() as u32;
+            h.regs[13] = 0x700;
+            let mut mem = SliceMemory(&mut h.mem);
+            let mut ctx = GuestCtx::new(&mut h.regs, &mut h.vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, SET_VOLUMES, &mut ctx, &mut h.st);
+            assert!(
+                matches!(out, crate::SvcOutcome::Continue),
+                "{SET_VOLUMES:#010x} must dispatch, not stop the run"
+            );
+            h.regs[0] as i32
+        };
+        let grain = |h: &mut Harness| -> Vec<i32> {
+            let mut mix = vec![0i32; 8];
+            let mut mem = SliceMemory(&mut h.mem);
+            let ctx = GuestCtx::new(&mut h.regs, &mut h.vfp, &mut mem, 0);
+            h.st.audio_state.at9.mix_grain(&ctx, &mut mix, 4, 2, 48000);
+            mix
+        };
+        // Row 0 to both inputs: left at half, right at a quarter.
+        assert_eq!(set(&mut h, patch, 0, &[0.5, 0.25]), 0, "two-gain row");
+        assert_eq!(grain(&mut h), vec![50, 25, 50, 25, 50, 25, 50, 25]);
+        // A one-gain row replaces only the first cell.
+        assert_eq!(set(&mut h, patch, 0, &[1.0]), 0, "one-gain row");
+        assert_eq!(grain(&mut h), vec![100, 25, 100, 25, 100, 25, 100, 25]);
+        // The other output row is not this mono source's row.
+        assert_eq!(set(&mut h, patch, 1, &[0.5, 0.5]), 0, "other row");
+        assert_eq!(grain(&mut h), vec![100, 25, 100, 25, 100, 25, 100, 25]);
+        // A negative gain is refused for its cell; its neighbour applies.
+        assert_eq!(set(&mut h, patch, 0, &[-1.0, 0.5]), 0, "negative gain");
+        assert_eq!(grain(&mut h), vec![100, 50, 100, 50, 100, 50, 100, 50]);
+        // Null array, zero count and unknown patch change nothing.
+        h.regs = [0; REG_COUNT];
+        h.regs[0] = patch;
+        h.regs[2] = 0;
+        h.regs[3] = 2;
+        h.regs[13] = 0x700;
+        {
+            let mut mem = SliceMemory(&mut h.mem);
+            let mut ctx = GuestCtx::new(&mut h.regs, &mut h.vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, SET_VOLUMES, &mut ctx, &mut h.st);
+            assert!(matches!(out, crate::SvcOutcome::Continue));
+        }
+        assert_eq!(h.regs[0] as i32, 0, "null volumes");
+        assert_eq!(set(&mut h, patch, 0, &[]), 0, "zero count");
+        assert_eq!(set(&mut h, 0x9999, 0, &[0.0, 0.0]), 0, "unknown patch");
+        assert_eq!(grain(&mut h), vec![100, 50, 100, 50, 100, 50, 100, 50]);
+        // The gains array is read, never written.
+        assert_eq!(h.read_u32(vols), 0.0f32.to_bits());
+        assert_eq!(h.read_u32(vols + 4), 0.0f32.to_bits());
+    }
+
 }

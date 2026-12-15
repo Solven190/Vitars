@@ -2676,6 +2676,7 @@ pub mod ngs {
     pub const SYSTEM_SET_PARAM_ERROR_CALLBACK: u32 = 0x5ADD_22DC;
     pub const VOICE_SET_PARAMS_BLOCK: u32 = 0xFB81_74B1;
     pub const VOICE_PATCH_SET_VOLUME: u32 = 0xA3C8_07BC;
+    pub const VOICE_PATCH_SET_VOLUMES: u32 = 0xBD6F_57F0;
     pub const PATCH_REMOVE_ROUTING: u32 = 0xD0C9_AE5A;
     pub const SYSTEM_LOCK: u32 = 0xB9D9_71F2;
     pub const SYSTEM_UNLOCK: u32 = 0x0A93_EA96;
@@ -4107,6 +4108,7 @@ pub fn name(func_nid: u32) -> &'static str {
         ng::SYSTEM_SET_PARAM_ERROR_CALLBACK => "sceNgsSystemSetParamErrorCallback",
         ng::VOICE_SET_PARAMS_BLOCK => "sceNgsVoiceSetParamsBlock",
         ng::VOICE_PATCH_SET_VOLUME => "sceNgsVoicePatchSetVolume",
+        ng::VOICE_PATCH_SET_VOLUMES => "sceNgsVoicePatchSetVolumes",
         ng::PATCH_REMOVE_ROUTING => "sceNgsPatchRemoveRouting",
         ng::SYSTEM_LOCK => "sceNgsSystemLock",
         ng::SYSTEM_UNLOCK => "sceNgsSystemUnlock",
