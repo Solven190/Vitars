@@ -2793,6 +2793,26 @@ pub mod ngs {
     /// definition getters like the ones above, and the last two published.
     pub const VOICE_DEF_GET_PAUSER_BUSS: u32 = 0x2144_85D6;
     pub const VOICE_DEF_GET_PITCH_SHIFT_BUSS: u32 = 0xFBE5_15D4;
+    /// The SceNgsInternal twins of the voice-definition getters above
+    /// (`psp2/ngs_internal.h`): identical declarations, the same definitions.
+    pub const VOICE_DEF_GET_ATRAC9_VOICE_INTERNAL: u32 = 0xA907_D598;
+    pub const VOICE_DEF_GET_COMPRESSOR_BUSS_INTERNAL: u32 = 0x61DD_58F9;
+    pub const VOICE_DEF_GET_COMPRESSOR_SIDE_CHAIN_BUSS_INTERNAL: u32 = 0xE962_F447;
+    pub const VOICE_DEF_GET_DELAY_BUSS_INTERNAL: u32 = 0xAF82_77C3;
+    pub const VOICE_DEF_GET_DISTORTION_BUSS_INTERNAL: u32 = 0x8D01_4678;
+    pub const VOICE_DEF_GET_ENVELOPE_BUSS_INTERNAL: u32 = 0xE063_536C;
+    pub const VOICE_DEF_GET_EQ_BUSS_INTERNAL: u32 = 0x251F_58F5;
+    pub const VOICE_DEF_GET_MASTER_BUSS_INTERNAL: u32 = 0xE204_946B;
+    pub const VOICE_DEF_GET_MIXER_BUSS_INTERNAL: u32 = 0xB863_6646;
+    pub const VOICE_DEF_GET_PAUSER_BUSS_INTERNAL: u32 = 0x96FE_3B3C;
+    pub const VOICE_DEF_GET_PITCH_SHIFT_BUSS_INTERNAL: u32 = 0x1876_116F;
+    pub const VOICE_DEF_GET_REVERB_BUSS_INTERNAL: u32 = 0x6A63_7E1C;
+    pub const VOICE_DEF_GET_SAS_EMU_VOICE_INTERNAL: u32 = 0x3051_D319;
+    pub const VOICE_DEF_GET_SCREAM_ATRAC9_VOICE_INTERNAL: u32 = 0x1045_7017;
+    pub const VOICE_DEF_GET_SCREAM_VOICE_INTERNAL: u32 = 0x5E4A_DC7F;
+    pub const VOICE_DEF_GET_SIMPLE_ATRAC9_INTERNAL: u32 = 0x6A76_8149;
+    pub const VOICE_DEF_GET_SIMPLE_VOICE_INTERNAL: u32 = 0x41C1_D637;
+    pub const VOICE_DEF_GET_TEMPLATE1_INTERNAL: u32 = 0x1224_105B;
     /// `SceInt32 sceNgsSystemSetParamErrorCallback(SceNgsHSynSystem, SceNgsParamsErrorCallbackFunc)`
     /// (vita-headers `ngs_internal.h`, SceNgsUser 3.60): the callback a parameter block that
     /// fails validation is reported to.
@@ -4292,6 +4312,26 @@ pub fn name(func_nid: u32) -> &'static str {
         ng::VOICE_DEF_GET_ENVELOPE_BUSS => "sceNgsVoiceDefGetEnvelopeBuss",
         ng::VOICE_DEF_GET_PAUSER_BUSS => "sceNgsVoiceDefGetPauserBuss",
         ng::VOICE_DEF_GET_PITCH_SHIFT_BUSS => "sceNgsVoiceDefGetPitchShiftBuss",
+        ng::VOICE_DEF_GET_ATRAC9_VOICE_INTERNAL => "sceNgsVoiceDefGetAtrac9VoiceInternal",
+        ng::VOICE_DEF_GET_COMPRESSOR_BUSS_INTERNAL => "sceNgsVoiceDefGetCompressorBussInternal",
+        ng::VOICE_DEF_GET_COMPRESSOR_SIDE_CHAIN_BUSS_INTERNAL => {
+            "sceNgsVoiceDefGetCompressorSideChainBussInternal"
+        }
+        ng::VOICE_DEF_GET_DELAY_BUSS_INTERNAL => "sceNgsVoiceDefGetDelayBussInternal",
+        ng::VOICE_DEF_GET_DISTORTION_BUSS_INTERNAL => "sceNgsVoiceDefGetDistortionBussInternal",
+        ng::VOICE_DEF_GET_ENVELOPE_BUSS_INTERNAL => "sceNgsVoiceDefGetEnvelopeBussInternal",
+        ng::VOICE_DEF_GET_EQ_BUSS_INTERNAL => "sceNgsVoiceDefGetEqBussInternal",
+        ng::VOICE_DEF_GET_MASTER_BUSS_INTERNAL => "sceNgsVoiceDefGetMasterBussInternal",
+        ng::VOICE_DEF_GET_MIXER_BUSS_INTERNAL => "sceNgsVoiceDefGetMixerBussInternal",
+        ng::VOICE_DEF_GET_PAUSER_BUSS_INTERNAL => "sceNgsVoiceDefGetPauserBussInternal",
+        ng::VOICE_DEF_GET_PITCH_SHIFT_BUSS_INTERNAL => "sceNgsVoiceDefGetPitchshiftBussInternal",
+        ng::VOICE_DEF_GET_REVERB_BUSS_INTERNAL => "sceNgsVoiceDefGetReverbBussInternal",
+        ng::VOICE_DEF_GET_SAS_EMU_VOICE_INTERNAL => "sceNgsVoiceDefGetSasEmuVoiceInternal",
+        ng::VOICE_DEF_GET_SCREAM_ATRAC9_VOICE_INTERNAL => "sceNgsVoiceDefGetScreamVoiceAT9Internal",
+        ng::VOICE_DEF_GET_SCREAM_VOICE_INTERNAL => "sceNgsVoiceDefGetScreamVoiceInternal",
+        ng::VOICE_DEF_GET_SIMPLE_ATRAC9_INTERNAL => "sceNgsVoiceDefGetSimpleAtrac9VoiceInternal",
+        ng::VOICE_DEF_GET_SIMPLE_VOICE_INTERNAL => "sceNgsVoiceDefGetSimpleVoiceInternal",
+        ng::VOICE_DEF_GET_TEMPLATE1_INTERNAL => "sceNgsVoiceDefGetTemplate1Internal",
         ng::SYSTEM_SET_PARAM_ERROR_CALLBACK => "sceNgsSystemSetParamErrorCallback",
         ng::VOICE_SET_PARAMS_BLOCK => "sceNgsVoiceSetParamsBlock",
         ng::VOICE_PATCH_SET_VOLUME => "sceNgsVoicePatchSetVolume",

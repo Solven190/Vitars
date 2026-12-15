@@ -920,6 +920,34 @@ fn voice_params_state(
 /// Not `#[hostcall]`: the handler needs the NID it was reached by, which the macro does not
 /// pass. The dispatch arm calls it directly.
 pub(super) fn voice_def_get_for(st: &mut VitaState, func_nid: u32) -> u32 {
+    // The SceNgsInternal getters (`psp2/ngs_internal.h`) are the twins of
+    // the SceNgsUser ones, with identical declarations: one definition
+    // per voice kind, however it is reached, so an internal call keys
+    // the same blob as its user form and `rack_init` reads the same name.
+    use crate::nid::ngs as ng;
+    let func_nid = match func_nid {
+        ng::VOICE_DEF_GET_ATRAC9_VOICE_INTERNAL => ng::VOICE_DEF_GET_ATRAC9_VOICE,
+        ng::VOICE_DEF_GET_COMPRESSOR_BUSS_INTERNAL => ng::VOICE_DEF_GET_COMPRESSOR_BUSS,
+        ng::VOICE_DEF_GET_COMPRESSOR_SIDE_CHAIN_BUSS_INTERNAL => {
+            ng::VOICE_DEF_GET_COMPRESSOR_SIDE_CHAIN_BUSS
+        }
+        ng::VOICE_DEF_GET_DELAY_BUSS_INTERNAL => ng::VOICE_DEF_GET_DELAY_BUSS,
+        ng::VOICE_DEF_GET_DISTORTION_BUSS_INTERNAL => ng::VOICE_DEF_GET_DISTORTION_BUSS,
+        ng::VOICE_DEF_GET_ENVELOPE_BUSS_INTERNAL => ng::VOICE_DEF_GET_ENVELOPE_BUSS,
+        ng::VOICE_DEF_GET_EQ_BUSS_INTERNAL => ng::VOICE_DEF_GET_EQ_BUSS,
+        ng::VOICE_DEF_GET_MASTER_BUSS_INTERNAL => ng::VOICE_DEF_GET_MASTER_BUSS,
+        ng::VOICE_DEF_GET_MIXER_BUSS_INTERNAL => ng::VOICE_DEF_GET_MIXER_BUSS,
+        ng::VOICE_DEF_GET_PAUSER_BUSS_INTERNAL => ng::VOICE_DEF_GET_PAUSER_BUSS,
+        ng::VOICE_DEF_GET_PITCH_SHIFT_BUSS_INTERNAL => ng::VOICE_DEF_GET_PITCH_SHIFT_BUSS,
+        ng::VOICE_DEF_GET_REVERB_BUSS_INTERNAL => ng::VOICE_DEF_GET_REVERB_BUSS,
+        ng::VOICE_DEF_GET_SAS_EMU_VOICE_INTERNAL => ng::VOICE_DEF_GET_SAS_EMU_VOICE,
+        ng::VOICE_DEF_GET_SCREAM_ATRAC9_VOICE_INTERNAL => ng::VOICE_DEF_GET_SCREAM_ATRAC9_VOICE,
+        ng::VOICE_DEF_GET_SCREAM_VOICE_INTERNAL => ng::VOICE_DEF_GET_SCREAM_VOICE,
+        ng::VOICE_DEF_GET_SIMPLE_ATRAC9_INTERNAL => ng::VOICE_DEF_GET_SIMPLE_ATRAC9,
+        ng::VOICE_DEF_GET_SIMPLE_VOICE_INTERNAL => ng::VOICE_DEF_GET_SIMPLE_VOICE,
+        ng::VOICE_DEF_GET_TEMPLATE1_INTERNAL => ng::VOICE_DEF_GET_TEMPLATE1,
+        other => other,
+    };
     if let Some((_, addr)) = st.audio_state.ngs_defs.iter().find(|(n, _)| *n == func_nid) {
         return *addr;
     }
@@ -2080,4 +2108,155 @@ mod lock_params_tests {
         assert_eq!(h.read_u32(vols + 4), 0.0f32.to_bits());
     }
 
+    /// The internal voice-definition getters
+    /// (`sceNgsVoiceDefGet*Internal`, `psp2/ngs_internal.h`), dispatched
+    /// by raw NID: each is the SceNgsInternal twin of a published
+    /// SceNgsUser getter with the identical declaration, so it hands
+    /// back the same definition pointer as its user form, stable
+    /// across calls and distinct from every other definition. A rack
+    /// described with an internal buss definition is a buss rack, and
+    /// one described with an internal source definition is not.
+    #[test]
+    fn internal_voice_definition_getters_match_the_user_forms() {
+        // (internal NID, user NID, internal name), derived from
+        // db/360 SceNgs.yml and SceNgsUser.yml.
+        const DEFS: [(u32, u32, &str); 18] = [
+            (
+                0xA907_D598,
+                0x14EF_65A0,
+                "sceNgsVoiceDefGetAtrac9VoiceInternal",
+            ),
+            (
+                0x61DD_58F9,
+                0x0E0A_CB68,
+                "sceNgsVoiceDefGetCompressorBussInternal",
+            ),
+            (
+                0xE962_F447,
+                0x1AF8_3512,
+                "sceNgsVoiceDefGetCompressorSideChainBussInternal",
+            ),
+            (
+                0xAF82_77C3,
+                0x4D70_5E3E,
+                "sceNgsVoiceDefGetDelayBussInternal",
+            ),
+            (
+                0x8D01_4678,
+                0xAAD9_0DEB,
+                "sceNgsVoiceDefGetDistortionBussInternal",
+            ),
+            (
+                0xE063_536C,
+                0xF6B6_8C31,
+                "sceNgsVoiceDefGetEnvelopeBussInternal",
+            ),
+            (0x251F_58F5, 0xF964_120E, "sceNgsVoiceDefGetEqBussInternal"),
+            (
+                0xE204_946B,
+                0x79A1_21D1,
+                "sceNgsVoiceDefGetMasterBussInternal",
+            ),
+            (
+                0xB863_6646,
+                0xE0AC_8776,
+                "sceNgsVoiceDefGetMixerBussInternal",
+            ),
+            (
+                0x96FE_3B3C,
+                0x2144_85D6,
+                "sceNgsVoiceDefGetPauserBussInternal",
+            ),
+            (
+                0x1876_116F,
+                0xFBE5_15D4,
+                "sceNgsVoiceDefGetPitchshiftBussInternal",
+            ),
+            (
+                0x6A63_7E1C,
+                0x9DCF_50F5,
+                "sceNgsVoiceDefGetReverbBussInternal",
+            ),
+            (
+                0x3051_D319,
+                0x1F51_C2BA,
+                "sceNgsVoiceDefGetSasEmuVoiceInternal",
+            ),
+            (
+                0x1045_7017,
+                0xCD63_A2BF,
+                "sceNgsVoiceDefGetScreamVoiceAT9Internal",
+            ),
+            (
+                0x5E4A_DC7F,
+                0xCE53_BC33,
+                "sceNgsVoiceDefGetScreamVoiceInternal",
+            ),
+            (
+                0x6A76_8149,
+                0x45CF_2A73,
+                "sceNgsVoiceDefGetSimpleAtrac9VoiceInternal",
+            ),
+            (
+                0x41C1_D637,
+                0x0D53_99CF,
+                "sceNgsVoiceDefGetSimpleVoiceInternal",
+            ),
+            (
+                0x1224_105B,
+                0xE9B5_72B7,
+                "sceNgsVoiceDefGetTemplate1Internal",
+            ),
+        ];
+        let mut h = Harness::new();
+        let get = |h: &mut Harness, nid: u32| {
+            h.regs = [0; REG_COUNT];
+            h.regs[13] = 0x700;
+            let mut mem = SliceMemory(&mut h.mem);
+            let mut ctx = GuestCtx::new(&mut h.regs, &mut h.vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, &mut h.st);
+            assert!(
+                matches!(out, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            h.regs[0]
+        };
+        let mut pointers = Vec::new();
+        for (index, (internal, user, name)) in DEFS.iter().enumerate() {
+            assert_eq!(crate::nid::name(*internal), *name, "name table");
+            // Alternate which spelling is asked first: the definition
+            // is one object however it is reached.
+            let (first, second) = if index % 2 == 0 {
+                (get(&mut h, *internal), get(&mut h, *user))
+            } else {
+                (get(&mut h, *user), get(&mut h, *internal))
+            };
+            assert_ne!(first, 0, "{name} hands back a definition");
+            assert_eq!(first, second, "{name} is its user form's definition");
+            assert_eq!(get(&mut h, *internal), first, "{name} is stable");
+            pointers.push(first);
+        }
+        let mut distinct = pointers.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), DEFS.len(), "every definition is distinct");
+        // A rack described with an internal buss definition is a buss
+        // rack, so its voice played before routing is not a sound
+        // without a source; an internal source definition's is.
+        let (desc, handle, out) = (0x3000u32, 0x3100u32, 0x3200u32);
+        let rack_voice = |h: &mut Harness, def: u32| {
+            h.write_u32(desc, def);
+            h.write_u32(desc + 4, 1);
+            h.call(rack_init, [0, 0, desc, handle]);
+            let rack = h.read_u32(handle);
+            h.call(rack_get_voice_handle, [rack, 0, out, 0]);
+            h.read_u32(out)
+        };
+        let buss = rack_voice(&mut h, pointers[8]);
+        let source = rack_voice(&mut h, pointers[0]);
+        h.call(voice_play, [buss, 0, 0, 0]);
+        h.call(voice_play, [source, 0, 0, 0]);
+        assert!(!h.st.audio_state.at9.counted_without_source(buss));
+        assert!(h.st.audio_state.at9.counted_without_source(source));
+    }
 }

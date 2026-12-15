@@ -2414,9 +2414,28 @@ fn dispatch_inner(
         | ngs_nid::VOICE_DEF_GET_SAS_EMU_VOICE
         | ngs_nid::VOICE_DEF_GET_PAUSER_BUSS
         | ngs_nid::VOICE_DEF_GET_PITCH_SHIFT_BUSS
+        | ngs_nid::VOICE_DEF_GET_ATRAC9_VOICE_INTERNAL
+        | ngs_nid::VOICE_DEF_GET_COMPRESSOR_BUSS_INTERNAL
+        | ngs_nid::VOICE_DEF_GET_COMPRESSOR_SIDE_CHAIN_BUSS_INTERNAL
+        | ngs_nid::VOICE_DEF_GET_DELAY_BUSS_INTERNAL
+        | ngs_nid::VOICE_DEF_GET_DISTORTION_BUSS_INTERNAL
+        | ngs_nid::VOICE_DEF_GET_ENVELOPE_BUSS_INTERNAL
+        | ngs_nid::VOICE_DEF_GET_EQ_BUSS_INTERNAL
+        | ngs_nid::VOICE_DEF_GET_MASTER_BUSS_INTERNAL
+        | ngs_nid::VOICE_DEF_GET_MIXER_BUSS_INTERNAL
+        | ngs_nid::VOICE_DEF_GET_PAUSER_BUSS_INTERNAL
+        | ngs_nid::VOICE_DEF_GET_PITCH_SHIFT_BUSS_INTERNAL
+        | ngs_nid::VOICE_DEF_GET_REVERB_BUSS_INTERNAL
+        | ngs_nid::VOICE_DEF_GET_SAS_EMU_VOICE_INTERNAL
+        | ngs_nid::VOICE_DEF_GET_SCREAM_ATRAC9_VOICE_INTERNAL
+        | ngs_nid::VOICE_DEF_GET_SCREAM_VOICE_INTERNAL
+        | ngs_nid::VOICE_DEF_GET_SIMPLE_ATRAC9_INTERNAL
+        | ngs_nid::VOICE_DEF_GET_SIMPLE_VOICE_INTERNAL
+        | ngs_nid::VOICE_DEF_GET_TEMPLATE1_INTERNAL
         | ngs_nid::VOICE_DEF_GET_ENVELOPE_BUSS => {
-            // One blob per definition, keyed by the NID this call arrived on - the pointer
-            // is the only thing a rack description says about what it is made of.
+            // One blob per definition, the internal getters keying the same blob as
+            // their user forms - the pointer is the only thing a rack description
+            // says about what it is made of.
             let addr = ngs::voice_def_get_for(st, func_nid);
             ctx.ret(addr);
             SvcOutcome::Continue
