@@ -28,6 +28,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -112,6 +115,13 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         applyOrientation()
+        applySystemBars()
+    }
+
+    // Focus return: re-hide bars after dialogs or transient swipe reveal.
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applySystemBars()
     }
 
     // True while the player is the current destination.
@@ -123,6 +133,20 @@ class MainActivity : ComponentActivity() {
         isPlayer = active
         playerTitleId = titleId
         applyOrientation()
+        applySystemBars()
+    }
+
+    // Immersive player: hide status and navigation bars, swipe reveals
+    // them transiently; restored outside the player.
+    private fun applySystemBars() {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (isPlayer) {
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
     }
 
     // Orientation: portrait everywhere except the player, which locks to
