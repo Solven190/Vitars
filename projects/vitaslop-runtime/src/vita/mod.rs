@@ -3279,6 +3279,9 @@ fn dispatch_inner(
         | sv_nid::LSDB_GET_LIVEAREA_PREVIEW_DISABLED => {
             cont!(libkernel::lsdb_livearea_disabled_flag(ctx, st))
         }
+        sv_nid::LSDB_GET_PARENTAL_LEVEL | sv_nid::LSDB_GET_BOOTABLE => {
+            cont!(libkernel::lsdb_parental_bootable(ctx, st))
+        }
         sv_nid::AVCONFIG_MUTE_ON => {
             cont!(libkernel::avconfig_mute_on(ctx, st))
         }

@@ -738,6 +738,23 @@ pub(super) fn lsdb_livearea_disabled_flag(_st: &mut VitaState, _app_info: Ptr) -
     0
 }
 
+/// SceInt64 sceLsdbGetParentalLevel(const SceLsdbAppInfo *app_info)
+/// and SceInt64 sceLsdbGetBootable(const SceLsdbAppInfo *app_info)
+///
+/// The two AppInfo integer getters (`psp2/lsdb.h` lines 1865-1869):
+/// each answers its field (PARENTAL_LEVEL, BOOTABLE), or -1 when
+/// the field is absent or is not an integer. No initialized
+/// AppInfo object can be obtained in this runtime - every AppInfo
+/// producer is unhandled - so both fields are absent on every
+/// reachable call and both getters answer -1, reading and writing
+/// no guest memory. The 64-bit answer goes in r0:r1; the hostcall
+/// macro cannot express a 64-bit value, so it is marshalled by
+/// hand like the config-int64 getters.
+pub(super) fn lsdb_parental_bootable(ctx: &mut GuestCtx, _st: &mut VitaState) {
+    ctx.regs[0] = 0xFFFF_FFFF;
+    ctx.regs[1] = 0xFFFF_FFFF;
+}
+
 /// int sceAVConfigMuteOn(void)
 ///
 /// Turns mute on (`psp2/avconfig.h` lines 67-73): the published
@@ -6699,6 +6716,47 @@ mod lsdb_livearea_disabled_flag_tests {
                     "{getter:#010x} must dispatch, not stop the run"
                 );
                 assert_eq!(regs[0], 0, "{getter:#010x} answers 0");
+            }
+        }
+        assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod lsdb_parental_bootable_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// The `sceLsdbGetParentalLevel` and `sceLsdbGetBootable`
+    /// getters, dispatched by their raw NIDs: each published header
+    /// answers its field, or -1 when the field is absent or not an
+    /// integer. No AppInfo object can be produced in this runtime -
+    /// every producer is unhandled - so both fields are absent and
+    /// both getters answer the 64-bit -1 in r0:r1, whatever
+    /// app_info pointer they carry, writing nothing.
+    #[test]
+    fn parental_level_and_bootable_answer_minus_one_without_appinfo() {
+        const GETTERS: [u32; 2] = [0x226B_12F7, 0x46BF_2766];
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        for getter in GETTERS {
+            for app_info in [0x100u32, 0, 0xDEAD_BEEF] {
+                let mut regs = [0u32; REG_COUNT];
+                regs[0] = app_info;
+                regs[1] = 0x1234_5678;
+                regs[13] = 0x3F0;
+                let mut vfp = [0u32; VFP_ARG_COUNT];
+                let mut mem = SliceMemory(&mut b);
+                let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+                let out = super::super::dispatch(0, getter, &mut ctx, &mut st);
+                assert!(
+                    matches!(out, SvcOutcome::Continue),
+                    "{getter:#010x} must dispatch, not stop the run"
+                );
+                assert_eq!(regs[0], 0xFFFF_FFFF, "{getter:#010x} low word is -1");
+                assert_eq!(regs[1], 0xFFFF_FFFF, "{getter:#010x} high word is -1");
             }
         }
         assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
