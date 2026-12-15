@@ -226,28 +226,33 @@ pub(super) fn get_frame_revision(
     name: Ptr,
     revision: Ptr,
 ) -> i32 {
+    // A NULL or empty frame id, or a NULL revision pointer, is the
+    // published invalid-argument refusal (`psp2/livearea.h`), and a
+    // refused call writes nothing.
     let name = if name.is_null() {
         String::new()
     } else {
         ctx.read_cstr(name.addr(), FRAME_NAME_MAX)
     };
-    let rev = declared_frames(st)
-        .into_iter()
-        .find(|(id, _)| *id == name)
-        .map(|(_, rev)| rev);
-    // Write the out-param on BOTH paths. The caller does not check the return, so a
-    // revision left unwritten is read as whatever the buffer held - and the failing
-    // case must read as "no revision", which is 0, not as a stale one.
-    if !revision.is_null() {
+    if name.is_empty() || revision.is_null() {
+        SCE_LIVEAREA_UTIL_ERROR_INVALID_ARGUMENT
+    } else {
+        let rev = declared_frames(st)
+            .into_iter()
+            .find(|(id, _)| *id == name)
+            .map(|(_, rev)| rev);
+        // Write the out-param on BOTH paths. The caller does not check the return, so a
+        // revision left unwritten is read as whatever the buffer held - and the failing
+        // case must read as "no revision", which is 0, not as a stale one.
         let v = rev.unwrap_or(0);
         ctx.write_u32(revision.addr(), v as u32);
         ctx.write_u32(revision.addr() + 4, (v >> 32) as u32);
-    }
-    match rev {
-        Some(_) => 0,
-        None => {
-            report_unestablished("a frame the title's own template.xml does not declare");
-            SCE_LIVEAREA_UTIL_ERROR_NOT_FOUND
+        match rev {
+            Some(_) => 0,
+            None => {
+                report_unestablished("a frame the title's own template.xml does not declare");
+                SCE_LIVEAREA_UTIL_ERROR_NOT_FOUND
+            }
         }
     }
 }
@@ -416,6 +421,50 @@ mod tests {
         );
         assert_eq!(
             run(&mut st, &mut b, [0x100, 0x200, 1024]),
+            0x8010_4001u32 as i32,
+            "well-formed call keeps the existing answer"
+        );
+    }
+
+    /// `sceLiveAreaGetFrameRevision`, dispatched by its raw NID: a NULL
+    /// or empty frame id, or a NULL revision pointer, is the published
+    /// invalid-argument refusal and writes nothing, while a well-formed
+    /// call for an undeclared frame keeps the existing answer.
+    #[test]
+    fn frame_revision_refuses_null_or_empty_arguments() {
+        use crate::host_calls::GuestCtx;
+        use crate::{SliceMemory, SvcOutcome, VFP_ARG_COUNT};
+        use crate::REG_COUNT;
+
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xA5u8; 0x400];
+        b[0x100..0x107].copy_from_slice(b"frame3\0");
+        b[0x110] = 0;
+        let run = |st: &mut VitaState, b: &mut [u8], args: [u32; 2]| -> i32 {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..2].copy_from_slice(&args);
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, 0xD6EE_2214, &mut ctx, st);
+            assert!(matches!(outcome, SvcOutcome::Continue));
+            regs[0] as i32
+        };
+        let invalid = 0x8010_4002u32 as i32;
+        assert_eq!(run(&mut st, &mut b, [0, 0x200]), invalid, "null frame id");
+        assert_eq!(
+            run(&mut st, &mut b, [0x110, 0x200]),
+            invalid,
+            "empty frame id"
+        );
+        assert_eq!(run(&mut st, &mut b, [0x100, 0]), invalid, "null revision");
+        assert!(
+            b[0x200..0x208].iter().all(|&x| x == 0xA5),
+            "a refused call writes nothing"
+        );
+        assert_eq!(
+            run(&mut st, &mut b, [0x100, 0x200]),
             0x8010_4001u32 as i32,
             "well-formed call keeps the existing answer"
         );
