@@ -495,7 +495,11 @@ pub mod libkernel {
     pub const CLIB_DPRINTF: u32 = 0x4340_EF77;
     pub const CLIB_VDPRINTF: u32 = 0xABC6_893C;
     pub const CLIB_SNPRINTF: u32 = 0x8CBA_03D5;
+    /// Plain `snprintf` as exported by SceSysmem.
+    pub const SNPRINTF_SYSMEM: u32 = 0xAE7A_8981;
     pub const CLIB_VSNPRINTF: u32 = 0xFA6B_E467;
+    /// Plain `vsnprintf` as exported by SceSysmem.
+    pub const VSNPRINTF_SYSMEM: u32 = 0x3DDB_E2E1;
     // clib memory/string family (pure, everything uses them).
     pub const CLIB_MEMCPY: u32 = 0x14E9_DBD7;
     /// Plain `memcpy` as exported by SceSysmem.
@@ -3189,7 +3193,9 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::CLIB_DPRINTF => "sceClibDprintf",
         lk::CLIB_VDPRINTF => "sceClibVdprintf",
         lk::CLIB_SNPRINTF => "sceClibSnprintf",
+        lk::SNPRINTF_SYSMEM => "snprintf",
         lk::CLIB_VSNPRINTF => "sceClibVsnprintf",
+        lk::VSNPRINTF_SYSMEM => "vsnprintf",
         lk::CLIB_MEMCPY => "sceClibMemcpy",
         lk::MEMCPY_SYSMEM => "memcpy",
         lk::CLIB_MEMCPY_SAFE => "sceClibMemcpy_safe",

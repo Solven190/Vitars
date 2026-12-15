@@ -1009,9 +1009,13 @@ fn dispatch_inner(
         lk_nid::CLIB_ABORT => libkernel::clib_abort(ctx, st),
         lk_nid::CLIB_LOOK_CTYPE_TABLE => cont!(libkernel::clib_look_ctype_table(ctx, st)),
         lk_nid::CLIB_PRINTF => cont!(libkernel::clib_printf(ctx, st)),
-        lk_nid::CLIB_SNPRINTF => cont!(libkernel::clib_snprintf(ctx, st)),
+        lk_nid::CLIB_SNPRINTF | lk_nid::SNPRINTF_SYSMEM => {
+            cont!(libkernel::clib_snprintf(ctx, st))
+        }
         paf_nid::SNPRINTF => cont!(libkernel::clib_snprintf(ctx, st)),
-        lk_nid::CLIB_VSNPRINTF => cont!(libkernel::clib_vsnprintf(ctx, st)),
+        lk_nid::CLIB_VSNPRINTF | lk_nid::VSNPRINTF_SYSMEM => {
+            cont!(libkernel::clib_vsnprintf(ctx, st))
+        }
         paf_nid::VSNPRINTF => cont!(libkernel::clib_vsnprintf(ctx, st)),
         paf_nid::SHA1_INIT => cont!(libkernel::paf_sha1_init(ctx, st)),
         paf_nid::SHA1_UPDATE => cont!(libkernel::paf_sha1_update(ctx, st)),
