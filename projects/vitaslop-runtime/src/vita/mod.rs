@@ -2428,6 +2428,7 @@ fn dispatch_inner(
 
         // --- processmgr: process param, std streams, time ----------------------
         pm_nid::IS_GAME_BUDGET => cont!(processmgr::is_game_budget(ctx, st)),
+        pm_nid::IS_CDIALOG_AVAILABLE => cont!(processmgr::is_cdialog_available(ctx, st)),
         pm_nid::GET_PROCESS_PARAM => cont!(processmgr::get_process_param(ctx, st)),
         pm_nid::GET_STDIN => cont!(processmgr::get_stdin(ctx, st)),
         pm_nid::GET_STDOUT => cont!(processmgr::get_stdout(ctx, st)),

@@ -1195,6 +1195,7 @@ pub mod processmgr {
     /// sceKernelIsGameBudget: whether the calling process uses the
     /// built-in full-game budget descriptor.
     pub const IS_GAME_BUDGET: u32 = 0xCE0F_02F0;
+    pub const IS_CDIALOG_AVAILABLE: u32 = 0x143B_C4D6;
     pub const LIBC_GETTIMEOFDAY: u32 = 0x4B87_9059;
     pub const CALL_ABORT_HANDLER: u32 = 0xEB6E_50BB;
     pub const LIBC_GMTIME_R: u32 = 0xBCA4_37CD;
@@ -3054,6 +3055,7 @@ pub fn name(func_nid: u32) -> &'static str {
         pm::GET_PROCESS_TIME_LOW_CORE => "sceKernelGetProcessTimeLowCore",
         pm::GET_PROCESS_TIME_WIDE_CORE => "sceKernelGetProcessTimeWideCore",
         pm::IS_GAME_BUDGET => "sceKernelIsGameBudget",
+        pm::IS_CDIALOG_AVAILABLE => "sceKernelIsCDialogAvailable",
         pm::GET_PROCESS_PARAM => "sceKernelGetProcessParam",
         pm::GET_STDIN => "sceKernelGetStdin",
         pm::GET_STDOUT => "sceKernelGetStdout",

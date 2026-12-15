@@ -233,6 +233,15 @@ pub(super) fn is_game_budget(_st: &mut VitaState) -> u32 {
     1
 }
 
+/// SceBool sceKernelIsCDialogAvailable(void): 1 - the modelled process
+/// is a retail game on the built-in full-game budget (see
+/// [`is_game_budget`]), which reserves common-dialog memory, so common
+/// dialogs are available to it.
+#[hostcall]
+pub(super) fn is_cdialog_available(_st: &mut VitaState) -> u32 {
+    1
+}
+
 /// clock_t sceKernelLibcClock(void)
 /// CPU time consumed by the process in CLOCKS_PER_SEC (1 MHz on the Vita's newlib) -
 /// the virtual monotonic clock is the faithful stand-in. A title polls this every
@@ -282,5 +291,44 @@ mod is_game_budget_tests {
         assert_eq!(run(&mut st, &mut b, APP_MGR_GET_BUDGET_INFO, 0x100), 0);
         let app_mode = u32::from_le_bytes(b[0x104..0x108].try_into().unwrap());
         assert_eq!(app_mode, 1);
+    }
+}
+
+#[cfg(test)]
+mod cdialog_available_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceKernelIsCDialogAvailable`, dispatched by its raw NID: the
+    /// modelled process is a retail game on the full-game budget, which
+    /// reserves common-dialog memory, so the answer is yes, agreeing
+    /// with `sceKernelIsGameBudget`. It takes no argument and writes
+    /// nothing.
+    #[test]
+    fn cdialog_is_available_on_the_game_budget() {
+        const IS_CDIALOG_AVAILABLE: u32 = 0x143B_C4D6;
+        const IS_GAME_BUDGET: u32 = 0xCE0F_02F0;
+        let mut st = VitaState::new(0, 0x400, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        let run = |st: &mut VitaState, b: &mut [u8], nid: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = 0xDEAD_BEEF;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(outcome, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut st, &mut b, IS_CDIALOG_AVAILABLE), 1);
+        assert_eq!(run(&mut st, &mut b, IS_CDIALOG_AVAILABLE), 1);
+        assert_eq!(run(&mut st, &mut b, IS_GAME_BUDGET), 1);
+        assert!(b.iter().all(|&x| x == 0xEE));
     }
 }
