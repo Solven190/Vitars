@@ -854,6 +854,25 @@ pub(super) fn lsdb_attach(_st: &mut VitaState, _wrapper: Ptr) -> i32 {
     0x8010_1003u32 as i32
 }
 
+/// SceLsdbLiveAreaCompatibilityMode
+/// sceLsdbGetLiveAreaCompatibilityMode(const char *title_id)
+///
+/// Select the LiveArea compatibility mode for a title
+/// (`psp2/lsdb.h` lines 1950-1961): the default is
+/// `SCE_LSDB_LIVEAREA_COMPATIBILITY_MODE_UNSPECIFIED` (1, line
+/// 907), and FW 3.60 departs from it only for a title accepted
+/// by the PSP compatibility layer, answering the on mode when
+/// its plugin state is zero and the off mode only for a `jp`
+/// NP country when that state is nonzero or unavailable. No
+/// such title, layer or country configuration exists in this
+/// runtime, so every call keeps the published default and
+/// answers the unspecified mode, whatever title pointer it
+/// carries, reading and writing no guest memory.
+#[hostcall]
+pub(super) fn lsdb_livearea_compatibility_mode(_st: &mut VitaState, _title_id: Ptr) -> i32 {
+    1
+}
+
 /// int sceAVConfigMuteOn(void)
 ///
 /// Turns mute on (`psp2/avconfig.h` lines 67-73): the published
@@ -7075,6 +7094,43 @@ mod lsdb_attach_tests {
                     "{call:#010x} answers the invalid-handle error"
                 );
             }
+        }
+        assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
+    }
+}
+
+#[cfg(test)]
+mod lsdb_compat_mode_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// `sceLsdbGetLiveAreaCompatibilityMode`, dispatched by its
+    /// raw NID: the published header makes the unspecified mode
+    /// the default, departing from it only for a title accepted
+    /// by the PSP compatibility layer, and no such title or
+    /// layer exists in this runtime, so the call answers the
+    /// unspecified mode whatever title pointer it carries,
+    /// writing nothing.
+    #[test]
+    fn livearea_compatibility_mode_answers_unspecified() {
+        const CALL: u32 = 0xBE72_A404;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        for title_id in [0x100u32, 0, 0xDEAD_BEEF] {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = title_id;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(&mut b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, CALL, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{CALL:#010x} must dispatch, not stop the run"
+            );
+            assert_eq!(regs[0], 1, "{CALL:#010x} answers the unspecified mode");
         }
         assert!(b.iter().all(|&x| x == 0xEE), "nothing is written");
     }

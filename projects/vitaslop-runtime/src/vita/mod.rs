@@ -3298,6 +3298,9 @@ fn dispatch_inner(
         sv_nid::LSDB_QUERY_CONTEXT_OPEN | sv_nid::LSDB_NEW_EVENT_DATABASE_OPEN => {
             cont!(libkernel::lsdb_attach(ctx, st))
         }
+        sv_nid::LSDB_GET_LIVEAREA_COMPATIBILITY_MODE => {
+            cont!(libkernel::lsdb_livearea_compatibility_mode(ctx, st))
+        }
         sv_nid::AVCONFIG_MUTE_ON => {
             cont!(libkernel::avconfig_mute_on(ctx, st))
         }
