@@ -2782,6 +2782,9 @@ pub mod paf {
     pub const STRCASECMP: u32 = 0x70A4_59B2;
     pub const SNPRINTF: u32 = 0x4E0D_907E;
     pub const VSNPRINTF: u32 = 0x51C6_6C6E;
+    pub const SHA1_INIT: u32 = 0xB38C_53C0;
+    pub const SHA1_UPDATE: u32 = 0xE6BB_459E;
+    pub const SHA1_RESULT: u32 = 0xB3BF_59FC;
 }
 
 /// What [`name`] returns for a NID it does not know. A NID gets its name in the same
@@ -3086,6 +3089,9 @@ pub fn name(func_nid: u32) -> &'static str {
         paf::STRCASECMP => "sce_paf_strcasecmp",
         paf::SNPRINTF => "sce_paf_snprintf",
         paf::VSNPRINTF => "sce_paf_vsnprintf",
+        paf::SHA1_INIT => "scePafSha1Init",
+        paf::SHA1_UPDATE => "scePafSha1Update",
+        paf::SHA1_RESULT => "scePafSha1Result",
         lk::CLIB_STRNCPY => "sceClibStrncpy",
         paf::STRNCPY => "sce_paf_strncpy",
         lk::CLIB_STRNCMP => "sceClibStrncmp",

@@ -2007,6 +2007,169 @@ pub(super) fn paf_strcasecmp(ctx: &mut GuestCtx, a: Ptr, b: Ptr) -> i32 {
     result
 }
 
+/// One SHA-1 compression over a 64-byte block (FIPS 180-1).
+fn sha1_compress(h: &mut [u32; 5], block: &[u8; 64]) {
+    let mut w = [0u32; 80];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([
+            block[i * 4],
+            block[i * 4 + 1],
+            block[i * 4 + 2],
+            block[i * 4 + 3],
+        ]);
+    }
+    for i in 16..80 {
+        w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+    }
+    let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+    for (i, &word) in w.iter().enumerate() {
+        let (f, k) = match i {
+            0..=19 => ((b & c) | (!b & d), 0x5A82_7999),
+            20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+            40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+            _ => (b ^ c ^ d, 0xCA62_C1D6),
+        };
+        let next = a
+            .rotate_left(5)
+            .wrapping_add(f)
+            .wrapping_add(e)
+            .wrapping_add(k)
+            .wrapping_add(word);
+        e = d;
+        d = c;
+        c = b.rotate_left(30);
+        b = a;
+        a = next;
+    }
+    h[0] = h[0].wrapping_add(a);
+    h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c);
+    h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e);
+}
+
+/// The ScePaf SHA-1 state kept inside the caller's context: the five
+/// published state words first, then this engine's partial block,
+/// byte total and buffered count in the unpublished remainder of
+/// the 0x68-byte `ScePafSha1Context` (`psp2/paf/misc.h`).
+struct PafSha1 {
+    h: [u32; 5],
+    block: [u8; 64],
+    total: u64,
+    buffered: usize,
+}
+
+impl PafSha1 {
+    fn load(ctx: &GuestCtx, context: Ptr) -> Self {
+        let mut h = [0u32; 5];
+        for (i, word) in h.iter_mut().enumerate() {
+            *word = ctx.read_u32(context.addr() + i as u32 * 4);
+        }
+        let mut block = [0u8; 64];
+        block.copy_from_slice(&ctx.read_bytes(context.addr() + 20, 64));
+        let total = ctx.read_u32(context.addr() + 84) as u64
+            | (ctx.read_u32(context.addr() + 88) as u64) << 32;
+        let buffered = (ctx.read_u32(context.addr() + 92) as usize).min(63);
+        Self {
+            h,
+            block,
+            total,
+            buffered,
+        }
+    }
+
+    fn store(&self, ctx: &mut GuestCtx, context: Ptr) {
+        for (i, word) in self.h.iter().enumerate() {
+            ctx.write_u32(context.addr() + i as u32 * 4, *word);
+        }
+        ctx.write_bytes(context.addr() + 20, &self.block);
+        ctx.write_u32(context.addr() + 84, self.total as u32);
+        ctx.write_u32(context.addr() + 88, (self.total >> 32) as u32);
+        ctx.write_u32(context.addr() + 92, self.buffered as u32);
+    }
+}
+
+/// int scePafSha1Init(ScePafSha1Context *context)
+/// Start a SHA-1 digest in the caller's context, answering 0.
+#[hostcall]
+pub(super) fn paf_sha1_init(ctx: &mut GuestCtx, context: Ptr) -> i32 {
+    if !context.is_null() {
+        ctx.write_bytes(context.addr(), &[0u8; 0x68]);
+        PafSha1 {
+            h: [
+                0x6745_2301,
+                0xEFCD_AB89,
+                0x98BA_DCFE,
+                0x1032_5476,
+                0xC3D2_E1F0,
+            ],
+            block: [0u8; 64],
+            total: 0,
+            buffered: 0,
+        }
+        .store(ctx, context);
+    }
+    0
+}
+
+/// int scePafSha1Update(ScePafSha1Context *context, const void *data,
+///                       SceSize length)
+/// Feed `length` bytes into the digest, answering 0. A null context
+/// or data pointer, or a zero length, changes nothing.
+#[hostcall]
+pub(super) fn paf_sha1_update(ctx: &mut GuestCtx, context: Ptr, data: Ptr, length: u32) -> i32 {
+    if !context.is_null() && !data.is_null() && length > 0 {
+        let mut state = PafSha1::load(ctx, context);
+        let mut done = 0u32;
+        while done < length {
+            let take = (64 - state.buffered).min((length - done) as usize);
+            let bytes = ctx.read_bytes(data.addr() + done, take);
+            state.block[state.buffered..state.buffered + take].copy_from_slice(&bytes);
+            state.buffered += take;
+            done += take as u32;
+            if state.buffered == 64 {
+                let block = state.block;
+                sha1_compress(&mut state.h, &block);
+                state.buffered = 0;
+            }
+        }
+        state.total = state.total.wrapping_add(length as u64);
+        state.store(ctx, context);
+    }
+    0
+}
+
+/// int scePafSha1Result(ScePafSha1Context *context, void *dst)
+/// Write the 20-byte SHA-1 digest of everything fed through Update
+/// to `dst`, answering 0. The context is left as it was, so the
+/// same digest can be read again; a null context or destination
+/// writes nothing.
+#[hostcall]
+pub(super) fn paf_sha1_result(ctx: &mut GuestCtx, context: Ptr, dst: Ptr) -> i32 {
+    if !context.is_null() && !dst.is_null() {
+        let state = PafSha1::load(ctx, context);
+        let mut h = state.h;
+        let mut tail = [0u8; 128];
+        tail[..state.buffered].copy_from_slice(&state.block[..state.buffered]);
+        tail[state.buffered] = 0x80;
+        let tail_len = if state.buffered < 56 { 64 } else { 128 };
+        tail[tail_len - 8..tail_len].copy_from_slice(&state.total.wrapping_mul(8).to_be_bytes());
+        let mut block = [0u8; 64];
+        block.copy_from_slice(&tail[..64]);
+        sha1_compress(&mut h, &block);
+        if tail_len == 128 {
+            block.copy_from_slice(&tail[64..]);
+            sha1_compress(&mut h, &block);
+        }
+        let mut digest = [0u8; 20];
+        for (i, word) in h.iter().enumerate() {
+            digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        ctx.write_bytes(dst.addr(), &digest);
+    }
+    0
+}
+
 /// char *sceClibStrncat(char *dst, const char *src, SceSize len)
 /// Append at most `len` bytes of `src`, then a terminator; returns `dst`.
 #[hostcall]
@@ -6030,5 +6193,113 @@ mod paf_vsnprintf_tests {
         assert_eq!(&b[0x100..0x102], b"A\x00", "char bytes");
         assert_eq!(&b[0x200..0x280], &fmt_area[..], "format area unchanged");
         assert_eq!(&b[0x300..0x380], &va_area[..], "va_list area unchanged");
+    }
+}
+
+#[cfg(test)]
+mod paf_sha1_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// The ScePaf SHA-1 trio, dispatched by raw NID: the published
+    /// context is 0x68 bytes with the five state words first, and
+    /// the digest is the standard SHA-1 of the bytes fed through
+    /// Update, however they are split across calls.
+    #[test]
+    fn paf_sha1_hashes_bytes_fed_through_update() {
+        const INIT: u32 = 0xB38C_53C0;
+        const UPDATE: u32 = 0xE6BB_459E;
+        const RESULT: u32 = 0xB3BF_59FC;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x800];
+        let ctx_addr = 0x100u32;
+        let data = 0x200u32;
+        let dst = 0x400u32;
+        let mut run = |b: &mut [u8], nid: u32, args: [u32; 3]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..3].copy_from_slice(&args);
+            regs[13] = 0x7F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        let digest = |b: &[u8]| -> Vec<u8> { b[dst as usize..dst as usize + 20].to_vec() };
+        // Empty input.
+        assert_eq!(run(&mut b, INIT, [ctx_addr, 0, 0]), 0, "init");
+        assert_eq!(run(&mut b, RESULT, [ctx_addr, dst, 0]), 0, "result");
+        assert_eq!(
+            digest(&b),
+            vec![
+                0xda, 0x39, 0xa3, 0xee, 0x5e, 0x6b, 0x4b, 0x0d, 0x32, 0x55, 0xbf, 0xef, 0x95, 0x60,
+                0x18, 0x90, 0xaf, 0xd8, 0x07, 0x09
+            ],
+            "sha1 of empty"
+        );
+        // "abc" in one update, after reusing the same context.
+        b[data as usize..data as usize + 3].copy_from_slice(b"abc");
+        assert_eq!(run(&mut b, INIT, [ctx_addr, 0, 0]), 0, "re-init");
+        assert_eq!(run(&mut b, UPDATE, [ctx_addr, data, 3]), 0, "update abc");
+        assert_eq!(run(&mut b, RESULT, [ctx_addr, dst, 0]), 0, "result abc");
+        assert_eq!(
+            digest(&b),
+            vec![
+                0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50,
+                0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d
+            ],
+            "sha1 of abc"
+        );
+        // The 56-byte FIPS vector, split across the block boundary.
+        let msg = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        b[data as usize..data as usize + msg.len()].copy_from_slice(msg);
+        assert_eq!(run(&mut b, INIT, [ctx_addr, 0, 0]), 0, "init 56");
+        assert_eq!(run(&mut b, UPDATE, [ctx_addr, data, 55]), 0, "first 55");
+        assert_eq!(
+            run(&mut b, UPDATE, [ctx_addr, data + 55, 1]),
+            0,
+            "last byte"
+        );
+        assert_eq!(run(&mut b, UPDATE, [ctx_addr, data, 0]), 0, "zero length");
+        assert_eq!(run(&mut b, RESULT, [ctx_addr, dst, 0]), 0, "result 56");
+        assert_eq!(
+            digest(&b),
+            vec![
+                0x84, 0x98, 0x3e, 0x44, 0x1c, 0x3b, 0xd2, 0x6e, 0xba, 0xae, 0x4a, 0xa1, 0xf9, 0x51,
+                0x29, 0xe5, 0xe5, 0x46, 0x70, 0xf1
+            ],
+            "sha1 of the 56-byte vector"
+        );
+        // A longer run fed one byte at a time crosses many blocks.
+        for i in 0..1000usize {
+            b[data as usize + i] = b'a';
+        }
+        assert_eq!(run(&mut b, INIT, [ctx_addr, 0, 0]), 0, "init long");
+        for i in 0..1000u32 {
+            assert_eq!(run(&mut b, UPDATE, [ctx_addr, data + i, 1]), 0);
+        }
+        assert_eq!(run(&mut b, RESULT, [ctx_addr, dst, 0]), 0, "result long");
+        assert_eq!(
+            digest(&b),
+            vec![
+                0x29, 0x1e, 0x9a, 0x6c, 0x66, 0x99, 0x49, 0x49, 0xb5, 0x7b, 0xa5, 0xe6, 0x50, 0x36,
+                0x1e, 0x98, 0xfc, 0x36, 0xb1, 0xba
+            ],
+            "sha1 of 1000 a bytes"
+        );
+        // Null context, data or destination answers 0, writes nothing.
+        let before = b.clone();
+        assert_eq!(run(&mut b, INIT, [0, 0, 0]), 0, "null context init");
+        assert_eq!(run(&mut b, UPDATE, [0, data, 3]), 0, "null context update");
+        assert_eq!(run(&mut b, UPDATE, [ctx_addr, 0, 3]), 0, "null data");
+        assert_eq!(run(&mut b, RESULT, [0, dst, 0]), 0, "null context result");
+        assert_eq!(run(&mut b, RESULT, [ctx_addr, 0, 0]), 0, "null destination");
+        assert_eq!(b, before, "null calls write nothing");
     }
 }
