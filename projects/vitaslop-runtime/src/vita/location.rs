@@ -28,6 +28,8 @@
 //! indistinguishable, from inside the title, from a device that never gets a fix.
 //! `sceLocationSetGpsEmulationFile` is left out for the same reason: it names a file
 //! format we have never seen, and accepting it would claim a behaviour we do not have.
+//! The stop entry points are implemented, because with no start there is no callback
+//! running to stop, which is exactly the published not-running error.
 //!
 //! # Structure
 //! Every entry point is a plain `do_*` function holding the logic, with a thin
@@ -63,6 +65,8 @@ const SCE_LOCATION_ERROR_TOO_MANY_HANDLES: i32 = 0x8010_1207u32 as i32;
 const SCE_LOCATION_ERROR_INVALID_LOCATION_METHOD: i32 = 0x8010_1208u32 as i32;
 /// `headingMethod` is not a `SceLocationHeadingMethod`.
 const SCE_LOCATION_ERROR_INVALID_HEADING_METHOD: i32 = 0x8010_1209u32 as i32;
+/// Stopping a location or heading callback when none is running.
+const SCE_LOCATION_ERROR_NOT_RUNNING_CALLBACK: i32 = 0x8010_120Bu32 as i32;
 /// `ConfirmGetResult` was called before the dialog finished.
 const SCE_LOCATION_ERROR_DIALOG_RESULT_NONE: i32 = 0x8010_120Cu32 as i32;
 /// A second `Confirm` while one is already running.
@@ -287,6 +291,28 @@ fn do_close(st: &mut VitaState, handle: u32) -> i32 {
 #[hostcall]
 pub(super) fn close(_ctx: &mut GuestCtx, st: &mut VitaState, handle: u32) -> i32 {
     do_close(st, handle)
+}
+
+/// See [`stop_location_callback`].
+fn do_stop_callback(st: &mut VitaState, handle: u32) -> i32 {
+    if st.location.find(handle).is_none() {
+        return SCE_LOCATION_ERROR_INVALID_HANDLE;
+    }
+    // No callback can be running: the start entry points are deliberately
+    // unimplemented (see the module docs), so there is nothing to stop.
+    SCE_LOCATION_ERROR_NOT_RUNNING_CALLBACK
+}
+
+/// SceInt32 sceLocationStopLocationCallback(SceLocationHandle handle)
+#[hostcall]
+pub(super) fn stop_location_callback(_ctx: &mut GuestCtx, st: &mut VitaState, handle: u32) -> i32 {
+    do_stop_callback(st, handle)
+}
+
+/// SceInt32 sceLocationStopHeadingCallback(SceLocationHandle handle)
+#[hostcall]
+pub(super) fn stop_heading_callback(_ctx: &mut GuestCtx, st: &mut VitaState, handle: u32) -> i32 {
+    do_stop_callback(st, handle)
 }
 
 /// See [`reopen`].
@@ -1278,5 +1304,46 @@ mod tests {
         ] {
             assert_eq!(r.call(f, &[bad, 0x200]), SCE_LOCATION_ERROR_INVALID_HANDLE);
         }
+    }
+
+    /// `sceLocationStopLocationCallback` and `sceLocationStopHeadingCallback`,
+    /// dispatched by their raw NIDs: no callback can be running here, because the
+    /// start entry points are deliberately unimplemented, so a live handle answers
+    /// the published not-running error and an unknown handle the invalid-handle
+    /// error every sibling answers. Neither writes guest memory nor closes the
+    /// handle.
+    #[test]
+    fn stop_callback_refuses_when_no_callback_is_running() {
+        const STOP_LOCATION: u32 = 0xED37_8700;
+        const STOP_HEADING: u32 = 0x92E5_3F94;
+        let not_running = 0x8010_120Bu32 as i32;
+        let invalid_handle = 0x8010_1205u32 as i32;
+        let mut r = Run::new(LocationPermission::Granted, None);
+        let h = r.open_handle();
+        let before = r.bytes.clone();
+        let run = |r: &mut Run, nid: u32, handle: u32| -> i32 {
+            r.regs = [0; REG_COUNT];
+            r.regs[0] = handle;
+            r.regs[13] = 0x3F0;
+            let mut mem = SliceMemory(&mut r.bytes);
+            let mut ctx = GuestCtx::new(&mut r.regs, &mut r.vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut r.st);
+            assert!(
+                matches!(outcome, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            r.regs[0] as i32
+        };
+        assert_eq!(run(&mut r, STOP_LOCATION, h), not_running);
+        assert_eq!(run(&mut r, STOP_HEADING, h), not_running);
+        for handle in [h + 4242, 0] {
+            assert_eq!(run(&mut r, STOP_LOCATION, handle), invalid_handle);
+            assert_eq!(run(&mut r, STOP_HEADING, handle), invalid_handle);
+        }
+        assert_eq!(r.bytes, before, "guest memory untouched");
+        // The refusals left the handle live, and stopping after a close is the
+        // unknown-handle case again.
+        assert_eq!(r.call(close, &[h]), 0);
+        assert_eq!(run(&mut r, STOP_LOCATION, h), invalid_handle);
     }
 }

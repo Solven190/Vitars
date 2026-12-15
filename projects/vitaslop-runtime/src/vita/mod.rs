@@ -2943,6 +2943,12 @@ fn dispatch_inner(
         // through the `World` seam (see `vita::location`).
         sv_nid::LOCATION_OPEN => cont!(location::open(ctx, st)),
         sv_nid::LOCATION_CLOSE => cont!(location::close(ctx, st)),
+        sv_nid::LOCATION_STOP_LOCATION_CALLBACK => {
+            cont!(location::stop_location_callback(ctx, st))
+        }
+        sv_nid::LOCATION_STOP_HEADING_CALLBACK => {
+            cont!(location::stop_heading_callback(ctx, st))
+        }
         sv_nid::LOCATION_REOPEN => cont!(location::reopen(ctx, st)),
         sv_nid::LOCATION_GET_METHOD => cont!(location::get_method(ctx, st)),
         sv_nid::LOCATION_CONFIRM => cont!(location::confirm(ctx, st)),

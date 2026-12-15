@@ -1620,10 +1620,12 @@ pub mod services {
     // SceLibLocation: the positioning service, backed by the HOST's own location
     // provider (see `vita::location`) - real in the browser, absent on a bare desktop.
     // Prototypes: `psp2/location.h`; NIDs: `db/360/SceLibLocation.yml`.
-    // The CALLBACK entry points (Start/StopLocationCallback, Start/StopHeadingCallback)
-    // and SetGpsEmulationFile are deliberately absent - see the module docs.
+    // The callback START entry points and SetGpsEmulationFile are deliberately
+    // absent - see the module docs. The stop pair answers not-running.
     pub const LOCATION_OPEN: u32 = 0xDD27_1661;
     pub const LOCATION_CLOSE: u32 = 0x14FE_76E8;
+    pub const LOCATION_STOP_LOCATION_CALLBACK: u32 = 0xED37_8700;
+    pub const LOCATION_STOP_HEADING_CALLBACK: u32 = 0x92E5_3F94;
     pub const LOCATION_REOPEN: u32 = 0xB1F5_5065;
     pub const LOCATION_GET_METHOD: u32 = 0x188C_E004;
     pub const LOCATION_CONFIRM: u32 = 0xC895_E567;
@@ -3625,6 +3627,8 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::CAMERA_SET_ZOOM => "sceCameraSetZoom",
         sv::LOCATION_OPEN => "sceLocationOpen",
         sv::LOCATION_CLOSE => "sceLocationClose",
+        sv::LOCATION_STOP_LOCATION_CALLBACK => "sceLocationStopLocationCallback",
+        sv::LOCATION_STOP_HEADING_CALLBACK => "sceLocationStopHeadingCallback",
         sv::LOCATION_REOPEN => "sceLocationReopen",
         sv::LOCATION_GET_METHOD => "sceLocationGetMethod",
         sv::LOCATION_CONFIRM => "sceLocationConfirm",
