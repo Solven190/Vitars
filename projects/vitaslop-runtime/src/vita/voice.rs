@@ -49,9 +49,10 @@ use crate::hostcall;
 ///   `TOPOLOGY`        - a connection asked for between ports that cannot carry audio
 const SCE_VOICE_ERROR_ARG_INVALID: i32 = 0x8010_4001u32 as i32;
 
-/// The published FW 3.60 codes [`set_port_attr`] answers with: its header
-/// names both, unlike the sibling entry points above, which keep the
-/// modelled code until their own codes are published per function.
+/// The published FW 3.60 codes [`init`] and [`set_port_attr`] answer
+/// with: the header names both, unlike the sibling entry points above,
+/// which keep the modelled code until their own codes are published
+/// per function.
 const SCE_VOICE_ERROR_INVALID_PORT_ID: i32 = 0x804E_0804u32 as i32;
 const SCE_VOICE_ERROR_INVALID_ARGUMENT: i32 = 0x804E_0805u32 as i32;
 
@@ -120,15 +121,20 @@ fn report_no_session(st: &VitaState) {
     );
 }
 
-/// int sceVoiceInit(SceVoiceInitParam *pArg, SceVoiceVersion version)
+/// int sceVoiceInit(const SceVoiceInitParam *param, SceUInt32 version)
 ///
-/// The parameter block is not read: a service with no session has nothing to configure,
-/// and reading a struct whose layout is not published would be inventing a shape.
+/// The parameter block is not read: a service with no session has nothing to configure.
+/// `version` must be `SCE_VOICE_VERSION` (100); any other version is
+/// `SCE_VOICE_ERROR_INVALID_ARGUMENT` and does not initialise the library.
 #[hostcall]
-pub(super) fn init(_ctx: &mut GuestCtx, st: &mut VitaState, _param: Ptr, _version: u32) -> i32 {
-    report_no_session(st);
-    st.voice.initialised = true;
-    0
+pub(super) fn init(_ctx: &mut GuestCtx, st: &mut VitaState, _param: Ptr, version: u32) -> i32 {
+    if version != 100 {
+        SCE_VOICE_ERROR_INVALID_ARGUMENT
+    } else {
+        report_no_session(st);
+        st.voice.initialised = true;
+        0
+    }
 }
 
 /// int sceVoiceEnd(void)
@@ -728,5 +734,33 @@ mod tests {
             INVALID_PORT_ID,
             "deleted port"
         );
+    }
+
+    /// `sceVoiceInit`, dispatched by its raw NID: a version other than
+    /// `SCE_VOICE_VERSION` (100) is
+    /// `SCE_VOICE_ERROR_INVALID_ARGUMENT`, while the published version
+    /// succeeds as before.
+    #[test]
+    fn init_refuses_a_version_other_than_the_published_one() {
+        const INIT: u32 = 0x805C_C20F;
+        let mut st = VitaState::new(0, 0x800, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x800];
+        let run = |st: &mut VitaState, b: &mut [u8], version: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = 0x100;
+            regs[1] = version;
+            regs[13] = 0x700;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, INIT, &mut ctx, st);
+            assert!(matches!(out, crate::SvcOutcome::Continue));
+            regs[0] as i32
+        };
+        let invalid = 0x804E_0805u32 as i32;
+        assert_eq!(run(&mut st, &mut b, 99), invalid, "version 99");
+        assert_eq!(run(&mut st, &mut b, 101), invalid, "version 101");
+        assert_eq!(run(&mut st, &mut b, 0), invalid, "version 0");
+        assert_eq!(run(&mut st, &mut b, 100), 0, "published version");
     }
 }
