@@ -490,6 +490,8 @@ pub mod libkernel {
     // clib print family.
     pub const CLIB_ABORT: u32 = 0x2F2C_6046;
     pub const CLIB_LOOK_CTYPE_TABLE: u32 = 0xD8EB_BB7E;
+    /// Plain `look_ctype_table` as exported by SceSysmem.
+    pub const LOOK_CTYPE_TABLE_SYSMEM: u32 = 0xCDF7_F155;
     pub const CLIB_PRINTF: u32 = 0xFA26_BC62;
     pub const CLIB_VPRINTF: u32 = 0x5EA3_B6CE;
     pub const CLIB_DPRINTF: u32 = 0x4340_EF77;
@@ -559,7 +561,11 @@ pub mod libkernel {
     pub const STRSTR_SYSMEM: u32 = 0x1304_A69D;
     pub const CLIB_MEMCHR: u32 = 0x407D_6153;
     pub const CLIB_TOLOWER: u32 = 0x4C54_71BC;
+    /// Plain `tolower` as exported by SceSysmem.
+    pub const TOLOWER_SYSMEM: u32 = 0x0021_DAF9;
     pub const CLIB_TOUPPER: u32 = 0xB033_5388;
+    /// Plain `toupper` as exported by SceSysmem.
+    pub const TOUPPER_SYSMEM: u32 = 0xA685_DCB1;
     // clib memory spaces: a general allocator over a block of the title's own memory.
     pub const CLIB_MSPACE_CREATE: u32 = 0x3B9E_301A;
     pub const CLIB_MSPACE_DESTROY: u32 = 0xAE1A_21EC;
@@ -3224,6 +3230,7 @@ pub fn name(func_nid: u32) -> &'static str {
         s::SYNC_VM_DOMAIN => "sceKernelSyncVMDomain",
         lk::CLIB_ABORT => "sceClibAbort",
         lk::CLIB_LOOK_CTYPE_TABLE => "sceClibLookCtypeTable",
+        lk::LOOK_CTYPE_TABLE_SYSMEM => "look_ctype_table",
         lk::CLIB_PRINTF => "sceClibPrintf",
         lk::CLIB_VPRINTF => "sceClibVprintf",
         lk::CLIB_DPRINTF => "sceClibDprintf",
@@ -3284,7 +3291,9 @@ pub fn name(func_nid: u32) -> &'static str {
         lk::CLIB_MEMCHR => "sceClibMemchr",
         paf::MEMCHR => "sce_paf_memchr",
         lk::CLIB_TOLOWER => "sceClibTolower",
+        lk::TOLOWER_SYSMEM => "tolower",
         lk::CLIB_TOUPPER => "sceClibToupper",
+        lk::TOUPPER_SYSMEM => "toupper",
         lk::CLIB_MSPACE_CREATE => "sceClibMspaceCreate",
         lk::CLIB_MSPACE_DESTROY => "sceClibMspaceDestroy",
         lk::CLIB_MSPACE_MALLOC => "sceClibMspaceMalloc",

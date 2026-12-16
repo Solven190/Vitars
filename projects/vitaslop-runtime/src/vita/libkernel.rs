@@ -2721,6 +2721,8 @@ pub(super) fn clib_memchr(ctx: &mut GuestCtx, src: Ptr, c: i32, len: u32) -> Ptr
     }
 }
 
+/// char sceClibLookCtypeTable(char ch)
+/// char look_ctype_table(char ch) (SceSysmem)
 /// Return the ASCII class bits for `ch`, or 0 outside ASCII.
 #[hostcall]
 pub(super) fn clib_look_ctype_table(_ctx: &mut GuestCtx, ch: i32) -> i32 {
@@ -2748,6 +2750,32 @@ pub(super) fn clib_tolower(_ctx: &mut GuestCtx, ch: i32) -> i32 {
 #[hostcall]
 pub(super) fn clib_toupper(_ctx: &mut GuestCtx, ch: i32) -> i32 {
     (ch as u8).to_ascii_uppercase() as i32
+}
+
+/// int tolower(int ch) (SceSysmem)
+/// The plain int form, unlike the char form above: an
+/// uppercase ASCII letter answers its lowercase form and
+/// every other int, EOF included, answers unchanged.
+#[hostcall]
+pub(super) fn sysmem_tolower(_ctx: &mut GuestCtx, ch: i32) -> i32 {
+    if (65..=90).contains(&ch) {
+        ch + 32
+    } else {
+        ch
+    }
+}
+
+/// int toupper(int ch) (SceSysmem)
+/// The plain int form, unlike the char form above: a
+/// lowercase ASCII letter answers its uppercase form and
+/// every other int, EOF included, answers unchanged.
+#[hostcall]
+pub(super) fn sysmem_toupper(_ctx: &mut GuestCtx, ch: i32) -> i32 {
+    if (97..=122).contains(&ch) {
+        ch - 32
+    } else {
+        ch
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -8425,5 +8453,87 @@ mod sysmem_strto_tests {
         assert_eq!(run(&mut b, STRTOLL, [0x600, 0x700, 16]), [16, 0]);
         assert_eq!(end(&b), 0x607);
         assert_eq!(&b[0x100..0x640], &src_area[..], "source area unchanged");
+    }
+}
+
+#[cfg(test)]
+mod sysmem_ctype_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    /// The SceSysmem plain `look_ctype_table`, `tolower`
+    /// and `toupper` exports, dispatched by their raw
+    /// NIDs: the class table answers the published
+    /// SceCTypeFlag bits for ASCII and 0 outside it, and
+    /// the case pair converts ASCII letters and answers
+    /// every other int unchanged, EOF included.
+    #[test]
+    fn sysmem_ctype_and_case_exports_classify_and_convert() {
+        const LOOK_CTYPE_TABLE: u32 = 0xCDF7_F155;
+        const TOLOWER: u32 = 0x0021_DAF9;
+        const TOUPPER: u32 = 0xA685_DCB1;
+        assert_eq!(crate::nid::name(LOOK_CTYPE_TABLE), "look_ctype_table");
+        assert_eq!(crate::nid::name(TOLOWER), "tolower");
+        assert_eq!(crate::nid::name(TOUPPER), "toupper");
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        let before = b.clone();
+        let mut run = |b: &mut [u8], nid: u32, arg: i32| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = arg as u32;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::dispatch(0, nid, &mut ctx, &mut st);
+            assert!(matches!(outcome, SvcOutcome::Continue), "{nid:#010x}");
+            ctx.regs[0] as i32
+        };
+        for (ch, class) in [
+            (0, 0x20),
+            (9, 0x08),
+            (32, 0x18),
+            (33, 0x10),
+            (48, 0x04),
+            (57, 0x04),
+            (65, 0x41),
+            (70, 0x41),
+            (71, 0x01),
+            (90, 0x01),
+            (97, 0x42),
+            (102, 0x42),
+            (103, 0x02),
+            (122, 0x02),
+            (127, 0x20),
+            (128, 0),
+            (255, 0),
+            (-1, 0),
+            (-128, 0),
+        ] {
+            assert_eq!(run(&mut b, LOOK_CTYPE_TABLE, ch), class, "class {ch}");
+        }
+        for (ch, lower, upper) in [
+            (65, 97, 65),
+            (90, 122, 90),
+            (97, 97, 65),
+            (122, 122, 90),
+            (64, 64, 64),
+            (91, 91, 91),
+            (96, 96, 96),
+            (123, 123, 123),
+            (48, 48, 48),
+            (0, 0, 0),
+            (127, 127, 127),
+            (128, 128, 128),
+            (255, 255, 255),
+            (-1, -1, -1),
+            (321, 321, 321),
+            (353, 353, 353),
+        ] {
+            assert_eq!(run(&mut b, TOLOWER, ch), lower, "tolower {ch}");
+            assert_eq!(run(&mut b, TOUPPER, ch), upper, "toupper {ch}");
+        }
+        assert_eq!(&b[..], &before[..], "guest memory unchanged");
     }
 }

@@ -1007,7 +1007,9 @@ fn dispatch_inner(
 
         // --- libkernel: clib string/mem, threads, process ----------------------
         lk_nid::CLIB_ABORT => libkernel::clib_abort(ctx, st),
-        lk_nid::CLIB_LOOK_CTYPE_TABLE => cont!(libkernel::clib_look_ctype_table(ctx, st)),
+        lk_nid::CLIB_LOOK_CTYPE_TABLE | lk_nid::LOOK_CTYPE_TABLE_SYSMEM => {
+            cont!(libkernel::clib_look_ctype_table(ctx, st))
+        }
         lk_nid::CLIB_PRINTF => cont!(libkernel::clib_printf(ctx, st)),
         lk_nid::CLIB_SNPRINTF | lk_nid::SNPRINTF_SYSMEM => {
             cont!(libkernel::clib_snprintf(ctx, st))
@@ -1079,7 +1081,9 @@ fn dispatch_inner(
         lk_nid::CLIB_MEMCHR => cont!(libkernel::clib_memchr(ctx, st)),
         paf_nid::MEMCHR => cont!(libkernel::clib_memchr(ctx, st)),
         lk_nid::CLIB_TOLOWER => cont!(libkernel::clib_tolower(ctx, st)),
+        lk_nid::TOLOWER_SYSMEM => cont!(libkernel::sysmem_tolower(ctx, st)),
         lk_nid::CLIB_TOUPPER => cont!(libkernel::clib_toupper(ctx, st)),
+        lk_nid::TOUPPER_SYSMEM => cont!(libkernel::sysmem_toupper(ctx, st)),
         lk_nid::CLIB_MSPACE_CREATE => cont!(libkernel::clib_mspace_create(ctx, st)),
         lk_nid::CLIB_MSPACE_DESTROY => cont!(libkernel::clib_mspace_destroy(ctx, st)),
         lk_nid::CLIB_MSPACE_MALLOC => cont!(libkernel::clib_mspace_malloc(ctx, st)),
