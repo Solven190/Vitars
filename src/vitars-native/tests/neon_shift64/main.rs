@@ -107,6 +107,46 @@ fn fpscr_after_neon64(hw1: u16, hw2: u16, lo: u64, hi: u64) -> u32 {
 }
 
 
+/// Run one Thumb NEON instruction, then `vmrs r0, fpscr; bx lr`, returning the D2 result
+/// bits and FPSCR. Seeds S0-S3 from `lo`/`hi` (D0/D1 = Q0).
+fn neon_fpscr64(hw1: u16, hw2: u16, lo: u64, hi: u64) -> (u64, u32) {
+    let code: Vec<u8> = [hw1, hw2, 0xeef1u16, 0x0a10, 0x4770]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+    let abi = HostAbi::default();
+    let mut vm =
+        Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    for (n, w) in [lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32].iter().enumerate() {
+        vm.set_s(n as u8, f32::from_bits(*w));
+    }
+    vm.call(BASE).expect("run");
+    (
+        u64::from(vm.get_s_bits(4)) | (u64::from(vm.get_s_bits(5)) << 32),
+        vm.get_reg(0),
+    )
+}
+
+/// Same as [`neon_fpscr64`], but the result is a quadword (Q1 = D2/D3 = S4-S7).
+fn neon_fpscr_q(hw1: u16, hw2: u16, lo: u64, hi: u64) -> (u64, u64, u32) {
+    let code: Vec<u8> = [hw1, hw2, 0xeef1u16, 0x0a10, 0x4770]
+        .iter()
+        .flat_map(|h| h.to_le_bytes())
+        .collect();
+    let abi = HostAbi::default();
+    let mut vm =
+        Vm::new(&code, BASE, true, &[BASE], &[], DEFAULT_MEM_BYTES, &abi).expect("build vm");
+    for (n, w) in [lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32].iter().enumerate() {
+        vm.set_s(n as u8, f32::from_bits(*w));
+    }
+    vm.call(BASE).expect("run");
+    (
+        u64::from(vm.get_s_bits(4)) | (u64::from(vm.get_s_bits(5)) << 32),
+        u64::from(vm.get_s_bits(6)) | (u64::from(vm.get_s_bits(7)) << 32),
+        vm.get_reg(0),
+    )
+}
+
 mod shifts;
 mod fpscr_flags;
 mod fpscr_modes;
