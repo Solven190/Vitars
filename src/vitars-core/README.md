@@ -10,6 +10,16 @@ ABI, and the determinism seam. Holds no CPU engine; the native host supplies one
 the authoritative design record for the host-call and concurrency model; other crates
 point here.
 
+## Layout
+
+- `memory/`, `kernel/`, `host/`, `gpu/` - core systems: guest memory and
+  arenas, kernel objects and synchronization state, host-call state, and the
+  software rasterizer.
+- `hle/` - Vita service handlers grouped by function: `hle/gxm/`, `hle/io/`,
+  `hle/input/`, `hle/media/`, `hle/net/`, `hle/system/`.
+- `vita/mod.rs` - the NID dispatch table; `nid/` - NID constants by library.
+- `host_calls.rs` - the host-call ABI and `VitaState` definition.
+
 ## Host-call ABI
 
 - Guest calls a NID import stub; the engine traps to the host carrying a dense
@@ -19,13 +29,13 @@ point here.
   generates the marshalling glue, so behavior stays hand-written and only the
   register/memory shuffling is generated. A handler declares `&mut VitaState`
   and/or `&mut GuestCtx` params plus its value args; the macro emits the
-  `(ctx, st)` wrapper the dispatch table calls. The `vita/` handlers use it.
+  `(ctx, st)` wrapper the dispatch table calls. The `hle/` handlers use it.
 - **Arg marshalling (realized)**: reads AAPCS args and writes the return. The Vita
   is hardfloat (VFP), so each arg is classified int-class vs float-class by its
   Rust type and pulled from the right register file - integer/pointer from the core
   registers (r0..r3 then stack), `f32`/`f64` from the VFP registers (s0.. / d0..).
   The VFP argument registers (s0..s15) are read at the NID trap alongside the core
-  registers; a float return goes to s0/d0. Verified in `host/hostcall_tests.rs`.
+  registers; a float return goes to s0/d0. Verified in the host-call tests.
 - **Type taxonomy across the boundary** (both directions):
   - Scalars: `u32`/`i32`/`bool` in core registers, `f32`/`f64` in VFP. Direct.
   - Guest pointers: the `Ptr` wrapper (integer class), used for in-params and
@@ -41,7 +51,7 @@ point here.
   vita-headers NID database once the hand-written pattern is proven. Generate the
   glue, never behavior. No monolithic trait of thousands of methods.
 
-## Host module surface (`vita/`)
+## Host module surface (`hle/`)
 
 One file per Sce* module, each exposing `try_dispatch`. Beyond the cube's GXM /
 sysmem / display / ctrl handlers, `libkernel` and `threadmgr` cover a plain C
@@ -49,7 +59,7 @@ program:
 
 - **Variadic calls** (`sceClibPrintf`, `sceClibSnprintf`): the fixed-signature
   `#[hostcall]` macro cannot express these, so they are hand-written and drive the
-  shared C formatter (`vita/cfmt`). The formatter walks the variadic tail per
+  shared C formatter (`hle/media/cfmt`). The formatter walks the variadic tail per
   AAPCS: variadic args are always marshaled as for the base standard (no VFP), so
   every argument is in the core registers then on the stack, and a `double`/`long
   long` takes an 8-byte-aligned (even word-index) slot. `cfmt` models this as a
@@ -62,7 +72,7 @@ program:
   `return` would escape the wrapper, not the handler.
 - **Process control**: `sceKernelExitProcess` returns `SvcOutcome::Halt`, the
   clean run-ending signal (replacing the cube's halt-on-terminate hack).
-- **File IO** (`vita/iofilemgr`): `sceIoOpen/Read/Write/Lseek/Lseek32/Close/
+- **File IO** (`hle/io/iofilemgr`): `sceIoOpen/Read/Write/Lseek/Lseek32/Close/
   Getstat/Mkdir/Remove` over a host virtual filesystem (a path->bytes map in
   `VitaState`). Read files are preloaded by the harness (`VitaState::add_file`);
   write opens create/truncate entries. **fd 1/2 are the captured console** -
@@ -129,7 +139,7 @@ and the engine host performs the call:
 - **Realized (native)**: the threaded scheduler in `vitars-native` runs guest
   threads over Dynarmic, with the shared policy in this crate deciding priority,
   waits and frame counting.
-- **Sync primitives** (`vita/sync`, dual-mode): mutex, semaphore, event flag, and
+- **Sync primitives** (`kernel/sync`, dual-mode): mutex, semaphore, event flag, and
   condition variable. Single-thread bring-up: uncontended success (a wait floors
   the count / assumes the bits set), correct for one thread of control plus
   synchronous workers. Preemptive: a wait that cannot proceed returns
