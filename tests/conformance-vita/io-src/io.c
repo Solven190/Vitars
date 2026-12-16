@@ -43,7 +43,7 @@ int main(void) {
 	/* 4. Create + write a file. */
 	SceUID w = sceIoOpen("ux0:/data/out.bin", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
 	sceClibPrintf("open write: ok=%d\n", w >= 0);
-	sceIoWrite(w, "vitars", 8);
+	sceIoWrite(w, "vitaslop", 8);
 	sceIoClose(w);
 
 	/* 5. Reopen, seek to offset 4, read the rest back. */

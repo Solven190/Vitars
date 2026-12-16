@@ -31,7 +31,7 @@ int main(void) {
 		-42, 42u, 0xbeef, 0xBEEF, 64);
 
 	/* Character, string, and a literal percent. %s dereferences a guest pointer. */
-	sceClibPrintf("char=%c str=%s pct=%%\n", '!', "vitars");
+	sceClibPrintf("char=%c str=%s pct=%%\n", '!', "vitaslop");
 
 	/* Width, zero-pad, left-justify, and forced sign flags. */
 	sceClibPrintf("width=[%5d] zero=[%05d] left=[%-5d] plus=[%+d]\n",

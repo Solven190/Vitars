@@ -741,7 +741,7 @@ pub const OVERRIDABLE: &[&str] = &[
     // `=1`: run the guest's threads IN PARALLEL on several browser workers (the Vita's three
     // cores) instead of one at a time on the run worker. OFF by default, and off is the
     // DETERMINISTIC engine every scripted A/B, capsule and bisection assumes: a parallel run's
-    // interleaving depends on host timing and does not replay. See `vitars_web::smp`.
+    // interleaving depends on host timing and does not replay. See the retired browser build's SMP notes.
     "VITARS_SMP",
     // `1` moves the flip's geometry resolve from the guest render thread to the run worker.
     "VITARS_SMP_ASYNC_RESOLVE",
@@ -1042,7 +1042,10 @@ pub fn log_filter() -> String {
     // Appended LAST so it wins: a user narrowing `VITARS_LOG` must not lose the status
     // channel by accident, and a user who deliberately names `vitars::status` still can
     // (their directive is more specific than the level default they are overriding).
-    match log_filter_base() {
+    // A saved filter from before the rename names `vitaslop::` targets;
+    // translate it so it keeps matching the renamed channels.
+    let base = log_filter_base().map(|b| b.replace("vitaslop::", "vitars::"));
+    match base {
         Some(base) if base.contains("vitars::status") => base,
         Some(base) => format!("{base},{STATUS_TARGET_DIRECTIVE}"),
         None => "warn".to_string(),

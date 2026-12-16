@@ -253,7 +253,13 @@ pub fn parse_knobs(text: &str) -> BTreeMap<String, String> {
         if let Some((k, v)) = line.split_once('=') {
             let k = k.trim();
             if !k.is_empty() && k.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') {
-                out.insert(k.to_string(), v.trim().to_string());
+                // Persisted settings from before the rename carry the
+                // legacy prefix; canonicalize so they keep working.
+                let k = k.strip_prefix("VITASLOP_").map_or_else(
+                    || k.to_string(),
+                    |rest| format!("VITARS_{rest}"),
+                );
+                out.insert(k, v.trim().to_string());
             }
         }
     }

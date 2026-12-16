@@ -232,7 +232,7 @@ fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> (u8, u8, u8) {
 }
 
 /// The two calls the browser-side bench drives, so the number it reports is THIS decoder on
-/// the real path rather than a copy of it. See `vitars_web::frontend::jpeg_bench`.
+/// the real path rather than a copy of it. See the retired browser build's JPEG bench.
 pub fn bench_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     header_dimensions(bytes)
 }

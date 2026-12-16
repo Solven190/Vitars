@@ -43,7 +43,7 @@ impl VitaState {
     /// # Why this exists next to [`debug_sync_dump`](Self::debug_sync_dump)
     /// That dump prints every primitive's whole waiter list and runs to hundreds of lines: it
     /// is a file to read, and the browser panel keeps a bounded number of DISTINCT lines
-    /// (`vitars_web::logging::PAGE_LOG_CAP`), so pasting it there would evict every other
+    /// (the retired browser build's page log cap), so pasting it there would evict every other
     /// finding. This is the same question asked the other way round - per THREAD rather than
     /// per object - and answers "who is stopped, and on what" in as many lines as there are
     /// parked threads.

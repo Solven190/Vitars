@@ -2347,7 +2347,15 @@ pub(crate) fn arm(name: &str) -> Option<&'static str> {
     if let Some(v) = env.get(name) {
         return *v;
     }
-    let v = std::env::var(name).ok().map(|v| &*Box::leak(v.trim().to_string().into_boxed_str()));
+    let v = std::env::var(name)
+        .or_else(|_| {
+            // Pre-rename spelling, so recorded repro commands keep working.
+            name.strip_prefix("VITARS_")
+                .map(|rest| std::env::var(format!("VITASLOP_{rest}")))
+                .unwrap_or(Err(std::env::VarError::NotPresent))
+        })
+        .ok()
+        .map(|v| &*Box::leak(v.trim().to_string().into_boxed_str()));
     env.insert(name.to_string(), v);
     v
 }
@@ -2366,6 +2374,15 @@ pub(super) fn arms() -> &'static std::sync::Mutex<Arms> {
 /// The names are [`SIZE_BANKS_ARM`] and [`SA_DIRECT_ARM`]; anything else is ignored on purpose,
 /// because this is called from a generic knob table and a typo there must not become an arm.
 pub fn set_arm(name: &str, value: &str) {
+    // A knob table persisted before the rename carries the legacy prefix.
+    let canonical;
+    let name = match name.strip_prefix("VITASLOP_") {
+        Some(rest) => {
+            canonical = format!("VITARS_{rest}");
+            &canonical
+        }
+        None => name,
+    };
     if !matches!(
         name,
         SIZE_BANKS_ARM

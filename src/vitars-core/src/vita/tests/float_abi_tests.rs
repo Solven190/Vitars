@@ -9,10 +9,12 @@ fn float_handlers() -> Vec<(String, String)> {
     let dispatch = std::fs::read_to_string(src_dir.join("vita/mod.rs")).expect("read vita/mod.rs");
     let mut paths = Vec::new();
     for line in dispatch.lines() {
-        if let Some(rest) = line.trim().strip_prefix("#[path = \"../") {
-            if let Some(rel) = rest.strip_suffix("\"]") {
-                paths.push(src_dir.join(rel));
-            }
+        if let Some(rel) = line
+            .trim()
+            .strip_prefix("#[path = \"../")
+            .and_then(|rest| rest.strip_suffix("\"]"))
+        {
+            paths.push(src_dir.join(rel));
         }
     }
     for extra in ["gxm/handlers", "system/services"] {
