@@ -556,7 +556,7 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_MEM_SCAN",
     // Fill a shader's guest-memory window from the 64-bit target this frame rendered at that
     // memory, on the GPU, instead of from guest bytes the GPU never wrote back
-    // (gpu/gxm/renderer_pass.rs `fill_windows_from_raw_targets`). `0` is the arm back.
+    // (gpu/gxm/pass.rs `fill_windows_from_raw_targets`). `0` is the arm back.
     // Reachable from the browser because the browser is the product path it changes.
     "VITARS_MEM_WINDOW_FROM_TARGET",
     // `0`: a memory window's bytes that window fill overwrites are still read from guest
@@ -896,7 +896,7 @@ pub const OVERRIDABLE: &[&str] = &[
     // The format-keyed pipeline warm fallback (gpu.rs `warm_by_format`); `=0` is the arm back.
     "VITARS_WARM_BY_FORMAT",
     // `0`: a target with no recorded pass shape is left to synchronous pipeline builds in the
-    // encode instead of being guessed and warmed async (gpu/gxm/renderer_warm.rs).
+    // encode instead of being guessed and warmed async (gpu/gxm/warm.rs).
     "VITARS_WARM_NEW_TARGETS",
     "VITARS_WATCH_READ",
     "VITARS_WATCH_READ_SKIP",

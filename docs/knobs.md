@@ -48,7 +48,7 @@ during boot.
 | `VITARS_CAPSULE_DUMP_VERTS` | src/vitars-native/examples/capsule-replay.rs | - |
 | `VITARS_CAPSULE_EXTENT` | src/vitars-native/examples/capsule-replay.rs | - |
 | `VITARS_CAPSULE_TEX_DIR` | src/vitars-native/examples/capsule-replay.rs | - |
-| `VITARS_CHAIN_DRAWS` | src/vitars-gpu/src/gxm/renderer_pass.rs | - |
+| `VITARS_CHAIN_DRAWS` | src/vitars-gpu/src/gxm/pass.rs | - |
 | `VITARS_CHAIN_LIMIT` | src/vitars-native/src/wgpu_render.rs | `VITARS_CHAIN_LIMIT=N` renders only the frame's first N scenes, which makes the Nth one the image. |
 | `VITARS_CHAIN_SKIP` | src/vitars-native/src/wgpu_render.rs | - |
 | `VITARS_CLOCK_EVERY` | src/vitars-desktop/src/session.rs | `VITARS_CLOCK_EVERY=<frames>`: every that many guest frames, one line of how far the GAME clock, the WALL and the SOUND moved over the window. |
@@ -225,7 +225,7 @@ during boot.
 | `VITARS_GXP_INTERP` | src/vitars-gpu/src/gxm/build_pipeline.rs | - |
 | `VITARS_GXP_INT_PAIRS` | src/vitars-shader/tests/corpus/varyings.rs | >>> EVERY CORPUS PAIR, RE-LINKED WITH EVERY ATTRIBUTE DECLARED A PLAIN INTEGER, VALIDATES. |
 | `VITARS_GXP_KEEP_MODULES` | src/vitars-gpu/src/gxm/build_pipeline.rs | `VITARS_GXP_KEEP_MODULES=1` keeps it, `=0` releases it; unset keeps it: on native, releasing buys nothing (wgpu's pipelines hold their module regardless) and a later pipeline VARIANT of the pair would pay naga's compile again. |
-| `VITARS_GXP_KEYCOLOR` | src/vitars-gpu/src/gxm/renderer_warm.rs | Diagnostic (`VITARS_GXP_KEYCOLOR`): shade every pair a flat colour derived from its own key, keeping its real geometry, depth and blend. |
+| `VITARS_GXP_KEYCOLOR` | src/vitars-gpu/src/gxm/warm.rs | Diagnostic (`VITARS_GXP_KEYCOLOR`): shade every pair a flat colour derived from its own key, keeping its real geometry, depth and blend. |
 | `VITARS_GXP_KEYS` | src/vitars-gpu/src/gxm/gxp_types.rs | Diagnostic (`VITARS_GXP_KEYS=<hex>,<hex>`): recompile ONLY these shader-pair keys (the `gxp draw key` value `VITARS_GXP_DUMP` prints), letting every other draw fall back. |
 | `VITARS_GXP_LIVE` | src/vitars-core/src/host_calls/reflect.rs | Whether the GXP->WGSL recompiler capture path is enabled (env `VITARS_GXP_LIVE`). |
 | `VITARS_GXP_MAD_MASK16` | src/vitars-shader/src/usse/decode/alu.rs | Does `swz_mask16` select destination lane 2 in a 32-bit mad (`VITARS_GXP_MAD_MASK16=0` turns it off)? |
@@ -237,7 +237,7 @@ during boot.
 | `VITARS_GXP_MIPS` | src/vitars-gpu/src/gxm/caches.rs | Whether a chain is built for a seam, ignoring the per-texture exception above. |
 | `VITARS_GXP_MIPS_GUEST_LEVELS` | src/vitars-core/src/software_rasterizer/texture.rs | The same rule the CPU upload applies (`mips_for_texture` in the platform's GXM caches, whose comment carries the measurement); `VITARS_GXP_MIPS_GUEST_LEVELS=0` is the arm back for both. |
 | `VITARS_GXP_NAN_SITES` | src/vitars-gpu/src/gxm/clip.rs | Interpret a pair's vertex program over its OWN mesh and measure what it says about the projection: how many vertices land in front of the eye and how many behind, and how clip `z` relates to clip `w`. |
-| `VITARS_GXP_NATIVE_F16` | src/vitars-gpu/src/gxm/renderer_timestamps.rs | Build both pipelines for a `color_format` render target. |
+| `VITARS_GXP_NATIVE_F16` | src/vitars-gpu/src/gxm/pass_timestamps.rs | Build both pipelines for a `color_format` render target. |
 | `VITARS_GXP_NEGW` | src/vitars-gpu/src/gxm/gxp_types.rs | How to choose the clip-`w` sign correction (`VITARS_GXP_NEGW`). |
 | `VITARS_GXP_NOBLEND` | src/vitars-gpu/src/gxm/gxp_types.rs | Diagnostic (`VITARS_GXP_NOBLEND`): force every recompiled pipeline to REPLACE with a full colour write mask, changing NOTHING else. |
 | `VITARS_GXP_NODEPTH` | src/vitars-gpu/src/gxm/gxp_types.rs | Diagnostic (`VITARS_GXP_NODEPTH`): every recompiled draw keeps its real shading and blending but stops testing depth. |
@@ -292,8 +292,8 @@ during boot.
 | `VITARS_GXP_WGSL_DIR` | src/vitars-shader/tests/corpus/decode.rs | The live renderer can write this with `VITARS_GXP_WGSL_DIR`, but that costs a replay to the frame that binds the pair - minutes for a pair only a menu screen reaches. |
 | `VITARS_GXP_WGSL_LOG` | src/vitars-gpu/src/gxm/build_pipeline.rs | - |
 | `VITARS_GXP_WGSL_OUT` | src/vitars-shader/tests/corpus/profile.rs | Write ONE linked WGSL module per FRAGMENT blob to `VITARS_GXP_WGSL_OUT` - the first vertex in the corpus that links with it, which is enough for any question about the FRAGMENT entry. |
-| `VITARS_GXP_WGSL_OVERRIDE_DIR` | src/vitars-gpu/src/gxm/renderer_warm.rs | >>> TRANSLATE AND COMPILE THE PAIRS THE PATCHER NAMED, ON BACKGROUND THREADS, >>> WHILE THE TITLE IS STILL LOADING - so the frame that first draws them finds both. |
-| `VITARS_GXP_WGSL_OVERRIDE_TEXT` | src/vitars-gpu/src/gxm/renderer_warm.rs | >>> TRANSLATE AND COMPILE THE PAIRS THE PATCHER NAMED, ON BACKGROUND THREADS, >>> WHILE THE TITLE IS STILL LOADING - so the frame that first draws them finds both. |
+| `VITARS_GXP_WGSL_OVERRIDE_DIR` | src/vitars-gpu/src/gxm/warm.rs | >>> TRANSLATE AND COMPILE THE PAIRS THE PATCHER NAMED, ON BACKGROUND THREADS, >>> WHILE THE TITLE IS STILL LOADING - so the frame that first draws them finds both. |
+| `VITARS_GXP_WGSL_OVERRIDE_TEXT` | src/vitars-gpu/src/gxm/warm.rs | >>> TRANSLATE AND COMPILE THE PAIRS THE PATCHER NAMED, ON BACKGROUND THREADS, >>> WHILE THE TITLE IS STILL LOADING - so the frame that first draws them finds both. |
 | `VITARS_GXP_YFLIP` | src/vitars-gpu/src/gxm/gxp_types.rs | Flip clip Y (`VITARS_GXP_YFLIP`, default off). |
 | `VITARS_GXP_ZFIX` | src/vitars-core/src/software_rasterizer/builder.rs | `RenderScene::depth_min`/`depth_scale` are read by exactly two things: the FIXED-FUNCTION MVP pipeline, and the recompiled path under `VITARS_GXP_ZFIX=range`. |
 | `VITARS_HB_CMP` | src/vitars-native/tests/homebrew_qsort.rs | Block trace for one run: set `VITARS_TRACE_BLOCKS=<lo>-<hi>` (emit-time) and `VITARS_HB_N=<n>`; every block entry prints the register file. |
@@ -401,7 +401,7 @@ during boot.
 | `VITARS_RESOLVE_CHUNK` | src/vitars-core/src/host_calls/resolve.rs | `VITARS_RESOLVE_CHUNK=<draws>`: how many draws the RESOLVER reads per hold of the snapshot lock (default 16); `0` holds it for the whole job, which is what this did before. |
 | `VITARS_ROUNDS_PER_FRAME` | src/vitars-native/tests/retail_boot_probe.rs | - |
 | `VITARS_RTT_BG_CACHE` | src/vitars-gpu/src/gpu_state.rs | `VITARS_RTT_BG_CACHE=0` restores the OLD behaviour: a sampler bind group naming a render target is rebuilt every frame instead of being keyed by `rtt_epoch`. |
-| `VITARS_RTT_CLEAR_PROBE` | src/vitars-gpu/src/gxm/renderer_chain.rs | - |
+| `VITARS_RTT_CLEAR_PROBE` | src/vitars-gpu/src/gxm/chain.rs | - |
 | `VITARS_RTT_GAMMA_BY_TEXTURE` | src/vitars-gpu/src/gpu_state.rs | Whether a sampler over a GAMMA-CORRECT render target decodes by the TEXTURE's own gamma mode (the default) rather than always - see the `Bind::RenderedLinear` arm of `make_sampler_bg`. |
 | `VITARS_RTT_PROBE_FIND` | src/vitars-core/src/rtt_writeback.rs | TEMPORARY TELEMETRY (`VITARS_RTT_PROBE_FIND=<rrggbb>[+<rrggbb>...]`): name every written-back target that CONTAINS one of those colours - with the first pixel found, how many match, and the frame. |
 | `VITARS_RTT_PROBE_LOG` | src/vitars-core/src/rtt_writeback.rs | TEMPORARY TELEMETRY (`VITARS_RTT_PROBE_LOG=1`): print every written-back target's texel(24,1) EVERY frame, not once. |
@@ -437,7 +437,7 @@ during boot.
 | `VITARS_SMP_SLOW_EXCLUDE_GXM` | src/vitars-core/src/perf.rs | `VITARS_SMP_SLOW_EXCLUDE_GXM=1` - a MEASUREMENT RIG for the phone proxy only. |
 | `VITARS_SNAPSHOT_BUDGET_MB` | src/vitars-core/src/host_calls/snapshot_cache.rs | `VITARS_SNAPSHOT_BUDGET_MB` overrides it; `=192` is the arm back to the old default. |
 | `VITARS_SOFTWARE` | src/vitars-desktop/src/retail.rs | - |
-| `VITARS_SSAA` | src/vitars-gpu/src/gxm/renderer_timestamps.rs | This antialiases the geometric aliasing of a heavily-tessellated distant mesh (many sub-pixel triangles per final pixel) and coincident-panel z-fighting - the vehicle-speckle a 1x render shows - and mirrors the software oracle's `VITARS_SSAA` / `Framebuffer::downsampled` so both paths stay in lockstep. |
+| `VITARS_SSAA` | src/vitars-gpu/src/gxm/pass_timestamps.rs | This antialiases the geometric aliasing of a heavily-tessellated distant mesh (many sub-pixel triangles per final pixel) and coincident-panel z-fighting - the vehicle-speckle a 1x render shows - and mirrors the software oracle's `VITARS_SSAA` / `Framebuffer::downsampled` so both paths stay in lockstep. |
 | `VITARS_STAGING_TRIM` | src/vitars-gpu/src/gpu_state.rs | The 2026-09-28 memory bounds, each with its arm back (`=0`): `VITARS_SUBRECT_POOL` (reuse sub-rectangle copy textures), `VITARS_RESIDENT_COMPACT_EARLY` (compact a resident heap below its budget instead of doubling), `VITARS_ARENA_TRIM` (drop idle trailing pass arenas), `VITARS_STAGING_TRIM` (destroy surplus free staging chunks). |
 | `VITARS_STALL_CHUNK` | src/vitars-native/tests/retail_boot_probe.rs | - |
 | `VITARS_STALL_WAKE` | src/vitars-native/tests/retail_boot_probe.rs | - |
@@ -499,4 +499,4 @@ during boot.
 | `VITARS_XML_DUMP` | src/vitars-core/src/vita/sce_xml.rs | `VITARS_XML_DUMP=<dir>`: write every document handed to `parse` into `<dir>` as `doc-<n>.xml`, numbered in parse order. |
 | `VITARS_Y` | src/vitars-frontend/src/settings.rs | Parse a `NAME=VALUE` per line knobs box into a map. |
 | `VITARS_YIELD_ELIDE` | src/vitars-core/src/host_calls/state_clock.rs | >>> WHETHER A `sceKernelDelayThread(0)` HAS ANYONE TO GIVE THE CPU TO. |
-| `VITARS_ZLS_PROBE` | src/vitars-gpu/src/gxm/renderer_chain.rs | `VITARS_ZLS_PROBE=<hex depth address>[@<guest frame>]`: one line per pass into that depth surface - its colour target, draw count, zls bits, and what the depth hand-off did (load served, nothing saved, saved) - for the first 48 passes from that frame. |
+| `VITARS_ZLS_PROBE` | src/vitars-gpu/src/gxm/chain.rs | `VITARS_ZLS_PROBE=<hex depth address>[@<guest frame>]`: one line per pass into that depth surface - its colour target, draw count, zls bits, and what the depth hand-off did (load served, nothing saved, saved) - for the first 48 passes from that frame. |

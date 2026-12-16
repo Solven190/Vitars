@@ -464,7 +464,7 @@ mod content_hash_tests {
 /// hard concentric bands; a pass the shadow cannot model must keep its attachment.
 #[cfg(test)]
 mod tile_shadow_tests {
-    use super::renderer_pass::tile_shadow_applies;
+    use super::pass::tile_shadow_applies;
     use wgpu::{TextureFormat as F, TextureUsages as U};
 
     const SAMPLED_TARGET: U = U::RENDER_ATTACHMENT.union(U::TEXTURE_BINDING).union(U::COPY_SRC);
@@ -516,7 +516,7 @@ mod tile_shadow_tests {
 /// last test checks the rule against a per-pixel model of the attachment and its copy.
 #[cfg(test)]
 mod dest_dirty_tests {
-    use super::renderer_pass::{DestDirty, draw_footprint};
+    use super::pass::{DestDirty, draw_footprint};
 
     #[test]
     fn a_footprint_is_the_viewport_rounded_outward_cut_by_the_scissor() {
@@ -740,7 +740,7 @@ mod dest_dirty_tests {
 /// The per-pass price on vertex footprints - see `DestGeomGate`.
 #[cfg(test)]
 mod dest_geom_gate_tests {
-    use super::renderer_pass::DestGeomGate;
+    use super::pass::DestGeomGate;
 
     #[test]
     fn a_pass_that_does_not_earn_its_footprints_skips_them_then_probes_again() {
