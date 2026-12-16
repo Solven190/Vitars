@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 
 use vitaslop_frontend::meta::{AddonMeta, RepatchMeta, UpdateMeta};
 use vitaslop_ingest::pipeline::{DUMP_MAGIC, DUMP_MANIFEST};
-use vitaslop_ingest::rif::decode_zrif;
+use vitaslop_ingest::rif::{decode_zrif, zrif_shape_hint};
 use vitaslop_ingest::stream::{self, ByteSource, DumpSink};
 use vitaslop_ingest::{Error, validate_relative_path};
 
@@ -623,7 +623,10 @@ fn licence_path(work: &Path) -> Result<PathBuf, String> {
         }
         return Ok(work.to_path_buf());
     };
-    let decoded = decode_zrif(&text).map_err(|_| "invalid zRIF licence".to_string())?;
+    let decoded = decode_zrif(&text).map_err(|_| match zrif_shape_hint(&text) {
+        Some(hint) => format!("invalid zRIF licence: {hint}"),
+        None => "invalid zRIF licence".to_string(),
+    })?;
     let decoded_path = work.with_extension("zrif-decoded.bin");
     fs::write(&decoded_path, decoded).map_err(|e| e.to_string())?;
     Ok(decoded_path)

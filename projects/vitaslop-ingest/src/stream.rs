@@ -1164,6 +1164,12 @@ impl PfsLayer {
         let files_db = FilesDb::parse(&read_whole(src, &under(root, "sce_pfs/files.db"))?)?;
         let unicv = UnicvDb::parse(&read_whole(src, &under(root, "sce_pfs/unicv.db"))?)?;
         let rif = Rif::parse(&read_whole(src, &under(root, WORK_BIN_PATH))?)?;
+        // param.sfo is plaintext in every pkg and dump, so the package's own
+        // content id is readable before any decryption.
+        let package_cid = read_whole(src, &under(root, "sce_sys/param.sfo"))
+            .ok()
+            .and_then(|sfo| sfo::text_field(&sfo, "CONTENT_ID"));
+        rif.check_usable(package_cid.as_deref())?;
         let image = PfsImage::new(files_db, unicv)?;
         let crypto = GameData::from_klicensee(&rif.key);
         Ok(PfsLayer { image, rif, crypto })
@@ -1226,7 +1232,18 @@ impl PfsLayer {
                 return Err(Error::Io(format!("short read of {full}")));
             }
             for chunk in buf[..filled].chunks(page) {
-                let pt = self.crypto.decrypt_page(ctx, &keys, idx, chunk)?;
+                let pt = self.crypto.decrypt_page(ctx, &keys, idx, chunk).map_err(|e| {
+                    // Name the file, page and format generation: a bare HMAC
+                    // mismatch cannot tell a wrong licence from an old-format
+                    // image this derivation does not cover yet.
+                    Error::Io(format!(
+                        "{e} ({path} page {idx}, files.db v{}, unicv v{}, key_id {}, dbseed {})",
+                        self.image.files_db.header.version,
+                        self.image.unicv.header.version,
+                        ctx.key_id,
+                        ctx.has_dbseed
+                    ))
+                })?;
                 let take = (pt.len() as u64).min(remaining) as usize;
                 if take > 0 {
                     emit(&pt[..take])?;

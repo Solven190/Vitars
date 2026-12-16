@@ -58,6 +58,54 @@ impl Rif {
     pub fn klicensee(&self) -> [u8; 16] {
         self.key
     }
+
+    /// Refuse a licence that cannot key this title's PFS, with the reason.
+    ///
+    /// Only a NoNpDrm fake RIF carries its klicensee in the clear; a retail
+    /// console-bound RIF's key field is encrypted for one account, so using
+    /// it verbatim can only fail later as an opaque sector HMAC mismatch.
+    /// A fake RIF for a different content id (another region or title) is
+    /// the same trap: sound licence, wrong package. Both are named here,
+    /// before any decryption, instead of surfacing as an integrity failure.
+    pub fn check_usable(&self, expected_content_id: Option<&str>) -> Result<(), Error> {
+        if !self.is_fake() {
+            return Err(Error::Io(
+                "licence is not a NoNpDrm fake licence (console-bound work.bin cannot be used)"
+                    .into(),
+            ));
+        }
+        if self.key == [0u8; KEY_LEN] {
+            return Err(Error::Io("licence carries an empty key".into()));
+        }
+        if let Some(expected) = expected_content_id
+            && !expected.is_empty()
+            && !self.content_id.is_empty()
+            && self.content_id != expected
+        {
+            return Err(Error::Io(format!(
+                "licence does not match this package (licence {}, package {})",
+                self.content_id, expected
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Why pasted text is not even shaped like a zRIF, when that is plain.
+///
+/// A real zRIF is the base64 of a zlib stream with a preset dictionary, so
+/// it always opens with the same three characters and runs to roughly
+/// ninety characters. Text that fails that shape is some other key or a
+/// truncated copy, and saying so beats a bare "invalid".
+pub fn zrif_shape_hint(text: &str) -> Option<&'static str> {
+    let stripped: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if stripped.len() < 70 {
+        return Some("text is too short to be a zRIF licence");
+    }
+    if !stripped.starts_with("KO5") {
+        return Some("text does not start like a zRIF licence");
+    }
+    None
 }
 
 /// Decode a zRIF licence into its 512-byte `work.bin` form.
@@ -302,6 +350,40 @@ mod tests {
         );
         let beside_junk = format!("{} {SYNTHETIC_ZRIF}", "a".repeat(200));
         assert_eq!(decode_zrif(&beside_junk).unwrap().len(), RIF_LEN);
+    }
+
+    fn synthetic_rif(account_id: u64, content_id: &str) -> Rif {
+        Rif {
+            account_id,
+            content_id: content_id.into(),
+            key: [7u8; KEY_LEN],
+        }
+    }
+
+    #[test]
+    fn usable_licence_checks_name_the_reason() {
+        let fake = synthetic_rif(NONPDRM_FAKE_AID, "UP0000-ABCD00001_00-0123456789ABCDEF");
+        assert!(fake.check_usable(Some(&fake.content_id)).is_ok());
+        assert!(fake.check_usable(None).is_ok());
+
+        // A licence for another package is refused by name, not by HMAC.
+        let err = fake
+            .check_usable(Some("EP0000-ABCD00001_00-0123456789ABCDEF"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not match this package"), "{err}");
+
+        // A console-bound licence cannot key PFS offline at all.
+        let retail = synthetic_rif(0x0123_4567_89AB_CDEE, &fake.content_id);
+        let err = retail.check_usable(None).unwrap_err().to_string();
+        assert!(err.contains("console-bound"), "{err}");
+    }
+
+    #[test]
+    fn zrif_shape_hint_names_non_zrif_text() {
+        assert!(zrif_shape_hint(SYNTHETIC_ZRIF).is_none());
+        assert!(zrif_shape_hint("aGVsbG8=").is_some());
+        assert!(zrif_shape_hint(&"A".repeat(88)).is_some());
     }
 
     #[test]

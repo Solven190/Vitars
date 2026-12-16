@@ -370,6 +370,11 @@ fn decrypt_pfs(vfs: &dyn Vfs, root: &str) -> Result<Game, Error> {
     let files_db = FilesDb::parse(&vfs.read(&under(root, "sce_pfs/files.db"))?)?;
     let unicv = UnicvDb::parse(&vfs.read(&under(root, "sce_pfs/unicv.db"))?)?;
     let rif = Rif::parse(&vfs.read(&under(root, "sce_sys/package/work.bin"))?)?;
+    let package_cid = vfs
+        .read(&under(root, "sce_sys/param.sfo"))
+        .ok()
+        .and_then(|sfo| crate::sfo::text_field(&sfo, "CONTENT_ID"));
+    rif.check_usable(package_cid.as_deref())?;
 
     let image = PfsImage::new(files_db, unicv)?;
     let crypto = GameData::from_klicensee(&rif.key);
