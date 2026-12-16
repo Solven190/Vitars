@@ -174,12 +174,7 @@ fn decode_zrif_candidate(text: &str) -> Result<Vec<u8>, Error> {
     if compressed.len() < header_len + 5 {
         return Err(Error::BadMagic("zRIF licence"));
     }
-    let expected_adler = u32::from_be_bytes(
-        compressed[compressed.len() - 4..]
-            .try_into()
-            .map_err(|_| Error::BadMagic("zRIF licence"))?,
-    );
-    let payload = &compressed[header_len..compressed.len() - 4];
+    let payload = &compressed[header_len..];
 
     // The dictionary is the output window preceding the licence.
     let window = dict.len();
@@ -193,12 +188,24 @@ fn decode_zrif_candidate(text: &str) -> Result<Vec<u8>, Error> {
         window,
         miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
     );
-    if status != miniz_oxide::inflate::TINFLStatus::Done
-        || consumed != payload.len()
-        || written != RIF_LEN
-    {
+    if status != miniz_oxide::inflate::TINFLStatus::Done || written != RIF_LEN {
         return Err(Error::BadMagic("zRIF licence"));
     }
+    // The Adler follows the deflate stream, but some licence sources pad
+    // the base64 with 'A' instead of '=', leaving zero bytes after it.
+    // Those zeros are inert padding; anything else after the Adler is not
+    // part of a sound licence.
+    let Some(adler_bytes) = payload.get(consumed..consumed + 4) else {
+        return Err(Error::BadMagic("zRIF licence"));
+    };
+    if payload[consumed + 4..].iter().any(|&b| b != 0) {
+        return Err(Error::BadMagic("zRIF licence"));
+    }
+    let expected_adler = u32::from_be_bytes(
+        adler_bytes
+            .try_into()
+            .map_err(|_| Error::BadMagic("zRIF licence"))?,
+    );
     let rif = out[window..window + RIF_LEN].to_vec();
     if adler32(&rif) != expected_adler {
         return Err(Error::BadMagic("zRIF licence"));
@@ -408,6 +415,22 @@ mod tests {
             assert_eq!(parsed.content_id, "UP0000-ABCD00001_00-0123456789ABCDEF");
             assert!(zrif_shape_hint(variant).is_none());
         }
+    }
+
+    #[test]
+    fn decodes_zrif_padded_with_a_instead_of_equals() {
+        // Some licence sources pad the base64 with 'A' instead of '=',
+        // leaving zero bytes after the stream Adler. The licence inside is
+        // sound, so the padding must not refuse it.
+        let a_padded = SYNTHETIC_ZRIF.replace('=', "A");
+        let rif = decode_zrif(&a_padded).expect("decode A-padded zRIF");
+        assert_eq!(rif.len(), RIF_LEN);
+        assert!(Rif::parse(&rif).expect("parse decoded RIF").is_fake());
+
+        // A non-zero byte after the Adler is not padding and stays refused.
+        let mut raw = decode_base64(SYNTHETIC_ZRIF).expect("base64");
+        raw.push(1);
+        assert!(decode_zrif(&encode_base64_for_test(&raw)).is_err());
     }
 
     #[test]
