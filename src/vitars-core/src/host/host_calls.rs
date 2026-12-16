@@ -770,6 +770,8 @@ pub enum IdleKind {
     RwLock,
     /// A `sceKernelWaitEvent` parked on an armed timer event.
     Timer,
+    /// A timed `sceKernelWaitThreadEnd`.
+    Thread,
 }
 
 impl IdleKind {
@@ -785,6 +787,7 @@ impl IdleKind {
             IdleKind::MsgPipe => "msgpipe",
             IdleKind::RwLock => "rwlock",
             IdleKind::Timer => "timer",
+            IdleKind::Thread => "thread",
         }
     }
 }
@@ -1064,10 +1067,8 @@ pub struct VitaState {
     // it leaves its boot screen. See [`OneShotCallback`] and [`Self::pump_np_callback`].
     np_service_cb: OneShotCallback,
     net_inet_cb: OneShotCallback,
-    /// (waiter thread id, target thread id, stat pointer) for threads parked in a
-    /// join. `stat` is the guest `int *` the joiner passed to `sceKernelWaitThreadEnd`
-    /// (0 = NULL); the target's exit code is written there when the join completes.
-    join_waiters: Vec<(i32, i32, u32)>,
+    /// Threads parked in a join - see [`JoinWaiter`].
+    join_waiters: Vec<JoinWaiter>,
     /// `...CB` waits interrupted for callback delivery, resumed when the
     /// delivery thread ends - see [`CbWaitResume`].
     cb_wait_resumes: Vec<CbWaitResume>,

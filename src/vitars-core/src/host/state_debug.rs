@@ -22,7 +22,8 @@ impl VitaState {
         if let Some((_, deadline)) = self.sleep_waiters.iter().find(|(t, _)| *t == thid) {
             return format!("sleeping until_us={deadline} (now {})", self.virtual_us);
         }
-        if let Some((_, target, _)) = self.join_waiters.iter().find(|(t, _, _)| *t == thid) {
+        if let Some(j) = self.join_waiters.iter().find(|j| j.waiter == thid) {
+            let target = j.target;
             return format!("joining thid={target:#x}");
         }
         // `sceKernelWaitSignal` is UNTIMED: it buys no idle clock, so

@@ -179,8 +179,8 @@ impl VitaState {
                     .or_else(|| {
                         self.cb_wait_resumes
                             .iter()
-                            .find(|r| r.waiter.uid == uid)
-                            .map(|r| r.waiter.thid)
+                            .find(|r| matches!(r.kind, CbWaitKind::Event(_)) && r.kind.uid() == uid)
+                            .map(|r| r.owner)
                     })
                     .map(|thid| (deadline, thid))
             })
@@ -193,7 +193,7 @@ impl VitaState {
                 + self
                     .cb_wait_resumes
                     .iter()
-                    .filter(|r| r.waiter.uid == c)
+                    .filter(|r| matches!(r.kind, CbWaitKind::Event(_)) && r.kind.uid() == c)
                     .count() as u32
         })
     }

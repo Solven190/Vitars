@@ -965,26 +965,22 @@ fn dispatch_inner(
         sync_nid::UNLOCK_READ_RW_LOCK => cont!(sync::unlock_rwlock(ctx, st, false)),
         sync_nid::UNLOCK_WRITE_RW_LOCK => cont!(sync::unlock_rwlock(ctx, st, true)),
         sync_nid::CANCEL_RW_LOCK => cont!(sync::cancel_rwlock(ctx, st)),
-        // `sceKernelWaitSemaCB` is the same wait, at which the kernel also delivers
-        // the calling thread's pending async callbacks. Callback delivery here is
-        // driven by the scheduler (the display queue runs its callbacks on its own
-        // serialized path), so there is no separate pump to run at this point - but
-        // the WAIT itself is the load-bearing behaviour and must be identical, which
-        // is why it shares the handler rather than getting a weaker one.
-        sync_nid::WAIT_SEMA
-        | sync_nid::WAIT_SEMA_UNDERSCORE
-        | lk_nid::WAIT_SEMA_CB
-        | sync_nid::WAIT_SEMA_CB_UNDERSCORE => sync::wait_sema(ctx, st),
+        // `sceKernelWaitSemaCB` also delivers the calling thread's pending
+        // callbacks before and during the wait, then resumes the same wait.
+        sync_nid::WAIT_SEMA | sync_nid::WAIT_SEMA_UNDERSCORE => sync::wait_sema(ctx, st, false),
+        lk_nid::WAIT_SEMA_CB | sync_nid::WAIT_SEMA_CB_UNDERSCORE => {
+            sync::wait_sema(ctx, st, true)
+        }
         sync_nid::SIGNAL_SEMA => cont!(sync::signal_sema(ctx, st)),
         sync_nid::POLL_SEMA => cont!(sync::poll_sema(ctx, st)),
         sync_nid::DELETE_SEMA => cont!(sync::delete_sema(ctx, st)),
         sync_nid::CREATE_COND | sync_nid::CREATE_COND_UNDERSCORE => {
             cont!(sync::create_cond(ctx, st))
         }
-        sync_nid::WAIT_COND
-        | sync_nid::WAIT_COND_UNDERSCORE
-        | sync_nid::WAIT_COND_CB
-        | sync_nid::WAIT_COND_CB_UNDERSCORE => sync::wait_cond(ctx, st),
+        sync_nid::WAIT_COND | sync_nid::WAIT_COND_UNDERSCORE => sync::wait_cond(ctx, st, false),
+        sync_nid::WAIT_COND_CB | sync_nid::WAIT_COND_CB_UNDERSCORE => {
+            sync::wait_cond(ctx, st, true)
+        }
         sync_nid::SIGNAL_COND => cont!(sync::signal_cond(ctx, st, false)),
         sync_nid::SIGNAL_COND_ALL => cont!(sync::signal_cond(ctx, st, true)),
         sync_nid::SIGNAL_COND_TO => cont!(sync::signal_cond_to(ctx, st)),
@@ -1158,10 +1154,12 @@ fn dispatch_inner(
         lk_nid::START_THREAD | lk_nid::START_THREAD_UNDERSCORE => libkernel::start_thread(ctx, st),
         // Join can block under the preemptive scheduler.
         // ...CB is the same join with callback delivery; see `WAIT_SEMA_CB` above.
-        lk_nid::WAIT_THREAD_END
-        | lk_nid::WAIT_THREAD_END_CB
-        | lk_nid::WAIT_THREAD_END_UNDERSCORE
-        | lk_nid::WAIT_THREAD_END_CB_UNDERSCORE => libkernel::wait_thread_end(ctx, st),
+        lk_nid::WAIT_THREAD_END | lk_nid::WAIT_THREAD_END_UNDERSCORE => {
+            libkernel::wait_thread_end(ctx, st, false)
+        }
+        lk_nid::WAIT_THREAD_END_CB | lk_nid::WAIT_THREAD_END_CB_UNDERSCORE => {
+            libkernel::wait_thread_end(ctx, st, true)
+        }
         lk_nid::GET_THREAD_ID => cont!(libkernel::get_thread_id(ctx, st)),
         lk_nid::GET_THREAD_EXIT_STATUS => cont!(libkernel::get_thread_exit_status(ctx, st)),
         lk_nid::GET_TLS_ADDR => cont!(libkernel::get_tls_addr(ctx, st)),

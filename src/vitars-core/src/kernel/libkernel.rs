@@ -172,16 +172,39 @@ pub(super) fn start_thread(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome
 /// Single-thread model: the worker already ran (synchronously at start), so its
 /// exit code is available immediately - write it through `stat` and succeed.
 /// Preemptive: if the target is still running, park the caller
-/// ([`SvcOutcome::Block`]) until it ends; the wake means it has finished. NOTE:
-/// `stat` is written only when the target had already finished at the call - the
-/// blocked path cannot write it at wake time (the handler does not re-run and has
-/// no memory access there), so a caller needing the code across a real wait should
-/// read it another way. Callers that pass NULL (the common case) are unaffected.
-pub(super) fn wait_thread_end(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+/// ([`SvcOutcome::Block`]) until it ends or the timeout expires; `stat` and
+/// the remaining timeout are written at wake time through the stat-write
+/// channel. A zero timeout polls.
+pub(super) fn wait_thread_end(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    callback: bool,
+) -> SvcOutcome {
     let thid = ctx.arg(0) as i32;
     let stat = ctx.arg(1);
+    let timeout_ptr = ctx.arg(2);
+    let timeout_us = (timeout_ptr != 0).then(|| ctx.read_u32(timeout_ptr));
     ctx.ret(0);
-    if st.is_preemptive() && !st.join_block(thid, stat) {
+    if callback
+        && st.is_preemptive()
+        && st.cb_wait_start_thread(thid, stat, timeout_us, timeout_ptr)
+    {
+        return SvcOutcome::Block;
+    }
+    if st.is_preemptive() && timeout_us == Some(0) && st.join_would_block(thid) {
+        ctx.write_u32(timeout_ptr, 0);
+        ctx.ret(crate::host_calls::SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+        return SvcOutcome::Continue;
+    }
+    if st.is_preemptive()
+        && !st.join_block_timed(
+            thid,
+            stat,
+            timeout_us.map(|t| st.now_us() + t as u64),
+            timeout_ptr,
+            callback,
+        )
+    {
         // Parked; the target is still running. `join_block` recorded the waiter and
         // its `stat` pointer, so the exit code is delivered when the target ends (the
         // handler cannot re-run at wake time - see `VitaState::take_stat_writes`).
@@ -3165,7 +3188,6 @@ pub(super) fn stack_chk_fail(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutco
         ctx.regs[14],
     ))
 }
-
 
 #[cfg(test)]
 #[path = "libkernel_tests.rs"]

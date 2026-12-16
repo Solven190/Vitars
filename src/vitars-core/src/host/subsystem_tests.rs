@@ -73,9 +73,9 @@ fn a_semaphore_signal_wakes_satisfiable_waiters_in_order() {
     let mut s = SyncObjects::default();
     let mut q = Queues::default();
     s.create_sema(0x100, "s", 0, 0, 8);
-    s.sema_block(0x100, 1, 2, None, (0, 0, 0, 0));
-    s.sema_block(0x100, 2, 1, None, (0, 0, 0, 0));
-    s.sema_block(0x100, 3, 1, None, (0, 0, 0, 0));
+    s.sema_block(0x100, 1, 2, None, (0, 0, 0, 0), false, 0);
+    s.sema_block(0x100, 2, 1, None, (0, 0, 0, 0), false, 0);
+    s.sema_block(0x100, 3, 1, None, (0, 0, 0, 0), false, 0);
     s.sema_signal_wake(&mut q.sched(0, 9), 0x100, 3);
     assert_eq!(q.wakes, vec![1, 2], "need 2 then need 1; the third waits");
     assert_eq!(

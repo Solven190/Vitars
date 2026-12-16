@@ -699,7 +699,14 @@ impl VitaState {
             priority,
         });
         self.kcallbacks.note_delivery(thid, uid);
-        self.join_waiters.push((owner, thid, 0));
+        self.join_waiters.push(JoinWaiter {
+            waiter: owner,
+            target: thid,
+            stat: 0,
+            callback: false,
+            deadline: None,
+            timeout_addr: 0,
+        });
         Some(thid)
     }
 
@@ -755,6 +762,24 @@ impl VitaState {
                 d,
                 IdleOwner {
                     kind: IdleKind::EventFlag,
+                    thid,
+                },
+            )),
+            (None, None) => None,
+        };
+        let sync_earliest = match (sync_earliest, self.join_deadline()) {
+            (Some(a), Some((d, thid))) if d < a.0 => Some((
+                d,
+                IdleOwner {
+                    kind: IdleKind::Thread,
+                    thid,
+                },
+            )),
+            (Some(a), _) => Some(a),
+            (None, Some((d, thid))) => Some((
+                d,
+                IdleOwner {
+                    kind: IdleKind::Thread,
                     thid,
                 },
             )),
@@ -898,6 +923,7 @@ impl VitaState {
             self.sync
                 .expire_waits(&mut cx, &mut self.timeout_wakes, clock, frame);
         }
+        self.expire_joins();
         if self.pending_wakes.len() > wakes_before {
             let woke = self.pending_wakes[wakes_before..].to_vec();
             self.timeout_wakes.extend(woke);

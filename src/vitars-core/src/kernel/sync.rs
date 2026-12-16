@@ -11,7 +11,7 @@ use super::*;
 
 /// `SCE_KERNEL_ERROR_WAIT_DELETE_COND`: a cond waiter released because its condition
 /// variable was deleted (the cond family's own spelling of WAIT_DELETE).
-const SCE_KERNEL_ERROR_WAIT_DELETE_COND: u32 = 0x8002_81A4;
+pub(super) const SCE_KERNEL_ERROR_WAIT_DELETE_COND: u32 = 0x8002_81A4;
 
 /// `SCE_KERNEL_ATTR_OPENABLE`: a sync object may be resolved by name through
 /// `sceKernelOpen*`.
@@ -80,6 +80,16 @@ impl Sched<'_> {
     #[inline]
     fn stat_write(&mut self, addr: u32, value: u32) {
         self.stat_writes.push((addr, value));
+    }
+
+    /// Write a wait's remaining timeout through its timeout word.
+    fn write_remaining(&mut self, addr: u32, deadline: Option<u64>) {
+        if addr != 0
+            && let Some(deadline) = deadline
+        {
+            let remaining = deadline.saturating_sub(self.now).min(u32::MAX as u64);
+            self.stat_write(addr, remaining as u32);
+        }
     }
 }
 
@@ -195,6 +205,8 @@ struct CondRec {
 struct CondWaiter {
     thid: i32,
     deadline: Option<u64>,
+    callback: bool,
+    timeout_addr: u32,
 }
 
 /// A thread parked in `sceKernelWaitSema`: which semaphore, which thread, how many
@@ -207,6 +219,8 @@ struct SemaWaiter {
     thid: i32,
     need: i32,
     deadline: Option<u64>,
+    callback: bool,
+    timeout_addr: u32,
     /// Clock and its sources `(clock, quanta, wall, idle)` when the wait began - so a wait that
     /// TIMES OUT can say what produced the guest time it waited through. See
     /// [`timed_out_waits`].
@@ -271,6 +285,7 @@ struct MsgPipeWaiter {
 /// wait. Released when a `sceKernelSetEventFlag` satisfies the pattern (the match
 /// pattern is then written through `out_addr` via the pending stat-write channel)
 /// or the deadline passes.
+#[derive(Clone, Copy)]
 pub(super) struct EvfWaiter {
     pub(super) uid: i32,
     pub(super) thid: i32,
@@ -292,17 +307,61 @@ pub(super) struct EvfWaiter {
     pub(super) callback: bool,
 }
 
-/// A `...CB` wait interrupted for callback delivery: the wait to resume when
-/// the delivery thread ends, with its timeout budget paused meanwhile.
-/// `release` records a delete/cancel that landed during delivery; `pulsed`
-/// the pattern of a timer pulse that fired during delivery, which leaves
-/// nothing set for the resumed wait to observe.
+/// Which wait a `...CB` delivery interrupted. The waiter leaves its queue
+/// while the callback runs and the wait is re-examined afterward, so queue
+/// position and transient signals are not preserved across delivery.
+#[derive(Clone, Copy)]
+pub(super) enum CbWaitKind {
+    Event(EvfWaiter),
+    Sema { uid: i32, need: i32, timeout_addr: u32 },
+    Cond { uid: i32, mutex: i32, timeout_addr: u32 },
+    Thread { target: i32, stat: u32, timeout_addr: u32 },
+}
+
+impl CbWaitKind {
+    /// The sync object uid this wait names, for delete/cancel recording.
+    pub(super) fn uid(&self) -> i32 {
+        match *self {
+            CbWaitKind::Event(w) => w.uid,
+            CbWaitKind::Sema { uid, .. } | CbWaitKind::Cond { uid, .. } => uid,
+            CbWaitKind::Thread { target, .. } => target,
+        }
+    }
+}
+
+/// A `...CB` wait interrupted for callback delivery, resumed when the
+/// delivery thread ends. Event waits pause their timeout budget
+/// (`remaining`) and record delete/cancel (`release`) and timer pulses
+/// (`pulsed`) during delivery; the other waits keep one absolute
+/// `deadline` for the whole call and re-examine their object afterward.
 pub(super) struct CbWaitResume {
     pub(super) delivery: i32,
-    pub(super) waiter: EvfWaiter,
+    pub(super) owner: i32,
+    pub(super) kind: CbWaitKind,
     pub(super) remaining: Option<u64>,
+    pub(super) deadline: Option<u64>,
     pub(super) release: Option<u32>,
     pub(super) pulsed: Option<u32>,
+}
+
+/// A parked `...CB` wait taken out of its queue for callback interruption,
+/// with its queue index so a delivery that cannot start restores it.
+pub(super) enum CbParked {
+    Event(EvfWaiter, usize),
+    Sema { uid: i32, need: i32, timeout_addr: u32, deadline: Option<u64>, index: usize, began: (u64, u64, u64, u64) },
+    Cond { uid: i32, mutex: i32, timeout_addr: u32, deadline: Option<u64>, index: usize },
+}
+
+/// A thread parked joining another (`sceKernelWaitThreadEnd`), or an owner
+/// parked joining its callback delivery thread (`callback: false`).
+#[derive(Clone, Copy)]
+pub(super) struct JoinWaiter {
+    pub(super) waiter: i32,
+    pub(super) target: i32,
+    pub(super) stat: u32,
+    pub(super) callback: bool,
+    pub(super) deadline: Option<u64>,
+    pub(super) timeout_addr: u32,
 }
 
 /// Queue a blocked event wait's remaining timeout, if it gave one.
@@ -470,16 +529,37 @@ impl SyncObjects {
         need: i32,
         deadline: Option<u64>,
         began: (u64, u64, u64, u64),
+        callback: bool,
+        timeout_addr: u32,
     ) {
         self.sema_waiters.push(SemaWaiter {
             uid,
             thid,
             need,
             deadline,
+            callback,
+            timeout_addr,
             began,
         });
     }
 
+    /// Reinsert a sema waiter at its old queue index (delivery rollback).
+    pub(super) fn sema_reinsert(&mut self, thid: i32, index: usize, parked: CbParked) {
+        if let CbParked::Sema { uid, need, timeout_addr, deadline, began, .. } = parked {
+            let index = index.min(self.sema_waiters.len());
+            self.sema_waiters.insert(index, SemaWaiter {
+                uid,
+                thid,
+                need,
+                deadline,
+                callback: true,
+                timeout_addr,
+                began,
+            });
+        }
+    }
+
+    /// Signal and release satisfied waiters.
     pub(super) fn sema_signal_wake(&mut self, cx: &mut Sched, uid: i32, n: i32) {
         self.sema_signal(uid, n);
         loop {
@@ -497,11 +577,19 @@ impl SyncObjects {
             let Some(idx) = next else { break };
             let w = self.sema_waiters.remove(idx);
             self.sema_signal(uid, -w.need); // consume the count for the woken waiter
+            cx.write_remaining(w.timeout_addr, w.deadline);
             wake!(cx, w.thid);
         }
     }
 
-    pub(super) fn sema_cancel(&mut self, cx: &mut Sched, uid: i32, set_count: i32) -> Option<i32> {
+    /// Cancel: release every waiter and reset the count. Returns the waiter
+    /// count, or `None` for an unknown uid.
+    pub(super) fn sema_cancel(
+        &mut self,
+        cx: &mut Sched,
+        uid: i32,
+        set_count: i32,
+    ) -> Option<i32> {
         let init = self.semaphores.iter().find(|s| s.uid == uid)?.init;
         let (waiters, need): (i32, i32) = self
             .sema_waiters
@@ -527,13 +615,14 @@ impl SyncObjects {
         let mut waiters = Vec::new();
         self.sema_waiters.retain(|w| {
             if w.uid == uid {
-                waiters.push(w.thid);
+                waiters.push((w.thid, w.timeout_addr, w.deadline));
                 false
             } else {
                 true
             }
         });
-        for thid in waiters {
+        for (thid, timeout_addr, deadline) in waiters {
+            cx.write_remaining(timeout_addr, deadline);
             wake!(cx, thid);
             cx.resume_code(thid, SCE_KERNEL_ERROR_WAIT_DELETE);
         }
@@ -1496,6 +1585,12 @@ impl SyncObjects {
         queued.len() + heavy.len()
     }
 
+    /// Queue a cond waiter's mutex re-acquisition for the scheduler's
+    /// deferred settle, where guest memory is reachable.
+    pub(super) fn defer_mutex_acquire(&mut self, mutex: i32, thid: i32) {
+        self.pending_mutex_acquires.push((mutex, thid));
+    }
+
     // condition variables
 
     pub(super) fn create_cond(&mut self, uid: i32, name: &str, attr: u32, mutex_uid: i32) {
@@ -1534,20 +1629,52 @@ impl SyncObjects {
         w: &mut dyn GuestWords,
         uid: i32,
         deadline: Option<u64>,
+        callback: bool,
+        timeout_addr: u32,
     ) {
         let Some(mutex) = self.conds.iter().find(|c| c.uid == uid).map(|c| c.mutex) else {
             return;
         };
         let _ = self.mutex_unlock(cx, w, mutex, 1);
         let cur = cx.current;
+        self.cond_reblock(uid, cur, deadline, callback, timeout_addr);
+    }
+
+    /// Queue a cond waiter whose mutex is already released.
+    pub(super) fn cond_reblock(
+        &mut self,
+        uid: i32,
+        thid: i32,
+        deadline: Option<u64>,
+        callback: bool,
+        timeout_addr: u32,
+    ) {
         if let Some(c) = self.conds.iter_mut().find(|c| c.uid == uid) {
             c.waiters.push(CondWaiter {
-                thid: cur,
+                thid,
                 deadline,
+                callback,
+                timeout_addr,
             });
         }
     }
 
+    /// Reinsert a cond waiter at its old queue index (delivery rollback).
+    pub(super) fn cond_reinsert(&mut self, thid: i32, index: usize, parked: CbParked) {
+        if let CbParked::Cond { uid, timeout_addr, deadline, .. } = parked
+            && let Some(c) = self.conds.iter_mut().find(|c| c.uid == uid)
+        {
+            let index = index.min(c.waiters.len());
+            c.waiters.insert(index, CondWaiter {
+                thid,
+                deadline,
+                callback: true,
+                timeout_addr,
+            });
+        }
+    }
+
+    /// Signal one (or all) cond waiters.
     pub(super) fn cond_signal(
         &mut self,
         cx: &mut Sched,
@@ -1559,20 +1686,18 @@ impl SyncObjects {
             let Some(c) = self.conds.iter_mut().find(|c| c.uid == uid) else {
                 return;
             };
-            let woken: Vec<i32> = if all {
+            let woken: Vec<CondWaiter> = if all {
                 std::mem::take(&mut c.waiters)
-                    .into_iter()
-                    .map(|w| w.thid)
-                    .collect()
             } else if c.waiters.is_empty() {
                 Vec::new()
             } else {
-                vec![c.waiters.remove(0).thid]
+                vec![c.waiters.remove(0)]
             };
             (c.mutex, woken)
         };
-        for thid in woken {
-            self.mutex_acquire_for(cx, w, mutex, thid);
+        for waiter in woken {
+            cx.write_remaining(waiter.timeout_addr, waiter.deadline);
+            self.mutex_acquire_for(cx, w, mutex, waiter.thid);
         }
     }
 
@@ -1592,19 +1717,19 @@ impl SyncObjects {
         let Some(pos) = c.waiters.iter().position(|waiter| waiter.thid == target) else {
             return;
         };
-        c.waiters.remove(pos);
+        let waiter = c.waiters.remove(pos);
         let mutex = c.mutex;
+        cx.write_remaining(waiter.timeout_addr, waiter.deadline);
         self.mutex_acquire_for(cx, w, mutex, target);
     }
 
     /// Destroy condition variable `uid`: drop the record and release every parked
-    /// waiter with `SCE_KERNEL_ERROR_WAIT_DELETE_COND`, re-acquiring the associated
-    /// mutex for each first - a cond wait returns holding its mutex, on an error path
-    /// as on a signal. `false` for an unknown uid.
+    /// waiter with `SCE_KERNEL_ERROR_WAIT_DELETE_COND`, without re-acquiring the
+    /// associated mutex. `false` for an unknown uid.
     pub(super) fn delete_cond(
         &mut self,
         cx: &mut Sched,
-        w: &mut dyn GuestWords,
+        _w: &mut dyn GuestWords,
         uid: i32,
     ) -> bool {
         let Some(idx) = self.conds.iter().position(|c| c.uid == uid) else {
@@ -1612,8 +1737,9 @@ impl SyncObjects {
         };
         let c = self.conds.remove(idx);
         for waiter in c.waiters {
+            cx.write_remaining(waiter.timeout_addr, waiter.deadline);
             cx.resume_code(waiter.thid, SCE_KERNEL_ERROR_WAIT_DELETE_COND);
-            self.mutex_acquire_for(cx, w, c.mutex, waiter.thid);
+            wake!(cx, waiter.thid);
         }
         true
     }
@@ -1940,22 +2066,117 @@ impl SyncObjects {
         }
     }
 
-    /// Take thread `thid`'s parked `...CB` wait, if it has one.
-    pub(super) fn take_cb_waiter(&mut self, thid: i32) -> Option<EvfWaiter> {
-        let idx = self
+    /// Take thread `thid`'s parked `...CB` wait out of its queue for
+    /// callback interruption.
+    pub(super) fn take_cb_waiter(&mut self, thid: i32) -> Option<CbParked> {
+        if let Some(idx) = self
             .evf_waiters
             .iter()
+            .position(|w| w.thid == thid && w.callback)
+        {
+            return Some(CbParked::Event(self.evf_waiters.remove(idx), idx));
+        }
+        if let Some(idx) = self
+            .sema_waiters
+            .iter()
+            .position(|w| w.thid == thid && w.callback)
+        {
+            let w = self.sema_waiters.remove(idx);
+            return Some(CbParked::Sema {
+                uid: w.uid,
+                need: w.need,
+                timeout_addr: w.timeout_addr,
+                deadline: w.deadline,
+                index: idx,
+                began: w.began,
+            });
+        }
+        for c in &mut self.conds {
+            if let Some(idx) = c
+                .waiters
+                .iter()
+                .position(|w| w.thid == thid && w.callback)
+            {
+                let w = c.waiters.remove(idx);
+                return Some(CbParked::Cond {
+                    uid: c.uid,
+                    mutex: c.mutex,
+                    timeout_addr: w.timeout_addr,
+                    deadline: w.deadline,
+                    index: idx,
+                });
+            }
+        }
+        None
+    }
+
+    /// Take thread `thid`'s parked cond wait on `uid` specifically.
+    pub(super) fn take_cb_cond_waiter(&mut self, thid: i32, uid: i32) -> Option<CbParked> {
+        let c = self.conds.iter_mut().find(|c| c.uid == uid)?;
+        let idx = c
+            .waiters
+            .iter()
             .position(|w| w.thid == thid && w.callback)?;
-        Some(self.evf_waiters.remove(idx))
+        let w = c.waiters.remove(idx);
+        Some(CbParked::Cond {
+            uid,
+            mutex: c.mutex,
+            timeout_addr: w.timeout_addr,
+            deadline: w.deadline,
+            index: idx,
+        })
+    }
+
+    /// Reinsert an event waiter at its old queue index (delivery rollback).
+    pub(super) fn evf_reinsert(&mut self, index: usize, w: EvfWaiter) {
+        let index = index.min(self.evf_waiters.len());
+        self.evf_waiters.insert(index, w);
     }
 
     /// Owners of parked `...CB` waits.
     pub(super) fn cb_waiter_owners(&self) -> Vec<i32> {
-        self.evf_waiters
+        let mut owners: Vec<i32> = self
+            .evf_waiters
             .iter()
             .filter(|w| w.callback)
             .map(|w| w.thid)
-            .collect()
+            .collect();
+        owners.extend(
+            self.sema_waiters
+                .iter()
+                .filter(|w| w.callback)
+                .map(|w| w.thid),
+        );
+        for c in &self.conds {
+            owners.extend(
+                c.waiters
+                    .iter()
+                    .filter(|w| w.callback)
+                    .map(|w| w.thid),
+            );
+        }
+        owners
+    }
+
+    /// At a sema `...CB` resume, take the count if no queued waiter the
+    /// count can satisfy stands ahead of this wait.
+    pub(super) fn sema_cb_try_resume(&mut self, uid: i32, need: i32) -> bool {
+        let count = self
+            .semaphores
+            .iter()
+            .find(|s| s.uid == uid)
+            .map(|s| s.count)
+            .unwrap_or(0);
+        if count < need
+            || self
+                .sema_waiters
+                .iter()
+                .any(|w| w.uid == uid && w.need <= count)
+        {
+            return false;
+        }
+        self.sema_signal(uid, -need);
+        true
     }
 
     pub(super) fn evf_waiter_count(&self, uid: i32) -> u32 {
@@ -2384,6 +2605,7 @@ impl SyncObjects {
         let (q, wl, idl) = clock;
         self.sema_waiters.retain(|w| match w.deadline {
             Some(d) if d <= now => {
+                cx.write_remaining(w.timeout_addr, Some(d));
                 wake!(cx, w.thid);
                 cx.resume_code(w.thid, SCE_KERNEL_ERROR_WAIT_TIMEOUT);
                 note_timed_out_wait(format!(
@@ -2406,18 +2628,21 @@ impl SyncObjects {
         // re-acquire its mutex before returning, so collect the expirees first, then
         // hand each to its mutex (taken now if free, else queued behind the owner). The
         // WAIT_TIMEOUT code is delivered whenever the thread ultimately resumes.
-        let mut expired_cond: Vec<(i32, i32)> = Vec::new(); // (thid, mutex uid)
+        let mut expired_cond: Vec<(i32, i32, u32)> = Vec::new(); // (thid, mutex uid, timeout word)
         for c in self.conds.iter_mut() {
             let mutex = c.mutex;
             c.waiters.retain(|w| match w.deadline {
                 Some(d) if d <= now => {
-                    expired_cond.push((w.thid, mutex));
+                    expired_cond.push((w.thid, mutex, w.timeout_addr));
                     false
                 }
                 _ => true,
             });
         }
-        for (thid, mutex) in expired_cond {
+        for (thid, mutex, timeout_addr) in expired_cond {
+            if timeout_addr != 0 {
+                cx.stat_write(timeout_addr, 0);
+            }
             cx.resume_code(thid, SCE_KERNEL_ERROR_WAIT_TIMEOUT);
             // No guest memory is reachable here and re-acquiring now needs to READ the mutex
             // table, so the intent is queued and the scheduler settles it before anything

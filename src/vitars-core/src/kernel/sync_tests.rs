@@ -4,8 +4,8 @@ use super::*;
 mod zero_timeout_tests {
     use super::*;
     use crate::world::DeterministicWorld;
-    use crate::{SliceMemory, VFP_ARG_COUNT};
     use crate::{REG_COUNT, SP};
+    use crate::{SliceMemory, VFP_ARG_COUNT};
 
     /// A preemptive state and a guest image, with the registers a call arrives with.
     fn with<R>(f: impl FnOnce(&mut GuestCtx, &mut VitaState) -> R) -> R {
@@ -125,7 +125,7 @@ mod zero_timeout_tests {
             ctx.regs[0] = id as u32;
             ctx.regs[1] = 1;
             ctx.regs[2] = TIMEOUT_PTR;
-            let out = wait_sema(ctx, st);
+            let out = wait_sema(ctx, st, false);
             assert!(matches!(out, SvcOutcome::Continue), "a poll must NOT park");
             assert_eq!(
                 ctx.regs[0], SCE_KERNEL_ERROR_WAIT_TIMEOUT,
@@ -137,7 +137,7 @@ mod zero_timeout_tests {
             ctx.regs[0] = id as u32;
             ctx.regs[1] = 1;
             ctx.regs[2] = TIMEOUT_PTR;
-            assert!(matches!(wait_sema(ctx, st), SvcOutcome::Continue));
+            assert!(matches!(wait_sema(ctx, st, false), SvcOutcome::Continue));
             assert_eq!(ctx.regs[0], 0, "an available count is taken, not refused");
         });
     }
@@ -153,7 +153,7 @@ mod zero_timeout_tests {
             ctx.regs[1] = 1;
             ctx.regs[2] = 0; // NULL - wait forever
             assert!(
-                matches!(wait_sema(ctx, st), SvcOutcome::Block),
+                matches!(wait_sema(ctx, st, false), SvcOutcome::Block),
                 "null still parks"
             );
         });
@@ -686,7 +686,7 @@ mod zero_timeout_tests {
             let info = st.mutex_info(ctx, id).expect("a live mutex");
             assert_eq!((info.3, info.4), (0, 0), "no frozen depth");
         });
-        // A cond waiter queued re-acquiring keeps its own resume code, as at delete.
+        // A cond waiter queued re-acquiring keeps its own resume code.
         with(|ctx, st| {
             let mutex = st.create_mutex(ctx, "m", 0, 0);
             let cond = st.create_cond("", 0, mutex);
@@ -695,7 +695,7 @@ mod zero_timeout_tests {
             st.cond_wait(ctx, cond, 0);
             st.set_current(1);
             assert!(st.mutex_lock(ctx, mutex), "thread 1 takes the released mutex");
-            assert!(st.delete_cond(ctx, cond));
+            st.cond_signal(ctx, cond, false);
             st.set_current(9);
             ctx.regs[0] = mutex as u32;
             ctx.regs[1] = 0;
@@ -704,7 +704,7 @@ mod zero_timeout_tests {
             assert_eq!(ctx.regs[0], 0);
             assert_eq!(ctx.read_u32(OUT_PTR), 1);
             assert_eq!(st.take_wakes(), vec![2]);
-            assert_eq!(st.take_resume_code(2), Some(0x8002_81A4));
+            assert_eq!(st.take_resume_code(2), Some(0x8002_8007));
             assert_eq!(st.take_resume_code(2), None, "no stale second code");
         });
     }
@@ -1006,7 +1006,7 @@ mod zero_timeout_tests {
             assert!(!st.delete_sema(id), "a second delete reports unknown");
             let _ = ctx;
         });
-        // Cond: waiter released with WAIT_DELETE_COND holding its mutex again.
+        // Cond: waiter released with WAIT_DELETE_COND, mutex not re-acquired.
         with(|ctx, st| {
             let mutex = st.create_mutex(ctx, "m", 0, 0);
             let id = st.create_cond("", 0, mutex);
@@ -1021,8 +1021,8 @@ mod zero_timeout_tests {
             assert_eq!(st.take_resume_code(2), Some(0x8002_81A4));
             assert_eq!(
                 st.mutex_info(ctx, mutex).expect("a live mutex").4,
-                2,
-                "the waiter re-acquired its mutex before resuming"
+                0,
+                "delete does not re-acquire the mutex"
             );
             assert!(!st.cond_exists(id));
             ctx.regs[0] = id as u32;
@@ -1045,8 +1045,8 @@ mod zero_timeout_tests {
             assert!(!st.delete_event_flag(id));
             let _ = ctx;
         });
-        // Cond deleted under contention, then its mutex deleted: the waiter queued
-        // re-acquiring keeps exactly its WAIT_DELETE_COND code, no stale second code.
+        // Cond deleted under contention, then its mutex deleted: the waiter
+        // keeps exactly its WAIT_DELETE_COND code, no stale second code.
         with(|ctx, st| {
             let mutex = st.create_mutex(ctx, "m", 0, 0);
             let cond = st.create_cond("", 0, mutex);
@@ -1202,7 +1202,7 @@ mod zero_timeout_tests {
             ctx.write_u32(TIMEOUT_PTR, 0);
             ctx.regs[0] = id as u32;
             ctx.regs[1] = TIMEOUT_PTR;
-            let out = wait_cond(ctx, st);
+            let out = wait_cond(ctx, st, false);
             assert!(matches!(out, SvcOutcome::Continue), "a poll must NOT park");
             assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_WAIT_TIMEOUT);
             let owner = st.mutex_info(ctx, mutex).expect("a live mutex").4;
@@ -1373,9 +1373,9 @@ mod rwlock_tests {
 #[cfg(test)]
 mod rwlock_info_tests {
     use super::*;
+    use crate::REG_COUNT;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use crate::REG_COUNT;
 
     const INFO: u32 = 0x1000;
 
@@ -1394,7 +1394,9 @@ mod rwlock_info_tests {
             get_rwlock_info(&mut ctx, st);
             regs[0]
         }
-        let word = |b: &[u8], a: u32| u32::from_le_bytes(b[a as usize..a as usize + 4].try_into().unwrap());
+        let word = |b: &[u8], a: u32| {
+            u32::from_le_bytes(b[a as usize..a as usize + 4].try_into().unwrap())
+        };
         let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
         st.set_preemptive(true);
         let mut bytes = vec![0u8; 0x4000];
@@ -1443,9 +1445,9 @@ mod rwlock_info_tests {
 #[cfg(test)]
 mod cond_info_tests {
     use super::*;
+    use crate::REG_COUNT;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use crate::REG_COUNT;
 
     const INFO: u32 = 0x1000;
 
@@ -1545,8 +1547,8 @@ mod cond_info_tests {
 mod timer_info_tests {
     use super::*;
     use crate::world::DeterministicWorld;
-    use crate::{SliceMemory, VFP_ARG_COUNT};
     use crate::{REG_COUNT, SP};
+    use crate::{SliceMemory, VFP_ARG_COUNT};
 
     const INFO: u32 = 0x1000;
 
@@ -1664,9 +1666,8 @@ mod timer_info_tests {
         let put = |b: &mut [u8], v: u64| {
             b[INFO as usize..INFO as usize + 8].copy_from_slice(&v.to_le_bytes());
         };
-        let get = |b: &[u8]| {
-            u64::from_le_bytes(b[INFO as usize..INFO as usize + 8].try_into().unwrap())
-        };
+        let get =
+            |b: &[u8]| u64::from_le_bytes(b[INFO as usize..INFO as usize + 8].try_into().unwrap());
 
         // First call through dispatch with the raw NID: unhandled before this batch.
         put(&mut bytes, 7_000);
@@ -1729,9 +1730,8 @@ mod timer_info_tests {
             get_timer_base(&mut ctx, st);
             regs[0]
         }
-        let wide = |b: &[u8]| {
-            u64::from_le_bytes(b[INFO as usize..INFO as usize + 8].try_into().unwrap())
-        };
+        let wide =
+            |b: &[u8]| u64::from_le_bytes(b[INFO as usize..INFO as usize + 8].try_into().unwrap());
         let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
         st.charge_cpu_quantum(100_000);
         let timer = st.create_timer("t", 0);
@@ -1844,7 +1844,6 @@ mod timer_info_tests {
         assert_eq!(word(&bytes), 42);
     }
 
-
     #[test]
     fn timer_event_arms_fires_repeats_pulses_and_cancels() {
         const INFO: u32 = 0x1000;
@@ -1872,9 +1871,8 @@ mod timer_info_tests {
         let put = |b: &mut [u8], v: u64| {
             b[INFO as usize..INFO as usize + 8].copy_from_slice(&v.to_le_bytes());
         };
-        let get = |b: &[u8]| {
-            u64::from_le_bytes(b[INFO as usize..INFO as usize + 8].try_into().unwrap())
-        };
+        let get =
+            |b: &[u8]| u64::from_le_bytes(b[INFO as usize..INFO as usize + 8].try_into().unwrap());
         assert_eq!(st.timer_start(timer as i32), Some(false));
 
         // First call through dispatch with the raw NID: unhandled before this batch.
@@ -1887,9 +1885,19 @@ mod timer_info_tests {
         assert_eq!(get(&bytes), 5_000, "remaining before firing");
 
         // Poll before the deadline, then park a waiter on the timer.
-        let (_, regs) = call(&mut bytes, &mut st, 0x241F_3634, [timer, 0x8000, INFO, 0, 0]);
+        let (_, regs) = call(
+            &mut bytes,
+            &mut st,
+            0x241F_3634,
+            [timer, 0x8000, INFO, 0, 0],
+        );
         assert_eq!(regs[0], SCE_KERNEL_ERROR_EVF_COND);
-        let (out, _) = call(&mut bytes, &mut st, 0x120F_03AF, [timer, 0x8000, INFO, 0, 0]);
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            0x120F_03AF,
+            [timer, 0x8000, INFO, 0, 0],
+        );
         assert!(matches!(out, SvcOutcome::Block), "wait parks");
         assert_eq!(
             st.earliest_lwcond_deadline(),
@@ -1898,14 +1906,24 @@ mod timer_info_tests {
         );
         st.advance_time_to(st.now_us() + 5_000);
         assert_eq!(st.take_wakes(), vec![1], "the event woke the waiter");
-        let (_, regs) = call(&mut bytes, &mut st, 0x241F_3634, [timer, 0x8000, INFO, 0, 0]);
+        let (_, regs) = call(
+            &mut bytes,
+            &mut st,
+            0x241F_3634,
+            [timer, 0x8000, INFO, 0, 0],
+        );
         assert_eq!(regs[0], 0, "set-type event leaves the pattern set");
 
         // Repeat: clear, let two intervals elapse at once, it fires again.
         let (_, regs) = call(&mut bytes, &mut st, 0x7B2A_4B28, [timer, 0, 0, 0, 0]);
         assert_eq!(regs[0], 0);
         st.advance_time_to(st.now_us() + 10_000);
-        let (_, regs) = call(&mut bytes, &mut st, 0x241F_3634, [timer, 0x8000, INFO, 0, 0]);
+        let (_, regs) = call(
+            &mut bytes,
+            &mut st,
+            0x241F_3634,
+            [timer, 0x8000, INFO, 0, 0],
+        );
         assert_eq!(regs[0], 0, "repeating event fired again");
         let (_, _) = call(&mut bytes, &mut st, 0x75B1_EB3E, [timer, INFO, 0, 0, 0]);
         assert!((1..=5_000).contains(&get(&bytes)), "next schedule is ahead");
@@ -1916,18 +1934,36 @@ mod timer_info_tests {
         let (_, regs) = call(&mut bytes, &mut st, 0x621D_293B, [timer, 1, INFO, 0, 0]);
         assert_eq!(regs[0], 0);
         st.set_current(2);
-        let (out, _) = call(&mut bytes, &mut st, 0x120F_03AF, [timer, 0x8000, INFO, 0, 0]);
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            0x120F_03AF,
+            [timer, 0x8000, INFO, 0, 0],
+        );
         assert!(matches!(out, SvcOutcome::Block));
         st.advance_time_to(st.now_us() + 3_000);
         assert_eq!(st.take_wakes(), vec![2], "pulse woke the waiter");
-        let (_, regs) = call(&mut bytes, &mut st, 0x241F_3634, [timer, 0x8000, INFO, 0, 0]);
-        assert_eq!(regs[0], SCE_KERNEL_ERROR_EVF_COND, "pulse leaves nothing set");
+        let (_, regs) = call(
+            &mut bytes,
+            &mut st,
+            0x241F_3634,
+            [timer, 0x8000, INFO, 0, 0],
+        );
+        assert_eq!(
+            regs[0], SCE_KERNEL_ERROR_EVF_COND,
+            "pulse leaves nothing set"
+        );
 
         // Cancel disarms and releases the waiter with WAIT_CANCEL.
         put(&mut bytes, 60_000);
         call(&mut bytes, &mut st, 0x621D_293B, [timer, 0, INFO, 0, 0]);
         st.set_current(3);
-        let (out, _) = call(&mut bytes, &mut st, 0x120F_03AF, [timer, 0x8000, INFO, 0, 0]);
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            0x120F_03AF,
+            [timer, 0x8000, INFO, 0, 0],
+        );
         assert!(matches!(out, SvcOutcome::Block));
         let (_, regs) = call(&mut bytes, &mut st, 0x9CCF_768C, [timer, INFO, 0, 0, 0]);
         assert_eq!(regs[0], 0);
@@ -1943,7 +1979,12 @@ mod timer_info_tests {
 
         // Refusals write nothing and arm nothing.
         put(&mut bytes, 1_000);
-        for (id, kind, addr) in [(0x7777, 0, INFO), (sema, 0, INFO), (timer, 0, 0), (timer, 2, INFO)] {
+        for (id, kind, addr) in [
+            (0x7777, 0, INFO),
+            (sema, 0, INFO),
+            (timer, 0, 0),
+            (timer, 2, INFO),
+        ] {
             let (_, regs) = call(&mut bytes, &mut st, 0x621D_293B, [id, kind, addr, 0, 0]);
             assert_ne!(regs[0], 0, "refused arm id={id:#x} kind={kind}");
         }
@@ -1958,11 +1999,24 @@ mod timer_info_tests {
         put(&mut bytes, 4_000);
         call(&mut bytes, &mut st, 0x621D_293B, [timer, 0, INFO, 0, 0]);
         st.advance_time_to(st.now_us() + 100_000);
-        let (_, regs) = call(&mut bytes, &mut st, 0x241F_3634, [timer, 0x8000, INFO, 0, 0]);
-        assert_eq!(regs[0], SCE_KERNEL_ERROR_EVF_COND, "stopped timer does not fire");
+        let (_, regs) = call(
+            &mut bytes,
+            &mut st,
+            0x241F_3634,
+            [timer, 0x8000, INFO, 0, 0],
+        );
+        assert_eq!(
+            regs[0], SCE_KERNEL_ERROR_EVF_COND,
+            "stopped timer does not fire"
+        );
         assert_eq!(st.timer_start(timer as i32), Some(false));
         st.advance_time_to(st.now_us() + 4_000);
-        let (_, regs) = call(&mut bytes, &mut st, 0x241F_3634, [timer, 0x8000, INFO, 0, 0]);
+        let (_, regs) = call(
+            &mut bytes,
+            &mut st,
+            0x241F_3634,
+            [timer, 0x8000, INFO, 0, 0],
+        );
         assert_eq!(regs[0], 0, "fires once the count reaches the schedule");
 
         // Delete releases a waiter with WAIT_DELETE; the uid is unknown after.
@@ -1970,20 +2024,34 @@ mod timer_info_tests {
         put(&mut bytes, 60_000);
         call(&mut bytes, &mut st, 0x621D_293B, [timer, 0, INFO, 0, 0]);
         st.set_current(4);
-        let (out, _) = call(&mut bytes, &mut st, 0x120F_03AF, [timer, 0x8000, INFO, 0, 0]);
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            0x120F_03AF,
+            [timer, 0x8000, INFO, 0, 0],
+        );
         assert!(matches!(out, SvcOutcome::Block));
         assert!(st.timer_delete(timer as i32));
         assert_eq!(st.take_wakes(), vec![4]);
         assert_eq!(st.take_resume_code(4), Some(0x8002_8006));
-        let (_, regs) = call(&mut bytes, &mut st, 0x241F_3634, [timer, 0x8000, INFO, 0, 0]);
+        let (_, regs) = call(
+            &mut bytes,
+            &mut st,
+            0x241F_3634,
+            [timer, 0x8000, INFO, 0, 0],
+        );
         assert_eq!(regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
     }
-
 
     #[test]
     fn timer_event_deadline_and_pulse_auto_reset() {
         const INFO: u32 = 0x1000;
-        fn call(bytes: &mut [u8], st: &mut VitaState, nid: u32, regs_in: [u32; 4]) -> (SvcOutcome, u32) {
+        fn call(
+            bytes: &mut [u8],
+            st: &mut VitaState,
+            nid: u32,
+            regs_in: [u32; 4],
+        ) -> (SvcOutcome, u32) {
             let mut regs = [0u32; REG_COUNT];
             regs[..4].copy_from_slice(&regs_in);
             regs[SP] = 0xA00;
@@ -2011,7 +2079,12 @@ mod timer_info_tests {
         call(&mut bytes, &mut st, 0x621D_293B, [early as u32, 0, INFO, 0]);
         put(&mut bytes, 9_000);
         call(&mut bytes, &mut st, 0x621D_293B, [late as u32, 0, INFO, 0]);
-        let (out, _) = call(&mut bytes, &mut st, 0x120F_03AF, [late as u32, 0x8000, INFO, 0]);
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            0x120F_03AF,
+            [late as u32, 0x8000, INFO, 0],
+        );
         assert!(matches!(out, SvcOutcome::Block));
         assert_eq!(st.earliest_lwcond_deadline(), Some(st.now_us() + 9_000));
 
@@ -2029,7 +2102,12 @@ mod timer_info_tests {
         call(&mut bytes, &mut st, 0x621D_293B, [auto as u32, 1, INFO, 0]);
         for thid in [2, 3] {
             st.set_current(thid);
-            let (out, _) = call(&mut bytes, &mut st, 0x120F_03AF, [auto as u32, 0x8000, INFO, 0]);
+            let (out, _) = call(
+                &mut bytes,
+                &mut st,
+                0x120F_03AF,
+                [auto as u32, 0x8000, INFO, 0],
+            );
             assert!(matches!(out, SvcOutcome::Block));
         }
         st.advance_time_to(st.now_us() + 2_000);
@@ -2250,9 +2328,9 @@ mod timer_info_tests {
 #[cfg(test)]
 mod event_flag_info_tests {
     use super::*;
+    use crate::REG_COUNT;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use crate::REG_COUNT;
 
     const INFO: u32 = 0x1000;
 
@@ -2571,9 +2649,9 @@ mod simple_event_poll_tests {
 #[cfg(test)]
 mod open_sync_tests {
     use super::*;
+    use crate::REG_COUNT;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use crate::REG_COUNT;
 
     const OPENABLE: u32 = 0x80;
     const NAME: u32 = 0x900;
@@ -3320,5 +3398,405 @@ mod timer_callback_tests {
         st.event_set_wake(ev, 0x2);
         assert_eq!(st.take_wakes(), vec![1]);
         assert!(st.take_stat_writes().contains(&(0x1100, 0x2)));
+    }
+
+    #[test]
+    fn wait_sema_cb_delivers_pending_then_resumes_wait() {
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x4000];
+        let sema = st.create_sema("s", 0, 0, 1);
+        let cb = st.kcb_create("cb".into(), 0x3000, 0);
+        assert!(st.kcb_notify(cb, 3));
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            crate::nid::libkernel::WAIT_SEMA_CB,
+            [sema as u32, 1, 0, 0, 0],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        let spawns = st.take_spawns();
+        assert_eq!(spawns.len(), 1, "pending callback delivered first");
+        // At delivery exit the current thread is the delivery thread; the
+        // requeued waiter must still be the owner.
+        st.set_current(spawns[0].thid);
+        st.set_thread_exit(spawns[0].thid, 0);
+        st.set_current(1);
+        assert!(st.take_wakes().is_empty(), "wait resumed, owner parked");
+        st.sema_signal_wake(sema, 1);
+        assert_eq!(st.take_wakes(), vec![1]);
+        assert_eq!(st.sema_info(sema).map(|i| i.3), Some(0), "count consumed");
+    }
+
+    #[test]
+    fn wait_sema_cb_notify_interrupts_parked_wait_deadline_runs() {
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x4000];
+        let sema = st.create_sema("s", 0, 0, 1);
+        let cb = st.kcb_create("cb".into(), 0x3000, 0);
+        bytes[0x1000..0x1004].copy_from_slice(&10_000u32.to_le_bytes());
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            crate::nid::libkernel::WAIT_SEMA_CB,
+            [sema as u32, 1, 0x1000, 0, 0],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        assert!(st.take_spawns().is_empty());
+        st.advance_time_to(st.now_us() + 4_000);
+        st.set_current(2);
+        let (_, r) = call(&mut bytes, &mut st, 0xA468_3592, [cb as u32, 9, 0, 0, 0]);
+        assert_eq!(r, 0);
+        let spawns = st.take_spawns();
+        assert_eq!(spawns.len(), 1, "notify interrupts the CB wait");
+        assert!(st.take_wakes().is_empty(), "owner not released to guest");
+        // Callback delivery counts against the one deadline for the call.
+        st.advance_time_to(st.now_us() + 20_000);
+        st.set_thread_exit(spawns[0].thid, 0);
+        assert_eq!(st.take_wakes(), vec![1]);
+        assert_eq!(st.take_resume_code(1), Some(0x8002_8005));
+        assert!(st.take_stat_writes().contains(&(0x1000, 0)));
+    }
+
+    #[test]
+    fn wait_sema_cb_signal_and_delete_during_delivery() {
+        // Signal during delivery satisfies the interrupted wait.
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x4000];
+        let sema = st.create_sema("s", 0, 0, 1);
+        let cb = st.kcb_create("cb".into(), 0x3000, 0);
+        assert!(st.kcb_notify(cb, 1));
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            crate::nid::libkernel::WAIT_SEMA_CB,
+            [sema as u32, 1, 0, 0, 0],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        let spawns = st.take_spawns();
+        st.sema_signal_wake(sema, 1);
+        assert!(st.take_wakes().is_empty(), "release waits for the callback");
+        assert_eq!(
+            st.sema_info(sema).map(|i| i.5),
+            Some(0),
+            "waiter is off-queue during delivery"
+        );
+        st.set_thread_exit(spawns[0].thid, 0);
+        assert_eq!(st.take_wakes(), vec![1]);
+        assert_eq!(st.take_resume_code(1), None);
+        assert_eq!(st.sema_info(sema).map(|i| i.3), Some(0), "count consumed");
+
+        // Delete during delivery releases with WAIT_DELETE on resumption.
+        let mut st = state();
+        let sema = st.create_sema("s", 0, 0, 1);
+        let cb = st.kcb_create("cb".into(), 0x3000, 0);
+        assert!(st.kcb_notify(cb, 1));
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            crate::nid::libkernel::WAIT_SEMA_CB,
+            [sema as u32, 1, 0, 0, 0],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        let spawns = st.take_spawns();
+        assert!(st.delete_sema(sema));
+        assert!(st.take_wakes().is_empty());
+        st.set_thread_exit(spawns[0].thid, 0);
+        assert_eq!(st.take_wakes(), vec![1]);
+        assert_eq!(st.take_resume_code(1), Some(0x8002_8006));
+    }
+
+    #[test]
+    fn wait_cond_cb_delivers_pending_and_signal_during_delivery() {
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x4000];
+        let (mutex, cond) = {
+            let mut regs = [0u32; crate::REG_COUNT];
+            let mut vfp = [0u32; crate::VFP_ARG_COUNT];
+            let mut mem = crate::SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let mutex = st.create_mutex(&mut ctx, "m", 0, 0);
+            assert!(st.mutex_lock(&mut ctx, mutex));
+            (mutex, st.create_cond("", 0, mutex))
+        };
+        let cb = st.kcb_create("cb".into(), 0x3000, 0);
+        assert!(st.kcb_notify(cb, 1));
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            crate::nid::sync::WAIT_COND_CB,
+            [cond as u32, 0, 0, 0, 0],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        let spawns = st.take_spawns();
+        assert_eq!(spawns.len(), 1, "pending callback delivered first");
+        // The mutex is released for the wait, callback included.
+        {
+            let mut regs = [0u32; crate::REG_COUNT];
+            let mut vfp = [0u32; crate::VFP_ARG_COUNT];
+            let mut mem = crate::SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert_eq!(st.mutex_info(&ctx, mutex).map(|i| i.4), Some(0));
+            st.cond_signal(&mut ctx, cond, false);
+        }
+        assert!(st.take_wakes().is_empty());
+        assert_eq!(st.cond_info(cond).map(|i| i.3), Some(0), "off-queue");
+        st.set_thread_exit(spawns[0].thid, 0);
+        // The signal during delivery is lost; the wait queues again.
+        assert!(st.take_wakes().is_empty());
+        assert_eq!(st.cond_info(cond).map(|i| i.3), Some(1));
+        {
+            let mut regs = [0u32; crate::REG_COUNT];
+            let mut vfp = [0u32; crate::VFP_ARG_COUNT];
+            let mut mem = crate::SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert_eq!(st.mutex_info(&ctx, mutex).map(|i| i.4), Some(0));
+            st.cond_signal(&mut ctx, cond, false);
+            assert_eq!(
+                st.mutex_info(&ctx, mutex).map(|i| i.4),
+                Some(1),
+                "mutex re-acquired before the wait returns"
+            );
+        }
+        assert_eq!(st.take_wakes(), vec![1]);
+    }
+
+    #[test]
+    fn wait_thread_end_cb_delivers_pending_and_exit_during_delivery() {
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x4000];
+        let worker = st.create_thread(0x2000, 0x1000, 0x8e, 0, 0);
+        st.start_thread(worker, 0, 0).unwrap();
+        let _ = st.take_spawns();
+        let cb = st.kcb_create("cb".into(), 0x3000, 0);
+        assert!(st.kcb_notify(cb, 1));
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            crate::nid::libkernel::WAIT_THREAD_END_CB,
+            [worker as u32, 0x1100, 0, 0, 0],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        let spawns = st.take_spawns();
+        assert_eq!(spawns.len(), 1, "pending callback delivered first");
+        st.set_thread_exit(worker, 7);
+        assert!(st.take_wakes().is_empty(), "release waits for the callback");
+        st.set_thread_exit(spawns[0].thid, 0);
+        assert_eq!(st.take_wakes(), vec![1]);
+        assert!(st.take_stat_writes().contains(&(0x1100, 7)));
+    }
+
+    #[test]
+    fn wait_thread_end_cb_notify_interrupts_parked_join() {
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x4000];
+        let worker = st.create_thread(0x2000, 0x1000, 0x8e, 0, 0);
+        st.start_thread(worker, 0, 0).unwrap();
+        let _ = st.take_spawns();
+        let cb = st.kcb_create("cb".into(), 0x3000, 0);
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            crate::nid::libkernel::WAIT_THREAD_END_CB,
+            [worker as u32, 0x1100, 0, 0, 0],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        assert!(st.take_spawns().is_empty());
+        st.set_current(2);
+        let (_, r) = call(&mut bytes, &mut st, 0xA468_3592, [cb as u32, 9, 0, 0, 0]);
+        assert_eq!(r, 0);
+        let spawns = st.take_spawns();
+        assert_eq!(spawns.len(), 1, "notify interrupts the CB join");
+        st.set_thread_exit(spawns[0].thid, 0);
+        assert!(st.take_wakes().is_empty(), "join resumed, owner parked");
+        st.set_thread_exit(worker, 5);
+        assert_eq!(st.take_wakes(), vec![1]);
+        assert!(st.take_stat_writes().contains(&(0x1100, 5)));
+    }
+
+    #[test]
+    fn wait_cond_cb_notify_interrupts_deadline_runs() {
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x4000];
+        let (mutex, cond) = {
+            let mut regs = [0u32; crate::REG_COUNT];
+            let mut vfp = [0u32; crate::VFP_ARG_COUNT];
+            let mut mem = crate::SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let mutex = st.create_mutex(&mut ctx, "m", 0, 0);
+            assert!(st.mutex_lock(&mut ctx, mutex));
+            (mutex, st.create_cond("", 0, mutex))
+        };
+        let cb = st.kcb_create("cb".into(), 0x3000, 0);
+        bytes[0x1000..0x1004].copy_from_slice(&10_000u32.to_le_bytes());
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            crate::nid::sync::WAIT_COND_CB,
+            [cond as u32, 0x1000, 0, 0, 0],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        assert!(st.take_spawns().is_empty());
+        st.advance_time_to(st.now_us() + 4_000);
+        st.set_current(2);
+        let (_, r) = call(&mut bytes, &mut st, 0xA468_3592, [cb as u32, 9, 0, 0, 0]);
+        assert_eq!(r, 0);
+        let spawns = st.take_spawns();
+        assert_eq!(spawns.len(), 1, "notify interrupts the CB cond wait");
+        st.advance_time_to(st.now_us() + 20_000);
+        st.set_thread_exit(spawns[0].thid, 0);
+        {
+            let mut regs = [0u32; crate::REG_COUNT];
+            let mut vfp = [0u32; crate::VFP_ARG_COUNT];
+            let mut mem = crate::SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            st.resolve_deferred_lwmutex(&mut ctx);
+            assert_eq!(st.mutex_info(&ctx, mutex).map(|i| i.4), Some(1));
+        }
+        assert_eq!(st.take_wakes(), vec![1]);
+        assert_eq!(st.take_resume_code(1), Some(0x8002_8005));
+    }
+
+    #[test]
+    fn wait_sema_cb_cancel_during_delivery_misses_offqueue_waiter() {
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x4000];
+        let sema = st.create_sema("s", 0, 0, 1);
+        let cb = st.kcb_create("cb".into(), 0x3000, 0);
+        assert!(st.kcb_notify(cb, 1));
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            crate::nid::libkernel::WAIT_SEMA_CB,
+            [sema as u32, 1, 0, 0, 0],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        let spawns = st.take_spawns();
+        assert_eq!(st.sema_cancel(sema, 0), Some(0), "off-queue, not counted");
+        st.set_thread_exit(spawns[0].thid, 0);
+        assert!(st.take_wakes().is_empty(), "wait re-examined and requeued");
+        st.sema_signal_wake(sema, 1);
+        assert_eq!(st.take_wakes(), vec![1]);
+        assert_eq!(st.sema_info(sema).map(|i| i.3), Some(0));
+    }
+
+    #[test]
+    fn wait_thread_end_cb_restart_during_delivery_requeues_join() {
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x4000];
+        let worker = st.create_thread(0x2000, 0x1000, 0x8e, 0, 0);
+        st.start_thread(worker, 0, 0).unwrap();
+        let _ = st.take_spawns();
+        let cb = st.kcb_create("cb".into(), 0x3000, 0);
+        assert!(st.kcb_notify(cb, 1));
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            crate::nid::libkernel::WAIT_THREAD_END_CB,
+            [worker as u32, 0x1100, 0, 0, 0],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        let spawns = st.take_spawns();
+        st.set_thread_exit(worker, 7);
+        st.start_thread(worker, 0, 0).unwrap();
+        let _ = st.take_spawns();
+        st.set_thread_exit(spawns[0].thid, 0);
+        assert!(st.take_wakes().is_empty(), "target running again: requeued");
+        st.set_thread_exit(worker, 9);
+        assert_eq!(st.take_wakes(), vec![1]);
+        assert!(st.take_stat_writes().contains(&(0x1100, 9)));
+    }
+
+    #[test]
+    fn wait_thread_end_timeout_expires_and_zero_polls() {
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x4000];
+        let worker = st.create_thread(0x2000, 0x1000, 0x8e, 0, 0);
+        st.start_thread(worker, 0, 0).unwrap();
+        let _ = st.take_spawns();
+        bytes[0x1000..0x1004].copy_from_slice(&0u32.to_le_bytes());
+        let (out, r) = call(
+            &mut bytes,
+            &mut st,
+            crate::nid::libkernel::WAIT_THREAD_END,
+            [worker as u32, 0x1100, 0x1000, 0, 0],
+        );
+        assert!(matches!(out, SvcOutcome::Continue));
+        assert_eq!(r, 0x8002_8005);
+        bytes[0x1000..0x1004].copy_from_slice(&5_000u32.to_le_bytes());
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            crate::nid::libkernel::WAIT_THREAD_END,
+            [worker as u32, 0x1100, 0x1000, 0, 0],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        st.advance_time_to(st.now_us() + 5_000);
+        assert_eq!(st.take_wakes(), vec![1]);
+        assert_eq!(st.take_resume_code(1), Some(0x8002_8005));
+        let writes = st.take_stat_writes();
+        assert!(writes.contains(&(0x1000, 0)), "timeout word zeroed");
+        assert!(!writes.iter().any(|&(a, _)| a == 0x1100), "stat untouched");
+    }
+
+    #[test]
+    fn wait_cond_cb_delete_during_delivery_does_not_relock() {
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x4000];
+        let (mutex, cond) = {
+            let mut regs = [0u32; crate::REG_COUNT];
+            let mut vfp = [0u32; crate::VFP_ARG_COUNT];
+            let mut mem = crate::SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let mutex = st.create_mutex(&mut ctx, "m", 0, 0);
+            assert!(st.mutex_lock(&mut ctx, mutex));
+            (mutex, st.create_cond("", 0, mutex))
+        };
+        let cb = st.kcb_create("cb".into(), 0x3000, 0);
+        assert!(st.kcb_notify(cb, 1));
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            crate::nid::sync::WAIT_COND_CB,
+            [cond as u32, 0, 0, 0, 0],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        let spawns = st.take_spawns();
+        {
+            let mut regs = [0u32; crate::REG_COUNT];
+            let mut vfp = [0u32; crate::VFP_ARG_COUNT];
+            let mut mem = crate::SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert!(st.delete_cond(&mut ctx, cond));
+        }
+        st.set_thread_exit(spawns[0].thid, 0);
+        assert_eq!(st.take_wakes(), vec![1]);
+        assert_eq!(st.take_resume_code(1), Some(0x8002_81A4));
+        let mut regs = [0u32; crate::REG_COUNT];
+        let mut vfp = [0u32; crate::VFP_ARG_COUNT];
+        let mut mem = crate::SliceMemory(&mut bytes);
+        let ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        assert_eq!(st.mutex_info(&ctx, mutex).map(|i| i.4), Some(0));
+    }
+
+    #[test]
+    fn wait_sema_cb_zero_timeout_delivers_then_times_out() {
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x4000];
+        let sema = st.create_sema("s", 0, 0, 1);
+        let cb = st.kcb_create("cb".into(), 0x3000, 0);
+        assert!(st.kcb_notify(cb, 1));
+        bytes[0x1000..0x1004].copy_from_slice(&0u32.to_le_bytes());
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            crate::nid::libkernel::WAIT_SEMA_CB,
+            [sema as u32, 1, 0x1000, 0, 0],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        let spawns = st.take_spawns();
+        assert_eq!(spawns.len(), 1);
+        st.set_thread_exit(spawns[0].thid, 0);
+        assert_eq!(st.take_wakes(), vec![1]);
+        assert_eq!(st.take_resume_code(1), Some(0x8002_8005));
     }
 }

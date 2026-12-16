@@ -403,7 +403,7 @@ pub(super) fn poll_sema(st: &mut VitaState, id: i32, signal: i32) -> i32 {
     }
 }
 
-pub(super) fn wait_sema(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+pub(super) fn wait_sema(ctx: &mut GuestCtx, st: &mut VitaState, callback: bool) -> SvcOutcome {
     let id = ctx.arg(0) as i32;
     let signal = ctx.arg(1) as i32;
     let timeout_ptr = ctx.arg(2);
@@ -426,6 +426,10 @@ pub(super) fn wait_sema(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
     if !st.is_preemptive() {
         st.sema_wait(id, signal);
         return SvcOutcome::Continue;
+    }
+    // `WaitSemaCB` delivers a pending callback before the count is examined.
+    if callback && st.cb_wait_start_sema(id, signal, timeout_us, timeout_ptr) {
+        return SvcOutcome::Block;
     }
     if st.sema_try_acquire(id, signal) {
         tracing::trace!(target: "vitars::sema", id, n = signal, thread = st.current_thread(), "wait acquired");
@@ -451,7 +455,7 @@ pub(super) fn wait_sema(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
                 "SEMA TRAIL: a thread PARKED on a watched semaphore; the trail is the plausible saved return addresses on its stack, innermost first"
             );
         }
-        st.sema_block(id, signal, timeout_us.unwrap_or(0));
+        st.sema_block_callback(id, signal, timeout_us.map(|t| st.now_us() + t as u64), callback, timeout_ptr);
         SvcOutcome::Block
     }
 }
@@ -700,7 +704,7 @@ pub(super) fn get_cond_info(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, inf
 /// on which the caller still re-acquires the mutex but the wait returns
 /// `SCE_KERNEL_ERROR_WAIT_TIMEOUT` (via the resume-code channel). A null timeout
 /// waits forever.
-pub(super) fn wait_cond(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+pub(super) fn wait_cond(ctx: &mut GuestCtx, st: &mut VitaState, callback: bool) -> SvcOutcome {
     let id = ctx.arg(0) as i32;
     let timeout_ptr = ctx.arg(1);
     // Null is "wait forever"; a pointer to 0 is "do not wait" - see
@@ -719,6 +723,11 @@ pub(super) fn wait_cond(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
     if !st.is_preemptive() {
         return SvcOutcome::Continue;
     }
+    // `WaitCondCB` releases the mutex and delivers pending callbacks even
+    // on a zero timeout, then times out holding the mutex again.
+    if callback && st.cb_wait_start_cond(ctx, id, timeout_us, timeout_ptr) {
+        return SvcOutcome::Block;
+    }
     if timeout_us == Some(0) {
         // A POLL. A timed-out cond wait re-acquires its mutex before returning, so a wait
         // that never RELEASED it is already in the right state: answer WAIT_TIMEOUT without
@@ -728,7 +737,7 @@ pub(super) fn wait_cond(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
         return SvcOutcome::Continue;
     }
     tracing::trace!(target: "vitars::sema", cond = id, timeout_us, thread = st.current_thread(), lr = format_args!("{:#010x}", ctx.regs[14]), "cond WAIT");
-    st.cond_wait(ctx, id, timeout_us.unwrap_or(0));
+    st.cond_wait_callback(ctx, id, timeout_us.map(|t| st.now_us() + t as u64), callback, timeout_ptr);
     SvcOutcome::Block
 }
 
@@ -1502,7 +1511,7 @@ pub(super) fn delete_sema(st: &mut VitaState, id: i32) -> i32 {
 }
 
 /// int sceKernelDeleteCond(SceUID id): destroy the condition variable, releasing
-/// parked waiters with WAIT_DELETE_COND (mutex re-acquired); unknown id reports itself.
+/// parked waiters with WAIT_DELETE_COND (mutex not re-acquired); unknown id reports itself.
 pub(super) fn delete_cond(ctx: &mut GuestCtx, st: &mut VitaState) {
     let id = ctx.arg(0) as i32;
     let deleted = st.delete_cond(ctx, id);

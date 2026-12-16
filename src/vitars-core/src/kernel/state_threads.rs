@@ -353,7 +353,7 @@ impl VitaState {
             self.forget_net_waiter(thid);
             self.forget_capture_waiter(thid);
             self.signal_waiters.retain(|&t| t != thid);
-            self.join_waiters.retain(|&(t, _, _)| t != thid);
+            self.join_waiters.retain(|j| j.waiter != thid);
             self.sync.forget_lwcond_waiter(thid);
             self.storage.forget(thid);
         }
@@ -1074,12 +1074,18 @@ impl VitaState {
             // A `...CB` wait interrupted for this delivery resumes its wait
             // instead of returning: drop the join park without waking.
             if self.cb_wait_resume(thid) {
-                self.join_waiters.retain(|&(_, target, _)| target != thid);
+                self.join_waiters.retain(|j| j.target != thid);
             }
             let mut i = 0;
             while i < self.join_waiters.len() {
-                if self.join_waiters[i].1 == thid {
-                    let (waiter, _, stat) = self.join_waiters.remove(i);
+                if self.join_waiters[i].target == thid {
+                    let JoinWaiter {
+                        waiter,
+                        stat,
+                        deadline,
+                        timeout_addr,
+                        ..
+                    } = self.join_waiters.remove(i);
                     // Deliver the exit code to the joiner's `stat` out-parameter now
                     // that it is known; the wait handler cannot write it at wake time.
                     tracing::debug!(
@@ -1092,6 +1098,14 @@ impl VitaState {
                     );
                     if stat != 0 {
                         self.pending_stat_writes.push((stat, code));
+                    }
+                    if timeout_addr != 0
+                        && let Some(deadline) = deadline
+                    {
+                        let remaining =
+                            deadline.saturating_sub(self.virtual_us).min(u32::MAX as u64);
+                        self.pending_stat_writes
+                            .push((timeout_addr, remaining as u32));
                     }
                     push_wake!(self, waiter);
                 } else {
@@ -1119,6 +1133,60 @@ impl VitaState {
     /// `int *` out-parameter (0 = NULL), written with the target's exit code when the
     /// join completes (at wake time, via [`take_stat_writes`](Self::take_stat_writes)).
     pub fn join_block(&mut self, target: i32, stat: u32) -> bool {
+        self.join_block_inner(target, stat, None, 0, false)
+    }
+
+    /// [`Self::join_block`] with a timeout deadline and the `...CB` flag.
+    pub fn join_block_timed(
+        &mut self,
+        target: i32,
+        stat: u32,
+        deadline: Option<u64>,
+        timeout_addr: u32,
+        callback: bool,
+    ) -> bool {
+        self.join_block_inner(target, stat, deadline, timeout_addr, callback)
+    }
+
+    /// Expire timed joins whose deadline passed: wake with `WAIT_TIMEOUT`,
+    /// timeout word zeroed, `stat` untouched.
+    pub fn expire_joins(&mut self) {
+        let now = self.virtual_us;
+        let mut i = 0;
+        while i < self.join_waiters.len() {
+            let j = self.join_waiters[i];
+            if j.deadline.is_some_and(|d| d <= now) {
+                self.join_waiters.remove(i);
+                if j.timeout_addr != 0 {
+                    self.pending_stat_writes.push((j.timeout_addr, 0));
+                }
+                self.pending_resume_codes
+                    .push((j.waiter, SCE_KERNEL_ERROR_WAIT_TIMEOUT));
+                push_wake!(self, j.waiter);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Earliest timed-join deadline: `(deadline, waiter)`.
+    pub fn join_deadline(&self) -> Option<(u64, i32)> {
+        self.join_waiters
+            .iter()
+            .filter_map(|j| j.deadline.map(|d| (d, j.waiter)))
+            .min_by_key(|&(d, _)| d)
+    }
+
+    /// Whether a join on `target` would park (it is running and joinable).
+    pub fn join_would_block(&self, target: i32) -> bool {
+        target != self.current
+            && self
+                .threads
+                .iter()
+                .any(|t| t.uid == target && t.started && t.exit_code.is_none())
+    }
+
+    fn join_block_inner(&mut self, target: i32, stat: u32, deadline: Option<u64>, timeout_addr: u32, callback: bool) -> bool {
         if self.thread_finished(target) {
             return true;
         }
@@ -1174,7 +1242,14 @@ impl VitaState {
             );
             return true;
         }
-        self.join_waiters.push((self.current, target, stat));
+        self.join_waiters.push(JoinWaiter {
+            waiter: self.current,
+            target,
+            stat,
+            callback,
+            deadline,
+            timeout_addr,
+        });
         false
     }
 
