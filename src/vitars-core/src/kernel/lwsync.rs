@@ -22,6 +22,10 @@ use crate::vita::lwwork;
 /// lightweight mutex another thread holds returns this rather than blocking.
 const ERR_LW_MUTEX_FAILED_TO_OWN: u32 = 0x8002_8185;
 
+/// `SCE_KERNEL_ERROR_LW_MUTEX_RECURSIVE`: the owner re-locking a lightweight
+/// mutex that was not created recursive.
+const ERR_LW_MUTEX_RECURSIVE: u32 = 0x8002_8182;
+
 /// `SCE_KERNEL_ERROR_LW_MUTEX_LOCK_OVF`: the owner deepening a lightweight
 /// mutex already at the depth ceiling.
 const ERR_LW_MUTEX_LOCK_OVF: u32 = 0x8002_8183;
@@ -244,8 +248,13 @@ const ERR_UNKNOWN_LW_MUTEX_ID: u32 = 0x8002_8181;
 /// work area's own words - the same ones the inline lock updates - and the waiter count is
 /// the host's parked queue.
 pub(super) fn get_lw_mutex_info(ctx: &mut GuestCtx, st: &mut VitaState) {
-    let canonical = resolve_mutex(ctx, st, ctx.arg(0));
-    write_lw_mutex_info(ctx, st, canonical, ctx.arg(1));
+    // A query adopts nothing: a never-created or deleted work area is unknown.
+    match resolve_mutex(ctx, st, ctx.arg(0)) {
+        MutexResolution::Live(canonical) => {
+            write_lw_mutex_info(ctx, st, canonical, ctx.arg(1))
+        }
+        _ => ctx.ret(ERR_UNKNOWN_LW_MUTEX_ID),
+    }
 }
 
 /// int sceKernelGetLwMutexInfoById(SceUID lightweight_mutex_id, SceKernelLwMutexInfo *info)
@@ -286,44 +295,68 @@ fn write_lw_mutex_info(ctx: &mut GuestCtx, st: &mut VitaState, canonical: u32, i
     ctx.ret(0);
 }
 
-/// Resolve a lightweight-mutex work pointer to the canonical mutex, ADOPTING a work area no
-/// create was ever seen for.
-///
-/// Three cases, and the identity word in the work area separates them:
-/// - it names ITSELF: this is the canonical mutex, use it;
-/// - it names another known mutex: this is a byte COPY staged elsewhere (a C++ wrapper
-///   putting its embedded work struct on the stack), so operate on the original;
-/// - it is zero: no create ever touched this work area. A statically-initialized mutex is
-///   ordinary in libc, so adopt it - stamp it as its own canonical mutex, which is the same
-///   lazy-by-address behaviour the host record always had, plus the one write that lets
-///   every later lock be taken inline instead of crossing.
-///
-/// A fourth shape exists and is NOT adopted: an id that names a mutex we have no record of.
-/// That is a copy of something deleted, or of a work area whose stamp was overwritten, and
-/// the honest thing is to leave it alone and operate by address - stamping it would make
-/// the copy a mutex in its own right, which is precisely the split this resolution exists
-/// to prevent. It is reported once per address because it should not happen.
-fn resolve_mutex(ctx: &mut GuestCtx, st: &mut VitaState, work: u32) -> u32 {
-    if lwwork::is_mutex(ctx, work) {
-        return work;
+/// How a lightweight-mutex work pointer resolves, with no side effect:
+/// adoption is the caller's step, after its own argument validation, so a
+/// refused call never stamps a work area it did not take.
+enum MutexResolution {
+    /// The canonical live mutex.
+    Live(u32),
+    /// A never-created work area that may be adopted as a static mutex.
+    Adoptable(u32),
+    /// No live mutex: deleted, a copy of a deleted one, or no record.
+    Unknown,
+}
+
+/// Resolve a lightweight-mutex work pointer. The identity word separates
+/// the cases: a copy carrying a live mutex's id resolves to that mutex
+/// wherever it is staged, even at an address whose own mutex was deleted;
+/// a zero identity at a never-deleted address is adoptable; a deleted work
+/// area, a copy of one, and a self-stamped area with no record are unknown.
+fn resolve_mutex(ctx: &GuestCtx, st: &VitaState, work: u32) -> MutexResolution {
+    if work == 0 {
+        return MutexResolution::Unknown;
     }
     let carried = lwwork::carried_id(ctx, work);
-    if carried == 0 {
-        if work != 0 {
-            st.lwmutex_adopt(ctx, work);
+    if carried != 0 && carried != work {
+        if st.lwmutex_is_known(carried) && !st.lwmutex_is_deleted(carried) {
+            return MutexResolution::Live(carried);
         }
-        return work;
+        return MutexResolution::Unknown;
     }
-    if st.lwmutex_is_known(carried) {
-        return carried;
+    if st.lwmutex_is_deleted(work) {
+        return MutexResolution::Unknown;
     }
-    tracing::debug!(
-        target: "vitars::sema",
-        work = format_args!("{work:#010x}"),
-        carried = format_args!("{carried:#010x}"),
-        "a lightweight-mutex work area names a mutex with no record - operating by address"
-    );
-    work
+    if lwwork::is_mutex(ctx, work) {
+        return if st.lwmutex_is_known(work) {
+            MutexResolution::Live(work)
+        } else {
+            MutexResolution::Unknown
+        };
+    }
+    MutexResolution::Adoptable(work)
+}
+
+/// The recursive-rule refusal for a lock/unlock of `count` levels on the
+/// created lightweight mutex at `work`, if any. An adopted static mutex has
+/// no known attr and is never refused here.
+fn lwmutex_recursive_refusal(
+    ctx: &GuestCtx,
+    st: &VitaState,
+    work: u32,
+    count: i32,
+    lock: bool,
+) -> Option<u32> {
+    let attr = st.lwmutex_created_attr(work)?;
+    if attr & ATTR_RECURSIVE != 0 {
+        return None;
+    }
+    if count > 1 {
+        return Some(ERR_ILLEGAL_COUNT);
+    }
+    if lock && lwwork::count(ctx, work) != 0 && lwwork::owner(ctx, work) == st.current_thread() {
+        return Some(ERR_LW_MUTEX_RECURSIVE);
+    }
+    None
 }
 
 /// int sceKernelCreateLwCond(SceKernelLwCondWork *pWork, const char *pName,
@@ -340,7 +373,17 @@ pub(super) fn create_lw_cond(ctx: &mut GuestCtx, st: &mut VitaState) {
     let cond_work = ctx.arg(0);
     // Resolve a possibly-copied mutex work area to its canonical mutex, so
     // the binding names the same object lock/unlock/delete operate on.
-    let mutex_work = resolve_mutex(ctx, st, ctx.arg(3));
+    let mutex_work = match resolve_mutex(ctx, st, ctx.arg(3)) {
+        MutexResolution::Live(work) => work,
+        MutexResolution::Adoptable(work) => {
+            st.lwmutex_adopt(ctx, work);
+            work
+        }
+        MutexResolution::Unknown => {
+            ctx.ret(ERR_UNKNOWN_LW_MUTEX_ID);
+            return;
+        }
+    };
     let name = if ctx.arg(1) != 0 {
         ctx.read_cstr(ctx.arg(1), 31)
     } else {
@@ -410,11 +453,27 @@ fn write_lw_cond_info(ctx: &mut GuestCtx, st: &mut VitaState, canonical: u32, in
 /// there is no deadline to overwrite the answer later either.
 pub(super) fn try_lock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
     let count = ctx.arg(1) as i32;
+    let resolution = resolve_mutex(ctx, st, ctx.arg(0));
+    if matches!(resolution, MutexResolution::Unknown) {
+        ctx.ret(ERR_UNKNOWN_LW_MUTEX_ID);
+        return;
+    }
     if count < 1 {
         ctx.ret(ERR_ILLEGAL_COUNT);
         return;
     }
-    let work = resolve_mutex(ctx, st, ctx.arg(0));
+    let work = match resolution {
+        MutexResolution::Live(work) => work,
+        MutexResolution::Adoptable(work) => {
+            st.lwmutex_adopt(ctx, work);
+            work
+        }
+        MutexResolution::Unknown => unreachable!("refused above"),
+    };
+    if let Some(code) = lwmutex_recursive_refusal(ctx, st, work, count, true) {
+        ctx.ret(code);
+        return;
+    }
     if lwmutex_lock_overflows(ctx, st, work, count) {
         ctx.ret(ERR_LW_MUTEX_LOCK_OVF);
         return;
@@ -459,11 +518,27 @@ pub(super) fn try_lock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
 /// mistake as ignoring the pointer, one value narrower.
 pub(super) fn lock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
     let count = ctx.arg(1) as i32;
+    let resolution = resolve_mutex(ctx, st, ctx.arg(0));
+    if matches!(resolution, MutexResolution::Unknown) {
+        ctx.ret(ERR_UNKNOWN_LW_MUTEX_ID);
+        return SvcOutcome::Continue;
+    }
     if count < 1 {
         ctx.ret(ERR_ILLEGAL_COUNT);
         return SvcOutcome::Continue;
     }
-    let work = resolve_mutex(ctx, st, ctx.arg(0));
+    let work = match resolution {
+        MutexResolution::Live(work) => work,
+        MutexResolution::Adoptable(work) => {
+            st.lwmutex_adopt(ctx, work);
+            work
+        }
+        MutexResolution::Unknown => unreachable!("refused above"),
+    };
+    if let Some(code) = lwmutex_recursive_refusal(ctx, st, work, count, true) {
+        ctx.ret(code);
+        return SvcOutcome::Continue;
+    }
     if lwmutex_lock_overflows(ctx, st, work, count) {
         ctx.ret(ERR_LW_MUTEX_LOCK_OVF);
         return SvcOutcome::Continue;
@@ -514,11 +589,27 @@ pub(super) fn lock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcom
 /// next parked waiter only when the depth reaches zero.
 pub(super) fn unlock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
     let count = ctx.arg(1) as i32;
+    let resolution = resolve_mutex(ctx, st, ctx.arg(0));
+    if matches!(resolution, MutexResolution::Unknown) {
+        ctx.ret(ERR_UNKNOWN_LW_MUTEX_ID);
+        return;
+    }
     if count < 1 {
         ctx.ret(ERR_ILLEGAL_COUNT);
         return;
     }
-    let work = resolve_mutex(ctx, st, ctx.arg(0));
+    let work = match resolution {
+        MutexResolution::Live(work) => work,
+        MutexResolution::Adoptable(work) => {
+            st.lwmutex_adopt(ctx, work);
+            work
+        }
+        MutexResolution::Unknown => unreachable!("refused above"),
+    };
+    if let Some(code) = lwmutex_recursive_refusal(ctx, st, work, count, false) {
+        ctx.ret(code);
+        return;
+    }
     tracing::trace!(
         target: "vitars::sema",
         work = format_args!("{work:#010x}").to_string(),
@@ -538,9 +629,14 @@ pub(super) fn unlock_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
 /// int sceKernelDeleteLwMutex(SceKernelLwMutexWork *pWork): clear the work area's
 /// identity stamp and release parked lockers with WAIT_DELETE_LW_MUTEX.
 pub(super) fn delete_lw_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
-    let work = resolve_mutex(ctx, st, ctx.arg(0));
-    st.lwmutex_delete(ctx, work);
-    ctx.ret(0);
+    // Deleting adopts nothing: never-created and already-deleted are unknown.
+    match resolve_mutex(ctx, st, ctx.arg(0)) {
+        MutexResolution::Live(work) => {
+            st.lwmutex_delete(ctx, work);
+            ctx.ret(0);
+        }
+        _ => ctx.ret(ERR_UNKNOWN_LW_MUTEX_ID),
+    }
 }
 
 /// int sceKernelDeleteLwCond(SceKernelLwCondWork *pWork): drop the cond and
@@ -610,7 +706,7 @@ mod tests {
     fn a_lightweight_mutex_at_the_ceiling_reports_overflow() {
         with(|ctx, st| {
             st.set_current(3);
-            create(ctx, st, WORK);
+            create_recursive(ctx, st, WORK);
             // Held by the caller at the ceiling, as a long recursion leaves it.
             ctx.write_u32(WORK + lwwork::off::OWNER, 3);
             ctx.write_u32(WORK + lwwork::off::COUNT, i32::MAX as u32);
@@ -638,7 +734,7 @@ mod tests {
     fn lock_and_unlock_counts_move_the_whole_depth() {
         with(|ctx, st| {
             st.set_current(3);
-            create(ctx, st, WORK);
+            create_recursive(ctx, st, WORK);
             ctx.regs[0] = WORK;
             ctx.regs[1] = 2;
             ctx.regs[2] = 0;
@@ -833,6 +929,176 @@ mod tests {
         });
     }
 
+    #[test]
+    fn recursive_attribute_is_enforced_for_created_lwmutexes() {
+        with(|ctx, st| {
+            st.set_current(3);
+            create(ctx, st, WORK);
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 2;
+            ctx.regs[2] = 0;
+            assert!(matches!(lock_lw_mutex(ctx, st), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], ERR_ILLEGAL_COUNT, "depth two needs recursive");
+            assert_eq!(lwwork::count(ctx, WORK), 0);
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = 0;
+            assert!(matches!(lock_lw_mutex(ctx, st), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], 0);
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = 0;
+            assert!(matches!(lock_lw_mutex(ctx, st), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], 0x8002_8182, "LW_MUTEX_RECURSIVE");
+            assert_eq!(lwwork::count(ctx, WORK), 1, "refusal takes no level");
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 1;
+            try_lock_lw_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], 0x8002_8182);
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 2;
+            unlock_lw_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], ERR_ILLEGAL_COUNT);
+            assert_eq!(lwwork::count(ctx, WORK), 1);
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 1;
+            unlock_lw_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+        });
+        with(|ctx, st| {
+            st.set_current(3);
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = ATTR_RECURSIVE;
+            ctx.regs[3] = 0;
+            create_lw_mutex(ctx, st);
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 2;
+            ctx.regs[2] = 0;
+            assert!(matches!(lock_lw_mutex(ctx, st), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(lwwork::count(ctx, WORK), 2);
+        });
+        // An adopted static work area has no known attr, so recursion stays allowed.
+        with(|ctx, st| {
+            st.set_current(3);
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 2;
+            ctx.regs[2] = 0;
+            assert!(matches!(lock_lw_mutex(ctx, st), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(lwwork::count(ctx, WORK), 2);
+        });
+    }
+
+    #[test]
+    fn a_deleted_lwmutex_is_unknown_until_recreated() {
+        const COPY: u32 = WORK + 0x100;
+        const INFO: u32 = 0x1000;
+        with(|ctx, st| {
+            st.set_current(3);
+            // Never-created: info/delete refuse without adopting.
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = INFO;
+            get_lw_mutex_info(ctx, st);
+            assert_eq!(ctx.regs[0], ERR_UNKNOWN_LW_MUTEX_ID);
+            assert!(!st.lwmutex_is_known(WORK));
+            ctx.regs[0] = WORK;
+            delete_lw_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], ERR_UNKNOWN_LW_MUTEX_ID);
+            assert!(!st.lwmutex_is_known(WORK));
+
+            create(ctx, st, WORK);
+            for i in 0..lwwork::BYTES / 4 {
+                let v = ctx.read_u32(WORK + i * 4);
+                ctx.write_u32(COPY + i * 4, v);
+            }
+            ctx.regs[0] = WORK;
+            delete_lw_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            for work in [WORK, COPY] {
+                ctx.regs[0] = work;
+                ctx.regs[1] = 1;
+                ctx.regs[2] = 0;
+                assert!(matches!(lock_lw_mutex(ctx, st), SvcOutcome::Continue));
+                assert_eq!(ctx.regs[0], ERR_UNKNOWN_LW_MUTEX_ID, "lock {work:#x}");
+                ctx.regs[0] = work;
+                ctx.regs[1] = 1;
+                try_lock_lw_mutex(ctx, st);
+                assert_eq!(ctx.regs[0], ERR_UNKNOWN_LW_MUTEX_ID, "try {work:#x}");
+                ctx.regs[0] = work;
+                ctx.regs[1] = 1;
+                unlock_lw_mutex(ctx, st);
+                assert_eq!(ctx.regs[0], ERR_UNKNOWN_LW_MUTEX_ID, "unlock {work:#x}");
+                ctx.regs[0] = work;
+                ctx.regs[1] = INFO;
+                get_lw_mutex_info(ctx, st);
+                assert_eq!(ctx.regs[0], ERR_UNKNOWN_LW_MUTEX_ID, "info {work:#x}");
+            }
+            ctx.regs[0] = WORK;
+            delete_lw_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], ERR_UNKNOWN_LW_MUTEX_ID, "second delete");
+            assert!(!st.lwmutex_is_known(WORK), "deleted work is not re-adopted");
+
+            create(ctx, st, WORK);
+            assert_eq!(ctx.regs[0], 0, "re-create at the same address");
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = 0;
+            assert!(matches!(lock_lw_mutex(ctx, st), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], 0);
+        });
+    }
+
+    #[test]
+    fn lwmutex_resolution_edges_do_not_resurrect_or_mutate() {
+        const OTHER: u32 = WORK + 0x100;
+        const INFO: u32 = 0x1000;
+        with(|ctx, st| {
+            st.set_current(3);
+            // A refused illegal count adopts nothing.
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = 0;
+            assert!(matches!(lock_lw_mutex(ctx, st), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], ERR_ILLEGAL_COUNT);
+            assert!(!st.lwmutex_is_known(WORK));
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = INFO;
+            get_lw_mutex_info(ctx, st);
+            assert_eq!(ctx.regs[0], ERR_UNKNOWN_LW_MUTEX_ID);
+            // A self-stamped area with no record is unknown, words preserved.
+            ctx.write_u32(WORK, WORK);
+            ctx.write_u32(WORK + lwwork::off::OWNER, 9);
+            ctx.write_u32(WORK + lwwork::off::COUNT, 1);
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = 0;
+            assert!(matches!(lock_lw_mutex(ctx, st), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], ERR_UNKNOWN_LW_MUTEX_ID);
+            assert_eq!(lwwork::owner(ctx, WORK), 9);
+            assert_eq!(lwwork::count(ctx, WORK), 1);
+            // A copy of a live mutex staged at a deleted mutex's address
+            // still resolves to the live original.
+            ctx.write_bytes(WORK, &[0u8; lwwork::WORK_SIZE as usize]);
+            create(ctx, st, WORK);
+            ctx.regs[0] = WORK;
+            delete_lw_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            create(ctx, st, OTHER);
+            for i in 0..lwwork::BYTES / 4 {
+                let v = ctx.read_u32(OTHER + i * 4);
+                ctx.write_u32(WORK + i * 4, v);
+            }
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = 0;
+            assert!(matches!(lock_lw_mutex(ctx, st), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], 0, "copy at a reused address locks the live mutex");
+            assert_eq!(lwwork::count(ctx, OTHER), 1);
+        });
+    }
+
     /// A lightweight-cond POLL (`*pTimeout == 0`) must time out rather than park, and must
     /// leave the bound lightweight mutex HELD - `lwcond_wait` is the call that unlocks it, so
     /// a poll has to answer before reaching it. Asserted on the outcome, not on a log line.
@@ -898,7 +1164,7 @@ mod tests {
         const COND: u32 = 0x820;
         with(|ctx, st| {
             st.set_current(3);
-            create(ctx, st, WORK);
+            create_recursive(ctx, st, WORK);
             ctx.regs[0] = COND;
             ctx.regs[3] = WORK;
             create_lw_cond(ctx, st);
@@ -1225,6 +1491,17 @@ mod tests {
 
     fn create(ctx: &mut GuestCtx, st: &mut VitaState, work: u32) {
         ctx.regs[0] = work;
+        ctx.regs[1] = 0;
+        ctx.regs[2] = 0;
+        ctx.regs[3] = 0;
+        create_lw_mutex(ctx, st);
+    }
+
+    fn create_recursive(ctx: &mut GuestCtx, st: &mut VitaState, work: u32) {
+        ctx.regs[0] = work;
+        ctx.regs[1] = 0;
+        ctx.regs[2] = ATTR_RECURSIVE;
+        ctx.regs[3] = 0;
         create_lw_mutex(ctx, st);
     }
 }

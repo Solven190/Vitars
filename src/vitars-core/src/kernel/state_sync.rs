@@ -395,6 +395,20 @@ impl VitaState {
         self.sync.mutex_exists(uid)
     }
 
+    /// Whether mutex `uid` was created recursive.
+    #[inline]
+    pub fn mutex_recursive(&self, uid: i32) -> bool {
+        let uid = self.sync.guest_uid(uid);
+        self.sync.mutex_recursive(uid)
+    }
+
+    /// Whether the current thread owns mutex `uid`.
+    #[inline]
+    pub fn mutex_owned_by_current(&self, w: &dyn GuestWords, uid: i32) -> bool {
+        let uid = self.sync.guest_uid(uid);
+        self.sync.mutex_owned_by(w, uid, self.current)
+    }
+
     /// The live openable mutex created with this name, if any.
     #[inline]
     pub fn mutex_by_name(&self, name: &str) -> Option<i32> {
@@ -592,6 +606,18 @@ impl VitaState {
     #[inline]
     pub fn lwmutex_is_known(&self, work: u32) -> bool {
         self.sync.lwmutex_is_known(work)
+    }
+
+    /// Creation attr of the lightweight mutex at `work`, if a create supplied one.
+    #[inline]
+    pub fn lwmutex_created_attr(&self, work: u32) -> Option<u32> {
+        self.sync.lwmutex_created_attr(work)
+    }
+
+    /// Whether the lightweight mutex at `work` was deleted and not recreated.
+    #[inline]
+    pub fn lwmutex_is_deleted(&self, work: u32) -> bool {
+        self.sync.lwmutex_is_deleted(work)
     }
 
     /// Adopt a work area no create was ever seen for, so it can be locked - and, from the

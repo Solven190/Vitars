@@ -107,6 +107,55 @@ mod zero_timeout_tests {
         });
     }
 
+    #[test]
+    fn recursive_attribute_is_enforced_for_mutexes() {
+        with(|ctx, st| {
+            let id = st.create_mutex(ctx, "m", 0, 0);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 2;
+            ctx.regs[2] = 0;
+            assert!(matches!(lock_mutex(ctx, st, false), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_ILLEGAL_COUNT);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = 0;
+            assert!(matches!(lock_mutex(ctx, st, false), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], 0);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = 0;
+            assert!(matches!(lock_mutex(ctx, st, false), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], 0x8002_8142, "MUTEX_RECURSIVE");
+            assert_eq!(st.mutex_info(ctx, id).expect("live").3, 1);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            assert!(matches!(lock_mutex(ctx, st, true), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], 0x8002_8142);
+        });
+        with(|ctx, st| {
+            let id = st.create_mutex(ctx, "m", 0, 0);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = 0;
+            assert!(matches!(lock_mutex(ctx, st, false), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], 0);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 2;
+            unlock_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_ILLEGAL_COUNT);
+            assert_eq!(st.mutex_info(ctx, id).expect("live").3, 1);
+        });
+        with(|ctx, st| {
+            let id = st.create_mutex(ctx, "m", SCE_KERNEL_MUTEX_ATTR_RECURSIVE, 0);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 2;
+            ctx.regs[2] = 0;
+            assert!(matches!(lock_mutex(ctx, st, false), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(st.mutex_info(ctx, id).expect("live").3, 2);
+        });
+    }
+
     /// THE WHOLE POINT. A POINTER TO ZERO IS NOT A NULL POINTER.
     ///
     /// Null `pTimeout` means "park until signalled"; a pointer to the value 0 means "do not

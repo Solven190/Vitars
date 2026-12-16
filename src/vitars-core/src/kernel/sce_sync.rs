@@ -17,6 +17,10 @@ use crate::hostcall;
 /// zero-timeout lock) refused because another thread owns the mutex.
 const ERR_MUTEX_FAILED_TO_OWN: u32 = 0x8002_8145;
 
+/// `SCE_KERNEL_ERROR_MUTEX_RECURSIVE`: the owner re-locking a mutex that was
+/// not created recursive.
+const ERR_MUTEX_RECURSIVE: u32 = 0x8002_8142;
+
 /// `SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID`: waiting on / signalling a semaphore id that
 /// names no live semaphore. The kernel returns this at once instead of blocking.
 const SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID: u32 = 0x8002_8101;
@@ -96,12 +100,18 @@ pub(super) fn lock_mutex(ctx: &mut GuestCtx, st: &mut VitaState, try_lock: bool)
         ctx.ret(SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
         return SvcOutcome::Continue;
     }
-    if count < 1 {
+    if count < 1 || (count > 1 && !st.mutex_recursive(id)) {
         ctx.ret(SCE_KERNEL_ERROR_ILLEGAL_COUNT);
         return SvcOutcome::Continue;
     }
     if !st.is_preemptive() {
         ctx.ret(0);
+        return SvcOutcome::Continue;
+    }
+    // The owner's own re-lock of a non-recursive mutex fails at once; it
+    // must not park the thread on itself or deepen the count.
+    if !st.mutex_recursive(id) && st.mutex_owned_by_current(ctx, id) {
+        ctx.ret(ERR_MUTEX_RECURSIVE);
         return SvcOutcome::Continue;
     }
     // The timeout pointer is the third argument of the blocking spelling only;
@@ -153,7 +163,7 @@ pub(super) fn unlock_mutex(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, coun
     // Expression-bodied, for the reason `get_sema_info` states.
     if !st.mutex_exists(id) {
         SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID as i32
-    } else if count < 1 {
+    } else if count < 1 || (count > 1 && !st.mutex_recursive(id)) {
         SCE_KERNEL_ERROR_ILLEGAL_COUNT as i32
     } else if st.is_preemptive() {
         tracing::trace!(target: "vitars::sema", id, thread = st.current_thread(), "mutex unlock");

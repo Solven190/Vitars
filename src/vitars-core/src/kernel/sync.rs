@@ -182,6 +182,9 @@ struct LwMutexRec {
     /// What `sceKernelCreateLwMutex` was given - `(name, attr, initCount)` - for
     /// `sceKernelGetLwMutexInfo` to hand back. Empty/zero for an ADOPTED work area.
     meta: (String, u32, i32),
+    /// Whether `meta` came from a create call. An adopted static work area has
+    /// no known attr, so the recursive rule cannot be enforced against it.
+    created: bool,
 }
 
 /// One thread parked on a lightweight mutex - see [`LwMutexRec::waiters`].
@@ -441,6 +444,11 @@ pub(super) struct SyncObjects {
     mutexes: Vec<MutexRec>,
     rwlocks: Vec<RwLockRec>,
     lwmutexes: Vec<LwMutexRec>,
+    /// Work areas whose lightweight mutex was deleted. Deletion clears the
+    /// identity stamp, which alone would read as a never-created static
+    /// mutex and be re-adopted on the next lock; this record is what makes
+    /// a deleted mutex report unknown until it is created again.
+    deleted_lwmutexes: Vec<u32>,
     /// Lightweight-mutex handoffs decided where no guest memory was reachable, settled by
     /// [`resolve_deferred_lwmutex`](VitaState::resolve_deferred_lwmutex) before the next
     /// resume. `(work area, thread to give it to)`.
@@ -885,6 +893,21 @@ impl SyncObjects {
     pub(super) fn mutex_exists(&self, uid: i32) -> bool {
         let uid = self.resolve_uid(uid);
         self.mutexes.iter().any(|m| m.uid == uid)
+    }
+
+    /// Whether mutex `uid` was created with the recursive attribute.
+    pub(super) fn mutex_recursive(&self, uid: i32) -> bool {
+        let uid = self.resolve_uid(uid);
+        self.mutexes
+            .iter()
+            .find(|m| m.uid == uid)
+            .is_some_and(|m| m.attr & SCE_KERNEL_MUTEX_ATTR_RECURSIVE != 0)
+    }
+
+    /// Whether `cur` currently owns mutex `uid`.
+    pub(super) fn mutex_owned_by(&self, w: &dyn GuestWords, uid: i32, cur: i32) -> bool {
+        let uid = self.resolve_uid(uid);
+        self.mutex_owner(w, uid) == Some(cur)
     }
 
     pub(super) fn mutex_by_name(&self, name: &str) -> Option<i32> {
@@ -1407,6 +1430,7 @@ impl SyncObjects {
                 work,
                 waiters: Vec::new(),
                 meta: Default::default(),
+                created: false,
             });
         }
         self.lwmutexes
@@ -1429,6 +1453,9 @@ impl SyncObjects {
         init: i32,
         creator: i32,
     ) {
+        // A create (or adoption, which resolution only allows for a work
+        // area that was never deleted) ends any deleted record.
+        self.deleted_lwmutexes.retain(|&deleted| deleted != work);
         let depth = init.max(0) as u32;
         if depth == 0 {
             // A free re-create over parked waiters must not orphan them on a
@@ -1465,7 +1492,23 @@ impl SyncObjects {
     }
 
     pub(super) fn lwmutex_set_meta(&mut self, work: u32, name: String, attr: u32, init: i32) {
-        self.lwmutex_rec(work).meta = (name, attr, init);
+        let rec = self.lwmutex_rec(work);
+        rec.meta = (name, attr, init);
+        rec.created = true;
+    }
+
+    /// The creation attr of the lightweight mutex at `work`, when a create
+    /// call supplied one. `None` for an adopted static work area.
+    pub(super) fn lwmutex_created_attr(&self, work: u32) -> Option<u32> {
+        self.lwmutexes
+            .iter()
+            .find(|m| m.work == work && m.created)
+            .map(|m| m.meta.1)
+    }
+
+    /// Whether the lightweight mutex at `work` was deleted and not recreated.
+    pub(super) fn lwmutex_is_deleted(&self, work: u32) -> bool {
+        self.deleted_lwmutexes.contains(&work)
     }
 
     pub(super) fn lwmutex_meta(&self, work: u32) -> Option<(String, u32, i32, usize)> {
@@ -1651,6 +1694,9 @@ impl SyncObjects {
     /// resume code, so no second code is queued for it.
     pub(super) fn lwmutex_delete(&mut self, cx: &mut Sched, w: &mut dyn GuestWords, work: u32) {
         lwwork::clear(w, work);
+        if !self.deleted_lwmutexes.contains(&work) {
+            self.deleted_lwmutexes.push(work);
+        }
         let mut waiters = Vec::new();
         if let Some(idx) = self.lwmutexes.iter().position(|m| m.work == work) {
             waiters = self.lwmutexes.remove(idx).waiters;
