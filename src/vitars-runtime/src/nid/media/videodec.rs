@@ -1,0 +1,18 @@
+/// SceVideodec / SceAvcdec (library `0x163C3727`) and SceCodecEngine (`0x469AB062`):
+/// the guest's own H.264 decoder and the memory it works in. Every NID here is from the
+/// MIT vita-headers database (`db/360/SceAvcodecUser.yml`).
+pub const VIDEODEC_QUERY_MEM_SIZE: u32 = 0x6731_BB2D;
+pub const VIDEODEC_INIT_LIBRARY: u32 = 0xF1AF_65A3;
+pub const VIDEODEC_INIT_LIBRARY_WITH_UNMAP_MEM: u32 = 0x230A_78FF;
+pub const VIDEODEC_TERM_LIBRARY: u32 = 0x3A5F_4924;
+pub const AVCDEC_QUERY_DECODER_MEM_SIZE: u32 = 0x97E9_5EDB;
+pub const AVCDEC_CREATE_DECODER: u32 = 0xE82B_B69B;
+pub const AVCDEC_DELETE_DECODER: u32 = 0x8A0E_359E;
+pub const AVCDEC_DECODE_AVAILABLE_SIZE: u32 = 0x4416_73E3;
+pub const AVCDEC_DECODE: u32 = 0xD619_0A06;
+pub const AVCDEC_DECODE_STOP: u32 = 0x9648_D853;
+pub const AVCDEC_DECODE_FLUSH: u32 = 0x25F3_1020;
+pub const CODEC_ENGINE_OPEN_UNMAP_MEM_BLOCK: u32 = 0xF0B4_C892;
+pub const CODEC_ENGINE_CLOSE_UNMAP_MEM_BLOCK: u32 = 0x95EA_3B3E;
+pub const CODEC_ENGINE_ALLOC_MEMORY_FROM_UNMAP_MEM_BLOCK: u32 = 0x1A3A_53E5;
+pub const CODEC_ENGINE_FREE_MEMORY_FROM_UNMAP_MEM_BLOCK: u32 = 0x6A31_831D;
