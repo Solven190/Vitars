@@ -45,7 +45,6 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_AUDIO_SCHEDULE",
     // `0`: sceAudioOutOutput paces on the guest's virtual clock instead of the host's wall.
     "VITARS_AUDIO_WALL",
-    "VITARS_BROWSER_FASTFORWARD",
     // The negative control for what `RenderSceneBuilder` stopped re-deriving and stopped
     // timing every frame - see `software_rasterizer::build_fastpath`. Overridable because the only rig
     // that can price it is a browser run.
@@ -138,6 +137,7 @@ pub const OVERRIDABLE: &[&str] = &[
     // traps. Read in `vitars-native`'s threaded engine; listed so Android, which has
     // no environment to set, can reach the opt-in through the override table.
     "VITARS_EXPLICIT_BOUNDS",
+    "VITARS_FAST_FORWARD",
     // `1`: a fiber's backing thread runs at its runner's priority and mask (default: priority 0xA0, any core).
     "VITARS_FIBER_RUNNER_PRIORITY",
     "VITARS_FLAGS_WIDE_C",

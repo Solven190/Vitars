@@ -300,7 +300,7 @@ struct Nav {
 }
 
 /// Put a settings record's run knobs in the environment, where the engine reads them.
-/// Browser-only knobs are left out (the shell fast-forwards itself).
+/// The fast-forward knob is left out (the shell advances itself).
 fn apply_run_knobs(s: &Settings) {
     // A TITLE'S KNOBS END WITH ITS RUN. Every knob an earlier apply set is put back to what
     // the process started with (or removed) first, so one title's advanced-box knob does not
@@ -318,7 +318,7 @@ fn apply_run_knobs(s: &Settings) {
         }
     }
     for (k, v) in knobs {
-        if k == "VITARS_BROWSER_FASTFORWARD" {
+        if k == "VITARS_FAST_FORWARD" {
             continue;
         }
         if !set.iter().any(|(s, _)| *s == k) {

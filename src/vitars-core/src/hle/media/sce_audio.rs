@@ -1018,7 +1018,7 @@ const AUDIO_WALL_LEAD: u64 = 4;
 
 /// The host wall clock in microseconds when `sceAudioOutOutput` should pace on it (see
 /// [`out_output`]), else `None`: no clock installed, `VITARS_AUDIO_WALL=0`, or the run is
-/// still below `VITARS_BROWSER_FASTFORWARD` (a fast-forward is not real time by definition).
+/// still below `VITARS_FAST_FORWARD` (a fast-forward is not real time by definition).
 fn audio_wall_pacing(st: &VitaState) -> Option<u64> {
     static CFG: std::sync::OnceLock<(bool, u64)> = std::sync::OnceLock::new();
     let (on, ff) = *CFG.get_or_init(|| {
@@ -1026,7 +1026,7 @@ fn audio_wall_pacing(st: &VitaState) -> Option<u64> {
             .as_deref()
             .map(str::trim)
             != Ok("0");
-        let ff = crate::knobs::var("VITARS_BROWSER_FASTFORWARD")
+        let ff = crate::knobs::var("VITARS_FAST_FORWARD")
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0);

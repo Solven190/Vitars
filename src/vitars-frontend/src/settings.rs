@@ -195,7 +195,7 @@ impl Settings {
             k.insert("VITARS_DEBUG_CAPTURE".into(), "1".into());
         }
         if self.fast_forward > 0 {
-            k.insert("VITARS_BROWSER_FASTFORWARD".into(), self.fast_forward.to_string());
+            k.insert("VITARS_FAST_FORWARD".into(), self.fast_forward.to_string());
         }
         if !self.pause_on_blur {
             k.insert("VITARS_PAUSE_ON_BLUR".into(), "0".into());

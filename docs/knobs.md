@@ -32,13 +32,12 @@ during boot.
 | `VITARS_AUDIO_MUTE` | src/vitars-desktop/src/session.rs | - |
 | `VITARS_AUDIO_RAW` | src/vitars-core/src/hle/media/sce_audio.rs | Append one grain of a port's PCM to that port's raw-s16le capture file, if `VITARS_AUDIO_RAW` names a base path. |
 | `VITARS_AUDIO_SCHEDULE` | src/vitars-core/src/hle/media/sce_audio.rs | Whether `sceAudioOutOutput` paces by the port's play-out schedule (the default) - see [`out_output`]. |
-| `VITARS_AUDIO_WALL` | src/vitars-core/src/hle/media/sce_audio.rs | The host wall clock in microseconds when `sceAudioOutOutput` should pace on it (see [`out_output`]), else `None`: no clock installed, `VITARS_AUDIO_WALL=0`, or the run is still below `VITARS_BROWSER_FASTFORWARD` (a fast-forward is not real time by definition). |
+| `VITARS_AUDIO_WALL` | src/vitars-core/src/hle/media/sce_audio.rs | The host wall clock in microseconds when `sceAudioOutOutput` should pace on it (see [`out_output`]), else `None`: no clock installed, `VITARS_AUDIO_WALL=0`, or the run is still below `VITARS_FAST_FORWARD` (a fast-forward is not real time by definition). |
 | `VITARS_B` | src/vitars-frontend/src/settings.rs | - |
 | `VITARS_BACKTRACE` | src/vitars-core/src/hle/dispatch.rs | Print the guest call chain the first time a chosen NID is called from each thread (env `VITARS_BACKTRACE=<func-nid-hex>[@LO-HI]`, the frame window optional). |
 | `VITARS_BLESS_GXMCONF` | src/vitars-shader/tests/conformance.rs | The checked-in `gxmconf_shaders.h` is exactly what these programs assemble to. |
 | `VITARS_BLOCK_HIST` | src/vitars-core/src/host/state_debug.rs | A thread absent from BOTH this list and the runnable set does not exist; a thread that is runnable and getting nowhere is spinning in guest code, which is a different instrument's question (`VITARS_BLOCK_HIST`). |
 | `VITARS_BOOST_DIR` | src/vitars-dynarmic/build.rs | - |
-| `VITARS_BROWSER_FASTFORWARD` | src/vitars-core/src/hle/media/sce_audio.rs | The host wall clock in microseconds when `sceAudioOutOutput` should pace on it (see [`out_output`]), else `None`: no clock installed, `VITARS_AUDIO_WALL=0`, or the run is still below `VITARS_BROWSER_FASTFORWARD` (a fast-forward is not real time by definition). |
 | `VITARS_BUILD_FASTPATH` | src/vitars-core/src/gpu/software_rasterizer/builder.rs | `VITARS_BUILD_FASTPATH=0`: the NEGATIVE CONTROL arm for what `build` stopped doing. |
 | `VITARS_CALLSITES_WINDOW` | src/vitars-desktop/src/retail.rs | Same reason `VITARS_CALLSITES_WINDOW` exists for the call tally. |
 | `VITARS_CALL_TABLE` | src/vitars-core/src/hle/call_table.rs | The frame window, or `None` when the table is off. |
@@ -106,6 +105,7 @@ during boot.
 | `VITARS_DYNARMIC` | src/vitars-native/src/threaded.rs | Warn when a knob asks for an engine this build does not carry, so a set knob never silently does nothing. |
 | `VITARS_DYNARMIC_DIR` | src/vitars-dynarmic/build.rs | - |
 | `VITARS_EAGER_FILES` | src/vitars-desktop/src/retail.rs | Load, decrypt, link, and stand up the title in `dir` for live execution over the shared `input` cell (or a playbook run, which owns the pad). |
+| `VITARS_FAST_FORWARD` | src/vitars-core/src/hle/media/sce_audio.rs | The host wall clock in microseconds when `sceAudioOutOutput` should pace on it (see [`out_output`]), else `None`: no clock installed, `VITARS_AUDIO_WALL=0`, or the run is still below `VITARS_FAST_FORWARD` (a fast-forward is not real time by definition). |
 | `VITARS_FIBER_RUNNER_PRIORITY` | src/vitars-core/src/host/host_calls.rs | OFF by default; `VITARS_FIBER_RUNNER_PRIORITY=1` turns it on. |
 | `VITARS_FIND_WORD` | src/vitars-native/tests/retail_boot_probe.rs | The span `VITARS_FIND_WORD` searches: from the image base up through the guest heap. |
 | `VITARS_FORCE_READY` | src/vitars-native/tests/retail_boot_probe.rs | - |
