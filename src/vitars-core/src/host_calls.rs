@@ -1570,67 +1570,67 @@ pub fn timed_out_waits() -> (Vec<String>, u64) {
 
 // The rest of the host lives in `host/`, one concern per file. Every child starts with
 // `use super::*;`, so they are declared below the two macros above, which are textual.
-#[path = "hle/memory/arena.rs"]
+#[path = "memory/arena.rs"]
 mod arena;
-#[path = "hle/kernel/callbacks.rs"]
+#[path = "kernel/callbacks.rs"]
 mod callbacks;
 #[path = "hle/gxm/color_surfaces.rs"]
 mod color_surfaces;
 #[path = "hle/gxm/display.rs"]
 mod display;
-#[path = "hle/host/env.rs"]
+#[path = "host/env.rs"]
 mod env;
-#[path = "hle/kernel/fibers.rs"]
+#[path = "kernel/fibers.rs"]
 mod fibers;
 #[path = "hle/io/files.rs"]
 mod files;
 #[path = "hle/io/fios_overlays.rs"]
 mod fios_overlays;
-#[path = "hle/host/guest_calls.rs"]
+#[path = "host/guest_calls.rs"]
 mod guest_calls;
-#[path = "hle/kernel/kcallbacks.rs"]
+#[path = "kernel/kcallbacks.rs"]
 mod kcallbacks;
-#[path = "hle/memory/memory.rs"]
+#[path = "memory/memory.rs"]
 mod memory;
 #[path = "hle/net/net.rs"]
 mod net;
 #[path = "hle/gxm/precompile.rs"]
 mod precompile;
-#[path = "hle/host/precomputed_records.rs"]
+#[path = "host/precomputed_records.rs"]
 mod precomputed_records;
 #[path = "hle/gxm/program_memos.rs"]
 mod program_memos;
 #[path = "hle/gxm/program_refs.rs"]
 mod program_refs;
-#[path = "hle/host/reflect.rs"]
+#[path = "host/reflect.rs"]
 mod reflect;
-#[path = "hle/host/resolve.rs"]
+#[path = "host/resolve.rs"]
 mod resolve;
 #[path = "hle/gxm/shader_patcher.rs"]
 mod shader_patcher;
-#[path = "hle/host/snapshot_cache.rs"]
+#[path = "host/snapshot_cache.rs"]
 mod snapshot_cache;
-#[path = "hle/host/snapshots.rs"]
+#[path = "host/snapshots.rs"]
 mod snapshots;
-#[path = "hle/host/storage_clock.rs"]
+#[path = "host/storage_clock.rs"]
 mod storage_clock;
-#[path = "hle/kernel/sync.rs"]
+#[path = "kernel/sync.rs"]
 mod sync;
-#[path = "hle/gpu/texture_decode.rs"]
+#[path = "gpu/texture_decode.rs"]
 mod texture_decode;
-#[path = "hle/gpu/texture_registry.rs"]
+#[path = "gpu/texture_registry.rs"]
 mod texture_registry;
-#[path = "hle/kernel/thread_events.rs"]
+#[path = "kernel/thread_events.rs"]
 mod thread_events;
-#[path = "hle/kernel/timers.rs"]
+#[path = "kernel/timers.rs"]
 mod timers;
-#[path = "hle/kernel/tls.rs"]
+#[path = "kernel/tls.rs"]
 mod tls;
 #[path = "hle/gxm/vertex_layout.rs"]
 mod vertex_layout;
-#[path = "hle/host/visibility.rs"]
+#[path = "host/visibility.rs"]
 mod visibility;
-#[path = "hle/kernel/yield_elision.rs"]
+#[path = "kernel/yield_elision.rs"]
 mod yield_elision;
 pub use arena::*;
 use callbacks::*;
@@ -1664,11 +1664,11 @@ use visibility::*;
 use yield_elision::*;
 
 // `impl VitaState`, split by subsystem.
-#[path = "hle/kernel/state_clock.rs"]
+#[path = "kernel/state_clock.rs"]
 mod state_clock;
-#[path = "hle/host/state_core.rs"]
+#[path = "host/state_core.rs"]
 mod state_core;
-#[path = "hle/host/state_debug.rs"]
+#[path = "host/state_debug.rs"]
 mod state_debug;
 #[path = "hle/gxm/state_display.rs"]
 mod state_display;
@@ -1678,35 +1678,35 @@ mod state_draw;
 mod state_gxm_bind;
 #[path = "hle/gxm/state_gxm_programs.rs"]
 mod state_gxm_programs;
-#[path = "hle/kernel/state_kobjects.rs"]
+#[path = "kernel/state_kobjects.rs"]
 mod state_kobjects;
-#[path = "hle/memory/state_mem_windows.rs"]
+#[path = "memory/state_mem_windows.rs"]
 mod state_mem_windows;
 #[path = "hle/net/state_net.rs"]
 mod state_net;
-#[path = "hle/host/state_precomputed.rs"]
+#[path = "host/state_precomputed.rs"]
 mod state_precomputed;
-#[path = "hle/host/state_resolve.rs"]
+#[path = "host/state_resolve.rs"]
 mod state_resolve;
 #[path = "hle/gxm/state_shaders.rs"]
 mod state_shaders;
 #[path = "hle/io/state_storage.rs"]
 mod state_storage;
 pub(crate) use state_storage::CaptureWaitKind;
-#[path = "hle/memory/state_store_windows.rs"]
+#[path = "memory/state_store_windows.rs"]
 mod state_store_windows;
-#[path = "hle/kernel/state_sync.rs"]
+#[path = "kernel/state_sync.rs"]
 mod state_sync;
-#[path = "hle/kernel/state_threads.rs"]
+#[path = "kernel/state_threads.rs"]
 mod state_threads;
 #[path = "hle/gxm/state_uniforms.rs"]
 mod state_uniforms;
 
 #[cfg(test)]
-#[path = "hle/memory/dirty_runs_tests.rs"]
+#[path = "memory/dirty_runs_tests.rs"]
 mod dirty_runs_tests;
 #[cfg(test)]
-#[path = "hle/kernel/fiber_tests.rs"]
+#[path = "kernel/fiber_tests.rs"]
 mod fiber_tests;
 #[cfg(test)]
 #[path = "hle/io/filesystem_tests.rs"]
@@ -1715,25 +1715,25 @@ mod filesystem_tests;
 #[path = "hle/io/game_data_tests.rs"]
 mod game_data_tests;
 #[cfg(test)]
-#[path = "hle/host/hostcall_tests.rs"]
+#[path = "host/hostcall_tests.rs"]
 mod hostcall_tests;
 #[cfg(test)]
-#[path = "hle/host/preemptive_tests.rs"]
+#[path = "host/preemptive_tests.rs"]
 mod preemptive_tests;
 #[cfg(test)]
 #[path = "hle/gxm/program_reflection_tests.rs"]
 mod program_reflection_tests;
 #[cfg(test)]
-#[path = "hle/memory/register_window_tests.rs"]
+#[path = "memory/register_window_tests.rs"]
 mod register_window_tests;
 #[cfg(test)]
 #[path = "hle/io/savedata_tests.rs"]
 mod savedata_tests;
 #[cfg(test)]
-#[path = "hle/gpu/strided_texture_tests.rs"]
+#[path = "gpu/strided_texture_tests.rs"]
 mod strided_texture_tests;
 #[cfg(test)]
-#[path = "hle/host/subsystem_tests.rs"]
+#[path = "host/subsystem_tests.rs"]
 mod subsystem_tests;
 /// The guest-store stamp mechanism, exercised against a memory that implements the dirty map
 /// the way both real engines do.
@@ -1750,10 +1750,10 @@ mod subsystem_tests;
 /// would speed the guest clock up), which is exactly why these are unit tests over a fake
 /// backing rather than something the desktop's own runs would have caught.
 #[cfg(test)]
-#[path = "hle/gpu/texture_snapshot_stamp_tests.rs"]
+#[path = "gpu/texture_snapshot_stamp_tests.rs"]
 mod texture_snapshot_stamp_tests;
 #[cfg(test)]
-#[path = "hle/kernel/tls_slot_tests.rs"]
+#[path = "kernel/tls_slot_tests.rs"]
 mod tls_slot_tests;
 #[cfg(test)]
 #[path = "hle/gxm/vertex_stream_column_tests.rs"]
