@@ -156,10 +156,10 @@ pub struct LinkedProgram {
     pub tls_blocks: Vec<TlsModuleBlock>,
     /// Shape evidence for each entry of [`tls_var_imports`](Self::tls_var_imports),
     /// parallel to it: whether a loaded module exports the variable, where that
-    /// export sits inside its module's TLS template, and which relocation codes
-    /// the referencing fixup sites carry. Recorded so the import/export shape
-    /// can be proven from real titles before any site is bound to a per-thread
-    /// address; until then every site stays poison-bound.
+    /// export sits inside its module's TLS template, and every referencing
+    /// fixup site with its code, addend, and pre-patch word. Recorded so the
+    /// import/export shape can be proven from real titles before any site is
+    /// bound to a per-thread address; until then every site stays poison-bound.
     pub tls_var_diagnostics: Vec<TlsVarDiagnostic>,
     /// Guest address above the whole image where host allocations may begin.
     pub alloc_base: u32,
@@ -226,6 +226,29 @@ pub struct TlsVarDiagnostic {
     pub export_template_offset: Option<u32>,
     /// Relocation codes on the referencing fixup sites, sorted and deduplicated.
     pub fixup_codes: Vec<u8>,
+    /// Every referencing fixup site, in first-seen order. The site addresses
+    /// are the decisive evidence the codes alone cannot give: disassembling
+    /// around one shows whether the guest adds the thread pointer to the
+    /// materialized value, loads it from a GOT-like slot, or passes the slot
+    /// to `__tls_get_addr` - three different bindings.
+    pub sites: Vec<TlsVarSite>,
+}
+
+/// One referencing site of a TLS-variable import. See [`TlsVarDiagnostic`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TlsVarSite {
+    /// Index into [`LinkedProgram::loaded_modules`] of the importing module.
+    pub module_index: usize,
+    /// Guest address of the fixup site in the linked image.
+    pub site: u32,
+    /// The site's `R_ARM_*` relocation code.
+    pub code: u8,
+    /// The code word's signed addend, as `apply_var_fixups` applies it.
+    pub addend: i32,
+    /// The word at the site before the poison patch overwrote it, when readable: a
+    /// pre-filled GOT-like slot (a module id, an offset) is shape evidence a
+    /// poison patch would otherwise erase.
+    pub original_word: Option<u32>,
 }
 
 /// One module as it sits in the linked image: what the kernel reports about it.
@@ -378,32 +401,48 @@ fn tls_layout(modules: &[Module]) -> Option<(Vec<(usize, u32, u32)>, u32)> {
     Some((blocks, total))
 }
 
-/// The relocation codes on one variable-import fixup blob's sites, mirroring
-/// the walk in `apply_var_fixups`. Bounded by the blob's declared length and
-/// the image; a malformed blob yields the codes read so far. Diagnostics only.
-fn fixup_codes(image: &[u8], blob_ptr: u32) -> Vec<u8> {
+/// The referencing sites on one variable-import fixup blob, mirroring the
+/// walk in `apply_var_fixups`. Bounded by the blob's declared length and the
+/// image; a malformed blob yields the sites read so far. Diagnostics only:
+/// call it before the blob's sites are patched, so each site's original word
+/// is the one the title shipped.
+fn fixup_sites(
+    image: &[u8],
+    module_index: usize,
+    module_base: u32,
+    blob_ptr: u32,
+) -> Vec<TlsVarSite> {
     let rd32 = |addr: u32| -> Option<u32> {
         let o = addr.checked_sub(IMAGE_BASE)? as usize;
         image
             .get(o..o + 4)
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     };
-    let mut codes = Vec::new();
+    let mut sites = Vec::new();
     let Some(header) = rd32(blob_ptr) else {
-        return codes;
+        return sites;
     };
     let byte_len = (header >> 4) as usize;
     let mut entry_addr = blob_ptr.wrapping_add(4);
     let mut remaining = byte_len.saturating_sub(4);
     while remaining >= 8 {
-        let Some(code_word) = rd32(entry_addr) else {
+        let (Some(code_word), Some(site_offset)) =
+            (rd32(entry_addr), rd32(entry_addr.wrapping_add(4)))
+        else {
             break;
         };
-        codes.push(((code_word >> 8) & 0xFF) as u8);
+        let site = module_base.wrapping_add(site_offset);
+        sites.push(TlsVarSite {
+            module_index,
+            site,
+            code: ((code_word >> 8) & 0xFF) as u8,
+            addend: (code_word >> 16) as u16 as i16 as i32,
+            original_word: rd32(site),
+        });
         entry_addr = entry_addr.wrapping_add(8);
         remaining -= 8;
     }
-    codes
+    sites
 }
 
 /// Link `modules` (in load order - shared libraries first, the main executable
@@ -734,7 +773,7 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitars_loader::Er
     }
     let mut tls_var_imports: Vec<(u32, u32)> = Vec::new();
     let mut tls_var_diagnostics: Vec<TlsVarDiagnostic> = Vec::new();
-    for m in &modules {
+    for (module_index, m) in modules.iter().enumerate() {
         for vi in &m.tls_var_imports {
             let key = (vi.library_nid, vi.var_nid);
             let diag_index = match tls_var_imports.iter().position(|&k| k == key) {
@@ -757,15 +796,18 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitars_loader::Er
                         export_module,
                         export_template_offset,
                         fixup_codes: Vec::new(),
+                        sites: Vec::new(),
                     });
                     tls_var_diagnostics.len() - 1
                 }
             };
-            for code in fixup_codes(&image, vi.blob_ptr) {
-                let codes = &mut tls_var_diagnostics[diag_index].fixup_codes;
-                if !codes.contains(&code) {
-                    codes.push(code);
+            // Record the sites before the poison patch below overwrites them.
+            for site in fixup_sites(&image, module_index, m.base, vi.blob_ptr) {
+                let diag = &mut tls_var_diagnostics[diag_index];
+                if !diag.fixup_codes.contains(&site.code) {
+                    diag.fixup_codes.push(site.code);
                 }
+                diag.sites.push(site);
             }
             let index = match unresolved_var_imports.iter().position(|&k| k == key) {
                 Some(i) => i,
@@ -812,12 +854,28 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitars_loader::Er
             };
             eprintln!(
                 "  tls var import: library_nid={:#010x} var_nid={:#010x} ({}); {shape}; \
-                 fixup codes {:?}",
+                 fixup codes {:?}; {} site(s)",
                 diag.library_nid,
                 diag.var_nid,
                 crate::nid::name(diag.var_nid),
                 diag.fixup_codes,
+                diag.sites.len(),
             );
+            // A handful of sites names the shape; a vtable-scale import must
+            // not flood the log. The full list stays in the diagnostic.
+            for site in diag.sites.iter().take(8) {
+                eprintln!(
+                    "    site {}+{:#x} code {} addend {} original {}",
+                    modules[site.module_index].name,
+                    site.site.wrapping_sub(modules[site.module_index].base),
+                    site.code,
+                    site.addend,
+                    match site.original_word {
+                        Some(w) => format!("{w:#010x}"),
+                        None => "unreadable".to_string(),
+                    },
+                );
+            }
         }
     }
     // Every module's TLS template is instantiated per thread in its own
@@ -1631,8 +1689,9 @@ mod tests {
     }
 
     /// TLS-variable diagnostics record the export shape: which module exports
-    /// the variable, where inside its template, and the fixup codes - while
-    /// the site itself stays poison-bound.
+    /// the variable, where inside its template, and every referencing site
+    /// with its code, addend, and pre-patch word - while the site itself
+    /// stays poison-bound.
     #[test]
     fn tls_var_diagnostics_record_export_shape() {
         let mut lib = synthetic_module("lib.suprx", 16);
@@ -1641,16 +1700,33 @@ mod tests {
             var_nid: 0xaaa,
             addr: IMAGE_BASE + 0x304,
         }];
-        let linked = link(vec![lib, synthetic_module("eboot.bin", 32)]).expect("link");
+        let mut main = synthetic_module("eboot.bin", 32);
+        // The eboot's site carries a +8 addend and a pre-filled word, the
+        // shape evidence a poison patch would otherwise erase.
+        main.segments[0].data[0x104..0x108].copy_from_slice(&0x0008_0201u32.to_le_bytes());
+        main.segments[0].data[0x40..0x44].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        let linked = link(vec![lib, main]).expect("link");
         assert_eq!(linked.tls_var_diagnostics.len(), 1);
         let diag = &linked.tls_var_diagnostics[0];
         assert_eq!(diag.export_module, Some(0));
         assert_eq!(diag.export_template_offset, Some(4));
         assert_eq!(diag.fixup_codes, vec![2], "the ABS32 site code");
-        // Still poison-bound, not resolved to the export.
+        assert_eq!(diag.sites.len(), 2, "one site per importing module");
+        assert_eq!(diag.sites[0].module_index, 0);
+        assert_eq!(diag.sites[0].addend, 0);
+        assert_eq!(diag.sites[0].original_word, Some(0));
+        assert_eq!(diag.sites[1].module_index, 1);
+        assert_eq!(
+            diag.sites[1].site,
+            linked.loaded_modules[1].segments[0].0 + 0x40
+        );
+        assert_eq!(diag.sites[1].code, 2);
+        assert_eq!(diag.sites[1].addend, 8);
+        assert_eq!(diag.sites[1].original_word, Some(0x1234_5678));
+        // Still poison-bound (plus the site's addend), not resolved.
         let off = (linked.loaded_modules[1].segments[0].0 + 0x40).wrapping_sub(IMAGE_BASE) as usize;
         let site = u32::from_le_bytes(linked.image[off..off + 4].try_into().unwrap());
-        assert_eq!(site, unresolved_var_poison_addr(0));
+        assert_eq!(site, unresolved_var_poison_addr(0) + 8);
     }
 
     /// An export address outside its module's template, and an import nobody
