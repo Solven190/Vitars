@@ -96,6 +96,7 @@ impl VitaState {
             np_service_cb: OneShotCallback::default(),
             net_inet_cb: OneShotCallback::default(),
             join_waiters: Vec::new(),
+            cb_wait_resumes: Vec::new(),
             kcallbacks: KernelCallbacks::default(),
             thread_events: ThreadEvents::default(),
             pending_spawns: Vec::new(),
@@ -435,6 +436,7 @@ impl VitaState {
         if self.simple_event_mode(uid).is_none() {
             return false;
         }
+        self.cb_wait_release(uid, SCE_KERNEL_ERROR_WAIT_DELETE);
         if self.is_preemptive() {
             let waiters = self.event_flag_info(uid).map_or(0, |info| info.3);
             for _ in 0..waiters {

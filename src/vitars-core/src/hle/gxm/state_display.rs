@@ -615,7 +615,13 @@ impl VitaState {
     /// `sceKernelNotifyCallback`: one more notification, `arg` the latest argument.
     #[inline]
     pub fn kcb_notify(&mut self, uid: i32, arg: u32) -> bool {
-        self.kcallbacks.notify(uid, arg)
+        if !self.kcallbacks.notify(uid, arg) {
+            return false;
+        }
+        if let Some(owner) = self.kcallbacks.owner_of(uid) {
+            self.cb_wait_interrupt(owner);
+        }
+        true
     }
 
     /// `sceKernelCancelCallback`: drop the pending notifications.
@@ -650,24 +656,38 @@ impl VitaState {
     /// callback runs on the owner's behalf and the owner does not continue past its callback
     /// point meanwhile. Returns whether one was delivered (the caller then returns `Block`).
     pub fn kcb_deliver_one(&mut self) -> bool {
+        self.kcb_deliver_one_for(self.current).is_some()
+    }
+
+    /// [`Self::kcb_deliver_one`] for a named owner, returning the delivery
+    /// thread. The owner is parked joining it either way.
+    pub fn kcb_deliver_one_for(&mut self, owner: i32) -> Option<i32> {
         if !self.preemptive {
-            return false;
+            return None;
         }
-        let owner = self.current;
-        let Some((uid, func, count, arg, common)) =
-            self.kcallbacks
-                .take_pending(owner, self.virtual_us, crate::vita::display::VBLANK_US)
-        else {
-            return false;
-        };
+        // Peek first: a delivery that cannot start must not consume the
+        // notification.
+        let func = self
+            .kcallbacks
+            .peek_pending(owner, self.virtual_us, crate::vita::display::VBLANK_US)?;
+        if func == 0 {
+            return None;
+        }
         let stack = self.galloc(Self::SERVICE_CB_STACK_BYTES, 16);
-        if stack == 0 || func == 0 {
-            return false;
+        if stack == 0 {
+            return None;
         }
+        let (uid, func, count, arg, common) = self
+            .kcallbacks
+            .take_pending(owner, self.virtual_us, crate::vita::display::VBLANK_US)?;
         self.guest_stacks
             .note(stack, stack + Self::SERVICE_CB_STACK_BYTES);
         let thid = self.new_uid();
-        let priority = self.current_priority();
+        let priority = self
+            .threads
+            .iter()
+            .find(|t| t.uid == owner)
+            .map_or_else(|| self.current_priority(), |t| t.priority);
         self.pending_spawns.push(Reentry {
             entry: func & !1,
             arg_len: uid as u32,
@@ -680,7 +700,7 @@ impl VitaState {
         });
         self.kcallbacks.note_delivery(thid, uid);
         self.join_waiters.push((owner, thid, 0));
-        true
+        Some(thid)
     }
 
     /// Deliver the net inet-state callback once with `event` (a `SceNetCtlState`).
@@ -722,6 +742,24 @@ impl VitaState {
         let sync_earliest = self.sync.earliest_deadline_owner(sleepers);
         // An armed timer event with a parked waiter is a deadline like any other:
         // omitted, the scheduler would never jump the clock to fire it.
+        let sync_earliest = match (sync_earliest, self.cb_wait_deadline()) {
+            (Some(a), Some((d, thid))) if d < a.0 => Some((
+                d,
+                IdleOwner {
+                    kind: IdleKind::EventFlag,
+                    thid,
+                },
+            )),
+            (Some(a), _) => Some(a),
+            (None, Some((d, thid))) => Some((
+                d,
+                IdleOwner {
+                    kind: IdleKind::EventFlag,
+                    thid,
+                },
+            )),
+            (None, None) => None,
+        };
         match (sync_earliest, self.timer_event_deadline()) {
             (Some(a), Some((d, thid))) if d < a.0 => Some((
                 d,
@@ -823,6 +861,9 @@ impl VitaState {
         self.clock_source = ClockSource::Idle;
         self.virtual_us = self.virtual_us.max(to_us);
         let now = self.virtual_us;
+        // A vblank callback owed to a `...CB` waiter interrupts it first, so
+        // a timer pulse at the same instant is recorded against the resume.
+        self.cb_wait_poll();
         // Timer events fire at their deadline, before timed waits expire at it.
         self.pump_timer_events();
         // Every wake pushed below is released by TIME - see `take_timeout_wakes`.

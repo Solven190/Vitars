@@ -272,21 +272,37 @@ struct MsgPipeWaiter {
 /// pattern is then written through `out_addr` via the pending stat-write channel)
 /// or the deadline passes.
 pub(super) struct EvfWaiter {
-    uid: i32,
-    thid: i32,
-    bits: u32,
-    mode: u32,
-    out_addr: u32,
-    deadline: Option<u64>,
+    pub(super) uid: i32,
+    pub(super) thid: i32,
+    pub(super) bits: u32,
+    pub(super) mode: u32,
+    pub(super) out_addr: u32,
+    pub(super) deadline: Option<u64>,
     /// A SIMPLE EVENT wait's `SceUInt64 *pUserData`: the event's user data is written there
     /// at the match. Zero for an event-flag wait.
-    user_data_addr: u32,
+    pub(super) user_data_addr: u32,
     /// A `sceKernelWaitEvent` wait's `SceUInt32 *pTimeout`, which receives the
     /// remaining duration when the blocked wait returns. Zero otherwise.
-    timeout_addr: u32,
+    pub(super) timeout_addr: u32,
     /// A `sceKernelWaitEvent` wait, whose result is the matched bits only.
     /// An event-flag wait reports the pattern at match instead.
-    event_wait: bool,
+    pub(super) event_wait: bool,
+    /// A `...CB` wait: a callback notification interrupts it, runs, and the
+    /// wait then resumes instead of returning.
+    pub(super) callback: bool,
+}
+
+/// A `...CB` wait interrupted for callback delivery: the wait to resume when
+/// the delivery thread ends, with its timeout budget paused meanwhile.
+/// `release` records a delete/cancel that landed during delivery; `pulsed`
+/// the pattern of a timer pulse that fired during delivery, which leaves
+/// nothing set for the resumed wait to observe.
+pub(super) struct CbWaitResume {
+    pub(super) delivery: i32,
+    pub(super) waiter: EvfWaiter,
+    pub(super) remaining: Option<u64>,
+    pub(super) release: Option<u32>,
+    pub(super) pulsed: Option<u32>,
 }
 
 /// Queue a blocked event wait's remaining timeout, if it gave one.
@@ -1838,6 +1854,7 @@ impl SyncObjects {
         user_data_addr: u32,
         timeout_addr: u32,
         event_wait: bool,
+        callback: bool,
     ) {
         self.evf_waiters.push(EvfWaiter {
             uid,
@@ -1849,6 +1866,7 @@ impl SyncObjects {
             user_data_addr,
             timeout_addr,
             event_wait,
+            callback,
         });
     }
 
@@ -1879,13 +1897,22 @@ impl SyncObjects {
     }
 
     /// Pulse `bits` on `uid`: release satisfied waiters without leaving the bits set.
-    pub(super) fn event_pulse_wake(&mut self, cx: &mut Sched, uid: i32, bits: u32) {
+    pub(super) fn event_pulse_wake(
+        &mut self,
+        cx: &mut Sched,
+        uid: i32,
+        bits: u32,
+        clear_budget: usize,
+    ) {
+        let mut clear_left = clear_budget;
         loop {
             let pattern = self.event_pattern(uid) | bits;
-            let next = self
-                .evf_waiters
-                .iter()
-                .position(|w| w.uid == uid && Self::evf_satisfied(pattern, w.bits, w.mode));
+            let next = self.evf_waiters.iter().position(|w| {
+                w.uid == uid
+                    && Self::evf_satisfied(pattern, w.bits, w.mode)
+                    && (clear_left > 0
+                        || w.mode & (Self::EVF_WAITCLEAR | Self::EVF_WAITCLEAR_PAT) == 0)
+            });
             let Some(idx) = next else { break };
             let w = self.evf_waiters.remove(idx);
             if w.mode & Self::EVF_WAITCLEAR != 0 {
@@ -1902,11 +1929,33 @@ impl SyncObjects {
             }
             write_event_remaining(cx, &w);
             wake!(cx, w.thid);
-            // A clear-on-match waiter consumes the pulse: one release per firing.
+            // A clear-on-match waiter consumes the pulse: one release per firing,
+            // shared with any interrupted `...CB` waiter it already satisfied.
             if w.mode & (Self::EVF_WAITCLEAR | Self::EVF_WAITCLEAR_PAT) != 0 {
-                break;
+                clear_left -= 1;
+                if clear_left == 0 {
+                    break;
+                }
             }
         }
+    }
+
+    /// Take thread `thid`'s parked `...CB` wait, if it has one.
+    pub(super) fn take_cb_waiter(&mut self, thid: i32) -> Option<EvfWaiter> {
+        let idx = self
+            .evf_waiters
+            .iter()
+            .position(|w| w.thid == thid && w.callback)?;
+        Some(self.evf_waiters.remove(idx))
+    }
+
+    /// Owners of parked `...CB` waits.
+    pub(super) fn cb_waiter_owners(&self) -> Vec<i32> {
+        self.evf_waiters
+            .iter()
+            .filter(|w| w.callback)
+            .map(|w| w.thid)
+            .collect()
     }
 
     pub(super) fn evf_waiter_count(&self, uid: i32) -> u32 {

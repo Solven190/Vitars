@@ -38,10 +38,41 @@ impl VitaState {
         })
     }
 
-    /// The SceUID of an existing timer with this name, for `sceKernelOpenTimer`.
+    /// The creator uid of the timer any live alias names: the key its event
+    /// record and waiters are stored under.
+    #[inline]
+    pub fn timer_canonical(&self, uid: i32) -> Option<i32> {
+        self.timers.resolve(uid)
+    }
+
+    /// The creator uid of an existing timer with this name, if any.
     #[inline]
     pub fn timer_by_name(&self, name: &str) -> Option<i32> {
         self.timers.by_name(name)
+    }
+
+    /// `sceKernelOpenTimer`: a fresh uid naming the existing timer `name`.
+    pub fn open_timer(&mut self, name: &str) -> Option<i32> {
+        self.timers.by_name(name)?;
+        let alias = self.new_uid();
+        self.timers.open(name, alias)
+    }
+
+    /// `sceKernelCloseTimer`: release one uid; the last close destroys the
+    /// timer and releases its waiters with WAIT_DELETE.
+    pub fn close_timer(&mut self, uid: i32) -> bool {
+        match self.timers.close(uid) {
+            Some(Some(canonical)) => {
+                self.cb_wait_release(canonical, SCE_KERNEL_ERROR_WAIT_DELETE);
+                self.sync.drop_event_record(canonical);
+                let mut cx = sched!(self);
+                self.sync
+                    .release_evf_waiters(&mut cx, canonical, SCE_KERNEL_ERROR_WAIT_DELETE);
+                true
+            }
+            Some(None) => true,
+            None => false,
+        }
     }
 
     /// Start a timer counting. Returns whether it was found, and whether it had ALREADY
@@ -74,13 +105,14 @@ impl VitaState {
     /// Forget a timer (`sceKernelDeleteTimer`), releasing its waiters with
     /// WAIT_DELETE. Returns whether it existed.
     pub fn timer_delete(&mut self, uid: i32) -> bool {
-        if !self.timers.delete(uid) {
+        let Some(canonical) = self.timers.delete(uid) else {
             return false;
-        }
-        self.sync.drop_event_record(uid);
+        };
+        self.cb_wait_release(canonical, SCE_KERNEL_ERROR_WAIT_DELETE);
+        self.sync.drop_event_record(canonical);
         let mut cx = sched!(self);
         self.sync
-            .release_evf_waiters(&mut cx, uid, SCE_KERNEL_ERROR_WAIT_DELETE);
+            .release_evf_waiters(&mut cx, canonical, SCE_KERNEL_ERROR_WAIT_DELETE);
         true
     }
 
@@ -105,19 +137,31 @@ impl VitaState {
     /// many were released. `None` for an unknown uid.
     pub fn timer_cancel(&mut self, uid: i32) -> Option<usize> {
         self.timers.cancel_event(uid)?;
+        let canonical = self.timers.resolve(uid)?;
+        let interrupted = self.cb_wait_release(canonical, sync::SCE_KERNEL_ERROR_WAIT_CANCEL);
         let mut cx = sched!(self);
         Some(
-            self.sync
-                .release_evf_waiters(&mut cx, uid, sync::SCE_KERNEL_ERROR_WAIT_CANCEL),
+            interrupted
+                + self.sync.release_evf_waiters(
+                    &mut cx,
+                    canonical,
+                    sync::SCE_KERNEL_ERROR_WAIT_CANCEL,
+                ),
         )
     }
 
     /// Fire every timer event whose schedule the clock has reached.
     pub fn pump_timer_events(&mut self) {
         for (uid, pulse) in self.timers.due_events(self.virtual_us) {
+            let clear_budget = if pulse {
+                self.cb_wait_pulse(uid, TIMER_EVENT_PATTERN)
+            } else {
+                1
+            };
             let mut cx = sched!(self);
             if pulse {
-                self.sync.event_pulse_wake(&mut cx, uid, TIMER_EVENT_PATTERN);
+                self.sync
+                    .event_pulse_wake(&mut cx, uid, TIMER_EVENT_PATTERN, clear_budget);
             } else {
                 self.sync.event_set_wake(&mut cx, uid, TIMER_EVENT_PATTERN);
             }
@@ -130,13 +174,28 @@ impl VitaState {
             .event_deadlines(self.virtual_us)
             .into_iter()
             .filter_map(|(deadline, uid)| {
-                self.sync.evf_first_waiter(uid).map(|thid| (deadline, thid))
+                self.sync
+                    .evf_first_waiter(uid)
+                    .or_else(|| {
+                        self.cb_wait_resumes
+                            .iter()
+                            .find(|r| r.waiter.uid == uid)
+                            .map(|r| r.waiter.thid)
+                    })
+                    .map(|thid| (deadline, thid))
             })
             .min_by_key(|&(d, _)| d)
     }
 
     pub fn timer_waiter_count(&self, uid: i32) -> u32 {
-        self.sync.evf_waiter_count(uid)
+        self.timers.resolve(uid).map_or(0, |c| {
+            self.sync.evf_waiter_count(c)
+                + self
+                    .cb_wait_resumes
+                    .iter()
+                    .filter(|r| r.waiter.uid == c)
+                    .count() as u32
+        })
     }
 
     /// The guest's name for a timer, for reports.

@@ -1071,6 +1071,11 @@ impl VitaState {
         // is the kernel's contract for a one-shot handler.
         self.kcallbacks.delivery_ended(thid, code);
         if self.preemptive {
+            // A `...CB` wait interrupted for this delivery resumes its wait
+            // instead of returning: drop the join park without waking.
+            if self.cb_wait_resume(thid) {
+                self.join_waiters.retain(|&(_, target, _)| target != thid);
+            }
             let mut i = 0;
             while i < self.join_waiters.len() {
                 if self.join_waiters[i].1 == thid {

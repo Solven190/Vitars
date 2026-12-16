@@ -942,7 +942,11 @@ pub(super) fn cancel_event_flag(
 /// as success with the then-current pattern in `outBits`; a caller distinguishes
 /// by re-checking its condition, which is exactly what the wait-in-a-loop shape
 /// that uses timeouts does.
-pub(super) fn wait_event_flag(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+pub(super) fn wait_event_flag(
+    ctx: &mut GuestCtx,
+    st: &mut VitaState,
+    callback: bool,
+) -> SvcOutcome {
     let id = ctx.arg(0) as i32;
     let bits = ctx.arg(1);
     let mode = ctx.arg(2);
@@ -956,6 +960,21 @@ pub(super) fn wait_event_flag(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutc
         return SvcOutcome::Continue;
     }
     ctx.ret(0);
+    if callback
+        && st.is_preemptive()
+        && st.cb_wait_start(
+            id,
+            bits,
+            mode,
+            out,
+            0,
+            (timeout_ptr != 0).then(|| ctx.read_u32(timeout_ptr)),
+            0,
+            false,
+        )
+    {
+        return SvcOutcome::Block;
+    }
     if !st.is_preemptive() {
         let pattern = st.event_pattern(id);
         if out != 0 {
@@ -990,7 +1009,7 @@ pub(super) fn wait_event_flag(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutc
                 lr = format_args!("{:#010x}", ctx.regs[14]).to_string(),
                 "evf wait BLOCK"
             );
-            st.evf_block(id, bits, mode, out, timeout_us.unwrap_or(0));
+            st.evf_block(id, bits, mode, out, timeout_us.unwrap_or(0), callback);
             SvcOutcome::Block
         }
     }
@@ -1053,6 +1072,7 @@ pub(super) fn set_event(ctx: &mut GuestCtx, st: &mut VitaState) {
 /// readings agree - so the choice is consistency with the event flag, not evidence.
 pub(super) fn clear_event(ctx: &mut GuestCtx, st: &mut VitaState) {
     let uid = ctx.arg(0) as i32;
+    let uid = st.timer_canonical(uid).unwrap_or(uid);
     let keep = ctx.arg(1);
     if st.simple_event_mode(uid).is_none() && !st.timer_exists(uid) {
         ctx.ret(SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
@@ -1069,11 +1089,13 @@ pub(super) fn clear_event(ctx: &mut GuestCtx, st: &mut VitaState) {
 /// auto-clear event removes those bits after a successful wait, and the
 /// timeout word receives the remaining duration if the call blocks (0 on
 /// expiry, unchanged when satisfied immediately).
-pub(super) fn wait_event(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+pub(super) fn wait_event(ctx: &mut GuestCtx, st: &mut VitaState, callback: bool) -> SvcOutcome {
     let uid = ctx.arg(0) as i32;
     let bits = ctx.arg(1);
     let (out, user_data, timeout_ptr) = (ctx.arg(2), ctx.arg(3), ctx.arg(4));
     st.pump_timer_events();
+    // Any live timer uid names the same event object.
+    let uid = st.timer_canonical(uid).unwrap_or(uid);
     let Some(mode) = st
         .simple_event_mode(uid)
         .or_else(|| st.timer_event_mode(uid))
@@ -1082,6 +1104,21 @@ pub(super) fn wait_event(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
         return SvcOutcome::Continue;
     };
     ctx.ret(0);
+    if callback
+        && st.is_preemptive()
+        && st.cb_wait_start(
+            uid,
+            bits,
+            mode,
+            out,
+            user_data,
+            (timeout_ptr != 0).then(|| ctx.read_u32(timeout_ptr)),
+            timeout_ptr,
+            true,
+        )
+    {
+        return SvcOutcome::Block;
+    }
     let write_data = |ctx: &mut GuestCtx, d: u64| {
         if user_data != 0 {
             ctx.write_u32(user_data, d as u32);
@@ -1114,6 +1151,7 @@ pub(super) fn wait_event(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
         user_data,
         timeout_us.unwrap_or(0),
         timeout_ptr,
+        callback,
     );
     SvcOutcome::Block
 }
@@ -1129,6 +1167,7 @@ pub(super) fn wait_event(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
 /// `sceKernelPollEventFlag`.
 pub(super) fn poll_event(ctx: &mut GuestCtx, st: &mut VitaState) {
     let uid = ctx.arg(0) as i32;
+    let uid = st.timer_canonical(uid).unwrap_or(uid);
     let bits = ctx.arg(1);
     let (out, user_data) = (ctx.arg(2), ctx.arg(3));
     st.pump_timer_events();
@@ -1531,7 +1570,7 @@ pub(super) fn close_rwlock(st: &mut VitaState, id: i32) -> i32 {
 /// int sceKernelCloseTimer(SceUID timerId)
 #[hostcall]
 pub(super) fn close_timer(st: &mut VitaState, id: i32) -> i32 {
-    close_known(st.timer_time_us(id).is_some(), SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID)
+    close_known(st.close_timer(id), SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID)
 }
 
 /// Timer errors, from `psp2/kernel/error.h`:
@@ -1594,7 +1633,7 @@ pub(super) fn open_timer(ctx: &mut GuestCtx, st: &mut VitaState, name: Ptr) -> i
     } else {
         super::iofilemgr::read_cstr(ctx, name.addr())
     };
-    match st.timer_by_name(&name) {
+    match st.open_timer(&name) {
         Some(id) => id,
         None => {
             tracing::warn!(

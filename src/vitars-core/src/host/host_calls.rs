@@ -1068,6 +1068,9 @@ pub struct VitaState {
     /// join. `stat` is the guest `int *` the joiner passed to `sceKernelWaitThreadEnd`
     /// (0 = NULL); the target's exit code is written there when the join completes.
     join_waiters: Vec<(i32, i32, u32)>,
+    /// `...CB` waits interrupted for callback delivery, resumed when the
+    /// delivery thread ends - see [`CbWaitResume`].
+    cb_wait_resumes: Vec<CbWaitResume>,
     /// Kernel callbacks (`sceKernelCreateCallback`) and their delivery threads - see
     /// [`KernelCallbacks`], which owns them.
     kcallbacks: KernelCallbacks,

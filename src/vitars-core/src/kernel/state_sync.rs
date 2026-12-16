@@ -644,7 +644,13 @@ impl VitaState {
     /// a uid that names none.
     #[inline]
     pub fn event_flag_info(&self, uid: i32) -> Option<(u32, u32, u32, u32)> {
-        self.sync.event_flag_info(uid)
+        let (attr, init, current, waiters) = self.sync.event_flag_info(uid)?;
+        let interrupted = self
+            .cb_wait_resumes
+            .iter()
+            .filter(|r| r.waiter.uid == uid)
+            .count() as u32;
+        Some((attr, init, current, waiters + interrupted))
     }
 
     /// The guest's name for an event flag, or `""`.
@@ -680,6 +686,7 @@ impl VitaState {
         if self.timer_exists(uid) {
             return false;
         }
+        self.cb_wait_release(uid, SCE_KERNEL_ERROR_WAIT_DELETE);
         let mut cx = sched!(self);
         self.sync.delete_event_flag(&mut cx, uid)
     }
@@ -687,11 +694,17 @@ impl VitaState {
     /// `sceKernelCancelEventFlag`: release the waiters with WAIT_CANCEL and
     /// set the pattern. `None` when `uid` is not an event flag.
     pub fn cancel_event_flag(&mut self, uid: i32, set_pattern: u32) -> Option<i32> {
-        if self.timer_exists(uid) {
+        if self.timer_exists(uid)
+            || !self.sync.evf_exists(uid)
+            || self.sync.simple_event_mode(uid).is_some()
+        {
             return None;
         }
+        let interrupted = self.cb_wait_release(uid, sync::SCE_KERNEL_ERROR_WAIT_CANCEL);
         let mut cx = sched!(self);
-        self.sync.cancel_event_flag(&mut cx, uid, set_pattern)
+        self.sync
+            .cancel_event_flag(&mut cx, uid, set_pattern)
+            .map(|n| n + interrupted as i32)
     }
 
     /// Try to satisfy an event flag wait without blocking. On a match, applies the
@@ -705,7 +718,15 @@ impl VitaState {
     /// Park the current thread on event flag `uid` until `bits` is satisfied under
     /// `mode` (or `timeout_us` passes; 0 = wait forever). `out_addr` is the guest
     /// `outBits` pointer the wake will write the match pattern through.
-    pub fn evf_block(&mut self, uid: i32, bits: u32, mode: u32, out_addr: u32, timeout_us: u32) {
+    pub fn evf_block(
+        &mut self,
+        uid: i32,
+        bits: u32,
+        mode: u32,
+        out_addr: u32,
+        timeout_us: u32,
+        callback: bool,
+    ) {
         let deadline = (timeout_us != 0).then(|| self.virtual_us + timeout_us as u64);
         self.sync.evf_block(
             uid,
@@ -717,6 +738,7 @@ impl VitaState {
             0,
             0,
             false,
+            callback,
         )
     }
 
@@ -792,6 +814,7 @@ impl VitaState {
         user_data_addr: u32,
         timeout_us: u32,
         timeout_addr: u32,
+        callback: bool,
     ) {
         let deadline = (timeout_us != 0).then(|| self.virtual_us + timeout_us as u64);
         self.sync.evf_block(
@@ -804,7 +827,257 @@ impl VitaState {
             user_data_addr,
             timeout_addr,
             true,
+            callback,
         )
+    }
+
+    /// Begin a `...CB` wait: deliver one pending callback of the caller
+    /// first, parking the wait for resumption. `false` when nothing is
+    /// pending and the caller should evaluate the wait normally.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cb_wait_start(
+        &mut self,
+        uid: i32,
+        bits: u32,
+        mode: u32,
+        out_addr: u32,
+        user_data_addr: u32,
+        timeout: Option<u32>,
+        timeout_addr: u32,
+        event_wait: bool,
+    ) -> bool {
+        let owner = self.current;
+        let Some(delivery) = self.kcb_deliver_one_for(owner) else {
+            return false;
+        };
+        self.cb_wait_resumes.push(CbWaitResume {
+            delivery,
+            waiter: EvfWaiter {
+                uid,
+                thid: owner,
+                bits,
+                mode,
+                out_addr,
+                deadline: None,
+                user_data_addr,
+                timeout_addr,
+                event_wait,
+                callback: true,
+            },
+            remaining: timeout.map(u64::from),
+            release: None,
+            pulsed: None,
+        });
+        true
+    }
+
+    /// A callback notification landed: interrupt its owner's parked `...CB`
+    /// wait, if any, so the callback runs and the wait resumes after it.
+    pub fn cb_wait_interrupt(&mut self, owner: i32) {
+        let Some(waiter) = self.sync.take_cb_waiter(owner) else {
+            return;
+        };
+        let remaining = waiter.deadline.map(|d| d.saturating_sub(self.virtual_us));
+        match self.kcb_deliver_one_for(owner) {
+            Some(delivery) => self.cb_wait_resumes.push(CbWaitResume {
+                delivery,
+                waiter,
+                remaining,
+                release: None,
+                pulsed: None,
+            }),
+            // Delivery could not start: park the wait back untouched.
+            None => self.sync.evf_block(
+                waiter.uid,
+                waiter.thid,
+                waiter.bits,
+                waiter.mode,
+                waiter.out_addr,
+                waiter.deadline,
+                waiter.user_data_addr,
+                waiter.timeout_addr,
+                waiter.event_wait,
+                true,
+            ),
+        }
+    }
+
+    /// Interrupt parked `...CB` waits whose owner gained a vblank
+    /// notification by the current clock.
+    pub fn cb_wait_poll(&mut self) {
+        for owner in self.sync.cb_waiter_owners() {
+            if self.kcallbacks.has_pending(
+                owner,
+                self.virtual_us,
+                crate::vita::display::VBLANK_US,
+            ) {
+                self.cb_wait_interrupt(owner);
+            }
+        }
+    }
+
+    /// Earliest vblank edge owed to a parked `...CB` waiter.
+    pub fn cb_wait_deadline(&self) -> Option<(u64, i32)> {
+        self.sync
+            .cb_waiter_owners()
+            .into_iter()
+            .filter_map(|owner| {
+                self.kcallbacks
+                    .next_vblank(owner, self.virtual_us, crate::vita::display::VBLANK_US)
+                    .map(|d| (d, owner))
+            })
+            .min_by_key(|&(d, _)| d)
+    }
+
+    /// Record a delete/cancel of `uid` against waits interrupted for
+    /// delivery, returning how many it will release on resumption.
+    pub fn cb_wait_release(&mut self, uid: i32, code: u32) -> usize {
+        let mut n = 0;
+        for r in &mut self.cb_wait_resumes {
+            if r.waiter.uid == uid && r.release.is_none() && r.pulsed.is_none() {
+                r.release = Some(code);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Record a timer pulse on `uid` against interrupted waits it satisfies.
+    /// Returns the clear-on-match release budget left for parked waiters:
+    /// one pulse releases every satisfied waiter, but a clear-on-match
+    /// waiter consumes it, interrupted or parked alike.
+    pub fn cb_wait_pulse(&mut self, uid: i32, bits: u32) -> usize {
+        let pattern = self.sync.event_pattern(uid) | bits;
+        let mut clear_left = 1usize;
+        for r in &mut self.cb_wait_resumes {
+            let w = &r.waiter;
+            let satisfied = if w.mode & 1 != 0 {
+                pattern & w.bits != 0
+            } else {
+                pattern & w.bits == w.bits
+            };
+            if w.uid != uid || !satisfied || r.pulsed.is_some() {
+                continue;
+            }
+            if w.mode & 0b110 != 0 {
+                if clear_left == 0 {
+                    continue;
+                }
+                clear_left -= 1;
+                // Clear at the pulse instant, as the parked path does, so no
+                // other waiter can also observe the consumed pattern.
+                if w.mode & 2 != 0 {
+                    self.sync.event_clear(uid, 0);
+                } else {
+                    self.sync.event_clear(uid, !w.bits);
+                }
+            }
+            r.pulsed = Some(pattern);
+        }
+        clear_left
+    }
+
+    /// The delivery thread `thid` ended: resume its interrupted wait.
+    /// `false` when `thid` was delivering for no `...CB` wait.
+    pub fn cb_wait_resume(&mut self, thid: i32) -> bool {
+        let Some(idx) = self.cb_wait_resumes.iter().position(|r| r.delivery == thid) else {
+            return false;
+        };
+        let mut resume = self.cb_wait_resumes.remove(idx);
+        let owner = resume.waiter.thid;
+        // Further pending callbacks run before the wait is re-evaluated.
+        if resume.release.is_none()
+            && let Some(delivery) = self.kcb_deliver_one_for(owner)
+        {
+            resume.delivery = delivery;
+            self.cb_wait_resumes.push(resume);
+            return true;
+        }
+        let w = resume.waiter;
+        let write_remaining = |st: &mut Self| {
+            if w.timeout_addr != 0
+                && let Some(remaining) = resume.remaining
+            {
+                st.pending_stat_writes
+                    .push((w.timeout_addr, remaining.min(u32::MAX as u64) as u32));
+            }
+        };
+        if let Some(code) = resume.release {
+            write_remaining(self);
+            self.pending_resume_codes.push((owner, code));
+            push_wake!(self, owner);
+            return true;
+        }
+        if let Some(pattern) = resume.pulsed {
+            if w.out_addr != 0 {
+                let result = if w.event_wait {
+                    pattern & w.bits
+                } else {
+                    pattern
+                };
+                self.pending_stat_writes.push((w.out_addr, result));
+            }
+            if w.user_data_addr != 0 {
+                self.pending_stat_writes.push((w.user_data_addr, 0));
+                self.pending_stat_writes.push((w.user_data_addr + 4, 0));
+            }
+            write_remaining(self);
+            push_wake!(self, owner);
+            return true;
+        }
+        if !self.sync.evf_exists(w.uid) {
+            write_remaining(self);
+            self.pending_resume_codes
+                .push((owner, SCE_KERNEL_ERROR_WAIT_DELETE));
+            push_wake!(self, owner);
+            return true;
+        }
+        if let Some(at_match) = self.sync.evf_try_wait(w.uid, w.bits, w.mode) {
+            if w.out_addr != 0 {
+                let result = if w.event_wait {
+                    at_match & w.bits
+                } else {
+                    at_match
+                };
+                self.pending_stat_writes.push((w.out_addr, result));
+            }
+            if w.user_data_addr != 0 {
+                let d = self.sync.simple_event_data(w.uid);
+                self.pending_stat_writes.push((w.user_data_addr, d as u32));
+                self.pending_stat_writes
+                    .push((w.user_data_addr + 4, (d >> 32) as u32));
+            }
+            write_remaining(self);
+            push_wake!(self, owner);
+            return true;
+        }
+        if resume.remaining == Some(0) {
+            if w.out_addr != 0 {
+                let pattern = self.sync.event_pattern(w.uid);
+                self.pending_stat_writes.push((w.out_addr, pattern));
+            }
+            if w.timeout_addr != 0 {
+                self.pending_stat_writes.push((w.timeout_addr, 0));
+            }
+            self.pending_resume_codes
+                .push((owner, SCE_KERNEL_ERROR_WAIT_TIMEOUT));
+            push_wake!(self, owner);
+            return true;
+        }
+        let deadline = resume.remaining.map(|r| self.virtual_us + r);
+        self.sync.evf_block(
+            w.uid,
+            owner,
+            w.bits,
+            w.mode,
+            w.out_addr,
+            deadline,
+            w.user_data_addr,
+            w.timeout_addr,
+            w.event_wait,
+            true,
+        );
+        true
     }
 
     // message pipes

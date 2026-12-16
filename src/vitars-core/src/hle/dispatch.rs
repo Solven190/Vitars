@@ -997,9 +997,10 @@ fn dispatch_inner(
         sync_nid::SET_EVENT_FLAG => cont!(sync::set_event_flag(ctx, st)),
         // A real wait: parks under the preemptive scheduler until SetEventFlag
         // satisfies the pattern (or the timeout passes).
-        sync_nid::WAIT_EVENT_FLAG
-        | sync_nid::WAIT_EVENT_FLAG_CB
-        | sync_nid::WAIT_EVENT_FLAG_CB_UNDERSCORE => sync::wait_event_flag(ctx, st),
+        sync_nid::WAIT_EVENT_FLAG => sync::wait_event_flag(ctx, st, false),
+        sync_nid::WAIT_EVENT_FLAG_CB | sync_nid::WAIT_EVENT_FLAG_CB_UNDERSCORE => {
+            sync::wait_event_flag(ctx, st, true)
+        }
         sync_nid::POLL_EVENT_FLAG | sync_nid::POLL_EVENT_FLAG_UNDERSCORE => {
             cont!(sync::poll_event_flag(ctx, st))
         }
@@ -1304,7 +1305,8 @@ fn dispatch_inner(
         sync_nid::CREATE_SIMPLE_EVENT => cont!(sync::create_simple_event(ctx, st)),
         sync_nid::DELETE_SIMPLE_EVENT => cont!(sync::delete_simple_event(ctx, st)),
         sync_nid::SET_EVENT => cont!(sync::set_event(ctx, st)),
-        sync_nid::WAIT_EVENT | sync_nid::WAIT_EVENT_CB => sync::wait_event(ctx, st),
+        sync_nid::WAIT_EVENT => sync::wait_event(ctx, st, false),
+        sync_nid::WAIT_EVENT_CB => sync::wait_event(ctx, st, true),
         sync_nid::POLL_EVENT => cont!(sync::poll_event(ctx, st)),
         tm_nid::CHECK_CALLBACK => threadmgr::check_callback(ctx, st),
         tm_nid::CREATE_CALLBACK => cont!(threadmgr::create_callback(ctx, st)),

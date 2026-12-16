@@ -16,6 +16,9 @@
 /// run in real time - a timer that were incremented per frame would measure frames.
 struct TimerRec {
     uid: i32,
+    /// Every live uid naming this timer: the creator's plus one per open.
+    /// Closing removes one; the timer dies with the last.
+    aliases: Vec<i32>,
     /// The name passed to `sceKernelCreateTimer`, which is the key `sceKernelOpenTimer`
     /// resolves - a lookup key, not just a label.
     name: String,
@@ -60,6 +63,7 @@ impl KernelTimers {
     pub(super) fn create(&mut self, uid: i32, name: &str, attr: u32) {
         self.timers.push(TimerRec {
             uid,
+            aliases: vec![uid],
             name: name.to_string(),
             attr,
             running: false,
@@ -73,8 +77,43 @@ impl KernelTimers {
         self.timers.iter().find(|t| t.name == name).map(|t| t.uid)
     }
 
+    /// The creator uid of the timer any live alias names.
+    pub(super) fn resolve(&self, uid: i32) -> Option<i32> {
+        self.timers
+            .iter()
+            .find(|t| t.aliases.contains(&uid))
+            .map(|t| t.uid)
+    }
+
+    fn get(&self, uid: i32) -> Option<&TimerRec> {
+        self.timers.iter().find(|t| t.aliases.contains(&uid))
+    }
+
+    fn get_mut(&mut self, uid: i32) -> Option<&mut TimerRec> {
+        self.timers.iter_mut().find(|t| t.aliases.contains(&uid))
+    }
+
+    /// Open the named timer under the fresh uid `alias`.
+    pub(super) fn open(&mut self, name: &str, alias: i32) -> Option<i32> {
+        let t = self.timers.iter_mut().find(|t| t.name == name)?;
+        t.aliases.push(alias);
+        Some(alias)
+    }
+
+    /// Close one uid. `Some(Some(creator))` when it was the last and the
+    /// timer was destroyed, `Some(None)` when other uids keep it live.
+    pub(super) fn close(&mut self, uid: i32) -> Option<Option<i32>> {
+        let idx = self.timers.iter().position(|t| t.aliases.contains(&uid))?;
+        self.timers[idx].aliases.retain(|&a| a != uid);
+        if self.timers[idx].aliases.is_empty() {
+            Some(Some(self.timers.remove(idx).uid))
+        } else {
+            Some(None)
+        }
+    }
+
     pub(super) fn start(&mut self, uid: i32, now: u64) -> Option<bool> {
-        let t = self.timers.iter_mut().find(|t| t.uid == uid)?;
+        let t = self.get_mut(uid)?;
         let already = t.running;
         if !already {
             t.running = true;
@@ -84,7 +123,7 @@ impl KernelTimers {
     }
 
     pub(super) fn stop(&mut self, uid: i32, now: u64) -> Option<bool> {
-        let t = self.timers.iter_mut().find(|t| t.uid == uid)?;
+        let t = self.get_mut(uid)?;
         let was_running = t.running;
         if was_running {
             t.accrued_us = t.count(now);
@@ -94,45 +133,38 @@ impl KernelTimers {
     }
 
     pub(super) fn time_us(&self, uid: i32, now: u64) -> Option<u64> {
-        self.timers.iter().find(|t| t.uid == uid).map(|t| t.count(now))
+        self.get(uid).map(|t| t.count(now))
     }
 
     pub(super) fn exists(&self, uid: i32) -> bool {
-        self.timers.iter().any(|t| t.uid == uid)
+        self.get(uid).is_some()
     }
 
     pub(super) fn set_time_us(&mut self, uid: i32, us: u64, now: u64) -> Option<u64> {
-        let t = self.timers.iter_mut().find(|t| t.uid == uid)?;
+        let t = self.get_mut(uid)?;
         let before = t.count(now);
         t.accrued_us = us;
         t.started_us = now;
         Some(before)
     }
 
-    pub(super) fn delete(&mut self, uid: i32) -> bool {
-        let n = self.timers.len();
-        self.timers.retain(|t| t.uid != uid);
-        self.timers.len() != n
+    /// Delete the timer through any alias, ending every uid. Returns the
+    /// creator uid, which keys its event record.
+    pub(super) fn delete(&mut self, uid: i32) -> Option<i32> {
+        let idx = self.timers.iter().position(|t| t.aliases.contains(&uid))?;
+        Some(self.timers.remove(idx).uid)
     }
 
     pub(super) fn name(&self, uid: i32) -> &str {
-        self.timers
-            .iter()
-            .find(|t| t.uid == uid)
-            .map(|t| t.name.as_str())
-            .unwrap_or("")
+        self.get(uid).map(|t| t.name.as_str()).unwrap_or("")
     }
 
     pub(super) fn attr(&self, uid: i32) -> u32 {
-        self.timers
-            .iter()
-            .find(|t| t.uid == uid)
-            .map(|t| t.attr)
-            .unwrap_or(0)
+        self.get(uid).map(|t| t.attr).unwrap_or(0)
     }
 
     pub(super) fn running(&self, uid: i32) -> bool {
-        self.timers.iter().any(|t| t.uid == uid && t.running)
+        self.get(uid).is_some_and(|t| t.running)
     }
 
     // Timer info fields: name, attr, active, base, current, schedule, interval,
@@ -143,7 +175,7 @@ impl KernelTimers {
         uid: i32,
         now: u64,
     ) -> Option<(&str, u32, bool, u64, u64, u64, u64, bool, bool)> {
-        let t = self.timers.iter().find(|t| t.uid == uid)?;
+        let t = self.get(uid)?;
         let base = if t.running {
             t.started_us.saturating_sub(t.accrued_us)
         } else {
@@ -180,7 +212,7 @@ impl KernelTimers {
         repeat: bool,
         now: u64,
     ) -> Option<()> {
-        let t = self.timers.iter_mut().find(|t| t.uid == uid)?;
+        let t = self.get_mut(uid)?;
         t.event = Some(TimerEvent {
             pulse,
             interval,
@@ -193,7 +225,7 @@ impl KernelTimers {
 
     /// Remaining counts before the armed event, `None` inside when none is armed.
     pub(super) fn event_remaining(&self, uid: i32, now: u64) -> Option<Option<u64>> {
-        let t = self.timers.iter().find(|t| t.uid == uid)?;
+        let t = self.get(uid)?;
         Some(match t.event {
             Some(e) if e.armed => Some(e.schedule.saturating_sub(t.count(now))),
             _ => None,
@@ -202,7 +234,7 @@ impl KernelTimers {
 
     /// Disarm the event. `None` for an unknown uid.
     pub(super) fn cancel_event(&mut self, uid: i32) -> Option<()> {
-        let t = self.timers.iter_mut().find(|t| t.uid == uid)?;
+        let t = self.get_mut(uid)?;
         if let Some(e) = &mut t.event {
             e.armed = false;
         }
@@ -248,9 +280,10 @@ impl KernelTimers {
             .iter()
             .filter(|t| t.running)
             .filter_map(|t| match t.event {
-                Some(e) if e.armed => {
-                    Some((now.saturating_add(e.schedule.saturating_sub(t.count(now))), t.uid))
-                }
+                Some(e) if e.armed => Some((
+                    now.saturating_add(e.schedule.saturating_sub(t.count(now))),
+                    t.uid,
+                )),
                 _ => None,
             })
             .collect()

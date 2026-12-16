@@ -326,9 +326,9 @@ mod zero_timeout_tests {
         with(|ctx, st| {
             let id = st.create_event_flag(0b0001);
             st.set_current(2);
-            st.evf_block(id, 0b0010, 0, OUT_PTR, 0);
+            st.evf_block(id, 0b0010, 0, OUT_PTR, 0, false);
             st.set_current(3);
-            st.evf_block(id, 0b0100, 0, OUT_PTR, 0);
+            st.evf_block(id, 0b0100, 0, OUT_PTR, 0, false);
             st.set_current(9);
             ctx.write_u32(OUT_PTR, 42);
             ctx.regs[0] = id as u32;
@@ -1033,7 +1033,7 @@ mod zero_timeout_tests {
         with(|ctx, st| {
             let id = st.create_event_flag(0);
             st.set_current(2);
-            st.evf_block(id, 1, 0, 0, 0);
+            st.evf_block(id, 1, 0, 0, 0, false);
             st.set_current(1);
             assert!(st.delete_event_flag(id));
             assert_eq!(st.take_wakes(), vec![2]);
@@ -1118,11 +1118,12 @@ mod zero_timeout_tests {
             assert!(st.rwlock_info(id).is_some());
         });
         with(|ctx, st| {
+            // A timer's only uid closed is its last reference: it dies.
             let id = st.create_timer("t", 0);
             ctx.regs[0] = id as u32;
             close_timer(ctx, st);
             assert_eq!(ctx.regs[0], 0);
-            assert!(st.timer_time_us(id).is_some());
+            assert!(st.timer_time_us(id).is_none());
         });
         // Unknown ids are refused per family.
         with(|ctx, st| {
@@ -1229,7 +1230,7 @@ mod zero_timeout_tests {
             // this test caught, and it would have silently tested nothing.
             ctx.regs[SP] = SP_ADDR;
             ctx.write_u32(SP_ADDR, TIMEOUT_PTR);
-            let out = wait_event_flag(ctx, st);
+            let out = wait_event_flag(ctx, st, false);
             assert!(matches!(out, SvcOutcome::Continue), "a poll must NOT park");
             assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_WAIT_TIMEOUT);
 
@@ -1241,7 +1242,7 @@ mod zero_timeout_tests {
             ctx.regs[3] = OUT_PTR;
             ctx.regs[SP] = SP_ADDR;
             ctx.write_u32(SP_ADDR, TIMEOUT_PTR);
-            assert!(matches!(wait_event_flag(ctx, st), SvcOutcome::Continue));
+            assert!(matches!(wait_event_flag(ctx, st, false), SvcOutcome::Continue));
             assert_eq!(ctx.regs[0], 0, "a satisfied wait is not a timeout");
         });
     }
@@ -2356,7 +2357,7 @@ mod simple_event_poll_tests {
             }
             None => ctx.write_u32(SP_ADDR, 0),
         }
-        wait_event(ctx, st)
+        wait_event(ctx, st, false)
     }
 
     /// Unsatisfied: EVF_COND and neither out-parameter written. Satisfied:
@@ -2544,11 +2545,11 @@ mod simple_event_poll_tests {
             let mode = st.simple_event_mode(uid).unwrap();
             for thid in [2, 3] {
                 st.set_current(thid);
-                st.simple_event_block(uid, 0x1, mode, 0, 0, 0, 0);
+                st.simple_event_block(uid, 0x1, mode, 0, 0, 0, 0, false);
             }
             // A zero wait pattern no set can satisfy is released too.
             st.set_current(4);
-            st.simple_event_block(uid, 0, mode, 0, 0, 0, 0);
+            st.simple_event_block(uid, 0, mode, 0, 0, 0, 0, false);
             st.set_current(1);
             ctx.regs[0] = uid as u32;
             delete_simple_event(ctx, st);
@@ -3089,5 +3090,235 @@ mod open_sync_tests {
             run(&mut st, &mut bytes, 0xE8CC_3DF0, [id as u32, 0, 0x400, 0]),
             SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID as i32
         );
+    }
+}
+
+#[cfg(test)]
+mod timer_callback_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{REG_COUNT, SP, SliceMemory, VFP_ARG_COUNT};
+
+    fn call(bytes: &mut [u8], st: &mut VitaState, nid: u32, args: [u32; 5]) -> (SvcOutcome, u32) {
+        let mut regs = [0u32; REG_COUNT];
+        regs[..5].copy_from_slice(&args);
+        regs[SP] = 0xA00;
+        // The fifth argument arrives on the stack.
+        bytes[0xA00..0xA04].copy_from_slice(&args[4].to_le_bytes());
+        let mut vfp = [0u32; VFP_ARG_COUNT];
+        let mut mem = SliceMemory(bytes);
+        let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        let out = super::super::super::dispatch(0, nid, &mut ctx, st);
+        (out, regs[0])
+    }
+
+    fn state() -> VitaState {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        st
+    }
+
+    #[test]
+    fn timer_open_mints_alias_and_close_releases_only_it() {
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x4000];
+        bytes[0x2000..0x2002].copy_from_slice(b"t\0");
+        let timer = st.create_timer("t", 0);
+        let (_, alias) = call(&mut bytes, &mut st, 0xB6E2_86E7, [0x2000, 0, 0, 0, 0]);
+        let alias = alias as i32;
+        assert!(alias > 0 && alias != timer, "each open has its own uid");
+        assert_eq!(st.timer_start(alias), Some(false));
+        st.charge_cpu_quantum(3_000);
+        assert_eq!(
+            st.timer_time_us(timer),
+            Some(3_000),
+            "alias is the same timer"
+        );
+        let (_, r) = call(&mut bytes, &mut st, 0xACE6_0E4A, [alias as u32, 0, 0, 0, 0]);
+        assert_eq!(r, 0);
+        assert_eq!(st.timer_time_us(alias), None, "closed alias is unknown");
+        assert_eq!(
+            st.timer_time_us(timer),
+            Some(3_000),
+            "creator uid stays live"
+        );
+        let (_, r) = call(&mut bytes, &mut st, 0xACE6_0E4A, [alias as u32, 0, 0, 0, 0]);
+        assert_eq!(r, 0x8002_8241, "double close is unknown timer");
+        // Delete through a fresh alias ends the timer through every uid.
+        let (_, alias2) = call(&mut bytes, &mut st, 0xB6E2_86E7, [0x2000, 0, 0, 0, 0]);
+        let (_, r) = call(&mut bytes, &mut st, 0xAB1E_42C4, [alias2, 0, 0, 0, 0]);
+        assert_eq!(r, 0);
+        assert_eq!(st.timer_time_us(timer), None);
+        assert_eq!(st.timer_time_us(alias2 as i32), None);
+        let (_, r) = call(&mut bytes, &mut st, 0xB6E2_86E7, [0x2000, 0, 0, 0, 0]);
+        assert_eq!(r, 0x8002_8241, "deleted timer no longer opens by name");
+        // Closing the last uid destroys the timer.
+        bytes[0x2000..0x2002].copy_from_slice(b"u\0");
+        let last = st.create_timer("u", 0);
+        let (_, r) = call(&mut bytes, &mut st, 0xACE6_0E4A, [last as u32, 0, 0, 0, 0]);
+        assert_eq!(r, 0);
+        assert_eq!(st.timer_time_us(last), None);
+    }
+
+    #[test]
+    fn wait_event_cb_delivers_pending_callback_then_resumes_wait() {
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x4000];
+        let timer = st.create_timer("t", 0);
+        assert_eq!(st.timer_start(timer), Some(false));
+        st.timer_set_event(timer, false, 5_000, false).unwrap();
+        let cb = st.kcb_create("cb".into(), 0x3000, 0x1234);
+        assert!(st.kcb_notify(cb, 77));
+        bytes[0x1000..0x1004].copy_from_slice(&60_000u32.to_le_bytes());
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            0xA049_0795,
+            [timer as u32, 0x8000, 0x1100, 0, 0x1000],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        let spawns = st.take_spawns();
+        assert_eq!(spawns.len(), 1, "pending callback delivered first");
+        assert_eq!(spawns[0].entry, 0x3000);
+        assert_eq!(spawns[0].arg_len, cb as u32);
+        assert_eq!(spawns[0].arg_ptr, 1, "notify count");
+        assert_eq!(spawns[0].r2, 77, "notify arg");
+        assert_eq!(spawns[0].r3, 0x1234, "common");
+        assert!(st.take_wakes().is_empty(), "owner parked for callback");
+        // Callback returns: the wait resumes instead of returning to the guest.
+        st.set_thread_exit(spawns[0].thid, 0);
+        assert!(
+            st.take_wakes().is_empty(),
+            "wait resumed, owner still parked"
+        );
+        st.advance_time_to(st.now_us() + 5_000);
+        assert_eq!(
+            st.take_wakes(),
+            vec![1],
+            "timer event releases resumed wait"
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[0x1100..0x1104].try_into().unwrap()),
+            0,
+            "result written through stat channel, checked below"
+        );
+        assert!(st.take_stat_writes().contains(&(0x1100, 0x8000)));
+    }
+
+    #[test]
+    fn wait_event_cb_notify_interrupts_parked_wait_and_pauses_timeout() {
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x4000];
+        let timer = st.create_timer("t", 0);
+        assert_eq!(st.timer_start(timer), Some(false));
+        st.timer_set_event(timer, true, 50_000, false).unwrap();
+        let cb = st.kcb_create("cb".into(), 0x3000, 0);
+        bytes[0x1000..0x1004].copy_from_slice(&10_000u32.to_le_bytes());
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            0xA049_0795,
+            [timer as u32, 0x8000, 0x1100, 0, 0x1000],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        assert!(st.take_spawns().is_empty());
+        st.advance_time_to(st.now_us() + 4_000);
+        st.set_current(2);
+        let (_, r) = call(&mut bytes, &mut st, 0xA468_3592, [cb as u32, 9, 0, 0, 0]);
+        assert_eq!(r, 0);
+        let spawns = st.take_spawns();
+        assert_eq!(spawns.len(), 1, "notify interrupts the CB wait");
+        assert!(st.take_wakes().is_empty(), "owner not released to guest");
+        // Time passes during the callback: the wait timeout stays paused.
+        st.advance_time_to(st.now_us() + 20_000);
+        st.set_thread_exit(spawns[0].thid, 0);
+        assert!(st.take_wakes().is_empty(), "resumed with remaining timeout");
+        assert_eq!(
+            st.earliest_lwcond_deadline(),
+            Some(st.now_us() + 6_000),
+            "deadline"
+        );
+        st.advance_time_to(st.now_us() + 5_999);
+        assert!(st.take_wakes().is_empty());
+        st.advance_time_to(st.now_us() + 1);
+        assert_eq!(st.take_wakes(), vec![1], "remaining 6ms then expires");
+        assert_eq!(st.take_resume_code(1), Some(0x8002_8005));
+    }
+
+    #[test]
+    fn wait_event_cb_pulse_during_delivery_releases_on_resume() {
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x4000];
+        let timer = st.create_timer("t", 0x100);
+        assert_eq!(st.timer_start(timer), Some(false));
+        st.timer_set_event(timer, true, 5_000, false).unwrap();
+        let cb = st.kcb_create("cb".into(), 0x3000, 0);
+        assert!(st.kcb_notify(cb, 1));
+        bytes[0x1000..0x1004].copy_from_slice(&60_000u32.to_le_bytes());
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            0xA049_0795,
+            [timer as u32, 0x8000, 0x1100, 0, 0x1000],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        let spawns = st.take_spawns();
+        assert_eq!(spawns.len(), 1);
+        assert_eq!(st.timer_waiter_count(timer), 1, "interrupted waiter counted");
+        // Pulse fires while the callback runs; a cancel after it must not
+        // override the satisfied wait.
+        st.advance_time_to(st.now_us() + 5_000);
+        assert_eq!(st.timer_cancel(timer), Some(0));
+        st.set_thread_exit(spawns[0].thid, 0);
+        assert_eq!(st.take_wakes(), vec![1]);
+        assert_eq!(st.take_resume_code(1), None, "pulse success, not cancel");
+        assert!(st.take_stat_writes().contains(&(0x1100, 0x8000)));
+    }
+
+    #[test]
+    fn failed_cancel_event_flag_does_not_release_interrupted_wait() {
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x4000];
+        let ev = st.create_simple_event(0, 0);
+        let cb = st.kcb_create("cb".into(), 0x3000, 0);
+        assert!(st.kcb_notify(cb, 1));
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            0xA049_0795,
+            [ev as u32, 0x1, 0x1100, 0, 0],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        let spawns = st.take_spawns();
+        assert_eq!(st.cancel_event_flag(ev, 0), None, "simple event refused");
+        st.set_thread_exit(spawns[0].thid, 0);
+        assert!(st.take_wakes().is_empty(), "wait resumed, not cancelled");
+        st.event_set_wake(ev, 0x1);
+        assert_eq!(st.take_wakes(), vec![1]);
+    }
+
+    #[test]
+    fn wait_event_flag_cb_delivers_pending_then_resumes() {
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x4000];
+        let ev = st.create_event_flag(0);
+        let cb = st.kcb_create("cb".into(), 0x3000, 0);
+        assert!(st.kcb_notify(cb, 3));
+        // WaitEventFlagCB nid from the sync table.
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            crate::nid::sync::WAIT_EVENT_FLAG_CB,
+            [ev as u32, 0x2, 0, 0x1100, 0],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        let spawns = st.take_spawns();
+        assert_eq!(spawns.len(), 1);
+        st.set_thread_exit(spawns[0].thid, 0);
+        assert!(st.take_wakes().is_empty());
+        st.event_set_wake(ev, 0x2);
+        assert_eq!(st.take_wakes(), vec![1]);
+        assert!(st.take_stat_writes().contains(&(0x1100, 0x2)));
     }
 }

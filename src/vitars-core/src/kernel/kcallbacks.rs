@@ -137,6 +137,15 @@ impl KernelCallbacks {
         }
     }
 
+    /// The entry point of `owner`'s next pending callback, without taking it.
+    pub(super) fn peek_pending(&mut self, owner: i32, now: u64, period: u64) -> Option<u32> {
+        self.account_vblanks(now, period);
+        self.callbacks
+            .iter()
+            .find(|c| c.owner == owner && c.count > 0)
+            .map(|c| c.func)
+    }
+
     /// Take ONE pending callback of thread `owner` at `now` for delivery, clearing its count:
     /// `None` when it has nothing pending.
     pub(super) fn take_pending(&mut self, owner: i32, now: u64, period: u64) -> Option<Delivery> {
@@ -150,6 +159,31 @@ impl KernelCallbacks {
         c.count = 0;
         c.notify_arg = 0;
         Some(delivery)
+    }
+
+    /// Whether thread `owner` has a callback pending at `now`, vblank
+    /// notifications included.
+    pub(super) fn has_pending(&mut self, owner: i32, now: u64, period: u64) -> bool {
+        self.account_vblanks(now, period);
+        self.callbacks
+            .iter()
+            .any(|c| c.owner == owner && c.count > 0)
+    }
+
+    /// The next vblank edge at which thread `owner` gains a notification.
+    pub(super) fn next_vblank(&self, owner: i32, now: u64, period: u64) -> Option<u64> {
+        self.callbacks
+            .iter()
+            .any(|c| c.owner == owner && c.vblank_since.is_some())
+            .then(|| (now / period + 1) * period)
+    }
+
+    /// The thread that owns callback `uid`.
+    pub(super) fn owner_of(&self, uid: i32) -> Option<i32> {
+        self.callbacks
+            .iter()
+            .find(|c| c.uid == uid)
+            .map(|c| c.owner)
     }
 
     /// Thread `thid` is delivering callback `uid`.
