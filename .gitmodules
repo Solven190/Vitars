@@ -1,3 +1,3 @@
-[submodule "external/dynarmic"]
-	path = external/dynarmic
+[submodule "third_party/dynarmic"]
+	path = third_party/dynarmic
 	url = https://github.com/Solven190/Vitaks.git

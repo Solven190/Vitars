@@ -43,7 +43,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          # Dynarmic is the pinned external/dynarmic submodule;
+          # Dynarmic is the pinned third_party/dynarmic submodule;
           # the dynarmic feature cannot build without it.
           submodules: true
 
@@ -128,7 +128,7 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
 
-      # Pinned toolchain: projects/rust-toolchain.toml pins 1.98.0.
+      # Pinned toolchain: rust-toolchain.toml pins 1.98.0.
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.98.0
         with:
@@ -138,7 +138,7 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: projects
+          workspaces: .
           cache-on-failure: true
 
       - name: Install cargo-ndk
@@ -152,7 +152,6 @@ jobs:
       # ANDROID_NDK_HOME, VITARS_ANDROID_PLATFORM, VITARS_BOOST_DIR
       # and cmake on PATH, all exported above.
       - name: Clippy (vitaslop-android)
-        working-directory: projects
         run: |
           set -euo pipefail
           NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -166,11 +165,10 @@ jobs:
       # --platform 29 pins the NDK API level to minSdk, matching
       # VITARS_ANDROID_PLATFORM for the Dynarmic CMake build.
       - name: Build Rust core (cargo-ndk)
-        working-directory: projects
         run: |
           set -euo pipefail
           cargo ndk --platform 29 -t arm64-v8a \
-            -o ../android/app/src/main/jniLibs \
+            -o android/app/src/main/jniLibs \
             build --release -p vitaslop-android --locked --features dynarmic
 
       # The APK is only correct if the Dynarmic shim actually linked
@@ -255,7 +253,7 @@ jobs:
             > "$RUNNER_TEMP/THIRD_PARTY_NOTICES.txt"
           cmp android/app/src/main/assets/THIRD_PARTY_NOTICES.txt \
             "$RUNNER_TEMP/THIRD_PARTY_NOTICES.txt"
-          cmp projects/vitaslop-dynarmic/THIRD_PARTY_NOTICES.md \
+          cmp src/vitaslop-dynarmic/THIRD_PARTY_NOTICES.md \
             android/app/src/main/assets/THIRD_PARTY_NOTICES.txt
 
       - name: Upload release APK

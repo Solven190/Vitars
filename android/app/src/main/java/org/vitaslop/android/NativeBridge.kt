@@ -4,7 +4,7 @@ import android.view.Surface
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * JNI bridge to the Rust engine (`projects/vitaslop-android`, cdylib
+ * JNI bridge to the Rust engine (`src/vitaslop-android`, cdylib
  * `vitaslop_android`). Every function name here must match a
  * `Java_org_vitaslop_android_NativeBridge_*` export in Rust exactly.
  *

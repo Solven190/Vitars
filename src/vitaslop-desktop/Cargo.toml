@@ -1,0 +1,68 @@
+[package]
+name = "vitaslop-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# The shipped binary is `vitaslop`; the crate keeps its directory name.
+[[bin]]
+name = "vitaslop"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+# Dynarmic is the only engine. Building needs the Dynarmic
+# submodule, Boost headers and CMake (see the dynarmic crate).
+vitaslop-native = { path = "../vitaslop-native" }
+# Playbook runs under `--headless` (`--playbook`, `--tape`, `--discover`).
+vitaslop-playbook = { path = "../../tools/playbook" }
+vitaslop-loader = { path = "../vitaslop-loader" }
+# ROM ingestion (container decrypt, rePatch, zip/vfs) for the library and retail boot.
+vitaslop-ingest = { path = "../vitaslop-ingest" }
+vitaslop-runtime = { path = "../vitaslop-runtime" }
+# The settings schema, input maps and title record.
+vitaslop-frontend = { path = "../vitaslop-frontend" }
+# The shared cube pipeline (WGSL + per-draw encoding). The `gpu` feature pulls the
+# wgpu-backed CubeRenderer this window presents through, the same one the native
+# headless oracle uses.
+vitaslop-platform = { path = "../vitaslop-platform", features = ["video", "aac"] }
+vitaslop-gpu = { path = "../vitaslop-gpu" }
+# Installs the fmt/EnvFilter subscriber so the runtime's `tracing` diagnostics
+# surface via RUST_LOG (e.g. vitaslop::io=trace).
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# The shell emits on the status channel too (game data restored, and anything else that
+# describes the run rather than faulting), and reads event metadata in its capture writer.
+tracing = { workspace = true }
+
+# Window + input + GPU. winit 0.30 (latest stable; the 0.31 line is a pre-release
+# beta) integrates with wgpu 30 through raw-window-handle 0.6. gilrs reads real
+# gamepads. wgpu/pollster are workspace deps shared with the native renderer.
+winit = "0.30"
+gilrs = "0.11"
+# The native shell: library, settings and the in-game menu, drawn with egui onto the
+# same wgpu surface the game presents to. Versions track wgpu 30 / winit 0.30.
+egui = "0.36"
+egui-wgpu = { version = "0.36", default-features = false }
+egui-winit = { version = "0.36", default-features = false }
+# Native file/folder pickers for the import.
+rfd = "0.15"
+# Decoding a title's icon0.png for the library grid.
+png = "0.17"
+serde_json = "1"
+wgpu.workspace = true
+pollster.workspace = true
+cpal = "0.18"
+
+# Windows only: re-attaching the parent's console for the terminal entry points of a binary
+# linked as a GUI program (see `src/console.rs`). The version the dependency tree already uses.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console"] }
+
+# Windows only: stamps `assets/icon.ico` into the executable as its icon (Explorer, the
+# taskbar, the title bar). Needs the SDK's rc.exe, which the msvc toolchain brings.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
