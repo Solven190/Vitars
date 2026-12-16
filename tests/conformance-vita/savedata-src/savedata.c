@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: APPUTIL SAVE SLOTS WRITTEN BY A DATA SAVE (blob-free).
+ * vitars conformance corpus: APPUTIL SAVE SLOTS WRITTEN BY A DATA SAVE (blob-free).
  *
  * sceAppUtilSaveDataDataSave takes a slot `{id, slotParam*}` beside its file list. A save
  * that carries a param creates (or updates) that slot in the same call; one with a NULL

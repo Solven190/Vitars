@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: KERNEL ODDS AND ENDS (blob-free).
+ * vitars conformance corpus: KERNEL ODDS AND ENDS (blob-free).
  *
  * Calls a title makes that each answer one question:
  *   - sceKernelChangeThreadPriority answers 0, its "2" spelling the PREVIOUS priority; a

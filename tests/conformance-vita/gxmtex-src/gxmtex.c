@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: GXM TEXTURE CONTROL WORDS (blob-free).
+ * vitars conformance corpus: GXM TEXTURE CONTROL WORDS (blob-free).
  *
  * A SceGxmTexture is 16 bytes a title copies freely, so everything a sampler needs must
  * live in those bytes. This proves:

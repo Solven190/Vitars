@@ -1,5 +1,5 @@
 [package]
-name = "vitaslop-playbook"
+name = "vitars-playbook"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -21,16 +21,16 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-vitaslop-runtime = { path = "../../src/vitaslop-runtime" }
+vitars-runtime = { path = "../../src/vitars-runtime" }
 serde_json = "1"
 # The Lua backend: PUC-Rio Lua 5.4 compiled from source by mlua. `send`: the VM is resumed
 # inside the input-frame tick, on whichever guest thread reads the pad, so it lives behind
 # a lock and must be Send.
 mlua = { version = "0.11", features = ["lua54", "vendored", "send"] }
 # Dynarmic is the only engine in the native tools.
-vitaslop-native = { path = "../../src/vitaslop-native" }
+vitars-native = { path = "../../src/vitars-native" }
 # Installs the fmt/EnvFilter subscriber in the tools, so the engine's `tracing` diagnostics
-# (RUST_LOG=vitaslop::input=trace, ...) reach whoever is authoring. Without a subscriber
+# (RUST_LOG=vitars::input=trace, ...) reach whoever is authoring. Without a subscriber
 # RUST_LOG is silently ignored and every diagnostic looks like "the guest never did that".
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

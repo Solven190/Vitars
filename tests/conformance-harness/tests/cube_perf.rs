@@ -2,15 +2,15 @@
 //! on Dynarmic. The cube is a light CPU workload (matrix math plus a handful
 //! of host calls per frame), so treat it as a floor-of-a-floor, not a verdict.
 //! Run:
-//!   cargo test --release -p vitaslop-conformance-harness --test cube_perf \
+//!   cargo test --release -p vitars-conformance-harness --test cube_perf \
 //!     -- --ignored --nocapture
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 
-use vitaslop_loader as loader;
-use vitaslop_native::{CtrlFrame, HostAbi, VitaEnv, Vm, World};
+use vitars_loader as loader;
+use vitars_native::{CtrlFrame, HostAbi, VitaEnv, Vm, World};
 
 const CUBE: &[u8] =
     include_bytes!("../conformance-vita/cube-src/cube.velf");

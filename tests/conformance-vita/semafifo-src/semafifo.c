@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: multi-waiter SEMAPHORE release order over real Vita
+ * vitars conformance corpus: multi-waiter SEMAPHORE release order over real Vita
  * NID imports (blob-free).
  *
  * Where mt.c proves a single waiter blocks and is woken by a sibling, this proves

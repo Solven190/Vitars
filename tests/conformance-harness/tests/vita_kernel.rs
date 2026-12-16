@@ -2,13 +2,13 @@
 //! timing primitives: a mutex, a semaphore, an event flag (set a pattern, wait,
 //! read it back), and the wide system clock. Each call's observable result is
 //! printed and asserted. Run with:
-//!   cargo test -p vitaslop-conformance-harness --test vita_kernel
+//!   cargo test -p vitars-conformance-harness --test vita_kernel
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 
 const KERNEL: &[u8] =
     include_bytes!("../conformance-vita/kernel-src/kernel.velf");

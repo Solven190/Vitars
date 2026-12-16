@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: NEON auto-vectorization coverage (blob-free).
+ * vitars conformance corpus: NEON auto-vectorization coverage (blob-free).
  *
  * gcc -O2 auto-vectorizes array reductions into NEON data-processing (vmovl /
  * vaddw / vadd.i / vpadd / vabdl / vabal / vpadal / ...). This probe drives that

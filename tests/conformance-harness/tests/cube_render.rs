@@ -2,14 +2,14 @@
 //! cube through the real Vita host, then software-rasterizes each captured scene
 //! (fixed-function equivalent of the placeholder shaders) and checks a real cube
 //! was drawn. Set CUBE_PNG_DIR to also dump one PNG per frame for inspection:
-//!   CUBE_PNG_DIR=/some/dir cargo test -p vitaslop-conformance-harness \
+//!   CUBE_PNG_DIR=/some/dir cargo test -p vitars-conformance-harness \
 //!     --test cube_render -- --nocapture
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use vitaslop_loader as loader;
-use vitaslop_native::{software_rasterizer, CtrlFrame, HostAbi, VitaEnv, Vm, World};
+use vitars_loader as loader;
+use vitars_native::{software_rasterizer, CtrlFrame, HostAbi, VitaEnv, Vm, World};
 
 const CUBE: &[u8] =
     include_bytes!("../conformance-vita/cube-src/cube.velf");

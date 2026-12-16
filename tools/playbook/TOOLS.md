@@ -14,11 +14,11 @@ before that knowledge goes into a playbook. They need the native engine.
 | `sheet` | montage a run's screenshots into one labelled grid. |
 
 ```
-cargo build --release -p vitaslop-playbook    # builds them all
+cargo build --release -p vitars-playbook    # builds them all
 ```
 
 The session takes `--list-knobs` to print the
-generated index of `VITASLOP_*` diagnostics - see [docs/knobs.md](../../docs/knobs.md).
+generated index of `VITARS_*` diagnostics - see [docs/knobs.md](../../docs/knobs.md).
 
 ## Start here: the resident session
 
@@ -54,7 +54,7 @@ Run `ctl --dir <dir> help` for the full command set. The important ones:
 
 - `step [N]`, `until <watch> <op> <value>` - advance time.
 - `input <tokens>`, `press <tokens> --hold N` - the one-line input grammar
-  (`vitaslop-runtime/src/timeline.rs`): buttons, `lx=`..`ry=`, `lang=`/`rang=`, `touch=X,Y`, `back=X,Y`.
+  (`vitars-runtime/src/timeline.rs`): buttons, `lx=`..`ry=`, `lang=`/`rang=`, `touch=X,Y`, `back=X,Y`.
 - `read`, `peek`, `poke`, `watch`, `dump` - see and touch guest memory.
 - `scan ...` - the in-session value finder (read the caveat below).
 - `shot`, `sig`, `egress`, `section`, `note` - observe and annotate (the transcript keeps them).
@@ -258,7 +258,7 @@ are named `f<frame>` precisely so sorting by name sorts by frame.
 The tools install the engine's `tracing` subscriber, so `RUST_LOG` works and writes to stderr:
 
 ```
-RUST_LOG=vitaslop::input=trace session --game ... --dir ...
+RUST_LOG=vitars::input=trace session --game ... --dir ...
 ```
 
 That distinguishes two very different failures behind one symptom: the guest polled
@@ -293,8 +293,8 @@ explore --game <dir> --at 2340 --tape ... \
 If a title will not respond to input, suspect the MAPPING before the engine, get the
 mapping from outside the game, and then check you are using the whole of it.
 
-The input grammar is the rustdoc of `vitaslop-runtime/src/timeline.rs`; the session is
-`vitaslop-playbook/src/session.rs`.
+The input grammar is the rustdoc of `vitars-runtime/src/timeline.rs`; the session is
+`vitars-playbook/src/session.rs`.
 
 ## Hold every press for several frames
 
@@ -310,7 +310,7 @@ The deterministic engine (one guest thread at a time, switched only at host
 calls and frame flips) replays identically headless and on desktop. The run's
 FNV-1a signature over the observable output (the render stream + the egress ledger) is the
 "did these two runs do the same thing" check: the session's `sig` command, or
-`VITASLOP_SIGNATURE=1` / `VITASLOP_SIGNATURE_EVERY=<n>` on a headless run, which print
+`VITARS_SIGNATURE=1` / `VITARS_SIGNATURE_EVERY=<n>` on a headless run, which print
 it (the latter as `sigtrace` lines, so a divergence is located to its first frame). It covers
 observable output only, so it is engine-independent.
 

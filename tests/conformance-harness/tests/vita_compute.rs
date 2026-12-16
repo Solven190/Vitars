@@ -2,13 +2,13 @@
 //! leading-zeros (CLZ), 64-bit add/sub, and shifts/rotate, each result printed
 //! and asserted. This is the demand-driven CPU-coverage probe - it exists to
 //! surface and certify the integer instructions real code emits. Run with:
-//!   cargo test -p vitaslop-conformance-harness --test vita_compute
+//!   cargo test -p vitars-conformance-harness --test vita_compute
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 
 const COMPUTE: &[u8] =
     include_bytes!("../conformance-vita/compute-src/compute.velf");

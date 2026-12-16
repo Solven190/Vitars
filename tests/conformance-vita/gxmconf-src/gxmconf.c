@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: the GXM PIPELINE-STATE conformance app.
+ * vitars conformance corpus: the GXM PIPELINE-STATE conformance app.
  *
  * A real Vita executable that drives libgxm through one offscreen SCENE PER
  * FEATURE, each scene drawing geometry chosen so that what should appear is a
@@ -81,7 +81,7 @@
  *
  * They check different halves and neither substitutes for the other.
  *
- * `vitaslop-gxp-shader/tests/conformance.rs` authors USSE programs and checks
+ * `vitars-shader/tests/conformance.rs` authors USSE programs and checks
  * that the shader the GPU runs computes what the program MEANS. It says nothing
  * about the state machine around the shader: which pixels the draw is allowed to
  * touch, what the depth test does, how the result is blended into what is there.
@@ -157,7 +157,7 @@ static const unsigned char conf_frag_gxp[64] = { 'G', 'X', 'P', 0 };
  * cannot see state that only the recompiled path honours (a depth rule on an
  * NDC draw, a single-channel target's alpha). These two containers are
  * authored with this project's own assembler and generated into the header by
- * `vitaslop-gxp-shader/tests/conformance.rs`, which keeps it current. */
+ * `vitars-shader/tests/conformance.rs`, which keeps it current. */
 #include "gxmconf_shaders.h"
 
 /* ---- geometry ----------------------------------------------------------- */
@@ -195,7 +195,7 @@ static void *gpu_alloc(SceKernelMemBlockType type, unsigned int size,
 	else
 		size = ALIGN(size, 4 * 1024);
 
-	SceUID memuid = sceKernelAllocMemBlock("vitaslop_gpu", type, size, NULL);
+	SceUID memuid = sceKernelAllocMemBlock("vitars_renderer", type, size, NULL);
 	if (memuid < 0)
 		return NULL;
 	void *base = NULL;
@@ -209,7 +209,7 @@ static void *gpu_alloc(SceKernelMemBlockType type, unsigned int size,
 
 static void *vertex_usse_alloc(unsigned int size, SceUID *uid, unsigned int *usse_offset) {
 	size = ALIGN(size, 4 * 1024);
-	SceUID memuid = sceKernelAllocMemBlock("vitaslop_vert_usse",
+	SceUID memuid = sceKernelAllocMemBlock("vitars_vert_usse",
 		SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, size, NULL);
 	void *base = NULL;
 	sceKernelGetMemBlockBase(memuid, &base);
@@ -220,7 +220,7 @@ static void *vertex_usse_alloc(unsigned int size, SceUID *uid, unsigned int *uss
 
 static void *fragment_usse_alloc(unsigned int size, SceUID *uid, unsigned int *usse_offset) {
 	size = ALIGN(size, 4 * 1024);
-	SceUID memuid = sceKernelAllocMemBlock("vitaslop_frag_usse",
+	SceUID memuid = sceKernelAllocMemBlock("vitars_frag_usse",
 		SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, size, NULL);
 	void *base = NULL;
 	sceKernelGetMemBlockBase(memuid, &base);

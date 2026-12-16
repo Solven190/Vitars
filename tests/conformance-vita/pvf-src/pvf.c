@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: ScePvf vector-font engine (blob-free source).
+ * vitars conformance corpus: ScePvf vector-font engine (blob-free source).
  *
  * Drives the font host module end to end over the host virtual filesystem:
  *   - scePvfNewLib / scePvfSetResolution / scePvfSetEM,

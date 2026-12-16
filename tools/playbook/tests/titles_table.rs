@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 #[test]
 fn titles_table_matches_the_playbook_dirs() {
-    let root = vitaslop_playbook::crate_root();
+    let root = vitars_playbook::crate_root();
     let mut dirs = BTreeSet::new();
     for (prefix, sub) in [("", root.join("playbooks")), ("best-effort/", root.join("playbooks").join("best-effort"))] {
         for e in std::fs::read_dir(&sub).unwrap() {

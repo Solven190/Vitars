@@ -15,8 +15,8 @@ Homebrew works. See the FAQ before expecting much.
 ## Android
 
 The Android app (`android/`, Kotlin + Jetpack Compose) is the primary
-target. Its Rust core is `src/vitaslop-android`, built as
-`libvitaslop_android.so` and driven from Kotlin over JNI. CI builds a
+target. Its Rust core is `src/vitars-android`, built as
+`libvitars_android.so` and driven from Kotlin over JNI. CI builds a
 release APK for arm64; see `.github/workflows/android.yml` for the
 exact toolchain (NDK, CMake, cargo-ndk, Boost headers).
 
@@ -24,7 +24,7 @@ Games you add are stored on the device and stay there.
 
 ## Desktop
 
-The desktop app (`src/vitaslop-desktop`, a winit + egui shell)
+The desktop app (`src/vitars-desktop`, a winit + egui shell)
 runs the same core on Windows, macOS, and Linux. It is built from
 source; see [Build](#build) below.
 
@@ -139,7 +139,7 @@ git submodule update --init third_party/dynarmic
 
 # desktop
 VITARS_BOOST_DIR=/path/to/boost-1.83.0 \
-  cargo build --release -p vitaslop-desktop --manifest-path Cargo.toml
+  cargo build --release -p vitars-desktop --manifest-path Cargo.toml
 ```
 
 Android additionally needs the Android SDK/NDK, a JDK, and cargo-ndk;
@@ -149,7 +149,7 @@ with `ANDROID_NDK_HOME` and `VITARS_BOOST_DIR` set:
 ```
 cargo ndk --platform 29 -t arm64-v8a \
   -o android/app/src/main/jniLibs \
-  build --release -p vitaslop-android --features dynarmic
+  build --release -p vitars-android --features dynarmic
 cd android && ./gradlew assembleRelease
 ```
 
@@ -162,7 +162,7 @@ on it. There is no Wasm engine, no transpiler, and no feature switch
 for one, so no wasmtime/Cranelift (and no transpile or compile cache)
 reaches any build, and Android CI fails if a wasmtime/Cranelift symbol
 appears in the native library. A Dynarmic construction failure is a
-boot error, not a fallback, and `VITASLOP_DYNARMIC=0` is warned about
+boot error, not a fallback, and `VITARS_DYNARMIC=0` is warned about
 and ignored.
 
 Dynarmic is included as a Git submodule at `third_party/dynarmic`,
@@ -174,7 +174,7 @@ load/store forms, NEON gaps, fault-precision, FPSCR, ARM64 halt-read,
 RSB cache-clear, VQRSHL shift-sign, linked-block halt and remaining
 engine-defect fixes on top of the Vita3K fork. Dynarmic is licensed
 under 0BSD; see `third_party/dynarmic/LICENSE.txt` after initializing the
-submodule and `src/vitaslop-dynarmic/THIRD_PARTY_NOTICES.md` for
+submodule and `src/vitars-cpu/THIRD_PARTY_NOTICES.md` for
 dependency notices. Vita3K and VitaSharp are references only; no code
 is copied from either project.
 

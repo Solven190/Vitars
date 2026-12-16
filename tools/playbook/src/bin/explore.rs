@@ -84,6 +84,7 @@ struct Outcome {
 }
 
 fn main() -> ExitCode {
+    vitars_runtime::knobs::adopt_legacy_env();
     let args: Vec<String> = std::env::args().collect();
     let mut game: Option<String> = None;
     let mut tape: Option<String> = None;
@@ -202,7 +203,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let work = std::env::temp_dir().join(format!("vitaslop-explore-{}", std::process::id()));
+    let work = std::env::temp_dir().join(format!("vitars-explore-{}", std::process::id()));
     let dump_root = dump_dir.clone().unwrap_or_else(|| work.clone());
     if let Err(e) = std::fs::create_dir_all(&work).and_then(|_| std::fs::create_dir_all(&dump_root)) {
         eprintln!("error: scratch dir: {e}");

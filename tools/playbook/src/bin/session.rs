@@ -25,33 +25,34 @@
 //!                       forgotten session cannot hold a core forever
 //!
 //! Everything the session can do is listed by its own `help` command, which is the
-//! authoritative reference (`vitaslop_playbook::session::HELP`).
+//! authoritative reference (`vitars_playbook::session::HELP`).
 //!
-//! `RUST_LOG` selects the engine's tracing diagnostics on stderr - e.g. `RUST_LOG=vitaslop::input=trace` to see every pad sample the guest
+//! `RUST_LOG` selects the engine's tracing diagnostics on stderr - e.g. `RUST_LOG=vitars::input=trace` to see every pad sample the guest
 //! actually reads.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use vitaslop_playbook::session::{ControlDir, Session, SessionOpts};
-use vitaslop_playbook::tape::Tape;
+use vitars_playbook::session::{ControlDir, Session, SessionOpts};
+use vitars_playbook::tape::Tape;
 
 /// How often the session looks for a new command. Short enough to feel immediate,
 /// long enough that an idle session costs nothing.
 const POLL: Duration = Duration::from_millis(20);
 
 fn main() -> ExitCode {
+    vitars_runtime::knobs::adopt_legacy_env();
     // The recompiled-shader path, as every headless run uses it (`anyrun`, `frame-replay`):
     // without it a `shot` drops every draw that carries the guest's own shaders, and a title
     // that draws only through them (all retail 3D) shoots as a bare clear colour. Set it
     // explicitly to 0 to see the fixed-function approximation.
-    if std::env::var_os("VITASLOP_GXP_LIVE").is_none() {
+    if std::env::var_os("VITARS_GXP_LIVE").is_none() {
         // SAFETY: single-threaded, before anything reads the environment.
-        unsafe { std::env::set_var("VITASLOP_GXP_LIVE", "1") };
+        unsafe { std::env::set_var("VITARS_GXP_LIVE", "1") };
     }
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new(vitaslop_runtime::knobs::log_filter()))
+        .with_env_filter(tracing_subscriber::EnvFilter::new(vitars_runtime::knobs::log_filter()))
         .with_writer(std::io::stderr)
         .try_init();
 
@@ -83,15 +84,15 @@ fn main() -> ExitCode {
                 opts.quantum_fuel = next().and_then(|s| s.parse().ok()).unwrap_or(opts.quantum_fuel)
             }
             "--list-knobs" => {
-                // Every VITASLOP_* diagnostic knob the workspace reads, generated
+                // Every VITARS_* diagnostic knob the workspace reads, generated
                 // from the source that reads it, so it is never out of date. Beats
                 // grepping the tree, which is how these were found until now.
-                print!("{}", vitaslop_runtime::knobs::INDEX);
+                print!("{}", vitars_runtime::knobs::INDEX);
                 return ExitCode::SUCCESS;
             }
             "-h" | "--help" => {
                 eprintln!("usage: session --game <dir> --dir <session-dir> [--tape f] [--shots d] [--to N] [--commands f]");
-                eprintln!("\n{}", vitaslop_playbook::session::HELP);
+                eprintln!("\n{}", vitars_playbook::session::HELP);
                 return ExitCode::from(2);
             }
             other => {

@@ -1,8 +1,8 @@
 /*
- * vitaslop conformance corpus: LIVE touch on both panels, as a person's pointer delivers it.
+ * vitars conformance corpus: LIVE touch on both panels, as a person's pointer delivers it.
  *
  * Not a fixed-output program on its own: it reports what it is touched with, so the browser
- * test (vitaslop-web/e2e/touch-live.mjs) presses the player's canvas and checks the text. Each
+ * test (vitars-web/e2e/touch-live.mjs) presses the player's canvas and checks the text. Each
  * new press prints its panel and a coarse 4x4 cell of the panel - `F` front, `B` back, then the
  * column and row - and each lift prints `f` / `b`. A front press in the top-left cell (`F00`)
  * ends the run with `E`, so the harness decides when it is over, not a timer the guest clock

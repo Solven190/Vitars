@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: GXM DEPTH-STENCIL SURFACE (blob-free).
+ * vitars conformance corpus: GXM DEPTH-STENCIL SURFACE (blob-free).
  *
  * A SceGxmDepthStencilSurface is 20 bytes a title copies freely, so every accessor must read
  * the struct itself. This proves:

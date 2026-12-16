@@ -1,4 +1,4 @@
-# vitaslop-conformance-harness
+# vitars-conformance-harness
 
 > Keep this README terse: sectioned and bulleted, not large prose. Explain
 > concepts and the why, not exact type names. Update it as the code changes so it

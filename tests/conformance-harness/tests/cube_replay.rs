@@ -7,8 +7,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use vitaslop_loader as loader;
-use vitaslop_native::{
+use vitars_loader as loader;
+use vitars_native::{
     capture::Scene, CtrlFrame, HostAbi, Record, Replay, VitaEnv, Vm, World, WorldEvent,
 };
 

@@ -4389,7 +4389,7 @@ fn hashmap_to_jsvalue(map: &[(&str, f64)]) -> JsValue {
     JsValue::from(obj)
 }
 
-// VITASLOP PATCH: the descriptor mapping `create_render_pipeline` did inline, shared with
+// VITARS PATCH: the descriptor mapping `create_render_pipeline` did inline, shared with
 // `WebDevice::create_render_pipeline_async` below.
 fn map_render_pipeline_descriptor(
     desc: &crate::RenderPipelineDescriptor<'_>,
@@ -4498,7 +4498,7 @@ fn map_render_pipeline_descriptor(
 }
 
 impl WebDevice {
-    /// VITASLOP PATCH: `GPUDevice.createRenderPipelineAsync`. The JS call is made HERE, before
+    /// VITARS PATCH: `GPUDevice.createRenderPipelineAsync`. The JS call is made HERE, before
     /// the returned future is first polled, so the browser starts compiling at once. `Err` is
     /// the rejection's message (a `GPUPipelineError`).
     pub(crate) fn create_render_pipeline_async(

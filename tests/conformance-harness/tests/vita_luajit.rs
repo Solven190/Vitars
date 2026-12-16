@@ -6,11 +6,11 @@
 //! The transcript is checked byte for byte against `cases/luajit.toml`, and the run reports how
 //! much code it translated at run time.
 //!
-//! Run with: cargo test -p vitaslop-conformance-harness --test vita_luajit -- --nocapture
+//! Run with: cargo test -p vitars-conformance-harness --test vita_luajit -- --nocapture
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
-use vitaslop_runtime::link::link;
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
+use vitars_runtime::link::link;
 
 const LUAJIT: &[u8] = include_bytes!("../conformance-vita/luajit-src/luajit.velf");
 
@@ -64,14 +64,14 @@ fn call_function() {
     let parts: Vec<u32> = spec.split(':').map(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).unwrap()).collect();
     let linked = link(vec![loader::load(LUAJIT).expect("load")]).expect("link");
     let entry = parts[0];
-    let mut vm = vitaslop_native::Vm::new(
+    let mut vm = vitars_native::Vm::new(
         &linked.image,
         linked.base,
         false,
         &[entry],
         &[],
         linked.mem_bytes,
-        &vitaslop_native::HostAbi::default(),
+        &vitars_native::HostAbi::default(),
     )
     .expect("build vm");
     for (i, &v) in parts[1..].iter().enumerate() {
@@ -119,8 +119,8 @@ fn luajit_interpreter_runs_its_script() {
         stats.busy_us
     );
     eprintln!("unimplemented: {:?}\nstderr: {}", cap.unimplemented, String::from_utf8_lossy(&cap.stderr));
-    if vitaslop_runtime::call_table::spec().is_some() {
-        eprintln!("{}", vitaslop_runtime::call_table::report());
+    if vitars_runtime::call_table::spec().is_some() {
+        eprintln!("{}", vitars_runtime::call_table::report());
     }
     assert_eq!(output, EXPECTED);
     assert!(matches!(report, RunReport::Finished(0)), "{report:?}");

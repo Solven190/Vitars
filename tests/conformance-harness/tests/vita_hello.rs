@@ -7,13 +7,13 @@
 //!
 //! The guest exits cleanly via sceKernelExitProcess (which halts the run), so -
 //! unlike the cube - no input scripting or terminate hack is needed. Run with:
-//!   cargo test -p vitaslop-conformance-harness --test vita_hello
+//!   cargo test -p vitars-conformance-harness --test vita_hello
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 
 const HELLO: &[u8] =
     include_bytes!("../conformance-vita/hello-src/hello.velf");
@@ -23,7 +23,7 @@ const HELLO: &[u8] =
 const EXPECTED: &str = "\
 Hello, world
 int=-42 uint=42 hex=beef HEX=BEEF oct=100
-char=! str=vitaslop pct=%
+char=! str=vitars pct=%
 width=[   42] zero=[00042] left=[42   ] plus=[+42]
 ptr=0x81000000 six=1,2,3,4,5,6
 float=1.500000 half=0.250000 neg=-3.500000

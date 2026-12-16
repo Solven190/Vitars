@@ -305,7 +305,7 @@ impl StagingBelt {
         }
     }
 
-    /// VITASLOP PATCH: destroy free chunks beyond `keep`, largest first, and return how many.
+    /// VITARS PATCH: destroy free chunks beyond `keep`, largest first, and return how many.
     ///
     /// The free list only ever grows, so one burst (a level load uploading far more than a
     /// frame) leaves its high-water chunk count mapped and allocated for the life of the belt -

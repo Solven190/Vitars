@@ -4,10 +4,10 @@
 //! thread counts as ended, and not after it is unregistered. Run on the native
 //! `ThreadedScheduler`, the engine whose fibers deliver the returning thread's handlers.
 //!
-//! Run with: cargo test -p vitaslop-conformance-harness --test vita_tevent
+//! Run with: cargo test -p vitars-conformance-harness --test vita_tevent
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
 const TEVENT: &[u8] = include_bytes!("../conformance-vita/tevent-src/tevent.velf");
 

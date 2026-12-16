@@ -3,8 +3,8 @@
 //! VFP/NEON leaf math. A clean `Vm::new` proves the Dynarmic backend accepts
 //! the whole image - the gate for GXM capture.
 
-use vitaslop_loader as loader;
-use vitaslop_native::{HostAbi, Vm};
+use vitars_loader as loader;
+use vitars_native::{HostAbi, Vm};
 
 const CUBE: &[u8] =
     include_bytes!("../conformance-vita/cube-src/cube.velf");

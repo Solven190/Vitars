@@ -1,6 +1,6 @@
 //! End-to-end coverage for the SceLibKernel/SceThreadmgr virtual TIMER family:
 //! create, open by name, start, stop, and read the count back. Run with:
-//!   cargo test -p vitaslop-conformance-harness --test vita_timer
+//!   cargo test -p vitars-conformance-harness --test vita_timer
 //!
 //! It asserts SEMANTICS, never microsecond values, because a timer that returns a
 //! plausible number is indistinguishable from one that is right: zero until
@@ -11,8 +11,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 
 const TIMER: &[u8] =
     include_bytes!("../conformance-vita/timer-src/timer.velf");

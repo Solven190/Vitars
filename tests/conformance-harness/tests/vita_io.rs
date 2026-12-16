@@ -3,13 +3,13 @@
 //! create/write then reopen/lseek/read-back on a guest-produced file, and the
 //! mount-separator equivalence (`ux0:x` is `ux0:/x`), asserting
 //! the printed transcript plus the bytes the guest actually wrote. Run with:
-//!   cargo test -p vitaslop-conformance-harness --test vita_io
+//!   cargo test -p vitars-conformance-harness --test vita_io
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 
 const IO: &[u8] =
     include_bytes!("../conformance-vita/io-src/io.velf");
@@ -24,7 +24,7 @@ getstat: ret=0 size=10
 open write: ok=1
 seek: pos=4 tail=[slop]
 missing: failed=1
-no separator: ok=1 [vitaslop]
+no separator: ok=1 [vitars]
 doubled separator: ok=1
 climb out: ok=1
 ";
@@ -69,5 +69,5 @@ fn io_calls_produce_correct_results() {
     assert_eq!(output, EXPECTED);
 
     // The guest created and wrote this file through the IO host module.
-    assert_eq!(env.state.file_bytes("ux0:/data/out.bin"), Some(&b"vitaslop"[..]));
+    assert_eq!(env.state.file_bytes("ux0:/data/out.bin"), Some(&b"vitars"[..]));
 }

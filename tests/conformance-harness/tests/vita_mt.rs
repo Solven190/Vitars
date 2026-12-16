@@ -4,10 +4,10 @@
 //! memory). The captured order proves genuine blocking and cross-thread wakeups
 //! rather than the single-thread bring-up's synchronous run-to-completion.
 //!
-//! Run with: cargo test -p vitaslop-conformance-harness --test vita_mt
+//! Run with: cargo test -p vitars-conformance-harness --test vita_mt
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
 const MT: &[u8] = include_bytes!("../conformance-vita/mt-src/mt.velf");
 

@@ -6,12 +6,12 @@
 //! playbook diff <a.tape> <b.tape>   how far each timeline note moved between two runs
 //! ```
 //!
-//! A playbook RUNS through the desktop headless runner (`vitaslop --game <dir> --headless
+//! A playbook RUNS through the desktop headless runner (`vitars --game <dir> --headless
 //! <out> --playbook <file.lua>`): see the crate README.
 use std::path::PathBuf;
 
-use vitaslop_playbook::all_playbooks;
-use vitaslop_playbook::tape::{diff_timelines, Tape};
+use vitars_playbook::all_playbooks;
+use vitars_playbook::tape::{diff_timelines, Tape};
 
 fn read_tape(path: &str) -> Result<Tape, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
@@ -20,8 +20,8 @@ fn read_tape(path: &str) -> Result<Tape, String> {
 
 /// Compile each playbook with the carried Lua backend.
 fn check(paths: Vec<PathBuf>) -> Result<(), String> {
-    use vitaslop_playbook::lua_mlua::MluaVm;
-    use vitaslop_playbook::{playbook_name, vm};
+    use vitars_playbook::lua_mlua::MluaVm;
+    use vitars_playbook::{playbook_name, vm};
     let mut bad = 0;
     for path in &paths {
         let name = playbook_name(path);
@@ -70,6 +70,7 @@ fn run() -> Result<(), String> {
 }
 
 fn main() {
+    vitars_runtime::knobs::adopt_legacy_env();
     if let Err(e) = run() {
         eprintln!("{e}");
         std::process::exit(1);

@@ -3,10 +3,10 @@
 //! `sceKernelPollSema`, the default affinity mask, and the libc time helpers' full-year
 //! `struct tm` with `sceKernelLibcMktime`'s normalisation.
 //!
-//! Run with: cargo test -p vitaslop-conformance-harness --test vita_kernel2
+//! Run with: cargo test -p vitars-conformance-harness --test vita_kernel2
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
 const KERNEL2: &[u8] = include_bytes!("../conformance-vita/kernel2-src/kernel2.velf");
 

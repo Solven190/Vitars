@@ -9,13 +9,13 @@
 //! Thumb->ARM interworking veneers, tail-calls to import stubs, indirect
 //! calls (`blx rN` / `bx rN`), and `.init_array` constructors - gets, and
 //! what host-call surface it demands. Run:
-//!   cargo test -p vitaslop-conformance-harness --test vita_libc -- --ignored --nocapture
+//!   cargo test -p vitars-conformance-harness --test vita_libc -- --ignored --nocapture
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 
 const LIBC: &[u8] =
     include_bytes!("../conformance-vita/libc-src/libc.velf");

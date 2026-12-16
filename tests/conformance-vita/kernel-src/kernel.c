@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: SceLibKernel synchronization + timing primitives
+ * vitars conformance corpus: SceLibKernel synchronization + timing primitives
  * (blob-free).
  *
  * Rounds out the kernel-basics NID surface any real title needs after

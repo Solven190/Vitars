@@ -3,10 +3,10 @@
 //! with `sceAppUtilSaveDataSlotGetParam` - a save with a param creates or updates its slot, one
 //! without writes only the file - then reads the file back through the savedata mount.
 //!
-//! Run with: cargo test -p vitaslop-conformance-harness --test vita_savedata
+//! Run with: cargo test -p vitars-conformance-harness --test vita_savedata
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
 const SAVEDATA: &[u8] = include_bytes!("../conformance-vita/savedata-src/savedata.velf");
 

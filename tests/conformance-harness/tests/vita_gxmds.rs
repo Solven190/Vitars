@@ -2,10 +2,10 @@
 //! fresh surface reads back through every getter, that each setter is read back on the original
 //! and on a by-value copy, and what a disabled surface reports.
 //!
-//! Run with: cargo test -p vitaslop-conformance-harness --test vita_gxmds
+//! Run with: cargo test -p vitars-conformance-harness --test vita_gxmds
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
 const GXMDS: &[u8] = include_bytes!("../conformance-vita/gxmds-src/gxmds.velf");
 

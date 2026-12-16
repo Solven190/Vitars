@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: condition-variable BROADCAST over real Vita NID
+ * vitars conformance corpus: condition-variable BROADCAST over real Vita NID
  * imports (blob-free).
  *
  * Where cond.c proves a single waiter is released by sceKernelSignalCond, this

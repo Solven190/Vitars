@@ -6,13 +6,13 @@
 //! The guest entry is `_start`, which spins forever after `main` returns, so we
 //! bound the frame loop by pressing START through the World seam and halt the run
 //! on sceGxmTerminate (after teardown). Run with:
-//!   cargo test -p vitaslop-conformance-harness --test cube_run
+//!   cargo test -p vitars-conformance-harness --test cube_run
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use vitaslop_loader as loader;
-use vitaslop_native::{CtrlFrame, HostAbi, VitaEnv, Vm, World};
+use vitars_loader as loader;
+use vitars_native::{CtrlFrame, HostAbi, VitaEnv, Vm, World};
 
 const CUBE: &[u8] =
     include_bytes!("../conformance-vita/cube-src/cube.velf");

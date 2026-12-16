@@ -4,13 +4,13 @@
 //! bare-velf path produces. This proves the SELF/fSELF loader closes the gap
 //! between "our hand-made velf" and "a real eboot.bin".
 //!
-//!   cargo test -p vitaslop-conformance-harness --test cube_eboot
+//!   cargo test -p vitars-conformance-harness --test cube_eboot
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use vitaslop_loader as loader;
-use vitaslop_native::{CtrlFrame, HostAbi, VitaEnv, Vm, World};
+use vitars_loader as loader;
+use vitars_native::{CtrlFrame, HostAbi, VitaEnv, Vm, World};
 
 /// The cube wrapped as an unencrypted fSELF by vita-make-fself: uncompressed
 /// and zlib-compressed (`-c`). Both must run the full path identically.

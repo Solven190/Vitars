@@ -27,13 +27,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use vitaslop_playbook::session::ControlDir;
+use vitars_playbook::session::ControlDir;
 
 /// How often to look for the reply. The session polls at 20 ms, so anything much
 /// finer than this just burns CPU while a long `step` runs.
 const POLL: Duration = Duration::from_millis(15);
 
 fn main() -> ExitCode {
+    vitars_runtime::knobs::adopt_legacy_env();
     let args: Vec<String> = std::env::args().collect();
     let mut dir: Option<PathBuf> = None;
     let mut timeout = 900u64;

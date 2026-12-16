@@ -8,7 +8,7 @@
 //!   vpush/vpop of D4 around a clobber (stack save/restore),
 //!   and a pc-relative literal `vldr s20, .Lc`.
 
-use vitaslop_native::{DEFAULT_MEM_BYTES, HostAbi, Vm};
+use vitars_native::{DEFAULT_MEM_BYTES, HostAbi, Vm};
 
 const CODE: &[u8] = &[
     0x90, 0xed, 0x00, 0x1b, 0x81, 0xed, 0x00, 0x1b, 0x31, 0xee, 0x01, 0x1a, 0x81, 0xed, 0x02, 0x1b,

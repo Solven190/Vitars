@@ -1,4 +1,4 @@
-# vitaslop-playbook
+# vitars-playbook
 
 > Keep this README terse: sectioned and bulleted, not large prose. Explain
 > concepts and the why, not exact type names. Update it as the code changes so it
@@ -10,7 +10,7 @@ Lua scripts that play a title by reacting to it, and the tapes their runs record
   not on frame numbers.
 - A deterministic run records a **tape**: exact input on exact input frames, which
   replays byte for byte on the same build.
-- The native tools run Dynarmic's deterministic baton only; `VITASLOP_SMP`
+- The native tools run Dynarmic's deterministic baton only; `VITARS_SMP`
   is warned about and ignored.
 - Holds the engine, the Lua seam, the tape format, the tools, and the playbooks
   (`playbooks/[best-effort/]<TITLE_ID>/*.lua`, see Tiers and Titles).
@@ -71,8 +71,8 @@ The title id each playbook directory is named by, and the game it is. The test
 Desktop headless (product GPU renderer, frame capsules and all):
 
 ```
-vitaslop --game <extracted dir> --headless <out> --playbook playbooks/<TITLE_ID>/<name>.lua
-vitaslop --game <extracted dir> --headless <out> --tape <out>/playbook.tape
+vitars --game <extracted dir> --headless <out> --playbook playbooks/<TITLE_ID>/<name>.lua
+vitars --game <extracted dir> --headless <out> --tape <out>/playbook.tape
 ```
 
 | output | what |
@@ -87,26 +87,26 @@ vitaslop --game <extracted dir> --headless <out> --tape <out>/playbook.tape
 ### Modes
 
 - `--headless` is one-baton on the guest clock: **deterministic**. Playbook and tape
-  runs also force `VITASLOP_AUDIO_WALL=0` (wall-paced audio is a wall-clock input).
-- `VITASLOP_SMP=1` asks for a parallel engine that does not exist here; it is
+  runs also force `VITARS_AUDIO_WALL=0` (wall-paced audio is a wall-clock input).
+- `VITARS_SMP=1` asks for a parallel engine that does not exist here; it is
   warned about and ignored, and the run stays deterministic.
 - The tape header records the mode. Byte comparisons are for deterministic runs.
 - **Every frame is rendered** during a playbook run, so shots are faithful (a target
   painted once and sampled for a thousand frames is only right if that frame was
-  rendered). `VITASLOP_HEADLESS_SHOT_EVERY` adds a shot cadence on top.
+  rendered). `VITARS_HEADLESS_SHOT_EVERY` adds a shot cadence on top.
 
 ## Finding cues: `--discover`
 
 ```
-vitaslop --game <dir> --headless <out> --discover [--playbook <p.lua>]
+vitars --game <dir> --headless <out> --discover [--playbook <p.lua>]
 ```
 
 - Appends to the report every host call the game made, ordered by the display frame
   it FIRST appeared on: a new screen is new calls.
 - Also every distinct C-string argument (file paths, movie names) with its first frame.
 - Read it beside a shot cadence and pick the call that marks the screen you need.
-- Memory cues come from value search: `VITASLOP_MEM_DUMP=<addr>:<bytes>` with
-  `VITASLOP_MEM_DUMP_AT=<f>,<f>,...` dumps guest memory at each frame; dump twice per screen
+- Memory cues come from value search: `VITARS_MEM_DUMP=<addr>:<bytes>` with
+  `VITARS_MEM_DUMP_AT=<f>,<f>,...` dumps guest memory at each frame; dump twice per screen
   (or across a value's change) and keep the cells constant within a screen and distinct
   across screens.
 - **Prefer a cue in the image's own data.** A heap address can move between runs;
@@ -115,7 +115,7 @@ vitaslop --game <dir> --headless <out> --discover [--playbook <p.lua>]
   NEXT screen's cue happens. Fixed waits are the last resort; say so in a comment when used.
 - **A HUD element with no cell is read off the screen**: `cue.pixels` / `cue.locate` look at the
   presented frame in 960x544 panel coordinates. Measure boxes on shots taken every frame
-  (`VITASLOP_HEADLESS_SHOT_FROM/_TO`, `EVERY=1`). Press when a moving marker ENTERS a box short
+  (`VITARS_HEADLESS_SHOT_FROM/_TO`, `EVERY=1`). Press when a moving marker ENTERS a box short
   of its target: desktop headless reads the frame it just rendered.
   `grep -l cue.pixels playbooks/` finds one driving a shot gauge.
 
@@ -125,9 +125,9 @@ Authoring a playbook - the resident `session` + `ctl`, `explore`, `memdiff`, `be
 is in [`TOOLS.md`](TOOLS.md). The offline ones:
 
 ```
-cargo run -p vitaslop-playbook --bin playbook -- check            # compile every playbook
-cargo run -p vitaslop-playbook --bin playbook -- show <tape>      # a tape's timeline
-cargo run -p vitaslop-playbook --bin playbook -- diff <a> <b>     # how far each note moved
+cargo run -p vitars-playbook --bin playbook -- check            # compile every playbook
+cargo run -p vitars-playbook --bin playbook -- show <tape>      # a tape's timeline
+cargo run -p vitars-playbook --bin playbook -- diff <a> <b>     # how far each note moved
 ```
 
 - `diff` is the cross-build regression read: two deterministic tapes of one playbook,
@@ -219,7 +219,7 @@ end)
 ## Tapes
 
 ```
-vitaslop-tape 1
+vitars-tape 1
 playbook ABCD00001/example.lua
 title ABCD00001
 mode deterministic (one-baton)
@@ -248,7 +248,7 @@ end 2210 f4120
 ## How it works
 
 - **The tick.** The runtime calls one observer on every host call
-  ([`vitaslop_runtime::observer`](../vitaslop-runtime/src/observer.rs)).
+  ([`vitars_runtime::observer`](../vitars-runtime/src/observer.rs)).
   - Call cues are counted there.
   - On the first pad read of each display frame: sample memory cues, advance the
     blocking request, resume the playbook if it finished, latch the input every pad

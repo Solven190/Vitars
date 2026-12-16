@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: integer compute coverage, part 2 (blob-free).
+ * vitars conformance corpus: integer compute coverage, part 2 (blob-free).
  *
  * A second CPU-core probe, targeting the bit- and byte-manipulation instructions
  * that ordinary C emits constantly but the earlier probes did not: byte reverse

@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: LIGHTWEIGHT CONDITION VARIABLE waited on through a
+ * vitars conformance corpus: LIGHTWEIGHT CONDITION VARIABLE waited on through a
  * BYTE COPY of its work area - the clean-room reproduction of a retail 3D title's bug.
  *
  * A lightweight cond keeps its state in the caller's work area (no kernel handle).

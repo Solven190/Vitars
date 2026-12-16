@@ -4,10 +4,10 @@
 //! `ThreadedScheduler`. The captured order proves the wait genuinely released the
 //! mutex and blocked, rather than the single-thread bring-up's run-to-completion.
 //!
-//! Run with: cargo test -p vitaslop-conformance-harness --test vita_cond
+//! Run with: cargo test -p vitars-conformance-harness --test vita_cond
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
 const COND: &[u8] = include_bytes!("../conformance-vita/cond-src/cond.velf");
 

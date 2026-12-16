@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: condition variables have NO MEMORY - a signal
+ * vitars conformance corpus: condition variables have NO MEMORY - a signal
  * delivered with no waiter parked is LOST - over real Vita NID imports (blob-free).
  *
  * This is the property that distinguishes a condition variable from a semaphore

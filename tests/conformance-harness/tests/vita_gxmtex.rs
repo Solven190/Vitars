@@ -4,10 +4,10 @@
 //! is refused; then every init boundary a console run recorded (strides, mip counts, sizes,
 //! alignment, NULL data), and what a fresh texture reads back.
 //!
-//! Run with: cargo test -p vitaslop-conformance-harness --test vita_gxmtex
+//! Run with: cargo test -p vitars-conformance-harness --test vita_gxmtex
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
 const GXMTEX: &[u8] = include_bytes!("../conformance-vita/gxmtex-src/gxmtex.velf");
 

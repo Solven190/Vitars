@@ -3,21 +3,21 @@
 //! `vita_gxmconf.rs` asserts the app's placeholder-shader scenes, which the renderer can only
 //! reconstruct fixed-function. Scenes 9 and 10 draw through a real, authored vertex + fragment
 //! pair (`gxmconf-src/gxmconf_shaders.h`) and are asserted HERE, in their own test binary,
-//! because the recompiled path is a process-wide switch (`VITASLOP_GXP_LIVE`): with it on, a
+//! because the recompiled path is a process-wide switch (`VITARS_GXP_LIVE`): with it on, a
 //! placeholder pair cannot be recompiled and its draws are dropped, so the two groups cannot
 //! share a process.
 //!
 //! GPU only: the software oracle has no recompiled path.
 //!
-//! Run with: cargo test -p vitaslop-conformance-harness --test vita_gxmconf_real
+//! Run with: cargo test -p vitars-conformance-harness --test vita_gxmconf_real
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, GeneralRenderer, HostAbi, VitaEnv, Vm};
-use vitaslop_runtime::capture::Scene;
-use vitaslop_runtime::software_rasterizer::Framebuffer;
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, GeneralRenderer, HostAbi, VitaEnv, Vm};
+use vitars_runtime::capture::Scene;
+use vitars_runtime::software_rasterizer::Framebuffer;
 
 const GXMCONF: &[u8] =
     include_bytes!("../conformance-vita/gxmconf-src/gxmconf.velf");
@@ -74,12 +74,12 @@ fn captured_scenes(what: &str) -> Option<Vec<Scene>> {
     // itself minutes there, so the adapter is asked first, not the renderer. The D3D12 path is
     // still covered on that runner by every other GPU test, and these scenes run on Linux's
     // software Vulkan, macOS's Metal and any Windows machine with a GPU.
-    let (adapter, software) = vitaslop_native::wgpu_render::general_adapter()?;
+    let (adapter, software) = vitars_native::wgpu_render::general_adapter()?;
     if cfg!(windows) && software {
         eprintln!("software adapter on Windows ({adapter}): {what} not checked here");
         return None;
     }
-    vitaslop_runtime::knobs::set_override("VITASLOP_GXP_LIVE", "1");
+    vitars_runtime::knobs::set_override("VITARS_GXP_LIVE", "1");
     let m = loader::load(GXMCONF).expect("load gxmconf.velf");
     let inputs = m.program_inputs();
     let imports: Vec<(u32, u32)> = m.imports.iter().map(|i| (i.library_nid, i.func_nid)).collect();
@@ -109,7 +109,7 @@ fn captured_scenes(what: &str) -> Option<Vec<Scene>> {
 /// Background depth 0.0 and GREATER_EQUAL, the near quad (z 0.9, green) over the right half
 /// drawn FIRST, then the far one (z 0.1, red) over everything: left red, right STAYS green.
 /// This is a fighting title's whole world. Run with
-/// `VITASLOP_GXM_BACKGROUND_DEPTH=0` it must fail (nothing painted).
+/// `VITARS_GXM_BACKGROUND_DEPTH=0` it must fail (nothing painted).
 #[test]
 fn a_reversed_depth_range_holds_through_real_shaders() {
     let Some(fb) = render_on_gpu(9) else {
@@ -134,7 +134,7 @@ fn a_reversed_depth_range_holds_through_real_shaders() {
 /// A half-alpha red quad (`0x800000ff`) into a single-channel `U8_A` surface: the one channel
 /// must hold the ALPHA, 0x80, where a renderer treating it as red stores 0xff. The renderer
 /// keeps such a surface as an RGBA8 target whose RED channel is the one channel, so that byte
-/// is what is read. Run with `VITASLOP_GXM_ALPHA_SINGLE=0` it must fail.
+/// is what is read. Run with `VITARS_GXM_ALPHA_SINGLE=0` it must fail.
 #[test]
 fn a_u8_a_surface_stores_alpha() {
     let Some(fb) = render_on_gpu(10) else {
@@ -197,7 +197,7 @@ fn an_untyped_position_is_fetched_as_its_raw_words() {
 /// White through `colorMask = R` over the left half, through `colorMask = A` over the right.
 /// Left must be red over the clear's green and blue; right must keep the clear's colour. A
 /// fighting title's hair pass (mask RGB, alpha kept) lost its red to the old
-/// R-first reading and came out cyan. Run with `VITASLOP_GXM_COLOR_MASK_ORDER=0` it must fail.
+/// R-first reading and came out cyan. Run with `VITARS_GXM_COLOR_MASK_ORDER=0` it must fail.
 #[test]
 fn the_colour_mask_numbers_alpha_as_bit_zero() {
     let Some(fb) = render_on_gpu(14) else {
@@ -248,7 +248,7 @@ fn a_copy_of_a_reformatted_texture_reads_the_new_format() {
 /// target's pitch and samples it at uv (0.25, 0.25). Every pixel must be yellow. Binding the
 /// whole target instead reads the top-left quadrant's red - a fighting title's
 /// bloom chain, whose levels share one surface, did that. The target exists only on the GPU,
-/// so both scenes render as ONE frame. Run with `VITASLOP_RTT_SUBRECT=0` it must fail.
+/// so both scenes render as ONE frame. Run with `VITARS_RTT_SUBRECT=0` it must fail.
 #[test]
 fn a_texture_naming_a_sub_rectangle_of_a_target_samples_that_rectangle() {
     let Some(fb) = render_frame_on_gpu(16..18) else {
@@ -296,7 +296,7 @@ fn sample_the_base_window(mut s17: Scene) -> Scene {
 /// 0.75), in one frame with scene 16: every pixel must be the top-left quadrant's red. Binding
 /// the whole target reads the bottom-right yellow - an action title's sky pass, reading the
 /// top-left level of a bloom atlas, painted every level of it instead. Run with
-/// `VITASLOP_RTT_SUBRECT_HELD=0` it must fail.
+/// `VITARS_RTT_SUBRECT_HELD=0` it must fail.
 #[test]
 fn a_texture_at_a_targets_base_smaller_than_it_samples_its_top_left_window() {
     let Some((s16, s17, _)) = quadrant_scenes() else {
@@ -314,8 +314,8 @@ fn a_texture_at_a_targets_base_smaller_than_it_samples_its_top_left_window() {
 /// as above. The target is held on the GPU from the earlier frame; its window must be read
 /// exactly as one this frame rendered: yellow, then red. Binding the whole held target reads
 /// red, then yellow - the action title's sky pass fed every bloom level back into the frame,
-/// smaller each time. Run with `VITASLOP_RTT_SUBRECT_HELD=0` it must fail. The INTERIOR window
-/// of a held target is checked only with `VITASLOP_RTT_SUBRECT_HELD_INTERIOR=1` - off by
+/// smaller each time. Run with `VITARS_RTT_SUBRECT_HELD=0` it must fail. The INTERIOR window
+/// of a held target is checked only with `VITARS_RTT_SUBRECT_HELD_INTERIOR=1` - off by
 /// default, see `subrect_held_interior`.
 #[test]
 fn a_sub_rectangle_of_a_target_held_from_an_earlier_frame_samples_that_rectangle() {
@@ -324,7 +324,7 @@ fn a_sub_rectangle_of_a_target_held_from_an_earlier_frame_samples_that_rectangle
         return;
     };
     let base = sample_the_base_window(s17.clone());
-    if std::env::var("VITASLOP_RTT_SUBRECT_HELD_INTERIOR").is_ok_and(|v| v.trim() == "1") {
+    if std::env::var("VITARS_RTT_SUBRECT_HELD_INTERIOR").is_ok_and(|v| v.trim() == "1") {
         let Some(interior) = render_frames_on_gpu(&[vec![s16.clone(), s18.clone()], vec![s17]]) else { return };
         let p = interior.pixel(W / 2, H / 2);
         assert!(p[0] > 200 && p[1] > 200 && p[2] < 60, "interior window: expected the bottom-right quadrant's yellow, got {p:?}");

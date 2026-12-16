@@ -1,5 +1,5 @@
 //! The ARM conformance runner. It runs the generic corpus
-//! (`vitaslop-conformance-suite-arm`) against anything that implements
+//! (`vitars-conformance-arm`) against anything that implements
 //! [`Engine`], comparing each case to its golden. The native test below
 //! drives it over Dynarmic.
 //!
@@ -8,8 +8,8 @@
 //! lives here in [`linux_svc`], defined once and shared by every engine's `svc`
 //! wiring - the engines stay free of any syscall convention.
 
-use vitaslop_conformance_suite_arm::{Case, Expected, Mode};
-use vitaslop_runtime::{Flags, GuestMemory, REG_COUNT, SvcDispatch, SvcOutcome};
+use vitars_conformance_arm::{Case, Expected, Mode};
+use vitars_runtime::{Flags, GuestMemory, REG_COUNT, SvcDispatch, SvcOutcome};
 
 /// Address every arm case's image loads at (see the suite README).
 pub const BASE: u32 = 0x10000;
@@ -167,9 +167,9 @@ pub fn check(case: &Case, run: &CaseRun) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vitaslop_conformance_suite_arm as suite;
-    use vitaslop_native::{HostAbi, run};
-    use vitaslop_runtime::SliceMemory;
+    use vitars_conformance_arm as suite;
+    use vitars_native::{HostAbi, run};
+    use vitars_runtime::SliceMemory;
 
     /// The native engine's `svc` fn-pointer: wrap the rebased memory slice
     /// as a `GuestMemory` and delegate to the shared [`linux_svc`] convention.
@@ -184,7 +184,7 @@ mod tests {
         linux_svc(regs, &m, base, out)
     }
 
-    /// The native Dynarmic engine, driving `vitaslop-native::run`.
+    /// The native Dynarmic engine, driving `vitars-native::run`.
     struct NativeEngine;
 
     impl Engine for NativeEngine {

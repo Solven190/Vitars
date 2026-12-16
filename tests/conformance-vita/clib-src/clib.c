@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: SceLibKernel clib string/memory coverage
+ * vitars conformance corpus: SceLibKernel clib string/memory coverage
  * (blob-free).
  *
  * Where hello.c stresses the variadic printf path, this exercises the pure clib

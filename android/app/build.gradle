@@ -4,7 +4,7 @@ plugins {
 }
 
 android {
-    namespace 'org.vitaslop.android'
+    namespace 'org.vitars.android'
     compileSdk {
         version = release(37) {
             minorApiLevel = 1
@@ -12,7 +12,7 @@ android {
     }
 
     defaultConfig {
-        applicationId 'org.vitaslop.android'
+        applicationId 'org.vitars.android'
         minSdk 29
         targetSdk 37
         versionCode 2

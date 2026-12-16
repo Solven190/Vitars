@@ -1,5 +1,5 @@
 //! End-to-end preemptive LIGHTWEIGHT-MUTEX coverage on the native `ThreadedScheduler`,
-//! over a real Vita velf (see `vitaslop-conformance-suite-vita/lwmutex-src`).
+//! over a real Vita velf (see `conformance-vita/lwmutex-src`).
 //!
 //! A lightweight mutex keeps its state in the caller's work area (no kernel handle),
 //! but must still block a contender and enforce mutual exclusion. `lwmutex` holds the
@@ -7,10 +7,10 @@
 //! "AaBM" is reachable only if the contender genuinely blocked and ownership was
 //! handed over on unlock - an "always succeeds" stub instead yields "ABaM".
 //!
-//! Run with: cargo test -p vitaslop-conformance-harness --test vita_lwsync
+//! Run with: cargo test -p vitars-conformance-harness --test vita_lwsync
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
 const LWMUTEX: &[u8] = include_bytes!("../conformance-vita/lwmutex-src/lwmutex.velf");
 const LWCOND: &[u8] = include_bytes!("../conformance-vita/lwcond-src/lwcond.velf");

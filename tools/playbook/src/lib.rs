@@ -4,7 +4,7 @@
 //!
 //! - [`engine`] runs one playbook (or replays one tape) against a running title, ticking on
 //!   every input frame through the runtime's host-call observer
-//!   ([`vitaslop_runtime::observer`]).
+//!   ([`vitars_runtime::observer`]).
 //! - [`cue`] is what a playbook can inspect and wait on; [`calls`] counts the host calls a
 //!   call cue names, lock-free, from any guest thread.
 //! - [`vm`] is the Lua seam: a backend runs a chunk and calls a string function, nothing more,

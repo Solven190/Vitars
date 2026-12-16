@@ -5,8 +5,8 @@
 //! subs/cmp with flags, pre-index writeback loads/stores, a backward `bne` loop,
 //! and `bx lr` returning to the host.
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DEFAULT_MEM_BYTES, HostAbi, Vm};
+use vitars_loader as loader;
+use vitars_native::{DEFAULT_MEM_BYTES, HostAbi, Vm};
 
 const CUBE: &[u8] =
     include_bytes!("../conformance-vita/cube-src/cube.velf");

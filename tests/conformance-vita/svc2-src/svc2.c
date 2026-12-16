@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: SERVICE ODDS AND ENDS (blob-free).
+ * vitars conformance corpus: SERVICE ODDS AND ENDS (blob-free).
  *
  * Calls a title makes that each answer one question:
  *   - sceCtrlSetSamplingMode answers the PREVIOUS mode (a process starts DIGITAL), refuses a

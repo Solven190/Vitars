@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: THREAD EVENT HANDLERS (blob-free).
+ * vitars conformance corpus: THREAD EVENT HANDLERS (blob-free).
  *
  * sceKernelRegisterThreadEventHandler asks the kernel to call a function when a
  * thread ends. A C library uses it to free each thread's TLS, so the handler has to

@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: COUNTING-semaphore accumulation over real Vita NID
+ * vitars conformance corpus: COUNTING-semaphore accumulation over real Vita NID
  * imports (blob-free).
  *
  * A Vita semaphore is a counting semaphore, not a binary latch: signals accumulate,

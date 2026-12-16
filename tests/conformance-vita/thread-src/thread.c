@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: minimal threading over real Vita NID imports
+ * vitars conformance corpus: minimal threading over real Vita NID imports
  * (blob-free).
  *
  * Exercises the create/start/wait pattern - the shape almost every threaded

@@ -7,7 +7,7 @@
 //!
 //! # What this checks that nothing else does
 //!
-//! The shader conformance suite (`vitaslop-gxp-shader/tests/conformance.rs`) authors USSE
+//! The shader conformance suite (`vitars-shader/tests/conformance.rs`) authors USSE
 //! programs and checks that the shader the GPU runs computes what the program MEANS. It says
 //! nothing about the state machine AROUND the shader - which pixels a draw may touch, what the
 //! depth test does, how the result is combined with what is already there - and every one of
@@ -27,14 +27,14 @@
 //! compared against a stored image would fail on any renderer change and would need a human to
 //! say whether the new picture was better - which is how a picture test stops being run.
 //!
-//! Run with: cargo test -p vitaslop-conformance-harness --test vita_gxmconf
+//! Run with: cargo test -p vitars-conformance-harness --test vita_gxmconf
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, GeneralRenderer, HostAbi, VitaEnv, Vm};
-use vitaslop_runtime::software_rasterizer::{render_scene, Framebuffer};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, GeneralRenderer, HostAbi, VitaEnv, Vm};
+use vitars_runtime::software_rasterizer::{render_scene, Framebuffer};
 
 const GXMCONF: &[u8] =
     include_bytes!("../conformance-vita/gxmconf-src/gxmconf.velf");
@@ -81,7 +81,7 @@ fn painted(fb: &Framebuffer, x: u32, y: u32) -> bool {
 ///
 /// A mean-abs-diff says two backends disagree and nothing more, and "the GPU applies no region
 /// clip" was READ OFF THE SOURCE from such a mean - wrongly, as the renderer's own
-/// `VITASLOP_GXP_VP_TRACE` then showed it issuing exactly the right scissor. A shape is what
+/// `VITARS_GXP_VP_TRACE` then showed it issuing exactly the right scissor. A shape is what
 /// separates "clipped the wrong half", "painted the whole target" and "painted nothing", and
 /// every one of those is a different defect.
 fn shape(fb: &Framebuffer) -> String {
@@ -118,8 +118,8 @@ fn painted_in_columns(fb: &Framebuffer, x0: u32, x1: u32) -> usize {
 
 /// Make the RENDERER'S OWN diagnostics visible in this test run.
 ///
-/// Every `report!` in `vitaslop_platform::gpu` is a `tracing::debug`, and a test binary
-/// installs no subscriber - so `VITASLOP_GXP_VP_TRACE=1` printed nothing at all while a
+/// Every `report!` in `vitars_platform::gpu` is a `tracing::debug`, and a test binary
+/// installs no subscriber - so `VITARS_GXP_VP_TRACE=1` printed nothing at all while a
 /// scene's applied scissor was being attributed by reading source instead. A report at debug
 /// with nobody listening is a diagnostic that does not exist, and a conformance failure that
 /// cannot be attributed is a guess. `try_init` because every test here calls
@@ -127,7 +127,7 @@ fn painted_in_columns(fb: &Framebuffer, x0: u32, x1: u32) -> usize {
 fn show_renderer_diagnostics() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::new(
-            vitaslop_runtime::knobs::log_filter(),
+            vitars_runtime::knobs::log_filter(),
         ))
         .with_writer(std::io::stderr)
         .try_init();
@@ -210,7 +210,7 @@ fn render_all() -> (Vec<Framebuffer>, Option<Vec<Framebuffer>>) {
     // 0's green, and scene 2 - which correctly drew nothing - came back holding all of scene
     // 1's. Read as a picture that is two clipping defects, and the notes carried both as
     // MEASURED renderer gaps for a session. Neither exists; the renderer's own
-    // `VITASLOP_GXP_VP_TRACE` was issuing exactly the right scissor while the test called it
+    // `VITARS_GXP_VP_TRACE` was issuing exactly the right scissor while the test called it
     // ignored.
     //
     // A fresh renderer per scene gives each scene the FRESH image the software oracle gives
@@ -238,7 +238,7 @@ fn render_all() -> (Vec<Framebuffer>, Option<Vec<Framebuffer>>) {
 /// per-draw state so a failure can be attributed before it is reported as a renderer gap.
 ///
 /// ```text
-/// cargo test -p vitaslop-conformance-harness --test vita_gxmconf -- --ignored --nocapture what
+/// cargo test -p vitars-conformance-harness --test vita_gxmconf -- --ignored --nocapture what
 /// ```
 #[test]
 #[ignore = "diagnostic: prints the captured scenes rather than asserting a picture"]
@@ -477,7 +477,7 @@ fn a_blend_combines_the_source_with_the_destination() {
 /// viewport".
 ///
 /// Fixed by giving GXM's offset/half-scale convention ONE statement -
-/// `vitaslop_platform::gpu::viewport_rect` - that the software rasteriser and both GPU arms
+/// `vitars_platform::gpu::viewport_rect` - that the software rasteriser and both GPU arms
 /// read. The rectangle also BOUNDS the draw (on the GPU the clip volume maps onto the viewport,
 /// so ndc past +-1 falls outside it), which the software path applies by intersecting it into
 /// the draw's scissor. Scene 5 now matches scene 1's picture by the other mechanism, which is
@@ -614,7 +614,7 @@ fn stencil_mask_failure(fb: &Framebuffer, backend: &str) -> Option<String> {
 ///
 /// Asserted on BOTH backends, unlike scenes 0-6: the stencil is modelled in the GPU renderer, so
 /// a software-only assertion would not be testing the renderer that ships. Run with
-/// `VITASLOP_GXP_NO_STENCIL=1` the GPU side must fail here - that is the check that this test can
+/// `VITARS_GXP_NO_STENCIL=1` the GPU side must fail here - that is the check that this test can
 /// see the stencil at all.
 #[test]
 fn a_stencil_mask_confines_a_later_draw_to_the_marked_rectangle() {
@@ -656,7 +656,7 @@ fn reversed_depth_failure(fb: &Framebuffer, backend: &str) -> Option<String> {
 /// Every one of its scenes sets `sceGxmDepthStencilSurfaceSetBackgroundDepth(0.0)` and draws
 /// with `GREATER_EQUAL`. The renderer cleared every pass to a fixed 1.0, so no surface ever
 /// passed: the world target held only the always-pass light shafts and the frame tone-mapped
-/// them into flat cyan. Asserted on BOTH backends. Run with `VITASLOP_GXM_BACKGROUND_DEPTH=0`
+/// them into flat cyan. Asserted on BOTH backends. Run with `VITARS_GXM_BACKGROUND_DEPTH=0`
 /// both must fail here - the check that this test can see the background depth at all.
 #[test]
 #[ignore = "gxmconf's placeholder-shader draws take the fixed-function path, which depth-tests only MVP-space draws - so this scene (and scene 3) cannot see a depth rule until the app draws through real shader programs"]
@@ -695,7 +695,7 @@ fn a_reversed_depth_range_starts_from_the_surfaces_background_depth() {
 /// came back holding every pixel scene 1 had left. See `run_and_render`.
 ///
 /// **What should have caught it, and did once it was asked:** the renderer's own
-/// `VITASLOP_GXP_VP_TRACE` prints the rect and scissor each draw actually got, and it was
+/// `VITARS_GXP_VP_TRACE` prints the rect and scissor each draw actually got, and it was
 /// printing `clip mode 0x80000000 [0,0,63,127] -> scissor (0, 0, 64, 128)` - the exact right
 /// scissor - through the whole session that called the clip ignored. It printed nowhere because
 /// a test binary installs no `tracing` subscriber and every `report!` is a `debug`. That is now

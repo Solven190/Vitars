@@ -3,13 +3,13 @@
 //! Memset, Memcmp, Strnlen, Strncpy, Strcmp, Strncmp and Snprintf on real guest
 //! memory and asserts the observable results (printed through the already-trusted
 //! sceClibPrintf). Run with:
-//!   cargo test -p vitaslop-conformance-harness --test vita_clib
+//!   cargo test -p vitars-conformance-harness --test vita_clib
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 
 const CLIB: &[u8] =
     include_bytes!("../conformance-vita/clib-src/clib.velf");

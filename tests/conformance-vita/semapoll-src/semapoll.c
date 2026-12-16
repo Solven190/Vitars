@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: ZERO-TIMEOUT waits - a POLL, not a park - over real
+ * vitars conformance corpus: ZERO-TIMEOUT waits - a POLL, not a park - over real
  * Vita NID imports (blob-free).
  *
  * A NULL *timeout and a POINTER TO THE VALUE ZERO are different calls, and this case

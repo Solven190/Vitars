@@ -1,5 +1,5 @@
 //! End-to-end preemptive EVENT-FLAG rendezvous on the native `ThreadedScheduler`,
-//! over a real Vita velf (see `vitaslop-conformance-suite-vita/evfjoin-src`).
+//! over a real Vita velf (see `conformance-vita/evfjoin-src`).
 //!
 //! `evfjoin` has one thread wait on an event flag for all three worker bits under
 //! WAITAND (a barrier): only the third set completes the pattern and releases the
@@ -7,10 +7,10 @@
 //! AND semantics (no early release on a partial pattern) and that a set from one
 //! thread releases a waiter parked by another.
 //!
-//! Run with: cargo test -p vitaslop-conformance-harness --test vita_evf
+//! Run with: cargo test -p vitars-conformance-harness --test vita_evf
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
 const EVFJOIN: &[u8] = include_bytes!("../conformance-vita/evfjoin-src/evfjoin.velf");
 

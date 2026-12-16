@@ -1,11 +1,11 @@
-# vitaslop-conformance-suite-arm
+# vitars-conformance-arm
 
 > Keep this README terse: sectioned and bulleted, not large prose. Explain
 > concepts and the why, not exact type names. Update it as the code changes so it
 > never goes stale.
 
 A generic ARM conformance corpus: one small program per file, with a seed state
-and a golden result. **No vitaslop dependency** - anyone building an ARM core can
+and a golden result. **No vitars dependency** - anyone building an ARM core can
 run it from this file. The Rust lib is an optional convenience for Rust harnesses
 and mirrors what is written here; **this README is the format's source of truth.**
 

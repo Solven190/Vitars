@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: LIGHTWEIGHT MUTEX mutual exclusion and blocking over
+ * vitars conformance corpus: LIGHTWEIGHT MUTEX mutual exclusion and blocking over
  * real Vita NID imports (blob-free).
  *
  * A lightweight mutex (SceKernelLwMutexWork, state in the caller's memory - no kernel

@@ -3,24 +3,24 @@ resolver = "2"
 # Vendored crates are patched in below, not workspace members.
 exclude = ["third_party/wgpu"]
 members = [
-    "src/vitaslop-aac",
-    "src/vitaslop-android",
-    "src/vitaslop-atrac9",
+    "src/vitars-aac",
+    "src/vitars-android",
+    "src/vitars-atrac9",
     "tests/conformance-harness",
     "tests/conformance-arm",
-    "src/vitaslop-desktop",
-    "src/vitaslop-dynarmic",
-    "src/vitaslop-frontend",
-    "src/vitaslop-gpu",
-    "src/vitaslop-gxp-shader",
-    "src/vitaslop-h264",
-    "src/vitaslop-hostcall",
-    "src/vitaslop-ingest",
-    "src/vitaslop-loader",
-    "src/vitaslop-native",
-    "src/vitaslop-platform",
+    "src/vitars-desktop",
+    "src/vitars-cpu",
+    "src/vitars-frontend",
+    "src/vitars-renderer",
+    "src/vitars-shader",
+    "src/vitars-h264",
+    "src/vitars-hostcall",
+    "src/vitars-ingest",
+    "src/vitars-loader",
+    "src/vitars-native",
+    "src/vitars-platform",
     "tools/playbook",
-    "src/vitaslop-runtime",
+    "src/vitars-runtime",
 ]
 
 # ---------------------------------------------------------------------------------------
@@ -69,7 +69,7 @@ chunks_exact_to_as_chunks = "allow"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/cretz/vitaslop"
+repository = "https://github.com/Solven190/Vitars"
 publish = false
 
 [workspace.dependencies]
@@ -92,7 +92,7 @@ debug = "line-tables-only"
 # >>> ahead of the frame that needs it instead of blocking that frame. And
 # >>> `StagingBelt::trim_free`: the belt's free list never shrinks, so a load burst's
 # >>> chunks (~147 MB measured) stayed mapped for the whole run.
-# >>> Every change is marked `VITASLOP PATCH`.
+# >>> Every change is marked `VITARS PATCH`.
 [patch.crates-io]
 wgpu = { path = "third_party/wgpu" }
 

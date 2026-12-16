@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: an EVENT-FLAG rendezvous over real Vita NID imports
+ * vitars conformance corpus: an EVENT-FLAG rendezvous over real Vita NID imports
  * (blob-free) - many workers do work, one thread waits for ALL of them.
  *
  * main waits on an event flag for all three bits (0x1|0x2|0x4 = 0x7) under WAITAND:

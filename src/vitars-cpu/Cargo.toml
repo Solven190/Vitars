@@ -1,0 +1,36 @@
+[package]
+name = "vitars-cpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Dynarmic CPU backend for Vitars; retail default when compiled, Wasm fallback"
+
+[lints]
+workspace = true
+
+[features]
+# Declares the C ABI implemented by shim/dynarmic_shim.cpp. Linking is
+# opt-in via the dynarmic-link feature so default builds never need
+# CMake, Boost or the Dynarmic tree.
+dynarmic-ffi = []
+# Build and link Dynarmic + shim in build.rs. Uses the pinned
+# third_party/dynarmic submodule (Solven190/Vitaks) unless
+# VITARS_DYNARMIC_DIR overrides it; requires VITARS_BOOST_DIR
+# (pre-fetched Boost headers). build.rs never downloads anything.
+dynarmic-link = ["dynarmic-ffi"]
+# Scheduler/service integration over the runtime seam. Opt-in;
+# default builds never depend on the runtime through this crate.
+dynarmic-runtime = ["dynarmic-link", "dep:vitars-runtime", "dep:tracing"]
+
+[dependencies]
+vitars-runtime = { path = "../vitars-runtime", optional = true }
+# First-run breadcrumbs on the status log target the hosts collect.
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+vitars-conformance-harness = { path = "../../tests/conformance-harness" }
+vitars-conformance-arm = { path = "../../tests/conformance-arm" }
+vitars-runtime = { path = "../vitars-runtime" }
+vitars-loader = { path = "../vitars-loader" }

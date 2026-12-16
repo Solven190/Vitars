@@ -8,7 +8,7 @@
 //!
 //!   fuzz <dir> <count> <seed>
 //!   ARM_CASES_DIR=<dir> regen
-//!   ARM_FUZZ_DIR=<dir> cargo test -p vitaslop-conformance-harness --lib fuzz_dir -- --ignored --nocapture
+//!   ARM_FUZZ_DIR=<dir> cargo test -p vitars-conformance-harness --lib fuzz_dir -- --ignored --nocapture
 
 use std::fmt::Write as _;
 use std::fs;

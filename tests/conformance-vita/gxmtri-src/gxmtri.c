@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: minimal GXM offscreen triangle (blob-free).
+ * vitars conformance corpus: minimal GXM offscreen triangle (blob-free).
  *
  * The render north star's runnable milestone: a REAL Vita executable that drives
  * libgxm through init -> one offscreen scene -> one indexed draw -> finish, then
@@ -61,7 +61,7 @@ static void *gpu_alloc(SceKernelMemBlockType type, unsigned int size,
 	else
 		size = ALIGN(size, 4 * 1024);
 
-	SceUID memuid = sceKernelAllocMemBlock("vitaslop_gpu", type, size, NULL);
+	SceUID memuid = sceKernelAllocMemBlock("vitars_renderer", type, size, NULL);
 	if (memuid < 0)
 		return NULL;
 	void *base = NULL;
@@ -75,7 +75,7 @@ static void *gpu_alloc(SceKernelMemBlockType type, unsigned int size,
 
 static void *vertex_usse_alloc(unsigned int size, SceUID *uid, unsigned int *usse_offset) {
 	size = ALIGN(size, 4 * 1024);
-	SceUID memuid = sceKernelAllocMemBlock("vitaslop_vert_usse",
+	SceUID memuid = sceKernelAllocMemBlock("vitars_vert_usse",
 		SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, size, NULL);
 	void *base = NULL;
 	sceKernelGetMemBlockBase(memuid, &base);
@@ -86,7 +86,7 @@ static void *vertex_usse_alloc(unsigned int size, SceUID *uid, unsigned int *uss
 
 static void *fragment_usse_alloc(unsigned int size, SceUID *uid, unsigned int *usse_offset) {
 	size = ALIGN(size, 4 * 1024);
-	SceUID memuid = sceKernelAllocMemBlock("vitaslop_frag_usse",
+	SceUID memuid = sceKernelAllocMemBlock("vitars_frag_usse",
 		SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, size, NULL);
 	void *base = NULL;
 	sceKernelGetMemBlockBase(memuid, &base);

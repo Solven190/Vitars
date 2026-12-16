@@ -258,7 +258,7 @@ impl Device {
         RenderPipeline { inner: pipeline }
     }
 
-    /// VITASLOP PATCH: create a [`RenderPipeline`] without blocking the browser's GPU thread.
+    /// VITARS PATCH: create a [`RenderPipeline`] without blocking the browser's GPU thread.
     ///
     /// On the WebGPU backend this is `GPUDevice.createRenderPipelineAsync`, started before this
     /// returns; the future resolves when the browser has compiled it (`Err` = the rejection's

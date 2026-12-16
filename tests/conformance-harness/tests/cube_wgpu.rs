@@ -1,14 +1,14 @@
 //! Milestone 5, GPU path: render the captured cube with wgpu and cross-check it
 //! against the software rasterizer (the oracle). Skips gracefully if no GPU
 //! adapter is present. Set CUBE_PNG_DIR to dump GPU-rendered PNGs. Run:
-//!   CUBE_PNG_DIR=/some/dir cargo test -p vitaslop-conformance-harness \
+//!   CUBE_PNG_DIR=/some/dir cargo test -p vitars-conformance-harness \
 //!     --test cube_wgpu -- --nocapture
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use vitaslop_loader as loader;
-use vitaslop_native::{software_rasterizer, CtrlFrame, HostAbi, VitaEnv, Vm, WgpuRenderer, World};
+use vitars_loader as loader;
+use vitars_native::{software_rasterizer, CtrlFrame, HostAbi, VitaEnv, Vm, WgpuRenderer, World};
 
 const CUBE: &[u8] =
     include_bytes!("../conformance-vita/cube-src/cube.velf");

@@ -1,4 +1,4 @@
-# vitaslop-conformance-suite-vita
+# conformance-vita
 
 The Vita conformance corpus: real Vita executables (velf) that drive the loader,
 the Dynarmic engine, and the host-module ABI over the actual NID import
@@ -6,7 +6,7 @@ mechanism, not the arm-level `svc` trap.
 
 Unlike the arm corpus there is no simple offline oracle (no qemu equivalent for a
 NID program), so each case runs as a hand-written end-to-end test in the harness
-(`vitaslop-conformance-harness/tests/vita_*.rs`), which loads the velf, runs it
+(`vitars-conformance-harness/tests/vita_*.rs`), which loads the velf, runs it
 on Dynarmic, and asserts the captured output or GXM stream. The `cases/*.toml`
 files are the human-readable spec (description + golden) alongside each test.
 

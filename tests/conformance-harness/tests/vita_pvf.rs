@@ -2,13 +2,13 @@
 //! file through the guest filesystem (the first case to do so), then drives
 //! NewLib/OpenUserFile/SetCharSize/IsElement/GetCharInfo/GetFontInfo/
 //! GetCharGlyphImage/DoneLib and asserts the printed transcript. Run with:
-//!   cargo test -p vitaslop-conformance-harness --test vita_pvf
+//!   cargo test -p vitars-conformance-harness --test vita_pvf
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 
 const PVF: &[u8] =
     include_bytes!("../conformance-vita/pvf-src/pvf.velf");

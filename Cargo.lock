@@ -3603,7 +3603,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "vitaslop-aac"
+name = "vitars-aac"
 version = "0.1.0"
 dependencies = [
  "jni",
@@ -3612,7 +3612,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "vitaslop-android"
+name = "vitars-android"
 version = "0.1.0"
 dependencies = [
  "jni",
@@ -3622,32 +3622,21 @@ dependencies = [
  "serde_json",
  "tracing",
  "tracing-subscriber",
- "vitaslop-frontend",
- "vitaslop-gpu",
- "vitaslop-ingest",
- "vitaslop-native",
- "vitaslop-platform",
- "vitaslop-runtime",
+ "vitars-frontend",
+ "vitars-ingest",
+ "vitars-native",
+ "vitars-platform",
+ "vitars-renderer",
+ "vitars-runtime",
  "wgpu",
 ]
 
 [[package]]
-name = "vitaslop-atrac9"
+name = "vitars-atrac9"
 version = "0.1.0"
 
 [[package]]
-name = "vitaslop-conformance-harness"
-version = "0.1.0"
-dependencies = [
- "tracing-subscriber",
- "vitaslop-conformance-suite-arm",
- "vitaslop-loader",
- "vitaslop-native",
- "vitaslop-runtime",
-]
-
-[[package]]
-name = "vitaslop-conformance-suite-arm"
+name = "vitars-conformance-arm"
 version = "0.1.0"
 dependencies = [
  "base64",
@@ -3657,7 +3646,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "vitaslop-desktop"
+name = "vitars-conformance-harness"
+version = "0.1.0"
+dependencies = [
+ "tracing-subscriber",
+ "vitars-conformance-arm",
+ "vitars-loader",
+ "vitars-native",
+ "vitars-runtime",
+]
+
+[[package]]
+name = "vitars-cpu"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+ "vitars-conformance-arm",
+ "vitars-conformance-harness",
+ "vitars-loader",
+ "vitars-runtime",
+]
+
+[[package]]
+name = "vitars-desktop"
 version = "0.1.0"
 dependencies = [
  "cpal",
@@ -3671,14 +3682,14 @@ dependencies = [
  "serde_json",
  "tracing",
  "tracing-subscriber",
- "vitaslop-frontend",
- "vitaslop-gpu",
- "vitaslop-ingest",
- "vitaslop-loader",
- "vitaslop-native",
- "vitaslop-platform",
- "vitaslop-playbook",
- "vitaslop-runtime",
+ "vitars-frontend",
+ "vitars-ingest",
+ "vitars-loader",
+ "vitars-native",
+ "vitars-platform",
+ "vitars-playbook",
+ "vitars-renderer",
+ "vitars-runtime",
  "wgpu",
  "windows-sys 0.59.0",
  "winit",
@@ -3686,18 +3697,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "vitaslop-dynarmic"
-version = "0.1.0"
-dependencies = [
- "tracing",
- "vitaslop-conformance-harness",
- "vitaslop-conformance-suite-arm",
- "vitaslop-loader",
- "vitaslop-runtime",
-]
-
-[[package]]
-name = "vitaslop-frontend"
+name = "vitars-frontend"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -3705,27 +3705,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "vitaslop-gpu"
-version = "0.1.0"
-dependencies = [
- "pollster 1.0.1",
- "tracing",
- "vitaslop-gxp-shader",
- "vitaslop-platform",
- "wgpu",
-]
-
-[[package]]
-name = "vitaslop-gxp-shader"
-version = "0.1.0"
-dependencies = [
- "naga",
- "pollster 1.0.1",
- "wgpu",
-]
-
-[[package]]
-name = "vitaslop-h264"
+name = "vitars-h264"
 version = "0.1.0"
 dependencies = [
  "jni",
@@ -3735,7 +3715,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "vitaslop-hostcall"
+name = "vitars-hostcall"
 version = "0.1.0"
 dependencies = [
  "proc-macro2",
@@ -3744,7 +3724,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "vitaslop-ingest"
+name = "vitars-ingest"
 version = "0.1.0"
 dependencies = [
  "aes",
@@ -3756,70 +3736,90 @@ dependencies = [
  "sha1",
  "sha2",
  "tracing",
- "vitaslop-loader",
+ "vitars-loader",
 ]
 
 [[package]]
-name = "vitaslop-loader"
+name = "vitars-loader"
 version = "0.1.0"
 
 [[package]]
-name = "vitaslop-native"
+name = "vitars-native"
 version = "0.1.0"
 dependencies = [
  "pollster 1.0.1",
  "serde_json",
  "tracing",
  "tracing-subscriber",
- "vitaslop-dynarmic",
- "vitaslop-gpu",
- "vitaslop-gxp-shader",
- "vitaslop-ingest",
- "vitaslop-loader",
- "vitaslop-platform",
- "vitaslop-runtime",
+ "vitars-cpu",
+ "vitars-ingest",
+ "vitars-loader",
+ "vitars-platform",
+ "vitars-renderer",
+ "vitars-runtime",
+ "vitars-shader",
  "wgpu",
 ]
 
 [[package]]
-name = "vitaslop-platform"
+name = "vitars-platform"
 version = "0.1.0"
 dependencies = [
  "tracing",
- "vitaslop-aac",
- "vitaslop-gxp-shader",
- "vitaslop-h264",
+ "vitars-aac",
+ "vitars-h264",
+ "vitars-shader",
 ]
 
 [[package]]
-name = "vitaslop-playbook"
+name = "vitars-playbook"
 version = "0.1.0"
 dependencies = [
  "mlua",
  "serde_json",
  "tracing-subscriber",
- "vitaslop-native",
- "vitaslop-runtime",
+ "vitars-native",
+ "vitars-runtime",
 ]
 
 [[package]]
-name = "vitaslop-runtime"
+name = "vitars-renderer"
+version = "0.1.0"
+dependencies = [
+ "pollster 1.0.1",
+ "tracing",
+ "vitars-platform",
+ "vitars-shader",
+ "wgpu",
+]
+
+[[package]]
+name = "vitars-runtime"
 version = "0.1.0"
 dependencies = [
  "miniz_oxide 0.8.9",
  "skrifa 0.45.0",
  "tracing",
- "vitaslop-atrac9",
- "vitaslop-gxp-shader",
- "vitaslop-hostcall",
- "vitaslop-ingest",
- "vitaslop-loader",
- "vitaslop-platform",
+ "vitars-atrac9",
+ "vitars-hostcall",
+ "vitars-ingest",
+ "vitars-loader",
+ "vitars-platform",
+ "vitars-shader",
  "yaxpeax-arch",
  "yaxpeax-arm",
  "zeno",
  "zune-core",
  "zune-jpeg",
+]
+
+[[package]]
+name = "vitars-shader"
+version = "0.1.0"
+dependencies = [
+ "naga",
+ "pollster 1.0.1",
+ "wgpu",
 ]
 
 [[package]]

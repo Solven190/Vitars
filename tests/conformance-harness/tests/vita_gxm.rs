@@ -12,14 +12,14 @@
 //! reflection - the capture recovers it from the app-declared vertex attributes and
 //! the vertex/index streams alone (the parts independent of the absent shader blob).
 //!
-//! Run with: cargo test -p vitaslop-conformance-harness --test vita_gxm
+//! Run with: cargo test -p vitars-conformance-harness --test vita_gxm
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, GeneralRenderer, HostAbi, VitaEnv, Vm};
-use vitaslop_runtime::software_rasterizer::{render_scene, Framebuffer};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, GeneralRenderer, HostAbi, VitaEnv, Vm};
+use vitars_runtime::software_rasterizer::{render_scene, Framebuffer};
 
 const GXMTRI: &[u8] = include_bytes!("../conformance-vita/gxmtri-src/gxmtri.velf");
 

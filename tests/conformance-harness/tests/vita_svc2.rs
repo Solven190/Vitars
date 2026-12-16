@@ -2,10 +2,10 @@
 //! (the previous mode answered, an out-of-range one refused), the console model, and SceAppUtil
 //! safe memory (byte counts, zeroes where never written, neighbours untouched, ranges refused).
 //!
-//! Run with: cargo test -p vitaslop-conformance-harness --test vita_svc2
+//! Run with: cargo test -p vitars-conformance-harness --test vita_svc2
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
 const SVC2: &[u8] = include_bytes!("../conformance-vita/svc2-src/svc2.velf");
 

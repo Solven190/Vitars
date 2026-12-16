@@ -3,13 +3,13 @@
 //! vabal / vpadal), executed by Dynarmic's NEON. Each array is
 //! >= 16 elements so the vector body actually runs; the printed sums prove the
 //! > execution is numerically correct. Run with:
-//! > cargo test -p vitaslop-conformance-harness --test vita_neon
+//! > cargo test -p vitars-conformance-harness --test vita_neon
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 
 const NEON: &[u8] = include_bytes!("../conformance-vita/neon-src/neon.velf");
 

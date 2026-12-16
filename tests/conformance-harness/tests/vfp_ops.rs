@@ -8,7 +8,7 @@
 //! Source is a hand-assembled Thumb leaf, assembled with
 //! `arm-none-eabi-as -mthumb -mcpu=cortex-a9 -mfpu=neon`.
 
-use vitaslop_native::{DEFAULT_MEM_BYTES, HostAbi, Vm};
+use vitars_native::{DEFAULT_MEM_BYTES, HostAbi, Vm};
 
 // vadd s4,s0,s1 / vsub s5 / vmul s6 / vdiv s7 / vmov s8,s2 / vmla s8,s0,s1 /
 // vmov s9,s2 / vmls s9,s0,s1 / vneg s10,s0 / vabs s11,s5 / vsqrt s12,s0 /

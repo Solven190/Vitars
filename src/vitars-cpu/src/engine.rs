@@ -1,0 +1,1517 @@
+//! Scheduler/service integration: `DynarmicEngine` implements the
+//! runtime's `GuestEngine`/`GuestThread` seam over the safe backend,
+//! so the existing `Scheduler` policy and `ImportDispatch` service
+//! layer run unchanged. Retail boot runs on this engine; there is
+//! no fallback.
+//!
+//! Import and redirect stubs are trapped in `read_code32`, never by
+//! patching guest memory, so data reads of a stub (and of the word
+//! after it) still see the real bytes. Fetching a stub synthesizes
+//! one word that decodes as an SVC in both instruction sets: the low
+//! halfword is a Thumb `svc` and the whole word is an ARM `svc`, so
+//! a stub entered by Thumb `bl`, ARM `bl`, either `blx`, a tail
+//! branch or a veneer traps the same way. The SVC immediate is only
+//! a trap-kind marker; the stub's identity comes from the PC Dynarmic
+//! reports past the SVC (stub+2 in Thumb, stub+4 in ARM), so import
+//! indices are not limited by any immediate width. A redirect trap
+//! jumps to its target with every register (lr and r12 included)
+//! preserved; an extern trap dispatches the import and returns
+//! through lr. Entry return uses a sentinel address outside guest
+//! memory with the same dual-mode trap, so `mov pc, lr` in Thumb
+//! returns just like `bx lr` / `pop {pc}`.
+//!
+//! Memory coherence matches the old engine as far as a JIT cache
+//! allows. The exclusive monitor is cleared at every resume start
+//! (the old engine's per-resume `CLREX`), so a load-exclusive record
+//! never survives a context switch. Writes that touch a page code
+//! has been fetched from -- guest stores, and host writes through
+//! the dispatch memory -- are tracked as coalesced ranges and the
+//! compiled blocks covering them are invalidated on every thread
+//! before execution next resumes; CP15 I-cache maintenance and ISB
+//! invalidate and continue inside the resume. A guest that patches
+//! code and branches to it with no boundary in between, or with
+//! cache maintenance but no following ISB, can still reach the
+//! stale block for the rest of that run, as it could on hardware
+//! without the full maintenance sequence; the old engine never saw
+//! such a patch at all.
+//!
+//! Data accesses go through Dynarmic's page table for whole guest
+//! pages that have never been fetched as code: compiled code loads
+//! the entry on every access and falls back to the checked
+//! callbacks on a null entry. Fetching a page nulls its entry
+//! first, so every store to a code page still records its dirty
+//! range exactly as in the callback-only model, and accesses
+//! straddling a page boundary always take the callback path. Only
+//! a page-aligned guest base gets a table; anything else keeps the
+//! callback-only model unchanged.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use vitars_runtime::host_calls::{GuestMemory as RuntimeMemory, SliceMemory};
+use vitars_runtime::sched::{FiberEnd, GuestEngine, GuestThread, Stop, ThreadHandle, ThreadStep};
+use vitars_runtime::{ImportDispatch, Reentry, SvcOutcome};
+
+use crate::backend::{
+    DEFAULT_CODE_CACHE, DynarmicBackend, JitHandle, Monitor, PAGE_TABLE_PAGE_BYTES, PageTable,
+};
+use crate::{CpuBackend, CpuState, Exit, GuestMemory, HintKind, MemFault};
+
+/// Guest address of the return sentinel; outside every Vita mapping.
+const RETURN_ADDR: u32 = 0xFFFF_0000;
+/// CPSR IT-state bits ([26:25] and [15:10]). A trap that transfers
+/// control to a fresh guest function (redirect target, guest call,
+/// EXIT handler, next sequence entry) must not leak the caller's
+/// IT predication into it.
+const CPSR_IT_MASK: u32 = 0x0600_FC00;
+
+/// Which synthesized trap an SVC came from. Each kind has one word
+/// that is an SVC in both modes: low halfword `0xDFxx` is Thumb
+/// `svc #xx`, and the full word `0xEFyyDFxx` is ARM `svc #0xYYDFXX`.
+/// The immediates are markers only; identity comes from the PC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrapKind {
+    Extern,
+    Redirect,
+    Return,
+}
+
+impl TrapKind {
+    fn thumb_imm(self) -> u32 {
+        match self {
+            TrapKind::Extern => 0xA5,
+            TrapKind::Redirect => 0x5A,
+            TrapKind::Return => 0x3C,
+        }
+    }
+    fn arm_imm(self) -> u32 {
+        match self {
+            TrapKind::Extern => 0x5A_DFA5,
+            TrapKind::Redirect => 0xA5_DF5A,
+            TrapKind::Return => 0xC3_DF3C,
+        }
+    }
+    /// The synthesized fetch word at a stub (or the return sentinel).
+    fn word(self) -> u32 {
+        0xEF00_0000 | self.arm_imm()
+    }
+    fn from_imm(imm: u32, thumb: bool) -> Option<Self> {
+        [TrapKind::Extern, TrapKind::Redirect, TrapKind::Return]
+            .into_iter()
+            .find(|kind| {
+                imm == if thumb {
+                    kind.thumb_imm()
+                } else {
+                    kind.arm_imm()
+                }
+            })
+    }
+}
+
+/// Default preemption quantum in guest instructions, matching the
+/// runtime's ARM quantum for the game clock.
+pub const DEFAULT_QUANTUM_TICKS: u64 = 506_586;
+/// First-N breadcrumbs (spawns, import dispatches) on the status log:
+/// enough to see how far a title got before dying in its first
+/// seconds, bounded so a healthy run stays quiet.
+const BREADCRUMB_LIMIT: u64 = 8;
+
+/// Guest page size for the code-page map. A write only needs
+/// compiled-code invalidation if it touches a page code has been
+/// fetched from; every other store (the overwhelming majority)
+/// costs one bitmap test and records nothing.
+const CODE_PAGE_BYTES: usize = PAGE_TABLE_PAGE_BYTES;
+/// Cap on tracked dirty ranges between boundaries. Past it the
+/// whole code cache is dropped instead: bounded bookkeeping, and a
+/// guest scattering stores over that many code ranges has made
+/// range invalidation the expensive option anyway.
+const MAX_DIRTY_RANGES: usize = 512;
+
+/// Coalesced `[start, end)` guest ranges written since the last
+/// boundary, restricted to code pages by the caller.
+#[derive(Default)]
+struct DirtyRanges {
+    ranges: Vec<(u32, u32)>,
+    overflow: bool,
+}
+
+impl DirtyRanges {
+    fn record(&mut self, addr: u32, len: usize) {
+        if self.overflow || len == 0 {
+            return;
+        }
+        let start = addr;
+        let end = addr.saturating_add(len.min(u32::MAX as usize) as u32);
+        // Stores cluster: merge with the last range when they touch
+        // or overlap in either direction (ascending copies, stack
+        // pushes), which keeps sequential patching at one range.
+        if let Some(last) = self.ranges.last_mut()
+            && start <= last.1
+            && end >= last.0
+        {
+            last.0 = last.0.min(start);
+            last.1 = last.1.max(end);
+            return;
+        }
+        if self.ranges.len() >= MAX_DIRTY_RANGES {
+            self.overflow = true;
+            self.ranges.clear();
+            return;
+        }
+        self.ranges.push((start, end));
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.overflow && self.ranges.is_empty()
+    }
+}
+
+/// Does `[addr, addr + len)` touch a page marked in `code_pages`
+/// (one bit per `CODE_PAGE_BYTES` page of the guest region)?
+fn touches_code_page(code_pages: &[AtomicU64], base: u32, addr: u32, len: usize) -> bool {
+    let Some(off) = addr.checked_sub(base).map(|o| o as usize) else {
+        return false;
+    };
+    if len == 0 || off >= code_pages.len() * 64 * CODE_PAGE_BYTES {
+        return false;
+    }
+    let first = off / CODE_PAGE_BYTES;
+    let last = (off + len - 1) / CODE_PAGE_BYTES;
+    (first..=last).any(|page| {
+        code_pages
+            .get(page / 64)
+            .is_some_and(|word| word.load(Ordering::Relaxed) >> (page % 64) & 1 != 0)
+    })
+}
+
+struct Shared<H> {
+    host: Arc<Mutex<H>>,
+    mem: Mutex<Vec<u8>>,
+    base: u32,
+    mem_len: usize,
+    /// Pages code has been fetched from, one bit per page. Marked
+    /// on fetch, never cleared: a page that once held code may hold
+    /// compiled blocks on some thread until they are invalidated.
+    code_pages: Vec<AtomicU64>,
+    /// Page table over the guest region, when the base is page
+    /// aligned. Entries for code pages are nulled on first fetch
+    /// (see `read_code32`); the rest point into `mem`, which is
+    /// allocated once and never resized, and every backend holds
+    /// an `Arc` clone so the table outlives its Jit.
+    page_table: Option<Arc<PageTable>>,
+    externs: HashMap<u32, u32>,
+    redirects: HashMap<u32, (u32, bool)>,
+    thumb_entries: bool,
+    handles: Mutex<Vec<JitHandle>>,
+    monitor: Monitor,
+    quantum_ticks: u64,
+    code_cache_size: usize,
+    /// Breadcrumb counters; see [`BREADCRUMB_LIMIT`].
+    spawn_count: AtomicU64,
+    import_count: AtomicU64,
+    first_run_logged: AtomicBool,
+    first_exit_logged: AtomicBool,
+}
+
+impl<H> Shared<H> {
+    fn with_handles(&self, apply: impl Fn(&JitHandle)) {
+        let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        handles.retain(|h| h.is_alive());
+        for handle in handles.iter() {
+            apply(handle);
+        }
+    }
+
+    /// Invalidate compiled code covering `[addr, addr + len)` on
+    /// every thread. Queued by Dynarmic and performed before that
+    /// thread next runs, so calling this between runs is exact.
+    fn invalidate_range(&self, addr: u32, len: usize) {
+        if len > 0 {
+            self.with_handles(|h| h.invalidate(addr, len));
+        }
+    }
+
+    fn clear_all_caches(&self) {
+        self.with_handles(|h| h.clear_cache());
+    }
+
+    /// Apply the writes tracked since the last boundary. The common
+    /// case (no code page touched) takes no lock at all.
+    fn invalidate_dirty(&self, dirty: DirtyRanges) {
+        if dirty.is_empty() {
+            return;
+        }
+        if dirty.overflow {
+            self.clear_all_caches();
+            return;
+        }
+        self.with_handles(|h| {
+            for &(start, end) in &dirty.ranges {
+                h.invalidate(start, (end - start) as usize);
+            }
+        });
+    }
+}
+
+/// Guest memory view handed to the backend for one resume. Holds the
+/// shared-memory lock for the whole resume, upholding the
+/// scheduler's one-guest-at-a-time invariant.
+struct MemView<'a> {
+    bytes: &'a mut [u8],
+    base: u32,
+    externs: &'a HashMap<u32, u32>,
+    redirects: &'a HashMap<u32, (u32, bool)>,
+    code_pages: &'a [AtomicU64],
+    page_table: Option<&'a PageTable>,
+    /// Writes to code pages this run; invalidated by the caller
+    /// when the run returns, before anything executes again.
+    dirty: DirtyRanges,
+}
+
+impl MemView<'_> {
+    fn slice(&self, addr: u32, len: usize) -> Result<&[u8], MemFault> {
+        let off = addr.checked_sub(self.base).ok_or(MemFault)? as usize;
+        self.bytes.get(off..off + len).ok_or(MemFault)
+    }
+    fn slice_mut(&mut self, addr: u32, len: usize) -> Result<&mut [u8], MemFault> {
+        let off = addr.checked_sub(self.base).ok_or(MemFault)? as usize;
+        let slice = self.bytes.get_mut(off..off + len).ok_or(MemFault)?;
+        if touches_code_page(self.code_pages, self.base, addr, len) {
+            self.dirty.record(addr, len);
+        }
+        Ok(slice)
+    }
+}
+
+/// Host dispatch memory: `SliceMemory` plus the same code-page
+/// write tracking guest stores get, so a service that patches code
+/// (module load, JIT flush helpers, save-state restore) cannot
+/// leave stale compiled blocks behind. Every other operation is
+/// `SliceMemory`'s own, defaults included.
+struct HostMem<'a> {
+    inner: SliceMemory<'a>,
+    base: u32,
+    code_pages: &'a [AtomicU64],
+    dirty: DirtyRanges,
+}
+
+impl<'a> HostMem<'a> {
+    fn new(bytes: &'a mut [u8], base: u32, code_pages: &'a [AtomicU64]) -> Self {
+        Self {
+            inner: SliceMemory(bytes),
+            base,
+            code_pages,
+            dirty: DirtyRanges::default(),
+        }
+    }
+}
+
+impl RuntimeMemory for HostMem<'_> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+    fn read(&self, off: usize, buf: &mut [u8]) {
+        self.inner.read(off, buf);
+    }
+    fn write(&mut self, off: usize, bytes: &[u8]) {
+        self.inner.write(off, bytes);
+        if let Some(addr) = (off as u64)
+            .checked_add(self.base as u64)
+            .and_then(|a| u32::try_from(a).ok())
+            && touches_code_page(self.code_pages, self.base, addr, bytes.len())
+        {
+            self.dirty.record(addr, bytes.len());
+        }
+    }
+    fn borrow(&self, off: usize, len: usize) -> Option<&[u8]> {
+        self.inner.borrow(off, len)
+    }
+    fn stamp_dirty_pages(&self, off: usize, len: usize) {
+        self.inner.stamp_dirty_pages(off, len);
+    }
+}
+
+macro_rules! mem_impl {
+    () => {
+        fn read8(&mut self, a: u32) -> Result<u8, MemFault> {
+            Ok(self.slice(a, 1)?[0])
+        }
+        fn read16(&mut self, a: u32) -> Result<u16, MemFault> {
+            Ok(u16::from_le_bytes(self.slice(a, 2)?.try_into().unwrap()))
+        }
+        fn read32(&mut self, a: u32) -> Result<u32, MemFault> {
+            Ok(u32::from_le_bytes(self.slice(a, 4)?.try_into().unwrap()))
+        }
+        fn read64(&mut self, a: u32) -> Result<u64, MemFault> {
+            Ok(u64::from_le_bytes(self.slice(a, 8)?.try_into().unwrap()))
+        }
+        fn write8(&mut self, a: u32, v: u8) -> Result<(), MemFault> {
+            self.slice_mut(a, 1)?[0] = v;
+            Ok(())
+        }
+        fn write16(&mut self, a: u32, v: u16) -> Result<(), MemFault> {
+            self.slice_mut(a, 2)?.copy_from_slice(&v.to_le_bytes());
+            Ok(())
+        }
+        fn write32(&mut self, a: u32, v: u32) -> Result<(), MemFault> {
+            self.slice_mut(a, 4)?.copy_from_slice(&v.to_le_bytes());
+            Ok(())
+        }
+        fn write64(&mut self, a: u32, v: u64) -> Result<(), MemFault> {
+            self.slice_mut(a, 8)?.copy_from_slice(&v.to_le_bytes());
+            Ok(())
+        }
+        fn read_code32(&mut self, a: u32) -> Option<u32> {
+            if let Some(off) = a.checked_sub(self.base).map(|o| o as usize)
+                && let Some(word) = self.code_pages.get(off / CODE_PAGE_BYTES / 64)
+            {
+                let bit = 1u64 << (off / CODE_PAGE_BYTES % 64);
+                if word.fetch_or(bit, Ordering::Relaxed) & bit == 0
+                    && let Some(table) = self.page_table
+                {
+                    // First fetch from this page: stores to it must
+                    // record dirty ranges, so drop it from the page
+                    // table before any block compiled from it runs.
+                    // Already-compiled blocks reload the entry on
+                    // every access and fall back from here on.
+                    table.unmap(a);
+                }
+            }
+            if a == RETURN_ADDR {
+                return Some(TrapKind::Return.word());
+            }
+            let trap_at = |addr: u32| {
+                if self.externs.contains_key(&addr) {
+                    Some(TrapKind::Extern)
+                } else if self.redirects.contains_key(&addr) {
+                    Some(TrapKind::Redirect)
+                } else {
+                    None
+                }
+            };
+            if let Some(kind) = trap_at(a) {
+                return Some(kind.word());
+            }
+            // A stub at a+2 (2 mod 4): Thumb fetch aligns down to
+            // `a` and decodes the high halfword, so synthesize that
+            // half as a Thumb SVC and keep the real low halfword,
+            // which preceding Thumb code may legitimately execute or
+            // complete a Thumb-32 instruction with. Such a stub is
+            // Thumb-entry only, as on hardware: an ARM branch to it
+            // aligns the PC down to `a` and executes that word, so
+            // ARM callers reach it by `blx`, never by `bl`. The
+            // one casualty is an ARM word or Thumb-32 instruction
+            // overlapping the stub entry, which no legitimate entry
+            // can be. Construction rejects two stubs sharing one
+            // aligned word, so this never fights an exact trap at
+            // `a`. If the preceding halfword is outside guest memory
+            // it reads as a Thumb UDF; only the stub half is real.
+            if a.is_multiple_of(4)
+                && let Some(kind) = trap_at(a.wrapping_add(2))
+            {
+                let low = self.read32(a).unwrap_or(0xDEFE) & 0xFFFF;
+                return Some(low | ((0xDF00 | kind.thumb_imm()) << 16));
+            }
+            self.read32(a).ok()
+        }
+        fn write_exclusive8(&mut self, a: u32, v: u8, e: u8) -> Result<bool, MemFault> {
+            if self.read8(a)? == e {
+                self.write8(a, v)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+        fn write_exclusive16(&mut self, a: u32, v: u16, e: u16) -> Result<bool, MemFault> {
+            if self.read16(a)? == e {
+                self.write16(a, v)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+        fn write_exclusive32(&mut self, a: u32, v: u32, e: u32) -> Result<bool, MemFault> {
+            if self.read32(a)? == e {
+                self.write32(a, v)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+        fn write_exclusive64(&mut self, a: u32, v: u64, e: u64) -> Result<bool, MemFault> {
+            if self.read64(a)? == e {
+                self.write64(a, v)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+    };
+}
+
+impl GuestMemory for MemView<'_> {
+    mem_impl!();
+}
+
+/// The Dynarmic implementation of the scheduler engine seam.
+/// Cloning shares the same guest memory, host and thread handles,
+/// so a front-end can keep a handle for memory access and host
+/// queries while the scheduler owns another clone.
+pub struct DynarmicEngine<H> {
+    shared: Arc<Shared<H>>,
+}
+
+impl<H> Clone for DynarmicEngine<H> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+impl<H> DynarmicEngine<H> {
+    /// The shared host, for a scheduler/front-end that owns the run.
+    pub fn host_handle(&self) -> Arc<Mutex<H>> {
+        self.shared.host.clone()
+    }
+
+    /// `(guest base, bytes)` of the shared guest memory.
+    pub fn guest_region(&self) -> (u32, usize) {
+        (self.shared.base, self.shared.mem_len)
+    }
+
+    fn offset(&self, addr: u32, len: usize) -> Option<usize> {
+        let off = addr.checked_sub(self.shared.base)? as usize;
+        (off.checked_add(len)? <= self.shared.mem_len).then_some(off)
+    }
+
+    /// Read `len` bytes of guest memory at `addr`. Returns an empty
+    /// vec if the range is out of bounds.
+    pub fn read_guest(&self, addr: u32, len: usize) -> Vec<u8> {
+        let Some(off) = self.offset(addr, len) else {
+            return Vec::new();
+        };
+        let mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
+        mem.get(off..off + len)
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default()
+    }
+
+    /// Bulk-read guest memory into `buf`; false (leaving `buf`
+    /// untouched) if the range is out of bounds.
+    pub fn read_guest_into(&self, addr: u32, buf: &mut [u8]) -> bool {
+        let Some(off) = self.offset(addr, buf.len()) else {
+            return false;
+        };
+        let mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
+        match mem.get(off..off + buf.len()) {
+            Some(src) => {
+                buf.copy_from_slice(src);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Write guest memory at `addr`; out-of-range writes are
+    /// dropped. Compiled code covering the range is invalidated.
+    pub fn write_guest(&self, addr: u32, bytes: &[u8]) {
+        let Some(off) = self.offset(addr, bytes.len()) else {
+            return;
+        };
+        {
+            let mut mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(dst) = mem.get_mut(off..off + bytes.len()) {
+                dst.copy_from_slice(bytes);
+            } else {
+                return;
+            }
+        }
+        self.shared.invalidate_range(addr, bytes.len());
+    }
+
+    /// Guest word at `addr`, or `None` when out of bounds or guest
+    /// memory is currently locked by a running resume. Never
+    /// blocks, so a watchdog on another host thread can sample
+    /// guest state while a thread is stalled inside `resume`.
+    pub fn try_read_word(&self, addr: u32) -> Option<u32> {
+        let mem = match self.shared.mem.try_lock() {
+            Ok(mem) => mem,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let off = addr.checked_sub(self.shared.base)? as usize;
+        let bytes: [u8; 4] = mem.get(off..off.checked_add(4)?)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    }
+}
+
+impl<H: ImportDispatch> DynarmicEngine<H> {
+    /// Stand up shared guest memory seeded with `code` at `base`.
+    /// `externs` maps import stub address to dense import index;
+    /// `redirects` maps stub address to `(guest target, thumb)`.
+    /// Stubs trap on fetch (see the module docs); guest memory is
+    /// never patched, so a stub need not lie inside guest memory
+    /// and the bytes at and after it stay the image's own. A stub
+    /// or target address may carry the Thumb bit; it is normalized
+    /// away (for a target it also sets `thumb`). Identical
+    /// duplicate externs/redirects are deduplicated; conflicting
+    /// ones are rejected: same stub with a different index/target,
+    /// a stub that is both extern and redirect, two stubs sharing
+    /// one aligned word (2 bytes apart, where no single fetch word
+    /// can trap both in both modes), or a stub inside the return
+    /// sentinel's word. Import indices have no width limit.
+    /// `thumb_entries` says every thread entry (spawn, main, entry
+    /// sequence) starts in Thumb state even when its address is even:
+    /// the retail linker and host strip the Thumb bit from entry
+    /// addresses, so the bit cannot be recovered from the address.
+    /// Guest-call and EXIT-handler entries keep their own Thumb bit
+    /// either way. `host` is the same shared host the scheduler
+    /// holds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        code: &[u8],
+        base: u32,
+        mem_bytes: u32,
+        externs: &[(u32, u32)],
+        redirects: &[(u32, u32, bool)],
+        thumb_entries: bool,
+        host: Arc<Mutex<H>>,
+        quantum_ticks: u64,
+        code_cache_size: usize,
+        max_threads: usize,
+    ) -> Option<Self> {
+        if (mem_bytes as usize) < code.len() || quantum_ticks == 0 {
+            return None;
+        }
+        // Reject ambiguous traps before standing anything up.
+        let mut extern_map: HashMap<u32, u32> = HashMap::new();
+        for &(addr, index) in externs {
+            let addr = addr & !1;
+            match extern_map.get(&addr) {
+                Some(&existing) if existing != index => return None,
+                Some(_) => {}
+                None => {
+                    extern_map.insert(addr, index);
+                }
+            }
+        }
+        let mut redirect_map: HashMap<u32, (u32, bool)> = HashMap::new();
+        for &(addr, target, thumb) in redirects {
+            let addr = addr & !1;
+            let target = (target & !1, thumb || target & 1 != 0);
+            match redirect_map.get(&addr) {
+                Some(&existing) if existing != target => return None,
+                Some(_) => {}
+                None => {
+                    redirect_map.insert(addr, target);
+                }
+            }
+        }
+        // One trap per aligned word, and none in the return
+        // sentinel's word: a fetch word can carry only one stub's
+        // dual-mode SVC (see `read_code32`).
+        let mut trap_words: HashMap<u32, u32> = HashMap::new();
+        for &stub in extern_map.keys().chain(redirect_map.keys()) {
+            if stub & !3 == RETURN_ADDR {
+                return None;
+            }
+            match trap_words.get(&(stub & !3)) {
+                Some(&existing) if existing != stub => return None,
+                Some(_) => return None, // extern and redirect share a stub
+                None => {
+                    trap_words.insert(stub & !3, stub);
+                }
+            }
+        }
+        let monitor = Monitor::new(max_threads)?;
+        let mut mem = vec![0u8; mem_bytes as usize];
+        mem[..code.len()].copy_from_slice(code);
+        let code_page_words = mem.len().div_ceil(CODE_PAGE_BYTES).div_ceil(64);
+        // Page table over whole guest pages only: a partial last
+        // page stays null so accesses past the region fault in the
+        // callbacks instead of touching host heap, and pages past
+        // the 32-bit wrap are never mapped. `mem` is never resized
+        // after this, so the mapped pointers stay valid for the
+        // engine's lifetime; backends hold an `Arc` clone of the
+        // table and are dropped before the region.
+        let page_table = if (base as usize).is_multiple_of(PAGE_TABLE_PAGE_BYTES) {
+            let table = PageTable::new();
+            let whole_pages = (mem.len() / PAGE_TABLE_PAGE_BYTES)
+                .min(((1u64 << 32) - base as u64) as usize / PAGE_TABLE_PAGE_BYTES);
+            let mem_ptr = mem.as_mut_ptr();
+            for page in 0..whole_pages {
+                let guest = base + (page * PAGE_TABLE_PAGE_BYTES) as u32;
+                // SAFETY: page is a whole page inside `mem`, which
+                // outlives every backend (see above).
+                unsafe {
+                    table.map(guest, mem_ptr.add(page * PAGE_TABLE_PAGE_BYTES));
+                }
+            }
+            Some(table)
+        } else {
+            None
+        };
+        Some(Self {
+            shared: Arc::new(Shared {
+                host,
+                mem_len: mem.len(),
+                code_pages: (0..code_page_words).map(|_| AtomicU64::new(0)).collect(),
+                page_table,
+                mem: Mutex::new(mem),
+                base,
+                externs: extern_map,
+                redirects: redirect_map,
+                thumb_entries,
+                handles: Mutex::new(Vec::new()),
+                monitor,
+                quantum_ticks,
+                code_cache_size,
+                spawn_count: AtomicU64::new(0),
+                import_count: AtomicU64::new(0),
+                first_run_logged: AtomicBool::new(false),
+                first_exit_logged: AtomicBool::new(false),
+            }),
+        })
+    }
+
+    /// Convenience constructor with default quantum and code cache.
+    /// Entries keep their own Thumb bit (`thumb_entries` is false).
+    pub fn with_defaults(
+        code: &[u8],
+        base: u32,
+        mem_bytes: u32,
+        externs: &[(u32, u32)],
+        redirects: &[(u32, u32, bool)],
+        host: Arc<Mutex<H>>,
+    ) -> Option<Self> {
+        Self::new(
+            code,
+            base,
+            mem_bytes,
+            externs,
+            redirects,
+            false,
+            host,
+            DEFAULT_QUANTUM_TICKS,
+            DEFAULT_CODE_CACHE,
+            256,
+        )
+    }
+
+    /// Spawn the main thread at `entry` (Thumb bit preserved, or
+    /// forced Thumb by `thumb_entries`).
+    pub fn spawn_main(
+        &self,
+        entry: u32,
+        stack_top: u32,
+        thid: i32,
+        priority: i32,
+    ) -> Option<DynarmicThread<H>> {
+        self.spawn_seq(&[entry], [0; 4], stack_top, thid, priority)
+    }
+
+    /// Spawn the main thread running `entries` in sequence on one
+    /// thread: every `module_start` in load order, then the eboot
+    /// entry last. TLS is allocated and seeded once, before the
+    /// first entry. Only the last entry receives `args` in r0..r3;
+    /// earlier entries start with r0..r3 zeroed, as a loader calls
+    /// `module_start(0, NULL)`. Each entry starts on a fresh stack
+    /// (`stack_top`) but otherwise preserves the register file, VFP
+    /// state and thread pointers the previous entry left. The host
+    /// is told `thread_entry_starting(thid, false)` for each
+    /// intermediate entry and `true` for the last, so EXIT event
+    /// handlers are owed only when the last entry ends. An
+    /// intermediate entry that returns, or ends itself with
+    /// `SvcOutcome::ThreadExit`, advances to the next entry;
+    /// `Halt`/`Fatal` finish the thread. Empty `entries` is
+    /// rejected.
+    pub fn spawn_main_seq(
+        &self,
+        entries: &[u32],
+        args: [u32; 4],
+        stack_top: u32,
+        thid: i32,
+        priority: i32,
+    ) -> Option<DynarmicThread<H>> {
+        self.spawn_seq(entries, args, stack_top, thid, priority)
+    }
+
+    fn spawn_seq(
+        &self,
+        entries: &[u32],
+        args: [u32; 4],
+        stack_top: u32,
+        thid: i32,
+        priority: i32,
+    ) -> Option<DynarmicThread<H>> {
+        let (&first, rest) = entries.split_first()?;
+        let last = rest.is_empty();
+        let mut backend = DynarmicBackend::new(
+            &self.shared.monitor,
+            self.shared.code_cache_size,
+            self.shared.page_table.clone(),
+        )?;
+        let mut state = CpuState::default();
+        state.regs[..4].copy_from_slice(if last { &args } else { &[0; 4] });
+        state.regs[13] = stack_top;
+        state.regs[14] = RETURN_ADDR; // dual-mode trap: any return form lands here
+        state.regs[15] = first & !1;
+        if self.shared.thumb_entries || first & 1 != 0 {
+            state.cpsr |= 1 << 5;
+        }
+        // Reset before asking the host for TLS: that call marks the
+        // block seeded on first handout, so failing construction
+        // after it would leave a fallback engine an unseeded block.
+        // TPIDRURO is filled in below; `run` syncs state to the JIT.
+        if !backend.reset(state) {
+            return None;
+        }
+        // TLS: host allocates the block once for the whole sequence
+        // and may hand back an init image to copy into its head.
+        let (tls_base, init_src, init_len) = {
+            let mut host = self.shared.host.lock().unwrap_or_else(|e| e.into_inner());
+            host.set_current_thread(thid);
+            host.thread_tls_base(thid)
+        };
+        // One thread pointer behind both CP15 spellings (see the
+        // shim): seed both state fields so no path can observe a
+        // split register.
+        backend.state_mut().tpidruro = tls_base;
+        backend.state_mut().tpidrurw = tls_base;
+        if init_len > 0 && tls_base != 0 {
+            let mut mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
+            let base = self.shared.base;
+            let src = init_src.wrapping_sub(base) as usize;
+            let dst = tls_base.wrapping_sub(base) as usize;
+            let len = init_len as usize;
+            if src.checked_add(len).is_some_and(|end| end <= mem.len())
+                && dst.checked_add(len).is_some_and(|end| end <= mem.len())
+            {
+                mem.copy_within(src..src + len, dst);
+                drop(mem);
+                // Host write like any other: no thread may keep
+                // compiled blocks over the copied bytes.
+                self.shared.invalidate_range(tls_base, len);
+            }
+        }
+        {
+            let mut handles = self
+                .shared
+                .handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            handles.retain(|h| h.is_alive());
+            handles.push(backend.handle());
+        }
+        {
+            let mut host = self.shared.host.lock().unwrap_or_else(|e| e.into_inner());
+            host.set_current_thread(thid);
+            host.thread_entry_starting(thid, last);
+        }
+        let spawns = self.shared.spawn_count.fetch_add(1, Ordering::Relaxed) + 1;
+        if spawns <= BREADCRUMB_LIMIT || (spawns <= 1024 && spawns.is_power_of_two()) {
+            tracing::info!(
+                target: "vitars::status",
+                "dynarmic: guest thread spawn #{spawns} thid={thid} entry={first:#x} entries={} sp={stack_top:#x}",
+                entries.len()
+            );
+        }
+        Some(DynarmicThread {
+            backend: Some(backend),
+            shared: self.shared.clone(),
+            thid,
+            priority,
+            frames: Vec::new(),
+            finished: false,
+            pending_resume_code: false,
+            return_code: None,
+            // Remaining entries, reversed so `pop` takes the next.
+            pending_entries: rest.iter().rev().copied().collect(),
+            seq_args: args,
+            stack_top,
+            seeded_tp: tls_base,
+            tp_change_logged: false,
+            last_import: None,
+        })
+    }
+}
+
+impl<H: ImportDispatch> GuestEngine for DynarmicEngine<H> {
+    type Thread = DynarmicThread<H>;
+
+    fn spawn(&mut self, reentry: &Reentry) -> Result<DynarmicThread<H>, ()> {
+        self.spawn_seq(
+            &[reentry.entry],
+            [reentry.arg_len, reentry.arg_ptr, reentry.r2, reentry.r3],
+            reentry.stack_top,
+            reentry.thid,
+            reentry.priority,
+        )
+        .ok_or(())
+    }
+
+    fn write_mem(&mut self, addr: u32, bytes: &[u8]) {
+        self.write_guest(addr, bytes);
+    }
+
+    fn read_mem(&self, addr: u32, out: &mut [u8]) -> bool {
+        self.read_guest_into(addr, out)
+    }
+    // mirror_base stays None: inline imports are a transpiler
+    // emission; Dynarmic executes the real stubs.
+}
+
+/// One guest thread on Dynarmic. A CallGuest frame stack replaces
+/// the Wasm fiber stack: each nested guest call saves the full CPU
+/// state and re-dispatches its import on return.
+pub struct DynarmicThread<H> {
+    backend: Option<DynarmicBackend>,
+    shared: Arc<Shared<H>>,
+    thid: i32,
+    priority: i32,
+    frames: Vec<CallFrame>,
+    finished: bool,
+    pending_resume_code: bool,
+    return_code: Option<u32>,
+    /// Entry-sequence entries not yet started, reversed so `pop`
+    /// takes the next. Empty outside a sequence's intermediate
+    /// entries (and for ordinary spawned threads).
+    pending_entries: Vec<u32>,
+    /// Launch arguments, handed to the sequence's last entry only.
+    seq_args: [u32; 4],
+    /// Fresh stack top each sequence entry (and EXIT handler)
+    /// starts from.
+    stack_top: u32,
+    /// Thread pointer the host seeded at spawn. A guest write to
+    /// TPIDRURW/TPIDRURO moves it; the first move is logged once so
+    /// a run shows whether the title manages its own TLS pointer.
+    seeded_tp: u32,
+    tp_change_logged: bool,
+    /// Last import dispatched on this thread, `(index, lr)`, named
+    /// in a fault report so the death can be tied to a service.
+    last_import: Option<(u32, u32)>,
+}
+
+struct CallFrame {
+    saved: CpuState,
+    /// Import to re-dispatch, or `None` for EXIT handlers. An
+    /// option, not a sentinel index, so every u32 import index is
+    /// a real one.
+    redispatch: Option<u32>,
+    /// Seeded state for EXIT handler frames.
+    entry_state: Option<CpuState>,
+}
+
+impl<H> ThreadHandle for DynarmicThread<H> {
+    fn thid(&self) -> i32 {
+        self.thid
+    }
+    fn priority(&self) -> i32 {
+        self.priority
+    }
+    fn release(&mut self) {
+        self.backend = None;
+        self.frames.clear();
+        self.pending_entries.clear();
+    }
+    fn fuel_used(&mut self) -> Option<u64> {
+        self.backend.as_ref().map(|b| b.ticks_used_total())
+    }
+    fn arm_retired(&mut self) -> Option<u64> {
+        self.backend.as_ref().map(|b| b.ticks_used_total())
+    }
+}
+
+impl<H: ImportDispatch> DynarmicThread<H> {
+    /// Handle to halt/invalidate this thread from another host
+    /// thread while it runs.
+    pub fn halt_handle(&self) -> Option<JitHandle> {
+        self.backend.as_ref().map(|b| b.handle())
+    }
+
+    fn dispatch_import(
+        &mut self,
+        index: u32,
+        mem_bytes: &mut [u8],
+    ) -> Result<SvcOutcome, FiberEnd> {
+        let backend = self.backend.as_mut().expect("backend present");
+        let mut regs = backend.state().regs;
+        self.last_import = Some((index, regs[14]));
+        let tp = backend.state().tpidruro;
+        if tp != self.seeded_tp && !self.tp_change_logged {
+            self.tp_change_logged = true;
+            tracing::info!(
+                target: "vitars::status",
+                "dynarmic: guest moved thread pointer thid={} {:#x} -> {:#x} pc={:#x} lr={:#x}",
+                self.thid,
+                self.seeded_tp,
+                tp,
+                regs[15],
+                regs[14]
+            );
+        }
+        // Before dispatch, so the breadcrumb survives a death inside
+        // the host call. The seam carries only the dense index; the
+        // import name lives in the host's dispatch table.
+        let imports = self.shared.import_count.fetch_add(1, Ordering::Relaxed) + 1;
+        if imports <= BREADCRUMB_LIMIT || (imports <= 65_536 && imports.is_multiple_of(4096)) {
+            tracing::info!(
+                target: "vitars::status",
+                "dynarmic: import dispatch #{imports} index={index} thid={} pc={:#x} lr={:#x} r0={:#x}",
+                self.thid,
+                regs[15],
+                regs[14],
+                regs[0]
+            );
+        }
+        let mut vfp = [0u32; 16];
+        vfp.copy_from_slice(&backend.state().ext_regs[..16]);
+        let outcome = {
+            let mut host = self.shared.host.lock().unwrap_or_else(|e| e.into_inner());
+            host.set_current_thread(self.thid);
+            let mut slice = HostMem::new(mem_bytes, self.shared.base, &self.shared.code_pages);
+            let outcome = host.dispatch(index, &mut regs, &mut vfp, &mut slice, self.shared.base);
+            // Before the guest runs again: blocks covering anything
+            // the service wrote into a code page are stale.
+            self.shared.invalidate_dirty(slice.dirty);
+            outcome
+        };
+        let state = backend.state_mut();
+        state.regs = regs;
+        state.ext_regs[..16].copy_from_slice(&vfp);
+        Ok(outcome)
+    }
+
+    /// Start the next entry-sequence entry, if any remains.
+    /// Preserves the full CPU state the previous entry left
+    /// (registers, VFP/NEON, FPSCR, thread pointers) apart from
+    /// r0..r3 (launch args on the last entry, zeroed before it),
+    /// the fresh stack, the return sentinel in lr, pc and the
+    /// Thumb bit. Returns false when the sequence is exhausted.
+    fn advance_seq(&mut self) -> bool {
+        let Some(entry) = self.pending_entries.pop() else {
+            return false;
+        };
+        let last = self.pending_entries.is_empty();
+        {
+            let mut host = self.shared.host.lock().unwrap_or_else(|e| e.into_inner());
+            host.set_current_thread(self.thid);
+            host.thread_entry_starting(self.thid, last);
+        }
+        let thumb = self.shared.thumb_entries || entry & 1 != 0;
+        let args = if last { self.seq_args } else { [0; 4] };
+        let state = self.backend.as_mut().expect("backend present").state_mut();
+        state.regs[..4].copy_from_slice(&args);
+        state.regs[13] = self.stack_top;
+        state.regs[14] = RETURN_ADDR;
+        state.regs[15] = entry & !1;
+        state.cpsr &= !CPSR_IT_MASK;
+        if thumb {
+            state.cpsr |= 1 << 5;
+        } else {
+            state.cpsr &= !(1 << 5);
+        }
+        self.pending_resume_code = false;
+        true
+    }
+
+    /// Classify an SVC exit as one of the synthesized traps.
+    /// Dynarmic reports the PC past the SVC (stub+2 in Thumb,
+    /// stub+4 in ARM) and the CPSR Thumb bit as executed, so the
+    /// stub is recovered from the PC and the immediate only has to
+    /// agree on the trap kind. A genuine guest SVC, or a marker
+    /// immediate at an address that is not that kind of stub, is
+    /// not a trap and falls through to the error exit.
+    fn svc_trap(&self, imm: u32) -> Option<(TrapKind, u32)> {
+        let state = self.backend.as_ref().expect("backend present").state();
+        let thumb = state.thumb();
+        let stub = state.pc().wrapping_sub(if thumb { 2 } else { 4 });
+        let kind = TrapKind::from_imm(imm, thumb)?;
+        let known = match kind {
+            TrapKind::Return => stub == RETURN_ADDR,
+            TrapKind::Extern => self.shared.externs.contains_key(&stub),
+            TrapKind::Redirect => self.shared.redirects.contains_key(&stub),
+        };
+        known.then_some((kind, stub))
+    }
+
+    fn return_to_caller(&mut self) {
+        let state = self.backend.as_mut().expect("backend present").state_mut();
+        let lr = state.regs[14];
+        state.regs[15] = lr & !1;
+        if lr & 1 != 0 {
+            state.cpsr |= 1 << 5;
+        } else {
+            state.cpsr &= !(1 << 5);
+        }
+    }
+}
+
+impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
+    fn resume(&mut self) -> ThreadStep {
+        if self.finished || self.backend.is_none() {
+            return ThreadStep::Finished(FiberEnd::Returned(0));
+        }
+        // Context switch: drop any load-exclusive record, exactly
+        // as the old engine's per-resume monitor clear. Exits inside
+        // the resume (imports, guest calls, hints that continue) do
+        // not clear it; only the scheduler boundary does.
+        self.backend
+            .as_mut()
+            .expect("backend present")
+            .clear_exclusive();
+        let shared = self.shared.clone();
+        let mut mem_guard = shared.mem.lock().unwrap_or_else(|e| e.into_inner());
+        if self.pending_resume_code {
+            self.pending_resume_code = false;
+            let code = {
+                let mut host = shared.host.lock().unwrap_or_else(|e| e.into_inner());
+                host.set_current_thread(self.thid);
+                host.take_resume_code(self.thid)
+            };
+            if let Some(code) = code {
+                self.backend
+                    .as_mut()
+                    .expect("backend present")
+                    .state_mut()
+                    .regs[0] = code;
+            }
+        }
+        // The quantum spans the whole resume: host-call, hint and ISB
+        // exits do not refill it, so a spinning guest still preempts.
+        let start_ticks = self
+            .backend
+            .as_ref()
+            .expect("backend present")
+            .ticks_used_total();
+        // Consecutive cache-invalidation exits that retired no
+        // ticks (an external writer invalidating in a flood): cap
+        // them so the resume still suspends and the scheduler, not
+        // the invalidator, decides what runs next.
+        let mut stalled_invalidations = 0u32;
+        let mut last_ticks = start_ticks;
+        loop {
+            let used = self
+                .backend
+                .as_ref()
+                .expect("backend present")
+                .ticks_used_total()
+                .saturating_sub(start_ticks);
+            if used >= shared.quantum_ticks {
+                return ThreadStep::Suspended(Stop::Quantum);
+            }
+            let budget = shared.quantum_ticks - used;
+            if !shared.first_run_logged.load(Ordering::Relaxed)
+                && !shared.first_run_logged.swap(true, Ordering::Relaxed)
+            {
+                let state = self.backend.as_ref().expect("backend present").state();
+                tracing::info!(
+                    target: "vitars::status",
+                    "dynarmic: first run entry thid={} pc={:#x} thumb={} sp={:#x} lr={:#x} budget={budget}",
+                    self.thid,
+                    state.pc(),
+                    state.thumb(),
+                    state.regs[13],
+                    state.regs[14]
+                );
+            }
+            let exit = {
+                let mut view = MemView {
+                    bytes: &mut mem_guard,
+                    base: shared.base,
+                    externs: &shared.externs,
+                    redirects: &shared.redirects,
+                    code_pages: &shared.code_pages,
+                    page_table: shared.page_table.as_deref(),
+                    dirty: DirtyRanges::default(),
+                };
+                let exit = self
+                    .backend
+                    .as_mut()
+                    .expect("backend present")
+                    .run(&mut view, budget);
+                // Guest stores into code pages this run: drop the
+                // stale blocks on every thread before the exit is
+                // handled and anything executes again.
+                shared.invalidate_dirty(view.dirty);
+                exit
+            };
+            if !shared.first_exit_logged.load(Ordering::Relaxed)
+                && !shared.first_exit_logged.swap(true, Ordering::Relaxed)
+            {
+                let backend = self.backend.as_ref().expect("backend present");
+                tracing::info!(
+                    target: "vitars::status",
+                    "dynarmic: first exit {exit:?} thid={} pc={:#x} ticks={}",
+                    self.thid,
+                    backend.state().pc(),
+                    backend.ticks_used_total()
+                );
+            }
+            match exit {
+                Exit::Quantum => {
+                    return ThreadStep::Suspended(Stop::Quantum);
+                }
+                Exit::CacheInvalidation => {
+                    // An external invalidation interrupted the run;
+                    // Dynarmic has already performed it. Continue
+                    // inside the resume (the quantum still bounds
+                    // it) unless invalidations arrive with no guest
+                    // progress between them.
+                    let ticks = self
+                        .backend
+                        .as_ref()
+                        .expect("backend present")
+                        .ticks_used_total();
+                    if ticks == last_ticks {
+                        stalled_invalidations += 1;
+                        if stalled_invalidations > 64 {
+                            return ThreadStep::Suspended(Stop::Quantum);
+                        }
+                    } else {
+                        stalled_invalidations = 0;
+                        last_ticks = ticks;
+                    }
+                }
+                Exit::CacheMaintenance { addr } => {
+                    // CP15 I-cache maintenance: broadcast, like
+                    // hardware inner-shareable maintenance, then
+                    // keep running inside this resume.
+                    match addr {
+                        Some(addr) => {
+                            shared.invalidate_range(addr & !31, 32);
+                        }
+                        None => shared.clear_all_caches(),
+                    }
+                }
+                Exit::Hint(HintKind::Preload) => continue,
+                Exit::Hint(HintKind::Yield)
+                | Exit::Hint(HintKind::WaitForInterrupt)
+                | Exit::Hint(HintKind::WaitForEvent) => {
+                    return ThreadStep::Suspended(Stop::Quantum);
+                }
+                Exit::Hint(_) => continue,
+                Exit::InstructionBarrier => {
+                    shared.clear_all_caches();
+                }
+                Exit::External => {
+                    self.backend
+                        .as_mut()
+                        .expect("backend present")
+                        .clear_external_halt();
+                    return ThreadStep::Suspended(Stop::Quantum);
+                }
+                Exit::Svc { imm } if matches!(self.svc_trap(imm), Some((TrapKind::Return, _))) => {
+                    let r0 = self.backend.as_ref().expect("backend present").state().regs[0];
+                    let r1 = self.backend.as_ref().expect("backend present").state().regs[1];
+                    if let Some(frame) = self.frames.pop() {
+                        if frame.redispatch.is_none() {
+                            // EXIT handler finished; restore and either
+                            // run the next handler frame or finish.
+                            *self.backend.as_mut().expect("backend present").state_mut() =
+                                frame.saved;
+                            if self.frames.is_empty() {
+                                self.finished = true;
+                                return ThreadStep::Finished(FiberEnd::Returned(
+                                    self.return_code.unwrap_or(r0),
+                                ));
+                            }
+                            if let Some(next) =
+                                self.frames.last().and_then(|f| f.entry_state.clone())
+                            {
+                                *self.backend.as_mut().expect("backend present").state_mut() = next;
+                            }
+                            continue;
+                        }
+                        // Guest call returned: restore caller state,
+                        // report, re-dispatch the same import.
+                        *self.backend.as_mut().expect("backend present").state_mut() = frame.saved;
+                        {
+                            let mut host =
+                                self.shared.host.lock().unwrap_or_else(|e| e.into_inner());
+                            let slice = SliceMemory(&mut mem_guard);
+                            host.guest_call_returned(self.thid, r0, r1, &slice, self.shared.base);
+                        }
+                        match self.handle_outcome(
+                            frame.redispatch.expect("guest-call frame"),
+                            &mut mem_guard,
+                        ) {
+                            Ok(Some(step)) => return step,
+                            Ok(None) => continue,
+                            Err(end) => return ThreadStep::Finished(end),
+                        }
+                    }
+                    // An intermediate sequence entry returned: advance
+                    // to the next entry, preserving the register
+                    // file, VFP state and thread pointers. EXIT
+                    // handlers are owed only after the last entry.
+                    if self.advance_seq() {
+                        continue;
+                    }
+                    // Last (or only) entry returned: run EXIT event
+                    // handlers first.
+                    let handlers = {
+                        let mut host = self.shared.host.lock().unwrap_or_else(|e| e.into_inner());
+                        host.thread_return_calls(self.thid, r0)
+                    };
+                    if handlers.is_empty() {
+                        self.finished = true;
+                        return ThreadStep::Finished(FiberEnd::Returned(r0));
+                    }
+                    self.return_code = Some(r0);
+                    let saved = self
+                        .backend
+                        .as_ref()
+                        .expect("backend present")
+                        .state()
+                        .clone();
+                    for call in handlers.into_iter().rev() {
+                        let mut regs = saved.regs;
+                        regs[13] = self.stack_top;
+                        {
+                            let mut slice = HostMem::new(
+                                &mut mem_guard,
+                                self.shared.base,
+                                &self.shared.code_pages,
+                            );
+                            call.seed(&mut regs, &mut slice, self.shared.base);
+                            self.shared.invalidate_dirty(slice.dirty);
+                        }
+                        regs[14] = RETURN_ADDR;
+                        regs[15] = call.entry & !1;
+                        let mut entry_state = saved.clone();
+                        entry_state.regs = regs;
+                        entry_state.cpsr &= !CPSR_IT_MASK;
+                        if call.entry & 1 != 0 {
+                            entry_state.cpsr |= 1 << 5;
+                        } else {
+                            entry_state.cpsr &= !(1 << 5);
+                        }
+                        *self.backend.as_mut().expect("backend present").state_mut() =
+                            entry_state.clone();
+                        self.frames.push(CallFrame {
+                            saved: saved.clone(),
+                            redispatch: None,
+                            entry_state: Some(entry_state),
+                        });
+                    }
+                    continue;
+                }
+                Exit::Svc { imm } if matches!(self.svc_trap(imm), Some((TrapKind::Extern, _))) => {
+                    let (_, stub) = self.svc_trap(imm).expect("guard classified");
+                    let index = shared.externs[&stub];
+                    match self.handle_outcome(index, &mut mem_guard) {
+                        Ok(Some(step)) => return step,
+                        Ok(None) => continue,
+                        Err(end) => return ThreadStep::Finished(end),
+                    }
+                }
+                Exit::Svc { imm }
+                    if matches!(self.svc_trap(imm), Some((TrapKind::Redirect, _))) =>
+                {
+                    // Jump to the target as a plain branch would:
+                    // pc and the Thumb bit change, IT predication
+                    // does not leak into the callee, and every other
+                    // register (lr, r12, arguments, flags) is the
+                    // caller's own. The target may itself be a stub;
+                    // the next run traps again. Quantum accounting
+                    // spans the jump, so a redirect cycle preempts.
+                    let (_, stub) = self.svc_trap(imm).expect("guard classified");
+                    let (target, thumb) = shared.redirects[&stub];
+                    let state = self.backend.as_mut().expect("backend present").state_mut();
+                    state.regs[15] = target;
+                    state.cpsr &= !CPSR_IT_MASK;
+                    if thumb {
+                        state.cpsr |= 1 << 5;
+                    } else {
+                        state.cpsr &= !(1 << 5);
+                    }
+                    continue;
+                }
+                other => {
+                    self.finished = true;
+                    let backend = self.backend.as_ref().expect("backend present");
+                    let state = backend.state();
+                    let regs = state
+                        .regs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| format!("r{i}={v:#x}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let last_import = match self.last_import {
+                        Some((index, lr)) => format!("last_import={index}@{lr:#x}"),
+                        None => "last_import=none".to_string(),
+                    };
+                    return ThreadStep::Finished(FiberEnd::Error(format!(
+                        "dynarmic exit {other:?} at pc {:#x} thumb={} cpsr={:#x} fpscr={:#x} tp={:#x} ticks={} {last_import} {regs}",
+                        state.pc(),
+                        state.thumb(),
+                        state.cpsr,
+                        state.fpscr,
+                        state.tpidruro,
+                        backend.ticks_used_total()
+                    )));
+                }
+            }
+        }
+    }
+}
+
+impl<H: ImportDispatch> DynarmicThread<H> {
+    /// Dispatch one import and translate its outcome. `Ok(None)`
+    /// keeps running inside this resume; `Ok(Some(step))` suspends.
+    fn handle_outcome(
+        &mut self,
+        index: u32,
+        mem_bytes: &mut [u8],
+    ) -> Result<Option<ThreadStep>, FiberEnd> {
+        let outcome = self.dispatch_import(index, mem_bytes)?;
+        match outcome {
+            SvcOutcome::Continue => {
+                self.return_to_caller();
+                Ok(None)
+            }
+            SvcOutcome::Flip => {
+                self.return_to_caller();
+                Ok(Some(ThreadStep::Suspended(Stop::Flip)))
+            }
+            SvcOutcome::Block => {
+                self.pending_resume_code = true;
+                self.return_to_caller();
+                Ok(Some(ThreadStep::Suspended(Stop::Blocked)))
+            }
+            SvcOutcome::Reschedule => {
+                self.return_to_caller();
+                Ok(Some(ThreadStep::Suspended(Stop::Quantum)))
+            }
+            SvcOutcome::Halt => {
+                self.finished = true;
+                let r0 = self.backend.as_ref().expect("backend present").state().regs[0];
+                Err(FiberEnd::ProcessHalt(r0))
+            }
+            SvcOutcome::ThreadExit => {
+                let r0 = self.backend.as_ref().expect("backend present").state().regs[0];
+                if self.frames.iter().any(|f| f.redispatch.is_none()) {
+                    // An EXIT handler exited the thread itself: it
+                    // ends with the code the entry returned, and any
+                    // remaining handlers are skipped.
+                    self.finished = true;
+                    return Err(FiberEnd::ThreadExit(self.return_code.unwrap_or(r0)));
+                }
+                if !self.pending_entries.is_empty() {
+                    // An intermediate sequence entry ended itself
+                    // (a library `module_start` calling
+                    // sceKernelExitThread): that ends the entry, not
+                    // the thread. Any guest-call frames unwind with
+                    // it, exactly as the fiber stack would.
+                    self.frames.clear();
+                    self.advance_seq();
+                    return Ok(None);
+                }
+                self.finished = true;
+                Err(FiberEnd::ThreadExit(r0))
+            }
+            SvcOutcome::Fatal(msg) => {
+                self.finished = true;
+                Err(FiberEnd::Error(msg))
+            }
+            SvcOutcome::CallGuest => {
+                let call = {
+                    let mut host = self.shared.host.lock().unwrap_or_else(|e| e.into_inner());
+                    host.take_guest_call(self.thid)
+                };
+                let Some(call) = call else {
+                    self.finished = true;
+                    return Err(FiberEnd::Error(
+                        "CallGuest outcome with no guest call queued".into(),
+                    ));
+                };
+                let backend = self.backend.as_mut().expect("backend present");
+                let saved = backend.state().clone();
+                let mut regs = saved.regs;
+                {
+                    let mut slice =
+                        HostMem::new(mem_bytes, self.shared.base, &self.shared.code_pages);
+                    call.seed(&mut regs, &mut slice, self.shared.base);
+                    self.shared.invalidate_dirty(slice.dirty);
+                }
+                regs[14] = RETURN_ADDR;
+                regs[15] = call.entry & !1;
+                let state = backend.state_mut();
+                state.regs = regs;
+                state.cpsr &= !CPSR_IT_MASK;
+                if call.entry & 1 != 0 {
+                    state.cpsr |= 1 << 5;
+                } else {
+                    state.cpsr &= !(1 << 5);
+                }
+                self.frames.push(CallFrame {
+                    saved,
+                    redispatch: Some(index),
+                    entry_state: None,
+                });
+                Ok(None)
+            }
+        }
+    }
+}
+
+// RuntimeMemory is used through SliceMemory; keep the trait in
+// scope for dispatch signatures.
+#[allow(dead_code)]
+fn _runtime_memory(_: &dyn RuntimeMemory) {}
+
+#[cfg(test)]
+mod coherence_tests {
+    use super::*;
+
+    #[test]
+    fn dirty_ranges_coalesce_and_cap() {
+        let mut dirty = DirtyRanges::default();
+        dirty.record(0x1000, 4);
+        dirty.record(0x1004, 4); // adjacent ascending
+        dirty.record(0x0FFC, 4); // adjacent descending
+        dirty.record(0x1002, 2); // contained
+        assert_eq!(dirty.ranges, vec![(0x0FFC, 0x1008)]);
+        dirty.record(0x2000, 4); // disjoint
+        assert_eq!(dirty.ranges.len(), 2);
+        assert!(!dirty.is_empty());
+
+        let mut dirty = DirtyRanges::default();
+        for i in 0..MAX_DIRTY_RANGES as u32 {
+            dirty.record(i * 0x1000, 4);
+        }
+        assert!(!dirty.overflow);
+        dirty.record(0xFFFF_0000, 4);
+        assert!(dirty.overflow, "past the cap, drop the whole cache");
+        assert!(dirty.ranges.is_empty());
+        assert!(!dirty.is_empty());
+    }
+
+    #[test]
+    fn code_page_filter_is_exact() {
+        let base = 0x1_0000;
+        let pages: Vec<AtomicU64> = (0..4).map(|_| AtomicU64::new(0)).collect();
+        // Mark page 1 (base + 4096) as fetched code.
+        pages[0].store(1 << 1, Ordering::Relaxed);
+        assert!(touches_code_page(&pages, base, base + 0x1000, 4));
+        assert!(
+            touches_code_page(&pages, base, base + 0x0FFE, 4),
+            "straddle in"
+        );
+        assert!(
+            touches_code_page(&pages, base, base + 0x1FFE, 4),
+            "straddle out"
+        );
+        assert!(!touches_code_page(&pages, base, base, 4));
+        assert!(!touches_code_page(&pages, base, base + 0x2000, 4));
+        assert!(
+            !touches_code_page(&pages, base, base - 4, 4),
+            "below region"
+        );
+        assert!(!touches_code_page(&pages, base, base + 0x1000, 0), "empty");
+    }
+}

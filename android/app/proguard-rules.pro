@@ -1,2 +1,2 @@
-# ProGuard rules for the vitaslop Android app.
--keep class org.vitaslop.android.NativeBridge { *; }
+# ProGuard rules for the vitars Android app.
+-keep class org.vitars.android.NativeBridge { *; }

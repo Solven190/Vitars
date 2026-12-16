@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: PREEMPTIVE condition variables over real Vita NID
+ * vitars conformance corpus: PREEMPTIVE condition variables over real Vita NID
  * imports (blob-free).
  *
  * The sibling mt.c proves semaphore blocking; this proves the condition-variable

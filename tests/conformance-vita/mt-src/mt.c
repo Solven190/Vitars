@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: PREEMPTIVE multithreading over real Vita NID
+ * vitars conformance corpus: PREEMPTIVE multithreading over real Vita NID
  * imports (blob-free).
  *
  * Where thread-src proves the create/start/wait shape under the single-thread-of-

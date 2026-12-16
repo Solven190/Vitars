@@ -14,7 +14,7 @@ use std::path::Path;
 use std::process::Command;
 
 use serde::Serialize;
-use vitaslop_conformance_suite_arm as suite;
+use vitars_conformance_arm as suite;
 
 fn main() {
     let code = run_all();
@@ -291,7 +291,7 @@ fn tool(env: &str, default: &str) -> String {
 }
 
 fn workdir() -> std::path::PathBuf {
-    std::env::temp_dir().join("vitaslop-regen")
+    std::env::temp_dir().join("vitars-regen")
 }
 
 fn assemble(src: &str) -> Result<Vec<u8>, String> {

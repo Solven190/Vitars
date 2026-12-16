@@ -1,0 +1,69 @@
+[package]
+name = "vitars-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vitars-loader = { path = "../vitars-loader" }
+# ROM ingestion lives in its own crate; the runtime still reads containers
+# through it (gamedata's zip, the link/mp4/trophy tests' fixtures).
+vitars-ingest = { path = "../vitars-ingest" }
+vitars-atrac9 = { path = "../vitars-atrac9" }
+vitars-platform = { path = "../vitars-platform" }
+# Clean-room GXP (SceGxmProgram) -> WGSL shader recompiler. Engaged only in the
+# explicit VITARS_GXP_RECOMPILE grind mode; hard-fails naming the unimplemented
+# opcode (never a silent fixed-function fallback). Ships no game data.
+vitars-shader = { path = "../vitars-shader" }
+# The #[hostcall] attribute macro that generates AAPCS-VFP arg marshalling for the
+# Vita host handlers in vita/. A proc-macro crate, so it is host-side only.
+vitars-hostcall = { path = "../vitars-hostcall" }
+
+# Structured, env-filterable diagnostics (`RUST_LOG=vitars::io=trace`, etc.).
+# Zero cost when no subscriber is installed, so the hot NID-dispatch paths can
+# carry trace points without a release-run penalty.
+tracing = { workspace = true }
+
+# Raw DEFLATE for the PSARC container. Permissive (MIT/Apache), pure Rust -
+# unlike a zlib-crate C dependency. (The ingest crypto set - aes/cbc/ctr/
+# cmac/hmac/sha1/sha2 - lives in the `vitars-ingest` crate.)
+miniz_oxide = "0.8"
+skrifa = "0.45.0"
+zeno = "0.3.3"
+# Pure-Rust JPEG decode for SceJpeg (MIT/Apache/Zlib, decoder only). Its `x86`
+# and `neon` features are ON - they are the crate's own defaults and they are gated by
+# `target_arch` inside it, buying an AVX2/NEON IDCT and colour convert instead of
+# the scalar one.
+zune-jpeg = "0.5.15"
+zune-core = "0.5.3"
+
+[features]
+# >>> A DIAGNOSTIC BUILD, NOT A SHIPPING ONE. Marks a handful of audio-path functions
+# `inline(never)` so a SAMPLING PROFILER can attribute them separately.
+#
+# `out_output` reads as 3.65% of a worker thread, and everything the audio
+# path does is inlined into it - the mix, the per-voice fill, the resampler - so the profile
+# says "audio is expensive" and cannot say which half. Turning off inlining for those five
+# functions costs a little speed and buys the attribution; the phase timers cannot substitute,
+# because they cost a sixth of the frame at this call rate.
+#
+# Off by default: an inlining barrier left in a shipping build is a permanent tax paid for a
+# question that was answered once.
+profile-symbols = []
+
+[dev-dependencies]
+# The AAC seam, for the movie-audio test only: it drives the guest's own SceMp4 and
+# SceAudiodec calls end to end, and without a real decoder behind them the test would
+# assert on silence. Features unify per build, so this does not put a decoder in the
+# engine's own dependency graph.
+vitars-platform = { path = "../vitars-platform", features = ["aac"] }
+
+# Dev-only: the `disasm` example prints guest instructions when recovering an
+# undocumented library from its call sites.
+yaxpeax-arm = { git = "https://github.com/cretz/yaxpeax-arm", rev = "1f09ab41aba2c1991d4c6024c23d80160d71eb8e", default-features = false, features = ["non-exhaustive-enums"] }
+yaxpeax-arch = { version = "0.3.1", default-features = false }

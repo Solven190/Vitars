@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: integer compute coverage (blob-free).
+ * vitars conformance corpus: integer compute coverage (blob-free).
  *
  * A CPU-core probe: it drives the transpiler with arithmetic the earlier
  * artifacts did not - 64-bit widening multiply, count-leading-zeros, bit

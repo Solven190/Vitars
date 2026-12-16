@@ -7,13 +7,13 @@
 //!   - guest re-entry: the host runs the worker's own guest code (its printf
 //!     appears, and its return value flows back through sceKernelWaitThreadEnd).
 //!
-//! Run with: cargo test -p vitaslop-conformance-harness --test vita_thread
+//! Run with: cargo test -p vitars-conformance-harness --test vita_thread
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 
 const THREAD: &[u8] =
     include_bytes!("../conformance-vita/thread-src/thread.velf");

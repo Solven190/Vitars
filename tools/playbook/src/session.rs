@@ -21,7 +21,7 @@
 //!
 //! # Input
 //! Input goes through a frame-keyed [`Timeline`]: every command that changes it appends a
-//! segment in the one-line input grammar ([`vitaslop_runtime::timeline`]). A run can START
+//! segment in the one-line input grammar ([`vitars_runtime::timeline`]). A run can START
 //! from a recorded playbook tape (`--tape`), whose changes are replayed at the display frames
 //! they were recorded on. The durable artifact is the playbook, not the session: a session's
 //! inputs are keyed to display frames, which is exactly the coupling playbooks exist to avoid.
@@ -29,22 +29,22 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use vitaslop_runtime::guest_read::{CmpOp, ValType, WatchDecl};
-use vitaslop_runtime::timeline::{parse_input, InputSegment, SharedTimeline, Timeline, TimelineWorld};
-use vitaslop_runtime::{CtrlFrame, TouchFrame, VitaEnv};
+use vitars_runtime::guest_read::{CmpOp, ValType, WatchDecl};
+use vitars_runtime::timeline::{parse_input, InputSegment, SharedTimeline, Timeline, TimelineWorld};
+use vitars_runtime::{CtrlFrame, TouchFrame, VitaEnv};
 
-use vitaslop_runtime::software_rasterizer;
+use vitars_runtime::software_rasterizer;
 
-use vitaslop_native::observe;
-use vitaslop_native::observe::{format_f64, sample_watch, signature, write_shot};
+use vitars_native::observe;
+use vitars_native::observe::{format_f64, sample_watch, signature, write_shot};
 
 /// The background a session shot clears to, and the panel size it is written at - the same
 /// two constants the desktop's headless shots use, so the two are comparable images.
 const SHOT_CLEAR: [u8; 4] = [16, 16, 24, 255];
 const SHOT_PANEL_W: u32 = 960;
 const SHOT_PANEL_H: u32 = 544;
-use vitaslop_native::boot_retail_exec;
-use vitaslop_native::{RunReport, ThreadedScheduler};
+use vitars_native::boot_retail_exec;
+use vitars_native::{RunReport, ThreadedScheduler};
 
 /// How a session was configured at boot.
 pub struct SessionOpts {
@@ -57,13 +57,13 @@ pub struct SessionOpts {
     /// Where screenshots and logs are written. Never inside the repo.
     pub shot_dir: Option<PathBuf>,
     /// How many completed scenes the capture keeps
-    /// ([`Capture::scene_limit`](vitaslop_runtime::capture::Capture::scene_limit)).
+    /// ([`Capture::scene_limit`](vitars_runtime::capture::Capture::scene_limit)).
     ///
     /// ONE FRAME's worth, because a frame is not one scene. A racing title's race
     /// frame is fifteen scenes and only ONE of them holds the world; the last one
     /// submitted is the composite, so a session that kept a single scene could not see
     /// that title's racetrack at all and `locate` reported nothing while the whole
-    /// course was on screen. [`Capture::world_scene`](vitaslop_runtime::capture::Capture::world_scene)
+    /// course was on screen. [`Capture::world_scene`](vitars_runtime::capture::Capture::world_scene)
     /// picks the right one out of the retained frame, and this is what leaves it a
     /// frame to pick from.
     ///
@@ -138,7 +138,7 @@ pub struct Session {
     /// a recompiled fragment program - so on a title whose picture is its shaders, every
     /// session shot was a black frame and the only way to SEE the state a session had
     /// reached was to save the input and replay the whole thing under
-    /// `vitaslop-desktop --headless`. On the golf title, at 34,000 frames deep in a round,
+    /// `vitars-desktop --headless`. On the golf title, at 34,000 frames deep in a round,
     /// that is twelve minutes per look, and it was the dominant cost of authoring a run.
     ///
     /// The session already holds the frame's scenes. This renders them where the desktop
@@ -147,7 +147,7 @@ pub struct Session {
     ///
     /// `None` after a failed attempt is remembered in `gpu_refused` so a machine with no
     /// adapter is not asked once per shot.
-    gpu: std::sync::Arc<std::sync::Mutex<Option<vitaslop_native::wgpu_render::GeneralRenderer>>>,
+    gpu: std::sync::Arc<std::sync::Mutex<Option<vitars_native::wgpu_render::GeneralRenderer>>>,
     /// Whether building the GPU renderer has already failed once; see [`Session::gpu`].
     gpu_refused: bool,
 }
@@ -318,7 +318,7 @@ impl Session {
                     if refused.load(std::sync::atomic::Ordering::Relaxed) {
                         return Vec::new();
                     }
-                    *g = vitaslop_native::wgpu_render::GeneralRenderer::new();
+                    *g = vitars_native::wgpu_render::GeneralRenderer::new();
                     if g.is_none() {
                         refused.store(true, std::sync::atomic::Ordering::Relaxed);
                         return Vec::new();
@@ -398,7 +398,7 @@ impl Session {
             "map" => self.cmd_map(args),
             "surface" => self.cmd_surface(args),
             "camera" => Ok(self.cmd_camera(args)),
-            "calls" => Ok(vitaslop_runtime::vita::call_sites_report(
+            "calls" => Ok(vitars_runtime::vita::call_sites_report(
                 args.trim().parse().unwrap_or(30),
             )),
             "sprites" => Ok(self.cmd_sprites(args)),
@@ -1038,7 +1038,7 @@ impl Session {
             if self.gpu_refused {
                 return None;
             }
-            *gpu = vitaslop_native::wgpu_render::GeneralRenderer::new();
+            *gpu = vitars_native::wgpu_render::GeneralRenderer::new();
             if gpu.is_none() {
                 self.gpu_refused = true;
                 eprintln!(
@@ -1055,7 +1055,7 @@ impl Session {
         let wb = renderer.rtt_writebacks();
         if !wb.is_empty() {
             let sched = &self.sched;
-            vitaslop_native::wgpu_render::apply_rtt_writebacks(
+            vitars_native::wgpu_render::apply_rtt_writebacks(
                 &wb,
                 &scenes,
                 |a, n| sched.read_guest(a, n),
@@ -2923,7 +2923,7 @@ mod tests {
 
     #[test]
     fn control_dir_round_trips_a_request_and_reply() {
-        let dir = std::env::temp_dir().join(format!("vitaslop-ctl-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("vitars-ctl-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let c = ControlDir::new(&dir).unwrap();
         let seq = c.request("step 10").unwrap();
@@ -2956,7 +2956,7 @@ mod tests {
     /// list is the reply an agent most needs to read verbatim.
     #[test]
     fn control_dir_preserves_multiline_replies() {
-        let dir = std::env::temp_dir().join(format!("vitaslop-ctl-ml-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("vitars-ctl-ml-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let c = ControlDir::new(&dir).unwrap();
         let seq = c.request("scan list").unwrap();

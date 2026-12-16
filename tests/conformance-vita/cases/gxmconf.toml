@@ -28,7 +28,7 @@ description = "GXM pipeline-state conformance: one offscreen scene per feature, 
 #                               Asserted on BOTH backends.
 #
 # WHY IT EXISTS BESIDE THE SHADER CONFORMANCE SUITE. That suite
-# (vitaslop-gxp-shader/tests/conformance.rs) authors USSE programs and checks that the
+# (vitars-shader/tests/conformance.rs) authors USSE programs and checks that the
 # shader the GPU runs computes what the program MEANS. It says nothing about the state
 # machine AROUND the shader - which pixels a draw may touch, what the depth test does,
 # how the result is combined with what is there - and each of those has cost a
@@ -49,7 +49,7 @@ description = "GXM pipeline-state conformance: one offscreen scene per feature, 
 # with itself. With no blob in the path, everything these scenes assert comes from real
 # vita-headers API calls and nothing else.
 #
-# Executable form: vitaslop-conformance-harness/tests/vita_gxmconf.rs - one test per
+# Executable form: vitars-conformance-harness/tests/vita_gxmconf.rs - one test per
 # scene, plus one that requires the wgpu renderer and the software oracle to agree on
 # every scene within a mean-abs-diff of 6.
 #

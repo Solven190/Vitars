@@ -2,13 +2,13 @@
 //! extension (SXTB/UXTB/SXTH), multiply-accumulate (MLA), and bitfield extract
 //! (UBFX) - the bit/byte-manipulation instructions ordinary C emits constantly.
 //! Demand-driven CPU-coverage probe. Run with:
-//!   cargo test -p vitaslop-conformance-harness --test vita_compute2
+//!   cargo test -p vitars-conformance-harness --test vita_compute2
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 
 const COMPUTE2: &[u8] =
     include_bytes!("../conformance-vita/compute2-src/compute2.velf");

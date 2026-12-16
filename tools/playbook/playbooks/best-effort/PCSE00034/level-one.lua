@@ -5,7 +5,7 @@
 -- last verified: 2026-10-19, uncommitted next-work tree (desktop headless, deterministic and SMP)
 --
 -- HOW THE CUES WERE FOUND: `--discover` next to a shot every 50 frames, and a value search for
--- the score (`VITASLOP_MEM_SCAN` for 2200 at the end of a run, then each candidate dumped at
+-- the score (`VITARS_MEM_SCAN` for 2200 at the end of a run, then each candidate dumped at
 -- three frames: two cells went 300 -> 500 -> 2200 with the HUD; a dump around one showed its
 -- object, and a scan for the object's address found the one static pointer to it).
 --

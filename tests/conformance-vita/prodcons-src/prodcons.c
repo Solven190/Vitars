@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: a bounded-buffer PRODUCER/CONSUMER over real Vita
+ * vitars conformance corpus: a bounded-buffer PRODUCER/CONSUMER over real Vita
  * NID imports (blob-free) - the canonical "one thread produces, another waits on
  * it" handshake, driven by a mutex and TWO condition variables.
  *

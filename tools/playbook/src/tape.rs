@@ -5,11 +5,13 @@
 //! mode, that reproduces the run byte for byte. The format is in the crate README.
 use std::fmt::Write as _;
 
-use vitaslop_runtime::timeline::{InputSegment, BUTTON_NAMES};
-use vitaslop_runtime::{CtrlFrame, TouchFrame};
+use vitars_runtime::timeline::{InputSegment, BUTTON_NAMES};
+use vitars_runtime::{CtrlFrame, TouchFrame};
 
 /// The first line of every tape, and its version.
-pub const MAGIC: &str = "vitaslop-tape 1";
+pub const MAGIC: &str = "vitars-tape 1";
+/// The first line tapes recorded before the Vitars rename carry.
+pub const LEGACY_MAGIC: &str = "vitaslop-tape 1";
 
 /// The input in effect from `input` (an input frame) until the next change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,7 +157,7 @@ impl Tape {
     pub fn parse(text: &str) -> Result<Tape, String> {
         let mut lines = text.lines().enumerate();
         match lines.next() {
-            Some((_, l)) if l.trim() == MAGIC => {}
+            Some((_, l)) if l.trim() == MAGIC || l.trim() == LEGACY_MAGIC => {}
             other => return Err(format!("not a tape: the first line must be {MAGIC:?}, got {:?}", other.map(|(_, l)| l))),
         }
         let mut t = Tape::default();
@@ -312,6 +314,12 @@ mod tests {
         assert_eq!(t.input_at(7).0.buttons, 0x4008);
         assert_eq!(t.back_at(7).count, 0, "the rear panel is its own field");
         assert_eq!((t.back_at(8).points[0].x, t.back_at(8).points[0].y), (960, 445));
+    }
+
+    #[test]
+    fn a_legacy_tape_still_parses() {
+        let t = Tape::parse("vitaslop-tape 1\ntitle ABCD00001\n").unwrap();
+        assert_eq!(t.header_value("title"), Some("ABCD00001"));
     }
 
     #[test]

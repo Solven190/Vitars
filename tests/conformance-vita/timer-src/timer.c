@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: the SceLibKernel/SceThreadmgr virtual TIMER family
+ * vitars conformance corpus: the SceLibKernel/SceThreadmgr virtual TIMER family
  * (blob-free).
  *
  * A Vita timer is a stopwatch, not an alarm: create it, start it, read it back,

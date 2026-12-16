@@ -24,7 +24,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use vitaslop_runtime::software_rasterizer::{png_to_rgba, rgba_to_png};
+use vitars_runtime::software_rasterizer::{png_to_rgba, rgba_to_png};
 
 /// Label bar height under each thumbnail, in pixels (7-pixel glyphs plus padding).
 const LABEL_H: u32 = 12;
@@ -35,6 +35,7 @@ const BG: [u8; 4] = [24, 24, 28, 255];
 const FG: [u8; 4] = [220, 220, 230, 255];
 
 fn main() -> ExitCode {
+    vitars_runtime::knobs::adopt_legacy_env();
     let args: Vec<String> = std::env::args().collect();
     let mut out: Option<PathBuf> = None;
     let mut cols = 4usize;

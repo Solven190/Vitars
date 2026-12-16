@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: TIMED semaphore waits and their return codes over
+ * vitars conformance corpus: TIMED semaphore waits and their return codes over
  * real Vita NID imports (blob-free).
  *
  * sceKernelWaitSema takes an optional *timeout (microseconds). This proves the two

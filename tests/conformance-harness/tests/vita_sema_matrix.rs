@@ -1,5 +1,5 @@
 //! End-to-end preemptive SEMAPHORE coverage across threads on the native
-//! `ThreadedScheduler`, over real Vita velfs (see `vitaslop-conformance-suite-vita`).
+//! `ThreadedScheduler`, over real Vita velfs (see `conformance-vita`).
 //!
 //! Each case is a clean-room multi-threaded C program whose captured stdout is a
 //! deterministic function of the strict-priority/round-robin scheduler, so the exact
@@ -14,10 +14,10 @@
 //!                     semaphore and the event flag. NOT covered by `sematimeout`, which
 //!                     passes whether a zero timeout polls or parks for ever.
 //!
-//! Run with: cargo test -p vitaslop-conformance-harness --test vita_sema_matrix
+//! Run with: cargo test -p vitars-conformance-harness --test vita_sema_matrix
 
-use vitaslop_loader as loader;
-use vitaslop_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
+use vitars_loader as loader;
+use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
 const SEMAFIFO: &[u8] = include_bytes!("../conformance-vita/semafifo-src/semafifo.velf");
 const SEMACOUNT: &[u8] = include_bytes!("../conformance-vita/semacount-src/semacount.velf");

@@ -1,5 +1,5 @@
 /*
- * vitaslop conformance corpus: LIGHTWEIGHT CONDITION VARIABLE handshake over real
+ * vitars conformance corpus: LIGHTWEIGHT CONDITION VARIABLE handshake over real
  * Vita NID imports (blob-free) - the lightweight twin of cond.c.
  *
  * A lightweight condition variable is created bound to a lightweight mutex; its
