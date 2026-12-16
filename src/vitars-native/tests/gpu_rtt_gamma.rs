@@ -23,7 +23,7 @@
 //! Content-free: every value is a constant in this file. Skips cleanly with no GPU adapter.
 
 use vitars_native::GeneralRenderer;
-use vitars_runtime::capture::{
+use vitars_core::capture::{
     BoundTexture, ColorSurface, Draw, FragmentMaterial, Scene, VertexAttribute,
 };
 
@@ -99,9 +99,9 @@ fn quad_inset(color: [u8; 4], tex: Option<BoundTexture>, inset: f32) -> Draw {
         world: IDENTITY_MVP,
         blend: Default::default(),
         // Fixed-function parity path: no recompiled GXP payload.
-        vprog: vitars_runtime::capture::no_program(),
-        fprog: vitars_runtime::capture::no_program(),
-        fprog_patched_vprog: vitars_runtime::capture::no_program(),
+        vprog: vitars_core::capture::no_program(),
+        fprog: vitars_core::capture::no_program(),
+        fprog_patched_vprog: vitars_core::capture::no_program(),
         vert_sa: std::sync::Arc::from(&[][..]),
         frag_sa: std::sync::Arc::from(&[][..]),
         frag_sa_addr: 0,
@@ -125,7 +125,7 @@ fn texture_naming_target() -> BoundTexture {
     BoundTexture {
         // A fixture: a DISTINCT buffer, so a distinct identity - two fixtures sharing
         // one id would collide in every cache keyed on it.
-        pixels_id: vitars_runtime::capture::next_pixels_id(),
+        pixels_id: vitars_core::capture::next_pixels_id(),
         unit: 0,
         base_format: 0x0c,
         swizzle: 0,

@@ -42,8 +42,8 @@ use vitars_native::{
     BootContent, RunReport, SaveStore, ThreadedScheduler, VitaEnv, boot_retail_exec_content,
 };
 use vitars_platform::knobs::{OVERRIDABLE, set_override};
-use vitars_runtime::capture::Scene;
-use vitars_runtime::vita::services::common_dialog::SaveDataDialogPageKind;
+use vitars_core::capture::Scene;
+use vitars_core::vita::services::common_dialog::SaveDataDialogPageKind;
 
 use audio::{AudioRing, DEVICE_CHANNELS, DEVICE_SAMPLE_RATE, JniAudioSink};
 use gfx::Gfx;
@@ -53,7 +53,7 @@ use jni_bridge::{
 };
 
 /// Fuel units per scheduler quantum, matching the desktop retail value
-/// (`vitars_runtime::host_calls::QUANTUM_FUEL`).
+/// (`vitars_core::host_calls::QUANTUM_FUEL`).
 const QUANTUM_FUEL: u64 = 5_000_000;
 
 /// Rounds per `run_frames` chunk. Pause, stop and the wall-clock budget are
@@ -104,7 +104,7 @@ struct BridgeState {
     sched: Option<Arc<Mutex<ThreadedScheduler<VitaEnv>>>>,
     save: Option<SaveStore>,
     gfx: Option<Gfx>,
-    last_cpu_frame: Option<vitars_runtime::capture::DisplayFrame>,
+    last_cpu_frame: Option<vitars_core::capture::DisplayFrame>,
     renderer: Arc<Mutex<Option<vitars_native::GeneralRenderer>>>,
     last_error: String,
     /// Boot generation; shutdown bumps it.
@@ -1389,14 +1389,14 @@ fn native_set_touch(mut env: EnvUnowned, port: jint, points: JIntArray) {
         let state = lock_bridge();
         state.input.set_touch(
             port.max(0) as usize,
-            vitars_runtime::TouchFrame::default(),
+            vitars_core::TouchFrame::default(),
         );
         return;
     }
-    let mut frame = vitars_runtime::TouchFrame::default();
-    for quad in raw.chunks_exact(4).take(vitars_runtime::MAX_TOUCH_POINTS) {
+    let mut frame = vitars_core::TouchFrame::default();
+    for quad in raw.chunks_exact(4).take(vitars_core::MAX_TOUCH_POINTS) {
         let i = frame.count as usize;
-        frame.points[i] = vitars_runtime::TouchPoint {
+        frame.points[i] = vitars_core::TouchPoint {
             id: quad[0].clamp(0, 255) as u8,
             force: quad[3].clamp(0, 255) as u8,
             x: quad[1].clamp(0, 65535) as u16,
@@ -1429,7 +1429,7 @@ pub unsafe extern "system" fn Java_org_vitars_android_NativeBridge_nativeSetMoti
     qw: jni::sys::jfloat,
 ) {
     guard("nativeSetMotion", (), move || {
-        lock_bridge().input.set_motion(vitars_runtime::MotionFrame {
+        lock_bridge().input.set_motion(vitars_core::MotionFrame {
             acceleration: [ax, ay, az],
             angular_velocity: [gx, gy, gz],
             quaternion: [qx, qy, qz, qw],
@@ -1584,7 +1584,7 @@ pub unsafe extern "system" fn Java_org_vitars_android_NativeBridge_nativeSetPowe
     voltage_mv: jint,
 ) {
     guard("nativeSetPower", (), move || {
-        lock_bridge().input.set_power(vitars_runtime::HostPower {
+        lock_bridge().input.set_power(vitars_core::HostPower {
             percent: u8::try_from(percent).ok().filter(|p| *p <= 100),
             charging,
             online,
@@ -1610,7 +1610,7 @@ pub unsafe extern "system" fn Java_org_vitars_android_NativeBridge_nativeSetNetw
     ip: jint,
 ) {
     guard("nativeSetNetwork", (), move || {
-        lock_bridge().input.set_network(Some(vitars_runtime::HostNetwork {
+        lock_bridge().input.set_network(Some(vitars_core::HostNetwork {
             connected,
             wifi,
             ip: ip as u32,
@@ -1863,9 +1863,9 @@ pub unsafe extern "system" fn Java_org_vitars_android_NativeBridge_nativeSaveDat
         let input = lock_bridge().input.clone();
         if let Ok(generation) = u64::try_from(generation) {
             let answer = if slot_id >= 0 {
-                vitars_runtime::world::SaveDataDialogAnswer::Selected(slot_id)
+                vitars_core::world::SaveDataDialogAnswer::Selected(slot_id)
             } else {
-                vitars_runtime::world::SaveDataDialogAnswer::Canceled
+                vitars_core::world::SaveDataDialogAnswer::Canceled
             };
             input.answer_savedata(generation, answer);
         }

@@ -14,7 +14,7 @@
 //! perfectly runnable and getting exactly what it asks for, forever.
 //!
 //! So the observer has to be OUTSIDE the guest and keyed on WALL CLOCK. This thread watches
-//! [`vitars_runtime::sched::current_frame`], and when it has not moved for `VITARS_STALL_WATCHDOG`
+//! [`vitars_core::sched::current_frame`], and when it has not moved for `VITARS_STALL_WATCHDOG`
 //! seconds it prints what is knowable from outside and stops the process.
 //!
 //! # What it prints, and why it is a window and not a total
@@ -138,11 +138,11 @@ pub fn spawn(what: &str) -> Result<bool, String> {
 
 fn watch(secs: u64, what: &str) {
     let budget = Duration::from_secs(secs);
-    let mut last_frame = vitars_runtime::sched::current_frame();
+    let mut last_frame = vitars_core::sched::current_frame();
     let mut last_move = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(500));
-        let f = vitars_runtime::sched::current_frame();
+        let f = vitars_core::sched::current_frame();
         if f != last_frame {
             last_frame = f;
             last_move = Instant::now();
@@ -168,8 +168,8 @@ fn fire(what: &str, frame: u64, stuck: Duration) -> ! {
     );
     // The window. Taken here rather than from boot, because a hang's cumulative tally is
     // dominated by the thousands of frames that worked.
-    let profiling = vitars_runtime::vita::callsite_profiling_on();
-    let before = profiling.then(vitars_runtime::vita::call_sites_snapshot);
+    let profiling = vitars_core::vita::callsite_profiling_on();
+    let before = profiling.then(vitars_core::vita::call_sites_snapshot);
     if profiling {
         eprintln!("watchdog: sampling host calls for {SAMPLE_SECS}s while it is stuck...");
     } else {
@@ -180,7 +180,7 @@ fn fire(what: &str, frame: u64, stuck: Duration) -> ! {
     }
     std::thread::sleep(Duration::from_secs(SAMPLE_SECS));
     if let Some(before) = before {
-        match vitars_runtime::vita::call_sites_delta_report(&before, TOP) {
+        match vitars_core::vita::call_sites_delta_report(&before, TOP) {
             Some(rep) => {
                 eprintln!("watchdog: what the guest called during {SAMPLE_SECS}s of the stall:");
                 eprint!("{rep}");

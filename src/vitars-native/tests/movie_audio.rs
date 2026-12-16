@@ -4,7 +4,7 @@
 //! # What this covers that the crate-level oracle does not
 //!
 //! `vitars-aac`'s own test feeds an ADTS stream it parses itself. This one goes the way a
-//! title's audio really travels: the container is read by `vitars_runtime::mp4`, the
+//! title's audio really travels: the container is read by `vitars_core::mp4`, the
 //! `AudioSpecificConfig` comes out of the track's `esds` descriptors, the samples come from
 //! the sample table, and the decoder is opened through the platform seam the engine
 //! installs. A defect in any of those - a mis-read descriptor, an off-by-one sample table,
@@ -21,7 +21,7 @@
 //! `ref.pcm` is `ffmpeg -i <movie> -vn -f s16le -acodec pcm_s16le ref.pcm`.
 
 use vitars_platform::audio_dec::{AacFactory, AudioDecodeFactory, AudioStream};
-use vitars_runtime::mp4::{Mp4, TrackKind};
+use vitars_core::mp4::{Mp4, TrackKind};
 
 #[test]
 fn a_movies_sound_track_decodes_to_what_the_reference_decoder_produces() {

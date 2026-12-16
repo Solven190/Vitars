@@ -29,12 +29,12 @@ dynarmic = []
 [dependencies]
 vitars-native = { path = "../vitars-native" }
 vitars-platform = { path = "../vitars-platform" }
-vitars-renderer = { path = "../vitars-renderer" }
+vitars-gpu = { path = "../vitars-gpu" }
 vitars-frontend = { path = "../vitars-frontend" }
-vitars-runtime = { path = "../vitars-runtime" }
+vitars-core = { path = "../vitars-core" }
 # ROM ingestion (container decrypt, stream import) - a new direct dependency:
 # the Android import path used to reach it through the runtime.
-vitars-ingest = { path = "../vitars-ingest" }
+vitars-package = { path = "../vitars-package" }
 wgpu = { workspace = true }
 pollster = { workspace = true }
 tracing = { workspace = true }

@@ -21,7 +21,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-vitars-runtime = { path = "../../src/vitars-runtime" }
+vitars-core = { path = "../../src/vitars-core" }
 serde_json = "1"
 # The Lua backend: PUC-Rio Lua 5.4 compiled from source by mlua. `send`: the VM is resumed
 # inside the input-frame tick, on whichever guest thread reads the pad, so it lives behind

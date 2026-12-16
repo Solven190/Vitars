@@ -12,7 +12,7 @@
 use egui::{pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Stroke};
 use vitars_frontend::input::Button;
 use vitars_frontend::settings::{PadMode, PadSettings};
-use vitars_runtime::CtrlFrame;
+use vitars_core::CtrlFrame;
 
 use super::ACCENT;
 

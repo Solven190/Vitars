@@ -13,7 +13,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use vitars_runtime::{AudioFormat, AudioSink};
+use vitars_core::{AudioFormat, AudioSink};
 
 /// The rate and channel count Kotlin's AudioTrack runs at; the sink resamples
 /// every guest port to this.

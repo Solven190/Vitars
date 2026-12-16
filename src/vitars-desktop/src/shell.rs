@@ -1657,7 +1657,7 @@ impl Shell {
     }
 
     /// The title page's rePatch card: the overlay laid over this title, its switch, and adding
-    /// or removing one. See `vitars_ingest::repatch`.
+    /// or removing one. See `vitars_package::repatch`.
     fn ui_repatch_card(&mut self, ui: &mut egui::Ui, id: &str) {
         // A finished import reports here and drops the cached record.
         if let Some((for_id, p)) = self.repatch_import.as_ref()

@@ -4,8 +4,8 @@
 
 use std::time::{Duration, Instant};
 
-use vitars_runtime::capture::Scene;
-use vitars_runtime::{CtrlFrame, TouchFrame};
+use vitars_core::capture::Scene;
+use vitars_core::{CtrlFrame, TouchFrame};
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::keyboard::PhysicalKey;
 
@@ -13,7 +13,7 @@ use crate::audio_out::AudioOut;
 use crate::input::Input;
 use crate::retail::{DesktopInput, RetailGuest, SharedInput, GAME_H, GAME_W, PANEL_SCALE};
 
-/// The rear panel's inclusive maximum Y (`vitars_runtime::vita::touch`): the same 0..1919 X
+/// The rear panel's inclusive maximum Y (`vitars_core::vita::touch`): the same 0..1919 X
 /// as the front, but it stops at 889.
 const BACK_PANEL_MAX_Y: f64 = 889.0;
 
@@ -159,7 +159,7 @@ impl Session {
                     self.input.set_key(code, event.state == ElementState::Pressed);
                 }
                 if event.state == ElementState::Pressed {
-                    use vitars_runtime::world::TextKey;
+                    use vitars_core::world::TextKey;
                     use winit::keyboard::{Key, NamedKey};
                     let key = match &event.logical_key {
                         Key::Named(NamedKey::Backspace) => Some(TextKey::Backspace),

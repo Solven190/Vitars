@@ -7,10 +7,10 @@
 //! be no way to tell that apart from "the knob is off" - which silently changes what the
 //! emulator IS (the renderer's master switch `VITARS_GXP_LIVE` is read this way).
 //!
-//! The table lives here rather than in `vitars-runtime` because the readers span
-//! crates in both directions: `vitars-runtime` depends on `vitars-platform`, so the
+//! The table lives here rather than in `vitars-core` because the readers span
+//! crates in both directions: `vitars-core` depends on `vitars-platform`, so the
 //! renderer in [`crate::gpu`] cannot reach a table owned by the runtime.
-//! `vitars_runtime::knobs` re-exports these so the public API is unchanged, and keeps
+//! `vitars_core::knobs` re-exports these so the public API is unchanged, and keeps
 //! the generated `knobs.md` index, which needs the whole workspace on disk.
 //!
 //! # Fail loudly, never partially
@@ -45,7 +45,7 @@ pub const OVERRIDABLE: &[&str] = &[
     // that can price it is a browser run.
     "VITARS_BUILD_FASTPATH",
     // `<from>-<to>` display frames: the diagnostics panel's CALL TABLE - every distinct
-    // (host call, thread, return address) with counts. See `vitars_runtime::call_table`.
+    // (host call, thread, return address) with counts. See `vitars_core::call_table`.
     "VITARS_CALL_TABLE",
     // `1`: the CALL TABLE also prints r0..r12 at each row's first occurrence.
     "VITARS_CALL_TABLE_REGS",
@@ -73,7 +73,7 @@ pub const OVERRIDABLE: &[&str] = &[
     // is where the host-call boundary costs the most: a phone spends roughly 16 ms of a 56 ms
     // guest frame on ~4,950 calls, and the only way to spend less is to make fewer of them -
     // which needs to know WHICH ones. Read through this seam rather than `std::env` for exactly
-    // that reason; see `vitars_runtime::vita::DBG_CALLSITES`.
+    // that reason; see `vitars_core::vita::DBG_CALLSITES`.
     "VITARS_DBG_CALLSITES",
     // ONE switch for every expensive instrument, chosen before a run starts and never turned on
     // by anything but a human asking for it. The individual knobs above and `VITARS_PERF` below
@@ -93,7 +93,7 @@ pub const OVERRIDABLE: &[&str] = &[
     // engine reads, not a diagnostic, and the browser is where the picture is judged.
     "VITARS_DEFER_GEOMETRY",
     // The negative control for skipping the draw-time snapshot of a guest-memory window the
-    // end-of-scene resolve replaces anyway - see `vitars_runtime`'s `defer_window_bytes`.
+    // end-of-scene resolve replaces anyway - see `vitars_core`'s `defer_window_bytes`.
     "VITARS_DEFER_WINDOW_BYTES",
     "VITARS_DELAY_CENSUS",
     // The A/B arm for the guest-store dirty map's RUN COALESCER: `=0` gives every store its
@@ -228,7 +228,7 @@ pub const OVERRIDABLE: &[&str] = &[
     // `gpu::rtt_clear_every_frame` and `GxmRenderer::rtt_ever_rendered`.
     "VITARS_GXM_RTT_CLEAR_EVERY_FRAME",
     // The render-target writeback cap in texels; `0` is the arm back. See
-    // `vitars_runtime::rtt_writeback`.
+    // `vitars_core::rtt_writeback`.
     "VITARS_GXM_RTT_WRITEBACK",
     // The arm back to a fresh vertex program per identical create - see `gxm::create_vertex_program`.
     "VITARS_GXM_SHARE_PROGRAMS",
@@ -264,7 +264,7 @@ pub const OVERRIDABLE: &[&str] = &[
     // The negative control for 4-ALIGNING each stream's column in the interleaved vertex row and
     // the row's own stride. Without it a stream whose column is not a multiple of four puts every
     // later attribute at an offset WebGPU refuses, and the guest's row has to be copied rather
-    // than bound - 154 of one title's 185 pipelines. See `vitars_runtime`'s `align_packed_row`.
+    // than bound - 154 of one title's 185 pipelines. See `vitars_core`'s `align_packed_row`.
     "VITARS_GXP_ALIGN_ROW",
     "VITARS_GXP_ALLOW_FIXED_FUNCTION",
     "VITARS_GXP_ARENA_RING",
@@ -273,7 +273,7 @@ pub const OVERRIDABLE: &[&str] = &[
     // reported from.
     "VITARS_GXP_ATTR_FILL",
     // The negative control for laying the interleaved vertex row out per ATTRIBUTE rather than
-    // per stream column - see `vitars_runtime`'s `attr_packed_row`.
+    // per stream column - see `vitars_core`'s `attr_packed_row`.
     "VITARS_GXP_ATTR_ROW",
     // Which sampler descriptors the bind-group builder DECODED out of guest bytes and which
     // fell back. Browser-reachable because a wrong texture is reported from the phone.
@@ -464,7 +464,7 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_GXP_SIZE_BANKS",
     "VITARS_GXP_SOLID",
     // `1`: the arm back to widening a vertex stream's column to an attribute that overhangs its
-    // stride - see `vitars_runtime`'s `set_vertex_program`. Browser-reachable because a
+    // stride - see `vitars_core`'s `set_vertex_program`. Browser-reachable because a
     // misstepped mesh is a picture defect reported from the phone.
     "VITARS_GXP_STREAM_COLUMN_MAX",
     // The strict stop, so a browser run can be made to fail at the first pair the recompiler
@@ -507,11 +507,11 @@ pub const OVERRIDABLE: &[&str] = &[
     // Report every write a HOST CALL makes to these guest addresses / values (host/memory.rs).
     "VITARS_HOST_WRITE_WATCH",
     // The negative control for the instanced expansion memo - see
-    // `vitars_runtime`'s `instanced_memo_enabled`.
+    // `vitars_core`'s `instanced_memo_enabled`.
     // `0` skips the in-place compare of a dirty snapshot range (its exactness control).
     "VITARS_INPLACE_COMPARE",
     "VITARS_INSTANCED_MEMO",
-    // The storage model (vitars-runtime vita/iofilemgr.rs): bandwidth (`0` = model off),
+    // The storage model (vitars-core vita/iofilemgr.rs): bandwidth (`0` = model off),
     // per-request cost, park threshold. Their readers already go through `knobs::var`, but
     // they were missing here, so setting one in the browser ASSERTED in `set_override` and
     // the run died reserving its guest region ("unreachable", phone jobs 451/452/472/473).
@@ -621,7 +621,7 @@ pub const OVERRIDABLE: &[&str] = &[
     // One status line per pipeline built, with its baked state - `gpu::log_pipe`.
     "VITARS_PIPE_LOG",
     // `0`: unresolved variable imports stay unbound instead of bound to a poison address
-    // that traps on first access (`vitars-runtime` link.rs).
+    // that traps on first access (`vitars-core` link.rs).
     "VITARS_POISON_UNRESOLVED_VARS",
     // `0`: the renderer's buffer pool charges a buffer its own size against its cap (so tiny
     // buffers never reach it) and the stencil row copy creates its parameter block fresh every
@@ -699,7 +699,7 @@ pub const OVERRIDABLE: &[&str] = &[
     // program DECLARES. Browser-reachable because the cost it removes - a decode per bound slot
     // per draw - is only large where the engine runs at wasm speed.
     // Per-frame trace of a written-back render target's probe texel and mean - `1` for every
-    // target, or a `+`-separated hex address list. See `vitars_runtime::rtt_writeback`.
+    // target, or a `+`-separated hex address list. See `vitars_core::rtt_writeback`.
     // Name every written-back target containing one of these rrggbb colours (rtt_writeback.rs).
     "VITARS_RTT_PROBE_FIND",
     "VITARS_RTT_PROBE_LOG",
@@ -922,7 +922,7 @@ pub const OVERRIDABLE: &[&str] = &[
     // no other runnable thread to yield to. Browser-reachable because the browser is where
     // this is priced: a suspend there is a JSPI round trip, and a football title takes 2,377
     // of them a frame from one guest spin.
-    // WHICH windows the guest's own GPU wait re-reads - see `vitars_runtime`'s
+    // WHICH windows the guest's own GPU wait re-reads - see `vitars_core`'s
     // `window_wants_reread`. `blank` (the DEFAULT) is the standing whole-window rule, `slot`
     // also takes a window with an unwritten 16-byte row, `all` is the negative control.
     // `slot` is REFUTED as a fix - see the census in `window_reread_rule`.

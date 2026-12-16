@@ -17,9 +17,9 @@
 use std::collections::HashSet;
 
 use vitars_native::{RunReport, ThreadSpawn, ThreadedScheduler};
-use vitars_runtime::{GuestCall, GuestMemory, ImportDispatch, SvcOutcome, VFP_ARG_COUNT};
+use vitars_core::{GuestCall, GuestMemory, ImportDispatch, SvcOutcome, VFP_ARG_COUNT};
 use vitars_loader::Extern;
-use vitars_runtime::REG_COUNT;
+use vitars_core::REG_COUNT;
 
 const BASE: u32 = 0x1_0000;
 const MEM_BYTES: u32 = 0x10_0000;
@@ -149,7 +149,7 @@ impl MockKernel {
             r3: 0,
             stack_top: Self::stack_for(thid),
             thid,
-            priority: vitars_runtime::host_calls::DEFAULT_THREAD_PRIORITY,
+            priority: vitars_core::host_calls::DEFAULT_THREAD_PRIORITY,
         });
     }
 
@@ -317,7 +317,7 @@ impl ImportDispatch for ExitHandlerKernel {
         }
         vec![GuestCall {
             entry: HANDLER,
-            args: vec![vitars_runtime::host_calls::THREAD_EVENT_EXIT, 0, code, 0],
+            args: vec![vitars_core::host_calls::THREAD_EVENT_EXIT, 0, code, 0],
         }]
     }
 }

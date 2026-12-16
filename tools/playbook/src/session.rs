@@ -21,7 +21,7 @@
 //!
 //! # Input
 //! Input goes through a frame-keyed [`Timeline`]: every command that changes it appends a
-//! segment in the one-line input grammar ([`vitars_runtime::timeline`]). A run can START
+//! segment in the one-line input grammar ([`vitars_core::timeline`]). A run can START
 //! from a recorded playbook tape (`--tape`), whose changes are replayed at the display frames
 //! they were recorded on. The durable artifact is the playbook, not the session: a session's
 //! inputs are keyed to display frames, which is exactly the coupling playbooks exist to avoid.
@@ -29,11 +29,11 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use vitars_runtime::guest_read::{CmpOp, ValType, WatchDecl};
-use vitars_runtime::timeline::{parse_input, InputSegment, SharedTimeline, Timeline, TimelineWorld};
-use vitars_runtime::{CtrlFrame, TouchFrame, VitaEnv};
+use vitars_core::guest_read::{CmpOp, ValType, WatchDecl};
+use vitars_core::timeline::{parse_input, InputSegment, SharedTimeline, Timeline, TimelineWorld};
+use vitars_core::{CtrlFrame, TouchFrame, VitaEnv};
 
-use vitars_runtime::software_rasterizer;
+use vitars_core::software_rasterizer;
 
 use vitars_native::observe;
 use vitars_native::observe::{format_f64, sample_watch, signature, write_shot};
@@ -57,13 +57,13 @@ pub struct SessionOpts {
     /// Where screenshots and logs are written. Never inside the repo.
     pub shot_dir: Option<PathBuf>,
     /// How many completed scenes the capture keeps
-    /// ([`Capture::scene_limit`](vitars_runtime::capture::Capture::scene_limit)).
+    /// ([`Capture::scene_limit`](vitars_core::capture::Capture::scene_limit)).
     ///
     /// ONE FRAME's worth, because a frame is not one scene. A racing title's race
     /// frame is fifteen scenes and only ONE of them holds the world; the last one
     /// submitted is the composite, so a session that kept a single scene could not see
     /// that title's racetrack at all and `locate` reported nothing while the whole
-    /// course was on screen. [`Capture::world_scene`](vitars_runtime::capture::Capture::world_scene)
+    /// course was on screen. [`Capture::world_scene`](vitars_core::capture::Capture::world_scene)
     /// picks the right one out of the retained frame, and this is what leaves it a
     /// frame to pick from.
     ///
@@ -398,7 +398,7 @@ impl Session {
             "map" => self.cmd_map(args),
             "surface" => self.cmd_surface(args),
             "camera" => Ok(self.cmd_camera(args)),
-            "calls" => Ok(vitars_runtime::vita::call_sites_report(
+            "calls" => Ok(vitars_core::vita::call_sites_report(
                 args.trim().parse().unwrap_or(30),
             )),
             "sprites" => Ok(self.cmd_sprites(args)),

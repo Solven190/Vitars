@@ -42,7 +42,7 @@ use vitars_playbook::tape::Tape;
 const POLL: Duration = Duration::from_millis(20);
 
 fn main() -> ExitCode {
-    vitars_runtime::knobs::adopt_legacy_env();
+    vitars_core::knobs::adopt_legacy_env();
     // The recompiled-shader path, as every headless run uses it (`anyrun`, `frame-replay`):
     // without it a `shot` drops every draw that carries the guest's own shaders, and a title
     // that draws only through them (all retail 3D) shoots as a bare clear colour. Set it
@@ -52,7 +52,7 @@ fn main() -> ExitCode {
         unsafe { std::env::set_var("VITARS_GXP_LIVE", "1") };
     }
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new(vitars_runtime::knobs::log_filter()))
+        .with_env_filter(tracing_subscriber::EnvFilter::new(vitars_core::knobs::log_filter()))
         .with_writer(std::io::stderr)
         .try_init();
 
@@ -87,7 +87,7 @@ fn main() -> ExitCode {
                 // Every VITARS_* diagnostic knob the workspace reads, generated
                 // from the source that reads it, so it is never out of date. Beats
                 // grepping the tree, which is how these were found until now.
-                print!("{}", vitars_runtime::knobs::INDEX);
+                print!("{}", vitars_core::knobs::INDEX);
                 return ExitCode::SUCCESS;
             }
             "-h" | "--help" => {

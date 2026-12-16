@@ -9,18 +9,18 @@ members = [
     "tests/conformance-harness",
     "tests/conformance-arm",
     "src/vitars-desktop",
-    "src/vitars-cpu",
+    "src/vitars-dynarmic",
     "src/vitars-frontend",
-    "src/vitars-renderer",
+    "src/vitars-gpu",
     "src/vitars-shader",
     "src/vitars-h264",
     "src/vitars-hostcall",
-    "src/vitars-ingest",
+    "src/vitars-package",
     "src/vitars-loader",
     "src/vitars-native",
     "src/vitars-platform",
     "tools/playbook",
-    "src/vitars-runtime",
+    "src/vitars-core",
 ]
 
 # ---------------------------------------------------------------------------------------

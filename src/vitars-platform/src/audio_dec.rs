@@ -10,7 +10,7 @@
 //! unit on return. `sceAudiodecDecode` DOES have to return it, which is
 //! why the caller runs ahead: it submits each access unit as the demuxer hands it to the
 //! title, and by the time the title asks for that frame's PCM it is already here. See
-//! `vitars_runtime::vita::audiodec`.
+//! `vitars_core::vita::audiodec`.
 
 /// One decoded frame of audio: interleaved signed-16.
 #[derive(Clone, Debug, Default)]

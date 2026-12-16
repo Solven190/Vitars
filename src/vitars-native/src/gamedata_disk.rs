@@ -2,8 +2,8 @@
 //! with files, so a native run keeps a title's progress across invocations.
 //!
 //! # There is one definition of what a save IS, and it is not here
-//! `vitars_runtime::gamedata` decides what may be in a container and
-//! `vitars_runtime::host_calls::is_persisted_mount` decides what is collected into one. This
+//! `vitars_core::gamedata` decides what may be in a container and
+//! `vitars_core::host_calls::is_persisted_mount` decides what is collected into one. This
 //! module moves opaque bytes between that container and a file. It cannot widen the export
 //! set, and an imported container is checked by the same parser the browser uses, so the two
 //! backends cannot drift into disagreeing about what a save is.
@@ -24,8 +24,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use vitars_runtime::gamedata::GameData;
-use vitars_runtime::host_calls::VitaState;
+use vitars_core::gamedata::GameData;
+use vitars_core::host_calls::VitaState;
 
 /// The container's file name inside a title's save directory. The same name the browser
 /// stores under, so a file copied from one to the other is the file the other expects.
@@ -82,7 +82,7 @@ impl SaveStore {
     /// deliberate - a save under an imperfect name beats no save - but the caller is
     /// expected to SAY which it used, because the two are not interchangeable.
     pub fn title_for(game_dir: &str, sfo: Option<&[u8]>) -> (String, bool) {
-        match sfo.and_then(vitars_ingest::sfo::title_id) {
+        match sfo.and_then(vitars_package::sfo::title_id) {
             Some(id) => (id, true),
             None => (Self::title_from_game_dir(game_dir), false),
         }
@@ -197,7 +197,7 @@ impl SaveStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vitars_runtime::DeterministicWorld;
+    use vitars_core::DeterministicWorld;
 
     fn new_state() -> VitaState {
         VitaState::new(0x1000, 0x10000, Box::new(DeterministicWorld::default()))

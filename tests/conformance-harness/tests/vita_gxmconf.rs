@@ -34,7 +34,7 @@ use std::rc::Rc;
 
 use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, GeneralRenderer, HostAbi, VitaEnv, Vm};
-use vitars_runtime::software_rasterizer::{render_scene, Framebuffer};
+use vitars_core::software_rasterizer::{render_scene, Framebuffer};
 
 const GXMCONF: &[u8] =
     include_bytes!("../conformance-vita/gxmconf-src/gxmconf.velf");
@@ -127,7 +127,7 @@ fn painted_in_columns(fb: &Framebuffer, x0: u32, x1: u32) -> usize {
 fn show_renderer_diagnostics() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::new(
-            vitars_runtime::knobs::log_filter(),
+            vitars_core::knobs::log_filter(),
         ))
         .with_writer(std::io::stderr)
         .try_init();

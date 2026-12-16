@@ -6,7 +6,7 @@
 //! Dynarmic is the only engine here; a title Dynarmic refuses to
 //! construct is a boot error, not a fallback.
 
-pub use vitars_runtime::{
+pub use vitars_core::{
     CtrlFrame, DeterministicWorld, Flags, GuestMemory, ImportDispatch, Record, Replay, RunResult,
     SvcOutcome, TouchFrame, VitaEnv, VitaState, World, WorldEvent, capture, nid,
     software_rasterizer,
@@ -21,7 +21,7 @@ pub mod smp {
     /// Whether this run asked for parallel guest threads. Always
     /// false; asking is warned about rather than silently dropped.
     pub fn enabled() -> bool {
-        if vitars_runtime::knobs::flag("VITARS_SMP") {
+        if vitars_core::knobs::flag("VITARS_SMP") {
             tracing::warn!(
                 target: "vitars::status",
                 "VITARS_SMP is set but Dynarmic runs the deterministic baton; SMP is ignored"
@@ -77,10 +77,10 @@ pub mod perf;
 /// has translated at run time. The records are the runtime's; a Dynarmic
 /// run translates nothing through the runtime-code path and reports the
 /// default stats.
-pub use vitars_runtime::{REG_COUNT, RuntimeStats, SP};
+pub use vitars_core::{REG_COUNT, RuntimeStats, SP};
 
 /// The disk backend for the guest's own saved state, through
-/// `vitars_runtime::gamedata`, which is the only thing that decides what
+/// `vitars_core::gamedata`, which is the only thing that decides what
 /// a save contains.
 pub mod gamedata_disk;
 pub use gamedata_disk::SaveStore;

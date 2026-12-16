@@ -1,5 +1,5 @@
 //! A wgpu (GPU) renderer over the captured GXM stream. Same input and same
-//! `Framebuffer` output as the software rasterizer in vitars-runtime, so the
+//! `Framebuffer` output as the software rasterizer in vitars-core, so the
 //! two are directly comparable (software is the oracle). The shader, pipeline,
 //! and per-draw encoding live in `vitars-platform` (`gpu::CubeRenderer`), so
 //! this native path and the browser WebGPU path draw identically. What stays
@@ -9,11 +9,11 @@
 //! the browser WebGPU backend build on the same shared pipeline.
 
 use pollster::block_on;
-use vitars_renderer::{
+use vitars_gpu::{
     depth_format, CubeRenderer, GxmRenderer,
 };
-use vitars_runtime::capture::Scene;
-use vitars_runtime::software_rasterizer::{Framebuffer, RenderSceneBuilder};
+use vitars_core::capture::Scene;
+use vitars_core::software_rasterizer::{Framebuffer, RenderSceneBuilder};
 
 const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -42,9 +42,9 @@ impl WgpuRenderer {
         let adapter_name = adapter.get_info().name;
 
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("vitars-renderer"),
-            required_features: vitars_renderer::wanted_features(&adapter),
-            required_limits: vitars_renderer::device_limits(&adapter),
+            label: Some("vitars-gpu"),
+            required_features: vitars_gpu::wanted_features(&adapter),
+            required_limits: vitars_gpu::device_limits(&adapter),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::default(),
             trace: wgpu::Trace::Off,
@@ -147,7 +147,7 @@ impl WgpuRenderer {
 /// The general GXM renderer bound to a headless device: the native oracle harness for
 /// [`GxmRenderer`]. Renders a captured scene through the same shared pipeline the
 /// browser canvas uses, reading pixels back so it is directly comparable to the
-/// software rasterizer (`vitars_runtime::software_rasterizer::render_scene`) - the correctness
+/// software rasterizer (`vitars_core::software_rasterizer::render_scene`) - the correctness
 /// check for the GPU path before it runs live in a browser.
 pub struct GeneralRenderer {
     device: wgpu::Device,
@@ -184,10 +184,10 @@ fn writeback_regions(scenes: &[Scene]) -> std::collections::HashMap<u32, Writeba
     scenes
         .iter()
         .filter_map(|s| s.color.as_ref())
-        .filter_map(|c| vitars_runtime::rtt_writeback::surface_for(scenes, c.data_addr))
+        .filter_map(|c| vitars_core::rtt_writeback::surface_for(scenes, c.data_addr))
         .map(|c| {
             let region =
-                vitars_runtime::rtt_writeback::writeback_region(scenes, c.data_addr, c.width, c.height, cap);
+                vitars_core::rtt_writeback::writeback_region(scenes, c.data_addr, c.width, c.height, cap);
             (c.data_addr, ((c.width, c.height), region))
         })
         .collect()
@@ -202,14 +202,14 @@ fn writeback_regions(scenes: &[Scene]) -> std::collections::HashMap<u32, Writeba
 ///
 /// `build` decodes the captured scene into the neutral render scene, `encode` is the
 /// three CPU phases inside the renderer (see
-/// [`EncodePhases`](vitars_renderer::EncodePhases)), and `submit` is
+/// [`EncodePhases`](vitars_gpu::EncodePhases)), and `submit` is
 /// submit-and-wait - the only figure here that contains GPU execution.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RenderSplit {
     pub build_ms: f64,
     pub encode_ms: f64,
     pub submit_ms: f64,
-    pub phases: vitars_renderer::EncodePhases,
+    pub phases: vitars_gpu::EncodePhases,
 }
 
 /// The adapter this renderer runs on: the high-performance one, unless `WGPU_ADAPTER_NAME`
@@ -305,8 +305,8 @@ impl GeneralRenderer {
         let software = is_software(&adapter.get_info());
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("vitars-gxm"),
-            required_features: vitars_renderer::wanted_features(&adapter),
-            required_limits: vitars_renderer::device_limits(&adapter),
+            required_features: vitars_gpu::wanted_features(&adapter),
+            required_limits: vitars_gpu::device_limits(&adapter),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::default(),
             trace: wgpu::Trace::Off,
@@ -325,8 +325,8 @@ impl GeneralRenderer {
             // The same poison list the browser fills, for the same reason: a refused pipeline
             // bound into a pass takes every other draw in the frame with it. The desktop is the
             // pixel oracle, so it must degrade the same way or the two renderers disagree about
-            // what a frame contains. See `vitars_renderer::note_device_error`.
-            vitars_renderer::note_device_error("wgpu", &msg);
+            // what a frame contains. See `vitars_gpu::note_device_error`.
+            vitars_gpu::note_device_error("wgpu", &msg);
         }));
         Some(Self::from_device(device, queue, OUTPUT_FORMAT, adapter_name, software))
     }
@@ -397,7 +397,7 @@ impl GeneralRenderer {
     }
 
     /// Set the GPU supersample factor (1 = off). Mirrors the software oracle's
-    /// [`render_scene_supersampled`](vitars_runtime::software_rasterizer::render_scene_supersampled) so
+    /// [`render_scene_supersampled`](vitars_core::software_rasterizer::render_scene_supersampled) so
     /// both paths antialias identically. See [`GxmRenderer::set_supersample`].
     pub fn set_supersample(&mut self, scale: u32) {
         self.gxm.set_supersample(scale);
@@ -658,7 +658,7 @@ impl GeneralRenderer {
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gxm-rtt-writeback") });
         let mut staged: Vec<(u32, u32, u32, u32, u32, bool, wgpu::Buffer)> = Vec::new();
-        let skip_sampled = vitars_runtime::rtt_writeback::writeback_skips_sampled();
+        let skip_sampled = vitars_core::rtt_writeback::writeback_skips_sampled();
         // The FLOAT targets too, read back as halves (8 bytes a texel) - `apply_one` encodes
         // them into the guest's own float format. See `rtt_writeback::encode_row_float`.
         let targets = self.gxm.rtt_targets().into_iter().chain(self.gxm.rtt_float_targets());
@@ -758,7 +758,7 @@ impl GeneralRenderer {
         // Row pitch for a texture->buffer copy must be a multiple of 256 bytes, so the
         // readback is padded and the padding stripped per row on the way out.
         const ALIGN: u32 = 256;
-        let skip_sampled = vitars_runtime::rtt_writeback::writeback_skips_sampled();
+        let skip_sampled = vitars_core::rtt_writeback::writeback_skips_sampled();
         // BOTH maps: the ordinary targets and the RAW 64-BIT ones, which live in their own
         // map (`GxmRenderer::rtt_raw`) and so have appeared in NO dump at all until now.
         let targets = self
@@ -791,7 +791,7 @@ impl GeneralRenderer {
             // A baseball title's crowd atlas (`0x8e20b030`, 256x256) is the last unmeasured input of
             // its washed-out close-up, and no instrument here could read it.
             let half = tex.format() == wgpu::TextureFormat::Rgba16Float;
-            let texel_bytes = if tex.format() == vitars_renderer::RAW64_FORMAT || half { 8 } else { 4 };
+            let texel_bytes = if tex.format() == vitars_gpu::RAW64_FORMAT || half { 8 } else { 4 };
             let padded = (w * texel_bytes).div_ceil(ALIGN) * ALIGN;
             let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("gxm-rtt-readback"),
@@ -852,7 +852,7 @@ impl GeneralRenderer {
             // address - 3 of 128 probe-atlas slots against 82 - and reasoning about WHEN each
             // file is written has now twice failed to explain it. The texture id settles the
             // only question that matters: whether the two dumps are reading the same texture.
-            if let Ok(v) = vitars_runtime::knobs::var("VITARS_RTT_CLEAR_PROBE")
+            if let Ok(v) = vitars_core::knobs::var("VITARS_RTT_CLEAR_PROBE")
                 && u32::from_str_radix(v.trim_start_matches("0x"), 16) == Ok(addr)
             {
                 let nonzero = rgba.chunks_exact(4).filter(|p| p != &[0, 0, 0, 0]).count();
@@ -1000,8 +1000,8 @@ impl GeneralRenderer {
 /// Strip a readback's row PADDING: `bytes_per_row` is rounded up to
 /// `COPY_BYTES_PER_ROW_ALIGNMENT` for the copy, and a `Framebuffer` is tightly packed.
 /// A no-op copy when the two already agree, which is every panel-width frame.
-pub use vitars_runtime::rtt_writeback::apply_rtt_writebacks;
-use vitars_runtime::rtt_writeback::rtt_writeback_texels;
+pub use vitars_core::rtt_writeback::apply_rtt_writebacks;
+use vitars_core::rtt_writeback::rtt_writeback_texels;
 
 fn is_bgra(f: wgpu::TextureFormat) -> bool {
     matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb)
@@ -1090,7 +1090,7 @@ mod f16_tests {
 
 #[cfg(test)]
 mod writeback_tests {
-    use vitars_runtime::rtt_writeback::nothing_written_here;
+    use vitars_core::rtt_writeback::nothing_written_here;
 
     /// The gate that keeps the render-target writeback off memory a title composed itself.
     #[test]

@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex};
 
 use vitars_frontend::meta::{AddonMeta, RepatchMeta, TitleMeta};
 use vitars_frontend::settings::{self, Settings};
-use vitars_ingest::stream::{self, ByteSource, DumpSink};
-use vitars_ingest::{Error, validate_relative_path};
+use vitars_package::stream::{self, ByteSource, DumpSink};
+use vitars_package::{Error, validate_relative_path};
 
 pub fn home() -> PathBuf {
     if let Some(h) =
@@ -61,7 +61,7 @@ pub fn title_dir(id: &str) -> PathBuf {
 pub fn addons_dir(id: &str) -> PathBuf {
     home().join("addons").join(id)
 }
-/// Where a title's rePatch overlay lives (see `vitars_ingest::repatch`).
+/// Where a title's rePatch overlay lives (see `vitars_package::repatch`).
 pub fn repatch_dir(id: &str) -> PathBuf {
     home().join("repatch").join(id)
 }
@@ -101,7 +101,7 @@ pub fn gamedata_info(profile: &str, id: &str) -> Option<(u64, u64)> {
 /// What a game-data container holds, from the parser a run restores it with - so what a
 /// person is told before an upload is what the next run will actually put back.
 pub fn describe_gamedata(zip: &[u8]) -> Result<String, String> {
-    let (data, refused) = vitars_runtime::gamedata::GameData::from_zip(zip)?;
+    let (data, refused) = vitars_core::gamedata::GameData::from_zip(zip)?;
     let mut out = data.summary();
     if !refused.is_empty() {
         out.push_str(&format!(
@@ -179,13 +179,13 @@ pub fn gamedata_bundle(profile: &str) -> Vec<u8> {
                 .map(|b| (format!("{id}.zip"), b))
         })
         .collect();
-    vitars_ingest::zip::write_zip(&entries)
+    vitars_package::zip::write_zip(&entries)
 }
 
 /// The `<TITLE_ID>.zip` entries of a bundle, each checked to parse.
 pub fn read_gamedata_bundle(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
-    use vitars_ingest::vfs::Vfs;
-    let vfs = vitars_ingest::zip::read_zip(bytes).map_err(|e| e.to_string())?;
+    use vitars_package::vfs::Vfs;
+    let vfs = vitars_package::zip::read_zip(bytes).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for name in vfs.list() {
         let Some(id) = name.strip_suffix(".zip").filter(|id| valid_profile(id)) else {
@@ -451,7 +451,7 @@ pub fn import_addon_from(
         return Err("this pkg has no work.bin and none was found beside it".into());
     }
     let cid = p.content_id.clone().unwrap_or_default();
-    let name = vitars_ingest::addcont::dir_name(&cid)
+    let name = vitars_package::addcont::dir_name(&cid)
         .ok_or_else(|| format!("content id {cid:?} names no add-on directory"))?
         .to_string();
     progress.lock().unwrap().probe = Some(ProbeCard {
@@ -510,7 +510,7 @@ pub fn import_addon_from(
 
 /// `id`'s rePatch overlay, if one finished importing.
 pub fn read_repatch(id: &str) -> Option<RepatchMeta> {
-    let s = fs::read_to_string(repatch_dir(id).join(vitars_ingest::repatch::RECORD)).ok()?;
+    let s = fs::read_to_string(repatch_dir(id).join(vitars_package::repatch::RECORD)).ok()?;
     let m: RepatchMeta = serde_json::from_str(&s).ok()?;
     (m.title_id == id).then_some(m)
 }
@@ -537,7 +537,7 @@ pub fn remove_repatch(id: &str) -> std::io::Result<()> {
 }
 
 fn write_repatch_record(dir: &Path, m: &RepatchMeta) -> Result<(), String> {
-    let path = dir.join(vitars_ingest::repatch::RECORD);
+    let path = dir.join(vitars_package::repatch::RECORD);
     fs::write(
         path,
         serde_json::to_string_pretty(m).map_err(|e| e.to_string())?,
@@ -569,7 +569,7 @@ pub fn import_repatch_from(
 /// What the library holds for `id` - its `app0:` top level and installed add-ons - for placing an
 /// overlay's files (see `repatch::GameIndex`). Empty, and so unchecked, for a title the library
 /// does not have (`--repatch` beside `--game <dir>`).
-fn repatch_game(id: &str) -> vitars_ingest::repatch::GameIndex {
+fn repatch_game(id: &str) -> vitars_package::repatch::GameIndex {
     let top: Vec<String> = fs::read_dir(title_dir(id).join("files"))
         .map(|rd| {
             rd.filter_map(|e| e.ok())
@@ -578,7 +578,7 @@ fn repatch_game(id: &str) -> vitars_ingest::repatch::GameIndex {
         })
         .unwrap_or_default();
     let addons: Vec<String> = list_addons(id).into_iter().map(|a| a.dir).collect();
-    vitars_ingest::repatch::GameIndex::new(
+    vitars_package::repatch::GameIndex::new(
         top.iter().map(String::as_str),
         addons.iter().map(String::as_str),
     )
@@ -613,7 +613,7 @@ pub fn import_repatch_into(
             Ok(())
         };
         // A desktop folder pick lists paths below the folder, so there is no picked root to drop.
-        let got = vitars_ingest::repatch::import(
+        let got = vitars_package::repatch::import(
             Rc::new(src),
             id,
             false,

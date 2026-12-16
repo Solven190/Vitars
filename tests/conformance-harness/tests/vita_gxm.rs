@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, GeneralRenderer, HostAbi, VitaEnv, Vm};
-use vitars_runtime::software_rasterizer::{render_scene, Framebuffer};
+use vitars_core::software_rasterizer::{render_scene, Framebuffer};
 
 const GXMTRI: &[u8] = include_bytes!("../conformance-vita/gxmtri-src/gxmtri.velf");
 

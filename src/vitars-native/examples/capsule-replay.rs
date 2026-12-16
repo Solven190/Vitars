@@ -1,4 +1,4 @@
-//! Re-render a captured draw ([`vitars_runtime::capsule`]) offline, in a second, instead of
+//! Re-render a captured draw ([`vitars_core::capsule`]) offline, in a second, instead of
 //! replaying the title to reach it.
 //!
 //! ```text
@@ -14,7 +14,7 @@
 //! Every `VITARS_GXP_*` knob applies here exactly as it does live, because this runs the same
 //! recompiler, the same linker and the same pipeline build - that is the whole point. What it
 //! cannot reproduce is everything OUTSIDE the one draw, which it prints on every run rather
-//! than leaving to be discovered; see [`vitars_runtime::capsule::CAVEATS`].
+//! than leaving to be discovered; see [`vitars_core::capsule::CAVEATS`].
 //!
 //! It also prints the dominant colours of what it rendered. Reading a probe by eye is how a
 //! whole session's attribution went to the wrong shader pair
@@ -23,8 +23,8 @@
 
 use std::collections::HashMap;
 use vitars_native::GeneralRenderer;
-use vitars_runtime::capsule::{Capsule, CAVEATS};
-use vitars_runtime::capture::Scene;
+use vitars_core::capsule::{Capsule, CAVEATS};
+use vitars_core::capture::Scene;
 
 /// `VITARS_CAPSULE_DUMP_SA=1`: print this draw's uniform banks - `frag_sa` with the GUEST
 /// ADDRESS it was read from, `vert_sa`, and every vertex memory window - as f32 registers.
@@ -377,7 +377,7 @@ fn main() {
         // to nothing is a decoder bug; one that decodes to something the shader then multiplies
         // away is not, and only the second mean separates them. `--dump-tex <dir>` writes the
         // decoded image so it can be looked at.
-        let (dw, dh, rgba) = vitars_runtime::software_rasterizer::decode_texture_rgba8(t);
+        let (dw, dh, rgba) = vitars_core::software_rasterizer::decode_texture_rgba8(t);
         let dmean = if rgba.is_empty() {
             0.0
         } else {
@@ -389,7 +389,7 @@ fn main() {
             // A cube map decodes to its six faces stacked; write them all, one under another, so
             // the dump shows every face rather than the first.
             let rows = if dw == 0 { dh } else { (rgba.len() / (dw as usize * 4)) as u32 };
-            if let Err(e) = std::fs::write(&path, vitars_runtime::software_rasterizer::rgba_to_png(dw, rows, &rgba)) {
+            if let Err(e) = std::fs::write(&path, vitars_core::software_rasterizer::rgba_to_png(dw, rows, &rgba)) {
                 eprintln!("  cannot write {}: {e}", path.display());
             } else {
                 eprintln!("  wrote {}", path.display());

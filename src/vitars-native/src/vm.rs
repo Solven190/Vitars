@@ -14,10 +14,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use vitars_cpu::backend::{DEFAULT_CODE_CACHE, DynarmicBackend, Monitor};
-use vitars_cpu::{CpuBackend, CpuState, Exit, GuestMemory, HintKind, MemFault};
+use vitars_dynarmic::backend::{DEFAULT_CODE_CACHE, DynarmicBackend, Monitor};
+use vitars_dynarmic::{CpuBackend, CpuState, Exit, GuestMemory, HintKind, MemFault};
 use vitars_loader::Extern;
-use vitars_runtime::{Flags, ImportDispatch, REG_COUNT, RunResult, SP, SliceMemory, SvcOutcome};
+use vitars_core::{Flags, ImportDispatch, REG_COUNT, RunResult, SP, SliceMemory, SvcOutcome};
 
 use crate::RunError;
 
@@ -634,8 +634,8 @@ impl Vm {
     /// Service one import trap. `Err(outcome)` ends the call.
     fn dispatch_import(&mut self, index: u32, budget: &mut Option<u64>) -> Result<(), CallOutcome> {
         let mut regs = self.backend.state().regs;
-        let mut vfp = [0u32; vitars_runtime::VFP_ARG_COUNT];
-        vfp.copy_from_slice(&self.backend.state().ext_regs[..vitars_runtime::VFP_ARG_COUNT]);
+        let mut vfp = [0u32; vitars_core::VFP_ARG_COUNT];
+        vfp.copy_from_slice(&self.backend.state().ext_regs[..vitars_core::VFP_ARG_COUNT]);
         let outcome = match self.import_env.as_mut() {
             Some(env) => {
                 let mut mem = SliceMemory(&mut self.mem.bytes);
@@ -651,7 +651,7 @@ impl Vm {
         };
         let state = self.backend.state_mut();
         state.regs = regs;
-        state.ext_regs[..vitars_runtime::VFP_ARG_COUNT].copy_from_slice(&vfp);
+        state.ext_regs[..vitars_core::VFP_ARG_COUNT].copy_from_slice(&vfp);
         self.backend.clear_cache();
 
         // A library calling back into the title before it returns:
@@ -719,8 +719,8 @@ impl Vm {
             return Ok(SvcOutcome::Halt);
         }
         let mut regs = self.backend.state().regs;
-        let mut vfp = [0u32; vitars_runtime::VFP_ARG_COUNT];
-        vfp.copy_from_slice(&self.backend.state().ext_regs[..vitars_runtime::VFP_ARG_COUNT]);
+        let mut vfp = [0u32; vitars_core::VFP_ARG_COUNT];
+        vfp.copy_from_slice(&self.backend.state().ext_regs[..vitars_core::VFP_ARG_COUNT]);
         let outcome = match self.import_env.as_mut() {
             Some(env) => {
                 env.guest_call_returned(thid, r0, r1, &SliceMemory(&mut self.mem.bytes), self.base);
@@ -733,7 +733,7 @@ impl Vm {
         };
         let state = self.backend.state_mut();
         state.regs = regs;
-        state.ext_regs[..vitars_runtime::VFP_ARG_COUNT].copy_from_slice(&vfp);
+        state.ext_regs[..vitars_core::VFP_ARG_COUNT].copy_from_slice(&vfp);
         self.backend.clear_cache();
         Ok(outcome)
     }

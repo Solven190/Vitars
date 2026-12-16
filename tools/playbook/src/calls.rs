@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use vitars_runtime::observer::ObservedCall;
-use vitars_runtime::guest_read::GuestRead;
+use vitars_core::observer::ObservedCall;
+use vitars_core::guest_read::GuestRead;
 
 pub const MAX_SLOTS: usize = 64;
 
@@ -123,7 +123,7 @@ pub fn note(call: &ObservedCall<'_>) {
     for (i, s) in SLOTS.iter().enumerate().take(used) {
         let nid = s.nid.load(Ordering::Relaxed);
         if nid == 0 {
-            let n = *name.get_or_insert_with(|| vitars_runtime::nid::name(call.nid));
+            let n = *name.get_or_insert_with(|| vitars_core::nid::name(call.nid));
             if n != meta(i).name {
                 continue;
             }
@@ -197,15 +197,15 @@ impl Discovery {
         for (nid, (first, last, n)) in calls {
             s.push_str(&format!(
                 "  f{first:<6} f{last:<6} x{n:<8} {}\n",
-                match vitars_runtime::nid::name(*nid) {
-                    vitars_runtime::nid::UNKNOWN_NAME => format!("nid {nid:#010x}"),
+                match vitars_core::nid::name(*nid) {
+                    vitars_core::nid::UNKNOWN_NAME => format!("nid {nid:#010x}"),
                     name => name.to_string(),
                 }
             ));
         }
         s.push_str("DISCOVER string arguments, by first display frame:\n");
         for ((frame, nid, reg), text) in &self.strings {
-            s.push_str(&format!("  f{frame:<6} {} r{reg} {text:?}\n", vitars_runtime::nid::name(*nid)));
+            s.push_str(&format!("  f{frame:<6} {} r{reg} {text:?}\n", vitars_core::nid::name(*nid)));
         }
         s
     }

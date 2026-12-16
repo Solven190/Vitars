@@ -16,8 +16,8 @@ use std::rc::Rc;
 
 use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, GeneralRenderer, HostAbi, VitaEnv, Vm};
-use vitars_runtime::capture::Scene;
-use vitars_runtime::software_rasterizer::Framebuffer;
+use vitars_core::capture::Scene;
+use vitars_core::software_rasterizer::Framebuffer;
 
 const GXMCONF: &[u8] =
     include_bytes!("../conformance-vita/gxmconf-src/gxmconf.velf");
@@ -79,7 +79,7 @@ fn captured_scenes(what: &str) -> Option<Vec<Scene>> {
         eprintln!("software adapter on Windows ({adapter}): {what} not checked here");
         return None;
     }
-    vitars_runtime::knobs::set_override("VITARS_GXP_LIVE", "1");
+    vitars_core::knobs::set_override("VITARS_GXP_LIVE", "1");
     let m = loader::load(GXMCONF).expect("load gxmconf.velf");
     let inputs = m.program_inputs();
     let imports: Vec<(u32, u32)> = m.imports.iter().map(|i| (i.library_nid, i.func_nid)).collect();

@@ -18,9 +18,9 @@
 //! loop calls [`on_display_frame`] from its own. Call counting ([`crate::calls`]) is lock-free.
 use std::sync::Mutex;
 
-use vitars_runtime::observer::{self, HostCallObserver, ObservedCall};
-use vitars_runtime::guest_read::GuestRead;
-use vitars_runtime::{CtrlFrame, TouchFrame};
+use vitars_core::observer::{self, HostCallObserver, ObservedCall};
+use vitars_core::guest_read::GuestRead;
+use vitars_core::{CtrlFrame, TouchFrame};
 
 use crate::calls;
 use crate::cue::{Armed, CueDef, CueId, CueState};
@@ -30,11 +30,11 @@ use crate::vm::{self, LuaVm};
 
 /// The pad reads that define an input frame.
 const PAD_READS: &[u32] = &[
-    vitars_runtime::nid::ctrl::PEEK_BUFFER_POSITIVE,
-    vitars_runtime::nid::ctrl::PEEK_BUFFER_POSITIVE2,
-    vitars_runtime::nid::ctrl::READ_BUFFER_POSITIVE,
-    vitars_runtime::nid::ctrl::PEEK_BUFFER_NEGATIVE,
-    vitars_runtime::nid::ctrl::READ_BUFFER_NEGATIVE,
+    vitars_core::nid::ctrl::PEEK_BUFFER_POSITIVE,
+    vitars_core::nid::ctrl::PEEK_BUFFER_POSITIVE2,
+    vitars_core::nid::ctrl::READ_BUFFER_POSITIVE,
+    vitars_core::nid::ctrl::PEEK_BUFFER_NEGATIVE,
+    vitars_core::nid::ctrl::READ_BUFFER_NEGATIVE,
 ];
 
 /// A playbook that makes this many requests in one resume without ever waiting on the game
@@ -1005,7 +1005,7 @@ mod tests {
         }
     }
 
-    const PAD: u32 = vitars_runtime::nid::ctrl::PEEK_BUFFER_POSITIVE;
+    const PAD: u32 = vitars_core::nid::ctrl::PEEK_BUFFER_POSITIVE;
 
     /// One display frame of a fake game: optionally make `call`, then read the pad.
     fn frame(display: u64, mem: &Mem, call: Option<u32>) -> CtrlFrame {
@@ -1045,7 +1045,7 @@ mod tests {
         "#;
         start(opts(), src, Some(Box::new(MluaVm::new()))).unwrap();
         let mut mem = Mem { value: 0 };
-        let open = vitars_runtime::nid::iofilemgr::IO_OPEN;
+        let open = vitars_core::nid::iofilemgr::IO_OPEN;
         let mut seen = Vec::new();
         for f in 1..=40u64 {
             if f == 20 {

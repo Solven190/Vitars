@@ -9,8 +9,8 @@
 
 use std::path::{Path, PathBuf};
 
-use vitars_runtime::guest_read::WatchDecl;
-use vitars_runtime::{software_rasterizer, VitaEnv};
+use vitars_core::guest_read::WatchDecl;
+use vitars_core::{software_rasterizer, VitaEnv};
 
 use crate::ThreadedScheduler;
 
@@ -22,7 +22,7 @@ pub const CLEAR: [u8; 4] = [0, 0, 0, 255];
 /// Reads guest memory through a scheduler, for the shared watch sampler.
 struct SchedRead<'a>(&'a ThreadedScheduler<VitaEnv>);
 
-impl vitars_runtime::guest_read::GuestRead for SchedRead<'_> {
+impl vitars_core::guest_read::GuestRead for SchedRead<'_> {
     fn read_into(&self, addr: u32, out: &mut [u8]) -> bool {
         self.0.read_guest_into(addr, out)
     }
@@ -35,7 +35,7 @@ impl vitars_runtime::guest_read::GuestRead for SchedRead<'_> {
 /// in a native tool and in the browser. A second copy of four lines of
 /// decode looks harmless right up to the point where one of them is fixed.
 pub fn sample_watch(sched: &ThreadedScheduler<VitaEnv>, w: &WatchDecl) -> Option<f64> {
-    vitars_runtime::guest_read::sample_watch(&SchedRead(sched), w)
+    vitars_core::guest_read::sample_watch(&SchedRead(sched), w)
 }
 
 /// Render the current frame to `<dir>/<name>.png`. Returns the written path, or `None`
@@ -80,15 +80,15 @@ pub fn write_shot(
 }
 
 /// The determinism signature over a run's observable output. Delegates to
-/// [`Capture::signature`](vitars_runtime::capture::Capture::signature), which is the
+/// [`Capture::signature`](vitars_core::capture::Capture::signature), which is the
 /// one definition - it also folds in scenes a bounded-retention run has already
 /// evicted, so a long session and a short one agree.
-pub fn signature(cap: &vitars_runtime::capture::Capture) -> u64 {
+pub fn signature(cap: &vitars_core::capture::Capture) -> u64 {
     cap.signature()
 }
 
 /// Format an `f64` compactly: integers without a trailing `.0`. The shared formatter, so
 /// a value reads identically in a session, a tool's report and the browser.
 pub fn format_f64(x: f64) -> String {
-    vitars_runtime::guest_read::format_f64(x)
+    vitars_core::guest_read::format_f64(x)
 }

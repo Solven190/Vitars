@@ -5,8 +5,8 @@
 //! mode, that reproduces the run byte for byte. The format is in the crate README.
 use std::fmt::Write as _;
 
-use vitars_runtime::timeline::{InputSegment, BUTTON_NAMES};
-use vitars_runtime::{CtrlFrame, TouchFrame};
+use vitars_core::timeline::{InputSegment, BUTTON_NAMES};
+use vitars_core::{CtrlFrame, TouchFrame};
 
 /// The first line of every tape, and its version.
 pub const MAGIC: &str = "vitars-tape 1";

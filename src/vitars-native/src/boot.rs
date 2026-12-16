@@ -5,13 +5,13 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use vitars_ingest::pipeline::{
+use vitars_package::pipeline::{
     GameModule, decrypt_container, dump_root, exec_rel_path, mount_dump_lazy,
 };
-use vitars_ingest::vfs::{DirVfs, MemVfs, Vfs};
+use vitars_package::vfs::{DirVfs, MemVfs, Vfs};
 use vitars_loader as loader;
-use vitars_runtime::host_calls::{FileBacking, vfs_key};
-use vitars_runtime::link::link;
+use vitars_core::host_calls::{FileBacking, vfs_key};
+use vitars_core::link::link;
 
 use crate::{ThreadedScheduler, VitaEnv};
 
@@ -36,7 +36,7 @@ struct ContentOverlay {
 /// input. Shared by the desktop front-end, the boot probe, the resident session and the tools.
 pub fn boot_retail(
     dir: &str,
-    world: Box<dyn vitars_runtime::World + Send>,
+    world: Box<dyn vitars_core::World + Send>,
     quantum_fuel: u64,
 ) -> Result<ThreadedScheduler<VitaEnv>, String> {
     boot_retail_exec(dir, world, quantum_fuel, None)
@@ -48,7 +48,7 @@ pub fn boot_retail(
 ///
 pub fn boot_retail_exec(
     dir: &str,
-    world: Box<dyn vitars_runtime::World + Send>,
+    world: Box<dyn vitars_core::World + Send>,
     quantum_fuel: u64,
     main_exec: Option<&str>,
 ) -> Result<ThreadedScheduler<VitaEnv>, String> {
@@ -60,7 +60,7 @@ pub fn boot_retail_exec(
 /// rePatch add-on files likewise win over installed add-ons.
 pub fn boot_retail_exec_content(
     dir: &str,
-    world: Box<dyn vitars_runtime::World + Send>,
+    world: Box<dyn vitars_core::World + Send>,
     quantum_fuel: u64,
     main_exec: Option<&str>,
     content: Option<&BootContent>,
@@ -88,7 +88,7 @@ pub fn boot_retail_exec_content(
     };
     let overlays = load_content(content)?;
     for overlay in &overlays {
-        vitars_ingest::repatch::apply_code(
+        vitars_package::repatch::apply_code(
             &mut modules,
             &mut execs,
             overlay
@@ -287,7 +287,7 @@ fn walk_files(root: &Path, prefix: &str) -> Result<Vec<(String, PathBuf)>, Strin
                     .collect::<Vec<_>>()
                     .join("/");
                 let rel = format!("{prefix}{rel}");
-                vitars_ingest::validate_relative_path(&rel)
+                vitars_package::validate_relative_path(&rel)
                     .map_err(|e| format!("content {rel}: {e}"))?;
                 if !seen.insert(rel.to_ascii_lowercase()) {
                     return Err(format!("content {rel}: duplicate path"));
@@ -332,7 +332,7 @@ fn load_content(content: Option<&BootContent>) -> Result<Vec<ContentOverlay>, St
     {
         let overlay = dump_overlay(update, "update")?;
         if !content.title_id.is_empty()
-            && vitars_ingest::addcont::title_id(&overlay.content_id)
+            && vitars_package::addcont::title_id(&overlay.content_id)
                 != Some(content.title_id.as_str())
         {
             tracing::warn!(target: "vitars::native", "skipping update for another title");
@@ -342,26 +342,26 @@ fn load_content(content: Option<&BootContent>) -> Result<Vec<ContentOverlay>, St
     }
     if let Some(repatch) = &content.repatch
         && repatch.is_dir()
-        && !record_disabled(repatch, vitars_ingest::repatch::RECORD)?
+        && !record_disabled(repatch, vitars_package::repatch::RECORD)?
     {
-        let code_names = record_strings(repatch, vitars_ingest::repatch::RECORD, "code")?;
-        let code = vitars_ingest::repatch::read_code(&code_names, |p| {
+        let code_names = record_strings(repatch, vitars_package::repatch::RECORD, "code")?;
+        let code = vitars_package::repatch::read_code(&code_names, |p| {
             std::fs::read(repatch.join(p)).map_err(|e| format!("rePatch {p}: {e}"))
         })?;
         let mut addcont = Vec::new();
-        for name in record_strings(repatch, vitars_ingest::repatch::RECORD, "addcont")? {
+        for name in record_strings(repatch, vitars_package::repatch::RECORD, "addcont")? {
             if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
                 return Err(format!("rePatch: invalid add-on directory {name:?}"));
             }
             let dir = repatch
-                .join(vitars_ingest::repatch::ADDCONT_DIR)
+                .join(vitars_package::repatch::ADDCONT_DIR)
                 .join(&name);
             addcont.push((name, walk_files(&dir, "")?));
         }
         overlays.push(ContentOverlay {
             addons_only: false,
             content_id: String::new(),
-            app_files: walk_files(&repatch.join(vitars_ingest::repatch::APP_DIR), "")?,
+            app_files: walk_files(&repatch.join(vitars_package::repatch::APP_DIR), "")?,
             addcont,
             code,
         });
@@ -390,9 +390,9 @@ fn load_content(content: Option<&BootContent>) -> Result<Vec<ContentOverlay>, St
             }
             let overlay = dump_overlay(&dir, "add-on")?;
             if (!content.title_id.is_empty()
-                && vitars_ingest::addcont::title_id(&overlay.content_id)
+                && vitars_package::addcont::title_id(&overlay.content_id)
                     != Some(content.title_id.as_str()))
-                || vitars_ingest::addcont::dir_name(&overlay.content_id) != Some(name.as_str())
+                || vitars_package::addcont::dir_name(&overlay.content_id) != Some(name.as_str())
             {
                 return Err(format!(
                     "add-on {}: content id does not name its directory",
@@ -520,10 +520,10 @@ mod tests {
     fn write_dump(dir: &Path, content_id: &str, file: &str, bytes: &[u8]) {
         std::fs::create_dir_all(dir.join("files")).unwrap();
         std::fs::write(
-            dir.join(vitars_ingest::pipeline::DUMP_MANIFEST),
+            dir.join(vitars_package::pipeline::DUMP_MANIFEST),
             format!(
                 "{}\ncontent_id={content_id}\n",
-                vitars_ingest::pipeline::DUMP_MAGIC
+                vitars_package::pipeline::DUMP_MAGIC
             ),
         )
         .unwrap();

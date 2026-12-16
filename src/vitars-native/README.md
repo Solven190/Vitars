@@ -6,7 +6,7 @@
 
 OS-level mechanisms shared by the desktop and Android hosts: the Dynarmic
 CPU engine wiring, the retail boot path, and the render/save seams around
-them. The engine-agnostic core lives in vitars-runtime.
+them. The engine-agnostic core lives in vitars-core.
 
 ## Host engine
 
@@ -29,7 +29,7 @@ them. The engine-agnostic core lives in vitars-runtime.
 
 ## Workers and the CPU/host-service split (design)
 
-See vitars-runtime for the concurrency model, ABI, and World trait. This crate
+See vitars-core for the concurrency model, ABI, and World trait. This crate
 owns the native realization of it.
 
 - **Cooperative guest threads**: all guest threads run one-at-a-time on a

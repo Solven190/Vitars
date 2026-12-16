@@ -5,7 +5,7 @@
 //!
 //! This crate stays dependency-light and pulls in no OS-specific crates, so the
 //! runtime can depend on it for the neutral types without pulling in wgpu or a
-//! decoder. The renderer itself lives in `vitars-renderer`.
+//! decoder. The renderer itself lives in `vitars-gpu`.
 
 pub mod diag;
 /// What the RUST HEAP holds right now, and the most it has ever held - see [`heap`].

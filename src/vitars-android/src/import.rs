@@ -13,12 +13,12 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use vitars_frontend::meta::{AddonMeta, RepatchMeta, UpdateMeta};
-use vitars_ingest::pipeline::{
+use vitars_package::pipeline::{
     DUMP_MAGIC, DUMP_MANIFEST, LEGACY_DUMP_MANIFEST, is_dump_magic,
 };
-use vitars_ingest::rif::{decode_zrif, zrif_shape_hint};
-use vitars_ingest::stream::{self, ByteSource, DumpSink};
-use vitars_ingest::{Error, validate_relative_path};
+use vitars_package::rif::{decode_zrif, zrif_shape_hint};
+use vitars_package::stream::{self, ByteSource, DumpSink};
+use vitars_package::{Error, validate_relative_path};
 
 /// Live import state shared with the JNI progress and cancel entries.
 pub struct ImportControl {
@@ -936,7 +936,7 @@ pub fn run_content_import(
                     .collect()
             })
             .unwrap_or_default();
-        let game = vitars_ingest::repatch::GameIndex::new(
+        let game = vitars_package::repatch::GameIndex::new(
             top.iter().map(String::as_str),
             addons.iter().map(String::as_str),
         );
@@ -947,7 +947,7 @@ pub fn run_content_import(
             let mut sink = DirSink::new(tmp.clone());
             let report_control = control.clone();
             let mut report = move |progress: stream::Progress<'_>| report_control.report(progress);
-            let got = vitars_ingest::repatch::import(
+            let got = vitars_package::repatch::import(
                 src,
                 title_id,
                 false,
@@ -970,7 +970,7 @@ pub fn run_content_import(
                 disabled: false,
             };
             write_record(
-                &tmp.join(vitars_ingest::repatch::RECORD),
+                &tmp.join(vitars_package::repatch::RECORD),
                 &serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?,
             )?;
             sync_dir(&tmp);
@@ -1003,7 +1003,7 @@ pub fn run_content_import(
         return Err("this content has no content id".into());
     }
     if let Some(cid) = p.content_id.as_deref()
-        && vitars_ingest::addcont::title_id(cid) != Some(title_id)
+        && vitars_package::addcont::title_id(cid) != Some(title_id)
     {
         return Err(format!(
             "this content belongs to another title, not {title_id}"
@@ -1017,7 +1017,7 @@ pub fn run_content_import(
                 );
             }
             let cid = p.content_id.clone().unwrap_or_default();
-            vitars_ingest::addcont::dir_name(&cid)
+            vitars_package::addcont::dir_name(&cid)
                 .ok_or_else(|| format!("content id {cid:?} names no add-on directory"))?
                 .to_string()
         }
@@ -1128,7 +1128,7 @@ pub fn run_content_import(
                 let code_hash = if code.is_empty() {
                     String::new()
                 } else {
-                    vitars_ingest::repatch::code_hash(
+                    vitars_package::repatch::code_hash(
                         code.iter().map(|(p, b)| (p.as_str(), b.as_slice())),
                     )
                 };

@@ -13,7 +13,7 @@ diagnostics, heap accounting, and the knob override table.
 - **Video and audio** decoding are trait contracts here; the platform-decoder
   implementations sit behind the `video` / `aac` features, and the engine holds
   only the trait objects.
-- The renderer is not here: `vitars-renderer` draws the neutral scene types this
+- The renderer is not here: `vitars-gpu` draws the neutral scene types this
   crate defines, so the runtime never pulls in wgpu.
 
 ## Dependency posture
@@ -25,7 +25,7 @@ diagnostics, heap accounting, and the knob override table.
 
 - A neutral draw-batch type is the currency from capture to renderer, so the
   renderer never sees guest structures.
-- `vitars-renderer`'s `GxmRenderer` is the real path: it links a guest
+- `vitars-gpu`'s `GxmRenderer` is the real path: it links a guest
   vertex+fragment shader pair through the clean-room GXP recompiler and draws
   with the title's own shading.
 - Fixed-function is the **fallback only**, and a pair that falls back **reports

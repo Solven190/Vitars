@@ -11,10 +11,10 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
 use pollster::block_on;
-use vitars_renderer::present_scale::Scaler;
-use vitars_renderer::{depth_format, device_limits, note_device_error, wanted_features};
+use vitars_gpu::present_scale::Scaler;
+use vitars_gpu::{depth_format, device_limits, note_device_error, wanted_features};
 use vitars_native::{GeneralRenderer, apply_rtt_writebacks};
-use vitars_runtime::capture::{DisplayFrame, Scene};
+use vitars_core::capture::{DisplayFrame, Scene};
 
 // Background clear, matching the desktop shell and the browser path.
 pub const CLEAR: [u8; 4] = [16, 16, 24, 255];

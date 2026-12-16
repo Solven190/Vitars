@@ -192,18 +192,18 @@ fn main() {
 /// imported to `<game dir>.repatch` (beside the game, never inside it) for the title the game's
 /// dump names.
 fn repatch_arg(path: &std::path::Path, game: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    if path.join(vitars_ingest::repatch::RECORD).is_file() {
+    if path.join(vitars_package::repatch::RECORD).is_file() {
         return Ok(path.to_path_buf());
     }
-    let manifest = std::fs::read_to_string(game.join(vitars_ingest::pipeline::DUMP_MANIFEST))
+    let manifest = std::fs::read_to_string(game.join(vitars_package::pipeline::DUMP_MANIFEST))
         .or_else(|_| {
-            std::fs::read_to_string(game.join(vitars_ingest::pipeline::LEGACY_DUMP_MANIFEST))
+            std::fs::read_to_string(game.join(vitars_package::pipeline::LEGACY_DUMP_MANIFEST))
         })
         .map_err(|e| format!("the game at {} has no dump manifest to name its title ({e})", game.display()))?;
     let id = manifest
         .lines()
         .find_map(|l| l.strip_prefix("content_id="))
-        .and_then(vitars_ingest::addcont::title_id)
+        .and_then(vitars_package::addcont::title_id)
         .ok_or("the game's dump manifest names no title id")?
         .to_string();
     let mut dest = game.as_os_str().to_owned();

@@ -26,7 +26,7 @@ function and let it generate the calling-convention plumbing.
 ## Boundary
 
 - **Generates the shuffle, never behavior.** Semantics stay hand-written in
-  `vitars-runtime` because that is the reverse-engineered half, and the half
+  `vitars-core` because that is the reverse-engineered half, and the half
   that can be wrong.
 - No stub or default expansion. An unimplemented host call hard-fails by name so
   it gets implemented, rather than returning a plausible zero.

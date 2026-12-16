@@ -91,7 +91,7 @@ static void *gpu_alloc(SceKernelMemBlockType type, unsigned int size,
 		size = ALIGN(size, 4 * 1024);
 	(void)alignment;
 
-	SceUID memuid = sceKernelAllocMemBlock("vitars_renderer", type, size, NULL);
+	SceUID memuid = sceKernelAllocMemBlock("vitars_gpu", type, size, NULL);
 	if (memuid < 0)
 		return NULL;
 

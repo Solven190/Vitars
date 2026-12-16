@@ -27,23 +27,23 @@ What each top-level directory and each crate in `src/` is for.
 | `vitars-conformance-arm` | Generic ARM/Thumb/NEON/VFP conformance corpus (91 cases) plus regen/fuzz tools. |
 | `conformance-vita` | Vita guest-program corpus: 35 tiny C programs and their committed artifacts. Data, not a crate (no `Cargo.toml`). |
 | `vitars-desktop` | Native desktop app (winit + egui shell) over the shared engine. |
-| `vitars-cpu` | Dynarmic CPU backend seam: the only CPU engine, linked into every host. |
+| `vitars-dynarmic` | Dynarmic CPU backend seam: the only CPU engine, linked into every host. |
 | `vitars-frontend` | Shared front-end logic: settings record, per-title metadata, input names and maps. |
-| `vitars-renderer` | GXM renderer (`gxm/`), cube pipeline, texture transcoder (`texenc`), present scaler; the GPU half of the platform seam. |
+| `vitars-gpu` | GXM renderer (`gxm/`), cube pipeline, texture transcoder (`texenc`), present scaler; the GPU half of the platform seam. |
 | `vitars-shader` | GXP (`SceGxmProgram`) to WGSL shader recompiler (USSE decode to IR to WGSL). |
 | `vitars-h264` | H.264 decode via the host platform decoder, plus its own bitstream parsing. |
 | `vitars-hostcall` | The `#[hostcall]` proc-macro only (AAPCS-VFP marshalling generator). |
-| `vitars-ingest` | ROM ingest: SELF/ELF, PKG, PSARC, VPK/ZIP, MP4/trophy parsing; depends on `vitars-loader` only. |
+| `vitars-package` | ROM ingest: SELF/ELF, PKG, PSARC, VPK/ZIP, MP4/trophy parsing; depends on `vitars-loader` only. |
 | `vitars-loader` | Parse a Vita executable (velf/SELF) into a `Module`. |
 | `vitars-native` | Native host mechanisms: boot, schedulers over the Dynarmic CPU engine (the only native engine, shipped hosts and conformance alike), wgpu render, observability, tools. |
-| `vitars-platform` | Native platform seam: fasthash, heap, knobs table, diagnostics, and the platform half of the GPU seam (`gpu.rs` stay items); the GXM renderer lives in `vitars-renderer`. |
+| `vitars-platform` | Native platform seam: fasthash, heap, knobs table, diagnostics, and the platform half of the GPU seam (`gpu.rs` stay items); the GXM renderer lives in `vitars-gpu`. |
 | `vitars-playbook` | Lua playbooks that play titles, plus tapes and session/bench/explore tooling. |
-| `vitars-runtime` | The HLE engine: Vita NID handlers (`vita/`), host state (`host_calls/`), scheduler policy, scene capture and software rasterizer, fonts, gamedata, knobs. ROM ingest lives in `vitars-ingest`. |
+| `vitars-core` | The HLE engine: Vita NID handlers (`vita/`), host state (`host_calls/`), scheduler policy, scene capture and software rasterizer, fonts, gamedata, knobs. ROM ingest lives in `vitars-package`. |
 
 ## Notes
 
 - `third_party/wgpu/` is a vendored, patched wgpu used via `[patch.crates-io]`.
 - `docs/knobs.md` is a generated index of the `VITARS_*` env knobs; regenerate
-  it with `VITARS_BLESS_KNOBS=1 cargo test -p vitars-runtime --lib knobs`
+  it with `VITARS_BLESS_KNOBS=1 cargo test -p vitars-core --lib knobs`
   run from the repository root, do not hand-edit its rows.
 - `target/` is generated Cargo build output (gitignored).

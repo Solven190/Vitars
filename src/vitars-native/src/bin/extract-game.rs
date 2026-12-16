@@ -15,8 +15,8 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use vitars_ingest::pipeline::{decrypt_container, decrypt_pkg, dump_entries, DUMP_MANIFEST};
-use vitars_ingest::vfs::DirVfs;
+use vitars_package::pipeline::{decrypt_container, decrypt_pkg, dump_entries, DUMP_MANIFEST};
+use vitars_package::vfs::DirVfs;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();

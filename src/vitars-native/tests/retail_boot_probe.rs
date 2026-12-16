@@ -45,9 +45,9 @@
 
 use vitars_loader as loader;
 use vitars_native::{software_rasterizer, CtrlFrame, RunReport, ThreadedScheduler, VitaEnv, World};
-use vitars_ingest::pipeline::decrypt_container;
-use vitars_ingest::vfs::DirVfs;
-use vitars_runtime::link::link;
+use vitars_package::pipeline::decrypt_container;
+use vitars_package::vfs::DirVfs;
+use vitars_core::link::link;
 
 const WIDTH: u32 = 960;
 const HEIGHT: u32 = 544;
@@ -60,7 +60,7 @@ const QUANTUM_FUEL: u64 = 5_000_000;
 const MAX_FRAMES: u64 = 3;
 /// The span `VITARS_FIND_WORD` searches: from the image base up through the guest heap.
 /// Wide enough to cover both the loaded modules and everything allocated above them.
-const IMAGE_SCAN_BASE: u32 = vitars_runtime::link::IMAGE_BASE;
+const IMAGE_SCAN_BASE: u32 = vitars_core::link::IMAGE_BASE;
 const IMAGE_SCAN_LEN: usize = 0x1000_0000;
 /// Fiber-poll backstop so a busy-waiting guest cannot run unbounded.
 const MAX_ROUNDS: u64 = 200_000;
@@ -189,7 +189,7 @@ fn retail_boot_probe() {
     // Surface the runtime's `tracing` diagnostics (VITARS_LOG=vitars::io=trace, ...);
     // `RUST_LOG` still works as the fallback - see `knobs::log_filter`.
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new(vitars_runtime::knobs::log_filter()))
+        .with_env_filter(tracing_subscriber::EnvFilter::new(vitars_core::knobs::log_filter()))
         .with_writer(std::io::stderr)
         .try_init();
     // Two ingest sources: an extracted PFS dir (VITARS_GAME_DIR) or a NoNpDrm
@@ -212,7 +212,7 @@ fn retail_boot_probe() {
         let work = std::env::var("VITARS_GAME_WORK").expect("VITARS_GAME_WORK for pkg");
         let pkg_bytes = std::fs::read(pkg).expect("read pkg");
         let work_bytes = std::fs::read(work).expect("read work.bin");
-        vitars_ingest::pipeline::decrypt_pkg(&pkg_bytes, &work_bytes).expect("decrypt pkg")
+        vitars_package::pipeline::decrypt_pkg(&pkg_bytes, &work_bytes).expect("decrypt pkg")
     } else {
         decrypt_container(&mut DirVfs::new(dir.as_ref().unwrap())).expect("decrypt container")
     };
@@ -885,10 +885,10 @@ fn retail_boot_probe() {
     );
     // Phase timings (`VITARS_PERF=1`). A long boot's wall clock is the thing that
     // decides how far into a title anything can get, so the probe reports where it went.
-    if vitars_runtime::perf::enabled() {
+    if vitars_core::perf::enabled() {
         eprintln!("--- perf phases (VITARS_PERF) ---");
-        for ph in vitars_runtime::perf::Phase::all() {
-            let (ns, calls, bytes) = vitars_runtime::perf::read(ph);
+        for ph in vitars_core::perf::Phase::all() {
+            let (ns, calls, bytes) = vitars_core::perf::read(ph);
             if calls == 0 {
                 continue;
             }
@@ -985,7 +985,7 @@ fn retail_boot_probe() {
     let trace = &st.capture.trace;
     let mut hist: std::collections::BTreeMap<&str, u32> = std::collections::BTreeMap::new();
     for &nid in trace {
-        *hist.entry(vitars_runtime::nid::name(nid)).or_default() += 1;
+        *hist.entry(vitars_core::nid::name(nid)).or_default() += 1;
     }
     let mut hist: Vec<_> = hist.into_iter().collect();
     hist.sort_by_key(|h| std::cmp::Reverse(h.1));
@@ -1014,7 +1014,7 @@ fn retail_boot_probe() {
             for i in (0..trace.len()).rev() {
                 if thids.get(i).copied() == Some(*thid) {
                     let nid = trace[i];
-                    let nm = vitars_runtime::nid::name(nid);
+                    let nm = vitars_core::nid::name(nid);
                     last.push(if nm == "<unknown>" { format!("nid:{nid:#010x}") } else { nm.to_string() });
                     if last.len() >= 16 {
                         break;
@@ -1025,7 +1025,7 @@ fn retail_boot_probe() {
             eprintln!("  thread {thid:>3} last: {}", last.join(" "));
         }
     }
-    vitars_runtime::vita::dump_call_sites(80);
+    vitars_core::vita::dump_call_sites(80);
     eprintln!("--- sceKernelWaitLwCond samples (work, timeout_ptr, timeout) ---");
     for (work, tp, to) in &st.capture.lwcond_wait_samples {
         eprintln!("  work={work:#010x} timeout_ptr={tp:#010x} timeout={to}");
@@ -1106,7 +1106,7 @@ fn retail_boot_probe() {
             let trace_txt: String = trace
                 .iter()
                 .enumerate()
-                .map(|(i, &nid)| format!("{i} {} {nid:#010x}\n", vitars_runtime::nid::name(nid)))
+                .map(|(i, &nid)| format!("{i} {} {nid:#010x}\n", vitars_core::nid::name(nid)))
                 .collect();
             let _ = std::fs::write(format!("{dir}/trace.txt"), trace_txt);
             // Rendering + PNG-encoding every scene is the dominant per-run cost, but when
@@ -1172,7 +1172,7 @@ fn retail_boot_probe() {
             // vanish on the GPU (wrong pipeline, off-screen, or out-of-range depth).
             if std::env::var("VITARS_DUMP_RENDERSCENE").is_ok()
                 && let Some(scene) = st.capture.scenes.last() {
-                    let rs = vitars_runtime::software_rasterizer::RenderSceneBuilder::new().build(scene);
+                    let rs = vitars_core::software_rasterizer::RenderSceneBuilder::new().build(scene);
                     eprintln!("RENDERSCENE last scene: {} draws", rs.draws.len());
                     let lanef = |b: &[u8], o: usize| f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
                     for (di, d) in rs.draws.iter().enumerate() {

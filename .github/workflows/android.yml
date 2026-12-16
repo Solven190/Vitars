@@ -253,7 +253,7 @@ jobs:
             > "$RUNNER_TEMP/THIRD_PARTY_NOTICES.txt"
           cmp android/app/src/main/assets/THIRD_PARTY_NOTICES.txt \
             "$RUNNER_TEMP/THIRD_PARTY_NOTICES.txt"
-          cmp src/vitars-cpu/THIRD_PARTY_NOTICES.md \
+          cmp src/vitars-dynarmic/THIRD_PARTY_NOTICES.md \
             android/app/src/main/assets/THIRD_PARTY_NOTICES.txt
 
       - name: Upload release APK

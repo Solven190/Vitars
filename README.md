@@ -174,7 +174,7 @@ load/store forms, NEON gaps, fault-precision, FPSCR, ARM64 halt-read,
 RSB cache-clear, VQRSHL shift-sign, linked-block halt and remaining
 engine-defect fixes on top of the Vita3K fork. Dynarmic is licensed
 under 0BSD; see `third_party/dynarmic/LICENSE.txt` after initializing the
-submodule and `src/vitars-cpu/THIRD_PARTY_NOTICES.md` for
+submodule and `src/vitars-dynarmic/THIRD_PARTY_NOTICES.md` for
 dependency notices. Vita3K and VitaSharp are references only; no code
 is copied from either project.
 

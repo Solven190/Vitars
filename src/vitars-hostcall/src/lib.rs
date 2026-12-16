@@ -1,7 +1,7 @@
 //! `#[hostcall]`: write a Vita host handler as a normal typed Rust function and
 //! let this macro generate the AAPCS-VFP argument marshalling and the return
 //! write. The behavior stays entirely hand-written; only the boring register and
-//! memory shuffle is generated, per the design in `vitars-runtime`'s README.
+//! memory shuffle is generated, per the design in `vitars-core`'s README.
 //!
 //! # What you write
 //! ```ignore
@@ -152,8 +152,8 @@ fn expand(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
 
     Ok(quote! {
         #vis fn #name(
-            #ctx_param: &mut ::vitars_runtime::host_calls::GuestCtx,
-            #st_param: &mut ::vitars_runtime::host_calls::VitaState,
+            #ctx_param: &mut ::vitars_core::host_calls::GuestCtx,
+            #st_param: &mut ::vitars_core::host_calls::VitaState,
         ) {
             #( #marshal )*
             #ret
@@ -192,7 +192,7 @@ fn read_expr(kind: &ValueKind) -> proc_macro2::TokenStream {
         ValueKind::U32 => quote! { __ctx.next_u32() },
         ValueKind::I32 => quote! { __ctx.next_u32() as i32 },
         ValueKind::Bool => quote! { __ctx.next_u32() != 0 },
-        ValueKind::Ptr => quote! { ::vitars_runtime::Ptr(__ctx.next_u32()) },
+        ValueKind::Ptr => quote! { ::vitars_core::Ptr(__ctx.next_u32()) },
         ValueKind::F32 => quote! { __ctx.next_f32() },
         ValueKind::F64 => quote! { __ctx.next_f64() },
     }

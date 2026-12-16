@@ -44,7 +44,7 @@ struct Cluster {
 }
 
 fn main() -> ExitCode {
-    vitars_runtime::knobs::adopt_legacy_env();
+    vitars_core::knobs::adopt_legacy_env();
     let args: Vec<String> = std::env::args().collect();
     let mut files: Vec<PathBuf> = Vec::new();
     let mut limit = 40usize;

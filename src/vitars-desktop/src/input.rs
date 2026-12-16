@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use gilrs::{Axis, Button, Gilrs};
 use vitars_frontend::input::invert;
 use vitars_frontend::settings::Settings;
-use vitars_runtime::CtrlFrame;
+use vitars_core::CtrlFrame;
 use winit::keyboard::KeyCode;
 
 const CENTER: u8 = 128;

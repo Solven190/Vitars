@@ -2,7 +2,7 @@
 //! one guest address space, run one-at-a-time on a single OS thread
 //! and switched at their blocking points, over the Dynarmic CPU
 //! engine. All the discipline (priority, deadlock/timed-wait, frame
-//! counting) is in `vitars_runtime::sched`; this module stands the
+//! counting) is in `vitars_core::sched`; this module stands the
 //! engine and the main thread up and delegates.
 //!
 //! Cooperative and single-threaded by design: only one guest thread
@@ -23,20 +23,20 @@
 //! host and scheduler agree on through
 //! [`ImportDispatch::take_spawns`] / [`take_wakes`].
 //!
-//! [`SvcOutcome`]: vitars_runtime::SvcOutcome
-//! [`Continue`]: vitars_runtime::SvcOutcome::Continue
-//! [`Block`]: vitars_runtime::SvcOutcome::Block
-//! [`Flip`]: vitars_runtime::SvcOutcome::Flip
-//! [`Reschedule`]: vitars_runtime::SvcOutcome::Reschedule
-//! [`ThreadExit`]: vitars_runtime::SvcOutcome::ThreadExit
-//! [`Halt`]: vitars_runtime::SvcOutcome::Halt
+//! [`SvcOutcome`]: vitars_core::SvcOutcome
+//! [`Continue`]: vitars_core::SvcOutcome::Continue
+//! [`Block`]: vitars_core::SvcOutcome::Block
+//! [`Flip`]: vitars_core::SvcOutcome::Flip
+//! [`Reschedule`]: vitars_core::SvcOutcome::Reschedule
+//! [`ThreadExit`]: vitars_core::SvcOutcome::ThreadExit
+//! [`Halt`]: vitars_core::SvcOutcome::Halt
 //! [`take_wakes`]: ImportDispatch::take_wakes
 
 use std::sync::{Arc, Mutex};
 
-use vitars_cpu::engine::DynarmicEngine;
-use vitars_runtime::ImportDispatch;
-use vitars_runtime::sched::Scheduler;
+use vitars_dynarmic::engine::DynarmicEngine;
+use vitars_core::ImportDispatch;
+use vitars_core::sched::Scheduler;
 use vitars_loader::Extern;
 
 use crate::RunError;
@@ -44,7 +44,7 @@ use crate::RunError;
 /// The scheduler verdict is shared policy; re-export it so
 /// `vitars_native`'s public path (`threaded::RunReport`) is
 /// unchanged.
-pub use vitars_runtime::sched::RunReport;
+pub use vitars_core::sched::RunReport;
 
 /// Fuel a thread may retire before it yields back to the scheduler
 /// even without a host call, in the runtime's fuel units (converted
@@ -53,8 +53,8 @@ pub use vitars_runtime::sched::RunReport;
 /// because the same constant is the denominator the game clock
 /// prices guest work against.
 ///
-/// [`QUANTUM_FUEL`]: vitars_runtime::host_calls::QUANTUM_FUEL
-const DEFAULT_QUANTUM_FUEL: u64 = vitars_runtime::host_calls::QUANTUM_FUEL;
+/// [`QUANTUM_FUEL`]: vitars_core::host_calls::QUANTUM_FUEL
+const DEFAULT_QUANTUM_FUEL: u64 = vitars_core::host_calls::QUANTUM_FUEL;
 
 /// Headroom reserved above the main thread's initial stack pointer,
 /// below the top of the guest region. ELF/crt startup and some libc
@@ -86,7 +86,7 @@ pub struct ThreadedScheduler<H: ImportDispatch + Send + 'static> {
 /// Warn when a knob asks for an engine this build does not carry, so
 /// a set knob never silently does nothing.
 fn warn_ignored_engine_knobs(smp: bool) {
-    let value = vitars_runtime::knobs::var("VITARS_DYNARMIC").ok();
+    let value = vitars_core::knobs::var("VITARS_DYNARMIC").ok();
     let off = matches!(
         value.as_deref().map(str::trim),
         Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
@@ -110,7 +110,7 @@ fn warn_ignored_engine_knobs(smp: bool) {
 fn dynarmic_quantum_ticks(quantum_fuel: u64) -> u64 {
     const QUANTUM_ARM: u128 = 506_586;
     let ticks = (quantum_fuel as u128).saturating_mul(QUANTUM_ARM)
-        / vitars_runtime::host_calls::QUANTUM_FUEL as u128;
+        / vitars_core::host_calls::QUANTUM_FUEL as u128;
     u64::try_from(ticks).unwrap_or(u64::MAX).max(1)
 }
 
@@ -118,7 +118,7 @@ fn dynarmic_quantum_ticks(quantum_fuel: u64) -> u64 {
 /// harmless; conflicting wiring is a construction failure, never a
 /// silent choice.
 fn dynarmic_stubs(
-    linked: &vitars_runtime::link::LinkedProgram,
+    linked: &vitars_core::link::LinkedProgram,
 ) -> Result<(Vec<(u32, u32)>, Vec<(u32, u32, bool)>), String> {
     use std::collections::HashMap;
     // Stub and target addresses may carry the Thumb bit; the
@@ -173,15 +173,15 @@ fn dynarmic_stubs(
     Ok((externs, redirects))
 }
 
-impl ThreadedScheduler<vitars_runtime::VitaEnv> {
+impl ThreadedScheduler<vitars_core::VitaEnv> {
     /// Retail boot shared by Android, desktop and the playbook
     /// tools: stand the linked title up on Dynarmic. A construction
     /// failure is the boot error - there is no second engine to fall
     /// back to, and pretending otherwise would hide a broken title
     /// behind a missing backend.
     pub fn from_linked_auto(
-        linked: &vitars_runtime::link::LinkedProgram,
-        host: vitars_runtime::VitaEnv,
+        linked: &vitars_core::link::LinkedProgram,
+        host: vitars_core::VitaEnv,
         quantum_fuel: u64,
         smp: bool,
     ) -> Result<(Self, Vec<(u32, u32)>), RunError> {
@@ -235,7 +235,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         host: H,
         quantum_fuel: u64,
     ) -> Result<ThreadedScheduler<H>, RunError> {
-        use vitars_cpu::backend::DEFAULT_CODE_CACHE;
+        use vitars_dynarmic::backend::DEFAULT_CODE_CACHE;
 
         let Some(&entry) = entries.first() else {
             return Err(RunError::Engine("raw image has no entry".into()));
@@ -260,8 +260,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
             .spawn_main(
                 entry,
                 main_stack_top(base, mem_bytes),
-                vitars_runtime::host_calls::MAIN_THID,
-                vitars_runtime::host_calls::DEFAULT_THREAD_PRIORITY,
+                vitars_core::host_calls::MAIN_THID,
+                vitars_core::host_calls::DEFAULT_THREAD_PRIORITY,
             )
             .ok_or_else(|| RunError::Engine("Dynarmic main thread construction refused".into()))?;
         Ok(ThreadedScheduler {
@@ -275,7 +275,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// stub list, which is empty - Dynarmic traps stubs on fetch
     /// instead of stubbing unlifted functions.
     pub fn from_linked(
-        linked: &vitars_runtime::link::LinkedProgram,
+        linked: &vitars_core::link::LinkedProgram,
         host: H,
         quantum_fuel: u64,
     ) -> Result<(ThreadedScheduler<H>, Vec<(u32, u32)>), RunError> {
@@ -287,12 +287,12 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// cache access happens on this path. On failure the host comes
     /// back with the reason.
     pub fn from_linked_dynarmic(
-        linked: &vitars_runtime::link::LinkedProgram,
+        linked: &vitars_core::link::LinkedProgram,
         host: H,
         quantum_fuel: u64,
     ) -> Result<(ThreadedScheduler<H>, Vec<(u32, u32)>), (H, String)> {
-        use vitars_cpu::backend::DEFAULT_CODE_CACHE;
-        use vitars_cpu::engine::DynarmicEngine;
+        use vitars_dynarmic::backend::DEFAULT_CODE_CACHE;
+        use vitars_dynarmic::engine::DynarmicEngine;
 
         if linked.module_inits.is_empty() {
             return Err((host, "linked title has no module entries".into()));
@@ -334,7 +334,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
             &linked.module_inits,
             [arg_block.len() as u32, arg_ptr, 0, 0],
             main_stack_top(linked.base, linked.mem_bytes),
-            vitars_runtime::host_calls::MAIN_THID,
+            vitars_core::host_calls::MAIN_THID,
             priority,
         ) else {
             drop(engine);
@@ -383,7 +383,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     }
 
     /// Scheduler-side faults (traps recorded at thread end).
-    pub fn fault_log(&self) -> vitars_runtime::fault::FaultLog {
+    pub fn fault_log(&self) -> vitars_core::fault::FaultLog {
         self.inner.core().faults().clone()
     }
 
@@ -450,7 +450,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// Run `f` against the host with guest memory in hand.
     pub fn with_host_words<R>(
         &mut self,
-        f: impl FnOnce(&mut H, &mut dyn vitars_runtime::host_calls::GuestWords) -> R,
+        f: impl FnOnce(&mut H, &mut dyn vitars_core::host_calls::GuestWords) -> R,
     ) -> R {
         self.inner.core_mut().with_host_words(f)
     }
@@ -500,7 +500,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// How much of the device's parallelism the run used.
     pub fn runnable_report(&self) -> String {
         self.inner
-            .runnable_report(vitars_runtime::host_calls::guest_cores())
+            .runnable_report(vitars_core::host_calls::guest_cores())
     }
 
     /// `(total fuel burned, samples, largest single burn)`.
@@ -561,7 +561,7 @@ pub fn software_fuel_report() -> Option<(u64, u64, u64)> {
     None
 }
 
-pub use vitars_runtime::Reentry as ThreadSpawn;
+pub use vitars_core::Reentry as ThreadSpawn;
 
 #[cfg(test)]
 mod tests {
@@ -575,13 +575,13 @@ mod tests {
         assert_eq!(dynarmic_quantum_ticks(u64::MAX), 1_868_972_458_664_845_382);
     }
 
-    fn linked_for_dynarmic_test() -> vitars_runtime::link::LinkedProgram {
+    fn linked_for_dynarmic_test() -> vitars_core::link::LinkedProgram {
         let base = 0x8100_0000;
         let mut image = Vec::new();
         for half in [0x2407u16, 0x4770, 0x4620, 0x4770] {
             image.extend_from_slice(&half.to_le_bytes());
         }
-        vitars_runtime::link::LinkedProgram {
+        vitars_core::link::LinkedProgram {
             base,
             image,
             mem_bytes: 2 * 1024 * 1024,
@@ -662,11 +662,11 @@ mod tests {
     #[test]
     fn dynarmic_retail_sequence_runs_through_threaded_scheduler() {
         let linked = linked_for_dynarmic_test();
-        let host = vitars_runtime::VitaEnv::new(
+        let host = vitars_core::VitaEnv::new(
             Vec::new(),
             linked.base,
             linked.mem_bytes,
-            Box::new(vitars_runtime::DeterministicWorld::default()),
+            Box::new(vitars_core::DeterministicWorld::default()),
         );
         let (mut sched, stubs) =
             ThreadedScheduler::from_linked_dynarmic(&linked, host, DEFAULT_QUANTUM_FUEL)

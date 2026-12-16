@@ -15,7 +15,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-vitars-runtime = { path = "../../src/vitars-runtime" }
+vitars-core = { path = "../../src/vitars-core" }
 vitars-conformance-arm = { path = "../conformance-arm" }
 
 [dev-dependencies]

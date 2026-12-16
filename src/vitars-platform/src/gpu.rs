@@ -1637,7 +1637,7 @@ pub fn per_draw_window_spans(addrs: &[u32], extents: &[u32]) -> (Vec<(u64, u64)>
 
 
 /// A whole scene reduced to general draws, in submission order. The runtime builds
-/// it from a captured [`Scene`](vitars_runtime-side); [`GxmRenderer`] draws it.
+/// it from a captured [`Scene`](vitars_core-side); [`GxmRenderer`] draws it.
 #[derive(Clone, Debug, Default)]
 pub struct RenderScene {
     /// Shader pairs the guest's patcher has named, for [`GxmRenderer::encode_chain`] to prepare
@@ -1706,7 +1706,7 @@ pub struct RenderScene {
     ///
     /// The extent comes from the draws' VIEWPORT, which is the guest's own statement of the
     /// pixel region it is drawing into. That is the same fallback
-    /// [`Scene::adopt_viewport_extent`](vitars_runtime) already uses for a degenerate
+    /// [`Scene::adopt_viewport_extent`](vitars_core) already uses for a degenerate
     /// colour surface, and it is sound for the same reason - but it is still a derived
     /// number rather than one the guest wrote down, so a pass placed this way says so.
     pub depth_extent: Option<(u32, u32)>,

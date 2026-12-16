@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
-use vitars_runtime::audio::{AudioFormat, AudioSink};
+use vitars_core::audio::{AudioFormat, AudioSink};
 
 /// The rate the Vita's MAIN and BGM ports run at, asked of the device first so the usual
 /// grain is a straight copy.

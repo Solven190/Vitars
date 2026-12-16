@@ -3622,12 +3622,12 @@ dependencies = [
  "serde_json",
  "tracing",
  "tracing-subscriber",
+ "vitars-core",
  "vitars-frontend",
- "vitars-ingest",
+ "vitars-gpu",
  "vitars-native",
+ "vitars-package",
  "vitars-platform",
- "vitars-renderer",
- "vitars-runtime",
  "wgpu",
 ]
 
@@ -3651,20 +3651,29 @@ version = "0.1.0"
 dependencies = [
  "tracing-subscriber",
  "vitars-conformance-arm",
+ "vitars-core",
  "vitars-loader",
  "vitars-native",
- "vitars-runtime",
 ]
 
 [[package]]
-name = "vitars-cpu"
+name = "vitars-core"
 version = "0.1.0"
 dependencies = [
+ "miniz_oxide 0.8.9",
+ "skrifa 0.45.0",
  "tracing",
- "vitars-conformance-arm",
- "vitars-conformance-harness",
+ "vitars-atrac9",
+ "vitars-hostcall",
  "vitars-loader",
- "vitars-runtime",
+ "vitars-package",
+ "vitars-platform",
+ "vitars-shader",
+ "yaxpeax-arch",
+ "yaxpeax-arm",
+ "zeno",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -3682,18 +3691,29 @@ dependencies = [
  "serde_json",
  "tracing",
  "tracing-subscriber",
+ "vitars-core",
  "vitars-frontend",
- "vitars-ingest",
+ "vitars-gpu",
  "vitars-loader",
  "vitars-native",
+ "vitars-package",
  "vitars-platform",
  "vitars-playbook",
- "vitars-renderer",
- "vitars-runtime",
  "wgpu",
  "windows-sys 0.59.0",
  "winit",
  "winresource",
+]
+
+[[package]]
+name = "vitars-dynarmic"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+ "vitars-conformance-arm",
+ "vitars-conformance-harness",
+ "vitars-core",
+ "vitars-loader",
 ]
 
 [[package]]
@@ -3702,6 +3722,17 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "vitars-gpu"
+version = "0.1.0"
+dependencies = [
+ "pollster 1.0.1",
+ "tracing",
+ "vitars-platform",
+ "vitars-shader",
+ "wgpu",
 ]
 
 [[package]]
@@ -3724,7 +3755,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "vitars-ingest"
+name = "vitars-loader"
+version = "0.1.0"
+
+[[package]]
+name = "vitars-native"
+version = "0.1.0"
+dependencies = [
+ "pollster 1.0.1",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+ "vitars-core",
+ "vitars-dynarmic",
+ "vitars-gpu",
+ "vitars-loader",
+ "vitars-package",
+ "vitars-platform",
+ "vitars-shader",
+ "wgpu",
+]
+
+[[package]]
+name = "vitars-package"
 version = "0.1.0"
 dependencies = [
  "aes",
@@ -3737,28 +3790,6 @@ dependencies = [
  "sha2",
  "tracing",
  "vitars-loader",
-]
-
-[[package]]
-name = "vitars-loader"
-version = "0.1.0"
-
-[[package]]
-name = "vitars-native"
-version = "0.1.0"
-dependencies = [
- "pollster 1.0.1",
- "serde_json",
- "tracing",
- "tracing-subscriber",
- "vitars-cpu",
- "vitars-ingest",
- "vitars-loader",
- "vitars-platform",
- "vitars-renderer",
- "vitars-runtime",
- "vitars-shader",
- "wgpu",
 ]
 
 [[package]]
@@ -3778,39 +3809,8 @@ dependencies = [
  "mlua",
  "serde_json",
  "tracing-subscriber",
+ "vitars-core",
  "vitars-native",
- "vitars-runtime",
-]
-
-[[package]]
-name = "vitars-renderer"
-version = "0.1.0"
-dependencies = [
- "pollster 1.0.1",
- "tracing",
- "vitars-platform",
- "vitars-shader",
- "wgpu",
-]
-
-[[package]]
-name = "vitars-runtime"
-version = "0.1.0"
-dependencies = [
- "miniz_oxide 0.8.9",
- "skrifa 0.45.0",
- "tracing",
- "vitars-atrac9",
- "vitars-hostcall",
- "vitars-ingest",
- "vitars-loader",
- "vitars-platform",
- "vitars-shader",
- "yaxpeax-arch",
- "yaxpeax-arm",
- "zeno",
- "zune-core",
- "zune-jpeg",
 ]
 
 [[package]]

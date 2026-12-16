@@ -39,12 +39,12 @@ use std::process::ExitCode;
 
 use vitars_native::{boot_retail, perf, RunReport, ThreadedScheduler, VitaEnv};
 use vitars_playbook::tape::Tape;
-use vitars_runtime::{nid, TimelineWorld};
+use vitars_core::{nid, TimelineWorld};
 
 fn main() -> ExitCode {
-    vitars_runtime::knobs::adopt_legacy_env();
+    vitars_core::knobs::adopt_legacy_env();
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new(vitars_runtime::knobs::log_filter()))
+        .with_env_filter(tracing_subscriber::EnvFilter::new(vitars_core::knobs::log_filter()))
         .with_writer(std::io::stderr)
         .try_init();
 
@@ -97,7 +97,7 @@ fn main() -> ExitCode {
     // The tape's input drives the world, so the measured window is the title doing whatever
     // the recorded run had it doing. A bench with no tape measures the title left alone, which
     // for most titles is a menu.
-    let world: Box<dyn vitars_runtime::World + Send> = match tape_path.as_deref() {
+    let world: Box<dyn vitars_core::World + Send> = match tape_path.as_deref() {
         Some(p) => match std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|t| Tape::parse(&t)) {
             Ok(t) => Box::new(TimelineWorld::new(t.segments())),
             Err(e) => {
@@ -105,7 +105,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         },
-        None => Box::new(vitars_runtime::DeterministicWorld::default()),
+        None => Box::new(vitars_core::DeterministicWorld::default()),
     };
 
     let boot = std::time::Instant::now();
@@ -131,7 +131,7 @@ fn main() -> ExitCode {
         .host()
         .state
         .capture
-        .set_signature_wanted(vitars_runtime::knobs::flag("VITARS_SIGNATURE"));
+        .set_signature_wanted(vitars_core::knobs::flag("VITARS_SIGNATURE"));
     let build_ms = boot.elapsed().as_secs_f64() * 1000.0;
     println!("bench: booted in {build_ms:.0} ms, fast-forwarding to frame {at}...");
 
@@ -153,7 +153,7 @@ fn main() -> ExitCode {
     // excluded. The counters are zeroed HERE so the split describes the measured
     // window only.
     perf::reset();
-    vitars_runtime::perf::reset();
+    vitars_core::perf::reset();
     let rounds_before = sched.rounds_total();
     // The GAME CLOCK and the FUEL over the window, not over the run. Both are the numbers
     // the emulator charges the title for, and both are dominated by boot when read over a
@@ -277,7 +277,7 @@ fn report(
         win.suspends,
         win.fuel.checked_div(win.suspends).unwrap_or(0),
         win.fuel_max,
-        vitars_runtime::host_calls::QUANTUM_FUEL,
+        vitars_core::host_calls::QUANTUM_FUEL,
     );
 
     // >>> THE ABSOLUTE THROUGHPUT NUMBER, and the only one here that is not relative.
@@ -308,7 +308,7 @@ fn report(
     );
 
     // What `RenderSceneBuilder::build` did, in work units rather than wall time.
-    println!("bench: {}", vitars_runtime::software_rasterizer::take_build_work().line(frame_ms.len() as u64));
+    println!("bench: {}", vitars_core::software_rasterizer::take_build_work().line(frame_ms.len() as u64));
 
     // The thread TABLE size, beside the resume count, because every scheduler pass is a
     // scan of it: a finished thread keeps its slot for the whole run (its index is stable
@@ -352,10 +352,10 @@ fn report(
         // The scheduler's own phases ARE measured, and they live in this remainder rather
         // than in the handler bucket - so the translated-code share is the remainder minus
         // them, and that is a measurement rather than a second subtraction.
-        let sched_ms: f64 = vitars_runtime::perf::Phase::all()
+        let sched_ms: f64 = vitars_core::perf::Phase::all()
             .iter()
             .filter(|p| p.label().starts_with("scheduler:"))
-            .map(|p| vitars_runtime::perf::read(*p).0 as f64 / 1e6)
+            .map(|p| vitars_core::perf::read(*p).0 as f64 / 1e6)
             .sum();
         println!(
             "bench: remainder {:.0} ms ({:.1}%) is translated guest code + scheduler, BY \
@@ -385,10 +385,10 @@ fn report(
         // Inside the handler bucket: the phases of the GXM capture path. These are a
         // SUBSET of `handler` above, not a second budget - a phase that nests inside
         // another would be double-counted, so they are kept disjoint by construction.
-        let phases: Vec<(&str, f64, u64, u64)> = vitars_runtime::perf::Phase::all()
+        let phases: Vec<(&str, f64, u64, u64)> = vitars_core::perf::Phase::all()
             .iter()
             .map(|p| {
-                let (ns, hits, bytes) = vitars_runtime::perf::read(*p);
+                let (ns, hits, bytes) = vitars_core::perf::read(*p);
                 (p.label(), ns as f64 / 1e6, hits, bytes)
             })
             // A COUNT-ONLY phase (`perf::note_hit`) has no time and is still the reading -

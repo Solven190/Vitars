@@ -9,7 +9,7 @@
 //! wiring - the engines stay free of any syscall convention.
 
 use vitars_conformance_arm::{Case, Expected, Mode};
-use vitars_runtime::{Flags, GuestMemory, REG_COUNT, SvcDispatch, SvcOutcome};
+use vitars_core::{Flags, GuestMemory, REG_COUNT, SvcDispatch, SvcOutcome};
 
 /// Address every arm case's image loads at (see the suite README).
 pub const BASE: u32 = 0x10000;
@@ -169,7 +169,7 @@ mod tests {
     use super::*;
     use vitars_conformance_arm as suite;
     use vitars_native::{HostAbi, run};
-    use vitars_runtime::SliceMemory;
+    use vitars_core::SliceMemory;
 
     /// The native engine's `svc` fn-pointer: wrap the rebased memory slice
     /// as a `GuestMemory` and delegate to the shared [`linux_svc`] convention.

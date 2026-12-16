@@ -1,4 +1,4 @@
-//! Re-render a captured FRAME ([`vitars_runtime::capsule::write_frame`]) offline - every scene
+//! Re-render a captured FRAME ([`vitars_core::capsule::write_frame`]) offline - every scene
 //! of it, through the same `GeneralRenderer` a headless shot uses - in about a second, instead
 //! of replaying the title to that frame.
 //!
@@ -43,7 +43,7 @@ fn main() {
         eprintln!("frame-replay: cannot read {path}: {e}");
         std::process::exit(1);
     });
-    let mut fc = vitars_runtime::capsule::read_frame(&mut &bytes[..]).unwrap_or_else(|e| {
+    let mut fc = vitars_core::capsule::read_frame(&mut &bytes[..]).unwrap_or_else(|e| {
         eprintln!("frame-replay: {path}: {e}");
         std::process::exit(1);
     });
@@ -271,9 +271,9 @@ fn main() {
                     continue;
                 }
                 seen.push(id);
-                let (w, hgt, rgba) = vitars_runtime::software_rasterizer::decode_texture_rgba8(t);
+                let (w, hgt, rgba) = vitars_core::software_rasterizer::decode_texture_rgba8(t);
                 let out = format!("{dir}/tex-{want:08x}-{}.png", seen.len() - 1);
-                let fb = vitars_runtime::software_rasterizer::Framebuffer { width: w, height: hgt, rgba };
+                let fb = vitars_core::software_rasterizer::Framebuffer { width: w, height: hgt, rgba };
                 std::fs::write(&out, fb.to_png()).expect("write the texture png");
                 // The guest bytes as snapshotted, beside the decode, for a layout question the
                 // decoder itself would answer with its own assumptions.
@@ -466,7 +466,7 @@ fn main() {
                     continue;
                 }
                 let (width, height) = s.color.map_or((fc.width, fc.height), |c| (c.width, c.height));
-                let cap = vitars_runtime::capsule::Capsule {
+                let cap = vitars_core::capsule::Capsule {
                     draw: d.clone(),
                     width,
                     height,
@@ -507,16 +507,16 @@ fn main() {
                 Ok(())
             }
         }
-        let hash_of = |scenes: &[vitars_runtime::capture::Scene], w, h, c, f| {
+        let hash_of = |scenes: &[vitars_core::capture::Scene], w, h, c, f| {
             use std::hash::Hasher;
             let mut hw = Hash(Default::default(), 0);
-            vitars_runtime::capsule::write_frame(&mut hw, scenes, w, h, c, f).expect("hash a frame");
+            vitars_core::capsule::write_frame(&mut hw, scenes, w, h, c, f).expect("hash a frame");
             (hw.0.finish(), hw.1)
         };
         let mut slim = Vec::new();
-        vitars_runtime::capsule::write_frame_slim(&mut slim, &fc.scenes, fc.width, fc.height, fc.clear, fc.frame)
+        vitars_core::capsule::write_frame_slim(&mut slim, &fc.scenes, fc.width, fc.height, fc.clear, fc.frame)
             .expect("write the slim frame");
-        let back = vitars_runtime::capsule::read_frame(&mut &slim[..]).expect("read the slim frame back");
+        let back = vitars_core::capsule::read_frame(&mut &slim[..]).expect("read the slim frame back");
         let want = hash_of(&fc.scenes, fc.width, fc.height, fc.clear, fc.frame);
         let got = hash_of(&back.scenes, back.width, back.height, back.clear, back.frame);
         if want != got {
@@ -546,7 +546,7 @@ fn main() {
             std::process::exit(2);
         };
         let b = std::fs::read(p).expect("read the other frame");
-        let other = vitars_runtime::capsule::read_frame(&mut &b[..]).expect("parse the other frame");
+        let other = vitars_core::capsule::read_frame(&mut &b[..]).expect("parse the other frame");
         let Some(s) = other.scenes.get(i) else {
             eprintln!("frame-replay: {p} has no scene {i}");
             std::process::exit(2);
@@ -554,7 +554,7 @@ fn main() {
         let mut scenes = vec![s.clone()];
         scenes.extend(fc.scenes.iter().cloned());
         let mut slim = Vec::new();
-        vitars_runtime::capsule::write_frame_slim(&mut slim, &scenes, fc.width, fc.height, fc.clear, fc.frame)
+        vitars_core::capsule::write_frame_slim(&mut slim, &scenes, fc.width, fc.height, fc.clear, fc.frame)
             .expect("write the combined frame");
         std::fs::write(out, &slim).expect("write the combined frame file");
         eprintln!("  scene {i} of {p} + {} scenes -> {out}", fc.scenes.len());
@@ -579,7 +579,7 @@ fn main() {
             kept += s.draws.len();
         }
         let mut slim = Vec::new();
-        vitars_runtime::capsule::write_frame_slim(&mut slim, &scenes, fc.width, fc.height, fc.clear, fc.frame)
+        vitars_core::capsule::write_frame_slim(&mut slim, &scenes, fc.width, fc.height, fc.clear, fc.frame)
             .expect("write the filtered frame");
         std::fs::write(out, &slim).expect("write the filtered frame file");
         eprintln!("  kept {kept} draw(s) of vprog {want:016x} after scene 0 -> {out}");
@@ -596,7 +596,7 @@ fn main() {
         };
         let (w, h) = s.color.as_ref().map_or((fc.width, fc.height), |c| (c.width, c.height));
         let mut slim = Vec::new();
-        vitars_runtime::capsule::write_frame_slim(&mut slim, std::slice::from_ref(s), w, h, fc.clear, fc.frame)
+        vitars_core::capsule::write_frame_slim(&mut slim, std::slice::from_ref(s), w, h, fc.clear, fc.frame)
             .expect("write the scene-only frame");
         std::fs::write(out, &slim).expect("write the scene-only frame file");
         eprintln!("  scene {i} alone ({w}x{h}, {} draws) -> {out}", s.draws.len());
@@ -624,7 +624,7 @@ fn main() {
             eprintln!("frame-replay: cannot read {p}: {e}");
             std::process::exit(1);
         });
-        let pre = vitars_runtime::capsule::read_frame(&mut &b[..]).unwrap_or_else(|e| {
+        let pre = vitars_core::capsule::read_frame(&mut &b[..]).unwrap_or_else(|e| {
             eprintln!("frame-replay: {p}: {e}");
             std::process::exit(1);
         });

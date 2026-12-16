@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 
 use vitars_native::{RunReport, ThreadedScheduler};
 use crate::gfx::{acquire, ACQUIRE_FAILURE_LIMIT};
-use vitars_renderer::depth_format;
-use vitars_runtime::capture::Scene;
-use vitars_ingest::pipeline::decrypt_container;
-use vitars_ingest::vfs::MemVfs;
-use vitars_runtime::link::link;
-use vitars_runtime::{CtrlFrame, TouchFrame, VitaEnv, World};
+use vitars_gpu::depth_format;
+use vitars_core::capture::Scene;
+use vitars_package::pipeline::decrypt_container;
+use vitars_package::vfs::MemVfs;
+use vitars_core::link::link;
+use vitars_core::{CtrlFrame, TouchFrame, VitaEnv, World};
 use vitars_loader as loader;
 
 use pollster::block_on;
@@ -44,7 +44,7 @@ const CLEAR: [u8; 4] = [16, 16, 24, 255];
 /// Scheduler quantum + per-frame round cap. The quantum matches the retail boot probe
 /// (a fuel slice large enough that most between-host-call work finishes in one slice);
 /// the per-frame round cap is generous - the first frame runs the whole boot.
-const QUANTUM_FUEL: u64 = vitars_runtime::host_calls::QUANTUM_FUEL;
+const QUANTUM_FUEL: u64 = vitars_core::host_calls::QUANTUM_FUEL;
 const PER_FRAME_ROUNDS: u64 = 60_000_000;
 
 /// The live input the window writes and the guest's world reads: the merged controller
@@ -123,20 +123,20 @@ impl World for DesktopWorld {
         self.monotonic_us = frame.wrapping_mul(16_666);
         self.wall_us = 1_500_000_000_000_000u64.wrapping_add(self.monotonic_us);
     }
-    fn poll_text(&mut self) -> Vec<vitars_runtime::world::TextKey> {
+    fn poll_text(&mut self) -> Vec<vitars_core::world::TextKey> {
         std::mem::take(&mut *TEXT.lock().unwrap())
     }
 }
 
 /// Keys typed for the game's on-screen keyboard, waiting for its next `sceImeUpdate` - the
 /// window pushes them ([`push_text`]), the guest's world drains them.
-static TEXT: Mutex<Vec<vitars_runtime::world::TextKey>> = Mutex::new(Vec::new());
+static TEXT: Mutex<Vec<vitars_core::world::TextKey>> = Mutex::new(Vec::new());
 
 /// The most keys held for a keyboard nobody is reading; the oldest are dropped past it.
 const TEXT_QUEUE_MAX: usize = 256;
 
 /// One key typed on the window's keyboard, for the game's on-screen keyboard.
-pub fn push_text(key: vitars_runtime::world::TextKey) {
+pub fn push_text(key: vitars_core::world::TextKey) {
     let mut q = TEXT.lock().unwrap();
     if q.len() >= TEXT_QUEUE_MAX {
         q.remove(0);
@@ -186,7 +186,7 @@ struct Overlay {
 
 impl Overlay {
     fn open(dir: &Path) -> Result<Overlay, String> {
-        let record = dir.join(vitars_ingest::repatch::RECORD);
+        let record = dir.join(vitars_package::repatch::RECORD);
         let text = std::fs::read_to_string(&record).map_err(|e| format!("rePatch {}: {e}", record.display()))?;
         let meta = serde_json::from_str(&text).map_err(|e| format!("rePatch {}: {e}", record.display()))?;
         Ok(Overlay { dir: dir.to_path_buf(), disk: crate::diskvfs::DiskVfs::open(dir)?, meta })
@@ -200,7 +200,7 @@ pub struct RetailGuest {
     /// Every scene of the newest presented frame, in submission order.
     scenes: Vec<Scene>,
     /// The display buffers the guest FLIPPED while those scenes were captured - see
-    /// [`vitars_renderer::gxm::GxmRenderer::set_presented`].
+    /// [`vitars_gpu::gxm::GxmRenderer::set_presented`].
     presents: Vec<u32>,
     finished: bool,
     err: Option<String>,
@@ -234,7 +234,7 @@ impl RetailGuest {
     /// [`Self::take_exec_request`].
     ///
     /// `repatch`: a rePatch overlay directory to lay over the title (see
-    /// `vitars_ingest::repatch` and `library::active_repatch`), or `None`.
+    /// `vitars_package::repatch` and `library::active_repatch`), or `None`.
     pub fn new_with_exec(
         dir: &Path,
         input: SharedInput,
@@ -261,9 +261,9 @@ impl RetailGuest {
         let disk = crate::diskvfs::DiskVfs::open(dir)?;
         let eager = std::env::var_os("VITARS_EAGER_FILES").is_some();
         let lazy = (!eager)
-            .then(|| vitars_ingest::pipeline::dump_root(&disk))
+            .then(|| vitars_package::pipeline::dump_root(&disk))
             .flatten()
-            .map(|root| vitars_ingest::pipeline::mount_dump_lazy(&disk, &root))
+            .map(|root| vitars_package::pipeline::mount_dump_lazy(&disk, &root))
             .transpose()
             .map_err(|e| format!("mount dump: {e:?}"))?;
         let (mut game_modules, mut execs, mut resident, backing) = match lazy {
@@ -288,16 +288,16 @@ impl RetailGuest {
             }
         };
         if let Some(o) = &overlay {
-            let code = vitars_ingest::repatch::read_code(&o.meta.code, |p| {
+            let code = vitars_package::repatch::read_code(&o.meta.code, |p| {
                 std::fs::read(o.dir.join(p)).map_err(|e| format!("rePatch {p}: {e}"))
             })?;
             for m in &code {
                 println!("rePatch: {} replaces the title's ({} KB)", m.path, m.elf.len() / 1024);
             }
-            vitars_ingest::repatch::apply_code(&mut game_modules, &mut execs, code);
+            vitars_package::repatch::apply_code(&mut game_modules, &mut execs, code);
         }
         if let Some(path) = main_exec {
-            let rel = vitars_ingest::pipeline::exec_rel_path(path);
+            let rel = vitars_package::pipeline::exec_rel_path(path);
             let exec = execs
                 .into_iter()
                 .find(|m| m.path == rel)
@@ -340,8 +340,8 @@ impl RetailGuest {
         // the plugin's rule - an overlay file replaces the title's, anything else falls through.
         let mut overlaid = std::collections::HashSet::new();
         if let Some(o) = &overlay {
-            let files = o.disk.under(vitars_ingest::repatch::APP_DIR);
-            overlaid.extend(files.iter().map(|(p, _)| vitars_runtime::host_calls::vfs_key(p)));
+            let files = o.disk.under(vitars_package::repatch::APP_DIR);
+            overlaid.extend(files.iter().map(|(p, _)| vitars_core::host_calls::vfs_key(p)));
             let b = crate::diskvfs::DiskBacking::new(files);
             println!("rePatch: {} file(s), {:.1} MB laid over the title", b.file_count(), b.total_bytes() as f64 / 1e6);
             env.state.set_file_backing(Box::new(b));
@@ -353,7 +353,7 @@ impl RetailGuest {
             (None, Some(files)) => {
                 // A resident file would win over every backing, the overlay's included.
                 for (path, bytes) in files.into_files() {
-                    if !overlaid.contains(&vitars_runtime::host_calls::vfs_key(&path)) {
+                    if !overlaid.contains(&vitars_core::host_calls::vfs_key(&path)) {
                         env.state.add_file(&path, bytes);
                     }
                 }
@@ -364,7 +364,7 @@ impl RetailGuest {
         // player has not installed is present all the same, as the plugin reports it.
         if let Some(o) = &overlay {
             for name in &o.meta.addcont {
-                let files = o.disk.under(&format!("{}{name}/", vitars_ingest::repatch::ADDCONT_DIR));
+                let files = o.disk.under(&format!("{}{name}/", vitars_package::repatch::ADDCONT_DIR));
                 println!("rePatch: {} file(s) laid over add-on {name}", files.len());
                 env.state.add_addcont(name, Box::new(crate::diskvfs::DiskBacking::new(files)));
             }
@@ -411,7 +411,7 @@ impl RetailGuest {
             .host()
             .state
             .capture
-            .set_signature_wanted(vitars_runtime::knobs::flag("VITARS_SIGNATURE") || signature_every() != 0);
+            .set_signature_wanted(vitars_core::knobs::flag("VITARS_SIGNATURE") || signature_every() != 0);
         let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(RetailGuest { sched, scenes: Vec::new(), presents: Vec::new(), finished: false, err: None, ended_by: None, save: None, build_ms, last_advance_us: 0 })
     }
@@ -445,13 +445,13 @@ impl RetailGuest {
             let disk = crate::diskvfs::DiskVfs::open(&dir)?;
             // The manifest is written last, so a folder without one is an import that did not
             // finish - not an add-on yet.
-            let Some(droot) = vitars_ingest::pipeline::dump_root(&disk) else {
+            let Some(droot) = vitars_package::pipeline::dump_root(&disk) else {
                 println!("add-on: {} holds no finished import, skipped", dir.display());
                 continue;
             };
-            let dump = vitars_ingest::pipeline::mount_dump_lazy(&disk, &droot)
+            let dump = vitars_package::pipeline::mount_dump_lazy(&disk, &droot)
                 .map_err(|e| format!("add-on {}: {e:?}", dir.display()))?;
-            let name = vitars_ingest::addcont::dir_name(&dump.content_id)
+            let name = vitars_package::addcont::dir_name(&dump.content_id)
                 .ok_or_else(|| format!("add-on {}: content id {:?} names no add-on directory", dir.display(), dump.content_id))?
                 .to_string();
             let backing = crate::diskvfs::DiskBacking::new(disk.under(&dump.files_prefix));
@@ -670,7 +670,7 @@ impl RetailGuest {
     /// Where the guest's `sceAudioOut` grains go. Left alone they go nowhere (`NullSink`),
     /// which is what every headless and measurement run wants; the window installs
     /// [`crate::audio_out::NativeAudioSink`] over the speakers.
-    pub fn set_audio_sink(&mut self, sink: Box<dyn vitars_runtime::AudioSink + Send>) {
+    pub fn set_audio_sink(&mut self, sink: Box<dyn vitars_core::AudioSink + Send>) {
         self.sched.host().state.audio = sink;
     }
 
@@ -709,7 +709,7 @@ impl RetailGuest {
 
     /// The idle attribution as data, for a WINDOW: a caller snapshots it at one frame and
     /// hands the snapshot to [`Self::idle_attribution_since`] at another.
-    pub fn idle_attribution_raw(&mut self) -> Vec<(vitars_runtime::host_calls::IdleOwner, u64, u64)> {
+    pub fn idle_attribution_raw(&mut self) -> Vec<(vitars_core::host_calls::IdleOwner, u64, u64)> {
         self.sched.host().state.idle_attribution()
     }
 
@@ -723,10 +723,10 @@ impl RetailGuest {
     /// race at all. Same reason `VITARS_CALLSITES_WINDOW` exists for the call tally.
     pub fn idle_attribution_since(
         &mut self,
-        before: &[(vitars_runtime::host_calls::IdleOwner, u64, u64)],
+        before: &[(vitars_core::host_calls::IdleOwner, u64, u64)],
     ) -> String {
         let now = self.idle_attribution_raw();
-        let mut delta: Vec<(vitars_runtime::host_calls::IdleOwner, u64, u64)> = now
+        let mut delta: Vec<(vitars_core::host_calls::IdleOwner, u64, u64)> = now
             .into_iter()
             .map(|(owner, us, jumps)| {
                 let (us0, j0) = before
@@ -744,7 +744,7 @@ impl RetailGuest {
 
     fn format_idle_attribution(
         head: &str,
-        v: &[(vitars_runtime::host_calls::IdleOwner, u64, u64)],
+        v: &[(vitars_core::host_calls::IdleOwner, u64, u64)],
     ) -> String {
         if v.is_empty() {
             return String::new();
@@ -803,7 +803,7 @@ impl RetailGuest {
         )];
         for c in s.by_selector.iter().take(top) {
             let name = match host.import_at(c.selector) {
-                Some((_, func_nid)) => match vitars_runtime::nid::name(func_nid) {
+                Some((_, func_nid)) => match vitars_core::nid::name(func_nid) {
                     "" | "?" => format!("{func_nid:#010x}"),
                     n => n.to_string(),
                 },
@@ -834,7 +834,7 @@ impl RetailGuest {
     }
 
     /// One line per guest memory space (`sceClibMspace*`): how full it is and whether the
-    /// title is DRAINING it. See `vitars_runtime::mspace::Mspace`.
+    /// title is DRAINING it. See `vitars_core::mspace::Mspace`.
     pub fn mspace_report(&mut self) -> Vec<String> {
         self.sched.host().state.mspace_report()
     }
@@ -878,7 +878,7 @@ impl RetailGuest {
 
 
     /// `(total fuel burned, samples, largest single burn)` - the accounting behind the
-    /// game clock's CPU charge. See [`vitars_runtime::sched::SchedCore::fuel_report`].
+    /// game clock's CPU charge. See [`vitars_core::sched::SchedCore::fuel_report`].
     pub fn fuel_report(&self) -> (u64, u64, u64) {
         self.sched.fuel_report()
     }
@@ -988,7 +988,7 @@ pub(crate) struct RetailGfx {
     render_format: wgpu::TextureFormat,
     /// The guest's picture, rendered ONCE per guest frame into its stage at the guest's display
     /// size, then scaled onto the surface by every present - see [`Self::frame`].
-    scaler: vitars_renderer::present_scale::Scaler,
+    scaler: vitars_gpu::present_scale::Scaler,
     /// How the stage is fitted to the window - the settings' `scaling`.
     scaling: vitars_frontend::settings::Scaling,
     /// Presents in a row that produced no surface texture - see [`acquire`], which is where
@@ -1033,10 +1033,10 @@ impl RetailGfx {
 
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("vitars-desktop-gxm"),
-            required_features: vitars_renderer::wanted_features(&adapter),
+            required_features: vitars_gpu::wanted_features(&adapter),
             // Raise resolution-derived limits to the adapter's: a real title binds
             // textures past the 2048 downlevel floor (some titles have a ~2480px atlas).
-            required_limits: vitars_renderer::device_limits(&adapter),
+            required_limits: vitars_gpu::device_limits(&adapter),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::default(),
             trace: wgpu::Trace::Off,
@@ -1094,7 +1094,7 @@ impl RetailGfx {
         surface.configure(&device, &config);
 
         let gxm = make_renderer(&device, &queue, render_format, &adapter_name);
-        let scaler = vitars_renderer::present_scale::Scaler::new(&device, render_format);
+        let scaler = vitars_gpu::present_scale::Scaler::new(&device, render_format);
         Ok(RetailGfx {
             surface,
             device,
@@ -1152,7 +1152,7 @@ impl RetailGfx {
 
     /// The frame rendered OFFSCREEN through this window's own renderer - its targets, caches and
     /// write-back state - at the guest's display size: what `VITARS_WINDOW_SHOT` saves.
-    pub(crate) fn snapshot(&self, scenes: &[Scene], display: (u32, u32), presents: &[u32]) -> vitars_runtime::software_rasterizer::Framebuffer {
+    pub(crate) fn snapshot(&self, scenes: &[Scene], display: (u32, u32), presents: &[u32]) -> vitars_core::software_rasterizer::Framebuffer {
         let mut r = self.renderer.lock().unwrap_or_else(|e| e.into_inner());
         r.set_presented(presents);
         r.render_frame(scenes, display.0.max(1), display.1.max(1), CLEAR)
@@ -1217,7 +1217,7 @@ impl RetailGfx {
             let t0 = Instant::now();
             let mut renderer = r.lock().unwrap_or_else(|e| e.into_inner());
             let t1 = Instant::now();
-            let build0 = vitars_renderer::peek_pipeline_build_split();
+            let build0 = vitars_gpu::peek_pipeline_build_split();
             let out = renderer.complete_scenes(scenes);
             drop(renderer);
             let work_ms = t1.elapsed().as_secs_f64() * 1000.0;
@@ -1230,7 +1230,7 @@ impl RetailGfx {
             // whole emulator - its sound included. Named, with its shader work, like a slow
             // present.
             if work_ms > 50.0 {
-                let b = vitars_renderer::peek_pipeline_build_split();
+                let b = vitars_gpu::peek_pipeline_build_split();
                 tracing::info!(
                     target: "vitars::status",
                     ms = work_ms as u64,
@@ -1393,7 +1393,7 @@ impl RetailGfx {
                 for px in rgba.chunks_exact_mut(4) {
                     px[3] = 255;
                 }
-                let fb = vitars_runtime::software_rasterizer::Framebuffer { width: fw, height: fh, rgba };
+                let fb = vitars_core::software_rasterizer::Framebuffer { width: fw, height: fh, rgba };
                 if let Err(e) = std::fs::write(&path, fb.to_png()) {
                     eprintln!("window capture: could not write {}: {e}", path.display());
                 }
@@ -1518,7 +1518,7 @@ fn make_depth(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
 ///
 /// Returns whether anything breached. `VITARS_DEVICE_BUDGET=0` reports without failing.
 fn report_device_budget() -> bool {
-    let mut rows = vitars_renderer::device_budget_rows();
+    let mut rows = vitars_gpu::device_budget_rows();
     // The runtime's own row: a draw whose stage found the default uniform buffer reserved for a
     // DIFFERENT program, and so took the `sceGxmSetUniformDataF` SA bank instead.
     //
@@ -1539,15 +1539,15 @@ fn report_device_budget() -> bool {
     // bound buffer and got the SA bank instead. What is NOT settled by that A/B: both arms can
     // be wrong the same way - a degenerate transform lands offscreen either way - so this is
     // "unproven", not "harmless". A baseball title's 3.3 million is 30% of its draws and wants an answer.
-    let stale = vitars_runtime::host_calls::stale_uniform_draws();
-    rows.push(vitars_renderer::BudgetRow {
+    let stale = vitars_core::host_calls::stale_uniform_draws();
+    rows.push(vitars_gpu::BudgetRow {
         name: "draws on the SA-bank fallback",
         reading: format!("{stale}"),
         budget: "(reported)".into(),
         pass: true,
         why: "",
     });
-    let failed: Vec<&vitars_renderer::BudgetRow> =
+    let failed: Vec<&vitars_gpu::BudgetRow> =
         rows.iter().filter(|r| !r.pass).collect();
     println!(
         "\nDEVICE BUDGET - the user's device's limits, checked here. The device owns the RATE; \
@@ -1695,8 +1695,8 @@ fn report_hiccups(rows: &[Hiccup]) {
     );
     // ...and what those pipeline builds actually SPENT, split into the two halves that have
     // different fixes. A 2.5-second first frame is not actionable until it says which half.
-    let (link_ms, module_ms, create_ms) = vitars_renderer::take_pipeline_build_split();
-    let pre_ms = vitars_renderer::take_precompile_ms();
+    let (link_ms, module_ms, create_ms) = vitars_gpu::take_pipeline_build_split();
+    let pre_ms = vitars_gpu::take_precompile_ms();
     println!(
         "hiccups: the pipeline builds of the WHOLE RUN cost {link_ms:.0} ms in OUR translation \
          (USSE -> IR -> WGSL text) + {module_ms:.0} ms compiling that WGSL + {create_ms:.0} ms \
@@ -1716,7 +1716,7 @@ fn report_frame_timing(
     split: vitars_native::RenderSplit,
     // Encode counters already taken per frame by the hiccup log, folded back in so this
     // report still covers the whole run.
-    enc_window: &vitars_renderer::EncodeWork,
+    enc_window: &vitars_gpu::EncodeWork,
     // ...and HOW MANY FRAMES those are, which the divisor was missing.
     //
     // >>> THIS IS THE `encode work/frame` INFLATION, FIXED. The counters covered the warm
@@ -1866,12 +1866,12 @@ fn report_frame_timing(
     // alone inflated it exactly as `encode work` was inflated. The two lines are read against
     // each other, so one being right and the other not is its own trap.
     let frames = n + enc_window_frames;
-    println!("timing: {}", vitars_runtime::software_rasterizer::take_build_work().line(frames));
+    println!("timing: {}", vitars_core::software_rasterizer::take_build_work().line(frames));
     // ...and what `encode` did, in the same units, for the same reason. `encode` is 84% of the
     // browser's render on a burst frame and the three phase timings do not say what is IN it -
     // upload volume and per-call boundary overhead live in the same phase and have opposite
     // fixes. The browser prints this identical line, which is what makes the two comparable.
-    let mut enc = vitars_renderer::take_encode_work();
+    let mut enc = vitars_gpu::take_encode_work();
     enc.add(enc_window);
     // The DIVISOR has to cover both halves - see `enc_window_frames`. `build work` above needs
     // no such correction: `take_build_work` is not drained by the hiccup log, so what it holds
@@ -1879,7 +1879,7 @@ fn report_frame_timing(
     println!("timing: {}", enc.line(frames));
     // ...and how much of that upload was the SAME BYTES as last frame - see
     // `gpu::arena_repeat_probe`. Silent unless the probe is on.
-    let (repeated, total) = vitars_renderer::take_arena_repeat();
+    let (repeated, total) = vitars_gpu::take_arena_repeat();
     if total > 0 {
         println!(
             "timing: arena upload repeat - {:.2} MB of {:.2} MB ({:.0}%) written into the geometry \
@@ -1899,7 +1899,7 @@ fn report_frame_timing(
     // per frame for its own report. One scene rendered sixty times hits every cache, so read
     // this as the floor: the hashing and the arena copies are real per-frame costs and the
     // repack is priced at zero here in a way a moving frame's is not.
-    let prep = vitars_renderer::take_prepare_split();
+    let prep = vitars_gpu::take_prepare_split();
     if !prep.is_empty() {
         println!("timing: warm re-render {}", prep.line(n));
         // >>> THE TWO INSTRUMENTS MUST AGREE, AND WHEN THEY DO NOT, SAY SO HERE.
@@ -1942,15 +1942,15 @@ fn report_frame_timing(
     // two meshes whose 64-word fingerprints agree - and it evicts the other mesh, so both are
     // copied every frame for ever while their contents never changed. Only the last one is a
     // defect, and it is invisible in the other two. Needs `VITARS_PERF`.
-    if vitars_runtime::perf::enabled() {
-        let (_, hits, _) = vitars_runtime::perf::read(vitars_runtime::perf::Phase::DrawVertexInternHit);
-        let (_, coll, _) = vitars_runtime::perf::read(vitars_runtime::perf::Phase::DrawVertexInternCollide);
+    if vitars_core::perf::enabled() {
+        let (_, hits, _) = vitars_core::perf::read(vitars_core::perf::Phase::DrawVertexInternHit);
+        let (_, coll, _) = vitars_core::perf::read(vitars_core::perf::Phase::DrawVertexInternCollide);
         println!(
             "timing: vertex intern - {hits} hit(s), {coll} MISS(es) on a key the index already              held (fingerprint collisions - each one costs both meshes their identity)"
         );
     }
-    println!("timing: {}", vitars_runtime::software_rasterizer::decode_by_format_line());
-    let (bg_hit, bg_new) = vitars_renderer::take_sampler_bg_counts();
+    println!("timing: {}", vitars_core::software_rasterizer::decode_by_format_line());
+    let (bg_hit, bg_new) = vitars_gpu::take_sampler_bg_counts();
     println!(
         "timing: sampler bind groups - {:.1} reused / {:.1} BUILT per render",
         bg_hit as f64 / n as f64,
@@ -1961,8 +1961,8 @@ fn report_frame_timing(
     // driven by a playbook in a loop could not answer "which NIDs" without going through the
     // interactive session. The only way to spend less at the host-call boundary is to cross it
     // fewer times, and that needs the ranking.
-    if vitars_runtime::knobs::flag("VITARS_DBG_CALLSITES") {
-        println!("{}", vitars_runtime::vita::call_sites_report(25));
+    if vitars_core::knobs::flag("VITARS_DBG_CALLSITES") {
+        println!("{}", vitars_core::vita::call_sites_report(25));
     }
     // The honest caveat, printed rather than left to the reader: a guest that is waiting for
     // input does no work, so a low per-frame CPU cost on a menu is not a gameplay figure.
@@ -1989,7 +1989,7 @@ pub enum Play {
 /// frame a digest per scene (and that draw's lane hashes and vertex floats), so a cross-engine
 /// difference is located to a frame, then a pass, then a draw. Same text as the browser, so
 /// the two logs diff line for line.
-fn trace_signature(cap: &vitars_runtime::capture::Capture, f: u64) {
+fn trace_signature(cap: &vitars_core::capture::Capture, f: u64) {
     let every = signature_every();
     if every == 0 || f == 0 || !f.is_multiple_of(every) {
         return;
@@ -2027,7 +2027,7 @@ fn trace_signature(cap: &vitars_runtime::capture::Capture, f: u64) {
 /// the end disagree from some FIRST frame on, and bisecting for it costs a pair of runs per
 /// halving; this prints it for free. Setting it also asks for the signature to be computed.
 fn signature_every() -> u64 {
-    vitars_runtime::knobs::var("VITARS_SIGNATURE_EVERY").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+    vitars_core::knobs::var("VITARS_SIGNATURE_EVERY").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
 }
 
 /// Wall-clock milliseconds since the first call, for a playbook's per-phase speed.
@@ -2047,7 +2047,7 @@ fn start_play(play: Option<&Play>, discover: bool, dir: &Path) -> Result<(), Str
     let title = [dir.join("files").join("sce_sys"), dir.join("sce_sys")]
         .iter()
         .find_map(|d| std::fs::read(d.join("param.sfo")).ok())
-        .and_then(|sfo| vitars_ingest::sfo::title_id(&sfo))
+        .and_then(|sfo| vitars_package::sfo::title_id(&sfo))
         .unwrap_or_else(|| dir.display().to_string());
     let header = vec![("title".to_string(), title), ("mode".to_string(), mode.to_string())];
     match play {
@@ -2247,7 +2247,7 @@ pub fn headless_check(
                      report an empty window"
                 ));
             }
-            if !vitars_runtime::knobs::flag("VITARS_DBG_CALLSITES") {
+            if !vitars_core::knobs::flag("VITARS_DBG_CALLSITES") {
                 return Err(
                     "VITARS_CALLSITES_WINDOW needs VITARS_DBG_CALLSITES=1 - nothing records \
                      call sites without it, so the window would report nothing"
@@ -2259,7 +2259,7 @@ pub fn headless_check(
     };
     // The idle attribution at the call-site window's open, so its close can print the
     // window's own figure - see `idle_attribution_since`.
-    let mut idle_at_window_open: Vec<(vitars_runtime::host_calls::IdleOwner, u64, u64)> = Vec::new();
+    let mut idle_at_window_open: Vec<(vitars_core::host_calls::IdleOwner, u64, u64)> = Vec::new();
     // Shared with the guest's `sceGxmEndScene` hook (below): a small render target a title
     // reads on the CPU is completed there, on THIS renderer, so the probe sees the same cube
     // and targets the frame render built. See `VitaState::complete_scene_now`.
@@ -2301,16 +2301,16 @@ pub fn headless_check(
     // Encode counters folded up across the window's per-frame takes, so the run-total report
     // below still sees every one of them. `take_encode_work` RESETS, and the hiccup rows need
     // per-frame deltas, so the two readers have to cooperate rather than race.
-    let mut enc_total = vitars_renderer::EncodeWork::default();
+    let mut enc_total = vitars_gpu::EncodeWork::default();
     // The same, for the sub-phases INSIDE `prepare` (`VITARS_PREPARE_SPLIT=1`). Folded up
     // over the WINDOW rather than read from the warm re-render loop, because the warm loop
     // renders one scene sixty times: its packed-vertex cache hits every time, so it prices the
     // hashing and the arena copies honestly and prices the REPACK at zero. A race frame moves
     // its geometry, and this is the reader that sees that.
-    let mut prep_total = vitars_renderer::PrepareSplit::default();
+    let mut prep_total = vitars_gpu::PrepareSplit::default();
     let mut prep_frames = 0u64;
     // The same counters over the window's STEADY frames only - see the drain site.
-    let mut prep_steady = vitars_renderer::PrepareSplit::default();
+    let mut prep_steady = vitars_gpu::PrepareSplit::default();
     let mut steady_frames = 0u64;
     loop {
         // >>> A PROCESS REPLACEMENT. The guest halted on `sceAppMgrLoadExec` of one of its own
@@ -2374,7 +2374,7 @@ pub fn headless_check(
                         println!("headless: frame {f} | {}", r.cache_sizes());
                     }
                     if jumped {
-                        println!("headless: frame {f} | snapshot caches: {}", vitars_runtime::host_calls::snapshot_cache_report());
+                        println!("headless: frame {f} | snapshot caches: {}", vitars_core::host_calls::snapshot_cache_report());
                     }
                 }
                 // ...and WHO holds it, when the ledger is armed (`VITARS_HEAP_TRACE`): the
@@ -2388,7 +2388,7 @@ pub fn headless_check(
         }
         if let Some((from, to)) = callsite_window {
             if f == from {
-                vitars_runtime::vita::reset_call_sites();
+                vitars_core::vita::reset_call_sites();
                 idle_at_window_open = guest.idle_attribution_raw();
                 println!("callsites: window {from}..{to} OPEN (counts before this are discarded)");
             }
@@ -2400,7 +2400,7 @@ pub fn headless_check(
                 println!(
                     "callsites: window {from}..{to} = {} display frames\n{}{}",
                     to - from,
-                    vitars_runtime::vita::call_sites_report(30),
+                    vitars_core::vita::call_sites_report(30),
                     guest.idle_attribution_since(&idle_at_window_open)
                 );
             }
@@ -2493,7 +2493,7 @@ pub fn headless_check(
                 .collect();
             frame_shape = (scene_count, draw_count);
             if !scenes.is_empty() {
-                vitars_runtime::capsule::maybe_write_frame(scenes, display.0, display.1, CLEAR, f as u64);
+                vitars_core::capsule::maybe_write_frame(scenes, display.0, display.1, CLEAR, f as u64);
                 let t = std::time::Instant::now();
                 r.set_presented(guest.current_presents());
                 let fb = r.render_frame(scenes, display.0, display.1, CLEAR);
@@ -2573,7 +2573,7 @@ pub fn headless_check(
                 // The encode counters THIS frame moved. A hitch with a pipeline build in it and
                 // a hitch with a megabyte of texture in it look identical in milliseconds and
                 // need different fixes, and neither is visible in a run total.
-                let e = vitars_renderer::take_encode_work();
+                let e = vitars_gpu::take_encode_work();
                 hiccups.push(Hiccup {
                     frame: f,
                     guest_ms,
@@ -2587,7 +2587,7 @@ pub fn headless_check(
                     buffer_bytes: e.buffer_bytes,
                 });
                 enc_total.add(&e);
-                let ps = vitars_renderer::take_prepare_split();
+                let ps = vitars_gpu::take_prepare_split();
                 // >>> A FRAME THAT BUILT SOMETHING IS NOT A STEADY FRAME, AND THE MEAN CANNOT
                 // >>> SEE THE DIFFERENCE.
                 //
@@ -2657,24 +2657,24 @@ pub fn headless_check(
     // Sampler-unit bindings dropped at capture time, ranked by cause. Unconditional: a
     // dropped unit is why a recompiled shader falls back, and the per-cause reports are
     // deduped so only this says which cause is worth fixing first.
-    vitars_runtime::host_calls::report_texture_drops();
+    vitars_core::host_calls::report_texture_drops();
     // How many vblank wait loops were parked rather than spun through. Silent when none
     // were, which is the reading for a title that does not wait that way.
-    vitars_runtime::host_calls::report_vblank_spin_parks();
-    vitars_runtime::host_calls::report_yield_elision();
+    vitars_core::host_calls::report_vblank_spin_parks();
+    vitars_core::host_calls::report_yield_elision();
     // What the NGS mix carried, and how much of it was audible.
-    vitars_runtime::vita::at9::report_mix();
+    vitars_core::vita::at9::report_mix();
     // >>> AND WHICH VERTEX PLAN EACH PIPELINE GOT. This census existed only as a BROWSER PANEL
     // line, so the one host that can run every title in a batch could not read it - and the
     // per-pipeline status lines beside it quote only the FIRST subject, so counting them
     // answers nothing. Sizing "how many pipelines copy the guest's row rather than binding it"
     // needed a browser session per title; it is one headless run now.
-    println!("timing: {}", vitars_renderer::vertex_plan_census_line());
+    println!("timing: {}", vitars_gpu::vertex_plan_census_line());
     // >>> AND WHERE THE GUEST-CPU MILLISECONDS WENT, BY PHASE - see `perf::table`. Same gap as
     // the census above: the counters are engine-agnostic and native times with `Instant`, but
     // the only formatter was the browser's panel, so `VITARS_PERF=1` on a headless run
     // printed nothing at all. Divide every row by its entry count before believing it.
-    for line in vitars_runtime::perf::table() {
+    for line in vitars_core::perf::table() {
         println!("timing: phase {line}");
     }
     // >>> THE DEVICE BUDGET. See `report_device_budget`.
@@ -2752,7 +2752,7 @@ pub fn headless_check(
         // inside `key`'s stopwatch - plus the handful of real frames after the window. Divided
         // by the 60 warm samples that made `key` read 10.19 ms on a render whose whole encode
         // is 1.53 ms, which is the 13.8x the instrument-disagreement check was firing on.
-        let _ = vitars_renderer::take_prepare_split();
+        let _ = vitars_gpu::take_prepare_split();
         let mut warm: Vec<f64> = Vec::new();
         for _ in 0..WARM_RENDER_SAMPLES {
             let t = std::time::Instant::now();
@@ -2798,7 +2798,7 @@ pub fn headless_check(
     // reports per-draw `DSTAT` coverage under VITARS_DRAW_STATS. It renders one scene, so
     // on a title that composites offscreen passes it shows the composite only.
     if std::env::var_os("VITARS_SOFTWARE").is_some() {
-        let sw = vitars_runtime::software_rasterizer::render_scene(scenes.last().unwrap(), GAME_W, GAME_H, CLEAR);
+        let sw = vitars_core::software_rasterizer::render_scene(scenes.last().unwrap(), GAME_W, GAME_H, CLEAR);
         let sw_path = shot_dir.join("software.png");
         std::fs::write(&sw_path, sw.to_png()).map_err(|e| format!("write png: {e}"))?;
         println!("headless: wrote {}", sw_path.display());
@@ -2819,8 +2819,8 @@ pub fn headless_check(
     print!("{}", guest.blocked_threads());
     // The CALL TABLE (`VITARS_CALL_TABLE=<from>-<to>`) was only ever printed by the browser's
     // panel, so a native run that armed it collected the rows and printed nothing.
-    if vitars_runtime::call_table::spec().is_some() {
-        println!("headless: CALL TABLE\n{}", vitars_runtime::call_table::report());
+    if vitars_core::call_table::spec().is_some() {
+        println!("headless: CALL TABLE\n{}", vitars_core::call_table::report());
     }
     // AUDIO AGAINST THE CLOCK IT IS PACED ON. `sceAudioOutOutput` parks one grain of
     // VIRTUAL time, so this is 1.00 on a healthy path whatever the frame rate - and it stays
@@ -2843,7 +2843,7 @@ pub fn headless_check(
         println!(
             "headless: fuel {fuel} over {samples} suspends (mean {}, max {max}, interval {})",
             fuel.checked_div(samples).unwrap_or(0),
-            vitars_runtime::host_calls::QUANTUM_FUEL,
+            vitars_core::host_calls::QUANTUM_FUEL,
         );
     }
     // >>> THE HOST-DECODER DELIVERY DIGEST, next to the fuel it can move.
@@ -2855,17 +2855,17 @@ pub fn headless_check(
     // under test. It is the cheap first check on any two-run comparison of this title, because
     // it disagrees the FIRST time the race resolves differently rather than only when the
     // difference happens to survive to the end.
-    let (au, pics, calls, _) = vitars_runtime::vita::avcdec::movie_counters();
+    let (au, pics, calls, _) = vitars_core::vita::avcdec::movie_counters();
     if calls > 0 {
         println!(
             "headless: movie delivery digest {:#018x} over {calls} calls ({au} access units, {pics} pictures). TWO RUNS OF ONE INPUT MUST AGREE ON THIS.",
-            vitars_runtime::vita::avcdec::delivery_digest(),
+            vitars_core::vita::avcdec::delivery_digest(),
         );
     }
     // The movie's SOUND path, whether or not the title ever closed the file: a title that
     // keeps its intro open for an attract loop never reaches `sceMp4CloseFile`, and that is
     // the only other place this line is printed on the desktop.
-    if let Some(line) = vitars_runtime::vita::video::movie_audio_report() {
+    if let Some(line) = vitars_core::vita::video::movie_audio_report() {
         println!("headless: {line}");
     }
     // Code found at run time, totalled: the status line only prints at powers of two.
@@ -2890,12 +2890,12 @@ pub fn headless_check(
     // [[vitaslop-rank-the-loop-not-the-nid]]. `VITARS_DBG_CALLSITES=1` keys the count by
     // (NID, guest return address); this is what prints it at the end of a headless run, which
     // is the only place a playbook-pinned window can be read off.
-    if vitars_runtime::vita::callsite_profiling_on() {
-        vitars_runtime::vita::dump_call_sites(400);
+    if vitars_core::vita::callsite_profiling_on() {
+        vitars_core::vita::dump_call_sites(400);
     }
     // ...and how long each of those sleeps ASKED for, which is what decides how many of them
-    // a polling thread makes. See `vitars_runtime::vita::threadmgr::delay_census`.
-    vitars_runtime::vita::threadmgr::dump_delay_census(30);
+    // a polling thread makes. See `vitars_core::vita::threadmgr::delay_census`.
+    vitars_core::vita::threadmgr::dump_delay_census(30);
     // Zero unless the engine suspended a fiber without running any of our code, which on
     // a build with the emitted work check should be impossible.
     let stray = vitars_native::threaded::unattributed_suspends();
@@ -2923,7 +2923,7 @@ pub fn run(dir: PathBuf, save_dir: Option<PathBuf>, addons: Option<PathBuf>, rep
     println!("loaded {} (decrypt + link + build {:.0} ms)", dir.display(), guest.build_ms);
     println!("controls: the default keyboard map (see the shell's settings); a gamepad also works; Space pauses, Esc quits");
 
-    let pause_on_blur = vitars_runtime::knobs::var("VITARS_PAUSE_ON_BLUR").map(|v| v.trim() != "0").unwrap_or(true);
+    let pause_on_blur = vitars_core::knobs::var("VITARS_PAUSE_ON_BLUR").map(|v| v.trim() != "0").unwrap_or(true);
     let settings = vitars_frontend::settings::Settings::default();
     let event_loop = EventLoop::new().map_err(|e| format!("create event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Poll);
@@ -2973,16 +2973,16 @@ pub fn run(dir: PathBuf, save_dir: Option<PathBuf>, addons: Option<PathBuf>, rep
     }
     // `VITARS_PERF` + `VITARS_PERF_FROM=<frame>`: where the guest's time went from that frame
     // to the exit - the runtime's phase table and the host calls, per guest frame.
-    if let Some((from, t0)) = app.perf_from.filter(|_| vitars_runtime::perf::enabled()) {
+    if let Some((from, t0)) = app.perf_from.filter(|_| vitars_core::perf::enabled()) {
         let frames = app.session.guest.frames().saturating_sub(from).max(1) as f64;
         println!("perf: {frames:.0} frames over {:.1} s of wall from frame {from}", t0.elapsed().as_secs_f64());
-        for row in vitars_runtime::perf::table() {
+        for row in vitars_core::perf::table() {
             println!("perf phase: {row}");
         }
         println!(
             "perf dirty epoch: {} wraps, {} rebases (a wrap drops every texture's proof of being untouched)",
-            vitars_runtime::perf::epoch_wraps(),
-            vitars_runtime::perf::epoch_rebases()
+            vitars_core::perf::epoch_wraps(),
+            vitars_core::perf::epoch_rebases()
         );
         for row in app.session.guest.host_call_report(20, frames) {
             println!("perf {row}");
@@ -3162,7 +3162,7 @@ impl ApplicationHandler for RetailApp {
                 let t_tick = Instant::now();
                 self.session.tick(size);
                 if self.perf_from.is_none() && self.session.guest.frames() >= perf_from_frame() {
-                    vitars_runtime::perf::reset();
+                    vitars_core::perf::reset();
                     vitars_native::perf::reset();
                     self.perf_from = Some((self.session.guest.frames(), Instant::now()));
                 }
@@ -3185,7 +3185,7 @@ impl ApplicationHandler for RetailApp {
                     // window reaches frames a headless run's timing does not.
                     {
                         let (scenes, display, _) = self.session.scenes();
-                        vitars_runtime::capsule::maybe_write_frame(scenes, display.0, display.1, CLEAR, f);
+                        vitars_core::capsule::maybe_write_frame(scenes, display.0, display.1, CLEAR, f);
                     }
                     // The window's own pixels, read off the surface at this frame's present.
                     if !g.request_capture(dir.join(format!("f{f:06}.png"))) {
@@ -3230,7 +3230,7 @@ impl ApplicationHandler for RetailApp {
                         self.presented = Some(frame_now);
                         self.force_present = false;
                         let t_present = Instant::now();
-                        let build0 = vitars_renderer::peek_pipeline_build_split();
+                        let build0 = vitars_gpu::peek_pipeline_build_split();
                         if let Some(l) = &late {
                             l.begin();
                         }
@@ -3253,7 +3253,7 @@ impl ApplicationHandler for RetailApp {
                         if present_ms > 30.0 {
                             // Of it, the shader work: our translation, the driver's module and
                             // pipeline compiles - which half a fix would have to move.
-                            let b = vitars_renderer::peek_pipeline_build_split();
+                            let b = vitars_gpu::peek_pipeline_build_split();
                             let around1 = (self.session.guest.audio_produced_seconds(), self.session.guest.clock_us(), underrun(&self.session));
                             tracing::info!(
                                 target: "vitars::status",

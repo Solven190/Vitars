@@ -4,8 +4,8 @@
 //! [VITARS_MAIN_EXEC=app0:<self>] cargo test -p vitars-native --test dump_segment -- --ignored --nocapture`
 //! Prints every module's segments; writes `<vaddr as 8 hex><bytes>` (4-byte BE vaddr header).
 
-use vitars_ingest::pipeline::decrypt_container;
-use vitars_ingest::vfs::DirVfs;
+use vitars_package::pipeline::decrypt_container;
+use vitars_package::vfs::DirVfs;
 
 #[test]
 #[ignore = "needs VITARS_GAME_DIR"]

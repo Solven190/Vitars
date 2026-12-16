@@ -181,7 +181,7 @@ fn off_thread(
 
 /// Video decoding, as the ENGINE declares it.
 ///
-/// The engine (`vitars-runtime`) links no decoder itself: it holds one of these,
+/// The engine (`vitars-core`) links no decoder itself: it holds one of these,
 /// supplied by whichever front-end started it.
 pub trait VideoDecode: Send {
     /// Submit one access unit with its presentation timestamp.
@@ -240,7 +240,7 @@ pub trait VideoDecode: Send {
     ///
     /// For a host that answers asynchronously (WebCodecs) and so cannot wait inside the call:
     /// the engine that owns the decoder gives it time BEFORE the next decode call while this
-    /// holds - see `vitars_runtime::vita::avcdec::decoder_behind`. The default (a synchronous
+    /// holds - see `vitars_core::vita::avcdec::decoder_behind`. The default (a synchronous
     /// decoder, or one that waits in [`drain_owed`](Self::drain_owed)) is never behind.
     fn behind_stream(&mut self) -> bool {
         false

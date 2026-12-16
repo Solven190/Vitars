@@ -22,9 +22,9 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use vitars_runtime::host_calls::{vfs_key, FileBacking};
-use vitars_ingest::Error;
-use vitars_ingest::vfs::Vfs;
+use vitars_core::host_calls::{vfs_key, FileBacking};
+use vitars_package::Error;
+use vitars_package::vfs::Vfs;
 
 /// Every file under `root`, as `(slash-joined relative path, absolute path)`.
 fn walk(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {

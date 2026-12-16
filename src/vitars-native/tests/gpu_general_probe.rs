@@ -1,6 +1,6 @@
 ﻿//! Parity probe for the general GXM renderer ([`GeneralRenderer`] over the shared
 //! `GxmRenderer`): render synthetic 2D scenes through both the GPU path and the
-//! software rasterizer (`vitars_runtime::software_rasterizer::render_scene`, the oracle) and
+//! software rasterizer (`vitars_core::software_rasterizer::render_scene`, the oracle) and
 //! assert they agree. The two use the same per-draw interpretation and texture
 //! decode, so a divergence here is a real GPU-path bug (wrong space transform,
 //! blend, or vertex layout) - caught in seconds, before the browser runs it live.
@@ -10,8 +10,8 @@
 //! probes.
 
 use vitars_native::GeneralRenderer;
-use vitars_runtime::capture::{BoundTexture, Draw, FragmentMaterial, RenderState, Scene, VertexAttribute};
-use vitars_runtime::software_rasterizer::{render_scene, render_scene_supersampled, Framebuffer};
+use vitars_core::capture::{BoundTexture, Draw, FragmentMaterial, RenderState, Scene, VertexAttribute};
+use vitars_core::software_rasterizer::{render_scene, render_scene_supersampled, Framebuffer};
 
 const W: u32 = 64;
 const H: u32 = 64;
@@ -63,9 +63,9 @@ fn quad(vertices: Vec<u8>, attrs: Vec<VertexAttribute>, textures: Vec<BoundTextu
         blend: Default::default(),
         // The GXP recompiler payload: empty off that path, which is what these fixed-function
         // probes exercise.
-        vprog: vitars_runtime::capture::no_program(),
-        fprog: vitars_runtime::capture::no_program(),
-        fprog_patched_vprog: vitars_runtime::capture::no_program(),
+        vprog: vitars_core::capture::no_program(),
+        fprog: vitars_core::capture::no_program(),
+        fprog_patched_vprog: vitars_core::capture::no_program(),
         vert_sa: std::sync::Arc::from(&[][..]),
         frag_sa: std::sync::Arc::from(&[][..]),
         frag_sa_addr: 0,
@@ -89,7 +89,7 @@ fn solid_texture(size: u32, rgba: [u8; 4]) -> BoundTexture {
     BoundTexture {
         // A fixture: a DISTINCT buffer, so a distinct identity - two fixtures sharing
         // one id would collide in every cache keyed on it.
-        pixels_id: vitars_runtime::capture::next_pixels_id(),
+        pixels_id: vitars_core::capture::next_pixels_id(),
         unit: 0,
         base_format: 0x0c,
         swizzle: 0,
@@ -242,9 +242,9 @@ fn mvp_quad(
         blend: Default::default(),
         // The GXP recompiler payload: empty off that path, which is what these fixed-function
         // probes exercise.
-        vprog: vitars_runtime::capture::no_program(),
-        fprog: vitars_runtime::capture::no_program(),
-        fprog_patched_vprog: vitars_runtime::capture::no_program(),
+        vprog: vitars_core::capture::no_program(),
+        fprog: vitars_core::capture::no_program(),
+        fprog_patched_vprog: vitars_core::capture::no_program(),
         vert_sa: std::sync::Arc::from(&[][..]),
         frag_sa: std::sync::Arc::from(&[][..]),
         frag_sa_addr: 0,
@@ -336,9 +336,9 @@ color: None,
         blend: Default::default(),
         // The GXP recompiler payload: empty off that path, which is what these fixed-function
         // probes exercise.
-        vprog: vitars_runtime::capture::no_program(),
-        fprog: vitars_runtime::capture::no_program(),
-        fprog_patched_vprog: vitars_runtime::capture::no_program(),
+        vprog: vitars_core::capture::no_program(),
+        fprog: vitars_core::capture::no_program(),
+        fprog_patched_vprog: vitars_core::capture::no_program(),
         vert_sa: std::sync::Arc::from(&[][..]),
         frag_sa: std::sync::Arc::from(&[][..]),
         frag_sa_addr: 0,
@@ -452,7 +452,7 @@ color: None,
         let mut tex = BoundTexture {
             // A fixture: a DISTINCT buffer, so a distinct identity - two fixtures sharing
             // one id would collide in every cache keyed on it.
-            pixels_id: vitars_runtime::capture::next_pixels_id(),
+            pixels_id: vitars_core::capture::next_pixels_id(),
             unit: 0,
             base_format: 0x0c,
             swizzle: 0,
@@ -526,9 +526,9 @@ color: None,
         blend: Default::default(),
         // The GXP recompiler payload: empty off that path, which is what these fixed-function
         // probes exercise.
-        vprog: vitars_runtime::capture::no_program(),
-        fprog: vitars_runtime::capture::no_program(),
-        fprog_patched_vprog: vitars_runtime::capture::no_program(),
+        vprog: vitars_core::capture::no_program(),
+        fprog: vitars_core::capture::no_program(),
+        fprog_patched_vprog: vitars_core::capture::no_program(),
         vert_sa: std::sync::Arc::from(&[][..]),
         frag_sa: std::sync::Arc::from(&[][..]),
         frag_sa_addr: 0,
@@ -580,9 +580,9 @@ color: None,
         blend: Default::default(),
         // The GXP recompiler payload: empty off that path, which is what these fixed-function
         // probes exercise.
-        vprog: vitars_runtime::capture::no_program(),
-        fprog: vitars_runtime::capture::no_program(),
-        fprog_patched_vprog: vitars_runtime::capture::no_program(),
+        vprog: vitars_core::capture::no_program(),
+        fprog: vitars_core::capture::no_program(),
+        fprog_patched_vprog: vitars_core::capture::no_program(),
         vert_sa: std::sync::Arc::from(&[][..]),
         frag_sa: std::sync::Arc::from(&[][..]),
         frag_sa_addr: 0,
@@ -665,7 +665,7 @@ fn general_renderer_supersample_matches_software() {
     let tex = BoundTexture {
         // A fixture: a DISTINCT buffer, so a distinct identity - two fixtures sharing
         // one id would collide in every cache keyed on it.
-        pixels_id: vitars_runtime::capture::next_pixels_id(),
+        pixels_id: vitars_core::capture::next_pixels_id(),
         unit: 0, base_format: 0x0c, swizzle: 0, yuv_profile: 0, tex_type: 0, width: 2, height: 2, stride: 8,
         faces: 1, face_bytes: 16, levels: 1,
         pixels: checker.into(), data_addr: 0, u_addr_mode: 0, v_addr_mode: 0, lod_bias: 0, lod_min: 0,

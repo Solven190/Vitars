@@ -5,11 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use vitars_runtime::world::{
+use vitars_core::world::{
     CameraFrame, CameraRequest, CaptureCancel, HostNetwork, HostPower, ImeDialogAnswer,
     SaveDataDialogAnswer, ScreenshotConfig, TextKey,
 };
-use vitars_runtime::{CtrlFrame, MotionFrame, TouchFrame, World};
+use vitars_core::{CtrlFrame, MotionFrame, TouchFrame, World};
 
 /// The guest keyboard's longest text (`SceImeParam.maxTextLength` is capped
 /// at this by the runtime), so this many Backspaces clear any entry it holds.
