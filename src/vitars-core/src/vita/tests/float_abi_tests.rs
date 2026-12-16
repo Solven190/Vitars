@@ -17,7 +17,7 @@ fn float_handlers() -> Vec<(String, String)> {
             paths.push(src_dir.join(rel));
         }
     }
-    for extra in ["gxm/handlers", "system/services"] {
+    for extra in ["hle/gxm/handlers", "hle/system/services"] {
         let mut stack = vec![src_dir.join(extra)];
         while let Some(d) = stack.pop() {
             for entry in std::fs::read_dir(&d).expect("read handler folder") {

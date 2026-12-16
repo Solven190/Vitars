@@ -38,7 +38,7 @@ What each top-level directory and each crate in `src/` is for.
 | `vitars-native` | Native host mechanisms: boot, schedulers over the Dynarmic CPU engine (the only native engine, shipped hosts and conformance alike), wgpu render, observability, tools. |
 | `vitars-platform` | Native platform seam: fasthash, heap, knobs table, diagnostics, and the platform half of the GPU seam (`gpu.rs` stay items); the GXM renderer lives in `vitars-gpu`. |
 | `vitars-playbook` | Lua playbooks that play titles, plus tapes and session/bench/explore tooling. |
-| `vitars-core` | The HLE engine, grouped by function: `kernel/`, `memory/`, `gxm/`, `gpu/`, `io/`, `input/`, `media/`, `host/`, `net/`, `system/`, with the NID dispatch in `vita/mod.rs`. ROM ingest lives in `vitars-package`. |
+| `vitars-core` | The HLE engine, Vita services grouped by function under `hle/`: `hle/kernel/`, `hle/memory/`, `hle/gxm/`, `hle/gpu/`, `hle/io/`, `hle/input/`, `hle/media/`, `hle/host/`, `hle/net/`, `hle/system/`, with the NID dispatch in `vita/mod.rs`. ROM ingest lives in `vitars-package`. |
 
 ## Notes
 
