@@ -16,7 +16,6 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RUST_VERSION: '1.98.0'
   # SDK platform package for compileSdk. This is not the NDK API
   # level: that is VITARS_ANDROID_PLATFORM below (minSdk 29), and
   # build.rs reads only the VITARS_ name so the two never collide.
@@ -159,7 +158,17 @@ jobs:
           export CXX_aarch64_linux_android="$NDK_BIN/aarch64-linux-android29-clang++"
           export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
           cargo clippy -p vitars-android --locked --release \
-            --target aarch64-linux-android --features dynarmic
+            --target aarch64-linux-android --features dynarmic -- -D warnings
+
+      # The workspace gate the lint policy in Cargo.toml describes:
+      # every crate and test target, warnings denied. This is the
+      # check that catches a split leaving a test target uncompilable,
+      # which the Android build alone cannot see. Boost, the
+      # submodule and CMake are already set up above.
+      - name: Clippy (workspace)
+        run: |
+          set -euo pipefail
+          cargo clippy --workspace --all-targets --locked -- -D warnings
 
       # Build the Rust core as a shared library into the app's jniLibs dir.
       # --platform 29 pins the NDK API level to minSdk, matching
