@@ -246,6 +246,26 @@ fn le32(b: &[u8], at: usize) -> Result<u32, Error> {
     let s = b.get(at..at + 4).ok_or(Error::OutOfBounds("zip u32"))?;
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
+fn le64(b: &[u8], at: usize) -> Result<u64, Error> {
+    let s = b.get(at..at + 8).ok_or(Error::OutOfBounds("zip u64"))?;
+    Ok(u64::from_le_bytes(s.try_into().expect("eight bytes")))
+}
+fn read_exact_at(
+    inner: &dyn ByteSource,
+    path: &str,
+    off: u64,
+    buf: &mut [u8],
+) -> Result<(), Error> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let got = inner.read_at(path, off + filled as u64, &mut buf[filled..])?;
+        if got == 0 {
+            return Err(Error::OutOfBounds("zip record"));
+        }
+        filled += got;
+    }
+    Ok(())
+}
 
 impl ZipSource {
     pub fn open(inner: Rc<dyn ByteSource>, path: &str) -> Result<ZipSource, Error> {
@@ -268,26 +288,36 @@ impl ZipSource {
         if le32(&tail, eocd)? != EOCD_SIG {
             return Err(Error::BadMagic("zip EOCD"));
         }
-        let total = le16(&tail, eocd + 10)? as usize;
-        let cd_size = le32(&tail, eocd + 12)? as u64;
-        let cd_off = le32(&tail, eocd + 16)? as u64;
+        let mut total = usize::from(le16(&tail, eocd + 10)?);
+        let mut cd_size = u64::from(le32(&tail, eocd + 12)?);
+        let mut cd_off = u64::from(le32(&tail, eocd + 16)?);
         if total == 0xFFFF || cd_off == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF {
-            return Err(Error::BadMagic(
-                "zip64 archive (not supported) - unzip it first",
-            ));
+            // ZIP64: locator sits immediately before the plain EOCD, and
+            // points at the 64-bit record carrying the real fields.
+            let eocd_abs = base + eocd as u64;
+            let loc_off = eocd_abs
+                .checked_sub(20)
+                .ok_or(Error::BadMagic("zip64 EOCD locator"))?;
+            let mut loc = [0u8; 20];
+            read_exact_at(&*inner, path, loc_off, &mut loc)?;
+            if le32(&loc, 0)? != super::zip::EOCD64_LOC_SIG {
+                return Err(Error::BadMagic("zip64 EOCD locator"));
+            }
+            let mut rec = [0u8; 56];
+            read_exact_at(&*inner, path, le64(&loc, 8)?, &mut rec)?;
+            if le32(&rec, 0)? != super::zip::EOCD64_SIG {
+                return Err(Error::BadMagic("zip64 EOCD"));
+            }
+            total =
+                usize::try_from(le64(&rec, 32)?).map_err(|_| Error::OutOfBounds("zip64 EOCD"))?;
+            cd_size = le64(&rec, 40)?;
+            cd_off = le64(&rec, 48)?;
         }
-        if cd_size > 64 << 20 {
-            return Err(Error::OutOfBounds("zip central directory too large"));
+        if cd_size > 64 << 20 || cd_off.checked_add(cd_size).is_none_or(|end| end > size) {
+            return Err(Error::OutOfBounds("zip central directory"));
         }
         let mut cd = vec![0u8; cd_size as usize];
-        let mut off = 0;
-        while off < cd.len() {
-            let got = inner.read_at(path, cd_off + off as u64, &mut cd[off..])?;
-            if got == 0 {
-                return Err(Error::OutOfBounds("zip central directory"));
-            }
-            off += got;
-        }
+        read_exact_at(&*inner, path, cd_off, &mut cd)?;
         let mut entries = HashMap::new();
         let mut at = 0usize;
         for _ in 0..total {
@@ -295,15 +325,21 @@ impl ZipSource {
                 return Err(Error::BadMagic("zip central dir entry"));
             }
             let method = le16(&cd, at + 10)?;
-            let comp_size = le32(&cd, at + 20)? as u64;
-            let uncomp_size = le32(&cd, at + 24)? as u64;
             let name_len = le16(&cd, at + 28)? as usize;
             let extra_len = le16(&cd, at + 30)? as usize;
             let comment_len = le16(&cd, at + 32)? as usize;
-            let local_off = le32(&cd, at + 42)? as u64;
             let name = cd
                 .get(at + 46..at + 46 + name_len)
                 .ok_or(Error::OutOfBounds("zip name"))?;
+            let extra = cd
+                .get(at + 46 + name_len..at + 46 + name_len + extra_len)
+                .ok_or(Error::OutOfBounds("zip extra"))?;
+            let (uncomp_size, comp_size, local_off) = super::zip::zip64_sizes(
+                extra,
+                u64::from(le32(&cd, at + 24)?),
+                u64::from(le32(&cd, at + 20)?),
+                u64::from(le32(&cd, at + 42)?),
+            )?;
             let name = String::from_utf8_lossy(name).into_owned();
             let external_attrs = le32(&cd, at + 38)?;
             if (external_attrs >> 16) & 0o170000 == 0o120000 {
@@ -349,7 +385,10 @@ impl ZipSource {
         }
         let name_len = le16(&hdr, 26)? as u64;
         let extra_len = le16(&hdr, 28)? as u64;
-        let d = e.local_off + 30 + name_len + extra_len;
+        let d = e
+            .local_off
+            .checked_add(30 + name_len + extra_len)
+            .ok_or(Error::OutOfBounds("zip entry data"))?;
         *e.data_off.borrow_mut() = Some(d);
         Ok(d)
     }
@@ -597,6 +636,11 @@ impl ByteSource for ZipSource {
                 }
                 let want = buf.len().min((e.uncomp_size - off) as usize);
                 let d = self.data_off(e)?;
+                if d.checked_add(e.comp_size)
+                    .is_none_or(|end| end > self.archive_size)
+                {
+                    return Err(Error::OutOfBounds("zip entry data"));
+                }
                 self.inner.read_at(&self.path, d + off, &mut buf[..want])
             }
             8 => self.read_deflated(path, e, off, buf),
@@ -878,14 +922,17 @@ fn licence_text(bytes: &[u8]) -> Option<String> {
             return String::from_utf16(&units).ok();
         }
     }
-    if bytes.is_empty()
-        || !bytes
-            .iter()
-            .all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace())
+    if bytes.is_empty() {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    if !text
+        .chars()
+        .all(|c| c.is_ascii_graphic() || c.is_whitespace() || matches!(c, '\u{200b}' | '\u{feff}'))
     {
         return None;
     }
-    std::str::from_utf8(bytes).ok().map(str::to_owned)
+    Some(text.to_owned())
 }
 
 fn is_zrif_name(path: &str) -> bool {
@@ -2132,6 +2179,113 @@ mod tests {
         zip.extend_from_slice(&cd_off.to_le_bytes());
         zip.extend_from_slice(&0u16.to_le_bytes());
         zip
+    }
+
+    /// One deflated entry whose sizes/offset live only in ZIP64 fields:
+    /// placeholders in the central directory, real values in its extra field.
+    /// With `archive64`, the plain EOCD also overflows into locator + record.
+    fn zip64_deflated_zip(name: &str, comp: &[u8], uncomp_size: u64, archive64: bool) -> Vec<u8> {
+        let mut zip = Vec::new();
+        let local_extra_len = 4 + 16;
+        zip.extend_from_slice(&LOCAL_SIG.to_le_bytes());
+        zip.extend_from_slice(&45u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&8u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        zip.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&(local_extra_len as u16).to_le_bytes());
+        zip.extend_from_slice(name.as_bytes());
+        zip.extend_from_slice(&0x0001u16.to_le_bytes());
+        zip.extend_from_slice(&16u16.to_le_bytes());
+        zip.extend_from_slice(&uncomp_size.to_le_bytes());
+        zip.extend_from_slice(&(comp.len() as u64).to_le_bytes());
+        zip.extend_from_slice(comp);
+
+        let cd_off = zip.len() as u64;
+        let mut central = Vec::new();
+        central.extend_from_slice(&CDIR_SIG.to_le_bytes());
+        central.extend_from_slice(&45u16.to_le_bytes());
+        central.extend_from_slice(&45u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&8u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        central.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&28u16.to_le_bytes()); // zip64 extra: 4 + 3*8
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+        central.extend_from_slice(&0x0001u16.to_le_bytes());
+        central.extend_from_slice(&24u16.to_le_bytes());
+        central.extend_from_slice(&uncomp_size.to_le_bytes());
+        central.extend_from_slice(&(comp.len() as u64).to_le_bytes());
+        central.extend_from_slice(&0u64.to_le_bytes()); // local header offset
+        let cd_len = central.len() as u64;
+        zip.extend_from_slice(&central);
+
+        if archive64 {
+            let rec_off = zip.len() as u64;
+            zip.extend_from_slice(&crate::zip::EOCD64_SIG.to_le_bytes());
+            zip.extend_from_slice(&44u64.to_le_bytes()); // record size - 12
+            zip.extend_from_slice(&45u16.to_le_bytes());
+            zip.extend_from_slice(&45u16.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&1u64.to_le_bytes());
+            zip.extend_from_slice(&1u64.to_le_bytes());
+            zip.extend_from_slice(&cd_len.to_le_bytes());
+            zip.extend_from_slice(&cd_off.to_le_bytes());
+            zip.extend_from_slice(&crate::zip::EOCD64_LOC_SIG.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&rec_off.to_le_bytes());
+            zip.extend_from_slice(&1u32.to_le_bytes());
+            zip.extend_from_slice(&EOCD_SIG.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0xFFFFu16.to_le_bytes());
+            zip.extend_from_slice(&0xFFFFu16.to_le_bytes());
+            zip.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            zip.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+        } else {
+            zip.extend_from_slice(&EOCD_SIG.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&1u16.to_le_bytes());
+            zip.extend_from_slice(&1u16.to_le_bytes());
+            zip.extend_from_slice(&(cd_len as u32).to_le_bytes());
+            zip.extend_from_slice(&(cd_off as u32).to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+        }
+        zip
+    }
+
+    #[test]
+    fn zip64_entry_and_archive_fields_are_honoured() {
+        // Archivers emit ZIP64 extra fields for large retail files even when
+        // the archive itself fits in 32 bits; reading the 0xFFFFFFFF
+        // placeholders as sizes made such a title fail as out of bounds.
+        for archive64 in [false, true] {
+            let total = 300_001u64;
+            let zip = zip64_deflated_zip("big.bin", &compress_pattern(total, 17), total, archive64);
+            let src = zip_source(zip);
+            assert_eq!(src.size("big.bin"), Some(total));
+            let mut buf = vec![0u8; 8192];
+            assert_eq!(src.read_at("big.bin", 0, &mut buf).unwrap(), buf.len());
+            assert_eq!(buf, pattern_at(0, buf.len(), 17));
+            let tail = total - buf.len() as u64;
+            assert_eq!(src.read_at("big.bin", tail, &mut buf).unwrap(), buf.len());
+            assert_eq!(buf, pattern_at(tail, buf.len(), 17));
+            assert_eq!(src.read_at("big.bin", total, &mut buf).unwrap(), 0);
+        }
     }
 
     fn zip_source(zip: Vec<u8>) -> ZipSource {

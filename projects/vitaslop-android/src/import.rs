@@ -637,14 +637,17 @@ fn licence_text(bytes: &[u8]) -> Option<String> {
     if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
         return utf16_text(rest, false);
     }
-    if bytes.is_empty()
-        || !bytes
-            .iter()
-            .all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace())
+    if bytes.is_empty() {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    if !text
+        .chars()
+        .all(|c| c.is_ascii_graphic() || c.is_whitespace() || matches!(c, '\u{200b}' | '\u{feff}'))
     {
         return None;
     }
-    std::str::from_utf8(bytes).ok().map(str::to_owned)
+    Some(text.to_owned())
 }
 
 fn utf16_text(bytes: &[u8], little_endian: bool) -> Option<String> {

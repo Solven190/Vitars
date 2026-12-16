@@ -14,6 +14,8 @@ use super::vfs::{MemVfs, Vfs};
 use super::{Error, Reader, validate_relative_path};
 
 const EOCD_SIG: u32 = 0x0605_4b50; // "PK\x05\x06"
+pub(crate) const EOCD64_SIG: u32 = 0x0606_4b50;
+pub(crate) const EOCD64_LOC_SIG: u32 = 0x0706_4b50;
 const CDIR_SIG: u32 = 0x0201_4b50; // "PK\x01\x02"
 const LOCAL_SIG: u32 = 0x0403_4b50; // "PK\x03\x04"
 const EOCD_MIN: usize = 22;
@@ -25,8 +27,9 @@ pub fn read_zip(bytes: &[u8]) -> Result<MemVfs, Error> {
     // Find the End Of Central Directory record by scanning back for its
     // signature (the trailing comment, if any, is short).
     let eocd = find_eocd(bytes).ok_or(Error::BadMagic("zip EOCD"))?;
-    let total = r.u16(eocd + 10)? as usize;
-    let mut cd = r.u32(eocd + 16)? as usize; // central directory offset
+    let (total, _cd_size, cd_off) = eocd_fields(bytes, eocd)?;
+    let mut cd =
+        usize::try_from(cd_off).map_err(|_| Error::OutOfBounds("zip central directory"))?;
 
     let mut vfs = MemVfs::new();
     for _ in 0..total {
@@ -34,16 +37,27 @@ pub fn read_zip(bytes: &[u8]) -> Result<MemVfs, Error> {
             return Err(Error::BadMagic("zip central dir entry"));
         }
         let method = r.u16(cd + 10)?;
-        let comp_size = r.u32(cd + 20)? as usize;
-        let uncomp_size = r.u32(cd + 24)? as usize;
         let name_len = r.u16(cd + 28)? as usize;
         let extra_len = r.u16(cd + 30)? as usize;
         let comment_len = r.u16(cd + 32)? as usize;
-        let local_off = r.u32(cd + 42)? as usize;
-
         let name = bytes
             .get(cd + 46..cd + 46 + name_len)
             .ok_or(Error::OutOfBounds("zip name"))?;
+        let extra = bytes
+            .get(cd + 46 + name_len..cd + 46 + name_len + extra_len)
+            .ok_or(Error::OutOfBounds("zip extra"))?;
+        let (uncomp_size, comp_size, local_off) = zip64_sizes(
+            extra,
+            u64::from(r.u32(cd + 24)?),
+            u64::from(r.u32(cd + 20)?),
+            u64::from(r.u32(cd + 42)?),
+        )?;
+        let comp_size =
+            usize::try_from(comp_size).map_err(|_| Error::OutOfBounds("zip entry data"))?;
+        let uncomp_size =
+            usize::try_from(uncomp_size).map_err(|_| Error::OutOfBounds("zip entry data"))?;
+        let local_off =
+            usize::try_from(local_off).map_err(|_| Error::OutOfBounds("zip entry data"))?;
         let name = String::from_utf8_lossy(name).into_owned();
         let external_attrs = r.u32(cd + 38)?;
         if (external_attrs >> 16) & 0o170000 == 0o120000 {
@@ -94,6 +108,67 @@ fn read_local_entry(
             .map_err(|_| Error::IntegrityCheck("zip deflate")),
         _ => Err(Error::BadMagic("zip method")),
     }
+}
+
+/// Resolve the 32-bit central-directory fields through the ZIP64 extra field.
+/// Values appear, in order, only for fields holding the 0xFFFFFFFF placeholder:
+/// uncompressed size, compressed size, local-header offset, disk number.
+pub(crate) fn zip64_sizes(
+    extra: &[u8],
+    mut uncomp_size: u64,
+    mut comp_size: u64,
+    mut local_off: u64,
+) -> Result<(u64, u64, u64), Error> {
+    let mut at = 0usize;
+    while at + 4 <= extra.len() {
+        let id = u16::from_le_bytes([extra[at], extra[at + 1]]);
+        let len = usize::from(u16::from_le_bytes([extra[at + 2], extra[at + 3]]));
+        let body = extra
+            .get(at + 4..at + 4 + len)
+            .ok_or(Error::OutOfBounds("zip extra"))?;
+        if id == 0x0001 {
+            let mut pos = 0usize;
+            for field in [&mut uncomp_size, &mut comp_size, &mut local_off] {
+                if *field == 0xFFFF_FFFF {
+                    let raw = body
+                        .get(pos..pos + 8)
+                        .ok_or(Error::OutOfBounds("zip64 extra"))?;
+                    *field = u64::from_le_bytes(raw.try_into().expect("eight bytes"));
+                    pos += 8;
+                }
+            }
+            return Ok((uncomp_size, comp_size, local_off));
+        }
+        at += 4 + len;
+    }
+    if uncomp_size == 0xFFFF_FFFF || comp_size == 0xFFFF_FFFF || local_off == 0xFFFF_FFFF {
+        return Err(Error::OutOfBounds("zip64 extra"));
+    }
+    Ok((uncomp_size, comp_size, local_off))
+}
+
+/// Entry count, central-directory size and offset, following the ZIP64
+/// end-of-central-directory locator/record when the plain fields overflow.
+pub(crate) fn eocd_fields(bytes: &[u8], eocd: usize) -> Result<(usize, u64, u64), Error> {
+    let r = Reader::new(bytes);
+    let total = r.u16(eocd + 10)?;
+    let cd_size = u64::from(r.u32(eocd + 12)?);
+    let cd_off = u64::from(r.u32(eocd + 16)?);
+    if total != 0xFFFF && cd_size != 0xFFFF_FFFF && cd_off != 0xFFFF_FFFF {
+        return Ok((usize::from(total), cd_size, cd_off));
+    }
+    let loc = eocd
+        .checked_sub(20)
+        .ok_or(Error::BadMagic("zip64 EOCD locator"))?;
+    if r.u32(loc)? != EOCD64_LOC_SIG {
+        return Err(Error::BadMagic("zip64 EOCD locator"));
+    }
+    let rec = usize::try_from(r.u64(loc + 8)?).map_err(|_| Error::OutOfBounds("zip64 EOCD"))?;
+    if r.u32(rec)? != EOCD64_SIG {
+        return Err(Error::BadMagic("zip64 EOCD"));
+    }
+    let total = usize::try_from(r.u64(rec + 32)?).map_err(|_| Error::OutOfBounds("zip64 EOCD"))?;
+    Ok((total, r.u64(rec + 40)?, r.u64(rec + 48)?))
 }
 
 /// Scan backward from EOF for the EOCD signature.
@@ -254,6 +329,34 @@ mod tests {
         assert_eq!(vfs.read("empty").unwrap(), Vec::<u8>::new());
         assert_eq!(vfs.read("squishy").unwrap(), squishy);
         assert_eq!(vfs.read("dir/random.bin").unwrap(), random);
+    }
+
+    #[test]
+    fn zip64_extra_consumes_only_placeholder_fields() {
+        // Only uncompressed size overflowed: extra holds one value.
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0x5455u16.to_le_bytes()); // unrelated extra first
+        extra.extend_from_slice(&5u16.to_le_bytes());
+        extra.extend_from_slice(&[1, 2, 3, 4, 5]);
+        extra.extend_from_slice(&0x0001u16.to_le_bytes());
+        extra.extend_from_slice(&8u16.to_le_bytes());
+        extra.extend_from_slice(&9_000_000_000u64.to_le_bytes());
+        assert_eq!(
+            zip64_sizes(&extra, 0xFFFF_FFFF, 123, 456).unwrap(),
+            (9_000_000_000, 123, 456)
+        );
+        // Only the local offset overflowed: extra holds just the offset.
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0x0001u16.to_le_bytes());
+        extra.extend_from_slice(&8u16.to_le_bytes());
+        extra.extend_from_slice(&5_000_000_000u64.to_le_bytes());
+        assert_eq!(
+            zip64_sizes(&extra, 123, 100, 0xFFFF_FFFF).unwrap(),
+            (123, 100, 5_000_000_000)
+        );
+        // A placeholder without its extra value is refused, never literal.
+        assert!(zip64_sizes(&[], 0xFFFF_FFFF, 1, 0).is_err());
+        assert!(zip64_sizes(&extra[..8], 0xFFFF_FFFF, 1, 0).is_err());
     }
 
     #[test]

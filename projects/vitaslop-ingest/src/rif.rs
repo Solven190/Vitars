@@ -62,6 +62,37 @@ impl Rif {
 
 /// Decode a zRIF licence into its 512-byte `work.bin` form.
 pub fn decode_zrif(text: &str) -> Result<Vec<u8>, Error> {
+    // A pasted licence may be line-wrapped, carry copy artefacts inside it,
+    // or sit beside a label. Try the whole text with whitespace stripped
+    // first, then each base64 token longest-first; the dictionary, Adler
+    // and fake-RIF checks below decide, so extra candidates cannot turn a
+    // wrong string into an accepted licence.
+    let stripped: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{feff}'))
+        .collect();
+    let mut candidates = vec![stripped.as_str()];
+    let mut tokens: Vec<&str> = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '-' | '_' | '=')))
+        .filter(|t| !t.is_empty())
+        .collect();
+    tokens.sort_by_key(|t| std::cmp::Reverse(t.len()));
+    candidates.extend(tokens);
+    // A label joined by '=' keeps the licence after that '='.
+    if let Some((_, after)) = stripped.split_once('=') {
+        candidates.push(after);
+    }
+    let mut last_err = Error::BadMagic("zRIF licence");
+    for candidate in candidates {
+        match decode_zrif_candidate(candidate) {
+            Ok(rif) => return Ok(rif),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+fn decode_zrif_candidate(text: &str) -> Result<Vec<u8>, Error> {
     let compressed = decode_base64(text)?;
     if compressed.len() < 11 || compressed.len() > 1024 {
         return Err(Error::BadMagic("zRIF licence"));
@@ -144,7 +175,11 @@ fn decode_base64(text: &str) -> Result<Vec<u8>, Error> {
         }
         bytes.push(ch as u8);
     }
-    if bytes.is_empty() || bytes.len() > 2048 || !bytes.len().is_multiple_of(4) {
+    // Missing padding is a copy artefact, not a different licence.
+    while !bytes.len().is_multiple_of(4) {
+        bytes.push(b'=');
+    }
+    if bytes.is_empty() || bytes.len() > 2048 {
         return Err(Error::BadMagic("zRIF licence"));
     }
     let padding = bytes.iter().rev().take_while(|&&b| b == b'=').count();
@@ -160,8 +195,8 @@ fn decode_base64(text: &str) -> Result<Vec<u8>, Error> {
                 b'A'..=b'Z' => b - b'A',
                 b'a'..=b'z' => b - b'a' + 26,
                 b'0'..=b'9' => b - b'0' + 52,
-                b'+' => 62,
-                b'/' => 63,
+                b'+' | b'-' => 62,
+                b'/' | b'_' => 63,
                 b'=' => 0,
                 _ => return Err(Error::BadMagic("zRIF licence")),
             };
@@ -240,6 +275,33 @@ mod tests {
             parsed.key,
             [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
+    }
+
+    #[test]
+    fn decodes_pasted_zrif_variants() {
+        // Label line, unicode whitespace, missing padding, URL-safe alphabet:
+        // copy artefacts around a sound licence must not refuse it.
+        let labelled = format!("zRIF: {SYNTHETIC_ZRIF}\n");
+        assert_eq!(decode_zrif(&labelled).unwrap().len(), RIF_LEN);
+        let unpadded = SYNTHETIC_ZRIF.trim_end_matches('=');
+        assert_eq!(decode_zrif(unpadded).unwrap().len(), RIF_LEN);
+        let url_safe = SYNTHETIC_ZRIF.replace('+', "-").replace('/', "_");
+        assert_eq!(decode_zrif(&url_safe).unwrap().len(), RIF_LEN);
+        let wrapped = format!(
+            "{}\u{200b}{}\u{00a0}{}",
+            &SYNTHETIC_ZRIF[..40],
+            &SYNTHETIC_ZRIF[40..70],
+            &SYNTHETIC_ZRIF[70..]
+        );
+        assert_eq!(decode_zrif(&wrapped).unwrap().len(), RIF_LEN);
+        assert_eq!(
+            decode_zrif(&format!("zRIF={SYNTHETIC_ZRIF}"))
+                .unwrap()
+                .len(),
+            RIF_LEN
+        );
+        let beside_junk = format!("{} {SYNTHETIC_ZRIF}", "a".repeat(200));
+        assert_eq!(decode_zrif(&beside_junk).unwrap().len(), RIF_LEN);
     }
 
     #[test]
