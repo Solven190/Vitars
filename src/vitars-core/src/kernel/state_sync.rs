@@ -736,8 +736,9 @@ impl VitaState {
         self.sync.delete_event_flag(&mut cx, uid)
     }
 
-    /// `sceKernelCancelEventFlag`: release the waiters with WAIT_CANCEL and
-    /// set the pattern. `None` when `uid` is not an event flag.
+    /// `sceKernelCancelEventFlag`: release the waiters with WAIT_CANCEL,
+    /// report the set pattern through their `outBits`, and set the pattern.
+    /// `None` when `uid` is not an event flag.
     pub fn cancel_event_flag(&mut self, uid: i32, set_pattern: u32) -> Option<i32> {
         if self.timer_exists(uid)
             || !self.sync.evf_exists(uid)
@@ -1268,7 +1269,11 @@ impl VitaState {
         }
         if resume.deadline.is_some_and(|d| d <= self.virtual_us) {
             if w.out_addr != 0 {
-                let pattern = self.sync.event_pattern(w.uid);
+                let pattern = if w.event_wait {
+                    0
+                } else {
+                    self.sync.event_pattern(w.uid)
+                };
                 self.pending_stat_writes.push((w.out_addr, pattern));
             }
             self.cb_write_remaining(w.timeout_addr, resume.deadline);

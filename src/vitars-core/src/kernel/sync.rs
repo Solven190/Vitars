@@ -386,14 +386,23 @@ pub(super) fn event_delete_result(w: &EvfWaiter) -> u32 {
     }
 }
 
-/// Queue a deleted wait's result (and zeroed user data) for its wake.
-fn write_event_delete_result(cx: &mut Sched, w: &EvfWaiter) {
+/// Queue an event wait's error result and zeroed user data for its wake.
+fn write_event_error_result(cx: &mut Sched, w: &EvfWaiter) {
     if w.out_addr != 0 {
-        cx.stat_write(w.out_addr, event_delete_result(w));
+        cx.stat_write(w.out_addr, SCE_KERNEL_EVENT_ERROR);
     }
     if w.user_data_addr != 0 {
         cx.stat_write(w.user_data_addr, 0);
         cx.stat_write(w.user_data_addr + 4, 0);
+    }
+}
+
+/// Queue a deleted wait's result for its wake.
+fn write_event_delete_result(cx: &mut Sched, w: &EvfWaiter) {
+    if w.event_wait {
+        write_event_error_result(cx, w);
+    } else if w.out_addr != 0 {
+        cx.stat_write(w.out_addr, event_delete_result(w));
     }
 }
 
@@ -2210,6 +2219,8 @@ impl SyncObjects {
         for w in &waiters {
             if code == SCE_KERNEL_ERROR_WAIT_DELETE {
                 write_event_delete_result(cx, w);
+            } else if code == SCE_KERNEL_ERROR_WAIT_CANCEL && w.event_wait {
+                write_event_error_result(cx, w);
             }
             write_event_remaining(cx, w);
             wake!(cx, w.thid);
@@ -2311,9 +2322,10 @@ impl SyncObjects {
     }
 
     /// Cancel event flag `uid`: release every parked waiter with
-    /// `SCE_KERNEL_ERROR_WAIT_CANCEL` and set the pattern to `set_pattern`,
-    /// returning how many waiters were released. `None` for an unknown uid or
-    /// a simple event, which shares this storage but is its own family.
+    /// `SCE_KERNEL_ERROR_WAIT_CANCEL`, report `set_pattern` through each
+    /// waiter's `outBits`, and set the pattern to it, returning how many
+    /// waiters were released. `None` for an unknown uid or a simple event,
+    /// which shares this storage but is its own family.
     pub(super) fn cancel_event_flag(
         &mut self,
         cx: &mut Sched,
@@ -2328,6 +2340,9 @@ impl SyncObjects {
         }
         let waiters = self.take_evf_waiters(uid);
         for w in &waiters {
+            if w.out_addr != 0 {
+                cx.stat_write(w.out_addr, set_pattern);
+            }
             write_event_remaining(cx, w);
             wake!(cx, w.thid);
             cx.resume_code(w.thid, SCE_KERNEL_ERROR_WAIT_CANCEL);
@@ -2672,9 +2687,9 @@ impl SyncObjects {
             self.pending_mutex_acquires.push((mutex, thid));
             timeout_wakes.push(thid);
         }
-        // Timed event flag waits whose deadline passed: wake with WAIT_TIMEOUT and the
-        // CURRENT pattern written through outBits (the caller reads the pattern back
-        // and re-checks; see `vita::sync::wait_event_flag`).
+        // Timed event waits whose deadline passed: wake with WAIT_TIMEOUT.
+        // An event flag reports its current pattern through outBits; a simple
+        // event or timer reports a zero result pattern.
         // Timed message-pipe receives: wake with WAIT_TIMEOUT and nothing received.
         let mut expired_mpp = Vec::new();
         self.msgpipe_waiters.retain(|w| match w.deadline {
@@ -2695,11 +2710,15 @@ impl SyncObjects {
         self.evf_waiters.retain(|w| match w.deadline {
             Some(d) if d <= now => {
                 if w.out_addr != 0 {
-                    let p = patterns
-                        .iter()
-                        .find(|(u, _)| *u == w.uid)
-                        .map(|(_, p)| *p)
-                        .unwrap_or(0);
+                    let p = if w.event_wait {
+                        0
+                    } else {
+                        patterns
+                            .iter()
+                            .find(|(u, _)| *u == w.uid)
+                            .map(|(_, p)| *p)
+                            .unwrap_or(0)
+                    };
                     cx.stat_write(w.out_addr, p);
                 }
                 if w.timeout_addr != 0 {

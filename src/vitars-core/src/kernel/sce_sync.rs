@@ -908,8 +908,9 @@ pub(super) fn clear_event_flag(st: &mut VitaState, id: i32, bits: u32) -> i32 {
 /// int sceKernelCancelEventFlag(SceUID evid, unsigned int setPattern,
 ///     int *numWaitThreads)
 ///
-/// Releases every thread waiting on the flag with `SCE_KERNEL_ERROR_WAIT_CANCEL`
-/// and sets the pattern to `setPattern`. `numWaitThreads` may be NULL; when
+/// Releases every thread waiting on the flag with `SCE_KERNEL_ERROR_WAIT_CANCEL`,
+/// reports `setPattern` through each waiter's `outBits`, and sets the pattern
+/// to it. `numWaitThreads` may be NULL; when
 /// given it receives how many waiters were released. An id that names no event
 /// flag is refused with the family's unknown-id error and writes nothing.
 #[hostcall]
@@ -947,10 +948,8 @@ pub(super) fn cancel_event_flag(
 /// threads doing real work.
 ///
 /// The return value is fixed at 0 before parking (a woken thread resumes inside
-/// the call with the registers it parked with), so a timed-out wait also reads
-/// as success with the then-current pattern in `outBits`; a caller distinguishes
-/// by re-checking its condition, which is exactly what the wait-in-a-loop shape
-/// that uses timeouts does.
+/// the call with the registers it parked with); expiry replaces it with
+/// `WAIT_TIMEOUT` and reports the then-current pattern in `outBits`.
 pub(super) fn wait_event_flag(
     ctx: &mut GuestCtx,
     st: &mut VitaState,
@@ -1009,6 +1008,9 @@ pub(super) fn wait_event_flag(
                 // NOW, so it must agree with the deadline path in `advance_time_to`, which
                 // wakes an expired evf waiter with WAIT_TIMEOUT.
                 report_zero_timeout_poll("evf", id, st.current_thread());
+                if out != 0 {
+                    ctx.write_u32(out, st.event_pattern(id));
+                }
                 ctx.ret(SCE_KERNEL_ERROR_WAIT_TIMEOUT);
                 return SvcOutcome::Continue;
             }
@@ -1097,7 +1099,8 @@ pub(super) fn clear_event(ctx: &mut GuestCtx, st: &mut VitaState) {
 /// Published contract: the result pattern receives the matched bits only, an
 /// auto-clear event removes those bits after a successful wait, and the
 /// timeout word receives the remaining duration if the call blocks (0 on
-/// expiry, unchanged when satisfied immediately).
+/// expiry, unchanged when satisfied immediately). Expiry reports a zero
+/// result pattern and leaves user data untouched.
 pub(super) fn wait_event(ctx: &mut GuestCtx, st: &mut VitaState, callback: bool) -> SvcOutcome {
     let uid = ctx.arg(0) as i32;
     let bits = ctx.arg(1);
@@ -1144,7 +1147,7 @@ pub(super) fn wait_event(ctx: &mut GuestCtx, st: &mut VitaState, callback: bool)
     let timeout_us = (timeout_ptr != 0).then(|| ctx.read_u32(timeout_ptr));
     if !st.is_preemptive() || timeout_us == Some(0) {
         if out != 0 {
-            ctx.write_u32(out, st.event_pattern(uid));
+            ctx.write_u32(out, 0);
         }
         if timeout_ptr != 0 {
             ctx.write_u32(timeout_ptr, 0);
@@ -1750,7 +1753,8 @@ pub(super) fn get_timer_base(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, ou
 /// int sceKernelCancelTimer(SceUID timerId, SceUInt32 *numWaitThreads)
 ///
 /// Disarms a timer event and cancels waits on the timer, releasing waiters with
-/// WAIT_CANCEL; the timer keeps counting. The count pointer is optional. An
+/// WAIT_CANCEL, an `EVENT_ERROR` result pattern and zeroed user data; the
+/// timer keeps counting. The count pointer is optional. An
 /// unknown uid is refused and writes nothing.
 #[hostcall]
 pub(super) fn cancel_timer(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, out: Ptr) -> i32 {

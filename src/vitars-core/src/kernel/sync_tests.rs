@@ -326,9 +326,9 @@ mod zero_timeout_tests {
         with(|ctx, st| {
             let id = st.create_event_flag(0b0001);
             st.set_current(2);
-            st.evf_block(id, 0b0010, 0, OUT_PTR, 0, 0, false);
+            st.evf_block(id, 0b0010, 0, 0x1100, 0, 0, false);
             st.set_current(3);
-            st.evf_block(id, 0b0100, 0, OUT_PTR, 0, 0, false);
+            st.evf_block(id, 0b0100, 0, 0x1110, 0, 0, false);
             st.set_current(9);
             ctx.write_u32(OUT_PTR, 42);
             ctx.regs[0] = id as u32;
@@ -344,6 +344,9 @@ mod zero_timeout_tests {
             assert_eq!(st.take_resume_code(2), Some(0x8002_8007), "WAIT_CANCEL");
             assert_eq!(st.take_resume_code(3), Some(0x8002_8007), "WAIT_CANCEL");
             assert_eq!(st.event_pattern(id), 0b1000, "the pattern is replaced");
+            let writes = st.take_stat_writes();
+            assert!(writes.contains(&(0x1100, 0b1000)), "cancel outBits is the set pattern");
+            assert!(writes.contains(&(0x1110, 0b1000)), "each waiter gets the set pattern");
         });
         // The count pointer is optional, and a flag with no waiters reports none.
         with(|ctx, st| {
@@ -2537,25 +2540,34 @@ mod simple_event_poll_tests {
             ));
             st.advance_time_to(st.now_us() + 500);
             assert_eq!(st.take_wakes(), vec![1]);
+            let writes = st.take_stat_writes();
+            assert!(writes.contains(&(OUT, 0)), "expiry result pattern is zero");
+            assert!(writes.contains(&(TIMEOUT, 0)), "expired timeout reads 0");
             assert!(
-                st.take_stat_writes().contains(&(TIMEOUT, 0)),
-                "expired timeout reads 0"
+                writes.iter().all(|&(addr, _)| addr != DATA && addr != DATA + 4),
+                "expiry leaves user data untouched"
             );
             assert_eq!(st.take_resume_code(1), Some(SCE_KERNEL_ERROR_WAIT_TIMEOUT));
 
+            ctx.write_u32(OUT, 0xdead_beef);
+            ctx.write_u32(DATA, 0xdead_beef);
             assert!(matches!(
                 wait(ctx, st, uid, 0b101, Some(0)),
                 SvcOutcome::Continue
             ));
             assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+            assert_eq!(ctx.read_u32(OUT), 0, "zero-timeout result pattern is zero");
+            assert_eq!(ctx.read_u32(DATA), 0xdead_beef, "user data untouched");
             assert_eq!(ctx.read_u32(TIMEOUT), 0);
 
             st.set_preemptive(false);
+            ctx.write_u32(OUT, 0xdead_beef);
             assert!(matches!(
                 wait(ctx, st, uid, 0b101, Some(5_000)),
                 SvcOutcome::Continue
             ));
             assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+            assert_eq!(ctx.read_u32(OUT), 0, "degenerate expiry result is zero");
             assert_eq!(ctx.read_u32(TIMEOUT), 0, "expired timeout reads 0");
         });
     }
@@ -2572,7 +2584,11 @@ mod simple_event_poll_tests {
             st.advance_time_to(st.now_us() + 1_500);
             assert_eq!(st.timer_cancel(timer), Some(1));
             assert_eq!(st.take_wakes(), vec![1]);
-            assert_eq!(st.take_stat_writes(), vec![(TIMEOUT, 2_500)]);
+            assert_eq!(
+                st.take_stat_writes(),
+                vec![(OUT, 0x10), (DATA, 0), (DATA + 4, 0), (TIMEOUT, 2_500)],
+                "timer cancel reports EVENT_ERROR and zeroed user data"
+            );
 
             let uid = st.create_simple_event(VitaState::SIMPLE_EVENT_AUTO_RESET, 0);
             st.set_current(1);
@@ -2975,7 +2991,9 @@ mod open_sync_tests {
             run(&mut st, &mut bytes, 0xDAB1_B1C8, [evf as u32, 0b010, 0, 0x300, 0]),
             SCE_KERNEL_ERROR_EVF_COND as i32
         );
-        // _sceKernelWaitEventFlagCB with a zero timeout word polls the same way.
+        // _sceKernelWaitEventFlagCB with a zero timeout word polls the same way,
+        // reporting the current pattern through outBits on expiry.
+        bytes[0x300..0x304].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
         let timeout = SCE_KERNEL_ERROR_WAIT_TIMEOUT as i32;
         assert_eq!(
             run(
@@ -2985,6 +3003,11 @@ mod open_sync_tests {
                 [evf as u32, 0b010, 0, 0x300, 0x308]
             ),
             timeout
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[0x300..0x304].try_into().unwrap()),
+            0b101,
+            "zero-timeout expiry reports the current pattern"
         );
         assert_eq!(
             run(
@@ -3335,6 +3358,7 @@ mod timer_callback_tests {
         let timer = st.create_timer("t", 0);
         assert_eq!(st.timer_start(timer), Some(false));
         st.timer_set_event(timer, true, 50_000, false).unwrap();
+        st.event_set(timer, 0x1);
         let cb = st.kcb_create("cb".into(), 0x3000, 0);
         bytes[0x1000..0x1004].copy_from_slice(&10_000u32.to_le_bytes());
         let (out, _) = call(
@@ -3357,7 +3381,9 @@ mod timer_callback_tests {
         st.set_thread_exit(spawns[0].thid, 0);
         assert_eq!(st.take_wakes(), vec![1]);
         assert_eq!(st.take_resume_code(1), Some(0x8002_8005));
-        assert!(st.take_stat_writes().contains(&(0x1000, 0)));
+        let writes = st.take_stat_writes();
+        assert!(writes.contains(&(0x1100, 0)), "CB expiry result pattern is zero");
+        assert!(writes.contains(&(0x1000, 0)));
     }
 
     #[test]
@@ -3461,6 +3487,30 @@ mod timer_callback_tests {
         assert_eq!(st.take_wakes(), vec![1]);
         assert_eq!(st.take_resume_code(1), None, "set pattern satisfies");
         assert!(st.take_stat_writes().contains(&(0x1100, 0x2)));
+
+        // Unsatisfied and expired by resumption: WAIT_TIMEOUT, and outBits
+        // is the pattern the cancel set while the waiter was off-queue.
+        let mut st = state();
+        let ev = st.create_event_flag(0);
+        let cb = st.kcb_create("cb".into(), 0x3000, 0);
+        assert!(st.kcb_notify(cb, 3));
+        bytes[0x1000..0x1004].copy_from_slice(&5_000u32.to_le_bytes());
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            crate::nid::sync::WAIT_EVENT_FLAG_CB,
+            [ev as u32, 0x2, 0, 0x1100, 0x1000],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        let spawns = st.take_spawns();
+        assert_eq!(st.cancel_event_flag(ev, 0x4), Some(0), "cancel misses waiter");
+        st.advance_time_to(st.now_us() + 10_000);
+        st.set_thread_exit(spawns[0].thid, 0);
+        assert_eq!(st.take_wakes(), vec![1]);
+        assert_eq!(st.take_resume_code(1), Some(0x8002_8005), "WAIT_TIMEOUT");
+        let writes = st.take_stat_writes();
+        assert!(writes.contains(&(0x1100, 0x4)), "timeout outBits is set pattern");
+        assert!(writes.contains(&(0x1000, 0)), "timeout word is zero");
     }
 
     #[test]
