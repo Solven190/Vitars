@@ -133,10 +133,9 @@ impl FiosOverlays {
         self.next_seq = self.next_seq.wrapping_add(1);
         overlay.id = id;
         // SAY THAT A PATH REMAP EXISTS. Ordinary SceIo path operations
-        // apply overlays, but directory listing does not yet, so a title
-        // listing a remapped directory still sees only one tree where
-        // hardware would merge them. Listing the overlays makes that
-        // checkable instead of theoretical.
+        // and directory listing apply overlays, so a title under a
+        // remapped tree sees the merged namespace; logging registration
+        // makes that checkable instead of theoretical.
         tracing::info!(
             target: "vitars::status",
             id,

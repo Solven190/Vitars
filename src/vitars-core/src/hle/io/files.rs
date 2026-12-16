@@ -367,6 +367,10 @@ pub struct DirEntry {
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
+    /// The physical path of the copy this entry reports - under an overlay
+    /// merge, the winning copy, so its mtime and chstat overrides are the
+    /// ones a by-path stat of the guest name would read.
+    pub path: String,
 }
 
 /// An open directory descriptor: the listing snapshotted at `sceIoDopen` time and
@@ -984,6 +988,85 @@ impl FileTable {
     /// form to match the case-insensitive lookup rules. The listing is snapshotted at
     /// open, ordered by lowercased name, and consumed by [`Self::dread`].
     pub(super) fn dopen(&mut self, path: &str) -> i32 {
+        let children = self.dir_children(path);
+        // An empty listing is only ENOENT when the directory itself does not exist; a
+        // real, explicitly-created empty directory opens fine and reads zero entries.
+        let key = vfs_key(path);
+        if children.is_empty() && !self.dirs.contains(key.trim_end_matches('/')) {
+            return SCE_ERROR_ERRNO_ENOENT;
+        }
+        self.dopen_entries(children, path)
+    }
+
+    /// Snapshot a merged listing as a directory descriptor. `path` is the
+    /// resolved directory the handle names for stat/chstat; the entries may
+    /// come from several overlay trees (see `VitaState::io_dopen_range`).
+    pub(super) fn dopen_entries(&mut self, entries: Vec<DirEntry>, path: &str) -> i32 {
+        let fd = self.next_fd;
+        self.next_fd += 1;
+        self.open_dirs.insert(
+            fd,
+            OpenDir {
+                entries,
+                cursor: 0,
+                path: vfs_key(path).trim_end_matches('/').to_string(),
+            },
+        );
+        fd
+    }
+
+    /// The raw children of one physical directory, ordered by lowercased
+    /// name. Empty when the directory holds nothing or does not exist;
+    /// existence is the caller's question.
+    pub(super) fn dir_children(&self, path: &str) -> Vec<DirEntry> {
+        self.dir_children_from(&self.listing_entries(), path)
+    }
+
+    /// Every stored key with its size, for a caller listing several
+    /// directories at once (an overlay merge) without rescanning the
+    /// whole table per directory.
+    pub(super) fn listing_entries(&self) -> Vec<(String, usize)> {
+        self.files
+            .iter()
+            .map(|(k, d)| (k.clone(), d.len()))
+            .chain(
+                self.backed
+                    .iter()
+                    .filter(|(k, _)| !self.files.contains_key(*k))
+                    .map(|(k, n)| (k.clone(), *n)),
+            )
+            .chain(self.archived.iter().filter_map(|(k, &(a, e))| {
+                let size = self.archives.get(a)?.entries.get(e)?.size as usize;
+                Some((k.clone(), size))
+            }))
+            .collect()
+    }
+
+    /// Every directory key, explicit or implied by a stored key beneath
+    /// it, so existence checks during a merged listing are set lookups
+    /// rather than a table scan per entry.
+    pub(super) fn dir_keys(
+        &self,
+        entries: &[(String, usize)],
+    ) -> std::collections::HashSet<String> {
+        let mut out: std::collections::HashSet<String> = self.dirs.iter().cloned().collect();
+        // Ancestors of explicit directories count too: mkdir records only
+        // the exact key, so a nested empty directory implies its parents.
+        for k in entries.iter().map(|(k, _)| k).chain(self.dirs.iter()) {
+            let mut rest = k.as_str();
+            while let Some((parent, _)) = rest.rsplit_once('/') {
+                out.insert(parent.to_string());
+                rest = parent;
+            }
+        }
+        out
+    }
+
+    pub(super) fn dir_children_from(
+        &self,
+        entries: &[(String, usize)],
+        path: &str,
+    ) -> Vec<DirEntry> {
         let key = vfs_key(path);
         let key = key.trim_end_matches('/');
         let prefix = if key.is_empty() {
@@ -995,28 +1078,8 @@ impl FileTable {
         let comp_index = prefix.matches('/').count();
         let mut children: std::collections::BTreeMap<String, DirEntry> =
             std::collections::BTreeMap::new();
-        // Resident and backed files both appear in a listing: a title that stored its
-        // assets lazily must still see them when it enumerates a directory, and the
-        // sizes have to be right because a title sizes its own read buffers from them.
-        let entries: Vec<(&String, usize)> = self
-            .files
-            .iter()
-            .map(|(k, d)| (k, d.len()))
-            .chain(
-                self.backed
-                    .iter()
-                    .filter(|(k, _)| !self.files.contains_key(*k))
-                    .map(|(k, n)| (k, *n)),
-            )
-            // A file inside a mounted archive lists like any other: a title that
-            // enumerates a directory to find its assets must see the same names the
-            // device's own archive layer would hand it. See [`crate::psarc`].
-            .chain(self.archived.iter().filter_map(|(k, &(a, e))| {
-                let size = self.archives.get(a)?.entries.get(e)?.size as usize;
-                Some((k, size))
-            }))
-            .collect();
         for (k, len) in entries {
+            let (k, len) = (k.as_str(), *len);
             let Some(rest) = k.strip_prefix(&prefix) else {
                 continue;
             };
@@ -1041,6 +1104,7 @@ impl FileTable {
                     name,
                     is_dir,
                     size: 0,
+                    path: format!("{prefix}{comp}"),
                 }
             });
             if !is_dir {
@@ -1068,25 +1132,11 @@ impl FileTable {
                     name,
                     is_dir: true,
                     size: 0,
+                    path: format!("{prefix}{comp}"),
                 }
             });
         }
-        // An empty listing is only ENOENT when the directory itself does not exist; a
-        // real, explicitly-created empty directory opens fine and reads zero entries.
-        if children.is_empty() && !self.dirs.contains(key) {
-            return SCE_ERROR_ERRNO_ENOENT;
-        }
-        let fd = self.next_fd;
-        self.next_fd += 1;
-        self.open_dirs.insert(
-            fd,
-            OpenDir {
-                entries: children.into_values().collect(),
-                cursor: 0,
-                path: key.to_string(),
-            },
-        );
-        fd
+        children.into_values().collect()
     }
 
     /// Read the next entry from a directory descriptor (sceIoDread). Returns

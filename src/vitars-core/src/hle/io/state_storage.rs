@@ -865,8 +865,25 @@ impl VitaState {
         }
     }
 
+    /// sceIoDopen: open a directory listing through the FIOS2 overlays,
+    /// merged across every tree the overlays make visible.
     pub fn io_dopen(&mut self, path: &str) -> i32 {
-        let fd = self.fs.dopen(path);
+        self.io_dopen_range(path, 0, u8::MAX)
+    }
+
+    /// `sceIoDopen` bounded to overlays whose `order` is in
+    /// `[min_order, max_order]` - the FIOS2 directory handle's form.
+    ///
+    /// The listing is the merged namespace, not one resolved tree: a
+    /// translucent or writable overlay shows the union of `src` and the
+    /// shadowed tree, an opaque overlay shows `src` only, and a newer
+    /// overlay shows both with each duplicate reporting its newer copy.
+    /// Candidate names are gathered from every tree a resolve could land
+    /// in, then each name is settled by resolving the child path itself,
+    /// so the entry's kind and size always describe the copy an open of
+    /// that name would read. Internal discovery (`list_dir`) stays raw.
+    pub(crate) fn io_dopen_range(&mut self, path: &str, min_order: u8, max_order: u8) -> i32 {
+        let fd = self.dopen_merged(path, min_order, max_order);
         tracing::trace!(target: "vitars::io", path, fd, "dopen");
         io_journal::push(|| {
             format!(
@@ -875,6 +892,178 @@ impl VitaState {
             )
         });
         fd
+    }
+
+    fn dopen_merged(&mut self, path: &str, min_order: u8, max_order: u8) -> i32 {
+        // The same effective range `fios_resolve_with_intent` walks: a
+        // thread that disabled application overlays keeps privileged ones.
+        let min_order = if self.fios_overlay_disabled() {
+            0x80
+        } else {
+            min_order
+        };
+        let overlays: Vec<FiosOverlay> = self
+            .fios_overlays
+            .in_orders(min_order, max_order)
+            .cloned()
+            .collect();
+        if overlays.is_empty() {
+            return self.fs.dopen(path);
+        }
+        // Every physical directory a child resolve could land in, by
+        // branching each tree through the overlays in application order:
+        // opaque replaces its tree, the other kinds keep both sides.
+        let mut layers: Vec<String> = vec![normalize_overlay_path(path)];
+        for o in &overlays {
+            let mut next: Vec<String> = Vec::new();
+            for layer in &layers {
+                match strip_path_prefix(layer, &o.dst) {
+                    Some(rest) => {
+                        let candidate = format!(
+                            "{}{rest}",
+                            normalize_overlay_path(&o.src).trim_end_matches('/')
+                        );
+                        next.push(candidate);
+                        if o.kind != SCE_FIOS_OVERLAY_TYPE_OPAQUE {
+                            next.push(layer.clone());
+                        }
+                    }
+                    None => next.push(layer.clone()),
+                }
+            }
+            // Dedup by spelling, not vfs key: `data` and `app0:data` are
+            // one tree to the filesystem but different prefixes to a
+            // later overlay, and dropping either spelling can hide a
+            // descendant overlay registered under it.
+            let mut seen = std::collections::HashSet::new();
+            next.retain(|layer| seen.insert(layer.to_ascii_lowercase()));
+            // Bound the branching: alternating mount-root overlays double
+            // the layer count per registration, and a title must not be
+            // able to hang enumeration by registering dozens of them.
+            // Real titles register a handful; past the cap the listing
+            // may omit trees from the latest overlays rather than stall.
+            next.truncate(128);
+            layers = next;
+        }
+        // Candidate child names: every layer's children, plus the first
+        // component of any overlay registered below the listed directory
+        // (its `src` subtree can introduce a name the shadowed parent
+        // does not hold). Keyed lowercased, as lookups are.
+        // The shadowed tree itself always survives the cap: it is the
+        // fallback every translucent resolve can still land on.
+        let base = normalize_overlay_path(path);
+        if !layers.iter().any(|l| vfs_key(l) == vfs_key(&base)) {
+            layers.push(base);
+        }
+        let listing = self.fs.listing_entries();
+        let dir_keys = self.fs.dir_keys(&listing);
+        let is_dir = |p: &str| {
+            p.trim_end_matches('/').eq_ignore_ascii_case("app0:")
+                || dir_keys.contains(vfs_key(p).trim_end_matches('/'))
+        };
+        let mut candidates: std::collections::BTreeMap<
+            String,
+            (Option<String>, Vec<(String, DirEntry)>, Vec<String>),
+        > = std::collections::BTreeMap::new();
+        for layer in &layers {
+            for entry in self.fs.dir_children_from(&listing, layer) {
+                candidates
+                    .entry(entry.name.to_ascii_lowercase())
+                    .or_default()
+                    .1
+                    .push((layer.clone(), entry));
+            }
+        }
+        for o in &overlays {
+            for base in std::iter::once(path).chain(layers.iter().map(String::as_str)) {
+                if let Some(rest) = strip_path_prefix(&o.dst, base)
+                    && let Some(comp) = rest.strip_prefix('/').and_then(|r| r.split('/').next())
+                    && !comp.is_empty()
+                {
+                    let cand = candidates.entry(comp.to_ascii_lowercase()).or_default();
+                    cand.0.get_or_insert_with(|| comp.to_string());
+                    // The descendant spelled in the guest namespace, so
+                    // settling can resolve it even when the overlay was
+                    // registered under a layer's physical prefix.
+                    let tail = &rest[1 + comp.len()..];
+                    let guest = if path.ends_with(':') {
+                        format!("{path}{comp}{tail}")
+                    } else if path.trim_end_matches('/').is_empty() {
+                        format!("{comp}{tail}")
+                    } else {
+                        format!("{}/{comp}{tail}", path.trim_end_matches('/'))
+                    };
+                    cand.2.push(guest);
+                }
+            }
+        }
+        // Settle each candidate by resolving the child itself: a name
+        // whose winning copy does not exist (hidden by an opaque overlay,
+        // or introduced by one whose src is absent) is not listed, and a
+        // duplicate reports the winning copy's kind and size.
+        let mut entries: Vec<DirEntry> = Vec::new();
+        for (introduced, copies, descendants) in candidates.into_values() {
+            let spelling = introduced
+                .clone()
+                .or_else(|| copies.first().map(|(_, e)| e.name.clone()))
+                .unwrap_or_default();
+            let child = if path.ends_with(':') {
+                format!("{path}{spelling}")
+            } else if path.trim_end_matches('/').is_empty() {
+                spelling.clone()
+            } else {
+                format!("{}/{spelling}", path.trim_end_matches('/'))
+            };
+            let resolved = self.fios_resolve(&child, min_order, max_order);
+            let mut entry_is_dir = is_dir(&resolved);
+            let size = self.fs.size_of(&resolved);
+            if !entry_is_dir && size.is_none() {
+                // A virtual intermediate directory: nothing physical sits
+                // at the child, but a descendant overlay below it resolves
+                // to something real, so the child is traversable and must
+                // be listed. Settling through the descendant's own
+                // resolve keeps an opaque ancestor hiding it.
+                let virtual_dir = descendants.iter().any(|dst| {
+                    strip_path_prefix(dst, &child).is_some_and(|rest| rest.starts_with('/'))
+                        && {
+                            let target = self.fios_resolve(dst, min_order, max_order);
+                            is_dir(&target) || self.fs.size_of(&target).is_some()
+                        }
+                });
+                if !virtual_dir {
+                    continue;
+                }
+                entry_is_dir = true;
+            }
+            // The winning copy's own spelling when it came from a listed
+            // layer; otherwise the guest-side name that introduced it.
+            let parent = vfs_key(&resolved)
+                .rsplit_once('/')
+                .map(|(p, _)| p.to_string())
+                .unwrap_or_default();
+            let name = copies
+                .iter()
+                .find(|(layer, _)| vfs_key(layer).trim_end_matches('/') == parent)
+                .map(|(_, e)| e.name.clone())
+                .unwrap_or(spelling);
+            entries.push(DirEntry {
+                name,
+                is_dir: entry_is_dir,
+                size: if entry_is_dir { 0 } else { size.unwrap_or(0) },
+                path: resolved,
+            });
+        }
+        let resolved_dir = self.fios_resolve(path, min_order, max_order);
+        let dir_is_dir = is_dir(&resolved_dir);
+        // The winning copy is a file, or nothing exists at all: no listing.
+        // A merged listing with entries opens even when the parent itself
+        // exists only through a descendant overlay.
+        if (!dir_is_dir && self.fs.size_of(&resolved_dir).is_some())
+            || (entries.is_empty() && !dir_is_dir)
+        {
+            return super::files::SCE_ERROR_ERRNO_ENOENT;
+        }
+        self.fs.dopen_entries(entries, &resolved_dir)
     }
 
     /// sceIoDread: the next entry of an open directory. `None` = bad descriptor,

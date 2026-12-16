@@ -584,7 +584,6 @@ pub(super) fn write_dirent(ctx: &mut GuestCtx, st: &mut VitaState, fd: i32, dire
     if dirent == 0 {
         return EINVAL;
     }
-    let dir_path = st.io_dir_path(fd);
     match st.io_dread(fd) {
         Some(Some(entry)) => {
             let mut buf = [0u8; DIRENT_SIZE];
@@ -601,15 +600,15 @@ pub(super) fn write_dirent(ctx: &mut GuestCtx, st: &mut VitaState, fd: i32, dire
             buf[STAT_SIZE..STAT_SIZE + n].copy_from_slice(&name[..n]);
             // The entry's stat carries the same chstat overrides a by-path
             // stat of the entry would report, over the same real mtime base.
-            if let Some(dir) = &dir_path {
-                let entry_path = format!("{}/{}", dir.trim_end_matches('/'), entry.name);
-                if let Some(us) = st.io_mtime_us(&entry_path)
+            {
+                let entry_path = &entry.path;
+                if let Some(us) = st.io_mtime_us(entry_path)
                     && let Some(t) = datetime_bytes(us)
                 {
                     let at = STAT_CTIME_OFFSET as usize + 2 * 16;
                     buf[at..at + 16].copy_from_slice(&t);
                 }
-                if let Some(over) = st.io_stat_override(&entry_path) {
+                if let Some(over) = st.io_stat_override(entry_path) {
                     if let Some(mode) = over.mode {
                         buf[0..4].copy_from_slice(&mode.to_le_bytes());
                     }

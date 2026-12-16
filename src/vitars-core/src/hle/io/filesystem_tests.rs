@@ -954,6 +954,281 @@ fn remove_through_a_translucent_overlay_deletes_the_seen_copy() {
     assert_eq!(st.io_remove("app0:data/file"), SCE_ERROR_ERRNO_ENOENT);
 }
 
+fn listing(st: &mut VitaState, path: &str) -> Vec<DirEntry> {
+    let fd = st.io_dopen(path);
+    assert!(fd >= 3, "dopen {path} -> {fd}");
+    let mut out = Vec::new();
+    while let Some(entry) = st.io_dread(fd).expect("a valid dir fd") {
+        out.push(entry);
+    }
+    assert_eq!(st.io_dclose(fd), 0);
+    out
+}
+
+#[test]
+fn directory_listing_merges_translucent_and_writable_overlays() {
+    for kind in [SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT, SCE_FIOS_OVERLAY_TYPE_WRITABLE] {
+        let mut st = state();
+        st.add_file("app0:data/only-dst", b"dst".to_vec());
+        st.add_file("app0:data/shared", b"dst".to_vec());
+        st.add_file("app0:data/Dir/file", b"x".to_vec());
+        st.add_file("ux0:overlay/only-src", b"src!".to_vec());
+        st.add_file("ux0:overlay/shared", b"src-longer".to_vec());
+        st.fios_overlay_add(overlay_rec(kind, "app0:data", "ux0:overlay"))
+            .unwrap();
+        let entries = listing(&mut st, "app0:data");
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Dir", "only-dst", "only-src", "shared"], "kind {kind}");
+        // The duplicate reports the copy an open would read: src.
+        let shared = entries.iter().find(|e| e.name == "shared").unwrap();
+        assert_eq!(shared.size, 10);
+        assert_eq!(shared.path, "ux0:overlay/shared");
+        let only_dst = entries.iter().find(|e| e.name == "only-dst").unwrap();
+        assert_eq!(only_dst.path, "app0:data/only-dst");
+        assert!(entries.iter().find(|e| e.name == "Dir").unwrap().is_dir);
+        // Internal discovery stays raw: system paths are not redirected.
+        let raw: Vec<String> = st.list_dir("app0:data").into_iter().map(|e| e.name).collect();
+        assert_eq!(raw, ["Dir", "only-dst", "shared"]);
+    }
+}
+
+#[test]
+fn directory_listing_honours_opaque_and_newer_overlays() {
+    // Opaque hides the shadowed tree entirely, including when src is absent.
+    let mut st = state();
+    st.add_file("app0:data/hidden", b"dst".to_vec());
+    st.add_file("ux0:overlay/shown", b"src".to_vec());
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_OPAQUE,
+        "app0:data",
+        "ux0:overlay",
+    ))
+    .unwrap();
+    let names: Vec<String> = listing(&mut st, "app0:data").into_iter().map(|e| e.name).collect();
+    assert_eq!(names, ["shown"]);
+    let mut st = state();
+    st.add_file("app0:data/hidden", b"dst".to_vec());
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_OPAQUE,
+        "app0:data",
+        "ux0:overlay",
+    ))
+    .unwrap();
+    assert_eq!(st.io_dopen("app0:data"), SCE_ERROR_ERRNO_ENOENT);
+
+    // Newer merges both trees and reports each duplicate's newer copy.
+    let mut st = state();
+    st.add_file_with_mtime("app0:data/shared", b"dst-newer".to_vec(), Some(MTIME_2025));
+    st.add_file_with_mtime("ux0:overlay/shared", b"src".to_vec(), Some(MTIME_2024));
+    st.add_file("app0:data/only-dst", b"dst".to_vec());
+    st.add_file("ux0:overlay/only-src", b"src".to_vec());
+    st.fios_overlay_add(newer_overlay()).unwrap();
+    let entries = listing(&mut st, "app0:data");
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["only-dst", "only-src", "shared"]);
+    assert_eq!(entries.iter().find(|e| e.name == "shared").unwrap().size, 9);
+}
+
+#[test]
+fn directory_listing_sees_descendant_overlays_and_src_only_dirs() {
+    // An overlay below the listed directory introduces its child even
+    // when the shadowed parent holds nothing at that name.
+    let mut st = state();
+    st.add_file("app0:data/plain", b"dst".to_vec());
+    st.add_file("ux0:overlay/Sub/file", b"src".to_vec());
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT,
+        "app0:data/Sub",
+        "ux0:overlay/Sub",
+    ))
+    .unwrap();
+    let entries = listing(&mut st, "app0:data");
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["plain", "Sub"]);
+    assert!(entries.iter().find(|e| e.name == "Sub").unwrap().is_dir);
+    // And the introduced directory itself lists through the overlay.
+    let names: Vec<String> = listing(&mut st, "app0:data/Sub").into_iter().map(|e| e.name).collect();
+    assert_eq!(names, ["file"]);
+
+    // A directory that exists only in src opens through a translucent overlay.
+    let mut st = state();
+    st.add_file("ux0:overlay/file", b"src".to_vec());
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT,
+        "app0:data",
+        "ux0:overlay",
+    ))
+    .unwrap();
+    let names: Vec<String> = listing(&mut st, "app0:data").into_iter().map(|e| e.name).collect();
+    assert_eq!(names, ["file"]);
+}
+
+#[test]
+fn directory_listing_respects_the_overlay_order_range() {
+    // The FIOS2 directory handle bounds which overlays merge; outside
+    // the range the listing is the raw tree, inside it the union.
+    let mut st = state();
+    st.add_file("app0:data/only-dst", b"dst".to_vec());
+    st.add_file("ux0:overlay/only-src", b"src".to_vec());
+    let mut rec = overlay_rec(SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT, "app0:data", "ux0:overlay");
+    rec.order = 5;
+    st.fios_overlay_add(rec).unwrap();
+    let fd = st.io_dopen_range("app0:data", 0, 4);
+    assert!(fd >= 3);
+    let mut names = Vec::new();
+    while let Some(entry) = st.io_dread(fd).expect("a valid dir fd") {
+        names.push(entry.name);
+    }
+    assert_eq!(names, ["only-dst"]);
+    let fd = st.io_dopen_range("app0:data", 5, 255);
+    assert!(fd >= 3);
+    let mut names = Vec::new();
+    while let Some(entry) = st.io_dread(fd).expect("a valid dir fd") {
+        names.push(entry.name);
+    }
+    assert_eq!(names, ["only-dst", "only-src"]);
+    // A thread that disabled application overlays lists the raw tree.
+    st.fios_overlay_set_disabled(true);
+    let names: Vec<String> = listing(&mut st, "app0:data").into_iter().map(|e| e.name).collect();
+    assert_eq!(names, ["only-dst"]);
+    st.fios_overlay_set_disabled(false);
+}
+
+#[test]
+fn directory_listing_sees_virtual_intermediate_directories() {
+    // A descendant overlay two levels down makes the intermediate
+    // directory traversable, so the parent listing must show it.
+    let mut st = state();
+    st.add_file("app0:data/plain", b"dst".to_vec());
+    st.add_file("ux0:deep/file", b"src".to_vec());
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT,
+        "app0:data/Sub/Deep",
+        "ux0:deep",
+    ))
+    .unwrap();
+    let entries = listing(&mut st, "app0:data");
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["plain", "Sub"]);
+    assert!(entries.iter().find(|e| e.name == "Sub").unwrap().is_dir);
+    let names: Vec<String> = listing(&mut st, "app0:data/Sub").into_iter().map(|e| e.name).collect();
+    assert_eq!(names, ["Deep"]);
+
+    // An opaque ancestor registered first still hides it.
+    let mut st = state();
+    st.add_file("app0:data/plain", b"dst".to_vec());
+    st.add_file("ux0:deep/file", b"src".to_vec());
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_OPAQUE,
+        "app0:data",
+        "ux0:empty",
+    ))
+    .unwrap();
+    let mut rec = overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT,
+        "app0:data/Sub/Deep",
+        "ux0:deep",
+    );
+    rec.order = 1;
+    st.fios_overlay_add(rec).unwrap();
+    assert_eq!(st.io_dopen("app0:data"), SCE_ERROR_ERRNO_ENOENT);
+}
+
+#[test]
+fn directory_listing_survives_many_alternating_overlays() {
+    // Alternating mount-root overlays branch the layer set; enumeration
+    // must stay bounded instead of hanging on a crafted registry.
+    let mut st = state();
+    st.add_file("app0:data/file", b"dst".to_vec());
+    for i in 0..30u8 {
+        let mut rec = if i % 2 == 0 {
+            overlay_rec(SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT, "app0:", &format!("ux0:s{i}"))
+        } else {
+            overlay_rec(SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT, "ux0:", &format!("app0:s{i}"))
+        };
+        rec.order = i;
+        st.fios_overlay_add(rec).unwrap();
+    }
+    let names: Vec<String> = listing(&mut st, "app0:data").into_iter().map(|e| e.name).collect();
+    assert!(names.iter().any(|n| n == "file"), "names: {names:?}");
+}
+
+#[test]
+fn directory_listing_sees_nested_explicit_empty_directories() {
+    // mkdir records only the exact key; the intermediate directory is
+    // implied by the explicit empty directory beneath it.
+    let mut st = state();
+    assert_eq!(st.io_mkdir("ux0:overlay/Sub/Empty"), 0);
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT,
+        "app0:data",
+        "ux0:overlay",
+    ))
+    .unwrap();
+    let entries = listing(&mut st, "app0:data");
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["Sub"]);
+    assert!(entries[0].is_dir);
+}
+
+#[test]
+fn directory_listing_sees_composed_virtual_directories() {
+    // The descendant overlay is registered under the physical tree an
+    // opaque overlay rewrites to; the intermediate directory is still
+    // traversable from the guest namespace and must be listed.
+    let mut st = state();
+    st.add_file("ux0:deep/file", b"src".to_vec());
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_OPAQUE,
+        "app0:data",
+        "ux0:overlay",
+    ))
+    .unwrap();
+    let mut rec = overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT,
+        "ux0:overlay/Sub/Deep",
+        "ux0:deep",
+    );
+    rec.order = 1;
+    st.fios_overlay_add(rec).unwrap();
+    let entries = listing(&mut st, "app0:data");
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["Sub"]);
+    assert!(entries[0].is_dir);
+    let names: Vec<String> = listing(&mut st, "app0:data/Sub").into_iter().map(|e| e.name).collect();
+    assert_eq!(names, ["Deep"]);
+}
+
+
+#[test]
+fn directory_listing_keeps_layer_spellings_a_later_overlay_matches() {
+    // `data` and `app0:data` are one tree to the filesystem but
+    // different prefixes to overlay matching; dropping either spelling
+    // from the layer set would hide the descendant overlay under it.
+    let mut st = state();
+    st.add_file("ux0:sub/file", b"src".to_vec());
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT,
+        "app0:x",
+        "data",
+    ))
+    .unwrap();
+    let mut rec = overlay_rec(SCE_FIOS_OVERLAY_TYPE_OPAQUE, "app0:x", "app0:data");
+    rec.order = 1;
+    st.fios_overlay_add(rec).unwrap();
+    let mut rec = overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT,
+        "app0:data/Sub",
+        "ux0:sub",
+    );
+    rec.order = 2;
+    st.fios_overlay_add(rec).unwrap();
+    let entries = listing(&mut st, "app0:x");
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["Sub"]);
+    assert!(entries[0].is_dir);
+}
+
 #[test]
 fn open_validates_access_mode_excl_and_directories() {
     let mut st = state();

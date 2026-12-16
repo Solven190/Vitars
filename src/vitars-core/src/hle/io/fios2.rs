@@ -781,9 +781,9 @@ pub(super) fn overlay_get_recommended_scheduler(
 // the directory-handle family
 //
 // A `SceFiosKernelOverlayDH` enumerates a directory through the overlaid namespace.
-// It is backed by the ordinary directory descriptor `sceIoDopen` returns, opened on
-// the RESOLVED path - which is what makes it an overlay-aware handle rather than a
-// second directory implementation.
+// It is backed by the ordinary directory descriptor `sceIoDopen` returns, opened
+// through the same merged enumeration bounded to the handle's order range - which
+// is what makes it an overlay-aware handle rather than a second implementation.
 
 /// int _sceFiosKernelOverlayDHOpenSync(SceFiosKernelOverlayDH *out_dh,
 ///     const char *path, SceUInt8 from_order, SceFiosDHOpenSyncSyscallArgs *args)
@@ -808,8 +808,7 @@ pub(super) fn dh_open_sync(
             ctx.read_u32(args.addr()) as u8
         };
         let raw = read_cstr(ctx, path.addr());
-        let resolved = st.fios_resolve(&raw, from_order as u8, to_order);
-        let dh = st.io_dopen(&resolved);
+        let dh = st.io_dopen_range(&raw, from_order as u8, to_order);
         if dh < 0 {
             dh
         } else {
@@ -870,8 +869,8 @@ pub(super) fn dh_chstat_sync(
         Some(_) if new_stat.is_null() => EINVAL,
         Some(path) => {
             let over = super::iofilemgr::read_stat_override(ctx, new_stat.addr(), cbit as i32);
-            // The handle's path was resolved when it opened; resolving
-            // again could land on a different copy than the one listed.
+            // The handle's path is the directory copy resolution picked
+            // when it opened; resolving again could land elsewhere.
             st.io_chstat_resolved(&path, over)
         }
     }
