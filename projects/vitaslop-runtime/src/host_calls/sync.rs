@@ -271,7 +271,7 @@ struct MsgPipeWaiter {
 /// wait. Released when a `sceKernelSetEventFlag` satisfies the pattern (the match
 /// pattern is then written through `out_addr` via the pending stat-write channel)
 /// or the deadline passes.
-struct EvfWaiter {
+pub(super) struct EvfWaiter {
     uid: i32,
     thid: i32,
     bits: u32,
@@ -281,6 +281,31 @@ struct EvfWaiter {
     /// A SIMPLE EVENT wait's `SceUInt64 *pUserData`: the event's user data is written there
     /// at the match. Zero for an event-flag wait.
     user_data_addr: u32,
+    /// A `sceKernelWaitEvent` wait's `SceUInt32 *pTimeout`, which receives the
+    /// remaining duration when the blocked wait returns. Zero otherwise.
+    timeout_addr: u32,
+    /// A `sceKernelWaitEvent` wait, whose result is the matched bits only.
+    /// An event-flag wait reports the pattern at match instead.
+    event_wait: bool,
+}
+
+/// Queue a blocked event wait's remaining timeout, if it gave one.
+fn write_event_remaining(cx: &mut Sched, w: &EvfWaiter) {
+    if w.timeout_addr != 0
+        && let Some(deadline) = w.deadline
+    {
+        let remaining = u32::try_from(deadline.saturating_sub(cx.now)).unwrap_or(u32::MAX);
+        cx.stat_write(w.timeout_addr, remaining);
+    }
+}
+
+/// The result pattern a satisfied waiter reports.
+fn waiter_result(w: &EvfWaiter, pattern: u32) -> u32 {
+    if w.event_wait {
+        pattern & w.bits
+    } else {
+        pattern
+    }
 }
 
 /// Every kernel synchronization object and every thread parked on one. See the module docs.
@@ -1811,6 +1836,8 @@ impl SyncObjects {
         out_addr: u32,
         deadline: Option<u64>,
         user_data_addr: u32,
+        timeout_addr: u32,
+        event_wait: bool,
     ) {
         self.evf_waiters.push(EvfWaiter {
             uid,
@@ -1820,6 +1847,8 @@ impl SyncObjects {
             out_addr,
             deadline,
             user_data_addr,
+            timeout_addr,
+            event_wait,
         });
     }
 
@@ -1837,13 +1866,14 @@ impl SyncObjects {
                 .evf_try_wait(uid, w.bits, w.mode)
                 .expect("matched waiter satisfies its own condition");
             if w.out_addr != 0 {
-                cx.stat_write(w.out_addr, at_match);
+                cx.stat_write(w.out_addr, waiter_result(&w, at_match));
             }
             if w.user_data_addr != 0 {
                 let d = self.simple_events.get(&uid).map_or(0, |e| e.1);
                 cx.stat_write(w.user_data_addr, d as u32);
                 cx.stat_write(w.user_data_addr + 4, (d >> 32) as u32);
             }
+            write_event_remaining(cx, &w);
             wake!(cx, w.thid);
         }
     }
@@ -1864,12 +1894,13 @@ impl SyncObjects {
                 self.event_clear(uid, !w.bits);
             }
             if w.out_addr != 0 {
-                cx.stat_write(w.out_addr, pattern);
+                cx.stat_write(w.out_addr, waiter_result(&w, pattern));
             }
             if w.user_data_addr != 0 {
                 cx.stat_write(w.user_data_addr, 0);
                 cx.stat_write(w.user_data_addr + 4, 0);
             }
+            write_event_remaining(cx, &w);
             wake!(cx, w.thid);
             // A clear-on-match waiter consumes the pulse: one release per firing.
             if w.mode & (Self::EVF_WAITCLEAR | Self::EVF_WAITCLEAR_PAT) != 0 {
@@ -1889,9 +1920,10 @@ impl SyncObjects {
     /// Release every waiter on `uid` with `code`, returning how many were released.
     pub(super) fn release_evf_waiters(&mut self, cx: &mut Sched, uid: i32, code: u32) -> usize {
         let waiters = self.take_evf_waiters(uid);
-        for &thid in &waiters {
-            wake!(cx, thid);
-            cx.resume_code(thid, code);
+        for w in &waiters {
+            write_event_remaining(cx, w);
+            wake!(cx, w.thid);
+            cx.resume_code(w.thid, code);
         }
         waiters.len()
     }
@@ -1924,7 +1956,8 @@ impl SyncObjects {
         self.simple_events.get(&uid).map(|(attr, _)| {
             Self::EVF_WAITOR
                 | if attr & Self::SIMPLE_EVENT_AUTO_RESET != 0 {
-                    Self::EVF_WAITCLEAR
+                    // Clear the matched bits only, not the whole pattern.
+                    Self::EVF_WAITCLEAR_PAT
                 } else {
                     0
                 }
@@ -1954,16 +1987,16 @@ impl SyncObjects {
     /// still here after every satisfiable waiter was released; deleting the
     /// event must hand these back so the caller can wake them rather than
     /// leave them parked on an object that no longer exists.
-    pub(super) fn take_evf_waiters(&mut self, uid: i32) -> Vec<i32> {
+    pub(super) fn take_evf_waiters(&mut self, uid: i32) -> Vec<EvfWaiter> {
         let mut taken = Vec::new();
-        self.evf_waiters.retain(|w| {
-            if w.uid == uid {
-                taken.push(w.thid);
-                false
+        let mut i = 0;
+        while i < self.evf_waiters.len() {
+            if self.evf_waiters[i].uid == uid {
+                taken.push(self.evf_waiters.remove(i));
             } else {
-                true
+                i += 1;
             }
-        });
+        }
         taken
     }
 
@@ -1978,9 +2011,10 @@ impl SyncObjects {
         self.event_flag_names.remove(&uid);
         self.event_flag_params.remove(&uid);
         self.simple_events.remove(&uid);
-        for thid in self.take_evf_waiters(uid) {
-            wake!(cx, thid);
-            cx.resume_code(thid, SCE_KERNEL_ERROR_WAIT_DELETE);
+        for w in self.take_evf_waiters(uid) {
+            write_event_remaining(cx, &w);
+            wake!(cx, w.thid);
+            cx.resume_code(w.thid, SCE_KERNEL_ERROR_WAIT_DELETE);
         }
         true
     }
@@ -2002,9 +2036,10 @@ impl SyncObjects {
             *p = set_pattern;
         }
         let waiters = self.take_evf_waiters(uid);
-        for &thid in &waiters {
-            wake!(cx, thid);
-            cx.resume_code(thid, SCE_KERNEL_ERROR_WAIT_CANCEL);
+        for w in &waiters {
+            write_event_remaining(cx, w);
+            wake!(cx, w.thid);
+            cx.resume_code(w.thid, SCE_KERNEL_ERROR_WAIT_CANCEL);
         }
         Some(waiters.len() as i32)
     }
@@ -2371,6 +2406,9 @@ impl SyncObjects {
                         .map(|(_, p)| *p)
                         .unwrap_or(0);
                     cx.stat_write(w.out_addr, p);
+                }
+                if w.timeout_addr != 0 {
+                    cx.stat_write(w.timeout_addr, 0);
                 }
                 wake!(cx, w.thid);
                 cx.resume_code(w.thid, SCE_KERNEL_ERROR_WAIT_TIMEOUT);

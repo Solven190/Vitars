@@ -425,8 +425,8 @@ impl VitaState {
     /// nothing else would ever release it. False if `uid` is not a simple event.
     ///
     /// The waiters are released through the ordinary set-and-wake path (all
-    /// bits set, repeated because an auto-reset event clears its pattern for
-    /// each waiter it releases), and each woken thread's resume code is then
+    /// bits set, repeated because an auto-reset event clears the matched bits
+    /// for each waiter it releases), and each woken thread's resume code is then
     /// corrected to WAIT_DELETE. A waiter asking for no bits at all can never
     /// be satisfied by a set; the loop is bounded by the waiter count so such
     /// a waiter cannot spin it, and any waiter still parked afterwards is
@@ -448,11 +448,9 @@ impl VitaState {
                         .push((thid, SCE_KERNEL_ERROR_WAIT_DELETE));
                 }
             }
-            for thid in self.sync.take_evf_waiters(uid) {
-                self.pending_wakes.push(thid);
-                self.pending_resume_codes
-                    .push((thid, SCE_KERNEL_ERROR_WAIT_DELETE));
-            }
+            let mut cx = sched!(self);
+            self.sync
+                .release_evf_waiters(&mut cx, uid, SCE_KERNEL_ERROR_WAIT_DELETE);
         }
         self.delete_simple_event(uid)
     }

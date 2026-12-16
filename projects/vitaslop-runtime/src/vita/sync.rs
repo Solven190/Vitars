@@ -1064,6 +1064,11 @@ pub(super) fn clear_event(ctx: &mut GuestCtx, st: &mut VitaState) {
 
 /// int sceKernelWaitEvent(SceUID uid, SceUInt32 waitPattern, SceUInt32 *pResultPattern,
 ///     SceUInt64 *pUserData, SceUInt32 *pTimeout)  (also the CB spelling)
+///
+/// Published contract: the result pattern receives the matched bits only, an
+/// auto-clear event removes those bits after a successful wait, and the
+/// timeout word receives the remaining duration if the call blocks (0 on
+/// expiry, unchanged when satisfied immediately).
 pub(super) fn wait_event(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
     let uid = ctx.arg(0) as i32;
     let bits = ctx.arg(1);
@@ -1085,7 +1090,7 @@ pub(super) fn wait_event(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
     };
     if let Some(at_match) = st.evf_try_wait(uid, bits, mode) {
         if out != 0 {
-            ctx.write_u32(out, at_match);
+            ctx.write_u32(out, at_match & bits);
         }
         write_data(ctx, st.simple_event_data(uid));
         return SvcOutcome::Continue;
@@ -1095,10 +1100,21 @@ pub(super) fn wait_event(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
         if out != 0 {
             ctx.write_u32(out, st.event_pattern(uid));
         }
+        if timeout_ptr != 0 {
+            ctx.write_u32(timeout_ptr, 0);
+        }
         ctx.ret(SCE_KERNEL_ERROR_WAIT_TIMEOUT);
         return SvcOutcome::Continue;
     }
-    st.simple_event_block(uid, bits, mode, out, user_data, timeout_us.unwrap_or(0));
+    st.simple_event_block(
+        uid,
+        bits,
+        mode,
+        out,
+        user_data,
+        timeout_us.unwrap_or(0),
+        timeout_ptr,
+    );
     SvcOutcome::Block
 }
 
@@ -1126,7 +1142,7 @@ pub(super) fn poll_event(ctx: &mut GuestCtx, st: &mut VitaState) {
     match st.evf_try_wait(uid, bits, mode) {
         Some(at_match) => {
             if out != 0 {
-                ctx.write_u32(out, at_match);
+                ctx.write_u32(out, at_match & bits);
             }
             if user_data != 0 {
                 let d = st.simple_event_data(uid);
@@ -4229,11 +4245,13 @@ mod event_flag_info_tests {
 mod simple_event_poll_tests {
     use super::*;
     use crate::world::DeterministicWorld;
+    use crate::{REG_COUNT, SP};
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use crate::REG_COUNT;
 
     const OUT: u32 = 0x900;
     const DATA: u32 = 0x910;
+    const TIMEOUT: u32 = 0x920;
+    const SP_ADDR: u32 = 0xA00;
 
     fn with<R>(f: impl FnOnce(&mut GuestCtx, &mut VitaState) -> R) -> R {
         let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
@@ -4256,6 +4274,29 @@ mod simple_event_poll_tests {
         ctx.regs[0]
     }
 
+    // WaitEvent args; the timeout pointer is the fifth, on the stack.
+    fn wait(
+        ctx: &mut GuestCtx,
+        st: &mut VitaState,
+        uid: i32,
+        bits: u32,
+        timeout_us: Option<u32>,
+    ) -> SvcOutcome {
+        ctx.regs[0] = uid as u32;
+        ctx.regs[1] = bits;
+        ctx.regs[2] = OUT;
+        ctx.regs[3] = DATA;
+        ctx.regs[SP] = SP_ADDR;
+        match timeout_us {
+            Some(us) => {
+                ctx.write_u32(TIMEOUT, us);
+                ctx.write_u32(SP_ADDR, TIMEOUT);
+            }
+            None => ctx.write_u32(SP_ADDR, 0),
+        }
+        wait_event(ctx, st)
+    }
+
     /// Unsatisfied: EVF_COND and neither out-parameter written. Satisfied:
     /// result pattern and user data, and the auto-reset clear applies, so a
     /// second poll is unsatisfied again.
@@ -4272,15 +4313,163 @@ mod simple_event_poll_tests {
             st.set_simple_event_data(uid, 0x1122_3344_5566_7788);
             st.event_set(uid, 0x3);
             assert_eq!(poll(ctx, st, uid, 0x1), 0);
-            assert_eq!(ctx.read_u32(OUT), 0x3, "pattern at match");
+            assert_eq!(ctx.read_u32(OUT), 0x1, "matched bits only");
             assert_eq!(ctx.read_u32(DATA), 0x5566_7788);
             assert_eq!(ctx.read_u32(DATA + 4), 0x1122_3344);
             assert_eq!(
                 poll(ctx, st, uid, 0x1),
                 SCE_KERNEL_ERROR_EVF_COND,
-                "auto-reset cleared the pattern"
+                "auto-reset cleared the matched bit"
             );
+            assert_eq!(poll(ctx, st, uid, 0x2), 0, "unmatched bit survives");
+            assert_eq!(ctx.read_u32(OUT), 0x2);
             assert_eq!(poll(ctx, st, 0x7777, 0x1), SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+        });
+    }
+
+    /// Immediate match: matched bits only, auto-clear removes only those,
+    /// and the timeout word is left unchanged.
+    #[test]
+    fn wait_event_immediate_match_reports_matched_bits_only() {
+        with(|ctx, st| {
+            let uid = st.create_simple_event(VitaState::SIMPLE_EVENT_AUTO_RESET, 0b110);
+            assert!(matches!(
+                wait(ctx, st, uid, 0b101, Some(5_000)),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(OUT), 0b100, "matched bits only");
+            assert_eq!(st.event_pattern(uid), 0b010, "unmatched bit survives");
+            assert_eq!(ctx.read_u32(TIMEOUT), 5_000, "timeout unchanged");
+
+            // Without auto-clear the pattern is left intact.
+            let plain = st.create_simple_event(0, 0b110);
+            assert!(matches!(
+                wait(ctx, st, plain, 0b100, None),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.read_u32(OUT), 0b100);
+            assert_eq!(st.event_pattern(plain), 0b110);
+        });
+    }
+
+    /// Parked match: matched bits and the remaining timeout are delivered
+    /// through the stat-write channel at wake.
+    #[test]
+    fn wait_event_parked_wake_reports_matched_bits_and_remaining() {
+        with(|ctx, st| {
+            let uid = st.create_simple_event(VitaState::SIMPLE_EVENT_AUTO_RESET, 0b010);
+            st.set_simple_event_data(uid, 0x1122_3344_5566_7788);
+            assert!(matches!(
+                wait(ctx, st, uid, 0b101, Some(5_000)),
+                SvcOutcome::Block
+            ));
+            st.advance_time_to(st.now_us() + 2_000);
+            assert!(st.take_wakes().is_empty(), "still parked");
+            st.set_current(2);
+            st.event_set_wake(uid, 0b111);
+            assert_eq!(st.take_wakes(), vec![1]);
+            assert_eq!(
+                st.take_stat_writes(),
+                vec![
+                    (OUT, 0b101),
+                    (DATA, 0x5566_7788),
+                    (DATA + 4, 0x1122_3344),
+                    (TIMEOUT, 3_000),
+                ]
+            );
+            assert_eq!(st.event_pattern(uid), 0b010, "unmatched bit survives");
+        });
+    }
+
+    /// Expiry writes 0 into the timeout word; a zero-timeout poll and the
+    /// single-thread model answer WAIT_TIMEOUT without parking.
+    #[test]
+    fn wait_event_expiry_writes_zero_remaining() {
+        with(|ctx, st| {
+            let uid = st.create_simple_event(0, 0b010);
+            assert!(matches!(
+                wait(ctx, st, uid, 0b101, Some(500)),
+                SvcOutcome::Block
+            ));
+            st.advance_time_to(st.now_us() + 500);
+            assert_eq!(st.take_wakes(), vec![1]);
+            assert!(
+                st.take_stat_writes().contains(&(TIMEOUT, 0)),
+                "expired timeout reads 0"
+            );
+            assert_eq!(st.take_resume_code(1), Some(SCE_KERNEL_ERROR_WAIT_TIMEOUT));
+
+            assert!(matches!(
+                wait(ctx, st, uid, 0b101, Some(0)),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+            assert_eq!(ctx.read_u32(TIMEOUT), 0);
+
+            st.set_preemptive(false);
+            assert!(matches!(
+                wait(ctx, st, uid, 0b101, Some(5_000)),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+            assert_eq!(ctx.read_u32(TIMEOUT), 0, "expired timeout reads 0");
+        });
+    }
+
+    /// Cancel and delete release a blocked wait with its remaining timeout.
+    #[test]
+    fn wait_event_cancel_and_delete_write_remaining() {
+        with(|ctx, st| {
+            let timer = st.create_timer("t", 0);
+            assert!(matches!(
+                wait(ctx, st, timer, 0x8000, Some(4_000)),
+                SvcOutcome::Block
+            ));
+            st.advance_time_to(st.now_us() + 1_500);
+            assert_eq!(st.timer_cancel(timer), Some(1));
+            assert_eq!(st.take_wakes(), vec![1]);
+            assert_eq!(st.take_stat_writes(), vec![(TIMEOUT, 2_500)]);
+
+            let uid = st.create_simple_event(VitaState::SIMPLE_EVENT_AUTO_RESET, 0);
+            st.set_current(1);
+            assert!(matches!(
+                wait(ctx, st, uid, 0b001, Some(4_000)),
+                SvcOutcome::Block
+            ));
+            st.advance_time_to(st.now_us() + 1_000);
+            st.set_current(2);
+            ctx.regs[0] = uid as u32;
+            delete_simple_event(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(st.take_wakes(), vec![1]);
+            assert!(
+                st.take_stat_writes().contains(&(TIMEOUT, 3_000)),
+                "delete delivers the remaining timeout"
+            );
+        });
+    }
+
+    /// A timer pulse wakes with matched bits only, clears only those from
+    /// the stored pattern, and reports the remaining timeout.
+    #[test]
+    fn wait_event_timer_pulse_reports_matched_bits_and_remaining() {
+        with(|ctx, st| {
+            let timer = st.create_timer("t", VitaState::SIMPLE_EVENT_AUTO_RESET);
+            assert_eq!(st.timer_start(timer), Some(false));
+            assert_eq!(st.timer_set_event(timer, true, 2_000, false), Some(()));
+            st.event_set(timer, 0b1_0000);
+            assert!(matches!(
+                wait(ctx, st, timer, 0x8001, Some(5_000)),
+                SvcOutcome::Block
+            ));
+            st.advance_time_to(st.now_us() + 2_000);
+            assert_eq!(st.take_wakes(), vec![1]);
+            assert_eq!(
+                st.take_stat_writes(),
+                vec![(OUT, 0x8000), (DATA, 0), (DATA + 4, 0), (TIMEOUT, 3_000)]
+            );
+            assert_eq!(st.event_pattern(timer), 0b1_0000, "unmatched bit survives");
         });
     }
 
@@ -4293,11 +4482,11 @@ mod simple_event_poll_tests {
             let mode = st.simple_event_mode(uid).unwrap();
             for thid in [2, 3] {
                 st.set_current(thid);
-                st.simple_event_block(uid, 0x1, mode, 0, 0, 0);
+                st.simple_event_block(uid, 0x1, mode, 0, 0, 0, 0);
             }
             // A zero wait pattern no set can satisfy is released too.
             st.set_current(4);
-            st.simple_event_block(uid, 0, mode, 0, 0, 0);
+            st.simple_event_block(uid, 0, mode, 0, 0, 0, 0);
             st.set_current(1);
             ctx.regs[0] = uid as u32;
             delete_simple_event(ctx, st);

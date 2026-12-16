@@ -707,8 +707,17 @@ impl VitaState {
     /// `outBits` pointer the wake will write the match pattern through.
     pub fn evf_block(&mut self, uid: i32, bits: u32, mode: u32, out_addr: u32, timeout_us: u32) {
         let deadline = (timeout_us != 0).then(|| self.virtual_us + timeout_us as u64);
-        self.sync
-            .evf_block(uid, self.current, bits, mode, out_addr, deadline, 0)
+        self.sync.evf_block(
+            uid,
+            self.current,
+            bits,
+            mode,
+            out_addr,
+            deadline,
+            0,
+            0,
+            false,
+        )
     }
 
     /// Set bits on an event flag, then release every parked waiter the new pattern
@@ -736,8 +745,8 @@ impl VitaState {
     // --- simple events ---
 
     /// `sceKernelCreateSimpleEvent`: an event flag whose waits are OR waits, which with
-    /// [`Self::SIMPLE_EVENT_AUTO_RESET`] in `attr` also CLEAR the pattern when satisfied (so a
-    /// set releases one waiter). It carries 64-bit user data from the last set.
+    /// [`Self::SIMPLE_EVENT_AUTO_RESET`] in `attr` also clear the matched bits when satisfied.
+    /// It carries 64-bit user data from the last set.
     pub fn create_simple_event(&mut self, attr: u32, init: u32) -> i32 {
         let uid = self.new_uid();
         self.sync.create_simple_event(uid, attr, init);
@@ -771,8 +780,9 @@ impl VitaState {
         self.sync.delete_simple_event(uid)
     }
 
-    /// Park the current thread on a simple event - [`Self::evf_block`] plus the user-data
-    /// out pointer.
+    /// Park the current thread on a simple event or timer - [`Self::evf_block`]
+    /// plus the user-data and timeout out pointers.
+    #[allow(clippy::too_many_arguments)]
     pub fn simple_event_block(
         &mut self,
         uid: i32,
@@ -781,6 +791,7 @@ impl VitaState {
         out_addr: u32,
         user_data_addr: u32,
         timeout_us: u32,
+        timeout_addr: u32,
     ) {
         let deadline = (timeout_us != 0).then(|| self.virtual_us + timeout_us as u64);
         self.sync.evf_block(
@@ -791,6 +802,8 @@ impl VitaState {
             out_addr,
             deadline,
             user_data_addr,
+            timeout_addr,
+            true,
         )
     }
 

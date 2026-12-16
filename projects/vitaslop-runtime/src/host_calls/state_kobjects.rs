@@ -25,13 +25,13 @@ impl VitaState {
 
     /// The event-flag wait mode a timer's wait uses, or `None` if `uid` is no timer.
     pub fn timer_event_mode(&self, uid: i32) -> Option<u32> {
-        // OR wait, plus clear-on-match when created with the auto-reset attr bit.
+        // OR wait, plus clear-matched-on-match with the auto-reset attr bit.
         const EVF_WAITOR: u32 = 1;
-        const EVF_WAITCLEAR: u32 = 2;
+        const EVF_WAITCLEAR_PAT: u32 = 4;
         self.timers.exists(uid).then(|| {
             EVF_WAITOR
                 | if self.timers.attr(uid) & Self::SIMPLE_EVENT_AUTO_RESET != 0 {
-                    EVF_WAITCLEAR
+                    EVF_WAITCLEAR_PAT
                 } else {
                     0
                 }
