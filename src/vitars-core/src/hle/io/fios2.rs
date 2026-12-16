@@ -870,7 +870,9 @@ pub(super) fn dh_chstat_sync(
         Some(_) if new_stat.is_null() => EINVAL,
         Some(path) => {
             let over = super::iofilemgr::read_stat_override(ctx, new_stat.addr(), cbit as i32);
-            st.io_chstat(&path, over)
+            // The handle's path was resolved when it opened; resolving
+            // again could land on a different copy than the one listed.
+            st.io_chstat_resolved(&path, over)
         }
     }
 }

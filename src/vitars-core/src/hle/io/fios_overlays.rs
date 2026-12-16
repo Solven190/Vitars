@@ -55,13 +55,16 @@ pub(super) fn overlay_is_valid(o: &FiosOverlay) -> bool {
 }
 
 /// Canonical spelling for overlay matching: backslashes folded, `.` dropped,
-/// `..` resolved without climbing past the mount (or the root).
+/// `..` resolved without climbing past the mount (or the root). The slash
+/// after a mount is kept when spelled: a resolved path goes on to the
+/// filesystem table, whose original-name records align with that spelling.
 pub(super) fn normalize_overlay_path(path: &str) -> String {
     let folded = path.replace('\\', "/");
     let (mount, rest) = match folded.find(':') {
         Some(i) if !folded[..i].contains('/') => (&folded[..=i], &folded[i + 1..]),
         _ => ("", &folded[..]),
     };
+    let root_slash = !mount.is_empty() && rest.starts_with('/');
     let mut segs: Vec<&str> = Vec::new();
     for seg in rest.split('/') {
         match seg {
@@ -77,6 +80,9 @@ pub(super) fn normalize_overlay_path(path: &str) -> String {
         out.push('/');
     }
     out.push_str(mount);
+    if root_slash {
+        out.push('/');
+    }
     out.push_str(&segs.join("/"));
     out
 }
@@ -126,11 +132,10 @@ impl FiosOverlays {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         overlay.id = id;
-        // SAY THAT A PATH REMAP EXISTS. Ordinary `sceIoOpen`/`sceIoGetstat`
-        // apply overlays, but the remaining path operations (mkdir,
-        // rmdir, remove, rename, chstat, directory listing) do not yet, so a
-        // title reaching a remapped path through one of those still gets
-        // a miss hardware would resolve. Listing the overlays makes that
+        // SAY THAT A PATH REMAP EXISTS. Ordinary SceIo path operations
+        // apply overlays, but directory listing does not yet, so a title
+        // listing a remapped directory still sees only one tree where
+        // hardware would merge them. Listing the overlays makes that
         // checkable instead of theoretical.
         tracing::info!(
             target: "vitars::status",
@@ -139,7 +144,7 @@ impl FiosOverlays {
             kind = overlay.kind,
             dst = %overlay.dst,
             src = %overlay.src,
-            "fios overlay registered (a path REMAP applied by sceIoOpen/sceIoGetstat)"
+            "fios overlay registered (a path REMAP applied by ordinary SceIo)"
         );
         let at = self
             .overlays
@@ -358,6 +363,7 @@ mod registry_tests {
     #[test]
     fn matching_normalizes_dot_dot_and_backslashes() {
         assert_eq!(normalize_overlay_path("ux0:a/../b"), "ux0:b");
+        assert_eq!(normalize_overlay_path("ux0:/a/./b"), "ux0:/a/b");
         assert_eq!(normalize_overlay_path("ux0:../b"), "ux0:b");
         assert_eq!(normalize_overlay_path(r"ux0:a\b"), "ux0:a/b");
         // A `..` cannot carry a path into an overlay it does not belong to,

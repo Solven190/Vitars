@@ -499,6 +499,38 @@ pub(super) fn strip_app0(path: &str) -> &str {
     }
 }
 
+/// The spelling recorded in `originals` for `path`: [`vfs_key`]'s shape
+/// with the case kept, so the two split into the same components and a
+/// listing can recover a child's original name by index. Recording the
+/// path as spelled breaks that alignment whenever the mount slash is
+/// omitted (`ux0:overlay/Dir` against key `ux0:/overlay/dir`), which
+/// listings and directory renames then misread.
+pub(super) fn original_spelling(path: &str) -> String {
+    let stripped = strip_app0(path).replace('\\', "/");
+    let (mount, rest) = match stripped.find(':') {
+        Some(i) if !stripped[..i].contains('/') => (&stripped[..=i], &stripped[i + 1..]),
+        _ => ("", &stripped[..]),
+    };
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            s => segs.push(s),
+        }
+    }
+    let mut out = mount.to_string();
+    if !segs.is_empty() {
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(&segs.join("/"));
+    }
+    out
+}
+
 /// Whether a (already-lowercased [`vfs_key`]) path lives on a writable, persisted
 /// Vita mount - `savedata0:` (the title's own save slot) or `ux0:` (the memory
 /// card). A write-then-close on one of these is game-authored persistent state, so
@@ -567,10 +599,8 @@ impl FileTable {
             }
             // Keep the as-supplied spelling too: a directory listing hands names back to
             // the title's own glob matching, and a lowercased name would not match.
-            self.originals.insert(
-                key.clone(),
-                strip_app0(&path).trim_start_matches('/').to_string(),
-            );
+            self.originals
+                .insert(key.clone(), original_spelling(&path));
             self.backed.insert(key.clone(), n);
             if src > 0 {
                 self.backed_src.insert(key.clone(), src);
@@ -667,7 +697,7 @@ impl FileTable {
                 }
                 self.originals
                     .entry(ekey.clone())
-                    .or_insert_with(|| entry.name.clone());
+                    .or_insert_with(|| original_spelling(&entry.name));
                 self.archived.insert(ekey, (idx, i));
                 mounted += 1;
             }
@@ -1102,7 +1132,7 @@ impl FileTable {
             return SCE_ERROR_ERRNO_EEXIST;
         }
         self.originals
-            .insert(key.clone(), path.trim_end_matches('/').to_string());
+            .insert(key.clone(), original_spelling(path));
         self.touch(&key);
         self.dirs.insert(key);
         0
@@ -1183,9 +1213,7 @@ impl FileTable {
         }
         // Original spellings are key-aligned (`app0:` stripped), as `add_file`
         // records them, so a listing can split them at the key's depth.
-        let new_orig = strip_app0(new.trim_end_matches('/'))
-            .trim_start_matches('/')
-            .to_string();
+        let new_orig = original_spelling(new);
 
         // A rename re-keys the file, and the backing only knows its ORIGINAL key - so a
         // backed file has to be faulted in first or its new name would read as empty.
@@ -1479,7 +1507,8 @@ impl FileTable {
         }
         for (key, orig) in &data.originals {
             if is_persisted_mount(key) {
-                self.originals.insert(key.clone(), orig.clone());
+                self.originals
+                    .insert(key.clone(), original_spelling(orig));
             }
         }
         for (key, over) in &data.stats {

@@ -559,8 +559,12 @@ fn a_chstat_override_shadows_the_real_mtime_for_newer() {
     // An override dating src to 2030 shadows its older real mtime.
     assert_eq!(st.io_chstat("ux0:overlay/file", mtime_override(2030)), 0);
     assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "ux0:overlay/file");
-    // And an override dating dst to 2031 shadows back.
+    // And an override dating dst to 2031 shadows back. Dating the
+    // shadowed copy goes through the thread-disable route: a chstat on
+    // the overlaid path itself lands on the copy the guest sees (src).
+    st.fios_overlay_set_disabled(true);
     assert_eq!(st.io_chstat("app0:data/file", mtime_override(2031)), 0);
+    st.fios_overlay_set_disabled(false);
     assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "app0:data/file");
 }
 
@@ -592,8 +596,11 @@ fn newer_overlay_resolves_directories_by_mtime_too() {
     // A chstat mtime on the src directory makes it newer.
     assert_eq!(st.io_chstat("ux0:overlay/dir", mtime_override(2030)), 0);
     assert_eq!(st.fios_resolve("app0:data/dir", 0, 255), "ux0:overlay/dir");
-    // Equal overrides tie back to dst.
+    // Equal overrides tie back to dst. As above, dating the shadowed
+    // directory takes the thread-disable route.
+    st.fios_overlay_set_disabled(true);
     assert_eq!(st.io_chstat("app0:data/dir", mtime_override(2030)), 0);
+    st.fios_overlay_set_disabled(false);
     assert_eq!(st.fios_resolve("app0:data/dir", 0, 255), "app0:data/dir");
 }
 
@@ -728,8 +735,8 @@ fn writable_overlay_write_intent_never_falls_back_to_dst() {
         "ux0:overlay",
     ))
     .unwrap();
-    // Read resolve (the guest surface's only intent) falls back while src is
-    // empty; a write resolve lands in src so the new file appears there.
+    // A read resolve falls back while src is empty; a write resolve
+    // lands in src so the new file appears there.
     assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "app0:data/file");
     assert_eq!(
         st.fios_resolve_with_intent("app0:data/file", 0, 255, FiosResolveIntent::Write),
@@ -810,6 +817,141 @@ fn ordinary_open_and_stat_apply_overlays() {
     assert_eq!(st.file_bytes("ux0:overlay/new"), Some(&b"new"[..]));
     assert_eq!(st.file_bytes("app0:data/new"), None);
     assert_eq!(st.io_size("app0:data/new"), Some(3));
+}
+
+#[test]
+fn ordinary_mutating_ops_apply_overlays() {
+    // The mutating half of the ordinary SceIo surface resolves through the
+    // overlays too, so a title managing files under a remapped tree acts on
+    // the same copy its opens and stats see.
+    let mut st = state();
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_WRITABLE,
+        "app0:data",
+        "ux0:overlay",
+    ))
+    .unwrap();
+    // Mkdir is a creation: it lands in src, never in the shadowed tree,
+    // and a file created inside it follows.
+    assert_eq!(st.io_mkdir("app0:data/dir"), 0);
+    assert!(st.io_is_dir("ux0:overlay/dir"));
+    assert!(!st.io_is_dir("app0:data/dir"));
+    let fd = st.io_open("app0:data/dir/file", SCE_O_WRONLY | SCE_O_CREAT);
+    assert!(fd >= 3);
+    assert_eq!(st.io_write(fd, b"x"), Some(1));
+    st.io_close(fd);
+    assert_eq!(st.file_bytes("ux0:overlay/dir/file"), Some(&b"x"[..]));
+    // Remove and rmdir act on the copy the guest sees: the src copies go,
+    // and nothing is left behind in dst.
+    assert_eq!(st.io_remove("app0:data/dir/file"), 0);
+    assert_eq!(st.file_bytes("ux0:overlay/dir/file"), None);
+    assert_eq!(st.io_rmdir("app0:data/dir"), 0);
+    assert!(!st.io_is_dir("ux0:overlay/dir"));
+    assert_eq!(st.io_rmdir("app0:data/dir"), SCE_ERROR_ERRNO_ENOENT);
+
+    // Rename moves the seen copy to a write-resolved destination: a file
+    // only in the shadowed tree moves into src under its new name.
+    st.add_file("app0:data/old", b"dst".to_vec());
+    assert_eq!(st.io_rename("app0:data/old", "app0:data/new"), 0);
+    assert_eq!(st.file_bytes("app0:data/old"), None);
+    assert_eq!(st.file_bytes("ux0:overlay/new"), Some(&b"dst"[..]));
+    assert_eq!(st.io_size("app0:data/new"), Some(3));
+
+    // Chstat records on the seen copy, so the override a later getstat
+    // reads back is the one that was set: the src copy here, since it is
+    // the one read resolution picks.
+    assert_eq!(st.io_chstat("app0:data/new", mtime_override(2030)), 0);
+    assert_eq!(
+        st.io_stat_override("ux0:overlay/new"),
+        Some(&mtime_override(2030))
+    );
+    assert_eq!(st.io_stat_override("app0:data/new"), None);
+
+    // A name the guest already sees in the shadowed tree refuses
+    // creation and rename-onto, even though src does not hold it yet.
+    st.add_file("app0:data/taken", b"dst".to_vec());
+    assert_eq!(st.io_mkdir("app0:data/taken"), SCE_ERROR_ERRNO_EEXIST);
+    assert_eq!(
+        st.io_rename("app0:data/new", "app0:data/taken"),
+        SCE_ERROR_ERRNO_EEXIST
+    );
+    assert_eq!(st.file_bytes("ux0:overlay/taken"), None);
+    // Renaming a path onto itself is a no-op, not a move between trees.
+    assert_eq!(st.io_rename("app0:data/taken", "app0:data/taken"), 0);
+    assert_eq!(st.file_bytes("app0:data/taken"), Some(&b"dst"[..]));
+
+    // A directory created and renamed through the overlay keeps its
+    // mixed-case listing names: the src spelling here omits the mount
+    // slash, which must not misalign the recorded original names.
+    assert_eq!(st.io_mkdir("app0:data/Dir"), 0);
+    assert_eq!(st.io_mkdir("app0:data/Dir/Sub"), 0);
+    assert_eq!(st.io_rename("app0:data/Dir", "app0:data/NewDir"), 0);
+    let fd = st.io_dopen("ux0:overlay/NewDir");
+    assert!(fd >= 3);
+    let mut names = Vec::new();
+    while let Some(entry) = st.io_dread(fd).expect("a valid dir fd") {
+        names.push(entry.name);
+    }
+    assert_eq!(names, ["Sub"]);
+    let fd = st.io_dopen("ux0:");
+    assert!(fd >= 3);
+    let mut names = Vec::new();
+    while let Some(entry) = st.io_dread(fd).expect("a valid dir fd") {
+        names.push(entry.name);
+    }
+    assert!(names.iter().any(|n| n == "overlay"), "names: {names:?}");
+
+    // A mount-root src resolves single-slashed, spelled either way.
+    let mut st = state();
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_OPAQUE,
+        "app0:data",
+        "ux0:/",
+    ))
+    .unwrap();
+    assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "ux0:/file");
+
+    // The console opens under its root-slash spelling too.
+    let mut st = state();
+    assert!(st.io_open("tty0:/", SCE_O_RDONLY) >= 3);
+
+    // A thread that disabled application overlays mutates the original.
+    let mut st = state();
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_WRITABLE,
+        "app0:data",
+        "ux0:overlay",
+    ))
+    .unwrap();
+    st.fios_overlay_set_disabled(true);
+    assert_eq!(st.io_mkdir("app0:data/plain"), 0);
+    assert!(st.io_is_dir("app0:data/plain"));
+    assert!(!st.io_is_dir("ux0:overlay/plain"));
+    st.fios_overlay_set_disabled(false);
+}
+
+#[test]
+fn remove_through_a_translucent_overlay_deletes_the_seen_copy() {
+    // Both copies exist, so the guest sees src. Removing through the
+    // overlaid path deletes that copy and the shadowed original
+    // resurfaces, exactly as a read after the remove reports it; a
+    // second remove then deletes the original.
+    let mut st = state();
+    st.add_file("app0:data/file", b"dst".to_vec());
+    st.add_file("ux0:overlay/file", b"src-longer".to_vec());
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT,
+        "app0:data",
+        "ux0:overlay",
+    ))
+    .unwrap();
+    assert_eq!(st.io_size("app0:data/file"), Some(10));
+    assert_eq!(st.io_remove("app0:data/file"), 0);
+    assert_eq!(st.file_bytes("ux0:overlay/file"), None);
+    assert_eq!(st.io_size("app0:data/file"), Some(3));
+    assert_eq!(st.io_remove("app0:data/file"), 0);
+    assert_eq!(st.io_size("app0:data/file"), None);
+    assert_eq!(st.io_remove("app0:data/file"), SCE_ERROR_ERRNO_ENOENT);
 }
 
 #[test]

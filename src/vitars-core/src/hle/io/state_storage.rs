@@ -145,10 +145,9 @@ impl VitaState {
     /// bytes are new, the old age is stale.
     pub fn add_file_with_mtime(&mut self, path: &str, bytes: Vec<u8>, mtime_us: Option<i64>) {
         let key = vfs_key(path);
-        self.fs.originals.insert(
-            key.clone(),
-            strip_app0(path).trim_start_matches('/').to_string(),
-        );
+        self.fs
+            .originals
+            .insert(key.clone(), original_spelling(path));
         self.fs.files.insert(key.clone(), bytes);
         match mtime_us {
             Some(t) => {
@@ -257,7 +256,7 @@ impl VitaState {
         // malloc-corruption message the guest prints before aborting.
         if ["tty0:", "tty1:", "tty2:", "tty3:"]
             .iter()
-            .any(|tty| path.eq_ignore_ascii_case(tty))
+            .any(|tty| path.trim_end_matches('/').eq_ignore_ascii_case(tty))
         {
             return self.fs.open_console(flags);
         }
@@ -672,7 +671,13 @@ impl VitaState {
             let Some(rest) = strip_path_prefix(&cur, &o.dst) else {
                 continue;
             };
-            let candidate = format!("{}{rest}", normalize_overlay_path(&o.src));
+            // A mount-root src (`ux0:/`) keeps its slash through
+            // normalization; trimming it here keeps the candidate
+            // single-slashed (`ux0:/file`, never `ux0://file`).
+            let candidate = format!(
+                "{}{rest}",
+                normalize_overlay_path(&o.src).trim_end_matches('/')
+            );
             // Raw table lookups: existence here is about the candidate
             // itself, and routing it back through overlay resolution
             // would re-walk overlays this walk is already composing.
@@ -728,32 +733,83 @@ impl VitaState {
     }
 
     /// int sceIoMkdir: create a directory (see [`FileTable::mkdir`]).
+    ///
+    /// The guest path resolves through the FIOS2 overlays with write
+    /// intent, as a creating open does: a directory made under a
+    /// writable overlay appears in its `src`, not in the shadowed tree.
     pub fn io_mkdir(&mut self, path: &str) -> i32 {
-        let ret = self.fs.mkdir(path);
+        let resolved = self.fios_resolve_with_intent(path, 0, u8::MAX, FiosResolveIntent::Write);
+        // A directory the guest already sees at this name is EEXIST,
+        // even when write resolution lands elsewhere (a writable
+        // overlay whose src does not hold it yet).
+        let seen = self.fios_resolve(path, 0, u8::MAX);
+        if seen != resolved && (self.fs.size_of(&seen).is_some() || self.io_is_dir(&seen)) {
+            return super::files::SCE_ERROR_ERRNO_EEXIST;
+        }
+        let ret = self.fs.mkdir(&resolved);
         if ret == 0 {
             let now = self.guest_wall_us() as i64;
-            self.fs.set_mtime(path, now);
+            self.fs.set_mtime(&resolved, now);
         }
         ret
     }
 
     /// int sceIoRmdir: remove an empty directory (see [`FileTable::rmdir`]).
+    ///
+    /// Resolves for a read, so the directory removed is the copy the
+    /// guest's stats and opens see; a write resolve would miss a
+    /// directory that exists only in the shadowed tree.
     pub fn io_rmdir(&mut self, path: &str) -> i32 {
-        self.fs.rmdir(path)
+        let resolved = self.fios_resolve(path, 0, u8::MAX);
+        self.fs.rmdir(&resolved)
     }
 
     /// int sceIoRemove: delete a file (see [`FileTable::remove`]).
+    /// Read-resolved for the same reason as [`Self::io_rmdir`]: the
+    /// copy deleted is the one the guest sees, and a shadowed copy
+    /// underneath it resurfaces.
     pub fn io_remove(&mut self, path: &str) -> i32 {
-        self.fs.remove(path)
+        let resolved = self.fios_resolve(path, 0, u8::MAX);
+        self.fs.remove(&resolved)
     }
 
     /// int sceIoRename: move a file or directory subtree (see [`FileTable::rename`]).
+    ///
+    /// The source resolves for a read (the copy the guest sees moves)
+    /// and the destination for a write (the new name is created where
+    /// a creating open would create it).
     pub fn io_rename(&mut self, old: &str, new: &str) -> i32 {
-        self.fs.rename(old, new)
+        // Renaming a path onto itself is a no-op, overlay or not:
+        // resolving the two ends with different intents would otherwise
+        // turn it into a move between trees.
+        if vfs_key(old) == vfs_key(new) {
+            return 0;
+        }
+        let old = self.fios_resolve(old, 0, u8::MAX);
+        let new_resolved =
+            self.fios_resolve_with_intent(new, 0, u8::MAX, FiosResolveIntent::Write);
+        // As in mkdir: a destination the guest already sees is EEXIST,
+        // even when write resolution lands in an empty src.
+        let seen = self.fios_resolve(new, 0, u8::MAX);
+        if seen != new_resolved && (self.fs.size_of(&seen).is_some() || self.io_is_dir(&seen)) {
+            return super::files::SCE_ERROR_ERRNO_EEXIST;
+        }
+        self.fs.rename(&old, &new_resolved)
     }
 
     /// int sceIoChstat: apply the selected status fields to a path.
+    ///
+    /// Read-resolved, so the override is recorded on the copy a later
+    /// `sceIoGetstat` stats and reads it back from.
     pub fn io_chstat(&mut self, path: &str, over: FileStatOverride) -> i32 {
+        let resolved = self.fios_resolve(path, 0, u8::MAX);
+        self.io_chstat_resolved(&resolved, over)
+    }
+
+    /// Chstat an already-resolved (or deliberately raw) path: the body
+    /// of [`Self::io_chstat`] under the overlay resolution, for the
+    /// FIOS2 directory handle whose path was resolved when it opened.
+    pub(crate) fn io_chstat_resolved(&mut self, path: &str, over: FileStatOverride) -> i32 {
         self.fs.chstat(path, over)
     }
 
