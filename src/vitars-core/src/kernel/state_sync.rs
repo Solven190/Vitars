@@ -1230,6 +1230,14 @@ impl VitaState {
     /// Resume an interrupted event wait (see [`Self::cb_wait_resume`]).
     fn cb_resume_event(&mut self, owner: i32, w: EvfWaiter, resume: &CbWaitResume) -> bool {
         if !self.sync.evf_exists(w.uid) {
+            if w.out_addr != 0 {
+                self.pending_stat_writes
+                    .push((w.out_addr, sync::event_delete_result(&w)));
+            }
+            if w.user_data_addr != 0 {
+                self.pending_stat_writes.push((w.user_data_addr, 0));
+                self.pending_stat_writes.push((w.user_data_addr + 4, 0));
+            }
             self.cb_write_remaining(w.timeout_addr, resume.deadline);
             self.pending_resume_codes
                 .push((owner, SCE_KERNEL_ERROR_WAIT_DELETE));

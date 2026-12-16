@@ -1033,7 +1033,7 @@ mod zero_timeout_tests {
         with(|ctx, st| {
             let id = st.create_event_flag(0);
             st.set_current(2);
-            st.evf_block(id, 1, 0, 0, 0, 0, false);
+            st.evf_block(id, 1, 0, 0x1100, 0, 0, false);
             st.set_current(1);
             assert!(st.delete_event_flag(id));
             assert_eq!(st.take_wakes(), vec![2]);
@@ -1041,6 +1041,7 @@ mod zero_timeout_tests {
                 st.take_resume_code(2),
                 Some(crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE)
             );
+            assert!(st.take_stat_writes().contains(&(0x1100, 0)), "delete zeroes outBits");
             assert!(!st.evf_exists(id));
             assert!(!st.delete_event_flag(id));
             let _ = ctx;
@@ -2034,6 +2035,7 @@ mod timer_info_tests {
         assert!(st.timer_delete(timer as i32));
         assert_eq!(st.take_wakes(), vec![4]);
         assert_eq!(st.take_resume_code(4), Some(0x8002_8006));
+        assert!(st.take_stat_writes().contains(&(INFO, 0x10)), "delete result is EVENT_ERROR");
         let (_, regs) = call(
             &mut bytes,
             &mut st,
@@ -2614,34 +2616,76 @@ mod simple_event_poll_tests {
         });
     }
 
-    /// Deleting an event with parked waiters releases them all (auto-reset
-    /// included) with WAIT_DELETE, instead of parking them for good.
+    /// Deleting an event releases its parked waiters (auto-reset included)
+    /// instead of parking them for good.
     #[test]
     fn delete_simple_event_releases_waiters() {
         with(|ctx, st| {
             let uid = st.create_simple_event(VitaState::SIMPLE_EVENT_AUTO_RESET, 0);
             let mode = st.simple_event_mode(uid).unwrap();
-            for thid in [2, 3] {
+            for (thid, out, data) in [(2, 0x1100, 0x1200), (3, 0x1110, 0x1210)] {
                 st.set_current(thid);
-                st.simple_event_block(uid, 0x1, mode, 0, 0, 0, 0, false);
+                st.simple_event_block(uid, 0x1, mode, out, data, 0, 0, false);
             }
             // A zero wait pattern no set can satisfy is released too.
             st.set_current(4);
-            st.simple_event_block(uid, 0, mode, 0, 0, 0, 0, false);
+            st.simple_event_block(uid, 0, mode, 0x1120, 0x1220, 0, 0, false);
+            // A waiter for the delete system bit is satisfied by the delete.
+            st.set_current(5);
+            st.simple_event_block(uid, 0x8, mode, 0x1130, 0x1230, 0, 0, false);
+            // Auto-reset: the first delete waiter consumes the bit, so a
+            // second one is released with WAIT_DELETE like the rest.
+            st.set_current(6);
+            st.simple_event_block(uid, 0x8, mode, 0x1140, 0x1240, 0, 0, false);
+            st.set_simple_event_data(uid, 0x1122_3344_5566_7788);
             st.set_current(1);
             ctx.regs[0] = uid as u32;
             delete_simple_event(ctx, st);
             assert_eq!(ctx.regs[0], 0);
             let mut woke = st.take_wakes();
             woke.sort_unstable();
-            assert_eq!(woke, vec![2, 3, 4]);
-            for thid in [2, 3, 4] {
+            assert_eq!(woke, vec![2, 3, 4, 5, 6]);
+            let writes = st.take_stat_writes();
+            for (out, data) in [(0x1100, 0x1200), (0x1110, 0x1210), (0x1120, 0x1220), (0x1140, 0x1240)] {
+                assert!(writes.contains(&(out, 0x10)), "delete result is EVENT_ERROR");
+                assert!(writes.contains(&(data, 0)) && writes.contains(&(data + 4, 0)));
+            }
+            assert!(writes.contains(&(0x1130, 0x8)), "delete bit reported");
+            assert!(
+                writes.contains(&(0x1230, 1)) && writes.contains(&(0x1234, 1)),
+                "delete notification data is deleter thread and process, not stale data"
+            );
+            assert_eq!(st.take_resume_code(5), None, "delete bit wait succeeds");
+            for thid in [2, 3, 4, 6] {
                 assert_eq!(
                     st.take_resume_code(thid),
                     Some(crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE)
                 );
             }
             assert_eq!(poll(ctx, st, uid, 0x1), SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+        });
+    }
+
+    /// Closing a timer's last reference deletes it for its waiters, with
+    /// the same EVENT_ERROR result as an explicit delete.
+    #[test]
+    fn close_timer_last_reference_reports_event_error() {
+        with(|ctx, st| {
+            let timer = st.create_timer("t", 0);
+            let mode = st.timer_event_mode(timer).unwrap();
+            st.set_current(2);
+            st.simple_event_block(timer, 0x8000, mode, 0x1100, 0x1200, 0, 0, false);
+            st.set_current(1);
+            assert!(st.close_timer(timer));
+            assert_eq!(st.take_wakes(), vec![2]);
+            assert_eq!(
+                st.take_resume_code(2),
+                Some(crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE)
+            );
+            let writes = st.take_stat_writes();
+            assert!(writes.contains(&(0x1100, 0x10)), "delete result is EVENT_ERROR");
+            assert!(writes.contains(&(0x1200, 0)) && writes.contains(&(0x1204, 0)));
+            let _ = ctx;
         });
     }
 }
@@ -3439,6 +3483,52 @@ mod timer_callback_tests {
         st.set_thread_exit(spawns[0].thid, 0);
         assert_eq!(st.take_wakes(), vec![1]);
         assert_eq!(st.take_resume_code(1), Some(0x8002_8006));
+        assert!(st.take_stat_writes().contains(&(0x1100, 0)), "delete zeroes outBits");
+    }
+
+    #[test]
+    fn wait_event_cb_delete_during_delivery_reports_event_error() {
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x4000];
+        let ev = st.create_simple_event(0, 0);
+        let cb = st.kcb_create("cb".into(), 0x3000, 0);
+        assert!(st.kcb_notify(cb, 3));
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            0xA049_0795,
+            [ev as u32, 0x1, 0x1100, 0x1200, 0],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        let spawns = st.take_spawns();
+        assert_eq!(spawns.len(), 1);
+        assert!(st.delete_simple_event_releasing_waiters(ev));
+        st.set_thread_exit(spawns[0].thid, 0);
+        assert_eq!(st.take_wakes(), vec![1]);
+        assert_eq!(st.take_resume_code(1), Some(0x8002_8006));
+        let writes = st.take_stat_writes();
+        assert!(writes.contains(&(0x1100, 0x10)), "delete result is EVENT_ERROR");
+        assert!(writes.contains(&(0x1200, 0)) && writes.contains(&(0x1204, 0)));
+
+        // A delete-bit waiter off-queue during delivery misses the delete
+        // notification and ends with WAIT_DELETE on resumption.
+        let mut st = state();
+        let ev = st.create_simple_event(0, 0);
+        let cb = st.kcb_create("cb".into(), 0x3000, 0);
+        assert!(st.kcb_notify(cb, 3));
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            0xA049_0795,
+            [ev as u32, 0x8, 0x1100, 0x1200, 0],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        let spawns = st.take_spawns();
+        assert!(st.delete_simple_event_releasing_waiters(ev));
+        st.set_thread_exit(spawns[0].thid, 0);
+        assert_eq!(st.take_wakes(), vec![1]);
+        assert_eq!(st.take_resume_code(1), Some(0x8002_8006));
+        assert!(st.take_stat_writes().contains(&(0x1100, 0x10)));
     }
 
     #[test]

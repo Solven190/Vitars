@@ -421,34 +421,23 @@ impl VitaState {
         })
     }
 
-    /// Delete simple event `uid`, releasing every thread parked on it with
-    /// `SCE_KERNEL_ERROR_WAIT_DELETE`: the object it waited on is gone and
-    /// nothing else would ever release it. False if `uid` is not a simple event.
+    /// Delete simple event `uid`, releasing every thread parked on it: the
+    /// object it waited on is gone and nothing else would ever release it.
+    /// False if `uid` is not a simple event.
     ///
-    /// The waiters are released through the ordinary set-and-wake path (all
-    /// bits set, repeated because an auto-reset event clears the matched bits
-    /// for each waiter it releases), and each woken thread's resume code is then
-    /// corrected to WAIT_DELETE. A waiter asking for no bits at all can never
-    /// be satisfied by a set; the loop is bounded by the waiter count so such
-    /// a waiter cannot spin it, and any waiter still parked afterwards is
-    /// taken off the list and woken directly with the same code.
+    /// Deletion is itself an event: a waiter naming the delete system bit
+    /// is satisfied by it through the ordinary set-and-wake path, and every
+    /// waiter still parked afterwards is released with WAIT_DELETE and the
+    /// `SCE_KERNEL_EVENT_ERROR` result.
     pub fn delete_simple_event_releasing_waiters(&mut self, uid: i32) -> bool {
         if self.simple_event_mode(uid).is_none() {
             return false;
         }
         if self.is_preemptive() {
-            let waiters = self.event_flag_info(uid).map_or(0, |info| info.3);
-            for _ in 0..waiters {
-                let before = self.pending_wakes.len();
-                self.event_set_wake(uid, u32::MAX);
-                if self.pending_wakes.len() == before {
-                    break;
-                }
-                for &thid in &self.pending_wakes[before..] {
-                    self.pending_resume_codes
-                        .push((thid, SCE_KERNEL_ERROR_WAIT_DELETE));
-                }
-            }
+            // The delete notification carries the deleting thread and the
+            // process as its user data, like the create notification.
+            self.set_simple_event_data(uid, ((self.current as u32 as u64) << 32) | 1);
+            self.event_set_wake(uid, sync::SCE_KERNEL_EVENT_DELETE);
             let mut cx = sched!(self);
             self.sync
                 .release_evf_waiters(&mut cx, uid, SCE_KERNEL_ERROR_WAIT_DELETE);

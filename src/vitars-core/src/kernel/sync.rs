@@ -29,6 +29,11 @@ const SCE_KERNEL_ERROR_WAIT_DELETE_LW_COND: u32 = 0x8002_81C3;
 /// cancelled by its object's cancel call.
 pub(super) const SCE_KERNEL_ERROR_WAIT_CANCEL: u32 = 0x8002_8007;
 
+/// Simple-event system bits: deletion is itself an event a wait can name,
+/// and a wait ended by deletion reports the error bit as its result.
+pub(super) const SCE_KERNEL_EVENT_DELETE: u32 = 0x0000_0008;
+const SCE_KERNEL_EVENT_ERROR: u32 = 0x0000_0010;
+
 /// `SCE_KERNEL_ERROR_ILLEGAL_COUNT`: a lock depth a non-recursive mutex cannot hold.
 const SCE_KERNEL_ERROR_ILLEGAL_COUNT: u32 = 0x8002_000F;
 
@@ -368,6 +373,27 @@ fn write_event_remaining(cx: &mut Sched, w: &EvfWaiter) {
     {
         let remaining = u32::try_from(deadline.saturating_sub(cx.now)).unwrap_or(u32::MAX);
         cx.stat_write(w.timeout_addr, remaining);
+    }
+}
+
+/// The result a waiter released by deletion reports: an event wait gets
+/// `SCE_KERNEL_EVENT_ERROR`, an event-flag wait gets a zeroed `outBits`.
+pub(super) fn event_delete_result(w: &EvfWaiter) -> u32 {
+    if w.event_wait {
+        SCE_KERNEL_EVENT_ERROR
+    } else {
+        0
+    }
+}
+
+/// Queue a deleted wait's result (and zeroed user data) for its wake.
+fn write_event_delete_result(cx: &mut Sched, w: &EvfWaiter) {
+    if w.out_addr != 0 {
+        cx.stat_write(w.out_addr, event_delete_result(w));
+    }
+    if w.user_data_addr != 0 {
+        cx.stat_write(w.user_data_addr, 0);
+        cx.stat_write(w.user_data_addr + 4, 0);
     }
 }
 
@@ -2182,6 +2208,9 @@ impl SyncObjects {
     pub(super) fn release_evf_waiters(&mut self, cx: &mut Sched, uid: i32, code: u32) -> usize {
         let waiters = self.take_evf_waiters(uid);
         for w in &waiters {
+            if code == SCE_KERNEL_ERROR_WAIT_DELETE {
+                write_event_delete_result(cx, w);
+            }
             write_event_remaining(cx, w);
             wake!(cx, w.thid);
             cx.resume_code(w.thid, code);
@@ -2273,6 +2302,7 @@ impl SyncObjects {
         self.event_flag_params.remove(&uid);
         self.simple_events.remove(&uid);
         for w in self.take_evf_waiters(uid) {
+            write_event_delete_result(cx, &w);
             write_event_remaining(cx, &w);
             wake!(cx, w.thid);
             cx.resume_code(w.thid, SCE_KERNEL_ERROR_WAIT_DELETE);
