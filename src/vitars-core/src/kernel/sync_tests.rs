@@ -367,6 +367,122 @@ mod zero_timeout_tests {
         });
     }
 
+    /// A simple event shares the pattern storage but is its own UID kind:
+    /// every event-flag entry point refuses it (as cancel and close already
+    /// did), leaving it live and untouched for its own family. The reverse
+    /// already held and is pinned here too. One hostcall per `with`.
+    #[test]
+    fn event_flag_apis_refuse_a_simple_event_uid() {
+        with(|ctx, st| {
+            let id = st.create_simple_event(0, 0b0010);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0b0100;
+            set_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+            assert_eq!(st.event_pattern(id), 0b0010, "pattern untouched");
+        });
+        with(|ctx, st| {
+            let id = st.create_simple_event(0, 0b0010);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0;
+            clear_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+            assert_eq!(st.event_pattern(id), 0b0010, "pattern untouched");
+        });
+        for preemptive in [true, false] {
+            with(|ctx, st| {
+                st.set_preemptive(preemptive);
+                let id = st.create_simple_event(0, 0b0010);
+                ctx.write_u32(OUT_PTR, 0xdead_beef);
+                ctx.regs[0] = id as u32;
+                ctx.regs[1] = 0b0010;
+                ctx.regs[2] = 0;
+                ctx.regs[3] = OUT_PTR;
+                poll_event_flag(ctx, st);
+                assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+                assert_eq!(ctx.read_u32(OUT_PTR), 0xdead_beef, "no pattern written");
+            });
+            with(|ctx, st| {
+                st.set_preemptive(preemptive);
+                let id = st.create_simple_event(0, 0b0010);
+                ctx.write_u32(OUT_PTR, 0xdead_beef);
+                ctx.regs[0] = id as u32;
+                ctx.regs[1] = 0b0010;
+                ctx.regs[2] = 0;
+                ctx.regs[3] = OUT_PTR;
+                assert!(matches!(
+                    wait_event_flag(ctx, st, false),
+                    SvcOutcome::Continue
+                ));
+                assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+                assert_eq!(ctx.read_u32(OUT_PTR), 0xdead_beef, "no pattern written");
+            });
+        }
+        // A timer is refused too, creator and opened UID alike, in both
+        // models; the opened UID has no pattern record of its own.
+        for preemptive in [true, false] {
+            with(|ctx, st| {
+                st.set_preemptive(preemptive);
+                let timer = st.create_timer("t", 0x80);
+                let alias = st.open_timer("t").expect("an openable timer");
+                for id in [timer, alias] {
+                    ctx.write_u32(OUT_PTR, 0xdead_beef);
+                    ctx.regs[0] = id as u32;
+                    ctx.regs[1] = 0b0010;
+                    ctx.regs[2] = 0;
+                    ctx.regs[3] = OUT_PTR;
+                    assert!(matches!(
+                        wait_event_flag(ctx, st, false),
+                        SvcOutcome::Continue
+                    ));
+                    assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+                    assert_eq!(ctx.read_u32(OUT_PTR), 0xdead_beef, "no pattern written");
+                }
+            });
+        }
+        with(|ctx, st| {
+            let id = st.create_simple_event(0, 0b0010);
+            ctx.write_u32(OUT_PTR, 0x38);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = OUT_PTR;
+            assert!(matches!(get_event_flag_info(ctx, st), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+        });
+        with(|_ctx, st| {
+            let id = st.create_simple_event(0, 0b0010);
+            assert!(!st.delete_event_flag(id), "delete refuses the wrong kind");
+            assert!(st.simple_event_mode(id).is_some(), "still live");
+            assert_eq!(st.event_pattern(id), 0b0010, "pattern untouched");
+            assert!(st.delete_simple_event_releasing_waiters(id));
+        });
+        // Open-by-name does not cross kinds either: a named simple event is
+        // not an openable event flag.
+        with(|_ctx, st| {
+            let id = st.create_simple_event(0, 0);
+            st.name_event_flag(id, "shared");
+            assert_eq!(st.open_event_flag("shared"), None);
+            assert!(st.simple_event_mode(id).is_some(), "still live");
+        });
+        // Reverse: an event flag is refused by the simple-event family.
+        with(|ctx, st| {
+            let id = st.create_event_flag(0b0010);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0b0010;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = 0;
+            set_event(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+            assert_eq!(st.event_pattern(id), 0b0010, "pattern untouched");
+        });
+        with(|ctx, st| {
+            let id = st.create_event_flag(0b0010);
+            ctx.regs[0] = id as u32;
+            delete_simple_event(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+            assert!(st.evf_exists(id), "still live");
+        });
+    }
+
     /// Cancelling an event flag releases its parked waiters with WAIT_CANCEL
     /// and sets the pattern; refusals write nothing.
     #[test]
@@ -1094,7 +1210,10 @@ mod zero_timeout_tests {
                 st.take_resume_code(2),
                 Some(crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE)
             );
-            assert!(st.take_stat_writes().contains(&(0x1100, 0b1110)), "delete reports current pattern");
+            assert!(
+                st.take_stat_writes().contains(&(0x1100, 0b1110)),
+                "delete reports current pattern"
+            );
             assert!(!st.evf_exists(id));
             assert!(!st.delete_event_flag(id));
             let _ = ctx;
@@ -1122,62 +1241,63 @@ mod zero_timeout_tests {
             assert_eq!(st.take_resume_code(2), Some(0x8002_81A4));
             assert_eq!(st.take_resume_code(2), None, "no stale second code");
         });
-        // Closing the only UID is the last close: the object dies.
+        // Deleting the only UID destroys the object.
         with(|ctx, st| {
             let id = st.create_mutex(ctx, "m", 0, 0);
             ctx.regs[0] = id as u32;
-            close_mutex(ctx, st);
+            delete_mutex(ctx, st);
             assert_eq!(ctx.regs[0], 0);
             assert!(
                 !st.mutex_exists(id),
-                "the last close destroys the object"
+                "deleting the last UID destroys the object"
             );
         });
     }
 
-    /// Closing a live object's only UID destroys it; closing an id
+    /// Closing a creating UID is refused; closing an id
     /// that names no object of the family - never created or already deleted - is
     /// refused with that family's unknown-id error. One hostcall per fresh context,
     /// as dispatch builds one: the marshalling cursor is per-call state.
     #[test]
     fn closing_an_unknown_sync_object_is_refused() {
-        // Live objects close cleanly; their only UID closed, they die.
+        // A creating UID is not closable: close refuses it as unknown and
+        // the object stays live.
         with(|ctx, st| {
             let id = st.create_sema("s", 0, 0, 1);
             ctx.regs[0] = id as u32;
             close_sema(ctx, st);
-            assert_eq!(ctx.regs[0], 0);
-            assert!(!st.sema_exists(id));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
+            assert!(st.sema_exists(id));
         });
         with(|ctx, st| {
             let id = st.create_event_flag(0);
             ctx.regs[0] = id as u32;
             close_event_flag(ctx, st);
-            assert_eq!(ctx.regs[0], 0);
-            assert!(!st.evf_exists(id));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+            assert!(st.evf_exists(id));
         });
         with(|ctx, st| {
             let mutex = st.create_mutex(ctx, "m", 0, 0);
             let id = st.create_cond("", 0, mutex);
             ctx.regs[0] = id as u32;
             close_cond(ctx, st);
-            assert_eq!(ctx.regs[0], 0);
-            assert!(!st.cond_exists(id));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
+            assert!(st.cond_exists(id));
         });
         with(|ctx, st| {
             let id = st.create_rwlock("r", 0);
             ctx.regs[0] = id as u32;
             close_rwlock(ctx, st);
-            assert_eq!(ctx.regs[0], 0);
-            assert!(st.rwlock_info(id).is_none());
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
+            assert!(st.rwlock_info(id).is_some());
         });
         with(|ctx, st| {
-            // A timer's only uid closed is its last reference: it dies.
+            // A timer's creating uid is not closable either.
             let id = st.create_timer("t", 0);
             ctx.regs[0] = id as u32;
             close_timer(ctx, st);
-            assert_eq!(ctx.regs[0], 0);
-            assert!(st.timer_time_us(id).is_none());
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID);
+            assert!(st.timer_time_us(id).is_some());
         });
         // Unknown ids are refused per family.
         with(|ctx, st| {
@@ -2117,7 +2237,10 @@ mod timer_info_tests {
         assert!(st.timer_delete(timer as i32));
         assert_eq!(st.take_wakes(), vec![4]);
         assert_eq!(st.take_resume_code(4), Some(0x8002_8006));
-        assert!(st.take_stat_writes().contains(&(INFO, 0x10)), "delete result is EVENT_ERROR");
+        assert!(
+            st.take_stat_writes().contains(&(INFO, 0x10)),
+            "delete result is EVENT_ERROR"
+        );
         let (_, regs) = call(
             &mut bytes,
             &mut st,
@@ -2533,7 +2656,11 @@ mod simple_event_poll_tests {
             ctx.write_u32(DATA, 0xdead_beef);
             assert_eq!(poll(ctx, st, uid, 0x1), SCE_KERNEL_ERROR_EVF_COND);
             assert_eq!(ctx.read_u32(OUT), 0, "zero result on a failed poll");
-            assert_eq!(ctx.read_u32(DATA), 0xdead_beef, "no user data on a failed poll");
+            assert_eq!(
+                ctx.read_u32(DATA),
+                0xdead_beef,
+                "no user data on a failed poll"
+            );
 
             st.set_simple_event_data(uid, 0x1122_3344_5566_7788);
             st.event_set(uid, 0x3);
@@ -2558,7 +2685,11 @@ mod simple_event_poll_tests {
             assert_eq!(ctx.read_u32(DATA), 0xdead_beef, "timer user data untouched");
             ctx.write_u32(OUT, 0xdead_beef);
             assert_eq!(poll(ctx, st, 0x7777, 0x1), SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
-            assert_eq!(ctx.read_u32(OUT), 0xdead_beef, "unknown poll writes nothing");
+            assert_eq!(
+                ctx.read_u32(OUT),
+                0xdead_beef,
+                "unknown poll writes nothing"
+            );
         });
     }
 
@@ -2633,7 +2764,9 @@ mod simple_event_poll_tests {
             assert!(writes.contains(&(OUT, 0)), "expiry result pattern is zero");
             assert!(writes.contains(&(TIMEOUT, 0)), "expired timeout reads 0");
             assert!(
-                writes.iter().all(|&(addr, _)| addr != DATA && addr != DATA + 4),
+                writes
+                    .iter()
+                    .all(|&(addr, _)| addr != DATA && addr != DATA + 4),
                 "expiry leaves user data untouched"
             );
             assert_eq!(st.take_resume_code(1), Some(SCE_KERNEL_ERROR_WAIT_TIMEOUT));
@@ -2751,8 +2884,16 @@ mod simple_event_poll_tests {
             woke.sort_unstable();
             assert_eq!(woke, vec![2, 3, 4, 5, 6]);
             let writes = st.take_stat_writes();
-            for (out, data) in [(0x1100, 0x1200), (0x1110, 0x1210), (0x1120, 0x1220), (0x1140, 0x1240)] {
-                assert!(writes.contains(&(out, 0x10)), "delete result is EVENT_ERROR");
+            for (out, data) in [
+                (0x1100, 0x1200),
+                (0x1110, 0x1210),
+                (0x1120, 0x1220),
+                (0x1140, 0x1240),
+            ] {
+                assert!(
+                    writes.contains(&(out, 0x10)),
+                    "delete result is EVENT_ERROR"
+                );
                 assert!(writes.contains(&(data, 0)) && writes.contains(&(data + 4, 0)));
             }
             assert!(writes.contains(&(0x1130, 0x8)), "delete bit reported");
@@ -2776,19 +2917,25 @@ mod simple_event_poll_tests {
     #[test]
     fn close_timer_last_reference_reports_event_error() {
         with(|ctx, st| {
-            let timer = st.create_timer("t", 0);
+            let timer = st.create_timer("t", 0x80);
+            let alias = st.open_timer("t").expect("an openable timer");
             let mode = st.timer_event_mode(timer).unwrap();
             st.set_current(2);
             st.simple_event_block(timer, 0x8000, mode, 0x1100, 0x1200, 0, 0, false);
             st.set_current(1);
-            assert!(st.close_timer(timer));
+            assert!(st.timer_delete(timer));
+            assert!(st.take_wakes().is_empty(), "opened UID keeps it live");
+            assert!(st.close_timer(alias));
             assert_eq!(st.take_wakes(), vec![2]);
             assert_eq!(
                 st.take_resume_code(2),
                 Some(crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE)
             );
             let writes = st.take_stat_writes();
-            assert!(writes.contains(&(0x1100, 0x10)), "delete result is EVENT_ERROR");
+            assert!(
+                writes.contains(&(0x1100, 0x10)),
+                "delete result is EVENT_ERROR"
+            );
             assert!(writes.contains(&(0x1200, 0)) && writes.contains(&(0x1204, 0)));
             let _ = ctx;
         });
@@ -2889,6 +3036,55 @@ mod open_sync_tests {
             assert!(st.delete_cond(&mut ctx, cond));
             assert!(st.delete_mutex(&mut ctx, mutex));
         }
+        // Deleting each creator leaves its opened UID live and the name
+        // still resolving to the object; closing the opened UIDs ends them.
+        assert_eq!(st.sema_by_name("shared"), Some(sema));
+        assert!(st.sema_exists(sema_alias));
+        assert_eq!(
+            call(
+                &mut bytes,
+                &mut st,
+                close_sema,
+                [sema_alias as u32, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut bytes,
+                &mut st,
+                close_rwlock,
+                [rwlock_alias as u32, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut bytes,
+                &mut st,
+                close_event_flag,
+                [evf_alias as u32, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut bytes,
+                &mut st,
+                close_cond,
+                [cond_alias as u32, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut bytes,
+                &mut st,
+                close_mutex,
+                [mutex_alias as u32, 0, 0, 0]
+            ),
+            0
+        );
         assert_eq!(st.sema_by_name("shared"), None);
         assert_eq!(st.mutex_by_name("shared"), None);
         assert_eq!(st.cond_by_name("shared"), None);
@@ -2913,14 +3109,14 @@ mod open_sync_tests {
         assert!(st.sema_exists(alias));
         st.sema_signal_wake(alias, 1);
         assert!(st.sema_try_acquire(sema, 1), "both UIDs share one count");
-        // Closing the creator's UID leaves the alias live and the closed UID unknown.
-        assert_eq!(call(&mut bytes, &mut st, close_sema, [sema as u32, 0, 0, 0]), 0);
+        // Deleting the creator's UID leaves the alias live and the deleted UID unknown.
+        assert!(st.delete_sema(sema));
         assert!(!st.sema_exists(sema));
         assert!(st.sema_exists(alias));
         assert_eq!(
             call(&mut bytes, &mut st, close_sema, [sema as u32, 0, 0, 0]),
             SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID,
-            "double close is refused"
+            "close of a deleted creator is refused"
         );
         // A wrong-family close neither succeeds nor consumes the reference.
         assert_eq!(
@@ -2929,7 +3125,10 @@ mod open_sync_tests {
         );
         assert!(st.sema_exists(alias));
         // The last close destroys the object.
-        assert_eq!(call(&mut bytes, &mut st, close_sema, [alias as u32, 0, 0, 0]), 0);
+        assert_eq!(
+            call(&mut bytes, &mut st, close_sema, [alias as u32, 0, 0, 0]),
+            0
+        );
         assert!(!st.sema_exists(alias));
         assert_eq!(st.sema_by_name("shared"), None);
 
@@ -2942,10 +3141,15 @@ mod open_sync_tests {
         st.set_current(2);
         st.evf_block(evf_alias, 0x1, 0, 0x1100, 0, 0, false);
         st.set_current(1);
-        assert_eq!(call(&mut bytes, &mut st, close_event_flag, [evf as u32, 0, 0, 0]), 0);
+        assert!(st.delete_event_flag(evf));
         assert!(st.take_wakes().is_empty(), "alias still holds the flag");
         assert_eq!(
-            call(&mut bytes, &mut st, close_event_flag, [evf_alias as u32, 0, 0, 0]),
+            call(
+                &mut bytes,
+                &mut st,
+                close_event_flag,
+                [evf_alias as u32, 0, 0, 0]
+            ),
             0
         );
         assert_eq!(st.take_wakes(), vec![2]);
@@ -2969,19 +3173,35 @@ mod open_sync_tests {
         assert_eq!(st.cond_info(cond).expect("a live cond").2, mutex);
         let cond_alias = call(&mut bytes, &mut st, open_cond, [NAME, 0, 0, 0]) as i32;
         assert_ne!(cond_alias, cond);
-        assert_eq!(call(&mut bytes, &mut st, close_cond, [cond as u32, 0, 0, 0]), 0);
+        assert_eq!(
+            call(&mut bytes, &mut st, delete_cond, [cond as u32, 0, 0, 0]),
+            0
+        );
         assert!(!st.cond_exists(cond));
         assert!(st.cond_exists(cond_alias));
         assert_eq!(
-            call(&mut bytes, &mut st, close_cond, [cond_alias as u32, 0, 0, 0]),
+            call(
+                &mut bytes,
+                &mut st,
+                close_cond,
+                [cond_alias as u32, 0, 0, 0]
+            ),
             0
         );
         assert!(!st.cond_exists(cond_alias));
-        assert_eq!(call(&mut bytes, &mut st, close_mutex, [mutex as u32, 0, 0, 0]), 0);
+        assert_eq!(
+            call(&mut bytes, &mut st, delete_mutex, [mutex as u32, 0, 0, 0]),
+            0
+        );
         assert!(!st.mutex_exists(mutex));
         assert!(st.mutex_exists(mutex_alias));
         assert_eq!(
-            call(&mut bytes, &mut st, close_mutex, [mutex_alias as u32, 0, 0, 0]),
+            call(
+                &mut bytes,
+                &mut st,
+                close_mutex,
+                [mutex_alias as u32, 0, 0, 0]
+            ),
             0
         );
         assert!(!st.mutex_exists(mutex_alias));
@@ -2991,45 +3211,108 @@ mod open_sync_tests {
         st.msg_pipe_create(pipe, "shared", OPENABLE, 64);
         let pipe_alias = st.open_msg_pipe("shared").expect("an openable pipe");
         assert_ne!(pipe_alias, pipe);
-        st.msg_pipe_mut(pipe_alias).expect("a live pipe").extend([7u8]);
+        st.msg_pipe_mut(pipe_alias)
+            .expect("a live pipe")
+            .extend([7u8]);
         assert_eq!(st.msg_pipe(pipe).map(|p| p.len()), Some(1));
-        assert!(st.close_msg_pipe(pipe));
+        assert_eq!(st.delete_msg_pipe(pipe), Some(false));
         assert!(st.msg_pipe(pipe).is_none());
         assert!(st.msg_pipe(pipe_alias).is_some());
         assert!(st.close_msg_pipe(pipe_alias));
         assert!(st.msg_pipe(pipe_alias).is_none());
         assert!(!st.close_msg_pipe(pipe_alias));
 
-        // A receiver parked through an alias after the creating UID closed
-        // parks on the pipe itself, and delete through the alias releases it.
+        // A receiver parked through an alias after the creating UID was
+        // deleted parks on the pipe itself, and the last close releases it.
         let pipe = st.new_uid();
         st.msg_pipe_create(pipe, "shared", OPENABLE, 64);
         let pipe_alias = st.open_msg_pipe("shared").expect("an openable pipe");
-        assert!(st.close_msg_pipe(pipe));
+        assert_eq!(st.delete_msg_pipe(pipe), Some(false));
         st.set_current(2);
         st.msgpipe_block(pipe_alias, 0x200, 4, true, 0, None);
         st.set_current(1);
         assert_eq!(
             st.msg_pipe_info(pipe_alias).map(|i| i.4),
             Some(1),
-            "the receiver is parked on the pipe, not on a closed UID"
+            "the receiver is parked on the pipe, not on a deleted UID"
         );
-        let canonical = st.sync_canonical(pipe_alias);
-        assert!(st.msg_pipe_remove(pipe_alias));
-        assert_eq!(st.msgpipe_release(canonical, 0x8002_8006), 1);
+        assert_eq!(
+            st.delete_msg_pipe(pipe_alias),
+            None,
+            "delete refuses an opened UID"
+        );
+        assert!(st.close_msg_pipe(pipe_alias));
         assert_eq!(st.take_wakes(), vec![2]);
 
-        // Delete through an alias destroys the object for every UID.
+        // Delete through an alias is refused; deleting the creator and
+        // closing the alias ends the lock.
         let rwlock = st.create_rwlock("shared", OPENABLE);
         let rw_alias = call(&mut bytes, &mut st, open_rwlock, [NAME, 0, 0, 0]) as i32;
         assert_ne!(rw_alias, rwlock);
-        assert!(st.delete_rwlock(rw_alias));
+        assert!(!st.delete_rwlock(rw_alias));
+        assert!(st.rwlock_info(rw_alias).is_some());
+        assert!(st.delete_rwlock(rwlock));
         assert!(st.rwlock_info(rwlock).is_none());
-        assert!(st.rwlock_info(rw_alias).is_none());
+        assert!(st.rwlock_info(rw_alias).is_some());
         assert_eq!(
-            call(&mut bytes, &mut st, close_rwlock, [rwlock as u32, 0, 0, 0]),
-            SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID
+            call(
+                &mut bytes,
+                &mut st,
+                close_rwlock,
+                [rw_alias as u32, 0, 0, 0]
+            ),
+            0
         );
+        assert!(st.rwlock_info(rw_alias).is_none());
+    }
+
+    /// Delete ends the creating UID and close ends an opened one; each
+    /// refuses the other kind with the family's unknown-id error and
+    /// consumes nothing. Deleting the creator while an opened UID lives
+    /// leaves the object live for that UID, and its last close destroys it.
+    #[test]
+    fn delete_takes_creator_uid_and_close_takes_opened_uid() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let mut bytes = vec![0u8; 0x4000];
+        bytes[NAME as usize..NAME as usize + 7].copy_from_slice(b"shared\0");
+
+        let sema = st.create_sema("shared", OPENABLE, 0, 2);
+        let alias = call(&mut bytes, &mut st, open_sema, [NAME, 0, 0, 0]) as i32;
+        assert_eq!(
+            call(&mut bytes, &mut st, close_sema, [sema as u32, 0, 0, 0]),
+            SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID,
+            "close refuses the creating UID"
+        );
+        assert!(st.sema_exists(sema), "refusal consumes nothing");
+        assert!(!st.delete_sema(alias), "delete refuses an opened UID");
+        assert!(st.sema_exists(alias), "refusal consumes nothing");
+        assert!(st.delete_sema(sema), "delete ends the creating UID");
+        assert!(!st.sema_exists(sema));
+        assert!(st.sema_exists(alias), "opened UID keeps the object live");
+        assert!(!st.delete_sema(sema), "creator already gone");
+        assert_eq!(
+            call(&mut bytes, &mut st, close_sema, [alias as u32, 0, 0, 0]),
+            0
+        );
+        assert!(!st.sema_exists(alias), "last close destroys it");
+
+        // Timers follow the same kind rule.
+        let timer = st.create_timer("shared", OPENABLE);
+        let timer_alias = st.open_timer("shared").expect("an openable timer");
+        assert!(!st.close_timer(timer), "close refuses the creating UID");
+        assert!(st.timer_exists(timer));
+        assert!(
+            !st.timer_delete(timer_alias),
+            "delete refuses an opened UID"
+        );
+        assert!(st.timer_exists(timer_alias));
+        assert!(st.timer_delete(timer), "delete ends the creating UID");
+        assert!(!st.timer_exists(timer));
+        assert!(st.timer_exists(timer_alias), "opened UID keeps it live");
+        assert!(st.close_timer(timer_alias), "last close destroys it");
+        assert!(!st.timer_exists(timer_alias));
     }
 
     #[test]
@@ -3549,15 +3832,15 @@ mod open_sync_tests {
             Some(OPENABLE | OPENED)
         );
 
-        // Closing the creating UID makes its info unknown while the
+        // Deleting the creating UID makes its info unknown while the
         // opened UID still reports, opened bit included.
-        assert!(st.close_sema(sema));
+        assert!(st.delete_sema(sema));
         assert!(st.sema_info(sema).is_none());
         assert_eq!(
             st.sema_info(sema_alias).map(|i| i.1),
             Some(OPENABLE | OPENED)
         );
-        assert!(st.close_timer(timer));
+        assert!(st.timer_delete(timer));
         assert!(st.timer_info(timer).is_none());
         assert_eq!(
             st.timer_info(timer_alias).map(|i| i.1),
@@ -3618,18 +3901,27 @@ mod timer_callback_tests {
         );
         let (_, r) = call(&mut bytes, &mut st, 0xACE6_0E4A, [alias as u32, 0, 0, 0, 0]);
         assert_eq!(r, 0x8002_8241, "double close is unknown timer");
-        // Delete through a fresh alias ends the timer through every uid.
+        // Delete through an alias is refused; deleting the creator leaves
+        // the alias live, and closing it destroys the timer.
         let (_, alias2) = call(&mut bytes, &mut st, 0xB6E2_86E7, [0x2000, 0, 0, 0, 0]);
         let (_, r) = call(&mut bytes, &mut st, 0xAB1E_42C4, [alias2, 0, 0, 0, 0]);
+        assert_eq!(r, 0x8002_8241, "delete refuses an opened uid");
+        let (_, r) = call(&mut bytes, &mut st, 0xAB1E_42C4, [timer as u32, 0, 0, 0, 0]);
         assert_eq!(r, 0);
         assert_eq!(st.timer_time_us(timer), None);
+        assert!(
+            st.timer_time_us(alias2 as i32).is_some(),
+            "alias keeps it live"
+        );
+        let (_, r) = call(&mut bytes, &mut st, 0xACE6_0E4A, [alias2, 0, 0, 0, 0]);
+        assert_eq!(r, 0);
         assert_eq!(st.timer_time_us(alias2 as i32), None);
         let (_, r) = call(&mut bytes, &mut st, 0xB6E2_86E7, [0x2000, 0, 0, 0, 0]);
-        assert_eq!(r, 0x8002_8241, "deleted timer no longer opens by name");
-        // Closing the last uid destroys the timer.
+        assert_eq!(r, 0x8002_8241, "destroyed timer no longer opens by name");
+        // Deleting the only uid destroys the timer.
         bytes[0x2000..0x2002].copy_from_slice(b"u\0");
         let last = st.create_timer("u", 0);
-        let (_, r) = call(&mut bytes, &mut st, 0xACE6_0E4A, [last as u32, 0, 0, 0, 0]);
+        let (_, r) = call(&mut bytes, &mut st, 0xAB1E_42C4, [last as u32, 0, 0, 0, 0]);
         assert_eq!(r, 0);
         assert_eq!(st.timer_time_us(last), None);
     }
@@ -3862,31 +4154,29 @@ mod timer_callback_tests {
         st.set_thread_exit(spawns[0].thid, 0);
         assert_eq!(st.take_wakes(), vec![1]);
         assert_eq!(st.take_resume_code(1), Some(0x8002_8006));
-        assert!(st.take_stat_writes().contains(&(0x1100, 0b1110)), "delete reports current pattern");
+        assert!(
+            st.take_stat_writes().contains(&(0x1100, 0b1110)),
+            "delete reports current pattern"
+        );
     }
 
     #[test]
-    fn wait_event_flag_cb_simple_delete_reports_current_pattern() {
+    fn wait_event_flag_cb_refuses_a_simple_event_uid() {
         let mut st = state();
         let mut bytes = vec![0u8; 0x4000];
         let ev = st.create_simple_event(0, 0b0010);
         let cb = st.kcb_create("cb".into(), 0x3000, 0);
         assert!(st.kcb_notify(cb, 3));
-        let (out, _) = call(
+        let (out, r0) = call(
             &mut bytes,
             &mut st,
             crate::nid::sync::WAIT_EVENT_FLAG_CB,
             [ev as u32, 0x1, 0, 0x1100, 0],
         );
-        assert!(matches!(out, SvcOutcome::Block));
-        let spawns = st.take_spawns();
-        assert!(st.delete_simple_event_releasing_waiters(ev));
-        st.set_thread_exit(spawns[0].thid, 0);
-        assert_eq!(st.take_resume_code(1), Some(0x8002_8006));
-        assert!(
-            st.take_stat_writes().contains(&(0x1100, 0b1010)),
-            "simple delete reports pattern with delete bit"
-        );
+        assert!(matches!(out, SvcOutcome::Continue));
+        assert_eq!(r0, SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+        assert!(st.take_spawns().is_empty(), "no callback delivery");
+        assert!(st.simple_event_mode(ev).is_some(), "still live");
     }
 
     #[test]
@@ -3961,15 +4251,15 @@ mod timer_callback_tests {
         assert_eq!(st.sema_info(sema).map(|i| i.3), Some(0), "count consumed");
     }
 
-    /// A CB wait through an alias whose creating UID is already closed
+    /// A CB wait through an alias whose creating UID is already deleted
     /// waits on the live object; resumption must not report WAIT_DELETE.
     #[test]
-    fn wait_cb_through_alias_after_creator_close_waits_on_live_object() {
+    fn wait_cb_through_alias_after_creator_delete_waits_on_live_object() {
         let mut st = state();
         let mut bytes = vec![0u8; 0x4000];
         let sema = st.create_sema("s", 0x80, 0, 1);
         let alias = st.open_sema("s").expect("an openable sema");
-        assert!(st.close_sema(sema));
+        assert!(st.delete_sema(sema));
         let cb = st.kcb_create("cb".into(), 0x3000, 0);
         assert!(st.kcb_notify(cb, 3));
         let (out, _) = call(
@@ -3998,7 +4288,7 @@ mod timer_callback_tests {
             assert!(st.mutex_lock(&mut ctx, mutex));
             let cond = st.create_cond("c", 0x80, mutex);
             let cond_alias = st.open_cond("c").expect("an openable cond");
-            assert!(st.close_cond(&mut ctx, cond));
+            assert!(st.delete_cond(&mut ctx, cond));
             (mutex, cond, cond_alias)
         };
         let _ = cond;

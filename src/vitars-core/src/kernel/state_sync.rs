@@ -22,12 +22,22 @@ impl VitaState {
         self.sync.sema_exists(uid)
     }
 
-    /// Destroy semaphore `uid`, releasing its parked waiters with WAIT_DELETE.
-    /// `false` for an unknown uid.
+    /// `sceKernelDeleteSema`: end the creating UID; opened UIDs keep the
+    /// semaphore live, and only the last UID's end destroys it and releases
+    /// its parked waiters with WAIT_DELETE. `false` for an unknown or
+    /// opened uid.
     pub fn delete_sema(&mut self, uid: i32) -> bool {
-        let uid = self.sync.guest_uid(uid);
-        let mut cx = sched!(self);
-        self.sync.delete_sema(&mut cx, uid)
+        if !self.sema_exists(uid) || !self.sync.is_creator_uid(uid) {
+            return false;
+        }
+        let Some((canonical, last)) = self.sync.take_reference(uid) else {
+            return false;
+        };
+        if last {
+            let mut cx = sched!(self);
+            self.sync.delete_sema(&mut cx, canonical);
+        }
+        true
     }
 
     /// The SceUID of the live semaphore created with this name, if any.
@@ -111,10 +121,10 @@ impl VitaState {
         self.open_alias(canonical)
     }
 
-    /// `sceKernelCloseSema`: release this UID; the last close destroys the
-    /// semaphore and releases its waiters. `false` for an unknown UID.
+    /// `sceKernelCloseSema`: end this opened UID; ending the last UID destroys the
+    /// semaphore and releases its waiters. `false` for an unknown or creating UID.
     pub fn close_sema(&mut self, uid: i32) -> bool {
-        if !self.sema_exists(uid) {
+        if !self.sema_exists(uid) || !self.sync.is_opened_uid(uid) {
             return false;
         }
         let Some((canonical, last)) = self.sync.take_reference(uid) else {
@@ -127,10 +137,10 @@ impl VitaState {
         true
     }
 
-    /// `sceKernelCloseMutex`: release this UID; the last close destroys the
-    /// mutex and releases its lockers. `false` for an unknown UID.
+    /// `sceKernelCloseMutex`: end this opened UID; ending the last UID destroys the
+    /// mutex and releases its lockers. `false` for an unknown or creating UID.
     pub fn close_mutex(&mut self, w: &mut dyn GuestWords, uid: i32) -> bool {
-        if !self.mutex_exists(uid) {
+        if !self.mutex_exists(uid) || !self.sync.is_opened_uid(uid) {
             return false;
         }
         let Some((canonical, last)) = self.sync.take_reference(uid) else {
@@ -143,10 +153,10 @@ impl VitaState {
         true
     }
 
-    /// `sceKernelCloseCond`: release this UID; the last close destroys the
-    /// condition variable and releases its waiters. `false` if unknown.
+    /// `sceKernelCloseCond`: end this opened UID; ending the last UID destroys the
+    /// condition variable and releases its waiters. `false` if unknown or creating.
     pub fn close_cond(&mut self, w: &mut dyn GuestWords, uid: i32) -> bool {
-        if !self.cond_exists(uid) {
+        if !self.cond_exists(uid) || !self.sync.is_opened_uid(uid) {
             return false;
         }
         let Some((canonical, last)) = self.sync.take_reference(uid) else {
@@ -159,10 +169,10 @@ impl VitaState {
         true
     }
 
-    /// `sceKernelCloseRWLock`: release this UID; the last close destroys
-    /// the lock and releases its lockers. `false` for an unknown UID.
+    /// `sceKernelCloseRWLock`: end this opened UID; ending the last UID destroys
+    /// the lock and releases its lockers. `false` for an unknown or creating UID.
     pub fn close_rwlock(&mut self, uid: i32) -> bool {
-        if self.rwlock_info(uid).is_none() {
+        if self.rwlock_info(uid).is_none() || !self.sync.is_opened_uid(uid) {
             return false;
         }
         let Some((canonical, last)) = self.sync.take_reference(uid) else {
@@ -175,12 +185,11 @@ impl VitaState {
         true
     }
 
-    /// `sceKernelCloseEventFlag`: release this UID; the last close destroys
+    /// `sceKernelCloseEventFlag`: end this opened UID; ending the last UID destroys
     /// the flag and releases its waiters. A simple event or timer sharing
     /// the storage is its own family and is refused here.
     pub fn close_event_flag(&mut self, uid: i32) -> bool {
-        if !self.evf_exists(uid) || self.simple_event_mode(uid).is_some() || self.timer_exists(uid)
-        {
+        if !self.event_flag_exists(uid) || !self.sync.is_opened_uid(uid) {
             return false;
         }
         let Some((canonical, last)) = self.sync.take_reference(uid) else {
@@ -196,10 +205,10 @@ impl VitaState {
         true
     }
 
-    /// `sceKernelCloseMsgPipe`: release this UID; the last close destroys
-    /// the pipe and releases its receivers. `false` for an unknown UID.
+    /// `sceKernelCloseMsgPipe`: end this opened UID; ending the last UID destroys
+    /// the pipe and releases its receivers. `false` for an unknown or creating UID.
     pub fn close_msg_pipe(&mut self, uid: i32) -> bool {
-        if self.msg_pipe(uid).is_none() {
+        if self.msg_pipe(uid).is_none() || !self.sync.is_opened_uid(uid) {
             return false;
         }
         let Some((canonical, last)) = self.sync.take_reference(uid) else {
@@ -415,12 +424,21 @@ impl VitaState {
         self.sync.mutex_by_name(name)
     }
 
-    /// Destroy mutex `uid`, freeing its table entry and releasing its parked lockers
-    /// with WAIT_DELETE. `false` for an unknown uid.
+    /// `sceKernelDeleteMutex`: end the creating UID; opened UIDs keep the
+    /// mutex live, and only the last UID's end destroys it and releases its
+    /// parked lockers with WAIT_DELETE. `false` for an unknown or opened uid.
     pub fn delete_mutex(&mut self, w: &mut dyn GuestWords, uid: i32) -> bool {
-        let uid = self.sync.guest_uid(uid);
-        let mut cx = sched!(self);
-        self.sync.delete_mutex(&mut cx, w, uid)
+        if !self.mutex_exists(uid) || !self.sync.is_creator_uid(uid) {
+            return false;
+        }
+        let Some((canonical, last)) = self.sync.take_reference(uid) else {
+            return false;
+        };
+        if last {
+            let mut cx = sched!(self);
+            self.sync.delete_mutex(&mut cx, w, canonical);
+        }
+        true
     }
 
     /// `sceKernelCancelMutex`: release the parked lockers with WAIT_CANCEL, then reset
@@ -497,13 +515,22 @@ impl VitaState {
         uid
     }
 
-    /// Destroy reader/writer lock `uid`. Its parked lockers are woken with
-    /// `SCE_KERNEL_ERROR_WAIT_DELETE` - the object they waited on is gone and nothing else
-    /// would ever release them. `false` for an unknown uid.
+    /// `sceKernelDeleteRWLock`: end the creating UID; opened UIDs keep the
+    /// lock live, and only the last UID's end destroys it and wakes its
+    /// parked lockers with `SCE_KERNEL_ERROR_WAIT_DELETE`. `false` for an
+    /// unknown or opened uid.
     pub fn delete_rwlock(&mut self, uid: i32) -> bool {
-        let uid = self.sync.guest_uid(uid);
-        let mut cx = sched!(self);
-        self.sync.delete_rwlock(&mut cx, uid)
+        if self.rwlock_info(uid).is_none() || !self.sync.is_creator_uid(uid) {
+            return false;
+        }
+        let Some((canonical, last)) = self.sync.take_reference(uid) else {
+            return false;
+        };
+        if last {
+            let mut cx = sched!(self);
+            self.sync.delete_rwlock(&mut cx, canonical);
+        }
+        true
     }
 
     /// The live openable reader/writer lock created with this name, if any.
@@ -769,13 +796,22 @@ impl VitaState {
         self.sync.cond_exists(uid)
     }
 
-    /// Destroy condition variable `uid`, releasing its parked waiters with
-    /// WAIT_DELETE_COND without re-acquiring the associated mutex.
-    /// `false` for an unknown uid.
+    /// `sceKernelDeleteCond`: end the creating UID; opened UIDs keep the
+    /// condition variable live, and only the last UID's end destroys it and
+    /// releases its parked waiters with WAIT_DELETE_COND without
+    /// re-acquiring the associated mutex. `false` for an unknown or opened uid.
     pub fn delete_cond(&mut self, w: &mut dyn GuestWords, uid: i32) -> bool {
-        let uid = self.sync.guest_uid(uid);
-        let mut cx = sched!(self);
-        self.sync.delete_cond(&mut cx, w, uid)
+        if !self.cond_exists(uid) || !self.sync.is_creator_uid(uid) {
+            return false;
+        }
+        let Some((canonical, last)) = self.sync.take_reference(uid) else {
+            return false;
+        };
+        if last {
+            let mut cx = sched!(self);
+            self.sync.delete_cond(&mut cx, w, canonical);
+        }
+        true
     }
 
     /// `sceKernelWaitCond`: release the associated mutex (handing it to any waiter)
@@ -916,6 +952,9 @@ impl VitaState {
     /// a uid that names none.
     #[inline]
     pub fn event_flag_info(&self, uid: i32) -> Option<(u32, u32, u32, u32)> {
+        if !self.event_flag_exists(uid) {
+            return None;
+        }
         let canonical = self.sync.guest_uid(uid);
         let (attr, init, current, waiters) = self.sync.event_flag_info(self.info_uid(uid))?;
         let interrupted = self
@@ -946,30 +985,44 @@ impl VitaState {
         self.sync.event_set(uid, bits)
     }
 
-    /// Whether an event flag with this uid exists. The companion of [`Self::sema_exists`],
-    /// and it exists for the same reason: a wait on a uid that names nothing must be an
-    /// ERROR, not a park, and `evf_try_wait` returning `None` cannot tell the two apart.
+    /// Whether the shared pattern record for this uid exists. Simple events
+    /// and timers keep their pattern in the same storage, so this alone does
+    /// not make `uid` an event flag; guest entry points check the kind with
+    /// [`Self::event_flag_exists`].
     #[inline]
     pub fn evf_exists(&self, uid: i32) -> bool {
         let uid = self.sync.guest_uid(uid);
         self.sync.evf_exists(uid)
     }
 
-    /// Destroy event flag `uid`, releasing its parked waiters with WAIT_DELETE.
-    /// `false` for an unknown uid.
+    /// Whether `uid` names an event flag proper. A simple event or timer
+    /// sharing the pattern storage is its own UID kind - each family has its
+    /// own create/delete/open/close - and is refused by event-flag entry
+    /// points, as cancel and close already did.
+    #[inline]
+    pub fn event_flag_exists(&self, uid: i32) -> bool {
+        self.evf_exists(uid) && self.simple_event_mode(uid).is_none() && !self.timer_exists(uid)
+    }
+
+    /// `sceKernelDeleteEventFlag`: end the creating UID; opened UIDs keep
+    /// the flag live, and only the last UID's end destroys it and releases
+    /// its parked waiters with WAIT_DELETE. `false` for an unknown or
+    /// opened uid.
     pub fn delete_event_flag(&mut self, uid: i32) -> bool {
-        let uid = self.sync.guest_uid(uid);
-        // A timer shares the pattern storage but is its own family.
-        if self.timer_exists(uid) {
+        if !self.event_flag_exists(uid) || !self.sync.is_creator_uid(uid) {
             return false;
         }
-        let pattern = self.sync.event_pattern(uid);
-        let mut cx = sched!(self);
-        let deleted = self.sync.delete_event_flag(&mut cx, uid);
-        if deleted {
-            self.stamp_deleted_pattern(uid, pattern);
+        let Some((canonical, last)) = self.sync.take_reference(uid) else {
+            return false;
+        };
+        if last {
+            let pattern = self.sync.event_pattern(canonical);
+            let mut cx = sched!(self);
+            if self.sync.delete_event_flag(&mut cx, canonical) {
+                self.stamp_deleted_pattern(canonical, pattern);
+            }
         }
-        deleted
+        true
     }
 
     /// Capture a deleted flag's pattern for event-flag waits interrupted
@@ -989,13 +1042,10 @@ impl VitaState {
     /// report the set pattern through their `outBits`, and set the pattern.
     /// `None` when `uid` is not an event flag.
     pub fn cancel_event_flag(&mut self, uid: i32, set_pattern: u32) -> Option<i32> {
-        let uid = self.sync.guest_uid(uid);
-        if self.timer_exists(uid)
-            || !self.sync.evf_exists(uid)
-            || self.sync.simple_event_mode(uid).is_some()
-        {
+        if !self.event_flag_exists(uid) {
             return None;
         }
+        let uid = self.sync.guest_uid(uid);
         let mut cx = sched!(self);
         self.sync.cancel_event_flag(&mut cx, uid, set_pattern)
     }
@@ -1505,8 +1555,10 @@ impl VitaState {
     fn cb_resume_event(&mut self, owner: i32, w: EvfWaiter, resume: &CbWaitResume) -> bool {
         if !self.sync.evf_exists(w.uid) {
             if w.out_addr != 0 {
-                self.pending_stat_writes
-                    .push((w.out_addr, sync::event_delete_result(&w, resume.deleted_pattern.unwrap_or(0))));
+                self.pending_stat_writes.push((
+                    w.out_addr,
+                    sync::event_delete_result(&w, resume.deleted_pattern.unwrap_or(0)),
+                ));
             }
             if w.user_data_addr != 0 {
                 self.pending_stat_writes.push((w.user_data_addr, 0));
@@ -1590,6 +1642,21 @@ impl VitaState {
     #[inline]
     pub fn msg_pipe_by_name(&self, name: &str) -> Option<i32> {
         self.sync.msg_pipe_by_name(name)
+    }
+
+    /// `sceKernelDeleteMsgPipe`: end the creating UID; opened UIDs keep the
+    /// pipe live. `Some(true)` when that was the last UID and the pipe was
+    /// destroyed, `Some(false)` when opened UIDs remain, `None` for an
+    /// unknown or opened uid.
+    pub fn delete_msg_pipe(&mut self, uid: i32) -> Option<bool> {
+        if self.msg_pipe(uid).is_none() || !self.sync.is_creator_uid(uid) {
+            return None;
+        }
+        let (canonical, last) = self.sync.take_reference(uid)?;
+        if last {
+            self.sync.msg_pipe_remove(canonical);
+        }
+        Some(last)
     }
 
     /// Destroy message pipe `uid`'s FIFO. Whether it existed.

@@ -1190,10 +1190,7 @@ mod msg_pipe_tests {
 
         let uid = call(&mut st, &mut b, msg_pipe_create, &[0, 0, 0, 0x100]);
         b[0x200..0x204].copy_from_slice(&[1, 2, 3, 4]);
-        assert_eq!(
-            call(&mut st, &mut b, msg_pipe_send, &[uid, 0x200, 4, 0]),
-            0
-        );
+        assert_eq!(call(&mut st, &mut b, msg_pipe_send, &[uid, 0x200, 4, 0]), 0);
         assert_eq!(receive(&mut st, &mut b, uid, true), 0);
         assert_eq!(&b[0x200..0x204], &[1, 2, 3, 4]);
         assert_eq!(call(&mut st, &mut b, msg_pipe_delete, &[uid]), 0);
@@ -1225,12 +1222,17 @@ mod msg_pipe_tests {
         );
 
         let uid = call(&mut st, &mut b, msg_pipe_create, &[0, 0, 0, 0x100]);
-        assert_eq!(call(&mut st, &mut b, msg_pipe_close, &[uid]), 0);
+        assert_eq!(
+            call(&mut st, &mut b, msg_pipe_close, &[uid]),
+            SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID,
+            "close refuses the creating UID"
+        );
+        assert_eq!(call(&mut st, &mut b, msg_pipe_delete, &[uid]), 0);
         b[0x200..0x204].copy_from_slice(&[5, 6, 7, 8]);
         assert_eq!(
             call(&mut st, &mut b, msg_pipe_send, &[uid, 0x200, 4, 0]),
             SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID,
-            "the only UID closed, the pipe is gone"
+            "the only UID deleted, the pipe is gone"
         );
         assert!(st.msg_pipe(uid as i32).is_none());
         assert_eq!(
@@ -1270,10 +1272,22 @@ mod msg_pipe_tests {
         let alias = call(&mut st, &mut b, msg_pipe_open, &[0x300]);
         assert_ne!(alias, uid, "open mints its own UID for the same pipe");
         b[0x200..0x204].copy_from_slice(&[5, 6, 7, 8]);
-        assert_eq!(call(&mut st, &mut b, msg_pipe_send, &[alias, 0x200, 4, 0]), 0);
+        assert_eq!(
+            call(&mut st, &mut b, msg_pipe_send, &[alias, 0x200, 4, 0]),
+            0
+        );
         assert_eq!(st.msg_pipe(uid as i32).unwrap().len(), 4);
 
         assert_eq!(call(&mut st, &mut b, msg_pipe_delete, &[uid]), 0);
+        assert_eq!(
+            call(&mut st, &mut b, msg_pipe_delete, &[alias]),
+            SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID,
+            "delete refuses an opened UID"
+        );
+        let alias2 = call(&mut st, &mut b, msg_pipe_open, &[0x300]);
+        assert_ne!(alias2, alias, "the live pipe still opens by name");
+        assert_eq!(call(&mut st, &mut b, msg_pipe_close, &[alias]), 0);
+        assert_eq!(call(&mut st, &mut b, msg_pipe_close, &[alias2]), 0);
         assert_eq!(
             call(&mut st, &mut b, msg_pipe_open, &[0x300]),
             SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
@@ -2232,9 +2246,9 @@ mod error_history_clear_tests {
 #[cfg(test)]
 mod lsdb_close_tests {
     use super::*;
+    use crate::REG_COUNT;
     use crate::world::DeterministicWorld;
     use crate::{SliceMemory, VFP_ARG_COUNT};
-    use crate::REG_COUNT;
 
     /// `sceLsdbClose`, dispatched by its raw NID: the published wrapper
     /// returns 0, including when the shared AppDB connection is already

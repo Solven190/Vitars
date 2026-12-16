@@ -322,7 +322,7 @@ fn a_kernel_timer_is_a_stopwatch_over_the_given_clock() {
     assert_eq!(t.time_us(7, 1300), Some(105));
     assert!(t.running(7));
     assert_eq!((t.name(7), t.attr(7)), ("frame", 0x10));
-    assert_eq!(t.delete(7), Some(7));
+    assert_eq!(t.delete(7), Some(Some(7)));
     assert_eq!(t.delete(7), None);
     assert_eq!(t.time_us(7, 0), None);
 }

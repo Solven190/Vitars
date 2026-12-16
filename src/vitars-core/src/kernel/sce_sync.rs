@@ -852,7 +852,7 @@ pub(super) fn set_event_flag(ctx: &mut GuestCtx, st: &mut VitaState, id: i32, bi
         lr = format_args!("{:#010x}", ctx.regs[14]).to_string(),
         "evf set"
     );
-    if !st.evf_exists(id) || st.timer_exists(id) {
+    if !st.event_flag_exists(id) {
         SCE_KERNEL_ERROR_UNKNOWN_EVF_ID as i32
     } else {
         if st.is_preemptive() {
@@ -875,11 +875,7 @@ const EVENT_FLAG_INFO_BYTES: u32 = 0x38;
 /// declares a shorter struct is not overrun. An unknown uid is `UNKNOWN_EVF_ID`.
 pub(super) fn get_event_flag_info(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
     let (uid, info) = (ctx.arg(0) as i32, ctx.arg(1));
-    let info_rec = if st.timer_exists(uid) {
-        None
-    } else {
-        st.event_flag_info(uid)
-    };
+    let info_rec = st.event_flag_info(uid);
     let Some((attr, init, current, waiters)) = info_rec else {
         ctx.ret(SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
         return SvcOutcome::Continue;
@@ -907,7 +903,7 @@ pub(super) fn get_event_flag_info(ctx: &mut GuestCtx, st: &mut VitaState) -> Svc
 /// int sceKernelClearEventFlag(SceUID evid, unsigned int bitPattern)
 #[hostcall]
 pub(super) fn clear_event_flag(st: &mut VitaState, id: i32, bits: u32) -> i32 {
-    if !st.evf_exists(id) || st.timer_exists(id) {
+    if !st.event_flag_exists(id) {
         SCE_KERNEL_ERROR_UNKNOWN_EVF_ID as i32
     } else {
         st.event_clear(id, bits);
@@ -972,7 +968,9 @@ pub(super) fn wait_event_flag(
     let timeout_ptr = ctx.arg(4);
     // A wait on an event flag that does not exist is not a wait - see
     // [`SCE_KERNEL_ERROR_UNKNOWN_EVF_ID`], which is where the measurement is.
-    if st.timer_exists(id) || (st.is_preemptive() && !st.evf_exists(id)) {
+    // A wrong-kind uid (simple event, timer) is refused in both models; an
+    // unknown uid keeps the degenerate model's answer.
+    if st.timer_exists(id) || (!st.event_flag_exists(id) && (st.is_preemptive() || st.evf_exists(id))) {
         report_wait_on_unknown_evf(id, bits, mode);
         ctx.ret(SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
         return SvcOutcome::Continue;
@@ -1280,7 +1278,7 @@ fn do_poll_event_flag(
     mode: u32,
     out: u32,
 ) -> i32 {
-    if !st.evf_exists(id) || st.timer_exists(id) {
+    if !st.event_flag_exists(id) {
         return SCE_KERNEL_ERROR_UNKNOWN_EVF_ID as i32;
     }
     if !st.is_preemptive() {
@@ -1506,8 +1504,9 @@ pub(super) fn cancel_rwlock(
 
 // delete / close
 
-/// int sceKernelDeleteMutex(SceUID id): destroy the mutex, releasing parked lockers
-/// with WAIT_DELETE; an unknown id reports itself instead of succeeding.
+/// int sceKernelDeleteMutex(SceUID id): end the creating UID; opened UIDs keep
+/// the mutex live, and the last UID's end releases parked lockers with
+/// WAIT_DELETE. An unknown or opened id reports itself instead of succeeding.
 pub(super) fn delete_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
     let id = ctx.arg(0) as i32;
     let deleted = st.delete_mutex(ctx, id);
@@ -1518,8 +1517,9 @@ pub(super) fn delete_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
     });
 }
 
-/// int sceKernelDeleteSema(SceUID id): destroy the semaphore, releasing parked
-/// waiters with WAIT_DELETE; an unknown id reports itself.
+/// int sceKernelDeleteSema(SceUID id): end the creating UID; the last UID's
+/// end releases parked waiters with WAIT_DELETE. An unknown or opened id
+/// reports itself.
 #[hostcall]
 pub(super) fn delete_sema(st: &mut VitaState, id: i32) -> i32 {
     if st.delete_sema(id) {
@@ -1529,8 +1529,9 @@ pub(super) fn delete_sema(st: &mut VitaState, id: i32) -> i32 {
     }
 }
 
-/// int sceKernelDeleteCond(SceUID id): destroy the condition variable, releasing
-/// parked waiters with WAIT_DELETE_COND (mutex not re-acquired); unknown id reports itself.
+/// int sceKernelDeleteCond(SceUID id): end the creating UID; the last UID's
+/// end releases parked waiters with WAIT_DELETE_COND (mutex not re-acquired).
+/// An unknown or opened id reports itself.
 pub(super) fn delete_cond(ctx: &mut GuestCtx, st: &mut VitaState) {
     let id = ctx.arg(0) as i32;
     let deleted = st.delete_cond(ctx, id);
@@ -1541,8 +1542,9 @@ pub(super) fn delete_cond(ctx: &mut GuestCtx, st: &mut VitaState) {
     });
 }
 
-/// int sceKernelDeleteEventFlag(SceUID id): destroy the flag, releasing parked
-/// waiters with WAIT_DELETE; an unknown id reports itself.
+/// int sceKernelDeleteEventFlag(SceUID id): end the creating UID; the last
+/// UID's end releases parked waiters with WAIT_DELETE. An unknown or opened
+/// id reports itself.
 #[hostcall]
 pub(super) fn delete_event_flag(st: &mut VitaState, id: i32) -> i32 {
     if st.delete_event_flag(id) {
@@ -1552,12 +1554,11 @@ pub(super) fn delete_event_flag(st: &mut VitaState, id: i32) -> i32 {
     }
 }
 
-/// Close releases the one reference this UID is, as opposed to Delete's
-/// destruction of the object through any UID. Each open minted its own UID,
-/// so closing one leaves the others live; the last close destroys the
-/// object and releases its waiters, as the last timer close already did.
-/// An id naming no object of the family, or already closed, is refused
-/// with the family's unknown-id error.
+/// Close ends an opened UID and Delete ends the creating one; each
+/// refuses the other kind. Ending one UID leaves the others live, and
+/// ending the last destroys the object and releases its waiters. An id
+/// naming no object of the family, or already ended, is refused with the
+/// family's unknown-id error.
 fn close_known(exists: bool, unknown: u32) -> i32 {
     if exists { 0 } else { unknown as i32 }
 }

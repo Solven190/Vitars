@@ -58,8 +58,8 @@ impl VitaState {
         self.timers.open(name, alias)
     }
 
-    /// `sceKernelCloseTimer`: release one uid; the last close destroys the
-    /// timer and releases its waiters with WAIT_DELETE.
+    /// `sceKernelCloseTimer`: end one opened uid; ending the last UID destroys
+    /// the timer and releases its waiters with WAIT_DELETE.
     pub fn close_timer(&mut self, uid: i32) -> bool {
         match self.timers.close(uid) {
             Some(Some(canonical)) => {
@@ -101,17 +101,21 @@ impl VitaState {
         self.timers.set_time_us(uid, us, self.virtual_us)
     }
 
-    /// Forget a timer (`sceKernelDeleteTimer`), releasing its waiters with
-    /// WAIT_DELETE. Returns whether it existed.
+    /// `sceKernelDeleteTimer`: end the creating UID; opened UIDs keep the
+    /// timer live, and only the last UID's end destroys it and releases its
+    /// waiters with WAIT_DELETE. `false` for an unknown or opened uid.
     pub fn timer_delete(&mut self, uid: i32) -> bool {
-        let Some(canonical) = self.timers.delete(uid) else {
-            return false;
-        };
-        let mut cx = sched!(self);
-        self.sync
-            .release_evf_waiters(&mut cx, canonical, SCE_KERNEL_ERROR_WAIT_DELETE);
-        self.sync.drop_event_record(canonical);
-        true
+        match self.timers.delete(uid) {
+            Some(Some(canonical)) => {
+                let mut cx = sched!(self);
+                self.sync
+                    .release_evf_waiters(&mut cx, canonical, SCE_KERNEL_ERROR_WAIT_DELETE);
+                self.sync.drop_event_record(canonical);
+                true
+            }
+            Some(None) => true,
+            None => false,
+        }
     }
 
     /// Arm a timer event; see `KernelTimers::set_event`.

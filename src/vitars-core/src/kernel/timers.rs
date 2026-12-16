@@ -17,7 +17,7 @@
 struct TimerRec {
     uid: i32,
     /// Every live uid naming this timer: the creator's plus one per open.
-    /// Closing removes one; the timer dies with the last.
+    /// Delete/close removes one; the timer dies with the last.
     aliases: Vec<i32>,
     /// The name passed to `sceKernelCreateTimer`, which is the key `sceKernelOpenTimer`
     /// resolves - a lookup key, not just a label.
@@ -100,10 +100,14 @@ impl KernelTimers {
         Some(alias)
     }
 
-    /// Close one uid. `Some(Some(creator))` when it was the last and the
-    /// timer was destroyed, `Some(None)` when other uids keep it live.
+    /// Close one opened uid; the creating uid is refused. `Some(Some(creator))`
+    /// when it was the last and the timer was destroyed, `Some(None)` when
+    /// other uids keep it live.
     pub(super) fn close(&mut self, uid: i32) -> Option<Option<i32>> {
-        let idx = self.timers.iter().position(|t| t.aliases.contains(&uid))?;
+        let idx = self
+            .timers
+            .iter()
+            .position(|t| t.uid != uid && t.aliases.contains(&uid))?;
         self.timers[idx].aliases.retain(|&a| a != uid);
         if self.timers[idx].aliases.is_empty() {
             Some(Some(self.timers.remove(idx).uid))
@@ -148,11 +152,20 @@ impl KernelTimers {
         Some(before)
     }
 
-    /// Delete the timer through any alias, ending every uid. Returns the
-    /// creator uid, which keys its event record.
-    pub(super) fn delete(&mut self, uid: i32) -> Option<i32> {
-        let idx = self.timers.iter().position(|t| t.aliases.contains(&uid))?;
-        Some(self.timers.remove(idx).uid)
+    /// Delete the creating uid; an opened uid is refused. Returns
+    /// `Some(Some(creator))` when it was the last uid and the timer was
+    /// destroyed, `Some(None)` when opened uids keep it live.
+    pub(super) fn delete(&mut self, uid: i32) -> Option<Option<i32>> {
+        let idx = self
+            .timers
+            .iter()
+            .position(|t| t.uid == uid && t.aliases.contains(&uid))?;
+        self.timers[idx].aliases.retain(|&a| a != uid);
+        if self.timers[idx].aliases.is_empty() {
+            Some(Some(self.timers.remove(idx).uid))
+        } else {
+            Some(None)
+        }
     }
 
     pub(super) fn name(&self, uid: i32) -> &str {

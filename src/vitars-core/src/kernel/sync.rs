@@ -496,8 +496,8 @@ pub(super) struct SyncObjects {
     /// timers already do; records stay keyed by the creating uid and every
     /// entry point resolves an alias to it.
     uid_aliases: Vec<(i32, i32)>,
-    /// Creating UIDs already closed while opened UIDs keep the object live.
-    /// The closed UID itself is unknown to the guest from then on.
+    /// Creating UIDs already deleted while opened UIDs keep the object live.
+    /// The deleted UID itself is unknown to the guest from then on.
     closed_creating: Vec<i32>,
 }
 
@@ -527,7 +527,7 @@ impl SyncObjects {
     }
 
     /// A guest-supplied uid as the object it names, or -1 when it is a
-    /// creating uid already closed under its opened UIDs.
+    /// creating uid already deleted under its opened UIDs.
     pub(super) fn guest_uid(&self, uid: i32) -> i32 {
         if self.closed_creating.contains(&uid) {
             -1
@@ -546,6 +546,18 @@ impl SyncObjects {
         }
     }
 
+    /// Whether `uid` is an opened UID. Delete ends the creating UID and
+    /// close ends an opened one; each refuses the other kind.
+    pub(super) fn is_opened_uid(&self, uid: i32) -> bool {
+        self.uid_aliases.iter().any(|(alias, _)| *alias == uid)
+    }
+
+    /// Whether `uid` is a creating UID still live: not opened, and not
+    /// already deleted under its opened UIDs.
+    pub(super) fn is_creator_uid(&self, uid: i32) -> bool {
+        !self.is_opened_uid(uid) && !self.closed_creating.contains(&uid)
+    }
+
     /// Record `alias` as an opened UID of the object created as `canonical`.
     pub(super) fn register_alias(&mut self, canonical: i32, alias: i32) {
         self.uid_aliases.push((alias, canonical));
@@ -553,7 +565,7 @@ impl SyncObjects {
 
     /// Release the one reference `uid` is: `(creating uid, was it the last)`.
     /// The caller has already verified `uid` names a live object of its
-    /// family; `None` when this UID was already closed.
+    /// family; `None` when this UID was already ended.
     pub(super) fn take_reference(&mut self, uid: i32) -> Option<(i32, bool)> {
         if let Some(idx) = self.uid_aliases.iter().position(|(alias, _)| *alias == uid) {
             let (_, canonical) = self.uid_aliases.remove(idx);
@@ -611,7 +623,14 @@ impl SyncObjects {
         let uid = self.resolve_uid(uid);
         let s = self.semaphores.iter().find(|s| s.uid == uid)?;
         let waiting = self.sema_waiters.iter().filter(|w| w.uid == uid).count() as i32;
-        Some((s.name.as_str(), s.attr | opened, s.init, s.count, s.max, waiting))
+        Some((
+            s.name.as_str(),
+            s.attr | opened,
+            s.init,
+            s.count,
+            s.max,
+            waiting,
+        ))
     }
 
     pub(super) fn sema_signal_overflows(&self, uid: i32, n: i32) -> Option<bool> {
@@ -710,12 +729,7 @@ impl SyncObjects {
 
     /// Cancel: release every waiter and reset the count. Returns the waiter
     /// count, or `None` for an unknown uid.
-    pub(super) fn sema_cancel(
-        &mut self,
-        cx: &mut Sched,
-        uid: i32,
-        set_count: i32,
-    ) -> Option<i32> {
+    pub(super) fn sema_cancel(&mut self, cx: &mut Sched, uid: i32, set_count: i32) -> Option<i32> {
         let uid = self.resolve_uid(uid);
         let init = self.semaphores.iter().find(|s| s.uid == uid)?.init;
         let (waiters, need): (i32, i32) = self
@@ -860,7 +874,11 @@ impl SyncObjects {
             name: name.to_string(),
             attr,
             init,
-            owner: if in_table { None } else { creator.filter(|_| held > 0) },
+            owner: if in_table {
+                None
+            } else {
+                creator.filter(|_| held > 0)
+            },
             count: if in_table { 0 } else { held },
             waiters: Vec::new(),
         });
