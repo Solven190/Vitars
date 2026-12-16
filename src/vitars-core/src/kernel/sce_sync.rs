@@ -1175,8 +1175,8 @@ pub(super) fn wait_event(ctx: &mut GuestCtx, st: &mut VitaState, callback: bool)
 /// auto-reset clear on a match (through the shared `evf_try_wait`), reporting
 /// the result pattern and user data on success, but
 /// `SCE_KERNEL_ERROR_EVF_COND` instead of parking when the pattern does not
-/// satisfy. On a failed poll neither out-parameter is written, as with
-/// `sceKernelPollEventFlag`.
+/// satisfy. A failed poll reports a zero result pattern and leaves user
+/// data untouched (inferred from the simple-event expiry result).
 pub(super) fn poll_event(ctx: &mut GuestCtx, st: &mut VitaState) {
     let uid = ctx.arg(0) as i32;
     let uid = st.timer_canonical(uid).unwrap_or(uid);
@@ -1202,7 +1202,12 @@ pub(super) fn poll_event(ctx: &mut GuestCtx, st: &mut VitaState) {
             }
             ctx.ret(0);
         }
-        None => ctx.ret(SCE_KERNEL_ERROR_EVF_COND),
+        None => {
+            if out != 0 {
+                ctx.write_u32(out, 0);
+            }
+            ctx.ret(SCE_KERNEL_ERROR_EVF_COND);
+        }
     }
 }
 
@@ -1235,7 +1240,8 @@ const SCE_KERNEL_ERROR_UNKNOWN_EVF_ID: u32 = 0x8002_80E1;
 /// It shares [`VitaState::evf_try_wait`] with the wait, deliberately: the wait mode's
 /// AND/OR semantics and its CLEAR_ALL / CLEAR_PAT side effects are the subtle part, and a
 /// second copy of them here would be a second thing to get wrong. `outBits` receives the
-/// pattern AT MATCH (before the mode's clear), which is what the waiting path delivers too.
+/// pattern AT MATCH (before the mode's clear) on success and the current
+/// pattern on a failed poll.
 ///
 /// In the non-preemptive single-thread model there is nothing that could set the bits
 /// later, so - exactly as [`wait_event_flag`] argues - whatever would have set them has
@@ -1287,9 +1293,9 @@ fn do_poll_event_flag(
             0
         }
         None => {
-            // The out-parameter is deliberately NOT written on a failed poll: there is no
-            // matched pattern to report, and writing the current one would hand a caller
-            // that ignores the return code a pattern that never satisfied its condition.
+            if out != 0 {
+                ctx.write_u32(out, st.event_pattern(id));
+            }
             tracing::trace!(
                 target: "vitars::sema",
                 id, bits, mode, thread = st.current_thread(),

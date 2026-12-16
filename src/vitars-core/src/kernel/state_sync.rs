@@ -732,8 +732,26 @@ impl VitaState {
         if self.timer_exists(uid) {
             return false;
         }
+        let pattern = self.sync.event_pattern(uid);
         let mut cx = sched!(self);
-        self.sync.delete_event_flag(&mut cx, uid)
+        let deleted = self.sync.delete_event_flag(&mut cx, uid);
+        if deleted {
+            self.stamp_deleted_pattern(uid, pattern);
+        }
+        deleted
+    }
+
+    /// Capture a deleted flag's pattern for event-flag waits interrupted
+    /// for callback delivery, which are off the queue at deletion.
+    pub(crate) fn stamp_deleted_pattern(&mut self, uid: i32, pattern: u32) {
+        for resume in &mut self.cb_wait_resumes {
+            if let CbWaitKind::Event(w) = &resume.kind
+                && w.uid == uid
+                && !w.event_wait
+            {
+                resume.deleted_pattern = Some(pattern);
+            }
+        }
     }
 
     /// `sceKernelCancelEventFlag`: release the waiters with WAIT_CANCEL,
@@ -933,6 +951,7 @@ impl VitaState {
                 callback: true,
             }),
             deadline,
+            deleted_pattern: None,
         });
         true
     }
@@ -960,6 +979,7 @@ impl VitaState {
             owner,
             kind: CbWaitKind::Sema { uid, need, timeout_addr },
             deadline,
+            deleted_pattern: None,
         });
         true
     }
@@ -991,6 +1011,7 @@ impl VitaState {
                     owner,
                     kind: CbWaitKind::Cond { uid, mutex, timeout_addr },
                     deadline,
+                    deleted_pattern: None,
                 });
             }
             // Delivery could not start: the wait stays parked as queued.
@@ -1026,6 +1047,7 @@ impl VitaState {
             owner,
             kind: CbWaitKind::Thread { target, stat, timeout_addr },
             deadline,
+            deleted_pattern: None,
         });
         true
     }
@@ -1050,6 +1072,7 @@ impl VitaState {
                         timeout_addr: join.timeout_addr,
                     },
                     deadline: join.deadline,
+                    deleted_pattern: None,
                 }),
                 None => {
                     let idx = idx.min(self.join_waiters.len());
@@ -1079,6 +1102,7 @@ impl VitaState {
                 owner,
                 kind,
                 deadline,
+                deleted_pattern: None,
             }),
             // Delivery could not start: restore the wait untouched.
             None => match parked {
@@ -1233,7 +1257,7 @@ impl VitaState {
         if !self.sync.evf_exists(w.uid) {
             if w.out_addr != 0 {
                 self.pending_stat_writes
-                    .push((w.out_addr, sync::event_delete_result(&w)));
+                    .push((w.out_addr, sync::event_delete_result(&w, resume.deleted_pattern.unwrap_or(0))));
             }
             if w.user_data_addr != 0 {
                 self.pending_stat_writes.push((w.user_data_addr, 0));

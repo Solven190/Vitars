@@ -438,6 +438,7 @@ impl VitaState {
             // process as its user data, like the create notification.
             self.set_simple_event_data(uid, ((self.current as u32 as u64) << 32) | 1);
             self.event_set_wake(uid, sync::SCE_KERNEL_EVENT_DELETE);
+            self.stamp_deleted_pattern(uid, self.sync.event_pattern(uid));
             let mut cx = sched!(self);
             self.sync
                 .release_evf_waiters(&mut cx, uid, SCE_KERNEL_ERROR_WAIT_DELETE);

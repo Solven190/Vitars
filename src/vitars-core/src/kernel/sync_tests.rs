@@ -269,7 +269,7 @@ mod zero_timeout_tests {
             });
         }
         with(|ctx, st| {
-            let id = st.create_event_flag(0);
+            let id = st.create_event_flag(0b1010);
             ctx.write_u32(OUT_PTR, 0xdead_beef);
             ctx.regs[0] = id as u32;
             ctx.regs[1] = 1;
@@ -280,7 +280,7 @@ mod zero_timeout_tests {
                 ctx.regs[0], SCE_KERNEL_ERROR_EVF_COND,
                 "a live unsatisfied flag still reports its condition"
             );
-            assert_eq!(ctx.read_u32(OUT_PTR), 0xdead_beef, "no pattern written");
+            assert_eq!(ctx.read_u32(OUT_PTR), 0b1010, "failed poll reports current pattern");
         });
         with(|ctx, st| {
             let id = st.create_event_flag(1);
@@ -1034,17 +1034,18 @@ mod zero_timeout_tests {
         });
         // Event flag: parked waiter released, flag forgotten.
         with(|ctx, st| {
-            let id = st.create_event_flag(0);
+            let id = st.create_event_flag(0b1010);
             st.set_current(2);
             st.evf_block(id, 1, 0, 0x1100, 0, 0, false);
             st.set_current(1);
+            st.event_set(id, 0b0100);
             assert!(st.delete_event_flag(id));
             assert_eq!(st.take_wakes(), vec![2]);
             assert_eq!(
                 st.take_resume_code(2),
                 Some(crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE)
             );
-            assert!(st.take_stat_writes().contains(&(0x1100, 0)), "delete zeroes outBits");
+            assert!(st.take_stat_writes().contains(&(0x1100, 0b1110)), "delete reports current pattern");
             assert!(!st.evf_exists(id));
             assert!(!st.delete_event_flag(id));
             let _ = ctx;
@@ -2443,17 +2444,17 @@ mod simple_event_poll_tests {
         wait_event(ctx, st, false)
     }
 
-    /// Unsatisfied: EVF_COND and neither out-parameter written. Satisfied:
+    /// Unsatisfied: EVF_COND, a zero result pattern, and user data untouched. Satisfied:
     /// result pattern and user data, and the auto-reset clear applies, so a
     /// second poll is unsatisfied again.
     #[test]
     fn poll_event_reports_cond_then_match_and_auto_resets() {
         with(|ctx, st| {
-            let uid = st.create_simple_event(VitaState::SIMPLE_EVENT_AUTO_RESET, 0);
+            let uid = st.create_simple_event(VitaState::SIMPLE_EVENT_AUTO_RESET, 0x2);
             ctx.write_u32(OUT, 0xdead_beef);
             ctx.write_u32(DATA, 0xdead_beef);
             assert_eq!(poll(ctx, st, uid, 0x1), SCE_KERNEL_ERROR_EVF_COND);
-            assert_eq!(ctx.read_u32(OUT), 0xdead_beef, "no result on a failed poll");
+            assert_eq!(ctx.read_u32(OUT), 0, "zero result on a failed poll");
             assert_eq!(ctx.read_u32(DATA), 0xdead_beef, "no user data on a failed poll");
 
             st.set_simple_event_data(uid, 0x1122_3344_5566_7788);
@@ -2462,14 +2463,24 @@ mod simple_event_poll_tests {
             assert_eq!(ctx.read_u32(OUT), 0x1, "matched bits only");
             assert_eq!(ctx.read_u32(DATA), 0x5566_7788);
             assert_eq!(ctx.read_u32(DATA + 4), 0x1122_3344);
+            ctx.write_u32(OUT, 0xdead_beef);
             assert_eq!(
                 poll(ctx, st, uid, 0x1),
                 SCE_KERNEL_ERROR_EVF_COND,
                 "auto-reset cleared the matched bit"
             );
+            assert_eq!(ctx.read_u32(OUT), 0, "failed poll zeroes result");
             assert_eq!(poll(ctx, st, uid, 0x2), 0, "unmatched bit survives");
             assert_eq!(ctx.read_u32(OUT), 0x2);
+            let timer = st.create_timer("t", 0);
+            ctx.write_u32(OUT, 0xdead_beef);
+            ctx.write_u32(DATA, 0xdead_beef);
+            assert_eq!(poll(ctx, st, timer, 0x1), SCE_KERNEL_ERROR_EVF_COND);
+            assert_eq!(ctx.read_u32(OUT), 0, "timer failed poll zeroes result");
+            assert_eq!(ctx.read_u32(DATA), 0xdead_beef, "timer user data untouched");
+            ctx.write_u32(OUT, 0xdead_beef);
             assert_eq!(poll(ctx, st, 0x7777, 0x1), SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+            assert_eq!(ctx.read_u32(OUT), 0xdead_beef, "unknown poll writes nothing");
         });
     }
 
@@ -3517,23 +3528,48 @@ mod timer_callback_tests {
     fn wait_event_flag_cb_delete_during_delivery_ends_wait() {
         let mut st = state();
         let mut bytes = vec![0u8; 0x4000];
-        let ev = st.create_event_flag(0);
+        let ev = st.create_event_flag(0b1010);
         let cb = st.kcb_create("cb".into(), 0x3000, 0);
         assert!(st.kcb_notify(cb, 3));
         let (out, _) = call(
             &mut bytes,
             &mut st,
             crate::nid::sync::WAIT_EVENT_FLAG_CB,
-            [ev as u32, 0x2, 0, 0x1100, 0],
+            [ev as u32, 0x1, 0, 0x1100, 0],
         );
         assert!(matches!(out, SvcOutcome::Block));
         let spawns = st.take_spawns();
         assert_eq!(spawns.len(), 1);
+        st.event_set(ev, 0b0100);
         assert!(st.delete_event_flag(ev));
         st.set_thread_exit(spawns[0].thid, 0);
         assert_eq!(st.take_wakes(), vec![1]);
         assert_eq!(st.take_resume_code(1), Some(0x8002_8006));
-        assert!(st.take_stat_writes().contains(&(0x1100, 0)), "delete zeroes outBits");
+        assert!(st.take_stat_writes().contains(&(0x1100, 0b1110)), "delete reports current pattern");
+    }
+
+    #[test]
+    fn wait_event_flag_cb_simple_delete_reports_current_pattern() {
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x4000];
+        let ev = st.create_simple_event(0, 0b0010);
+        let cb = st.kcb_create("cb".into(), 0x3000, 0);
+        assert!(st.kcb_notify(cb, 3));
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            crate::nid::sync::WAIT_EVENT_FLAG_CB,
+            [ev as u32, 0x1, 0, 0x1100, 0],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        let spawns = st.take_spawns();
+        assert!(st.delete_simple_event_releasing_waiters(ev));
+        st.set_thread_exit(spawns[0].thid, 0);
+        assert_eq!(st.take_resume_code(1), Some(0x8002_8006));
+        assert!(
+            st.take_stat_writes().contains(&(0x1100, 0b1010)),
+            "simple delete reports pattern with delete bit"
+        );
     }
 
     #[test]

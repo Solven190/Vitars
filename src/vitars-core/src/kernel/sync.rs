@@ -344,6 +344,8 @@ pub(super) struct CbWaitResume {
     pub(super) owner: i32,
     pub(super) kind: CbWaitKind,
     pub(super) deadline: Option<u64>,
+    /// Pattern captured when an event flag is deleted during delivery.
+    pub(super) deleted_pattern: Option<u32>,
 }
 
 /// A parked `...CB` wait taken out of its queue for callback interruption,
@@ -377,12 +379,13 @@ fn write_event_remaining(cx: &mut Sched, w: &EvfWaiter) {
 }
 
 /// The result a waiter released by deletion reports: an event wait gets
-/// `SCE_KERNEL_EVENT_ERROR`, an event-flag wait gets a zeroed `outBits`.
-pub(super) fn event_delete_result(w: &EvfWaiter) -> u32 {
+/// `SCE_KERNEL_EVENT_ERROR`, an event-flag wait gets the pattern current
+/// at deletion through `outBits`.
+pub(super) fn event_delete_result(w: &EvfWaiter, pattern: u32) -> u32 {
     if w.event_wait {
         SCE_KERNEL_EVENT_ERROR
     } else {
-        0
+        pattern
     }
 }
 
@@ -398,11 +401,11 @@ fn write_event_error_result(cx: &mut Sched, w: &EvfWaiter) {
 }
 
 /// Queue a deleted wait's result for its wake.
-fn write_event_delete_result(cx: &mut Sched, w: &EvfWaiter) {
+fn write_event_delete_result(cx: &mut Sched, w: &EvfWaiter, pattern: u32) {
     if w.event_wait {
         write_event_error_result(cx, w);
     } else if w.out_addr != 0 {
-        cx.stat_write(w.out_addr, event_delete_result(w));
+        cx.stat_write(w.out_addr, event_delete_result(w, pattern));
     }
 }
 
@@ -2215,10 +2218,11 @@ impl SyncObjects {
 
     /// Release every waiter on `uid` with `code`, returning how many were released.
     pub(super) fn release_evf_waiters(&mut self, cx: &mut Sched, uid: i32, code: u32) -> usize {
+        let pattern = self.event_pattern(uid);
         let waiters = self.take_evf_waiters(uid);
         for w in &waiters {
             if code == SCE_KERNEL_ERROR_WAIT_DELETE {
-                write_event_delete_result(cx, w);
+                write_event_delete_result(cx, w, pattern);
             } else if code == SCE_KERNEL_ERROR_WAIT_CANCEL && w.event_wait {
                 write_event_error_result(cx, w);
             }
@@ -2308,12 +2312,13 @@ impl SyncObjects {
         if !self.evf_exists(uid) {
             return false;
         }
+        let pattern = self.event_pattern(uid);
         self.event_flags.retain(|(u, _)| *u != uid);
         self.event_flag_names.remove(&uid);
         self.event_flag_params.remove(&uid);
         self.simple_events.remove(&uid);
         for w in self.take_evf_waiters(uid) {
-            write_event_delete_result(cx, &w);
+            write_event_delete_result(cx, &w, pattern);
             write_event_remaining(cx, &w);
             wake!(cx, w.thid);
             cx.resume_code(w.thid, SCE_KERNEL_ERROR_WAIT_DELETE);

@@ -63,10 +63,10 @@ impl VitaState {
     pub fn close_timer(&mut self, uid: i32) -> bool {
         match self.timers.close(uid) {
             Some(Some(canonical)) => {
-                self.sync.drop_event_record(canonical);
                 let mut cx = sched!(self);
                 self.sync
                     .release_evf_waiters(&mut cx, canonical, SCE_KERNEL_ERROR_WAIT_DELETE);
+                self.sync.drop_event_record(canonical);
                 true
             }
             Some(None) => true,
@@ -107,10 +107,10 @@ impl VitaState {
         let Some(canonical) = self.timers.delete(uid) else {
             return false;
         };
-        self.sync.drop_event_record(canonical);
         let mut cx = sched!(self);
         self.sync
             .release_evf_waiters(&mut cx, canonical, SCE_KERNEL_ERROR_WAIT_DELETE);
+        self.sync.drop_event_record(canonical);
         true
     }
 
