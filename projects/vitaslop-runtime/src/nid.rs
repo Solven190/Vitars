@@ -2827,6 +2827,11 @@ pub mod ngs {
     pub const VOICE_DEF_GET_SIMPLE_ATRAC9_INTERNAL: u32 = 0x6A76_8149;
     pub const VOICE_DEF_GET_SIMPLE_VOICE_INTERNAL: u32 = 0x41C1_D637;
     pub const VOICE_DEF_GET_TEMPLATE1_INTERNAL: u32 = 0x1224_105B;
+    /// The SceNgsInternal twins of the size and voice-handle getters
+    /// (`psp2/ngs_internal.h`): identical declarations, the same answers.
+    pub const SYSTEM_GET_REQUIRED_MEMORY_SIZE_INTERNAL: u32 = 0x19FF_8A35;
+    pub const RACK_GET_REQUIRED_MEMORY_SIZE_INTERNAL: u32 = 0x47F1_3846;
+    pub const RACK_GET_VOICE_HANDLE_INTERNAL: u32 = 0x8DA7_8916;
     /// `SceInt32 sceNgsSystemSetParamErrorCallback(SceNgsHSynSystem, SceNgsParamsErrorCallbackFunc)`
     /// (vita-headers `ngs_internal.h`, SceNgsUser 3.60): the callback a parameter block that
     /// fails validation is reported to.
@@ -4352,6 +4357,9 @@ pub fn name(func_nid: u32) -> &'static str {
         ng::VOICE_DEF_GET_SIMPLE_ATRAC9_INTERNAL => "sceNgsVoiceDefGetSimpleAtrac9VoiceInternal",
         ng::VOICE_DEF_GET_SIMPLE_VOICE_INTERNAL => "sceNgsVoiceDefGetSimpleVoiceInternal",
         ng::VOICE_DEF_GET_TEMPLATE1_INTERNAL => "sceNgsVoiceDefGetTemplate1Internal",
+        ng::SYSTEM_GET_REQUIRED_MEMORY_SIZE_INTERNAL => "sceNgsSystemGetRequiredMemorySizeInternal",
+        ng::RACK_GET_REQUIRED_MEMORY_SIZE_INTERNAL => "sceNgsRackGetRequiredMemorySizeInternal",
+        ng::RACK_GET_VOICE_HANDLE_INTERNAL => "sceNgsRackGetVoiceHandleInternal",
         ng::SYSTEM_SET_PARAM_ERROR_CALLBACK => "sceNgsSystemSetParamErrorCallback",
         ng::VOICE_SET_PARAMS_BLOCK => "sceNgsVoiceSetParamsBlock",
         ng::VOICE_PATCH_SET_VOLUME => "sceNgsVoicePatchSetVolume",

@@ -2259,4 +2259,97 @@ mod lock_params_tests {
         assert!(!h.st.audio_state.at9.counted_without_source(buss));
         assert!(h.st.audio_state.at9.counted_without_source(source));
     }
+    /// The internal size and voice-handle getters
+    /// (`psp2/ngs_internal.h`), dispatched by raw NID: each is the
+    /// SceNgsInternal twin of a published SceNgsUser getter with the
+    /// identical declaration, so the required sizes match the user
+    /// forms and a voice handle is the same memoised voice however
+    /// it is reached.
+    #[test]
+    fn internal_size_and_voice_handle_getters_match_user_forms() {
+        // Raw NIDs derived from db/360 SceNgs.yml and SceNgsUser.yml.
+        const SYSTEM_SIZE_INTERNAL: u32 = 0x19FF_8A35;
+        const SYSTEM_SIZE_USER: u32 = 0x6CE8_B36F;
+        const RACK_SIZE_INTERNAL: u32 = 0x47F1_3846;
+        const RACK_SIZE_USER: u32 = 0x4773_18C0;
+        const VOICE_HANDLE_INTERNAL: u32 = 0x8DA7_8916;
+        const VOICE_HANDLE_USER: u32 = 0xFE1A_98E9;
+        assert_eq!(
+            crate::nid::name(SYSTEM_SIZE_INTERNAL),
+            "sceNgsSystemGetRequiredMemorySizeInternal"
+        );
+        assert_eq!(
+            crate::nid::name(RACK_SIZE_INTERNAL),
+            "sceNgsRackGetRequiredMemorySizeInternal"
+        );
+        assert_eq!(
+            crate::nid::name(VOICE_HANDLE_INTERNAL),
+            "sceNgsRackGetVoiceHandleInternal"
+        );
+        let mut h = Harness::new();
+        let call = |h: &mut Harness, nid: u32, args: [u32; 4]| {
+            h.regs = [0; REG_COUNT];
+            h.regs[..4].copy_from_slice(&args);
+            h.regs[13] = 0x700;
+            let mut mem = SliceMemory(&mut h.mem);
+            let mut ctx = GuestCtx::new(&mut h.regs, &mut h.vfp, &mut mem, 0);
+            let out = super::super::dispatch(0, nid, &mut ctx, &mut h.st);
+            assert!(
+                matches!(out, crate::SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            h.regs[0] as i32
+        };
+        let (params, desc) = (0x3100u32, 0x3200u32);
+        for addr in [params, desc] {
+            h.write_u32(addr, 0xA5A5_A5A5);
+        }
+        let (sys_internal, sys_user) = (0x3000u32, 0x3004u32);
+        h.write_u32(sys_internal, 0x1111_1111);
+        h.write_u32(sys_user, 0x2222_2222);
+        assert_eq!(call(&mut h, SYSTEM_SIZE_INTERNAL, [params, sys_internal, 0, 0]), 0);
+        assert_eq!(call(&mut h, SYSTEM_SIZE_USER, [params, sys_user, 0, 0]), 0);
+        assert_ne!(h.read_u32(sys_internal), 0, "system size is nonzero");
+        assert_eq!(h.read_u32(sys_internal), h.read_u32(sys_user));
+        assert_eq!(call(&mut h, SYSTEM_SIZE_INTERNAL, [params, 0, 0, 0]), 0);
+        let (rack_internal, rack_user) = (0x3010u32, 0x3014u32);
+        h.write_u32(rack_internal, 0x3333_3333);
+        h.write_u32(rack_user, 0x4444_4444);
+        assert_eq!(
+            call(&mut h, RACK_SIZE_INTERNAL, [0x1234, desc, rack_internal, 0]),
+            0
+        );
+        assert_eq!(call(&mut h, RACK_SIZE_USER, [0x1234, desc, rack_user, 0]), 0);
+        assert_ne!(h.read_u32(rack_internal), 0, "rack size is nonzero");
+        assert_eq!(h.read_u32(rack_internal), h.read_u32(rack_user));
+        assert_eq!(call(&mut h, RACK_SIZE_INTERNAL, [0x1234, desc, 0, 0]), 0);
+        assert_eq!(h.read_u32(params), 0xA5A5_A5A5, "params untouched");
+        assert_eq!(h.read_u32(desc), 0xA5A5_A5A5, "description untouched");
+        let (voice_internal, voice_user) = (0x3020u32, 0x3024u32);
+        assert_eq!(
+            call(&mut h, VOICE_HANDLE_INTERNAL, [0x4000, 2, voice_internal, 0]),
+            0
+        );
+        assert_eq!(call(&mut h, VOICE_HANDLE_USER, [0x4000, 2, voice_user, 0]), 0);
+        let voice = h.read_u32(voice_internal);
+        assert_ne!(voice, 0, "voice handle is nonzero");
+        assert_eq!(voice, h.read_u32(voice_user), "same rack voice either way");
+        assert_eq!(
+            call(&mut h, VOICE_HANDLE_INTERNAL, [0x4000, 3, voice_user, 0]),
+            0
+        );
+        assert_ne!(h.read_u32(voice_user), voice, "next index is another voice");
+        assert_eq!(
+            call(&mut h, VOICE_HANDLE_INTERNAL, [0x5000, 2, voice_user, 0]),
+            0
+        );
+        assert_ne!(h.read_u32(voice_user), voice, "another rack is another voice");
+        assert_eq!(call(&mut h, VOICE_HANDLE_INTERNAL, [0x6000, 0, 0, 0]), 0);
+        assert_eq!(
+            call(&mut h, VOICE_HANDLE_USER, [0x6000, 0, voice_user, 0]),
+            0
+        );
+        assert_ne!(h.read_u32(voice_user), 0, "null output still memoises");
+    }
+
 }

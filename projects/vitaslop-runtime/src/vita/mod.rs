@@ -2394,11 +2394,19 @@ fn dispatch_inner(
         }
 
         // --- ngs / audio --------------------------------------------------------
-        ngs_nid::SYSTEM_GET_REQUIRED_MEMORY_SIZE => cont!(ngs::system_get_required_memory_size(ctx, st)),
+        ngs_nid::SYSTEM_GET_REQUIRED_MEMORY_SIZE
+        | ngs_nid::SYSTEM_GET_REQUIRED_MEMORY_SIZE_INTERNAL => {
+            cont!(ngs::system_get_required_memory_size(ctx, st))
+        }
         ngs_nid::SYSTEM_INIT => cont!(ngs::system_init(ctx, st)),
-        ngs_nid::RACK_GET_REQUIRED_MEMORY_SIZE => cont!(ngs::rack_get_required_memory_size(ctx, st)),
+        ngs_nid::RACK_GET_REQUIRED_MEMORY_SIZE
+        | ngs_nid::RACK_GET_REQUIRED_MEMORY_SIZE_INTERNAL => {
+            cont!(ngs::rack_get_required_memory_size(ctx, st))
+        }
         ngs_nid::RACK_INIT => cont!(ngs::rack_init(ctx, st)),
-        ngs_nid::RACK_GET_VOICE_HANDLE => cont!(ngs::rack_get_voice_handle(ctx, st)),
+        ngs_nid::RACK_GET_VOICE_HANDLE | ngs_nid::RACK_GET_VOICE_HANDLE_INTERNAL => {
+            cont!(ngs::rack_get_voice_handle(ctx, st))
+        }
         ngs_nid::VOICE_GET_STATE_DATA => cont!(ngs::voice_get_state_data(ctx, st)),
         ngs_nid::VOICE_LOCK_PARAMS => cont!(ngs::voice_lock_params(ctx, st)),
         ngs_nid::VOICE_DEF_GET_SIMPLE_ATRAC9
