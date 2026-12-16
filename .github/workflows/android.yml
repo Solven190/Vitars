@@ -34,6 +34,83 @@ env:
   # $GITHUB_WORKSPACE is known: $GITHUB_WORKSPACE/.cache/boost-1.83.0
 
 jobs:
+  # Workspace lint gate, parallel with the Android build below so
+  # neither waits for the other. Same check as before: every crate
+  # and test target, warnings denied. This catches a split leaving
+  # a test target uncompilable, which the Android build cannot see.
+  clippy:
+    name: clippy (workspace)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      # Dynarmic's build script needs Boost headers and CMake even
+      # for a host lint; export the same pinned Boost location the
+      # Android job uses. The runner CMake only has to satisfy
+      # Dynarmic's >= 3.20 floor here; the pinned SDK CMake stays
+      # an Android-job reproducibility requirement.
+      - name: Export Boost path
+        run: |
+          set -euo pipefail
+          echo "VITARS_BOOST_DIR=$GITHUB_WORKSPACE/.cache/boost-${BOOST_VERSION}" >> "$GITHUB_ENV"
+          cmake --version
+
+      - name: Cache Boost headers
+        id: cache-boost
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.cache/boost-1.83.0
+          key: boost-${{ env.BOOST_VERSION }}-${{ env.BOOST_SHA256 }}-headers-license
+
+      - name: Download Boost headers
+        if: steps.cache-boost.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/boost_1_83_0.tar.gz"
+          curl --fail --location --retry 3 --output "$archive" \
+            "https://archives.boost.io/release/${BOOST_VERSION}/source/boost_1_83_0.tar.gz"
+          echo "${BOOST_SHA256}  $archive" | sha256sum --check --strict -
+          mkdir -p "$VITARS_BOOST_DIR"
+          tar -xzf "$archive" -C "$VITARS_BOOST_DIR" --strip-components=1 \
+            boost_1_83_0/boost boost_1_83_0/LICENSE_1_0.txt
+
+      - name: Verify Boost headers
+        run: |
+          set -euo pipefail
+          test -f "$VITARS_BOOST_DIR/boost/version.hpp"
+          test -f "$VITARS_BOOST_DIR/LICENSE_1_0.txt"
+          grep -q '#define BOOST_LIB_VERSION "1_83"' \
+            "$VITARS_BOOST_DIR/boost/version.hpp"
+
+      # Pinned toolchain: rust-toolchain.toml pins 1.98.0.
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+          cache-on-failure: true
+
+      # Host system libraries the desktop crate's audio/gamepad
+      # dependencies probe with pkg-config during the workspace clippy.
+      - name: Install host libraries for workspace clippy
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev
+
+      - name: Clippy (workspace)
+        run: |
+          set -euo pipefail
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+
   android:
     name: android (arm64)
     runs-on: ubuntu-latest
@@ -159,24 +236,6 @@ jobs:
           export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
           cargo clippy -p vitars-android --locked --release \
             --target aarch64-linux-android --features dynarmic -- -D warnings
-
-      # The workspace gate the lint policy in Cargo.toml describes:
-      # every crate and test target, warnings denied. This is the
-      # check that catches a split leaving a test target uncompilable,
-      # which the Android build alone cannot see. Boost, the
-      # submodule and CMake are already set up above.
-      # Host system libraries the desktop crate's audio/gamepad
-      # dependencies probe with pkg-config during the workspace clippy.
-      - name: Install host libraries for workspace clippy
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y libasound2-dev libudev-dev
-
-      - name: Clippy (workspace)
-        run: |
-          set -euo pipefail
-          cargo clippy --workspace --all-targets --locked -- -D warnings
 
       # Build the Rust core as a shared library into the app's jniLibs dir.
       # --platform 29 pins the NDK API level to minSdk, matching
