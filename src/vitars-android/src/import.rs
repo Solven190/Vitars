@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use vitars_frontend::meta::{AddonMeta, RepatchMeta, UpdateMeta};
-use vitars_package::pipeline::{
-    DUMP_MAGIC, DUMP_MANIFEST, is_dump_magic,
-};
+use vitars_package::pipeline::{DUMP_MANIFEST, is_dump_magic};
+#[cfg(test)]
+use vitars_package::pipeline::DUMP_MAGIC;
 use vitars_package::rif::{decode_zrif, zrif_shape_hint};
 use vitars_package::stream::{self, ByteSource, DumpSink};
 use vitars_package::{Error, validate_relative_path};
