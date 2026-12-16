@@ -14,7 +14,9 @@
 //! The scheduling discipline - strict priority with round-robin within a level,
 //! deadlock detection with a virtual-clock jump for timed waits, and frame counting
 //! at each display flip - lives here and is shared verbatim. See the native host for
-//! the [`GuestEngine`] implementation.
+//! the [`GuestEngine`] implementation. (The retired browser host drove the
+//! same policy from an async loop; comments naming it describe that history,
+//! and the traits stay because the native host is built on them.)
 //!
 //! # Why cooperative and single-guest-at-a-time
 //! Only one guest thread runs at any instant; a thread yields control only at a host
@@ -187,10 +189,10 @@ pub trait ThreadHandle {
 }
 
 /// A guest thread the scheduler can resume *synchronously* to its next switch point.
-/// Native wraps a wasmtime async fiber that a single `poll` drives to the next
-/// `.await`. The browser cannot implement this (JSPI resumption is asynchronous - it
-/// unwinds to the event loop), so the browser drives [`SchedCore`] from its own async
-/// loop and does NOT implement this trait.
+/// The native host wraps a Dynarmic thread it can drive to the next switch point
+/// in one call. (The retired browser host could not implement this - JSPI
+/// resumption is asynchronous - so it drove [`SchedCore`] from its own async
+/// loop instead.)
 pub trait GuestThread: ThreadHandle {
     /// Run the thread until it suspends at a switch point or finishes. Any number of
     /// non-blocking host calls may be serviced within one resume; it returns only at

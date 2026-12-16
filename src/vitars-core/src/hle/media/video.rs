@@ -1,4 +1,5 @@
-//! SceMp4: demuxing a title's full-motion video.
+//! SceMp4: demuxing a title's full-motion video. Browser mentions below are
+//! the retired browser build's measurements.
 //!
 //! A title's movie is an MP4 the guest asks `SceMp4` to DEMUX for it. It decodes the
 //! result itself, through `SceVideodec`/`SceAvcdec` for the picture and `SceAudiodec` for

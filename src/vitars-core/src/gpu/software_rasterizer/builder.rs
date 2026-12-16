@@ -1,3 +1,6 @@
+//! Browser mentions in this file are the retired browser build's
+//! measurements, kept as evidence; there is no browser host.
+
 use super::*;
 use crate::capture::{BoundTexture, Draw, Scene};
 

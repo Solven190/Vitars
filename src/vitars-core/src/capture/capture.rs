@@ -2,6 +2,7 @@
 //! records what the guest asked the GPU to do (surfaces, programs, per-draw
 //! vertex/index/uniform snapshots) without emulating a GPU or drawing a pixel.
 //! A software rasterizer or wgpu backend later consumes this to produce frames.
+//! Browser mentions below are the retired browser build's measurements.
 
 use std::sync::Arc;
 

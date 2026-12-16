@@ -491,7 +491,7 @@ pub const CAMERA_SET_SHARPNESS: u32 = 0xD1A5_BB0B;
 pub const CAMERA_SET_SHARPNESS_OFF: u32 = 0x4B54_05C8;
 pub const CAMERA_SET_ZOOM: u32 = 0xF746_4216;
 // SceLibLocation: the positioning service, backed by the HOST's own location
-// provider (see `vita::location`) - real in the browser, absent on a bare desktop.
+// provider (see `vita::location`) - absent on every native host so far.
 // Prototypes: `psp2/location.h`; NIDs: `db/360/SceLibLocation.yml`.
 // The callback START entry points and SetGpsEmulationFile are deliberately
 // absent - see the module docs. The stop pair answers not-running.

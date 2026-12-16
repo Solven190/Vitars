@@ -279,12 +279,13 @@ pub fn float_abi(func_nid: u32) -> bool {
 /// keyed by (function NID, guest return address). A busy-wait spin shows up as one
 /// (nid, lr) pair with an enormous count - the exact instruction to investigate.
 ///
-/// Read through [`crate::knobs`], not `std::env`. The browser has no environment
-/// [[vitars-browser-has-no-env]], so an `env` read here made this profiler
-/// unreachable on the one engine whose host-call cost is in question: a phone spends
+/// Read through [`crate::knobs`], not `std::env`. Android has no environment to
+/// set knobs from, so an `env` read here made this profiler unreachable on the
+/// host whose host-call cost is in question: a phone spends
 /// ~16 ms of a 56 ms guest frame on ~4,950 host calls, and "which NIDs are those"
 /// could only be asked of the desktop.
-/// Also SAMPLABLE at runtime, for the same reason the browser's host-call timer is: the guest
+/// Also SAMPLABLE at runtime, for the same reason the retired browser's host-call
+/// timer was: the guest
 /// stack scan it does per call costs roughly as much as the call, so pinning it on for a whole
 /// run means the only way to learn which NIDs are hot is to run at half speed for as long as you
 /// want to watch. A caller that samples it for a window at a time gets the same histogram at a

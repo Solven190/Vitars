@@ -2,7 +2,8 @@
 //! pipeline, the GPU transcoder and the present scaler share: pipeline-build
 //! splits, texture working sets, frame tags, precompile accounting and the
 //! per-draw probe flags. Split out of `vitars-platform::gpu`, which keeps
-//! only the neutral seam types every engine uses.
+//! only the neutral seam types every engine uses. Browser mentions below are
+//! the retired browser build's measurements, kept as evidence.
 
 use vitars_platform::gpu::{BlockFamily, BlockFormat, GxmDraw, LAST_WORKING_SET, RegionClip, UNCLIPPED_DEPTH, block_family, float_color_format, set_block_family, set_unclipped_depth, tex_cache_budget_bytes};
 
@@ -817,8 +818,9 @@ pub(crate) const STAGING_KEEP_CHUNKS: usize = 6;
 /// `queue.write_buffer`. `VITARS_GXM_STAGING=0` is the arm back, so the two paths can be
 /// compared from ONE build.
 ///
-/// VALUE-sensitive and read through the knob seam, not the environment: the browser is where
-/// the old path costs hundreds of milliseconds and the browser has no environment.
+/// VALUE-sensitive and read through the knob seam, not the environment: Android
+/// has no environment to set it from, and the retired browser is where the old
+/// path cost hundreds of milliseconds.
 pub(crate) fn gxm_staging_on() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1064,8 +1066,8 @@ pub(crate) fn gxp_dest_enabled() -> bool {
 /// two arms must produce the same picture, and where they differ it is only the 8-bit rounding
 /// the ROP does that the shader's f32 arithmetic does not.
 ///
-/// Pushed into the shader crate rather than read there, because that crate is compiled for the
-/// browser and the browser has no environment [[vitars-browser-has-no-env]].
+/// Pushed into the shader crate rather than read there, so the value arrives
+/// through the knob seam a no-environment front end (Android) can reach.
 pub(crate) fn gxp_dest_blend_lowering() -> bool {
     use std::sync::OnceLock;
     static CELL: OnceLock<bool> = OnceLock::new();

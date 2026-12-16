@@ -1,5 +1,6 @@
 //! The live GXP->WGSL recompiler's data: pipelines and what a draw needs from one, the
 //! async pipeline warm-up, the per-draw prepared resources, and [`GxpLive`] itself.
+//! Browser mentions below are the retired browser build's measurements.
 
 use super::*;
 

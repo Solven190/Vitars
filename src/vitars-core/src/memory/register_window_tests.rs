@@ -1,13 +1,13 @@
 //! THE HOST-CALL REGISTER WINDOW IS A CONTRACT, AND THIS IS WHAT ENFORCES IT.
 //!
-//! The browser marshals only the registers AAPCS lets a host call reach
-//! (`browser_sched::NARROW_REGS`: r0..r3, sp, lr, pc). Reading r4..r11 through a live
-//! `GuestCtx` would therefore hand back ZERO rather than the guest's value - a silent
-//! wrong answer on the one engine that ships, and invisible on the desktop, which
-//! marshals the whole file.
+//! The retired browser marshalled only the registers AAPCS lets a host call reach
+//! (its `NARROW_REGS`: r0..r3, sp, lr, pc). Reading r4..r11 through a live
+//! `GuestCtx` would therefore hand back ZERO rather than the guest's value. The
+//! window stays as the handler contract, so no handler depends on a register a
+//! host call is not required to marshal.
 //!
 //! A comment cannot hold that. This scans the workspace for the shape that would break
-//! it, in the same way `knobs::a_knob_routed_through_this_module_is_reachable_from_the_browser`
+//! it, in the same way the knobs override-reachability scan
 //! scans for an unregistered knob - and for the same reason: the failure is silent, so it
 //! has to be caught where it is written rather than where it shows.
 
@@ -70,10 +70,9 @@ fn a_host_handler_only_reads_registers_the_call_marshals() {
     bad.dedup();
     assert!(
         bad.is_empty(),
-        "these read a register the BROWSER does not marshal into a host call, so they \
-         would read ZERO there and the guest's value on the desktop:\n  {}\n\
-         Either use one of r{WINDOW:?}, or widen `browser_sched::NARROW_REGS` and this \
-         list together.",
+        "these read a register outside the host-call window {WINDOW:?}, which a \
+         handler is not required to be handed:\n  {}\n\
+         Use one of r{WINDOW:?}, or widen the window and this list together.",
         bad.join("\n  ")
     );
 }

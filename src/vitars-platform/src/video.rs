@@ -7,9 +7,10 @@
 //!
 //! # Why it is a seam and not a direct call
 //!
-//! One thing differs between the hosts and it is not cosmetic: on native, decoding happens
-//! inside the call; in the browser, WebCodecs delivers frames on a callback, and a guest
-//! host call runs on a suspended stack that cannot await. So the engine cannot ask for
+//! One thing differed between the hosts and it is not cosmetic: on native, decoding
+//! happens inside the call; in the retired browser, WebCodecs delivered frames on a
+//! callback, and a guest host call ran on a suspended stack that could not await.
+//! So the engine cannot ask for
 //! "the frame for this access unit" and get it. What it can do - what this seam offers - is
 //! SUBMIT and later POLL, which is exactly how the guest's own decoder behaves too: the
 //! hardware takes an access unit and raises an interrupt when the picture is ready.

@@ -25,14 +25,14 @@ impl Ptr {
 }
 
 /// Random-access to the guest's linear memory during a host call, rebased so
-/// guest address `A` is byte `A - base`. The abstraction exists because the two
-/// engines reach guest memory differently: on native wasmtime the runtime and
-/// guest share one address space, so a plain `&mut [u8]` slice works and is
-/// zero-copy; in the browser the guest runs as its own `WebAssembly` instance
-/// with a linear memory the runtime's (wasm-bindgen) module cannot borrow as a
-/// Rust slice, so its impl copies through the guest `ArrayBuffer`. Host calls
-/// happen only at kernel/GXM boundaries (tens per frame), never in the hot CPU
-/// loop, so the per-access indirection here costs nothing on the fast path.
+/// guest address `A` is byte `A - base`. The abstraction exists because hosts
+/// reach guest memory differently: the native hosts share one address space
+/// with the guest, so a plain `&mut [u8]` slice works and is zero-copy, while
+/// the retired browser host ran the guest as its own `WebAssembly` instance
+/// and copied through its `ArrayBuffer`. Comments below naming the browser
+/// describe that retired backing and its measurements. Host calls happen only
+/// at kernel/GXM boundaries (tens per frame), never in the hot CPU loop, so
+/// the per-access indirection here costs nothing on the fast path.
 ///
 /// Callers (via [`GuestCtx`]) validate `off` against [`len`](GuestMemory::len)
 /// and clamp before calling, so implementors may assume `off` and
@@ -381,7 +381,7 @@ pub fn dirty_runs_from_pages(
 }
 
 /// The native/zero-copy backing: guest memory the runtime can borrow directly
-/// (wasmtime linear memory, or any in-process buffer). A `Sized` newtype so it
+/// (the guest's in-process memory, or any in-process buffer). A `Sized` newtype so it
 /// can coerce to `&mut dyn GuestMemory` (an unsized `[u8]` cannot back a trait
 /// object). Wrap the engine's rebased slice: `SliceMemory(bytes)`.
 pub struct SliceMemory<'a>(pub &'a mut [u8]);

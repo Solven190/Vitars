@@ -3,7 +3,7 @@
 //!
 //! The settings name keys by W3C `KeyboardEvent.code` (`KeyZ`, `ArrowUp`) and pad
 //! controls by Standard Gamepad position (`south`, `dpad_up`) - the vocabulary the
-//! browser front end uses, so one remap serves both. winit's `KeyCode` debug names ARE
+//! retired browser front end used, so one remap serves both hosts. winit's `KeyCode` debug names ARE
 //! the W3C codes, and gilrs' buttons map onto the standard positions below.
 
 use std::collections::{BTreeMap, HashSet};

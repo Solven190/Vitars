@@ -13,7 +13,8 @@
 //! ```
 //!
 //! `<home>` is `VITARS_HOME`, else the platform's per-user data directory. The
-//! import is the same streaming ingest the browser uses, over `std::fs`.
+//! import is the same streaming ingest every host uses, over `std::fs`.
+//! Browser mentions below are the retired browser build's design source.
 
 use std::collections::HashSet;
 use std::fs;

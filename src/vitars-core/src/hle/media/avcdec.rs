@@ -1,4 +1,5 @@
 //! SceVideodec / SceAvcdec: the guest's H.264 decoder, and the codec engine's memory.
+//! Browser mentions below are the retired browser build's measurements.
 //!
 //! The Vita decodes H.264 in a fixed-function block, and a title reaches it through this
 //! API: it asks how much memory a decoder of a given size needs, hands that memory over,

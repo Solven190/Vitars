@@ -2,11 +2,12 @@
 //! `Framebuffer` output as the software rasterizer in vitars-core, so the
 //! two are directly comparable (software is the oracle). The shader, pipeline,
 //! and per-draw encoding live in `vitars-platform` (`gpu::CubeRenderer`), so
-//! this native path and the browser WebGPU path draw identically. What stays
-//! here is native-only: acquiring an adapter headlessly and reading pixels back.
+//! this native path and the retired browser WebGPU path drew identically. What
+//! stays here is native-only: acquiring an adapter headlessly and reading
+//! pixels back.
 //!
-//! This runs headless (render to a texture, read back). A windowed/live path and
-//! the browser WebGPU backend build on the same shared pipeline.
+//! This runs headless (render to a texture, read back); the windowed/live path
+//! builds on the same shared pipeline.
 
 use pollster::block_on;
 use vitars_gpu::{
@@ -145,10 +146,11 @@ impl WgpuRenderer {
 }
 
 /// The general GXM renderer bound to a headless device: the native oracle harness for
-/// [`GxmRenderer`]. Renders a captured scene through the same shared pipeline the
-/// browser canvas uses, reading pixels back so it is directly comparable to the
-/// software rasterizer (`vitars_core::software_rasterizer::render_scene`) - the correctness
-/// check for the GPU path before it runs live in a browser.
+/// [`GxmRenderer`]. Renders a captured scene through the same shared pipeline
+/// the live hosts use, reading pixels back so it is directly comparable to the
+/// software rasterizer (`vitars_core::software_rasterizer::render_scene`) - the
+/// correctness check for the GPU path. Browser comparisons below are to the
+/// retired browser build, the historical oracle.
 pub struct GeneralRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,

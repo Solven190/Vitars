@@ -533,12 +533,12 @@ mod tests {
     /// A knob whose reader ALREADY goes through this module must be in [`OVERRIDABLE`].
     ///
     /// # This has been forgotten four times, and it fails on the one engine it matters to
-    /// The browser has no environment ([[vitars-browser-has-no-env]]), so a knob reaches it
+    /// Android has no environment to set knobs from, so a knob reaches it
     /// only through the override table. Routing a reader through `knobs::var`/`flag` and then
     /// leaving the name out of `OVERRIDABLE` produces the worst possible pairing: the knob looks
-    /// browser-ready in every way a reader can check, and `set_override` PANICS on it - so
-    /// typing it into the phone's knobs box kills the run on boot with a black canvas and no
-    /// output. It happened to the call-site profiler, the inline-imports switch,
+    /// override-ready in every way a reader can check, and the Android entry point
+    /// warn-skips it as not overridable - so the setting silently does nothing on
+    /// the phone. It happened to the call-site profiler, the inline-imports switch,
     /// `VITARS_GXM_NO_MULTISAMPLE`, and then to all four compressed-texture knobs at once -
     /// on a feature whose entire purpose was the phone.
     ///
@@ -548,8 +548,8 @@ mod tests {
     /// each entry needs a stated one - it is not a place to put a knob that was simply
     /// forgotten.
     #[test]
-    fn a_knob_routed_through_this_module_is_reachable_from_the_browser() {
-        /// Routed, but deliberately not browser-reachable. Add with a REASON or not at all.
+    fn a_knob_routed_through_this_module_is_override_reachable() {
+        /// Routed, but deliberately not override-reachable. Add with a REASON or not at all.
         const EXEMPT: &[(&str, &str)] = &[];
         let root = workspace_root();
         let mut missing = Vec::new();
@@ -599,7 +599,7 @@ mod tests {
         assert!(
             missing.is_empty(),
             "these knobs are read through vitars_platform::knobs but are NOT in OVERRIDABLE, so \
-             setting one in the browser PANICS the run on boot:\n  {}",
+             setting one through the override table is warn-skipped on Android:\n  {}",
             missing.join("\n  ")
         );
     }

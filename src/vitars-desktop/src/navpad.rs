@@ -1,11 +1,12 @@
 //! A gamepad drives the SHELL: the library, a title page, the settings, the import screen and,
-//! when it is open, the in-game menu - the browser front end's `navpad.js`, same buttons.
+//! when it is open, the in-game menu - the retired browser front end's `navpad.js`,
+//! same buttons.
 //!
 //! The d-pad or the left stick moves focus (egui's own spatial focus, fed arrow keys), south
 //! activates what is focused, east goes back, start opens the settings (closes the in-game menu).
 //! Held directions repeat after [`REPEAT_FIRST`], then every [`REPEAT`].
 //!
-//! Ownership of the pad is exclusive, as in the browser. While a game runs the pad belongs to
+//! Ownership of the pad is exclusive, as in the retired browser. While a game runs the pad belongs to
 //! the session's [`crate::input::Input`] and this reads nothing; opening the in-game menu hands
 //! it here and closing it hands it back. A press already down at a hand-over is ignored until it
 //! is released, on both sides: the press that opened the menu does not also pick "Resume", and

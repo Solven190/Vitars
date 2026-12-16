@@ -249,9 +249,8 @@ impl TextureSnapshots {
     /// fired and nearly every texture fell through to the full memcmp. Half the guest CPU was
     /// spent proving, the hard way, something the stamps already knew.
     ///
-    /// **The A/B, same build, same window, dirty map ON in both arms** - which is the BROWSER's
-    /// configuration, and the browser is the only engine that runs with it (native leaves the
-    /// map off because wasmtime bills the marks and they would speed the guest clock up):
+    /// **The A/B, same build, same window, dirty map ON in both arms** - which was the retired
+    /// BROWSER's configuration, and it was the only engine that ran with it:
     ///
     /// | arm | `texture snapshot compare` | bytes/frame | frame |
     /// |---|---|---|---|

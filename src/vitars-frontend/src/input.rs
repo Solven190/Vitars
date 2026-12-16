@@ -3,9 +3,9 @@
 //! Names, not bits, cross the platform seam: a settings file says `"cross":
 //! "KeyZ"`, and each front end resolves the key by its own API. The keyboard
 //! vocabulary is the W3C `KeyboardEvent.code` set (`KeyZ`, `ArrowUp`, `ShiftRight`),
-//! which the browser hands out directly and winit's `KeyCode` names match. The
+//! which the web platform hands out directly and winit's `KeyCode` names match. The
 //! gamepad vocabulary is the W3C Standard Gamepad layout by POSITION (`south`,
-//! `east`, `l1`, `dpad_up`), which the browser's `Gamepad` API indexes and gilrs
+//! `east`, `l1`, `dpad_up`), which the web `Gamepad` API indexes and gilrs
 //! names the same way - so one map serves both, and a person's remap on the phone
 //! is the same remap on the desktop.
 
@@ -124,7 +124,7 @@ pub fn default_keyboard() -> BTreeMap<String, String> {
     .collect()
 }
 
-/// The Standard Gamepad's controls, by position, in the order the browser indexes
+/// The Standard Gamepad's controls, by position, in the order the web Gamepad API indexes
 /// them (`Gamepad.buttons[i]`). The index IS the position in this table.
 pub const GAMEPAD_CONTROLS: [&str; 17] = [
     "south", "east", "west", "north", "l1", "r1", "l2", "r2", "select", "start", "l3", "r3",

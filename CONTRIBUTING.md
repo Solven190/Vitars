@@ -35,6 +35,11 @@ not as a narration of the code.
 - Update or delete a comment when the code it describes changes. Do not
   leave a description of a deleted system as if it were current; label
   retained compatibility behaviour as retired and say why it remains.
+- The browser build was retired on 2026-12-15 and there is no browser
+  front end. A comment naming the browser is therefore historical
+  evidence (a measurement, a design source, or a retired path), never a
+  current host; new or edited comments say "retired browser" so that
+  stays plain without rewriting the measurement record.
 - Do not add a TODO without an owner or a linked issue. Prefer a precise
   statement of the current limit.
 - New or changed `unsafe` blocks and FFI boundaries carry a `// SAFETY:` note

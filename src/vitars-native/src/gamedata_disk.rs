@@ -1,15 +1,16 @@
-//! The DISK half of the guest's own saved state - what the browser does with OPFS, done
+//! The DISK half of the guest's own saved state - what the retired browser did
+//! with OPFS, done
 //! with files, so a native run keeps a title's progress across invocations.
 //!
 //! # There is one definition of what a save IS, and it is not here
 //! `vitars_core::gamedata` decides what may be in a container and
 //! `vitars_core::host_calls::is_persisted_mount` decides what is collected into one. This
 //! module moves opaque bytes between that container and a file. It cannot widen the export
-//! set, and an imported container is checked by the same parser the browser uses, so the two
-//! backends cannot drift into disagreeing about what a save is.
+//! set, and an imported container is checked by the one shared parser, so backends
+//! cannot drift into disagreeing about what a save is.
 //!
 //! # Why a directory per title under a root, rather than one named file
-//! The browser stores `gamedata/<titleId>/gamedata.zip`. This mirrors it:
+//! The retired browser stored `gamedata/<titleId>/gamedata.zip`. This mirrors it:
 //! `<root>/<title>/gamedata.zip`. Pointing two different titles at one `--save-dir` is then
 //! not a way to overwrite one save with another, which a single `--save-file` path would
 //! make easy to do by accident and impossible to notice - the container that lands is

@@ -1,8 +1,8 @@
-//! Reading typed values out of guest memory: the [`GuestRead`] seam both engines implement, and
+//! Reading typed values out of guest memory: the [`GuestRead`] seam hosts implement, and
 //! the named memory WATCH a live session samples through it.
 
-/// Reads guest memory. Native reads through the wasmtime store, the browser through its shared
-/// `SharedArrayBuffer` view; a sample is the same question either way.
+/// Reads guest memory through the host's backing; a sample is the same
+/// question either way. (The retired browser read through a `SharedArrayBuffer`.)
 pub trait GuestRead {
     /// Fill `out` from guest address `addr`. False if the range is not mapped, in which case a
     /// watch reports `oob` rather than a plausible zero.

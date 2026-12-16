@@ -1,3 +1,6 @@
+//! Browser mentions in this file are the retired browser build's
+//! measurements, kept as evidence; there is no browser host.
+
 use crate::gpu_state::{
     alpha_single_color_format, gxm_sample_count, FLOAT_TARGET_FORMAT, depth_format, MSAA_SAMPLES, RAW64_FORMAT,
 };

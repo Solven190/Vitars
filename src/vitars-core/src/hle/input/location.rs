@@ -1,21 +1,24 @@
 //! SceLibLocation: the positioning service, backed by whatever location provider the
-//! HOST has (real GPS/Wi-Fi positioning in the browser, nothing on a bare desktop).
+//! HOST has. No native host supplies one yet, so titles get the API's own
+//! provider-unavailable answer; the retired browser host supplied real
+//! GPS/Wi-Fi positioning through the W3C Geolocation API.
 //!
 //! # Why this is a real implementation and not a `camera.rs`
 //! [`crate::vita::camera`] models absent hardware, because no host this emulator runs on
-//! has a Vita camera. Location is different: the browser has a genuine positioning
-//! provider (the W3C Geolocation API), and the device this project targets is a PHONE,
-//! where that provider is a real GPS. So the honest answer is not "there is none" - it
-//! is "ask the host", which is what [`crate::world::World::poll_location`] does. A host
+//! has a Vita camera. Location is different: the device this project targets is a
+//! PHONE, where a genuine positioning provider exists to be wired up. So the honest
+//! answer is not "there is none" - it is "ask the host", which is what
+//! [`crate::world::World::poll_location`] does. A host
 //! that really has no provider still says so, through
 //! [`LocationPermission::Unavailable`], and gets the API's own
 //! `SCE_LOCATION_ERROR_PROVIDER_UNAVAILABLE`.
 //!
 //! # The permission dialog maps onto the platform's own prompt
 //! The Vita shows a system dialog the first time a title asks for position, driven by
-//! `sceLocationConfirm` / `ConfirmGetStatus` / `ConfirmGetResult`. A browser shows its
-//! own permission prompt the first time a page calls `watchPosition`. These are the same
-//! event, so they are wired to each other rather than one being simulated: `Confirm`
+//! `sceLocationConfirm` / `ConfirmGetStatus` / `ConfirmGetResult`. A host with a
+//! provider shows its own permission prompt when acquisition starts (the retired
+//! browser host raised the Geolocation prompt from `watchPosition`). These are the
+//! same event, so they are wired to each other rather than simulated: `Confirm`
 //! asks the host to start acquiring (which raises the prompt), the guest's dialog reads
 //! RUNNING while [`LocationPermission::Pending`], and FINISHED with ENABLE or DISABLE
 //! when the user answers. Nothing here invents a user's decision.
@@ -167,8 +170,8 @@ fn note_no_provider(st: &mut VitaState) {
     eprintln!(
         "sceLocation: this title asked for its position and this host has no location \
          provider - reporting SCE_LOCATION_ERROR_PROVIDER_UNAVAILABLE. Any location-driven \
-         feature will be unavailable, which is a real console state, not a stub. The \
-         browser engine supplies a real provider."
+         feature will be unavailable, which is a real console state, not a stub. No \
+         native host supplies one yet."
     );
 }
 

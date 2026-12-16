@@ -26,6 +26,12 @@ use std::sync::{Mutex, OnceLock};
 ///
 /// For example `VITARS_FRAME_TOPUP` (one retail racer never finishes loading without
 /// it) and `VITARS_GXP_*` (the shader recompiler's master switch and its diagnostics).
+///
+/// The per-entry notes below call this "browser-reachable": that is historical
+/// wording from the retired browser build. The live meaning is narrower - the
+/// knob is settable through this override table by a front end with no
+/// environment to read (Android today) - and the browser measurements in the
+/// notes are the evidence that put each entry here, not a current host.
 pub const OVERRIDABLE: &[&str] = &[
     // `0`: pass arenas are never dropped (grow-only for the run, the old behaviour).
     "VITARS_ARENA_TRIM",
@@ -383,7 +389,7 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_GXP_KEYS",
     "VITARS_GXP_LIVE",
     // Turns OFF the generated mip chain. Found missing by
-    // `a_knob_routed_through_this_module_is_reachable_from_the_browser`, which is the FIFTH
+    // `a_knob_routed_through_this_module_is_override_reachable`, which is the FIFTH
     // instance of this omission - and it belongs here for the same reason `VITARS_TEX_COMPRESS`
     // does: the chain is a third of every uploaded RGBA8 texture's bytes, so on the device that
     // runs out of GPU memory it is both a memory lever and the A/B for whether the chain is what

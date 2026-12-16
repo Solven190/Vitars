@@ -139,7 +139,7 @@ impl AudioDecodeFactory for AacFactory {
         let is_adts = stream.is_adts;
         // The platform decoder is opened and driven on its own thread, like
         // video: on Android every call is JNI into MediaCodec, and a guest
-        // host call runs on a wasmtime fiber stack, which is not a stack the
+        // host call runs on the guest thread's stack, which is not a stack the
         // Android runtime knows about. Opening still waits for the result,
         // so a missing decoder is reported here and codec creation stays
         // serialised with whatever the caller opens next.

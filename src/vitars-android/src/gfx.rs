@@ -16,7 +16,7 @@ use vitars_gpu::{depth_format, device_limits, note_device_error, wanted_features
 use vitars_native::{GeneralRenderer, apply_rtt_writebacks};
 use vitars_core::capture::{DisplayFrame, Scene};
 
-// Background clear, matching the desktop shell and the browser path.
+// Background clear, matching the desktop shell and the retired browser path.
 pub const CLEAR: [u8; 4] = [16, 16, 24, 255];
 
 /// Presents in a row that may fail before the run stops, mirroring the

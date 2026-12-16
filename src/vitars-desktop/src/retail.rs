@@ -4,6 +4,10 @@
 //! winit window. The guest is stepped one display frame per 1/60 s of wall time with
 //! real input injected through the `World` seam, so menus (touch, via the mouse) and
 //! gameplay (buttons, via the keyboard/gamepad) reach the guest exactly as on hardware.
+//!
+//! Comparisons with "the browser" below are historical: the retired browser
+//! build was the comparator these reports were made identical to, so a past
+//! run's lines stay comparable. There is no live browser run to compare with.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

@@ -45,13 +45,13 @@ impl Default for PadSettings {
     }
 }
 
-/// Whether a run takes over the screen when it starts. Browser only: the desktop
-/// shell has F11 and no notion of a start-up gesture.
+/// Whether a run takes over the screen when it starts. Only the desktop
+/// shell reads it, and only `Always` takes over; the rest stays a window.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum FullscreenStart {
-    /// Fullscreen on a touch screen, a window on a desktop. The default: a phone has
-    /// no room to spare, and a desktop browser has other tabs.
+    /// The default: a window on the desktop. (The retired browser host went
+    /// fullscreen on a touch screen under this value.)
     Auto,
     Always,
     Never,
@@ -81,9 +81,9 @@ pub struct Settings {
     /// Desktop only: the frame rate in the window's title bar.
     pub fps_in_title: bool,
     pub scaling: Scaling,
-    /// Browser: whether pressing Play takes over the screen.
+    /// Whether pressing Play takes over the screen.
     pub fullscreen_on_start: FullscreenStart,
-    /// Browser, touch devices: hold the screen in landscape while fullscreen. Off, a
+    /// Touch devices: hold the screen in landscape while fullscreen. Off, a
     /// phone rotates the game with the device.
     pub lock_landscape: bool,
     pub pad: PadSettings,
@@ -94,8 +94,8 @@ pub struct Settings {
     /// Stick dead zone, 0..1 of full deflection.
     pub stick_deadzone: f32,
     /// Live input for the REAR touch panel, which few titles use: off, the rear panel is never
-    /// touched and every pointer goes to the front exactly as before. Browser: the right mouse
-    /// button, or a REAR toggle on the on-screen controls. Desktop: the right mouse button.
+    /// touched and every pointer goes to the front exactly as before. Desktop: the right
+    /// mouse button. Touch: a REAR toggle on the on-screen controls.
     pub rear_touch: bool,
     /// Which game-data profile a run saves into. `"default"` is the unnamed one.
     pub profile: String,
@@ -150,7 +150,7 @@ pub fn base_knobs() -> BTreeMap<String, String> {
     // `VITARS_PREPARE_SPLIT=1` and `VITARS_AMBIENT_PROBE=all` were both put in this list to
     // make the next device dump answer two open questions. Neither writes anything, neither
     // touches a pipeline, and both are documented as changing no rendering. On the desktop
-    // BROWSER, same bundle, same input, same frame, they change the PICTURE: without them the
+    // retired BROWSER, same bundle, same input, same frame, they changed the PICTURE: without them the
     // frame mean is 121,101,97 and with them it is 215,199,161 - the washed-out frame the user
     // is reporting from the device.
     //
@@ -163,15 +163,14 @@ pub fn base_knobs() -> BTreeMap<String, String> {
     //
     // The lesson is not "those two knobs are bad" - it is that on this title the product build
     // must carry NO per-frame instrumentation, and that the wash is a LATENCY fault. Running the
-    // desktop browser WITH these knobs is now the local reproduction of the device's wash, which
-    // is where the fix is being tested [[vitars-instrument-failure-imitating-its-subject]].
+    // retired desktop browser WITH these knobs was the local reproduction of the
+    // device's wash, which is where the fix was tested [[vitars-instrument-failure-imitating-its-subject]].
     [
         ("VITARS_FRAME_TOPUP", "0"),
         ("VITARS_GXP_LIVE", "1"),
-        // No `VITARS_SMP` here: the parallel engine is the browser's alone now (the
-        // native hosts run Dynarmic's deterministic baton and warn that SMP is ignored),
-        // so the browser front end adds it as its own default. A person's own knob above
-        // still wins on every host.
+        // No `VITARS_SMP` here: the parallel engine belonged to the retired browser
+        // alone (the native hosts run Dynarmic's deterministic baton and warn that
+        // SMP is ignored). A person's own knob above still wins on every host.
     ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))

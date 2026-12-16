@@ -511,21 +511,22 @@ pub fn texture_binding_addr(ctx: &GuestCtx, context: u32, unit: u32) -> u32 {
 pub fn texture_bindings(ctx: &GuestCtx, context: u32, out: &mut Vec<(u32, TexBinding)>) {
     out.clear();
     const SPAN: usize = MAX_TEXTURE_UNITS * TEXTURE_STRIDE as usize;
-    // THE FALLBACK USED TO BE PER-UNIT, AND IT IS THE BROWSER THAT TAKES IT.
+    // THE FALLBACK USED TO BE PER-UNIT, AND IT WAS THE RETIRED BROWSER THAT TOOK IT.
     //
-    // `borrow` hands back a slice into guest memory, and only NATIVE can: the browser's guest
-    // memory is a SharedArrayBuffer that is not this module's own linear memory, so no `&[u8]`
-    // can be formed over it and `borrow` returns `None` there permanently. The old fallback
-    // then read the block a WORD AT A TIME - sixteen units by up to six `read_u32`s, ~96
-    // virtual calls through `dyn GuestMemory` per draw - which is the exact cost this bulk
-    // reader was written to remove, reintroduced on the one engine that ships.
+    // `borrow` hands back a slice into guest memory, and only NATIVE can: the retired
+    // browser's guest memory was a SharedArrayBuffer that was not this module's own
+    // linear memory, so no `&[u8]` could be formed over it and `borrow` returned
+    // `None` there permanently. The old fallback then read the block a WORD AT A TIME -
+    // sixteen units by up to six `read_u32`s, ~96 virtual calls through
+    // `dyn GuestMemory` per draw - which is the exact cost this bulk reader was
+    // written to remove, reintroduced on the engine that then shipped.
     //
     // MEASURED once the browser could time its own phases: `draw: decode texture bindings`
     // was **2.24 ms of a ~17 ms frame on a retail title (13%), 4.9 us per draw over 457 draws**,
     // against 0.6 us on the desktop, which takes the `borrow` path and never saw it.
     //
     // A bulk `read` into a 384-byte stack buffer needs no slice and is ONE virtual call, so
-    // both engines now parse the same bytes the same way and the fallback is a copy rather
+    // every backing parses the same bytes the same way and the fallback is a copy rather
     // than a different algorithm. [[vitars-fallback-must-report]] is the rule this broke:
     // it answered identically and eight times slower, silently.
     let mut scratch = [0u8; SPAN];

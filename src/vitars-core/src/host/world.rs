@@ -250,12 +250,13 @@ pub const W3C_POSITION_ERROR_PERMISSION_DENIED: u16 = 1;
 /// What a host location provider currently holds: the permission answer and the latest
 /// fix, if any.
 ///
-/// # Why this lives in the runtime and not in the browser crate
+/// # Why this lives in the runtime and not in a host crate
 /// The rules below are statements about how the W3C Geolocation API maps onto the Vita's
 /// location API - which of its error codes is a refusal, what a NaN heading means, when a
-/// fix must be dropped. They are facts about the two APIs, not about web-sys bindings, so
-/// they belong where they can be tested on any host. The browser crate wraps this in an
-/// `Arc<Mutex<_>>` and supplies the DOM half only.
+/// fix must be dropped. They are facts about the two APIs, not about any host's
+/// bindings, so they belong where they can be tested on any host. A host with a
+/// provider wraps this in an `Arc<Mutex<_>>` and supplies its platform half only;
+/// the retired browser host did exactly that with the DOM.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HostLocation {
     pub permission: LocationPermission,

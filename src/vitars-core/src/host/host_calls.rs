@@ -1146,9 +1146,8 @@ pub struct VitaState {
     /// The abort handler, the scheduler's trap record and later handler-side faults
     /// all write here; the run-end summary reads it back.
     pub faults: crate::fault::FaultLog,
-    // `Send` so a `VitaEnv` can be the data of a wasmtime async Store (the
-    // cooperative scheduler runs the guest on a fiber, which wasmtime may resume
-    // on any thread). Everything stays single-threaded in practice.
+    // `Send` so a `VitaEnv` can move to the thread that runs the guest.
+    // Everything stays single-threaded in practice.
     pub world: Box<dyn World + Send>,
     /// The audio-output sink every `sceAudioOut` port feeds. A `NullSink` by default
     /// (silent), replaced by a host that wants real playback (native device / Web
@@ -1750,8 +1749,8 @@ mod subsystem_tests;
 /// half the speed, so nothing in a capture points at it. It was in fact broken for its entire
 /// life on the only engine that runs it, and the symptom was "the phone is slow".
 ///
-/// The native engine does not stamp by default (wasmtime bills every operator, so the marks
-/// would speed the guest clock up), which is exactly why these are unit tests over a fake
+/// The native engine does not stamp by default, which is exactly why these are
+/// unit tests over a fake
 /// backing rather than something the desktop's own runs would have caught.
 #[cfg(test)]
 #[path = "../gpu/texture_snapshot_stamp_tests.rs"]

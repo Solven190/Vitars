@@ -7,6 +7,10 @@
 //! encoder. The rules - what a setting is, which knob it means, what a title record holds -
 //! are the shared ones in `vitars-frontend`; this file is only the drawing and the wiring.
 //! Where the desktop has no use for a control (the touch pad) it says so here.
+//!
+//! The retired browser UI is this shell's design reference, so comments naming
+//! "the browser's" panel, menu or control describe that historical source,
+//! not a second front end.
 
 mod import;
 mod play;
@@ -1077,8 +1081,8 @@ impl Shell {
                 crate::log::file_line(&format!("playing {} ({}), loaded in {:.1} s", l.title, l.title_id, l.started.elapsed().as_secs_f32()));
                 self.session = Some(session);
                 self.playing = Some(l.title_id.clone());
-                // Fullscreen on start - the browser's setting. On a desktop `Automatic` plays in the
-                // window (it takes over the screen only on a touch device).
+                // Fullscreen on start: only `Always` takes over the screen; `Auto`
+                // and `Never` play in the window.
                 if l.settings.fullscreen_on_start == FullscreenStart::Always && !self.is_fullscreen() {
                     if let Some(w) = self.window.as_ref() {
                         w.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
@@ -2553,7 +2557,7 @@ fn scaling_label(s: Scaling) -> &'static str {
 
 fn fullscreen_label(f: FullscreenStart) -> &'static str {
     match f {
-        FullscreenStart::Auto => "Automatic (touch screens)",
+        FullscreenStart::Auto => "Automatic (window)",
         FullscreenStart::Always => "Always",
         FullscreenStart::Never => "Never",
     }
