@@ -10,23 +10,30 @@ same HLE runtime, the same GXM renderer, and the same Dynarmic CPU
 engine on both. There is no browser build.
 
 **Early days.** Some commercial games boot and play. Many do not.
-Homebrew works. See the FAQ before expecting much.
+Some homebrew works. See the FAQ before expecting much.
 
 ## Android
 
 The Android app (`android/`, Kotlin + Jetpack Compose) is the primary
 target. Its Rust core is `src/vitars-android`, built as
 `libvitars_android.so` and driven from Kotlin over JNI. CI builds a
-release APK for arm64; see `.github/workflows/android.yml` for the
-exact toolchain (NDK, CMake, cargo-ndk, Boost headers).
+release APK for arm64-v8a only, published as a CI artifact; see
+`.github/workflows/android.yml` for the exact toolchain (NDK, CMake,
+cargo-ndk, Boost headers). There is no other Android architecture
+build.
 
-Games you add are stored on the device and stay there.
+Import accepts a package with its licence, a game folder, a `.zip`,
+or a `.vpk`. Encrypted retail executables are refused; games must be
+decrypted dumps from your own console. Games you add are stored on
+the device and stay there.
 
 ## Desktop
 
-The desktop app (`src/vitars-desktop`, a winit + egui shell)
-runs the same core on Windows, macOS, and Linux. It is built from
-source; see [Build](#build) below.
+The desktop app (`src/vitars-desktop`, a winit + egui shell) shares
+the same core, with code for Windows, macOS, and Linux. Android is
+the primary target, and the Windows build is not yet proven to link
+and run on a real Windows machine. Desktop is built from source; see
+[Build](#build) below.
 
 ## FAQ
 
@@ -73,9 +80,10 @@ not a promise that a listed game is playable from start to finish.
 
 #### Why is it slow on my phone?
 
-Often it is not. Demanding scenes are where it gives out, because a
-phone does the same work as a desktop with roughly a third of the
-CPU, and full speed in those is not always reachable.
+Many games run below full speed today, and graphics correctness is
+still being worked on. Performance is a later stage of the plan;
+demanding scenes give out first, because a phone does the same work
+as a desktop with roughly a third of the CPU.
 
 #### Does anything get uploaded?
 
@@ -131,16 +139,19 @@ supply only their window, input, audio, and storage.
 
 Both hosts build the same Dynarmic-only core, so both need a C++
 compiler, CMake, the Dynarmic submodule, and pre-fetched Boost 1.83
-headers (see [the Dynarmic engine](#dynarmic-engine) below). The Rust
-toolchain is pinned in `rust-toolchain.toml`. Contributors should read
-[CONTRIBUTING.md](CONTRIBUTING.md) before changing code or comments.
+headers from [boost.org](https://www.boost.org/releases/1.83.0/) (see
+[the Dynarmic engine](#dynarmic-engine) below). The Rust toolchain is
+pinned in `rust-toolchain.toml`. Contributors should read
+[CONTRIBUTING.md](CONTRIBUTING.md) before changing code or comments,
+[docs/structure.md](docs/structure.md) for the layout, and
+[IMPLEMENTATION_MAP.md](IMPLEMENTATION_MAP.md) for the plan.
 
 ```
 git submodule update --init third_party/dynarmic
 
 # desktop
 VITARS_BOOST_DIR=/path/to/boost-1.83.0 \
-  cargo build --release -p vitars-desktop --manifest-path Cargo.toml
+  cargo build --release --locked -p vitars-desktop --manifest-path Cargo.toml
 ```
 
 Android additionally needs the Android SDK/NDK, a JDK, and cargo-ndk;
@@ -150,7 +161,7 @@ with `ANDROID_NDK_HOME` and `VITARS_BOOST_DIR` set:
 ```
 cargo ndk --platform 29 -t arm64-v8a \
   -o android/app/src/main/jniLibs \
-  build --release -p vitars-android --features dynarmic
+  build --release --locked -p vitars-android --features dynarmic
 cd android && ./gradlew assembleRelease
 ```
 
@@ -190,8 +201,10 @@ git submodule update --init third_party/dynarmic
 
 MIT, see [LICENSE](LICENSE).
 
-Developed clean-room, with no copyleft code. Built from these
-permissive or neutral references:
+Vitars began from an earlier MIT-licensed project and is now
+developed independently, with no copyleft code copied. Dynarmic is
+included as our fork of Vita3K/dynarmic under 0BSD, as described
+above. Built from these permissive or neutral references:
 
 - [vita-headers](https://github.com/vitasdk/vita-headers) (MIT) for
   the `sce*` API surface and NID database.
