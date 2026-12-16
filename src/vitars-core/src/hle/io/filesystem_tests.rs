@@ -992,6 +992,70 @@ fn remove_through_a_translucent_overlay_deletes_the_seen_copy() {
     assert_eq!(st.io_remove("app0:data/file"), SCE_ERROR_ERRNO_ENOENT);
 }
 
+#[test]
+fn exclusive_create_refuses_a_name_seen_through_a_writable_overlay() {
+    // O_CREAT|O_EXCL promises the name did not exist. A file only in the
+    // shadowed tree is a name the guest sees, so the exclusive create
+    // refuses it instead of silently shadowing it with a new src file -
+    // the same seen-name rule mkdir and rename-onto already apply.
+    let mut st = state();
+    st.add_file("app0:data/taken", b"dst".to_vec());
+    st.add_file("app0:data/dir/file", b"x".to_vec());
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_WRITABLE,
+        "app0:data",
+        "ux0:overlay",
+    ))
+    .unwrap();
+    assert_eq!(
+        st.io_open(
+            "app0:data/taken",
+            SCE_O_WRONLY | SCE_O_CREAT | SCE_O_EXCL
+        ),
+        SCE_ERROR_ERRNO_EEXIST
+    );
+    assert_eq!(st.file_bytes("ux0:overlay/taken"), None);
+    assert_eq!(st.file_bytes("app0:data/taken"), Some(&b"dst"[..]));
+    // A seen directory name refuses the same way.
+    assert_eq!(
+        st.io_open("app0:data/dir", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_EXCL),
+        SCE_ERROR_ERRNO_EEXIST
+    );
+    // A name the guest does not see still creates in src, and a plain
+    // creating open over the seen name keeps shadowing it as before.
+    let fd = st.io_open(
+        "app0:data/fresh",
+        SCE_O_WRONLY | SCE_O_CREAT | SCE_O_EXCL,
+    );
+    assert!(fd >= 3);
+    assert_eq!(st.io_close(fd), 0);
+    assert_eq!(st.file_bytes("ux0:overlay/fresh"), Some(&b""[..]));
+    let fd = st.io_open("app0:data/taken", SCE_O_WRONLY | SCE_O_CREAT);
+    assert!(fd >= 3);
+    assert_eq!(st.io_close(fd), 0);
+    assert_eq!(st.file_bytes("ux0:overlay/taken"), Some(&b""[..]));
+
+    // An opaque overlay hides the shadowed name, so the exclusive
+    // create rightly succeeds in src: the refusal is about the name
+    // the guest sees, not about the tree underneath.
+    let mut st = state();
+    st.add_file("app0:data/taken", b"dst".to_vec());
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_OPAQUE,
+        "app0:data",
+        "ux0:overlay",
+    ))
+    .unwrap();
+    let fd = st.io_open(
+        "app0:data/taken",
+        SCE_O_WRONLY | SCE_O_CREAT | SCE_O_EXCL,
+    );
+    assert!(fd >= 3);
+    assert_eq!(st.io_close(fd), 0);
+    assert_eq!(st.file_bytes("ux0:overlay/taken"), Some(&b""[..]));
+    assert_eq!(st.file_bytes("app0:data/taken"), Some(&b"dst"[..]));
+}
+
 fn listing(st: &mut VitaState, path: &str) -> Vec<DirEntry> {
     let fd = st.io_dopen(path);
     assert!(fd >= 3, "dopen {path} -> {fd}");

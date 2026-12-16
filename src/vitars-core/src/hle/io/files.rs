@@ -797,12 +797,18 @@ impl FileTable {
         if !readable && !writable {
             return SCE_ERROR_ERRNO_EINVAL;
         }
+        let exists = self.has(&path);
+        // An exclusive create refuses any existing name, directory
+        // included, with EEXIST - the same answer the overlay seen-name
+        // check gives for a name only in the shadowed tree.
+        if (exists || self.is_dir(&path))
+            && flags & SCE_O_CREAT != 0
+            && flags & SCE_O_EXCL != 0
+        {
+            return SCE_ERROR_ERRNO_EEXIST;
+        }
         if path.is_empty() || path.ends_with(':') || self.is_dir(&path) {
             return SCE_ERROR_ERRNO_EISDIR;
-        }
-        let exists = self.has(&path);
-        if exists && flags & SCE_O_CREAT != 0 && flags & SCE_O_EXCL != 0 {
-            return SCE_ERROR_ERRNO_EEXIST;
         }
 
         if !exists {

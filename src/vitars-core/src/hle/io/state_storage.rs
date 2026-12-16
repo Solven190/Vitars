@@ -238,6 +238,20 @@ impl VitaState {
             FiosResolveIntent::Read
         };
         let resolved = self.fios_resolve_with_intent(path, 0, u8::MAX, intent);
+        // An exclusive create promises the name did not exist. Write
+        // resolution lands in a writable overlay's src, so without this
+        // check a name only in the shadowed tree would be silently
+        // shadowed instead of refused - the seen-name rule mkdir and
+        // rename-onto already apply. When both resolves agree, the
+        // table's own exclusive check decides.
+        if flags & super::files::SCE_O_CREAT != 0 && flags & super::files::SCE_O_EXCL != 0 {
+            let seen = self.fios_resolve(path, 0, u8::MAX);
+            if seen != resolved && (self.fs.size_of(&seen).is_some() || self.io_is_dir(&seen)) {
+                let err = super::files::SCE_ERROR_ERRNO_EEXIST;
+                self.journal(|| format!("open {path:?} {flags:#x} -> {err}"));
+                return err;
+            }
+        }
         self.io_open_resolved(&resolved, flags)
     }
 
