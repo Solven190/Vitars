@@ -67,10 +67,9 @@ because most of them need that game to investigate.
 
 #### Which games work?
 
-The [compatibility list](docs/compatibility.md) records games tested
-on a real phone and the furthest point each one reached. It is a
-record of what was observed, not a promise that a listed game is
-playable from start to finish.
+The [compatibility list](docs/compatibility.md) records games and the
+furthest point each one reached. It is a record of what was observed,
+not a promise that a listed game is playable from start to finish.
 
 #### Why is it slow on my phone?
 
