@@ -221,7 +221,30 @@ impl VitaState {
     }
 
     /// sceIoOpen: returns a new fd or a negative errno.
+    ///
+    /// The guest path is resolved through the FIOS2 overlays first, as the
+    /// kernel overlay layer does for an ordinary open: a title that
+    /// registers an overlay and then opens the remapped path through
+    /// SceIo (or a system service opening on its behalf, as the movie
+    /// player does) reaches the overlay copy. A write access mode
+    /// resolves with write intent, so a writable overlay creates in its
+    /// `src` instead of the shadowed tree. Internal system paths do not
+    /// come through here - they read the raw table (`read_file`,
+    /// `list_dir`) - so trophy/LiveArea/save data under an overlaid
+    /// prefix is never redirected.
     pub fn io_open(&mut self, path: &str, flags: u32) -> i32 {
+        let intent = if flags & super::files::SCE_O_WRONLY != 0 {
+            FiosResolveIntent::Write
+        } else {
+            FiosResolveIntent::Read
+        };
+        let resolved = self.fios_resolve_with_intent(path, 0, u8::MAX, intent);
+        self.io_open_resolved(&resolved, flags)
+    }
+
+    /// Open an already-resolved (or deliberately raw) path: the body of
+    /// [`Self::io_open`] under the overlay resolution.
+    fn io_open_resolved(&mut self, path: &str, flags: u32) -> i32 {
         // >>> `tty0:` IS THE CONSOLE. A newer newlib does not ask the kernel for its standard
         // descriptors (`sceKernelGetStdout`), it OPENS them: `sceIoOpen("tty0:", O_RDONLY)` for
         // stdin and `O_WRONLY` twice for stdout and stderr. Refused as a missing file, a C
@@ -650,7 +673,10 @@ impl VitaState {
                 continue;
             };
             let candidate = format!("{}{rest}", normalize_overlay_path(&o.src));
-            let exists = |p: &str| self.io_size(p).is_some() || self.io_is_dir(p);
+            // Raw table lookups: existence here is about the candidate
+            // itself, and routing it back through overlay resolution
+            // would re-walk overlays this walk is already composing.
+            let exists = |p: &str| self.fs.size_of(p).is_some() || self.io_is_dir(p);
             cur = match o.kind {
                 SCE_FIOS_OVERLAY_TYPE_OPAQUE => candidate,
                 SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT => {
@@ -814,7 +840,20 @@ impl VitaState {
     }
 
     /// File size for sceIoGetstat, or None if the path does not exist.
+    /// The guest path is resolved through the FIOS2 overlays first, as
+    /// in [`Self::io_open`], so a stat and the open that follows it name
+    /// the same copy.
     pub fn io_size(&self, path: &str) -> Option<u64> {
+        let resolved = self.fios_resolve(path, 0, u8::MAX);
+        self.io_size_raw(&resolved)
+    }
+
+    /// File size of an already-resolved (or deliberately raw) path: the
+    /// body of [`Self::io_size`] under the overlay resolution. The
+    /// getstat handler resolves once and stats through here, so the
+    /// size, mtime, overrides and directory answer all describe the
+    /// same resolved copy instead of re-walking the overlays per field.
+    pub fn io_size_raw(&self, path: &str) -> Option<u64> {
         let r = self.fs.size_of(path);
         tracing::trace!(target: "vitaslop::io", path, size = r.unwrap_or(u64::MAX), found = r.is_some(), "getstat");
         io_journal::push(|| {

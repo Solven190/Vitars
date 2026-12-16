@@ -692,7 +692,11 @@ fn a_guest_write_stamps_the_file_newer_than_an_older_write() {
     // Neither copy has an age: dst wins.
     assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "app0:data/file");
     // Writing dst stamps it; advancing the guest clock and writing src
-    // stamps src newer, and the same again the other way round.
+    // stamps src newer, and the same again the other way round. The
+    // writes name each copy directly, so application overlays are
+    // disabled for them - an ordinary open would resolve to whichever
+    // copy is currently newer instead of the one named.
+    st.fios_overlay_set_disabled(true);
     let fd = st.io_open("app0:data/file", SCE_O_RDWR);
     assert!(fd >= 3);
     assert_eq!(st.io_write(fd, b"dst"), Some(3));
@@ -702,12 +706,15 @@ fn a_guest_write_stamps_the_file_newer_than_an_older_write() {
     assert!(fd >= 3);
     assert_eq!(st.io_write(fd, b"src"), Some(3));
     st.io_close(fd);
+    st.fios_overlay_set_disabled(false);
     assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "ux0:overlay/file");
     st.charge_cpu_quantum(1_000_000);
+    st.fios_overlay_set_disabled(true);
     let fd = st.io_open("app0:data/file", SCE_O_RDWR);
     assert!(fd >= 3);
     assert_eq!(st.io_write(fd, b"dst"), Some(3));
     st.io_close(fd);
+    st.fios_overlay_set_disabled(false);
     assert_eq!(st.fios_resolve("app0:data/file", 0, 255), "app0:data/file");
 }
 
@@ -750,6 +757,59 @@ fn overlay_resolution_normalizes_escape_attempts() {
         st.fios_resolve("app0:data/sub/../../secret", 0, 255),
         "app0:secret"
     );
+}
+
+#[test]
+fn ordinary_open_and_stat_apply_overlays() {
+    // A title registers an overlay, then reaches the remapped tree through
+    // ordinary SceIo (or a system service opening on its behalf, as the
+    // movie player does): the open and the stat must land on the overlay
+    // copy, not miss on the shadowed original. Internal raw reads stay
+    // raw, so system data under an overlaid prefix is not redirected.
+    let mut st = state();
+    st.add_file("app0:data/file", b"dst".to_vec());
+    st.add_file("ux0:overlay/file", b"src-longer".to_vec());
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT,
+        "app0:data",
+        "ux0:overlay",
+    ))
+    .unwrap();
+    assert_eq!(st.io_size("app0:data/file"), Some(10));
+    let fd = st.io_open("app0:data/file", SCE_O_RDONLY);
+    assert!(fd >= 3);
+    assert_eq!(st.io_read(fd, 16), Some(b"src-longer".to_vec()));
+    st.io_close(fd);
+    // The raw internal view still names the file it names.
+    assert_eq!(st.read_file("app0:data/file").as_deref(), Some(&b"dst"[..]));
+    // A thread that disabled application overlays reaches the original.
+    st.fios_overlay_set_disabled(true);
+    assert_eq!(st.io_size("app0:data/file"), Some(3));
+    let fd = st.io_open("app0:data/file", SCE_O_RDONLY);
+    assert!(fd >= 3);
+    assert_eq!(st.io_read(fd, 16), Some(b"dst".to_vec()));
+    st.io_close(fd);
+    st.fios_overlay_set_disabled(false);
+
+    // A write open through a writable overlay creates in src, never in
+    // the shadowed dst tree; a read open still falls back while src is
+    // empty.
+    let mut st = state();
+    st.add_file("app0:data/file", b"dst".to_vec());
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_WRITABLE,
+        "app0:data",
+        "ux0:overlay",
+    ))
+    .unwrap();
+    assert_eq!(st.io_size("app0:data/file"), Some(3));
+    let fd = st.io_open("app0:data/new", SCE_O_WRONLY | SCE_O_CREAT);
+    assert!(fd >= 3);
+    assert_eq!(st.io_write(fd, b"new"), Some(3));
+    st.io_close(fd);
+    assert_eq!(st.file_bytes("ux0:overlay/new"), Some(&b"new"[..]));
+    assert_eq!(st.file_bytes("app0:data/new"), None);
+    assert_eq!(st.io_size("app0:data/new"), Some(3));
 }
 
 #[test]

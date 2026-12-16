@@ -126,13 +126,12 @@ impl FiosOverlays {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         overlay.id = id;
-        // SAY THAT A PATH REMAP EXISTS. Overlays are consulted ONLY by the FIOS2 resolve NIDs;
-        // a raw `sceIoOpen` does not apply them. So a title that registers one and then opens a
-        // remapped path through some OTHER system module gets a miss here that hardware would
-        // resolve - and the miss is silent everywhere except in whatever that module reports.
-        // One title's intro movie opens `data/Videos/intro.mp4` through SceMp4 and fails
-        // (`0x80010002`) while all of its other assets load, which is exactly that shape.
-        // Listing the overlays makes it checkable instead of theoretical.
+        // SAY THAT A PATH REMAP EXISTS. Ordinary `sceIoOpen`/`sceIoGetstat`
+        // apply overlays, but the remaining path operations (mkdir,
+        // rmdir, remove, rename, chstat, directory listing) do not yet, so a
+        // title reaching a remapped path through one of those still gets
+        // a miss hardware would resolve. Listing the overlays makes that
+        // checkable instead of theoretical.
         tracing::info!(
             target: "vitaslop::status",
             id,
@@ -140,7 +139,7 @@ impl FiosOverlays {
             kind = overlay.kind,
             dst = %overlay.dst,
             src = %overlay.src,
-            "fios overlay registered (a path REMAP; raw sceIoOpen does NOT apply these)"
+            "fios overlay registered (a path REMAP applied by sceIoOpen/sceIoGetstat)"
         );
         let at = self
             .overlays

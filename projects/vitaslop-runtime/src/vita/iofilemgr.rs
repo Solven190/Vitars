@@ -477,8 +477,12 @@ fn apply_stat_override(ctx: &mut GuestCtx, st: &VitaState, path: &str, stat_addr
 
 #[hostcall]
 pub(super) fn io_getstat(ctx: &mut GuestCtx, st: &mut VitaState, file: Ptr, stat: Ptr) -> i32 {
-    let path = read_cstr(ctx, file.addr());
-    match st.io_size(&path) {
+    let raw = read_cstr(ctx, file.addr());
+    // Resolve through the FIOS2 overlays once, as an ordinary open does,
+    // so size, mtime, overrides and the directory answer below all
+    // describe the same copy the guest would open.
+    let path = st.fios_resolve(&raw, 0, u8::MAX);
+    match st.io_size_raw(&path) {
         Some(size) => {
             write_file_stat(ctx, stat.addr(), size, st.io_mtime_us(&path));
             apply_stat_override(ctx, st, &path, stat.addr());
@@ -1234,6 +1238,46 @@ mod tests {
         with_ctx(&mut regs, &mut mem, |ctx| io_getstat(ctx, &mut st));
         assert_eq!(regs[0], 0);
         assert!(mem[348..364].iter().all(|&b| b == 0), "no mtime, no date");
+    }
+
+    #[test]
+    fn getstat_applies_overlays_to_size_mtime_and_directories() {
+        // sceIoGetstat names the same copy sceIoOpen would open: the
+        // overlay file's size and mtime, and a directory that exists
+        // only in the overlay tree stats as a directory.
+        let mut st = state();
+        st.add_file("app0:data/file", b"dst".to_vec());
+        st.add_file_with_mtime(
+            "ux0:overlay/file",
+            b"src-longer".to_vec(),
+            Some(1_704_067_200_000_000),
+        );
+        st.add_file("ux0:overlay/only/inner", b"x".to_vec());
+        st.fios_overlay_add(crate::host_calls::FiosOverlay {
+            id: 0,
+            kind: 1,
+            order: 0,
+            pid: 0,
+            dst: "app0:data".into(),
+            src: "ux0:overlay".into(),
+        })
+        .unwrap();
+        let mut mem = vec![0xAAu8; 4096];
+        mem[200..215].copy_from_slice(b"app0:data/file\0");
+        mem[215..230].copy_from_slice(b"app0:data/only\0");
+        let mut regs = [0u32; 16];
+        regs[0] = 200;
+        regs[1] = 100;
+        with_ctx(&mut regs, &mut mem, |ctx| io_getstat(ctx, &mut st));
+        assert_eq!(regs[0], 0);
+        assert_eq!(&mem[108..116], &10u64.to_le_bytes());
+        assert_eq!(&mem[148..150], &2024u16.to_le_bytes());
+        let mut regs = [0u32; 16];
+        regs[0] = 215;
+        regs[1] = 300;
+        with_ctx(&mut regs, &mut mem, |ctx| io_getstat(ctx, &mut st));
+        assert_eq!(regs[0], 0);
+        assert_eq!(&mem[300..304], &STAT_MODE_DIR.to_le_bytes());
     }
 
     #[test]
