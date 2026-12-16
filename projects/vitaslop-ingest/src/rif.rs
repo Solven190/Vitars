@@ -93,17 +93,15 @@ impl Rif {
 
 /// Why pasted text is not even shaped like a zRIF, when that is plain.
 ///
-/// A real zRIF is the base64 of a zlib stream with a preset dictionary, so
-/// it always opens with the same three characters and runs to roughly
-/// ninety characters. Text that fails that shape is some other key or a
-/// truncated copy, and saying so beats a bare "invalid".
+/// A real zRIF is the base64 of a zlib stream, usually with a preset
+/// dictionary, and runs to roughly ninety characters. Text far shorter
+/// than that is some other key or a truncated copy, and saying so beats a
+/// bare "invalid". The opening characters vary with the zlib window and
+/// dictionary use, so they are not part of the shape.
 pub fn zrif_shape_hint(text: &str) -> Option<&'static str> {
     let stripped: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     if stripped.len() < 70 {
         return Some("text is too short to be a zRIF licence");
-    }
-    if !stripped.starts_with("KO5") {
-        return Some("text does not start like a zRIF licence");
     }
     None
 }
@@ -145,22 +143,35 @@ fn decode_zrif_candidate(text: &str) -> Result<Vec<u8>, Error> {
     if compressed.len() < 11 || compressed.len() > 1024 {
         return Err(Error::BadMagic("zRIF licence"));
     }
+    // A zRIF is a zlib stream, but writers differ: the preset dictionary
+    // form at a 1 KiB window is the common one, while other tools emit a
+    // larger window or no dictionary at all. Accept every sound zlib
+    // header instead of only the common one; the dictionary checksum,
+    // the stream Adler and the fake-RIF checks below still decide.
     let cmf = compressed[0];
     let flg = compressed[1];
-    if cmf != 0x28
-        || flg & 0x20 == 0
+    if cmf & 0x0f != 8
+        || cmf >> 4 > 7
         || !((u16::from(cmf) << 8) | u16::from(flg)).is_multiple_of(31)
     {
         return Err(Error::BadMagic("zRIF licence"));
     }
-
-    let dict = zrif_dictionary()?;
-    let dict_adler = u32::from_be_bytes(
-        compressed[2..6]
-            .try_into()
-            .map_err(|_| Error::BadMagic("zRIF licence"))?,
-    );
-    if dict_adler != adler32(&dict) {
+    let dict = if flg & 0x20 != 0 {
+        let dict = zrif_dictionary()?;
+        let dict_adler = u32::from_be_bytes(
+            compressed[2..6]
+                .try_into()
+                .map_err(|_| Error::BadMagic("zRIF licence"))?,
+        );
+        if dict_adler != adler32(&dict) {
+            return Err(Error::BadMagic("zRIF licence"));
+        }
+        dict
+    } else {
+        Vec::new()
+    };
+    let header_len = if dict.is_empty() { 2 } else { 6 };
+    if compressed.len() < header_len + 5 {
         return Err(Error::BadMagic("zRIF licence"));
     }
     let expected_adler = u32::from_be_bytes(
@@ -168,17 +179,18 @@ fn decode_zrif_candidate(text: &str) -> Result<Vec<u8>, Error> {
             .try_into()
             .map_err(|_| Error::BadMagic("zRIF licence"))?,
     );
-    let payload = &compressed[6..compressed.len() - 4];
+    let payload = &compressed[header_len..compressed.len() - 4];
 
     // The dictionary is the output window preceding the licence.
-    let mut out = vec![0u8; ZRIF_DICT_LEN + RIF_LEN + 1];
-    out[..ZRIF_DICT_LEN].copy_from_slice(&dict);
+    let window = dict.len();
+    let mut out = vec![0u8; window + RIF_LEN + 1];
+    out[..window].copy_from_slice(&dict);
     let mut decompressor = Box::new(miniz_oxide::inflate::core::DecompressorOxide::new());
     let (status, consumed, written) = miniz_oxide::inflate::core::decompress(
         &mut decompressor,
         payload,
         &mut out,
-        ZRIF_DICT_LEN,
+        window,
         miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
     );
     if status != miniz_oxide::inflate::TINFLStatus::Done
@@ -187,7 +199,7 @@ fn decode_zrif_candidate(text: &str) -> Result<Vec<u8>, Error> {
     {
         return Err(Error::BadMagic("zRIF licence"));
     }
-    let rif = out[ZRIF_DICT_LEN..ZRIF_DICT_LEN + RIF_LEN].to_vec();
+    let rif = out[window..window + RIF_LEN].to_vec();
     if adler32(&rif) != expected_adler {
         return Err(Error::BadMagic("zRIF licence"));
     }
@@ -380,10 +392,29 @@ mod tests {
     }
 
     #[test]
+    fn decodes_zrif_zlib_variants() {
+        // Same synthetic licence, re-encoded by other zlib writers: a larger
+        // window with the preset dictionary, and no dictionary at all. Both
+        // are sound zRIF text a licence tool can hand out, so neither may be
+        // refused for its header alone.
+        for variant in [
+            "ePlifR1dQ+eHBoCM1XV0cnYBmw+y38DQyNjE1MzcwhIk7OqGz3+MTMwsrGzsHJxc3Dy8fPwCozE+uAEAbTsMaQ==",
+            "SOZifR1dQ+eHBoCM1XV0cnYBmw+y38DQyNjE1MzcwhIk7OqGz3+MTMwsrGzsHJxc3Dy8fPwCozE+uAEAbTsMaQ==",
+            "eNpjYGQAQab3Z1d3prsqM4YGGACBrqOTswuIYRgP5BgYGhmbmJqZW1iChF3dGPAARiZmFlY2dg5OLm4eXj5+AYZRMKgBAG07DGk=",
+        ] {
+            let rif = decode_zrif(variant).expect("decode zRIF variant");
+            let parsed = Rif::parse(&rif).expect("parse decoded RIF");
+            assert!(parsed.is_fake());
+            assert_eq!(parsed.content_id, "UP0000-ABCD00001_00-0123456789ABCDEF");
+            assert!(zrif_shape_hint(variant).is_none());
+        }
+    }
+
+    #[test]
     fn zrif_shape_hint_names_non_zrif_text() {
         assert!(zrif_shape_hint(SYNTHETIC_ZRIF).is_none());
         assert!(zrif_shape_hint("aGVsbG8=").is_some());
-        assert!(zrif_shape_hint(&"A".repeat(88)).is_some());
+        assert!(zrif_shape_hint(&"A".repeat(88)).is_none());
     }
 
     #[test]

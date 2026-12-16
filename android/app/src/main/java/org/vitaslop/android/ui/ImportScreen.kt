@@ -375,7 +375,7 @@ fun ImportScreen(
                                     onValueChange = { pkgZrif = it.take(2048) },
                                     label = { Text(stringResource(R.string.import_zrif)) },
                                     placeholder = { Text(stringResource(R.string.import_zrif_hint)) },
-                                    maxLines = 3,
+                                    maxLines = 6,
                                     colors = TextFieldDefaults.colors(
                                         focusedContainerColor = Color.Transparent,
                                         unfocusedContainerColor = Color.Transparent,
