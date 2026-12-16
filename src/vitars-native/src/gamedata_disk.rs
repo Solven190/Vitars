@@ -2,8 +2,8 @@
 //! with files, so a native run keeps a title's progress across invocations.
 //!
 //! # There is one definition of what a save IS, and it is not here
-//! `vitaslop_runtime::gamedata` decides what may be in a container and
-//! `vitaslop_runtime::host_calls::is_persisted_mount` decides what is collected into one. This
+//! `vitars_runtime::gamedata` decides what may be in a container and
+//! `vitars_runtime::host_calls::is_persisted_mount` decides what is collected into one. This
 //! module moves opaque bytes between that container and a file. It cannot widen the export
 //! set, and an imported container is checked by the same parser the browser uses, so the two
 //! backends cannot drift into disagreeing about what a save is.
@@ -24,8 +24,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use vitaslop_runtime::gamedata::GameData;
-use vitaslop_runtime::host_calls::VitaState;
+use vitars_runtime::gamedata::GameData;
+use vitars_runtime::host_calls::VitaState;
 
 /// The container's file name inside a title's save directory. The same name the browser
 /// stores under, so a file copied from one to the other is the file the other expects.
@@ -82,7 +82,7 @@ impl SaveStore {
     /// deliberate - a save under an imperfect name beats no save - but the caller is
     /// expected to SAY which it used, because the two are not interchangeable.
     pub fn title_for(game_dir: &str, sfo: Option<&[u8]>) -> (String, bool) {
-        match sfo.and_then(vitaslop_ingest::sfo::title_id) {
+        match sfo.and_then(vitars_ingest::sfo::title_id) {
             Some(id) => (id, true),
             None => (Self::title_from_game_dir(game_dir), false),
         }
@@ -123,7 +123,7 @@ impl SaveStore {
         let (data, refused) = GameData::from_zip(&bytes).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("{}: not a vitaslop game-data container: {e}", path.display()),
+                format!("{}: not a vitars game-data container: {e}", path.display()),
             )
         })?;
         let report = st.restore_game_data(&data);
@@ -197,7 +197,7 @@ impl SaveStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vitaslop_runtime::DeterministicWorld;
+    use vitars_runtime::DeterministicWorld;
 
     fn new_state() -> VitaState {
         VitaState::new(0x1000, 0x10000, Box::new(DeterministicWorld::default()))
@@ -209,7 +209,7 @@ mod tests {
     #[test]
     fn a_save_written_to_disk_comes_back_in_the_next_run() {
         let root = std::env::temp_dir().join(format!(
-            "vitaslop-savestore-{}-{:?}",
+            "vitars-savestore-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
