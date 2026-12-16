@@ -1577,9 +1577,9 @@ fn import_dump(
     let total: u64 = names.iter().map(|n| src.size(n).unwrap_or(0)).sum();
     let mut done = 0u64;
     let manifest = under(root, DUMP_MANIFEST);
-    let (content_id, manifest_text) = {
-        let m = read_whole(src, &manifest)?;
-        let m = String::from_utf8_lossy(&m).into_owned();
+    let (content_id, manifest_bytes) = {
+        let bytes = read_whole(src, &manifest)?;
+        let m = String::from_utf8_lossy(&bytes);
         if !is_dump_magic(m.lines().next()) {
             return Err(Error::BadMagic("dump manifest"));
         }
@@ -1587,15 +1587,7 @@ fn import_dump(
             .lines()
             .find_map(|l| l.strip_prefix("content_id=").map(str::to_string))
             .unwrap_or_default();
-        let mut lines = m.lines();
-        let _ = lines.next();
-        let mut text = String::from(DUMP_MAGIC);
-        text.push('\n');
-        for line in lines {
-            text.push_str(line);
-            text.push('\n');
-        }
-        (content_id, text)
+        (content_id, bytes)
     };
     for n in names.iter().filter(|n| **n != manifest) {
         let rel = &n[prefix.len()..];
@@ -1610,10 +1602,17 @@ fn import_dump(
             })
         })?;
     }
-    // Last: the marker.
-    sink.begin(DUMP_MANIFEST, manifest_text.len() as u64)?;
-    sink.write(manifest_text.as_bytes())?;
+    // Last: the marker, byte for byte as it arrived.
+    sink.begin(DUMP_MANIFEST, manifest_bytes.len() as u64)?;
+    sink.write(&manifest_bytes)?;
     sink.finish()?;
+    done += manifest_bytes.len() as u64;
+    progress(Progress {
+        stage: "copy",
+        file: DUMP_MANIFEST,
+        done,
+        total,
+    })?;
     Ok(content_id)
 }
 
