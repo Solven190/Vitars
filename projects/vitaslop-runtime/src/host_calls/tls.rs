@@ -11,8 +11,9 @@ use super::TLS_KEY_MAX;
 /// Per-thread storage. See the module docs.
 #[derive(Default)]
 pub(super) struct ThreadLocalStorage {
-    /// The main executable's TLS template `(init image address, initialized byte
-    /// count, full block size)`, from [`crate::link::LinkedProgram::tls_template`].
+    /// The combined TLS template `(init image address, initialized byte count,
+    /// full block size)`, from [`crate::link::LinkedProgram::tls_template`]:
+    /// the main module at offset 0, each library in its own sub-block.
     /// Each thread gets a private block of `memsz` bytes; the compiler reaches
     /// `__thread` variables at `thread_pointer + offset`. `(0, 0, 0)` = no TLS.
     template: (u32, u32, u32),

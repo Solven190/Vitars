@@ -333,9 +333,10 @@ impl VitaState {
         self.process_param
     }
 
-    /// Record the main executable's TLS template (from
-    /// [`crate::link::LinkedProgram::tls_template`]) so each thread can be given its
-    /// own thread-local-storage block. Set once before the run.
+    /// Record the combined TLS template (from
+    /// [`crate::link::LinkedProgram::tls_template`]: the main module at offset 0,
+    /// each library in its own sub-block) so each thread can be given its own
+    /// thread-local-storage block. Set once before the run.
     #[inline]
     pub fn set_tls_template(&mut self, template: (u32, u32, u32)) {
         self.tls.set_template(template)

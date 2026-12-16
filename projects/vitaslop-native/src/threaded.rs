@@ -592,6 +592,8 @@ mod tests {
             main_entry: base + 4,
             process_param: 0,
             tls_template: (0, 0, 0),
+            tls_blocks: Vec::new(),
+            tls_var_diagnostics: Vec::new(),
             alloc_base: base + 0x10000,
             host_import_count: 0,
             unresolved_var_imports: Vec::new(),

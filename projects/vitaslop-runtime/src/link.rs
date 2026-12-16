@@ -137,13 +137,30 @@ pub struct LinkedProgram {
     /// libc's `module_start` fetches via `sceKernelGetProcessParam` to read the
     /// `SceLibcParam` heap configuration), or 0 if the module carries none.
     pub process_param: u32,
-    /// The main executable's thread-local-storage template: `(init image address,
-    /// initialized byte count, full per-thread block size)`, taken from the eboot's
-    /// `SceModuleInfo`. The host gives each thread its own copy of this block and
-    /// sets the thread pointer (`TPIDRURO`, read by `MRC p15,0,Rt,c13,c0,3`) to its
-    /// base, so `__thread` accesses at `thread_pointer + offset` land in per-thread
-    /// memory. `(0, 0, 0)` when the main module has no TLS.
+    /// The combined thread-local-storage template: `(init image address,
+    /// initialized byte count, full per-thread block size)`. The host gives each
+    /// thread its own copy of this block and sets the thread pointer (`TPIDRURO`,
+    /// read by `MRC p15,0,Rt,c13,c0,3`) to its base, so `__thread` accesses at
+    /// `thread_pointer + offset` land in per-thread memory. The main module's
+    /// template sits at offset 0 - the layout its compiled offsets assume - and
+    /// every other module's template follows in its own aligned sub-block (see
+    /// [`tls_blocks`](Self::tls_blocks)), so a library's TLS can never overlap
+    /// the main module's. When only the main module carries TLS this is exactly
+    /// its own template, unchanged. `(0, 0, 0)` when no module has TLS.
     pub tls_template: (u32, u32, u32),
+    /// Each module's sub-block inside the combined TLS template, main module
+    /// first then the rest in load order; only modules with a template appear.
+    /// This is the layout a future TLS-variable resolution binds against: a
+    /// variable at template offset `k` in module `m` lives at
+    /// `thread_pointer + block.offset + k` in each thread.
+    pub tls_blocks: Vec<TlsModuleBlock>,
+    /// Shape evidence for each entry of [`tls_var_imports`](Self::tls_var_imports),
+    /// parallel to it: whether a loaded module exports the variable, where that
+    /// export sits inside its module's TLS template, and which relocation codes
+    /// the referencing fixup sites carry. Recorded so the import/export shape
+    /// can be proven from real titles before any site is bound to a per-thread
+    /// address; until then every site stays poison-bound.
+    pub tls_var_diagnostics: Vec<TlsVarDiagnostic>,
     /// Guest address above the whole image where host allocations may begin.
     pub alloc_base: u32,
     /// Imports that resolved to neither a loaded export nor - as far as the linker
@@ -180,6 +197,37 @@ pub struct LinkedProgram {
     pub loaded_modules: Vec<LoadedModule>,
 }
 
+/// One module's sub-block inside the combined per-thread TLS block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TlsModuleBlock {
+    /// Index into [`LinkedProgram::loaded_modules`].
+    pub module_index: usize,
+    /// Byte offset of this module's template from the thread pointer.
+    pub offset: u32,
+    /// Full sub-block size (the module's `tls_memsz`).
+    pub memsz: u32,
+    /// Seedable initialized byte count (validated; 0 when the seed was dropped).
+    pub filesz: u32,
+}
+
+/// Shape evidence for one TLS-variable import. See
+/// [`LinkedProgram::tls_var_diagnostics`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsVarDiagnostic {
+    pub library_nid: u32,
+    pub var_nid: u32,
+    /// Index into [`LinkedProgram::loaded_modules`] of the module exporting
+    /// this variable, when a loaded module does.
+    pub export_module: Option<usize>,
+    /// The export address's offset inside its module's TLS template, when it
+    /// falls inside that template's `tls_memsz` range. `None` with an
+    /// `export_module` means the recorded address points elsewhere - evidence
+    /// the address is not a plain template address.
+    pub export_template_offset: Option<u32>,
+    /// Relocation codes on the referencing fixup sites, sorted and deduplicated.
+    pub fixup_codes: Vec<u8>,
+}
+
 /// One module as it sits in the linked image: what the kernel reports about it.
 #[derive(Clone)]
 pub struct LoadedModule {
@@ -198,11 +246,11 @@ pub struct LoadedModule {
     pub extab_bottom: u32,
     /// This module's TLS template `(init image address, initialized byte count,
     /// full per-thread block size)` as placed; `(0, 0, 0)` when it has none.
-    /// Only the main module's template drives per-thread storage (see
-    /// [`LinkedProgram::tls_template`]); a non-main module's is carried here so
-    /// the kernel's module query can report it, and its discard is logged.
-    /// `tls_filesz` is the validated seedable length (see `tls_seed_len`), not
-    /// the raw header value: a seed outside the image reports 0.
+    /// Every module's template is instantiated per thread in its own sub-block
+    /// (see [`LinkedProgram::tls_blocks`]); this record is what the kernel's
+    /// module query reports. `tls_filesz` is the validated seedable length (see
+    /// `tls_seed_len`), not the raw header value: a seed outside the image
+    /// reports 0.
     pub tls_vaddr: u32,
     pub tls_filesz: u32,
     pub tls_memsz: u32,
@@ -294,6 +342,68 @@ fn tls_seed_len(src: u32, filesz: u32, memsz: u32, image_len: usize) -> u32 {
         .and_then(|off| (off as usize).checked_add(filesz as usize))
         .is_some_and(|end| end <= image_len);
     if inside { filesz } else { 0 }
+}
+
+/// Largest combined TLS template the linker will lay out. Real templates are
+/// kilobytes; a header claiming more than this is malformed, and honouring it
+/// would reserve that much image and per-thread memory on its word alone.
+const TLS_COMBINED_MAX_BYTES: u32 = 16 * 1024 * 1024;
+
+/// Lay out the combined per-thread TLS block: the main module (last in load
+/// order) at offset 0, then every other module with a template in load order,
+/// each 16-byte aligned so a NEON `__thread` variable keeps its alignment.
+/// Returns `(module_index, offset, memsz)` per module with a template plus the
+/// total block size, or `None` when the total overflows or exceeds
+/// [`TLS_COMBINED_MAX_BYTES`] - the caller then falls back to the main
+/// module's template alone rather than trusting the headers.
+fn tls_layout(modules: &[Module]) -> Option<(Vec<(usize, u32, u32)>, u32)> {
+    let Some(main) = modules.len().checked_sub(1) else {
+        return Some((Vec::new(), 0));
+    };
+    let order = std::iter::once(main).chain((0..modules.len()).filter(|&i| i != main));
+    let mut blocks = Vec::new();
+    let mut total = 0u32;
+    for i in order {
+        let memsz = modules[i].tls_memsz;
+        if memsz == 0 {
+            continue;
+        }
+        let offset = align_up(total, 16);
+        total = offset.checked_add(memsz)?;
+        if total > TLS_COMBINED_MAX_BYTES {
+            return None;
+        }
+        blocks.push((i, offset, memsz));
+    }
+    Some((blocks, total))
+}
+
+/// The relocation codes on one variable-import fixup blob's sites, mirroring
+/// the walk in `apply_var_fixups`. Bounded by the blob's declared length and
+/// the image; a malformed blob yields the codes read so far. Diagnostics only.
+fn fixup_codes(image: &[u8], blob_ptr: u32) -> Vec<u8> {
+    let rd32 = |addr: u32| -> Option<u32> {
+        let o = addr.checked_sub(IMAGE_BASE)? as usize;
+        image
+            .get(o..o + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let mut codes = Vec::new();
+    let Some(header) = rd32(blob_ptr) else {
+        return codes;
+    };
+    let byte_len = (header >> 4) as usize;
+    let mut entry_addr = blob_ptr.wrapping_add(4);
+    let mut remaining = byte_len.saturating_sub(4);
+    while remaining >= 8 {
+        let Some(code_word) = rd32(entry_addr) else {
+            break;
+        };
+        codes.push(((code_word >> 8) & 0xFF) as u8);
+        entry_addr = entry_addr.wrapping_add(8);
+        remaining -= 8;
+    }
+    codes
 }
 
 /// Link `modules` (in load order - shared libraries first, the main executable
@@ -411,6 +521,38 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitaslop_loader::
     }
     let host_vars = cursor;
     cursor = align_up(cursor.wrapping_add(HOST_VARS_BYTES), MODULE_ALIGN);
+    // The combined TLS init image, when more than the main module carries a
+    // template: one reserved area holding every module's seed at its sub-block
+    // offset, so the host's single template copy seeds the whole per-thread
+    // block. With only the main module's template there is nothing to combine
+    // and its own init image is used in place, exactly as before.
+    let (tls_layout_blocks, tls_total) = match tls_layout(&modules) {
+        Some(layout) => layout,
+        None => {
+            tracing::error!(
+                target: "vitaslop::err",
+                "link: combined TLS templates exceed {TLS_COMBINED_MAX_BYTES} bytes; \
+                 only the main module's template is instantiated per thread"
+            );
+            match modules.last() {
+                Some(m) if m.tls_memsz != 0 => {
+                    (vec![(modules.len() - 1, 0, m.tls_memsz)], m.tls_memsz)
+                }
+                _ => (Vec::new(), 0),
+            }
+        }
+    };
+    let tls_combined = tls_layout_blocks.len() > 1
+        || tls_layout_blocks
+            .first()
+            .is_some_and(|&(i, ..)| i + 1 != modules.len());
+    let tls_area = if tls_combined {
+        let area = cursor;
+        cursor = align_up(cursor.wrapping_add(tls_total), MODULE_ALIGN);
+        area
+    } else {
+        0
+    };
     let image_end = cursor;
 
     // 2. Build the global export table, keyed by (library, NID). A function is
@@ -574,17 +716,56 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitaslop_loader::
             }
         }
     }
-    // TLS-variable imports are recorded and poison-bound, never resolved: there
-    // is no per-thread address to bind a site to at link time, and inventing
-    // one (the exporting module's template address, say) would hand every
-    // thread the same storage. Poison makes the first real use trap naming the
-    // symbol, under the same knob as unresolved variable imports.
+    // TLS-variable imports are recorded and poison-bound, never resolved: the
+    // per-thread sub-blocks now exist (see `tls_layout`), but what value a
+    // referencing site expects - a thread-pointer offset, a GOT entry the
+    // loader fills, an absolute address - is not proven from the format, and
+    // binding a guessed shape would silently hand threads wrong storage.
+    // Poison makes the first real use trap naming the symbol, under the same
+    // knob as unresolved variable imports, while the diagnostics below record
+    // the export/fixup shape each title actually carries.
+    let mut tls_var_exports: HashMap<(u32, u32), (usize, u32)> = HashMap::new();
+    for (i, m) in modules.iter().enumerate() {
+        for ve in &m.tls_var_exports {
+            tls_var_exports
+                .entry((ve.library_nid, ve.var_nid))
+                .or_insert((i, ve.addr));
+        }
+    }
     let mut tls_var_imports: Vec<(u32, u32)> = Vec::new();
+    let mut tls_var_diagnostics: Vec<TlsVarDiagnostic> = Vec::new();
     for m in &modules {
         for vi in &m.tls_var_imports {
             let key = (vi.library_nid, vi.var_nid);
-            if !tls_var_imports.contains(&key) {
-                tls_var_imports.push(key);
+            let diag_index = match tls_var_imports.iter().position(|&k| k == key) {
+                Some(i) => i,
+                None => {
+                    tls_var_imports.push(key);
+                    let (export_module, export_template_offset) = match tls_var_exports.get(&key) {
+                        Some(&(i, addr)) => {
+                            let exporter = &modules[i];
+                            let offset = addr
+                                .checked_sub(exporter.tls_vaddr)
+                                .filter(|&o| o < exporter.tls_memsz);
+                            (Some(i), offset)
+                        }
+                        None => (None, None),
+                    };
+                    tls_var_diagnostics.push(TlsVarDiagnostic {
+                        library_nid: vi.library_nid,
+                        var_nid: vi.var_nid,
+                        export_module,
+                        export_template_offset,
+                        fixup_codes: Vec::new(),
+                    });
+                    tls_var_diagnostics.len() - 1
+                }
+            };
+            for code in fixup_codes(&image, vi.blob_ptr) {
+                let codes = &mut tls_var_diagnostics[diag_index].fixup_codes;
+                if !codes.contains(&code) {
+                    codes.push(code);
+                }
             }
             let index = match unresolved_var_imports.iter().position(|&k| k == key) {
                 Some(i) => i,
@@ -614,26 +795,41 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitaslop_loader::
                 " - left unbound by VITASLOP_POISON_UNRESOLVED_VARS=0"
             },
         );
-        for (lib, var) in &tls_var_imports {
+        for diag in &mut tls_var_diagnostics {
+            diag.fixup_codes.sort_unstable();
+            let shape = match (diag.export_module, diag.export_template_offset) {
+                (Some(i), Some(off)) => {
+                    format!(
+                        "exported by {} at template offset {off:#x}",
+                        modules[i].name
+                    )
+                }
+                (Some(i), None) => format!(
+                    "exported by {} but its address is outside that module's TLS template",
+                    modules[i].name
+                ),
+                (None, _) => "no loaded module exports it".to_string(),
+            };
             eprintln!(
-                "  tls var import: library_nid={lib:#010x} var_nid={var:#010x} ({})",
-                crate::nid::name(*var),
+                "  tls var import: library_nid={:#010x} var_nid={:#010x} ({}); {shape}; \
+                 fixup codes {:?}",
+                diag.library_nid,
+                diag.var_nid,
+                crate::nid::name(diag.var_nid),
+                diag.fixup_codes,
             );
         }
     }
-    // Only the main module's TLS template is instantiated per thread; a shared
-    // library's own template is discarded. Say so per module, with its size,
-    // rather than letting its __thread variables silently share the main
-    // module's block layout.
-    if let Some((_, non_main)) = modules.split_last() {
-        for m in non_main {
-            if m.tls_memsz != 0 {
-                tracing::warn!(
-                    target: "vitaslop::link",
-                    "link: module {} carries a TLS template ({} bytes, {} initialized) that is                      DISCARDED - only the main module's template is instantiated per thread",
-                    m.name, m.tls_memsz, m.tls_filesz,
-                );
-            }
+    // Every module's TLS template is instantiated per thread in its own
+    // sub-block; say where each library's landed so a thread-pointer offset in
+    // a trace can be attributed to a module.
+    for &(i, offset, memsz) in &tls_layout_blocks {
+        if i + 1 != modules.len() {
+            tracing::info!(
+                target: "vitaslop::status",
+                "link: module {} TLS template ({} bytes) at thread-pointer offset {:#x}",
+                modules[i].name, memsz, offset,
+            );
         }
     }
     if !unresolved_var_imports.is_empty() {
@@ -760,12 +956,9 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitaslop_loader::
         .last()
         .and_then(|m| find_process_param(&image, IMAGE_BASE, m))
         .unwrap_or(0);
-    // The main executable's TLS template drives per-thread thread-local storage. A
-    // shared library's own TLS is reached through the key-based `sceKernelGetTLSAddr`
-    // path instead, so only the eboot's static template is needed here.
-    // Each module's seedable TLS length, computed once: the main module's
-    // drives per-thread seeding and every module's is what the kernel query
-    // reports, so both consumers share the one validated value.
+    // Each module's seedable TLS length, computed once: it drives per-thread
+    // seeding and is what the kernel query reports, so both consumers share
+    // the one validated value.
     let tls_seed_lens: Vec<u32> = modules
         .iter()
         .map(|m| {
@@ -783,11 +976,37 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitaslop_loader::
             len
         })
         .collect();
-    let tls_template = modules
-        .last()
-        .filter(|m| m.tls_memsz != 0)
-        .map(|m| (m.tls_vaddr, *tls_seed_lens.last().unwrap_or(&0), m.tls_memsz))
-        .unwrap_or((0, 0, 0));
+    let tls_blocks: Vec<TlsModuleBlock> = tls_layout_blocks
+        .iter()
+        .map(|&(i, offset, memsz)| TlsModuleBlock {
+            module_index: i,
+            offset,
+            memsz,
+            filesz: tls_seed_lens[i],
+        })
+        .collect();
+    let tls_template = if tls_combined {
+        // Assemble the combined init image in its reserved area: each module's
+        // validated seed at its sub-block offset, zeros elsewhere (alignment
+        // gaps and `.tbss` tails). The host copies the whole area into each
+        // thread's block, so every sub-block starts seeded and private.
+        for block in &tls_blocks {
+            let len = block.filesz as usize;
+            if len == 0 {
+                continue;
+            }
+            let src = (modules[block.module_index].tls_vaddr - IMAGE_BASE) as usize;
+            let dst = (tls_area - IMAGE_BASE + block.offset) as usize;
+            image.copy_within(src..src + len, dst);
+        }
+        (tls_area, tls_total, tls_total)
+    } else {
+        modules
+            .last()
+            .filter(|m| m.tls_memsz != 0)
+            .map(|m| (m.tls_vaddr, *tls_seed_lens.last().unwrap_or(&0), m.tls_memsz))
+            .unwrap_or((0, 0, 0))
+    };
 
     if std::env::var("VITASLOP_DUMP_EXPORTS").is_ok() {
         for (mi, m) in modules.iter().enumerate() {
@@ -885,6 +1104,8 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitaslop_loader::
         host_import_count,
         process_param,
         tls_template,
+        tls_blocks,
+        tls_var_diagnostics,
         unresolved_var_imports,
         tls_var_imports,
         unhandled_imports,
@@ -1278,7 +1499,28 @@ mod tests {
         assert_eq!(lib.extab_bottom, lib.segments[0].0 + 0xb0);
         let main = &linked.loaded_modules[1];
         assert_eq!(main.tls_memsz, 32);
-        assert_eq!(linked.tls_template.2, 32, "only the main template drives TLS");
+        assert_eq!(
+            linked.tls_template.2, 48,
+            "combined block holds both templates"
+        );
+        assert_eq!(
+            linked.tls_blocks,
+            vec![
+                TlsModuleBlock {
+                    module_index: 1,
+                    offset: 0,
+                    memsz: 32,
+                    filesz: 8
+                },
+                TlsModuleBlock {
+                    module_index: 0,
+                    offset: 32,
+                    memsz: 16,
+                    filesz: 8
+                },
+            ],
+            "main at offset 0, library in its own sub-block after it"
+        );
     }
 
     /// A main-module TLS seed naming a range outside the linked image is
@@ -1291,6 +1533,145 @@ mod tests {
         assert_eq!(linked.tls_template.1, 0, "seed dropped");
         assert_eq!(linked.tls_template.2, 32, "block size kept");
         assert_eq!(linked.loaded_modules[0].tls_filesz, 0);
+    }
+
+    /// A library's TLS template gets its own seeded sub-block after the main
+    /// module's, so the two cannot overlap in a thread's block.
+    #[test]
+    fn library_tls_template_gets_its_own_seeded_sub_block() {
+        let mut lib = synthetic_module("lib.suprx", 16);
+        lib.segments[0].data[0x300] = 0x11;
+        let mut main = synthetic_module("eboot.bin", 32);
+        main.segments[0].data[0x300] = 0x22;
+        let linked = link(vec![lib, main]).expect("link");
+        assert_eq!(
+            linked.tls_template.2, 48,
+            "combined block holds main (32) plus library (16)"
+        );
+        let seed = |off: u32| {
+            let at = (linked.tls_template.0 + off).wrapping_sub(IMAGE_BASE) as usize;
+            linked.image[at]
+        };
+        assert_eq!(seed(0), 0x22, "main seed at offset 0");
+        assert_eq!(seed(32), 0x11, "library seed in its own sub-block");
+    }
+
+    /// With only the main module carrying TLS, the template is its own init
+    /// image in place - the combined area is not built.
+    #[test]
+    fn main_only_tls_template_is_unchanged() {
+        let linked = link(vec![
+            synthetic_module("lib.suprx", 0),
+            synthetic_module("eboot.bin", 32),
+        ])
+        .expect("link");
+        let main = &linked.loaded_modules[1];
+        assert_eq!(linked.tls_template, (main.tls_vaddr, 8, 32));
+        assert_eq!(linked.tls_blocks.len(), 1);
+        assert_eq!(linked.tls_blocks[0].module_index, 1);
+        assert_eq!(linked.tls_blocks[0].offset, 0);
+    }
+
+    /// A library template with no main template still gets a seeded block;
+    /// two libraries get aligned, non-overlapping sub-blocks in load order.
+    #[test]
+    fn library_only_tls_templates_get_aligned_sub_blocks() {
+        let mut lib_a = synthetic_module("a.suprx", 20);
+        lib_a.segments[0].data[0x300] = 0xaa;
+        let mut lib_b = synthetic_module("b.suprx", 16);
+        lib_b.segments[0].data[0x300] = 0xbb;
+        let linked = link(vec![lib_a, lib_b, synthetic_module("eboot.bin", 0)]).expect("link");
+        // a at 0 (20 bytes), b aligned up to 32, total 48.
+        assert_eq!(linked.tls_template.2, 48);
+        let offsets: Vec<(usize, u32)> = linked
+            .tls_blocks
+            .iter()
+            .map(|b| (b.module_index, b.offset))
+            .collect();
+        assert_eq!(offsets, vec![(0, 0), (1, 32)]);
+        let seed = |off: u32| {
+            let at = (linked.tls_template.0 + off).wrapping_sub(IMAGE_BASE) as usize;
+            linked.image[at]
+        };
+        assert_eq!(seed(0), 0xaa);
+        assert_eq!(seed(32), 0xbb);
+        assert!(
+            linked.alloc_base >= linked.tls_template.0 + 48,
+            "heap allocations start above the combined init image"
+        );
+    }
+
+    /// A library seed naming a range outside the image is dropped from its
+    /// sub-block (left zero) without disturbing the main seed.
+    #[test]
+    fn library_tls_seed_outside_the_image_is_dropped() {
+        let mut lib = synthetic_module("lib.suprx", 16);
+        lib.tls_vaddr = IMAGE_BASE + 0x4000_0000;
+        let mut main = synthetic_module("eboot.bin", 32);
+        main.segments[0].data[0x300] = 0x22;
+        let linked = link(vec![lib, main]).expect("link");
+        assert_eq!(linked.tls_blocks[1].filesz, 0, "library seed dropped");
+        let at = (linked.tls_template.0).wrapping_sub(IMAGE_BASE) as usize;
+        assert_eq!(linked.image[at], 0x22, "main seed intact");
+        assert_eq!(linked.image[at + 32], 0, "library sub-block zeroed");
+    }
+
+    /// Templates whose combined size is implausible fall back to the main
+    /// module's alone instead of reserving the claimed memory.
+    #[test]
+    fn oversized_combined_tls_falls_back_to_main() {
+        let linked = link(vec![
+            synthetic_module("lib.suprx", TLS_COMBINED_MAX_BYTES),
+            synthetic_module("eboot.bin", 32),
+        ])
+        .expect("link");
+        assert_eq!(linked.tls_template.2, 32);
+        assert_eq!(linked.tls_blocks.len(), 1);
+        assert_eq!(linked.tls_blocks[0].module_index, 1);
+    }
+
+    /// TLS-variable diagnostics record the export shape: which module exports
+    /// the variable, where inside its template, and the fixup codes - while
+    /// the site itself stays poison-bound.
+    #[test]
+    fn tls_var_diagnostics_record_export_shape() {
+        let mut lib = synthetic_module("lib.suprx", 16);
+        lib.tls_var_exports = vec![vitaslop_loader::TlsVarExport {
+            library_nid: 0x2222,
+            var_nid: 0xaaa,
+            addr: IMAGE_BASE + 0x304,
+        }];
+        let linked = link(vec![lib, synthetic_module("eboot.bin", 32)]).expect("link");
+        assert_eq!(linked.tls_var_diagnostics.len(), 1);
+        let diag = &linked.tls_var_diagnostics[0];
+        assert_eq!(diag.export_module, Some(0));
+        assert_eq!(diag.export_template_offset, Some(4));
+        assert_eq!(diag.fixup_codes, vec![2], "the ABS32 site code");
+        // Still poison-bound, not resolved to the export.
+        let off = (linked.loaded_modules[1].segments[0].0 + 0x40).wrapping_sub(IMAGE_BASE) as usize;
+        let site = u32::from_le_bytes(linked.image[off..off + 4].try_into().unwrap());
+        assert_eq!(site, unresolved_var_poison_addr(0));
+    }
+
+    /// An export address outside its module's template, and an import nobody
+    /// exports, are both recorded as such.
+    #[test]
+    fn tls_var_diagnostics_record_unmatched_shapes() {
+        let mut lib = synthetic_module("lib.suprx", 16);
+        lib.tls_var_exports = vec![vitaslop_loader::TlsVarExport {
+            library_nid: 0x2222,
+            var_nid: 0xaaa,
+            addr: IMAGE_BASE + 0x800,
+        }];
+        let linked = link(vec![lib, synthetic_module("eboot.bin", 32)]).expect("link");
+        let diag = &linked.tls_var_diagnostics[0];
+        assert_eq!(diag.export_module, Some(0));
+        assert_eq!(diag.export_template_offset, None);
+
+        let linked = link(vec![synthetic_module("eboot.bin", 32)]).expect("link");
+        let diag = &linked.tls_var_diagnostics[0];
+        assert_eq!(diag.export_module, None);
+        assert_eq!(diag.export_template_offset, None);
     }
 
     /// The SceLibSsp guard variable binds to the same canary word as
