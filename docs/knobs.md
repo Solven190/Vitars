@@ -14,15 +14,13 @@ until a chosen display frame with `VITARS_ARM_AT_FRAME`, which is what
 makes a first-hit watchpoint usable deep inside a game instead of firing
 during boot.
 
-492 knobs.
+482 knobs.
 
 | knob | read in | what it does |
 |---|---|---|
 | `VITARS_A` | src/vitars-frontend/src/settings.rs | - |
-| `VITARS_A2` | src/vitars-core/src/host/knobs.rs | - |
 | `VITARS_AAC_DIR` | src/vitars-aac/tests/oracle.rs | The `AudioSpecificConfig` an ADTS header describes: 5 bits of object type, 4 of sample-rate index, 4 of channel configuration, then zero padding. |
 | `VITARS_ALLOW_UNPINNED_DYNARMIC` | src/vitars-dynarmic/build.rs | The experiment is pinned to one Dynarmic commit. |
-| `VITARS_ALPHA` | src/vitars-core/src/host/knobs.rs | - |
 | `VITARS_AMBIENT_PROBE` | src/vitars-frontend/src/settings.rs | The knobs every run starts from. |
 | `VITARS_ANDROID_PLATFORM` | src/vitars-dynarmic/build.rs | NDK API level for the CMake toolchain, from `VITARS_ANDROID_PLATFORM` (`android-29` or bare `29`), defaulting to android-29 (minSdk). |
 | `VITARS_ARENA_TRIM` | src/vitars-gpu/src/gpu_state.rs | The 2026-09-28 memory bounds, each with its arm back (`=0`): `VITARS_SUBRECT_POOL` (reuse sub-rectangle copy textures), `VITARS_RESIDENT_COMPACT_EARLY` (compact a resident heap below its budget instead of doubling), `VITARS_ARENA_TRIM` (drop idle trailing pass arenas), `VITARS_STAGING_TRIM` (destroy surplus free staging chunks). |
@@ -35,11 +33,9 @@ during boot.
 | `VITARS_AUDIO_RAW` | src/vitars-core/src/hle/media/sce_audio.rs | Append one grain of a port's PCM to that port's raw-s16le capture file, if `VITARS_AUDIO_RAW` names a base path. |
 | `VITARS_AUDIO_SCHEDULE` | src/vitars-core/src/hle/media/sce_audio.rs | Whether `sceAudioOutOutput` paces by the port's play-out schedule (the default) - see [`out_output`]. |
 | `VITARS_AUDIO_WALL` | src/vitars-core/src/hle/media/sce_audio.rs | The host wall clock in microseconds when `sceAudioOutOutput` should pace on it (see [`out_output`]), else `None`: no clock installed, `VITARS_AUDIO_WALL=0`, or the run is still below `VITARS_BROWSER_FASTFORWARD` (a fast-forward is not real time by definition). |
-| `VITARS_B` | src/vitars-core/src/host/knobs.rs | - |
+| `VITARS_B` | src/vitars-frontend/src/settings.rs | - |
 | `VITARS_BACKTRACE` | src/vitars-core/src/hle/dispatch.rs | Print the guest call chain the first time a chosen NID is called from each thread (env `VITARS_BACKTRACE=<func-nid-hex>[@LO-HI]`, the frame window optional). |
-| `VITARS_BETA` | src/vitars-core/src/host/knobs.rs | - |
 | `VITARS_BLESS_GXMCONF` | src/vitars-shader/tests/conformance.rs | The checked-in `gxmconf_shaders.h` is exactly what these programs assemble to. |
-| `VITARS_BLESS_KNOBS` | src/vitars-core/src/host/knobs.rs | The checked-in index must describe exactly the knobs the source reads today. |
 | `VITARS_BLOCK_HIST` | src/vitars-core/src/host/state_debug.rs | A thread absent from BOTH this list and the runnable set does not exist; a thread that is runnable and getting nowhere is spinning in guest code, which is a different instrument's question (`VITARS_BLOCK_HIST`). |
 | `VITARS_BOOST_DIR` | src/vitars-dynarmic/build.rs | - |
 | `VITARS_BROWSER_FASTFORWARD` | src/vitars-core/src/hle/media/sce_audio.rs | The host wall clock in microseconds when `sceAudioOutOutput` should pace on it (see [`out_output`]), else `None`: no clock installed, `VITARS_AUDIO_WALL=0`, or the run is still below `VITARS_BROWSER_FASTFORWARD` (a fast-forward is not real time by definition). |
@@ -147,7 +143,7 @@ during boot.
 | `VITARS_GXM_FLOAT_TARGETS_WIDE` | src/vitars-platform/src/gpu.rs | Whether a guest `SceGxmColorFormat` is F11F11F10, the packed FLOATING-POINT format a title renders HDR light and exposure into. |
 | `VITARS_GXM_GUEST_STENCIL` | src/vitars-gpu/src/gpu_state.rs | Whether a scene whose depth-stencil surface FORCE_LOADs a separate STENCIL plane that a fragment program's guest-memory stores wrote loads that plane from the renderer's mirror of the memory, and whether a FORCE_STORE of such a plane writes the mirror back (see `GxmRenderer::load_guest_stencil`). |
 | `VITARS_GXM_HOLD_FLIP` | src/vitars-gpu/src/gpu_state.rs | `VITARS_GXM_HOLD_FLIP=0` is the old rule. |
-| `VITARS_GXM_NO_MULTISAMPLE` | src/vitars-core/src/host/knobs.rs | It happened to the call-site profiler, the inline-imports switch, `VITARS_GXM_NO_MULTISAMPLE`, and then to all four compressed-texture knobs at once - on a feature whose entire purpose was the phone. |
+| `VITARS_GXM_NO_MULTISAMPLE` | src/vitars-gpu/src/gxm/rtt.rs | A/B instrument: force every pass to ONE sample, whatever the guest asked for. |
 | `VITARS_GXM_RTT_CLEAR_EVERY_FRAME` | src/vitars-gpu/src/gpu_state.rs | `VITARS_GXM_RTT_CLEAR_EVERY_FRAME=1` - restore the pre-2026-09-12 behaviour, in which the frame's FIRST pass into an offscreen render target cleared it to transparent black even though earlier frames had rendered into it. |
 | `VITARS_GXM_RTT_WRITEBACK` | src/vitars-core/src/gpu/rtt_writeback.rs | `VITARS_GXM_RTT_WRITEBACK=<max texels>` - the size cap on a written-back target, in texels. |
 | `VITARS_GXM_SHARE_PROGRAMS` | src/vitars-core/src/hle/gxm/handlers/program.rs | int sceGxmShaderPatcherCreateFragmentProgram(patcher, programId, outputFormat, multisampleMode, blendInfo, vertexProgram, fragmentProgram)  -- 7 args. |
@@ -381,7 +377,6 @@ during boot.
 | `VITARS_PAUSE_ON_BLUR` | src/vitars-desktop/src/retail.rs | Run the retail title in `dir` in a live window until the window closes or the guest exits. |
 | `VITARS_PEEK` | src/vitars-desktop/src/retail.rs | `VITARS_PEEK=<hex addr>[/<dec off>]*:<len>[,...]`: hex-dump guest memory at the END of a headless run, as words with their addresses. |
 | `VITARS_PERF` | src/vitars-core/src/capture/perf.rs | Is phase timing on (`VITARS_PERF`)? |
-| `VITARS_PERF_CONSOLE` | src/vitars-core/src/host/knobs.rs | Routed, but deliberately not browser-reachable. |
 | `VITARS_PERF_FROM` | src/vitars-desktop/src/retail.rs | `VITARS_PERF_FROM=<frame>`: reset the profilers when the guest reaches this frame, so the exit report covers gameplay and not the boot. |
 | `VITARS_PIPE_LOG` | src/vitars-gpu/src/gxm/gxp_types.rs | `VITARS_PIPE_LOG=1`: one status line per pipeline built - the frame, the pair, and the baked state it was built under (format, samples, cull, vertex layout, raster = depth, stencil, blend). |
 | `VITARS_PIXEL_TRACE` | src/vitars-core/src/gpu/software_rasterizer/scene.rs | Draw one scene onto an EXISTING framebuffer and depth buffer, composing with whatever is already there. |
@@ -398,7 +393,6 @@ during boot.
 | `VITARS_QUANTUM_FUEL` | src/vitars-native/tests/retail_boot_probe.rs | - |
 | `VITARS_RAW_WORD_VIEW` | src/vitars-gpu/src/gpu_state.rs | Whether a sampler reading one 32-bit word of a raw 64-bit surface as a double-width texture is bound to that word view (see the pass encoder). |
 | `VITARS_REACH_MEMO` | src/vitars-shader/src/reach.rs | `VITARS_REACH_MEMO=0` walks the program for every draw, the arm back from the answer memo in [`per_draw_extents`]. |
-| `VITARS_REAL_ONE` | src/vitars-core/src/host/knobs.rs | - |
 | `VITARS_REGION_CLIP_SCENE` | src/vitars-core/src/hle/gxm/handlers/scene.rs | - |
 | `VITARS_RESIDENT_COMPACT_EARLY` | src/vitars-gpu/src/gpu_state.rs | The 2026-09-28 memory bounds, each with its arm back (`=0`): `VITARS_SUBRECT_POOL` (reuse sub-rectangle copy textures), `VITARS_RESIDENT_COMPACT_EARLY` (compact a resident heap below its budget instead of doubling), `VITARS_ARENA_TRIM` (drop idle trailing pass arenas), `VITARS_STAGING_TRIM` (destroy surplus free staging chunks). |
 | `VITARS_RESIDENT_GEOM` | src/vitars-gpu/src/gxm/gxp_types.rs | `VITARS_RESIDENT_GEOM=0` is the A/B arm. |
@@ -457,8 +451,6 @@ during boot.
 | `VITARS_SW_POST` | src/vitars-core/src/gpu/software_rasterizer/scene.rs | - |
 | `VITARS_SYNC_RESOLVE_ASYNC` | src/vitars-core/src/host/resolve.rs | `VITARS_SYNC_RESOLVE_ASYNC=0` - the arm back to reading a sync point's geometry inline under the host lock. |
 | `VITARS_SYSTEM_FONT` | src/vitars-core/src/font/system.rs | The resolved substitute: its bytes and a human-readable account of where they came from. |
-| `VITARS_TEST_ONE` | src/vitars-core/src/host/knobs.rs | Two files under a temp dir: a mention in the file that sorts first, a read in the file that sorts later. |
-| `VITARS_TEST_TWO` | src/vitars-core/src/host/knobs.rs | A winning read with no doc at all still gets a summary from the best documented candidate - but keeps the read's file. |
 | `VITARS_TEXENC_SHRINK_SCRATCH` | src/vitars-gpu/src/texenc.rs | [[vitars-never-trade-quality]] Whether a texture the kept LARGEST-SEEN scratch cannot fit is given a scratch sized for itself instead of being refused to the CPU (`VITARS_TEXENC_SHRINK_SCRATCH=0` is the arm back). |
 | `VITARS_TEXTURE_CHECK` | src/vitars-core/src/host/snapshot_cache.rs | How a retained texture snapshot is re-validated (`VITARS_TEXTURE_CHECK`): `scene` (default, exact), `frame` (faster, not exact) or `bytes` (exact, slower, ignores the guest-store stamps - the A/B that falsifies them). |
 | `VITARS_TEX_CACHE_MB` | src/vitars-platform/src/gpu.rs | The texture-cache budget in bytes: [`GAME_RESIDENT_CEILING_MB`] unless `VITARS_TEX_CACHE_MB` overrides it. |
@@ -472,7 +464,6 @@ during boot.
 | `VITARS_TEX_PAGE_READ` | src/vitars-core/src/host/snapshots.rs | Record that this entry's bytes are current as of THIS SCENE, so a later [`GuestMemory::dirty_since`] can prove nothing has touched them. |
 | `VITARS_TEX_RECENT_FRAMES` | src/vitars-gpu/src/gpu_state.rs | This returns the number of frames an entry idle-but-live is protected from the 96 MB RETENTION bound: unset = 600 (see below); `VITARS_TEX_RECENT_FRAMES=<n>` = `n` frames, and `18446744073709551615` restores the old "forever" (the rule above); `0` = the oldest rule, where anything this frame did not use was a candidate. |
 | `VITARS_TEX_RETAIN_MB` | src/vitars-gpu/src/gpu_state.rs | `VITARS_TEX_RETAIN_MB` overrides it. |
-| `VITARS_THING` | src/vitars-core/src/host/knobs.rs | - |
 | `VITARS_THREAD_TRAILS_AT` | src/vitars-core/src/host/env.rs | `VITARS_THREAD_TRAILS_AT=<frame>` - see its use in the host-call dispatch. |
 | `VITARS_THREAD_TRAILS_NID` | src/vitars-core/src/host/env.rs | `VITARS_THREAD_TRAILS_NID=<hex>` - see its use in the host-call dispatch. |
 | `VITARS_TRACE_BLOCKS` | src/vitars-native/tests/homebrew_qsort.rs | Block trace for one run: set `VITARS_TRACE_BLOCKS=<lo>-<hi>` (emit-time) and `VITARS_HB_N=<n>`; every block entry prints the register file. |
@@ -490,7 +481,6 @@ during boot.
 | `VITARS_VPK` | src/vitars-package/src/stream.rs | A homebrew VPK (`VITARS_VPK=<file>`): probed as `vpk`, imported as files + a module the loader accepts. |
 | `VITARS_WARM_BY_FORMAT` | src/vitars-gpu/src/gpu_state.rs | Whether `warm_pipelines` predicts a never-encoded target's pipelines from its guest colour format (`GxmRenderer::pass_shapes_by_format`). |
 | `VITARS_WARM_NEW_TARGETS` | src/vitars-gpu/src/gpu_state.rs | Whether `warm_pipelines` guesses the shape of a target with no recorded one from the offscreen arm's rule (`GxmRenderer::offscreen_shape`) instead of leaving its pipelines to a synchronous build in the encode. |
-| `VITARS_WATCH_` | src/vitars-core/src/host/knobs.rs | Prefix fragments (a name built by concatenation, e.g. a `VITARS_WATCH_` stem) are kept as-is and marked by their trailing underscore rather than dropped - a reader hunting for the knob needs to know the stem exists. |
 | `VITARS_WATCH_FROM` | src/vitars-native/tests/retail_boot_probe.rs | - |
 | `VITARS_WATCH_MEM` | src/vitars-native/tests/retail_boot_probe.rs | Parse `VITARS_WATCH_MEM=addr:type:label,addr:type:label,...` into watches. |
 | `VITARS_WATCH_STORE` | src/vitars-core/src/memory/memory.rs | This is the counterpart `VITARS_WATCH_STORE` cannot be. |

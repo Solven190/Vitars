@@ -78,7 +78,7 @@ pub fn scan_sources(root: &std::path::Path) -> Vec<Knob> {
             // The index describes knobs, not the machinery that indexes them - and the
             // override table names every routed knob as a bare literal, which would
             // otherwise index each one to a line that does not read it.
-            if rel.ends_with("vitars-core/src/knobs.rs")
+            if rel.ends_with("vitars-core/src/host/knobs.rs")
                 || rel.ends_with("src/vitars-platform/src/knobs.rs")
             {
                 continue;
