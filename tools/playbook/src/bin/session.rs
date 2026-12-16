@@ -42,7 +42,6 @@ use vitars_playbook::tape::Tape;
 const POLL: Duration = Duration::from_millis(20);
 
 fn main() -> ExitCode {
-    vitars_core::knobs::adopt_legacy_env();
     // The recompiled-shader path, as every headless run uses it (`anyrun`, `frame-replay`):
     // without it a `shot` drops every draw that carries the guest's own shaders, and a title
     // that draws only through them (all retail 3D) shoots as a bare clear colour. Set it

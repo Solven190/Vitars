@@ -190,7 +190,7 @@ pub const OVERRIDABLE: &[&str] = &[
     // fresh `Vec::new()` each. OFF by default: it buys the desktop 0.2 ms and the BROWSER
     // nothing, and the unbounded version of it cost the target device real frame rate. Reachable
     // from the browser because a DEVICE run is the only thing that can settle it, and a desktop
-    // measurement already failed to [[vitaslop-desktop-cannot-price-a-count-win]].
+    // measurement already failed to [[vitars-desktop-cannot-price-a-count-win]].
     "VITARS_GXM_ARENA_POOL",
     // What share of arena uploads repeat last frame's bytes - the residency question, asked
     // of the engine that pays for it.
@@ -538,7 +538,7 @@ pub const OVERRIDABLE: &[&str] = &[
     // GUEST sizes and the only ones that stamp the guest-store dirty map, which is a path
     // that exists on the browser and nowhere else. Read at LINK time; set it before the run.
     // Refuse BC texture formats and take the transcode path the phone's GPU forces. Browser-
-    // reachable because the phone has no BC at all ([[vitaslop-phone-gpu-has-no-bc]]), so this
+    // reachable because the phone has no BC at all ([[vitars-phone-gpu-has-no-bc]]), so this
     // is how a desktop browser is made to render what the device renders.
     // The movie diagnostics, and they belong here more than most: the phone is where a movie
     // has looked wrong, the phone has no environment, and a rendered frame is not an oracle
@@ -959,43 +959,11 @@ pub fn gxp_guest_attrs_in_link() -> bool {
     })
 }
 
-/// Copy every pre-rename `VITASLOP_*` environment variable to its
-/// `VITARS_*` name where the current name is unset, so readers that call
-/// `std::env` directly answer to both spellings. Call once at process
-/// start, before any thread exists.
-pub fn adopt_legacy_env() {
-    let legacy: Vec<(String, std::ffi::OsString)> = std::env::vars_os()
-        .filter_map(|(k, v)| {
-            k.to_str()
-                .and_then(|k| k.strip_prefix("VITASLOP_"))
-                .map(|rest| (format!("VITARS_{rest}"), v))
-        })
-        .collect();
-    for (name, value) in legacy {
-        if std::env::var_os(&name).is_none() {
-            // SAFETY: the caller runs this before spawning threads.
-            unsafe { std::env::set_var(name, value) };
-        }
-    }
-}
-
-/// The pre-rename spelling of a knob name, if it has one. Scripts and
-/// notes written against `VITASLOP_*` keep working; the current name wins.
-fn legacy_name(name: &str) -> Option<String> {
-    name.strip_prefix("VITARS_").map(|rest| format!("VITASLOP_{rest}"))
-}
-
 pub fn var(name: &str) -> Result<String, std::env::VarError> {
     if let Some(v) = overrides().lock().unwrap_or_else(|e| e.into_inner()).get(name) {
         return Ok(v.clone());
     }
-    match std::env::var(name) {
-        Ok(v) => Ok(v),
-        Err(e) => match legacy_name(name) {
-            Some(legacy) => std::env::var(legacy),
-            None => Err(e),
-        },
-    }
+    std::env::var(name)
 }
 
 /// Whether a knob is SET at all, regardless of value - the `std::env::var_os(..).is_some()`
@@ -1004,9 +972,7 @@ pub fn var_os(name: &str) -> Option<String> {
     if let Some(v) = overrides().lock().unwrap_or_else(|e| e.into_inner()).get(name) {
         return Some(v.clone());
     }
-    std::env::var_os(name)
-        .or_else(|| legacy_name(name).and_then(std::env::var_os))
-        .map(|v| v.to_string_lossy().into_owned())
+    std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
 }
 
 /// The `tracing` filter directive every vitars binary installs: `VITARS_LOG` if it is set
@@ -1042,10 +1008,7 @@ pub fn log_filter() -> String {
     // Appended LAST so it wins: a user narrowing `VITARS_LOG` must not lose the status
     // channel by accident, and a user who deliberately names `vitars::status` still can
     // (their directive is more specific than the level default they are overriding).
-    // A saved filter from before the rename names `vitaslop::` targets;
-    // translate it so it keeps matching the renamed channels.
-    let base = log_filter_base().map(|b| b.replace("vitaslop::", "vitars::"));
-    match base {
+    match log_filter_base() {
         Some(base) if base.contains("vitars::status") => base,
         Some(base) => format!("{base},{STATUS_TARGET_DIRECTIVE}"),
         None => "warn".to_string(),
@@ -1099,15 +1062,6 @@ pub fn flag(name: &str) -> bool {
 /// Panics on a name not in [`OVERRIDABLE`] - see the module docs for why a silently
 /// ignored override is worse than a missing one.
 pub fn set_override(name: &str, value: &str) {
-    // A knob typed under its pre-rename spelling sets the current name.
-    let mapped;
-    let name = match name.strip_prefix("VITASLOP_") {
-        Some(rest) => {
-            mapped = format!("VITARS_{rest}");
-            &mapped
-        }
-        None => name,
-    };
     assert!(
         OVERRIDABLE.contains(&name),
         "{name} is not overridable - its reader still calls std::env::var directly. \

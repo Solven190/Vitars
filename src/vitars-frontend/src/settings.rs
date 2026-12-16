@@ -164,7 +164,7 @@ pub fn base_knobs() -> BTreeMap<String, String> {
     // The lesson is not "those two knobs are bad" - it is that on this title the product build
     // must carry NO per-frame instrumentation, and that the wash is a LATENCY fault. Running the
     // desktop browser WITH these knobs is now the local reproduction of the device's wash, which
-    // is where the fix is being tested [[vitaslop-instrument-failure-imitating-its-subject]].
+    // is where the fix is being tested [[vitars-instrument-failure-imitating-its-subject]].
     [
         ("VITARS_FRAME_TOPUP", "0"),
         ("VITARS_GXP_LIVE", "1"),
@@ -253,13 +253,7 @@ pub fn parse_knobs(text: &str) -> BTreeMap<String, String> {
         if let Some((k, v)) = line.split_once('=') {
             let k = k.trim();
             if !k.is_empty() && k.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') {
-                // Persisted settings from before the rename carry the
-                // legacy prefix; canonicalize so they keep working.
-                let k = k.strip_prefix("VITASLOP_").map_or_else(
-                    || k.to_string(),
-                    |rest| format!("VITARS_{rest}"),
-                );
-                out.insert(k, v.trim().to_string());
+                out.insert(k.to_string(), v.trim().to_string());
             }
         }
     }

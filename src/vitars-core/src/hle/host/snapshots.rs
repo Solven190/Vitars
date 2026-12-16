@@ -208,7 +208,7 @@ impl TextureSnapshots {
         // across the guest boundary purely to find out whether it changed, and then usually
         // hands the retained buffer back. That copy was charged to NOTHING unless the bytes
         // had actually changed, so the one engine that pays it reported 0.0 MB for it.
-        // [[vitaslop-count-bytes-when-there-is-no-clock]]: a volume only one engine pays is
+        // [[vitars-count-bytes-when-there-is-no-clock]]: a volume only one engine pays is
         // exactly the volume that needs a counter.
         // Straight into an `Arc` - see `read_bytes_arc` for the pass this saves on a path
         // that, on the browser, copies whole textures across the guest boundary every scene.
@@ -423,7 +423,7 @@ impl TextureSnapshots {
     ///
     /// Returning the SAME `Arc` matters beyond the copy: the renderer's packed-vertex cache keys
     /// on this buffer's identity, so an equal-but-different buffer misses it
-    /// ([[vitaslop-content-hash-cache-must-verify]]).
+    /// ([[vitars-content-hash-cache-must-verify]]).
     /// The shared buffer holding exactly `bytes`, for a vertex stream this engine BUILT rather
     /// than read - the interleave of a multi-stream draw.
     ///
@@ -441,7 +441,7 @@ impl TextureSnapshots {
     /// byte-identical to one already held.
     ///
     /// The comparison is what decides, exactly as everywhere else here - the fingerprint only
-    /// picks the candidate ([[vitaslop-content-hash-cache-must-verify]]). A miss costs one
+    /// picks the candidate ([[vitars-content-hash-cache-must-verify]]). A miss costs one
     /// allocation, which is what the caller would have paid unconditionally before.
     /// Unused today - every caller wants [`Self::intern_vertices_noting_hit`], because the HIT
     /// is what admits geometry to the gather memo. Kept as the plain question's name.
@@ -456,7 +456,7 @@ impl TextureSnapshots {
         // `VITARS_VERTEX_INTERN=0` is the NEGATIVE CONTROL: a fresh buffer per draw, which is
         // what this path did before. An A/B arm rather than a mode - the two arms must differ in
         // one thing and be reachable from ONE build, or the comparison is between two binaries
-        // ([[vitaslop-browser-ab-needs-a-negative-control]]).
+        // ([[vitars-browser-ab-needs-a-negative-control]]).
         if !vertex_intern_enabled() {
             return (Arc::from(bytes), false);
         }
@@ -1447,7 +1447,7 @@ impl TextureSnapshots {
         // Every guest read here is a call OUT of wasm and into JS: the browser's guest memory
         // is a `SharedArrayBuffer` the module cannot borrow, so `read` is
         // `dst.set(guest.subarray(..))` across the boundary. The BYTES are a memcpy and cheap;
-        // the CALL is not [[vitaslop-count-calls-not-bytes-across-the-guest-boundary]], and a
+        // the CALL is not [[vitars-count-calls-not-bytes-across-the-guest-boundary]], and a
         // two- or three-stream draw paid one per stream - ~1,500 crossings a frame on a retail
         // sports title that gathers 671 draws.
         //
@@ -1651,7 +1651,7 @@ impl TextureSnapshots {
             // ending at 485 entries against an 8,192 cap and 3 MB against a 64 MB budget,
             // while ~95 draws a frame arrived in a fresh allocation whose bytes the
             // renderer's packed cache still held. `VITARS_VERTEX_INTERN_USE=0` is the OFF
-            // arm. [[vitaslop-an-intern-eviction-had-no-counter]]
+            // arm. [[vitars-an-intern-eviction-had-no-counter]]
             if vertex_intern_use_stamps() {
                 self.vertex_content_used.insert((len, fp), self.frame_seq);
             }
@@ -2230,7 +2230,7 @@ impl TextureSnapshots {
     /// menu, one browser frame: **20 textures re-expanded and re-uploaded every frame, 8.90 MB
     /// of them**, against `draw: snapshot textures (miss path)` of 0.00 MB - the snapshot layer
     /// was proving every one of them unchanged and the expansion was throwing that proof away.
-    /// [[vitaslop-an-address-is-not-an-identity]] is the same lesson from the other side: an
+    /// [[vitars-an-address-is-not-an-identity]] is the same lesson from the other side: an
     /// identity must be a function of the CONTENTS, and a fresh number is not.
     ///
     /// So the expansion is remembered against the two things it is a function of - the identity
@@ -2405,7 +2405,7 @@ impl TextureSnapshots {
     ///
     /// `tag` and `bindings` are the exact key material; `key` is their 64-bit fold, and the
     /// fold alone is never trusted - a hit whose stored bindings differ is a collision and is
-    /// treated as a miss ([[vitaslop-content-hash-cache-must-verify]]).
+    /// treated as a miss ([[vitars-content-hash-cache-must-verify]]).
     pub(super) fn set_validated(
         &mut self,
         ctx: &GuestCtx,

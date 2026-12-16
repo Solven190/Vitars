@@ -167,7 +167,7 @@ pub const SPIN_BUDGET: u32 = 1024;
 /// over 800 frames - 1,368 a frame, from a SINGLE call site** (a timed wait polling the tick
 /// until its event flag fires), and it is the largest single host-call item of that phase by
 /// a factor of seven. At the ~20 us a crossing costs on the user's phone that is most of the
-/// movie's 45.8 ms frame [[vitaslop-the-movie-phase-is-a-mutex-storm]].
+/// movie's 45.8 ms frame [[vitars-the-movie-phase-is-a-mutex-storm]].
 pub const SLOT_RTC_LO: u32 = 7;
 pub const SLOT_RTC_HI: u32 = 8;
 

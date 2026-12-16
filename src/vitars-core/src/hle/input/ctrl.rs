@@ -439,7 +439,7 @@ pub(super) fn read_buffer(
 /// `sceGxmBeginScene`/`EndScene`/`Draw` ran exactly once. The update loop is a separate
 /// thread from the one that presents, nothing paced it, and it stepped the simulation
 /// every time round: the title's own lap timer advanced **12.4x real time**
-/// ([[vitaslop-game-clock-runs-12-8x-the-emulated-clock]] measured that ratio without
+/// ([[vitars-game-clock-runs-12-8x-the-emulated-clock]] measured that ratio without
 /// finding what produced it). That is what "the race is way sped up" is.
 ///
 /// It is not a clock-calibration problem, and that was checked before this was changed:

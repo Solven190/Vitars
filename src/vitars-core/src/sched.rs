@@ -379,7 +379,7 @@ pub struct SchedCore<E: GuestEngine, H: ImportDispatch> {
     /// > > > never `threads`.
     ///
     /// A finished thread keeps its slot for the whole run - the index is stable and the exit
-    /// code outlives the thread ([[vitaslop-finished-threads-must-be-released]]) - so the
+    /// code outlives the thread ([[vitars-finished-threads-must-be-released]]) - so the
     /// table only ever grows. A title that spawns a short-lived worker per frame therefore
     /// arrives at a gameplay frame with THOUSANDS of dead slots, and a pick that scans
     /// `0..threads.len()` four times pays for every one of them.

@@ -59,9 +59,7 @@ pub use threaded::{RunReport, ThreadSpawn, ThreadedScheduler};
 /// because a cache written by an older Wasm-engine build may be
 /// sitting there and is not game content.
 pub mod compile_cache {
-    /// The pre-rename name, kept: the directory only ever exists in
-    /// libraries written by older builds, under this exact name.
-    pub const DIR: &str = "vitaslop-transpiled";
+    pub const DIR: &str = "vitars-transpiled";
 }
 
 pub mod wgpu_render;

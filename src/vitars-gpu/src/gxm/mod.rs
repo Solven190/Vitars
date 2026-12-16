@@ -1126,9 +1126,9 @@ pub struct GxmRenderer {
     /// MEASURED on a retail race, 600 frames: **64 sampler bind groups
     /// created per frame, forever**, against 40 pipelines and 89 textures for the whole
     /// window. That is a real GPU object per draw per frame in a steady state that never
-    /// converges - the exact shape [[vitaslop-steady-state-can-be-the-defect]] names - and
+    /// converges - the exact shape [[vitars-steady-state-can-be-the-defect]] names - and
     /// in the browser it is also a wasm/JS boundary crossing per draw, which is the cost
-    /// [[vitaslop-browser-host-call-cost]] measures at 91% marshalling.
+    /// [[vitars-browser-host-call-cost]] measures at 91% marshalling.
     ///
     /// Mixing this counter into the group's key keeps the cache exactly as correct as
     /// refusing to cache was: a target that IS rebuilt bumps it and every group naming any
@@ -1313,7 +1313,7 @@ pub struct GxmRenderer {
     /// 256x256 RGBA8 cube, laid out back to back the way GXM lays out a cube's faces. With
     /// the assumption in place the cube fell through to an upload of GUEST MEMORY, which the
     /// GPU wrote and the guest never did, so a dynamic reflection sampled stale or empty
-    /// bytes ([[vitaslop-a-render-target-reads-empty-in-guest-memory]]). The largest of the
+    /// bytes ([[vitars-a-render-target-reads-empty-in-guest-memory]]). The largest of the
     /// six passes carried 356 draws - the biggest pass in the whole frame - which is what
     /// `report_world_not_on_display` had been reporting as "renders into a target nothing
     /// reads".
@@ -1559,7 +1559,7 @@ pub struct GxmRenderer {
     /// cycle, for ever. MEASURED in the browser on a racer's race: 16,218 of these lines
     /// in one run, and with the `gxp: scene has` tally beside it **58,418 warn lines**, worth
     /// **1.9 ms of a 5.0 ms render** - 38% of the browser's whole renderer
-    /// ([[vitaslop-a-diagnostic-can-bury-the-findings]] is the same lesson from the other
+    /// ([[vitars-a-diagnostic-can-bury-the-findings]] is the same lesson from the other
     /// end: there the volume hid the findings, here it costs the frame).
     ///
     /// A SET reports each distinct shape once, which is what the single slot was trying to

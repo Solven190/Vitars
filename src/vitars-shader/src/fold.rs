@@ -25,7 +25,7 @@
 //!     instruction (four halves live in a register PAIR) and wrong for an 8-bit one (four bytes
 //!     live in ONE register). A fragment corpus is 70-90% F16, so the interpreter would fold
 //!     this title's blend out of the wrong registers and answer confidently
-//!     [[vitaslop-the-interpreter-cannot-model-f16-packing]]. Here every read and write goes
+//!     [[vitars-the-interpreter-cannot-model-f16-packing]]. Here every read and write goes
 //!     through [`Prec`] exactly as `wgsl::read_lane` / `wgsl::store_stmt` do.
 //!   * An unknown input stays unknown through every operation EXCEPT where an operand's own
 //!     value makes the result independent of it: `0 * x`, `0 + x`, a `dot` against a zero

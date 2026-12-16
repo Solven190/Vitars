@@ -35,7 +35,6 @@ const BG: [u8; 4] = [24, 24, 28, 255];
 const FG: [u8; 4] = [220, 220, 230, 255];
 
 fn main() -> ExitCode {
-    vitars_core::knobs::adopt_legacy_env();
     let args: Vec<String> = std::env::args().collect();
     let mut out: Option<PathBuf> = None;
     let mut cols = 4usize;

@@ -536,7 +536,7 @@ struct ProgramReflection {
     /// in `record_draw` read it FRESH on every draw of every frame. MEASURED in the browser:
     /// two single-word guest reads per draw, ~2,000 a presented frame, which is where the
     /// draw path's whole remaining word-read count came from. A word read is a bounds check
-    /// and a virtual call into a typed array there [[vitaslop-browser-scalar-reads-are-a-typed-array]].
+    /// and a virtual call into a typed array there [[vitars-browser-scalar-reads-are-a-typed-array]].
     default_uniform_bytes: u32,
     /// Texture units the program's samplers occupy (one past the highest sampler
     /// resource index). This is the length of the texture array the whole-array
@@ -729,7 +729,7 @@ enum ClockSource {
     /// switches it off", which reads as though the default were ON. It is not, and that wording
     /// cost this project a measurement: a run made to test the topup-on arm was the topup-OFF
     /// arm and produced numbers identical to the run it was meant to be compared against.
-    /// [[vitaslop-knob-is-the-gate-not-the-level]]
+    /// [[vitars-knob-is-the-gate-not-the-level]]
     FrameTopup,
     /// The scheduler's idle path jumping to the earliest pending deadline - and the
     /// default, so an advance from an untagged path is attributed rather than lost.
@@ -920,7 +920,7 @@ pub struct VitaState {
     /// run on a draw that reaches the renderer with no texture. The counters exist because
     /// that report can otherwise only say the slots are zero, and "nothing ever bound one" and
     /// "something bound one and a later bind CLEARED it" are opposite bugs that leave the same
-    /// zeros [[vitaslop-poison-separates-a-guest-zero-from-an-unwritten-one]].
+    /// zeros [[vitars-poison-separates-a-guest-zero-from-an-unwritten-one]].
     ///
     /// Every writer is host-routed, so the counts are complete.
     texture_writes: TextureSlotWrites,
@@ -1462,7 +1462,7 @@ pub(crate) const MAX_DEFAULT_UNIFORM_REGS: u32 = 4096;
 /// device state (hardware has no such bank: a title writes into the buffer it names, full
 /// stop), but the rule that decides where it goes is the same one `gxmctx` rests on - a
 /// fact a hot call needs must live where guest code can reach it, or the call cannot be
-/// inlined at all. [[vitaslop-guest-state-is-what-makes-a-call-inlinable]]
+/// inlined at all. [[vitars-guest-state-is-what-makes-a-call-inlinable]]
 pub(crate) const SA_BANK_DATA: u32 = 4;
 
 /// Total bytes the bank occupies: the high-water word plus a float per register the bank

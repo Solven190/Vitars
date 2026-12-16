@@ -284,7 +284,7 @@ impl GxmRenderer {
             // supersede-in-place - and the entries themselves carry the price each one was
             // added at. If those two disagree the retained figure is a counter defect, which
             // has the opposite fix to a cache that really is holding the bytes
-            // [[vitaslop-a-hash-is-half-an-instrument]]. The sum is over `views_used`, whose
+            // [[vitars-a-hash-is-half-an-instrument]]. The sum is over `views_used`, whose
             // length is already printed beside `views.len()`, so a gap in EITHER is visible.
             self.gxp.views_used.values().map(|(_, b, ..)| *b).sum::<usize>() / (1024 * 1024),
             // What ONE FRAME actually binds, and the floor the retention bound is never

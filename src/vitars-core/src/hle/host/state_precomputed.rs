@@ -94,7 +94,7 @@ impl VitaState {
     ///
     /// A `dyn GuestMemory` word read is a bounds check plus a virtual call, and in the browser
     /// it crosses into a `SharedArrayBuffer` view; the bytes are never the cost, the CALLS are
-    /// ([[vitaslop-count-calls-not-bytes-across-the-guest-boundary]]). This is called once per
+    /// ([[vitars-count-calls-not-bytes-across-the-guest-boundary]]). This is called once per
     /// `sceGxmDrawPrecomputed`, which a measured race grid issues **411 times a frame** - so the word
     /// form was ~4,100 crossings a frame to move 1.8 kB that sit CONSECUTIVELY in guest memory.
     /// The whole block is [`pdraw::WORDS`] words with no gaps worth skipping.
@@ -319,7 +319,7 @@ impl VitaState {
     /// A title that calls `sceGxmShaderPatcherCreateFragmentProgram` with `vertexProgram = NULL`
     /// names no pair, and pairing everything it ever created with everything else is hopeless -
     /// MEASURED on a retail title at 865 x 375 = 324,375 candidates, and tried, and refused
-    /// ([[vitaslop-precompile-cross-product-refuted]]). A precomputed state is a much stronger
+    /// ([[vitars-precompile-cross-product-refuted]]). A precomputed state is a much stronger
     /// statement: the title is declaring, ahead of any draw, that this exact program is one it
     /// intends to draw with. The same title names **16 distinct vertex + 16 distinct fragment
     /// programs** that way, all of them by frame 8,821 with its race live at 9,600 - 256
@@ -463,7 +463,7 @@ impl VitaState {
     /// The guest cannot run during a host call and the two tables are fourteen CONTIGUOUS
     /// words in either block, so the array is read whole, the block is resolved once, and the
     /// table is written whole. Byte for byte the same state; see
-    /// [[vitaslop-count-calls-not-bytes-across-the-guest-boundary]].
+    /// [[vitars-count-calls-not-bytes-across-the-guest-boundary]].
     pub fn precomputed_state_set_all_nondefault_uniform_buffers(
         &mut self,
         ctx: &mut GuestCtx,
@@ -693,7 +693,7 @@ impl VitaState {
         // one draw's context table reads `0=0x953ffe10 2=0x8d599a30` - the binding path plainly
         // works and real addresses do arrive - while the draws that DROP read `none`. A binding
         // that exists at one draw and is gone at the next, with a state bind in between, is a
-        // binding something erased [[vitaslop-poison-separates-a-guest-zero-from-an-unwritten-one]].
+        // binding something erased [[vitars-poison-separates-a-guest-zero-from-an-unwritten-one]].
         //
         // So the copy is now PER SLOT and skips empty ones, exactly as the fragment side does.
         // The emitted form must do the same or the two leave different state, which is the
@@ -797,7 +797,7 @@ impl VitaState {
         // This block is allocated and ZEROED by `ensure_state_block`, and the only thing that
         // ever writes a slot in it is `precomputed_fragment_state_set_texture`. So a zero slot
         // means "no setter ever named this unit" - an unwritten value, not guest data
-        // [[vitaslop-poison-separates-a-guest-zero-from-an-unwritten-one]] - and copying it
+        // [[vitars-poison-separates-a-guest-zero-from-an-unwritten-one]] - and copying it
         // over the context DESTROYS a binding the guest made directly.
         //
         // MEASURED on a role-playing title, which is what found this: the title makes 19,603 direct

@@ -252,7 +252,7 @@ impl VitaState {
     /// is bound but empty, and a zero matrix collapses every vertex onto the origin - which
     /// looks exactly like a draw that was never issued. Nothing else in the pipeline can tell
     /// those apart: the draw is prepared, the pipeline is built, the pass encodes it, and the
-    /// frame is black. [[vitaslop-poison-separates-a-guest-zero-from-an-unwritten-one]]
+    /// frame is black. [[vitars-poison-separates-a-guest-zero-from-an-unwritten-one]]
     ///
     /// STATUS when the window has content - that is the healthy path and it is worth being able
     /// to see the address. A WARNING when it is all zero, because a transform of zeroes is not
@@ -627,7 +627,7 @@ impl VitaState {
     /// dropping five hundred draws a frame across several programs therefore produced ONE line
     /// naming ONE of them, which reads as an isolated curiosity rather than as the whole of that
     /// title's fallback population. The key is the thing being counted, so the key is the thing
-    /// the report has to be keyed on [[vitaslop-a-diagnostic-keyed-on-the-immediate-lr-collapses-behind-a-wrapper]].
+    /// the report has to be keyed on [[vitars-a-diagnostic-keyed-on-the-immediate-lr-collapses-behind-a-wrapper]].
     ///
     /// The running count goes with it: a first sighting cannot say whether this costs one draw
     /// or a frame's worth, and "how many" is exactly the question a reader arrives with.
@@ -811,7 +811,7 @@ impl VitaState {
                 // this table are INLINED into guest code (`StoreArgIndexed` for the direct
                 // setter, `BindPrecomputedState` for the precomputed one), so neither passes
                 // through a Rust handler a counter could sit in
-                // [[vitaslop-inlined-host-calls-escape-both-watchpoints]]. Reading the table
+                // [[vitars-inlined-host-calls-escape-both-watchpoints]]. Reading the table
                 // back HERE is the one place the answer is visible: an all-zero table says
                 // nothing ever bound anything, and a table with other slots filled says the
                 // binding path works and this INDEX is the one that never arrives. Those are

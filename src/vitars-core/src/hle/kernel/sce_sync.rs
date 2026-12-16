@@ -475,7 +475,7 @@ pub(super) fn wait_sema(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
 /// primitive we would previously have parked on is the evidence that this fix reaches it, and
 /// a run that never prints one is a run where the fix is not being exercised. ONE LINE PER
 /// PRIMITIVE - a poll in a loop polls every frame, and a per-call warning would bury the
-/// finding it exists to make [[vitaslop-a-diagnostic-can-bury-the-findings]].
+/// finding it exists to make [[vitars-a-diagnostic-can-bury-the-findings]].
 pub(super) fn report_zero_timeout_poll(primitive: &str, id: i32, thread: i32) {
     // Fact space: this call site's own tag XOR the primitive it names. Deliberately NOT keyed
     // on the uid - the fact is "this primitive gets polled at all", and keying on the uid
@@ -543,7 +543,7 @@ fn sema_ovf_first_time(id: i32) -> bool {
 ///
 /// A WARNING, not a status line: the answer this path gives CHANGED from "park forever" to an
 /// error, so a title whose behaviour moves when it starts hearing the truth is one we owe a
-/// look [[vitaslop-a-warning-means-we-owe-a-fix]]. It is also the one line that names the uid,
+/// look [[vitars-a-warning-means-we-owe-a-fix]]. It is also the one line that names the uid,
 /// and a uid of 0 is the whole tell - an uninitialised `SceUID` means the CREATE never ran or
 /// never reached this thread, which is the bug upstream of the wait.
 fn report_wait_on_unknown_evf(id: i32, bits: u32, mode: u32) {
@@ -709,7 +709,7 @@ pub(super) fn wait_cond(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
     // A wait on a condition variable that does not exist parks the caller with NO WAITER
     // RECORDED - `cond_wait` returns early and this function blocks anyway - so nothing can
     // ever wake it and nothing can even see it waiting. See
-    // [[vitaslop-a-wait-on-a-uid-that-names-nothing-must-be-an-error]].
+    // [[vitars-a-wait-on-a-uid-that-names-nothing-must-be-an-error]].
     if st.is_preemptive() && !st.cond_exists(id) {
         report_wait_on_unknown_cond(id);
         ctx.ret(SCE_KERNEL_ERROR_UNKNOWN_COND_ID);

@@ -1130,7 +1130,7 @@ pub(super) fn build_gxp_pipeline<P>(
     // A DEPTH BIAS IS A POLYGON OFFSET, and WebGPU refuses one on a topology that has no
     // polygons: `depthBias must be 0 when using PrimitiveTopology::LineList`, and the same
     // for `depthBiasSlopeScale`. A refused pipeline drops every draw of its pair for the
-    // rest of the run ([[vitaslop-one-refused-pipeline-blanks-the-frame]]), so this is not
+    // rest of the run ([[vitars-one-refused-pipeline-blanks-the-frame]]), so this is not
     // a cosmetic guard - it is the same reason `cull_mode` is dropped just below, and it
     // was MISSED when line and point topologies stopped being dropped: this title carries
     // `sceGxmSetFrontDepthBias` on line draws, so two pairs were refused on a phone.
@@ -1152,7 +1152,7 @@ pub(super) fn build_gxp_pipeline<P>(
     // A trivial fragment stage rather than `fragment: None`: a pipeline with no fragment
     // state declares no colour targets, and a render pass that HAS a colour attachment is
     // then incompatible with it - the whole command buffer would be refused, which drops
-    // every draw in the frame [[vitaslop-a-failed-submit-loses-the-whole-frame]]. One
+    // every draw in the frame [[vitars-a-failed-submit-loses-the-whole-frame]]. One
     // target with `ColorWrites::empty()` keeps the pass compatible and writes nothing.
     //
     // The pipeline LAYOUT is the pair's own, unchanged, so the encoder binds exactly what it

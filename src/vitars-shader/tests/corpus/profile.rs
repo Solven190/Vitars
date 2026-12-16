@@ -1080,7 +1080,7 @@ fn index_load_max_addend_per_program() {
 /// Proving that by running the browser twice costs an hour a pair of arms and compares two
 /// windows that are never quite the same scene. This measures the thing itself, on the real
 /// blobs, in seconds - and it is an A/B on ONE build, which a cross-session millisecond
-/// comparison is not [[vitaslop-compare-against-the-same-build-twice]].
+/// comparison is not [[vitars-compare-against-the-same-build-twice]].
 ///
 /// It PRINTS rather than asserts a speed-up: a timing threshold in a test suite is a flake on
 /// a busy machine, and the number wanted here is the RATIO, which the reader can see.
@@ -1234,7 +1234,7 @@ fn the_colour_no_op_fold_over_every_eligible_program() {
 /// # What this is for: the only Tint check that does not cost a play session
 /// naga accepts WGSL that Tint refuses, and the difference is not academic - a `dpdx` in
 /// non-uniform control flow compiles on the desktop and kills the browser's run worker
-/// [[vitaslop-tint-rejects-what-naga-accepts]]. The corpus tests validate with naga, and the only
+/// [[vitars-tint-rejects-what-naga-accepts]]. The corpus tests validate with naga, and the only
 /// other Tint in reach is a whole browser replay of the title that binds the pair. This writes
 /// every module to disk in a second, so a directory of them can be handed to Chrome's own
 /// `createShaderModule` - one page, one device, `createShaderModule` per file and the
@@ -1512,7 +1512,7 @@ fn which_index_scale_lands_inside_the_declared_layout() {
 /// container LITERAL, a uniform, or one a memory-window load fills. When the SOURCE field was
 /// read as four bits under a hardcoded bank, and again when the index was scaled by two, the
 /// reachable range sat entirely ABOVE everything the program declares, which on hardware is
-/// uninitialised scratch [[vitaslop-an-unwritten-sa-register-is-uninitialised-scratch]] and on
+/// uninitialised scratch [[vitars-an-unwritten-sa-register-is-uninitialised-scratch]] and on
 /// screen was a stadium of collapsed crowd sprites.
 ///
 /// A title taking a whole session to surface that is the failure mode this test exists to end:

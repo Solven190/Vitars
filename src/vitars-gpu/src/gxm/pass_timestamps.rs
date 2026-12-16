@@ -694,7 +694,7 @@ impl GxmRenderer {
                 // gameplay frame. MEASURED on this desktop: 9.4-10.9 ms, and a desktop that
                 // takes the guest's blocks verbatim is the floor, not the case that matters:
                 // the device with no BC is the one that transcodes
-                // [[vitaslop-phone-gpu-has-no-bc]].
+                // [[vitars-phone-gpu-has-no-bc]].
                 //
                 // Only when the recompiler is ON, which is what the field's doc always
                 // intended and what the draw-site build did not deliver: that site ran for

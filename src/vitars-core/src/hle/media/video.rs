@@ -1216,7 +1216,7 @@ pub(crate) fn unit_id(es: &[u8]) -> u64 {
 ///
 /// These are the numbers the one-shot warnings cannot carry: a resync that fired once and one
 /// that fires on every call print the same warning, and which of the two a run is having IS
-/// the question when the sound is wrong [[vitaslop-a-once-only-report-can-fire-in-its-own-warmup]].
+/// the question when the sound is wrong [[vitars-a-once-only-report-can-fire-in-its-own-warmup]].
 pub mod audio_counters {
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
     /// Access units handed to the decoder.
@@ -1564,7 +1564,7 @@ impl MovieAudio {
     /// unanswered unit. That is right only for a decoder that answers one output per input,
     /// which WebCodecs does not promise and a phone's does not do: `AudioData` describes what
     /// the platform decoder produced, and a hardware AAC path is entitled to answer two units
-    /// in one buffer or one unit in two ([[vitaslop-webcodecs-frame-layout-varies-by-device]]
+    /// in one buffer or one unit in two ([[vitars-webcodecs-frame-layout-varies-by-device]]
     /// is the same fact for the video path). Under that pairing a half-unit output is served
     /// as a whole frame - the guest's buffer keeps the previous call's second half, which is
     /// a REPEAT of the last 10 ms in every frame - and a double-unit output is served as one
@@ -3324,7 +3324,7 @@ mod movie_audio_tests {
         assert!(video_units > 0 && audio_units > 0, "both tracks are served");
         assert!(pcm_frames > 10, "the guest's decode calls produced PCM");
         // >>> AND IT IS SOUND, NOT SILENCE. A frame count cannot tell those apart
-        // ([[vitaslop-count-frames-cannot-tell-silence-from-music]]), and every failure this
+        // ([[vitars-count-frames-cannot-tell-silence-from-music]]), and every failure this
         // path can have - the wrong stream, the wrong config, a queue serving nothing -
         // produces silence rather than an error.
         assert!(

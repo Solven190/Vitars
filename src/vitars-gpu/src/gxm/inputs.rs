@@ -159,7 +159,7 @@ pub(super) fn report_inputs(key: u64, gxp: &GxpRecompile) {
     // in under eight minutes** and was still growing, on a title whose whole run log is
     // otherwise a megabyte. An operator cannot aim a diagnostic that fills the disk before
     // it answers, and the run it buries is the run it was set for
-    // [[vitaslop-a-diagnostic-can-bury-the-findings]].
+    // [[vitars-a-diagnostic-can-bury-the-findings]].
     //
     // `VITARS_GXP_INPUTS_SETS=<n>` raises it for a case that genuinely needs the sweep;
     // the default is the number a human reads.
@@ -540,7 +540,7 @@ pub(super) fn report_inputs(key: u64, gxp: &GxpRecompile) {
     //
     // So the dump is opt-in on its own name. Naming a pair in `VITARS_GXP_INPUTS` now gets
     // the uniforms, the samplers, the viewport and the attribute RANGES - a bounded number of
-    // lines that fits any sink. [[vitaslop-a-diagnostic-can-bury-the-findings]]
+    // lines that fits any sink. [[vitars-a-diagnostic-can-bury-the-findings]]
     let verts_wanted = vitars_platform::knobs::var("VITARS_GXP_INPUTS_VERTS")
         .map(|s| {
             s.split(',').any(|k| {
@@ -558,7 +558,7 @@ pub(super) fn report_inputs(key: u64, gxp: &GxpRecompile) {
     // nothing" then reads as "there is nothing there". The question a raw record answers -
     // is this field really at this byte, is this value really the float it decodes to - is
     // answered by eight vertices as well as by seventeen thousand.
-    // [[vitaslop-instrument-failure-imitating-its-subject]]
+    // [[vitars-instrument-failure-imitating-its-subject]]
     const HEAD: usize = 8;
     let shown = if nverts > MAX_DUMPED_VERTICES { HEAD.min(nverts) } else { nverts };
     if shown < nverts {
@@ -640,7 +640,7 @@ pub(super) const MAX_DUMPED_VERTICES: usize = 512;
 /// ones that would drown the line are matrices and sample-offset tables (a `worldViewProj`
 /// is 16 components and one map pair declares 94 registers). Printing everything at draw
 /// rate would bury the finding in exactly the way
-/// [[vitaslop-a-diagnostic-can-bury-the-findings]] describes. The hash still covers the
+/// [[vitars-a-diagnostic-can-bury-the-findings]] describes. The hash still covers the
 /// WHOLE block, so a change in a table that is not printed still shows up as a hash change
 /// and cannot be mistaken for "nothing moved".
 pub(super) fn report_inputs_order(key: u64, gxp: &GxpRecompile) {

@@ -153,33 +153,26 @@ pub fn decrypt_container(vfs: &mut dyn Vfs) -> Result<Game, Error> {
 
 /// The manifest filename marking a decrypted-dump tree.
 pub const DUMP_MANIFEST: &str = "vitars-dump.txt";
-/// The manifest filename dumps written before the Vitars rename carry.
-/// Readers accept it; writers never produce it.
-pub const LEGACY_DUMP_MANIFEST: &str = "vitaslop-dump.txt";
 /// First line of the manifest; bumps if the layout ever changes.
 pub const DUMP_MAGIC: &str = "vitars-decrypted-dump v1";
-/// The manifest first line dumps written before the Vitars rename carry.
-pub const LEGACY_DUMP_MAGIC: &str = "vitaslop-decrypted-dump v1";
 
-/// The dump root a manifest path marks, for either manifest name.
+/// The dump root a manifest path marks.
 pub fn dump_manifest_root(path: &str) -> Option<String> {
-    [DUMP_MANIFEST, LEGACY_DUMP_MANIFEST].iter().find_map(|name| {
-        if path == *name || path.ends_with(&format!("/{name}")) {
-            Some(path.strip_suffix(name).unwrap_or("").trim_end_matches('/').to_string())
-        } else {
-            None
-        }
-    })
+    if path == DUMP_MANIFEST || path.ends_with(&format!("/{DUMP_MANIFEST}")) {
+        Some(path.strip_suffix(DUMP_MANIFEST).unwrap_or("").trim_end_matches('/').to_string())
+    } else {
+        None
+    }
 }
 
-/// Whether a path names a dump manifest, current or legacy.
+/// Whether a path names a dump manifest.
 pub fn is_dump_manifest_path(path: &str) -> bool {
     dump_manifest_root(path).is_some()
 }
 
-/// Whether a manifest first line is a dump magic, current or legacy.
+/// Whether a manifest first line is the dump magic.
 pub fn is_dump_magic(line: Option<&str>) -> bool {
-    matches!(line, Some(DUMP_MAGIC) | Some(LEGACY_DUMP_MAGIC))
+    line == Some(DUMP_MAGIC)
 }
 
 /// Serialize `game` as the relative `(path, bytes)` entries of a decrypted-dump
@@ -282,9 +275,7 @@ pub fn dump_root(vfs: &dyn Vfs) -> Option<String> {
 
 /// Parse a dump manifest into `(content_id, module paths)`.
 fn read_manifest(vfs: &dyn Vfs, root: &str) -> Result<(String, Vec<String>, Vec<String>), Error> {
-    let manifest = vfs
-        .read(&under(root, DUMP_MANIFEST))
-        .or_else(|_| vfs.read(&under(root, LEGACY_DUMP_MANIFEST)))?;
+    let manifest = vfs.read(&under(root, DUMP_MANIFEST))?;
     let manifest = String::from_utf8(manifest).map_err(|_| Error::BadMagic("dump manifest"))?;
     let mut lines = manifest.lines();
     if !is_dump_magic(lines.next()) {
@@ -511,12 +502,11 @@ mod tests {
     use crate::vfs::DirVfs;
 
     #[test]
-    fn a_legacy_dump_manifest_is_still_recognised() {
+    fn a_dump_manifest_is_recognised() {
         assert_eq!(
-            dump_manifest_root("dumps/T/vitaslop-dump.txt").as_deref(),
+            dump_manifest_root("dumps/T/vitars-dump.txt").as_deref(),
             Some("dumps/T")
         );
-        assert!(is_dump_magic(Some(LEGACY_DUMP_MAGIC)));
         assert!(is_dump_magic(Some(DUMP_MAGIC)));
         assert!(!is_dump_magic(Some("vitars-decrypted-dump v2")));
     }

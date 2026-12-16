@@ -1700,7 +1700,7 @@ fn the_default_uniform_container_ends_on_a_parameter_boundary() {
                 // into one 32-bit register, so `float4` there is 2 registers and not 4. Counting
                 // components reported two of this corpus's fragment programs as straddling a cut
                 // that in fact falls exactly at the end of their only parameter.
-                // [[vitaslop-uniform-extent-is-registers-not-components]]
+                // [[vitars-uniform-extent-is-registers-not-components]]
                 let width = q.ptype.component_bytes().unwrap_or(4);
                 let regs = (u32::from(q.component_count.max(1)) * q.array_size.max(1) * width)
                     .div_ceil(4);

@@ -589,7 +589,7 @@ impl GeneralRenderer {
             // whose world-sized target is nearly black because an early completion does not
             // render the display passes at all. Read as "the frame I asked for", that is a
             // measurement of a render nobody requested
-            // [[vitaslop-instrument-failure-imitating-its-subject]].
+            // [[vitars-instrument-failure-imitating-its-subject]].
             let dir = std::path::Path::new(&dir);
             let early = dir.join("early");
             let dir = if self.gxm.offscreen_only() { &early } else { dir };
@@ -653,7 +653,7 @@ impl GeneralRenderer {
         // ONE encoder, ONE submit and ONE poll for every target. A copy-submit-poll per target
         // is a GPU stall per target: this title has seven small ones and paid seven stalls a
         // frame for a job whose whole point is that it is cheap
-        // [[vitaslop-a-stall-must-not-buy-a-sentence]].
+        // [[vitars-a-stall-must-not-buy-a-sentence]].
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gxm-rtt-writeback") });
@@ -787,7 +787,7 @@ impl GeneralRenderer {
             // So this writes the texels VERBATIM to `.bin` - `[word0 word1]` per texel, little
             // endian, row by row with the copy padding stripped - and leaves the decode to the
             // reader, who is the only one who knows what the program packed into them
-            // [[vitaslop-a-captured-texel-dump-is-not-what-the-draw-samples]]. MEASURED need:
+            // [[vitars-a-captured-texel-dump-is-not-what-the-draw-samples]]. MEASURED need:
             // A baseball title's crowd atlas (`0x8e20b030`, 256x256) is the last unmeasured input of
             // its washed-out close-up, and no instrument here could read it.
             let half = tex.format() == wgpu::TextureFormat::Rgba16Float;

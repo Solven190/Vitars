@@ -526,7 +526,7 @@ pub fn texture_bindings(ctx: &GuestCtx, context: u32, out: &mut Vec<(u32, TexBin
     //
     // A bulk `read` into a 384-byte stack buffer needs no slice and is ONE virtual call, so
     // both engines now parse the same bytes the same way and the fallback is a copy rather
-    // than a different algorithm. [[vitaslop-fallback-must-report]] is the rule this broke:
+    // than a different algorithm. [[vitars-fallback-must-report]] is the rule this broke:
     // it answered identically and eight times slower, silently.
     let mut scratch = [0u8; SPAN];
     let block: &[u8] = match ctx.borrow_bytes(context.wrapping_add(off::TEXTURES), SPAN) {
@@ -726,7 +726,7 @@ pub fn load(ctx: &GuestCtx, context: u32) -> crate::capture::RenderState {
 /// change while it does - the guest does not run during a host call.
 ///
 /// In the browser each of those crossings is a JS boundary crossing
-/// ([[vitaslop-count-calls-not-bytes-across-the-guest-boundary]]), and 652 bytes is one
+/// ([[vitars-count-calls-not-bytes-across-the-guest-boundary]]), and 652 bytes is one
 /// `copy_to`. So the block is snapshotted once and every reader parses the snapshot. The
 /// free functions below are kept for the callers that want one field and have no draw to
 /// hang a snapshot off.
@@ -801,7 +801,7 @@ impl<'a> Block<'a> {
     /// one that usually does not change between two consecutive draws, so "are these the
     /// same bytes the last draw decoded?" is a 384-byte `memcmp` against a decode, a fold
     /// and a map probe. Returning the bytes rather than a hash is deliberate: a fold is not
-    /// a proof ([[vitaslop-content-hash-cache-must-verify]]), and here the exact material is
+    /// a proof ([[vitars-content-hash-cache-must-verify]]), and here the exact material is
     /// already in hand.
     pub fn span(&self, offset: u32, len: usize) -> &[u8] {
         &self.bytes()[offset as usize..offset as usize + len]

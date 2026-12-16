@@ -99,7 +99,7 @@ pub(super) fn gxm_topology(primitive: u32) -> wgpu::PrimitiveTopology {
 /// Whether `primitive` rasterises faces, and so whether a cull mode means anything.
 /// wgpu REJECTS a pipeline that pairs a cull mode with a line or point topology, and a
 /// rejected pipeline blanks every draw of its pair
-/// ([[vitaslop-one-refused-pipeline-blanks-the-frame]]). The edge list rasterises the
+/// ([[vitars-one-refused-pipeline-blanks-the-frame]]). The edge list rasterises the
 /// EDGES of its triangles, so what reaches the GPU is lines: no faces.
 pub(super) fn gxm_topology_has_faces(primitive: u32) -> bool {
     !matches!(primitive, 0x0400_0000 | 0x0800_0000 | 0x1400_0000)
@@ -523,7 +523,7 @@ pub(super) fn report_forced_negw(target: u32) {
 /// This fired exactly once for a whole run, which on a title whose frame carries FIFTEEN
 /// passes described the first one and never mentioned the other fourteen - and the first
 /// pass a frame encodes is routinely a small offscreen one, not the pass the splits are in
-/// [[vitaslop-a-zero-draw-pass-can-report-the-queues-wait]]. A run reading "82 splits" was
+/// [[vitars-a-zero-draw-pass-can-report-the-queues-wait]]. A run reading "82 splits" was
 /// therefore an unknown fraction of the frame's real total, which is the number any fix has
 /// to be judged against.
 ///

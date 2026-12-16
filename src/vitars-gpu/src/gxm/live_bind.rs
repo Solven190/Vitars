@@ -354,7 +354,7 @@ impl GxpLive {
             // never a GXM render target", so a rendered cube fell through to an upload of
             // GUEST MEMORY - which the GPU wrote and the guest never did, so the reflection
             // sampled stale or empty bytes and nothing said so
-            // ([[vitaslop-a-render-target-reads-empty-in-guest-memory]]). MEASURED on
+            // ([[vitars-a-render-target-reads-empty-in-guest-memory]]). MEASURED on
             // a golf title: ten pairs sample a cube at unit 11 naming `0x891e6520`, whose six
             // faces the same frame renders as six 256x256 passes 0x40000 apart.
             //
@@ -641,7 +641,7 @@ impl GxpLive {
                                 // frame: 446.5 sampler bind groups REBUILT per frame against
                                 // 792.6 reused - one cold entry a frame was throwing away a
                                 // third of the cache that exists to stop per-draw GPU object
-                                // creation ([[vitaslop-per-pass-render-arenas]]).
+                                // creation ([[vitars-per-pass-render-arenas]]).
                                 sampler_bgs.retain(|_, (_, named, _)| {
                                     !named.iter().any(|k| just_evicted.contains(k))
                                 });

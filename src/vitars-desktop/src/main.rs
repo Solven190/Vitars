@@ -31,7 +31,6 @@ mod shell;
 mod controller_diagram;
 
 fn main() {
-    vitars_platform::knobs::adopt_legacy_env();
     // `--game <dir>` plays a real extracted retail title (decrypt -> link -> Dynarmic
     // scheduler -> general GXM renderer) in a live window. With no argument, the shell opens.
     let args: Vec<String> = std::env::args().collect();
@@ -196,9 +195,6 @@ fn repatch_arg(path: &std::path::Path, game: &std::path::Path) -> Result<std::pa
         return Ok(path.to_path_buf());
     }
     let manifest = std::fs::read_to_string(game.join(vitars_package::pipeline::DUMP_MANIFEST))
-        .or_else(|_| {
-            std::fs::read_to_string(game.join(vitars_package::pipeline::LEGACY_DUMP_MANIFEST))
-        })
         .map_err(|e| format!("the game at {} has no dump manifest to name its title ({e})", game.display()))?;
     let id = manifest
         .lines()

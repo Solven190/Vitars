@@ -108,9 +108,7 @@ class LibraryStore(private val filesDir: File) {
             if (!child.isDirectory || child.name.startsWith(".")) continue
             val meta = File(child, "meta.json")
             val manifest = File(child, "vitars-dump.txt")
-            val legacyManifest = File(child, "vitaslop-dump.txt")
-            val hasManifest = (manifest.exists() && manifest.length() > 0) ||
-                (legacyManifest.exists() && legacyManifest.length() > 0)
+            val hasManifest = manifest.exists() && manifest.length() > 0
             if (meta.exists()) {
                 val info = try {
                     gson.fromJson(meta.readText(), TitleInfo::class.java)
@@ -771,8 +769,7 @@ private fun validateReadme(bytes: ByteArray, titleId: String) {
     var sawFormat = false
     for (line in String(bytes, Charsets.UTF_8).lines()) {
         val trimmed = line.trim()
-        val prefix = listOf("vitars game data, format ", "vitaslop game data, format ")
-            .firstOrNull { trimmed.startsWith(it) }
+        val prefix = "vitars game data, format ".takeIf { trimmed.startsWith(it) }
         if (prefix != null) {
             sawFormat = true
             val format = trimmed.removePrefix(prefix).trim().toIntOrNull()

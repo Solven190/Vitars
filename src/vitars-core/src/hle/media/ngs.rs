@@ -630,7 +630,7 @@ pub(super) fn rack_init(
         //  * THE RACK'S GEOMETRY, which is not a defect at all - it describes what the title
         //    asked for and reads identically on a healthy run. That is STATUS.
         //
-        // [[vitaslop-a-warning-means-we-owe-a-fix]]
+        // [[vitars-a-warning-means-we-owe-a-fix]]
         {
             use std::collections::HashSet;
             use std::sync::Mutex;
@@ -781,7 +781,7 @@ pub(super) fn rack_get_voice_handle(
 /// may refill. Held at zero, it concludes nothing has been consumed, never writes, and the
 /// ring it handed NGS stays the silence it was allocated as. That is what made one title
 /// silent from its splash movie onwards, with a voice that was playing correctly the whole
-/// time. [[vitaslop-a-fallback-must-report]] does not apply to a value: there is nothing to
+/// time. [[vitars-a-fallback-must-report]] does not apply to a value: there is nothing to
 /// warn about here, only a number to get right.
 ///
 /// The OTHER fields stay zero because nothing has been observed reading them, and a
@@ -1048,7 +1048,7 @@ pub(super) fn patch_remove_routing(_ctx: &mut GuestCtx, st: &mut VitaState, patc
 /// `SCE_NGS_ERROR_INVALID_PARAM` and writes nothing.
 ///
 /// It was first written for the same title's audio thread, after a refused event-flag wait let
-/// that thread run on into it [[vitaslop-fast-fail-no-silent-success]].
+/// that thread run on into it [[vitars-fast-fail-no-silent-success]].
 #[hostcall]
 pub(super) fn voice_get_output_patch(
     ctx: &mut GuestCtx,

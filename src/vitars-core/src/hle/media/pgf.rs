@@ -292,7 +292,7 @@ fn report_glyph_truncated(lost: i32, gh: i32, top_edge: bool) {
 ///
 /// Not silent, and not phrased as success: the glyph shapes and the metrics are another face's,
 /// so a string can wrap or centre differently from the console. That is a visible difference and
-/// the log is the only place it can be stated ([[vitaslop-fallback-must-report]]).
+/// the log is the only place it can be stated ([[vitars-fallback-must-report]]).
 pub(super) fn report_substitute_font(index: i32) {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
@@ -316,7 +316,7 @@ pub(super) fn report_substitute_font(index: i32) {
 /// later as **blank or black areas where dynamic text belongs** - a club list, a course name, a
 /// menu label - with nothing anywhere connecting the two. It cost a session to trace one such
 /// black rectangle back to this call. A refusal is still the right RESULT (the fonts are Sony's
-/// assets and are not shipped); what was wrong was not saying so ([[vitaslop-fallback-must-report]]).
+/// assets and are not shipped); what was wrong was not saying so ([[vitars-fallback-must-report]]).
 fn report_no_system_font(index: i32) {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {

@@ -574,7 +574,7 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitars_loader::Er
     // WARN ONLY WHEN THERE IS SOMETHING TO FIX. The number above is a footprint, and a title
     // whose modules pack tightly has a healthy one - 10.9 MB over 4 modules with 5.9 MB of it in
     // segments is not a defect, and reporting it at `warn` claimed it was
-    // [[vitaslop-a-warning-means-we-owe-a-fix]]. What IS a defect is the GAP: the image is dense
+    // [[vitars-a-warning-means-we-owe-a-fix]]. What IS a defect is the GAP: the image is dense
     // over the whole rebased span, so a module placed far above the last one costs its gap in
     // real bytes for the whole run. That is the shape that reached 3,155 MB before a single
     // instruction ran, and it is worth shouting about.
@@ -884,7 +884,7 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitars_loader::Er
                 // The STUB ADDRESS beside the NID, because that is the direction a
                 // disassembly asks in: guest code calls `blx 0x817cd35c` and the only
                 // question is which kernel function that is. Without it, naming one stub
-                // costs a run per guess [[vitaslop-an-inventory-beats-a-serial-hunt]].
+                // costs a run per guess [[vitars-an-inventory-beats-a-serial-hunt]].
                 tracing::debug!(
                     target: "vitars::imports",
                     stub = format_args!("{:#010x}", imp.stub_addr),

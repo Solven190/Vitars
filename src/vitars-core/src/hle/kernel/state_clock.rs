@@ -30,7 +30,7 @@ impl VitaState {
     /// (sceKernelLibcClock() - t0 < one frame);` and that condition cannot become false
     /// inside a frame when the clock only moves AT a frame - so it spun, stepping the
     /// simulation every time round. The game's own lap timer advanced 12.4x real
-    /// ([[vitaslop-game-clock-runs-12-8x-the-emulated-clock]] measured the ratio without
+    /// ([[vitars-game-clock-runs-12-8x-the-emulated-clock]] measured the ratio without
     /// naming the cause), which is what "the race is way sped up" is.
     ///
     /// [`now_us`](Self::now_us) is the clock the scheduler actually advances - by charged

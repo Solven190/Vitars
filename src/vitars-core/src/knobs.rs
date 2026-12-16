@@ -32,7 +32,7 @@ pub const INDEX: &str = include_str!("../../../docs/knobs.md");
 // by the runtime. Re-exported here so the name `knobs::set_override` still resolves and
 // this module stays the single place to look for anything knob-shaped.
 pub use vitars_platform::knobs::{
-    OVERRIDABLE, adopt_legacy_env, flag, log_filter, set_override, var, var_os,
+    OVERRIDABLE, flag, log_filter, set_override, var, var_os,
 };
 
 /// One environment knob: its name, where it is read, and the first line of the doc
@@ -533,7 +533,7 @@ mod tests {
     /// A knob whose reader ALREADY goes through this module must be in [`OVERRIDABLE`].
     ///
     /// # This has been forgotten four times, and it fails on the one engine it matters to
-    /// The browser has no environment ([[vitaslop-browser-has-no-env]]), so a knob reaches it
+    /// The browser has no environment ([[vitars-browser-has-no-env]]), so a knob reaches it
     /// only through the override table. Routing a reader through `knobs::var`/`flag` and then
     /// leaving the name out of `OVERRIDABLE` produces the worst possible pairing: the knob looks
     /// browser-ready in every way a reader can check, and `set_override` PANICS on it - so

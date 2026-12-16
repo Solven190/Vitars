@@ -664,7 +664,7 @@ impl GxmRenderer {
         // carries a self-blending draw is a handful on every title measured here, but a
         // title that resizes its targets would otherwise grow this for the life of the run,
         // and on the browser a dropped texture is memory the collector releases whenever it
-        // likes [[vitaslop-browser-gpu-needs-destroy]]. Cleared wholesale rather than by
+        // likes [[vitars-browser-gpu-needs-destroy]]. Cleared wholesale rather than by
         // age: every entry rebuilds byte-identical from its key, and the generation bump
         // below is what keeps a cached bind group from naming one of the dead views.
         const DEST_COLOR_CAP: usize = 8;

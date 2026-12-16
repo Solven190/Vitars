@@ -878,7 +878,7 @@ pub fn deferral_report() -> String {
 pub(super) fn defer_geometry() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Through `crate::knobs`, not `std::env`: this is a DEFAULT-BEARING arm, and the browser
-    // has no environment [[vitaslop-browser-has-no-env]] - a default that cannot be turned off
+    // has no environment [[vitars-browser-has-no-env]] - a default that cannot be turned off
     // on the engine that ships is a default nobody can A/B.
     *ON.get_or_init(|| {
         crate::knobs::var("VITARS_DEFER_GEOMETRY")

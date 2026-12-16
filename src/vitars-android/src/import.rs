@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 
 use vitars_frontend::meta::{AddonMeta, RepatchMeta, UpdateMeta};
 use vitars_package::pipeline::{
-    DUMP_MAGIC, DUMP_MANIFEST, LEGACY_DUMP_MANIFEST, is_dump_magic,
+    DUMP_MAGIC, DUMP_MANIFEST, is_dump_magic,
 };
 use vitars_package::rif::{decode_zrif, zrif_shape_hint};
 use vitars_package::stream::{self, ByteSource, DumpSink};
@@ -450,9 +450,7 @@ fn recover_library(library_root: &Path) {
                 continue;
             }
             let title = library_root.join(id);
-            if !title.exists()
-                && (entry.path().join(DUMP_MANIFEST).exists()
-                    || entry.path().join(LEGACY_DUMP_MANIFEST).exists())
+            if !title.exists() && entry.path().join(DUMP_MANIFEST).exists()
                 && fs::rename(entry.path(), &title).is_ok()
             {
                 sync_dir(library_root);
@@ -799,7 +797,6 @@ pub fn run_import(
 fn verify_dump(dir: &Path) -> Result<(), String> {
     let manifest =
         fs::read_to_string(dir.join(DUMP_MANIFEST))
-            .or_else(|_| fs::read_to_string(dir.join(LEGACY_DUMP_MANIFEST)))
             .map_err(|e| format!("no manifest: {e}"))?;
     if !is_dump_magic(manifest.lines().next()) {
         return Err("manifest has the wrong magic".to_string());
@@ -839,7 +836,6 @@ fn verify_dump(dir: &Path) -> Result<(), String> {
 fn verify_content_dump(dir: &Path, expected_cid: &str) -> Result<(), String> {
     let manifest =
         fs::read_to_string(dir.join(DUMP_MANIFEST))
-            .or_else(|_| fs::read_to_string(dir.join(LEGACY_DUMP_MANIFEST)))
             .map_err(|e| format!("no manifest: {e}"))?;
     if !is_dump_magic(manifest.lines().next()) {
         return Err("manifest has the wrong magic".into());
@@ -1112,7 +1108,6 @@ pub fn run_content_import(
             ContentKind::Update => {
                 let mut code = Vec::new();
                 if let Ok(manifest) = fs::read_to_string(tmp.join(DUMP_MANIFEST))
-                    .or_else(|_| fs::read_to_string(tmp.join(LEGACY_DUMP_MANIFEST)))
                 {
                     for line in manifest.lines() {
                         if let Some(m) = line

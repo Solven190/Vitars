@@ -91,7 +91,7 @@ static void *gpu_alloc(SceKernelMemBlockType type, unsigned int size,
 		size = ALIGN(size, 4 * 1024);
 	(void)alignment;
 
-	SceUID memuid = sceKernelAllocMemBlock("vitaslop_gpu", type, size, NULL);
+	SceUID memuid = sceKernelAllocMemBlock("vitars-gpu", type, size, NULL);
 	if (memuid < 0)
 		return NULL;
 
@@ -110,7 +110,7 @@ static void *gpu_alloc(SceKernelMemBlockType type, unsigned int size,
 static void *vertex_usse_alloc(unsigned int size, SceUID *uid,
                                unsigned int *usse_offset) {
 	size = ALIGN(size, 4 * 1024);
-	SceUID memuid = sceKernelAllocMemBlock("vitaslop_vert_usse",
+	SceUID memuid = sceKernelAllocMemBlock("vitars-vert-usse",
 		SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, size, NULL);
 	void *base = NULL;
 	sceKernelGetMemBlockBase(memuid, &base);
@@ -122,7 +122,7 @@ static void *vertex_usse_alloc(unsigned int size, SceUID *uid,
 static void *fragment_usse_alloc(unsigned int size, SceUID *uid,
                                  unsigned int *usse_offset) {
 	size = ALIGN(size, 4 * 1024);
-	SceUID memuid = sceKernelAllocMemBlock("vitaslop_frag_usse",
+	SceUID memuid = sceKernelAllocMemBlock("vitars-frag-usse",
 		SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, size, NULL);
 	void *base = NULL;
 	sceKernelGetMemBlockBase(memuid, &base);

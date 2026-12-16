@@ -24,7 +24,7 @@ getstat: ret=0 size=10
 open write: ok=1
 seek: pos=4 tail=[slop]
 missing: failed=1
-no separator: ok=1 [vitars]
+no separator: ok=1 [vitars!!]
 doubled separator: ok=1
 climb out: ok=1
 ";
@@ -69,5 +69,5 @@ fn io_calls_produce_correct_results() {
     assert_eq!(output, EXPECTED);
 
     // The guest created and wrote this file through the IO host module.
-    assert_eq!(env.state.file_bytes("ux0:/data/out.bin"), Some(&b"vitars"[..]));
+    assert_eq!(env.state.file_bytes("ux0:/data/out.bin"), Some(&b"vitars!!"[..]));
 }

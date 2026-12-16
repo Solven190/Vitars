@@ -1615,7 +1615,7 @@ mod tests {
     /// make: it pins the algorithm - every normal, every subnormal, both overflow ties, both
     /// underflow ties - over all 2^32 f32 patterns reachable through the f16 grid. That the
     /// EMITTED TEXT says the same thing is the other half, and `probe-f16round.mjs` measures it
-    /// on a real device [[vitaslop-probe-the-shader-dont-simulate-it]].
+    /// on a real device [[vitars-probe-the-shader-dont-simulate-it]].
     #[test]
     fn the_portable_narrowing_rounds_to_nearest_even_everywhere_it_can_be_asked() {
         fn wgsl_arm(v: f32) -> u32 {
@@ -1707,7 +1707,7 @@ mod tests {
 
     /// And the EMITTED TEXT is the thing that ships, so it is pinned line for line against the
     /// transcription above. A test of an algorithm that the module does not contain is a test
-    /// of nothing [[vitaslop-probe-the-shader-dont-simulate-it]].
+    /// of nothing [[vitars-probe-the-shader-dont-simulate-it]].
     #[test]
     fn the_emitted_portable_helper_is_the_algorithm_that_was_checked() {
         // The BRANCH-FREE form (2026-09-25a) - checked exhaustively over all 2^32 inputs

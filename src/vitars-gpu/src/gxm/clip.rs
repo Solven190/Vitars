@@ -899,7 +899,7 @@ pub(super) fn measure_clip(gxp: &GxpRecompile, key: u64) -> Option<ClipStats> {
             // the REFUSALS and not the measurements, so "0 of 435 vertices land in the
             // frustum" - the whole explanation of an empty stage - is invisible in exactly
             // the run that needs it.
-            // [[vitaslop-a-diagnostic-at-debug-is-a-diagnostic-that-does-not-exist]]
+            // [[vitars-a-diagnostic-at-debug-is-a-diagnostic-that-does-not-exist]]
             //
             // A 2D overlay quad legitimately measures nothing (its `w` is constant, so no
             // vertex is "in the frustum" in this sense), so the warning is limited to a
@@ -925,7 +925,7 @@ pub(super) fn measure_clip(gxp: &GxpRecompile, key: u64) -> Option<ClipStats> {
             // `Program::parse` of the blob (for the corpus hash), and it fired on every
             // re-measure - thirteen times a FRAME on a baseball title's composite pass, for
             // the whole run. A per-frame warning is not a warning, it is a cost with a
-            // message attached [[vitaslop-a-diagnostic-can-bury-the-findings]], and this one
+            // message attached [[vitars-a-diagnostic-can-bury-the-findings]], and this one
             // was buried in exactly the log its own subject would have to be found in.
             static DEGENERATE_SEEN: std::sync::Mutex<Option<HashSet<u64>>> = std::sync::Mutex::new(None);
             let first_degenerate = || {
@@ -1198,7 +1198,7 @@ pub(super) fn inject_clip_fixup(wgsl: &str, zfix: ZFix, yflip: bool, solid: bool
                 // `warn`: a key-coloured browser frame came back with 131 pairs drawn and
                 // ZERO colour lines to match them against. It is emitted only when the knob
                 // is set and only once per pair, so it cannot bury anything
-                // [[vitaslop-a-diagnostic-at-debug-is-a-diagnostic-that-does-not-exist]].
+                // [[vitars-a-diagnostic-at-debug-is-a-diagnostic-that-does-not-exist]].
                 report_status!("gxp keycolor: key {k:x} -> linear rgb({r:.3}, {g:.3}, {b:.3})");
             }
             // At WARN, for the same reason as the `solid` arm below: an instrument that

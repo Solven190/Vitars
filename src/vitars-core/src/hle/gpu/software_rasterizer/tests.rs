@@ -1873,7 +1873,7 @@ mod texture_tests {
     ///
     /// Not a spot check: both are total functions of a `u16`, so the whole domain is 65,536
     /// cases and costs microseconds to enumerate. This is what makes the substitution a
-    /// REWRITE OF THE COST rather than of the answer [[vitaslop-identical-output-is-evidence]]
+    /// REWRITE OF THE COST rather than of the answer [[vitars-identical-output-is-evidence]]
     /// - the largest texture family a retail title decodes goes through it, and a
     /// one-in-65,536 disagreement would show up as a single wrong texel nobody could find.
     #[test]

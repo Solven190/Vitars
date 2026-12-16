@@ -4,7 +4,7 @@
 //! vitasdk ships no header for it, and neither wiki has a page - only the NIDs and the
 //! fact that its errors live in the `0x801040XX` facility. Both entry points here were
 //! REVERSE-ENGINEERED from the calling title, from the instruction stream around the
-//! call, in the way [[vitaslop-re-undocumented-nid-from-callsite]] describes. The
+//! call, in the way [[vitars-re-undocumented-nid-from-callsite]] describes. The
 //! evidence for each claim is recorded at the call it came from, below.
 //!
 //! # Where the answer comes from, and why it is not invented
@@ -45,7 +45,7 @@ const SCE_LIVEAREA_UTIL_ERROR_NOT_FOUND: i32 = 0x8010_4001u32 as i32;
 
 /// Say once, out loud, that the error code above is our choice and not a documented
 /// one. Unconditional (not behind a knob) for the reason in
-/// [[vitaslop-fallback-must-report]]: a report nobody enabled is a report nobody reads.
+/// [[vitars-fallback-must-report]]: a report nobody enabled is a report nobody reads.
 fn report_unestablished(what: &str) {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {

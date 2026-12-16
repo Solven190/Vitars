@@ -5,7 +5,7 @@
 //!
 //! - **The binds crossed.** `sceGxmSetPrecomputed{Vertex,Fragment}State` are per-draw-loop
 //!   calls - 24 each per frame on one title's race - and a host-keyed table means every one
-//!   is a boundary crossing ([[vitaslop-rank-host-calls-by-phone-count]]).
+//!   is a boundary crossing ([[vitars-rank-host-calls-by-phone-count]]).
 //! - **A by-value copy lost the state.** The struct is a small POD the guest owns; a title
 //!   is free to build one and `memcpy` it to where it draws from. An address-keyed table
 //!   cannot follow the copy - the identical defect the precomputed-DRAW family fixed by

@@ -202,7 +202,7 @@ impl GxpLive {
             // which "what keys exist" is a question. That keeps the property the promotion
             // was after (a `VITARS_GXP_INPUTS=<key>` run that prints nothing can still be
             // told apart from the pair never being drawn) and costs a default run nothing.
-            // [[vitaslop-a-diagnostic-can-bury-the-findings]]
+            // [[vitars-a-diagnostic-can-bury-the-findings]]
             if gxp_key_index_wanted() {
                 let ph = |b: &[u8]| {
                     vitars_shader::Program::parse(b).map(|p| p.hash).unwrap_or(0)
@@ -286,7 +286,7 @@ impl GxpLive {
         //
         // `Device::features()` is a cheap bitflag read on a native backend and a JS property
         // access plus a walk of the whole `GPUSupportedFeatures` set in the browser, which is
-        // the boundary crossing [[vitaslop-browser-host-call-cost]] measured at 91% of a host
+        // the boundary crossing [[vitars-browser-host-call-cost]] measured at 91% of a host
         // call's cost. This is on the per-draw path, and a title submits hundreds of draws a
         // frame, so reading it there would have paid that hundreds of times a frame to
         // re-learn a constant. Cached per GxpLive rather than in a global, because "there is
@@ -323,7 +323,7 @@ impl GxpLive {
         // the CPU builds the rest of the frame.
         //
         // So this is a count win that a desktop cannot price
-        // [[vitaslop-desktop-cannot-price-a-count-win]], and the count is not the thing that
+        // [[vitars-desktop-cannot-price-a-count-win]], and the count is not the thing that
         // matters. Batching still happens - within a pass, which is where consecutive
         // uploads actually occur - and a load frame still submits far fewer times than the
         // one-per-texture this replaced. Widening it back to the frame needs a DEVICE
@@ -660,7 +660,7 @@ impl GxpLive {
                 // dropped reads like ONE draw; what matters is how many, and on the title
                 // that found this it was every stage, crowd and character draw of every
                 // frame, while the HUD - whose programs load no memory - rendered on top of
-                // the black. [[vitaslop-a-drop-count-needs-its-draw-count]]
+                // the black. [[vitars-a-drop-count-needs-its-draw-count]]
                 static DROPPED: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(0);
                 let n = DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;

@@ -1540,7 +1540,7 @@ static MIX_PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// racing title's race reports every one of its 312 playing voices as audible by that test.
 /// It is not the same claim as "this voice produced sound", and only the second one says
 /// whether the decode was work worth doing. This counts what the samples actually were.
-/// [[vitaslop-count-frames-cannot-tell-silence-from-music]] is the same distinction.
+/// [[vitars-count-frames-cannot-tell-silence-from-music]] is the same distinction.
 static MIX_SILENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Voices in the bank at the last grain, and how many of them are LOOPING - a voice that
 /// loops never ends on its own, so if the count only ever grows, this is where to look.
@@ -1582,7 +1582,7 @@ static VOICES_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// **231 lines of the on-screen diagnostics panel**, which is the whole panel: the report a
 /// person can actually read has room for a few dozen lines, and this pushed every real
 /// finding out of it. A diagnostic that buries the findings is worse than no diagnostic
-/// ([[vitaslop-a-diagnostic-can-bury-the-findings]]).
+/// ([[vitars-a-diagnostic-can-bury-the-findings]]).
 ///
 /// The COUNT plus the range is all of the information the 231 lines carried. Kept as bits
 /// because there is no atomic f32; min and max are folded with a compare-exchange loop,
@@ -1683,7 +1683,7 @@ fn note_level_out_of_range(level: f32) {
 ///
 /// The peak alone is not enough: a device reported `peak=1.0000`, which is suspicious and is
 /// not evidence, because a range says nothing about how much of the distribution is up
-/// against it ([[vitaslop-a-range-is-not-a-distribution]]). The clipped-SAMPLE count and the
+/// against it ([[vitars-a-range-is-not-a-distribution]]). The clipped-SAMPLE count and the
 /// clipped-GRAIN count are what separate "one transient touched full scale" from "the master
 /// stage is missing and the whole mix is squared off".
 static MIX_PEAK_PERMILLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1696,7 +1696,7 @@ static MIX_GAIN_PERMILLE: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// The same summed over grains, so the report can state the MEAN as well as the minimum.
 /// A minimum alone cannot distinguish "every grain was attenuated" from "one was": both
 /// read 0.354, and those two say opposite things about why the mix still clips
-/// ([[vitaslop-a-range-is-not-a-distribution]], for the second time on this one line).
+/// ([[vitars-a-range-is-not-a-distribution]], for the second time on this one line).
 static MIX_GAIN_PERMILLE_SUM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MIX_CLIPPED_SAMPLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MIX_CLIPPED_GRAINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

@@ -72,7 +72,7 @@ pub(super) fn report_present_no_scene_rendered(buffer_addr: u32, cap: &crate::ca
         // the buffer it just filled - a perfectly ordinary shape - and the index test called
         // every one of those a wrong-pass frame. A warning about picture correctness that is
         // mostly false teaches its reader to skip the one firing that is true, and there WAS
-        // one true firing hiding in those five [[vitaslop-a-warning-means-we-owe-a-fix]].
+        // one true firing hiding in those five [[vitars-a-warning-means-we-owe-a-fix]].
         // Exactly what `gpu.rs` computes - `scenes.last().target.map(data_addr)` - including
         // the None when the final scene has no colour target at all. Anything cleverer here
         // would be a SECOND opinion about the display buffer, and the whole value of this

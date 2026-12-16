@@ -424,7 +424,7 @@ fn sop2_gxm_factor_oriented(sel: u32, complement: bool, colour: bool, swapped: b
 /// # Why this exists
 /// GXM has no runtime blend state and normally bakes the equation into a fragment program from
 /// the `SceGxmBlendInfo*` passed at `sceGxmShaderPatcherCreateFragmentProgram`
-/// ([[vitaslop-blend-is-baked-in]]). A program created with a **NULL** `blendInfo` was therefore
+/// ([[vitars-blend-is-baked-in]]). A program created with a **NULL** `blendInfo` was therefore
 /// read as "never blends" - and for a program whose epilogue is a plain colour write that is
 /// right. It is NOT right for a program that ends in a group-0x80 SOP2 reading the OUTPUT
 /// register as one of its two sources: the output register at the end of a fragment program is

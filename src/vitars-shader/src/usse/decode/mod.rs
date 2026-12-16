@@ -700,7 +700,7 @@ pub(super) fn decode_grp_ima8(word: u64) -> Instr {
 /// # What is NOT modelled, and blocks rather than guessing
 /// Selector values 1, 4 and 5 (the reference material establishes 0, 2, 3, 6 and 7 only), a
 /// destination bank extension (no corpus program sets it), and the `sel`/`mod` combination is
-/// otherwise taken exactly as documented. [[vitaslop-fx8-family-is-a-wall]] recorded this
+/// otherwise taken exactly as documented. [[vitars-fx8-family-is-a-wall]] recorded this
 /// whole family as unreadable from four sources; what changed is the OPERAND grammar and the
 /// fact that the selector picks a COEFFICIENT rather than an operand - see [`SopFactor`].
 ///

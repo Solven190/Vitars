@@ -15,7 +15,7 @@ use super::*;
 /// # Why this one is behind a knob when no other counter here is
 /// Every other counter in this module is a relaxed add on a path that already makes a WebGPU
 /// call. These are CLOCK READS on a path that makes none: in the browser `performance.now()`
-/// is a wasm/JS boundary crossing ([[vitaslop-browser-host-call-cost]]), and six per draw
+/// is a wasm/JS boundary crossing ([[vitars-browser-host-call-cost]]), and six per draw
 /// across several hundred draws a frame would cost more than the phase they measure and move
 /// the number they exist to report. `VITARS_PREPARE_SPLIT=1` asks for them.
 macro_rules! prepare_split {

@@ -645,7 +645,7 @@ mod precomputed_state_binds {
         // stage's whole texture array. But the array it replaces from is a block THIS ENGINE
         // allocates and zeroes, and only `PrecomputedFragmentStateSetTexture` ever fills a slot
         // in it, so an empty slot is an unwritten value rather than an unbind the guest asked
-        // for [[vitaslop-poison-separates-a-guest-zero-from-an-unwritten-one]].
+        // for [[vitars-poison-separates-a-guest-zero-from-an-unwritten-one]].
         //
         // MEASURED on a role-playing title: 19,603 direct `sceGxmSetFragmentTexture` binds, a texture put
         // INTO a precomputed state **0 times** (a complete count - that setter is never

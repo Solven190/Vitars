@@ -198,7 +198,7 @@ pub(super) fn emit_instr(
     // `error: 'dpdy' must only be called from uniform control flow`. naga accepts it, so the
     // desktop ran this program for months and the browser could not compile it at all - the
     // pipeline was invalid, its command buffer with it, and the run eventually trapped
-    // [[vitaslop-tint-rejects-what-naga-accepts]].
+    // [[vitars-tint-rejects-what-naga-accepts]].
     //
     // The USSE does not predicate the DIFFERENCING either: a predicated `dsx`/`dsy` computes
     // the quad derivative regardless and only the WRITE-BACK is conditional. So hoisting the
@@ -991,7 +991,7 @@ pub(super) fn emit_load_index(
     // the default uniform container, then the DATA container's uniform-buffer POINTERS. A
     // pointer used as a texcoord weight is a texture coordinate in the millions, and the draw
     // came out as a full-screen neon moire (`1a8667f6685d5f47`, capsule 177 of
-    // `caps869b`) [[vitaslop-a-region-clip-outlives-its-scene]].
+    // `caps869b`) [[vitars-a-region-clip-outlives-its-scene]].
     //
     // The scale is not fitted, it is the only one that closes. That program's literal block
     // holds EIGHT one-hot `vec4`s at SA 56..88 - the corner selection table for a quad. Under

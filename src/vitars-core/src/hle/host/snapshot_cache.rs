@@ -132,7 +132,7 @@ pub(super) struct TextureSnapshots {
     /// and every identity-keyed cache hits - including the resident geometry heap, which is the
     /// one that stops the bytes being uploaded again.
     ///
-    /// The fingerprint is NEVER trusted on its own ([[vitaslop-content-hash-cache-must-verify]]):
+    /// The fingerprint is NEVER trusted on its own ([[vitars-content-hash-cache-must-verify]]):
     /// a collision costs a comparison that fails and a fresh entry, never a wrong mesh.
     pub(super) vertex_by_content: FxHashMap<(usize, u64), Arc<[u8]>>,
     /// Bytes held by `vertex_by_content` alone - the interned buffers that are NOT also in
@@ -261,7 +261,7 @@ pub(super) struct TextureSnapshots {
     /// for a handful of distinct textures.
     ///
     /// All of it is a pure function of the control words, which is exactly what a GXM binding
-    /// IS: the words are copied BY VALUE at bind time ([[vitaslop-texture-binding-by-value]]),
+    /// IS: the words are copied BY VALUE at bind time ([[vitars-texture-binding-by-value]]),
     /// so two bindings with the same words describe the same texture. What is NOT cached is the
     /// PIXELS - those still go through [`Self::get_or_read`] every time, so a texture the guest
     /// rewrites is still seen to change. The memo covers the description; the snapshot covers
@@ -303,7 +303,7 @@ pub(super) struct TextureSnapshots {
     /// textures through different fragment programs want them in different orders, and a shared
     /// entry would hand the second one the first one's albedo. The fold is 64 bits and a fold
     /// is not a proof, so every hit also verifies the EXACT key material stored beside the
-    /// list ([`SetEntry::bindings`], [[vitaslop-content-hash-cache-must-verify]]).
+    /// list ([`SetEntry::bindings`], [[vitars-content-hash-cache-must-verify]]).
     pub(super) snapshot_sets: FxHashMap<u64, SetEntry>,
     /// One finished [`crate::capture::BoundTexture`] per BINDING - the per-unit counterpart
     /// of [`Self::snapshot_sets`], and the one that actually carries a race frame. See the
@@ -339,7 +339,7 @@ pub(super) struct TextureSnapshots {
     ///
     /// It is EXACT, not a heuristic, and its two guards are what make it so:
     /// - the sampler bytes are the whole of what the bindings are (GXM copies a texture's
-    ///   control words BY VALUE at bind time, [[vitaslop-texture-binding-by-value]]), and
+    ///   control words BY VALUE at bind time, [[vitars-texture-binding-by-value]]), and
     ///   the fragment program header is the other half of the key because the albedo
     ///   REORDER is a function of its reflection;
     /// - the entry is only believed inside the SCENE it was proven in. Across a scene the
@@ -415,7 +415,7 @@ pub(super) struct SetEntry {
     pub(super) tag: u64,
     /// The EXACT bindings (`unit, addr, control words`) behind the map key's 64-bit fold,
     /// verified on every hit - a fold is not a proof
-    /// ([[vitaslop-content-hash-cache-must-verify]]).
+    /// ([[vitars-content-hash-cache-must-verify]]).
     pub(super) bindings: Vec<(u32, u32, [u32; 4])>,
     /// The [`TextureSnapshots::decoded`] key AND the pixel buffer `list` holds for each
     /// non-null unit, for the per-scene re-proof: the entry survives a scene change only if
@@ -515,7 +515,7 @@ pub(super) struct GatherMemo {
     ///
     /// Never READ, and that is the point: the field exists to own an allocation for as long as
     /// this entry can match it, so that an address cannot be reused under a key that still
-    /// names it [[vitaslop-an-address-is-not-an-identity]]. Allowed rather than deleted,
+    /// names it [[vitars-an-address-is-not-an-identity]]. Allowed rather than deleted,
     /// because deleting it is the bug.
     #[allow(dead_code)]
     pub(super) gather: Option<Arc<[u32]>>,
@@ -624,7 +624,7 @@ pub(super) fn compact_sparse_draws() -> bool {
 /// `VITARS_VERTEX_INTERN_USE=0` restores the OLD behaviour: a content-index hit taken on the
 /// single-stream snapshot path does NOT count as a use, so the entry that answered it is a
 /// candidate for the very next eviction. An A/B ARM, so it is VALUE-sensitive rather than
-/// presence-only [[vitaslop-knob-is-the-gate-not-the-level]]. See the hit site for what the
+/// presence-only [[vitars-knob-is-the-gate-not-the-level]]. See the hit site for what the
 /// missing stamp cost.
 pub(super) fn vertex_intern_use_stamps() -> bool {
     use std::sync::OnceLock;
@@ -787,7 +787,7 @@ pub(super) fn defer_window_bytes() -> bool {
 /// The same census carries the fact that sent this the wrong way: **`blank` fires ZERO times on
 /// this title**. The late-fill mechanism is entirely inert for that title, so whatever empties its
 /// legs is not this path, and a reader should not spend a second run here.
-/// [[vitaslop-a-refuted-diagnosis-left-in-place-reads-as-a-finding]]
+/// [[vitars-a-refuted-diagnosis-left-in-place-reads-as-a-finding]]
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum WindowReread {
     Blank,
@@ -999,7 +999,7 @@ pub(super) fn tex_memo_per_scene() -> bool {
 /// raised this could not answer it because the report FIRED ONCE - "vanishingly rare" and "every
 /// draw of every frame" printed exactly the same line. So it now reports on a DOUBLING cadence:
 /// the last line in a dump carries the order of magnitude, at a cost that stays logarithmic.
-/// [[vitaslop-a-count-needs-its-window]] [[vitaslop-an-address-is-not-an-identity]]
+/// [[vitars-a-count-needs-its-window]] [[vitars-an-address-is-not-an-identity]]
 pub(super) fn report_set_key_collision() {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -1062,7 +1062,7 @@ pub(super) fn texture_check() -> TextureCheck {
 
 /// Say - once - that the per-frame texture check is in effect. It trades exactness for
 /// speed, and an approximation nobody can see in the log is one that gets quoted as a
-/// measurement of the real thing. [[vitaslop-fallback-must-report]]
+/// measurement of the real thing. [[vitars-fallback-must-report]]
 pub(super) fn report_texture_check_per_frame() {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
@@ -1084,7 +1084,7 @@ pub(super) fn report_texture_check_per_frame() {
 /// a bound rather than a licence to grow with the run.
 ///
 /// Deliberately a CONSTANT and not a knob. A knob here would be a way of not deciding, and the
-/// engine that pays for this runs whatever is defaulted ([[vitaslop-pick-the-default-dont-add-a-knob]]).
+/// engine that pays for this runs whatever is defaulted ([[vitars-pick-the-default-dont-add-a-knob]]).
 /// If it ever needs changing, the number to change it against is the `draw: read+interleave
 /// vertices` figure in the device panel's bytes line.
 pub(super) fn vertex_snapshot_budget() -> usize {
@@ -1220,7 +1220,7 @@ pub(super) fn report_snapshot_working_set_over_budget(held_mb: usize, entries: u
 /// flat or FALLING. No hot path moved; what changed was how often these caps were hit. The
 /// snapshot cache's own clear is priced in its comment at 2.1 seconds of `build`, and the
 /// device's slowest-frame list is a cluster of exactly that which gets DENSER with run length.
-/// [[vitaslop-caches-that-clear-whole-are-the-long-run-degradation]]
+/// [[vitars-caches-that-clear-whole-are-the-long-run-degradation]]
 ///
 /// This is the shape [`RenderSceneBuilder::texture`] already used for the decode cache. It is
 /// lifted here rather than reinvented, because the argument for it is the same one.

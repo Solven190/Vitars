@@ -252,7 +252,7 @@ pub(super) fn mask_table_mad_lane3(half: bool, unk0: u32, swz_mask16: u32, swz_m
 ///
 /// An A/B ARM rather than a mode, so both readings are reachable from ONE build - the arms must
 /// differ in one thing or the comparison is between two binaries
-/// ([[vitaslop-browser-ab-needs-a-negative-control]]).
+/// ([[vitars-browser-ab-needs-a-negative-control]]).
 pub(super) fn mad_mask16_lane2() -> bool {
     std::env::var("VITARS_GXP_MAD_MASK16").as_deref() != Ok("0")
 }
@@ -1509,7 +1509,7 @@ pub(super) fn decode_grp_38(word: u64, _hi: u32, _lo: u32) -> Instr {
     //     groups that carry one). Not doubled - an extension-row constant never is.
     //
     // The indexed rows carry NO swizzle: their components are consecutive, which is the same
-    // rule the pack group applies to the same row [[vitaslop-an-indexed-source-carries-no-swizzle]].
+    // rule the pack group applies to the same row [[vitars-an-indexed-source-carries-no-swizzle]].
     let src1_sel = bits(word, 31, 30) as u8;
     let src1_ext = bits(word, 49, 49) != 0;
     let s1 = if src1_ext {

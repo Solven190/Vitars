@@ -1948,7 +1948,7 @@ pub(super) fn pack_dest_stride(word: u64) -> u32 {
     // of 4 the iterations are i1 and i2, the dot is `N . T`, and the black is gone.
     //
     // `VITARS_GXP_PACK_INTERNAL=0` is the ARM BACK to the old stride, so both readings are
-    // reachable from ONE build [[vitaslop-browser-ab-needs-a-negative-control]].
+    // reachable from ONE build [[vitars-browser-ab-needs-a-negative-control]].
     if std::env::var("VITARS_GXP_PACK_INTERNAL").as_deref() != Ok("0")
         && matches!(
             r7_dest_bank_index(bits(word, 33, 32) as u8, bits(word, 27, 21)),
@@ -2211,7 +2211,7 @@ pub(crate) fn repeat_operands(word: u64) -> Option<Vec<RepeatOperand>> {
             // crowd instance then took its Y from the third matrix row, whose translation is
             // CONSTANT across the mesh, and the 256x256 sprite sheet baked eleven tapering
             // WEDGES instead of a crowd - which is what the stands behind the batter are made
-            // of [[vitaslop-a-repeating-vpck-into-an-internal-register-steps-four]].
+            // of [[vitars-a-repeating-vpck-into-an-internal-register-steps-four]].
             //
             // The intrinsic reading is the only one that fits all three witnesses at once: this
             // program (SMLSI 2, rows 4 apart), its sibling `vert_843b9ce8` (SMLSI 1, rows 4

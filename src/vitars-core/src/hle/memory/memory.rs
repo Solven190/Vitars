@@ -118,7 +118,7 @@ pub trait GuestMemory {
     /// That matters because word reads are not rare. MEASURED on a racing title's on-track
     /// frame in the browser: ~22,000 single-word reads per presented frame, after the four largest
     /// per-word readers had already been converted to bulk reads
-    /// ([[vitaslop-count-calls-not-bytes-across-the-guest-boundary]]). Converting a reader
+    /// ([[vitars-count-calls-not-bytes-across-the-guest-boundary]]). Converting a reader
     /// to a bulk read removes its words; this makes the words that REMAIN - in every
     /// handler, on every path, including ones nobody has profiled - cost a third as much.
     fn read_u32(&self, off: usize) -> u32 {
@@ -1023,7 +1023,7 @@ fn report_host_write(ctx: &GuestCtx, addr: u32, len: u32, bytes: &[u8]) {
     // investigation in opposite directions. The store watchpoint on the other side of this
     // pair has said so since it was written; this one relied on its silence being trusted,
     // which is the failure mode the whole family exists to avoid.
-    // [[vitaslop-instrument-failure-imitating-its-subject]]
+    // [[vitars-instrument-failure-imitating-its-subject]]
     {
         use std::sync::OnceLock;
         static SAID: OnceLock<()> = OnceLock::new();

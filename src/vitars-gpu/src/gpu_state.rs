@@ -23,7 +23,7 @@ use vitars_platform::gpu::{BlockFamily, BlockFormat, GxmDraw, LAST_WORKING_SET, 
 /// two shapes** - the region-clip alignment note and the narrow-attribute fill note. A desktop
 /// run of the same title emits 512 distinct rectangles and 177 distinct (pair, location)
 /// pairs. The person asking why the picture is wrong got back two findings repeated 96 times
-/// and nothing else. [[vitaslop-a-diagnostic-can-bury-the-findings]]
+/// and nothing else. [[vitars-a-diagnostic-can-bury-the-findings]]
 ///
 /// So: subject one reads exactly as it did before (a title with a single occurrence loses
 /// nothing), every later subject emits its full text at `debug` and advances ONE folded
@@ -172,7 +172,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
 /// `Buffer size 536870912 is greater than the maximum buffer size (268435456)`. What follows is
 /// not a degraded frame, it is a LOST one: the buffer is invalid, so the `write_buffer`, the
 /// `set_vertex_buffer` and the submit that names it all fail in turn
-/// [[vitaslop-a-failed-submit-loses-the-whole-frame]]. The browser's own error text says the
+/// [[vitars-a-failed-submit-loses-the-whole-frame]]. The browser's own error text says the
 /// adapter supports 2 GB and tells you to ask for it.
 ///
 /// Asking for the adapter's figure costs nothing - a limit is a ceiling, not an allocation - and
@@ -258,7 +258,7 @@ pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     // configuration, on real content, with the headless renderer.
     //
     // It only ever REMOVES a capability - the same shape as `VITARS_TEX_COMPRESS=0`, and the
-    // reason a knob is admissible here at all ([[vitaslop-knob-is-the-gate-not-the-level]]): it
+    // reason a knob is admissible here at all ([[vitars-knob-is-the-gate-not-the-level]]): it
     // cannot make this build do something a real adapter would not.
     if vitars_platform::knobs::var("VITARS_NO_BC").ok().as_deref() == Some("1") {
         have.remove(wgpu::Features::TEXTURE_COMPRESSION_BC);
@@ -514,7 +514,7 @@ pub fn depth_format() -> wgpu::TextureFormat {
 ///
 /// Retention is a different question with no quality in it at all. Every key in this cache is a
 /// content fingerprint, so shedding an entry costs a re-upload and can never change a texel
-/// [[vitaslop-never-trade-quality]]. Splitting the two lets the retention bound be set from what
+/// [[vitars-never-trade-quality]]. Splitting the two lets the retention bound be set from what
 /// a frame actually needs while the re-encode gate keeps reading the full budget and keeps
 /// declaring "there is room, do not spend quality".
 ///
@@ -627,7 +627,7 @@ pub(crate) const TEX_RETAIN_MB: usize = 96;
 /// target is rebuilt every frame instead of being keyed by `rtt_epoch`. An A/B ARM, so it is
 /// VALUE-sensitive rather than presence-only - a knob used as an arm that reads `NAME=0` as ON
 /// has already cost this project a whole measurement
-/// ([[vitaslop-knob-is-the-gate-not-the-level]]).
+/// ([[vitars-knob-is-the-gate-not-the-level]]).
 /// `VITARS_DRAW_RANGE=<lo>-<hi>`: encode only draws `lo..=hi` of every pass. See the use
 /// site in `encode_chain` for what it is for and why it is not a mode.
 pub(crate) fn draw_range() -> Option<(usize, usize)> {
@@ -725,7 +725,7 @@ pub(crate) fn forced_pass_split() -> Option<usize> {
 /// close-up and a wide field are not the same frame - so two runs, or a run against a diagnostic
 /// captured on some earlier day, compare SCENES and not arms. There is no baseline to compare a
 /// new capture against, because past captures were taken when something looked wrong, not at
-/// random [[vitaslop-browser-ab-needs-a-negative-control]].
+/// random [[vitars-browser-ab-needs-a-negative-control]].
 ///
 /// Alternating INSIDE one run makes the two arms sample the same gameplay a few frames apart,
 /// which is the closest thing to holding the scene fixed that a live title allows. The user
@@ -735,7 +735,7 @@ pub(crate) fn forced_pass_split() -> Option<usize> {
 /// That knob is the wrong instrument for this question twice over. It is a `OnceLock` pushed into
 /// the recompiler, so it cannot be flipped mid-run at all; and it changes the SHADER as well as
 /// the cut, which is the exact confusion that made "the split path is itself broken" a wrong
-/// finding for months [[vitaslop-the-render-pass-split-is-inert]]. This changes ONE thing: the
+/// finding for months [[vitars-the-render-pass-split-is-inert]]. This changes ONE thing: the
 /// pass is not cut and the attachment is not copied. Same shaders, same draws, same order.
 ///
 /// The OFF arm's picture is WRONG - a destination reader samples whatever the dest texture last
@@ -1065,7 +1065,7 @@ pub(crate) fn gxp_dest_enabled() -> bool {
 /// the ROP does that the shader's f32 arithmetic does not.
 ///
 /// Pushed into the shader crate rather than read there, because that crate is compiled for the
-/// browser and the browser has no environment [[vitaslop-browser-has-no-env]].
+/// browser and the browser has no environment [[vitars-browser-has-no-env]].
 pub(crate) fn gxp_dest_blend_lowering() -> bool {
     use std::sync::OnceLock;
     static CELL: OnceLock<bool> = OnceLock::new();
@@ -1921,7 +1921,7 @@ pub fn arena_repeat_probe() -> bool {
 /// So this times both, on the same bytes, back to back, and reports the pair. It is a knob and
 /// not a default because the alternative allocates a buffer per call - the shape that has
 /// already cost this project a regression once
-/// [[vitaslop-mapped-at-creation-exhausts-a-staging-arena]] - and nothing should be built on it
+/// [[vitars-mapped-at-creation-exhausts-a-staging-arena]] - and nothing should be built on it
 /// until the two numbers are side by side. The staging buffer is DROPPED without being copied
 /// from: this measures the CPU cost of getting the bytes to the GPU's side of the boundary,
 /// which is the whole of what `write_buffer` is being charged for.

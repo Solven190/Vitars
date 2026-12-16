@@ -348,7 +348,7 @@ mod vertex_passthrough_tests {
     /// the buffer length, so `vbase + guest_offset` stays inside the buffer for every vertex
     /// it walks. What DOES reach past the end is an attribute whose OFFSET lies beyond the
     /// stream's own stride - and that is not hypothetical, it is the exact shape of the
-    /// stride-0 defect [[vitaslop-a-stride-zero-stream-needs-a-column]], where six
+    /// stride-0 defect [[vitars-a-stride-zero-stream-needs-a-column]], where six
     /// per-instance attributes at offsets 0..64 were rebased into a 28-byte row.
     ///
     /// A frame sweep cannot see this either way: every title in the corpus submits streams
@@ -465,7 +465,7 @@ mod vertex_passthrough_tests {
 /// MEASURED against that: two changes that each took pipelines off the repack moved the
 /// per-frame `packed_passthrough` counter by 95 -> 140 draws of 605 while the log said every
 /// pipeline was passthrough, and there was no way to tell which of those two readings was
-/// wrong [[vitaslop-a-diagnostic-can-bury-the-findings]].
+/// wrong [[vitars-a-diagnostic-can-bury-the-findings]].
 ///
 /// Four counters and two strings instead. Cumulative, because a pipeline is BUILT once and a
 /// windowed count of build-time events reads zero in every steady frame.

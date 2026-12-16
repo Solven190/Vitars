@@ -27,9 +27,7 @@ use vitars_package::stream::{self, ByteSource, DumpSink};
 use vitars_package::{Error, validate_relative_path};
 
 pub fn home() -> PathBuf {
-    if let Some(h) =
-        std::env::var_os("VITARS_HOME").or_else(|| std::env::var_os("VITASLOP_HOME"))
-    {
+    if let Some(h) = std::env::var_os("VITARS_HOME") {
         return PathBuf::from(h);
     }
     let base = if cfg!(target_os = "windows") {
@@ -42,12 +40,7 @@ pub fn home() -> PathBuf {
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
     };
     let base = base.unwrap_or_else(|| PathBuf::from("."));
-    let home = base.join("vitars");
-    // A library written before the rename stays where it is.
-    if !home.exists() && base.join("vitaslop").exists() {
-        return base.join("vitaslop");
-    }
-    home
+    base.join("vitars")
 }
 
 pub fn library_dir() -> PathBuf {

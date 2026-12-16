@@ -65,7 +65,7 @@ impl VitaState {
         // `report_zero_texture_handle` inside the `binding.is_null()` arm, and nowhere
         // else. It used to be computed whenever the address had no RECORDED format, which
         // is the ordinary case for a texture bound by VALUE
-        // [[vitaslop-texture-binding-by-value]] rather than an error - so it ran for most
+        // [[vitars-texture-binding-by-value]] rather than an error - so it ran for most
         // units of most draws. And it is a LINEAR SCAN of every texture the title has ever
         // initialised.
         //
@@ -267,7 +267,7 @@ impl VitaState {
     /// numbering, which is a different bug with a different fix.
     ///
     /// Fires once for the run: the failing pair repeats every frame, and a per-draw line would
-    /// bury the rest of the log [[vitaslop-a-diagnostic-can-bury-the-findings]].
+    /// bury the rest of the log [[vitars-a-diagnostic-can-bury-the-findings]].
     pub(super) fn report_draw_without_bound_textures(
         &mut self,
         blk: &crate::vita::gxmctx::Block,
@@ -303,7 +303,7 @@ impl VitaState {
         // rather than another new one: the context block is guest memory, every writer of it
         // (inlined or host-routed) goes through a guest store, and
         // `VITARS_WATCH_STORE=<addr> VITARS_WATCH_STORE_LOG=1` therefore enumerates them
-        // all in one run [[vitaslop-watch-store-log]]. An empty slot cannot be traced without
+        // all in one run [[vitars-watch-store-log]]. An empty slot cannot be traced without
         // its address, and the address is only in hand here.
         let unit0 = self.gxm_context.wrapping_add(off::TEXTURES);
         eprintln!(

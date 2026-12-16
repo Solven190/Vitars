@@ -1138,7 +1138,7 @@ pub(in crate::vita) fn color_surface_set_gamma_mode(
     // Read ONCE. This setter is called THREE HUNDRED TIMES A FRAME by a baseball title, and
     // every `read_color_surface` is a run of scalar reads across the guest boundary - the
     // browser's most expensive kind of work per unit of usefulness
-    // [[vitaslop-count-calls-not-bytes-across-the-guest-boundary]]. Reading it twice for the
+    // [[vitars-count-calls-not-bytes-across-the-guest-boundary]]. Reading it twice for the
     // same call was doubling that for nothing.
     let described = read_color_surface(ctx, surface);
     let data_addr = described

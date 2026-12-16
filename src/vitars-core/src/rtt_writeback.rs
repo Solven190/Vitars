@@ -472,7 +472,7 @@ pub fn apply_one(
         // frame's scenes do not name, and from the writeback working: every reading that
         // matters looks the same in the log. A title that pools its probe targets sees a NEW
         // address every few frames, and one of them landing on memory that is not uniform
-        // refuses that target for the rest of the run [[vitaslop-fallback-must-report]].
+        // refuses that target for the rest of the run [[vitars-fallback-must-report]].
         report_writeback_unowned(addr, w, h);
         return false;
     }

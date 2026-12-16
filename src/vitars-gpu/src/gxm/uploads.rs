@@ -17,7 +17,7 @@ use super::*;
 /// This one never resets, so a dump taken after recovery still carries the worst single
 /// write the run ever made. It sits beside the `SLOWEST FRAMES, cumulative for the run`
 /// list, which survives for exactly the same reason and is exactly the pairing that makes a
-/// post-hoc dump worth taking. [[vitaslop-a-count-needs-its-window]]
+/// post-hoc dump worth taking. [[vitars-a-count-needs-its-window]]
 /// >>> THE WORST `queue.write_buffer` SINCE SOMEBODY LAST ASKED, in MICROSECONDS.
 ///
 /// # A THROTTLE MUST BE ARMED BY THE THING IT EXISTS TO PREVENT
@@ -312,7 +312,7 @@ pub fn upload_transport() -> &'static str {
 /// else was in flight, and the device dump that carried it also showed a WORST FRAME of
 /// 1,085 ms - a 5.2-second write cannot fit inside a 1.1-second frame, so it did not happen
 /// inside a counted frame at all. That contradiction is the whole lead
-/// [[vitaslop-contradiction-means-look-between]], and it needs a line at the moment it
+/// [[vitars-contradiction-means-look-between]], and it needs a line at the moment it
 /// happens, next to whatever else the log is saying, rather than a number read minutes later.
 ///
 /// Every stall over the threshold is reported, on a doubling cadence so a pathological run
@@ -330,7 +330,7 @@ pub static GPU_SUBMITS_IN_FLIGHT: std::sync::atomic::AtomicU64 =
 /// [`report_write_buffer_stall`] says a stall out loud, and that report is unreadable for
 /// the two reasons this project keeps re-learning: it goes through the WARNINGS panel,
 /// which keeps 96 distinct lines and silently drops the rest
-/// [[vitaslop-a-diagnostic-can-bury-the-findings]], and it fires on a doubling cadence, so
+/// [[vitars-a-diagnostic-can-bury-the-findings]], and it fires on a doubling cadence, so
 /// stalls 5, 6 and 7 are not in the log at all. A device capture is then a downloaded file
 /// that may carry the FIRST stall of a run and no count of the rest.
 ///
@@ -482,7 +482,7 @@ pub(super) fn report_upload_stall(kind: UploadKind, us: u64, bytes: u64, nth_thi
     // 4 - whatever the run actually suffered, so an A/B on stall COUNT read 3 against 3 by
     // construction and the census that could have counted them lives on a panel a short run
     // never dumps. Sixteen is enough to count a scene transition's worth and still cannot
-    // bury a log [[vitaslop-a-diagnostic-can-bury-the-findings]].
+    // bury a log [[vitars-a-diagnostic-can-bury-the-findings]].
     if n > 16 && !n.is_power_of_two() {
         return;
     }

@@ -70,7 +70,7 @@ pub struct EncodePhases {
     ///
     /// and those four plus the named spans are the encode, with nothing unaccounted. Four
     /// clock reads a FRAME and one per PASS, which is why this is affordable in the browser
-    /// too. [[vitaslop-contradiction-means-look-between]]
+    /// too. [[vitars-contradiction-means-look-between]]
     pub chain_head_ms: f64,
     pub scene_loop_ms: f64,
     /// Wall time inside `encode_pass` / `encode_depth_only_pass`, timed by the CALLER, so
@@ -325,7 +325,7 @@ encode_work! {
     /// So these are plain relaxed adds on a path that already takes a mutex, always on,
     /// and readable from an ordinary browser run or a device dump. `PrepareSplit` cannot
     /// answer it: it is gated because its CLOCK READS are themselves slow enough to move
-    /// the picture on this very title [[vitaslop-instrument-failure-imitating-its-subject]],
+    /// the picture on this very title [[vitars-instrument-failure-imitating-its-subject]],
     /// so the one instrument that could name this cost is the one that must not be armed
     /// while measuring it.
     ///

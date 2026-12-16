@@ -387,7 +387,7 @@ pub(super) fn delay_thread(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome
     // to it - and those are the ones a polling loop makes. On a football title the call-site
     // profiler put 10.4 MILLION calls at one address and the delay census listed that address
     // NOWHERE, which reads as "that site does not sleep" rather than "this instrument cannot
-    // see it" [[vitaslop-instrument-failure-imitating-its-subject]].
+    // see it" [[vitars-instrument-failure-imitating-its-subject]].
     delay_census(delay_us, ctx.regs[14]);
     // A zero/one-us delay is "give someone else the CPU", not a real sleep - and not
     // a display frame either (see [`SvcOutcome::Flip`]). A worker polling in a

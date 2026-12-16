@@ -146,7 +146,7 @@ impl CubeRenderer {
     /// mvp uniform, which is the victim rather than the cause. A desktop adapter's arena is
     /// large enough to hide this indefinitely; SwiftShader's is not, which is why the
     /// software runner is the machine that finds it.
-    /// [[vitaslop-mapped-at-creation-exhausts-a-staging-arena]]
+    /// [[vitars-mapped-at-creation-exhausts-a-staging-arena]]
     fn prepare(
         &self,
         device: &wgpu::Device,

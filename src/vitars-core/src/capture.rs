@@ -225,7 +225,7 @@ impl BlendState {
 /// Monotonic and process-wide. Not an address, not a hash: an address can be recycled and a
 /// hash can collide, and both failure modes here are the SAME picture bug (a cache serving one
 /// texture's texels for another's) with no report, which is the class this project treats as
-/// worse than any amount of cost ([[vitaslop-content-hash-cache-must-verify]]).
+/// worse than any amount of cost ([[vitars-content-hash-cache-must-verify]]).
 ///
 /// `0` is reserved for buffers that are a single shared constant for the whole run (the
 /// zero-texel substitute), where one identity is the correct answer.
@@ -270,7 +270,7 @@ pub struct BoundTexture {
     /// texture that is handed to the GPU still compressed: there is no box filter for a BC
     /// block, so a compressed upload either carries the guest's levels or ships level 0 alone -
     /// and level-0-alone is the "distant road reads as white speckle" failure
-    /// ([[vitaslop-textures-need-mips]]).
+    /// ([[vitars-textures-need-mips]]).
     ///
     /// 1 when the guest declared no mips, when the read of the fuller chain failed (a texture
     /// whose allocation genuinely ends after level 0 - reported, never assumed), or for a CUBE
@@ -1566,7 +1566,7 @@ impl Capture {
     ///
     /// This is not a knob and must not become one: it is a statement about whether the caller
     /// has a consumer, and a caller that turns it off and then asks gets a refusal rather than
-    /// a number ([[vitaslop-fast-fail-no-silent-success]]).
+    /// a number ([[vitars-fast-fail-no-silent-success]]).
     pub fn set_signature_wanted(&mut self, wanted: bool) {
         self.fold_disabled = !wanted;
     }

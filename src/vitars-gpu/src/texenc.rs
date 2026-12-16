@@ -437,7 +437,7 @@ static RAW_BATCH_TEXTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 /// window, so almost every frame that expands anything expands exactly one - and one texture
 /// in one submit is not a batching failure, it is a frame with nothing to batch. The two
 /// readings are told apart only by the DISTRIBUTION, never by the mean
-/// [[vitaslop-a-range-is-not-a-distribution]]:
+/// [[vitars-a-range-is-not-a-distribution]]:
 ///
 ///   * `most 1` with a load frame in the window -> a batch that never accepted a second
 ///     texture, which IS the defect. Look at `RAW_BATCH_WINDOW_ONE` first, then at the flush
@@ -516,7 +516,7 @@ pub fn last_raw_refusal() -> &'static str {
 ///                                                           0.2-0.55% of pixels off by >32)
 ///   without the clamp vs baseline: 12 identical, 0 differ
 ///   baseline vs a second baseline run: 12 identical  <- the control, so the machine is not the
-///                                                       explanation [[vitaslop-browser-ab-needs-a-negative-control]]
+///                                                       explanation [[vitars-browser-ab-needs-a-negative-control]]
 /// ```
 ///
 /// So the clamp changes what the player sees, and moving MORE textures onto the GPU expansion is
@@ -535,7 +535,7 @@ pub fn last_raw_refusal() -> &'static str {
 /// is a decoder disagreement worth its own session; if they differ, the bug is the shrink.
 ///
 /// Until that is answered this function is the PRE-EXISTING arithmetic exactly, and the tests
-/// below pin the three rules rather than the fix. [[vitaslop-never-trade-quality]]
+/// below pin the three rules rather than the fix. [[vitars-never-trade-quality]]
 /// Whether a texture the kept LARGEST-SEEN scratch cannot fit is given a scratch sized for itself
 /// instead of being refused to the CPU (`VITARS_TEXENC_SHRINK_SCRATCH=0` is the arm back). See
 /// the note where it is used.

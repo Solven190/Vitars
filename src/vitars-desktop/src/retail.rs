@@ -1628,7 +1628,7 @@ impl Hiccup {
 /// that cannot describe: a distribution says how often an expensive frame happens, never which
 /// one or why, and a max is one number with no context attached. A player reporting "little
 /// hiccups" is reporting a handful of named frames, so this prints those frames -
-/// [[vitaslop-a-range-is-not-a-distribution]] applies to a p95 as much as to a min/max.
+/// [[vitars-a-range-is-not-a-distribution]] applies to a p95 as much as to a min/max.
 ///
 /// Rows are ranked by TOTAL (guest + render) because that is what a frame costs, and both halves
 /// are printed because they have opposite fixes. The scene and draw counts sit on the same row so
@@ -1724,7 +1724,7 @@ fn report_frame_timing(
     // every per-frame figure in that line read about 2.7x high on a baseball title - "1797
     // draws" for a frame of ~586, with the bytes, the calls and the bind-group counts inflated
     // in step. A count instrument that over-reports is worse than none when the thing it is
-    // used for is RANKING [[vitaslop-a-drop-count-needs-its-draw-count]].
+    // used for is RANKING [[vitars-a-drop-count-needs-its-draw-count]].
     enc_window_frames: u64,
 ) {
     if frame_ms.is_empty() {
@@ -2887,7 +2887,7 @@ pub fn headless_check(
     // A phase that spends its frame in host calls says so in the per-NID tally, and the tally
     // then says nothing about WHERE - a title's lock traffic is thousands of calls to one NID
     // from a handful of call sites, and only the site names the loop to fix
-    // [[vitaslop-rank-the-loop-not-the-nid]]. `VITARS_DBG_CALLSITES=1` keys the count by
+    // [[vitars-rank-the-loop-not-the-nid]]. `VITARS_DBG_CALLSITES=1` keys the count by
     // (NID, guest return address); this is what prints it at the end of a headless run, which
     // is the only place a playbook-pinned window can be read off.
     if vitars_core::vita::callsite_profiling_on() {

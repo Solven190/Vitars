@@ -27,7 +27,7 @@ impl GxmRenderer {
         //   * the SUPERSAMPLED display pass renders `ss_scale` times larger in each axis;
         //   * the DISPLAY pass renders into the caller's FRAMEBUFFER, which is the panel -
         //     and a title may declare a display buffer SMALLER than the panel and let the
-        //     display controller stretch it ([[vitaslop-display-buffer-can-be-smaller-than-
+        //     display controller stretch it ([[vitars-display-buffer-can-be-smaller-than-
         //     the-panel]]). The golf title's front end declares 640x368 against a 960x544
         //     canvas.
         //
@@ -317,7 +317,7 @@ impl GxmRenderer {
         // (a title's pass carries ~500 draws and up to seven units each), and paying it on
         // every pass of every title to answer a question that has one answer is the cost
         // this file keeps finding in the code it replaces
-        // [[vitaslop-a-diagnostic-can-bury-the-findings]].
+        // [[vitars-a-diagnostic-can-bury-the-findings]].
         //
         // Two draws of one pass declaring DIFFERENT extents at one ambiguous address
         // leaves the LAST of them - in draw order, so the answer is deterministic even
@@ -421,7 +421,7 @@ impl GxmRenderer {
             // So the extent decides. On a mismatch the entry is not offered, the draw falls
             // through to the ordinary path and decodes the guest's texture, and the target
             // goes unstamped so the reclamation takes it within its TTL.
-            // [[vitaslop-an-address-is-not-an-identity]]
+            // [[vitars-an-address-is-not-an-identity]]
             if self.rtt_alias_block.contains(addr) {
                 continue;
             }

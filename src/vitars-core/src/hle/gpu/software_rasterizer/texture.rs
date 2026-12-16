@@ -199,7 +199,7 @@ pub fn max_mip_levels(width: u32, height: u32) -> u32 {
 /// first. That ordering is a claim about the DEVICE and was MEASURED, not assumed: a real mip
 /// level is approximately a box filter of the one above it, and on this title's 2048x2048 atlas
 /// the mean absolute difference against that reference runs 2.4-6.6 for nine levels against
-/// 22-30 for an X-flipped control. See [[vitaslop-guest-mip-chain-layout]].
+/// 22-30 for an X-flipped control. See [[vitars-guest-mip-chain-layout]].
 pub fn level_offset(
     base_format: u32,
     tex_type: u32,
@@ -309,7 +309,7 @@ pub(super) fn block_format_for(base_format: u32) -> Option<BlockFormat> {
 /// 4. **The guest must actually have a mip chain**, unless the texture is small enough to have
 ///    no chain at all. There is no box filter for a compressed block, so a passthrough without
 ///    the guest's levels ships level 0 alone, and that is the "distant road reads as white
-///    speckle" failure ([[vitaslop-textures-need-mips]]) - trading a memory defect for an image
+///    speckle" failure ([[vitars-textures-need-mips]]) - trading a memory defect for an image
 ///    defect, which is not a trade this makes silently.
 ///
 /// A cube map passes through face by face (see [`cube_face_stride`]); the two transcodes, which
@@ -391,7 +391,7 @@ pub(super) const INLINE_ENCODE_TEXEL_LIMIT: u64 = 4 << 20;
 /// RGBA8 path at full resolution, which costs memory rather than picture, and the frames after
 /// this one encode it when they have room. That is the same trade the size limit above already
 /// makes, stated per FRAME instead of per texture
-/// [[vitaslop-a-stall-must-not-buy-a-sentence]].
+/// [[vitars-a-stall-must-not-buy-a-sentence]].
 pub(super) fn inline_encode_budget_ms() -> f64 {
     static MS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
@@ -498,7 +498,7 @@ pub(super) fn encode_chunk_blocks() -> u32 {
 
 /// `VITARS_TEX_ENCODE_RESUME=0` restores the OLD behaviour: an encode that starts runs to
 /// completion however long it takes. An A/B ARM, so it is VALUE-sensitive rather than
-/// presence-only [[vitaslop-knob-is-the-gate-not-the-level]].
+/// presence-only [[vitars-knob-is-the-gate-not-the-level]].
 pub(super) fn encode_resume_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -511,7 +511,7 @@ pub(super) fn encode_resume_enabled() -> bool {
 
 /// `VITARS_GXP_INDEX16=0` restores the OLD behaviour: every index widened to u32 whatever
 /// the guest's buffer holds. An A/B ARM, so it is VALUE-sensitive rather than presence-only
-/// [[vitaslop-knob-is-the-gate-not-the-level]]. See the expansion for what it costs.
+/// [[vitars-knob-is-the-gate-not-the-level]]. See the expansion for what it costs.
 pub(super) fn gxp_index16_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::knobs::var("VITARS_GXP_INDEX16").ok().as_deref() != Some("0"))
@@ -523,7 +523,7 @@ pub(super) fn reset_inline_encode_budget() {
     // AGE THE HELD ENCODE. See `PARTIAL_ENCODE_IDLE_LIMIT`: the retry mechanism drops the cache
     // entry so a later bind resumes, but nothing guarantees the title ever binds it again, and a
     // held chain that nobody resumes is exactly the leak this whole area has already paid for
-    // once [[vitaslop-the-inline-block-encode-is-the-browser-hitch]].
+    // once [[vitars-the-inline-block-encode-is-the-browser-hitch]].
     PARTIAL_ENCODE.with(|c| {
         let mut g = c.borrow_mut();
         if let Some(p) = g.as_mut() {
@@ -578,7 +578,7 @@ pub(super) fn passthrough_source(t: &BoundTexture) -> Option<CompressedUpload> {
     //
     // A texture with one level and mip filtering ON is the opposite case and stays refused: the
     // hardware IS interpolating between levels, so dropping to level 0 is the "distant road
-    // reads as white speckle" failure ([[vitaslop-textures-need-mips]]).
+    // reads as white speckle" failure ([[vitars-textures-need-mips]]).
     let full_chain = max_mip_levels(t.width, t.height);
     if t.levels < 2 && full_chain > 1 && t.mip_filter != 0 {
         return why(
@@ -753,7 +753,7 @@ pub fn raw_source(t: &BoundTexture) -> Option<vitars_platform::gpu::GpuRawExpand
 /// This changes where that decode runs, not what it produces. Same RGBA8, same generated mip
 /// chain, same memory - so it trades no image quality, which is the whole reason it can be
 /// unconditional where the ETC2 re-encode cannot be.
-/// [[vitaslop-never-trade-quality]] [[vitaslop-phone-gpu-has-no-bc]]
+/// [[vitars-never-trade-quality]] [[vitars-phone-gpu-has-no-bc]]
 pub fn block_source(t: &BoundTexture) -> Option<vitars_platform::gpu::GpuRawExpand> {
     use vitars_platform::gpu::SourceCodec;
     if !matches!(t.base_format, 0x85..=0x87) {
@@ -1257,7 +1257,7 @@ pub(super) fn gpu_transcode(t: &BoundTexture, force_format: Option<BlockFormat>)
                 // re-encoded to `Etc2Rgba8` on a frame whose whole texture working set was
                 // **1 MB against a 256 MB budget** - paying picture quality to shrink something
                 // that fit many times over. A cheap encoder is a reason to spend CPU, never a
-                // reason to spend QUALITY. [[vitaslop-never-trade-quality]]
+                // reason to spend QUALITY. [[vitars-never-trade-quality]]
                 if !vitars_platform::gpu::texture_budget_pressure() {
                     return None;
                 }
@@ -1619,7 +1619,7 @@ pub(crate) fn decode_bc_texel(block: &[u8], base_format: u32, px: u32, py: u32) 
 /// colours and eight alphas that do not change inside a block.
 ///
 /// It matters most on the device that needs it most: a phone GPU with no BC support decodes
-/// every compressed guest texture on the CPU [[vitaslop-phone-gpu-has-no-bc]], and MEASURED on
+/// every compressed guest texture on the CPU [[vitars-phone-gpu-has-no-bc]], and MEASURED on
 /// a retail golf title under that rig (`VITARS_NO_BC=1`) the BC families are **95.9 MB of
 /// the run's 270.5 MB of texture decode**.
 ///
@@ -1957,7 +1957,7 @@ pub(super) fn decode_texture_rgba8_counted(
         // The sibling `report_undecodable_texture_format` has said which FORMAT it could not
         // decode since it was written; a texture with no EXTENT said nothing at all, so the two
         // indistinguishable on-screen symptoms had one diagnosable cause and one undiagnosable
-        // one [[vitaslop-fast-fail-no-silent-success]].
+        // one [[vitars-fast-fail-no-silent-success]].
         report_degenerate_texture("decode_texture_rgba8_counted", t);
         return (1, 1, vec![255, 0, 255, 255], TexelSeam::Rgba8);
     }

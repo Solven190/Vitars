@@ -535,7 +535,7 @@ impl VitaState {
         // fixed-function pipeline's: `object_locations` reads the world matrix's translation
         // and basis to say WHERE a mesh is, which is the whole of the `locate` tool and of
         // every driving controller built on it. Handing those identity would not fail, it
-        // would answer the origin - see [[vitaslop-camera-not-address]].
+        // would answer the origin - see [[vitars-camera-not-address]].
         // >>> READ ONCE, USED TWICE. The model->world matrix and the composed MVP are both
         // functions of the SAME pair of reflected matrices, and each used to read the pair for
         // itself - 32 lanes of the bank fetched twice per draw, ~626 draws a frame, for bytes

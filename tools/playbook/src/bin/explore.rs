@@ -84,7 +84,6 @@ struct Outcome {
 }
 
 fn main() -> ExitCode {
-    vitars_core::knobs::adopt_legacy_env();
     let args: Vec<String> = std::env::args().collect();
     let mut game: Option<String> = None;
     let mut tape: Option<String> = None;

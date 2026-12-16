@@ -541,7 +541,7 @@ pub(super) struct GxpLive {
     /// >>> THE TEXTURE IS HELD BESIDE THE VIEW SO AN EVICTION CAN `destroy()` IT. Keeping
     /// > > > only the view works - the view holds the texture alive - but it leaves nothing to
     /// > > > call `destroy()` ON, and in the browser dropping a view merely makes the texture
-    /// > > > collectable ([[vitaslop-browser-gpu-needs-destroy]]). This cache evicts hardly at all
+    /// > > > collectable ([[vitars-browser-gpu-needs-destroy]]). This cache evicts hardly at all
     /// > > > on the desktop and CONSTANTLY on the user's device, where 83% of decodes were
     /// > > > measured to be re-decodes of something just evicted - so this is the one leak the
     /// > > > desktop is structurally unable to observe, on the engine that can least afford it.
@@ -792,13 +792,13 @@ pub(super) struct GxpLive {
     /// Bounded the same way `sampler_bgs` is, and for the same reason that makes a wholesale
     /// clear safe here: the key IS the value, so a cleared entry is rebuilt to something
     /// byte-identical. Clearing costs a rebuild and can never cost a wrong answer - unlike
-    /// [[vitaslop-content-hash-cache-must-verify]], where the value was geometry.
+    /// [[vitars-content-hash-cache-must-verify]], where the value was geometry.
     /// **The buffer is held beside the bind group so an eviction can `destroy()` it.**
     /// It used to be dropped the instant it was built - the entry kept only the bind group,
     /// which holds the buffer alive in JS but leaves NOTHING to call `destroy()` on. So
     /// every wholesale clear handed the collector up to [`DEPTH_BG_CACHE_CAP`] buffers at
     /// once, on the engine where dropping a handle reclaims nothing on our schedule. Same
-    /// class of defect as [[vitaslop-browser-gpu-needs-destroy]], and invisible on a MENU
+    /// class of defect as [[vitars-browser-gpu-needs-destroy]], and invisible on a MENU
     /// (a constant depth range caches a handful of entries) while minting ~30 a frame in a
     /// RACE, which is the screen this has to survive.
     /// The last key element is a STORING program's mirror identity and window headers (see
@@ -822,7 +822,7 @@ pub(super) struct GxpLive {
     ///
     /// This group used to be built with `device.create_bind_group` on EVERY draw of every
     /// frame - a real GPU object per draw, which is the thing
-    /// [[vitaslop-per-pass-render-arenas]] exists to forbid, and in the browser it is also
+    /// [[vitars-per-pass-render-arenas]] exists to forbid, and in the browser it is also
     /// a wasm/JS boundary crossing per draw. A bind group is a pure function of the views
     /// and samplers it names, and both of those are already content-addressed caches, so
     /// the same draw next frame asks for a group that is byte-for-byte the one it got

@@ -35,7 +35,7 @@ use super::filesdb::FilesDb;
 use super::pfs::{FileCtx, PfsImage};
 use super::pfscrypt::GameData;
 use super::pipeline::{
-    DUMP_MAGIC, DUMP_MANIFEST, LEGACY_DUMP_MANIFEST, WORK_BIN_PATH, dump_manifest_root,
+    DUMP_MAGIC, DUMP_MANIFEST, WORK_BIN_PATH, dump_manifest_root,
     is_dump_magic, is_dump_manifest_path, is_exec_alternate,
 };
 use super::pkg::{PkgHeader, PkgItem, check_data_range, is_directory};
@@ -1325,7 +1325,7 @@ pub fn probe(src: Rc<dyn ByteSource>) -> Result<Probe, Error> {
             let mut outs: Vec<String> = names
                 .iter()
                 .map(|n| n[prefix.len()..].to_string())
-                .filter(|n| *n != DUMP_MANIFEST && *n != LEGACY_DUMP_MANIFEST)
+                .filter(|n| *n != DUMP_MANIFEST)
                 .collect();
             for out in &outs {
                 validate_relative_path(out)?;
@@ -1334,7 +1334,6 @@ pub fn probe(src: Rc<dyn ByteSource>) -> Result<Probe, Error> {
             outs.push(DUMP_MANIFEST.to_string());
             p.outputs = outs;
             if let Ok(m) = read_whole(&*src, &under(&root, DUMP_MANIFEST))
-                .or_else(|_| read_whole(&*src, &under(&root, LEGACY_DUMP_MANIFEST)))
             {
                 let m = String::from_utf8_lossy(&m);
                 p.content_id = m
@@ -1577,11 +1576,7 @@ fn import_dump(
     names.sort();
     let total: u64 = names.iter().map(|n| src.size(n).unwrap_or(0)).sum();
     let mut done = 0u64;
-    let manifest = if src.size(&under(root, DUMP_MANIFEST)).is_some() {
-        under(root, DUMP_MANIFEST)
-    } else {
-        under(root, LEGACY_DUMP_MANIFEST)
-    };
+    let manifest = under(root, DUMP_MANIFEST);
     let (content_id, manifest_text) = {
         let m = read_whole(src, &manifest)?;
         let m = String::from_utf8_lossy(&m).into_owned();
@@ -1592,7 +1587,6 @@ fn import_dump(
             .lines()
             .find_map(|l| l.strip_prefix("content_id=").map(str::to_string))
             .unwrap_or_default();
-        // A legacy dump is re-marked under the current name and magic.
         let mut lines = m.lines();
         let _ = lines.next();
         let mut text = String::from(DUMP_MAGIC);

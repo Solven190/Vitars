@@ -77,7 +77,7 @@ pub fn sa_literal_init(program: &Program) -> Result<Vec<(u32, u32)>, LinkError> 
 ///
 /// An A/B ARM rather than a mode, so both readings are reachable from ONE build - the arms must
 /// differ in one thing or the comparison is between two binaries
-/// ([[vitaslop-browser-ab-needs-a-negative-control]]).
+/// ([[vitars-browser-ab-needs-a-negative-control]]).
 pub(super) fn sa_literal_always() -> bool {
     std::env::var("VITARS_GXP_SA_LITERAL_ALWAYS").as_deref() != Ok("0")
 }
@@ -268,7 +268,7 @@ pub(crate) fn secondary_attr_init(
             // The unclaimed registers of this title are the DATA container's first two, which
             // no +0x78 entry and no literal names, in every program of four titles' corpora.
             // What the driver puts there is NOT established, so the default stays a refusal
-            // [[vitaslop-recompile-or-fail-default]] and the arm SAYS what it did.
+            // [[vitars-recompile-or-fail-default]] and the arm SAYS what it did.
             // >>> AN UNWRITTEN REGISTER ABOVE THE WHOLE DECLARED LAYOUT IS UNINITIALISED
             // >>> SCRATCH, AND ZERO IS FAITHFUL TO IT.
             //
@@ -288,7 +288,7 @@ pub(crate) fn secondary_attr_init(
             //
             // The alternative - refusing - drops the draw, and a dropped draw is definitely
             // wrong where an unread value is definitely harmless. It REPORTS, so a picture that
-            // does turn out to depend on one is traceable [[vitaslop-fallback-must-report]].
+            // does turn out to depend on one is traceable [[vitars-fallback-must-report]].
             //
             // >>> IT COVERS THE DATA CONTAINER'S UNNAMED SLOTS TOO, and the reason is a
             // MEASUREMENT that retired the reading those slots used to have. Across four
@@ -1072,7 +1072,7 @@ pub(super) const SA_INIT_MARKER: &str = "//@@GXP_SA_INIT:";
 ///   to refuse rather than model.
 /// * A DIAGNOSTIC PROBE is armed (`VITARS_GXP_DEPTH_PROBE` / `VITARS_GXP_DEST_PROBE`): those
 ///   replace the returned colour, and a probe must not also change the shape of the module it
-///   is probing [[vitaslop-instrument-failure-imitating-its-subject]].
+///   is probing [[vitars-instrument-failure-imitating-its-subject]].
 pub(super) fn split_dual_body(fbody: &str, split: Option<usize>) -> Option<(String, String)> {
     if depth_probe().is_some() || dest_probe().is_some() {
         return None;
@@ -1170,8 +1170,8 @@ fn fs_main(in: FsIn) -> GxpDual {
 /// CONVERSIONS, and a fragment
 /// program runs them per fragment: a baseball title's world-family blend emits 466 of them, and that pair
 /// paints 78% of the samples in the pass that is the phone's most expensive
-/// [[vitaslop-f16-emulation-is-the-phones-world-pass]]. A desktop GPU's compiler folds most of
-/// them away and prices this at zero [[vitaslop-desktop-cannot-price-a-count-win]]; a tiler
+/// [[vitars-f16-emulation-is-the-phones-world-pass]]. A desktop GPU's compiler folds most of
+/// them away and prices this at zero [[vitars-desktop-cannot-price-a-count-win]]; a tiler
 /// does not.
 ///
 /// # What it does
@@ -2347,15 +2347,7 @@ pub(crate) fn arm(name: &str) -> Option<&'static str> {
     if let Some(v) = env.get(name) {
         return *v;
     }
-    let v = std::env::var(name)
-        .or_else(|_| {
-            // Pre-rename spelling, so recorded repro commands keep working.
-            name.strip_prefix("VITARS_")
-                .map(|rest| std::env::var(format!("VITASLOP_{rest}")))
-                .unwrap_or(Err(std::env::VarError::NotPresent))
-        })
-        .ok()
-        .map(|v| &*Box::leak(v.trim().to_string().into_boxed_str()));
+    let v = std::env::var(name).ok().map(|v| &*Box::leak(v.trim().to_string().into_boxed_str()));
     env.insert(name.to_string(), v);
     v
 }
@@ -2374,15 +2366,6 @@ pub(super) fn arms() -> &'static std::sync::Mutex<Arms> {
 /// The names are [`SIZE_BANKS_ARM`] and [`SA_DIRECT_ARM`]; anything else is ignored on purpose,
 /// because this is called from a generic knob table and a typo there must not become an arm.
 pub fn set_arm(name: &str, value: &str) {
-    // A knob table persisted before the rename carries the legacy prefix.
-    let canonical;
-    let name = match name.strip_prefix("VITASLOP_") {
-        Some(rest) => {
-            canonical = format!("VITARS_{rest}");
-            &canonical
-        }
-        None => name,
-    };
     if !matches!(
         name,
         SIZE_BANKS_ARM
@@ -2475,7 +2458,7 @@ pub const INDEXED_REACH_ARM: &str = "VITARS_GXP_INDEXED_REACH";
 /// It is the arm a picture A/B needs, and it is a ONE-HUNK arm by construction: the emitted
 /// BODY is identical in both, and only the module preamble's definition of
 /// [`crate::wgsl::HALF_BITS_FN`] changes. Nothing else can drift between the two arms, which is
-/// what makes a pixel difference attributable [[vitaslop-knob-is-the-gate-not-the-level]].
+/// what makes a pixel difference attributable [[vitars-knob-is-the-gate-not-the-level]].
 ///
 /// `native` and `portable` FORCE one of the two round-to-nearest arms instead of letting the
 /// adapter choose. They exist so a case harness can run both on one device: the two arms must

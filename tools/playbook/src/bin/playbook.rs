@@ -70,7 +70,6 @@ fn run() -> Result<(), String> {
 }
 
 fn main() {
-    vitars_core::knobs::adopt_legacy_env();
     if let Err(e) = run() {
         eprintln!("{e}");
         std::process::exit(1);

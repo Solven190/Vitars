@@ -34,7 +34,6 @@ use vitars_playbook::session::ControlDir;
 const POLL: Duration = Duration::from_millis(15);
 
 fn main() -> ExitCode {
-    vitars_core::knobs::adopt_legacy_env();
     let args: Vec<String> = std::env::args().collect();
     let mut dir: Option<PathBuf> = None;
     let mut timeout = 900u64;

@@ -1317,7 +1317,7 @@ fn write_picture(
 /// two of them the same binary - produced three different `f001400.png`, while every
 /// non-movie shot in the same runs was byte-identical. So "the picture did not change" cannot
 /// be established by comparing a shot inside the movie, and a claim that it was is a claim
-/// about scheduling luck. [[vitaslop-a-hash-is-half-an-instrument]] is why the line carries
+/// about scheduling luck. [[vitars-a-hash-is-half-an-instrument]] is why the line carries
 /// the shape and the byte count as well: a hash alone cannot tell a changed picture from a
 /// picture that stopped being written.
 ///

@@ -884,7 +884,7 @@ pub(super) fn emit_cmov_u8(
     //
     // `VITARS_GXP_CMOVU8=byte` is the ARM BACK to the per-byte test (under the OLD operand
     // roles, as is `=old` for the single byte-0 test - see the doc comment), so both readings are
-    // reachable from ONE build [[vitaslop-browser-ab-needs-a-negative-control]].
+    // reachable from ONE build [[vitars-browser-ab-needs-a-negative-control]].
     let per_byte = crate::module::cmov_u8_tests_each_byte();
     let elem = |o: &Operand, lo: u32, signed: bool| -> Option<String> {
         Some(raw_elem_expr(&format!("{}[{}]", bank_prefix(o.bank)?, o.index as u32), lo, 8, signed))
@@ -1121,7 +1121,7 @@ pub fn native_f16_arm() -> bool {
 
 /// Whether this run rounds f16 stores to nearest even - false only under the negative-control
 /// arm. Reported by the renderer, because "which rounding mode did this picture use" is not
-/// answerable from a screenshot [[vitaslop-a-device-dump-must-name-its-own-build]].
+/// answerable from a screenshot [[vitars-a-device-dump-must-name-its-own-build]].
 pub fn f16_round_to_nearest() -> bool {
     crate::link::arm(crate::link::F16_ROUND_ARM) != Some("0")
 }
@@ -1197,7 +1197,7 @@ pub(super) fn calls_half_helpers(module: &str) -> bool {
 /// declaration. A dual-source fragment pair already carries `enable dual_source_blending;`, so
 /// inserting a FUNCTION at byte zero would put that directive after a declaration, the device
 /// would refuse the pipeline, and the frame would go black - which is exactly what happened
-/// when the rounding helper was first added [[vitaslop-a-diagnostic-at-debug-is-a-diagnostic-that-does-not-exist]].
+/// when the rounding helper was first added [[vitars-a-diagnostic-at-debug-is-a-diagnostic-that-does-not-exist]].
 /// So the `enable` goes first and the functions go after whatever directives are there.
 ///
 /// Idempotent: a module that already carries the definitions is returned unchanged, so a

@@ -279,7 +279,7 @@ pub fn float_abi(func_nid: u32) -> bool {
 /// (nid, lr) pair with an enormous count - the exact instruction to investigate.
 ///
 /// Read through [`crate::knobs`], not `std::env`. The browser has no environment
-/// [[vitaslop-browser-has-no-env]], so an `env` read here made this profiler
+/// [[vitars-browser-has-no-env]], so an `env` read here made this profiler
 /// unreachable on the one engine whose host-call cost is in question: a phone spends
 /// ~16 ms of a 56 ms guest frame on ~4,950 host calls, and "which NIDs are those"
 /// could only be asked of the desktop.
@@ -751,7 +751,7 @@ fn dispatch_inner(
             // question is usually about an OBJECT. A stalled state machine is read through
             // a field of a heap object this diagnostic's caller cannot name: `findref`
             // reaches a global, a store watchpoint reaches an address you already have, and
-            // neither reaches `r4` [[vitaslop-a-store-watch-prints-registers-so-it-reaches-
+            // neither reaches `r4` [[vitars-a-store-watch-prints-registers-so-it-reaches-
             // heap-objects]]. The `this` pointer a wrapper was handed is sitting in a
             // register at the moment of the call, and printing it costs one line.
             let regs = (0..13)

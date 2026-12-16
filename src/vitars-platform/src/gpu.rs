@@ -433,7 +433,7 @@ pub struct GxmTexture {
     ///
     /// This is the witness that tells a LIVE render target being sampled from a RECYCLED
     /// allocation, and it is the only one that does. A target's pixels live on the GPU, so its
-    /// guest memory reads empty [[vitaslop-a-render-target-reads-empty-in-guest-memory]]; a
+    /// guest memory reads empty [[vitars-a-render-target-reads-empty-in-guest-memory]]; a
     /// texture the guest allocated over a freed target has the guest's real bytes in it. Both
     /// bind a descriptor whose extent can disagree with the target's, so the extent alone cannot
     /// separate them - see `encode_chain`'s `rtt_alias_block`.
@@ -477,7 +477,7 @@ pub struct GxmTexture {
     /// The decoded path builds a chain for every RGBA8 texture, and that is right whenever the
     /// guest HAS a chain the hardware samples: we decode level 0 only, so without one a minified
     /// surface is point-sampled from the full-size image and a distant road reads as white
-    /// speckle ([[vitaslop-textures-need-mips]]).
+    /// speckle ([[vitars-textures-need-mips]]).
     ///
     /// It is wrong for a texture the guest gave ONE level and told the hardware not to filter
     /// between levels - that is a surface the DEVICE samples from its base level alone, so a
@@ -595,7 +595,7 @@ pub struct CompressedUpload {
     /// guest's small mip levels and replace it with larger tiers over the following frames, so a
     /// screen transition went soft for a moment instead of freezing. **That mechanism is
     /// DELETED** - it is the progressive-residency trade written up in
-    /// [[vitaslop-never-trade-quality]], where the device never got past 128 texels a side and a
+    /// [[vitars-never-trade-quality]], where the device never got past 128 texels a side and a
     /// 2048x2048 atlas rendered at a sixteenth of its resolution per axis for a whole run.
     ///
     /// The field stays because it is what the uploader must declare the texture at, and because
@@ -609,7 +609,7 @@ pub struct CompressedUpload {
     /// Mip levels `data` holds per face, counting level 0. These are the GUEST'S levels: there
     /// is no box filter for a compressed block, so a passthrough either carries the chain the
     /// hardware itself samples or ships level 0 alone, and level-0-alone is the "distant road
-    /// reads as white speckle" failure ([[vitaslop-textures-need-mips]]).
+    /// reads as white speckle" failure ([[vitars-textures-need-mips]]).
     pub levels: u32,
     /// True if these blocks were RE-ENCODED from decoded texels rather than being the guest's
     /// own - a second lossy step, not a handover.
@@ -1004,7 +1004,7 @@ impl RegionClip {
             // some other render target, it is the guest's own arithmetic underflowing, and the
             // hardware truncates it to its control word's field width and clips to the surface.
             // Refusing it as foreign un-scissored a horizontal band the title's menu draws
-            // across the full width, and changed the picture ([[vitaslop-a-region-clip-outlives-
+            // across the full width, and changed the picture ([[vitars-a-region-clip-outlives-
             // its-scene]] is about the OTHER case and stays).
             //
             // The two are separable without a guess: no GXM render target exceeds

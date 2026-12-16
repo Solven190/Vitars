@@ -1406,8 +1406,8 @@ fn link_every_pair_and_rank_the_failures() {
 /// WGSL without the `f16` extension has no half type, so every 16-bit register in the USSE file
 /// is a packed `u32` and every read and write of one is a CONVERSION. A desktop GPU's compiler
 /// folds most of them away and a desktop measurement therefore prices this at zero
-/// [[vitaslop-desktop-cannot-price-a-count-win]]; a tiler does not, and a baseball title's world pass is
-/// where that bill lands [[vitaslop-f16-emulation-is-the-phones-world-pass]].
+/// [[vitars-desktop-cannot-price-a-count-win]]; a tiler does not, and a baseball title's world pass is
+/// where that bill lands [[vitars-f16-emulation-is-the-phones-world-pass]].
 ///
 /// This is the STATIC instrument for that bill: per pair, the conversions in the linked module
 /// and the body's line count, ranked. It cannot say what a frame costs - a pair's price is its
@@ -1576,7 +1576,7 @@ fn the_conversion_counter_counts_calls_and_not_definitions() {
 /// [`rank_pairs_by_emitted_f16_conversions`] ranks programs; a frame does not care about
 /// programs, it cares about fragments. One pair painting 78% of a pass's samples decides the
 /// bill and a dozen pairs with bigger bodies and a handful of fragments do not
-/// [[vitaslop-f16-emulation-is-the-phones-world-pass]]. This joins the two halves:
+/// [[vitars-f16-emulation-is-the-phones-world-pass]]. This joins the two halves:
 ///
 /// * `VITARS_GXP_COVERAGE_LOG` - a run log with `VITARS_GXM_DRAW_COVERAGE=1`, which reports
 ///   each pass's painted pairs and their sample counts, and with the `gxp pair` lines that name
@@ -1850,7 +1850,7 @@ fn sa_reads_no_declared_home_covers() {
 /// the blob still recompiles, and the picture is wrong. This turns "is this decoder change inert
 /// on the titles that already work" into a diff of two text files, which is the only form of
 /// that question that can actually be answered before a ten-minute replay.
-/// [[vitaslop-identical-output-is-evidence]]
+/// [[vitars-identical-output-is-evidence]]
 #[test]
 #[ignore = "needs a captured corpus (game bytes); set VITARS_GXP_CORPUS"]
 fn digest_every_blobs_wgsl() {
@@ -2106,7 +2106,7 @@ fn instructions_whose_write_mask_is_empty() {
 ///
 /// A per-blob hash is blind to anything the linker decides - the varying layout, the prefetch
 /// coordinates, the SA literal initialiser - because none of it exists until two programs are
-/// put together [[vitaslop-a-blob-recompiling-is-not-a-pair-linking]]. This links every
+/// put together [[vitars-a-blob-recompiling-is-not-a-pair-linking]]. This links every
 /// combination that links at all and prints one line per successful pairing, which turns
 /// "what does this link change touch" into a diff of two text files.
 #[test]

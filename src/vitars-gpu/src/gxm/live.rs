@@ -157,7 +157,7 @@ impl GxpLive {
         // long session: **3,182 -> 15,254 entries**, each one a live `GPUBindGroup` in the
         // browser. That is the same growth-with-run-length shape as every other cache this
         // session bounded; it was missed because "bounded by generation" reads like a
-        // bound. [[vitaslop-caches-that-clear-whole-are-the-long-run-degradation]]
+        // bound. [[vitars-caches-that-clear-whole-are-the-long-run-degradation]]
         if self.ubo_bgs.len() >= UBO_BG_CACHE_CAP {
             let n = evict_oldest(
                 &mut self.ubo_bgs,

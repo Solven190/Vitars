@@ -408,7 +408,7 @@ pub(in crate::vita) fn transfer_copy(ctx: &mut GuestCtx) {
         // wrong reading would place every texel somewhere plausible and wrong: a SCRAMBLED
         // rectangle instead of a stale one, which is strictly worse and much harder to see.
         // So the numbers are printed and the copy is still refused, rather than guessed
-        // [[vitaslop-a-claim-must-fit-the-width-it-names]].
+        // [[vitars-a-claim-must-fit-the-width-it-names]].
         report_transfer_geometry(
             width, height, src_x, src_y, src_stride, dst_x, dst_y, dst_stride, sbpp, dbpp,
         );

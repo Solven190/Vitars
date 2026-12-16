@@ -57,7 +57,7 @@ pub(super) fn rendered_alias(
     //
     // A live target's pixels are on the GPU, so the guest's bytes at a sub-rectangle of it
     // read EMPTY - the witness `rtt_alias_block` already uses for the exact-address case
-    // [[vitaslop-a-render-target-reads-empty-in-guest-memory]]. That case only ever looks at
+    // [[vitars-a-render-target-reads-empty-in-guest-memory]]. That case only ever looks at
     // textures bound at a target's OWN address, so a recycled allocation that starts a few
     // bytes INTO a freed target came through here unchecked and was handed the old target.
     // MEASURED (a football title, desktop browser, 2026-09-25): the scoreboard's publisher badge bound
@@ -548,7 +548,7 @@ pub(super) fn report_rtt_reclaimed(n: usize, bytes: u64, left: usize, which: &[(
     // the same number. A title whose crowd atlas is painted once during loading and read
     // for the rest of the run has exactly one symptom if this releases it - an empty
     // picture where that atlas was - and no line in the log to connect the two.
-    // [[vitaslop-a-drop-count-needs-its-draw-count]]
+    // [[vitars-a-drop-count-needs-its-draw-count]]
     let named: Vec<String> =
         which.iter().take(24).map(|(a, w, h)| format!("{a:#010x}({w}x{h})")).collect();
     report_warn!(
@@ -666,7 +666,7 @@ pub(super) fn report_gamma_display_surface(addr: u32, w: u32, h: u32, honoured: 
             // encodes. It was written as `report!` (which is `tracing::debug!`) and
             // so did not exist at the default filter: three runs went by with the
             // display arm ignoring gamma mode and nothing said a word.
-            // [[vitaslop-a-diagnostic-at-debug-is-a-diagnostic-that-does-not-exist]]
+            // [[vitars-a-diagnostic-at-debug-is-a-diagnostic-that-does-not-exist]]
             report_warn!(
                 "gxm display: {addr:#x} ({w}x{h}) is the DISPLAY surface and the guest put it in GAMMA-CORRECT mode, which this pass could NOT honour - it renders through a linear view, so every store keeps the value the shader produced where the ROP would sRGB-ENCODE it after blending. The whole frame reaches the panel DARKER than the title intends (a linear 0.5 shown where an encoded 0.73 belongs), uniformly, on every draw. The reachable causes are a SUPERSAMPLED pass or a bare host view (neither owns a display image to take an sRGB view of) and a colour format with no sRGB twin."
             );
@@ -1031,7 +1031,7 @@ pub(super) fn report_vertex_repack(key: u64, why: &str) {
 /// all, so "it worked everywhere" reads exactly like "it never armed". It cost a verdict -
 /// a racer's A/B came back 12 of 12 frames bit-identical with zero lines in EITHER arm, and
 /// nothing in either log could show the arms had done anything different
-/// [[vitaslop-report-that-only-fires-on-failure]].
+/// [[vitars-report-that-only-fires-on-failure]].
 ///
 /// ONE census for both good outcomes, so its count against `gxp vertex expand`'s is the
 /// whole split - and one static, because two `static`s in two blocks are two counters that

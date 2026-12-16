@@ -17,7 +17,7 @@
 //!
 //! # The four decode entry points, and only those
 //! `sceJpegGetOutputInfo`, `sceJpegDecodeMJpegYCbCr`, `sceJpegMJpegCsc` and `sceJpegCsc` -
-//! the four that title imports [[vitaslop-implement-all-called-nids]]. It never calls the
+//! the four that title imports [[vitars-implement-all-called-nids]]. It never calls the
 //! init/finish pair, which is why they stay as they were rather than growing state the
 //! decode depends on.
 //!
@@ -46,7 +46,7 @@
 //! are a real loss on saturated colour, and it would be a loss this emulator introduced
 //! rather than one the guest's own data has. The planes are still written and the conversion
 //! still works from them when the cache does not match, so nothing depends on the cache being
-//! warm. [[vitaslop-never-trade-quality]]
+//! warm. [[vitars-never-trade-quality]]
 
 use crate::host_calls::{GuestCtx, Ptr, VitaState};
 // The `#[hostcall]` macro emits fully-qualified paths for these, so a module of nothing
@@ -262,7 +262,7 @@ pub(super) fn get_output_info(
 
 /// The body, as a plain function: a `#[hostcall]` body is spliced into a generated wrapper,
 /// so a guard clause's `return` would leave the wrapper instead of the call.
-/// [[vitaslop-hostcall-body-cannot-early-return]]
+/// [[vitars-hostcall-body-cannot-early-return]]
 fn do_get_output_info(
     ctx: &mut GuestCtx,
     st: &mut VitaState,
@@ -344,7 +344,7 @@ fn do_get_output_info(
 /// back out of the struct `sceJpegGetOutputInfo` filled two calls earlier. The header's
 /// sibling `psp2/jpegarm.h` orders its own two enum arguments the other way round from
 /// `psp2/jpeg.h`, so the published headers do not agree with each other about this family
-/// either. [[vitaslop-re-undocumented-nid-from-callsite]]
+/// either. [[vitars-re-undocumented-nid-from-callsite]]
 ///
 /// Returns the decoded byte count, which is what the caller of a decode that succeeded expects
 /// to be able to hand to the colour-space conversion.
@@ -501,7 +501,7 @@ pub(super) fn mjpeg_csc(
 
 /// `int sceJpegCsc(...)` - the non-MJpeg twin. No published header carries it, so its argument
 /// list is taken to be the same as its sibling's and REPORTED, in the way
-/// [[vitaslop-re-undocumented-nid-from-callsite]] describes; on every other member of this
+/// [[vitars-re-undocumented-nid-from-callsite]] describes; on every other member of this
 /// library the two names differ only in which container the image came from, not in what the
 /// call does.
 #[hostcall]

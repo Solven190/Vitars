@@ -138,7 +138,7 @@ fn declared_register_words(w: &str) -> usize {
 /// builtin reads the preamble's own two or three occurrences and reports essentially ZERO
 /// conversions for every program in the corpus. An instrument that silently reads zero is
 /// worse than none, because the number it prints looks like an improvement
-/// [[vitaslop-a-drop-count-needs-its-draw-count]].
+/// [[vitars-a-drop-count-needs-its-draw-count]].
 ///
 /// A DEFINITION is not a call, so each helper's own `fn` line is subtracted. `gxp_q2` is two
 /// roundings behind one name and is weighed as two; `gxp_hpk` is two narrowings behind one name

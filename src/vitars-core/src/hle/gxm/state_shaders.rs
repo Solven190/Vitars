@@ -540,7 +540,7 @@ impl VitaState {
         // and each of those is a `dyn GuestMemory` access - which in the browser is a
         // boundary crossing. That is up to NINE crossings per draw to fetch nine floats out
         // of a buffer the very next phase copies in one call
-        // ([[vitaslop-count-calls-not-bytes-across-the-guest-boundary]]). Taking the bytes
+        // ([[vitars-count-calls-not-bytes-across-the-guest-boundary]]). Taking the bytes
         // the caller already has costs nothing and removes all nine.
         //
         // It is bytes rather than floats because the components can be F16.

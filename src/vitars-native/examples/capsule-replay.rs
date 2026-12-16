@@ -71,7 +71,7 @@ fn dump_named_uniforms(stage: &str, prog_bytes: &[u8], sa: &[u8], windows: &[(u3
     // it the old way printed `gWorldViewProjectionXform ... container 2 NOT FED` for a draw
     // whose matrix is plainly present three lines further up in the same dump - a diagnostic
     // announcing a defect that is not there, which cost this session a whole wrong diagnosis
-    // of a skinned mesh [[vitaslop-instrument-failure-imitating-its-subject]].
+    // of a skinned mesh [[vitars-instrument-failure-imitating-its-subject]].
     let source_for = |container_index: u8| -> Option<(&str, &[u8], usize)> {
         if prog.sa_base_from_container
             && let Some(c) = prog.containers.iter().find(|c| c.index == u16::from(container_index))

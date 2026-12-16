@@ -54,7 +54,7 @@
 //! completely. A fighting title's boot and logo stretch is identical too (4 of 4 shots); its
 //! gameplay is an attract-mode demo that picks a different match per run, so a pixel A/B over
 //! that stretch answers nothing and none was claimed
-//! [[vitaslop-a-verdict-over-a-broken-key-is-void]].
+//! [[vitars-a-verdict-over-a-broken-key-is-void]].
 
 use crate::ir::{Bank, Instr, Op, Operand, Predicate, Shader};
 use crate::wgsl::BANK_REGS;

@@ -18,7 +18,7 @@ use super::*;
 ///
 /// Only on the FATAL path (`allow_fixed_function` off) and only for the first pair, because
 /// this is kilobytes of text: a warning that fires per draw would bury the panel
-/// [[vitaslop-a-diagnostic-can-bury-the-findings]].
+/// [[vitars-a-diagnostic-can-bury-the-findings]].
 pub(super) fn base64(bytes: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);

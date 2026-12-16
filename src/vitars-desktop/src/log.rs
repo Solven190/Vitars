@@ -220,7 +220,7 @@ pub fn stamp(ms: u64) -> String {
     format!("{y:04}{mo:02}{d:02}-{h:02}{m:02}{s:02}")
 }
 
-/// Delete the oldest `vitars-*.log` (and pre-rename `vitaslop-*.log`) files in `dir` so that `keep` remain, counting the one
+/// Delete the oldest `vitars-*.log` files in `dir` so that `keep` remain, counting the one
 /// about to be made. Other files there are left alone.
 pub fn prune_logs(dir: &Path, keep: usize) {
     let mut logs: Vec<PathBuf> = std::fs::read_dir(dir)
@@ -228,7 +228,7 @@ pub fn prune_logs(dir: &Path, keep: usize) {
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| (n.starts_with("vitars-") || n.starts_with("vitaslop-")) && n.ends_with(".log")))
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("vitars-") && n.ends_with(".log")))
         .collect();
     logs.sort();
     let excess = (logs.len() + 1).saturating_sub(keep);

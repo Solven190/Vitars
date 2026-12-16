@@ -619,11 +619,11 @@ impl PlannedPrefetch {
     /// the list) wrote `textureSample(t1, s1, vec3<f32>(0.0, 0.0, 0.0))`. That is no overload at
     /// all: real Chrome answers `no matching call to 'textureSample(texture_2d<f32>, sampler,
     /// vec3<f32>)'`, the pipeline is refused, and a refused pipeline poisons its pair and drops
-    /// every draw of it [[vitaslop-a-failed-submit-loses-the-whole-frame]]. Found by compiling
+    /// every draw of it [[vitars-a-failed-submit-loses-the-whole-frame]]. Found by compiling
     /// every module a corpus can produce in Chrome itself
     /// (`corpus.rs::write_every_linked_pair_wgsl` + `vitars-web/e2e/tintcheck.mjs`) - 1 of 595 -
     /// which is the check the naga-based corpus tests cannot make
-    /// [[vitaslop-tint-rejects-what-naga-accepts]].
+    /// [[vitars-tint-rejects-what-naga-accepts]].
     pub(super) fn coord_arity(&self) -> u8 {
         if self.coords_unfed || self.projective {
             if self.cube { 3 } else { 2 }
@@ -752,7 +752,7 @@ pub(super) fn report_varying_read_as_prefix(usage: VaryingUsage, vertex_componen
 /// A WARNING and not a status note: the sample lands at (0,0) for every pixel of the draw, which
 /// is a flat texel where the title meant a lookup. It is still the right trade - the alternative
 /// is the whole draw, and this at least paints geometry that can be seen and recognised - but it
-/// is a fix we owe [[vitaslop-a-warning-means-we-owe-a-fix]].
+/// is a fix we owe [[vitars-a-warning-means-we-owe-a-fix]].
 pub(super) fn report_prefetch_coord_unfed(unit: u8, texcoord: u8) {
     use std::collections::HashSet;
     use std::sync::Mutex;
@@ -1355,7 +1355,7 @@ pub(super) fn forwarding_cover(vprog: &Program, vshader: &Shader) -> Option<Vec<
 ///
 /// An A/B ARM rather than a mode, so both readings are reachable from ONE build - the arms must
 /// differ in one thing or the comparison is between two binaries
-/// ([[vitaslop-browser-ab-needs-a-negative-control]]).
+/// ([[vitars-browser-ab-needs-a-negative-control]]).
 pub(super) fn claim_width_test() -> bool {
     std::env::var("VITARS_GXP_CLAIM_WIDTH").as_deref() != Ok("0")
 }

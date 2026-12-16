@@ -20,7 +20,7 @@ pub(super) fn texture_bytes(width: u32, height: u32) -> usize {
 ///   the byte seam, which is about 33% on top of level 0, on nearly every texture a title
 ///   binds.
 /// - **The half seam is counted at HALF its size.** `Rgba16Float` is 8 bytes per texel, not
-///   4 ([[vitaslop-texel-seam-carries-data.md]]).
+///   4 ([[vitars-texel-seam-carries-data.md]]).
 /// - Cube maps upload six layers; only one was priced.
 ///
 /// All three err the SAME way - the cache believes its contents are cheaper than they are -
@@ -216,7 +216,7 @@ pub(super) const PACKED_CACHE_CAP: usize = 4096;
 ///
 /// The default is deliberately well above one frame's working set - being a megabyte short
 /// of the live set is what makes a bound thrash rather than bind
-/// [[vitaslop-caches-that-clear-whole-are-the-long-run-degradation]] - and it is scaled to
+/// [[vitars-caches-that-clear-whole-are-the-long-run-degradation]] - and it is scaled to
 /// the device like every other budget here. `VITARS_PACKED_CACHE_MB` sets it; `=0` removes
 /// the byte bound entirely, which is the arm back to the entry cap alone.
 /// How often (in resident-heap frames) [`ResidentHeap::forget_idle`] sweeps.
@@ -463,7 +463,7 @@ pub(super) fn cache_eviction_summary() -> String {
 /// same title, same code, ordered by session length, read `prepare` 9.4 / 25.6 / 36.8 / 67.3
 /// us a draw at 30 / 30 / 15 / 8 fps, with every counter the frame prints FLAT or falling.
 /// Nothing in the frame's work changed; what changed was how often these caps were hit.
-/// [[vitaslop-caches-that-clear-whole-are-the-long-run-degradation]]
+/// [[vitars-caches-that-clear-whole-are-the-long-run-degradation]]
 ///
 /// # The bound is honoured "eventually", deliberately
 /// An entry stamped with the CURRENT epoch is one this frame has already used, so evicting
@@ -576,7 +576,7 @@ pub(super) const RESIDENT_SEEN_CAP: usize = 8192;
 /// again. MEASURED on a golf run at only 4,400 frames: `resident seen 8037 / 8192`, i.e. the
 /// cap is reached in minutes and the reset then repeats for the life of the run. That is a
 /// degradation that COMPOUNDS, and it is the one the long-session reports are about.
-/// [[vitaslop-caches-that-clear-whole-are-the-long-run-degradation]]
+/// [[vitars-caches-that-clear-whole-are-the-long-run-degradation]]
 ///
 /// A DEAD entry is free to drop: its `Weak` cannot be upgraded, so it can never match
 /// anything again and is pure occupancy - the map is keyed on an allocation ADDRESS, and an

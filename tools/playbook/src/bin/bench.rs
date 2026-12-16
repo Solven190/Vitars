@@ -42,7 +42,6 @@ use vitars_playbook::tape::Tape;
 use vitars_core::{nid, TimelineWorld};
 
 fn main() -> ExitCode {
-    vitars_core::knobs::adopt_legacy_env();
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::new(vitars_core::knobs::log_filter()))
         .with_writer(std::io::stderr)
@@ -159,7 +158,7 @@ fn main() -> ExitCode {
     // the emulator charges the title for, and both are dominated by boot when read over a
     // whole run - which is the mistake that made one title look seven times faster than
     // another when the two were measuring different things
-    // [[vitaslop-compare-like-windows]]. Taken here they describe the screen `--at` names,
+    // [[vitars-compare-like-windows]]. Taken here they describe the screen `--at` names,
     // which is the only place a "this title costs 4x" claim means anything.
     let clock_before = sched.host().state.now_us();
     let (fuel_before, samples_before, _) = sched.fuel_report();

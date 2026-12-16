@@ -299,7 +299,7 @@ pub(super) fn report_texture_handle_drift(cached: usize) {
 /// insert growing the map. Those numbers cannot all be true of one map - and they were not:
 /// the creations were a long window's worth and the removals had been drained away in
 /// earlier windows. The report named 1,024 leaked handles on that arithmetic for as long as
-/// it has existed [[vitaslop-compare-like-windows]].
+/// it has existed [[vitars-compare-like-windows]].
 ///
 /// A ledger that must close over a run needs counters that live as long as the run.
 pub(super) static LEDGER_CREATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

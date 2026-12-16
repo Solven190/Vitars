@@ -23,7 +23,7 @@ getstat: ret=0 size=10
 open write: ok=1
 seek: pos=4 tail=[slop]
 missing: failed=1
-no separator: ok=1 [vitars]
+no separator: ok=1 [vitars!!]
 doubled separator: ok=1
 climb out: ok=1
 """

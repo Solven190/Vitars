@@ -50,7 +50,7 @@ pub(super) fn tex_key(t: &BoundTexture) -> u64 {
     // WORD. The rotate is what makes that admissible where a word-at-a-time FNV would not be -
     // plain `h ^= word; h *= odd` is linear mod 2^64 and cannot diffuse bit 63, which is the
     // flaw that made a geometry cache render another draw's mesh
-    // ([[vitaslop-content-hash-cache-must-verify]]). A finaliser avalanche follows, because
+    // ([[vitars-content-hash-cache-must-verify]]). A finaliser avalanche follows, because
     // this value is used as a cache KEY with no verification behind it, and the inputs here
     // (an address, a format, two dimensions) differ in low bits far more often than high ones.
     let mut st = crate::fasthash::FxHasher::default();
@@ -278,7 +278,7 @@ pub struct RenderSceneBuilder {
     ///
     /// Keyed by the IDENTITY of the capture's `Arc<[BoundTexture]>` (its pointer and length,
     /// with the source held strongly so a freed address cannot be recycled into a stale hit -
-    /// the same discipline as `tex_key` [[vitaslop-an-address-is-not-an-identity]]).
+    /// the same discipline as `tex_key` [[vitars-an-address-is-not-an-identity]]).
     ///
     /// # Why it is exactly equivalent, which is the only thing that makes it admissible
     /// The capture hands every draw with the same bindings ONE `Arc`
@@ -368,7 +368,7 @@ pub struct RenderSceneBuilder {
 /// cache holds a strong reference to the source buffer alongside the expansion, which is what
 /// makes an address a valid key: without it a freed buffer's address could be reused by an
 /// unrelated mesh and serve it someone else's triangles
-/// ([[vitaslop-content-hash-cache-must-verify]] is the same lesson from the other side).
+/// ([[vitars-content-hash-cache-must-verify]] is the same lesson from the other side).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct IndexKey {
     /// The rebased index buffer's address, which the entry holds a strong reference to.
@@ -408,7 +408,7 @@ pub(super) fn build_now() -> f64 {
 /// worker profile of that title's live gameplay put `now` at 1.4% of the busy thread with 437
 /// of its 480 samples under this one function, against the **0.09 ms a frame** `tex_key_ms`
 /// was reporting. The phase table could never see it: a phase's own clock reads are charged
-/// to whatever encloses them. [[vitaslop-instrument-failure-imitating-its-subject]]
+/// to whatever encloses them. [[vitars-instrument-failure-imitating-its-subject]]
 ///
 /// So the key half is gated and the MISS half is not: a miss is rare (0.2 a frame in that
 /// same window) and `tex_miss_ms` is the counter that named a fighting title's whole hitch,
@@ -863,7 +863,7 @@ pub(super) fn report_drop(kind: DropKind, di: usize, d: &Draw, tri_count: usize)
     // now is one whose fourth words carry something OTHER than the three flag bits, and its
     // words are the evidence the next reading starts from. Guessing instead would be an
     // approximation, and this project does not ship one
-    // ([[vitaslop-no-approximation-no-omission]]).
+    // ([[vitars-no-approximation-no-omission]]).
     let edges = if d.primitive == PRIM_TRIANGLE_EDGES {
         let n = (d.index_count as usize).min(EDGE_LIST_INDEX_DUMP);
         let vals: Vec<String> = (0..n).map(|i| format!("{:#x}", index_at(d, i))).collect();
@@ -931,13 +931,13 @@ pub(super) fn zfix_consumes_scene_depth_range() -> bool {
 /// So "which draw turned it on" is the difference between a legitimate cost and a whole
 /// scene walking for a draw that is dropped or invisible, and it is not something to infer
 /// from a frame time. Reported unconditionally, once, for the same reason a fallback is
-/// [[vitaslop-fallback-must-report]].
+/// [[vitars-fallback-must-report]].
 pub(super) fn report_depth_range_reader(di: usize, d: &Draw) {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
         // A `tracing` event, not an `eprintln!`: the browser has no stdio, so a report
         // printed that way is invisible on the one engine whose `build` cost raised the
-        // question. [[vitaslop-fallback-must-report]]
+        // question. [[vitars-fallback-must-report]]
         tracing::warn!(
             target: "vitars::render",
             "render: draw {di} is FIXED-FUNCTION, opaque and MVP, so its scene measures the \
@@ -1047,7 +1047,7 @@ pub(super) fn report_color_surface_format(c: &crate::capture::ColorSurface) {
     // clamped to 8-bit UNORM, so a blown-white element rendered through the RAW path read as a
     // clamping bug, and the "fix" for it was written, built and measured before the code said
     // otherwise. A diagnostic that names the wrong mechanism is worse than none
-    // [[vitaslop-instrument-failure-imitating-its-subject]].
+    // [[vitars-instrument-failure-imitating-its-subject]].
     let raw64 = matches!(c.format & 0xff80_0000, 0x0100_0000 | 0x1100_0000);
     if wide && raw64 {
         tracing::info!(
@@ -1191,7 +1191,7 @@ impl RenderSceneBuilder {
 
     /// Start a new FRAME's worth of scene building.
     ///
-    /// A frame is many scenes ([[vitaslop-a-frame-is-many-scenes]]), so the builder cannot see
+    /// A frame is many scenes ([[vitars-a-frame-is-many-scenes]]), so the builder cannot see
     /// the boundary on its own - and the boundary is exactly what the texture cache needs, for
     /// two things: which entries are in use right now (and so un-evictable), and how big one
     /// frame's working set really is. Both engines call this immediately before building the
@@ -1577,7 +1577,7 @@ impl RenderSceneBuilder {
             // the entries' own recorded prices disagreed by 33 MB of 309, which is this pair -
             // the cache holding an RGBA8 texture while every counter re-priced it as the
             // compressed one it never uploaded. An ADDRESS IS NOT AN IDENTITY, and neither is
-            // a decode key [[vitaslop-an-address-is-not-an-identity]].
+            // a decode key [[vitars-an-address-is-not-an-identity]].
             //
             // Folded here rather than in `tex_key` because the decode cache is probed BEFORE
             // `compressed_source` runs - it is what decides whether to run it at all - so the
@@ -1628,7 +1628,7 @@ impl RenderSceneBuilder {
             // non-zero first byte free, but a large mostly-transparent one is walked to its
             // end, every draw. MEASURED as a phase shift on a golf title's late frames when it
             // was unbounded - the arms rendered the same content at different animation phases
-            // [[vitaslop-inline-ab-moves-the-animation-phase]].
+            // [[vitars-inline-ab-moves-the-animation-phase]].
             //
             // 4 KB of SAMPLE is as good a witness as 4 MB for the question actually being
             // asked: a live render target's guest memory is empty EVERYWHERE, not just past
@@ -1666,7 +1666,7 @@ impl RenderSceneBuilder {
             // background. The cost bound that motivated the prefix is untouched: this reads at
             // most `SAMPLE_WORDS` words however large the texture is, so the unbounded per-draw
             // byte scan that moved a golf title's animation phase does not come back
-            // [[vitaslop-inline-ab-moves-the-animation-phase]].
+            // [[vitars-inline-ab-moves-the-animation-phase]].
             guest_bytes_unwritten: {
                 // 1024 words = the same 4 KB the prefix read.
                 const SAMPLE_WORDS: usize = 1024;

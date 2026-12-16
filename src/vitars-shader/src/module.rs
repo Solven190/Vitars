@@ -87,7 +87,7 @@ pub enum ColorPrecision {
     /// in the surface's own 8-bit-per-channel form, in one register, not spread over two or
     /// four. Reading it as [`Self::F16`] would take four bytes for two halves and emit a
     /// denormal pair - a black frame that reports success, the same failure
-    /// [[vitaslop-f16-colour-output]] records for reading an F16 colour as F32.
+    /// [[vitars-f16-colour-output]] records for reading an F16 colour as F32.
     Fx8,
 }
 
@@ -347,7 +347,7 @@ fn color_precision(shader: &Shader, color: ColorOutput) -> ColorPrecision {
     let mut found = writer_of(bank, base, shader.instrs.len());
     // >>> A COPY DOES NOT CHANGE THE PRECISION OF WHAT IT COPIES, and taking it at face
     // >>> value is a black frame that reports success - the same failure
-    // >>> [[vitaslop-f16-colour-output]] records for the F16 reading itself.
+    // >>> [[vitars-f16-colour-output]] records for the F16 reading itself.
     //
     // The precision of the colour is the precision of the arithmetic that BUILT it. A
     // fragment program often assembles its colour in a working register and then moves it
@@ -792,7 +792,7 @@ pub fn index_register_scale() -> i32 {
             // 1 names a register the program POPULATES - a container literal, a uniform, or a
             // window load - on 46 of 46, and scale 2 on 40, landing outside everything the
             // program declares on the other 6. A read above the declared layout is
-            // uninitialised scratch [[vitaslop-an-unwritten-sa-register-is-uninitialised-scratch]],
+            // uninitialised scratch [[vitars-an-unwritten-sa-register-is-uninitialised-scratch]],
             // which no shipped shader does deliberately.
             //
             // And a football title's CROWD closes it exactly: its 6-vertex sprites carry their
@@ -1548,7 +1548,7 @@ fn match_dest_blend(sh: &mut Shader) -> Option<DestBlend> {
 /// (`BlendFactor::Src`, which is what MODULATE uses) and this needs two - but DUAL-SOURCE
 /// blending can: emit `G` as `src0` and `F` as `src1`, and the ROP computes `One*src0 +
 /// Src1*dst`. The user's phone offers `dual-source-blending`
-/// [[vitaslop-the-phone-has-dual-source-blending]].
+/// [[vitars-the-phone-has-dual-source-blending]].
 ///
 /// # What this function proves, and what it deliberately refuses
 /// The decomposition is only sound if the program really is linear, so this TAINTS every value
@@ -1965,7 +1965,7 @@ fn dest_seed_liveness() -> bool {
 /// or bytes have to go back in exactly the way the program's arithmetic will read them out -
 /// the same correspondence [`color_return_expr`] uses in the other direction. Reading an F16
 /// destination as four F32 registers is the denormal-black failure
-/// [[vitaslop-f16-colour-output]] records, run backwards.
+/// [[vitars-f16-colour-output]] records, run backwards.
 pub(crate) fn dest_color_init(precision: ColorPrecision, dual_source: bool, alpha_to_red: bool, multisampled: bool) -> String {
     let mut s = String::new();
     if dual_source {
@@ -1981,7 +1981,7 @@ pub(crate) fn dest_color_init(precision: ColorPrecision, dual_source: bool, alph
     // because the destination it was handed is wrong" has no answer from the frame - both
     // produce a wrong colour everywhere the draw covers. A constant separates them in one run:
     // with the poison in, whatever remains of the destination in the picture is the shader's
-    // own doing [[vitaslop-poison-separates-a-guest-zero-from-an-unwritten-one]].
+    // own doing [[vitars-poison-separates-a-guest-zero-from-an-unwritten-one]].
     match dest_poison() {
         Some(c) => {
             let _ = writeln!(

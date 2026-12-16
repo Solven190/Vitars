@@ -401,7 +401,7 @@ impl GxmRenderer {
         // with a filter. Both re-traversed every draw's every sampler for a report that
         // changes nothing. A diagnostic that scales with the frame's working set is exactly
         // the cost this renderer keeps finding in the code it replaces
-        // [[vitaslop-a-diagnostic-can-bury-the-findings]].
+        // [[vitars-a-diagnostic-can-bury-the-findings]].
         //
         // `sampled` has already visited them all, and `rtt` is small, so the whole thing is
         // one pass over the DISTINCT addresses - a few hundred at most - and it stops at
@@ -608,7 +608,7 @@ impl GxmRenderer {
                     //
                     // Guest memory tells them apart, and it is the one witness that does: a
                     // render target's pixels live on the GPU and read as ZEROS in guest
-                    // memory [[vitaslop-a-render-target-reads-empty-in-guest-memory]],
+                    // memory [[vitars-a-render-target-reads-empty-in-guest-memory]],
                     // whereas a recycled allocation has the guest's real bytes in it. So an
                     // all-zero buffer is not evidence of a dead target - it is evidence of a
                     // LIVE one, and blocking it hands the draw an empty texture.
@@ -1492,7 +1492,7 @@ impl GxmRenderer {
             // that distinction. So it has to remain visible on a phone, and `debug` would
             // delete it. But it describes a HEALTHY frame just as readily as a broken one:
             // there is nothing to FIX on reading it, so it is not a warning
-            // [[vitaslop-a-warning-means-we-owe-a-fix]]. It goes to the panel's STATUS
+            // [[vitars-a-warning-means-we-owe-a-fix]]. It goes to the panel's STATUS
             // section, which is forced on regardless of `VITARS_LOG`.
             //
             // One line per distinct SHAPE, decided above.

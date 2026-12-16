@@ -88,7 +88,7 @@ const DEFAULT_REQUEST_US: u64 = 200;
 /// `VITARS_IO_PARK_THRESHOLD_US`) used to read `std::env::var` directly, which a
 /// host embedder supplying knobs through its own table cannot set - so the whole
 /// storage model was UNCONFIGURABLE there, and an A/B against it silently ran a
-/// single arm [[vitaslop-a-verdict-over-a-broken-key-is-void]]. Found when a device
+/// single arm [[vitars-a-verdict-over-a-broken-key-is-void]]. Found when a device
 /// dump reported `sceIoPread` at 1,497 us/call: a park paid in >= 2 ms blocks is
 /// exactly this model's shape, and there was no way to switch it off there and see.
 ///
@@ -281,7 +281,7 @@ pub(super) fn io_open(
 /// hundreds of frames later in code that has nothing to do with I/O. That has now happened
 /// twice in this project - a 404 body imported as a 2.9 GB archive gave nine bytes of `not
 /// found`, no draws and a null deref 300 frames on
-/// [[vitaslop-a-404-body-was-imported-as-the-game-archive]] - and in both cases the run's log
+/// [[vitars-a-404-body-was-imported-as-the-game-archive]] - and in both cases the run's log
 /// had no line naming the file. A trace-level record is not a line in the log: nothing sets
 /// `vitars::io=trace` unless it is already suspected, which is the one state where it is not
 /// needed.
@@ -306,7 +306,7 @@ fn report_open_failed(path: &str, flags: u32, err: i32, ctx: &GuestCtx, st: &mut
     // >>> THE RATIONALE ONCE, THEN ONE SHORT LINE PER PATH. Written the other way round first,
     // and the first title it ran on printed five copies of a six-hundred-character paragraph -
     // which is how a diagnostic buries the findings it was added to surface
-    // [[vitaslop-a-diagnostic-can-bury-the-findings]]. The per-path line has to stay scannable,
+    // [[vitars-a-diagnostic-can-bury-the-findings]]. The per-path line has to stay scannable,
     // because reading it as a LIST is the whole point: the benign probes and the title's own
     // data look identical one line at a time.
     static WHY: std::sync::Once = std::sync::Once::new();

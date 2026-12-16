@@ -132,7 +132,7 @@ pub struct AudioState {
     /// >>> THE NGS MASTER BUSS HAS ONE DESTINATION, AND WRITING IT TO EVERY PORT MULTIPLIES IT.
     /// A title holds SEVERAL output ports open at once (one measured title opens six, some at
     /// full scale and some muted) and the sink SUMS them
-    /// [[vitaslop-audio-ports-are-mixed-not-appended]]. Substituting our mix on every port
+    /// [[vitars-audio-ports-are-mixed-not-appended]]. Substituting our mix on every port
     /// therefore submits N copies of the same audio: MEASURED at ~3.3 ports submitting per
     /// frame on that title, which is a mix roughly three times too hot - 5.8% of all samples
     /// squared off at full scale, heard on the device as static with the real sound
@@ -167,7 +167,7 @@ pub struct AudioState {
     /// > > > The sum then says the guest produced two seconds of sound per second of clock, which
     /// > > > reads exactly like the audio path running at double rate. MEASURED 2026-09-02 on one
     /// > > > title's intro movie: `1.98x over this window`, entirely from the second port.
-    /// > > > [[vitaslop-audio-ports-are-mixed-not-appended]]
+    /// > > > [[vitars-audio-ports-are-mixed-not-appended]]
     submitted: Vec<(i32, u64, u32)>,
 }
 
