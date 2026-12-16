@@ -1055,7 +1055,7 @@ pub(in crate::vita) fn photo_export_from_file(
         CaptureStart::Done(SCE_APPUTIL_ERROR_PARAMETER)
     } else {
         let name = ctx.read_cstr(path, 256);
-        match st.read_file(&name) {
+        match st.read_guest_file(&name) {
             Some(bytes) => photo_export_store(ctx, st, bytes, Ptr(ctx.arg(5)), ctx.arg(6)),
             None => CaptureStart::Done(SCE_APPUTIL_ERROR_PARAMETER),
         }
@@ -1112,7 +1112,7 @@ pub(in crate::vita) fn photo_export_is_available_from_file(
         0
     } else {
         let name = ctx.read_cstr(path.addr(), 256);
-        match st.read_file(&name) {
+        match st.read_guest_file(&name) {
             Some(bytes) => i32::from(is_exportable_image(&bytes)),
             None => 0,
         }
@@ -1387,7 +1387,7 @@ fn screenshot_set_overlay_inner(
     if name.is_empty() || name.len() >= 1024 {
         return SCE_SCREENSHOT_ERROR_INVALID_ARGUMENT;
     }
-    match st.read_file(&name) {
+    match st.read_guest_file(&name) {
         Some(bytes) if is_exportable_image(&bytes) => {
             st.screenshot_overlay = Some((name, bytes, x, y));
             0

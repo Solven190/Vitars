@@ -820,6 +820,44 @@ fn ordinary_open_and_stat_apply_overlays() {
 }
 
 #[test]
+fn guest_whole_file_reads_apply_overlays() {
+    // Services handed a guest path and reading the file whole (a font, a
+    // photo export, a screenshot overlay, a LiveArea replacement) see the
+    // copy SceIo would open; the raw internal read still names its file.
+    let mut st = state();
+    st.add_file("app0:data/file", b"dst".to_vec());
+    st.add_file("ux0:overlay/file", b"src-longer".to_vec());
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT,
+        "app0:data",
+        "ux0:overlay",
+    ))
+    .unwrap();
+    assert_eq!(
+        st.read_guest_file("app0:data/file").as_deref(),
+        Some(&b"src-longer"[..])
+    );
+    assert_eq!(st.read_file("app0:data/file").as_deref(), Some(&b"dst"[..]));
+    // A thread that disabled application overlays reads the original.
+    st.fios_overlay_set_disabled(true);
+    assert_eq!(
+        st.read_guest_file("app0:data/file").as_deref(),
+        Some(&b"dst"[..])
+    );
+    st.fios_overlay_set_disabled(false);
+    // An opaque overlay hides the original even when src holds nothing.
+    let mut st = state();
+    st.add_file("app0:data/file", b"dst".to_vec());
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_OPAQUE,
+        "app0:data",
+        "ux0:overlay",
+    ))
+    .unwrap();
+    assert_eq!(st.read_guest_file("app0:data/file"), None);
+}
+
+#[test]
 fn ordinary_mutating_ops_apply_overlays() {
     // The mutating half of the ordinary SceIo surface resolves through the
     // overlays too, so a title managing files under a remapped tree acts on

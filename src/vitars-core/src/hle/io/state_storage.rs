@@ -1126,10 +1126,24 @@ impl VitaState {
         r
     }
 
-    /// The whole contents of a guest file by path (for one-shot loads like a font
-    /// file), or `None` if it does not exist.
+    /// The whole contents of a file by its RAW path, or `None` if it does
+    /// not exist. Internal system data (trophy, LiveArea template, save
+    /// data, the photo library) reads through here so an overlay a title
+    /// registered over its prefix never redirects it; a service handed a
+    /// guest path reads through [`Self::read_guest_file`] instead.
     pub fn read_file(&self, path: &str) -> Option<Vec<u8>> {
         self.fs.read_all(path)
+    }
+
+    /// The whole contents of the file a GUEST path names, resolved through
+    /// the FIOS2 overlays for a read as [`Self::io_open`] resolves, or
+    /// `None` if the copy the guest sees does not exist. For one-shot
+    /// whole-file services (a user font, a photo export source, a
+    /// screenshot overlay, a LiveArea replacement source): the title
+    /// named the path, so it means the copy its own opens would reach.
+    pub fn read_guest_file(&self, path: &str) -> Option<Vec<u8>> {
+        let resolved = self.fios_resolve(path, 0, u8::MAX);
+        self.fs.read_all(&resolved)
     }
 
     /// The entries directly under `path`, for a host call that must DISCOVER a name

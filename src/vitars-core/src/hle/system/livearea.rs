@@ -195,7 +195,7 @@ pub(super) fn replace_all_sync(ctx: &mut GuestCtx, st: &mut VitaState, contents_
             Some(err) => err,
             None => {
                 let template = format!("{}/template.xml", path.trim_end_matches('/'));
-                if st.read_file(&template).is_none() {
+                if st.read_guest_file(&template).is_none() {
                     SCE_LIVEAREA_UTIL_ERROR_UNRESOLVED
                 } else {
                     0
@@ -238,7 +238,7 @@ pub(super) fn replace_all_for_title_sync(
             SCE_LIVEAREA_UTIL_ERROR_INVALID_ARGUMENT
         } else {
             let template = format!("{}/template.xml", path.trim_end_matches('/'));
-            if st.read_file(&template).is_none() {
+            if st.read_guest_file(&template).is_none() {
                 SCE_LIVEAREA_UTIL_ERROR_UNRESOLVED
             } else {
                 0

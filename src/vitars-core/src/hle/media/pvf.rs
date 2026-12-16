@@ -154,7 +154,7 @@ pub(super) fn open_user_file(
     error_code: Ptr,
 ) -> u32 {
     let path = super::iofilemgr::read_cstr(ctx, filename.addr());
-    let (font, err) = match st.read_file(&path) {
+    let (font, err) = match st.read_guest_file(&path) {
         Some(bytes) => match st.fonts.open_user_file(lib, &bytes) {
             Some(f) => (f, 0),
             // Lib unknown or the bytes are not a font we can parse.
