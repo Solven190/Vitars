@@ -9,6 +9,8 @@ What each top-level directory and each crate in `projects/` is for.
 - `projects/` — the Cargo workspace (18 crates, resolver 2). See below.
 - `.github/` — issue/PR templates and CI workflows.
 - `external/dynarmic/` — the Dynarmic CPU engine, a Git submodule (Solven190/Vitaks).
+- `docs/` — project documentation, including the phone-tested
+  compatibility list.
 - `README.md`, `LICENSE` — project readme and MIT license.
 
 ## Workspace crates (`projects/`)

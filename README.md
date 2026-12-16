@@ -67,11 +67,10 @@ because most of them need that game to investigate.
 
 #### Which games work?
 
-There is no compatibility list and there will not be one. Keeping it
-accurate is more work than the project itself, and it turns into a
-promise. [Games tried](#games-tried) is the handful that has been
-played: playable, still buggy, a record of what was done rather than
-a claim about what works.
+The [compatibility list](docs/compatibility.md) records games tested
+on a real phone and the furthest point each one reached. It is a
+record of what was observed, not a promise that a listed game is
+playable from start to finish.
 
 #### Why is it slow on my phone?
 
@@ -128,37 +127,6 @@ supply only their window, input, audio, and storage.
   of pressing at frame numbers. Run deterministically, a playbook
   records a tape that replays the run exactly; at real speed, it
   adapts to the timing it gets.
-
-<a name="games-tried"></a>
-<details>
-<summary><b>Games tried.</b> Not a compatibility list. Owned games that have been played, all US releases unless noted, all playable and all still buggy. Anything not listed was never tried.</summary>
-
-- Dead or Alive 5 Plus
-- Dead or Alive Xtreme 3: Venus (Asian release)
-- FIFA Soccer 13
-- Gravity Rush
-- Helldivers
-- Hot Shots Golf: World Invitational
-- Hustle Kings
-- Killzone: Mercenary
-- LIMBO
-- LittleBigPlanet
-- Madden NFL 13
-- MLB 12: The Show
-- Mortal Kombat
-- MotorStorm RC
-- OlliOlli
-- Persona 4 Golden
-- Resistance: Burning Skies
-- Ridge Racer
-- Tales from Space: Mutant Blobs Attack
-- Ultimate Marvel vs. Capcom 3
-- Uncharted: Golden Abyss
-- Virtua Tennis 4
-- WipEout 2048
-- Zen Pinball 2
-
-</details>
 
 ## Build
 
