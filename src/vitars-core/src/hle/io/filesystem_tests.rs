@@ -1301,6 +1301,103 @@ fn directory_listing_sees_composed_virtual_directories() {
     assert_eq!(names, ["Deep"]);
 }
 
+#[test]
+fn chstat_accepts_a_purely_virtual_directory() {
+    // Enumeration lists and opens the intermediate directory a
+    // descendant overlay introduces, so chstat must accept it too and
+    // record the override where a stat of the same name reads it.
+    let mut st = state();
+    st.add_file("app0:data/plain", b"dst".to_vec());
+    st.add_file("ux0:deep/file", b"src".to_vec());
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT,
+        "app0:data/Sub/Deep",
+        "ux0:deep",
+    ))
+    .unwrap();
+    assert_eq!(st.io_chstat("app0:data/Sub", mtime_override(2030)), 0);
+    assert_eq!(
+        st.io_stat_override("app0:data/Sub"),
+        Some(&mtime_override(2030))
+    );
+    // A size change is refused as it is for a real directory, and the
+    // recorded override survives the refused call.
+    let resize = FileStatOverride {
+        size: Some(3),
+        ..Default::default()
+    };
+    assert_eq!(st.io_chstat("app0:data/Sub", resize), SCE_ERROR_ERRNO_EISDIR);
+    assert_eq!(
+        st.io_stat_override("app0:data/Sub"),
+        Some(&mtime_override(2030))
+    );
+
+    // Composed through an opaque ancestor, the override lands on the
+    // resolved spelling the parent listing's entry reports.
+    let mut st = state();
+    st.add_file("ux0:deep/file", b"src".to_vec());
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_OPAQUE,
+        "app0:data",
+        "ux0:overlay",
+    ))
+    .unwrap();
+    let mut rec = overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT,
+        "ux0:overlay/Sub/Deep",
+        "ux0:deep",
+    );
+    rec.order = 1;
+    st.fios_overlay_add(rec).unwrap();
+    let entries = listing(&mut st, "app0:data");
+    assert_eq!(entries[0].path, "ux0:overlay/Sub");
+    assert_eq!(st.io_chstat("app0:data/Sub", mtime_override(2031)), 0);
+    assert_eq!(
+        st.io_stat_override(&entries[0].path),
+        Some(&mtime_override(2031))
+    );
+
+    // A descendant overlay whose src is absent introduces nothing.
+    let mut st = state();
+    st.add_file("app0:data/plain", b"dst".to_vec());
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT,
+        "app0:data/Sub/Deep",
+        "ux0:absent",
+    ))
+    .unwrap();
+    assert_eq!(
+        st.io_chstat("app0:data/Sub", mtime_override(2030)),
+        SCE_ERROR_ERRNO_ENOENT
+    );
+
+    // An opaque ancestor registered first hides the descendant, and
+    // chstat agrees with the listing that refuses to open.
+    let mut st = state();
+    st.add_file("app0:data/plain", b"dst".to_vec());
+    st.add_file("ux0:deep/file", b"src".to_vec());
+    st.fios_overlay_add(overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_OPAQUE,
+        "app0:data",
+        "ux0:empty",
+    ))
+    .unwrap();
+    let mut rec = overlay_rec(
+        SCE_FIOS_OVERLAY_TYPE_TRANSLUCENT,
+        "app0:data/Sub/Deep",
+        "ux0:deep",
+    );
+    rec.order = 1;
+    st.fios_overlay_add(rec).unwrap();
+    assert_eq!(
+        st.io_chstat("app0:data/Sub", mtime_override(2030)),
+        SCE_ERROR_ERRNO_ENOENT
+    );
+    assert_eq!(
+        st.io_chstat("app0:data", mtime_override(2030)),
+        SCE_ERROR_ERRNO_ENOENT
+    );
+}
 
 #[test]
 fn directory_listing_keeps_layer_spellings_a_later_overlay_matches() {

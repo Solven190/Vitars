@@ -629,6 +629,17 @@ impl VitaState {
         self.fios_overlays.set_disabled_for(self.current, disabled)
     }
 
+    /// The lowest overlay order that applies for the calling thread: a
+    /// thread that disabled application overlays keeps the privileged
+    /// orders, so its supplied minimum is replaced with 0x80.
+    fn effective_min_order(&self, min_order: u8) -> u8 {
+        if self.fios_overlay_disabled() {
+            0x80
+        } else {
+            min_order
+        }
+    }
+
     /// Resolve `path` through the registered overlays whose `order` is in
     /// `[min_order, max_order]` for a READ, returning the path the filesystem
     /// should actually see. See [`Self::fios_resolve_with_intent`].
@@ -676,11 +687,7 @@ impl VitaState {
         intent: FiosResolveIntent,
     ) -> String {
         let mut cur = normalize_overlay_path(path);
-        let min_order = if self.fios_overlay_disabled() {
-            0x80
-        } else {
-            min_order
-        };
+        let min_order = self.effective_min_order(min_order);
         for o in self.fios_overlays.in_orders(min_order, max_order) {
             let Some(rest) = strip_path_prefix(&cur, &o.dst) else {
                 continue;
@@ -814,17 +821,36 @@ impl VitaState {
     /// int sceIoChstat: apply the selected status fields to a path.
     ///
     /// Read-resolved, so the override is recorded on the copy a later
-    /// `sceIoGetstat` stats and reads it back from.
+    /// `sceIoGetstat` stats and reads it back from. A directory that
+    /// exists only through the overlay merge records its override on
+    /// the resolved spelling, as enumeration reports it.
     pub fn io_chstat(&mut self, path: &str, over: FileStatOverride) -> i32 {
         let resolved = self.fios_resolve(path, 0, u8::MAX);
-        self.io_chstat_resolved(&resolved, over)
+        if self.fs.size_of(&resolved).is_none()
+            && !self.io_is_dir(&resolved)
+            && let Some(virtual_dir) = self.io_virtual_dir(path)
+        {
+            return self.fs.chstat_virtual_dir(&virtual_dir, over);
+        }
+        self.fs.chstat(&resolved, over)
     }
 
-    /// Chstat an already-resolved (or deliberately raw) path: the body
-    /// of [`Self::io_chstat`] under the overlay resolution, for the
-    /// FIOS2 directory handle whose path was resolved when it opened.
-    pub(crate) fn io_chstat_resolved(&mut self, path: &str, over: FileStatOverride) -> i32 {
-        self.fs.chstat(path, over)
+    /// Chstat the directory a live directory descriptor names: the
+    /// FIOS2 directory handle's form. The handle's path was resolved
+    /// when it opened, and a purely virtual directory records its
+    /// override on that path, as its stat already answers for it.
+    /// `None` when `fd` names no live directory descriptor.
+    pub(crate) fn io_chstat_dir(&mut self, fd: i32, over: FileStatOverride) -> Option<i32> {
+        let (path, virtual_dir) = self
+            .fs
+            .open_dirs
+            .get(&fd)
+            .map(|d| (d.path.clone(), d.virtual_dir))?;
+        Some(if virtual_dir {
+            self.fs.chstat_virtual_dir(&path, over)
+        } else {
+            self.fs.chstat(&path, over)
+        })
     }
 
     pub fn io_chstat_fd(&mut self, fd: i32, over: FileStatOverride) -> i32 {
@@ -841,6 +867,23 @@ impl VitaState {
         // The explicit app0 root is a directory; a bare empty path is not.
         path.trim_end_matches('/').eq_ignore_ascii_case("app0:")
             || self.fs.is_dir(&vfs_key(path))
+    }
+
+    /// The resolved spelling of `path` when it names a directory that
+    /// exists only through the FIOS2 overlay merge: enumeration lists
+    /// and opens it, but no physical copy sits at the resolved path.
+    /// `None` for a physical file or directory and for a name the
+    /// merge does not show. Settled by the enumeration model itself,
+    /// so stat and chstat agree with the listing by construction.
+    pub(crate) fn io_virtual_dir(&self, path: &str) -> Option<String> {
+        let resolved = self.fios_resolve(path, 0, u8::MAX);
+        if self.fs.size_of(&resolved).is_some() || self.io_is_dir(&resolved) {
+            return None;
+        }
+        match self.merged_listing(path, 0, u8::MAX) {
+            Some((_, resolved_dir, true)) => Some(resolved_dir),
+            _ => None,
+        }
     }
 
     /// Whether `fd` is a live DIRECTORY descriptor.
@@ -909,20 +952,43 @@ impl VitaState {
     }
 
     fn dopen_merged(&mut self, path: &str, min_order: u8, max_order: u8) -> i32 {
-        // The same effective range `fios_resolve_with_intent` walks: a
-        // thread that disabled application overlays keeps privileged ones.
-        let min_order = if self.fios_overlay_disabled() {
-            0x80
-        } else {
-            min_order
-        };
+        let effective_min = self.effective_min_order(min_order);
+        if self
+            .fios_overlays
+            .in_orders(effective_min, max_order)
+            .next()
+            .is_none()
+        {
+            return self.fs.dopen(path);
+        }
+        match self.merged_listing(path, min_order, max_order) {
+            Some((entries, resolved_dir, virtual_dir)) => {
+                self.fs.dopen_entries(entries, &resolved_dir, virtual_dir)
+            }
+            None => super::files::SCE_ERROR_ERRNO_ENOENT,
+        }
+    }
+
+    /// The merged listing of `path` through the overlays in
+    /// `[min_order, max_order]`: its entries, the resolved directory
+    /// they hang from, and whether that directory exists only through
+    /// the merge. `None` when the winning copy is a file or nothing
+    /// exists at all. The one enumeration model: opening, stat and
+    /// chstat all settle a name through here.
+    fn merged_listing(
+        &self,
+        path: &str,
+        min_order: u8,
+        max_order: u8,
+    ) -> Option<(Vec<DirEntry>, String, bool)> {
+        let min_order = self.effective_min_order(min_order);
         let overlays: Vec<FiosOverlay> = self
             .fios_overlays
             .in_orders(min_order, max_order)
             .cloned()
             .collect();
         if overlays.is_empty() {
-            return self.fs.dopen(path);
+            return None;
         }
         // Every physical directory a child resolve could land in, by
         // branching each tree through the overlays in application order:
@@ -1075,9 +1141,9 @@ impl VitaState {
         if (!dir_is_dir && self.fs.size_of(&resolved_dir).is_some())
             || (entries.is_empty() && !dir_is_dir)
         {
-            return super::files::SCE_ERROR_ERRNO_ENOENT;
+            return None;
         }
-        self.fs.dopen_entries(entries, &resolved_dir)
+        Some((entries, resolved_dir, !dir_is_dir))
     }
 
     /// sceIoDread: the next entry of an open directory. `None` = bad descriptor,

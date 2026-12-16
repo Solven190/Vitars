@@ -490,9 +490,15 @@ pub(super) fn io_getstat(ctx: &mut GuestCtx, st: &mut VitaState, file: Ptr, stat
         }
         // Not a file - but a DIRECTORY still stats, and a title checking whether its
         // save directory exists asks exactly this way. Reporting ENOENT for a real
-        // directory sends it down the "create everything" path every boot.
+        // directory sends it down the "create everything" path every boot. A
+        // directory that exists only through the overlay merge stats the
+        // same way, on its resolved spelling, as enumeration shows it.
         None if st.io_is_dir(&path) => {
             write_dir_stat(ctx, st, stat.addr(), &path);
+            0
+        }
+        None if let Some(virtual_dir) = st.io_virtual_dir(&raw) => {
+            write_dir_stat(ctx, st, stat.addr(), &virtual_dir);
             0
         }
         None => {
@@ -1277,6 +1283,57 @@ mod tests {
         with_ctx(&mut regs, &mut mem, |ctx| io_getstat(ctx, &mut st));
         assert_eq!(regs[0], 0);
         assert_eq!(&mem[300..304], &STAT_MODE_DIR.to_le_bytes());
+    }
+
+    #[test]
+    fn getstat_stats_a_purely_virtual_directory() {
+        // The intermediate directory a descendant overlay introduces
+        // lists and opens, so getstat reports it as a directory and
+        // reads back a chstat override recorded for it, instead of
+        // answering ENOENT for a name enumeration just showed.
+        let mut st = state();
+        st.add_file("app0:data/plain", b"dst".to_vec());
+        st.add_file("ux0:deep/file", b"src".to_vec());
+        st.fios_overlay_add(crate::host_calls::FiosOverlay {
+            id: 0,
+            kind: 1,
+            order: 0,
+            pid: 0,
+            dst: "app0:data/Sub/Deep".into(),
+            src: "ux0:deep".into(),
+        })
+        .unwrap();
+        let mut mem = vec![0xAAu8; 4096];
+        mem[200..214].copy_from_slice(b"app0:data/Sub\0");
+        mem[214..232].copy_from_slice(b"app0:data/Missing\0");
+        let getstat = |st: &mut VitaState, mem: &mut [u8], path: u32, out: u32| {
+            let mut regs = [0u32; 16];
+            regs[0] = path;
+            regs[1] = out;
+            with_ctx(&mut regs, mem, |ctx| io_getstat(ctx, st));
+            regs[0] as i32
+        };
+        assert_eq!(getstat(&mut st, &mut mem, 200, 100), 0);
+        assert_eq!(&mem[100..104], &STAT_MODE_DIR.to_le_bytes());
+        assert_eq!(&mem[104..108], &STAT_ATTR_DIR.to_le_bytes());
+        assert_eq!(&mem[108..116], &0u64.to_le_bytes());
+        assert!(mem[148..164].iter().all(|&b| b == 0), "no mtime yet");
+        // A name enumeration does not show still stats ENOENT.
+        assert_eq!(getstat(&mut st, &mut mem, 214, 300), ENOENT);
+        // Chstat through the ordinary path, read back by getstat.
+        let mut raw = [0u8; 16];
+        raw[0..2].copy_from_slice(&2030u16.to_le_bytes());
+        raw[2..4].copy_from_slice(&1u16.to_le_bytes());
+        raw[4..6].copy_from_slice(&1u16.to_le_bytes());
+        let over = FileStatOverride {
+            mode: None,
+            attr: None,
+            times: [None, None, Some(raw)],
+            size: None,
+        };
+        assert_eq!(st.io_chstat("app0:data/Sub", over), 0);
+        assert_eq!(getstat(&mut st, &mut mem, 200, 100), 0);
+        assert_eq!(&mem[148..150], &2030u16.to_le_bytes());
     }
 
     #[test]

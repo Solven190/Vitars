@@ -855,7 +855,9 @@ pub(super) fn dh_stat_sync(ctx: &mut GuestCtx, st: &mut VitaState, dh: i32, out_
 ///
 /// Change the status of the directory a handle is open on. The handle names a
 /// directory descriptor, and this filesystem records status overrides by PATH, so
-/// the descriptor's path is what the change is applied to.
+/// the descriptor's path is what the change is applied to - including a
+/// directory that exists only through the overlay merge, whose stat
+/// this handle already answers.
 #[hostcall]
 pub(super) fn dh_chstat_sync(
     ctx: &mut GuestCtx,
@@ -867,11 +869,11 @@ pub(super) fn dh_chstat_sync(
     match st.io_dir_path(dh) {
         None => EBADF,
         Some(_) if new_stat.is_null() => EINVAL,
-        Some(path) => {
+        Some(_) => {
             let over = super::iofilemgr::read_stat_override(ctx, new_stat.addr(), cbit as i32);
             // The handle's path is the directory copy resolution picked
             // when it opened; resolving again could land elsewhere.
-            st.io_chstat_resolved(&path, over)
+            st.io_chstat_dir(dh, over).unwrap_or(EBADF)
         }
     }
 }
@@ -1033,6 +1035,94 @@ mod tests {
         regs[1] = 300;
         with_ctx(&mut regs, &mut mem, |ctx| dh_read_sync(ctx, &mut st));
         assert_eq!(regs[0], 1);
+    }
+
+    #[test]
+    fn dh_stat_and_chstat_agree_on_a_purely_virtual_directory() {
+        // A directory that exists only through a descendant overlay
+        // opens as a DH and stats as a bare directory; chstat on the
+        // handle must record on that same directory instead of
+        // answering ENOENT, and the next DH stat reads it back.
+        let mut st = state();
+        st.add_file("ux0:deep/file", b"src".to_vec());
+        st.fios_overlay_add(FiosOverlay {
+            id: 0,
+            kind: 0,
+            order: 0,
+            pid: 0,
+            dst: "app0:data".into(),
+            src: "ux0:overlay".into(),
+        })
+        .unwrap();
+        st.fios_overlay_add(FiosOverlay {
+            id: 0,
+            kind: 1,
+            order: 1,
+            pid: 0,
+            dst: "ux0:overlay/Sub/Deep".into(),
+            src: "ux0:deep".into(),
+        })
+        .unwrap();
+        let mut mem = vec![0u8; 8192];
+        mem[100..114].copy_from_slice(b"app0:data/Sub\0");
+        let mut regs = [0u32; 16];
+        regs[0] = 200;
+        regs[1] = 100;
+        with_ctx(&mut regs, &mut mem, |ctx| dh_open_sync(ctx, &mut st));
+        assert_eq!(regs[0], 0);
+        let dh = u32::from_le_bytes(mem[200..204].try_into().unwrap()) as i32;
+        assert!(dh >= 3);
+        // DH stat: a directory, no mtime recorded yet.
+        let mut regs = [0u32; 16];
+        regs[0] = dh as u32;
+        regs[1] = 300;
+        with_ctx(&mut regs, &mut mem, |ctx| dh_stat_sync(ctx, &mut st));
+        assert_eq!(regs[0], 0);
+        assert_eq!(
+            u32::from_le_bytes(mem[300..304].try_into().unwrap()) & 0o170000,
+            0o10000,
+            "directory mode"
+        );
+        assert!(mem[348..364].iter().all(|&b| b == 0), "no mtime yet");
+        // DH chstat sets the mtime (SCE_CST_MT) on the virtual directory.
+        mem[500 + 48..500 + 50].copy_from_slice(&2030u16.to_le_bytes());
+        mem[500 + 50..500 + 52].copy_from_slice(&1u16.to_le_bytes());
+        mem[500 + 52..500 + 54].copy_from_slice(&1u16.to_le_bytes());
+        let mut regs = [0u32; 16];
+        regs[0] = dh as u32;
+        regs[1] = 500;
+        regs[2] = 0x20;
+        with_ctx(&mut regs, &mut mem, |ctx| dh_chstat_sync(ctx, &mut st));
+        assert_eq!(regs[0], 0);
+        // The override is recorded on the resolved spelling, where an
+        // ordinary stat of the guest name reads it.
+        let over = st.io_stat_override("ux0:overlay/Sub").expect("override");
+        assert_eq!(&over.times[2].unwrap()[0..2], &2030u16.to_le_bytes());
+        // DH stat now reports the recorded mtime.
+        let mut regs = [0u32; 16];
+        regs[0] = dh as u32;
+        regs[1] = 300;
+        with_ctx(&mut regs, &mut mem, |ctx| dh_stat_sync(ctx, &mut st));
+        assert_eq!(regs[0], 0);
+        assert_eq!(&mem[348..350], &2030u16.to_le_bytes());
+        // A size change is refused as for a real directory.
+        let mut regs = [0u32; 16];
+        regs[0] = dh as u32;
+        regs[1] = 500;
+        regs[2] = 0x04;
+        with_ctx(&mut regs, &mut mem, |ctx| dh_chstat_sync(ctx, &mut st));
+        assert_eq!(regs[0] as i32, 0x8001_0015u32 as i32, "EISDIR");
+        // Bad handle and null stat keep their errnos.
+        let mut regs = [0u32; 16];
+        regs[0] = 999;
+        regs[1] = 500;
+        regs[2] = 0x20;
+        with_ctx(&mut regs, &mut mem, |ctx| dh_chstat_sync(ctx, &mut st));
+        assert_eq!(regs[0] as i32, EBADF);
+        let mut regs = [0u32; 16];
+        regs[0] = dh as u32;
+        with_ctx(&mut regs, &mut mem, |ctx| dh_chstat_sync(ctx, &mut st));
+        assert_eq!(regs[0] as i32, EINVAL);
     }
 
     #[test]

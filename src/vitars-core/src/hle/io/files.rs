@@ -383,6 +383,13 @@ pub(super) struct OpenDir {
     /// changes the status of the directory a HANDLE names - and status is recorded
     /// per path here.
     pub(super) path: String,
+    /// The directory exists only through the FIOS2 overlay merge (a
+    /// descendant overlay introduces it; nothing physical sits at
+    /// `path`). The open proved it exists in the guest namespace, so
+    /// a handle chstat records its override without demanding a
+    /// physical directory, exactly as a handle stat already answers
+    /// for it.
+    pub(super) virtual_dir: bool,
 }
 
 // Vita open flags (SCE_O_*), from the MIT vita-headers.
@@ -1001,13 +1008,19 @@ impl FileTable {
         if children.is_empty() && !self.dirs.contains(key.trim_end_matches('/')) {
             return SCE_ERROR_ERRNO_ENOENT;
         }
-        self.dopen_entries(children, path)
+        self.dopen_entries(children, path, false)
     }
 
     /// Snapshot a merged listing as a directory descriptor. `path` is the
     /// resolved directory the handle names for stat/chstat; the entries may
     /// come from several overlay trees (see `VitaState::io_dopen_range`).
-    pub(super) fn dopen_entries(&mut self, entries: Vec<DirEntry>, path: &str) -> i32 {
+    /// `virtual_dir` marks a directory the merge alone makes exist.
+    pub(super) fn dopen_entries(
+        &mut self,
+        entries: Vec<DirEntry>,
+        path: &str,
+        virtual_dir: bool,
+    ) -> i32 {
         let fd = self.next_fd;
         self.next_fd += 1;
         self.open_dirs.insert(
@@ -1016,6 +1029,7 @@ impl FileTable {
                 entries,
                 cursor: 0,
                 path: vfs_key(path).trim_end_matches('/').to_string(),
+                virtual_dir,
             },
         );
         fd
@@ -1393,8 +1407,21 @@ impl FileTable {
     /// them back - a chstat whose effect is invisible is worse than an error, because
     /// the title believes the change took.
     pub(super) fn chstat(&mut self, path: &str, over: FileStatOverride) -> i32 {
+        self.chstat_inner(path, over, false)
+    }
+
+    /// `chstat` on a directory that exists only through the FIOS2
+    /// overlay merge: existence was proven by the enumeration model,
+    /// so only the override is recorded, at the resolved `path` a
+    /// stat of the guest name reads. A size change is refused as it
+    /// is for a physical directory.
+    pub(super) fn chstat_virtual_dir(&mut self, path: &str, over: FileStatOverride) -> i32 {
+        self.chstat_inner(path, over, true)
+    }
+
+    fn chstat_inner(&mut self, path: &str, over: FileStatOverride, virtual_dir: bool) -> i32 {
         let key = vfs_key(path);
-        if !self.has(&key) && !self.is_dir(&key) {
+        if !virtual_dir && !self.has(&key) && !self.is_dir(&key) {
             return SCE_ERROR_ERRNO_ENOENT;
         }
         if let Some(size) = over.size {
@@ -1403,7 +1430,7 @@ impl FileTable {
             // never faults it in whole. Growing materializes resident bytes in
             // this VFS, so it is capped and fallible rather than a host
             // allocation of guest-chosen size.
-            if self.is_dir(&key) {
+            if virtual_dir || self.is_dir(&key) {
                 return SCE_ERROR_ERRNO_EISDIR;
             }
             let Ok(size) = usize::try_from(size) else {
