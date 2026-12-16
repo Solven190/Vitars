@@ -28,7 +28,7 @@ and rendering stack. The CPU engine is Dynarmic only.
   is the judging path for titles the software renderer cannot draw - a screenshot
   from a different pass than the game shows is worse than no screenshot.
 - Runtime `tracing` diagnostics surface through `RUST_LOG` (e.g.
-  `vitars::io=trace`); see `knobs.md` for the env knobs.
+  `vitars::io=trace`); see `../../docs/knobs.md` for the env knobs.
 
 ## The shell
 

@@ -4,7 +4,7 @@
 //!
 //! Two instruments already check the shader path, and neither can say what a program MEANS:
 //!
-//! * The corpus tests (`tests/corpus.rs`) ask whether a captured blob parses, links, and
+//! * The corpus tests (`tests/corpus/`) ask whether a captured blob parses, links, and
 //!   compiles under naga and Tint. Every graphics defect this project has chased was a module
 //!   that did all four perfectly and computed the wrong number.
 //! * The corpus DIFFERENTIAL (`tests/execcases.rs`) writes the emitted module and the

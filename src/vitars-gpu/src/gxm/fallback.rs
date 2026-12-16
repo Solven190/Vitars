@@ -13,7 +13,7 @@ use super::*;
 ///
 /// So the refusal carries the blobs with it, base64 in the panic text, which reaches the
 /// browser's diagnostics panel - the thing a user can already copy in one tap. Pasting that
-/// back reconstitutes the exact pair offline, where `tests/corpus.rs` answers in a second
+/// back reconstitutes the exact pair offline, where `tests/corpus/` answers in a second
 /// what a device answers in an evening.
 ///
 /// Only on the FATAL path (`allow_fixed_function` off) and only for the first pair, because

@@ -2,4 +2,4 @@ blank_issues_enabled: false
 contact_links:
   - name: Read the FAQ first
     url: https://github.com/Solven190/Vitars#faq
-    about: What this project will and will not do, and why there is no compatibility list.
+    about: What this project will and will not do. The compatibility list is in docs/compatibility.md.

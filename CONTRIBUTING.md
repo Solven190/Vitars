@@ -37,8 +37,9 @@ not as a narration of the code.
   retained compatibility behaviour as retired and say why it remains.
 - Do not add a TODO without an owner or a linked issue. Prefer a precise
   statement of the current limit.
-- Every `unsafe` block and FFI boundary carries a `// SAFETY:` note naming
-  the invariant the caller or implementation upholds.
+- New or changed `unsafe` blocks and FFI boundaries carry a `// SAFETY:` note
+  naming the invariant the caller or implementation upholds. Adding one to
+  untouched legacy code is welcome, but not required in an unrelated change.
 - Public seams document their purpose and boundaries at the crate root.
   Document public items where a caller needs a contract, not merely a name.
 

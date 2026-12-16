@@ -43,7 +43,7 @@ because the native crate always compiles this backend: Android,
 desktop, the playbook tools, the conformance harness, and this
 crate's `dynarmic-link` tests.
 
-## Building the experiment
+## Building
 
 ```sh
 git submodule update --init third_party/dynarmic
@@ -93,12 +93,10 @@ biscuit and Catch2 are not linked into the arm64 build. Vita3K and
 VitaSharp are reference only; no code is copied from either (both
 are GPL, Vitars is MIT).
 
-## Gates before merging to main
+## Status
 
-Conformance vectors and the runtime service suite pass on host;
-startup/memory/FPS measurement and phone confirmation remain before
-any merge to main.
-FPSCR in Dynarmic is approximate and weaker than Vitars' tested
+Dynarmic is the only engine on main, phone-verified on retail
+titles. FPSCR in Dynarmic is approximate and weaker than Vitars' tested
 model in places; every divergence must be listed, none silent.
 
 ## Known residuals
@@ -158,8 +156,6 @@ model in places; every divergence must be listed, none silent.
 - Android arm64 CI build and APK notice packaging are wired with
   CI gates (symbol, `DT_NEEDED`, `LOAD` alignment, notices
   asset); SELinux/RWX code cache behaviour, 16 KiB page devices,
-  startup/memory/FPS and phone gates remain unmeasured until a
-  device run. The Vitaks pin carries three local fork commits
-  (unprivileged load/store forms; fault checks, FPSCR reload, NEON
-  gaps, no host aborts); they must exist in Solven190/Vitaks before
-  this branch is pushed.
+  startup/memory/FPS on device remain the performance stage's
+  measurements. The Vitaks pin carries the local fork fixes
+  enumerated in the root README, all in Solven190/Vitaks.

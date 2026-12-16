@@ -47,8 +47,8 @@ body:
     attributes:
       label: Diagnostics report
       description: >
-        Both front ends can produce one. On Android, use the diagnostics option in the
-        in-game menu. On the desktop, use the Diagnostics screen or the in-game menu.
+        Both front ends can produce one. On Android, use the Diagnostics screen in
+        the library. On the desktop, use the Diagnostics screen or the in-game menu.
         Paste it here.
       render: text
     validations:
