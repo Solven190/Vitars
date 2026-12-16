@@ -17,8 +17,10 @@ point here.
   software rasterizer.
 - `hle/` - Vita service handlers grouped by function: `hle/gxm/`, `hle/io/`,
   `hle/input/`, `hle/media/`, `hle/net/`, `hle/system/`.
-- `vita/mod.rs` - the NID dispatch table; `nid/` - NID constants by library.
-- `host_calls.rs` - the host-call ABI and `VitaState` definition.
+- `hle/dispatch.rs` - the NID dispatch table; `nid/` - NID constants by library.
+- `host/host_calls.rs` - the host-call ABI and `VitaState` definition.
+- `audio/`, `font/`, `media/`, `capture/` - audio output, font rendering,
+  media parsing, and capture/observability.
 
 ## Host-call ABI
 

@@ -2,19 +2,23 @@
 /// `(module, function)`, found by reading the handlers' own source. A textual scan rather
 /// than a list, because the list is the thing under test.
 fn float_handlers() -> Vec<(String, String)> {
-    // Handler files are the ones vita/mod.rs declares, wherever they live
-    // across the core's functional folders, plus the split SceGxm handlers
-    // and the system services.
+    // Handler files are the ones hle/dispatch.rs declares, wherever they
+    // live across the core's functional folders, plus the split SceGxm
+    // handlers and the system services.
     let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let dispatch = std::fs::read_to_string(src_dir.join("vita/mod.rs")).expect("read vita/mod.rs");
+    let dispatch =
+        std::fs::read_to_string(src_dir.join("hle/dispatch.rs")).expect("read hle/dispatch.rs");
     let mut paths = Vec::new();
     for line in dispatch.lines() {
         if let Some(rel) = line
             .trim()
-            .strip_prefix("#[path = \"../")
+            .strip_prefix("#[path = \"")
             .and_then(|rest| rest.strip_suffix("\"]"))
         {
-            paths.push(src_dir.join(rel));
+            if rel.starts_with("tests/") {
+                continue;
+            }
+            paths.push(src_dir.join("hle").join(rel));
         }
     }
     for extra in ["hle/gxm/handlers", "hle/system/services"] {
@@ -83,7 +87,7 @@ fn arms_calling(dispatch: &str, _module: &str, function: &str) -> Vec<String> {
 /// handler a narrow-marshalling frontend (the browser) calls with 0.0 for every float.
 #[test]
 fn every_float_handler_is_listed() {
-    let dispatch = include_str!("../mod.rs");
+    let dispatch = include_str!("../dispatch.rs");
     let list_at = dispatch
         .find("pub fn float_abi(")
         .expect("float_abi is in this file");

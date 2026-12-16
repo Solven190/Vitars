@@ -32,42 +32,60 @@ pub struct RuntimeStats {
     pub busy_us: u64,
 }
 
-#[path = "hle/media/audio.rs"]
 pub mod audio;
+#[path = "gpu/bcenc.rs"]
 pub mod bcenc;
+#[path = "capture/capsule.rs"]
 pub mod capsule;
+#[path = "capture/capture.rs"]
 pub mod capture;
+#[path = "gpu/etcenc.rs"]
 pub mod etcenc;
+#[path = "kernel/fault.rs"]
 pub mod fault;
 /// The shared fast hasher, re-exported so this crate's own modules can say `crate::fasthash`.
 /// It lives in `vitars-platform` because the renderer's per-draw maps want it just as much as
 /// the capture's do.
 pub use vitars_platform::fasthash;
+#[path = "hle/call_table.rs"]
 pub mod call_table;
-#[path = "hle/media/font/mod.rs"]
 pub mod font;
+#[path = "hle/io/gamedata.rs"]
 pub mod gamedata;
 #[path = "memory/guest_read.rs"]
 pub mod guest_read;
+#[path = "host/host_calls.rs"]
 pub mod host_calls;
+#[path = "host/knobs.rs"]
 pub mod knobs;
+#[path = "kernel/link.rs"]
 pub mod link;
-#[path = "hle/media/mp4.rs"]
+#[path = "media/mp4.rs"]
 pub mod mp4;
 #[path = "memory/mspace.rs"]
 pub mod mspace;
 pub mod nid;
+#[path = "capture/observer.rs"]
 pub mod observer;
+#[path = "capture/perf.rs"]
 pub mod perf;
+#[path = "hle/io/psarc.rs"]
 pub mod psarc;
+#[path = "gpu/pvrtc.rs"]
 pub mod pvrtc;
 #[path = "gpu/software_rasterizer/mod.rs"]
 pub mod software_rasterizer;
+#[path = "gpu/rtt_writeback.rs"]
 pub mod rtt_writeback;
+#[path = "kernel/sched.rs"]
 pub mod sched;
+#[path = "capture/timeline.rs"]
 pub mod timeline;
+#[path = "hle/system/trophy.rs"]
 pub mod trophy;
+#[path = "hle/dispatch.rs"]
 pub mod vita;
+#[path = "host/world.rs"]
 pub mod world;
 
 pub use audio::{AudioFormat, AudioSink, NullSink};

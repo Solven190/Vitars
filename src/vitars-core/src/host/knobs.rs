@@ -25,7 +25,7 @@
 
 /// The generated knob index, embedded so any binary can print it (`--list-knobs`)
 /// without needing the repository on disk.
-pub const INDEX: &str = include_str!("../../../docs/knobs.md");
+pub const INDEX: &str = include_str!("../../../../docs/knobs.md");
 
 // The override table itself lives in `vitars-platform`, the crate BELOW this one:
 // the renderer reads `VITARS_GXP_LIVE` from there, and it cannot reach a table owned
