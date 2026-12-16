@@ -27,11 +27,9 @@ fn a_host_handler_only_reads_registers_the_call_marshals() {
             .replace('\\', "/");
         // The scheduler owns the window and names it; the engine and the
         // native engine hold whole register FILES of their own, which are not this.
-        // `host_calls.rs` is split across `host_calls/`, and every file of it is a host handler.
-        if !rel.starts_with("src/vitars-core/src/vita/")
-            && !rel.ends_with("src/vitars-core/src/host_calls.rs")
-            && !rel.starts_with("src/vitars-core/src/host_calls/")
-        {
+        // Handlers and host state live across the core's functional folders
+        // (kernel, memory, gxm, gpu, io, input, media, host, net, system, vita).
+        if !rel.starts_with("src/vitars-core/src/") {
             continue;
         }
         scanned += 1;

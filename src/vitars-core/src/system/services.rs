@@ -17,17 +17,31 @@ use crate::SvcOutcome;
 use crate::host_calls::{GuestCall, GuestCtx, Ptr, VitaState};
 use crate::hostcall;
 
+#[path = "services/app_util.rs"]
 pub mod app_util;
+#[path = "services/sysmodule.rs"]
 pub mod sysmodule;
+#[path = "services/netctl.rs"]
 pub mod netctl;
+#[path = "services/np.rs"]
 pub mod np;
+#[path = "services/common_dialog.rs"]
 pub mod common_dialog;
+#[path = "services/rtc.rs"]
 pub mod rtc;
+#[path = "services/motion.rs"]
 pub mod motion;
+#[path = "services/power.rs"]
 pub mod power;
+#[path = "services/shared_fb.rs"]
 pub mod shared_fb;
+#[path = "services/appmgr.rs"]
 pub mod appmgr;
+#[path = "services/coredump.rs"]
 pub mod coredump;
+#[path = "services/trophy.rs"]
 pub mod trophy;
+#[path = "services/json.rs"]
 pub mod json;
+#[path = "services/common.rs"]
 pub mod common;

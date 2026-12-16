@@ -1570,36 +1570,67 @@ pub fn timed_out_waits() -> (Vec<String>, u64) {
 
 // The rest of the host lives in `host/`, one concern per file. Every child starts with
 // `use super::*;`, so they are declared below the two macros above, which are textual.
+#[path = "memory/arena.rs"]
 mod arena;
+#[path = "kernel/callbacks.rs"]
 mod callbacks;
+#[path = "gxm/color_surfaces.rs"]
 mod color_surfaces;
+#[path = "gxm/display.rs"]
 mod display;
+#[path = "host/env.rs"]
 mod env;
+#[path = "kernel/fibers.rs"]
 mod fibers;
+#[path = "io/files.rs"]
 mod files;
+#[path = "io/fios_overlays.rs"]
 mod fios_overlays;
+#[path = "host/guest_calls.rs"]
 mod guest_calls;
+#[path = "kernel/kcallbacks.rs"]
 mod kcallbacks;
+#[path = "memory/memory.rs"]
 mod memory;
+#[path = "net/net.rs"]
 mod net;
+#[path = "gxm/precompile.rs"]
 mod precompile;
+#[path = "host/precomputed_records.rs"]
 mod precomputed_records;
+#[path = "gxm/program_memos.rs"]
 mod program_memos;
+#[path = "gxm/program_refs.rs"]
 mod program_refs;
+#[path = "host/reflect.rs"]
 mod reflect;
+#[path = "host/resolve.rs"]
 mod resolve;
+#[path = "gxm/shader_patcher.rs"]
 mod shader_patcher;
+#[path = "host/snapshot_cache.rs"]
 mod snapshot_cache;
+#[path = "host/snapshots.rs"]
 mod snapshots;
+#[path = "host/storage_clock.rs"]
 mod storage_clock;
+#[path = "kernel/sync.rs"]
 mod sync;
+#[path = "gpu/texture_decode.rs"]
 mod texture_decode;
+#[path = "gpu/texture_registry.rs"]
 mod texture_registry;
+#[path = "kernel/thread_events.rs"]
 mod thread_events;
+#[path = "kernel/timers.rs"]
 mod timers;
+#[path = "kernel/tls.rs"]
 mod tls;
+#[path = "gxm/vertex_layout.rs"]
 mod vertex_layout;
+#[path = "host/visibility.rs"]
 mod visibility;
+#[path = "kernel/yield_elision.rs"]
 mod yield_elision;
 pub use arena::*;
 use callbacks::*;
@@ -1633,47 +1664,76 @@ use visibility::*;
 use yield_elision::*;
 
 // `impl VitaState`, split by subsystem.
+#[path = "kernel/state_clock.rs"]
 mod state_clock;
+#[path = "host/state_core.rs"]
 mod state_core;
+#[path = "host/state_debug.rs"]
 mod state_debug;
+#[path = "gxm/state_display.rs"]
 mod state_display;
+#[path = "gxm/state_draw.rs"]
 mod state_draw;
+#[path = "gxm/state_gxm_bind.rs"]
 mod state_gxm_bind;
+#[path = "gxm/state_gxm_programs.rs"]
 mod state_gxm_programs;
+#[path = "kernel/state_kobjects.rs"]
 mod state_kobjects;
+#[path = "memory/state_mem_windows.rs"]
 mod state_mem_windows;
+#[path = "net/state_net.rs"]
 mod state_net;
+#[path = "host/state_precomputed.rs"]
 mod state_precomputed;
+#[path = "host/state_resolve.rs"]
 mod state_resolve;
+#[path = "gxm/state_shaders.rs"]
 mod state_shaders;
+#[path = "io/state_storage.rs"]
 mod state_storage;
 pub(crate) use state_storage::CaptureWaitKind;
+#[path = "memory/state_store_windows.rs"]
 mod state_store_windows;
+#[path = "kernel/state_sync.rs"]
 mod state_sync;
+#[path = "kernel/state_threads.rs"]
 mod state_threads;
+#[path = "gxm/state_uniforms.rs"]
 mod state_uniforms;
 
 #[cfg(test)]
+#[path = "memory/dirty_runs_tests.rs"]
 mod dirty_runs_tests;
 #[cfg(test)]
+#[path = "kernel/fiber_tests.rs"]
 mod fiber_tests;
 #[cfg(test)]
+#[path = "io/filesystem_tests.rs"]
 mod filesystem_tests;
 #[cfg(test)]
+#[path = "io/game_data_tests.rs"]
 mod game_data_tests;
 #[cfg(test)]
+#[path = "host/hostcall_tests.rs"]
 mod hostcall_tests;
 #[cfg(test)]
+#[path = "host/preemptive_tests.rs"]
 mod preemptive_tests;
 #[cfg(test)]
+#[path = "gxm/program_reflection_tests.rs"]
 mod program_reflection_tests;
 #[cfg(test)]
+#[path = "memory/register_window_tests.rs"]
 mod register_window_tests;
 #[cfg(test)]
+#[path = "io/savedata_tests.rs"]
 mod savedata_tests;
 #[cfg(test)]
+#[path = "gpu/strided_texture_tests.rs"]
 mod strided_texture_tests;
 #[cfg(test)]
+#[path = "host/subsystem_tests.rs"]
 mod subsystem_tests;
 /// The guest-store stamp mechanism, exercised against a memory that implements the dirty map
 /// the way both real engines do.
@@ -1690,8 +1750,11 @@ mod subsystem_tests;
 /// would speed the guest clock up), which is exactly why these are unit tests over a fake
 /// backing rather than something the desktop's own runs would have caught.
 #[cfg(test)]
+#[path = "gpu/texture_snapshot_stamp_tests.rs"]
 mod texture_snapshot_stamp_tests;
 #[cfg(test)]
+#[path = "kernel/tls_slot_tests.rs"]
 mod tls_slot_tests;
 #[cfg(test)]
+#[path = "gxm/vertex_stream_column_tests.rs"]
 mod vertex_stream_column_tests;

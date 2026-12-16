@@ -2,34 +2,36 @@
 /// `(module, function)`, found by reading the handlers' own source. A textual scan rather
 /// than a list, because the list is the thing under test.
 fn float_handlers() -> Vec<(String, String)> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/vita");
-    let mut out = Vec::new();
-    let mut stack = vec![dir.clone()];
+    // Handler files are the ones vita/mod.rs declares, wherever they live
+    // across the core's functional folders, plus the split SceGxm handlers
+    // and the system services.
+    let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let dispatch = std::fs::read_to_string(src_dir.join("vita/mod.rs")).expect("read vita/mod.rs");
     let mut paths = Vec::new();
-    while let Some(d) = stack.pop() {
-        for entry in std::fs::read_dir(&d).expect("read src/vita") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                paths.push(path);
+    for line in dispatch.lines() {
+        if let Some(rest) = line.trim().strip_prefix("#[path = \"../") {
+            if let Some(rel) = rest.strip_suffix("\"]") {
+                paths.push(src_dir.join(rel));
             }
         }
     }
+    for extra in ["gxm/handlers", "system/services"] {
+        let mut stack = vec![src_dir.join(extra)];
+        while let Some(d) = stack.pop() {
+            for entry in std::fs::read_dir(&d).expect("read handler folder") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    paths.push(path);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
     for path in paths {
-        // The dispatch calls `module::function`, where module is the first
-        // component under src/vita (a file stem, or a folder for split modules).
-        let module = path
-            .strip_prefix(&dir)
-            .unwrap()
-            .components()
-            .next()
-            .unwrap()
-            .as_os_str()
-            .to_string_lossy()
-            .trim_end_matches(".rs")
-            .to_string();
-        if module == "tests" {
+        let module = path.file_stem().unwrap().to_string_lossy().to_string();
+        if module.ends_with("_tests") || module == "mod" {
             continue;
         }
         let src = std::fs::read_to_string(&path).expect("read a handler module");
@@ -94,7 +96,7 @@ fn every_float_handler_is_listed() {
     assert!(
         handlers
             .iter()
-            .any(|(m, f)| m == "gxm" && f == "set_viewport"),
+            .any(|(_, f)| f == "set_viewport"),
         "the scan found no float handler at all - it is broken, not passing: {handlers:?}"
     );
     for (module, function) in &handlers {

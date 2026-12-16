@@ -32,6 +32,7 @@ pub struct RuntimeStats {
     pub busy_us: u64,
 }
 
+#[path = "media/audio.rs"]
 pub mod audio;
 pub mod bcenc;
 pub mod capsule;
@@ -43,19 +44,24 @@ pub mod fault;
 /// the capture's do.
 pub use vitars_platform::fasthash;
 pub mod call_table;
+#[path = "media/font/mod.rs"]
 pub mod font;
 pub mod gamedata;
+#[path = "memory/guest_read.rs"]
 pub mod guest_read;
 pub mod host_calls;
 pub mod knobs;
 pub mod link;
+#[path = "media/mp4.rs"]
 pub mod mp4;
+#[path = "memory/mspace.rs"]
 pub mod mspace;
 pub mod nid;
 pub mod observer;
 pub mod perf;
 pub mod psarc;
 pub mod pvrtc;
+#[path = "gpu/software_rasterizer/mod.rs"]
 pub mod software_rasterizer;
 pub mod rtt_writeback;
 pub mod sched;
