@@ -35,7 +35,7 @@ use super::filesdb::FilesDb;
 use super::pfs::{FileCtx, PfsImage};
 use super::pfscrypt::GameData;
 use super::pipeline::{DUMP_MAGIC, DUMP_MANIFEST, WORK_BIN_PATH, is_exec_alternate};
-use super::pkg::{PkgHeader, PkgItem, is_directory};
+use super::pkg::{PkgHeader, PkgItem, check_data_range, is_directory};
 use super::rif::{Rif, decode_zrif};
 use super::self2elf::self2elf;
 use super::unicv::UnicvDb;
@@ -639,8 +639,21 @@ impl PkgSource {
             items: HashMap::new(),
             work_bin,
         };
-        let table_len = me.header.item_count as usize * 0x20;
-        let table = me.decrypt_at(me.header.data_offset, table_len)?;
+        let table_len = (me.header.item_count as usize)
+            .checked_mul(0x20)
+            .ok_or(Error::OutOfBounds("pkg item table"))?;
+        check_data_range(
+            &me.header,
+            me.header.items_offset,
+            table_len as u64,
+            "pkg item table",
+        )?;
+        let table_abs = me
+            .header
+            .data_offset
+            .checked_add(me.header.items_offset)
+            .ok_or(Error::OutOfBounds("pkg item table"))?;
+        let table = me.decrypt_at(table_abs, table_len)?;
         let be32 = |at: usize| -> Result<u32, Error> {
             let s = table.get(at..at + 4).ok_or(Error::OutOfBounds("pkg u32"))?;
             Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
@@ -665,6 +678,8 @@ impl PkgSource {
             let data_size = be64(e + 0x10)?;
             let flags = be32(e + 0x18)?;
             if !is_directory(flags) {
+                check_data_range(&me.header, name_offset, name_size as u64, "pkg item name")?;
+                check_data_range(&me.header, data_offset, data_size, "pkg item data")?;
                 name_lo = name_lo.min(name_offset);
                 name_hi = name_hi.max(name_offset + name_size as u64);
             }
@@ -677,7 +692,10 @@ impl PkgSource {
             Some((
                 name_lo,
                 me.decrypt_at(
-                    me.header.data_offset + name_lo,
+                    me.header
+                        .data_offset
+                        .checked_add(name_lo)
+                        .ok_or(Error::OutOfBounds("pkg item name"))?,
                     (name_hi - name_lo) as usize,
                 )?,
             ))
@@ -696,7 +714,13 @@ impl PkgSource {
                         .ok_or(Error::OutOfBounds("pkg item name"))?
                         .to_vec()
                 }
-                None => me.decrypt_at(me.header.data_offset + name_offset, name_size)?,
+                None => me.decrypt_at(
+                    me.header
+                        .data_offset
+                        .checked_add(name_offset)
+                        .ok_or(Error::OutOfBounds("pkg item name"))?,
+                    name_size,
+                )?,
             };
             let name = String::from_utf8_lossy(&name_bytes).into_owned();
             validate_relative_path(&name)?;
@@ -707,7 +731,11 @@ impl PkgSource {
                 name.clone(),
                 PkgItem {
                     name,
-                    data_offset: me.header.data_offset + data_offset,
+                    data_offset: me
+                        .header
+                        .data_offset
+                        .checked_add(data_offset)
+                        .ok_or(Error::OutOfBounds("pkg item data"))?,
                     data_size,
                     flags,
                 },
@@ -723,25 +751,28 @@ impl PkgSource {
 
     fn decrypt_at(&self, off: u64, len: usize) -> Result<Vec<u8>, Error> {
         let mut buf = vec![0u8; len];
-        let got = self.decrypt_into(off, &mut buf)?;
-        buf.truncate(got);
+        self.decrypt_into(off, &mut buf)?;
         Ok(buf)
     }
 
+    /// Fill `buf` exactly: every caller asks for a range the header declares,
+    /// so a short read is a truncated pkg, not an end of file.
     fn decrypt_into(&self, off: u64, buf: &mut [u8]) -> Result<usize, Error> {
-        let mut filled = 0;
-        while filled < buf.len() {
-            let got = self
-                .inner
-                .read_at(&self.path, off + filled as u64, &mut buf[filled..])?;
-            if got == 0 {
-                break;
-            }
-            filled += got;
-        }
         let rel = off
             .checked_sub(self.header.data_offset)
             .ok_or(Error::OutOfBounds("pkg offset before data"))?;
+        check_data_range(&self.header, rel, buf.len() as u64, "pkg stream range")?;
+        let mut filled = 0;
+        while filled < buf.len() {
+            let at = off
+                .checked_add(filled as u64)
+                .ok_or(Error::OutOfBounds("pkg stream range"))?;
+            let got = self.inner.read_at(&self.path, at, &mut buf[filled..])?;
+            if got == 0 {
+                return Err(Error::OutOfBounds("pkg truncated"));
+            }
+            filled += got;
+        }
         let mut c = Aes128Ctr::new((&self.session_key).into(), (&self.header.riv).into());
         c.seek(rel);
         c.apply_keystream(&mut buf[..filled]);
@@ -759,28 +790,32 @@ impl ByteSource for PkgSource {
         v
     }
     fn size(&self, path: &str) -> Option<u64> {
-        if let Some(i) = self.items.get(path) {
-            return Some(i.data_size);
-        }
+        // A supplied licence wins over one embedded in the pkg: the embedded
+        // original is bound to a console and keys PFS decryption wrongly,
+        // which surfaces as an integrity failure on a sound package.
         if path == WORK_BIN_PATH
             && let Some(p) = &self.work_bin
         {
             return self.inner.size(p);
         }
-        None
+        self.items.get(path).map(|i| i.data_size)
     }
     fn read_at(&self, path: &str, off: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        if path == WORK_BIN_PATH
+            && let Some(p) = &self.work_bin
+        {
+            return self.inner.read_at(p, off, buf);
+        }
         if let Some(i) = self.items.get(path) {
             if off >= i.data_size {
                 return Ok(0);
             }
             let want = buf.len().min((i.data_size - off) as usize);
-            return self.decrypt_into(i.data_offset + off, &mut buf[..want]);
-        }
-        if path == WORK_BIN_PATH
-            && let Some(p) = &self.work_bin
-        {
-            return self.inner.read_at(p, off, buf);
+            let at = i
+                .data_offset
+                .checked_add(off)
+                .ok_or(Error::OutOfBounds("pkg item data"))?;
+            return self.decrypt_into(at, &mut buf[..want]);
         }
         Err(Error::MissingFile(path.to_string()))
     }
@@ -1715,6 +1750,49 @@ mod tests {
                 .unwrap()
                 .contains("add-on for ABCD12345")
         );
+    }
+
+    /// The licence supplied beside a pkg wins over one embedded in it, and an
+    /// item table away from the data start is found through metadata.
+    #[test]
+    fn a_supplied_licence_wins_over_the_embedded_one() {
+        let pkg = crate::pkg::synthetic_pkg(
+            &[
+                ("eboot.bin", b"boot", 0),
+                (WORK_BIN_PATH, b"embedded-licence", 0),
+            ],
+            0x40,
+            true,
+            2,
+        );
+        let mut files = HashMap::new();
+        files.insert("game.pkg".to_string(), pkg);
+        files.insert("work.bin".to_string(), b"supplied-licence".to_vec());
+        let src: Rc<dyn ByteSource> = Rc::new(MemSource { files });
+        let pkg = PkgSource::open(src, "game.pkg", Some("work.bin".into())).expect("open pkg");
+        assert_eq!(pkg.size(WORK_BIN_PATH), Some(16));
+        let mut buf = [0u8; 16];
+        let n = pkg
+            .read_at(WORK_BIN_PATH, 0, &mut buf)
+            .expect("read licence");
+        assert_eq!(&buf[..n], b"supplied-licence");
+        let mut boot = [0u8; 4];
+        pkg.read_at("eboot.bin", 0, &mut boot).expect("read eboot");
+        assert_eq!(&boot, b"boot");
+    }
+
+    /// A pkg cut short inside an item errors on read instead of handing back
+    /// a silently truncated file.
+    #[test]
+    fn a_truncated_pkg_item_errors_on_read() {
+        let mut pkg = crate::pkg::synthetic_pkg(&[("eboot.bin", b"hello world", 0)], 0, true, 2);
+        pkg.truncate(pkg.len() - 4);
+        let mut files = HashMap::new();
+        files.insert("game.pkg".to_string(), pkg);
+        let src: Rc<dyn ByteSource> = Rc::new(MemSource { files });
+        let pkg = PkgSource::open(src, "game.pkg", None).expect("open pkg");
+        let mut buf = [0u8; 11];
+        assert!(pkg.read_at("eboot.bin", 0, &mut buf).is_err());
     }
 
     fn dir_source(root: &std::path::Path) -> MemSource {

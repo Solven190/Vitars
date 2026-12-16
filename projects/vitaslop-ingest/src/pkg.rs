@@ -38,6 +38,9 @@ pub struct PkgHeader {
     pub riv: [u8; 16],
     /// `header[0xe7] & 7` - selects the pkg key class.
     pub key_type: u8,
+    /// Item-table offset within the data section, from metadata packet 0xD.
+    /// Zero when the packet is absent (the usual layout).
+    pub items_offset: u64,
 }
 
 /// One decrypted item-table entry.
@@ -69,6 +72,60 @@ fn be_u64(b: &[u8], at: usize) -> Result<u64, Error> {
     ]))
 }
 
+/// Metadata packet 0xD carries the item table's offset within the encrypted
+/// data section. Absent or unreadable metadata means the usual offset zero;
+/// a present-but-wrong offset is caught later by the table range checks.
+fn items_offset(bytes: &[u8]) -> u64 {
+    let (Ok(meta_off), Ok(meta_count), Ok(meta_size)) = (
+        be_u32(bytes, 0x08),
+        be_u32(bytes, 0x0c),
+        be_u32(bytes, 0x10),
+    ) else {
+        return 0;
+    };
+    let start = meta_off as usize;
+    let Some(end) = start.checked_add(meta_size as usize) else {
+        return 0;
+    };
+    let Some(meta) = bytes.get(start..end.min(bytes.len())) else {
+        return 0;
+    };
+    let mut at = 0usize;
+    for _ in 0..meta_count {
+        let (Ok(id), Ok(size)) = (be_u32(meta, at), be_u32(meta, at + 4)) else {
+            return 0;
+        };
+        let size = size as usize;
+        if id == 0xd && size >= 8 {
+            if let Ok(off) = be_u32(meta, at + 8) {
+                return off as u64;
+            }
+            return 0;
+        }
+        let Some(next) = at.checked_add(8).and_then(|v| v.checked_add(size)) else {
+            return 0;
+        };
+        if next > meta.len() {
+            return 0;
+        }
+        at = next;
+    }
+    0
+}
+
+/// A range inside the data section must fit the declared data size.
+pub(crate) fn check_data_range(
+    header: &PkgHeader,
+    off: u64,
+    len: u64,
+    what: &'static str,
+) -> Result<(), Error> {
+    match off.checked_add(len) {
+        Some(end) if end <= header.data_size => Ok(()),
+        _ => Err(Error::OutOfBounds(what)),
+    }
+}
+
 impl PkgHeader {
     pub fn parse(bytes: &[u8]) -> Result<PkgHeader, Error> {
         if bytes.get(0..4) != Some(MAGIC.as_slice()) {
@@ -89,6 +146,7 @@ impl PkgHeader {
             content_id,
             riv,
             key_type,
+            items_offset: items_offset(bytes),
         })
     }
 
@@ -96,6 +154,10 @@ impl PkgHeader {
     pub(crate) fn session_key(&self) -> Result<[u8; 16], Error> {
         let pkg_key = match self.key_type {
             2 => keys::PKG_TYPE2,
+            // Types 3 and 4 exist (PSM and friends) but their constant keys
+            // are not confirmed here, so name the type instead of guessing.
+            3 => return Err(Error::MissingKey("pkg key type 3")),
+            4 => return Err(Error::MissingKey("pkg key type 4")),
             _ => return Err(Error::MissingKey("pkg key type")),
         };
         let cipher = aes::Aes128::new(GenericArray::from_slice(&pkg_key));
@@ -130,20 +192,24 @@ impl<'a> Pkg<'a> {
     /// Decrypt `len` bytes of the CTR stream starting at absolute offset `off`
     /// (which must be >= data_offset).
     pub fn decrypt_at(&self, off: u64, len: usize) -> Result<Vec<u8>, Error> {
-        let start = off as usize;
+        let rel = off
+            .checked_sub(self.header.data_offset)
+            .ok_or(Error::OutOfBounds("pkg offset before data"))?;
+        check_data_range(&self.header, rel, len as u64, "pkg stream range")?;
+        let start = usize::try_from(off).map_err(|_| Error::OutOfBounds("pkg stream range"))?;
+        let end = start
+            .checked_add(len)
+            .ok_or(Error::OutOfBounds("pkg stream range"))?;
         let src = self
             .bytes
-            .get(start..start + len)
-            .ok_or(Error::OutOfBounds("pkg stream range"))?;
+            .get(start..end)
+            .ok_or(Error::OutOfBounds("pkg truncated"))?;
         let mut buf = src.to_vec();
         let mut c = Aes128Ctr::new(
             GenericArray::from_slice(&self.session_key),
             GenericArray::from_slice(&self.header.riv),
         );
         // Seek to this offset within the single data-section CTR stream.
-        let rel = off
-            .checked_sub(self.header.data_offset)
-            .ok_or(Error::OutOfBounds("pkg offset before data"))?;
         c.seek(rel);
         c.apply_keystream(&mut buf);
         Ok(buf)
@@ -160,7 +226,9 @@ impl<'a> Pkg<'a> {
             if is_directory(item.flags) {
                 continue;
             }
-            let data = self.decrypt_at(item.data_offset, item.data_size as usize)?;
+            let len =
+                usize::try_from(item.data_size).map_err(|_| Error::OutOfBounds("pkg item data"))?;
+            let data = self.decrypt_at(item.data_offset, len)?;
             vfs.insert(item.name, data);
         }
         Ok(vfs)
@@ -168,10 +236,23 @@ impl<'a> Pkg<'a> {
 
     /// Decrypt and parse the item (file) table.
     pub fn items(&self) -> Result<Vec<PkgItem>, Error> {
-        // The table sits at the start of the data section; each entry is 0x20
-        // bytes, and item names live inline in the data section too.
-        let table_len = self.header.item_count as usize * 0x20;
-        let table = self.decrypt_at(self.header.data_offset, table_len)?;
+        // Each entry is 0x20 bytes; item names live inline in the data
+        // section too, at offsets relative to its start.
+        let table_len = (self.header.item_count as usize)
+            .checked_mul(0x20)
+            .ok_or(Error::OutOfBounds("pkg item table"))?;
+        check_data_range(
+            &self.header,
+            self.header.items_offset,
+            table_len as u64,
+            "pkg item table",
+        )?;
+        let table_abs = self
+            .header
+            .data_offset
+            .checked_add(self.header.items_offset)
+            .ok_or(Error::OutOfBounds("pkg item table"))?;
+        let table = self.decrypt_at(table_abs, table_len)?;
         let mut out = Vec::with_capacity(self.header.item_count as usize);
         for i in 0..self.header.item_count as usize {
             let e = i * 0x20;
@@ -180,13 +261,25 @@ impl<'a> Pkg<'a> {
             let data_offset = be_u64(&table, e + 8)?;
             let data_size = be_u64(&table, e + 0x10)?;
             let flags = be_u32(&table, e + 0x18)?;
+            check_data_range(&self.header, name_offset, name_size as u64, "pkg item name")?;
+            if !is_directory(flags) {
+                check_data_range(&self.header, data_offset, data_size, "pkg item data")?;
+            }
             // Names are CTR-encrypted at data_offset + name_offset.
-            let name_abs = self.header.data_offset + name_offset;
+            let name_abs = self
+                .header
+                .data_offset
+                .checked_add(name_offset)
+                .ok_or(Error::OutOfBounds("pkg item name"))?;
             let name_bytes = self.decrypt_at(name_abs, name_size)?;
             let name = String::from_utf8_lossy(&name_bytes).into_owned();
             out.push(PkgItem {
                 name,
-                data_offset: self.header.data_offset + data_offset,
+                data_offset: self
+                    .header
+                    .data_offset
+                    .checked_add(data_offset)
+                    .ok_or(Error::OutOfBounds("pkg item data"))?,
                 data_size,
                 flags,
             });
@@ -195,10 +288,141 @@ impl<'a> Pkg<'a> {
     }
 }
 
+/// Build a synthetic type-2 pkg for tests: `items` of (name, data, flags),
+/// the item table at `items_offset` within the data section, optionally
+/// announced by metadata packet 0xD.
+#[cfg(test)]
+pub(crate) fn synthetic_pkg(
+    items: &[(&str, &[u8], u32)],
+    items_offset: u32,
+    announce_offset: bool,
+    key_type: u8,
+) -> Vec<u8> {
+    fn put32(b: &mut [u8], at: usize, v: u32) {
+        b[at..at + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    fn put64(b: &mut [u8], at: usize, v: u64) {
+        b[at..at + 8].copy_from_slice(&v.to_be_bytes());
+    }
+    // Data section plaintext: padding, table, names, then item data.
+    let table_len = items.len() * 0x20;
+    let names_at = items_offset as usize + table_len;
+    let mut name_off = Vec::new();
+    let mut cur = names_at;
+    for (name, _, _) in items {
+        name_off.push(cur);
+        cur += name.len();
+    }
+    let mut data_off = Vec::new();
+    for (_, data, _) in items {
+        data_off.push(cur);
+        cur += data.len();
+    }
+    let mut plain = vec![0u8; cur];
+    for (i, (name, data, flags)) in items.iter().enumerate() {
+        let e = items_offset as usize + i * 0x20;
+        put32(&mut plain, e, name_off[i] as u32);
+        put32(&mut plain, e + 4, name.len() as u32);
+        put64(&mut plain, e + 8, data_off[i] as u64);
+        put64(&mut plain, e + 0x10, data.len() as u64);
+        put32(&mut plain, e + 0x18, *flags);
+        plain[name_off[i]..name_off[i] + name.len()].copy_from_slice(name.as_bytes());
+        plain[data_off[i]..data_off[i] + data.len()].copy_from_slice(data);
+    }
+    // Header, ext header, metadata, then the encrypted data section.
+    let meta_at = 0x280usize;
+    let mut meta = Vec::new();
+    if announce_offset {
+        meta.extend_from_slice(&2u32.to_be_bytes());
+        meta.extend_from_slice(&4u32.to_be_bytes());
+        meta.extend_from_slice(&0x15u32.to_be_bytes());
+        meta.extend_from_slice(&0xdu32.to_be_bytes());
+        meta.extend_from_slice(&0x28u32.to_be_bytes());
+        meta.extend_from_slice(&items_offset.to_be_bytes());
+        meta.extend_from_slice(&(table_len as u32).to_be_bytes());
+        meta.extend_from_slice(&[0u8; 32]);
+    }
+    let data_at = (meta_at + meta.len()).next_multiple_of(16);
+    let riv = [7u8; 16];
+    let mut out = vec![0u8; data_at];
+    out[0..4].copy_from_slice(MAGIC);
+    put32(&mut out, 0x08, meta_at as u32);
+    put32(&mut out, 0x0c, if announce_offset { 2 } else { 0 });
+    put32(&mut out, 0x10, meta.len() as u32);
+    put32(&mut out, 0x14, items.len() as u32);
+    put64(&mut out, 0x18, (data_at + plain.len()) as u64);
+    put64(&mut out, 0x20, data_at as u64);
+    put64(&mut out, 0x28, plain.len() as u64);
+    out[0x30..0x30 + 9].copy_from_slice(b"TEST00001");
+    out[0x70..0x80].copy_from_slice(&riv);
+    put32(&mut out, 0xe4, 0xc000_0000 | key_type as u32);
+    out[meta_at..meta_at + meta.len()].copy_from_slice(&meta);
+    let header = PkgHeader::parse(&out).expect("synthetic header");
+    let session = {
+        let cipher = aes::Aes128::new(GenericArray::from_slice(&keys::PKG_TYPE2));
+        let mut block = GenericArray::clone_from_slice(&riv);
+        cipher.encrypt_block(&mut block);
+        block
+    };
+    let _ = header;
+    let mut c = Aes128Ctr::new(&session, GenericArray::from_slice(&riv));
+    c.apply_keystream(&mut plain);
+    out.extend_from_slice(&plain);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testfix;
+    use crate::vfs::Vfs;
+
+    #[test]
+    fn an_offset_item_table_is_read_from_metadata() {
+        let bytes = synthetic_pkg(
+            &[
+                ("eboot.bin", b"hello", 0),
+                ("sce_sys/param.sfo", b"sfo!", 0),
+            ],
+            0x40,
+            true,
+            2,
+        );
+        let pkg = Pkg::open(&bytes).expect("open");
+        assert_eq!(pkg.header().items_offset, 0x40);
+        let items = pkg.items().expect("items");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, "eboot.bin");
+        let vfs = pkg.extract().expect("extract");
+        assert_eq!(vfs.read("eboot.bin").unwrap(), b"hello");
+    }
+
+    #[test]
+    fn a_table_at_zero_without_metadata_still_reads() {
+        let bytes = synthetic_pkg(&[("eboot.bin", b"hi", 0)], 0, false, 2);
+        let pkg = Pkg::open(&bytes).expect("open");
+        assert_eq!(pkg.header().items_offset, 0);
+        assert_eq!(pkg.items().expect("items")[0].name, "eboot.bin");
+    }
+
+    #[test]
+    fn a_truncated_pkg_errors_instead_of_panicking() {
+        let bytes = synthetic_pkg(&[("eboot.bin", b"hello world", 0)], 0, true, 2);
+        let cut = &bytes[..bytes.len() - 4];
+        let pkg = Pkg::open(cut).expect("open");
+        assert!(pkg.extract().is_err());
+    }
+
+    #[test]
+    fn an_unconfirmed_key_type_names_itself() {
+        for (key_type, want) in [(3u8, "pkg key type 3"), (4, "pkg key type 4")] {
+            let bytes = synthetic_pkg(&[("eboot.bin", b"hi", 0)], 0, true, key_type);
+            match Pkg::open(&bytes).map(|_| ()) {
+                Err(Error::MissingKey(got)) => assert_eq!(got, want),
+                other => panic!("key type {key_type}: {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn decrypts_pkg_item_table_from_head_bin() {
