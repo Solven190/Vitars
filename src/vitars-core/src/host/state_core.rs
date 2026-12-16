@@ -436,7 +436,6 @@ impl VitaState {
         if self.simple_event_mode(uid).is_none() {
             return false;
         }
-        self.cb_wait_release(uid, SCE_KERNEL_ERROR_WAIT_DELETE);
         if self.is_preemptive() {
             let waiters = self.event_flag_info(uid).map_or(0, |info| info.3);
             for _ in 0..waiters {

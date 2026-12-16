@@ -319,7 +319,7 @@ pub(super) enum CbWaitKind {
 }
 
 impl CbWaitKind {
-    /// The sync object uid this wait names, for delete/cancel recording.
+    /// The sync object uid this wait names.
     pub(super) fn uid(&self) -> i32 {
         match *self {
             CbWaitKind::Event(w) => w.uid,
@@ -330,18 +330,15 @@ impl CbWaitKind {
 }
 
 /// A `...CB` wait interrupted for callback delivery, resumed when the
-/// delivery thread ends. Event waits pause their timeout budget
-/// (`remaining`) and record delete/cancel (`release`) and timer pulses
-/// (`pulsed`) during delivery; the other waits keep one absolute
-/// `deadline` for the whole call and re-examine their object afterward.
+/// delivery thread ends. The waiter is off its object's queue during
+/// delivery, so a set, pulse, signal, cancel or delete in that window
+/// does not see it; one absolute `deadline` covers the whole call,
+/// delivery included, and the object is re-examined afterward.
 pub(super) struct CbWaitResume {
     pub(super) delivery: i32,
     pub(super) owner: i32,
     pub(super) kind: CbWaitKind,
-    pub(super) remaining: Option<u64>,
     pub(super) deadline: Option<u64>,
-    pub(super) release: Option<u32>,
-    pub(super) pulsed: Option<u32>,
 }
 
 /// A parked `...CB` wait taken out of its queue for callback interruption,
@@ -2023,14 +2020,8 @@ impl SyncObjects {
     }
 
     /// Pulse `bits` on `uid`: release satisfied waiters without leaving the bits set.
-    pub(super) fn event_pulse_wake(
-        &mut self,
-        cx: &mut Sched,
-        uid: i32,
-        bits: u32,
-        clear_budget: usize,
-    ) {
-        let mut clear_left = clear_budget;
+    pub(super) fn event_pulse_wake(&mut self, cx: &mut Sched, uid: i32, bits: u32) {
+        let mut clear_left = 1usize;
         loop {
             let pattern = self.event_pattern(uid) | bits;
             let next = self.evf_waiters.iter().position(|w| {
@@ -2055,8 +2046,8 @@ impl SyncObjects {
             }
             write_event_remaining(cx, &w);
             wake!(cx, w.thid);
-            // A clear-on-match waiter consumes the pulse: one release per firing,
-            // shared with any interrupted `...CB` waiter it already satisfied.
+            // A clear-on-match waiter consumes the pulse: one such release
+            // per firing. Waiters off-queue for callback delivery miss it.
             if w.mode & (Self::EVF_WAITCLEAR | Self::EVF_WAITCLEAR_PAT) != 0 {
                 clear_left -= 1;
                 if clear_left == 0 {

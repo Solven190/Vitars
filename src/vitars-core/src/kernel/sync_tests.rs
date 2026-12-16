@@ -326,9 +326,9 @@ mod zero_timeout_tests {
         with(|ctx, st| {
             let id = st.create_event_flag(0b0001);
             st.set_current(2);
-            st.evf_block(id, 0b0010, 0, OUT_PTR, 0, false);
+            st.evf_block(id, 0b0010, 0, OUT_PTR, 0, 0, false);
             st.set_current(3);
-            st.evf_block(id, 0b0100, 0, OUT_PTR, 0, false);
+            st.evf_block(id, 0b0100, 0, OUT_PTR, 0, 0, false);
             st.set_current(9);
             ctx.write_u32(OUT_PTR, 42);
             ctx.regs[0] = id as u32;
@@ -1033,7 +1033,7 @@ mod zero_timeout_tests {
         with(|ctx, st| {
             let id = st.create_event_flag(0);
             st.set_current(2);
-            st.evf_block(id, 1, 0, 0, 0, false);
+            st.evf_block(id, 1, 0, 0, 0, 0, false);
             st.set_current(1);
             assert!(st.delete_event_flag(id));
             assert_eq!(st.take_wakes(), vec![2]);
@@ -3285,7 +3285,7 @@ mod timer_callback_tests {
     }
 
     #[test]
-    fn wait_event_cb_notify_interrupts_parked_wait_and_pauses_timeout() {
+    fn wait_event_cb_notify_interrupts_parked_wait_deadline_runs() {
         let mut st = state();
         let mut bytes = vec![0u8; 0x4000];
         let timer = st.create_timer("t", 0);
@@ -3308,24 +3308,16 @@ mod timer_callback_tests {
         let spawns = st.take_spawns();
         assert_eq!(spawns.len(), 1, "notify interrupts the CB wait");
         assert!(st.take_wakes().is_empty(), "owner not released to guest");
-        // Time passes during the callback: the wait timeout stays paused.
+        // Callback delivery counts against the one deadline for the call.
         st.advance_time_to(st.now_us() + 20_000);
         st.set_thread_exit(spawns[0].thid, 0);
-        assert!(st.take_wakes().is_empty(), "resumed with remaining timeout");
-        assert_eq!(
-            st.earliest_lwcond_deadline(),
-            Some(st.now_us() + 6_000),
-            "deadline"
-        );
-        st.advance_time_to(st.now_us() + 5_999);
-        assert!(st.take_wakes().is_empty());
-        st.advance_time_to(st.now_us() + 1);
-        assert_eq!(st.take_wakes(), vec![1], "remaining 6ms then expires");
+        assert_eq!(st.take_wakes(), vec![1]);
         assert_eq!(st.take_resume_code(1), Some(0x8002_8005));
+        assert!(st.take_stat_writes().contains(&(0x1000, 0)));
     }
 
     #[test]
-    fn wait_event_cb_pulse_during_delivery_releases_on_resume() {
+    fn wait_event_cb_pulse_during_delivery_is_lost() {
         let mut st = state();
         let mut bytes = vec![0u8; 0x4000];
         let timer = st.create_timer("t", 0x100);
@@ -3344,14 +3336,15 @@ mod timer_callback_tests {
         let spawns = st.take_spawns();
         assert_eq!(spawns.len(), 1);
         assert_eq!(st.timer_waiter_count(timer), 1, "interrupted waiter counted");
-        // Pulse fires while the callback runs; a cancel after it must not
-        // override the satisfied wait.
+        // The waiter is off the queue while the callback runs, so the pulse
+        // does not see it and a cancel misses it too; the wait requeues.
         st.advance_time_to(st.now_us() + 5_000);
         assert_eq!(st.timer_cancel(timer), Some(0));
         st.set_thread_exit(spawns[0].thid, 0);
+        assert!(st.take_wakes().is_empty(), "pulse lost, wait resumed");
+        assert_eq!(st.timer_cancel(timer), Some(1), "queued again");
         assert_eq!(st.take_wakes(), vec![1]);
-        assert_eq!(st.take_resume_code(1), None, "pulse success, not cancel");
-        assert!(st.take_stat_writes().contains(&(0x1100, 0x8000)));
+        assert_eq!(st.take_resume_code(1), Some(0x8002_8007));
     }
 
     #[test]
@@ -3398,6 +3391,54 @@ mod timer_callback_tests {
         st.event_set_wake(ev, 0x2);
         assert_eq!(st.take_wakes(), vec![1]);
         assert!(st.take_stat_writes().contains(&(0x1100, 0x2)));
+    }
+
+    #[test]
+    fn wait_event_flag_cb_cancel_during_delivery_misses_waiter() {
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x4000];
+        let ev = st.create_event_flag(0);
+        let cb = st.kcb_create("cb".into(), 0x3000, 0);
+        assert!(st.kcb_notify(cb, 3));
+        bytes[0x1000..0x1004].copy_from_slice(&60_000u32.to_le_bytes());
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            crate::nid::sync::WAIT_EVENT_FLAG_CB,
+            [ev as u32, 0x2, 0, 0x1100, 0x1000],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        let spawns = st.take_spawns();
+        assert_eq!(spawns.len(), 1);
+        // Off the queue during delivery: the cancel releases nobody, and
+        // the pattern it sets is what the resumed wait re-examines.
+        assert_eq!(st.cancel_event_flag(ev, 0x2), Some(0));
+        st.set_thread_exit(spawns[0].thid, 0);
+        assert_eq!(st.take_wakes(), vec![1]);
+        assert_eq!(st.take_resume_code(1), None, "set pattern satisfies");
+        assert!(st.take_stat_writes().contains(&(0x1100, 0x2)));
+    }
+
+    #[test]
+    fn wait_event_flag_cb_delete_during_delivery_ends_wait() {
+        let mut st = state();
+        let mut bytes = vec![0u8; 0x4000];
+        let ev = st.create_event_flag(0);
+        let cb = st.kcb_create("cb".into(), 0x3000, 0);
+        assert!(st.kcb_notify(cb, 3));
+        let (out, _) = call(
+            &mut bytes,
+            &mut st,
+            crate::nid::sync::WAIT_EVENT_FLAG_CB,
+            [ev as u32, 0x2, 0, 0x1100, 0],
+        );
+        assert!(matches!(out, SvcOutcome::Block));
+        let spawns = st.take_spawns();
+        assert_eq!(spawns.len(), 1);
+        assert!(st.delete_event_flag(ev));
+        st.set_thread_exit(spawns[0].thid, 0);
+        assert_eq!(st.take_wakes(), vec![1]);
+        assert_eq!(st.take_resume_code(1), Some(0x8002_8006));
     }
 
     #[test]

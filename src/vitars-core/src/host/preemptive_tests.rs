@@ -445,7 +445,7 @@ fn event_flag_parks_then_a_set_wakes_with_the_match_pattern() {
     // Thread 1 waits (AND) for bits 0x3: unsatisfied, parks.
     st.set_current(1);
     assert_eq!(st.evf_try_wait(ev, 0x3, 0), None);
-    st.evf_block(ev, 0x3, 0, 0x2000, 0, false);
+    st.evf_block(ev, 0x3, 0, 0x2000, 0, 0, false);
     assert!(st.take_wakes().is_empty());
     // Setting only bit 0 does not satisfy an AND wait for 0x3.
     st.set_current(2);
@@ -480,7 +480,7 @@ fn timed_event_flag_wait_wakes_at_its_deadline() {
     let mut st = state();
     let ev = st.create_event_flag(0);
     st.set_current(1);
-    st.evf_block(ev, 0x1, 0, 0x3000, 500, false);
+    st.evf_block(ev, 0x1, 0, 0x3000, 500, 0, false);
     assert_eq!(st.earliest_lwcond_deadline(), Some(500));
     // Short of the deadline: still parked.
     st.advance_time_to(499);

@@ -63,7 +63,6 @@ impl VitaState {
     pub fn close_timer(&mut self, uid: i32) -> bool {
         match self.timers.close(uid) {
             Some(Some(canonical)) => {
-                self.cb_wait_release(canonical, SCE_KERNEL_ERROR_WAIT_DELETE);
                 self.sync.drop_event_record(canonical);
                 let mut cx = sched!(self);
                 self.sync
@@ -108,7 +107,6 @@ impl VitaState {
         let Some(canonical) = self.timers.delete(uid) else {
             return false;
         };
-        self.cb_wait_release(canonical, SCE_KERNEL_ERROR_WAIT_DELETE);
         self.sync.drop_event_record(canonical);
         let mut cx = sched!(self);
         self.sync
@@ -138,30 +136,21 @@ impl VitaState {
     pub fn timer_cancel(&mut self, uid: i32) -> Option<usize> {
         self.timers.cancel_event(uid)?;
         let canonical = self.timers.resolve(uid)?;
-        let interrupted = self.cb_wait_release(canonical, sync::SCE_KERNEL_ERROR_WAIT_CANCEL);
         let mut cx = sched!(self);
-        Some(
-            interrupted
-                + self.sync.release_evf_waiters(
-                    &mut cx,
-                    canonical,
-                    sync::SCE_KERNEL_ERROR_WAIT_CANCEL,
-                ),
-        )
+        Some(self.sync.release_evf_waiters(
+            &mut cx,
+            canonical,
+            sync::SCE_KERNEL_ERROR_WAIT_CANCEL,
+        ))
     }
 
     /// Fire every timer event whose schedule the clock has reached.
     pub fn pump_timer_events(&mut self) {
         for (uid, pulse) in self.timers.due_events(self.virtual_us) {
-            let clear_budget = if pulse {
-                self.cb_wait_pulse(uid, TIMER_EVENT_PATTERN)
-            } else {
-                1
-            };
             let mut cx = sched!(self);
             if pulse {
                 self.sync
-                    .event_pulse_wake(&mut cx, uid, TIMER_EVENT_PATTERN, clear_budget);
+                    .event_pulse_wake(&mut cx, uid, TIMER_EVENT_PATTERN);
             } else {
                 self.sync.event_set_wake(&mut cx, uid, TIMER_EVENT_PATTERN);
             }

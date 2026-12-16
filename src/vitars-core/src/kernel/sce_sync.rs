@@ -978,7 +978,7 @@ pub(super) fn wait_event_flag(
             out,
             0,
             (timeout_ptr != 0).then(|| ctx.read_u32(timeout_ptr)),
-            0,
+            timeout_ptr,
             false,
         )
     {
@@ -1018,7 +1018,7 @@ pub(super) fn wait_event_flag(
                 lr = format_args!("{:#010x}", ctx.regs[14]).to_string(),
                 "evf wait BLOCK"
             );
-            st.evf_block(id, bits, mode, out, timeout_us.unwrap_or(0), callback);
+            st.evf_block(id, bits, mode, out, timeout_us.unwrap_or(0), timeout_ptr, callback);
             SvcOutcome::Block
         }
     }
