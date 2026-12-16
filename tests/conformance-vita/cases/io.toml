@@ -21,7 +21,7 @@ open asset: ok=1
 read: n=10 sum=55
 getstat: ret=0 size=10
 open write: ok=1
-seek: pos=4 tail=[slop]
+seek: pos=4 tail=[rs!!]
 missing: failed=1
 no separator: ok=1 [vitars!!]
 doubled separator: ok=1
