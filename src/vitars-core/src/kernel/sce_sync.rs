@@ -237,7 +237,7 @@ fn read_open_name(ctx: &mut GuestCtx, name: crate::Ptr) -> String {
 #[hostcall]
 pub(super) fn open_sema(ctx: &mut GuestCtx, st: &mut VitaState, name: Ptr) -> i32 {
     let name = read_open_name(ctx, name);
-    st.sema_by_name(&name)
+    st.open_sema(&name)
         .unwrap_or(SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID as i32)
 }
 
@@ -245,7 +245,7 @@ pub(super) fn open_sema(ctx: &mut GuestCtx, st: &mut VitaState, name: Ptr) -> i3
 #[hostcall]
 pub(super) fn open_mutex(ctx: &mut GuestCtx, st: &mut VitaState, name: Ptr) -> i32 {
     let name = read_open_name(ctx, name);
-    st.mutex_by_name(&name)
+    st.open_mutex(&name)
         .unwrap_or(SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID as i32)
 }
 
@@ -253,7 +253,7 @@ pub(super) fn open_mutex(ctx: &mut GuestCtx, st: &mut VitaState, name: Ptr) -> i
 #[hostcall]
 pub(super) fn open_cond(ctx: &mut GuestCtx, st: &mut VitaState, name: Ptr) -> i32 {
     let name = read_open_name(ctx, name);
-    st.cond_by_name(&name)
+    st.open_cond(&name)
         .unwrap_or(SCE_KERNEL_ERROR_UNKNOWN_COND_ID as i32)
 }
 
@@ -261,7 +261,7 @@ pub(super) fn open_cond(ctx: &mut GuestCtx, st: &mut VitaState, name: Ptr) -> i3
 #[hostcall]
 pub(super) fn open_rwlock(ctx: &mut GuestCtx, st: &mut VitaState, name: Ptr) -> i32 {
     let name = read_open_name(ctx, name);
-    st.rwlock_by_name(&name)
+    st.open_rwlock(&name)
         .unwrap_or(SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID as i32)
 }
 
@@ -269,7 +269,7 @@ pub(super) fn open_rwlock(ctx: &mut GuestCtx, st: &mut VitaState, name: Ptr) -> 
 #[hostcall]
 pub(super) fn open_event_flag(ctx: &mut GuestCtx, st: &mut VitaState, name: Ptr) -> i32 {
     let name = read_open_name(ctx, name);
-    st.event_flag_by_name(&name)
+    st.open_event_flag(&name)
         .unwrap_or(SCE_KERNEL_ERROR_UNKNOWN_EVF_ID as i32)
 }
 
@@ -1542,47 +1542,54 @@ pub(super) fn delete_event_flag(st: &mut VitaState, id: i32) -> i32 {
     }
 }
 
-/// Close releases this thread's REFERENCE to an object, as opposed to Delete's
-/// destruction of it. References are not counted here, so closing a live object drops
-/// nothing and it stays live - a title that only ever closes must not lose the object
-/// under its other threads. An id naming no object of the family is refused with the
-/// family's unknown-id error, as delete and info already refuse it.
+/// Close releases the one reference this UID is, as opposed to Delete's
+/// destruction of the object through any UID. Each open minted its own UID,
+/// so closing one leaves the others live; the last close destroys the
+/// object and releases its waiters, as the last timer close already did.
+/// An id naming no object of the family, or already closed, is refused
+/// with the family's unknown-id error.
 fn close_known(exists: bool, unknown: u32) -> i32 {
     if exists { 0 } else { unknown as i32 }
 }
 
 /// int sceKernelCloseMutex(SceUID mutexid)
-#[hostcall]
-pub(super) fn close_mutex(st: &mut VitaState, id: i32) -> i32 {
-    close_known(st.mutex_exists(id), SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID)
+pub(super) fn close_mutex(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let id = ctx.arg(0) as i32;
+    let closed = st.close_mutex(ctx, id);
+    ctx.ret(if closed {
+        0
+    } else {
+        SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID
+    });
 }
 
 /// int sceKernelCloseSema(SceUID semaid)
 #[hostcall]
 pub(super) fn close_sema(st: &mut VitaState, id: i32) -> i32 {
-    close_known(st.sema_exists(id), SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID)
+    close_known(st.close_sema(id), SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID)
 }
 
 /// int sceKernelCloseEventFlag(SceUID evfId)
 #[hostcall]
 pub(super) fn close_event_flag(st: &mut VitaState, id: i32) -> i32 {
-    // A simple event shares event-flag storage but is its own family.
-    close_known(
-        st.evf_exists(id) && st.simple_event_mode(id).is_none() && !st.timer_exists(id),
-        SCE_KERNEL_ERROR_UNKNOWN_EVF_ID,
-    )
+    close_known(st.close_event_flag(id), SCE_KERNEL_ERROR_UNKNOWN_EVF_ID)
 }
 
 /// int sceKernelCloseCond(SceUID condId)
-#[hostcall]
-pub(super) fn close_cond(st: &mut VitaState, id: i32) -> i32 {
-    close_known(st.cond_exists(id), SCE_KERNEL_ERROR_UNKNOWN_COND_ID)
+pub(super) fn close_cond(ctx: &mut GuestCtx, st: &mut VitaState) {
+    let id = ctx.arg(0) as i32;
+    let closed = st.close_cond(ctx, id);
+    ctx.ret(if closed {
+        0
+    } else {
+        SCE_KERNEL_ERROR_UNKNOWN_COND_ID
+    });
 }
 
 /// int sceKernelCloseRWLock(SceUID rwlock_id)
 #[hostcall]
 pub(super) fn close_rwlock(st: &mut VitaState, id: i32) -> i32 {
-    close_known(st.rwlock_info(id).is_some(), SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID)
+    close_known(st.close_rwlock(id), SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID)
 }
 
 /// int sceKernelCloseTimer(SceUID timerId)

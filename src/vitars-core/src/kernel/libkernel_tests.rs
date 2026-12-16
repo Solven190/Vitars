@@ -1207,11 +1207,11 @@ mod msg_pipe_tests {
         );
     }
 
-    /// Closing a live pipe succeeds and leaves it usable; closing an id that
+    /// Closing a live pipe's only UID destroys it; closing an id that
     /// names no pipe - never created, deleted, or another family's object -
     /// answers UNKNOWN_MSG_PIPE_ID.
     #[test]
-    fn close_message_pipe_keeps_live_pipe_and_refuses_unknown() {
+    fn close_message_pipe_last_reference_destroys_and_refuses_unknown() {
         let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
         let mut b = vec![0u8; 0x400];
         assert_eq!(
@@ -1227,10 +1227,12 @@ mod msg_pipe_tests {
         let uid = call(&mut st, &mut b, msg_pipe_create, &[0, 0, 0, 0x100]);
         assert_eq!(call(&mut st, &mut b, msg_pipe_close, &[uid]), 0);
         b[0x200..0x204].copy_from_slice(&[5, 6, 7, 8]);
-        assert_eq!(call(&mut st, &mut b, msg_pipe_send, &[uid, 0x200, 4, 0]), 0);
-        assert_eq!(st.msg_pipe(uid as i32).unwrap().len(), 4);
-
-        assert_eq!(call(&mut st, &mut b, msg_pipe_delete, &[uid]), 0);
+        assert_eq!(
+            call(&mut st, &mut b, msg_pipe_send, &[uid, 0x200, 4, 0]),
+            SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID,
+            "the only UID closed, the pipe is gone"
+        );
+        assert!(st.msg_pipe(uid as i32).is_none());
         assert_eq!(
             call(&mut st, &mut b, msg_pipe_close, &[uid]),
             SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
@@ -1265,9 +1267,10 @@ mod msg_pipe_tests {
         );
 
         let uid = call(&mut st, &mut b, msg_pipe_create, &[0x300, 0, 0x80, 0x100]);
-        assert_eq!(call(&mut st, &mut b, msg_pipe_open, &[0x300]), uid);
+        let alias = call(&mut st, &mut b, msg_pipe_open, &[0x300]);
+        assert_ne!(alias, uid, "open mints its own UID for the same pipe");
         b[0x200..0x204].copy_from_slice(&[5, 6, 7, 8]);
-        assert_eq!(call(&mut st, &mut b, msg_pipe_send, &[uid, 0x200, 4, 0]), 0);
+        assert_eq!(call(&mut st, &mut b, msg_pipe_send, &[alias, 0x200, 4, 0]), 0);
         assert_eq!(st.msg_pipe(uid as i32).unwrap().len(), 4);
 
         assert_eq!(call(&mut st, &mut b, msg_pipe_delete, &[uid]), 0);

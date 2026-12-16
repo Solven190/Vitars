@@ -1505,7 +1505,7 @@ pub(super) fn msg_pipe_open(ctx: &mut GuestCtx, st: &mut VitaState) {
         super::iofilemgr::read_cstr(ctx, ctx.arg(0))
     };
     ctx.ret(
-        st.msg_pipe_by_name(&name)
+        st.open_msg_pipe(&name)
             .map_or(SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID, |uid| uid as u32),
     );
 }
@@ -1517,8 +1517,9 @@ pub(super) fn msg_pipe_open(ctx: &mut GuestCtx, st: &mut VitaState) {
 /// deleted waitable here.
 pub(super) fn msg_pipe_delete(ctx: &mut GuestCtx, st: &mut VitaState) {
     let uid = ctx.arg(0) as i32;
+    let canonical = st.sync_canonical(uid);
     ctx.ret(if st.msg_pipe_remove(uid) {
-        st.msgpipe_release(uid, crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE);
+        st.msgpipe_release(canonical, crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE);
         0
     } else {
         SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID
@@ -1527,12 +1528,13 @@ pub(super) fn msg_pipe_delete(ctx: &mut GuestCtx, st: &mut VitaState) {
 
 /// int sceKernelCloseMsgPipe(SceUID uid)
 ///
-/// Close releases a reference, not the pipe: references are not counted here, so a
-/// live pipe stays live, as for every other sync family. An id naming no pipe is
-/// refused with UNKNOWN_MSG_PIPE_ID.
+/// Close releases the one reference this UID is, as for every other sync
+/// family: the last close destroys the pipe and releases its receivers.
+/// An id naming no pipe, or already closed, is refused with
+/// UNKNOWN_MSG_PIPE_ID.
 pub(super) fn msg_pipe_close(ctx: &mut GuestCtx, st: &mut VitaState) {
     let uid = ctx.arg(0) as i32;
-    ctx.ret(if st.msg_pipe(uid).is_some() {
+    ctx.ret(if st.close_msg_pipe(uid) {
         0
     } else {
         SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID

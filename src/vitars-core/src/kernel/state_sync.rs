@@ -18,12 +18,14 @@ impl VitaState {
     /// Whether a semaphore with this uid currently exists.
     #[inline]
     pub fn sema_exists(&self, uid: i32) -> bool {
+        let uid = self.sync.guest_uid(uid);
         self.sync.sema_exists(uid)
     }
 
     /// Destroy semaphore `uid`, releasing its parked waiters with WAIT_DELETE.
     /// `false` for an unknown uid.
     pub fn delete_sema(&mut self, uid: i32) -> bool {
+        let uid = self.sync.guest_uid(uid);
         let mut cx = sched!(self);
         self.sync.delete_sema(&mut cx, uid)
     }
@@ -42,7 +44,165 @@ impl VitaState {
     /// stored, so it cannot drift from the threads actually blocked.
     #[inline]
     pub fn sema_info(&self, uid: i32) -> Option<(&str, u32, i32, i32, i32, i32)> {
+        let uid = self.sync.guest_uid(uid);
         self.sync.sema_info(uid)
+    }
+
+    // opened UIDs and counted close
+
+    /// The creating uid a guest uid names, for handlers that must act on the
+    /// object after a delete has dropped its reference records.
+    pub fn sync_canonical(&self, uid: i32) -> i32 {
+        self.sync.guest_uid(uid)
+    }
+
+    /// Mint an opened UID for the live openable object `canonical`.
+    fn open_alias(&mut self, canonical: Option<i32>) -> Option<i32> {
+        let canonical = canonical?;
+        let alias = self.new_uid();
+        self.sync.register_alias(canonical, alias);
+        Some(alias)
+    }
+
+    /// `sceKernelOpenSema`: a fresh UID for the named semaphore.
+    pub fn open_sema(&mut self, name: &str) -> Option<i32> {
+        let canonical = self.sync.sema_by_name(name);
+        self.open_alias(canonical)
+    }
+
+    /// `sceKernelOpenMutex`: a fresh UID for the named mutex.
+    pub fn open_mutex(&mut self, name: &str) -> Option<i32> {
+        let canonical = self.sync.mutex_by_name(name);
+        self.open_alias(canonical)
+    }
+
+    /// `sceKernelOpenCond`: a fresh UID for the named condition variable.
+    pub fn open_cond(&mut self, name: &str) -> Option<i32> {
+        let canonical = self.sync.cond_by_name(name);
+        self.open_alias(canonical)
+    }
+
+    /// `sceKernelOpenRWLock`: a fresh UID for the named reader/writer lock.
+    pub fn open_rwlock(&mut self, name: &str) -> Option<i32> {
+        let canonical = self.sync.rwlock_by_name(name);
+        self.open_alias(canonical)
+    }
+
+    /// `sceKernelOpenEventFlag`: a fresh UID for the named event flag.
+    pub fn open_event_flag(&mut self, name: &str) -> Option<i32> {
+        let canonical = self.sync.event_flag_by_name(name);
+        self.open_alias(canonical)
+    }
+
+    /// `sceKernelOpenMsgPipe`: a fresh UID for the named message pipe.
+    pub fn open_msg_pipe(&mut self, name: &str) -> Option<i32> {
+        let canonical = self.sync.msg_pipe_by_name(name);
+        self.open_alias(canonical)
+    }
+
+    /// `sceKernelCloseSema`: release this UID; the last close destroys the
+    /// semaphore and releases its waiters. `false` for an unknown UID.
+    pub fn close_sema(&mut self, uid: i32) -> bool {
+        if !self.sema_exists(uid) {
+            return false;
+        }
+        let Some((canonical, last)) = self.sync.take_reference(uid) else {
+            return false;
+        };
+        if last {
+            let mut cx = sched!(self);
+            self.sync.delete_sema(&mut cx, canonical);
+        }
+        true
+    }
+
+    /// `sceKernelCloseMutex`: release this UID; the last close destroys the
+    /// mutex and releases its lockers. `false` for an unknown UID.
+    pub fn close_mutex(&mut self, w: &mut dyn GuestWords, uid: i32) -> bool {
+        if !self.mutex_exists(uid) {
+            return false;
+        }
+        let Some((canonical, last)) = self.sync.take_reference(uid) else {
+            return false;
+        };
+        if last {
+            let mut cx = sched!(self);
+            self.sync.delete_mutex(&mut cx, w, canonical);
+        }
+        true
+    }
+
+    /// `sceKernelCloseCond`: release this UID; the last close destroys the
+    /// condition variable and releases its waiters. `false` if unknown.
+    pub fn close_cond(&mut self, w: &mut dyn GuestWords, uid: i32) -> bool {
+        if !self.cond_exists(uid) {
+            return false;
+        }
+        let Some((canonical, last)) = self.sync.take_reference(uid) else {
+            return false;
+        };
+        if last {
+            let mut cx = sched!(self);
+            self.sync.delete_cond(&mut cx, w, canonical);
+        }
+        true
+    }
+
+    /// `sceKernelCloseRWLock`: release this UID; the last close destroys
+    /// the lock and releases its lockers. `false` for an unknown UID.
+    pub fn close_rwlock(&mut self, uid: i32) -> bool {
+        if self.rwlock_info(uid).is_none() {
+            return false;
+        }
+        let Some((canonical, last)) = self.sync.take_reference(uid) else {
+            return false;
+        };
+        if last {
+            let mut cx = sched!(self);
+            self.sync.delete_rwlock(&mut cx, canonical);
+        }
+        true
+    }
+
+    /// `sceKernelCloseEventFlag`: release this UID; the last close destroys
+    /// the flag and releases its waiters. A simple event or timer sharing
+    /// the storage is its own family and is refused here.
+    pub fn close_event_flag(&mut self, uid: i32) -> bool {
+        if !self.evf_exists(uid) || self.simple_event_mode(uid).is_some() || self.timer_exists(uid)
+        {
+            return false;
+        }
+        let Some((canonical, last)) = self.sync.take_reference(uid) else {
+            return false;
+        };
+        if last {
+            let pattern = self.sync.event_pattern(canonical);
+            let mut cx = sched!(self);
+            if self.sync.delete_event_flag(&mut cx, canonical) {
+                self.stamp_deleted_pattern(canonical, pattern);
+            }
+        }
+        true
+    }
+
+    /// `sceKernelCloseMsgPipe`: release this UID; the last close destroys
+    /// the pipe and releases its receivers. `false` for an unknown UID.
+    pub fn close_msg_pipe(&mut self, uid: i32) -> bool {
+        if self.msg_pipe(uid).is_none() {
+            return false;
+        }
+        let Some((canonical, last)) = self.sync.take_reference(uid) else {
+            return false;
+        };
+        if last && self.sync.msg_pipe_remove(canonical) {
+            let mut cx = sched!(self);
+            self.sync.msgpipe_release(
+                &mut cx,
+                canonical,
+                crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE,
+            );
+        }
+        true
     }
 
     /// Whether signalling `uid` by `n` would push its count past the MAXIMUM it was created
@@ -59,6 +219,7 @@ impl VitaState {
     /// wherever the two ends next expect to agree.
     #[inline]
     pub fn sema_signal_overflows(&self, uid: i32, n: i32) -> Option<bool> {
+        let uid = self.sync.guest_uid(uid);
         self.sync.sema_signal_overflows(uid, n)
     }
 
@@ -66,6 +227,7 @@ impl VitaState {
     /// the count was available (and consumed), false otherwise.
     #[inline]
     pub fn sema_try_acquire(&mut self, uid: i32, need: i32) -> bool {
+        let uid = self.sync.guest_uid(uid);
         self.sync.sema_try_acquire(uid, need)
     }
 
@@ -73,12 +235,14 @@ impl VitaState {
     /// thread model; the count floors at 0).
     #[inline]
     pub fn sema_wait(&mut self, uid: i32, n: i32) {
+        let uid = self.sync.guest_uid(uid);
         self.sync.sema_wait(uid, n)
     }
 
     /// Signal a semaphore: add `n` to its count.
     #[inline]
     pub fn sema_signal(&mut self, uid: i32, n: i32) {
+        let uid = self.sync.guest_uid(uid);
         self.sync.sema_signal(uid, n)
     }
 
@@ -86,6 +250,7 @@ impl VitaState {
     /// `sync::cancel_sema`), then set the count. `None` when `uid` is not a semaphore.
     /// Returns how many waiters there were.
     pub fn sema_cancel(&mut self, uid: i32, set_count: i32) -> Option<i32> {
+        let uid = self.sync.guest_uid(uid);
         let mut cx = sched!(self);
         self.sync.sema_cancel(&mut cx, uid, set_count)
     }
@@ -108,6 +273,7 @@ impl VitaState {
         callback: bool,
         timeout_addr: u32,
     ) {
+        let uid = self.sync.guest_uid(uid);
         self.sema_block_for(self.current, uid, need, deadline, callback, timeout_addr);
     }
 
@@ -143,6 +309,7 @@ impl VitaState {
     /// count can satisfy (in FIFO order), consuming the count for each. Preemptive
     /// counterpart of [`sema_signal`](Self::sema_signal).
     pub fn sema_signal_wake(&mut self, uid: i32, n: i32) {
+        let uid = self.sync.guest_uid(uid);
         let mut cx = sched!(self);
         self.sync.sema_signal_wake(&mut cx, uid, n)
     }
@@ -197,6 +364,7 @@ impl VitaState {
         w: &dyn GuestWords,
         uid: i32,
     ) -> Option<(String, u32, i32, i32, i32, i32)> {
+        let uid = self.sync.guest_uid(uid);
         self.sync.mutex_info(w, uid)
     }
 
@@ -205,12 +373,14 @@ impl VitaState {
     /// behind the current owner (return [`SvcOutcome::Block`]).
     #[inline]
     pub fn mutex_lock(&mut self, w: &mut dyn GuestWords, uid: i32) -> bool {
+        let uid = self.sync.guest_uid(uid);
         self.sync.mutex_lock(w, uid, self.current, 1, None)
     }
 
     /// Whether `uid` names a created kernel mutex.
     #[inline]
     pub fn mutex_exists(&self, uid: i32) -> bool {
+        let uid = self.sync.guest_uid(uid);
         self.sync.mutex_exists(uid)
     }
 
@@ -223,6 +393,7 @@ impl VitaState {
     /// Destroy mutex `uid`, freeing its table entry and releasing its parked lockers
     /// with WAIT_DELETE. `false` for an unknown uid.
     pub fn delete_mutex(&mut self, w: &mut dyn GuestWords, uid: i32) -> bool {
+        let uid = self.sync.guest_uid(uid);
         let mut cx = sched!(self);
         self.sync.delete_mutex(&mut cx, w, uid)
     }
@@ -236,6 +407,7 @@ impl VitaState {
         uid: i32,
         new_count: i32,
     ) -> Option<Result<i32, u32>> {
+        let uid = self.sync.guest_uid(uid);
         let owner = self.is_preemptive().then_some(self.current);
         let mut cx = sched!(self);
         self.sync.mutex_cancel(&mut cx, w, uid, new_count, owner)
@@ -251,6 +423,7 @@ impl VitaState {
         count: i32,
         timeout_us: Option<u32>,
     ) -> bool {
+        let uid = self.sync.guest_uid(uid);
         let deadline = timeout_us.map(|us| self.virtual_us + us as u64);
         self.sync
             .mutex_lock(w, uid, self.current, count, deadline)
@@ -260,6 +433,7 @@ impl VitaState {
     /// overflow its recursion depth (`SCE_KERNEL_ERROR_MUTEX_LOCK_OVF`).
     #[inline]
     pub fn mutex_lock_overflows(&self, w: &dyn GuestWords, uid: i32, count: i32) -> bool {
+        let uid = self.sync.guest_uid(uid);
         self.sync.mutex_lock_overflows(w, uid, self.current, count)
     }
 
@@ -267,6 +441,7 @@ impl VitaState {
     /// it). Used by `sceKernelTryLockMutex`, which fails rather than blocks.
     #[inline]
     pub fn mutex_contended(&self, w: &dyn GuestWords, uid: i32) -> bool {
+        let uid = self.sync.guest_uid(uid);
         self.sync.mutex_contended(w, uid, self.current)
     }
 
@@ -283,6 +458,7 @@ impl VitaState {
         uid: i32,
         count: i32,
     ) -> Result<(), u32> {
+        let uid = self.sync.guest_uid(uid);
         let mut cx = sched!(self);
         self.sync.mutex_unlock(&mut cx, w, uid, count)
     }
@@ -300,6 +476,7 @@ impl VitaState {
     /// `SCE_KERNEL_ERROR_WAIT_DELETE` - the object they waited on is gone and nothing else
     /// would ever release them. `false` for an unknown uid.
     pub fn delete_rwlock(&mut self, uid: i32) -> bool {
+        let uid = self.sync.guest_uid(uid);
         let mut cx = sched!(self);
         self.sync.delete_rwlock(&mut cx, uid)
     }
@@ -320,6 +497,7 @@ impl VitaState {
     /// deadlock the thread on itself. A writer gets in while nobody else holds it at all.
     #[inline]
     pub fn rwlock_try(&mut self, uid: i32, write: bool) -> RwLockResult {
+        let uid = self.sync.guest_uid(uid);
         self.sync.rwlock_try(uid, write, self.current)
     }
 
@@ -329,11 +507,13 @@ impl VitaState {
     /// free); the owner is 0 unless a thread holds it for writing. `None` for an unknown uid.
     #[inline]
     pub fn rwlock_info(&self, uid: i32) -> Option<(&str, u32, u32, i32, u32, u32)> {
+        let uid = self.sync.guest_uid(uid);
         self.sync.rwlock_info(uid)
     }
 
     /// Park the current thread on reader/writer lock `uid` (`timeout_us` `None` = forever).
     pub fn rwlock_block(&mut self, uid: i32, write: bool, timeout_us: Option<u32>) {
+        let uid = self.sync.guest_uid(uid);
         let deadline = timeout_us.map(|t| self.virtual_us + u64::from(t));
         self.sync.rwlock_block(uid, write, self.current, deadline)
     }
@@ -341,6 +521,7 @@ impl VitaState {
     /// Release one level of the current thread's hold on reader/writer lock `uid`, then let in
     /// whoever the release unblocks.
     pub fn rwlock_unlock(&mut self, uid: i32, write: bool) -> RwLockResult {
+        let uid = self.sync.guest_uid(uid);
         let mut cx = sched!(self);
         self.sync.rwlock_unlock(&mut cx, uid, write)
     }
@@ -353,6 +534,7 @@ impl VitaState {
     /// reports the flag; the synchronization families are checked the same way
     /// inside [`SyncObjects::rwlock_cancel`].
     pub fn rwlock_cancel(&mut self, uid: i32, flag: i32) -> Option<Result<(u32, u32), u32>> {
+        let uid = self.sync.guest_uid(uid);
         if flag as u32 > 1
             && self.sync.rwlock_info(uid).is_none()
             && (self.timer_time_us(uid).is_some() || self.thread_exists(uid))
@@ -520,6 +702,7 @@ impl VitaState {
 
     /// Create a condition variable bound to mutex `mutex_uid`.
     pub fn create_cond(&mut self, name: &str, attr: u32, mutex_uid: i32) -> i32 {
+        let mutex_uid = self.sync.guest_uid(mutex_uid);
         let uid = self.new_uid();
         self.sync.create_cond(uid, name, attr, mutex_uid);
         uid
@@ -534,6 +717,7 @@ impl VitaState {
     // Cond info fields
     #[inline]
     pub fn cond_info(&self, uid: i32) -> Option<(&str, u32, i32, i32)> {
+        let uid = self.sync.guest_uid(uid);
         self.sync.cond_info(uid)
     }
 
@@ -544,6 +728,7 @@ impl VitaState {
     /// watchdog's dump, which lists waiters.
     #[inline]
     pub fn cond_exists(&self, uid: i32) -> bool {
+        let uid = self.sync.guest_uid(uid);
         self.sync.cond_exists(uid)
     }
 
@@ -551,6 +736,7 @@ impl VitaState {
     /// WAIT_DELETE_COND without re-acquiring the associated mutex.
     /// `false` for an unknown uid.
     pub fn delete_cond(&mut self, w: &mut dyn GuestWords, uid: i32) -> bool {
+        let uid = self.sync.guest_uid(uid);
         let mut cx = sched!(self);
         self.sync.delete_cond(&mut cx, w, uid)
     }
@@ -575,6 +761,7 @@ impl VitaState {
         callback: bool,
         timeout_addr: u32,
     ) {
+        let uid = self.sync.guest_uid(uid);
         let mut cx = sched!(self);
         self.sync
             .cond_wait(&mut cx, w, uid, deadline, callback, timeout_addr)
@@ -584,6 +771,7 @@ impl VitaState {
     /// woken thread must re-acquire the condition's mutex before it runs, so it is
     /// handed to the mutex (taken now if free, else queued behind the owner).
     pub fn cond_signal(&mut self, w: &mut dyn GuestWords, uid: i32, all: bool) {
+        let uid = self.sync.guest_uid(uid);
         let mut cx = sched!(self);
         self.sync.cond_signal(&mut cx, w, uid, all)
     }
@@ -591,6 +779,7 @@ impl VitaState {
     /// `sceKernelSignalCondTo`: wake only `target` if it is parked on cond
     /// `uid`, re-acquiring the cond's mutex first.
     pub fn cond_signal_to(&mut self, w: &mut dyn GuestWords, uid: i32, target: i32) {
+        let uid = self.sync.guest_uid(uid);
         let mut cx = sched!(self);
         self.sync.cond_signal_to(&mut cx, w, uid, target)
     }
@@ -690,6 +879,7 @@ impl VitaState {
     /// a uid that names none.
     #[inline]
     pub fn event_flag_info(&self, uid: i32) -> Option<(u32, u32, u32, u32)> {
+        let uid = self.sync.guest_uid(uid);
         let (attr, init, current, waiters) = self.sync.event_flag_info(uid)?;
         let interrupted = self
             .cb_wait_resumes
@@ -702,6 +892,7 @@ impl VitaState {
     /// The guest's name for an event flag, or `""`.
     #[inline]
     pub fn event_flag_name(&self, uid: i32) -> &str {
+        let uid = self.sync.guest_uid(uid);
         self.sync.event_flag_name(uid)
     }
 
@@ -714,6 +905,7 @@ impl VitaState {
     /// Set (OR in) bits on an event flag.
     #[inline]
     pub fn event_set(&mut self, uid: i32, bits: u32) {
+        let uid = self.sync.guest_uid(uid);
         self.sync.event_set(uid, bits)
     }
 
@@ -722,12 +914,14 @@ impl VitaState {
     /// ERROR, not a park, and `evf_try_wait` returning `None` cannot tell the two apart.
     #[inline]
     pub fn evf_exists(&self, uid: i32) -> bool {
+        let uid = self.sync.guest_uid(uid);
         self.sync.evf_exists(uid)
     }
 
     /// Destroy event flag `uid`, releasing its parked waiters with WAIT_DELETE.
     /// `false` for an unknown uid.
     pub fn delete_event_flag(&mut self, uid: i32) -> bool {
+        let uid = self.sync.guest_uid(uid);
         // A timer shares the pattern storage but is its own family.
         if self.timer_exists(uid) {
             return false;
@@ -758,6 +952,7 @@ impl VitaState {
     /// report the set pattern through their `outBits`, and set the pattern.
     /// `None` when `uid` is not an event flag.
     pub fn cancel_event_flag(&mut self, uid: i32, set_pattern: u32) -> Option<i32> {
+        let uid = self.sync.guest_uid(uid);
         if self.timer_exists(uid)
             || !self.sync.evf_exists(uid)
             || self.sync.simple_event_mode(uid).is_some()
@@ -773,6 +968,7 @@ impl VitaState {
     /// report); `None` means the caller must park ([`Self::evf_block`]).
     #[inline]
     pub fn evf_try_wait(&mut self, uid: i32, bits: u32, mode: u32) -> Option<u32> {
+        let uid = self.sync.guest_uid(uid);
         self.sync.evf_try_wait(uid, bits, mode)
     }
 
@@ -789,6 +985,7 @@ impl VitaState {
         timeout_addr: u32,
         callback: bool,
     ) {
+        let uid = self.sync.guest_uid(uid);
         let deadline = (timeout_us != 0).then(|| self.virtual_us + timeout_us as u64);
         self.sync.evf_block(
             uid,
@@ -809,6 +1006,7 @@ impl VitaState {
     /// waiter is evaluated, matching kernel release order). The preemptive
     /// counterpart of [`event_set`](Self::event_set).
     pub fn event_set_wake(&mut self, uid: i32, bits: u32) {
+        let uid = self.sync.guest_uid(uid);
         let mut cx = sched!(self);
         self.sync.event_set_wake(&mut cx, uid, bits)
     }
@@ -817,12 +1015,14 @@ impl VitaState {
     /// sceKernelClearEventFlag semantics, `pattern &= bits`).
     #[inline]
     pub fn event_clear(&mut self, uid: i32, bits: u32) {
+        let uid = self.sync.guest_uid(uid);
         self.sync.event_clear(uid, bits)
     }
 
     /// The current bit pattern of an event flag.
     #[inline]
     pub fn event_pattern(&self, uid: i32) -> u32 {
+        let uid = self.sync.guest_uid(uid);
         self.sync.event_pattern(uid)
     }
 
@@ -844,23 +1044,27 @@ impl VitaState {
     /// The event-flag wait mode a simple event's wait uses, or `None` if `uid` is not one.
     #[inline]
     pub fn simple_event_mode(&self, uid: i32) -> Option<u32> {
+        let uid = self.sync.guest_uid(uid);
         self.sync.simple_event_mode(uid)
     }
 
     /// Record a simple event's user data (`sceKernelSetEvent`'s third argument).
     #[inline]
     pub fn set_simple_event_data(&mut self, uid: i32, data: u64) {
+        let uid = self.sync.guest_uid(uid);
         self.sync.set_simple_event_data(uid, data)
     }
 
     #[inline]
     pub fn simple_event_data(&self, uid: i32) -> u64 {
+        let uid = self.sync.guest_uid(uid);
         self.sync.simple_event_data(uid)
     }
 
     /// `sceKernelDeleteSimpleEvent`. False if `uid` is not a simple event.
     #[inline]
     pub fn delete_simple_event(&mut self, uid: i32) -> bool {
+        let uid = self.sync.guest_uid(uid);
         self.sync.delete_simple_event(uid)
     }
 
@@ -878,6 +1082,7 @@ impl VitaState {
         timeout_addr: u32,
         callback: bool,
     ) {
+        let uid = self.sync.guest_uid(uid);
         let deadline = (timeout_us != 0).then(|| self.virtual_us + timeout_us as u64);
         self.sync.evf_block(
             uid,
@@ -930,6 +1135,7 @@ impl VitaState {
         timeout_addr: u32,
         event_wait: bool,
     ) -> bool {
+        let uid = self.sync.guest_uid(uid);
         let owner = self.current;
         let deadline = self.cb_deadline(timeout);
         let Some(delivery) = self.kcb_deliver_one_for(owner) else {
@@ -966,6 +1172,7 @@ impl VitaState {
         timeout: Option<u32>,
         timeout_addr: u32,
     ) -> bool {
+        let uid = self.sync.guest_uid(uid);
         let owner = self.current;
         if !self.cb_pending(owner) {
             return false;
@@ -996,6 +1203,7 @@ impl VitaState {
         timeout: Option<u32>,
         timeout_addr: u32,
     ) -> bool {
+        let canonical = self.sync.guest_uid(uid);
         let owner = self.current;
         if !self.cb_pending(owner) {
             return false;
@@ -1003,13 +1211,17 @@ impl VitaState {
         let mutex = self.cond_info(uid).map(|i| i.2).unwrap_or(0);
         let deadline = self.cb_deadline(timeout);
         self.cond_wait_callback(w, uid, deadline, true, timeout_addr);
-        let parked = self.sync.take_cb_cond_waiter(owner, uid);
+        let parked = self.sync.take_cb_cond_waiter(owner, canonical);
         match self.kcb_deliver_one_for(owner) {
             Some(delivery) => {
                 self.cb_wait_resumes.push(CbWaitResume {
                     delivery,
                     owner,
-                    kind: CbWaitKind::Cond { uid, mutex, timeout_addr },
+                    kind: CbWaitKind::Cond {
+                        uid: canonical,
+                        mutex,
+                        timeout_addr,
+                    },
                     deadline,
                     deleted_pattern: None,
                 });
@@ -1171,7 +1383,7 @@ impl VitaState {
         match resume.kind {
             CbWaitKind::Event(w) => self.cb_resume_event(owner, w, &resume),
             CbWaitKind::Sema { uid, need, timeout_addr } => {
-                if !self.sema_exists(uid) {
+                if !self.sync.sema_exists(uid) {
                     self.cb_write_remaining(timeout_addr, resume.deadline);
                     self.pending_resume_codes
                         .push((owner, SCE_KERNEL_ERROR_WAIT_DELETE));
@@ -1196,7 +1408,7 @@ impl VitaState {
                 true
             }
             CbWaitKind::Cond { uid, mutex, timeout_addr } => {
-                if !self.cond_exists(uid) {
+                if !self.sync.cond_exists(uid) {
                     // Deleted during delivery: no mutex re-acquisition.
                     self.cb_write_remaining(timeout_addr, resume.deadline);
                     self.pending_resume_codes
@@ -1333,6 +1545,7 @@ impl VitaState {
     /// Message pipe `uid`'s info fields, if it is live.
     #[inline]
     pub fn msg_pipe_info(&self, uid: i32) -> Option<(&str, u32, u32, u32, u32)> {
+        let uid = self.sync.guest_uid(uid);
         self.sync.msg_pipe_info(uid)
     }
 
@@ -1345,18 +1558,21 @@ impl VitaState {
     /// Destroy message pipe `uid`'s FIFO. Whether it existed.
     #[inline]
     pub fn msg_pipe_remove(&mut self, uid: i32) -> bool {
+        let uid = self.sync.guest_uid(uid);
         self.sync.msg_pipe_remove(uid)
     }
 
     /// The bytes message pipe `uid` holds, or `None` if it does not exist.
     #[inline]
     pub fn msg_pipe(&self, uid: i32) -> Option<&std::collections::VecDeque<u8>> {
+        let uid = self.sync.guest_uid(uid);
         self.sync.msg_pipe(uid)
     }
 
     /// Message pipe `uid`'s FIFO, to send into or receive from.
     #[inline]
     pub fn msg_pipe_mut(&mut self, uid: i32) -> Option<&mut std::collections::VecDeque<u8>> {
+        let uid = self.sync.guest_uid(uid);
         self.sync.msg_pipe_mut(uid)
     }
 
@@ -1384,6 +1600,7 @@ impl VitaState {
         result: u32,
         timeout_us: Option<u32>,
     ) {
+        let uid = self.sync.guest_uid(uid);
         let deadline = timeout_us.map(|t| self.virtual_us + t as u64);
         self.sync
             .msgpipe_block(uid, self.current, segs, size, full, result, deadline)
