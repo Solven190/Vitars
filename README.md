@@ -5,7 +5,7 @@ shared native core.
 
 Everything happens on your own device. There is no server, no Sony
 firmware, and nothing is uploaded anywhere. The Android app and the
-desktop app are two shells over the same Rust core in `projects/`: the
+desktop app are two shells over the same Rust core in `src/`: the
 same HLE runtime, the same GXM renderer, and the same Dynarmic CPU
 engine on both. There is no browser build.
 
@@ -15,8 +15,8 @@ Homebrew works. See the FAQ before expecting much.
 ## Android
 
 The Android app (`android/`, Kotlin + Jetpack Compose) is the primary
-target. Its Rust core is `projects/vitaslop-android`, built as
-`libvitaslop_android.so` and driven from Kotlin over JNI. CI builds a
+target. Its Rust core is `src/vitars-android`, built as
+`libvitars_android.so` and driven from Kotlin over JNI. CI builds a
 release APK for arm64; see `.github/workflows/android.yml` for the
 exact toolchain (NDK, CMake, cargo-ndk, Boost headers).
 
@@ -24,7 +24,7 @@ Games you add are stored on the device and stay there.
 
 ## Desktop
 
-The desktop app (`projects/vitaslop-desktop`, a winit + egui shell)
+The desktop app (`src/vitars-desktop`, a winit + egui shell)
 runs the same core on Windows, macOS, and Linux. It is built from
 source; see [Build](#build) below.
 
@@ -132,14 +132,15 @@ supply only their window, input, audio, and storage.
 Both hosts build the same Dynarmic-only core, so both need a C++
 compiler, CMake, the Dynarmic submodule, and pre-fetched Boost 1.83
 headers (see [the Dynarmic engine](#dynarmic-engine) below). The Rust
-toolchain is pinned in `projects/rust-toolchain.toml`.
+toolchain is pinned in `rust-toolchain.toml`. Contributors should read
+[CONTRIBUTING.md](CONTRIBUTING.md) before changing code or comments.
 
 ```
-git submodule update --init external/dynarmic
+git submodule update --init third_party/dynarmic
 
 # desktop
 VITARS_BOOST_DIR=/path/to/boost-1.83.0 \
-  cargo build --release -p vitaslop-desktop --manifest-path projects/Cargo.toml
+  cargo build --release -p vitars-desktop --manifest-path Cargo.toml
 ```
 
 Android additionally needs the Android SDK/NDK, a JDK, and cargo-ndk;
@@ -147,11 +148,10 @@ Android additionally needs the Android SDK/NDK, a JDK, and cargo-ndk;
 with `ANDROID_NDK_HOME` and `VITARS_BOOST_DIR` set:
 
 ```
-cd projects
 cargo ndk --platform 29 -t arm64-v8a \
-  -o ../android/app/src/main/jniLibs \
-  build --release -p vitaslop-android --features dynarmic
-cd ../android && ./gradlew assembleRelease
+  -o android/app/src/main/jniLibs \
+  build --release -p vitars-android --features dynarmic
+cd android && ./gradlew assembleRelease
 ```
 
 ## Dynarmic engine
@@ -163,10 +163,10 @@ on it. There is no Wasm engine, no transpiler, and no feature switch
 for one, so no wasmtime/Cranelift (and no transpile or compile cache)
 reaches any build, and Android CI fails if a wasmtime/Cranelift symbol
 appears in the native library. A Dynarmic construction failure is a
-boot error, not a fallback, and `VITASLOP_DYNARMIC=0` is warned about
+boot error, not a fallback, and `VITARS_DYNARMIC=0` is warned about
 and ignored.
 
-Dynarmic is included as a Git submodule at `external/dynarmic`,
+Dynarmic is included as a Git submodule at `third_party/dynarmic`,
 pointing to [Solven190/Vitaks](https://github.com/Solven190/Vitaks),
 our fork of [Vita3K/dynarmic](https://github.com/Vita3K/dynarmic).
 The submodule is pinned to commit
@@ -174,8 +174,8 @@ The submodule is pinned to commit
 load/store forms, NEON gaps, fault-precision, FPSCR, ARM64 halt-read,
 RSB cache-clear, VQRSHL shift-sign, linked-block halt and remaining
 engine-defect fixes on top of the Vita3K fork. Dynarmic is licensed
-under 0BSD; see `external/dynarmic/LICENSE.txt` after initializing the
-submodule and `projects/vitaslop-dynarmic/THIRD_PARTY_NOTICES.md` for
+under 0BSD; see `third_party/dynarmic/LICENSE.txt` after initializing the
+submodule and `src/vitars-dynarmic/THIRD_PARTY_NOTICES.md` for
 dependency notices. Vita3K and VitaSharp are references only; no code
 is copied from either project.
 
@@ -183,7 +183,7 @@ Initialize the submodule when building Android, desktop, the playbook
 tools, or anything else that links the engine:
 
 ```
-git submodule update --init external/dynarmic
+git submodule update --init third_party/dynarmic
 ```
 
 ## License

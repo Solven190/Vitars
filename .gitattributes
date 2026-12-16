@@ -16,7 +16,7 @@
 *.ttf  binary
 *.png  binary
 
-# >>> A SHELL SCRIPT MUST BE LF IN THE WORKING TREE, NOT ONLY IN THE INDEX.
+# A SHELL SCRIPT MUST BE LF IN THE WORKING TREE, NOT ONLY IN THE INDEX.
 #
 # `text=auto` above normalises the INDEX, and on Windows the checkout then gets CRLF - at
 # which point bash refuses the script's own first line: `set -euo pipefail` fails with

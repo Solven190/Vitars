@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">vitaslop</string>
+    <string name="app_name">vitars</string>
     <string name="library">Library</string>
     <string name="library_empty">No games yet</string>
     <string name="library_empty_body">Import a game you own to see it here.</string>

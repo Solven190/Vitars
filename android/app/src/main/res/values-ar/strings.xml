@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">vitaslop</string>
+    <string name="app_name">vitars</string>
     <string name="library">المكتبة</string>
     <string name="library_empty">لا توجد ألعاب بعد</string>
     <string name="library_empty_body">استورد لعبة تملكها لتظهر هنا.</string>

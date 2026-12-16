@@ -1,0 +1,41 @@
+[package]
+name = "vitars-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# No engine features: Dynarmic is the only CPU engine in this crate.
+# Building it needs CMake, Boost headers and the Dynarmic submodule
+# (see the dynarmic crate).
+
+[dependencies]
+vitars-dynarmic = { path = "../vitars-dynarmic", features = ["dynarmic-runtime"] }
+vitars-core = { path = "../vitars-core" }
+# SELF/ELF loader. Used by the shared boot path (boot_retail) and the
+# retail integration tests.
+vitars-loader = { path = "../vitars-loader" }
+# ROM ingestion (container decrypt, rePatch, zip/vfs). Used by the boot path,
+# the extract-game tool and the retail integration tests.
+vitars-package = { path = "../vitars-package" }
+# The shader container parser, so the capsule replay tool can NAME the registers it
+# dumps. A window of bare floats and a window annotated with the program's own
+# parameter table are different instruments: the second says which uniform is wrong.
+vitars-shader = { path = "../vitars-shader" }
+# The shared cube render pipeline (shader, layout, per-draw encoding). The `gpu`
+# feature pulls in wgpu here.
+vitars-platform = { path = "../vitars-platform", features = ["video", "aac"] }
+vitars-gpu = { path = "../vitars-gpu" }
+# GPU backend for rendering the captured GXM stream, sharing the pipeline.
+wgpu = { workspace = true }
+pollster = { workspace = true }
+# Installs the fmt/EnvFilter subscriber in the probe tests and CLI tools so the
+# runtime's `tracing` diagnostics surface via RUST_LOG (e.g. vitars::io=trace).
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# This crate emits its own events too - the periodic stall dump in the scheduler.
+tracing = { workspace = true }
+serde_json = "1"

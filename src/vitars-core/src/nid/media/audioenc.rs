@@ -1,0 +1,2 @@
+pub const INIT_LIBRARY: u32 = 0x76EE_4DC6;
+pub const TERM_LIBRARY: u32 = 0xAB32_D022;

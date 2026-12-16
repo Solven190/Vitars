@@ -1,0 +1,27 @@
+[package]
+name = "vitars-conformance-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Runs the generic conformance corpora against vitars's engine. The corpora and
+# their tomls are engine-agnostic (see each suite's README); this crate supplies
+# the corpus's host ABI and the run/compare loop ([`Engine`], `run_all`) the
+# native Dynarmic test here drives. The native engine used by the tests is a
+# dev-dependency only.
+[lints]
+workspace = true
+
+[dependencies]
+vitars-core = { path = "../../src/vitars-core" }
+vitars-conformance-arm = { path = "../conformance-arm" }
+
+[dev-dependencies]
+vitars-native = { path = "../../src/vitars-native" }
+# So the renderer's own `tracing::debug` diagnostics (VITARS_GXP_VP_TRACE and the rest)
+# are VISIBLE in a test run. A report at debug with no subscriber is a diagnostic that
+# does not exist, and a conformance failure that cannot be attributed is a guess.
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+vitars-loader = { path = "../../src/vitars-loader" }

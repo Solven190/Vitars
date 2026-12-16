@@ -1,0 +1,3093 @@
+use super::*;
+
+#[cfg(test)]
+mod zero_timeout_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::{REG_COUNT, SP};
+
+    /// A preemptive state and a guest image, with the registers a call arrives with.
+    fn with<R>(f: impl FnOnce(&mut GuestCtx, &mut VitaState) -> R) -> R {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let mut regs = [0u32; REG_COUNT];
+        let mut vfp = [0u32; VFP_ARG_COUNT];
+        let mut bytes = vec![0u8; 0x4000];
+        let mut mem = SliceMemory(&mut bytes);
+        let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        f(&mut ctx, &mut st)
+    }
+
+    /// Guest address of the `SceUInt32` a polling caller points `pTimeout` at.
+    const TIMEOUT_PTR: u32 = 0x900;
+    /// Guest address of `sceKernelWaitEventFlag`'s `outBits`.
+    const OUT_PTR: u32 = 0x910;
+    /// A stack pointer for the one call whose `pTimeout` is a STACK argument.
+    const SP_ADDR: u32 = 0xA00;
+
+    #[test]
+    fn a_mutex_count_below_one_is_refused_without_taking_it() {
+        with(|ctx, st| {
+            let id = st.create_mutex(ctx, "m", 0, 0);
+            for count in [0u32, (-1i32) as u32] {
+                ctx.regs[0] = id as u32;
+                ctx.regs[1] = count;
+                ctx.regs[2] = 0;
+                assert!(matches!(lock_mutex(ctx, st, false), SvcOutcome::Continue));
+                assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_ILLEGAL_COUNT);
+            }
+            assert_eq!(
+                st.mutex_info(ctx, id).expect("a live mutex").3,
+                0,
+                "a refused count takes no level"
+            );
+            // An unknown id still reports itself first.
+            ctx.regs[0] = (id + 0x1000) as u32;
+            ctx.regs[1] = 0;
+            assert!(matches!(lock_mutex(ctx, st, false), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
+        });
+        // A fresh context per call, as dispatch builds one: the hostcall
+        // marshalling cursor is per-call state.
+        for count in [0u32, (-1i32) as u32] {
+            with(|ctx, st| {
+                let id = st.create_mutex(ctx, "m", 0, 0);
+                ctx.regs[0] = id as u32;
+                ctx.regs[1] = count;
+                unlock_mutex(ctx, st);
+                assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_ILLEGAL_COUNT);
+            });
+        }
+    }
+
+    #[test]
+    fn a_mutex_init_count_the_kernel_refuses_creates_nothing() {
+        for (attr, init) in [(0u32, -1i32), (0, 2)] {
+            with(|ctx, st| {
+                ctx.regs[0] = 0; // no name
+                ctx.regs[1] = attr;
+                ctx.regs[2] = init as u32;
+                ctx.regs[3] = 0;
+                create_mutex(ctx, st);
+                assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_ILLEGAL_COUNT);
+            });
+        }
+        // The same depth with the recursive attribute is a held mutex.
+        with(|ctx, st| {
+            st.set_current(1);
+            ctx.regs[0] = 0;
+            ctx.regs[1] = SCE_KERNEL_MUTEX_ATTR_RECURSIVE;
+            ctx.regs[2] = 2;
+            ctx.regs[3] = 0;
+            create_mutex(ctx, st);
+            let id = ctx.regs[0] as i32;
+            assert!(id > 0, "created, got {id:#x}");
+            assert_eq!(
+                st.mutex_info(ctx, id).map(|info| (info.2, info.3, info.4)),
+                Some((2, 2, 1))
+            );
+        });
+        // Single-thread model: ownership is not tracked, so the depth is
+        // recorded but not seeded - it must not freeze in the info report.
+        with(|ctx, st| {
+            st.set_preemptive(false);
+            ctx.regs[0] = 0;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = 1;
+            ctx.regs[3] = 0;
+            create_mutex(ctx, st);
+            let id = ctx.regs[0] as i32;
+            assert!(id > 0, "created, got {id:#x}");
+            assert_eq!(
+                st.mutex_info(ctx, id).map(|info| (info.2, info.3, info.4)),
+                Some((1, 0, 0))
+            );
+        });
+    }
+
+    /// THE WHOLE POINT. A POINTER TO ZERO IS NOT A NULL POINTER.
+    ///
+    /// Null `pTimeout` means "park until signalled"; a pointer to the value 0 means "do not
+    /// wait at all". This engine read a zero as infinite and parked every polling caller
+    /// forever - MEASURED as a retail sports title's `LoopSimulation` polling an asset
+    /// manager's semaphore through `EA::Thread::Semaphore::Wait(kTimeoutImmediate)` and never
+    /// coming back.
+    ///
+    /// Asserted on the OUTCOME and the return value, not on a log line: a diagnostic can be
+    /// right while the behaviour is wrong, and it is the `SvcOutcome::Block` that is the park.
+    #[test]
+    fn a_semaphore_poll_times_out_and_does_not_park() {
+        with(|ctx, st| {
+            let id = st.create_sema("poll", 0, 0, 1);
+            ctx.write_u32(TIMEOUT_PTR, 0);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = TIMEOUT_PTR;
+            let out = wait_sema(ctx, st);
+            assert!(matches!(out, SvcOutcome::Continue), "a poll must NOT park");
+            assert_eq!(
+                ctx.regs[0], SCE_KERNEL_ERROR_WAIT_TIMEOUT,
+                "and must say why"
+            );
+
+            // The count being available is still a plain success through the same path.
+            st.sema_signal(id, 1);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = TIMEOUT_PTR;
+            assert!(matches!(wait_sema(ctx, st), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], 0, "an available count is taken, not refused");
+        });
+    }
+
+    /// The NEGATIVE CONTROL for all four, and the reason the fix is an `Option` rather than a
+    /// second comparison against 0: a null `pTimeout` must still park forever. Without this
+    /// the fix could pass its own tests by never blocking at all.
+    #[test]
+    fn a_null_timeout_still_parks_forever() {
+        with(|ctx, st| {
+            let id = st.create_sema("wait", 0, 0, 1);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = 0; // NULL - wait forever
+            assert!(
+                matches!(wait_sema(ctx, st), SvcOutcome::Block),
+                "null still parks"
+            );
+        });
+    }
+
+    /// Signalling a cond that does not exist is refused, in every variant -
+    /// never-created and deleted alike - while a live cond signals fine.
+    #[test]
+    fn signalling_an_unknown_cond_is_refused() {
+        with(|ctx, st| {
+            // The refusal is not gated on the preemptive model.
+            st.set_preemptive(false);
+            ctx.regs[0] = 0x1234;
+            signal_cond(ctx, st, false);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
+            st.set_preemptive(true);
+            for all in [false, true] {
+                ctx.regs[0] = 0x1234;
+                signal_cond(ctx, st, all);
+                assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
+            }
+            ctx.regs[0] = 0x1234;
+            ctx.regs[1] = 2;
+            signal_cond_to(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
+
+            let mutex = st.create_mutex(ctx, "m", 0, 0);
+            let id = st.create_cond("", 0, mutex);
+            ctx.regs[0] = id as u32;
+            signal_cond(ctx, st, false);
+            assert_eq!(ctx.regs[0], 0, "a live cond signals fine");
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 2;
+            signal_cond_to(ctx, st);
+            assert_eq!(ctx.regs[0], 0, "a live cond signals to a non-waiter fine");
+
+            ctx.regs[0] = id as u32;
+            delete_cond(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            ctx.regs[0] = id as u32;
+            signal_cond(ctx, st, true);
+            assert_eq!(
+                ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_COND_ID,
+                "a deleted cond is unknown again"
+            );
+        });
+    }
+
+    /// Setting or clearing an event flag that does not exist is refused, as
+    /// info and delete already do; the wait keeps its degenerate-model
+    /// answer. One hostcall per `with`:
+    /// the argument cursor is per-call in production and does not reset here.
+    #[test]
+    fn setting_an_unknown_event_flag_is_refused() {
+        with(|ctx, st| {
+            st.set_preemptive(false);
+            ctx.regs[0] = 0x1234;
+            ctx.regs[1] = 1;
+            set_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+        });
+        with(|ctx, st| {
+            ctx.regs[0] = 0x1234;
+            ctx.regs[1] = 0;
+            clear_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+        });
+        with(|ctx, st| {
+            let id = st.create_event_flag(0);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            set_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], 0, "a live flag sets fine");
+            assert_eq!(st.event_pattern(id), 1);
+        });
+        with(|ctx, st| {
+            let id = st.create_event_flag(1);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0;
+            clear_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], 0, "a live flag clears fine");
+            assert_eq!(st.event_pattern(id), 0);
+        });
+        with(|ctx, st| {
+            let id = st.create_event_flag(0);
+            assert!(st.delete_event_flag(id));
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            set_event_flag(ctx, st);
+            assert_eq!(
+                ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID,
+                "a deleted flag is unknown again"
+            );
+        });
+    }
+
+    /// Polling an event flag that does not exist is refused in both models,
+    /// not answered `EVF_COND` or degenerate success; a live flag keeps both
+    /// of its answers. One hostcall per `with`.
+    #[test]
+    fn polling_an_unknown_event_flag_is_refused() {
+        for preemptive in [true, false] {
+            with(|ctx, st| {
+                st.set_preemptive(preemptive);
+                ctx.write_u32(OUT_PTR, 0xdead_beef);
+                ctx.regs[0] = 0x1234;
+                ctx.regs[1] = 1;
+                ctx.regs[2] = 0;
+                ctx.regs[3] = OUT_PTR;
+                poll_event_flag(ctx, st);
+                assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+                assert_eq!(ctx.read_u32(OUT_PTR), 0xdead_beef, "no pattern written");
+            });
+        }
+        with(|ctx, st| {
+            let id = st.create_event_flag(0);
+            ctx.write_u32(OUT_PTR, 0xdead_beef);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = OUT_PTR;
+            poll_event_flag(ctx, st);
+            assert_eq!(
+                ctx.regs[0], SCE_KERNEL_ERROR_EVF_COND,
+                "a live unsatisfied flag still reports its condition"
+            );
+            assert_eq!(ctx.read_u32(OUT_PTR), 0xdead_beef, "no pattern written");
+        });
+        with(|ctx, st| {
+            let id = st.create_event_flag(1);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = OUT_PTR;
+            poll_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], 0, "a live satisfied flag polls fine");
+            assert_eq!(ctx.read_u32(OUT_PTR), 1);
+        });
+        with(|ctx, st| {
+            st.set_preemptive(false);
+            let id = st.create_event_flag(1);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = OUT_PTR;
+            poll_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], 0, "the degenerate live answer is unchanged");
+            assert_eq!(ctx.read_u32(OUT_PTR), 1);
+        });
+        with(|ctx, st| {
+            let id = st.create_event_flag(0);
+            assert!(st.delete_event_flag(id));
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = OUT_PTR;
+            poll_event_flag(ctx, st);
+            assert_eq!(
+                ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID,
+                "a deleted flag is unknown again"
+            );
+        });
+    }
+
+    /// Cancelling an event flag releases its parked waiters with WAIT_CANCEL
+    /// and sets the pattern; refusals write nothing.
+    #[test]
+    fn cancelling_an_event_flag_releases_waiters_and_sets_the_pattern() {
+        // First call through dispatch with the raw NID: unhandled before this batch.
+        with(|ctx, st| {
+            let id = st.create_event_flag(0b0001);
+            st.set_current(2);
+            st.evf_block(id, 0b0010, 0, OUT_PTR, 0);
+            st.set_current(3);
+            st.evf_block(id, 0b0100, 0, OUT_PTR, 0);
+            st.set_current(9);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0b1000;
+            ctx.regs[2] = OUT_PTR;
+            assert!(matches!(
+                super::super::super::dispatch(0, 0x2A12_D9B7, ctx, st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(OUT_PTR), 2, "both waiters reported");
+            assert_eq!(st.take_wakes(), vec![2, 3]);
+            assert_eq!(st.take_resume_code(2), Some(0x8002_8007), "WAIT_CANCEL");
+            assert_eq!(st.take_resume_code(3), Some(0x8002_8007), "WAIT_CANCEL");
+            assert_eq!(st.event_pattern(id), 0b1000, "the pattern is replaced");
+        });
+        // The count pointer is optional, and a flag with no waiters reports none.
+        with(|ctx, st| {
+            let id = st.create_event_flag(0);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0b0110;
+            ctx.regs[2] = 0;
+            cancel_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(st.event_pattern(id), 0b0110);
+        });
+        // Unknown, wrong-family, simple-event and deleted ids are refused.
+        with(|ctx, st| {
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = 0x7777;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = OUT_PTR;
+            cancel_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
+        });
+        with(|ctx, st| {
+            let sema = st.create_sema("s", 0, 0, 1);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = sema as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = OUT_PTR;
+            cancel_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
+        });
+        with(|ctx, st| {
+            let id = st.create_simple_event(0, 0);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = OUT_PTR;
+            cancel_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
+            assert_eq!(st.event_pattern(id), 0, "the simple event is untouched");
+        });
+        with(|ctx, st| {
+            let id = st.create_event_flag(0);
+            assert!(st.delete_event_flag(id));
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = OUT_PTR;
+            cancel_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
+        });
+    }
+
+    /// Cancelling a semaphore sets its count; an id that names no semaphore is
+    /// refused with the semaphore family's unknown-id error and writes nothing.
+    #[test]
+    fn cancelling_a_semaphore_refuses_ids_that_name_no_semaphore() {
+        // A live semaphore still cancels and reports no waiters.
+        with(|ctx, st| {
+            let id = st.create_sema("s", 0, 0, 2);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = OUT_PTR;
+            cancel_sema(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(OUT_PTR), 0, "no waiters reported");
+            assert_eq!(st.sema_info(id).expect("a live semaphore").3, 1);
+        });
+        // Unknown, wrong-family and deleted ids report the semaphore error.
+        with(|ctx, st| {
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = 0x7777;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = OUT_PTR;
+            cancel_sema(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
+        });
+        with(|ctx, st| {
+            let timer = st.create_timer("t", 0);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = timer as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = OUT_PTR;
+            cancel_sema(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
+            assert!(st.timer_time_us(timer).is_some(), "the timer is untouched");
+        });
+        with(|ctx, st| {
+            let id = st.create_sema("s", 0, 0, 1);
+            assert!(st.delete_sema(id));
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = OUT_PTR;
+            cancel_sema(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
+        });
+    }
+
+    /// The callback spellings of the rwlock locks take the same lock as the
+    /// plain ones; ids naming no rwlock are refused with the family error.
+    #[test]
+    fn locking_an_rwlock_with_callbacks_takes_the_same_lock() {
+        // First call through dispatch with the raw NID: unhandled before this batch.
+        with(|ctx, st| {
+            let id = st.create_rwlock("rw", 0);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0;
+            assert!(matches!(
+                super::super::super::dispatch(0, 0x2D4A_62B7, ctx, st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(st.rwlock_info(id).expect("a live rwlock").2, 1);
+        });
+        with(|ctx, st| {
+            let id = st.create_rwlock("rw", 0);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0;
+            assert!(matches!(
+                super::super::super::dispatch(0, 0xA477_7082, ctx, st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], 0);
+            let info = st.rwlock_info(id).expect("a live rwlock");
+            assert_eq!((info.2, info.3), (1, 1), "the caller holds the write lock");
+        });
+        // Unknown, wrong-family and deleted ids report the rwlock error.
+        for nid in [0x2D4A_62B7u32, 0xA477_7082] {
+            with(|ctx, st| {
+                ctx.regs[0] = 0x7777;
+                ctx.regs[1] = 0;
+                assert!(matches!(
+                    super::super::super::dispatch(0, nid, ctx, st),
+                    SvcOutcome::Continue
+                ));
+                assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
+            });
+            with(|ctx, st| {
+                let timer = st.create_timer("t", 0);
+                ctx.regs[0] = timer as u32;
+                ctx.regs[1] = 0;
+                assert!(matches!(
+                    super::super::super::dispatch(0, nid, ctx, st),
+                    SvcOutcome::Continue
+                ));
+                assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
+                assert!(st.timer_time_us(timer).is_some(), "the timer is untouched");
+            });
+            with(|ctx, st| {
+                let id = st.create_rwlock("rw", 0);
+                assert!(st.delete_rwlock(id));
+                ctx.regs[0] = id as u32;
+                ctx.regs[1] = 0;
+                assert!(matches!(
+                    super::super::super::dispatch(0, nid, ctx, st),
+                    SvcOutcome::Continue
+                ));
+                assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
+            });
+        }
+    }
+
+    /// The callback spelling of the cond wait is the same wait: a live cond
+    /// polls with WAIT_TIMEOUT, unknown and deleted ids are refused.
+    #[test]
+    fn waiting_on_a_cond_with_callbacks_is_the_same_wait() {
+        // First call through dispatch with the raw NID: unhandled before this batch.
+        with(|ctx, st| {
+            let mutex = st.create_mutex(ctx, "m", 0, 0);
+            let id = st.create_cond("", 0, mutex);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = TIMEOUT_PTR;
+            assert!(matches!(
+                super::super::super::dispatch(0, 0x4CE4_2CE2, ctx, st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+        });
+        with(|ctx, st| {
+            ctx.regs[0] = 0x7777;
+            ctx.regs[1] = 0;
+            assert!(matches!(
+                super::super::super::dispatch(0, 0x4CE4_2CE2, ctx, st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
+        });
+        with(|ctx, st| {
+            let mutex = st.create_mutex(ctx, "m", 0, 0);
+            let id = st.create_cond("", 0, mutex);
+            ctx.regs[0] = id as u32;
+            delete_cond(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0;
+            assert!(matches!(
+                super::super::super::dispatch(0, 0x4CE4_2CE2, ctx, st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
+        });
+    }
+
+    /// Cancelling a mutex releases its parked lockers with WAIT_CANCEL and resets
+    /// the lock to the caller's count; refusals write nothing and leave it untouched.
+    #[test]
+    fn cancelling_a_mutex_releases_waiters_and_resets_the_lock() {
+        // First call through dispatch with the raw NID: unhandled before this batch.
+        // A third party cancels a held, contended table mutex to a depth of one.
+        with(|ctx, st| {
+            st.set_mutex_table(0x2000);
+            let id = st.create_mutex(ctx, "m", 0, 0);
+            assert!(st.mutex_lock(ctx, id), "thread 1 holds it");
+            st.set_current(2);
+            assert!(!st.mutex_lock(ctx, id), "thread 2 parks on it");
+            st.set_current(3);
+            assert!(!st.mutex_lock(ctx, id), "thread 3 parks on it");
+            st.set_current(9);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = OUT_PTR;
+            assert!(matches!(
+                super::super::super::dispatch(0, 0x2144_890D, ctx, st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(OUT_PTR), 2, "both waiters reported");
+            assert_eq!(st.take_wakes(), vec![2, 3]);
+            assert_eq!(st.take_resume_code(2), Some(0x8002_8007), "WAIT_CANCEL");
+            assert_eq!(st.take_resume_code(3), Some(0x8002_8007), "WAIT_CANCEL");
+            let info = st.mutex_info(ctx, id).expect("a live mutex");
+            assert_eq!((info.3, info.4, info.5), (1, 9, 0), "caller owns it now");
+            let entry = crate::vita::kmutex::entry_addr(0x2000, id);
+            assert_eq!(
+                ctx.read_u32(entry + crate::vita::kmutex::off::WAITERS),
+                0,
+                "the table waiter count is republished"
+            );
+        });
+        // A count at or below zero leaves the mutex free, whoever held it.
+        for new_count in [0, -1] {
+            with(|ctx, st| {
+                let id = st.create_mutex(ctx, "m", 0, 0);
+                assert!(st.mutex_lock(ctx, id));
+                st.set_current(2);
+                assert!(!st.mutex_lock(ctx, id));
+                st.set_current(9);
+                ctx.regs[0] = id as u32;
+                ctx.regs[1] = new_count as u32;
+                ctx.regs[2] = OUT_PTR;
+                cancel_mutex(ctx, st);
+                assert_eq!(ctx.regs[0], 0);
+                assert_eq!(ctx.read_u32(OUT_PTR), 1);
+                assert_eq!(st.take_resume_code(2), Some(0x8002_8007));
+                let info = st.mutex_info(ctx, id).expect("a live mutex");
+                assert_eq!((info.3, info.4, info.5), (0, 0, 0), "free, nobody waiting");
+            });
+        }
+        // A recursive mutex resets to the deeper count; a non-recursive one refuses
+        // that depth, writes nothing, and keeps its owner and waiter.
+        with(|ctx, st| {
+            let id = st.create_mutex(ctx, "m", SCE_KERNEL_MUTEX_ATTR_RECURSIVE, 0);
+            st.set_current(9);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 2;
+            ctx.regs[2] = 0; // the count pointer is optional
+            cancel_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            let info = st.mutex_info(ctx, id).expect("a live mutex");
+            assert_eq!((info.3, info.4), (2, 9));
+        });
+        with(|ctx, st| {
+            let id = st.create_mutex(ctx, "m", 0, 0);
+            assert!(st.mutex_lock(ctx, id), "thread 1 holds it");
+            st.set_current(2);
+            assert!(!st.mutex_lock(ctx, id), "thread 2 parks on it");
+            st.set_current(9);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 2;
+            ctx.regs[2] = OUT_PTR;
+            cancel_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_ILLEGAL_COUNT);
+            assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
+            assert!(st.take_wakes().is_empty(), "the waiter stays parked");
+            let info = st.mutex_info(ctx, id).expect("a live mutex");
+            assert_eq!((info.3, info.4, info.5), (1, 1, 1), "untouched");
+        });
+        // Unknown, wrong-family and deleted ids report the mutex family's error.
+        with(|ctx, st| {
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = 0x7777;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = OUT_PTR;
+            cancel_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
+        });
+        with(|ctx, st| {
+            let sema = st.create_sema("s", 0, 0, 1);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = sema as u32;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = OUT_PTR;
+            cancel_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
+            assert!(st.sema_exists(sema), "the semaphore is untouched");
+        });
+        with(|ctx, st| {
+            let id = st.create_mutex(ctx, "m", 0, 0);
+            assert!(st.delete_mutex(ctx, id));
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = OUT_PTR;
+            cancel_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 42, "refusal writes nothing");
+        });
+        // Single-thread model: ownership is not tracked, so a positive count is
+        // accepted and reported with no waiters, but no depth is seeded.
+        with(|ctx, st| {
+            st.set_preemptive(false);
+            let id = st.create_mutex(ctx, "m", 0, 0);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = OUT_PTR;
+            cancel_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(OUT_PTR), 0);
+            let info = st.mutex_info(ctx, id).expect("a live mutex");
+            assert_eq!((info.3, info.4), (0, 0), "no frozen depth");
+        });
+        // A cond waiter queued re-acquiring keeps its own resume code, as at delete.
+        with(|ctx, st| {
+            let mutex = st.create_mutex(ctx, "m", 0, 0);
+            let cond = st.create_cond("", 0, mutex);
+            st.set_current(2);
+            assert!(st.mutex_lock(ctx, mutex));
+            st.cond_wait(ctx, cond, 0);
+            st.set_current(1);
+            assert!(st.mutex_lock(ctx, mutex), "thread 1 takes the released mutex");
+            assert!(st.delete_cond(ctx, cond));
+            st.set_current(9);
+            ctx.regs[0] = mutex as u32;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = OUT_PTR;
+            cancel_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(OUT_PTR), 1);
+            assert_eq!(st.take_wakes(), vec![2]);
+            assert_eq!(st.take_resume_code(2), Some(0x8002_81A4));
+            assert_eq!(st.take_resume_code(2), None, "no stale second code");
+        });
+    }
+
+    /// Cancelling a reader/writer lock releases its parked lockers with
+    /// WAIT_CANCEL, split by mode, and resets the lock; a failed cancel zeroes
+    /// both counts and leaves the lock untouched.
+    #[test]
+    fn cancelling_an_rwlock_releases_waiters_and_resets_the_lock() {
+        use crate::host_calls::RwLockResult as R;
+        // First call through dispatch with the raw NID: unhandled before this batch.
+        // A third party cancels a read-held lock with writers and a reader parked.
+        with(|ctx, st| {
+            let id = st.create_rwlock("rw", 0);
+            assert_eq!(st.rwlock_try(id, false), R::Done, "thread 1 reads");
+            st.set_current(2);
+            assert_eq!(st.rwlock_try(id, true), R::Busy);
+            st.rwlock_block(id, true, None);
+            st.set_current(3);
+            assert_eq!(st.rwlock_try(id, false), R::Busy, "a writer is queued");
+            st.rwlock_block(id, false, None);
+            st.set_current(4);
+            assert_eq!(st.rwlock_try(id, true), R::Busy);
+            st.rwlock_block(id, true, None);
+            st.set_current(9);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.write_u32(OUT_PTR + 4, 43);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = OUT_PTR;
+            ctx.regs[2] = OUT_PTR + 4;
+            ctx.regs[3] = 0;
+            assert!(matches!(
+                super::super::super::dispatch(0, 0x190C_A94B, ctx, st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(OUT_PTR), 1, "one reader released");
+            assert_eq!(ctx.read_u32(OUT_PTR + 4), 2, "two writers released");
+            assert_eq!(st.take_wakes(), vec![2, 4, 3], "writers first");
+            for thid in [2, 3, 4] {
+                assert_eq!(st.take_resume_code(thid), Some(0x8002_8007), "WAIT_CANCEL");
+                assert_eq!(st.take_resume_code(thid), None, "no stale second code");
+            }
+            let info = st.rwlock_info(id).expect("a live rwlock");
+            assert_eq!((info.2, info.3, info.4, info.5), (0, 0, 0, 0), "free");
+            st.set_current(1);
+            assert_eq!(st.rwlock_unlock(id, false), R::NotOwned, "holders dropped");
+            st.set_current(5);
+            assert_eq!(st.rwlock_try(id, true), R::Done, "a writer gets in now");
+        });
+        // Flag 1 leaves the caller holding the write lock, whoever held it; the
+        // count pointers are optional.
+        with(|ctx, st| {
+            let id = st.create_rwlock("rw", 0);
+            assert_eq!(st.rwlock_try(id, false), R::Done, "thread 1 reads");
+            st.set_current(2);
+            assert_eq!(st.rwlock_try(id, false), R::Done, "thread 2 reads");
+            st.set_current(3);
+            assert_eq!(st.rwlock_try(id, true), R::Busy);
+            st.rwlock_block(id, true, None);
+            st.set_current(9);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = 1;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(st.take_wakes(), vec![3]);
+            assert_eq!(st.take_resume_code(3), Some(0x8002_8007));
+            let info = st.rwlock_info(id).expect("a live rwlock");
+            assert_eq!((info.2, info.3), (1, 9), "the caller writes now");
+            st.set_current(1);
+            assert_eq!(st.rwlock_unlock(id, false), R::NotOwned, "readers dropped");
+            st.set_current(9);
+            assert_eq!(st.rwlock_unlock(id, true), R::Done);
+        });
+        // The caller already holding it is no obstacle, recursive or not: the
+        // reset replaces its hold with exactly one write level under flag 1.
+        with(|ctx, st| {
+            let id = st.create_rwlock("rw", 0);
+            st.set_current(9);
+            assert_eq!(st.rwlock_try(id, false), R::Done, "the caller reads");
+            st.set_current(2);
+            assert_eq!(st.rwlock_try(id, true), R::Busy);
+            st.rwlock_block(id, true, None);
+            st.set_current(9);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = OUT_PTR;
+            ctx.regs[3] = 1;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(OUT_PTR), 1, "one writer released");
+            let info = st.rwlock_info(id).expect("a live rwlock");
+            assert_eq!((info.2, info.3), (1, 9), "read hold replaced by write");
+        });
+        with(|ctx, st| {
+            let id = st.create_rwlock("rw", 0x02);
+            st.set_current(9);
+            assert_eq!(st.rwlock_try(id, true), R::Done);
+            assert_eq!(st.rwlock_try(id, true), R::Done);
+            assert_eq!(st.rwlock_try(id, false), R::Done);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = 1;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            let info = st.rwlock_info(id).expect("a live rwlock");
+            assert_eq!((info.2, info.3), (1, 9), "depth reset to one");
+        });
+        // Flag 0 frees a lock the caller itself writes.
+        with(|ctx, st| {
+            let id = st.create_rwlock("rw", 0);
+            st.set_current(9);
+            assert_eq!(st.rwlock_try(id, true), R::Done);
+            st.set_current(2);
+            assert_eq!(st.rwlock_try(id, false), R::Busy);
+            st.rwlock_block(id, false, None);
+            st.set_current(9);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = OUT_PTR;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = 0;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(OUT_PTR), 1, "one reader released");
+            let info = st.rwlock_info(id).expect("a live rwlock");
+            assert_eq!((info.2, info.3), (0, 0), "free");
+        });
+        // A flag outside 0 and 1 is refused, compared unsigned; the counts read
+        // 0 and the holder and waiter are untouched.
+        for flag in [2u32, (-1i32) as u32] {
+            with(|ctx, st| {
+                let id = st.create_rwlock("rw", 0);
+                assert_eq!(st.rwlock_try(id, true), R::Done, "thread 1 writes");
+                st.set_current(2);
+                assert_eq!(st.rwlock_try(id, false), R::Busy);
+                st.rwlock_block(id, false, None);
+                st.set_current(9);
+                ctx.write_u32(OUT_PTR, 42);
+                ctx.write_u32(OUT_PTR + 4, 43);
+                ctx.regs[0] = id as u32;
+                ctx.regs[1] = OUT_PTR;
+                ctx.regs[2] = OUT_PTR + 4;
+                ctx.regs[3] = flag;
+                cancel_rwlock(ctx, st);
+                assert_eq!(ctx.regs[0], 0x8002_000A, "INVALID_FLAGS");
+                assert_eq!(ctx.read_u32(OUT_PTR), 0, "counts read 0 on failure");
+                assert_eq!(ctx.read_u32(OUT_PTR + 4), 0, "counts read 0 on failure");
+                assert!(st.take_wakes().is_empty(), "the waiter stays parked");
+                let info = st.rwlock_info(id).expect("a live rwlock");
+                assert_eq!((info.2, info.3, info.4), (1, 1, 1), "untouched");
+            });
+        }
+        // Unknown, wrong-family and deleted ids report the rwlock family's
+        // error and zero the counts. The flag is checked once the uid names an
+        // object and before its class: a wrong-family uid with a bad flag
+        // reports the flag, a uid naming nothing reports itself unknown.
+        with(|ctx, st| {
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.write_u32(OUT_PTR + 4, 43);
+            ctx.regs[0] = 0x7777;
+            ctx.regs[1] = OUT_PTR;
+            ctx.regs[2] = OUT_PTR + 4;
+            ctx.regs[3] = 0;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 0);
+            assert_eq!(ctx.read_u32(OUT_PTR + 4), 0);
+        });
+        with(|ctx, st| {
+            ctx.regs[0] = 0x7777;
+            ctx.regs[1] = OUT_PTR;
+            ctx.regs[2] = OUT_PTR + 4;
+            ctx.regs[3] = 2;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
+        });
+        with(|ctx, st| {
+            let sema = st.create_sema("s", 0, 0, 1);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = sema as u32;
+            ctx.regs[1] = OUT_PTR;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = 0;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 0);
+            assert!(st.sema_exists(sema), "the semaphore is untouched");
+        });
+        with(|ctx, st| {
+            let sema = st.create_sema("s", 0, 0, 1);
+            ctx.regs[0] = sema as u32;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = 2;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], 0x8002_000A, "INVALID_FLAGS");
+            assert!(st.sema_exists(sema), "the semaphore is untouched");
+        });
+        with(|ctx, st| {
+            let timer = st.create_timer("t", 0);
+            ctx.regs[0] = timer as u32;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = 2;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], 0x8002_000A, "INVALID_FLAGS");
+            assert!(st.timer_time_us(timer).is_some(), "the timer is untouched");
+        });
+        with(|ctx, st| {
+            let id = st.create_rwlock("rw", 0);
+            assert!(st.delete_rwlock(id));
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = OUT_PTR;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = 2;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
+            assert_eq!(ctx.read_u32(OUT_PTR), 0);
+        });
+        // Single-thread model: ownership is not tracked, so flag 1 is accepted
+        // and reports no waiters, but no write hold is seeded; an unknown id is
+        // still refused.
+        with(|ctx, st| {
+            st.set_preemptive(false);
+            let id = st.create_rwlock("rw", 0);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.write_u32(OUT_PTR + 4, 43);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = OUT_PTR;
+            ctx.regs[2] = OUT_PTR + 4;
+            ctx.regs[3] = 1;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(OUT_PTR), 0);
+            assert_eq!(ctx.read_u32(OUT_PTR + 4), 0);
+            let info = st.rwlock_info(id).expect("a live rwlock");
+            assert_eq!((info.2, info.3), (0, 0), "no frozen hold");
+        });
+        with(|ctx, st| {
+            st.set_preemptive(false);
+            ctx.regs[0] = 0x7777;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = 0;
+            cancel_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
+        });
+    }
+
+    /// Deleting a kernel object destroys it: parked waiters are released with
+    /// WAIT_DELETE, later operations report the id unknown, and a second delete
+    /// reports it too. Close, by contrast, drops only a reference and keeps the
+    /// object live.
+    #[test]
+    fn deleting_sync_objects_releases_waiters_and_forgets_them() {
+        // Mutex: table entry freed, parked locker released.
+        with(|ctx, st| {
+            st.set_mutex_table(0x2000);
+            let id = st.create_mutex(ctx, "m", 0, 0);
+            let entry = crate::vita::kmutex::entry_addr(0x2000, id);
+            assert_eq!(ctx.read_u32(entry), id as u32, "the entry is claimed");
+            assert!(st.mutex_lock(ctx, id), "thread 1 holds it");
+            st.set_current(2);
+            assert!(!st.mutex_lock(ctx, id), "thread 2 parks on it");
+            st.set_current(1);
+            ctx.regs[0] = id as u32;
+            delete_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(st.take_wakes(), vec![2]);
+            assert_eq!(
+                st.take_resume_code(2),
+                Some(crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE)
+            );
+            assert!(st.mutex_info(ctx, id).is_none(), "the record is gone");
+            assert_eq!(ctx.read_u32(entry), 0, "the table entry is freed");
+            ctx.regs[0] = id as u32;
+            delete_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
+        });
+        // Semaphore: parked waiter released, name no longer resolves.
+        with(|ctx, st| {
+            let id = st.create_sema("s", 0, 0, 1);
+            st.set_current(2);
+            st.sema_block(id, 1, 0);
+            st.set_current(1);
+            assert!(st.delete_sema(id));
+            assert_eq!(st.take_wakes(), vec![2]);
+            assert_eq!(
+                st.take_resume_code(2),
+                Some(crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE)
+            );
+            assert!(!st.sema_exists(id));
+            assert_eq!(st.sema_by_name("s"), None);
+            assert!(!st.delete_sema(id), "a second delete reports unknown");
+            let _ = ctx;
+        });
+        // Cond: waiter released with WAIT_DELETE_COND holding its mutex again.
+        with(|ctx, st| {
+            let mutex = st.create_mutex(ctx, "m", 0, 0);
+            let id = st.create_cond("", 0, mutex);
+            st.set_current(2);
+            assert!(st.mutex_lock(ctx, mutex));
+            st.cond_wait(ctx, id, 0);
+            st.set_current(1);
+            ctx.regs[0] = id as u32;
+            delete_cond(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(st.take_wakes(), vec![2]);
+            assert_eq!(st.take_resume_code(2), Some(0x8002_81A4));
+            assert_eq!(
+                st.mutex_info(ctx, mutex).expect("a live mutex").4,
+                2,
+                "the waiter re-acquired its mutex before resuming"
+            );
+            assert!(!st.cond_exists(id));
+            ctx.regs[0] = id as u32;
+            delete_cond(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
+        });
+        // Event flag: parked waiter released, flag forgotten.
+        with(|ctx, st| {
+            let id = st.create_event_flag(0);
+            st.set_current(2);
+            st.evf_block(id, 1, 0, 0, 0);
+            st.set_current(1);
+            assert!(st.delete_event_flag(id));
+            assert_eq!(st.take_wakes(), vec![2]);
+            assert_eq!(
+                st.take_resume_code(2),
+                Some(crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE)
+            );
+            assert!(!st.evf_exists(id));
+            assert!(!st.delete_event_flag(id));
+            let _ = ctx;
+        });
+        // Cond deleted under contention, then its mutex deleted: the waiter queued
+        // re-acquiring keeps exactly its WAIT_DELETE_COND code, no stale second code.
+        with(|ctx, st| {
+            let mutex = st.create_mutex(ctx, "m", 0, 0);
+            let cond = st.create_cond("", 0, mutex);
+            st.set_current(2);
+            assert!(st.mutex_lock(ctx, mutex));
+            st.cond_wait(ctx, cond, 0);
+            st.set_current(1);
+            assert!(
+                st.mutex_lock(ctx, mutex),
+                "thread 1 takes the released mutex"
+            );
+            ctx.regs[0] = cond as u32;
+            delete_cond(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            ctx.regs[0] = mutex as u32;
+            delete_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(st.take_wakes(), vec![2]);
+            assert_eq!(st.take_resume_code(2), Some(0x8002_81A4));
+            assert_eq!(st.take_resume_code(2), None, "no stale second code");
+        });
+        // Close keeps the object live.
+        with(|ctx, st| {
+            let id = st.create_mutex(ctx, "m", 0, 0);
+            ctx.regs[0] = id as u32;
+            close_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert!(
+                st.mutex_exists(id),
+                "close drops a reference, not the object"
+            );
+        });
+    }
+
+    /// Closing a live object drops only a reference, so it stays live; closing an id
+    /// that names no object of the family - never created or already deleted - is
+    /// refused with that family's unknown-id error. One hostcall per fresh context,
+    /// as dispatch builds one: the marshalling cursor is per-call state.
+    #[test]
+    fn closing_an_unknown_sync_object_is_refused() {
+        // Live objects close cleanly and stay live.
+        with(|ctx, st| {
+            let id = st.create_sema("s", 0, 0, 1);
+            ctx.regs[0] = id as u32;
+            close_sema(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert!(st.sema_exists(id));
+        });
+        with(|ctx, st| {
+            let id = st.create_event_flag(0);
+            ctx.regs[0] = id as u32;
+            close_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert!(st.evf_exists(id));
+        });
+        with(|ctx, st| {
+            let mutex = st.create_mutex(ctx, "m", 0, 0);
+            let id = st.create_cond("", 0, mutex);
+            ctx.regs[0] = id as u32;
+            close_cond(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert!(st.cond_exists(id));
+        });
+        with(|ctx, st| {
+            let id = st.create_rwlock("r", 0);
+            ctx.regs[0] = id as u32;
+            close_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert!(st.rwlock_info(id).is_some());
+        });
+        with(|ctx, st| {
+            let id = st.create_timer("t", 0);
+            ctx.regs[0] = id as u32;
+            close_timer(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert!(st.timer_time_us(id).is_some());
+        });
+        // Unknown ids are refused per family.
+        with(|ctx, st| {
+            ctx.regs[0] = 0x7777;
+            close_mutex(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
+        });
+        with(|ctx, st| {
+            ctx.regs[0] = 0x7777;
+            close_sema(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
+        });
+        with(|ctx, st| {
+            ctx.regs[0] = 0x7777;
+            close_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+        });
+        with(|ctx, st| {
+            ctx.regs[0] = 0x7777;
+            close_cond(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
+        });
+        with(|ctx, st| {
+            ctx.regs[0] = 0x7777;
+            close_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
+        });
+        with(|ctx, st| {
+            ctx.regs[0] = 0x7777;
+            close_timer(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID);
+        });
+        // A simple event is not an event flag, despite the shared storage.
+        with(|ctx, st| {
+            let id = st.create_simple_event(0, 0);
+            ctx.regs[0] = id as u32;
+            close_event_flag(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+            assert!(st.simple_event_mode(id).is_some());
+        });
+        // A deleted object is unknown again.
+        with(|ctx, st| {
+            let mutex = st.create_mutex(ctx, "m", 0, 0);
+            let id = st.create_cond("", 0, mutex);
+            assert!(st.delete_cond(ctx, id));
+            ctx.regs[0] = id as u32;
+            close_cond(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
+        });
+        with(|ctx, st| {
+            let id = st.create_rwlock("r", 0);
+            assert!(st.delete_rwlock(id));
+            ctx.regs[0] = id as u32;
+            close_rwlock(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID);
+        });
+        with(|ctx, st| {
+            let id = st.create_timer("t", 0);
+            assert!(st.timer_delete(id));
+            ctx.regs[0] = id as u32;
+            close_timer(ctx, st);
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID);
+        });
+    }
+
+    /// A cond poll must not park - and must not RELEASE THE MUTEX either. A timed-out cond
+    /// wait re-acquires its mutex before returning, so the state a poll leaves behind has to
+    /// be the state it arrived with; dropping the mutex and handing back a timeout would be a
+    /// silent unlock the caller never asked for.
+    #[test]
+    fn a_cond_poll_times_out_without_releasing_the_mutex() {
+        with(|ctx, st| {
+            let mutex = st.create_mutex(ctx, "m", 0, 0);
+            let id = st.create_cond("", 0, mutex);
+            assert!(st.mutex_lock(ctx, mutex), "the caller holds it going in");
+            ctx.write_u32(TIMEOUT_PTR, 0);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = TIMEOUT_PTR;
+            let out = wait_cond(ctx, st);
+            assert!(matches!(out, SvcOutcome::Continue), "a poll must NOT park");
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+            let owner = st.mutex_info(ctx, mutex).expect("a live mutex").4;
+            assert_eq!(
+                owner, 1,
+                "the mutex is still ours - a poll must not unlock it"
+            );
+        });
+    }
+
+    /// An event-flag poll whose bits are not set times out rather than parking. NOT
+    /// `SCE_KERNEL_ERROR_EVF_COND`: that is `sceKernelPollEventFlag`'s own answer, and this is
+    /// a WAIT whose deadline is now, so it must agree with the deadline path.
+    #[test]
+    fn an_event_flag_poll_times_out_and_does_not_park() {
+        with(|ctx, st| {
+            let id = st.create_event_flag(0);
+            ctx.write_u32(TIMEOUT_PTR, 0);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1; // waiting on bit 0, which is clear
+            ctx.regs[2] = 0;
+            ctx.regs[3] = OUT_PTR;
+            // `pTimeout` is argument FIVE, so AAPCS puts it on the STACK, not in r4 -
+            // `GuestCtx::arg(4)` reads `[sp]`. Getting this wrong is what the first run of
+            // this test caught, and it would have silently tested nothing.
+            ctx.regs[SP] = SP_ADDR;
+            ctx.write_u32(SP_ADDR, TIMEOUT_PTR);
+            let out = wait_event_flag(ctx, st);
+            assert!(matches!(out, SvcOutcome::Continue), "a poll must NOT park");
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+
+            // A pattern that IS satisfied still succeeds through the same call.
+            st.event_set_wake(id, 1);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 1;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = OUT_PTR;
+            ctx.regs[SP] = SP_ADDR;
+            ctx.write_u32(SP_ADDR, TIMEOUT_PTR);
+            assert!(matches!(wait_event_flag(ctx, st), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], 0, "a satisfied wait is not a timeout");
+        });
+    }
+}
+
+#[cfg(test)]
+mod rwlock_tests {
+    use super::*;
+    use crate::host_calls::RwLockResult as R;
+    use crate::world::DeterministicWorld;
+
+    const RECURSIVE: u32 = 0x02;
+
+    fn state() -> VitaState {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        st
+    }
+
+    fn as_thread(st: &mut VitaState, thid: i32) -> &mut VitaState {
+        st.set_current(thid);
+        st
+    }
+
+    /// Readers share; a writer parks behind them and is let in, and woken, by the LAST
+    /// reader's release - not the first.
+    #[test]
+    fn readers_share_and_the_last_release_admits_a_writer() {
+        let mut st = state();
+        let id = st.create_rwlock("l", 0);
+        assert_eq!(as_thread(&mut st, 1).rwlock_try(id, false), R::Done);
+        assert_eq!(as_thread(&mut st, 2).rwlock_try(id, false), R::Done);
+        assert_eq!(as_thread(&mut st, 3).rwlock_try(id, true), R::Busy);
+        st.rwlock_block(id, true, None);
+        assert_eq!(as_thread(&mut st, 1).rwlock_unlock(id, false), R::Done);
+        assert!(st.take_wakes().is_empty(), "one reader still holds it");
+        assert_eq!(as_thread(&mut st, 2).rwlock_unlock(id, false), R::Done);
+        assert_eq!(st.take_wakes(), vec![3]);
+        // Thread 3 now OWNS it for writing: its release is legal, another thread's is not.
+        assert_eq!(as_thread(&mut st, 1).rwlock_unlock(id, true), R::NotOwned);
+        assert_eq!(as_thread(&mut st, 3).rwlock_unlock(id, true), R::Done);
+    }
+
+    /// A queued writer holds back a reader that arrives after it, and the reader gets in once
+    /// the writer has been and gone.
+    #[test]
+    fn a_queued_writer_is_not_overtaken_by_a_later_reader() {
+        let mut st = state();
+        let id = st.create_rwlock("l", 0);
+        assert_eq!(as_thread(&mut st, 1).rwlock_try(id, false), R::Done);
+        assert_eq!(as_thread(&mut st, 2).rwlock_try(id, true), R::Busy);
+        st.rwlock_block(id, true, None);
+        assert_eq!(as_thread(&mut st, 3).rwlock_try(id, false), R::Busy);
+        st.rwlock_block(id, false, None);
+        as_thread(&mut st, 1).rwlock_unlock(id, false);
+        assert_eq!(st.take_wakes(), vec![2], "the writer first");
+        as_thread(&mut st, 2).rwlock_unlock(id, true);
+        assert_eq!(st.take_wakes(), vec![3]);
+    }
+
+    /// Re-taking a NON-recursive lock is refused with the kernel's error rather than parking
+    /// the thread on itself; a recursive one nests, read under write included.
+    #[test]
+    fn recursion_follows_the_attribute() {
+        let mut st = state();
+        let plain = st.create_rwlock("p", 0);
+        assert_eq!(st.rwlock_try(plain, true), R::Done);
+        assert_eq!(st.rwlock_try(plain, true), R::Recursive);
+        assert_eq!(st.rwlock_try(plain, false), R::Recursive);
+        let rec = st.create_rwlock("r", RECURSIVE);
+        assert_eq!(st.rwlock_try(rec, true), R::Done);
+        assert_eq!(st.rwlock_try(rec, true), R::Done);
+        assert_eq!(st.rwlock_try(rec, false), R::Done);
+        assert_eq!(st.rwlock_unlock(rec, false), R::Done);
+        assert_eq!(st.rwlock_unlock(rec, true), R::Done);
+        assert_eq!(
+            as_thread(&mut st, 2).rwlock_try(rec, false),
+            R::Busy,
+            "still write-held once"
+        );
+        assert_eq!(as_thread(&mut st, 1).rwlock_unlock(rec, true), R::Done);
+        assert_eq!(as_thread(&mut st, 2).rwlock_try(rec, false), R::Done);
+    }
+
+    /// A timed writer that gives up leaves the queue with WAIT_TIMEOUT, and the reader it was
+    /// holding back is let in by its leaving.
+    #[test]
+    fn a_timed_out_writer_releases_the_readers_behind_it() {
+        let mut st = state();
+        let id = st.create_rwlock("l", 0);
+        assert_eq!(as_thread(&mut st, 1).rwlock_try(id, false), R::Done);
+        assert_eq!(as_thread(&mut st, 2).rwlock_try(id, true), R::Busy);
+        st.rwlock_block(id, true, Some(100));
+        assert_eq!(as_thread(&mut st, 3).rwlock_try(id, false), R::Busy);
+        st.rwlock_block(id, false, None);
+        let now = st.now_us();
+        st.advance_time_to(now + 100);
+        let mut woke = st.take_wakes();
+        woke.sort();
+        assert_eq!(woke, vec![2, 3]);
+        assert_eq!(st.take_resume_code(2), Some(SCE_KERNEL_ERROR_WAIT_TIMEOUT));
+        assert_eq!(
+            st.take_resume_code(3),
+            None,
+            "the reader was GRANTED, not timed out"
+        );
+    }
+
+    /// Deleting a lock with parked lockers releases them with WAIT_DELETE.
+    #[test]
+    fn delete_wakes_the_parked_with_wait_delete() {
+        let mut st = state();
+        let id = st.create_rwlock("l", 0);
+        assert_eq!(st.rwlock_try(id, true), R::Done);
+        assert_eq!(as_thread(&mut st, 2).rwlock_try(id, true), R::Busy);
+        st.rwlock_block(id, true, None);
+        assert!(st.delete_rwlock(id));
+        assert_eq!(st.take_wakes(), vec![2]);
+        assert_eq!(
+            st.take_resume_code(2),
+            Some(crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE)
+        );
+        assert_eq!(st.rwlock_try(id, false), R::Unknown);
+    }
+}
+
+#[cfg(test)]
+mod rwlock_info_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    const INFO: u32 = 0x1000;
+
+    /// The info struct reads back the lock's live holders and its parked threads split by
+    /// mode, at the published offsets; an unknown id is refused.
+    #[test]
+    fn info_reports_holders_and_waiters_by_mode() {
+        // A FRESH context per call: `#[hostcall]` reads its arguments through the context's
+        // cursor, so a reused one would hand the second call the first call's tail.
+        fn info(bytes: &mut [u8], st: &mut VitaState, id: u32) -> u32 {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            (regs[0], regs[1]) = (id, INFO);
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            get_rwlock_info(&mut ctx, st);
+            regs[0]
+        }
+        let word = |b: &[u8], a: u32| u32::from_le_bytes(b[a as usize..a as usize + 4].try_into().unwrap());
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        let mut bytes = vec![0u8; 0x4000];
+        let id = st.create_rwlock("Lock", 0x02);
+        st.set_current(1);
+        st.rwlock_try(id, true);
+        st.rwlock_try(id, true);
+        st.set_current(2);
+        st.rwlock_block(id, false, None);
+        st.set_current(3);
+        st.rwlock_block(id, true, None);
+        st.set_current(4);
+        st.rwlock_block(id, false, None);
+        let end = (INFO + RW_LOCK_INFO_SIZE) as usize;
+        bytes[end..end + 4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        assert_eq!(info(&mut bytes, &mut st, id as u32), 0);
+        assert_eq!(word(&bytes, INFO), RW_LOCK_INFO_SIZE);
+        assert_eq!(word(&bytes, INFO + 4), id as u32);
+        assert_eq!(&bytes[INFO as usize + 8..INFO as usize + 13], b"Lock\0");
+        assert_eq!(word(&bytes, INFO + 0x28), 0x02, "attr");
+        assert_eq!(word(&bytes, INFO + 0x2c), 2, "the writer's recursion depth");
+        assert_eq!(word(&bytes, INFO + 0x30), 1, "writeOwnerId");
+        assert_eq!(word(&bytes, INFO + 0x34), 2, "readers parked");
+        assert_eq!(word(&bytes, INFO + 0x38), 1, "writers parked");
+        assert_eq!(word(&bytes, INFO + RW_LOCK_INFO_SIZE), 0xdead_beef);
+
+        // Released, then shared by two readers: the count is theirs and no thread writes.
+        let mut st2 = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st2.set_preemptive(true);
+        let id2 = st2.create_rwlock("R", 0);
+        st2.set_current(5);
+        st2.rwlock_try(id2, false);
+        st2.set_current(6);
+        st2.rwlock_try(id2, false);
+        assert_eq!(info(&mut bytes, &mut st2, id2 as u32), 0);
+        assert_eq!(word(&bytes, INFO + 0x2c), 2);
+        assert_eq!(word(&bytes, INFO + 0x30), 0);
+
+        assert_eq!(
+            info(&mut bytes, &mut st, 0x7777),
+            SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID
+        );
+    }
+}
+
+#[cfg(test)]
+mod cond_info_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    const INFO: u32 = 0x1000;
+
+    #[test]
+    fn info_reports_live_fields_and_refuses_unknown_ids() {
+        fn info(bytes: &mut [u8], st: &mut VitaState, id: u32, addr: u32) -> u32 {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            (regs[0], regs[1]) = (id, addr);
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            get_cond_info(&mut ctx, st);
+            regs[0]
+        }
+        let word = |b: &[u8], a: u32| {
+            u32::from_le_bytes(b[a as usize..a as usize + 4].try_into().unwrap())
+        };
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        let mut bytes = vec![0xffu8; 0x4000];
+        let (mutex, cond, sema) = {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let mutex = st.create_mutex(&mut ctx, "m", 0, 0);
+            let cond = st.create_cond("12345678901234567890123456789012345", 0x2002, mutex);
+            let sema = st.create_sema("s", 0, 0, 1);
+            st.set_current(2);
+            st.cond_wait(&mut ctx, cond, 0);
+            st.set_current(3);
+            st.cond_wait(&mut ctx, cond, 0);
+            (mutex, cond, sema)
+        };
+        let end = (INFO + COND_INFO_SIZE) as usize;
+        bytes[end..end + 4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            (regs[0], regs[1]) = (cond as u32, INFO);
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert!(matches!(
+                super::super::super::dispatch(0, 0x6864_DCE2, &mut ctx, &mut st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(regs[0], 0);
+        }
+        assert_eq!(word(&bytes, INFO), COND_INFO_SIZE);
+        assert_eq!(word(&bytes, INFO + 4), cond as u32);
+        assert_eq!(
+            &bytes[INFO as usize + 8..INFO as usize + 40],
+            b"1234567890123456789012345678901\0"
+        );
+        assert_eq!(word(&bytes, INFO + 0x28), 0x2002, "attr");
+        assert_eq!(word(&bytes, INFO + 0x2c), mutex as u32, "mutexId");
+        assert_eq!(word(&bytes, INFO + 0x30), 2, "numWaitThreads");
+        assert_eq!(word(&bytes, INFO + COND_INFO_SIZE), 0xdead_beef);
+
+        {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            st.cond_signal(&mut ctx, cond, false);
+        }
+        assert_eq!(info(&mut bytes, &mut st, cond as u32, INFO), 0);
+        assert_eq!(word(&bytes, INFO + 0x30), 1, "waiter count is live");
+
+        for id in [0x7777, mutex as u32, sema as u32] {
+            assert_eq!(
+                info(&mut bytes, &mut st, id, INFO),
+                SCE_KERNEL_ERROR_UNKNOWN_COND_ID
+            );
+        }
+        assert_eq!(
+            info(&mut bytes, &mut st, cond as u32, 0),
+            SCE_KERNEL_ERROR_UNKNOWN_COND_ID
+        );
+
+        {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert!(st.delete_cond(&mut ctx, cond));
+        }
+        assert_eq!(
+            info(&mut bytes, &mut st, cond as u32, INFO),
+            SCE_KERNEL_ERROR_UNKNOWN_COND_ID,
+            "a deleted cond is unknown again"
+        );
+    }
+}
+
+#[cfg(test)]
+mod timer_info_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::{REG_COUNT, SP};
+
+    const INFO: u32 = 0x1000;
+
+    #[test]
+    fn info_reports_live_fields_and_refuses_unknown_ids() {
+        fn info(bytes: &mut [u8], st: &mut VitaState, id: u32, addr: u32) -> u32 {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            (regs[0], regs[1]) = (id, addr);
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            get_timer_info(&mut ctx, st);
+            regs[0]
+        }
+        let word = |b: &[u8], a: u32| {
+            u32::from_le_bytes(b[a as usize..a as usize + 4].try_into().unwrap())
+        };
+        let wide = |b: &[u8], a: u32| {
+            u64::from_le_bytes(b[a as usize..a as usize + 8].try_into().unwrap())
+        };
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.charge_cpu_quantum(100_000);
+        let timer = st.create_timer("12345678901234567890123456789012345", 0x1234);
+        let sema = st.create_sema("s", 0, 0, 1);
+        assert_eq!(st.timer_set_time_us(timer, 7_000), Some(0));
+        let mut bytes = vec![0xffu8; 0x4000];
+        bytes[INFO as usize..INFO as usize + 4].copy_from_slice(&TIMER_INFO_SIZE.to_le_bytes());
+        let end = (INFO + TIMER_INFO_SIZE) as usize;
+        bytes[end..end + 4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            (regs[0], regs[1]) = (timer as u32, INFO);
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert!(matches!(
+                super::super::super::dispatch(0, 0x7E35_E10A, &mut ctx, &mut st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(regs[0], 0);
+        }
+        assert_eq!(word(&bytes, INFO), TIMER_INFO_SIZE);
+        assert_eq!(word(&bytes, INFO + 4), timer as u32);
+        assert_eq!(
+            &bytes[INFO as usize + 8..INFO as usize + 40],
+            b"1234567890123456789012345678901\0"
+        );
+        assert_eq!(word(&bytes, INFO + 40), 0x1234, "attr");
+        assert_eq!(word(&bytes, INFO + 44), 0, "active while stopped");
+        assert_eq!(wide(&bytes, INFO + 48), 7_000, "base while stopped");
+        assert_eq!(wide(&bytes, INFO + 56), 7_000, "current while stopped");
+        for at in [64, 72] {
+            assert_eq!(wide(&bytes, INFO + at), 0, "no event armed");
+        }
+        for at in [80, 84, 88, 92] {
+            assert_eq!(word(&bytes, INFO + at), 0);
+        }
+        assert_eq!(word(&bytes, INFO + TIMER_INFO_SIZE), 0xdead_beef);
+
+        assert_eq!(st.timer_start(timer), Some(false));
+        st.charge_cpu_quantum(5_000);
+        assert_eq!(info(&mut bytes, &mut st, timer as u32, INFO), 0);
+        assert_eq!(word(&bytes, INFO + 44), 1, "active while running");
+        assert_eq!(wide(&bytes, INFO + 48), 93_000, "base while running");
+        assert_eq!(wide(&bytes, INFO + 56), 12_000, "current while running");
+
+        assert_eq!(st.timer_stop(timer), Some(true));
+        assert_eq!(info(&mut bytes, &mut st, timer as u32, INFO), 0);
+        assert_eq!(word(&bytes, INFO + 44), 0);
+        assert_eq!(wide(&bytes, INFO + 48), 12_000, "base banks on stop");
+        assert_eq!(wide(&bytes, INFO + 56), 12_000);
+
+        // A shorter declared struct bounds the copy and keeps its size word.
+        bytes[INFO as usize..INFO as usize + 16].fill(0xff);
+        bytes[INFO as usize..INFO as usize + 4].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(info(&mut bytes, &mut st, timer as u32, INFO), 0);
+        assert_eq!(word(&bytes, INFO), 8);
+        assert_eq!(word(&bytes, INFO + 4), timer as u32);
+        assert_eq!(bytes[INFO as usize + 8], 0xff, "past the declared size");
+
+        for id in [0x7777, sema as u32] {
+            assert_eq!(
+                info(&mut bytes, &mut st, id, INFO),
+                SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID
+            );
+        }
+        assert_eq!(
+            info(&mut bytes, &mut st, timer as u32, 0),
+            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID
+        );
+        assert!(st.timer_delete(timer));
+        assert_eq!(
+            info(&mut bytes, &mut st, timer as u32, INFO),
+            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID,
+            "a deleted timer is unknown again"
+        );
+    }
+
+    #[test]
+    fn set_time_writes_back_previous_and_refuses_unknown_ids() {
+        fn set(bytes: &mut [u8], st: &mut VitaState, id: u32, addr: u32) -> u32 {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            (regs[0], regs[1]) = (id, addr);
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            set_timer_time(&mut ctx, st);
+            regs[0]
+        }
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.charge_cpu_quantum(100_000);
+        let timer = st.create_timer("t", 0);
+        let sema = st.create_sema("s", 0, 0, 1);
+        let mut bytes = vec![0u8; 0x4000];
+        let put = |b: &mut [u8], v: u64| {
+            b[INFO as usize..INFO as usize + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        let get = |b: &[u8]| {
+            u64::from_le_bytes(b[INFO as usize..INFO as usize + 8].try_into().unwrap())
+        };
+
+        // First call through dispatch with the raw NID: unhandled before this batch.
+        put(&mut bytes, 7_000);
+        {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            (regs[0], regs[1]) = (timer as u32, INFO);
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert!(matches!(
+                super::super::super::dispatch(0, 0xFFAD_717F, &mut ctx, &mut st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(regs[0], 0);
+        }
+        assert_eq!(get(&bytes), 0, "previous count written back");
+        assert_eq!(st.timer_time_us(timer), Some(7_000));
+
+        // A running timer keeps counting from the new count.
+        assert_eq!(st.timer_start(timer), Some(false));
+        st.charge_cpu_quantum(5_000);
+        put(&mut bytes, 1_000);
+        assert_eq!(set(&mut bytes, &mut st, timer as u32, INFO), 0);
+        assert_eq!(get(&bytes), 12_000, "previous live count");
+        st.charge_cpu_quantum(2_000);
+        assert_eq!(st.timer_time_us(timer), Some(3_000));
+        assert_eq!(st.timer_stop(timer), Some(true));
+
+        for id in [0x7777, sema as u32] {
+            put(&mut bytes, 42);
+            assert_eq!(
+                set(&mut bytes, &mut st, id, INFO),
+                SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID
+            );
+            assert_eq!(get(&bytes), 42, "refusal writes nothing");
+        }
+        assert_eq!(
+            set(&mut bytes, &mut st, timer as u32, 0),
+            SCE_KERNEL_ERROR_ILLEGAL_ADDR
+        );
+        assert_eq!(st.timer_time_us(timer), Some(3_000), "null changes nothing");
+        assert!(st.timer_delete(timer));
+        put(&mut bytes, 42);
+        assert_eq!(
+            set(&mut bytes, &mut st, timer as u32, INFO),
+            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID,
+            "a deleted timer is unknown again"
+        );
+        assert_eq!(get(&bytes), 42);
+    }
+
+    #[test]
+    fn base_is_zero_stopped_and_reference_time_running() {
+        fn base(bytes: &mut [u8], st: &mut VitaState, id: u32, addr: u32) -> u32 {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            (regs[0], regs[1]) = (id, addr);
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            get_timer_base(&mut ctx, st);
+            regs[0]
+        }
+        let wide = |b: &[u8]| {
+            u64::from_le_bytes(b[INFO as usize..INFO as usize + 8].try_into().unwrap())
+        };
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.charge_cpu_quantum(100_000);
+        let timer = st.create_timer("t", 0);
+        let sema = st.create_sema("s", 0, 0, 1);
+        assert_eq!(st.timer_set_time_us(timer, 7_000), Some(0));
+        let mut bytes = vec![0xffu8; 0x4000];
+
+        // First call through dispatch with the raw NID: unhandled before this batch.
+        {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            (regs[0], regs[1]) = (timer as u32, INFO);
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert!(matches!(
+                super::super::super::dispatch(0, 0x1F59_E04D, &mut ctx, &mut st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(regs[0], 0);
+        }
+        assert_eq!(wide(&bytes), 0, "stopped with a banked count");
+
+        assert_eq!(st.timer_start(timer), Some(false));
+        st.charge_cpu_quantum(5_000);
+        assert_eq!(base(&mut bytes, &mut st, timer as u32, INFO), 0);
+        assert_eq!(wide(&bytes), 93_000, "100000 start less 7000 banked");
+
+        assert_eq!(st.timer_stop(timer), Some(true));
+        assert_eq!(base(&mut bytes, &mut st, timer as u32, INFO), 0);
+        assert_eq!(wide(&bytes), 0, "stopped again");
+
+        for id in [0x7777, sema as u32] {
+            bytes[INFO as usize..INFO as usize + 8].copy_from_slice(&42u64.to_le_bytes());
+            assert_eq!(
+                base(&mut bytes, &mut st, id, INFO),
+                SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID
+            );
+            assert_eq!(wide(&bytes), 42, "refusal writes nothing");
+        }
+        assert_eq!(
+            base(&mut bytes, &mut st, timer as u32, 0),
+            SCE_KERNEL_ERROR_ILLEGAL_ADDR
+        );
+        assert!(st.timer_delete(timer));
+        bytes[INFO as usize..INFO as usize + 8].copy_from_slice(&42u64.to_le_bytes());
+        assert_eq!(
+            base(&mut bytes, &mut st, timer as u32, INFO),
+            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID,
+            "a deleted timer is unknown again"
+        );
+        assert_eq!(wide(&bytes), 42);
+    }
+
+    #[test]
+    fn cancel_reports_no_waits_and_keeps_counting() {
+        fn cancel(bytes: &mut [u8], st: &mut VitaState, id: u32, addr: u32) -> u32 {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            (regs[0], regs[1]) = (id, addr);
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            cancel_timer(&mut ctx, st);
+            regs[0]
+        }
+        let word =
+            |b: &[u8]| u32::from_le_bytes(b[INFO as usize..INFO as usize + 4].try_into().unwrap());
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let timer = st.create_timer("t", 0);
+        let sema = st.create_sema("s", 0, 0, 1);
+        let mut bytes = vec![0xffu8; 0x4000];
+
+        // First call through dispatch with the raw NID: unhandled before this batch.
+        {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            (regs[0], regs[1]) = (timer as u32, INFO);
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert!(matches!(
+                super::super::super::dispatch(0, 0x9CCF_768C, &mut ctx, &mut st),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(regs[0], 0);
+        }
+        assert_eq!(word(&bytes), 0, "no waits exist to cancel");
+
+        // Cancel does not stop the count, and the count pointer is optional.
+        assert_eq!(st.timer_start(timer), Some(false));
+        st.charge_cpu_quantum(5_000);
+        assert_eq!(cancel(&mut bytes, &mut st, timer as u32, 0), 0);
+        st.charge_cpu_quantum(2_000);
+        assert_eq!(st.timer_time_us(timer), Some(7_000), "still counting");
+        assert_eq!(st.timer_stop(timer), Some(true));
+
+        for id in [0x7777, sema as u32] {
+            bytes[INFO as usize..INFO as usize + 4].copy_from_slice(&42u32.to_le_bytes());
+            assert_eq!(
+                cancel(&mut bytes, &mut st, id, INFO),
+                SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID
+            );
+            assert_eq!(word(&bytes), 42, "refusal writes nothing");
+        }
+        assert!(st.timer_delete(timer));
+        bytes[INFO as usize..INFO as usize + 4].copy_from_slice(&42u32.to_le_bytes());
+        assert_eq!(
+            cancel(&mut bytes, &mut st, timer as u32, INFO),
+            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID,
+            "a deleted timer is unknown again"
+        );
+        assert_eq!(word(&bytes), 42);
+    }
+
+
+    #[test]
+    fn timer_event_arms_fires_repeats_pulses_and_cancels() {
+        const INFO: u32 = 0x1000;
+        fn call(
+            bytes: &mut [u8],
+            st: &mut VitaState,
+            nid: u32,
+            regs_in: [u32; 5],
+        ) -> (SvcOutcome, [u32; 5]) {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..5].copy_from_slice(&regs_in);
+            regs[SP] = 0xA00;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::super::dispatch(0, nid, &mut ctx, st);
+            (out, regs[..5].try_into().unwrap())
+        }
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let timer = st.create_timer("t", 0) as u32;
+        let sema = st.create_sema("s", 0, 0, 1) as u32;
+        let mut bytes = vec![0u8; 0x4000];
+        let put = |b: &mut [u8], v: u64| {
+            b[INFO as usize..INFO as usize + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        let get = |b: &[u8]| {
+            u64::from_le_bytes(b[INFO as usize..INFO as usize + 8].try_into().unwrap())
+        };
+        assert_eq!(st.timer_start(timer as i32), Some(false));
+
+        // First call through dispatch with the raw NID: unhandled before this batch.
+        put(&mut bytes, 5_000);
+        let (out, regs) = call(&mut bytes, &mut st, 0x621D_293B, [timer, 0, INFO, 1, 0]);
+        assert!(matches!(out, SvcOutcome::Continue));
+        assert_eq!(regs[0], 0);
+        let (_, regs) = call(&mut bytes, &mut st, 0x75B1_EB3E, [timer, INFO, 0, 0, 0]);
+        assert_eq!(regs[0], 0);
+        assert_eq!(get(&bytes), 5_000, "remaining before firing");
+
+        // Poll before the deadline, then park a waiter on the timer.
+        let (_, regs) = call(&mut bytes, &mut st, 0x241F_3634, [timer, 0x8000, INFO, 0, 0]);
+        assert_eq!(regs[0], SCE_KERNEL_ERROR_EVF_COND);
+        let (out, _) = call(&mut bytes, &mut st, 0x120F_03AF, [timer, 0x8000, INFO, 0, 0]);
+        assert!(matches!(out, SvcOutcome::Block), "wait parks");
+        assert_eq!(
+            st.earliest_lwcond_deadline(),
+            Some(st.now_us() + 5_000),
+            "the armed event is a scheduler deadline"
+        );
+        st.advance_time_to(st.now_us() + 5_000);
+        assert_eq!(st.take_wakes(), vec![1], "the event woke the waiter");
+        let (_, regs) = call(&mut bytes, &mut st, 0x241F_3634, [timer, 0x8000, INFO, 0, 0]);
+        assert_eq!(regs[0], 0, "set-type event leaves the pattern set");
+
+        // Repeat: clear, let two intervals elapse at once, it fires again.
+        let (_, regs) = call(&mut bytes, &mut st, 0x7B2A_4B28, [timer, 0, 0, 0, 0]);
+        assert_eq!(regs[0], 0);
+        st.advance_time_to(st.now_us() + 10_000);
+        let (_, regs) = call(&mut bytes, &mut st, 0x241F_3634, [timer, 0x8000, INFO, 0, 0]);
+        assert_eq!(regs[0], 0, "repeating event fired again");
+        let (_, _) = call(&mut bytes, &mut st, 0x75B1_EB3E, [timer, INFO, 0, 0, 0]);
+        assert!((1..=5_000).contains(&get(&bytes)), "next schedule is ahead");
+
+        // Pulse: wakes the waiter without leaving the pattern set.
+        call(&mut bytes, &mut st, 0x7B2A_4B28, [timer, 0, 0, 0, 0]);
+        put(&mut bytes, 3_000);
+        let (_, regs) = call(&mut bytes, &mut st, 0x621D_293B, [timer, 1, INFO, 0, 0]);
+        assert_eq!(regs[0], 0);
+        st.set_current(2);
+        let (out, _) = call(&mut bytes, &mut st, 0x120F_03AF, [timer, 0x8000, INFO, 0, 0]);
+        assert!(matches!(out, SvcOutcome::Block));
+        st.advance_time_to(st.now_us() + 3_000);
+        assert_eq!(st.take_wakes(), vec![2], "pulse woke the waiter");
+        let (_, regs) = call(&mut bytes, &mut st, 0x241F_3634, [timer, 0x8000, INFO, 0, 0]);
+        assert_eq!(regs[0], SCE_KERNEL_ERROR_EVF_COND, "pulse leaves nothing set");
+
+        // Cancel disarms and releases the waiter with WAIT_CANCEL.
+        put(&mut bytes, 60_000);
+        call(&mut bytes, &mut st, 0x621D_293B, [timer, 0, INFO, 0, 0]);
+        st.set_current(3);
+        let (out, _) = call(&mut bytes, &mut st, 0x120F_03AF, [timer, 0x8000, INFO, 0, 0]);
+        assert!(matches!(out, SvcOutcome::Block));
+        let (_, regs) = call(&mut bytes, &mut st, 0x9CCF_768C, [timer, INFO, 0, 0, 0]);
+        assert_eq!(regs[0], 0);
+        assert_eq!(
+            u32::from_le_bytes(bytes[INFO as usize..INFO as usize + 4].try_into().unwrap()),
+            1,
+            "one waiter cancelled"
+        );
+        assert_eq!(st.take_wakes(), vec![3]);
+        assert_eq!(st.take_resume_code(3), Some(0x8002_8007));
+        call(&mut bytes, &mut st, 0x75B1_EB3E, [timer, INFO, 0, 0, 0]);
+        assert_eq!(get(&bytes), 0, "disarmed");
+
+        // Refusals write nothing and arm nothing.
+        put(&mut bytes, 1_000);
+        for (id, kind, addr) in [(0x7777, 0, INFO), (sema, 0, INFO), (timer, 0, 0), (timer, 2, INFO)] {
+            let (_, regs) = call(&mut bytes, &mut st, 0x621D_293B, [id, kind, addr, 0, 0]);
+            assert_ne!(regs[0], 0, "refused arm id={id:#x} kind={kind}");
+        }
+        let (_, regs) = call(&mut bytes, &mut st, 0x75B1_EB3E, [timer, 0, 0, 0, 0]);
+        assert_ne!(regs[0], 0, "null remaining pointer refused");
+        // A timer is not an event flag.
+        let (_, regs) = call(&mut bytes, &mut st, 0xEC94_DFF7, [timer, 0x8000, 0, 0, 0]);
+        assert_eq!(regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+
+        // Stopped: the schedule pauses with the count.
+        assert_eq!(st.timer_stop(timer as i32), Some(true));
+        put(&mut bytes, 4_000);
+        call(&mut bytes, &mut st, 0x621D_293B, [timer, 0, INFO, 0, 0]);
+        st.advance_time_to(st.now_us() + 100_000);
+        let (_, regs) = call(&mut bytes, &mut st, 0x241F_3634, [timer, 0x8000, INFO, 0, 0]);
+        assert_eq!(regs[0], SCE_KERNEL_ERROR_EVF_COND, "stopped timer does not fire");
+        assert_eq!(st.timer_start(timer as i32), Some(false));
+        st.advance_time_to(st.now_us() + 4_000);
+        let (_, regs) = call(&mut bytes, &mut st, 0x241F_3634, [timer, 0x8000, INFO, 0, 0]);
+        assert_eq!(regs[0], 0, "fires once the count reaches the schedule");
+
+        // Delete releases a waiter with WAIT_DELETE; the uid is unknown after.
+        call(&mut bytes, &mut st, 0x7B2A_4B28, [timer, 0, 0, 0, 0]);
+        put(&mut bytes, 60_000);
+        call(&mut bytes, &mut st, 0x621D_293B, [timer, 0, INFO, 0, 0]);
+        st.set_current(4);
+        let (out, _) = call(&mut bytes, &mut st, 0x120F_03AF, [timer, 0x8000, INFO, 0, 0]);
+        assert!(matches!(out, SvcOutcome::Block));
+        assert!(st.timer_delete(timer as i32));
+        assert_eq!(st.take_wakes(), vec![4]);
+        assert_eq!(st.take_resume_code(4), Some(0x8002_8006));
+        let (_, regs) = call(&mut bytes, &mut st, 0x241F_3634, [timer, 0x8000, INFO, 0, 0]);
+        assert_eq!(regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+    }
+
+
+    #[test]
+    fn timer_event_deadline_and_pulse_auto_reset() {
+        const INFO: u32 = 0x1000;
+        fn call(bytes: &mut [u8], st: &mut VitaState, nid: u32, regs_in: [u32; 4]) -> (SvcOutcome, u32) {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&regs_in);
+            regs[SP] = 0xA00;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::super::dispatch(0, nid, &mut ctx, st);
+            (out, regs[0])
+        }
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let mut bytes = vec![0u8; 0x4000];
+        let put = |b: &mut [u8], v: u64| {
+            b[INFO as usize..INFO as usize + 8].copy_from_slice(&v.to_le_bytes());
+        };
+
+        // The earliest armed timer has no waiter; the later one's deadline must
+        // still reach the scheduler.
+        let early = st.create_timer("early", 0);
+        let late = st.create_timer("late", 0);
+        assert_eq!(st.timer_start(early), Some(false));
+        assert_eq!(st.timer_start(late), Some(false));
+        put(&mut bytes, 1_000);
+        call(&mut bytes, &mut st, 0x621D_293B, [early as u32, 0, INFO, 0]);
+        put(&mut bytes, 9_000);
+        call(&mut bytes, &mut st, 0x621D_293B, [late as u32, 0, INFO, 0]);
+        let (out, _) = call(&mut bytes, &mut st, 0x120F_03AF, [late as u32, 0x8000, INFO, 0]);
+        assert!(matches!(out, SvcOutcome::Block));
+        assert_eq!(st.earliest_lwcond_deadline(), Some(st.now_us() + 9_000));
+
+        // Exact refusal codes from psp2/kernel/error.h.
+        let (_, r) = call(&mut bytes, &mut st, 0x621D_293B, [late as u32, 0, 0, 0]);
+        assert_eq!(r, 0x8002_0006, "ILLEGAL_ADDR");
+        put(&mut bytes, 1_000);
+        let (_, r) = call(&mut bytes, &mut st, 0x621D_293B, [late as u32, 2, INFO, 0]);
+        assert_eq!(r, 0x8002_000C, "ILLEGAL_TYPE");
+
+        // Pulse on an auto-reset timer releases one waiter, not every waiter.
+        let auto = st.create_timer("auto", 0x100);
+        assert_eq!(st.timer_start(auto), Some(false));
+        put(&mut bytes, 2_000);
+        call(&mut bytes, &mut st, 0x621D_293B, [auto as u32, 1, INFO, 0]);
+        for thid in [2, 3] {
+            st.set_current(thid);
+            let (out, _) = call(&mut bytes, &mut st, 0x120F_03AF, [auto as u32, 0x8000, INFO, 0]);
+            assert!(matches!(out, SvcOutcome::Block));
+        }
+        st.advance_time_to(st.now_us() + 2_000);
+        assert_eq!(st.take_wakes(), vec![2], "one pulse, one waiter");
+    }
+
+    #[test]
+    fn wide_base_and_set_time_round_trip_and_refuse_unknown() {
+        fn call(st: &mut VitaState, nid: u32, regs_in: [u32; 4]) -> [u32; 4] {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&regs_in);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut bytes = vec![0u8; 0x4000];
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert!(matches!(
+                super::super::super::dispatch(0, nid, &mut ctx, st),
+                SvcOutcome::Continue
+            ));
+            regs[..4].try_into().unwrap()
+        }
+        let wide = |r: [u32; 4]| u64::from(r[0]) | (u64::from(r[1]) << 32);
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.charge_cpu_quantum(100_000);
+        let timer = st.create_timer("t", 0);
+        let sema = st.create_sema("s", 0, 0, 1);
+
+        // First calls through dispatch with the raw NIDs: unhandled before this batch.
+        // The set takes its count from r2:r3, high word included.
+        let banked = (3u64 << 32) | 7_000;
+        let r = call(
+            &mut st,
+            0x273B_4A4D,
+            [timer as u32, 0, banked as u32, (banked >> 32) as u32],
+        );
+        assert_eq!(r[0], 0);
+        assert_eq!(st.timer_time_us(timer), Some(banked));
+        let r = call(&mut st, 0x5DBC_1960, [timer as u32, 0, 0, 0]);
+        assert_eq!(wide(r), 0, "stopped with a banked count");
+
+        assert_eq!(st.timer_set_time_us(timer, 7_000), Some(banked));
+        assert_eq!(st.timer_start(timer), Some(false));
+        st.charge_cpu_quantum(5_000);
+        let r = call(&mut st, 0x5DBC_1960, [timer as u32, 0, 0, 0]);
+        assert_eq!(wide(r), 93_000, "100000 start less 7000 banked");
+        let r = call(&mut st, 0x273B_4A4D, [timer as u32, 0, 1_000, 0]);
+        assert_eq!(r[0], 0);
+        st.charge_cpu_quantum(2_000);
+        assert_eq!(st.timer_time_us(timer), Some(3_000), "keeps counting");
+        assert_eq!(st.timer_stop(timer), Some(true));
+        let r = call(&mut st, 0x5DBC_1960, [timer as u32, 0, 0, 0]);
+        assert_eq!(wide(r), 0, "stopped again");
+
+        for id in [0x7777, sema as u32] {
+            let r = call(&mut st, 0x5DBC_1960, [id, 0, 0, 0]);
+            assert_eq!(wide(r), 0, "unknown base reads zero");
+            let r = call(&mut st, 0x273B_4A4D, [id, 0, 1, 0]);
+            assert_eq!(r[0], SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID);
+        }
+        assert!(st.timer_delete(timer));
+        let r = call(&mut st, 0x5DBC_1960, [timer as u32, 0, 0, 0]);
+        assert_eq!(wide(r), 0, "a deleted timer is unknown again");
+        let r = call(&mut st, 0x273B_4A4D, [timer as u32, 0, 1, 0]);
+        assert_eq!(r[0], SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID);
+    }
+
+    #[test]
+    fn get_timer_time_requires_a_non_null_output() {
+        // `sceKernelGetTimerTime(timer_id, timer_time)`, dispatched by
+        // raw NID: the published header makes the output pointer
+        // non-NULL, so a null one is refused instead of succeeding.
+        const GET_TIMER_TIME: u32 = 0x381D_C300;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let timer = st.create_timer("t", 0);
+        assert_eq!(st.timer_set_time_us(timer, 7_000), Some(0));
+        let mut bytes = vec![0xA5u8; 0x4000];
+        let run = |st: &mut VitaState, bytes: &mut [u8], id: u32, out: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            (regs[0], regs[1]) = (id, out);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert!(matches!(
+                super::super::super::dispatch(0, GET_TIMER_TIME, &mut ctx, st),
+                SvcOutcome::Continue
+            ));
+            regs[0]
+        };
+        assert_eq!(run(&mut st, &mut bytes, timer as u32, INFO), 0);
+        assert_eq!(
+            u64::from_le_bytes(bytes[INFO as usize..INFO as usize + 8].try_into().unwrap()),
+            7_000
+        );
+        assert_eq!(
+            run(&mut st, &mut bytes, timer as u32, 0),
+            SCE_KERNEL_ERROR_ILLEGAL_ADDR,
+            "null output refused"
+        );
+        bytes[INFO as usize..INFO as usize + 8].fill(0xA5);
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x7777, INFO),
+            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID
+        );
+        assert!(bytes[INFO as usize..INFO as usize + 8]
+            .iter()
+            .all(|&x| x == 0xA5));
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x7777, 0),
+            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID,
+            "unknown id wins over the null output"
+        );
+    }
+
+    #[test]
+    fn get_timer_base_answers_null_output_with_address_error() {
+        // `sceKernelGetTimerBase(timer_id, base_time)`, dispatched by
+        // raw NID: the published header makes the output pointer
+        // non-NULL, so a null one gets the address error its sibling
+        // timer reads answer, not the unknown-timer error.
+        const GET_TIMER_BASE: u32 = 0x1F59_E04D;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let timer = st.create_timer("t", 0);
+        assert_eq!(st.timer_set_time_us(timer, 7_000), Some(0));
+        let mut bytes = vec![0xA5u8; 0x4000];
+        let run = |st: &mut VitaState, bytes: &mut [u8], id: u32, out: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            (regs[0], regs[1]) = (id, out);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert!(matches!(
+                super::super::super::dispatch(0, GET_TIMER_BASE, &mut ctx, st),
+                SvcOutcome::Continue
+            ));
+            regs[0]
+        };
+        assert_eq!(run(&mut st, &mut bytes, timer as u32, INFO), 0);
+        assert_eq!(
+            u64::from_le_bytes(bytes[INFO as usize..INFO as usize + 8].try_into().unwrap()),
+            0,
+            "stopped with a banked count"
+        );
+        assert_eq!(
+            run(&mut st, &mut bytes, timer as u32, 0),
+            SCE_KERNEL_ERROR_ILLEGAL_ADDR,
+            "null output refused"
+        );
+        bytes[INFO as usize..INFO as usize + 8].fill(0xA5);
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x7777, INFO),
+            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID
+        );
+        assert!(bytes[INFO as usize..INFO as usize + 8]
+            .iter()
+            .all(|&x| x == 0xA5));
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x7777, 0),
+            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID,
+            "unknown id wins over the null output"
+        );
+    }
+
+    #[test]
+    fn set_timer_time_answers_null_pointer_with_address_error() {
+        // `sceKernelSetTimerTime(timer_id, timer_time)`, dispatched by
+        // raw NID: the published header makes the pointer non-NULL, so
+        // a null one gets the address error its sibling timer calls
+        // answer, not the unknown-timer error.
+        const SET_TIMER_TIME: u32 = 0xFFAD_717F;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let timer = st.create_timer("t", 0);
+        assert_eq!(st.timer_set_time_us(timer, 7_000), Some(0));
+        let mut bytes = vec![0xA5u8; 0x4000];
+        bytes[INFO as usize..INFO as usize + 8].copy_from_slice(&9_000u64.to_le_bytes());
+        let run = |st: &mut VitaState, bytes: &mut [u8], id: u32, addr: u32| {
+            let mut regs = [0u32; REG_COUNT];
+            (regs[0], regs[1]) = (id, addr);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert!(matches!(
+                super::super::super::dispatch(0, SET_TIMER_TIME, &mut ctx, st),
+                SvcOutcome::Continue
+            ));
+            regs[0]
+        };
+        assert_eq!(run(&mut st, &mut bytes, timer as u32, INFO), 0);
+        assert_eq!(
+            u64::from_le_bytes(bytes[INFO as usize..INFO as usize + 8].try_into().unwrap()),
+            7_000,
+            "previous count written back"
+        );
+        assert_eq!(st.timer_time_us(timer), Some(9_000));
+        assert_eq!(
+            run(&mut st, &mut bytes, timer as u32, 0),
+            SCE_KERNEL_ERROR_ILLEGAL_ADDR,
+            "null pointer refused"
+        );
+        assert_eq!(st.timer_time_us(timer), Some(9_000), "null changes nothing");
+        bytes[INFO as usize..INFO as usize + 8].copy_from_slice(&42u64.to_le_bytes());
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x7777, INFO),
+            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID
+        );
+        assert_eq!(
+            u64::from_le_bytes(bytes[INFO as usize..INFO as usize + 8].try_into().unwrap()),
+            42,
+            "refusal writes nothing"
+        );
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x7777, 0),
+            SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID,
+            "unknown id wins over the null pointer"
+        );
+    }
+}
+
+#[cfg(test)]
+mod event_flag_info_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    const INFO: u32 = 0x1000;
+
+    /// The struct reads back the flag's own record at the vitasdk offsets, the caller's
+    /// `size` is left alone, and an unknown uid is refused rather than answered with zeros.
+    #[test]
+    fn info_reports_the_flag_at_the_published_offsets() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut regs = [0u32; REG_COUNT];
+        let mut vfp = [0u32; VFP_ARG_COUNT];
+        let mut bytes = vec![0u8; 0x4000];
+        let mut mem = SliceMemory(&mut bytes);
+        let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        let id = st.create_event_flag(0x5);
+        st.name_event_flag(id, "Flag");
+        st.record_event_flag_params(id, 0x200, 0x5);
+        st.event_set(id, 0x30);
+        ctx.write_u32(INFO, EVENT_FLAG_INFO_BYTES);
+        ctx.write_u32(INFO + EVENT_FLAG_INFO_BYTES, 0xdead_beef); // the word past the struct
+        (ctx.regs[0], ctx.regs[1]) = (id as u32, INFO);
+        assert!(matches!(
+            get_event_flag_info(&mut ctx, &mut st),
+            SvcOutcome::Continue
+        ));
+        assert_eq!(ctx.regs[0], 0);
+        assert_eq!(
+            ctx.read_u32(INFO),
+            EVENT_FLAG_INFO_BYTES,
+            "size is the caller's"
+        );
+        assert_eq!(ctx.read_u32(INFO + 4), id as u32);
+        assert_eq!(ctx.read_bytes(INFO + 8, 5), b"Flag\0");
+        assert_eq!(ctx.read_u32(INFO + 0x28), 0x200, "attr");
+        assert_eq!(ctx.read_u32(INFO + 0x2c), 0x5, "initPattern");
+        assert_eq!(ctx.read_u32(INFO + 0x30), 0x35, "currentPattern");
+        assert_eq!(ctx.read_u32(INFO + 0x34), 0, "numWaitThreads");
+        assert_eq!(
+            ctx.read_u32(INFO + EVENT_FLAG_INFO_BYTES),
+            0xdead_beef,
+            "nothing past the struct"
+        );
+
+        (ctx.regs[0], ctx.regs[1]) = (0x7777, INFO);
+        assert!(matches!(
+            get_event_flag_info(&mut ctx, &mut st),
+            SvcOutcome::Continue
+        ));
+        assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+    }
+}
+
+#[cfg(test)]
+mod simple_event_poll_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{REG_COUNT, SP};
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+
+    const OUT: u32 = 0x900;
+    const DATA: u32 = 0x910;
+    const TIMEOUT: u32 = 0x920;
+    const SP_ADDR: u32 = 0xA00;
+
+    fn with<R>(f: impl FnOnce(&mut GuestCtx, &mut VitaState) -> R) -> R {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let mut regs = [0u32; REG_COUNT];
+        let mut vfp = [0u32; VFP_ARG_COUNT];
+        let mut bytes = vec![0u8; 0x4000];
+        let mut mem = SliceMemory(&mut bytes);
+        let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        f(&mut ctx, &mut st)
+    }
+
+    fn poll(ctx: &mut GuestCtx, st: &mut VitaState, uid: i32, bits: u32) -> u32 {
+        ctx.regs[0] = uid as u32;
+        ctx.regs[1] = bits;
+        ctx.regs[2] = OUT;
+        ctx.regs[3] = DATA;
+        poll_event(ctx, st);
+        ctx.regs[0]
+    }
+
+    // WaitEvent args; the timeout pointer is the fifth, on the stack.
+    fn wait(
+        ctx: &mut GuestCtx,
+        st: &mut VitaState,
+        uid: i32,
+        bits: u32,
+        timeout_us: Option<u32>,
+    ) -> SvcOutcome {
+        ctx.regs[0] = uid as u32;
+        ctx.regs[1] = bits;
+        ctx.regs[2] = OUT;
+        ctx.regs[3] = DATA;
+        ctx.regs[SP] = SP_ADDR;
+        match timeout_us {
+            Some(us) => {
+                ctx.write_u32(TIMEOUT, us);
+                ctx.write_u32(SP_ADDR, TIMEOUT);
+            }
+            None => ctx.write_u32(SP_ADDR, 0),
+        }
+        wait_event(ctx, st)
+    }
+
+    /// Unsatisfied: EVF_COND and neither out-parameter written. Satisfied:
+    /// result pattern and user data, and the auto-reset clear applies, so a
+    /// second poll is unsatisfied again.
+    #[test]
+    fn poll_event_reports_cond_then_match_and_auto_resets() {
+        with(|ctx, st| {
+            let uid = st.create_simple_event(VitaState::SIMPLE_EVENT_AUTO_RESET, 0);
+            ctx.write_u32(OUT, 0xdead_beef);
+            ctx.write_u32(DATA, 0xdead_beef);
+            assert_eq!(poll(ctx, st, uid, 0x1), SCE_KERNEL_ERROR_EVF_COND);
+            assert_eq!(ctx.read_u32(OUT), 0xdead_beef, "no result on a failed poll");
+            assert_eq!(ctx.read_u32(DATA), 0xdead_beef, "no user data on a failed poll");
+
+            st.set_simple_event_data(uid, 0x1122_3344_5566_7788);
+            st.event_set(uid, 0x3);
+            assert_eq!(poll(ctx, st, uid, 0x1), 0);
+            assert_eq!(ctx.read_u32(OUT), 0x1, "matched bits only");
+            assert_eq!(ctx.read_u32(DATA), 0x5566_7788);
+            assert_eq!(ctx.read_u32(DATA + 4), 0x1122_3344);
+            assert_eq!(
+                poll(ctx, st, uid, 0x1),
+                SCE_KERNEL_ERROR_EVF_COND,
+                "auto-reset cleared the matched bit"
+            );
+            assert_eq!(poll(ctx, st, uid, 0x2), 0, "unmatched bit survives");
+            assert_eq!(ctx.read_u32(OUT), 0x2);
+            assert_eq!(poll(ctx, st, 0x7777, 0x1), SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+        });
+    }
+
+    /// Immediate match: matched bits only, auto-clear removes only those,
+    /// and the timeout word is left unchanged.
+    #[test]
+    fn wait_event_immediate_match_reports_matched_bits_only() {
+        with(|ctx, st| {
+            let uid = st.create_simple_event(VitaState::SIMPLE_EVENT_AUTO_RESET, 0b110);
+            assert!(matches!(
+                wait(ctx, st, uid, 0b101, Some(5_000)),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(OUT), 0b100, "matched bits only");
+            assert_eq!(st.event_pattern(uid), 0b010, "unmatched bit survives");
+            assert_eq!(ctx.read_u32(TIMEOUT), 5_000, "timeout unchanged");
+
+            // Without auto-clear the pattern is left intact.
+            let plain = st.create_simple_event(0, 0b110);
+            assert!(matches!(
+                wait(ctx, st, plain, 0b100, None),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.read_u32(OUT), 0b100);
+            assert_eq!(st.event_pattern(plain), 0b110);
+        });
+    }
+
+    /// Parked match: matched bits and the remaining timeout are delivered
+    /// through the stat-write channel at wake.
+    #[test]
+    fn wait_event_parked_wake_reports_matched_bits_and_remaining() {
+        with(|ctx, st| {
+            let uid = st.create_simple_event(VitaState::SIMPLE_EVENT_AUTO_RESET, 0b010);
+            st.set_simple_event_data(uid, 0x1122_3344_5566_7788);
+            assert!(matches!(
+                wait(ctx, st, uid, 0b101, Some(5_000)),
+                SvcOutcome::Block
+            ));
+            st.advance_time_to(st.now_us() + 2_000);
+            assert!(st.take_wakes().is_empty(), "still parked");
+            st.set_current(2);
+            st.event_set_wake(uid, 0b111);
+            assert_eq!(st.take_wakes(), vec![1]);
+            assert_eq!(
+                st.take_stat_writes(),
+                vec![
+                    (OUT, 0b101),
+                    (DATA, 0x5566_7788),
+                    (DATA + 4, 0x1122_3344),
+                    (TIMEOUT, 3_000),
+                ]
+            );
+            assert_eq!(st.event_pattern(uid), 0b010, "unmatched bit survives");
+        });
+    }
+
+    /// Expiry writes 0 into the timeout word; a zero-timeout poll and the
+    /// single-thread model answer WAIT_TIMEOUT without parking.
+    #[test]
+    fn wait_event_expiry_writes_zero_remaining() {
+        with(|ctx, st| {
+            let uid = st.create_simple_event(0, 0b010);
+            assert!(matches!(
+                wait(ctx, st, uid, 0b101, Some(500)),
+                SvcOutcome::Block
+            ));
+            st.advance_time_to(st.now_us() + 500);
+            assert_eq!(st.take_wakes(), vec![1]);
+            assert!(
+                st.take_stat_writes().contains(&(TIMEOUT, 0)),
+                "expired timeout reads 0"
+            );
+            assert_eq!(st.take_resume_code(1), Some(SCE_KERNEL_ERROR_WAIT_TIMEOUT));
+
+            assert!(matches!(
+                wait(ctx, st, uid, 0b101, Some(0)),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+            assert_eq!(ctx.read_u32(TIMEOUT), 0);
+
+            st.set_preemptive(false);
+            assert!(matches!(
+                wait(ctx, st, uid, 0b101, Some(5_000)),
+                SvcOutcome::Continue
+            ));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+            assert_eq!(ctx.read_u32(TIMEOUT), 0, "expired timeout reads 0");
+        });
+    }
+
+    /// Cancel and delete release a blocked wait with its remaining timeout.
+    #[test]
+    fn wait_event_cancel_and_delete_write_remaining() {
+        with(|ctx, st| {
+            let timer = st.create_timer("t", 0);
+            assert!(matches!(
+                wait(ctx, st, timer, 0x8000, Some(4_000)),
+                SvcOutcome::Block
+            ));
+            st.advance_time_to(st.now_us() + 1_500);
+            assert_eq!(st.timer_cancel(timer), Some(1));
+            assert_eq!(st.take_wakes(), vec![1]);
+            assert_eq!(st.take_stat_writes(), vec![(TIMEOUT, 2_500)]);
+
+            let uid = st.create_simple_event(VitaState::SIMPLE_EVENT_AUTO_RESET, 0);
+            st.set_current(1);
+            assert!(matches!(
+                wait(ctx, st, uid, 0b001, Some(4_000)),
+                SvcOutcome::Block
+            ));
+            st.advance_time_to(st.now_us() + 1_000);
+            st.set_current(2);
+            ctx.regs[0] = uid as u32;
+            delete_simple_event(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(st.take_wakes(), vec![1]);
+            assert!(
+                st.take_stat_writes().contains(&(TIMEOUT, 3_000)),
+                "delete delivers the remaining timeout"
+            );
+        });
+    }
+
+    /// A timer pulse wakes with matched bits only, clears only those from
+    /// the stored pattern, and reports the remaining timeout.
+    #[test]
+    fn wait_event_timer_pulse_reports_matched_bits_and_remaining() {
+        with(|ctx, st| {
+            let timer = st.create_timer("t", VitaState::SIMPLE_EVENT_AUTO_RESET);
+            assert_eq!(st.timer_start(timer), Some(false));
+            assert_eq!(st.timer_set_event(timer, true, 2_000, false), Some(()));
+            st.event_set(timer, 0b1_0000);
+            assert!(matches!(
+                wait(ctx, st, timer, 0x8001, Some(5_000)),
+                SvcOutcome::Block
+            ));
+            st.advance_time_to(st.now_us() + 2_000);
+            assert_eq!(st.take_wakes(), vec![1]);
+            assert_eq!(
+                st.take_stat_writes(),
+                vec![(OUT, 0x8000), (DATA, 0), (DATA + 4, 0), (TIMEOUT, 3_000)]
+            );
+            assert_eq!(st.event_pattern(timer), 0b1_0000, "unmatched bit survives");
+        });
+    }
+
+    /// Deleting an event with parked waiters releases them all (auto-reset
+    /// included) with WAIT_DELETE, instead of parking them for good.
+    #[test]
+    fn delete_simple_event_releases_waiters() {
+        with(|ctx, st| {
+            let uid = st.create_simple_event(VitaState::SIMPLE_EVENT_AUTO_RESET, 0);
+            let mode = st.simple_event_mode(uid).unwrap();
+            for thid in [2, 3] {
+                st.set_current(thid);
+                st.simple_event_block(uid, 0x1, mode, 0, 0, 0, 0);
+            }
+            // A zero wait pattern no set can satisfy is released too.
+            st.set_current(4);
+            st.simple_event_block(uid, 0, mode, 0, 0, 0, 0);
+            st.set_current(1);
+            ctx.regs[0] = uid as u32;
+            delete_simple_event(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            let mut woke = st.take_wakes();
+            woke.sort_unstable();
+            assert_eq!(woke, vec![2, 3, 4]);
+            for thid in [2, 3, 4] {
+                assert_eq!(
+                    st.take_resume_code(thid),
+                    Some(crate::host_calls::SCE_KERNEL_ERROR_WAIT_DELETE)
+                );
+            }
+            assert_eq!(poll(ctx, st, uid, 0x1), SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
+        });
+    }
+}
+
+#[cfg(test)]
+mod open_sync_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    const OPENABLE: u32 = 0x80;
+    const NAME: u32 = 0x900;
+
+    fn call(
+        bytes: &mut [u8],
+        st: &mut VitaState,
+        handler: fn(&mut GuestCtx, &mut VitaState),
+        args: [u32; 4],
+    ) -> u32 {
+        let mut regs = [0u32; REG_COUNT];
+        regs[..4].copy_from_slice(&args);
+        let mut vfp = [0u32; VFP_ARG_COUNT];
+        let mut mem = SliceMemory(bytes);
+        let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        handler(&mut ctx, st);
+        regs[0]
+    }
+
+    /// Open-by-name resolves only a live object created openable: a private
+    /// same-name object neither shadows it nor becomes visible after delete.
+    #[test]
+    fn open_resolves_only_live_openable_named_sync_objects() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let mut bytes = vec![0u8; 0x4000];
+        bytes[NAME as usize..NAME as usize + 7].copy_from_slice(b"shared\0");
+
+        let _private_sema = st.create_sema("shared", 0, 0, 1);
+        let sema = st.create_sema("shared", OPENABLE, 0, 1);
+        let (mutex, _private_mutex) = {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let private = st.create_mutex(&mut ctx, "shared", 0, 0);
+            let open = st.create_mutex(&mut ctx, "shared", OPENABLE, 0);
+            (open, private)
+        };
+        let _private_rwlock = st.create_rwlock("shared", 0);
+        let rwlock = st.create_rwlock("shared", OPENABLE);
+        let _private_cond = st.create_cond("shared", 0, mutex);
+        let cond = call(
+            &mut bytes,
+            &mut st,
+            create_cond,
+            [NAME, OPENABLE, mutex as u32, 0],
+        ) as i32;
+        let private_evf = st.create_event_flag(0);
+        st.name_event_flag(private_evf, "shared");
+        st.record_event_flag_params(private_evf, 0, 0);
+        let evf = st.create_event_flag(0);
+        st.name_event_flag(evf, "shared");
+        st.record_event_flag_params(evf, OPENABLE, 0);
+
+        assert_eq!(call(&mut bytes, &mut st, open_sema, [NAME, 0, 0, 0]), sema as u32);
+        assert_eq!(call(&mut bytes, &mut st, open_mutex, [NAME, 0, 0, 0]), mutex as u32);
+        assert_eq!(call(&mut bytes, &mut st, open_cond, [NAME, 0, 0, 0]), cond as u32);
+        assert_eq!(call(&mut bytes, &mut st, open_rwlock, [NAME, 0, 0, 0]), rwlock as u32);
+        assert_eq!(
+            call(&mut bytes, &mut st, open_event_flag, [NAME, 0, 0, 0]),
+            evf as u32
+        );
+        assert_eq!(
+            call(&mut bytes, &mut st, open_mutex, [0, 0, 0, 0]),
+            SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID
+        );
+
+        assert!(st.delete_sema(sema));
+        assert!(st.delete_rwlock(rwlock));
+        assert!(st.delete_event_flag(evf));
+        {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            assert!(st.delete_cond(&mut ctx, cond));
+            assert!(st.delete_mutex(&mut ctx, mutex));
+        }
+        assert_eq!(st.sema_by_name("shared"), None);
+        assert_eq!(st.mutex_by_name("shared"), None);
+        assert_eq!(st.cond_by_name("shared"), None);
+        assert_eq!(st.rwlock_by_name("shared"), None);
+        assert_eq!(st.event_flag_by_name("shared"), None);
+    }
+
+    #[test]
+    fn underscore_mutex_spellings_dispatch_like_sce_forms() {
+        // Underscore mutex exports: same signatures as the sce forms.
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let mut bytes = vec![0u8; 0x4000];
+        bytes[0x100..0x104].copy_from_slice(b"mtx\0");
+        let run = |st: &mut VitaState, bytes: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        // _sceKernelCreateMutex (recursive, init 0), lock both spellings.
+        let id = run(&mut st, &mut bytes, 0x9266_7AE5, [0x100, 2, 0, 0]);
+        assert!(id > 0, "create mutex {id:#x}");
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x7FA9_45AD, [id as u32, 1, 0, 0]),
+            0
+        );
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xDB9F_5333, [id as u32, 1, 0, 0]),
+            0
+        );
+        // _sceKernelCreateLwMutex / LockLwMutex / DeleteLwMutex.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xB84E_F718, [0x400, 0x100, 2, 0]),
+            0
+        );
+        assert_eq!(run(&mut st, &mut bytes, 0x9C57_2180, [0x400, 1, 0, 0]), 0);
+        assert_eq!(run(&mut st, &mut bytes, 0x9126_2C5F, [0x400, 0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn underscore_cond_spellings_dispatch_like_sce_forms() {
+        // Underscore cond exports: same signatures as the sce forms.
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let mut bytes = vec![0u8; 0x4000];
+        bytes[0x100..0x104].copy_from_slice(b"mtx\0");
+        bytes[0x200..0x205].copy_from_slice(b"cond\0");
+        // Timeout word at 0x300 stays zero: a poll, answered WAIT_TIMEOUT.
+        let run = |st: &mut VitaState, bytes: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        // sceKernelCreateMutex, then _sceKernelCreateCond on it.
+        let mutex = run(&mut st, &mut bytes, 0xED53_334A, [0x100, 2, 0, 0]);
+        assert!(mutex > 0, "create mutex {mutex:#x}");
+        let cond = run(
+            &mut st,
+            &mut bytes,
+            0xCC14_FA59,
+            [0x200, 0, mutex as u32, 0],
+        );
+        assert!(cond > 0, "create cond {cond:#x}");
+        // Both wait spellings poll to WAIT_TIMEOUT without parking.
+        let timeout = SCE_KERNEL_ERROR_WAIT_TIMEOUT as i32;
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x0407_95C7, [cond as u32, 0x300, 0, 0]),
+            timeout
+        );
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x452B_0AB3, [cond as u32, 0x300, 0, 0]),
+            timeout
+        );
+    }
+
+    #[test]
+    fn underscore_sema_spellings_dispatch_like_sce_forms() {
+        // Underscore semaphore exports: same signatures as the sce forms.
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let mut bytes = vec![0u8; 0x4000];
+        bytes[0x100..0x105].copy_from_slice(b"sema\0");
+        // Timeout word at 0x300 stays zero: a poll, answered WAIT_TIMEOUT.
+        // Waiter word at 0x304 starts as a sentinel the cancel must overwrite.
+        bytes[0x304..0x308].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        let run = |st: &mut VitaState, bytes: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        // sceKernelCreateSema, init 2 of max 4; both wait spellings take one.
+        let sema = run(&mut st, &mut bytes, 0x1BD6_7366, [0x100, 0, 2, 4]);
+        assert!(sema > 0, "create sema {sema:#x}");
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x4538_9B6B, [sema as u32, 1, 0x300, 0]),
+            0
+        );
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xF8E0_6784, [sema as u32, 1, 0x300, 0]),
+            0
+        );
+        // Count is now zero: both spellings poll to WAIT_TIMEOUT.
+        let timeout = SCE_KERNEL_ERROR_WAIT_TIMEOUT as i32;
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x4538_9B6B, [sema as u32, 1, 0x300, 0]),
+            timeout
+        );
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xF8E0_6784, [sema as u32, 1, 0x300, 0]),
+            timeout
+        );
+        // _sceKernelCancelSema resets the count to 3, reporting no waiters.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x1CAF_805D, [sema as u32, 3, 0x304, 0]),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[0x304..0x308].try_into().unwrap()),
+            0
+        );
+        // The reset count is really there: a wait for 3 succeeds at once.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x4538_9B6B, [sema as u32, 3, 0x300, 0]),
+            0
+        );
+    }
+
+    #[test]
+    fn underscore_event_flag_spellings_dispatch_like_sce_forms() {
+        // Underscore event flag exports: same signatures as the sce forms.
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let mut bytes = vec![0u8; 0x4000];
+        bytes[0x100..0x105].copy_from_slice(b"evf\0\0");
+        // Out word at 0x300 and waiter word at 0x304 start as sentinels.
+        // Timeout word at 0x308 stays zero: a poll, answered WAIT_TIMEOUT.
+        bytes[0x300..0x304].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        bytes[0x304..0x308].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        let run = |st: &mut VitaState, bytes: &mut [u8], nid: u32, args: [u32; 5]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args[..4]);
+            // The fifth argument rides the stack.
+            regs[13] = 0x380;
+            bytes[0x380..0x384].copy_from_slice(&args[4].to_le_bytes());
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        // _sceKernelCreateEventFlag, initial pattern 0b101.
+        let evf = run(&mut st, &mut bytes, 0x38AA_5E8E, [0x100, 0, 0b101, 0, 0]);
+        assert!(evf > 0, "create event flag {evf:#x}");
+        // _sceKernelPollEventFlag: bit 0 set, out receives the pattern.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xDAB1_B1C8, [evf as u32, 0b001, 0, 0x300, 0]),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[0x300..0x304].try_into().unwrap()),
+            0b101
+        );
+        // Bit 1 is clear: the poll refuses instead of parking.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xDAB1_B1C8, [evf as u32, 0b010, 0, 0x300, 0]),
+            SCE_KERNEL_ERROR_EVF_COND as i32
+        );
+        // _sceKernelWaitEventFlagCB with a zero timeout word polls the same way.
+        let timeout = SCE_KERNEL_ERROR_WAIT_TIMEOUT as i32;
+        assert_eq!(
+            run(
+                &mut st,
+                &mut bytes,
+                0x401E_0C68,
+                [evf as u32, 0b010, 0, 0x300, 0x308]
+            ),
+            timeout
+        );
+        assert_eq!(
+            run(
+                &mut st,
+                &mut bytes,
+                0x401E_0C68,
+                [evf as u32, 0b100, 0, 0x300, 0x308]
+            ),
+            0
+        );
+        // _sceKernelCancelEventFlag sets the pattern, reporting no waiters.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xF76F_3056, [evf as u32, 0b010, 0x304, 0, 0]),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[0x304..0x308].try_into().unwrap()),
+            0
+        );
+        // The cancel pattern is really there: bit 1 now polls satisfied.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xDAB1_B1C8, [evf as u32, 0b010, 0, 0x300, 0]),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[0x300..0x304].try_into().unwrap()),
+            0b010
+        );
+    }
+
+    #[test]
+    fn underscore_rwlock_spellings_dispatch_like_sce_forms() {
+        // Underscore rwlock exports: same signatures as the sce forms.
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let mut bytes = vec![0u8; 0x4000];
+        bytes[0x100..0x103].copy_from_slice(b"rw\0");
+        // Timeout word at 0x300 stays zero: a poll, answered WAIT_TIMEOUT.
+        let run = |st: &mut VitaState, bytes: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        // _sceKernelCreateRWLock, recursive, no options.
+        let id = run(&mut st, &mut bytes, 0xB187_7F5E, [0x100, 2, 0, 0]);
+        assert!(id > 0, "create rwlock {id:#x}");
+        // Both read spellings take the lock, depth two for this thread.
+        assert_eq!(run(&mut st, &mut bytes, 0x7EB9_E8B5, [id as u32, 0, 0, 0]), 0);
+        assert_eq!(run(&mut st, &mut bytes, 0x5D86_D763, [id as u32, 0, 0, 0]), 0);
+        let info = st.rwlock_info(id).expect("a live rwlock");
+        assert_eq!((info.2, info.3), (2, 0), "two reads, no writer");
+        // Both write spellings upgrade the same recursive lock.
+        assert_eq!(run(&mut st, &mut bytes, 0x8019_1FAA, [id as u32, 0, 0, 0]), 0);
+        assert_eq!(run(&mut st, &mut bytes, 0xDBD0_9B09, [id as u32, 0, 0, 0]), 0);
+        let info = st.rwlock_info(id).expect("a live rwlock");
+        assert_eq!((info.2, info.3), (2, 1), "write depth two, caller owns it");
+        // No underscore unlock exists: the sce forms release both depths.
+        for _ in 0..2 {
+            assert_eq!(run(&mut st, &mut bytes, 0xB415_1397, [id as u32, 0, 0, 0]), 0);
+            assert_eq!(run(&mut st, &mut bytes, 0x3EF9_1145, [id as u32, 0, 0, 0]), 0);
+        }
+        assert_eq!(st.rwlock_info(id).expect("a live rwlock").2, 0);
+        // Another thread writes; this one polls both CB spellings in vain.
+        st.set_current(2);
+        assert_eq!(run(&mut st, &mut bytes, 0x8019_1FAA, [id as u32, 0, 0, 0]), 0);
+        st.set_current(1);
+        let timeout = SCE_KERNEL_ERROR_WAIT_TIMEOUT as i32;
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x5D86_D763, [id as u32, 0x300, 0, 0]),
+            timeout
+        );
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xDBD0_9B09, [id as u32, 0x300, 0, 0]),
+            timeout
+        );
+        // Once released, the plain read spelling takes it again.
+        st.set_current(2);
+        assert_eq!(run(&mut st, &mut bytes, 0xB415_1397, [id as u32, 0, 0, 0]), 0);
+        st.set_current(1);
+        assert_eq!(run(&mut st, &mut bytes, 0x7EB9_E8B5, [id as u32, 0, 0, 0]), 0);
+        assert_eq!(run(&mut st, &mut bytes, 0x3EF9_1145, [id as u32, 0, 0, 0]), 0);
+        // An unknown id is refused with the family error, not success.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x7EB9_E8B5, [0x7777, 0, 0, 0]),
+            SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID as i32
+        );
+    }
+
+    #[test]
+    fn underscore_timer_appmgr_spellings_dispatch_like_sce_forms() {
+        // Underscore timer/appmgr exports: same signatures as the sce forms.
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_current(1);
+        let mut bytes = vec![0xA5u8; 0x4000];
+        bytes[0x100..0x103].copy_from_slice(b"tm\0");
+        let run = |st: &mut VitaState, bytes: &mut [u8], nid: u32, args: [u32; 3]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..3].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        // _sceKernelCreateTimer makes a real timer the sce form can read.
+        let id = run(&mut st, &mut bytes, 0x79BA_0A6D, [0x100, 0, 0]);
+        assert!(id > 0, "create timer {id:#x}");
+        assert_eq!(run(&mut st, &mut bytes, 0x381D_C300, [id as u32, 0x300, 0]), 0);
+        assert_eq!(&bytes[0x300..0x308], &[0u8; 8], "fresh timer reads zero");
+        // _sceAppMgrReceiveSystemEvent zeroes the 64-byte event, no more.
+        assert_eq!(run(&mut st, &mut bytes, 0x7240_375B, [0x400, 0, 0]), 0);
+        assert_eq!(&bytes[0x400..0x440], &[0u8; 64]);
+        assert_eq!(bytes[0x440], 0xA5, "past the event is untouched");
+        // __sceAppMgrGetAppState zeroes len bytes, capped at the struct.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0x210C_0046, [0x500, 0x80, 0x0360_0011]),
+            0
+        );
+        assert_eq!(&bytes[0x500..0x580], &[0u8; 0x80]);
+        assert_eq!(bytes[0x580], 0xA5, "past the state is untouched");
+        assert_eq!(run(&mut st, &mut bytes, 0x210C_0046, [0, 0x80, 0]), 0);
+    }
+
+    #[test]
+    fn underscore_get_mutex_info_requires_full_info_size() {
+        // `_sceKernelGetMutexInfo(id, info, opt)` requires the opt block,
+        // whose info_size is the number of bytes to copy to and from info
+        // and whose unused word is ignored; only the full 0x3C-byte info
+        // is answered, exactly as the sce form.
+        const INVALID_ARGUMENT: i32 = 0x8002_0005u32 as i32;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let mut bytes = vec![0xA5u8; 0x4000];
+        bytes[0x100..0x104].copy_from_slice(b"mtx\0");
+        let run = |st: &mut VitaState, bytes: &mut [u8], nid: u32, args: [u32; 4]| {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args);
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let out = super::super::super::dispatch(0, nid, &mut ctx, st);
+            assert!(
+                matches!(out, SvcOutcome::Continue),
+                "{nid:#010x} must dispatch, not stop the run"
+            );
+            regs[0] as i32
+        };
+        let w = |bytes: &[u8], a: usize| u32::from_le_bytes(bytes[a..a + 4].try_into().unwrap());
+        let put = |bytes: &mut [u8], a: usize, v: u32| {
+            bytes[a..a + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        // sceKernelCreateMutex, recursive, init count 1.
+        let id = run(&mut st, &mut bytes, 0xED53_334A, [0x100, 2, 1, 0]);
+        assert!(id > 0, "create mutex {id:#x}");
+        // Opt block at 0x400: { info_size, unused sentinel }.
+        put(&mut bytes, 0x404, 0xDEAD_BEEF);
+        // A null opt block is refused, writing nothing.
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xE8CC_3DF0, [id as u32, 0x300, 0, 0]),
+            INVALID_ARGUMENT
+        );
+        assert_eq!(&bytes[0x300..0x33C], &[0xA5u8; 0x3C]);
+        // A partial or oversized info_size is refused, writing nothing.
+        for size in [0x38u32, 0x40] {
+            put(&mut bytes, 0x400, size);
+            assert_eq!(
+                run(
+                    &mut st,
+                    &mut bytes,
+                    0xE8CC_3DF0,
+                    [id as u32, 0x300, 0x400, 0]
+                ),
+                INVALID_ARGUMENT
+            );
+            assert_eq!(&bytes[0x300..0x33C], &[0xA5u8; 0x3C]);
+        }
+        // The full size answers exactly as the sce form.
+        put(&mut bytes, 0x400, 0x3C);
+        assert_eq!(
+            run(
+                &mut st,
+                &mut bytes,
+                0xE8CC_3DF0,
+                [id as u32, 0x300, 0x400, 0]
+            ),
+            0
+        );
+        assert_eq!((w(&bytes, 0x300), w(&bytes, 0x304)), (0x3C, id as u32));
+        assert_eq!(&bytes[0x308..0x30C], b"mtx\0");
+        assert_eq!(
+            (
+                w(&bytes, 0x328),
+                w(&bytes, 0x32C),
+                w(&bytes, 0x330),
+                w(&bytes, 0x334),
+                w(&bytes, 0x338)
+            ),
+            (2, 1, 1, 1, 0),
+            "attr, init, current, owner, waiters"
+        );
+        assert_eq!(bytes[0x33C], 0xA5, "past the info is untouched");
+        assert_eq!(w(&bytes, 0x404), 0xDEAD_BEEF, "unused word untouched");
+        // An unknown id and a null info keep the sce form's answer.
+        put(&mut bytes, 0x300, 0xA5A5_A5A5);
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xE8CC_3DF0, [0x7777, 0x300, 0x400, 0]),
+            SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID as i32
+        );
+        assert_eq!(w(&bytes, 0x300), 0xA5A5_A5A5);
+        assert_eq!(
+            run(&mut st, &mut bytes, 0xE8CC_3DF0, [id as u32, 0, 0x400, 0]),
+            SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID as i32
+        );
+    }
+}

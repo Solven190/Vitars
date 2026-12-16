@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=vitars
+Comment=A clean-room PlayStation Vita emulator
+Exec=vitars
+Icon=vitars
+Terminal=false
+Categories=Game;Emulator;

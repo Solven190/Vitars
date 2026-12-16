@@ -1,0 +1,52 @@
+[package]
+name = "vitars-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Android host for the emulator: JNI bridge over the native engine"
+
+# The Android host only: the cdylib Kotlin loads. No business logic copied
+# from the desktop shell lives here, only the JNI entry points and the
+# Android implementations of the engine's seams (World, AudioSink, surface).
+[lib]
+crate-type = ["cdylib"]
+
+[lints]
+workspace = true
+
+# The media seams, as this crate's own features so `lib.rs` can gate each JVM
+# registration on the one it calls. Both on by default, as before.
+[features]
+default = ["video", "aac"]
+video = ["vitars-platform/video"]
+aac = ["vitars-platform/aac"]
+# Dynarmic is the native crate's only engine; this feature stays as
+# the spelling CI builds with (--features dynarmic).
+dynarmic = []
+
+[dependencies]
+vitars-native = { path = "../vitars-native" }
+vitars-platform = { path = "../vitars-platform" }
+vitars-gpu = { path = "../vitars-gpu" }
+vitars-frontend = { path = "../vitars-frontend" }
+vitars-core = { path = "../vitars-core" }
+# ROM ingestion (container decrypt, stream import) - a new direct dependency:
+# the Android import path used to reach it through the runtime.
+vitars-package = { path = "../vitars-package" }
+wgpu = { workspace = true }
+pollster = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+# C types for the logcat writer's `__android_log_write` declaration (lib.rs).
+libc = "0.2"
+serde_json = "1"
+# JNI bindings for the Kotlin bridge. Pinned to the release already in
+# Cargo.lock through the GPU stack.
+jni = "0.22"
+# Raw window/display handles for the surface. The types are platform
+# agnostic; only the Android handle variant is ever constructed (gfx.rs),
+# but the dependency stays unconditional so the crate also compiles on
+# host targets, which the workspace-wide lint runs.
+raw-window-handle = "0.6"
