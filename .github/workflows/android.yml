@@ -165,6 +165,14 @@ jobs:
       # check that catches a split leaving a test target uncompilable,
       # which the Android build alone cannot see. Boost, the
       # submodule and CMake are already set up above.
+      # Host system libraries the desktop crate's audio/gamepad
+      # dependencies probe with pkg-config during the workspace clippy.
+      - name: Install host libraries for workspace clippy
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev
+
       - name: Clippy (workspace)
         run: |
           set -euo pipefail
