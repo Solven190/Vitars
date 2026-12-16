@@ -345,9 +345,9 @@ fn color_precision(shader: &Shader, color: ColorOutput) -> ColorPrecision {
         })
     };
     let mut found = writer_of(bank, base, shader.instrs.len());
-    // >>> A COPY DOES NOT CHANGE THE PRECISION OF WHAT IT COPIES, and taking it at face
-    // >>> value is a black frame that reports success - the same failure
-    // >>> [[vitars-f16-colour-output]] records for the F16 reading itself.
+    // A COPY DOES NOT CHANGE THE PRECISION OF WHAT IT COPIES, and taking it at face
+    // value is a black frame that reports success - the same failure
+    // [[vitars-f16-colour-output]] records for the F16 reading itself.
     //
     // The precision of the colour is the precision of the arithmetic that BUILT it. A
     // fragment program often assembles its colour in a working register and then moves it
@@ -364,7 +364,7 @@ fn color_precision(shader: &Shader, color: ColorOutput) -> ColorPrecision {
     // writer is asked instead. Bounded, because a chain of copies is still a chain and a
     // cycle must not hang the compiler.
     //
-    // >>> AND A COPY IS NOT ALWAYS SPELLED `MOV`. A full-width BITWISE op against its identity
+    // AND A COPY IS NOT ALWAYS SPELLED `MOV`. A full-width BITWISE op against its identity
     // (`OR`/`XOR` 0, `AND` all-ones, a shift by 0) moves the word unchanged, and compilers use
     // it as the final copy. MEASURED on a retail role-playing title (a hedge's lit material):
     // `o[0] = pa[0] | 0u` over a `pa[0]` built by four 8-bit packs - read as F32, the packed
@@ -573,7 +573,7 @@ pub(crate) fn color_return_expr(
         // An `@<instr>` probe reads the SNAPSHOT locals the emitter wrote at that instruction,
         // not the register's end value - see [`ProbeSpec`] for why those differ.
         let e = probe_read_expr(&spec, spec.at.is_some());
-        // >>> `VITARS_GXP_PROBE_SCALE=<f>`: DIVIDE the probed value before it is written.
+        // `VITARS_GXP_PROBE_SCALE=<f>`: DIVIDE the probed value before it is written.
         //
         // A colour attachment CLAMPS to [0,1], so every probe of an HDR term reads back as a
         // flat 255 and a bisection down a lit material stops at the first light multiply -
@@ -714,8 +714,8 @@ pub const FORM_LERP_SRC: u32 = 8;
 ///   delta of 1 is the ROP doing that sum in the attachment's 8 bits where the shader did it in
 ///   f32 - the same rounding LERP was proved to.
 ///
-/// >>> ADDITIVE WAS OFF UNTIL IT WAS MEASURED, and turning it on is worth 9 of this title's 15
-/// >>> remaining destination-reading fragment programs. Each one is a RENDER-PASS SPLIT per
+/// ADDITIVE WAS OFF UNTIL IT WAS MEASURED, and turning it on is worth 9 of this title's 15
+/// remaining destination-reading fragment programs. Each one is a RENDER-PASS SPLIT per
 /// draw - the pass ends, the whole attachment is copied, and a new pass begins with
 /// `LoadOp::Load`, which on a tiling GPU is a full store and reload of every tile. A phone
 /// measured 54 splits and 108 MB of copies in ONE frame of this title's menu; the corpus says
@@ -775,9 +775,9 @@ pub fn index_register_scale() -> i32 {
             .ok()
             .and_then(|s| s.trim().parse::<i32>().ok())
             .filter(|v| *v > 0)
-            // >>> ONE, AND THE CENSUS IS WHY - see `which_index_scale_lands_inside_the_declared_layout`.
+            // ONE, AND THE CENSUS IS WHY - see `which_index_scale_lands_inside_the_declared_layout`.
             //
-            // >>> ...AT THE LOAD. The pair scale did not vanish, it moved to the READER: a
+            // ...AT THE LOAD. The pair scale did not vanish, it moved to the READER: a
             // six-bit (double-register) indexed operand reads `2 * idx + offset`, a seven-bit
             // one `idx + offset` - see `crate::ir::indexed_index_scale`. The crowd closure below
             // is a seven-bit reader, and the corner table that first fitted `* 2` is a six-bit
@@ -872,7 +872,7 @@ pub enum DualCoef {
 /// tiler that split is a store and reload of the whole tile; the second evaluation of a short
 /// blend body is far cheaper.
 ///
-/// >>> BUT THE ROP MULTIPLIES `dst.c` BY `src1.c`, CHANNEL BY CHANNEL. A program whose red
+/// BUT THE ROP MULTIPLIES `dst.c` BY `src1.c`, CHANNEL BY CHANNEL. A program whose red
 /// output depends on the destination's ALPHA (`out.r = ... + dst.a * CDa.r`) has a term the
 /// blend cannot express, and forcing all four channels to one at once folds it into `F.r` as
 /// if it were `dst.r * CDa.r`. MEASURED: a baseball title's generic-blend family carries exactly
@@ -1373,7 +1373,7 @@ fn match_dest_blend(sh: &mut Shader) -> Option<DestBlend> {
         return None;
     }
 
-    // ---- MODULATE: `Mul C = O * K` ----
+    // MODULATE: `Mul C = O * K`
     if let Some(prev) = sh.instrs.get(n - 2)
         && matches!(prev.op, Op::Mul)
         && always(prev)
@@ -1425,7 +1425,7 @@ fn match_dest_blend(sh: &mut Shader) -> Option<DestBlend> {
         return None;
     }
 
-    // ---- ADDITIVE: `Mad C = X * K + O` with the destination alpha packed back in ----
+    // ADDITIVE: `Mad C = X * K + O` with the destination alpha packed back in
     if let Some(pack) = pack_at {
         if !ident(&mad.srcs[0]) || !ident(&mad.srcs[1]) || !form_enabled(FORM_ADDITIVE) {
             return None;
@@ -1436,7 +1436,7 @@ fn match_dest_blend(sh: &mut Shader) -> Option<DestBlend> {
         return Some(ADDITIVE);
     }
 
-    // ---- LERP: `Mad C = T * a + O` ----
+    // LERP: `Mad C = T * a + O`
     let t = mad.srcs[0];
     let factor = mad.srcs[1];
     if !ident(&t) || !form_enabled(FORM_LERP) {
@@ -1527,7 +1527,7 @@ fn match_dest_blend(sh: &mut Shader) -> Option<DestBlend> {
     Some(LERP)
 }
 
-/// >>> IS THE PROGRAM LINEAR IN THE DESTINATION COLOUR - `out = dst*F + G`?
+/// IS THE PROGRAM LINEAR IN THE DESTINATION COLOUR - `out = dst*F + G`?
 ///
 /// # Why this question, and why it needs a PROOF rather than three hand-derivations
 /// [`match_dest_blend`] recovers a blend by matching the last few instructions against known
@@ -1567,7 +1567,7 @@ fn match_dest_blend(sh: &mut Shader) -> Option<DestBlend> {
 /// coefficients can BE the operand ([`SopFactor`] says so). A refusal costs a render-pass split,
 /// which is what happens today; a wrong acceptance silently paints a different picture.
 ///
-/// >>> `Bitwise` IS ACCEPTED FOR ONE SPELLING ONLY, AND IT IS NOT AN INDULGENCE. All three of
+/// `Bitwise` IS ACCEPTED FOR ONE SPELLING ONLY, AND IT IS NOT AN INDULGENCE. All three of
 /// that title's programs read their second output register as `o1 | 0` - a 32-bit OR with an
 /// immediate ZERO, which is the identity on the bit pattern and is how this compiler spells "move
 /// these bits". A move is linear. Any other bitwise op, any other immediate, or a register second
@@ -1578,7 +1578,7 @@ pub fn dest_is_linear(shader: &Shader) -> bool {
 
 /// [`dest_is_linear`], naming the INSTRUCTION that refused it.
 ///
-/// >>> A REFUSAL THAT NAMES NOTHING CANNOT BE ACTED ON. "not linear in the destination" was
+/// A REFUSAL THAT NAMES NOTHING CANNOT BE ACTED ON. "not linear in the destination" was
 /// the whole of what a refused program said, and every fragment program in every title that
 /// keeps its pass split said exactly that sentence - so the question "what would we have to
 /// support to stop splitting" had no answer short of dumping the blob and reading it by hand.
@@ -1658,7 +1658,7 @@ pub fn dest_is_linear_or_why(shader: &Shader) -> Result<(), String> {
 /// The index of the FIRST instruction that reads the destination colour, directly or through a
 /// register derived from it - or `None` when no instruction does.
 ///
-/// >>> HALF OF A DUAL-SOURCE BODY DOES NOT DEPEND ON THE DESTINATION, AND IT IS EVALUATED TWICE.
+/// HALF OF A DUAL-SOURCE BODY DOES NOT DEPEND ON THE DESTINATION, AND IT IS EVALUATED TWICE.
 ///
 /// The dual-source lowering evaluates the body once with the destination forced to zero and
 /// once with it forced to one ([`dual_source_plan`]). Everything BEFORE this index computes the
@@ -2209,9 +2209,7 @@ pub fn build_module(body: &str, plan: &BindingPlan, writes_depth: bool) -> Fragm
     FragmentModule { wgsl: crate::wgsl::add_half_helpers(m), bindings: plan.clone() }
 }
 
-// ===================================================================================
 // Vertex programs
-// ===================================================================================
 //
 // A vertex program runs the same USSE arithmetic core (so the emitted BODY is identical to
 // a fragment's - see `crate::wgsl::emit_body`); only the module I/O differs:
@@ -2269,9 +2267,9 @@ pub struct VertexAttribute {
     /// the standing 1.0 and [`crate::link::link_programs`] overwrites it. The renderer uses it
     /// only for lanes above the guest's binding.
     pub surplus_fill: [crate::attrflow::Fill; 4],
-    /// >>> THE ATTRIBUTE IS DELIVERED AS AN **INTEGER** AND CONVERTED IN THE SHADER, when the
-    /// >>> guest's own format is a plain (unnormalised) integer one and the link can prove no
-    /// >>> lane above the guest's binding is read. `Some(signed)` names the WGSL scalar type:
+    /// THE ATTRIBUTE IS DELIVERED AS AN **INTEGER** AND CONVERTED IN THE SHADER, when the
+    /// guest's own format is a plain (unnormalised) integer one and the link can prove no
+    /// lane above the guest's binding is read. `Some(signed)` names the WGSL scalar type:
     /// `false` -> `vec4<u32>`, `true` -> `vec4<i32>`.
     ///
     /// # WHY A VERTEX INPUT'S TYPE IS A LINK-TIME QUESTION AT ALL
@@ -2299,8 +2297,8 @@ pub struct VertexAttribute {
     /// CONSTANT in the module. The two are set together and the second is what licenses the
     /// first.
     pub int_fetch: Option<bool>,
-    /// >>> HOW MANY COMPONENTS THE **GUEST** BOUND, when the link was told - and therefore from
-    /// >>> which lane the module stops READING the attribute and emits the fill CONSTANT instead.
+    /// HOW MANY COMPONENTS THE **GUEST** BOUND, when the link was told - and therefore from
+    /// which lane the module stops READING the attribute and emits the fill CONSTANT instead.
     ///
     /// # WHY BAKING A CONSTANT THE REPACK ALREADY WRITES IS A RENDERER CHANGE
     /// A shader declares `n` components and the guest routinely binds fewer; the lanes between
@@ -2465,7 +2463,7 @@ pub fn mem_window_decl(group: u32, binding: u32, name: &str, windows: &[MemWindo
 /// The `gxp_mem` binding's size in BYTES, headers included, counted WITHOUT wrapping - which is
 /// what a size check has to compare, and what [`mem_window_vec4_count`]` * 16` is not.
 ///
-/// >>> A SATURATED WINDOW WRAPPED THE 64 KiB CHECK TO SIXTEEN BYTES. An open-array buffer whose
+/// A SATURATED WINDOW WRAPPED THE 64 KiB CHECK TO SIXTEEN BYTES. An open-array buffer whose
 /// declared size times its element reach saturates at `u32::MAX` is `0x1000_0000` vec4s; four
 /// of them plus their headers, times 16, is `0x4_0000_0040` - and in `u32` that is `0x40`. The
 /// program passed, the renderer sized the binding in `u64` (16 GiB), and the upload panicked on
@@ -2600,14 +2598,14 @@ fn mem_window_helper_per_draw(count: usize, binding: &str) -> String {
 /// Rewrite every run of four consecutive word loads from ONE address - `X = {binding}_word(gxp_aN
 /// + K)` for K, K+4, K+8, K+12 on consecutive lines - into one `{binding}_quad` read.
 ///
-/// >>> WHY: THE DEVICE'S SHADER COMPILER. Every `{binding}_word` call is the whole per-window
+/// WHY: THE DEVICE'S SHADER COMPILER. Every `{binding}_word` call is the whole per-window
 /// branch chain, inlined at the call, and a skinned vertex program loads its bone rows four words
 /// at a time - one fighting title's calls it 49 times, a golf title's 57. MEASURED on the phone
 /// (PowerVR, `pipeline-compile` with a salt the compiler cannot strip, `createRenderPipelineAsync`
 /// per module): a fighting title's skinned pair 232.8 / 227.6 ms as emitted, 156.2 ms with this (-32%); the
 /// golf title's largest module 658 -> 514 ms (-22%). A first compile is what freezes a scene start.
 ///
-/// >>> WHY IT IS EXACT. The four words are read from the same address register the four calls
+/// WHY IT IS EXACT. The four words are read from the same address register the four calls
 /// read: the address is a `let` (`gxp_aN`), so no assignment among the four can change it, and the
 /// quad helper answers each lane with the word the word helper would - a window wholly holding
 /// the quad holds the same guest bytes as any earlier window holding part of it (every window is
@@ -2677,7 +2675,7 @@ pub fn quad_mem_reads(body: &str, binding: &str) -> String {
 /// element `{binding}[G >> 2][G & 3]`, `G = first_word + ((O + K) >> 2)`, when that word lies
 /// inside the window.
 ///
-/// >>> WHY: THE BROWSER'S SHADER COMPILER, NOT THE GPU. The address-dispatching helper
+/// WHY: THE BROWSER'S SHADER COMPILER, NOT THE GPU. The address-dispatching helper
 /// ([`mem_window_helper_named`]) is a chain of per-window branches, and the backend inlines it
 /// at EVERY call - one fighting title's skinned-character vertex program calls it 165 times.
 /// MEASURED in Chrome (D3D12), `createRenderPipelineAsync` per module: 2.35-2.64 s for that
@@ -2686,7 +2684,7 @@ pub fn quad_mem_reads(body: &str, binding: &str) -> String {
 /// 10-16 s at the fight's start, the GPU budget declined every present meanwhile ("1 shown of
 /// 53"), and a title that reads its render targets back then took a different path.
 ///
-/// >>> WHY IT IS EXACT. The prologue sets `sa[base] = {binding}[i].x`, the window's own guest
+/// WHY IT IS EXACT. The prologue sets `sa[base] = {binding}[i].x`, the window's own guest
 /// base, and the helper computes `w = (addr - base) >> 2` and returns word `first_word + w`
 /// when `w < words` - the same element this names, with the same floor. An EARLIER window
 /// containing the same address holds the same guest bytes (every window is a snapshot of guest
@@ -2912,7 +2910,7 @@ const OPEN_ARRAY_ELEMENTS: u32 = 256;
 ///
 /// A register-offset load whose offset is NOT one of these shapes contributes nothing.
 ///
-/// >>> THESE TWO ARE READ ONLY WHEN `extended`, which [`resolve_mem_windows`] asks for only
+/// THESE TWO ARE READ ONLY WHEN `extended`, which [`resolve_mem_windows`] asks for only
 /// after the windows the immediate-stride rule alone resolves have FAILED to fit a uniform
 /// binding. On every program that bound before, the two spellings would only WIDEN windows
 /// (MEASURED over five other titles' corpora: 2,432 -> 4,096, 1,024 -> 4,088, 4,096 -> 16,384
@@ -3241,7 +3239,7 @@ pub fn resolve_mem_windows(
                 None => unbounded = true,
             }
         }
-        // >>> AND A WINDOW NO STATIC REACH BOUNDS IS SIZED PER DRAW, when the program can be
+        // AND A WINDOW NO STATIC REACH BOUNDS IS SIZED PER DRAW, when the program can be
         // evaluated over a draw's inputs (a fragment program that runs straight through). Its
         // `bytes` stay the declared extent - the upper bound - and each draw binds what
         // `reach::DrawReach` says that draw can reach. A depth-reconstruct pass whose four
@@ -3390,16 +3388,16 @@ fn resolve_windows_reading(
     shader: &Shader,
     extended: bool,
 ) -> Result<Vec<MemWindow>, &'static str> {
-    // >>> THE LOAD CAN BE IN EITHER STREAM, and looking only at the primary refused a
-    // >>> whole retail title. A program that reads a bound uniform buffer by chasing its
-    // >>> pointer can issue that load from the SECONDARY (prologue) program instead - which
-    // >>> is the natural place for it, since the prologue runs once and leaves the fetched
-    // >>> registers in the SA file for the primary to read with no load at all. One title's
-    // >>> world-transform vertex program does exactly that: `MemLoad` in the secondary,
-    // >>> destination sa[20], address sa[18] from the DATA container. Scanning only the
-    // >>> primary found no load, resolved no window, and the linker then rejected the
-    // >>> address register as an SA read with nothing behind it - a message about uniform
-    // >>> buffer extents that named neither the load nor the stream it was in.
+    // THE LOAD CAN BE IN EITHER STREAM, and looking only at the primary refused a
+    // whole retail title. A program that reads a bound uniform buffer by chasing its
+    // pointer can issue that load from the SECONDARY (prologue) program instead - which
+    // is the natural place for it, since the prologue runs once and leaves the fetched
+    // registers in the SA file for the primary to read with no load at all. One title's
+    // world-transform vertex program does exactly that: `MemLoad` in the secondary,
+    // destination sa[20], address sa[18] from the DATA container. Scanning only the
+    // primary found no load, resolved no window, and the linker then rejected the
+    // address register as an SA read with nothing behind it - a message about uniform
+    // buffer extents that named neither the load nor the stream it was in.
     let secondary = crate::usse::decode_secondary_shader(program);
     let has_mem_load = |sh: &Shader| sh.instrs.iter().any(|i| matches!(i.op, crate::ir::Op::MemLoad { .. }));
     if !has_mem_load(shader) && !has_mem_load(&secondary) {
@@ -3458,7 +3456,7 @@ fn resolve_windows_reading(
             // thing that has never been anyone's reading.
             program.default_uniform_regs * 4 - base_offset
         } else if binding.buffer_index >= FIRST_DRIVER_CONTAINER {
-            // >>> AN ENTRY NAMING A DRIVER BLOCK IS THE DEFAULT UNIFORM BUFFER AT ITS BASE.
+            // AN ENTRY NAMING A DRIVER BLOCK IS THE DEFAULT UNIFORM BUFFER AT ITS BASE.
             //
             // `Container`'s numbering is fixed by the format: 0..13 are the ordinary uniform
             // buffers, 14 the DEFAULT one, and 15 upward (TEXTURE, LITERAL, SCRATCH, THREAD,
@@ -3530,7 +3528,7 @@ fn resolve_windows_reading(
                     && p.resource_index as u32 == u32::from(binding.buffer_index)
             });
             match declared {
-                // >>> A BUFFER DECLARED WITH SEMANTIC 1 IS AN OPEN ARRAY: its declared size is
+                // A BUFFER DECLARED WITH SEMANTIC 1 IS AN OPEN ARRAY: its declared size is
                 // ONE element and the program indexes it at run time. MEASURED on every such
                 // buffer in any captured corpus (ten, all one fighting title's
                 // `gSkinningMatrices`): declared 48 bytes = one 3x4 bone, loaded at
@@ -3540,7 +3538,7 @@ fn resolve_windows_reading(
                 // `OPEN_ARRAY_ELEMENTS` elements - the reach of the 8-bit blend-index attribute
                 // every captured skinned draw of the title binds.
                 //
-                // >>> UNLESS THE PROGRAM SAYS HOW FAR IT INDEXES, which is the better bound. A
+                // UNLESS THE PROGRAM SAYS HOW FAR IT INDEXES, which is the better bound. A
                 // newer title declares the WHOLE palette (12,288 bytes = 256 bones of 48) under
                 // the same semantic, and multiplying that by 256 asked for a 3 MiB window - past
                 // any uniform binding - so every skinned pair was refused and the characters
@@ -3562,7 +3560,7 @@ fn resolve_windows_reading(
                 // it and nothing can read it. Skipping it is exact as long as the pointer
                 // register really is dead, which is checked here rather than assumed.
                 //
-                // >>> AND WHEN IT IS NOT DEAD, THE PROGRAM ITSELF SIZES THE WINDOW. The only
+                // AND WHEN IT IS NOT DEAD, THE PROGRAM ITSELF SIZES THE WINDOW. The only
                 // thing the parameter table was supplying is a BYTE COUNT, and a window exists
                 // solely so the shader's own address arithmetic can read guest bytes - so the
                 // bytes it actually loads are an exact bound, and a tighter one than the
@@ -3580,7 +3578,7 @@ fn resolve_windows_reading(
                             "a +0x78 entry names a buffer the parameter table does not declare, and the program's loads through its pointer are not statically bounded",
                         );
                     }
-                    // >>> A READ IS NOT A POINTER READ. This used to refuse whenever the
+                    // A READ IS NOT A POINTER READ. This used to refuse whenever the
                     // register was read AT ALL, which is a different claim: the +0x78 table is
                     // a FULL table of where each buffer's pointer WOULD go, so an entry for a
                     // buffer the program does not declare places nothing, and the compiler is
@@ -3638,7 +3636,7 @@ fn resolve_windows_reading(
         })
     };
     for reg in u32::from(data.base_sa)..u32::from(data.base_sa) + u32::from(data.size_regs) {
-        // >>> AND THE SAME CORRECTION AS ABOVE: only a register a load actually CHASES is a
+        // AND THE SAME CORRECTION AS ABOVE: only a register a load actually CHASES is a
         // pointer. Refusing on a plain read made this check fire on a DATA register the
         // program uses as ordinary data, which is a question for the SA machinery
         // (`link::secondary_attr_init`) and not evidence that a pointer is unfed.
@@ -3721,7 +3719,7 @@ pub(crate) fn emit_attribute_load(m: &mut String, a: &VertexAttribute) {
     const COMP: [&str; 4] = ["x", "y", "z", "w"];
     for c in 0..a.components {
         let comp = COMP[(c & 3) as usize];
-        // >>> A LANE THE GUEST DOES NOT BIND IS A CONSTANT, NOT A FETCH - see
+        // A LANE THE GUEST DOES NOT BIND IS A CONSTANT, NOT A FETCH - see
         // `VertexAttribute::guest_components`. Emitted as the literal `surplus_fill` decided,
         // which is the same value the repack would have written into a row.
         let value = match a.guest_components {

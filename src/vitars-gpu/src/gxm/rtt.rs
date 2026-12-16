@@ -36,7 +36,7 @@ pub(super) fn report_unplaced_scene(
     had_extent: bool,
     pairs: &str,
 ) {
-    // >>> DEDUPED ON THE PAIR SET, NOT ONCE FOR THE WHOLE RUN. A once-only report fires on
+    // DEDUPED ON THE PAIR SET, NOT ONCE FOR THE WHOLE RUN. A once-only report fires on
     // the FIRST such scene, which on a title that boots through a loading screen is not the
     // one anybody is asking about - it named the boot screen's two pairs and stayed silent
     // for every frame after, including the frames whose picture was missing.
@@ -95,7 +95,7 @@ pub(super) fn report_depth_only_pass(
     if !seen.lock().unwrap_or_else(|e| e.into_inner()).insert(depth_addr) {
         return;
     }
-    // >>> THE LEVEL IS DECIDED BY WHETHER THE SIZE IS KNOWN, NOT BY WHETHER IT IS DERIVED.
+    // THE LEVEL IS DECIDED BY WHETHER THE SIZE IS KNOWN, NOT BY WHETHER IT IS DERIVED.
     //
     // This used to warn unconditionally because the extent came from `draws.first()` and so
     // was, honestly, a guess. It is not a guess any more: the builder now reads the
@@ -109,7 +109,7 @@ pub(super) fn report_depth_only_pass(
     // replaced, so the thing being reported stopped existing. Silencing would have been
     // lowering it while `draws.first()` still decided the answer.
     if ambiguous {
-        // >>> NAME THE RECTANGLES, because "the largest of several" is where the reader
+        // NAME THE RECTANGLES, because "the largest of several" is where the reader
         // stops. A pass whose draws disagree is either a shadow ATLAS (several regions,
         // each correct, and the merged extent is the atlas) or two logical passes sharing
         // one depth address (in which case one of them is writing into the other's map and

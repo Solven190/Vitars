@@ -151,7 +151,7 @@ pub(crate) fn secondary_attr_init(
     // even above the uniform buffer - that is the point of a secondary program - so they must
     // not be mistaken for reads of the texture-control region.
     //
-    // >>> A SECONDARY read is a different question, and conflating the two blacked out a whole
+    // A SECONDARY read is a different question, and conflating the two blacked out a whole
     // title's UI. The secondary program is a straight-line prologue, so a register it writes is
     // only "computed" for a reader that comes AFTER that write; its own earlier reads still see
     // the container literal. One title's UI vertex program declares `sa[8] = 0.5h`, multiplies
@@ -163,7 +163,7 @@ pub(crate) fn secondary_attr_init(
     // Reads that MUST be backed by the uniform buffer or a container literal: a secondary read
     // that no earlier secondary write has covered.
     let mut needed_strict = std::collections::BTreeSet::new();
-    // >>> A SECONDARY INSTRUCTION WHOSE SA RESULT NOTHING READS OWES NOTHING. Its inputs cannot
+    // A SECONDARY INSTRUCTION WHOSE SA RESULT NOTHING READS OWES NOTHING. Its inputs cannot
     // reach a pixel, so demanding a source for them refuses a program over a value it throws
     // away. MEASURED on a fighting title: its image-based-lighting program's
     // secondary computes the per-thread LOCAL-memory base `sa[0] = special * 2304 + sa[0]` from
@@ -224,8 +224,8 @@ pub(crate) fn secondary_attr_init(
         if reg < uniform_regs || mem_base_sa.contains(&reg) {
             continue;
         }
-        // >>> A CONTAINER LITERAL IS OWED WHENEVER A READ NAMES THE REGISTER, EVEN ONE THE
-        // >>> SECONDARY PROGRAM ALSO WRITES. The driver lays the literal table into the SA file
+        // A CONTAINER LITERAL IS OWED WHENEVER A READ NAMES THE REGISTER, EVEN ONE THE
+        // SECONDARY PROGRAM ALSO WRITES. The driver lays the literal table into the SA file
         // BEFORE the secondary runs - which is the order the emitter uses - so the secondary's
         // own write simply lands on top of it. Treating "the secondary writes it" as "the
         // secondary supplies it" is only true when the write covers the WHOLE register, and a
@@ -269,8 +269,8 @@ pub(crate) fn secondary_attr_init(
             // no +0x78 entry and no literal names, in every program of four titles' corpora.
             // What the driver puts there is NOT established, so the default stays a refusal
             // [[vitars-recompile-or-fail-default]] and the arm SAYS what it did.
-            // >>> AN UNWRITTEN REGISTER ABOVE THE WHOLE DECLARED LAYOUT IS UNINITIALISED
-            // >>> SCRATCH, AND ZERO IS FAITHFUL TO IT.
+            // AN UNWRITTEN REGISTER ABOVE THE WHOLE DECLARED LAYOUT IS UNINITIALISED
+            // SCRATCH, AND ZERO IS FAITHFUL TO IT.
             //
             // This is NOT the arm below and not a guess at a driver value. The registers it
             // covers are above the SA-carried uniforms, above the DATA container, and above
@@ -290,7 +290,7 @@ pub(crate) fn secondary_attr_init(
             // wrong where an unread value is definitely harmless. It REPORTS, so a picture that
             // does turn out to depend on one is traceable [[vitars-fallback-must-report]].
             //
-            // >>> IT COVERS THE DATA CONTAINER'S UNNAMED SLOTS TOO, and the reason is a
+            // IT COVERS THE DATA CONTAINER'S UNNAMED SLOTS TOO, and the reason is a
             // MEASUREMENT that retired the reading those slots used to have. Across four
             // titles no +0x78 entry, literal or texture word ever lands on DATA slot 0 or 1,
             // and they were read as RESERVED DRIVER HEAD WORDS. They are not:
@@ -339,8 +339,8 @@ pub(crate) fn secondary_attr_init(
             }
         }
     }
-    // >>> AN INDEXED READ NAMES NO REGISTER, so the walk above cannot see the literals it
-    // >>> reaches - and dropping one leaves a compile-time CONSTANT reading zero.
+    // AN INDEXED READ NAMES NO REGISTER, so the walk above cannot see the literals it
+    // reaches - and dropping one leaves a compile-time CONSTANT reading zero.
     //
     // `sa[idx[0] + 14]` is a register the shader picks at runtime; `sa_sources` only ever
     // reports the ones an operand spells out, so every literal only an indexed read can reach
@@ -473,7 +473,7 @@ pub(super) fn build_linked_module(
         m.push_str("enable dual_source_blending;\n");
     }
 
-    // ---- Pipeline-supplied depth state at group 3 ----
+    // Pipeline-supplied depth state at group 3
     // Declared by the LINKER rather than injected by the renderer, because both stages depend
     // on it and a module that mentions it has to be independently compilable (the oracle
     // naga-validates linked modules with no renderer in the picture). The renderer fills it:
@@ -492,7 +492,7 @@ pub(super) fn build_linked_module(
         });
     }
 
-    // ---- Vertex default-uniform buffer (SA bank) at group 0 ----
+    // Vertex default-uniform buffer (SA bank) at group 0
     // The buffer is the guest's raw default-uniform-buffer bytes: a run of 32-bit registers,
     // NOT an array of floats, because a register may hold two packed F16 halves. It is bound
     // as `vec4<u32>` and copied verbatim into the register file.
@@ -503,7 +503,7 @@ pub(super) fn build_linked_module(
         let _ = writeln!(m, "@group(0) @binding(0) var<uniform> vs_sa: VsSa;");
     }
 
-    // ---- The vertex stage's guest-memory window, beside its uniform in group 0 ----
+    // The vertex stage's guest-memory window, beside its uniform in group 0
     // Only present when the program's 0xE8 loads resolved to one (see `MemWindow`): vec4 0
     // lane x is the window's own guest base address, the window's words follow.
     if !vplan.mem_windows.is_empty() {
@@ -511,7 +511,7 @@ pub(super) fn build_linked_module(
         m.push_str(&crate::module::mem_window_helper(&vplan.mem_windows));
     }
 
-    // ---- Fragment default-uniform buffer (SA bank) at group 1 ----
+    // Fragment default-uniform buffer (SA bank) at group 1
     let fsa_regs = fprog.sa_carried_extent();
     let fsa_vec4 = fsa_regs.div_ceil(4);
     if fsa_vec4 > 0 {
@@ -519,14 +519,14 @@ pub(super) fn build_linked_module(
         let _ = writeln!(m, "@group(1) @binding(0) var<uniform> fs_sa: FsSa;");
     }
 
-    // ---- The fragment stage's guest-memory window, beside its uniform in group 1 ----
+    // The fragment stage's guest-memory window, beside its uniform in group 1
     // The exact mirror of the vertex one in group 0, with its own name because WGSL has a
     // single global namespace and the two are different buffers.
     if !fplan.mem_windows.is_empty() {
         m.push_str(&crate::module::mem_window_decl(1, 1, "gxp_fmem", &fplan.mem_windows));
         m.push_str(&crate::module::mem_window_helper_named(&fplan.mem_windows, "gxp_fmem"));
     }
-    // ---- ...and the buffers its guest-memory STORES write through, in group 3 ----
+    // ...and the buffers its guest-memory STORES write through, in group 3
     // Group 3 because its bind group is already per draw state, and the mirror a draw writes is
     // per draw state - see `module::resolve_store_windows`.
     if !fplan.store_windows.is_empty() {
@@ -534,7 +534,7 @@ pub(super) fn build_linked_module(
         m.push_str(&crate::module::store_window_helper(&fplan.store_windows));
     }
 
-    // ---- Fragment sampled textures + samplers at group 2 ----
+    // Fragment sampled textures + samplers at group 2
     for (i, b) in fplan.samplers.iter().enumerate() {
         let (tb, sb) = (i as u32 * 2, i as u32 * 2 + 1);
         let ty = b.wgsl_type();
@@ -542,7 +542,7 @@ pub(super) fn build_linked_module(
         let _ = writeln!(m, "@group(2) @binding({sb}) var s{}: sampler;", b.unit);
     }
 
-    // ---- Vertex sampled textures + samplers, AFTER the fragment ones in group 2 ----
+    // Vertex sampled textures + samplers, AFTER the fragment ones in group 2
     // They share the group because the device guarantees only four bind groups and the other
     // three are taken; they keep their own NAMES (`vt{u}`/`vs{u}`) because the two stages number
     // their sampler units independently, so a linked module can carry a vertex unit 0 and a
@@ -557,7 +557,7 @@ pub(super) fn build_linked_module(
         let _ = writeln!(m, "@group(2) @binding({sb}) var {samp}: sampler;");
     }
 
-    // ---- Vertex input attributes ----
+    // Vertex input attributes
     let has_inputs = !vplan.attributes.is_empty();
     if has_inputs {
         let _ = writeln!(m, "\nstruct VsIn {{");
@@ -571,7 +571,7 @@ pub(super) fn build_linked_module(
         let _ = writeln!(m, "}};");
     }
 
-    // ---- Shared varying interface: vertex output struct ----
+    // Shared varying interface: vertex output struct
     let _ = writeln!(m, "\nstruct VsOut {{");
     let _ = writeln!(m, "  @builtin(position) position: vec4<f32>,");
     for j in 0..varying_locations {
@@ -579,7 +579,7 @@ pub(super) fn build_linked_module(
     }
     let _ = writeln!(m, "}};");
 
-    // ---- Vertex entry point ----
+    // Vertex entry point
     // The position probe draws its OWN triangle (see [`POSPROBE_ARM`]) and needs the vertex
     // index to place the three corners; nothing else in this module reads it.
     // OFF unless asked for: `arm_on` DEFAULTS TO TRUE (it is for default-on arms), so gating
@@ -644,7 +644,7 @@ pub(super) fn build_linked_module(
     }
     let _ = writeln!(m, "  return out;\n}}");
 
-    // ---- Fragment input struct (the same interface the vertex declares) ----
+    // Fragment input struct (the same interface the vertex declares)
     // `front_facing` is declared unconditionally, even by a fragment stage with no varyings:
     // it is pipeline state rather than an interpolated value, so it costs no `@location`, and
     // making it always present keeps the entry signature (and every module builder here) the
@@ -682,7 +682,7 @@ pub(super) fn build_linked_module(
         (false, true) => "@location(0) vec2<u32>",
         (false, false) => "@location(0) vec4<f32>",
     };
-    // >>> A DUAL-SOURCE BODY IS CUT WHERE IT STARTS DEPENDING ON THE DESTINATION.
+    // A DUAL-SOURCE BODY IS CUT WHERE IT STARTS DEPENDING ON THE DESTINATION.
     //
     // The lowering needs the body at two destinations (`module::dual_source_plan` has the
     // algebra), and the straightforward way to get that is a function called twice. But the
@@ -862,7 +862,7 @@ pub(super) fn build_linked_module(
             // instead makes the shadow compare read a denormal, every fragment tests as
             // shadowed, and the whole track surface shades black.
             //
-            // >>> UNLESS THE PROGRAM READS IT AS FOUR PACKED 8-BIT CHANNELS. The register holds
+            // UNLESS THE PROGRAM READS IT AS FOUR PACKED 8-BIT CHANNELS. The register holds
             // what the fetch returns in the TEXTURE's own format, which the descriptor does not
             // carry - a U8U8U8U8 texture fills the 32-bit register with four unorm bytes. MEASURED
             // on a 2D skater title (capsule cap-oo, its one textured pair `c35f99b20265f3d3`):
@@ -872,7 +872,7 @@ pub(super) fn build_linked_module(
             // settle which it is, the same evidence the full-precision case was measured on.
             // `VITARS_GXP_PREFETCH_U8=0` restores the full-precision reading everywhere.
             //
-            // >>> AND THE SAME FOR TWO PACKED HALVES. A one-channel F16 texture fills the register
+            // AND THE SAME FOR TWO PACKED HALVES. A one-channel F16 texture fills the register
             // with its texel as an F16 in the low half. MEASURED on a shooter's world fragments:
             // a one-register prefetch of an F16 lightmap-scale map, read back ONLY as packed
             // halves (`pa17.x` of an F16 multiply), with the float's BITS in the register read the
@@ -907,7 +907,7 @@ pub(super) fn build_linked_module(
     if crate::wgsl::body_reads_tile_registers(fbody) {
         m.push_str(crate::wgsl::TILE_REGISTERS_DECL);
     }
-    // >>> AND WHEN THE POSITION PROBE IS ARMED, THE FRAGMENT BODY DOES NOT RUN AT ALL.
+    // AND WHEN THE POSITION PROBE IS ARMED, THE FRAGMENT BODY DOES NOT RUN AT ALL.
     //
     // The probe exists to answer "where did this draw send its vertices" for a draw that
     // rasterises NOTHING, and the guest fragment can throw the answer away before it is seen:
@@ -1097,8 +1097,8 @@ pub(super) fn split_dual_body(fbody: &str, split: Option<usize>) -> Option<(Stri
 /// one scope is a WGSL redefinition, which is a module the device refuses outright rather than
 /// a shader that renders wrong.
 pub(super) fn emit_dual_split_tail(m: &mut String, tail: &str, color: &str, precision: ColorPrecision) {
-    // >>> RE-RUNNING ONLY THE DESTINATION-DEPENDENT STATEMENTS WAS TRIED 2026-09-12g AND IS A
-    // >>> NULL ON THE PAIR IT WAS AIMED AT. The suffix is cut at the first instruction that
+    // RE-RUNNING ONLY THE DESTINATION-DEPENDENT STATEMENTS WAS TRIED 2026-09-12g AND IS A
+    // NULL ON THE PAIR IT WAS AIMED AT. The suffix is cut at the first instruction that
     // READS the destination, so "after the cut" is a POSITION and not a dependence, and on a baseball title's
     // world-family blend only three of its 82 statements touch the destination. But a second
     // evaluation that skips the other 79 is only correct if none of them overwrites a register a
@@ -1422,7 +1422,7 @@ pub(super) fn stray_bank_refs_by_name(text: &str) -> Vec<Result<(&'static str, u
 /// Whether a 16-bit register gets an UNPACKED home. **ON by default since 2026-09-27**
 /// (`VITARS_GXP_HALF_REGS=0` is the arm back), and the reason is a PICTURE on the phone.
 ///
-/// >>> THE PACKED FORM IS COMPUTED WRONG ON THE POWERVR PHONE (img-tec d-series), DATA-DEPENDENTLY.
+/// THE PACKED FORM IS COMPUTED WRONG ON THE POWERVR PHONE (img-tec d-series), DATA-DEPENDENTLY.
 /// A baseball title's boot light-cell blur (`frag_842e7990`/`frag_842e875c`) replayed from one captured frame
 /// halved the light on every pass on the phone (cell grid 8 -> 4 -> 2) while the desktop kept it
 /// (8 -> 8 -> 8); this arm on the phone gave 8 -> 8 -> 8. That chain feeds the players' ambient
@@ -1486,7 +1486,7 @@ pub(super) fn walk_half_ranges(region: &str, mut f: impl FnMut(&str, &Ranges)) {
     let mut ranges: Ranges = Ranges::new();
     // One entry per open `{`: whether that block is conditional.
     let mut blocks: Vec<bool> = Vec::new();
-    // >>> THE DUAL-SOURCE SPLIT RUNS ITS TAIL TWICE OVER A SAVED REGISTER FILE, and the
+    // THE DUAL-SOURCE SPLIT RUNS ITS TAIL TWICE OVER A SAVED REGISTER FILE, and the
     // ranges have to be rewound with it. The second copy's reads see what the PREFIX left,
     // not what the first copy wrote, so carrying the first copy's range ids into the second
     // would label a read with a range that never reached it - and if one of those two ranges
@@ -1595,7 +1595,7 @@ pub(super) fn unpack_half_registers_region(region: &str) -> String {
         }
     });
 
-    // >>> A COPY WHOSE DESTINATION STAYS PACKED READS ITS SOURCE AS A WORD.
+    // A COPY WHOSE DESTINATION STAYS PACKED READS ITS SOURCE AS A WORD.
     //
     // The classification above took both ends of `X[n] = Y[m];` to be halves, which is true only
     // if the statement is rewritten. If the destination turns out not to qualify - it is read as
@@ -1755,7 +1755,7 @@ pub(super) fn f16_exact(expr: &str, aliases: &ExactAliases) -> bool {
     f16_exact_scan(expr, &|name| aliases.exact(name))
 }
 
-/// >>> THE EMITTER'S BLOCK-LOCAL READS, AND WHICH OF THEM ARE ALREADY 16-BIT VALUES.
+/// THE EMITTER'S BLOCK-LOCAL READS, AND WHICH OF THEM ARE ALREADY 16-BIT VALUES.
 ///
 /// An instruction reads its half sources once into a `let` at the top of its block -
 /// `let u_pa5 = pa_h[5];`, `let u_sa3 = unpack2x16float(sa[3]);` - and its store names the
@@ -1782,7 +1782,7 @@ pub(super) struct ExactAliases {
 
 impl ExactAliases {
     pub(super) fn exact(&self, name: &str) -> bool {
-        // >>> OFF UNLESS ASKED FOR (`VITARS_GXP_HALF_REGS=alias`). The native regression moved
+        // OFF UNLESS ASKED FOR (`VITARS_GXP_HALF_REGS=alias`). The native regression moved
         // a golf title's shots by ONE LEVEL on 762 and 1,822 pixels with it on (f1400/f2100 vs
         // the reference; off = byte-identical) - so re-rounding an alias this calls exact DID
         // change a value on that adapter (a flushed f16 denormal is the likeliest reading, not
@@ -2051,13 +2051,13 @@ fn gxp_q2(v: vec2<f32>) -> vec2<f32> {
 }
 ";
 
-/// >>> [`GXP_Q2`] ON THE NATIVE ARM: BOTH HALVES IN ONE CONVERSION, ONE PACK AND ONE UNPACK.
+/// [`GXP_Q2`] ON THE NATIVE ARM: BOTH HALVES IN ONE CONVERSION, ONE PACK AND ONE UNPACK.
 ///
 /// Two `gxp_hq` calls are two scalar clamps, two `f16` conversions, two packs, two masks and two
 /// unpacks; this is one of each, vector-wide. The clamp is `gxp_f16c`'s componentwise (a finite
 /// value past 65504 saturates; an infinity or a NaN goes through untouched).
 ///
-/// >>> THE PACK IS LOAD-BEARING, NOT DECORATION. `vec2<f32>(vec2<f16>(c))` with no pack
+/// THE PACK IS LOAD-BEARING, NOT DECORATION. `vec2<f32>(vec2<f16>(c))` with no pack
 /// looks like the same round trip, and MEASURED on the phone (PowerVR, `f16-helper-equiv`
 /// probe) it is not: the compiler drops the conversion and returns `c` UNROUNDED - 0x3f801001
 /// came back 0x3f801001, not 0x3f802000. Through `pack2x16float` the conversion survives, and
@@ -2143,7 +2143,7 @@ pub(super) fn resolve_sa_init_region(region: &str) -> String {
         // Dynamically subscripted: the bank has to hold everything the index could reach.
         return loop_form();
     };
-    // >>> WRITTEN IS A PROPERTY OF THE REGISTER, NOT OF THE OCCURRENCE, and reading it per
+    // WRITTEN IS A PROPERTY OF THE REGISTER, NOT OF THE OCCURRENCE, and reading it per
     // occurrence is a silent wrong-value bug rather than a compile failure. A program that
     // computes `sa[39] = 1.0 / sa[39]` and reads `sa[39]` again later has one occurrence marked
     // written and two not; substituting THOSE hands the later read the register's original
@@ -2392,7 +2392,7 @@ pub fn set_arm(name: &str, value: &str) {
             | MEM_STORE_ARM
             | PREFETCH_U8_ARM
             | INDEXED_REACH_ARM
-            // >>> THE SHADER PROBES, for the same reason as the arms above and more urgently.
+            // THE SHADER PROBES, for the same reason as the arms above and more urgently.
             //
             // These are the only instruments that can say WHICH term of a lit material is the
             // zero, and until now they were `std::env::var` reads - which means they could be
@@ -2409,7 +2409,7 @@ pub fn set_arm(name: &str, value: &str) {
     arms().lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), v);
 }
 
-/// >>> WHICH EMISSION ARMS THIS RUN IS ON, FOR THE DIAGNOSTIC TO SAY OUT LOUD.
+/// WHICH EMISSION ARMS THIS RUN IS ON, FOR THE DIAGNOSTIC TO SAY OUT LOUD.
 ///
 /// A capture taken on a device is read hours later, against a capture taken from a different
 /// build, and NOTHING in the file says which arm produced it - so an A/B run as two visits
@@ -2446,7 +2446,7 @@ pub const PREFETCH_U8_ARM: &str = "VITARS_GXP_PREFETCH_U8";
 /// `0` sizes an indexed table's window as declared again - see `module::indexed_reach`.
 pub const INDEXED_REACH_ARM: &str = "VITARS_GXP_INDEXED_REACH";
 
-/// >>> HOW AN f32 NARROWS TO AN f16 - THE NEGATIVE CONTROL FOR THE ROUNDING FIX.
+/// HOW AN f32 NARROWS TO AN f16 - THE NEGATIVE CONTROL FOR THE ROUNDING FIX.
 ///
 /// `VITARS_GXP_F16_RTE=0` restores the device's own implementation-defined f16 truncation; unset rounds stores to nearest even, like the guest's hardware.
 ///
@@ -2485,7 +2485,7 @@ pub(crate) fn f16_fcmp_on() -> bool {
 
 /// Whether [`GXP_Q2_VEC`] is emitted.
 ///
-/// >>> OFF UNLESS ASKED. The equivalence is a measurement of a COMPILER, not an identity
+/// OFF UNLESS ASKED. The equivalence is a measurement of a COMPILER, not an identity
 /// of the language: `f16-helper-equiv` found 0 mismatches over all 2^32 inputs under
 /// Chrome's Tint on the phone (PowerVR) AND on the desktop (D3D12), but the NATIVE
 /// renderer compiles through naga, and a native frame replay moved 12 pixels by one level
@@ -2547,10 +2547,10 @@ pub(super) fn posprobe_on() -> bool {
     arm(POSPROBE_ARM).is_some_and(|v| v.trim() != "0")
 }
 
-/// >>> HOW FAR OFF-SCREEN, NOT ONLY THAT IT IS OFF-SCREEN. The probe maps NDC into `[0, 1]` and
-/// >>> CLAMPS, so every vertex past the viewport paints the same saturated channel whether it
-/// >>> overshot by a tenth or by a thousand. A picture that cannot tell those apart cannot say
-/// >>> whether the cause is a wrong offset or a wrong scale.
+/// HOW FAR OFF-SCREEN, NOT ONLY THAT IT IS OFF-SCREEN. The probe maps NDC into `[0, 1]` and
+/// CLAMPS, so every vertex past the viewport paints the same saturated channel whether it
+/// overshot by a tenth or by a thousand. A picture that cannot tell those apart cannot say
+/// whether the cause is a wrong offset or a wrong scale.
 ///
 /// `VITARS_GXP_POSPROBE_DIV=<d>` divides the NDC by `d` before the map, so the first divisor
 /// at which a rail comes off names the OVERSHOOT'S ORDER OF MAGNITUDE. Run 1, 10, 100, 1000:
@@ -2588,7 +2588,7 @@ pub const PACK_COMP0_ARM: &str = "VITARS_GXP_PACK_COMP0";
 /// The multiplier the ORDINARY-REGISTER index load applies to its source, as a decimal string.
 /// Default 1, which is what the corpus grammar decodes today.
 ///
-/// >>> IT IS A QUESTION, NOT A SETTING. A football title's matrix palette is THREE float4 rows per bone
+/// IT IS A QUESTION, NOT A SETTING. A football title's matrix palette is THREE float4 rows per bone
 /// (measured: rows 0,1,2 of the bound window are one affine transform, 3,4,5 the next, and so
 /// on for every group), and its `IN.blendIndices` are plain consecutive BONE numbers - 31, 32,
 /// 33 - so the row a bone's matrix starts at is `3 * index`, not `index`. No field of the
@@ -2728,7 +2728,7 @@ pub(super) fn folded_unpack(word: u32) -> String {
     )
 }
 
-/// >>> A WORD KNOWN AT TRANSLATION TIME IS UNPACKED AT TRANSLATION TIME.
+/// A WORD KNOWN AT TRANSLATION TIME IS UNPACKED AT TRANSLATION TIME.
 ///
 /// A program's container literals are written into its SA bank once, at the top of the stage
 /// (`sa[59] = 0x3c002c00u;`), and the emitter read them back like any register -
@@ -3008,7 +3008,7 @@ pub(super) fn clamped_subscript_bound(sub: &str) -> Option<usize> {
     k.parse().ok()
 }
 
-/// >>> A BANK READ DYNAMICALLY BUT WRITTEN ONLY AT KNOWN REGISTERS IS SIZED TO THOSE REGISTERS.
+/// A BANK READ DYNAMICALLY BUT WRITTEN ONLY AT KNOWN REGISTERS IS SIZED TO THOSE REGISTERS.
 ///
 /// An indexed read (`indexed_element`) clamps its subscript to `BANK_REGS - 1`, so
 /// [`size_register_banks`] had to keep that bank at all 512 registers - a 2 KB private array a

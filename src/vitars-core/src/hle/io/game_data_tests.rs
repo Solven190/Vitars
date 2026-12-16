@@ -62,7 +62,7 @@ fn a_save_survives_a_restart_through_the_container() {
 
 #[test]
 fn the_separator_after_a_mount_is_optional() {
-    // >>> THE BUG THIS PINS COST EVERY RELOAD ITS SAVE.
+    // THE BUG THIS PINS COST EVERY RELOAD ITS SAVE.
     // A Vita's colon IS the separator, so `savedata0:x` and `savedata0:/x` are one
     // file. The title that found it SAVES through `sceAppUtilSaveDataDataSave` (which
     // builds `savedata0:/data0_US.bin`) and LOADS with `sceIoOpen`
@@ -126,7 +126,7 @@ fn every_way_a_guest_changes_its_save_raises_the_flag() {
     // One missed site here is a save that is silently never written out, which the
     // user discovers as lost progress - so each mutating call is checked by name.
     //
-    // >>> THE LIST IS OVER MUTATING PATHS, NOT OVER THE `sceIo*` API, and getting that
+    // THE LIST IS OVER MUTATING PATHS, NOT OVER THE `sceIo*` API, and getting that
     // wrong is how two sites were missed for real. The first version of this test
     // enumerated the file-descriptor calls, which felt exhaustive and was not: a title
     // whose autosave goes through `sceAppUtilSaveDataDataSave` never opens a descriptor

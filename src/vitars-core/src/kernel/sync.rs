@@ -386,7 +386,7 @@ impl SyncObjects {
     /// exactly this bit and uses each as a one-shot wake between a producer and one waiter.
     pub(super) const SIMPLE_EVENT_AUTO_RESET: u32 = 0x100;
 
-    // --- semaphores ---
+    // semaphores
 
     pub(super) fn create_sema(&mut self, uid: i32, name: &str, attr: u32, init: i32, max: i32) {
         self.semaphores.push(SemaRec {
@@ -524,7 +524,7 @@ impl SyncObjects {
         true
     }
 
-    // --- heavyweight mutexes ---
+    // heavyweight mutexes
 
     pub(super) fn set_mutex_table(&mut self, addr: u32) {
         self.mutex_table = addr;
@@ -914,7 +914,7 @@ impl SyncObjects {
         }
     }
 
-    // --- reader/writer locks ---
+    // reader/writer locks
 
     pub(super) fn create_rwlock(&mut self, uid: i32, name: &str, attr: u32) {
         self.rwlocks.push(RwLockRec {
@@ -1140,7 +1140,7 @@ impl SyncObjects {
         }
     }
 
-    // --- lightweight mutexes, whose state lives in the GUEST WORK AREA -------------
+    // lightweight mutexes, whose state lives in the GUEST WORK AREA
     //
     // A lightweight mutex has no kernel handle. Identity, owner and recursion count are
     // four words of the caller's own `SceKernelLwMutexWork` (see `crate::vita::lwwork`),
@@ -1270,7 +1270,7 @@ impl SyncObjects {
     /// else mark it [`lwwork::CONTENDED`] so its owner's release comes to the host - in which
     /// case the caller parks `thid`. Returns whether it was taken.
     ///
-    /// >>> A LOOP, because under the parallel run the owner releases and recurses on
+    /// A LOOP, because under the parallel run the owner releases and recurses on
     /// another worker while this runs: every decision is a
     /// compare-and-swap from the word just read, and a lost swap means "decide again". The
     /// park in particular happens only if the mark succeeded from a HELD value - parking on a
@@ -1480,7 +1480,7 @@ impl SyncObjects {
         queued.len() + heavy.len()
     }
 
-    // --- condition variables ---
+    // condition variables
 
     pub(super) fn create_cond(&mut self, uid: i32, name: &str, attr: u32, mutex_uid: i32) {
         self.conds.push(CondRec {
@@ -1602,7 +1602,7 @@ impl SyncObjects {
         true
     }
 
-    // --- lightweight condition variables ---
+    // lightweight condition variables
 
     pub(super) fn lwcond_bind_mutex(&mut self, cond_work: u32, mutex_work: u32) {
         self.lwcond_mutex.retain(|&(c, _)| c != cond_work);
@@ -1749,7 +1749,7 @@ impl SyncObjects {
         self.lwcond_waiters.retain(|&(t, _, _)| t != thid);
     }
 
-    // --- event flags and simple events ---
+    // event flags and simple events
 
     pub(super) fn create_event_flag(&mut self, uid: i32, init: u32) {
         self.event_flags.push((uid, init));
@@ -2044,7 +2044,7 @@ impl SyncObjects {
         Some(waiters.len() as i32)
     }
 
-    // --- message pipes ---
+    // message pipes
 
     pub(super) fn msg_pipe_create(&mut self, uid: i32, name: &str, attr: u32, buf_size: u32) {
         self.msg_pipes
@@ -2172,7 +2172,7 @@ impl SyncObjects {
         }
     }
 
-    // --- time: deadlines and expiry ---
+    // time: deadlines and expiry
 
     /// The earliest pending timed-wake deadline among the sync waits, with who waits on it -
     /// `sleepers` (the host's pure sleeps) slotted in right after the lightweight-cond waits.
@@ -2418,7 +2418,7 @@ impl SyncObjects {
         });
     }
 
-    // --- reports ---
+    // reports
 
     /// What thread `thid` is parked on among the sync objects, as one line - `None` when it
     /// is in none of their waiter lists. The order is the stall dump's, which reports the

@@ -472,8 +472,8 @@ pub(super) struct GxpLive {
     /// drawn onto such a surface ever gets a second entry, so a title using no gamma
     /// surfaces builds exactly as many pipelines as before.
     ///
-    /// >>> AND THE GUEST'S VERTEX LAYOUT IS IN THE KEY, because a pipeline OWNS a repack
-    /// > > > plan and that plan is built from the layout of whichever draw happened to be first.
+    /// AND THE GUEST'S VERTEX LAYOUT IS IN THE KEY, because a pipeline OWNS a repack
+    /// plan and that plan is built from the layout of whichever draw happened to be first.
     ///
     /// `build_gxp_pipeline` turns each linked attribute into a `RepackAttr` carrying the
     /// GUEST byte offset, format and component count it reads from - per DRAW state, not a
@@ -538,13 +538,13 @@ pub(super) struct GxpLive {
     /// of draws, so uploading per draw (as this path first did) re-sends the same
     /// multi-megabyte shadow map thousands of times a frame and exhausts GPU memory.
     ///
-    /// >>> THE TEXTURE IS HELD BESIDE THE VIEW SO AN EVICTION CAN `destroy()` IT. Keeping
-    /// > > > only the view works - the view holds the texture alive - but it leaves nothing to
-    /// > > > call `destroy()` ON, and in the browser dropping a view merely makes the texture
-    /// > > > collectable ([[vitars-browser-gpu-needs-destroy]]). This cache evicts hardly at all
-    /// > > > on the desktop and CONSTANTLY on the user's device, where 83% of decodes were
-    /// > > > measured to be re-decodes of something just evicted - so this is the one leak the
-    /// > > > desktop is structurally unable to observe, on the engine that can least afford it.
+    /// THE TEXTURE IS HELD BESIDE THE VIEW SO AN EVICTION CAN `destroy()` IT. Keeping
+    /// only the view works - the view holds the texture alive - but it leaves nothing to
+    /// call `destroy()` ON, and in the browser dropping a view merely makes the texture
+    /// collectable ([[vitars-browser-gpu-needs-destroy]]). This cache evicts hardly at all
+    /// on the desktop and CONSTANTLY on the user's device, where 83% of decodes were
+    /// measured to be re-decodes of something just evicted - so this is the one leak the
+    /// desktop is structurally unable to observe, on the engine that can least afford it.
     pub(super) views: HashMap<(u64, SamplerDim), (wgpu::Texture, wgpu::TextureView)>,
     /// Bytes currently held by `views`, against [`tex_cache_budget_bytes`]. Tracked
     /// rather than derived because a `TextureView` cannot be asked its size.
@@ -572,9 +572,9 @@ pub(super) struct GxpLive {
     /// rather than derived because neither the key nor a `TextureView` carries it, and
     /// evicting one entry has to subtract exactly what that entry added.
     pub(super) views_used: HashMap<(u64, SamplerDim), (u64, usize, u32, Residency)>,
-    /// >>> WHICH UPLOAD IS THE CURRENT ONE FOR A GIVEN GUEST TEXTURE: a SLOT (the guest
-    /// > > > address, format, shape and sampler state - see [`view_slot_key`]) to the cache key
-    /// > > > holding its latest contents.
+    /// WHICH UPLOAD IS THE CURRENT ONE FOR A GIVEN GUEST TEXTURE: a SLOT (the guest
+    /// address, format, shape and sampler state - see [`view_slot_key`]) to the cache key
+    /// holding its latest contents.
     ///
     /// The cache key folds the source bytes, which is what makes it exact and what makes a
     /// texture the guest REWRITES arrive as a brand new entry every time. A movie is one
@@ -633,8 +633,8 @@ pub(super) struct GxpLive {
     ///
     /// The DECISIONS are not per pair - see [`GxpLive::decide_scene_negw`].
     pub(super) negw_by_key: HashMap<u64, Option<ClipStats>>,
-    /// >>> HOW MANY TIMES A PAIR THAT PRODUCED **NO EVIDENCE** HAS BEEN ASKED AGAIN, AND THE
-    /// >>> REASON THIS COUNTER EXISTS IS THAT IT WAS 76% OF ONE TITLE'S ENCODE.
+    /// HOW MANY TIMES A PAIR THAT PRODUCED **NO EVIDENCE** HAS BEEN ASKED AGAIN, AND THE
+    /// REASON THIS COUNTER EXISTS IS THAT IT WAS 76% OF ONE TITLE'S ENCODE.
     ///
     /// `negw_by_key` deliberately files only a measurement that found geometry, so a pair
     /// whose sampled vertices all land outside the frustum is re-measured on its next
@@ -730,19 +730,19 @@ pub(super) struct GxpLive {
     /// rather than its first - the vertex side gets the same test for free from
     /// `packed_by_alloc`.
     ///
-    /// >>> IT IDENTIFIES THE ALLOCATION, NOT THE ADDRESS. A set of bare addresses says
-    /// > > > "seen before" for an address a FREED list used to occupy, so a title whose index
-    /// > > > buffers churn promotes a fresh allocation every frame and fills the heap with
-    /// > > > geometry no draw will ever ask for again. MEASURED on one of them's on-track
-    /// > > > run before this distinction existed: **9,580 index meshes placed in 328 frames,
-    /// > > > filling the 48 MB heap and resetting it** - about 29 dead promotions a frame.
+    /// IT IDENTIFIES THE ALLOCATION, NOT THE ADDRESS. A set of bare addresses says
+    /// "seen before" for an address a FREED list used to occupy, so a title whose index
+    /// buffers churn promotes a fresh allocation every frame and fills the heap with
+    /// geometry no draw will ever ask for again. MEASURED on one of them's on-track
+    /// run before this distinction existed: **9,580 index meshes placed in 328 frames,
+    /// filling the 48 MB heap and resetting it** - about 29 dead promotions a frame.
     ///
-    /// >>> AND IT IS A `Weak`, BECAUSE A STRONG ONE WOULD BE A LEAK. Holding the `Arc` makes
-    /// > > > the test exact and ALSO keeps every index list this map has ever seen alive - up to
-    /// > > > the cap, which on the title above is thousands of expanded index buffers the title
-    /// > > > itself has finished with. A `Weak` is exactly as good a test (a dead one cannot be
-    /// > > > upgraded, and an address recycled after the original died fails the upgrade, which is
-    /// > > > the honest answer) and owns nothing.
+    /// AND IT IS A `Weak`, BECAUSE A STRONG ONE WOULD BE A LEAK. Holding the `Arc` makes
+    /// the test exact and ALSO keeps every index list this map has ever seen alive - up to
+    /// the cap, which on the title above is thousands of expanded index buffers the title
+    /// itself has finished with. A `Weak` is exactly as good a test (a dead one cannot be
+    /// upgraded, and an address recycled after the original died fails the upgrade, which is
+    /// the honest answer) and owns nothing.
     ///
     /// At its cap the DEAD entries go first, then the oldest-filed - see `prune_seen`, and
     /// note that a liveness prune alone cannot bound this map, because the packed-vertex
@@ -778,16 +778,16 @@ pub(super) struct GxpLive {
     /// pipeline owns its own `BindGroupLayout` object; a shared group-3 layout
     /// would collapse this to one entry, and is the right follow-up.
     ///
-    /// >>> THIS CACHE IS BOUNDED, AND IT WAS NOT. The key holds the depth range's RAW
-    /// > > > BITS, and a depth range is a continuous quantity: on a menu it is constant and this
-    /// > > > cache holds a handful of entries, but in a RACE the near/far pair moves every frame,
-    /// > > > so every frame mints entries that will never be asked for again. Each one retains a
-    /// > > > GPU buffer AND a bind group for the rest of the run. Measured on the committed race
-    /// > > > playbook in desktop Chrome: **30-33 buffers created EVERY FRAME, sustained**, in a
-    /// > > > renderer whose steady state should create none - and the GPU process climbed from a
-    /// > > > flat 0.20 GB through the menus to 5.8 GB (13.4 GB private) by frame 9000. The two
-    /// > > > sibling caches on either side of this one are both bounded (`ubo_bgs` by generation,
-    /// > > > `sampler_bgs` by [`SAMPLER_BG_CACHE_CAP`]); this one was simply missed.
+    /// THIS CACHE IS BOUNDED, AND IT WAS NOT. The key holds the depth range's RAW
+    /// BITS, and a depth range is a continuous quantity: on a menu it is constant and this
+    /// cache holds a handful of entries, but in a RACE the near/far pair moves every frame,
+    /// so every frame mints entries that will never be asked for again. Each one retains a
+    /// GPU buffer AND a bind group for the rest of the run. Measured on the committed race
+    /// playbook in desktop Chrome: **30-33 buffers created EVERY FRAME, sustained**, in a
+    /// renderer whose steady state should create none - and the GPU process climbed from a
+    /// flat 0.20 GB through the menus to 5.8 GB (13.4 GB private) by frame 9000. The two
+    /// sibling caches on either side of this one are both bounded (`ubo_bgs` by generation,
+    /// `sampler_bgs` by [`SAMPLER_BG_CACHE_CAP`]); this one was simply missed.
     ///
     /// Bounded the same way `sampler_bgs` is, and for the same reason that makes a wholesale
     /// clear safe here: the key IS the value, so a cleared entry is rebuilt to something
@@ -840,14 +840,14 @@ pub(super) struct GxpLive {
     /// it - see `make_sampler_bg`. Reset at every pass boundary, because the maps a unit
     /// resolves through (this frame's rendered targets) change there and nowhere else.
     pub(super) last_sampler_bg: Option<(u64, wgpu::BindGroup)>,
-    /// >>> ONE PUSH PER DISTINCT WINDOW SET PER PASS. A memory-window block is a pipeline's
+    /// ONE PUSH PER DISTINCT WINDOW SET PER PASS. A memory-window block is a pipeline's
     /// layout filled from the draw's window snapshots, and a pass binds the same windows
     /// (the same `Arc`s - see `capture_mem_windows`) for hundreds of draws: pushing each
     /// draw its own copy was 0.95 ms of a 10 ms prepare (`mem-windows` in the split). Keyed
     /// on the pipeline and the windows' identities, verified by `Arc::ptr_eq`, cleared at
     /// every pass because the offsets name that pass's arena.
     pub(super) mem_push_memo: HashMap<(usize, u8, u64), (u32, Vec<(u32, std::sync::Arc<[u8]>)>)>,
-    /// >>> THE SAME KEYS, BUT SCOPED TO THE **FRAME** - AND IT ONLY COUNTS.
+    /// THE SAME KEYS, BUT SCOPED TO THE **FRAME** - AND IT ONLY COUNTS.
     ///
     /// `mem_push_memo` is cleared at every pass, because a pass gets a fresh arena and every
     /// memoised offset named the previous one's. So a window block a frame uses in ten
@@ -866,21 +866,21 @@ pub(super) struct GxpLive {
     /// The byte ranges of this pass's uniform arena the fill writes and the upload therefore
     /// skips, as `[start, end)` offsets - see `push_mem_windows_per_draw`. Cleared at every pass.
     pub(super) udata_holes: Vec<(usize, usize)>,
-    /// >>> EVERY GROUP THIS PASS HAS ALREADY DECIDED, BY THE SAME FINGERPRINT
-    /// >>> `last_sampler_bg` MATCHES - `pre` -> the CONTENT key `sel` it resolved to.
+    /// EVERY GROUP THIS PASS HAS ALREADY DECIDED, BY THE SAME FINGERPRINT
+    /// `last_sampler_bg` MATCHES - `pre` -> the CONTENT key `sel` it resolved to.
     ///
     /// `last_sampler_bg` answers only "is this the draw immediately before me", which is
     /// the wrong shape for a frame that interleaves materials. This catches the rest of the
     /// repeats within a pass.
     ///
-    /// >>> IT IS A SMALL WIN AND THE MEASUREMENT SAYS SO. On a retail sports title's
-    /// > > > gameplay frame (browser, real GPU, 672 draws) it answers **32 draws a frame** on top
-    /// > > > of the previous-draw slot's 190, and a CDP profile of the worker could not tell the
-    /// > > > two builds apart. What it also established is worth more than the win: the pass
-    /// > > > carries about **310 DISTINCT sampler fingerprints**, so the resolution loop is not
-    /// > > > where `make_sampler_bg` spends its 10% of the thread - the ~2 TEXTURE UPLOADS a
-    /// > > > frame it performs inside that loop are. Do not re-open the loop on the strength of
-    /// > > > the function's total; look at the upload.
+    /// IT IS A SMALL WIN AND THE MEASUREMENT SAYS SO. On a retail sports title's
+    /// gameplay frame (browser, real GPU, 672 draws) it answers **32 draws a frame** on top
+    /// of the previous-draw slot's 190, and a CDP profile of the worker could not tell the
+    /// two builds apart. What it also established is worth more than the win: the pass
+    /// carries about **310 DISTINCT sampler fingerprints**, so the resolution loop is not
+    /// where `make_sampler_bg` spends its 10% of the thread - the ~2 TEXTURE UPLOADS a
+    /// frame it performs inside that loop are. Do not re-open the loop on the strength of
+    /// the function's total; look at the upload.
     ///
     /// It is sound on exactly the argument the one-slot cache is sound on, and no more:
     /// everything the resolution consults besides the fingerprint is CONSTANT WITHIN A
@@ -950,8 +950,8 @@ pub(super) enum ZFix {
     Clamp,
     /// The guest's OWN viewport depth mapping, applied PROJECTIVELY (the DEFAULT).
     ///
-    /// >>> IT IS `z * zScale + w * zOffset`, NOT `clamp(z/w * zScale + zOffset, 0, 1) * w`.
-    /// > > > THE SECOND SPELLING ATE A CHARACTER'S FEET.
+    /// IT IS `z * zScale + w * zOffset`, NOT `clamp(z/w * zScale + zOffset, 0, 1) * w`.
+    /// THE SECOND SPELLING ATE A CHARACTER'S FEET.
     /// The two agree for every vertex with `w > 0` whose depth does not clamp, so the
     /// difference lives entirely in the vertices where they do not - and a vertex is not
     /// where a depth remap may be decided. The divide form had to guard on `c.w > 0.0` (a
@@ -979,15 +979,15 @@ pub(super) enum ZFix {
     /// guest SET, and [`Clamp`](Self::Clamp) - which is this map with `zScale = 1,
     /// zOffset = 0` hard-coded - reads it wrong wherever the guest asked for anything else.
     ///
-    /// >>> AND A TITLE DOES. MEASURED on one title's title screen: that pass reports
-    /// > > > `zOffset=0.5 zScale=0.5`, i.e. clip z in [-w, w], and its whole lattice sits at clip
-    /// > > > `z ~ -0.98`. Under `Clamp` every vertex of it lands at window depth EXACTLY 0, so a
-    /// > > > `LESS_EQUAL` depth test can reject nothing and the mesh's own hidden faces paint over
-    /// > > > the faces in front of them - which is what the over-embossed lattice was. Under the
-    /// > > > guest's own mapping the same geometry spans 0.0098..0.0107, the prism tops sit in
-    /// > > > front of their skirts by 0.0009, and the test does what the hardware does.
-    /// > > > `VITARS_GXP_NODEPTH=1` being BIT-IDENTICAL to the normal render was the fingerprint:
-    /// > > > a depth test that rejects nothing is not a working depth test.
+    /// AND A TITLE DOES. MEASURED on one title's title screen: that pass reports
+    /// `zOffset=0.5 zScale=0.5`, i.e. clip z in [-w, w], and its whole lattice sits at clip
+    /// `z ~ -0.98`. Under `Clamp` every vertex of it lands at window depth EXACTLY 0, so a
+    /// `LESS_EQUAL` depth test can reject nothing and the mesh's own hidden faces paint over
+    /// the faces in front of them - which is what the over-embossed lattice was. Under the
+    /// guest's own mapping the same geometry spans 0.0098..0.0107, the prism tops sit in
+    /// front of their skirts by 0.0009, and the test does what the hardware does.
+    /// `VITARS_GXP_NODEPTH=1` being BIT-IDENTICAL to the normal render was the fingerprint:
+    /// a depth test that rejects nothing is not a working depth test.
     ///
     /// The PowerVR clamp of [`Clamp`](Self::Clamp) is kept - it is a separate fact about the
     /// hardware and it is still true - so this differs from it only by asking the guest.

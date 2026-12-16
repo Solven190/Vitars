@@ -324,7 +324,7 @@ impl Drop for ThreadedAac {
     }
 }
 
-/// >>> THE CONFIG THE GUEST'S API DOES NOT CARRY.
+/// THE CONFIG THE GUEST'S API DOES NOT CARRY.
 ///
 /// `SceAudiodecInfoAac` describes a stream as a channel count, a sample rate and two flags -
 /// there is no `AudioSpecificConfig` in it - but every host decoder wants one, because that

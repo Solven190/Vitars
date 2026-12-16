@@ -382,12 +382,12 @@ pub(in crate::vita) fn report_color_surface_scale_mode(data_addr: u32, scale_mod
     if scale_mode == 0 {
         return;
     }
-    // >>> ONE FINDING PER MODE, NOT ONE PER SURFACE. Keyed on the address, a title that
-    // >>> allocates a surface per frame-in-flight reported the identical approximation five
-    // >>> times over. The number of surfaces is not what a reader needs: the fix is the same
-    // >>> one piece of work whether it affects one surface or fifty. The first address is
-    // >>> named so the finding still points somewhere concrete, and the running count says
-    // >>> whether the shape is an exception or the norm.
+    // ONE FINDING PER MODE, NOT ONE PER SURFACE. Keyed on the address, a title that
+    // allocates a surface per frame-in-flight reported the identical approximation five
+    // times over. The number of surfaces is not what a reader needs: the fix is the same
+    // one piece of work whether it affects one surface or fifty. The first address is
+    // named so the finding still points somewhere concrete, and the running count says
+    // whether the shape is an exception or the norm.
     use std::collections::HashMap;
     use std::sync::Mutex;
     static SEEN: Mutex<Option<HashMap<u32, (u32, u64)>>> = Mutex::new(None);
@@ -492,14 +492,14 @@ pub(in crate::vita) fn create_vertex_program(ctx: &mut GuestCtx, st: &mut VitaSt
     // Resolve the shader-patcher id back to its `SceGxmProgram*` so a precomputed
     // vertex state built from this vertex program can size its default uniform buffer.
     let program_header = st.shader_program(program_id);
-    // >>> AN IDENTICAL CREATE RETURNS THE LIVE PROGRAM, WITH ONE MORE REFERENCE - as the
-    // >>> console's patcher does. This handed out a fresh program every time, so every program
-    // >>> reported a reference count of ONE, and a title that asks
-    // >>> `GetVertexProgramRefCount` to learn whether a create found an existing program -
-    // >>> a football title makes 46 creates and 46 ref-count queries a frame - was told "new"
-    // >>> on every call. Keyed by the program and the RAW attribute and stream arrays, so two
-    // >>> creates share only when every byte the program was built from agrees.
-    // >>> `VITARS_GXM_SHARE_PROGRAMS=0` is the arm back.
+    // AN IDENTICAL CREATE RETURNS THE LIVE PROGRAM, WITH ONE MORE REFERENCE - as the
+    // console's patcher does. This handed out a fresh program every time, so every program
+    // reported a reference count of ONE, and a title that asks
+    // `GetVertexProgramRefCount` to learn whether a create found an existing program -
+    // a football title makes 46 creates and 46 ref-count queries a frame - was told "new"
+    // on every call. Keyed by the program and the RAW attribute and stream arrays, so two
+    // creates share only when every byte the program was built from agrees.
+    // `VITARS_GXM_SHARE_PROGRAMS=0` is the arm back.
     let share = crate::knobs::var("VITARS_GXM_SHARE_PROGRAMS")
         .map(|v| v.trim() != "0")
         .unwrap_or(true);
@@ -664,7 +664,7 @@ pub(in crate::vita) fn create_fragment_program(ctx: &mut GuestCtx, st: &mut Vita
     // draw does, and that is the whole reason this call can prepare a shader at all.
     let vertex_program = ctx.arg(5);
     let out = ctx.arg(6);
-    // >>> AN IDENTICAL CREATE RETURNS THE LIVE PROGRAM - the vertex path's rule, see
+    // AN IDENTICAL CREATE RETURNS THE LIVE PROGRAM - the vertex path's rule, see
     // `create_vertex_program`. MEASURED on a football title before either was shared: it
     // releases a program only when the ref count says a create found an existing one, so a
     // patcher that never shares grew 260,000 live programs by frame 4,450.
@@ -701,16 +701,16 @@ pub(in crate::vita) fn create_fragment_program(ctx: &mut GuestCtx, st: &mut Vita
     // downstream to guess the mode from the geometry, and a guess is wrong for whole classes of
     // draw.
     //
-    // >>> A NULL `blendInfo` DOES NOT MEAN "never blends". It means the DRIVER patches nothing
-    // >>> in - and a fragment program whose offline compiler already compiled the blend into its
-    // >>> epilogue needs nothing patched. Such a program ends in a group-0x80 SOP2 whose second
-    // >>> source is the OUTPUT register, which at the end of a fragment program is the
-    // >>> destination colour the ROP feeds back. Reading NULL as REPLACE drew one title's entire
-    // >>> UI - every glyph, every alpha-cut sprite - as opaque rectangles. See
-    // >>> `vitars_shader::rop_blend` for the field evidence and for the frame that pins
-    // >>> the operator. No blob in any corpus here carries both a real `blendInfo` and an
-    // >>> epilogue SOP2, so this is consulted ONLY when GXM supplied nothing and the two can
-    // >>> never compound.
+    // A NULL `blendInfo` DOES NOT MEAN "never blends". It means the DRIVER patches nothing
+    // in - and a fragment program whose offline compiler already compiled the blend into its
+    // epilogue needs nothing patched. Such a program ends in a group-0x80 SOP2 whose second
+    // source is the OUTPUT register, which at the end of a fragment program is the
+    // destination colour the ROP feeds back. Reading NULL as REPLACE drew one title's entire
+    // UI - every glyph, every alpha-cut sprite - as opaque rectangles. See
+    // `vitars_shader::rop_blend` for the field evidence and for the frame that pins
+    // the operator. No blob in any corpus here carries both a real `blendInfo` and an
+    // epilogue SOP2, so this is consulted ONLY when GXM supplied nothing and the two can
+    // never compound.
     let blend = {
         let _s = crate::perf::scope(crate::perf::Phase::PatchCreateFragBlend);
         match ctx.read_bytes(blend_info, 4) {
@@ -722,7 +722,7 @@ pub(in crate::vita) fn create_fragment_program(ctx: &mut GuestCtx, st: &mut Vita
     };
     report_blend_info(program_header, blend_info, blend);
     st.set_fragment_program(handle, program_header, blend, vertex_program);
-    // >>> PREPARE THE SHADER HERE, WHERE THE HARDWARE DOES.
+    // PREPARE THE SHADER HERE, WHERE THE HARDWARE DOES.
     //
     // A `.gxp` holds USSE machine code the SDK compiled offline, so the device's shader patcher
     // has only to patch and link at this call - and titles make it while a loading screen is

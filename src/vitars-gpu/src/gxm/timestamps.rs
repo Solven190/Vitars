@@ -91,8 +91,8 @@ pub struct GpuTimestamps {
     last_passes: Vec<(usize, String, f64, f64)>,
     /// The guest frame (see [`super::set_frame_tag`]) the readback in flight was encoded on.
     in_flight_tag: u64,
-    /// >>> THE COSTLIEST MEASURED FRAMES OF THE RUN, WITH EVERY PASS - `(summed ms, span ms,
-    /// >>> guest frame, passes)`, costliest first, at most [`Self::WORST_KEPT`].
+    /// THE COSTLIEST MEASURED FRAMES OF THE RUN, WITH EVERY PASS - `(summed ms, span ms,
+    /// guest frame, passes)`, costliest first, at most [`Self::WORST_KEPT`].
     ///
     /// `last_passes` is whichever frame landed last, so the one frame worth reading - a fighting
     /// title's round start, measured at 1,034 ms of GPU on the phone (job 078) - was overwritten a
@@ -109,7 +109,7 @@ thread_local! {
     static LENT_TS: std::cell::RefCell<Option<GpuTimestamps>> = const { std::cell::RefCell::new(None) };
 }
 
-/// >>> A TEXTURE TRANSCODE IS GPU WORK IN THE FRAME, AND UNTIMED IT HID INSIDE THE NEXT PASS.
+/// A TEXTURE TRANSCODE IS GPU WORK IN THE FRAME, AND UNTIMED IT HID INSIDE THE NEXT PASS.
 ///
 /// The transcoder (`crate::texenc`) submits its compute passes while a frame's textures are
 /// prepared, ahead of the frame's own render passes. On a tiling GPU the first timed pass
@@ -309,7 +309,7 @@ impl GpuTimestamps {
     /// The window's report, resetting it. `None` until a frame has been measured.
     pub(super) fn take_report(&mut self) -> Option<String> {
         if self.win_frames == 0 {
-            // >>> AND ZERO THE MEAN A CALLER MIGHT STATE A SHARE FROM. Leaving the previous
+            // AND ZERO THE MEAN A CALLER MIGHT STATE A SHARE FROM. Leaving the previous
             // window's figure here would let a "nothing was measured" report carry a
             // confident saturation percentage about a window that measured nothing - an
             // instrument lying rather than going quiet, which is worse.

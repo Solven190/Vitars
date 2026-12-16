@@ -153,7 +153,7 @@ impl ResolverHandles {
     }
 }
 
-/// >>> THE RESOLVER WORKER'S LOOP: read each flip's deferred geometry OFF every guest thread
+/// THE RESOLVER WORKER'S LOOP: read each flip's deferred geometry OFF every guest thread
 /// and off the presenting worker. The flipping thread only moves its frame's descriptions into
 /// a job ([`VitaState::resolve_at_flip`]); this takes it, reads guest memory under the snapshot
 /// cache's own lock, and posts the bytes for whoever holds the host lock next
@@ -237,7 +237,7 @@ pub(super) fn resolve_chunk() -> usize {
     })
 }
 
-/// >>> [`compute_resolve_job`] in CHUNKS of draws, releasing the snapshot lock between them.
+/// [`compute_resolve_job`] in CHUNKS of draws, releasing the snapshot lock between them.
 ///
 /// The guest's render thread takes the same lock on every `sceGxmDraw` (the memory-window
 /// snapshots), and the resolver used to hold it for its whole flip-time read - MEASURED on the
@@ -327,7 +327,7 @@ pub(super) fn compute_resolve_job_chunked(
 /// window the draw-time snapshot says had not been written yet. `job.scenes[..].out` is filled
 /// in draw order.
 ///
-/// >>> READ AT THE GUEST'S GPU WAIT OR ITS FLIP, NOT AT `sceGxmEndScene`.
+/// READ AT THE GUEST'S GPU WAIT OR ITS FLIP, NOT AT `sceGxmEndScene`.
 ///
 /// EndScene was the deferral point until a baseball title's crowd refuted it. Its crowd
 /// sections are 141-sprite vertex buffers a KINEMATICS JOB THREAD fills while the render
@@ -341,7 +341,7 @@ pub(super) fn compute_resolve_job_chunked(
 pub(super) fn compute_resolve_job(snaps: &mut TextureSnapshots, ctx: &GuestCtx, job: &mut ResolveJob) {
     let _job = crate::perf::scope(crate::perf::Phase::ResolveJob);
     let _owner = vitars_platform::heap::owner_scope(vitars_platform::heap::Owner::Resolve);
-    // >>> THE TEXTURES FIRST, OVER LIVE MEMORY - see [`DeferredTextures`]. Before the geometry,
+    // THE TEXTURES FIRST, OVER LIVE MEMORY - see [`DeferredTextures`]. Before the geometry,
     // because the geometry below arms its epoch and then copies the dirty map into the overlay:
     // a texture proven through that COPY after a later epoch was armed could restamp bytes the
     // copy is too old to call dirty. Proven here, each scene re-arms the verifier as the draw-
@@ -372,7 +372,7 @@ pub(super) fn compute_resolve_job(snaps: &mut TextureSnapshots, ctx: &GuestCtx, 
                     .unwrap_or_else(|| TexSet::Hit(crate::capture::no_textures())),
                 Some(span) => {
                     crate::vita::gxmctx::texture_bindings_in_span(span, &mut raw);
-                    // >>> ONLY THE UNITS THIS PROGRAM SAMPLES - `draw_textures_now`'s narrowing.
+                    // ONLY THE UNITS THIS PROGRAM SAMPLES - `draw_textures_now`'s narrowing.
                     let narrow = t.want != 0 && sampler_narrow_enabled();
                     let binds: Vec<TextureBinding> = raw
                         .iter()
@@ -415,12 +415,12 @@ pub(super) fn compute_resolve_job(snaps: &mut TextureSnapshots, ctx: &GuestCtx, 
         }
         rs.tex_out = tex_out;
     }
-    // >>> TWO CROSSINGS FOR THE WHOLE RESOLVE, NOT ONE PER RANGE. See `PrefetchedMemory`.
+    // TWO CROSSINGS FOR THE WHOLE RESOLVE, NOT ONE PER RANGE. See `PrefetchedMemory`.
     // Stage 1: every draw's index bytes and uniform windows (addresses known now), plus
     // the dirty map. Stage 2, after the index scans: the vertex rows each draw covers.
     // Instanced draws keep their own path (their expansion reads through the base).
     //
-    // >>> AND ONLY THE RANGES THAT ARE GOING TO BE READ. The snapshot caches below
+    // AND ONLY THE RANGES THAT ARE GOING TO BE READ. The snapshot caches below
     // (indices, single-stream vertices, windows, the gather memo) answer from the dirty
     // map without a read for anything the guest has not stored into since - most of a
     // steady frame. The first cut of this table fetched every range regardless, and the
@@ -656,7 +656,7 @@ pub(super) fn compute_resolve_job(snaps: &mut TextureSnapshots, ctx: &GuestCtx, 
                 )
             });
             out.push((idx.bytes.clone(), vertices));
-            // >>> A UNIFORM BUFFER IS FILLED AFTER THE DRAW TOO, by the same contract that
+            // A UNIFORM BUFFER IS FILLED AFTER THE DRAW TOO, by the same contract that
             // defers the vertex bytes: the GPU reads it at submission, so a title may compute it
             // between `sceGxmDraw` and `sceGxmEndScene`. MEASURED on a baseball title's crowd:
             // every skinned crowd member draws with a 3,776-byte skinning window that reads as
@@ -670,7 +670,7 @@ pub(super) fn compute_resolve_job(snaps: &mut TextureSnapshots, ctx: &GuestCtx, 
             // the same `Arc`. The SA banks stay draw-time reads: a default uniform buffer is a
             // per-draw reservation the guest writes before the draw that names it.
             //
-            // >>> BUT ONLY WHERE THE DRAW-TIME SNAPSHOT SAYS NOTHING HAD BEEN WRITTEN YET.
+            // BUT ONLY WHERE THE DRAW-TIME SNAPSHOT SAYS NOTHING HAD BEEN WRITTEN YET.
             //
             // "Filled after the draw" and "rewritten between draws" are the two halves of one
             // fact - that a uniform buffer's contents are not pinned to the draw that names it -
@@ -736,7 +736,7 @@ pub(super) struct DeferredGeometry {
     pub(super) tex: Option<Box<DeferredTextures>>,
 }
 
-/// >>> A DRAW'S TEXTURE BINDINGS, PROVEN WHERE ITS GEOMETRY IS READ.
+/// A DRAW'S TEXTURE BINDINGS, PROVEN WHERE ITS GEOMETRY IS READ.
 ///
 /// Under the resolver worker with `VITARS_SMP_DEFER_TEXTURES` (see [`defer_textures`]),
 /// `sceGxmDraw` no longer decodes, folds and re-proves the draw's texture set: that was about

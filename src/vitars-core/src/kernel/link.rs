@@ -275,7 +275,7 @@ impl LinkedProgram {
         Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    /// >>> WHAT THE TITLE ASKS ITS MAIN THREAD TO RUN AT: `(priority, cpu affinity mask)` from
+    /// WHAT THE TITLE ASKS ITS MAIN THREAD TO RUN AT: `(priority, cpu affinity mask)` from
     /// its `SceProcessParam`, each `None` when the title leaves it to the kernel default.
     ///
     /// The block (`size, "PSP2", version, fw, name*, priority*, stacksize*, attr, process
@@ -439,8 +439,8 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitars_loader::Er
     // One page above the last module for the DATA symbols a system library exports and no
     // module here provides - see `host_var_exports`. It is part of the image (so the fixups
     // below can bind sites to it) and below `alloc_base` (so the heap never reuses it).
-    // >>> WHERE EACH MODULE LANDED, so a guest ADDRESS can be turned back into a MODULE and an
-    // >>> OFFSET without a run, a guess or an hour.
+    // WHERE EACH MODULE LANDED, so a guest ADDRESS can be turned back into a MODULE and an
+    // OFFSET without a run, a guess or an hour.
     //
     // A profile of the browser worker names its hot blocks `g_<runtime address>`, and the
     // hottest one on a baseball title's gameplay is 12.1% of the whole worker - which is our
@@ -459,7 +459,7 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitars_loader::Er
             if m.relocatable { " (rebased)" } else { " (fixed)" },
         );
     }
-    // >>> `VITARS_WHICH_EXPORT=<hex addr>`: WHICH EXPORT IS THIS ADDRESS?
+    // `VITARS_WHICH_EXPORT=<hex addr>`: WHICH EXPORT IS THIS ADDRESS?
     //
     // The other half of turning a profile's `g_<address>` into something actionable. A worker
     // profile's hot block is an ADDRESS; what decides whether it can be served natively instead
@@ -922,7 +922,7 @@ pub fn link(mut modules: Vec<Module>) -> Result<LinkedProgram, vitars_loader::Er
         v
     };
     if !unhandled_imports.is_empty() {
-        // >>> STATUS, NOT A WARNING, AND THE DISTINCTION IS WHETHER ANYTHING IS OWED.
+        // STATUS, NOT A WARNING, AND THE DISTINCTION IS WHETHER ANYTHING IS OWED.
         //
         // A title IMPORTS far more than it calls. This list is an inventory taken at link
         // time: nothing has gone wrong, and on a title that plays perfectly every entry here

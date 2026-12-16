@@ -111,7 +111,7 @@ pub struct MovieSession {
 pub enum MovieSource {
     /// A descriptor the engine opened on the path the title named.
     Host { fd: i32 },
-    /// >>> THE TITLE'S OWN FILE FUNCTIONS: `sceMp4OpenFile`'s second argument.
+    /// THE TITLE'S OWN FILE FUNCTIONS: `sceMp4OpenFile`'s second argument.
     ///
     /// A title may keep its movies INSIDE an archive of its own and hand the library the
     /// functions that read it - the path is then a name only those functions understand, and
@@ -152,7 +152,7 @@ pub struct MemOps {
 
 /// The I/O buffer a callback-read movie is read through, and the largest single read.
 ///
-/// >>> IT COMES OUT OF THE TITLE'S OWN POOL, SO IT MUST BE SMALL. A title that passes memory
+/// IT COMES OUT OF THE TITLE'S OWN POOL, SO IT MUST BE SMALL. A title that passes memory
 /// functions sizes that pool for the real library's buffer plus the units its demuxer holds.
 /// MEASURED on a fighting title's intro movie: its pool is ~305 KB, and with a 256 KB buffer
 /// in it the browser run showed a unit allocation REFUSED for want of room. (That movie's
@@ -324,7 +324,7 @@ fn do_open_file(
     buffer: u32,
     buffer_size: u32,
 ) -> i32 {
-    // >>> A PLAIN FILE IS READ AS ONE, EVEN WHEN THE TITLE ALSO HANDED OVER ITS FUNCTIONS.
+    // A PLAIN FILE IS READ AS ONE, EVEN WHEN THE TITLE ALSO HANDED OVER ITS FUNCTIONS.
     //
     // The functions are for a movie only they can reach - one inside the title's own archive,
     // whose path is not a file at all (an action title's live in a packed archive). When the path IS a
@@ -466,8 +466,8 @@ fn open_guest_source(
     Ok((MovieSource::Guest { ops, mem, buf }, u64::MAX))
 }
 
-/// >>> OPEN A DIFFERENT MOVIE THAN THE TITLE ASKED FOR
-/// > > > (`VITARS_MOVIE_SUBSTITUTE=app0:Data/Movie/SOMETHING.mp4`).
+/// OPEN A DIFFERENT MOVIE THAN THE TITLE ASKED FOR
+/// (`VITARS_MOVIE_SUBSTITUTE=app0:Data/Movie/SOMETHING.mp4`).
 ///
 /// A diagnostic, and it exists for one specific reason: the movie a title opens on its front
 /// screen may have no AUDIO TRACK, while the ones that do are behind thousands of frames of
@@ -533,7 +533,7 @@ fn parse_movie(
     size: u64,
 ) -> Result<(crate::mp4::Mp4, crate::mp4::AvcC), OpenFail> {
     let refuse = |s: String| OpenFail::Refused(s);
-    // >>> ONLY THE HEADER IS READ. See `MovieSession::source` for what reading the whole file
+    // ONLY THE HEADER IS READ. See `MovieSession::source` for what reading the whole file
     // cost, and why a desktop could never show it.
     let mut pending = false;
     let found = crate::mp4::find_moov(size, |at, len| match source_read(st, source, at, len) {
@@ -731,7 +731,7 @@ fn do_start_file_streaming(
     // Nothing is submitted here: the guest owns the decoder, and the first thing it does
     // after this returns is ask for a unit.
 
-    // >>> VIDEO STREAMS, NOT STREAMS. MEASURED, AND IT IS WHAT STALLS A RETAIL MOVIE.
+    // VIDEO STREAMS, NOT STREAMS. MEASURED, AND IT IS WHAT STALLS A RETAIL MOVIE.
     //
     // The title reads this word and then, ONCE PER COUNT, calls
     // `sceVideodecInitLibraryWithUnmapMem` + `sceAvcdecCreateDecoder` and
@@ -751,7 +751,7 @@ fn do_start_file_streaming(
     // Whether an audio track can reach this title AT ALL is a separate open question - it has
     // never called `sceAudiodecDecode` on any run - and it is not answered by handing it one
     // it cannot recognise. See `served_cursors`.
-    // >>> THE STREAM COUNT, video AND audio. The title's own debug string for this word is
+    // THE STREAM COUNT, video AND audio. The title's own debug string for this word is
     // `" Streams count: %d "`, and it loops over the count calling GetStreamInfo(i) - which
     // is what `0x8be0e3d3` IS (see `mp4_get_next_unit`). The earlier reading that this had
     // to be the VIDEO count came from that call answering index 1 with the video description;
@@ -779,7 +779,7 @@ fn do_start_file_streaming(
         for word in 0..16u32 {
             ctx.write_u32(out_struct + word * 4, 0);
         }
-        // >>> THE MOVIE'S TIMESCALE AND DURATION, which every stream descriptor inherits.
+        // THE MOVIE'S TIMESCALE AND DURATION, which every stream descriptor inherits.
         //
         // The title's GetStreamInfo wrapper copies the first two words of THIS struct into
         // EVERY stream's descriptor (`ldrd r4,r5,[session+0x60]` -> `strd [desc+0x10]`), the
@@ -836,15 +836,15 @@ fn do_start_file_streaming(
 /// filled on the most probable reading and reported once per run, so a wrong guess reads as
 /// a stated assumption rather than as a silently wrong picture.
 ///
-/// >>> IT IS `GetStreamInfo(handle, STREAM INDEX, out)`, NOT A UNIT FETCH. Established from
-/// >>> the title's own debug strings around the call: the caller's loop is bounded by the
-/// >>> word `sceMp4StartFileStreaming` wrote (`" Streams count: %d "`), each iteration calls
-/// >>> this with the index and logs `"GetStreamInfo: Unsupported Codec type "` on a kind it
-/// >>> does not know, and the fields it copies out go on to `sceAudiodecCreateDecoderExternal`
-/// >>> as the AAC channel count and sample rate. The struct's first two words are `{kind,
-/// >>> codec}`: video is `{0, 1}` (AVC) with the size at +0x08/+0x0c; audio is `{1, 2}` (AAC)
-/// >>> with the SAMPLE RATE at +0x38 and the CHANNEL COUNT as a halfword at +0x4c. See
-/// >>> [`stream_info`].
+/// IT IS `GetStreamInfo(handle, STREAM INDEX, out)`, NOT A UNIT FETCH. Established from
+/// the title's own debug strings around the call: the caller's loop is bounded by the
+/// word `sceMp4StartFileStreaming` wrote (`" Streams count: %d "`), each iteration calls
+/// this with the index and logs `"GetStreamInfo: Unsupported Codec type "` on a kind it
+/// does not know, and the fields it copies out go on to `sceAudiodecCreateDecoderExternal`
+/// as the AAC channel count and sample rate. The struct's first two words are `{kind,
+/// codec}`: video is `{0, 1}` (AVC) with the size at +0x08/+0x0c; audio is `{1, 2}` (AAC)
+/// with the SAMPLE RATE at +0x38 and the CHANNEL COUNT as a halfword at +0x4c. See
+/// [`stream_info`].
 ///
 /// So a movie's sound was silent for a structural reason, not a decoder one: the stream count
 /// only ever named the video streams, and asking about index 1 was answered with the video
@@ -1063,7 +1063,7 @@ fn do_get_next_unit(
     // guest. MEASURED, that reading is wrong: with units suppressed the title's movie
     // thread goes on to call `SceVideodec`/`SceAvcdec`, which it imports - so the title
     // decodes for itself and SceMp4 only demuxes.
-    // >>> A UNIT IS NOT OFFERED BEFORE ITS OWN PRESENTATION TIME. See `movie_unit_wait_us`.
+    // A UNIT IS NOT OFFERED BEFORE ITS OWN PRESENTATION TIME. See `movie_unit_wait_us`.
     //
     // This is the call that decides whether the title commits to a unit at all: it takes the
     // size from here, allocates exactly that, and only then asks for the data. So this is where
@@ -1713,8 +1713,8 @@ struct AccessUnit {
     pts: u64,
     dts: u64,
     sync: bool,
-    /// >>> THE STREAM THE UNIT BELONGS TO, AS THE TITLE NUMBERS STREAMS: the 0-BASED INDEX
-    /// > > > of the track in the container, NOT its `track_ID`.
+    /// THE STREAM THE UNIT BELONGS TO, AS THE TITLE NUMBERS STREAMS: the 0-BASED INDEX
+    /// of the track in the container, NOT its `track_ID`.
     ///
     /// This is what the title routes on - its demux thread looks the id up in its own table
     /// and queues the record on that stream's decoder - so the numbering has to be the one
@@ -1726,8 +1726,8 @@ struct AccessUnit {
     video: bool,
 }
 
-/// >>> WHICH TRACK OWES THE NEXT UNIT: the one whose next sample has the earliest
-/// > > > DECODE time, across every track this engine can serve.
+/// WHICH TRACK OWES THE NEXT UNIT: the one whose next sample has the earliest
+/// DECODE time, across every track this engine can serve.
 ///
 /// A movie file is one interleaved stream and its consumer is one demux thread pulling
 /// units in decode order; splitting that into "the video track" was fine while nothing else
@@ -1742,7 +1742,7 @@ fn next_unit_track(movie: &MovieSession) -> Option<(usize, usize)> {
     }
     let mut best: Option<(usize, usize, u64)> = None;
     for &(track, at) in &movie.cursors {
-        // >>> ONLY THE STREAMS THE TITLE ENABLED, once it has enabled any.
+        // ONLY THE STREAMS THE TITLE ENABLED, once it has enabled any.
         //
         // `sceMp4EnableStream` is how a player says which streams it is prepared to receive,
         // and handing it units for one it did not ask for puts records on a queue nothing
@@ -2028,7 +2028,7 @@ mod unit_info {
 /// unit's stream id up against its own stream table and queues the record, and on a
 /// POSITIVE value it logs "Looping back to start of the file" and calls `sceMp4Reset`.
 /// Returning 1 for "here is a unit" made the demux thread rewind after every frame.
-/// >>> AND IT PARKS BRIEFLY WHEN IT SAYS "NOT YET", BECAUSE THE CALLER SPINS ON IT.
+/// AND IT PARKS BRIEFLY WHEN IT SAYS "NOT YET", BECAUSE THE CALLER SPINS ON IT.
 ///
 /// The title's demux thread does not sleep between asks - it re-asks immediately. MEASURED
 /// when the pacing gate first landed with a plain return: **148,000 host calls in a single
@@ -2085,8 +2085,8 @@ fn do_get_next_unit_info(
         Some(movie) if movie.handle == handle => {}
         _ => return SCE_ERROR_ERRNO_ENOENT,
     }
-    // >>> A UNIT IS NOT OFFERED BEFORE ITS OWN PRESENTATION TIME. See `movie_unit_wait_us` for
-    // >>> the rate this fixes and for the two placements that were measured and rejected.
+    // A UNIT IS NOT OFFERED BEFORE ITS OWN PRESENTATION TIME. See `movie_unit_wait_us` for
+    // the rate this fixes and for the two placements that were measured and rejected.
     //
     // THIS is the call the title's demux loop asks with: MEASURED over one front-end run,
     // `sceMp4GetNextUnitInfo` 175 times against `sceMp4GetNextUnit` **twice**. A size of zero
@@ -2127,7 +2127,7 @@ fn describe_next_unit(
             return -1;
         }
     };
-    // >>> TIMESTAMPS IN THE MOVIE'S TIMESCALE, not the track's. The title reads the movie
+    // TIMESTAMPS IN THE MOVIE'S TIMESCALE, not the track's. The title reads the movie
     // timescale out of `sceMp4StartFileStreaming`'s out-struct (see there) and places every
     // stream's units on one clock with it, so a video unit stamped in its own 30,060 Hz and
     // an audio unit stamped in 48,000 Hz would sit on two different clocks. Rescaled here,
@@ -2154,7 +2154,7 @@ fn describe_next_unit(
     ctx.write_u32(info + unit_info::DTS, dts as u32);
     ctx.write_u32(info + unit_info::DTS + 4, (dts >> 32) as u32);
     ctx.write_u32(info + unit_info::SYNC, u32::from(unit.sync));
-    // >>> THE STREAM THE UNIT BELONGS TO, and this used to be a hard zero.
+    // THE STREAM THE UNIT BELONGS TO, and this used to be a hard zero.
     //
     // The title's demux thread looks this up in its own stream table and queues the record
     // on that stream's decoder - so with every unit claiming stream 0, a movie could only
@@ -2214,7 +2214,7 @@ pub(super) fn mp4_get_next_unit_data(
     st: &mut crate::host_calls::VitaState,
 ) -> crate::SvcOutcome {
     let (handle, dest) = (ctx.arg(0) as i32, ctx.arg(1));
-    // >>> A UNIT IS NOT READABLE BEFORE ITS OWN PRESENTATION TIME.
+    // A UNIT IS NOT READABLE BEFORE ITS OWN PRESENTATION TIME.
     //
     // Storage pacing alone does not bound a MOVIE, because storage is faster than any movie's
     // bitrate on every device this runs on. MEASURED on this title's front end: it pulls
@@ -2251,7 +2251,7 @@ pub(super) fn mp4_get_next_unit_data(
     if got <= 0 {
         return crate::SvcOutcome::Continue;
     }
-    // >>> THE COST IS CHARGED HERE; THE SLEEP IS NOT TAKEN HERE. See the section below.
+    // THE COST IS CHARGED HERE; THE SLEEP IS NOT TAKEN HERE. See the section below.
     super::iofilemgr::accrue_read(st, got as usize);
     crate::SvcOutcome::Continue
 }
@@ -2259,7 +2259,7 @@ pub(super) fn mp4_get_next_unit_data(
 /// How long the caller must wait before the unit at the cursor is due, or `None` if it is due
 /// now (or there is no movie, no clock origin, or nothing left to hand over).
 ///
-/// >>> WHERE THIS GATE GOES, AND THE TWO PLACES IT MUST NOT.
+/// WHERE THIS GATE GOES, AND THE TWO PLACES IT MUST NOT.
 ///
 /// The title's demux loop is: ask `sceMp4GetNextUnit` for a descriptor, allocate exactly the
 /// size it reports, call `sceMp4GetNextUnitData` for the bytes, submit to `sceAvcdecDecode`.
@@ -2299,7 +2299,7 @@ fn movie_unit_wait_us(st: &mut crate::host_calls::VitaState, handle: i32) -> Opt
     // elementary stream - tens of kilobytes and an allocation, thrown away, on a call the title
     // makes 175 times a run and which usually says "not yet". The table has the timestamp
     // already.
-    // >>> A PLAYER THAT TOOK THE SOUND GETS A DEEPER READ-AHEAD.
+    // A PLAYER THAT TOOK THE SOUND GETS A DEEPER READ-AHEAD.
     //
     // It pre-buffers audio before it runs. MEASURED on a fighting title's intro movie (AAC +
     // AVC): the two-frame read-ahead let its audio decoder see 4 units, the player dropped into
@@ -2331,7 +2331,7 @@ fn movie_unit_wait_us(st: &mut crate::host_calls::VitaState, handle: i32) -> Opt
     if due <= now {
         return None;
     }
-    // >>> A GATE THAT NEVER OPENS IS A STOPPED MOVIE, AND IT USED TO BE SILENT.
+    // A GATE THAT NEVER OPENS IS A STOPPED MOVIE, AND IT USED TO BE SILENT.
     //
     // Count consecutive refusals; `next_access_unit` clears this the moment a unit is taken.
     // The threshold is thousands rather than tens because the caller SPINS - the title's demux
@@ -2905,8 +2905,8 @@ fn do_close_file(st: &mut crate::host_calls::VitaState, handle: i32) -> i32 {
     let Some(movie) = st.movie.as_ref() else {
         return 0;
     };
-    // >>> A MOVIE WITH SOUND THE TITLE NEVER ASKED FOR PLAYED SILENT, AND THAT IS SAID OUT
-    // >>> LOUD RATHER THAN LEFT AS A QUIET PICTURE.
+    // A MOVIE WITH SOUND THE TITLE NEVER ASKED FOR PLAYED SILENT, AND THAT IS SAID OUT
+    // LOUD RATHER THAN LEFT AS A QUIET PICTURE.
     //
     // The engine opens a host AAC decoder for any `mp4a` track (see `open_movie_audio`), but a
     // unit only reaches the title through a stream the title ENABLED. This one enables its
@@ -2985,7 +2985,7 @@ mod tests {
         }
     }
 
-    /// >>> THE UNITS COME OUT IN DECODE ORDER ACROSS THE TRACKS, in MICROSECONDS.
+    /// THE UNITS COME OUT IN DECODE ORDER ACROSS THE TRACKS, in MICROSECONDS.
     ///
     /// The two tracks of a movie count time in different units - video in frames, audio in
     /// samples - so their raw timestamps are not comparable and a demuxer that compares them
@@ -3028,8 +3028,8 @@ mod tests {
         assert_eq!(order, vec![1, 2, 1, 2, 1, 2]);
     }
 
-    /// >>> THE STREAM COUNT `sceMp4StartFileStreaming` REPORTS IS EVERY SERVED STREAM, and
-    /// >>> the per-stream info call tells the two kinds apart.
+    /// THE STREAM COUNT `sceMp4StartFileStreaming` REPORTS IS EVERY SERVED STREAM, and
+    /// the per-stream info call tells the two kinds apart.
     ///
     /// The earlier reading (video count only) came from the info call answering the audio
     /// index with the video description, which made the title build a second H.264 decoder
@@ -3176,7 +3176,7 @@ mod tests {
 
 #[cfg(test)]
 mod movie_audio_tests {
-    //! >>> THE GUEST'S OWN PATH TO A MOVIE'S SOUND, DRIVEN WITHOUT THE GAME.
+    //! THE GUEST'S OWN PATH TO A MOVIE'S SOUND, DRIVEN WITHOUT THE GAME.
     //!
     //! Everything between the container and `pPcm` is exercised here: the demuxer's
     //! per-track cursors, the stream id each unit carries, the read-ahead that decodes an
@@ -3201,7 +3201,7 @@ mod movie_audio_tests {
     const INFO_AT: u32 = BASE + 0x1_0000;
     const CTRL_AT: u32 = BASE + 0x1_1000;
     const AAC_INFO_AT: u32 = BASE + 0x1_1100;
-    // >>> A MEGABYTE APART, because a VIDEO access unit is not small: at 0x20000 the unit
+    // A MEGABYTE APART, because a VIDEO access unit is not small: at 0x20000 the unit
     // buffer ran into the control block and the decode then read a clobbered handle. The
     // test's own memory map is the sort of thing that fails as "the engine is broken".
     const ES_AT: u32 = BASE + 0x10_0000;
@@ -3323,7 +3323,7 @@ mod movie_audio_tests {
         );
         assert!(video_units > 0 && audio_units > 0, "both tracks are served");
         assert!(pcm_frames > 10, "the guest's decode calls produced PCM");
-        // >>> AND IT IS SOUND, NOT SILENCE. A frame count cannot tell those apart
+        // AND IT IS SOUND, NOT SILENCE. A frame count cannot tell those apart
         // ([[vitars-count-frames-cannot-tell-silence-from-music]]), and every failure this
         // path can have - the wrong stream, the wrong config, a queue serving nothing -
         // produces silence rather than an error.

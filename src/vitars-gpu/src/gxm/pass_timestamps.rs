@@ -69,8 +69,8 @@ impl GxmRenderer {
         self.ts.as_ref().is_some_and(|ts| ts.in_flight.is_some())
     }
 
-    /// >>> A TEST RIG: `iterations` of arithmetic per invocation over 64K invocations, in a
-    /// >>> compute pass that takes a timestamp pair like any render pass.
+    /// A TEST RIG: `iterations` of arithmetic per invocation over 64K invocations, in a
+    /// compute pass that takes a timestamp pair like any render pass.
     ///
     /// The phone's frames cost it 27-32 ms of GPU against a 33-38 ms period, and whether the
     /// page keeps its queue bounded when the GPU cannot keep up is a question the desktop
@@ -174,7 +174,7 @@ impl GxmRenderer {
                 .map(|v| v.trim() != "0")
                 .unwrap_or(true);
             vitars_shader::module::set_dual_source_blend(have && want);
-            // >>> AND WHICH WAY THIS DEVICE'S f16 STORES ROUND, for the same reason and in
+            // AND WHICH WAY THIS DEVICE'S f16 STORES ROUND, for the same reason and in
             // the same place: the emitted BODY calls the store helpers and the module
             // PREAMBLE defines them, so the decision has to be made before any program is
             // recompiled. See `vitars_shader::wgsl::HALF_LO_FN`.
@@ -687,7 +687,7 @@ impl GxmRenderer {
             chain_frames_seen: 0,
             sampled_addrs: HashSet::default(),
             gxp: {
-                // >>> THE GPU TRANSCODER IS COMPILED HERE, WITH EVERY OTHER ENGINE SHADER.
+                // THE GPU TRANSCODER IS COMPILED HERE, WITH EVERY OTHER ENGINE SHADER.
                 //
                 // It is generic WGSL - it has no dependence on the title - and it used to be
                 // built on the first recompiled DRAW instead, which put its compile inside a

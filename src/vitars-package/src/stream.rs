@@ -194,7 +194,7 @@ fn under(root: &str, rel: &str) -> String {
     }
 }
 
-// ============================== zip as a source ==============================
+// zip as a source
 
 struct ZipEntry {
     method: u16,
@@ -652,7 +652,7 @@ impl ByteSource for ZipSource {
     }
 }
 
-// ============================== pkg as a source ==============================
+// pkg as a source
 
 type Aes128Ctr = ctr::Ctr128BE<aes::Aes128>;
 
@@ -976,7 +976,7 @@ fn outer_licence(src: &dyn ByteSource) -> Result<Option<Vec<u8>>, Error> {
     zrif_beside(src, "")
 }
 
-// ============================== detection ==============================
+// detection
 
 /// A source resolved down to the layer the dump is made from.
 pub enum Opened {
@@ -1149,7 +1149,7 @@ fn open_unzipped(src: Rc<dyn ByteSource>) -> Result<(Opened, bool), Error> {
     Err(Error::UnknownContainer)
 }
 
-// ============================== PFS over a source ==============================
+// PFS over a source
 
 struct PfsLayer {
     image: PfsImage,
@@ -1266,7 +1266,7 @@ fn is_module_path(path: &str) -> bool {
 /// streams; the SELF magic decides (`pipeline::is_exec_alternate`, the one rule both
 /// importers use).
 ///
-/// >>> THE STREAMING IMPORT USED TO DROP THESE, and only the in-memory pipeline kept them.
+/// THE STREAMING IMPORT USED TO DROP THESE, and only the in-memory pipeline kept them.
 /// The library on both products imports through here, so a title that LoadExecs out of its
 /// launcher - MEASURED, an action title boots a launcher `eboot.bin` that execs
 /// `app0:<name>.self` - failed at that exec with "the app carries no executable", while every
@@ -1275,7 +1275,7 @@ fn is_exec_candidate_path(path: &str) -> bool {
     !path.contains('/') && path.ends_with(".self")
 }
 
-// ============================== the probe ==============================
+// the probe
 
 fn sfo_probe(probe: &mut Probe, sfo_bytes: &[u8]) {
     probe.title_id = sfo::title_id(sfo_bytes);
@@ -1442,7 +1442,7 @@ pub fn probe(src: Rc<dyn ByteSource>) -> Result<Probe, Error> {
     Ok(p)
 }
 
-// ============================== the import ==============================
+// the import
 
 /// Peel `src` into `sink` as a dump tree. Returns the content id.
 pub fn import(
@@ -1721,7 +1721,7 @@ fn import_pfs(
     Ok(pfs.rif.content_id.clone())
 }
 
-// ============================== in-memory adapters ==============================
+// in-memory adapters
 
 /// A [`ByteSource`] over bytes already in memory - for tests and small fixtures.
 pub struct MemSource {

@@ -337,7 +337,7 @@ pub(super) fn arm_set_compression_ratio(
     }
 }
 
-// --- the context block, as `record_init` and the setters lay it out -----------------------
+// the context block, as `record_init` and the setters lay it out
 const CTX_WIDTH: u32 = 4;
 const CTX_HEIGHT: u32 = 8;
 const CTX_FORMAT: u32 = 12;
@@ -491,7 +491,7 @@ pub(super) fn encode(ctx: &mut GuestCtx, _st: &mut VitaState, context: Ptr, inpu
     }
 }
 
-// --- a baseline JPEG encoder (ITU T.81, the Annex K tables) ------------------------------
+// a baseline JPEG encoder (ITU T.81, the Annex K tables)
 
 const ZIGZAG: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,

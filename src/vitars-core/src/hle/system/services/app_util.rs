@@ -526,7 +526,7 @@ const SAVEDATA_FILE_MODE_OFF: u32 = 24;
 /// enough for bring-up: writes land in the guest FS; a future disk/OPFS backend can
 /// persist them across sessions. `requiredSizeKiB` (an out estimate) is reported as 0.
 ///
-/// >>> THE SLOT IS PART OF THE SAVE. `slot` is `{u32 id; SceAppUtilSaveDataSlotParam
+/// THE SLOT IS PART OF THE SAVE. `slot` is `{u32 id; SceAppUtilSaveDataSlotParam
 /// *slotParam; u8 reserved[32]}`, and a save that carries a param creates or updates that slot
 /// in the same call. Ignored, a title that saves this way and on its next boot checks the slot
 /// before reading its file finds the file with no slot - which it reports as a save it cannot
@@ -1078,7 +1078,7 @@ fn is_exportable_image(bytes: &[u8]) -> bool {
 /// Whether a photo CAN be exported - the gate a title checks before offering its
 /// share action.
 ///
-/// >>> THE RETURN CONVENTION IS UNVERIFIED. No published header declares these
+/// THE RETURN CONVENTION IS UNVERIFIED. No published header declares these
 /// two (vitasdk's `photoexport.h` has only the `From*` pair), and no reference
 /// implements them - both are bare stubs elsewhere. The "Is" in the name is the
 /// only evidence, and it points at a boolean predicate (1 = available, 0 = not),
@@ -1119,7 +1119,7 @@ pub(in crate::vita) fn photo_export_is_available_from_file(
     }
 }
 
-// --- SceCoredump: the crash-handler registration a title makes at boot --------
+// SceCoredump: the crash-handler registration a title makes at boot
 //
 // The signatures and error codes are `psp2/coredump.h` /
 // `psp2/coredump_nounlink.h` (vitasdk). The registration itself is real state:

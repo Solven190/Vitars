@@ -386,7 +386,7 @@ pub fn cnst6_value(sel: u8) -> f32 {
 /// `index` selects the table entry, the channel's SWIZZLE SELECTOR selects which table (and
 /// carries the four inline constants), and `half` picks the F16 view.
 ///
-/// >>> THIS EXISTS BECAUSE THE TWO HALVES DISAGREED, AND ONLY ONE OF THEM WAS RIGHT.
+/// THIS EXISTS BECAUSE THE TWO HALVES DISAGREED, AND ONLY ONE OF THEM WAS RIGHT.
 ///
 /// The emitter read the selector. The reference interpreter called [`cnst6_value`] with the
 /// operand's index alone - so for every constant operand whose channel selects anything but
@@ -870,7 +870,7 @@ pub(super) fn emit_cmov_u8(
 ) -> Option<()> {
     let (t, f, k) = crate::module::cmov_u8_roles();
     let (s1, s2, s0) = (instr.srcs.get(t)?, instr.srcs.get(f)?, instr.srcs.get(k)?);
-    // >>> ONE TEST, ON ONE BYTE - not four, and the corpus cannot tell the two apart.
+    // ONE TEST, ON ONE BYTE - not four, and the corpus cannot tell the two apart.
     //
     // "U8" names how the TEST reads its operand: as an unsigned byte. Whether the instruction
     // then tests each of the four bytes SEPARATELY or tests one and moves the masked bytes on
@@ -915,8 +915,8 @@ pub(super) fn emit_cmov_u8(
     Some(())
 }
 
-/// >>> EVERY f32 -> f16 NARROWING THIS CRATE EMITS GOES THROUGH ONE FUNCTION, AND THE MODULE
-/// >>> PREAMBLE - NOT THE BODY - DECIDES HOW IT ROUNDS.
+/// EVERY f32 -> f16 NARROWING THIS CRATE EMITS GOES THROUGH ONE FUNCTION, AND THE MODULE
+/// PREAMBLE - NOT THE BODY - DECIDES HOW IT ROUNDS.
 ///
 /// # The defect this exists to fix
 /// Every half-precision store used to be spelled `pack2x16float(...)` inline. That builtin
@@ -989,7 +989,7 @@ pub fn native_f16() -> bool {
 /// one function whose wrongness would be invisible - it would round *nearly* right and the
 /// residue would read as a different defect.
 ///
-/// >>> AND IT IS WRITTEN WITH `select`, NOT `if`. Every case is still computed as the format has
+/// AND IT IS WRITTEN WITH `select`, NOT `if`. Every case is still computed as the format has
 /// it - the normal and the subnormal rounding, then the specials laid over them in the same
 /// priority the branches had - but with no control flow, because the helper is inlined at every
 /// half store and the browser's shader compiler pays per branch (see `native.wgsl`'s clamp,
@@ -1039,8 +1039,8 @@ pub(super) const HALF_HELPERS_PORTABLE: &str = include_str!("../f16rounding/port
 /// bound is the largest FINITE f32 rather than infinity because WGSL rejects an infinite
 /// constant (`bitcast<f32>(0x7f800000u)` in a constant expression invalidates the module).
 ///
-/// >>> AND THE BITS COME OUT THROUGH `pack2x16float`, WHICH IS THE TRUNCATING BUILTIN THIS
-/// >>> WHOLE CHANGE EXISTS TO STOP USING. That is not a contradiction, it is the point: its
+/// AND THE BITS COME OUT THROUGH `pack2x16float`, WHICH IS THE TRUNCATING BUILTIN THIS
+/// WHOLE CHANGE EXISTS TO STOP USING. That is not a contradiction, it is the point: its
 /// argument has ALREADY been rounded to a value f16 holds exactly, and every rounding mode
 /// agrees on a value that needs no rounding. So the mode stops mattering and the pack becomes a
 /// pure bit move.
@@ -1071,7 +1071,7 @@ pub(super) const HALF_HELPERS_PACK: &str = include_str!("../f16rounding/pack.wgs
 /// test, and `clamp(v, -65504, 65504)`, which a finite value inside the range
 /// clamps to itself. With the arm off the two clamp lines go back to the BIT-pattern test.
 ///
-/// >>> WHY `clamp` AND NOT `sign(v) * 65504` BEHIND TWO COMPARES. The phone's compiler pays for
+/// WHY `clamp` AND NOT `sign(v) * 65504` BEHIND TWO COMPARES. The phone's compiler pays for
 /// the saturation at every one of the ~250 f16 narrowings a skinned vertex program makes.
 /// MEASURED (PowerVR, salted `pipeline-compile`, the three largest golf-title modules, two runs
 /// each): the two-compare float form 333-355 ms, this form 277-297 ms (-17..-19%); the bit-test
@@ -1126,7 +1126,7 @@ pub fn f16_round_to_nearest() -> bool {
     crate::link::arm(crate::link::F16_ROUND_ARM) != Some("0")
 }
 
-/// >>> `rcp` AND `rsq` WITH THEIR ZEROES AND INFINITIES DECIDED IN INTEGERS.
+/// `rcp` AND `rsq` WITH THEIR ZEROES AND INFINITIES DECIDED IN INTEGERS.
 ///
 /// The USSE's transcendentals are IEEE at the edges: `rsq(+-0)` is `+-inf` and `rcp(+-inf)` is
 /// `+-0`, and a compiled program leans on it - `length = rcp(rsq(x))` is how a vertex program
@@ -1145,7 +1145,7 @@ pub fn f16_round_to_nearest() -> bool {
 /// "cannot happen") and the answer is built from bits too; every other input takes the native
 /// op. `VITARS_GXP_IEEE_RCP=0` is the arm back to the bare builtins.
 ///
-/// >>> EVERY INFINITY IS BUILT FROM THE INPUT'S BITS, NEVER A LITERAL. `bitcast<f32>(0x7f800000u)`
+/// EVERY INFINITY IS BUILT FROM THE INPUT'S BITS, NEVER A LITERAL. `bitcast<f32>(0x7f800000u)`
 /// is a CONST-EXPRESSION, and Tint rejects it ("value inf cannot be represented as 'f32'") while
 /// naga accepts it - one such helper failed all 596 corpus modules in Chrome. So `+inf` in is
 /// returned as `x` itself, and `-inf` is `0xff800000u | b` where `b` is known to be `+-0`.
@@ -1336,7 +1336,7 @@ pub fn emit_body_marked(shader: &Shader) -> Result<String, EmitError> {
     // The figure is a HINT and nothing depends on it - a program that emits more simply grows
     // once or twice, exactly as before.
     let mut body = String::with_capacity(shader.instrs.len() * 128);
-    // >>> THE DERIVATIVE PRELUDE, and why the function needs one.
+    // THE DERIVATIVE PRELUDE, and why the function needs one.
     //
     // `dpdx`/`dpdy` may only be called from UNIFORM control flow, and a program is entitled to
     // put one inside a branch. The call therefore has to leave the branch, and there is nowhere
@@ -1352,7 +1352,7 @@ pub fn emit_body_marked(shader: &Shader) -> Result<String, EmitError> {
     // the fragment stage ignores, e.g. moving a computed vec3's absent w into an unused output
     // lane); the guard would wrongly reject those, so it applies to fragment programs only.
     //
-    // >>> AND ONLY WHERE THE VALUE IS LIVE. The guard as first written refused on the read
+    // AND ONLY WHERE THE VALUE IS LIVE. The guard as first written refused on the read
     // ALONE, and that is what dropped fifteen of a football title's twenty-one unrecompilable fragment
     // blobs - a dropped pair means its mesh is ABSENT from the frame. MEASURED over every
     // captured corpus (`undefined_internal_reads_that_are_actually_live`): 57 fragment reads of
@@ -1369,7 +1369,7 @@ pub fn emit_body_marked(shader: &Shader) -> Result<String, EmitError> {
     // SA bank already taught: refusing an unwritten scratch register dropped 39 of 40 pairs,
     // and zero was faithful.
     //
-    // >>> AND LIVENESS IS PER CHANNEL where the dependence is: a vector MAD into an internal
+    // AND LIVENESS IS PER CHANNEL where the dependence is: a vector MAD into an internal
     // register whose `xyz` are consumed and whose `w` is not reads its `w` sources for nothing
     // (see `live_instructions`).
     let live = live_instructions(shader);
@@ -1492,7 +1492,7 @@ pub(super) fn uniform_gap(
     if enclosing.is_empty() {
         return blocked("a derivative reported as inside a block with no enclosing region to                         cut a uniform gap into");
     }
-    // >>> INSIDE A LOOP THE DERIVATIVE STAYS WHERE IT STANDS. A loop cannot be closed and
+    // INSIDE A LOOP THE DERIVATIVE STAYS WHERE IT STANDS. A loop cannot be closed and
     // re-entered, and it does not need to be: the hardware differences the quad's register file
     // as it stands at this instruction, iteration by iteration, and an in-place `dpdx` over the
     // function-scope register `var`s is that same operation. What WGSL objects to is only that it
@@ -1505,7 +1505,7 @@ pub(super) fn uniform_gap(
         return Ok((format!("  {DERIVATIVE_IN_LOOP_MARKER}
 "), String::new()));
     }
-    // >>> A REWRITTEN PREDICATE IS RE-ENTERED ON THE VALUE IT HAD AT ENTRY.
+    // A REWRITTEN PREDICATE IS RE-ENTERED ON THE VALUE IT HAD AT ENTRY.
     //
     // Re-testing a predicate register the region has rewritten would admit a different set of
     // lanes to the rest of the block, so such a region re-enters on its condition SAVED just
@@ -1764,7 +1764,7 @@ pub(super) fn emit_range(
                 // early exit, this whole range's own exit.
                 let then_exit =
                     else_arm.unwrap_or(if early_exit { exit } else { target });
-                // >>> THE ARMS ARE BUFFERED so anything they HOIST can be written ABOVE the
+                // THE ARMS ARE BUFFERED so anything they HOIST can be written ABOVE the
                 // `if`. A derivative may only be called from uniform control flow, and the
                 // first uniform point outside this block is the line before it - see the
                 // hoist in `emit_instr`. A block nested inside another one hoists all the way

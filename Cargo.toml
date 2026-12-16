@@ -23,7 +23,6 @@ members = [
     "src/vitars-core",
 ]
 
-# ---------------------------------------------------------------------------------------
 # Lint policy. CI runs `cargo clippy --workspace --all-targets -- -D warnings`, so every
 # lint left on is a build failure. These are the families turned OFF, each for a stated
 # reason rather than because they were noisy:
@@ -87,12 +86,12 @@ pollster = "1"
 [profile.dev]
 debug = "line-tables-only"
 
-# >>> VENDORED wgpu 30.0.0 with two additions: `Device::create_render_pipeline_async`,
-# >>> which wgpu's public API does not expose, so pipeline compilation can be started
-# >>> ahead of the frame that needs it instead of blocking that frame. And
-# >>> `StagingBelt::trim_free`: the belt's free list never shrinks, so a load burst's
-# >>> chunks (~147 MB measured) stayed mapped for the whole run.
-# >>> Every change is marked `VITARS PATCH`.
+# VENDORED wgpu 30.0.0 with two additions: `Device::create_render_pipeline_async`,
+# which wgpu's public API does not expose, so pipeline compilation can be started
+# ahead of the frame that needs it instead of blocking that frame. And
+# `StagingBelt::trim_free`: the belt's free list never shrinks, so a load burst's
+# chunks (~147 MB measured) stayed mapped for the whole run.
+# Every change is marked `VITARS PATCH`.
 [patch.crates-io]
 wgpu = { path = "third_party/wgpu" }
 

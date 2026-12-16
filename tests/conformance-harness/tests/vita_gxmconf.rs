@@ -199,8 +199,8 @@ fn render_all() -> (Vec<Framebuffer>, Option<Vec<Framebuffer>>) {
 
     let sw: Vec<Framebuffer> =
         cap.scenes.iter().map(|s| render_scene(s, W, H, CLEAR)).collect();
-    // >>> ONE RENDERER PER SCENE, AND THAT IS NOT AN OPTIMISATION QUESTION - IT IS WHAT MAKES
-    // >>> EACH SCENE'S PICTURE ITS OWN.
+    // ONE RENDERER PER SCENE, AND THAT IS NOT AN OPTIMISATION QUESTION - IT IS WHAT MAKES
+    // EACH SCENE'S PICTURE ITS OWN.
     //
     // All six scenes render into the SAME guest colour surface, so the address is the same
     // every time, and `GxmRenderer` keeps one image per display address on purpose: a render
@@ -349,7 +349,7 @@ fn a_region_clip_confines_a_draw_to_its_rectangle() {
 
 /// **SCENE 2 - GEOMETRY OUTSIDE THE VIEWPORT PAINTS NOTHING.**
 ///
-/// >>> THIS IS A FOOTBALL TITLE'S STADIUM CROWD, AS A TEST.
+/// THIS IS A FOOTBALL TITLE'S STADIUM CROWD, AS A TEST.
 ///
 /// That defect cost three sessions: 23 draws and 59,202 indices rasterising nothing every frame,
 /// with the sampler, the alpha test, the depth test and the geometry each measured and refused
@@ -466,7 +466,7 @@ fn a_blend_combines_the_source_with_the_destination() {
 /// transform read the other way round gets exactly wrong: at double the intended scale the quad
 /// covers the whole target, which is what the right-half assertion catches.
 ///
-/// >>> **THIS FOUND A REAL GAP IN BOTH BACKENDS AT ONCE: NEITHER APPLIED THE GUEST VIEWPORT.**
+/// **THIS FOUND A REAL GAP IN BOTH BACKENDS AT ONCE: NEITHER APPLIED THE GUEST VIEWPORT.**
 ///
 /// The guest sets `[xOff 32, xScale 32, yOff 64, yScale -64, zOff 0.5, zScale 0.5]` and the
 /// capture carried it faithfully all along - `what_the_capture_holds_per_scene` prints exactly
@@ -513,8 +513,8 @@ fn a_viewport_maps_the_draw_into_its_own_rectangle() {
 /// half means the viewport was lost, and nothing at all means the two rectangles were composed
 /// into an empty one instead of intersected.
 ///
-/// >>> IT IS ALSO THE REGRESSION FOR THE VIEWPORT BEING APPLIED AT ALL, AND FOR THE HALF OF
-/// >>> THAT FIX A PICTURE CANNOT OTHERWISE SEE. Mapping clip space INTO the viewport rectangle
+/// IT IS ALSO THE REGRESSION FOR THE VIEWPORT BEING APPLIED AT ALL, AND FOR THE HALF OF
+/// THAT FIX A PICTURE CANNOT OTHERWISE SEE. Mapping clip space INTO the viewport rectangle
 /// and BOUNDING the draw by it are two separate claims; on a quad that exactly fills its
 /// viewport the first alone looks identical to both. Here it does not.
 #[test]
@@ -601,7 +601,7 @@ fn stencil_mask_failure(fb: &Framebuffer, backend: &str) -> Option<String> {
 
 /// **SCENE 7 - A STENCIL MASK CONFINES A LATER DRAW TO WHAT AN INVISIBLE DRAW MARKED.**
 ///
-/// >>> THIS IS A FOOTBALL TITLE'S HUD, AS A TEST.
+/// THIS IS A FOOTBALL TITLE'S HUD, AS A TEST.
 ///
 /// It builds its scoreboard out of stencil masks: `NEVER` quads whose stencil FAIL op REPLACEs a
 /// bit (so they write no colour at all), then `EQUAL ref=1 compare-mask=0x1` fills that may only
@@ -651,7 +651,7 @@ fn reversed_depth_failure(fb: &Framebuffer, backend: &str) -> Option<String> {
 
 /// **SCENE 8 - A REVERSED DEPTH RANGE: THE PASS STARTS FROM THE SURFACE'S BACKGROUND DEPTH.**
 ///
-/// >>> THIS IS A FIGHTING TITLE'S WHOLE WORLD, AS A TEST.
+/// THIS IS A FIGHTING TITLE'S WHOLE WORLD, AS A TEST.
 ///
 /// Every one of its scenes sets `sceGxmDepthStencilSurfaceSetBackgroundDepth(0.0)` and draws
 /// with `GREATER_EQUAL`. The renderer cleared every pass to a fixed 1.0, so no surface ever
@@ -678,8 +678,8 @@ fn a_reversed_depth_range_starts_from_the_surfaces_background_depth() {
 /// when both pictures pass their own assertions, and lumping the two together would let a scene
 /// that passes on software hide a GPU path that renders it differently.
 ///
-/// >>> **IT ONCE REPORTED TWO CLIPPING GAPS HERE. BOTH WERE THIS TEST'S OWN, AND THE LESSON IS
-/// >>> WORTH MORE THAN THE FINDINGS WERE.**
+/// **IT ONCE REPORTED TWO CLIPPING GAPS HERE. BOTH WERE THIS TEST'S OWN, AND THE LESSON IS
+/// WORTH MORE THAN THE FINDINGS WERE.**
 ///
 /// It read: scene 1 (region clip) diverging by 33.875 because "the fixed-function GPU path
 /// paints the whole quad", and scene 2 (above the viewport) by 67.750 because "the GPU path

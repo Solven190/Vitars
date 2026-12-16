@@ -32,7 +32,7 @@ pub struct Mspace {
     /// larger than the requested size (alignment padding is folded into it) so that
     /// freeing gives every byte back.
     used: HashMap<u32, u32>,
-    /// >>> IS THE GUEST DRAINING THIS POOL, OR ONLY FILLING IT?
+    /// IS THE GUEST DRAINING THIS POOL, OR ONLY FILLING IT?
     ///
     /// A full mspace returning NULL is a normal outcome the title handles, and the warning
     /// for it says so - but it then SPECULATES that "a run that does it constantly is a pool

@@ -56,7 +56,7 @@ impl GxmRenderer {
                 ..Default::default()
             })
         });
-        // >>> AND ITS OWN DEPTH, AT ITS OWN EXTENT.
+        // AND ITS OWN DEPTH, AT ITS OWN EXTENT.
         // A render pass requires every attachment to share one size. This image is the
         // GUEST surface's extent, which is NOT the caller's framebuffer extent - on the
         // browser the canvas is 960x544 while the guest surface is 640x368 - so borrowing
@@ -98,7 +98,7 @@ impl GxmRenderer {
     /// Give the display image at `addr` multisampled attachments at `samples`, matching its
     /// extent and format, unless it already has them.
     ///
-    /// >>> THE DISPLAY BUFFER CAN BE THE MULTISAMPLED ONE. The display arm assumed its
+    /// THE DISPLAY BUFFER CAN BE THE MULTISAMPLED ONE. The display arm assumed its
     /// render target is always `SCE_GXM_MULTISAMPLE_NONE`; a football title renders its
     /// whole world straight into a 2X display target (with an MSAA_DOWNSCALE colour
     /// surface), so the match was drawn single-sampled - the one pass where the guest's
@@ -202,7 +202,7 @@ impl GxmRenderer {
             self.views_bytes += texture_bytes(t.width, t.height);
             if self.views_bytes >= tex_cache_budget_bytes() {
                 enc(&ENC.tex_view_wholesale_clears, 1);
-                // >>> NOT THE TEXTURES THIS PASS ALREADY HANDED OUT. A draw prepared earlier
+                // NOT THE TEXTURES THIS PASS ALREADY HANDED OUT. A draw prepared earlier
                 // in the pass holds `BindKey::Tex` for its texture and looks the bind group up
                 // when the pass is ENCODED; clearing everything here, on a later draw's
                 // texture, left that lookup with nothing - a panic in `bind_for` ("no entry
@@ -218,8 +218,8 @@ impl GxmRenderer {
         self.views.entry(t.key).or_insert_with(|| {
             enc(&ENC.tex_uploaded, 1);
             enc_tex_upload(t.rgba.len() as u64);
-            // >>> THE ROW PITCH IS PADDED TO 256, AND A TIGHT ONE IS A VALIDATION ERROR
-            // >>> THAT LOSES THE WHOLE FRAME.
+            // THE ROW PITCH IS PADDED TO 256, AND A TIGHT ONE IS A VALIDATION ERROR
+            // THAT LOSES THE WHOLE FRAME.
             //
             // A multi-row copy requires `bytes_per_row` to be a multiple of
             // `COPY_BYTES_PER_ROW_ALIGNMENT` (256), and `width * 4` is only that when the
@@ -261,7 +261,7 @@ impl GxmRenderer {
                 }
                 v
             });
-            // >>> TIMED, FOR THE SAME REASON THE BUFFER WRITES ARE, AND IT IS THE GAP THAT
+            // TIMED, FOR THE SAME REASON THE BUFFER WRITES ARE, AND IT IS THE GAP THAT
             // KEPT THE LOADING STALL UNATTRIBUTED. Every stall this project has caught was
             // caught on a `write_buffer`, and the one that opens a scene reads `behind 215
             // textures / 31305 KB` - a 31 MB burst of `write_texture` in the same frame,
@@ -495,7 +495,7 @@ impl GxmRenderer {
 
         // One `write_buffer` per NON-EMPTY arena, over the padded length.
         //
-        // >>> AN EMPTY ARENA IS NOT WRITTEN AT ALL, and that is a call saved rather than
+        // AN EMPTY ARENA IS NOT WRITTEN AT ALL, and that is a call saved rather than
         // four bytes. `queue.write_buffer` is a crossing into the browser's WebGPU
         // implementation and its cost is dominated by the CALL, not the payload: the
         // measured worst frame on a retail golf title's course load is **627 writes,
@@ -521,8 +521,8 @@ impl GxmRenderer {
             }
             enc(&ENC.buffer_bytes, need);
             enc(&ENC.buffer_writes, 1);
-            // >>> VOLUME, COUNTED BEFORE THE TRANSPORT IS CHOSEN - and that placement is
-            // >>> the whole point of it.
+            // VOLUME, COUNTED BEFORE THE TRANSPORT IS CHOSEN - and that placement is
+            // the whole point of it.
             //
             // `BUFFER_WRITE_LARGEST_BYTES` below is on the `queue.write_buffer` arm, so the
             // belt drives it to zero. That is the correct reading of "does this build still
@@ -537,7 +537,7 @@ impl GxmRenderer {
             // the first one is true.
             UPLOAD_BYTES_RUN.fetch_add(need, std::sync::atomic::Ordering::Relaxed);
             UPLOAD_LARGEST_BYTES.fetch_max(need, std::sync::atomic::Ordering::Relaxed);
-            // >>> THE STAGING BELT TAKES IT, AND THAT IS THE WHOLE FIX. See
+            // THE STAGING BELT TAKES IT, AND THAT IS THE WHOLE FIX. See
             // `GxmRenderer::gxp_staging` for the device measurement that puts it here:
             // this exact call, at this exact size, blocked for 208 ms and then 551.9 ms on
             // the user's phone with nothing in flight.
@@ -565,9 +565,9 @@ impl GxmRenderer {
                 view.slice(..data.len()).copy_from_slice(data);
                 return;
             }
-            // >>> `VITARS_GXM_ARENA_REPEAT=1`: HOW MANY OF THESE BYTES ARE THE SAME BYTES
-            // >>> WE UPLOADED LAST FRAME. The question that decides whether residency is
-            // >>> worth rebuilding, asked before building anything.
+            // `VITARS_GXM_ARENA_REPEAT=1`: HOW MANY OF THESE BYTES ARE THE SAME BYTES
+            // WE UPLOADED LAST FRAME. The question that decides whether residency is
+            // worth rebuilding, asked before building anything.
             //
             // The worker profile puts `writeBuffer` at 7.6% of the browser (plus 1.5% for
             // the copy into JS) and the counters show ONE call of 2,448 KB a frame - the
@@ -587,7 +587,7 @@ impl GxmRenderer {
                 }
                 a.total += need;
             }
-            // >>> TIMED PER CALL, because the total cannot say what this is waiting on.
+            // TIMED PER CALL, because the total cannot say what this is waiting on.
             // See `buffer_write_max_us`. A `Stopwatch` here is two clock reads on a path
             // that runs about a dozen times a frame.
             let t_one = Stopwatch::start();
@@ -599,7 +599,7 @@ impl GxmRenderer {
                 queue.write_buffer(buf, at, &padded);
             }
             let us = (t_one.ms() * 1000.0) as u64;
-            // >>> AND THE SAME BYTES THROUGH THE OTHER PATH, WHEN ASKED. See
+            // AND THE SAME BYTES THROUGH THE OTHER PATH, WHEN ASKED. See
             // `arena_upload_probe`.
             if crate::gpu_state::arena_upload_probe() && need >= 64 * 1024 {
                 static LEFT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(8);
@@ -636,7 +636,7 @@ impl GxmRenderer {
                     );
                 }
             }
-            // >>> AND THE NEGATIVE CONTROL, TAKEN THE INSTANT A WRITE LOOKS SLOW.
+            // AND THE NEGATIVE CONTROL, TAKEN THE INSTANT A WRITE LOOKS SLOW.
             //
             // A stopwatch around one call blames THAT CALL for every microsecond the thread
             // did not have. This worker shares a process with twenty-odd emulator threads
@@ -655,7 +655,7 @@ impl GxmRenderer {
                 let t_ctl = Stopwatch::start();
                 queue.write_buffer(buf, at, &[0u8; 4]);
                 let tiny_us = (t_ctl.ms() * 1000.0) as u64;
-                // >>> AND THE SAME NUMBER OF BYTES AGAIN, INTO THE SAME BUFFER, which is
+                // AND THE SAME NUMBER OF BYTES AGAIN, INTO THE SAME BUFFER, which is
                 // what separates the two survivors. The tiny control being instant says the
                 // thread was running, not which property of the slow call was expensive:
                 //
@@ -677,14 +677,14 @@ impl GxmRenderer {
             // A MAX, so it is published with a compare-and-set rather than an add - the
             // frame's worst call is the one being looked for, not their sum.
             //
-            // >>> ONE PACKED WORD, so the time and the bytes are THE SAME CALL. Maximising
+            // ONE PACKED WORD, so the time and the bytes are THE SAME CALL. Maximising
             // two words independently pairs the slowest call's milliseconds with the
             // fattest call's bytes, and the whole question here is whether the slow call
             // was carrying anything. `us` in the high half orders the comparison; the
             // clamps keep a pathological frame from carrying into the other field.
             let packed = (us.min(u32::MAX as u64) << 32) | need.min(u32::MAX as u64);
             ENC.buffer_write_worst.fetch_max(packed, std::sync::atomic::Ordering::Relaxed);
-            // >>> AND SAY SO, THE MOMENT IT HAPPENS. A single write blocking for SECONDS is
+            // AND SAY SO, THE MOMENT IT HAPPENS. A single write blocking for SECONDS is
             // not a slow copy, and the panel's maxima can only report it after the fact.
             // See `report_write_buffer_stall`.
             report_upload_stall(
@@ -693,17 +693,17 @@ impl GxmRenderer {
                 need,
                 BUFFER_WRITES_THIS_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             );
-            // >>> AND THE SAME THING FOR THE WHOLE RUN, which is the only one a person can
+            // AND THE SAME THING FOR THE WHOLE RUN, which is the only one a person can
             // actually read. See `BUFFER_WRITE_WORST_RUN`.
             BUFFER_WRITE_WORST_RUN.fetch_max(packed, std::sync::atomic::Ordering::Relaxed);
-            // >>> AND THE SIZE ALONE, which is the half a desktop run can be held to. The
+            // AND THE SIZE ALONE, which is the half a desktop run can be held to. The
             // packed register above is keyed on the worst TIME, so on this workstation -
             // where nothing blocks - it reports whichever call happened to be slowest by
             // microseconds and says nothing about how fat the fattest one was. See
             // `BUFFER_WRITE_LARGEST_BYTES`.
             BUFFER_WRITE_LARGEST_BYTES
                 .fetch_max(need, std::sync::atomic::Ordering::Relaxed);
-            // >>> AND THE ONE THE QUEUE-DEPTH BOUND ARMS ITSELF FROM. Microseconds only -
+            // AND THE ONE THE QUEUE-DEPTH BOUND ARMS ITSELF FROM. Microseconds only -
             // the bytes are a diagnostic, and what arms a throttle must be the single
             // number that says "this call BLOCKED". See `BUFFER_WRITE_WORST_SINCE_READ`.
             BUFFER_WRITE_WORST_SINCE_READ

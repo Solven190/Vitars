@@ -535,7 +535,7 @@ mod geometry_tests {
         assert!((-half - (near[2] + far[2]) / 2.0).abs() < 1e-6);
     }
 
-    // --- the top-down map, and the travelling-origin correction ---------------------
+    // the top-down map, and the travelling-origin correction
 
     /// An axis-aligned quad on the XZ plane at height `y`, spanning `[x0,x1] x [z0,z1]`,
     /// as a two-triangle list whose vertices are already in world space (identity world
@@ -907,7 +907,7 @@ mod geometry_tests {
         );
     }
 
-    // --- 2D sprite locating -----------------------------------------------------------
+    // 2D sprite locating
 
     /// A textured screen-space quad: the shape a 2D title draws everything with. `Pixel`
     /// space (a texcoord present and no MVP uniform) is what `interpret_draw` infers for it.
@@ -1130,7 +1130,7 @@ mod geometry_tests {
         assert_eq!(three_d[0].draws, vec![1]);
     }
 
-    // --- traversability and route planning ------------------------------------------
+    // traversability and route planning
 
     /// A 200x200 floor with a wall across it at z = 0, with a gap. The wall is a tall thin
     /// quad, so on the height field it is a fast rise, which is what stops a vehicle.
@@ -1740,7 +1740,7 @@ mod texture_tests {
         panic!("a resumable encode that never finishes is a leak, not a defer");
     }
 
-    /// >>> A SUSPENDED ENCODE, RESUMED, IS THE ONE-SHOT ENCODE.
+    /// A SUSPENDED ENCODE, RESUMED, IS THE ONE-SHOT ENCODE.
     ///
     /// `chunked_matches_whole` proves the block RANGE is bit-identical to the whole image; this
     /// proves the thing built out of those ranges is, through the real function, with the real
@@ -2311,7 +2311,7 @@ mod texture_tests {
         );
     }
 
-    /// >>> A COMPRESSED UPLOAD IS ALWAYS THE GUEST'S OWN RESOLUTION. NEVER SMALLER.
+    /// A COMPRESSED UPLOAD IS ALWAYS THE GUEST'S OWN RESOLUTION. NEVER SMALLER.
     ///
     /// # The test that would have caught the worst regression in this file's history
     /// A previous version served a REDUCED-resolution encode while a full one was built over

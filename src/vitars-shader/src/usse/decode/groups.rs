@@ -59,7 +59,7 @@ pub(super) fn decode_grp_bitwise(word: u64, op1: u8) -> Instr {
         }
     };
 
-    // >>> EITHER SOURCE CAN BE THE IMMEDIATE, and the low bits come from that source's OWN
+    // EITHER SOURCE CAN BE THE IMMEDIATE, and the low bits come from that source's OWN
     // register field.
     //
     // The 16-bit immediate is assembled from three fields: the naming operand's 7-bit register
@@ -102,7 +102,7 @@ pub(super) fn decode_grp_bitwise(word: u64, op1: u8) -> Instr {
     let src2_sel = bits(word, 29, 28);
     let src2_ext = bits(word, 48, 48) != 0;
     let src2_imm = src2_ext && src2_sel == 2;
-    // >>> BOTH SOURCES IMMEDIATE IS THE USSE'S LOAD-IMMEDIATE, NOT AN AMBIGUITY.
+    // BOTH SOURCES IMMEDIATE IS THE USSE'S LOAD-IMMEDIATE, NOT AN AMBIGUITY.
     //
     // The two immediates share the high field pair (20:14 and 37:36) and take their low seven
     // bits from their OWN register field, so they are two different constants - which is
@@ -201,7 +201,7 @@ pub(super) const I16MAD_LOAD_INDEX_WORD: u64 = 0xa08b_0946_a020_0080;
 /// addend [6:0], bit 54, and - added once a fourth title's corpus was large enough to say so -
 /// bits 51 and 8, [45], [34:33], [25:21] and [19:18].
 ///
-/// >>> THE ADDED FIELDS ARE MEASURED NOT TO FEED THE INDEX, BY A CLOSURE OVER 131 GROUPS.
+/// THE ADDED FIELDS ARE MEASURED NOT TO FEED THE INDEX, BY A CLOSURE OVER 131 GROUPS.
 ///
 /// A football title's skinning is the case that supplies them: 51 vertex programs, 118 distinct
 /// group-0x14 words, each a `LoadIndex ; IntMad ; MemLoad` triple that reads one row of a
@@ -240,7 +240,7 @@ pub(super) const I16MAD_LOAD_INDEX_VARIABLE: u64 = (0xf << 14)
 /// Whether `word` is the index-load encoding, comparing only the bits outside
 /// [`I16MAD_LOAD_INDEX_VARIABLE`].
 ///
-/// >>> BOTH SIDES ARE MASKED, AND THAT IS NOT COSMETIC.
+/// BOTH SIDES ARE MASKED, AND THAT IS NOT COSMETIC.
 ///
 /// This was written as `word & !VARIABLE == I16MAD_LOAD_INDEX_WORD`, which is only correct while
 /// the template holds ZERO in every variable position. It did when the mask was three fields;
@@ -261,7 +261,7 @@ pub(crate) fn i16mad_load_index_template() -> (u64, u64) {
     (I16MAD_LOAD_INDEX_WORD, I16MAD_LOAD_INDEX_VARIABLE)
 }
 
-/// >>> THE FRAGMENT-PIPELINE MEMBERS OF GROUP 0xF8, AS TEMPLATES AN ASSEMBLER CAN VARY.
+/// THE FRAGMENT-PIPELINE MEMBERS OF GROUP 0xF8, AS TEMPLATES AN ASSEMBLER CAN VARY.
 ///
 /// The two members with a real fragment effect - KILL and DEPTHF - are the one part of the
 /// render rig that NO corpus program exercises end to end. 29 corpus blobs carry a `kill` and
@@ -300,7 +300,7 @@ pub(crate) fn depthf_template() -> (u64, u64) {
 /// The addend the index-load encoding adds to its source on the way into the index register:
 /// bits [6:0].
 ///
-/// >>> THE POSITION OF THIS FIELD IS MEASURED, AND IT WAS A CONSTANT BEFORE IT WAS A FIELD.
+/// THE POSITION OF THIS FIELD IS MEASURED, AND IT WAS A CONSTANT BEFORE IT WAS A FIELD.
 ///
 /// It began as a hardcoded `8`, fixed by ARITHMETIC CLOSURE against one title's parameter
 /// table because no bit of the instruction varied in that corpus: the six source registers hold
@@ -336,7 +336,7 @@ pub(super) fn i16mad_addend(word: u64) -> i32 {
 /// each is immediately followed by a register-indirect read that uses index register 0. The
 /// source register is [17:14] and the addend is [6:0] (see [`i16mad_addend`]).
 ///
-/// >>> BIT 54 IS ALLOWED TO VARY AND ITS MEANING IS NOT KNOWN.
+/// BIT 54 IS ALLOWED TO VARY AND ITS MEANING IS NOT KNOWN.
 ///
 /// Two vertex programs of the same title carry this instruction in an IDENTICAL setting: the
 /// same `PackToInt16` plus 16-bit shift feeding it, the same addend, the same pair of
@@ -356,8 +356,8 @@ pub(super) fn decode_grp_i16mad(word: u64) -> Instr {
             "0x14 I16MAD: only the index-register load the corpus establishes is modeled - this is a different encoding, and its fields are not decodable from the corpus",
         );
     }
-    // >>> THE `(b8, b51)` FLAG SAYS WHERE THE SUM GOES, AND ONE OF THE TWO ANSWERS IS NOT AN
-    // >>> INDEX REGISTER AT ALL.
+    // THE `(b8, b51)` FLAG SAYS WHERE THE SUM GOES, AND ONE OF THE TWO ANSWERS IS NOT AN
+    // INDEX REGISTER AT ALL.
     //
     // The flag was already known to be one field (perfectly anti-correlated over 118 words) and
     // was read as naming only what CONSUMES the index. It names the DESTINATION:
@@ -398,7 +398,7 @@ pub(super) fn decode_grp_i16mad(word: u64) -> Instr {
     // instruction's destination becomes.
     let bank1 = |sel: u32| if sel == 0 { Bank::Temp } else { Bank::PrimaryAttr };
     let (dest, srcs) = if to_index {
-        // >>> THE SOURCE IS THE SAME SIX-BIT FIELD, UNDER THE SAME BANK BIT, IN BOTH FORMS.
+        // THE SOURCE IS THE SAME SIX-BIT FIELD, UNDER THE SAME BANK BIT, IN BOTH FORMS.
         //
         // Closure 2 above established `[19:14]` with bit 34 for its bank over the 400 words of
         // the ORDINARY-REGISTER form, and this branch kept the older four-bit `[17:14]` with the
@@ -461,8 +461,8 @@ pub(super) fn i16mad_is_general(word: u64) -> bool {
 
 /// Decode the GENERAL form of group 0x14: `dest = src0 * src1 +/- src2` on 16-bit operands.
 ///
-/// >>> THE INDEX LOAD WAS ALWAYS THIS INSTRUCTION WITH TWO IMMEDIATES, AND THE FIELD THAT SAYS
-/// >>> SO IS THE ONE `resolve_index_load_stride` HAD TO INFER.
+/// THE INDEX LOAD WAS ALWAYS THIS INSTRUCTION WITH TWO IMMEDIATES, AND THE FIELD THAT SAYS
+/// SO IS THE ONE `resolve_index_load_stride` HAD TO INFER.
 ///
 /// Read through group 0x15's operand layout (`src1` = ext 49, bank [31:30], number [13:7];
 /// `src2` = ext 48, bank [29:28], number [6:0]; ext + bank 2 = an inline immediate), every word
@@ -584,7 +584,7 @@ pub(super) fn decode_grp_imad32(word: u64) -> Instr {
     if bits(word, 42, 42) != 0 {
         block("0x15 IMAD32: the saturating form - the clamping rule is not established");
     }
-    // >>> A REPEAT COUNT IS NO LONGER REFUSED HERE. It blocked with "which operands a repeat
+    // A REPEAT COUNT IS NO LONGER REFUSED HERE. It blocked with "which operands a repeat
     // increments is not established for this group"; a football title's own repeating IMAD32
     // establishes all four steps from what the program does with the results, and
     // `repeat_operands` carries that evidence. What it cannot establish is the SLOT NUMBERING,
@@ -616,7 +616,7 @@ pub(super) fn decode_grp_imad32(word: u64) -> Instr {
         }
     };
 
-    // >>> `src0_high` (bit 56) SELECTS A 16-BIT HALF OF src0, and src0 is always half of a
+    // `src0_high` (bit 56) SELECTS A 16-BIT HALF OF src0, and src0 is always half of a
     // packed pair. See `Op::IntMad`: across five titles' corpora every IMAD32's src0 register
     // is one a 16-bit PACK wrote, and this bit is what picks one of the two values back out.
     // The skinned meshes are the closure - four blend indices go into two registers as four
@@ -624,7 +624,7 @@ pub(super) fn decode_grp_imad32(word: u64) -> Instr {
     // Ignoring it made all four read whole registers, so the four fetches became two, each
     // taken twice: the mesh blended the wrong bones and collapsed.
     let src0_high = bits(word, 56, 56) != 0;
-    // >>> `src1_high` (bit 53) IS THE SAME SELECTOR ON THE SIBLING OPERAND, and this title's
+    // `src1_high` (bit 53) IS THE SAME SELECTOR ON THE SIBLING OPERAND, and this title's
     // skinned vertex programs are what establish it. It was zero on every word of five
     // corpora, so it blocked by name; a sixth title sets it, and refusing dropped every
     // skinned mesh in that title.
@@ -830,7 +830,7 @@ pub(super) fn decode_grp_imad32_step(word: u64) -> Instr {
              not established for this group",
         );
     }
-    // >>> THE SIGNED FORM IS EMITTED, AND THE SIGN RULE DOES NOT HAVE TO BE ESTABLISHED.
+    // THE SIGNED FORM IS EMITTED, AND THE SIGN RULE DOES NOT HAVE TO BE ESTABLISHED.
     //
     // This blocked with "which of the two steps carries the sign of src0 is not established, and
     // no word in the corpus is signed". The second half of that premise died when a football
@@ -962,8 +962,8 @@ pub(crate) fn pack_comp0_high_bit(src_fmt: u32) -> u32 {
 /// numbering the ordinary row of those formats already reads (see the bit-7 note in
 /// [`decode_grp_pack`]).
 ///
-/// >>> THE SIX-BIT FIELD CANNOT HOLD THE GLOBAL FLAG, SO A SPECIAL ROW READ AS SIX BITS CAN
-/// >>> NEVER NAME A HARDWARE REGISTER. Bit `0x40` is what splits SPECIAL into FPCONSTANT and
+/// THE SIX-BIT FIELD CANNOT HOLD THE GLOBAL FLAG, SO A SPECIAL ROW READ AS SIX BITS CAN
+/// NEVER NAME A HARDWARE REGISTER. Bit `0x40` is what splits SPECIAL into FPCONSTANT and
 /// GLOBAL, and a number below 64 never has it. MEASURED on a shooter's edge-mask fragment
 /// program, whose secondary runs `pack.u8 sa[1] <- special(field 53, bit 7 set).y`, masks it to
 /// a byte, multiplies by 16 - and its next instruction masks `GLOBAL[43]` (`TILEXY`) to its LOW
@@ -1043,7 +1043,7 @@ pub(super) fn decode_grp_pack(word: u64) -> Instr {
     // The mirror direction: an INTEGER source widened to a float destination, `scale` clear.
     // Same reading as `float_to_int` - a plain numeric cast, not a normalize.
     //
-    // >>> THE 8-BIT WIDTHS ARE IN, and what let them in was not a new rule but the model
+    // THE 8-BIT WIDTHS ARE IN, and what let them in was not a new rule but the model
     // finding it already had the packing. This was restricted to 16 bits because "an 8-bit
     // integer source would be a quarter of a register and no part of this model carries
     // that" - which was wrong: `Instr::source_packed_bytes` has described an operand as four
@@ -1139,7 +1139,7 @@ pub(super) fn decode_grp_pack(word: u64) -> Instr {
     // whose F32->F16 fog pack reads field 4 -> register 8, exactly the pa_base the container's
     // Fog interpolant descriptor accumulates to.
     //
-    // >>> ...UNLESS ITS BANK-EXTENSION BIT IS SET, in which case the row is
+    // ...UNLESS ITS BANK-EXTENSION BIT IS SET, in which case the row is
     // INDEXED1/SPECIAL/IMMEDIATE/INDEXED2 and the number is NOT doubled (spec A.3). This used
     // to block the whole instruction, and what it was blocking is a real and common operand: a
     // retail title's fragment SECONDARY programs read `SPECIAL` field 15 with bit 0x40 clear,
@@ -1168,7 +1168,7 @@ pub(super) fn decode_grp_pack(word: u64) -> Instr {
     } else {
         r6_source_bank_index(src1_sel, bits(word, 13, 8))
     };
-    // >>> COMP0'S HIGH SELECTOR BIT IS BIT 7 FOR THE 16-BIT SOURCE FORMAT TOO, NOT JUST F32.
+    // COMP0'S HIGH SELECTOR BIT IS BIT 7 FOR THE 16-BIT SOURCE FORMAT TOO, NOT JUST F32.
     //
     // It was bit 7 for `src_fmt == 6` and bit 1 for everything else, which left a 16-bit
     // source's selector unable to reach components 2 and 3 at all - and a 16-bit operand's
@@ -1202,7 +1202,7 @@ pub(super) fn decode_grp_pack(word: u64) -> Instr {
     let c1 = bits(word, 17, 16) as u8;
     let c2 = bits(word, 15, 14) as u8;
     let c3 = bits(word, 20, 19) as u8;
-    // >>> AND WHERE BIT 7 IS NOT A COMPONENT BIT, IT IS THE REGISTER NUMBER'S LOW BIT.
+    // AND WHERE BIT 7 IS NOT A COMPONENT BIT, IT IS THE REGISTER NUMBER'S LOW BIT.
     //
     // The "second reading" above, now DISTINGUISHED: a skinned vertex program unpacks its U8
     // bone weights with `0x4081018ca0050280` / `0x4081018ca6470282` - field 2, bit 7 SET, two
@@ -1220,7 +1220,7 @@ pub(super) fn decode_grp_pack(word: u64) -> Instr {
     };
     let mut s1 = Operand::plain(b1, i1, src1_sel);
     s1.swizzle = [c0, c1, c2, c3];
-    // >>> AN INDEXED SOURCE CARRIES NO SWIZZLE - ITS COMPONENTS ARE CONSECUTIVE.
+    // AN INDEXED SOURCE CARRIES NO SWIZZLE - ITS COMPONENTS ARE CONSECUTIVE.
     //
     // The extended row spends the operand's low bits on the indexed BANK and NUMBER (a seven-bit
     // number in a six-bit field, which is why an indexed offset is always even), and what is
@@ -1244,7 +1244,7 @@ pub(super) fn decode_grp_pack(word: u64) -> Instr {
         // (`ext_source_r6`) has to be restated: this field is double-register scaled too.
         s1.bank_sel |= crate::ir::INDEXED_PAIRS;
     }
-    // >>> WHICH SELECTOR SLOT A DESTINATION LANE READS - see `pack_lane_slots`, and the spec
+    // WHICH SELECTOR SLOT A DESTINATION LANE READS - see `pack_lane_slots`, and the spec
     // docs-re/usse-spec-vpck-selectors.md. Stored here as a CHANNEL-aligned swizzle (lane i's
     // own selector in slot i), the form every reader of `swizzle[c]` already takes - the
     // emitter, the reference interpreter and the register-span analysis - so the rule lives in
@@ -1267,7 +1267,7 @@ pub(super) fn decode_grp_pack(word: u64) -> Instr {
         }
     }
 
-    // >>> A 32-BIT SOURCE IS A REGISTER PAIR, SO COMPONENTS 2 AND 3 COME FROM `src2`.
+    // A 32-BIT SOURCE IS A REGISTER PAIR, SO COMPONENTS 2 AND 3 COME FROM `src2`.
     //
     // The pack has TWO source fields: `src1_n` (13:8) and `src2_n` (6:1), with banks at 31:30
     // and 29:28. A six-bit register field in double-register mode names a PAIR of 32-bit
@@ -1718,7 +1718,7 @@ pub fn repeat_extra_iterations(word: u64) -> Option<u32> {
         // two shapes `decode_grp_sop2` pins still blocks there, so admitting `00000` here does
         // not admit a word on its own.
         //
-        // >>> NOW READ FROM THE SPEC (`docs-re/usse-spec-sop2.md`): plain SOP2's repeat count is
+        // NOW READ FROM THE SPEC (`docs-re/usse-spec-sop2.md`): plain SOP2's repeat count is
         // 46:44 ALONE - 47 is the second colour complement and 43 the first ALPHA complement - so
         // `amod1` set (a ONE alpha factor, the fighting title's epilogues) is not a repeat. Only a
         // zero count is admitted: no program here repeats one, and the stepping is unestablished.
@@ -1741,7 +1741,7 @@ pub fn repeat_extra_iterations(word: u64) -> Option<u32> {
         // executing once. Any OTHER group-0x14 word is a different instruction whose repeat
         // encoding is unknown, and unknown means blocked, not zero: a dropped iteration is
         // exactly the invisible failure this pass exists to prevent.
-        // >>> ...AND BIT 45 IS ITS REPEAT COUNT - bits 46:44, the IMAD32 sibling's position.
+        // ...AND BIT 45 IS ITS REPEAT COUNT - bits 46:44, the IMAD32 sibling's position.
         //
         // Bit 45 was already known to VARY inside a (program, addend) group without touching
         // the index VALUE, and was read as "no repeat" on the strength of that. Not changing the
@@ -1766,7 +1766,7 @@ pub fn repeat_extra_iterations(word: u64) -> Option<u32> {
         // not - and `decode_grp_imad32` blocks such a word anyway, because a set bit 47 means
         // the whole layout is a different one.
         //
-        // >>> A NON-ZERO COUNT IS AN UNROLL COUNT NOW, for the INLINE-IMMEDIATE form. What a
+        // A NON-ZERO COUNT IS AN UNROLL COUNT NOW, for the INLINE-IMMEDIATE form. What a
         // repeat iterates over in this group used to be unestablished; a football title's own
         // repeating IMAD32 establishes all four operand steps from what the program does with
         // the three results - see [`repeat_operands`]. The register-`src1` form keeps the old
@@ -1840,9 +1840,9 @@ pub enum SmlsiSlot {
 /// the attribute copy). It sits where group 0x38 documents `end`, and it is not part of either
 /// field above; the register-addressing model does not read it.
 pub fn decode_smlsi(word: u64) -> [SmlsiSlot; 4] {
-    // >>> THE BYTES RUN DEST-FIRST FROM THE TOP: dest at 31:24, src0 at 23:16, src1 at 15:8,
-    // >>> src2 at 7:0, and the mode bits the same way down from bit 35. The old reading took
-    // >>> them bottom-up, which put every operand on another operand's byte.
+    // THE BYTES RUN DEST-FIRST FROM THE TOP: dest at 31:24, src0 at 23:16, src1 at 15:8,
+    // src2 at 7:0, and the mode bits the same way down from bit 35. The old reading took
+    // them bottom-up, which put every operand on another operand's byte.
     //
     // Settled by a clean-room read of the ISA (three independent decoders agree on these
     // positions) and by the corpus word that could not close under the old order: a baseball
@@ -1916,8 +1916,8 @@ pub(crate) struct RepeatOperand {
 /// register made a unit one register, a 32-bit one two. The paragraph below is the history of
 /// the 16-bit half of that rule; the 32-bit half went the same way.)
 ///
-/// >>> THE 16-BIT INTEGER FORMS USED TO BE ON THE 32-BIT SIDE OF THIS, and it cost a title
-/// >>> every skinned mesh it draws. The reading was taken from a closure that assumed a 16-bit
+/// THE 16-BIT INTEGER FORMS USED TO BE ON THE 32-BIT SIDE OF THIS, and it cost a title
+/// every skinned mesh it draws. The reading was taken from a closure that assumed a 16-bit
 /// pack writes ONE value per register, so a two-lane pack repeated twice had to reach four
 /// registers and the multiplier had to be 2. The assumption is what was wrong: those four
 /// values are four HALVES of two registers, and the group-0x15 IMAD32s that read them back say
@@ -1928,11 +1928,11 @@ pub(crate) struct RepeatOperand {
 /// exactly this shape, and their consumers split 42 low / 42 high - a balance only the packed
 /// reading explains.
 pub(super) fn pack_dest_stride(word: u64) -> u32 {
-    // >>> AN INTERNAL DESTINATION STEPS BY A WHOLE INTERNAL REGISTER, and that is the encoding
-    // >>> rather than a closure: the reserved range 124..127 names i0, i1, i2, i3 - ONE FIELD
-    // >>> VALUE PER INTERNAL REGISTER - and an internal register is four 32-bit lanes, which is
-    // >>> how `internal_base` lays them out. So one unit of the field is FOUR scalar lanes here,
-    // >>> where for an ordinary temp/pa/output register it is one or two.
+    // AN INTERNAL DESTINATION STEPS BY A WHOLE INTERNAL REGISTER, and that is the encoding
+    // rather than a closure: the reserved range 124..127 names i0, i1, i2, i3 - ONE FIELD
+    // VALUE PER INTERNAL REGISTER - and an internal register is four 32-bit lanes, which is
+    // how `internal_base` lays them out. So one unit of the field is FOUR scalar lanes here,
+    // where for an ordinary temp/pa/output register it is one or two.
     //
     // This is the case the notes below say the corpus could not separate ("one program packs
     // four channels into an INTERNAL register, where a unit of the field is a whole INTERNAL
@@ -1957,8 +1957,8 @@ pub(super) fn pack_dest_stride(word: u64) -> u32 {
     {
         return 4;
     }
-    // >>> EVERY OTHER DESTINATION STEPS ONE REGISTER PER UNIT - the field's own unit, whatever
-    // >>> the destination FORMAT. The 32-bit forms used to step two, and it was wrong.
+    // EVERY OTHER DESTINATION STEPS ONE REGISTER PER UNIT - the field's own unit, whatever
+    // the destination FORMAT. The 32-bit forms used to step two, and it was wrong.
     //
     // The "two for a 32-bit destination" rule was read off a DOT4 closure measured while the
     // destination was taken from the SRC0 byte of the SMLSI (23:16). The face/skin program then
@@ -1995,7 +1995,7 @@ pub(super) fn pack_dest_stride(word: u64) -> u32 {
 /// (31:24), as for every other group's destination. `VITARS_GXP_PACK_DEST_SLOT=1` is the
 /// arm back to the old src0-byte reading.
 ///
-/// >>> MEASURED, and it reverses a closure that predates the stride-4 INTERNAL destination.
+/// MEASURED, and it reverses a closure that predates the stride-4 INTERNAL destination.
 /// A football title's face/skin program repeats one 16-bit `PackToInt` of its four blend
 /// indices under `SMLSI [9,1,1,1]`: slot 0 lands the second pair in `pa[12]` - free by then,
 /// and exactly where the `PackIntCopy` below reads index 3 - while slot 1 lands it in `pa[4]`,
@@ -2053,7 +2053,7 @@ pub(crate) fn repeat_operands(word: u64) -> Option<Vec<RepeatOperand>> {
         // repeating VPCK in every corpus, so the closure cannot separate those two and does not
         // need to.)
         //
-        // >>> THE DESTINATION'S SLOT IS 2, AND IT USED TO BE 0. That reading came from the same
+        // THE DESTINATION'S SLOT IS 2, AND IT USED TO BE 0. That reading came from the same
         // two populations, where it was not a measurement but the only thing left: with slot 0
         // and slot 1 equal, "the two live operands are dest and src0" fits, and so does anything
         // else. A fourth title's corpus separates them, three ways, and every one of the three
@@ -2076,9 +2076,9 @@ pub(crate) fn repeat_operands(word: u64) -> Option<Vec<RepeatOperand>> {
         //    destination is slot 2 and not slot 3, the only other candidate the first two tests
         //    leave standing.
         //
-        // >>> AND THE DESTINATION'S MULTIPLIER IS 2 UNLESS THE DESTINATION IS F16 - SUPERSEDED:
-        // >>> it is 1 for every non-internal form again, under the DEST byte. Both closures below
-        // >>> were measured under the src0 byte; see `pack_dest_stride` for the re-reading.
+        // AND THE DESTINATION'S MULTIPLIER IS 2 UNLESS THE DESTINATION IS F16 - SUPERSEDED:
+        // it is 1 for every non-internal form again, under the DEST byte. Both closures below
+        // were measured under the src0 byte; see `pack_dest_stride` for the re-reading.
         //
         // It was 1 for every form, which is right for the F16 destination the two populations
         // above carry and wrong for every other one - because the multiplier is a property of
@@ -2117,7 +2117,7 @@ pub(crate) fn repeat_operands(word: u64) -> Option<Vec<RepeatOperand>> {
         // folded into the op at decode and is not an IR source, so the list is dest, src1, and
         // src2 only when it is a register; a shorter `srcs` simply consumes fewer entries.
         //
-        // >>> THE REGISTER SOURCE'S SLOT IS 1, AND IT USED TO BE 2. What settles it is the
+        // THE REGISTER SOURCE'S SLOT IS 1, AND IT USED TO BE 2. What settles it is the
         // CLOSURE of the loads that feed these repeats, in two independent programs of one
         // title, and it is the same argument that fixed the VPCK destination:
         //
@@ -2138,8 +2138,8 @@ pub(crate) fn repeat_operands(word: u64) -> Option<Vec<RepeatOperand>> {
         // which is itself corroboration that slot 1 is the one a VBW consults - and is why
         // `unroll_repeats` models the component walk rather than refusing it.
         //
-        // >>> UNDER THE TOP-DOWN BYTE ORDER (see `decode_smlsi`) the byte those closures
-        // >>> measured - 15:8 - IS the src1 byte, so the source sits on its ROLE's slot, 2.
+        // UNDER THE TOP-DOWN BYTE ORDER (see `decode_smlsi`) the byte those closures
+        // measured - 15:8 - IS the src1 byte, so the source sits on its ROLE's slot, 2.
         // The three-way closure above is about a BYTE, and it still holds: `0xfa100000ff01ff01`
         // carries -1 at 15:8 and `0xfa100000e001ff01` carries -1 there too (with -32 at 31:24
         // and +1 at 7:0). Read as slot 1 under the new order (byte 23:16, +1) the same repeats
@@ -2160,7 +2160,7 @@ pub(crate) fn repeat_operands(word: u64) -> Option<Vec<RepeatOperand>> {
         //   destination writes lane `index + channel`, so a single-channel mask plus a stride
         //   of ONE lane expresses that exactly (`decode_grp_18_dot` refuses any other mask).
         //
-        //   >>> AND THAT ADVANCE IS INTRINSIC, NOT MOE-GOVERNED. It used to be routed through
+        //   AND THAT ADVANCE IS INTRINSIC, NOT MOE-GOVERNED. It used to be routed through
         //   the SMLSI destination byte, which is invisible while the state is its default
         //   `Increment(1)` - every repeating DP in four corpora runs under exactly that - and
         //   wrong the moment a program programs the state. A golf lit-material vertex program
@@ -2179,7 +2179,7 @@ pub(crate) fn repeat_operands(word: u64) -> Option<Vec<RepeatOperand>> {
         //   the vector being transformed and it does not move; a 2-bit selector has nowhere to
         //   step to in any case.
         0x03 if bits(word, 53, 53) == 0 => {
-            // >>> THE VECTOR SOURCE STEPS A WHOLE FOUR-REGISTER SLOT, NOT `c3_en` CHANNELS.
+            // THE VECTOR SOURCE STEPS A WHOLE FOUR-REGISTER SLOT, NOT `c3_en` CHANNELS.
             // This used to advance by the number of channels the DP SUMS (3 or 4 from bit 52),
             // which is right for a 4-component DP and wrong for a 3-component one - and a
             // 3-component DP over a matrix is exactly how a program transforms a NORMAL.
@@ -2195,8 +2195,8 @@ pub(crate) fn repeat_operands(word: u64) -> Option<Vec<RepeatOperand>> {
             // rows are four apart too. `c3_en` says how many channels are SUMMED; it does not
             // say how far the next iteration's operand slot begins.
             //
-            // >>> AND THAT FOUR-REGISTER SLOT IS INTRINSIC, NOT MULTIPLIED BY THE MOE - the same
-            // >>> correction the DESTINATION above already carries, for the same reason.
+            // AND THAT FOUR-REGISTER SLOT IS INTRINSIC, NOT MULTIPLIED BY THE MOE - the same
+            // correction the DESTINATION above already carries, for the same reason.
             // Routing it through the SMLSI source byte is invisible while the state is
             // `Increment(1)`, which is what every repeating DP that motivated the stride-4
             // reading runs under, and wrong the moment a program programs anything else. A baseball title's
@@ -2219,7 +2219,7 @@ pub(crate) fn repeat_operands(word: u64) -> Option<Vec<RepeatOperand>> {
             // (rows 4 apart). A MOE-governed source would have to read a different stride out
             // of each, and there is no stride that does.
             let _ = bits(word, 52, 52);
-            // >>> EXCEPT WHEN BIT 47 IS SET: THEN THE SOURCE IS MOE-GOVERNED, TWO REGISTERS A UNIT.
+            // EXCEPT WHEN BIT 47 IS SET: THEN THE SOURCE IS MOE-GOVERNED, TWO REGISTERS A UNIT.
             //
             // The intrinsic four is right for every repeating DP whose bit 47 is CLEAR - golf's
             // `modelWorldX/Y/Z` transforms under the default state, and the crowd-atlas bake above
@@ -2239,7 +2239,7 @@ pub(crate) fn repeat_operands(word: u64) -> Option<Vec<RepeatOperand>> {
             // repeating DP in the corpus has them equal. `VITARS_GXP_DP_MOE_BIT47=0` restores the
             // intrinsic four for every DP.
             //
-            // >>> AND BIT 48 SAYS WHICH SOURCE WALKS. Set (the crowd pair, a fighting title's two bone dots):
+            // AND BIT 48 SAYS WHICH SOURCE WALKS. Set (the crowd pair, a fighting title's two bone dots):
             // op1 steps as above. CLEAR: op1 HOLDS and the INTERNAL op2 steps one register per
             // iteration, whatever the SMLSI says - three programs, three SMLSIs ([1,1,-2,-2],
             // [1,1,2,2], swizzle mode), one answer, and each proven by a load that is otherwise
@@ -2256,7 +2256,7 @@ pub(crate) fn repeat_operands(word: u64) -> Option<Vec<RepeatOperand>> {
                 }
                 return Some(vec![fixed(1), op(2, 2), op(3, 0)]);
             }
-            // >>> BIT 47 CLEAR WITH BIT 48 SET: BOTH SOURCES WALK, one internal register each.
+            // BIT 47 CLEAR WITH BIT 48 SET: BOTH SOURCES WALK, one internal register each.
             //
             // The corpus holds exactly three such words (a census over 1,147 blobs: every other
             // bit-47-clear repeating DP has bit 48 clear), and all three are the same idiom -
@@ -2306,8 +2306,8 @@ pub(crate) fn repeat_operands(word: u64) -> Option<Vec<RepeatOperand>> {
         // 0x15 IMAD32 (`decode_grp_imad32`). Every operand is a SEVEN-bit field - dest 27:21,
         // src0 20:14, src1 13:7, src2 6:0 - so every stride is 1.
         //
-        // >>> WHAT IS MEASURED HERE IS THE STEPS, NOT THE SLOT NUMBERS, AND THE CALLER REFUSES
-        // >>> EVERY STATE THAT COULD TELL THEM APART.
+        // WHAT IS MEASURED HERE IS THE STEPS, NOT THE SLOT NUMBERS, AND THE CALLER REFUSES
+        // EVERY STATE THAT COULD TELL THEM APART.
         //
         // A football title repeats one of these three times and then reads the three results
         // as POINTERS, which is what pins each operand's advance:
@@ -2333,11 +2333,11 @@ pub(crate) fn repeat_operands(word: u64) -> Option<Vec<RepeatOperand>> {
         // the numbering below cannot be read off this word, and why `unroll_repeats` blocks
         // this group whenever slots 1..3 disagree, where the choice would change the answer.
         //
-        // >>> UNDER THE TOP-DOWN BYTE ORDER the zero byte of that `[0, 1, 1, 1]` state is 7:0 -
-        // >>> the src2 byte - so the non-stepping base address sits on src2's own slot, and
-        // >>> the two stepping operands on theirs. The steps measured above are unchanged;
-        // >>> what the order settles is which byte each operand reads, so the state no longer
-        // >>> has to be uniform across the other three slots.
+        // UNDER THE TOP-DOWN BYTE ORDER the zero byte of that `[0, 1, 1, 1]` state is 7:0 -
+        // the src2 byte - so the non-stepping base address sits on src2's own slot, and
+        // the two stepping operands on theirs. The steps measured above are unchanged;
+        // what the order settles is which byte each operand reads, so the state no longer
+        // has to be uniform across the other three slots.
         0x15 if imad32_src1_is_inline_immediate(word) => {
             Some(vec![op(0, 1), op(1, 1), fixed(0), op(3, 1)])
         }
@@ -2419,7 +2419,7 @@ pub(super) fn decode_grp_flow(word: u64) -> Instr {
     } else if op2 == 0b100 && opcat == 0b10 {
         // LIMM: `dest = <32-bit immediate>`. See [`Op::Limm`] for the layout and the evidence.
         //
-        // >>> THE REFUSAL THIS REPLACES OUTLIVED THE CORPUS THAT WROTE IT. It said the corpus
+        // THE REFUSAL THIS REPLACES OUTLIVED THE CORPUS THAT WROTE IT. It said the corpus
         // "contains exactly TWO LIMM words, both from one program", and that the second REFUTES
         // both candidate destination readings - one overwriting "a live blend index". A
         // football title's corpus carries 29 LIMMs over six distinct words, and the "live blend
@@ -2849,7 +2849,7 @@ pub(super) fn decode_grp_mem_load(word: u64) -> Instr {
     // EXPANSION state - the per-iteration register/address stepping an SMLSI programs, which
     // this decoder already models as [`SmlsiSlot`] with a default of `Increment(1)`.
     //
-    // >>> WHY THE SET CASE IS ALLOWED FOR A SINGLE ELEMENT, and only for it. The census over
+    // WHY THE SET CASE IS ALLOWED FOR A SINGLE ELEMENT, and only for it. The census over
     // every captured corpus (`usse_memory_group_field_census`, 322 memory-access instructions
     // across six titles) splits perfectly complementarily:
     //
@@ -2952,7 +2952,7 @@ pub(super) fn decode_grp_mem_load(word: u64) -> Instr {
     // (32-bit here). A REGISTER-supplied offset is already in BYTES - the two are different
     // units and the spec's own address sum says so.
     //
-    // >>> THE REGISTER FORM IS WHAT AN INDEXED UNIFORM-BUFFER READ COMPILES TO, and it closes
+    // THE REGISTER FORM IS WHAT AN INDEXED UNIFORM-BUFFER READ COMPILES TO, and it closes
     // exactly. Three vertex programs of a shipped title read a float4 array out of a bound
     // uniform buffer like this:
     //
@@ -2971,7 +2971,7 @@ pub(super) fn decode_grp_mem_load(word: u64) -> Instr {
     // reason `src0` accepts only those: PRIMATTR and TEMP are where the integer pipeline leaves
     // a computed offset, and SECATTR is where the driver leaves a bound one.
     //
-    // >>> AND **OUTPUT** IS A FOURTH, BY THE SAME EVIDENCE THAT ADMITTED IT FOR `src0`. It was
+    // AND **OUTPUT** IS A FOURTH, BY THE SAME EVIDENCE THAT ADMITTED IT FOR `src0`. It was
     // refused here with "OUTPUT is where a program puts results, not addresses" - the identical
     // sentence the `src0` row above carries as a REFUTED reading, left standing on this row
     // only because the two were widened at different times. A football title's skinned vertex
@@ -3014,8 +3014,8 @@ pub(super) fn decode_grp_mem_load(word: u64) -> Instr {
             }
         }
     }
-    // >>> A `moe_expand` LOAD'S IMMEDIATE OFFSET IS BIASED BY ONE REGISTER, and reading it raw
-    // >>> is what made a shipped baseball title's whole 3D world render BLACK.
+    // A `moe_expand` LOAD'S IMMEDIATE OFFSET IS BIASED BY ONE REGISTER, and reading it raw
+    // is what made a shipped baseball title's whole 3D world render BLACK.
     //
     // The bit was allowed through for a single element on the argument that expansion has no
     // second iteration to step to, so it cannot change which address is read. The first half of

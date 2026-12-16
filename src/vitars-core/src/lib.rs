@@ -183,7 +183,7 @@ pub enum SvcOutcome {
     /// this as [`RunReport::Error`](crate::sched::RunReport::Error) with the message,
     /// which names the exact call - so the fix is "implement this NID", pinpointed.
     Fatal(String),
-    /// >>> THE CALL IS NOT FINISHED: IT NEEDS A GUEST FUNCTION RUN FIRST.
+    /// THE CALL IS NOT FINISHED: IT NEEDS A GUEST FUNCTION RUN FIRST.
     ///
     /// A system library on the Vita runs in the CALLER's thread and may call back into the
     /// title mid-call - `sceMp4OpenFile` given the title's own file-I/O functions reads the

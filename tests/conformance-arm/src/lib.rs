@@ -204,7 +204,7 @@ pub fn encode_base64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-// --- serde mirror of the on-disk toml ---
+// serde mirror of the on-disk toml
 
 #[derive(Deserialize)]
 struct Raw {

@@ -557,7 +557,7 @@ fn glyph_image(
         // successful result, not a failure.
         return 0;
     }
-    // >>> THE PEN IS THE BITMAP'S TOP-LEFT, NOT ITS BASELINE. MEASURED, not read from a
+    // THE PEN IS THE BITMAP'S TOP-LEFT, NOT ITS BASELINE. MEASURED, not read from a
     // header: a golf title rasterises its glyph cache through this call and then draws quads
     // sampling exactly `[pen_x, pen_x+width) x [pen_y, pen_y+height)` - 'S' at pen (2,2),
     // glyph 8x11, sampled u 2..10 v 2..13; 't' at pen (742,112), glyph 6x10, sampled
@@ -582,8 +582,8 @@ fn glyph_image(
         buf = format_args!("{buf_w}x{buf_h} pitch {bytes_per_line}"),
         "sceFontGetCharGlyphImage"
     );
-    // >>> A GLYPH THAT DOES NOT FIT THE DESTINATION IS TRUNCATED IN SILENCE, AND THAT SILENCE
-    // >>> LOOKS EXACTLY LIKE A RENDERING BUG FURTHER DOWNSTREAM.
+    // A GLYPH THAT DOES NOT FIT THE DESTINATION IS TRUNCATED IN SILENCE, AND THAT SILENCE
+    // LOOKS EXACTLY LIKE A RENDERING BUG FURTHER DOWNSTREAM.
     //
     // The row loop below drops any row outside the buffer, which is correct - the title owns
     // that buffer and we must not write past it. What is not correct is saying nothing: the

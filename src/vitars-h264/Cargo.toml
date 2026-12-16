@@ -33,7 +33,7 @@ workspace = true
 
 [dependencies]
 
-# --- Windows: Media Foundation -----------------------------------------------
+# Windows: Media Foundation
 # The H.264 decoder is an MFT (Media Foundation Transform) reached through COM.
 # Pinned to the same `windows` release the rest of the workspace already resolves
 # through wgpu, so this crate adds no second copy of the metadata crates.
@@ -53,7 +53,7 @@ features = [
     "Win32_Graphics_Dxgi_Common",
 ]
 
-# --- Linux: VA-API ------------------------------------------------------------
+# Linux: VA-API
 # libva is loaded at RUN time with dlopen(3), never linked: a binary that would
 # otherwise not start on a machine without libva installed instead reports "no
 # decoder" and lets the caller fall back. libc is here for dlopen/dlsym/open/close
@@ -61,7 +61,7 @@ features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
-# --- Android: MediaCodec ------------------------------------------------------
+# Android: MediaCodec
 # Reached through JNI from `src/backend/android.rs`; the JVM is registered
 # once by the Android host crate (`nativeInit`) via `set_java_vm`.
 [target.'cfg(target_os = "android")'.dependencies]

@@ -16,11 +16,11 @@ pub(super) struct ProgramRefs {
     /// Live shader-patcher programs and how many references each holds, for
     /// `sceGxmShaderPatcherGet{Vertex,Fragment}ProgramRefCount`.
     ///
-    /// >>> WHY A COUNT AND NOT A SET. On the console the patcher SHARES programs: two
-    /// >>> `CreateVertexProgram` calls with identical parameters hand back the same program
-    /// >>> with its reference count at two, and a title that releases once still has a live
-    /// >>> program. This patcher shares vertex programs the same way (see `share`), so a count
-    /// >>> is the only thing that can answer the getter truthfully.
+    /// WHY A COUNT AND NOT A SET. On the console the patcher SHARES programs: two
+    /// `CreateVertexProgram` calls with identical parameters hand back the same program
+    /// with its reference count at two, and a title that releases once still has a live
+    /// program. This patcher shares vertex programs the same way (see `share`), so a count
+    /// is the only thing that can answer the getter truthfully.
     refs: BTreeMap<u32, u32>,
     /// Live vertex programs by their CREATION PARAMETERS, so an identical `CreateVertexProgram`
     /// hands back the SAME program with one more reference, as the console's patcher does. See

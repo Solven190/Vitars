@@ -337,7 +337,7 @@ fn encode_row_copy(
     // A separate 32-byte block per copy: one shared block rewritten by `write_buffer` would hand
     // every copy in the frame the LAST copy's parameters.
     //
-    // >>> FROM THE POOL, because the block goes back there after the submit (the caller hands
+    // FROM THE POOL, because the block goes back there after the submit (the caller hands
     // it to `retired_buffers`). Created fresh every time, the pool only ever FILLED with them:
     // MEASURED in the desktop browser's GPU census on a shooter's level, 3,326 of these live
     // and climbing ~20 a second, each a real GPU allocation however small its 32 bytes.

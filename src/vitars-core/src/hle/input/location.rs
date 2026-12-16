@@ -46,9 +46,7 @@ use crate::host_calls::{GuestCtx, VitaState};
 use crate::hostcall;
 use crate::world::LocationPermission;
 
-// ---------------------------------------------------------------------------
 // Error and enum values, all from `psp2/location.h`.
-// ---------------------------------------------------------------------------
 
 /// The position could not be determined right now. A Vita indoors reports this; so does
 /// a provider that has been permitted but has not produced a first fix yet.
@@ -211,9 +209,7 @@ fn write_undetermined_location(ctx: &mut GuestCtx, addr: u32) {
     ctx.write_bytes(addr, &buf);
 }
 
-// ---------------------------------------------------------------------------
 // Entry points. Each is `do_<name>` (the logic) plus a `#[hostcall]` wrapper.
-// ---------------------------------------------------------------------------
 
 /// See [`open`].
 fn do_open(

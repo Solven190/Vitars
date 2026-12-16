@@ -59,7 +59,7 @@ impl GuestCalls {
             }
         };
         let frame = &mut frames[idx];
-        // >>> A RESULT GOES BACK ONLY TO THE CALL IT ANSWERS, NOT TO WHOEVER ASKS NEXT.
+        // A RESULT GOES BACK ONLY TO THE CALL IT ANSWERS, NOT TO WHOEVER ASKS NEXT.
         //
         // The replay is positional when the handler repeats itself exactly - but a handler may
         // NOT repeat itself: one that caches what an earlier pass read skips that read on the

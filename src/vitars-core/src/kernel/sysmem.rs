@@ -73,7 +73,7 @@ pub(super) fn alloc_mem_block(
 /// here: the guest writes into it like any other block, between `sceKernelOpenVMDomain` (make
 /// it writable) and `sceKernelCloseVMDomain` (make it executable again).
 ///
-/// >>> WHAT IS NOT SUPPORTED IS RUNNING WHAT IS WRITTEN THERE. The engine translates the
+/// WHAT IS NOT SUPPORTED IS RUNNING WHAT IS WRITTEN THERE. The engine translates the
 /// title's own image, and a branch into this block is a dispatch to an address outside the
 /// image, which ends the run by name. An interpreter that
 /// merely RESERVES the block at start-up and never fills it - LuaJIT with its JIT switched off
@@ -114,8 +114,8 @@ const SCE_KERNEL_ERROR_NO_MEMORY: i32 = 0x8002_0003u32 as i32;
 
 /// Which physical partition a `SceKernelMemBlockType` names.
 ///
-/// >>> A VITA HAS THREE, AND LUMPING THEM INTO ONE ARENA IS NOT A SIMPLIFICATION - IT IS A
-/// >>> WRONG ANSWER TO A QUESTION TITLES ASK OUT LOUD. A title sizes its pools by ALLOCATING
+/// A VITA HAS THREE, AND LUMPING THEM INTO ONE ARENA IS NOT A SIMPLIFICATION - IT IS A
+/// WRONG ANSWER TO A QUESTION TITLES ASK OUT LOUD. A title sizes its pools by ALLOCATING
 /// until it fails: MEASURED here, one probes CDRAM by asking for 128 MB, freeing it, then
 /// 192, 224, 240... Told (by a single flat arena) that 256 MB of CDRAM exists, it took a
 /// 255 MB video block, and the 56 MB MAIN-RAM pool it asked for next - which on hardware

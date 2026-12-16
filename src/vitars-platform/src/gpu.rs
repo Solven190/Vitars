@@ -67,9 +67,7 @@ pub struct DrawBatch {
 }
 
 
-// ---------------------------------------------------------------------------
 // General GXM renderer seam
-// ---------------------------------------------------------------------------
 //
 // [`CubeRenderer`] above is the fixed-function 3D-cube path (one shader, one
 // vertex layout, opaque depth-tested). A real 2D title needs more: per-draw
@@ -226,10 +224,10 @@ pub static LAST_WORKING_SET: std::sync::atomic::AtomicUsize = std::sync::atomic:
 /// liked - the previous value was fitted to one title's MENU and cost a race 83% re-decodes on
 /// the target device. See `gxm::GxpLive::views` for the full derivation.
 ///
-/// >>> AT FILE SCOPE ON PURPOSE. It used to live inside `mod gxm`, which is `#[cfg(feature =
+/// AT FILE SCOPE ON PURPOSE. It used to live inside `mod gxm`, which is `#[cfg(feature =
 /// "gpu")]`, so `texture_budget_pressure` - which is not - could not reach it and carried its own
-/// > > > `unwrap_or(256)` instead. That is how the two disagreed by 221 MiB while a comment said they
-/// > > > could not.
+/// `unwrap_or(256)` instead. That is how the two disagreed by 221 MiB while a comment said they
+/// could not.
 pub const GAME_RESIDENT_CEILING_MB: usize = 256 + 109 + 112;
 
 
@@ -249,7 +247,7 @@ pub fn tex_cache_budget_bytes() -> usize {
             * 1024
             * 1024
     });
-    // >>> AND SCALED TO THE DEVICE. The default above is the CONSOLE's resident ceiling, which
+    // AND SCALED TO THE DEVICE. The default above is the CONSOLE's resident ceiling, which
     // is the right number for what a title can ask for and says nothing about what the machine
     // running the emulator has. MEASURED on a 48,000-frame browser session: this cache alone held
     // **476 MB** against a one-frame working set of 106 MB, inside a renderer process at 1.53 GB.
@@ -275,7 +273,7 @@ pub fn texture_budget_pressure() -> bool {
     // Unknown (no frame finished yet) counts as PRESSURE: the first frames of a screen are
     // exactly when the working set is being built, and guessing "plenty of room" there would
     // skip the compression that stops the budget being blown in the first place.
-    // >>> THE SAME FUNCTION the uploader enforces, not a second copy of its arithmetic.
+    // THE SAME FUNCTION the uploader enforces, not a second copy of its arithmetic.
     //
     // This used to re-read the knob here with its own `unwrap_or(256)` while
     // `gxm::tex_cache_budget_bytes` defaulted to the console's 477 MiB ceiling - so the comment
@@ -428,8 +426,8 @@ pub struct GxmTexture {
     /// decoded the asset through the wrong layout", and those need opposite fixes.
     pub base_format: u32,
     pub swizzle: u32,
-    /// >>> WHETHER THE GUEST'S OWN BYTES AT [`Self::data_addr`] ARE ALL ZERO, as snapshotted at
-    /// >>> bind time.
+    /// WHETHER THE GUEST'S OWN BYTES AT [`Self::data_addr`] ARE ALL ZERO, as snapshotted at
+    /// bind time.
     ///
     /// This is the witness that tells a LIVE render target being sampled from a RECYCLED
     /// allocation, and it is the only one that does. A target's pixels live on the GPU, so its
@@ -751,7 +749,7 @@ pub struct GpuRawExpand {
     pub src_levels: Vec<SrcLevel>,
     /// The BLOCK codec the source levels are in, or `None` for an uncompressed source.
     ///
-    /// >>> THIS IS WHAT TAKES A PHONE'S BC DECODE OFF ITS CPU, AND IT COSTS NO QUALITY.
+    /// THIS IS WHAT TAKES A PHONE'S BC DECODE OFF ITS CPU, AND IT COSTS NO QUALITY.
     ///
     /// A GPU with no BC support has to expand every compressed guest texture to RGBA8, and
     /// `transcoded_source` deliberately declines to re-encode one that already fits the budget
@@ -980,7 +978,7 @@ impl RegionClip {
         match self.mode & 0xC000_0000 {
             Self::NONE => None,
             Self::ALL => Some((0, 0, 0, 0)),
-            // >>> A RECTANGLE THAT DOES NOT FIT THIS TARGET WAS NOT WRITTEN FOR IT.
+            // A RECTANGLE THAT DOES NOT FIT THIS TARGET WAS NOT WRITTEN FOR IT.
             //
             // The guest's region clip is CONTEXT state, not scene state, so a rectangle set for
             // one render target is still in the context when the next scene begins. One retail
@@ -994,7 +992,7 @@ impl RegionClip {
             // target, so it is not honoured. Clamping instead keeps the narrowing axis and the
             // broken frame with it; ignoring costs nothing where the clip was meant to cover
             // everything anyway, which is the only other way a rectangle overflows.
-            // >>> BUT A COORDINATE THAT NAMES NO SURFACE AT ALL IS NOT A FOREIGN RECTANGLE.
+            // BUT A COORDINATE THAT NAMES NO SURFACE AT ALL IS NOT A FOREIGN RECTANGLE.
             //
             // `sceGxmSetRegionClip` takes its four bounds as `unsigned int` and this engine
             // stores them as the guest passed them. A title that computes `xMax` from a
@@ -1574,7 +1572,7 @@ pub fn raw_window_fill_plan(
 pub type RawFillTarget = (u32, u32, u32, u32);
 
 
-/// >>> THE BYTES OF A WINDOW SPAN THE GPU FILL OVERWRITES, so nobody reads or uploads them first.
+/// THE BYTES OF A WINDOW SPAN THE GPU FILL OVERWRITES, so nobody reads or uploads them first.
 ///
 /// Every byte [`raw_window_fill_plan`] copies a target's texels over, for the guest span
 /// `[addr, addr + len)` and every target of `targets` (the ones the fill would copy from: a

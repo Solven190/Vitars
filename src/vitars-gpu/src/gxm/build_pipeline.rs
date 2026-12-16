@@ -51,7 +51,7 @@ pub(super) fn build_gxp_pipeline<P>(
     // pair nobody can reconstruct costs a play session per attempt. See `blob_evidence`.
     arm_fallback_blobs(key, gxp.vprog.clone(), gxp.fprog.clone());
     report_branches(key, gxp);
-    // >>> OUR OWN HALF OF THE TRANSLATION, TIMED SEPARATELY FROM THE DRIVER'S.
+    // OUR OWN HALF OF THE TRANSLATION, TIMED SEPARATELY FROM THE DRIVER'S.
     //
     // `create_shader_module` and `create_render_pipeline` are timed below, and between them
     // they are the whole in-frame shader cost a run reports - which invites reading that
@@ -67,15 +67,15 @@ pub(super) fn build_gxp_pipeline<P>(
     // A program that blends for itself in a MULTISAMPLED pass reads its own SAMPLE of the
     // destination - see `LinkOptions::dest_multisampled`.
     let dest_ms = samples > 1 && fragment_reads_dest(&gxp.fprog);
-    // >>> WHAT THE GUEST BOUND, HANDED TO THE LINK so it can decide which attributes are
-    // >>> INTEGER-fetched - see `VertexAttribute::int_fetch` and `integer_vertex_format`.
+    // WHAT THE GUEST BOUND, HANDED TO THE LINK so it can decide which attributes are
+    // INTEGER-fetched - see `VertexAttribute::int_fetch` and `integer_vertex_format`.
     //
     // Sorted by base lane so the list is a function of the layout and not of the order the
     // guest happened to declare it in: it is folded into the module cache key below, and a
     // key that changed with declaration order would compile the same module twice.
     let guest_attrs = gxp_guest_attr_spec(gxp);
-    // >>> THIS DRAW'S COLOUR MASK, READ BEFORE THE LINK BECAUSE THE LINK NEEDS IT - see
-    // >>> `LinkOptions::colour_output_masked_off`.
+    // THIS DRAW'S COLOUR MASK, READ BEFORE THE LINK BECAUSE THE LINK NEEDS IT - see
+    // `LinkOptions::colour_output_masked_off`.
     //
     // The same two guest facts the pipeline's `write_mask` is built from further down, and
     // deliberately the same expression: a draw whose fragment program the guest DISABLED
@@ -136,8 +136,8 @@ pub(super) fn build_gxp_pipeline<P>(
         Ok(l) => l,
         Err(e) => {
             crate::gpu_state::add_build_ms(&crate::gpu_state::PIPE_LINK_US, t_link.ms());
-            // >>> AND THE DRAW STATE THE LINK WAS GIVEN, because a refusal that a per-draw
-            // >>> option was supposed to LIFT has to say whether the option was set.
+            // AND THE DRAW STATE THE LINK WAS GIVEN, because a refusal that a per-draw
+            // option was supposed to LIFT has to say whether the option was set.
             //
             // `report_zero_color_mask` cannot answer this: it is computed far below, after
             // the link, and a refused pair returns HERE - so a run of a title whose pairs
@@ -174,7 +174,7 @@ pub(super) fn build_gxp_pipeline<P>(
     // attribute that cannot be bound natively takes the whole stream back to the repack -
     // one buffer has one stride, so this is all-or-nothing per pipeline.
     let mut native: Vec<wgpu::VertexAttribute> = Vec::with_capacity(wattrs.capacity());
-    // >>> TWO DIFFERENT QUESTIONS, TWO DIFFERENT REASONS, and they must not be pooled.
+    // TWO DIFFERENT QUESTIONS, TWO DIFFERENT REASONS, and they must not be pooled.
     //
     // `no_native` is why an ATTRIBUTE cannot keep the guest's component format and has to be
     // widened to f32 - the ~7x, and the thing worth fixing. `no_row` is why the guest's ROW
@@ -222,7 +222,7 @@ pub(super) fn build_gxp_pipeline<P>(
         // it an A/B instead of whatever the graphics API happens to do. The DEFAULT is 1.0,
         // not the API's `(0, 0, 0, 1)` - see `attr_fill`, which records the title that lost
         // its colour to the zero. `VITARS_GXP_ATTR_FILL=api` restores the old reading.
-        // >>> AND WHETHER THE MODULE READS ANY LANE ABOVE WHAT THE GUEST BOUND AT ALL.
+        // AND WHETHER THE MODULE READS ANY LANE ABOVE WHAT THE GUEST BOUND AT ALL.
         //
         // When the link was told the guest's component count it BAKES the surplus lanes as
         // constants (`VertexAttribute::guest_components`), so a row - ours or the guest's -
@@ -234,8 +234,8 @@ pub(super) fn build_gxp_pipeline<P>(
         // The LINKER's per-lane answer (see `attr_fill`), resolved here into plain floats.
         let surplus_fill: [f32; 4] = std::array::from_fn(|c| a.surplus_fill[c].value());
         if slots > comps {
-            // >>> THE GUEST'S ATTRIBUTE FORMAT, because it is the only variable left that
-            // >>> could make ONE rule right for two titles that need opposite fills.
+            // THE GUEST'S ATTRIBUTE FORMAT, because it is the only variable left that
+            // could make ONE rule right for two titles that need opposite fills.
             //
             // MEASURED both ways on this machine: a racer's cows are correct at a fill
             // of 1.0 and turn BRIGHT GREEN/CYAN under the API's `(0,0,0,1)`; a fighting title's effect
@@ -256,7 +256,7 @@ pub(super) fn build_gxp_pipeline<P>(
                 surplus_fill,
             );
         }
-        // >>> CAN THE HARDWARE DO THIS ATTRIBUTE'S CONVERSION INSTEAD OF THE CPU?
+        // CAN THE HARDWARE DO THIS ATTRIBUTE'S CONVERSION INSTEAD OF THE CPU?
         //
         // Two questions, and both have to be YES:
         //   * the FORMAT converts to `f32` the way `read_attr_component` does (and the
@@ -277,7 +277,7 @@ pub(super) fn build_gxp_pipeline<P>(
         // format of the attribute's slot in a row THIS code lays out, so it can always give
         // it a legal offset. Binding the guest's own row is a further, stricter question,
         // asked once below.
-        // >>> AN INTEGER-FETCHED ATTRIBUTE IS ALREADY DECIDED, AND IT IS NOT OPTIONAL.
+        // AN INTEGER-FETCHED ATTRIBUTE IS ALREADY DECIDED, AND IT IS NOT OPTIONAL.
         //
         // The MODULE declares `vec4<u32>`/`vec4<i32>` for it, so this layout must bind an
         // integer format or WebGPU refuses the pipeline. The two checks below - a lane the
@@ -343,8 +343,8 @@ pub(super) fn build_gxp_pipeline<P>(
             }
             },
         };
-        // >>> THE PACKED ROW KEEPS THE GUEST'S OWN COMPONENT FORMAT WHEREVER IT CAN, and
-        // >>> that is where the 7x goes.
+        // THE PACKED ROW KEEPS THE GUEST'S OWN COMPONENT FORMAT WHEREVER IT CAN, and
+        // that is where the 7x goes.
         //
         // The expansion this path was named for is not the COPY, it is the WIDTH: writing
         // every component as a 4-byte f32 turns an `F16x2` texcoord into 8 bytes and a
@@ -432,8 +432,8 @@ pub(super) fn build_gxp_pipeline<P>(
     let packed_stride = packed_offset.max(4);
     let packed_stride_native = native_packed_offset.max(4).min(packed_stride);
 
-    // >>> AND THE ROW ITSELF, which is a property of the STREAM rather than of any one
-    // >>> attribute, so it is asked once here.
+    // AND THE ROW ITSELF, which is a property of the STREAM rather than of any one
+    // attribute, so it is asked once here.
     //
     // `gxp.vertices` is already ONE interleaved row per vertex: `gather_into_scratch` tiles
     // the guest's bound streams into it with no gap and no overlap, rebasing each stream's
@@ -448,7 +448,7 @@ pub(super) fn build_gxp_pipeline<P>(
         && no_native.is_none()
         && native.len() == wattrs.len()
         && !wattrs.is_empty();
-    // >>> THREE OUTCOMES, AND THEY COST DIFFERENT THINGS - so the run says which it got.
+    // THREE OUTCOMES, AND THEY COST DIFFERENT THINGS - so the run says which it got.
     //
     //   * PASSTHROUGH: the guest's row is bound as it stands. No copy at all.
     //   * a packed row that is entirely NATIVE: one byte copy per attribute, a row about as
@@ -461,9 +461,9 @@ pub(super) fn build_gxp_pipeline<P>(
     // All at debug except the last, which is censused: an ordinary run's panel should not
     // fill with layouts that are working.
     let expanded = repack.iter().filter(|r| r.copy_bytes == 0).count();
-    // >>> COUNTED, ALWAYS, whatever the panels do with the lines below. See
-    // >>> `VertexPlanCensus` for the run in which the reports and the per-draw counter said
-    // >>> opposite things and neither could be checked.
+    // COUNTED, ALWAYS, whatever the panels do with the lines below. See
+    // `VertexPlanCensus` for the run in which the reports and the per-draw counter said
+    // opposite things and neither could be checked.
     if wattrs.is_empty() {
         note_vertex_plan("none", None);
     } else if expanded > 0 {
@@ -656,7 +656,7 @@ pub(super) fn build_gxp_pipeline<P>(
     // compile THAT instead of the translation - edit a dumped module to return an
     // intermediate register and replay the frame, to ask which term of a shader goes wrong
     // without a rebuild. Never a fix: an overridden module is not the guest's program.
-    // >>> PAIRS THAT SHARE A PROGRAM SHARE ONE COMPILED MODULE: the module cache is keyed on
+    // PAIRS THAT SHARE A PROGRAM SHARE ONE COMPILED MODULE: the module cache is keyed on
     // the programs, not the pair key, so an override written for ONE key is silently
     // ignored if a sibling pair (same programs, different blend state) compiled first -
     // MEASURED: a hair pair's override changed nothing until the same file was written
@@ -684,7 +684,7 @@ pub(super) fn build_gxp_pipeline<P>(
         },
         Err(_) => wgsl,
     };
-    // >>> THE JOIN BETWEEN A PAIR KEY AND ITS TWO BLOBS, once per pair.
+    // THE JOIN BETWEEN A PAIR KEY AND ITS TWO BLOBS, once per pair.
     //
     // A pair KEY is what every attribution instrument here names - `VITARS_GXP_KEYCOLOR`,
     // `_KEYS`, `_EXCLUDE`, the WGSL dump. A BLOB CONTENT HASH is what the offline corpus
@@ -697,7 +697,7 @@ pub(super) fn build_gxp_pipeline<P>(
         vitars_shader::container::Program::parse(&gxp.vprog).map(|p| p.hash).unwrap_or(0),
         vitars_shader::container::Program::parse(&gxp.fprog).map(|p| p.hash).unwrap_or(0),
     );
-    // >>> TIMED, because "the first frame of a race costs 2.5 seconds" is not actionable
+    // TIMED, because "the first frame of a race costs 2.5 seconds" is not actionable
     // until it says WHICH half. A WGSL compile and a pipeline create are different costs
     // with different fixes: the compile depends on the shader pair alone and is now done
     // when `sceGxmShaderPatcherCreateFragmentProgram` names the pair (see
@@ -721,7 +721,7 @@ pub(super) fn build_gxp_pipeline<P>(
                 // A per-sample destination read declares a multisampled texture and reads
                 // `sample_index`: a different module from the same blobs.
                 ^ if dest_ms { 0x7d7d_0000_0000_0010 } else { 0 }
-                // >>> AND THE COLOUR MASK, because a program linked under a discarded
+                // AND THE COLOUR MASK, because a program linked under a discarded
                 // colour output is a DIFFERENT MODULE from the same two blobs: the
                 // passthrough treatment that routes its varyings is off. Serving a
                 // masked-off draw's module to an unmasked draw of the same pair would
@@ -736,7 +736,7 @@ pub(super) fn build_gxp_pipeline<P>(
                 } else {
                     GxpLive::module_key(&gxp.fprog_patched_vprog, b"patched").rotate_left(17)
                 }
-                // >>> AND THE GUEST'S ATTRIBUTE FORMATS, because they decide a vertex
+                // AND THE GUEST'S ATTRIBUTE FORMATS, because they decide a vertex
                 // input's WGSL TYPE (`VertexAttribute::int_fetch`). Two guest layouts over
                 // one program pair are two different modules, and serving the second from
                 // the first's entry is a pipeline WebGPU refuses.
@@ -752,7 +752,7 @@ pub(super) fn build_gxp_pipeline<P>(
     let module = modules
         .entry(mkey)
         .or_insert_with(|| {
-            // >>> LABELLED WITH THE PAIR, because the DEVICE's own error message is the
+            // LABELLED WITH THE PAIR, because the DEVICE's own error message is the
             // only diagnosis available on a phone.
             //
             // A device that rejects a module reports it as `[Invalid ShaderModule
@@ -801,7 +801,7 @@ pub(super) fn build_gxp_pipeline<P>(
     // `min_binding_size` pinning the shader-visible extent to exactly the declared
     // window (header vec4 included).
     //
-    // >>> WINDOWS PAST 64 KiB BIND AS READ-ONLY STORAGE over the SAME arena - see
+    // WINDOWS PAST 64 KiB BIND AS READ-ONLY STORAGE over the SAME arena - see
     // `vitars_shader::module::mem_window_storage`, the one answer the shader's own
     // declaration was emitted from. Everything that fits keeps its uniform binding.
     let mem_windows = linked.vertex_bindings.mem_windows.clone();
@@ -1037,8 +1037,8 @@ pub(super) fn build_gxp_pipeline<P>(
     // computed. The two changes only work together: see `ZFix::Off`, now the default, which
     // passes the guest's clip z through untouched so the buffer holds the guest's own
     // window depth.
-    // >>> A BLEND THE SHADER PERFORMED ITSELF WINS OVER THE GUEST'S BLEND INFO, and the two
-    // >>> can never both be present.
+    // A BLEND THE SHADER PERFORMED ITSELF WINS OVER THE GUEST'S BLEND INFO, and the two
+    // can never both be present.
     //
     // GXM patches a blend into a fragment program from the `SceGxmBlendInfo` given at
     // creation; a program created with NONE can still blend, by reading its own output
@@ -1077,7 +1077,7 @@ pub(super) fn build_gxp_pipeline<P>(
     };
     let (mut blend, mut depth_write, mut depth_compare) =
         (guest_blend, gxp.depth_write, gxm_depth_func(gxp.depth_func));
-    // >>> A SINGLE-CHANNEL ALPHA TARGET stores the fragment's alpha, which the link splats
+    // A SINGLE-CHANNEL ALPHA TARGET stores the fragment's alpha, which the link splats
     // into every channel (`LinkOptions::alpha_to_red`), and the one channel the target has
     // is written by the guest's ALPHA equation and only if its ALPHA write bit is set - see
     // `alpha_single_color_format`.
@@ -1137,7 +1137,7 @@ pub(super) fn build_gxp_pipeline<P>(
     // Nothing moves for a triangle: the bias is only zeroed where the device rejects it.
     let has_faces = gxm_topology_has_faces(gxp.primitive);
     let depth_bias = if has_faces { gxp.depth_bias } else { (0, 0) };
-    // >>> THE DEPTH-ONLY FRAGMENT STAGE, for a draw whose colour is the destination.
+    // THE DEPTH-ONLY FRAGMENT STAGE, for a draw whose colour is the destination.
     //
     // The colour this draw would write is the colour already there, proven from its own
     // uniform bytes (`draw_colour_is_noop`), so the whole fragment stage is dead work - and

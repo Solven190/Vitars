@@ -360,8 +360,8 @@ pub struct LinkOptions {
     /// into the module cache key by any caller that varies it, because two guest layouts over
     /// one program pair are two different modules.
     pub guest_attrs: Vec<(u32, u8, u8)>,
-    /// >>> THE CALLER ASSERTS THAT THIS DRAW'S COLOUR OUTPUT CANNOT REACH A PIXEL: its guest
-    /// >>> colour MASK is zero, or the pass it is issued into has no colour attachment.
+    /// THE CALLER ASSERTS THAT THIS DRAW'S COLOUR OUTPUT CANNOT REACH A PIXEL: its guest
+    /// colour MASK is zero, or the pass it is issued into has no colour attachment.
     ///
     /// What it unlocks is the PASSTHROUGH treatment below (`is_passthrough`), which exists for
     /// a program that writes no colour register because its result is *whatever the PDS left in
@@ -475,7 +475,7 @@ pub(super) fn memo_store(v: &[u8], f: &[u8], opts: LinkOptions, r: Result<std::s
     LINK_MEMO_LEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// >>> A TRANSLATION IS A FUNCTION OF ITS INPUTS, SO IT IS DONE ONCE AND AHEAD WHEN IT CAN BE.
+/// A TRANSLATION IS A FUNCTION OF ITS INPUTS, SO IT IS DONE ONCE AND AHEAD WHEN IT CAN BE.
 ///
 /// [`link_programs_with`], memoised on EXACTLY its inputs - both blobs by content and the whole
 /// [`LinkOptions`] - so a hit is by construction the module a fresh link would produce.

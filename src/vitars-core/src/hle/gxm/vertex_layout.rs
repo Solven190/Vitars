@@ -7,7 +7,7 @@ pub(super) struct VertexProgramInfo {
     // path reads the streams only.
     #[allow(dead_code)]
     pub(super) attributes: Vec<crate::capture::VertexAttribute>,
-    /// >>> THE INTERLEAVED LAYOUT A DRAW ACTUALLY CAPTURES INTO, BUILT ONCE HERE.
+    /// THE INTERLEAVED LAYOUT A DRAW ACTUALLY CAPTURES INTO, BUILT ONCE HERE.
     ///
     /// `record_draw` interleaves every stream an attribute names into ONE packed buffer and
     /// rewrites the attributes onto it. What that rewrite produces - the packed row stride,
@@ -90,7 +90,7 @@ pub(super) struct VertexStreamInfo {
 /// ONE COPY the gather makes: `len` bytes from byte `src` of stream `stream`'s row into byte
 /// `dst` of the packed row.
 ///
-/// >>> WHY THE ROW IS DESCRIBED PER ATTRIBUTE AND NOT PER STREAM.
+/// WHY THE ROW IS DESCRIBED PER ATTRIBUTE AND NOT PER STREAM.
 ///
 /// The interleaved row is OURS - the gather tiles the guest's bound streams into it - and
 /// `VITARS_GXP_ALIGN_ROW` already 4-aligns each stream's COLUMN so the row can be bound
@@ -149,8 +149,8 @@ impl RowLayout {
 
     /// Merge every run of pieces that is contiguous on BOTH sides into one copy.
     ///
-    /// >>> THE PER-ATTRIBUTE ROW IS A RENDER WIN PAID FOR ON THE CAPTURE, AND THIS IS THE
-    /// >>> REFUND. MEASURED in the desktop browser on a baseball title's gameplay: describing
+    /// THE PER-ATTRIBUTE ROW IS A RENDER WIN PAID FOR ON THE CAPTURE, AND THIS IS THE
+    /// REFUND. MEASURED in the desktop browser on a baseball title's gameplay: describing
     /// the row per attribute took `render` from 4.40 to 3.50 ms a frame (the repack went to
     /// ZERO and the packed-geometry cache from 173 MB to none) and put 0.6 ms BACK on `cpu`,
     /// because a scatter that was one `copy_from_slice` per stream became one per attribute.
@@ -255,7 +255,7 @@ pub(super) struct TextureSlotWrites {
     pub(super) state_binds_clearing_unit0: u64,
     /// The last non-null direct bind: `(frame, unit, handle)`.
     pub(super) last_bind: Option<(u64, u32, u32)>,
-    /// >>> THE CONTEXT POINTER THE GUEST PASSED on the last direct bind.
+    /// THE CONTEXT POINTER THE GUEST PASSED on the last direct bind.
     ///
     /// The two writers of a texture slot do not agree on where the slot IS. The inlined copy
     /// form writes through `r0` - the pointer the guest handed the call - while the handler

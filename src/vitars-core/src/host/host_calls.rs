@@ -117,7 +117,7 @@ struct ThreadRec {
     signals: u32,
 }
 
-/// >>> EVERY GUEST STACK THE HOST HAS HANDED OUT, as `[lo, hi)` guest addresses: the main
+/// EVERY GUEST STACK THE HOST HAS HANDED OUT, as `[lo, hi)` guest addresses: the main
 /// thread's reserve, each thread's stack, each fiber's context, the two host callback stacks.
 ///
 /// Exists for one reader: SP-relative guest stores are not marked in the dirty map, so
@@ -178,7 +178,7 @@ pub const DEFAULT_THREAD_PRIORITY: i32 = 0xA0;
 /// starts this one before any guest code runs. Anything that has to name it uses
 /// this rather than a bare 0.
 ///
-/// >>> IT MUST NOT BE ZERO, AND THAT IS NOT A STYLE POINT. The kernel hands the guest
+/// IT MUST NOT BE ZERO, AND THAT IS NOT A STYLE POINT. The kernel hands the guest
 /// this id through `sceKernelGetThreadId`, and NO SceUID is ever zero on hardware:
 /// titles use 0 as "no thread owns this" in their own lock words, and the threadmgr API
 /// itself uses a zero `thid` argument to mean "the calling thread". A main thread whose
@@ -542,7 +542,7 @@ struct ProgramReflection {
     /// resource index). This is the length of the texture array the whole-array
     /// setter `sceGxmPrecomputed*StateSetAllTextures` is given.
     texture_unit_count: u32,
-    /// >>> WHICH texture units this program's samplers DECLARE, one bit per unit.
+    /// WHICH texture units this program's samplers DECLARE, one bit per unit.
     ///
     /// GXM's context block carries 16 fragment texture slots and a title leaves whatever it
     /// last bound in the ones the current program does not read. Those slots are state no
@@ -790,7 +790,7 @@ impl IdleKind {
 }
 
 pub struct VitaState {
-    /// >>> A SMALL RENDER TARGET IS COMPLETED AT ITS OWN `sceGxmEndScene`, not at frame end.
+    /// A SMALL RENDER TARGET IS COMPLETED AT ITS OWN `sceGxmEndScene`, not at frame end.
     ///
     /// Every scene completes synchronously at `sceGxmEndScene` as far as the guest can tell
     /// (notifications signal there, `sceGxmFinish` has nothing to wait for), but its PIXELS
@@ -914,7 +914,7 @@ pub struct VitaState {
     /// Whether a draw whose fragment program DECLARES samplers but whose binding list came
     /// out empty has already been reported. See [`Self::report_draw_without_bound_textures`].
     reported_draw_without_textures: bool,
-    /// >>> WHO HAS WRITTEN THE CONTEXT'S TEXTURE SLOTS, counted for the failure report above.
+    /// WHO HAS WRITTEN THE CONTEXT'S TEXTURE SLOTS, counted for the failure report above.
     ///
     /// Only ever PRINTED by [`Self::report_draw_without_bound_textures`], which fires once per
     /// run on a draw that reaches the renderer with no texture. The counters exist because
@@ -1286,7 +1286,7 @@ pub struct VitaState {
     /// Frame boundaries owed to [`Self::texture_snapshots`] because it was held when the flip
     /// came - applied by the next `snaps!`.
     ///
-    /// >>> A FLIP MUST NOT WAIT FOR THE RESOLVER. The async flip resolve reads the frame's
+    /// A FLIP MUST NOT WAIT FOR THE RESOLVER. The async flip resolve reads the frame's
     /// geometry on its own worker WITH this cache locked, starting the moment the flip queues
     /// it; the flip then reached `on_frame_boundary` - holding the SMP state lock AND the host
     /// lock - and blocked on this mutex for the whole resolve. MEASURED on the phone at a baseball title's
@@ -1537,7 +1537,7 @@ fn report_patched_against_other_vertex(fheader: u32, vheader: u32, patched: u32)
     );
 }
 
-/// >>> TIMED WAITS THAT EXPIRED, with what produced the guest time they waited through.
+/// TIMED WAITS THAT EXPIRED, with what produced the guest time they waited through.
 ///
 /// A timeout the console would never reach is a timeout this engine's CLOCK reached: the guest
 /// time between the wait and its deadline came from somewhere - threads running (quanta), the

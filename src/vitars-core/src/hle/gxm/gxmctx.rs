@@ -511,7 +511,7 @@ pub fn texture_binding_addr(ctx: &GuestCtx, context: u32, unit: u32) -> u32 {
 pub fn texture_bindings(ctx: &GuestCtx, context: u32, out: &mut Vec<(u32, TexBinding)>) {
     out.clear();
     const SPAN: usize = MAX_TEXTURE_UNITS * TEXTURE_STRIDE as usize;
-    // >>> THE FALLBACK USED TO BE PER-UNIT, AND IT IS THE BROWSER THAT TAKES IT.
+    // THE FALLBACK USED TO BE PER-UNIT, AND IT IS THE BROWSER THAT TAKES IT.
     //
     // `borrow` hands back a slice into guest memory, and only NATIVE can: the browser's guest
     // memory is a SharedArrayBuffer that is not this module's own linear memory, so no `&[u8]`
@@ -1141,7 +1141,7 @@ mod tests {
         f(&mut ctx)
     }
 
-    /// >>> THE TWO `texture_bindings` PATHS AGREE, WHICH NO ENGINE CAN CHECK ON ITS OWN.
+    /// THE TWO `texture_bindings` PATHS AGREE, WHICH NO ENGINE CAN CHECK ON ITS OWN.
     ///
     /// It reads the sampler block by BORROWING a slice where the backing lends one and by
     /// COPYING it where it does not - and which path a run takes is a property of the
@@ -1239,7 +1239,7 @@ mod tests {
             borrowed, copied,
             "the borrowing and copying readers disagree"
         );
-        // >>> AND THE COPY IS ONE READ, WHICH IS THE PROPERTY THAT ACTUALLY REGRESSED.
+        // AND THE COPY IS ONE READ, WHICH IS THE PROPERTY THAT ACTUALLY REGRESSED.
         //
         // The equality above would have passed the whole time this was slow: the per-unit
         // path was CORRECT, it just made ~96 virtual calls per draw instead of one. A test
@@ -1252,7 +1252,7 @@ mod tests {
         );
     }
 
-    /// >>> `load` AND `streams` AGREE ACROSS THE BORROW/COPY SPLIT TOO.
+    /// `load` AND `streams` AGREE ACROSS THE BORROW/COPY SPLIT TOO.
     ///
     /// Same argument as `both_sampler_block_readers_return_the_same_bindings`, and it is
     /// MORE load-bearing here: `load` produces the `RenderState` recorded into every draw,

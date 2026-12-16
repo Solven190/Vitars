@@ -240,8 +240,8 @@ fn the_f16_boundary_in_the_shader_compiler() {
     }
 }
 
-/// >>> ALL THREE f16 ROUNDING ARMS HAVE TO BE REAL WGSL, INCLUDING THE ONE THIS MACHINE DOES
-/// >>> NOT TAKE.
+/// ALL THREE f16 ROUNDING ARMS HAVE TO BE REAL WGSL, INCLUDING THE ONE THIS MACHINE DOES
+/// NOT TAKE.
 ///
 /// The arm a run uses is chosen from the DEVICE's features, so on any one machine two of the
 /// three are never assembled - and a module that does not parse is not a wrong number, it is a

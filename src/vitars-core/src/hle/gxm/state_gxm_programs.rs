@@ -39,7 +39,7 @@ impl VitaState {
         streams: Vec<(u32, bool)>,
         program_header: u32,
     ) {
-        // >>> THE DECLARED STRIDE IS RIGHT. A 48-BYTE READING WAS TRIED AND IS WORSE.
+        // THE DECLARED STRIDE IS RIGHT. A 48-BYTE READING WAS TRIED AND IS WORSE.
         //
         // One title's particle draw declares `strides=[4, 52]` while the first few hundred
         // bytes of the buffer it binds read as 48-BYTE records - four corners of a textured
@@ -85,7 +85,7 @@ impl VitaState {
                 .max()
                 .unwrap_or(0)
         };
-        // >>> ONLY A STRIDE-0 STREAM TAKES ITS COLUMN FROM ITS ATTRIBUTES.
+        // ONLY A STRIDE-0 STREAM TAKES ITS COLUMN FROM ITS ATTRIBUTES.
         //
         // This was `max(stride, extent)` for every stream, and the extent can EXCEED a real
         // stride: an `UNTYPED x2` attribute fetches eight bytes whatever the program reads of
@@ -116,7 +116,7 @@ impl VitaState {
                 ..*s
             })
             .collect();
-        // >>> EVERY STREAM'S COLUMN STARTS ON A FOUR-BYTE BOUNDARY, AND THE ROW ENDS ON ONE.
+        // EVERY STREAM'S COLUMN STARTS ON A FOUR-BYTE BOUNDARY, AND THE ROW ENDS ON ONE.
         //
         // The bases were the running sum of the columns, which is the tightest row possible and
         // the wrong one. WebGPU will not accept a vertex attribute whose offset is not a
@@ -137,14 +137,14 @@ impl VitaState {
         // whatever its offsets are.
         //
         // `VITARS_GXP_ALIGN_ROW=0` is the negative control - the tight row this replaces.
-        // >>> ONLY WHERE THERE IS ACTUALLY A ROW OF OURS TO ALIGN.
+        // ONLY WHERE THERE IS ACTUALLY A ROW OF OURS TO ALIGN.
         //
         // A draw with ONE per-vertex stream never gathers: `read_draw_vertices` binds the
         // guest's own buffer and steps it by this very `packed_stride`, so a value that is not
         // the stream's own stride would read every vertex from the wrong place. That row is the
         // GUEST's and its offsets are the guest's; only an interleaved row is ours to lay out.
         //
-        // >>> AND THE COLUMN IS STILL NOT ENOUGH, WHICH IS WHAT `ScatterPiece` IS FOR.
+        // AND THE COLUMN IS STILL NOT ENOUGH, WHICH IS WHAT `ScatterPiece` IS FOR.
         //
         // An aligned column does not align the attributes INSIDE it: a stream carrying `U8x3`
         // at 0 and anything at 3 puts its second attribute at 3 modulo 4 whatever base the
@@ -211,7 +211,7 @@ impl VitaState {
                     // three the guest has, and that read has to land inside the row.
                     let slot = len.next_multiple_of(4).max(4);
                     moved[k] = packed_stride;
-                    // >>> THE COPY FILLS THE WHOLE SLOT WHEN THE GUEST'S ROW HAS THE BYTES.
+                    // THE COPY FILLS THE WHOLE SLOT WHEN THE GUEST'S ROW HAS THE BYTES.
                     //
                     // A 3-byte attribute in a 4-byte slot leaves a pad, and a pad is not free:
                     // nothing FETCHES it, but every cache downstream hashes the row, so it has
@@ -255,8 +255,8 @@ impl VitaState {
             }
         }
         let layout = RowLayout::merged(pieces);
-        // >>> AN ATTRIBUTE WHOSE STREAM HAS NO STRIDE CANNOT BE FETCHED, AND THE FAILURE IS
-        // >>> SILENT AND CATASTROPHIC.
+        // AN ATTRIBUTE WHOSE STREAM HAS NO STRIDE CANNOT BE FETCHED, AND THE FAILURE IS
+        // SILENT AND CATASTROPHIC.
         //
         // `used_streams` fills a stream the create call did not describe with
         // `VertexStreamInfo::default()` - stride 0. The rebasing above still gives that
@@ -316,7 +316,7 @@ impl VitaState {
             })
             .collect();
         let single_stream = matches!(&*used_streams, [s] if !s.per_instance);
-        // >>> A RECYCLED HANDLE THAT CHANGES A PROGRAM'S LAYOUT IS A SILENT MESH CORRUPTION.
+        // A RECYCLED HANDLE THAT CHANGES A PROGRAM'S LAYOUT IS A SILENT MESH CORRUPTION.
         //
         // The handle is a `galloc` block, and `galloc` REUSES a freed block before it moves the
         // bump cursor. So a title that releases a vertex program and creates another can be
@@ -440,7 +440,7 @@ impl VitaState {
         self.color_surfaces.set(addr, surface);
     }
 
-    // --- scene assembly (used by the gxm handlers) ---
+    // scene assembly (used by the gxm handlers)
 
     pub fn begin_scene(
         &mut self,
@@ -485,14 +485,14 @@ impl VitaState {
         self.clear_sa_bank(ctx);
     }
 
-    // --- The sticky GXM context state ---------------------------------------
+    // The sticky GXM context state
     //
     // It lives in the guest's context block, not here - see [`crate::vita::gxmctx`] for
     // why. These are the read side: every one resolves through `self.gxm_context`, so
     // there is exactly one home for each fact and no host copy to fall out of step with
     // an inlined setter that never reaches the host at all.
 
-    // --- Deferred contexts and command lists -----------------------------------
+    // Deferred contexts and command lists
     //
     // A deferred context records draws into a command list that an immediate context later
     // splices into its own scene. Its sticky state lives in its own block, exactly like the

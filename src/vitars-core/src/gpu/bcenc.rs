@@ -397,7 +397,7 @@ pub fn encode_bc3_blocks(w: u32, h: u32, rgba: &[u8], first: u32, count: u32) ->
 mod tests {
     use super::*;
 
-    /// >>> THE RESUMABLE ENCODE PRODUCES THE ONE-SHOT ENCODE'S BYTES, IN EVERY CHUNKING.
+    /// THE RESUMABLE ENCODE PRODUCES THE ONE-SHOT ENCODE'S BYTES, IN EVERY CHUNKING.
     ///
     /// This is the whole picture argument for `PartialEncode`: an encode that stops on a block
     /// boundary and continues next frame changes WHEN a texture arrives compressed and nothing
@@ -545,9 +545,7 @@ mod tests {
             .unwrap_or(0)
     }
 
-    // ---------------------------------------------------------------------------------
     // Bit-layout conformance: what the encoder EMITS, independent of how good it looks.
-    // ---------------------------------------------------------------------------------
 
     /// The output is exactly one block per 4x4, at the format's block size, with partial
     /// trailing blocks counted. A short buffer is not a quality problem, it is a texture upload
@@ -657,9 +655,7 @@ mod tests {
         }
     }
 
-    // ---------------------------------------------------------------------------------
     // Reproduction conformance: cases where the format can be EXACT, and must be.
-    // ---------------------------------------------------------------------------------
 
     /// Every colour that survives 565 quantisation must round-trip EXACTLY as a flat block.
     ///
@@ -803,10 +799,8 @@ mod tests {
         }
     }
 
-    // ---------------------------------------------------------------------------------
     // Quality conformance: MEASURED bounds, so a regression fails here and not on a
     // screenshot three sessions later.
-    // ---------------------------------------------------------------------------------
 
     /// The principal-axis endpoint search must never be WORSE than the bounding box it
     /// replaced, on any block.
@@ -1009,9 +1003,7 @@ mod tests {
         );
     }
 
-    // ---------------------------------------------------------------------------------
     // Edge geometry: sizes that are not whole blocks.
-    // ---------------------------------------------------------------------------------
 
     /// A texture whose size is not a multiple of four still encodes every texel it HAS, and the
     /// padding never bleeds into them.

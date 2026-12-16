@@ -184,7 +184,7 @@ pub fn device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     let have = adapter.limits();
     let mut limits = wgpu::Limits::downlevel_defaults().using_resolution(have.clone());
     limits.max_buffer_size = limits.max_buffer_size.max(have.max_buffer_size);
-    // >>> THE UNIFORM BINDING CEILING IS WEBGPU'S 64 KiB, NOT THE DOWNLEVEL 16 KiB. The
+    // THE UNIFORM BINDING CEILING IS WEBGPU'S 64 KiB, NOT THE DOWNLEVEL 16 KiB. The
     // recompiler admits a guest-memory window binding up to
     // `vitars_shader::module::MEM_WINDOW_BINDING_MAX` (WebGPU's guaranteed
     // `maxUniformBufferBindingSize`), and `downlevel_defaults()` caps a binding at 16 KiB - so
@@ -245,7 +245,7 @@ pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     // that adapter can take them with no re-encode at all, while ETC2 always costs a lossy
     // transcode. An adapter that offers neither keeps the RGBA8 decode.
     let mut have = adapter.features();
-    // >>> `VITARS_NO_BC=1` MAKES A DESKTOP BEHAVE LIKE THE TARGET DEVICE.
+    // `VITARS_NO_BC=1` MAKES A DESKTOP BEHAVE LIKE THE TARGET DEVICE.
     //
     // The phone's adapter exposes `etc2, astc` and no BC, so it takes the transcode path for
     // EVERY compressed texture - which is where the GPU encoder, the ETC2 target and the whole
@@ -269,12 +269,12 @@ pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     }
     let mut want =
         have & (wgpu::Features::TEXTURE_COMPRESSION_BC | wgpu::Features::TEXTURE_COMPRESSION_ETC2);
-    // >>> GPU TIMESTAMPS, WHERE THE ADAPTER OFFERS THEM. The work-done latency the browser
+    // GPU TIMESTAMPS, WHERE THE ADAPTER OFFERS THEM. The work-done latency the browser
     // measures cannot separate GPU execution from the event loop's dispatch of its callback
     // ([`GpuTimestamps`] is the instrument that can), and a device that reads 44 ms of
     // latency against a 27 ms period has no other way to say whether its GPU is the bottleneck.
     // A pair of timestamps per render pass costs the GPU nothing it can measure.
-    // >>> DUAL-SOURCE BLENDING, WHERE THE ADAPTER OFFERS IT. A fragment program that blends
+    // DUAL-SOURCE BLENDING, WHERE THE ADAPTER OFFERS IT. A fragment program that blends
     // for itself in ALU and is LINEAR in the destination (`out = dst*F + G`, F and G per-pixel)
     // is lowered to a two-output shader and a `src0 + dst*src1` pipeline blend instead of a
     // render-pass split with an attachment copy. MEASURED on a baseball title: 130 splits and
@@ -289,8 +289,8 @@ pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
              blends itself over the destination costs a render-pass split here."
         );
     }
-    // >>> `shader-f16`, BECAUSE EVERY HALF-PRECISION STORE THE RECOMPILER EMITS HAS TO ROUND
-    // >>> TO NEAREST EVEN AND THE CHEAP WAY TO DO THAT IS THE LANGUAGE'S OWN CONVERSION.
+    // `shader-f16`, BECAUSE EVERY HALF-PRECISION STORE THE RECOMPILER EMITS HAS TO ROUND
+    // TO NEAREST EVEN AND THE CHEAP WAY TO DO THAT IS THE LANGUAGE'S OWN CONVERSION.
     //
     // A USSE 16-bit register is emulated as a `u32` holding two halves, and the narrowing used
     // to be `pack2x16float` - whose rounding mode WGSL leaves to the implementation, and which
@@ -321,7 +321,7 @@ pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
              measured on this run - only the work-done latency, which includes the event loop."
         );
     }
-    // >>> `depth-clip-control`, BECAUSE POWERVR CLAMPS DEPTH WHERE WEBGPU CLIPS IT.
+    // `depth-clip-control`, BECAUSE POWERVR CLAMPS DEPTH WHERE WEBGPU CLIPS IT.
     //
     // A primitive that runs past the near or far plane is drawn AT that plane on the guest's
     // hardware, not thrown away. Without this feature the clip fixup has to imitate that in the
@@ -348,7 +348,7 @@ pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
              is only the geometry outside the guest's clip volume."
         );
     }
-    // >>> DEPTH IS CLIPPED AT THE NEAR PLANE, NOT CLAMPED. `unclipped_depth` (the
+    // DEPTH IS CLIPPED AT THE NEAR PLANE, NOT CLAMPED. `unclipped_depth` (the
     // `depth-clip-control` feature) turns off the near AND far z clip planes together and
     // clamps instead, which was taken on for the FAR plane - PowerVR really does draw
     // far geometry at the plane rather than losing it. The near plane is a different story,
@@ -394,7 +394,7 @@ pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     } else {
         BlockFamily::None
     });
-    // >>> PUBLISHED AS A WARNING, ON EVERY ENGINE, BECAUSE IT DECIDES A WHOLE PIECE OF WORK.
+    // PUBLISHED AS A WARNING, ON EVERY ENGINE, BECAUSE IT DECIDES A WHOLE PIECE OF WORK.
     //
     // Which block formats an adapter takes is the single fact that says whether the compressed
     // upload is available at all, and getting it off a device has failed TWICE for different
@@ -483,7 +483,7 @@ pub fn stencil_disabled() -> bool {
 /// The depth(-stencil) format of every depth attachment this renderer, and any host handing it
 /// one, creates.
 ///
-/// >>> IT CARRIES STENCIL, because titles draw with it. A football title builds its whole HUD
+/// IT CARRIES STENCIL, because titles draw with it. A football title builds its whole HUD
 /// out of stencil masks: `NEVER` quads whose fail op REPLACEs a bit into the stencil, then
 /// dozens of `EQUAL ref=1` draws that may only paint inside the cut-out. With no stencil every
 /// one of those painted its full quad - the white team-name boxes over the scoreboard, the white
@@ -548,7 +548,7 @@ pub(crate) fn tex_retain_budget_bytes() -> usize {
 }
 
 
-/// >>> A TEXTURE IS KEPT WHILE THE GUEST STILL HOLDS ITS BYTES - THE VITA HAS NO TEXTURE CACHE.
+/// A TEXTURE IS KEPT WHILE THE GUEST STILL HOLDS ITS BYTES - THE VITA HAS NO TEXTURE CACHE.
 ///
 /// The console's GPU samples straight out of guest memory, so a texture is "resident" for
 /// exactly as long as the title keeps those bytes in place, and the title's own memory is what
@@ -857,7 +857,7 @@ pub(crate) fn gxm_staging_on() -> bool {
 /// frames rather than rebuilt). A frame that opens two hundred passes takes a slot per ordinal
 /// and the ring multiplies that, which is the reason not to raise the default on a guess.
 ///
-/// >>> LAZY ZERO-INITIALISATION IS REFUTED AS THE CAUSE OF THE BLOCKING WRITE, and the arm that
+/// LAZY ZERO-INITIALISATION IS REFUTED AS THE CAUSE OF THE BLOCKING WRITE, and the arm that
 /// tested it is gone rather than left behind as a knob that does nothing.
 ///
 /// The theory was good: WebGPU guarantees a new buffer reads as zero, implementations defer that
@@ -898,8 +898,8 @@ pub(crate) fn dest_split_ab() -> Option<u32> {
 pub(crate) static DEST_AB_FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 
-/// >>> A TEXTURE'S ETC2 ENCODE IS SPREAD OVER LATER FRAMES, AND THE FRAME THAT BINDS IT DRAWS
-/// >>> THE EXACT DECODE MEANWHILE - see `texenc::Transcoder::run_deferred`.
+/// A TEXTURE'S ETC2 ENCODE IS SPREAD OVER LATER FRAMES, AND THE FRAME THAT BINDS IT DRAWS
+/// THE EXACT DECODE MEANWHILE - see `texenc::Transcoder::run_deferred`.
 ///
 /// MEASURED on the phone (a fighting title, runner jobs 078/085): screens that bind dozens of new textures
 /// spent 240-955 ms of GPU in ONE frame encoding them, freezing the display for up to 1.4 s.
@@ -1129,7 +1129,7 @@ pub(crate) fn gxp_cull() -> bool {
 /// Whether the shader pairs the guest's patcher names are TRANSLATED ahead of the draws that bind
 /// them - see [`crate::gxm::GxmRenderer::precompile_pairs`]. OFF; `VITARS_GXP_PRECOMPILE=1` arms it.
 ///
-/// >>> OFF BECAUSE OF WHAT THE PATCHER NAMES, NOT BECAUSE OF THE KEY. MEASURED on the phone
+/// OFF BECAUSE OF WHAT THE PATCHER NAMES, NOT BECAUSE OF THE KEY. MEASURED on the phone
 /// (a football title, job 105): the patcher named 4,096 pairs (the list cap), the walk translated them in
 /// 8,072 ms of render-worker time, and 43 draws used one - 1% of the work, spread as up to 6 ms
 /// of every frame across the loads and the coin toss. The translation speedups and the draw-time
@@ -1151,8 +1151,8 @@ pub(crate) fn gxp_precompile() -> bool {
 }
 
 
-/// >>> PIPELINES ARE STARTED ASYNC, AHEAD OF THE FRAME THAT DRAWS THEM - see
-/// >>> `GxmRenderer::warm_pipelines`. `VITARS_ASYNC_PIPELINES=0` is the arm back.
+/// PIPELINES ARE STARTED ASYNC, AHEAD OF THE FRAME THAT DRAWS THEM - see
+/// `GxmRenderer::warm_pipelines`. `VITARS_ASYNC_PIPELINES=0` is the arm back.
 ///
 /// MEASURED on the user's phone (runner job kind `pipeline-compile`, 100 real corpus pairs): a
 /// synchronous `createRenderPipeline` compiles on Chrome's GPU MAIN thread - the compositor - so
@@ -1401,8 +1401,8 @@ pub fn texture_working_set_bytes() -> usize {
 /// The texture-cache budget actually in force, in bytes - what the panel should print beside the
 /// working set.
 ///
-/// >>> BECAUSE "scaled x1.00" IS NOT THE SAME STATEMENT AS "THE BUDGET IS 477 MB", AND THE
-/// >>> DIFFERENCE IS THE WHOLE POINT ON A PHONE.
+/// BECAUSE "scaled x1.00" IS NOT THE SAME STATEMENT AS "THE BUDGET IS 477 MB", AND THE
+/// DIFFERENCE IS THE WHOLE POINT ON A PHONE.
 ///
 /// The default is the CONSOLE's resident ceiling (`GAME_RESIDENT_CEILING_MB`), scaled by
 /// `navigator.deviceMemory`. MEASURED on the user's device: it reports **8 GB**, which is the
@@ -1675,7 +1675,7 @@ pub(crate) fn subrect_held_sampling() -> bool {
 /// Whether an INTERIOR window of a render target held from an earlier frame is sampled from that
 /// target (`VITARS_RTT_SUBRECT_HELD_INTERIOR=1`), rather than left to the guest's bytes.
 ///
-/// >>> OFF BY DEFAULT, AND WHY. It is the same memory rule as the base-address window
+/// OFF BY DEFAULT, AND WHY. It is the same memory rule as the base-address window
 /// [`subrect_held_sampling`] turns on, but the only reads it reaches today (MEASURED: a shooter
 /// whose first pass samples three windows of the previous frame's post-process atlas into a
 /// temporal history strip) feed a chain that is not yet right live - with them on the first-person
@@ -1910,7 +1910,7 @@ pub fn arena_repeat_probe() -> bool {
 /// `VITARS_ARENA_UPLOAD_PROBE=1` - time the SAME bytes through the other upload path, a
 /// handful of times, and say which is cheaper on THIS engine.
 ///
-/// >>> THE QUESTION IT ANSWERS, WHICH NOTHING ELSE CAN. A V8 worker profile of a baseball
+/// THE QUESTION IT ANSWERS, WHICH NOTHING ELSE CAN. A V8 worker profile of a baseball
 /// title's live gameplay puts `queue.writeBuffer` at **8.2% of the busy worker thread**, 2,735
 /// of its 2,780 samples under `ensure_gxp_arena`, for 1.76 MB a frame in ten calls - about
 /// 1.3 GB/s, which is an order of magnitude under a memcpy. The bytes themselves are not

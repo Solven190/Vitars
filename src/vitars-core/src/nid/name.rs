@@ -1789,7 +1789,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::NEAR_UTIL_UNKNOWN_CA742B97 => "SceNearUtil_CA742B97",
         sv::NEAR_UTIL_UNKNOWN_E608000B => "SceNearUtil_E608000B",
 
-        // --- kernel core -----------------------------------------------------
+        // kernel core
         s::SET_GPO => "sceKernelSetGPO",
         s::DEBUG_LED_INVOKE_HANDLE0 => "sceDebugLedInvokeHandle0",
         s::DEBUG_LED_INVOKE_HANDLE1 => "sceDebugLedInvokeHandle1",
@@ -1874,7 +1874,7 @@ pub fn name(func_nid: u32) -> &'static str {
         razor::GPU_CAPTURE_SET_TRIGGER_NEXT_FRAME => "sceRazorGpuCaptureSetTriggerNextFrame",
         razor::GPU_CAPTURE_ENABLE_SALVAGE => "sceRazorGpuCaptureEnableSalvage",
 
-        // --- SceFios2Kernel ---------------------------------------------------
+        // SceFios2Kernel
         fios2::OVERLAY_ADD => "_sceFiosKernelOverlayAdd",
         fios2::OVERLAY_ADD_FOR_PROCESS => "_sceFiosKernelOverlayAddForProcess",
         fios2::OVERLAY_MODIFY => "_sceFiosKernelOverlayModify",
@@ -1908,7 +1908,7 @@ pub fn name(func_nid: u32) -> &'static str {
         fios2::OVERLAY_THREAD_IS_DISABLED_02 => "sceFiosKernelOverlayThreadIsDisabled02",
         fios2::OVERLAY_THREAD_SET_DISABLED_02 => "sceFiosKernelOverlayThreadSetDisabled02",
 
-        // --- the imports a baseball title brought in --------------------------
+        // the imports a baseball title brought in
         // One title's link-time inventory named fifty NIDs with no handler; these are
         // them, grouped as they arrived. Nothing here is title-specific - each is a
         // published entry point of a library this engine already models.

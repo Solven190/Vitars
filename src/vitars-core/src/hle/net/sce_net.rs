@@ -841,7 +841,7 @@ pub(super) fn show_route(st: &mut VitaState) -> i32 {
     0
 }
 
-// --- Byte order and address conversion: pure, and exactly right ---------------
+// Byte order and address conversion: pure, and exactly right
 
 /// unsigned int sceNetHtonl(unsigned int n) / sceNetNtohl(unsigned int n)
 #[hostcall]
@@ -947,7 +947,7 @@ fn parse_ipv4(text: &str) -> Option<u32> {
     Some(u32::from_le_bytes(bytes))
 }
 
-// --- Name resolution ----------------------------------------------------------
+// Name resolution
 
 /// int sceNetResolverCreate(const char *name, void *param, int flags)
 ///
@@ -1158,7 +1158,7 @@ pub(super) fn resolver_get_error(
     }
 }
 
-// --- epoll --------------------------------------------------------------------
+// epoll
 
 /// int sceNetEpollCreate(const char *name, int flags)
 #[hostcall]
@@ -1284,12 +1284,12 @@ pub(super) fn epoll_abort(st: &mut VitaState, eid: i32, flags: i32) -> i32 {
     }
 }
 
-// --- SceNetAdhocMatching -----------------------------------------------------------
+// SceNetAdhocMatching
 //
 // Peer discovery over the ad-hoc radio: a title creates a matching context as PARENT or
 // CHILD, starts it, and is called back as consoles appear and offer to join.
 //
-// >>> THE MODEL IS "THE RADIO WORKS AND NOBODY IS THERE", not "the library is broken".
+// THE MODEL IS "THE RADIO WORKS AND NOBODY IS THERE", not "the library is broken".
 // That is a real state a console is in constantly - the first player to open a lobby sits
 // in exactly it - and it is the same stance `sceNetCtlAdhocGetPeerList` already takes by
 // reporting an EMPTY list rather than an error. So the lifecycle calls all succeed: a
@@ -1644,7 +1644,7 @@ pub(super) fn errno_loc(st: &mut VitaState) -> u32 {
     st.net_errno_addr()
 }
 
-// --- SceLibRudp: reliable UDP, over a network that is down -------------------------
+// SceLibRudp: reliable UDP, over a network that is down
 //
 // RUDP layers numbered, acknowledged streams ("contexts") over a SceNet UDP socket. The same
 // line SceNet draws applies one layer up: everything LOCAL is real - the library's

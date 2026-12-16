@@ -186,7 +186,7 @@ impl GxpLive {
             // one line is what turns a draw key from the frame into the two `.gxp` blobs an
             // offline test can open. Printed once per unique pair, not per draw.
             //
-            // >>> THIS IS AN INDEX, NOT A WARNING, AND IT MUST BE ASKED FOR.
+            // THIS IS AN INDEX, NOT A WARNING, AND IT MUST BE ASKED FOR.
             //
             // It was promoted to `warn` with no knob because at `debug` it printed nothing
             // in the runs that needed it - which was a real problem and the wrong fix. "A
@@ -257,7 +257,7 @@ impl GxpLive {
             // clamp, which is the one part of the forward map it cannot have applied.
             ZFix::Viewport => 3.0,
         };
-        // >>> THE PASS'S VERDICT, APPLIED ONLY TO THE DRAWS IT WAS TAKEN OVER.
+        // THE PASS'S VERDICT, APPLIED ONLY TO THE DRAWS IT WAS TAKEN OVER.
         //
         // `decide_scene_negw` deliberately EXCLUDES draws with no projection from the vote,
         // on the ground that a constant `w` is what a screen-space quad writes and says
@@ -282,7 +282,7 @@ impl GxpLive {
             && self.pair_takes_negw(key)
             && gxp.viewport_enable != vitars_platform::gpu::SCE_GXM_VIEWPORT_DISABLED;
         let scene_depth_fit = self.scene_depth_fit;
-        // >>> ASKED ONCE PER RENDERER, NEVER PER DRAW.
+        // ASKED ONCE PER RENDERER, NEVER PER DRAW.
         //
         // `Device::features()` is a cheap bitflag read on a native backend and a JS property
         // access plus a walk of the whole `GPUSupportedFeatures` set in the browser, which is
@@ -301,7 +301,7 @@ impl GxpLive {
                 BlockFamily::None
             }
         });
-        // >>> THE TRANSCODER IS BUILT AT RENDERER CONSTRUCTION - see `GxpLive::texenc`.
+        // THE TRANSCODER IS BUILT AT RENDERER CONSTRUCTION - see `GxpLive::texenc`.
         //
         // It used to be built HERE, on the first recompiled draw of the run, which put a
         // generic engine shader's compile inside a gameplay frame. A fallback build is kept
@@ -311,8 +311,8 @@ impl GxpLive {
         if self.texenc.is_none() {
             self.texenc = Some(crate::texenc::Transcoder::new(device));
         }
-        // >>> THE FRAME'S TEXTURE EXPANSIONS GO TO THE QUEUE AT EVERY PASS BOUNDARY, AND
-        // >>> THAT IS A DEVICE MEASUREMENT, NOT A TIDINESS CHOICE.
+        // THE FRAME'S TEXTURE EXPANSIONS GO TO THE QUEUE AT EVERY PASS BOUNDARY, AND
+        // THAT IS A DEVICE MEASUREMENT, NOT A TIDINESS CHOICE.
         //
         // Batching them across the WHOLE frame submits fewer command buffers, and a desktop
         // says that is better. The user's phone said otherwise the first time it ran: play
@@ -474,8 +474,8 @@ impl GxpLive {
             .flatten();
         // The packed bytes for this draw, however they were reached.
         //
-        // >>> THE PIPELINE MAY HAVE NO REPACKING TO DO AT ALL, and then this is the guest's
-        // >>> own stream `Arc`, untouched.
+        // THE PIPELINE MAY HAVE NO REPACKING TO DO AT ALL, and then this is the guest's
+        // own stream `Arc`, untouched.
         //
         // Not a fast path through the cache - a path that does not reach the cache. The
         // hash, the byte-compare, the repack and BOTH packed maps exist to turn a guest row
@@ -505,8 +505,8 @@ impl GxpLive {
                 ),
             }
         };
-        // >>> THE RESIDENCY KEY IS THE PACKED CONTENT `Arc`, AND THE HISTORY HERE HAS TWO
-        // >>> TURNS - read both before changing it again.
+        // THE RESIDENCY KEY IS THE PACKED CONTENT `Arc`, AND THE HISTORY HERE HAS TWO
+        // TURNS - read both before changing it again.
         //
         // The ALLOCATION key served **1 vertex draw in 492** on a retail sports title's
         // front end, because that title writes its geometry into a rotating per-frame
@@ -613,7 +613,7 @@ impl GxpLive {
                 split_add(&PREP.arena_bytes, len);
                 split_add(&PREP.arena_bytes_index, len);
                 if resident {
-                    // >>> ASKED HERE, NOT ABOVE, BECAUSE ONLY THIS BRANCH READS IT.
+                    // ASKED HERE, NOT ABOVE, BECAUSE ONLY THIS BRANCH READS IT.
                     // The promotion test is a map probe plus a `Weak` upgrade and it was
                     // computed for EVERY draw while only the resident MISS path uses it -
                     // and a miss is the rare case: a race on the device binds 859 of its
@@ -655,7 +655,7 @@ impl GxpLive {
         // the loads zeroes would render a wrong picture with nothing to say so.
         let mem_off = if pipe.mem_bind_bytes > 0 {
             if gxp.mem_windows.len() != pipe.mem_windows.len() {
-                // >>> REPORTED WITH A RUNNING COUNT, because reporting it ONCE is how a
+                // REPORTED WITH A RUNNING COUNT, because reporting it ONCE is how a
                 // whole title's world went missing quietly. One line saying a draw was
                 // dropped reads like ONE draw; what matters is how many, and on the title
                 // that found this it was every stage, crowd and character draw of every
@@ -716,7 +716,7 @@ impl GxpLive {
                 return None;
             }
             let t_mem = split_start();
-            // >>> SIZED FROM THIS DRAW'S OWN INPUTS: its SA image, its windows' addresses and the
+            // SIZED FROM THIS DRAW'S OWN INPUTS: its SA image, its windows' addresses and the
             // extent its fragments can land in - the attachment, which bounds the window
             // position the program reads. See `vitars_shader::reach`.
             let addrs: Vec<u32> = gxp.frag_mem_windows.iter().map(|(a, _)| *a).collect();
@@ -833,7 +833,7 @@ impl GxpLive {
             texenc.as_ref().expect("built at the top of this function"),
         );
         split_end(t_samp, &PREP.sampler_ns);
-        // >>> THE ONE EXIT THAT SAID NOTHING AT ALL. `make_sampler_bg` returns `None` when
+        // THE ONE EXIT THAT SAID NOTHING AT ALL. `make_sampler_bg` returns `None` when
         // a texture this draw samples cannot be bound (an unresolved view, a format with no
         // wgpu equivalent, an evicted entry that could not be rebuilt), and a bare `?` here
         // dropped the draw with no report, no counter and no recorded reason.
@@ -978,7 +978,7 @@ impl GxpLive {
                 Some((_, _, header)) => header_at + header.len() as u64 * 4,
                 None => GXP_DEPTH_BLOCK_BYTES,
             };
-            // >>> NOT `create_buffer_init`, AND THAT IS THE WHOLE POINT.
+            // NOT `create_buffer_init`, AND THAT IS THE WHOLE POINT.
             //
             // `create_buffer_init` is `mappedAtCreation` on the web backend, so every call
             // allocates a renderer-side shared-memory STAGING region as well as a GPU

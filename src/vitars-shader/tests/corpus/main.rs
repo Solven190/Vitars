@@ -131,8 +131,8 @@ fn declared_register_words(w: &str) -> usize {
 /// Every f16 conversion a linked module EXECUTES: the reads (`unpack2x16float`), the STORES
 /// (the `gxp_h*` helpers) and the rounding the unpacked half-register file does.
 ///
-/// >>> IT COUNTS THE HELPER CALLS, NOT `pack2x16float`, AND THE DIFFERENCE IS THE WHOLE VALUE
-/// >>> OF THIS FUNCTION. Until the rounding fix a store WAS a `pack2x16float` spelled inline,
+/// IT COUNTS THE HELPER CALLS, NOT `pack2x16float`, AND THE DIFFERENCE IS THE WHOLE VALUE
+/// OF THIS FUNCTION. Until the rounding fix a store WAS a `pack2x16float` spelled inline,
 /// and counting that call was counting stores. It is now a call to `gxp_hlo`/`gxp_hhi`/
 /// `gxp_hpk`, whose DEFINITIONS live in the preamble - so a counter still looking for the
 /// builtin reads the preamble's own two or three occurrences and reports essentially ZERO

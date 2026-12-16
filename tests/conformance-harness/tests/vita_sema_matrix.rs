@@ -86,7 +86,7 @@ fn semaphore_timed_wait_times_out_and_returns_code() {
     assert_eq!(output, "TSiM");
 }
 
-/// >>> A ZERO TIMEOUT IS A POLL, NOT A PARK - and this is the case the suite was missing.
+/// A ZERO TIMEOUT IS A POLL, NOT A PARK - and this is the case the suite was missing.
 ///
 /// `sematimeout` above proves a NON-ZERO timeout expires and that satisfied timed/untimed
 /// waits return 0. Every one of those passes whether a zero timeout polls or parks for ever,

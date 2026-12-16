@@ -668,7 +668,6 @@ fn be_u64(d: &[u8], at: usize) -> u64 {
     u64::from_be_bytes(b)
 }
 
-// ---------------------------------------------------------------------------
 // A minimal XML pull reader
 //
 // The confs are small, machine-generated, and use one narrow slice of XML: elements with
@@ -676,7 +675,6 @@ fn be_u64(d: &[u8], at: usize) -> u64 {
 // would be a poor trade for that, but a hand parser has to be strict or it turns a
 // malformed file into silently wrong trophy counts - so anything it does not understand is
 // an error, never a skip.
-// ---------------------------------------------------------------------------
 
 enum XmlEvent<'a> {
     Start {

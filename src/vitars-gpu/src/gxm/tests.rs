@@ -184,7 +184,7 @@ mod texture_budget_default_tests {
         vitars_platform::gpu::LAST_WORKING_SET.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// >>> THE RETENTION BOUND MUST NOT BE THE RE-ENCODE GATE.
+    /// THE RETENTION BOUND MUST NOT BE THE RE-ENCODE GATE.
     ///
     /// This is the whole reason `tex_retain_budget_bytes` exists as a second number. The
     /// view cache was bounded by `tex_cache_budget_bytes`, which is ALSO what

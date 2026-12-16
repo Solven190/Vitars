@@ -59,7 +59,7 @@ pub mod off {
 /// Bytes the state occupies at the front of the work area.
 pub const BYTES: u32 = 0x10;
 
-/// >>> THE CONTENDED BIT, the top bit of the COUNT word: the host has a thread parked here.
+/// THE CONTENDED BIT, the top bit of the COUNT word: the host has a thread parked here.
 ///
 /// Under a parallel run the lock and unlock are COMPARE-AND-SWAPS of the count word on
 /// several workers at once, racing the host's slow path. A waiter count in a SEPARATE word

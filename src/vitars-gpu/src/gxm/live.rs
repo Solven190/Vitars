@@ -86,7 +86,7 @@ impl GxpLive {
             // Value-sensitive, as an A/B arm has to be: `0` sends every draw back through
             // the per-frame arenas, which is what every draw did before this existed.
             resident: vitars_platform::knobs::var("VITARS_RESIDENT_GEOM").map(|v| v.trim() != "0").unwrap_or(true),
-            // >>> 128 MB, AND THE NUMBER IS MEASURED. A budget too small for a title's live
+            // 128 MB, AND THE NUMBER IS MEASURED. A budget too small for a title's live
             // set does not degrade gracefully - the heap fills, the compaction path
             // declines (the live set is over 3/4 of the budget, so compacting buys
             // nothing), and it RESETS WHOLESALE, every frame, re-uploading everything it
@@ -148,7 +148,7 @@ impl GxpLive {
             self.ubo_bgs.retain(|k, _| k.0 != slot);
             self.ubo_bgs_gen.insert(slot, generation);
         }
-        // >>> AND A COUNT BOUND, BECAUSE THE GENERATION BOUND IS NOT ONE.
+        // AND A COUNT BOUND, BECAUSE THE GENERATION BOUND IS NOT ONE.
         //
         // An entry dies only when its SLOT's uniform buffer is re-created, and the arena
         // pool exists precisely so that stops happening - so in a steady run nothing here
@@ -527,7 +527,7 @@ impl GxpLive {
     /// it reads the whole guest stream, and it used to do so on every draw of every frame,
     /// including the ones the cache then served.
     ///
-    /// >>> A HIT IS VERIFIED AGAINST THE SOURCE BYTES, not trusted on the hash alone.
+    /// A HIT IS VERIFIED AGAINST THE SOURCE BYTES, not trusted on the hash alone.
     ///
     /// The entry carries the vertex stream it was repacked FROM, and a hit that does not
     /// match it byte for byte is treated as a miss. A content-hash cache whose value is

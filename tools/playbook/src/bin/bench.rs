@@ -118,7 +118,7 @@ fn main() -> ExitCode {
     // One retained scene, as every run does: retaining more is megabytes a frame and
     // would make the measurement describe the benchmark rather than the game.
     sched.host().state.capture.scene_limit = Some(1);
-    // >>> AND NO DETERMINISM SIGNATURE, because this tool has no consumer for one.
+    // AND NO DETERMINISM SIGNATURE, because this tool has no consumer for one.
     //
     // The fold hashes every retired scene's vertices, indices and uniforms - 3.5 MB a frame
     // on a race, MEASURED at 8.0% of this very window. `bench` never prints a signature and
@@ -246,7 +246,7 @@ fn report(
         pct(frame_ms, 1.0),
         total_ms / frame_ms.len() as f64
     );
-    // >>> AND THE LOW END, WHICH IS THE STATISTIC AN A/B SHOULD BE READ ON.
+    // AND THE LOW END, WHICH IS THE STATISTIC AN A/B SHOULD BE READ ON.
     //
     // Interference only ever ADDS time: another process taking a core, a thermal step, the
     // OS scheduling something else. So on a machine that is not exclusively ours - and it
@@ -279,7 +279,7 @@ fn report(
         vitars_core::host_calls::QUANTUM_FUEL,
     );
 
-    // >>> THE ABSOLUTE THROUGHPUT NUMBER, and the only one here that is not relative.
+    // THE ABSOLUTE THROUGHPUT NUMBER, and the only one here that is not relative.
     //
     // Retired ARM instructions over the window divided by the window's WALL time. The
     // device is a Cortex-A9 at ~444 MHz retiring ~1-1.5 per cycle, so ~450-650 MIPS is
@@ -295,7 +295,7 @@ fn report(
         win.arm as f64 / 1e6 / n,
         mips / DEVICE_MIPS,
     );
-    // >>> FUEL CHARGE PER INSTRUCTION: a calibration readback, not codegen density.
+    // FUEL CHARGE PER INSTRUCTION: a calibration readback, not codegen density.
     //
     // Fuel is the runtime's calibrated charge, converted from Dynarmic ticks at a
     // fixed ratio, so fuel/retired-ARM sits at that ratio by construction. It is
@@ -396,7 +396,7 @@ fn report(
             .collect();
         if !phases.is_empty() {
             let frames = frame_ms.len() as f64;
-            // >>> THE `scheduler:` PHASES ARE NOT IN THE HANDLER BUCKET, AND THE OLD LABEL
+            // THE `scheduler:` PHASES ARE NOT IN THE HANDLER BUCKET, AND THE OLD LABEL
             // SAID THEY WERE. `SchedOverhead` is timed around `pick_next`/the drain, which
             // run BETWEEN guest resumes and outside `env.import` entirely - so they sit in
             // the REMAINDER alongside translated guest code, not inside `handler`. Anyone

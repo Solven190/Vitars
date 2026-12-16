@@ -381,7 +381,7 @@ pub(super) fn delay_thread(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome
     if !st.is_preemptive() {
         return SvcOutcome::Continue;
     }
-    // >>> THE CENSUS RUNS FIRST, BECAUSE THE CASE IT COULD NOT SEE IS THE COMMON ONE.
+    // THE CENSUS RUNS FIRST, BECAUSE THE CASE IT COULD NOT SEE IS THE COMMON ONE.
     //
     // It used to sit below the early return, so every `delay(0)` and `delay(1)` was invisible
     // to it - and those are the ones a polling loop makes. On a football title the call-site
@@ -393,7 +393,7 @@ pub(super) fn delay_thread(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome
     // a display frame either (see [`SvcOutcome::Flip`]). A worker polling in a
     // delay(0) loop hits this thousands of times per rendered frame.
     //
-    // >>> AND WITH NOBODY TO GIVE IT TO, THE KERNEL RETURNS TO THE CALLER. Suspending anyway
+    // AND WITH NOBODY TO GIVE IT TO, THE KERNEL RETURNS TO THE CALLER. Suspending anyway
     // costs a full fiber suspend and resume for a scheduler round that re-picks this same
     // thread - 2,377 of them a frame on that title, against 4 on another. See
     // [`VitaState::yield_would_repick_this_thread`] for why the answer is exact.

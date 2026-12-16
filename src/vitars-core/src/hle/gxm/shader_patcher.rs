@@ -26,7 +26,7 @@ pub(super) struct ShaderPatcherRecords {
     /// Vertex program handle -> its attribute layout. A map, not a list: every draw
     /// resolves the bound handle several times, and a title registers hundreds of
     /// programs, so a linear scan here was per-draw cost that grew with the level.
-    /// >>> AND AN INTEGER HASHER, LIKE EVERY OTHER PER-DRAW MAP HERE. The key is a guest
+    /// AND AN INTEGER HASHER, LIKE EVERY OTHER PER-DRAW MAP HERE. The key is a guest
     /// address; SipHash on it is tens of nanoseconds per probe, and a draw probes this and
     /// the fragment map several times each - about 4,000 probes a presented frame. See
     /// [`crate::fasthash`], which the texture maps have used since the same measurement.

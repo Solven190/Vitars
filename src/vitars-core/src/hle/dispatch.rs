@@ -114,7 +114,7 @@ use crate::{SvcOutcome, nid};
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex};
 
-/// >>> THE HOST CALLS THAT MUST RUN ON THE WORKER THAT OWNS THEIR BACKING OBJECT.
+/// THE HOST CALLS THAT MUST RUN ON THE WORKER THAT OWNS THEIR BACKING OBJECT.
 ///
 /// Under a parallel scheduler a host call normally runs on the worker whose guest thread
 /// made it, under the host mutex. These cannot: their handlers reach an object that exists
@@ -228,7 +228,7 @@ pub fn never_returns(func_nid: u32) -> bool {
     )
 }
 
-/// >>> THE CALLS WHOSE HANDLER READS OR WRITES THE VFP ARGUMENT FILE: a `float`/`double`
+/// THE CALLS WHOSE HANDLER READS OR WRITES THE VFP ARGUMENT FILE: a `float`/`double`
 /// parameter (AAPCS-VFP passes it in s0.., not r0..r3) or a float return (s0).
 ///
 /// A frontend that marshals only the core argument registers across a host call - reading
@@ -349,13 +349,13 @@ static BACKTRACE_AT: LazyLock<Option<(u32, u64, u64)>> = LazyLock::new(|| {
 /// (nid, thread, CALL SITE) triples already reported, so the backtrace prints once per
 /// distinct site instead of every frame.
 ///
-/// >>> THE SITE BELONGS IN THE KEY, and leaving it out cost a whole investigation. Keyed on
+/// THE SITE BELONGS IN THE KEY, and leaving it out cost a whole investigation. Keyed on
 /// (nid, thread) alone, the diagnostic reports whichever call a thread happens to make FIRST -
 /// and for a call as common as `sceKernelGetSemaInfo` that is almost never the one being
 /// hunted. The line it prints looks exactly like the line it would print for the right call,
 /// so its registers get read as the right object's.
 ///
-/// >>> AND THE IMMEDIATE `lr` IS NOT THE SITE when the title routes the call through a
+/// AND THE IMMEDIATE `lr` IS NOT THE SITE when the title routes the call through a
 /// WRAPPER, which is the normal shape: one game wraps every semaphore operation in a
 /// `GetSemaInfo`-then-`SignalSema` helper, so every signal a thread makes - nine different
 /// semaphores, from nine unrelated subsystems - shares the one `lr` and the key collapses to
@@ -748,7 +748,7 @@ fn dispatch_inner(
             }
         };
         if fresh {
-            // >>> AND THE REGISTER FILE, because the chain alone names CODE and the
+            // AND THE REGISTER FILE, because the chain alone names CODE and the
             // question is usually about an OBJECT. A stalled state machine is read through
             // a field of a heap object this diagnostic's caller cannot name: `findref`
             // reaches a global, a store watchpoint reaches an address you already have, and
@@ -882,7 +882,7 @@ fn dispatch_inner(
         );
     }
     let outcome = match func_nid {
-        // --- lwsync: lightweight mutex / cond (the hottest surface) --------------
+        // lwsync: lightweight mutex / cond (the hottest surface)
         lw_nid::CREATE_LW_MUTEX | lw_nid::CREATE_LW_MUTEX_UNDERSCORE => {
             cont!(lwsync::create_lw_mutex(ctx, st))
         }
@@ -926,7 +926,7 @@ fn dispatch_inner(
         lw_nid::GET_LW_COND_INFO => cont!(lwsync::get_lw_cond_info(ctx, st)),
         lw_nid::GET_LW_COND_INFO_BY_ID => cont!(lwsync::get_lw_cond_info_by_id(ctx, st)),
 
-        // --- sync: heavyweight mutex / sema / cond / event flag -----------------
+        // sync: heavyweight mutex / sema / cond / event flag
         sync_nid::CREATE_MUTEX | sync_nid::CREATE_MUTEX_UNDERSCORE => {
             cont!(sync::create_mutex(ctx, st))
         }
@@ -1029,7 +1029,7 @@ fn dispatch_inner(
         tm_nid::CLOSE_TIMER => cont!(sync::close_timer(ctx, st)),
         sync_nid::GET_TIMER_TIME => cont!(sync::get_timer_time(ctx, st)),
 
-        // --- SceVoice: no microphone, no session (see `vita::voice`) -----------
+        // SceVoice: no microphone, no session (see `vita::voice`)
         voice_nid::INIT => cont!(voice::init(ctx, st)),
         voice_nid::END => cont!(voice::end(ctx, st)),
         voice_nid::START => cont!(voice::start(ctx, st)),
@@ -1051,7 +1051,7 @@ fn dispatch_inner(
         voice_nid::RESET_PORT => cont!(voice::reset_port(ctx, st)),
         voice_nid::PAUSE_PORT => cont!(voice::pause_port(ctx, st)),
 
-        // --- libkernel: clib string/mem, threads, process ----------------------
+        // libkernel: clib string/mem, threads, process
         lk_nid::CLIB_ABORT => libkernel::clib_abort(ctx, st),
         lk_nid::CLIB_LOOK_CTYPE_TABLE | lk_nid::LOOK_CTYPE_TABLE_SYSMEM => {
             cont!(libkernel::clib_look_ctype_table(ctx, st))
@@ -1214,7 +1214,7 @@ fn dispatch_inner(
             SvcOutcome::Halt
         }
 
-        // --- threadmgr: delay, exit, process id --------------------------------
+        // threadmgr: delay, exit, process id
         // A real timed sleep: parks under the preemptive scheduler (see the handler).
         // ...CB is the same sleep with callback delivery; see `WAIT_SEMA_CB` above.
         tm_nid::DELAY_THREAD | tm_nid::DELAY_THREAD_CB => threadmgr::delay_thread(ctx, st),
@@ -1325,7 +1325,7 @@ fn dispatch_inner(
             SvcOutcome::Continue
         }
 
-        // --- net: BSD sockets, modelled OFFLINE (see `vita::net`) ---------------
+        // net: BSD sockets, modelled OFFLINE (see `vita::net`)
         // --- SceMotion: host sensor state. The two sampling switches are real
         // state because the getter reads them back; the poses are what "at rest" is.
         sv_nid::MOTION_GET_SENSOR_STATE => cont!(services::motion::motion_get_sensor_state(ctx, st)),
@@ -1447,7 +1447,7 @@ fn dispatch_inner(
         audioin_nid::GET_INPUT => cont!(audioin::in_get_input(ctx, st)),
         audioin_nid::SELECT_INPUT => cont!(audioin::in_select_input(ctx, st)),
 
-        // --- SceLiveAreaUtil: the gate the title's own package declares. -----------
+        // SceLiveAreaUtil: the gate the title's own package declares.
         livearea_nid::GET_FRAME_REVISION => cont!(livearea::get_frame_revision(ctx, st)),
         livearea_nid::GET_FRAME_USER_DATA => cont!(livearea::get_frame_user_data(ctx, st)),
         livearea_nid::GET_REVISION => cont!(livearea::get_revision(ctx, st)),
@@ -1457,14 +1457,14 @@ fn dispatch_inner(
             cont!(livearea::replace_all_for_title_sync(ctx, st))
         }
 
-        // --- SceIme: the on-screen keyboard, typed from the host's keyboard (see `ime`). ----
+        // SceIme: the on-screen keyboard, typed from the host's keyboard (see `ime`).
         ime_nid::OPEN => cont!(ime::open(ctx, st)),
         ime_nid::UPDATE => cont!(ime::update(ctx, st)),
         ime_nid::CLOSE => cont!(ime::close(ctx, st)),
         ime_nid::SET_TEXT => cont!(ime::set_text(ctx, st)),
         ime_nid::SET_CARET => cont!(ime::set_caret(ctx, st)),
         ime_nid::SET_PREEDIT_GEOMETRY => cont!(ime::set_preedit_geometry(ctx, st)),
-        // --- NpCommon / NpBasic / NpCommerce2 / Lookup / WordFilter / Near (see `np`). --------
+        // NpCommon / NpBasic / NpCommerce2 / Lookup / WordFilter / Near (see `np`).
         np_nid::NP_CMP_NP_ID => cont!(np::cmp_np_id(ctx, st)),
         np_nid::NP_SET_PLATFORM_TYPE => cont!(np::set_platform_type(ctx, st)),
         np_nid::NP_BASIC_GET_BLOCK_LIST_ENTRY_COUNT => cont!(np::basic_get_block_list_entry_count(ctx, st)),
@@ -1477,7 +1477,7 @@ fn dispatch_inner(
         np_nid::NP_COMMERCE2_SHOW_PS_STORE_ICON => cont!(np::commerce2_show_ps_store_icon(ctx, st)),
         np_nid::NP_COMMERCE2_HIDE_PS_STORE_ICON => cont!(np::commerce2_hide_ps_store_icon(ctx, st)),
 
-        // --- SceNpWebApi: the PSN web-API client (see `vita::np`) -----------------
+        // SceNpWebApi: the PSN web-API client (see `vita::np`)
         // Local bookkeeping is real; the send cannot reach the server signed out
         // and fails with the signed-out code, and the response queries answer
         // with that same failure.
@@ -1554,7 +1554,7 @@ fn dispatch_inner(
         np_nid::NP_WORD_FILTER_POLL_ASYNC | np_nid::NP_WORD_FILTER_WAIT_ASYNC => {
             cont!(np::community_completion(ctx, st, np::Service::WordFilter))
         }
-        // --- SceNpWordFilter sync calls and SceNpBandwidthTest (see `vita::np`) -----------
+        // SceNpWordFilter sync calls and SceNpBandwidthTest (see `vita::np`)
         // The synchronous comment calls answer NO_LOGIN with the outputs untouched (no filter
         // list offline); the async censor follows the community async convention and completes
         // NO_LOGIN.
@@ -1799,7 +1799,7 @@ fn dispatch_inner(
         net_nid::EPOLL_ABORT => cont!(net::epoll_abort(ctx, st)),
         net_nid::SOCKET_ABORT => cont!(net::socket_abort(ctx, st)),
 
-        // --- fiber: cooperative user-level threads -------------------------------
+        // fiber: cooperative user-level threads
         // Run/Switch/ReturnToThread hand the baton over and PARK the caller, so these
         // return their own outcome rather than going through `cont!`.
         fiber_nid::OPT_PARAM_INITIALIZE => cont!(fiber::opt_param_initialize(ctx, st)),
@@ -1815,7 +1815,7 @@ fn dispatch_inner(
         fiber_nid::FINALIZE => cont!(fiber::finalize(ctx, st)),
         fiber_nid::GET_INFO => cont!(fiber::get_info(ctx, st)),
 
-        // --- gxm: graphics ------------------------------------------------------
+        // gxm: graphics
         gxm_nid::INITIALIZE | gxm_nid::VSH_INITIALIZE => cont!(gxm::initialize(ctx, st)),
         gxm_nid::FINISH => gxm::finish(ctx, st),
         gxm_nid::DISPLAY_QUEUE_FINISH => gxm::display_queue_finish(ctx, st),
@@ -1830,12 +1830,12 @@ fn dispatch_inner(
         // Drop one reference: after its last, the handle must stop reading as a live program
         // to `...GetProgramRefCount`.
         //
-        // >>> NO REFLECTION INVALIDATION HERE. A release gives back the patcher's program
-        // >>> OBJECT; the `SceGxmProgram` header the reflection is keyed by stays registered,
-        // >>> and only UNREGISTER (below) can make that address mean a different program. This
-        // >>> used to clear every reflection table on each release - harmless while the patcher
-        // >>> never shared (a title that releases on "the create found an existing program"
-        // >>> never released anything), and ~40 whole-table clears a frame once it did.
+        // NO REFLECTION INVALIDATION HERE. A release gives back the patcher's program
+        // OBJECT; the `SceGxmProgram` header the reflection is keyed by stays registered,
+        // and only UNREGISTER (below) can make that address mean a different program. This
+        // used to clear every reflection table on each release - harmless while the patcher
+        // never shared (a title that releases on "the create found an existing program"
+        // never released anything), and ~40 whole-table clears a frame once it did.
         gxm_nid::SHADER_PATCHER_RELEASE_VERTEX_PROGRAM
         | gxm_nid::SHADER_PATCHER_RELEASE_FRAGMENT_PROGRAM => {
             st.note_program_released(ctx.arg(1));
@@ -2203,7 +2203,7 @@ fn dispatch_inner(
             SvcOutcome::Flip
         }
 
-        // --- iofilemgr: file IO -------------------------------------------------
+        // iofilemgr: file IO
         io_nid::IO_OPEN | io_nid::IO_OPEN_UNDERSCORE => cont!(iofilemgr::io_open(ctx, st)),
         io_nid::IO_CLOSE => cont!(iofilemgr::io_close(ctx, st)),
         // Reads park the caller for their modelled transfer time, so these two arms
@@ -2234,7 +2234,7 @@ fn dispatch_inner(
         io_nid::IO_DEVCTL_UNDERSCORE => iofilemgr::io_devctl_underscore(ctx, st),
         lk_nid::IO_IOCTL => iofilemgr::io_ioctl(ctx, st),
 
-        // --- thread and semaphore introspection, signals, module queries ---------
+        // thread and semaphore introspection, signals, module queries
         lk_nid::GET_THREAD_INFO => cont!(libkernel::get_thread_info(ctx, st)),
         lk_nid::GET_SEMA_INFO => cont!(sync::get_sema_info(ctx, st)),
         lk_nid::GET_MUTEX_INFO => cont!(sync::get_mutex_info(ctx, st)),
@@ -2298,7 +2298,7 @@ fn dispatch_inner(
         lk_nid::AEABI_D2LZ => cont!(libkernel::aeabi_float_to_long(ctx, true, true)),
         lk_nid::AEABI_D2ULZ => cont!(libkernel::aeabi_float_to_long(ctx, true, false)),
 
-        // --- SceFios2Kernel: the path overlay layer under FIOS2 ------------------
+        // SceFios2Kernel: the path overlay layer under FIOS2
         fios2_nid::OVERLAY_ADD => cont!(fios2::overlay_add(ctx, st)),
         fios2_nid::OVERLAY_ADD_FOR_PROCESS | fios2_nid::OVERLAY_ADD_FOR_PROCESS_02 => {
             cont!(fios2::overlay_add_for_process(ctx, st))
@@ -2359,16 +2359,16 @@ fn dispatch_inner(
         fios2_nid::DH_SYNC_SYNC => cont!(fios2::dh_sync_sync(ctx, st)),
         fios2_nid::DH_CLOSE_SYNC => cont!(fios2::dh_close_sync(ctx, st)),
 
-        // --- SceLibDbg: the title's own assertions and log lines -----------------
+        // SceLibDbg: the title's own assertions and log lines
         dbg_nid::ASSERTION_HANDLER => cont!(dbg::assertion_handler(ctx, st)),
         dbg_nid::LOGGING_HANDLER => cont!(dbg::logging_handler(ctx, st)),
         dbg_nid::SET_MINIMUM_LOG_LEVEL => cont!(dbg::set_minimum_log_level(ctx, st)),
 
-        // --- process ------------------------------------------------------------
+        // process
         pm_nid::LIBC_GETTIMEOFDAY => cont!(processmgr::libc_gettimeofday(ctx, st)),
         pm_nid::CALL_ABORT_HANDLER => processmgr::call_abort_handler(ctx, st),
 
-        // --- sysmem: memory blocks ---------------------------------------------
+        // sysmem: memory blocks
         sm_nid::ALLOC_MEM_BLOCK => cont!(sysmem::alloc_mem_block(ctx, st)),
         sm_nid::GET_MEM_BLOCK_BASE => cont!(sysmem::get_mem_block_base(ctx, st)),
         sm_nid::FREE_MEM_BLOCK => cont!(sysmem::free_mem_block(ctx, st)),
@@ -2388,7 +2388,7 @@ fn dispatch_inner(
         sm_nid::OPEN_VM_DOMAIN | sm_nid::CLOSE_VM_DOMAIN => cont!(sysmem::switch_vm_domain(ctx, st)),
         sm_nid::SYNC_VM_DOMAIN => cont!(sysmem::sync_vm_domain(ctx, st)),
 
-        // --- display ------------------------------------------------------------
+        // display
         display_nid::SET_FRAME_BUF => cont!(display::set_frame_buf(ctx, st)),
         display_nid::GET_FRAME_BUF => cont!(display::get_frame_buf(ctx, st)),
         display_nid::GET_FRAME_BUF_UNDERSCORE => {
@@ -2421,7 +2421,7 @@ fn dispatch_inner(
         display_nid::GET_REFRESH_RATE => cont!(display::get_refresh_rate(ctx, st)),
         display_nid::GET_PRIMARY_HEAD => cont!(display::get_primary_head(ctx, st)),
 
-        // --- ctrl: input --------------------------------------------------------
+        // ctrl: input
         ctrl_nid::PEEK_BUFFER_POSITIVE | ctrl_nid::PEEK_BUFFER_POSITIVE_EXT => {
             cont!(ctrl::peek_buffer_positive(ctx, st))
         }
@@ -2447,7 +2447,7 @@ fn dispatch_inner(
             cont!(ctrl::get_controller_port_info(ctx, st))
         }
 
-        // --- ngs / audio --------------------------------------------------------
+        // ngs / audio
         ngs_nid::SYSTEM_GET_REQUIRED_MEMORY_SIZE
         | ngs_nid::SYSTEM_GET_REQUIRED_MEMORY_SIZE_INTERNAL => {
             cont!(ngs::system_get_required_memory_size(ctx, st))
@@ -2566,7 +2566,7 @@ fn dispatch_inner(
             cont!(audio::out_set_port_volume_for_user(ctx, st))
         }
 
-        // --- pvf: font library --------------------------------------------------
+        // pvf: font library
         pvf_nid::NEW_LIB => cont!(pvf::new_lib(ctx, st)),
         pvf_nid::DONE_LIB => cont!(pvf::done_lib(ctx, st)),
         pvf_nid::OPEN => cont!(pvf::open(ctx, st)),
@@ -2588,7 +2588,7 @@ fn dispatch_inner(
         pvf_nid::POINT_TO_PIXEL_V => cont!(pvf::point_to_pixel_v(ctx, st)),
         pvf_nid::SET_ALT_CHARACTER_CODE => cont!(pvf::set_alt_character_code(ctx, st)),
 
-        // --- processmgr: process param, std streams, time ----------------------
+        // processmgr: process param, std streams, time
         pm_nid::IS_GAME_BUDGET => cont!(processmgr::is_game_budget(ctx, st)),
         pm_nid::IS_CDIALOG_AVAILABLE => cont!(processmgr::is_cdialog_available(ctx, st)),
         pm_nid::GET_PROCESS_PARAM => cont!(processmgr::get_process_param(ctx, st)),
@@ -2606,7 +2606,7 @@ fn dispatch_inner(
         pm_nid::GET_PROCESS_TIME_WIDE_CORE => libkernel::get_process_time_wide(ctx, st),
         pm_nid::GET_PROCESS_TIME_LOW_CORE => cont!(libkernel::get_process_time_low(ctx, st)),
 
-        // --- services: sysmodule / net / http / np / rtc / apputil / touch -----
+        // services: sysmodule / net / http / np / rtc / apputil / touch
         sv_nid::SYSMODULE_IS_LOADED => cont!(services::sysmodule::sysmodule_is_loaded(ctx, st)),
         sv_nid::SYSMODULE_LOAD_MODULE => cont!(services::sysmodule::sysmodule_load_module(ctx, st)),
         sv_nid::SYSMODULE_UNLOAD_MODULE => cont!(services::sysmodule::sysmodule_unload_module(ctx, st)),
@@ -3126,7 +3126,7 @@ fn dispatch_inner(
         // country + language); with no account off-console the faithful signal is
         // signed-out, same as GetNpId, not a fabricated region.
         //
-        // >>> IN THE MANAGER'S OWN CODE. The NP manager answers a console with no account with
+        // IN THE MANAGER'S OWN CODE. The NP manager answers a console with no account with
         // its own "not signed up" error; this group used to answer with another library's code
         // (an NP-utility "invalid id"), which a title does not read as signed out. MEASURED: a
         // title's hub keys its owner check on the local identity and, given the foreign code,
@@ -3598,7 +3598,7 @@ fn dispatch_inner(
         | sv_nid::NEAR_UTIL_UNKNOWN_E608000B
         | lk_nid::UNKNOWN_023EAA62 => cont!(ctx.ret(0)),
 
-        // --- SceCommonDialog: system dialogs complete instantly offline ---------
+        // SceCommonDialog: system dialogs complete instantly offline
         // The NP profile card and the photo picker. Both are pure UI over something
         // this host does not have - an account and a network for one, a photo library
         // for the other - so both open, complete immediately having shown nothing, and

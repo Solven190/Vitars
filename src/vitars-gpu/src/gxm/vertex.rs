@@ -281,7 +281,7 @@ mod vertex_passthrough_tests {
         }
     }
 
-    /// >>> THE INTEGER FETCH DELIVERS EXACTLY WHAT [`super::read_attr_component`] READS.
+    /// THE INTEGER FETCH DELIVERS EXACTLY WHAT [`super::read_attr_component`] READS.
     ///
     /// The same standard the float table is held to, and for the same reason: a wrong entry
     /// here is a smooth, plausible, entirely wrong set of numbers - a bone index off by a
@@ -455,7 +455,7 @@ mod vertex_passthrough_tests {
 /// agreement the narrow case needs, and a different one: there the question is whether OUR
 /// constant matches the hardware's, here it is whether ANY value can be told apart. The
 /// caller checks it, and also that the wider read stays inside the row.
-/// >>> WHICH VERTEX PLAN EVERY PIPELINE GOT, AND THE FIRST REASON IT WAS NOT THE BEST ONE.
+/// WHICH VERTEX PLAN EVERY PIPELINE GOT, AND THE FIRST REASON IT WAS NOT THE BEST ONE.
 ///
 /// # A REPORT THAT EXISTS IS NOT A DIAGNOSTIC A READER CAN COUNT
 /// `report_vertex_plan_ok` and `report_vertex_repack` already say, per pair, which of the
@@ -537,8 +537,8 @@ pub(super) fn note_vertex_plan(outcome: &str, why: Option<&str>) {
 /// Sorted because the list is folded into the module cache key: the same layout declared in
 /// a different order must produce the same key, or one program pair compiles twice.
 pub(super) fn gxp_guest_attr_spec(gxp: &GxpRecompile) -> Vec<(u32, u8, u8)> {
-    // >>> THE TWO ARMS THAT MEAN "CONVERT ON THE CPU" TURN THIS OFF TOO, or they would stop
-    // >>> being the arms they are named for.
+    // THE TWO ARMS THAT MEAN "CONVERT ON THE CPU" TURN THIS OFF TOO, or they would stop
+    // being the arms they are named for.
     //
     // `gxp_vertex_passthrough()` off is the whole hardware-fetch path's negative control,
     // and `VITARS_GXP_ATTR_FILL` overrides a surplus lane's value ON THE CPU - which is
@@ -557,7 +557,7 @@ pub(super) fn gxp_guest_attr_spec(gxp: &GxpRecompile) -> Vec<(u32, u8, u8)> {
     vitars_shader::guest_attr_spec(gxp.attributes.iter().map(|a| (a.reg_index as u32, a.gxm_format, a.components)))
 }
 
-/// >>> HOW THE GUEST'S LAYOUT CHANGED THE MODULE - folded into its cache key.
+/// HOW THE GUEST'S LAYOUT CHANGED THE MODULE - folded into its cache key.
 ///
 /// Read off what the LINK DID, not off what it was told. Two things vary a module now: an
 /// attribute declared integer-typed (`int_fetch`) and one whose surplus lanes are baked
@@ -634,7 +634,7 @@ pub(super) fn widest_passthrough_format(gxm_format: u8, components: u8) -> Optio
 
 /// How many bytes of CAPACITY one pooled per-pass staging arena may keep between passes.
 ///
-/// >>> THIS NUMBER IS THE WHOLE DIFFERENCE BETWEEN THIS AND THE VERSION THAT WAS REVERTED.
+/// THIS NUMBER IS THE WHOLE DIFFERENCE BETWEEN THIS AND THE VERSION THAT WAS REVERTED.
 /// The saving is not holding a big buffer, it is not growing one from zero by doubling
 /// several hundred times a pass; a couple of megabytes buys all of that and a loading
 /// frame's peak is handed straight back. MEASURED on a baseball title's stadium: the
@@ -830,8 +830,8 @@ pub(super) fn draw_dual_source(gxp: &GxpRecompile) -> bool {
 /// [`fragment_reads_dest`] is and for the same measured reason - the answer needs a full
 /// RECOMPILE of the fragment program, and this is asked once per draw per frame.
 ///
-/// >>> AND IT NOW HOLDS THE PREPARED PROGRAM, NOT A BOOLEAN, which is what took the
-/// >>> RECOMPILE off the per-draw path.
+/// AND IT NOW HOLDS THE PREPARED PROGRAM, NOT A BOOLEAN, which is what took the
+/// RECOMPILE off the per-draw path.
 ///
 /// The level-two memo below misses on a genuine fraction of draws - MEASURED at 19 of 141
 /// asks a frame on a baseball title's world pass - and every one of those misses used to
@@ -854,8 +854,8 @@ pub(super) fn fragment_fold_program(
         .clone()
 }
 
-/// >>> THIS IS THE LARGEST SINGLE CPU ITEM IN A FRAME ON THIS TITLE, AND TWO ATTEMPTS TO
-/// >>> MAKE IT CHEAPER BOTH FAILED. READ THIS BEFORE TRYING A THIRD.
+/// THIS IS THE LARGEST SINGLE CPU ITEM IN A FRAME ON THIS TITLE, AND TWO ATTEMPTS TO
+/// MAKE IT CHEAPER BOTH FAILED. READ THIS BEFORE TRYING A THIRD.
 ///
 /// MEASURED on the desktop browser, with the sub-split added for the purpose:
 /// `key 5.40 ms, of which pair-key 0.06 + colour-fold 5.16`, and in other windows up to
@@ -877,7 +877,7 @@ pub(super) fn fragment_fold_program(
 ///     one win puts it back on every draw, which is the whole point of the gate. Added a
 ///     mutex-guarded lookup per draw for nothing.
 ///
-/// >>> **THAT MEASUREMENT WAS TAKEN, AND IT REFUTED THE SUSPECT.** The instruction here was
+/// **THAT MEASUREMENT WAS TAKEN, AND IT REFUTED THE SUSPECT.** The instruction here was
 /// to measure how many bytes the hash covers per draw before trying a third fix, with the
 /// memory windows named as the likely culprit. The census
 /// ([`EncodeWork::fold_asks`]) says the hash reads **128-144 BYTES AN ASK - 0.02 MB a

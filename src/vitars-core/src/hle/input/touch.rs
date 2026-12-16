@@ -114,7 +114,7 @@ fn fill_touch(ctx: &mut GuestCtx, st: &mut VitaState, port: u32, data: u32, nbuf
         now[off + 2..off + 4].copy_from_slice(&p.x.to_le_bytes());
         now[off + 4..off + 6].copy_from_slice(&p.y.to_le_bytes());
     }
-    // >>> ONE BUFFER PER PANEL SAMPLE SINCE THE LAST READ, OLDEST FIRST - not `nBufs` copies of
+    // ONE BUFFER PER PANEL SAMPLE SINCE THE LAST READ, OLDEST FIRST - not `nBufs` copies of
     // this one. The panel samples at 60 Hz and a read returns what it took since the previous
     // read, each sample with its own timestamp. MEASURED: a pool title reads 4 buffers every
     // ~66 ms and drives its aim and power meter off the movement BETWEEN them; four identical
@@ -131,7 +131,7 @@ fn fill_touch(ctx: &mut GuestCtx, st: &mut VitaState, port: u32, data: u32, nbuf
         }
         None => 1,
     };
-    // >>> A PEEK FILLS EVERY BUFFER IT ASKS FOR. `sceTouchPeek` does not consume: like the pad's
+    // A PEEK FILLS EVERY BUFFER IT ASKS FOR. `sceTouchPeek` does not consume: like the pad's
     // peek it copies the newest `nBufs` samples of the panel's ring, so every slot the title
     // asked for is a real sample. Filling only the window since the last call left the rest of
     // the title's buffer as whatever its stack held. MEASURED on an action title: it peeks 16

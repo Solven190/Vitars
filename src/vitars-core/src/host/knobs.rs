@@ -553,7 +553,7 @@ mod tests {
         const EXEMPT: &[(&str, &str)] = &[];
         let root = workspace_root();
         let mut missing = Vec::new();
-        // >>> LOOK AT EVERY LINE OF EVERY SOURCE, NOT AT THE LINE THE INDEX RECORDED.
+        // LOOK AT EVERY LINE OF EVERY SOURCE, NOT AT THE LINE THE INDEX RECORDED.
         // `scan_sources` keeps ONE site per knob and prefers the best-DOCUMENTED one, which is
         // usually the doc comment above the read rather than the read itself. Checking only
         // that line asks "is this doc comment a call?", the answer is no for every well

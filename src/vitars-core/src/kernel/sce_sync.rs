@@ -42,7 +42,7 @@ const SCE_KERNEL_ERROR_UNKNOWN_COND_ID: u32 = 0x8002_81A1;
 /// semaphore's `maxCount`. From vitasdk `psp2/kernel/error.h`.
 const SCE_KERNEL_ERROR_SEMA_OVF: u32 = 0x8002_8103;
 
-// --- mutex ---
+// mutex
 
 /// SceUID sceKernelCreateMutex(const char *name, SceUInt attr, int initCount,
 ///     SceKernelMutexOptParam *option)
@@ -196,7 +196,7 @@ pub(super) fn cancel_mutex(
     }
 }
 
-// --- semaphore ---
+// semaphore
 
 /// SceUID sceKernelCreateSema(const char *name, SceUInt attr, int initVal,
 ///     int maxVal, SceKernelSemaOptParam *option)
@@ -647,7 +647,7 @@ pub(super) fn cancel_sema(
     }
 }
 
-// --- condition variable ---
+// condition variable
 
 /// SceUID sceKernelCreateCond(const char *name, SceUInt attr, SceUID mutexId,
 ///     const SceKernelCondOptParam *option)
@@ -782,7 +782,7 @@ pub(super) fn signal_cond_to(ctx: &mut GuestCtx, st: &mut VitaState) {
     ctx.ret(0);
 }
 
-// --- event flag ---
+// event flag
 
 /// SceUID sceKernelCreateEventFlag(const char *name, int attr, int initPattern,
 ///     SceKernelEventFlagOptParam *opt)
@@ -1164,7 +1164,7 @@ const SCE_KERNEL_ERROR_EVF_COND: u32 = 0x8002_80E3;
 /// `SCE_KERNEL_ERROR_UNKNOWN_EVF_ID` (`psp2/kernel/error.h`): a wait on an event-flag uid that
 /// names no event flag.
 ///
-/// >>> THIS IS THE DIFFERENCE BETWEEN AN ERROR AND A PERMANENT STALL, AND IT WAS MEASURED.
+/// THIS IS THE DIFFERENCE BETWEEN AN ERROR AND A PERMANENT STALL, AND IT WAS MEASURED.
 /// A football title's loader thread calls `sceKernelWaitEventFlag(0x0, 1, 4, 0)` - uid **0**, an
 /// uninitialised `SceUID` - exactly once, and parked there for the rest of the run. The title
 /// screen then kept queueing UI commands with nothing draining them until it overran its own
@@ -1249,7 +1249,7 @@ fn do_poll_event_flag(
     }
 }
 
-// --- reader/writer lock ---
+// reader/writer lock
 
 /// `SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID` and siblings, from `psp2/kernel/error.h`.
 const SCE_KERNEL_ERROR_UNKNOWN_RW_LOCK_ID: u32 = 0x8002_81E1;
@@ -1437,7 +1437,7 @@ pub(super) fn cancel_rwlock(
     }
 }
 
-// --- delete / close ---
+// delete / close
 
 /// int sceKernelDeleteMutex(SceUID id): destroy the mutex, releasing parked lockers
 /// with WAIT_DELETE; an unknown id reports itself instead of succeeding.
@@ -1542,7 +1542,7 @@ const SCE_KERNEL_ERROR_TIMER_COUNTING: u32 = 0x8002_7303;
 const SCE_KERNEL_ERROR_TIMER_STOPPED: u32 = 0x8002_7304;
 const SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID: u32 = 0x8002_8241;
 
-// --- virtual timers ---
+// virtual timers
 //
 // A Vita timer is a stopwatch and an event object: create it, start it, read it back,
 // or arm an event on it and wait. The
@@ -1774,7 +1774,7 @@ pub(super) fn set_timer_time_wide(ctx: &mut GuestCtx, st: &mut VitaState) {
     };
 }
 
-/// >>> A THREAD WHOSE TIMER STEPS FAR BETWEEN TWO OF ITS OWN READS, said once per (thread,
+/// A THREAD WHOSE TIMER STEPS FAR BETWEEN TWO OF ITS OWN READS, said once per (thread,
 /// timer). A title's front end that polls a kernel timer every tick and treats a long step as
 /// "the app was suspended" stops updating - a stall with every thread idle and nothing
 /// blocked. MEASURED (10-06, a football title on the phone): the front end skips its state
@@ -1926,7 +1926,7 @@ fn timer_not_found(st: &VitaState, id: i32, what: &str) -> i32 {
     SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID as i32
 }
 
-// --- time ---
+// time
 
 /// SceUInt64 sceKernelGetSystemTimeWide(void)
 /// A 64-bit return goes in r0 (low) and r1 (high), so this is hand-written rather

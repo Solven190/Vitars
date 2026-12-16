@@ -4,7 +4,7 @@ use crate::gpu_state::{
 use vitars_platform::gpu::{
     float_color_format, raw64_color_format, BlockFamily, BlockFormat, CompressedData, CompressedUpload, DrawSpace, RenderScene, TexelSeam, GXM_VERTEX_STRIDE,
 };
-// >>> HASHED WITH FxHash, NOT SipHash. Every one of these is probed per DRAW - the
+// HASHED WITH FxHash, NOT SipHash. Every one of these is probed per DRAW - the
 // pipeline cache, the sampler bind groups, the view cache, the packed-geometry memo -
 // and a race frame submits hundreds of draws each naming several of them. See
 // `crate::fasthash` for what that trade is and why the keys here make it a safe one.
@@ -236,7 +236,7 @@ const GXM_DEPTH_SHADER: &str = r#"
 struct DU { depth_min: f32, depth_scale: f32, mode: u32, konst: f32, fit_a: f32, fit_c: f32, pad0: f32, pad1: f32 };
 @group(0) @binding(0) var srcDepth: texture_depth_2d;
 @group(0) @binding(1) var<uniform> du: DU;
-// >>> A SAMPLER, BECAUSE `textureLoad` IS REFUSED ON DEPTH IN COMPATIBILITY MODE.
+// A SAMPLER, BECAUSE `textureLoad` IS REFUSED ON DEPTH IN COMPATIBILITY MODE.
 // `textureSampleLevel` with a NON-FILTERING sampler is legal in both regimes and is exact:
 // `pos.xy` is already at pixel centres, so dividing by the dimensions lands on the texel centre
 // and nearest sampling returns that texel unchanged. One path serves both regimes, which is
@@ -638,7 +638,7 @@ use vitars_platform::gpu::{
 /// ones is not being diagnosed by them, it is being buried by them - and the volume is
 /// itself measurable in the frame (see `GxmRenderer::chain_shapes_seen`).
 ///
-/// >>> SIX WAS TOO FEW, AND IT HID THE FRAME THE DIAGNOSTIC EXISTS FOR. One title's flat
+/// SIX WAS TOO FEW, AND IT HID THE FRAME THE DIAGNOSTIC EXISTS FOR. One title's flat
 /// frame - a whole screen of clear colour with a single live tile in it - has a shape all
 /// of its own, and the cap was reached long before it happened, so the one line that would
 /// have named it was never printed. The cap is here to stop a title that changes structure
@@ -798,7 +798,7 @@ struct DisplayImage {
     /// Whether the bytes in `tex` are sRGB-ENCODED, i.e. whether the pass that last drew
     /// this image rendered through `view_srgb`.
     ///
-    /// >>> IT IS THE IMAGE'S OWN STATE, NOT THE CURRENT SCENE'S. A pass that SAMPLES this
+    /// IT IS THE IMAGE'S OWN STATE, NOT THE CURRENT SCENE'S. A pass that SAMPLES this
     /// image is usually not the pass that WROTE it - an offscreen scene reading the
     /// previous frame's display buffer has its own target and its own gamma mode - so
     /// asking the scene in hand whether to decode gives the wrong answer exactly when the
@@ -938,8 +938,8 @@ pub struct GxmRenderer {
     /// frame rather than to make the failure survivable.
     gxp_arenas: Vec<GxpArenaSlot>,
 
-    /// >>> THE ARENA UPLOAD'S STAGING BELT - the path that replaces `queue.write_buffer`
-    /// >>> for bulk per-frame geometry, because on a real device that call BLOCKS.
+    /// THE ARENA UPLOAD'S STAGING BELT - the path that replaces `queue.write_buffer`
+    /// for bulk per-frame geometry, because on a real device that call BLOCKS.
     ///
     /// # The measurement
     /// On the user's phone (PowerVR D-series, Chrome Android), inside one gameplay frame:
@@ -992,11 +992,11 @@ pub struct GxmRenderer {
     uniform_stride: u64,
     /// That alignment itself, kept so `prepare` does not have to ask the device again.
     ///
-    /// >>> `Device::limits()` IS A BOUNDARY CROSSING IN THE BROWSER. wgpu's WebGPU backend
-    /// > > > answers it by reading the live `GPUSupportedLimits` object and building a whole
-    /// > > > `wgt::Limits` from it - `map_wgt_limits` shows up by name in a V8 worker profile of
-    /// > > > a race. It was being asked once per PASS, sixteen times a frame, for a constant the
-    /// > > > device fixed when it was created.
+    /// `Device::limits()` IS A BOUNDARY CROSSING IN THE BROWSER. wgpu's WebGPU backend
+    /// answers it by reading the live `GPUSupportedLimits` object and building a whole
+    /// `wgt::Limits` from it - `map_wgt_limits` shows up by name in a V8 worker profile of
+    /// a race. It was being asked once per PASS, sixteen times a frame, for a constant the
+    /// device fixed when it was created.
     uniform_align: u64,
     /// The caller's target colour format, needed to size the supersampled offscreen
     /// colour target (its format must match the scene pipelines' target).
@@ -1044,8 +1044,8 @@ pub struct GxmRenderer {
     /// pass that fills them writes AND by the extent it is rasterised at. Persistent
     /// across frames (a title reuses the same few targets every frame).
     ///
-    /// >>> ONE GUEST ADDRESS CAN CARRY TWO LIVE RENDER TARGETS OF DIFFERENT EXTENTS IN THE
-    /// >>> SAME FRAME, AND KEYING ON THE ADDRESS ALONE DESTROYED ONE OF THEM EVERY FRAME.
+    /// ONE GUEST ADDRESS CAN CARRY TWO LIVE RENDER TARGETS OF DIFFERENT EXTENTS IN THE
+    /// SAME FRAME, AND KEYING ON THE ADDRESS ALONE DESTROYED ONE OF THEM EVERY FRAME.
     ///
     /// This was `HashMap<u32, RttSurface>`, and `ensure_rtt` read a changed extent at a
     /// known address as "the guest resized its target" and REBUILT it - which discards the
@@ -1066,7 +1066,7 @@ pub struct GxmRenderer {
     /// surface of another size), and their doc comments state it. One entry per SHAPE, so
     /// neither target recreates the other and each reader gets the one it declared.
     rtt: HashMap<(u32, u32, u32), RttSurface>,
-    /// >>> THE FRAME EACH TARGET WAS LAST TOUCHED IN - see `reclaim_stale_rtt`.
+    /// THE FRAME EACH TARGET WAS LAST TOUCHED IN - see `reclaim_stale_rtt`.
     ///
     /// The comment above says "a title reuses the same few targets every frame", and on a
     /// steady screen it does. Across a SESSION it does not: the key is a guest address, an
@@ -1088,7 +1088,7 @@ pub struct GxmRenderer {
     /// frame where the two never disagree, which is every frame of a title that does not
     /// recycle. See `report_rtt_extent_mismatch`.
     ///
-    /// >>> DELIBERATELY STILL KEYED BY ADDRESS ALONE, unlike `rtt` beside it. The judgement
+    /// DELIBERATELY STILL KEYED BY ADDRESS ALONE, unlike `rtt` beside it. The judgement
     /// this records is "the GUEST has freed whatever was at this address and put an
     /// ordinary texture there", which is a statement about the ADDRESS and not about any
     /// one target held at it - so it blocks every target there, which is the conservative
@@ -1140,8 +1140,8 @@ pub struct GxmRenderer {
     /// CLEARS a target first (the first one into it each frame) and which reads need a
     /// snapshot.
     ///
-    /// >>> THE EXTENT IS IN THE KEY BECAUSE "THE FIRST PASS INTO THIS TARGET" IS A QUESTION
-    /// >>> ABOUT A TARGET, NOT ABOUT AN ADDRESS. See `rtt` for the two-targets-one-address
+    /// THE EXTENT IS IN THE KEY BECAUSE "THE FIRST PASS INTO THIS TARGET" IS A QUESTION
+    /// ABOUT A TARGET, NOT ABOUT AN ADDRESS. See `rtt` for the two-targets-one-address
     /// measurement: with the address alone, the 4-draw 512x1024 pass at 0x8e20b030 counted
     /// the 41-draw 256x256 pass as "already rendered here" and neither cleared nor loaded
     /// correctly. The flattening into the address-keyed map the SAMPLER path consumes
@@ -1191,8 +1191,8 @@ pub struct GxmRenderer {
     /// the same `(address, width, height)` key `rtt` uses - so the frame's first pass into
     /// it can LOAD what the last frame left instead of clearing.
     ///
-    /// >>> A GXM TILER LOADS THE COLOUR SURFACE AT `sceGxmBeginScene`, so a target a title
-    /// >>> ACCUMULATES INTO ACROSS FRAMES keeps its pixels on the console and cannot here.
+    /// A GXM TILER LOADS THE COLOUR SURFACE AT `sceGxmBeginScene`, so a target a title
+    /// ACCUMULATES INTO ACROSS FRAMES keeps its pixels on the console and cannot here.
     ///
     /// MEASURED on a baseball title, and it cost that title its whole ambient light. It
     /// keeps a 128x128 PROBE ATLAS - 8 columns x 16 rows of 16x8 cells, 128 slots - paints
@@ -1257,8 +1257,8 @@ pub struct GxmRenderer {
     /// display). Registering the display image there made the two roles evict each other
     /// every frame and broke the very menu it fixed.
     ///
-    /// >>> THAT EVICTION IS GONE - `rtt` is keyed by `(address, width, height)` now, for
-    /// >>> exactly the same class of collision (see `rtt`) - AND THIS MAP STAYS ANYWAY.
+    /// THAT EVICTION IS GONE - `rtt` is keyed by `(address, width, height)` now, for
+    /// exactly the same class of collision (see `rtt`) - AND THIS MAP STAYS ANYWAY.
     ///
     /// The rest of the reasoning never depended on the keying: the image is at the
     /// CALLER's resolution rather than the guest's (see below), it is rendered into a
@@ -1287,7 +1287,7 @@ pub struct GxmRenderer {
     /// views are different textures - binding the live one where the snapshot is meant
     /// would make the target its own input.
     ///
-    /// >>> STILL THE SAMPLED ADDRESS, NOT THE `rtt` KEY, and deliberately: this names the
+    /// STILL THE SAMPLED ADDRESS, NOT THE `rtt` KEY, and deliberately: this names the
     /// view the SAMPLER path resolved for a draw, and that path resolves by ADDRESS and by
     /// RANGE (see `rendered_alias` - a title samples a 960x544 target through a 1920x1088
     /// descriptor 256 bytes in, and matching the extent would miss it entirely). The draw
@@ -1300,7 +1300,7 @@ pub struct GxmRenderer {
     /// rendered into, keyed by the guest address of face 0 (which is the cube texture's own
     /// `data_addr`).
     ///
-    /// >>> BY ADDRESS ALONE, because that is how the SAMPLER names a cube: the guest's own
+    /// BY ADDRESS ALONE, because that is how the SAMPLER names a cube: the guest's own
     /// texture declares `data_addr` and `faces == 6`, and `prepare` looks it up by that
     /// address. The face EXTENT is not lost - it is in `CubeFromRenders::size`, and
     /// `assemble_rendered_cubes` now searches the extents `rtt_rendered` actually holds at
@@ -1344,8 +1344,8 @@ pub struct GxmRenderer {
     /// it can require the same answer twice before reporting. See that function for why
     /// one frame is not enough to ask the question on.
     orphan_candidate: Option<u32>,
-    /// >>> THE GUEST'S OWN DISPLAY BUFFERS FOR THE FRAME BEING ENCODED - every address it
-    /// >>> passed to `sceDisplaySetFrameBuf` while this frame's scenes were captured.
+    /// THE GUEST'S OWN DISPLAY BUFFERS FOR THE FRAME BEING ENCODED - every address it
+    /// passed to `sceDisplaySetFrameBuf` while this frame's scenes were captured.
     ///
     /// Set by the frontend before [`Self::encode_chain`] (see `set_presented`), and EMPTY
     /// on a frontend that does not supply it, which is exactly the behaviour that shipped
@@ -1470,14 +1470,14 @@ pub struct GxmRenderer {
     /// call the submit has happened, and WebGPU defines `destroy()` on a buffer with work
     /// in flight as completing that work before releasing the memory.
     ///
-    /// >>> THE INVARIANT THIS RELIES ON, stated because it is now load-bearing rather than
-    /// > > > merely true: **each caller creates one encoder, calls `encode_chain` ONCE on it, and
-    /// > > > submits before calling again.** All of them do - `vitars-desktop/retail.rs`,
-    /// > > > `vitars-native/wgpu_render.rs`, `vitars-web/lib.rs`, and the `encode` wrapper,
-    /// > > > which forwards a single scene. A caller that encoded two chains into one
-    /// > > > un-submitted encoder would have the second frame's start destroy the first frame's
-    /// > > > arenas out from under recorded commands, so if that ever becomes a shape this
-    /// > > > renderer supports, the graveyard has to be keyed to the SUBMISSION, not to the call.
+    /// THE INVARIANT THIS RELIES ON, stated because it is now load-bearing rather than
+    /// merely true: **each caller creates one encoder, calls `encode_chain` ONCE on it, and
+    /// submits before calling again.** All of them do - `vitars-desktop/retail.rs`,
+    /// `vitars-native/wgpu_render.rs`, `vitars-web/lib.rs`, and the `encode` wrapper,
+    /// which forwards a single scene. A caller that encoded two chains into one
+    /// un-submitted encoder would have the second frame's start destroy the first frame's
+    /// arenas out from under recorded commands, so if that ever becomes a shape this
+    /// renderer supports, the graveyard has to be keyed to the SUBMISSION, not to the call.
     retired_buffers: Vec<wgpu::Buffer>,
     /// Retired buffers kept for reuse rather than freed - see [`BufferPool`], which carries
     /// the measurement that made it necessary.
@@ -1522,8 +1522,8 @@ pub struct GxmRenderer {
     /// staging buffer that holds the plane at a buffer-texture copy's pitch. See `store_mirror`.
     stencil_row_copy: Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>,
     stencil_staging: Option<wgpu::Buffer>,
-    /// >>> THE DEPTH-STENCIL A FORCE_STORE PASS LEFT IN MEMORY, by (depth address, width,
-    /// >>> height) - what a later FORCE_LOAD pass at that address starts from.
+    /// THE DEPTH-STENCIL A FORCE_STORE PASS LEFT IN MEMORY, by (depth address, width,
+    /// height) - what a later FORCE_LOAD pass at that address starts from.
     ///
     /// Every render target here has its OWN depth attachment, so two passes into different
     /// colour targets never shared depth - and on the console they do whenever the guest
@@ -1551,7 +1551,7 @@ pub struct GxmRenderer {
     rtt_hits: usize,
     /// Every chain SHAPE already reported, as a 64-bit fold. See the `gxm chain:` line.
     ///
-    /// >>> A SINGLE-SLOT MEMO WAS A PER-FRAME DIAGNOSTIC IN DISGUISE, AND IT WAS MEASURED.
+    /// A SINGLE-SLOT MEMO WAS A PER-FRAME DIAGNOSTIC IN DISGUISE, AND IT WAS MEASURED.
     ///
     /// This was `Option<String>`, holding the last line, on the reasoning that "a title
     /// whose frame structure is stable pays one line for a run". A race's structure is not
@@ -1576,7 +1576,7 @@ pub struct GxmRenderer {
     /// How many frames this renderer has been handed, counted so the `gxm chain:` line can
     /// say WHICH one a shape was first seen on.
     ///
-    /// >>> WITHOUT IT THE LINE READS AS PER-FRAME AND IS NOT. The report fires once per
+    /// WITHOUT IT THE LINE READS AS PER-FRAME AND IS NOT. The report fires once per
     /// distinct shape, so a log's second chain line can be the 40th frame, and a reader
     /// comparing "the first line" against "the last line" is comparing two shapes, not two
     /// frames. MEASURED: a session read a 5-draw overlay pass in the first line against a
@@ -1594,8 +1594,8 @@ pub struct GxmRenderer {
     /// guest's real shaders; a pair that fails to link falls back to the fixed-function
     /// pipelines above. Disabled -> zero cost (the payload is simply ignored).
     gxp: GxpLive,
-    /// >>> THE SIX PER-PASS STAGING ARENAS WERE POOLED ON `self` HERE, AND IT WAS
-    /// > > > REVERTED. Kept as a note because the reasoning that made it look free is the trap.
+    /// THE SIX PER-PASS STAGING ARENAS WERE POOLED ON `self` HERE, AND IT WAS
+    /// REVERTED. Kept as a note because the reasoning that made it look free is the trap.
     ///
     /// `encode_pass` opens each pass with six `Vec::new()`, so each grows from zero by
     /// doubling as several hundred draws append - which a sampler profile charges to the
@@ -1613,7 +1613,7 @@ pub struct GxmRenderer {
     /// "a render-side change cannot move guest `cpu`" argument was wrong. It reasons about
     /// call graphs; the allocator is shared.
     ///
-    /// >>> TRIED AGAIN, WITH THE BOUND THE NOTE ASKS FOR: see `pass_arenas` below.
+    /// TRIED AGAIN, WITH THE BOUND THE NOTE ASKS FOR: see `pass_arenas` below.
     /// The six per-pass staging arenas, held across passes and frames with their CAPACITY
     /// BOUNDED - the retry the note above asks for.
     ///
@@ -1635,7 +1635,7 @@ pub struct GxmRenderer {
     chain_phases: EncodePhases,
 }
 
-// ==================== Live GXP->WGSL recompiler path ====================
+// Live GXP->WGSL recompiler path
 //
 // When enabled (`VITARS_GXP_LIVE`), a draw that carries the guest's real vertex +
 // fragment `SceGxmProgram` blobs (see [`super::GxpRecompile`]) is rendered with those

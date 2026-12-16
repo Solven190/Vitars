@@ -217,7 +217,7 @@ fn add_noise_to_spectrum(channel: &mut Channel, index: i32, count: i32) {
     }
 }
 
-// --- band-extension scale tables (band_extension.c) ------------------------------
+// band-extension scale tables (band_extension.c)
 
 static BEX_MODE0_BANDS3: [[f64; 32]; 5] = [
     [

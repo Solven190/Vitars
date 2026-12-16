@@ -375,8 +375,8 @@ pub struct SchedCore<E: GuestEngine, H: ImportDispatch> {
     /// thread consumes the token instead of parking. That is the same contract a condition
     /// variable's wakeup token has, and for the same reason.
     wake_tokens: std::collections::HashSet<i32>,
-    /// >>> THE SLOTS THAT ARE NOT FINISHED, ASCENDING. Every scheduler pass iterates THIS,
-    /// > > > never `threads`.
+    /// THE SLOTS THAT ARE NOT FINISHED, ASCENDING. Every scheduler pass iterates THIS,
+    /// never `threads`.
     ///
     /// A finished thread keeps its slot for the whole run - the index is stable and the exit
     /// code outlives the thread ([[vitars-finished-threads-must-be-released]]) - so the
@@ -464,7 +464,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             // is shared state the host reads and writes directly - today the kernel mutex
             // table - and it needs the address, not the slot writer.
             core.host.lock().unwrap().set_mirror_base(base);
-            // >>> THE BLOCK EXISTING IS NOT EVIDENCE THAT A READ WAS INLINED, and a host
+            // THE BLOCK EXISTING IS NOT EVIDENCE THAT A READ WAS INLINED, and a host
             // with no mirror writer is an ordinary build - a mock in a scheduler test -
             // not the defect this used to guard, so the assertion that every such build
             // fills a slot would be false.
@@ -482,7 +482,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         let Some(base) = self.engine.mirror_base() else {
             return 0;
         };
-        // >>> GATHER, THEN WRITE ONCE. This runs before EVERY resume, and a resume is the
+        // GATHER, THEN WRITE ONCE. This runs before EVERY resume, and a resume is the
         // scheduler's unit of work - MEASURED at 544-789 rounds a frame on one title.
         //
         // Writing the slots one at a time was one `write_mem` per slot, and on the browser
@@ -932,7 +932,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         // lightweight-mutex take, and a resumed thread must read its own id from the first
         // instruction - not the previous thread's until it happens to call the host.
         let thid = self.threads[idx].thread.thid();
-        // >>> HOW MANY OTHER THREADS COULD RUN INSTEAD, told to the host AT THE PICK.
+        // HOW MANY OTHER THREADS COULD RUN INSTEAD, told to the host AT THE PICK.
         //
         // A `sceKernelDelayThread(0)` is "give someone else the CPU", and with nobody to give
         // it to the kernel returns to the caller. This scheduler could not say that: every
@@ -1255,7 +1255,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
     /// and wake what expires - how a frame-pacing / timed condition wait makes progress
     /// without a real signaller. Only purely infinite waits with no timer deadlock.
     pub fn handle_idle(&mut self) -> IdleStep {
-        // >>> DELIVER WHAT IS ALREADY OWED BEFORE CONCLUDING NOTHING CAN RUN.
+        // DELIVER WHAT IS ALREADY OWED BEFORE CONCLUDING NOTHING CAN RUN.
         //
         // A wake is produced by the host (a timer expiring, a signal, an I/O completion)
         // and APPLIED by `drain`. Those are separate steps, and a wake produced after the
@@ -1297,7 +1297,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 h.clock_us(),
             )
         };
-        // >>> AN OUTSTANDING TRANSFER AND A PENDING TIMED WAIT ARE HONOURED IN TIME ORDER.
+        // AN OUTSTANDING TRANSFER AND A PENDING TIMED WAIT ARE HONOURED IN TIME ORDER.
         //
         // Both are things that complete on their own while no guest code runs, and both
         // are counted in microseconds at the same rate - one display frame of game time
@@ -1364,7 +1364,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 IdleStep::Continue
             }
             None => {
-                // >>> A DEADLOCK IS THE ONE MOMENT THE WAIT STATE IS THE WHOLE ANSWER, and
+                // A DEADLOCK IS THE ONE MOMENT THE WAIT STATE IS THE WHOLE ANSWER, and
                 // it used to be the one moment nothing printed it. `Deadlock([..])` names the
                 // blocked THREADS and not what any of them is waiting ON, so the report is a
                 // list of numbers - and a run that stops this way looks, from the outside,
@@ -1663,7 +1663,7 @@ where
             // The scheduler's own work is timed; the RESUME between them is not,
             // because resuming runs the guest (see `Phase::SchedOverhead`).
             //
-            // >>> THE THREE PARTS ARE CHARGED SEPARATELY, AND THE BROWSER ALREADY DID IT THIS
+            // THE THREE PARTS ARE CHARGED SEPARATELY, AND THE BROWSER ALREADY DID IT THIS
             // WAY. This loop used to charge the pick, the IDLE STEP and the DRAIN all to
             // `SchedOverhead`, so the native "scheduler: pick" line was three unrelated costs
             // added together - an idle round jumps the clock and wakes waiters, a drain takes

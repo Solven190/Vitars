@@ -32,12 +32,12 @@ pub(super) struct DisplayController {
     sync_seen: bool,
     /// The `(width, height)` of the buffer the guest last handed `sceDisplaySetFrameBuf`.
     ///
-    /// >>> A TITLE MAY PRESENT A BUFFER SMALLER THAN THE PANEL AND LET THE HARDWARE SCALE IT.
-    /// > > > The display controller stretches whatever this struct describes onto the 960x544 panel,
-    /// > > > so a front end that wants the frame rate more than the pixels renders 640x368 and
-    /// > > > declares it. Composing that pass at the size it rasterised and stopping there puts the
-    /// > > > whole screen in the top-left corner with black around it - MEASURED on one title's
-    /// > > > menus. Every frontend that presents has to ask for this and scale.
+    /// A TITLE MAY PRESENT A BUFFER SMALLER THAN THE PANEL AND LET THE HARDWARE SCALE IT.
+    /// The display controller stretches whatever this struct describes onto the 960x544 panel,
+    /// so a front end that wants the frame rate more than the pixels renders 640x368 and
+    /// declares it. Composing that pass at the size it rasterised and stopping there puts the
+    /// whole screen in the top-left corner with black around it - MEASURED on one title's
+    /// menus. Every frontend that presents has to ask for this and scale.
     ///
     /// Starts at the panel size, which is what every title that renders today declares, so a
     /// run that never calls the setter behaves as it always did.

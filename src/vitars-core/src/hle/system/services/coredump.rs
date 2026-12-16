@@ -84,7 +84,7 @@ pub(in crate::vita) fn write_user_data(_st: &mut VitaState) -> i32 {
     SCE_COREDUMP_ERROR_NO_USER_DATA
 }
 
-// --- SceNp: the offline account surface ---------------------------------------
+// SceNp: the offline account surface
 //
 // There is no PSN account and no network here, and the ONE thing every call below has
 // in common is that pretending otherwise is worse than refusing: a title handed a

@@ -363,7 +363,7 @@ pub(in crate::vita) fn set_region_clip(
     0
 }
 
-// --- Getters ----------------------------------------------------------------
+// Getters
 
 /// SceGxmColorFormat sceGxmColorSurfaceGetFormat(const SceGxmColorSurface *surface)
 /// Returns the exact format the guest set on this surface (recorded at
@@ -555,7 +555,7 @@ pub(in crate::vita) fn param_get_semantic_index(ctx: &mut GuestCtx, _st: &mut Vi
     param_semantic_word(ctx, param.addr()) >> GXM_SEMANTIC_INDEX_SHIFT
 }
 
-// --- Sampler state ----------------------------------------------------------
+// Sampler state
 
 /// The fields of `SceGxmTexture` CONTROL WORD 0, as `(byte offset, bit shift, mask)`.
 ///
@@ -984,7 +984,7 @@ pub(in crate::vita) fn set_uniform_buffer(ctx: &mut GuestCtx, stage: &'static st
     ctx.ret(0);
 }
 
-// --- Texture getters (read back the sticky sampler/format state) -------------
+// Texture getters (read back the sticky sampler/format state)
 
 /// unsigned int sceGxmTextureGetMipmapCountUnsafe(const SceGxmTexture *texture)
 ///
@@ -1073,7 +1073,7 @@ pub(in crate::vita) fn texture_get_stride(ctx: &mut GuestCtx, st: &mut VitaState
     ctx.ret(stride);
 }
 
-// --- Color surface getters/setters beyond format ----------------------------
+// Color surface getters/setters beyond format
 
 /// void *sceGxmColorSurfaceGetData(const SceGxmColorSurface *surface)
 #[hostcall]
@@ -1162,7 +1162,7 @@ pub(in crate::vita) fn color_surface_set_gamma_mode(
             size = format_args!("{}x{}", s.width, s.height),
             "colorSurfaceSetGammaMode"
         );
-        // >>> SAY WHICH WAY THE MODE WENT.
+        // SAY WHICH WAY THE MODE WENT.
         // This line used to read "GAMMA-CORRECT writes on the surface ..." for every call,
         // including the ones passing mode 0 - which is the guest turning gamma OFF. So the
         // most common reading of this diagnostic (`mode 0x0` beside the word GAMMA-CORRECT)
@@ -1191,7 +1191,7 @@ pub(in crate::vita) fn color_surface_set_gamma_mode(
     0
 }
 
-// --- Render-target sizing + GPU notification region -------------------------
+// Render-target sizing + GPU notification region
 
 /// int sceGxmGetRenderTargetMemSize(const SceGxmRenderTargetParams *params,
 ///     unsigned int *driverMemSize)
@@ -1220,7 +1220,7 @@ pub(in crate::vita) fn get_notification_region(ctx: &mut GuestCtx, st: &mut Vita
     ctx.ret(region);
 }
 
-// --- Program reflection: default uniform buffer size + pass type ------------
+// Program reflection: default uniform buffer size + pass type
 
 /// unsigned int sceGxmProgramGetDefaultUniformBufferSize(const SceGxmProgram *program)
 ///
@@ -1260,7 +1260,7 @@ pub(in crate::vita) fn fragment_program_get_pass_type(st: &mut VitaState, fragme
 /// `SCE_GXM_PASS_TYPE_MASK_UPDATE` (`psp2/gxm.h`).
 pub(in crate::vita) const SCE_GXM_PASS_TYPE_MASK_UPDATE: u32 = 0x0600_0000;
 
-// --- Precomputed draw family ------------------------------------------------
+// Precomputed draw family
 
 /// unsigned int sceGxmGetPrecomputedDrawSize(const SceGxmVertexProgram *vertexProgram)
 /// The guest allocates a memblock of this size for a `SceGxmPrecomputedDraw`. The
@@ -1375,7 +1375,7 @@ pub(in crate::vita) fn draw_precomputed(ctx: &mut GuestCtx, st: &mut VitaState) 
     ctx.ret(0);
 }
 
-// --- Precomputed vertex/fragment state family -------------------------------
+// Precomputed vertex/fragment state family
 //
 // A precomputed state bundles one shader stage's default uniform buffer + textures
 // into a guest struct the game builds once and binds per draw (one title draws
@@ -1531,7 +1531,7 @@ pub(in crate::vita) fn set_precomputed_fragment_state(
     0
 }
 
-// --- Depth/stencil surface ---------------------------------------------------
+// Depth/stencil surface
 //
 // Unlike a colour surface (whose emit words are opaque hardware state, so we keep our
 // own tagged mirror), `SceGxmDepthStencilSurface`'s layout IS published in vitasdk

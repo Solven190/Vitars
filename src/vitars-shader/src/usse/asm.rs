@@ -715,7 +715,7 @@ pub fn pack(
     mask: [bool; 4],
     scale: bool,
 ) -> Result<u64, AsmError> {
-    // >>> AN INTERNAL DESTINATION IS THE RESERVED TOP OF THE **TEMP** SELECTOR'S RANGE, so its
+    // AN INTERNAL DESTINATION IS THE RESERVED TOP OF THE **TEMP** SELECTOR'S RANGE, so its
     // selector is Temp's and only its NUMBER says it is internal - exactly as `Dest::fields6`
     // reads it for the six-bit groups. This once fell through to the catch-all and refused every
     // internal destination while the number field below went to the trouble of encoding one; the
@@ -767,7 +767,7 @@ pub fn pack(
     word |= dest_n << 21;
     word |= src_sel << 30;
     word |= u64::from(src_reg / 2) << 8;
-    // >>> AN F32 SOURCE IS A REGISTER PAIR PER FIELD, and components 2 and 3 come from the
+    // AN F32 SOURCE IS A REGISTER PAIR PER FIELD, and components 2 and 3 come from the
     // SECOND field (`src2_n`, 6:1, bank 29:28) - see `decode_grp_pack`. The compiler sets it to
     // the NEXT pair for a plain vec4, which is the vector this function means. It used to leave
     // the field zero, so any F32 source reading `.z`/`.w` read them from `r[0]` instead, and the
@@ -837,7 +837,7 @@ pub fn pack(
 
 /// Assemble a group-0x09 VTST: `p<pdst> = (alu(src1, src2) cmp 0)`, the FLOAT families only.
 ///
-/// >>> WHY THIS GROUP, AND WHY NOW. A hardwired `Prec::F32` in the reference's float-TEST arm
+/// WHY THIS GROUP, AND WHY NOW. A hardwired `Prec::F32` in the reference's float-TEST arm
 /// was the FIRST divergence in five corpus programs across three titles: a VTST in the F16
 /// pipeline had its operands read as one 32-bit float by the oracle and as two HALVES by the
 /// shader, and the result is a PREDICATE - one bit that picks which arm of a branch runs. A unit
@@ -933,7 +933,7 @@ pub fn vtst(
     word |= n1 << 7;
     word |= n2;
 
-    // >>> AND IT IS DECODED BACK. Every field above is a second transcription of the decoder's
+    // AND IT IS DECODED BACK. Every field above is a second transcription of the decoder's
     // reading, and the inverted precision bit is exactly the sort that comes out backwards.
     let got = decode::decode(word);
     if got.blocked.is_some() {
@@ -1244,7 +1244,7 @@ pub fn load_index(src_bank: Bank, src_reg: u8, addend: u8) -> Result<u64, AsmErr
 
 /// Assemble a **KILL** (fragment discard), optionally predicated.
 ///
-/// >>> WHY THIS IS HERE AT ALL. 29 corpus blobs carry a `kill` and every one of them is an alpha
+/// WHY THIS IS HERE AT ALL. 29 corpus blobs carry a `kill` and every one of them is an alpha
 /// test, so what the render rig's discard path has ever been asked is one shape of one idiom.
 /// An authored case states the INTENT before anything runs - "this program discards, and these
 /// registers hold these values when it does" - so a divergence names which side is wrong rather
@@ -1281,7 +1281,7 @@ pub fn kill(pred: Predicate) -> Result<u64, AsmError> {
 
 /// Assemble a **DEPTHF**: replace the interpolated fragment depth with a scalar register.
 ///
-/// >>> NOT ONE CORPUS PROGRAM WRITES A FRAGMENT DEPTH. `Op::DepthF`'s reference arm and the
+/// NOT ONE CORPUS PROGRAM WRITES A FRAGMENT DEPTH. `Op::DepthF`'s reference arm and the
 /// render rig's depth capture are built and pinned by a Rust test, and the GPU half of that path
 /// is checked by nothing at all - which is the largest single hole left in the render rig, and
 /// the only one no amount of corpus work can close.
@@ -1303,7 +1303,7 @@ pub fn depthf(src_bank: Bank, src_reg: u8) -> Result<u64, AsmError> {
         Bank::SecondaryAttr => (1, 1),
         other => return Err(AsmError::SrcBank { which: 0, bank: other }),
     };
-    // >>> THE TOP FOUR TEMP NUMBERS NAME AN INTERNAL REGISTER, NOT A TEMPORARY. The decoder
+    // THE TOP FOUR TEMP NUMBERS NAME AN INTERNAL REGISTER, NOT A TEMPORARY. The decoder
     // reads 124..=127 in the `r` bank as i0..i3, so assembling `Temp[124]` would produce a word
     // that means something else - refused, rather than emitted and round-trip-failed, so the
     // error names the cause.
@@ -1346,8 +1346,8 @@ fn find_rswz2_dot_op2(c3_en: bool, want: [u8; 4]) -> Result<(u32, u32), AsmError
 
 /// Assemble a group-0x18 **DOT**: `dest = dot(src1, internal)` over 3 or 4 channels.
 ///
-/// >>> THIS IS THE FIRST ARITHMETIC A VERTEX PROGRAM DOES, and until now it could not be
-/// >>> written. A retail title's world vertex program is one repeating DOT - a 4x4 transform
+/// THIS IS THE FIRST ARITHMETIC A VERTEX PROGRAM DOES, and until now it could not be
+/// written. A retail title's world vertex program is one repeating DOT - a 4x4 transform
 /// into clip position - and the decoder's note on [`decode::repeat_extra_iterations`] records
 /// what reading it wrong costs: emitted once, the program produces a single scalar where a whole
 /// clip position belongs and the title renders a BLACK FRAME. That reading rests on a corpus
@@ -1427,7 +1427,7 @@ pub fn dot(
     if neg2 {
         return Err(AsmError::UnsupportedOp("the 0x18 DOT has no negate modifier for op2"));
     }
-    // >>> AND NO ABSOLUTE MODIFIER EITHER, because bit 46 is already spoken for. The field
+    // AND NO ABSOLUTE MODIFIER EITHER, because bit 46 is already spoken for. The field
     // tables name it `abs_op2`; [`decode::repeat_extra_iterations`] reads it as the MIDDLE BIT
     // of this group's repeat count at 46:44. A word cannot mean both, the corpus census that
     // settled the repeat reading never saw the bit set, and a modifier that silently multiplies
@@ -1445,7 +1445,7 @@ pub fn dot(
     set_field(&mut hi, high, "swz_mask1", m1)?;
     set_field(&mut hi, high, "swz_en", en)?;
 
-    // >>> THE REPEAT COUNT IS BITS 46:44, AND BIT 47 RIDES ALONGSIDE IT. The decoder's own
+    // THE REPEAT COUNT IS BITS 46:44, AND BIT 47 RIDES ALONGSIDE IT. The decoder's own
     // reading, and the field tables name those four bits `unk7 / abs_op2 / swz_en_strange1 /
     // swz_en_strange0` - so `abs_op2` above is bit 46, the middle bit of the count, and setting
     // the count after it is not an ordering accident. Writing the count through the three
@@ -1460,7 +1460,7 @@ pub fn dot(
             "a repeating DOT steps its destination one CHANNEL per iteration, so its mask must              name exactly one channel",
         ));
     }
-    // >>> BIT 47 IS SET ONLY ON A DOT THAT DOES NOT REPEAT. With a zero count it is what keeps
+    // BIT 47 IS SET ONLY ON A DOT THAT DOES NOT REPEAT. With a zero count it is what keeps
     // the field from reading as the blocked `0x0`. On a REPEATING dot it selects the
     // MOE-governed source walk (see the DP arm of `repeat_operands`), which 234 of the corpus's
     // 242 repeating DPs do not carry - so the intrinsic four-register walk is the default here,
@@ -1474,7 +1474,7 @@ pub fn dot(
     if decode::repeat_extra_iterations(word) != Some(extra_iterations) {
         return Err(AsmError::RoundTrip { what: "dot repeat count" });
     }
-    // >>> THE ROUND TRIP IS SPELLED OUT HERE RATHER THAN DELEGATED TO [`verify`], for one
+    // THE ROUND TRIP IS SPELLED OUT HERE RATHER THAN DELEGATED TO [`verify`], for one
     // reason: op2's `bank_sel` is its INTERNAL-REGISTER NUMBER, not a bank selector. The decoder
     // fills it from the two-bit `op2i` field - i1 comes back with `bank_sel == 1` - while
     // `expected_operand` derives a selector from the bank, which for an internal register is 0.
@@ -1513,8 +1513,8 @@ pub fn dot(
     Ok(word)
 }
 
-/// >>> THE SAME INSTRUCTION, SET TO REPEAT `extra` MORE TIMES - by SEARCHING for the field
-/// >>> values the decoder reads back as that count, never by restating where the field is.
+/// THE SAME INSTRUCTION, SET TO REPEAT `extra` MORE TIMES - by SEARCHING for the field
+/// values the decoder reads back as that count, never by restating where the field is.
 ///
 /// # Why this is a search and not an offset
 ///
@@ -2728,8 +2728,7 @@ mod tests {
         assert_eq!(set_field(&mut 0, high, "not_a_field", 0), Err(AsmError::NoSuchField("not_a_field")));
     }
 
-    // =========================================================================================
-    // >>> ENUMERATE THE ENCODABLE SPACE INSTEAD OF COLLECTING IT.
+    // ENUMERATE THE ENCODABLE SPACE INSTEAD OF COLLECTING IT.
     //
     // The corpus is an accident of what seven titles' compilers emitted. A write mask, a swizzle
     // or a modifier that none of them happened to produce is a hole nothing in this project
@@ -2744,7 +2743,6 @@ mod tests {
     // A refusal that tracks the precision, or the operation, or which source it is applied to,
     // reads as an encoding fact and is almost always two transcriptions disagreeing. The pack
     // and test groups' sweeps already assert exactly this, and each found something.
-    // =========================================================================================
 
     /// The sixteen write masks, against every ALU operation and both precisions.
     ///
@@ -2967,7 +2965,7 @@ mod tests {
     /// The MAD group's sixteen write masks, at each precision, swept with THAT precision's own
     /// operand form - and the two answers are DIFFERENT SHAPES, not one shape with a flag.
     ///
-    /// >>> THE SWEEP CORRECTED ITS OWN PREMISE TWICE, which is the whole argument for sweeping.
+    /// THE SWEEP CORRECTED ITS OWN PREMISE TWICE, which is the whole argument for sweeping.
     ///
     /// First it fed both precisions plain `.xyzw` operands, and the F32 arm refused all sixteen
     /// masks - for a reason that had nothing to do with masks: the decoder then held two-lane F32
@@ -3016,7 +3014,7 @@ mod tests {
         }
         let (full, halfm) = (&accepted_at[0], &accepted_at[1]);
 
-        // >>> AT 32 BITS: three per-channel lanes, and channel 3 has no mask bit at all.
+        // AT 32 BITS: three per-channel lanes, and channel 3 has no mask bit at all.
         assert!(
             full.iter().all(|m| !m[3]),
             "an F32 mad encoded a write to channel 3, which has no mask bit: {full:?}"
@@ -3029,7 +3027,7 @@ mod tests {
             if lane2 { 3 } else { 2 }
         );
 
-        // >>> AT 16 BITS: two lanes, each a REGISTER, so the mask moves in channel PAIRS.
+        // AT 16 BITS: two lanes, each a REGISTER, so the mask moves in channel PAIRS.
         assert_eq!(
             halfm,
             &vec![
@@ -3415,7 +3413,7 @@ mod tests {
         assert_eq!(got.write_mask, [true, true, true, true]);
     }
 
-    /// >>> EVERY PACK SELECTOR, AT EVERY SOURCE FORMAT, IN BOTH DIRECTIONS.
+    /// EVERY PACK SELECTOR, AT EVERY SOURCE FORMAT, IN BOTH DIRECTIONS.
     ///
     /// The assembler's round-trip check is the thing that makes it safe to write a case by
     /// hand, and it can only check words somebody asked for. Nobody had ever asked for `comp0`
@@ -3472,15 +3470,15 @@ mod tests {
         assert!(checked >= 200, "only {checked} pack words round-tripped - the sweep is empty");
     }
 
-    /// >>> THE PACK GROUP'S REMAINING SPACE: the full 256-selector square, every write mask,
-    /// >>> both conversion kinds, and the FORMAT MATRIX printed as a matrix.
+    /// THE PACK GROUP'S REMAINING SPACE: the full 256-selector square, every write mask,
+    /// both conversion kinds, and the FORMAT MATRIX printed as a matrix.
     ///
     /// The sweep above walks 16 of the 256 selector quadruples at each format pair, which was
     /// enough to catch a selector written into the wrong field but not enough to state the
     /// space. This states it, and it states the thing no test here said at all: WHICH of the 36
     /// source/destination format pairs have an encoding.
     ///
-    /// >>> THAT MATRIX IS WHY THIS IS WORTH A SWEEP RATHER THAN CASES. Real fragment programs
+    /// THAT MATRIX IS WHY THIS IS WORTH A SWEEP RATHER THAN CASES. Real fragment programs
     /// are 70-90% F16 and every value crossing between the pipelines crosses here, so a pair
     /// that silently has no encoding is a conversion some title does that this crate would
     /// refuse - and a pair that encodes when it should not is a word meaning a different
@@ -3502,7 +3500,7 @@ mod tests {
             F32 => "f32",
         };
 
-        // >>> THE WHOLE 256-SELECTOR SQUARE, at every format pair that encodes at all.
+        // THE WHOLE 256-SELECTOR SQUARE, at every format pair that encodes at all.
         let (mut selectors, mut pairs) = (0usize, 0usize);
         let mut matrix: Vec<String> = Vec::new();
         for src_fmt in FMTS {
@@ -3570,7 +3568,7 @@ mod tests {
         println!("             {pairs} of 36 format pairs encode; {selectors} selector words swept");
         assert!(pairs >= 12, "only {pairs} of 36 format pairs encode - the group is barely reachable");
 
-        // >>> EVERY WRITE MASK, and it must be the SAME SET at every format pair that encodes.
+        // EVERY WRITE MASK, and it must be the SAME SET at every format pair that encodes.
         // The mask is four plain bits at [37:34] and has nothing to do with the conversion, so
         // a set that varied would mean the mask field is being read as something else somewhere.
         let masks_for = |src_fmt: PackFmt, dest_fmt: PackFmt| -> Vec<[bool; 4]> {
@@ -3618,12 +3616,12 @@ mod tests {
         println!("             write masks   {} of 16, the same set at every format pair", masks.len());
         assert_eq!(masks.len(), 16, "the pack mask is four plain bits: {masks:?}");
 
-        // >>> AND THE NORMALISED CONVERSION IS A DIFFERENT INSTRUCTION, not a flag on this one.
+        // AND THE NORMALISED CONVERSION IS A DIFFERENT INSTRUCTION, not a flag on this one.
         // `scale` selects integer-0..max against float-0..1; a case that meant one must not be
         // able to assemble the other by accident, so both arms are swept and required to differ
         // in the decoded OPERATION rather than only in a bit.
         //
-        // >>> ONLY WHERE ONE SIDE IS AN INTEGER, and the other half of that is asserted too.
+        // ONLY WHERE ONE SIDE IS AN INTEGER, and the other half of that is asserted too.
         // MEASURED, and it corrected the first version of this sweep: `f16 -> f16` decodes
         // identically with the flag set and clear, which is right - there is no 0..1 range to
         // normalise against when neither side is an integer, so the bit has nothing to select.
@@ -3712,8 +3710,8 @@ mod tests {
         );
     }
 
-    /// >>> THE PACK GROUP'S TWO REGISTER NUMBERINGS ARE NOT THE SAME NUMBERING, and the
-    /// >>> asymmetry is the encoding's.
+    /// THE PACK GROUP'S TWO REGISTER NUMBERINGS ARE NOT THE SAME NUMBERING, and the
+    /// asymmetry is the encoding's.
     ///
     /// The destination is a DIRECT seven-bit number whose top four values name the internal
     /// registers; the source is an R6 double-register that only reaches even numbers. So the
@@ -3812,8 +3810,8 @@ mod tests {
         assert!(even >= 32, "only {even} even source registers encode");
     }
 
-    /// >>> EVERY FLOAT VTST ROUND-TRIPS, AT BOTH WIDTHS AND EVERY RELATION - which is the sweep
-    /// >>> the group that produced a real defect had never had.
+    /// EVERY FLOAT VTST ROUND-TRIPS, AT BOTH WIDTHS AND EVERY RELATION - which is the sweep
+    /// the group that produced a real defect had never had.
     ///
     /// A hardwired `Prec::F32` in the reference's float-TEST arm was the first divergence in
     /// five corpus programs across three titles, and no case could be authored for it because
@@ -3850,7 +3848,7 @@ mod tests {
                             Err(_) => accepted[i] = false,
                         }
                     }
-                    // >>> AND WHETHER A VTST EXISTS MUST NOT DEPEND ON ITS WIDTH. The same
+                    // AND WHETHER A VTST EXISTS MUST NOT DEPEND ON ITS WIDTH. The same
                     // property the pack group's sweep asserts about its selectors, for the same
                     // reason: a refusal that tracks one field reads as an encoding fact and is
                     // usually two transcriptions disagreeing.
@@ -3865,8 +3863,8 @@ mod tests {
         assert!(checked >= 100, "only {checked} vtst words round-tripped - the sweep is empty");
     }
 
-    /// >>> EVERY KILL THIS ENCODING CAN EXPRESS, ROUND-TRIPPED - and every predicate it cannot
-    /// >>> REFUSED rather than approximated.
+    /// EVERY KILL THIS ENCODING CAN EXPRESS, ROUND-TRIPPED - and every predicate it cannot
+    /// REFUSED rather than approximated.
     ///
     /// The four the 2-bit field names are not the four a caller might expect: there is no
     /// `IfP(1)`, and `IfNotP(1)` sits where a plain `ShortPredicate` reading would put `P1`.
@@ -3888,14 +3886,14 @@ mod tests {
         }
     }
 
-    /// >>> EVERY BANK AND EVERY REGISTER A DEPTHF CAN NAME, ROUND-TRIPPED.
+    /// EVERY BANK AND EVERY REGISTER A DEPTHF CAN NAME, ROUND-TRIPPED.
     ///
     /// The register field is read DIRECT rather than double-register scaled, and the corpus
     /// cannot tell the two readings apart - its single DEPTHF names register 0, where they
     /// agree. So the sweep is the evidence: under a doubled reading every ODD register here
     /// would come back as its neighbour, and half of these assertions would fail.
     ///
-    /// >>> AND WHETHER A DEPTHF EXISTS MUST NOT DEPEND ON WHICH BANK IT NAMES. The same property
+    /// AND WHETHER A DEPTHF EXISTS MUST NOT DEPEND ON WHICH BANK IT NAMES. The same property
     /// the pack and test groups assert about their own selectors, for the same reason: a refusal
     /// that tracks one field reads as an encoding fact and is usually two transcriptions
     /// disagreeing.
@@ -3931,14 +3929,14 @@ mod tests {
         assert!(depthf(Bank::Internal, 0).is_err(), "the index bank cannot hold a depth");
     }
 
-    /// >>> THE TWO FRAGMENT-PIPELINE WORDS MUST NOT COLLIDE WITH EACH OTHER OR WITH A NO-OP.
+    /// THE TWO FRAGMENT-PIPELINE WORDS MUST NOT COLLIDE WITH EACH OTHER OR WITH A NO-OP.
     ///
     /// Both are members of group 0xF8, whose last arm is a documented CATCH-ALL that classifies
     /// as `Op::Nop` - so an encoder that got a discriminant bit wrong would produce a word that
     /// decodes perfectly, means nothing, and passes every round-trip that only asked whether the
     /// decode succeeded. This asks the discriminating question instead.
-    /// >>> THE 0x18 DOT'S WHOLE ENCODABLE SPACE: both channel counts, both operand-2 tables,
-    /// >>> every `src1` selector and every write mask.
+    /// THE 0x18 DOT'S WHOLE ENCODABLE SPACE: both channel counts, both operand-2 tables,
+    /// every `src1` selector and every write mask.
     ///
     /// The numbers are PRINTED, not only asserted. "The table expresses some" is not a
     /// measurement, and the two operand-2 tables here are different SIZES from one another -
@@ -3977,7 +3975,7 @@ mod tests {
         }
         assert_eq!(precise, 4096, "src1's swizzle is a free 3-bit selector per channel");
 
-        // >>> AND OPERAND 2 HAS TWO TABLES, chosen by the CHANNEL COUNT rather than by any
+        // AND OPERAND 2 HAS TWO TABLES, chosen by the CHANNEL COUNT rather than by any
         // swizzle field - so a swizzle that exists at four channels can be unencodable at three,
         // and an assembler that searched one table for both would emit a wrong word silently.
         let table_for = |components: u8| -> Vec<[u8; 4]> {
@@ -4037,7 +4035,7 @@ mod tests {
         // The write masks, and they must be the SAME SET at both channel counts: the mask comes
         // from the shared 0x08 table and has nothing to do with how many channels are reduced.
         //
-        // >>> AND OP2 IS GIVEN A SWIZZLE ITS OWN TABLE HAS, because the two tables do not share
+        // AND OP2 IS GIVEN A SWIZZLE ITS OWN TABLE HAS, because the two tables do not share
         // one. `xyzw` - what `Src::reg` defaults to - exists at four channels and NOT at three,
         // so a mask sweep that held the operand fixed across both counts would measure the
         // swizzle's absence and report it as "no mask encodes at three channels".
@@ -4067,8 +4065,8 @@ mod tests {
         assert!(m3.len() >= 8, "only {} of 16 masks encode: {m3:?}", m3.len());
     }
 
-    /// >>> THE REPEAT COUNT, WHICH IS THE DIFFERENCE BETWEEN A MATRIX TRANSFORM AND A BLACK
-    /// >>> FRAME - and the one bit of it that is spelled twice.
+    /// THE REPEAT COUNT, WHICH IS THE DIFFERENCE BETWEEN A MATRIX TRANSFORM AND A BLACK
+    /// FRAME - and the one bit of it that is spelled twice.
     ///
     /// [`decode::repeat_extra_iterations`]'s note records what reading this wrong costs: a
     /// retail title's world vertex program is ONE repeating DOT, and emitted once it produces a
@@ -4130,7 +4128,7 @@ mod tests {
             "a repeat count of four would set bit 46, which is spelled `abs_op2` as well"
         );
 
-        // >>> BIT 46 IS SPELLED TWICE AND THE CORPUS NEVER SETS IT. Of 1,884 corpus DOTs the
+        // BIT 46 IS SPELLED TWICE AND THE CORPUS NEVER SETS IT. Of 1,884 corpus DOTs the
         // field 47:44 takes six values - 0x8 (1,645), 0x2 (130), 0x1 (52), 0x3 (49), 0x9 (7),
         // 0xa (1) - and bit 46 is clear in every one. So no shipped program distinguishes "abs
         // on op2" from "repeat count 4..7", and a decoder that answered would be guessing.
@@ -4221,8 +4219,8 @@ mod tests {
         }
     }
 
-    /// >>> THE REPEAT FORMS, ACROSS EVERY GROUP THIS ASSEMBLER CAN WRITE - which counts each
-    /// >>> group can express, and which cannot express one at all.
+    /// THE REPEAT FORMS, ACROSS EVERY GROUP THIS ASSEMBLER CAN WRITE - which counts each
+    /// group can express, and which cannot express one at all.
     ///
     /// A repeat count is the single most expensive field in this ISA to read wrong, and it fails
     /// in the quiet direction: a count read as zero drops iterations, so the program computes a
@@ -4301,7 +4299,7 @@ mod tests {
             rows.push((name, reached));
         }
 
-        // >>> EVERY GROUP REACHES ZERO, because "runs once" is what an ordinary instruction is,
+        // EVERY GROUP REACHES ZERO, because "runs once" is what an ordinary instruction is,
         // and a group that could not express it would mean this assembler has been writing words
         // whose count field says something it did not intend.
         for (name, reached) in &rows {

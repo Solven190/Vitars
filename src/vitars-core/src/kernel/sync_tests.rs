@@ -107,7 +107,7 @@ mod zero_timeout_tests {
         });
     }
 
-    /// >>> THE WHOLE POINT. A POINTER TO ZERO IS NOT A NULL POINTER.
+    /// THE WHOLE POINT. A POINTER TO ZERO IS NOT A NULL POINTER.
     ///
     /// Null `pTimeout` means "park until signalled"; a pointer to the value 0 means "do not
     /// wait at all". This engine read a zero as infinite and parked every polling caller

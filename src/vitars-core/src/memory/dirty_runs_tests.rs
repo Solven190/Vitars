@@ -17,7 +17,7 @@ fn a_clean_range_has_no_runs() {
     assert_eq!(runs(&[0; 8], 0, 8 * PAGE, 5), Vec::new());
 }
 
-/// >>> THE BUG THIS HELPER EXISTS FOR: a write STRADDLING a boundary in the MIDDLE of the
+/// THE BUG THIS HELPER EXISTS FOR: a write STRADDLING a boundary in the MIDDLE of the
 /// range stamps the lower page only, and the upper page must still be reported.
 ///
 /// Before the two engines shared this, both applied the overhang to the range's FIRST page

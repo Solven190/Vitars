@@ -13,10 +13,10 @@
 //! deserves to have that visible in the log rather than inferred from a voice command that
 //! never registers.
 //!
-//! >>> THE INPUT IS NOT MUTED, because a console's is not by default. This used to answer
-//! >>> MUTED, and a title that waits for the microphone to be usable before it opens a port
-//! >>> polled `sceAudioInGetStatus` for the rest of the run: MEASURED, 716 million calls in
-//! >>> 5,000 frames (~140,000 a frame) from one thread that never reached its capture loop.
+//! THE INPUT IS NOT MUTED, because a console's is not by default. This used to answer
+//! MUTED, and a title that waits for the microphone to be usable before it opens a port
+//! polled `sceAudioInGetStatus` for the rest of the run: MEASURED, 716 million calls in
+//! 5,000 frames (~140,000 a frame) from one thread that never reached its capture loop.
 //!
 //! # The pacing is the part that is easy to get wrong
 //! On hardware `sceAudioInInput` BLOCKS until a grain has been captured, so a capture

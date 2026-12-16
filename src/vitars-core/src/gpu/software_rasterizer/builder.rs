@@ -42,7 +42,7 @@ pub(super) fn to_draw_space(space: &Space) -> DrawSpace {
 /// Two distinct buffers holding identical bytes get two entries. That is wasteful, never
 /// wrong, and the capture avoids it wherever it can tell.
 pub(super) fn tex_key(t: &BoundTexture) -> u64 {
-    // >>> NINE ROUNDS, NOT SEVENTY-TWO. This ran FNV one BYTE at a time over nine 64-bit
+    // NINE ROUNDS, NOT SEVENTY-TWO. This ran FNV one BYTE at a time over nine 64-bit
     // values, and it is called once per bound texture per draw - **4,632 times per presented
     // frame** on a race, which is a third of a million xor-multiply rounds to look up a cache.
     //
@@ -76,7 +76,7 @@ pub(super) fn tex_key(t: &BoundTexture) -> u64 {
     // changes the FORMAT they are uploaded through (sRGB decodes on fetch), so two bindings of
     // one image differing only in gamma must not share a cache entry.
     mix(t.gamma as u64);
-    // >>> THE PIXEL BUFFER'S IDENTITY, WHICH IS A MINTED NUMBER AND NOT ITS ADDRESS.
+    // THE PIXEL BUFFER'S IDENTITY, WHICH IS A MINTED NUMBER AND NOT ITS ADDRESS.
     //
     // This folded `pixels.as_ptr()`, and an address is only an identity while the buffer is
     // ALIVE. It is not: the snapshot layer frees a texture's buffer and allocates a new one
@@ -255,8 +255,8 @@ pub struct RenderSceneBuilder {
     /// used, and the budget is floored at one frame's working set - see
     /// [`RenderSceneBuilder::decode_frame_high`].
     decode_used: crate::fasthash::FxHashMap<u64, (u64, usize)>,
-    /// >>> WHICH DECODE IS THE CURRENT ONE FOR A GIVEN GUEST TEXTURE: [`tex_slot_key`] ->
-    /// > > > [`tex_key`].
+    /// WHICH DECODE IS THE CURRENT ONE FOR A GIVEN GUEST TEXTURE: [`tex_slot_key`] ->
+    /// [`tex_key`].
     ///
     /// The decode key folds the SOURCE BUFFER's address, because that is what makes it exact
     /// ("are these the same decoded bytes"). The consequence is that a texture the guest -
@@ -274,7 +274,7 @@ pub struct RenderSceneBuilder {
     /// Bumped by [`RenderSceneBuilder::begin_frame`]. Entries stamped with it are in use by
     /// the frame being built and are not eviction candidates at any budget.
     decode_epoch: u64,
-    /// >>> THE FINISHED `GxpTex` LIST FOR ONE CAPTURED BINDING SET, PER FRAME.
+    /// THE FINISHED `GxpTex` LIST FOR ONE CAPTURED BINDING SET, PER FRAME.
     ///
     /// Keyed by the IDENTITY of the capture's `Arc<[BoundTexture]>` (its pointer and length,
     /// with the source held strongly so a freed address cannot be recycled into a stale hit -
@@ -328,7 +328,7 @@ pub struct RenderSceneBuilder {
     /// costs only memory, and a later frame drops a few of them from the cache so the next bind
     /// rebuilds and encodes them with a fresh budget.
     ///
-    /// >>> WITHOUT THIS THE DEFERRAL IS PERMANENT, and it silently traded a hitch for a leak: a
+    /// WITHOUT THIS THE DEFERRAL IS PERMANENT, and it silently traded a hitch for a leak: a
     /// cache HIT returns whatever was cached, so a texture refused once is RGBA8 for the rest
     /// of the run. MEASURED on a fighting title - the budget took the worst build frame from
     /// 226.8 ms to 18.5, and took the texture working set from 7 MB to 30.
@@ -400,7 +400,7 @@ pub(super) fn build_now() -> f64 {
 
 /// Whether [`RenderSceneBuilder::texture`]'s per-lookup millisecond counters are read at all.
 ///
-/// >>> THE INSTRUMENT COST SIX TIMES WHAT IT REPORTED, AND ONLY A SAMPLER COULD SAY SO.
+/// THE INSTRUMENT COST SIX TIMES WHAT IT REPORTED, AND ONLY A SAMPLER COULD SAY SO.
 ///
 /// `texture` took THREE clock reads for EVERY bound texture, hit or miss. A baseball title's
 /// gameplay frame binds 1,352 of them, so that is ~4,000 `performance.now()` crossings a
@@ -454,7 +454,7 @@ pub struct BuildWork {
     pub indices_scanned: u64,
     /// Textures DECODED (a cache miss) and textures served from the decode cache.
     pub tex_decoded: u64,
-    /// >>> WHAT A TEXTURE *BUILD* ACTUALLY COSTS, IN MILLISECONDS, split from what a HIT costs.
+    /// WHAT A TEXTURE *BUILD* ACTUALLY COSTS, IN MILLISECONDS, split from what a HIT costs.
     ///
     /// MEASURED on a fighting title in the desktop browser, and it is that title's whole hitch:
     /// the window mean builds ZERO textures a frame and costs 0.1 ms of build, while single
@@ -858,7 +858,7 @@ pub(super) fn report_drop(kind: DropKind, di: usize, d: &Draw, tri_count: usize)
     // REFUSE the packed reading, a shaderless line/point draw, or a draw with too few
     // indices to make one primitive. Without these numbers those are indistinguishable,
     // which cost a re-run.
-    // >>> AN EDGE-LIST DROP STILL CARRIES ITS RAW INDICES. The packed-flags encoding was
+    // AN EDGE-LIST DROP STILL CARRIES ITS RAW INDICES. The packed-flags encoding was
     // established by exactly this dump (see `PRIM_TRIANGLE_EDGES`); a draw that lands here
     // now is one whose fourth words carry something OTHER than the three flag bits, and its
     // words are the evidence the next reading starts from. Guessing instead would be an
@@ -1040,7 +1040,7 @@ pub(super) fn report_color_surface_format(c: &crate::capture::ColorSurface) {
         0x6080_0000 => ("U2U10U10U10", false),
         _ => ("(unnamed)", false),
     };
-    // >>> THE 64-BIT MEMBERS DO NOT GO THROUGH THE 8-BIT ATTACHMENT AT ALL, and saying they do
+    // THE 64-BIT MEMBERS DO NOT GO THROUGH THE 8-BIT ATTACHMENT AT ALL, and saying they do
     // cost a session. `F16F16F16F16` and `F32F32` match `raw64_color_format`, which renders them
     // as RAW REGISTER PAIRS into an `Rg32Uint` target - a different path, decided before the
     // ordinary one is reached. This warning used to tell every wide format that it was being
@@ -1213,7 +1213,7 @@ impl RenderSceneBuilder {
         self.decode_frame_bytes = 0;
         self.decode_epoch = self.decode_epoch.wrapping_add(1);
         reset_inline_encode_budget();
-        // >>> AND HAND A FEW DEFERRED ENCODES BACK TO THE NEW FRAME'S BUDGET.
+        // AND HAND A FEW DEFERRED ENCODES BACK TO THE NEW FRAME'S BUDGET.
         //
         // Dropping the cache entry is the whole mechanism: the next draw that binds the texture
         // misses, rebuilds it, and this time asks a budget that has not been spent. Bounded to a
@@ -1235,8 +1235,8 @@ impl RenderSceneBuilder {
                 self.decode_cache_bytes = self.decode_cache_bytes.saturating_sub(bytes);
             }
         }
-        // >>> THE PER-SET CACHE IS AGED, NOT CLEARED, AND THE REASON IT USED TO BE CLEARED IS
-        // >>> STILL THE REASON IT IS BOUNDED.
+        // THE PER-SET CACHE IS AGED, NOT CLEARED, AND THE REASON IT USED TO BE CLEARED IS
+        // STILL THE REASON IT IS BOUNDED.
         //
         // A `GxpTexSet` holds `GxmTexture`s, and a `GxmTexture` holds its PIXELS, so an entry
         // nothing draws any more is an unbudgeted second copy of a texture in a wasm heap that
@@ -1294,7 +1294,7 @@ impl RenderSceneBuilder {
         }
         let key = (Arc::as_ptr(src) as *const BoundTexture as usize, src.len());
         let epoch = self.decode_epoch;
-        // >>> A HIT IS EXACT ACROSS FRAMES, AND IT TAKES TWO TESTS TO BE SO.
+        // A HIT IS EXACT ACROSS FRAMES, AND IT TAKES TWO TESTS TO BE SO.
         //
         //  * THE POINTER, compared against the held source rather than trusted on its own: a
         //    freed list whose address was handed to a different one cannot answer here. It is
@@ -1431,7 +1431,7 @@ impl RenderSceneBuilder {
             // entry here would drift the running total against the entries it is meant to
             // describe. Falls back to the shape estimate only for an entry with no record.
             //
-            // >>> READ AND RE-STAMPED IN ONE MAP LOOKUP. This was a `get` followed by
+            // READ AND RE-STAMPED IN ONE MAP LOOKUP. This was a `get` followed by
             // `touch_decode`'s `insert` - two probes of the same key, on a path taken once per
             // bound texture per draw (4,632 times a presented frame on a race). Same
             // arithmetic, same counters, one hash.
@@ -1460,7 +1460,7 @@ impl RenderSceneBuilder {
             return g;
         }
         work.tex_decoded += 1;
-        // >>> THE MISS CLOCK STARTS HERE, NOT ABOVE THE CACHE PROBE. It used to be read before
+        // THE MISS CLOCK STARTS HERE, NOT ABOVE THE CACHE PROBE. It used to be read before
         // the lookup, so every HIT paid for a stopwatch whose only reader is this path. The
         // probe it no longer spans is a single map get; what `tex_miss_ms` is for - the decode,
         // the encode and the eviction pass - is all below.
@@ -1474,7 +1474,7 @@ impl RenderSceneBuilder {
         }
         work.tex_bytes += t.pixels.len() as u64;
         let (width, height, texel) = decoded_texture_shape(t);
-        // >>> THE COMPRESSED HANDOVER IS DECIDED BEFORE THE DECODE, BECAUSE IT DECIDES THE DECODE.
+        // THE COMPRESSED HANDOVER IS DECIDED BEFORE THE DECODE, BECAUSE IT DECIDES THE DECODE.
         //
         // This used to sit below, after an unconditional expansion to RGBA8, on the argument that
         // "whether the device can take blocks at all is not knowable here". It is: the adapter's
@@ -1541,7 +1541,7 @@ impl RenderSceneBuilder {
         // bilinear, as the software `sample_texture_bilinear` does). SceGxmTextureFilter:
         // 1 = LINEAR, 0 = POINT.
         let filter_linear = t.mag_filter == 1;
-        // >>> EVERY TEXTURE IS BUILT AT THE GUEST'S OWN RESOLUTION. THERE IS NO OTHER OPTION.
+        // EVERY TEXTURE IS BUILT AT THE GUEST'S OWN RESOLUTION. THERE IS NO OTHER OPTION.
         //
         // A previous version of this served a REDUCED-resolution version of a texture while a
         // full one was encoded over later frames, so that a screen transition would not freeze.
@@ -1554,14 +1554,14 @@ impl RenderSceneBuilder {
         // an unaffordable encode at all (see `transcoded_source`), never by showing something
         // else in the meantime.
         //
-        // >>> AND THE DECODE ITSELF IS DEFERRED TO ITS FIRST READER. See [`Texels`]: the
+        // AND THE DECODE ITSELF IS DEFERRED TO ITS FIRST READER. See [`Texels`]: the
         // recompiled path never reads these bytes for a texture it takes compressed, so for that
         // texture this closure is built and never run. Everything that does read them - the
         // software rasterizer, the fixed-function upload, the vertex-texture clip probe - gets
         // exactly the bytes the eager decode produced, at its own expense.
         let src = t.clone();
         let g = GxmTexture {
-            // >>> THE RENDERER'S KEY IS THE UPLOAD'S IDENTITY, NOT THE DECODE'S.
+            // THE RENDERER'S KEY IS THE UPLOAD'S IDENTITY, NOT THE DECODE'S.
             //
             // This was `key` - the DECODE cache's key - and the renderer's view cache is keyed
             // on it. `tex_key` folds everything about the guest texture and NOTHING about what
@@ -1622,7 +1622,7 @@ impl RenderSceneBuilder {
             mip_filter: t.mip_filter,
             base_format: t.base_format,
             swizzle: t.swizzle,
-            // >>> BOUNDED, AND THE BOUND IS THE POINT. This runs for every texture of every
+            // BOUNDED, AND THE BOUND IS THE POINT. This runs for every texture of every
             // draw, and an unbounded `all(|b| *b == 0)` is the per-frame byte scan this
             // renderer spent real effort deleting: the short circuit makes a texture with a
             // non-zero first byte free, but a large mostly-transparent one is walked to its
@@ -1635,7 +1635,7 @@ impl RenderSceneBuilder {
             // some offset (see `GxmTexture::guest_bytes_unwritten`). What that sentence does
             // NOT license is taking those 4 KB off the FRONT - see the strided sample below
             // for the buffer that argument let through.
-            // >>> A BUFFER NOTHING HAS WRITTEN IS NOT ONLY A BUFFER OF ZEROS. A retail title
+            // A BUFFER NOTHING HAS WRITTEN IS NOT ONLY A BUFFER OF ZEROS. A retail title
             // fills a fresh allocation with its OWN poison - a baseball title uses `0xBAADCAFE` - and
             // such a buffer is exactly as empty as one of zeros. A test for zero alone calls
             // it real data, REFUSES the render-target alias, and the draw then samples the
@@ -1645,7 +1645,7 @@ impl RenderSceneBuilder {
             // The test is ONE REPEATED 4-BYTE WORD over the same bounded sample, which is what
             // an allocator fill and a zero fill both are, and which no real texture is.
             //
-            // >>> AND THE SAMPLE IS SPREAD OVER THE WHOLE BUFFER, NOT TAKEN OFF THE FRONT.
+            // AND THE SAMPLE IS SPREAD OVER THE WHOLE BUFFER, NOT TAKEN OFF THE FRONT.
             //
             // The bound used to be a contiguous 4 KB PREFIX, on the argument quoted above that
             // "a live render target's guest memory is empty EVERYWHERE, not just past some
@@ -1705,7 +1705,7 @@ impl RenderSceneBuilder {
             // The guest's own bytes for a texture whose decode is a permutation, so the
             // uploader can do it on the GPU instead of expanding it here. `rgba` above is still
             // built lazily and is still the fallback.
-            // >>> ONLY WHEN NOTHING ELSE CLAIMED THE TEXTURE, and the order is load-bearing:
+            // ONLY WHEN NOTHING ELSE CLAIMED THE TEXTURE, and the order is load-bearing:
             // the uploader tries `raw` BEFORE the compressed paths, so offering a block plan
             // for a texture the passthrough could take verbatim, or the GPU transcoder could
             // turn into ETC2 under budget pressure, would preempt both with a strictly worse
@@ -1719,7 +1719,7 @@ impl RenderSceneBuilder {
                 }
             }),
         };
-        // >>> THE PREVIOUS DECODE OF THIS SAME GUEST TEXTURE IS DROPPED HERE, and the choice
+        // THE PREVIOUS DECODE OF THIS SAME GUEST TEXTURE IS DROPPED HERE, and the choice
         // between dropping it and merely marking it for eviction was MEASURED, both ways, on
         // the same screen of the same title with a movie playing:
         //
@@ -1824,7 +1824,7 @@ impl RenderSceneBuilder {
         for (di, d) in scene.draws.iter().enumerate() {
             // A list emits idx/3 triangles; a strip or fan emits idx-2.
             let tri_count = triangle_count(d);
-            // >>> A LINE OR POINT LIST IS NOT A DRAW THIS RENDERER GETS TO SKIP.
+            // A LINE OR POINT LIST IS NOT A DRAW THIS RENDERER GETS TO SKIP.
             //
             // It emits no triangles, so the software rasteriser and the fixed-function
             // packing genuinely have nothing to do with it - but the RECOMPILED path draws
@@ -1864,11 +1864,11 @@ impl RenderSceneBuilder {
             // `gxp_only`, and the note further down. Decided here because the classifier
             // walks every vertex for it, and that walk is dead when it will not.
             let fixed_function = !self.gxp_only || d.vprog.is_empty();
-            // >>> THE LAST UNSPLIT BLOCK OF THE FRAME. See `Phase::BuildClassify`, and note the
-            // >>> warning there about reading a per-DRAW row without dividing by its entries.
+            // THE LAST UNSPLIT BLOCK OF THE FRAME. See `Phase::BuildClassify`, and note the
+            // warning there about reading a per-DRAW row without dividing by its entries.
             let _classify = crate::perf::scope(crate::perf::Phase::BuildClassify);
             let interp = interpret_draw_for(d, !fixed_function);
-            // >>> THE GUARD IS DROPPED HERE, and that is the whole point of the phase.
+            // THE GUARD IS DROPPED HERE, and that is the whole point of the phase.
             //
             // A `scope` guard lives to the end of the BLOCK, so leaving it in place timed the
             // entire per-draw body - the texture lookups, the index expansion, everything - under
@@ -2141,8 +2141,8 @@ impl RenderSceneBuilder {
                     primitive: d.primitive,
                     index_format: d.index_format,
                 };
-                // >>> A 16-BIT GUEST INDEX BUFFER STAYS 16-BIT, AND THAT HALVES THE LARGEST
-                // >>> SINGLE UPLOAD A GAMEPLAY FRAME MAKES.
+                // A 16-BIT GUEST INDEX BUFFER STAYS 16-BIT, AND THAT HALVES THE LARGEST
+                // SINGLE UPLOAD A GAMEPLAY FRAME MAKES.
                 //
                 // This expansion widened every index to u32 "so one index format serves the
                 // whole frame" - a tidiness argument, and the index arena is the bigger half of
@@ -2151,7 +2151,7 @@ impl RenderSceneBuilder {
                 // hottest item in a browser profile of the worker at 8.7%. The format is per
                 // DRAW at `set_index_buffer`, so a frame carrying both costs nothing.
                 //
-                // >>> AND EVERY EMITTED INDEX FITS, BY CONSTRUCTION, whichever branch below
+                // AND EVERY EMITTED INDEX FITS, BY CONSTRUCTION, whichever branch below
                 // builds it. The source values come from a 16-bit buffer, so each is already
                 // <= 65535; rebasing SUBTRACTS `first_vertex`; and the sparse compaction
                 // replaces each with its position in the sorted unique set, which cannot be
@@ -2440,7 +2440,7 @@ impl RenderSceneBuilder {
         // is actually in effect, because with it disabled the transform is the render
         // target's and says nothing. See `RenderScene::depth_extent`.
         //
-        // >>> IT IS TAKEN FROM EVERY DRAW, NOT THE FIRST, AND THE AGREEMENT IS THE POINT.
+        // IT IS TAKEN FROM EVERY DRAW, NOT THE FIRST, AND THE AGREEMENT IS THE POINT.
         // Reading only `draws.first()` makes the extent a GUESS that happens to be right
         // whenever the pass is uniform - which is every pass anyone has looked at, so the
         // reporting had to hedge forever and say "this size is DERIVED" on every run. A derived
@@ -2449,7 +2449,7 @@ impl RenderSceneBuilder {
         // guest's statement of the region, and there is nothing left to warn about. If they
         // disagree there is a real ambiguity, and THAT is worth saying out loud - so the caller
         // is told which of the two it got instead of being told the size is derived either way.
-        // >>> THE RENDER TARGET'S OWN EXTENT DECIDES WHERE IT IS KNOWN.
+        // THE RENDER TARGET'S OWN EXTENT DECIDES WHERE IT IS KNOWN.
         //
         // The viewport agreement below is an inference, and it is off by exactly the border a
         // title insets: one title's 2048x1024 shadow map has every draw agreeing on a viewport

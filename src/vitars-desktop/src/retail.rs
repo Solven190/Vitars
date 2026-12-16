@@ -243,7 +243,7 @@ impl RetailGuest {
     ) -> Result<RetailGuest, String> {
         let t0 = Instant::now();
         let overlay = repatch.map(Overlay::open).transpose()?;
-        // >>> THE DATA FILES STAY ON DISK. See `crate::diskvfs`.
+        // THE DATA FILES STAY ON DISK. See `crate::diskvfs`.
         //
         // A decrypted-dump tree - which is what every extracted title here is - mounts LAZILY:
         // the manifest and the loadable modules are read (link wants the whole
@@ -370,7 +370,7 @@ impl RetailGuest {
             }
         }
 
-        // >>> THE BOOT'S OWN RESIDENCY, BRACKETED. See `vitars_platform::heap`.
+        // THE BOOT'S OWN RESIDENCY, BRACKETED. See `vitars_platform::heap`.
         //
         // Scheduler construction is an allocation peak of the boot and nothing said where
         // it was paid. These two lines bracket it: whatever the peak rises to between them
@@ -402,7 +402,7 @@ impl RetailGuest {
             let (live, peak) = vitars_platform::heap::live_peak_mb();
             println!("loaded: RUST HEAP after scheduler - live {live} MB, BOOT PEAK {peak} MB");
         }
-        // >>> NO DETERMINISM SIGNATURE unless something will read it. The fold hashes every
+        // NO DETERMINISM SIGNATURE unless something will read it. The fold hashes every
         // retired scene's vertices, indices and uniforms - 3.5 MB a frame on a race, MEASURED
         // at 8.0% of a desktop frame - and this path never prints or compares one, so
         // `--headless` renders (the GPU oracle every render decision here is judged by)
@@ -419,11 +419,11 @@ impl RetailGuest {
     /// Keep this title's saved state under `root`, and put back whatever a previous run
     /// left there.
     ///
-    /// >>> CALL BEFORE THE FIRST [`advance`](RetailGuest::advance), and nothing here can
-    /// > > > check that you did. Restoring replaces files the title may already hold open
-    /// > > > descriptors on, so doing it mid-run corrupts exactly the state it is trying to keep.
-    /// > > > Construction has just returned and the guest has not been stepped, which is why this
-    /// > > > is a separate call taken immediately rather than a fourth argument to `new`.
+    /// CALL BEFORE THE FIRST [`advance`](RetailGuest::advance), and nothing here can
+    /// check that you did. Restoring replaces files the title may already hold open
+    /// descriptors on, so doing it mid-run corrupts exactly the state it is trying to keep.
+    /// Construction has just returned and the guest has not been stepped, which is why this
+    /// is a separate call taken immediately rather than a fourth argument to `new`.
     /// Install every add-on under `root`: each subdirectory holding a decrypted dump (what an
     /// add-on import writes - see `library::addons_dir`). Call before the first step, like
     /// [`persist_to`](Self::persist_to). An add-on that will not mount fails the run: playing
@@ -551,14 +551,14 @@ impl RetailGuest {
             // the world never gets drawn at all - a retail racer's race was a live HUD over
             // black for exactly this reason. An empty list means the guest submitted no
             // scene this frame, in which case the previous frame's stays on screen.
-            // >>> A SCENE WHOSE GEOMETRY IS STILL PENDING IS NOT TAKEN. Its vertex bytes are
+            // A SCENE WHOSE GEOMETRY IS STILL PENDING IS NOT TAKEN. Its vertex bytes are
             // read at the guest's GPU wait or flip (`resolve_deferred_geometry`), and on a
             // title whose frame boundary (a vblank wait) comes BETWEEN `sceGxmEndScene` and
             // that flip, taking it here hands the renderer a scene with NO vertices and the
             // flip finds nothing to read into. MEASURED on a football title's intro: every
             // draw of every frame "carried no vertices", scenes_held=0 at each resolve. Such a
             // scene stays in the capture and is taken at the next boundary, after its flip.
-            // >>> OVERLAPPED (`vitars_native::smp::overlap`), the guest is already building the
+            // OVERLAPPED (`vitars_native::smp::overlap`), the guest is already building the
             // NEXT frame while this one is taken: only the scenes before this frame's flip are
             // its own. `take_scenes_through_flip` leaves the pending ones exactly as the
             // partition below does.
@@ -1043,7 +1043,7 @@ impl RetailGfx {
         }))
         .map_err(|e| format!("request_device: {e}"))?;
 
-        // >>> A LOST DEVICE IS THE END OF THE RUN, AND IT SAYS SO IMMEDIATELY.
+        // A LOST DEVICE IS THE END OF THE RUN, AND IT SAYS SO IMMEDIATELY.
         //
         // The swapchain would eventually answer `Lost` and `acquire` would give up on that -
         // but only after seconds of rendering nothing, and with no word about WHY. Every object
@@ -1264,7 +1264,7 @@ impl RetailGfx {
     /// device is an `Err`, not a panic: every GPU object built from it is invalid and
     /// nothing this run draws can reach the screen, but the caller decides what to do.
     ///
-    /// >>> A GUEST FRAME'S SCENES ARE ENCODED EXACTLY ONCE ([`GameDraw::Fresh`]), into the
+    /// A GUEST FRAME'S SCENES ARE ENCODED EXACTLY ONCE ([`GameDraw::Fresh`]), into the
     /// stage; every present after that until the next guest frame - a menu or overlay repaint,
     /// a resize, a pause - re-scales the stage ([`GameDraw::Again`]). Re-encoding was not merely
     /// wasted work: a title whose menu SAMPLES the previous displayed frame as its background
@@ -1297,7 +1297,7 @@ impl RetailGfx {
         self.timing[0] += (t_encode - t_acquire).as_secs_f64() * 1000.0;
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         let (fw, fh) = (frame.texture.width(), frame.texture.height());
-        // >>> HELD FROM THE ENCODE THROUGH THE SUBMIT. The renderer recalls its staging belt at
+        // HELD FROM THE ENCODE THROUGH THE SUBMIT. The renderer recalls its staging belt at
         // the top of each chain, trusting that the previous chain's encoder has been SUBMITTED
         // (`GxmRenderer::gxp_staging`). On the parallel engine the guest's `sceGxmEndScene`
         // completes small targets on this same renderer from a worker thread, and one taken in
@@ -1490,7 +1490,7 @@ fn make_depth(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
 ///   input-free to the title screen.
 /// - `VITARS_HEADLESS_TIMING` - report per-frame GUEST cost (the emulated CPU work
 ///   behind one display flip) and the GPU cost of rendering the final captured scene.
-/// >>> THE DEVICE BUDGET: THE USER'S PHONE'S LIMITS, ASSERTED ON THIS MACHINE.
+/// THE DEVICE BUDGET: THE USER'S PHONE'S LIMITS, ASSERTED ON THIS MACHINE.
 ///
 /// # Why this exists
 /// The user asked for it in the plainest terms - *"find a way to assert this without me running
@@ -1522,7 +1522,7 @@ fn report_device_budget() -> bool {
     // The runtime's own row: a draw whose stage found the default uniform buffer reserved for a
     // DIFFERENT program, and so took the `sceGxmSetUniformDataF` SA bank instead.
     //
-    // >>> REPORTED, NOT GATED, AND THE DIFFERENCE IS A CORRECTION I OWE THIS FILE.
+    // REPORTED, NOT GATED, AND THE DIFFERENCE IS A CORRECTION I OWE THIS FILE.
     //
     // It was written here as `budget 0` on the strength of the warning's own wording - "renders
     // with NO uniform bank at all". That wording is WRONG about what the code does:
@@ -1719,7 +1719,7 @@ fn report_frame_timing(
     enc_window: &vitars_gpu::EncodeWork,
     // ...and HOW MANY FRAMES those are, which the divisor was missing.
     //
-    // >>> THIS IS THE `encode work/frame` INFLATION, FIXED. The counters covered the warm
+    // THIS IS THE `encode work/frame` INFLATION, FIXED. The counters covered the warm
     // re-renders PLUS the whole shot window and were divided by the warm re-renders alone, so
     // every per-frame figure in that line read about 2.7x high on a baseball title - "1797
     // draws" for a frame of ~586, with the bytes, the calls and the bind-group counts inflated
@@ -1777,7 +1777,7 @@ fn report_frame_timing(
          submit+wait {:.2} ms (contains the GPU)",
         split.build_ms, split.encode_ms, split.submit_ms
     );
-    // >>> EVERY PHASE, AND THE RESIDUAL, BECAUSE THREE OF THEM ACCOUNTED FOR 30% OF `encode`.
+    // EVERY PHASE, AND THE RESIDUAL, BECAUSE THREE OF THEM ACCOUNTED FOR 30% OF `encode`.
     //
     // This printed `prepare`, `upload` and `pass` only. MEASURED on a baseball title's gameplay
     // frame: `encode 6.60 ms` against `prepare 1.25 + upload 0.52 + pass 0.22` = 1.99, leaving
@@ -1791,8 +1791,8 @@ fn report_frame_timing(
     // states for itself. If it is large, the next phase to add is unknown and guessing at one
     // is what this line exists to prevent.
     //
-    // >>> AND `arena` AND `ubo-bind-groups` ARE **INSIDE** `upload`, WHICH THIS SUM USED TO
-    // >>> DOUBLE-COUNT. `t_upload` brackets the whole of step 2 in `encode_pass` and the arena
+    // AND `arena` AND `ubo-bind-groups` ARE **INSIDE** `upload`, WHICH THIS SUM USED TO
+    // DOUBLE-COUNT. `t_upload` brackets the whole of step 2 in `encode_pass` and the arena
     // and uniform-bind-group stopwatches are nested within it, so adding them to `upload` made
     // NAMED bigger than the work and the residual correspondingly smaller: on the baseball
     // frame `1.68 ms of 6.90` was really `1.32`, i.e. 81% unnamed rather than 76%. An
@@ -1821,8 +1821,8 @@ fn report_frame_timing(
         split.encode_ms - named,
         100.0 * (split.encode_ms - named) / split.encode_ms.max(1e-9),
     );
-    // >>> ...AND WHERE THE RESIDUAL IS, WHICH IS THE LINE THAT REPLACES GUESSING AT THE NEXT
-    // >>> PHASE NAME. See `EncodePhases::chain_head_ms`.
+    // ...AND WHERE THE RESIDUAL IS, WHICH IS THE LINE THAT REPLACES GUESSING AT THE NEXT
+    // PHASE NAME. See `EncodePhases::chain_head_ms`.
     //
     // `encode_chain` is HEAD + LOOP + TAIL by construction, and the loop is the `encode_pass`
     // calls plus the per-scene RTT setup around them, so these four numbers are the residual
@@ -1860,7 +1860,7 @@ fn report_frame_timing(
     // counters, so "build costs 21 ms there and 1.6 ms here" can be answered by comparing
     // work instead of comparing two machines' clocks.
     let n = warm_render_ms.len().max(1) as u64;
-    // >>> AND THE SAME DIVISOR, BECAUSE `build work` HAD THE SAME BUG AND IT WAS WORSE:
+    // AND THE SAME DIVISOR, BECAUSE `build work` HAD THE SAME BUG AND IT WAS WORSE:
     // `take_build_work` is drained ONCE, here, so it holds every render of the run - the shot
     // window, the cold render and the warm re-renders - and dividing by the warm re-renders
     // alone inflated it exactly as `encode work` was inflated. The two lines are read against
@@ -1902,7 +1902,7 @@ fn report_frame_timing(
     let prep = vitars_gpu::take_prepare_split();
     if !prep.is_empty() {
         println!("timing: warm re-render {}", prep.line(n));
-        // >>> THE TWO INSTRUMENTS MUST AGREE, AND WHEN THEY DO NOT, SAY SO HERE.
+        // THE TWO INSTRUMENTS MUST AGREE, AND WHEN THEY DO NOT, SAY SO HERE.
         //
         // `encode phases`' `prepare_ms` is ONE stopwatch over the prepare loop, folded per pass
         // into `chain_phases`. `PrepareSplit::total_ns` is the sum of a per-DRAW `Drop` guard
@@ -1935,7 +1935,7 @@ fn report_frame_timing(
             );
         }
     }
-    // >>> THE VERTEX INTERN'S TWO OUTCOMES, AND THE THIRD ONE THAT LOOKS LIKE THE SECOND.
+    // THE VERTEX INTERN'S TWO OUTCOMES, AND THE THIRD ONE THAT LOOKS LIKE THE SECOND.
     //
     // A hit hands the renderer the buffer it already holds, so every cache downstream keyed on
     // identity hits too. A miss copies. A COLLISION is a miss on a key the index already held -
@@ -2123,7 +2123,7 @@ pub fn headless_check(
         .unwrap_or(180);
     println!("headless: loaded (build {:.0} ms), running to frame {target}...", guest.build_ms);
 
-    // >>> THE STALL WATCHDOG (`VITARS_STALL_WATCHDOG=<seconds>`).
+    // THE STALL WATCHDOG (`VITARS_STALL_WATCHDOG=<seconds>`).
     //
     // Armed AFTER the load, because the load is legitimately tens of seconds (13 s of build on
     // one title) and no display frame flips during it - a watchdog armed before it would fire
@@ -2196,8 +2196,8 @@ pub fn headless_check(
              so the window is empty and the run would silently write no shots"
         ));
     }
-    // >>> `VITARS_HEADLESS_RENDER_FROM=<frame>` - START RENDERING EARLIER THAN THE FIRST
-    // >>> WRITTEN SHOT, because a narrow window is not a faithful picture of this title.
+    // `VITARS_HEADLESS_RENDER_FROM=<frame>` - START RENDERING EARLIER THAN THE FIRST
+    // WRITTEN SHOT, because a narrow window is not a faithful picture of this title.
     //
     // The window above bounds BOTH what is rendered and what is written, and that conflation
     // has a measured cost. MEASURED on a baseball title (`hit1`, shots every 4 from f11280): every
@@ -2277,7 +2277,7 @@ pub fn headless_check(
         }));
     }
     let mut frame_ms: Vec<f64> = Vec::new();
-    // >>> THE HICCUP LOG: per-frame `(frame, guest ms, render ms, scenes, draws)` for every
+    // THE HICCUP LOG: per-frame `(frame, guest ms, render ms, scenes, draws)` for every
     // frame INSIDE the shot window, where the renderer runs on every frame rather than only on
     // the sampled ones.
     //
@@ -2313,7 +2313,7 @@ pub fn headless_check(
     let mut prep_steady = vitars_gpu::PrepareSplit::default();
     let mut steady_frames = 0u64;
     loop {
-        // >>> A PROCESS REPLACEMENT. The guest halted on `sceAppMgrLoadExec` of one of its own
+        // A PROCESS REPLACEMENT. The guest halted on `sceAppMgrLoadExec` of one of its own
         // app's executables: boot that one in its place, with the same input, and
         // keep going - the new process's frames count from zero, exactly as a new process's do.
         if guest.finished()
@@ -2332,7 +2332,7 @@ pub fn headless_check(
             break;
         }
         let f = guest.frames();
-        // >>> WHAT THE RUST HEAP HOLDS, EVERY 250 FRAMES, ALWAYS.
+        // WHAT THE RUST HEAP HOLDS, EVERY 250 FRAMES, ALWAYS.
         //
         // A page count cannot say what happened in thirty frames. LIVE bytes can,
         // because they come back down: a rise that falls is a working set and a rise
@@ -2346,7 +2346,7 @@ pub fn headless_check(
         // looking for, so it reports itself.
         {
             let (live, peak) = vitars_platform::heap::live_peak_mb();
-            // >>> AND WHICH FRAME RAISED THE RUN'S PEAK. A peak that stands 2 GB above the
+            // AND WHICH FRAME RAISED THE RUN'S PEAK. A peak that stands 2 GB above the
             // largest LIVE figure ever printed is a WITHIN-FRAME transient, and a per-frame
             // live sample cannot see one at all: it is allocated and freed between two prints.
             // A transient that large is worth exactly as much attention as a leak.
@@ -2364,7 +2364,7 @@ pub fn headless_check(
                 );
                 // ...and WHAT is holding it, whenever the figure moved: the renderer's
                 // cache line, so an unbounded cache can be found from this log.
-                // >>> ON THE SCHEDULE TOO, NOT ONLY ON A HEAP JUMP. The caches this line prices
+                // ON THE SCHEDULE TOO, NOT ONLY ON A HEAP JUMP. The caches this line prices
                 // are mostly GPU objects, which the RUST heap cannot see at all: the recompiler's
                 // texture VIEW cache was measured on the user's device holding 343 MB of GPU
                 // texture behind a rust-heap figure that never moved, so the one trigger this
@@ -2414,7 +2414,7 @@ pub fn headless_check(
         // because a title changes it: one front end presents 640x368 and its world 960x544,
         // through the same three buffers.
         let display = guest.display_size();
-        // >>> RENDER EVERY FRAME IN THE WINDOW, WRITE ONLY THE SAMPLED ONES.
+        // RENDER EVERY FRAME IN THE WINDOW, WRITE ONLY THE SAMPLED ONES.
         //
         // # A sampled render is not a faithful picture, and the way it fails is invisible
         // A render target is guest memory: it keeps what was last written into it, and a title
@@ -2447,7 +2447,7 @@ pub fn headless_check(
         let pixels = play.is_some() && vitars_playbook::engine::wants_pixels();
         let periodic_due = shot_every > 0 && in_shot_window && f % shot_every == 0;
         let writes_this_frame = periodic_due || !play_shots.is_empty();
-        // >>> THE CLOCK IS READ BEFORE THE RENDERER IS LOCKED. It takes the HOST lock, and a guest
+        // THE CLOCK IS READ BEFORE THE RENDERER IS LOCKED. It takes the HOST lock, and a guest
         // thread inside `sceGxmEndScene` holds the host lock while it waits for the renderer (the
         // complete-scene hook above) - so under SMP, reading it with `periodic` held deadlocked
         // both: one playbook run hung for good right after writing its last shot.
@@ -2588,8 +2588,8 @@ pub fn headless_check(
                 });
                 enc_total.add(&e);
                 let ps = vitars_gpu::take_prepare_split();
-                // >>> A FRAME THAT BUILT SOMETHING IS NOT A STEADY FRAME, AND THE MEAN CANNOT
-                // >>> SEE THE DIFFERENCE.
+                // A FRAME THAT BUILT SOMETHING IS NOT A STEADY FRAME, AND THE MEAN CANNOT
+                // SEE THE DIFFERENCE.
                 //
                 // `key`'s stopwatch spans the pipeline-cache lookup AND, on a miss, the BUILD -
                 // shader compile, `create_render_pipeline`, the lot. One frame of this window
@@ -2664,20 +2664,20 @@ pub fn headless_check(
     vitars_core::host_calls::report_yield_elision();
     // What the NGS mix carried, and how much of it was audible.
     vitars_core::vita::at9::report_mix();
-    // >>> AND WHICH VERTEX PLAN EACH PIPELINE GOT. This census existed only as a BROWSER PANEL
+    // AND WHICH VERTEX PLAN EACH PIPELINE GOT. This census existed only as a BROWSER PANEL
     // line, so the one host that can run every title in a batch could not read it - and the
     // per-pipeline status lines beside it quote only the FIRST subject, so counting them
     // answers nothing. Sizing "how many pipelines copy the guest's row rather than binding it"
     // needed a browser session per title; it is one headless run now.
     println!("timing: {}", vitars_gpu::vertex_plan_census_line());
-    // >>> AND WHERE THE GUEST-CPU MILLISECONDS WENT, BY PHASE - see `perf::table`. Same gap as
+    // AND WHERE THE GUEST-CPU MILLISECONDS WENT, BY PHASE - see `perf::table`. Same gap as
     // the census above: the counters are engine-agnostic and native times with `Instant`, but
     // the only formatter was the browser's panel, so `VITARS_PERF=1` on a headless run
     // printed nothing at all. Divide every row by its entry count before believing it.
     for line in vitars_core::perf::table() {
         println!("timing: phase {line}");
     }
-    // >>> THE DEVICE BUDGET. See `report_device_budget`.
+    // THE DEVICE BUDGET. See `report_device_budget`.
     let device_budget_failed = report_device_budget();
     // Each guest memory space, and above all its allocs against its frees - a pool that only
     // ever fills is a release path this engine does not implement, and one that churns is the
@@ -2745,7 +2745,7 @@ pub fn headless_check(
         // texture; a steady frame does none of that. Reporting only the cold number would
         // overstate the per-frame cost by orders of magnitude, and reporting only the warm
         // one would hide a startup hitch users would actually feel.
-        // >>> DROP WHAT THE COLD RENDER AND THE POST-WINDOW FRAMES LEFT IN THE SPLIT.
+        // DROP WHAT THE COLD RENDER AND THE POST-WINDOW FRAMES LEFT IN THE SPLIT.
         //
         // The counters are drained per frame INSIDE the shot window and nowhere else, so by
         // here they hold the COLD render - 823 ms, 153 pipeline builds, every one of them
@@ -2846,7 +2846,7 @@ pub fn headless_check(
             vitars_core::host_calls::QUANTUM_FUEL,
         );
     }
-    // >>> THE HOST-DECODER DELIVERY DIGEST, next to the fuel it can move.
+    // THE HOST-DECODER DELIVERY DIGEST, next to the fuel it can move.
     //
     // `numOfOutput` is drained from a HOST DECODER THREAD, so the count the guest is handed on
     // any one call depends on how far that thread got in wall time - and the guest branches on
@@ -2882,7 +2882,7 @@ pub fn headless_check(
             sw as f64 / wt.max(1) as f64,
         );
     }
-    // >>> WHICH GUEST INSTRUCTION MAKES THE HOST CALLS, when the profiler is armed.
+    // WHICH GUEST INSTRUCTION MAKES THE HOST CALLS, when the profiler is armed.
     //
     // A phase that spends its frame in host calls says so in the per-NID tally, and the tally
     // then says nothing about WHERE - a title's lock traffic is thousands of calls to one NID
@@ -3211,7 +3211,7 @@ impl ApplicationHandler for RetailApp {
                     }
                 }
                 if let Some(gfx) = self.gfx.as_mut() {
-                    // >>> A FRAME IS PRESENTED ONCE. Re-rendering an unchanged frame every display
+                    // A FRAME IS PRESENTED ONCE. Re-rendering an unchanged frame every display
                     // period cost a whole chain encode per redraw and, the guest running only one
                     // frame ahead of this thread, held the guest back by it - MEASURED (an action title):
                     // 16.26 ms of present per redraw, game clock 80% of the wall.

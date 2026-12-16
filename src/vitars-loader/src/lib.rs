@@ -348,7 +348,7 @@ impl Module {
                 reloc::code::THM_MOVT_ABS => {
                     patch_thumb_mov(&mut data.data, off, (target >> 16) as u16)?;
                 }
-                // >>> A `MOVW`/`MOVT` PAIR IS HOW ARM-STATE CODE TAKES A FUNCTION'S ADDRESS, and
+                // A `MOVW`/`MOVT` PAIR IS HOW ARM-STATE CODE TAKES A FUNCTION'S ADDRESS, and
                 // the relocation names the whole of it. A callback handed to a library in
                 // ARM-state code (an allocator, a reader, a protected-call body) is built this
                 // way and never called directly, so no other seed finds it - it was translated

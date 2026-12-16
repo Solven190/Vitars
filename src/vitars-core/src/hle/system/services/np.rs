@@ -64,7 +64,7 @@ pub(in crate::vita) fn np_basic_get_friend_list_entry_count(
     0
 }
 
-// --- SceCommonDialog families -------------------------------------------------
+// SceCommonDialog families
 //
 // System-drawn dialogs (trophy setup, message boxes, the network check, savedata
 // UI, ...). Off-console there is no system UI to draw, so the offline model is a
@@ -173,7 +173,7 @@ pub(in crate::vita) fn np_activity_post_status(_st: &mut VitaState) -> i32 {
     NP_MANAGER_ERROR_SIGNOUT
 }
 
-// --- SceNpSnsFacebook: the programmatic share requests ------------------------
+// SceNpSnsFacebook: the programmatic share requests
 //
 // The Facebook share API is the request half of the sharing the dialog half
 // already covers (`DialogFamily::NpSnsFacebook`): a title that linked an account

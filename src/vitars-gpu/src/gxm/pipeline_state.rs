@@ -461,7 +461,7 @@ pub(super) fn report_dual_source_blend(key: u64, guest_blend: [u8; 7]) {
 /// The wgpu write mask for a `SceGxmColorMask`: bit 0 **A**, 1 R, 2 G, 3 B (vitasdk `gxm.h`:
 /// `SCE_GXM_COLOR_MASK_A = 1 << 0`, `_R = 1 << 1`, `_G = 1 << 2`, `_B = 1 << 3`).
 ///
-/// >>> ALPHA IS THE LOW BIT. This read bit 0 as red until a fighting title's hair pass asked
+/// ALPHA IS THE LOW BIT. This read bit 0 as red until a fighting title's hair pass asked
 /// for mask 14 (RGB, keep the destination ALPHA its post chain reads) and got "G, B and A,
 /// no red": the hair kept the red of the face drawn under it and came out cyan with a pink
 /// band - measured by key-colouring the face pair, which moved the hair pixel's RED alone.

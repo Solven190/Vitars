@@ -210,7 +210,7 @@ impl VitaState {
         Self::composed_mvp_by(r, |i| uniforms.get(i).copied())
     }
 
-    /// >>> THE THREE REFLECTIONS, OVER ANY SOURCE OF UNIFORM LANES.
+    /// THE THREE REFLECTIONS, OVER ANY SOURCE OF UNIFORM LANES.
     ///
     /// The bank is bytes in guest memory. The fixed-function pipeline wants the WHOLE thing as
     /// floats and gets a `Vec`; a recompiled draw wants none of it - its shader reads the raw
@@ -373,8 +373,8 @@ impl VitaState {
                 continue; // category 1 = uniform
             }
             let comp = ((word >> 8) & 0xf).max(1);
-            // >>> WHICH BUFFER THE PARAMETER LIVES IN, which this print used to leave out and
-            // >>> which made every line about a non-default uniform a FICTION.
+            // WHICH BUFFER THE PARAMETER LIVES IN, which this print used to leave out and
+            // which made every line about a non-default uniform a FICTION.
             //
             // Containers 0..13 are the ordinary uniform buffers (`sceGxmSetVertexUniformBuffer`)
             // and 14 is the DEFAULT one; `resource_index` is an offset inside the parameter's

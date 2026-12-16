@@ -5,8 +5,8 @@ impl GxmRenderer {
     /// of the frame. Reporting one pass instead described the composite and hid the world.
     /// How full every cache in the renderer that can GROW WITH RUN LENGTH is, as one line.
     ///
-    /// >>> A COST THAT SCALES WITH HOW LONG YOU HAVE PLAYED IS INVISIBLE TO EVERY OTHER
-    /// >>> COUNTER HERE, because they all describe the FRAME.
+    /// A COST THAT SCALES WITH HOW LONG YOU HAVE PLAYED IS INVISIBLE TO EVERY OTHER
+    /// COUNTER HERE, because they all describe the FRAME.
     ///
     /// MEASURED on a device run of 48,703 frames: `prepare` had gone from 3.2 ms over 341
     /// draws to 12.8 ms over 406 - **9.4 us a draw to 31.5 us, three and a half times** -
@@ -18,13 +18,13 @@ impl GxmRenderer {
     /// Every map here is probed per draw or per bound unit, so any one of them growing into
     /// the tens of thousands is a per-draw cache miss that no per-frame count can show. This
     /// line is what turns "it degrades as you play" into a name.
-    /// >>> WHICH BUFFERS THE GUEST FLIPPED WHILE THIS FRAME WAS CAPTURED.
+    /// WHICH BUFFERS THE GUEST FLIPPED WHILE THIS FRAME WAS CAPTURED.
     ///
     /// Called by the frontend before [`Self::encode_chain`], from the same drain that takes
     /// the frame's scenes, so the two describe the same window. A frontend that has nothing
     /// to say here simply does not call it and the renderer behaves exactly as it did before
     /// this existed - see the `presented` field for what it rescues and how narrowly.
-    /// >>> RELEASE RENDER TARGETS THE TITLE HAS FINISHED WITH.
+    /// RELEASE RENDER TARGETS THE TITLE HAS FINISHED WITH.
     ///
     /// # What this is fixing
     /// `rtt` is keyed by the guest address of a colour surface and had no removal path at
@@ -51,7 +51,7 @@ impl GxmRenderer {
         if self.rtt.len() <= RTT_KEEP_FREELY {
             return;
         }
-        // >>> AN UNSTAMPED TARGET IS STAMPED, NOT RECLAIMED. A target created this frame is
+        // AN UNSTAMPED TARGET IS STAMPED, NOT RECLAIMED. A target created this frame is
         // not yet in `rtt` when the stamping above runs, so its first appearance here has no
         // stamp - and reading that as "stale" would destroy it one frame after it was built.
         // On a title that uses such a target every hundred frames that is a create/destroy
@@ -92,7 +92,7 @@ impl GxmRenderer {
             // own (a reclaimed target is a first sighting there), and doing it here also
             // keeps this set from being the one thing that still grows with run length.
             self.rtt_ever_rendered.remove(k);
-            // >>> A SCAN BY ADDRESS. `rtt_binds` is keyed on the address a DRAW sampled -
+            // A SCAN BY ADDRESS. `rtt_binds` is keyed on the address a DRAW sampled -
             // the sampler path has no extent - so this also drops the groups naming another
             // target at the same address. Conservative and cheap: it rebuilds a bind group
             // that was still good rather than risking one over a destroyed texture.
@@ -103,7 +103,7 @@ impl GxmRenderer {
             // no longer exists.
             self.rtt_depth_addrs.retain(|_, target| target != k);
         }
-        // >>> AND EVERY CACHED VIEW OF ONE IS NOW DANGLING. `rtt_epoch` is folded into the
+        // AND EVERY CACHED VIEW OF ONE IS NOW DANGLING. `rtt_epoch` is folded into the
         // key of every sampler bind group that names a target, so bumping it is what stops
         // a cached group handing a destroyed texture to a draw. This is the expensive half
         // of the reclamation and the reason the TTL is long: it costs a rebuild of those
@@ -205,7 +205,7 @@ impl GxmRenderer {
         // difference between a session that holds 30 fps and one that reaches single
         // digits - see `evict_oldest`.
         let evictions = cache_eviction_summary();
-        // >>> WHAT THE RENDER TARGETS THEMSELVES COST, which no line here has ever carried.
+        // WHAT THE RENDER TARGETS THEMSELVES COST, which no line here has ever carried.
         // A count of 304 says nothing until it is priced; these are colour and depth
         // ATTACHMENTS, so a hundred stale ones is hundreds of megabytes of GPU memory held
         // for screens the title has left. See `reclaim_stale_rtt`.
@@ -214,7 +214,7 @@ impl GxmRenderer {
         // How well the texture-expansion batching is doing: textures per submit. Neither
         // number means anything without the other - see `texenc::RawBatch`.
         //
-        // >>> AND THE RATIO ALONE STILL CANNOT SAY. A steady window expands about a tenth
+        // AND THE RATIO ALONE STILL CANNOT SAY. A steady window expands about a tenth
         // of a texture per frame, so ~1.0 per submit is what a healthy batcher reports when
         // there is never a second texture in the same frame. `largest` and `window-limited`
         // are the two that separate that from a batch being destroyed - see
@@ -279,7 +279,7 @@ impl GxmRenderer {
             self.views.len(),
             self.tex_binds.len(),
             self.gxp.views_bytes / (1024 * 1024),
-            // >>> THE COUNTER AUDITED AGAINST WHAT IT CLAIMS TO COUNT. `views_bytes` is a
+            // THE COUNTER AUDITED AGAINST WHAT IT CLAIMS TO COUNT. `views_bytes` is a
             // RUNNING total - incremented on a miss, decremented on an eviction and on a
             // supersede-in-place - and the entries themselves carry the price each one was
             // added at. If those two disagree the retained figure is a counter defect, which

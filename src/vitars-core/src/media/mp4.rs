@@ -121,8 +121,8 @@ pub struct Track {
 }
 
 impl Track {
-    /// >>> THE `AudioSpecificConfig` INSIDE AN `esds`, which is what a decoder is
-    /// > > > configured from and is NOT the box's own bytes.
+    /// THE `AudioSpecificConfig` INSIDE AN `esds`, which is what a decoder is
+    /// configured from and is NOT the box's own bytes.
     ///
     /// [`Track::codec_config`] holds the whole `esds` payload for an audio track, and that
     /// is a nest of MPEG-4 descriptors: an `ES_Descriptor` (tag 3) holding a
@@ -249,9 +249,7 @@ impl Mp4 {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Box walking
-// ---------------------------------------------------------------------------
 
 /// The payload of each child box of `data` with this type, in order.
 fn boxes(data: &[u8], want: [u8; 4]) -> Result<Vec<&[u8]>, Mp4Error> {
@@ -390,9 +388,7 @@ fn version(d: &[u8]) -> Result<u8, Mp4Error> {
         .ok_or(Mp4Error::Truncated("full box version"))
 }
 
-// ---------------------------------------------------------------------------
 // Header boxes
-// ---------------------------------------------------------------------------
 
 /// `(timescale, duration)` from `mvhd`. Version 1 widens the times to 64 bits.
 fn parse_mvhd(d: &[u8]) -> Result<(u32, u64), Mp4Error> {
@@ -444,15 +440,15 @@ fn parse_hdlr(d: &[u8]) -> TrackKind {
 /// for a visual entry (8 + 70 of `VisualSampleEntry`), 28 for an audio one (8 + 20 of
 /// `AudioSampleEntry`). Anything else yields no setup bytes rather than a guess.
 ///
-/// >>> THE SETUP BOX IS FOUND BY TYPE, NOT BY POSITION, and that is the whole point of
-/// >>> this function. It used to take whatever box came first after the prefix. That is
-/// >>> true of plenty of files and false of plenty of others: `avc1` may carry `pasp`
-/// >>> (pixel aspect ratio), `colr`, `clap` or `btrt` before its `avcC`, and a retail
-/// >>> title was found whose every movie is laid out `pasp`, `avcC`, `btrt`. Reading the
-/// >>> first child there handed 8 bytes of aspect-ratio to the avcC parser, which
-/// >>> reported a record with "0 SPS and 0 PPS" - a configuration failure that names the
-/// >>> codec data and not the box walk, so it reads as a broken FILE rather than a bug
-/// >>> here. The file was fine.
+/// THE SETUP BOX IS FOUND BY TYPE, NOT BY POSITION, and that is the whole point of
+/// this function. It used to take whatever box came first after the prefix. That is
+/// true of plenty of files and false of plenty of others: `avc1` may carry `pasp`
+/// (pixel aspect ratio), `colr`, `clap` or `btrt` before its `avcC`, and a retail
+/// title was found whose every movie is laid out `pasp`, `avcC`, `btrt`. Reading the
+/// first child there handed 8 bytes of aspect-ratio to the avcC parser, which
+/// reported a record with "0 SPS and 0 PPS" - a configuration failure that names the
+/// codec data and not the box walk, so it reads as a broken FILE rather than a bug
+/// here. The file was fine.
 fn parse_stsd(d: &[u8], kind: TrackKind) -> Result<([u8; 4], Vec<u8>), Mp4Error> {
     // version/flags (4) + entry count (4), then the entries as boxes.
     let entries = d.get(8..).ok_or(Mp4Error::Truncated("stsd"))?;
@@ -512,9 +508,7 @@ fn descriptor(d: &[u8], at: usize, tag: u8) -> Option<((usize, usize), usize)> {
     Some(((cursor, end), end))
 }
 
-// ---------------------------------------------------------------------------
 // Sample tables
-// ---------------------------------------------------------------------------
 
 fn parse_trak(trak: &[u8]) -> Result<Track, Mp4Error> {
     let tkhd = find_box(trak, *b"tkhd")?.ok_or(Mp4Error::MissingBox("tkhd"))?;
@@ -735,9 +729,7 @@ fn parse_u32_table(d: &[u8]) -> Result<Vec<u32>, Mp4Error> {
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------
 // avcC -> Annex B
-// ---------------------------------------------------------------------------
 
 /// The parameter sets and NAL length size an `avcC` record carries.
 ///

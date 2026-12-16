@@ -290,7 +290,7 @@ fn sockaddr_writes(
 }
 
 impl NetState {
-    // --- SceNetAdhocMatching: the peer table that is always empty ---
+    // SceNetAdhocMatching: the peer table that is always empty
 
     pub(super) fn adhoc_matching_init(&mut self, pool_ptr: u32, pool_size: u32) -> bool {
         if self.adhoc_matching_pool.is_some() {
@@ -335,7 +335,7 @@ impl NetState {
         self.adhoc_matchings.len() != before
     }
 
-    // --- SceNet: the offline socket table ---
+    // SceNet: the offline socket table
 
     pub(super) fn socket(&mut self, name: &str, domain: i32, ty: i32, protocol: i32) -> i32 {
         if self.sockets.iter().filter(|s| !s.closed).count() >= MAX_SOCKETS {
@@ -1804,7 +1804,7 @@ impl NetState {
         self.errno.push((thid, addr));
     }
 
-    // --- SceHttp: the offline object graph ---
+    // SceHttp: the offline object graph
 
     pub(super) fn http_create(
         &mut self,
@@ -1959,7 +1959,7 @@ impl NetState {
             .collect()
     }
 
-    // --- resolvers ---
+    // resolvers
 
     pub(super) fn resolver_create(&mut self) -> i32 {
         if self.resolvers.len() >= MAX_RESOLVERS {
@@ -2206,7 +2206,7 @@ impl NetState {
         }
     }
 
-    // --- epolls ---
+    // epolls
 
     pub(super) fn epoll_create(&mut self) -> i32 {
         if self.epolls.len() >= MAX_EPOLLS {

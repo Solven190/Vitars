@@ -284,7 +284,7 @@ pub struct BoundTexture {
     /// frame. Sharing also gives consumers a cheap identity key (the pointer) for caching
     /// GPU uploads, so an unchanged texture is uploaded once per frame rather than per draw.
     pub pixels: Arc<[u8]>,
-    /// >>> AN IDENTITY FOR [`Self::pixels`] THAT AN ALLOCATOR CANNOT RECYCLE.
+    /// AN IDENTITY FOR [`Self::pixels`] THAT AN ALLOCATOR CANNOT RECYCLE.
     ///
     /// Consumers key their decode and upload caches on "are these the same bytes", and the
     /// cheap answer used to be `pixels.as_ptr()` - see `software_rasterizer::tex_key`, which folded it into
@@ -540,14 +540,14 @@ pub struct Draw {
     /// the recompiled vertex shader reads these directly, NOT the MVP-stamped `uniforms`
     /// above (which the fixed-function path needs but the real shader recomputes itself).
     ///
-    /// >>> SHARED (`Arc<[u8]>`), NOT OWNED: THIS BANK WAS COPIED TWICE PER DRAW.
-    /// > > > It is read out of guest memory in `record_draw` and CLONED again when
-    /// > > > `RenderSceneBuilder::build` turns the captured draw into a render draw, so a 525-draw
-    /// > > > race frame at 60 fps made ~126,000 heap allocations a second for byte ranges nobody
-    /// > > > mutates - a V8 worker profile put 1.0% of the whole thread in `malloc` under
-    /// > > > `record_draw` alone. Every reader wants `&[u8]` (hash it, walk it in `chunks_exact(4)`,
-    /// > > > ask its length), so sharing costs them nothing and the clone becomes a refcount bump.
-    /// > > > The program blobs beside it are already carried this way.
+    /// SHARED (`Arc<[u8]>`), NOT OWNED: THIS BANK WAS COPIED TWICE PER DRAW.
+    /// It is read out of guest memory in `record_draw` and CLONED again when
+    /// `RenderSceneBuilder::build` turns the captured draw into a render draw, so a 525-draw
+    /// race frame at 60 fps made ~126,000 heap allocations a second for byte ranges nobody
+    /// mutates - a V8 worker profile put 1.0% of the whole thread in `malloc` under
+    /// `record_draw` alone. Every reader wants `&[u8]` (hash it, walk it in `chunks_exact(4)`,
+    /// ask its length), so sharing costs them nothing and the clone becomes a refcount bump.
+    /// The program blobs beside it are already carried this way.
     pub vert_sa: std::sync::Arc<[u8]>,
     /// Raw fragment default-uniform-buffer (SA bank) bytes exactly as the guest wrote them,
     /// consumed by the recompiled fragment shader's `@group(1)` uniform. Empty off-path.
@@ -1294,7 +1294,7 @@ impl Capture {
         let limit = limit.max(1).max(whole_frame);
         while self.scenes.len() > limit {
             let old = self.scenes.remove(0);
-            // >>> THE FOLD IS SKIPPED WHEN NOTHING WILL READ IT, AND THE SKIP IS RECORDED.
+            // THE FOLD IS SKIPPED WHEN NOTHING WILL READ IT, AND THE SKIP IS RECORDED.
             //
             // Folding hashes every retired scene's vertices, indices and uniforms - about 3 MB
             // a frame on this title's race, MEASURED at 7.9% of the whole frame. That is the

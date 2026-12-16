@@ -1,6 +1,6 @@
 /// One open file descriptor: which path it refers to, the read/write cursor, and
 /// the access mode decoded from the open flags.
-/// >>> THE BOOT I/O JOURNAL - every guest file operation, in order, for the first [`CAP`] of
+/// THE BOOT I/O JOURNAL - every guest file operation, in order, for the first [`CAP`] of
 /// them, ALWAYS ON.
 ///
 /// # Why

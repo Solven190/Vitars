@@ -163,8 +163,8 @@ impl ResidentHeap {
         (pinned, self.used, self.cap)
     }
 
-    /// >>> FORGET THE SLICES NO DRAW HAS BOUND FOR `idle` FRAMES - their `Arc`s are RUST
-    /// >>> MEMORY, and nothing else ever releases it until the GPU heap fills.
+    /// FORGET THE SLICES NO DRAW HAS BOUND FOR `idle` FRAMES - their `Arc`s are RUST
+    /// MEMORY, and nothing else ever releases it until the GPU heap fills.
     ///
     /// A slice pins the guest stream it was built from (see the type's doc comment), and
     /// the only thing that dropped a slice was a compaction or a reset - both triggered by
@@ -216,7 +216,7 @@ impl ResidentHeap {
             && live <= self.cap / 2
             && crate::gpu_state::memory_bound_on("VITARS_RESIDENT_COMPACT_EARLY")
         {
-            // >>> A HEAP THAT FILLED WITH DEAD GEOMETRY COMPACTS; IT DOES NOT DOUBLE.
+            // A HEAP THAT FILLED WITH DEAD GEOMETRY COMPACTS; IT DOES NOT DOUBLE.
             // A bump allocator fills with meshes the title stopped drawing, so "full" says
             // nothing about the working set. Doubling on every fill took both heaps to their
             // 128 MB budget and then kept a same-size compaction spare beside each: MEASURED
@@ -273,7 +273,7 @@ impl ResidentHeap {
         if let Some(s) = self.spare.take() {
             s.destroy();
         }
-        // >>> CARRY THE LIVE BYTES OVER ON THE GPU, AT THE SAME OFFSETS. The new buffer is
+        // CARRY THE LIVE BYTES OVER ON THE GPU, AT THE SAME OFFSETS. The new buffer is
         // larger, so every slice fits where it was, and ONE copy of `[0, used)` keeps them
         // all valid. This used to clear every slice and let the draws re-place them, which
         // re-uploaded the title's whole resident working set from the CPU over the next

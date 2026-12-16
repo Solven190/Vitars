@@ -74,7 +74,7 @@ impl GxpLive {
             .expect("prepared key present")
     }
 
-    /// >>> ENCODE A SLICE OF THE DEFERRED ETC2 TEXTURES AND SWAP IN THE ONES THAT FINISHED.
+    /// ENCODE A SLICE OF THE DEFERRED ETC2 TEXTURES AND SWAP IN THE ONES THAT FINISHED.
     ///
     /// Called once per frame, before anything is prepared, so a swap never lands between a
     /// draw that named the interim and the submit that reads it. The finished texture's copy
@@ -200,8 +200,8 @@ impl GxpLive {
             *used = *views_epoch;
             return Some(bg.clone());
         }
-        // >>> WHAT EACH UNIT WILL BIND, NOT THE VIEW ITSELF - and that is a measurement,
-        // >>> not tidiness.
+        // WHAT EACH UNIT WILL BIND, NOT THE VIEW ITSELF - and that is a measurement,
+        // not tidiness.
         //
         // The finished group is a pure function of what it names, so it is looked up at the
         // bottom of this function and, on a title's steady frame, FOUND: measured in a
@@ -217,7 +217,7 @@ impl GxpLive {
         // still does eagerly is there because it has an EFFECT the cache cannot replay - the
         // texture upload, the view-cache insert, the superseded-slot bookkeeping, and the
         // `views_used` stamp that keeps a view this frame needs from being evicted.
-        // >>> THE PREVIOUS DRAW'S GROUP, WHEN THIS DRAW NAMES THE SAME THINGS.
+        // THE PREVIOUS DRAW'S GROUP, WHEN THIS DRAW NAMES THE SAME THINGS.
         //
         // `sampler_bgs` below already answers "have I built this group before" - but only
         // AFTER the loop has resolved every unit, and that resolution is the cost: a map
@@ -288,7 +288,7 @@ impl GxpLive {
             // The bound texture must actually supply the dimension the shader declared: a
             // cube sampler needs the six captured faces, a 2D sampler a single image. A
             // mismatch means the container and the guest state disagree, so bind nothing.
-            // >>> A CUBE SAMPLER OVER A FLAT TEXTURE IS SAMPLED, NOT REFUSED.
+            // A CUBE SAMPLER OVER A FLAT TEXTURE IS SAMPLED, NOT REFUSED.
             //
             // A container can declare a unit as a CUBE (`sceGxmProgramParameterIsSamplerCube`)
             // and the guest can bind a flat texture to it - which is not a capture defect:
@@ -319,7 +319,7 @@ impl GxpLive {
             if want == SamplerDim::Cube && usable.is_some_and(|gt| gt.tex.faces == 1) {
                 report_flat_texture_on_cube_unit(key, unit, usable.map_or(0, |gt| gt.tex.base_format));
             }
-            // >>> A RAW slot binds ONLY a 64-bit target this frame rendered as raw words -
+            // A RAW slot binds ONLY a 64-bit target this frame rendered as raw words -
             // that is the whole reason the pipeline was linked with the unit raw (see
             // `prepare`, which sets the bit from this same map). Nothing else can satisfy a
             // `texture_2d<u32>` binding, so a raw slot with no such target binds nothing.
@@ -347,7 +347,7 @@ impl GxpLive {
                 }
                 continue;
             }
-            // >>> A CUBE MAP THE GUEST RENDERED, matched exactly by the address of face 0.
+            // A CUBE MAP THE GUEST RENDERED, matched exactly by the address of face 0.
             //
             // This used to be impossible by construction: both render-target paths below
             // are gated on `SamplerDim::Two`, on the stated assumption that "a cube face is
@@ -386,7 +386,7 @@ impl GxpLive {
             // what tells the two apart, and the address comes from the guest's own
             // `SceGxmDepthStencilSurface`, not from a guess about the layout.
             //
-            // >>> AND AN ADDRESS THE FRAME RENDERED AS *COLOUR* IS NEVER A DEPTH SURFACE.
+            // AND AN ADDRESS THE FRAME RENDERED AS *COLOUR* IS NEVER A DEPTH SURFACE.
             // The two maps are keyed by different guest addresses and a depth-ONLY pass -
             // the one case where a single address is both - is registered in the depth map
             // and DELIBERATELY not in the colour one (`encode_depth_only_pass`). So an
@@ -402,7 +402,7 @@ impl GxpLive {
                 .then(|| {
                     usable.and_then(|gt| {
                         let a = gt.tex.data_addr;
-                        // >>> A COMPRESSED TEXTURE IS NEVER A DEPTH SURFACE. The depth map
+                        // A COMPRESSED TEXTURE IS NEVER A DEPTH SURFACE. The depth map
                         // is carried across frames for as long as its target lives, so an
                         // address a title frees and re-allocates keeps answering with the
                         // old distance. Base formats 0x80 and up are block families (PVRTC,
@@ -460,7 +460,7 @@ impl GxpLive {
                 // render. Only 2D targets - a cube face is never a GXM render target.
                 Some(gt) if aliased.is_some() => {
                     let a = aliased.unwrap();
-                    // >>> THE DECODE IS THE TEXTURE'S, NOT THE SURFACE'S. A gamma-correct
+                    // THE DECODE IS THE TEXTURE'S, NOT THE SURFACE'S. A gamma-correct
                     // target holds sRGB-ENCODED bytes, and the hardware sampler decodes them
                     // only when the TEXTURE that reads them sets a gamma mode
                     // (`GxpTexture::gamma`). `rendered` hands out the decoding sRGB view, which
@@ -473,7 +473,7 @@ impl GxpLive {
                     // came out as 3), the near-black frame of a lit room.
                     // `VITARS_RTT_GAMMA_BY_TEXTURE=0` is the arm back.
                     let linear = !gt.tex.gamma && rendered_linear.contains_key(&a) && crate::gpu_state::rtt_gamma_by_texture();
-                    // >>> AND THE OTHER WAY ROUND: a texture that SETS a gamma mode over a
+                    // AND THE OTHER WAY ROUND: a texture that SETS a gamma mode over a
                     // LINEAR target decodes the bytes it reads just the same - the sampler does
                     // not know who stored them. MEASURED on a shooter: its display composite
                     // reads the blurred-scene region of a linear post-process atlas through a
@@ -487,7 +487,7 @@ impl GxpLive {
                     } else {
                         rendered.get(&a)
                     };
-                    // >>> KEYED ON THE VIEW'S OWN IDENTITY, NOT `rtt_epoch`. The epoch
+                    // KEYED ON THE VIEW'S OWN IDENTITY, NOT `rtt_epoch`. The epoch
                     // moves whenever ANY target is created, and a title that creates two
                     // small targets a frame (text caches) moved it every frame - so every
                     // group naming the shadow map or a lightmap was rebuilt every frame:
@@ -553,7 +553,7 @@ impl GxpLive {
                         // `GxpLive::views_frame_high`. Those bytes have to be resident
                         // during the frame regardless, so this floor costs nothing that
                         // was avoidable and is what lets the next frame hit.
-                        // >>> THE RETENTION BOUND, NOT THE TEXTURE BUDGET. Those were the
+                        // THE RETENTION BOUND, NOT THE TEXTURE BUDGET. Those were the
                         // same number, and the budget is also what gates the BC -> ETC2
                         // re-encode, so bounding retention with it would have traded PICTURE
                         // for memory. See `tex_retain_budget_bytes` for the split and for
@@ -561,7 +561,7 @@ impl GxpLive {
                         let budget = tex_retain_budget_bytes().max(*views_frame_high);
                         if *view_cache_bytes >= budget {
                             let epoch = *views_epoch;
-                            // >>> RECENTLY USED IS NOT A RETENTION CANDIDATE - see
+                            // RECENTLY USED IS NOT A RETENTION CANDIDATE - see
                             // `tex_recent_frames`. Under the retention bound only a
                             // SUPERSEDED entry or one idle for `recent` frames goes; past the
                             // texture budget itself (`over_hard`), anything this frame has
@@ -618,14 +618,14 @@ impl GxpLive {
                             if evicted > 0 {
                                 enc(&ENC.tex_view_evict_passes, 1);
                                 enc(&ENC.tex_view_evicted, evicted as u64);
-                                // >>> AND INTO THE RUN-LONG EVICTION SUMMARY, which named
+                                // AND INTO THE RUN-LONG EVICTION SUMMARY, which named
                                 // every other cache and not this one. The device panel read
                                 // `EVICTIONS: none` beside a view cache holding 343 MB, and
                                 // that was TRUE of every cache the summary knew about - the
                                 // one cache the line was being read to ask about was the one
                                 // it did not cover.
                                 note_cache_evicted("texture views", evicted);
-                                // >>> DROP EXACTLY THE SAMPLER BIND GROUPS THAT WENT STALE,
+                                // DROP EXACTLY THE SAMPLER BIND GROUPS THAT WENT STALE,
                                 // and not the whole cache.
                                 //
                                 // A cached group names specific `TextureView`s, and an
@@ -663,7 +663,7 @@ impl GxpLive {
                         if views_evicted.remove(&cache_key) {
                             enc(&ENC.tex_reuploaded_after_evict, 1);
                         }
-                        // >>> "SUPERSEDED IN PLACE" IS MADE LITERAL HERE.
+                        // "SUPERSEDED IN PLACE" IS MADE LITERAL HERE.
                         //
                         // The cache key folds the pixel buffer's identity, so a guest
                         // texture the title REWRITES arrives as a new key every frame and
@@ -741,7 +741,7 @@ impl GxpLive {
                             dimension: Some(want.view_dimension()),
                             ..Default::default()
                         });
-                        // >>> THE PREVIOUS UPLOAD OF THIS SAME GUEST TEXTURE IS THE
+                        // THE PREVIOUS UPLOAD OF THIS SAME GUEST TEXTURE IS THE
                         // FIRST THING TO SHED, and only that.
                         //
                         // The cache key folds the source bytes, so a texture the guest
@@ -767,14 +767,14 @@ impl GxpLive {
                                 }
                         // It is current again, whatever it was before.
                         view_dead.remove(&cache_key);
-                        // >>> COUNTED, AND THE RETURNED ENTRY IS THE THING TO WATCH. This
+                        // COUNTED, AND THE RETURNED ENTRY IS THE THING TO WATCH. This
                         // arm runs only on a MISS, so `insert` must be returning `None`; if
                         // it ever returns an entry, that entry's texture is DROPPED here and
                         // the browser leaks it. Counting the displacement separately is what
                         // makes "the ledger does not close" say WHICH of the two it is.
                         enc(&ENC.tex_view_inserted, 1);
                         LEDGER_INSERTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        // >>> A DISPLACED ENTRY IS DESTROYED, NEVER DROPPED. This arm runs
+                        // A DISPLACED ENTRY IS DESTROYED, NEVER DROPPED. This arm runs
                         // only on a MISS, so `insert` should always return `None` - but if
                         // it ever does not, dropping the old pair leaks a `GPUTexture` in
                         // the browser, which is the exact failure `report_texture_handle_drift`
@@ -800,7 +800,7 @@ impl GxpLive {
                         Some(_) => Residency::Passthrough,
                         None => Residency::Decoded,
                     };
-                    // >>> THE PRICE RECORDED WHEN THE ENTRY WAS ADDED, NOT A FRESH ONE.
+                    // THE PRICE RECORDED WHEN THE ENTRY WAS ADDED, NOT A FRESH ONE.
                     //
                     // `view_cache_bytes` was incremented by the price computed on the MISS
                     // and eviction subtracts whatever this entry records, so re-pricing here
@@ -846,7 +846,7 @@ impl GxpLive {
                     // A fresh fallback view per draw, so this group is per-frame too.
                     per_frame = true;
                     if !force {
-                        // >>> WITH THE SHAPE OF WHAT WAS BOUND, not just its face count.
+                        // WITH THE SHAPE OF WHAT WAS BOUND, not just its face count.
                         // A single face is already the answer to one half of "wants Cube,
                         // got one": `faces` is set from the guest's own texture-type
                         // selector (`software_rasterizer::cube_type`, the two CUBE encodings 2 and 7), so
@@ -883,7 +883,7 @@ impl GxpLive {
         for &(_, (lin, u, v)) in &plan {
             mix((lin as u64) << 62 | (u as u64) << 32 | v as u64);
         }
-        // >>> WHAT THIS DRAW ACTUALLY SAMPLES (`VITARS_GXP_BIND_TRACE=1`).
+        // WHAT THIS DRAW ACTUALLY SAMPLES (`VITARS_GXP_BIND_TRACE=1`).
         //
         // Every other instrument here describes what the GUEST bound: the per-draw dump
         // prints the texture descriptor, `rendered_alias` reports only when it substitutes.

@@ -28,7 +28,7 @@ mod tests {
         assert!(lines[2].ends_with("), 2u, vec4<f32>(r2.y, 0.0, 0.0, 0.0));"), "{}", lines[2]);
     }
 
-    /// >>> THE EMITTER'S CONSTANT AND THE REFERENCE'S CONSTANT ARE ONE FACT, AND THEY DRIFTED.
+    /// THE EMITTER'S CONSTANT AND THE REFERENCE'S CONSTANT ARE ONE FACT, AND THEY DRIFTED.
     ///
     /// [`src_channel`] builds a WGSL literal for a constant operand channel;
     /// [`cnst6_channel_value`] returns the number the interpreter uses for the same channel.
@@ -269,7 +269,7 @@ mod tests {
         // mask lands on i[0..3] rather than on two packed registers.
         assert!(wgsl.contains("i[3] ="), "the fourth channel needs a fourth lane:\n{wgsl}");
     }
-    /// >>> THE WORD THAT PANICKED A USER'S RUN, EMITTED.
+    /// THE WORD THAT PANICKED A USER'S RUN, EMITTED.
     ///
     /// `0x7802019271f6a839`: the unsigned 16-bit VTSTMSK. The decoder now translates it (see
     /// `decode_grp_test_mask`); this pins what comes out, because unblocking the decoder buys
@@ -1280,7 +1280,7 @@ mod tests {
         }
     }
 
-    /// >>> A DERIVATIVE WHOSE SOURCE THE BRANCH ITSELF WROTE GETS A UNIFORM GAP, not a refusal.
+    /// A DERIVATIVE WHOSE SOURCE THE BRANCH ITSELF WROTE GETS A UNIFORM GAP, not a refusal.
     ///
     /// The hoist above the block is exact only while nothing in the block has rewritten the
     /// register being differenced. When the block computes that value, the block is CLOSED at
@@ -1516,9 +1516,7 @@ mod tests {
         let inner = outer.split("if (!p[1]) {").nth(1).unwrap();
         assert!(inner.starts_with(|_c: char| true) && inner.contains("r[0] ="), "got:\n{wgsl}");
     }
-    // ====================================================================================
     // The f16 STORE ROUNDING helpers - see `HALF_LO_FN`.
-    // ====================================================================================
 
     /// The body must name the helpers and NEVER the builtin, because the builtin's rounding
     /// mode is the device's choice and the body is hashed and cached across devices.
@@ -1608,8 +1606,8 @@ mod tests {
         assert_eq!(once.matches("fn gxp_f16b(").count(), 1, "{once}");
     }
 
-    /// >>> THE PORTABLE NARROWING IS THE ONE FUNCTION WHOSE WRONGNESS WOULD BE INVISIBLE, SO
-    /// >>> ITS ALGORITHM IS CHECKED EXHAUSTIVELY HERE AGAINST THE REFERENCE'S OWN.
+    /// THE PORTABLE NARROWING IS THE ONE FUNCTION WHOSE WRONGNESS WOULD BE INVISIBLE, SO
+    /// ITS ALGORITHM IS CHECKED EXHAUSTIVELY HERE AGAINST THE REFERENCE'S OWN.
     ///
     /// This is a Rust TRANSCRIPTION of the WGSL, which is the half of the claim a Rust test can
     /// make: it pins the algorithm - every normal, every subnormal, both overflow ties, both
@@ -1727,8 +1725,8 @@ mod tests {
             assert!(HALF_HELPERS_PORTABLE.contains(line), "missing from the emitted helper: {line}");
         }
     }
-    /// >>> THE VARYING STAND-IN'S TWO HALVES MUST BE THE SAME FUNCTION, and one of them is WGSL
-    /// >>> text this test cannot run - so what it pins is the SPELLING, line for line.
+    /// THE VARYING STAND-IN'S TWO HALVES MUST BE THE SAME FUNCTION, and one of them is WGSL
+    /// text this test cannot run - so what it pins is the SPELLING, line for line.
     ///
     /// The Rust half (`case_texture_value_at`) is what the reference fetches; the WGSL half is
     /// what the module computes. If they drift, every program that samples anything diverges
@@ -1836,7 +1834,7 @@ mod tests {
         assert_eq!(g, [k[0] - 1.0, k[1] + 0.5, k[2] + 0.25, k[3] + 0.1875 + 0.125]);
     }
 
-    /// >>> THE CUBE INVERSE, AGAINST THE FORWARD RULE WRITTEN OUT SEPARATELY.
+    /// THE CUBE INVERSE, AGAINST THE FORWARD RULE WRITTEN OUT SEPARATELY.
     ///
     /// The render rig does not hand a cube sampler an arbitrary direction and then try to model
     /// which face the hardware picked. It goes the other way: it decides the face and the texel,
@@ -1919,7 +1917,7 @@ mod tests {
         assert!(src.contains("case 0u: { return vec3<f32>(1.0, -tc, -sc); }"), "+X face changed:\n{src}");
     }
 
-    /// >>> THE GATHER QUANTISER'S WHOLE REASON IS THE MARGIN, and the margin is invisible in the
+    /// THE GATHER QUANTISER'S WHOLE REASON IS THE MARGIN, and the margin is invisible in the
     /// values it returns unless something checks it.
     ///
     /// `floor(uv * size - 0.5)` is what picks a gather's 2x2 footprint, and a coordinate that
@@ -2027,7 +2025,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("render module failed validation:\n{module}\n\n{e:?}"));
     }
 
-    /// >>> AN UNREWRITTEN SAMPLE MUST BE COUNTABLE, because it is not a compile error.
+    /// AN UNREWRITTEN SAMPLE MUST BE COUNTABLE, because it is not a compile error.
     ///
     /// A `textureSample` the parse missed stays a real sample on an UNQUANTISED coordinate: the
     /// module compiles, runs, and picks whichever texel the device's subtexel rounding lands on.

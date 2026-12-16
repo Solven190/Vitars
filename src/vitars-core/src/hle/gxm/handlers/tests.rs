@@ -637,8 +637,8 @@ mod precomputed_state_binds {
             g::PRECOMPUTED_FRAGMENT_STATE_SET_TEXTURE,
             &[FSTATE, 2, TEXTURE],
         );
-        // >>> BIND UNIT 7 DIRECTLY, THEN APPLY THE STATE. THE DIRECT BIND MUST SURVIVE, AND
-        // >>> THIS TEST ASSERTED THE OPPOSITE UNTIL A SHIPPING TITLE PROVED IT WRONG.
+        // BIND UNIT 7 DIRECTLY, THEN APPLY THE STATE. THE DIRECT BIND MUST SURVIVE, AND
+        // THIS TEST ASSERTED THE OPPOSITE UNTIL A SHIPPING TITLE PROVED IT WRONG.
         //
         // The old rule was "the state does not declare unit 7, so the bind must clear it" -
         // written from the plausible reading that binding a precomputed state REPLACES the

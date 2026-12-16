@@ -50,8 +50,8 @@ pub enum Phase {
     /// where it always does, and the whole point of it is to remove ~800 boundary crossings a
     /// frame. Its `entries` against `DrawVertexGather`'s is the fraction that merged.
     DrawVertexGatherMerged,
-    /// >>> THE GUEST READS ALONE, inside [`Phase::DrawVertexGather`] - the crossings out of
-    /// > > > wasm and into JS, without the scatter or the intern that follow them.
+    /// THE GUEST READS ALONE, inside [`Phase::DrawVertexGather`] - the crossings out of
+    /// wasm and into JS, without the scatter or the intern that follow them.
     ///
     /// The parent phase is the largest single item in a gameplay draw (MEASURED: 3.85 ms of a
     /// 7.55 ms `DRAW TOTAL`, 552 of 553 draws) and it bundles three costs with three different
@@ -76,7 +76,7 @@ pub enum Phase {
     DrawVertexInternHit,
     /// An intern MISS whose (length, fingerprint) key was ALREADY HELD by different bytes.
     ///
-    /// >>> THIS IS THE ONE FAILURE OF THIS CACHE THAT LOOKS LIKE ORDINARY DYNAMIC GEOMETRY.
+    /// THIS IS THE ONE FAILURE OF THIS CACHE THAT LOOKS LIKE ORDINARY DYNAMIC GEOMETRY.
     /// The fingerprint reads 64 sampled words, not the whole buffer, so two meshes of the same
     /// length that differ only between the samples share a key - and the index holds ONE buffer
     /// per key. Two such meshes drawn every frame evict each other every frame: both miss, both
@@ -128,7 +128,7 @@ pub enum Phase {
     DrawRecord,
     /// Reading the default uniform buffers and reflecting the material.
     DrawUniforms,
-    /// >>> THE RENDER-SCENE BUILD, WHICH WAS THE LAST BLOCK OF THE FRAME WITH NO SPLIT AT ALL.
+    /// THE RENDER-SCENE BUILD, WHICH WAS THE LAST BLOCK OF THE FRAME WITH NO SPLIT AT ALL.
     ///
     /// `RenderSceneBuilder::build` turns the captured `Draw`s into the renderer's own scene, and
     /// the panel reported it as ONE number: `build 1.0 ms` over 605 draws. Every other term of
@@ -223,7 +223,7 @@ pub enum Phase {
     /// `get_or_read` per underlying snapshot and a pointer compare. Paid once per set per
     /// scene by design; if it shows up per DRAW, something is failing its proof and rebuilding.
     DrawTexBindReproof,
-    /// >>> ONE GRAIN OF NGS MIXING, everything below nests in it.
+    /// ONE GRAIN OF NGS MIXING, everything below nests in it.
     ///
     /// The audio path had NO phase at all, so the only way anyone ever learned what it costs
     /// was a V8 worker profile of a browser run - which said **ATRAC9 decode 32% of the thread
@@ -234,7 +234,7 @@ pub enum Phase {
     /// Inside [`Self::AudioMix`]: decoding a source into PCM (ATRAC9 superframes, PCM/ADPCM
     /// reads and resampling). The half that is per SOURCE BYTE rather than per voice.
     AudioDecode,
-    /// >>> THE WHOLE OF `sceGxmShaderPatcherCreateFragmentProgram`, the three phases below
+    /// THE WHOLE OF `sceGxmShaderPatcherCreateFragmentProgram`, the three phases below
     /// nested inside it.
     ///
     /// MEASURED at 10.58 us x692 in one window of a football title, which is the second-costliest
@@ -531,8 +531,8 @@ static NS: [AtomicU64; Phase::COUNT] = [const { AtomicU64::new(0) }; Phase::COUN
 static HITS: [AtomicU64; Phase::COUNT] = [const { AtomicU64::new(0) }; Phase::COUNT];
 static BYTES: [AtomicU64; Phase::COUNT] = [const { AtomicU64::new(0) }; Phase::COUNT];
 
-/// >>> HOW MANY TIMES THE HOST REACHED INTO GUEST MEMORY, split by whether it took one
-/// > > > word or a block.
+/// HOW MANY TIMES THE HOST REACHED INTO GUEST MEMORY, split by whether it took one
+/// word or a block.
 ///
 /// A `dyn GuestMemory` access is a bounds check and a VIRTUAL CALL, and in the browser it
 /// crosses into a `SharedArrayBuffer` view. The bytes are never the cost; the CALLS are.
@@ -548,7 +548,7 @@ static BYTES: [AtomicU64; Phase::COUNT] = [const { AtomicU64::new(0) }; Phase::C
 static WORD_READS: AtomicU64 = AtomicU64::new(0);
 static BULK_READS: AtomicU64 = AtomicU64::new(0);
 
-// >>> COUNTED PER THREAD, FLUSHED TO THE GLOBALS IN BATCHES.
+// COUNTED PER THREAD, FLUSHED TO THE GLOBALS IN BATCHES.
 //
 // These run on EVERY guest read from every thread - the guest's render and main threads and the
 // resolver at once - and one shared atomic bumped from all of them is a cache line bouncing
@@ -589,7 +589,7 @@ fn local_accesses() -> (u64, u64) {
     LOCAL_ACCESSES.with(|c| c.get())
 }
 
-/// >>> HOW OFTEN THE GUEST-STORE EPOCH WRAPPED, which is a per-FRAME cliff and not a rate.
+/// HOW OFTEN THE GUEST-STORE EPOCH WRAPPED, which is a per-FRAME cliff and not a rate.
 ///
 /// The epoch is ONE BYTE ([`crate::host_calls::GuestMemory::bump_dirty_epoch`]), advanced once per
 /// SCENE. A race frame is eleven scenes and the browser runs more than one guest frame per
@@ -639,7 +639,7 @@ pub fn guest_accesses_total() -> (u64, u64) {
     (WORD_READS.load(Relaxed), BULK_READS.load(Relaxed))
 }
 
-/// >>> WHAT THE FLIP-TIME PREFETCH FETCHED AND WHAT IT LEFT TO THE CACHES.
+/// WHAT THE FLIP-TIME PREFETCH FETCHED AND WHAT IT LEFT TO THE CACHES.
 ///
 /// `resolve_deferred_geometry` batches every pending draw's guest reads into two crossings
 /// (see `PrefetchedMemory`). The first cut fetched EVERY range, and the desktop - where a
@@ -666,8 +666,8 @@ pub fn prefetch_ranges() -> (u64, u64) {
     )
 }
 
-/// >>> WHICH PHASE THE WORD READS HAPPENED IN, because the total names the DEFECT CLASS and
-/// > > > not the line to fix.
+/// WHICH PHASE THE WORD READS HAPPENED IN, because the total names the DEFECT CLASS and
+/// not the line to fix.
 ///
 /// The totals above said a a retail race frame took **27,107 single-word reads
 /// over 560 draws**
@@ -723,8 +723,8 @@ pub fn note_bytes(phase: Phase, n: usize) {
 ///
 /// Taken rather than read so a caller can report PER FRAME without keeping its own baseline -
 /// a running total looks like a per-frame figure that keeps growing, which reads as a leak.
-/// >>> PAIRED WITH ITS PHASE, BECAUSE AN ARRAY INDEXED ONE WAY AND READ THE OTHER MISLABELS
-/// > > > EVERY ROW.
+/// PAIRED WITH ITS PHASE, BECAUSE AN ARRAY INDEXED ONE WAY AND READ THE OTHER MISLABELS
+/// EVERY ROW.
 ///
 /// The counters are indexed by [`Phase::index`], which is the order variants were ADDED;
 /// [`Phase::all`] returns them in REPORT order, which is the order they read well in. The one
@@ -884,7 +884,7 @@ pub fn table() -> Vec<String> {
 }
 
 /// Zero every phase counter, so a benchmark measures its window and not the boot.
-/// >>> WHO HOLDS THE SNAPSHOT LOCK WHEN SOMEONE WAITS ON IT.
+/// WHO HOLDS THE SNAPSHOT LOCK WHEN SOMEONE WAITS ON IT.
 ///
 /// `SnapsLockWait` names the WAITER's cost and nothing about the holder, and the obvious
 /// suspect (the resolver's flip read) was chunked with no effect on the wait (phone 022/023:

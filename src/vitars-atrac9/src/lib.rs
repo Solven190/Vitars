@@ -101,7 +101,7 @@ pub struct Atrac9Decoder {
     /// [`decode_frame`](Self::decode_frame) charge the superframe's tail padding to its
     /// last frame. See that method for the measurement that made this load-bearing.
     superframe_seen_bytes: usize,
-    // >>> THE FOUR CONSTANT TABLES ARE SHARED, NOT REBUILT PER DECODER.
+    // THE FOUR CONSTANT TABLES ARE SHARED, NOT REBUILT PER DECODER.
     //
     // None of these depends on the stream config - `Codebooks::new`, `Trig::generate`,
     // `Windows::generate` and `generate_gradient_curves` all take no arguments - yet a

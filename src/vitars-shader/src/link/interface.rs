@@ -96,8 +96,8 @@ pub fn link_programs_with(vbytes: &[u8], fbytes: &[u8], opts: LinkOptions) -> Re
         }
     }
 
-    // >>> AND THEN, FOR EACH ATTRIBUTE THE CALLER TOLD US ABOUT, WHETHER IT CAN BE FETCHED AS
-    // >>> AN INTEGER. Both halves of that question are answered above: the guest's format comes
+    // AND THEN, FOR EACH ATTRIBUTE THE CALLER TOLD US ABOUT, WHETHER IT CAN BE FETCHED AS
+    // AN INTEGER. Both halves of that question are answered above: the guest's format comes
     // from the caller, and the fills come from the analysis that has just run. See
     // `VertexAttribute::int_fetch` for the measurement and for why the lane test is "unobserved"
     // rather than "wants zero".
@@ -106,8 +106,8 @@ pub fn link_programs_with(vbytes: &[u8], fbytes: &[u8], opts: LinkOptions) -> Re
         else {
             continue;
         };
-        // >>> WHAT THE GUEST ACTUALLY BINDS, so the module reads only those lanes and emits the
-        // >>> fill CONSTANT for the rest - see `VertexAttribute::guest_components`. Recorded for
+        // WHAT THE GUEST ACTUALLY BINDS, so the module reads only those lanes and emits the
+        // fill CONSTANT for the rest - see `VertexAttribute::guest_components`. Recorded for
         // every attribute the caller named, whatever its format: it is what takes a stream off
         // the repack, and it is independent of the integer question below.
         a.guest_components = Some((gcomps as u32).clamp(1, 4));
@@ -157,7 +157,7 @@ pub fn link_programs_with(vbytes: &[u8], fbytes: &[u8], opts: LinkOptions) -> Re
             _ => crate::module::ColorPrecision::F32,
         };
     } else if let Some(reg) = crate::module::colour_copied_from_unwritten_pa(&frc.shader) {
-        // >>> THE SAME QUESTION ONE COPY LATER. A program whose colour is a plain MOVE of a
+        // THE SAME QUESTION ONE COPY LATER. A program whose colour is a plain MOVE of a
         // register the hardware filled (`o0 = pa0` over a prefetched texel) is not a passthrough,
         // so the rule above never ran, and the precision planner - which asks the instruction
         // that BUILT the colour - stops at the move, whose 32-bit width reads as F32. The packed
@@ -359,7 +359,7 @@ pub(crate) fn read_channels(instr: &crate::ir::Instr) -> [bool; 4] {
 /// The first register of the PAIR a 64-bit colour surface stores, from the colour output
 /// [`crate::module::ColorOutput`] names.
 ///
-/// >>> A 64-BIT COLOUR IS AN ALIGNED REGISTER PAIR, AND THE LAST WRITE CAN BE EITHER HALF.
+/// A 64-BIT COLOUR IS AN ALIGNED REGISTER PAIR, AND THE LAST WRITE CAN BE EITHER HALF.
 ///
 /// `ColorOutput::NonNativePa` is the base of the program's LAST primary-attribute write, which
 /// names the colour register when the colour is one register. A 64-bit colour is two, and a
@@ -578,8 +578,8 @@ pub(super) struct PlannedPrefetch {
     /// `xy / w`. The binding stays a flat 2D texture - it is the coordinate that is projective,
     /// not the texture.
     pub(super) projective: bool,
-    /// >>> THE VERTEX PROGRAM PRODUCES NO SUCH TEXCOORD AT ALL, so the coordinate is the
-    /// >>> texture-coordinate DEFAULT and the draw is emitted anyway.
+    /// THE VERTEX PROGRAM PRODUCES NO SUCH TEXCOORD AT ALL, so the coordinate is the
+    /// texture-coordinate DEFAULT and the draw is emitted anyway.
     ///
     /// A PDS prefetch names its coordinate by TEXCOORD index alone, and that index need not be
     /// one of the fragment's own interpolants - a texcoord only the PDS reads costs no PA
@@ -1430,8 +1430,8 @@ pub(super) fn layout_from_forwarding_claims(
     let mut lane = origin;
     let mut satisfied = false;
     while out.len() < vout.len() {
-        // >>> A CLAIM MAY ONLY PLACE A VARYING WIDE ENOUGH TO HOLD THE WHOLE RUN IT NAMES, and
-        // >>> that is a consistency test on the evidence rather than an extra convention.
+        // A CLAIM MAY ONLY PLACE A VARYING WIDE ENOUGH TO HOLD THE WHOLE RUN IT NAMES, and
+        // that is a consistency test on the evidence rather than an extra convention.
         //
         // The claim states that lanes `first..first+len` are ALL filled from one attribute whose
         // semantic is this usage. Putting a narrower varying at `first` hands the rest of that
@@ -1478,9 +1478,9 @@ pub(super) fn layout_from_forwarding_claims(
     if satisfied && out != vout {
         return Some(out);
     }
-    // >>> THE GREEDY WALK CANNOT REACH A CLAIM THAT LIES PAST ITS OWN FIRST STEP, and that is
-    // >>> not a claim that decides nothing - it is one that decides the order of what comes
-    // >>> BEFORE it. Search the orderings.
+    // THE GREEDY WALK CANNOT REACH A CLAIM THAT LIES PAST ITS OWN FIRST STEP, and that is
+    // not a claim that decides nothing - it is one that decides the order of what comes
+    // BEFORE it. Search the orderings.
     //
     // The walk above consults a claim only when it ARRIVES at the claimed lane, so it can never
     // discover that placing a different varying first is what makes that lane reachable.
@@ -1492,7 +1492,7 @@ pub(super) fn layout_from_forwarding_claims(
     // texture at the SQUARED VERTEX COLOUR: every menu came out a saturated green-to-cyan ramp
     // with the dialog text unreadable. With it, the menu is the real one.
     //
-    // >>> AND ONLY WHERE THE ATTRIBUTE READING'S OWN PREMISE IS REFUTED. `VaryingOrder::Known`
+    // AND ONLY WHERE THE ATTRIBUTE READING'S OWN PREMISE IS REFUTED. `VaryingOrder::Known`
     // means the layout was read off the ATTRIBUTES, which is a reading of a PASSTHROUGH - the
     // program's outputs are its inputs, in `resource_index` order. A forwarding move that
     // contradicts it refutes exactly that premise, and the same moves are then the best evidence
@@ -1504,7 +1504,7 @@ pub(super) fn layout_from_forwarding_claims(
     // `Color0` and `Color1` and the grass comes back washed out in pale streaks with the
     // foliage unshaded, one shot of twelve.
     //
-    // >>> UNIQUE OR NOTHING, AND BOUNDED. Several orderings usually satisfy one claim (anything
+    // UNIQUE OR NOTHING, AND BOUNDED. Several orderings usually satisfy one claim (anything
     // after the last claimed lane is free), and picking one of them would be inventing a layout,
     // not reading one. So this acts only when EXACTLY ONE ordering satisfies EVERY claim - which
     // is what makes it a reading of the vertex - and only for a program with few enough varyings
@@ -1731,8 +1731,8 @@ pub(super) fn projective_prefetch_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("VITARS_GXP_PREFETCH_PROJECTIVE").as_deref() != Ok("0"))
 }
 
-/// >>> A PREFETCH COORDINATE THAT LANDS ON LANES THE VERTEX NEVER WRITES IS RE-POINTED TO THE
-/// >>> LANES A FORWARDING CLAIM NAMES FOR ITS USAGE.
+/// A PREFETCH COORDINATE THAT LANDS ON LANES THE VERTEX NEVER WRITES IS RE-POINTED TO THE
+/// LANES A FORWARDING CLAIM NAMES FOR ITS USAGE.
 ///
 /// The PDS fetches a texture before the fragment program runs, and its coordinate is named by a
 /// TEXCOORD index alone. When the declared lane widths put that texcoord on lanes the vertex
@@ -1844,7 +1844,7 @@ pub(super) fn plan_interface(
         return Ok(iface); // an explicitly typed layout is the answer, not a candidate
     }
     let written = output_written_lanes(&vshader);
-    // >>> THE RE-POINT RUNS ON THE WINNER, NEVER ON THE CANDIDATES. Applying it inside the
+    // THE RE-POINT RUNS ON THE WINNER, NEVER ON THE CANDIDATES. Applying it inside the
     // search below let a layout that is only reachable BECAUSE its coordinate was repaired win
     // on dead-lane count, which moved a racer's world family onto `fragment_declared_order` -
     // the reading `layout_by_precedence` records as MEASURED to break exactly that family. So
@@ -1994,11 +1994,11 @@ pub(super) fn layout_by_precedence(
         && let Some(order) = fragment_declared_order(vprog, fprog) {
             return Ok(order);
         }
-    // >>> ASK THE VERTEX PROGRAM'S OWN FORWARDING MOVES FIRST, WHATEVER PLACED THE REST. See
+    // ASK THE VERTEX PROGRAM'S OWN FORWARDING MOVES FIRST, WHATEVER PLACED THE REST. See
     // `forwarding_claims` for why a move can answer the order question and the varyings block
     // cannot.
     //
-    // >>> THIS RUNS FOR A `Known` ORDER TOO, and that is a correction. `Known` means
+    // THIS RUNS FOR A `Known` ORDER TOO, and that is a correction. `Known` means
     // `container::attribute_order` found an attribute carrying each declared varying's semantic
     // and took the attributes' `resource_index` order as the output order - which is a reading
     // of a PASSTHROUGH program, whose outputs are its inputs. A program that COMPUTES a varying
@@ -2016,7 +2016,7 @@ pub(super) fn layout_by_precedence(
     // `layout_from_forwarding_claims` walks back onto the same layout and returns `None`. The
     // resolver is its own gate - it acts only where a claim names a usage the layout does not
     // put at that lane - which is why the contradiction report below is no longer what admits it.
-    // >>> A COMPLETE READING FIRST. When the code forwards every declared varying and the runs
+    // A COMPLETE READING FIRST. When the code forwards every declared varying and the runs
     // tile the budget exactly, that IS the layout - see [`forwarding_cover`], and see the golf
     // regression recorded there for why the weaker one-claim reading below must not be
     // strengthened into this.
@@ -2056,7 +2056,7 @@ pub(super) fn layout_by_precedence(
             );
             return Ok(order);
         }
-    // >>> A `Known` order's PASSTHROUGH PREMISE, tested against what the code COMPUTES. Only
+    // A `Known` order's PASSTHROUGH PREMISE, tested against what the code COMPUTES. Only
     // when no move spoke at all - a move is the stronger witness and has already been heard.
     // See [`derivation_claims`].
     if vprog.output_order == VaryingOrder::Known
@@ -2080,7 +2080,7 @@ pub(super) fn layout_by_precedence(
             return Ok(order);
         }
     }
-    // >>> WHAT EACH READING SAYS, for every pair that gets this far. A layout question is
+    // WHAT EACH READING SAYS, for every pair that gets this far. A layout question is
     // settled by comparing the readings, and until now that comparison needed a rebuild with a
     // hand-typed layout: nothing printed the candidates.
     if let Some(order) = fragment_declared_order(vprog, fprog) {
@@ -2102,9 +2102,9 @@ pub(super) fn layout_by_precedence(
     if vprog.output_order == VaryingOrder::Known {
         return Ok(vprog.output_varyings.clone());
     }
-    // >>> EVERYTHING BELOW IS A LAYOUT THE CONVENTION PLACED.
+    // EVERYTHING BELOW IS A LAYOUT THE CONVENTION PLACED.
     if let Some(why) = forwarding_contradicts(&vprog.output_varyings, &claims) {
-        // >>> IT NOW ACTS, FROM THE VERTEX ALONE - see `layout_from_forwarding_claims`. The
+        // IT NOW ACTS, FROM THE VERTEX ALONE - see `layout_from_forwarding_claims`. The
         // history below is why it took three attempts, and every objection in it still stands
         // against the reading it refused; none of them applies to this one, which never consults
         // the fragment and never changes a usage's width.
@@ -2150,7 +2150,7 @@ pub(super) fn layout_by_precedence(
     if vprog.output_order != VaryingOrder::Ambiguous {
         return Ok(vprog.output_varyings.clone());
     }
-    // >>> ASK THE VERTEX PROGRAM'S OWN CODE before refusing. `Ambiguous` means "the
+    // ASK THE VERTEX PROGRAM'S OWN CODE before refusing. `Ambiguous` means "the
     // convention placed a COLOR1 and no attribute confirms it" - which is a statement about
     // the CONTAINERS, and the containers are not the only witness. If the code's writes
     // agree with the convention's layout, the layout is read rather than assumed.
@@ -2190,8 +2190,8 @@ pub(super) fn plan_interface_with(
     //
     // So treat the whole primary-attribute allocation as read. Anything the interpolants then
     // fail to cover is a hard error below, not a silent zero.
-    // >>> A PROGRAM THAT DECLARES NO INTERPOLANTS AT ALL IS NOT A PASSTHROUGH, AND THAT IS A
-    // >>> STATEMENT THE SHADER MAKES BY ITSELF.
+    // A PROGRAM THAT DECLARES NO INTERPOLANTS AT ALL IS NOT A PASSTHROUGH, AND THAT IS A
+    // STATEMENT THE SHADER MAKES BY ITSELF.
     //
     // The passthrough reading rests on the PDS having LOADED something into the primary
     // attribute registers before the program ran - "its result is whatever the PDS left". What
@@ -2207,7 +2207,7 @@ pub(super) fn plan_interface_with(
     // single `Nop` that DECLARES a Color0, and that declaration is exactly what makes its
     // register file meaningful. So the two are distinguishable after all.
     //
-    // >>> A FAILED DECODE IS NOT AN EMPTY DECLARATION. An interpolant list that is empty
+    // A FAILED DECODE IS NOT AN EMPTY DECLARATION. An interpolant list that is empty
     // because the varyings block did not PARSE must keep the old, conservative treatment -
     // otherwise a decode gap would quietly start emitting zero-initialised colour, which is the
     // silent-approximation failure this whole path exists to avoid. `varyings_error` separates
@@ -2281,8 +2281,8 @@ pub(super) fn plan_interface_with(
                 fed[r as usize] = true;
             }
         } else if reads(data_base..data_base + it.register_count as u32) {
-            // >>> A TEXCOORD THE VERTEX DOES NOT WRITE AT ALL IS THE ZERO-COMPONENT CASE OF THE
-            // >>> FILL BELOW: every register gets the iterator's default (0, 0, 0, 1).
+            // A TEXCOORD THE VERTEX DOES NOT WRITE AT ALL IS THE ZERO-COMPONENT CASE OF THE
+            // FILL BELOW: every register gets the iterator's default (0, 0, 0, 1).
             //
             // The fill for registers a vertex output does not reach is established below (a
             // shipping title's draws, correct on the device); a texcoord with NO vertex output is
@@ -2394,7 +2394,7 @@ pub(super) fn plan_interface_with(
         // this program's own interpolants: a texcoord only the PDS reads costs no PA registers.
         let usage = VaryingUsage::TexCoord(pf.source_texcoord);
         let cube = sampler.sampler_cube;
-        // >>> A PROJECTIVE PREFETCH READS THE TEXCOORD'S `w` TOO - see
+        // A PROJECTIVE PREFETCH READS THE TEXCOORD'S `w` TOO - see
         // `container::PrefetchLookup::Projective`. Never on a cube sampler: every projective
         // descriptor in every corpus names a flat one, and a projective cube is a shape nothing
         // here has seen.
@@ -2403,7 +2403,7 @@ pub(super) fn plan_interface_with(
             && pf.lookup == crate::container::PrefetchLookup::Projective
             && projective_prefetch_enabled();
         let coords = if cube { 3 } else { 2 };
-        // >>> A COORDINATE THE VERTEX NEVER PRODUCES IS THE DEFAULT, NOT A REFUSAL. See
+        // A COORDINATE THE VERTEX NEVER PRODUCES IS THE DEFAULT, NOT A REFUSAL. See
         // `PlannedPrefetch::coords_unfed` for the corpus closure behind that.
         let source = match vertex_output(usage) {
             Ok(v) => Some(v),

@@ -223,7 +223,7 @@ mod tests {
         assert!(!plan_bindings(&sh, 0, |_| false).reads_dest_color);
     }
 
-    /// >>> THE LINEARITY PROOF MUST BE ABLE TO SAY NO, or it proves nothing.
+    /// THE LINEARITY PROOF MUST BE ABLE TO SAY NO, or it proves nothing.
     ///
     /// [`dest_is_linear`] is what would authorise rewriting a program into a DUAL-SOURCE blend
     /// (`out = dst*F + G`). Every destination-reading program in every corpus here happens to be
@@ -259,7 +259,7 @@ mod tests {
         ]);
         assert!(!dest_is_linear(&rcp), "1/dst is not linear");
 
-        // >>> AND IT MUST FOLLOW THE TAINT, not just look at direct reads of `o`. Here the
+        // AND IT MUST FOLLOW THE TAINT, not just look at direct reads of `o`. Here the
         // destination reaches a square one instruction LATER, through a temp - which is exactly
         // how the real programs carry it, and what a tail pattern would miss.
         let laundered = shader(vec![

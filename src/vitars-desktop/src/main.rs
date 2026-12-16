@@ -6,7 +6,7 @@
 //! Native desktop app: the shell (library, settings, play) and the direct
 //! `--game` window, running retail titles through the threaded scheduler.
 
-/// >>> EVERY ALLOCATION IS COUNTED.
+/// EVERY ALLOCATION IS COUNTED.
 ///
 /// Wrapping the system allocator here means `heap::live_bytes` reads the same
 /// subject a phone build would, so a desktop A/B on a cache's residency
@@ -39,7 +39,7 @@ fn main() {
     // No `VITARS_SMP=1` default here: the parallel engine was the Wasm engine's shape,
     // and this build carries Dynarmic only, which runs the deterministic baton. A caller
     // who sets it anyway is warned that it is ignored (see `vitars_native::smp`).
-    // >>> A PLAYBOOK OR TAPE RUN PACES AUDIO ON THE GUEST CLOCK unless told otherwise. Wall-paced
+    // A PLAYBOOK OR TAPE RUN PACES AUDIO ON THE GUEST CLOCK unless told otherwise. Wall-paced
     // audio is a wall-clock input: it makes two runs of one playbook differ, and a headless clock
     // races the wall so a movie's audio never drains and the movie never ends.
     let drives = args.iter().any(|a| a == "--playbook" || a == "--tape");
@@ -50,10 +50,10 @@ fn main() {
     // Subcommands. With no arguments the native shell opens (library, settings, play);
     // `--game <dir>` is the direct window the rigs drive.
     //
-    // >>> THE SUBSCRIBER IS CHOSEN BY THE ENTRY POINT, and that is the whole quiet-shell
-    // >>> change: a rig invocation keeps stderr exactly as it was, and the shell captures
-    // >>> the same events into the diagnostics rings instead of printing them at a player.
-    // >>> See `log` for why this is an audience decision and not a level one.
+    // THE SUBSCRIBER IS CHOSEN BY THE ENTRY POINT, and that is the whole quiet-shell
+    // change: a rig invocation keeps stderr exactly as it was, and the shell captures
+    // the same events into the diagnostics rings instead of printing them at a player.
+    // See `log` for why this is an audience decision and not a level one.
     if args.len() > 1 {
         log::init_verbose();
     }

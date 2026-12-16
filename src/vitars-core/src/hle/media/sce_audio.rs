@@ -129,7 +129,7 @@ pub struct AudioState {
     /// The ONE port the host-side NGS mix is written into - see the election in
     /// [`out_output`]. `None` until a port has been elected.
     ///
-    /// >>> THE NGS MASTER BUSS HAS ONE DESTINATION, AND WRITING IT TO EVERY PORT MULTIPLIES IT.
+    /// THE NGS MASTER BUSS HAS ONE DESTINATION, AND WRITING IT TO EVERY PORT MULTIPLIES IT.
     /// A title holds SEVERAL output ports open at once (one measured title opens six, some at
     /// full scale and some muted) and the sink SUMS them
     /// [[vitars-audio-ports-are-mixed-not-appended]]. Substituting our mix on every port
@@ -161,13 +161,13 @@ pub struct AudioState {
     /// Output frames the guest has submitted through `sceAudioOutOutput`, PER PORT, with the
     /// rate each was submitted at: `(port, frames, rate)`.
     ///
-    /// >>> PER PORT, BECAUSE PORTS PLAY AT THE SAME TIME AND A SUM COUNTS WALL TIME TWICE.
-    /// > > > This was one running total, and a title playing a movie holds a second output port
-    /// > > > open beside its game audio - both submitting a grain per period, both heard together.
-    /// > > > The sum then says the guest produced two seconds of sound per second of clock, which
-    /// > > > reads exactly like the audio path running at double rate. MEASURED 2026-09-02 on one
-    /// > > > title's intro movie: `1.98x over this window`, entirely from the second port.
-    /// > > > [[vitars-audio-ports-are-mixed-not-appended]]
+    /// PER PORT, BECAUSE PORTS PLAY AT THE SAME TIME AND A SUM COUNTS WALL TIME TWICE.
+    /// This was one running total, and a title playing a movie holds a second output port
+    /// open beside its game audio - both submitting a grain per period, both heard together.
+    /// The sum then says the guest produced two seconds of sound per second of clock, which
+    /// reads exactly like the audio path running at double rate. MEASURED 2026-09-02 on one
+    /// title's intro movie: `1.98x over this window`, entirely from the second port.
+    /// [[vitars-audio-ports-are-mixed-not-appended]]
     submitted: Vec<(i32, u64, u32)>,
 }
 
@@ -192,10 +192,10 @@ impl AudioState {
     ///
     /// So a device capture showing `UNDERRUN 24.7%` beside `OVERRUN 49.5%` is a RATE problem,
     /// not a buffer one, and the period count is where to look for it.
-    /// >>> AND IT IS THE BUSIEST PORT, NOT THE SUM OF THEM. Concurrent ports are MIXED into
-    /// > > > one output, so a second of movie sound played over a second of game sound is one
-    /// > > > second of sound. The port that has submitted the most is the one whose length this
-    /// > > > measures; a port that opens late and plays briefly cannot inflate the figure.
+    /// AND IT IS THE BUSIEST PORT, NOT THE SUM OF THEM. Concurrent ports are MIXED into
+    /// one output, so a second of movie sound played over a second of game sound is one
+    /// second of sound. The port that has submitted the most is the one whose length this
+    /// measures; a port that opens late and plays briefly cannot inflate the figure.
     pub fn produced_seconds(&self) -> f64 {
         self.submitted
             .iter()
@@ -603,7 +603,7 @@ pub(super) fn out_output(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
         }
         Some(x) => x,
     };
-    // >>> THE OUTPUT PORT'S OWN VOLUME, APPLIED BEFORE THE CLAMP AND NOT AFTER.
+    // THE OUTPUT PORT'S OWN VOLUME, APPLIED BEFORE THE CLAMP AND NOT AFTER.
     //
     // MEASURED on one racer's race: the NGS mix reaches **4.944x full scale** and **49.8% of
     // all grains clip**, hundreds of thousands of samples squared off. The port volume that
@@ -640,7 +640,7 @@ pub(super) fn out_output(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
         // it just wrote.
         let mut pcm = std::mem::take(&mut st.audio_state.scratch_pcm);
         pcm.clear();
-        // >>> THE NGS MIX GOES TO ONE PORT, AND ONLY WHERE THE GUEST LEFT SILENCE.
+        // THE NGS MIX GOES TO ONE PORT, AND ONLY WHERE THE GUEST LEFT SILENCE.
         //
         // Two rules, and each fixes a different way this used to destroy sound:
         //
@@ -680,7 +680,7 @@ pub(super) fn out_output(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
                 .at9
                 .mix_grain(ctx, &mut mix, grain, channels, format.sample_rate);
             super::ngs::report_failed_voices(st);
-            // >>> CLAMPED ONCE, INTO BOTH FORMS. The guest's buffer has to receive the mix
+            // CLAMPED ONCE, INTO BOTH FORMS. The guest's buffer has to receive the mix
             // (the title may read its own buffer back, and on the device the DSP would have
             // written it), but the SUBMISSION does not have to come from there. It used to:
             // this wrote the bytes into guest memory and then read the very same bytes out
@@ -688,7 +688,7 @@ pub(super) fn out_output(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
             // and a `chunks_exact().map().collect()` that allocated a third buffer to
             // reconstruct what it had just had in hand.
             let mut bytes = std::mem::take(&mut st.audio_state.scratch_bytes);
-            // >>> SIZED ONCE AND WRITTEN THROUGH SLICES, NOT GROWN A SAMPLE AT A TIME.
+            // SIZED ONCE AND WRITTEN THROUGH SLICES, NOT GROWN A SAMPLE AT A TIME.
             //
             // A V8 worker profile of a browser race put **4.21% of the whole thread** in this
             // function's own body - the largest single named engine function in the profile,
@@ -805,7 +805,7 @@ pub(super) fn out_output(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
             }
         }
     }
-    // >>> THE CALLBACKS RUN HERE, ON THIS THREAD, BEFORE THE CALL RETURNS.
+    // THE CALLBACKS RUN HERE, ON THIS THREAD, BEFORE THE CALL RETURNS.
     //
     // On the device the player module's callbacks come out of the update the audio thread
     // drives, ON that thread, so a streaming title's refill of the slot it was told about has
@@ -889,7 +889,7 @@ fn ngs_cb_sync() -> bool {
 /// The pacing half of [`out_output`]: when the port's thread should next run - its grain's
 /// slot in the port's play-out schedule.
 fn pace_output(st: &mut VitaState, port: i32, buf: u32, paced_us: u64) -> Pace {
-    // >>> PACED BY THE PORT'S PLAY-OUT SCHEDULE, NOT BY A SLEEP FROM NOW.
+    // PACED BY THE PORT'S PLAY-OUT SCHEDULE, NOT BY A SLEEP FROM NOW.
     //
     // The device plays a port's grains back to back and `sceAudioOutOutput` returns once the
     // queue has room - when the PREVIOUS grain has finished and this one starts. This used to
@@ -902,7 +902,7 @@ fn pace_output(st: &mut VitaState, port: i32, buf: u32, paced_us: u64) -> Pace {
     // A thread that fell a whole grain behind starts a fresh schedule from now - the device
     // does not replay silence it already underran.
     // A run-to-completion host has no clock to advance, so it just continues.
-    // >>> ON THE WALL CLOCK WHEN THERE IS ONE - the device's audio hardware drains in real time.
+    // ON THE WALL CLOCK WHEN THERE IS ONE - the device's audio hardware drains in real time.
     //
     // Paced on the guest's virtual clock, a port plays exactly as fast as that clock runs, and on
     // a device slower than a Vita the clock runs below real time: MEASURED on the phone (a baseball title's
@@ -1079,7 +1079,7 @@ pub(super) fn out_set_volume(
                     full_scale = 32768,
                     "sceAudioOutSetVolume"
                 );
-                // >>> KEPT HERE, NOT PUSHED TO THE SINK. See `out_output`: the port volume
+                // KEPT HERE, NOT PUSHED TO THE SINK. See `out_output`: the port volume
                 // has to be applied to the mix BEFORE it is clamped to i16, and the sink
                 // only ever sees the clamped grain. Still handed to the sink as well, for
                 // backends that mix the guest's own untouched PCM - `WebAudioSink` ignores

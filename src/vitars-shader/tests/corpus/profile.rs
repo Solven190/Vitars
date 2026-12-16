@@ -266,7 +266,7 @@ EVERY 7-bit window, no dead LIMM under it, fewest untouched first:");
 ///   under the wrong one writes a WRONG CONSTANT into a real register, silently, which is
 ///   strictly worse than the dropped draw it would replace - so it stays blocked.
 ///
-/// >>> AND THE SECOND LIMM REFUTES BOTH NUMBER READINGS, which is why this is a negative result
+/// AND THE SECOND LIMM REFUTES BOTH NUMBER READINGS, which is why this is a negative result
 /// rather than a near miss. Its `number[27:21]` is 7 and its bank is PRIMATTR:
 ///   * DOUBLED (`PrimaryAttr[14]`) is read six times after it and never written - a perfect
 ///     live range, except that two of those six readers are the moves that take BLEND INDEX 2
@@ -1067,7 +1067,7 @@ fn index_load_max_addend_per_program() {
     }
 }
 
-/// >>> WHAT A COLOUR-NO-OP MEMO MISS COSTS, AND WHAT THE BLOB-ONLY PREAMBLE WAS OF IT.
+/// WHAT A COLOUR-NO-OP MEMO MISS COSTS, AND WHAT THE BLOB-ONLY PREAMBLE WAS OF IT.
 ///
 /// # Why this is a test and not a browser arm
 /// The fold was the largest single CPU item in a frame on a baseball title (`key` 62% of
@@ -1137,7 +1137,7 @@ fn what_a_colour_fold_memo_miss_costs_with_and_without_the_prepared_program() {
         }
         new_ns += t.elapsed().as_nanos();
 
-        // >>> AND THE ANSWERS MUST BE IDENTICAL. That is the whole claim of the split: it moves
+        // AND THE ANSWERS MUST BE IDENTICAL. That is the whole claim of the split: it moves
         // work, it does not change a verdict. A speed-up that came with a different answer
         // would be a regression wearing a benchmark's clothes.
         checked += 1;
@@ -1408,7 +1408,7 @@ fn probe_a_driver_block_binding() {
         for (reg, unit) in &p.texture_control {
             println!("  texture control sa[{reg}] -> unit {unit}");
         }
-        // >>> THE SAME TWO DECODES `mem_windows_for_blob` RESOLVES AGAINST, not a recompiled
+        // THE SAME TWO DECODES `mem_windows_for_blob` RESOLVES AGAINST, not a recompiled
         // shader. The recompile REWRITES loads, so printing its instructions answers a
         // different question than the one the window resolution asked - and answering the
         // wrong one here read as "nothing loads through that pointer" when something does.
@@ -2182,7 +2182,7 @@ fn attribute_read_width_by_declared_type() {
     }
 }
 
-/// >>> A VERTEX PROGRAM'S POSITION SLICE COMPUTES THE SAME POSITION, bit for bit.
+/// A VERTEX PROGRAM'S POSITION SLICE COMPUTES THE SAME POSITION, bit for bit.
 ///
 /// `module::output_slice` keeps only what can reach the position (`o0..o3`), so the renderer's
 /// footprint interpretation can skip the rest of the program. This runs every vertex program of

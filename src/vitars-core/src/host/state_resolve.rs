@@ -51,7 +51,7 @@ impl VitaState {
         }
     }
 
-    /// >>> A SYNC POINT'S RESOLVE, HANDED TO THE RESOLVER WORKER INSTEAD OF READ UNDER THE HOST
+    /// A SYNC POINT'S RESOLVE, HANDED TO THE RESOLVER WORKER INSTEAD OF READ UNDER THE HOST
     /// LOCK. Returns `true` when a job was queued - the caller must then BLOCK its thread
     /// (through `pending_early`) until the run worker has applied it; see
     /// `vita::gxm::complete_scenes_through`.
@@ -146,7 +146,7 @@ impl VitaState {
         self.apply_resolve_job(ctx, job);
     }
 
-    /// >>> THE FLIP'S RESOLVE, READ OFF THE HOST LOCK: take the job (under the lock, cheap).
+    /// THE FLIP'S RESOLVE, READ OFF THE HOST LOCK: take the job (under the lock, cheap).
     ///
     /// Called by the presenting worker (`VITARS_SMP_ASYNC_RESOLVE`) with the boundary the
     /// guest's flip left (see [`Self::resolve_at_flip`]). The scenes stay in the capture; their
@@ -528,7 +528,7 @@ impl VitaState {
             rs.cull_mode,
             rs.viewport_enable,
             rs.region_clip_mode,
-            // >>> THE VIEWPORT ITSELF, and the TARGET SIZE IT IMPLIES.
+            // THE VIEWPORT ITSELF, and the TARGET SIZE IT IMPLIES.
             //
             // `viewport_en` alone says only whether the transform is in effect; it cannot say
             // which surface the draw was sized for. The GXM viewport is
@@ -587,8 +587,8 @@ impl VitaState {
             eff[14],
             eff[15],
         );
-        // >>> THE NON-DEFAULT UNIFORM BUFFER TABLE, because a transform that is not in the
-        // >>> default buffer is not in anything this dump used to print.
+        // THE NON-DEFAULT UNIFORM BUFFER TABLE, because a transform that is not in the
+        // default buffer is not in anything this dump used to print.
         //
         // Fourteen slots, written by `sceGxmSetVertexUniformBuffer` (and by a precomputed
         // state's own table). A program whose view-projection lives in container N reads it
@@ -615,7 +615,7 @@ impl VitaState {
                     bound.join(" ")
                 },
             );
-            // >>> AND THE BYTES OF ONE OF THEM (`VITARS_DUMP_VUBUF=<index>`), as floats.
+            // AND THE BYTES OF ONE OF THEM (`VITARS_DUMP_VUBUF=<index>`), as floats.
             //
             // Knowing WHICH buffer a parameter lives in is only half of it: a matrix read at
             // the wrong OFFSET inside the right buffer looks exactly like a matrix the guest
@@ -689,7 +689,7 @@ impl VitaState {
                 a.stream_index, a.offset, a.format, a.component_count, a.reg_index
             );
         }
-        // >>> AND THE STREAMS THEMSELVES, because the line above prints the PACKED attributes.
+        // AND THE STREAMS THEMSELVES, because the line above prints the PACKED attributes.
         //
         // `set_vertex_program` rebases every attribute into one interleaved row and forces
         // `stream_index` to 0, so a multi-stream draw reads here as a single stream and the
@@ -731,7 +731,7 @@ impl VitaState {
                     .collect::<Vec<_>>(),
                 &streams[..info.used_streams.len().min(4)],
             );
-            // >>> AND THE GUEST'S OWN BYTES, straight from memory, per stream.
+            // AND THE GUEST'S OWN BYTES, straight from memory, per stream.
             //
             // Everything else about a stream is read through the GATHER, which applies the
             // declared stride - so a declared stride that disagrees with the buffer's real
@@ -739,7 +739,7 @@ impl VitaState {
             // read the period off it and compare with `strides=`.
             if let Some(dump_bytes) = dump_stream_bytes() {
                 let bound = *streams;
-                // >>> THE WINDOW THE GATHER ACTUALLY READS, not the buffer's base.
+                // THE WINDOW THE GATHER ACTUALLY READS, not the buffer's base.
                 //
                 // An indexed draw reads `min_index .. max_index` of its stream, and a title
                 // that suballocates one arena for many draws puts a draw's own rows a long way
@@ -895,9 +895,9 @@ impl VitaState {
                 let samp = self.gxp_sampler_name(ctx, fh, t.unit);
                 let safe: String = samp.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
                 let path = std::path::Path::new(&dir)
-                    // >>> THE GUEST ADDRESS IS IN THE NAME, because the de-dup above is BY
-                    // >>> address and the frame/seq in the name belong to whichever draw
-                    // >>> happened to bind it FIRST - not to the draw being investigated.
+                    // THE GUEST ADDRESS IS IN THE NAME, because the de-dup above is BY
+                    // address and the frame/seq in the name belong to whichever draw
+                    // happened to bind it FIRST - not to the draw being investigated.
                     //
                     // Every other diagnostic names a texture by its address (the sampler
                     // lines, the chain-draw trace), so without it here a dumped PNG cannot be

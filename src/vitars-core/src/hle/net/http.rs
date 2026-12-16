@@ -984,7 +984,7 @@ fn parse_url(url: &[u8]) -> Result<UriElement, i32> {
     Ok(e)
 }
 
-// --- The library pools: what `sceHttpInit` / `sceSslInit` were handed ----------------
+// The library pools: what `sceHttpInit` / `sceSslInit` were handed
 //
 // Each library is initialised with the size of a memory pool it allocates its own objects
 // from. That is the guest's own memory budget, so it is RECORDED (in `VitaState::net_libs`)
@@ -1198,7 +1198,7 @@ pub(super) fn ssl_get_ssl_error(
     }
 }
 
-// --- The cookie jar ---------------------------------------------------------------
+// The cookie jar
 //
 // A jar is filled by RESPONSES: the library reads `Set-Cookie` off a reply and stores it
 // against the URL's domain. No reply ever arrives here (`sceHttpSendRequest` fails with the

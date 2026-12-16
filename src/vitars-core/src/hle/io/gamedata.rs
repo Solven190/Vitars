@@ -249,7 +249,7 @@ impl GameData {
             };
             let raw = unescape(rest);
             let key = vfs_key(&raw);
-            // >>> THE GUARD. A key that is not on a writable mount names the installed
+            // THE GUARD. A key that is not on a writable mount names the installed
             // title (or, after `vfs_key` has resolved its `..`, nothing at all), and this
             // is the one place a container's own words could otherwise reach storage.
             if key.is_empty() || !is_persisted_mount(&key) {

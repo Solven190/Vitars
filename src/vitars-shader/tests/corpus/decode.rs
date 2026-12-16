@@ -161,7 +161,7 @@ fn vpck_repeat_destination_slot_census() {
                     "  {name}#{i} {w:#018x} extra {extra} dest_n {dest_n} src_n {src_n} \
                      smlsi {state:?} swizzle {swizzle:?}"
                 );
-                // >>> WHICH CANDIDATE'S SECOND DESTINATION IS ACTUALLY READ.
+                // WHICH CANDIDATE'S SECOND DESTINATION IS ACTUALLY READ.
                 //
                 // A repeated instruction whose later iterations write registers nothing ever
                 // reads is a compiler emitting dead work; a candidate under which those
@@ -1464,7 +1464,7 @@ fn rank_pairs_by_emitted_f16_conversions() {
             Err(e) => panic!("{key}: linked module failed to parse: {e:?}
 {w}"),
         }
-        // >>> STORES ARE THE `gxp_h*` HELPERS NOW, NOT `pack2x16float`. See
+        // STORES ARE THE `gxp_h*` HELPERS NOW, NOT `pack2x16float`. See
         // [`count_conversions`]: the builtin survives only in the preamble, so counting it here
         // would report near-zero conversions for the whole corpus and read as a win.
         let packs = count(w, &format!("{HALF_LO_FN}("))
@@ -1519,8 +1519,8 @@ fn rank_pairs_by_emitted_f16_conversions() {
     }
 }
 
-/// >>> THE CONVERSION COUNTER IS ITSELF A THING THAT CAN SILENTLY READ ZERO, so it is checked
-/// >>> against a module whose conversions were counted by hand.
+/// THE CONVERSION COUNTER IS ITSELF A THING THAT CAN SILENTLY READ ZERO, so it is checked
+/// against a module whose conversions were counted by hand.
 ///
 /// It already did read zero once, for a whole session's worth of would-be measurements: it
 /// counted `pack2x16float`, the emitter stopped spelling stores that way, and nothing failed.
@@ -1540,7 +1540,7 @@ fn the_conversion_counter_counts_calls_and_not_definitions() {
     let bare = count_conversions(body);
     assert_eq!(bare, 2 + 1 + 1 + 1, "counted by hand from the body alone: {body}");
 
-    // >>> AND ADDING THE HELPER DEFINITIONS MUST NOT CHANGE THE COUNT. The preamble spells
+    // AND ADDING THE HELPER DEFINITIONS MUST NOT CHANGE THE COUNT. The preamble spells
     // every helper name once more and `gxp_hq`'s body spells `unpack2x16float` - so a counter
     // that did not subtract definitions would charge a module for conversions it never runs,
     // and would charge a DIFFERENT amount depending on which rounding arm the device chose.
@@ -2138,7 +2138,7 @@ fn hash_every_pair_link() {
     println!("{n} linked pairings");
 }
 
-/// >>> WHICH OF A TITLE'S DESTINATION-READING FRAGMENT PROGRAMS STILL COST A PASS SPLIT, AND
+/// WHICH OF A TITLE'S DESTINATION-READING FRAGMENT PROGRAMS STILL COST A PASS SPLIT, AND
 /// WHAT SHAPE THE ONES THAT DO NOT LOWER ACTUALLY ARE.
 ///
 /// A sports title measured **~230 destination-colour splits in one frame** on a phone, against
@@ -2199,7 +2199,7 @@ fn rank_the_destination_readers_that_do_not_lower() {
     // The tail is where the blend is: `match_dest_blend` matches the last instructions of the
     // program. Twelve is enough to hold every shape the matcher knows and the context around it.
     for (name, shader) in &stuck {
-        // >>> AND IS IT LINEAR IN THE DESTINATION? That is what decides whether a DUAL-SOURCE
+        // AND IS IT LINEAR IN THE DESTINATION? That is what decides whether a DUAL-SOURCE
         // lowering (`out = dst*F + G`, with F emitted as src1) can take the program, or
         // whether it keeps its render-pass split.
         let linear = vitars_shader::module::dest_is_linear(shader);

@@ -170,7 +170,7 @@ pub(in crate::vita) fn begin_scene_with_depth(
     let target_extent = st
         .render_target_extent(render_target)
         .filter(|(w, h)| *w != 0 && *h != 0);
-    // >>> A REGION CLIP BELONGS TO THE TARGET IT WAS STATED FOR. RESET IT HERE.
+    // A REGION CLIP BELONGS TO THE TARGET IT WAS STATED FOR. RESET IT HERE.
     //
     // `sceGxmSetRegionClip`'s rectangle is in the CURRENT render target's pixels, so a
     // rectangle set while one target was bound is not a statement about the next one. This
@@ -209,7 +209,7 @@ pub(in crate::vita) fn begin_scene_with_depth(
             gxmctx::set(ctx, context, gxmctx::off::REGION_CLIP + i * 4, 0);
         }
     }
-    // >>> SO IS THE VIEWPORT: `sceGxmBeginScene` RESETS IT TO COVER THE WHOLE TARGET.
+    // SO IS THE VIEWPORT: `sceGxmBeginScene` RESETS IT TO COVER THE WHOLE TARGET.
     //
     // The scene starts from offset = scale = extent/2 in x and y (y negated) and z 0.5/0.5,
     // the extent being the valid region's max + 1 when one is passed and the render target's
@@ -1074,7 +1074,7 @@ pub(in crate::vita) fn texture_set_data(ctx: &mut GuestCtx, _st: &mut VitaState)
 pub(in crate::vita) fn texture_set_format(ctx: &mut GuestCtx, st: &mut VitaState) {
     let texture = ctx.arg(0);
     let fmt = ctx.arg(1);
-    // >>> THE WHOLE FORMAT, IN ALL THREE PLACES `write_texture_control_words` PUTS IT: the 5-bit
+    // THE WHOLE FORMAT, IN ALL THREE PLACES `write_texture_control_words` PUTS IT: the 5-bit
     // base in word 1, its top bit in word 0 bit 31, the swizzle in word 3. Writing only word 1
     // left a stale extension bit behind - MEASURED on a fighting title that inits its IBL cubes
     // as U2F10F10F10 (0x9a) and then sets F11F11F10 (0x1a): every COPY of the struct (resolved
@@ -1244,7 +1244,7 @@ pub(in crate::vita) fn texture_get_format(ctx: &mut GuestCtx, st: &mut VitaState
 /// scene rendered into": a golf title's final pass renders one buffer and flips another, and
 /// rejecting its flips moved its vblank pacing and with it every animation's phase.
 pub(in crate::vita) fn display_queue_add_entry(ctx: &mut GuestCtx, st: &mut VitaState) {
-    // >>> THE FRAME'S GEOMETRY IS READ HERE WHETHER OR NOT A BUFFER IS NAMED. This call ends the
+    // THE FRAME'S GEOMETRY IS READ HERE WHETHER OR NOT A BUFFER IS NAMED. This call ends the
     // display frame (the scheduler's boundary, and the capture's), every scene of it has ended
     // and been queued, and the GPU may read its vertices from now on - so nothing the guest may
     // legitimately write changes them. It was read only when the callback data named a known
@@ -1303,7 +1303,7 @@ pub(in crate::vita) fn display_queue_add_entry(ctx: &mut GuestCtx, st: &mut Vita
 /// One display period: the Vita panel is 60 Hz.
 pub(in crate::vita) const FRAME_US: u64 = 1_000_000 / 60;
 
-// --- Fixed-function pipeline state setters ----------------------------------
+// Fixed-function pipeline state setters
 //
 // Each `sceGxmSet*` below writes ONE WORD of the sticky GXM context state, which lives in
 // the guest's own context memory exactly as it does on hardware - see [`gxmctx`]. The state

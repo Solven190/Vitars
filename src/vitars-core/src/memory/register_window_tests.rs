@@ -1,4 +1,4 @@
-//! >>> THE HOST-CALL REGISTER WINDOW IS A CONTRACT, AND THIS IS WHAT ENFORCES IT.
+//! THE HOST-CALL REGISTER WINDOW IS A CONTRACT, AND THIS IS WHAT ENFORCES IT.
 //!
 //! The browser marshals only the registers AAPCS lets a host call reach
 //! (`browser_sched::NARROW_REGS`: r0..r3, sp, lr, pc). Reading r4..r11 through a live

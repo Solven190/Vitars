@@ -259,7 +259,7 @@ impl VitaState {
     /// something a title asks for.
     pub(super) fn report_mem_window(vheader: u32, buffer_index: u32, at: u32, bytes: &[u8]) {
         use std::sync::atomic::{AtomicU32, Ordering};
-        // >>> CALLED ONCE PER (PROGRAM, BUFFER) - the caller keeps the set (see
+        // CALLED ONCE PER (PROGRAM, BUFFER) - the caller keeps the set (see
         // `VitaState::mem_windows_zero_tested`) - and silent after `MAX_REPORTS`.
         //
         // It used to run for every window of every draw: a byte scan, then a SipHash of every
@@ -740,7 +740,7 @@ impl VitaState {
         // where a uniform block is DEMONSTRABLY live (its window is about to be snapshotted),
         // so the bytes on disk are the bytes the shader is about to read.
         Self::dump_guest_ranges(ctx, self.cur_frame);
-        // >>> NO SCOPE HERE: THIS PHASE WOULD BE NESTING INSIDE ITSELF.
+        // NO SCOPE HERE: THIS PHASE WOULD BE NESTING INSIDE ITSELF.
         //
         // Both callers of this function sit inside an already-open `DrawGxpCapture` scope (the
         // capture block opens one and calls this twice, once per stage), so a scope here bills
@@ -751,7 +751,7 @@ impl VitaState {
         // made it the largest named row in the table and the one 16d's ranking put first. A
         // phase that double-counts is worse than one that is missing: it reads as the thing to
         // fix. Nothing else calls this, so the outer scope already covers every byte of it.
-        // >>> A PER-DRAW WINDOW SET IS READ AS FAR AS THIS DRAW CAN REACH, not to its declared
+        // A PER-DRAW WINDOW SET IS READ AS FAR AS THIS DRAW CAN REACH, not to its declared
         // extent (`vitars_shader::module::MemWindow::per_draw`): the reach comes from the
         // draw's SA image, its windows' addresses and the scene's target extent - the same
         // inputs the renderer sizes the binding from, so the two agree. A depth-reconstruct
@@ -807,7 +807,7 @@ impl VitaState {
             // bound" into "read guest address 124" and feed the draw exactly the fabricated
             // bytes this check exists to refuse.
             if addr == 0 || addr % 4 != 0 {
-                // >>> THE WHOLE TABLE, NOT JUST THE SLOT THAT FAILED. Both paths that write
+                // THE WHOLE TABLE, NOT JUST THE SLOT THAT FAILED. Both paths that write
                 // this table are INLINED into guest code (`StoreArgIndexed` for the direct
                 // setter, `BindPrecomputedState` for the precomputed one), so neither passes
                 // through a Rust handler a counter could sit in
@@ -844,7 +844,7 @@ impl VitaState {
             // file. See `MemWindow::base_offset` for the corpus closure that establishes it and
             // for the red sky it explains. Zero for every other buffer, so this is inert there.
             let at = addr.wrapping_add(w.base_offset);
-            // >>> A WINDOW ON A RAW TARGET THIS FRAME RENDERED: read only what the GPU fill
+            // A WINDOW ON A RAW TARGET THIS FRAME RENDERED: read only what the GPU fill
             // leaves, at the draw even under deferral - see `get_or_read_covered_window`, and
             // the resolve, which knows these by address and re-reads only their blank
             // uncovered bytes.
@@ -862,7 +862,7 @@ impl VitaState {
                 out.push((at, bytes));
                 continue;
             }
-            // >>> UNDER DEFERRAL THIS READ IS DEAD, AND IT WAS ALSO READING THE WRONG BYTES.
+            // UNDER DEFERRAL THIS READ IS DEAD, AND IT WAS ALSO READING THE WRONG BYTES.
             //
             // `resolve_deferred_geometry` re-snapshots EVERY window of every draw at the
             // guest's own GPU wait, because a title may fill a uniform buffer after the draw
@@ -883,7 +883,7 @@ impl VitaState {
             let bytes = if deferring && defer_window_bytes() {
                 snaps!(self).deferred_window_placeholder(len as usize)
             } else {
-                // >>> NOT BEHIND THE RESOLVER. The cache only keeps a window's IDENTITY stable
+                // NOT BEHIND THE RESOLVER. The cache only keeps a window's IDENTITY stable
                 // for the renderer's push memo; when the resolver holds the snapshot lock for a
                 // chunk of its flip read, reading the few KB straight out of guest memory costs
                 // less than the wait - MEASURED on the phone (a baseball title's pitches, 048) 1.36 ms/f of the

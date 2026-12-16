@@ -141,7 +141,7 @@ pub fn decrypt_container(vfs: &mut dyn Vfs) -> Result<Game, Error> {
     }
 }
 
-// --- Decrypted-dump trees -------------------------------------------------------
+// Decrypted-dump trees
 //
 // The expensive part of ingestion is the PFS + SELF crypto over hundreds of
 // megabytes. A decrypted-dump tree is that work persisted: the plaintext

@@ -131,8 +131,8 @@ pub struct Session {
     /// How many reports have contributed to `drift_origin`, so a caller can judge how
     /// much accumulated estimate error is in it.
     drift_updates: u32,
-    /// >>> THE REAL GPU, KEPT ALIVE FOR THE WHOLE SESSION, BECAUSE THE ALTERNATIVE WAS A
-    /// >>> TWELVE-MINUTE REPLAY PER SCREENSHOT.
+    /// THE REAL GPU, KEPT ALIVE FOR THE WHOLE SESSION, BECAUSE THE ALTERNATIVE WAS A
+    /// TWELVE-MINUTE REPLAY PER SCREENSHOT.
     ///
     /// A session's `shot` used to go through the SOFTWARE rasteriser only, which cannot run
     /// a recompiled fragment program - so on a title whose picture is its shaders, every
@@ -330,7 +330,7 @@ impl Session {
         }
     }
 
-    /// >>> A PROCESS REPLACEMENT: the guest halted on `sceAppMgrLoadExec` of one of its own
+    /// A PROCESS REPLACEMENT: the guest halted on `sceAppMgrLoadExec` of one of its own
     /// executables, so boot that one in its place - the same input timeline, frames from zero,
     /// exactly as the headless run and the browser page do. A launcher-style title is otherwise
     /// a session that ends at frame 0. Returns whether it rebooted.
@@ -412,7 +412,7 @@ impl Session {
         }
     }
 
-    // --- running ---------------------------------------------------------------
+    // running
 
     /// `step [N] [--sample]` - advance N display frames (default 1).
     ///
@@ -571,7 +571,7 @@ impl Session {
         }
     }
 
-    // --- input -----------------------------------------------------------------
+    // input
 
     /// `input <tokens...>` - set the sticky input state from the current frame on,
     /// in the one-line input grammar. An empty line releases everything.
@@ -623,7 +623,7 @@ impl Session {
         self.timeline.lock().unwrap().push(seg);
     }
 
-    // --- memory ----------------------------------------------------------------
+    // memory
 
     /// `read <addr> <type>` - one value out of guest memory.
     fn cmd_read(&mut self, args: &str) -> Result<String, String> {
@@ -735,7 +735,7 @@ impl Session {
         Ok(format!("dumped {addr:#010x}+{len:#x} at f{} to {}", self.frame(), path.display()))
     }
 
-    // --- watches ---------------------------------------------------------------
+    // watches
 
     fn cmd_watch(&mut self, args: &str) -> Result<String, String> {
         let mut it = args.split_whitespace();
@@ -817,7 +817,7 @@ impl Session {
         s
     }
 
-    // --- the value finder -------------------------------------------------------
+    // the value finder
 
     fn cmd_scan(&mut self, args: &str) -> Result<String, String> {
         let (sub, rest) = match args.split_once(char::is_whitespace) {
@@ -991,7 +991,7 @@ impl Session {
         self.cmd_watch(&spec)
     }
 
-    // --- output -----------------------------------------------------------------
+    // output
 
     fn cmd_shot(&mut self, args: &str) -> Result<String, String> {
         let name = if args.is_empty() { format!("f{:05}", self.frame()) } else { args.to_string() };

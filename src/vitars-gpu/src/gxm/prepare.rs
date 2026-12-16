@@ -46,7 +46,7 @@ macro_rules! prepare_split {
 }
 
 prepare_split! {
-    /// >>> THE WHOLE OF `prepare`, SO THE SPLIT CAN BE HELD TO ACCOUNT.
+    /// THE WHOLE OF `prepare`, SO THE SPLIT CAN BE HELD TO ACCOUNT.
     ///
     /// A phase table is only an argument if it accounts for the thing it divides. Without
     /// this the seven named phases below summed to ~0.7 ms a frame while the browser's own
@@ -74,7 +74,7 @@ prepare_split! {
     /// that REPACKS, and - of the repacked ones - how many of those bytes exist only
     /// because an attribute had to widen to f32.
     ///
-    /// >>> THE THIRD IS THE ONE THAT SAYS WHETHER THE EXPANSION IS WORTH REMOVING. "47
+    /// THE THIRD IS THE ONE THAT SAYS WHETHER THE EXPANSION IS WORTH REMOVING. "47
     /// pipelines expand" is a count of PIPELINES, and a pipeline that draws one 40-vertex
     /// quad costs the same in that count as the one that draws the stadium. The excess is
     /// `(packed_stride - the stride the same row would have with every attribute in the
@@ -83,7 +83,7 @@ prepare_split! {
     /// Of the content-cache HITS below, how many arrived in a DIFFERENT allocation than
     /// the one the entry was built from, and how many in the SAME one.
     ///
-    /// >>> THESE TWO SEPARATE THE ONLY TWO EXPLANATIONS FOR A FULL-STREAM HASH. The
+    /// THESE TWO SEPARATE THE ONLY TWO EXPLANATIONS FOR A FULL-STREAM HASH. The
     /// allocation-keyed cache is the cheap path and the content hash is what a miss costs,
     /// so a frame that hashes megabytes is a frame whose allocation keys are not hitting -
     /// and that is either geometry arriving in a fresh buffer every frame (the interning
@@ -110,7 +110,7 @@ prepare_split! {
     /// Nanoseconds spent BUILDING a pipeline this draw found missing - link, WGSL emit,
     /// `create_shader_module`, `create_render_pipeline`.
     ///
-    /// >>> SEPARATE FROM `key_ns` BECAUSE POOLING THEM MADE THE TABLE LIE. The build was
+    /// SEPARATE FROM `key_ns` BECAUSE POOLING THEM MADE THE TABLE LIE. The build was
     /// inside the key stopwatch, and a build is rare and enormous: one frame of a baseball
     /// title's shot window built 153 pipelines and rendered in 359 ms, which put `key` at
     /// 6.4 ms/frame averaged over the window and 10.2 ms/render averaged over warm
@@ -269,7 +269,7 @@ impl PrepareSplit {
                 .saturating_sub(self.hash_ns)
                 .saturating_sub(self.repack_ns)
                 .saturating_sub(self.arena_ns)),
-            // >>> `saturating_sub`, because the parts and the total are separate relaxed
+            // `saturating_sub`, because the parts and the total are separate relaxed
             // counters: a window taken between two writes could otherwise go negative and
             // print as an enormous number, and an instrument that reads as a finding is the
             // one failure mode it must not have.

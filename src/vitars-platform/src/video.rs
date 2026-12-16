@@ -158,7 +158,7 @@ impl VideoDecodeFactory for H264Factory {
     }
 }
 
-/// >>> THE DECODE DOES NOT BELONG ON THE GUEST'S THREAD, and on this platform it was.
+/// THE DECODE DOES NOT BELONG ON THE GUEST'S THREAD, and on this platform it was.
 ///
 /// MEASURED on a movie frame of one title with `bench --at`, native: `sceAvcdecDecode` was
 /// **199 ms of a 302 ms window - 66% of the guest's whole frame - at 1.66 ms a call**, one
@@ -710,7 +710,7 @@ impl From<vitars_h264::Error> for VideoError {
     }
 }
 
-/// >>> A GUEST MOVIE DECODES IN SOFTWARE ON THE DESKTOP. Opening the HARDWARE decoder sets up
+/// A GUEST MOVIE DECODES IN SOFTWARE ON THE DESKTOP. Opening the HARDWARE decoder sets up
 /// a video device each time - MEASURED (Media Foundation, this desktop): 212-230 ms for the
 /// first open in a process, 53-97 ms for every one after; software: 33 ms first, 0.3 ms after.
 /// The guest waits for its first picture, under the host lock, so that set-up stopped the whole
@@ -718,7 +718,7 @@ impl From<vitars_h264::Error> for VideoError {
 /// is at most 960x544 and decodes on its own thread ([`ThreadedDecode`]); H.264 decoding is
 /// bit-exact, so the picture is the same.
 ///
-/// >>> AND IN THE BROWSER TOO (WebCodecs `prefer-software`). Left to its own choice, Chrome on
+/// AND IN THE BROWSER TOO (WebCodecs `prefer-software`). Left to its own choice, Chrome on
 /// the target phone took the hardware decoder and handed every picture back as GPU-resident
 /// RGBA: MEASURED (job 009, a beach title's intro movie) `VideoFrame.copyTo` 19 ms a picture
 /// (worst 79) - a readback - plus 10.6 ms converting RGBA back to the 4:2:0 the title samples,

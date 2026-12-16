@@ -149,7 +149,7 @@ fn ctx_over<'a>(
     GuestCtx::new(regs, vfp, mem, 0)
 }
 
-/// >>> A SPARSE DRAW READS THE ROWS IT REFERENCES AND NOTHING ELSE, AND DRAWS THE SAME.
+/// A SPARSE DRAW READS THE ROWS IT REFERENCES AND NOTHING ELSE, AND DRAWS THE SAME.
 ///
 /// Five indices spanning 4,000 rows of a 4-byte stream: the window read would take 16 KB
 /// for four distinct rows. Compacted, the draw's vertex buffer is those four rows in
@@ -352,7 +352,7 @@ fn an_instanced_draw_expands_one_row_per_instance_and_vertex() {
     );
 }
 
-/// >>> A VERTEX BUFFER ON A GUEST STACK IS RE-READ AFTER A STORE THAT CARRIED NO MARK.
+/// A VERTEX BUFFER ON A GUEST STACK IS RE-READ AFTER A STORE THAT CARRIED NO MARK.
 ///
 /// SP-relative stores are left unmarked and the host stamps the stacks at every
 /// epoch instead (`GuestStacks`). So: bytes changed WITHOUT a stamp, as such a store does.
@@ -411,7 +411,7 @@ fn guest_stacks_coalesce_touching_ranges() {
     assert_eq!(s.snapshot(), vec![(0x1000, 0x4000), (0x8000, 0x9000)]);
 }
 
-/// >>> THE GATHER MEMO FILES ON THE SECOND SIGHTING, ANSWERS ON THE THIRD, AND A GUEST
+/// THE GATHER MEMO FILES ON THE SECOND SIGHTING, ANSWERS ON THE THIRD, AND A GUEST
 /// STORE INTO ANY STREAM UNFILES IT.
 ///
 /// Frame one gathers and interns (a miss: nothing filed). Frame two gathers again, the
@@ -851,7 +851,7 @@ fn a_compacted_gather_reads_runs_and_repeats_the_instance_row() {
     }
 }
 
-/// >>> A RE-READ THAT TOUCHES ONLY THE DIRTY PAGES MUST ANSWER WHAT A FULL RE-READ WOULD.
+/// A RE-READ THAT TOUCHES ONLY THE DIRTY PAGES MUST ANSWER WHAT A FULL RE-READ WOULD.
 ///
 /// `get_or_read` now asks the engine WHICH pages of a texture were stored into and reads
 /// only those, because a browser census found 7.1% of the pages of a re-read range dirty
@@ -938,7 +938,7 @@ fn a_dirty_page_reread_answers_what_a_full_reread_would() {
     );
 }
 
-/// >>> THE REGRESSION THIS EXISTS FOR: one epoch per SCENE, not one per snapshot.
+/// THE REGRESSION THIS EXISTS FOR: one epoch per SCENE, not one per snapshot.
 ///
 /// The epoch is a single byte compared with `>=`, so it cannot wrap silently - a wrap zeroes
 /// the whole map and invalidates every stamp taken before it. Advancing it once per
@@ -1077,7 +1077,7 @@ fn static_vertices_are_read_once_and_then_proved_clean() {
     }
 }
 
-/// >>> THE PROPERTY THAT DIFFERS FROM TEXTURES: geometry rewritten WITHIN a scene must be
+/// THE PROPERTY THAT DIFFERS FROM TEXTURES: geometry rewritten WITHIN a scene must be
 /// seen, on the very next draw.
 ///
 /// A texture bound by many draws is compared once a scene, on the argument that a title does
@@ -1085,7 +1085,7 @@ fn static_vertices_are_read_once_and_then_proved_clean() {
 /// inside one scene is exactly how dynamic geometry works, so the vertex path deliberately
 /// takes no once-a-scene shortcut. If it ever did, UI text and particles would render one
 /// draw stale and the symptom would be geometry a frame behind itself.
-/// >>> THE MULTI-STREAM GATHER, PINNED AGAINST THE THREE THINGS ITS REWRITE RELIES ON.
+/// THE MULTI-STREAM GATHER, PINNED AGAINST THE THREE THINGS ITS REWRITE RELIES ON.
 ///
 /// `gather_into_scratch` no longer zeroes the whole interleaved buffer before scattering
 /// into it, on the ground that the streams TILE the packed row and `read_into` defines
@@ -1220,7 +1220,7 @@ fn the_multi_stream_gather_tiles_the_packed_row_and_zero_fills_a_short_stream() 
     }
     snaps.interleave_scratch = short;
 
-    // >>> AND THE MERGED READ AGREES WITH THE SEPARATE ONE.
+    // AND THE MERGED READ AGREES WITH THE SEPARATE ONE.
     //
     // The three draws above are a PAGE apart, so `gather_span` declines them and they
     // exercise the per-stream path. A title that rebuilds its geometry into a rotating
@@ -1321,7 +1321,7 @@ fn an_identical_rewrite_keeps_the_same_buffer() {
     );
 }
 
-/// >>> AN UNCHANGED PALETTED TEXTURE MUST KEEP ONE EXPANSION AND ONE IDENTITY.
+/// AN UNCHANGED PALETTED TEXTURE MUST KEEP ONE EXPANSION AND ONE IDENTITY.
 ///
 /// A P8 texture is expanded through its palette into an ordinary RGBA8 image before
 /// anything downstream sees it, and that buffer is host-built, so it cannot inherit the

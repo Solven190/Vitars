@@ -67,7 +67,7 @@ pub(super) fn trace_exit(ctx: &mut GuestCtx, st: &VitaState) {
         "code={r0:#x} (r0={} signed) lr={lr:#010x} sp={sp:#010x}",
         r0 as i32
     );
-    // >>> r4..r12 ARE NOT MARSHALLED INTO A HOST CALL, so they are not printed as if they
+    // r4..r12 ARE NOT MARSHALLED INTO A HOST CALL, so they are not printed as if they
     // were. The browser reads only the registers AAPCS lets a host call reach (arguments,
     // return, sp, lr, pc - see `NARROW_REGS`), and the callee-saved half stays in the guest's
     // own globals where the call is required to leave it. Printing zeros for them here would
@@ -1567,7 +1567,7 @@ const CALL_FRAME_SIZE: u32 = 8;
 /// DONT_EXCEED. The one title seen calling it prints the frames' `pc` words into a crash report
 /// on its fatal out-of-memory path, after checking the return is positive.
 ///
-/// >>> ONE FRAME, BECAUSE ONE FRAME IS ALL THAT IS KNOWN. The console unwinds through each
+/// ONE FRAME, BECAUSE ONE FRAME IS ALL THAT IS KNOWN. The console unwinds through each
 /// module's ARM exception-index tables; this engine runs the guest as recompiled code whose
 /// frames the host cannot walk, and parses no unwind tables. What it DOES know exactly is the
 /// innermost frame: the caller's stack pointer and the address the call returns to (`sp` and
@@ -1613,7 +1613,7 @@ const BACKTRACE_SCAN_WORDS: u32 = 262_144;
 /// reports UNKNOWN_THREAD_ID. A NULL buffer is allowed when `num_bytes_buffer` is
 /// 0; a non-NULL buffer must hold at least one frame.
 ///
-/// >>> A STACK SCAN, NOT AN UNWIND. The console unwinds through each module's ARM
+/// A STACK SCAN, NOT AN UNWIND. The console unwinds through each module's ARM
 /// exception-index tables; this engine runs the guest as recompiled code whose
 /// frames the host cannot walk, and parses no unwind tables. The scan is the shape
 /// `sceKernelBacktraceSelf` uses: every word in the code range, innermost
@@ -2795,14 +2795,12 @@ pub(super) fn sysmem_toupper(_ctx: &mut GuestCtx, ch: i32) -> i32 {
     }
 }
 
-// ---------------------------------------------------------------------------
 // sceClibMspace*: a general allocator over a block of the title's OWN memory.
 //
 // A title that manages its own heap hands the system a block and asks for an allocator
 // over it. The allocator is real (see [`crate::mspace`]) and lives entirely inside the
 // block the guest provided, so nothing here can collide with anything else in the guest
 // address space - the failure mode `vitars-galloc-vs-main-stack` records.
-// ---------------------------------------------------------------------------
 
 /// void *sceClibMspaceCreate(void *base, SceSize capacity, SceUInt32 flag)
 /// Create a memory space over the caller's block and return its handle. The handle is
@@ -2903,7 +2901,7 @@ fn mspace_alloc(st: &mut VitaState, msp: Ptr, size: u32, align: u32, what: &str)
     match space.alloc(size, align) {
         Some(p) => p,
         None => {
-            // >>> REPORTED ONCE PER SPACE, NOT ONCE PER FAILURE.
+            // REPORTED ONCE PER SPACE, NOT ONCE PER FAILURE.
             //
             // A full mspace returning NULL is a NORMAL outcome that the guest handles: a
             // title that queues work into a fixed pool allocates until the pool is full and

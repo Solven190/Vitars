@@ -331,7 +331,7 @@ fn an_oversized_picture_is_refused_rather_than_half_decoded() {
     match decoder.acceleration() {
         // Only the hardware path has this limit, and only it must refuse.
         Acceleration::Software(_) => {}
-        // >>> THE INVARIANT IS "NEVER A HALF-DECODED PICTURE", NOT "ALWAYS AN ERROR".
+        // THE INVARIANT IS "NEVER A HALF-DECODED PICTURE", NOT "ALWAYS AN ERROR".
         //
         // The buffer limit above was measured on ONE hardware decoder. Asserting the refusal
         // everywhere made this a test of that decoder rather than of the crate: Video Toolbox

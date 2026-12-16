@@ -236,7 +236,7 @@ fn fit_subblock_within(
     let mods = &MODIFIERS[table];
     let (b0, b1, b2) = (base[0] as i32, base[1] as i32, base[2] as i32);
 
-    // >>> THE SELECTOR IS DECIDED BY THE LUMINANCE RESIDUAL ALONE, AND THAT IS EXACT.
+    // THE SELECTOR IS DECIDED BY THE LUMINANCE RESIDUAL ALONE, AND THAT IS EXACT.
     //
     // A modifier moves all three channels by the SAME amount, so the error a texel pays under
     // modifier `m` is `sum_c (base_c + m - t_c)^2`. Differentiating in `m` gives a minimum at
@@ -768,7 +768,7 @@ pub fn encode_etc2_rgb8_block(block: &Block) -> [u8; 8] {
     // cost is dominated by the table fits and real content rarely makes the two orientations
     // far apart. An optimisation that does not measure as one is only risk, so both flips are
     // searched.
-    // >>> DIFFERENTIAL FIRST, AND INDIVIDUAL ONLY WHEN IT CAN POSSIBLY WIN.
+    // DIFFERENTIAL FIRST, AND INDIVIDUAL ONLY WHEN IT CAN POSSIBLY WIN.
     //
     // The two modes are not symmetric. Differential stores a 5-bit base plus a -4..3 offset;
     // individual stores two independent 4-bit bases. So individual's bases are COARSER by a
@@ -1016,7 +1016,7 @@ pub fn encode_eac_alpha_block(block: &Block) -> [u8; 8] {
         }
     }
 
-    // >>> CONSTANT ALPHA IS EXACT, AND IT IS MOST OF REAL ART.
+    // CONSTANT ALPHA IS EXACT, AND IT IS MOST OF REAL ART.
     //
     // Fully opaque interiors, fully transparent atlas padding and flat cut-out masks are the
     // majority of blocks in any texture that carries an alpha channel at all. Every one of them
@@ -1827,7 +1827,7 @@ mod conformance {
             (w * h) as f64 / (ms / 1000.0) / 1e6
         );
         assert_eq!(out.len(), (blocks * 16.0) as usize);
-        // >>> THE BUDGET IS ONLY MEANINGFUL ON AN OPTIMISED BUILD.
+        // THE BUDGET IS ONLY MEANINGFUL ON AN OPTIMISED BUILD.
         //
         // Unoptimised, this measures rustc's debug output rather than the search, and it fails
         // for anyone running a plain `cargo test` - it did exactly that on a loaded machine at
@@ -1867,7 +1867,7 @@ mod conformance {
         // above it. A number rather than a global bound, because these shapes are not equally
         // hard and one bound loose enough for the hardest would pass anything.
         //
-        // >>> THE TWO LARGE ONES ARE THE MISSING MODES, NOT A BAD SEARCH. A hue ramp and a
+        // THE TWO LARGE ONES ARE THE MISSING MODES, NOT A BAD SEARCH. A hue ramp and a
         // two-colour block are precisely what ETC2's T, H and planar modes exist for, and this
         // encoder emits only the two ETC1-compatible ones (see the module note). One base colour
         // per eight texels plus a per-texel BRIGHTNESS cannot hold two hues, so the search is

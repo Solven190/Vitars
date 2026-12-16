@@ -1,6 +1,6 @@
 //! Counting the host calls a playbook's call cues name, from whichever guest thread makes them.
 //!
-//! >>> THIS RUNS ON EVERY HOST CALL, ON EVERY GUEST THREAD, so it takes no lock. A call cue
+//! THIS RUNS ON EVERY HOST CALL, ON EVERY GUEST THREAD, so it takes no lock. A call cue
 //! owns a SLOT: an append-only array of atomics read without locking, scanned per call (a
 //! playbook declares a handful). A slot learns its NID the first time a call with its NAME is
 //! made - the runtime's NID table names NIDs but cannot be searched by name - and from then on

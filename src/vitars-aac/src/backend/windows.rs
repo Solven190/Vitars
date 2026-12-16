@@ -313,7 +313,7 @@ fn input_type(asc: &[u8], channels: u32, sample_rate: u32) -> Result<IMFMediaTyp
             .and_then(|()| t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate))
             .and_then(|()| t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16))
             .map_err(|e| mf_err("IMFMediaType::Set", e))?;
-        // >>> THE USER DATA, LAID OUT BY HAND.
+        // THE USER DATA, LAID OUT BY HAND.
         //
         // This is `HEAACWAVEINFO` from `wPayloadType` on, and every field matters:
         //   payload type 0     = raw AAC access units (1 would be ADTS, 2 ADIF, 3 LOAS)

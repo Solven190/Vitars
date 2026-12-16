@@ -73,7 +73,7 @@ impl VitaState {
         }) {
             return false;
         }
-        // >>> EVERY ONE OF THEM, for the DEVICE BUDGET - not just the ones the cadence below
+        // EVERY ONE OF THEM, for the DEVICE BUDGET - not just the ones the cadence below
         // prints. A draw that reaches a stage with no uniform bank at all is the defect class,
         // and a gate cannot be built on a log line that fires once per program and then at
         // powers of a thousand. See [`stale_uniform_draws`].
@@ -98,7 +98,7 @@ impl VitaState {
                 drawing = format_args!("{drawing:#x}"),
                 needs_bytes,
                 count = *n,
-                // >>> WHAT THIS LINE USED TO SAY WAS NOT WHAT THE CODE DOES, and it cost a
+                // WHAT THIS LINE USED TO SAY WAS NOT WHAT THE CODE DOES, and it cost a
                 // session. It read "renders with NO uniform bank at all", which sent a reader
                 // (me) to a device dump, a 12,000-frame A/B and a budget row gated at zero
                 // before anyone checked the fallback. `record_draw`'s vertex bank read takes
@@ -217,7 +217,7 @@ impl VitaState {
                  streams"
             );
         }
-        // >>> ONE SNAPSHOT OF THE CONTEXT BLOCK, FOR EVERY READER BELOW. See
+        // ONE SNAPSHOT OF THE CONTEXT BLOCK, FOR EVERY READER BELOW. See
         // [`crate::vita::gxmctx::Block`]: a draw read that one 652-byte structure through a
         // dozen separate crossings into guest memory, and the guest cannot run during a host
         // call, so one copy answers all of them identically.
@@ -279,7 +279,7 @@ impl VitaState {
         // attributes are rewritten below onto the single interleaved buffer this draw is
         // captured into, so what goes into the `Draw` is the REPACKED layout, not the
         // guest's.
-        // >>> ALL OF IT PRECOMPUTED, at the moment the vertex program was created. See
+        // ALL OF IT PRECOMPUTED, at the moment the vertex program was created. See
         // `VertexProgramInfo::packed_attributes`: the packed stride, the per-stream bases, the
         // single-stream test and the rebased attribute list are constants of the PROGRAM, and
         // building them per draw was four allocations and two loops on the hottest path here.
@@ -303,7 +303,7 @@ impl VitaState {
                 ),
             };
         drop(reflect_phase);
-        // >>> THE DRAW'S UNIFORM BANKS IN ONE CROSSING. Their addresses are known now (the block
+        // THE DRAW'S UNIFORM BANKS IN ONE CROSSING. Their addresses are known now (the block
         // is in hand and the programs reflected), and the readers below - the fragment bank, the
         // vertex bank, the SA-resident buffers of both stages - each used to cross into guest
         // memory on their own: ~3.5 bulk reads a draw counting the block, at ~650 draws a frame,
@@ -344,7 +344,7 @@ impl VitaState {
         //
         // Read, scanned, rebased and shared in one call - and skipped entirely for a buffer the
         // guest provably has not written since. See `get_or_read_indices`.
-        // >>> READ AT END OF SCENE, NOT HERE, unless the arm is off. See `defer_geometry`.
+        // READ AT END OF SCENE, NOT HERE, unless the arm is off. See `defer_geometry`.
         let geometry_phase = crate::perf::scope(crate::perf::Phase::DrawGeometry);
         let deferring = defer_geometry();
         let bound_streams = blk.streams();
@@ -435,7 +435,7 @@ impl VitaState {
         // uniform buffer bound by `sceGxmSetPrecomputedVertexState`, so read that guest
         // buffer now (its contents are current at draw time). On the direct path the
         // buffer is 0 and we fall back to the `sceGxmSetUniformDataF` capture.
-        // >>> THE FRAGMENT SA BANK, READ ONCE FOR THE TWO READERS THAT WANT IT.
+        // THE FRAGMENT SA BANK, READ ONCE FOR THE TWO READERS THAT WANT IT.
         //
         // The GXP capture below needs the whole bank; the material reflection needs nine
         // floats out of it. Read here, before either, so the material's nine reads come out
@@ -458,7 +458,7 @@ impl VitaState {
             }
         };
         let uniform_phase = crate::perf::scope(crate::perf::Phase::DrawUniforms);
-        // >>> THE VERTEX BANK IS READ ONCE, IN THE FORM THE GUEST WROTE IT.
+        // THE VERTEX BANK IS READ ONCE, IN THE FORM THE GUEST WROTE IT.
         //
         // Two consumers want it: the transform reflection wants FLOATS, and the recompiler
         // wants the RAW BYTES as the guest wrote them, BEFORE the composed MVP is stamped over
@@ -470,7 +470,7 @@ impl VitaState {
         // Off the recompiler path nothing wants the bytes, and there the float read stays as
         // it was: on native it BORROWS guest memory and converts in place, so materialising a
         // byte buffer there would be a cost with no reader.
-        // >>> THE WHOLE BANK IS CONVERTED, AND READING ONLY THE REFLECTED LANES WAS SLOWER.
+        // THE WHOLE BANK IS CONVERTED, AND READING ONLY THE REFLECTED LANES WAS SLOWER.
         //
         // The recompiled shader reads the guest's BYTES, so the floats here serve only the
         // three reflections below and `interpret_draw`'s sixteen - about fifty lanes at
@@ -487,7 +487,7 @@ impl VitaState {
         // the recompiled path is no longer `uniforms.len()` (see the prefix note next).
         let mut bank_lanes_raw = None;
         let vert_sa_raw = if gxp_live_capture() {
-            // >>> STRAIGHT INTO THE `Arc`, because the ONLY consumer wants one (an extra
+            // STRAIGHT INTO THE `Arc`, because the ONLY consumer wants one (an extra
             // allocation and copy of the bank per draw per stage otherwise). `vert_src` was
             // decided above, once, so a stale binding is reported once a draw.
             let raw = match vert_src {
@@ -495,7 +495,7 @@ impl VitaState {
                 None => self.sa_bank_bytes(ctx),
             };
             crate::perf::note_bytes(crate::perf::Phase::DrawUniforms, raw.len());
-            // >>> ONLY THE PREFIX THE REFLECTIONS CAN REACH. Still the vectorised conversion the
+            // ONLY THE PREFIX THE REFLECTIONS CAN REACH. Still the vectorised conversion the
             // note above insists on, just shorter: a lane past `need` is read by nothing on this
             // path (the reflections take 16 lanes at their offsets, `interpret_draw` lanes
             // 0..16), and a lane past the bank's end reads `None` exactly as before. MEASURED on
@@ -530,13 +530,13 @@ impl VitaState {
         // The model-to-world matrix (for bringing the vertex normal into world space for
         // lighting). Read from the ORIGINAL bank, before the composed MVP is stamped over
         // lanes 0..16 (which is exactly where `vsModelToWorldMatrix` usually sits).
-        // >>> STILL COMPUTED ON THE RECOMPILED PATH, AND DELIBERATELY.
+        // STILL COMPUTED ON THE RECOMPILED PATH, AND DELIBERATELY.
         // It is two 16-lane reads out of a bank already in hand, and it is not only the
         // fixed-function pipeline's: `object_locations` reads the world matrix's translation
         // and basis to say WHERE a mesh is, which is the whole of the `locate` tool and of
         // every driving controller built on it. Handing those identity would not fail, it
         // would answer the origin - see [[vitars-camera-not-address]].
-        // >>> READ ONCE, USED TWICE. The model->world matrix and the composed MVP are both
+        // READ ONCE, USED TWICE. The model->world matrix and the composed MVP are both
         // functions of the SAME pair of reflected matrices, and each used to read the pair for
         // itself - 32 lanes of the bank fetched twice per draw, ~626 draws a frame, for bytes
         // the first read already had.
@@ -560,7 +560,7 @@ impl VitaState {
         if dump_vprog() {
             self.dump_vertex_program_params(ctx, vhandle);
         }
-        // >>> WHAT THE `Draw` ACTUALLY CARRIES, WHICH ON THE RECOMPILED PATH IS SIXTEEN FLOATS.
+        // WHAT THE `Draw` ACTUALLY CARRIES, WHICH ON THE RECOMPILED PATH IS SIXTEEN FLOATS.
         //
         // The whole bank is here only because the fixed-function pipeline reads it as its
         // uniform block. A recompiled draw reads `vert_sa` - the guest's own bytes - and the
@@ -580,7 +580,7 @@ impl VitaState {
         {
             draw_uniforms[..16].copy_from_slice(&mvp);
         }
-        // >>> READ AFTER THE STAMP, WHICH IS WHERE IT ALWAYS WAS.
+        // READ AFTER THE STAMP, WHICH IS WHERE IT ALWAYS WAS.
         //
         // A shader whose reflected exposure lane sits inside 0..16 reads the composed MVP
         // there rather than its own value. That is almost certainly not what the title means,
@@ -649,7 +649,7 @@ impl VitaState {
             } else {
                 crate::capture::no_program()
             };
-            // >>> THE SA BANK A RECOMPILED SHADER READS IS THE REGISTER FILE, NOT ONE BUFFER.
+            // THE SA BANK A RECOMPILED SHADER READS IS THE REGISTER FILE, NOT ONE BUFFER.
             //
             // The bytes captured above are the DEFAULT uniform buffer - the pre-stamp raw
             // uniforms, covering both the bound buffer and the direct `sceGxmSetUniformDataF`
@@ -664,7 +664,7 @@ impl VitaState {
                 self.sa_uniform_image(&uctx, &blk, vheader, UniformStage::Vertex, vert_sa_raw);
             let frag_sa =
                 self.sa_uniform_image(&uctx, &blk, fheader, UniformStage::Fragment, frag_sa);
-            // >>> THE FRAGMENT BANK IS THE ONE ALREADY READ, NOT A SECOND READ OF THE SAME
+            // THE FRAGMENT BANK IS THE ONE ALREADY READ, NOT A SECOND READ OF THE SAME
             // BYTES. It was read above for the material's nine floats, under the identical
             // condition, and the guest cannot run between the two - so this used to copy the
             // whole bank out of guest memory a SECOND time on every draw, which is a bulk read
@@ -718,7 +718,7 @@ impl VitaState {
                 // At STATUS (not stderr): the browser has no stderr worth reading.
                 tracing::info!(target: "vitars::status", "fwindow{i} at {a:#010x} ({} B): {:02x?}", b.len(), &b[..b.len().min(128)]);
             }
-            // >>> AND THE VERTEX WINDOWS, AS FLOATS, because a TRANSFORM can live in one.
+            // AND THE VERTEX WINDOWS, AS FLOATS, because a TRANSFORM can live in one.
             //
             // Only the fragment side was printed, on the reading that a windowed uniform is a
             // blend coefficient. It is not always: MEASURED on a baseball title, a screen-space quad's
@@ -908,7 +908,7 @@ impl VitaState {
         // sorted by unit so unit 0 is first. `bound_textures` is already kept sorted by
         // unit as it is bound, so this reads it in place rather than cloning and
         // re-sorting a fresh Vec for every draw.
-        // >>> THE GATE, TIMED SEPARATELY FROM WHAT IT GATES.
+        // THE GATE, TIMED SEPARATELY FROM WHAT IT GATES.
         //
         // Everything down to the `snapshot_sets` lookup is paid by EVERY draw, hit or miss:
         // the sampler block comes out of the guest's context, decodes into bindings, is
@@ -916,7 +916,7 @@ impl VitaState {
         // them in one phase was hiding which of the two a fix would have to land on, and
         // the two fixes have nothing in common.
         let bind_phase = crate::perf::scope(crate::perf::Phase::DrawTextureBind);
-        // >>> THE PREVIOUS DRAW'S ANSWER, IF THIS DRAW BINDS THE SAME BYTES.
+        // THE PREVIOUS DRAW'S ANSWER, IF THIS DRAW BINDS THE SAME BYTES.
         //
         // Everything below - the sixteen-slot decode, the fold, the map probe and the exact
         // verify - re-derives a list that a batch of draws sharing a material produces
@@ -957,7 +957,7 @@ impl VitaState {
                     // reason `bound_textures` is.
                     let mut raw = std::mem::take(&mut self.bound_binding_scratch);
                     blk.texture_bindings(&mut raw);
-                    // >>> ONLY THE UNITS THIS PROGRAM SAMPLES. See
+                    // ONLY THE UNITS THIS PROGRAM SAMPLES. See
                     // `ProgramReflection::sampler_units` for the measurement and for why a
                     // slot the program does not declare cannot reach a pixel.
                     //
@@ -981,7 +981,7 @@ impl VitaState {
                     self.bound_binding_scratch = raw;
                 }
                 drop(decode_phase);
-                // >>> THE WHOLE LIST IS SHARED ACROSS SCENES, RE-PROVEN PER SCENE. See
+                // THE WHOLE LIST IS SHARED ACROSS SCENES, RE-PROVEN PER SCENE. See
                 // `TextureSnapshots::snapshot_sets`.
                 //
                 // The key is what the list is a function of: the bindings, and the fragment
@@ -997,8 +997,8 @@ impl VitaState {
                     mix(fheader as u64);
                     for b in &frag_binds {
                         mix(b.unit as u64);
-                        // >>> THE DESCRIPTOR ADDRESS IS PART OF THE KEY BECAUSE IT IS PART OF
-                        // >>> THE EQUALITY TEST. `set_validated` requires `addr` to match; a
+                        // THE DESCRIPTOR ADDRESS IS PART OF THE KEY BECAUSE IT IS PART OF
+                        // THE EQUALITY TEST. `set_validated` requires `addr` to match; a
                         // fold that leaves it out therefore sends every "same words, different
                         // descriptor" set to the SAME bucket, where the check rejects it as a
                         // collision and the whole binding list is rebuilt. MEASURED before this
@@ -1018,7 +1018,7 @@ impl VitaState {
             }
         };
         drop(bind_phase);
-        // >>> THE FAILURE-ONLY REPORT FOR "the bound units are []". See
+        // THE FAILURE-ONLY REPORT FOR "the bound units are []". See
         // `report_draw_without_bound_textures`: the renderer's own message is downstream of
         // this list and cannot say what the block held, which is the only thing that separates
         // the two causes.
@@ -1039,7 +1039,7 @@ impl VitaState {
         // campaign map that way - so a draw that carries none of these renders as if the fetch
         // returned nothing, which is a blank screen rather than a visible error.
         //
-        // >>> SHARED WITHIN A SCENE THE SAME WAY THE FRAGMENT LIST IS, and it was not.
+        // SHARED WITHIN A SCENE THE SAME WAY THE FRAGMENT LIST IS, and it was not.
         // The fragment stage has had `snapshot_sets` for a while; this side re-decoded its
         // units on EVERY draw, and a decode is where the texture-data snapshot and its compare
         // live. On a title that binds a vertex texture that is the whole remaining cost of the
@@ -1049,7 +1049,7 @@ impl VitaState {
         // the shared map - the fragment key starts from the program header, which is not a
         // separation a vertex list could be relied on to reproduce.
         //
-        // >>> SHARED, NOT COPIED, AND USUALLY NOT EVEN LOOKED UP.
+        // SHARED, NOT COPIED, AND USUALLY NOT EVEN LOOKED UP.
         //
         // This used to `to_vec` the shared entry into a fresh `Vec` per draw because
         // `capture::Draw` held one - "the tidier follow-up" the old note here named. It is an

@@ -67,7 +67,7 @@ fn render_frames_on_gpu(frames: &[Vec<Scene>]) -> Option<Framebuffer> {
 /// these scenes are not checked (no adapter, or Windows' software one). `what` names the
 /// scenes for that message.
 fn captured_scenes(what: &str) -> Option<Vec<Scene>> {
-    // >>> NOT ON WINDOWS' SOFTWARE ADAPTER, AND DECIDED BEFORE ANYTHING IS BUILT. The Windows CI
+    // NOT ON WINDOWS' SOFTWARE ADAPTER, AND DECIDED BEFORE ANYTHING IS BUILT. The Windows CI
     // runner's only adapter is the Microsoft Basic Render Driver (its `gpu_probe` step says so),
     // where D3D12 compiles in software with FXC: MEASURED 1,058 s for this one test binary against
     // 1.9 min for the whole Linux test step. Building the renderer with the recompiled path on is

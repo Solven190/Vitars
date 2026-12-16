@@ -61,9 +61,7 @@ const FLAG_ALPHA: u32 = 8u;
 
 fn flag(f: u32) -> bool { return (P.flags & f) != 0u; }
 
-// ---------------------------------------------------------------------------------------------
 // PVRTC decode
-// ---------------------------------------------------------------------------------------------
 
 // `morton_index` from the runtime: interleave the low bits up to the square formed by the
 // smaller dimension, then append the longer axis's remaining bits linearly.
@@ -93,14 +91,12 @@ fn block_word_offset(bx: u32, by: u32) -> u32 {
     return P.src_word + index * P.src_block_words;
 }
 
-// ---------------------------------------------------------------------------------------------
 // BC1 / BC2 / BC3 decode. A port of `software_rasterizer::decode_bc_texel` and `software_rasterizer::bc3_alpha`.
 //
 // The guest's `UBC1/2/3` ARE BC1/2/3, so on a desktop these blocks pass through untouched and
 // this shader never runs. It exists for the adapter that has no BC at all - the target device -
 // where the only alternatives are an RGBA8 expansion at four times the size or a CPU decode plus
 // a CPU re-encode, which is the most expensive path in the whole texture pipeline.
-// ---------------------------------------------------------------------------------------------
 
 fn rgb565(c: u32) -> vec3<u32> {
     let r = (c >> 11u) & 0x1fu;
@@ -350,10 +346,8 @@ fn decode_pvrtc(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
 // Box filter, one destination texel per invocation. `software_rasterizer::halve_rgba8`'s arithmetic exactly:
 // the four covered source texels, clamped on an odd dimension, `(sum + 2) / 4`.
-// ---------------------------------------------------------------------------------------------
 
 @compute @workgroup_size(8, 8, 1)
 fn halve(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -373,11 +367,9 @@ fn halve(@builtin(global_invocation_id) gid: vec3<u32>) {
     rgba[P.rgba_word + y * P.width + x] = pack_rgba(sum / vec4<u32>(4u));
 }
 
-// ---------------------------------------------------------------------------------------------
 // ETC2 encode. A port of `vitars_core::etcenc`, block for block.
-// ---------------------------------------------------------------------------------------------
 //
-// >>> SELECTORS ARE PACKED WORDS AND A SUBBLOCK IS WALKED AS ITS EIGHT TEXELS - SAME ANSWER.
+// SELECTORS ARE PACKED WORDS AND A SUBBLOCK IS WALKED AS ITS EIGHT TEXELS - SAME ANSWER.
 //
 // The first port kept every selector set as `array<i32, 16>` (six of them live at once, copied
 // by value at every "keep the best so far") and walked a subblock as all sixteen texels with a
@@ -879,9 +871,7 @@ fn encode_etc2_rgb8_block() -> vec2<u32> {
     return pack_rgb8(best);
 }
 
-// ---------------------------------------------------------------------------------------------
 // EAC alpha
-// ---------------------------------------------------------------------------------------------
 
 var<private> EAC_TABLES: array<array<i32, 8>, 16> = array<array<i32, 8>, 16>(
     array<i32, 8>(-3, -6, -9, -15, 2, 5, 8, 14),
@@ -1133,7 +1123,7 @@ fn encode_etc2(@builtin(global_invocation_id) gid: vec3<u32>) {
     encode_block(bx, by, P.width, P.height, P.rgba_word, P.out_word, P.out_row_words);
 }
 
-// >>> EVERY LEVEL OF A CHAIN IN ONE DISPATCH, OVER A FLAT BLOCK INDEX.
+// EVERY LEVEL OF A CHAIN IN ONE DISPATCH, OVER A FLAT BLOCK INDEX.
 //
 // One dispatch per level serialised the chain: each dispatch waits for the one before it, and
 // a small level is ONE block's search, which on the phone's GPU is a millisecond or two of one
@@ -1164,9 +1154,7 @@ fn encode_etc2_chain(@builtin(global_invocation_id) gid: vec3<u32>) {
     encode_block(local % bw, local / bw, w, src[t + 1u], src[t + 2u], src[t + 3u], src[t + 4u]);
 }
 
-// ---------------------------------------------------------------------------------------------
 // YUV 4:2:0 (two-plane) -> RGBA
-// ---------------------------------------------------------------------------------------------
 //
 // A decoded video frame is the one texture whose content changes EVERY frame, so no cache can
 // spare its conversion and the cost is paid sixty times a second. On the CPU that was measured
@@ -1218,7 +1206,7 @@ fn yuv_to_rgb(y: i32, cb: i32, cr: i32) -> vec4<u32> {
     );
 }
 
-// >>> THE SAME CONVERSION, WRITING STRAIGHT INTO THE TEXTURE.
+// THE SAME CONVERSION, WRITING STRAIGHT INTO THE TEXTURE.
 //
 // `convert_yuv420p2` below writes packed words into a storage BUFFER, which the host then
 // copies into a texture - 2 MB of GPU-side copying for a 960x544 picture, every frame, on top
@@ -1299,7 +1287,6 @@ fn convert_yuv420p2(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
 // UNCOMPRESSED 32-bit four-channel guest formats, un-swizzled and channel-permuted on the GPU.
 //
 // # Why this one is not a trade of any kind

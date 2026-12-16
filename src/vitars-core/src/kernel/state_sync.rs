@@ -4,7 +4,7 @@ use super::*;
 // [`SyncObjects`]'s (`host/sync.rs`); every method here supplies what that type cannot see -
 // the clock, the calling thread, a fresh uid, the scheduler's queues - and forwards.
 impl VitaState {
-    // --- semaphores ---
+    // semaphores
 
     /// Create a semaphore, returning its SceUID. `name`, `attr` and `max` are kept
     /// because they are observable: `sceKernelOpenSema` resolves the name and
@@ -48,7 +48,7 @@ impl VitaState {
     /// Whether signalling `uid` by `n` would push its count past the MAXIMUM it was created
     /// with - `None` when no such semaphore exists.
     ///
-    /// >>> A SEMAPHORE HAS A CEILING AND THE KERNEL ENFORCES IT.
+    /// A SEMAPHORE HAS A CEILING AND THE KERNEL ENFORCES IT.
     ///
     /// `sceKernelCreateSema` takes a `maxCount`, and a signal that would exceed it is REFUSED
     /// with `SCE_KERNEL_ERROR_SEMA_OVF`, leaving the count where it was. This engine used to
@@ -114,7 +114,7 @@ impl VitaState {
         self.sync.sema_signal_wake(&mut cx, uid, n)
     }
 
-    // --- heavyweight mutexes ---
+    // heavyweight mutexes
 
     /// Publish where the KERNEL MUTEX TABLE lives, once the scheduler knows the host-mirror
     /// block's guest address. Before this the table address is zero, which
@@ -254,7 +254,7 @@ impl VitaState {
         self.sync.mutex_unlock(&mut cx, w, uid, count)
     }
 
-    // --- reader/writer locks ---
+    // reader/writer locks
 
     /// Create a reader/writer lock, free, and return its SceUID.
     pub fn create_rwlock(&mut self, name: &str, attr: u32) -> i32 {
@@ -331,7 +331,7 @@ impl VitaState {
         self.sync.rwlock_cancel(&mut cx, uid, flag, owner)
     }
 
-    // --- lightweight mutexes, whose state lives in the GUEST WORK AREA ---
+    // lightweight mutexes, whose state lives in the GUEST WORK AREA
 
     /// Register the lightweight mutex at `work` and lay its state out there
     /// (`sceKernelCreateLwMutex`). Idempotent as a record; the work area is re-initialized,
@@ -483,7 +483,7 @@ impl VitaState {
         self.sync.resolve_deferred_lwmutex(&mut cx, w)
     }
 
-    // --- condition variables (preemptive mode) ---
+    // condition variables (preemptive mode)
 
     /// Create a condition variable bound to mutex `mutex_uid`.
     pub fn create_cond(&mut self, name: &str, attr: u32, mutex_uid: i32) -> i32 {
@@ -549,7 +549,7 @@ impl VitaState {
         self.sync.cond_signal_to(&mut cx, w, uid, target)
     }
 
-    // --- lightweight condition variables ---
+    // lightweight condition variables
 
     /// Record a lightweight condition variable's associated lightweight mutex at
     /// `sceKernelCreateLwCond(cond_work, .., mutex_work, ..)`, so a later
@@ -618,7 +618,7 @@ impl VitaState {
         self.sync.lwcond_delete(&mut cx, w, work)
     }
 
-    // --- event flags ---
+    // event flags
 
     /// Create an event flag with an initial bit pattern, returning its SceUID.
     pub fn create_event_flag(&mut self, init: u32) -> i32 {
@@ -742,7 +742,7 @@ impl VitaState {
         self.sync.event_pattern(uid)
     }
 
-    // --- simple events ---
+    // simple events
 
     /// `sceKernelCreateSimpleEvent`: an event flag whose waits are OR waits, which with
     /// [`Self::SIMPLE_EVENT_AUTO_RESET`] in `attr` also clear the matched bits when satisfied.
@@ -807,7 +807,7 @@ impl VitaState {
         )
     }
 
-    // --- message pipes ---
+    // message pipes
 
     /// Create the (empty) byte FIFO of message pipe `uid`.
     #[inline]

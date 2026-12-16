@@ -43,7 +43,7 @@ zune-jpeg = "0.5.15"
 zune-core = "0.5.3"
 
 [features]
-# >>> A DIAGNOSTIC BUILD, NOT A SHIPPING ONE. Marks a handful of audio-path functions
+# A DIAGNOSTIC BUILD, NOT A SHIPPING ONE. Marks a handful of audio-path functions
 # `inline(never)` so a SAMPLING PROFILER can attribute them separately.
 #
 # `out_output` reads as 3.65% of a worker thread, and everything the audio

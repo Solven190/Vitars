@@ -398,7 +398,7 @@ const PREFETCH_SOURCE_NONE: u32 = 0x0f;
 pub fn write(spec: &ProgramSpec) -> Vec<u8> {
     let mut out = vec![0u8; HEADER_BYTES];
 
-    // ---- varyings block ----
+    // varyings block
     let varyings_at = out.len();
     match spec.kind {
         ProgramKind::Vertex => {
@@ -453,7 +453,7 @@ pub fn write(spec: &ProgramSpec) -> Vec<u8> {
     }
     put_u32(&mut out, OFF_VARYINGS_OFFSET, (varyings_at - OFF_VARYINGS_OFFSET) as u32);
 
-    // ---- container table ----
+    // container table
     let containers_at = out.len();
     for c in &spec.containers {
         let e = out.len();
@@ -465,7 +465,7 @@ pub fn write(spec: &ProgramSpec) -> Vec<u8> {
     put_u32(&mut out, OFF_CONTAINER_COUNT, spec.containers.len() as u32);
     put_u32(&mut out, OFF_CONTAINER_OFFSET, (containers_at - OFF_CONTAINER_OFFSET) as u32);
 
-    // ---- literal table ----
+    // literal table
     let literals_at = out.len();
     for &(index, value) in &spec.literals {
         let e = out.len();
@@ -476,7 +476,7 @@ pub fn write(spec: &ProgramSpec) -> Vec<u8> {
     put_u32(&mut out, OFF_LITERAL_COUNT, spec.literals.len() as u32);
     put_u32(&mut out, OFF_LITERAL_OFFSET, (literals_at - OFF_LITERAL_OFFSET) as u32);
 
-    // ---- texture-control table ----
+    // texture-control table
     //
     // FOUR words per texture, of which only word 0 names the base register; the other three are
     // structural and are skipped on the way back in (`e & 3 != 0`). Writing only word 0 would
@@ -493,7 +493,7 @@ pub fn write(spec: &ProgramSpec) -> Vec<u8> {
     put_u32(&mut out, OFF_TEXTURE_COUNT, (spec.texture_control.len() * 4) as u32);
     put_u32(&mut out, OFF_TEXTURE_OFFSET, (textures_at - OFF_TEXTURE_OFFSET) as u32);
 
-    // ---- uniform-buffer binding table ----
+    // uniform-buffer binding table
     //
     // EIGHT-byte entries - buffer index, DATA slot, four structural bytes - the stride the reader
     // settled on a three-entry table. An empty table still points somewhere inside the blob.
@@ -507,7 +507,7 @@ pub fn write(spec: &ProgramSpec) -> Vec<u8> {
     put_u32(&mut out, OFF_UB_BINDING_COUNT, spec.ub_bindings.len() as u32);
     put_u32(&mut out, OFF_UB_BINDING_OFFSET, (bindings_at - OFF_UB_BINDING_OFFSET) as u32);
 
-    // ---- parameter table, then the name strings it points at ----
+    // parameter table, then the name strings it points at
     let params_at = out.len();
     out.resize(params_at + spec.parameters.len() * 16, 0);
     let mut names_at = out.len();
@@ -525,7 +525,7 @@ pub fn write(spec: &ProgramSpec) -> Vec<u8> {
     put_u32(&mut out, OFF_PARAM_COUNT, spec.parameters.len() as u32);
     put_u32(&mut out, OFF_PARAMS_OFFSET, (params_at - OFF_PARAMS_OFFSET) as u32);
 
-    // ---- secondary stream, then the primary one LAST ----
+    // secondary stream, then the primary one LAST
     while !out.len().is_multiple_of(8) {
         out.push(0);
     }
@@ -546,7 +546,7 @@ pub fn write(spec: &ProgramSpec) -> Vec<u8> {
     }
     put_u32(&mut out, OFF_ASM_OFFSET, (asm_at - OFF_ASM_OFFSET) as u32);
 
-    // ---- the fixed header fields ----
+    // the fixed header fields
     put_u32(&mut out, OFF_MAGIC, 0x0050_5847); // "GXP\0"
     out[OFF_MAJOR] = 1;
     out[OFF_MINOR] = 4;

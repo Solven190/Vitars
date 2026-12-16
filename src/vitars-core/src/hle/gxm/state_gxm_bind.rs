@@ -59,7 +59,7 @@ impl VitaState {
         ctx: &GuestCtx,
         bindings: &[TextureBinding],
     ) -> Vec<crate::capture::BoundTexture> {
-        // >>> THE NEARBY-FORMAT SEARCH IS FOR NULL HANDLES ONLY, AND IT IS MEMOISED.
+        // THE NEARBY-FORMAT SEARCH IS FOR NULL HANDLES ONLY, AND IT IS MEMOISED.
         //
         // It is read in exactly one place: `decode_texture` hands it to
         // `report_zero_texture_handle` inside the `binding.is_null()` arm, and nowhere
@@ -508,7 +508,7 @@ impl VitaState {
         self.notification_region
     }
 
-    // --- GPU memory mappings ------------------------------------------------
+    // GPU memory mappings
     //
     // Mapping is a no-op here (the guest's pages already ARE the memory the capture
     // reads), but UNmapping is not: after it the guest may hand those pages to its own
@@ -520,7 +520,7 @@ impl VitaState {
     /// `sceGxmMapFragmentUsseMemory`: remember the range.
     /// Is `addr` inside a GXM mapping the guest still holds?
     ///
-    /// >>> A DEFERRED WRITE INTO GUEST MEMORY HAS TO ASK THIS, AND IT DID NOT.
+    /// A DEFERRED WRITE INTO GUEST MEMORY HAS TO ASK THIS, AND IT DID NOT.
     ///
     /// The browser's render-target write-back is ASYNCHRONOUS - the GPU copy is encoded on one
     /// frame and the mapped bytes land one or two frames later - so by the time the pixels are
@@ -567,7 +567,7 @@ impl VitaState {
         }
     }
 
-    // --- Occlusion queries --------------------------------------------------
+    // Occlusion queries
 
     /// `sceGxmSetVisibilityBuffer(context, bufferBase, stridePerCore)`.
     #[inline]
@@ -631,7 +631,7 @@ impl VitaState {
         self.visibility.flush(ctx)
     }
 
-    // --- Render target driver memblock --------------------------------------
+    // Render target driver memblock
 
     /// Remember the `driverMemBlock` UID from a render target's params so
     /// `sceGxmRenderTargetGetDriverMemBlock` returns exactly what the guest supplied.
@@ -666,7 +666,7 @@ impl VitaState {
         self.render_targets.extent(render_target)
     }
 
-    // --- Paletted textures ---------------------------------------------------
+    // Paletted textures
 
     /// `sceGxmTextureSetPalette(texture, paletteData)`.
     #[inline]

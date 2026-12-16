@@ -147,7 +147,7 @@ fn whole_word_copy_source(instr: &Instr, prec: Prec) -> Option<&Operand> {
 /// The precision each destination lane HOLDS, as a `(bank, lane) -> code` map with
 /// 0 = f32, 1 = two packed f16s, 2 = four unorm bytes.
 ///
-/// >>> A PACKED WORD COMPARED AS ONE f32 MISREPORTS ITS OWN ERROR. A register holding two F16s
+/// A PACKED WORD COMPARED AS ONE f32 MISREPORTS ITS OWN ERROR. A register holding two F16s
 /// is one 32-bit word, and reading that word as a single float makes a one-ULP difference in
 /// the HIGH half read as a difference of thousands in the low mantissa bits of a nonsense
 /// number - or hides a real difference in the low half entirely. The runner has to know which
@@ -184,7 +184,7 @@ pub fn written_lane_precision(shader: &Shader) -> BTreeMap<(u8, usize), u8> {
     // routinely a `pa` register the program used as scratch, and a rule that could not see
     // those writes would have nothing to propagate.
     let mut all: BTreeMap<(u8, usize), u8> = BTreeMap::new();
-    // >>> A WRITE THAT MAY NOT HAVE HAPPENED MUST NOT CLAIM THE LANE'S VIEW.
+    // A WRITE THAT MAY NOT HAVE HAPPENED MUST NOT CLAIM THE LANE'S VIEW.
     //
     // This walk is static and takes the LAST writer in program order. A predicated write, or one
     // inside a branch, may not have run at all - and if it disagrees with the standing view, the
@@ -242,7 +242,7 @@ pub fn written_lane_precision(shader: &Shader) -> BTreeMap<(u8, usize), u8> {
         // not build a CFG. The cost of that conservatism is only paid where views DISAGREE.
         let skippable = has_branch || !matches!(instr.pred, Predicate::Always);
 
-        // >>> A WHOLE-WORD COPY CARRIES THE VIEW OF WHAT IT COPIED. Channel `c` reads source
+        // A WHOLE-WORD COPY CARRIES THE VIEW OF WHAT IT COPIED. Channel `c` reads source
         // lane `index + swizzle[c]` and writes destination lane `index + c`, one whole 32-bit
         // word each, so the destination holds exactly what the source held.
         if let Some(src) = whole_word_copy_source(instr, prec)
@@ -432,8 +432,7 @@ pub fn write_case(
     std::fs::write(out.join(format!("{name}.json")), json).expect("write the case");
 }
 
-// ---------------------------------------------------------------------------------------------
-// >>> WHICH SEEDED INPUT LANE DECIDES AN ADDRESS, A COUNT OR AN INDEX.
+// WHICH SEEDED INPUT LANE DECIDES AN ADDRESS, A COUNT OR AN INDEX.
 //
 // The differential's coverage frontier moved off "which blobs are cases" - 1,139 of 1,151 are -
 // and onto "are the inputs the cases run on worth anything". Three symptoms, ONE cause:
@@ -451,7 +450,6 @@ pub fn write_case(
 // The fix is a per-program input, and the fix needs to know which lanes those are. That is a
 // dataflow question, so it is ANSWERED by dataflow rather than by a list of register numbers:
 // the lanes below are the ones that REACH an integer sink, walked forwards from the seed.
-// ---------------------------------------------------------------------------------------------
 
 /// The five banks a case tracks, as the small codes the case file and these analyses share.
 ///
@@ -473,8 +471,8 @@ pub fn is_seeded_bank(code: u8) -> bool {
     code == 3 || code == 4
 }
 
-/// >>> AN ADDRESS OPERAND IS A RAW LANE, NOT A SWIZZLED SPAN, and the two instructions that read
-/// >>> one are the two this analysis most needs to get right.
+/// AN ADDRESS OPERAND IS A RAW LANE, NOT A SWIZZLED SPAN, and the two instructions that read
+/// one are the two this analysis most needs to get right.
 ///
 /// The interpreter's own note says it: [`Op::MemLoad`]'s pointer and [`Op::LoadIndex`]'s index
 /// are read as `bank[index]` exactly - no swizzle selector, no abs/neg, no four-register span. A
@@ -486,8 +484,8 @@ fn reads_a_raw_lane(op: Op, which: usize) -> bool {
 
 /// The lanes source operand `which` reads, as `(bank code, lanes)`.
 ///
-/// >>> THE SPAN IS THE INSTRUCTION'S OWN, NOT A FIXED FOUR REGISTERS, and the difference is the
-/// >>> whole analysis.
+/// THE SPAN IS THE INSTRUCTION'S OWN, NOT A FIXED FOUR REGISTERS, and the difference is the
+/// whole analysis.
 ///
 /// The first version of this took `index..index+4` because a full-precision swizzle selects
 /// among four consecutive registers. MEASURED, that is ruinous: a football title's skinning
@@ -554,7 +552,7 @@ pub fn dest_lanes(instr: &Instr) -> Option<(u8, Vec<usize>)> {
     }
 }
 
-/// >>> A SINK THAT READS ITS OPERAND'S BIT PATTERN AS AN INTEGER, and which operand that is.
+/// A SINK THAT READS ITS OPERAND'S BIT PATTERN AS AN INTEGER, and which operand that is.
 ///
 /// Every one of these is established by the op's own documentation, not inferred from a name:
 ///
@@ -565,9 +563,9 @@ pub fn dest_lanes(instr: &Instr) -> Option<(u8, Vec<usize>)> {
 /// * [`Op::PackFromInt`] and [`Op::PackIntCopy`] read integer halves. [`Op::PackToInt`] reads a
 ///   FLOAT and is deliberately not here.
 ///
-/// >>> A TEST IS AN INTEGER SINK EXACTLY WHEN ITS ALU FAMILY IS ONE, and [`TestAlu`]'s own docs
-/// >>> say which those are: the family decides how the operands are READ, not just what is done
-/// >>> to them.
+/// A TEST IS AN INTEGER SINK EXACTLY WHEN ITS ALU FAMILY IS ONE, and [`TestAlu`]'s own docs
+/// say which those are: the family decides how the operands are READ, not just what is done
+/// to them.
 ///
 /// It is the difference between reaching a loop's trip count and not reaching it. MEASURED on a
 /// golf title's world vertex programs - the twelve that spin past the interpreter's step budget:
@@ -596,7 +594,7 @@ pub fn integer_sink_operands(instr: &Instr) -> Vec<usize> {
     }
 }
 
-/// >>> AN OPERAND THAT IS A FLOAT ON THE WAY TO BEING AN INTEGER.
+/// AN OPERAND THAT IS A FLOAT ON THE WAY TO BEING AN INTEGER.
 ///
 /// [`Op::PackToInt`] is a truncating numeric cast - a float source, an integer destination - and
 /// it is how this ISA gets a vertex ATTRIBUTE into an index. That makes its source neither of
@@ -626,13 +624,13 @@ pub fn float_sink_operands(instr: &Instr) -> Vec<usize> {
     (0..instr.srcs.len()).filter(|n| !ints.contains(n) && !casts.contains(n)).collect()
 }
 
-/// >>> WHICH INSTRUCTIONS A BRANCH CAN SKIP - the RANGE, not "the program has a branch in it".
+/// WHICH INSTRUCTIONS A BRANCH CAN SKIP - the RANGE, not "the program has a branch in it".
 ///
 /// `written_lane_precision` answers this with a single flag over the whole shader, and for the
 /// question IT asks - is a lane's 16-bit view in doubt - that costs nothing: the conservatism
 /// only bites where two writers disagree about a view, which is rare.
 ///
-/// >>> HERE IT IS RUINOUS, AND MEASURED SO. This walk decides whether a write REPLACES a lane's
+/// HERE IT IS RUINOUS, AND MEASURED SO. This walk decides whether a write REPLACES a lane's
 /// provenance or merely adds to it, so a shader-wide flag means no write ever replaces anything
 /// and provenance only ever accumulates - the exact failure the live-state walk was written to
 /// remove, reintroduced one level up. A football title's 223-instruction atlas vertex program
@@ -659,7 +657,7 @@ fn conditionally_executed(shader: &Shader) -> Vec<bool> {
     conditional
 }
 
-/// >>> WHETHER A WRITE FULLY REPLACES THE LANE, or leaves some of what was there.
+/// WHETHER A WRITE FULLY REPLACES THE LANE, or leaves some of what was there.
 ///
 /// It decides whether the lane's PROVENANCE is replaced or merged, and getting it wrong in the
 /// merging direction is not a harmless conservatism: provenance that only ever accumulates makes
@@ -710,7 +708,7 @@ pub struct LaneReads {
 }
 
 impl LaneReads {
-    /// >>> A LANE READ ONLY AS AN INTEGER IS THE ONLY ONE THAT MAY BE SEEDED AS A RAW ONE.
+    /// A LANE READ ONLY AS AN INTEGER IS THE ONLY ONE THAT MAY BE SEEDED AS A RAW ONE.
     ///
     /// A small integer's BIT PATTERN is a denormal - 4 is `5.6e-45` - so seeding a lane that
     /// anything reads as a float would drive that program's arithmetic to zero and trade one
@@ -720,7 +718,7 @@ impl LaneReads {
         self.integer && !self.float && !self.float_to_int
     }
 
-    /// >>> A LANE WHOSE ONLY FLOAT READER TRUNCATES IT WANTS A SMALL NON-NEGATIVE FLOAT.
+    /// A LANE WHOSE ONLY FLOAT READER TRUNCATES IT WANTS A SMALL NON-NEGATIVE FLOAT.
     ///
     /// Not an integer bit pattern - the cast would truncate that denormal to zero - and not the
     /// seed's `[-4, 4)` either, half of which is negative and indexes BELOW the bound window's
@@ -729,8 +727,8 @@ impl LaneReads {
         self.float_to_int && !self.float
     }
 
-    /// >>> A LANE READ AS AN INTEGER **AND** AS SOMETHING ELSE - the shape the two narrow roles
-    /// >>> above deliberately refuse, and the whole remainder of the coverage hole.
+    /// A LANE READ AS AN INTEGER **AND** AS SOMETHING ELSE - the shape the two narrow roles
+    /// above deliberately refuse, and the whole remainder of the coverage hole.
     ///
     /// MEASURED: with both narrow roles in place, 57 programs still have every guest load miss
     /// every bound window and 8 still spin. Their addressing lane is read through an integer
@@ -749,7 +747,7 @@ impl LaneReads {
     }
 }
 
-/// >>> HOW EACH SEEDED `pa`/`sa` LANE IS READ, following the value through the program.
+/// HOW EACH SEEDED `pa`/`sa` LANE IS READ, following the value through the program.
 ///
 /// ONE forward walk does both halves of the question, and it has to: the origins of a lane are a
 /// LIVE thing that a later write replaces, and an analysis that asked for them after the walk
@@ -793,7 +791,7 @@ pub fn seeded_lane_reads(shader: &Shader) -> (Vec<LaneReads>, Vec<LaneReads>) {
 
     for (at, instr) in shader.instrs.iter().enumerate() {
         let skippable = conditional[at] || !matches!(instr.pred, Predicate::Always);
-        // >>> THE READS ARE MARKED BEFORE THE WRITE, because an instruction reads the lane's old
+        // THE READS ARE MARKED BEFORE THE WRITE, because an instruction reads the lane's old
         // contents and writes its new ones, and a program like `r0 = r0 | 0` would otherwise
         // attribute its own result to itself.
         let mut from: BTreeSet<(u8, usize)> = BTreeSet::new();
@@ -824,8 +822,8 @@ pub fn seeded_lane_reads(shader: &Shader) -> (Vec<LaneReads>, Vec<LaneReads>) {
         }
         let Some((dbank, dlanes)) = dest_lanes(instr) else { continue };
         let dest_base = instr.dest.as_ref().map(|d| d.index as usize).unwrap_or(0);
-        // >>> A VALUE READ OUT OF A BOUND RESOURCE DOES NOT COME FROM THE REGISTER THAT NAMED
-        // >>> IT. A load's destination holds guest-memory BYTES and a sample's holds TEXELS;
+        // A VALUE READ OUT OF A BOUND RESOURCE DOES NOT COME FROM THE REGISTER THAT NAMED
+        // IT. A load's destination holds guest-memory BYTES and a sample's holds TEXELS;
         // neither is decided by the seeded lanes that computed the address or the coordinate.
         //
         // MEASURED, and it was the whole remainder of the first honest run: a football title's
@@ -853,8 +851,8 @@ pub fn seeded_lane_reads(shader: &Shader) -> (Vec<LaneReads>, Vec<LaneReads>) {
     (pa, sa)
 }
 
-/// >>> A PLAUSIBLE VALUE FOR A LANE THE PROGRAM READS AS AN INTEGER: SMALL, POSITIVE, AND NOT
-/// >>> THE SAME ONE EVERYWHERE.
+/// A PLAUSIBLE VALUE FOR A LANE THE PROGRAM READS AS AN INTEGER: SMALL, POSITIVE, AND NOT
+/// THE SAME ONE EVERYWHERE.
 ///
 /// The three things such a lane turns out to be are an element INDEX, a row STRIDE and a loop
 /// TRIP COUNT, and one range suits all three. `1..=15`:
@@ -892,10 +890,10 @@ pub fn plausible_small_float(seed: u32, attempt: u32, lane: u32) -> u32 {
 /// number nobody checked.
 pub const PLAUSIBLE_ATTEMPTS: u32 = 8;
 
-/// >>> THE WIDENED BAND: the same eight draws again, but also offering a SMALL WHOLE FLOAT to
-/// >>> the lanes a narrow draw refuses - the ones read BOTH as an integer and as a float.
+/// THE WIDENED BAND: the same eight draws again, but also offering a SMALL WHOLE FLOAT to
+/// the lanes a narrow draw refuses - the ones read BOTH as an integer and as a float.
 ///
-/// >>> AND A SMALL WHOLE FLOAT IS THE ONLY THING IT MAY OFFER THEM. A second arm handing those
+/// AND A SMALL WHOLE FLOAT IS THE ONLY THING IT MAY OFFER THEM. A second arm handing those
 /// lanes a small integer's BIT PATTERN was built, run over the whole corpus, and REFUTED - by
 /// the instruction-level trace rather than by argument, which is the only reason it was caught:
 ///
@@ -914,13 +912,13 @@ pub const PLAUSIBLE_ATTEMPTS: u32 = 8;
 /// `1.0..=15.0` is NORMAL on both sides, so no flush can reach it, and an integer reader that
 /// truncates still gets its index. It is the only value that is both.
 ///
-/// >>> THESE ARE NOT TRIED ON EVERY PROGRAM. [`best_plausible_inputs`] reaches this band only
+/// THESE ARE NOT TRIED ON EVERY PROGRAM. [`best_plausible_inputs`] reaches this band only
 /// for a program the narrow band left covering NOTHING - see [`PlausibleScore::covers_nothing`].
 pub const PLAUSIBLE_ATTEMPTS_WIDENED: u32 = PLAUSIBLE_ATTEMPTS * 2;
 
-/// >>> THE INPUT OVERRIDES FOR ONE PROGRAM at draw `attempt`: the lanes whose seeded float is
-/// >>> replaced by a plausible integer, as `(lane, bits)` over the case's flat `pa` then `sa`
-/// >>> numbering.
+/// THE INPUT OVERRIDES FOR ONE PROGRAM at draw `attempt`: the lanes whose seeded float is
+/// replaced by a plausible integer, as `(lane, bits)` over the case's flat `pa` then `sa`
+/// numbering.
 ///
 /// The seed itself is unchanged - it is still the program's own content hash, and every lane the
 /// program does not read as an integer still holds exactly what `lane_value` gave it. What
@@ -928,10 +926,10 @@ pub const PLAUSIBLE_ATTEMPTS_WIDENED: u32 = PLAUSIBLE_ATTEMPTS * 2;
 /// `0xC0800000`, i.e. 3,229,614,080, and starts holding a number a draw could plausibly have put
 /// there.
 ///
-/// >>> ATTEMPT 0 IS EMPTY, AND THAT IS WHAT MAKES THE SEARCH SAFE. It is exactly the behaviour
-/// >>> before any of this existed, so [`best_plausible_inputs`] can only ever return something
-/// >>> that BEAT it on a measured objective. A lever that cannot make a program worse is not a
-/// >>> lever that was lucky; it is one whose floor is the control.
+/// ATTEMPT 0 IS EMPTY, AND THAT IS WHAT MAKES THE SEARCH SAFE. It is exactly the behaviour
+/// before any of this existed, so [`best_plausible_inputs`] can only ever return something
+/// that BEAT it on a measured objective. A lever that cannot make a program worse is not a
+/// lever that was lucky; it is one whose floor is the control.
 ///
 /// It is SPARSE and it travels in the case file. The alternative - a second generator in the
 /// runner that recomputed the analysis - is the thing this crate's case format exists to avoid:
@@ -969,7 +967,7 @@ pub fn plausible_inputs(shader: &Shader, seed: u32, attempt: u32) -> Vec<(usize,
 
 /// What one candidate's run of the REFERENCE came to - the objective the search maximises.
 ///
-/// >>> IT IS THE COVERAGE, NOT A PROXY FOR IT. The three symptoms 21d named are three fields
+/// IT IS THE COVERAGE, NOT A PROXY FOR IT. The three symptoms 21d named are three fields
 /// here, measured by running the reference interpreter on the candidate inputs, so a candidate
 /// is chosen for doing the thing that was wanted rather than for looking like it might.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -986,8 +984,8 @@ pub struct PlausibleScore {
     pub loads_total: u32,
     /// The program left at least one written lane different from what it started with.
     pub wrote_something: bool,
-    /// >>> A WRITTEN LANE HOLDS A DENORMAL, which makes this candidate UNUSABLE rather than
-    /// >>> merely worse - see [`best_plausible_inputs`], which vetoes it outright.
+    /// A WRITTEN LANE HOLDS A DENORMAL, which makes this candidate UNUSABLE rather than
+    /// merely worse - see [`best_plausible_inputs`], which vetoes it outright.
     ///
     /// MEASURED, and it cost a whole run to find: the widened band put small integer bit
     /// patterns into lanes that arithmetic reads, `11` as a float is `1.5e-44`, and the products
@@ -1008,8 +1006,8 @@ impl PlausibleScore {
     /// and no number of landed loads makes up for one the harness has to skip. Then the loads,
     /// then whether anything was written - which is last because a program can write plenty and
     /// still have read nothing real.
-    /// >>> AND A DENORMAL EXPECTATION IS THE LAST TERM, not a veto - which it was for one run,
-    /// >>> and the run that followed is why it is not.
+    /// AND A DENORMAL EXPECTATION IS THE LAST TERM, not a veto - which it was for one run,
+    /// and the run that followed is why it is not.
     ///
     /// A subnormal expectation is a lane the GPU is free to answer with zero, so it checks
     /// nothing: WGSL permits flushing subnormals and the runner's grader now says so out loud
@@ -1024,7 +1022,7 @@ impl PlausibleScore {
             > (other.terminated, other.loads_inside, other.wrote_something, !other.writes_a_denormal)
     }
 
-    /// >>> THIS PROGRAM IS CHECKING NOTHING ABOUT GUEST MEMORY, so it has nothing to lose.
+    /// THIS PROGRAM IS CHECKING NOTHING ABOUT GUEST MEMORY, so it has nothing to lose.
     ///
     /// Exactly the two symptoms that survived the narrow roles, and nothing else: it did not
     /// terminate (the harness skips it entirely), or it issued loads and EVERY one of them read
@@ -1041,8 +1039,8 @@ impl PlausibleScore {
 
 }
 
-/// >>> CHOOSE ONE PROGRAM'S INPUTS BY MEASURING WHAT THEY DO, not by trusting the rule that
-/// >>> proposed them.
+/// CHOOSE ONE PROGRAM'S INPUTS BY MEASURING WHAT THEY DO, not by trusting the rule that
+/// proposed them.
 ///
 /// MEASURED, and this is why it is a search rather than a single draw. Giving every integer-only
 /// lane one independent small value moved the all-loads-missed population from 88 to 65 and the
@@ -1054,8 +1052,8 @@ impl PlausibleScore {
 /// caller owns that because it owns the textures, the windows and the memory words; this owns
 /// only the candidates and the comparison.
 ///
-/// >>> AND THE NARROW BAND IS TRIED FIRST, ALWAYS. Only a program the eight narrow draws left
-/// >>> covering nothing - see [`PlausibleScore::covers_nothing`] - reaches the widened draws,
+/// AND THE NARROW BAND IS TRIED FIRST, ALWAYS. Only a program the eight narrow draws left
+/// covering nothing - see [`PlausibleScore::covers_nothing`] - reaches the widened draws,
 /// which are the only ones allowed to hand a value to a lane something reads as a FLOAT. That
 /// ordering is what makes the widening safe rather than lucky: a program with coverage to lose
 /// is never offered the trade, and one with none has a floor of exactly what it has today.
@@ -1078,7 +1076,7 @@ pub fn best_plausible_inputs(
     {
         return (best, best_score);
     }
-    // >>> THE CONTROL IS NEVER VETOED, only the candidates. Candidate 0 is what the program had
+    // THE CONTROL IS NEVER VETOED, only the candidates. Candidate 0 is what the program had
     // before any of this existed; refusing it would move the floor this whole search stands on,
     // and a program whose own seed happens to produce a denormal is a fact about that program
     // rather than a choice this made.

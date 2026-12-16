@@ -221,7 +221,7 @@ fn read_channel(st: &State, op: &Operand, c: usize, prec: Prec) -> Val {
 /// [`f32_to_f16_bits`], but SATURATING: a finite value too large for binary16 becomes the
 /// largest finite binary16 of the same sign rather than an infinity.
 ///
-/// >>> THIS IS WHAT A STORE INTO AN F16 HALF ACTUALLY DOES, and modelling it as an overflow to
+/// THIS IS WHAT A STORE INTO AN F16 HALF ACTUALLY DOES, and modelling it as an overflow to
 /// infinity is not a harmless approximation - an infinity propagates, and the next subtraction
 /// turns it into a NaN, so ONE overflowed store poisons everything downstream of it. The
 /// corpus-wide execution differential saw exactly that: 200 diverging lanes where the reference
@@ -457,8 +457,8 @@ fn step(
         }
         return true;
     }
-    // >>> A LOAD-IMMEDIATE IS A WHOLE-WORD WRITE OF A KNOWN CONSTANT, and leaving it
-    // >>> unmodelled threw that constant away.
+    // A LOAD-IMMEDIATE IS A WHOLE-WORD WRITE OF A KNOWN CONSTANT, and leaving it
+    // unmodelled threw that constant away.
     //
     // `Op::Limm` is the one 0xF8 member with a destination, and the emitter stores it with
     // `store_raw(dest, 0, ..)` - ONE raw 32-bit lane, no swizzle and no precision view, exactly
@@ -474,8 +474,8 @@ fn step(
         st.set_word(dest.bank, dest.index as usize, Word::from_bits(value));
         return true;
     }
-    // >>> THE INTEGER BITWISE OP IS A WHOLE-WORD OP, and modelling it is what lets this fold
-    // >>> see through the emitter's own register MOVES.
+    // THE INTEGER BITWISE OP IS A WHOLE-WORD OP, and modelling it is what lets this fold
+    // see through the emitter's own register MOVES.
     //
     // MEASURED, by the census that went looking for the instructions that stop this fold:
     // `Bitwise { kind: Or, imm: Some(0), lane_bits: 32 }` appears in EVERY eligible program in
@@ -674,7 +674,7 @@ pub fn fragment_colour_terms(bytes: &[u8], u: &DrawUniforms) -> Option<([Val; 4]
     fragment_colour_terms_traced(bytes, u, &mut None)
 }
 
-/// >>> EVERYTHING ABOUT A FOLD THAT DEPENDS ON THE BLOB AND NOT ON THE DRAW, prepared once.
+/// EVERYTHING ABOUT A FOLD THAT DEPENDS ON THE BLOB AND NOT ON THE DRAW, prepared once.
 ///
 /// # Why this type exists
 /// The fold is asked PER DRAW, because a generic-blend pair is a no-op in one draw and a
@@ -725,7 +725,7 @@ impl FoldProgram {
             rc.program.sampler_is_cube(o as u32)
         });
         let literals = crate::link::secondary_attr_init(&rc.shader, &rc.program).ok()?;
-        // >>> THE WINDOWS COME FROM `resolve_mem_windows`, NOT FROM THE BINDING PLAN.
+        // THE WINDOWS COME FROM `resolve_mem_windows`, NOT FROM THE BINDING PLAN.
         // `plan_bindings` is built from the SHADER alone and says so: it cannot resolve a window
         // without the program's containers and parameter table, so it carries an EMPTY list that
         // the link fills in later. Reading the plan's list here left the pointer register
@@ -808,7 +808,7 @@ pub fn fragment_colour_terms_prepared(
 /// or is not linear in it can never write the destination back unchanged, so a draw of it is
 /// never worth folding.
 pub fn fragment_can_be_identity(bytes: &[u8]) -> bool {
-    // >>> ONE definition of the question. This used to repeat `prepare`'s first three steps,
+    // ONE definition of the question. This used to repeat `prepare`'s first three steps,
     // and a caller that asked both paid the decode twice; worse, the two could drift.
     FoldProgram::prepare(bytes).is_some()
 }

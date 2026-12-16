@@ -92,7 +92,7 @@ pub(super) fn voice_unlock_params(ctx: &mut GuestCtx, st: &mut VitaState) {
 pub(super) fn voice_play(ctx: &mut GuestCtx, st: &mut VitaState) {
     let voice = ctx.arg(0);
     let silent_before = super::at9::voices_no_source();
-    // >>> A VOICE OF A BUSS RACK IS A BUSS BEFORE ANYTHING IS ROUTED INTO IT. A title plays its
+    // A VOICE OF A BUSS RACK IS A BUSS BEFORE ANYTHING IS ROUTED INTO IT. A title plays its
     // mixer and master busses while it builds the graph, so judging by routing alone reported
     // all four of one title's busses as silent plays every boot.
     let a = &st.audio_state;
@@ -128,7 +128,7 @@ pub(super) fn trace_voice_call(st: &mut VitaState, nid: u32, args: [u32; 4]) {
 /// How many of a voice's most recent `sceNgsVoice*` calls are kept for the reports.
 const VOICE_CALL_HISTORY: usize = 64;
 
-/// >>> A VOICE WHOSE DECODE FAILED, EXPLAINED BY WHAT THE TITLE LAST DID TO IT. At DEBUG on
+/// A VOICE WHOSE DECODE FAILED, EXPLAINED BY WHAT THE TITLE LAST DID TO IT. At DEBUG on
 /// `vitars::ngs` (which also keeps the call history running past the silent-play reports):
 /// the failure line in `vita::at9` names the buffer and the bytes; this names the handle and
 /// the lock/unlock/state polls that should have refilled it.
@@ -167,7 +167,7 @@ pub(super) fn report_failed_voices(st: &mut VitaState) {
     }
 }
 
-/// >>> A PLAY ON A VOICE WITH NO SOURCE, EXPLAINED BY EVERYTHING THE TITLE DID TO THAT VOICE.
+/// A PLAY ON A VOICE WITH NO SOURCE, EXPLAINED BY EVERYTHING THE TITLE DID TO THAT VOICE.
 ///
 /// The panel's `ngs silent voices` count says HOW MANY plays decode nothing; it cannot say why,
 /// and a title's audio path is a sequence of calls on the handle - lock/write/unlock, a params
@@ -219,7 +219,7 @@ fn report_silent_play(st: &mut VitaState, voice: u32) {
 /// pretending otherwise would put state in the mixer that no sample ever passes through.
 pub(super) fn voice_init(ctx: &mut GuestCtx, st: &mut VitaState) {
     let voice = ctx.arg(0);
-    // >>> IS A PRESET HOW THE SILENT VOICES GET THEIR SOURCE?
+    // IS A PRESET HOW THE SILENT VOICES GET THEIR SOURCE?
     //
     // A race plays 11 voices (77 on a device) that never locked module-0 params through
     // EITHER of the two paths that carry them, so they decode nothing and are silent. A
@@ -229,7 +229,7 @@ pub(super) fn voice_init(ctx: &mut GuestCtx, st: &mut VitaState) {
     // the next session should not re-walk it.
     super::at9::note_voice_init(ctx.arg(1) != 0);
     st.audio_state.at9.stop(voice);
-    // >>> FLAG BIT 0 RESETS THE VOICE'S ROUTING: its output patches are gone. EVIDENCE, off a
+    // FLAG BIT 0 RESETS THE VOICE'S ROUTING: its output patches are gone. EVIDENCE, off a
     // volleyball title: before each re-use of a voice it calls this with flags 1 and then
     // `sceNgsPatchCreateRouting` again to the SAME destination, never removing the old patch -
     // ~41 creates per source in one run. Kept, those patches summed: every voice heard dozens
@@ -279,11 +279,11 @@ const NGS_VOICE_STATE_PAUSED: u32 = 0x20;
 /// voice. That second caller is a streaming engine, and it was why one title never played
 /// a sound: every stream it started was dead one call later.
 ///
-/// >>> THIS USED TO REPORT AVAILABLE UNCONDITIONALLY, ON THE ARGUMENT THAT NO SYNTHESIS
-/// >>> RUNS HERE. Synthesis does run here - the bank decodes and mixes every playing
-/// >>> voice - and a state that contradicts the mixer is what a title acts on.
+/// THIS USED TO REPORT AVAILABLE UNCONDITIONALLY, ON THE ARGUMENT THAT NO SYNTHESIS
+/// RUNS HERE. Synthesis does run here - the bank decodes and mixes every playing
+/// voice - and a state that contradicts the mixer is what a title acts on.
 ///
-/// >>> WORD 5 IS THE UPDATE COUNT, AND A STREAMING ENGINE GATES ITS PLAY CURSOR ON IT.
+/// WORD 5 IS THE UPDATE COUNT, AND A STREAMING ENGINE GATES ITS PLAY CURSOR ON IT.
 /// `SceNgsVoiceInfo` is `{ uVoiceState, uNumModules, uNumInputs, uNumOutputs,
 /// uNumPatchesPerOutput, uUpdateCallsActive }`: the last word counts the
 /// `sceNgsSystemUpdate` calls that have processed the voice since its key-on. A streamer
@@ -469,7 +469,7 @@ pub(super) fn voice_stop(ctx: &mut GuestCtx, st: &mut VitaState) {
 
 /// SceInt32 sceNgsVoicePause(SceNgsHVoice voice) / sceNgsVoiceResume(SceNgsHVoice voice)
 ///
-/// >>> A PAUSE IS NOT A STOP. Both used to be wrong in the same direction: pause STOPPED the
+/// A PAUSE IS NOT A STOP. Both used to be wrong in the same direction: pause STOPPED the
 /// voice and resume was a constant `return 0`, so any sound paused mid-play (a game's pause
 /// menu, a streaming engine parking a channel) never came back. A paused voice keeps its
 /// source and position and is skipped by the mixer; resume carries on from there. A streaming
@@ -586,7 +586,7 @@ pub(super) fn rack_init(
     if handle.addr() != 0 {
         ctx.write_u32(handle.addr(), rack);
     }
-    // >>> WHAT THIS RACK IS MADE OF, reported once per rack.
+    // WHAT THIS RACK IS MADE OF, reported once per rack.
     //
     // The description was ignored entirely, so nothing in a run said whether a title's mix
     // passes through a MASTER or COMPRESSOR buss - and an unexplained attenuation the device
@@ -660,8 +660,8 @@ pub(super) fn rack_init(
 
 /// SceInt32 sceNgsRackGetVoiceHandle(SceNgsHRack rack, SceUInt32 index, SceNgsHVoice *handle)
 ///
-/// >>> THE SAME (RACK, INDEX) IS THE SAME VOICE. THIS IS A LOOKUP, NOT AN ALLOCATION, AND
-/// >>> GETTING THAT WRONG IS WHAT MADE ONE TITLE'S RACE 44% AUDIO.
+/// THE SAME (RACK, INDEX) IS THE SAME VOICE. THIS IS A LOOKUP, NOT AN ALLOCATION, AND
+/// GETTING THAT WRONG IS WHAT MADE ONE TITLE'S RACE 44% AUDIO.
 ///
 /// A rack is a fixed array of voices; this hands back the handle of one of them, and a
 /// title asks for it whenever it wants to play something. The first version allocated a
@@ -681,7 +681,7 @@ pub(super) fn rack_init(
 /// its thread was really measuring.
 /// SceInt32 sceNgsRackRelease(SceNgsHRack rack, SceNgsRackReleaseCallbackFunc callback)
 ///
-/// >>> A RELEASED RACK'S VOICES STOP. This was a stub returning 0, so every voice of a
+/// A RELEASED RACK'S VOICES STOP. This was a stub returning 0, so every voice of a
 /// released rack kept playing whatever its params last pointed at - and a title releases a
 /// rack precisely so it can free the memory those params point INTO. MEASURED on a football
 /// title: its menu music voice played on after the match load released its rack and freed
@@ -760,7 +760,7 @@ pub(super) fn rack_get_voice_handle(
 /// has been seen to read - and returning zero for THAT is a streaming title that never
 /// streams.
 ///
-/// >>> THE EVIDENCE, off the calling code (one title's audio middleware, `lr=0x816e458b`).
+/// THE EVIDENCE, off the calling code (one title's audio middleware, `lr=0x816e458b`).
 /// It calls this with `moduleId = 0` (the player) and `dataSize = 0x18`, tests the return
 /// code, and then reads the state buffer EXACTLY ONCE, at offset 0:
 ///
@@ -837,8 +837,8 @@ fn params_interface_size(param_id: u32) -> u32 {
 /// Return a stable, writable params buffer as `{ data, size }` so the title's
 /// per-frame lock/edit/unlock cycle reuses one block instead of leaking each frame.
 ///
-/// >>> THE BUFFER COMES BACK CARRYING ITS `SceNgsParamsDescriptor` HEADER
-/// >>> (`{ uId, uSize }`), AND THAT IS WHAT MAKES A TITLE'S MUSIC AUDIBLE.
+/// THE BUFFER COMES BACK CARRYING ITS `SceNgsParamsDescriptor` HEADER
+/// (`{ uId, uSize }`), AND THAT IS WHAT MAKES A TITLE'S MUSIC AUDIBLE.
 ///
 /// Lock does not hand out blank memory on the device: it hands back the voice's
 /// CURRENT parameters, which already begin with the descriptor naming which params
@@ -897,7 +897,7 @@ fn voice_params_state(
             // `uSize` is the size of the PARAMS INTERFACE being locked, not of the
             // block we happen to allocate for it.
             //
-            // >>> WRITING THE BLOCK SIZE HERE BROKE EVERY VOICE THAT ARRIVES THIS WAY.
+            // WRITING THE BLOCK SIZE HERE BROKE EVERY VOICE THAT ARRIVES THIS WAY.
             // The readers check `uSize` to confirm they are looking at the struct they
             // were REd from, which is exactly the check that keeps a wrong layout from
             // being applied to audio - so a descriptor claiming 256 was refused by name,
@@ -1011,7 +1011,7 @@ pub(super) fn patch_create_routing(
 
 /// SceInt32 sceNgsPatchRemoveRouting(SceNgsHPatch patch)
 ///
-/// >>> THE PATCH STOPS CARRYING ANYTHING. This was an inlined `ret 0` stub, which was harmless
+/// THE PATCH STOPS CARRYING ANYTHING. This was an inlined `ret 0` stub, which was harmless
 /// only while each voice kept one route that the next `sceNgsPatchCreateRouting` overwrote.
 /// With every patch kept (a voice can feed several busses), a title that tears its graph down
 /// and builds it again - one does, at each scene load - would leave the old patches summing
@@ -1035,7 +1035,7 @@ pub(super) fn patch_remove_routing(_ctx: &mut GuestCtx, st: &mut VitaState, patc
 /// does not narrow the search). `ngs_patch_voice` records `(patch, source voice)` for every
 /// routing the title created, in creation order.
 ///
-/// >>> FOUR ARGUMENTS, AND "NO PATCH" IS AN ERROR. EVIDENCE, off a football title's mixer
+/// FOUR ARGUMENTS, AND "NO PATCH" IS AN ERROR. EVIDENCE, off a football title's mixer
 /// set-up: it calls this as `(voice, 0, 0, sp)` and reads the handle back from `[sp]`, then
 /// `cmp r0, #0; beq` - on 0 it hands that handle to `sceNgsPatchGetInfo` and
 /// `sceNgsVoicePatchSetVolumesMatrix`, on anything else it builds a setup struct and creates
@@ -1084,7 +1084,7 @@ const SCE_NGS_ERROR_INVALID_PARAM: i32 = 0x804A_0002u32 as i32;
 /// `SceNgsPatchInfo` is `{ SceInt32 nOutputChannels; SceInt32 nInputChannels; }` - the
 /// SOURCE voice's channels and the DESTINATION voice's, each its rack's channels per voice.
 ///
-/// >>> A TITLE SIZES ITS VOLUME MATRIX FROM THIS, AND THE STUB HANDED IT STACK GARBAGE.
+/// A TITLE SIZES ITS VOLUME MATRIX FROM THIS, AND THE STUB HANDED IT STACK GARBAGE.
 /// EVIDENCE, off one title's mix code: it calls this with an 8-byte struct on its stack and
 /// the 2x2 matrix immediately after it, then writes ONLY the cells the two counts cover -
 /// `(1,1)` m00; `(1,2)` m00 and m01; `(2,1)` m00 and m10; `(2,2)` m00, m11 and zeros across -
@@ -1124,7 +1124,7 @@ pub(super) fn patch_get_info(ctx: &mut GuestCtx, st: &mut VitaState, patch: u32,
 /// SceUInt32 configData, SceNgsAT9SkipBufferInfo *info) - which bytes of an ATRAC9 stream
 /// hold a run of samples, and how many samples to drop off each end.
 ///
-/// >>> A TITLE READS ITS STREAM AT THE OFFSET THIS WRITES, AND THE STUB HANDED IT STACK.
+/// A TITLE READS ITS STREAM AT THE OFFSET THIS WRITES, AND THE STUB HANDED IT STACK.
 /// EVIDENCE, off one title's streaming reader: it calls this with the struct on its stack,
 /// then copies `numBytes` bytes from `buffer + startByte` into the voice's buffers and stores
 /// the two skips as one word in the player params. Stubbed to `ret(0)`, `startByte` was
@@ -1214,7 +1214,7 @@ fn patch_channels(st: &VitaState, patch: u32) -> Option<(u32, u32)> {
 /// SceInt32 sceNgsVoicePatchSetVolume(SceNgsHPatch patch, SceInt32 outputChannel,
 ///                                    SceInt32 inputChannel, SceFloat32 volume)
 ///
-/// >>> WITHOUT THIS EVERY VOICE MIXES AT FULL SCALE, WHICH CLIPS.
+/// WITHOUT THIS EVERY VOICE MIXES AT FULL SCALE, WHICH CLIPS.
 ///
 /// The routing volume is how NGS actually balances a mix: a title sets many voices
 /// playing and turns most of them well down. Stubbed to `ret(0)`, one title's front end
@@ -1303,7 +1303,7 @@ pub(super) fn voice_patch_set_volumes_matrix(
         // `m[source][destination]`, copied whole. See `At9Voice::patch`.
         let cell = |i: u32| f32::from_bits(ctx.read_u32(matrix.addr() + i * 4));
         let mut m = [[cell(0), cell(1)], [cell(2), cell(3)]];
-        // >>> ONLY THE CELLS THE PATCH HAS. A source with one output channel has one ROW and a
+        // ONLY THE CELLS THE PATCH HAS. A source with one output channel has one ROW and a
         // destination with one input channel one COLUMN; a title fills exactly those (it sizes
         // the matrix with `sceNgsPatchGetInfo`) and leaves the rest as whatever its stack held -
         // a NaN or a huge word read as a float, which refused the whole matrix or became the
@@ -1387,8 +1387,8 @@ pub(super) fn voice_set_params_block(
             let module = ctx.read_u32(base);
             let entry = base + NGS_MODULE_PARAM_HEADER_BYTES;
             let entry_bytes = ctx.read_u32(entry + NGS_PARAMS_DESC_SIZE_OFF);
-            // >>> THE ENTRY BECOMES THE VOICE'S CURRENT PARAMETERS - the same state a later
-            // >>> `sceNgsVoiceLockParams` hands back - and is applied FROM there.
+            // THE ENTRY BECOMES THE VOICE'S CURRENT PARAMETERS - the same state a later
+            // `sceNgsVoiceLockParams` hands back - and is applied FROM there.
             //
             // A title sets a voice up whole through a block and then changes single fields
             // through lock/unlock, writing only those fields (it never re-writes the rest:

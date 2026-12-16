@@ -145,7 +145,7 @@ impl Default for Settings {
 /// player should be shown. A product run names no filter; a person debugging one names it
 /// themselves.
 pub fn base_knobs() -> BTreeMap<String, String> {
-    // >>> NOTHING DIAGNOSTIC IS ARMED HERE, AND ONE MEASUREMENT IS WHY.
+    // NOTHING DIAGNOSTIC IS ARMED HERE, AND ONE MEASUREMENT IS WHY.
     //
     // `VITARS_PREPARE_SPLIT=1` and `VITARS_AMBIENT_PROBE=all` were both put in this list to
     // make the next device dump answer two open questions. Neither writes anything, neither

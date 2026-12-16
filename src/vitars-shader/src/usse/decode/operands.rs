@@ -195,9 +195,9 @@ pub(super) fn exotic_source(opt_sel: u8, op_field: u32, swizzle: [u8; 4], abs: b
         o.neg = neg;
         return Some(o);
     }
-    // >>> THE TWO INDEXED ROWS (selectors 0 and 3) ARE THE ROWS [`ext_source_r6`] ALREADY
-    // >>> RESOLVES, and refusing them here was a statement about this function rather than
-    // >>> about the encoding.
+    // THE TWO INDEXED ROWS (selectors 0 and 3) ARE THE ROWS [`ext_source_r6`] ALREADY
+    // RESOLVES, and refusing them here was a statement about this function rather than
+    // about the encoding.
     //
     // The field is the same SIX-bit R6 field the register rows use, so the indexed number is
     // the doubled one - see [`ext_source_r6`] for why that is the same reading twice rather
@@ -288,7 +288,7 @@ pub(super) fn ext_source(bank_sel: u8, field_val: u32, seven_bit_number: bool) -
 /// constant is never double-register scaled - so those rows pass the field through untouched,
 /// which is what [`ext_source`] already does for them.
 ///
-/// >>> AND THE INDEX REGISTER IS DOUBLED WITH IT. The whole indirect address of a six-bit
+/// AND THE INDEX REGISTER IS DOUBLED WITH IT. The whole indirect address of a six-bit
 /// operand is in register-PAIR units, so the operand is marked [`crate::ir::INDEXED_PAIRS`] and
 /// reads `bank[2 * idx + offset]` - see [`crate::ir::indexed_index_scale`] for the closures.
 /// The paragraph above is about the OFFSET, which the two widths do share (14 either way); it

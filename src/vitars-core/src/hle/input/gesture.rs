@@ -41,9 +41,7 @@ fn report_once(key: &'static str, msg: &str) {
     }
 }
 
-// ---------------------------------------------------------------------------------------
 // Error codes, gesture types, touch states - the library's own numbers.
-// ---------------------------------------------------------------------------------------
 
 /// The library's error facility is `0x8089xxxx` (public SCE error-code table, corroborated
 /// independently). An earlier reading used `0x80280001`, a guess from the generic module
@@ -71,11 +69,9 @@ const STATE_BEGIN: i32 = 1;
 const STATE_ACTIVE: i32 = 2;
 const STATE_END: i32 = 3;
 
-// ---------------------------------------------------------------------------------------
 // NOT ESTABLISHED: the recognizer model's numbers. Every one of these is the fact sheet's
 // recommended model, NOT a measured or published value; each is reported once at runtime
 // (see the `note_*` calls) the first time it decides an event.
-// ---------------------------------------------------------------------------------------
 
 /// **NOT ESTABLISHED.** The numeric value of `SCE_SYSTEM_GESTURE_TOUCH_STATE_CANCELLED`.
 /// The NAME is real (titles compare against it, after END in their switch order) but no
@@ -175,9 +171,7 @@ fn note_model(key: &'static str, what: &str) {
     );
 }
 
-// ---------------------------------------------------------------------------------------
 // The primitive layer.
-// ---------------------------------------------------------------------------------------
 
 /// Layout of `SceTouchData` as [`super::touch`] writes it and the title hands it over:
 /// `timeStamp` u64 at 0, `reportNum` u32 at 12, then `report[8]` of 16 bytes from 16, each
@@ -641,9 +635,7 @@ fn get_primitive_touch_event_by_primitive_id_impl(
     }
 }
 
-// ---------------------------------------------------------------------------------------
 // Recognizers: state in the caller's block.
-// ---------------------------------------------------------------------------------------
 
 /// `sizeof(SceSystemGestureTouchRecognizer)`: `uint64 reserved[307]`. A retail title lays its
 /// recognizers out at `+1312, +3768, +6224, ...` - a stride of exactly this.
@@ -715,7 +707,7 @@ impl Rect {
         }
     }
 
-    /// >>> A NULL RECTANGLE IS "THE WHOLE PANEL", NOT "NOWHERE". A retail title passes 0 for
+    /// A NULL RECTANGLE IS "THE WHOLE PANEL", NOT "NOWHERE". A retail title passes 0 for
     /// every one of its ten recognizers, and a title comment elsewhere calls the
     /// NULL-rectangle recognizer the one that "covers the whole front pad". The extent comes
     /// from `touch` so the two cannot drift.
@@ -1292,7 +1284,7 @@ fn create_touch_recognizer_impl(
     if recognizer.is_null() {
         return SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT;
     }
-    // >>> ROTATION (16) IS A GESTURE THIS CONSOLE'S LIBRARY CREATES. It was refused here on an
+    // ROTATION (16) IS A GESTURE THIS CONSOLE'S LIBRARY CREATES. It was refused here on an
     // inference that only the later console family has it, and a retail title disproves that:
     // it creates a rotation recognizer per panel next to its tap/drag/hold/pinch ones and polls
     // it every frame without checking the create's result. Refused, the block stayed

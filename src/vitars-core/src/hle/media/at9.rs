@@ -163,9 +163,9 @@ const PCM_PARAMS_SIZE: u32 = 84;
 const OFF_PCM_RATE: u32 = 0x38;
 /// The per-voice LEVEL, immediately after the playback rate.
 ///
-/// >>> WITHOUT IT THE MIX SUMS EVERY VOICE AT UNITY AND CLIPS. One title's front end
-/// > > > clamped 14.7% of its nonzero samples - gross distortion that reads as a broken
-/// > > > decoder.
+/// WITHOUT IT THE MIX SUMS EVERY VOICE AT UNITY AND CLIPS. One title's front end
+/// clamped 14.7% of its nonzero samples - gross distortion that reads as a broken
+/// decoder.
 ///
 /// EVIDENCE that it is a level and not the `fPlaybackScalar` that would sit in the same
 /// place, from 2,569 voices in one run: the value is NEVER 1.0. It is 0.500, 0.610,
@@ -202,9 +202,9 @@ const OFF_PCM_FORMAT: u32 = 0x4f;
 /// The params of the BUSS module - the mix stage every source routes through - whose
 /// first float is the master level.
 ///
-/// >>> THIS IS THE STAGE THAT KEEPS THE MIX OFF THE CLAMP. Sources sum to as much as
-/// > > > **2.733x full scale** in one measured front end, so without it 4.1% of nonzero
-/// > > > samples clamp and the mix distorts.
+/// THIS IS THE STAGE THAT KEEPS THE MIX OFF THE CLAMP. Sources sum to as much as
+/// **2.733x full scale** in one measured front end, so without it 4.1% of nonzero
+/// samples clamp and the mix distorts.
 ///
 /// EVIDENCE, four independent strands rather than a guess - the last guess in this file
 /// decoded to noise:
@@ -320,14 +320,14 @@ pub(crate) struct At9Voice {
     /// Whether [`At9Voice::take_level`] ever ran for this voice, as opposed to the level
     /// being the 1.0 this struct starts at.
     ///
-    /// >>> A DEFAULT AND A MEASUREMENT LOOK IDENTICAL ONCE THEY ARE BOTH `1.0`, and that
-    /// > > > distinction is the open question about this mixer. The race sums to ~4.9x full scale
-    /// > > > and clips half its grains; the output port is not the cause (its mean over the grains
-    /// > > > is 0.995) and no voice is unrouted (0.0 a grain), so the attenuation that is missing
-    /// > > > is a LEVEL somewhere in the graph. A buss voice whose params arrived through a module
-    /// > > > this engine does not parse keeps `level = 1.0` and contributes a silent no-op to
-    /// > > > `buss_gain` - indistinguishable, in the mix, from a buss the title really did leave at
-    /// > > > unity. This flag is what tells those two apart.
+    /// A DEFAULT AND A MEASUREMENT LOOK IDENTICAL ONCE THEY ARE BOTH `1.0`, and that
+    /// distinction is the open question about this mixer. The race sums to ~4.9x full scale
+    /// and clips half its grains; the output port is not the cause (its mean over the grains
+    /// is 0.995) and no voice is unrouted (0.0 a grain), so the attenuation that is missing
+    /// is a LEVEL somewhere in the graph. A buss voice whose params arrived through a module
+    /// this engine does not parse keeps `level = 1.0` and contributes a silent no-op to
+    /// `buss_gain` - indistinguishable, in the mix, from a buss the title really did leave at
+    /// unity. This flag is what tells those two apart.
     level_set: bool,
     /// PS-ADPCM only: the two-sample predictor history PER CHANNEL, carried across
     /// blocks (and therefore across grains - resetting it per grain would put a
@@ -449,11 +449,11 @@ impl At9Voice {
     /// Read the AT9 player params a title just wrote and store the source. Returns
     /// false if the buffer is not a recognizable AT9 player params block.
     ///
-    /// >>> EVERY REFUSAL HERE IS A VOICE THAT WILL NEVER BE AUDIBLE, so each one names
-    /// > > > itself through [`refuse`] rather than returning a bare `false`. A silently
-    /// > > > rejected source is indistinguishable from a title that chose not to play a
-    /// > > > sound, and that is exactly how a whole stack - decoder, mixer, ring, worklet -
-    /// > > > sat correct and untested behind a stream of digital silence.
+    /// EVERY REFUSAL HERE IS A VOICE THAT WILL NEVER BE AUDIBLE, so each one names
+    /// itself through [`refuse`] rather than returning a bare `false`. A silently
+    /// rejected source is indistinguishable from a title that chose not to play a
+    /// sound, and that is exactly how a whole stack - decoder, mixer, ring, worklet -
+    /// sat correct and untested behind a stream of digital silence.
     fn load_params(&mut self, ctx: &GuestCtx, params_addr: u32) -> bool {
         let id = ctx.read_u32(params_addr);
         if id == PCM_PARAMS_ID {
@@ -564,12 +564,12 @@ impl At9Voice {
 
     /// Take a freshly written buffer chain.
     ///
-    /// >>> A WRITE WHILE THE VOICE IS PLAYING IS A REFILL, NOT A RESTART. A streaming title
-    /// > > > answers each buffer callback by locking the params, rewriting the slot it was told
-    /// > > > about, and unlocking - with the player two slots further on. Resetting the read
-    /// > > > position on every unlock would restart the sound at every superframe. So the chain
-    /// > > > is replaced but the cursor (`cur`, `consumed`, `laps`) is kept, and only the CURRENT
-    /// > > > slot's copy is refreshed from the new descriptors.
+    /// A WRITE WHILE THE VOICE IS PLAYING IS A REFILL, NOT A RESTART. A streaming title
+    /// answers each buffer callback by locking the params, rewriting the slot it was told
+    /// about, and unlocking - with the player two slots further on. Resetting the read
+    /// position on every unlock would restart the sound at every superframe. So the chain
+    /// is replaced but the cursor (`cur`, `consumed`, `laps`) is kept, and only the CURRENT
+    /// slot's copy is refreshed from the new descriptors.
     fn set_chain(&mut self, bufs: [BufDesc; PLAYER_BUFFERS]) {
         self.bufs = bufs;
         if !self.playing {
@@ -616,14 +616,14 @@ impl At9Voice {
         // every lap, which would drift audibly over a long ambience bed.
         self.resample_pos -= self.resample_pos.floor();
         self.consumed = 0;
-        // >>> AN EMPTY BUFFER IS NOT REPLAYED, WHATEVER ITS LOOP COUNT SAYS.
+        // AN EMPTY BUFFER IS NOT REPLAYED, WHATEVER ITS LOOP COUNT SAYS.
         //
         // A slot with no bytes produces nothing, so "play it again" is not a lap - it is a
         // spin, and with `loop_count < 0` (play forever) it is an infinite one inside a host
         // call, which parks the whole worker. The chain's own `next` is the only way out of an
         // empty slot, so take it. A slot that HAS bytes is unaffected, which is every slot
         // this branch was written for.
-        // >>> -1 LOOPS FOREVER, AND A STREAMING RING IS BUILT ON IT. A player's `loop_count`
+        // -1 LOOPS FOREVER, AND A STREAMING RING IS BUILT ON IT. A player's `loop_count`
         // of -1 is the continuous loop; any other count is how many repeats before `next`.
         // FMOD's software mix reaches NGS as ONE 8 KB slot looping at -1 that the title
         // refills behind the play cursor. Reading -1 as "play once" ended that voice after
@@ -690,11 +690,11 @@ impl At9Voice {
     ///
     /// A value outside 0..=1 is not a level; unity stands instead, and it says so rather
     /// than scaling the mix by a number this reading cannot explain.
-    /// >>> COUNTED, NOT WARNED PER VALUE. See [`note_level_out_of_range`].
+    /// COUNTED, NOT WARNED PER VALUE. See [`note_level_out_of_range`].
     fn take_level(&mut self, ctx: &GuestCtx, level_addr: u32) {
         let level = f32::from_bits(ctx.read_u32(level_addr));
-        // >>> A LEVEL OF EXACTLY 0.0 IS A FIELD THE TITLE NEVER WROTE, NOT AN ORDER TO BE
-        // >>> SILENT. `sceNgsVoiceLockParams` hands back the voice's CURRENT parameters and a
+        // A LEVEL OF EXACTLY 0.0 IS A FIELD THE TITLE NEVER WROTE, NOT AN ORDER TO BE
+        // SILENT. `sceNgsVoiceLockParams` hands back the voice's CURRENT parameters and a
         // title writes only the fields it changes, so an untouched field reads as whatever the
         // block was allocated as - zero. The same shape as the `uId` defect that
         // `ngs::voice_lock_params` records, and with the same symptom: correctly-paced digital
@@ -709,7 +709,7 @@ impl At9Voice {
         // of another title whose levels are 0.500, 0.610, 0.664... and never 1.0 - so only the
         // exact zero is reinterpreted, and it is COUNTED for the panel.
         //
-        // >>> STILL OPEN, AND IT IS NOT THIS FIELD: that title's FIGHT saturates - ten seconds
+        // STILL OPEN, AND IT IS NOT THIS FIELD: that title's FIGHT saturates - ten seconds
         // pinned at full scale, which reads more like a source decoded wrong than like a mix
         // that is merely hot. Its per-voice attenuation is genuinely absent (it never calls
         // `sceNgsVoicePatchSetVolume`, and its buss level never arrives either), so the next
@@ -744,7 +744,7 @@ impl At9Voice {
         // Level first: a source-less voice here is a BUSS, and its level is the whole
         // point of its params. See `take_level`.
         self.take_level(ctx, params_addr + OFF_PCM_LEVEL);
-        // >>> THE SOURCE IS THE CHAIN, NOT SLOT 0.
+        // THE SOURCE IS THE CHAIN, NOT SLOT 0.
         //
         // Slot 0 may legitimately be a zero-length LEAD-IN whose only job is to hand over to
         // the slot that has the data - see [`Self::skip_empty_buffers`] for the measured
@@ -777,7 +777,7 @@ impl At9Voice {
         if head_buf.is_none() {
             let data_ptr = ctx.read_u32(params_addr + OFF_BUFFER_PTR);
             let data_bytes = ctx.read_u32(params_addr + OFF_BUFFER_BYTES);
-            // >>> THE WHOLE CHAIN AND THE PARAMS BYTES, NOT JUST SLOT 0.
+            // THE WHOLE CHAIN AND THE PARAMS BYTES, NOT JUST SLOT 0.
             //
             // "no source buffer" names the symptom and nothing else, and the two things it
             // could be need opposite fixes: a title that fills a LATER slot of the four-buffer
@@ -1014,7 +1014,7 @@ impl At9Voice {
         // is the common case and stays sample-exact through the interpolation below.
         let ratio = self.rate as f64 / port_rate as f64;
 
-        // >>> THE EQUAL-RATE FAST PATH, AND IT IS THE ONE THAT ALMOST ALWAYS RUNS.
+        // THE EQUAL-RATE FAST PATH, AND IT IS THE ONE THAT ALMOST ALWAYS RUNS.
         //
         // Every PCM source measured so far is 48 kHz into a 48 kHz port, so the general
         // path below would spend two float multiplies, a compare and a clamp PER SAMPLE
@@ -1162,7 +1162,7 @@ impl At9Voice {
                 self.playing = false;
                 return;
             }
-            // >>> FLATTENING THIS LOOP'S SOURCE WAS TRIED AND IS REFUTED. Do not re-do it.
+            // FLATTENING THIS LOOP'S SOURCE WAS TRIED AND IS REFUTED. Do not re-do it.
             //
             // A V8 worker profile built with `profile-symbols` (so the audio path is not all
             // inlined into `out_output`) puts **2.08% of the whole thread right here** - more
@@ -1243,8 +1243,8 @@ impl At9Voice {
             // A run must cover whole INTERLEAVE GROUPS (one block per channel), or the
             // channel a block belongs to would shift.
             //
-            // >>> AND `.max(1)` BROKE EXACTLY THAT, ON STEREO, WHICH IS WHY A TITLE'S MUSIC
-            // >>> WAS STATIC WHILE ITS SOUND EFFECTS WERE FINE.
+            // AND `.max(1)` BROKE EXACTLY THAT, ON STEREO, WHICH IS WHY A TITLE'S MUSIC
+            // WAS STATIC WHILE ITS SOUND EFFECTS WERE FINE.
             // With no whole group left - a buffer whose block count is not a multiple of the
             // channel count, which is every stereo buffer that ends mid-group and every one
             // that LOOPS - `avail_groups` is 0 and `.max(1)` asked for one group anyway. The
@@ -1353,8 +1353,8 @@ impl At9Voice {
     /// Walk the chain off any EMPTY slot, so the read paths always face a buffer with bytes
     /// in it. Answers whether one was found.
     ///
-    /// >>> A ZERO-LENGTH SLOT 0 IS A LEAD-IN, NOT AN EMPTY SOURCE, AND TREATING IT AS THE
-    /// >>> SECOND MADE ONE TITLE SILENT FROM ITS SPLASH MOVIE ONWARDS.
+    /// A ZERO-LENGTH SLOT 0 IS A LEAD-IN, NOT AN EMPTY SOURCE, AND TREATING IT AS THE
+    /// SECOND MADE ONE TITLE SILENT FROM ITS SPLASH MOVIE ONWARDS.
     /// Its FMOD music voice hands NGS a four-slot chain of
     /// `[0] 0 bytes -> [1] 51,196 bytes (looping) -> [2] 4 bytes -> end`: slot 0 carries the
     /// pointer with a zero length purely to hand over to slot 1, which is the slot the title
@@ -1390,7 +1390,7 @@ impl At9Voice {
                 return;
             }
             let sf_bytes = self.superframe_bytes as usize;
-            // >>> A SUPERFRAME THAT SPANS TWO SLOTS IS READ ACROSS THE BOUNDARY.
+            // A SUPERFRAME THAT SPANS TWO SLOTS IS READ ACROSS THE BOUNDARY.
             //
             // A streamed source is ONE bitstream cut into slots at whatever byte the
             // title's reader stopped at. MEASURED on a baseball title's menu music: every
@@ -1475,8 +1475,8 @@ impl At9Voice {
                         let head: Vec<String> =
                             sf.iter().take(16).map(|b| format!("{b:02x}")).collect();
                         let (cur, data_bytes, config) = (self.cur, self.data_bytes, self.config);
-                        // >>> A SUPERFRAME THAT IS ONE BYTE REPEATED IS THE TITLE'S DATA RUNNING
-                        // >>> OUT, NOT A DECODER FAULT. MEASURED on a football title: its
+                        // A SUPERFRAME THAT IS ONE BYTE REPEATED IS THE TITLE'S DATA RUNNING
+                        // OUT, NOT A DECODER FAULT. MEASURED on a football title: its
                         // streamed SFX rings end in ZERO padding the decoder reaches a few frames
                         // before the title's own length check stops the voice (it stops it as
                         // already-ended 3 frames later and replays it), and its menu music voice
@@ -1534,7 +1534,7 @@ static MIX_GRAINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 static MIX_VOICES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MIX_AUDIBLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MIX_PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// >>> VOICES THAT WERE MIXED AND CONTRIBUTED NOTHING BUT ZEROES, summed per grain.
+/// VOICES THAT WERE MIXED AND CONTRIBUTED NOTHING BUT ZEROES, summed per grain.
 ///
 /// "Audible" above is a claim about the GAIN GRAPH - a non-zero product of levels - and a
 /// racing title's race reports every one of its 312 playing voices as audible by that test.
@@ -1546,7 +1546,7 @@ static MIX_SILENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// loops never ends on its own, so if the count only ever grows, this is where to look.
 static MIX_BANK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MIX_LOOPING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// >>> WHERE THE MIX'S LOUDNESS COMES FROM: THE GAIN GRAPH, NOT THE OUTPUT PORT.
+/// WHERE THE MIX'S LOUDNESS COMES FROM: THE GAIN GRAPH, NOT THE OUTPUT PORT.
 ///
 /// The race sums to ~5x full scale and clips half its grains. The output port's volume was
 /// the obvious suspect and has been ruled out by measurement: applying it before the clamp
@@ -1575,7 +1575,7 @@ static VOICES_STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 static VOICES_STOPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static VOICES_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// >>> LEVELS OUTSIDE 0..=1, AS A COUNT RATHER THAN A LINE EACH.
+/// LEVELS OUTSIDE 0..=1, AS A COUNT RATHER THAN A LINE EACH.
 ///
 /// `refuse` dedups by the exact TEXT of the refusal, and this refusal used to carry the
 /// offending float in it - so every distinct value was a distinct line. On a device that was
@@ -1674,7 +1674,7 @@ fn note_level_out_of_range(level: f32) {
     });
 }
 
-/// >>> HOW FAR PAST FULL SCALE THE SUMMED VOICES REACH BEFORE THE CLAMP, AND HOW OFTEN.
+/// HOW FAR PAST FULL SCALE THE SUMMED VOICES REACH BEFORE THE CLAMP, AND HOW OFTEN.
 ///
 /// This used to live behind a `debug` tracing gate, so nobody could say whether the mix
 /// CLIPS without turning on a target that floods the panel - and "does it clip" is the
@@ -1740,14 +1740,14 @@ static MIX_BUSS_PATCH_PERMILLE: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// The census of NGS param modules this engine does not interpret, keyed by
 /// `(params id, module index, the voice is a buss)` and carrying `(writes, first bytes seen)`.
 ///
-/// >>> A LIST OF UNKNOWN MODULE IDS IS NOT ENOUGH TO CHASE ONE.
-/// > > > The missing attenuation in this mixer is a buss LEVEL - the counters say every source
-/// > > > voice has its own level set and every routing between busses is at unity, so what is left
-/// > > > is the levels of the busses themselves, which arrive on a module nothing here reads. Which
-/// > > > module that is cannot be answered by the id alone: the same id turns up on source voices
-/// > > > too, where it is a synthesiser stage and no concern of the mix. Splitting the census on
-/// > > > "does anything route INTO this voice" is what separates the two, and the byte sample makes
-/// > > > the candidate readable without a second run.
+/// A LIST OF UNKNOWN MODULE IDS IS NOT ENOUGH TO CHASE ONE.
+/// The missing attenuation in this mixer is a buss LEVEL - the counters say every source
+/// voice has its own level set and every routing between busses is at unity, so what is left
+/// is the levels of the busses themselves, which arrive on a module nothing here reads. Which
+/// module that is cannot be answered by the id alone: the same id turns up on source voices
+/// too, where it is a synthesiser stage and no concern of the mix. Splitting the census on
+/// "does anything route INTO this voice" is what separates the two, and the byte sample makes
+/// the candidate readable without a second run.
 static UNKNOWN_MODULES: std::sync::Mutex<
     std::collections::BTreeMap<(u32, u32, bool), UnknownModule>,
 > = std::sync::Mutex::new(std::collections::BTreeMap::new());
@@ -1887,7 +1887,7 @@ fn note_mix_grain(
 /// loudest at exit (`mix_report`). Diagnostic - it walks every sample a second time, which the
 /// mix loop otherwise never does.
 ///
-/// >>> WHO DRIVES THE MIX INTO THE CLAMP. One title's NGS mix peaked at 5.2x full scale with
+/// WHO DRIVES THE MIX INTO THE CLAMP. One title's NGS mix peaked at 5.2x full scale with
 /// every applied gain at exactly 1.000 and no level, patch or port volume written anywhere -
 /// so the question is no longer "which attenuation is missing" but "which sources sum to it",
 /// and the first-grain peak the debug line carries cannot answer that.
@@ -1971,12 +1971,12 @@ pub fn report_mix() {
 
 /// The same counters as TEXT, one string per line, empty when nothing ever mixed.
 ///
-/// >>> THE BROWSER IS THE HOST THAT NEEDS THESE AND IT COULD NOT PRINT THEM.
-/// > > > `report_mix` writes to `tracing`, and it was called from exactly one place: the desktop
-/// > > > binary's shutdown. So the audio counters existed for the host where audio already works
-/// > > > and were unreachable on the one where a user reports crackling - a phone, which has no
-/// > > > console, and whose only report is the on-screen diagnostics panel. Returning the lines
-/// > > > lets that panel carry them alongside the render split.
+/// THE BROWSER IS THE HOST THAT NEEDS THESE AND IT COULD NOT PRINT THEM.
+/// `report_mix` writes to `tracing`, and it was called from exactly one place: the desktop
+/// binary's shutdown. So the audio counters existed for the host where audio already works
+/// and were unreachable on the one where a user reports crackling - a phone, which has no
+/// console, and whose only report is the on-screen diagnostics panel. Returning the lines
+/// lets that panel carry them alongside the render split.
 pub fn mix_report() -> Vec<String> {
     use std::sync::atomic::Ordering::Relaxed;
     let grains = MIX_GRAINS.load(Relaxed);
@@ -2024,7 +2024,7 @@ pub fn mix_report() -> Vec<String> {
             0.0
         },
     )];
-    // >>> AND WHETHER THAT MIX CLIPPED, which is the difference between "quiet" and
+    // AND WHETHER THAT MIX CLIPPED, which is the difference between "quiet" and
     // "distorted" and was previously unanswerable outside a debug build. See
     // `note_mix_headroom`. Reported even when nothing clipped: "0 samples clipped" is the
     // result that RULES OUT the master stage, and an instrument that only speaks up when it
@@ -2039,7 +2039,7 @@ pub fn mix_report() -> Vec<String> {
         MIX_GAIN_PERMILLE.load(Relaxed) as f64 / 1000.0,
         100.0 * clipped_grains as f64 / grains as f64,
     ));
-    // >>> AND THE MODULES THIS ENGINE DOES NOT INTERPRET, split by whether they arrived on a
+    // AND THE MODULES THIS ENGINE DOES NOT INTERPRET, split by whether they arrived on a
     // BUSS. See `UNKNOWN_MODULES`: a stage on a buss is the only place the missing attenuation
     // can still be, so this is the shortlist, not a curiosity.
     {
@@ -2080,7 +2080,7 @@ pub fn mix_report() -> Vec<String> {
             ));
         }
     }
-    // >>> AND THE SOUNDS THAT NEVER PLAYED AT ALL, with the one candidate for why.
+    // AND THE SOUNDS THAT NEVER PLAYED AT ALL, with the one candidate for why.
     let no_source = VOICES_NO_SOURCE.load(Relaxed);
     if no_source > 0 {
         out.push(format!(
@@ -2091,14 +2091,14 @@ pub fn mix_report() -> Vec<String> {
             VOICE_INITS_WITH_PRESET.load(Relaxed),
         ));
     }
-    // >>> AND ANY HE-VAG BLOCK WHOSE PREDICTOR INDEX IS PAST THE TABLE.
+    // AND ANY HE-VAG BLOCK WHOSE PREDICTOR INDEX IS PAST THE TABLE.
     let idx_oor = ADPCM_INDEX_OOR.load(Relaxed);
     if idx_oor > 0 {
         out.push(format!(
             "ngs adpcm: {idx_oor} HE-VAG block(s) named a predictor index past the 128-entry table and were decoded with index 0. The index is 8 bits across both header bytes, so a count here means the header reading is wrong, not that the title is odd."
         ));
     }
-    // >>> AND, WHEN ASKED, THE LOUDEST SOURCES - see `voice_peaks_enabled`.
+    // AND, WHEN ASKED, THE LOUDEST SOURCES - see `voice_peaks_enabled`.
     {
         let mut g = VOICE_PEAKS
             .lock()
@@ -2123,7 +2123,7 @@ pub fn mix_report() -> Vec<String> {
             ));
         }
     }
-    // >>> AND THE VOICES THE TITLE IS HOLDING MUTED. See `At9Voice::take_level`.
+    // AND THE VOICES THE TITLE IS HOLDING MUTED. See `At9Voice::take_level`.
     let unset = LEVEL_UNSET.load(Relaxed);
     if unset > 0 {
         out.push(format!(
@@ -2135,7 +2135,7 @@ pub fn mix_report() -> Vec<String> {
              silent with a high count here is a question about its AUDIBLE voice, not this."
         ));
     }
-    // >>> AND THE LEVELS THAT WERE NOT LEVELS, as one line. See `note_level_out_of_range`.
+    // AND THE LEVELS THAT WERE NOT LEVELS, as one line. See `note_level_out_of_range`.
     let oor = LEVEL_OOR.load(Relaxed);
     if oor > 0 {
         let nan = LEVEL_OOR_NAN.load(Relaxed);
@@ -2148,7 +2148,7 @@ pub fn mix_report() -> Vec<String> {
     out
 }
 
-/// >>> THE BUFFERS EVERY VOICE DECODE NEEDS AND NONE OF THEM SHOULD ALLOCATE.
+/// THE BUFFERS EVERY VOICE DECODE NEEDS AND NONE OF THEM SHOULD ALLOCATE.
 ///
 /// A superframe decode used to allocate two `Vec`s - the guest bytes it read and the PCM it
 /// decoded into - and it runs once per voice per grain for as long as the voice plays. On a
@@ -2226,7 +2226,7 @@ pub(crate) struct At9Bank {
     /// alone is louder than the title asked for, by the product of every buss it should
     /// have passed through.
     ///
-    /// >>> A LIST PER VOICE, NOT ONE ROUTE. A voice can feed SEVERAL destinations, each through
+    /// A LIST PER VOICE, NOT ONE ROUTE. A voice can feed SEVERAL destinations, each through
     /// its own patch with its own volume: one title routes every source both straight to its
     /// master buss (the dry level, 0.5 / 0.7 / 1.0 ...) and to a send buss that feeds the same
     /// master (held at 0.0). Kept as ONE route and ONE volume per voice, the send - created and
@@ -2295,7 +2295,7 @@ impl At9Bank {
                 } else {
                     VOICES_NO_SOURCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     self.no_source.insert(voice);
-                    // >>> QUIET, BECAUSE THIS TEST CANNOT BE MADE AT PLAY TIME.
+                    // QUIET, BECAUSE THIS TEST CANNOT BE MADE AT PLAY TIME.
                     //
                     // `is_buss` above asks whether anything routes INTO this voice, and a
                     // title is entitled to create that routing AFTER starting it - at which
@@ -2599,7 +2599,7 @@ impl At9Bank {
             .map_or(0, |v| v.updates_active)
     }
 
-    /// >>> THE PLAYER MODULE'S STATE BLOCK, the 24 bytes `sceNgsVoiceGetStateData` hands a
+    /// THE PLAYER MODULE'S STATE BLOCK, the 24 bytes `sceNgsVoiceGetStateData` hands a
     /// title: `{ byte position in the current buffer, current buffer, samples generated
     /// since key-on, BYTES consumed since key-on, samples generated total, bytes consumed
     /// total }` (samples count every channel). `None` when the voice is not playing (the
@@ -2613,7 +2613,7 @@ impl At9Bank {
     /// to its end, the voice went AVAILABLE, and the title restarted with another track -
     /// the "split-second fragments of different songs" heard on the device.
     ///
-    /// >>> WORDS 3 AND 5 ARE BYTES, NOT FRAMES. They used to carry frame counts (and word 5
+    /// WORDS 3 AND 5 ARE BYTES, NOT FRAMES. They used to carry frame counts (and word 5
     /// a zero) - a cursor a quarter of the way behind for any streamer that tracks its ring by
     /// bytes consumed. The layout is the player module's in Vita3K, which agrees with the one
     /// word the baseball title's eboot was read for.
@@ -2696,7 +2696,7 @@ impl At9Bank {
         // `buss_gain` that was being dropped. 1.0 a voice means applying them changes nothing,
         // which is a real answer and the one that sends the search elsewhere.
         let buss_patch_sum: f32 = routed.iter().map(|(h, ..)| self.buss_patch_gain(*h)).sum();
-        // >>> WHAT THE MIX IS ACTUALLY CARRYING, because the cost of this path is per VOICE
+        // WHAT THE MIX IS ACTUALLY CARRYING, because the cost of this path is per VOICE
         // and nothing reported how many there were. MEASURED with a V8 worker profile of one
         // title's browser race: ATRAC9 decode was **32% of the whole thread** and
         // `sceAudioOutOutput` another 14%, on a run that was frame-limited at 32 fps. Whether
@@ -2755,7 +2755,7 @@ impl At9Bank {
                 ],
             ];
             gain_sum += gain;
-            // >>> THE FIRST GRAIN OF EACH VOICE, WITH BOTH HALVES OF "SILENT" ON ONE LINE.
+            // THE FIRST GRAIN OF EACH VOICE, WITH BOTH HALVES OF "SILENT" ON ONE LINE.
             //
             // A voice contributes nothing for two unrelated reasons - its GAIN is zero, or its
             // SAMPLES are - and the `silent` counter below adds them together, so a title with
@@ -2806,7 +2806,7 @@ impl At9Bank {
             // per voice on the grain-rate path is exactly the kind of cost this project
             // measures. 16.16 keeps unity exact and a -60 dB setting still meaningful.
             let gain_q16 = (gain.min(4.0) * 65536.0) as i32;
-            // >>> THE GRAIN IS ONE FLAT SLICE, AND A SILENT VOICE IS NOT MIXED AT ALL.
+            // THE GRAIN IS ONE FLAT SLICE, AND A SILENT VOICE IS NOT MIXED AT ALL.
             //
             // `pending` is a ring, and this is the innermost loop of the whole audio path -
             // one read per sample per port channel per PLAYING VOICE. A racing title mixes 21
@@ -2838,7 +2838,7 @@ impl At9Bank {
                     &scratch.flat[..]
                 }
             };
-            // >>> A VOICE THAT IS ALL ZEROES IS SKIPPED, NOT ADDED.
+            // A VOICE THAT IS ALL ZEROES IS SKIPPED, NOT ADDED.
             //
             // This pass already existed to COUNT such voices - 3.5 of the 21.1 playing in a
             // race grain produce nothing but zeroes - and then the mixer added every one of
@@ -2869,7 +2869,7 @@ impl At9Bank {
                     );
                 }
                 match (vc, port_channels) {
-                    // >>> THE STEREO PORT TAKES THE PATCH MATRIX: a mono source reaches L and R
+                    // THE STEREO PORT TAKES THE PATCH MATRIX: a mono source reaches L and R
                     // through row 0's two cells, a stereo source's L and R each through their
                     // own row (`patch[source][destination]`), which is the hardware's own
                     // delivery and what a title's pans and cross-feeds are made of. The
@@ -2981,7 +2981,7 @@ mod buss_tests {
         v
     }
 
-    /// >>> THE MIX ITSELF, SAMPLE FOR SAMPLE.
+    /// THE MIX ITSELF, SAMPLE FOR SAMPLE.
     ///
     /// The inner loop was rewritten to read the pending ring as its two slices rather than
     /// probing it once per sample per channel per voice (~100,000 probes a grain on a
@@ -3080,7 +3080,7 @@ mod buss_tests {
         assert_eq!(bank.buss_gain(1), 1.0);
     }
 
-    /// >>> ONE SOURCE, TWO PATCHES. A title routes every source both straight to its master
+    /// ONE SOURCE, TWO PATCHES. A title routes every source both straight to its master
     /// (the dry level) and to a send buss that feeds the same master, holding the send at 0.0 -
     /// and writes the send SECOND. Each patch keeps its own volume, and the source reaches the
     /// port by BOTH paths: the dry 0.5 here, not the send's 0.0 (which, kept as one volume per

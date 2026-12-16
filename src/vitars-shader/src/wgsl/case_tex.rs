@@ -79,7 +79,7 @@ pub const CASE_BANK_LANES: usize = BANK_REGS;
 /// execution case at all because a compute dispatch cannot call `textureSample` (it needs the
 /// implicit derivatives only a fragment stage has).
 ///
-/// >>> AND WHAT IT DOES NOT CHECK, WHICH A READER MUST NOT FORGET. The coordinate is DISCARDED,
+/// AND WHAT IT DOES NOT CHECK, WHICH A READER MUST NOT FORGET. The coordinate is DISCARDED,
 /// so the UV arithmetic that selected the texel is not verified - only everything downstream of
 /// the fetch. A defect that computes the wrong UV is invisible here and needs a rig that varies
 /// the texture with position (a real binding in a fragment stage), which this is not.
@@ -115,12 +115,12 @@ pub(super) fn substitute_constant_samples(body: &str, kind: ProgramKind) -> (Str
             if !units.contains(&unit) {
                 units.push(unit);
             }
-            // >>> AND THE COORDINATE COMES WITH IT, when the varying stand-in is armed. The
+            // AND THE COORDINATE COMES WITH IT, when the varying stand-in is armed. The
             // constant one discards it, which is precisely the gap: a program that computes the
             // WRONG UV samples a constant texture and gets the right answer.
             if case_tex_varies() {
                 let coord = coord_arg(args)?;
-                // >>> AND SO DOES THE LOD OPERAND, which a one-mip rig could not otherwise see at
+                // AND SO DOES THE LOD OPERAND, which a one-mip rig could not otherwise see at
                 // all - see `case_texture_value_at`. It is everything after the coordinate: one
                 // scalar for a bias or a level, two `vec2` derivatives for a gradient, which a
                 // `vec4` constructor takes as they stand.
@@ -128,7 +128,7 @@ pub(super) fn substitute_constant_samples(body: &str, kind: ProgramKind) -> (Str
                 let (_, end, _) = coord_arg_span(args)?;
                 let rest = args[end..].trim();
                 let extra = rest.strip_prefix(',').map_or("", |r| r.trim().strip_suffix(");").unwrap_or(r).trim());
-                // >>> THE TEXTURE'S OWN LOD BIAS IS NOT PART OF A CASE. A case binds a stand-in
+                // THE TEXTURE'S OWN LOD BIAS IS NOT PART OF A CASE. A case binds a stand-in
                 // with no texture state, so the per-draw `gxp_depth` block it is read from does
                 // not exist here: a sample the emitter biased ONLY by it is the program's implicit
                 // sample, and one it added to the program's own bias keeps the program's term.
@@ -220,7 +220,7 @@ pub(super) fn coord_arg_span(args: &str) -> Option<(usize, usize, u8)> {
     None
 }
 
-/// >>> DOES THE STAND-IN TEXTURE VARY WITH THE COORDINATE?
+/// DOES THE STAND-IN TEXTURE VARY WITH THE COORDINATE?
 ///
 /// ON by default; `VITARS_GXP_CASE_TEX=const` restores the constant stand-in, which is what
 /// every measurement before 2026-09-21c used.
@@ -339,7 +339,7 @@ pub fn case_texture_value(unit: u8) -> [f32; 4] {
 /// * input  `gxp_case_in`  - `pa[0..N]` then `sa[0..N]`, raw 32-bit lane bits.
 /// * output `gxp_case_out` - `r[0..N]`, `o[0..N]`, `i[0..N]` then `pa[0..N]`, raw 32-bit bits,
 ///
-/// >>> AND `pa` IS AN OUTPUT BANK, WHICH IS NOT A CURIOSITY. A fragment program's colour does
+/// AND `pa` IS AN OUTPUT BANK, WHICH IS NOT A CURIOSITY. A fragment program's colour does
 /// not have to land in `o`: `ColorOutput::NonNativePa` is a real shape and the module builder
 /// reads the result out of `pa` for it. While this wrapper wrote only three banks, such a
 /// program's ENTIRE effect was invisible - MEASURED as **176 of 1,025 cases whose expectation
@@ -382,14 +382,14 @@ pub fn wrap_compute_module_for(
     wrap_compute_module_facing(body, kind, mem_windows, true)
 }
 
-/// >>> [`wrap_compute_module_for`] WITH THE FACING FLAG THE CASE DECLARES.
+/// [`wrap_compute_module_for`] WITH THE FACING FLAG THE CASE DECLARES.
 ///
 /// `GLOBAL[16]` is the per-fragment FACING bit, and both rigs PIN it rather than reading the
 /// real `@builtin(front_facing)`: neither side models a rasteriser, so a real facing would put
 /// a value in the comparison that the reference cannot compute. Pinned, it is an ordinary case,
 /// and 18 corpus programs read it.
 ///
-/// >>> BUT EVERY ONE OF THOSE 18 RAN FRONT-FACING ONLY, so whichever way each program's facing
+/// BUT EVERY ONE OF THOSE 18 RAN FRONT-FACING ONLY, so whichever way each program's facing
 /// test branches, the other arm was never executed by anything. A SECOND case at `false` runs
 /// it - and it is a second case rather than a second draw because the value is a pinned constant
 /// on both sides, so there is nothing a draw would add that a constant does not already say.
@@ -415,7 +415,7 @@ pub fn wrap_compute_module_facing(
     // unresolved, which fails the whole command buffer.
     let mem_binding = if body.contains("gxp_fmem_word") { "gxp_fmem" } else { "gxp_mem" };
     if !mem_windows.is_empty() {
-        // >>> BOUND, NOT BAKED. Writing the window's words in as literals put 384 `vec4`
+        // BOUND, NOT BAKED. Writing the window's words in as literals put 384 `vec4`
         // assignments at the top of a module for a 6 KB window, and Tint's compile of those took
         // a 14-second corpus run to 162 - with single batches at 42 and 48 seconds. The words
         // are the same either way, so they travel as data.
@@ -509,8 +509,7 @@ pub fn wrap_compute_module_facing(
     (add_half_helpers(m), units)
 }
 
-// =====================================================================================
-// >>> THE FRAGMENT-STAGE CASE RIG
+// THE FRAGMENT-STAGE CASE RIG
 //
 // Everything above runs an emitted body in a COMPUTE dispatch, which is what lets one
 // differential cover a thousand programs cheaply. Three families of instruction cannot be run
@@ -527,7 +526,7 @@ pub fn wrap_compute_module_facing(
 // entry point, drawing one triangle over a 1x1 target so exactly one invocation writes the
 // register file back.
 //
-// >>> WHAT A REAL BINDING CAN AND CANNOT CHECK, because the difference decides the whole design.
+// WHAT A REAL BINDING CAN AND CANNOT CHECK, because the difference decides the whole design.
 //
 // A sampler's result is NOT a pure function of the coordinate at the precision this
 // differential compares at. Hardware quantises the texture coordinate to a few subtexel bits
@@ -553,12 +552,11 @@ pub fn wrap_compute_module_facing(
 //    components in which order, the gather's footprint and its bilinear coefficients, and where
 //    the four returned channels land.
 //
-// >>> AND THE UV SENSITIVITY IS COARSER HERE THAN ON THE STAND-IN, which is why the stand-in
+// AND THE UV SENSITIVITY IS COARSER HERE THAN ON THE STAND-IN, which is why the stand-in
 // stays. Quantising to one of `CASE_TEX_SIZE` positions per axis means a UV error smaller than
 // one texel is invisible, while [`case_texture_value_at`] varies continuously and sees every
 // bit. So an ordinary sampling program stays on the compute rig, and only a program that needs
 // a fragment stage comes here.
-// =====================================================================================
 
 /// The width and height of every stand-in texture the render rig binds, in texels.
 ///
@@ -572,7 +570,7 @@ pub const CASE_TEX_UNITS: usize = 16;
 
 /// One texel of the render rig's stand-in texture set, as its four stored bytes.
 ///
-/// >>> NEIGHBOURING TEXELS MUST DIFFER, which is the one property a gather needs and the one
+/// NEIGHBOURING TEXELS MUST DIFFER, which is the one property a gather needs and the one
 /// property a stand-in cannot have. An avalanche of `(unit, x, y)` gives it without any
 /// structure a program could accidentally satisfy.
 ///
@@ -665,7 +663,7 @@ pub fn case_render_sample(unit: u8, coord: [f32; 4]) -> [f32; 4] {
 
 /// What a NEAREST sample of the rig's CUBE texture returns for a shader coordinate.
 ///
-/// >>> A CUBE COORDINATE IS A DIRECTION, and which face it names is the hardware's decision -
+/// A CUBE COORDINATE IS A DIRECTION, and which face it names is the hardware's decision -
 /// so the rig does not hand it an arbitrary one. `gxp_case_uv3c` turns the program's three
 /// components into a FACE and a texel position, then builds the direction that selects exactly
 /// that face and that texel, and this computes the same pair directly. The reference therefore
@@ -694,7 +692,7 @@ pub(super) fn case_gather_uv(c: f32) -> f32 {
 /// What `textureGather` returns for a shader coordinate, and the two bilinear fractions the
 /// instruction's coefficients are built from.
 ///
-/// >>> THE FOOTPRINT AND THE FRACTIONS COME FROM ONE QUANTISED uv, and the quantiser
+/// THE FOOTPRINT AND THE FRACTIONS COME FROM ONE QUANTISED uv, and the quantiser
 /// deliberately lands it a quarter of a texel from the boundary `floor(uv * size - 0.5)` turns
 /// on - the gather's own rounding - while leaving the FRACTION free to move over `[0.25, 0.75]`
 /// so the bilinear coefficients still vary with the program's coordinate. A quantiser that
@@ -771,7 +769,7 @@ pub(super) enum CubeTerm {
     Tc,
 }
 
-/// >>> THE INVERSE OF THE CUBE MAPPING, STATED ONCE. For each face, the direction whose major
+/// THE INVERSE OF THE CUBE MAPPING, STATED ONCE. For each face, the direction whose major
 /// axis selects that face and whose face coordinates are exactly `(sc, tc)`.
 ///
 /// The forward rule - which face a direction names, and the `sc`/`tc` it yields - is the
@@ -864,14 +862,14 @@ pub struct RenderRewrites {
 ///   [4N + 1] the fragment depth, as bits
 /// ```
 ///
-/// >>> `kill` IS MODELLED, NOT EXECUTED, AND THAT IS THE ONLY HONEST CHOICE. WGSL's `discard`
+/// `kill` IS MODELLED, NOT EXECUTED, AND THAT IS THE ONLY HONEST CHOICE. WGSL's `discard`
 /// demotes the invocation to a helper, and a helper's stores DO NOT LAND - so a case whose
 /// program discards would read its output buffer back untouched and compare as "the GPU
 /// computed zero" on every lane. The wrapper rewrites the discard into "record the kill, write
 /// the register file, leave the shader", which is the state the hardware's pixel ends with, and
 /// the reference's `Op::Kill` arm ends its walk at the same instruction.
 ///
-/// >>> THE DEPTH REMAP IS PINNED TO ITS DEFAULT ARM. `gxp_depth_to_window` in a shipped module
+/// THE DEPTH REMAP IS PINNED TO ITS DEFAULT ARM. `gxp_depth_to_window` in a shipped module
 /// chooses between four forward maps from a per-draw uniform the renderer fills; which one is
 /// in force is a property of the DRAW, not of the translation, so the rig defines the helper as
 /// the default (`range.w >= 2.5`) arm - a clamp - and the reference applies the same clamp.
@@ -1012,7 +1010,7 @@ pub fn wrap_render_case_module_ramped(
     for (i, win) in mem_windows.iter().enumerate() {
         let _ = writeln!(m, "  sa[{}] = {mem_binding}[{i}u].x;", win.base_sa);
     }
-    // >>> FACING AND INTERPOLATED DEPTH ARE PINNED, exactly as the compute rig pins them, and
+    // FACING AND INTERPOLATED DEPTH ARE PINNED, exactly as the compute rig pins them, and
     // for the same reason: NEITHER SIDE MODELS THEM. The reference has no facing input and no
     // interpolated depth, so reading the real `@builtin(front_facing)` here would put a value
     // in the comparison that one side cannot compute. A program whose result depends on either
@@ -1080,8 +1078,8 @@ pub(super) fn rewrite_body_for_render(body: &str, kind: ProgramKind) -> (String,
             // before this runs, so a three-component coordinate here is a cube direction.
             let quant = if comps == 3 { "gxp_case_uv3c" } else { "gxp_case_uv2" };
             let coord = &args[start..end];
-            // >>> AN IMPLICIT OR BIASED SAMPLE BECOMES AN EXPLICIT LEVEL-0 ONE, AND NOT BECAUSE
-            // >>> IT IS CONVENIENT.
+            // AN IMPLICIT OR BIASED SAMPLE BECOMES AN EXPLICIT LEVEL-0 ONE, AND NOT BECAUSE
+            // IT IS CONVENIENT.
             //
             // `textureSample` and `textureSampleBias` take the quad's derivatives, so WGSL
             // requires them in UNIFORM control flow - and this rig's prologue makes every
@@ -1130,7 +1128,7 @@ pub(super) fn rewrite_body_for_render(body: &str, kind: ProgramKind) -> (String,
 /// The FNV-1a checksum of the whole register file, as a WGSL function and as a Rust one that
 /// must agree with it bit for bit.
 ///
-/// >>> WHY A CHECKSUM AND NOT THE REGISTERS THEMSELVES. A trace that carried the file at every
+/// WHY A CHECKSUM AND NOT THE REGISTERS THEMSELVES. A trace that carried the file at every
 /// instruction would be `instrs * 4 * 512` words - about a megabyte for a 115-instruction
 /// program, and a loop of 2,048 stores emitted per instruction, which is a module Tint spends
 /// real time on. One word per checkpoint answers the question this instrument is for ("where do
@@ -1140,7 +1138,7 @@ pub(super) fn rewrite_body_for_render(body: &str, kind: ProgramKind) -> (String,
 /// It hashes BIT PATTERNS in a fixed order with integer arithmetic only, so there is nothing
 /// for the two implementations to round differently.
 ///
-/// >>> AND IT COVERS THE PREDICATE AND INDEX REGISTERS, WHICH THE FIRST VERSION DID NOT.
+/// AND IT COVERS THE PREDICATE AND INDEX REGISTERS, WHICH THE FIRST VERSION DID NOT.
 /// A state a trace omits is a state whose disagreement the trace cannot see - and it does not
 /// merely miss it, it MISLOCATES it. MEASURED on `cw-rr-corpus__frag_8668a340`: the two sides
 /// disagreed about `p[0]`, set by the TEST at instruction 1, and the checksum covering only the

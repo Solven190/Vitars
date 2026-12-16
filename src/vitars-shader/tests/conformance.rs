@@ -142,8 +142,8 @@ struct Case {
     /// business touching, which is exactly the shape of the write-mask and register-packing
     /// defects this suite exists for.
     intent: fn(&RegFile) -> Vec<Lane>,
-    /// >>> WHAT THE FRAGMENT PIPELINE ITSELF MUST COME TO, for a case that runs on the RENDER
-    /// >>> rig. `None` means a compute case, which is what every case in the suite was.
+    /// WHAT THE FRAGMENT PIPELINE ITSELF MUST COME TO, for a case that runs on the RENDER
+    /// rig. `None` means a compute case, which is what every case in the suite was.
     ///
     /// A discard and a written depth leave the register file untouched, so `intent` cannot say
     /// anything about either: a translation that DROPPED a `kill` agrees on every lane and
@@ -661,7 +661,7 @@ fn case_int_half_repack() -> Case {
 /// **A PARTIALLY-MASKED 16-BIT REPACK WRITES THE HALF ITS CHANNEL NAMES, AND LEAVES THE OTHER
 /// HALF OF THAT REGISTER ALONE.**
 ///
-/// >>> THIS IS THE SHAPE THE CORPUS ACTUALLY SHIPS, AND NOTHING COVERED IT. Every
+/// THIS IS THE SHAPE THE CORPUS ACTUALLY SHIPS, AND NOTHING COVERED IT. Every
 /// `PackIntCopy` in the captured corpus carries a SINGLE-CHANNEL write mask and not one
 /// carries a full one, while both authored repack cases above use a full mask - so the form
 /// seven real compilers emit was checked by no case at all. The differential cannot stand in
@@ -839,7 +839,7 @@ fn case_texture_sample() -> Case {
 /// on 28, GRADIENT on 7 - so one blob leaving the corpus would take a whole WGSL builtin out of
 /// every check. These state the mode and the register it reads outright.
 ///
-/// >>> WHAT A ONE-MIP RIG CAN AND CANNOT SEE. At one mip `textureSample`, `textureSampleBias` and
+/// WHAT A ONE-MIP RIG CAN AND CANNOT SEE. At one mip `textureSample`, `textureSampleBias` and
 /// `textureSampleLevel` return the same texel, so a real texture could not tell them apart. The
 /// compute rig's stand-in folds the builtin's identity and its LOD operand into the result
 /// instead (`case_texture_value_at`), so these catch the wrong builtin, a LOD read from the wrong
@@ -1071,7 +1071,7 @@ fn case_transcendentals() -> Case {
 /// CONSTANT one, was checked by nothing that states it. Then a float select against `< 0`, and
 /// the byte-wise select a skinned mesh uses to pick bone indices.
 ///
-/// >>> THE BYTE SELECT PINS THE SHIPPED READING, RESTORED 2026-09-23c: VMOVCU8 TESTS ITS
+/// THE BYTE SELECT PINS THE SHIPPED READING, RESTORED 2026-09-23c: VMOVCU8 TESTS ITS
 /// LAST-LISTED SOURCE ON BYTE 0 and takes the FIRST-listed when the test holds, the SECOND
 /// otherwise. In every corpus word that is `[0x7fffffff, packed index, 8-bit overflow mask]` -
 /// a saturating float-to-int - once the mask's VTSTMSK is decoded as its 8-bit form: a
@@ -1497,7 +1497,7 @@ fn case_gather() -> Case {
 /// A translation that scaled the register offset, or failed to scale the immediate, reads a
 /// different word; one that wrote the burst to the wrong registers moves four lanes.
 ///
-/// >>> AND IT PINS THE SHIPPED WIDTH OF A REGISTER OFFSET: 16 BITS. That rule rests on one
+/// AND IT PINS THE SHIPPED WIDTH OF A REGISTER OFFSET: 16 BITS. That rule rests on one
 /// program shape and the guest's own memory (`wgsl::emit_mem_load`, arm
 /// `VITARS_GXP_MEM_OFFSET16`), not on a published field width - so `r[8]` carries a HIGH HALF
 /// (`0x0001_0014`) and the two readings part: the low 16 bits land on word 6, the whole register
@@ -1676,13 +1676,11 @@ fn case_open_array_buffer_reaches_past_its_declared_element() -> Case {
     }
 }
 
-// ---------------------------------------------------------------------------------------
 // THE F16 GROUP. A shipped fragment program is 70-90% half precision, and a half-precision
 // operand is a DIFFERENT ADDRESSING RULE - channel `c` is half `c & 1` of register
 // `index + (c >> 1)` - so an F32 case says nothing about it. Every case here builds its F16
 // inputs by PACKING seeded F32 lanes first: reading a seeded f32 lane directly as two halves
 // would feed arbitrary bit patterns (NaNs, subnormals the GPU flushes) into the comparison.
-// ---------------------------------------------------------------------------------------
 
 /// A value as it survives an F32 -> F16 pack: rounded to binary16 and read back.
 fn h(x: f32) -> f32 {
@@ -1860,10 +1858,8 @@ fn case_f16_samples() -> Case {
     }
 }
 
-// ---------------------------------------------------------------------------------------
 // THE INTEGER GROUP. Every lane below holds an integer's BIT PATTERN, loaded by LIMM, so the
 // intent is plain integer arithmetic on stated values rather than a function of the seed.
-// ---------------------------------------------------------------------------------------
 
 /// **THE BITWISE OPS ACT ON THE LANE'S BITS, AND THE 16-BIT FORM ON ITS LOW HALF.**
 ///
@@ -2250,11 +2246,9 @@ fn case_pack_to_int() -> Case {
     }
 }
 
-// ---------------------------------------------------------------------------------------
 // THE FOOTBALL GROUP. Each of these is a shape a football title's stadium actually draws, and
 // each was a defect that took a session of title-level debugging to name. They are here so
 // the next regression costs five milliseconds instead.
-// ---------------------------------------------------------------------------------------
 
 /// **AN INDEXED UNIFORM READ THROUGH A SIX-BIT FIELD IS `sa[2 * i0 + offset]`.**
 ///
@@ -2455,11 +2449,10 @@ fn vertex_spec(code: Vec<u64>) -> ProgramSpec {
         .with_outputs(VertexOutputs { color0: false, texcoords: vec![(0, 4)] })
 }
 
-// ---------------------------------------------------------------------------------------
 // THE FRAGMENT-PIPELINE GROUP. Two effects that leave the register file untouched, and which
 // nothing therefore checks unless a case says so out loud.
 //
-// >>> THIS IS THE ONE PART OF THE RENDER RIG NO CAPTURED PROGRAM REACHES. 29 corpus blobs
+// THIS IS THE ONE PART OF THE RENDER RIG NO CAPTURED PROGRAM REACHES. 29 corpus blobs
 // carry a `kill` and every one of them is the same alpha-test idiom, of which 11 actually
 // discard under the seeded inputs and 18 carry the instruction behind a predicate that does
 // not fire. NOT ONE corpus program writes a fragment depth at all - so `Op::DepthF`'s
@@ -2469,7 +2462,6 @@ fn vertex_spec(code: Vec<u64>) -> ProgramSpec {
 // An authored case closes both, and it is worth more than a captured one here for the usual
 // reason: a discard that both sides drop is a discard both sides AGREE about, and only a
 // stated intent can tell that apart from a discard that happened.
-// ---------------------------------------------------------------------------------------
 
 /// The fragment container these two share: two four-lane interpolants and no sampler.
 fn fragment_pipeline_spec(code: Vec<u64>) -> ProgramSpec {
@@ -2488,7 +2480,7 @@ fn fragment_pipeline_spec(code: Vec<u64>) -> ProgramSpec {
 /// hardware throws away, while one that ended the program too early loses the write above it.
 /// So the case writes a register FIRST and then kills, and states both.
 ///
-/// >>> AND THE RIG MODELS THE KILL RATHER THAN EXECUTING IT, which is the only honest choice
+/// AND THE RIG MODELS THE KILL RATHER THAN EXECUTING IT, which is the only honest choice
 /// and is why the flag exists at all. WGSL's `discard` demotes the invocation to a helper, and
 /// a helper's stores DO NOT LAND - so a case whose program really discarded would read its
 /// output buffer back untouched and compare as "the GPU computed zero" on every lane. The
@@ -2564,8 +2556,8 @@ fn case_predicated_kill_that_does_not_fire() -> Case {
 /// `min`/`max` rather than `f32::clamp` because WGSL's `clamp` is `min(max(e,lo),hi)` and the
 /// two differ on a NaN.
 fn case_depthf_replaces_the_fragment_depth() -> Case {
-    // >>> THE DEPTH MUST LAND STRICTLY INSIDE `[0, 1)`, OR THE CASE CHECKS THE CLAMP AND NOT
-    // >>> THE VALUE. Written first as `pa[0] * pa[4]`, the product came to 1.0 after the rig's
+    // THE DEPTH MUST LAND STRICTLY INSIDE `[0, 1)`, OR THE CASE CHECKS THE CLAMP AND NOT
+    // THE VALUE. Written first as `pa[0] * pa[4]`, the product came to 1.0 after the rig's
     // clamp - and a saturated expectation agrees with EVERY value at or above one, which is
     // most of the ways a translation could get this wrong. `fract` is the range reduction that
     // fixes it: `x - floor(x)` is in `[0, 1)` for any finite input, so the clamp becomes a
@@ -2603,10 +2595,9 @@ fn case_depthf_replaces_the_fragment_depth() -> Case {
     }
 }
 
-// ---------------------------------------------------------------------------------------
 // THE DOT GROUP. A vertex program's FIRST arithmetic, and until now unwritable.
 //
-// >>> THE REPEAT COUNT ON THIS GROUP IS THE DIFFERENCE BETWEEN A TITLE'S GEOMETRY AND A BLACK
+// THE REPEAT COUNT ON THIS GROUP IS THE DIFFERENCE BETWEEN A TITLE'S GEOMETRY AND A BLACK
 // FRAME, and the reading that settled it is a corpus census plus a destination-closure
 // argument - a claim about what four shipped words must have meant, with no case anywhere
 // stating what ONE word means before it runs. The census cannot supply one: it can only report
@@ -2615,7 +2606,6 @@ fn case_depthf_replaces_the_fragment_depth() -> Case {
 // These two say it. They are worth more than the 1,884 corpus DOTs for the usual reason - where
 // the emitter and the interpreter are wrong the same way, they agree, and only a stated intent
 // tells that apart from being right.
-// ---------------------------------------------------------------------------------------
 
 /// **A DOT REDUCES ITS CHANNELS TO A SCALAR, and its second operand is an INTERNAL register.**
 ///
@@ -2668,7 +2658,7 @@ fn case_dot_reduces_four_channels() -> Case {
 /// **A REPEATING DOT IS A MATRIX TRANSFORM: the destination walks one CHANNEL per iteration
 /// while the vector source advances a WHOLE VECTOR.**
 ///
-/// >>> THIS IS THE ONE THAT RENDERS A TITLE OR DOES NOT. A retail title's world vertex programs
+/// THIS IS THE ONE THAT RENDERS A TITLE OR DOES NOT. A retail title's world vertex programs
 /// contain exactly one DOT each, with three extra iterations, sourced from a
 /// `WorldViewProjection` uniform declared `F32[4]` x 4 and writing the four lanes of clip
 /// position that nothing else in the program writes. Read as running ONCE, the program emits a
@@ -3182,7 +3172,7 @@ fn every_conformance_case_computes_what_it_was_written_to_compute() {
                 ));
             }
         }
-        // >>> AND THE FRAGMENT PIPELINE'S OWN RESULT, which no register can carry. A discard
+        // AND THE FRAGMENT PIPELINE'S OWN RESULT, which no register can carry. A discard
         // that both sides drop is a discard both sides AGREE about; only a stated intent tells
         // that apart from a discard that happened.
         if let Some(fragment) = case.fragment {
@@ -3272,7 +3262,7 @@ const F16_KINDS: &[&str] = &[
     "tex.implicit.f16", "tex.coord16",
 ];
 
-/// >>> WHAT IS STILL UNAUTHORED, stated exactly. The gauge below FAILS if this list is wrong in
+/// WHAT IS STILL UNAUTHORED, stated exactly. The gauge below FAILS if this list is wrong in
 /// EITHER direction: a kind a new case covers must come off it, and a kind nothing covers must be
 /// on it. So it cannot go stale, and "the conformance suite is complete" is the statement that it
 /// is empty.
@@ -3540,7 +3530,7 @@ fn write_every_conformance_case_corpus() {
     let mut wrote_textures = false;
     for case in all_cases() {
         let ran = run(&case);
-        // >>> A CASE WITH A FRAGMENT INTENT GOES TO THE RENDER RIG, because a compute dispatch
+        // A CASE WITH A FRAGMENT INTENT GOES TO THE RENDER RIG, because a compute dispatch
         // has no discard and no depth to write. The rest stay on the compute rig, where the
         // varying texture stand-in sees a UV error of any size - moving them across would LOSE
         // coverage, which is the same call the corpus writer makes.
@@ -3560,7 +3550,7 @@ fn write_every_conformance_case_corpus() {
                 "{}: the render rig quantised {} of {gathers} gather coordinate(s)",
                 case.name, rewrites.gathers
             );
-            // >>> THE REWRITE IS COUNTED AGAINST THE INSTRUCTION STREAM, not trusted. A `kill`
+            // THE REWRITE IS COUNTED AGAINST THE INSTRUCTION STREAM, not trusted. A `kill`
             // the textual parse missed stays a real WGSL `discard`, which COMPILES - and a
             // discarded invocation is a helper whose stores do not land, so the case would read
             // its whole output buffer back as zero and report it as a translation defect.
@@ -3634,7 +3624,7 @@ fn write_every_conformance_case_corpus() {
             &module,
             &ran.mem_words,
             &pairs,
-            // >>> AN AUTHORED CASE NEEDS NO INPUT OVERRIDES, and that is a statement about what
+            // AN AUTHORED CASE NEEDS NO INPUT OVERRIDES, and that is a statement about what
             // it is rather than a gap. The corpus rig substitutes plausible counts and indices
             // because a CAPTURED program's registers came from a draw nobody has; an authored
             // program's inputs are part of what the author WROTE, and a harness that quietly
@@ -3665,10 +3655,8 @@ fn write_every_conformance_case_corpus() {
 }
 
 
-// ---------------------------------------------------------------------------------------
 // THE LINKAGE GROUP. A question about the INTERFACE between two programs, which no
 // single-program case can ask.
-// ---------------------------------------------------------------------------------------
 
 /// **A FRAGMENT PROGRAM IS FED BY THE LANE LAYOUT OF THE VERTEX PROGRAM IT WAS PATCHED AGAINST,
 /// NOT BY USAGE AGAINST THE ONE A DRAW BINDS.**
@@ -3810,7 +3798,6 @@ fn conf_a_raw64_colour_is_the_aligned_pair_whichever_half_is_written_last() {
     assert!(w.contains("return vec2<u32>(pa[0], pa[1]);"), "the stored pair is (pa0, pa1):\n{w}");
 }
 
-// ---------------------------------------------------------------------------------------
 // THE GXMCONF PROGRAMS. `gxmconf.velf` (the GXM pipeline-state conformance app) draws its
 // real-shader scenes through these two containers, embedded in the app as
 // `gxmconf-src/gxmconf_shaders.h`. They are generated HERE, from the same assembler and
@@ -3818,7 +3805,6 @@ fn conf_a_raw64_colour_is_the_aligned_pair_whichever_half_is_written_last() {
 // header drifts from them. Regenerate with:
 //
 //   VITARS_BLESS_GXMCONF=1 cargo test -p vitars-shader --test conformance gxmconf
-// ---------------------------------------------------------------------------------------
 
 /// The app's vertex program: NDC position in `pa[0..4]` straight to clip position, and a U8N
 /// colour in `pa[4..8]` forwarded as TEXCOORD0.

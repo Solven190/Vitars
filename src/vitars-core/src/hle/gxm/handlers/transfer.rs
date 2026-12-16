@@ -6,7 +6,7 @@ use crate::host_calls::{GuestCtx, VitaState};
 /// and put the pixels of every CPU-readable (small) target back into guest memory before
 /// the wait returns. See `VitaState::complete_scene_now` for the failure this closes.
 ///
-/// >>> THIS RUNS AT THE TITLE'S OWN SYNC POINTS - `sceGxmFinish` and a
+/// THIS RUNS AT THE TITLE'S OWN SYNC POINTS - `sceGxmFinish` and a
 /// `sceGxmNotificationWait` on a scene's notification - AND NOWHERE ELSE. Those are the
 /// only places the hardware promises a CPU read of a render target sees the scene, so they
 /// are the only places a completion is owed; a title reading a target without one races
@@ -47,7 +47,7 @@ pub(in crate::vita) fn complete_scenes_through(ctx: &mut GuestCtx, st: &mut Vita
             .color
             .is_some_and(|c| c.width.max(1) * c.height.max(1) <= cap)
     };
-    // >>> IN SUBMISSION ORDER, WITH EVERYTHING THIS FRAME OWES IT. The hardware completes
+    // IN SUBMISSION ORDER, WITH EVERYTHING THIS FRAME OWES IT. The hardware completes
     // scenes in the order they were ended, so a probe that samples a cube whose faces ended
     // earlier in the same frame samples the RENDERED faces. Completing the probe alone
     // painted it from a cube nobody had drawn yet - the poison colour, the same wrong ambient
@@ -88,7 +88,7 @@ pub(in crate::vita) fn complete_scenes_through(ctx: &mut GuestCtx, st: &mut Vita
         st.pending_early = Some((st.current_thread(), start, n));
         return true;
     }
-    // >>> EVERY preceding scene of the frame comes along, not only the small ones: a small
+    // EVERY preceding scene of the frame comes along, not only the small ones: a small
     // target that SAMPLES a big pass rendered earlier in the same frame has to see THIS
     // frame's pass, as the hardware would have completed it first. MEASURED: completing
     // the small scenes alone changed two frames of a racer and of a hover title - their
@@ -110,7 +110,7 @@ pub(in crate::vita) fn complete_scenes_through(ctx: &mut GuestCtx, st: &mut Vita
             if *addr != c.data_addr {
                 continue;
             }
-            // >>> THE WHOLE TARGET, NOT ITS FIRST 4 KB. `apply_one` reads its region at `addr`
+            // THE WHOLE TARGET, NOT ITS FIRST 4 KB. `apply_one` reads its region at `addr`
             // (the latch's 4096-byte prefix, then under SMP the whole span it hashes against
             // the submission), and the write closure holds `ctx`, so the bytes are taken here
             // once, `probe_len` of them as the frame-end path does. MEASURED on a baseball
@@ -201,7 +201,7 @@ pub(in crate::vita) fn finish(ctx: &mut GuestCtx, st: &mut VitaState) -> crate::
     }
 }
 
-// --- the TRANSFER ENGINE ---------------------------------------------------------
+// the TRANSFER ENGINE
 //
 // A second, fixed-function path beside the 3D pipeline: it moves a rectangle of pixels
 // between two guest allocations with no scene, no shader and no render target. A title
@@ -340,8 +340,8 @@ pub(in crate::vita) fn transfer_copy(ctx: &mut GuestCtx) {
     };
     let linear = src_type & TRANSFER_TYPE_MASK == 0 && dst_type & TRANSFER_TYPE_MASK == 0;
     let same = sbpp == dbpp && transfer_kind(src_format) == transfer_kind(dst_format);
-    // >>> A LINEAR SOURCE INTO A SWIZZLED DESTINATION, where the destination's extent is
-    // >>> DETERMINED rather than assumed.
+    // A LINEAR SOURCE INTO A SWIZZLED DESTINATION, where the destination's extent is
+    // DETERMINED rather than assumed.
     //
     // A swizzled destination is addressed by `morton_index(x, y, pw, ph)`, which needs the
     // destination IMAGE's padded extent - and this call passes only a rectangle and a stride.
@@ -398,8 +398,8 @@ pub(in crate::vita) fn transfer_copy(ctx: &mut GuestCtx) {
             Some(src_type),
             Some(dst_type),
         );
-        // >>> AND THE GEOMETRY, because that is what a FIX for this needs and what the report
-        // >>> cannot be written without asking for twice.
+        // AND THE GEOMETRY, because that is what a FIX for this needs and what the report
+        // cannot be written without asking for twice.
         //
         // A swizzled destination is addressed by `morton_index(x, y, pw, ph)`, which needs the
         // destination IMAGE's power-of-two-padded extent - and this call passes only a
@@ -522,7 +522,7 @@ pub(in crate::vita) fn transfer_downscale(ctx: &mut GuestCtx) {
         0x0000_0000 | 0x0004_0000 | 0x0005_0000 | 0x0006_0000
     );
     let same_kind = sbpp == dbpp && transfer_kind(src_format) == transfer_kind(dst_format);
-    // >>> A PACKED format is averaged PER BIT FIELD rather than refused.
+    // A PACKED format is averaged PER BIT FIELD rather than refused.
     //
     // This used to take the byte-per-channel family and refuse everything else, so a title
     // downscaling a `U4U4U4U4` or `U5U6U5` surface got its destination left UNTOUCHED and a
@@ -561,7 +561,7 @@ pub(in crate::vita) fn transfer_downscale(ctx: &mut GuestCtx) {
             }
             v
         };
-        // >>> THE SOURCE BLOCK IN ONE READ, not two per output row.
+        // THE SOURCE BLOCK IN ONE READ, not two per output row.
         //
         // MEASURED in the desktop browser on a football title: this handler was 3.3% of the busy
         // worker - three calls a frame, each reading its source two rows at a time. Every

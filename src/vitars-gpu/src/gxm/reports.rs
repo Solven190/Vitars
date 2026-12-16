@@ -53,7 +53,7 @@ pub(super) fn rendered_alias(
         .copied()
         .filter(|&b| addr > b && addr - b <= RTT_ALIAS_SLACK)
         .max_by_key(|&b| b)?;
-    // >>> AN OFFSET INTO A TARGET IS ONLY THAT TARGET WHILE THE GUEST HAS NOT WRITTEN THERE.
+    // AN OFFSET INTO A TARGET IS ONLY THAT TARGET WHILE THE GUEST HAS NOT WRITTEN THERE.
     //
     // A live target's pixels are on the GPU, so the guest's bytes at a sub-rectangle of it
     // read EMPTY - the witness `rtt_alias_block` already uses for the exact-address case
@@ -182,7 +182,7 @@ pub(super) fn report_texture_budget_exceeded(
 ) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static WORST: AtomicUsize = AtomicUsize::new(0);
-    // >>> A NEW HIGH-WATER MARK IS NOT A NEW FINDING, and reporting every one of them
+    // A NEW HIGH-WATER MARK IS NOT A NEW FINDING, and reporting every one of them
     // turned this into the second-largest source of noise in a device capture: the working
     // set climbs a megabyte at a time (256, 260, 261, 263, 264 ...) and each step was a
     // fresh `warn`. MEASURED: 1,846 lines of it in one run, against a panel that keeps 96.
@@ -194,7 +194,7 @@ pub(super) fn report_texture_budget_exceeded(
         return;
     }
     WORST.store(mb, Ordering::Relaxed);
-    // >>> AND IT NAMES ITS OWN CAUSE. "Reduce the working set" is not actionable without
+    // AND IT NAMES ITS OWN CAUSE. "Reduce the working set" is not actionable without
     // knowing what the working set IS: a Vita cannot reference 264 MB of texture, so the
     // interesting question is which formats INFLATE on the way in - a PVRTC surface has no
     // WebGPU format and is decoded to RGBA8, which is an 8x expansion, while a BC one is
@@ -274,8 +274,8 @@ pub(super) fn report_texture_working_set(
     // ask whether compressing anything further is still buying something. See
     // [`texture_budget_pressure`].
     //
-    // >>> AT LEAST ONE BYTE: ZERO IS RESERVED FOR "NO FRAME HAS FINISHED YET", WHICH COUNTS
-    // >>> AS PRESSURE. A frame that bound no textures - a loading screen, a black fade -
+    // AT LEAST ONE BYTE: ZERO IS RESERVED FOR "NO FRAME HAS FINISHED YET", WHICH COUNTS
+    // AS PRESSURE. A frame that bound no textures - a loading screen, a black fade -
     // published a real 0 here, so the NEXT screen's first frames read as "unknown" and
     // re-encoded every BC texture they bound to ETC2 on a phone whose working set was 22 MB
     // of 477. MEASURED (a fighting title, runner job 085): the two worst display gaps of the run, 1.46 s
@@ -289,7 +289,7 @@ pub(super) fn report_texture_working_set(
         return;
     }
     WORST.store(mb, Ordering::Relaxed);
-    // >>> NAME THE ADAPTER WHEN THE ADAPTER IS THE REASON.
+    // NAME THE ADAPTER WHEN THE ADAPTER IS THE REASON.
     //
     // Without this the composition reads "x94 PVRTC, ~8x EXPANDED" on a device that CANNOT
     // do anything else, and every reader has to work out from the ABSENCE of refusal reports
@@ -326,7 +326,7 @@ pub(super) fn format_note(base_format: u32, resident: Residency) -> &'static str
         // The difference between a lossless handover and a second lossy pass, in the one
         // report anyone reads to find out where the megabytes went.
         Residency::Passthrough => return "uploaded COMPRESSED (guest blocks, guest mips)",
-        // >>> NAME THE FAMILY IT WAS ENCODED TO, not the one this line was written for.
+        // NAME THE FAMILY IT WAS ENCODED TO, not the one this line was written for.
         // This said "RE-ENCODED to BC" unconditionally, and a device capture caught it
         // saying so two lines under its own `RE-ENCODED to Etc2Rgb8` warning. The working-set
         // breakdown is the one report anyone reads to find out where the megabytes went, and
@@ -459,8 +459,8 @@ pub(super) fn gxm_viewport_rect(
 /// common - a DEPTH companion is a legitimate one-off, and a SAMPLE-COUNT change is this
 /// renderer's own per-frame `sample_depth` answer flipping.
 ///
-/// >>> "SIZE" WAS THE THIRD REASON AND IT IS GONE, because it was never a reason - it was
-/// >>> two render targets sharing one colour address being mistaken for one that resized.
+/// "SIZE" WAS THE THIRD REASON AND IT IS GONE, because it was never a reason - it was
+/// two render targets sharing one colour address being mistaken for one that resized.
 ///
 /// `rtt` is keyed by `(address, width, height)` now, so a different extent at a known
 /// address is a different target and a first sighting. MEASURED on a baseball title: this line
@@ -543,7 +543,7 @@ pub(super) fn report_rtt_reclaimed(n: usize, bytes: u64, left: usize, which: &[(
     if SAID.swap(true, Ordering::Relaxed) {
         return;
     }
-    // >>> AND WHICH ONES. A count says memory was returned; it cannot say whether the thing
+    // AND WHICH ONES. A count says memory was returned; it cannot say whether the thing
     // returned was a target something still SAMPLES, and those are different events with
     // the same number. A title whose crowd atlas is painted once during loading and read
     // for the rest of the run has exactly one symptom if this releases it - an empty
@@ -559,8 +559,8 @@ pub(super) fn report_rtt_reclaimed(n: usize, bytes: u64, left: usize, which: &[(
     );
 }
 
-/// >>> A DRAW BOUND A TEXTURE AT AN ADDRESS THIS RENDERER STILL HOLDS A RENDER TARGET FOR,
-/// >>> AND THE TWO ARE NOT THE SAME SIZE.
+/// A DRAW BOUND A TEXTURE AT AN ADDRESS THIS RENDERER STILL HOLDS A RENDER TARGET FOR,
+/// AND THE TWO ARE NOT THE SAME SIZE.
 ///
 /// The guest reuses memory. A render target it has finished with can be freed and an
 /// ordinary texture allocated over it, and `rtt` - offered to the
@@ -578,7 +578,7 @@ pub(super) fn report_rtt_reclaimed(n: usize, bytes: u64, left: usize, which: &[(
 ///
 /// Deduped per address per shape pair: a title that does this does it every frame.
 ///
-/// >>> `target` IS ONE OF POSSIBLY SEVERAL EXTENTS HELD AT THAT ADDRESS - the smallest.
+/// `target` IS ONE OF POSSIBLY SEVERAL EXTENTS HELD AT THAT ADDRESS - the smallest.
 /// `rtt` is keyed by `(address, width, height)` (see its doc comment), so an address can
 /// hold two live targets, and the caller fires this only when the bound extent matches
 /// NONE of them. For the single-target case - every title measured when this report was
@@ -858,8 +858,8 @@ pub(super) fn report_unfed_uniforms(key: u64, stage: &str, blob: &[u8]) {
     // * A MEMORY WINDOW: the vertex program chases the buffer's bound address with 0xE8
     //   loads and the draw snapshots its bytes (`VitaState::capture_mem_windows`).
     //
-    // >>> BOTH STAGES HAVE MEMORY WINDOWS, AND ASKING ONLY THE VERTEX ONE MADE THIS REPORT
-    // >>> ACCUSE 47 PAIRS OF READING ZERO WHEN THE QUESTION WAS NEVER PUT.
+    // BOTH STAGES HAVE MEMORY WINDOWS, AND ASKING ONLY THE VERTEX ONE MADE THIS REPORT
+    // ACCUSE 47 PAIRS OF READING ZERO WHEN THE QUESTION WAS NEVER PUT.
     // The fragment stage got its own window (`gxp_fmem`, captured from
     // `sceGxmSetFragmentUniformBuffer` - a different table from the vertex stage's) after
     // this report was written, and the `else` arm here was left handing back an empty list.
@@ -957,8 +957,8 @@ pub(super) fn report_attr_fill(
              fill is the convention and not a choice."
         );
     } else {
-        // >>> EVERY SUBJECT, ONE LINE EACH, AT DEBUG - because the census below keeps only
-        // >>> the FIRST and a count, and the count is not the question.
+        // EVERY SUBJECT, ONE LINE EACH, AT DEBUG - because the census below keeps only
+        // the FIRST and a count, and the count is not the question.
         //
         // A phone dump reads `count=88`: eighty-eight attributes whose surplus lanes this
         // renderer fills with 1.0, of which the panel names one. Whether that fill is right

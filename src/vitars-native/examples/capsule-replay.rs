@@ -62,7 +62,7 @@ fn dump_named_uniforms(stage: &str, prog_bytes: &[u8], sa: &[u8], windows: &[(u3
     // The window a uniform is read through is decided by its CONTAINER, and a container's
     // index is the buffer index. Container 14 is the default buffer, which is the SA bank.
     //
-    // >>> A CONTAINER'S HOME IS ITS OWN `base_sa`, NOT THE NUMBER 14.
+    // A CONTAINER'S HOME IS ITS OWN `base_sa`, NOT THE NUMBER 14.
     //
     // This mapped ONLY container 14 onto the SA bank and everything else onto a memory window,
     // and it is wrong for every program whose header sets `sa_base_from_container`: there each
@@ -296,7 +296,7 @@ fn main() {
     }
     let [path, out] = match positional.as_slice() {
         [p, o] => [p.clone(), o.clone()],
-        // >>> THE DEFAULT OUTPUT GOES BESIDE THE CAPSULE, NOT INTO THE WORKING DIRECTORY.
+        // THE DEFAULT OUTPUT GOES BESIDE THE CAPSULE, NOT INTO THE WORKING DIRECTORY.
         // A bare `capsule.png` lands wherever this was run from, which for a cargo example is
         // the workspace root - and a 2 MB replay screenshot sat there untracked for two days
         // before anyone noticed. Naming it after the input also means two replays of different
@@ -362,7 +362,7 @@ fn main() {
         cap.draw.render_state.viewport_enable
     );
 
-    // >>> THE TEXTURES, BECAUSE A BLACK DRAW IS AS OFTEN A BLACK TEXEL AS A BLACK SHADER.
+    // THE TEXTURES, BECAUSE A BLACK DRAW IS AS OFTEN A BLACK TEXEL AS A BLACK SHADER.
     //
     // A draw whose geometry is on screen and whose pixels are still black has exactly two
     // suspects, and the tool could name neither: what the shader computes, and what it
@@ -420,7 +420,7 @@ fn main() {
         );
     }
 
-    // >>> THE GEOMETRY, BECAUSE AN EMPTY DRAW'S FIRST QUESTION IS WHERE ITS VERTICES ARE.
+    // THE GEOMETRY, BECAUSE AN EMPTY DRAW'S FIRST QUESTION IS WHERE ITS VERTICES ARE.
     //
     // Every other line here describes state; none of them says what the mesh IS. A draw that
     // covers no pixel is either transformed off screen or was never a mesh in the first place,
@@ -487,7 +487,7 @@ fn main() {
         } else {
             eprintln!("    (no float attribute with three or more components - no position)");
         }
-        // >>> THE WHOLE ROW, WHEN THE DECLARED ATTRIBUTE READS AS NONSENSE.
+        // THE WHOLE ROW, WHEN THE DECLARED ATTRIBUTE READS AS NONSENSE.
         //
         // `VITARS_CAPSULE_DUMP_VERTS=<n>` prints the first `n` vertex rows as f32 lanes AND
         // as raw bytes. The attribute print above answers "what does the layout say this

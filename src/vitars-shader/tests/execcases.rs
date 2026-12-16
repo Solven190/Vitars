@@ -62,8 +62,8 @@ use common::{
     PLAUSIBLE_ATTEMPTS_WIDENED, PREC_AMBIGUOUS,
 };
 
-/// >>> THE INPUTS ONE PROGRAM'S CASE RUNS ON: the seeded fill, plus whatever plausible counts,
-/// >>> indices and pointers [`best_plausible_inputs`] CHOSE for it by running the reference.
+/// THE INPUTS ONE PROGRAM'S CASE RUNS ON: the seeded fill, plus whatever plausible counts,
+/// indices and pointers [`best_plausible_inputs`] CHOSE for it by running the reference.
 ///
 /// ONE statement, and it has to be: the case writer, the trace writer and the conditioning
 /// census all interpret the same program, and a trace taken on different inputs from the case's
@@ -71,12 +71,12 @@ use common::{
 /// about a program the case never ran. Three copies of a search is three chances to answer
 /// differently - the same argument `lane_value` itself carries one level down.
 ///
-/// >>> THE SEARCH SCORES ON THE COMPUTE RIG'S STAND-IN even for a program that will end up on
+/// THE SEARCH SCORES ON THE COMPUTE RIG'S STAND-IN even for a program that will end up on
 /// the render rig. It is choosing an INDEX, a STRIDE and a TRIP COUNT, none of which a texture
 /// decides, and building the render rig's texture environment per candidate would cost eight
 /// times over for an answer that cannot change. What a case is finally WRITTEN from is the real
 /// run at the call site, with that rig's own fetcher.
-/// >>> DOES THIS RUN LEAVE A DENORMAL WHERE THE CASE WILL CHECK ONE?
+/// DOES THIS RUN LEAVE A DENORMAL WHERE THE CASE WILL CHECK ONE?
 ///
 /// The expectation a case carries is the reference's finished register file, and a denormal in
 /// it is a value the GPU is free not to produce: WGSL permits flushing subnormals to zero, and
@@ -264,7 +264,7 @@ fn case_textures(unit: u8, coord: [f32; 4], lod: interp::TexLodArg) -> Option<[f
 fn rig_excludes(shader: &Shader) -> Option<Skip> {
     for instr in &shader.instrs {
         for s in &instr.srcs {
-            // >>> THE FACING FLAG IS NOT A GAP ANY MORE. Both wrappers pin
+            // THE FACING FLAG IS NOT A GAP ANY MORE. Both wrappers pin
             // `gxp_front_facing` to `true` - a compute dispatch has no facing, and the render
             // rig draws one triangle - so the reference is pinned to the same value and the
             // program is a case like any other. What that does NOT do is exercise the
@@ -472,10 +472,10 @@ fn write_every_blob_as_an_execution_case() {
         // alone and two different programs never share an input file.
         let seed = (program.hash ^ (program.hash >> 32)) as u32 | 1;
         let mem_words = mem_words_for(seed, &windows);
-        // >>> AND THE LANES THE PROGRAM READS AS COUNTS, INDICES AND POINTERS GET PLAUSIBLE
-        // >>> VALUES - CHOSEN BY RUNNING THE REFERENCE, not by trusting the rule that named
-        // >>> them. See `best_plausible_inputs`; its candidate 0 is the empty set, so a program
-        // >>> no candidate improves keeps exactly the inputs it had before this existed.
+        // AND THE LANES THE PROGRAM READS AS COUNTS, INDICES AND POINTERS GET PLAUSIBLE
+        // VALUES - CHOSEN BY RUNNING THE REFERENCE, not by trusting the rule that named
+        // them. See `best_plausible_inputs`; its candidate 0 is the empty set, so a program
+        // no candidate improves keeps exactly the inputs it had before this existed.
         let inputs = chosen_case_inputs(&shader, seed, &windows, &mem_words);
         let mut regs = seeded_case_regs(seed, &windows, &inputs);
 
@@ -487,7 +487,7 @@ fn write_every_blob_as_an_execution_case() {
                 _ => None,
             })
             .collect();
-        // >>> A PROGRAM THAT NEEDS A FRAGMENT STAGE GOES TO THE RENDER RIG, and everything else
+        // A PROGRAM THAT NEEDS A FRAGMENT STAGE GOES TO THE RENDER RIG, and everything else
         // stays on the compute one. Not a replacement: the compute rig's varying stand-in sees a
         // UV error of any size, while the render rig's real texture can only see one of at least
         // a texel - so moving an ordinary sampling program over would LOSE coverage.
@@ -504,7 +504,7 @@ fn write_every_blob_as_an_execution_case() {
                     continue;
                 }
             };
-            // >>> THE REWRITE IS COUNTED AGAINST THE INSTRUCTION STREAM, not trusted. A sample
+            // THE REWRITE IS COUNTED AGAINST THE INSTRUCTION STREAM, not trusted. A sample
             // the textual parse missed stays a real `textureSample` on an unquantised
             // coordinate, which COMPILES - so nothing downstream would notice, and the device's
             // subtexel rounding would be reported as a translation defect.
@@ -541,7 +541,7 @@ fn write_every_blob_as_an_execution_case() {
                 *slot = f32::from_bits(window_base(i));
             }
         }
-        // >>> EACH RIG'S REFERENCE FETCHES WHAT THAT RIG'S MODULE SAMPLES. The compute rig's
+        // EACH RIG'S REFERENCE FETCHES WHAT THAT RIG'S MODULE SAMPLES. The compute rig's
         // module carries a stand-in function; the render rig's binds a real texture, so the
         // reference reads that texture's own texels. A call site that handed one rig the other's
         // fetcher would report every sampling program as a translation defect.
@@ -566,7 +566,7 @@ fn write_every_blob_as_an_execution_case() {
         } else {
             interp::TexEnv::sampling(&case_textures)
         };
-        // >>> COUNT WHETHER THE LOADS ACTUALLY LANDED. A load outside every window reads ZERO on
+        // COUNT WHETHER THE LOADS ACTUALLY LANDED. A load outside every window reads ZERO on
         // both sides by design, so a program whose addresses all miss AGREES without having
         // checked anything - a coverage illusion that pass/fail cannot show. The addresses come
         // from the program's own arithmetic over a SEEDED register file, and a register that
@@ -606,7 +606,7 @@ fn write_every_blob_as_an_execution_case() {
         nonzero_pairs(0, 0, &regs.r, &prec, &mut pairs);
         nonzero_pairs(1, CASE_BANK_LANES, &regs.o, &prec, &mut pairs);
         nonzero_pairs(2, CASE_BANK_LANES * 2, &regs.i, &prec, &mut pairs);
-        // >>> `pa` IS AN OUTPUT TOO. A fragment program's colour can live there
+        // `pa` IS AN OUTPUT TOO. A fragment program's colour can live there
         // (`ColorOutput::NonNativePa`), and while this bank went uncaptured such a program's
         // whole effect was invisible: 176 of 1,025 cases expected an all-zero register file.
         // Its baseline is the SEEDED input, so only what the program changed travels.
@@ -618,7 +618,7 @@ fn write_every_blob_as_an_execution_case() {
         if pairs.is_empty() {
             trivial += 1;
         }
-        // >>> THE TWO FRAGMENT-STAGE RESULTS ARE PART OF THE ANSWER, not bookkeeping. A
+        // THE TWO FRAGMENT-STAGE RESULTS ARE PART OF THE ANSWER, not bookkeeping. A
         // translation that dropped a `kill` leaves every register agreeing and still paints a
         // pixel the hardware discards; one that wrote the depth from the wrong channel leaves
         // every register agreeing and sorts the pixel wrongly.
@@ -664,7 +664,7 @@ fn write_every_blob_as_an_execution_case() {
         );
         written += 1;
 
-        // >>> AND THE BACK-FACING ARM, for the programs that read the facing global.
+        // AND THE BACK-FACING ARM, for the programs that read the facing global.
         //
         // `GLOBAL[16]` is pinned to `true` by BOTH wrappers and by the reference, which is what
         // makes such a program an ordinary case at all - neither side models a rasteriser. The
@@ -739,7 +739,7 @@ fn write_every_blob_as_an_execution_case() {
         }
     }
 
-    // >>> THE RENDER RIG'S TEXELS TRAVEL AS A FILE, not as a generator the runner reimplements.
+    // THE RENDER RIG'S TEXELS TRAVEL AS A FILE, not as a generator the runner reimplements.
     // A second copy of the avalanche in JS would be a second thing to keep in step, and a drift
     // would hand the GPU different texels from the reference and be reported as a translation
     // defect - the same reason the guest-memory windows travel as bytes.
@@ -791,8 +791,8 @@ fn write_every_blob_as_an_execution_case() {
         for (op, n) in ranked {
             println!("    {n:>5}  {op}");
         }
-        // >>> AND ONE ENTRY IN THAT LIST IS NOT A COVERAGE GAP AT ALL, so it is named rather
-        // >>> than left to read as one.
+        // AND ONE ENTRY IN THAT LIST IS NOT A COVERAGE GAP AT ALL, so it is named rather
+        // than left to read as one.
         //
         // The step budget is hit by a golf title's world vertex programs, which run a loop
         // around a memory load whose trip count comes from a REGISTER. In a real draw that
@@ -829,8 +829,8 @@ fn write_every_blob_as_an_execution_case() {
              a float's bit pattern instead."
         );
     }
-    // >>> AND THE SKIPS TRAVEL WITH THE CASES, BECAUSE THE RUNNER REPORTS THE PASS RATE AND
-    // >>> THE PASS RATE IS NOT THE COVERAGE.
+    // AND THE SKIPS TRAVEL WITH THE CASES, BECAUSE THE RUNNER REPORTS THE PASS RATE AND
+    // THE PASS RATE IS NOT THE COVERAGE.
     //
     // A blob that never became a case is not a program that agreed - it is a program nothing
     // checked. `gxpexec` prints "1,029 cases: 861 exact ..." and has no way to know that 122
@@ -860,8 +860,8 @@ fn write_every_blob_as_an_execution_case() {
     println!("\n  corpus written to {}", out.display());
 }
 
-/// >>> A CONDITIONAL WRITE THAT DISAGREES ABOUT A LANE'S VIEW LEAVES IT AMBIGUOUS, and a
-/// >>> straight-line program is untouched by that conservatism.
+/// A CONDITIONAL WRITE THAT DISAGREES ABOUT A LANE'S VIEW LEAVES IT AMBIGUOUS, and a
+/// straight-line program is untouched by that conservatism.
 ///
 /// MEASURED on `gxp-all__hs-gxp__frag_81fa9a10`: `r[10]` is written as an F16 PAIR, then copied
 /// whole (`r[10] = sa[34] | 0u`, this ISA's integer move) inside an `if` that did not run. The
@@ -986,7 +986,7 @@ fn step_both_halves(v: f32, up: bool) -> f32 {
     f32::from_bits((hi << 16) | lo)
 }
 
-/// >>> AT WHICH PRECISION IS EACH SEEDED REGISTER ACTUALLY READ?
+/// AT WHICH PRECISION IS EACH SEEDED REGISTER ACTUALLY READ?
 ///
 /// The census nudges the inputs and watches the output move. For that to mean anything the
 /// nudge has to be a step the program can SEE, and one f32 ULP is roughly 8192 times finer
@@ -1028,8 +1028,8 @@ fn seeded_read_precision(shader: &Shader) -> (Vec<Option<bool>>, Vec<Option<bool
     (pa, sa)
 }
 
-/// >>> CAN A CASE EVEN ANSWER THE QUESTION IT IS ASKED? A DIVERGENCE OVER AN ILL-CONDITIONED
-/// >>> PROGRAM MEANS NOTHING, AND NOTHING IN THE RIG COULD SAY WHICH ONES THOSE WERE.
+/// CAN A CASE EVEN ANSWER THE QUESTION IT IS ASKED? A DIVERGENCE OVER AN ILL-CONDITIONED
+/// PROGRAM MEANS NOTHING, AND NOTHING IN THE RIG COULD SAY WHICH ONES THOSE WERE.
 ///
 /// `gxpexec` compares the GPU register file against this crate's reference and reports the
 /// difference in ULPs. That comparison assumes the program is STABLE: that a legitimate
@@ -1104,7 +1104,7 @@ fn how_far_a_one_ulp_input_wobble_moves_each_case() {
         // way rather than leaving the reader to assume one.
         let half_nudged = pa_prec.iter().chain(sa_prec.iter()).filter(|p| **p == Some(true)).count();
         let full_nudged = pa_prec.iter().chain(sa_prec.iter()).filter(|p| **p == Some(false)).count();
-        // >>> THE NUDGE IS APPLIED TO THE INPUTS THE CASE ACTUALLY RUNS ON, which are no longer
+        // THE NUDGE IS APPLIED TO THE INPUTS THE CASE ACTUALLY RUNS ON, which are no longer
         // the seed alone. A conditioning verdict measured over different inputs from the case's
         // is a verdict about a program the case never ran - and this census exists precisely to
         // say whether a case can answer the question it is asked.
@@ -1121,7 +1121,7 @@ fn how_far_a_one_ulp_input_wobble_moves_each_case() {
             }
             v
         };
-        // >>> AN OVERRIDDEN LANE IS NOT NUDGED. It holds a count, an index or a pointer, and
+        // AN OVERRIDDEN LANE IS NOT NUDGED. It holds a count, an index or a pointer, and
         // stepping one of those by an ULP is not a small perturbation - it is a DIFFERENT index,
         // which would report the program's own addressing as instability. The window bases are
         // left alone for exactly the same reason, and always were.
@@ -1206,7 +1206,7 @@ fn how_far_a_one_ulp_input_wobble_moves_each_case() {
     for (_, w, _, _, _) in &rows {
         *tally.entry(bucket(*w)).or_default() += 1;
     }
-    // >>> HOW MANY PROGRAMS WERE NUDGED AT WHICH QUANTUM, said out loud. Before this the
+    // HOW MANY PROGRAMS WERE NUDGED AT WHICH QUANTUM, said out loud. Before this the
     // census applied one f32 ULP to everything and understated every 16-bit program by about
     // 8192x, and nothing in its output could have told you so.
     let any_half = rows.iter().filter(|r| r.3 > 0).count();
@@ -1234,8 +1234,8 @@ fn how_far_a_one_ulp_input_wobble_moves_each_case() {
     }
 }
 
-/// >>> A FULL-PRECISION MOVE CARRIES THE VIEW OF WHAT IT MOVED, and this is the rule that says
-/// >>> so. See [`written_lane_precision`].
+/// A FULL-PRECISION MOVE CARRIES THE VIEW OF WHAT IT MOVED, and this is the rule that says
+/// so. See [`written_lane_precision`].
 ///
 /// Without it the two loudest rows in the whole corpus differential were a NaN's SIGN BIT read
 /// as a 4.2-billion-ULP disagreement, because the lane's last writer was an f32 move over a word
@@ -1278,7 +1278,7 @@ fn a_full_precision_move_carries_the_view_of_what_it_moved() {
     assert!(prec.keys().all(|(b, _)| *b < 4), "sa must not travel: {prec:?}");
     assert_eq!(prec.get(&(3, 0)), Some(&1), "the pa lane the arithmetic filled is half: {prec:?}");
 
-    // >>> AND THE INTEGER MOVE IS `OR` WITH ZERO, which is how this ISA spells a word copy -
+    // AND THE INTEGER MOVE IS `OR` WITH ZERO, which is how this ISA spells a word copy -
     // there is no move opcode in the integer group. `cw-rr-corpus__frag_86687980` ends `r[0]`
     // with one, over a word holding two halves, and while it went unrecognised the two sides
     // read `0x43d2fe00` against `0x43d27e00`: one bit apart, the SIGN of a NaN.
@@ -1314,8 +1314,8 @@ fn a_full_precision_move_carries_the_view_of_what_it_moved() {
     assert_eq!(written_lane_precision(&half_mov).get(&(1, 0)), Some(&1));
 }
 
-/// >>> WHERE DO THE TWO SIDES FIRST DISAGREE? The differential says a 183-instruction program's
-/// >>> register file is wrong at the end, which is not something anyone can fix.
+/// WHERE DO THE TWO SIDES FIRST DISAGREE? The differential says a 183-instruction program's
+/// register file is wrong at the end, which is not something anyone can fix.
 ///
 /// This records a checksum of the whole register file at every TOP-LEVEL instruction boundary,
 /// on both sides, and writes a case the browser runner (`gxptrace.mjs`) grades: the first
@@ -1413,8 +1413,8 @@ fn write_one_blob_as_a_trace_case() {
     );
 }
 
-/// >>> A HALF-PRECISION FLOAT TEST READS ITS OPERANDS AS HALVES, and one hardwired default in
-/// >>> the reference meant it did not.
+/// A HALF-PRECISION FLOAT TEST READS ITS OPERANDS AS HALVES, and one hardwired default in
+/// the reference meant it did not.
 ///
 /// `read_channel` is `read_channel_prec(.., Prec::F32)`, so the reference read a VTST in the F16
 /// pipeline as whole 32-bit floats while `emit_test` read it at `Prec::of(instr)` - as halves.
@@ -1517,8 +1517,8 @@ fn a_half_precision_float_test_reads_its_operands_as_halves() {
     );
 }
 
-/// >>> WHICH SEEDED LANES DOES EACH PROGRAM READ AS AN INTEGER, AND WHAT DOES CHOOSING A
-/// >>> PLAUSIBLE ONE ACTUALLY BUY - BOTH ARMS, ONE BUILD, ONE RUN.
+/// WHICH SEEDED LANES DOES EACH PROGRAM READ AS AN INTEGER, AND WHAT DOES CHOOSING A
+/// PLAUSIBLE ONE ACTUALLY BUY - BOTH ARMS, ONE BUILD, ONE RUN.
 ///
 /// 21d's own "do this next" named one lever and three symptoms: cases whose every written lane
 /// is zero, cases whose every guest-memory load misses every bound window, and cases whose
@@ -1561,7 +1561,7 @@ fn which_seeded_lanes_each_program_reads_as_integers() {
         all_missed: bool,
         spun: bool,
         wrote_nothing: bool,
-        /// >>> WRITTEN LANES HOLDING A NON-ZERO VALUE - the counter the widened band needs and
+        /// WRITTEN LANES HOLDING A NON-ZERO VALUE - the counter the widened band needs and
         /// `wrote_nothing` is too coarse to be.
         ///
         /// The widened band hands a lane a small INTEGER BIT PATTERN that something reads as a
@@ -1680,7 +1680,7 @@ fn which_seeded_lanes_each_program_reads_as_integers() {
                         || regs.pa.iter().zip(baseline.iter()).any(|(a, b)| a.to_bits() != b.to_bits());
                     arm.wrote_nothing = !wrote;
                     score.wrote_something = wrote;
-                    // >>> A DENORMAL IS NOT A ZERO, and counting it as one would hide exactly the
+                    // A DENORMAL IS NOT A ZERO, and counting it as one would hide exactly the
                     // thing this counter exists to see: `4` read as a float is `5.6e-45`, and a
                     // program whose arithmetic that flattens produces values that are not zero
                     // and not distinguishable from it by any expectation worth checking.
@@ -1718,11 +1718,11 @@ fn which_seeded_lanes_each_program_reads_as_integers() {
             }
         }
         let (b, _) = run(&picked);
-        // >>> LIKE WINDOWS. A load count from an interpretation that SPUN is 1.8 million loads
+        // LIKE WINDOWS. A load count from an interpretation that SPUN is 1.8 million loads
         // of a loop the program never runs, and it swamps both arms' totals with one number that
         // is not about coverage at all. Only a program that terminated in BOTH arms contributes
         // its loads, so the percentage compares the same programs on both sides.
-        // >>> AND THE SAME WINDOW FOR `nonzero_written`, for the same reason and a sharper one:
+        // AND THE SAME WINDOW FOR `nonzero_written`, for the same reason and a sharper one:
         // an arm that SPUN wrote nothing this counter can see, so a program that spun before and
         // terminates now would add its whole register file to one side of a comparison meant to
         // show whether values were LOST. That is a rise manufactured by the fix it is auditing.
@@ -1738,7 +1738,7 @@ fn which_seeded_lanes_each_program_reads_as_integers() {
             still_spinning.push(name.clone());
         }
         if b.wrote_nothing {
-            // >>> WHAT THE PROGRAM IS, not only that it wrote nothing. Measured for the 17: a
+            // WHAT THE PROGRAM IS, not only that it wrote nothing. Measured for the 17: a
             // program that reads no seeded lane at all cannot be reached by ANY choice of
             // inputs, so counting it against the seed is counting it against the wrong thing.
             let effective =
@@ -1785,7 +1785,7 @@ fn which_seeded_lanes_each_program_reads_as_integers() {
     ] {
         println!("{label:<38}{a:>16}{b:>16}");
     }
-    // >>> THE COUNTER THAT WOULD HAVE TO FALL FOR THIS TO HAVE BEEN A BAD BARGAIN. See
+    // THE COUNTER THAT WOULD HAVE TO FALL FOR THIS TO HAVE BEEN A BAD BARGAIN. See
     // `Arm::nonzero_written`: the widened band trades a lane's float view for its integer one,
     // and the way that goes wrong is silent - every counter above improves while the arithmetic
     // flattens to denormals and the case's expectation becomes zeros that agree with anything.
@@ -1823,7 +1823,7 @@ fn which_seeded_lanes_each_program_reads_as_integers() {
     }
 }
 
-/// >>> WHAT ONE PROGRAM READS EACH SEEDED LANE AS, instruction by instruction.
+/// WHAT ONE PROGRAM READS EACH SEEDED LANE AS, instruction by instruction.
 ///
 /// The corpus census says which POPULATIONS a per-program seed could reach. When the answer is
 /// "none of them", the next question is why - and a count of lanes cannot answer it. This prints
@@ -1915,15 +1915,13 @@ fn print_one_programs_seeded_lane_roles() {
     }
 }
 
-// =================================================================================================
-// >>> THE PER-PROGRAM INPUT RULES, PINNED.
+// THE PER-PROGRAM INPUT RULES, PINNED.
 //
 // Each of the four below is a rule that was WRONG first and measured second, and each of them
 // fails loudly under this test with the wrong version restored. A dataflow analysis is exactly
 // the kind of code that agrees with itself while answering nothing - the first version of this
 // one reported 84 of a program's 56 seeded lanes "read both ways" and looked like a finished
 // instrument - so the rules are asserted rather than described.
-// =================================================================================================
 
 /// Build one instruction for the rule tests below.
 fn pin_instr(op: Op, dest: Option<Operand>, write_mask: [bool; 4], srcs: Vec<Operand>) -> Instr {
@@ -1944,7 +1942,7 @@ fn pin_shader(instrs: Vec<Instr>) -> Shader {
     Shader { kind: ProgramKind::Vertex, instrs }
 }
 
-/// >>> AN OPERAND READS THE REGISTERS ITS SWIZZLE NAMES, NOT FOUR CONSECUTIVE ONES.
+/// AN OPERAND READS THE REGISTERS ITS SWIZZLE NAMES, NOT FOUR CONSECUTIVE ONES.
 ///
 /// MEASURED: with the fixed four-register span, a football title's skinning program read
 /// `pa[4..=7]` as a float at an instruction that reads only `pa[4]` - and `pa[7]` is a guest byte
@@ -1987,7 +1985,7 @@ fn a_source_operand_reads_the_registers_its_swizzle_names() {
     assert_eq!(src_lanes(&load, 0), Some((3, vec![4])), "an address ignores the swizzle");
 }
 
-/// >>> A VALUE READ OUT OF A BOUND RESOURCE DOES NOT COME FROM THE REGISTER THAT NAMED IT.
+/// A VALUE READ OUT OF A BOUND RESOURCE DOES NOT COME FROM THE REGISTER THAT NAMED IT.
 ///
 /// MEASURED, and it was the entire remainder of the first honest run: a skinning program loads a
 /// matrix row through `pa[4]` and multiplies that row as a FLOAT. Carrying the pointer's roots
@@ -2018,8 +2016,8 @@ fn a_loaded_value_does_not_inherit_its_addresss_origins() {
     assert!(pa[9].wants_an_integer(), "so the pointer is eligible for a plausible integer");
 }
 
-/// >>> A LANE READ AS A FLOAT BY ANYTHING KEEPS ITS FLOAT, AND ONE WHOSE ONLY FLOAT READER
-/// >>> TRUNCATES IT GETS A SMALL INDEX INSTEAD.
+/// A LANE READ AS A FLOAT BY ANYTHING KEEPS ITS FLOAT, AND ONE WHOSE ONLY FLOAT READER
+/// TRUNCATES IT GETS A SMALL INDEX INSTEAD.
 ///
 /// The two halves are one rule and they fail in opposite directions. A lane that some float
 /// multiply reads cannot hold an integer bit pattern - `4` is the denormal `5.6e-45` and drives
@@ -2065,8 +2063,8 @@ fn only_an_unmixed_lane_is_substituted_and_a_truncated_one_gets_a_float() {
     assert!(inputs.iter().all(|(l, _)| *l != 8), "pa[8] must not be substituted");
 }
 
-/// >>> THE WIDENED BAND IS OFFERED ONLY TO A PROGRAM THAT COVERS NOTHING, and it is the ONLY
-/// >>> thing that can hand a value to a lane something reads as a float.
+/// THE WIDENED BAND IS OFFERED ONLY TO A PROGRAM THAT COVERS NOTHING, and it is the ONLY
+/// thing that can hand a value to a lane something reads as a float.
 ///
 /// The narrow roles refuse a both-ways lane for a good reason - a small integer's bit pattern is
 /// a denormal, and a float reader would get zero - and that refusal left 57 programs whose every
@@ -2099,7 +2097,7 @@ fn the_widened_band_reaches_a_both_ways_lane_only_when_there_is_nothing_to_lose(
     assert!(!pa[8].wants_an_integer() && !pa[8].wants_a_small_float(), "no narrow role takes it");
     assert!(plausible_inputs(&shader, 1, 1).is_empty(), "and the narrow band offers nothing");
 
-    // >>> EVERY WIDENED DRAW HANDS IT A SMALL WHOLE FLOAT, AND NEVER A SUBNORMAL. A second arm
+    // EVERY WIDENED DRAW HANDS IT A SMALL WHOLE FLOAT, AND NEVER A SUBNORMAL. A second arm
     // offering the integer's raw BIT PATTERN was built and refuted on the GPU: `11` as a float
     // is `1.5e-44`, the GPU flushes it and the reference does not, and at a `vtst` that flips a
     // predicate and sends the two sides down different branches from instruction 2. See
@@ -2118,7 +2116,7 @@ fn the_widened_band_reaches_a_both_ways_lane_only_when_there_is_nothing_to_lose(
         );
     }
 
-    // >>> THE GATE, CLOSED. A program that lands a load is never offered the band, even when
+    // THE GATE, CLOSED. A program that lands a load is never offered the band, even when
     // every widened draw would have scored better - which is exactly what this scorer says.
     let mut widened_seen = false;
     let (picked, _) = best_plausible_inputs(&shader, 1, |o| {
@@ -2134,7 +2132,7 @@ fn the_widened_band_reaches_a_both_ways_lane_only_when_there_is_nothing_to_lose(
     assert!(!widened_seen, "the narrow band offers nothing here, so NOTHING may be tried");
     assert!(picked.is_empty(), "and a program with coverage keeps the inputs it had");
 
-    // >>> THE GATE, OPEN. The same program landing none of its loads reaches the band, and the
+    // THE GATE, OPEN. The same program landing none of its loads reaches the band, and the
     // draw that lands one wins.
     let (picked, score) = best_plausible_inputs(&shader, 1, |o| PlausibleScore {
         terminated: true,
@@ -2163,14 +2161,14 @@ fn the_widened_band_reaches_a_both_ways_lane_only_when_there_is_nothing_to_lose(
     assert!(!widened_seen, "no load issued is not a load missed");
 }
 
-/// >>> A CANDIDATE WHOSE EXPECTATION IS A DENORMAL LOSES A TIE, and nothing more than a tie.
+/// A CANDIDATE WHOSE EXPECTATION IS A DENORMAL LOSES A TIE, and nothing more than a tie.
 ///
 /// MEASURED, and it cost a whole corpus run: the widened band's first run turned 5 divergences
 /// into 23, and **18 of the new ones were one non-defect** - a reference of `0x0000000b` against
 /// a GPU zero, graded as 11 ULP of translation error. WGSL permits flushing subnormals, every
 /// backend the runner reaches does it, and the emitter was right every time.
 ///
-/// >>> AND IT WAS A VETO FOR EXACTLY ONE RUN, which is the part worth keeping. Refusing such a
+/// AND IT WAS A VETO FOR EXACTLY ONE RUN, which is the part worth keeping. Refusing such a
 /// candidate outright also threw away every OTHER lane it checked: the same search scored 89.8%
 /// of guest loads landing inside a window as a preference and 61.5% as a veto. The right place
 /// for the rule turned out to be the GRADER - `gxpexec.mjs` now names a subnormal-against-zero
@@ -2198,7 +2196,7 @@ fn a_candidate_whose_expectation_is_a_denormal_loses_a_tie_and_only_a_tie() {
     assert!(!picked.is_empty(), "a denormal lane does not outweigh 999 loads that landed");
     assert_eq!(score.loads_inside, 999);
 
-    // >>> BUT AT EQUAL COVERAGE THE CLEAN ONE WINS. Every candidate lands one load; only the
+    // BUT AT EQUAL COVERAGE THE CLEAN ONE WINS. Every candidate lands one load; only the
     // first draw's expectation carries a denormal, so the search must move off it.
     let mut seen_clean = false;
     let (picked, score) = best_plausible_inputs(&shader, 1, |o| {
@@ -2218,7 +2216,7 @@ fn a_candidate_whose_expectation_is_a_denormal_loses_a_tie_and_only_a_tie() {
     assert!(!score.writes_a_denormal, "and at equal coverage the one without a denormal wins");
 }
 
-/// >>> THE SEARCH CANNOT RETURN SOMETHING WORSE THAN THE INPUTS THERE WERE BEFORE IT EXISTED.
+/// THE SEARCH CANNOT RETURN SOMETHING WORSE THAN THE INPUTS THERE WERE BEFORE IT EXISTED.
 ///
 /// That is the whole safety argument for substituting anything at all, and it rests on one line:
 /// candidate 0 is the EMPTY override set. MEASURED that it matters - handing every integer-only
@@ -2266,7 +2264,7 @@ fn the_input_search_falls_back_to_the_inputs_that_were_there_before() {
     assert!(!picked.is_empty(), "a candidate that lands a load must win");
 }
 
-/// >>> A BRANCH SKIPS A RANGE, NOT A PROGRAM.
+/// A BRANCH SKIPS A RANGE, NOT A PROGRAM.
 ///
 /// `written_lane_precision` answers "is a write in reach of a branch" with one flag over the
 /// whole shader, and for the question IT asks that costs nothing. Here it costs everything: this

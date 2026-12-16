@@ -266,7 +266,7 @@ fn unroll_repeats(code: &[u64], instrs: Vec<crate::ir::Instr>) -> (Vec<crate::ir
     let mut starts = Vec::with_capacity(code.len() + 1);
     for (at, (mut instr, &word)) in instrs.into_iter().zip(code).enumerate() {
         starts.push(out.len());
-        // >>> AN SMBO'S BASE, APPLIED WHERE IT IS ESTABLISHED AND BLOCKING WHERE IT IS NOT.
+        // AN SMBO'S BASE, APPLIED WHERE IT IS ESTABLISHED AND BLOCKING WHERE IT IS NOT.
         //
         // An SMBO itself emits nothing - it only sets the state - and is never blocked on its
         // own account unless it programs a slot this does not model (`smbo_src1_base` returns
@@ -391,7 +391,7 @@ fn unroll_repeats(code: &[u64], instrs: Vec<crate::ir::Instr>) -> (Vec<crate::ir
             });
             continue;
         };
-        // >>> THE GROUP-0x15 GUARD: its repeat's STEPS are measured, its SLOT NUMBERS are not.
+        // THE GROUP-0x15 GUARD: its repeat's STEPS are measured, its SLOT NUMBERS are not.
         //
         // The one repeating IMAD32 in any corpus runs under a state whose three non-zero slots
         // all carry the same increment, so which of them the destination and src0 sit on cannot
@@ -615,7 +615,7 @@ fn validate_imad_step_pairs(instrs: &mut [crate::ir::Instr]) {
     let mut blocked_at: Vec<(usize, &'static str)> = Vec::new();
     for at in 0..instrs.len() {
         let Some(_high) = step(&instrs[at]) else { continue };
-        // >>> AND A LONE STEP IS EMITTED TOO, because the pair closure DETERMINES each half.
+        // AND A LONE STEP IS EMITTED TOO, because the pair closure DETERMINES each half.
         //
         // The refusal here said "only the pair's net result is established". That was true of
         // the PAIR and not of the step: a pair composes to exactly `x * y + z` only if the high
@@ -802,7 +802,7 @@ pub fn decode_shader(program: &Program) -> Shader {
 
 /// The bank an operand of the SECONDARY program really names - see [`decode_secondary_shader`].
 ///
-/// >>> A GLOBAL (SPECIAL hardware) REGISTER STAYS ONE. The exemption list is the SPECIAL
+/// A GLOBAL (SPECIAL hardware) REGISTER STAYS ONE. The exemption list is the SPECIAL
 /// bank's, and FPCONSTANT is only half of that bank: the other half, selected by bit `0x40` of
 /// the same number, is the hardware register file. Forcing it to SA turned a read of `TILEXY`
 /// (`GLOBAL[43]`) in a shooter's edge-mask secondary into `SA[43]` - a register 29 past the 14
@@ -845,7 +845,7 @@ pub fn decode_secondary_shader(program: &Program) -> Shader {
             // Everything but an internal register, a constant and an inline IMMEDIATE becomes
             // SA - the spec's own exemption list. (The index-register file is not a bank at all.)
             //
-            // >>> THE IMMEDIATE USED TO BE FORCED TOO, on the belief that "an inline immediate is
+            // THE IMMEDIATE USED TO BE FORCED TOO, on the belief that "an inline immediate is
             // not an operand in this IR". It became one (`Bank::Immediate`, the extension row's
             // IMM6), and the force turned `#0` into `SA[0]`. MEASURED: a football title's skinned
             // program (`122a883ec212c8d9`, secondary #22 `0x3882052283400000`) zeroes the two

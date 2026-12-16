@@ -68,7 +68,7 @@ impl GxmRenderer {
             self.gxp.pump_deferred_encodes(device, queue);
             self.ts = reclaim_ts();
         }
-        // >>> LAST FRAME'S STAGING CHUNKS COME BACK HERE, and here is the only place they
+        // LAST FRAME'S STAGING CHUNKS COME BACK HERE, and here is the only place they
         // safely can. `recall` may only run once the submit that consumed them has
         // happened, and this renderer does not own the submit - the encoder is the
         // CALLER'S and it is finished and queued after `encode_chain` returns. The top of
@@ -76,7 +76,7 @@ impl GxmRenderer {
         // one went through. See `GxmRenderer::gxp_staging`.
         if let Some(belt) = self.gxp_staging.as_mut() {
             belt.recall();
-            // >>> AND GIVE A BURST'S CHUNKS BACK. The belt's free list never shrinks, so a
+            // AND GIVE A BURST'S CHUNKS BACK. The belt's free list never shrinks, so a
             // course load's high-water mark stayed mapped for the whole run: MEASURED in the
             // desktop browser (a golf title's GPU census `long4`) 36 chunks / 147 MB, against a
             // steady frame that uses one or two. Every ten seconds, keep a reserve and
@@ -105,7 +105,7 @@ impl GxmRenderer {
         self.retired_buffers.extend(evicted);
         // A new frame for the store mirrors' ordering rule - see `store_mirror`.
         self.gxp.store_mirrors.frame += 1;
-        // >>> DROP THE PASS ARENAS ONLY A LOAD FRAME REACHED. A slot exists per pass ORDINAL
+        // DROP THE PASS ARENAS ONLY A LOAD FRAME REACHED. A slot exists per pass ORDINAL
         // (times the ring), so the count is the most passes any one frame ever opened and
         // each slot keeps the largest size it ever needed: MEASURED in the desktop browser
         // (a golf title's GPU census `long4`) ~300 `gxp-vbo` + ~250 `gxp-ubo`/`gxp-ibo`,
@@ -125,11 +125,11 @@ impl GxmRenderer {
             }
         }
         enc(&ENC.buffers_destroyed, self.retired_buffers.len() as u64);
-        // >>> TIMED AND COUNTED, because freeing GPU memory is GPU-PROCESS work and the
+        // TIMED AND COUNTED, because freeing GPU memory is GPU-PROCESS work and the
         // stall report had no lane for it. See `RESOURCES_DESTROYED_THIS_FRAME`.
         let t_destroy = Stopwatch::start();
         let n_destroyed = self.retired_buffers.len() + self.retired_textures.len();
-        // >>> KEPT, NOT FREED. Handing these back to the next frame that wants the same
+        // KEPT, NOT FREED. Handing these back to the next frame that wants the same
         // size is what removes the allocation a later `write_buffer` would have paid for -
         // see `BufferPool` for the stall that argues it. Over the cap they are destroyed,
         // so the memory ceiling is unchanged.
@@ -151,7 +151,7 @@ impl GxmRenderer {
         // A new frame starts at pass ordinal 0, so pass N of this frame reuses the arenas
         // pass N of the last frame used. See `gxp_arenas`.
         self.gxp_arena_slot = 0;
-        // >>> AND THE FRAME ROTATES WHICH COPY OF EACH PASS'S ARENAS IT WRITES INTO.
+        // AND THE FRAME ROTATES WHICH COPY OF EACH PASS'S ARENAS IT WRITES INTO.
         //
         // MEASURED on the user's phone, one gameplay window: a SINGLE
         // `queue.write_buffer` of 298 KB BLOCKED for 309.6 ms - the whole of that frame's
@@ -185,7 +185,7 @@ impl GxmRenderer {
         BUFFERS_MADE_THIS_FRAME.store(0, std::sync::atomic::Ordering::Relaxed);
         PIPELINES_BUILT_THIS_FRAME.store(0, std::sync::atomic::Ordering::Relaxed);
         CREATE_US_THIS_FRAME.store(0, std::sync::atomic::Ordering::Relaxed);
-        // >>> THE ONLY PLACE THE RESIDENT HEAPS MAY CHANGE IDENTITY.
+        // THE ONLY PLACE THE RESIDENT HEAPS MAY CHANGE IDENTITY.
         //
         // A prepared draw carries an OFFSET; the buffer it addresses is read at encode time.
         // Recreating a heap while a chain is in flight would silently re-point every draw
@@ -215,12 +215,12 @@ impl GxmRenderer {
             }
         }
         let resident_ms = t_resident.ms();
-        // >>> A BATCH STILL PENDING HERE IS A MISSED FLUSH FROM THE PREVIOUS FRAME, and it
+        // A BATCH STILL PENDING HERE IS A MISSED FLUSH FROM THE PREVIOUS FRAME, and it
         // means that frame drew with textures nothing had written yet. The flush at the
         // BOTTOM of this function is the one that must happen; this says so if it did not.
         //
-        // >>> IT LIVES HERE, ONCE PER FRAME, AND IT USED TO LIVE IN `prepare`, WHICH IS ONCE
-        // >>> PER PASS. That was wrong twice over and a device dump caught both: pass 2 of a
+        // IT LIVES HERE, ONCE PER FRAME, AND IT USED TO LIVE IN `prepare`, WHICH IS ONCE
+        // PER PASS. That was wrong twice over and a device dump caught both: pass 2 of a
         // frame legitimately sees pass 1's batch still pending - that IS the batching - so it
         // reported a defect that had not happened; and because it also flushed, every pass
         // boundary submitted. MEASURED on the device before this fix: `GPU texture expansions
@@ -244,14 +244,14 @@ impl GxmRenderer {
         }
         self.rtt_hits = 0;
         self.chain_phases = EncodePhases::default();
-        // >>> ASSIGNED AFTER THE RESET ABOVE, not before it. These three run BEFORE
+        // ASSIGNED AFTER THE RESET ABOVE, not before it. These three run BEFORE
         // `chain_phases` is cleared, so recording them into it directly would have
         // been wiped on the same line and the residual would have stayed unnamed -
         // which is the failure this split exists to remove.
         self.chain_phases.precompile_ms = precompile_ms;
         self.chain_phases.retire_ms = retire_ms;
         self.chain_phases.resident_ms = resident_ms;
-        // >>> BOUND THE PACKED-GEOMETRY CACHES IN BYTES, ONCE PER FRAME.
+        // BOUND THE PACKED-GEOMETRY CACHES IN BYTES, ONCE PER FRAME.
         //
         // Their entry cap counts meshes and says nothing about memory: on one title's
         // gameplay frame this heap grew 40-80 MB per RENDERED FRAME with the entry cap
@@ -263,7 +263,7 @@ impl GxmRenderer {
         // title has stopped drawing is shed. A sweep per insert would walk the map on every
         // miss, which is work proportional to the frame's own geometry on the path that
         // exists to make that geometry free.
-        // >>> ...BUT NOT ON EVERY FRAME, BECAUSE THE DEVICE PRICED IT AND IT IS NOT FREE.
+        // ...BUT NOT ON EVERY FRAME, BECAUSE THE DEVICE PRICED IT AND IT IS NOT FREE.
         //
         // MEASURED on the user's phone, a baseball title's stadium: `head 1.4 ms (sweeps 1.1 + scans 0.2
         // + rtt 0.0)` - so this block and the promotion sweep below were **1.1-1.4 ms of a
@@ -293,13 +293,13 @@ impl GxmRenderer {
                 note_packed_evicted(k.1)
             });
             note_cache_evicted("packed geometry bytes (by content)", n);
-            // >>> A HARD BOUND HERE (no protection for the frame just drawn) WAS TRIED AND
+            // A HARD BOUND HERE (no protection for the frame just drawn) WAS TRIED AND
             // MEASURED: same picture, same peak, same live figure, because the map's excess
             // is this frame's own geometry either way. Not carried.
             let n = evict_to_budget(&mut self.gxp.packed_by_alloc, budget, Some(epoch), |_| {});
             note_cache_evicted("packed geometry bytes (by allocation)", n);
         }
-        // >>> SWEEP THE PROMOTION MAPS OF DEAD ENTRIES EVERY FRAME, NOT AT THEIR CAP.
+        // SWEEP THE PROMOTION MAPS OF DEAD ENTRIES EVERY FRAME, NOT AT THEIR CAP.
         //
         // A `Weak<[u8]>` pins NOTHING was the reasoning, and it is wrong for an unsized
         // buffer: the bytes live INSIDE the `Arc`'s allocation, and that allocation is
@@ -344,7 +344,7 @@ impl GxmRenderer {
         // built without `TEXTURE_BINDING` cannot be sampled at all, and the extra
         // conversion is not worth paying on the targets nothing reads.
         //
-        // >>> ONE WALK, PRODUCING ALL THREE OF `sampled`, `sampled_extents` AND `cube_bases`.
+        // ONE WALK, PRODUCING ALL THREE OF `sampled`, `sampled_extents` AND `cube_bases`.
         //
         // These were three separate traversals of every draw's every sampler, and the third
         // - `sampled_extents` - ran a WHOLE traversal PER sampled render-target address,
@@ -393,7 +393,7 @@ impl GxmRenderer {
         // The EXTENT each draw binds a RENDER TARGET's address at - see the stamping below
         // for why an address alone cannot say whether a target is still what lives there.
         //
-        // >>> DERIVED FROM THE SET ABOVE, NOT FROM A SECOND WALK OF THE FRAME.
+        // DERIVED FROM THE SET ABOVE, NOT FROM A SECOND WALK OF THE FRAME.
         //
         // This is a DIAGNOSTIC, and it went through two worse versions before this one: a
         // `HashMap` insert for every bound texture in the frame (several hundred a frame,
@@ -459,7 +459,7 @@ impl GxmRenderer {
         // The display buffer is whatever the final scene draws to. Any earlier scene
         // naming the same address is part of the same image, not an offscreen pass.
         let display = if self.offscreen_only { None } else { last.target.map(|t| t.data_addr) };
-        // >>> ...UNLESS THAT SCENE IS NOT A DISPLAY BUFFER AT ALL.
+        // ...UNLESS THAT SCENE IS NOT A DISPLAY BUFFER AT ALL.
         //
         // "The last scene's target is the display" put an OFFSCREEN pass on the screen
         // whenever a captured frame ended on one: MEASURED on a fighting title's K.O.
@@ -491,7 +491,7 @@ impl GxmRenderer {
             .flat_map(|(base, c)| c.face_targets(*base).into_iter().map(|(a, _)| a))
             .collect();
         report_world_not_on_display(scenes, display, &sampled, &cube_faces, &mut self.orphan_candidate);
-        // >>> ...AND SO IS ANY SCENE DRAWING INTO A BUFFER THE GUEST FLIPPED THIS FRAME.
+        // ...AND SO IS ANY SCENE DRAWING INTO A BUFFER THE GUEST FLIPPED THIS FRAME.
         //
         // See `GxpLive`'s `presented` field for the defect this closes. The rule above is
         // right for a frame that belongs to one image and drops a whole pass on one that
@@ -524,8 +524,8 @@ impl GxmRenderer {
         self.chain_phases.head_scan_ms = t_head_scan.ms();
         // ...and the RENDER-TARGET BOOKKEEPING, which is proportional to the live targets.
         let t_head_rtt = Stopwatch::start();
-        // >>> EVERY RENDER TARGET THIS FRAME TOUCHES, STAMPED, AND THE STALE ONES
-        // >>> RECLAIMED. See `rtt_used` for the 304-target measurement this is for.
+        // EVERY RENDER TARGET THIS FRAME TOUCHES, STAMPED, AND THE STALE ONES
+        // RECLAIMED. See `rtt_used` for the 304-target measurement this is for.
         //
         // "Touched" is deliberately both halves: a target this frame RENDERS into (a scene
         // target, or the depth address of one) and a target this frame SAMPLES (`sampled`
@@ -535,7 +535,7 @@ impl GxmRenderer {
         // it away and rebuild it - which is worse than the leak.
         {
             let now = self.gxp.views_epoch;
-            // >>> ONLY ADDRESSES THAT ARE ACTUALLY TARGETS. `sampled` is every texture
+            // ONLY ADDRESSES THAT ARE ACTUALLY TARGETS. `sampled` is every texture
             // address any draw binds - hundreds a frame, nearly all of them ordinary guest
             // textures - so stamping all of them would give this map an entry per distinct
             // address the title ever binds, i.e. exactly the unbounded growth with run
@@ -543,7 +543,7 @@ impl GxmRenderer {
             // `rtt` yet; `reclaim_stale_rtt` stamps anything it finds unstamped rather than
             // treating it as stale, which is what gives a new target its full TTL.
             //
-            // >>> AND THE EXTENT IS CARRIED WHEREVER THE CALLER HAS ONE. A scene's target
+            // AND THE EXTENT IS CARRIED WHEREVER THE CALLER HAS ONE. A scene's target
             // states its own; a depth-only pass's target is keyed by the depth address and
             // `scene.depth_extent` - see `encode_depth_only_pass`. See `stamp_rtt_used`,
             // which falls back to every target at the address only when there is no honest
@@ -556,8 +556,8 @@ impl GxmRenderer {
                     self.stamp_rtt_used(s.depth_addr, s.depth_extent, now);
                 }
             }
-            // >>> A SAMPLE ONLY COUNTS AS A USE IF THE EXTENTS AGREE, and that test is
-            // >>> doing more work than keeping a map tidy.
+            // A SAMPLE ONLY COUNTS AS A USE IF THE EXTENTS AGREE, and that test is
+            // doing more work than keeping a map tidy.
             //
             // `rtt` is keyed by the guest address of a colour surface, and the guest reuses
             // memory: a target it has finished with can be freed and an ordinary TEXTURE
@@ -578,8 +578,8 @@ impl GxmRenderer {
             // is what stops that. See `report_rtt_extent_mismatch` - the report fires first
             // and names it, because this is a suspicion the device has to confirm.
             self.rtt_alias_block.clear();
-            // >>> "THE" TARGET AT AN ADDRESS IS NOW A SET OF THEM, and the test is whether
-            // >>> the bound extent matches NONE of them.
+            // "THE" TARGET AT AN ADDRESS IS NOW A SET OF THEM, and the test is whether
+            // the bound extent matches NONE of them.
             //
             // `rtt` is keyed by `(address, width, height)` (see its doc comment: one colour
             // address, two live render targets, every frame), so a draw binding one of the
@@ -593,8 +593,8 @@ impl GxmRenderer {
                 let Some(&first) = held.first() else { continue };
                 if !held.contains(&(*w, *h)) {
                     report_rtt_extent_mismatch(*a, first, (*w, *h), *guest_empty);
-                    // >>> AN EXTENT MISMATCH ALONE DOES NOT DECIDE THIS, AND TREATING IT AS
-                    // >>> IF IT DID COST A TITLE ITS ARTWORK.
+                    // AN EXTENT MISMATCH ALONE DOES NOT DECIDE THIS, AND TREATING IT AS
+                    // IF IT DID COST A TITLE ITS ARTWORK.
                     //
                     // Two different things produce a mismatch, and the repair for one is the
                     // bug for the other:
@@ -619,7 +619,7 @@ impl GxmRenderer {
                     // gradient band. The 192x192-against-1024x1024 cases the block was built
                     // for are unaffected - those buffers have guest bytes.
                     if !*guest_empty {
-                        // >>> A RECYCLED ALLOCATION IS NOT A USE OF THIS TARGET, so it goes
+                        // A RECYCLED ALLOCATION IS NOT A USE OF THIS TARGET, so it goes
                         // unstamped and the reclamation takes it within the TTL - which is
                         // what ends the aliasing. The device dump justifies this: the report
                         // ran unconditionally for a session first, precisely so the decision
@@ -628,7 +628,7 @@ impl GxmRenderer {
                         continue;
                     }
                 }
-                // >>> SAMPLING A LIVE TARGET IS A USE, AND IT WAS NOT BEING COUNTED AS ONE.
+                // SAMPLING A LIVE TARGET IS A USE, AND IT WAS NOT BEING COUNTED AS ONE.
                 //
                 // The note above this block says "touched" is deliberately both halves -
                 // rendered into OR sampled - and names the static shadow map, rendered once
@@ -701,18 +701,18 @@ impl GxmRenderer {
                 // across the two flips.
                 || (!self.offscreen_only && scene.target.is_some_and(|t| extra_display.contains(&t.data_addr)));
             if to_display {
-                // >>> THE FINISHED DISPLAY IMAGE IS KEPT, because a title may SAMPLE IT ON
-                // >>> A LATER FRAME - see `display_images` for the defect and for why this
-                // >>> is a map of its own rather than an `rtt` entry.
+                // THE FINISHED DISPLAY IMAGE IS KEPT, because a title may SAMPLE IT ON
+                // A LATER FRAME - see `display_images` for the defect and for why this
+                // is a map of its own rather than an `rtt` entry.
                 //
                 // The pass renders into that image and the blit after the loop puts it in
                 // the caller's framebuffer, so what reaches the screen is unchanged. The
                 // supersample path keeps its own target: its attachment is `ss_scale` times
                 // the size and its resolve downsamples, so `ss_scale > 1` is untouched.
-                // >>> WHICH COLOUR VIEW THIS PASS RENDERS THROUGH, and it is a THIRD member
-                // >>> of the tuple rather than a decision taken later, for the reason the
-                // >>> extent below is: a view chosen in parallel with the thing it views is
-                // >>> the bug this arm already learned once.
+                // WHICH COLOUR VIEW THIS PASS RENDERS THROUGH, and it is a THIRD member
+                // of the tuple rather than a decision taken later, for the reason the
+                // extent below is: a view chosen in parallel with the thing it views is
+                // the bug this arm already learned once.
                 //
                 // A GAMMA-CORRECT display surface holds sRGB-ENCODED bytes, because the
                 // console's ROP encodes every store after blending. Rendering it through
@@ -742,7 +742,7 @@ impl GxmRenderer {
                     }
                     _ => None,
                 };
-                // >>> THE EXTENT COMES OUT OF THE SAME ARM THAT PICKS THE VIEW.
+                // THE EXTENT COMES OUT OF THE SAME ARM THAT PICKS THE VIEW.
                 //
                 // Every rectangle this pass states in guest pixels is mapped onto this, so
                 // it has to be what `cv` actually IS, not a second derivation that agrees
@@ -781,7 +781,7 @@ impl GxmRenderer {
                 // display image. A freshly created image holds nothing, so there is nothing
                 // to copy and the read keeps its old path.
                 //
-                // >>> ONLY WHEN EVERY SUCH READ DECLARES THE SURFACE'S OWN EXTENT. The image
+                // ONLY WHEN EVERY SUCH READ DECLARES THE SURFACE'S OWN EXTENT. The image
                 // is the whole surface at the caller's resolution, so it answers a read of
                 // the whole surface and nothing else; a different extent at the same address
                 // is another surface (the stale-extent rule for `rtt`). MEASURED on a capsule
@@ -820,7 +820,7 @@ impl GxmRenderer {
                 // and the host owns whether that is already an sRGB swapchain - so a
                 // gamma-mode DISPLAY surface is not reinterpreted here.
                 //
-                // >>> AND THAT IS A SILENT PICTURE CHANGE IF THE GUEST EVER ASKS FOR ONE.
+                // AND THAT IS A SILENT PICTURE CHANGE IF THE GUEST EVER ASKS FOR ONE.
                 //
                 // The OFFSCREEN arm honours `SCE_GXM_COLOR_SURFACE_GAMMA_*`: it renders
                 // through the target's sRGB view, so the ROP sRGB-encodes each store after
@@ -878,8 +878,8 @@ impl GxmRenderer {
                     // and only the caller can name the texture behind it.
                     None => color_texture.cloned(),
                 };
-                // >>> THE DISPLAY IMAGE LOADS ACROSS FRAMES; IT IS CLEARED ONLY WHEN IT IS
-                // >>> NEW. The tiler loads the colour surface at `sceGxmBeginScene` for the
+                // THE DISPLAY IMAGE LOADS ACROSS FRAMES; IT IS CLEARED ONLY WHEN IT IS
+                // NEW. The tiler loads the colour surface at `sceGxmBeginScene` for the
                 // display buffer exactly as it does for a render target (see
                 // `rtt_ever_rendered`), and a title that wants a clear draws one.
                 //
@@ -980,7 +980,7 @@ impl GxmRenderer {
                 );
                 continue;
             };
-            // >>> A SCENE WITH NO DRAWS PRODUCES NO PASS.
+            // A SCENE WITH NO DRAWS PRODUCES NO PASS.
             //
             // MEASURED on the user's phone, one gameplay window's GPU timestamps:
             //
@@ -1016,15 +1016,15 @@ impl GxmRenderer {
                 }
                 continue;
             }
-            // >>> A 64-BIT COLOUR SURFACE IS RENDERED AS RAW WORDS into its own
+            // A 64-BIT COLOUR SURFACE IS RENDERED AS RAW WORDS into its own
             // `Rg32Uint` target - see `raw64_color_format` and `rtt_raw`. Not the UNORM
             // path: no gamma view, no multisampling, no snapshot, and cleared to zero words
             // on the frame's first pass into it, as the UNORM path clears to transparent.
             // The attachment itself is handed to the pass for one reason: a program that
             // reads the destination reads a copy of its words (`module::dest_raw_init`).
             if raw64_color_format(t.format) {
-                // >>> AND ITS DEPTH IS CONVERTED FOR A LATER SAMPLER, AS AN ORDINARY PASS'S
-                // >>> IS. A deferred G-buffer pass is exactly a raw pass whose depth the next
+                // AND ITS DEPTH IS CONVERTED FOR A LATER SAMPLER, AS AN ORDINARY PASS'S
+                // IS. A deferred G-buffer pass is exactly a raw pass whose depth the next
                 // passes read: MEASURED on one title's gameplay frame, scene 0 renders its
                 // 64-bit G-buffer over depth `0x92200000`, and scene 1 linearises that depth
                 // (`viewZ = d * -9.999 + 10`) while the shadow and AO passes sample it too.
@@ -1100,13 +1100,13 @@ impl GxmRenderer {
             if let (true, Some(bpp)) = (t.stride_px != 0, crate::gpu_state::gxm_color_bytes_per_pixel(t.format)) {
                 self.rtt_pitch.insert((t.data_addr, t.width, t.height), (t.stride_px, bpp));
             }
-            // >>> THE TARGET THIS PASS MEANS, ADDRESS AND EXTENT. The pass knows its extent
+            // THE TARGET THIS PASS MEANS, ADDRESS AND EXTENT. The pass knows its extent
             // from its own colour surface, so every lookup below is exact. See `rtt`: this
             // title runs a 256x256 target and a 512x1024 target through the one colour
             // address 0x8e20b030 in the same frame, and an address-only lookup here handed
             // the 4-draw pass the 41-draw pass's target and then rebuilt it.
             let key = (t.data_addr, t.width, t.height);
-            // >>> A COLOUR PASS INTO AN ADDRESS RETIRES THE DEPTH CONVERTED THERE.
+            // A COLOUR PASS INTO AN ADDRESS RETIRES THE DEPTH CONVERTED THERE.
             //
             // A title may reuse one block of memory as a pass's DEPTH and, later in the
             // frame, as another pass's COLOUR target. Once the colour pass begins, that memory
@@ -1133,7 +1133,7 @@ impl GxmRenderer {
             // with a five-draw pass over the world target, and clearing for it wiped the
             // whole world, leaving a correct HUD over black.
             let first_pass_here = !self.rtt_rendered.contains_key(&key);
-            // >>> ...AND ONLY WHEN THIS PASS ACTUALLY SAMPLES THE TARGET IT DRAWS INTO.
+            // ...AND ONLY WHEN THIS PASS ACTUALLY SAMPLES THE TARGET IT DRAWS INTO.
             //
             // The snapshot exists for one situation: a pass that reads the buffer it is
             // writing. It was taken for EVERY pass after the first into a target, on the
@@ -1186,7 +1186,7 @@ impl GxmRenderer {
                         s.depth_view.clone(),
                         srgb_twin(self.color_format).unwrap_or(self.color_format),
                     ),
-                    // >>> THE TEXTURE'S OWN FORMAT, NOT THE RENDERER'S DEFAULT. They are
+                    // THE TEXTURE'S OWN FORMAT, NOT THE RENDERER'S DEFAULT. They are
                     // the same today, and the pipelines that write a pass are keyed on the
                     // format they target - so reading it off the texture is what keeps that
                     // true if a target is ever created in another format.
@@ -1228,8 +1228,8 @@ impl GxmRenderer {
             // A first pass is cleared to transparent black, not to the display's clear
             // colour: it is an intermediate image, and a composite that blends it must
             // see nothing where the pass drew nothing.
-            // >>> ...AND ONLY ON THE FIRST FRAME THIS TARGET IS RENDERED AT ALL, because a
-            // >>> GXM TILER LOADS THE COLOUR SURFACE AT `sceGxmBeginScene`.
+            // ...AND ONLY ON THE FIRST FRAME THIS TARGET IS RENDERED AT ALL, because a
+            // GXM TILER LOADS THE COLOUR SURFACE AT `sceGxmBeginScene`.
             //
             // The rule above is about passes WITHIN a frame. Across frames the console does
             // not clear: the tiler loads the surface from memory, so a target a title
@@ -1277,8 +1277,8 @@ impl GxmRenderer {
             // copy into or out of; a multisampled pass is reported by the load.
             let dtex = (!use_msaa).then(|| self.rtt[&key].depth.clone());
             self.load_saved_depth(encoder, scene, t.width, t.height, dtex.as_ref());
-            // >>> A LOADED DEPTH THAT IS SAMPLED IS CONVERTED BEFORE THE PASS, so a draw that
-            // >>> reads it reads THIS frame's. The depth came from an earlier pass - on a
+            // A LOADED DEPTH THAT IS SAMPLED IS CONVERTED BEFORE THE PASS, so a draw that
+            // reads it reads THIS frame's. The depth came from an earlier pass - on a
             // deferred title the G-buffer pass, which renders RAW and converts nothing - and
             // the newest conversion at the address was otherwise last frame's. MEASURED on
             // an action title: its lighting samples 0x8a8dee00 while it tests
@@ -1382,8 +1382,8 @@ impl GxmRenderer {
         // the composite never reads the world, which looks exactly like the passes not
         // being drawn at all but is a different bug.
         if scenes.len() > 1 || self.rtt_hits > 0 {
-            // >>> THE SHAPE IS FOLDED TO 64 BITS BEFORE ANYTHING IS FORMATTED, AND THAT IS
-            // >>> THE WHOLE COST OF THIS DIAGNOSTIC, NOT A TIDINESS CHOICE.
+            // THE SHAPE IS FOLDED TO 64 BITS BEFORE ANYTHING IS FORMATTED, AND THAT IS
+            // THE WHOLE COST OF THIS DIAGNOSTIC, NOT A TIDINESS CHOICE.
             //
             // The line used to be BUILT and then compared against the last one - so a frame
             // that printed nothing still paid for the string. Building it calls the pair
@@ -1401,7 +1401,7 @@ impl GxmRenderer {
                 fold ^= v;
                 fold = fold.wrapping_mul(0x0000_0100_0000_01b3);
             };
-            // >>> THE KEY IS THE SHAPE, NOT THE VOLUME. Everything that DRIFTS is printed
+            // THE KEY IS THE SHAPE, NOT THE VOLUME. Everything that DRIFTS is printed
             // in the line but kept OUT of the fold, or the memo never converges and the
             // report becomes per-frame - the same defect that made this line 38% of the
             // browser renderer, arriving from a different direction.
@@ -1451,7 +1451,7 @@ impl GxmRenderer {
                 }
             } else if fresh {
             self.chain_shapes_seen.insert(fold);
-            // >>> WITH EACH SCENE'S PAIR KEYS. Which PASS a draw is in is the fact this
+            // WITH EACH SCENE'S PAIR KEYS. Which PASS a draw is in is the fact this
             // line exists to carry, and without the keys it cannot be checked against
             // anything: "the composite reads the world" and "the composite is in the pass
             // that reaches the screen" are different claims, and a frame that is a flat
@@ -1485,7 +1485,7 @@ impl GxmRenderer {
                 self.rtt_hits,
                 sampled.join(" ")
             );
-            // >>> STATUS, NOT A WARNING - and still ALWAYS SHOWN.
+            // STATUS, NOT A WARNING - and still ALWAYS SHOWN.
             //
             // This is the line that says whether the composite READ the world, which is a
             // different bug from the passes not being drawn, and a black frame cannot make
@@ -1504,8 +1504,8 @@ impl GxmRenderer {
         // `fres` an exact 1:1 `textureLoad` copy - the image and the caller's target are
         // the same size by construction (`ensure_display_image` takes the FRAMEBUFFER
         // extent, `fb_w/fb_h`, not the guest surface's).
-        // >>> THE LINEAR VIEW, DELIBERATELY, AND IT IS LOAD-BEARING NOW THAT THE PASS
-        // >>> ABOVE MAY HAVE WRITTEN sRGB-ENCODED BYTES.
+        // THE LINEAR VIEW, DELIBERATELY, AND IT IS LOAD-BEARING NOW THAT THE PASS
+        // ABOVE MAY HAVE WRITTEN sRGB-ENCODED BYTES.
         //
         // This blit is a byte passthrough: it samples the image through a NON-sRGB view
         // (so a sample returns the stored byte over 255, undecoded) and writes into the
@@ -1579,7 +1579,7 @@ impl GxmRenderer {
             rpass.set_bind_group(0, &t.resolve_bind, &[]);
             rpass.draw(0..3, 0..1);
         }
-        // >>> REPORTED WHETHER OR NOT IT FITS, at the END of the frame that built it.
+        // REPORTED WHETHER OR NOT IT FITS, at the END of the frame that built it.
         //
         // The composition used to print ONLY when the budget was exceeded and nothing was
         // evictable - the failure case - which made a successful shrink unmeasurable: three
@@ -1604,7 +1604,7 @@ impl GxmRenderer {
             let _ = Ordering::Relaxed;
             report_texture_handle_drift(self.gxp.views.len());
         }
-        // >>> AND SUBMIT THE FRAME'S TEXTURE EXPANSIONS, BEFORE THE CALLER SUBMITS ITS OWN.
+        // AND SUBMIT THE FRAME'S TEXTURE EXPANSIONS, BEFORE THE CALLER SUBMITS ITS OWN.
         //
         // Every texture `expand_rgba8` handed back this frame is written by commands sitting
         // in a batch of its own; this is where they go to the queue. It has to be HERE and
@@ -1618,7 +1618,7 @@ impl GxmRenderer {
         // and the caller's `encode_ms` minus it is the encoder creation and the timestamp
         // resolve - so a residual after this points OUTSIDE `encode_chain`, which is a
         // different question from the one it used to be mistaken for.
-        // >>> AND THE BELT IS CLOSED HERE, after the last pass has taken its chunks and
+        // AND THE BELT IS CLOSED HERE, after the last pass has taken its chunks and
         // before the caller finishes and submits this encoder. `finish` unmaps what was
         // written so the copies this chain recorded are legal to execute; the chunks go
         // back at the top of the NEXT chain, which is the first point this crate can know

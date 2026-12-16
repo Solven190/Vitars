@@ -200,7 +200,7 @@ pub(super) fn mips_for_seam(texel: TexelSeam) -> bool {
 /// that same signal for this cache, and it is the one to read before this number is moved.
 pub(super) const PACKED_CACHE_CAP: usize = 4096;
 
-/// >>> AND A CAP IN ENTRIES IS NOT A BOUND ON MEMORY. THIS IS THE BOUND IN BYTES.
+/// AND A CAP IN ENTRIES IS NOT A BOUND ON MEMORY. THIS IS THE BOUND IN BYTES.
 ///
 /// [`PACKED_CACHE_CAP`] counts MESHES, and a mesh here is anything from a few hundred bytes
 /// to a megabyte. MEASURED on one retail title's gameplay frame, which submits ~700 draws
@@ -312,14 +312,14 @@ pub(super) fn evict_to_budget<K: Copy + Eq + std::hash::Hash>(
     n
 }
 
-/// >>> REPACKS OF GEOMETRY THIS RUN HAD ALREADY EVICTED - the cache THRASHING.
+/// REPACKS OF GEOMETRY THIS RUN HAD ALREADY EVICTED - the cache THRASHING.
 ///
 /// A miss is not evidence of anything: reaching new geometry is a miss and is unavoidable.
 /// A miss on a key that was in this cache and got shed is different in kind - it is work
 /// being done twice because the bound was too tight, and it is the only reading that
 /// justifies moving [`PACKED_CACHE_CAP`]. Near zero beside a large eviction count means the
 /// cap is fine and the title's geometry is genuinely fresh.
-/// >>> ARE WE UPLOADING THE SAME BYTES EVERY FRAME? See the probe in `ensure_gxp_arena`.
+/// ARE WE UPLOADING THE SAME BYTES EVERY FRAME? See the probe in `ensure_gxp_arena`.
 ///
 /// `seen` is the last hash written to each (arena slot, vertices|indices|uniforms);
 /// `repeated` and `total` are byte counts since the last read. Behind
@@ -451,7 +451,7 @@ pub(super) fn cache_eviction_summary() -> String {
     }
 }
 
-/// >>> EVICT THE OLDEST QUARTER, NOT EVERYTHING.
+/// EVICT THE OLDEST QUARTER, NOT EVERYTHING.
 ///
 /// The pattern every bounded cache in this file wanted and only the texture-view cache had:
 /// shed what has gone longest unused, down to `keep`, and leave the working set alone.
@@ -566,7 +566,7 @@ pub(super) const UBO_BG_CACHE_CAP: usize = 8192;
 /// Bound on `resident_i_seen`, which is only a "have I met this address before" set.
 pub(super) const RESIDENT_SEEN_CAP: usize = 8192;
 
-/// >>> DROP THE ENTRIES THAT CAN NO LONGER ANSWER, NOT ALL OF THEM.
+/// DROP THE ENTRIES THAT CAN NO LONGER ANSWER, NOT ALL OF THEM.
 ///
 /// `resident_*_seen` records "I have met these exact bytes once" as a `Weak`, and at its cap
 /// it used to `clear()`. That is the most expensive thing this particular map can do. The
@@ -597,7 +597,7 @@ pub(super) fn prune_seen<K: Copy + Eq + std::hash::Hash>(
     map.retain(|_, (w, _)| w.strong_count() > 0);
     let pruned = before - map.len();
     note_seen_pruned(pruned as u64);
-    // >>> AND WHEN THE PRUNE FINDS NOTHING, WHICH IS THE MEASURED CASE, EVICT BY AGE.
+    // AND WHEN THE PRUNE FINDS NOTHING, WHICH IS THE MEASURED CASE, EVICT BY AGE.
     //
     // The first version of this stopped at the prune and cleared wholesale if the map was
     // still full. It then reported doing exactly that, on the first headless replay it ran

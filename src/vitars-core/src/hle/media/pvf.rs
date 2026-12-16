@@ -576,7 +576,7 @@ fn glyph_image_impl(
     // The pen origin (26.6) is the glyph BASELINE origin in the destination buffer; the
     // bitmap sits at pen + (bitmap_left, -bitmap_top).
     //
-    // >>> THIS IS THE OPPOSITE OF `pgf::glyph_image`, AND BOTH ARE MEASURED - DO NOT
+    // THIS IS THE OPPOSITE OF `pgf::glyph_image`, AND BOTH ARE MEASURED - DO NOT
     // "UNIFY" THEM. The PGF library's pen is the bitmap's TOP-LEFT (a golf title's glyph-cache
     // quads sample exactly `[pen, pen+size)`). This PVF library's pen is the BASELINE:
     // An RC racer opens a TTF through `scePvfOpenUserFile` and its control-hint text renders

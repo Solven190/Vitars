@@ -109,12 +109,12 @@ pub(crate) struct Block {
     pub quantization_units_prev: i32,
     /// The gradient curve, one entry per quantisation unit.
     ///
-    /// >>> 48, NOT 31, AND THE DIFFERENCE CRASHED THE EMULATOR. `create_gradient`
-    /// > > > writes `gradient[i]` for `i` up to `gradient_end_unit`, and the unpack validation
-    /// > > > deliberately admits `gradient_end_unit` anywhere in `0..48` - the same 48 the
-    /// > > > gradient CURVES are sized to. At 31 a perfectly legal stream indexed one past the
-    /// > > > end and panicked, which in the browser takes the whole run worker with it.
-    /// > > > Measured on a retail title the moment its AT9 voices first decoded for real.
+    /// 48, NOT 31, AND THE DIFFERENCE CRASHED THE EMULATOR. `create_gradient`
+    /// writes `gradient[i]` for `i` up to `gradient_end_unit`, and the unpack validation
+    /// deliberately admits `gradient_end_unit` anywhere in `0..48` - the same 48 the
+    /// gradient CURVES are sized to. At 31 a perfectly legal stream indexed one past the
+    /// end and panicked, which in the browser takes the whole run worker with it.
+    /// Measured on a retail title the moment its AT9 voices first decoded for real.
     pub gradient: [i32; 48],
     pub gradient_mode: i32,
     pub gradient_start_unit: i32,
@@ -203,7 +203,7 @@ fn block_type_to_channel_count(block_type: BlockType) -> i32 {
     }
 }
 
-// --- top-level frame decode (decoder.c) ------------------------------------------
+// top-level frame decode (decoder.c)
 
 /// Decode one frame from `br` into the channels' `pcm`.
 pub(crate) fn decode_frame(ctx: &DecodeCtx, frame: &mut Frame, br: &mut BitReader) -> Result<(), Error> {
@@ -326,7 +326,7 @@ fn imdct_block(ctx: &DecodeCtx, block: &mut Block) {
     }
 }
 
-// --- unpack (unpack.c) -----------------------------------------------------------
+// unpack (unpack.c)
 
 fn unpack_frame(ctx: &DecodeCtx, frame: &mut Frame, br: &mut BitReader) -> Result<(), Error> {
     let block_count = ctx.config.channel_config.block_count as usize;
@@ -675,7 +675,7 @@ fn read_spectra_fine(channel: &mut Channel, br: &mut BitReader) {
     }
 }
 
-// --- LFE block (unpack.c) --------------------------------------------------------
+// LFE block (unpack.c)
 
 fn unpack_lfe_block(block: &mut Block, br: &mut BitReader) {
     block.quantization_unit_count = 2;
@@ -708,7 +708,7 @@ fn unpack_lfe_block(block: &mut Block, br: &mut BitReader) {
     }
 }
 
-// --- scale factors (scale_factors.c) ---------------------------------------------
+// scale factors (scale_factors.c)
 
 fn read_scale_factors(
     channel: &mut Channel,
@@ -842,7 +842,7 @@ fn read_vlc_delta_offset_with_baseline(
     }
 }
 
-// --- bit allocation (bit_allocation.c) -------------------------------------------
+// bit allocation (bit_allocation.c)
 
 const BASE_CURVE: [u8; 48] = [
     1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 18, 19, 20, 21,
@@ -951,7 +951,7 @@ fn calculate_precisions(
     }
 }
 
-// --- output helpers (utility.c) --------------------------------------------------
+// output helpers (utility.c)
 
 fn round_f(x: f64) -> i32 {
     let x = x + 0.5;

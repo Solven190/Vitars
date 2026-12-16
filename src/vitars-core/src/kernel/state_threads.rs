@@ -129,7 +129,7 @@ impl VitaState {
         // scheduler comparison against it (and against the main thread's default)
         // is meaningful.
         let priority = resolve_priority(priority);
-        // >>> MASK 0 INHERITS THE CREATOR'S MASK (`SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT`:
+        // MASK 0 INHERITS THE CREATOR'S MASK (`SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT`:
         // "Inherit calling thread affinity mask", vitasdk). It used to be stored as 0 and read
         // as "any core", so a title that pins its main thread and lets its helpers inherit
         // the pin had them scattered over every worker. MEASURED (phone, a fighting title,
@@ -175,7 +175,7 @@ impl VitaState {
         uid
     }
 
-    // --- SceFiber -----------------------------------------------------------
+    // SceFiber
     //
     // See `host/fibers.rs` for why a fiber is backed by a scheduler thread. Everything
     // below is bookkeeping around one invariant: within a fiber chain exactly ONE of
@@ -296,7 +296,7 @@ impl VitaState {
         uid
     }
 
-    /// >>> A RETIRED FIBER'S BACKING THREAD IS DROPPED, NOT LEFT IN THE THREAD TABLE.
+    /// A RETIRED FIBER'S BACKING THREAD IS DROPPED, NOT LEFT IN THE THREAD TABLE.
     ///
     /// A fiber record is retired by `sceFiberFinalize` and by re-initialising the same
     /// `SceFiber`; a context-less fiber is also re-armed with a fresh, unstarted thread every
@@ -308,7 +308,7 @@ impl VitaState {
     /// no scheduler state, so its record is all there is to drop; one that already ended has
     /// none left either.
     ///
-    /// >>> A PARKED ONE IS ENDED HERE, AND THE SCHEDULER DROPS IT. A fiber with a context
+    /// A PARKED ONE IS ENDED HERE, AND THE SCHEDULER DROPS IT. A fiber with a context
     /// that switched away or returned to its thread is parked in that svc, and finalizing it
     /// (or re-initialising its `SceFiber`) leaves nothing that can ever wake it: the record
     /// that named it is gone. Leaving it parked kept one scheduler thread - an instance, a
@@ -365,7 +365,7 @@ impl VitaState {
         self.tls.forget_thread(thid);
     }
 
-    /// >>> A CONTEXT-LESS FIBER THAT LEAVES IS ABANDONED, AND RESTARTS AT ITS ENTRY.
+    /// A CONTEXT-LESS FIBER THAT LEAVES IS ABANDONED, AND RESTARTS AT ITS ENTRY.
     ///
     /// A fiber initialised with no context runs on its runner's stack, and the library saves
     /// nothing of it when it hands the baton on (`ReturnToThread`, or a `Switch` away): its
@@ -405,7 +405,7 @@ impl VitaState {
         if runner_tls != 0 {
             self.tls.bind(thid, runner_tls);
         }
-        // >>> A FIBER RUNS ON ITS RUNNER'S CORE AT ITS RUNNER'S PRIORITY - it is user-mode
+        // A FIBER RUNS ON ITS RUNNER'S CORE AT ITS RUNNER'S PRIORITY - it is user-mode
         // context switching inside that thread, not a thread of its own. The default priority
         // here, and a placement anywhere, made every Run/Switch a CROSS-WORKER handoff under
         // SMP. MEASURED (phone, a fighting title's fight, SMP trace job 528): main (prio 0x56,
@@ -556,7 +556,7 @@ impl VitaState {
         if self.fibers.is_running(i) {
             return Self::FIBER_ERROR_STATE;
         }
-        // >>> A SUSPENDED FIBER IS FINALIZED, NOT REFUSED. One that has switched away or
+        // A SUSPENDED FIBER IS FINALIZED, NOT REFUSED. One that has switched away or
         // returned to its thread mid-function holds only a saved resume point, and finalizing
         // it drops that point and leaves its context memory to the guest - which then commonly
         // re-initialises the same `SceFiber` for the next job. Refusing it (a STATE error
@@ -677,7 +677,7 @@ impl VitaState {
     /// if it is parked in `sceKernelWaitSignal`. Counted, so a send that arrives before
     /// the wait is not lost - that ordering is the whole point of the primitive.
     ///
-    /// >>> A LATCH OF ONE, AND THE INITIAL THREAD CAN BE SIGNALLED TOO. The SDK documents the
+    /// A LATCH OF ONE, AND THE INITIAL THREAD CAN BE SIGNALLED TOO. The SDK documents the
     /// primitive as "a semaphore with limit 1": a second send before the first is consumed is
     /// refused with `SCE_KERNEL_ERROR_ALREADY_SENT`, it is not counted. And the INITIAL thread
     /// ([`MAIN_THID`]) has no create record here, so a send to it used to fail as an unknown
@@ -819,7 +819,7 @@ impl VitaState {
     /// ordering guarantee titles rely on when a worker must initialize (e.g. create
     /// and store a semaphore the starter then waits on) before the starter proceeds.
     ///
-    /// >>> A RUNNING THREAD IS NOT STARTED AGAIN, AND A RESTARTED ONE IS RUNNING AGAIN.
+    /// A RUNNING THREAD IS NOT STARTED AGAIN, AND A RESTARTED ONE IS RUNNING AGAIN.
     ///
     /// Both used to be missing. The exit code of a thread's FIRST run was never cleared, so
     /// `sceKernelWaitThreadEnd` on every later run returned at once, while the thread was still
@@ -890,7 +890,7 @@ impl VitaState {
         self.pending_reentry.take()
     }
 
-    /// >>> CALL A GUEST FUNCTION FROM INSIDE A HOST CALL, ON THE CALLER'S THREAD.
+    /// CALL A GUEST FUNCTION FROM INSIDE A HOST CALL, ON THE CALLER'S THREAD.
     ///
     /// Returns the call's result when this dispatch has already had it run, and `None` when
     /// it has not: the handler must then RETURN at once (any value - the register file is
@@ -1117,7 +1117,7 @@ impl VitaState {
         if self.thread_finished(target) {
             return true;
         }
-        // >>> A JOIN ON A THREAD THAT CANNOT END IS A PERMANENT PARK, AND IT IS SILENT.
+        // A JOIN ON A THREAD THAT CANNOT END IS A PERMANENT PARK, AND IT IS SILENT.
         //
         // The waiter list is drained only by `thread_exited`, so a target that no thread
         // will ever exit under - the caller itself, or an id that names no thread at all -
@@ -1139,7 +1139,7 @@ impl VitaState {
             );
             return true;
         }
-        // >>> A DORMANT THREAD HAS ALREADY ENDED, as far as a join is concerned. A thread the
+        // A DORMANT THREAD HAS ALREADY ENDED, as far as a join is concerned. A thread the
         // guest created and never STARTED is in `SCE_THREAD_DORMANT`, which is the same state a
         // finished one returns to, and the kernel's wait completes immediately for it: there is
         // no run to wait for. Parking instead is the third shape of the same silent permanent

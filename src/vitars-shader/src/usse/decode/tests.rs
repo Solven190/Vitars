@@ -468,7 +468,7 @@ mod tests {
             (plain.dest, plain.write_mask, plain.pred, plain.srcs[1]),
         );
 
-        // >>> AND IT STAYS REFUSED ON THE NON-FLOAT FAMILY, whose emit path reads whole raw
+        // AND IT STAYS REFUSED ON THE NON-FLOAT FAMILY, whose emit path reads whole raw
         // lanes and has no negate to apply - taking the flag there would DROP it silently.
         let u16_word: u64 = 0x7802_0192_71f6_a839;
         assert_eq!(decode(u16_word).blocked, None, "the unsigned-16 calibration word decodes");

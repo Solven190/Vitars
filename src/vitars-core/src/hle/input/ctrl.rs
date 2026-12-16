@@ -29,8 +29,8 @@ const CTRL_DATA_SIZE: u32 = 0x20;
 /// scribble over guest memory past a buffer that cannot be that big.
 const CTRL_MAX_BUFFERS: u32 = 64;
 
-/// >>> `count` IS THE NUMBER OF SAMPLES OF **HISTORY** THE TITLE IS ASKING FOR, AND
-/// >>> FILLING ONLY THE FIRST ONE LEAVES A TITLE READING UNINITIALIZED STACK.
+/// `count` IS THE NUMBER OF SAMPLES OF **HISTORY** THE TITLE IS ASKING FOR, AND
+/// FILLING ONLY THE FIRST ONE LEAVES A TITLE READING UNINITIALIZED STACK.
 ///
 /// The pad is sampled once per vblank and the library keeps a ring of past samples; a
 /// call with `count = n` copies the newest `n` of them OLDEST FIRST, so `buf[n - 1]` is
@@ -49,8 +49,8 @@ fn buffer_count(count: i32) -> u32 {
     (count.max(1) as u32).min(CTRL_MAX_BUFFERS)
 }
 
-/// >>> A HISTORY THAT REPEATS THE PRESENT HAS NO EDGES IN IT, AND AN EDGE IS WHAT A MENU
-/// >>> CURSOR MOVES ON.
+/// A HISTORY THAT REPEATS THE PRESENT HAS NO EDGES IN IT, AND AN EDGE IS WHAT A MENU
+/// CURSOR MOVES ON.
 ///
 /// The older samples used to carry the CURRENT buttons, on the reasoning that this engine's
 /// world holds one input frame at a time and inventing a differing past would be inventing
@@ -106,14 +106,14 @@ impl CtrlHistory {
     /// Record `pad` as `vblank`'s sample for `port`, unless the newest sample is already this
     /// vblank's AND says the same thing.
     ///
-    /// >>> THE STAMP IS THE VBLANK, NOT THE DISPLAY FRAME, and the pad state is part of the
-    /// >>> test. The first version keyed on the display-frame counter, which only the
-    /// > > > preemptive scheduler advances: under the run-to-completion host it never moves, so the
-    /// > > > ring froze on its first (neutral) sample and a title reading more than one buffer never
-    /// > > > saw a button at all. The conformance cube caught it - it pressed START and the guest ran
-    /// > > > on for ever. The vblank counter is a pure function of the clock and advances under every
-    /// > > > host; comparing the pad as well means a change is served the moment the world makes it,
-    /// > > > whatever the clock is doing.
+    /// THE STAMP IS THE VBLANK, NOT THE DISPLAY FRAME, and the pad state is part of the
+    /// test. The first version keyed on the display-frame counter, which only the
+    /// preemptive scheduler advances: under the run-to-completion host it never moves, so the
+    /// ring froze on its first (neutral) sample and a title reading more than one buffer never
+    /// saw a button at all. The conformance cube caught it - it pressed START and the guest ran
+    /// on for ever. The vblank counter is a pure function of the clock and advances under every
+    /// host; comparing the pad as well means a change is served the moment the world makes it,
+    /// whatever the clock is doing.
     fn push(&mut self, port: u32, vblank: u64, ts: u64, pad: crate::world::CtrlFrame) {
         let ring = match self.ports.iter().position(|(p, _)| *p == port) {
             Some(k) => &mut self.ports[k].1,
@@ -132,8 +132,8 @@ impl CtrlHistory {
             ring.push_back(s);
         };
         match ring.back().copied() {
-            // >>> ONE SAMPLE PER VBLANK, AS THE HARDWARE RING HOLDS - never two for one vblank,
-            // >>> and no vblank missing because nobody read the pad on it.
+            // ONE SAMPLE PER VBLANK, AS THE HARDWARE RING HOLDS - never two for one vblank,
+            // and no vblank missing because nobody read the pad on it.
             //
             // The Vita samples the pad at every vblank whether or not a title reads it, so a
             // title polling every OTHER vblank (a 30 fps menu) that asks for 8 buffers gets 8
@@ -422,7 +422,7 @@ pub(super) fn read_buffer(
 
 /// int sceCtrlReadBufferPositive(int port, SceCtrlData *pad_data, int count)
 ///
-/// >>> THIS CALL BLOCKS, AND IT IS THE FRAME LIMITER OF EVERY TITLE THAT USES IT.
+/// THIS CALL BLOCKS, AND IT IS THE FRAME LIMITER OF EVERY TITLE THAT USES IT.
 ///
 /// `Peek` returns the latest sample; `Read` waits for the NEXT one. The controller is
 /// sampled once per vblank, so a loop built on `Read` runs exactly 60 times a second on
@@ -464,7 +464,7 @@ pub(super) fn read_buffer_positive(ctx: &mut GuestCtx, st: &mut VitaState) -> Sv
 /// See [`read_buffer_positive`] for why it parks.
 fn read_blocking(ctx: &mut GuestCtx, st: &mut VitaState, negative: bool, v2: bool) -> SvcOutcome {
     let (port, data, count) = (ctx.arg(0), ctx.arg(1), ctx.arg(2) as i32);
-    // >>> A READ RETURNS THE SAMPLES SINCE THE LAST READ, NOT `count` OF HISTORY.
+    // A READ RETURNS THE SAMPLES SINCE THE LAST READ, NOT `count` OF HISTORY.
     //
     // `Peek` hands back the newest `count` samples; `Read` hands back only the vblanks sampled
     // since the previous `Read` on that port (at least one - it blocks for the next one
@@ -474,7 +474,7 @@ fn read_blocking(ctx: &mut GuestCtx, st: &mut VitaState, negative: bool, v2: boo
     // 0x8169ae05, count 8, every 2-3 vblanks): a held d-pad scrolled 4 rows in 12 frames,
     // its hold-timer running ~3x fast. The slots keep this ring's order (oldest first, newest
     // last), so a title reading `buf[ret - 1]` gets the current sample exactly as before.
-    // >>> OPT-IN (`VITARS_CTRL_READ_NEW=1`), NOT THE DEFAULT: it did NOT change that title's
+    // OPT-IN (`VITARS_CTRL_READ_NEW=1`), NOT THE DEFAULT: it did NOT change that title's
     // held-d-pad rate (ctl26fn vs ctl26fo, team wheel, identical cadence) and it DOES change
     // a skating title's scripted pushing run (2 of 2 shots differ; READ_ALL restores them byte-identical),
     // with no ground truth for which reading is the hardware's. Default = `count` samples.

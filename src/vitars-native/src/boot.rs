@@ -126,7 +126,7 @@ pub fn boot_retail_exec_content(
     let smp = crate::smp::enabled();
     let linked = link(modules).map_err(|e| format!("link: {e:?}"))?;
     let mut env = VitaEnv::new(linked.imports.clone(), linked.base, linked.mem_bytes, world);
-    // >>> EVERY NATIVE TOOL DECODES VIDEO, because the one that did not could not SEE the
+    // EVERY NATIVE TOOL DECODES VIDEO, because the one that did not could not SEE the
     // movie path at all.
     //
     // Only the desktop front-end installed this, so `bench`, `session`, `explore` and

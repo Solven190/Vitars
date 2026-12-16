@@ -47,7 +47,7 @@ const UNIFORM_SLOT: u64 = 256;
 /// the driver's own rounding.
 const MAX_SCRATCH_BYTES: u64 = 96 << 20;
 
-/// >>> WHAT THE RGBA8 EXPANSION MAY HOLD RESIDENT, ACROSS ALL THREE OF ITS BUFFERS.
+/// WHAT THE RGBA8 EXPANSION MAY HOLD RESIDENT, ACROSS ALL THREE OF ITS BUFFERS.
 ///
 /// [`MAX_SCRATCH_BYTES`] bounds a TRANSIENT allocation: `run` sizes its buffers per texture and
 /// destroys them, so 96 MB is a peak that exists for one submit. [`RawScratch`] is the opposite
@@ -85,7 +85,7 @@ pub struct Transcoder {
     yuv_scratch: std::cell::RefCell<Option<YuvScratch>>,
     /// The buffers the RGBA8 expansion reuses across textures - see [`RawScratch`].
     raw_scratch: std::cell::RefCell<Option<RawScratch>>,
-    /// >>> THE EXPANSIONS RECORDED SO FAR THIS FRAME, WAITING FOR ONE `queue.submit`.
+    /// THE EXPANSIONS RECORDED SO FAR THIS FRAME, WAITING FOR ONE `queue.submit`.
     ///
     /// See [`RawBatch`] and [`Transcoder::flush_raw`]. `None` means nothing is pending.
     raw_batch: std::cell::RefCell<Option<RawBatch>>,
@@ -98,7 +98,7 @@ pub struct Transcoder {
     /// Packed RGBA8 rows -> the 256-byte-aligned rows `copyBufferToTexture` requires.
     copy_rows: wgpu::ComputePipeline,
     halve: wgpu::ComputePipeline,
-    /// >>> THE TWO ETC2 ENCODER PIPELINES ARE BUILT WHEN FIRST NEEDED, NOT AT CONSTRUCTION.
+    /// THE TWO ETC2 ENCODER PIPELINES ARE BUILT WHEN FIRST NEEDED, NOT AT CONSTRUCTION.
     ///
     /// The encoder is by far the biggest shader here, and a pipeline created at construction is
     /// compiled by the GPU process AHEAD of everything the title asks for next. MEASURED (a fighting title,
@@ -204,7 +204,7 @@ struct RawScratch {
     bind: wgpu::BindGroup,
 }
 
-/// >>> ONE COMMAND BUFFER FOR ALL OF A FRAME'S EXPANSIONS, INSTEAD OF ONE PER TEXTURE.
+/// ONE COMMAND BUFFER FOR ALL OF A FRAME'S EXPANSIONS, INSTEAD OF ONE PER TEXTURE.
 ///
 /// # The measurement this exists for
 /// `expand_rgba8` used to build its own encoder and `queue.submit` it before returning, so a
@@ -428,7 +428,7 @@ fn align_up64(v: u64, to: u64) -> u64 {
 /// anything without the other.
 static RAW_BATCH_FLUSHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RAW_BATCH_TEXTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// >>> THE LARGEST BATCH EVER SUBMITTED, AND THE SUBMITS THAT CARRIED MORE THAN ONE TEXTURE.
+/// THE LARGEST BATCH EVER SUBMITTED, AND THE SUBMITS THAT CARRIED MORE THAN ONE TEXTURE.
 ///
 /// # A RATIO OF ~1.0 IS NOT EVIDENCE THAT THE BATCHING IS BROKEN, AND IT WAS READ AS SOME
 /// A device dump read `354 expansions in 331 submits` and was written down as "1.07 textures a
@@ -447,7 +447,7 @@ static RAW_BATCH_TEXTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 ///     expands one texture at a time.
 static RAW_BATCH_MOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RAW_BATCH_MULTI: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// >>> TIMES THE BATCH WINDOW WAS SIZED FOR A SINGLE TEXTURE, so no second one could join.
+/// TIMES THE BATCH WINDOW WAS SIZED FOR A SINGLE TEXTURE, so no second one could join.
 ///
 /// See the `want_src` computation in [`Transcoder::expand_rgba8`]: the source window is
 /// whatever is SPARE under [`RAW_SCRATCH_BUDGET`] once `rgba` and `out` have been sized by the
@@ -461,8 +461,8 @@ static RAW_BATCH_MULTI: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 static RAW_BATCH_WINDOW_ONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 thread_local! {
-    /// >>> WHY THE LAST `expand_rgba8` DECLINED, so the refusal report can say more than THAT
-    /// >>> it declined.
+    /// WHY THE LAST `expand_rgba8` DECLINED, so the refusal report can say more than THAT
+    /// it declined.
     ///
     /// Eight separate conditions in that function return `None`, and they are not variations on
     /// one theme: "this texture is bigger than the whole scratch budget" is a device limit worth
@@ -484,8 +484,8 @@ pub fn last_raw_refusal() -> &'static str {
     LAST_RAW_REFUSAL.with(|c| c.get())
 }
 
-/// >>> HOW BIG THE SHARED SOURCE BUFFER SHOULD BE for a texture needing `need_src` bytes, given
-/// > > > the size it has already grown to (`s0`) and what the RGBA and output buffers will claim.
+/// HOW BIG THE SHARED SOURCE BUFFER SHOULD BE for a texture needing `need_src` bytes, given
+/// the size it has already grown to (`s0`) and what the RGBA and output buffers will claim.
 ///
 /// Three rules, in this order:
 ///
@@ -569,7 +569,7 @@ mod source_window_tests {
         assert_eq!(grown, RAW_BATCH_SRC_WINDOW, "a later small texture pulled the window down");
     }
 
-    /// >>> THE KNOWN DEFECT, PINNED AS IT CURRENTLY BEHAVES - see `source_window`.
+    /// THE KNOWN DEFECT, PINNED AS IT CURRENTLY BEHAVES - see `source_window`.
     ///
     /// A texture that would fit on its own is still refused to the CPU decode when the batch
     /// window has already grown, so which path a texture takes depends on LOAD ORDER. This test
@@ -623,7 +623,7 @@ pub fn raw_batch_shape() -> (u64, u64, u64) {
 }
 
 impl Transcoder {
-    /// >>> SUBMIT EVERY EXPANSION RECORDED SINCE THE LAST FLUSH.
+    /// SUBMIT EVERY EXPANSION RECORDED SINCE THE LAST FLUSH.
     ///
     /// **The caller owes this before it submits its own frame.** Every texture `expand_rgba8`
     /// hands back is written by commands sitting in this batch, so a frame that samples one
@@ -830,7 +830,7 @@ impl Transcoder {
             }
         };
 
-        // >>> THE PICTURE IS WRITTEN, NOT COPIED THEN WRITTEN. `write_buffer` wants a length
+        // THE PICTURE IS WRITTEN, NOT COPIED THEN WRITTEN. `write_buffer` wants a length
         // that is a multiple of four; the last few bytes of an odd-length picture go through a
         // padded tail rather than through a copy of the whole thing.
         let whole = planes.data.len() & !3;
@@ -918,7 +918,7 @@ impl Transcoder {
         plan: &GpuTranscode,
         gamma: bool,
     ) -> Option<wgpu::Texture> {
-        // >>> ASK THE DEVICE, HERE, RATHER THAN TRUST THE CALLER.
+        // ASK THE DEVICE, HERE, RATHER THAN TRUST THE CALLER.
         //
         // The caller does resolve the family from `device.features()` and filters the upload by
         // it, so this is redundant TODAY. It is asked anyway because of what the redundancy is
@@ -971,8 +971,8 @@ impl Transcoder {
         Some(texture)
     }
 
-    /// >>> THE SAME TRANSCODE, WITH THE ENCODE SPREAD OVER LATER FRAMES - AND AN EXACT PICTURE
-    /// >>> MEANWHILE.
+    /// THE SAME TRANSCODE, WITH THE ENCODE SPREAD OVER LATER FRAMES - AND AN EXACT PICTURE
+    /// MEANWHILE.
     ///
     /// MEASURED on the phone (a fighting title's round start, runner job 078): one frame read `1,034 ms` of GPU
     /// with 18 PVRTC textures transcoded in it, and the display froze 1.4 s. The encoder runs at
@@ -1519,7 +1519,7 @@ impl Transcoder {
         gamma: bool,
         into: Option<wgpu::Texture>,
     ) -> Option<wgpu::Texture> {
-        // >>> ANYTHING HANDED IN AND NOT USED IS DESTROYED, NEVER DROPPED.
+        // ANYTHING HANDED IN AND NOT USED IS DESTROYED, NEVER DROPPED.
         //
         // The caller has already taken this texture OUT of its cache, so this function owns the
         // only handle. In the browser a `wgpu::Texture` is a `GPUTexture` living in JavaScript
@@ -1529,7 +1529,7 @@ impl Transcoder {
         // megabytes per second, and it ends as a device with nothing left, where even a 48-byte
         // `createBuffer` fails and the worker dies with no frame of its own to blame.
         let mut spare = into;
-        // >>> EVERY REFUSAL NAMES ITS OWN RULE. See `LAST_RAW_REFUSAL`: eight different
+        // EVERY REFUSAL NAMES ITS OWN RULE. See `LAST_RAW_REFUSAL`: eight different
         // conditions return `None` here and the caller's report could say only THAT one had,
         // which for the largest texture family on the target device is half an instrument.
         let give_up = |spare: Option<wgpu::Texture>, why: &'static str| {
@@ -1612,7 +1612,7 @@ impl Transcoder {
         let (s0, r0, o0) =
             held.as_ref().map_or((0, 0, 0), |k| (k.src_bytes, k.rgba_bytes, k.out_bytes));
         let (mut want_rgba, mut want_out) = (need_rgba.max(r0), need_out.max(o0));
-        // >>> THE LARGEST-SEEN SIZES ARE A CONVENIENCE, NOT A REQUIREMENT. Each axis keeps the
+        // THE LARGEST-SEEN SIZES ARE A CONVENIENCE, NOT A REQUIREMENT. Each axis keeps the
         // largest texture ever seen ON THAT AXIS, so a run that met a texture with a large RGBA
         // chain and, later, one with a large SOURCE holds the SUM of two unrelated maxima - and
         // past `RAW_SCRATCH_BUDGET` every later texture was refused below, even ones a fraction
@@ -1626,7 +1626,7 @@ impl Transcoder {
         {
             (want_rgba, want_out) = (need_rgba, need_out);
         }
-        // >>> THE SOURCE BUFFER IS SIZED FOR A BATCH, NOT FOR ONE TEXTURE, and that is the whole
+        // THE SOURCE BUFFER IS SIZED FOR A BATCH, NOT FOR ONE TEXTURE, and that is the whole
         // difference between batching and not.
         //
         // `src` is one of the two buffers a batch has to SUB-ALLOCATE (see [`RawBatch`]), so a
@@ -1641,7 +1641,7 @@ impl Transcoder {
         // to spare simply batches one texture at a time, which is exactly the behaviour that
         // shipped before this existed.
         let want_src = source_window(need_src, s0, want_rgba, want_out);
-        // >>> NOTE WHEN THE WINDOW HAS ROOM FOR THIS TEXTURE AND NOTHING ELSE. A batch that can
+        // NOTE WHEN THE WINDOW HAS ROOM FOR THIS TEXTURE AND NOTHING ELSE. A batch that can
         // never accept a second texture is indistinguishable, in the submit/texture ratio, from
         // a frame that only ever had one to give - so it is counted here rather than inferred
         // there. See `RAW_BATCH_WINDOW_ONE`.
@@ -1651,7 +1651,7 @@ impl Transcoder {
         let fits = held.as_ref().is_some_and(|k| {
             k.src_bytes >= want_src && k.rgba_bytes >= want_rgba && k.out_bytes >= want_out
         });
-        // >>> A GROWTH DESTROYS THE BUFFERS A PENDING BATCH IS RECORDED AGAINST, so anything
+        // A GROWTH DESTROYS THE BUFFERS A PENDING BATCH IS RECORDED AGAINST, so anything
         // already recorded has to be submitted first. Destroying a buffer named by unsubmitted
         // commands is a validation failure, and it would be one that only fires on the frame
         // where a title first reaches a larger texture.
@@ -1673,7 +1673,7 @@ impl Transcoder {
         }
         let scratch = held.as_ref().expect("just set");
 
-        // >>> WHERE THIS TEXTURE'S BYTES GO INSIDE THE SCRATCH - see [`RawBatch`] for why the
+        // WHERE THIS TEXTURE'S BYTES GO INSIDE THE SCRATCH - see [`RawBatch`] for why the
         // two CPU-written buffers are sub-allocated and the two GPU-written ones are not.
         //
         // A batch that cannot fit this texture is submitted and started again, which resets both
@@ -1708,7 +1708,7 @@ impl Transcoder {
             b.param_used += param_need;
             off
         };
-        // >>> WRITTEN, NOT COPIED THEN WRITTEN. `write_buffer` wants a length that is a
+        // WRITTEN, NOT COPIED THEN WRITTEN. `write_buffer` wants a length that is a
         // multiple of four; the last few bytes of an odd-length texture go through a padded
         // tail rather than through a copy of the whole thing - which for this path is
         // megabytes a frame.
@@ -1796,7 +1796,7 @@ impl Transcoder {
         } else {
             wgpu::TextureFormat::Rgba8Unorm
         };
-        // >>> WRITTEN INTO, NOT REPLACED, when the caller has the right texture already.
+        // WRITTEN INTO, NOT REPLACED, when the caller has the right texture already.
         //
         // The shape is re-checked here rather than trusted: a copy into a texture of the wrong
         // extent or mip count is a validation failure, and the caller's own test is a hash of
@@ -1835,7 +1835,7 @@ impl Transcoder {
             }
         };
 
-        // >>> RECORDED INTO THE FRAME'S BATCH, NOT SUBMITTED HERE. See [`RawBatch`].
+        // RECORDED INTO THE FRAME'S BATCH, NOT SUBMITTED HERE. See [`RawBatch`].
         let mut pending = self.raw_batch.borrow_mut();
         let batch = pending.as_mut().expect("reserved above");
         // Counted HERE and not at the reservation, so a texture the checks above refuse does
@@ -2293,7 +2293,7 @@ impl Staged {
         (2 * self.levels.len() + 1) as u64 * UNIFORM_SLOT
     }
 
-    /// >>> DESTROYED, NOT DROPPED. In the browser a `wgpu::Buffer` is a `GPUBuffer` living in
+    /// DESTROYED, NOT DROPPED. In the browser a `wgpu::Buffer` is a `GPUBuffer` living in
     /// JavaScript and dropping the Rust handle only makes it GARBAGE; the GPU memory behind it
     /// comes back whenever the JS collector next feels like it, which is not a schedule a path
     /// that allocates tens of megabytes per texture can rely on. WebGPU defines `destroy()` on
@@ -2394,7 +2394,7 @@ fn etc2_texture(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: crate::gpu_state::block_wgpu_format_pub(format, gamma),
-        // >>> COPY_SRC IS HERE SO THE FINISHED TEXTURE CAN BE READ BACK AND CHECKED.
+        // COPY_SRC IS HERE SO THE FINISHED TEXTURE CAN BE READ BACK AND CHECKED.
         //
         // Nothing in the renderer copies out of it. It is here because the alternative was a
         // test-only code path that builds its own texture, and "the verification runs different

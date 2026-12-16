@@ -166,7 +166,7 @@ impl core::fmt::Display for InterpError {
     }
 }
 
-/// >>> THE REGISTER FILE IS A FILE OF 32-BIT WORDS, AND ITS PRECISION IS THE INSTRUCTION'S.
+/// THE REGISTER FILE IS A FILE OF 32-BIT WORDS, AND ITS PRECISION IS THE INSTRUCTION'S.
 ///
 /// A `RegFile` lane is declared `f32` but what it really holds is a 32-bit WORD - exactly like
 /// the `array<u32, N>` the emitter's module declares - and the instruction reading it decides
@@ -174,7 +174,7 @@ impl core::fmt::Display for InterpError {
 /// selector `sel` of the register at `base` at precision `prec`, addressing registers the same
 /// way [`crate::wgsl::read_lane`] does, because it must be the same addressing.
 ///
-/// >>> AND UNTIL THIS EXISTED THE REFERENCE HAD NO AUTHORITY OVER TWO THIRDS OF THE CORPUS.
+/// AND UNTIL THIS EXISTED THE REFERENCE HAD NO AUTHORITY OVER TWO THIRDS OF THE CORPUS.
 /// Every lane was read as one whole `f32`, so for an F16 instruction the reference and the
 /// shipped shader were not modelling the same register file at all: where the shader reads two
 /// halves of a word, the reference read the word's bit pattern as a single float - a denormal
@@ -272,7 +272,7 @@ fn read_channel_prec(regs: &RegFile, op: &Operand, c: usize, prec: Prec) -> Opti
         // alone made this the interpreter's single largest source of wrong numbers.
         cnst6_channel_value(op.index, op.swizzle[c], half, matches!(prec, Prec::Fx8))?
     } else if matches!(op.bank, Bank::Global) {
-        // >>> THE ONE ESTABLISHED HARDWARE GLOBAL: the per-fragment FACING flag, read as
+        // THE ONE ESTABLISHED HARDWARE GLOBAL: the per-fragment FACING flag, read as
         // `GLOBAL[16] & 1`. The emitter spells it `select(0u, 1u, gxp_front_facing)`, so it is a
         // RAW BIT PATTERN in an integer context - which is how this register file carries it,
         // like every other raw lane here.
@@ -337,7 +337,7 @@ fn eval_channel(regs: &RegFile, instr: &Instr, c: usize) -> Result<f32, &'static
         Op::Add => s(0, c)? + s(1, c)?,
         Op::Min => s(0, c)?.min(s(1, c)?),
         Op::Max => s(0, c)?.max(s(1, c)?),
-        // >>> `x - floor(x)`, NOT Rust's `f32::fract`. Rust's is `x - trunc(x)`, which KEEPS THE
+        // `x - floor(x)`, NOT Rust's `f32::fract`. Rust's is `x - trunc(x)`, which KEEPS THE
         // SIGN: `(-3.7).fract()` is `-0.7`, where WGSL's `fract` - what the emitter emits and
         // what the GPU runs - gives `0.3`. For any negative operand the two differ by exactly
         // 1.0, and a fractional part is normally the range reduction in front of a polynomial,
@@ -524,7 +524,7 @@ fn eval_channel(regs: &RegFile, instr: &Instr, c: usize) -> Result<f32, &'static
             f32::from_bits(r)
         }
         Op::IntMadStep { signed, high_half } => {
-            // >>> THE SIGNED FORM NEEDED NO EXTRA FACT, AND THE EMITTER SAYS SO.
+            // THE SIGNED FORM NEEDED NO EXTRA FACT, AND THE EMITTER SAYS SO.
             //
             // This refused with "only the unsigned form is established" - 13 corpus programs -
             // while `emit_int_mad_step` decodes `signed` and DELIBERATELY IGNORES IT, because
@@ -574,8 +574,8 @@ fn eval_channel(regs: &RegFile, instr: &Instr, c: usize) -> Result<f32, &'static
             };
             f32::from_bits(raw & lane_mask)
         }
-        // >>> THE INTEGER->FLOAT WIDEN IS MODELLED NOW, and it is the last of the family whose
-        // >>> refusal was about the old register file rather than about the instruction.
+        // THE INTEGER->FLOAT WIDEN IS MODELLED NOW, and it is the last of the family whose
+        // refusal was about the old register file rather than about the instruction.
         //
         // It refused because "this file holds one f32 per lane with nowhere to put the other
         // half", and added that widening the whole lane instead would make the oracle agree
@@ -644,8 +644,8 @@ fn eval_channel(regs: &RegFile, instr: &Instr, c: usize) -> Result<f32, &'static
                 v
             }
         }
-        // >>> THE 8-BIT COMBINER IS MODELLED NOW, and as with the unorm convert beside it what
-        // >>> changed is the REGISTER FILE, not the instruction.
+        // THE 8-BIT COMBINER IS MODELLED NOW, and as with the unorm convert beside it what
+        // changed is the REGISTER FILE, not the instruction.
         //
         // It used to refuse with "this register file is one f32 per lane, not four bytes", and
         // that was true when written. [`read_reg_lane`]/[`write_reg_lane`] have carried a
@@ -689,8 +689,8 @@ fn eval_channel(regs: &RegFile, instr: &Instr, c: usize) -> Result<f32, &'static
                 SopOp::Max => t1.max(t2),
             }
         }
-        // >>> THE NORMALIZED U8 CONVERT AND THE 8-BIT MOVE ARE MODELLED NOW, AND WHAT CHANGED
-        // >>> IS THE REGISTER FILE, NOT THIS INSTRUCTION.
+        // THE NORMALIZED U8 CONVERT AND THE 8-BIT MOVE ARE MODELLED NOW, AND WHAT CHANGED
+        // IS THE REGISTER FILE, NOT THIS INSTRUCTION.
         //
         // Both used to refuse with "this register file is one f32 per lane, not four bytes",
         // and that was true when it was written: there was nowhere to put four bytes, and the
@@ -786,7 +786,7 @@ fn eval_channel(regs: &RegFile, instr: &Instr, c: usize) -> Result<f32, &'static
                 }
                 return Ok(f32::from_bits(bits));
             }
-            // >>> THE UNSIGNED 16-BIT FORM WRITES BITS, NOT A NUMBER.
+            // THE UNSIGNED 16-BIT FORM WRITES BITS, NOT A NUMBER.
             //
             // This register file holds `f32`, and its raw-lane readers already work in the
             // lane's BITS (`to_bits`), so the mask is stored the same way round: the lane ends
@@ -895,7 +895,7 @@ fn no_textures(_unit: u8, _coord: [f32; 4], _lod: TexLodArg) -> Option<[f32; 4]>
 /// `(x1,y1)`, `(x1,y0)`, `(x0,y0)` - and the fractions are `fract(uv * dims - 0.5)`, the pair a
 /// bilinear filter of that same footprint would weight with.
 ///
-/// >>> WHY THE FOOTPRINT IS THE ENVIRONMENT'S AND NOT THIS FILE'S. Which texels a coordinate
+/// WHY THE FOOTPRINT IS THE ENVIRONMENT'S AND NOT THIS FILE'S. Which texels a coordinate
 /// names depends on the texture's SIZE and the sampler's addressing, which are properties of
 /// the bound unit, not of the instruction. What [`Op::TexGather`] means - four texels into four
 /// consecutive registers and four bilinear coefficients into the two above them, paired in
@@ -1112,7 +1112,7 @@ pub fn run_traced_env(
                 continue;
             }
         }
-        // >>> KILL ENDS THE FRAGMENT, and it has no destination - so like the TEST group it
+        // KILL ENDS THE FRAGMENT, and it has no destination - so like the TEST group it
         // comes before one is required.
         //
         // The walk STOPS. A discarded pixel writes no colour, and whatever the register file
@@ -1124,7 +1124,7 @@ pub fn run_traced_env(
             regs.killed = true;
             return Ok(site);
         }
-        // >>> DEPTHF REPLACES THE FRAGMENT'S DEPTH with a scalar the program computed, in the
+        // DEPTHF REPLACES THE FRAGMENT'S DEPTH with a scalar the program computed, in the
         // GUEST's window encoding. It is recorded RAW - see `RegFile::frag_depth` for why the
         // renderer's forward map is not applied here.
         if matches!(instr.op, Op::DepthF) {
@@ -1250,7 +1250,7 @@ pub fn run_traced_env(
                 });
             };
             let src = instr.srcs.first().ok_or(InterpError::OutOfRange { index })?;
-            // >>> AN ADDRESS OPERAND IS A RAW LANE, NOT A SWIZZLED CHANNEL. The emitted load
+            // AN ADDRESS OPERAND IS A RAW LANE, NOT A SWIZZLED CHANNEL. The emitted load
             // reads `bank[src0.index]` exactly - no swizzle selector, no abs/neg - so reading it
             // through `read_channel` addressed lane `index + swizzle[0]` instead and, for any
             // operand whose first selector is not x, fetched a DIFFERENT REGISTER as the
@@ -1287,7 +1287,7 @@ pub fn run_traced_env(
             index += 1;
             continue;
         }
-        // >>> A GATHER WRITES SIX REGISTERS, and the destination extent is part of what the
+        // A GATHER WRITES SIX REGISTERS, and the destination extent is part of what the
         // opcode means: `dest + 0..3` are the four texels of the 2x2 footprint at the
         // instruction's result precision, and `dest + 4..5` hold four F16 bilinear
         // coefficients, two to a register.
@@ -1298,7 +1298,7 @@ pub fn run_traced_env(
         // four copies of one filtered sample, which would make a shadow filter look as though
         // it worked.
         //
-        // >>> THE COEFFICIENT PAIRING IS THE ONE THING THE INSTRUCTION DOES NOT STATE, and the
+        // THE COEFFICIENT PAIRING IS THE ONE THING THE INSTRUCTION DOES NOT STATE, and the
         // corpus's only consumer settles it: a golf title's shadow filter reduces the gathered
         // comparisons with `dot(mask.wzyx, coeff.xyzw)`, pairing coefficient `k` with gathered
         // texel `3 - k`. So coefficient `k` is the bilinear weight of texel `3 - k`, and with
@@ -1368,7 +1368,7 @@ pub fn run_traced_env(
             continue;
         }
         if let Op::Tex { unit, coords, coord_half, lod } = instr.op {
-            // >>> THE SAMPLED RGBA LANDS AT THE INSTRUCTION'S OWN PRECISION, like every other
+            // THE SAMPLED RGBA LANDS AT THE INSTRUCTION'S OWN PRECISION, like every other
             // write. This used to store four consecutive whole lanes on the stated grounds that
             // "this register file has no packing ANYWHERE" - true when it was written, false
             // since the file gained the packed F16/byte views. An F16 sample lands as TWO packed
@@ -1405,8 +1405,8 @@ pub fn run_traced_env(
             index += 1;
             continue;
         }
-        // >>> AN EQUAL-WIDTH INTEGER REPACK MOVES BIT PATTERNS, and this register file holds
-        // >>> them: a lane is a 32-bit WORD (every raw-lane reader here works in `to_bits`).
+        // AN EQUAL-WIDTH INTEGER REPACK MOVES BIT PATTERNS, and this register file holds
+        // them: a lane is a 32-bit WORD (every raw-lane reader here works in `to_bits`).
         //
         // It refused with "this register file cannot hold a packed 16-bit half pair", and that
         // was never quite the situation - two 16-bit halves fit in a 32-bit word exactly as
@@ -1474,7 +1474,7 @@ pub fn run_traced_env(
             index += 1;
             continue;
         }
-        // >>> A BYTE-SELECT MOVES RAW BYTES, so it cannot ride the per-channel float evaluator
+        // A BYTE-SELECT MOVES RAW BYTES, so it cannot ride the per-channel float evaluator
         // below - the value it carries is a bone index, not a number, and `byte / 255` is not
         // it.
         //
@@ -1571,7 +1571,7 @@ pub fn run_traced_env(
         // four unpacked 32-bit lanes whatever precision the instruction runs at.
         let dp = bank_prec(dest.bank, Prec::of(instr));
         let base = dest.index as u32;
-        // >>> AN INSTRUCTION WHOSE DESTINATION IS NOT A FLOAT CANNOT BE PLACED BY `Prec`.
+        // AN INSTRUCTION WHOSE DESTINATION IS NOT A FLOAT CANNOT BE PLACED BY `Prec`.
         // A float->integer convert leaves a bit PATTERN in the lane, and `Prec::of` answers
         // `F32` for it - one whole register per channel - where the shipped shader writes a
         // 16-bit result into HALF a register and an 8-bit one into a quarter. Both sides now
@@ -1675,7 +1675,7 @@ fn test_channels(
                     TestCmp::Ge => v >= 0,
                 }
             }
-            // >>> THE 8-BIT FAMILY IS MODELLED NOW. It used to refuse with "this register file
+            // THE 8-BIT FAMILY IS MODELLED NOW. It used to refuse with "this register file
             // has no byte packing", which was true when written and has not been since
             // [`read_reg_lane`] gained the `Prec::Fx8` view. The emitter reads exactly these
             // two operands at that precision and subtracts (see `emit_test`, where taking the
@@ -1704,8 +1704,8 @@ fn test_channels(
                     op: "vtst with the u16 mask family (only VTSTMSK decodes that ALU)",
                 })
             }
-            // >>> AT THE INSTRUCTION'S OWN PRECISION, which is what `emit_test` reads them at
-            // >>> (`Prec::of(instr)`) and what this arm did NOT do.
+            // AT THE INSTRUCTION'S OWN PRECISION, which is what `emit_test` reads them at
+            // (`Prec::of(instr)`) and what this arm did NOT do.
             //
             // `read_channel` is `read_channel_prec(.., Prec::F32)` - hardwired - so a VTST in
             // the F16 pipeline had its operands read as whole 32-bit floats here and as HALVES
@@ -1916,7 +1916,7 @@ mod tests {
     /// the table: selector Y (1) reads the second F32 constant bank, every other lane selector
     /// reads the first. So a `.xyzw` constant operand is NOT a broadcast of one value.
     ///
-    /// >>> THIS TEST USED TO ASSERT THE BROADCAST, AND THAT IS WHAT WAS WRONG. It expected
+    /// THIS TEST USED TO ASSERT THE BROADCAST, AND THAT IS WHAT WAS WRONG. It expected
     /// `dot3(pa.xyz, CNST6[2])` = `1+2+3` = 6.0, because the interpreter resolved a constant
     /// from the operand's INDEX alone and returned `1.0` on all three channels. The emitter -
     /// the code that actually runs on the GPU - has always read the selector, so on the Y
@@ -2099,7 +2099,7 @@ mod tests {
         }
     }
 
-    /// >>> A KILL ENDS THE WALK, AND THE INSTRUCTIONS AFTER IT DO NOT RUN.
+    /// A KILL ENDS THE WALK, AND THE INSTRUCTIONS AFTER IT DO NOT RUN.
     ///
     /// A discarded fragment writes no colour, so whatever the register file would have held
     /// afterwards is unobservable - there is no pixel to hold it. The emitted module's `discard`
@@ -2142,7 +2142,7 @@ mod tests {
         assert_eq!(regs.r[1], 7.0);
     }
 
-    /// >>> A WRITTEN DEPTH IS RECORDED RAW, in the guest's own window encoding.
+    /// A WRITTEN DEPTH IS RECORDED RAW, in the guest's own window encoding.
     ///
     /// Which forward map the renderer applies on the way to `@builtin(frag_depth)` is chosen
     /// per DRAW from a uniform (`gxp_depth_to_window` has four arms), so applying one here would
@@ -2159,8 +2159,8 @@ mod tests {
         assert_eq!(regs.frag_depth, Some(17.5));
     }
 
-    /// >>> A GATHER WRITES SIX REGISTERS, and the destination extent is part of what the opcode
-    /// >>> means - which is why it is its own operation rather than a flag on `Op::Tex`.
+    /// A GATHER WRITES SIX REGISTERS, and the destination extent is part of what the opcode
+    /// means - which is why it is its own operation rather than a flag on `Op::Tex`.
     ///
     /// Four texels at `dest + 0..3` at FULL precision, then four bilinear coefficients packed
     /// two to a register at `dest + 4..5` - and coefficient `k` is the weight of texel `3 - k`,
@@ -2215,7 +2215,7 @@ mod tests {
         }
     }
 
-    /// >>> THE FACING FLAG IS AN INPUT, AND EVERY OTHER GLOBAL STAYS REFUSED.
+    /// THE FACING FLAG IS AN INPUT, AND EVERY OTHER GLOBAL STAYS REFUSED.
     ///
     /// The emitter spells `GLOBAL[16]` as `select(0u, 1u, gxp_front_facing)` - a RAW BIT PATTERN
     /// in an integer context - so the reference has to carry it the same way, in the bit view

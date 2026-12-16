@@ -3,7 +3,7 @@
 
 use super::*;
 
-/// >>> A REFUSAL THAT DOES NOT HAND OVER THE EVIDENCE COSTS A PLAY SESSION.
+/// A REFUSAL THAT DOES NOT HAND OVER THE EVIDENCE COSTS A PLAY SESSION.
 ///
 /// When the recompiler refuses a pair, the ONE thing needed to fix it is that pair's two
 /// containers - and until this existed the only way to get them was to know in advance to
@@ -65,8 +65,8 @@ pub(super) fn blob_evidence(key: u64) -> String {
     }
 }
 
-/// >>> A PAIR THIS RECOMPILER CANNOT TRANSLATE DROPS ITS DRAWS. It does not approximate
-/// >>> them, and it no longer kills the run.
+/// A PAIR THIS RECOMPILER CANNOT TRANSLATE DROPS ITS DRAWS. It does not approximate
+/// them, and it no longer kills the run.
 ///
 /// Three things can be done with a draw whose shader pair will not recompile, and only one
 /// is honest at every stage of the project:
@@ -161,7 +161,7 @@ pub(super) fn fallback_reasons() -> &'static std::sync::Mutex<HashMap<u64, Strin
 
 /// Record why a DRAW fell back, without printing.
 ///
-/// >>> WHY THIS EXISTS SEPARATELY FROM [`report_fallback`]. That one is for a pair the
+/// WHY THIS EXISTS SEPARATELY FROM [`report_fallback`]. That one is for a pair the
 /// recompiler cannot TRANSLATE: it prints once per pair, carries the containers, and trips
 /// `VITARS_GXP_STRICT`. But `prepare` returns `None` on several paths that are not
 /// translation failures at all - empty geometry, a knob filter, a pipeline the cache does

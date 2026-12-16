@@ -55,7 +55,7 @@ pub fn writeback_skips_sampled() -> bool {
 /// Whether the knob asked for `skip=write`: do all the GPU work - the copy, the submit, the
 /// map and the poll - and then write NOTHING into guest memory.
 ///
-/// >>> THIS IS THE ONE A/B THAT SEPARATES THE BYTES FROM THE STALL. The writeback does a
+/// THIS IS THE ONE A/B THAT SEPARATES THE BYTES FROM THE STALL. The writeback does a
 /// readback per small target per frame, and a readback is a GPU stall; `=0` removes the bytes
 /// AND the stall together, so a picture that moves between `=0` and `=65536` does not say which
 /// of the two did it. With `skip=write` the stall is identical to a full writeback and only the
@@ -249,7 +249,7 @@ fn writeback_spec() -> &'static (
 
 /// The colour surface this frame's scenes render into at `addr`, if any.
 ///
-/// >>> THIS IS THE SAFETY BOUND, not just a lookup. A target the frame did NOT render into may
+/// THIS IS THE SAFETY BOUND, not just a lookup. A target the frame did NOT render into may
 /// have been freed and the memory handed to something else entirely; writing pixels over it
 /// would corrupt whatever the guest put there. Only a target this frame's own scenes name as a
 /// colour surface is written, which is also the only one whose stride and format are known.
@@ -267,7 +267,7 @@ pub fn surface_for(scenes: &[Scene], addr: u32) -> Option<ColorSurface> {
 
 /// Whether the renderer's target at `addr` of extent `w`x`h` is the one to write back.
 ///
-/// >>> ONE ADDRESS CAN HOLD TWO TARGETS, keyed by the colour surface's extent (a title runs a
+/// ONE ADDRESS CAN HOLD TWO TARGETS, keyed by the colour surface's extent (a title runs a
 /// 256x256 and a 512x1024 target through one address every frame). Only the target of the
 /// surface [`surface_for`] names is written: copying every target at the address put each one's
 /// pixels over the guest's in turn, and the last written - whichever sorted last - won.
@@ -275,7 +275,7 @@ pub fn writes_back_target(scenes: &[Scene], addr: u32, w: u32, h: u32) -> bool {
     surface_for(scenes, addr).is_some_and(|c| (c.width, c.height) == (w, h))
 }
 
-/// >>> WHICH PART OF A RENDER TARGET THE WRITEBACK COPIES: `(x, y, w, h, guest address of the
+/// WHICH PART OF A RENDER TARGET THE WRITEBACK COPIES: `(x, y, w, h, guest address of the
 /// region's first texel)`, or `None` for a target it does not copy at all.
 ///
 /// A target within the texel cap is copied whole. One ABOVE it is copied only where the frame's
@@ -420,7 +420,7 @@ pub fn apply_one(
     // every target as 8-bit RGBA whatever the guest asked for, so a writeback of a narrower
     // surface has to CONVERT - writing 4 bytes where the guest reads 2 shears the image, which
     // is why this used to refuse outright. See `writeback_bytes_per_pixel`.
-    // >>> A FLOAT SURFACE IS HELD AS `Rgba16Float` AND READ BACK AS HALVES (8 bytes a texel), and
+    // A FLOAT SURFACE IS HELD AS `Rgba16Float` AND READ BACK AS HALVES (8 bytes a texel), and
     // is encoded from those - see `encode_row_float`. Every other surface comes back as RGBA8.
     let float_held = vitars_platform::gpu::float_color_format(c.format);
     // `VITARS_RTT_WRITEBACK_FLOAT=0`: the arm back - a float surface is not written back.
@@ -451,7 +451,7 @@ pub fn apply_one(
     let stride = c.stride_pixels.max(w) as usize * bpp;
     let rows = h.min(c.height) as usize;
     let cols = w.min(c.width) as usize;
-    // >>> ONLY WHERE NOTHING HAS BEEN WRITTEN. A target's guest memory is not always idle: a
+    // ONLY WHERE NOTHING HAS BEEN WRITTEN. A target's guest memory is not always idle: a
     // title may COMPOSE into it on the CPU and expect its own bytes back. MEASURED - the first
     // cut wrote every rendered target unconditionally and repainted a racer's car livery into
     // a mottled green-blue camo, because that livery is the guest's own composition over
@@ -465,7 +465,7 @@ pub fn apply_one(
     // non-uniform and a re-test would then refuse every later frame - and a probe grid the
     // guest re-reads every frame needs the newest pixels, not the first ones.
     if !writeback_owns(addr, || nothing_written_here(&read(addr, 4096))) {
-        // >>> AND SAY SO, ONCE. A refusal here is the writeback deciding the guest owns these
+        // AND SAY SO, ONCE. A refusal here is the writeback deciding the guest owns these
         // bytes, and it is the ONE outcome that leaves a CPU-reading title reading something
         // other than its rendered pixels - which is the whole defect this module exists for.
         // Silent, it is indistinguishable from a target that was never rendered, from one the
@@ -477,7 +477,7 @@ pub fn apply_one(
         return false;
     }
     let row_bytes = cols * bpp;
-    // >>> UNCHANGED SINCE THE GUEST SUBMITTED THE SCENE = THE GPU'S TO WRITE. On hardware the
+    // UNCHANGED SINCE THE GUEST SUBMITTED THE SCENE = THE GPU'S TO WRITE. On hardware the
     // GPU writes the target when the scene runs, right after its submission, so the only bytes
     // that may survive our write are ones the guest changed AFTER ending the scene. The checks
     // below compare against OUR last write instead, and once the guest touched the memory a
@@ -500,7 +500,7 @@ pub fn apply_one(
             .get(&addr)
             == Some(&(h, span))
     });
-    // >>> AND IT MUST STILL BE OURS. See `writeback_still_ours`: the latch above answers only
+    // AND IT MUST STILL BE OURS. See `writeback_still_ours`: the latch above answers only
     // for the FIRST sight of an address, and a deferred write that lands after the title has
     // recycled a pooled target writes pixels over whatever the allocator has since put there.
     // The probe is the same 4096 bytes the latch read, so this costs one hash of one row.
@@ -563,7 +563,7 @@ pub fn apply_one(
                 Some((s / (3 * w as u64).max(1)) as u32)
             })
             .collect();
-        // >>> AND ITS ALPHA, BECAUSE AN ALPHA TEST IS WHAT READS IT.
+        // AND ITS ALPHA, BECAUSE AN ALPHA TEST IS WHAT READS IT.
         //
         // The row means above are RGB only, and a target whose colour is perfect can still be
         // invisible: this title's CROWD samples a 1024x128 atlas and DISCARDS every fragment
@@ -652,7 +652,7 @@ pub fn apply_one(
     true
 }
 
-/// >>> UNDER THE PARALLEL SCHEDULER, A WRITE-BACK CHECKS THE WHOLE REGION, NOT ITS FIRST ROW.
+/// UNDER THE PARALLEL SCHEDULER, A WRITE-BACK CHECKS THE WHOLE REGION, NOT ITS FIRST ROW.
 ///
 /// [`writeback_still_ours`] fingerprints the first row, because on the one-worker engine the
 /// guest is not running while pixels land and the recycling it guards against rewrites the
@@ -900,7 +900,7 @@ fn region_hash(cur: &[u8], rows: usize, stride: usize, row_bytes: usize) -> (u64
 /// write, and a target the guest touched once between two of our writes was refused forever.
 /// Only under the parallel scheduler's whole-region guard, which is the check this feeds.
 ///
-/// >>> A TARGET OVER THE CAP IS RECORDED OVER ITS WRITE-BACK REGION, the rectangle the frame's last
+/// A TARGET OVER THE CAP IS RECORDED OVER ITS WRITE-BACK REGION, the rectangle the frame's last
 /// draw painted ([`writeback_region`]) - that is the span its write-back checks, at the address it
 /// writes. MEASURED on a racer: a 1024x1024 target whose last draw paints ONE texel the CPU then
 /// polls before it starts a race; refused every frame, the race waited ~95 s of taps to begin.
@@ -977,7 +977,7 @@ fn writeback_bytes_per_pixel(format: u32) -> Option<usize> {
     match format & 0xF180_0000 {
         0x0000_0000 => Some(4),               // U8U8U8U8 - the readback's own layout
         0x3000_0000 | 0x4000_0000 => Some(2), // U5U6U5, U1U5U5U5
-        // >>> U4U4U4U4, AND LEAVING IT OUT HID A TARGET AN ALPHA TEST READS.
+        // U4U4U4U4, AND LEAVING IT OUT HID A TARGET AN ALPHA TEST READS.
         //
         // MEASURED on a football title: its CROWD atlas (0x94111900, 1024x128, painted by 103
         // draws in four 256-wide tiles) is this format, so it was refused here and no
@@ -989,8 +989,8 @@ fn writeback_bytes_per_pixel(format: u32) -> Option<usize> {
         0x5000_0000 => Some(2), // U4U4U4U4
         0x4100_0000 => Some(4), // U2F10F10F10 - packed, and NOT the readback's
         0x6080_0000 => Some(4), // U2U10U10U10 - packed 10-bit unorm, see `encode_row_u2u10`
-        // >>> U8 AND U8U8 - the SINGLE-CHANNEL family, and leaving it out left a whole class of
-        // >>> target with no write-back at all AND no way to look at one.
+        // U8 AND U8U8 - the SINGLE-CHANNEL family, and leaving it out left a whole class of
+        // target with no write-back at all AND no way to look at one.
         //
         // MEASURED on the football title: its shadow chain is U8 throughout - a 720x408 target the player
         // meshes are rendered into and several 960x544 targets a blur pass filters it through -
@@ -1027,7 +1027,7 @@ fn float_writeback_bytes_per_pixel(format: u32) -> Option<usize> {
     }
 }
 
-/// >>> A FLOAT SURFACE WRITTEN BACK FROM ITS OWN HALVES, in the guest's own float format.
+/// A FLOAT SURFACE WRITTEN BACK FROM ITS OWN HALVES, in the guest's own float format.
 ///
 /// These surfaces are held as `Rgba16Float` so values above 1.0 survive, and before this they
 /// had no write-back at all: the guest's memory kept whatever it held. MEASURED on an action
@@ -1505,8 +1505,8 @@ fn report_writeback_target(
         3 => "BGRA",
         _ => "ABGR",
     };
-    // >>> THE BYTE RANGE, BECAUSE AN EXTENT IS NOT A RANGE AND A WRITEBACK IS A WRITE INTO
-    // >>> GUEST MEMORY.
+    // THE BYTE RANGE, BECAUSE AN EXTENT IS NOT A RANGE AND A WRITEBACK IS A WRITE INTO
+    // GUEST MEMORY.
     //
     // This printed the RENDERER's extent and the guest's stride and stopped there, which says
     // nothing about how far the write REACHES - and two of one title's targets are 110,592

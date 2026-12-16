@@ -380,7 +380,7 @@ mod tests {
         assert_eq!(out, half_region(body), "a conditional write cannot open a range:\n{out}");
     }
 
-    /// >>> THE DUAL-SOURCE SPLIT RUNS ITS TAIL TWICE AND THE RANGES REWIND WITH IT.
+    /// THE DUAL-SOURCE SPLIT RUNS ITS TAIL TWICE AND THE RANGES REWIND WITH IT.
     ///
     /// The second copy reads what the PREFIX left, not what the first copy wrote. Carrying the
     /// first copy's range ids into the second put a read in a range that never reached it, and
@@ -482,15 +482,15 @@ mod tests {
         // start at. The reachable claim settles the order and the unreachable one is ignored: an
         // earlier version demanded BOTH and therefore refused the very layout this family states.
         //
-        // >>> THE CLAIM'S RUN IS THE WIDTH OF THE USAGE IT NAMES, and that is now REQUIRED - see
-        // >>> `claim_width_test`. The run recorded here was four lanes because the copy fills
-        // >>> four; the usage it names is two wide, and honouring the start alone hands the other
-        // >>> two to a different varying, contradicting the copy the claim was read from. A
-        // >>> baseball title's stadium family is that shape and comes out flat and banded under
-        // >>> the start-only rule (its albedo prefetch lands on lanes the vertex never writes).
-        // >>> The run here is two lanes, which is what the rule admits and what the resolution
-        // >>> below needs; `VITARS_GXP_CLAIM_WIDTH=0` is the arm back to the start-only reading
-        // >>> if this family is ever measured to need four.
+        // THE CLAIM'S RUN IS THE WIDTH OF THE USAGE IT NAMES, and that is now REQUIRED - see
+        // `claim_width_test`. The run recorded here was four lanes because the copy fills
+        // four; the usage it names is two wide, and honouring the start alone hands the other
+        // two to a different varying, contradicting the copy the claim was read from. A
+        // baseball title's stadium family is that shape and comes out flat and banded under
+        // the start-only rule (its albedo prefetch lands on lanes the vertex never writes).
+        // The run here is two lanes, which is what the rule admits and what the resolution
+        // below needs; `VITARS_GXP_CLAIM_WIDTH=0` is the arm back to the start-only reading
+        // if this family is ever measured to need four.
         let vout = vec![
             OutputVarying { usage: VaryingUsage::Color0, base_lane: 4, components: 4 },
             OutputVarying { usage: VaryingUsage::Color1, base_lane: 8, components: 4 },
@@ -525,8 +525,8 @@ mod tests {
 
     #[test]
     fn a_forwarding_claim_overrules_a_layout_the_attributes_placed() {
-        // >>> THE ATTRIBUTE ORDER IS A READING OF A PASSTHROUGH PROGRAM, AND THIS PROGRAM IS NOT
-        // >>> ONE. MEASURED on a retail title's UI vertex program (`vert_81a7e8b8`): its
+        // THE ATTRIBUTE ORDER IS A READING OF A PASSTHROUGH PROGRAM, AND THIS PROGRAM IS NOT
+        // ONE. MEASURED on a retail title's UI vertex program (`vert_81a7e8b8`): its
         // attributes are `aPosition`@0, `aTexCoord`@4, `aColor`@8, so
         // `container::attribute_order` covers the declared set exactly and reports
         // `TexCoord(0)@4x2 Color0@6x4` as `VaryingOrder::Known`. The CODE moves `aColor`
@@ -832,8 +832,8 @@ mod tests {
         assert_eq!(destinations(&plan), vec![(0, Some(0)), (0, Some(1)), (1, Some(0)), (1, Some(1))]);
     }
 
-    /// >>> A PROGRAM THAT DECLARES NO INTERPOLANTS IS NOT A PASSTHROUGH - the football
-    /// >>> title's `frag_90c054e0`, whose draws were being DROPPED.
+    /// A PROGRAM THAT DECLARES NO INTERPOLANTS IS NOT A PASSTHROUGH - the football
+    /// title's `frag_90c054e0`, whose draws were being DROPPED.
     ///
     /// The passthrough treatment exists for a program whose colour IS its primary-attribute
     /// file, loaded there by the PDS. What the PDS loads is the program's DECLARED
@@ -852,8 +852,8 @@ mod tests {
         assert!(iface.components.is_empty(), "nothing declared, so nothing routed: {:?}", iface.components);
     }
 
-    /// >>> ...BUT AN EMPTY LIST THAT IS AN EMPTY LIST BECAUSE THE BLOCK DID NOT PARSE KEEPS
-    /// >>> THE OLD, CONSERVATIVE TREATMENT.
+    /// ...BUT AN EMPTY LIST THAT IS AN EMPTY LIST BECAUSE THE BLOCK DID NOT PARSE KEEPS
+    /// THE OLD, CONSERVATIVE TREATMENT.
     ///
     /// This is the one that makes the rule above safe. Without it a varyings-block decode gap
     /// would quietly start emitting zero-initialised colour - a silently wrong picture with
@@ -874,7 +874,7 @@ mod tests {
         );
     }
 
-    /// >>> A REAL PASSTHROUGH STILL DEMANDS ITS ROUTING, AND A MASKED-OFF DRAW STILL LIFTS IT.
+    /// A REAL PASSTHROUGH STILL DEMANDS ITS ROUTING, AND A MASKED-OFF DRAW STILL LIFTS IT.
     ///
     /// The program here DOES declare an interpolant, so the passthrough reading applies and
     /// every register of the primary allocation must be fed. The declared TexCoord covers

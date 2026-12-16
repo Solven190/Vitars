@@ -55,7 +55,7 @@ impl VisibilityQueries {
         if !REPORTED.load(std::sync::atomic::Ordering::Relaxed)
             && !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
-            // >>> STAYS AT `warn`. It was briefly moved to `debug` on the argument that a
+            // STAYS AT `warn`. It was briefly moved to `debug` on the argument that a
             // deliberate decision is not a defect, and that argument is wrong: the OUTPUT is
             // still incorrect. Occluded geometry reports visible, guest code branches on it,
             // and a title can therefore behave differently here than on hardware. "We chose

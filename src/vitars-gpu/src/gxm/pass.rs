@@ -16,7 +16,7 @@ impl GxmRenderer {
         scene: &RenderScene,
         surf_w: u32,
         surf_h: u32,
-        // >>> THE ATTACHMENT'S OWN EXTENT, IN TEXELS. NOT DERIVED FROM `surf_w/surf_h`.
+        // THE ATTACHMENT'S OWN EXTENT, IN TEXELS. NOT DERIVED FROM `surf_w/surf_h`.
         //
         // Every rectangle the guest states - the viewport, the region clip - is in TARGET
         // pixels, i.e. in `surf_w x surf_h`. The attachment they have to be expressed
@@ -62,7 +62,7 @@ impl GxmRenderer {
         // BEFORE `t_prepare` (the dest-blend scan over every draw, `decide_scene_negw`),
         // which is the part the three per-pass spans never covered.
         let t_pass_wall = Stopwatch::start();
-        // >>> THE SCENE'S ON-CHIP PIXEL DATA, WHEN AN 8-BIT ATTACHMENT CANNOT HOLD IT.
+        // THE SCENE'S ON-CHIP PIXEL DATA, WHEN AN 8-BIT ATTACHMENT CANNOT HOLD IT.
         //
         // A program that blends for itself at HALF precision over an 8-bit surface reads back
         // the halves the previous draw left in the tile, not an 8-bit rounding of them - see
@@ -109,8 +109,8 @@ impl GxmRenderer {
         let t_negw = Stopwatch::start();
         let clip_measures = self.gxp.decide_scene_negw(scene);
         let negw_ms = t_negw.ms();
-        // >>> DOES ANY DRAW IN THIS PASS BLEND FOR ITSELF? Asked BEFORE anything is
-        // >>> prepared, because the answer decides how the pass is CUT.
+        // DOES ANY DRAW IN THIS PASS BLEND FOR ITSELF? Asked BEFORE anything is
+        // prepared, because the answer decides how the pass is CUT.
         //
         // A fragment program can read its own output registers, which the hardware seeds
         // with the framebuffer colour, and blend in ordinary ALU. WebGPU has no framebuffer
@@ -154,10 +154,10 @@ impl GxmRenderer {
         let dest_binding = dest_view.as_ref().map(|v| (v, dest_gen));
         let t_prepare = Stopwatch::start();
         let stride = self.uniform_stride as usize;
-        // >>> ONE `Vec::new()` PER PASS, AND THAT IS DELIBERATE AGAIN. See
+        // ONE `Vec::new()` PER PASS, AND THAT IS DELIBERATE AGAIN. See
         // [`GxmRenderer::arenas`] for the pooling attempt that was REVERTED and why.
-        // >>> POOLED, WITH THEIR CAPACITY BOUNDED - see `GxmRenderer::pass_arenas` and the
-        // >>> note above it for the version of this that was reverted and why.
+        // POOLED, WITH THEIR CAPACITY BOUNDED - see `GxmRenderer::pass_arenas` and the
+        // note above it for the version of this that was reverted and why.
         //
         // Taken out rather than borrowed: the walk below borrows the rest of the renderer
         // mutably, which is the same reason `rtt_rendered` is taken. They go back at the
@@ -272,8 +272,8 @@ impl GxmRenderer {
         // memory for the rest. See the field's doc comment.
         let rendered_cubes: HashMap<u32, wgpu::TextureView> =
             self.rtt_cubes.iter().map(|(a, c)| (*a, c.view.clone())).collect();
-        // >>> THE ONE PLACE `(address, width, height)` IS FLATTENED BACK TO AN ADDRESS, AND
-        // >>> IT IS FLATTENED BECAUSE THE SAMPLER PATH RESOLVES BY ADDRESS AND BY RANGE.
+        // THE ONE PLACE `(address, width, height)` IS FLATTENED BACK TO AN ADDRESS, AND
+        // IT IS FLATTENED BECAUSE THE SAMPLER PATH RESOLVES BY ADDRESS AND BY RANGE.
         //
         // `rtt` and `rtt_rendered` are keyed by the target's extent as well as its address
         // (see `rtt`: one colour address, two live render targets, every frame). A DRAW has
@@ -381,8 +381,8 @@ impl GxmRenderer {
             let twin = self.rtt.get(key).and_then(twin_of);
             offer(&mut best, *addr, rank(*addr, *w, *h, true), view, twin);
         }
-        // >>> THE EXTENTS THIS FRAME HAS WRITTEN AT EACH ADDRESS - rendered by an earlier pass,
-        // >>> or being rendered by this one.
+        // THE EXTENTS THIS FRAME HAS WRITTEN AT EACH ADDRESS - rendered by an earlier pass,
+        // or being rendered by this one.
         //
         // A target held from an EARLIER frame at such an address with a DIFFERENT extent is
         // stale: the memory it stood for has since been rewritten as the other surface, so
@@ -403,7 +403,7 @@ impl GxmRenderer {
             if live_extents.get(addr).is_some_and(|e| !e.contains(&(*w, *h))) && crate::gpu_state::stale_extent_guard() {
                 continue;
             }
-            // >>> AN ADDRESS THE GUEST HAS REUSED IS NOT THIS TARGET ANY MORE.
+            // AN ADDRESS THE GUEST HAS REUSED IS NOT THIS TARGET ANY MORE.
             //
             // The guest frees a render target and allocates an ordinary texture over it.
             // While the entry lives, offering it here hands that draw the OLD TARGET's
@@ -437,7 +437,7 @@ impl GxmRenderer {
             if Some(*addr) == current_target {
                 continue;
             }
-            // >>> THE SAME VIEW THE PASS THAT RENDERED IT WOULD HAND OUT, WHICH FOR A
+            // THE SAME VIEW THE PASS THAT RENDERED IT WOULD HAND OUT, WHICH FOR A
             // GAMMA-CORRECT TARGET IS THE sRGB ONE.
             //
             // A gamma-correct surface holds sRGB-ENCODED bytes: the ROP encodes every store,
@@ -478,13 +478,13 @@ impl GxmRenderer {
             best.iter().filter_map(|(a, (_, _, l))| l.as_ref().filter(|l| l.1).map(|l| (*a, l.0.clone()))).collect();
         let mut sample_views: HashMap<u32, wgpu::TextureView> =
             best.into_iter().map(|(a, (_, v, _))| (a, v)).collect();
-        // >>> AND A DISPLAY BUFFER THIS PROCESS HAS FINISHED, for a title that samples its
-        // >>> own previous frame. `or_insert` and AFTER the loop above on purpose: this
-        // >>> only ever FILLS A GAP. An address `rtt` already answers for keeps that
-        // >>> answer, so no title's existing behaviour moves - the reads this reaches are
-        // >>> exactly the ones that used to fall through to guest bytes the GPU never
-        // >>> wrote. See `display_images`.
-        // >>> AND THE SAME sRGB RULE ON THE WAY BACK IN. A gamma display image holds
+        // AND A DISPLAY BUFFER THIS PROCESS HAS FINISHED, for a title that samples its
+        // own previous frame. `or_insert` and AFTER the loop above on purpose: this
+        // only ever FILLS A GAP. An address `rtt` already answers for keeps that
+        // answer, so no title's existing behaviour moves - the reads this reaches are
+        // exactly the ones that used to fall through to guest bytes the GPU never
+        // wrote. See `display_images`.
+        // AND THE SAME sRGB RULE ON THE WAY BACK IN. A gamma display image holds
         // ENCODED bytes now that the pass above writes them encoded, so a title sampling
         // its own previous frame has to DECODE them - which is what binding the sRGB view
         // does. This is the rtt path's rule (see `sample_views` above, where handing out
@@ -516,8 +516,8 @@ impl GxmRenderer {
         // ...and the F16F16F16F16 reading of every RAW 64-bit surface. Held from an EARLIER
         // frame it only fills a gap, the same way. See `convert_raw_to_float`.
         //
-        // >>> BUT ONE DRAWN THIS FRAME IS THE NEWEST PICTURE AT ITS ADDRESS, and wins over a
-        // >>> target or display image an earlier frame left there. MEASURED on a shooter: its
+        // BUT ONE DRAWN THIS FRAME IS THE NEWEST PICTURE AT ITS ADDRESS, and wins over a
+        // target or display image an earlier frame left there. MEASURED on a shooter: its
         // loading screen draws the backdrop into an ordinary 960x544 target at the address
         // its world later renders as a 64-bit F16F16F16F16 surface, and the composite that
         // samples that address kept getting the held loading-screen target - same extent, so
@@ -536,7 +536,7 @@ impl GxmRenderer {
                 sample_views.entry(addr).or_insert_with(|| raw.float_view.clone());
             }
         }
-        // >>> ONE 32-BIT WORD OF A RAW 64-BIT SURFACE, READ AS A DOUBLE-WIDTH TEXTURE.
+        // ONE 32-BIT WORD OF A RAW 64-BIT SURFACE, READ AS A DOUBLE-WIDTH TEXTURE.
         //
         // A 64-bit pixel is two words in memory, so a title can sample the SAME surface as a
         // 32-bit texture twice as wide, with the surface's own row pitch: at the base address
@@ -568,7 +568,7 @@ impl GxmRenderer {
                     0x0d => wgpu::TextureFormat::Rgba8Snorm,
                     _ => continue,
                 };
-                // >>> THE ROW STRIDE IS THE SURFACE'S PITCH, NOT ITS WIDTH. MEASURED on one
+                // THE ROW STRIDE IS THE SURFACE'S PITCH, NOT ITS WIDTH. MEASURED on one
                 // title's gameplay frame: its 720x408 G-buffer has a 1024-pixel pitch, so the
                 // lighting's 1440x408 U8U8U8U8 view of it declares 8192 bytes a row, and a
                 // match on `720 * 8` refused every one of them - the ambient and light passes
@@ -576,7 +576,7 @@ impl GxmRenderer {
                 // and lit the whole G-buffer white. The pitch comes from the pass that
                 // rendered the surface (`rtt_pitch`), the width when it gave none.
                 //
-                // >>> AND THE VIEW MAY BE A TOP-LEFT WINDOW OF THE SURFACE. Row `y` of the view is
+                // AND THE VIEW MAY BE A TOP-LEFT WINDOW OF THE SURFACE. Row `y` of the view is
                 // row `y` of the surface at its own pitch whatever the view's extent, so a view
                 // narrower or shorter than the surface reads exactly its top-left texels.
                 // MEASURED on an action title that renders at a reduced resolution: its G-buffer
@@ -675,7 +675,7 @@ impl GxmRenderer {
                 crate::gpu_state::report_raw_word_view(addr, key3.0, rw, rh, base_format);
             }
         }
-        // >>> A TEXTURE THAT NAMES A SUB-RECTANGLE OF A TARGET THIS FRAME RENDERED.
+        // A TEXTURE THAT NAMES A SUB-RECTANGLE OF A TARGET THIS FRAME RENDERED.
         //
         // Its address lies INSIDE the target and its row stride IS the target's pitch, so on
         // the hardware it reads exactly the texels at `(offset / 4) % pitch`,
@@ -689,8 +689,8 @@ impl GxmRenderer {
         // named; a texture with ANOTHER pitch is a reinterpretation of the memory and keeps
         // the range alias. `VITARS_RTT_SUBRECT=0` is the arm back.
         //
-        // >>> AND A WINDOW AT THE TARGET'S OWN ADDRESS, AND ONE OF A TARGET HELD FROM AN
-        // >>> EARLIER FRAME. The memory rule is the same for both: the texture reads its
+        // AND A WINDOW AT THE TARGET'S OWN ADDRESS, AND ONE OF A TARGET HELD FROM AN
+        // EARLIER FRAME. The memory rule is the same for both: the texture reads its
         // `width x height` texels from where it starts, at the pitch it declares. A texture at
         // the BASE address narrower or shorter than the surface is its top-left window, not a
         // scaled copy of the whole; and a surface an earlier frame rendered holds its texels
@@ -890,7 +890,7 @@ impl GxmRenderer {
                 crate::gpu_state::report_subrect(addr, key3.0, x0, y0, w, h);
             }
         }
-        // >>> A WINDOW OF THE TARGET THIS PASS IS WRITING, READ BY A LATER DRAW OF THE PASS.
+        // A WINDOW OF THE TARGET THIS PASS IS WRITING, READ BY A LATER DRAW OF THE PASS.
         //
         // A title can build a whole mip chain inside ONE scene: draw 0 shrinks the world into
         // the left of a 512x128 surface, draw 1 samples that region (a texture at the
@@ -933,7 +933,7 @@ impl GxmRenderer {
             let full = (0.0, 0.0, t.width as f32, t.height as f32);
             for (di, d) in scene.draws.iter().enumerate() {
                 let Some(g) = &d.gxp else { continue };
-                // >>> ONE ADDRESS, TWO STORES: THE NEWEST WINS. An address another target also
+                // ONE ADDRESS, TWO STORES: THE NEWEST WINS. An address another target also
                 // answers for (a title can alias a shadow atlas over rows of its blur surface)
                 // is still THIS pass's window once an earlier draw of the pass may have
                 // written it - that write is newer than any earlier pass's. MEASURED on a
@@ -961,7 +961,7 @@ impl GxmRenderer {
                     if off % bpp != 0 || x0 + w > t.width || y0 + h > t.height {
                         continue;
                     }
-                    // >>> A WINDOW UNDER THE DRAW'S OWN PIXELS READS THE SURFACE AS THE SCENE FOUND IT.
+                    // A WINDOW UNDER THE DRAW'S OWN PIXELS READS THE SURFACE AS THE SCENE FOUND IT.
                     //
                     // The GPU is tile-based: a tile's colour lives on chip while every draw of
                     // the scene runs over it, and reaches memory only when the tile is stored.
@@ -1077,7 +1077,7 @@ impl GxmRenderer {
         // Order index (the draw's place in `order`) -> its window copies. Filled as the
         // draws are prepared; the pass is cut at every one of them.
         let mut self_cuts: HashMap<usize, Vec<SelfCopy>> = HashMap::default();
-        // >>> AND THE SAME FOR DEPTH, WHICH IS WHAT A SHADOW MAP IS.
+        // AND THE SAME FOR DEPTH, WHICH IS WHAT A SHADOW MAP IS.
         //
         // `rtt_depth_rendered` is cleared every frame, exactly as `rtt_rendered` is, so a
         // pass sampling a depth buffer some EARLIER frame filled found nothing and fell
@@ -1215,8 +1215,8 @@ impl GxmRenderer {
                         // use), and printing that made every draw of a recompiled pass
                         // read as empty geometry - a diagnostic saying exactly the wrong
                         // thing about the question it exists to answer.
-                        // >>> THE DEPTH STATE IS ON THIS LINE BECAUSE A DRAW THAT SHOULD
-                        // >>> NOT BE ON SCREEN IS AS OFTEN DEPTH-REJECTED AS BLENDED AWAY.
+                        // THE DEPTH STATE IS ON THIS LINE BECAUSE A DRAW THAT SHOULD
+                        // NOT BE ON SCREEN IS AS OFTEN DEPTH-REJECTED AS BLENDED AWAY.
                         //
                         // "which draw put this on screen" and "which draw should have been
                         // thrown away" are the same question, and a frame in which one
@@ -1225,7 +1225,7 @@ impl GxmRenderer {
                         // func/write and the VIEWPORT's depth map (zScale/zOffset - what
                         // turns a guest z of 65535 into a clip-space one) are what decide
                         // it, and neither appears anywhere else a knob can reach.
-                        // >>> WHICH TARGET THIS DRAW PAINTS INTO, on every line.
+                        // WHICH TARGET THIS DRAW PAINTS INTO, on every line.
                         //
                         // The chain DUMP names its files by target address, and this
                         // trace named none, so correlating "this atlas came out magenta"
@@ -1283,7 +1283,7 @@ impl GxmRenderer {
                     }
                 }
             }
-            // >>> RENDER ONLY A RANGE OF THE PASS'S DRAWS (`VITARS_DRAW_RANGE=lo-hi`).
+            // RENDER ONLY A RANGE OF THE PASS'S DRAWS (`VITARS_DRAW_RANGE=lo-hi`).
             //
             // `VITARS_CHAIN_LIMIT` bisects a frame by PASS, and a title whose whole frame
             // is one pass cannot be bisected by it at all. The question this answers is the
@@ -1347,7 +1347,7 @@ impl GxmRenderer {
                     // Prepared failed: this draw is one of the pass's fallbacks. Tally it
                     // against its pair's reason so the summary can rank causes by draws.
                     *fb_reasons.entry(fallback_reason_of(self.gxp.pair_key(g))).or_insert(0) += 1;
-                    // >>> AND UNLESS THE APPROXIMATION WAS ASKED FOR, THE DRAW IS DROPPED.
+                    // AND UNLESS THE APPROXIMATION WAS ASKED FOR, THE DRAW IS DROPPED.
                     // The fixed-function path does not run the guest's shader, so drawing
                     // through it here would put a plausible wrong picture on screen with
                     // nothing to say so - see `report_fallback` for the three choices and
@@ -1609,7 +1609,7 @@ impl GxmRenderer {
         // ...and a store mirror this pass's draws enlarged takes the bytes of the mirrors it
         // replaced, in frame order, before any of them stores - see `store_mirror`.
         self.gxp.store_mirrors.flush(encoder, &mut self.retired_buffers);
-        // >>> BACK ON THE RENDERER, AND SHRUNK IF THEY GREW PAST THE BOUND. `shrink_to`
+        // BACK ON THE RENDERER, AND SHRUNK IF THEY GREW PAST THE BOUND. `shrink_to`
         // keeps the length (already zero next pass, after the `clear` above) and gives the
         // rest of the allocation back, which is the half the reverted version did not do.
         if arena_pool_enabled() {
@@ -1638,7 +1638,7 @@ impl GxmRenderer {
         let t_pass = Stopwatch::start();
         enc(&ENC.passes, 1);
         {
-            // >>> WHERE THIS PASS HAS TO BE CUT, and it is the only thing that can cut it.
+            // WHERE THIS PASS HAS TO BE CUT, and it is the only thing that can cut it.
             //
             // A draw whose fragment program reads the DESTINATION colour needs a copy of
             // the attachment as it stands IMMEDIATELY BEFORE it, and a copy cannot be
@@ -1727,8 +1727,8 @@ impl GxmRenderer {
             // frame's ONLY difference is the splits and their copies. The picture is wrong
             // for those draws while it is off; that is the price of the stopwatch.
             let ab_armed = crate::gpu_state::dest_split_armed();
-            // >>> A READER THAT TOUCHES NOTHING WRITTEN SINCE THE LAST COPY SHARES IT - see
-            // >>> `DestDirty`. Only where every cut really takes the copy (the attachment has
+            // A READER THAT TOUCHES NOTHING WRITTEN SINCE THE LAST COPY SHARES IT - see
+            // `DestDirty`. Only where every cut really takes the copy (the attachment has
             // a texture and this pass made its copy texture); elsewhere every reader cuts, as
             // before. `VITARS_GXM_DEST_COALESCE=0` is the arm back: a cut and a whole copy
             // in front of every reader.
@@ -1740,8 +1740,8 @@ impl GxmRenderer {
             let mut copy_regions: Vec<Option<[u32; 4]>> = vec![None];
             // Readers that shared the copy before them instead of cutting - the saving.
             let mut shared_reads = 0u64;
-            // >>> EACH DRAW'S FOOTPRINT IS WHERE ITS VERTICES PROJECT, inside its viewport and
-            // >>> scissor - see `draw_pixel_bounds` - ASKED ONLY WHERE THE ANSWER DECIDES A CUT.
+            // EACH DRAW'S FOOTPRINT IS WHERE ITS VERTICES PROJECT, inside its viewport and
+            // scissor - see `draw_pixel_bounds` - ASKED ONLY WHERE THE ANSWER DECIDES A CUT.
             //
             // Every draw starts from its COARSE footprint (viewport and scissor, free). A reader
             // interprets its own vertices only when that coarse footprint meets something written
@@ -1916,7 +1916,7 @@ impl GxmRenderer {
             // hash set; at ~500 draws a frame that would make the instrument a measurable
             // part of the `pass` phase it sits in, which is the one thing a diagnostic in
             // this loop must not be.
-            // >>> REDUNDANT-STATE ELIMINATION WAS BUILT HERE AND REMOVED. Do not re-add it
+            // REDUNDANT-STATE ELIMINATION WAS BUILT HERE AND REMOVED. Do not re-add it
             // without measuring the PHASE first.
             //
             // Skipping a `set_pipeline`/`set_bind_group` whose value is already bound is
@@ -2206,15 +2206,15 @@ impl GxmRenderer {
                         }
                         Enc::Gxp(idx) => {
                             let p = &gxp_prepared[*idx];
-                            // >>> A DRAW WITH NO GEOMETRY IS THE ONE FAILURE THIS PATH CANNOT
-                            // >>> SHOW. Everything else about a prepared draw is visible from
+                            // A DRAW WITH NO GEOMETRY IS THE ONE FAILURE THIS PATH CANNOT
+                            // SHOW. Everything else about a prepared draw is visible from
                             // outside - its pipeline, its bindings, its pass - and a draw whose
                             // index count or vertex slice came out EMPTY is encoded, submitted,
                             // and rasterises nothing, which is indistinguishable on screen from
                             // a draw that was never issued. Fires once per pair, only on the
                             // failure, so it costs nothing on a working title.
                             crate::gpu_state::report_empty_gxp_geometry(p.key, p.index_count, p.v_len, p.i_len);
-                            // >>> A PIPELINE THE DEVICE REFUSED IS NOT BOUND, because binding it
+                            // A PIPELINE THE DEVICE REFUSED IS NOT BOUND, because binding it
                             // would invalidate the pass, the command buffer and therefore every
                             // OTHER draw in the frame. See `note_device_error`, which is what
                             // learns the key, and which reports it loudly the first time.
@@ -2227,8 +2227,8 @@ impl GxmRenderer {
                                 }
                                 continue;
                             }
-                            // >>> A DRAW WHOSE COLOUR IS THE DESTINATION AND WHICH WRITES
-                            // >>> NO DEPTH HAS NO EFFECT, so it is not issued at all.
+                            // A DRAW WHOSE COLOUR IS THE DESTINATION AND WHICH WRITES
+                            // NO DEPTH HAS NO EFFECT, so it is not issued at all.
                             //
                             // BIT-IDENTICAL by construction rather than by comparison: the
                             // colour this draw would have written is the colour already in
@@ -2280,7 +2280,7 @@ impl GxmRenderer {
                             // into the pass's uniform arena; a stage with no uniforms has an
                             // empty bind group, which takes no dynamic offsets at all.
                             //
-                            // >>> ON THE STACK, BECAUSE THIS RAN ONCE PER DRAW AND ALLOCATED.
+                            // ON THE STACK, BECAUSE THIS RAN ONCE PER DRAW AND ALLOCATED.
                             //
                             // The offsets used to be built as `Vec`s (`vec![off]`, plus a
                             // `push` for the memory window), which is two heap allocations and
@@ -2449,8 +2449,8 @@ pub(super) fn draw_footprint(vp: (f32, f32, f32, f32), sc: (u32, u32, u32, u32),
     [vx0.max(sc.0), vy0.max(sc.1), vx1.min(sx1), vy1.min(sy1)]
 }
 
-/// >>> WHICH PIXELS OF THE DESTINATION COPY ARE STALE, so a destination reader that touches
-/// >>> none of them can share the copy the previous reader took.
+/// WHICH PIXELS OF THE DESTINATION COPY ARE STALE, so a destination reader that touches
+/// none of them can share the copy the previous reader took.
 ///
 /// A self-blending draw reads the destination at ITS OWN PIXEL only (`textureLoad` at
 /// `frag_coord`), from a copy of the attachment. That copy is right for every pixel nothing
@@ -2580,7 +2580,7 @@ impl DestDirty {
     }
 }
 
-/// >>> A PASS'S VERTEX FOOTPRINTS MUST PAY FOR THEMSELVES - per pass, measured every frame.
+/// A PASS'S VERTEX FOOTPRINTS MUST PAY FOR THEMSELVES - per pass, measured every frame.
 ///
 /// Interpreting a reader's vertices can save that reader's cut and copy, and nothing else, so
 /// it is worth at most what a cut costs. The vertex programs that reach this differ tenfold in

@@ -19,7 +19,7 @@ impl VitaState {
     /// The latch edge of the last `sceDisplaySetFrameBuf`, taken: `None` when no buffer was
     /// named since the last wait, which keeps the older present-based rule for that case.
     ///
-    /// >>> A WAIT AFTER A SetFrameBuf WAITS FOR THAT BUFFER'S LATCH, PRESENT OR NOT. The rule
+    /// A WAIT AFTER A SetFrameBuf WAITS FOR THAT BUFFER'S LATCH, PRESENT OR NOT. The rule
     /// that a wait after a present has nothing left to wait for was written for a callback
     /// whose only wait is this one. A fighting title's display callback, in its 30 fps
     /// cinematics, is `SetFrameBuf`, `WaitSetFrameBuf`, then `WaitVblankStart` - two vblanks a
@@ -263,7 +263,7 @@ impl VitaState {
             let bytes = ctx.read_bytes(callback_data, size as usize);
             ctx.write_bytes(slot, &bytes);
         }
-        // >>> A QUEUE DEEPER THAN THE SLOT RING IS SILENT DATA CORRUPTION.
+        // A QUEUE DEEPER THAN THE SLOT RING IS SILENT DATA CORRUPTION.
         //
         // The slot the entry just took is reused after `DISPLAY_CB_SLOT_COUNT` more entries,
         // so a queue that long hands an older, still-pending callback a newer entry's bytes.
@@ -305,13 +305,13 @@ impl VitaState {
     /// entry submitted so far has had its callback run. Parks it (the caller returns
     /// [`SvcOutcome::Block`]) when one is queued or running; the last one to finish wakes it.
     ///
-    /// >>> RETURNING AT ONCE WAS A USE-AFTER-FREE. The callback is the title's own code and
-    /// > > > reads the entry's callback data, which can name the title's buffers; Finish is how a
-    /// > > > title knows no callback still holds one before it frees it. MEASURED (a golf title,
-    /// > > > a mode change): Finish returned with a callback still queued, the title freed a
-    /// > > > 192x192 RGB565 image and re-allocated the block, the queued callback then wrote the
-    /// > > > image's pixels over the new chunk's heap header, and the next `free` faulted inside
-    /// > > > the system C library.
+    /// RETURNING AT ONCE WAS A USE-AFTER-FREE. The callback is the title's own code and
+    /// reads the entry's callback data, which can name the title's buffers; Finish is how a
+    /// title knows no callback still holds one before it frees it. MEASURED (a golf title,
+    /// a mode change): Finish returned with a callback still queued, the title freed a
+    /// 192x192 RGB565 image and re-allocated the block, the queued callback then wrote the
+    /// image's pixels over the new chunk's heap header, and the next `free` faulted inside
+    /// the system C library.
     ///
     /// Never parks the callback thread itself: a Finish from inside the callback would wait
     /// on its own return.
@@ -356,7 +356,7 @@ impl VitaState {
             thid,
             // Above game threads, so a queued frame is presented promptly.
             //
-            // >>> RAISING THIS TO `SCE_KERNEL_HIGHEST_PRIORITY_USER` WAS TRIED AND REVERTED.
+            // RAISING THIS TO `SCE_KERNEL_HIGHEST_PRIORITY_USER` WAS TRIED AND REVERTED.
             // GXM creates this thread itself and the SDK's samples put it at the top of the
             // user band, so that looked more faithful - and it MEASURED as no change at all:
             // The role-playing title's callback rate stayed at one per two vblanks (it is the title's own

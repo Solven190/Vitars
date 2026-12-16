@@ -31,7 +31,7 @@ pub struct GroupTable {
     pub low: &'static [Field],
 }
 
-// ---- Group 0x00 (high word 0x00000000..0x08000000) ----
+// Group 0x00 (high word 0x00000000..0x08000000)
 pub(super) const G00_HIGH: &[Field] = &[
     ("opcode1", 5), ("data_format", 1), ("predicate", 2), ("unk4", 1), ("unk3", 1),
     ("swz_alt_op1", 1), ("unk2", 1), ("alt_opt0", 1), ("abs_op1", 1), ("alt_opt2", 1),
@@ -44,7 +44,7 @@ pub(super) const G00_LOW: &[Field] = &[
     ("op1", 6), ("op2", 6), ("op3", 6),
 ];
 
-// ---- Group 0x08 (== 0x10 layout) ----
+// Group 0x08 (== 0x10 layout)
 pub(super) const G08_HIGH: &[Field] = &[
     ("opcode1", 5), ("predicate", 3), ("unk2", 1), ("op1_swz_c3x", 2), ("unk1", 1),
     ("alt_opt0", 1), ("op1_swz_c30", 1), ("alt_opt1", 1), ("alt_opt2", 1),
@@ -57,7 +57,7 @@ pub(super) const G08_LOW: &[Field] = &[
     ("op1_swz_c0", 3), ("opcode2", 3), ("op1", 6), ("op2", 6),
 ];
 
-// ---- Group 0x18 DOT ----
+// Group 0x18 DOT
 pub(super) const G18_DOT_HIGH: &[Field] = &[
     ("opcode1", 5), ("predicate", 3), ("unk12", 1), ("unk11", 1), ("opcode2", 1),
     ("c3_en", 1), ("alt_opt0", 1), ("unk9", 1), ("alt_opt1", 1), ("unk8", 1), ("unk7", 1),
@@ -70,7 +70,7 @@ pub(super) const G18_DOT_LOW: &[Field] = &[
     ("op1_swz_c3", 3), ("op1_swz_c2", 3), ("op1_swz_c1", 3), ("op1_swz_c0", 3), ("op1", 6),
 ];
 
-// ---- Group 0x18 MAD ----
+// Group 0x18 MAD
 pub(super) const G18_MAD_HIGH: &[Field] = &[
     ("opcode1", 5), ("predicate", 3), ("unk6", 1), ("swz_alt_op3_2", 1), ("opcode2", 1),
     ("unk5", 1), ("alt_opt0", 1), ("unk4", 1), ("alt_opt1", 1), ("unk3", 1), ("unk2", 1),
@@ -84,7 +84,7 @@ pub(super) const G18_MAD_LOW: &[Field] = &[
     ("op1_swz", 2), ("op1", 6),
 ];
 
-// ---- Group 0x30 (LD / SMP / special) ----
+// Group 0x30 (LD / SMP / special)
 pub(super) const G30_HIGH: &[Field] = &[
     ("opcode1", 5), ("predicate", 3), ("unk9", 1), ("data_format", 2), ("unk8", 1),
     ("alt_opt0", 1), ("unk7", 1), ("alt_opt1", 1), ("unk6", 1), ("unk5", 5), ("opcode2", 2),
@@ -96,7 +96,7 @@ pub(super) const G30_LOW: &[Field] = &[
     ("unk0", 5), ("mask1_op0", 1), ("swz_en", 1),
 ];
 
-// ---- Group 0x38 (branch / flow / emit) ----
+// Group 0x38 (branch / flow / emit)
 pub(super) const G38_HIGH: &[Field] = &[
     ("opcode1", 5), ("predicate", 3), ("unk3", 1), ("cond0", 1), ("unk2", 2), ("alt_opt0", 1),
     ("unk1", 1), ("alt_opt2", 1), ("alt_opt3", 1), ("opcode2", 2), ("unk0", 3),
@@ -397,7 +397,7 @@ pub(super) fn decode_grp_sop2(word: u64) -> Instr {
         // standing over the fed-back destination. The same pinned fields over an ORDINARY src2
         // are an equation the shader computes itself (`combine` below), not a copy.
         && bits(word, 29, 28) == 1;
-    // >>> THE SAME EPILOGUE WITH ITS TWO SOURCE SLOTS THE OTHER WAY ROUND. See the SWAPPED
+    // THE SAME EPILOGUE WITH ITS TWO SOURCE SLOTS THE OTHER WAY ROUND. See the SWAPPED
     // section of this function's docs: one title carries `frag_81a7f590` and `frag_81a7f798`,
     // 216 bytes each, byte-identical but for the header hash and THIS WORD - so the two
     // programs compute the same thing and the first of them is already read as a copy. Every
@@ -425,7 +425,7 @@ pub(super) fn decode_grp_sop2(word: u64) -> Instr {
         // frame it first appears in is the title's first 3D scene. Refusing it stops that
         // title at its first scene instead.
         && matches!(bits(word, 20, 14), 16 | 20);
-    // >>> THE FULL PLAIN-SOP2 READING of the epilogue, as `crate::rop_blend` reads it: SRC2 the
+    // THE FULL PLAIN-SOP2 READING of the epilogue, as `crate::rop_blend` reads it: SRC2 the
     // output register (the blend destination fed back), every factor selector and complement
     // the spec establishes, both ops ADD. The copy of SRC1 is what a fragment shader can emit;
     // the equation becomes the PIPELINE blend. Any selector the spec does not establish, or any
@@ -452,7 +452,7 @@ pub(super) fn decode_grp_sop2(word: u64) -> Instr {
     if general && (bits(word, 33, 32) == 2 || (bits(word, 33, 32) == 0 && !established)) {
         blocked = blocked.or(Some(SOP2_PA_DEST_PENDING));
     }
-    // >>> THE SWAPPED ORIENTATION READ THROUGH THE SPEC'S FIELD TABLE: SRC1 the output register
+    // THE SWAPPED ORIENTATION READ THROUGH THE SPEC'S FIELD TABLE: SRC1 the output register
     // fed back (the blend DESTINATION), SRC2 the shader colour (the SOURCE), every established
     // selector and complement, and the colour/alpha ops ADD or SUBTRACT (`T1 - T2` = dst - src,
     // a REVERSE subtract). The copy of SRC2 is what the shader emits; the equation becomes the
@@ -475,7 +475,7 @@ pub(super) fn decode_grp_sop2(word: u64) -> Instr {
         && bits(word, 29, 28) == 2                                  // src2 the PA bank
         && bits(word, 40, 38) <= 4 && bits(word, 37, 35) <= 4       // colour selectors 0-4
         && bits(word, 53, 52) <= 2 && bits(word, 42, 41) <= 2;      // alpha selectors 0-2
-    // >>> THE SAME FIELD TABLE WITH NEITHER SOURCE THE OUTPUT REGISTER: an ordinary 8-bit
+    // THE SAME FIELD TABLE WITH NEITHER SOURCE THE OUTPUT REGISTER: an ordinary 8-bit
     // COMBINE, not a blend, and emitted as one ([`Op::Sop2`] with its alpha pair).
     //
     // Every arm above is a BLEND because one of its slots names `o[0]`, the destination the ROP
@@ -1145,7 +1145,7 @@ pub(super) fn decode_grp_test_mask(word: u64) -> Instr {
         (0, 2) => (TestAlu::Add, prec == 0, true),
         (0, 13) => (TestAlu::Mul, prec == 0, true),
         (0, 14) => (TestAlu::Sub, prec == 0, true),
-        // >>> THE 16/32-BIT INTEGER FAMILY'S UNSIGNED 16-BIT SUBTRACT.
+        // THE 16/32-BIT INTEGER FAMILY'S UNSIGNED 16-BIT SUBTRACT.
         //
         // This is the one non-float VTSTMSK that has ever been seen: the word
         // `0x7802019271f6a839`, which panicked a user's run several holes into a round. Every
@@ -1166,7 +1166,7 @@ pub(super) fn decode_grp_test_mask(word: u64) -> Instr {
         // `half_precision` is false: this family's operands are raw lanes, not F16 halves, and
         // the emitter must not put them through a float view [[TestAlu::IntSub16U]].
         //
-        // >>> THIS IS THE MASK-WRITING SIBLING OF THE VTST `(1, 10)` ARM ABOVE, and the two
+        // THIS IS THE MASK-WRITING SIBLING OF THE VTST `(1, 10)` ARM ABOVE, and the two
         // should be read together. That arm decodes the SAME operation with the same operand
         // shape - `GLOBAL[16]` against an SA register, EQ then NE - for a third title's lit
         // materials, and it reached `float_ty = false` independently, by observing that the
@@ -1175,7 +1175,7 @@ pub(super) fn decode_grp_test_mask(word: u64) -> Instr {
         // independent routes to "this family is not double-register" is what makes the operand
         // numbering settled rather than merely chosen.
         //
-        // >>> WHAT WOULD REFUTE THIS ARM, named here rather than left for a reader to notice,
+        // WHAT WOULD REFUTE THIS ARM, named here rather than left for a reader to notice,
         // exactly as the VTST arm names its own: an instance whose src2 is a value wider than
         // 16 bits AND not the program's literal zero. The VTST arm rests on src2 being that
         // zero, where subtract, add and max all test the same predicate; this arm does NOT
@@ -1191,7 +1191,7 @@ pub(super) fn decode_grp_test_mask(word: u64) -> Instr {
             (TestAlu::Sub, prec == 0, true)
         }
     };
-    // >>> WHAT THE MASK FORM WRITES, AND WHY ONLY THESE TWO COMBINATIONS ARE ALLOWED.
+    // WHAT THE MASK FORM WRITES, AND WHY ONLY THESE TWO COMBINATIONS ARE ALLOWED.
     //
     // The field is a FORMAT SELECTOR for the written value - a family of "all-ones of some
     // width" forms plus a numeric one - which is the vendor's own naming and refutes the
@@ -1285,7 +1285,7 @@ pub(super) fn decode_grp_test_mask(word: u64) -> Instr {
     if bits(word, 46, 46) != 0 {
         s2.swizzle = [0; 4];
     }
-    // >>> `test_flag_2` (BIT 50) IS `src1_neg`: the ALU sees `-src1`.
+    // `test_flag_2` (BIT 50) IS `src1_neg`: the ALU sees `-src1`.
     //
     // This bit was refused wholesale ("what it feeds is not established") on the strength of
     // one clean-room pass that read it as a second, unspecified mask-generation flag. That
@@ -1297,7 +1297,7 @@ pub(super) fn decode_grp_test_mask(word: u64) -> Instr {
     // observation that the bit occupies precisely the VTST `src1_neg` slot while no other
     // field in the VTSTMSK layout moves relative to VTST.
     //
-    // >>> AND IT IS RESTRICTED TO THE FLOAT FAMILIES, because that is the only place this
+    // AND IT IS RESTRICTED TO THE FLOAT FAMILIES, because that is the only place this
     // emitter can express a negation. A float VTSTMSK reaches the device through
     // `src_channel`, which applies `Operand::neg`; the UNSIGNED-16 form goes through
     // `raw_lane_expr`, which reads a whole lane as an integer bit pattern and has no negate.
@@ -1313,8 +1313,8 @@ pub(super) fn decode_grp_test_mask(word: u64) -> Instr {
         }
     }
 
-    // >>> THE 8-BIT-MASK FORM (type 0) OF THE FLOAT FAMILY: A DOUBLED DESTINATION, AND ITS FOUR
-    // >>> ANSWERS PACKED AS BYTES OF ONE REGISTER.
+    // THE 8-BIT-MASK FORM (type 0) OF THE FLOAT FAMILY: A DOUBLED DESTINATION, AND ITS FOUR
+    // ANSWERS PACKED AS BYTES OF ONE REGISTER.
     //
     // Every type-0 word in the corpus (48 in a football title's 17 skinning programs, 4 in a
     // fighting title's) is the float-to-int SATURATION guard `(-2^31 + index) >= 0` feeding a
@@ -1360,7 +1360,7 @@ pub(super) fn decode_grp_test_mask(word: u64) -> Instr {
         op: Op::TestMask { alu, cmp, byte_mask },
         pred,
         dest,
-        // >>> THE CHANNEL COUNT IS DERIVED FROM THE ALU FAMILY, NOT FROM THE MASK TYPE.
+        // THE CHANNEL COUNT IS DERIVED FROM THE ALU FAMILY, NOT FROM THE MASK TYPE.
         //
         // The group carries no write-mask field, so the count comes from elsewhere, and the
         // reference is explicit about where: four channels for the FLOAT family (or a dot
@@ -1371,7 +1371,7 @@ pub(super) fn decode_grp_test_mask(word: u64) -> Instr {
         // so four channels would be four copies of one answer written over four registers the
         // instruction was never meant to touch.
         //
-        // >>> EXCEPT THE 8-BIT-MASK FORM, whose four answers are the four BYTES of one register
+        // EXCEPT THE 8-BIT-MASK FORM, whose four answers are the four BYTES of one register
         // (see `byte_mask` above) - one register written, lane x.
         write_mask: if float_ty && !byte_mask { [true; 4] } else { [true, false, false, false] },
         srcs: vec![s1, s2],

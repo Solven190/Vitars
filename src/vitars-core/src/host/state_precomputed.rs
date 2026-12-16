@@ -24,7 +24,7 @@ impl VitaState {
         self.precomputed.shadow_draw(precomputed, words);
     }
 
-    /// >>> A PRECOMPUTED-DRAW WORD THE GUEST CHANGED WITHOUT CALLING A SETTER.
+    /// A PRECOMPUTED-DRAW WORD THE GUEST CHANGED WITHOUT CALLING A SETTER.
     ///
     /// The block's layout is OURS (see [`pdraw`]), not the driver's, so a title that patches
     /// a field in place - a relocated vertex buffer's new address written straight into the
@@ -89,8 +89,8 @@ impl VitaState {
 
     /// Read back a precomputed draw from its guest block, or `None` when the block does
     /// not carry the initialised tag.
-    /// >>> ONE BULK READ, NOT TEN WORD READS, and the block is the most-read structure in a
-    /// > > > race frame.
+    /// ONE BULK READ, NOT TEN WORD READS, and the block is the most-read structure in a
+    /// race frame.
     ///
     /// A `dyn GuestMemory` word read is a bounds check plus a virtual call, and in the browser
     /// it crosses into a `SharedArrayBuffer` view; the bytes are never the cost, the CALLS are
@@ -146,7 +146,7 @@ impl VitaState {
         // its one snapshot of the context block, so every reader of that snapshot sees them
         // where it sees every draw's.
         //
-        // >>> A PRECOMPUTED DRAW DOES NOT CHANGE THE CONTEXT'S STICKY VERTEX STATE. It carries
+        // A PRECOMPUTED DRAW DOES NOT CHANGE THE CONTEXT'S STICKY VERTEX STATE. It carries
         // its own vertex program and streams, and an immediate draw after it still sees what
         // `sceGxmSetVertexProgram` / `sceGxmSetVertexStream` last bound. This used to LEAVE the
         // block's bindings in the context, which a title that filters redundant binds cannot
@@ -155,7 +155,7 @@ impl VitaState {
         // (it knows the stream is still bound) - and got the last precomputed draw's stream, a
         // different mesh's F32 buffer read as F16 positions: shards across its whole main menu.
         //
-        // >>> AND SO THE CONTEXT IS NEVER WRITTEN AT ALL. This used to write the bindings into
+        // AND SO THE CONTEXT IS NEVER WRITTEN AT ALL. This used to write the bindings into
         // the guest's context block, draw, and write the saved ones back: five single-word reads
         // and four writes per call, each a JS boundary crossing in the browser, to move five
         // words `record_draw` then re-read with the rest of the block. MEASURED on a football
@@ -183,7 +183,7 @@ impl VitaState {
         self.pdraw_binding = None;
     }
 
-    // --- Precomputed vertex/fragment state ----------------------------------
+    // Precomputed vertex/fragment state
     //
     // A precomputed state bundles the uniform buffer + textures for one shader stage
     // into a guest struct the game builds once and binds each draw. We record the
@@ -200,7 +200,7 @@ impl VitaState {
     /// the guest heap. The title's own `memBlock` is deliberately NOT used: its size is the
     /// real driver's, which this engine does not define.
     ///
-    /// >>> A BLOCK POINTER READ OUT OF GUEST MEMORY IS TRUSTED ONLY IF THIS ENGINE MADE IT.
+    /// A BLOCK POINTER READ OUT OF GUEST MEMORY IS TRUSTED ONLY IF THIS ENGINE MADE IT.
     ///
     /// The struct is the title's memory, and titles recycle it: a state freed back to the
     /// title's allocator keeps our magic in its first word while the rest is reused for
@@ -450,8 +450,8 @@ impl VitaState {
     /// The ALL form of the setter above: bind every non-default uniform buffer index from
     /// the guest's pointer ARRAY in one go.
     ///
-    /// >>> THIS IS THE SAME WRITES IN TWO CROSSINGS INSTEAD OF EIGHTY-FOUR, and it is the
-    /// > > > largest single block of boundary traffic a football-title frame made.
+    /// THIS IS THE SAME WRITES IN TWO CROSSINGS INSTEAD OF EIGHTY-FOUR, and it is the
+    /// largest single block of boundary traffic a football-title frame made.
     ///
     /// Per-index it used to be a `read_u32` of the array (one crossing), an
     /// `ensure_state_block` that re-read the state's magic AND block words (two more) and a
@@ -678,9 +678,9 @@ impl VitaState {
         } else {
             (0, 0, 0, 0)
         };
-        // >>> A ZERO ENTRY HERE IS THIS ENGINE'S OWN FILL TOO, AND COPYING IT ERASED LIVE
-        // >>> BINDINGS - the same defect the fragment bind's TEXTURE copy was fixed for, and
-        // >>> this table was explicitly exempted from that fix on a premise now refuted.
+        // A ZERO ENTRY HERE IS THIS ENGINE'S OWN FILL TOO, AND COPYING IT ERASED LIVE
+        // BINDINGS - the same defect the fragment bind's TEXTURE copy was fixed for, and
+        // this table was explicitly exempted from that fix on a premise now refuted.
         //
         // The exemption read: this table is written by the guest's own
         // `sceGxmPrecomputedVertexStateSetUniformBuffer`, so a zero entry is the guest saying
@@ -732,7 +732,7 @@ impl VitaState {
                 );
             }
         }
-        // >>> AND THE STATE'S TEXTURES, WHICH THIS BIND USED NEVER TO APPLY. Binding a
+        // AND THE STATE'S TEXTURES, WHICH THIS BIND USED NEVER TO APPLY. Binding a
         // precomputed vertex state binds its vertex textures exactly as binding a fragment
         // state binds its fragment textures; `sceGxmPrecomputedVertexStateSetTexture` recorded
         // them into the block and nothing read them back, so a vertex program that samples
@@ -791,8 +791,8 @@ impl VitaState {
         if block == 0 || ctx.read_u32(block) == 0 {
             self.texture_writes.state_binds_clearing_unit0 += 1;
         }
-        // >>> ONLY THE UNITS THE STATE ACTUALLY CARRIES. A SLOT OF ZEROS IS OUR OWN DEFAULT,
-        // >>> NOT AN UNBIND THE GUEST ASKED FOR.
+        // ONLY THE UNITS THE STATE ACTUALLY CARRIES. A SLOT OF ZEROS IS OUR OWN DEFAULT,
+        // NOT AN UNBIND THE GUEST ASKED FOR.
         //
         // This block is allocated and ZEROED by `ensure_state_block`, and the only thing that
         // ever writes a slot in it is `precomputed_fragment_state_set_texture`. So a zero slot

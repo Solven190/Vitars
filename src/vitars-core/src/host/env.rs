@@ -141,14 +141,14 @@ impl<T: SvcDispatch> SvcDispatch for std::rc::Rc<std::cell::RefCell<T>> {
     }
 }
 
-// --- the CROSS-ENGINE host-call digest -------------------------------------------
+// the CROSS-ENGINE host-call digest
 //
-// >>> WHY: "the browser diverges from the desktop" is the hardest question this project asks,
-// > > > and until now nothing could answer it directly. Both engines run the SAME translated
-// > > > module against the SAME host crate, so if they disagree the disagreement entered
-// > > > through a host call - a file read that returned different bytes, a clock that advanced
-// > > > differently, a thread that was scheduled in another order. A picture cannot say which,
-// > > > a block trace covers one function, and a whole-run signature says only "different".
+// WHY: "the browser diverges from the desktop" is the hardest question this project asks,
+// and until now nothing could answer it directly. Both engines run the SAME translated
+// module against the SAME host crate, so if they disagree the disagreement entered
+// through a host call - a file read that returned different bytes, a clock that advanced
+// differently, a thread that was scheduled in another order. A picture cannot say which,
+// a block trace covers one function, and a whole-run signature says only "different".
 //
 // `VITARS_NID_DIGEST=1` folds every host call the guest makes - its NID, the calling thread
 // and its four argument registers - into a per-frame digest, printed at each frame boundary.
@@ -363,7 +363,7 @@ pub trait ImportDispatch {
         0
     }
 
-    // --- preemptive scheduler hooks (default no-ops) -----------------------
+    // preemptive scheduler hooks (default no-ops)
     //
     // The single-worker `Vm`/`Scheduler` never call these; only the preemptive
     // `ThreadedScheduler` does. They let a shared host and the scheduler agree on
@@ -854,7 +854,7 @@ impl ImportDispatch for VitaEnv {
     /// get three times the bandwidth because three threads are running.
     fn on_guest_work(&mut self, runnable: usize, fuel: u64, retired: Option<u64>) {
         let cores = runnable.clamp(1, guest_cores()) as u64;
-        // >>> A QUANTUM OF GUEST WORK, IN THE UNIT THE ENGINE CAN REPORT.
+        // A QUANTUM OF GUEST WORK, IN THE UNIT THE ENGINE CAN REPORT.
         //
         // GUEST INSTRUCTIONS when the engine reports a retired count, which is the whole
         // point: an ARM instruction is the same amount of guest work whatever the engine

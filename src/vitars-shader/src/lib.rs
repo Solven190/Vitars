@@ -279,7 +279,7 @@ pub fn recompile_vertex(bytes: &[u8]) -> Result<RecompiledVertex, RecompileError
 /// The opcode scan short-circuits before parsing operands: memory loads are a handful of
 /// programs in the whole captured corpus, and this runs once per registered program.
 ///
-/// >>> IT SCANS BOTH STREAMS, AND SCANNING ONLY THE PRIMARY BLACKED OUT A WHOLE TITLE'S WORLD.
+/// IT SCANS BOTH STREAMS, AND SCANNING ONLY THE PRIMARY BLACKED OUT A WHOLE TITLE'S WORLD.
 ///
 /// A program that reads a bound uniform buffer by chasing its pointer normally issues that load
 /// from the SECONDARY (prologue) stream - the prologue runs once and leaves the fetched
@@ -668,7 +668,7 @@ pub fn rop_blend(bytes: &[u8]) -> Option<RopBlend> {
         // what makes the word a ROP blend rather than an ordinary combine.
         let dest_is_output = bit(33, 32) == 1 && bit(27, 21) == 0;
         let src2_is_output = bit(29, 28) == 1 && bit(6, 0) == 0;
-        // >>> THE SWAPPED SHAPE IS A BLEND TOO - `dst + a*src`, THE ADDITIVE FORM.
+        // THE SWAPPED SHAPE IS A BLEND TOO - `dst + a*src`, THE ADDITIVE FORM.
         //
         // `0x8190002160040000` names `o[0]` in SRC1 and `pa[0]` in SRC2 (`decode_grp_sop2`'s
         // "swapped" form). It was read as a copy on the strength of a sibling pair: one title
@@ -715,7 +715,7 @@ pub fn rop_blend(bytes: &[u8]) -> Option<RopBlend> {
             found = Some(RopBlend { dst: RopDstFactor::One, alpha_op_differs: false, factors: None, funcs: (1, 1) });
             continue;
         }
-        // >>> EVERY OTHER SWAPPED WORD, READ THROUGH THE SPEC'S TABLE in that orientation: SRC1 =
+        // EVERY OTHER SWAPPED WORD, READ THROUGH THE SPEC'S TABLE in that orientation: SRC1 =
         // the output register (destination), SRC2 = the shader colour (source); op 0 ADD, op 1
         // `T1 - T2` = dst - src = REVERSE_SUBTRACT. The guard is `decode_grp_sop2`'s
         // `swapped_spec`, so a word admitted there is always given its equation here.
@@ -750,7 +750,7 @@ pub fn rop_blend(bytes: &[u8]) -> Option<RopBlend> {
             && bit(40, 38) == 3              // sel1 = SRC1_ALPHA, the source coefficient
             && bit(20, 14) == 0; // both ops ADD and no modifier (the plain-SOP2 spec's fields)
         if !pinned {
-            // >>> THE FULL PLAIN-SOP2 FIELD TABLE (`docs-re/usse-spec-sop2.md`), for this
+            // THE FULL PLAIN-SOP2 FIELD TABLE (`docs-re/usse-spec-sop2.md`), for this
             // orientation only: SRC1 the shader colour, SRC2 the output register fed back. Both
             // factor tables and their complements are read; the OPS are required to be ADD (bits
             // 19:16 zero) because the spec's op fields are established only here - its reading of

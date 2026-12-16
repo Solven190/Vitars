@@ -7,7 +7,7 @@ const NET_RECHECK_US: u64 = 2_000;
 // (`host/net.rs`); every method here forwards, and composes in the scheduler where a call
 // parks or wakes a thread.
 impl VitaState {
-    // --- SceNetAdhocMatching: the peer table that is always empty --------------
+    // SceNetAdhocMatching: the peer table that is always empty
 
     /// Record the pool `sceNetAdhocMatchingInit` was given. `false` if it was already
     /// initialised, which the caller turns into ALREADY_INITIALIZED.
@@ -58,7 +58,7 @@ impl VitaState {
         self.net.adhoc_matching_delete(id)
     }
 
-    // --- SceNet sockets ---
+    // SceNet sockets
 
     /// `sceNetSocket`: allocate a descriptor. Ids start above the file-descriptor range
     /// so a socket id mistakenly passed to `sceIoClose` cannot close a file.
@@ -256,7 +256,7 @@ impl VitaState {
         }
     }
 
-    // --- SceHttp: the offline object graph -----------------------------------
+    // SceHttp: the offline object graph
     //
     // Real objects and real local state, no host connections. See `vita::http`.
 

@@ -230,7 +230,7 @@ pub(in crate::vita) fn depth_stencil_surface_set_force_store_mode(
     0
 }
 
-// --- Back-face render state --------------------------------------------------
+// Back-face render state
 
 /// void sceGxmSetBackDepthWriteEnable(SceGxmContext *context, SceGxmDepthWriteMode enable)
 #[hostcall]
@@ -256,7 +256,7 @@ pub(in crate::vita) fn set_back_polygon_mode(
     0
 }
 
-// --- Occlusion queries -------------------------------------------------------
+// Occlusion queries
 
 /// int sceGxmSetVisibilityBuffer(SceGxmContext *context, void *bufferBase,
 ///     unsigned int stridePerCore)
@@ -329,7 +329,7 @@ pub(in crate::vita) fn set_back_visibility_test(ctx: &mut GuestCtx, st: &mut Vit
     ctx.ret(0);
 }
 
-// --- Unmapping ---------------------------------------------------------------
+// Unmapping
 
 /// int sceGxmUnmapMemory(void *base) / sceGxmUnmapVertexUsseMemory(void *base) /
 /// sceGxmUnmapFragmentUsseMemory(void *base)
@@ -363,7 +363,7 @@ pub(in crate::vita) fn set_yuv_profile(
     }
 }
 
-// --- Colour surface: scale mode + data rebind --------------------------------
+// Colour surface: scale mode + data rebind
 
 /// SceGxmColorSurfaceScaleMode sceGxmColorSurfaceGetScaleMode(const SceGxmColorSurface *surface)
 #[hostcall]
@@ -433,7 +433,7 @@ pub(in crate::vita) fn color_surface_set_data(
     }
 }
 
-// --- Program reflection: type + find-by-semantic ------------------------------
+// Program reflection: type + find-by-semantic
 
 /// SceGxmProgramType sceGxmProgramGetType(const SceGxmProgram *program)
 ///
@@ -584,7 +584,7 @@ pub(in crate::vita) fn render_target_get_driver_mem_block(
     }
 }
 
-// --- Vertex-stage textures, cube-arbitrary init, palettes ---------------------
+// Vertex-stage textures, cube-arbitrary init, palettes
 
 /// int _sceGxmSetVertexTexture(SceGxmContext *context, unsigned int textureIndex,
 ///     const SceGxmTexture *texture)
@@ -672,7 +672,7 @@ pub(in crate::vita) fn report_unaligned_palette(texture: u32, palette: u32) {
     );
 }
 
-// --- Precomputed: whole-array setters and non-default uniform buffers ---------
+// Precomputed: whole-array setters and non-default uniform buffers
 
 /// int sceGxmPrecomputedDrawSetAllVertexStreams(SceGxmPrecomputedDraw *precomputedDraw,
 ///     const void *const *streamDataArray)

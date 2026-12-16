@@ -184,9 +184,7 @@ pub(crate) fn find_eocd(bytes: &[u8]) -> Option<usize> {
     })
 }
 
-// ---------------------------------------------------------------------------
 // Writing
-// ---------------------------------------------------------------------------
 
 /// Write a ZIP archive from `(name, bytes)` entries, in the order given.
 ///

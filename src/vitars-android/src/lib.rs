@@ -10,7 +10,7 @@
 //! arrives on any thread through the atomic shared state. The guest never
 //! calls back into Java.
 
-/// >>> EVERY ALLOCATION IS COUNTED, as on the desktop.
+/// EVERY ALLOCATION IS COUNTED, as on the desktop.
 ///
 /// The boot's `RUST HEAP peaked` line reads these counters; without a
 /// counting allocator here it always reads 0 MB, so a boot that dies for
@@ -503,9 +503,7 @@ fn flush_save(save: &mut Option<SaveStore>, sched: &mut ThreadedScheduler<VitaEn
     }
 }
 
-// ---------------------------------------------------------------------------
 // Lifecycle
-// ---------------------------------------------------------------------------
 
 /// Store dirs and version, arm the base knobs for the port.
 ///

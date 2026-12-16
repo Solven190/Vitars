@@ -69,7 +69,7 @@ pub fn logs_dir() -> PathBuf {
     home().join("logs")
 }
 
-// ------------------------------- saved data -------------------------------
+// saved data
 //
 // The browser's game-data panel over the desktop's layout: one `gamedata.zip` per title per
 // profile, the same container the browser keeps in OPFS (`vitars_native::SaveStore`), so a
@@ -206,7 +206,7 @@ pub fn dir_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
-// ------------------------------- settings -------------------------------
+// settings
 
 fn read_json(p: &Path) -> serde_json::Value {
     fs::read_to_string(p)
@@ -314,7 +314,7 @@ pub fn effective(id: Option<&str>) -> Settings {
     settings::effective(&global_settings_value(), patch.as_ref())
 }
 
-// ------------------------------- the library -------------------------------
+// the library
 
 pub fn list_titles() -> Vec<TitleMeta> {
     let mut out = Vec::new();
@@ -356,7 +356,7 @@ pub fn remove_title(id: &str) -> std::io::Result<()> {
     fs::remove_dir_all(title_dir(id))
 }
 
-// ------------------------------- add-ons -------------------------------
+// add-ons
 
 const ADDON_META: &str = "addon.json";
 
@@ -499,7 +499,7 @@ pub fn import_addon_from(
     Ok(meta)
 }
 
-// ---------------------------- rePatch overlay ----------------------------
+// rePatch overlay
 
 /// `id`'s rePatch overlay, if one finished importing.
 pub fn read_repatch(id: &str) -> Option<RepatchMeta> {
@@ -648,7 +648,7 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-// ------------------------------- the import -------------------------------
+// the import
 
 /// A directory (or a set of files) as a ByteSource, read with `std::fs`.
 pub struct DirSource {

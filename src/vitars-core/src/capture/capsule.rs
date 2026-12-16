@@ -82,7 +82,7 @@ pub struct Capsule {
     pub note: String,
 }
 
-// --- primitive writers/readers ------------------------------------------------------
+// primitive writers/readers
 
 fn w_u8(o: &mut impl Write, v: u8) -> io::Result<()> {
     o.write_all(&[v])
@@ -99,7 +99,7 @@ fn w_u64(o: &mut impl Write, v: u64) -> io::Result<()> {
 fn w_f32(o: &mut impl Write, v: f32) -> io::Result<()> {
     o.write_all(&v.to_le_bytes())
 }
-/// >>> SLIM FRAMES: every byte field of [`SLIM_MIN`] bytes or more is written ONCE per frame and
+/// SLIM FRAMES: every byte field of [`SLIM_MIN`] bytes or more is written ONCE per frame and
 /// referenced by id after that. A frame capsule wrote each draw's textures in full, so a baseball-title
 /// at-bat with ~900 draws sampling the same atlases came to 2.66 GB - unshippable to a phone,
 /// which is exactly where a frame has to be replayed to see a device-only picture defect
@@ -235,7 +235,7 @@ fn r_f32s<const N: usize>(i: &mut impl Read) -> io::Result<[f32; N]> {
     Ok(a)
 }
 
-// --- component structs --------------------------------------------------------------
+// component structs
 
 fn w_attr(o: &mut impl Write, a: &VertexAttribute) -> io::Result<()> {
     w_u32(o, a.stream_index as u32)?;
@@ -415,7 +415,7 @@ fn r_state(i: &mut impl Read) -> io::Result<RenderState> {
     Ok(s)
 }
 
-// --- the capsule ---------------------------------------------------------------------
+// the capsule
 
 impl Capsule {
     /// See the module docs. Kept on the type too so a caller that only has a `Capsule` in scope
@@ -642,7 +642,7 @@ impl Capsule {
     }
 }
 
-// --- the FRAME capsule ---------------------------------------------------------------------
+// the FRAME capsule
 //
 // Every scene of one displayed frame, each draw as a [`Capsule`], so a RENDERER question about
 // a whole chain (a bloom built across passes, a composite of several targets) is a
@@ -1044,7 +1044,7 @@ mod tests {
         c.write(&mut buf).expect("write");
         let mut back = Capsule::read(&mut &buf[..]).expect("read");
 
-        // >>> `pixels_id` IS DELIBERATELY NOT SERIALISED, so it is normalised before the
+        // `pixels_id` IS DELIBERATELY NOT SERIALISED, so it is normalised before the
         // whole-struct compare below.
         //
         // It is a PROCESS-LOCAL identity, minted so that two different buffers can never
@@ -1141,7 +1141,7 @@ mod tests {
     }
 }
 
-// --- capture -------------------------------------------------------------------------
+// capture
 
 /// Diagnostic (`VITARS_GXP_CAPSULE=<vprog-hash>[,<vprog-hash>]:<dir>[:N]`): write the first
 /// `N` (default 1) distinct submissions of each named VERTEX PROGRAM out as capsules.

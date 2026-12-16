@@ -58,7 +58,7 @@ pub(super) struct TextureSnapshots {
     pub(super) stamps: FxHashMap<(u32, usize), u8>,
     /// Total bytes held, so the cache cannot grow without bound across a long run.
     pub(super) bytes: usize,
-    /// >>> FRAMES SINCE THE RUN STARTED, and the recency every eviction here orders by.
+    /// FRAMES SINCE THE RUN STARTED, and the recency every eviction here orders by.
     ///
     /// Bumped by [`Self::begin_frame`]. An entry stamped with the current value is one THIS
     /// frame has already used and is never an eviction candidate - see [`lru_victims`].
@@ -111,7 +111,7 @@ pub(super) struct TextureSnapshots {
     pub(super) vertex_entries: FxHashMap<(u32, usize), Arc<[u8]>>,
     /// Epoch each vertex snapshot's bytes were established at. Same contract as `stamps`.
     pub(super) vertex_stamps: FxHashMap<(u32, usize), u8>,
-    /// >>> THE SAME GEOMETRY, REBUILT AT A NEW ADDRESS, RECOGNISED AS THE BUFFER ALREADY HELD.
+    /// THE SAME GEOMETRY, REBUILT AT A NEW ADDRESS, RECOGNISED AS THE BUFFER ALREADY HELD.
     ///
     /// `vertex_entries` is keyed by ADDRESS, which is the right key for a title that keeps its
     /// meshes where it built them. It is the wrong key for one that writes its geometry into a
@@ -138,12 +138,12 @@ pub(super) struct TextureSnapshots {
     /// Bytes held by `vertex_by_content` alone - the interned buffers that are NOT also in
     /// `vertex_entries` are held by nothing else, so they need their own budget.
     pub(super) vertex_content_bytes: usize,
-    /// >>> THE GATHER MEMO: a multi-stream draw's interleaved buffer, keyed on the guest spans
+    /// THE GATHER MEMO: a multi-stream draw's interleaved buffer, keyed on the guest spans
     /// it was gathered from, valid while the dirty map proves none of those spans has been
     /// written since. See `read_draw_vertices`.
     pub(super) gather_memo: FxHashMap<GatherKey, GatherMemo>,
     pub(super) gather_memo_bytes: usize,
-    /// >>> THE SAME MEMO FOR AN INSTANCED DRAW, which the one above cannot serve.
+    /// THE SAME MEMO FOR AN INSTANCED DRAW, which the one above cannot serve.
     ///
     /// [`Self::read_instanced_draw`] does not gather rows, it EXPANDS them: one packed row per
     /// (instance, vertex), from a wrapped index list plus a per-instance stream. Its result was
@@ -196,11 +196,11 @@ pub(super) struct TextureSnapshots {
     /// pass over megabytes a frame to produce bytes that are immediately overwritten.
     /// A high-water buffer read into with [`GuestCtx::read_into`] pays neither.
     ///
-    /// >>> AND IT IS BOUNDED, which is not optional here. A pooled buffer that only ever grows
-    /// > > > is how the last render-side arena change went wrong: the wasm heap is SHARED with the
-    /// > > > guest and can never give a page back, so one loading frame's peak stays resident
-    /// > > > forever and tightens allocation for everything, guest included - a cost no allocator
-    /// > > > profile and no pixel oracle can see. See [`GATHER_SCRATCH_CAP`].
+    /// AND IT IS BOUNDED, which is not optional here. A pooled buffer that only ever grows
+    /// is how the last render-side arena change went wrong: the wasm heap is SHARED with the
+    /// guest and can never give a page back, so one loading frame's peak stays resident
+    /// forever and tightens allocation for everything, guest included - a cost no allocator
+    /// profile and no pixel oracle can see. See [`GATHER_SCRATCH_CAP`].
     pub(super) gather_src: Vec<u8>,
     /// Bytes held by `vertex_entries`, against [`vertex_snapshot_budget`].
     pub(super) vertex_bytes: usize,
@@ -323,7 +323,7 @@ pub(super) struct TextureSnapshots {
     /// is re-proven - one [`Self::get_or_read`] per underlying snapshot and a pointer compare -
     /// before it is believed. See [`Self::begin_scene`].
     pub(super) scene_seq: u64,
-    /// >>> THE PREVIOUS DRAW'S ANSWER, KEYED ON THE BYTES IT WAS DERIVED FROM.
+    /// THE PREVIOUS DRAW'S ANSWER, KEYED ON THE BYTES IT WAS DERIVED FROM.
     ///
     /// [`Self::snapshot_sets`] already stops the LIST being rebuilt, but every draw still
     /// paid the gate in front of it: decode sixteen sampler slots out of the context
@@ -605,7 +605,7 @@ pub(super) fn compact_sparse_draws() -> bool {
 /// Whether a built vertex stream is given the identity of the byte-identical buffer already
 /// held - see [`TextureSnapshots::intern_vertices`].
 ///
-/// >>> IT WAS MEASURED AS A LOSS, AND THAT VERDICT WAS AN ARTEFACT OF TWO BROKEN KEYS.
+/// IT WAS MEASURED AS A LOSS, AND THAT VERDICT WAS AN ARTEFACT OF TWO BROKEN KEYS.
 ///
 /// The first reading (`render 17.1/17.5` ON against `13.3/11.2` OFF) was taken while the
 /// renderer's texture cache was keyed on an allocator ADDRESS: interning moves allocations, so
@@ -667,7 +667,7 @@ pub(super) fn instanced_memo_enabled() -> bool {
 /// `VITARS_DEFER_WINDOW_BYTES=1` - the arm BACK to skipping the draw-time snapshot of a
 /// guest-memory window and letting the end-of-scene resolve supply its bytes outright.
 ///
-/// >>> IT IS NO LONGER THE DEFAULT, BECAUSE THE END-OF-SCENE BYTES ARE NOT ALWAYS THE DRAW'S.
+/// IT IS NO LONGER THE DEFAULT, BECAUSE THE END-OF-SCENE BYTES ARE NOT ALWAYS THE DRAW'S.
 ///
 /// A window is re-read at the guest's GPU wait so a buffer the title fills AFTER the draw that
 /// names it is read once it holds something (the baseball crowd's skinning matrices - see the
@@ -685,7 +685,7 @@ pub(super) fn instanced_memo_enabled() -> bool {
 ///
 /// So the draw-time snapshot is taken again, and [`crate::rtt_writeback::nothing_written_here`]
 /// decides which of the two a given window wants - see the resolve sites.
-/// >>> THE HOST'S REAL-TIME CLOCK, ONE ORIGIN FOR EVERY WORKER, in microseconds.
+/// THE HOST'S REAL-TIME CLOCK, ONE ORIGIN FOR EVERY WORKER, in microseconds.
 ///
 /// The guest's clocks are virtual and `World::wall_us` may be recorded or replayed, so a host
 /// that has a genuine monotonic clock shared by all its threads installs it here (the browser:
@@ -776,8 +776,8 @@ pub(super) fn defer_window_bytes() -> bool {
 /// every window. `all` is expected to be WRONG on a title that rewrites one buffer between draws
 /// of a scene - see [`defer_window_bytes`] for the golf bake that established that.
 ///
-/// >>> `slot` IS REFUTED AS A FIX FOR A MESH THAT RENDERS ONLY PART OF ITSELF, and the census
-/// >>> below is how. It was written for a football title, whose players render from the waist up: the
+/// `slot` IS REFUTED AS A FIX FOR A MESH THAT RENDERS ONLY PART OF ITSELF, and the census
+/// below is how. It was written for a football title, whose players render from the waist up: the
 /// reasoning was that a bone palette partly filled at the draw keeps zero rows, and a vertex
 /// weighted to a zero matrix collapses. The rule fires there in quantity - 631,134 of 3,290,724
 /// windows tested in one run are partly unwritten - and the frame is **bit-identical** to the
@@ -839,7 +839,7 @@ pub(super) fn window_wants_reread(bytes: &[u8]) -> bool {
     let slot = !whole
         && (matches!(rule, WindowReread::Slot) || window_census_exact())
         && crate::rtt_writeback::any_slot_unwritten(bytes);
-    // >>> THE SEAM, COUNTED - which arm each window falls in, so "the rule does not fire" and
+    // THE SEAM, COUNTED - which arm each window falls in, so "the rule does not fire" and
     // "the rule fires and does not help" are different answers instead of one guess.
     WINDOWS_SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if whole {
@@ -1120,7 +1120,7 @@ pub(super) mod snapcounts {
     pub static VERTEX_EVICTED: AtomicU64 = AtomicU64::new(0);
     /// Entries and bytes shed from the CONTENT index, which had no counter at all.
     ///
-    /// >>> AN EVICTION HERE IS INVISIBLE EVERYWHERE ELSE, AND IT IS EXPENSIVE. The address map
+    /// AN EVICTION HERE IS INVISIBLE EVERYWHERE ELSE, AND IT IS EXPENSIVE. The address map
     /// reports its own evictions and this map's were reported as part of that number, i.e. not
     /// at all: a run could shed the content index every frame and the panel would read `0
     /// vertex`. What it costs is not a re-read - it is a mesh LOSING ITS IDENTITY, so the
@@ -1129,7 +1129,7 @@ pub(super) mod snapcounts {
     pub static VERTEX_INTERN_EVICTED: AtomicU64 = AtomicU64::new(0);
     pub static VERTEX_INTERN_EVICTED_BYTES: AtomicU64 = AtomicU64::new(0);
     pub static INDEX_EVICTED: AtomicU64 = AtomicU64::new(0);
-    /// >>> LIVE ENTRIES IN THE BINDING-SET CACHE, AND WHAT ITS CAP HAS SHED.
+    /// LIVE ENTRIES IN THE BINDING-SET CACHE, AND WHAT ITS CAP HAS SHED.
     ///
     /// `snapshot_sets` is bounded at `SET_CAP` and nothing reported either number, so the cache
     /// could sit one entry under its cap - re-deriving a quarter of itself every time it touched
@@ -1205,7 +1205,7 @@ pub(super) fn report_snapshot_working_set_over_budget(held_mb: usize, entries: u
     );
 }
 
-/// >>> WHICH ENTRIES TO SHED TO GET A BYTE-BUDGETED CACHE BACK UNDER ITS BUDGET.
+/// WHICH ENTRIES TO SHED TO GET A BYTE-BUDGETED CACHE BACK UNDER ITS BUDGET.
 ///
 /// Least recently used first, and NEVER an entry the current frame has already used - that one
 /// is exactly what the rest of the frame is about to ask for again, so evicting it would be the
@@ -1329,7 +1329,7 @@ pub(super) fn texture_snapshot_budget() -> usize {
             .unwrap_or(96)
             << 20
     });
-    // >>> SCALED AT EVERY CALL, NOT AT THE ONCE-LOCK. The knob is parsed once; the DEVICE scale
+    // SCALED AT EVERY CALL, NOT AT THE ONCE-LOCK. The knob is parsed once; the DEVICE scale
     // is applied per call, because the frontend reports the device's memory during startup and a
     // value folded into the `OnceLock` would be whatever was known the first time a texture was
     // bound. See [`crate::knobs::memory_scale`] - it is one relaxed load and a multiply.
@@ -1377,8 +1377,8 @@ pub(super) fn palette_memo_budget() -> usize {
     crate::knobs::scale_budget(96 << 20)
 }
 
-/// >>> HOW MUCH OF A TEXTURE THE GUEST ACTUALLY TOUCHED, when the dirty map says it touched
-/// > > > SOMETHING (`VITARS_TEX_DIRTY_CENSUS=1`).
+/// HOW MUCH OF A TEXTURE THE GUEST ACTUALLY TOUCHED, when the dirty map says it touched
+/// SOMETHING (`VITARS_TEX_DIRTY_CENSUS=1`).
 ///
 /// The map answers one bit for a whole range, so a texture is re-read in full whenever any
 /// page of it was written - and in a browser that read is a copy of the whole texture across

@@ -7,7 +7,7 @@
 //! The lifecycle calls are bookkeeping: a decoder pool's only observable property here is
 //! that it exists.
 //!
-//! >>> THE DECODE HALF USED TO BE ABSENT ON PURPOSE, and it is here now because the reason
+//! THE DECODE HALF USED TO BE ABSENT ON PURPOSE, and it is here now because the reason
 //! it was absent stopped being true. The old note said a decode that hands back an untouched
 //! buffer puts a frame on screen no decoder produced, and that the hard-fail was the right
 //! outcome - both correct. What changed is that this module now DECODES, with a real JPEG
@@ -109,7 +109,7 @@ const OUTPUT_INFO_BYTES: usize = 0x34;
 
 /// The `colorSpace` this module reports, and the one layout it is prepared to produce.
 ///
-/// >>> NOT A PUBLISHED CONSTANT. The decoder-side enumeration appears in no header and in
+/// NOT A PUBLISHED CONSTANT. The decoder-side enumeration appears in no header and in
 /// neither wiki. What IS published is that the field is signed and that the ENCODER - a
 /// different enum on the other side of the API - numbers its YCbCr formats 8 (4:2:0) and
 /// 9 (4:2:2) with 0 for a packed 32-bit colour, so a planar 4:4:4 decode has no published
@@ -296,7 +296,7 @@ fn do_get_output_info(
     info[0x06..0x08].copy_from_slice(&(h as u16).to_le_bytes());
     // Three full-resolution planes, so three times one plane.
     put32(&mut info, 0x08, plane * 3);
-    // >>> `unk_0xc` IS THE TEMP BUFFER `sceJpegDecodeMJpeg` WORKS IN, AND ZERO WAS A HEAP
+    // `unk_0xc` IS THE TEMP BUFFER `sceJpegDecodeMJpeg` WORKS IN, AND ZERO WAS A HEAP
     // CORRUPTION. One title passes it straight to its GPU-heap allocator and hands the block
     // to `sceJpegDecodeMJpeg` as `temp, tempSize` (read off the call site: the struct's +0xc
     // is the only field besides the dimensions and `outputSize` it keeps). That allocator
@@ -326,7 +326,7 @@ fn do_get_output_info(
 /// `int sceJpegDecodeMJpegYCbCr(const SceUInt8 *jpegData, SceSize jpegSize, SceUInt8 *output,
 /// SceSize outputSize, void *buffer, SceSize bufferSize)`
 ///
-/// >>> SIX ARGUMENTS, AND vitasdk'S HEADER SAYS SEVEN. `psp2/jpeg.h` puts a `SceInt32 mode`
+/// SIX ARGUMENTS, AND vitasdk'S HEADER SAYS SEVEN. `psp2/jpeg.h` puts a `SceInt32 mode`
 /// third; the title does not. It is MEASURED from the callsite, and the closure is exact:
 ///
 /// ```text

@@ -778,7 +778,7 @@ pub(super) fn overlay_get_recommended_scheduler(
     }
 }
 
-// --- the directory-handle family ------------------------------------------------
+// the directory-handle family
 //
 // A `SceFiosKernelOverlayDH` enumerates a directory through the overlaid namespace.
 // It is backed by the ordinary directory descriptor `sceIoDopen` returns, opened on

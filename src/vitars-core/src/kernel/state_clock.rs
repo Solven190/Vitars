@@ -1,7 +1,7 @@
 use super::*;
 
 impl VitaState {
-    // --- lightweight condition variables + virtual clock -------------------
+    // lightweight condition variables + virtual clock
     //
     // Lightweight conds (`sceKernelWaitLwCond`/`SignalLwCond`) are identified by a
     // guest work pointer, not a kernel handle, so they park by work address here
@@ -15,7 +15,7 @@ impl VitaState {
         self.virtual_us
     }
 
-    /// >>> THE CLOCK EVERY GUEST-VISIBLE TIME CALL MUST READ, AND THERE USED TO BE TWO.
+    /// THE CLOCK EVERY GUEST-VISIBLE TIME CALL MUST READ, AND THERE USED TO BE TWO.
     ///
     /// `World::monotonic_us`/`World::wall_us` are stamped `frame * 16666` by every world
     /// that drives a retail run, so they are CONSTANT for the whole duration of a display
@@ -171,7 +171,7 @@ impl VitaState {
         self.audio_state.produced_seconds()
     }
 
-    /// >>> THE GAME CLOCK MAY NOT RUN SLOWER THAN REAL TIME (SMP browser runs).
+    /// THE GAME CLOCK MAY NOT RUN SLOWER THAN REAL TIME (SMP browser runs).
     ///
     /// The clock advances by charged quanta (a flat amount per quantum of guest execution) and
     /// by idle jumps. On a device whose guest executes slower than a Vita's core, the quanta
@@ -187,20 +187,20 @@ impl VitaState {
     /// sits below the clock itself (a guest running ahead of real time is left alone - the live
     /// loop's gate paces it). Returns whether the clock moved.
     ///
-    /// >>> ONLY WALL TIME THE GUEST SPENT RUNNING. Each step is clamped to `MAX_STEP_MS`, which
+    /// ONLY WALL TIME THE GUEST SPENT RUNNING. Each step is clamped to `MAX_STEP_MS`, which
     /// is far above the gap between two ticks of a running guest (every run end ticks) and far
     /// below a stop. A 50 ms clamp let the time the live loop HELD the guest at its gate come
     /// back as game time on the next tick; the loop charges a frame the game time it advanced,
     /// so it held the guest longer, which advanced the clock further - MEASURED on the phone
     /// (062): frames alternating ~30 / ~100 ms with 40-60 ms of nothing running, 16 fps.
     ///
-    /// >>> AND NOT A LINE ANCHORED TO THE WALL. Tried 27c (phone job 025, a baseball title's pitches): with
+    /// AND NOT A LINE ANCHORED TO THE WALL. Tried 27c (phone job 025, a baseball title's pitches): with
     /// the whole wall recovered the clock read 97% speed, but the guest's own frame period went
     /// from 45 to 80 ms (11 fps), the audio thread fell to 0.66x of the clock and the ring
     /// underran 35% of the time - worse on every axis the player sees. Pushing the clock does
     /// not make the guest faster; it makes every timed wait expire early.
     ///
-    /// >>> HELD TIME IS SKIPPED, SO THE CLAMP CAN COVER A WHOLE QUANTUM. `held` (the frame gate
+    /// HELD TIME IS SKIPPED, SO THE CLAMP CAN COVER A WHOLE QUANTUM. `held` (the frame gate
     /// is shut or the guest is paused) moves the tick's anchor without advancing anything, so
     /// the clamp no longer has to be what keeps a hold out. It was 4 ms, and a phone resume
     /// runs 5-7 ms between two ticks: MEASURED (029, a baseball title's pitches) the main thread parked 17 ms
@@ -221,7 +221,7 @@ impl VitaState {
             return false;
         }
         let step = (wall_ms - last).clamp(0.0, max_step_ms);
-        // >>> THE FLOOR TRAILS A CLOCK THAT RAN AHEAD; IT DOES NOT JUMP UP TO IT. It used to be
+        // THE FLOOR TRAILS A CLOCK THAT RAN AHEAD; IT DOES NOT JUMP UP TO IT. It used to be
         // `max(floor + step, clock)`: every idle jump (the clock running AHEAD of the wall) reset
         // the floor to the clock, and the next ticks added wall on top - a ratchet that pushes a
         // guest past real time. MEASURED on the phone (042, a baseball title's pitches) once ticks came often
@@ -233,7 +233,7 @@ impl VitaState {
             (floor + (step * 1000.0) as u64).max(self.virtual_us.saturating_sub(WALL_FLOOR_LAG_US));
         self.wall_floor = Some((wall_ms, floor));
         if floor > self.virtual_us {
-            // >>> THE STORAGE CLOCK GETS THE SAME FLOOR. A Vita's card streams in real time; the
+            // THE STORAGE CLOCK GETS THE SAME FLOOR. A Vita's card streams in real time; the
             // storage clock otherwise moves only on flips, quanta and idle jumps, and a title
             // that polls a load with short delays from two threads (a fighting title's sound banks: main and
             // render each `sceKernelDelayThread(100)` ~2000 times a frame) is never globally
@@ -279,17 +279,17 @@ impl VitaState {
     /// [`advance_io_frame`](Self::advance_io_frame) with the game clock's units.
     ///
     /// # The top-up hands out time the guest was never given the CPU to use
-    /// >>> IT IS OFF BY DEFAULT AND `VITARS_FRAME_TOPUP=1` IS WHAT TURNS IT ON. This is
-    /// > > > stated in that direction deliberately: it used to read "`=0` switches it off", which
-    /// > > > implies a default of ON, and `frame_topup()` tests for `Ok("1")`. Which way round it is
-    /// > > > decides what a displayed frame MEANS, so the sentence has to be unambiguous.
-    /// > > > With the top-up on, a flip advances the
-    /// > > > clock a whole frame however little guest code ran, so the render thread's next
-    /// > > > vblank wait is already satisfied and it flips again at once. Measured on a
-    /// > > > retail title's loading screen: **3120 fps, 8 thread resumes a frame, barely one
-    /// > > > whole scheduler quantum per frame** - the guest gets about a TENTH of the CPU a
-    /// > > > console frame carries, so a load that costs hardware 3,000 frames costs us
-    /// > > > 30,000+, and the wall time goes on per-frame overhead instead of on the loader.
+    /// IT IS OFF BY DEFAULT AND `VITARS_FRAME_TOPUP=1` IS WHAT TURNS IT ON. This is
+    /// stated in that direction deliberately: it used to read "`=0` switches it off", which
+    /// implies a default of ON, and `frame_topup()` tests for `Ok("1")`. Which way round it is
+    /// decides what a displayed frame MEANS, so the sentence has to be unambiguous.
+    /// With the top-up on, a flip advances the
+    /// clock a whole frame however little guest code ran, so the render thread's next
+    /// vblank wait is already satisfied and it flips again at once. Measured on a
+    /// retail title's loading screen: **3120 fps, 8 thread resumes a frame, barely one
+    /// whole scheduler quantum per frame** - the guest gets about a TENTH of the CPU a
+    /// console frame carries, so a load that costs hardware 3,000 frames costs us
+    /// 30,000+, and the wall time goes on per-frame overhead instead of on the loader.
     ///
     /// With it off, a flip advances the clock by nothing it did not earn. The render
     /// thread's vblank wait is then a real wait: its spin burns quanta, every other
@@ -386,7 +386,7 @@ impl VitaState {
             .push((self.current, self.virtual_us.wrapping_add(us)));
     }
 
-    /// >>> PARK THE CURRENT THREAD UNTIL A HOST WALL-CLOCK TIME, not a guest-clock one.
+    /// PARK THE CURRENT THREAD UNTIL A HOST WALL-CLOCK TIME, not a guest-clock one.
     ///
     /// For a wait the DEVICE times in real time whatever the guest clock does - the audio
     /// output's DAC (see `vita::audio::out_output`). A virtual-clock park there stretches with
@@ -450,8 +450,8 @@ impl VitaState {
     /// Consecutive `delay(0)` yields one thread may have returned to it before the next one
     /// really suspends.
     ///
-    /// >>> THIS BOUND IS NOT A TUNING PARAMETER - IT IS THE ONE CASE THE REASONING ABOVE DOES
-    /// >>> NOT COVER.
+    /// THIS BOUND IS NOT A TUNING PARAMETER - IT IS THE ONE CASE THE REASONING ABOVE DOES
+    /// NOT COVER.
     ///
     /// That reasoning says nothing can make another thread runnable while this one runs except
     /// this one's own host calls. It is a statement about the SCHEDULER's state, and there is a
@@ -468,7 +468,7 @@ impl VitaState {
     /// NOT measured as necessary - both engines ran a football title's whole scripted run with the
     /// unbounded form. It is here because the hazard is nameable, not because it was seen.
     ///
-    /// >>> RAISED 256 -> 4096 (2026-09-17) because a SUSPEND IS THE EXPENSIVE UNIT. MEASURED in
+    /// RAISED 256 -> 4096 (2026-09-17) because a SUSPEND IS THE EXPENSIVE UNIT. MEASURED in
     /// the browser on that football title with the yield inlined: forcing one suspend per 256
     /// elided yields added ~37 suspends a frame and ~3.5 ms of
     /// host-call time - about 0.1 ms per JSPI suspend and resume. The fuel preemption still
@@ -513,7 +513,7 @@ impl VitaState {
         self.yields.set_published(free);
     }
 
-    /// >>> THE ONE MIRROR WORD A HOST CALL CAN CHANGE, KEPT HONEST.
+    /// THE ONE MIRROR WORD A HOST CALL CAN CHANGE, KEPT HONEST.
     ///
     /// `SLOT_YIELD_FREE` says "nobody to yield to". Between two resumes the only thing that
     /// can make that false is THIS thread's own host call waking or spawning another thread -
@@ -546,7 +546,7 @@ impl VitaState {
         self.yields.note_woken();
     }
 
-    /// >>> WHETHER A `sceKernelDelayThread(0)` HAS ANYONE TO GIVE THE CPU TO.
+    /// WHETHER A `sceKernelDelayThread(0)` HAS ANYONE TO GIVE THE CPU TO.
     ///
     /// The call means "yield"; the kernel returns to the caller when no other thread is ready.
     /// This scheduler could not say that, so every one of them cost a full suspend and resume
@@ -635,8 +635,8 @@ impl VitaState {
     ///
     /// Returns the microseconds parked, for the caller's diagnostics.
     pub fn pace_flip(&mut self, frame_us: u64) -> u64 {
-        // >>> THE QUEUE HAS THE DEPTH THE GUEST ASKED FOR, AND THAT IS NOT A THROUGHPUT
-        // >>> TUNABLE - IT IS A WHOLE FRAME OF GAME CLOCK PER FRAME.
+        // THE QUEUE HAS THE DEPTH THE GUEST ASKED FOR, AND THAT IS NOT A THROUGHPUT
+        // TUNABLE - IT IS A WHOLE FRAME OF GAME CLOCK PER FRAME.
         //
         // This used to park the caller until the next vblank on EVERY call, on the
         // reasoning that `displayQueueMaxPendingCount` only raises throughput and cannot
@@ -663,8 +663,8 @@ impl VitaState {
         // [`FlipPacer::pace`] retires the latches the scanout has already shown, parks for a
         // full queue, and books this frame's latch on the vblank grid.
         //
-        // >>> THE SAME DEPTH BOUNDS THE GUEST'S OWN DISPLAY CALLBACK, AND IT WAS NOT BOUNDED
-        // >>> AT ALL.
+        // THE SAME DEPTH BOUNDS THE GUEST'S OWN DISPLAY CALLBACK, AND IT WAS NOT BOUNDED
+        // AT ALL.
         //
         // GXM runs the display-queue callback once per queued entry, and `AddEntry` blocks
         // while `displayQueueMaxPendingCount` of them are still outstanding - that is the whole
@@ -687,7 +687,7 @@ impl VitaState {
             .display_callback_backlog()
             .saturating_sub(self.flip_pacer.depth());
         let park = self.flip_pacer.pace(self.virtual_us, frame_us, owed);
-        // >>> ALWAYS PARK, EVEN FOR ZERO. The scheduler BLOCKS the flipping thread at
+        // ALWAYS PARK, EVEN FOR ZERO. The scheduler BLOCKS the flipping thread at
         // `Stop::Flip` unconditionally (that is what stops a title flipping as fast as it
         // can draw), so the sleep waiter registered here is the only thing that will ever
         // make it runnable again. Registering it only on the full-queue path deadlocked the

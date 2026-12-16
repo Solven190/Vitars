@@ -1049,7 +1049,7 @@ fn pump_video(st: &mut VitaState, handle: i32) {
         if v.ready.len() >= VIDEO_AHEAD {
             return;
         }
-        // >>> AND NOT MORE IN FLIGHT THAN THAT. On an asynchronous decoder (the browser's) a
+        // AND NOT MORE IN FLIGHT THAN THAT. On an asynchronous decoder (the browser's) a
         // picture is never ready inside the call that fed it, so the bound above never held and
         // every call fed the rest of the movie: MEASURED (job 009) 1430 units queued in the
         // decoder, 600 pictures decoded for 64 shown and 333 dropped late - each decoded one
@@ -1174,7 +1174,7 @@ fn to_two_plane(
 /// Pictures between two [`report_picture_costs`] lines.
 const PICTURE_REPORT_EVERY: u64 = 64;
 
-/// >>> WHAT A MOVIE PICTURE COSTS THE HOST, reported as the movie plays. A movie that plays
+/// WHAT A MOVIE PICTURE COSTS THE HOST, reported as the movie plays. A movie that plays
 /// choppily on a device and smoothly on the desktop has three suspects with three different
 /// remedies - the decoder's own delivery (in the browser, `VideoFrame.copyTo`, a GPU readback
 /// when the decoder hands over GPU frames), keeping it fed, and writing the picture into guest

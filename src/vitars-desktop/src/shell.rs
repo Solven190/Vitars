@@ -298,7 +298,7 @@ struct Nav {
 /// Put a settings record's run knobs in the environment, where the engine reads them.
 /// Browser-only knobs are left out (the shell fast-forwards itself).
 fn apply_run_knobs(s: &Settings) {
-    // >>> A TITLE'S KNOBS END WITH ITS RUN. Every knob an earlier apply set is put back to what
+    // A TITLE'S KNOBS END WITH ITS RUN. Every knob an earlier apply set is put back to what
     // the process started with (or removed) first, so one title's advanced-box knob does not
     // follow the person into the next title they play.
     static SET: Mutex<Vec<(String, Option<std::ffi::OsString>)>> = Mutex::new(Vec::new());
@@ -646,7 +646,7 @@ impl Shell {
         }
     }
 
-    // ------------------------------- bindings -------------------------------
+    // bindings
 
     /// Start capturing `button`'s binding: for the running game (`live`) or the settings draft.
     fn begin_capture(&mut self, button: Button, kind: Kind, live: bool) {
@@ -690,7 +690,7 @@ impl Shell {
         }
     }
 
-    // ------------------------------- the pad -------------------------------
+    // the pad
 
     /// Read the shell's pad and turn this frame's asks into egui input: a move is an arrow key
     /// (egui's own spatial focus), or Tab when nothing has focus yet; south is Enter, which
@@ -779,7 +779,7 @@ impl Shell {
         };
     }
 
-    // ------------------------------- the frame -------------------------------
+    // the frame
 
     /// The first redraw of a `VITARS_SHELL_SHOT` run: open the screen it names.
     fn open_shot_screen(&mut self) {
@@ -919,7 +919,7 @@ impl Shell {
                 renderer.update_texture(gfx.device(), gfx.queue(), *id, delta);
             }
         }
-        // >>> WHILE THE GAME RUNS, A FRAME IS PRESENTED ONCE - the menu, the library, a pause and
+        // WHILE THE GAME RUNS, A FRAME IS PRESENTED ONCE - the menu, the library, a pause and
         // egui asking to repaint still present every redraw. Re-rendering an unchanged game frame
         // each display period held the guest back by a whole chain encode (see `RetailApp`).
         let game_live = !self.menu_open && self.session.as_ref().is_some_and(Session::live);
@@ -932,7 +932,7 @@ impl Shell {
             }
             return;
         }
-        // >>> AND A GUEST FRAME IS ENCODED ONCE: a present that is not a new guest frame (the
+        // AND A GUEST FRAME IS ENCODED ONCE: a present that is not a new guest frame (the
         // menu, the badge, a resize) re-scales the stage - see `RetailGfx::frame`.
         let fresh = self.presented != frame_now;
         gfx.set_scaling(if self.session.is_some() { self.session_settings.scaling } else { Scaling::Fit });
@@ -1027,7 +1027,7 @@ impl Shell {
         }
     }
 
-    // ------------------------------- state -------------------------------
+    // state
 
     /// Import what was dropped on the window since the last frame, as one set.
     fn take_drops(&mut self) {
@@ -1336,7 +1336,7 @@ impl Shell {
         })
     }
 
-    // ------------------------------- drawing -------------------------------
+    // drawing
 
     fn ui(&mut self, root: &mut egui::Ui) {
         let ctx = root.ctx().clone();

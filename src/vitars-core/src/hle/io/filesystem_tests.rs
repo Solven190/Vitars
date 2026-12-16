@@ -427,7 +427,7 @@ fn pwrite_is_positioned_and_extends_with_zeros() {
     assert_eq!(st.io_read(fd, 2).as_deref(), Some(&[0, 0][..]));
 }
 
-// --- FIOS2 overlay resolution ---
+// FIOS2 overlay resolution
 
 fn overlay_rec(kind: u8, dst: &str, src: &str) -> FiosOverlay {
     FiosOverlay {

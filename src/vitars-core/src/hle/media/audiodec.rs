@@ -290,14 +290,12 @@ pub(crate) fn do_create_decoder_external(
     0
 }
 
-// ---------------------------------------------------------------------------------
 // The AT9 path. Unlike the movie's AAC - which the ENGINE demultiplexes, so it can decode
 // ahead of the guest's call - an AT9 stream is the title's own: it hands over the
 // elementary stream itself, one frame at a time, and expects the PCM back before the call
 // returns. That is a straight synchronous decode, and `vitars-atrac9` is the same
 // decoder the NGS voice path already uses ([`crate::vita::at9`]), so nothing here is an
 // approximation: the samples are the stream's samples.
-// ---------------------------------------------------------------------------------
 
 /// SceInt32 sceAudiodecInitLibrary(SceUInt32 codecType, SceAudiodecInitParam *pInitParam)
 ///
@@ -587,7 +585,7 @@ fn decode_at9(ctx: &mut GuestCtx, st: &mut VitaState, ctrl_addr: u32, handle: u3
             // A frame that does not decode is a real failure and is reported as one. It
             // is NOT answered with silence: the title's own error path is the right place
             // for a broken stream to be handled, and a silent frame would hide it.
-            // >>> WHICH frame, and what it was handed. A bitstream error is almost always a
+            // WHICH frame, and what it was handed. A bitstream error is almost always a
             // frame BOUNDARY error - the wrong bytes, or the right bytes at the wrong offset
             // - so the ordinal (is this the first frame of the stream? the one after a
             // reset?), the window the caller declared and the first bytes of it are what
@@ -758,7 +756,7 @@ pub(crate) fn do_decode(ctx: &mut GuestCtx, st: &mut VitaState, p_ctrl: Ptr) -> 
     let pcm_dest = ctx.read_u32(ctrl_addr + ctrl::P_PCM);
     let max_pcm = ctx.read_u32(ctrl_addr + ctrl::MAX_PCM_SIZE);
 
-    // >>> THE FRAME FOR THE UNIT THE TITLE IS DECODING - not merely the oldest one queued.
+    // THE FRAME FOR THE UNIT THE TITLE IS DECODING - not merely the oldest one queued.
     // The queue identifies every frame by a hash of the access unit it was cut from, and the
     // same hash over the elementary stream the title passed names the frame it wants. Frames
     // older than that one are units the title has moved past (a starved call serves silence
@@ -796,7 +794,7 @@ pub(crate) fn do_decode(ctx: &mut GuestCtx, st: &mut VitaState, p_ctrl: Ptr) -> 
         // with a failure: the title stops playing the movie's sound entirely on a negative
         // result.
         report_starved(st);
-        // >>> NOTHING MATCHED, BUT FRAMES ARE QUEUED: not a decoder that is behind - the title
+        // NOTHING MATCHED, BUT FRAMES ARE QUEUED: not a decoder that is behind - the title
         // and the demuxer disagree about what this unit IS. Said once, with both sides.
         if es != 0
             && !st.audiodec.reported_mismatch
@@ -924,7 +922,7 @@ fn report_starved(st: &mut VitaState) {
     if st.audiodec.reported_starved {
         return;
     }
-    // >>> A STARVE BEFORE THE FIRST FRAME IS THE PIPELINE FILLING, NOT A DEFECT.
+    // A STARVE BEFORE THE FIRST FRAME IS THE PIPELINE FILLING, NOT A DEFECT.
     //
     // Every movie's first call or two arrives before the host decoder has answered, and
     // reporting that made a clean run carry a warning about silence it played over

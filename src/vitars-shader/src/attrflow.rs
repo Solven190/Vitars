@@ -312,7 +312,7 @@ pub fn lane_fill(
     // homogeneous coordinate, and its identity is 1 for exactly the reason a position is not
     // data.
     //
-    // >>> THE PIN IS ON THE VALUE, NOT ON THE QUESTION. The walk still runs for `w`, and its
+    // THE PIN IS ON THE VALUE, NOT ON THE QUESTION. The walk still runs for `w`, and its
     // answer is narrowed to the two that carry 1.0 - `Identity` when anything reads the lane,
     // `Unobserved` when nothing does. Zero, the answer that destroyed the title above, remains
     // unreachable for `w`. The distinction matters to a caller that is not choosing a constant

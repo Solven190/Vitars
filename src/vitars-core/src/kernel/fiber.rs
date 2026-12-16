@@ -99,7 +99,7 @@ pub(super) fn initialize(ctx: &mut GuestCtx, st: &mut crate::host_calls::VitaSta
     ctx.ret(r as u32);
 }
 
-/// >>> A REFUSED FIBER CALL IS REPORTED, every time, with the fiber's state.
+/// A REFUSED FIBER CALL IS REPORTED, every time, with the fiber's state.
 ///
 /// A title's fiber scheduler does not check these returns: a Switch it believes parked the
 /// caller simply falls through, and the fiber carries on as if it had been woken - into a job

@@ -48,9 +48,7 @@ const PIXELFORMAT_YUV420_RASTER: u32 = 0x10;
 /// `SCE_AVCDEC_PIXELFORMAT_YUV420_PACKED_RASTER`: one buffer, luma then interleaved chroma.
 const PIXELFORMAT_YUV420_PACKED_RASTER: u32 = 0x20;
 
-// ---------------------------------------------------------------------------
 // Field offsets, all from psp2/videodec.h
-// ---------------------------------------------------------------------------
 
 /// `SceAvcdecQueryDecoderInfo` - what a caller asks a decoder to be sized for.
 mod query {
@@ -113,9 +111,7 @@ mod info {
     pub const PTS_LOWER: u32 = 0x1c;
 }
 
-// ---------------------------------------------------------------------------
 // State
-// ---------------------------------------------------------------------------
 
 /// One decoder the guest created.
 pub struct AvcdecSession {
@@ -131,8 +127,8 @@ pub struct AvcdecSession {
     /// about how much of the movie actually decoded.
     pub submitted: u64,
     pub delivered: u64,
-    /// >>> THE LAST PICTURE THIS SESSION ACTUALLY WROTE, so a call that decodes nothing can
-    /// >>> still leave the title a picture instead of a buffer nobody has ever written.
+    /// THE LAST PICTURE THIS SESSION ACTUALLY WROTE, so a call that decodes nothing can
+    /// still leave the title a picture instead of a buffer nobody has ever written.
     ///
     /// `(destination, bytes)` of the most recent [`write_picture`] that authored a whole
     /// surface. See `repeat_last_picture` for why it is kept and what it costs.
@@ -190,9 +186,7 @@ impl AvcdecState {
     }
 }
 
-// ---------------------------------------------------------------------------
 // SceCodecEngine: memory the guest owns, lent to a codec
-// ---------------------------------------------------------------------------
 
 /// SceUID sceCodecEngineOpenUnmapMemBlock(void *pMemBlock, SceUInt32 size)
 ///
@@ -282,9 +276,7 @@ fn do_codec_engine_close_unmap_mem_block(_ctx: &mut GuestCtx, st: &mut VitaState
     0
 }
 
-// ---------------------------------------------------------------------------
 // SceVideodec: the library
-// ---------------------------------------------------------------------------
 
 /// How much memory this engine SAYS a decoder of this size needs.
 ///
@@ -407,9 +399,7 @@ fn do_videodec_term_library(_ctx: &mut GuestCtx, st: &mut VitaState, codec: u32)
     0
 }
 
-// ---------------------------------------------------------------------------
 // SceAvcdec: one decoder
-// ---------------------------------------------------------------------------
 
 /// int sceAvcdecQueryDecoderMemSize(SceVideodecType codec, const SceAvcdecQueryDecoderInfo *query, SceAvcdecDecoderInfo *decoderInfo)
 fn do_avcdec_query_decoder_mem_size(
@@ -519,7 +509,7 @@ fn do_avcdec_delete_decoder(ctx: &mut GuestCtx, st: &mut VitaState, decoder: Ptr
     st.avcdec.presubmitted.retain(|p| p.0 != handle);
     // Whatever this decoder still owed goes with it - see `pictures_owed`.
     PICTURES_OWED.store(0, std::sync::atomic::Ordering::Relaxed);
-    // >>> THE ERROR IS DECIDED HERE, AT THE END, WHERE IT CAN BE TRUE.
+    // THE ERROR IS DECIDED HERE, AT THE END, WHERE IT CAN BE TRUE.
     //
     // It used to fire the moment 120 access units had produced nothing - and on a loaded
     // machine the host decoder then produced every picture of the movie, so a clean run
@@ -676,7 +666,7 @@ fn deliver_pictures(ctx: &mut GuestCtx, st: &mut VitaState, handle: u32, array: 
         .avcdec
         .session_mut(handle)
         .expect("caller checked the handle");
-    // >>> WAIT FOR THE DECODER TO ANSWER WHAT IT WAS GIVEN, BEFORE READING WHAT IT HAS.
+    // WAIT FOR THE DECODER TO ANSWER WHAT IT WAS GIVEN, BEFORE READING WHAT IT HAS.
     //
     // Without this the loop below drains whatever a HOST DECODER THREAD happened to have
     // finished at that instant, so `numOfOutput` - which titles branch on - was a function of
@@ -698,7 +688,7 @@ fn deliver_pictures(ctx: &mut GuestCtx, st: &mut VitaState, handle: u32, array: 
 
     let capacity = ctx.read_u32(array + array_picture::NUM_OF_ELM);
     let list = ctx.read_u32(array + array_picture::P_PICTURE);
-    // >>> WHERE THE CALLER'S PICTURES GO, because "frame, black, frame" is a statement
+    // WHERE THE CALLER'S PICTURES GO, because "frame, black, frame" is a statement
     // about BUFFERS and every counter here was a statement about pictures.
     //
     // A call that delivers nothing leaves whatever the caller offered untouched. That is
@@ -789,7 +779,7 @@ fn deliver_pictures(ctx: &mut GuestCtx, st: &mut VitaState, handle: u32, array: 
             "sceAvcdecDecode: pictures out"
         );
     }
-    // >>> A DECODER THAT TAKES EVERYTHING AND GIVES NOTHING BACK IS SILENT OTHERWISE.
+    // A DECODER THAT TAKES EVERYTHING AND GIVES NOTHING BACK IS SILENT OTHERWISE.
     //
     // Every call here succeeds: the access unit was accepted and `numOfOutput` is a
     // legitimate zero, which is what a pipelined decoder answers at the start of a stream.
@@ -817,7 +807,7 @@ fn deliver_pictures(ctx: &mut GuestCtx, st: &mut VitaState, handle: u32, array: 
 /// below a movie.
 const PICTURES_OWED_BEFORE_REPORTING: u64 = 120;
 
-// >>> THE MOVIE'S PICTURE CADENCE, BECAUSE IT WAS ONLY EVER READABLE BY INFERENCE.
+// THE MOVIE'S PICTURE CADENCE, BECAUSE IT WAS ONLY EVER READABLE BY INFERENCE.
 //
 // A device reported the title-screen movie playing "frame, black, frame". Nothing on the
 // panel said how fast pictures were arriving; the only trace of it was that the ENCODE
@@ -906,7 +896,7 @@ fn note_destination(addr: u32) {
 /// 819 access units submitted against 160 pictures, i.e. essentially the whole backlog was
 /// the fast-forward. Leaving that in the total makes paced play look like a decoder five
 /// times behind whatever it is actually doing.
-/// >>> WHETHER A MOVIE DECODER IS FURTHER BEHIND ITS INPUT THAN ITS STREAM ALLOWS, for an
+/// WHETHER A MOVIE DECODER IS FURTHER BEHIND ITS INPUT THAN ITS STREAM ALLOWS, for an
 /// engine whose decoder answers on its own event loop (WebCodecs) to give it that time BEFORE
 /// the next decode call is dispatched.
 ///
@@ -1112,7 +1102,7 @@ fn picture_frame_timing(st: &VitaState) -> Option<(u32, u32)> {
 /// The caller also chose the pixel format and the pitch; both are honoured rather than
 /// overwritten, because the buffer was sized for them and whatever samples that buffer
 /// next was configured for them too.
-/// >>> A CALL THAT DECODES NOTHING STILL LEAVES THE TITLE A PICTURE.
+/// A CALL THAT DECODES NOTHING STILL LEAVES THE TITLE A PICTURE.
 ///
 /// # What was on screen instead, and why `numOfOutput = 0` was not enough
 /// `numOfOutput = 0` is the honest answer to "how many pictures did you decode", and this
@@ -1247,7 +1237,7 @@ fn write_picture(
     ctx.write_u32(f + frame::CROP_TOP, 0);
     ctx.write_u32(f + frame::CROP_BOTTOM, height.saturating_sub(pic.height));
 
-    // >>> THE PICTURE'S OWN FRAME RATE, FROM THE STREAM - IT USED TO SAY 1/60 FOR EVERY MOVIE.
+    // THE PICTURE'S OWN FRAME RATE, FROM THE STREAM - IT USED TO SAY 1/60 FOR EVERY MOVIE.
     //
     // `num_units_in_tick / time_scale` is H.264's VUI frame timing and the only statement this
     // structure makes about how long a picture lasts. It was hardcoded to `1 / 60`, which is a
@@ -1279,7 +1269,7 @@ fn write_picture(
 
     if !st.avcdec.reported_pixel_format {
         st.avcdec.reported_pixel_format = true;
-        // >>> WARN, NOT INFO, AND ON PURPOSE.
+        // WARN, NOT INFO, AND ON PURPOSE.
         //
         // It fires ONCE per run and it is the line that says the whole video path reached
         // its end: a picture, of a known size, in a known layout, in guest memory. The
@@ -1306,7 +1296,7 @@ fn write_picture(
     }
 }
 
-/// >>> THE ORACLE FOR THE MOVIE PATH, because the RENDERED FRAME IS NOT ONE.
+/// THE ORACLE FOR THE MOVIE PATH, because the RENDERED FRAME IS NOT ONE.
 ///
 /// `VITARS_MOVIE_PICTURE_HASH=1` prints one line per picture: which picture it is, its
 /// shape, and a hash of the exact bytes the guest's buffer now holds.
@@ -1359,8 +1349,8 @@ fn report_picture_hash(st: &mut VitaState, bytes: &[u8], pitch: u32, height: u32
     );
 }
 
-/// >>> AND WHAT THE PICTURE ACTUALLY LOOKS LIKE, because "a picture arrived" and "the movie
-/// > > > is playing" are different claims and only one of them a hash can make.
+/// AND WHAT THE PICTURE ACTUALLY LOOKS LIKE, because "a picture arrived" and "the movie
+/// is playing" are different claims and only one of them a hash can make.
 ///
 /// `VITARS_MOVIE_DUMP_DIR=<dir>` writes every `VITARS_MOVIE_DUMP_EVERY`th picture (default
 /// 30) as `movie-<n>.png`, converted out of the surface the guest was just given - so it is
@@ -1448,7 +1438,7 @@ fn report_unsupported_pixel_format(st: &mut VitaState, pixel_type: u32) {
 /// A surface with padding columns, or one the picture does not fill, is written row by row
 /// out of the same buffer so the bytes BETWEEN the rows keep whatever the guest put there,
 /// and nothing is authored, because in that case the buffer is not the surface.
-/// >>> `PIXELFORMAT_YUV420_PACKED_RASTER` IS **V THEN U**, AND THE TITLES SAY SO.
+/// `PIXELFORMAT_YUV420_PACKED_RASTER` IS **V THEN U**, AND THE TITLES SAY SO.
 ///
 /// The interleaved chroma plane this writes used to be laid down Cb,Cr - ordinary NV12 - and
 /// the picture then reached the screen with red and blue exchanged: a golf title's opening
@@ -1569,7 +1559,7 @@ fn lay_rgba_as_nv12(
     let w = pic.width as usize;
     let cw = w.div_ceil(2);
     let src = &pic.data;
-    // >>> ROW SLICES, NOT PER-TEXEL ADDRESSING, and that is not a micro-optimisation here.
+    // ROW SLICES, NOT PER-TEXEL ADDRESSING, and that is not a micro-optimisation here.
     //
     // This is the ONE path a PowerVR phone takes for every picture of every movie and the
     // one no desktop run exercises (this machine's browser and its Media Foundation both
@@ -1729,13 +1719,11 @@ fn to_i420(pic: &DecodedPicture) -> DecodedPicture {
     }
 }
 
-// ---------------------------------------------------------------------------
 // The `#[hostcall]` entry points.
 //
 // The macro wraps a body in the generated marshalling function, so a `return` inside
 // one would return from THAT and write nothing. Every handler above is therefore a
 // plain function free to use guard clauses, and these are the thin dispatch shims.
-// ---------------------------------------------------------------------------
 
 #[hostcall]
 pub(super) fn codec_engine_open_unmap_mem_block(
@@ -2086,7 +2074,7 @@ mod tests {
         assert_eq!(mem[60], 0xa5, "the padding column is the guest's, not ours");
     }
 
-    /// >>> HOW LONG THE RGBA ROUTE ACTUALLY TAKES, because it is the one route no desktop
+    /// HOW LONG THE RGBA ROUTE ACTUALLY TAKES, because it is the one route no desktop
     /// run exercises and the one a PowerVR phone takes for every single picture.
     ///
     /// Chrome on that device hands `VideoFrame`s back as packed RGBA (no H.264 decoder

@@ -174,7 +174,7 @@ impl<'a> MakeWriter<'a> for MakeCaptureWriter {
     }
 }
 
-// ------------------------------- the log file -------------------------------
+// the log file
 //
 // # A double-clicked app had nowhere to leave a trace
 // The rings above live in memory and stderr is not connected to anything when the shell is

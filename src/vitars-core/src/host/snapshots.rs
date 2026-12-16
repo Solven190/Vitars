@@ -48,7 +48,7 @@ impl TextureSnapshots {
         // One epoch per scene, taken at the scene's first snapshot - see `restamp` for why this
         // is not per texture, and what it cost when it was.
         self.arm_scene_stamp(ctx);
-        // >>> A USE, RECORDED BEFORE ANY OF THE LADDER BELOW. This is what makes eviction
+        // A USE, RECORDED BEFORE ANY OF THE LADDER BELOW. This is what makes eviction
         // possible at all: without it the only orders available are insertion and hash order,
         // and neither says which textures the title is still drawing. Every exit from this
         // function is a use of `(addr, len)` - the shortcut returns as much as the re-read - so
@@ -69,7 +69,7 @@ impl TextureSnapshots {
             if !self.checked_this_scene.insert((addr, len)) {
                 return p.clone();
             }
-            // >>> OPT-IN ONLY (`VITARS_TEXTURE_CHECK=frame`): compare a texture never
+            // OPT-IN ONLY (`VITARS_TEXTURE_CHECK=frame`): compare a texture never
             // seen to change once per FRAME instead of once per SCENE.
             //
             // MEASURED on a live race with `bench --at`: the compare below is 40.2% of the
@@ -91,7 +91,7 @@ impl TextureSnapshots {
                 report_texture_check_per_frame();
                 return p.clone();
             }
-            // >>> THE EXACT SHORTCUT: ask the engine whether the guest stored here at all.
+            // THE EXACT SHORTCUT: ask the engine whether the guest stored here at all.
             //
             // On an engine that stamps its stores ([`GuestMemory::dirty_since`]), a
             // texture no store has touched since these bytes were read CANNOT have
@@ -120,7 +120,7 @@ impl TextureSnapshots {
                 report_unstamped_change(ctx, addr, len, p);
             }
             if untouched {
-                // >>> RE-STAMP, EVEN THOUGH NOTHING WAS READ. The stamps have just PROVED
+                // RE-STAMP, EVEN THOUGH NOTHING WAS READ. The stamps have just PROVED
                 // these bytes current as of this scene, so recording that costs a hash write
                 // and makes the entry's stamp track the epoch instead of standing still at
                 // whatever it was established at.
@@ -134,7 +134,7 @@ impl TextureSnapshots {
                 return current;
             }
             dirty_page_census(ctx, addr, len, &self.stamps);
-            // >>> RE-READ ONLY THE PAGES THE GUEST WROTE, when the engine can name them.
+            // RE-READ ONLY THE PAGES THE GUEST WROTE, when the engine can name them.
             //
             // The map has just said this range was written; it can also say WHERE, and the
             // pages it does not name provably still hold the bytes in `retained`. CENSUSED
@@ -200,7 +200,7 @@ impl TextureSnapshots {
                 None => {}
             }
         }
-        // >>> COUNTED, BECAUSE ON THE BROWSER THIS *IS* THE COMPARE AND IT LOOKED FREE.
+        // COUNTED, BECAUSE ON THE BROWSER THIS *IS* THE COMPARE AND IT LOOKED FREE.
         //
         // An engine that can LEND its bytes compares them in place above and charges the
         // volume to `DrawTextureCompare`. An engine that cannot - the browser, permanently -
@@ -287,7 +287,7 @@ impl TextureSnapshots {
         if retained.len() != len {
             return None;
         }
-        // >>> THE A/B ARM. `VITARS_TEX_PAGE_READ=0` puts every re-read back on the whole-
+        // THE A/B ARM. `VITARS_TEX_PAGE_READ=0` puts every re-read back on the whole-
         // texture path, which is the one thing that can separate "the picture is wrong because
         // a page was believed clean" from any other cause - on a device, where a bisect costs a
         // run each. The exactness argument is a proof and there is a test for it, so this is
@@ -311,7 +311,7 @@ impl TextureSnapshots {
             self.run_scratch = runs;
             return None;
         }
-        // >>> A RANGE THE GUEST WROTE ALMOST ALL OF GOES BACK ON THE WHOLE-TEXTURE PATH.
+        // A RANGE THE GUEST WROTE ALMOST ALL OF GOES BACK ON THE WHOLE-TEXTURE PATH.
         //
         // When the content HAS changed, this path owes a copy of the retained buffer to build
         // the new one on, so a texture that is dirty end to end would read everything AND
@@ -359,7 +359,7 @@ impl TextureSnapshots {
         }
     }
 
-    /// >>> THE HOST JUST WROTE THIS TEXTURE, SO NOBODY HAS TO FIND OUT WHETHER IT CHANGED.
+    /// THE HOST JUST WROTE THIS TEXTURE, SO NOBODY HAS TO FIND OUT WHETHER IT CHANGED.
     ///
     /// A decoded video picture is the one texture in a frame whose bytes are authored by the
     /// ENGINE rather than by the guest: [`crate::vita::avcdec`] converts a decoder's output
@@ -502,7 +502,7 @@ impl TextureSnapshots {
     /// `[first row .. last row + column]`, and each per-instance or stride-0 stream's single
     /// row. `None` for a draw that reads nothing.
     ///
-    /// >>> FILLS THE CALLER'S VEC RATHER THAN RETURNING ONE. The only callers build a
+    /// FILLS THE CALLER'S VEC RATHER THAN RETURNING ONE. The only callers build a
     /// [`GatherKey`] to PROBE the gather memo with, and the probe is the common outcome: a
     /// returned `Vec` is an allocation and a free for every multi-stream draw (422 a frame on a
     /// baseball title's gameplay) to ask a question, not to keep an answer. The key is filed
@@ -618,7 +618,7 @@ impl TextureSnapshots {
         a
     }
 
-    /// >>> A WINDOW OVER A RAW TARGET THIS FRAME RENDERED: ONLY THE BYTES THE GPU FILL LEAVES.
+    /// A WINDOW OVER A RAW TARGET THIS FRAME RENDERED: ONLY THE BYTES THE GPU FILL LEAVES.
     ///
     /// The renderer copies a raw 64-bit target's texels over every byte of a window that lies
     /// on it (`fill_windows_from_raw_targets`), so the guest's bytes there are read, compared,
@@ -852,7 +852,7 @@ impl TextureSnapshots {
         stride: u32,
     ) -> Arc<[u8]> {
         let _owner = vitars_platform::heap::owner_scope(vitars_platform::heap::Owner::GeometrySnapshot);
-        // >>> THE GATHER MEMO, in front of both multi-stream paths.
+        // THE GATHER MEMO, in front of both multi-stream paths.
         //
         // A gather is guest reads (one wasm-boundary crossing per stream), a scatter into the
         // packed row, and a content intern that hashes and compares the whole result. MEASURED
@@ -958,7 +958,7 @@ impl TextureSnapshots {
         interned
     }
 
-    /// >>> AN INSTANCED DRAW IS EXPANDED ON THE CPU, ONE ROW PER (INSTANCE, VERTEX).
+    /// AN INSTANCED DRAW IS EXPANDED ON THE CPU, ONE ROW PER (INSTANCE, VERTEX).
     ///
     /// `sceGxmDrawInstanced(.., indexCount, indexWrap)`: the hardware reads the FIRST
     /// `indexWrap` indices of the buffer and replays them `indexCount / indexWrap` times,
@@ -996,7 +996,7 @@ impl TextureSnapshots {
             return None;
         }
         let instances = n / wrap;
-        // >>> THE PARENT IS OPENED HERE, BESIDE ITS CHILD, AND NOT AT THE CALL SITE.
+        // THE PARENT IS OPENED HERE, BESIDE ITS CHILD, AND NOT AT THE CALL SITE.
         //
         // This function charges `DrawVertexGather`, but both of its callers sit OUTSIDE the
         // `DrawVertices` timer the non-instanced vertex path is wrapped in - so an instanced
@@ -1012,7 +1012,7 @@ impl TextureSnapshots {
         // count, which is what the row should say.
         let _vertices = crate::perf::scope(crate::perf::Phase::DrawVertices);
         let _gather = crate::perf::scope(crate::perf::Phase::DrawVertexGather);
-        // >>> THE MEMO, IN FRONT OF EVERY READ - see `instanced_memo`. The stamps it proves
+        // THE MEMO, IN FRONT OF EVERY READ - see `instanced_memo`. The stamps it proves
         // cover the index words as well as the streams, because `min`/`per` and the rebased
         // index list are functions of those words too.
         self.arm_scene_stamp(ctx);
@@ -1094,7 +1094,7 @@ impl TextureSnapshots {
             let buf = bound_streams.get(si).copied().unwrap_or(0);
             let src_step = st.stride as usize;
             let mine = Self::pieces_of(layout.pieces(), si);
-            // >>> WHAT A STREAM CONTRIBUTES TO THE ROW IS ITS PIECES, NOT ITS COLUMN.
+            // WHAT A STREAM CONTRIBUTES TO THE ROW IS ITS PIECES, NOT ITS COLUMN.
             //
             // This used to skip the stream ENTIRELY when `base[si] + column` overflowed the
             // packed row. That is the COLUMN form's invariant - there every stream occupied a
@@ -1166,7 +1166,7 @@ impl TextureSnapshots {
         };
         // The identity share the plain path gets, so a static crowd section is one upload.
         let (interned, seen_before) = self.intern_vertices_noting_hit(&vertices);
-        // >>> FILED ONLY ON THE SECOND SIGHTING, which is the gate the gather memo rests its
+        // FILED ONLY ON THE SECOND SIGHTING, which is the gate the gather memo rests its
         // whole cost argument on: a title that rebuilds its instances into a rotating arena
         // never interns the same bytes twice, so it never files and pays one failed probe a
         // draw rather than a memo that can never hit. Nothing is filed without a scene stamp
@@ -1397,7 +1397,7 @@ impl TextureSnapshots {
             return vertices;
         }
         let need = vertex_count as usize * stride_us;
-        // >>> NO WHOLE-BUFFER MEMSET, AND THAT IS AN INVARIANT RATHER THAN A GAMBLE.
+        // NO WHOLE-BUFFER MEMSET, AND THAT IS AN INVARIANT RATHER THAN A GAMBLE.
         //
         // This was `clear()` then `resize(need, 0)`, which zeroes EVERY byte - several
         // megabytes a frame on a title that gathers 671 draws - immediately before the scatter
@@ -1419,7 +1419,7 @@ impl TextureSnapshots {
         } else {
             vertices.truncate(need);
         }
-        // >>> THE PAD BYTES BETWEEN THE COLUMNS, WHICH NOTHING ELSE WRITES.
+        // THE PAD BYTES BETWEEN THE COLUMNS, WHICH NOTHING ELSE WRITES.
         //
         // The note above rests on the streams TILING the row exactly, and they no longer do:
         // `set_vertex_program` 4-aligns each column's base so the guest's own row can be BOUND
@@ -1442,7 +1442,7 @@ impl TextureSnapshots {
             }
         }
         let mut src = std::mem::take(&mut self.gather_src);
-        // >>> ONE CROSSING FOR THE WHOLE DRAW WHEN THE STREAMS SIT TOGETHER.
+        // ONE CROSSING FOR THE WHOLE DRAW WHEN THE STREAMS SIT TOGETHER.
         //
         // Every guest read here is a call OUT of wasm and into JS: the browser's guest memory
         // is a `SharedArrayBuffer` the module cannot borrow, so `read` is
@@ -1539,7 +1539,7 @@ impl TextureSnapshots {
             // The row index is walked by `chunks_exact_mut` rather than recomputed per
             // vertex, and the source bound is checked once (by `want`) rather than per row.
             //
-            // >>> ONE COPY PER PIECE, and under the column form there is exactly one piece per
+            // ONE COPY PER PIECE, and under the column form there is exactly one piece per
             // stream, which is the copy this used to make - see [`ScatterPiece`].
             let mine = Self::pieces_of(layout.pieces(), si);
             if repeat {
@@ -1592,7 +1592,7 @@ impl TextureSnapshots {
                 return p.clone();
             }
         }
-        // >>> COMPARED IN PLACE FIRST, where the memory can lend its bytes (the browser's
+        // COMPARED IN PLACE FIRST, where the memory can lend its bytes (the browser's
         // in-module region, the native engine). A dirty page is very often rewritten with the
         // SAME bytes (a static mesh rebuilt every frame), and the path below allocated and
         // copied the whole buffer only to find that out and throw the copy away. The answer is
@@ -1628,7 +1628,7 @@ impl TextureSnapshots {
         // rebuilds its geometry into a rotating arena produces every frame. See
         // `vertex_by_content`. Proven by comparison, never by the fingerprint.
         //
-        // >>> BEHIND THE SAME ARM AS THE INTERNING, because it changes the same thing: whether
+        // BEHIND THE SAME ARM AS THE INTERNING, because it changes the same thing: whether
         // a buffer's IDENTITY may outlive the address it was read from. A freed range must not
         // keep its old identity - `a_freed_range_drops_its_vertex_snapshot` pins that, and it
         // is what stops a later allocation at the same address inheriting the previous
@@ -1640,7 +1640,7 @@ impl TextureSnapshots {
             && bytes_eq(&raw, p)
         {
             let same = p.clone();
-            // >>> A HIT IS A USE, AND THIS ONE WAS NOT RECORDED AS ONE.
+            // A HIT IS A USE, AND THIS ONE WAS NOT RECORDED AS ONE.
             //
             // `vertex_content_used` is what `lru_victims` reads to decide which entries are
             // COLD, and only `intern_vertices_noting_hit` was stamping it. Every mesh
@@ -1661,7 +1661,7 @@ impl TextureSnapshots {
             // early. The address entry buys nothing here anyway, because the next frame's
             // address is different again.
             //
-            // >>> AND AN ENTRY THIS ADDRESS ALREADY HAD IS NOW WRONG, so it goes - it is not
+            // AND AN ENTRY THIS ADDRESS ALREADY HAD IS NOW WRONG, so it goes - it is not
             // re-stamped. This branch is reached only when that entry did NOT match the bytes
             // just read (the comparisons above), so it holds what the address held BEFORE.
             // Stamping the address here used to certify those old bytes as current, and the
@@ -1694,7 +1694,7 @@ impl TextureSnapshots {
         // rebuilds it. The key is derived from the bytes and every hit is proven by
         // comparison, so an eviction costs a repack and can never change what is answered.
         //
-        // >>> COUNTED IN THE INDEX'S OWN BYTE BUDGET, exactly as `intern_vertices` counts what
+        // COUNTED IN THE INDEX'S OWN BYTE BUDGET, exactly as `intern_vertices` counts what
         // it files. This used to file the buffer UNCOUNTED, on the reasoning that the address
         // map's budget covered it - but the address map evicts by ITS budget and leaves the
         // content entry behind, holding the buffer with no budget at all. On a title whose
@@ -1791,7 +1791,7 @@ impl TextureSnapshots {
                     2 => c[..2].copy_from_slice(&(i as u16).to_le_bytes()),
                     _ => c[..4].copy_from_slice(&i.to_le_bytes()),
                 };
-                // >>> A SPARSE DRAW IS COMPACTED: its vertices become the rows it references
+                // A SPARSE DRAW IS COMPACTED: its vertices become the rows it references
                 // and nothing else. The `min..=max` window is exact for a mesh drawn whole,
                 // and it is the wrong shape for a draw that picks a few hundred vertices out
                 // of a shared pool: MEASURED on a baseball title's stadium, ~30 draws a frame
@@ -1923,7 +1923,7 @@ impl TextureSnapshots {
         self.scene_stamp = stamp;
     }
 
-    /// >>> RENUMBER THE EPOCH RATHER THAN WRAP IT, when there is room to.
+    /// RENUMBER THE EPOCH RATHER THAN WRAP IT, when there is room to.
     ///
     /// The epoch is one byte and this cache spends one per SCENE, so a race frame burns
     /// eleven and the 253 usable values are gone in about ten presented frames. A wrap zeroes
@@ -2019,7 +2019,7 @@ impl TextureSnapshots {
         crate::perf::note_epoch_rebase();
     }
 
-    /// >>> SHED THE COLDEST SNAPSHOTS UNTIL THE CACHE FITS, INSTEAD OF DROPPING ALL OF THEM.
+    /// SHED THE COLDEST SNAPSHOTS UNTIL THE CACHE FITS, INSTEAD OF DROPPING ALL OF THEM.
     ///
     /// This replaces a `clear()` whose own comment priced it at **2.1 seconds of `build`**, and
     /// which the user's device reported doing over and over at `held_mb=191 entries=3264` - hard
@@ -2038,7 +2038,7 @@ impl TextureSnapshots {
     /// merely getting back under the line and immediately crossing it again.
     pub(super) fn evict_textures_to_budget(&mut self, want: usize) {
         let budget = texture_snapshot_budget();
-        // >>> THE MEMO SWEEP IS ONCE PER FRAME, NOT ONCE PER INSERT.
+        // THE MEMO SWEEP IS ONCE PER FRAME, NOT ONCE PER INSERT.
         //
         // A title sitting hard against its budget - which is exactly what the device reported,
         // `held_mb=191` of 192 - calls this on EVERY changed texture. Both maps are bounded at
@@ -2054,7 +2054,7 @@ impl TextureSnapshots {
             self.snapshot_sets.retain(|_, e| e.valid_scene == scene);
             self.decoded.retain(|_, e| e.valid_scene == scene);
         }
-        // >>> EVICTED BELOW THE LINE, NOT TO IT. Freeing exactly enough for the incoming buffer
+        // EVICTED BELOW THE LINE, NOT TO IT. Freeing exactly enough for the incoming buffer
         // means the next insert is over budget again, so every insert would pay a sort of the
         // whole cache. An eighth of the budget of headroom turns that into one eviction pass per
         // many inserts, which is the same hysteresis the renderer's own caches use.
@@ -2203,7 +2203,7 @@ impl TextureSnapshots {
         if let Some(old) = self.entries.insert((addr, len), bytes.clone()) {
             self.bytes -= old.len();
         }
-        // >>> ESTABLISHING AN ENTRY IS USING IT, and stamping here rather than only in
+        // ESTABLISHING AN ENTRY IS USING IT, and stamping here rather than only in
         // `get_or_read` is what makes that true on every path. `author` - the decoded video
         // picture, written by the ENGINE rather than read from the guest - reaches this function
         // without going through the read ladder, so without this line a picture would arrive
@@ -2219,7 +2219,7 @@ impl TextureSnapshots {
         self.bytes += bytes.len();
     }
 
-    /// >>> THE EXPANSION OF A PALETTED TEXTURE, AND THE IDENTITY THAT GOES WITH IT.
+    /// THE EXPANSION OF A PALETTED TEXTURE, AND THE IDENTITY THAT GOES WITH IT.
     ///
     /// A P8/P4 texture is turned into an ordinary `U8U8U8U8` image before anything downstream
     /// sees it (see `expand_paletted_texture`), and that expansion is a HOST-BUILT buffer, so
@@ -2254,7 +2254,7 @@ impl TextureSnapshots {
     /// paletted texture: a re-expansion replaces the entry it supersedes, so this is bounded by
     /// the working set rather than by the run.
     pub(super) fn remember_palette(&mut self, addr: u32, len: usize, e: PaletteExpansion) {
-        // >>> BOUNDED, because this map PINS buffers nothing else would keep. An expansion is
+        // BOUNDED, because this map PINS buffers nothing else would keep. An expansion is
         // four times its indices, one entry per paletted texture, and a title that reaches new
         // paletted art all run would otherwise grow it to the run.
         //
@@ -2362,7 +2362,7 @@ impl TextureSnapshots {
         ctx: &GuestCtx,
         key: (u32, [u32; 4]),
     ) -> Option<Result<crate::capture::BoundTexture, u8>> {
-        // >>> THE ALREADY-PROVEN CASE TAKES ONE PROBE AND TOUCHES NOTHING ELSE.
+        // THE ALREADY-PROVEN CASE TAKES ONE PROBE AND TOUCHES NOTHING ELSE.
         //
         // This used to read the entry, clone the pixel `Arc` out of it, compare the scene, and
         // then probe the map a SECOND time to clone the result - so the overwhelmingly common
@@ -2429,7 +2429,7 @@ impl TextureSnapshots {
             return Some(entry.list.clone());
         }
         let _reproof = crate::perf::scope(crate::perf::Phase::DrawTexBindReproof);
-        // >>> THE DEPENDENCY LIST IS BORROWED OUT AND PUT BACK, NOT CLONED.
+        // THE DEPENDENCY LIST IS BORROWED OUT AND PUT BACK, NOT CLONED.
         //
         // The loop below needs `self` borrowed mutably while it walks the deps, and the old
         // way to get that was to CLONE the list - an allocation plus a refcount pair per
@@ -2486,7 +2486,7 @@ impl TextureSnapshots {
         key: (u32, [u32; 4]),
         held: &Arc<[u8]>,
     ) -> bool {
-        // >>> THE ANSWER IS A POINTER COMPARE, SO THE BUFFER IS NEVER CLONED OUT.
+        // THE ANSWER IS A POINTER COMPARE, SO THE BUFFER IS NEVER CLONED OUT.
         //
         // The only caller is the set re-proof, which took the `Arc` out, compared it by
         // pointer and dropped it again - a refcount pair, both of them ATOMIC on this target,
@@ -2513,7 +2513,7 @@ impl TextureSnapshots {
         if last.fheader != fheader || &*last.span != span {
             return None;
         }
-        // >>> THE ENTRY IS RE-PROBED, AND THAT IS WHAT MAKES THIS SAFE TO ADD.
+        // THE ENTRY IS RE-PROBED, AND THAT IS WHAT MAKES THIS SAFE TO ADD.
         //
         // The list is only believed while the set cache still holds it, still under the same
         // key, still proven for THIS scene, and still the same buffer. Every invalidation

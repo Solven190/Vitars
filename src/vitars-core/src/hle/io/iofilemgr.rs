@@ -82,7 +82,7 @@ const DEFAULT_BANDWIDTH_KIBPS: u64 = 50 * 1024;
 /// round-trip a read pays whatever its size, so a stream of small reads is not free either.
 const DEFAULT_REQUEST_US: u64 = 200;
 
-/// >>> THROUGH THE KNOB SEAM, NOT `std::env` DIRECTLY.
+/// THROUGH THE KNOB SEAM, NOT `std::env` DIRECTLY.
 ///
 /// Every knob below (`VITARS_IO_BANDWIDTH_KIBPS`, `VITARS_IO_REQUEST_US`,
 /// `VITARS_IO_PARK_THRESHOLD_US`) used to read `std::env::var` directly, which a
@@ -145,7 +145,7 @@ pub(super) fn charge_read(st: &mut VitaState, bytes: usize) -> SvcOutcome {
 /// Charge the modelled cost of `bytes` to the shared storage debt WITHOUT ever parking the
 /// caller.
 ///
-/// >>> FOR A CALL THE GUEST CANNOT BE DESCHEDULED INSIDE.
+/// FOR A CALL THE GUEST CANNOT BE DESCHEDULED INSIDE.
 ///
 /// The debt is [`VitaState`]-wide, not per thread, so nothing is discarded by accruing here
 /// and paying at the next ordinary read on any thread: the aggregate transfer rate is the
@@ -303,7 +303,7 @@ fn report_open_failed(path: &str, flags: u32, err: i32, ctx: &GuestCtx, st: &mut
     {
         return;
     }
-    // >>> THE RATIONALE ONCE, THEN ONE SHORT LINE PER PATH. Written the other way round first,
+    // THE RATIONALE ONCE, THEN ONE SHORT LINE PER PATH. Written the other way round first,
     // and the first title it ran on printed five copies of a six-hundred-character paragraph -
     // which is how a diagnostic buries the findings it was added to surface
     // [[vitars-a-diagnostic-can-bury-the-findings]]. The per-path line has to stay scannable,

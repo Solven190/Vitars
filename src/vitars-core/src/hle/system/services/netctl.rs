@@ -210,7 +210,6 @@ pub(in crate::vita) fn netctl_adhoc_register_callback(
     }
 }
 
-// ---------------------------------------------------------------------------
 // SceNpTrophy
 //
 // A title's trophy set is not online state: every count, grade, name, description and
@@ -226,7 +225,6 @@ pub(in crate::vita) fn netctl_adhoc_register_callback(
 // there all along, and a zero-trophy set is not something every title accepts - one read
 // it as a failed cache load and respawned its trophy thread about 74,000 times until the
 // guest heap was exhausted.
-// ---------------------------------------------------------------------------
 
 /// int sceNetCtlInetGetResult(int eventType, int *errorCode) /
 /// int sceNetCtlAdhocGetResult(int eventType, int *errorCode)
@@ -290,7 +288,7 @@ pub(in crate::vita) fn net_check_dialog_get_ps3_connect_info(
     SCE_COMMON_DIALOG_ERROR_NOT_FINISHED
 }
 
-// --- SceLibJson: the C++ JSON library (`sce::Json`) ----------------------------
+// SceLibJson: the C++ JSON library (`sce::Json`)
 //
 // Guest layouts, from the public header (`psp2/json.h`): the member lists there
 // are the layout. Sizes are ARM 32-bit (pointers 4, `double`/`int64` 8-aligned).

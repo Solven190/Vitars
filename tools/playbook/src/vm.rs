@@ -1,6 +1,6 @@
 //! The Lua VM seam.
 //!
-//! >>> A BACKEND IS TWO STRING FUNCTIONS. The prelude (`prelude.lua`) turns every playbook API
+//! A BACKEND IS TWO STRING FUNCTIONS. The prelude (`prelude.lua`) turns every playbook API
 //! call into a yielded JSON request and every reply into a resume, so the engine never needs a
 //! callback registered inside the VM, a userdata, or the VM's coroutine API. What a Lua
 //! implementation has to supply is: run a chunk under a name, and call a global function with

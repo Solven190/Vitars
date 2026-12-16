@@ -223,9 +223,9 @@ pub trait GuestMemory {
         None
     }
 
-    /// >>> WHICH PARTS of `[off, off + len)` the guest may have stored into since `stamp`,
-    /// > > > as byte ranges RELATIVE TO `off`, appended to `out`. `None` from a backing that
-    /// > > > tracks no stores - which is not "clean" and not "all dirty", it is no answer.
+    /// WHICH PARTS of `[off, off + len)` the guest may have stored into since `stamp`,
+    /// as byte ranges RELATIVE TO `off`, appended to `out`. `None` from a backing that
+    /// tracks no stores - which is not "clean" and not "all dirty", it is no answer.
     ///
     /// [`dirty_since`](Self::dirty_since) answers one bit for a whole range, so a texture is
     /// re-read in full whenever any page of it was written. CENSUSED on a browser run of one
@@ -278,8 +278,8 @@ pub trait GuestMemory {
         None
     }
 
-    /// >>> RENUMBER THE EPOCH INSTEAD OF SPENDING IT, so a wrap does not throw the whole
-    /// > > > texture working set away.
+    /// RENUMBER THE EPOCH INSTEAD OF SPENDING IT, so a wrap does not throw the whole
+    /// texture working set away.
     ///
     /// The epoch is ONE BYTE and advances once per SCENE. A race frame is eleven scenes and
     /// the browser runs more than one guest frame per present, so the 253 usable values are
@@ -327,7 +327,7 @@ pub trait GuestMemory {
 /// stamps the map and this scan must agree on it, so it lives with the trait.
 pub const DIRTY_SHIFT: u32 = 12;
 
-/// >>> THE PAGE SCAN BEHIND [`GuestMemory::dirty_runs_since`], written ONCE.
+/// THE PAGE SCAN BEHIND [`GuestMemory::dirty_runs_since`], written ONCE.
 ///
 /// Every backing answers this question, and copies of the loop are how they came to
 /// differ: one applied the page-below overhang to the range's FIRST page only. The rule

@@ -236,8 +236,8 @@ pub(super) fn build_mip_chain(w: u32, h: u32, layers: u32, level0: &[u8]) -> (Ve
 ///
 /// `None` for a texture with no guest address: a null data pointer decodes to a 1x1 zero
 /// texel and every one of them would otherwise share a slot and evict each other.
-/// >>> LIVE GPU TEXTURES AGAINST CACHE ENTRIES, so a handle that is dropped instead of
-/// >>> destroyed is REPORTED rather than discovered as a dead worker.
+/// LIVE GPU TEXTURES AGAINST CACHE ENTRIES, so a handle that is dropped instead of
+/// destroyed is REPORTED rather than discovered as a dead worker.
 ///
 /// In a browser a `wgpu::Texture` is a `GPUTexture` in JavaScript: dropping the Rust handle
 /// makes it collectable, not freed. So a path that takes a texture out of the cache and then
@@ -258,10 +258,10 @@ pub(super) fn report_texture_handle_drift(cached: usize) {
     let (created, destroyed) = (LEDGER_CREATED.load(Rx), LEDGER_DESTROYED.load(Rx));
     let (inserted, removed) = (LEDGER_INSERTED.load(Rx), LEDGER_REMOVED.load(Rx));
     let caches = LEDGER_CACHES.load(Rx);
-    // >>> WHAT THE CACHE SHOULD HOLD, from the ledger alone. Every creation is put in the
+    // WHAT THE CACHE SHOULD HOLD, from the ledger alone. Every creation is put in the
     // cache and every removal takes one out, so the map's size is `inserted - removed`, and
     // comparing THAT against `cached` is a statement about one map on one time base.
-    // >>> THE INVARIANT IS BETWEEN TWO LEDGER TERMS, NOT AGAINST ONE MAP'S LENGTH.
+    // THE INVARIANT IS BETWEEN TWO LEDGER TERMS, NOT AGAINST ONE MAP'S LENGTH.
     //
     // A texture is ALIVE if it was created and not destroyed, and it is HELD if it was put
     // in a view cache and not taken out. Every creation is inserted and every removal is
@@ -286,7 +286,7 @@ pub(super) fn report_texture_handle_drift(cached: usize) {
     );
 }
 
-/// >>> THE HANDLE LEDGER'S OWN COUNTERS, AND THEY ARE DELIBERATELY NOT `ENC` ONES.
+/// THE HANDLE LEDGER'S OWN COUNTERS, AND THEY ARE DELIBERATELY NOT `ENC` ONES.
 ///
 /// `take_encode_work()` SWAPS every `ENC` counter to zero - the browser drains them every
 /// PRESENT and the desktop every sampled frame - because they are a per-window work report.
@@ -331,7 +331,7 @@ pub(crate) fn note_view_cache_removed() {
 /// One texture released back to the driver, for the ledger [`report_texture_handle_drift`]
 /// reads.
 ///
-/// >>> A HALF-KEPT LEDGER CRIES WOLF ABOUT THE ONE THING IT EXISTS TO CATCH.
+/// A HALF-KEPT LEDGER CRIES WOLF ABOUT THE ONE THING IT EXISTS TO CATCH.
 ///
 /// The creations were counted in three files and the destroys in one, so every texture the
 /// transcoder released on a refusal path was invisible. MEASURED on a baseball title's
@@ -385,8 +385,8 @@ pub(super) fn upload_gxp_texture(
     bc: BlockFamily,
     texenc: &crate::texenc::Transcoder,
     reuse: Option<wgpu::Texture>,
-    // >>> HOW MANY LAYERS THE VIEW NEEDS, which is not always how many faces the guest
-    // >>> texture HAS.
+    // HOW MANY LAYERS THE VIEW NEEDS, which is not always how many faces the guest
+    // texture HAS.
     //
     // A program whose container declares a CUBE sampler over a unit the guest bound a FLAT
     // texture to has to sample something: a cube view needs six layers and the texture has
@@ -412,7 +412,7 @@ pub(super) fn upload_gxp_texture(
         }
         std::borrow::Cow::Owned(bytes.repeat(repeat))
     }
-    // >>> A VIDEO FRAME CONVERTS ON THE GPU, and falls through to the CPU decode below
+    // A VIDEO FRAME CONVERTS ON THE GPU, and falls through to the CPU decode below
     // if this adapter or this shape is outside what the shader covers - same picture,
     // more cost. See `texenc::Transcoder::convert_yuv420p2`.
     if let Some(planes) = t.planar_yuv.as_ref() {
@@ -433,14 +433,14 @@ pub(super) fn upload_gxp_texture(
         }
         report_yuv_gpu_refused();
     }
-    // >>> AN UNCOMPRESSED TEXTURE IS UN-SWIZZLED ON THE GPU, and falls through to the CPU
+    // AN UNCOMPRESSED TEXTURE IS UN-SWIZZLED ON THE GPU, and falls through to the CPU
     // decode below if this shape is outside what the shader covers - same picture, more
     // cost. See `texenc::Transcoder::expand_rgba8`.
     //
     // Asked BEFORE the passthrough because the two are disjoint: the passthrough is for
     // block formats, this is for the formats that have no blocks at all, and the ordering
     // only decides which test runs first on a texture neither claims.
-    // >>> EVERY PATH BELOW OWNS `reuse` AND MUST RELEASE IT.
+    // EVERY PATH BELOW OWNS `reuse` AND MUST RELEASE IT.
     //
     // Only the GPU expansion can write into an existing texture. The caller does not know
     // which path a texture will take, so anything the expansion does not consume is
@@ -467,7 +467,7 @@ pub(super) fn upload_gxp_texture(
         note_texture_destroyed();
         t.destroy();
     }
-    // >>> THE PASSTHROUGH: the guest's own blocks, straight to the GPU, no decode.
+    // THE PASSTHROUGH: the guest's own blocks, straight to the GPU, no decode.
     //
     // Everything that decides whether this is legal was decided where the bytes were laid
     // out (`vitars_core::software_rasterizer::compressed_source`) - block geometry, identity channel
@@ -475,7 +475,7 @@ pub(super) fn upload_gxp_texture(
     // and one report: the counters have to say which path a texture took, or a working set
     // that fails to shrink is indistinguishable from a passthrough that never fired.
     if let Some(c) = compressed_upload(bc, t) {
-        // >>> THE BLOCKS THAT DO NOT EXIST YET ARE MADE HERE, ON THE GPU.
+        // THE BLOCKS THAT DO NOT EXIST YET ARE MADE HERE, ON THE GPU.
         //
         // A `CompressedData::Gpu` upload carries the guest's own bytes and a description of
         // how to read them, and nothing has been decoded or encoded on the CPU at all. The
@@ -543,7 +543,7 @@ pub(super) fn upload_gxp_texture(
         v.resize(need, 0);
         std::borrow::Cow::Owned(v)
     };
-    // >>> THE HALF SEAM UPLOADS LEVEL 0 ONLY, deliberately, and it is not the "level-0-only
+    // THE HALF SEAM UPLOADS LEVEL 0 ONLY, deliberately, and it is not the "level-0-only
     // reads as white speckle" mistake. That one was about IMAGES, which are minified and
     // need a filtered chain. A texture on this seam is a DATA lookup fetched at an explicit
     // LOD 0 by a vertex program - the case that has no derivatives and never minifies - so a

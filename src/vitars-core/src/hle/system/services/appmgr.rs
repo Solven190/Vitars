@@ -159,7 +159,7 @@ pub(in crate::vita) fn appmgr_load_exec(ctx: &mut GuestCtx, st: &mut VitaState) 
     } else {
         ctx.read_cstr(path_ptr, 256)
     };
-    // >>> AN EXECUTABLE OF THIS SAME APP IS A PROCESS REPLACEMENT THIS ENGINE CAN PERFORM.
+    // AN EXECUTABLE OF THIS SAME APP IS A PROCESS REPLACEMENT THIS ENGINE CAN PERFORM.
     // The run halts with the request recorded; the host that owns the process mounts the app
     // again with that executable as its main one (a launcher eboot whose only job is this call
     // - a 2011 adventure title's - boots its real executable that way). Anything outside

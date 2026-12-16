@@ -319,7 +319,7 @@ impl Session {
         }
     }
 
-    /// >>> A FRAME COSTS THE WALL TIME OF THE GAME TIME IT ADVANCED - two display periods on a
+    /// A FRAME COSTS THE WALL TIME OF THE GAME TIME IT ADVANCED - two display periods on a
     /// 30 fps title, not one.
     ///
     /// This charged a flat 1/60 s per frame, which paced one guest FLIP per display period: a

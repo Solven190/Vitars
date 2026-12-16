@@ -190,7 +190,7 @@ pub(super) fn emit_instr(
         return finish_predicated(body, instr, &stmt, index);
     }
     let dest = instr.dest.as_ref().ok_or_else(unmapped)?;
-    // >>> A DERIVATIVE MAY NOT SIT INSIDE A PREDICATE'S `if`, AND ON HARDWARE IT DOES NOT.
+    // A DERIVATIVE MAY NOT SIT INSIDE A PREDICATE'S `if`, AND ON HARDWARE IT DOES NOT.
     //
     // `dpdx`/`dpdy` difference a value across the rasteriser's 2x2 QUAD, so they need every
     // lane of the quad to have executed them - which is why WGSL requires them in UNIFORM
@@ -221,7 +221,7 @@ pub(super) fn emit_instr(
     {
         let func = if matches!(instr.op, Op::Dsx) { "dpdx" } else { "dpdy" };
         let s1 = instr.srcs.first().ok_or_else(unmapped)?;
-        // >>> WHERE THE CALL GOES, and there are two places because there are two facts.
+        // WHERE THE CALL GOES, and there are two places because there are two facts.
         //
         // Nothing has rewritten the source since the region began: the call is HOISTED above
         // the region, where control flow is uniform and the register still holds the same
@@ -270,7 +270,7 @@ pub(super) fn emit_instr(
     } else {
         None
     };
-    // >>> AN IMPLICIT-LOD SAMPLE IS A DERIVATIVE TOO, AND GETS THE SAME TREATMENT.
+    // AN IMPLICIT-LOD SAMPLE IS A DERIVATIVE TOO, AND GETS THE SAME TREATMENT.
     //
     // `textureSample` and `textureSampleBias` take the level of detail from the quad's
     // derivatives of the coordinate, so WGSL holds them to uniform control flow exactly as it
@@ -467,7 +467,7 @@ pub(super) fn block(stmts: &str, staged: bool) -> String {
     format!("  {{\n{stmts}  }}\n")
 }
 
-/// >>> AN INSTRUCTION THAT WRITES BOTH HALVES OF A 16-BIT REGISTER WRITES IT ONCE.
+/// AN INSTRUCTION THAT WRITES BOTH HALVES OF A 16-BIT REGISTER WRITES IT ONCE.
 ///
 /// A half-register store has to be a read-modify-write, because the other half is a different
 /// value the shader reads back separately. Emitted per channel, the commonest instruction in a
@@ -479,7 +479,7 @@ pub(super) fn block(stmts: &str, staged: bool) -> String {
 /// writes beside the high half [`HALF_HI_FN`] writes - the two narrowings are independent and
 /// the helpers are defined in terms of the same one.
 ///
-/// >>> IT FOLDS ONLY TWO ADJACENT LINES, AND THAT IS WHAT MAKES IT SAFE.
+/// IT FOLDS ONLY TWO ADJACENT LINES, AND THAT IS WHAT MAKES IT SAFE.
 ///
 /// Pairing the two halves anywhere in the instruction - which is the tempting version, since
 /// the stores are right there in [`Dest`] - moves a store past whatever sits between them, and
@@ -787,18 +787,18 @@ pub(super) fn emit_pack_to_int(
             (false, false) => format!("u32(clamp(trunc({f}), 0.0, 4294967000.0))"),
         };
         let e = if lane_mask == u32::MAX { conv } else { format!("({conv} & {lane_mask:#x}u)") };
-        // >>> A 16-BIT RESULT IS HALF A REGISTER, NOT A WHOLE ONE. Two lanes share one
+        // A 16-BIT RESULT IS HALF A REGISTER, NOT A WHOLE ONE. Two lanes share one
         // register, exactly as an F16 pair does, and the group-0x15 IMAD32s that read these
         // values back address them by (register, half) through their own `src0_high` bit. A
         // whole-register store put a skinned mesh's four blend indices in four registers where
         // its four bone fetches look in two, so half the fetches read a register nothing had
         // written and the other half were taken twice.
-        // >>> AND AN 8-BIT RESULT IS A QUARTER OF ONE, for the same reason and by the same
+        // AND AN 8-BIT RESULT IS A QUARTER OF ONE, for the same reason and by the same
         // rule: the four channels of an 8-bit VPCK are the four BYTES of the operand's own
         // register, which is how `emit_pack_from_int` reads one back. A whole-register store
         // here would put channel 1 in register `index + 1`, where its reader looks in byte 1
         // of `index`.
-        // >>> THE PLACEMENT RULE IS `Instr::dest_raw_packed_bits`, NOT A SECOND `match` HERE.
+        // THE PLACEMENT RULE IS `Instr::dest_raw_packed_bits`, NOT A SECOND `match` HERE.
         // The reference interpreter's generic store path reads the same function, because it
         // had no rule at all and placed a 16-bit result one whole register per channel - the
         // defect this comment describes, on the oracle's side, found by the GPU differential
@@ -984,7 +984,7 @@ pub(super) fn emit_load_index(
         return Some(());
     }
     let reg = dest.index.min(1) as u32;
-    // >>> THE INDEX REGISTER COUNTS PAIRS OF REGISTERS, NOT REGISTERS.
+    // THE INDEX REGISTER COUNTS PAIRS OF REGISTERS, NOT REGISTERS.
     //
     // `idx = (src + addend) * 2`. Read as single registers, one title's particle-streak
     // program indexes its corner table at `src*2 + 21 + 14` = SA 35..45 - which is the TAIL of
@@ -1119,8 +1119,8 @@ pub(super) fn emit_mem_load(
     // decoder puts them in `srcs` after the pointer; they hold an integer BYTE displacement
     // the guest's own integer pipeline computed (`index * stride + base`), so they are read
     // raw, exactly as the pointer is, with no float view.
-    // >>> A REGISTER OFFSET IS 16 BITS WIDE. This is the whole of one title's particle
-    // >>> corruption, and the population it is decided against is ONE program shape.
+    // A REGISTER OFFSET IS 16 BITS WIDE. This is the whole of one title's particle
+    // corruption, and the population it is decided against is ONE program shape.
     //
     // THE FINDING. A SubUV particle program computes `pa[8] = int16(SubUVIndices.x) * 16 +
     // sa[88]` and loads `mem[sa[38] + pa[8]]`, where `sa[88]` is a CONTAINER LITERAL holding
@@ -1131,13 +1131,13 @@ pub(super) fn emit_mem_load(
     // exactly `0x10000`, and the particle quads it feeds painted the saturated masses and the
     // screen-length streaks that stood as this title's open picture defect for sessions.
     //
-    // >>> THE GUEST'S OWN MEMORY SETTLES IT, and it was asked rather than reasoned about.
+    // THE GUEST'S OWN MEMORY SETTLES IT, and it was asked rather than reasoned about.
     // `VITARS_GXP_MEM_PEEK=10000` prints the words at a window's base and at base+0x10000:
     // at the BASE they are `SubUVExtents` exactly (0.2930, 0.6680, 0.3047, 0.8789 - UV extents
     // in 0..1); at +0x10000 every word is ZERO, on every particle program in the title. The
     // data is where this renderer puts the window, so the addend cannot be a byte displacement.
     //
-    // >>> AND THE OPERAND IS NOT SHARED WITH ANYTHING ELSE. `mem_load_register_offsets_and_
+    // AND THE OPERAND IS NOT SHARED WITH ANYTHING ELSE. `mem_load_register_offsets_and_
     // what_computes_them` (tests/corpus.rs) enumerates every 0xE8 load carrying a register
     // offset across every captured corpus: **there is exactly ONE**, this one. The golf title's
     // programs - the ones that do 32-bit address arithmetic in an IMAD32 - put the whole
@@ -1531,7 +1531,7 @@ pub(super) fn emit_test_mask(
         TestCmp::Gt => ">",
         TestCmp::Ge => ">=",
     };
-    // >>> THE UNSIGNED 16-BIT INTEGER FORM: ONE CHANNEL, A RAW LANE, `0xFFFF` OR `0x0000`.
+    // THE UNSIGNED 16-BIT INTEGER FORM: ONE CHANNEL, A RAW LANE, `0xFFFF` OR `0x0000`.
     //
     // The comparison is done on the low 16 bits of each raw lane, which is what makes the
     // width load-bearing: two lanes differing only above bit 15 are EQUAL to the device and
@@ -1836,7 +1836,7 @@ pub(super) fn emit_int_mad(
         }
         Some(format!("{}[{}]", bank_prefix(o.bank)?, o.index as u32))
     };
-    // >>> src0 IS ONE HALF OF A PACKED PAIR - see `Op::IntMad`. `src0_high` picks which, and
+    // src0 IS ONE HALF OF A PACKED PAIR - see `Op::IntMad`. `src0_high` picks which, and
     // the half is widened to 32 bits before the multiply. The widening follows the
     // instruction's own `signed` flag; every value any corpus program puts through here is a
     // small non-negative array index, so the two widenings agree on all of them and this
@@ -1854,7 +1854,7 @@ pub(super) fn emit_int_mad(
     // `src1_high` selects a 16-bit half of src1 the same way, and for the same reason: the
     // packed pair the multiplier reads a half of is wherever the compiler put it.
     //
-    // >>> A CLEAR BIT IS THE LOW HALF, NOT THE WHOLE REGISTER. This is a 16x16 multiply, and
+    // A CLEAR BIT IS THE LOW HALF, NOT THE WHOLE REGISTER. This is a 16x16 multiply, and
     // the two readings differ only where src1's high half is non-zero - which is exactly a
     // PACKED PAIR, the case the select bit exists for. MEASURED (a baseball title, the pitcher's shadow
     // skinning, pairs 82529743a5ff9842 / 6faa30c99e818ce2, 2026-09-25): two bone indices packed
@@ -1939,7 +1939,7 @@ pub(super) fn emit_int_mad_step(
     signed: bool,
     high_half: bool,
 ) -> Option<()> {
-    // >>> `signed` IS DECODED AND DELIBERATELY UNUSED HERE.
+    // `signed` IS DECODED AND DELIBERATELY UNUSED HERE.
     //
     // The expression below is exactly `src0 * src1 + src2` modulo 2^32 - the `<< 16u` discards
     // what the high product carries above bit 15 - and two's-complement multiplication agrees on
@@ -1971,7 +1971,7 @@ pub(super) fn emit_int_mad_step(
     let a = raw(instr.srcs.first()?)?;
     let b = raw(instr.srcs.get(1)?)?;
     let c = raw(instr.srcs.get(2)?)?;
-    // >>> THE 16-BIT MULTIPLIER INPUT IS `src1`. `src0` is read whole. See
+    // THE 16-BIT MULTIPLIER INPUT IS `src1`. `src0` is read whole. See
     // `decode_grp_imad32_step` for the evidence; `VITARS_GXP_IMA32_STEP_SRC0=1` is the old
     // reading, emitted exactly as it was.
     let expr = match (crate::link::ima32_step_halves_src1(), high_half) {

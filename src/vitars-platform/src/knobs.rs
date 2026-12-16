@@ -436,7 +436,7 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_GXP_PRECOMPILE_CROSS",
     // `0` = a one-register prefetch is always one full-precision component (the old reading).
     "VITARS_GXP_PREFETCH_U8",
-    // >>> THE SHADER PROBES. The instruments that say WHICH term of a lit material is the
+    // THE SHADER PROBES. The instruments that say WHICH term of a lit material is the
     // zero, and they were desktop-only: read through `std::env::var`, which the browser does
     // not have. That is backwards - the pictures under investigation are browser pictures.
     // Forwarded to the emitter's own arm table by `set_override`; see `link::set_arm`.
@@ -995,7 +995,7 @@ pub fn var_os(name: &str) -> Option<String> {
 pub const STATUS_TARGET_DIRECTIVE: &str = "vitars::status=info";
 
 pub fn log_filter() -> String {
-    // >>> A RUN NOBODY CONFIGURED PRINTS NOTHING UNLESS SOMETHING IS WRONG.
+    // A RUN NOBODY CONFIGURED PRINTS NOTHING UNLESS SOMETHING IS WRONG.
     //
     // The status channel used to be appended to EVERY filter, the default included, so a
     // clean run of a working title wrote a dozen `INFO vitars::status` lines (the image
@@ -1079,7 +1079,7 @@ pub fn set_override(name: &str, value: &str) {
     vitars_shader::link::set_arm(name, value);
 }
 
-/// >>> WHICH SHADER EMISSION ARMS THIS RUN IS ON, for a diagnostic to name itself with.
+/// WHICH SHADER EMISSION ARMS THIS RUN IS ON, for a diagnostic to name itself with.
 ///
 /// Same bridge as [`set_override`] and for the same reason: the emitter's arm table lives in a
 /// crate that depends on nothing, so the only way a diagnostic can report the arm it is
@@ -1088,8 +1088,8 @@ pub fn shader_arms_line() -> String {
     vitars_shader::link::arms_line()
 }
 
-/// >>> HOW MUCH MEMORY THE MACHINE THIS IS RUNNING ON ACTUALLY HAS, AND WHAT THE CACHES DO
-/// >>> ABOUT IT.
+/// HOW MUCH MEMORY THE MACHINE THIS IS RUNNING ON ACTUALLY HAS, AND WHAT THE CACHES DO
+/// ABOUT IT.
 ///
 /// # The problem this exists for, in the user's own words
 /// "My whole phone feels sluggish", "my phone angry as a whole" - said across three separate
@@ -1177,7 +1177,7 @@ mod tests {
         assert_eq!(sorted, OVERRIDABLE);
     }
 
-    /// >>> THE OVERRIDE TABLE IS PROCESS-GLOBAL AND `cargo test` IS PARALLEL.
+    /// THE OVERRIDE TABLE IS PROCESS-GLOBAL AND `cargo test` IS PARALLEL.
     ///
     /// Two tests below set the SAME knob and then read it back, and nothing stopped one of them
     /// running between the other's write and its assertion. It failed exactly that way in a

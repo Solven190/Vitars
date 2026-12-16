@@ -96,7 +96,7 @@ pub fn indexed_register(o: &Operand) -> usize {
 /// operand: 2 when its field is a six-bit, double-register-scaled number, 1 for a seven-bit
 /// direct one. The element read is `bank[idx * scale + offset]`.
 ///
-/// >>> THE PAIR SCALE BELONGS TO THE READING OPERAND'S FIELD, NOT TO THE INDEX LOAD.
+/// THE PAIR SCALE BELONGS TO THE READING OPERAND'S FIELD, NOT TO THE INDEX LOAD.
 ///
 /// A six-bit operand field names REGISTER PAIRS - its number is doubled to a register - and
 /// the indirect address it forms is in the same units: `2 * (idx + field_offset)`. A seven-bit
@@ -423,7 +423,7 @@ pub enum Op {
     ///
     /// `bits` is the SOURCE width, 16 or 8.
     ///
-    /// >>> THE 8-BIT WIDTH IS THE SAME RULE, NOT A SECOND ONE. A component selector always
+    /// THE 8-BIT WIDTH IS THE SAME RULE, NOT A SECOND ONE. A component selector always
     /// names the c-th element of the source's stream starting at the operand's own register,
     /// and the only thing the width changes is how many of them a register holds: four 16-bit
     /// halves span TWO registers (`index + (sel >> 1)`, half `sel & 1`), four 8-bit BYTES fit
@@ -535,7 +535,7 @@ pub enum Op {
     /// [`Op::PackFromInt`]'s 8-bit source reads one and written as [`Op::PackToInt`]'s 8-bit
     /// destination writes one.
     ///
-    /// >>> `dest_bits` MAY DIFFER, and then it is an integer WIDTH CAST: a U8 source into a
+    /// `dest_bits` MAY DIFFER, and then it is an integer WIDTH CAST: a U8 source into a
     /// U16 destination is the byte's VALUE in the 16-bit element (zero-extended; `signed`
     /// sign-extends an S8), and a narrowing one keeps the low bits - the same plain numeric
     /// cast `scale` clear means for every other VPCK pairing. MEASURED need: a retail title's
@@ -894,8 +894,8 @@ pub struct Instr {
     pub blocked: Option<&'static str>,
 }
 
-/// >>> WHERE CHANNEL `c` OF A PACKED-ELEMENT DESTINATION LANDS: the register offset from the
-/// >>> destination's base register, and the bit shift within that register.
+/// WHERE CHANNEL `c` OF A PACKED-ELEMENT DESTINATION LANDS: the register offset from the
+/// destination's base register, and the bit shift within that register.
 ///
 /// `bits` is the element width - 16 for a half pair, 8 for four bytes - and the rule is the
 /// obvious one: `32 / bits` elements per register, channels in order, low element first.

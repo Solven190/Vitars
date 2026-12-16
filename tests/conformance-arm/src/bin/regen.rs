@@ -128,7 +128,7 @@ fn regen_one(path: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-// --- generated `[out]` block (serialized with serde+toml) ---
+// generated `[out]` block (serialized with serde+toml)
 
 #[derive(Serialize)]
 struct OutDoc {
@@ -204,7 +204,7 @@ fn out_from_dump(dump: &[u8], seeds: &BTreeMap<u8, u32>) -> Result<GenOut, Strin
     })
 }
 
-// --- assembly harnesses ---
+// assembly harnesses
 
 fn header(mode: &str) -> String {
     let m = if mode == "thumb" { ".thumb" } else { ".arm" };
@@ -284,7 +284,7 @@ fn harness_output(asm: &str, mode: &str, seeds: &BTreeMap<u8, u32>) -> String {
     )
 }
 
-// --- toolchain (native; tools resolved from PATH) ---
+// toolchain (native; tools resolved from PATH)
 
 fn tool(env: &str, default: &str) -> String {
     std::env::var(env).unwrap_or_else(|_| default.to_string())

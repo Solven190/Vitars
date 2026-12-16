@@ -133,7 +133,7 @@ impl XmlState {
     }
 }
 
-// --- the parser ------------------------------------------------------------------
+// the parser
 //
 // A small, dependency-free XML reader: it exists to answer the DOM queries below, and the
 // runtime compiles to wasm, so pulling in a general XML crate for it would cost far more
@@ -416,7 +416,7 @@ fn parse_attrs(s: &str) -> Vec<(String, String)> {
     out
 }
 
-// --- the guest-facing entry points -------------------------------------------------
+// the guest-facing entry points
 
 /// Copy `s` into guest memory (NUL-terminated, so a title that treats the pointer as a C
 /// string also works) and return `(addr, len)`. Interned: the same content is allocated

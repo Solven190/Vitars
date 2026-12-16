@@ -2,7 +2,7 @@ target/
 target-*/
 *.log
 
-# >>> THE DEBRIS OF AN INVESTIGATION DOES NOT LIVE IN THE SOURCE TREE.
+# THE DEBRIS OF AN INVESTIGATION DOES NOT LIVE IN THE SOURCE TREE.
 #
 # A one-off probe script and the files it leaves behind belong in the scratch working area,
 # where they are thrown away with the question that prompted them. `*.log` already caught some

@@ -128,7 +128,7 @@ pub(super) fn swz_str(s: &str) -> [u8; 4] {
 /// indexed by (swz_alt << 2 | op_swz). `which` is 1/2/3 for op1/op2/op3 (each has its own
 /// table).
 ///
-/// >>> ONE TABLE FOR BOTH WIDTHS. The henkaku f32 tables are TWO lanes wide, and every one of
+/// ONE TABLE FOR BOTH WIDTHS. The henkaku f32 tables are TWO lanes wide, and every one of
 /// their 24 entries is exactly the first two lanes of the f16 entry at the same index. But a
 /// 32-bit mad can write a THIRD lane (`mask_table_mad`), and the two-lane tables say nothing
 /// about what it reads - padding it with `x` made lane 2 read lane 0's selector. The f16
@@ -199,13 +199,13 @@ pub(crate) fn mask_table_mad_for(half: bool, m16: u32, m32: u32, en: u32) -> [bo
 /// Every documented row is reproduced EXACTLY by this function; the only behaviour that changes
 /// is the combination the tables do not cover.
 ///
-/// >>> AND THAT COMBINATION IS REAL AND ITS OLD READING WAS IMPOSSIBLE. `instructions_whose_
-/// >>> write_mask_is_empty` censuses every corpus on disk: the ONLY instruction anywhere that
-/// >>> decodes to an empty destination mask is exactly `df=0 m16=1 m32=0 en=0` - 45 in a baseball title, 5 in
-/// >>> a racer, 1 in a fighting title, 0 in seven other titles - and a shipped compiler does not emit an
-/// >>> instruction that writes nothing. Under the bitmask it writes lane 2, which is the third
-/// >>> component of a vec3, and that is what those instructions are: the tail of a skinning
-/// >>> accumulate whose first two lanes are the MAD before it.
+/// AND THAT COMBINATION IS REAL AND ITS OLD READING WAS IMPOSSIBLE. `instructions_whose_
+/// write_mask_is_empty` censuses every corpus on disk: the ONLY instruction anywhere that
+/// decodes to an empty destination mask is exactly `df=0 m16=1 m32=0 en=0` - 45 in a baseball title, 5 in
+/// a racer, 1 in a fighting title, 0 in seven other titles - and a shipped compiler does not emit an
+/// instruction that writes nothing. Under the bitmask it writes lane 2, which is the third
+/// component of a vec3, and that is what those instructions are: the tail of a skinning
+/// accumulate whose first two lanes are the MAD before it.
 ///
 /// MEASURED: with lane 2 lost, one title's characters render as a FAN OF STREAKS - the z of
 /// every blended position reads the previous bone's stale accumulator. Offline skinning from the
@@ -216,7 +216,7 @@ pub(super) fn mask_table_mad(half: bool, swz_mask16: u32, swz_mask32: u32, swz_e
     if half {
         // A lane is a REGISTER, and a register holds two f16 channels.
         //
-        // >>> EITHER MASK BIT ENABLES THE SECOND REGISTER. Measured over a 108-program corpus:
+        // EITHER MASK BIT ENABLES THE SECOND REGISTER. Measured over a 108-program corpus:
         // f16 mads into a primary-attribute register that write four channels set `swz_mask16`
         // (20 of 20), while the eight into an INTERNAL register that set `swz_mask32` alone are
         // all normal-map unpacks (`n = tex.wyzw * 2 - 1`) whose very next instructions read
@@ -1032,7 +1032,7 @@ pub(super) const MAD18_SWZ_VEC3: [[u8; 4]; 32] = [
     [7, 7, 7, 7],
 ];
 
-/// >>> `h` IN THE EXTENDED SWIZZLE TABLES IS THE HALF CONSTANT, 0.5 (selector 7).
+/// `h` IN THE EXTENDED SWIZZLE TABLES IS THE HALF CONSTANT, 0.5 (selector 7).
 ///
 /// The extended half of [`MAD18_SWZ_VEC3`] / [`MAD18_SWZ_VEC4`] carries the constant patterns
 /// `000x`, `111x`, `hhhx`, `222x` at consecutive indices, and the rows past them are the
@@ -1049,11 +1049,11 @@ pub(super) const MAD18_SWZ_VEC3: [[u8; 4]; 32] = [
 /// rather than a constant, the operand's register number would matter and it does not: the
 /// swizzle names no lane of it at all.
 ///
-/// >>> AND THE CHANGE IS STRICTLY ADDITIVE, which is why it can ship on this reasoning.
-/// > > > The row previously produced a sentinel that made the instruction BLOCK, so every
-/// > > > program reaching it was refused outright. No program that recompiled before
-/// > > > recompiles differently now - there is nothing for this to regress, only draws that
-/// > > > were dropped and are not.
+/// AND THE CHANGE IS STRICTLY ADDITIVE, which is why it can ship on this reasoning.
+/// The row previously produced a sentinel that made the instruction BLOCK, so every
+/// program reaching it was refused outright. No program that recompiled before
+/// recompiles differently now - there is nothing for this to regress, only draws that
+/// were dropped and are not.
 #[allow(dead_code)]
 pub(super) const SWZ_HALF_READING: () = ();
 
@@ -1155,7 +1155,7 @@ pub(super) fn decode_grp_18_mad(word: u64, hi: u32, lo: u32) -> Instr {
     // double-register scaled, so that path would report constant 1 as register 2 - a wrong
     // operand that decodes cleanly and reads like an ordinary register.
     //
-    // >>> AND THE TWO INDEXED ROWS RESOLVE THROUGH [`ext_source_r6`], AS THE SIBLING DOT'S DO.
+    // AND THE TWO INDEXED ROWS RESOLVE THROUGH [`ext_source_r6`], AS THE SIBLING DOT'S DO.
     // The field is the same six-bit R6 number in both forms, so the indexed number is the
     // doubled one (see `ext_source_r6`); SPECIAL and IMMEDIATE pass through untouched exactly as
     // before. MEASURED on one title's cascaded-shadow fragment program: `i0 = (8c + 2) * 2`
@@ -1306,7 +1306,7 @@ pub(super) fn decode_grp_30_parts(word: u64, _hi: u32, _lo: u32) -> Vec<Instr> {
     let src1_ext = bits(word, 49, 49) != 0;
     let (b1, i1) = if src1_ext {
         match ext_source(op1_sel, bits(word, 13, 7), true) {
-            // >>> ONLY THE SPECIAL ROW, because only it has a settled reading HERE.
+            // ONLY THE SPECIAL ROW, because only it has a settled reading HERE.
             //
             // This group is SCALAR: it selects one source component with `src_comp` and
             // broadcasts it. An INDEXED row spends the operand's low bits on the indexed bank
@@ -1422,8 +1422,8 @@ pub(super) fn decode_grp_38(word: u64, _hi: u32, _lo: u32) -> Instr {
     if matches!(ext_predicate(predicate_raw), Predicate::Raw(_)) {
         blocked = blocked.or(Some("PN (per-instance) predicate depends on repeat state - not modeled"));
     }
-    // >>> VMOVCU8 (move_type 2) IS A BYTE-WISE CONDITIONAL MOVE, AND THAT IS WHAT THE 4-BIT
-    // >>> WRITE MASK MEANS ON IT.
+    // VMOVCU8 (move_type 2) IS A BYTE-WISE CONDITIONAL MOVE, AND THAT IS WHAT THE 4-BIT
+    // WRITE MASK MEANS ON IT.
     //
     // It was refused because "its test reads the source as UINT8 which the scalar-float
     // register model cannot represent". The model does not have to: on this form NOTHING is
@@ -1492,7 +1492,7 @@ pub(super) fn decode_grp_38(word: u64, _hi: u32, _lo: u32) -> Instr {
     // facts (the CNST6 table, exactly as the group 0x00 constant operand is handled); the RIO6/
     // IMM6 addressing modes are not modeled and stay blocked.
     //
-    // >>> AND THE OTHER THREE ROWS ARE THE SAME THREE ROWS EVERY OTHER GROUP READS. This used
+    // AND THE OTHER THREE ROWS ARE THE SAME THREE ROWS EVERY OTHER GROUP READS. This used
     // to decode the constant row by hand and refuse the rest, which was a statement about this
     // DECODER rather than about the encoding: [`ext_source_r6`] already resolves the extension
     // row of a SIX-BIT R6 field - the field this group has - and the pack group reads its own

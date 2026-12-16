@@ -41,7 +41,7 @@ impl GxmRenderer {
     /// A pair that fails to link is skipped in silence: the draw path reports a fallback
     /// with the reason, once, at the site that knows which draw wanted it, and reporting the
     /// same failure from here would fire for pairs the title never draws.
-    /// >>> TRANSLATE THE PAIRS THE TITLE NAMED, AHEAD OF THE DRAWS THAT WILL USE THEM.
+    /// TRANSLATE THE PAIRS THE TITLE NAMED, AHEAD OF THE DRAWS THAT WILL USE THEM.
     ///
     /// Each pair the shader patcher named (`sceGxmShaderPatcherCreateFragmentProgram`, with
     /// the layout its vertex program was created with) is linked into the translation memo
@@ -117,8 +117,8 @@ impl GxmRenderer {
         scene.target.map(|t| (t.data_addr, t.width, t.height, t.format))
     }
 
-    /// >>> START, WITH `createRenderPipelineAsync`, EVERY PIPELINE THESE SCENES WILL NEED
-    /// >>> AND DO NOT HAVE - before the frame is encoded. See `async_pipelines`.
+    /// START, WITH `createRenderPipelineAsync`, EVERY PIPELINE THESE SCENES WILL NEED
+    /// AND DO NOT HAVE - before the frame is encoded. See `async_pipelines`.
     ///
     /// A synchronous create compiles on the calling thread and stalls the frame being
     /// encoded. The encode cannot wait for a future halfway through (abandoning a
@@ -263,8 +263,8 @@ impl GxmRenderer {
         vitars_platform::knobs::var("VITARS_GXP_KEYCOLOR").is_ok()
     }
 
-    /// >>> TRANSLATE AND COMPILE THE PAIRS THE PATCHER NAMED, ON BACKGROUND THREADS,
-    /// >>> WHILE THE TITLE IS STILL LOADING - so the frame that first draws them finds both.
+    /// TRANSLATE AND COMPILE THE PAIRS THE PATCHER NAMED, ON BACKGROUND THREADS,
+    /// WHILE THE TITLE IS STILL LOADING - so the frame that first draws them finds both.
     ///
     /// [`Self::prebuild_pipelines`] spreads a frame's new pairs over threads, but the shader
     /// MODULE half does not parallelise much (MEASURED: 127-177 ms of module work in a
@@ -306,7 +306,7 @@ impl GxmRenderer {
             return;
         }
         let (zfix, yflip, solid) = (self.gxp.zfix, self.gxp.yflip, self.gxp.solid);
-        // >>> THE FORM THE TITLE'S DRAWS ACTUALLY TAKE. A draw carries the vertex program its
+        // THE FORM THE TITLE'S DRAWS ACTUALLY TAKE. A draw carries the vertex program its
         // fragment was patched against on some titles and not on others (MEASURED: a
         // fighting title's every draw linked UNPATCHED, so modules built for the patched
         // form - the translation-only precompile's assumption - matched none of them). The
@@ -370,8 +370,8 @@ impl GxmRenderer {
         (fmt, 1, alpha_single_color_format(t.format))
     }
 
-    /// >>> BUILD EVERY PIPELINE THESE SCENES WILL NEED AND DO NOT HAVE, ON SEVERAL
-    /// >>> THREADS, BEFORE THE ENCODE - the threaded form of [`Self::warm_pipelines`].
+    /// BUILD EVERY PIPELINE THESE SCENES WILL NEED AND DO NOT HAVE, ON SEVERAL
+    /// THREADS, BEFORE THE ENCODE - the threaded form of [`Self::warm_pipelines`].
     ///
     /// A native device has no asynchronous create, so a frame that introduces a dozen pairs
     /// built them one after another inside the encode, on the one thread the guest's next

@@ -107,7 +107,7 @@ fn a_real_stream_decodes_to_what_the_reference_decoder_produces() {
     assert!(frames > 100, "the stream should hold more than a moment of audio");
     assert!(!got.is_empty(), "the decoder produced no PCM at all from {frames} frames");
 
-    // >>> THE ALIGNMENT, SEARCHED AND REPORTED. Whole frames only: a decoder either emits
+    // THE ALIGNMENT, SEARCHED AND REPORTED. Whole frames only: a decoder either emits
     // the start-up delay or it does not, and anything other than a multiple of 1024 samples
     // per channel would be a bug in one of them rather than a convention.
     let step = 1024 * channels as usize;

@@ -49,7 +49,7 @@ pub(super) fn push_sa(udata: &mut Vec<u8>, lanes: u32, guest: &[u8], align: u64)
     if lanes == 0 {
         return 0;
     }
-    // >>> ALIGNED IN ONE `resize`, NOT ONE BYTE AT A TIME.
+    // ALIGNED IN ONE `resize`, NOT ONE BYTE AT A TIME.
     //
     // `ubo_align` is the adapter's minimum uniform-buffer dynamic offset alignment - 256
     // bytes on every desktop and mobile adapter this runs on - so the byte-at-a-time loop
@@ -102,7 +102,7 @@ pub(super) fn push_mem_windows_memo(
         split_add(&PREP.uni_mem_hits, 1);
         return *off;
     }
-    // >>> CHARGED HERE, ON THE MISS, AND THAT IS THE WHOLE POINT OF THE COUNTER.
+    // CHARGED HERE, ON THE MISS, AND THAT IS THE WHOLE POINT OF THE COUNTER.
     //
     // It used to be charged at the CALL SITE, which charges the memo's HITS too - and 918 of
     // this title's 1,305 pushes a frame are hits, so the arena's byte line credited the
@@ -112,7 +112,7 @@ pub(super) fn push_mem_windows_memo(
     let off = push_mem_windows(udata, bind_bytes, spec, windows, align);
     split_add(&PREP.arena_bytes, bind_bytes as u64);
     split_add(&PREP.arena_bytes_memwin, bind_bytes as u64);
-    // >>> AND WHETHER THIS FRAME HAS ALREADY UPLOADED THESE EXACT BYTES IN ANOTHER PASS.
+    // AND WHETHER THIS FRAME HAS ALREADY UPLOADED THESE EXACT BYTES IN ANOTHER PASS.
     // Not a memo and not a saving - a measurement of one. See `GxpLive::mem_push_frame`.
     if !frame_seen.insert(key) {
         split_add(&PREP.arena_bytes_memwin_repeat, bind_bytes as u64);
@@ -170,7 +170,7 @@ const PER_DRAW_BLOCK_GRANULE: usize = 64 << 10;
 /// first such draw is reported - a raw target this frame rendered over the range still fills it
 /// on the GPU (`fill_windows_from_raw_targets`), so the ranges returned are the merged spans.
 ///
-/// >>> AND THE BYTES THAT FILL OVERWRITES ARE NEITHER COPIED NOR UPLOADED. `raw_fill` is what the
+/// AND THE BYTES THAT FILL OVERWRITES ARE NEITHER COPIED NOR UPLOADED. `raw_fill` is what the
 /// pass's fill copies from (`GxpLive::raw_fill`); every span byte it covers
 /// (`vitars_platform::gpu::raw_window_fill_cover`, the fill's own plan) is left out of the copy here and
 /// appended to `holes` as an arena range the upload skips. MEASURED on a shooter's stairwell: a

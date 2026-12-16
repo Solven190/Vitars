@@ -365,12 +365,12 @@ pub(super) fn block_encode_rate() -> EncodeRate {
 /// expanded.
 pub(super) const INLINE_ENCODE_TEXEL_LIMIT: u64 = 4 << 20;
 
-/// >>> HOW MUCH OF ONE FRAME THE INLINE BLOCK ENCODE MAY SPEND, in milliseconds.
+/// HOW MUCH OF ONE FRAME THE INLINE BLOCK ENCODE MAY SPEND, in milliseconds.
 ///
 /// `VITARS_TEX_ENCODE_BUDGET_MS` (default 2.0; `0` removes the budget and restores the
 /// pre-2026-09-12 behaviour, which is the arm to A/B against).
 ///
-/// >>> WHY A BUDGET AND NOT A SIZE LIMIT. There is already a size limit
+/// WHY A BUDGET AND NOT A SIZE LIMIT. There is already a size limit
 /// ([`INLINE_ENCODE_TEXEL_LIMIT`]), and it cannot see the defect: no SINGLE texture here is
 /// oversized, but a screen transition hands the builder dozens of small ones at once and every
 /// one of them is encoded in the SAME frame. MEASURED on a fighting title in the desktop
@@ -545,7 +545,7 @@ pub(super) fn passthrough_source(t: &BoundTexture) -> Option<CompressedUpload> {
     // refusal - there is nothing to fix about it, and a line that fires for every PVRTC texture
     // in the title would bury the refusals that ARE actionable.
     let format = block_format_for(t.base_format)?;
-    // >>> A PASSTHROUGH THIS ADAPTER CANNOT TAKE IS NOT A PASSTHROUGH, IT IS A DEAD END.
+    // A PASSTHROUGH THIS ADAPTER CANNOT TAKE IS NOT A PASSTHROUGH, IT IS A DEAD END.
     //
     // The guest's `UBC1/2/3` are BC, and this returned a BC upload for them on EVERY adapter.
     // The uploader then discards it by family (`compressed_upload`) and decodes to RGBA8. That is
@@ -568,7 +568,7 @@ pub(super) fn passthrough_source(t: &BoundTexture) -> Option<CompressedUpload> {
     if !t.width.is_multiple_of(4) || !t.height.is_multiple_of(4) {
         return why("its size is not a multiple of the 4x4 block, which WebGPU requires");
     }
-    // >>> "NO CHAIN" AND "NO MIP FILTER" ARE DIFFERENT FACTS, AND ONLY ONE OF THEM BLOCKS THIS.
+    // "NO CHAIN" AND "NO MIP FILTER" ARE DIFFERENT FACTS, AND ONLY ONE OF THEM BLOCKS THIS.
     //
     // A texture the guest gave one level AND told the hardware not to filter between levels is
     // one the DEVICE samples from its base level alone. Handing over that single level is then
@@ -684,7 +684,7 @@ pub fn raw_source(t: &BoundTexture) -> Option<vitars_platform::gpu::GpuRawExpand
     let (w, h) = (t.width.max(1), t.height.max(1));
     let swizzled = swizzled_type(t.tex_type);
     let mut src_levels = Vec::new();
-    // >>> LEVEL 0 ONLY, BECAUSE THE CPU PATH THIS REPLACES USES LEVEL 0 ONLY.
+    // LEVEL 0 ONLY, BECAUSE THE CPU PATH THIS REPLACES USES LEVEL 0 ONLY.
     //
     // `build_mip_chain` box-filters the whole chain down from the decoded level 0 and never
     // looks at the guest's own levels; the GPU `halve` shader is that same filter, arithmetic
@@ -763,7 +763,7 @@ pub fn block_source(t: &BoundTexture) -> Option<vitars_platform::gpu::GpuRawExpa
     if t.faces != 1 {
         return None;
     }
-    // >>> NO CHANNEL SWIZZLE. `decode_bc` spends `src_format` on the BASE FORMAT, so it has
+    // NO CHANNEL SWIZZLE. `decode_bc` spends `src_format` on the BASE FORMAT, so it has
     // nowhere to carry a SWIZZLE4 selector and does not apply one; the CPU decoder does. A
     // swizzled texture must therefore keep the CPU path or it renders with its channels in the
     // wrong order. `gpu_transcode` refuses it for exactly this reason.
@@ -773,8 +773,8 @@ pub fn block_source(t: &BoundTexture) -> Option<vitars_platform::gpu::GpuRawExpa
     let (w, h) = (t.width.max(1), t.height.max(1));
     let swizzled = swizzled_type(t.tex_type);
     let mut src_levels = Vec::new();
-    // >>> LEVEL 0 ONLY, AND EVERY LEVEL BELOW IT GENERATED - because that is what the CPU path
-    // >>> this replaces does, and this change is about WHERE the decode runs, nothing else.
+    // LEVEL 0 ONLY, AND EVERY LEVEL BELOW IT GENERATED - because that is what the CPU path
+    // this replaces does, and this change is about WHERE the decode runs, nothing else.
     //
     // Taking the guest's OWN declared levels here instead would be a quiet change of mip
     // policy: `decode_texture_rgba8_counted` decodes level 0 and `build_mip_chain` box-filters
@@ -893,7 +893,7 @@ pub(super) fn transcoded_source(
     if !t.width.is_multiple_of(4) || !t.height.is_multiple_of(4) {
         return why("its size is not a multiple of the 4x4 block, which WebGPU requires");
     }
-    // >>> THE GPU BUILDS THE BLOCKS WHEN IT CAN, AND THEN NOTHING BELOW THIS RUNS.
+    // THE GPU BUILDS THE BLOCKS WHEN IT CAN, AND THEN NOTHING BELOW THIS RUNS.
     //
     // Everything after this point - the per-level decode, the box filter, the block encode - is
     // the work that MEASURED at `BUILD 21,182 ms` on one transition frame of the target device,
@@ -902,7 +902,7 @@ pub(super) fn transcoded_source(
     // takes this path costs one buffer write of the guest's own compressed bytes and nothing
     // else on the CPU.
     //
-    // >>> IT IS ASKED FIRST, AND THAT MOVES BOTH REFUSALS BELOW OUT OF ITS WAY.
+    // IT IS ASKED FIRST, AND THAT MOVES BOTH REFUSALS BELOW OUT OF ITS WAY.
     //
     // Both of them are statements about the CPU ENCODER - one says a BC texture is not worth
     // re-encoding because the CPU cost outweighs the megabytes, the other says a large texture
@@ -910,7 +910,7 @@ pub(super) fn transcoded_source(
     // them in front of this would have kept the two most expensive cases in the title - the big
     // atlases, and every BC texture on an adapter that cannot take BC - on the CPU path they
     // exist to describe. They still guard the CPU fallback, which is exactly what they are about.
-    // >>> EXCEPT A BC TEXTURE THAT FITS THE BUDGET, WHICH IS NOT RE-ENCODED ON THE GPU EITHER.
+    // EXCEPT A BC TEXTURE THAT FITS THE BUDGET, WHICH IS NOT RE-ENCODED ON THE GPU EITHER.
     //
     // The BC refusal further down was moved out of this path on the reading that it was only
     // about CPU cost. It was also about QUALITY - ETC2 is a second lossy step over the guest's
@@ -936,8 +936,8 @@ pub(super) fn transcoded_source(
         return Some(plan);
     }
 
-    // >>> NO COMPRESSED FORMAT IS RE-ENCODED UNLESS THE BUDGET IS ACTUALLY TIGHT, AND THAT
-    // >>> NOW INCLUDES PVRTC.
+    // NO COMPRESSED FORMAT IS RE-ENCODED UNLESS THE BUDGET IS ACTUALLY TIGHT, AND THAT
+    // NOW INCLUDES PVRTC.
     //
     // `UBC1/2/3` ARE BC1/2/3: they pass through untouched on any desktop, and on an ETC2-only
     // adapter re-encoding them ON THE CPU is the most expensive path there is (decode the blocks
@@ -948,8 +948,8 @@ pub(super) fn transcoded_source(
     // They already fit. Spending the scarcest resource on this machine to shrink something that
     // fits is the trade backwards, so it is made only while the budget is actually tight.
     //
-    // >>> PVRTC IS EXEMPT FROM THAT TEST, AND EXTENDING THE TEST TO IT WAS TRIED AND MEASURED
-    // >>> AND IS WRONG. DO NOT RE-PROPOSE IT.
+    // PVRTC IS EXEMPT FROM THAT TEST, AND EXTENDING THE TEST TO IT WAS TRIED AND MEASURED
+    // AND IS WRONG. DO NOT RE-PROPOSE IT.
     //
     // The argument for extending it looks airtight on paper, which is why it is written out
     // here rather than left to be re-derived. It runs: PVRTC's exemption rests on "its only
@@ -980,7 +980,7 @@ pub(super) fn transcoded_source(
              more than it needs the megabytes. It will be re-encoded if the budget tightens",
         );
     }
-    // >>> AN ENCODE TOO BIG FOR A FRAME IS NO LONGER REFUSED - IT IS RESUMED.
+    // AN ENCODE TOO BIG FOR A FRAME IS NO LONGER REFUSED - IT IS RESUMED.
     //
     // A screen transition binds a hundred textures at once and this encoder runs at about
     // 1 Mtexel/s on the device it exists for, so a 2048x2048 atlas encoded inline is seconds of
@@ -1025,7 +1025,7 @@ pub(super) fn transcoded_source(
         }
     });
 
-    // >>> AND ONLY WHILE THE FRAME STILL HAS ROOM FOR ONE. See `inline_encode_budget_ms`: the
+    // AND ONLY WHILE THE FRAME STILL HAS ROOM FOR ONE. See `inline_encode_budget_ms`: the
     // size limit above asks whether ONE texture is too big, and a screen transition's defect is
     // that THIRTY-SIX small ones are encoded in the same frame.
     //
@@ -1077,7 +1077,7 @@ pub(super) fn transcoded_source(
         // happens to be opaque cannot be BC1 while its neighbour is BC3. Any alpha anywhere means
         // the alpha-carrying format for all of it.
         //
-        // >>> AND ONE FORMAT FOR THE WHOLE TEXTURE'S LIFE, ACROSS TIERS.
+        // AND ONE FORMAT FOR THE WHOLE TEXTURE'S LIFE, ACROSS TIERS.
         //
         // The opacity test can only see the levels THIS tier decoded, and a preview tier decodes
         // only the small ones. A texture whose small levels happen to be opaque while its level 0
@@ -1117,7 +1117,7 @@ pub(super) fn transcoded_source(
     }
     let mut st = held.expect("built above when there was nothing held");
     st.idle_frames = 0;
-    // >>> THE BUDGET IS NOW CHECKED DURING THE ENCODE, WHICH IS THE WHOLE CHANGE.
+    // THE BUDGET IS NOW CHECKED DURING THE ENCODE, WHICH IS THE WHOLE CHANGE.
     //
     // It was checked only BEFORE one, so a frame could always run a single encode however long
     // that one took - and that single encode is exactly what survived in the 45.6 ms the budget
@@ -1218,7 +1218,7 @@ pub(super) fn gpu_transcode(t: &BoundTexture, force_format: Option<BlockFormat>)
     if (t.swizzle >> 12) & 0x7 != 0 {
         return None;
     }
-    // >>> ALPHA IS DECIDED FROM THE SOURCE BLOCKS' OWN FLAGS, NOT FROM DECODED TEXELS.
+    // ALPHA IS DECIDED FROM THE SOURCE BLOCKS' OWN FLAGS, NOT FROM DECODED TEXELS.
     //
     // Both source families state their alpha structurally. A PVRTC block declares whether each of
     // its two colours is opaque, and 4bpp punch-through is a property of its modulation mode - so
@@ -1241,7 +1241,7 @@ pub(super) fn gpu_transcode(t: &BoundTexture, force_format: Option<BlockFormat>)
         ),
         None => match t.base_format {
             0x85..=0x87 => {
-                // >>> A BC SOURCE IS RE-ENCODED ONLY WHILE THE BUDGET IS TIGHT, exactly as the
+                // A BC SOURCE IS RE-ENCODED ONLY WHILE THE BUDGET IS TIGHT, exactly as the
                 // CPU path decides it - and for a reason the CPU path's own cost argument
                 // happens to share but does not state: **decoding BC to RGBA8 is EXACT**. Those
                 // are the texels the hardware samples, so RGBA8 is the faithful upload and an
@@ -1372,13 +1372,13 @@ pub(super) fn report_transcoded(base_format: u32, to: BlockFormat) {
     if !g.get_or_insert_with(HashSet::new).insert(key) {
         return;
     }
-    // >>> "HAS NO WebGPU FORMAT" WAS WRONG FOR HALF THE FORMATS THAT REACH HERE.
+    // "HAS NO WebGPU FORMAT" WAS WRONG FOR HALF THE FORMATS THAT REACH HERE.
     //
     // It is true of PVRTC, which no adapter can take. It is FALSE of `UBC1/2/3`, which are BC1/2/3
     // and pass through untouched on any desktop - they reach this path only because THIS adapter
     // has no BC. The old wording told a reader that a BC texture was unrepresentable in WebGPU,
     // which sends the next investigation looking for a missing format rather than at the adapter.
-    // >>> THE TWO BRANCHES ARE NOT THE SAME KIND OF FACT, and only one is owed a fix.
+    // THE TWO BRANCHES ARE NOT THE SAME KIND OF FACT, and only one is owed a fix.
     //
     // PVRTC: no WebGPU adapter has the format, on any platform, and none is going to. There is
     // no version of this engine that stops transcoding a PVRTC texture, so reporting it as a
@@ -1610,7 +1610,7 @@ pub(crate) fn decode_bc_texel(block: &[u8], base_format: u32, px: u32, py: u32) 
 
 /// Decode a whole BC1/BC2/BC3 block to its sixteen RGBA8 texels at once.
 ///
-/// >>> THE ENDPOINTS ARE A PROPERTY OF THE BLOCK AND WERE BEING DERIVED PER TEXEL.
+/// THE ENDPOINTS ARE A PROPERTY OF THE BLOCK AND WERE BEING DERIVED PER TEXEL.
 ///
 /// [`decode_bc_texel`] re-reads both 565 endpoints, re-expands them, re-decides the
 /// punch-through mode and re-interpolates the palette entry it needs - and for BC3 re-reads
@@ -1952,8 +1952,8 @@ pub(super) fn decode_texture_rgba8_counted(
 ) -> (u32, u32, Vec<u8>, TexelSeam) {
     let seam = seam_for_format(t.base_format);
     if t.width == 0 || t.height == 0 {
-        // >>> A 1x1 MAGENTA TEXEL STRETCHED OVER A QUAD IS A SOLID MAGENTA RECTANGLE, and this
-        // >>> path used to do it in complete silence - no report, no counter, nothing to grep.
+        // A 1x1 MAGENTA TEXEL STRETCHED OVER A QUAD IS A SOLID MAGENTA RECTANGLE, and this
+        // path used to do it in complete silence - no report, no counter, nothing to grep.
         // The sibling `report_undecodable_texture_format` has said which FORMAT it could not
         // decode since it was written; a texture with no EXTENT said nothing at all, so the two
         // indistinguishable on-screen symptoms had one diagnosable cause and one undiagnosable
@@ -2035,7 +2035,7 @@ pub(super) fn decode_texture_yuv420p2(
     work.tex_out_blockwise += (w_us * h_us * 4) as u64;
     DECODE_BY_FORMAT.lock().unwrap()[YUV420P2 as usize] += (w_us * h_us * 4) as u64;
 
-    // >>> TWO ROWS AND TWO COLUMNS AT A TIME, THROUGH SLICES.
+    // TWO ROWS AND TWO COLUMNS AT A TIME, THROUGH SLICES.
     //
     // A video frame is re-decoded EVERY frame - its content changes, so no cache can help -
     // which makes this the one texture conversion whose cost is paid sixty times a second.
@@ -2248,7 +2248,7 @@ pub(super) fn decode_texture_rg32f(t: &BoundTexture, work: &mut BuildWork) -> (u
 /// A texture whose texel is ONE channel, and how that channel reduces to the shared RGBA8
 /// seam. Resolved once per face by [`SingleChannel::of`].
 ///
-/// >>> THE FORMAT IS A CONSTANT OF THE FACE AND WAS BEING RE-DECIDED PER TEXEL.
+/// THE FORMAT IS A CONSTANT OF THE FACE AND WAS BEING RE-DECIDED PER TEXEL.
 ///
 /// `decode_uncompressed_at` opens with a fifteen-arm `match t.base_format` and re-reads the
 /// swizzle field, and the fast walk called it once per texel - so a 1024x1024 face ran that
@@ -2379,7 +2379,7 @@ pub(super) fn decode_face_fast(t: &BoundTexture, face: u32, out: &mut [u8]) -> b
                 }
             }
         } else {
-            // >>> A LINEAR U8U8U8U8 IN THE IDENTITY SWIZZLE IS A ROW COPY.
+            // A LINEAR U8U8U8U8 IN THE IDENTITY SWIZZLE IS A ROW COPY.
             // SWIZZLE4 selector 0 (ABGR) is the identity permutation, so
             // `decode_uncompressed_at` returns the four memory bytes unchanged - the row is
             // already the RGBA8 this function is producing. This is the shape a PALETTED
@@ -2870,9 +2870,9 @@ pub(crate) fn report_undecodable_texture_format(base_format: u32, tex_type: u32)
 
 /// A 16-bit UNORM lane reduced to the shared RGBA8 seam, in integers.
 ///
-/// >>> THIS IS THE SAME NUMBER `(raw as f32 / 65535.0 * 255.0).round()` PRODUCES, and it is
-/// >>> asserted to be over all 65,536 inputs by
-/// >>> `the_integer_sixteen_bit_reductions_match_the_float_ones`.
+/// THIS IS THE SAME NUMBER `(raw as f32 / 65535.0 * 255.0).round()` PRODUCES, and it is
+/// asserted to be over all 65,536 inputs by
+/// `the_integer_sixteen_bit_reductions_match_the_float_ones`.
 ///
 /// Exactly, not nearly: the float form can only differ where the true value lands on a half,
 /// which needs `510 * raw == (2k+1) * 65535`; 65535 and 510 share the factor 255, so that

@@ -286,7 +286,7 @@ pub fn per_draw_extents_memo(
     }
     type Memo = Mutex<HashMap<u64, Option<Arc<DrawReach>>>>;
     static MEMO: OnceLock<Memo> = OnceLock::new();
-    // >>> AND EACH DRAW'S ANSWER, BY EXACTLY THE INPUTS THE WALK READS. A depth-reconstruct
+    // AND EACH DRAW'S ANSWER, BY EXACTLY THE INPUTS THE WALK READS. A depth-reconstruct
     // pass draws with the same uniform image, the same window pointers and the same target
     // every frame, and both the capture and the renderer ask - so without this every such draw
     // walked the whole program over ranges twice a frame for an answer it already had. The key

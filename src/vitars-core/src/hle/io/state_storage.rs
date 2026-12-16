@@ -118,7 +118,7 @@ impl VitaState {
         ctx.read_bytes_arc(bank + SA_BANK_DATA, len * 4)
     }
 
-    // --- SceIoFilemgr virtual filesystem ---
+    // SceIoFilemgr virtual filesystem
 
     /// Put a whole file into the virtual filesystem at once. The guest can then
     /// `sceIoOpen`/`sceIoRead` it.
@@ -245,7 +245,7 @@ impl VitaState {
     /// Open an already-resolved (or deliberately raw) path: the body of
     /// [`Self::io_open`] under the overlay resolution.
     fn io_open_resolved(&mut self, path: &str, flags: u32) -> i32 {
-        // >>> `tty0:` IS THE CONSOLE. A newer newlib does not ask the kernel for its standard
+        // `tty0:` IS THE CONSOLE. A newer newlib does not ask the kernel for its standard
         // descriptors (`sceKernelGetStdout`), it OPENS them: `sceIoOpen("tty0:", O_RDONLY)` for
         // stdin and `O_WRONLY` twice for stdout and stderr. Refused as a missing file, a C
         // program's `printf` had no descriptor to write to and printed nothing, silently. A
@@ -485,7 +485,7 @@ impl VitaState {
         self.capture.egress.push(ev);
     }
 
-    // --- the guest's own saved state ------------------------------------------
+    // the guest's own saved state
 
     /// Whether the guest has changed anything that would survive a restart, since the
     /// flag was last cleared. One bool over three stores, so a persistence layer can ask
@@ -563,7 +563,7 @@ impl VitaState {
         )
     }
 
-    // --- FIOS2 path overlays -------------------------------------------------
+    // FIOS2 path overlays
 
     /// Register an overlay, returning its id, or `None` for an invalid record
     /// (see [`FiosOverlays`]).

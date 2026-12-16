@@ -235,7 +235,7 @@ pub(in crate::vita) fn create_context(ctx: &mut GuestCtx, st: &mut VitaState) ->
     crate::SvcOutcome::Continue
 }
 
-// --- Deferred contexts and command lists (see `VitaState::replay_command_list`) ------------
+// Deferred contexts and command lists (see `VitaState::replay_command_list`)
 
 /// `SCE_GXM_ERROR_NOT_WITHIN_SCENE`.
 pub(in crate::vita) const SCE_GXM_ERROR_NOT_WITHIN_SCENE: i32 = 0x805B_0006u32 as i32;
@@ -576,7 +576,7 @@ pub(in crate::vita) fn initialize(ctx: &mut GuestCtx, st: &mut VitaState) {
     ctx.ret(0);
 }
 
-// --- SceGxmProgram reflection over the real gxp parameter table -------------
+// SceGxmProgram reflection over the real gxp parameter table
 //
 // The compiled shader (`SceGxmProgram`) carries a table of `SceGxmProgramParameter`
 // records that a title reflects over to build its own uniform/attribute bookkeeping.

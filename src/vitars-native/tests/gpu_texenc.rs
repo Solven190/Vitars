@@ -883,7 +883,7 @@ fn gpu_eac_order_matches_the_cpu() {
     }
 }
 
-/// >>> THE VIDEO PATH HAD NO TEST, AND THAT IS HOW IT WENT BLACK.
+/// THE VIDEO PATH HAD NO TEST, AND THAT IS HOW IT WENT BLACK.
 ///
 /// `convert_yuv420p2` is the one transcode that runs every frame a movie is on screen, and it
 /// was the only one with no test here. A rewrite of it - moving the output from a storage
@@ -1018,8 +1018,8 @@ fn read_back_rgba8(
     out
 }
 
-/// >>> THE UN-SWIZZLE ON THE GPU IS THE SAME BYTES AS THE UN-SWIZZLE ON THE CPU, level for
-/// >>> level, for every addressing mode and every channel order.
+/// THE UN-SWIZZLE ON THE GPU IS THE SAME BYTES AS THE UN-SWIZZLE ON THE CPU, level for
+/// level, for every addressing mode and every channel order.
 ///
 /// `expand_rgba8` exists to take the largest single item on the target device off its CPU: that
 /// device's own report reads `texture decode by format: 2988.8 MB total - 0x0c raw 2964.5 MB`,
@@ -1108,7 +1108,7 @@ fn gpu_raw_expand_matches_the_cpu_decoder() {
                 let Some(got) = enc.expand_rgba8(&device, &queue, &plan, false, Some(first)) else {
                     panic!("{w}x{h} swizzled={swizzled} sel={sel}: the expansion was refused");
                 };
-                // >>> THE BATCH IS WHAT WRITES THE TEXELS. `expand_rgba8` RECORDS its work and
+                // THE BATCH IS WHAT WRITES THE TEXELS. `expand_rgba8` RECORDS its work and
                 // hands the texture back; nothing is on the queue until this. Reading back
                 // without it compares the CPU decoder against an untouched texture, which is
                 // exactly the failure a caller that forgets the flush would ship. Both
@@ -1293,7 +1293,7 @@ fn read_back_rgba8_level(
     out
 }
 
-/// >>> SEVERAL DIFFERENT TEXTURES EXPANDED INTO ONE SUBMIT ALL COME OUT RIGHT.
+/// SEVERAL DIFFERENT TEXTURES EXPANDED INTO ONE SUBMIT ALL COME OUT RIGHT.
 ///
 /// # What this pins, and why the other two oracles cannot
 /// `gpu_bc_expand_matches_the_cpu_decoder` and its uncompressed twin expand the SAME plan twice
@@ -1338,7 +1338,7 @@ fn gpu_expand_batches_several_textures_into_one_submit() {
             .collect();
         fixtures.push((base_format, w, h, bc_texture(base_format, tex_type, w, h, &bytes)));
     }
-    // >>> WARM THE SCRATCH FIRST, because a batch cannot span a scratch that has to GROW - the
+    // WARM THE SCRATCH FIRST, because a batch cannot span a scratch that has to GROW - the
     // buffers a pending batch is recorded against cannot be destroyed under it, so `expand_rgba8`
     // flushes before it re-allocates. The scratch grows to the largest seen in every axis and
     // then stops, which is why a running title batches: its texture sizes settle within the first

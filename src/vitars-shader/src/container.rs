@@ -1165,7 +1165,7 @@ fn parse_fragment_interpolants(bytes: &[u8]) -> Result<Vec<Interpolant>, &'stati
         return Err("the varyings count is outside the blob");
     };
     let count = count as usize;
-    // >>> A COUNT OF ZERO IS A PROGRAM THAT INTERPOLATES NOTHING, NOT A FAILED DECODE.
+    // A COUNT OF ZERO IS A PROGRAM THAT INTERPOLATES NOTHING, NOT A FAILED DECODE.
     //
     // This used to be refused beside the absurd-count guard below, on the same reasoning - "a
     // sane fragment program has a handful of varyings, so a strange count means the block
@@ -1237,7 +1237,7 @@ fn parse_fragment_interpolants(bytes: &[u8]) -> Result<Vec<Interpolant>, &'stati
         // varyings block is not the layout decoded here - bind nothing rather than a wrong PA
         // register map. (`size` bit 6 was once a third; see
         // `_SIZE_BIT6_NOT_A_PREFETCH_FLAG` for the measurement that removed it.)
-        // >>> BIT 4 OF THE SOURCE BYTE IS A FLAG, NOT PART OF THE TEXCOORD INDEX. One title sets
+        // BIT 4 OF THE SOURCE BYTE IS A FLAG, NOT PART OF THE TEXCOORD INDEX. One title sets
         // it on every prefetch (0x10..0x17) and no other corpus ever does. MEASURED by pairing:
         // a fragment program whose samples name 0x10, 0x11, 0x14 and 0x15 is paired with a
         // vertex program that outputs TEXCOORD0 and TEXCOORD1 - which the fragment never
@@ -1626,8 +1626,8 @@ fn parse_vertex_output_varyings(
     // before: a fallback draws an approximation that looks like scenery, where a guessed layout
     // draws a confident, wrong picture nobody can tell from a correct one.
     //
-    // >>> AND THE ORDER PROBLEM IS WIDER THAN COLOR1, MEASURED - BUT IT IS NOT SETTLED, SO
-    // >>> THIS STAYS AS IT IS. See `VaryingOrder` and the two corpus tests
+    // AND THE ORDER PROBLEM IS WIDER THAN COLOR1, MEASURED - BUT IT IS NOT SETTLED, SO
+    // THIS STAYS AS IT IS. See `VaryingOrder` and the two corpus tests
     // `vertex_lane_order_agrees_with_the_fragment_declaration_order` and
     // `fragment_declaration_order_matches_attribute_established_vertex_order`. In short: the
     // canonical order below disagrees with the paired FRAGMENT's declaration on 997 of 1037
@@ -1711,7 +1711,7 @@ fn attribute_order(
     )
 }
 
-/// >>> THE VERTEX PROGRAM'S OWN CODE, WHERE IT STATES THE ORDER: the output lane each varying
+/// THE VERTEX PROGRAM'S OWN CODE, WHERE IT STATES THE ORDER: the output lane each varying
 /// is MOVED into, read off the moves that copy its attribute's PA register into the output bank.
 ///
 /// # Why the attribute order was not enough

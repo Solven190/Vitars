@@ -845,7 +845,7 @@ fn print_one_blob() {
     }
 }
 
-/// >>> EVERY CORPUS PAIR, RE-LINKED WITH EVERY ATTRIBUTE DECLARED A PLAIN INTEGER, VALIDATES.
+/// EVERY CORPUS PAIR, RE-LINKED WITH EVERY ATTRIBUTE DECLARED A PLAIN INTEGER, VALIDATES.
 ///
 /// The integer vertex fetch (`VertexAttribute::int_fetch`) changes a module's INTERFACE: an
 /// attribute becomes `vec4<u32>`/`vec4<i32>` and its loads gain an `f32()`. That is the one kind
@@ -868,7 +868,7 @@ fn every_pair_links_and_validates_with_integer_attributes() {
         .iter()
         .filter(|(_, b)| Program::parse(b).map(|p| p.kind == ProgramKind::Fragment).unwrap_or(false))
         .collect();
-    // >>> BOUNDED, because the pair space is QUADRATIC. A 269-blob corpus is ~18,000 pairs and
+    // BOUNDED, because the pair space is QUADRATIC. A 269-blob corpus is ~18,000 pairs and
     // each one here is a link plus a naga parse and validate; the shapes this is total over
     // repeat long before that, so the cap buys the coverage and not the wall clock. Raise it
     // with `VITARS_GXP_INT_PAIRS` when a new corpus is the point.
@@ -939,7 +939,7 @@ fn every_pair_links_and_validates_with_integer_attributes() {
     assert!(pairs > 0, "no linkable pair in the corpus");
 }
 
-/// >>> AND THE SAME FOR THE BAKED SURPLUS LANE, over every count the guest could have bound.
+/// AND THE SAME FOR THE BAKED SURPLUS LANE, over every count the guest could have bound.
 ///
 /// The other half of `guest_attrs`: an attribute the guest binds NARROWER than the shader
 /// declares stops being read above that width and gets the fill as a literal instead
@@ -1739,8 +1739,8 @@ fn rank_link_failures_over_all_pairings() {
     }
 }
 
-/// >>> IS A PREFETCH'S `source_texcoord` A TEXCOORD SEMANTIC INDEX, OR AN ORDINAL INTO THE
-/// >>> VERTEX'S OWN TEXCOORD LIST? Two readings, and one REAL pair separates them.
+/// IS A PREFETCH'S `source_texcoord` A TEXCOORD SEMANTIC INDEX, OR AN ORDINAL INTO THE
+/// VERTEX'S OWN TEXCOORD LIST? Two readings, and one REAL pair separates them.
 ///
 /// [`SamplePrefetch::source_texcoord`] is documented as the TEXCOORD index, and the evidence for
 /// that is semantic: the unit named is a shadow map fed by the light-space texcoord, an albedo
@@ -1845,7 +1845,7 @@ fn a_prefetch_source_texcoord_read_as_an_ordinal_agrees_wherever_the_semantic_re
     }
 }
 
-/// >>> WHY THE PAIRS A RUN ACTUALLY DRAWS FAIL TO LINK, AND WHAT THEIR TWO PROGRAMS DECLARE.
+/// WHY THE PAIRS A RUN ACTUALLY DRAWS FAIL TO LINK, AND WHAT THEIR TWO PROGRAMS DECLARE.
 ///
 /// `rank_link_failures_over_all_pairings` ranks the CROSS PRODUCT, which is mostly pairings the
 /// title never makes. This takes the run's own list (`VITARS_GXP_REAL_PAIRS`, the
@@ -1993,7 +1993,7 @@ fn tabulate_vertex_varying_output_words() {
     }
 }
 
-/// >>> Does the size we hand the GUEST cover every uniform the program declares?
+/// Does the size we hand the GUEST cover every uniform the program declares?
 ///
 /// `sceGxmProgramGetDefaultUniformBufferSize` answers `default_uniform_regs * 4`, straight out
 /// of the container header (+0x64). A title uses that answer as the LENGTH of the `memcpy` that
@@ -2022,7 +2022,7 @@ fn every_declared_uniform_fits_the_size_we_report_to_the_guest() {
             if prm.category != vitars_shader::container::ParamCategory::Uniform {
                 continue;
             }
-            // >>> A UNIFORM IS NOT NECESSARILY IN THE DEFAULT BUFFER, and this test used to
+            // A UNIFORM IS NOT NECESSARILY IN THE DEFAULT BUFFER, and this test used to
             // assume it was. `Parameter::container_index` says which block it lives in, and its
             // `resource_index` is an offset within THAT block - so measuring a buffer-3
             // parameter against the DEFAULT buffer's declared size compares two different

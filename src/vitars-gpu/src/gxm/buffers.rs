@@ -1,6 +1,6 @@
 use super::*;
 
-/// >>> RETIRED GPU BUFFERS, KEPT AND HANDED BACK OUT INSTEAD OF FREED AND ALLOCATED AGAIN.
+/// RETIRED GPU BUFFERS, KEPT AND HANDED BACK OUT INSTEAD OF FREED AND ALLOCATED AGAIN.
 ///
 /// # The measurement this exists for
 /// A `queue.write_buffer` on the user's phone blocked for **5,980 ms**, and a run of them
@@ -67,7 +67,7 @@ impl BufferPool {
     /// What one pooled buffer is CHARGED against [`Self::CAP_BYTES`]: its size, but never less
     /// than [`Self::ENTRY_FLOOR`].
     ///
-    /// >>> A BYTE CAP NEVER FIRES FOR TINY BUFFERS. Charged at their own size, 32-byte
+    /// A BYTE CAP NEVER FIRES FOR TINY BUFFERS. Charged at their own size, 32-byte
     /// parameter blocks could fill the pool by the MILLION before reaching 64 MB, and every
     /// one is a separate GPU allocation, which a driver places at its own granularity (64 KB
     /// for a D3D12 placed buffer) rather than at 32 bytes. The floor makes the cap bound what

@@ -7,7 +7,7 @@ const MIB: u32 = 1024 * 1024;
 const TY_CDRAM: u32 = 0x0940_8060;
 const TY_MAIN: u32 = 0x0C20_D060;
 
-// --- KernelCallbacks ---
+// KernelCallbacks
 
 /// Notifications accumulate with the latest argument, vblank edges since registration count as
 /// notifications, delivery hands over and clears one callback of the owner at a time, and a
@@ -41,7 +41,7 @@ fn kernel_callbacks_count_deliver_and_retire_one_shots() {
     assert!(k.cancel(0x11) && !k.cancel(0x10) && k.delete(0x11) && !k.delete(0x11));
 }
 
-// --- SyncObjects ---
+// SyncObjects
 
 /// The scheduler queues a [`Sched`] borrows, owned by the test.
 #[derive(Default)]
@@ -108,7 +108,7 @@ fn an_expired_timed_wait_is_woken_with_wait_timeout() {
     assert_eq!(q.resume, vec![(2, SCE_KERNEL_ERROR_WAIT_TIMEOUT)]);
 }
 
-// --- FlipPacer / DisplayController ---
+// FlipPacer / DisplayController
 
 /// Latches land on the vblank grid, never closer than one period, and the guest may run its
 /// declared queue depth ahead before a flip parks.
@@ -161,7 +161,7 @@ fn the_display_controller_reports_sync_changes_and_keeps_real_geometry() {
     );
 }
 
-// --- GuestArena ---
+// GuestArena
 
 /// The bump cursor aligns up and never hands out past the ceiling: an allocation that would
 /// reach it is a null, not a pointer into the stack above.
@@ -227,7 +227,7 @@ fn a_partition_budget_is_enforced_and_refunded() {
     );
 }
 
-// --- CallbackQueue ---
+// CallbackQueue
 
 fn arena_galloc(a: &mut GuestArena) -> impl FnMut(u32, u32) -> u32 + '_ {
     move |size, align| a.galloc(size, align, u32::MAX)
@@ -298,7 +298,7 @@ fn a_callback_queue_wraps_reports_once_and_can_be_off() {
     assert!(!off.ensure(4, 2, 0x10, |_, _| panic!("no retry once off"), |_, _| {}));
 }
 
-// --- KernelTimers ---
+// KernelTimers
 
 /// A timer is a stopwatch over the clock it is handed: it banks on stop, keeps counting when
 /// re-set while running, and a double start does not lose time.
@@ -326,7 +326,7 @@ fn a_kernel_timer_is_a_stopwatch_over_the_given_clock() {
     assert_eq!(t.time_us(7, 0), None);
 }
 
-// --- ProgramRefs ---
+// ProgramRefs
 
 /// An identical vertex program is handed back with one more reference, and the share is
 /// forgotten with the last release.
@@ -350,7 +350,7 @@ fn a_shared_program_is_counted_and_forgotten_at_its_last_release() {
     assert!(!r.released(0x40), "a release of nothing is told apart");
 }
 
-// --- PrecompileQueue ---
+// PrecompileQueue
 
 /// A pair is admitted once, and a program a precomputed state names pairs with the other
 /// stage's programs named so far - each new header adding only its own pairs.
@@ -374,7 +374,7 @@ fn the_precompile_queue_dedupes_and_pairs_state_programs_once() {
     );
 }
 
-// --- NetState ---
+// NetState
 
 /// Socket ids sit above the file-descriptor range, a closed socket refuses every call, and an
 /// option never set reads back as 0 while a bad descriptor reads back as `None`.
@@ -422,7 +422,7 @@ fn epoll_waiters_are_taken_in_order() {
     assert!(n.epoll_destroy(e) && !n.epoll_exists(e));
 }
 
-// --- ColorSurfaces ---
+// ColorSurfaces
 
 fn surface(data_addr: u32) -> crate::capture::ColorSurface {
     crate::capture::ColorSurface {
@@ -469,7 +469,7 @@ fn colour_surface_gamma_falls_back_to_the_data_address() {
     );
 }
 
-// --- TextureRegistry ---
+// TextureRegistry
 
 /// A recorded format reports whether it changed, the nearby search finds the closest other
 /// texture in the window, and the memo answers only for a handle with no format of its own.
@@ -503,7 +503,7 @@ fn texture_registry_records_formats_and_memoises_the_nearby_search() {
     assert_eq!((t.palette(0x1000), t.palette(0x1100)), (0xabc, 0));
 }
 
-// --- FiosOverlays ---
+// FiosOverlays
 
 fn overlay(order: u8, dst: &str) -> FiosOverlay {
     FiosOverlay {
@@ -539,7 +539,7 @@ fn fios_overlays_keep_order_and_per_thread_disable() {
     assert!(f.set_disabled_for(3, false) && !f.disabled_for(3));
 }
 
-// --- StorageClock ---
+// StorageClock
 
 /// A transfer completes when the clock reaches its deadline, a flip nets out what the quanta
 /// already charged, and releasing the earliest transfer jumps to exactly its deadline.
@@ -572,7 +572,7 @@ fn storage_clock_parks_charges_and_nets_flips() {
     assert!(!s.has_waiters());
 }
 
-// --- PrecomputedRecords ---
+// PrecomputedRecords
 
 /// A block is trusted only once claimed, the ladder prints the first four inits, then a new
 /// program or a power of two, and a guest edit is adopted into the shadow.
@@ -600,7 +600,7 @@ fn precomputed_records_claim_blocks_ladder_and_shadow() {
     p.note_guest_edits(0x500, &words, 0);
 }
 
-// --- YieldElision ---
+// YieldElision
 
 /// A pick sets the runnable count and ends the run, a wake makes the thread not alone, and the
 /// run is capped: the yield AT the cap suspends and starts a fresh run.
@@ -622,7 +622,7 @@ fn yield_elision_counts_picks_wakes_and_caps_the_run() {
     assert_eq!((y.mirror_base(), y.published()), (Some(0x100), true));
 }
 
-// --- NgsSyncStash, OneShotCallback ---
+// NgsSyncStash, OneShotCallback
 
 /// The info ring is asked for once, a refusal turns the stash off, slots wrap the ring, and a
 /// batch is per thread until it is finished.

@@ -4,7 +4,7 @@
 /// Acquire the next surface texture, or say why there is none - and refuse to go on producing
 /// frames nobody will ever see.
 ///
-/// >>> "SUCCESS OR SUBOPTIMAL, ELSE `return`" IS A PERMANENTLY BLACK WINDOW.
+/// "SUCCESS OR SUBOPTIMAL, ELSE `return`" IS A PERMANENTLY BLACK WINDOW.
 ///
 /// It is the right answer for a timeout and wrong for everything else. `Outdated` and `Lost` do
 /// NOT clear themselves: a surface in either state answers the same way for every subsequent

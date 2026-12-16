@@ -29,7 +29,7 @@ during boot.
 | `VITARS_ARENA_UPLOAD_PROBE` | src/vitars-gpu/src/gpu_state.rs | `VITARS_ARENA_UPLOAD_PROBE=1` - time the SAME bytes through the other upload path, a handful of times, and say which is cheaper on THIS engine. |
 | `VITARS_ARM_AT_FRAME` | src/vitars-core/src/kernel/sched.rs | The default ignores it; an engine that supports frame-armed diagnostics (`VITARS_ARM_AT_FRAME`) uses it to arm them at the requested frame, which is what lets a first-hit trap fire deep inside a run instead of during boot. |
 | `VITARS_ARM_FUNC` | src/vitars-native/tests/homebrew_memcpy.rs | Scratch window well past the code: `[SRC, SRC+WIN)` and `[DST, DST+WIN)`. |
-| `VITARS_ASYNC_PIPELINES` | src/vitars-gpu/src/gpu_state.rs | >>> PIPELINES ARE STARTED ASYNC, AHEAD OF THE FRAME THAT DRAWS THEM - see >>> `GxmRenderer::warm_pipelines`. |
+| `VITARS_ASYNC_PIPELINES` | src/vitars-gpu/src/gpu_state.rs | PIPELINES ARE STARTED ASYNC, AHEAD OF THE FRAME THAT DRAWS THEM - see `GxmRenderer::warm_pipelines`. |
 | `VITARS_AT9_DIR` | src/vitars-atrac9/tests/oracle.rs | Decode a whole AT9 payload the way a superframe consumer does: for each superframe, decode every packed frame, advancing by each frame's byte count. |
 | `VITARS_AUDIO_MUTE` | src/vitars-desktop/src/session.rs | - |
 | `VITARS_AUDIO_RAW` | src/vitars-core/src/hle/media/sce_audio.rs | Append one grain of a port's PCM to that port's raw-s16le capture file, if `VITARS_AUDIO_RAW` names a base path. |
@@ -205,7 +205,7 @@ during boot.
 | `VITARS_GXP_F16_FCMP` | src/vitars-shader/src/link/emit.rs | `1`/`0`: the f16 SATURATION as a finite test and a `clamp` (`1`) or as a bit-pattern test (`0`) - see [`crate::wgsl::f16_clamp_form`] and the measurement at `HALF_HELPERS_NATIVE`. |
 | `VITARS_GXP_F16_RTE` | src/vitars-shader/src/link/emit.rs | `VITARS_GXP_F16_RTE=0` restores the device's own implementation-defined f16 truncation; unset rounds stores to nearest even, like the guest's hardware. |
 | `VITARS_GXP_FMEM` | src/vitars-gpu/src/gxm/uniforms.rs | Diagnostic (`VITARS_GXP_FMEM=<lane>=<value>` / `<lane>*<factor>`, comma separated): rewrite F16 lanes of every FRAGMENT memory window before they are uploaded. |
-| `VITARS_GXP_FOLD_LITERALS` | src/vitars-shader/src/link/emit.rs | >>> A WORD KNOWN AT TRANSLATION TIME IS UNPACKED AT TRANSLATION TIME. |
+| `VITARS_GXP_FOLD_LITERALS` | src/vitars-shader/src/link/emit.rs | A WORD KNOWN AT TRANSLATION TIME IS UNPACKED AT TRANSLATION TIME. |
 | `VITARS_GXP_FORCE` | src/vitars-gpu/src/gxm/gxp_types.rs | Diagnostic (`VITARS_GXP_FORCE`): bind a neutral fallback texture for a sampler unit whose real texture we could not capture/decode (e.g. a 3D/LUT format) or a 3D sampler, so the recompiled GEOMETRY renders and the vertex/clip/depth path can be validated even before the special textures are handled. |
 | `VITARS_GXP_FRAG` | src/vitars-shader/tests/corpus/decode.rs | The complete LINKED WGSL for one pair, selected by `VITARS_GXP_VERT` + `VITARS_GXP_FRAG` (file stems or content hashes, the same selector `print_one_blob` takes). |
 | `VITARS_GXP_FRC_TWO_SOURCE` | src/vitars-shader/src/wgsl/ops.rs | Whether FRC reads its SECOND source as the value to floor (`src1 - floor(src2)`), the reading the hardware's own RGBM encodes need; otherwise it is `fract(src1)`. |
@@ -216,7 +216,7 @@ during boot.
 | `VITARS_GXP_IDX_REGDEST` | src/vitars-shader/src/link/emit.rs | `0` sends EVERY group-0x14 index load to the index register, which is what this decoder did before the `(b8,b51)` flag was read as naming the destination - see `decode_grp_i16mad`. |
 | `VITARS_GXP_IDX_REPEAT` | src/vitars-shader/src/usse/decode/groups.rs | Whether a load-index word's bits 46:44 repeat it (`VITARS_GXP_IDX_REPEAT=0` is the arm back). |
 | `VITARS_GXP_IDX_SCALE` | src/vitars-shader/src/module.rs | `VITARS_GXP_IDX_SCALE=1` restores the old single-register reading as the A/B arm. |
-| `VITARS_GXP_IEEE_RCP` | src/vitars-shader/src/wgsl/mod.rs | >>> `rcp` AND `rsq` WITH THEIR ZEROES AND INFINITIES DECIDED IN INTEGERS. |
+| `VITARS_GXP_IEEE_RCP` | src/vitars-shader/src/wgsl/mod.rs | `rcp` AND `rsq` WITH THEIR ZEROES AND INFINITIES DECIDED IN INTEGERS. |
 | `VITARS_GXP_IMA32_STEP_SRC0` | src/vitars-shader/src/ir.rs | One STEP of a 32-bit integer multiply-add (group 0x1a, the second 32-bit form): `dest = src0 * half(src1) + src2`, where `high_half` selects which 16-bit half of `src1` feeds the multiplier and whether its product is shifted back up:  ```text high_half = false:  dest = src0 * (src1 & 0xffff) + src2 high_half = true:   dest = (src0 * (src1 >> 16)) << 16 + src2 ```  (`VITARS_GXP_IMA32_STEP_SRC0=1` halves `src0` instead - the old reading.) |
 | `VITARS_GXP_IMAD_SRC1_WHOLE` | src/vitars-shader/src/link/emit.rs | `1` reads a 16-bit integer MAD's src1 as the WHOLE register when its half-select bit is clear (the old reading) instead of its LOW half - see `wgsl::emit_int_mad`. |
 | `VITARS_GXP_INDEX16` | src/vitars-core/src/gpu/software_rasterizer/texture.rs | `VITARS_GXP_INDEX16=0` restores the OLD behaviour: every index widened to u32 whatever the guest's buffer holds. |
@@ -227,7 +227,7 @@ during boot.
 | `VITARS_GXP_INPUTS_SETS` | src/vitars-gpu/src/gxm/inputs.rs | - |
 | `VITARS_GXP_INPUTS_VERTS` | src/vitars-gpu/src/gxm/inputs.rs | # Why this exists when `VITARS_GXP_INPUTS_VERTS` already dumps vertices That dump is deduplicated per distinct INPUT SET, which for a UI pair submitted a thousand times a frame means the element under investigation is almost never the one printed - a trap that cost an hour on a smudged text label ("scanning its output for 'which draw covers this box' silently sees a sample"). |
 | `VITARS_GXP_INTERP` | src/vitars-gpu/src/gxm/build_pipeline.rs | - |
-| `VITARS_GXP_INT_PAIRS` | src/vitars-shader/tests/corpus/varyings.rs | >>> EVERY CORPUS PAIR, RE-LINKED WITH EVERY ATTRIBUTE DECLARED A PLAIN INTEGER, VALIDATES. |
+| `VITARS_GXP_INT_PAIRS` | src/vitars-shader/tests/corpus/varyings.rs | EVERY CORPUS PAIR, RE-LINKED WITH EVERY ATTRIBUTE DECLARED A PLAIN INTEGER, VALIDATES. |
 | `VITARS_GXP_KEEP_MODULES` | src/vitars-gpu/src/gxm/build_pipeline.rs | `VITARS_GXP_KEEP_MODULES=1` keeps it, `=0` releases it; unset keeps it: on native, releasing buys nothing (wgpu's pipelines hold their module regardless) and a later pipeline VARIANT of the pair would pay naga's compile again. |
 | `VITARS_GXP_KEYCOLOR` | src/vitars-gpu/src/gxm/warm.rs | Diagnostic (`VITARS_GXP_KEYCOLOR`): shade every pair a flat colour derived from its own key, keeping its real geometry, depth and blend. |
 | `VITARS_GXP_KEYS` | src/vitars-gpu/src/gxm/gxp_types.rs | Diagnostic (`VITARS_GXP_KEYS=<hex>,<hex>`): recompile ONLY these shader-pair keys (the `gxp draw key` value `VITARS_GXP_DUMP` prints), letting every other draw fall back. |
@@ -260,13 +260,13 @@ during boot.
 | `VITARS_GXP_POSPROBE_DIV` | src/vitars-shader/src/link/emit.rs | `VITARS_GXP_POSPROBE_DIV=<d>` divides the NDC by `d` before the map, so the first divisor at which a rail comes off names the OVERSHOOT'S ORDER OF MAGNITUDE. |
 | `VITARS_GXP_PRECOMPILE` | src/vitars-gpu/src/gpu_state.rs | OFF; `VITARS_GXP_PRECOMPILE=1` arms it. |
 | `VITARS_GXP_PRECOMPILE_CROSS` | src/vitars-core/src/hle/gxm/state_shaders.rs | `VITARS_GXP_PRECOMPILE_CROSS`: for a title whose `sceGxmShaderPatcherCreateFragmentProgram` passes `vertexProgram = NULL`, offer the CROSS PRODUCT of the fragment programs it creates with the vertex programs it creates, and let the renderer keep the ones that LINK. |
-| `VITARS_GXP_PREFETCH_CLAIM` | src/vitars-shader/src/link/interface.rs | >>> A PREFETCH COORDINATE THAT LANDS ON LANES THE VERTEX NEVER WRITES IS RE-POINTED TO THE >>> LANES A FORWARDING CLAIM NAMES FOR ITS USAGE. |
+| `VITARS_GXP_PREFETCH_CLAIM` | src/vitars-shader/src/link/interface.rs | A PREFETCH COORDINATE THAT LANDS ON LANES THE VERTEX NEVER WRITES IS RE-POINTED TO THE LANES A FORWARDING CLAIM NAMES FOR ITS USAGE. |
 | `VITARS_GXP_PREFETCH_PROJECTIVE` | src/vitars-shader/src/link/interface.rs | Whether a projective prefetch divides by its `w` - see `container::PrefetchLookup::Projective`. |
 | `VITARS_GXP_PREFETCH_U8` | src/vitars-shader/src/link/emit.rs | `0` reads a one-register prefetch as one full-precision component even where the program reads it as four packed 8-bit channels - see the one-register case in `build_linked_module`. |
 | `VITARS_GXP_PREFETCH_UNFED` | src/vitars-shader/src/link/interface.rs | `VITARS_GXP_PREFETCH_UNFED=0` - refuse the pair again instead, which drops the draw. |
 | `VITARS_GXP_PROBE` | src/vitars-shader/src/module.rs | Diagnostic (`VITARS_GXP_PROBE=<bank><idx>[@<instr>][:f32/:bits=<hex>]`, e.g. `pa2@54`): return that register AS the colour instead of the shader's own result. |
 | `VITARS_GXP_PROBE_SCALE` | src/vitars-shader/src/link/emit.rs | Divide a probed value before it is written, so an HDR term reads back under the attachment's [0,1] clamp. |
-| `VITARS_GXP_Q2_VEC` | src/vitars-shader/src/link/emit.rs | >>> [`GXP_Q2`] ON THE NATIVE ARM: BOTH HALVES IN ONE CONVERSION, ONE PACK AND ONE UNPACK. |
+| `VITARS_GXP_Q2_VEC` | src/vitars-shader/src/link/emit.rs | [`GXP_Q2`] ON THE NATIVE ARM: BOTH HALVES IN ONE CONVERSION, ONE PACK AND ONE UNPACK. |
 | `VITARS_GXP_QUADS` | src/vitars-gpu/src/gxm/inputs.rs | `VITARS_GXP_QUADS=<hex-key>:<xmin>,<xmax>,<ymin>,<ymax>` - every SUBMISSION of the named pair whose position lane intersects the box, with every vertex's every lane. |
 | `VITARS_GXP_REAL_PAIRS` | src/vitars-shader/tests/corpus/link.rs | `VITARS_GXP_REAL_PAIRS` points at a file of `vprog hash <h>, fprog hash <h>` lines - exactly what a run prints with `VITARS_GXP_PAIRS=1` - and only those pairings are compared. |
 | `VITARS_GXP_RECOMPILE` | src/vitars-core/src/host/state_resolve.rs | - |
@@ -296,8 +296,8 @@ during boot.
 | `VITARS_GXP_WGSL_DIR` | src/vitars-shader/tests/corpus/decode.rs | The live renderer can write this with `VITARS_GXP_WGSL_DIR`, but that costs a replay to the frame that binds the pair - minutes for a pair only a menu screen reaches. |
 | `VITARS_GXP_WGSL_LOG` | src/vitars-gpu/src/gxm/build_pipeline.rs | - |
 | `VITARS_GXP_WGSL_OUT` | src/vitars-shader/tests/corpus/profile.rs | Write ONE linked WGSL module per FRAGMENT blob to `VITARS_GXP_WGSL_OUT` - the first vertex in the corpus that links with it, which is enough for any question about the FRAGMENT entry. |
-| `VITARS_GXP_WGSL_OVERRIDE_DIR` | src/vitars-gpu/src/gxm/warm.rs | >>> TRANSLATE AND COMPILE THE PAIRS THE PATCHER NAMED, ON BACKGROUND THREADS, >>> WHILE THE TITLE IS STILL LOADING - so the frame that first draws them finds both. |
-| `VITARS_GXP_WGSL_OVERRIDE_TEXT` | src/vitars-gpu/src/gxm/warm.rs | >>> TRANSLATE AND COMPILE THE PAIRS THE PATCHER NAMED, ON BACKGROUND THREADS, >>> WHILE THE TITLE IS STILL LOADING - so the frame that first draws them finds both. |
+| `VITARS_GXP_WGSL_OVERRIDE_DIR` | src/vitars-gpu/src/gxm/warm.rs | TRANSLATE AND COMPILE THE PAIRS THE PATCHER NAMED, ON BACKGROUND THREADS, WHILE THE TITLE IS STILL LOADING - so the frame that first draws them finds both. |
+| `VITARS_GXP_WGSL_OVERRIDE_TEXT` | src/vitars-gpu/src/gxm/warm.rs | TRANSLATE AND COMPILE THE PAIRS THE PATCHER NAMED, ON BACKGROUND THREADS, WHILE THE TITLE IS STILL LOADING - so the frame that first draws them finds both. |
 | `VITARS_GXP_YFLIP` | src/vitars-gpu/src/gxm/gxp_types.rs | Flip clip Y (`VITARS_GXP_YFLIP`, default off). |
 | `VITARS_GXP_ZFIX` | src/vitars-core/src/gpu/software_rasterizer/builder.rs | `RenderScene::depth_min`/`depth_scale` are read by exactly two things: the FIXED-FUNCTION MVP pipeline, and the recompiled path under `VITARS_GXP_ZFIX=range`. |
 | `VITARS_HB_CMP` | src/vitars-native/tests/homebrew_qsort.rs | Block trace for one run: set `VITARS_TRACE_BLOCKS=<lo>-<hi>` (emit-time) and `VITARS_HB_N=<n>`; every block entry prints the register file. |
@@ -334,7 +334,7 @@ during boot.
 | `VITARS_JPEG_BENCH` | src/vitars-core/src/hle/media/jpeg.rs | `VITARS_JPEG_BENCH=<path to a .jpg>` selects the image. |
 | `VITARS_LATE_RETIRE_SUPERSEDED` | src/vitars-core/src/capture/capture.rs | `VITARS_LATE_RETIRE_SUPERSEDED=0`: the arm back for [`Capture::retire_oldest_untaken_frame`] - retire every resolved scene of an old untaken frame and keep every pending one. |
 | `VITARS_LINK_NO_BODY_MEMO` | src/vitars-shader/src/link/mod.rs | A stage body's WGSL text, emitted once per distinct program blob: the text is a function of the program alone, and a title links each program into many pairs (22% of a link was this emission, repeated for every pair). |
-| `VITARS_LINK_NO_MEMO` | src/vitars-shader/src/link/mod.rs | >>> A TRANSLATION IS A FUNCTION OF ITS INPUTS, SO IT IS DONE ONCE AND AHEAD WHEN IT CAN BE. |
+| `VITARS_LINK_NO_MEMO` | src/vitars-shader/src/link/mod.rs | A TRANSLATION IS A FUNCTION OF ITS INPUTS, SO IT IS DONE ONCE AND AHEAD WHEN IT CAN BE. |
 | `VITARS_LINK_NO_RC_MEMO` | src/vitars-shader/src/link/mod.rs | A program's decode, done once per distinct blob. |
 | `VITARS_LINK_OLD_F16` | src/vitars-shader/src/link/emit.rs | Whether `expr` can only ever hold a value that is ALREADY exactly a 16-bit float, so the store rounding it would round nothing. |
 | `VITARS_LINK_OLD_PARSE` | src/vitars-shader/src/link/emit.rs | Split `line` into the store it performs, if it is one of the recognised shapes, and the right-hand text that store did not account for. |
@@ -358,7 +358,7 @@ during boot.
 | `VITARS_MOVIE_DUMP_DIR` | src/vitars-core/src/hle/media/avcdec.rs | `VITARS_MOVIE_DUMP_DIR=<dir>` writes every `VITARS_MOVIE_DUMP_EVERY`th picture (default 30) as `movie-<n>.png`, converted out of the surface the guest was just given - so it is the guest's bytes that are looked at, not the decoder's. |
 | `VITARS_MOVIE_DUMP_EVERY` | src/vitars-core/src/hle/media/avcdec.rs | `VITARS_MOVIE_DUMP_DIR=<dir>` writes every `VITARS_MOVIE_DUMP_EVERY`th picture (default 30) as `movie-<n>.png`, converted out of the surface the guest was just given - so it is the guest's bytes that are looked at, not the decoder's. |
 | `VITARS_MOVIE_PICTURE_HASH` | src/vitars-core/src/hle/media/avcdec.rs | `VITARS_MOVIE_PICTURE_HASH=1` prints one line per picture: which picture it is, its shape, and a hash of the exact bytes the guest's buffer now holds. |
-| `VITARS_MOVIE_SUBSTITUTE` | src/vitars-core/src/hle/media/video.rs | >>> OPEN A DIFFERENT MOVIE THAN THE TITLE ASKED FOR > > > (`VITARS_MOVIE_SUBSTITUTE=app0:Data/Movie/SOMETHING.mp4`). |
+| `VITARS_MOVIE_SUBSTITUTE` | src/vitars-core/src/hle/media/video.rs | OPEN A DIFFERENT MOVIE THAN THE TITLE ASKED FOR (`VITARS_MOVIE_SUBSTITUTE=app0:Data/Movie/SOMETHING.mp4`). |
 | `VITARS_MP4_AUDIO` | src/vitars-core/src/hle/media/video.rs | `VITARS_MP4_AUDIO=0` withholds audio, which is the A/B arm for any title whose demux behaves differently once a second stream appears. |
 | `VITARS_MP4_AUDIO_READ_AHEAD_MS` | src/vitars-core/src/hle/media/video.rs | `VITARS_MP4_AUDIO_READ_AHEAD_MS` overrides it. |
 | `VITARS_MP4_GUEST_IO_KB` | src/vitars-core/src/hle/media/video.rs | `VITARS_MP4_GUEST_IO_KB` overrides it. |
@@ -403,7 +403,7 @@ during boot.
 | `VITARS_RESIDENT_COMPACT_EARLY` | src/vitars-gpu/src/gpu_state.rs | The 2026-09-28 memory bounds, each with its arm back (`=0`): `VITARS_SUBRECT_POOL` (reuse sub-rectangle copy textures), `VITARS_RESIDENT_COMPACT_EARLY` (compact a resident heap below its budget instead of doubling), `VITARS_ARENA_TRIM` (drop idle trailing pass arenas), `VITARS_STAGING_TRIM` (destroy surplus free staging chunks). |
 | `VITARS_RESIDENT_GEOM` | src/vitars-gpu/src/gxm/gxp_types.rs | `VITARS_RESIDENT_GEOM=0` is the A/B arm. |
 | `VITARS_RESIDENT_GEOM_MB` | src/vitars-gpu/src/gxm/gxp_types.rs | The byte budget for each of the two heaps (`VITARS_RESIDENT_GEOM_MB`, per heap). |
-| `VITARS_RESIDENT_IDLE_FRAMES` | src/vitars-gpu/src/gxm/resident.rs | >>> FORGET THE SLICES NO DRAW HAS BOUND FOR `idle` FRAMES - their `Arc`s are RUST >>> MEMORY, and nothing else ever releases it until the GPU heap fills. |
+| `VITARS_RESIDENT_IDLE_FRAMES` | src/vitars-gpu/src/gxm/resident.rs | FORGET THE SLICES NO DRAW HAS BOUND FOR `idle` FRAMES - their `Arc`s are RUST MEMORY, and nothing else ever releases it until the GPU heap fills. |
 | `VITARS_RESOLVE_CHUNK` | src/vitars-core/src/host/resolve.rs | `VITARS_RESOLVE_CHUNK=<draws>`: how many draws the RESOLVER reads per hold of the snapshot lock (default 16); `0` holds it for the whole job, which is what this did before. |
 | `VITARS_ROUNDS_PER_FRAME` | src/vitars-native/tests/retail_boot_probe.rs | - |
 | `VITARS_RTT_BG_CACHE` | src/vitars-gpu/src/gpu_state.rs | `VITARS_RTT_BG_CACHE=0` restores the OLD behaviour: a sampler bind group naming a render target is rebuilt every frame instead of being keyed by `rtt_epoch`. |
@@ -463,9 +463,9 @@ during boot.
 | `VITARS_TEXTURE_CHECK` | src/vitars-core/src/host/snapshot_cache.rs | How a retained texture snapshot is re-validated (`VITARS_TEXTURE_CHECK`): `scene` (default, exact), `frame` (faster, not exact) or `bytes` (exact, slower, ignores the guest-store stamps - the A/B that falsifies them). |
 | `VITARS_TEX_CACHE_MB` | src/vitars-platform/src/gpu.rs | The texture-cache budget in bytes: [`GAME_RESIDENT_CEILING_MB`] unless `VITARS_TEX_CACHE_MB` overrides it. |
 | `VITARS_TEX_COMPRESS` | src/vitars-core/src/gpu/software_rasterizer/texture.rs | ON, and the only reason to set `VITARS_TEX_COMPRESS=0` is to A/B against the plain decode. |
-| `VITARS_TEX_DIRTY_CENSUS` | src/vitars-core/src/host/snapshot_cache.rs | >>> HOW MUCH OF A TEXTURE THE GUEST ACTUALLY TOUCHED, when the dirty map says it touched > > > SOMETHING (`VITARS_TEX_DIRTY_CENSUS=1`). |
+| `VITARS_TEX_DIRTY_CENSUS` | src/vitars-core/src/host/snapshot_cache.rs | HOW MUCH OF A TEXTURE THE GUEST ACTUALLY TOUCHED, when the dirty map says it touched SOMETHING (`VITARS_TEX_DIRTY_CENSUS=1`). |
 | `VITARS_TEX_ENCODE_BUDGET_MS` | src/vitars-core/src/gpu/software_rasterizer/texture.rs | `VITARS_TEX_ENCODE_BUDGET_MS` (default 2.0; `0` removes the budget and restores the pre-2026-09-12 behaviour, which is the arm to A/B against). |
-| `VITARS_TEX_ENCODE_DEFER` | src/vitars-gpu/src/gpu_state.rs | >>> A TEXTURE'S ETC2 ENCODE IS SPREAD OVER LATER FRAMES, AND THE FRAME THAT BINDS IT DRAWS >>> THE EXACT DECODE MEANWHILE - see `texenc::Transcoder::run_deferred`. |
+| `VITARS_TEX_ENCODE_DEFER` | src/vitars-gpu/src/gpu_state.rs | A TEXTURE'S ETC2 ENCODE IS SPREAD OVER LATER FRAMES, AND THE FRAME THAT BINDS IT DRAWS THE EXACT DECODE MEANWHILE - see `texenc::Transcoder::run_deferred`. |
 | `VITARS_TEX_ENCODE_DEFER_UNITS` | src/vitars-gpu/src/gpu_state.rs | Block WORK UNITS the deferred encoder spends per frame (`VITARS_TEX_ENCODE_DEFER_UNITS`): an RGB block is one, an RGBA block two. |
 | `VITARS_TEX_ENCODE_RESUME` | src/vitars-core/src/gpu/software_rasterizer/texture.rs | `VITARS_TEX_ENCODE_RESUME=0` restores the OLD behaviour: an encode that starts runs to completion however long it takes. |
 | `VITARS_TEX_MEMO_PER_SCENE` | src/vitars-core/src/host/snapshot_cache.rs | `VITARS_TEX_MEMO_PER_SCENE`: clear the per-binding and per-set texture memos at every scene start (the pre-cross-scene cadence) instead of keeping them and re-proving each entry on first use per scene. |
@@ -485,7 +485,7 @@ during boot.
 | `VITARS_UV_DEBUG` | src/vitars-core/src/gpu/software_rasterizer/scene.rs | Draw one scene onto an EXISTING framebuffer and depth buffer, composing with whatever is already there. |
 | `VITARS_VERTEX_INTERN` | src/vitars-core/src/host/snapshot_cache.rs | A cheap, allocation-free fingerprint of a vertex stream, for [`TextureSnapshots:: vertex_by_content`]'s lookup ONLY. |
 | `VITARS_VERTEX_INTERN_USE` | src/vitars-core/src/host/snapshot_cache.rs | `VITARS_VERTEX_INTERN_USE=0` restores the OLD behaviour: a content-index hit taken on the single-stream snapshot path does NOT count as a use, so the entry that answered it is a candidate for the very next eviction. |
-| `VITARS_VIDEO_HARDWARE` | src/vitars-platform/src/video.rs | >>> A GUEST MOVIE DECODES IN SOFTWARE ON THE DESKTOP. |
+| `VITARS_VIDEO_HARDWARE` | src/vitars-platform/src/video.rs | A GUEST MOVIE DECODES IN SOFTWARE ON THE DESKTOP. |
 | `VITARS_VIEWPORT_SCENE` | src/vitars-core/src/hle/gxm/handlers/scene.rs | - |
 | `VITARS_VPK` | src/vitars-package/src/stream.rs | A homebrew VPK (`VITARS_VPK=<file>`): probed as `vpk`, imported as files + a module the loader accepts. |
 | `VITARS_WARM_BY_FORMAT` | src/vitars-gpu/src/gpu_state.rs | Whether `warm_pipelines` predicts a never-encoded target's pipelines from its guest colour format (`GxmRenderer::pass_shapes_by_format`). |

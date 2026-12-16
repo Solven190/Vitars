@@ -367,7 +367,7 @@ impl VitaState {
     /// source, bytes to copy)`. The copy length is the template's `.tdata` size the FIRST
     /// time a block is handed out and 0 every time after.
     ///
-    /// >>> A FIBER'S THREAD POINTER IS ITS RUNNER'S, AND THAT BLOCK IS ALREADY LIVE.
+    /// A FIBER'S THREAD POINTER IS ITS RUNNER'S, AND THAT BLOCK IS ALREADY LIVE.
     /// `fiber_dispatch` binds a fiber's backing thread to its runner's block, so seeding
     /// `.tdata` on every instantiation re-copied the template over storage the runner had
     /// been writing for its whole life. MEASURED (one title, its first mission load): the

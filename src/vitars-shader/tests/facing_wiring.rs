@@ -247,7 +247,7 @@ fn the_linked_module_reports_facing_by_winding() {
     // Both drew: neither is the BLUE clear. A pair that failed to rasterise would otherwise read
     // as "the bit is clear" on both sides.
     assert!(left != [0, 0, 255, 255] && right != [0, 0, 255, 255], "a triangle did not draw: {left:?} {right:?}");
-    // >>> MEASURED: the counter-clockwise triangle reports the bit SET and the clockwise one CLEAR.
+    // MEASURED: the counter-clockwise triangle reports the bit SET and the clockwise one CLEAR.
     // Under `FrontFace::Ccw` that is `GLOBAL[16] bit 0 == front_facing`, the sense the renderer's
     // two-sided lighting was pinned to on a title's liveries. A module that inverted the bit, or
     // pinned it to a constant, paints both triangles alike.

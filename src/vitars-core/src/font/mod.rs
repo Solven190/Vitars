@@ -233,7 +233,7 @@ impl FontLibrary {
         h
     }
 
-    // --- library lifecycle / units --------------------------------------------
+    // library lifecycle / units
 
     /// `scePvfNewLib`: create a library instance, returning its handle.
     pub fn new_lib(&mut self) -> u32 {
@@ -333,7 +333,7 @@ impl FontLibrary {
         if res > 0.0 { point * res / 72.0 } else { 0.0 }
     }
 
-    // --- font lifecycle -------------------------------------------------------
+    // font lifecycle
 
     /// `scePvfOpenUserFile`: parse the font bytes and open a font under `lib`.
     /// Returns the font handle, or `None` if the lib is unknown or the bytes do not
@@ -426,7 +426,7 @@ impl FontLibrary {
         }
     }
 
-    // --- glyph queries (cached) -----------------------------------------------
+    // glyph queries (cached)
 
     /// `scePvfIsElement`: whether the font can render this character.
     pub fn has_glyph(&self, font: u32, ch: u32) -> bool {
@@ -443,8 +443,8 @@ impl FontLibrary {
             (f.face, f.size, f.substitute)
         };
         let mut m = self.backend.face_metrics(face, size)?;
-        // >>> A SYSTEM-FONT STAND-IN REPORTS THE EM SQUARE AS ITS MAXIMUM GLYPH, NOT
-        // >>> `advanceWidthMax`.
+        // A SYSTEM-FONT STAND-IN REPORTS THE EM SQUARE AS ITS MAXIMUM GLYPH, NOT
+        // `advanceWidthMax`.
         //
         // `sceFontGetFontInfo`'s maxima are not decoration: a title sizes its glyph-cache CELLS
         // from them. MEASURED on a golf title - it lays glyphs out on a fixed pen grid whose pitch
@@ -460,7 +460,7 @@ impl FontLibrary {
         // square for the stand-in is therefore not a fudge of the face's numbers - it is part of
         // standing IN for that font, and it is applied ONLY to the substitute. A title that
         // ships its own face still gets that face's own metrics, exactly.
-        // >>> AND THE SAME IS TRUE OF ITS HEIGHT, WHICH THIS USED TO LEAVE ALONE.
+        // AND THE SAME IS TRUE OF ITS HEIGHT, WHICH THIS USED TO LEAVE ALONE.
         //
         // `ascent` and `descent` are LINE metrics: they carry the leading a text engine needs
         // to stack rows, and no letter reaches either edge of them. MEASURED on the shipped

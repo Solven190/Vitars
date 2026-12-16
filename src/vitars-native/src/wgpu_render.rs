@@ -94,7 +94,7 @@ impl WgpuRenderer {
         self.cube
             .encode(&self.device, &self.queue, &mut encoder, &color_view, &depth_view, &batches, clear);
 
-        // >>> THE ROW PITCH IS PADDED TO 256, AND ASSUMING IT NEED NOT BE COST A BLACK RUN.
+        // THE ROW PITCH IS PADDED TO 256, AND ASSUMING IT NEED NOT BE COST A BLACK RUN.
         //
         // `width * 4` is 256-aligned for the 960-wide panel (3840 = 15*256), which is what the
         // comment here used to rest on. A title is free to declare a display buffer SMALLER
@@ -582,7 +582,7 @@ impl GeneralRenderer {
             phases: self.gxm.chain_phases(),
         };
         if let Some(dir) = std::env::var_os("VITARS_GPU_CHAIN_DIR") {
-            // >>> AN EARLY COMPLETION'S TARGETS GO IN THEIR OWN DIRECTORY. Both kinds of render
+            // AN EARLY COMPLETION'S TARGETS GO IN THEIR OWN DIRECTORY. Both kinds of render
             // land here, they share the `rtt_<addr>_<w>x<h>.png` filename, and the early one
             // runs on EVERY guest frame - so in a headless run with a shot window the last
             // writer of every file is an early completion from some frame after the window,
@@ -774,7 +774,7 @@ impl GeneralRenderer {
                 continue;
             }
             let (w, h) = (w.max(1), h.max(1));
-            // >>> A RAW 64-BIT TARGET IS EIGHT BYTES A TEXEL, AND A PNG OF IT SAYS NOTHING.
+            // A RAW 64-BIT TARGET IS EIGHT BYTES A TEXEL, AND A PNG OF IT SAYS NOTHING.
             //
             // A title can render a surface the guest's own shaders then read as RAW `u32` WORDS
             // (`RAW64_FORMAT`, see `LinkOptions::raw_units`): two packed words per texel, which

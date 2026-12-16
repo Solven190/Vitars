@@ -353,7 +353,7 @@ fn interpret_vertices(
         (true, Some(p)) => p,
         _ => primary,
     };
-    // >>> A PROGRAM THAT PACKS 16-BIT HALVES IS INTERPRETED NOW. This refused every such
+    // A PROGRAM THAT PACKS 16-BIT HALVES IS INTERPRETED NOW. This refused every such
     // program on the premise that the interpreter held one value per lane, so a
     // four-channel F16 or 16-bit INTEGER pack drifted its register layout from the shader's
     // - true when written, and it produced a confident fiction on a fighting title (every
@@ -390,7 +390,7 @@ fn interpret_vertices(
     // The draw's own guest-memory windows, resolved by ADDRESS exactly as the emitted
     // `gxp_mem_word` helper resolves them - first window that contains the address wins,
     // and an address inside none reads ZERO.
-    // >>> AND IT COUNTS THE READS THAT LAND IN NO WINDOW. An address inside none reads
+    // AND IT COUNTS THE READS THAT LAND IN NO WINDOW. An address inside none reads
     // ZERO, in the shader and here alike - and a transform read as zeroes collapses every
     // vertex onto the origin, which on screen cannot be told from a draw that was never
     // issued. The count is what separates them: a program whose every vertex comes out with
@@ -442,7 +442,7 @@ fn interpret_vertices(
     // module has already replaced. Its literals were written further up, ahead of the
     // pointer registers, in the module's own order.
     //
-    // >>> IT RUNS AFTER THE POINTER REGISTERS AND WITH THE MEMORY READER, because the
+    // IT RUNS AFTER THE POINTER REGISTERS AND WITH THE MEMORY READER, because the
     // emitted module does exactly that: `sa[base_sa] = gxp_mem[i].x` is placed BEFORE the
     // body, and the body begins with the secondary. A secondary that loads memory - the
     // natural place for it, since the prologue fetches once and leaves the result in the SA
@@ -647,8 +647,8 @@ fn interpret_vertices(
     })
 }
 
-/// >>> WHERE A DRAW CAN PUT PIXELS, from its own vertices, for the destination-copy
-/// >>> coalescing in `encode_pass` - in ATTACHMENT texels, `[x0, y0, x1, y1)`.
+/// WHERE A DRAW CAN PUT PIXELS, from its own vertices, for the destination-copy
+/// coalescing in `encode_pass` - in ATTACHMENT texels, `[x0, y0, x1, y1)`.
 ///
 /// A self-blending draw on a 64-bit target costs a render-pass split and an attachment copy,
 /// unless it touches nothing written since the last copy (`DestDirty`). That test was asked of
@@ -891,8 +891,8 @@ pub(super) fn measure_clip(gxp: &GxpRecompile, key: u64) -> Option<ClipStats> {
                     None => "(no w spread to fit through)".into(),
                 }
             );
-            // >>> A PAIR WHOSE EVERY SAMPLED VERTEX LANDS NOWHERE IS A FINDING, AND IT
-            // >>> HAS TO BE VISIBLE AT `warn`.
+            // A PAIR WHOSE EVERY SAMPLED VERTEX LANDS NOWHERE IS A FINDING, AND IT
+            // HAS TO BE VISIBLE AT `warn`.
             //
             // The measurement above is at `debug`, which is right for a pair that measures
             // sanely and wrong for one that does not: a run at the default level then sees
@@ -919,7 +919,7 @@ pub(super) fn measure_clip(gxp: &GxpRecompile, key: u64) -> Option<ClipStats> {
                 let mut g = OUTSIDE_SEEN.lock().unwrap_or_else(|e| e.into_inner());
                 g.get_or_insert_with(HashSet::default).insert(key)
             };
-            // >>> AND THE SAME DEDUPE FOR THE **DEGENERATE** BRANCH BELOW, WHICH HAD NONE.
+            // AND THE SAME DEDUPE FOR THE **DEGENERATE** BRANCH BELOW, WHICH HAD NONE.
             //
             // That one is a `report_warn!` carrying a dozen formatted fields and a THIRD
             // `Program::parse` of the blob (for the corpus hash), and it fired on every
@@ -1063,7 +1063,7 @@ pub(super) fn inject_clip_fixup(wgsl: &str, zfix: ZFix, yflip: bool, solid: bool
         ZFix::Viewport => "  r.z = c.z * gxp_depth.fit.z + c.w * gxp_depth.fit.w;\n",
         ZFix::Off => "",
     };
-    // >>> WITHOUT `depth-clip-control` THE CLAMP HAS TO BE HERE, OR THE PRIMITIVE IS CLIPPED.
+    // WITHOUT `depth-clip-control` THE CLAMP HAS TO BE HERE, OR THE PRIMITIVE IS CLIPPED.
     //
     // PowerVR CLAMPS window depth; it does not clip on it. The default arm leaves that clamp
     // to the rasteriser (`unclipped_depth`), which only a device offering
@@ -1091,7 +1091,7 @@ pub(super) fn inject_clip_fixup(wgsl: &str, zfix: ZFix, yflip: bool, solid: bool
     // there is nowhere else this can be expressed - `gxm_viewport_rect` takes `|yScale|`
     // and used to REPORT the flip as uncorrectable.
     //
-    // >>> AND A TITLE DOES IT, on the one pass where a mirrored image is invisible.
+    // AND A TITLE DOES IT, on the one pass where a mirrored image is invisible.
     // MEASURED on the golf title: its 1536x1536 SHADOW MAP pass sets
     // `viewport [744, 712, 744, 712, 0.5, 0.5]` - `yScale = +712`. The map came out
     // vertically mirrored, which no frame shows, and every later lookup into it read the
@@ -1104,7 +1104,7 @@ pub(super) fn inject_clip_fixup(wgsl: &str, zfix: ZFix, yflip: bool, solid: bool
     // Multiplying by +1.0 is exact in IEEE, so a title whose viewports all have the
     // ordinary negative `yScale` is bit-identical to before this existed.
     let y = if yflip { "  r.y = -c.y * gxp_depth.vp.x;\n" } else { "  r.y = c.y * gxp_depth.vp.x;\n" };
-    // >>> A DISABLED VIEWPORT MEANS THE POSITION IS ALREADY IN WINDOW PIXELS (`gxp_depth.vp.y`).
+    // A DISABLED VIEWPORT MEANS THE POSITION IS ALREADY IN WINDOW PIXELS (`gxp_depth.vp.y`).
     //
     // `sceGxmSetViewportEnable(SCE_GXM_VIEWPORT_DISABLED)` turns off the clip-to-window
     // transform, and a title then writes window coordinates straight from its vertex

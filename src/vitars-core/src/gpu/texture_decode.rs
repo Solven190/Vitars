@@ -34,7 +34,7 @@ use super::*;
 pub(super) fn report_present_no_scene_rendered(buffer_addr: u32, cap: &crate::capture::Capture, frame: u64) {
     use std::collections::HashSet;
     use std::sync::Mutex;
-    // >>> ONLY THE SCENES THE RENDERER WILL ACTUALLY BE HANDED. A scene whose geometry is still
+    // ONLY THE SCENES THE RENDERER WILL ACTUALLY BE HANDED. A scene whose geometry is still
     // pending (`deferred_id != 0`) is NOT taken at this boundary - the frontend partitions it
     // out and it waits for the next one - so it is not part of the picture this present makes,
     // and `gpu.rs` never sees it. Reading `cap.scenes` whole made one frame of a baseball title
@@ -65,7 +65,7 @@ pub(super) fn report_present_no_scene_rendered(buffer_addr: u32, cap: &crate::ca
         .iter()
         .position(|s| s.color.as_ref().is_some_and(|c| c.data_addr == buffer_addr))
     {
-        // >>> THE TEST IS THE ADDRESS, NOT THE INDEX, and on the index it cried wolf four times
+        // THE TEST IS THE ADDRESS, NOT THE INDEX, and on the index it cried wolf four times
         // out of five. What the renderer composes from is the last scene's colour ADDRESS, so a
         // present naming an EARLIER scene that renders into THAT SAME ADDRESS reaches the
         // screen exactly as the guest asked. This title ends most frames with a 0-draw scene on
@@ -101,7 +101,7 @@ pub(super) fn report_present_no_scene_rendered(buffer_addr: u32, cap: &crate::ca
             None => "none".to_string(),
         })
         .collect();
-    // >>> AND SAY WHEN THE BUFFER IS MERELY DEFERRED, because the two cases want opposite
+    // AND SAY WHEN THE BUFFER IS MERELY DEFERRED, because the two cases want opposite
     // reactions. A scene whose geometry is still pending IS this frame's, it simply waits for
     // the next boundary - so "nothing renders it" would be wrong and would send a reader
     // hunting a missing pass that is sitting in the queue. The list above is the scenes the
@@ -609,7 +609,7 @@ pub(super) fn decode_texture(
         });
     }
 
-    // >>> THE WHOLE DECODE, INCLUDING THE PIXELS, IS DONE ONCE PER BINDING - and then only
+    // THE WHOLE DECODE, INCLUDING THE PIXELS, IS DONE ONCE PER BINDING - and then only
     // RE-PROVEN, not redone, on the first use of each later scene (`decoded_validated`).
     //
     // [`TextureSnapshots::snapshot_sets`] already caches a whole draw's list by the SET of
@@ -681,7 +681,7 @@ pub(super) fn decode_texture_pixels(
     byte_stride: u32,
 ) -> DecodedEntry {
     let unit = binding.unit;
-    // >>> EVERYTHING BELOW IS A PURE FUNCTION OF THE FOUR CONTROL WORDS, SO IT IS DONE ONCE.
+    // EVERYTHING BELOW IS A PURE FUNCTION OF THE FOUR CONTROL WORDS, SO IT IS DONE ONCE.
     //
     // See [`TextureSnapshots::templates`]. The PIXELS are deliberately not part of it - they
     // still go through `get_or_read` on every draw, so a texture the guest rewrites is still
@@ -695,7 +695,7 @@ pub(super) fn decode_texture_pixels(
         None => {
             let t = build_texture_template(unit, binding.words, exact_format, byte_stride);
             if cache.templates.len() >= TEXTURE_TEMPLATE_CAP {
-                // >>> ONLY THE TEMPLATES, and only the coldest quarter of them.
+                // ONLY THE TEMPLATES, and only the coldest quarter of them.
                 //
                 // This used to clear `decoded` and `snapshot_sets` as well, on the ground that
                 // the finished lists were BUILT from these templates. They were - but a template
@@ -737,7 +737,7 @@ pub(super) fn decode_texture_pixels(
     // `BoundTexture::pixels_id`. Read here rather than derived downstream, because only this
     // layer knows whether the bytes are the ones it already held or a fresh read.
     let mut pixels_id = cache.pixels_id(t.data_addr, t.read_len as usize);
-    // >>> THE CHAIN READ CAN FAIL, AND FALLING BACK IS NOT SILENT. A texture whose allocation
+    // THE CHAIN READ CAN FAIL, AND FALLING BACK IS NOT SILENT. A texture whose allocation
     // really does end after level 0 (a render target sampled as a texture, say - it has no
     // mips whatever its control word says) makes the fuller read unmappable. That is a fact
     // about this texture, not an error, so it degrades to level 0 and SAYS SO once per format.
@@ -765,7 +765,7 @@ pub(super) fn decode_texture_pixels(
         return entry(Err(2), None, false);
     }
     let snap = Some((t.data_addr, snap_len));
-    // >>> A PALETTED TEXTURE IS EXPANDED HERE, ONCE, RATHER THAN AT EVERY TEXEL FETCH.
+    // A PALETTED TEXTURE IS EXPANDED HERE, ONCE, RATHER THAN AT EVERY TEXEL FETCH.
     //
     // Both consumers of a `BoundTexture` - the software rasteriser and the GPU uploader - read
     // texels through `software_rasterizer::texel_rgba_face` / `decode_face_fast`, and neither has anywhere
@@ -794,7 +794,7 @@ pub(super) fn decode_texture_pixels(
                     );
                     return entry(Err(4), None, false);
                 }
-                // >>> THE EXPANSION IS REMEMBERED AGAINST ITS INPUTS, and the identity with
+                // THE EXPANSION IS REMEMBERED AGAINST ITS INPUTS, and the identity with
                 // it. See `TextureSnapshots::expanded_palette` for the measurement: minting a
                 // fresh id here re-expanded and re-uploaded every paletted texture in the
                 // frame, every frame, over bytes the snapshot layer had just proved unchanged.
@@ -952,7 +952,7 @@ pub(super) fn expand_paletted_texture(
             let dst_l = level_layout(U8U8U8U8, t.tex_type, t.width, t.height, l)?;
             let src_base = src_face + src_level_off[l as usize] as usize;
             let dst_base = dst_face + dst_level_off[l as usize] as usize;
-            // >>> THE ADDRESSING IS HOISTED OUT OF THE TEXEL LOOP.
+            // THE ADDRESSING IS HOISTED OUT OF THE TEXEL LOOP.
             // This used to call `texel_element` TWICE per texel, and in the swizzled case that
             // recomputes two `next_power_of_two`s and runs `morton_index`'s per-bit loop - about
             // ten iterations - each time. MEASURED with a V8 sampling profile of the browser
@@ -1128,7 +1128,7 @@ pub(super) fn build_texture_template(
         report_unsized_texture_format(unit, base_format, tex_type, width, height);
         return None;
     };
-    // >>> A LINEAR_STRIDED TEXTURE'S ROWS ARE `byte_stride` APART, NOT A ROW'S WIDTH.
+    // A LINEAR_STRIDED TEXTURE'S ROWS ARE `byte_stride` APART, NOT A ROW'S WIDTH.
     //
     // The pitch is the explicit stride `sceGxmTextureInitLinearStrided` was given, packed into
     // word 0 (see `vita::gxm::pack_linear_stride`). MEASURED on a fighting title: its
@@ -1150,12 +1150,12 @@ pub(super) fn build_texture_template(
     } else {
         1
     };
-    // >>> HOW MANY MIP LEVELS TO READ, and why the count is CLAMPED rather than trusted.
+    // HOW MANY MIP LEVELS TO READ, and why the count is CLAMPED rather than trusted.
     //
     // `mip_count` is control word 0 bits 17-20 (`vita::gxm::texword0::MIP_COUNT`), stored as
     // the count MINUS ONE (`vita::gxm::mip_count_of_field`). It is clamped to the levels the
     // size can have, because a title that builds its own words can put anything there.
-    // >>> AND NOT READ AT ALL IF NOTHING CAN USE IT.
+    // AND NOT READ AT ALL IF NOTHING CAN USE IT.
     //
     // The chain is ~33% more guest bytes per texture, and those bytes are re-COMPARED against
     // guest memory once per scene to decide whether the snapshot is stale - a compare this
@@ -1184,7 +1184,7 @@ pub(super) fn build_texture_template(
         crate::software_rasterizer::level_offset(base_format, tex_type, width, height, want_levels)
             .unwrap_or(level0)
     };
-    // >>> A CUBE'S FACES ARE A WHOLE MIP CHAIN APART, however many levels it declares. See
+    // A CUBE'S FACES ARE A WHOLE MIP CHAIN APART, however many levels it declares. See
     // `software_rasterizer::cube_face_stride` for the measurement.
     let face_bytes = if faces > 1 && !strided {
         crate::software_rasterizer::cube_face_stride(base_format, tex_type, width, height).unwrap_or(level0)
@@ -1200,7 +1200,7 @@ pub(super) fn build_texture_template(
     };
     Some(TextureTemplate {
         base_format,
-        // >>> THE PALETTE POINTER IS IN THE CONTROL WORDS, and reading it there is what makes a
+        // THE PALETTE POINTER IS IN THE CONTROL WORDS, and reading it there is what makes a
         // COPIED texture work. `sceGxmTextureSetPalette`'s own handler keeps a host-side map
         // keyed by the `SceGxmTexture *`, which is exactly the shape that cannot follow a
         // struct copy - and a copy is how the title that needed this binds every one of its

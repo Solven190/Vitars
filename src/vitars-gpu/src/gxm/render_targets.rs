@@ -1,7 +1,7 @@
 use super::*;
 
 impl GxmRenderer {
-    /// >>> A MEMORY WINDOW OVER A 64-BIT TARGET THIS FRAME RENDERED READS THAT TARGET.
+    /// A MEMORY WINDOW OVER A 64-BIT TARGET THIS FRAME RENDERED READS THAT TARGET.
     ///
     /// A fragment program's memory loads read guest memory as it stands when the draw runs -
     /// and on the hardware a pass earlier in the frame has already STORED its tiles there. A
@@ -147,7 +147,7 @@ impl GxmRenderer {
         // (`report_rtt_recreated`): a target rebuilt every frame is a per-frame allocation
         // plus a discarded image, and the counter alone cannot say which of these did it.
         //
-        // >>> "SIZE" IS NO LONGER ONE OF THE REASONS, AND ITS ABSENCE IS THE WHOLE FIX.
+        // "SIZE" IS NO LONGER ONE OF THE REASONS, AND ITS ABSENCE IS THE WHOLE FIX.
         //
         // A different extent at a known address is a DIFFERENT TARGET, so it is a different
         // key and lands on the `None` arm as a first sighting - the entry already there is
@@ -170,7 +170,7 @@ impl GxmRenderer {
             None => Some("first sighting"),
         };
         let stale = why.is_some();
-        // >>> A SAMPLE-COUNT CHANGE KEEPS THE PICTURE. The resolved image lives in `color`,
+        // A SAMPLE-COUNT CHANGE KEEPS THE PICTURE. The resolved image lives in `color`,
         // which a change of sample count does not touch: the guest's memory at this address
         // holds that image whatever samples the NEXT scene rasterises with. MEASURED on a pool
         // title: the 3D hall is a 4x scene into 0x8e340000 (MSAA_DOWNSCALE), the HUD a
@@ -209,7 +209,7 @@ impl GxmRenderer {
         if let Some(why) = why {
             report_rtt_recreated(addr, why);
         }
-        // >>> GAMMA MODE IS STICKY GUEST STATE AND IT CAN CHANGE UNDER AN EXISTING TARGET.
+        // GAMMA MODE IS STICKY GUEST STATE AND IT CAN CHANGE UNDER AN EXISTING TARGET.
         //
         // `sceGxmColorSurfaceSetGammaMode` is set on the SURFACE, not on the render target,
         // so a title may turn it on or off for a buffer it has been using all along. The
@@ -236,7 +236,7 @@ impl GxmRenderer {
         if !stale {
             return;
         }
-        // >>> AND IT HAS NO PREVIOUS CONTENTS TO LOAD. A recreated target is a NEW texture;
+        // AND IT HAS NO PREVIOUS CONTENTS TO LOAD. A recreated target is a NEW texture;
         // the pixels the last frame left are in the one being dropped. See
         // `rtt_ever_rendered` - its frame's first pass clears again, once. Only for THIS
         // key: another target at the same address is untouched and keeps its accumulation.
@@ -251,14 +251,14 @@ impl GxmRenderer {
         // title may set at any point, and a texture's view formats are fixed at creation.
         // Declaring it costs nothing on any backend that matters and removes a whole class
         // of "the mode arrived after the target existed" bug.
-        // >>> COMPATIBILITY MODE FORBIDS A VIEW OF ANOTHER FORMAT, so the sRGB twin is not
+        // COMPATIBILITY MODE FORBIDS A VIEW OF ANOTHER FORMAT, so the sRGB twin is not
         // declared there and no gamma view is built. The cost is real and is reported by
         // `report_gamma_surface`: a gamma-correct surface then stores LINEAR values where the
         // hardware would sRGB-encode them, so it and everything sampling it read darker than
         // the title intends. That is a colour error on some passes. The alternative is not a
         // better picture, it is NO picture: declaring it makes the target itself invalid, and
         // every view, bind group and pass built on it fails with it.
-        // >>> AND A FLOAT TARGET HAS NO sRGB TWIN AND NEEDS NONE. `srgb_twin` answers for
+        // AND A FLOAT TARGET HAS NO sRGB TWIN AND NEEDS NONE. `srgb_twin` answers for
         // the 8-bit UNORM formats; a `Rgba16Float` attachment already stores linear values
         // at a range and precision the encoding exists to fake, so asking for a twin of it
         // would be asking for a view format that does not exist.
@@ -361,7 +361,7 @@ impl GxmRenderer {
                 msaa,
             },
         ) {
-            // >>> RETIRED, NOT DESTROYED. This runs while a frame is being encoded, and an
+            // RETIRED, NOT DESTROYED. This runs while a frame is being encoded, and an
             // earlier pass in the same command buffer may still name the attachments this
             // target owns - destroying them there invalidates the WHOLE submit. See
             // `retired_textures`.
@@ -373,8 +373,8 @@ impl GxmRenderer {
     /// Every extent at which a render target is currently held at this guest ADDRESS,
     /// sorted, smallest first.
     ///
-    /// >>> A SCAN BY ADDRESS OVER A MAP KEYED BY `(address, width, height)`, and it is here
-    /// >>> because some questions genuinely have no extent to offer.
+    /// A SCAN BY ADDRESS OVER A MAP KEYED BY `(address, width, height)`, and it is here
+    /// because some questions genuinely have no extent to offer.
     ///
     /// The callers are the three that only ever hold an address: the sampled-extent
     /// diagnostic (which is asking "is this address a target at all" before it has looked
@@ -542,7 +542,7 @@ impl GxmRenderer {
         report_depth_conversion(fit_addr, mode, konst, depth_min, depth_scale);
     }
 
-    /// >>> A SEPARATE STENCIL PLANE A LATER PASS SAMPLES IS CONVERTED AFTER THE PASS.
+    /// A SEPARATE STENCIL PLANE A LATER PASS SAMPLES IS CONVERTED AFTER THE PASS.
     ///
     /// A title can read its scene's stencil back as an ordinary U8 texture at the plane's
     /// address - a post pass that treats what the scene MARKED differently from the rest.
@@ -718,7 +718,7 @@ impl GxmRenderer {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        // >>> A MULTISAMPLED ATTACHMENT IS COPIED SAMPLE FOR SAMPLE BY A DRAW. A texture
+        // A MULTISAMPLED ATTACHMENT IS COPIED SAMPLE FOR SAMPLE BY A DRAW. A texture
         // copy of a multisampled source is not portable (Metal has none), and a resolve is
         // not what the ROP feeds back - each sample's program reads that SAMPLE's colour.
         // One fullscreen triangle shading per sample (`sample_index`) loads the source's
@@ -761,7 +761,7 @@ impl GxmRenderer {
         );
     }
 
-    /// >>> AN F11F11F10 SURFACE HAS NO ALPHA, SO WHAT SAMPLES IT READS 1.0.
+    /// AN F11F11F10 SURFACE HAS NO ALPHA, SO WHAT SAMPLES IT READS 1.0.
     ///
     /// It is held in an `Rgba16Float` attachment (for its range - see `float_color_format`),
     /// which KEEPS whatever alpha the fragment wrote. A title whose shader then samples the
@@ -790,8 +790,8 @@ impl GxmRenderer {
         pass.draw(0..3, 0..1);
     }
 
-    /// >>> A MULTISAMPLED PASS THAT LOADS STARTS FROM THE TARGET'S MEMORY, NOT FROM ITS OLD
-    /// >>> SAMPLES.
+    /// A MULTISAMPLED PASS THAT LOADS STARTS FROM THE TARGET'S MEMORY, NOT FROM ITS OLD
+    /// SAMPLES.
     ///
     /// The tiler loads the colour surface at `sceGxmBeginScene`, and for an MSAA_DOWNSCALE
     /// surface that memory is the RESOLVED image - including whatever a single-sample scene
@@ -835,7 +835,7 @@ impl GxmRenderer {
         pass.draw(0..3, 0..1);
     }
 
-    /// >>> THE ON-CHIP PIXEL DATA OF AN 8-BIT SCENE, AT THE PRECISION ITS PROGRAMS LEAVE THERE.
+    /// THE ON-CHIP PIXEL DATA OF AN 8-BIT SCENE, AT THE PRECISION ITS PROGRAMS LEAVE THERE.
     ///
     /// A GXM scene does not render into its colour surface. Its pixels live in the tile's
     /// OUTPUT REGISTERS until the tile is written out, and only then does the pixel back end
@@ -1020,7 +1020,7 @@ impl GxmRenderer {
     /// Copy the kept DISPLAY IMAGE at `addr` into its snapshot and hand back the view a
     /// sampler should bind - the display arm's [`Self::snapshot_rtt`].
     ///
-    /// >>> A DISPLAY PASS THAT SAMPLES ITS OWN BUFFER READ GUEST BYTES THE GPU NEVER WROTE.
+    /// A DISPLAY PASS THAT SAMPLES ITS OWN BUFFER READ GUEST BYTES THE GPU NEVER WROTE.
     ///
     /// The sampler map never offers the attachment a pass is writing (binding it as a
     /// texture in the same pass is invalid), and the display image had no snapshot to offer
@@ -1122,7 +1122,7 @@ impl GxmRenderer {
             if self.assemble_stacked_cube(device, encoder, base) {
                 continue;
             }
-            // >>> THE FACE EXTENTS RENDERED AT THIS ADDRESS OVER THE RUN, LARGEST FIRST.
+            // THE FACE EXTENTS RENDERED AT THIS ADDRESS OVER THE RUN, LARGEST FIRST.
             //
             // OVER THE RUN - `rtt_ever_rendered` - and NOT this frame's `rtt_rendered`.
             // MEASURED on the baseball title's reflection probe (`0x8d0f0d00`, six 128x128
@@ -1153,7 +1153,7 @@ impl GxmRenderer {
             for size in sizes {
             let Some(f0) = self.rtt.get(&(base, size, size)) else { continue };
             let format = f0.color.format();
-            // >>> WHETHER THE FACES HOLD sRGB-ENCODED BYTES, which decides how the cube is
+            // WHETHER THE FACES HOLD sRGB-ENCODED BYTES, which decides how the cube is
             // VIEWED. `copy_texture_to_texture` moves bytes, so a copy of a gamma-correct
             // target carries the ROP's encoding with it and a sampler has to decode on the
             // way back in - exactly the rule `sample_views` states for the 2D path, and
@@ -1181,7 +1181,7 @@ impl GxmRenderer {
             }) else {
                 continue;
             };
-            // >>> AND ITS SMALLER MIP LEVELS, WHICH THE GUEST RENDERS TOO. A cube declared
+            // AND ITS SMALLER MIP LEVELS, WHICH THE GUEST RENDERS TOO. A cube declared
             // with mips is sampled at a level-of-detail - a rough surface reads a small, blurred
             // level - and a cube built with mip 0 alone answers every such lookup with the
             // sharp face, highlights and all. MEASURED on a pool title: its reflection cube is
@@ -1243,7 +1243,7 @@ impl GxmRenderer {
                     .rtt_cubes
                     .insert(base, CubeFromRenders { tex, view, size, format, gamma, stride, mips: mips.clone(), stacked: false, stack_height: 0 })
                 {
-                    // >>> THE EPOCH MUST MOVE BEFORE THE OLD TEXTURE DIES. A sampler bind
+                    // THE EPOCH MUST MOVE BEFORE THE OLD TEXTURE DIES. A sampler bind
                     // group naming this cube is CACHED in `sampler_bgs` under a key that
                     // folds `rtt_epoch`, and it holds a view of the texture about to be
                     // destroyed. Without the bump the cache would answer a later draw with
@@ -1257,7 +1257,7 @@ impl GxmRenderer {
                 report_rendered_cube(base, size, stride, format);
             }
             let Some(cube) = self.rtt_cubes.get(&base) else { continue };
-            // >>> WHICH FACES TO COPY. A freshly built cube takes all six from the face
+            // WHICH FACES TO COPY. A freshly built cube takes all six from the face
             // targets, which persist with their last contents exactly as the guest's
             // memory does. After that, a face is copied in the frame it is RENDERED, once,
             // at the first assembly point after its pass - so a cube sampled every frame

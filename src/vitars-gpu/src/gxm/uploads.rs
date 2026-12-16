@@ -3,7 +3,7 @@
 
 use super::*;
 
-/// >>> THE WORST `queue.write_buffer` OF THE WHOLE RUN, packed as `us << 32 | bytes`.
+/// THE WORST `queue.write_buffer` OF THE WHOLE RUN, packed as `us << 32 | bytes`.
 ///
 /// # A WINDOWED MAXIMUM CANNOT BE READ WHEN THE BAD FRAME HANGS THE BROWSER
 /// `EncodeWork::buffer_write_worst` is a maximum over the REPORTING WINDOW, which is the
@@ -18,7 +18,7 @@ use super::*;
 /// write the run ever made. It sits beside the `SLOWEST FRAMES, cumulative for the run`
 /// list, which survives for exactly the same reason and is exactly the pairing that makes a
 /// post-hoc dump worth taking. [[vitars-a-count-needs-its-window]]
-/// >>> THE WORST `queue.write_buffer` SINCE SOMEBODY LAST ASKED, in MICROSECONDS.
+/// THE WORST `queue.write_buffer` SINCE SOMEBODY LAST ASKED, in MICROSECONDS.
 ///
 /// # A THROTTLE MUST BE ARMED BY THE THING IT EXISTS TO PREVENT
 /// The queue-depth bound ([`crate::gpu`]'s caller, `LivePlayback::gpu_in_flight`) was armed
@@ -50,7 +50,7 @@ pub fn take_worst_write_us() -> u64 {
 pub(super) static BUFFER_WRITE_WORST_RUN: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// >>> WHICH WRITE OF THE FRAME THIS IS - the number that separates the two live stories.
+/// WHICH WRITE OF THE FRAME THIS IS - the number that separates the two live stories.
 ///
 /// If `write_buffer` is blocking because it needs a staging chunk that only completion of
 /// the PREVIOUS SUBMIT can free, the stalls land on the FIRST write of a frame and the rest
@@ -61,7 +61,7 @@ pub(super) static BUFFER_WRITE_WORST_RUN: std::sync::atomic::AtomicU64 =
 pub(super) static BUFFER_WRITES_THIS_FRAME: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// >>> TEXTURE UPLOADED IN *THIS FRAME*, for the stall report.
+/// TEXTURE UPLOADED IN *THIS FRAME*, for the stall report.
 ///
 /// The user's observation, which is worth more than my theory was: the stall happens on a
 /// NEW thing - a new course, a new menu - which is precisely when a frame first meets
@@ -78,7 +78,7 @@ pub(super) static TEX_UPLOADS_THIS_FRAME: std::sync::atomic::AtomicU64 =
 pub(super) static TEX_UPLOAD_BYTES_THIS_FRAME: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// >>> ARENA BUFFERS CREATED IN *THIS FRAME* - the untested candidate.
+/// ARENA BUFFERS CREATED IN *THIS FRAME* - the untested candidate.
 ///
 /// Two mechanisms are already refuted by measurement: the stalls are not the first write of
 /// a frame (so not simply waiting on the previous submit), and the frame that uploaded 79
@@ -106,8 +106,8 @@ pub(super) fn enc_buffer_created() {
     BUFFERS_MADE_THIS_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// >>> PIPELINES BUILT IN *THIS FRAME*, and it is the candidate the stall context was
-/// >>> missing.
+/// PIPELINES BUILT IN *THIS FRAME*, and it is the candidate the stall context was
+/// missing.
 ///
 /// The stalls that matter have `0 submit(s) in flight` and one of them blocked 158 ms
 /// writing ONE KILOBYTE. Neither bandwidth nor GPU backlog can produce that: an empty queue
@@ -119,7 +119,7 @@ pub(super) fn enc_buffer_created() {
 pub(super) static PIPELINES_BUILT_THIS_FRAME: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// >>> GPU RESOURCES *DESTROYED* IN THIS FRAME, AND WHAT THAT COST ON THE CLOCK.
+/// GPU RESOURCES *DESTROYED* IN THIS FRAME, AND WHAT THAT COST ON THE CLOCK.
 ///
 /// The stall that survives every other explanation is this one: an EMPTY queue (`0 submit(s)
 /// in flight`, and that counter goes up at submit and only down on a callback, so it
@@ -139,7 +139,7 @@ pub(super) static RESOURCES_DESTROYED_THIS_FRAME: std::sync::atomic::AtomicU64 =
 pub(super) static DESTROY_US_THIS_FRAME: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// >>> MICROSECONDS SPENT IN `create_buffer` THIS FRAME, AND THE LAST SUSPECT STANDING.
+/// MICROSECONDS SPENT IN `create_buffer` THIS FRAME, AND THE LAST SUSPECT STANDING.
 ///
 /// Everything else the stalling frames do has now been timed and cleared: `destroy()` is
 /// 0 ms, no textures are uploaded on two of them, and one has no pipeline build. What every
@@ -181,7 +181,7 @@ pub fn buffer_write_worst_run_us_kb() -> (f64, f64) {
     ((v >> 32) as f64 / 1000.0, (v & 0xffff_ffff) as f64 / 1024.0)
 }
 
-/// >>> THE LARGEST SINGLE `queue.write_buffer` OF THE RUN IN BYTES, WHATEVER IT COST.
+/// THE LARGEST SINGLE `queue.write_buffer` OF THE RUN IN BYTES, WHATEVER IT COST.
 ///
 /// # Why a SIZE, when every other register here is a TIME
 /// Because the time is the one thing this workstation cannot reproduce and the size is
@@ -267,7 +267,7 @@ pub fn device_budget_rows() -> Vec<BudgetRow> {
                   and the control says the cost is the SIZE, not the destination - so bulk \
                   geometry belongs on a mapped staging buffer, not in queue.write_buffer",
         },
-        // >>> AND THE VOLUME BESIDE IT, so the row above cannot be read as a traffic figure.
+        // AND THE VOLUME BESIDE IT, so the row above cannot be read as a traffic figure.
         // The belt changes the TRANSPORT and not one byte of the payload; this row is what
         // says so, and what would catch a build that quietly started sending more.
         // Reported rather than budgeted because nobody has yet established what this title's
@@ -301,7 +301,7 @@ pub fn upload_transport() -> &'static str {
     }
 }
 
-/// >>> A SINGLE `queue.write_buffer` THAT BLOCKED FOR A LONG TIME, SAID OUT LOUD.
+/// A SINGLE `queue.write_buffer` THAT BLOCKED FOR A LONG TIME, SAID OUT LOUD.
 ///
 /// MEASURED on the user's phone: **5,240 ms for 55 KB**, and on this workstation 890-1,550 ms
 /// for 0.5-3.6 MB. Fifty-five kilobytes is not a bandwidth figure and no call costs seconds,
@@ -325,7 +325,7 @@ pub fn upload_transport() -> &'static str {
 pub static GPU_SUBMITS_IN_FLIGHT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// >>> EVERY STALL THE RUN HAD, ON A LINE THAT SURVIVES THE PANEL.
+/// EVERY STALL THE RUN HAD, ON A LINE THAT SURVIVES THE PANEL.
 ///
 /// [`report_write_buffer_stall`] says a stall out loud, and that report is unreadable for
 /// the two reasons this project keeps re-learning: it goes through the WARNINGS panel,
@@ -446,7 +446,7 @@ pub(super) fn report_upload_stall(kind: UploadKind, us: u64, bytes: u64, nth_thi
     }
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    // >>> THE CENSUS TAKES EVERY STALL, including the ones the doubling cadence below
+    // THE CENSUS TAKES EVERY STALL, including the ones the doubling cadence below
     // declines to print and the ones the warnings panel would drop. See
     // [`WriteStallCensus`].
     {
@@ -476,7 +476,7 @@ pub(super) fn report_upload_stall(kind: UploadKind, us: u64, bytes: u64, nth_thi
             ));
         }
     }
-    // >>> EVERY ONE OF THE FIRST SIXTEEN, THEN A DOUBLING CADENCE.
+    // EVERY ONE OF THE FIRST SIXTEEN, THEN A DOUBLING CADENCE.
     //
     // Pure doubling made every run of this rig report exactly three lines - stalls 1, 2 and
     // 4 - whatever the run actually suffered, so an A/B on stall COUNT read 3 against 3 by
@@ -486,21 +486,21 @@ pub(super) fn report_upload_stall(kind: UploadKind, us: u64, bytes: u64, nth_thi
     if n > 16 && !n.is_power_of_two() {
         return;
     }
-    // >>> THE CONTEXT TRAVELS WITH THE REPORT. The first stall this caught happened to sit
+    // THE CONTEXT TRAVELS WITH THE REPORT. The first stall this caught happened to sit
     // one line below a `texture working set is 145 MB (new high)`, which reads like a cause;
     // the second sat among ordinary draw warnings and had no such neighbour. Log ADJACENCY
     // is not attribution - it is whatever else happened to be logging. These counters are
     // cumulative, so the DIFFERENCE between two consecutive stall lines is how much
     // expansion work went into the queue between them.
     let (submits, textures) = crate::texenc::raw_batch_counts();
-    // >>> WHAT *THIS FRAME* PUT IN THE QUEUE AHEAD OF THE STALLED WRITE. The user's report is
+    // WHAT *THIS FRAME* PUT IN THE QUEUE AHEAD OF THE STALLED WRITE. The user's report is
     // that the stall happens on a NEW course/menu, i.e. exactly when a frame first uploads
     // textures it has never seen - see `TEX_UPLOADS_THIS_FRAME`.
     let frame_texn = TEX_UPLOADS_THIS_FRAME.load(std::sync::atomic::Ordering::Relaxed);
     let frame_texkb =
         TEX_UPLOAD_BYTES_THIS_FRAME.load(std::sync::atomic::Ordering::Relaxed) / 1024;
     let frame_bufs = BUFFERS_MADE_THIS_FRAME.load(std::sync::atomic::Ordering::Relaxed);
-    // >>> AND THE DEPTH OF THE QUEUE THE WRITE IS SUPPOSEDLY WAITING ON. At ZERO this is not
+    // AND THE DEPTH OF THE QUEUE THE WRITE IS SUPPOSEDLY WAITING ON. At ZERO this is not
     // a deep queue at all and the block is the staging path or the wire, which wants a
     // different fix from throttling presents. See `GPU_SUBMITS_IN_FLIGHT`.
     let inflight = GPU_SUBMITS_IN_FLIGHT.load(std::sync::atomic::Ordering::Relaxed);

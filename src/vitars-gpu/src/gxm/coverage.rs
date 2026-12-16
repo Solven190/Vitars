@@ -192,8 +192,8 @@ impl DrawCoverage {
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            // >>> AND THE BIGGEST INDIVIDUAL DRAWS, because the per-pair total cannot find a
-            // >>> single draw that covers half the screen.
+            // AND THE BIGGEST INDIVIDUAL DRAWS, because the per-pair total cannot find a
+            // single draw that covers half the screen.
             //
             // The grouping above rests on "draws of one pair either all cover something or
             // all do not", which is true of the question it was built for (a black frame)

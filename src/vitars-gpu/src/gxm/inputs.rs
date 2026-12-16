@@ -118,7 +118,7 @@ pub(super) fn report_inputs(key: u64, gxp: &GxpRecompile) {
     // buffer is for), and reporting only the first submission is how a diagnostic ends up
     // describing a draw that is not the one being investigated.
     //
-    // >>> THE VERTEX BYTES ARE PART OF "the inputs", and leaving them out of this hash made
+    // THE VERTEX BYTES ARE PART OF "the inputs", and leaving them out of this hash made
     // this diagnostic LIE. It reports attribute ranges and per-vertex values, so a draw whose
     // only per-frame change is in the vertex stream - a UI element faded through a per-vertex
     // COLOUR, which is how this title animates its text - matched an earlier submission on
@@ -150,7 +150,7 @@ pub(super) fn report_inputs(key: u64, gxp: &GxpRecompile) {
     if !seen.lock().unwrap_or_else(|e| e.into_inner()).insert((key, inputs_hash)) {
         return;
     }
-    // >>> AND A CAP ON HOW MANY DISTINCT INPUT SETS ONE PAIR MAY PRINT.
+    // AND A CAP ON HOW MANY DISTINCT INPUT SETS ONE PAIR MAY PRINT.
     //
     // The dedupe above is per (pair, INPUTS), which for a pair whose uniforms change every
     // submission - a stage mesh drawn 63 times a frame with its own `LocalToWorld` each
@@ -734,7 +734,7 @@ pub(super) const MAX_ORDERED_UNIFORM_COMPONENTS: usize = 8;
 pub(super) fn override_sa<'a>(key: u64, stage: char, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
     // Through the knob table - see `report_inputs`. This one especially: it is the
     // causality experiment, and the defect it is aimed at reproduces only in the browser.
-    // >>> THE OFF PATH IS FREE, and it was not: this runs TWICE PER DRAW (vertex and
+    // THE OFF PATH IS FREE, and it was not: this runs TWICE PER DRAW (vertex and
     // fragment), and reading the knob here cost a mutex plus an `std::env::var` allocation
     // each time - ~2,500 per frame on the user's device - before re-parsing and
     // re-VALIDATING a spec that is almost always absent. Only the presence check is cached;
@@ -821,15 +821,15 @@ pub(super) fn report_sa_override(key: u64, stage: char, reg: usize, word: u32) {
 /// from there at the type's own component width, which is how an F16 float4 fits in two
 /// registers and an F32 float4 needs four.
 ///
-/// >>> THE OFFSET IS RELATIVE TO THE PARAMETER'S OWN CONTAINER, NOT TO THE IMAGE. `bytes`
-/// > > > is what `VitaState::sa_uniform_image` lays out: the default buffer at container 14's
-/// > > > stored `base_sa` and every SA-resident buffer at its own. A program whose default
-/// > > > container sits at `sa[88]` with an 80-register buffer underneath it therefore has TWO
-/// > > > parameters at `resource_index = 0`, in different address spaces, and reading both from
-/// > > > offset 0 prints one of them over the other. This diagnostic exists to say what a draw
-/// > > > was FED, so a value it prints from the wrong block is worse than no line at all - it
-/// > > > reads as a measurement. A parameter naming a container this program does not declare
-/// > > > gets `None` and is reported that way rather than guessed at zero.
+/// THE OFFSET IS RELATIVE TO THE PARAMETER'S OWN CONTAINER, NOT TO THE IMAGE. `bytes`
+/// is what `VitaState::sa_uniform_image` lays out: the default buffer at container 14's
+/// stored `base_sa` and every SA-resident buffer at its own. A program whose default
+/// container sits at `sa[88]` with an 80-register buffer underneath it therefore has TWO
+/// parameters at `resource_index = 0`, in different address spaces, and reading both from
+/// offset 0 prints one of them over the other. This diagnostic exists to say what a draw
+/// was FED, so a value it prints from the wrong block is worse than no line at all - it
+/// reads as a measurement. A parameter naming a container this program does not declare
+/// gets `None` and is reported that way rather than guessed at zero.
 pub(super) fn decode_uniform(
     bytes: &[u8],
     p: &vitars_shader::container::Parameter,
@@ -846,7 +846,7 @@ pub(super) fn decode_uniform(
     } else {
         match containers.iter().find(|c| c.index == u16::from(p.container_index)) {
             Some(c) => c.base_sa,
-            // >>> "NOT DECLARED" IS THE WRONG WORD FOR IT, and reading it as the right one
+            // "NOT DECLARED" IS THE WRONG WORD FOR IT, and reading it as the right one
             // costs a session. A container below 14 is an ordinary BOUND UNIFORM BUFFER:
             // the program reaches it by chasing the pointer the driver placed in an SA
             // register, so it is absent from the container table BY CONSTRUCTION and its

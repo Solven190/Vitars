@@ -1,6 +1,6 @@
 use super::*;
 
-/// >>> How does a `SMP`'s sampler FIELD address the texture-control table? Ask the whole corpus.
+/// How does a `SMP`'s sampler FIELD address the texture-control table? Ask the whole corpus.
 ///
 /// `decode_shader` resolves it as `sa_register = 2 * field`. That rule is only ever exercised
 /// where it cannot be told apart from `field + default_uniform_regs` or from `field + 2`,
@@ -59,7 +59,7 @@ fn how_a_smp_sampler_field_addresses_the_texture_control_table() {
     }
 }
 
-/// >>> THE VERTEX PROGRAM'S OWN CODE AS EVIDENCE FOR THE VARYING ORDER.
+/// THE VERTEX PROGRAM'S OWN CODE AS EVIDENCE FOR THE VARYING ORDER.
 ///
 /// # The problem this attacks
 /// A vertex program's varyings block states WHICH varyings it outputs and how wide each is,
@@ -209,7 +209,7 @@ fn tabulate_vertex_output_sensitivity_to_attributes() {
             written.iter().copied().filter(|l| !reached.contains(l)).collect();
         println!("  lanes NO attribute reaches: {unreached:?}");
 
-        // >>> AND WHICH UNIFORM FEEDS THEM. A uniform-fed varying is not evidence-free: the
+        // AND WHICH UNIFORM FEEDS THEM. A uniform-fed varying is not evidence-free: the
         // container NAMES its uniforms, and a lane group that moves when `diffuseColour`
         // moves is a colour whatever the varyings block calls it. This is the half of the
         // evidence that reaches the varyings an attribute never touches - which is exactly
@@ -252,7 +252,7 @@ fn tabulate_vertex_output_sensitivity_to_attributes() {
     }
 }
 
-/// >>> AND THE FRAGMENT SIDE OF THE SAME QUESTION: WHICH VARYING IS A TEXTURE COORDINATE?
+/// AND THE FRAGMENT SIDE OF THE SAME QUESTION: WHICH VARYING IS A TEXTURE COORDINATE?
 ///
 /// The vertex sensitivity test above says which output lane group each vertex ATTRIBUTE
 /// reaches. That fixes the group boundaries but cannot label two groups of equal width -
@@ -404,8 +404,8 @@ fn tabulate_fragment_varyings_used_as_texture_coordinates() {
     }
 }
 
-/// >>> THE FALSIFIER FOR THE TWO INSTRUMENTS ABOVE: on every vertex program whose order the
-/// >>> CONTAINER establishes independently, the code has to say the same thing.
+/// THE FALSIFIER FOR THE TWO INSTRUMENTS ABOVE: on every vertex program whose order the
+/// CONTAINER establishes independently, the code has to say the same thing.
 ///
 /// A sensitivity analysis is only evidence if it agrees with the cases that are already
 /// settled. `VaryingOrder::Known` means the program's own ATTRIBUTES named every declared
@@ -550,8 +550,8 @@ fn attribute_sensitivity_agrees_with_the_container_on_known_programs() {
     );
 }
 
-/// >>> THE REFUTATION ABOVE WAS MEASURED OVER THE WRONG POPULATION. THIS RE-RUNS IT OVER
-/// >>> THE PAIRS A TITLE ACTUALLY DRAWS.
+/// THE REFUTATION ABOVE WAS MEASURED OVER THE WRONG POPULATION. THIS RE-RUNS IT OVER
+/// THE PAIRS A TITLE ACTUALLY DRAWS.
 ///
 /// `fragment_declaration_order_matches_attribute_established_vertex_order` and
 /// `vertex_lane_order_agrees_with_the_fragment_declaration_order` both iterate the CROSS
@@ -870,7 +870,7 @@ fn usse_memory_group_field_census() {
     let mut moe: BTreeMap<(u32, u32, u32, bool), (usize, String)> = BTreeMap::new();
     for (name, bytes) in blobs(&dir) {
         let Ok(p) = Program::parse(&bytes) else { continue };
-        // >>> BOTH STREAMS. This census walked the PRIMARY only, and every memory load of a
+        // BOTH STREAMS. This census walked the PRIMARY only, and every memory load of a
         // shipped baseball title's world materials is in the SECONDARY - the driver-run
         // program that fills the SA file from the bound uniform buffers. So the reading it
         // established for `moe_expand` ("set only ever with a single element, and only in
@@ -928,7 +928,7 @@ fn usse_memory_group_field_census() {
             "  {dirn}  {mode}    {addr_mode}    {ty}    {bank:<9} {elems:<5}  {n:<5}  {example}"
         );
     }
-    // >>> EVERY `moe_expand` LOAD'S IMMEDIATE OFFSET, against the program's own declared
+    // EVERY `moe_expand` LOAD'S IMMEDIATE OFFSET, against the program's own declared
     // parameters. The bit is allowed through on the argument that a SINGLE element has no
     // second iteration to step to; if that is right the offset it reads must land where a
     // parameter does, and if it is wrong the offsets will sit systematically beside one.
@@ -954,7 +954,7 @@ fn usse_memory_group_field_census() {
                 let _ = prev_start;
             }
         }
-    // >>> DOES A `moe_expand` LOAD CLOBBER A LITERAL THE PROGRAM STILL NEEDS?
+    // DOES A `moe_expand` LOAD CLOBBER A LITERAL THE PROGRAM STILL NEEDS?
     //
     // The destination of one of these is an SA register, and this title's DATA container also
     // places LITERALS in SA registers. If the load's destination lands on a literal that a LATER
@@ -1019,8 +1019,8 @@ fn usse_memory_group_field_census() {
     }
 }
 
-/// >>> WHICH SAMPLER VARIANTS THE CORPUS ACTUALLY CONTAINS - by `lod_mode`, sub-behaviour,
-/// >>> coordinate count and coordinate precision, straight off the WORDS.
+/// WHICH SAMPLER VARIANTS THE CORPUS ACTUALLY CONTAINS - by `lod_mode`, sub-behaviour,
+/// coordinate count and coordinate precision, straight off the WORDS.
 ///
 /// The emitter picks a different WGSL builtin per LOD mode - `textureSample`,
 /// `textureSampleBias`, `textureSampleLevel`, `textureSampleGrad` - and picking the wrong one
@@ -1028,7 +1028,7 @@ fn usse_memory_group_field_census() {
 /// ever run was not recorded anywhere, so "the sampler group is covered" was a claim about the
 /// group and not about its variants.
 ///
-/// >>> IT COUNTS WORDS, NOT DECODED INSTRUCTIONS, and that distinction is the whole point. A
+/// IT COUNTS WORDS, NOT DECODED INSTRUCTIONS, and that distinction is the whole point. A
 /// variant the decoder BLOCKS never becomes an `Op::Tex`, so a census over decoded programs
 /// would report exactly zero of precisely the variants that are unimplemented - the ones worth
 /// knowing about. The fields here are read at the positions `decode_grp_tex` documents.
@@ -1798,7 +1798,7 @@ fn multi_entry_uniform_buffer_binding_tables() {
 {n} blob(s) have more than one +0x78 entry");
 }
 
-/// >>> THE WORD THAT PANICS THE RECOMPILER ON A REAL PHONE, REPRODUCED OFFLINE IN A TEST.
+/// THE WORD THAT PANICS THE RECOMPILER ON A REAL PHONE, REPRODUCED OFFLINE IN A TEST.
 ///
 /// `gxp pair 7089f16e34be693f ... blocked USSE instruction #24 at code byte 0xc0
 /// (raw 0x7802019271f6a839): 0x78 VTSTMSK mask type other than NUMERIC`, hit playing
@@ -1837,7 +1837,7 @@ fn the_word_that_blocks_the_recompiler_decodes_the_way_the_panic_says() {
     // mask turns out to be, this instruction is a FACING TEST.
     assert_eq!((b(31, 30), b(49, 49), b(13, 7)), (1, 1, 80), "src1: special bank, 64+16");
 
-    // >>> AND THE TRANSLATION, WHICH IS NO LONGER BLOCKED.
+    // AND THE TRANSLATION, WHICH IS NO LONGER BLOCKED.
     //
     // Both questions that held it are answered, and neither by guessing:
     //
@@ -1890,7 +1890,7 @@ fn the_mask_forms_whose_readings_disagree_are_still_refused() {
     assert!(decode(W).blocked.is_none());
 }
 
-/// >>> CAN THE CORPUS SETTLE THE TEST-GROUP OPERAND NUMBERING WITHOUT THE CRASHING BLOB?
+/// CAN THE CORPUS SETTLE THE TEST-GROUP OPERAND NUMBERING WITHOUT THE CRASHING BLOB?
 ///
 /// The two clean-room passes disagree about whether the TEST group's register fields are
 /// DOUBLED for the non-float ALU families: one doubles only for float, the other says the

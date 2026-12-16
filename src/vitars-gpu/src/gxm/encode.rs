@@ -37,8 +37,8 @@ pub struct EncodePhases {
     pub arena_create_ms: f64,
     pub arena_write_ms: f64,
     pub ubo_bg_ms: f64,
-    /// >>> THE PARTS OF `encode_chain` THAT ARE NOT A PASS, which used to be nothing but a
-    /// >>> gap between `encode` and the three phases above.
+    /// THE PARTS OF `encode_chain` THAT ARE NOT A PASS, which used to be nothing but a
+    /// gap between `encode` and the three phases above.
     ///
     /// MEASURED on a long device run: `encode 19.3` against `prepare 12.8 + upload 0.8 +
     /// pass 1.5`, and on that run's WORST frame **107.3 ms against 8.8**. A split that
@@ -52,7 +52,7 @@ pub struct EncodePhases {
     pub precompile_ms: f64,
     pub retire_ms: f64,
     pub resident_ms: f64,
-    /// >>> THE THREE WALL TIMES THAT MAKE THE SPLIT AN ACCOUNT RATHER THAN A LIST.
+    /// THE THREE WALL TIMES THAT MAKE THE SPLIT AN ACCOUNT RATHER THAN A LIST.
     ///
     /// Every field above is a span SOMEBODY CHOSE TO TIME, so their sum can only ever be a
     /// lower bound on the encode - and on a baseball title's gameplay frame it was 24% of
@@ -138,13 +138,13 @@ impl EncodePhases {
 ///
 /// A count, not a time: the browser has no `Instant` inside `encode`, and "how many GPU
 /// objects did this frame create" is the question either way. See `GxpLive::sampler_bgs`.
-/// >>> TWO ATOMICS, NOT A MUTEX. This is on the per-DRAW path - every draw of every
-/// > > > frame passes through `note_sampler_bg`, several hundred a frame - and a `Mutex` there
-/// > > > is a lock/unlock pair per draw to move a counter that is only ever added to. The two
-/// > > > halves are read together by `take_sampler_bg_counts`, which is a report boundary and
-/// > > > does not need them to be one atomic transaction: a count that lands in the next window
-/// > > > instead of this one is a rounding error in a diagnostic, where the lock was real work
-/// > > > on the hottest path in the renderer.
+/// TWO ATOMICS, NOT A MUTEX. This is on the per-DRAW path - every draw of every
+/// frame passes through `note_sampler_bg`, several hundred a frame - and a `Mutex` there
+/// is a lock/unlock pair per draw to move a counter that is only ever added to. The two
+/// halves are read together by `take_sampler_bg_counts`, which is a report boundary and
+/// does not need them to be one atomic transaction: a count that lands in the next window
+/// instead of this one is a rounding error in a diagnostic, where the lock was real work
+/// on the hottest path in the renderer.
 pub(super) static SAMPLER_BG_REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(super) static SAMPLER_BG_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -267,7 +267,7 @@ macro_rules! encode_work {
             w
         }
 
-        /// >>> THE RUN'S CUMULATIVE ENCODE WORK, SAFE TO DIFFERENCE ACROSS ANY SPAN.
+        /// THE RUN'S CUMULATIVE ENCODE WORK, SAFE TO DIFFERENCE ACROSS ANY SPAN.
         ///
         /// `peek_encode_work` reads counters the live renderer TAKES (resets) on every
         /// present, so a difference of two peeks across a present reads the reset as zero:
@@ -295,7 +295,7 @@ macro_rules! encode_work {
             /// Fold another tally in, so a caller can accumulate per PRESENT.
             pub fn add(&mut self, o: &EncodeWork) {
                 $(self.$name += o.$name;)+
-                // >>> MAXIMA, NOT TOTALS. See the macro's own doc comment.
+                // MAXIMA, NOT TOTALS. See the macro's own doc comment.
                 $(self.$mname = self.$mname.max(o.$mname);)+
             }
         }
@@ -313,8 +313,8 @@ encode_work! {
     /// title with no such draws and a proof that never fires read the same from outside,
     /// and they want completely different next steps.
     draws_elided,
-    /// >>> THE COLOUR-NO-OP FOLD'S OWN CENSUS, AND WHY IT IS HERE RATHER THAN IN
-    /// >>> `PrepareSplit`.
+    /// THE COLOUR-NO-OP FOLD'S OWN CENSUS, AND WHY IT IS HERE RATHER THAN IN
+    /// `PrepareSplit`.
     ///
     /// `draw_colour_is_noop` is the largest single CPU item in a frame on a baseball title
     /// (5-11 ms, eliding 0.0 draws) and two attempts to make it cheaper were reverted for
@@ -501,8 +501,8 @@ encode_work! {
     tex_etc2_encoded,
     ;
     @max
-    /// >>> THE WORST SINGLE `queue.write_buffer` OF THE WINDOW, IN MICROSECONDS, AND THE
-    /// >>> BYTES THAT SAME CALL CARRIED.
+    /// THE WORST SINGLE `queue.write_buffer` OF THE WINDOW, IN MICROSECONDS, AND THE
+    /// BYTES THAT SAME CALL CARRIED.
     ///
     /// The pair that says WHAT this call is waiting on, which neither a total nor a call
     /// count can. MEASURED on the user's phone, one gameplay window: `arena 81.1 = write
@@ -554,7 +554,7 @@ mod encode_work_tests {
         assert_eq!(w.buffer_writes, 15, "a tally is still summed across the window");
         let (ms, kb) = w.buffer_write_worst_us_kb();
         assert!((ms - 6.8).abs() < 1e-9, "the window's worst call is 6.8 ms, got {ms}");
-        // >>> AND THE BYTES ARE THAT CALL'S. The 900 KB frame is the FATTEST write of the
+        // AND THE BYTES ARE THAT CALL'S. The 900 KB frame is the FATTEST write of the
         // window and must not appear here: a slow call carrying little is a BLOCK and a slow
         // call carrying a lot is a COPY, and pairing the two maxima independently reports
         // the second when the truth is the first.

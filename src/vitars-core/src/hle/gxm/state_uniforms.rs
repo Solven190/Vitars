@@ -228,7 +228,7 @@ impl VitaState {
     /// `sceGxmSet{Vertex,Fragment}DefaultUniformBuffer`: the title names its OWN buffer as the
     /// stage's default uniform buffer.
     ///
-    /// >>> CONTEXT STATE, NOT A RESERVATION FOR ONE PROGRAM. A reserve is sized for the program
+    /// CONTEXT STATE, NOT A RESERVATION FOR ONE PROGRAM. A reserve is sized for the program
     /// bound when it is made, and a draw by another program reading it is reading another
     /// object's uniforms ([`Self::stale_uniforms`]). This binding is the title's own pointer and
     /// stays in effect until it is set again, across program changes - a title sets the buffer

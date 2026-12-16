@@ -20,7 +20,7 @@
 use crate::host_calls::{GuestCtx, Ptr, VitaState};
 use crate::hostcall;
 
-// --- Error codes ---------------------------------------------------------------------------
+// Error codes
 
 const NP_ERROR_INVALID_ARGUMENT: i32 = 0x8055_0003u32 as i32;
 const NP_ERROR_UNKNOWN_PLATFORM_TYPE: i32 = 0x8055_0004u32 as i32;
@@ -73,7 +73,7 @@ const NEAR_ERROR_NOT_INITIALIZED: i32 = 0x8010_4905u32 as i32;
 const NEAR_ERROR_RETRIEVE_FAILED: i32 = 0x8010_4912u32 as i32;
 const NEAR_ERROR_DELETION_FAILED: i32 = 0x8010_4918u32 as i32;
 
-// --- SceNpCommon -----------------------------------------------------------------------------
+// SceNpCommon
 
 /// `SceNpId` (0x24 bytes): the online id's 16 characters, its terminator and padding, then
 /// `opt[8]` - four account bytes and a four-byte platform tag - and `reserved[8]`.
@@ -145,7 +145,7 @@ pub(super) fn set_platform_type(
     }
 }
 
-// --- SceNpBasic ------------------------------------------------------------------------------
+// SceNpBasic
 //
 // The block list and friends' presence are read from the cache the system fills from PSN once
 // signed in. Signed out, that cache is empty: no one is blocked and there is no friend whose
@@ -272,7 +272,7 @@ pub(super) fn basic_play_session_log_signed_out(ctx: &mut GuestCtx, _st: &mut Vi
     ctx.ret(BASIC_ERROR_SIGNED_OUT as u32);
 }
 
-// --- SceNpMatching2: the two calls that need no context ---------------------------------------
+// SceNpMatching2: the two calls that need no context
 //
 // Everything else in matching2 hangs off a context only a signed-in account can create, and
 // answers NOT_NP_SIGN_IN (see the group in `vita::dispatch`). These two do not: one reads back
@@ -360,7 +360,7 @@ pub(super) fn matching2_not_signed_in(ctx: &mut GuestCtx, _st: &mut VitaState) {
     ctx.ret(super::services::np::NP_MATCHING2_ERROR_NOT_NP_SIGN_IN as u32);
 }
 
-// --- SceNpCommerce2 --------------------------------------------------------------------------
+// SceNpCommerce2
 
 /// int sceNpCommerce2AbortReq(SceUInt32 reqId)
 ///
@@ -434,7 +434,7 @@ pub(super) fn commerce2_destroy_category_contents_result(_st: &mut VitaState, re
     }
 }
 
-// --- SceNpWebApi -----------------------------------------------------------------------------
+// SceNpWebApi
 //
 // The HTTP client for the PSN web APIs: handles, requests, push-event filters and
 // callbacks. Everything local is real - initialising, allocating handles and
@@ -876,7 +876,7 @@ pub(super) fn web_api_check_callback(st: &mut VitaState) -> i32 {
     st.np.web_api.ready().err().unwrap_or(0)
 }
 
-// --- Lookup and WordFilter: the community object model ---------------------------------------
+// Lookup and WordFilter: the community object model
 
 /// At most this many title contexts, and this many requests, at once.
 const COMMUNITY_MAX_OBJECTS: usize = 32;
@@ -1186,7 +1186,7 @@ pub(super) fn word_filter_set_timeout(ctx: &mut GuestCtx, st: &mut VitaState) {
     ctx.ret(0);
 }
 
-// --- SceNpBandwidthTest ----------------------------------------------------------------------
+// SceNpBandwidthTest
 //
 // The connection measurement in the SceNpUtility library: start a test against the test
 // server, poll its status, abort it, shut it down. The test itself is the one step that
@@ -1255,7 +1255,7 @@ pub(super) fn bandwidth_test_shutdown(ctx: &mut GuestCtx, st: &mut VitaState) {
     ctx.ret(0);
 }
 
-// --- SceNearUtil -------------------------------------------------------------------------------
+// SceNearUtil
 
 /// `SceNearGiftInfo`, the gift's descriptive record.
 const NEAR_GIFT_INFO_SIZE: usize = 0x1A0;
