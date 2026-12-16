@@ -23,6 +23,7 @@ pub const CLEAR: [u8; 4] = [16, 16, 24, 255];
 /// desktop surface helper.
 const ACQUIRE_FAILURE_LIMIT: u32 = 240;
 
+#[cfg(target_os = "android")]
 #[link(name = "android")]
 unsafe extern "C" {
     // Standard NDK surface functions.
@@ -35,14 +36,27 @@ pub(crate) fn native_window_from_surface(
     env_raw: *mut c_void,
     surface_raw: *mut c_void,
 ) -> *mut c_void {
-    unsafe { ANativeWindow_fromSurface(env_raw, surface_raw) }
+    #[cfg(target_os = "android")]
+    // SAFETY: env/surface are the live JNI pointers the caller passes in.
+    unsafe {
+        ANativeWindow_fromSurface(env_raw, surface_raw)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (env_raw, surface_raw);
+        std::ptr::null_mut()
+    }
 }
 
 /// Release a reference taken by [`native_window_from_surface`].
 pub(crate) fn release_window(window: *mut c_void) {
+    #[cfg(target_os = "android")]
     if !window.is_null() {
+        // SAFETY: window came from ANativeWindow_fromSurface above.
         unsafe { ANativeWindow_release(window) };
     }
+    #[cfg(not(target_os = "android"))]
+    let _ = window;
 }
 
 /// How the 960x544 panel is fitted to the screen. Mirrors the frontend
