@@ -18,7 +18,7 @@
 ///
 /// Read them with `RUST_LOG=vitars::gxm=debug`. Anything that means the
 /// renderer DEGRADED - a fallback, a dropped draw, an approximated state - goes through
-/// [`report_warn`] instead, so it survives the default `warn` filter on both engines
+/// [`report_warn`] instead, so it survives the default `warn` filter
 /// without anyone having to know to ask for it.
 macro_rules! report {
     ($($arg:tt)*) => { tracing::debug!(target: "vitars::gxm", $($arg)*) };
@@ -42,10 +42,9 @@ macro_rules! report_warn {
 /// them at `warn` made the one channel a phone has unreadable: the genuine findings sat
 /// between twenty copies of a trace, and a user could not tell a defect from a heartbeat.
 ///
-/// This is NOT a way to quieten an inconvenient warning. Lowering a real warning is silencing
-/// it. Status rides at `info` on its own target, which the web logging layer forces ON
-/// regardless of `VITARS_LOG` and renders in the panel's own STATUS section - so nothing
-/// that used to be visible stops being visible. It is sorted, not hidden.
+/// This is not a way to quieten an inconvenient warning. Lowering a real warning is
+/// silencing it. Status rides at `info` on its own target, so hosts can show it
+/// separately from defects without hiding it.
 #[allow(unused_macros)]
 macro_rules! report_status {
     ($($arg:tt)*) => { tracing::info!(target: "vitars::status", $($arg)*) };

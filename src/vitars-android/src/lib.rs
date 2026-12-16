@@ -1,7 +1,5 @@
-//! Android host: JNI entry points over the native engine. The shipped
-//! build is Dynarmic-only: the native crate is taken without its Wasm
-//! engine, so there is no transpile, no Cranelift compile pool and no
-//! compiled-module cache on this path.
+//! Android host: JNI entry points over the native Dynarmic engine.
+//! Dynarmic is the only CPU engine; there is no fallback.
 //!
 //! Kotlin drives the run from one render thread: `nativeBoot` once, then
 //! `nativeRunFrames` + `nativePresent` per frame. Boot and guest execution

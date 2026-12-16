@@ -3,11 +3,11 @@
 //! (Dynarmic, in `vitars-dynarmic`) lives outside this crate and drives it
 //! through the [`ImportDispatch`] / [`GuestThread`] seams; what lives here is
 //! the ABI-level logic every host shares - the register file shape, the host
-//! handlers in [`vita`], and the outcome vocabulary ([`SvcOutcome`]) a handler
+//! handlers under `hle/`, and the outcome vocabulary ([`SvcOutcome`]) a handler
 //! answers with.
 
 // So `#[hostcall]`'s generated `::vitars_core::...` paths resolve inside this
-// crate itself (the handlers in `vita/` that use the macro live here), not only in
+// crate itself (the handlers under `hle/` that use the macro live here), not only in
 // downstream crates.
 extern crate self as vitars_core;
 

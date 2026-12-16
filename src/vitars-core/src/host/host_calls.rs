@@ -1115,12 +1115,12 @@ pub struct VitaState {
     safe_memory: Vec<u8>,
     safe_memory_dirty: bool,
     /// SceNpTrophy: the sets read out of the title's own TRP plus this run's unlock
-    /// ledger. Public to the NID handlers in `vita/services.rs`.
+    /// ledger. Public to the NID handlers in `hle/system/services.rs`.
     pub(crate) trophies: crate::trophy::TrophyStore,
     /// `sceClibMspace*`: general allocators over blocks of the title's own memory.
     pub(crate) mspaces: crate::mspace::MspaceStore,
     /// ScePvf font engine: open lib/font handles, size config, glyph cache. Public so
-    /// the ScePvf NID handlers in `vita/pvf.rs` can drive it.
+    /// the ScePvf NID handlers in `hle/media/pvf.rs` can drive it.
     pub fonts: crate::font::FontLibrary,
     pub capture: Capture,
     /// SceLibDbg: the minimum level `sceDbgSetMinimumLogLevel` set, if the

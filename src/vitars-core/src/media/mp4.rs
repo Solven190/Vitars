@@ -4,7 +4,7 @@
 //! wants stream properties (codec, size, timescale, duration) and then a stream of
 //! ACCESS UNITS with timestamps, which it feeds to the video decoder itself. That makes
 //! the demuxer a self-contained, testable component with no Vita in it at all - which is
-//! why it lives here rather than in `vita/`.
+//! why it lives here rather than with the HLE handlers.
 //!
 //! The format is ISO/IEC 14496-12: a tree of length-tagged boxes, big-endian. What a
 //! demuxer needs is all in one subtree per track:

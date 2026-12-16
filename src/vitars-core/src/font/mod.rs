@@ -1,7 +1,7 @@
 //! Font rasterization behind a swappable backend seam.
 //!
-//! ScePvf (the Vita's vector-font engine) is modeled here rather than in `vita/`
-//! so the actual scaling/hinting/rasterization is a pluggable backend: the guest
+//! ScePvf (the Vita's vector-font engine) is modeled here rather than with
+//! the HLE handlers so the actual scaling/hinting/rasterization is a pluggable backend: the guest
 //! ScePvf NID handlers ([`crate::vita::pvf`]) marshal Vita structs and call into a
 //! [`FontLibrary`], which owns the backend, the open lib/font handles with their
 //! size configuration, and a glyph cache.

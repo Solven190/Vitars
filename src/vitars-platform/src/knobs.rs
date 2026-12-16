@@ -142,7 +142,8 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_FRAME_TOPUP",
     // Start the guest arena later by N bytes (host/state_kobjects.rs `galloc`): address-vs-timing A/B.
     "VITARS_GALLOC_SKEW",
-    // A drag begins only past this many panel units (vita/gesture.rs `drag_slop`): the A/B for a
+    // A drag begins only past this many panel units (`hle/input/gesture.rs`
+    // `drag_slop`): the A/B for a
     // title whose taps stop landing while a drag recognizer is live.
     "VITARS_GESTURE_DRAG_SLOP",
     // The GPU budget's arm back (`=0`), and the desktop rig that saturates a GPU so the budget
@@ -511,7 +512,7 @@ pub const OVERRIDABLE: &[&str] = &[
     // `0` skips the in-place compare of a dirty snapshot range (its exactness control).
     "VITARS_INPLACE_COMPARE",
     "VITARS_INSTANCED_MEMO",
-    // The storage model (vitars-core vita/iofilemgr.rs): bandwidth (`0` = model off),
+    // The storage model (vitars-core `hle/io/iofilemgr.rs`): bandwidth (`0` = model off),
     // per-request cost, park threshold. Their readers already go through `knobs::var`, but
     // they were missing here, so setting one in the browser ASSERTED in `set_override` and
     // the run died reserving its guest region ("unreachable", phone jobs 451/452/472/473).

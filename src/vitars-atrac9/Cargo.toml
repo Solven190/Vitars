@@ -9,8 +9,7 @@ publish = false
 # A clean-room-free port is not claimed: this is a faithful Rust port of the MIT
 # LibAtrac9 C decoder (Alex Barney, https://github.com/Thealexbarney/LibAtrac9).
 # The port carries that MIT attribution; see src/lib.rs. Pure Rust, no
-# dependencies, no_std-friendly compute so it builds identically for native and
-# wasm.
+# dependencies, no_std-friendly compute.
 
 [lints]
 workspace = true

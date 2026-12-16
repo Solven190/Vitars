@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Dynarmic CPU backend for Vitars; retail default when compiled, Wasm fallback"
+description = "Dynarmic CPU backend for Vitars; the only CPU engine"
 
 [lints]
 workspace = true
@@ -20,8 +20,8 @@ dynarmic-ffi = []
 # VITARS_DYNARMIC_DIR overrides it; requires VITARS_BOOST_DIR
 # (pre-fetched Boost headers). build.rs never downloads anything.
 dynarmic-link = ["dynarmic-ffi"]
-# Scheduler/service integration over the runtime seam. Opt-in;
-# default builds never depend on the runtime through this crate.
+# Scheduler/service integration over the vitars-core seam. Opt-in;
+# default builds never depend on vitars-core through this crate.
 dynarmic-runtime = ["dynarmic-link", "dep:vitars-core", "dep:tracing"]
 
 [dependencies]

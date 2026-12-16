@@ -81,9 +81,8 @@ pub struct Case {
 }
 
 /// The case tomls, embedded at compile time. Lets the corpus run where there is
-/// no filesystem - notably the browser (wasm) conformance runner - from the exact
-/// same committed files the native path reads. `include_dir` tracks the directory
-/// so edits (e.g. after `regen`) trigger a rebuild.
+/// no filesystem, from the exact same committed files the filesystem path
+/// reads. `include_dir` tracks the directory so edits (e.g. after `regen`) trigger a rebuild.
 static EMBEDDED_CASES: include_dir::Dir<'static> =
     include_dir::include_dir!("$CARGO_MANIFEST_DIR/cases");
 
@@ -101,7 +100,7 @@ pub fn load_cases() -> Result<Vec<Case>, String> {
 }
 
 /// Parse every embedded case, sorted by name. The filesystem-free twin of
-/// [`load_cases`], for hosts (the browser) that cannot read [`cases_dir`].
+/// [`load_cases`], for hosts that cannot read [`cases_dir`].
 pub fn embedded_cases() -> Result<Vec<Case>, String> {
     let mut cases: Vec<Case> = EMBEDDED_CASES
         .files()

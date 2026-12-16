@@ -23,7 +23,7 @@ records both of them read and write, so the two cannot drift apart.
   uses. Also the knob map a run is launched with, so a per-title knob override is
   the same mechanism on both hosts.
 - **input** - the Vita's buttons by name and bit, and the default keyboard and
-  gamepad maps, expressed in the W3C vocabularies both front ends can speak.
+  gamepad maps, expressed in the names both front ends use.
 - **meta** - the record kept per imported title (what the library lists and
   searches on).
 

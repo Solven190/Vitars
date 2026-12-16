@@ -132,7 +132,8 @@ supply only their window, input, audio, and storage.
 Both hosts build the same Dynarmic-only core, so both need a C++
 compiler, CMake, the Dynarmic submodule, and pre-fetched Boost 1.83
 headers (see [the Dynarmic engine](#dynarmic-engine) below). The Rust
-toolchain is pinned in `rust-toolchain.toml`.
+toolchain is pinned in `rust-toolchain.toml`. Contributors should read
+[CONTRIBUTING.md](CONTRIBUTING.md) before changing code or comments.
 
 ```
 git submodule update --init third_party/dynarmic

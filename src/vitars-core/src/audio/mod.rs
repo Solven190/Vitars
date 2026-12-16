@@ -1,9 +1,8 @@
 //! The audio-output seam: a thin, non-blocking sink for the PCM a title produces
 //! through `sceAudioOut`. Kept deliberately small so different hosts implement it
-//! differently but accurately - a native backend feeds a device ring buffer, a
-//! browser backend queues into a Web Audio `AudioBuffer` - without either doing any
-//! heavy work on the call path (the guest's audio thread calls `submit` at grain
-//! rate and must not stall). NGS mixing happens in guest code; only the final
+//! differently but accurately - each native backend feeds its device queue
+//! without doing heavy work on the call path (the guest's audio thread calls
+//! `submit` at grain rate and must not stall). NGS mixing happens in guest code; only the final
 //! `sceAudioOut` stream crosses this boundary.
 //!
 //! Playback pacing (the real `sceAudioOutOutput` blocks until the previous grain

@@ -24,7 +24,7 @@ pub struct CpuState {
     /// base, guest read/write.
     pub tpidruro: u32,
     /// The same thread pointer (TPIDRURW spelling). The two
-    /// spellings alias one register, as in the transpiler; the
+    /// spellings alias one register; the
     /// engine keeps both fields equal.
     pub tpidrurw: u32,
 }

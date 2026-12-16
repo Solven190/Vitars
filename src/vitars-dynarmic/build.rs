@@ -1,6 +1,9 @@
-//! Opt-in Dynarmic build. Default builds do nothing here and need
-//! no CMake, Boost or Dynarmic tree; builds that compile the
-//! backend select it by default with Wasm as fallback.
+//! Dynarmic backend build.
+//!
+//! Without the `dynarmic-link` feature this script does nothing and
+//! needs no CMake, Boost or Dynarmic tree. Hosts that link the engine
+//! enable the feature; Dynarmic is the only CPU engine and there is
+//! no fallback.
 //!
 //! With the `dynarmic-link` feature, this drives CMake over the
 //! pinned Dynarmic submodule at `third_party/dynarmic` (or the

@@ -21,7 +21,7 @@ vitars-platform = { path = "../vitars-platform" }
 # opcode (never a silent fixed-function fallback). Ships no game data.
 vitars-shader = { path = "../vitars-shader" }
 # The #[hostcall] attribute macro that generates AAPCS-VFP arg marshalling for the
-# Vita host handlers in vita/. A proc-macro crate, so it is host-side only.
+# Vita host handlers under hle/. A proc-macro crate, so it is host-side only.
 vitars-hostcall = { path = "../vitars-hostcall" }
 
 # Structured, env-filterable diagnostics (`RUST_LOG=vitars::io=trace`, etc.).

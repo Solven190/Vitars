@@ -1,7 +1,6 @@
 //! A faithful Rust port of the MIT-licensed LibAtrac9 decoder by Alex Barney
 //! (<https://github.com/Thealexbarney/LibAtrac9>), covering the ATRAC9 decode path
-//! the Vita's NGS synthesizer uses. It is pure compute with no dependencies, so it
-//! builds identically for native and wasm.
+//! the Vita's NGS synthesizer uses. It is pure compute with no dependencies.
 //!
 //! Usage: build a decoder from the 4-byte config word carried in an AT9 stream's
 //! RIFF `fmt ` chunk, then decode one ATRAC9 frame at a time into interleaved
@@ -112,8 +111,8 @@ pub struct Atrac9Decoder {
     // whole thread inside `Atrac9Decoder::new`, with `dlmalloc` another 2.6% overall.
     //
     // `OnceLock` rather than `lazy_static`/`thread_local`: the crate is dependency-free by
-    // design and builds identically for native and wasm, and these are immutable plain data
-    // after construction, so one shared copy is sound on either.
+    // design, and these are immutable plain data after construction, so one
+    // shared copy is sound.
     codebooks: &'static Codebooks,
     trig: &'static Trig,
     windows: &'static Windows,
