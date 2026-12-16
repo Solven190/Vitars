@@ -201,14 +201,37 @@ struct ZipEntry {
     data_off: RefCell<Option<u64>>,
 }
 
-/// A zip's entries as files. Stored entries are byte ranges of the archive; a
-/// deflated entry is inflated whole on first touch and kept (a deflated pkg inside a
-/// zip is the one shape this cannot stream, and it says so by size).
+/// A zip's entries as files. Stored entries are byte ranges of the archive;
+/// deflated entries are inflated through one bounded cursor, so a retail file
+/// larger than phone memory still streams instead of being held whole.
 pub struct ZipSource {
     inner: Rc<dyn ByteSource>,
     path: String,
+    archive_size: u64,
     entries: HashMap<String, ZipEntry>,
-    inflated: RefCell<Option<(String, Rc<Vec<u8>>)>>,
+    inflate_cursor: RefCell<Option<InflateCursor>>,
+}
+
+/// Sequential inflate state for one deflated entry.
+///
+/// `pending` retains one output chunk. A
+/// backward read, or switching entries, restarts the stream; the common
+/// import path reads forward and never pays that cost.
+struct InflateCursor {
+    name: String,
+    data_off: u64,
+    comp_size: u64,
+    uncomp_size: u64,
+    comp_next: u64,
+    comp_consumed: u64,
+    input: Vec<u8>,
+    input_pos: usize,
+    state: Box<miniz_oxide::inflate::stream::InflateState>,
+    pending: Vec<u8>,
+    pending_pos: usize,
+    pending_start: u64,
+    output: Vec<u8>,
+    finished: bool,
 }
 
 const EOCD_SIG: u32 = 0x0605_4b50;
@@ -309,8 +332,9 @@ impl ZipSource {
         Ok(ZipSource {
             inner,
             path: path.to_string(),
+            archive_size: size,
             entries,
-            inflated: RefCell::new(None),
+            inflate_cursor: RefCell::new(None),
         })
     }
 
@@ -330,38 +354,225 @@ impl ZipSource {
         Ok(d)
     }
 
-    fn inflated(&self, name: &str, e: &ZipEntry) -> Result<Rc<Vec<u8>>, Error> {
-        if e.uncomp_size > 512 << 20 || e.comp_size > 512 << 20 {
-            return Err(Error::OutOfBounds("deflated zip entry too large"));
+    fn read_deflated(
+        &self,
+        name: &str,
+        e: &ZipEntry,
+        off: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, Error> {
+        let result = self.read_deflated_inner(name, e, off, buf);
+        if result.is_err() {
+            // A failed stream cannot be resumed safely: its state may have
+            // advanced past bytes the caller never received.
+            *self.inflate_cursor.borrow_mut() = None;
         }
-        if let Some((cached, v)) = &*self.inflated.borrow()
-            && cached == name
+        result
+    }
+
+    fn read_deflated_inner(
+        &self,
+        name: &str,
+        e: &ZipEntry,
+        off: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, Error> {
+        if off > e.uncomp_size || buf.is_empty() {
+            return Ok(0);
+        }
+        // An EOF read still validates the stream, including an empty entry.
+        let eof_probe = off == e.uncomp_size;
+        let read_off = if eof_probe && e.uncomp_size > 0 {
+            e.uncomp_size - 1
+        } else {
+            off
+        };
+        let want = if eof_probe {
+            usize::from(e.uncomp_size > 0)
+        } else {
+            buf.len().min((e.uncomp_size - off) as usize)
+        };
+        let mut scratch = [0u8; 1];
+        let buf = if eof_probe { &mut scratch[..] } else { buf };
+        let data_off = self.data_off(e)?;
+        if data_off
+            .checked_add(e.comp_size)
+            .is_none_or(|end| end > self.archive_size)
         {
-            return Ok(v.clone());
-        }
-        let d = self.data_off(e)?;
-        if d.saturating_add(e.comp_size) > self.inner.size(&self.path).unwrap_or(0) {
             return Err(Error::OutOfBounds("zip entry data"));
         }
-        let mut comp = vec![0u8; e.comp_size as usize];
-        let mut off = 0;
-        while off < comp.len() {
-            let got = self
-                .inner
-                .read_at(&self.path, d + off as u64, &mut comp[off..])?;
+
+        let mut slot = self.inflate_cursor.borrow_mut();
+        let restart = slot.as_ref().is_none_or(|cursor| {
+            cursor.name != name
+                || cursor.data_off != data_off
+                || cursor.comp_size != e.comp_size
+                || cursor.uncomp_size != e.uncomp_size
+                || read_off
+                    < cursor
+                        .pending_start
+                        .saturating_sub(cursor.pending_pos as u64)
+        });
+        if restart {
+            *slot = Some(InflateCursor {
+                name: name.to_string(),
+                data_off,
+                comp_size: e.comp_size,
+                uncomp_size: e.uncomp_size,
+                comp_next: 0,
+                comp_consumed: 0,
+                input: Vec::new(),
+                input_pos: 0,
+                state: miniz_oxide::inflate::stream::InflateState::new_boxed(
+                    miniz_oxide::DataFormat::Raw,
+                ),
+                pending: Vec::new(),
+                pending_pos: 0,
+                pending_start: 0,
+                output: vec![0; 256 << 10],
+                finished: false,
+            });
+        }
+        let cursor = slot.as_mut().expect("inflate cursor just created");
+        if e.uncomp_size == 0 {
+            if !cursor.finished {
+                self.fill_inflate(cursor)?;
+            }
+            return Ok(0);
+        }
+        if cursor.pending_start > read_off {
+            let back = (cursor.pending_start - read_off) as usize;
+            cursor.pending_pos -= back;
+            cursor.pending_start = read_off;
+        }
+        let mut copied = 0usize;
+        while copied < want {
+            let pos = read_off + copied as u64;
+            if cursor.pending_start < pos {
+                let available = cursor.pending.len() - cursor.pending_pos;
+                let discard = ((pos - cursor.pending_start) as usize).min(available);
+                cursor.pending_pos += discard;
+                cursor.pending_start += discard as u64;
+            }
+            if cursor.pending_pos < cursor.pending.len() {
+                let available = cursor.pending.len() - cursor.pending_pos;
+                let n = (want - copied).min(available);
+                buf[copied..copied + n]
+                    .copy_from_slice(&cursor.pending[cursor.pending_pos..cursor.pending_pos + n]);
+                cursor.pending_pos += n;
+                cursor.pending_start += n as u64;
+                copied += n;
+                continue;
+            }
+            cursor.pending.clear();
+            cursor.pending_pos = 0;
+            if cursor.finished {
+                break;
+            }
+            self.fill_inflate(cursor)?;
+        }
+        if copied < want && cursor.pending_start != e.uncomp_size {
+            return Err(Error::IntegrityCheck("zip deflate"));
+        }
+        if read_off + want as u64 == e.uncomp_size && !cursor.finished {
+            // The declared end can land exactly on an output-chunk boundary
+            // before the stream end is seen. Probe once so excess data is
+            // refused instead of silently truncated.
+            self.fill_inflate(cursor)?;
+            if !cursor.finished || cursor.pending_pos < cursor.pending.len() {
+                return Err(Error::IntegrityCheck("zip deflate"));
+            }
+        }
+        Ok(if eof_probe { 0 } else { copied })
+    }
+
+    fn fill_inflate(&self, cursor: &mut InflateCursor) -> Result<(), Error> {
+        const INPUT_CHUNK: u64 = 256 << 10;
+        const MAX_BUFFERED_INPUT: usize = 1 << 20;
+
+        loop {
+            if cursor.input_pos == cursor.input.len() {
+                cursor.input.clear();
+                cursor.input_pos = 0;
+            }
+            if cursor.input.is_empty() && cursor.comp_next < cursor.comp_size {
+                self.read_compressed(cursor, INPUT_CHUNK)?;
+            }
+
+            let flush = if cursor.comp_next == cursor.comp_size && cursor.input.is_empty() {
+                miniz_oxide::MZFlush::Finish
+            } else {
+                miniz_oxide::MZFlush::None
+            };
+            let result = miniz_oxide::inflate::stream::inflate(
+                &mut cursor.state,
+                &cursor.input[cursor.input_pos..],
+                &mut cursor.output,
+                flush,
+            );
+            cursor.input_pos += result.bytes_consumed;
+            cursor.comp_consumed += result.bytes_consumed as u64;
+            if result.bytes_written > 0 {
+                let produced_end =
+                    cursor.pending_start + (cursor.pending.len() - cursor.pending_pos) as u64;
+                if produced_end + result.bytes_written as u64 > cursor.uncomp_size {
+                    return Err(Error::IntegrityCheck("zip deflate"));
+                }
+                cursor
+                    .pending
+                    .extend_from_slice(&cursor.output[..result.bytes_written]);
+            }
+
+            match result.status {
+                Ok(miniz_oxide::MZStatus::StreamEnd) => {
+                    cursor.finished = true;
+                    if cursor.pending_start + (cursor.pending.len() - cursor.pending_pos) as u64
+                        != cursor.uncomp_size
+                        || cursor.comp_consumed != cursor.comp_size
+                    {
+                        return Err(Error::IntegrityCheck("zip deflate"));
+                    }
+                    return Ok(());
+                }
+                Ok(miniz_oxide::MZStatus::Ok) if result.bytes_written > 0 => return Ok(()),
+                Ok(miniz_oxide::MZStatus::Ok) if result.bytes_consumed > 0 => continue,
+                Ok(miniz_oxide::MZStatus::Ok) => {
+                    // No progress with the bytes at hand: bring in more, but
+                    // never let a corrupt stream turn the input buffer into
+                    // another whole-entry allocation.
+                    if cursor.comp_next >= cursor.comp_size {
+                        return Err(Error::IntegrityCheck("zip deflate"));
+                    }
+                    cursor.input.drain(..cursor.input_pos);
+                    cursor.input_pos = 0;
+                    if cursor.input.len() >= MAX_BUFFERED_INPUT {
+                        return Err(Error::IntegrityCheck("zip deflate"));
+                    }
+                    self.read_compressed(cursor, INPUT_CHUNK)?;
+                }
+                Ok(_) | Err(_) => return Err(Error::IntegrityCheck("zip deflate")),
+            }
+        }
+    }
+
+    fn read_compressed(&self, cursor: &mut InflateCursor, max: u64) -> Result<(), Error> {
+        let want = max.min(cursor.comp_size - cursor.comp_next) as usize;
+        let start = cursor.input.len();
+        cursor.input.resize(start + want, 0);
+        let mut filled = 0usize;
+        while filled < want {
+            let got = self.inner.read_at(
+                &self.path,
+                cursor.data_off + cursor.comp_next + filled as u64,
+                &mut cursor.input[start + filled..start + want],
+            )?;
             if got == 0 {
                 return Err(Error::OutOfBounds("zip entry data"));
             }
-            off += got;
+            filled += got;
         }
-        let out = miniz_oxide::inflate::decompress_to_vec_with_limit(
-            &comp,
-            (e.uncomp_size as usize).max(1),
-        )
-        .map_err(|_| Error::IntegrityCheck("zip deflate"))?;
-        let out = Rc::new(out);
-        *self.inflated.borrow_mut() = Some((name.to_string(), out.clone()));
-        Ok(out)
+        cursor.comp_next += want as u64;
+        Ok(())
     }
 }
 
@@ -388,16 +599,7 @@ impl ByteSource for ZipSource {
                 let d = self.data_off(e)?;
                 self.inner.read_at(&self.path, d + off, &mut buf[..want])
             }
-            8 => {
-                let data = self.inflated(path, e)?;
-                let off = off as usize;
-                if off >= data.len() {
-                    return Ok(0);
-                }
-                let n = buf.len().min(data.len() - off);
-                buf[..n].copy_from_slice(&data[off..off + n]);
-                Ok(n)
-            }
+            8 => self.read_deflated(path, e, off, buf),
             _ => Err(Error::BadMagic("zip method")),
         }
     }
@@ -1751,6 +1953,234 @@ mod tests {
         let src = MemSource { files };
         let decoded = zrif_beside(&src, "game/").unwrap().unwrap();
         assert_eq!(decoded.len(), 512);
+    }
+
+    fn pattern_at(off: u64, len: usize, seed: u64) -> Vec<u8> {
+        (0..len)
+            .map(|i| ((off + i as u64 + seed) % 251) as u8)
+            .collect()
+    }
+
+    fn compress_pattern(total: u64, seed: u64) -> Vec<u8> {
+        use miniz_oxide::deflate::core::{
+            CompressorOxide, TDEFLFlush, TDEFLStatus, compress, create_comp_flags_from_zip_params,
+        };
+
+        let flags = create_comp_flags_from_zip_params(1, 0, 0);
+        let mut compressor = CompressorOxide::new(flags);
+        let mut compressed = Vec::new();
+        let mut output = vec![0u8; 64 << 10];
+        let mut done = 0u64;
+        let pattern: Vec<u8> = (0..251 * 4096).map(|i| (i % 251) as u8).collect();
+        loop {
+            let chunk_len = (total - done).min(1 << 20) as usize;
+            let start = ((done + seed) % 251) as usize;
+            let mut chunk = Vec::with_capacity(chunk_len);
+            while chunk.len() < chunk_len {
+                let at = (start + chunk.len()) % pattern.len();
+                let n = (chunk_len - chunk.len()).min(pattern.len() - at);
+                chunk.extend_from_slice(&pattern[at..at + n]);
+            }
+            let mut input = chunk.as_slice();
+            let flush = if done + chunk_len as u64 == total {
+                TDEFLFlush::Finish
+            } else {
+                TDEFLFlush::None
+            };
+            loop {
+                let (status, consumed, written) =
+                    compress(&mut compressor, input, &mut output, flush);
+                input = &input[consumed..];
+                compressed.extend_from_slice(&output[..written]);
+                match status {
+                    TDEFLStatus::Done => {
+                        assert!(input.is_empty());
+                        return compressed;
+                    }
+                    TDEFLStatus::Okay if input.is_empty() => break,
+                    TDEFLStatus::Okay => {}
+                    _ => panic!("test compressor failed: {status:?}"),
+                }
+            }
+            done += chunk_len as u64;
+        }
+    }
+
+    fn deflated_zip(entries: &[(&str, Vec<u8>, u64)]) -> Vec<u8> {
+        let mut zip = Vec::new();
+        let mut central = Vec::new();
+        for (name, comp, uncomp_size) in entries {
+            let local_off = zip.len() as u32;
+            zip.extend_from_slice(&LOCAL_SIG.to_le_bytes());
+            zip.extend_from_slice(&20u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&8u16.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(*uncomp_size as u32).to_le_bytes());
+            zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(name.as_bytes());
+            zip.extend_from_slice(comp);
+
+            central.extend_from_slice(&CDIR_SIG.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&8u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(*uncomp_size as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&local_off.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let cd_off = zip.len() as u32;
+        let cd_len = central.len() as u32;
+        zip.extend_from_slice(&central);
+        zip.extend_from_slice(&EOCD_SIG.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&cd_len.to_le_bytes());
+        zip.extend_from_slice(&cd_off.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip
+    }
+
+    fn zip_source(zip: Vec<u8>) -> ZipSource {
+        let mut files = HashMap::new();
+        files.insert("game.zip".to_string(), zip);
+        ZipSource::open(Rc::new(MemSource { files }), "game.zip").expect("open zip")
+    }
+
+    #[test]
+    fn a_large_deflated_zip_entry_streams_past_the_former_cap() {
+        // Retail titles carry single deflated files over 512 MiB. Inflating one
+        // whole both rejected those titles and put the entry in phone memory;
+        // the source must stream it in bounded chunks instead.
+        let total = (512 << 20) + 12_345;
+        let zip = deflated_zip(&[("big.bin", compress_pattern(total, 7), total)]);
+        let src = zip_source(zip);
+        let mut buf = vec![0u8; 8192];
+
+        assert_eq!(src.read_at("big.bin", 0, &mut buf).unwrap(), buf.len());
+        assert_eq!(buf, pattern_at(0, buf.len(), 7));
+        let middle = 256 << 20;
+        assert_eq!(src.read_at("big.bin", middle, &mut buf).unwrap(), buf.len());
+        assert_eq!(buf, pattern_at(middle, buf.len(), 7));
+        let tail = total - buf.len() as u64;
+        assert_eq!(src.read_at("big.bin", tail, &mut buf).unwrap(), buf.len());
+        assert_eq!(buf, pattern_at(tail, buf.len(), 7));
+        assert_eq!(src.read_at("big.bin", total, &mut buf).unwrap(), 0);
+        assert_eq!(src.read_at("big.bin", 0, &mut buf).unwrap(), buf.len());
+        assert_eq!(buf, pattern_at(0, buf.len(), 7));
+    }
+
+    #[test]
+    fn deflated_zip_entries_support_random_access_and_switching() {
+        let first_len = 300_001u64;
+        let second_len = 200_003u64;
+        let zip = deflated_zip(&[
+            ("first.bin", compress_pattern(first_len, 11), first_len),
+            ("second.bin", compress_pattern(second_len, 29), second_len),
+        ]);
+        let src = zip_source(zip);
+        let mut buf = vec![0u8; 65_537];
+
+        for off in [0, 65_537, 131_074] {
+            assert_eq!(src.read_at("first.bin", off, &mut buf).unwrap(), buf.len());
+            assert_eq!(buf, pattern_at(off, buf.len(), 11));
+        }
+        assert_eq!(src.read_at("first.bin", 123, &mut buf).unwrap(), buf.len());
+        assert_eq!(buf, pattern_at(123, buf.len(), 11));
+        assert_eq!(
+            src.read_at("second.bin", 100_000, &mut buf).unwrap(),
+            buf.len()
+        );
+        assert_eq!(buf, pattern_at(100_000, buf.len(), 29));
+        let tail = first_len - 100;
+        let mut tail_buf = vec![0u8; 200];
+        assert_eq!(src.read_at("first.bin", tail, &mut tail_buf).unwrap(), 100);
+        assert_eq!(tail_buf[..100], pattern_at(tail, 100, 11));
+    }
+
+    #[test]
+    fn a_deflated_zip_entry_must_match_its_declared_size() {
+        for declared in [999, 1001] {
+            let zip = deflated_zip(&[("bad.bin", compress_pattern(1000, 3), declared)]);
+            let src = zip_source(zip);
+            let mut buf = vec![0u8; 2000];
+            assert!(
+                matches!(
+                    src.read_at("bad.bin", 0, &mut buf),
+                    Err(Error::IntegrityCheck("zip deflate"))
+                ),
+                "declared size {declared} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_deflated_zip_entry_cannot_be_retried_from_poisoned_state() {
+        for declared in [999, 1001] {
+            let zip = deflated_zip(&[("bad.bin", compress_pattern(1000, 3), declared)]);
+            let src = zip_source(zip);
+            let mut buf = vec![0u8; 2000];
+            assert!(src.read_at("bad.bin", 0, &mut buf).is_err());
+            assert!(
+                src.read_at("bad.bin", 0, &mut buf[..10]).is_err(),
+                "declared size {declared} must stay refused on retry"
+            );
+        }
+    }
+
+    #[test]
+    fn excess_deflated_data_at_an_output_boundary_is_refused() {
+        let declared = 256 << 10;
+        let zip = deflated_zip(&[("bad.bin", compress_pattern(declared * 2, 9), declared)]);
+        let src = zip_source(zip);
+        let mut buf = vec![0u8; declared as usize];
+        assert!(matches!(
+            src.read_at("bad.bin", 0, &mut buf),
+            Err(Error::IntegrityCheck("zip deflate"))
+        ));
+    }
+
+    #[test]
+    fn trailing_and_empty_deflated_zip_entries_are_validated() {
+        let mut comp = compress_pattern(1000, 13);
+        comp.push(0);
+        let src = zip_source(deflated_zip(&[("bad.bin", comp, 1000)]));
+        let mut buf = vec![0u8; 2000];
+        assert!(src.read_at("bad.bin", 0, &mut buf).is_err());
+
+        let src = zip_source(deflated_zip(&[("empty.bin", compress_pattern(0, 0), 0)]));
+        assert_eq!(src.read_at("empty.bin", 0, &mut buf).unwrap(), 0);
+
+        let src = zip_source(deflated_zip(&[("bad.bin", compress_pattern(1000, 0), 0)]));
+        assert!(src.read_at("bad.bin", 0, &mut buf).is_err());
+    }
+
+    #[test]
+    fn a_truncated_deflated_zip_entry_is_refused() {
+        let mut comp = compress_pattern(100_000, 5);
+        comp.truncate(comp.len() / 2);
+        let zip = deflated_zip(&[("bad.bin", comp, 100_000)]);
+        let src = zip_source(zip);
+        let mut buf = vec![0u8; 100_000];
+        assert!(matches!(
+            src.read_at("bad.bin", 0, &mut buf),
+            Err(Error::IntegrityCheck("zip deflate"))
+        ));
     }
 
     #[test]
