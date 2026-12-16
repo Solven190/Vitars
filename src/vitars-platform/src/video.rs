@@ -326,7 +326,7 @@ impl VideoDecode for VideoDecoder {
 /// arrive"). So this changes WHEN a picture appears, never whether one does, and the guest
 /// parks in exactly the case it was already parked in.
 ///
-/// # >>> AND NEITHER SIDE MAY EVER BLOCK ON THE OTHER, which the first version got wrong
+/// # AND NEITHER SIDE MAY EVER BLOCK ON THE OTHER, which the first version got wrong
 ///
 /// It used bounded channels both ways, on the reasoning that a caller which stops polling
 /// should not be able to make the worker allocate a movie's worth of pictures. What that

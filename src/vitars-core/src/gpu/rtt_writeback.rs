@@ -1384,7 +1384,7 @@ fn writeback_owns(addr: u32, unwritten: impl FnOnce() -> bool) -> bool {
 
 /// What the write-back last LEFT at this address: a fingerprint of the first row it wrote.
 ///
-/// # >>> A DEFERRED WRITE MUST CHECK THAT THE DESTINATION IS STILL ITS OWN
+/// # A DEFERRED WRITE MUST CHECK THAT THE DESTINATION IS STILL ITS OWN
 ///
 /// [`writeback_owns`] decides ONCE, the first time an address is seen, and after that the
 /// answer is latched. That is right for the question it asks ("did the guest compose here

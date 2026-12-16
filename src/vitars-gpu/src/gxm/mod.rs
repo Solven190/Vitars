@@ -584,7 +584,7 @@ fn drain_if_at_cap<K, V>(map: &mut HashMap<K, V>, cap: usize, out: &mut Vec<V>) 
 /// stayed FLAT at 487 MB, and was killed with no error, no crash event and nothing in
 /// any log. A limit that does not track the resource it is limiting is not a limit.
 ///
-/// # >>> THE FIGURE IS THE CONSOLE'S, NOT A TITLE'S
+/// # THE FIGURE IS THE CONSOLE'S, NOT A TITLE'S
 /// This was 256 MB, justified as "comfortably above this title's working set". It was
 /// fitted to a MENU. A race on the same title thrashes at that budget - MEASURED on the
 /// user's device at **83% of decodes being re-decodes of something just evicted**, and on

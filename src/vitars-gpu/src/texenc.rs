@@ -495,7 +495,7 @@ pub fn last_raw_refusal() -> &'static str {
 ///   3. as much of [`RAW_BATCH_SRC_WINDOW`] as is SPARE under [`RAW_SCRATCH_BUDGET`], which is
 ///      what lets several expansions share one submit - see [`RawBatch`].
 ///
-/// # >>> THERE IS A REAL DEFECT HERE AND THE OBVIOUS FIX MOVES THE PICTURE. DO NOT RE-APPLY IT.
+/// # THERE IS A REAL DEFECT HERE AND THE OBVIOUS FIX MOVES THE PICTURE. DO NOT RE-APPLY IT.
 ///
 /// The defect: rules 1 and 2 can between them ask for more than the budget has left, and the
 /// caller's response to a total over budget is to REFUSE the texture to the CPU decode. So a
@@ -780,7 +780,7 @@ impl Transcoder {
     /// decoded video frame is the one texture whose content changes every frame, so its
     /// conversion is paid per frame and no cache can help.
     ///
-    /// # >>> WHAT A PER-FRAME PATH MUST NOT DO, and this one used to do all of it
+    /// # WHAT A PER-FRAME PATH MUST NOT DO, and this one used to do all of it
     ///
     /// Everything here happens thirty times a second for as long as a movie runs, so an
     /// allocation is not a one-off cost, it is a rate. The first version copied the picture
@@ -2412,7 +2412,7 @@ fn etc2_texture(
 
 /// Record the buffer-to-texture copy for every level of a finished chain.
 ///
-/// # >>> THE COPY EXTENT IS THE LEVEL'S PHYSICAL SIZE, NOT ITS LOGICAL ONE.
+/// # THE COPY EXTENT IS THE LEVEL'S PHYSICAL SIZE, NOT ITS LOGICAL ONE.
 /// This is the whole content of this function and it shipped wrong. WebGPU validates a
 /// compressed copy against the level's PHYSICAL extent - the logical size rounded UP to whole
 /// blocks - and requires `copySize` to be a multiple of the block size. A 2x2 mip level of a

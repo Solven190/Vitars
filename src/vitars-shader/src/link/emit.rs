@@ -2322,7 +2322,7 @@ pub(crate) fn arm_on(name: &str) -> bool {
 
 /// An arm that has more than two positions, as a trimmed static string. `None` is the default.
 ///
-/// # >>> IT MUST BE READABLE WITHOUT AN ENVIRONMENT, AND THAT IS NOT A CONVENIENCE
+/// # IT MUST BE READABLE WITHOUT AN ENVIRONMENT, AND THAT IS NOT A CONVENIENCE
 /// A host embedder (the Android shell) supplies knobs through [`set_arm`] rather than
 /// `std::env`, so an arm readable only from the environment would be hardwired ON there
 /// and could not be taken at all. The bug that made this urgent - a phone whose driver

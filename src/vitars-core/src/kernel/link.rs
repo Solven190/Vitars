@@ -1155,7 +1155,7 @@ fn find_process_param(image: &[u8], image_base: u32, m: &Module) -> Option<u32> 
 /// Copy a segment's file-backed bytes into the combined image at its rebased
 /// address (the `.bss` tail past `data.len()` stays zero).
 ///
-/// # >>> A SEGMENT THAT DOES NOT FIT IS REPORTED, NOT DROPPED
+/// # A SEGMENT THAT DOES NOT FIT IS REPORTED, NOT DROPPED
 /// The bounds test used to be a bare `if`, so a segment landing outside the image was skipped
 /// in silence and every byte it carried read back as ZERO - which is indistinguishable from
 /// `.bss`, from a static the title never initialises, and from a field some later code was
@@ -1204,7 +1204,7 @@ fn var_addend_on() -> bool {
 /// `MOVW`/`MOVT` pair that materializes the address in a register (and its ARM-mode
 /// twin, codes 43/44, from a title built for ARM state), and `ABS32` for a plain pointer word.
 ///
-/// # >>> THE CODE WORD'S HIGH HALF IS AN ADDEND, AND C++ RTTI DEPENDS ON IT.
+/// # THE CODE WORD'S HIGH HALF IS AN ADDEND, AND C++ RTTI DEPENDS ON IT.
 /// This read "the addend is always zero for a variable import" and wrote the bare symbol.
 /// MEASURED on an action title: 1,747 of its ABS32 sites carry `code_word = 0x00080201` - type 2
 /// (`ABS32`) in byte 1, and **8** in the high half. They are `type_info` objects importing

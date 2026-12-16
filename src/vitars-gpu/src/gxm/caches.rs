@@ -182,7 +182,7 @@ pub(super) fn mips_for_seam(texel: TexelSeam) -> bool {
 /// few hundred; the cap only fires on a title whose geometry genuinely changes every
 /// frame, where the cache would not have helped anyway.
 ///
-/// # >>> THAT LAST CLAUSE IS AN ASSUMPTION, AND A DEVICE DUMP PUT IT IN DOUBT
+/// # THAT LAST CLAUSE IS AN ASSUMPTION, AND A DEVICE DUMP PUT IT IN DOUBT
 /// A 78-second phone run reported `packed geometry (by content) 103x/115758 entries` - the
 /// cap firing every three quarters of a second and shedding a quarter of the cache each
 /// time, with the map sitting at 3,077 entries when it was read. Two completely different

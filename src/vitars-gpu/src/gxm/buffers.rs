@@ -104,7 +104,7 @@ impl BufferPool {
     /// Create through the pool: a hit is free, a miss is the allocation that was going to
     /// happen anyway, counted so the panel can say which it was.
     ///
-    /// # >>> AND THE MISS IS ZERO-INITIALISED ON THE GPU BEFORE ANYONE WRITES IT
+    /// # AND THE MISS IS ZERO-INITIALISED ON THE GPU BEFORE ANYONE WRITES IT
     /// `VITARS_GXM_BUFFER_PREINIT=0` takes this off, which is the A/B.
     ///
     /// WebGPU guarantees a new buffer reads as zero, so an implementation must clear one

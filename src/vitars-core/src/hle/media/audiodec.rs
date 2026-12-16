@@ -6,7 +6,7 @@
 //! to be recovered from the call sites is which of them this title uses and what it does
 //! with the results, and that is recorded on each handler.
 //!
-//! # >>> HOW A SYNCHRONOUS GUEST API IS SERVED BY AN ASYNCHRONOUS DECODER
+//! # HOW A SYNCHRONOUS GUEST API IS SERVED BY AN ASYNCHRONOUS DECODER
 //!
 //! `sceAudiodecDecode` must fill `pPcm` before it returns. In a browser the host decoder
 //! answers on a callback that only runs when the worker returns to the event loop, so

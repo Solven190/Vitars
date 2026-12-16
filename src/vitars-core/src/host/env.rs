@@ -1041,7 +1041,7 @@ pub(super) const GUEST_IPC_MILLI: u64 = 1_000;
 /// See [`VitaState::charge_cpu_quantum`] for why the game clock must advance for CPU work
 /// at all.
 ///
-/// # >>> DERIVED FROM THE DEVICE, NOT FITTED TO A RUN
+/// # DERIVED FROM THE DEVICE, NOT FITTED TO A RUN
 /// `QUANTUM_ARM` guest instructions, a 444 MHz core, and an instruction per cycle. That is
 /// the whole derivation, and every term in it is either measured or a stated claim about
 /// the hardware. Nothing here is tuned to make a particular title behave.

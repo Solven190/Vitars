@@ -519,7 +519,7 @@ pub(super) fn report_forced_negw(target: u32) {
 /// times the attachment size is the memory traffic the phone pays that a desktop barely
 /// notices.
 ///
-/// # >>> ONCE PER PASS SHAPE, NOT ONCE PER RUN
+/// # ONCE PER PASS SHAPE, NOT ONCE PER RUN
 /// This fired exactly once for a whole run, which on a title whose frame carries FIFTEEN
 /// passes described the first one and never mentioned the other fourteen - and the first
 /// pass a frame encodes is routinely a small offscreen one, not the pass the splits are in

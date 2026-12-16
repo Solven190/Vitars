@@ -654,7 +654,7 @@ fn validate_imad_step_pairs(instrs: &mut [crate::ir::Instr]) {
 
 /// Which OUTPUT-bank lanes a decoded program writes, as a bitmap indexed by lane.
 ///
-/// # >>> AN F16 INSTRUCTION'S CHANNELS ARE HALVES, NOT LANES
+/// # AN F16 INSTRUCTION'S CHANNELS ARE HALVES, NOT LANES
 /// Channel `c` of a half-precision instruction is half `c & 1` of register `base + (c >> 1)` -
 /// the emitter's own rule, documented at `wgsl::emit_body` and pinned by
 /// `f16_instruction_addresses_half_lanes_of_a_register_pair`. Counting it as `base + c`

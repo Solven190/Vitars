@@ -694,7 +694,7 @@ pub fn word_reads(phase: Phase) -> u64 {
 /// millisecond spent copying is a volume problem (copy less) and a millisecond spent
 /// per call is an overhead problem (call less), and the two have no fix in common.
 ///
-/// # >>> COUNTED ALWAYS, WHICH IS THE POINT
+/// # COUNTED ALWAYS, WHICH IS THE POINT
 /// This used to be gated on [`enabled`], i.e. on `VITARS_PERF`, so a run without the
 /// knob could not report a single phase figure of any kind, and a device capture showed
 /// only two totals with nothing between them.

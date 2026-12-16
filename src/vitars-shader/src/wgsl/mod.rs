@@ -839,7 +839,7 @@ impl Dest<'_> {
 /// [`Op::CmovU8`]: `dest.byte[c] = test(A) ? B.byte[c] : C.byte[c]` over the sources in their
 /// LISTED order `[A, B, C]`, with the test on A's TOP byte.
 ///
-/// # >>> THE TEST IS THE FIRST-LISTED SOURCE, AND THE OLD READING GAVE EVERY SECOND BONE INDEX 0
+/// # THE TEST IS THE FIRST-LISTED SOURCE, AND THE OLD READING GAVE EVERY SECOND BONE INDEX 0
 ///
 /// The listed order is `[src1, src2, src0]` by the decoder's field names, and this used to test
 /// the THIRD one (`src0`) on byte 0 and take the FIRST when it held. Every one of the corpus's 52

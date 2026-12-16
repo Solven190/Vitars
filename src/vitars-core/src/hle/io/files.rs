@@ -431,7 +431,7 @@ pub const FD_STDERR: i32 = 2;
 /// miss the file stored as `settings/foo.ini` and take its file-missing (often fatal)
 /// path.
 ///
-/// # >>> THE SEPARATOR AFTER A MOUNT IS OPTIONAL, AND TREATING IT AS PART OF THE PATH
+/// # THE SEPARATOR AFTER A MOUNT IS OPTIONAL, AND TREATING IT AS PART OF THE PATH
 /// # LOSES SAVES.
 /// On a Vita the colon IS the separator: `savedata0:foo.bin` and `savedata0:/foo.bin`
 /// name the same file, and a title uses whichever spelling its own string-joining

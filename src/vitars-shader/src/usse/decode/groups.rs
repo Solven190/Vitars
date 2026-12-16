@@ -753,7 +753,7 @@ pub(super) fn imad_step_src0_bank(ext: bool, sel: u32) -> Bank {
 ///
 /// the pair sums to exactly `src0 * src1 + src2`, and every instruction in it does real work.
 ///
-/// # >>> WHICH SOURCE IS THE 16-BIT ONE: `src1`
+/// # WHICH SOURCE IS THE 16-BIT ONE: `src1`
 /// SGX543 builds a 32-bit multiply-add as two `32x16+32` steps (the vendor feature is named for
 /// exactly that), and a PAIR has the same value whichever source feeds the 16-bit input - so
 /// only a LONE step says which. This read `src0` halved until the evidence below; the old

@@ -503,7 +503,7 @@ pub fn depth_format() -> wgpu::TextureFormat {
 /// How many bytes of GPU texture the view cache may RETAIN, as opposed to how many the
 /// re-encode gate is allowed to believe are available. `VITARS_TEX_RETAIN_MB` overrides it.
 ///
-/// # >>> THE BUDGET AND THE RETENTION BOUND WERE ONE NUMBER, AND THEY ARE TWO QUESTIONS
+/// # THE BUDGET AND THE RETENTION BOUND WERE ONE NUMBER, AND THEY ARE TWO QUESTIONS
 ///
 /// [`tex_cache_budget_bytes`] is the CONSOLE's resident ceiling, and it has a second job that
 /// has nothing to do with retention: [`texture_budget_pressure`] reads it to decide whether a
@@ -563,7 +563,7 @@ pub(crate) fn tex_retain_budget_bytes() -> usize {
 /// `18446744073709551615` restores the old "forever" (the rule above); `0` = the oldest rule,
 /// where anything this frame did not use was a candidate.
 ///
-/// # >>> 600 FRAMES, NOT FOREVER: "FOREVER" MEANT "UNTIL THE 477 MB BUDGET"
+/// # 600 FRAMES, NOT FOREVER: "FOREVER" MEANT "UNTIL THE 477 MB BUDGET"
 /// With idle entries protected for ever the retention bound shed only superseded ones, so the
 /// view cache sat at the texture BUDGET, not at the working set. MEASURED on a first-person
 /// shooter's level in the desktop browser, one build, this knob the only difference (with the
@@ -719,7 +719,7 @@ pub(crate) fn forced_pass_split() -> Option<usize> {
 /// `VITARS_GXM_DEST_SPLIT_AB=<n>`: alternate the destination-colour pass SPLIT on and off every
 /// `n` frames, and report the GPU time each arm measured. Off (0/unset) is the normal renderer.
 ///
-/// # >>> WHY AN IN-RUN ALTERNATION AND NOT TWO RUNS
+/// # WHY AN IN-RUN ALTERNATION AND NOT TWO RUNS
 /// The question is what ~230 render-pass splits a frame cost a TILING GPU, and the only machine
 /// that can answer it is a phone. But a phone's GPU time swings with what is on screen - a
 /// close-up and a wide field are not the same frame - so two runs, or a run against a diagnostic
@@ -744,7 +744,7 @@ pub(crate) fn forced_pass_split() -> Option<usize> {
 /// `VITARS_GXM_ARENA_FLOOR_KB=<n>`: the smallest arena buffer the renderer will create.
 /// **Default 4 KB, which is what this always did.**
 ///
-/// # >>> RAISING IT IS MEASURED AND NULL ON THIS MACHINE - the arm is kept for the DEVICE
+/// # RAISING IT IS MEASURED AND NULL ON THIS MACHINE - the arm is kept for the DEVICE
 /// The mechanism behind it is real and is recorded on `GxmRenderer::cap_for`: a buffer's FIRST
 /// write costs hundreds of milliseconds where the same bytes written again to the same buffer
 /// cost a tenth of one. The inference was that an arena climbing a ladder of ever-bigger
@@ -830,7 +830,7 @@ pub(crate) fn gxm_staging_on() -> bool {
 /// vertex/index/uniform arenas are kept and rotated, one per frame. **Default 1 - the single
 /// buffer per pass ordinal this has always used.** `n > 1` rotates.
 ///
-/// # >>> A FALSIFIER, NOT A FIX. THE HYPOTHESIS BEHIND IT IS REFUTED; READ THIS BEFORE RAISING IT
+/// # A FALSIFIER, NOT A FIX. THE HYPOTHESIS BEHIND IT IS REFUTED; READ THIS BEFORE RAISING IT
 /// It was built for one measurement: on the user's phone, a gameplay window of a retail
 /// fighting title, a single `queue.write_buffer` of 298 KB BLOCKED for 309.6 ms - the whole of
 /// that frame's 312 ms encode - while the GPU's own timestamp query read 13.1 ms against a
@@ -1306,7 +1306,7 @@ pub(crate) fn begin_poison_generation() {
 /// Learn from a WebGPU uncaptured error which shader pair the DEVICE could not build, so the
 /// next frame can leave that one draw out instead of losing the whole picture.
 ///
-/// # >>> ONE REFUSED PIPELINE BLANKS THE ENTIRE FRAME, AND THAT IS THE FAILURE THIS PREVENTS
+/// # ONE REFUSED PIPELINE BLANKS THE ENTIRE FRAME, AND THAT IS THE FAILURE THIS PREVENTS
 /// A `setPipeline` with an invalid pipeline invalidates the render pass, which invalidates the
 /// command buffer, which makes `queue.submit` a no-op. So a device that refuses FOUR of a
 /// title's shader pairs does not lose four objects - it loses **every** draw of every frame,

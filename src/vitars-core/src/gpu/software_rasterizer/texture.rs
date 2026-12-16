@@ -435,7 +435,7 @@ pub(super) fn note_inline_encode(ms: f64) {
 /// A CPU block encode that stopped at a block boundary because the frame's budget ran out, with
 /// everything needed to carry on where it left off.
 ///
-/// # >>> WHAT THE BUDGET ALONE COULD NOT BOUND
+/// # WHAT THE BUDGET ALONE COULD NOT BOUND
 /// `VITARS_TEX_ENCODE_BUDGET_MS` is checked BEFORE an encode and never during it, so a frame
 /// can always run ONE encode however long that one takes: the worst build frame went 226.8 ms ->
 /// 45.6, and the whole of the 45.6 that was left is a single large texture. `transcoded_source`

@@ -153,7 +153,7 @@ fn whole_word_copy_source(instr: &Instr, prec: Prec) -> Option<&Operand> {
 /// number - or hides a real difference in the low half entirely. The runner has to know which
 /// view a lane holds before it can say whether the two sides agree, so the case carries it.
 ///
-/// # >>> WHAT A LANE HOLDS IS NOT WHAT ITS LAST WRITER'S PRECISION FIELD SAYS
+/// # WHAT A LANE HOLDS IS NOT WHAT ITS LAST WRITER'S PRECISION FIELD SAYS
 ///
 /// This asked each instruction what precision IT operates at and believed the answer for the
 /// lane. A full-precision MOVE breaks that: it copies a whole 32-bit word, and if the word held

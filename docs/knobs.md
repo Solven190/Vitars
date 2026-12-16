@@ -130,7 +130,7 @@ during boot.
 | `VITARS_GXM_ARENA_POOL` | src/vitars-gpu/src/gxm/vertex.rs | `VITARS_GXM_ARENA_POOL=1` pools the six per-pass staging arenas. |
 | `VITARS_GXM_ARENA_REPEAT` | src/vitars-gpu/src/gpu_state.rs | `VITARS_GXM_ARENA_REPEAT=1` - count how many of the bytes uploaded into the per-pass geometry arenas are BYTE-IDENTICAL to what the same arena was given last frame. |
 | `VITARS_GXM_BACKGROUND_DEPTH` | src/vitars-core/src/gpu/software_rasterizer/builder.rs | The depth a scene's pass starts from: its surface's `backgroundDepth` (see `RenderScene::depth_clear`), 1.0 with no surface, and 1.0 under `VITARS_GXM_BACKGROUND_DEPTH=0`. |
-| `VITARS_GXM_BUFFER_PREINIT` | src/vitars-gpu/src/gxm/buffers.rs | # >>> AND THE MISS IS ZERO-INITIALISED ON THE GPU BEFORE ANYONE WRITES IT `VITARS_GXM_BUFFER_PREINIT=0` takes this off, which is the A/B. |
+| `VITARS_GXM_BUFFER_PREINIT` | src/vitars-gpu/src/gxm/buffers.rs | # AND THE MISS IS ZERO-INITIALISED ON THE GPU BEFORE ANYONE WRITES IT `VITARS_GXM_BUFFER_PREINIT=0` takes this off, which is the A/B. |
 | `VITARS_GXM_COLOR_MASK_ORDER` | src/vitars-gpu/src/gxm/pipeline_state.rs | `VITARS_GXM_COLOR_MASK_ORDER=0` restores the old order (the negative control). |
 | `VITARS_GXM_DEPTH_ENC` | src/vitars-gpu/src/gxm/mod.rs | Which value a later pass reads out of a render target's depth (`VITARS_GXM_DEPTH_ENC`), matching the `mode` branch in [`GXM_DEPTH_SHADER`]. |
 | `VITARS_GXM_DEST_COALESCE` | src/vitars-gpu/src/gpu_state.rs | `VITARS_GXM_DEST_COALESCE=0`: cut the pass and take a WHOLE destination copy in front of every destination reader, as before. |

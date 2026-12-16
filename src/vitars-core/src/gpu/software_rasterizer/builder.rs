@@ -1091,7 +1091,7 @@ pub(super) fn report_color_surface_format(c: &crate::capture::ColorSurface) {
 /// The decode cache's byte budget. `VITARS_DECODE_CACHE_MB` overrides it; `=256` is the arm
 /// back to the old default.
 ///
-/// # >>> 96 MB: EVERY ENTRY HOLDS ITS BYTES TWICE, AND THE GPU ALREADY HAS A THIRD COPY
+/// # 96 MB: EVERY ENTRY HOLDS ITS BYTES TWICE, AND THE GPU ALREADY HAS A THIRD COPY
 /// An entry pins its SOURCE snapshot (the key's identity) and its `GxmTexture`, whose
 /// passthrough blocks are a re-packed COPY of those bytes (`passthrough_source`). On the
 /// recompiler path the texture is already on the GPU under a content key, so past one frame's

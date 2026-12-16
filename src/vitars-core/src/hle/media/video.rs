@@ -1318,7 +1318,7 @@ pub fn movie_audio_report() -> Option<String> {
 /// How many decoded frames to hold for a title that is not collecting them. One AAC frame
 /// is about 21 ms of audio (4 KB of stereo PCM), so this is about 22 s and 4 MB at most.
 ///
-/// # >>> THE QUEUE FOLLOWS THE TITLE'S DEMUX, NOT ITS DECODE - AND A DEMUX READS AHEAD.
+/// # THE QUEUE FOLLOWS THE TITLE'S DEMUX, NOT ITS DECODE - AND A DEMUX READS AHEAD.
 /// Units are submitted when the title's demux thread READS them (`pump_movie_audio`), and a
 /// title's decode thread asks for them later. This was 24 (half a second), sized for a
 /// decoder pipeline. MEASURED (an arcade fighter's intro, `QUEUED_AT_TAKE_MAX`): the queue is

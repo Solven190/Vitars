@@ -977,7 +977,7 @@ pub(super) fn tex_memo_per_scene() -> bool {
 /// Say that a set-cache hit's stored bindings did not match the probe's. Treated as a miss, so
 /// it costs a rebuild and never an answer.
 ///
-/// # >>> THIS IS PROBABLY NOT A HASH COLLISION, AND THE REPORT SAID IT WAS
+/// # THIS IS PROBABLY NOT A HASH COLLISION, AND THE REPORT SAID IT WAS
 /// It fired on a 78-second phone run, which for a genuine 64-bit collision over a few thousand
 /// binding sets is not credible. Look at what the two sides actually use:
 ///
@@ -1309,7 +1309,7 @@ pub(super) fn lru_victims<K: Copy + Eq + std::hash::Hash, V>(
 /// when this does fire it costs a full re-decode, and it used to say so only at `info`.
 /// `VITARS_SNAPSHOT_BUDGET_MB` overrides it; `=192` is the arm back to the old default.
 ///
-/// # >>> 96 MB, BECAUSE THE WASM HEAP IS WHAT KILLS A PHONE TAB AND IT NEVER SHRINKS
+/// # 96 MB, BECAUSE THE WASM HEAP IS WHAT KILLS A PHONE TAB AND IT NEVER SHRINKS
 /// A first-person shooter crashed the phone's tab ("Aw, Snap!"). On the desktop browser its
 /// heap owner ledger (`VITARS_HEAP_OWNERS`) put **232 MB** of the Rust heap in texture
 /// snapshots, against a frame that binds ~54-90 MB of texture. MEASURED with this at 96 and the

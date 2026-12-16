@@ -893,8 +893,7 @@ mod tests {
         }
     }
 
-    // -- open -------------------------------------------------------------------
-
+    // open
     /// A host with no location provider reports the API's own PROVIDER_UNAVAILABLE and
     /// does NOT write a handle - the retail call site passes a word holding 0xffffffff,
     /// and leaving it alone is what keeps a failed open from looking like a successful
@@ -964,8 +963,7 @@ mod tests {
         assert_ne!(a, b);
     }
 
-    // -- close / term -----------------------------------------------------------
-
+    // close / term
     #[test]
     fn close_rejects_a_handle_it_never_issued() {
         let mut r = Run::new(LocationPermission::NotAsked, None);
@@ -1006,8 +1004,7 @@ mod tests {
         assert_eq!(r.call(close, &[a]), SCE_LOCATION_ERROR_INVALID_HANDLE);
     }
 
-    // -- the confirm dialog -----------------------------------------------------
-
+    // the confirm dialog
     /// Before any Confirm the dialog is IDLE, and asking for a result reports that none
     /// is stored - as an error AND as the value, so both kinds of caller agree.
     #[test]
@@ -1107,8 +1104,7 @@ mod tests {
         assert_eq!(r.word(0x200), DIALOG_STATUS_IDLE);
     }
 
-    // -- get_location -----------------------------------------------------------
-
+    // get_location
     /// The struct layout, field by field, at the offsets `psp2/location.h` fixes. This
     /// is the test that catches a mis-sized or mis-ordered field, which is the failure a
     /// title cannot report - it simply drives to the wrong place.
@@ -1185,8 +1181,7 @@ mod tests {
         assert_eq!(r.bytes[0x200..0x230], r.bytes[0x240..0x270]);
     }
 
-    // -- the rest of the surface ------------------------------------------------
-
+    // the rest of the surface
     #[test]
     fn get_method_reports_back_what_open_was_given() {
         let mut r = Run::new(LocationPermission::NotAsked, None);

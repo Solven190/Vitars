@@ -327,7 +327,7 @@ impl GxmRenderer {
     /// Shared with [`GxmRenderer::ensure_gxp_arena`] so both arena pools grow on the same
     /// schedule: geometrically, so a steadily-larger frame does not reallocate every time.
     ///
-    /// # >>> A BUFFER'S FIRST WRITE IS THE EXPENSIVE ONE, and this is where that is recorded
+    /// # A BUFFER'S FIRST WRITE IS THE EXPENSIVE ONE, and this is where that is recorded
     /// Measured in the browser, each slow write against its own control taken immediately
     /// after it, on the same buffer, on the same thread:
     ///

@@ -291,7 +291,7 @@ pub fn texture_budget_pressure() -> bool {
 /// The decoded texels of a [`GxmTexture`] - produced the FIRST time something reads them, and
 /// never produced at all when nothing does.
 ///
-/// # >>> THE DECODE WAS UNCONDITIONAL, AND THE PATH THAT SHIPS THROWS IT AWAY
+/// # THE DECODE WAS UNCONDITIONAL, AND THE PATH THAT SHIPS THROWS IT AWAY
 /// Every bound texture was expanded to RGBA8 the moment it was captured, and the result was
 /// then held for the life of the run in the decode cache. That is exactly right for the
 /// fixed-function renderer, which samples those bytes. It is pure waste for the configuration
@@ -588,7 +588,7 @@ pub struct CompressedUpload {
     pub format: BlockFormat,
     /// The dimensions `data` actually describes.
     ///
-    /// # >>> THESE ARE ALWAYS THE GUEST'S OWN SIZE TODAY, AND THAT IS A RULE, NOT A COINCIDENCE
+    /// # THESE ARE ALWAYS THE GUEST'S OWN SIZE TODAY, AND THAT IS A RULE, NOT A COINCIDENCE
     /// This field once carried a TIERED transcode: build the first version of a texture from the
     /// guest's small mip levels and replace it with larger tiers over the following frames, so a
     /// screen transition went soft for a moment instead of freezing. **That mechanism is
@@ -660,7 +660,7 @@ impl CompressedUpload {
 
 /// Where a [`CompressedUpload`]'s blocks come from.
 ///
-/// # >>> THE ENCODER IS THE MOST EXPENSIVE THING THIS EMULATOR DOES, AND IT RAN ON THE IDLE SIDE
+/// # THE ENCODER IS THE MOST EXPENSIVE THING THIS EMULATOR DOES, AND IT RAN ON THE IDLE SIDE
 /// A screen transition on the target device binds a hundred textures at once, every one of them
 /// PVRTC, which no WebGPU adapter can be handed compressed. Each has to be decoded and re-encoded,
 /// and the device's CPU encoder runs at about 1 Mtexel/s - so a single 1024x1024 atlas with its

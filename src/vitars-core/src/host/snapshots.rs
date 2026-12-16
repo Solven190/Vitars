@@ -238,7 +238,7 @@ impl TextureSnapshots {
     /// Record that this entry's bytes are current as of THIS SCENE, so a later
     /// [`GuestMemory::dirty_since`] can prove nothing has touched them.
     ///
-    /// # >>> THE EPOCH IS ONE BYTE, AND ADVANCING IT PER SNAPSHOT SPENT IT IN HALF A FRAME
+    /// # THE EPOCH IS ONE BYTE, AND ADVANCING IT PER SNAPSHOT SPENT IT IN HALF A FRAME
     /// This used to call [`GuestCtx::bump_dirty_epoch`] itself, once per re-stamped texture.
     /// The epoch is a single byte, compared with `>=`, so it may not wrap silently - on wrap the
     /// whole dirty map is zeroed and every stamp taken before it is dropped as a lie.

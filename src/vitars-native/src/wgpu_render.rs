@@ -215,7 +215,7 @@ pub struct RenderSplit {
 /// The adapter this renderer runs on: the high-performance one, unless `WGPU_ADAPTER_NAME`
 /// names another.
 ///
-/// # >>> THIS EXISTS SO A DEVICE-ONLY DEFECT CAN BE REPRODUCED HERE.
+/// # THIS EXISTS SO A DEVICE-ONLY DEFECT CAN BE REPRODUCED HERE.
 /// `request_adapter` returns ONE adapter, and on a laptop that is the discrete GPU. This machine
 /// also has an Intel iGPU which, on Vulkan, exposes **ETC2** - the family the target phone uses
 /// and the one the whole GPU texture transcode is written for. Without a way to reach it, every
