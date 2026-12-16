@@ -81,7 +81,7 @@ fixture and CI never sees game data.
 They answer different questions, and the difference matters - the strongest of the
 three cannot say what a program *means*.
 
-- **Structural** (`tests/corpus.rs`, `tests/wgsl_valid.rs`): does a blob parse, link,
+- **Structural** (`tests/corpus/`, `tests/wgsl_valid.rs`): does a blob parse, link,
   and compile under naga and Tint? Every graphics defect this project has chased was a
   module that did all four perfectly and computed the wrong number.
 - **Differential corpus** (`tests/execcases.rs`): writes the emitted module and the
@@ -112,7 +112,7 @@ case takes.
 What conformance still cannot prove is fidelity to the real SGX543 - the program was
 assembled through this project's own reading of the ISA, so a field we encode wrong we
 also decode wrong. That gap belongs to the GXM conformance app
-(`tests/conformance-vita/gxmconf-src`), which drives real libgxm, and
+(`../../tests/conformance-vita/gxmconf-src`), which drives real libgxm, and
 ultimately to a blob a real `SceShaccCg` produced.
 
 ```text

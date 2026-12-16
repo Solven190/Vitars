@@ -55,7 +55,7 @@ point here.
 
 ## Host module surface (`hle/`)
 
-One file per Sce* module, each exposing `try_dispatch`. Beyond the cube's GXM /
+Handlers grouped by function under `hle/` (gxm, io, input, media, net, system), each exposing `try_dispatch`. Beyond the cube's GXM /
 sysmem / display / ctrl handlers, `libkernel` and `threadmgr` cover a plain C
 program:
 
@@ -119,7 +119,7 @@ and the engine host performs the call:
   zero-copy slice (`SliceMemory`); other backings copy at host-call boundaries,
   which is cheap because host calls happen only at kernel/GXM boundaries, never in
   the hot loop.
-- Guest addresses are rebased by the linker (`src/link.rs`). The CPU worker is the
+- Guest addresses are rebased by the linker (`src/kernel/link.rs`). The CPU worker is the
   sole writer; service workers only read at defined sync points, so sharing does
   not introduce races.
 - Leak discipline: guest-internal alloc/free stays inside the one arena (no
@@ -151,7 +151,7 @@ and the engine host performs the call:
   mutex (taken now if free, else queued behind the owner), so it re-acquires the
   mutex before running. A cond has no memory, so a lost signal is a real hazard
   (the signal must come from a thread that runs after the waiter parks) - see
-  `cond-src/cond.c` / `tests/vita_cond.rs`.
+  `tests/conformance-vita/cond-src/cond.c` / `tests/conformance-harness/tests/vita_cond.rs`.
 - **Locks, not spinlocks**: our primitives use shared-memory atomics with
   wait/notify. We never busy-spin the host.
 - **Determinism by construction**: scheduling order and allocation addresses are
@@ -181,8 +181,8 @@ and the engine host performs the call:
 - **Software raster** is the CPU reference renderer over that capture: transform
   each vertex by the captured MVP, perspective-divide, depth-test, interpolate
   per-vertex color. A fixed-function equivalent of the placeholder shaders, so no
-  Sony shader blob is needed. A wgpu backend over the same capture comes later and
-  uses this as its oracle.
+  Sony shader blob is needed. The wgpu backend in `vitars-gpu` renders the
+  same capture on the GPU.
 - Status: implemented. The cube runs end to end and rasterizes to a spinning 3D
   cube (see the conformance harness cube_run and cube_render tests).
 

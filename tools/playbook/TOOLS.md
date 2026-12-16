@@ -54,7 +54,7 @@ Run `ctl --dir <dir> help` for the full command set. The important ones:
 
 - `step [N]`, `until <watch> <op> <value>` - advance time.
 - `input <tokens>`, `press <tokens> --hold N` - the one-line input grammar
-  (`vitars-core/src/timeline.rs`): buttons, `lx=`..`ry=`, `lang=`/`rang=`, `touch=X,Y`, `back=X,Y`.
+  (`vitars-core/src/capture/timeline.rs`): buttons, `lx=`..`ry=`, `lang=`/`rang=`, `touch=X,Y`, `back=X,Y`.
 - `read`, `peek`, `poke`, `watch`, `dump` - see and touch guest memory.
 - `scan ...` - the in-session value finder (read the caveat below).
 - `shot`, `sig`, `egress`, `section`, `note` - observe and annotate (the transcript keeps them).
@@ -293,8 +293,8 @@ explore --game <dir> --at 2340 --tape ... \
 If a title will not respond to input, suspect the MAPPING before the engine, get the
 mapping from outside the game, and then check you are using the whole of it.
 
-The input grammar is the rustdoc of `vitars-core/src/timeline.rs`; the session is
-`vitars-playbook/src/session.rs`.
+The input grammar is the rustdoc of `vitars-core/src/capture/timeline.rs`; the session is
+`tools/playbook/src/session.rs`.
 
 ## Hold every press for several frames
 

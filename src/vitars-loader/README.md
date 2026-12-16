@@ -59,7 +59,7 @@ reading, no dependencies.
 - Validated against the committed conformance cube: import count, entry, and
   segments match. The same cube wrapped as an fSELF (`cube.eboot.bin`) unwraps to
   the identical module (modulo `module_nid`) and runs the whole north-star path
-  end to end (`conformance-harness/tests/cube_eboot.rs`).
+  end to end (`../../tests/conformance-harness/tests/cube_eboot.rs`).
 - Relocations are not yet applied. Fine while the main module pins its fixed load
   address; needed for a non-fixed base.
 - The built-in inflate (`inflate.rs`) is validated by round-trip tests against

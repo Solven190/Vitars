@@ -122,7 +122,7 @@ pub(super) fn build_gxp_pipeline<P>(
     }
     // `VITARS_DUMP_SLOW_PAIRS=<dir>`: every pair translated IN the frame (a memo
     // miss), as its two containers, so a slow link can be profiled offline
-    // (`tests/corpus.rs` `profile_slow_pairs`) by the key the slow line above names, on
+    // (`tests/corpus/` `profile_slow_pairs`) by the key the slow line above names, on
     // whichever engine named it.
     if miss.is_some()
         && let Some(dir) = std::env::var_os("VITARS_DUMP_SLOW_PAIRS")
