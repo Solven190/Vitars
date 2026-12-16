@@ -44,7 +44,7 @@ impl VitaState {
     /// stored, so it cannot drift from the threads actually blocked.
     #[inline]
     pub fn sema_info(&self, uid: i32) -> Option<(&str, u32, i32, i32, i32, i32)> {
-        let uid = self.sync.guest_uid(uid);
+        let uid = self.info_uid(uid);
         self.sync.sema_info(uid)
     }
 
@@ -54,6 +54,17 @@ impl VitaState {
     /// object after a delete has dropped its reference records.
     pub fn sync_canonical(&self, uid: i32) -> i32 {
         self.sync.guest_uid(uid)
+    }
+
+    /// A guest uid for an info report: the uid itself, so an opened UID
+    /// keeps its opened attribute bit, or -1 for a creating uid already
+    /// closed under its opened UIDs.
+    fn info_uid(&self, uid: i32) -> i32 {
+        if self.sync.guest_uid(uid) == -1 {
+            -1
+        } else {
+            uid
+        }
     }
 
     /// Mint an opened UID for the live openable object `canonical`.
@@ -364,7 +375,7 @@ impl VitaState {
         w: &dyn GuestWords,
         uid: i32,
     ) -> Option<(String, u32, i32, i32, i32, i32)> {
-        let uid = self.sync.guest_uid(uid);
+        let uid = self.info_uid(uid);
         self.sync.mutex_info(w, uid)
     }
 
@@ -507,7 +518,7 @@ impl VitaState {
     /// free); the owner is 0 unless a thread holds it for writing. `None` for an unknown uid.
     #[inline]
     pub fn rwlock_info(&self, uid: i32) -> Option<(&str, u32, u32, i32, u32, u32)> {
-        let uid = self.sync.guest_uid(uid);
+        let uid = self.info_uid(uid);
         self.sync.rwlock_info(uid)
     }
 
@@ -717,7 +728,7 @@ impl VitaState {
     // Cond info fields
     #[inline]
     pub fn cond_info(&self, uid: i32) -> Option<(&str, u32, i32, i32)> {
-        let uid = self.sync.guest_uid(uid);
+        let uid = self.info_uid(uid);
         self.sync.cond_info(uid)
     }
 
@@ -879,12 +890,12 @@ impl VitaState {
     /// a uid that names none.
     #[inline]
     pub fn event_flag_info(&self, uid: i32) -> Option<(u32, u32, u32, u32)> {
-        let uid = self.sync.guest_uid(uid);
-        let (attr, init, current, waiters) = self.sync.event_flag_info(uid)?;
+        let canonical = self.sync.guest_uid(uid);
+        let (attr, init, current, waiters) = self.sync.event_flag_info(self.info_uid(uid))?;
         let interrupted = self
             .cb_wait_resumes
             .iter()
-            .filter(|r| matches!(r.kind, CbWaitKind::Event(_)) && r.kind.uid() == uid)
+            .filter(|r| matches!(r.kind, CbWaitKind::Event(_)) && r.kind.uid() == canonical)
             .count() as u32;
         Some((attr, init, current, waiters + interrupted))
     }
@@ -1545,7 +1556,7 @@ impl VitaState {
     /// Message pipe `uid`'s info fields, if it is live.
     #[inline]
     pub fn msg_pipe_info(&self, uid: i32) -> Option<(&str, u32, u32, u32, u32)> {
-        let uid = self.sync.guest_uid(uid);
+        let uid = self.info_uid(uid);
         self.sync.msg_pipe_info(uid)
     }
 

@@ -1546,6 +1546,35 @@ mod cond_info_tests {
             "a deleted cond is unknown again"
         );
     }
+
+    /// A cond wait releases exactly one mutex level and takes one back:
+    /// a recursive owner at depth 2 still owns at depth 1 while parked
+    /// (the mutex is never free for another thread) and returns to
+    /// depth 2 on signal. Not the POSIX full release/restore.
+    #[test]
+    fn cond_wait_releases_one_mutex_level_only() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        let mut bytes = vec![0u8; 0x4000];
+        let mut regs = [0u32; REG_COUNT];
+        let mut vfp = [0u32; VFP_ARG_COUNT];
+        let mut mem = SliceMemory(&mut bytes);
+        let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        st.set_current(2);
+        let mutex = st.create_mutex(&mut ctx, "m", 0x02, 0);
+        assert!(st.mutex_lock(&mut ctx, mutex));
+        assert!(st.mutex_lock(&mut ctx, mutex));
+        let cond = st.create_cond("", 0, mutex);
+        st.cond_wait(&mut ctx, cond, 0);
+        let info = st.mutex_info(&ctx, mutex).expect("a live mutex");
+        assert_eq!((info.3, info.4), (1, 2), "still owned at depth 1 while parked");
+        st.set_current(1);
+        assert!(st.mutex_contended(&ctx, mutex), "never free during the wait");
+        st.cond_signal(&mut ctx, cond, false);
+        assert_eq!(st.take_wakes(), vec![2]);
+        let info = st.mutex_info(&ctx, mutex).expect("a live mutex");
+        assert_eq!((info.3, info.4), (2, 2), "one level taken back on signal");
+    }
 }
 
 #[cfg(test)]
@@ -3389,6 +3418,101 @@ mod open_sync_tests {
         assert_eq!(
             run(&mut st, &mut bytes, 0xE8CC_3DF0, [id as u32, 0, 0x400, 0]),
             SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID as i32
+        );
+    }
+
+    /// Info through an opened UID reports the opened attribute bit
+    /// (0x80000) over the creation attr; through the creating UID it does
+    /// not, even while opened UIDs are live.
+    #[test]
+    fn info_through_opened_uid_reports_opened_attr() {
+        const OPENED: u32 = 0x0008_0000;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(1);
+        let mut bytes = vec![0u8; 0x4000];
+
+        let sema = st.create_sema("shared", OPENABLE, 0, 1);
+        let sema_alias = st.open_sema("shared").expect("openable sema");
+        assert_eq!(st.sema_info(sema).map(|i| i.1), Some(OPENABLE));
+        assert_eq!(
+            st.sema_info(sema_alias).map(|i| i.1),
+            Some(OPENABLE | OPENED)
+        );
+
+        let mutex = {
+            let mut regs = [0u32; REG_COUNT];
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(&mut bytes);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            st.create_mutex(&mut ctx, "shared", OPENABLE, 0)
+        };
+        let mutex_alias = st.open_mutex("shared").expect("openable mutex");
+        let mut regs = [0u32; REG_COUNT];
+        let mut vfp = [0u32; VFP_ARG_COUNT];
+        let mut mem = SliceMemory(&mut bytes);
+        let ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        assert_eq!(st.mutex_info(&ctx, mutex).map(|i| i.1), Some(OPENABLE));
+        assert_eq!(
+            st.mutex_info(&ctx, mutex_alias).map(|i| i.1),
+            Some(OPENABLE | OPENED)
+        );
+
+        let rwlock = st.create_rwlock("shared", OPENABLE);
+        let rwlock_alias = st.open_rwlock("shared").expect("openable rwlock");
+        assert_eq!(st.rwlock_info(rwlock).map(|i| i.1), Some(OPENABLE));
+        assert_eq!(
+            st.rwlock_info(rwlock_alias).map(|i| i.1),
+            Some(OPENABLE | OPENED)
+        );
+
+        let evf = st.create_event_flag(0);
+        st.name_event_flag(evf, "shared");
+        st.record_event_flag_params(evf, OPENABLE, 0);
+        let evf_alias = st.open_event_flag("shared").expect("openable evf");
+        assert_eq!(st.event_flag_info(evf).map(|i| i.0), Some(OPENABLE));
+        assert_eq!(
+            st.event_flag_info(evf_alias).map(|i| i.0),
+            Some(OPENABLE | OPENED)
+        );
+
+        let pipe = st.new_uid();
+        st.msg_pipe_create(pipe, "shared", OPENABLE, 16);
+        let pipe_alias = st.open_msg_pipe("shared").expect("openable pipe");
+        assert_eq!(st.msg_pipe_info(pipe).map(|i| i.1), Some(OPENABLE));
+        assert_eq!(
+            st.msg_pipe_info(pipe_alias).map(|i| i.1),
+            Some(OPENABLE | OPENED)
+        );
+
+        // Cond info is the exception: it reports the creation attr
+        // through either UID, with no opened bit.
+        let cond = st.create_cond("shared", OPENABLE, mutex);
+        let cond_alias = st.open_cond("shared").expect("openable cond");
+        assert_eq!(st.cond_info(cond).map(|i| i.1), Some(OPENABLE));
+        assert_eq!(st.cond_info(cond_alias).map(|i| i.1), Some(OPENABLE));
+
+        let timer = st.create_timer("shared", OPENABLE);
+        let timer_alias = st.open_timer("shared").expect("named timer");
+        assert_eq!(st.timer_info(timer).map(|i| i.1), Some(OPENABLE));
+        assert_eq!(
+            st.timer_info(timer_alias).map(|i| i.1),
+            Some(OPENABLE | OPENED)
+        );
+
+        // Closing the creating UID makes its info unknown while the
+        // opened UID still reports, opened bit included.
+        assert!(st.close_sema(sema));
+        assert!(st.sema_info(sema).is_none());
+        assert_eq!(
+            st.sema_info(sema_alias).map(|i| i.1),
+            Some(OPENABLE | OPENED)
+        );
+        assert!(st.close_timer(timer));
+        assert!(st.timer_info(timer).is_none());
+        assert_eq!(
+            st.timer_info(timer_alias).map(|i| i.1),
+            Some(OPENABLE | OPENED)
         );
     }
 }

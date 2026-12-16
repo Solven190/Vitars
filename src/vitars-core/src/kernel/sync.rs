@@ -17,6 +17,10 @@ pub(super) const SCE_KERNEL_ERROR_WAIT_DELETE_COND: u32 = 0x8002_81A4;
 /// `sceKernelOpen*`.
 const SCE_KERNEL_ATTR_OPENABLE: u32 = 0x80;
 
+/// The attribute bit an info report carries when it is asked through an
+/// opened UID rather than the creating one.
+const UID_ATTR_OPENED: u32 = 0x0008_0000;
+
 /// `SCE_KERNEL_ERROR_WAIT_DELETE_LW_MUTEX`: a lightweight-mutex locker released
 /// because the mutex was deleted.
 const SCE_KERNEL_ERROR_WAIT_DELETE_LW_MUTEX: u32 = 0x8002_81C2;
@@ -524,6 +528,16 @@ impl SyncObjects {
         }
     }
 
+    /// The opened attribute bit `uid` contributes to an info report: set
+    /// for an opened UID, clear for the creating one.
+    fn uid_attr(&self, uid: i32) -> u32 {
+        if self.uid_aliases.iter().any(|(alias, _)| *alias == uid) {
+            UID_ATTR_OPENED
+        } else {
+            0
+        }
+    }
+
     /// Record `alias` as an opened UID of the object created as `canonical`.
     pub(super) fn register_alias(&mut self, canonical: i32, alias: i32) {
         self.uid_aliases.push((alias, canonical));
@@ -585,10 +599,11 @@ impl SyncObjects {
     }
 
     pub(super) fn sema_info(&self, uid: i32) -> Option<(&str, u32, i32, i32, i32, i32)> {
+        let opened = self.uid_attr(uid);
         let uid = self.resolve_uid(uid);
         let s = self.semaphores.iter().find(|s| s.uid == uid)?;
         let waiting = self.sema_waiters.iter().filter(|w| w.uid == uid).count() as i32;
-        Some((s.name.as_str(), s.attr, s.init, s.count, s.max, waiting))
+        Some((s.name.as_str(), s.attr | opened, s.init, s.count, s.max, waiting))
     }
 
     pub(super) fn sema_signal_overflows(&self, uid: i32, n: i32) -> Option<bool> {
@@ -848,6 +863,7 @@ impl SyncObjects {
         w: &dyn GuestWords,
         uid: i32,
     ) -> Option<(String, u32, i32, i32, i32, i32)> {
+        let opened = self.uid_attr(uid);
         let uid = self.resolve_uid(uid);
         let m = self.mutexes.iter().find(|m| m.uid == uid)?;
         let count = if self.mutex_in_table(w, uid) {
@@ -858,7 +874,7 @@ impl SyncObjects {
         let owner = self.mutex_owner(w, uid).unwrap_or(0);
         Some((
             m.name.clone(),
-            m.attr,
+            m.attr | opened,
             m.init,
             count,
             owner,
@@ -1277,6 +1293,7 @@ impl SyncObjects {
     }
 
     pub(super) fn rwlock_info(&self, uid: i32) -> Option<(&str, u32, u32, i32, u32, u32)> {
+        let opened = self.uid_attr(uid);
         let uid = self.resolve_uid(uid);
         let l = self.rwlocks.iter().find(|l| l.uid == uid)?;
         let count = match l.writer {
@@ -1287,7 +1304,7 @@ impl SyncObjects {
         let read_waiters = l.waiters.len() as u32 - write_waiters;
         Some((
             l.name.as_str(),
-            l.attr,
+            l.attr | opened,
             count,
             l.writer.unwrap_or(0),
             read_waiters,
@@ -2041,11 +2058,12 @@ impl SyncObjects {
     }
 
     pub(super) fn event_flag_info(&self, uid: i32) -> Option<(u32, u32, u32, u32)> {
+        let opened = self.uid_attr(uid);
         let uid = self.resolve_uid(uid);
         let &(_, current) = self.event_flags.iter().find(|(u, _)| *u == uid)?;
         let (attr, init) = self.event_flag_params.get(&uid).copied().unwrap_or((0, 0));
         let waiters = self.evf_waiters.iter().filter(|w| w.uid == uid).count() as u32;
-        Some((attr, init, current, waiters))
+        Some((attr | opened, init, current, waiters))
     }
 
     pub(super) fn event_flag_name(&self, uid: i32) -> &str {
@@ -2514,6 +2532,7 @@ impl SyncObjects {
 
     /// `(name, attr, bufSize, freeSize, receive waiters)` for a live pipe.
     pub(super) fn msg_pipe_info(&self, uid: i32) -> Option<(&str, u32, u32, u32, u32)> {
+        let opened = self.uid_attr(uid);
         let uid = self.resolve_uid(uid);
         let pipe = self.msg_pipes.get(&uid)?;
         let (name, attr, buf_size) = self.msg_pipe_params.get(&uid)?;
@@ -2521,7 +2540,7 @@ impl SyncObjects {
         let waiters = self.msgpipe_waiters.iter().filter(|w| w.uid == uid).count() as u32;
         Some((
             name.as_str(),
-            *attr,
+            *attr | opened,
             *buf_size,
             buf_size.saturating_sub(held),
             waiters,

@@ -890,6 +890,37 @@ mod tests {
         });
     }
 
+    /// The lightweight twin of the heavy cond depth rule: a wait releases
+    /// exactly one level, so a recursive owner at depth 2 still owns at
+    /// depth 1 while parked and returns to depth 2 on signal.
+    #[test]
+    fn an_lwcond_wait_releases_one_mutex_level_only() {
+        const COND: u32 = 0x820;
+        with(|ctx, st| {
+            st.set_current(3);
+            create(ctx, st, WORK);
+            ctx.regs[0] = COND;
+            ctx.regs[3] = WORK;
+            create_lw_cond(ctx, st);
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 2;
+            ctx.regs[2] = 0;
+            assert!(matches!(lock_lw_mutex(ctx, st), SvcOutcome::Continue));
+            assert_eq!(lwwork::count(ctx, WORK), 2);
+            ctx.regs[0] = COND;
+            ctx.regs[1] = 0;
+            assert!(matches!(wait_lw_cond(ctx, st), SvcOutcome::Block));
+            assert_eq!(lwwork::owner(ctx, WORK), 3, "still owned while parked");
+            assert_eq!(lwwork::count(ctx, WORK), 1, "one level released");
+            st.set_current(1);
+            ctx.regs[0] = COND;
+            signal_lw_cond(ctx, st, false);
+            assert_eq!(st.take_wakes(), vec![3]);
+            assert_eq!(lwwork::owner(ctx, WORK), 3);
+            assert_eq!(lwwork::count(ctx, WORK), 2, "one level taken back");
+        });
+    }
+
     /// Signalling a lightweight cond that was never created (or was deleted) is
     /// refused in every variant, while a live cond - original or byte copy -
     /// signals fine.

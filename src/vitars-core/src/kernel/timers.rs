@@ -192,7 +192,9 @@ impl KernelTimers {
         };
         Some((
             t.name.as_str(),
-            t.attr,
+            // An opened UID reports the opened attribute bit over the
+            // creation attr; the creating UID does not.
+            t.attr | if uid == t.uid { 0 } else { 0x0008_0000 },
             t.running,
             base,
             t.count(now),
