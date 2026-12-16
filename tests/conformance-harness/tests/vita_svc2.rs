@@ -7,7 +7,7 @@
 use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
-const SVC2: &[u8] = include_bytes!("../conformance-vita/svc2-src/svc2.velf");
+const SVC2: &[u8] = include_bytes!("../../conformance-vita/svc2-src/svc2.velf");
 
 /// See svc2.c.
 const EXPECTED: &str = "ctrl 0 0 0 2 80340022 1\n\

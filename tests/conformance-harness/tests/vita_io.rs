@@ -12,7 +12,7 @@ use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 
 const IO: &[u8] =
-    include_bytes!("../conformance-vita/io-src/io.velf");
+    include_bytes!("../../conformance-vita/io-src/io.velf");
 
 /// The deterministic transcript io.c prints (interleaving raw fd-1 writes and
 /// sceClibPrintf, both of which land in the captured stdout in call order).

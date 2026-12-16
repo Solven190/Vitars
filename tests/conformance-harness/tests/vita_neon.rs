@@ -11,7 +11,7 @@ use std::rc::Rc;
 use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 
-const NEON: &[u8] = include_bytes!("../conformance-vita/neon-src/neon.velf");
+const NEON: &[u8] = include_bytes!("../../conformance-vita/neon-src/neon.velf");
 
 // bsum = 1+..+32 = 528; ssum = sum(-16..15) = -16; isum = 7*496 - 3200 = 272;
 // sad = sum|2i-5|, i=0..31 = 850.

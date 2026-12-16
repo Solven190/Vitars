@@ -11,7 +11,7 @@ use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 
 const COMPUTE2: &[u8] =
-    include_bytes!("../conformance-vita/compute2-src/compute2.velf");
+    include_bytes!("../../conformance-vita/compute2-src/compute2.velf");
 
 const EXPECTED: &str = "\
 rev: 0x44332211

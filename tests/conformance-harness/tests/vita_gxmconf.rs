@@ -37,7 +37,7 @@ use vitars_native::{DeterministicWorld, GeneralRenderer, HostAbi, VitaEnv, Vm};
 use vitars_core::software_rasterizer::{render_scene, Framebuffer};
 
 const GXMCONF: &[u8] =
-    include_bytes!("../conformance-vita/gxmconf-src/gxmconf.velf");
+    include_bytes!("../../conformance-vita/gxmconf-src/gxmconf.velf");
 
 const W: u32 = 128;
 const H: u32 = 128;

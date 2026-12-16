@@ -15,7 +15,7 @@ use vitars_loader as loader;
 use vitars_native::{CtrlFrame, HostAbi, VitaEnv, Vm, World};
 
 const CUBE: &[u8] =
-    include_bytes!("../conformance-vita/cube-src/cube.velf");
+    include_bytes!("../../conformance-vita/cube-src/cube.velf");
 
 /// SCE_CTRL_START.
 const START: u32 = 0x0000_0008;

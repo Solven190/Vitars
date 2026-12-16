@@ -11,7 +11,7 @@ use vitars_loader as loader;
 use vitars_native::{software_rasterizer, CtrlFrame, HostAbi, VitaEnv, Vm, WgpuRenderer, World};
 
 const CUBE: &[u8] =
-    include_bytes!("../conformance-vita/cube-src/cube.velf");
+    include_bytes!("../../conformance-vita/cube-src/cube.velf");
 
 const WIDTH: u32 = 960;
 const HEIGHT: u32 = 544;

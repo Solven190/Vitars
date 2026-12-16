@@ -13,7 +13,7 @@ use vitars_native::{
 };
 
 const CUBE: &[u8] =
-    include_bytes!("../conformance-vita/cube-src/cube.velf");
+    include_bytes!("../../conformance-vita/cube-src/cube.velf");
 
 /// Presses a few buttons over the run so the recorded input is non-trivial, then
 /// START to end the loop.

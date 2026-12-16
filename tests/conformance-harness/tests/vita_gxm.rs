@@ -21,7 +21,7 @@ use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, GeneralRenderer, HostAbi, VitaEnv, Vm};
 use vitars_core::software_rasterizer::{render_scene, Framebuffer};
 
-const GXMTRI: &[u8] = include_bytes!("../conformance-vita/gxmtri-src/gxmtri.velf");
+const GXMTRI: &[u8] = include_bytes!("../../conformance-vita/gxmtri-src/gxmtri.velf");
 
 const W: u32 = 128;
 const H: u32 = 128;

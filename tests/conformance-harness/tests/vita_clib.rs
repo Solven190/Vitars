@@ -12,7 +12,7 @@ use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 
 const CLIB: &[u8] =
-    include_bytes!("../conformance-vita/clib-src/clib.velf");
+    include_bytes!("../../conformance-vita/clib-src/clib.velf");
 
 /// The deterministic transcript clib.c prints. Each line is the observable result
 /// of one clib host call on real guest memory.

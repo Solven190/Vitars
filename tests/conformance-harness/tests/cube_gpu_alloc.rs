@@ -12,7 +12,7 @@ use vitars_loader as loader;
 use vitars_native::{DEFAULT_MEM_BYTES, HostAbi, REG_COUNT, SvcOutcome, Vm};
 
 const CUBE: &[u8] =
-    include_bytes!("../conformance-vita/cube-src/cube.velf");
+    include_bytes!("../../conformance-vita/cube-src/cube.velf");
 
 const GPU_ALLOC: u32 = 0x8100_08c0;
 /// The UID the fake sceKernelAllocMemBlock returns; gpu_alloc propagates it.

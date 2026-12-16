@@ -16,9 +16,9 @@
 use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
-const CONDALL: &[u8] = include_bytes!("../conformance-vita/condall-src/condall.velf");
-const CONDLOST: &[u8] = include_bytes!("../conformance-vita/condlost-src/condlost.velf");
-const PRODCONS: &[u8] = include_bytes!("../conformance-vita/prodcons-src/prodcons.velf");
+const CONDALL: &[u8] = include_bytes!("../../conformance-vita/condall-src/condall.velf");
+const CONDLOST: &[u8] = include_bytes!("../../conformance-vita/condlost-src/condlost.velf");
+const PRODCONS: &[u8] = include_bytes!("../../conformance-vita/prodcons-src/prodcons.velf");
 
 /// Load `velf`, run it to completion on the preemptive scheduler, and return the
 /// verdict plus the captured stdout. Panics on any unimplemented NID.

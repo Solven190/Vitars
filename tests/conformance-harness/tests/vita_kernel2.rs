@@ -8,7 +8,7 @@
 use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
-const KERNEL2: &[u8] = include_bytes!("../conformance-vita/kernel2-src/kernel2.velf");
+const KERNEL2: &[u8] = include_bytes!("../../conformance-vita/kernel2-src/kernel2.velf");
 
 /// See kernel2.c.
 const EXPECTED: &str = "prio 160 0 100 100 165 165 80028023 80028023 165\n\

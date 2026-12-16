@@ -18,7 +18,7 @@ use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 
 const LIBC: &[u8] =
-    include_bytes!("../conformance-vita/libc-src/libc.velf");
+    include_bytes!("../../conformance-vita/libc-src/libc.velf");
 
 #[test]
 #[ignore = "diagnostic probe, not a conformance gate"]

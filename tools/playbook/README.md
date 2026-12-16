@@ -248,7 +248,7 @@ end 2210 f4120
 ## How it works
 
 - **The tick.** The runtime calls one observer on every host call
-  ([`vitars_core::observer`](../vitars-core/src/observer.rs)).
+  ([`vitars_core::observer`](../../src/vitars-core/src/observer.rs)).
   - Call cues are counted there.
   - On the first pad read of each display frame: sample memory cues, advance the
     blocking request, resume the playbook if it finished, latch the input every pad

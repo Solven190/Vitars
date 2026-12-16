@@ -19,10 +19,10 @@
 use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
-const SEMAFIFO: &[u8] = include_bytes!("../conformance-vita/semafifo-src/semafifo.velf");
-const SEMACOUNT: &[u8] = include_bytes!("../conformance-vita/semacount-src/semacount.velf");
-const SEMATIMEOUT: &[u8] = include_bytes!("../conformance-vita/sematimeout-src/sematimeout.velf");
-const SEMAPOLL: &[u8] = include_bytes!("../conformance-vita/semapoll-src/semapoll.velf");
+const SEMAFIFO: &[u8] = include_bytes!("../../conformance-vita/semafifo-src/semafifo.velf");
+const SEMACOUNT: &[u8] = include_bytes!("../../conformance-vita/semacount-src/semacount.velf");
+const SEMATIMEOUT: &[u8] = include_bytes!("../../conformance-vita/sematimeout-src/sematimeout.velf");
+const SEMAPOLL: &[u8] = include_bytes!("../../conformance-vita/semapoll-src/semapoll.velf");
 
 /// Load `velf`, run it to completion on the preemptive scheduler, and return the
 /// verdict plus the captured stdout. Panics on any unimplemented NID so a missing

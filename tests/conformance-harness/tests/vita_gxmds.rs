@@ -7,7 +7,7 @@
 use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
-const GXMDS: &[u8] = include_bytes!("../conformance-vita/gxmds-src/gxmds.velf");
+const GXMDS: &[u8] = include_bytes!("../../conformance-vita/gxmds-src/gxmds.velf");
 
 /// See gxmds.c: `f` format, `st` stride in samples, `d` background depth x1000, `s` background
 /// stencil, `m` background mask, `l`/`w` force load/store, `e` enabled.

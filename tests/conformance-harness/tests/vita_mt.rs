@@ -9,7 +9,7 @@
 use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
-const MT: &[u8] = include_bytes!("../conformance-vita/mt-src/mt.velf");
+const MT: &[u8] = include_bytes!("../../conformance-vita/mt-src/mt.velf");
 
 /// "BAM": the signaller prints 'B' and posts the semaphore; the waiter (parked in
 /// sceKernelWaitSema) then wakes and prints 'A'; main (parked joining both) then

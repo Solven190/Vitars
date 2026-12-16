@@ -11,7 +11,7 @@ use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 
 const COMPUTE: &[u8] =
-    include_bytes!("../conformance-vita/compute-src/compute.velf");
+    include_bytes!("../../conformance-vita/compute-src/compute.velf");
 
 const EXPECTED: &str = "\
 umull: 18446744065119617025

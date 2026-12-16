@@ -11,7 +11,7 @@ use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 
 const KERNEL: &[u8] =
-    include_bytes!("../conformance-vita/kernel-src/kernel.velf");
+    include_bytes!("../../conformance-vita/kernel-src/kernel.velf");
 
 /// The deterministic transcript kernel.c prints. Lock/wait succeed (return 0),
 /// handles are valid, the event-flag pattern round-trips (set 0x5, read 0x5), and

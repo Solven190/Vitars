@@ -15,9 +15,9 @@ use vitars_native::{CtrlFrame, HostAbi, VitaEnv, Vm, World};
 /// The cube wrapped as an unencrypted fSELF by vita-make-fself: uncompressed
 /// and zlib-compressed (`-c`). Both must run the full path identically.
 const CUBE_EBOOT: &[u8] =
-    include_bytes!("../conformance-vita/cube-src/cube.eboot.bin");
+    include_bytes!("../../conformance-vita/cube-src/cube.eboot.bin");
 const CUBE_EBOOT_C: &[u8] =
-    include_bytes!("../conformance-vita/cube-src/cube.eboot_c.bin");
+    include_bytes!("../../conformance-vita/cube-src/cube.eboot_c.bin");
 
 /// SCE_CTRL_START.
 const START: u32 = 0x0000_0008;

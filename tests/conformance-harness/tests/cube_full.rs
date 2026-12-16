@@ -7,7 +7,7 @@ use vitars_loader as loader;
 use vitars_native::{HostAbi, Vm};
 
 const CUBE: &[u8] =
-    include_bytes!("../conformance-vita/cube-src/cube.velf");
+    include_bytes!("../../conformance-vita/cube-src/cube.velf");
 
 #[test]
 fn cube_constructs_from_entry() {

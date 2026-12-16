@@ -12,7 +12,7 @@ use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 use vitars_core::link::link;
 
-const LUAJIT: &[u8] = include_bytes!("../conformance-vita/luajit-src/luajit.velf");
+const LUAJIT: &[u8] = include_bytes!("../../conformance-vita/luajit-src/luajit.velf");
 
 const EXPECTED: &str = "\
 start

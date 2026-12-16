@@ -16,7 +16,7 @@ use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 
 const HELLO: &[u8] =
-    include_bytes!("../conformance-vita/hello-src/hello.velf");
+    include_bytes!("../../conformance-vita/hello-src/hello.velf");
 
 /// Exactly what hello.c's six sceClibPrintf calls produce. This is the golden:
 /// standard C printf semantics for every conversion the program uses.

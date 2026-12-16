@@ -16,7 +16,7 @@ use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 
 const THREAD: &[u8] =
-    include_bytes!("../conformance-vita/thread-src/thread.velf");
+    include_bytes!("../../conformance-vita/thread-src/thread.velf");
 
 /// The interleaving the create/start/wait pattern produces: main creates and
 /// starts the thread, the worker runs synchronously at start (printing its line

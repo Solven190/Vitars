@@ -13,7 +13,7 @@ use vitars_loader as loader;
 use vitars_native::{CtrlFrame, HostAbi, VitaEnv, Vm, World};
 
 const CUBE: &[u8] =
-    include_bytes!("../conformance-vita/cube-src/cube.velf");
+    include_bytes!("../../conformance-vita/cube-src/cube.velf");
 
 /// Never presses anything, so the cube runs its full built-in 600-frame loop and
 /// then tears down and terminates.

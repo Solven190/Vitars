@@ -9,7 +9,7 @@ use vitars_loader as loader;
 use vitars_native::{DEFAULT_MEM_BYTES, HostAbi, Vm};
 
 const CUBE: &[u8] =
-    include_bytes!("../conformance-vita/cube-src/cube.velf");
+    include_bytes!("../../conformance-vita/cube-src/cube.velf");
 
 // Addresses from the cube disassembly.
 const MEMCPY: u32 = 0x8100_092c;

@@ -9,7 +9,7 @@
 use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
-const GXMTEX: &[u8] = include_bytes!("../conformance-vita/gxmtex-src/gxmtex.velf");
+const GXMTEX: &[u8] = include_bytes!("../../conformance-vita/gxmtex-src/gxmtex.velf");
 
 /// See gxmtex.c: `l`/`t` = init results, `b` = LOD bias read back, the bare numbers are
 /// strides, `e` = the refused init's error. The `stride`, `mips`, `size` and `ptr` lines are

@@ -9,7 +9,7 @@
 use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
-const COND: &[u8] = include_bytes!("../conformance-vita/cond-src/cond.velf");
+const COND: &[u8] = include_bytes!("../../conformance-vita/cond-src/cond.velf");
 
 /// "BAM": the worker parks in sceKernelWaitCond (mutex released); main runs, prints
 /// 'B', signals; the worker re-acquires the mutex, wakes, and prints 'A'; main

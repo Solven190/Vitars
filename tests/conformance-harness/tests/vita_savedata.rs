@@ -8,7 +8,7 @@
 use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
-const SAVEDATA: &[u8] = include_bytes!("../conformance-vita/savedata-src/savedata.velf");
+const SAVEDATA: &[u8] = include_bytes!("../../conformance-vita/savedata-src/savedata.velf");
 
 /// See savedata.c: `n` = SLOT_NOT_FOUND, `s<ret>` = a data save, `p<userParam>` = the slot
 /// read back, `r<bytes>` = the file read back.

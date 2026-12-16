@@ -12,10 +12,10 @@
 use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
-const LWMUTEX: &[u8] = include_bytes!("../conformance-vita/lwmutex-src/lwmutex.velf");
-const LWCOND: &[u8] = include_bytes!("../conformance-vita/lwcond-src/lwcond.velf");
+const LWMUTEX: &[u8] = include_bytes!("../../conformance-vita/lwmutex-src/lwmutex.velf");
+const LWCOND: &[u8] = include_bytes!("../../conformance-vita/lwcond-src/lwcond.velf");
 const LWCONDCOPY: &[u8] =
-    include_bytes!("../conformance-vita/lwcondcopy-src/lwcondcopy.velf");
+    include_bytes!("../../conformance-vita/lwcondcopy-src/lwcondcopy.velf");
 
 /// Load `velf`, run it to completion on the preemptive scheduler, and return the
 /// verdict plus the captured stdout. Panics on any unimplemented NID.

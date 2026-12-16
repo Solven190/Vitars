@@ -11,10 +11,10 @@ use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 
 const PVF: &[u8] =
-    include_bytes!("../conformance-vita/pvf-src/pvf.velf");
+    include_bytes!("../../conformance-vita/pvf-src/pvf.velf");
 /// The Ahem test font (public domain / CC0), preloaded so the guest can open it.
 const AHEM: &[u8] =
-    include_bytes!("../conformance-vita/pvf-src/ahem.ttf");
+    include_bytes!("../../conformance-vita/pvf-src/ahem.ttf");
 
 /// The deterministic transcript pvf.c prints. Ahem's geometry fixes the principled
 /// values exactly: the horizontal advance at a 16 px em is 16 px = 1024 in 26.6, and

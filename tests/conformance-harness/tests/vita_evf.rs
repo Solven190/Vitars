@@ -12,7 +12,7 @@
 use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
-const EVFJOIN: &[u8] = include_bytes!("../conformance-vita/evfjoin-src/evfjoin.velf");
+const EVFJOIN: &[u8] = include_bytes!("../../conformance-vita/evfjoin-src/evfjoin.velf");
 
 #[test]
 fn event_flag_waitand_barrier() {

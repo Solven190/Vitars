@@ -9,7 +9,7 @@
 use vitars_loader as loader;
 use vitars_native::{DeterministicWorld, RunReport, ThreadedScheduler, VitaEnv};
 
-const TEVENT: &[u8] = include_bytes!("../conformance-vita/tevent-src/tevent.velf");
+const TEVENT: &[u8] = include_bytes!("../../conformance-vita/tevent-src/tevent.velf");
 
 /// See tevent.c: `a`/`b`/`c` from the three workers, `x<code>s` from the handler on the
 /// worker it was called for (the restarted one twice), `M4` = main saw the handler called four times.
