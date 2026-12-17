@@ -173,7 +173,38 @@ impl WgpuGfx {
         height: u32,
         renderer: Arc<Mutex<Option<GeneralRenderer>>>,
     ) -> Result<WgpuGfx, String> {
-        let instance = wgpu::Instance::default();
+        // Vulkan alone first: an all-backends instance creates
+        // a surface on every backend it offers, and the GLES
+        // backend connecting the window through EGL leaves it
+        // in use for the Vulkan surface created next, which
+        // wgpu-hal panics on instead of refusing. Only a
+        // graceful Vulkan failure retries with every backend,
+        // so a device with no Vulkan adapter still gets GLES.
+        let mut first_error = None;
+        for backends in wgpu_backend_attempts() {
+            match Self::build_with_backends(window, width, height, renderer.clone(), backends) {
+                Ok(gfx) => return Ok(gfx),
+                Err(error) => match first_error {
+                    None => first_error = Some(error),
+                    Some(first) => {
+                        return Err(format!("{error} (Vulkan-only attempt: {first})"));
+                    }
+                },
+            }
+        }
+        unreachable!("backend attempts are never empty")
+    }
+
+    fn build_with_backends(
+        window: *mut c_void,
+        width: u32,
+        height: u32,
+        renderer: Arc<Mutex<Option<GeneralRenderer>>>,
+        backends: wgpu::Backends,
+    ) -> Result<WgpuGfx, String> {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = backends;
+        let instance = wgpu::Instance::new(descriptor);
         let surface = Self::create_surface(&instance, window)?;
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -612,6 +643,13 @@ fn attempt_vulkan(
         let _ = (window, width, height, knob_on);
         None
     }
+}
+
+/// Backend sets the wgpu build tries, in order: Vulkan alone,
+/// then every backend. See `WgpuGfx::build` for why the order
+/// is load-bearing on an Android window.
+fn wgpu_backend_attempts() -> [wgpu::Backends; 2] {
+    [wgpu::Backends::VULKAN, wgpu::Backends::all()]
 }
 
 fn backend_choice(knob_on: bool, vulkan_opened: Option<bool>) -> BackendChoice {
@@ -1589,6 +1627,16 @@ mod tests {
         // A failed Vulkan open is a wgpu window, never no backend.
         assert_eq!(backend_choice(true, Some(false)), BackendChoice::WgpuFallback);
         assert_eq!(backend_choice(true, None), BackendChoice::Wgpu);
+    }
+
+    #[test]
+    fn wgpu_build_tries_vulkan_alone_before_every_backend() {
+        // An all-backends instance lets GLES connect the
+        // window through EGL first, and the Vulkan surface
+        // created next panics on the window being in use.
+        let attempts = wgpu_backend_attempts();
+        assert_eq!(attempts[0], wgpu::Backends::VULKAN);
+        assert_eq!(attempts[1], wgpu::Backends::all());
     }
 
     #[test]
