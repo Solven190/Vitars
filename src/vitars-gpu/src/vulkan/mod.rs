@@ -2,16 +2,17 @@
 //!
 //! Stage 3 moves GXM rendering onto Vulkan directly, one proven slice at a
 //! time, and removes wgpu only after the direct path carries the frame. This
-//! module is the foundation slice: it loads the system Vulkan loader, creates
-//! an instance with no surface, enumerates the physical devices and picks the
-//! one the direct renderer will use. Nothing draws through it yet, so a host
-//! without Vulkan keeps rendering exactly as before.
+//! module loads the system Vulkan loader, creates an instance with no
+//! surface, enumerates the physical devices, picks the one the direct
+//! renderer will use and opens its logical device with one graphics queue.
+//! Nothing draws through it yet, so a host without Vulkan keeps rendering
+//! exactly as before.
 
 use ash::vk;
 
-/// Why the direct Vulkan probe could not report a usable device.
+/// Why the direct Vulkan path could not open a usable device.
 #[derive(Debug)]
-pub enum ProbeError {
+pub enum VulkanError {
     /// The system Vulkan loader is absent or unloadable on this host.
     LoaderUnavailable(String),
     /// A Vulkan call returned an error code.
@@ -20,7 +21,7 @@ pub enum ProbeError {
     NoGraphicsDevice,
 }
 
-impl std::fmt::Display for ProbeError {
+impl std::fmt::Display for VulkanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::LoaderUnavailable(why) => write!(f, "Vulkan loader unavailable: {why}"),
@@ -30,9 +31,9 @@ impl std::fmt::Display for ProbeError {
     }
 }
 
-impl std::error::Error for ProbeError {}
+impl std::error::Error for VulkanError {}
 
-impl From<vk::Result> for ProbeError {
+impl From<vk::Result> for VulkanError {
     fn from(code: vk::Result) -> Self {
         match code {
             // A loader with no usable driver behind it, at any step.
@@ -79,28 +80,51 @@ fn kind_rank(kind: vk::PhysicalDeviceType) -> u32 {
 /// reported API version breaks a tie inside one kind. Enumeration order is
 /// the last tiebreak, so the choice is stable on a given host.
 pub fn choose_device(candidates: &[DeviceCandidate]) -> Option<usize> {
+    choose_index(candidates.iter())
+}
+
+fn choose_index<'a>(candidates: impl Iterator<Item = &'a DeviceCandidate>) -> Option<usize> {
     candidates
-        .iter()
         .enumerate()
         .filter(|(_, c)| c.graphics_family.is_some())
         .max_by_key(|(index, c)| (kind_rank(c.kind), c.api_version, std::cmp::Reverse(*index)))
         .map(|(index, _)| index)
 }
 
-/// Load Vulkan, enumerate its devices and report the chosen one.
-///
-/// The instance asks for Vulkan 1.0, the widest floor: this slice only
-/// enumerates, and later slices raise the floor when a feature they use
-/// needs it, with the device report saying what the host actually offers.
-pub fn probe() -> Result<ProbeReport, ProbeError> {
-    // SAFETY: loading resolves the loader's entry points. The entry must
-    // outlive every object derived from it - dropping it unloads the library -
-    // so it stays alive until the instance below is destroyed.
+/// The one selection both `probe` and `Device::open` make, so the report
+/// can never name a different device than the one opened.
+fn pick(candidates: &[(vk::PhysicalDevice, DeviceCandidate)]) -> Option<usize> {
+    choose_index(candidates.iter().map(|(_, c)| c))
+}
+
+/// A loaded loader and the instance created from it. The entry must outlive
+/// the instance: dropping it unloads the library the instance calls into.
+struct Instance {
+    // Held only so the loader stays loaded while the instance lives.
+    _entry: ash::Entry,
+    instance: ash::Instance,
+    loader_version: u32,
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // SAFETY: every handle obtained from the instance is destroyed before
+        // the owning Device drops this, and probe owns no handles at all.
+        unsafe { self.instance.destroy_instance(None) };
+    }
+}
+
+/// Load Vulkan and create an instance asking for Vulkan 1.0, the widest
+/// floor: later slices raise it when a feature they use needs more, with the
+/// device report saying what the host actually offers.
+fn open_instance() -> Result<Instance, VulkanError> {
+    // SAFETY: loading resolves the loader's entry points; the entry is kept
+    // in the returned struct so it outlives the instance.
     let entry = unsafe { ash::Entry::load() }
-        .map_err(|e| ProbeError::LoaderUnavailable(e.to_string()))?;
+        .map_err(|e| VulkanError::LoaderUnavailable(e.to_string()))?;
     // SAFETY: the entry points were just resolved from the loaded library.
     let loader_version = unsafe { entry.try_enumerate_instance_version() }
-        .map_err(ProbeError::from)?
+        .map_err(VulkanError::from)?
         .unwrap_or(vk::API_VERSION_1_0);
 
     let app_name = c"Vitars";
@@ -112,15 +136,12 @@ pub fn probe() -> Result<ProbeReport, ProbeError> {
     let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
     // SAFETY: create_info and the name it borrows outlive the call.
     let instance = unsafe { entry.create_instance(&create_info, None) }?;
-
-    let report = enumerate(&instance, loader_version);
-    // SAFETY: every handle obtained from the instance is dead by now; the
-    // report owns only copied names and numbers.
-    unsafe { instance.destroy_instance(None) };
-    report
+    Ok(Instance { _entry: entry, instance, loader_version })
 }
 
-fn enumerate(instance: &ash::Instance, loader_version: u32) -> Result<ProbeReport, ProbeError> {
+fn enumerate(
+    instance: &ash::Instance,
+) -> Result<Vec<(vk::PhysicalDevice, DeviceCandidate)>, VulkanError> {
     // SAFETY: instance is live for the whole enumeration.
     let devices = unsafe { instance.enumerate_physical_devices() }?;
     let mut candidates = Vec::with_capacity(devices.len());
@@ -137,19 +158,121 @@ fn enumerate(instance: &ash::Instance, loader_version: u32) -> Result<ProbeRepor
             |_| String::new(),
             |name| name.to_string_lossy().into_owned(),
         );
-        candidates.push(DeviceCandidate {
-            name,
-            kind: props.device_type,
-            api_version: props.api_version,
-            graphics_family,
-        });
+        candidates.push((
+            device,
+            DeviceCandidate {
+                name,
+                kind: props.device_type,
+                api_version: props.api_version,
+                graphics_family,
+            },
+        ));
     }
-    let chosen = choose_device(&candidates).ok_or(ProbeError::NoGraphicsDevice)?;
+    Ok(candidates)
+}
+
+/// Load Vulkan, enumerate its devices and report the chosen one, opening
+/// nothing.
+pub fn probe() -> Result<ProbeReport, VulkanError> {
+    let instance = open_instance()?;
+    let mut candidates = enumerate(&instance.instance)?;
+    let chosen = pick(&candidates).ok_or(VulkanError::NoGraphicsDevice)?;
     Ok(ProbeReport {
-        loader_version,
+        loader_version: instance.loader_version,
         device_count: candidates.len(),
-        device: candidates.swap_remove(chosen),
+        device: candidates.swap_remove(chosen).1,
     })
+}
+
+/// The direct renderer's Vulkan device: the chosen physical device opened
+/// with one graphics queue. No features or extensions are enabled yet; the
+/// slices that need them ask for them by name, so what the device can do is
+/// always stated in one place.
+pub struct Device {
+    // The Drop impl destroys the logical device before these fields drop,
+    // so the instance and its loader outlive it.
+    device: ash::Device,
+    instance: Instance,
+    physical: vk::PhysicalDevice,
+    queue: vk::Queue,
+    candidate: DeviceCandidate,
+    device_count: usize,
+}
+
+impl Device {
+    /// Open the device `probe` would choose, with its graphics queue.
+    pub fn open() -> Result<Self, VulkanError> {
+        let instance = open_instance()?;
+        let mut candidates = enumerate(&instance.instance)?;
+        let chosen = pick(&candidates).ok_or(VulkanError::NoGraphicsDevice)?;
+        let device_count = candidates.len();
+        let (physical, candidate) = candidates.swap_remove(chosen);
+        let graphics_family = candidate
+            .graphics_family
+            .expect("choose_device only picks a graphics family");
+
+        let priorities = [1.0f32];
+        let queue_info = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(graphics_family)
+            .queue_priorities(&priorities);
+        let queue_infos = [queue_info];
+        let create_info = vk::DeviceCreateInfo::default().queue_create_infos(&queue_infos);
+        // SAFETY: physical came from this instance's enumeration, and
+        // create_info with everything it borrows outlives the call. On
+        // failure the instance drops here, destroying itself.
+        let device = unsafe { instance.instance.create_device(physical, &create_info, None) }
+            .map_err(VulkanError::Vulkan)?;
+        // SAFETY: the queue was just created with the device, index 0 of the
+        // one family requested.
+        let queue = unsafe { device.get_device_queue(graphics_family, 0) };
+        Ok(Self { device, instance, physical, queue, candidate, device_count })
+    }
+
+    pub fn candidate(&self) -> &DeviceCandidate {
+        &self.candidate
+    }
+
+    pub fn device_count(&self) -> usize {
+        self.device_count
+    }
+
+    pub fn loader_version(&self) -> u32 {
+        self.instance.loader_version
+    }
+
+    pub fn physical_device(&self) -> vk::PhysicalDevice {
+        self.physical
+    }
+
+    /// The logical device later slices create resources on.
+    pub fn handle(&self) -> &ash::Device {
+        &self.device
+    }
+
+    /// The one graphics queue, family `candidate().graphics_family`.
+    pub fn graphics_queue(&self) -> vk::Queue {
+        self.queue
+    }
+
+    /// Block until the device has finished everything submitted to it.
+    pub fn wait_idle(&self) -> Result<(), VulkanError> {
+        // SAFETY: the device is live for the whole call.
+        unsafe { self.device.device_wait_idle() }?;
+        Ok(())
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        // Nothing is submitted yet, but the wait is the contract every later
+        // slice relies on: no resource outlives the device that made it.
+        let _ = self.wait_idle();
+        // SAFETY: nothing has been created from the device yet, so idle is
+        // enough. A slice that creates resources through `handle` must own
+        // them inside this type, destroyed before this point, or this
+        // comment stops being true. The instance drops after this.
+        unsafe { self.device.destroy_device(None) };
+    }
 }
 
 #[cfg(test)]
@@ -212,13 +335,46 @@ mod tests {
                     report.device.api_version
                 );
             }
-            Err(ProbeError::LoaderUnavailable(why)) => {
+            Err(VulkanError::LoaderUnavailable(why)) => {
                 eprintln!("no usable Vulkan on this host - skipping: {why}");
             }
-            Err(ProbeError::NoGraphicsDevice) => {
+            Err(VulkanError::NoGraphicsDevice) => {
                 eprintln!("Vulkan present but no graphics device - skipping");
             }
             Err(other) => panic!("Vulkan probe failed: {other}"),
+        }
+    }
+
+    /// The real loader, where the host has one: opening must yield the
+    /// device the probe chose, with a live graphics queue, and dropping it
+    /// must tear the logical device and instance down cleanly.
+    #[test]
+    fn the_host_device_opens_with_a_graphics_queue() {
+        match Device::open() {
+            Ok(device) => {
+                let report = probe().expect("probe agrees a device exists");
+                assert_eq!(device.candidate(), &report.device);
+                assert_eq!(device.device_count(), report.device_count);
+                assert!(device.device_count() >= 1);
+                assert!(device.candidate().graphics_family.is_some());
+                assert!(!device.candidate().name.is_empty());
+                assert_ne!(device.graphics_queue(), vk::Queue::null());
+                assert_ne!(device.physical_device(), vk::PhysicalDevice::null());
+                device.wait_idle().expect("an idle device waits cleanly");
+                eprintln!(
+                    "direct Vulkan device: {} (family {:?})",
+                    device.candidate().name,
+                    device.candidate().graphics_family
+                );
+                drop(device);
+            }
+            Err(VulkanError::LoaderUnavailable(why)) => {
+                eprintln!("no usable Vulkan on this host - skipping: {why}");
+            }
+            Err(VulkanError::NoGraphicsDevice) => {
+                eprintln!("Vulkan present but no graphics device - skipping");
+            }
+            Err(other) => panic!("Vulkan device open failed: {other}"),
         }
     }
 }
