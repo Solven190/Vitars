@@ -212,6 +212,160 @@ fn the_host_draws_cube_and_float_textures() {
     }
 }
 
+/// The authored window/sampler pairs link to the bindings the
+/// Vulkan layouts spell: window at group 0/1 binding 1, vertex
+/// samplers in group 2 after the fragment pairs, and the
+/// module compiles to SPIR-V whole. This runs where the host
+/// draw below cannot.
+#[test]
+fn authored_window_and_sampler_pairs_link_to_their_bindings() {
+    let linked = vitars_shader::link_programs_memo(
+        &mem_vertex_program(),
+        &mem_fragment_program(),
+        vitars_shader::LinkOptions {
+            dual_source: false,
+            raw_units: 0,
+            raw64_output: false,
+            dest_multisampled: false,
+            guest_attrs: Vec::new(),
+            colour_output_masked_off: false,
+            alpha_to_red: false,
+            patched_against: None,
+        },
+    )
+    .expect("window pair links");
+    assert_eq!(linked.vertex_bindings.mem_windows.len(), 1);
+    assert_eq!(linked.vertex_bindings.mem_windows[0].bytes, 64);
+    assert_eq!(linked.fragment_bindings.mem_windows.len(), 1);
+    assert!(linked.wgsl.contains("@group(0) @binding(1)"));
+    assert!(linked.wgsl.contains("@group(1) @binding(1)"));
+    let wgsl = inject_clip_fixup(&linked.wgsl, ZFix::Viewport, true, false, None, true, true)
+        .expect("clip fixup");
+    wgsl_to_spirv(&vitars_shader::wgsl::hoist_diagnostics(&wgsl)).expect("window module compiles");
+    let linked = vitars_shader::link_programs_memo(
+        &sampler_vertex_program(),
+        &texture_fragment(),
+        vitars_shader::LinkOptions {
+            dual_source: false,
+            raw_units: 0,
+            raw64_output: false,
+            dest_multisampled: false,
+            guest_attrs: Vec::new(),
+            colour_output_masked_off: false,
+            alpha_to_red: false,
+            patched_against: None,
+        },
+    )
+    .expect("sampler pair links");
+    assert_eq!(linked.fragment_bindings.samplers.len(), 1);
+    assert_eq!(linked.vertex_bindings.samplers.len(), 1);
+    assert_eq!(linked.vertex_bindings.samplers[0].unit, 0);
+    for binding in 0..4 {
+        assert!(
+            linked
+                .wgsl
+                .contains(&format!("@group(2) @binding({binding})")),
+            "group 2 binding {binding} declared"
+        );
+    }
+    let wgsl = inject_clip_fixup(&linked.wgsl, ZFix::Viewport, true, false, None, true, true)
+        .expect("clip fixup");
+    wgsl_to_spirv(&vitars_shader::wgsl::hoist_diagnostics(&wgsl)).expect("sampler module compiles");
+}
+
+/// Guest-memory windows and vertex samplers draw on the real
+/// loader: a vertex window, a fragment window, a vertex
+/// sampler, and an unbound fragment unit's zero texel. Each
+/// refused whole before - memory window and vertex sampler by
+/// name - so a drawn readback is the pass-after proof. Hosts
+/// without Vulkan skip.
+#[test]
+fn the_host_draws_memory_windows_and_vertex_samplers() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let window = |colour: [f32; 4]| {
+        let mut bytes = vec![0u8; 64];
+        for (i, value) in colour.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        vec![(0x8000u32, Arc::from(bytes.as_slice()))]
+    };
+    // Vertex window: green from guest memory, not the attribute.
+    let mut vertex_window = draw([1.0, 0.0, 0.0, 1.0]);
+    {
+        let gxp = vertex_window.gxp.as_mut().expect("gxp");
+        gxp.vprog = mem_vertex_program().into();
+        gxp.mem_windows = window([0.0, 1.0, 0.0, 1.0]);
+    }
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![vertex_window]), clear)
+            .expect("vertex window scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [0, 255, 0, 255]));
+    // Fragment window: blue from its own table.
+    let mut fragment_window = draw([1.0, 0.0, 0.0, 1.0]);
+    {
+        let gxp = fragment_window.gxp.as_mut().expect("gxp");
+        gxp.fprog = mem_fragment_program().into();
+        gxp.frag_mem_windows = window([0.0, 0.0, 1.0, 1.0]);
+    }
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![fragment_window]), clear)
+            .expect("fragment window scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 255, 255]));
+    // A capture that carried no window bytes refuses whole
+    // rather than feeding the loads zeroes.
+    let mut missing = draw([1.0, 0.0, 0.0, 1.0]);
+    missing.gxp.as_mut().expect("gxp").vprog = mem_vertex_program().into();
+    assert_eq!(
+        renderer
+            .draw_scene(&device, &scene(vec![missing]), clear)
+            .expect("missing window scene"),
+        GxmSceneOutcome::Ineligible(IneligibleReason::MemoryWindow)
+    );
+    // Vertex sampler: the colour attribute's xy names the
+    // green texel of the two-texel texture.
+    let mut vertex_sampler = textured_draw(2, 0.75, 0.75);
+    {
+        let gxp = vertex_sampler.gxp.as_mut().expect("gxp");
+        gxp.vprog = sampler_vertex_program().into();
+        gxp.fprog = colour_fragment().into();
+        gxp.vertex_textures = gxp.textures.clone();
+        gxp.textures = Arc::from([]);
+    }
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![vertex_sampler]), clear)
+            .expect("vertex sampler scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [0, 255, 0, 255]));
+    // An unbound fragment unit - the unreadable descriptor the
+    // builder left empty - binds the zero texel and draws.
+    let mut unbound = textured_draw(2, 0.25, 0.75);
+    unbound.gxp.as_mut().expect("gxp").textures = Arc::from([]);
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![unbound]), clear)
+            .expect("unbound unit scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 0, 0]));
+}
+
 #[test]
 fn eligibility_predicates_are_exact() {
     let kind = |format, gamma| {
@@ -234,6 +388,145 @@ fn eligibility_predicates_are_exact() {
     assert_eq!(effective_lod_min(15, 1), 0);
     assert_eq!(effective_lod_min(2, 4), 2);
     assert_eq!(effective_lod_min(15, 4), 3);
+}
+
+/// Memory-window packing is the wgpu chain's layout exactly:
+/// headers, placements, storage past a uniform binding,
+/// per-draw union sharing, and the raw-target fill that keeps
+/// row padding. A count disagreement or an over-range block
+/// packs nothing, so planning refuses whole.
+#[test]
+fn memory_window_blocks_pack_exactly() {
+    use vitars_shader::module::MemWindow;
+    let spec = |bytes, per_draw| MemWindow {
+        buffer_index: 0,
+        bytes,
+        base_sa: 20,
+        base_offset: 0,
+        per_draw,
+    };
+    let captured = vec![
+        (0x8000u32, Arc::from([1u8; 64].as_slice())),
+        (0x9000, Arc::from([2u8; 32].as_slice())),
+    ];
+    let block = pack_windows(&[spec(64, false), spec(32, false)], &captured, None, 65536)
+        .expect("fixed block");
+    assert!(!block.storage);
+    assert_eq!(block.bytes.len(), 32 + 64 + 32);
+    assert_eq!(&block.bytes[0..4], &0x8000u32.to_le_bytes());
+    assert_eq!(&block.bytes[16..20], &0x9000u32.to_le_bytes());
+    assert!(block.bytes[32..96].iter().all(|b| *b == 1));
+    assert!(block.bytes[96..128].iter().all(|b| *b == 2));
+    // Count disagreement and an over-range block pack nothing.
+    assert!(pack_windows(&[spec(64, false)], &captured, None, 65536).is_none());
+    assert!(pack_windows(&[spec(64, false)], &captured[..1], None, 32).is_none());
+    // Past 64 KiB the linked module declares storage.
+    let big = vec![(0x8000u32, Arc::from(vec![7u8; 70000].as_slice()))];
+    let block = pack_windows(&[spec(70000, false)], &big, None, 1 << 20).expect("storage");
+    assert!(block.storage);
+    // Per-draw: overlapping windows share one union copy, and
+    // each header names its words and first word.
+    let overlapping = vec![
+        (0x1000u32, Arc::from([3u8; 64].as_slice())),
+        (0x1010, Arc::from([4u8; 64].as_slice())),
+    ];
+    let block = pack_windows(
+        &[spec(1 << 20, true), spec(1 << 20, true)],
+        &overlapping,
+        Some(&[64, 64]),
+        1 << 20,
+    )
+    .expect("per-draw block");
+    assert!(block.storage);
+    assert_eq!(block.bytes.len(), 32 + 80);
+    let header = |i: usize| {
+        let at = i * 16;
+        [
+            u32::from_le_bytes(block.bytes[at..at + 4].try_into().expect("base")),
+            u32::from_le_bytes(block.bytes[at + 4..at + 8].try_into().expect("words")),
+            u32::from_le_bytes(block.bytes[at + 8..at + 12].try_into().expect("first")),
+        ]
+    };
+    assert_eq!(header(0), [0x1000, 16, 8]);
+    assert_eq!(header(1), [0x1010, 16, 12]);
+    // The second window's bytes win where they overlap the
+    // first's, as one snapshot of the same memory.
+    assert!(block.bytes[32..48].iter().all(|b| *b == 3));
+    assert!(block.bytes[48..112].iter().all(|b| *b == 4));
+    // Raw fill: texel rows land, pitch padding keeps its bytes.
+    let mut window = (0x2000u32, Arc::from([9u8; 64].as_slice()));
+    let readback: Vec<u8> = (0..32).collect();
+    assert!(fill_window_from_raw(
+        &mut window,
+        0x2000,
+        2,
+        2,
+        4,
+        &readback
+    ));
+    assert_eq!(&window.1[0..16], &readback[0..16]);
+    assert!(window.1[16..32].iter().all(|b| *b == 9));
+    assert_eq!(&window.1[32..48], &readback[16..32]);
+    assert!(window.1[48..64].iter().all(|b| *b == 9));
+    assert!(!fill_window_from_raw(
+        &mut window,
+        0x8000,
+        2,
+        2,
+        4,
+        &readback
+    ));
+}
+
+/// A block texture's guest range is its blocks, not its decoded
+/// seam: pricing PVRTC/BC per texel row claimed four to eight
+/// times the bytes and refused by false overlap with a nearby
+/// surface. Border modes spell as the wgpu chain spells them,
+/// and the float seam never demands linear filtering.
+#[test]
+fn block_texture_guest_ranges_are_exact() {
+    let mut tex = textured_draw(2, 0.0, 1.0).gxp.expect("gxp").textures[0]
+        .tex
+        .clone();
+    // PVRTC 4bpp 512x512: 128x128 blocks of 8 bytes.
+    tex.base_format = 0x83;
+    tex.width = 512;
+    tex.height = 512;
+    tex.row_bytes = 1024;
+    tex.levels = 1;
+    assert_eq!(texture_guest_bytes(&tex), 128 * 128 * 8);
+    // Its chain adds each level's blocks, not a seam estimate.
+    tex.levels = 3;
+    assert_eq!(
+        texture_guest_bytes(&tex),
+        (128 * 128 + 64 * 64 + 32 * 32) * 8
+    );
+    // BC3 256x256: 64x64 blocks of 16 bytes.
+    tex.base_format = 0x87;
+    tex.width = 256;
+    tex.height = 256;
+    tex.row_bytes = 1024;
+    tex.levels = 1;
+    assert_eq!(texture_guest_bytes(&tex), 64 * 64 * 16);
+    // A strided RGBA8 window keeps its wider pitch.
+    tex.base_format = 0x0c;
+    tex.width = 64;
+    tex.height = 32;
+    tex.row_bytes = 512;
+    assert_eq!(texture_guest_bytes(&tex), 512 * 32);
+    for (mode, want) in [
+        (4, vk::SamplerAddressMode::REPEAT),
+        (5, vk::SamplerAddressMode::CLAMP_TO_EDGE),
+        (6, vk::SamplerAddressMode::CLAMP_TO_EDGE),
+        (7, vk::SamplerAddressMode::CLAMP_TO_EDGE),
+    ] {
+        assert_eq!(address_mode(mode), Some(want), "mode {mode}");
+    }
+    assert_eq!(address_mode(8), None);
+    tex.texel = TexelSeam::Rg32Float;
+    tex.min_filter_linear = true;
+    tex.mag_filter_linear = true;
+    assert!(!texture_filter_linear(&tex, 1));
 }
 
 /// A guest multisampled target rasterises at its exact
@@ -1080,7 +1373,11 @@ fn guest_state_tables_map_exactly() {
         address_mode(1),
         Some(vk::SamplerAddressMode::MIRRORED_REPEAT)
     );
-    assert_eq!(address_mode(5), None);
+    // Border modes clamp or repeat like the wgpu path; only an
+    // out-of-range mode refuses.
+    assert_eq!(address_mode(4), Some(vk::SamplerAddressMode::REPEAT));
+    assert_eq!(address_mode(5), Some(vk::SamplerAddressMode::CLAMP_TO_EDGE));
+    assert_eq!(address_mode(8), None);
     let attach = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT;
     assert_eq!(
         choose_gxm_depth_format(&[
@@ -1893,7 +2190,6 @@ fn exact_target_sample_refuses_what_reconstruction_cannot_honour() {
     assert!(!exact_target_sample(&swizzled, 0x1000, 8, 4, 8, 0, false));
 }
 
-
 #[test]
 fn a_plane_shaped_colour_sample_substitutes_its_target() {
     // The logged single-channel shape in a chain: a U8
@@ -2319,6 +2615,151 @@ fn sampler_fragment(coords: u8, cube: bool) -> Vec<u8> {
                 },
             ])
             .with_registers(4, 28, 8),
+    )
+}
+
+/// A vertex program whose colour comes from a guest-memory
+/// window: a 64-byte uniform buffer at GXM index 0, its pointer
+/// in DATA slot 0 (`sa[20]`), loaded as one vec4 burst.
+fn mem_vertex_program() -> Vec<u8> {
+    use vitars_shader::usse::asm::IntSrc;
+    let (pa, o, t) = (Bank::PrimaryAttr, Bank::Output, Bank::Temp);
+    gxpwrite::write(
+        &ProgramSpec::vertex(vec![
+            asm::ldmem(
+                Dest::new(t, 0),
+                4,
+                (Bank::SecondaryAttr, 20),
+                IntSrc::Imm(0),
+                IntSrc::Imm(0),
+            )
+            .expect("ldmem"),
+            asm::mov(false, Dest::new(o, 0), [true; 4], Src::reg(pa, 0)).expect("mov"),
+            asm::mov(false, Dest::new(o, 4), [true; 4], Src::reg(t, 0)).expect("mov"),
+        ])
+        .with_parameters(vec![
+            ParamSpec::attribute("IN.position", 0, 4),
+            ParamSpec::attribute("IN.color", 4, 4),
+            ParamSpec::uniform_buffer("g_Colour", 0, 64),
+        ])
+        .with_ub_bindings(vec![(0, 0)])
+        .with_default_uniform_regs(16)
+        .with_containers(vec![
+            ContainerSpec {
+                index: 14,
+                base_sa: 0,
+                size_regs: 16,
+            },
+            ContainerSpec {
+                index: 16,
+                base_sa: 16,
+                size_regs: 4,
+            },
+            ContainerSpec {
+                index: 19,
+                base_sa: 20,
+                size_regs: 4,
+            },
+        ])
+        .with_registers(8, 24, 8)
+        .with_outputs(VertexOutputs {
+            color0: false,
+            texcoords: vec![(0, 4)],
+        }),
+    )
+}
+
+/// The fragment mirror: colour loaded from its own window.
+fn mem_fragment_program() -> Vec<u8> {
+    use vitars_shader::usse::asm::IntSrc;
+    let t = Bank::Temp;
+    let pack = asm::pack(
+        Dest::new(Bank::Output, 0),
+        asm::PackFmt::U8,
+        t,
+        0,
+        asm::PackFmt::F32,
+        [0, 1, 2, 3],
+        [true; 4],
+        true,
+    )
+    .expect("pack");
+    gxpwrite::write(
+        &ProgramSpec::fragment(vec![
+            asm::ldmem(
+                Dest::new(t, 0),
+                4,
+                (Bank::SecondaryAttr, 20),
+                IntSrc::Imm(0),
+                IntSrc::Imm(0),
+            )
+            .expect("ldmem"),
+            pack,
+        ])
+        .with_parameters(vec![ParamSpec::uniform_buffer("g_Colour", 0, 64)])
+        .with_ub_bindings(vec![(0, 0)])
+        .with_interpolants(vec![InterpolantSpec::texcoord(0, 4)])
+        .with_default_uniform_regs(16)
+        .with_containers(vec![
+            ContainerSpec {
+                index: 14,
+                base_sa: 0,
+                size_regs: 16,
+            },
+            ContainerSpec {
+                index: 16,
+                base_sa: 16,
+                size_regs: 4,
+            },
+            ContainerSpec {
+                index: 19,
+                base_sa: 20,
+                size_regs: 4,
+            },
+        ])
+        .with_registers(4, 24, 8),
+    )
+}
+
+/// A vertex program sampling unit 0 at the colour attribute's
+/// xy, forwarding the texel as the varying colour.
+fn sampler_vertex_program() -> Vec<u8> {
+    let (pa, o, t) = (Bank::PrimaryAttr, Bank::Output, Bank::Temp);
+    gxpwrite::write(
+        &ProgramSpec::vertex(vec![
+            asm::tex(Dest::new(t, 0), 12, pa, 4, 2).expect("tex"),
+            asm::mov(false, Dest::new(o, 0), [true; 4], Src::reg(pa, 0)).expect("mov"),
+            asm::mov(false, Dest::new(o, 4), [true; 4], Src::reg(t, 0)).expect("mov"),
+        ])
+        .with_parameters(vec![
+            ParamSpec::attribute("IN.position", 0, 4),
+            ParamSpec::attribute("IN.color", 4, 4),
+            ParamSpec::sampler("tex0", 0),
+        ])
+        .with_texture_control(vec![(4, 0)])
+        .with_default_uniform_regs(16)
+        .with_containers(vec![
+            ContainerSpec {
+                index: 14,
+                base_sa: 0,
+                size_regs: 16,
+            },
+            ContainerSpec {
+                index: 16,
+                base_sa: 16,
+                size_regs: 4,
+            },
+            ContainerSpec {
+                index: 19,
+                base_sa: 20,
+                size_regs: 8,
+            },
+        ])
+        .with_registers(8, 28, 8)
+        .with_outputs(VertexOutputs {
+            color0: false,
+            texcoords: vec![(0, 4)],
+        }),
     )
 }
 
@@ -2974,15 +3415,17 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     );
     assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
 
-    // Whole-scene refusals name their reason and draw nothing.
+    // A gamma target draws through its sRGB attachment.
     let mut gamma = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
     gamma.target.as_mut().expect("target").gamma = true;
-    assert_eq!(
+    let pixels = drawn(
         renderer
             .draw_scene(&device, &gamma, clear)
-            .expect("gamma scene"),
-        GxmSceneOutcome::Ineligible(IneligibleReason::TargetGamma)
+            .expect("gamma scene"));
+    assert!(pixels.chunks_exact(4).all(|t| t == [255,
+        0, 0, 255])
     );
+    // Whole-scene refusals name their reason and draw nothing.
     let mut primitive = draw([1.0, 0.0, 0.0, 1.0]);
     primitive.gxp.as_mut().expect("gxp").primitive = 0x0400_0000;
     assert_eq!(
@@ -3054,10 +3497,18 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
             .expect("zero viewport scene"),
         GxmSceneOutcome::Ineligible(IneligibleReason::Viewport)
     );
+    // Border address modes take the wgpu chain's spelling
+    // (clamp) and draw; past the guest's eight modes refuses.
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![textured_draw(5, -1.25, 1.75)]), clear)
+            .expect("border sampler scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
     assert_eq!(
         renderer
-            .draw_scene(&device, &scene(vec![textured_draw(5, 0.25, 0.75)]), clear)
-            .expect("border sampler scene"),
+            .draw_scene(&device, &scene(vec![textured_draw(8, 0.25, 0.75)]), clear)
+            .expect("unknown sampler scene"),
         GxmSceneOutcome::Ineligible(IneligibleReason::SamplerState)
     );
     // A zero-index draw contributes nothing and is skipped, and a
@@ -3348,15 +3799,15 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     );
     // A refused chain naming the depth surface invalidates
     // the retained depth: the next load starts cleared.
-    let mut gamma = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
-    gamma.target.as_mut().expect("target").data_addr = 0x3000;
-    gamma.target.as_mut().expect("target").gamma = true;
-    gamma.depth_addr = 0x8000;
+    let mut refused = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    refused.target.as_mut().expect("target").data_addr = 0x3000;
+    refused.draws[0].gxp.as_mut().expect("gxp").primitive = 0x0400_0000;
+    refused.depth_addr = 0x8000;
     assert_eq!(
         renderer
-            .draw_chain(&device, &[gamma], blue, 0)
+            .draw_chain(&device, &[refused], blue, 0)
             .expect("refused chain"),
-        GxmChainOutcome::Ineligible(IneligibleReason::TargetGamma)
+        GxmChainOutcome::Ineligible(IneligibleReason::Primitive)
     );
     let targets = chain_drawn(
         renderer
@@ -3374,14 +3825,14 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     // discarded, never committed.
     let mut staged_store = store_scene.clone();
     staged_store.depth_addr = 0xc000;
-    let mut gamma = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
-    gamma.target.as_mut().expect("target").data_addr = 0x3000;
-    gamma.target.as_mut().expect("target").gamma = true;
+    let mut refused = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    refused.target.as_mut().expect("target").data_addr = 0x3000;
+    refused.draws[0].gxp.as_mut().expect("gxp").primitive = 0x0400_0000;
     assert_eq!(
         renderer
-            .draw_chain(&device, &[staged_store, gamma], blue, 0)
+            .draw_chain(&device, &[staged_store, refused], blue, 0)
             .expect("chain refusing after a store"),
-        GxmChainOutcome::Ineligible(IneligibleReason::TargetGamma)
+        GxmChainOutcome::Ineligible(IneligibleReason::Primitive)
     );
     let targets = chain_drawn(
         renderer

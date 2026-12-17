@@ -1939,10 +1939,10 @@ mod tests {
     #[test]
     fn ineligibility_logs_once_per_reason() {
         let mut logged = HashSet::new();
-        assert!(note_ineligible(&mut logged, IneligibleReason::TargetFormat));
+        assert!(note_ineligible(&mut logged, IneligibleReason::Texture));
         assert!(!note_ineligible(
             &mut logged,
-            IneligibleReason::TargetFormat
+            IneligibleReason::Texture
         ));
         assert!(note_ineligible(&mut logged, IneligibleReason::NoTarget));
         assert!(!note_ineligible(&mut logged, IneligibleReason::NoTarget));

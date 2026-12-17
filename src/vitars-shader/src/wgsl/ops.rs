@@ -1708,9 +1708,20 @@ pub(super) fn tex_call(instr: &Instr, unit: u8, coords: u8, coord_half: bool, lo
     // A FRAGMENT sample whose LOD the hardware computes also takes the TEXTURE's own LOD bias
     // (see [`texture_bias`]); a vertex sample has no implicit LOD to bias.
     let tex_bias = matches!(kind, ProgramKind::Fragment).then(|| texture_bias(unit));
+    // A vertex fetch has no quad derivatives for an implicit
+    // LOD to come from, and WGSL's `textureSample`/
+    // `textureSampleBias` are fragment-only: the hardware
+    // reads the base level, biased by a bias operand when the
+    // encoding supplies one, which is `textureSampleLevel`.
+    let vertex = matches!(kind, ProgramKind::Vertex);
     let (func, extra) = match (lod, &tex_bias) {
+        (TexLod::Implicit, None) if vertex => ("textureSampleLevel", ", 0.0".to_string()),
         (TexLod::Implicit, None) => ("textureSample", String::new()),
         (TexLod::Implicit, Some(b)) => ("textureSampleBias", format!(", {b}")),
+        (TexLod::Bias, None) if vertex => (
+            "textureSampleLevel",
+            format!(", {}", src_channel(instr.srcs.get(1)?, 0, Prec::F32)?),
+        ),
         (TexLod::Bias, b) => (
             "textureSampleBias",
             match b {

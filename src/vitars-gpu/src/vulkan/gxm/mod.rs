@@ -32,7 +32,13 @@
 //! texels keep it. A multisampled surface storing raw samples,
 //! and a depth hand-off or sampled-depth retention under
 //! multisampling - whose per-sample depth this path cannot
-//! retain exactly - refuse whole by name.
+//! retain exactly - refuse whole by name. Guest-memory windows bind as the
+//! wgpu chain binds them - header vec4s plus the captured
+//! bytes, uniform or read-only storage as the linked module
+//! declares, per-draw extents for a fragment set no static
+//! reach bounds, and a window over an earlier raw64 target
+//! filled from that target's readback - and vertex samplers
+//! bind in set 2 after the fragment pairs.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -62,12 +68,7 @@ use super::{Device, VulkanError};
 pub enum IneligibleReason {
     /// The scene names no colour target to draw into.
     NoTarget,
-    /// The target format is not the ordinary 8-bit four-channel form
-    /// this slice renders (raw64, float, alpha-single and packed forms
-    /// keep their existing paths).
-    TargetFormat,
-    /// The target asks for gamma-correct writes.
-    TargetGamma,
+
     /// The target's multisample mode has no exact spelling
     /// here: an unknown mode, a multisampled surface storing
     /// raw samples rather than the downscale resolve, a count
@@ -82,11 +83,15 @@ pub enum IneligibleReason {
     DrawWithoutGxp,
     /// A draw is not a triangle-family primitive.
     Primitive,
-    /// A draw's shader loads guest memory through a window.
+    /// A draw's guest-memory windows cannot bind exactly: the
+    /// capture and the link disagree on their count, the block
+    /// past a device limit, or a window naming a surface this
+    /// frame rendered whose bytes no fill here can supply.
     MemoryWindow,
     /// A fragment program stores to guest memory.
     StoreWindow,
-    /// A vertex program samples a texture.
+    /// A vertex sampler binding has no exact spelling here,
+    /// as a fragment one under [`Self::Texture`].
     VertexSampler,
     /// A fragment program reads the destination colour, blends in ALU
     /// or lowers to a dual-source blend.
@@ -130,8 +135,6 @@ impl IneligibleReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::NoTarget => "no colour target",
-            Self::TargetFormat => "target format",
-            Self::TargetGamma => "target gamma",
             Self::TargetMsaa => "target msaa",
             Self::DepthLoad => "depth transfer",
             Self::DrawWithoutGxp => "draw without gxp",
@@ -239,26 +242,57 @@ impl From<VulkanError> for PlanError {
 
 type PlanResult<T> = Result<T, PlanError>;
 
-fn refuse<T>(reason: IneligibleReason) -> PlanResult<T> {
-    Err(reason.into())
-}
-
-/// Name one texture refusal's exact shape in the log, once per
-/// distinct detail: the caller's whole-frame line says only
-/// `texture`, which cannot distinguish a volume binding from a
-/// stale overlap, and the next phone log has to be decisive.
-fn note_texture_refusal(detail: String) {
+/// Name one refusal's exact detail in the log, once per distinct
+/// detail: the caller's whole-frame line says only the reason,
+/// which cannot distinguish a volume binding from a stale
+/// overlap, and the next phone log has to be decisive. Through
+/// `tracing`, like every renderer diagnostic: the Android stderr
+/// capture drops lines under log-lock contention, which is how a
+/// texture refusal reached a phone log with no detail at all.
+/// The set is capped so varying addresses cannot grow it without
+/// bound; past the cap the reason line still names the family.
+fn note_refusal(reason: IneligibleReason, detail: String) {
     use std::sync::Mutex;
     static LOGGED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let key = format!("{}: {detail}", reason.as_str());
     let mut logged = LOGGED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if logged.get_or_insert_with(HashSet::new).insert(detail.clone()) {
-        eprintln!("gxm vulkan: texture refusal: {detail}");
+    let logged = logged.get_or_insert_with(HashSet::new);
+    if logged.len() < 512 && logged.insert(key.clone()) {
+        tracing::warn!(target: "vitars::gxm", "gxm vulkan: refusal: {key}");
     }
 }
 
+fn note_texture_refusal(detail: String) {
+    note_refusal(IneligibleReason::Texture, detail);
+}
 
+/// Every refusal logs its site, so no family can reach the
+/// caller as a bare reason again; sites with the shape in hand
+/// use [`refuse_detail`] for the exact values instead.
+#[track_caller]
+fn refuse<T>(reason: IneligibleReason) -> PlanResult<T> {
+    let site = std::panic::Location::caller();
+    note_refusal(reason, format!("at {}:{}", site.file(), site.line()));
+    Err(reason.into())
+}
+
+fn refuse_detail<T>(reason: IneligibleReason, detail: String) -> PlanResult<T> {
+    note_refusal(reason, detail);
+    Err(reason.into())
+}
+
+#[track_caller]
+fn refuse_err(reason: IneligibleReason) -> IneligibleReason {
+    let site = std::panic::Location::caller();
+    note_refusal(reason, format!("at {}:{}", site.file(), site.line()));
+    reason
+}
+
+mod mem_window;
 mod state;
 mod target_sample;
+
+use mem_window::*;
 
 use state::*;
 use target_sample::*;
@@ -762,9 +796,9 @@ impl GxmSceneRenderer {
                 Some(drawn) => ColourStart::Load(drawn.rgba.clone()),
                 // Raw64 clears every frame, as on the wgpu chain:
                 // no cross-frame accumulation of register words.
-                None if ColourKind::of(target) == ColourKind::Raw64 => {
+                None if ColourKind::of(target) == ColourKind::Raw64 =>
                     ColourStart::Clear([0.0; 4])
-                }
+                ,
                 None => self.state.retained.start(
                     retained_key(target),
                     if is_final { clear } else { [0.0, 0.0, 0.0, 0.0] },
@@ -1152,8 +1186,18 @@ impl GxmSceneRenderer {
             } else {
                 vk::SamplerMipmapMode::NEAREST
             })
-            .address_mode_u(address_mode(key.addr_u).ok_or(IneligibleReason::SamplerState)?)
-            .address_mode_v(address_mode(key.addr_v).ok_or(IneligibleReason::SamplerState)?)
+            .address_mode_u(address_mode(key.addr_u).ok_or_else(|| {
+                note_refusal(IneligibleReason::SamplerState,
+                    format!("addr modes {} {}", key.addr_u, key.addr_v),
+                );
+                IneligibleReason::SamplerState
+            })?)
+            .address_mode_v(address_mode(key.addr_v).ok_or_else(|| {
+                note_refusal(IneligibleReason::SamplerState,
+                    format!("addr modes {} {}", key.addr_u, key.addr_v),
+                );
+                IneligibleReason::SamplerState
+            })?)
             .address_mode_w(vk::SamplerAddressMode::REPEAT)
             .mip_lod_bias(0.0)
             .min_lod(key.lod_min as f32)
@@ -1366,9 +1410,9 @@ impl GxmSceneRenderer {
         // flips sign here). Depth clamping stays in the shader: the
         // depth-clamp feature is not enabled on this device.
         let wgsl = inject_clip_fixup(&linked.wgsl, ZFix::Viewport, true, false, None, true, true)
-            .ok_or(IneligibleReason::ClipFixup)?;
+            .ok_or_else(|| refuse_err(IneligibleReason::ClipFixup))?;
         let wgsl = vitars_shader::wgsl::hoist_diagnostics(&wgsl);
-        let words = wgsl_to_spirv(&wgsl).map_err(|_| IneligibleReason::LinkFailed)?;
+        let words = wgsl_to_spirv(&wgsl).map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
         let d = device.handle().clone();
 
         let mut layouts = [vk::DescriptorSetLayout::null(); 4];
@@ -1378,28 +1422,50 @@ impl GxmSceneRenderer {
             let uniform = vk::DescriptorType::UNIFORM_BUFFER;
             let vertex = vk::ShaderStageFlags::VERTEX;
             let fragment = vk::ShaderStageFlags::FRAGMENT;
-            let vsa_bindings = [(0, uniform, vertex)];
+            // Set 0/1: the stage's SA uniform at binding 0 when
+            // it has lanes, its memory window at binding 1 when
+            // its program loads guest memory, uniform or storage
+            // as the linked module declared it.
+            let stage_bindings = |lanes: u32, window: Option<bool>, stage| {
+                let mut bindings = Vec::with_capacity(2);
+                if lanes > 0 {
+                    bindings.push((0, uniform, stage));
+                }
+                if let Some(storage) = window {
+                    bindings.push((
+                        1,
+                        if storage {
+                            vk::DescriptorType::STORAGE_BUFFER
+                } else {
+                            uniform
+                },
+                        stage,
+                    ));
+                }
+                bindings
+            };
             layouts[0] = descriptor_layout(
                 &d,
-                if key.vsa_lanes > 0 {
-                    &vsa_bindings[..]
-                } else {
-                    &[][..]
-                },
-            )?;
-            let fsa_bindings = [(0, uniform, fragment)];
+                &stage_bindings(key.vsa_lanes, key.mem_windows[0], vertex))?;
             layouts[1] = descriptor_layout(
                 &d,
-                if key.fsa_lanes > 0 {
-                    &fsa_bindings[..]
-                } else {
-                    &[][..]
-                },
-            )?;
-            let mut sampler_bindings = Vec::with_capacity(key.sampler_units.len() * 2);
+                &stage_bindings(key.fsa_lanes, key.mem_windows[1], fragment))?;
+            let mut sampler_bindings = Vec::with_capacity((key.sampler_units.len() + key.vertex_sampler_units.len()) * 2);
             for i in 0..key.sampler_units.len() as u32 {
                 sampler_bindings.push((i * 2, vk::DescriptorType::SAMPLED_IMAGE, fragment));
                 sampler_bindings.push((i * 2 + 1, vk::DescriptorType::SAMPLER, fragment));
+            }
+            let vertex_base = key.sampler_units.len() as u32 * 2;
+            for i in 0..key.vertex_sampler_units.len() as u32 {
+                sampler_bindings.push((
+                    vertex_base + i * 2,
+                    vk::DescriptorType::SAMPLED_IMAGE,
+                    vertex,
+                ));
+                sampler_bindings.push((
+                    vertex_base + i * 2 + 1,
+                    vk::DescriptorType::SAMPLER,
+                    vertex));
             }
             layouts[2] = descriptor_layout(&d, &sampler_bindings)?;
             layouts[3] = descriptor_layout(&d, &[(0, uniform, vertex | fragment)])?;
@@ -1452,7 +1518,7 @@ impl GxmSceneRenderer {
             let viewport_state = vk::PipelineViewportStateCreateInfo::default()
                 .viewport_count(1)
                 .scissor_count(1);
-            let cull = cull_flags(gxp.cull_mode).ok_or(IneligibleReason::BlendState)?;
+            let cull = cull_flags(gxp.cull_mode).ok_or_else(|| refuse_err(IneligibleReason::BlendState))?;
             let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
                 .polygon_mode(vk::PolygonMode::FILL)
                 .cull_mode(cull)
@@ -1497,9 +1563,9 @@ impl GxmSceneRenderer {
                 alpha_dst,
             ] = gxp.blend_state;
             let (cs, cd, co) = blend_component(color_func, color_src, color_dst)
-                .ok_or(IneligibleReason::BlendState)?;
+                .ok_or_else(|| refuse_err(IneligibleReason::BlendState))?;
             let (asrc, adst, ao) = blend_component(alpha_func, alpha_src, alpha_dst)
-                .ok_or(IneligibleReason::BlendState)?;
+                .ok_or_else(|| refuse_err(IneligibleReason::BlendState))?;
             // Raw64 words cannot blend; alpha-single blends its
             // one channel by the guest alpha equation, with
             // destination alpha read as that channel.
@@ -1622,11 +1688,11 @@ fn scene_draws_anything(scene: &RenderScene, width: u32, height: u32) -> bool {
 /// sampling an earlier pass.
 fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
     if scenes.is_empty() {
-        return Err(IneligibleReason::NoTarget);
+        return Err(refuse_err(IneligibleReason::NoTarget));
     }
     for (index, scene) in scenes.iter().enumerate() {
         let Some(target) = scene.target.as_ref() else {
-            return Err(IneligibleReason::NoTarget);
+            return Err(refuse_err(IneligibleReason::NoTarget));
         };
         // An unnamed target cannot be matched to its sampler or
         // written back. A pass with no effective draw leaves its
@@ -1636,7 +1702,7 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
         if target.data_addr == 0
             || !scene_draws_anything(scene, target.width, target.height)
         {
-            return Err(IneligibleReason::ChainShape);
+            return Err(refuse_err(IneligibleReason::ChainShape));
         }
         for earlier in &scenes[..index] {
             let Some(earlier_target) = earlier.target.as_ref() else {
@@ -1674,7 +1740,7 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
                     earlier_target.format,
                 ),
             ) {
-                return Err(IneligibleReason::ChainShape);
+                return Err(refuse_err(IneligibleReason::ChainShape));
             }
         }
         for texture in scene
@@ -1776,6 +1842,62 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
                 }
             }
         }
+        // A memory window naming an earlier pass's surface
+        // reads bytes that pass rendered on the GPU, not the
+        // captured guest bytes - the capture may not even have
+        // read the covered range. A raw64 target's readback
+        // fills it byte for byte in `substitute_rendered`, as
+        // on the wgpu chain; any other surface refuses whole
+        // rather than binding stale bytes.
+        for window in scene
+            .draws
+            .iter()
+            .filter_map(|draw| draw.gxp.as_ref())
+            .flat_map(|gxp| gxp.mem_windows.iter().chain(gxp.frag_mem_windows.iter()))
+        {
+            for earlier in &scenes[..index] {
+                let (plane_width, plane_height) = earlier
+                    .depth_extent
+                    .or_else(|| {
+                        earlier
+                            .target
+                            .as_ref()
+                            .map(|target| (target.width, target.height))
+                    })
+                    .unwrap_or((1, 1));
+                let texels = (plane_width as u64).saturating_mul(plane_height as u64);
+                let depth_overlap = window_overlaps(window, earlier.depth_addr, texels * 4)
+                    || window_overlaps(window, earlier.stencil_addr, texels);
+                let colour_overlap = earlier.target.as_ref().is_some_and(|target| {
+                    !vitars_platform::gpu::raw64_color_format(target.format)
+                        && window_overlaps(
+                            window,
+                            target.data_addr,
+                            surface_bytes(
+                                target.stride_px,
+                                target.width,
+                                target.height,
+                                target.format,
+                            ),
+                        )
+                });
+                if depth_overlap || colour_overlap {
+                    note_refusal(
+                        IneligibleReason::MemoryWindow,
+                        format!(
+                            "chain window {:#x}+{} overlaps earlier {} surface depth {:#x} stencil {:#x} target {:#x}",
+                            window.0,
+                            window.1.len(),
+                            if depth_overlap { "depth" } else { "colour" },
+                            earlier.depth_addr,
+                            earlier.stencil_addr,
+                            earlier.target.as_ref().map_or(0, |t| t.data_addr)
+                        ),
+                    );
+                    return Err(IneligibleReason::MemoryWindow);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1818,6 +1940,29 @@ fn substitute_rendered(
         let Some(gxp) = draw.gxp.as_mut() else {
             continue;
         };
+        // Memory windows over an earlier raw64 target take
+        // that target's readback bytes, in pass order so the
+        // latest live pass wins, exactly the fill the wgpu chain copies on
+        // the GPU. `chain_shape` already refused a window
+        // over any other earlier surface.
+        for window in gxp
+            .mem_windows
+            .iter_mut()
+            .chain(gxp.frag_mem_windows.iter_mut())
+        {
+            for (target, live) in rendered.iter().zip(live) {
+                if *live && vitars_platform::gpu::raw64_color_format(target.format) {
+                    fill_window_from_raw(
+                        window,
+                        target.data_addr,
+                        target.width,
+                        target.height,
+                        target.stride_px,
+                        &target.rgba,
+                    );
+                }
+            }
+        }
         for bound in Arc::make_mut(&mut gxp.textures)
             .iter_mut()
             .chain(Arc::make_mut(&mut gxp.vertex_textures).iter_mut())
@@ -2001,7 +2146,7 @@ fn arena_push(arena: &mut Vec<u8>, bytes: &[u8], align: usize) -> PlanResult<u64
     let offset = arena.len().next_multiple_of(align.max(1));
     let end = offset
         .checked_add(bytes.len())
-        .ok_or(IneligibleReason::ResourceLimit)?;
+        .ok_or_else(|| refuse_err(IneligibleReason::ResourceLimit))?;
     // A generous but finite planning budget: a pathological scene
     // refuses cleanly instead of exhausting host memory.
     if end > 512 * 1024 * 1024 {
@@ -2086,17 +2231,17 @@ impl GxmSceneRenderer {
         let mut samples = 1;
         if draws_anything {
             if diagnostic_knob_set() {
-                return refuse(IneligibleReason::DiagnosticKnob);
+                return refuse_detail(IneligibleReason::DiagnosticKnob, "diagnostic knob set".to_string());
             }
             samples = if ColourKind::of(target) == ColourKind::Raw64 {
                 1
             } else {
                 target_sample_count(target.multisample, target.msaa_downscale, no_multisample())
-                    .ok_or(IneligibleReason::TargetMsaa)?
+                    .ok_or_else(|| refuse_err(IneligibleReason::TargetMsaa))?
             };
         }
         check_target_extent(device, target.width, target.height)
-            .map_err(|_| IneligibleReason::ResourceLimit)?;
+            .map_err(|_| refuse_err(IneligibleReason::ResourceLimit))?;
         let limits = device.limits();
         if limits.max_bound_descriptor_sets < 4 {
             return refuse(IneligibleReason::ResourceLimit);
@@ -2127,10 +2272,12 @@ impl GxmSceneRenderer {
                 };
                 (format, features)
         }))
-        .ok_or(if samples > 1 {
+        .ok_or_else(|| {
+            refuse_err(if samples > 1 {
             IneligibleReason::TargetMsaa
         } else {
             IneligibleReason::ResourceLimit
+        })
         })?;
         if samples > 1 {
             // The colour attachment and its resolve, at the
@@ -2335,22 +2482,16 @@ impl GxmSceneRenderer {
             return refuse(IneligibleReason::DrawWithoutGxp);
         };
         if !matches!(gxp.primitive, 0x0000_0000 | 0x0C00_0000 | 0x1000_0000) {
-            return refuse(IneligibleReason::Primitive);
-        }
-        if !gxp.mem_windows.is_empty() || !gxp.frag_mem_windows.is_empty() {
-            return refuse(IneligibleReason::MemoryWindow);
+            return refuse_detail(IneligibleReason::Primitive, format!("primitive {:#x}", gxp.primitive));
         }
         if !gxp.frag_store_windows.is_empty() {
-            return refuse(IneligibleReason::StoreWindow);
-        }
-        if !gxp.vertex_textures.is_empty() {
-            return refuse(IneligibleReason::VertexSampler);
+            return refuse_detail(IneligibleReason::StoreWindow, format!("{} captured store window(s)", gxp.frag_store_windows.len()));
         }
         if draw_dual_source(gxp) {
             return refuse(IneligibleReason::DestinationBlend);
         }
         if cull_flags(gxp.cull_mode).is_none() {
-            return refuse(IneligibleReason::BlendState);
+            return refuse_detail(IneligibleReason::BlendState, format!("cull mode {}", gxp.cull_mode));
         }
         let [
             _mask,
@@ -2364,7 +2505,7 @@ impl GxmSceneRenderer {
         if blend_component(color_func, color_src, color_dst).is_none()
             || blend_component(alpha_func, alpha_src, alpha_dst).is_none()
         {
-            return refuse(IneligibleReason::BlendState);
+            return refuse_detail(IneligibleReason::BlendState, format!("blend state {:?}", gxp.blend_state));
         }
         if !has_stencil(depth_format) && !stencil_is_default(&gxp.stencil, gxp.two_sided) {
             return refuse(IneligibleReason::StencilState);
@@ -2393,26 +2534,45 @@ impl GxmSceneRenderer {
                     .then(|| gxp.fprog_patched_vprog.clone()),
             },
         )
-        .map_err(|_| IneligibleReason::LinkFailed)?;
+        .map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
         // The wgpu renderer may have enabled native f16 globally; this
         // device enabled no such feature, so an f16 module refuses
         // rather than failing shader creation.
         if linked.wgsl.contains("enable f16") {
-            return refuse(IneligibleReason::LinkFailed);
+            return refuse_detail(IneligibleReason::LinkFailed, "linked module enables f16".to_string());
         }
         if linked.reads_dest_color || linked.dual_source || linked.dest_blend.is_some() {
-            return refuse(IneligibleReason::DestinationBlend);
-        }
-        if !linked.vertex_bindings.mem_windows.is_empty()
-            || !linked.fragment_bindings.mem_windows.is_empty()
-        {
-            return refuse(IneligibleReason::MemoryWindow);
+            return refuse_detail(IneligibleReason::DestinationBlend, format!(
+                    "reads_dest {} dual {} dest_blend {}",
+                    linked.reads_dest_color,
+                    linked.dual_source,
+                    linked.dest_blend.is_some()
+                ));
         }
         if !linked.fragment_bindings.store_windows.is_empty() {
-            return refuse(IneligibleReason::StoreWindow);
+            return refuse_detail(IneligibleReason::StoreWindow, format!(
+                    "{} linked store window(s)",
+                    linked.fragment_bindings.store_windows.len()
+                ));
         }
-        if !linked.vertex_bindings.samplers.is_empty() {
-            return refuse(IneligibleReason::VertexSampler);
+        // Memory windows bind below, once the pipeline key
+        // names them; a capture/link count disagreement or a
+        // window over this scene's own surfaces refuses there
+        // with the exact shape. A window the link does not
+        // declare is not read, as on the wgpu chain.
+        let mem_specs = [
+            &linked.vertex_bindings.mem_windows,
+            &linked.fragment_bindings.mem_windows,
+        ];
+        let mem_captured = [&gxp.mem_windows, &gxp.frag_mem_windows];
+        for (stage, (spec, captured)) in mem_specs.iter().zip(mem_captured).enumerate() {
+            if !spec.is_empty() && spec.len() != captured.len() {
+            return refuse_detail(IneligibleReason::MemoryWindow, format!(
+                        "stage {stage} link declares {} window(s), capture carried {}",
+                        spec.len(),
+                        captured.len()
+                    ));
+        }
         }
 
         // Vertex layout: every linked attribute fed by the guest
@@ -2479,18 +2639,44 @@ impl GxmSceneRenderer {
                     "binding unit {} raw {} coords {} cube {}",
                     binding.unit, binding.raw, binding.coords, binding.cube
                 ));
-                return refuse(IneligibleReason::Texture);
+                return Err(IneligibleReason::Texture.into());
             }
             sampler_units.push((binding.unit, binding.cube && binding.coords >= 3));
         }
+        let mut vertex_sampler_units = Vec::with_capacity(linked.vertex_bindings.samplers.len());
+        let mut seen_vertex_units = HashSet::new();
+        for binding in &linked.vertex_bindings.samplers {
+            if binding.raw
+                || (binding.coords >= 3 && !binding.cube)
+                || !seen_vertex_units.insert(binding.unit)
+            {
+                return refuse_detail(
+                    IneligibleReason::VertexSampler,
+                    format!(
+                        "binding unit {} raw {} coords {} cube {}",
+                        binding.unit, binding.raw, binding.coords, binding.cube
+                    ),
+                );
+            }
+            vertex_sampler_units.push((binding.unit, binding.cube && binding.coords >= 3));
+        }
+        let sampler_total = sampler_units.len() + vertex_sampler_units.len();
         if sampler_units.len() as u32 > limits.max_per_stage_descriptor_samplers
+            || vertex_sampler_units.len() as u32 > limits.max_per_stage_descriptor_samplers
             || sampler_units.len() as u32 > limits.max_per_stage_descriptor_sampled_images
-            || sampler_units.len() as u32 > limits.max_descriptor_set_samplers
-            || sampler_units.len() as u32 > limits.max_descriptor_set_sampled_images
+            || vertex_sampler_units.len() as u32 > limits.max_per_stage_descriptor_sampled_images
+            || sampler_total as u32 > limits.max_descriptor_set_samplers
+            || sampler_total as u32 > limits.max_descriptor_set_sampled_images
             || limits.max_per_stage_descriptor_uniform_buffers < 2
             || limits.max_descriptor_set_uniform_buffers < 1
         {
-            return refuse(IneligibleReason::ResourceLimit);
+            return refuse_detail(IneligibleReason::ResourceLimit, format!(
+                    "samplers fragment {} vertex {} per-stage {} set {}",
+                    sampler_units.len(),
+                    vertex_sampler_units.len(),
+                    limits.max_per_stage_descriptor_samplers,
+                    limits.max_descriptor_set_samplers
+                ));
         }
 
         let key = PipelineKey {
@@ -2502,6 +2688,10 @@ impl GxmSceneRenderer {
             // The programs in the key already state each unit's
             // dimension; the layout names units alone.
             sampler_units: sampler_units.iter().map(|(unit, _)| *unit).collect(),
+            vertex_sampler_units: vertex_sampler_units.iter().map(|(unit, _)| *unit).collect(),
+            mem_windows: mem_specs.map(|spec| {
+                (!spec.is_empty()).then(|| vitars_shader::module::mem_window_storage(spec))
+            }),
             vsa_lanes: linked.vertex_bindings.sa_lane_count,
             fsa_lanes: linked.fragment_bindings.sa_lane_count,
             blend_state: gxp.blend_state,
@@ -2537,7 +2727,7 @@ impl GxmSceneRenderer {
         let packed_len = vertex_count
             .checked_mul(packed_stride as usize)
             .filter(|len| *len <= u32::MAX as usize)
-            .ok_or(IneligibleReason::ResourceLimit)?;
+            .ok_or_else(|| refuse_err(IneligibleReason::ResourceLimit))?;
         let mut packed = Vec::with_capacity(packed_len);
         for vertex in 0..vertex_count {
             let base = vertex * guest_stride;
@@ -2583,8 +2773,9 @@ impl GxmSceneRenderer {
         }
         let index_offset = arena_push(&mut planned.arena, &gxp.indices, 4)?;
 
-        // Uniforms: vertex SA, fragment SA, then the depth block.
-        let mut uniforms = Vec::with_capacity(3);
+        // Uniforms: vertex SA, fragment SA, each stage's
+        // memory window at binding 1, then the depth block.
+        let mut uniforms = Vec::with_capacity(5);
         for (set, lanes, source) in [
             (0, linked.vertex_bindings.sa_lane_count, &gxp.vert_sa),
             (1, linked.fragment_bindings.sa_lane_count, &gxp.frag_sa),
@@ -2597,7 +2788,108 @@ impl GxmSceneRenderer {
             }
             let bytes = sa_bytes(source, lanes);
             let offset = arena_push(&mut planned.arena, &bytes, uniform_align)?;
-            uniforms.push((set, 0, offset, bytes.len() as u64));
+            uniforms.push((set, 0, offset, bytes.len() as u64,
+                vk::DescriptorType::UNIFORM_BUFFER,
+            ));
+        }
+        for (set, spec, captured) in [
+            (0u32, mem_specs[0], &gxp.mem_windows),
+            (1, mem_specs[1], &gxp.frag_mem_windows),
+        ] {
+            if spec.is_empty() {
+                continue;
+            }
+            // A window over this scene's own colour or depth
+            // surface reads pixels the GPU holds, not the
+            // captured guest bytes; no fill can supply a pass
+            // still in flight, so it refuses whole.
+            let target = scene.target.as_ref().expect("target checked");
+            for window in captured {
+                let overlaps = window_overlaps(
+                    window,
+                    target.data_addr,
+                    surface_bytes(target.stride_px, target.width, target.height, target.format),
+                ) || window_overlaps(
+                    window,
+                    scene.depth_addr,
+                    target.width as u64 * target.height as u64 * 4,
+                ) || window_overlaps(
+                    window,
+                    scene.stencil_addr,
+                    target.width as u64 * target.height as u64,
+                );
+                if overlaps {
+                    return refuse_detail(
+                        IneligibleReason::MemoryWindow,
+                        format!(
+                            "stage {set} window {:#x}+{} overlaps own target {:#x} depth {:#x} stencil {:#x}",
+                            window.0,
+                            window.1.len(),
+                            target.data_addr,
+                            scene.depth_addr,
+                            scene.stencil_addr
+                        ),
+                    );
+                }
+            }
+            let storage = vitars_shader::module::mem_window_storage(spec);
+            if storage
+                && (limits.max_per_stage_descriptor_storage_buffers < 1
+                    || limits.max_descriptor_set_storage_buffers < 1)
+            {
+                return refuse_detail(
+                    IneligibleReason::ResourceLimit,
+                    format!(
+                        "stage {set} storage window, device storage descriptors per-stage {} set {}",
+                        limits.max_per_stage_descriptor_storage_buffers,
+                        limits.max_descriptor_set_storage_buffers
+                    ),
+                );
+            }
+            let max_bytes = if storage {
+                limits.max_storage_buffer_range as u64
+            } else {
+                limits.max_uniform_buffer_range as u64
+            };
+            // A per-draw fragment set is sized from this
+            // draw's own inputs, as on the wgpu chain.
+            let extents = vitars_shader::module::mem_window_per_draw(spec).then(|| {
+                let addrs: Vec<u32> = captured.iter().map(|(addr, _)| *addr).collect();
+                vitars_shader::reach::per_draw_extents(
+                    &gxp.fprog,
+                    spec,
+                    &gxp.frag_sa,
+                    &addrs,
+                    (planned.width, planned.height),
+                )
+            });
+            let Some(block) = pack_windows(spec, captured, extents.as_deref(), max_bytes) else {
+                return refuse_detail(
+                    IneligibleReason::MemoryWindow,
+                    format!(
+                        "stage {set} {} window(s) declared {:?} bytes storage {storage} past {max_bytes}-byte binding range",
+                        spec.len(),
+                        spec.iter().map(|w| w.bytes).collect::<Vec<_>>()
+                    ),
+                );
+            };
+            debug_assert_eq!(block.storage, storage);
+            let align = if storage {
+                uniform_align.max(limits.min_storage_buffer_offset_alignment as usize)
+            } else {
+                uniform_align
+            };
+            let offset = arena_push(&mut planned.arena, &block.bytes, align)?;
+            uniforms.push((
+                set,
+                1,
+                offset,
+                block.bytes.len() as u64,
+                if storage {
+                    vk::DescriptorType::STORAGE_BUFFER
+                } else {
+                    vk::DescriptorType::UNIFORM_BUFFER
+                }));
         }
         let pair_key = self.state.clip.pair_key(gxp);
         // Sign and depth fit are placeholders until `plan_scene`
@@ -2636,58 +2928,75 @@ impl GxmSceneRenderer {
         .flat_map(f32::to_le_bytes)
         .collect();
         let depth_block_offset = arena_push(&mut planned.arena, &depth_block, uniform_align)?;
-        uniforms.push((3, 0, depth_block_offset, depth_block.len() as u64));
+        uniforms.push((3, 0, depth_block_offset, depth_block.len() as u64,
+            vk::DescriptorType::UNIFORM_BUFFER));
 
-        // Textures, in linked sampler order. A unit the capture
-        // left unbound - its descriptor named unreadable guest
+        // Textures, in linked sampler order: fragment pairs
+        // first, vertex pairs after them in set 2, as the
+        // linked module declares. A unit the capture left
+        // unbound - its descriptor named unreadable guest
         // memory - binds the 1x1 zero texel the null-texture
         // substitute spells, replicated over a cube unit's
         // faces, instead of refusing the scene whole.
-        let mut textures = Vec::with_capacity(sampler_units.len());
-        for (i, (unit, cube_sampler)) in sampler_units.iter().enumerate() {
-            let bound = gxp.textures.iter().find(|t| t.unit == *unit);
-            let (texture, key) = match bound {
-                Some(bound) => {
-                    let texture = self.plan_texture(
-                        device,
-                        scene,
-                        &bound.tex,
-                        *cube_sampler,
-                        limits,
-                        planned,
-                        texture_index,
-                    )?;
-                    let key = SamplerKey {
-                        min_linear: bound.tex.min_filter_linear,
-                        mag_linear: bound.tex.mag_filter_linear,
-                        mip_linear: bound.tex.mip_filter != 0,
-                        addr_u: bound.tex.addr_mode_u,
-                        addr_v: bound.tex.addr_mode_v,
-                        lod_min: effective_lod_min(
-                            bound.tex.lod_min,
-                            planned.textures[texture].levels,
-                        ),
-                        max_lod_bits: (planned.textures[texture].levels.saturating_sub(1) as f32)
-                            .to_bits(),
-                    };
-                    (texture, key)
-                }
-                None => {
-                    let texture = plan_dummy_texture(planned, *cube_sampler)?;
-                    let key = SamplerKey {
-                        min_linear: false,
-                        mag_linear: false,
-                        mip_linear: false,
-                        addr_u: 2,
-                        addr_v: 2,
-                        lod_min: 0,
-                        max_lod_bits: 0.0f32.to_bits(),
-                    };
-                    (texture, key)
-                }
+        let mut textures = Vec::with_capacity(sampler_units.len() + vertex_sampler_units.len());
+        for (stage, units, bound_textures) in [
+            (0usize, &sampler_units, &gxp.textures),
+            (1, &vertex_sampler_units, &gxp.vertex_textures),
+        ] {
+            let base = if stage == 0 {
+                0
+            } else {
+                sampler_units.len() as u32 * 2
             };
-            let sampler = self.sampler(device, key)?;
-            textures.push((i as u32 * 2, texture, sampler));
+            for (i, (unit, cube_sampler)) in units.iter().enumerate() {
+                let bound = bound_textures.iter().find(|t| t.unit == *unit);
+                let (texture, key) = match bound {
+                    Some(bound) => {
+                        let texture = self.plan_texture(
+                            device,
+                            scene,
+                            &bound.tex,
+                            *cube_sampler,
+                            limits,
+                            planned,
+                            texture_index,
+                        )?;
+                        // The 32-bit float seam binds nearest,
+                        // as on the wgpu chain: it is unfilterable
+                        // there whatever the guest asked.
+                        let nearest = bound.tex.texel == TexelSeam::Rg32Float;
+                        let key = SamplerKey {
+                            min_linear: bound.tex.min_filter_linear && !nearest,
+                            mag_linear: bound.tex.mag_filter_linear && !nearest,
+                            mip_linear: bound.tex.mip_filter != 0 && !nearest,
+                            addr_u: bound.tex.addr_mode_u,
+                            addr_v: bound.tex.addr_mode_v,
+                            lod_min: effective_lod_min(
+                                bound.tex.lod_min,
+                                planned.textures[texture].levels,
+                            ),
+                            max_lod_bits: (planned.textures[texture].levels.saturating_sub(1) as f32)
+                                .to_bits(),
+                        };
+                        (texture, key)
+                    }
+                    None => {
+                        let texture = plan_dummy_texture(planned, *cube_sampler)?;
+                        let key = SamplerKey {
+                            min_linear: false,
+                            mag_linear: false,
+                            mip_linear: false,
+                            addr_u: 2,
+                            addr_v: 2,
+                            lod_min: 0,
+                            max_lod_bits: 0.0f32.to_bits(),
+                        };
+                        (texture, key)
+                    }
+                };
+                let sampler = self.sampler(device, key)?;
+                textures.push((base + i as u32 * 2, texture, sampler));
+        }
         }
 
         // Viewport and scissor from the shared guest conventions. The
@@ -2800,7 +3109,7 @@ impl GxmSceneRenderer {
                 "shape {}x{} faces {} cube_sampler {cube_sampler} format {:#x} texel {:?}",
                 texture.width, texture.height, texture.faces, texture.base_format, texture.texel
             ));
-            return refuse(IneligibleReason::Texture);
+            return Err(IneligibleReason::Texture.into());
         };
         if texture.guest_bytes_unwritten
             || overlaps(target.data_addr, target_bytes)
@@ -2818,12 +3127,15 @@ impl GxmSceneRenderer {
                 scene.depth_addr,
                 scene.stencil_addr
             ));
-            return refuse(IneligibleReason::Texture);
+            return Err(IneligibleReason::Texture.into());
         }
         if address_mode(texture.addr_mode_u).is_none()
             || address_mode(texture.addr_mode_v).is_none()
         {
-            return refuse(IneligibleReason::SamplerState);
+            return refuse_detail(IneligibleReason::SamplerState, format!(
+                    "addr modes {} {} format {:#x}",
+                    texture.addr_mode_u, texture.addr_mode_v, texture.base_format
+                ));
         }
         if !texture_format_usable(
             device.format_features(shape.format),
@@ -2834,7 +3146,7 @@ impl GxmSceneRenderer {
                 shape.format,
                 texture_filter_linear(texture, shape.levels)
             ));
-            return refuse(IneligibleReason::Texture);
+            return Err(IneligibleReason::Texture.into());
         }
         // The format's own image answer: a cube or float shape the
         // device cannot create refuses here, not at upload.
@@ -2855,7 +3167,7 @@ impl GxmSceneRenderer {
                 "format {:?} cannot carry {}x{} layers {} levels {}",
                 shape.format, texture.width, texture.height, shape.layers, shape.levels
             ));
-            return refuse(IneligibleReason::Texture);
+            return Err(IneligibleReason::Texture.into());
         }
         let identity = (
             texture.key,
@@ -2874,7 +3186,7 @@ impl GxmSceneRenderer {
                 texture.height,
                 texture.faces
             ));
-            return refuse(IneligibleReason::Texture);
+            return Err(IneligibleReason::Texture.into());
         }
         if let Some(index) = texture_index.get(&identity) {
             // The key is a hash of identity inputs, not a proof of equal
@@ -3008,7 +3320,7 @@ impl GxmSceneRenderer {
                 "depth sample overlap tex {:#x} {}x{} target {:#x} other plane {:#x}",
                 texture.data_addr, texture.width, texture.height, target.data_addr, other_plane
             ));
-            return refuse(IneligibleReason::Texture);
+            return Err(IneligibleReason::Texture.into());
         }
         let source_format = vk::Format::from_raw(key.3);
         if !device
@@ -3103,7 +3415,7 @@ impl GxmSceneRenderer {
             return refuse(IneligibleReason::ResourceLimit);
         }
         let words =
-            wgsl_to_spirv(&depth_convert_wgsl(spec)).map_err(|_| IneligibleReason::LinkFailed)?;
+            wgsl_to_spirv(&depth_convert_wgsl(spec)).map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
         let d = device.handle().clone();
         let mut set_layout = vk::DescriptorSetLayout::null();
         let mut module = vk::ShaderModule::null();
@@ -3590,8 +3902,7 @@ impl GxmSceneRenderer {
             arena_size,
             vk::BufferUsageFlags::VERTEX_BUFFER
                 | vk::BufferUsageFlags::INDEX_BUFFER
-                | vk::BufferUsageFlags::UNIFORM_BUFFER,
-        )?;
+                | vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER)?;
         if !planned.arena.is_empty() {
             write_host(device, res.arena_memory, &planned.arena)?;
         }
@@ -3669,11 +3980,16 @@ impl GxmSceneRenderer {
         };
         // Descriptor pool sized from the plan, then one set of four
         // per draw, one per depth conversion and the seed's.
-        let uniform_count: u32 = planned
-            .draws
-            .iter()
-            .map(|draw| draw.uniforms.len() as u32)
-            .sum();
+        let buffer_count = |ty: vk::DescriptorType| {
+            planned
+                .draws
+                .iter()
+                .flat_map(|draw| draw.uniforms.iter())
+                .filter(|uniform| uniform.4 == ty)
+                .count() as u32
+        };
+        let uniform_count = buffer_count(vk::DescriptorType::UNIFORM_BUFFER);
+        let storage_count = buffer_count(vk::DescriptorType::STORAGE_BUFFER);
         let image_count: u32 = planned
             .draws
             .iter()
@@ -3696,6 +4012,13 @@ impl GxmSceneRenderer {
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::UNIFORM_BUFFER)
                     .descriptor_count(uniform_count),
+            );
+        }
+        if storage_count > 0 {
+            pool_sizes.push(
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(storage_count),
             );
         }
         let seed_images = seed_pipeline.is_some() as u32;
@@ -3731,7 +4054,7 @@ impl GxmSceneRenderer {
             let buffer_infos: Vec<vk::DescriptorBufferInfo> = draw
                 .uniforms
                 .iter()
-                .map(|(_, _, offset, range)| {
+                .map(|(_, _, offset, range, _)| {
                     vk::DescriptorBufferInfo::default()
                         .buffer(res.arena_buffer)
                         .offset(*offset)
@@ -3742,11 +4065,11 @@ impl GxmSceneRenderer {
                 .uniforms
                 .iter()
                 .zip(&buffer_infos)
-                .map(|((set, binding, _, _), info)| {
+                .map(|((set, binding, _, _, ty), info)| {
                     vk::WriteDescriptorSet::default()
                         .dst_set(sets[*set as usize])
                         .dst_binding(*binding)
-                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                        .descriptor_type(*ty)
                         .buffer_info(std::slice::from_ref(info))
                 })
                 .collect();
@@ -4605,7 +4928,6 @@ impl GxmSceneRenderer {
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests;

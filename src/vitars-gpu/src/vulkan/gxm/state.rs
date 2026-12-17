@@ -160,14 +160,17 @@ pub(super) fn cull_flags(mode: u32) -> Option<vk::CullModeFlags> {
     })
 }
 
-/// One guest texture address mode as a Vulkan address mode, or `None`
-/// for the border variants: their border colour is not modelled, and
-/// clamping to the edge (the wgpu approximation) is not exact.
+/// One guest texture address mode as a Vulkan address mode. The
+/// border variants take the wgpu chain's spelling - repeat for
+/// repeat-ignore-border, clamp for the border clamps - since
+/// neither path models a border colour and refusing whole for
+/// an edge behaviour the other chain already spells only loses
+/// the frame. Past the guest's eight modes there is no spelling.
 pub(super) fn address_mode(mode: u32) -> Option<vk::SamplerAddressMode> {
     Some(match mode {
-        0 => vk::SamplerAddressMode::REPEAT,
+        0 | 4 => vk::SamplerAddressMode::REPEAT,
         1 => vk::SamplerAddressMode::MIRRORED_REPEAT,
-        2 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        2 | 5..=7 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
         3 => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
         _ => return None,
     })
@@ -564,6 +567,12 @@ pub(super) struct PipelineKey {
     /// fill bits)` per linked attribute, in location order.
     pub(super) vertex_layout: Vec<(u32, u32, u8, u8, [u32; 4])>,
     pub(super) sampler_units: Vec<u8>,
+    /// Vertex sampler units, bound in set 2 after the fragment
+    /// pairs as the linked module declares them.
+    pub(super) vertex_sampler_units: Vec<u8>,
+    /// Each stage's memory-window binding: `None` for no window,
+    /// else whether it binds as storage rather than uniform.
+    pub(super) mem_windows: [Option<bool>; 2],
     pub(super) vsa_lanes: u32,
     pub(super) fsa_lanes: u32,
     pub(super) blend_state: [u8; 7],
@@ -768,9 +777,13 @@ pub(super) fn texture_shape(
 /// magnification and minification always can, mip filtering
 /// only across a chain the sampler may actually reach.
 pub(super) fn texture_filter_linear(texture: &GxmTexture, levels: u32) -> bool {
-    texture.min_filter_linear
+    // The 32-bit float seam binds unfilterable with a nearest
+    // sampler on the wgpu chain; demanding linear filtering of
+    // its format here refused scenes that chain draws.
+    texture.texel != TexelSeam::Rg32Float
+        && (texture.min_filter_linear
         || texture.mag_filter_linear
-        || (texture.mip_filter != 0 && levels > 1)
+        || (texture.mip_filter != 0 && levels > 1))
 }
 
 /// Whether a format's optimal-tiling features carry an
@@ -797,31 +810,78 @@ pub(super) fn texture_format_fits(
         && shape.levels <= properties.max_mip_levels
 }
 
-/// The guest byte range a texture's faces occupy, saturating:
-/// the row pitch or the descriptor's tight row, whichever is
-/// wider, over every face. Judged for overlap against
-/// surfaces the GPU wrote, where understating the range
-/// would sample stale guest bytes - so a layout reaching
-/// past its tight rows, a Morton grid or a mip chain, and a
-/// format with no descriptor row at all keep the decoded
-/// seam's wider estimate.
+/// The guest byte range a texture's faces occupy, saturating,
+/// judged for overlap against surfaces the GPU wrote: a range
+/// understated would sample stale guest bytes, and one
+/// overstated refuses a texture that merely sits near a
+/// surface. The block geometry is the builder's own: a
+/// PVRTC/BC texture's row pitch is per block-row, so pricing
+/// it per texel row - or at the decoded RGBA8 seam - claimed
+/// four to eight times the guest bytes it occupies and
+/// refused by false overlap. Each level is priced at the
+/// wider of its pitched rows and its Morton-padded block
+/// grid, the two layouts the builder snapshots.
 pub(super) fn texture_guest_bytes(texture: &GxmTexture) -> u64 {
-    let seam_row = texture.width as u64 * texture.texel.bytes_per_texel() as u64;
-    let desc_row = match super::descriptor_bytes(texture.base_format) {
-        Some(bpp)
-            if texture.levels <= 1
-                && !texture.raw.as_ref().is_some_and(|raw| {
-                    raw.src_levels.iter().any(|level| level.swizzled)
-                }) =>
-        {
-            texture.width as u64 * bpp as u64
-        }
-        _ => seam_row,
+    let Some((block_w, block_h, block_bytes)) = block_geometry(texture.base_format) else {
+        let row = (texture.row_bytes as u64)
+            .max(texture.width as u64 * texture.texel.bytes_per_texel() as u64);
+    return row
+            .saturating_mul(texture.height.max(1) as u64)
+        .saturating_mul(texture.faces.max(1) as u64);
     };
-    (texture.row_bytes as u64)
-        .max(desc_row)
-        .saturating_mul(texture.height.max(1) as u64)
-        .saturating_mul(texture.faces.max(1) as u64)
+    let mut face = 0u64;
+    for level in 0..texture.levels.clamp(1, 16) {
+        let w = (texture.width >> level).max(1) as u64;
+        let h = (texture.height >> level).max(1) as u64;
+        let blocks_x = w.div_ceil(block_w as u64);
+        let blocks_y = h.div_ceil(block_h as u64);
+        let morton = blocks_x
+            .next_power_of_two()
+            .saturating_mul(blocks_y.next_power_of_two())
+            .saturating_mul(block_bytes as u64);
+        // The pitched form: level 0's own pitch when the builder
+        // named one (a strided window's pitch is wider than its
+        // tight rows), tight block rows below it.
+        let pitched = if level == 0 && texture.row_bytes != 0 {
+            texture.row_bytes as u64
+        } else if block_w == 1 {
+            w.div_ceil(8) * 8 * block_bytes as u64
+        } else {
+            blocks_x * block_bytes as u64
+        }
+        .saturating_mul(blocks_y);
+        // YUV420's chroma planes follow the luma plane.
+        let planes = if matches!(texture.base_format, 0x90 | 0x91) {
+            pitched / 2
+        } else {
+            0
+    };
+        face = face.saturating_add(morton.max(pitched).saturating_add(planes));
+    }
+    face.saturating_mul(texture.faces.max(1) as u64)
+}
+
+/// `(block width, block height, bytes per block)` for one guest
+/// base format: the builder's `block_layout` geometry, mirrored
+/// because that table lives in the core crate this one cannot
+/// name. `None` for a format it cannot size either.
+fn block_geometry(base_format: u32) -> Option<(u32, u32, u32)> {
+    Some(match base_format {
+        0x00 | 0x01 | 0x95 => (1, 1, 1),
+        0x94 => (2, 1, 1),
+        0x02..=0x0b => (1, 1, 2),
+        0x98 | 0x99 => (1, 1, 3),
+        0x9a => (1, 1, 4),
+        0x0c..=0x1a => (1, 1, 4),
+        0x1b..=0x1f => (1, 1, 8),
+        0x80 | 0x82 => (8, 4, 8),
+        0x81 | 0x83 => (4, 4, 8),
+        0x84 | 0x85 | 0x88 | 0x89 => (4, 4, 8),
+        0x86 | 0x87 | 0x8a | 0x8b => (4, 4, 16),
+        0x90 | 0x91 => (1, 1, 1),
+        0x92 => (1, 1, 2),
+        _ => return None,
+    })
 }
 
 /// Plan the 1x1 zero texel an unbound sampler unit binds,
@@ -909,8 +969,10 @@ pub(super) struct PlannedDraw {
     pub(super) index_offset: u64,
     pub(super) index_count: u32,
     pub(super) index_type: vk::IndexType,
-    /// `(set, binding, arena offset, range)` uniform bindings.
-    pub(super) uniforms: Vec<(u32, u32, u64, u64)>,
+    /// `(set, binding, arena offset, range, type)` buffer
+    /// bindings: SA and depth uniforms, memory windows uniform
+    /// or storage as the linked module declared them.
+    pub(super) uniforms: Vec<(u32, u32, u64, u64, vk::DescriptorType)>,
     /// `(binding in set 2, texture index, sampler)` sampled images;
     /// the sampler binding follows each image binding.
     pub(super) textures: Vec<(u32, usize, vk::Sampler)>,
