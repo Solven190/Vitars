@@ -38,7 +38,12 @@
 //! declares, per-draw extents for a fragment set no static
 //! reach bounds, and a window over an earlier raw64 target
 //! filled from that target's readback - and vertex samplers
-//! bind in set 2 after the fragment pairs.
+//! bind in set 2 after the fragment pairs. A fragment
+//! program that reads the destination colour splits the
+//! pass: the attachment as it stands before the draw is
+//! copied whole and bound at set 3 binding 1, as the wgpu
+//! chain serves it, and an ALU blend the linker recovered
+//! as pipeline state blends through the ROP instead.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -93,8 +98,9 @@ pub enum IneligibleReason {
     /// A vertex sampler binding has no exact spelling here,
     /// as a fragment one under [`Self::Texture`].
     VertexSampler,
-    /// A fragment program reads the destination colour, blends in ALU
-    /// or lowers to a dual-source blend.
+    /// A fragment program reads the destination colour on a
+    /// device whose colour format cannot be sampled or copied
+    /// into, so no exact destination copy can be bound.
     DestinationBlend,
     /// The guest shader pair does not link under this slice's options.
     LinkFailed,
@@ -974,15 +980,46 @@ impl GxmSceneRenderer {
         load_depth: bool,
         store_depth: bool,
     ) -> Result<vk::RenderPass, VulkanError> {
+        self.render_pass_preserving(
+            device,
+            depth_format,
+            colour,
+            samples,
+            load_colour,
+            load_depth,
+            store_depth,
+            false,
+        )
+    }
+
+    /// [`Self::render_pass`], optionally storing every
+    /// attachment at the pass end: a destination-read split
+    /// ends and resumes the pass, so the multisampled colour
+    /// samples and the depth-stencil surface must survive the
+    /// boundary exactly, where an ordinary pass discards what
+    /// nothing later reads.
+    #[allow(clippy::too_many_arguments)]
+    fn render_pass_preserving(
+        &mut self,
+        device: &Device,
+        depth_format: vk::Format,
+        colour: ColourKind,
+        samples: u32,
+        load_colour: bool,
+        load_depth: bool,
+        store_depth: bool,
+        preserve: bool,
+    ) -> Result<vk::RenderPass, VulkanError> {
         let variant = [
             load_colour as usize,
             load_depth as usize,
             store_depth as usize,
+            preserve as usize,
         ];
         // The clear variant is the set's anchor: pipelines are
         // planned against it, so it exists before another variant
         // joins it.
-        if variant != [0, 0, 0]
+        if variant != [0, 0, 0, 0]
             && !self.state.render_passes.iter().any(|passes| {
                 passes.depth_format == depth_format
                     && passes.colour == colour
@@ -1000,7 +1037,7 @@ impl GxmSceneRenderer {
                     && passes.colour == colour
                     && passes.samples == samples
             })
-            .and_then(|passes| passes.passes[variant[0]][variant[1]][variant[2]])
+            .and_then(|passes| passes.passes[variant[0]][variant[1]][variant[2]][variant[3]])
         {
             return Ok(pass);
         }
@@ -1018,7 +1055,7 @@ impl GxmSceneRenderer {
                 .format(colour.format())
                 .samples(sample_flags(samples))
                 .load_op(load_or_clear(load_colour))
-                .store_op(if multisampled {
+                .store_op(if multisampled && !preserve {
                     vk::AttachmentStoreOp::DONT_CARE
                 } else {
                     vk::AttachmentStoreOp::STORE
@@ -1035,13 +1072,13 @@ impl GxmSceneRenderer {
                 .format(depth_format)
                 .samples(sample_flags(samples))
                 .load_op(load_or_clear(load_depth))
-                .store_op(if store_depth {
+                .store_op(if store_depth || preserve {
                     vk::AttachmentStoreOp::STORE
                 } else {
                     vk::AttachmentStoreOp::DONT_CARE
                 })
                 .stencil_load_op(load_or_clear(load_depth))
-                .stencil_store_op(if store_depth {
+                .stencil_store_op(if store_depth || preserve {
                     vk::AttachmentStoreOp::STORE
                 } else {
                     vk::AttachmentStoreOp::DONT_CARE
@@ -1156,14 +1193,16 @@ impl GxmSceneRenderer {
                     depth_format,
                     colour,
                     samples,
-                    passes: [[[None; 2]; 2]; 2],
+                    passes: [[[[None; 2]; 2]; 2]; 2],
                 });
                 self.state.render_passes.len() - 1
             }
         };
         let passes = &mut self.state.render_passes[index];
-        debug_assert!(passes.passes[variant[0]][variant[1]][variant[2]].is_none());
-        passes.passes[variant[0]][variant[1]][variant[2]] = Some(pass);
+        debug_assert!(
+            passes.passes[variant[0]][variant[1]][variant[2]][variant[3]].is_none()
+        );
+        passes.passes[variant[0]][variant[1]][variant[2]][variant[3]] = Some(pass);
         Ok(pass)
     }
 
@@ -1471,7 +1510,11 @@ impl GxmSceneRenderer {
                     vertex));
             }
             layouts[2] = descriptor_layout(&d, &sampler_bindings)?;
-            layouts[3] = descriptor_layout(&d, &[(0, uniform, vertex | fragment)])?;
+            let mut depth_bindings = vec![(0, uniform, vertex | fragment)];
+            if key.needs_dest {
+                depth_bindings.push((1, vk::DescriptorType::SAMPLED_IMAGE, fragment));
+            }
+            layouts[3] = descriptor_layout(&d, &depth_bindings)?;
 
             let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
             // SAFETY: module_info and the words it borrows outlive the call.
@@ -1515,13 +1558,27 @@ impl GxmSceneRenderer {
             let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
                 .vertex_binding_descriptions(&vertex_bindings)
                 .vertex_attribute_descriptions(&vertex_attributes);
-            let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(
+                match key.primitive {
+                    // Lines, points and triangle edges rasterise
+                    // as the wgpu chain spells them; the builder
+                    // already expanded strips, fans and edges
+                    // into the index list.
+                    0x0400_0000 | 0x1400_0000 => vk::PrimitiveTopology::LINE_LIST,
+                    0x0800_0000 => vk::PrimitiveTopology::POINT_LIST,
+                    _ => vk::PrimitiveTopology::TRIANGLE_LIST,
+                },
+            );
             // Viewport, scissor and stencil reference are per-draw.
             let viewport_state = vk::PipelineViewportStateCreateInfo::default()
                 .viewport_count(1)
                 .scissor_count(1);
-            let cull = cull_flags(gxp.cull_mode).ok_or_else(|| refuse_err(IneligibleReason::BlendState))?;
+            let has_faces = !matches!(key.primitive, 0x0400_0000 | 0x0800_0000 | 0x1400_0000);
+            let cull = if has_faces {
+                cull_flags(gxp.cull_mode).ok_or_else(|| refuse_err(IneligibleReason::BlendState))?
+            } else {
+                vk::CullModeFlags::NONE
+            };
             let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
                 .polygon_mode(vk::PolygonMode::FILL)
                 .cull_mode(cull)
@@ -1533,7 +1590,7 @@ impl GxmSceneRenderer {
                 .front_face(vk::FrontFace::CLOCKWISE)
                 // Guest (factor, units) spelled as the wgpu path
                 // spells them: slope factor, constant factor.
-                .depth_bias_enable(gxp.depth_bias != (0, 0))
+                .depth_bias_enable(has_faces && gxp.depth_bias != (0, 0))
                 .depth_bias_constant_factor(gxp.depth_bias.1 as f32)
                 .depth_bias_slope_factor(gxp.depth_bias.0 as f32)
                 .depth_bias_clamp(0.0)
@@ -1569,6 +1626,33 @@ impl GxmSceneRenderer {
                 .ok_or_else(|| refuse_err(IneligibleReason::BlendState))?;
             let (asrc, adst, ao) = blend_component(alpha_func, alpha_src, alpha_dst)
                 .ok_or_else(|| refuse_err(IneligibleReason::BlendState))?;
+            // An ALU blend the linker recovered wins over the
+            // guest blend info, as on the wgpu chain: the
+            // shader emits only the source term.
+            let (cs, cd, co, asrc, adst, ao) = match key.dest_blend {
+                Some(blend) => {
+                    let factor = |f: vitars_shader::module::BlendFactor| match f {
+                        vitars_shader::module::BlendFactor::Zero => vk::BlendFactor::ZERO,
+                        vitars_shader::module::BlendFactor::One => vk::BlendFactor::ONE,
+                        vitars_shader::module::BlendFactor::Src => vk::BlendFactor::SRC_COLOR,
+                        vitars_shader::module::BlendFactor::SrcAlpha => {
+                            vk::BlendFactor::SRC_ALPHA
+                        }
+                        vitars_shader::module::BlendFactor::OneMinusSrcAlpha => {
+                            vk::BlendFactor::ONE_MINUS_SRC_ALPHA
+                        }
+                    };
+                    (
+                        factor(blend.color.src),
+                        factor(blend.color.dst),
+                        vk::BlendOp::ADD,
+                        factor(blend.alpha.src),
+                        factor(blend.alpha.dst),
+                        vk::BlendOp::ADD,
+                    )
+                }
+                None => (cs, cd, co, asrc, adst, ao),
+            };
             // Raw64 words cannot blend; alpha-single blends its
             // one channel by the guest alpha equation, with
             // destination alpha read as that channel.
@@ -2639,16 +2723,18 @@ impl GxmSceneRenderer {
         let Some(gxp) = draw.gxp.as_ref() else {
             return refuse(IneligibleReason::DrawWithoutGxp);
         };
-        if !matches!(gxp.primitive, 0x0000_0000 | 0x0C00_0000 | 0x1000_0000) {
+        if !matches!(
+            gxp.primitive,
+            0x0000_0000 | 0x0400_0000 | 0x0800_0000 | 0x0C00_0000 | 0x1000_0000 | 0x1400_0000
+        ) {
             return refuse_detail(IneligibleReason::Primitive, format!("primitive {:#x}", gxp.primitive));
         }
         if !gxp.frag_store_windows.is_empty() {
             return refuse_detail(IneligibleReason::StoreWindow, format!("{} captured store window(s)", gxp.frag_store_windows.len()));
         }
-        if draw_dual_source(gxp) {
-            return refuse(IneligibleReason::DestinationBlend);
-        }
-        if cull_flags(gxp.cull_mode).is_none() {
+        if !matches!(gxp.primitive, 0x0400_0000 | 0x0800_0000 | 0x1400_0000)
+            && cull_flags(gxp.cull_mode).is_none()
+        {
             return refuse_detail(IneligibleReason::BlendState, format!("cull mode {}", gxp.cull_mode));
         }
         let [
@@ -2674,6 +2760,10 @@ impl GxmSceneRenderer {
         } else {
             true
         };
+        // The recovered-blend lowering is pushed into the
+        // shader crate from its knob, as the wgpu pipeline
+        // builder does before linking.
+        let _ = crate::gpu_state::gxp_dest_blend_lowering();
         let linked = vitars_shader::link_programs_memo(
             &gxp.vprog,
             &gxp.fprog,
@@ -2681,7 +2771,7 @@ impl GxmSceneRenderer {
                 dual_source: false,
                 raw_units: 0,
                 raw64_output: planned.colour == ColourKind::Raw64,
-                dest_multisampled: false,
+                dest_multisampled: planned.samples > 1 && vitars_shader::fragment_reads_dest_color(&gxp.fprog),
                 guest_attrs: Vec::new(),
                 colour_output_masked_off: colour_masked_off,
                 alpha_to_red: scene
@@ -2699,13 +2789,32 @@ impl GxmSceneRenderer {
         if linked.wgsl.contains("enable f16") {
             return refuse_detail(IneligibleReason::LinkFailed, "linked module enables f16".to_string());
         }
-        if linked.reads_dest_color || linked.dual_source || linked.dest_blend.is_some() {
-            return refuse_detail(IneligibleReason::DestinationBlend, format!(
-                    "reads_dest {} dual {} dest_blend {}",
-                    linked.reads_dest_color,
-                    linked.dual_source,
-                    linked.dest_blend.is_some()
-                ));
+        // A destination read is served by an attachment copy
+        // bound at set 3 binding 1, split from the pass before
+        // the draw, exactly as the wgpu chain serves it; a
+        // recovered ALU blend blends through the pipeline. The
+        // dual-source lowering is never requested here, so a
+        // program that could take it reads the copy instead.
+        if linked.dual_source {
+            return refuse_detail(
+                IneligibleReason::DestinationBlend,
+                "linked module lowered to dual-source without being asked".to_string(),
+            );
+        }
+        if linked.reads_dest_color
+            && !device.format_features(planned.colour.format()).contains(
+                vk::FormatFeatureFlags::SAMPLED_IMAGE
+                    | vk::FormatFeatureFlags::TRANSFER_DST
+                    | vk::FormatFeatureFlags::TRANSFER_SRC,
+            )
+        {
+            return refuse_detail(
+                IneligibleReason::DestinationBlend,
+                format!(
+                    "colour format {:?} cannot be sampled and copied for a destination read",
+                    planned.colour.format()
+                ),
+            );
         }
         if !linked.fragment_bindings.store_windows.is_empty() {
             return refuse_detail(IneligibleReason::StoreWindow, format!(
@@ -2867,6 +2976,9 @@ impl GxmSceneRenderer {
                 .as_ref()
                 .is_some_and(|target| planned.colour.alpha_single(target)),
             samples: planned.samples,
+            needs_dest: linked.reads_dest_color,
+            dest_blend: linked.dest_blend,
+            primitive: gxp.primitive,
         };
         let pipeline = self.pipeline(device, key, &linked, gxp, render_pass)?;
 
@@ -2912,7 +3024,12 @@ impl GxmSceneRenderer {
 
         // Indices: whole triangles, exact bytes, every index in range
         // (robust buffer access is not enabled on this device).
-        if gxp.index_count == 0 || gxp.index_count % 3 != 0 {
+        let index_multiple = match gxp.primitive {
+            0x0400_0000 | 0x1400_0000 => 2,
+            0x0800_0000 => 1,
+            _ => 3,
+        };
+        if gxp.index_count == 0 || gxp.index_count % index_multiple != 0 {
             return refuse(IneligibleReason::Index);
         }
         let index_bytes = if gxp.index_u32 { 4 } else { 2 };
@@ -3217,6 +3334,7 @@ impl GxmSceneRenderer {
             depth_block_offset,
             pair_key,
             viewport_enabled: gxp.viewport_enable != SCE_GXM_VIEWPORT_DISABLED,
+            needs_dest: linked.reads_dest_color,
         })
     }
 
@@ -3793,6 +3911,11 @@ struct SceneResources {
     seed_image: vk::Image,
     seed_memory: vk::DeviceMemory,
     seed_view: vk::ImageView,
+    /// The destination copy a destination-reading draw binds;
+    /// null when no draw reads the destination.
+    dest_image: vk::Image,
+    dest_memory: vk::DeviceMemory,
+    dest_view: vk::ImageView,
     depth_image: vk::Image,
     depth_memory: vk::DeviceMemory,
     depth_view: vk::ImageView,
@@ -3828,6 +3951,9 @@ impl SceneResources {
             seed_image: vk::Image::null(),
             seed_memory: vk::DeviceMemory::null(),
             seed_view: vk::ImageView::null(),
+            dest_image: vk::Image::null(),
+            dest_memory: vk::DeviceMemory::null(),
+            dest_view: vk::ImageView::null(),
             depth_image: vk::Image::null(),
             depth_memory: vk::DeviceMemory::null(),
             depth_view: vk::ImageView::null(),
@@ -3904,6 +4030,15 @@ impl Drop for SceneResources {
             if self.depth_memory != vk::DeviceMemory::null() {
                 d.free_memory(self.depth_memory, None);
             }
+            if self.dest_view != vk::ImageView::null() {
+                d.destroy_image_view(self.dest_view, None);
+            }
+            if self.dest_image != vk::Image::null() {
+                d.destroy_image(self.dest_image, None);
+            }
+            if self.dest_memory != vk::DeviceMemory::null() {
+                d.free_memory(self.dest_memory, None);
+            }
             if self.seed_view != vk::ImageView::null() {
                 d.destroy_image_view(self.seed_view, None);
             }
@@ -3942,7 +4077,8 @@ impl GxmSceneRenderer {
         // A multisampled composition load clears its samples
         // and seeds them inside the pass, so it takes the clear
         // variant; only a single-sample load loads its image.
-        let render_pass = self.render_pass(
+        let needs_dest = planned.draws.iter().any(|draw| draw.needs_dest);
+        let render_pass = self.render_pass_preserving(
             device,
             planned.depth_format,
             planned.colour,
@@ -3950,7 +4086,24 @@ impl GxmSceneRenderer {
             planned.start.loads() && planned.samples == 1,
             planned.depth_load.is_some(),
             planned.depth_store.is_some() || planned.depth_sample_store.is_some(),
+            needs_dest,
         )?;
+        // The resumed pass after a destination copy loads both
+        // attachments exactly as the split left them.
+        let resume_pass = if needs_dest {
+            Some(self.render_pass_preserving(
+                device,
+                planned.depth_format,
+                planned.colour,
+                planned.samples,
+                true,
+                true,
+                planned.depth_store.is_some() || planned.depth_sample_store.is_some(),
+                true,
+            )?)
+        } else {
+            None
+        };
         let d = device.handle().clone();
         let mut staged = StagedDepthImage {
             device: d.clone(),
@@ -3961,7 +4114,7 @@ impl GxmSceneRenderer {
             device,
             planned.width,
             planned.height,
-            vk::Format::R8G8B8A8_UNORM,
+            planned.colour.format(),
             vk::ImageUsageFlags::COLOR_ATTACHMENT
                 | vk::ImageUsageFlags::TRANSFER_SRC
                 | vk::ImageUsageFlags::SAMPLED
@@ -3977,8 +4130,8 @@ impl GxmSceneRenderer {
                 device,
                 planned.width,
                 planned.height,
-                vk::Format::R8G8B8A8_UNORM,
-                vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                planned.colour.format(),
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
                 vk::ImageAspectFlags::COLOR,
                 sample_flags(planned.samples),
             )?;
@@ -3987,7 +4140,7 @@ impl GxmSceneRenderer {
                     device,
                     planned.width,
                     planned.height,
-                    vk::Format::R8G8B8A8_UNORM,
+                    planned.colour.format(),
                     vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
                     vk::ImageAspectFlags::COLOR,
                 )?;
@@ -4012,6 +4165,17 @@ impl GxmSceneRenderer {
             depth_aspect(planned.depth_format),
             sample_flags(planned.samples),
         )?;
+        if needs_dest {
+            (res.dest_image, res.dest_memory, res.dest_view) = create_image_samples(
+                device,
+                planned.width,
+                planned.height,
+                planned.colour.format(),
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                vk::ImageAspectFlags::COLOR,
+                sample_flags(planned.samples),
+            )?;
+        }
         // The image this scene's depth-stencil is retained in,
         // for a hand-off store or a later sample alike. The
         // creation helper binds a view copies never use, so it
@@ -4180,11 +4344,12 @@ impl GxmSceneRenderer {
             );
         }
         let seed_images = seed_pipeline.is_some() as u32;
-        if image_count + convert_images + seed_images > 0 {
+        let dest_images = planned.draws.iter().filter(|draw| draw.needs_dest).count() as u32;
+        if image_count + convert_images + seed_images + dest_images > 0 {
             pool_sizes.push(
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                    .descriptor_count(image_count + convert_images + seed_images),
+                    .descriptor_count(image_count + convert_images + seed_images + dest_images),
             );
         }
         if image_count > 0 {
@@ -4255,6 +4420,18 @@ impl GxmSceneRenderer {
                         .dst_binding(binding + 1)
                         .descriptor_type(vk::DescriptorType::SAMPLER)
                         .image_info(std::slice::from_ref(info)),
+                );
+            }
+            let dest_info = vk::DescriptorImageInfo::default()
+                .image_view(res.dest_view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            if draw.needs_dest {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(sets[3])
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(std::slice::from_ref(&dest_info)),
                 );
             }
             // SAFETY: writes and the infos they borrow outlive the
@@ -4396,6 +4573,7 @@ impl GxmSceneRenderer {
             seed_offset,
             store_image,
             seed_set,
+            resume_pass,
         );
         // SAFETY: recording continues on the live command buffer.
         unsafe { d.end_command_buffer(command) }?;
@@ -4502,6 +4680,7 @@ impl GxmSceneRenderer {
         seed_offset: u64,
         store_image: Option<vk::Image>,
         seed_set: Option<(usize, vk::DescriptorSet)>,
+        resume_pass: Option<vk::RenderPass>,
     ) {
         let d = device.handle();
         // SAFETY: recording on the live command buffer; every resource
@@ -4958,7 +5137,137 @@ impl GxmSceneRenderer {
                 );
                 d.cmd_draw(command, 3, 1, 0, 0);
             }
+            // Destination reads split the pass: the attachment
+            // as it stands before such a draw is copied whole
+            // into the destination image the draw binds, then
+            // the pass resumes loading both attachments. The
+            // clear, load and seed make the first segment dirty
+            // too, and every draw dirties the copy again.
+            let mut dest_dirty = true;
+            let mut dest_copied = false;
             for (draw, sets) in planned.draws.iter().zip(draw_sets) {
+                if draw.needs_dest && dest_dirty {
+                    let resume = resume_pass.expect("planned with a destination read");
+                    d.cmd_end_render_pass(command);
+                    let colour_range = vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    };
+                    let source = if planned.samples > 1 {
+                        res.msaa_image
+                    } else {
+                        res.colour_image
+                    };
+                    let barrier = |src_stage, dst_stage, src_access, dst_access, old, new, image| {
+                        d.cmd_pipeline_barrier(
+                            command,
+                            src_stage,
+                            dst_stage,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &[vk::ImageMemoryBarrier::default()
+                                .src_access_mask(src_access)
+                                .dst_access_mask(dst_access)
+                                .old_layout(old)
+                                .new_layout(new)
+                                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                .image(image)
+                                .subresource_range(colour_range)],
+                        );
+                    };
+                    barrier(
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                        vk::AccessFlags::TRANSFER_READ,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        source,
+                    );
+                    barrier(
+                        if dest_copied {
+                            vk::PipelineStageFlags::FRAGMENT_SHADER
+                        } else {
+                            vk::PipelineStageFlags::TOP_OF_PIPE
+                        },
+                        vk::PipelineStageFlags::TRANSFER,
+                        if dest_copied {
+                            vk::AccessFlags::SHADER_READ
+                        } else {
+                            vk::AccessFlags::empty()
+                        },
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        if dest_copied {
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                        } else {
+                            vk::ImageLayout::UNDEFINED
+                        },
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        res.dest_image,
+                    );
+                    d.cmd_copy_image(
+                        command,
+                        source,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        res.dest_image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &[vk::ImageCopy::default()
+                            .src_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .dst_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .extent(vk::Extent3D {
+                                width: planned.width,
+                                height: planned.height,
+                                depth: 1,
+                            })],
+                    );
+                    barrier(
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        res.dest_image,
+                    );
+                    barrier(
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags::TRANSFER_READ,
+                        vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        source,
+                    );
+                    let resume_begin = vk::RenderPassBeginInfo::default()
+                        .render_pass(resume)
+                        .framebuffer(res.framebuffer)
+                        .render_area(vk::Rect2D {
+                            offset: vk::Offset2D { x: 0, y: 0 },
+                            extent: vk::Extent2D {
+                                width: planned.width,
+                                height: planned.height,
+                            },
+                        })
+                        .clear_values(&clears);
+                    d.cmd_begin_render_pass(command, &resume_begin, vk::SubpassContents::INLINE);
+                    dest_copied = true;
+                }
                 let cached = &self.state.pipelines[draw.pipeline];
                 d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, cached.pipeline);
                 d.cmd_bind_descriptor_sets(
@@ -4989,6 +5298,7 @@ impl GxmSceneRenderer {
                     draw.index_type,
                 );
                 d.cmd_draw_indexed(command, draw.index_count, 1, 0, 0, 0);
+                dest_dirty = true;
             }
             d.cmd_end_render_pass(command);
 

@@ -594,6 +594,14 @@ pub(super) struct PipelineKey {
     pub(super) depth_format: vk::Format,
     pub(super) colour: ColourKind,
     pub(super) alpha_single: bool,
+    /// The fragment declares the destination texture at set 3
+    /// binding 1, so the layout carries it.
+    pub(super) needs_dest: bool,
+    /// An ALU blend recovered as pipeline state, overriding
+    /// the guest blend info in the pipeline.
+    pub(super) dest_blend: Option<vitars_shader::module::DestBlend>,
+    /// The guest primitive, for the pipeline topology.
+    pub(super) primitive: u32,
     /// The attachments' sample count: the pipeline's multisample
     /// state and its render pass must agree on it exactly.
     pub(super) samples: u32,
@@ -1019,6 +1027,9 @@ pub(super) struct PlannedDraw {
     pub(super) depth_block_offset: u64,
     pub(super) pair_key: u64,
     pub(super) viewport_enabled: bool,
+    /// The draw reads the destination colour: execution
+    /// copies the attachment before it and binds the copy.
+    pub(super) needs_dest: bool,
 }
 
 /// What a scene's colour target starts from: a clear, or the exact
@@ -2272,7 +2283,7 @@ pub(super) struct RenderPasses {
     pub(super) depth_format: vk::Format,
     pub(super) colour: ColourKind,
     pub(super) samples: u32,
-    pub(super) passes: [[[Option<vk::RenderPass>; 2]; 2]; 2],
+    pub(super) passes: [[[[Option<vk::RenderPass>; 2]; 2]; 2]; 2],
 }
 
 impl RenderPasses {
@@ -2280,7 +2291,7 @@ impl RenderPasses {
         // SAFETY: the owner idled the device first, and every pass
         // was created on it by `render_pass`.
         unsafe {
-            for pass in self.passes.iter().flatten().flatten().flatten() {
+            for pass in self.passes.iter().flatten().flatten().flatten().flatten() {
                 device.destroy_render_pass(*pass, None);
             }
         }

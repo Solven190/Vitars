@@ -273,6 +273,67 @@ fn authored_window_and_sampler_pairs_link_to_their_bindings() {
     wgsl_to_spirv(&vitars_shader::wgsl::hoist_diagnostics(&wgsl)).expect("sampler module compiles");
 }
 
+/// An authored destination-reading pair links to the
+/// destination texture at group 3 binding 1 and compiles to
+/// SPIR-V whole; the host draw below is the device proof.
+#[test]
+fn authored_destination_pair_links_to_its_binding() {
+    let linked = vitars_shader::link_programs_memo(
+        &vertex_program(),
+        &dest_fragment(),
+        vitars_shader::LinkOptions {
+            dual_source: false,
+            raw_units: 0,
+            raw64_output: false,
+            dest_multisampled: false,
+            guest_attrs: Vec::new(),
+            colour_output_masked_off: false,
+            alpha_to_red: false,
+            patched_against: None,
+        },
+    )
+    .expect("destination pair links");
+    assert!(linked.reads_dest_color);
+    assert!(!linked.dual_source);
+    assert!(linked.dest_blend.is_none());
+    assert!(linked.wgsl.contains("@group(3) @binding(1)"));
+    let wgsl = inject_clip_fixup(&linked.wgsl, ZFix::Viewport, true, false, None, true, true)
+        .expect("clip fixup");
+    wgsl_to_spirv(&vitars_shader::wgsl::hoist_diagnostics(&wgsl))
+        .expect("destination module compiles");
+}
+
+/// A destination-reading draw composites over the attachment
+/// as the earlier draw left it: red, then destination plus
+/// green, is yellow. Before the copy existed the whole scene
+/// refused by name. Hosts without Vulkan skip.
+#[test]
+fn the_host_draws_destination_reads() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let red = draw([1.0, 0.0, 0.0, 1.0]);
+    let mut over = draw([0.0, 1.0, 0.0, 0.0]);
+    over.gxp.as_mut().expect("gxp").fprog = dest_fragment().into();
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![red, over]), clear)
+            .expect("destination scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [255, 255, 0, 255]));
+}
+
 /// Guest-memory windows and vertex samplers draw on the real
 /// loader: a vertex window, a fragment window, a vertex
 /// sampler, and an unbound fragment unit's zero texel. Each
@@ -2838,6 +2899,50 @@ fn vertex_program() -> Vec<u8> {
                 color0: false,
                 texcoords: vec![(0, 4)],
             }),
+    )
+}
+
+/// Colour is the destination plus the interpolated colour:
+/// the output bank is read before it is written, so the
+/// program declares the destination texture.
+fn dest_fragment() -> Vec<u8> {
+    let add = asm::alu(
+        vitars_shader::ir::Op::Add,
+        false,
+        Dest::new(Bank::Temp, 0),
+        [true; 4],
+        Src::reg(Bank::Output, 0),
+        Src::reg(Bank::PrimaryAttr, 0),
+    )
+    .expect("add");
+    let pack = asm::pack(
+        Dest::new(Bank::Output, 0),
+        asm::PackFmt::U8,
+        Bank::Temp,
+        0,
+        asm::PackFmt::F32,
+        [0, 1, 2, 3],
+        [true; 4],
+        true,
+    )
+    .expect("pack");
+    gxpwrite::write(
+        &ProgramSpec::fragment(vec![add, pack])
+            .with_interpolants(vec![InterpolantSpec::texcoord(0, 4)])
+            .with_default_uniform_regs(16)
+            .with_containers(vec![
+                ContainerSpec {
+                    index: 14,
+                    base_sa: 0,
+                    size_regs: 16,
+                },
+                ContainerSpec {
+                    index: 16,
+                    base_sa: 16,
+                    size_regs: 4,
+                },
+            ])
+            .with_registers(4, 20, 8),
     )
 }
 
