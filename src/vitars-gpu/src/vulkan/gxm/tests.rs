@@ -1,6 +1,7 @@
 use super::*;
 use vitars_platform::gpu::{
-    DrawSpace, GxmMaterial, GxpAttr, GxpTex, RegionClip, RttTarget, Texels,
+    DrawSpace, GpuRawExpand, GxmMaterial, GxpAttr, GxpTex, RegionClip, RttTarget, SourceCodec,
+    SrcLevel, Texels,
 };
 use vitars_shader::gxpwrite::{
     self, ContainerSpec, InterpolantSpec, ParamSpec, ProgramSpec, VertexOutputs,
@@ -1141,6 +1142,7 @@ fn chain_shape_and_substitution_are_exact() {
         0x1000,
         720,
         408,
+        720,
         0x1100_0000,
         false
     ));
@@ -1149,6 +1151,18 @@ fn chain_shape_and_substitution_are_exact() {
         0x1000,
         720,
         408,
+        720,
+        0x0100_0000,
+        false
+    ));
+    // At a padded guest pitch the descriptor's row is that
+    // pitch, and the tight rows still match.
+    assert!(exact_target_sample(
+        &sample(720, TexelSeam::Rgba16Float, 5888),
+        0x1000,
+        720,
+        408,
+        736,
         0x0100_0000,
         false
     ));
@@ -1157,6 +1171,7 @@ fn chain_shape_and_substitution_are_exact() {
         0x1000,
         720,
         408,
+        720,
         0x1100_0000,
         false
     ));
@@ -1323,13 +1338,14 @@ fn chain_shape_and_substitution_are_exact() {
         chain_shape(&[first.clone(), reinterpreted]),
         Err(IneligibleReason::Texture)
     );
-    // A narrower base format or a row pitch too narrow for
-    // the extent reinterprets the target: refused. A wider
-    // pitch only pads guest rows the rendered image replaces
-    // tight, so it substitutes.
+    // A narrower base format or a row pitch other than the
+    // target's own guest pitch reinterprets the target: its
+    // rows would run through the surface at another spacing
+    // than the surface's, wider or narrower. Refused.
     for mutate in [
         (|tex: &mut GxmTexture| tex.base_format = 0x07) as fn(&mut GxmTexture),
         |tex: &mut GxmTexture| tex.row_bytes = 16,
+        |tex: &mut GxmTexture| tex.row_bytes = 64,
     ] {
         let mut bound = composite(8, 4, true);
         mutate(&mut Arc::make_mut(&mut bound.draws[0].gxp.as_mut().expect("gxp").textures)[0].tex);
@@ -1338,11 +1354,6 @@ fn chain_shape_and_substitution_are_exact() {
             Err(IneligibleReason::Texture)
         );
     }
-    let mut padded = composite(8, 4, true);
-    Arc::make_mut(&mut padded.draws[0].gxp.as_mut().expect("gxp").textures)[0]
-        .tex
-        .row_bytes = 64;
-    assert_eq!(chain_shape(&[first.clone(), padded]), Ok(()));
     // A scene whose draws all skip is exactly its clear and is
     // never drawn or written back as a target.
     let mut skipped = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
@@ -1355,6 +1366,166 @@ fn chain_shape_and_substitution_are_exact() {
     // for shader draws; the GXP count is the draw's own.
     assert_eq!(effective_index_count(&first.draws[0]), 3);
     assert!(scene_draws_anything(&first, 8, 4));
+}
+
+/// The descriptor the core builder actually builds for the
+/// measured word view of a 720x408 F32F32 G-buffer: a
+/// 1440x408 U8U8U8U8 texture at the surface's address and
+/// pitch. Every field is the builder's, not an idealised
+/// spelling: `decoded_texture_shape` gives the extent and
+/// the RGBA8 seam for base format 0x0c, `row_bytes` is the
+/// capture stride, `compressed` and `planar_yuv` are `None`
+/// because 0x0c is neither a block/PVRTC nor a YUV format,
+/// and `raw` is the identity linear expansion `raw_source`
+/// attaches to every single-face 0x0c texture - guest bytes
+/// in, same bytes out, at the descriptor's own pitch.
+fn builder_word_view() -> GxmTexture {
+    let mut tex = textured_draw(2, 0.25, 0.75).gxp.expect("gxp").textures[0]
+        .tex
+        .clone();
+    tex.data_addr = 0x8ac5_fec0;
+    tex.width = 1440;
+    tex.height = 408;
+    tex.faces = 1;
+    tex.rgba = Texels::ready(vec![0; 1440 * 408 * 4]);
+    tex.texel = TexelSeam::Rgba8;
+    tex.base_format = 0x0c;
+    tex.swizzle = 0;
+    tex.guest_bytes_unwritten = true;
+    tex.row_bytes = 5760;
+    tex.gamma = false;
+    tex.levels = 1;
+    tex.mip_filter = 0;
+    tex.compressed = None;
+    tex.planar_yuv = None;
+    tex.raw = Some(GpuRawExpand {
+        src: vec![0; 5760 * 408].into(),
+        width: 1440,
+        height: 408,
+        levels: 1,
+        swizzle: 0,
+        src_levels: vec![SrcLevel {
+            byte_offset: 0,
+            width: 1440,
+            height: 408,
+            blocks_x: 5760 / 4,
+            blocks_y: 408,
+            padded_x: 1440,
+            padded_y: 408,
+            swizzled: false,
+        }],
+        codec: None,
+    });
+    tex
+}
+
+#[test]
+fn exact_target_sample_accepts_the_descriptor_the_builder_builds() {
+    let tex = builder_word_view();
+    // The F32F32 surface it views: 720x408 at stride 720,
+    // eight guest bytes a pixel, so its guest pitch and the
+    // texture's row are the same 5760 bytes.
+    assert!(exact_target_sample(
+        &tex,
+        0x8ac5_fec0,
+        720,
+        408,
+        720,
+        0x1100_0000,
+        false
+    ));
+    // The same view at the surface's padded pitch, and only
+    // there: a 1024-pixel pitch spells an 8192-byte row, so
+    // that descriptor is exact against that surface and
+    // inexact against the stride-720 one.
+    let mut padded = tex.clone();
+    padded.row_bytes = 8192;
+    padded.raw.as_mut().expect("raw").src_levels[0].blocks_x = 8192 / 4;
+    assert!(exact_target_sample(
+        &padded,
+        0x8ac5_fec0,
+        720,
+        408,
+        1024,
+        0x1100_0000,
+        false
+    ));
+    assert!(!exact_target_sample(
+        &padded,
+        0x8ac5_fec0,
+        720,
+        408,
+        720,
+        0x1100_0000,
+        false
+    ));
+    assert!(!exact_target_sample(
+        &tex,
+        0x8ac5_fec0,
+        720,
+        408,
+        1024,
+        0x1100_0000,
+        false
+    ));
+    // A raw payload spelling anything but the identity
+    // linear layout refuses: Morton addressing, a channel
+    // permutation, or a block codec would each read the
+    // surface's bytes as different texels.
+    for mutate in [
+        (|tex: &mut GxmTexture| {
+            tex.raw.as_mut().expect("raw").src_levels[0].swizzled = true;
+        }) as fn(&mut GxmTexture),
+        |tex: &mut GxmTexture| tex.raw.as_mut().expect("raw").swizzle = 1,
+        |tex: &mut GxmTexture| {
+            tex.raw.as_mut().expect("raw").codec = Some(SourceCodec::Bc { base_format: 0x85 });
+        },
+        |tex: &mut GxmTexture| tex.raw.as_mut().expect("raw").src_levels[0].blocks_x = 720,
+    ] {
+        let mut bound = tex.clone();
+        mutate(&mut bound);
+        assert!(!exact_target_sample(
+            &bound,
+            0x8ac5_fec0,
+            720,
+            408,
+            720,
+            0x1100_0000,
+            false
+        ));
+    }
+    // Substitution replaces the guest-byte payloads with
+    // the rendered image: nothing downstream may expand
+    // the stale guest bytes the raw plan still names.
+    let mut draw = textured_draw(2, 0.25, 0.75);
+    Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex = tex;
+    let mut composite = scene(vec![draw]);
+    composite.target.as_mut().expect("target").data_addr = 0x3000;
+    let rendered = [GxmChainTarget {
+        data_addr: 0x8ac5_fec0,
+        width: 720,
+        height: 408,
+        stride_px: 720,
+        format: 0x1100_0000,
+        gamma: false,
+        rgba: vec![7; 720 * 408 * 8],
+        depth_writeback: None,
+    }];
+    let substituted =
+        substitute_rendered(&composite, &rendered, &[true], &mut RetainedTargets::new())
+            .expect("exact");
+    let tex = &substituted.draws[0]
+        .gxp
+        .as_ref()
+        .expect("gxp")
+        .textures[0]
+        .tex;
+    assert!(tex.raw.is_none());
+    assert!(tex.compressed.is_none());
+    assert!(tex.planar_yuv.is_none());
+    assert_eq!(tex.rgba.len(), 1440 * 408 * 4);
+    assert!(tex.rgba.iter().all(|byte| *byte == 7));
+    assert_eq!(tex.row_bytes, 5760);
 }
 
 #[test]

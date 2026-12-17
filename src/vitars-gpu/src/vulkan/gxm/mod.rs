@@ -1614,22 +1614,22 @@ fn scene_draws_anything(scene: &RenderScene, width: u32, height: u32) -> bool {
     })
 }
 
-/// Whether a chain's shape is one `draw_chain` carries exactly.
-/// Per-scene eligibility stays with `plan_scene`; this is only what
-/// sequencing the scenes adds: target identity, composition and
-/// sampling an earlier pass.
 /// Whether a texture naming an earlier target's address reads
 /// that target's attachment bytes exactly under its own
 /// descriptor: same start and height, one face, unwritten
-/// guest bytes, no compression/raw/planar decoding left, and
-/// tight row byte counts equal - so a 720-wide raw64 surface
-/// sampled as 1440 RGBA8 texels, or as 720 RGBA16F texels at a
-/// padded guest pitch, is the same bytes spelled again.
+/// guest bytes, an identity texel spelling, the target's own
+/// guest pitch as its row pitch, and tight row byte counts
+/// equal - so a 720-wide raw64 surface sampled as 1440 RGBA8
+/// texels, or as 720 RGBA16F texels at a padded guest pitch,
+/// is the same bytes spelled again. Levels and gamma are the
+/// binding's sampler state and stay the binding's, as they do
+/// for an ordinary texture on this path.
 fn exact_target_sample(
     texture: &GxmTexture,
     addr: u32,
     width: u32,
     height: u32,
+    stride_px: u32,
     format: u32,
     gamma: bool,
 ) -> bool {
@@ -1641,8 +1641,16 @@ fn exact_target_sample(
         gamma,
         msaa_downscale: false,
         multisample: 0,
-        stride_px: width,
+        stride_px,
     });
+    let tight_row = texture.width as u64 * texture.texel.bytes_per_texel() as u64;
+    // The guest pitch the descriptor's rows run at: the
+    // surface's stride (its width when none was recorded, the
+    // convention every pitch reader here uses) at the guest
+    // format's own bytes a pixel, which for a float surface
+    // is not the attachment's.
+    let guest_pitch = crate::gpu_state::gxm_color_bytes_per_pixel(format)
+        .map(|bpp| stride_px.max(width) as u64 * bpp as u64);
     texture.data_addr == addr
         && texture.height == height
         && texture.faces == 1
@@ -1655,14 +1663,162 @@ fn exact_target_sample(
                 | (TexelSeam::Rg32Float, 0x1e)
         )
         && texture.compressed.is_none()
-        && texture.raw.is_none()
         && texture.planar_yuv.is_none()
-        && (texture.row_bytes as u64)
-            >= texture.width as u64 * texture.texel.bytes_per_texel() as u64
-        && texture.width as u64 * texture.texel.bytes_per_texel() as u64
-            == width as u64 * kind.bytes_per_texel() as u64
+        && raw_payload_is_identity(texture)
+        && texture.row_bytes as u64 >= tight_row
+        && guest_pitch == Some(texture.row_bytes as u64)
+        && tight_row == width as u64 * kind.bytes_per_texel() as u64
 }
 
+/// Whether a texture's raw expansion plan, when it carries
+/// one, spells the identity linear layout. The core builder
+/// attaches such a plan to every single-face texture in the
+/// byte-permutation formats, 0x0c among them, so its presence
+/// alone says nothing: what would change the texels is a
+/// Morton addressing, a channel permutation or a block codec
+/// inside it, and those refuse.
+fn raw_payload_is_identity(texture: &GxmTexture) -> bool {
+    let Some(raw) = &texture.raw else {
+        return true;
+    };
+    raw.codec.is_none()
+        && raw.swizzle == 0
+        && raw.width == texture.width
+        && raw.height == texture.height
+        && raw.src_levels.len() == 1
+        && raw.src_levels.iter().all(|level| {
+            level.byte_offset == 0
+                && level.width == texture.width
+                && level.height == texture.height
+                && !level.swizzled
+                && level.blocks_x as u64 * 4 == texture.row_bytes as u64
+                && level.blocks_y == texture.height
+                && level.padded_x == level.width
+                && level.padded_y == level.height
+        })
+}
+
+/// One refused exact sample, every field of the descriptor
+/// and the target it named, so the log alone says which
+/// condition failed.
+fn exact_target_refusal(
+    prefix: &str,
+    texture: &GxmTexture,
+    addr: u32,
+    width: u32,
+    height: u32,
+    stride_px: u32,
+    format: u32,
+    gamma: bool,
+) -> String {
+    let kind = ColourKind::of(&RttTarget {
+        data_addr: addr,
+        width,
+        height,
+        format,
+        gamma,
+        msaa_downscale: false,
+        multisample: 0,
+        stride_px,
+    });
+    let guest_bpp = crate::gpu_state::gxm_color_bytes_per_pixel(format);
+    let compressed = match &texture.compressed {
+        None => "none".to_string(),
+        Some(c) => format!(
+            "{:?} {}x{} levels {} transcoded {}",
+            c.format, c.width, c.height, c.levels, c.transcoded
+        ),
+    };
+    let raw = match &texture.raw {
+        None => "none".to_string(),
+        Some(raw) => {
+            let levels: Vec<String> = raw
+                .src_levels
+                .iter()
+                .map(|level| {
+                    format!(
+                        "[off {} {}x{} blocks {}x{} padded {}x{} swizzled {}]",
+                        level.byte_offset,
+                        level.width,
+                        level.height,
+                        level.blocks_x,
+                        level.blocks_y,
+                        level.padded_x,
+                        level.padded_y,
+                        level.swizzled
+                    )
+                })
+                .collect();
+            format!(
+                "{}x{} levels {} swizzle {} codec {:?} src {} src_levels {}",
+                raw.width,
+                raw.height,
+                raw.levels,
+                raw.swizzle,
+                raw.codec,
+                raw.src.len(),
+                levels.join(" ")
+            )
+        }
+    };
+    let planar = match &texture.planar_yuv {
+        None => "none".to_string(),
+        Some(p) => format!(
+            "{}x{} luma_stride {} chroma_stride {} chroma_offset {} swap_chroma {} profile {} data {}",
+            p.width,
+            p.height,
+            p.luma_stride,
+            p.chroma_stride,
+            p.chroma_offset,
+            p.swap_chroma,
+            p.profile,
+            p.data.len()
+        ),
+    };
+    format!(
+        "{prefix} tex {:#x} {}x{} faces {} levels {} mip_filter {} texel {:?} format {:#x} \
+         swizzle {:#x} gamma {} unwritten {} row {} tight_row {} lod_min {} \
+         min_linear {} mag_linear {} addr_modes {}/{} key {:#x} rgba_resident {} \
+         compressed {compressed} raw {raw} planar {planar} \
+         target {:#x} {}x{} stride {} format {:#x} gamma {} kind {:?} guest_bpp {:?} \
+         guest_pitch {:?} tight_row {}",
+        texture.data_addr,
+        texture.width,
+        texture.height,
+        texture.faces,
+        texture.levels,
+        texture.mip_filter,
+        texture.texel,
+        texture.base_format,
+        texture.swizzle,
+        texture.gamma,
+        texture.guest_bytes_unwritten,
+        texture.row_bytes,
+        texture.width as u64 * texture.texel.bytes_per_texel() as u64,
+        texture.lod_min,
+        texture.min_filter_linear,
+        texture.mag_filter_linear,
+        texture.addr_mode_u,
+        texture.addr_mode_v,
+        texture.key,
+        texture.rgba.resident_len(),
+        addr,
+        width,
+        height,
+        stride_px,
+        format,
+        gamma,
+        kind,
+        guest_bpp,
+        guest_bpp.map(|bpp| stride_px.max(width) as u64 * bpp as u64),
+        width as u64 * kind.bytes_per_texel() as u64,
+    )
+}
+
+/// Whether a chain's shape is one `draw_chain` carries exactly.
+/// Per-scene eligibility stays with `plan_scene`; this is only what
+/// sequencing the scenes adds: target identity, composition and
+/// sampling an earlier pass.
 fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
     if scenes.is_empty() {
         return Err(IneligibleReason::NoTarget);
@@ -1791,25 +1947,29 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
                 ) {
                     continue;
                 }
-                // Only the exact live target substitutes: same start,
-                // same extent, one face, and guest bytes nothing
-                // wrote - the witness that separates a live target
-                // from a recycled allocation. A sub-rectangle or a
-                // reinterpretation keeps the software picture.
+                // Only an exact spelling of the live target
+                // substitutes, guest bytes nothing wrote being
+                // the witness that separates it from a recycled
+                // allocation. A sub-rectangle or another pitch
+                // keeps the software picture.
                 if !exact_target_sample(
                     texture,
                     earlier_target.data_addr,
                     earlier_target.width,
                     earlier_target.height,
+                    earlier_target.stride_px,
                     earlier_target.format,
                     earlier_target.gamma,
                 ) {
-                    note_texture_refusal(format!(
-                        "chain target inexact tex {:#x} {}x{} faces {} unwritten {} texel {:?} format {:#x} swizzle {} row {} target {:#x} {}x{} stride {}",
-                        texture.data_addr, texture.width, texture.height, texture.faces,
-                        texture.guest_bytes_unwritten, texture.texel, texture.base_format,
-                        texture.swizzle, texture.row_bytes, earlier_target.data_addr,
-                        earlier_target.width, earlier_target.height, earlier_target.stride_px
+                    note_texture_refusal(exact_target_refusal(
+                        "chain target inexact",
+                        texture,
+                        earlier_target.data_addr,
+                        earlier_target.width,
+                        earlier_target.height,
+                        earlier_target.stride_px,
+                        earlier_target.format,
+                        earlier_target.gamma,
                     ));
                     return Err(IneligibleReason::Texture);
                 }
@@ -1891,20 +2051,19 @@ fn substitute_rendered(
                         target.data_addr,
                         target.width,
                         target.height,
+                        target.stride_px,
                         target.format,
                         target.gamma,
                     ) {
-                        note_texture_refusal(format!(
-                            "rendered inexact tex {:#x} {}x{} texel {:?} format {:#x} row {} target {}x{} format {:#x}",
-                            bound.tex.data_addr,
-                            bound.tex.width,
-                            bound.tex.height,
-                            bound.tex.texel,
-                            bound.tex.base_format,
-                            bound.tex.row_bytes,
+                        note_texture_refusal(exact_target_refusal(
+                            "rendered inexact",
+                            &bound.tex,
+                            target.data_addr,
                             target.width,
                             target.height,
-                            target.format
+                            target.stride_px,
+                            target.format,
+                            target.gamma,
                         ));
                         return Err(IneligibleReason::Texture);
                     }
@@ -1913,19 +2072,18 @@ fn substitute_rendered(
                 None if bound.tex.guest_bytes_unwritten => {
                     match retained.sample(bound.tex.data_addr) {
                         Some((key, rgba)) => {
-                            if !exact_target_sample(&bound.tex, key.0, key.1, key.2, key.4, key.5) {
-                                note_texture_refusal(format!(
-                                    "retained inexact tex {:#x} {}x{} texel {:?} format {:#x} row {} target {}x{} stride {} format {:#x}",
-                                    bound.tex.data_addr,
-                                    bound.tex.width,
-                                    bound.tex.height,
-                                    bound.tex.texel,
-                                    bound.tex.base_format,
-                                    bound.tex.row_bytes,
+                            if !exact_target_sample(
+                                &bound.tex, key.0, key.1, key.2, key.3, key.4, key.5,
+                            ) {
+                                note_texture_refusal(exact_target_refusal(
+                                    "retained inexact",
+                                    &bound.tex,
+                                    key.0,
                                     key.1,
                                     key.2,
                                     key.3,
-                                    key.4
+                                    key.4,
+                                    key.5,
                                 ));
                                 return Err(IneligibleReason::Texture);
                             }
@@ -1940,6 +2098,12 @@ fn substitute_rendered(
             tex.rgba = Texels::ready(rgba);
             tex.guest_bytes_unwritten = false;
             tex.row_bytes = tex.width * tex.texel.bytes_per_texel() as u32;
+            // The payloads name the guest bytes this image
+            // replaces; left standing, an expansion downstream
+            // would read the stale bytes instead.
+            tex.compressed = None;
+            tex.raw = None;
+            tex.planar_yuv = None;
         }
     }
     Ok(scene)
