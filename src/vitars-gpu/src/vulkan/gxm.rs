@@ -19,7 +19,8 @@ use std::sync::Arc;
 
 use ash::vk;
 use vitars_platform::gpu::{
-    GxmDraw, GxmTexture, GxpRecompile, RenderScene, SCE_GXM_VIEWPORT_DISABLED, TexelSeam, Texels,
+    GxmDraw, GxmTexture, GxpRecompile, RenderScene, RttTarget, SCE_GXM_VIEWPORT_DISABLED,
+    TexelSeam, Texels,
 };
 
 use crate::gxm::{
@@ -718,6 +719,169 @@ impl ColourStart {
     }
 }
 
+/// Colour images kept across frames, keyed by the target's whole
+/// identity - address, extent, pitch, format, gamma and multisample
+/// state - because any of those changing at the address is a
+/// reinterpretation, not the same surface. The tiler loads the
+/// colour surface at `sceGxmBeginScene`, so a target a title
+/// accumulates into - a loading card behind a spinner quad, an
+/// ambient atlas painted a slot per frame - keeps what earlier
+/// frames put there; clearing its first pass every frame is the
+/// one loss nothing later can recover. This mirrors the wgpu
+/// chain's kept display and render-target images, cleared only
+/// when the image is new. The readback of each drawn pass is the
+/// retained image, so no extra GPU copy is kept.
+///
+/// Records commit only when a whole chain drew: a refused frame is
+/// drawn by the software chain instead, another writer of these
+/// surfaces, so its named targets are invalidated rather than left
+/// holding a pre-software or intermediate image. Bounded by a
+/// byte cap (past it the store clears wholesale, at chain end,
+/// never under a live frame) and by age, matching the wgpu
+/// reclaim, so an address recycled long after its last draw does
+/// not resurrect.
+struct RetainedTargets {
+    images: HashMap<RetainedKey, RetainedImage>,
+    bytes: usize,
+    frame: u64,
+}
+
+/// One retained surface's identity: address, extent, pitch, format,
+/// gamma, multisample mode and downscale flag.
+type RetainedKey = (u32, u32, u32, u32, u32, bool, u32, bool);
+
+struct RetainedImage {
+    rgba: Vec<u8>,
+    touched: u64,
+}
+
+fn retained_key(target: &RttTarget) -> RetainedKey {
+    (
+        target.data_addr,
+        target.width,
+        target.height,
+        target.stride_px,
+        target.format,
+        target.gamma,
+        target.multisample,
+        target.msaa_downscale,
+    )
+}
+
+/// Retained colour cap: three 960x544 frames are about 6 MiB, so
+/// this holds display buffers plus accumulation atlases without
+/// letting a title that renders into ever-new addresses grow the
+/// store without bound.
+const RETAINED_CAP: usize = 64 << 20;
+
+/// Frames an untouched retained image survives, as on the wgpu
+/// chain's reclaim.
+const RETAINED_TTL_FRAMES: u64 = 1800;
+
+impl RetainedTargets {
+    fn new() -> Self {
+        Self { images: HashMap::new(), bytes: 0, frame: 0 }
+    }
+
+    /// A new frame chain: age the store and drop images nothing
+    /// has touched past the reclaim horizon.
+    fn begin_frame(&mut self) {
+        self.frame += 1;
+        let frame = self.frame;
+        let count = self.images.len();
+        self.images
+            .retain(|_, image| frame - image.touched <= RETAINED_TTL_FRAMES);
+        if self.images.len() != count {
+            self.bytes = self.images.values().map(|image| image.rgba.len()).sum();
+        }
+    }
+
+    /// A first pass into `key` starts from the retained image when
+    /// one is held under that exact identity, and from `clear`
+    /// when the image is new or the clear-every-frame A/B knob
+    /// asks for the old behaviour.
+    fn start(
+        &mut self,
+        key: RetainedKey,
+        clear: [f32; 4],
+        clear_every_frame: bool,
+    ) -> ColourStart {
+        match self.images.get_mut(&key) {
+            Some(image) if !clear_every_frame => {
+                image.touched = self.frame;
+                ColourStart::Load(image.rgba.clone())
+            }
+            _ => ColourStart::Clear(clear),
+        }
+    }
+
+    /// The retained image at an exact address and extent, for a
+    /// sample naming it, with the pitch its descriptor must match.
+    fn sample(&mut self, addr: u32, width: u32, height: u32) -> Option<(u32, Vec<u8>)> {
+        let key = *self
+            .images
+            .keys()
+            .find(|key| key.0 == addr && key.1 == width && key.2 == height)?;
+        let image = self.images.get_mut(&key)?;
+        image.touched = self.frame;
+        Some((key.3, image.rgba.clone()))
+    }
+
+    /// Keep a drawn pass's readback as its target's image for the
+    /// next frame, invalidating any other retained surface whose
+    /// guest range overlaps it: that image is no longer what the
+    /// address holds. An image larger than the whole cap is not
+    /// kept, and still invalidates what it overwrote.
+    fn record(&mut self, key: RetainedKey, rgba: &[u8]) {
+        let range = surface_bytes(key.3, key.1, key.2);
+        self.images.retain(|other, image| {
+            let keep = *other == key
+                || !ranges_overlap(key.0, range, other.0, surface_bytes(other.3, other.1, other.2));
+            if !keep {
+                self.bytes -= image.rgba.len();
+            }
+            keep
+        });
+        if rgba.len() > RETAINED_CAP {
+            if let Some(old) = self.images.remove(&key) {
+                self.bytes -= old.rgba.len();
+            }
+            return;
+        }
+        let replaced = self.images.get(&key).map_or(0, |image| image.rgba.len());
+        if self.bytes - replaced + rgba.len() > RETAINED_CAP {
+            self.images.clear();
+            self.bytes = 0;
+        } else {
+            self.bytes -= replaced;
+        }
+        self.bytes += rgba.len();
+        self.images.insert(
+            key,
+            RetainedImage { rgba: rgba.to_vec(), touched: self.frame },
+        );
+    }
+
+    /// Drop every retained surface overlapping a named target: a
+    /// frame this renderer refused was drawn by another writer, so
+    /// nothing retained under its targets is still the surface.
+    fn invalidate(&mut self, target: &RttTarget) {
+        let range = surface_bytes(target.stride_px, target.width, target.height);
+        self.images.retain(|key, image| {
+            let keep = !ranges_overlap(
+                target.data_addr,
+                range,
+                key.0,
+                surface_bytes(key.3, key.1, key.2),
+            );
+            if !keep {
+                self.bytes -= image.rgba.len();
+            }
+            keep
+        });
+    }
+}
+
 struct PlannedScene {
     width: u32,
     height: u32,
@@ -770,6 +934,7 @@ struct GxmState {
     samplers: HashMap<SamplerKey, vk::Sampler>,
     render_passes: Option<RenderPasses>,
     clip: ClipVerdict,
+    retained: RetainedTargets,
 }
 
 impl Drop for GxmState {
@@ -818,6 +983,7 @@ impl GxmSceneRenderer {
                 samplers: HashMap::new(),
                 render_passes: None,
                 clip: ClipVerdict::new(),
+                retained: RetainedTargets::new(),
             },
         }
     }
@@ -888,8 +1054,10 @@ impl GxmSceneRenderer {
     }
 
     /// Draw a whole frame chain in submission order. A target's
-    /// first pass clears it - transparent black for an intermediate
-    /// image, `clear` for the image the frame finally presents -
+    /// first pass loads the image earlier frames left in it,
+    /// clearing only a new image - transparent black for an
+    /// intermediate image, `clear` for the image the frame finally
+    /// presents -
     /// and a later pass into that exact target again composes onto
     /// the image already there, depth and stencil clearing per
     /// scene as on the wgpu chain. A pass sampling an earlier
@@ -906,7 +1074,9 @@ impl GxmSceneRenderer {
         scenes: &[RenderScene],
         clear: [f32; 4],
     ) -> Result<GxmChainOutcome, VulkanError> {
+        self.state.retained.begin_frame();
         if let Err(reason) = chain_shape(scenes) {
+            self.invalidate_chain(scenes);
             return Ok(GxmChainOutcome::Ineligible(reason));
         }
         let final_addr = scenes
@@ -915,24 +1085,40 @@ impl GxmSceneRenderer {
             .map(|target| target.data_addr);
         let mut targets: Vec<GxmChainTarget> = Vec::with_capacity(scenes.len());
         for scene in scenes {
-            let substituted = substitute_rendered(scene, &targets);
+            let substituted = match substitute_rendered(
+                scene,
+                &targets,
+                &mut self.state.retained,
+            ) {
+                Ok(substituted) => substituted,
+                Err(reason) => {
+                    self.invalidate_chain(scenes);
+                    return Ok(GxmChainOutcome::Ineligible(reason));
+                }
+            };
             let target = scene.target.as_ref().expect("chain shape checked");
             // Composition loads the target's latest image; a first
-            // pass clears, to `clear` when this target is the one
-            // the frame presents and transparent black otherwise,
-            // so a composite blending an intermediate image sees
-            // nothing where that image drew nothing.
+            // pass loads the image earlier frames left in this
+            // exact target, clearing only when it is new - the
+            // tiler loads the surface at scene begin, and a title
+            // that wants a clear draws one. The clear-every-frame
+            // knob gates intermediates only, as on the wgpu chain:
+            // the presented image loads across frames regardless.
+            let is_final = Some(target.data_addr) == final_addr;
             let start = match targets
                 .iter()
                 .rev()
                 .find(|drawn| drawn.data_addr == target.data_addr)
             {
                 Some(drawn) => ColourStart::Load(drawn.rgba.clone()),
-                None if Some(target.data_addr) == final_addr => ColourStart::Clear(clear),
-                None => ColourStart::Clear([0.0, 0.0, 0.0, 0.0]),
+                None => self.state.retained.start(
+                    retained_key(target),
+                    if is_final { clear } else { [0.0, 0.0, 0.0, 0.0] },
+                    !is_final && crate::gpu_state::rtt_clear_every_frame(),
+                ),
             };
-            match self.draw_scene_from(device, &substituted, start)? {
-                GxmSceneOutcome::Drawn(rgba) => {
+            match self.draw_scene_from(device, &substituted, start) {
+                Ok(GxmSceneOutcome::Drawn(rgba)) => {
                     let target = scene.target.as_ref().expect("chain shape checked");
                     targets.push(GxmChainTarget {
                         data_addr: target.data_addr,
@@ -941,12 +1127,36 @@ impl GxmSceneRenderer {
                         rgba,
                     });
                 }
-                GxmSceneOutcome::Ineligible(reason) => {
+                Ok(GxmSceneOutcome::Ineligible(reason)) => {
+                    self.invalidate_chain(scenes);
                     return Ok(GxmChainOutcome::Ineligible(reason));
+                }
+                Err(error) => {
+                    self.invalidate_chain(scenes);
+                    return Err(error);
                 }
             }
         }
+        // The whole chain drew: only now do its images become the
+        // retained surfaces, in pass order so a composed target's
+        // latest image is the one kept and cap eviction can never
+        // fire under a live frame.
+        for (scene, drawn) in scenes.iter().zip(&targets) {
+            let target = scene.target.as_ref().expect("chain shape checked");
+            self.state.retained.record(retained_key(target), &drawn.rgba);
+        }
         Ok(GxmChainOutcome::Drawn(targets))
+    }
+
+    /// A refused chain is drawn whole by the software chain, so
+    /// every surface it names stops being what this renderer
+    /// retained under it.
+    fn invalidate_chain(&mut self, scenes: &[RenderScene]) {
+        for scene in scenes {
+            if let Some(target) = &scene.target {
+                self.state.retained.invalidate(target);
+            }
+        }
     }
 
     /// The offscreen render pass for `depth_format`, created once
@@ -1554,9 +1764,13 @@ fn ranges_overlap(a_addr: u32, a_bytes: u64, b_addr: u32, b_bytes: u64) -> bool 
 /// carrying that target's readback instead of the stale guest bytes.
 /// Sampler state - filters, address modes, gamma, declared levels -
 /// is the guest binding's own and stays.
-fn substitute_rendered(scene: &RenderScene, rendered: &[GxmChainTarget]) -> RenderScene {
-    if rendered.is_empty() {
-        return scene.clone();
+fn substitute_rendered(
+    scene: &RenderScene,
+    rendered: &[GxmChainTarget],
+    retained: &mut RetainedTargets,
+) -> Result<RenderScene, IneligibleReason> {
+    if rendered.is_empty() && retained.images.is_empty() {
+        return Ok(scene.clone());
     }
     let mut scene = scene.clone();
     for draw in &mut scene.draws {
@@ -1567,15 +1781,47 @@ fn substitute_rendered(scene: &RenderScene, rendered: &[GxmChainTarget]) -> Rend
             .iter_mut()
             .chain(Arc::make_mut(&mut gxp.vertex_textures).iter_mut())
         {
-            let Some(target) = rendered
+            // This chain's latest image of the address wins; failing
+            // that, the image an earlier frame left there answers a
+            // sample whose guest bytes nothing wrote - the display
+            // buffer a later frame samples is the measured case.
+            // Only the exact descriptor substitutes, the same rule
+            // `chain_shape` enforces within a frame: another extent,
+            // format, swizzle or pitch at the address is another
+            // surface, and drawing it as RGBA8 would invent pixels,
+            // so the chain refuses whole instead.
+            let rgba = match rendered
                 .iter()
                 .rev()
                 .find(|target| target.data_addr == bound.tex.data_addr)
-            else {
-                continue;
+            {
+                Some(target) => target.rgba.clone(),
+                None if bound.tex.guest_bytes_unwritten => {
+                    match retained.sample(bound.tex.data_addr, bound.tex.width, bound.tex.height)
+                    {
+                        Some((stride_px, rgba)) => {
+                            let tex = &bound.tex;
+                            if tex.faces != 1
+                                || tex.texel != TexelSeam::Rgba8
+                                || tex.base_format != 0x0c
+                                || tex.swizzle != 0
+                                || tex.row_bytes as u64
+                                    != stride_px.max(tex.width) as u64 * 4
+                                || tex.compressed.is_some()
+                                || tex.raw.is_some()
+                                || tex.planar_yuv.is_some()
+                            {
+                                return Err(IneligibleReason::Texture);
+                            }
+                            rgba
+                        }
+                        None => continue,
+                    }
+                }
+                None => continue,
             };
             let tex = &mut bound.tex;
-            tex.rgba = Texels::ready(target.rgba.clone());
+            tex.rgba = Texels::ready(rgba);
             tex.texel = TexelSeam::Rgba8;
             tex.base_format = 0x0c;
             tex.swizzle = 0;
@@ -1586,7 +1832,7 @@ fn substitute_rendered(scene: &RenderScene, rendered: &[GxmChainTarget]) -> Rend
             tex.planar_yuv = None;
         }
     }
-    scene
+    Ok(scene)
 }
 
 /// The ordinary four-channel 8-bit colour surface: base zero, bits
@@ -3012,6 +3258,93 @@ mod tests {
     }
 
     #[test]
+    fn retained_targets_load_across_frames() {
+        let mut retained = RetainedTargets::new();
+        let key = (0x1000, 2, 1, 2, 0, false, 0, false);
+        // A new image clears; the drawn pass is then kept whole.
+        assert!(matches!(
+            retained.start(key, [1.0, 0.0, 0.0, 1.0], false),
+            ColourStart::Clear([1.0, 0.0, 0.0, 1.0])
+        ));
+        retained.record(key, &[255, 0, 0, 255, 0, 255, 0, 255]);
+        // The next frame's first pass loads it, so a spinner-only
+        // frame keeps the card earlier frames drew.
+        retained.begin_frame();
+        match retained.start(key, [0.0; 4], false) {
+            ColourStart::Load(rgba) => {
+                assert_eq!(rgba, [255, 0, 0, 255, 0, 255, 0, 255]);
+            }
+            ColourStart::Clear(_) => panic!("retained image must load"),
+        }
+        // The clear-every-frame A/B knob restores clearing, and a
+        // different extent or pitch at the same address is a new
+        // image, not a reinterpretation of the retained one.
+        assert!(matches!(
+            retained.start(key, [0.0; 4], true),
+            ColourStart::Clear(_)
+        ));
+        assert!(matches!(
+            retained.start((0x1000, 2, 2, 2, 0, false, 0, false), [0.0; 4], false),
+            ColourStart::Clear(_)
+        ));
+        assert!(matches!(
+            retained.start((0x1000, 2, 1, 4, 0, false, 0, false), [0.0; 4], false),
+            ColourStart::Clear(_)
+        ));
+        // Recording an overlapping surface invalidates the older
+        // image at the address, and invalidating a named target
+        // drops what a refused frame's other writer replaced.
+        retained.record((0x1000, 2, 2, 2, 0, false, 0, false), &[0; 16]);
+        assert!(matches!(
+            retained.start(key, [0.0; 4], false),
+            ColourStart::Clear(_)
+        ));
+        retained.invalidate(&RttTarget {
+            data_addr: 0x1000,
+            width: 2,
+            height: 2,
+            format: 0,
+            gamma: false,
+            msaa_downscale: false,
+            multisample: 0,
+            stride_px: 2,
+        });
+        assert_eq!(retained.bytes, 0);
+        // Re-recording replaces without double-counting bytes, and
+        // past the cap the store clears wholesale rather than
+        // growing without bound.
+        retained.record(key, &[0; 8]);
+        retained.record(key, &[0; 8]);
+        assert_eq!(retained.bytes, 8);
+        let big = vec![0u8; RETAINED_CAP];
+        retained.record((0x2000, 4096, 4096, 4096, 0, false, 0, false), &big);
+        assert_eq!(retained.bytes, RETAINED_CAP);
+        assert!(matches!(
+            retained.start(key, [0.0; 4], false),
+            ColourStart::Clear(_)
+        ));
+        // An image larger than the cap is never kept.
+        retained.record(
+            (0x3000, 8192, 4096, 8192, 0, false, 0, false),
+            &vec![0u8; RETAINED_CAP + 4],
+        );
+        assert!(matches!(
+            retained.start((0x3000, 8192, 4096, 8192, 0, false, 0, false), [0.0; 4], false),
+            ColourStart::Clear(_)
+        ));
+        // An image nothing touches past the reclaim horizon ages
+        // out instead of resurrecting at a recycled address.
+        retained.record(key, &[0; 8]);
+        for _ in 0..=RETAINED_TTL_FRAMES {
+            retained.begin_frame();
+        }
+        assert!(matches!(
+            retained.start(key, [0.0; 4], false),
+            ColourStart::Clear(_)
+        ));
+    }
+
+    #[test]
     fn guest_state_tables_map_exactly() {
         assert_eq!(compare_op(0), vk::CompareOp::NEVER);
         assert_eq!(compare_op(3), vk::CompareOp::LESS_OR_EQUAL);
@@ -3129,7 +3462,9 @@ mod tests {
             height: 4,
             rgba: [255, 0, 0, 255].repeat(32),
         }];
-        let substituted = substitute_rendered(&chain[1], &rendered);
+        let substituted =
+            substitute_rendered(&chain[1], &rendered, &mut RetainedTargets::new())
+                .expect("exact");
         let tex = &substituted.draws[0]
             .gxp
             .as_ref()
@@ -3148,7 +3483,9 @@ mod tests {
                 ..rendered[0].clone()
             },
         ];
-        let substituted = substitute_rendered(&chain[1], &composed);
+        let substituted =
+            substitute_rendered(&chain[1], &composed, &mut RetainedTargets::new())
+                .expect("exact");
         let tex = &substituted.draws[0]
             .gxp
             .as_ref()
@@ -3156,6 +3493,33 @@ mod tests {
             .textures[0]
             .tex;
         assert_eq!(&tex.rgba[..4], &[0, 255, 0, 255]);
+        // Across frames, a sample of a target an earlier frame
+        // rendered substitutes its retained image when the guest
+        // bytes were never written; written guest bytes stand.
+        let mut retained = RetainedTargets::new();
+        retained.record((0x1000, 8, 4, 8, 0, false, 0, false), &[0, 0, 255, 255].repeat(32));
+        let substituted = substitute_rendered(&chain[1], &[], &mut retained).expect("exact");
+        let tex = &substituted.draws[0]
+            .gxp
+            .as_ref()
+            .expect("gxp")
+            .textures[0]
+            .tex;
+        assert_eq!(&tex.rgba[..4], &[0, 0, 255, 255]);
+        assert!(!tex.guest_bytes_unwritten);
+        let written = composite(8, 4, false);
+        let substituted = substitute_rendered(&written, &[], &mut retained).expect("exact");
+        assert!(
+            substituted.draws[0]
+                .gxp
+                .as_ref()
+                .expect("gxp")
+                .textures[0]
+                .tex
+                .rgba
+                .iter()
+                .all(|byte| *byte == 0)
+        );
         // Sampling an earlier depth plane is not carried.
         let mut depth_first = first.clone();
         depth_first.depth_addr = 0x4000;
