@@ -1794,16 +1794,28 @@ impl DepthSampleSpec {
 /// The depth-sample spec a texture descriptor declares, or
 /// `None` when it is not the exact shape of a plane sample:
 /// one face, one level (a depth surface has no mip chain to
-/// read), guest bytes nothing wrote (the witness that the
-/// surface lives on the GPU, as for a rendered target), no
-/// gamma decode, no compressed or planar payload, and the
-/// tight row pitch of the plane it names. A descriptor that
-/// fails any of these is an ordinary texture or a
-/// reinterpretation, never a plane sample.
-pub(super) fn depth_sample_spec(texture: &GxmTexture) -> Option<DepthSampleSpec> {
+/// read), optionally guest bytes nothing wrote (the witness
+/// that the surface lives on the GPU, as for a rendered
+/// target), no gamma decode, no compressed or planar payload, and a row
+/// pitch at least the tight pitch of the plane it names - a
+/// wider pitch is the surface's own stride spelling, whose
+/// padding the tight converted image replaces, so the texel
+/// grid is still exact. A descriptor that fails any of these
+/// is an ordinary texture or a reinterpretation, never a
+/// plane sample. The witness is waived only for a sample
+/// whose plane an earlier pass in the same chain wrote: the
+/// chain proves which surface the address names, whatever an
+/// earlier frame or allocation left in guest memory. A sample
+/// only a previous frame's retained surface answers still
+/// needs it, so a recycled allocation the guest wrote is
+/// never claimed for that surface.
+pub(super) fn depth_sample_shape(
+    texture: &GxmTexture,
+    require_unwritten: bool,
+) -> Option<DepthSampleSpec> {
     if texture.faces != 1
         || texture.levels > 1
-        || !texture.guest_bytes_unwritten
+        || (require_unwritten && !texture.guest_bytes_unwritten)
         || texture.gamma
         || texture.texel != TexelSeam::Rgba8
         || texture.width == 0
@@ -1815,7 +1827,7 @@ pub(super) fn depth_sample_spec(texture: &GxmTexture) -> Option<DepthSampleSpec>
         return None;
     }
     let selector = (texture.swizzle >> 12) & 0x7;
-    let (plane, row_bytes) = match texture.base_format {
+    let (plane, tight_row_bytes) = match texture.base_format {
         0x12 | 0x13 => (DepthPlane::Depth, texture.width.checked_mul(4)?),
         // X8U24 names its two lanes SD or DS; no other selector
         // is established for it.
@@ -1823,7 +1835,7 @@ pub(super) fn depth_sample_spec(texture: &GxmTexture) -> Option<DepthSampleSpec>
         0x00 => (DepthPlane::Stencil, texture.width),
         _ => return None,
     };
-    if texture.row_bytes != row_bytes {
+    if texture.row_bytes < tight_row_bytes {
         return None;
     }
     Some(DepthSampleSpec {
@@ -1836,12 +1848,12 @@ pub(super) fn depth_sample_spec(texture: &GxmTexture) -> Option<DepthSampleSpec>
 /// The spec under which `texture` samples `earlier`'s depth or
 /// stencil plane exactly: the plane's own address, the
 /// extent the earlier pass rasterised at, and a descriptor
-/// `depth_sample_spec` accepts for that plane. The earlier
+/// `depth_sample_shape` accepts for that plane. The earlier
 /// colour target's own address is never a plane sample, even
 /// when a surface puts both there: which image the binding
 /// means is ambiguous, so the chain refuses it whole.
 pub(super) fn exact_depth_sample(texture: &GxmTexture, earlier: &RenderScene) -> Option<DepthSampleSpec> {
-    let spec = depth_sample_spec(texture)?;
+    let spec = depth_sample_shape(texture, false)?;
     let target = earlier.target.as_ref()?;
     if earlier.depth_addr == 0
         || texture.width != target.width

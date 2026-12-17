@@ -1369,16 +1369,33 @@ fn depth_sampling_shape_and_conversion_are_exact() {
             "base {base:#x} selector {selector}"
         );
     }
-    // Every inexact spelling refuses whole: a written guest
-    // buffer, gamma decode, a mip chain, a cube, a padded
-    // pitch, an unestablished X8U24 selector, another
-    // extent, and a colour format at the plane.
+    // A padded pitch is the plane's own stride spelling: the
+    // guest rows carry padding the tight converted image
+    // replaces, so the texel grid is still exact. Written
+    // guest bytes do not refuse a sample of a plane an
+    // earlier pass in this chain wrote: the chain itself
+    // proves which surface the address names, whatever an
+    // earlier frame or allocation left in guest memory.
     for mutate in [
         (|tex: &mut GxmTexture| tex.guest_bytes_unwritten = false) as fn(&mut GxmTexture),
-        |tex: &mut GxmTexture| tex.gamma = true,
+        |tex: &mut GxmTexture| tex.row_bytes = 64,
+    ] {
+        let mut bound = plane_draw(0x4000, 0x15, 1, 32);
+        mutate(&mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex);
+        assert_eq!(
+            chain_shape(&[writer.clone(), reader(bound)]),
+            Ok(())
+        );
+    }
+    // Every inexact spelling refuses whole: gamma decode, a
+    // mip chain, a cube, a pitch narrower than the extent,
+    // an unestablished X8U24 selector, another extent, and
+    // a colour format at the plane.
+    for mutate in [
+        (|tex: &mut GxmTexture| tex.gamma = true) as fn(&mut GxmTexture),
         |tex: &mut GxmTexture| tex.levels = 2,
         |tex: &mut GxmTexture| tex.faces = 6,
-        |tex: &mut GxmTexture| tex.row_bytes = 64,
+        |tex: &mut GxmTexture| tex.row_bytes = 16,
         |tex: &mut GxmTexture| tex.height = 2,
         |tex: &mut GxmTexture| tex.base_format = 0x0c,
     ] {
@@ -1414,7 +1431,7 @@ fn depth_sampling_shape_and_conversion_are_exact() {
     // read off the descriptor, nothing else.
     let bound = plane_draw(0x5000, 0x00, 7, 8);
     assert_eq!(
-        depth_sample_spec(&bound.gxp.as_ref().expect("gxp").textures[0].tex),
+        depth_sample_shape(&bound.gxp.as_ref().expect("gxp").textures[0].tex, true),
         Some(DepthSampleSpec {
             plane: DepthPlane::Stencil,
             base_format: 0x00,

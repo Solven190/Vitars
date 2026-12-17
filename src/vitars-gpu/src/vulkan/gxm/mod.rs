@@ -1647,9 +1647,13 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
                     texels,
                 ) {
                     note_texture_refusal(format!(
-                        "chain depth overlap tex {:#x} {}x{} faces {} format {:#x} earlier depth {:#x} stencil {:#x}",
+                        "chain depth overlap tex {:#x} {}x{} faces {} levels {} format {:#x} swizzle {:#x} row {} gamma {} unwritten {} texel {:?} earlier depth {:#x} stencil {:#x} target {:#x} {}x{}",
                         texture.data_addr, texture.width, texture.height, texture.faces,
-                        texture.base_format, earlier.depth_addr, earlier.stencil_addr
+                        texture.levels, texture.base_format, texture.swizzle,
+                        texture.row_bytes, texture.gamma, texture.guest_bytes_unwritten,
+                        texture.texel, earlier.depth_addr, earlier.stencil_addr,
+                        earlier.target.as_ref().map_or(0, |t| t.data_addr),
+                        plane_width, plane_height
                     ));
                     return Err(IneligibleReason::Texture);
                 }
@@ -1746,7 +1750,7 @@ fn substitute_rendered(
             // colour sample: the retained surface answers it at
             // plan time, converted, and substituting colour
             // bytes here would claim the plane for an image.
-            if depth_sample_spec(&bound.tex).is_some() {
+            if depth_sample_shape(&bound.tex, false).is_some() {
                 continue;
             }
             // This chain's latest live image of the address wins;
@@ -2642,7 +2646,7 @@ impl GxmSceneRenderer {
         // ordinary path, which refuses its unwritten guest
         // bytes whole.
         if !cube_sampler
-            && let Some(spec) = depth_sample_spec(texture)
+            && let Some(spec) = depth_sample_shape(texture, false)
             && let Some(index) =
                 self.plan_depth_texture(device, scene, texture, spec, limits, planned)?
         {
@@ -2844,6 +2848,13 @@ impl GxmSceneRenderer {
         .map(|(source, key, image)| (source, key, image.image)) else {
             return Ok(None);
         };
+        // A surface this chain wrote answers whatever guest
+        // memory holds; one only an earlier frame retained
+        // needs the unwritten witness, or a recycled
+        // allocation the guest wrote would sample stale depth.
+        if source == DepthSampleSource::Committed && !texture.guest_bytes_unwritten {
+            return Ok(None);
+        }
         let target = scene.target.as_ref().expect("target checked");
         // The conversion snapshots the retained surface before
         // the pass, so sampling the depth this pass also loads
