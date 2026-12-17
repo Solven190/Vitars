@@ -138,6 +138,19 @@ fn index_bit(idx: usize) -> usize {
 /// emits. A block from anywhere else could be in a T/H/planar mode, so this returns `None`
 /// rather than silently decoding it as a differential block and producing plausible garbage.
 pub fn decode_etc2_rgb8_block(b: &[u8; 8]) -> Option<[[u8; 3]; 16]> {
+    decode_etc_block(b, false)
+}
+
+/// Decode one ETC1 block: the same individual/differential layout, opaque.
+///
+/// ETC1 has no T/H/planar modes, so a differential sum outside 0..31 has no mode to
+/// select. That case is undefined by the format; clamp it to the range end rather than
+/// wrapping, which would flip the second base colour to the opposite extreme.
+pub fn decode_etc1_block(b: &[u8; 8]) -> [[u8; 3]; 16] {
+    decode_etc_block(b, true).expect("clamped differential always decodes")
+}
+
+fn decode_etc_block(b: &[u8; 8], clamp_diff: bool) -> Option<[[u8; 3]; 16]> {
     let diff = b[3] & 0x02 != 0;
     let flip = b[3] & 0x01 != 0;
     let t0 = ((b[3] >> 5) & 0x07) as usize;
@@ -153,9 +166,10 @@ pub fn decode_etc2_rgb8_block(b: &[u8; 8]) -> Option<[[u8; 3]; 16]> {
             // 3-bit two's complement: 0..3 are 0..3, 4..7 are -4..-1.
             let d = if d >= 4 { d as i32 - 8 } else { d as i32 };
             let second = five as i32 + d;
-            if !(0..32).contains(&second) {
+            if !(0..32).contains(&second) && !clamp_diff {
                 return None;
             }
+            let second = second.clamp(0, 31);
             base[0][c] = expand5(five);
             base[1][c] = expand5(second as u8);
         }

@@ -87,8 +87,8 @@ pub fn block_layout(base_format: u32) -> Option<(u32, u32, u32)> {
         // GEOMETRY is what sizing and addressing need, and that is all this reports.
         0x80 | 0x82 => (8, 4, 8),
         0x81 | 0x83 => (4, 4, 8),
-        // BC1 (DXT1) and BC4 (both signs): 8-byte 4x4 blocks.
-        0x85 | 0x88 | 0x89 => (4, 4, 8),
+        // ETC1, BC1 (DXT1) and BC4 (both signs): 8-byte 4x4 blocks.
+        0x84 | 0x85 | 0x88 | 0x89 => (4, 4, 8),
         // BC2 (DXT3), BC3 (DXT5), BC5 (both signs): 16-byte 4x4 blocks.
         0x86 | 0x87 | 0x8a | 0x8b => (4, 4, 16),
         // YUV420P2: two PLANES, not one surface. What is reported here is the geometry of the
@@ -1552,7 +1552,16 @@ pub(super) fn rgb565(c: u16) -> [u8; 3] {
     ]
 }
 
-/// Decode one texel `(px, py)` in `[0,4)` from a 4x4 BC/DXT block. Handles BC1
+/// Decode a whole ETC1 block (`0x84`) to opaque RGBA texels, zero-padding a short block
+/// the way the BC decoder reads past its end.
+fn decode_etc1_block(block: &[u8]) -> [[u8; 4]; 16] {
+    let mut b = [0u8; 8];
+    b[..block.len().min(8)].copy_from_slice(&block[..block.len().min(8)]);
+    crate::etcenc::decode_etc1_block(&b).map(|[r, g, b]| [r, g, b, 255])
+}
+
+/// Decode one texel `(px, py)` in `[0,4)` from a 4x4 block. Handles ETC1 (`0x84`,
+/// opaque RGB), BC1
 /// (`0x85`, 8-byte block, optional 1-bit alpha), BC2 (`0x86`, explicit 4-bit
 /// alpha), BC3 (`0x87`, interpolated alpha) and BC4/BC5 (`0x88`..`0x8b`, one/two
 /// channels, unsigned or signed). Returns the decoded lanes pre-swizzle: RGBA for
@@ -1560,6 +1569,9 @@ pub(super) fn rgb565(c: u16) -> [u8; 3] {
 /// routes through SWIZZLE1/SWIZZLE2 (see [`bc_swizzle`]).
 pub(crate) fn decode_bc_texel(block: &[u8], base_format: u32, px: u32, py: u32) -> [u8; 4] {
     let t = (py * 4 + px) as usize;
+    if base_format == 0x84 {
+        return decode_etc1_block(block)[t];
+    }
     if (0x88..=0x8b).contains(&base_format) {
         let signed = base_format % 2 == 1;
         let r = bc4_palette(block, 0, signed)[bc4_code(block, 0, t)];
@@ -1622,7 +1634,7 @@ pub(crate) fn decode_bc_texel(block: &[u8], base_format: u32, px: u32, py: u32) 
     [rgb[0], rgb[1], rgb[2], a]
 }
 
-/// Decode a whole BC block to its sixteen texels at once, lanes as [`decode_bc_texel`].
+/// Decode a whole ETC1/BC block to its sixteen texels at once, lanes as [`decode_bc_texel`].
 ///
 /// THE ENDPOINTS ARE A PROPERTY OF THE BLOCK AND WERE BEING DERIVED PER TEXEL.
 ///
@@ -1641,6 +1653,9 @@ pub(crate) fn decode_bc_texel(block: &[u8], base_format: u32, px: u32, py: u32) 
 /// ([`texel_rgba_face`], [`texture_mean_rgb`]) uses, and it is the oracle this is asserted
 /// against by `the_block_decoder_matches_the_per_texel_one`.
 pub(super) fn decode_bc_block(block: &[u8], base_format: u32) -> [[u8; 4]; 16] {
+    if base_format == 0x84 {
+        return decode_etc1_block(block);
+    }
     if (0x88..=0x8b).contains(&base_format) {
         let signed = base_format % 2 == 1;
         let red = bc4_palette(block, 0, signed);
@@ -1832,8 +1847,8 @@ fn bc4_code(block: &[u8], off: usize, t: usize) -> usize {
     ((raw >> (bit % 8)) & 0x7) as usize
 }
 
-/// Route a decoded BC texel's lanes to straight RGBA per its GXM channel swizzle:
-/// SWIZZLE4 for the four-channel BC1-BC3, SWIZZLE1 for BC4, SWIZZLE2 for BC5 - the
+/// Route a decoded block texel's lanes to straight RGBA per its GXM channel swizzle:
+/// SWIZZLE4 for ETC1 and the four-channel BC1-BC3, SWIZZLE1 for BC4, SWIZZLE2 for BC5 - the
 /// same split the uncompressed one/two-channel formats take.
 fn bc_swizzle(base_format: u32, c: [u8; 4], swizzle: u32) -> [u8; 4] {
     match base_format {

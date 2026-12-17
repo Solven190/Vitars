@@ -720,6 +720,12 @@ pub(super) fn format_family(base_format: u32) -> &'static str {
     if crate::pvrtc::Variant::from_base_format(base_format).is_some() {
         return "PVRTC(no WebGPU format)";
     }
+    match base_format {
+        // CPU-decoded to RGBA8: no passthrough or transcode claims these.
+        0x84 => return "ETC1(CPU decode)",
+        0x88..=0x8b => return "BC4/BC5(CPU decode)",
+        _ => {}
+    }
     match block_layout(base_format) {
         Some((bw, _, _)) if bw > 1 => "BC(uploadable)",
         Some(_) => "raw",

@@ -1905,7 +1905,7 @@ mod texture_tests {
             state ^= state << 17;
             state
         };
-        for fmt in [0x85u32, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b] {
+        for fmt in [0x84u32, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b] {
             for case in 0..2000 {
                 let mut block = [0u8; 16];
                 for b in block.iter_mut() {
@@ -2052,6 +2052,34 @@ mod texture_tests {
         assert_eq!(texel_rgba_face(&t, 0, 0, 0), [200, 200, 200, 0]);
         let (_, _, face) = decode_texture_rgba8(&t);
         assert_eq!(&face[..4], &[200, 200, 200, 0], "whole-face UBC5_GRRR");
+    }
+
+    /// ETC1 (`0x84`) decodes as opaque RGB in both the per-texel and whole-face paths.
+    ///
+    /// The vectors are worked from the published ETC1 layout: individual mode stores two
+    /// 4-bit base colours, differential mode a 5-bit base plus a 3-bit signed delta, and
+    /// selector 0 in modifier table 0 adds 2 to every channel. A differential sum outside
+    /// 0..31 is undefined in ETC1 (ETC2 reuses it for other modes); the decoder clamps it
+    /// rather than wrapping to the opposite end of the range.
+    #[test]
+    fn etc1_decodes_opaque_rgb() {
+        assert_eq!(block_layout(0x84), Some((4, 4, 8)));
+        // Individual, flip 0: left base (15, 0, 8), right base (0, 15, 8), table 0,
+        // selector 0 (+2) everywhere.
+        let b = [0xf0, 0x0f, 0x88, 0, 0, 0, 0, 0];
+        let t = tex(0x84, 0, 4, 4, 8, b.to_vec());
+        assert_eq!(texel_rgba_face(&t, 0, 0, 0), [255, 2, 138, 255]);
+        assert_eq!(texel_rgba_face(&t, 0, 3, 0), [2, 255, 138, 255]);
+        let (_, _, face) = decode_texture_rgba8(&t);
+        assert_eq!(&face[..4], &[255, 2, 138, 255], "whole-face ETC1 left");
+        assert_eq!(&face[12..16], &[2, 255, 138, 255], "whole-face ETC1 right");
+
+        // Differential with both sums out of range: R 31+3 and G 0-4 clamp to 31 and 0,
+        // so the right half matches the left instead of wrapping.
+        let b = [0xfb, 0x04, 0x80, 0x02, 0, 0, 0, 0];
+        let t = tex(0x84, 0, 4, 4, 8, b.to_vec());
+        assert_eq!(texel_rgba_face(&t, 0, 0, 0), [255, 2, 134, 255]);
+        assert_eq!(texel_rgba_face(&t, 0, 3, 0), [255, 2, 134, 255]);
     }
 
     #[test]
