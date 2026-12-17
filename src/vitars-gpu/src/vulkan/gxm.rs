@@ -12,7 +12,10 @@
 //! passes sample or compose onto earlier targets - through this
 //! renderer and presents the last target read back here as its
 //! picture; every other frame keeps the whole-frame software
-//! picture.
+//! picture. Colour targets and depth-stencil surfaces are both
+//! retained across frames, so a pass composing onto an earlier
+//! target and a pass loading an earlier depth hand-off start
+//! from what the guest left there, not from a clear.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -48,7 +51,9 @@ pub enum IneligibleReason {
     TargetGamma,
     /// The target is multisampled or stores an MSAA resolve.
     TargetMsaa,
-    /// The scene loads depth or stencil from guest memory.
+    /// The scene loads or stores depth-stencil, but this device
+    /// cannot transfer the chosen depth format, so the surface
+    /// cannot be retained exactly.
     DepthLoad,
     /// A draw carries no recompiled guest shader pair.
     DrawWithoutGxp,
@@ -102,7 +107,7 @@ impl IneligibleReason {
             Self::TargetFormat => "target format",
             Self::TargetGamma => "target gamma",
             Self::TargetMsaa => "target msaa",
-            Self::DepthLoad => "depth load",
+            Self::DepthLoad => "depth transfer",
             Self::DrawWithoutGxp => "draw without gxp",
             Self::Primitive => "primitive",
             Self::MemoryWindow => "memory window",
@@ -360,6 +365,35 @@ fn depth_aspect(format: vk::Format) -> vk::ImageAspectFlags {
 
 fn has_stencil(format: vk::Format) -> bool {
     depth_aspect(format).contains(vk::ImageAspectFlags::STENCIL)
+}
+
+/// Whole-surface depth-stencil copy regions: one per aspect,
+/// because a copy region names a single aspect even when the
+/// format carries both.
+fn depth_copy_regions(format: vk::Format, width: u32, height: u32) -> Vec<vk::ImageCopy> {
+    let mut aspects = vec![vk::ImageAspectFlags::DEPTH];
+    if has_stencil(format) {
+        aspects.push(vk::ImageAspectFlags::STENCIL);
+    }
+    aspects
+        .into_iter()
+        .map(|aspect| {
+            let layers = vk::ImageSubresourceLayers {
+                aspect_mask: aspect,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            vk::ImageCopy::default()
+                .src_subresource(layers)
+                .dst_subresource(layers)
+                .extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })
+        })
+        .collect()
 }
 
 /// Diagnostic knobs that would change the picture the wgpu path draws
@@ -707,7 +741,8 @@ struct PlannedDraw {
 /// What a scene's colour target starts from: a clear, or the exact
 /// image an earlier pass in the same chain left in that target,
 /// seeded back in so the scene composes onto it. Depth and stencil
-/// clear either way, as they do per scene on the wgpu chain.
+/// have their own start: a clear, or the retained surface a
+/// FORCE_LOAD scene names (see `DepthIntent`).
 enum ColourStart {
     Clear([f32; 4]),
     Load(Vec<u8>),
@@ -867,13 +902,15 @@ impl RetainedTargets {
     /// nothing retained under its targets is still the surface.
     fn invalidate(&mut self, target: &RttTarget) {
         let range = surface_bytes(target.stride_px, target.width, target.height);
+        self.invalidate_range(target.data_addr, range);
+    }
+
+    /// Drop every retained surface overlapping a guest range: a
+    /// refused frame's depth surface is another writer of that
+    /// memory too.
+    fn invalidate_range(&mut self, addr: u32, range: u64) {
         self.images.retain(|key, image| {
-            let keep = !ranges_overlap(
-                target.data_addr,
-                range,
-                key.0,
-                surface_bytes(key.3, key.1, key.2),
-            );
+            let keep = !ranges_overlap(addr, range, key.0, surface_bytes(key.3, key.1, key.2));
             if !keep {
                 self.bytes -= image.rgba.len();
             }
@@ -882,11 +919,469 @@ impl RetainedTargets {
     }
 }
 
+/// One retained depth-stencil surface's identity: guest depth
+/// address, extent and the Vulkan depth format it was stored in.
+/// A load at another extent or format is another surface, not a
+/// reinterpretation of this one.
+type DepthKey = (u32, u32, u32, i32);
+
+fn depth_key(addr: u32, width: u32, height: u32, format: vk::Format) -> DepthKey {
+    (addr, width, height, format.as_raw())
+}
+
+/// Estimated retained size of one depth-stencil surface, at the
+/// widest format this renderer chooses: the cap accounting only,
+/// never a guest layout claim.
+fn depth_bytes(width: u32, height: u32) -> usize {
+    (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(8)
+}
+
+/// Retained depth-stencil cap, as for colour: a display-sized
+/// surface is about 4 MiB at the estimate above, so this holds a
+/// deferred frame's hand-offs without growing without bound.
+const DEPTH_RETAINED_CAP: usize = 64 << 20;
+
+/// What one scene asks of depth retention: the surface a
+/// FORCE_LOAD scene starts from, and the surface a FORCE_STORE
+/// scene leaves behind. This mirrors the wgpu chain's hand-off
+/// exactly, gates included: a scene with no draws produces no
+/// pass there, so neither bit acts, while a scene whose draws
+/// all skip still begins and ends its pass and loads and stores
+/// as named; both bits are no-ops when the scene names no depth
+/// surface (`depth_addr` zero, whatever a split load address
+/// says), the load reads the split load surface when one is
+/// named and the scene's own otherwise, and the store always
+/// names the scene's own. A load with nothing retained under
+/// its key starts cleared, as there; nothing is read from or
+/// written to guest memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DepthIntent {
+    load: Option<DepthKey>,
+    store: Option<DepthKey>,
+}
+
+fn depth_intent(
+    scene: &RenderScene,
+    width: u32,
+    height: u32,
+    format: vk::Format,
+    zls_on: bool,
+) -> DepthIntent {
+    if !zls_on || scene.depth_addr == 0 || scene.draws.is_empty() {
+        return DepthIntent {
+            load: None,
+            store: None,
+        };
+    }
+    let load = (scene.zls_control & 0x2 != 0).then(|| {
+        let from = if scene.depth_load_addr != 0 {
+            scene.depth_load_addr
+        } else {
+            scene.depth_addr
+        };
+        depth_key(from, width, height, format)
+    });
+    let store =
+        (scene.zls_control & 0x4 != 0).then(|| depth_key(scene.depth_addr, width, height, format));
+    DepthIntent { load, store }
+}
+
+/// Depth-stencil surfaces kept as GPU images, keyed by
+/// [`DepthKey`]: the wgpu chain's saved depth, held here as
+/// images in transfer-source layout, ready for a load copy.
+/// Generic over the payload so the bookkeeping - staging,
+/// commit, cap, age, invalidation - is testable without a
+/// device; the renderer instantiates it with `DepthImage` and
+/// destroys through the callback every removal goes through.
+///
+/// Two stores serve one chain: staged stores land in a pending
+/// store a later load pass in the same chain already reads, and
+/// only a chain that drew whole commits them here. A refused
+/// chain discards its pending store and invalidates the named
+/// surfaces, because the software chain drew that frame instead.
+/// Bounded like the colour store: past the cap the store clears
+/// wholesale at commit, never under a live chain, and untouched
+/// surfaces age out on the same horizon.
+struct DepthStore<T> {
+    entries: HashMap<DepthKey, DepthEntry<T>>,
+    bytes: usize,
+    frame: u64,
+    /// Staging order, so a commit drains in pass order: cap
+    /// eviction and cross-surface invalidation then replay the
+    /// chain's writes in the order the guest made them.
+    next_seq: u64,
+}
+
+struct DepthEntry<T> {
+    payload: T,
+    bytes: usize,
+    touched: u64,
+    seq: u64,
+}
+
+/// A retained surface's guest byte extent, for overlap: the depth
+/// plane at four bytes a texel.
+fn depth_guest_bytes(key: DepthKey) -> u64 {
+    (key.1 as u64)
+        .saturating_mul(key.2 as u64)
+        .saturating_mul(4)
+}
+
+impl<T> DepthStore<T> {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+            frame: 0,
+            next_seq: 0,
+        }
+    }
+
+    /// A new frame chain: age the store and drop surfaces
+    /// nothing has touched past the reclaim horizon.
+    fn begin_frame(&mut self, destroy: &mut dyn FnMut(T)) {
+        self.frame += 1;
+        let frame = self.frame;
+        let expired: Vec<DepthKey> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| frame - entry.touched > RETAINED_TTL_FRAMES)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in expired {
+            if let Some(entry) = self.entries.remove(&key) {
+                self.bytes -= entry.bytes;
+                destroy(entry.payload);
+            }
+        }
+    }
+
+    fn peek(&self, key: &DepthKey) -> Option<&T> {
+        self.entries.get(key).map(|entry| &entry.payload)
+    }
+
+    /// Mark a surface used this frame, so a hand-off a title
+    /// makes every frame never ages out under it.
+    fn touch(&mut self, key: &DepthKey) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.touched = self.frame;
+        }
+    }
+
+    /// Stage a store inside a chain: replace the same surface
+    /// and invalidate overlapping ones, but enforce no cap - a
+    /// later pass in the chain may still load what was staged,
+    /// and the cap is a commit-time bound.
+    fn stage(&mut self, key: DepthKey, payload: T, bytes: usize, destroy: &mut dyn FnMut(T)) {
+        self.invalidate_overlapping(key, destroy);
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes -= old.bytes;
+            destroy(old.payload);
+        }
+        self.bytes += bytes;
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.entries.insert(
+            key,
+            DepthEntry {
+                payload,
+                bytes,
+                touched: self.frame,
+                seq,
+            },
+        );
+    }
+
+    /// Commit one staged surface: as `stage`, plus the cap. A
+    /// surface larger than the whole cap is not kept, and still
+    /// invalidates what it overwrote; past the cap the store
+    /// clears wholesale rather than evicting under a live chain.
+    fn record(&mut self, key: DepthKey, payload: T, bytes: usize, destroy: &mut dyn FnMut(T)) {
+        self.invalidate_overlapping(key, destroy);
+        if bytes > DEPTH_RETAINED_CAP {
+            if let Some(old) = self.entries.remove(&key) {
+                self.bytes -= old.bytes;
+                destroy(old.payload);
+            }
+            destroy(payload);
+            return;
+        }
+        let replaced = self.entries.get(&key).map_or(0, |entry| entry.bytes);
+        if self.bytes - replaced + bytes > DEPTH_RETAINED_CAP {
+            self.discard(destroy);
+        } else if let Some(old) = self.entries.remove(&key) {
+            self.bytes -= old.bytes;
+            destroy(old.payload);
+        }
+        self.bytes += bytes;
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.entries.insert(
+            key,
+            DepthEntry {
+                payload,
+                bytes,
+                touched: self.frame,
+                seq,
+            },
+        );
+    }
+
+    /// Drop every surface overlapping a guest range: a refused
+    /// frame's named colour and depth surfaces were written by
+    /// another writer.
+    fn invalidate_range(&mut self, addr: u32, range: u64, destroy: &mut dyn FnMut(T)) {
+        self.invalidate_range_except(addr, range, None, destroy);
+    }
+
+    /// As `invalidate_range`, sparing one key: the surface the
+    /// same pass just staged, whose store is the later write
+    /// when a pass's colour and depth surfaces overlap.
+    fn invalidate_range_except(
+        &mut self,
+        addr: u32,
+        range: u64,
+        except: Option<DepthKey>,
+        destroy: &mut dyn FnMut(T),
+    ) {
+        let dropped: Vec<DepthKey> = self
+            .entries
+            .keys()
+            .filter(|key| {
+                Some(**key) != except
+                    && ranges_overlap(addr, range, key.0, depth_guest_bytes(**key))
+            })
+            .copied()
+            .collect();
+        for key in dropped {
+            if let Some(entry) = self.entries.remove(&key) {
+                self.bytes -= entry.bytes;
+                destroy(entry.payload);
+            }
+        }
+    }
+
+    /// Drop the surfaces a new store at `key` overwrites: any
+    /// other retained surface whose guest range it overlaps is
+    /// no longer what that address holds.
+    fn invalidate_overlapping(&mut self, key: DepthKey, destroy: &mut dyn FnMut(T)) {
+        let dropped: Vec<DepthKey> = self
+            .entries
+            .keys()
+            .filter(|other| {
+                **other != key
+                    && ranges_overlap(
+                        key.0,
+                        depth_guest_bytes(key),
+                        other.0,
+                        depth_guest_bytes(**other),
+                    )
+            })
+            .copied()
+            .collect();
+        for other in dropped {
+            if let Some(entry) = self.entries.remove(&other) {
+                self.bytes -= entry.bytes;
+                destroy(entry.payload);
+            }
+        }
+    }
+
+    /// Empty the store, destroying every payload: a discarded
+    /// pending store, or the wholesale clear past the cap.
+    fn discard(&mut self, destroy: &mut dyn FnMut(T)) {
+        self.bytes = 0;
+        for (_, entry) in self.entries.drain() {
+            destroy(entry.payload);
+        }
+    }
+
+    /// Take every staged surface out for commit in staging
+    /// order, so the commit replays the chain's stores in pass
+    /// order rather than hash order.
+    fn drain(&mut self) -> Vec<(DepthKey, DepthEntry<T>)> {
+        self.bytes = 0;
+        let mut staged: Vec<(DepthKey, DepthEntry<T>)> = self.entries.drain().collect();
+        staged.sort_by_key(|(_, entry)| entry.seq);
+        staged
+    }
+}
+
+/// The surface a FORCE_LOAD starts from: a store staged
+/// earlier in the chain is the newest at its key, and the
+/// committed store answers otherwise.
+fn depth_load<'a, T>(
+    pending: &'a DepthStore<T>,
+    committed: &'a DepthStore<T>,
+    key: &DepthKey,
+) -> Option<&'a T> {
+    pending.peek(key).or_else(|| committed.peek(key))
+}
+
+/// Stage one pass's depth store, retiring every older surface
+/// its guest range overwrites. Overlapping pending surfaces go
+/// with the stage itself; overlapping committed surfaces go
+/// now too, except the same key, which the staged store
+/// shadows until commit replaces it - leaving any other
+/// committed surface would let a later load in the chain fall
+/// back to a shadow the store already overwrote. Retained
+/// colour overlapping the depth surface is likewise no longer
+/// what that memory holds. A chain that later refuses
+/// invalidates its named depth surface whole, so retiring
+/// these at stage time loses nothing a refusal would keep.
+fn stage_depth<T>(
+    pending: &mut DepthStore<T>,
+    committed: &mut DepthStore<T>,
+    retained: &mut RetainedTargets,
+    key: DepthKey,
+    payload: T,
+    bytes: usize,
+    destroy: &mut dyn FnMut(T),
+) {
+    pending.stage(key, payload, bytes, destroy);
+    committed.invalidate_overlapping(key, destroy);
+    retained.invalidate_range(key.0, depth_guest_bytes(key));
+}
+
+/// Retire the surfaces a drawn colour target overwrites:
+/// pending depth stores from earlier passes, committed depth
+/// and retained colour alike, so a later load or sample starts
+/// cleared rather than resurrecting what the colour pass
+/// replaced - a single scene's colour is not recorded, so
+/// without this its target's older retained image would stand
+/// stale behind it. The same pass's own staged depth store is
+/// spared: within one pass the depth store is the later
+/// write, matching the commit order that records colour
+/// before committing depth. A chain that later refuses
+/// invalidates its named colour target whole, so retiring
+/// these at draw time loses nothing either; a chain that drew
+/// records the new image at commit.
+fn colour_written<T>(
+    pending: &mut DepthStore<T>,
+    committed: &mut DepthStore<T>,
+    retained: &mut RetainedTargets,
+    addr: u32,
+    range: u64,
+    keep_pending: Option<DepthKey>,
+    destroy: &mut dyn FnMut(T),
+) {
+    pending.invalidate_range_except(addr, range, keep_pending, destroy);
+    committed.invalidate_range(addr, range, destroy);
+    retained.invalidate_range(addr, range);
+}
+
+/// Record one drawn pass's colour at chain commit, retiring
+/// committed depth its target overwrites. Pending depth is
+/// untouched: a store staged after this colour pass is the
+/// later write and commits behind the record, retiring the
+/// colour in turn; a store staged before it was already
+/// retired when the colour pass drew.
+fn record_colour<T>(
+    retained: &mut RetainedTargets,
+    committed: &mut DepthStore<T>,
+    key: RetainedKey,
+    rgba: &[u8],
+    destroy: &mut dyn FnMut(T),
+) {
+    retained.record(key, rgba);
+    committed.invalidate_range(
+        key.0,
+        surface_bytes(key.3, key.1, key.2),
+        destroy,
+    );
+}
+
+/// Commit a drawn chain's staged depth stores in pass order,
+/// retiring retained colour each depth surface overwrites -
+/// including colour recorded at this same commit from a pass
+/// the store followed. A store too large for the cap still
+/// wrote its guest surface, so its colour goes whether or not
+/// the depth itself is kept.
+fn commit_depth<T>(
+    pending: &mut DepthStore<T>,
+    committed: &mut DepthStore<T>,
+    retained: &mut RetainedTargets,
+    destroy: &mut dyn FnMut(T),
+) {
+    for (key, entry) in pending.drain() {
+        retained.invalidate_range(key.0, depth_guest_bytes(key));
+        committed.record(key, entry.payload, entry.bytes, destroy);
+    }
+}
+
+/// The guest range a scene's depth store writes, when it
+/// stores at all: the same gates `depth_intent` spells, at the
+/// colour target's extent, which is the depth attachment's.
+fn depth_store_range(scene: &RenderScene, zls_on: bool) -> Option<(u32, u64)> {
+    if !zls_on || scene.depth_addr == 0 || scene.draws.is_empty() || scene.zls_control & 0x4 == 0 {
+        return None;
+    }
+    let target = scene.target.as_ref()?;
+    Some((
+        scene.depth_addr,
+        (target.width as u64)
+            .saturating_mul(target.height as u64)
+            .saturating_mul(4),
+    ))
+}
+
+/// Mark the chain targets a depth store overwrites as no
+/// longer live colour: a later pass composing onto or sampling
+/// one must not load the image the depth write replaced. The
+/// readbacks themselves stay in the chain outcome - they are
+/// what those passes drew - only their standing as the
+/// surface's current image ends.
+fn mark_superseded(ranges: &[(u32, u64)], live: &mut [bool], addr: u32, range: u64) {
+    for ((target_addr, target_range), live) in ranges.iter().zip(live.iter_mut()) {
+        if ranges_overlap(addr, range, *target_addr, *target_range) {
+            *live = false;
+        }
+    }
+}
+
+/// One retained depth-stencil image and its memory. The image
+/// rests in transfer-source layout between hand-offs; copies
+/// are its only use, so it keeps no view.
+struct DepthImage {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+}
+
+impl DepthImage {
+    fn destroy(&self, device: &ash::Device) {
+        // SAFETY: the owner idled the device or waited the fence
+        // of the last submission naming this image, and it was
+        // created on this device.
+        unsafe {
+            device.destroy_image(self.image, None);
+            device.free_memory(self.memory, None);
+        }
+    }
+}
+
 struct PlannedScene {
     width: u32,
     height: u32,
     depth_format: vk::Format,
     start: ColourStart,
+    /// The retained surface this scene loads depth-stencil from,
+    /// when a FORCE_LOAD names one that is held: its key, for
+    /// touching, and its image, resting in transfer-source
+    /// layout. Nothing between planning and execution mutates
+    /// the stores, so the handle is still the retained image.
+    depth_load: Option<(DepthKey, vk::Image)>,
+    /// The surface this scene's depth-stencil is stored under
+    /// after the pass, when it FORCE_STOREs.
+    depth_store: Option<DepthKey>,
+    /// The colour target's guest range, whose write retires
+    /// overlapping depth surfaces once the pass drew. A scene
+    /// with no draws writes no colour surface - its clear is a
+    /// readback only - so it retires nothing.
+    colour_addr: u32,
+    colour_range: u64,
+    writes_colour: bool,
     depth_clear: f32,
     stencil_clear: u8,
     draws: Vec<PlannedDraw>,
@@ -897,26 +1392,30 @@ struct PlannedScene {
     staging: Vec<u8>,
 }
 
-/// The offscreen render passes for one depth format: colour clears
-/// for a target's first pass in a chain, colour loads for a pass
-/// composing onto an earlier image of the same target. The two are
-/// compatible render passes - same attachments, differing only in
-/// load operation and initial layout - so one pipeline cache serves
-/// both. The load pass is created on first composition.
+/// The offscreen render passes for one depth format, by colour
+/// load, depth load and depth store: colour clears for a new
+/// target image and loads for a pass composing onto an earlier
+/// one, depth-stencil clears or loads the retained surface a
+/// FORCE_LOAD names, and stores only when a FORCE_STORE copy
+/// follows, so a pass that discards its depth never pays the
+/// tile writeback a store forces. All eight are compatible
+/// render passes - same attachments and subpass, differing only
+/// in load and store operations and initial layouts, which
+/// compatibility ignores - so one pipeline cache serves them
+/// all, planned against the clear variant. Each is created on
+/// first use.
 struct RenderPasses {
     depth_format: vk::Format,
-    clear: vk::RenderPass,
-    load: Option<vk::RenderPass>,
+    passes: [[[Option<vk::RenderPass>; 2]; 2]; 2],
 }
 
 impl RenderPasses {
     fn destroy(&self, device: &ash::Device) {
-        // SAFETY: the owner idled the device first, and both passes
-        // were created on it by `render_pass`.
+        // SAFETY: the owner idled the device first, and every pass
+        // was created on it by `render_pass`.
         unsafe {
-            device.destroy_render_pass(self.clear, None);
-            if let Some(load) = self.load {
-                device.destroy_render_pass(load, None);
+            for pass in self.passes.iter().flatten().flatten().flatten() {
+                device.destroy_render_pass(*pass, None);
             }
         }
     }
@@ -935,6 +1434,10 @@ struct GxmState {
     render_passes: Option<RenderPasses>,
     clip: ClipVerdict,
     retained: RetainedTargets,
+    /// Committed depth-stencil surfaces, and the pending store a
+    /// chain stages into until it drew whole.
+    depth: DepthStore<DepthImage>,
+    pending_depth: DepthStore<DepthImage>,
 }
 
 impl Drop for GxmState {
@@ -958,6 +1461,9 @@ impl Drop for GxmState {
                 passes.destroy(device);
             }
         }
+        self.depth.discard(&mut |image| image.destroy(device));
+        self.pending_depth
+            .discard(&mut |image| image.destroy(device));
     }
 }
 
@@ -984,6 +1490,8 @@ impl GxmSceneRenderer {
                 render_passes: None,
                 clip: ClipVerdict::new(),
                 retained: RetainedTargets::new(),
+                depth: DepthStore::new(),
+                pending_depth: DepthStore::new(),
             },
         }
     }
@@ -996,17 +1504,69 @@ impl GxmSceneRenderer {
 
     /// Draw one scene into an offscreen target at its own extent,
     /// cleared to `clear`, and read the target back. An ineligible
-    /// scene draws nothing and names why. Clear-only: a scene that
-    /// loads existing colour, depth or stencil, or stores depth or
-    /// stencil back to guest memory, is refused until that state is
-    /// preserved.
+    /// scene draws nothing and names why. Colour always clears
+    /// here and is not retained; depth-stencil follows the
+    /// scene's hand-off bits: a FORCE_LOAD starts from the
+    /// retained surface it names, clearing when none is held,
+    /// and a FORCE_STORE commits its surface for a later load,
+    /// in this renderer only - guest memory is neither read nor
+    /// written. A scene with no draws is exactly its clear
+    /// readback and neither loads nor stores depth nor disturbs
+    /// a retained surface, as an empty pass produces no pass on
+    /// the wgpu chain; a scene whose draws all skip still loads
+    /// and stores depth as named, as its pass there does, while
+    /// its colour is the clear. A drawn scene's colour and
+    /// depth writes retire retained surfaces of the other kind
+    /// they overlap. A refused or failed scene invalidates the
+    /// surfaces it names, as a refused chain does, because
+    /// another writer draws it instead.
     pub fn draw_scene(
         &mut self,
         device: &Device,
         scene: &RenderScene,
         clear: [f32; 4],
     ) -> Result<GxmSceneOutcome, VulkanError> {
-        self.draw_scene_from(device, scene, ColourStart::Clear(clear))
+        self.begin_depth_frame();
+        match self.draw_scene_from(device, scene, ColourStart::Clear(clear)) {
+            Ok(outcome @ GxmSceneOutcome::Drawn(_)) => {
+                self.commit_pending_depth();
+                Ok(outcome)
+            }
+            Ok(outcome @ GxmSceneOutcome::Ineligible(_)) => {
+                self.invalidate_chain(std::slice::from_ref(scene));
+                Ok(outcome)
+            }
+            Err(error) => {
+                self.invalidate_chain(std::slice::from_ref(scene));
+                Err(error)
+            }
+        }
+    }
+
+    /// Age the retained depth surfaces into a new frame and drop
+    /// any pending store a previous chain left behind: pending
+    /// state belongs to one chain, and a survivor would be a
+    /// store no drawn frame committed.
+    fn begin_depth_frame(&mut self) {
+        let device = self.state.device.clone();
+        let mut destroy = |image: DepthImage| image.destroy(&device);
+        self.state.depth.begin_frame(&mut destroy);
+        debug_assert!(self.state.pending_depth.entries.is_empty());
+        self.state.pending_depth.discard(&mut destroy);
+    }
+
+    /// Commit the pending depth stores of a chain that drew
+    /// whole, in pass order and under the cap, retiring the
+    /// retained colour each store overwrites.
+    fn commit_pending_depth(&mut self) {
+        let device = self.state.device.clone();
+        let mut destroy = |image: DepthImage| image.destroy(&device);
+        commit_depth(
+            &mut self.state.pending_depth,
+            &mut self.state.depth,
+            &mut self.state.retained,
+            &mut destroy,
+        );
     }
 
     /// `draw_scene` from a named colour start: the chain's
@@ -1059,10 +1619,20 @@ impl GxmSceneRenderer {
     /// intermediate image, `clear` for the image the frame finally
     /// presents -
     /// and a later pass into that exact target again composes onto
-    /// the image already there, depth and stencil clearing per
-    /// scene as on the wgpu chain. A pass sampling an earlier
-    /// target by its guest address samples that target's latest
-    /// readback, never the stale guest bytes. The chain is strict:
+    /// the image already there. Depth and stencil clear per scene
+    /// unless the scene's hand-off bits say otherwise, as on the
+    /// wgpu chain: a FORCE_STORE pass leaves its depth-stencil
+    /// retained under its depth address and extent, visible to a
+    /// FORCE_LOAD pass later in the same chain and committed
+    /// across frames only when the whole chain drew, and a load
+    /// with nothing retained starts cleared. A colour write and
+    /// a depth store retire older retained surfaces of the
+    /// other kind their guest ranges overlap, within the chain
+    /// and at commit alike, so a later pass never loads or
+    /// samples a surface an earlier write replaced. A pass
+    /// sampling an earlier target by its guest address samples
+    /// that target's latest live readback, never the stale
+    /// guest bytes. The chain is strict:
     /// named targets, no empty pass, no sampling an earlier depth
     /// or stencil plane, and every scene eligible whole, or nothing
     /// is handed back. One entry per scene is returned, so a
@@ -1075,6 +1645,7 @@ impl GxmSceneRenderer {
         clear: [f32; 4],
     ) -> Result<GxmChainOutcome, VulkanError> {
         self.state.retained.begin_frame();
+        self.begin_depth_frame();
         if let Err(reason) = chain_shape(scenes) {
             self.invalidate_chain(scenes);
             return Ok(GxmChainOutcome::Ineligible(reason));
@@ -1084,10 +1655,17 @@ impl GxmSceneRenderer {
             .and_then(|scene| scene.target.as_ref())
             .map(|target| target.data_addr);
         let mut targets: Vec<GxmChainTarget> = Vec::with_capacity(scenes.len());
+        // Which readbacks still stand as their surface's current
+        // colour, and the guest range each names: a depth store
+        // overlapping one ends its standing without removing it
+        // from the outcome.
+        let mut live: Vec<bool> = Vec::with_capacity(scenes.len());
+        let mut ranges: Vec<(u32, u64)> = Vec::with_capacity(scenes.len());
         for scene in scenes {
             let substituted = match substitute_rendered(
                 scene,
                 &targets,
+                &live,
                 &mut self.state.retained,
             ) {
                 Ok(substituted) => substituted,
@@ -1107,8 +1685,10 @@ impl GxmSceneRenderer {
             let is_final = Some(target.data_addr) == final_addr;
             let start = match targets
                 .iter()
+                .zip(&live)
                 .rev()
-                .find(|drawn| drawn.data_addr == target.data_addr)
+                .find(|(drawn, live)| **live && drawn.data_addr == target.data_addr)
+                .map(|(drawn, _)| drawn)
             {
                 Some(drawn) => ColourStart::Load(drawn.rgba.clone()),
                 None => self.state.retained.start(
@@ -1126,6 +1706,20 @@ impl GxmSceneRenderer {
                         height: target.height,
                         rgba,
                     });
+                    live.push(true);
+                    ranges.push((
+                        target.data_addr,
+                        surface_bytes(target.stride_px, target.width, target.height),
+                    ));
+                    // This pass's depth store is the later write
+                    // over any colour image it overlaps, its own
+                    // included: none of them is the surface a
+                    // later pass composes onto or samples.
+                    if let Some((addr, range)) =
+                        depth_store_range(scene, crate::gpu_state::zls_on())
+                    {
+                        mark_superseded(&ranges, &mut live, addr, range);
+                    }
                 }
                 Ok(GxmSceneOutcome::Ineligible(reason)) => {
                     self.invalidate_chain(scenes);
@@ -1137,58 +1731,114 @@ impl GxmSceneRenderer {
                 }
             }
         }
-        // The whole chain drew: only now do its images become the
-        // retained surfaces, in pass order so a composed target's
-        // latest image is the one kept and cap eviction can never
-        // fire under a live frame.
-        for (scene, drawn) in scenes.iter().zip(&targets) {
+        // The whole chain drew: only now do its live images
+        // become the retained surfaces, in pass order so a
+        // composed target's latest image is the one kept and cap
+        // eviction can never fire under a live frame. An image a
+        // depth store superseded is not recorded even when a
+        // later colour write retired that store before commit:
+        // recording it would resurrect colour the depth write
+        // already replaced. Each record retires committed depth
+        // its target overwrites; the depth commit behind them
+        // retires retained colour in turn, so the later write of
+        // the two kinds is the one retained.
+        let device = self.state.device.clone();
+        let mut destroy = |image: DepthImage| image.destroy(&device);
+        for ((scene, drawn), live) in scenes.iter().zip(&targets).zip(&live) {
+            if !live {
+                continue;
+            }
             let target = scene.target.as_ref().expect("chain shape checked");
-            self.state.retained.record(retained_key(target), &drawn.rgba);
+            record_colour(
+                &mut self.state.retained,
+                &mut self.state.depth,
+                retained_key(target),
+                &drawn.rgba,
+                &mut destroy,
+            );
         }
+        self.commit_pending_depth();
         Ok(GxmChainOutcome::Drawn(targets))
     }
 
     /// A refused chain is drawn whole by the software chain, so
     /// every surface it names stops being what this renderer
-    /// retained under it.
+    /// retained under it: its colour targets, its depth and
+    /// split-load surfaces and its stencil plane, each
+    /// invalidating retained colour and depth alike, and its
+    /// staged depth stores are discarded uncommitted.
     fn invalidate_chain(&mut self, scenes: &[RenderScene]) {
+        let device = self.state.device.clone();
+        let mut destroy = |image: DepthImage| image.destroy(&device);
+        self.state.pending_depth.discard(&mut destroy);
         for scene in scenes {
             if let Some(target) = &scene.target {
                 self.state.retained.invalidate(target);
+                let range = surface_bytes(target.stride_px, target.width, target.height);
+                self.state
+                    .depth
+                    .invalidate_range(target.data_addr, range, &mut destroy);
+            }
+            // The depth surfaces at the target's extent, or the
+            // extent a depth-only pass rasterised at.
+            let (width, height) = scene
+                .target
+                .as_ref()
+                .map(|target| (target.width, target.height))
+                .or(scene.depth_extent)
+                .unwrap_or((1, 1));
+            let texels = (width as u64).saturating_mul(height as u64);
+            for (addr, range) in [
+                (scene.depth_addr, texels.saturating_mul(4)),
+                (scene.depth_load_addr, texels.saturating_mul(4)),
+                (scene.stencil_addr, texels),
+            ] {
+                if addr != 0 {
+                    self.state.retained.invalidate_range(addr, range);
+                    self.state.depth.invalidate_range(addr, range, &mut destroy);
+                }
             }
         }
     }
 
-    /// The offscreen render pass for `depth_format`, created once
-    /// per colour start. Colour clears or loads and stores, depth
-    /// and stencil clear and are discarded; the colour image is
-    /// left in colour-attachment layout for the caller's barrier
-    /// (the readback in `execute`). A loaded colour image arrives
-    /// in that layout from the seeding copy's barrier.
+    /// The offscreen render pass for `depth_format` and one
+    /// colour/depth start and depth end, created on first use.
+    /// Colour clears or loads and stores; depth-stencil clears or
+    /// loads the retained surface the load copy seeded, and
+    /// stores only when the store copy follows. Both attachments
+    /// are left in attachment layout for the caller's barriers
+    /// (the readback and the depth store copy in `execute`), and
+    /// a loaded attachment arrives in that layout from its
+    /// seeding copy's barrier.
     fn render_pass(
         &mut self,
         device: &Device,
         depth_format: vk::Format,
         load_colour: bool,
+        load_depth: bool,
+        store_depth: bool,
     ) -> Result<vk::RenderPass, VulkanError> {
-        // The clear pass is the pair's anchor: pipelines are planned
-        // against it, so it exists before a load pass joins it.
-        if load_colour
+        let variant = [
+            load_colour as usize,
+            load_depth as usize,
+            store_depth as usize,
+        ];
+        // The clear variant is the set's anchor: pipelines are
+        // planned against it, so it exists before another variant
+        // joins it.
+        if variant != [0, 0, 0]
             && self
                 .state
                 .render_passes
                 .as_ref()
                 .is_none_or(|passes| passes.depth_format != depth_format)
         {
-            self.render_pass(device, depth_format, false)?;
+            self.render_pass(device, depth_format, false, false, false)?;
         }
         if let Some(passes) = &self.state.render_passes {
             if passes.depth_format == depth_format {
-                if !load_colour {
-                    return Ok(passes.clear);
-                }
-                if let Some(load) = passes.load {
-                    return Ok(load);
+                if let Some(pass) = passes.passes[variant[0]][variant[1]][variant[2]] {
+                    return Ok(pass);
                 }
             } else {
                 // Pipelines name the old passes; they go first,
@@ -1203,15 +1853,18 @@ impl GxmSceneRenderer {
             }
         }
         let d = device.handle();
+        let load_or_clear = |load: bool| {
+            if load {
+                vk::AttachmentLoadOp::LOAD
+            } else {
+                vk::AttachmentLoadOp::CLEAR
+            }
+        };
         let attachments = [
             vk::AttachmentDescription::default()
                 .format(vk::Format::R8G8B8A8_UNORM)
                 .samples(vk::SampleCountFlags::TYPE_1)
-                .load_op(if load_colour {
-                    vk::AttachmentLoadOp::LOAD
-                } else {
-                    vk::AttachmentLoadOp::CLEAR
-                })
+                .load_op(load_or_clear(load_colour))
                 .store_op(vk::AttachmentStoreOp::STORE)
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
@@ -1224,11 +1877,23 @@ impl GxmSceneRenderer {
             vk::AttachmentDescription::default()
                 .format(depth_format)
                 .samples(vk::SampleCountFlags::TYPE_1)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .stencil_load_op(vk::AttachmentLoadOp::CLEAR)
-                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .load_op(load_or_clear(load_depth))
+                .store_op(if store_depth {
+                    vk::AttachmentStoreOp::STORE
+                } else {
+                    vk::AttachmentStoreOp::DONT_CARE
+                })
+                .stencil_load_op(load_or_clear(load_depth))
+                .stencil_store_op(if store_depth {
+                    vk::AttachmentStoreOp::STORE
+                } else {
+                    vk::AttachmentStoreOp::DONT_CARE
+                })
+                .initial_layout(if load_depth {
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                } else {
+                    vk::ImageLayout::UNDEFINED
+                })
                 .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
         ];
         let colour_refs = [vk::AttachmentReference::default()
@@ -1241,11 +1906,13 @@ impl GxmSceneRenderer {
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
             .color_attachments(&colour_refs)
             .depth_stencil_attachment(&depth_ref)];
-        // Entry: texture uploads (fragment reads), the seeding copy
-        // (transfer writes) and any earlier use of the attachments
-        // must finish before the load, clears and draws. Exit: the
-        // colour writes must be visible to whatever reads the target
-        // next, transfer or fragment.
+        // Entry: texture uploads (fragment reads), the seeding
+        // copies (transfer writes) and any earlier use of the
+        // attachments must finish before the loads, clears and
+        // draws. Exit: the colour and depth-stencil writes must
+        // be visible to whatever reads them next, the readback
+        // and store copies' transfer reads included - the depth
+        // store copy reads exactly what the fragment tests wrote.
         let dependencies = [
             vk::SubpassDependency::default()
                 .src_subpass(vk::SUBPASS_EXTERNAL)
@@ -1271,16 +1938,24 @@ impl GxmSceneRenderer {
                 .dst_access_mask(
                     vk::AccessFlags::COLOR_ATTACHMENT_READ
                         | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
                         | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
                 ),
             vk::SubpassDependency::default()
                 .src_subpass(0)
                 .dst_subpass(vk::SUBPASS_EXTERNAL)
-                .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                .src_stage_mask(
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                )
                 .dst_stage_mask(
                     vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::FRAGMENT_SHADER,
                 )
-                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .src_access_mask(
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                )
                 .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::SHADER_READ),
         ];
         let pass_info = vk::RenderPassCreateInfo::default()
@@ -1289,20 +1964,13 @@ impl GxmSceneRenderer {
             .dependencies(&dependencies);
         // SAFETY: pass_info and everything it borrows outlive the call.
         let pass = unsafe { d.create_render_pass(&pass_info, None) }?;
-        match &mut self.state.render_passes {
-            Some(passes) => {
-                debug_assert!(load_colour && passes.load.is_none());
-                passes.load = Some(pass);
-            }
-            None => {
-                self.state.render_passes = Some(RenderPasses {
-                    depth_format,
-                    clear: pass,
-                    load: None,
-                });
-                debug_assert!(!load_colour);
-            }
-        }
+        let passes = self.state.render_passes.get_or_insert(RenderPasses {
+            depth_format,
+            passes: [[[None; 2]; 2]; 2],
+        });
+        debug_assert!(passes.depth_format == depth_format);
+        debug_assert!(passes.passes[variant[0]][variant[1]][variant[2]].is_none());
+        passes.passes[variant[0]][variant[1]][variant[2]] = Some(pass);
         Ok(pass)
     }
 
@@ -1673,9 +2341,10 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
             .map(|bound| &bound.tex)
         {
             for earlier in &scenes[..index] {
-                // Depth and stencil planes are not carried between
-                // passes, so sampling one refuses rather than reading
-                // the guest bytes the GPU never wrote.
+                // Depth and stencil planes are retained for a
+                // later load, never converted for a sampler, so
+                // sampling one refuses rather than reading the
+                // guest bytes the GPU never wrote.
                 let texture_bytes = (texture.row_bytes as u64)
                     .max((texture.width as u64).saturating_mul(4))
                     .saturating_mul(texture.height.max(1) as u64);
@@ -1761,12 +2430,16 @@ fn ranges_overlap(a_addr: u32, a_bytes: u64, b_addr: u32, b_bytes: u64) -> bool 
 }
 
 /// `scene` with every texture naming an already-drawn target
-/// carrying that target's readback instead of the stale guest bytes.
-/// Sampler state - filters, address modes, gamma, declared levels -
-/// is the guest binding's own and stays.
+/// carrying that target's readback instead of the stale guest
+/// bytes. A target a later depth store superseded (`live`
+/// false) no longer stands as the surface's colour and does
+/// not substitute. Sampler state - filters, address modes,
+/// gamma, declared levels - is the guest binding's own and
+/// stays.
 fn substitute_rendered(
     scene: &RenderScene,
     rendered: &[GxmChainTarget],
+    live: &[bool],
     retained: &mut RetainedTargets,
 ) -> Result<RenderScene, IneligibleReason> {
     if rendered.is_empty() && retained.images.is_empty() {
@@ -1781,19 +2454,22 @@ fn substitute_rendered(
             .iter_mut()
             .chain(Arc::make_mut(&mut gxp.vertex_textures).iter_mut())
         {
-            // This chain's latest image of the address wins; failing
-            // that, the image an earlier frame left there answers a
-            // sample whose guest bytes nothing wrote - the display
-            // buffer a later frame samples is the measured case.
-            // Only the exact descriptor substitutes, the same rule
-            // `chain_shape` enforces within a frame: another extent,
-            // format, swizzle or pitch at the address is another
-            // surface, and drawing it as RGBA8 would invent pixels,
-            // so the chain refuses whole instead.
+            // This chain's latest live image of the address wins;
+            // failing that, the image an earlier frame left there
+            // answers a sample whose guest bytes nothing wrote -
+            // the display buffer a later frame samples is the
+            // measured case. Only the exact descriptor
+            // substitutes, the same rule `chain_shape` enforces
+            // within a frame: another extent, format, swizzle or
+            // pitch at the address is another surface, and
+            // drawing it as RGBA8 would invent pixels, so the
+            // chain refuses whole instead.
             let rgba = match rendered
                 .iter()
+                .zip(live)
                 .rev()
-                .find(|target| target.data_addr == bound.tex.data_addr)
+                .find(|(target, live)| **live && target.data_addr == bound.tex.data_addr)
+                .map(|(target, _)| target)
             {
                 Some(target) => target.rgba.clone(),
                 None if bound.tex.guest_bytes_unwritten => {
@@ -1978,7 +2654,8 @@ impl GxmSceneRenderer {
                     .rect_in(target.width, target.height)
                     .is_some_and(|(_, _, w, h)| w == 0 || h == 0)
         };
-        if !scene.draws.iter().all(&skipped) {
+        let draws_anything = !scene.draws.iter().all(&skipped);
+        if draws_anything {
             if diagnostic_knob_set() {
                 return refuse(IneligibleReason::DiagnosticKnob);
             }
@@ -1997,11 +2674,6 @@ impl GxmSceneRenderer {
             }
             if target.msaa_downscale || target.multisample != 0 {
                 return refuse(IneligibleReason::TargetMsaa);
-            }
-            if scene.zls_control & 0x2 != 0
-                || (scene.zls_control & 0x4 != 0 && scene.depth_addr != 0)
-            {
-                return refuse(IneligibleReason::DepthLoad);
             }
         }
         check_target_extent(device, target.width, target.height)
@@ -2033,9 +2705,39 @@ impl GxmSceneRenderer {
         if !colour_features.contains(colour_required) {
             return refuse(IneligibleReason::ResourceLimit);
         }
-        // Pipelines plan against the clear pass; the load pass is
-        // compatible with it and created at execution.
-        let render_pass = self.render_pass(device, depth_format, false)?;
+        // The depth hand-off this scene asks for. `depth_intent`
+        // carries the wgpu gates: an empty scene produces no
+        // pass and neither loads nor stores, while a scene whose
+        // draws all skip still loads and stores as named even
+        // though its colour is exactly its clear - `chain_shape`
+        // refuses both shapes in a chain, so only `draw_scene`
+        // reaches either. A store, or a load a retained surface
+        // can serve, copies through the depth format, so a
+        // device that cannot transfer that format refuses whole
+        // rather than dropping the surface; a load with nothing
+        // retained needs no copy and starts cleared.
+        let intent = depth_intent(
+            scene,
+            target.width,
+            target.height,
+            depth_format,
+            crate::gpu_state::zls_on(),
+        );
+        let depth_load = intent.load.and_then(|key| {
+            depth_load(&self.state.pending_depth, &self.state.depth, &key)
+                .map(|image| (key, image.image))
+        });
+        if (intent.store.is_some() || depth_load.is_some())
+            && !device.format_features(depth_format).contains(
+                vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST,
+            )
+        {
+            return refuse(IneligibleReason::DepthLoad);
+        }
+        // Pipelines plan against the clear pass; the other
+        // variants are compatible with it and created at
+        // execution.
+        let render_pass = self.render_pass(device, depth_format, false, false, false)?;
         let uniform_align = (limits.min_uniform_buffer_offset_alignment as usize).max(16);
 
         let mut planned = PlannedScene {
@@ -2043,6 +2745,11 @@ impl GxmSceneRenderer {
             height: target.height,
             depth_format,
             start,
+            depth_load,
+            depth_store: intent.store,
+            colour_addr: target.data_addr,
+            colour_range: surface_bytes(target.stride_px, target.width, target.height),
+            writes_colour: !scene.draws.is_empty(),
             depth_clear: if scene.depth_clear.is_nan() {
                 1.0
             } else {
@@ -2602,6 +3309,24 @@ impl GxmSceneRenderer {
     }
 }
 
+/// The retained image a scene's depth store copies into, owned
+/// until execution stages it in the pending store. Declared
+/// before `SceneResources` in `execute`, so on an error path the
+/// resources drop first - idling the device when a submission
+/// may still name this image - and only then is it destroyed.
+struct StagedDepthImage {
+    device: ash::Device,
+    image: Option<DepthImage>,
+}
+
+impl Drop for StagedDepthImage {
+    fn drop(&mut self) {
+        if let Some(image) = &self.image {
+            image.destroy(&self.device);
+        }
+    }
+}
+
 /// Everything one scene execution creates, destroyed in reverse order
 /// on drop after an idle if a submission may still be running.
 struct SceneResources {
@@ -2718,8 +3443,18 @@ impl GxmSceneRenderer {
     /// Create the scene's resources, record uploads and draws, submit,
     /// wait, and read the target back.
     fn execute(&mut self, device: &Device, planned: &PlannedScene) -> Result<Vec<u8>, VulkanError> {
-        let render_pass = self.render_pass(device, planned.depth_format, planned.start.loads())?;
+        let render_pass = self.render_pass(
+            device,
+            planned.depth_format,
+            planned.start.loads(),
+            planned.depth_load.is_some(),
+            planned.depth_store.is_some(),
+        )?;
         let d = device.handle().clone();
+        let mut staged = StagedDepthImage {
+            device: d.clone(),
+            image: None,
+        };
         let mut res = SceneResources::new(&d);
         (res.colour_image, res.colour_memory, res.colour_view) = create_image(
             device,
@@ -2741,9 +3476,39 @@ impl GxmSceneRenderer {
             planned.width,
             planned.height,
             planned.depth_format,
-            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | if planned.depth_load.is_some() {
+                    vk::ImageUsageFlags::TRANSFER_DST
+                } else {
+                    vk::ImageUsageFlags::empty()
+                }
+                | if planned.depth_store.is_some() {
+                    vk::ImageUsageFlags::TRANSFER_SRC
+                } else {
+                    vk::ImageUsageFlags::empty()
+                },
             depth_aspect(planned.depth_format),
         )?;
+        // The image this scene's depth-stencil is retained in.
+        // The creation helper binds a view copies never use, so
+        // it goes at once; the attachment usage stays because a
+        // view may not be created over a transfer-only image.
+        if planned.depth_store.is_some() {
+            let (image, memory, view) = create_image(
+                device,
+                planned.width,
+                planned.height,
+                planned.depth_format,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST,
+                depth_aspect(planned.depth_format),
+            )?;
+            // SAFETY: the view was just created and nothing names
+            // it; the image outlives it in the guard.
+            unsafe { d.destroy_image_view(view, None) };
+            staged.image = Some(DepthImage { image, memory });
+        }
         let views = [res.colour_view, res.depth_view];
         let framebuffer_info = vk::FramebufferCreateInfo::default()
             .render_pass(render_pass)
@@ -2932,7 +3697,17 @@ impl GxmSceneRenderer {
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         // SAFETY: the command buffer was just allocated.
         unsafe { d.begin_command_buffer(command, &begin_info) }?;
-        self.record(device, planned, &res, render_pass, command, &draw_sets, seed_offset);
+        let store_image = staged.image.as_ref().map(|image| image.image);
+        self.record(
+            device,
+            planned,
+            &res,
+            render_pass,
+            command,
+            &draw_sets,
+            seed_offset,
+            store_image,
+        );
         // SAFETY: recording continues on the live command buffer.
         unsafe { d.end_command_buffer(command) }?;
 
@@ -2950,6 +3725,42 @@ impl GxmSceneRenderer {
             // SAFETY: the fence was just submitted on this device.
             unsafe { d.wait_for_fences(&[res.fence], true, u64::MAX) }?;
             res.submitted = false;
+        }
+        // The fence proves both depth copies finished: the store
+        // stages for the rest of the chain, retiring the older
+        // depth and colour surfaces it supersedes (destroyed now
+        // that nothing submitted names them), the load marks its
+        // surface used, and the colour write retires the depth
+        // surfaces it overwrote, sparing this pass's own staged
+        // store. A later refusal still discards the staged store
+        // uncommitted and invalidates the named surfaces whole.
+        let destroy_device = d.clone();
+        let mut destroy = |old: DepthImage| old.destroy(&destroy_device);
+        if let (Some(key), Some(image)) = (planned.depth_store, staged.image.take()) {
+            stage_depth(
+                &mut self.state.pending_depth,
+                &mut self.state.depth,
+                &mut self.state.retained,
+                key,
+                image,
+                depth_bytes(planned.width, planned.height),
+                &mut destroy,
+            );
+        }
+        if let Some((key, _)) = planned.depth_load {
+            self.state.pending_depth.touch(&key);
+            self.state.depth.touch(&key);
+        }
+        if planned.writes_colour {
+            colour_written(
+                &mut self.state.pending_depth,
+                &mut self.state.depth,
+                &mut self.state.retained,
+                planned.colour_addr,
+                planned.colour_range,
+                planned.depth_store,
+                &mut destroy,
+            );
         }
         // SAFETY: readback memory is host-visible and coherent, and the
         // fence proves the copy finished.
@@ -2977,12 +3788,44 @@ impl GxmSceneRenderer {
         command: vk::CommandBuffer,
         draw_sets: &[[vk::DescriptorSet; 4]],
         seed_offset: u64,
+        store_image: Option<vk::Image>,
     ) {
         let d = device.handle();
         // SAFETY: recording on the live command buffer; every resource
         // named outlives the submission through `res`, the pipeline
-        // cache and the sampler cache.
+        // cache, the sampler cache and the depth stores - the load
+        // source rests in transfer-source layout, its last write
+        // made visible by the store barrier and the fence every
+        // scene waits, and the store image is held by the caller's
+        // guard until it stages.
         unsafe {
+            // One depth-stencil layout transition, both aspects.
+            let depth_barrier =
+                |src_stage, dst_stage, src_access, dst_access, old_layout, new_layout, image| {
+                    d.cmd_pipeline_barrier(
+                        command,
+                        src_stage,
+                        dst_stage,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[vk::ImageMemoryBarrier::default()
+                            .src_access_mask(src_access)
+                            .dst_access_mask(dst_access)
+                            .old_layout(old_layout)
+                            .new_layout(new_layout)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .image(image)
+                            .subresource_range(vk::ImageSubresourceRange {
+                                aspect_mask: depth_aspect(planned.depth_format),
+                                base_mip_level: 0,
+                                level_count: 1,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })],
+                    );
+                };
             // Texture uploads: host staging to transfer, copy every
             // level, then make them shader-readable.
             for (texture, (image, _, _)) in planned.textures.iter().zip(&res.textures) {
@@ -3058,7 +3901,7 @@ impl GxmSceneRenderer {
 
             // Composition seed: the target's earlier image, copied
             // in whole before the load pass reads it as its colour
-            // attachment. Depth and stencil still clear in the pass.
+            // attachment.
             if planned.start.loads() {
                 let range = vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -3122,6 +3965,54 @@ impl GxmSceneRenderer {
                         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .image(res.colour_image)
                         .subresource_range(range)],
+                );
+            }
+
+            // Depth load: the retained surface copied into the
+            // attachment whole, then handed to the pass in
+            // attachment layout for its LOAD operations. The
+            // retained image itself stays in transfer-source
+            // layout for the next load.
+            if let Some((_, source)) = planned.depth_load {
+                // The retained image rests in transfer-source
+                // layout; this states the store copy's write
+                // against the load copy's read across submissions.
+                depth_barrier(
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    source,
+                );
+                depth_barrier(
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    res.depth_image,
+                );
+                d.cmd_copy_image(
+                    command,
+                    source,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    res.depth_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &depth_copy_regions(planned.depth_format, planned.width, planned.height),
+                );
+                depth_barrier(
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    res.depth_image,
                 );
             }
 
@@ -3230,6 +4121,52 @@ impl GxmSceneRenderer {
                         depth: 1,
                     })],
             );
+
+            // Depth store: the attachment copied whole into the
+            // retained image, which then rests in transfer-source
+            // layout for a later load. The first barrier carries
+            // the fragment tests' writes to the transfer read;
+            // the pass's exit dependency states the same edge for
+            // the attachment as a whole.
+            if let Some(retained) = store_image {
+                depth_barrier(
+                    vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    res.depth_image,
+                );
+                depth_barrier(
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    retained,
+                );
+                d.cmd_copy_image(
+                    command,
+                    res.depth_image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    retained,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &depth_copy_regions(planned.depth_format, planned.width, planned.height),
+                );
+                depth_barrier(
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    retained,
+                );
+            }
         }
     }
 }
@@ -3342,6 +4279,376 @@ mod tests {
             retained.start(key, [0.0; 4], false),
             ColourStart::Clear(_)
         ));
+    }
+
+    #[test]
+    fn depth_intent_mirrors_the_wgpu_hand_off() {
+        let format = vk::Format::D32_SFLOAT_S8_UINT;
+        let mut scene = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        scene.depth_addr = 0x8000;
+        // Neither bit: depth clears and nothing is kept.
+        assert_eq!(
+            depth_intent(&scene, 8, 4, format, true),
+            DepthIntent {
+                load: None,
+                store: None
+            }
+        );
+        // Load and store name the scene's own surface.
+        scene.zls_control = 0x2 | 0x4;
+        let key = depth_key(0x8000, 8, 4, format);
+        assert_eq!(
+            depth_intent(&scene, 8, 4, format, true),
+            DepthIntent {
+                load: Some(key),
+                store: Some(key)
+            }
+        );
+        // A split load surface loads from its own address and
+        // still stores to the scene's.
+        scene.depth_load_addr = 0x9000;
+        assert_eq!(
+            depth_intent(&scene, 8, 4, format, true),
+            DepthIntent {
+                load: Some(depth_key(0x9000, 8, 4, format)),
+                store: Some(key),
+            }
+        );
+        // No depth surface named: both bits are no-ops, the load
+        // address included, exactly as the wgpu gates spell it.
+        scene.depth_addr = 0;
+        assert_eq!(
+            depth_intent(&scene, 8, 4, format, true),
+            DepthIntent {
+                load: None,
+                store: None
+            }
+        );
+        // The A/B knob off is the wgpu arm back: clear, keep
+        // nothing.
+        scene.depth_addr = 0x8000;
+        assert_eq!(
+            depth_intent(&scene, 8, 4, format, false),
+            DepthIntent {
+                load: None,
+                store: None
+            }
+        );
+        // An empty scene produces no pass on the wgpu chain, so
+        // neither bit acts; a scene whose draws all skip still
+        // begins and ends its pass there and loads and stores
+        // as named. `chain_shape` refuses both in a chain, so
+        // this distinction is `draw_scene`'s contract alone.
+        let mut empty = scene.clone();
+        empty.draws.clear();
+        empty.depth_addr = 0x8000;
+        empty.depth_load_addr = 0;
+        empty.zls_control = 0x2 | 0x4;
+        assert_eq!(
+            depth_intent(&empty, 8, 4, format, true),
+            DepthIntent {
+                load: None,
+                store: None
+            }
+        );
+        assert_eq!(depth_store_range(&empty, true), None);
+        let mut skipped = scene.clone();
+        skipped.draws[0].gxp.as_mut().expect("gxp").index_count = 0;
+        skipped.depth_addr = 0x8000;
+        skipped.depth_load_addr = 0;
+        skipped.zls_control = 0x2 | 0x4;
+        assert!(!scene_draws_anything(&skipped, 8, 4));
+        assert_eq!(
+            depth_intent(&skipped, 8, 4, format, true),
+            DepthIntent {
+                load: Some(key),
+                store: Some(key)
+            }
+        );
+        assert_eq!(depth_store_range(&skipped, true), Some((0x8000, 8 * 4 * 4)));
+        // Extent and format are part of the identity: another
+        // extent or format at the address is another surface.
+        assert_ne!(depth_key(0x8000, 8, 8, format), key);
+        assert_ne!(depth_key(0x8000, 8, 4, vk::Format::D24_UNORM_S8_UINT), key);
+        assert_eq!(depth_bytes(8, 4), 8 * 4 * 8);
+    }
+
+    #[test]
+    fn retained_depth_store_bookkeeping_is_exact() {
+        let format = vk::Format::D32_SFLOAT_S8_UINT;
+        let key = depth_key(0x1000, 8, 4, format);
+        let mut destroyed: Vec<u32> = Vec::new();
+        let mut pending: DepthStore<u32> = DepthStore::new();
+        // Staging replaces the same surface, destroying the image
+        // it supersedes, without double-counting bytes.
+        pending.stage(key, 1, 256, &mut |p| destroyed.push(p));
+        pending.stage(key, 2, 256, &mut |p| destroyed.push(p));
+        assert_eq!(destroyed, [1]);
+        assert_eq!(pending.bytes, 256);
+        assert_eq!(pending.peek(&key), Some(&2));
+        // Staging an overlapping surface invalidates the older
+        // one; an adjacent surface is untouched.
+        let overlap = depth_key(0x1040, 8, 4, format);
+        pending.stage(overlap, 3, 256, &mut |p| destroyed.push(p));
+        assert_eq!(destroyed, [1, 2]);
+        assert_eq!(pending.peek(&key), None);
+        let adjacent = depth_key(0x10c0, 8, 4, format);
+        pending.stage(adjacent, 4, 256, &mut |p| destroyed.push(p));
+        assert_eq!(pending.peek(&overlap), Some(&3));
+        assert_eq!(pending.bytes, 512);
+        // Discarding pending destroys everything staged and
+        // leaves nothing to commit.
+        pending.discard(&mut |p| destroyed.push(p));
+        destroyed.sort_unstable();
+        assert_eq!(destroyed, [1, 2, 3, 4]);
+        assert_eq!(pending.bytes, 0);
+        assert!(pending.entries.is_empty());
+
+        // Commit moves staged surfaces into the retained store.
+        let mut retained: DepthStore<u32> = DepthStore::new();
+        pending.stage(key, 5, 256, &mut |p| destroyed.push(p));
+        for (staged_key, entry) in pending.drain() {
+            retained.record(staged_key, entry.payload, entry.bytes, &mut |p| {
+                destroyed.push(p)
+            });
+        }
+        assert_eq!(retained.peek(&key), Some(&5));
+        assert_eq!(pending.bytes, 0);
+        // Invalidating a named range drops what overlaps it and
+        // keeps the adjacent surface.
+        retained.record(adjacent, 6, 256, &mut |p| destroyed.push(p));
+        retained.invalidate_range(0x1000, 128, &mut |p| destroyed.push(p));
+        assert_eq!(retained.peek(&key), None);
+        assert_eq!(retained.peek(&adjacent), Some(&6));
+        assert_eq!(destroyed.last(), Some(&5));
+        // An untouched surface ages out past the reclaim horizon.
+        for _ in 0..=RETAINED_TTL_FRAMES {
+            retained.begin_frame(&mut |p| destroyed.push(p));
+        }
+        assert_eq!(retained.peek(&adjacent), None);
+        assert_eq!(retained.bytes, 0);
+        // Past the cap the store clears wholesale at record time,
+        // and a surface larger than the cap is never kept.
+        retained.record(key, 7, DEPTH_RETAINED_CAP, &mut |p| destroyed.push(p));
+        retained.record(adjacent, 8, 256, &mut |p| destroyed.push(p));
+        assert_eq!(retained.peek(&key), None);
+        assert_eq!(retained.peek(&adjacent), Some(&8));
+        assert_eq!(retained.bytes, 256);
+        retained.record(key, 9, DEPTH_RETAINED_CAP + 8, &mut |p| destroyed.push(p));
+        assert_eq!(retained.peek(&key), None);
+        assert_eq!(destroyed.last(), Some(&9));
+        // The oversize record still invalidated what it
+        // overwrote: the adjacent surface stands, the same-key
+        // surface does not resurrect.
+        retained.record(adjacent, 10, 256, &mut |p| destroyed.push(p));
+        retained.record(adjacent, 11, DEPTH_RETAINED_CAP + 8, &mut |p| {
+            destroyed.push(p)
+        });
+        assert_eq!(retained.peek(&adjacent), None);
+        assert!(destroyed.contains(&10) && destroyed.contains(&11));
+        // A commit drains in staging order, a restaged surface
+        // taking its latest pass's place, never hash order.
+        let mut pending: DepthStore<u32> = DepthStore::new();
+        for (addr, payload) in [(0x2000, 20), (0x3000, 30), (0x4000, 40), (0x2000, 21)] {
+            pending.stage(
+                depth_key(addr, 8, 4, format),
+                payload,
+                256,
+                &mut |p| destroyed.push(p),
+            );
+        }
+        let drained: Vec<u32> = pending
+            .drain()
+            .into_iter()
+            .map(|(_, entry)| entry.payload)
+            .collect();
+        assert_eq!(drained, [30, 40, 21]);
+    }
+
+    #[test]
+    fn cross_surface_invalidation_is_exact() {
+        let format = vk::Format::D32_SFLOAT_S8_UINT;
+        let key_a = depth_key(0x1000, 8, 4, format);
+        let key_b = depth_key(0x1040, 8, 4, format);
+        let mut destroyed: Vec<u32> = Vec::new();
+        let mut pending: DepthStore<u32> = DepthStore::new();
+        let mut committed: DepthStore<u32> = DepthStore::new();
+        let mut retained = RetainedTargets::new();
+        // A staged store overlapping a committed surface retires
+        // it at stage time: a later load of the committed key in
+        // the same chain starts cleared, never resurrecting the
+        // shadow the store overwrote.
+        committed.record(key_a, 10, 256, &mut |p| destroyed.push(p));
+        stage_depth(
+            &mut pending,
+            &mut committed,
+            &mut retained,
+            key_b,
+            11,
+            256,
+            &mut |p| destroyed.push(p),
+        );
+        assert_eq!(depth_load(&pending, &committed, &key_a), None);
+        assert_eq!(depth_load(&pending, &committed, &key_b), Some(&11));
+        assert_eq!(destroyed, [10]);
+        // Staging the committed key itself shadows it without
+        // destroying it, and a later overlapping store then
+        // retires both: the committed surface does not resurrect
+        // behind the staged one it was shadowed by.
+        pending.discard(&mut |p| destroyed.push(p));
+        committed.record(key_a, 12, 256, &mut |p| destroyed.push(p));
+        stage_depth(
+            &mut pending,
+            &mut committed,
+            &mut retained,
+            key_a,
+            13,
+            256,
+            &mut |p| destroyed.push(p),
+        );
+        assert_eq!(depth_load(&pending, &committed, &key_a), Some(&13));
+        assert_eq!(committed.peek(&key_a), Some(&12));
+        stage_depth(
+            &mut pending,
+            &mut committed,
+            &mut retained,
+            key_b,
+            14,
+            256,
+            &mut |p| destroyed.push(p),
+        );
+        assert_eq!(depth_load(&pending, &committed, &key_a), None);
+        assert_eq!(depth_load(&pending, &committed, &key_b), Some(&14));
+        assert!(destroyed.contains(&12) && destroyed.contains(&13));
+        pending.discard(&mut |p| destroyed.push(p));
+
+        // A depth store retires retained colour it overlaps at
+        // stage time and leaves an adjacent image standing.
+        let colour = (0x2000, 8, 4, 8, 0, false, 0, false);
+        let adjacent_colour = (0x20c0, 8, 4, 8, 0, false, 0, false);
+        retained.record(colour, &[255, 0, 0, 255].repeat(32));
+        retained.record(adjacent_colour, &[0, 255, 0, 255].repeat(32));
+        stage_depth(
+            &mut pending,
+            &mut committed,
+            &mut retained,
+            depth_key(0x2040, 8, 4, format),
+            15,
+            256,
+            &mut |p| destroyed.push(p),
+        );
+        assert!(matches!(
+            retained.start(colour, [0.0; 4], false),
+            ColourStart::Clear(_)
+        ));
+        assert!(matches!(
+            retained.start(adjacent_colour, [0.0; 4], false),
+            ColourStart::Load(_)
+        ));
+        // Colour recorded at commit from a pass the store
+        // followed is retired by the depth commit behind it,
+        // while the adjacent image and the depth both stand.
+        retained.record(colour, &[255, 0, 0, 255].repeat(32));
+        commit_depth(
+            &mut pending,
+            &mut committed,
+            &mut retained,
+            &mut |p| destroyed.push(p),
+        );
+        assert!(matches!(
+            retained.start(colour, [0.0; 4], false),
+            ColourStart::Clear(_)
+        ));
+        assert!(matches!(
+            retained.start(adjacent_colour, [0.0; 4], false),
+            ColourStart::Load(_)
+        ));
+        assert_eq!(
+            committed.peek(&depth_key(0x2040, 8, 4, format)),
+            Some(&15)
+        );
+
+        // A colour write retires pending and committed depth
+        // and retained colour it overlaps, sparing only the
+        // same pass's staged store.
+        retained.record(
+            (0x3000, 8, 4, 8, 0, false, 0, false),
+            &[255, 0, 0, 255].repeat(32),
+        );
+        retained.record(
+            (0x3080, 8, 4, 8, 0, false, 0, false),
+            &[0, 255, 0, 255].repeat(32),
+        );
+        let key_c = depth_key(0x3000, 2, 4, format);
+        let key_d = depth_key(0x3040, 8, 4, format);
+        committed.record(key_c, 16, 256, &mut |p| destroyed.push(p));
+        pending.stage(key_d, 17, 256, &mut |p| destroyed.push(p));
+        colour_written(
+            &mut pending,
+            &mut committed,
+            &mut retained,
+            0x3000,
+            128,
+            Some(key_d),
+            &mut |p| destroyed.push(p),
+        );
+        assert_eq!(depth_load(&pending, &committed, &key_c), None);
+        assert_eq!(depth_load(&pending, &committed, &key_d), Some(&17));
+        assert!(matches!(
+            retained.start((0x3000, 8, 4, 8, 0, false, 0, false), [0.0; 4], false),
+            ColourStart::Clear(_)
+        ));
+        assert!(matches!(
+            retained.start((0x3080, 8, 4, 8, 0, false, 0, false), [0.0; 4], false),
+            ColourStart::Load(_)
+        ));
+        colour_written(
+            &mut pending,
+            &mut committed,
+            &mut retained,
+            0x3000,
+            128,
+            None,
+            &mut |p| destroyed.push(p),
+        );
+        assert_eq!(depth_load(&pending, &committed, &key_d), None);
+
+        // Recording colour at commit retires committed depth it
+        // overlaps and leaves an adjacent surface standing; a
+        // pending store staged after the colour pass is the
+        // later write and survives the record.
+        committed.record(key_c, 18, 256, &mut |p| destroyed.push(p));
+        let adjacent_depth = depth_key(0x3080, 8, 4, format);
+        committed.record(adjacent_depth, 19, 256, &mut |p| destroyed.push(p));
+        stage_depth(
+            &mut pending,
+            &mut committed,
+            &mut retained,
+            depth_key(0x4000, 8, 4, format),
+            20,
+            256,
+            &mut |p| destroyed.push(p),
+        );
+        record_colour(
+            &mut retained,
+            &mut committed,
+            (0x3000, 8, 4, 8, 0, false, 0, false),
+            &[255, 0, 0, 255].repeat(32),
+            &mut |p| destroyed.push(p),
+        );
+        assert_eq!(committed.peek(&key_c), None);
+        assert_eq!(committed.peek(&adjacent_depth), Some(&19));
+        assert_eq!(
+            depth_load(&pending, &committed, &depth_key(0x4000, 8, 4, format)),
+            Some(&20)
+        );
+        // A depth store marks the chain colour images it
+        // overlaps superseded, its own pass's included, and
+        // leaves an adjacent image live.
+        let ranges = [(0x5000, 128), (0x50c0, 128), (0x5040, 128)];
+        let mut live = [true, true, true];
+        mark_superseded(&ranges, &mut live, 0x5040, 128);
+        assert_eq!(live, [false, true, false]);
     }
 
     #[test]
@@ -3463,7 +4770,7 @@ mod tests {
             rgba: [255, 0, 0, 255].repeat(32),
         }];
         let substituted =
-            substitute_rendered(&chain[1], &rendered, &mut RetainedTargets::new())
+            substitute_rendered(&chain[1], &rendered, &[true], &mut RetainedTargets::new())
                 .expect("exact");
         let tex = &substituted.draws[0]
             .gxp
@@ -3484,7 +4791,7 @@ mod tests {
             },
         ];
         let substituted =
-            substitute_rendered(&chain[1], &composed, &mut RetainedTargets::new())
+            substitute_rendered(&chain[1], &composed, &[true, true], &mut RetainedTargets::new())
                 .expect("exact");
         let tex = &substituted.draws[0]
             .gxp
@@ -3493,12 +4800,30 @@ mod tests {
             .textures[0]
             .tex;
         assert_eq!(&tex.rgba[..4], &[0, 255, 0, 255]);
+        // A target a later depth store superseded no longer
+        // substitutes: the sample keeps its guest bytes rather
+        // than the image the depth write replaced.
+        let substituted = substitute_rendered(
+            &chain[1],
+            &rendered,
+            &[false],
+            &mut RetainedTargets::new(),
+        )
+        .expect("exact");
+        let tex = &substituted.draws[0]
+            .gxp
+            .as_ref()
+            .expect("gxp")
+            .textures[0]
+            .tex;
+        assert!(tex.rgba.iter().all(|byte| *byte == 0));
+        assert!(tex.guest_bytes_unwritten);
         // Across frames, a sample of a target an earlier frame
         // rendered substitutes its retained image when the guest
         // bytes were never written; written guest bytes stand.
         let mut retained = RetainedTargets::new();
         retained.record((0x1000, 8, 4, 8, 0, false, 0, false), &[0, 0, 255, 255].repeat(32));
-        let substituted = substitute_rendered(&chain[1], &[], &mut retained).expect("exact");
+        let substituted = substitute_rendered(&chain[1], &[], &[], &mut retained).expect("exact");
         let tex = &substituted.draws[0]
             .gxp
             .as_ref()
@@ -3508,7 +4833,7 @@ mod tests {
         assert_eq!(&tex.rgba[..4], &[0, 0, 255, 255]);
         assert!(!tex.guest_bytes_unwritten);
         let written = composite(8, 4, false);
-        let substituted = substitute_rendered(&written, &[], &mut retained).expect("exact");
+        let substituted = substitute_rendered(&written, &[], &[], &mut retained).expect("exact");
         assert!(
             substituted.draws[0]
                 .gxp
@@ -3974,6 +5299,15 @@ mod tests {
         }
     }
 
+    fn chain_drawn(outcome: GxmChainOutcome) -> Vec<GxmChainTarget> {
+        match outcome {
+            GxmChainOutcome::Drawn(targets) => targets,
+            GxmChainOutcome::Ineligible(reason) => {
+                panic!("chain refused: {}", reason.as_str())
+            }
+        }
+    }
+
     fn texel(pixels: &[u8], x: usize, y: usize) -> [u8; 4] {
         let at = (y * 8 + x) * 4;
         pixels[at..at + 4].try_into().expect("texel")
@@ -4369,14 +5703,16 @@ mod tests {
                 .expect("msaa scene"),
             GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa)
         );
+        // A FORCE_LOAD naming no depth surface loads nothing and
+        // starts cleared, as on the wgpu chain; it is not refused.
         let mut depth_load = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
         depth_load.zls_control = 0x2;
-        assert_eq!(
+        let pixels = drawn(
             renderer
                 .draw_scene(&device, &depth_load, clear)
                 .expect("depth load scene"),
-            GxmSceneOutcome::Ineligible(IneligibleReason::DepthLoad)
         );
+        assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
         let mut without_gxp = draw([1.0, 0.0, 0.0, 1.0]);
         without_gxp.gxp = None;
         assert_eq!(
@@ -4563,5 +5899,481 @@ mod tests {
                 .expect("red scene after refusals"),
         );
         assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
+
+        // Depth-stencil retention, on a fresh renderer so no
+        // earlier retained surface answers. A near red pass
+        // FORCE_STOREs its depth; a far green pass into another
+        // target FORCE_LOADs it under a strict LESS test, so the
+        // green is occluded whole and the blue clear stands -
+        // where a cleared depth would let it paint.
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let blue = [0.0, 0.0, 1.0, 1.0];
+        let mut store_scene = scene(vec![far([1.0, 0.0, 0.0, 1.0], -1.0)]);
+        store_scene.depth_addr = 0x8000;
+        store_scene.zls_control = 0x4;
+        let load_scene = |target: u32, depth: u32| {
+            let mut green = far([0.0, 1.0, 0.0, 1.0], 1.0);
+            green.gxp.as_mut().expect("gxp").depth_func = 1 << 22;
+            let mut load = scene(vec![green]);
+            load.target.as_mut().expect("target").data_addr = target;
+            load.depth_addr = depth;
+            load.zls_control = 0x2;
+            load
+        };
+        // Within one chain the staged store is already visible
+        // to the load pass behind it.
+        match renderer
+            .draw_chain(
+                &device,
+                &[store_scene.clone(), load_scene(0x3000, 0x8000)],
+                blue,
+            )
+            .expect("depth hand-off chain")
+        {
+            GxmChainOutcome::Drawn(targets) => {
+                assert!(
+                    targets[0]
+                        .rgba
+                        .chunks_exact(4)
+                        .all(|t| t == [255, 0, 0, 255])
+                );
+                assert!(
+                    targets[1]
+                        .rgba
+                        .chunks_exact(4)
+                        .all(|t| t == [0, 0, 255, 255]),
+                    "far pass occluded by the depth stored earlier in the chain"
+                );
+            }
+            GxmChainOutcome::Ineligible(IneligibleReason::DepthLoad) => {
+                eprintln!("depth format cannot transfer on this host - skipping");
+                return;
+            }
+            GxmChainOutcome::Ineligible(reason) => {
+                panic!("depth hand-off chain refused: {}", reason.as_str())
+            }
+        }
+        // Across frames the committed store still occludes.
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &[load_scene(0x3000, 0x8000)], blue)
+                .expect("depth load next frame"),
+        );
+        assert!(
+            targets[0]
+                .rgba
+                .chunks_exact(4)
+                .all(|t| t == [0, 0, 255, 255]),
+            "far pass occluded by the depth retained across frames"
+        );
+        // A load with nothing retained starts cleared and paints.
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &[load_scene(0x3000, 0x9000)], blue)
+                .expect("depth load with nothing saved"),
+        );
+        assert!(
+            targets[0]
+                .rgba
+                .chunks_exact(4)
+                .all(|t| t == [0, 255, 0, 255])
+        );
+        // A single scene commits its own store for the next.
+        let mut single_store = store_scene.clone();
+        single_store.depth_addr = 0x9000;
+        drawn(
+            renderer
+                .draw_scene(&device, &single_store, clear)
+                .expect("single store scene"),
+        );
+        let pixels = drawn(
+            renderer
+                .draw_scene(&device, &load_scene(0x3000, 0x9000), blue)
+                .expect("single load scene"),
+        );
+        assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 255, 255]));
+        // A split load surface loads from the stored address and
+        // stores to its own, which the next load then reads.
+        let mut split = load_scene(0x5000, 0xa000);
+        split.depth_load_addr = 0x8000;
+        split.zls_control = 0x2 | 0x4;
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &[split], blue)
+                .expect("split depth load"),
+        );
+        assert!(
+            targets[0]
+                .rgba
+                .chunks_exact(4)
+                .all(|t| t == [0, 0, 255, 255]),
+            "split load occluded by the depth at its load address"
+        );
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &[load_scene(0x5000, 0xa000)], blue)
+                .expect("load of the split store"),
+        );
+        assert!(
+            targets[0]
+                .rgba
+                .chunks_exact(4)
+                .all(|t| t == [0, 0, 255, 255])
+        );
+        // A refused chain naming the depth surface invalidates
+        // the retained depth: the next load starts cleared.
+        let mut gamma = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        gamma.target.as_mut().expect("target").data_addr = 0x3000;
+        gamma.target.as_mut().expect("target").gamma = true;
+        gamma.depth_addr = 0x8000;
+        assert_eq!(
+            renderer
+                .draw_chain(&device, &[gamma], blue)
+                .expect("refused chain"),
+            GxmChainOutcome::Ineligible(IneligibleReason::TargetGamma)
+        );
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &[load_scene(0x3000, 0x8000)], blue)
+                .expect("depth load after invalidation"),
+        );
+        assert!(
+            targets[0]
+                .rgba
+                .chunks_exact(4)
+                .all(|t| t == [0, 255, 0, 255]),
+            "invalidated depth no longer occludes"
+        );
+        // A store staged in a chain that later refuses is
+        // discarded, never committed.
+        let mut staged_store = store_scene.clone();
+        staged_store.depth_addr = 0xc000;
+        let mut gamma = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        gamma.target.as_mut().expect("target").data_addr = 0x3000;
+        gamma.target.as_mut().expect("target").gamma = true;
+        assert_eq!(
+            renderer
+                .draw_chain(&device, &[staged_store, gamma], blue)
+                .expect("chain refusing after a store"),
+            GxmChainOutcome::Ineligible(IneligibleReason::TargetGamma)
+        );
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &[load_scene(0x6000, 0xc000)], blue)
+                .expect("load after discarded store"),
+        );
+        assert!(
+            targets[0]
+                .rgba
+                .chunks_exact(4)
+                .all(|t| t == [0, 255, 0, 255]),
+            "discarded pending store does not occlude"
+        );
+
+        // An overlapping staged store retires the committed
+        // surface it overwrote: the load behind it in the same
+        // chain starts cleared and paints, never resurrecting
+        // the near depth committed under the overlapped key.
+        let mut near_store = store_scene.clone();
+        near_store.target.as_mut().expect("target").data_addr = 0x18000;
+        near_store.depth_addr = 0x10000;
+        chain_drawn(
+            renderer
+                .draw_chain(&device, &[near_store], blue)
+                .expect("near depth store"),
+        );
+        let mut overlap_store = store_scene.clone();
+        overlap_store.target.as_mut().expect("target").data_addr = 0x18800;
+        overlap_store.depth_addr = 0x10040;
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(
+                    &device,
+                    &[overlap_store, load_scene(0x19000, 0x10000)],
+                    blue,
+                )
+                .expect("overlapping store then load"),
+        );
+        assert!(
+            targets[1]
+                .rgba
+                .chunks_exact(4)
+                .all(|t| t == [0, 255, 0, 255]),
+            "load behind an overlapping store starts cleared"
+        );
+        // A colour pass over a retained depth surface retires
+        // it within the chain and across frames: the load
+        // behind it, and the next frame's, both paint.
+        let mut near_store = store_scene.clone();
+        near_store.target.as_mut().expect("target").data_addr = 0x19800;
+        near_store.depth_addr = 0x11000;
+        chain_drawn(
+            renderer
+                .draw_chain(&device, &[near_store], blue)
+                .expect("near depth store"),
+        );
+        let mut colour_over = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        colour_over.target.as_mut().expect("target").data_addr = 0x11000;
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(
+                    &device,
+                    &[colour_over, load_scene(0x1a000, 0x11000)],
+                    blue,
+                )
+                .expect("colour over depth then load"),
+        );
+        assert!(
+            targets[1]
+                .rgba
+                .chunks_exact(4)
+                .all(|t| t == [0, 255, 0, 255]),
+            "load behind a colour write over its surface starts cleared"
+        );
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &[load_scene(0x1a000, 0x11000)], blue)
+                .expect("depth load after colour commit"),
+        );
+        assert!(
+            targets[0]
+                .rgba
+                .chunks_exact(4)
+                .all(|t| t == [0, 255, 0, 255]),
+            "colour commit retired the depth it overwrote"
+        );
+        // A depth store over a colour target supersedes its
+        // image: the composition behind it clears instead of
+        // loading the red pass, and the next frame's first pass
+        // clears too, the depth commit having retired the
+        // colour recorded at the same commit.
+        let mut red_target = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        red_target.target.as_mut().expect("target").data_addr = 0x13000;
+        let mut depth_over = store_scene.clone();
+        depth_over.target.as_mut().expect("target").data_addr = 0x14000;
+        depth_over.depth_addr = 0x13000;
+        let strip = |rect: [u32; 4]| {
+            let mut strip = draw([0.0, 1.0, 0.0, 1.0]);
+            strip.region_clip = RegionClip {
+                mode: RegionClip::INSIDE,
+                rect,
+            };
+            let mut strip_scene = scene(vec![strip]);
+            strip_scene.target.as_mut().expect("target").data_addr = 0x13000;
+            strip_scene
+        };
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(
+                    &device,
+                    &[red_target, depth_over, strip([0, 0, 1, 3])],
+                    blue,
+                )
+                .expect("depth over colour then composition"),
+        );
+        assert_eq!(texel(&targets[2].rgba, 0, 0), [0, 255, 0, 255]);
+        assert_eq!(
+            texel(&targets[2].rgba, 7, 0),
+            [0, 0, 255, 255],
+            "composition behind a depth store clears, not loads"
+        );
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &[strip([7, 0, 8, 3])], blue)
+                .expect("first pass after depth commit"),
+        );
+        assert_eq!(
+            texel(&targets[0].rgba, 0, 0),
+            [0, 0, 255, 255],
+            "depth commit retired the recorded colour"
+        );
+        assert_eq!(texel(&targets[0].rgba, 7, 0), [0, 255, 0, 255]);
+        // A superseded image is not recorded even when a later
+        // colour write retires the depth store that superseded
+        // it before commit: the red target the overlapping store
+        // replaced does not resurrect behind the colour pass
+        // that killed the store, so its next first pass clears.
+        let mut red_target = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        red_target.target.as_mut().expect("target").data_addr = 0x20000;
+        let mut depth_over = store_scene.clone();
+        depth_over.target.as_mut().expect("target").data_addr = 0x21000;
+        depth_over.depth_addr = 0x20040;
+        let mut colour_over = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+        colour_over.target.as_mut().expect("target").data_addr = 0x20080;
+        chain_drawn(
+            renderer
+                .draw_chain(
+                    &device,
+                    &[red_target, depth_over, colour_over],
+                    blue,
+                )
+                .expect("superseded colour behind a retired store"),
+        );
+        let mut strip_scene = strip([7, 0, 8, 3]);
+        strip_scene.target.as_mut().expect("target").data_addr = 0x20000;
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &[strip_scene], blue)
+                .expect("first pass after superseded colour"),
+        );
+        assert_eq!(
+            texel(&targets[0].rgba, 0, 0),
+            [0, 0, 255, 255],
+            "superseded colour was not recorded at commit"
+        );
+        assert_eq!(texel(&targets[0].rgba, 7, 0), [0, 255, 0, 255]);
+        // Empty and all-skipped scenes part ways exactly as on
+        // the wgpu chain: an empty scene stores nothing, an
+        // all-skipped scene loads and stores as named, and an
+        // all-skipped store alone replaces the near depth with
+        // its clear.
+        let mut near_store = store_scene.clone();
+        near_store.target.as_mut().expect("target").data_addr = 0x1b000;
+        near_store.depth_addr = 0x16000;
+        chain_drawn(
+            renderer
+                .draw_chain(&device, &[near_store], blue)
+                .expect("near depth store"),
+        );
+        let mut empty = scene(vec![]);
+        empty.target.as_mut().expect("target").data_addr = 0x17000;
+        empty.depth_addr = 0x16000;
+        empty.zls_control = 0x4;
+        let pixels = drawn(
+            renderer
+                .draw_scene(&device, &empty, blue)
+                .expect("empty scene"),
+        );
+        assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 255, 255]));
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &[load_scene(0x17800, 0x16000)], blue)
+                .expect("depth load after empty scene"),
+        );
+        assert!(
+            targets[0]
+                .rgba
+                .chunks_exact(4)
+                .all(|t| t == [0, 0, 255, 255]),
+            "an empty scene stored nothing over the near depth"
+        );
+        let skipped_scene = |zls_control: u32| {
+            let mut zero = draw([1.0, 0.0, 0.0, 1.0]);
+            zero.index_count = 0;
+            zero.gxp.as_mut().expect("gxp").index_count = 0;
+            let mut skipped = scene(vec![zero]);
+            skipped.target.as_mut().expect("target").data_addr = 0x17000;
+            skipped.depth_addr = 0x16000;
+            skipped.zls_control = zls_control;
+            skipped
+        };
+        let pixels = drawn(
+            renderer
+                .draw_scene(&device, &skipped_scene(0x2 | 0x4), blue)
+                .expect("all-skipped load and store"),
+        );
+        assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 255, 255]));
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &[load_scene(0x17800, 0x16000)], blue)
+                .expect("depth load after all-skipped hand-off"),
+        );
+        assert!(
+            targets[0]
+                .rgba
+                .chunks_exact(4)
+                .all(|t| t == [0, 0, 255, 255]),
+            "all-skipped load and store kept the near depth"
+        );
+        drawn(
+            renderer
+                .draw_scene(&device, &skipped_scene(0x4), blue)
+                .expect("all-skipped store alone"),
+        );
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &[load_scene(0x17800, 0x16000)], blue)
+                .expect("depth load after all-skipped store"),
+        );
+        assert!(
+            targets[0]
+                .rgba
+                .chunks_exact(4)
+                .all(|t| t == [0, 255, 0, 255]),
+            "all-skipped store alone kept its cleared depth"
+        );
+
+        // Stencil rides the same retained image: a masked-off
+        // NEVER draw replaces the reference and stores it, then
+        // an EQUAL draw in another target paints only because
+        // the stencil loaded; a different reference does not.
+        let mut mark = draw([1.0, 0.0, 0.0, 1.0]);
+        {
+            let gxp = mark.gxp.as_mut().expect("gxp");
+            gxp.blend_state[0] = 0;
+            gxp.depth_write = false;
+            gxp.stencil = [0, 2, 0, 0, 0xff, 0xff, 1, 0, 2, 0, 0, 0xff, 0xff, 1];
+        }
+        let mut mark_scene = scene(vec![mark]);
+        mark_scene.depth_addr = 0xb000;
+        mark_scene.zls_control = 0x4;
+        let paint_scene = |target: u32, reference: u32| {
+            let mut paint = draw([0.0, 1.0, 0.0, 1.0]);
+            let gxp = paint.gxp.as_mut().expect("gxp");
+            gxp.depth_write = false;
+            gxp.stencil = [
+                2 << 25,
+                0,
+                0,
+                0,
+                0xff,
+                0xff,
+                reference,
+                2 << 25,
+                0,
+                0,
+                0,
+                0xff,
+                0xff,
+                reference,
+            ];
+            let mut paint = scene(vec![paint]);
+            paint.target.as_mut().expect("target").data_addr = target;
+            paint.depth_addr = 0xb000;
+            paint.zls_control = 0x2;
+            paint
+        };
+        match renderer
+            .draw_chain(&device, &[mark_scene, paint_scene(0x7000, 1)], blue)
+            .expect("stencil hand-off chain")
+        {
+            GxmChainOutcome::Drawn(targets) => {
+                assert!(
+                    targets[1]
+                        .rgba
+                        .chunks_exact(4)
+                        .all(|t| t == [0, 255, 0, 255]),
+                    "stencil loaded from the stored surface paints"
+                );
+                let targets = chain_drawn(
+                    renderer
+                        .draw_chain(&device, &[paint_scene(0x7800, 2)], blue)
+                        .expect("stencil mismatch load"),
+                );
+                assert!(
+                    targets[0]
+                        .rgba
+                        .chunks_exact(4)
+                        .all(|t| t == [0, 0, 255, 255]),
+                    "a different stencil reference does not paint"
+                );
+            }
+            GxmChainOutcome::Ineligible(IneligibleReason::StencilState) => {
+                eprintln!("no stencil attachment on this host - skipping stencil");
+            }
+            GxmChainOutcome::Ineligible(reason) => {
+                panic!("stencil hand-off chain refused: {}", reason.as_str())
+            }
+        }
     }
 }
