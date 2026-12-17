@@ -30,7 +30,7 @@ use vitars_core::software_rasterizer::RenderSceneBuilder;
 use vitars_gpu::present_scale::Scaler;
 use vitars_gpu::vulkan::{
     GxmChainOutcome, GxmChainTarget, GxmSceneRenderer, IneligibleReason, PresentOutcome,
-    Presentation, SceneVertex,
+    PresentTransform, Presentation, SceneVertex,
 };
 use vitars_gpu::{depth_format, device_limits, note_device_error, wanted_features};
 use vitars_native::{GeneralRenderer, apply_rtt_writebacks};
@@ -1151,13 +1151,20 @@ impl VulkanGfx {
         let Some(presentation) = self.presentation.as_mut() else {
             return Err("Vulkan presentation was released".to_string());
         };
-        let extent = presentation
+        // The picture is scaled against the display extent, not
+        // the image extent: under a quarter turn the image is
+        // stored swapped, and letterboxing against it would fit
+        // the picture to a portrait surface that is not there.
+        let (extent, transform) = presentation
             .swapchain()
             .map(|swapchain| {
-                let extent = swapchain.extent();
-                (extent.width.max(1), extent.height.max(1))
+                let extent = swapchain.display_extent();
+                (
+                    (extent.width.max(1), extent.height.max(1)),
+                    swapchain.transform(),
+                )
             })
-            .unwrap_or((self.width, self.height));
+            .unwrap_or(((self.width, self.height), PresentTransform::Identity));
         let clear = clear_colour();
         if let Some(cpu) = self.last_picture.as_ref() {
             let (dw, dh) = (cpu.width.max(1), cpu.height.max(1));
@@ -1167,7 +1174,7 @@ impl VulkanGfx {
                 .is_some_and(|bytes| bytes == cpu.rgba.len());
             if whole {
                 let rect = scale_rect(self.scaling, (dw, dh), extent);
-                let quad = quad_vertices(rect, extent);
+                let quad = quad_vertices(rect, extent, transform);
                 return presentation
                     .present_scene(clear, &quad, dw, dh, &cpu.rgba)
                     .map_err(|error| format!("Vulkan CPU frame present failed: {error}"));
@@ -1447,20 +1454,31 @@ fn scene_frame_extent(display: (u32, u32)) -> (u32, u32) {
     }
 }
 
-/// The textured quad covering `rect` (surface pixels) in clip space.
-/// Vulkan clip y grows downward with a positive-height viewport, and
-/// texture v=0 is the first uploaded row, so the rect's top edge takes
-/// v=0: a CPU frame's rows are top to bottom and land upright.
-fn quad_vertices(rect: (u32, u32, u32, u32), extent: (u32, u32)) -> [SceneVertex; 6] {
+/// The textured quad covering `rect` (display pixels) in image
+/// clip space. Vulkan clip y grows downward with a
+/// positive-height viewport, and texture v=0 is the first
+/// uploaded row, so the rect's top edge takes v=0: a CPU
+/// frame's rows are top to bottom. Each display clip point is
+/// then taken through the inverse presentation transform, so
+/// the engine's rotation or mirror lands the picture upright
+/// instead of turning the quad with it.
+fn quad_vertices(
+    rect: (u32, u32, u32, u32),
+    extent: (u32, u32),
+    transform: PresentTransform,
+) -> [SceneVertex; 6] {
     let (x, y, w, h) = rect;
     let (fw, fh) = (extent.0.max(1) as f32, extent.1.max(1) as f32);
     let left = -1.0 + 2.0 * x as f32 / fw;
     let right = -1.0 + 2.0 * (x + w) as f32 / fw;
     let top = -1.0 + 2.0 * y as f32 / fh;
     let bottom = -1.0 + 2.0 * (y + h) as f32 / fh;
-    let vertex = |px: f32, py: f32, u: f32, v: f32| SceneVertex {
-        position: [px, py, 0.5],
-        uv: [u, v],
+    let vertex = |px: f32, py: f32, u: f32, v: f32| {
+        let [px, py] = transform.inverse_clip([px, py]);
+        SceneVertex {
+            position: [px, py, 0.5],
+            uv: [u, v],
+        }
     };
     [
         vertex(left, top, 0.0, 0.0),
@@ -1573,7 +1591,7 @@ mod tests {
         // Letterboxed: 960x544 centred in 1920x1200 leaves 56px bars.
         let rect = scale_rect(Scaling::Fit, (960, 544), (1920, 1200));
         assert_eq!(rect, (0, 56, 1920, 1088));
-        let quad = quad_vertices(rect, (1920, 1200));
+        let quad = quad_vertices(rect, (1920, 1200), PresentTransform::Identity);
         // Top-left corner at the rect's top edge, sampling the frame's
         // first row; bottom-right at its bottom edge, last row.
         assert_eq!(quad[0].position[0], -1.0);
@@ -1583,9 +1601,35 @@ mod tests {
         assert!((quad[4].position[1] - (-1.0 + 2.0 * 1144.0 / 1200.0)).abs() < 1e-6);
         assert_eq!(quad[4].uv, [1.0, 1.0]);
         // A full-surface rect is the whole clip square.
-        let full = quad_vertices((0, 0, 960, 544), (960, 544));
+        let full = quad_vertices((0, 0, 960, 544), (960, 544), PresentTransform::Identity);
         assert_eq!(full[0].position, [-1.0, -1.0, 0.5]);
         assert_eq!(full[4].position, [1.0, 1.0, 0.5]);
+    }
+
+    #[test]
+    fn cpu_frame_quad_counter_rotates_for_the_presentation_transform() {
+        // A landscape display whose image is stored portrait
+        // under a clockwise quarter turn: the rect is fitted
+        // against the landscape display extent, and the frame's
+        // top-left texel is drawn at the image point the engine
+        // rotates to the display's top left - toward the
+        // image's bottom left, since a clockwise turn carries
+        // bottom left to top left. The uv stays with its texel.
+        let rect = scale_rect(Scaling::Fit, (960, 544), (2400, 1080));
+        let left = -1.0 + 2.0 * rect.0 as f32 / 2400.0;
+        let right = -1.0 + 2.0 * (rect.0 + rect.2) as f32 / 2400.0;
+        let quad = quad_vertices(rect, (2400, 1080), PresentTransform::Rotate90);
+        assert_eq!(quad[0].uv, [0.0, 0.0]);
+        assert_eq!(quad[0].position[0], -1.0 + 2.0 * rect.1 as f32 / 1080.0);
+        assert_eq!(quad[0].position[1], -left);
+        assert_eq!(quad[4].uv, [1.0, 1.0]);
+        assert_eq!(quad[4].position[1], -right);
+        // A mirror flips the drawn x of every corner, uv intact.
+        let mirrored = quad_vertices(rect, (2400, 1080), PresentTransform::Mirror);
+        assert_eq!(mirrored[0].position[0], -left);
+        assert_eq!(mirrored[0].uv, [0.0, 0.0]);
+        assert_eq!(mirrored[4].position[0], -right);
+        assert_eq!(mirrored[4].uv, [1.0, 1.0]);
     }
 
     #[test]

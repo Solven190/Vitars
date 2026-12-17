@@ -554,7 +554,7 @@ pub(crate) fn create_image_samples(
     aspect: vk::ImageAspectFlags,
     samples: vk::SampleCountFlags,
 ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), VulkanError> {
-    create_image_full(device, width, height, 1, format, usage, aspect, samples)
+    create_image_full(device, width, height, 1, 1, false, format, usage, aspect, samples)
 }
 
 /// [`create_image`] with a mip chain: the view covers every level, as a
@@ -573,6 +573,42 @@ pub(crate) fn create_image_levels(
         width,
         height,
         levels,
+        1,
+        false,
+        format,
+        usage,
+        aspect,
+        vk::SampleCountFlags::TYPE_1,
+    )
+}
+
+/// [`create_image_levels`] over `layers` array layers, viewed
+/// as a cube map when `cube` - six square layers, as a cube
+/// view requires - and as an ordinary 2D image otherwise.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_image_layers(
+    device: &Device,
+    width: u32,
+    height: u32,
+    levels: u32,
+    layers: u32,
+    cube: bool,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+    aspect: vk::ImageAspectFlags,
+) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), VulkanError> {
+    if layers == 0 || (cube && (layers != 6 || width != height)) {
+        return Err(VulkanError::InvalidDraw(
+            "layered image needs layers, and a cube six square ones",
+        ));
+    }
+    create_image_full(
+        device,
+        width,
+        height,
+        levels,
+        layers,
+        cube,
         format,
         usage,
         aspect,
@@ -586,6 +622,8 @@ fn create_image_full(
     width: u32,
     height: u32,
     levels: u32,
+    layers: u32,
+    cube: bool,
     format: vk::Format,
     usage: vk::ImageUsageFlags,
     aspect: vk::ImageAspectFlags,
@@ -593,6 +631,11 @@ fn create_image_full(
 ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), VulkanError> {
     let d = device.handle();
     let image_info = vk::ImageCreateInfo::default()
+        .flags(if cube {
+            vk::ImageCreateFlags::CUBE_COMPATIBLE
+        } else {
+            vk::ImageCreateFlags::empty()
+        })
         .image_type(vk::ImageType::TYPE_2D)
         .format(format)
         .extent(vk::Extent3D {
@@ -601,7 +644,7 @@ fn create_image_full(
             depth: 1,
         })
         .mip_levels(levels.max(1))
-        .array_layers(1)
+        .array_layers(layers.max(1))
         .samples(samples)
         .tiling(vk::ImageTiling::OPTIMAL)
         .usage(usage)
@@ -622,14 +665,18 @@ fn create_image_full(
         })?;
         let view_info = vk::ImageViewCreateInfo::default()
             .image(image)
-            .view_type(vk::ImageViewType::TYPE_2D)
+            .view_type(if cube {
+                vk::ImageViewType::CUBE
+            } else {
+                vk::ImageViewType::TYPE_2D
+            })
             .format(format)
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: aspect,
                 base_mip_level: 0,
                 level_count: levels.max(1),
                 base_array_layer: 0,
-                layer_count: 1,
+                layer_count: layers.max(1),
             });
         // SAFETY: view_info outlives the call and names the bound image.
         match unsafe { d.create_image_view(&view_info, None) } {

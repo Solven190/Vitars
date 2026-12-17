@@ -29,6 +29,99 @@ pub enum PresentOutcome {
     OutOfDate,
 }
 
+/// The geometric transform the presentation engine applies to a
+/// swapchain image's contents on its way to the display: the
+/// eight `VkSurfaceTransformFlagBitsKHR` values that name a
+/// rotation or mirror. `INHERIT` names no geometry, so it has
+/// no variant here and a surface offering only it cannot open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentTransform {
+    Identity,
+    Rotate90,
+    Rotate180,
+    Rotate270,
+    Mirror,
+    MirrorRotate90,
+    MirrorRotate180,
+    MirrorRotate270,
+}
+
+impl PresentTransform {
+    /// Every geometric transform, in flag order.
+    const ALL: [Self; 8] = [
+        Self::Identity,
+        Self::Rotate90,
+        Self::Rotate180,
+        Self::Rotate270,
+        Self::Mirror,
+        Self::MirrorRotate90,
+        Self::MirrorRotate180,
+        Self::MirrorRotate270,
+    ];
+
+    fn flag(self) -> vk::SurfaceTransformFlagsKHR {
+        match self {
+            Self::Identity => vk::SurfaceTransformFlagsKHR::IDENTITY,
+            Self::Rotate90 => vk::SurfaceTransformFlagsKHR::ROTATE_90,
+            Self::Rotate180 => vk::SurfaceTransformFlagsKHR::ROTATE_180,
+            Self::Rotate270 => vk::SurfaceTransformFlagsKHR::ROTATE_270,
+            Self::Mirror => vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR,
+            Self::MirrorRotate90 => {
+                vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR_ROTATE_90
+            }
+            Self::MirrorRotate180 => {
+                vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR_ROTATE_180
+            }
+            Self::MirrorRotate270 => {
+                vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR_ROTATE_270
+            }
+        }
+    }
+
+    fn from_flag(flag: vk::SurfaceTransformFlagsKHR) -> Option<Self> {
+        Self::ALL.into_iter().find(|transform| transform.flag() == flag)
+    }
+
+    /// Whether the transform exchanges the image's axes, so the
+    /// image extent is the display extent swapped.
+    pub fn swaps_axes(self) -> bool {
+        matches!(
+            self,
+            Self::Rotate90 | Self::Rotate270 | Self::MirrorRotate90 | Self::MirrorRotate270
+        )
+    }
+
+    /// Where the presentation engine places an image clip point
+    /// on the display, in clip space with x right and y down:
+    /// rotations are clockwise as seen, mirrors are horizontal
+    /// first and then rotated, as the flag names state.
+    fn apply_clip(self, [x, y]: [f32; 2]) -> [f32; 2] {
+        match self {
+            Self::Identity => [x, y],
+            Self::Rotate90 => [-y, x],
+            Self::Rotate180 => [-x, -y],
+            Self::Rotate270 => [y, -x],
+            Self::Mirror => [-x, y],
+            Self::MirrorRotate90 => [-y, -x],
+            Self::MirrorRotate180 => [x, -y],
+            Self::MirrorRotate270 => [y, x],
+        }
+    }
+
+    /// The image clip point that presents at display clip point
+    /// `point`: drawing a picture's vertices here keeps it
+    /// upright and unmirrored under this transform.
+    pub fn inverse_clip(self, point: [f32; 2]) -> [f32; 2] {
+        // Quarter turns invert to the opposite quarter turn;
+        // every mirror combination is its own inverse.
+        match self {
+            Self::Rotate90 => Self::Rotate270.apply_clip(point),
+            Self::Rotate270 => Self::Rotate90.apply_clip(point),
+            _ => self.apply_clip(point),
+        }
+    }
+}
+
 /// The swapchain images and the terms they were created on, with the
 /// per-image views, framebuffers and render-finished semaphores a frame
 /// presented through it needs. The finished semaphore is per image, not
@@ -39,7 +132,13 @@ pub struct Swapchain {
     handle: vk::SwapchainKHR,
     format: vk::Format,
     color_space: vk::ColorSpaceKHR,
+    /// The image extent, in the image's own orientation.
     extent: vk::Extent2D,
+    /// The extent as the display shows it: `extent` turned by
+    /// `transform`, swapped for the quarter turns. Scaling a
+    /// picture to the surface is judged against this extent.
+    display_extent: vk::Extent2D,
+    transform: PresentTransform,
     images: Vec<vk::Image>,
     views: Vec<vk::ImageView>,
     framebuffers: Vec<vk::Framebuffer>,
@@ -68,6 +167,16 @@ impl Swapchain {
 
     pub fn extent(&self) -> vk::Extent2D {
         self.extent
+    }
+
+    /// The surface extent in display orientation.
+    pub fn display_extent(&self) -> vk::Extent2D {
+        self.display_extent
+    }
+
+    /// The transform presented images are drawn against.
+    pub fn transform(&self) -> PresentTransform {
+        self.transform
     }
 
     /// The depth attachment format a scene drawn into an image tests
@@ -939,7 +1048,10 @@ fn create_swapchain(
     if !caps.supported_usage_flags.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
         return Err((false, VulkanError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT)));
     }
-    let extent = choose_extent(&caps, width, height);
+    let Some(transform) = choose_transform(&caps) else {
+        return Err((false, VulkanError::UnsupportedTransform));
+    };
+    let (extent, display_extent) = choose_extents(&caps, width, height, transform);
     if extent.width == 0 || extent.height == 0 {
         return Err((false, VulkanError::SurfaceUnsized));
     }
@@ -955,7 +1067,7 @@ fn create_swapchain(
         .image_array_layers(1)
         .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
         .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-        .pre_transform(caps.current_transform)
+        .pre_transform(transform.flag())
         .composite_alpha(choose_alpha(&caps))
         .present_mode(choose_present_mode(&modes))
         .clipped(true)
@@ -1106,6 +1218,8 @@ fn create_swapchain(
         format: format.format,
         color_space: format.color_space,
         extent: create_info.image_extent,
+        display_extent,
+        transform,
         images,
         views,
         framebuffers,
@@ -1320,17 +1434,65 @@ fn choose_present_mode(modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
     }
 }
 
-/// The surface's current extent is authoritative when it states one; the
-/// `u32::MAX` sentinel means the swapchain extent decides, clamped to the
-/// surface's allowed range.
-fn choose_extent(caps: &vk::SurfaceCapabilitiesKHR, width: u32, height: u32) -> vk::Extent2D {
+/// The transform presented images are drawn against. Identity
+/// is preferred wherever the surface supports it: the engine
+/// then places the picture as drawn, and no vertex has to be
+/// counter-rotated. Failing that, the surface's current
+/// transform - the one its natural orientation asks for - and
+/// failing that the first supported geometric transform, in
+/// flag order. `None` when only `INHERIT` is offered, which
+/// names no geometry a picture could be drawn against.
+fn choose_transform(caps: &vk::SurfaceCapabilitiesKHR) -> Option<PresentTransform> {
+    let supported = caps.supported_transforms;
+    if supported.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) {
+        return Some(PresentTransform::Identity);
+    }
+    if let Some(current) = PresentTransform::from_flag(caps.current_transform)
+        && supported.contains(current.flag())
+    {
+        return Some(current);
+    }
+    PresentTransform::ALL
+        .into_iter()
+        .find(|transform| supported.contains(transform.flag()))
+}
+
+/// The image extent to create and the display extent it
+/// presents as, for `width`/`height` in display orientation.
+/// The surface's current extent is authoritative when it
+/// states one; the `u32::MAX` sentinel means the swapchain
+/// extent decides, clamped to the surface's allowed range in
+/// image orientation. A quarter turn stores the image swapped
+/// against the display, so the engine's rotation lands it on
+/// the surface's own extent instead of turning a landscape
+/// image sideways inside it.
+fn choose_extents(
+    caps: &vk::SurfaceCapabilitiesKHR,
+    width: u32,
+    height: u32,
+    transform: PresentTransform,
+) -> (vk::Extent2D, vk::Extent2D) {
+    let turned = |extent: vk::Extent2D| {
+        if transform.swaps_axes() {
+            vk::Extent2D { width: extent.height, height: extent.width }
+        } else {
+            extent
+        }
+    };
     if caps.current_extent.width != u32::MAX {
-        return caps.current_extent;
+        let display = caps.current_extent;
+        return (turned(display), display);
     }
-    vk::Extent2D {
-        width: width.clamp(caps.min_image_extent.width, caps.max_image_extent.width),
-        height: height.clamp(caps.min_image_extent.height, caps.max_image_extent.height),
-    }
+    let wanted = turned(vk::Extent2D { width, height });
+    let image = vk::Extent2D {
+        width: wanted
+            .width
+            .clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+        height: wanted
+            .height
+            .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+    };
+    (image, turned(image))
 }
 
 /// One image past the minimum, so presenting never waits on the image being
@@ -1395,11 +1557,12 @@ mod tests {
             max_image_extent: vk::Extent2D { width: 4096, height: 4096 },
             ..Default::default()
         };
-        assert_eq!(choose_extent(&caps, 800, 600).width, 1920);
+        let (image, _) = choose_extents(&caps, 800, 600, PresentTransform::Identity);
+        assert_eq!(image.width, 1920);
         caps.current_extent = vk::Extent2D { width: u32::MAX, height: u32::MAX };
-        let clamped = choose_extent(&caps, 10, 9999);
+        let (clamped, _) = choose_extents(&caps, 10, 9999, PresentTransform::Identity);
         assert_eq!((clamped.width, clamped.height), (64, 4096));
-        let inside = choose_extent(&caps, 960, 544);
+        let (inside, _) = choose_extents(&caps, 960, 544, PresentTransform::Identity);
         assert_eq!((inside.width, inside.height), (960, 544));
     }
 
@@ -1542,6 +1705,89 @@ mod tests {
             ),
             Err(VulkanError::UnsupportedWindow("AppKit"))
         ));
+    }
+
+    #[test]
+    fn identity_transform_is_preferred_and_current_is_the_fallback() {
+        let mut caps = vk::SurfaceCapabilitiesKHR {
+            supported_transforms: vk::SurfaceTransformFlagsKHR::IDENTITY
+                | vk::SurfaceTransformFlagsKHR::ROTATE_90,
+            current_transform: vk::SurfaceTransformFlagsKHR::ROTATE_90,
+            ..Default::default()
+        };
+        assert_eq!(choose_transform(&caps), Some(PresentTransform::Identity));
+        caps.supported_transforms = vk::SurfaceTransformFlagsKHR::ROTATE_90
+            | vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR;
+        assert_eq!(choose_transform(&caps), Some(PresentTransform::Rotate90));
+        // A current transform the surface does not support is not
+        // chosen; a supported geometric transform is.
+        caps.current_transform = vk::SurfaceTransformFlagsKHR::ROTATE_270;
+        assert_eq!(choose_transform(&caps), Some(PresentTransform::Rotate90));
+        // Inherit alone names no geometry to invert.
+        caps.supported_transforms = vk::SurfaceTransformFlagsKHR::INHERIT;
+        caps.current_transform = vk::SurfaceTransformFlagsKHR::INHERIT;
+        assert_eq!(choose_transform(&caps), None);
+    }
+
+    #[test]
+    fn every_transform_inverts_to_an_upright_picture() {
+        use PresentTransform::*;
+        // The image's top-left corner as the presentation engine
+        // places it, in display clip space (x right, y down),
+        // worked through mirror-then-rotate for the mirror
+        // combinations.
+        let corners = [
+            (Identity, [-1.0, -1.0]),
+            (Rotate90, [1.0, -1.0]),
+            (Rotate180, [1.0, 1.0]),
+            (Rotate270, [-1.0, 1.0]),
+            (Mirror, [1.0, -1.0]),
+            (MirrorRotate90, [1.0, 1.0]),
+            (MirrorRotate180, [-1.0, 1.0]),
+            (MirrorRotate270, [-1.0, -1.0]),
+        ];
+        for (transform, placed) in corners {
+            assert_eq!(transform.apply_clip([-1.0, -1.0]), placed, "{transform:?}");
+            // Drawing the display's top-left at the inverse point
+            // lands it back at the display's top-left.
+            let drawn = transform.inverse_clip([-1.0, -1.0]);
+            assert_eq!(transform.apply_clip(drawn), [-1.0, -1.0], "{transform:?}");
+            for point in [[0.25, -0.5], [1.0, 0.75], [-0.125, 1.0]] {
+                assert_eq!(
+                    transform.apply_clip(transform.inverse_clip(point)),
+                    point,
+                    "{transform:?}"
+                );
+            }
+        }
+        assert!(Rotate90.swaps_axes() && Rotate270.swaps_axes());
+        assert!(MirrorRotate90.swaps_axes() && MirrorRotate270.swaps_axes());
+        assert!(!Identity.swaps_axes() && !Rotate180.swaps_axes());
+        assert!(!Mirror.swaps_axes() && !MirrorRotate180.swaps_axes());
+    }
+
+    #[test]
+    fn rotated_extents_swap_between_image_and_display() {
+        let mut caps = vk::SurfaceCapabilitiesKHR {
+            current_extent: vk::Extent2D { width: 2400, height: 1080 },
+            min_image_extent: vk::Extent2D { width: 64, height: 64 },
+            max_image_extent: vk::Extent2D { width: 4096, height: 4096 },
+            ..Default::default()
+        };
+        // Identity and half turns keep the logical extent; quarter
+        // turns store the portrait image the engine rotates back.
+        let (image, display) = choose_extents(&caps, 800, 600, PresentTransform::Identity);
+        assert_eq!((image.width, image.height), (2400, 1080));
+        assert_eq!((display.width, display.height), (2400, 1080));
+        let (image, display) = choose_extents(&caps, 800, 600, PresentTransform::Rotate90);
+        assert_eq!((image.width, image.height), (1080, 2400));
+        assert_eq!((display.width, display.height), (2400, 1080));
+        // The sentinel clamps in image space, and the display
+        // extent is the clamped image turned back.
+        caps.current_extent = vk::Extent2D { width: u32::MAX, height: u32::MAX };
+        let (image, display) = choose_extents(&caps, 9999, 10, PresentTransform::MirrorRotate270);
+        assert_eq!((image.width, image.height), (64, 4096));
+        assert_eq!((display.width, display.height), (4096, 64));
     }
 
     #[test]

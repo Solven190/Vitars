@@ -50,7 +50,7 @@ use crate::gxm::{
 };
 
 use super::draw::{
-    check_target_extent, create_image, create_image_levels, create_image_samples, host_buffer,
+    check_target_extent, create_image, create_image_layers, create_image_samples, host_buffer,
     wgsl_to_spirv, write_host,
 };
 use super::{Device, VulkanError};
@@ -99,9 +99,11 @@ pub enum IneligibleReason {
     Attribute,
     /// The index buffer does not name whole triangles in range.
     Index,
-    /// A bound texture is not an ordinary 2D RGBA8 image, samples
-    /// the scene's own colour or depth target, or names an
-    /// earlier depth or stencil plane inexactly.
+    /// A bound texture is not a 2D or cube image in a texel
+    /// seam this slice uploads, its shape disagrees with the
+    /// sampler that reads it, it samples the scene's own
+    /// colour or depth target, or it names an earlier depth
+    /// or stencil plane inexactly.
     Texture,
     /// A sampler state has no exact Vulkan spelling here.
     SamplerState,
@@ -820,23 +822,158 @@ struct SamplerKey {
     max_lod_bits: u32,
 }
 
+/// One staging-to-image copy of a planned texture: one mip
+/// level of one array layer, at its staging offset.
+#[derive(Clone, Copy)]
+struct PlannedCopy {
+    offset: u64,
+    width: u32,
+    height: u32,
+    level: u32,
+    layer: u32,
+}
+
 /// One texture image a scene uploads or converts, deduplicated
 /// within the scene.
 struct PlannedTexture {
     width: u32,
     height: u32,
     levels: u32,
+    /// Array layers: six for a cube map, one otherwise.
+    layers: u32,
+    cube: bool,
     format: vk::Format,
     /// Level-0 decoded bytes, kept so a dedupe hit is verified against
     /// the actual pixels rather than trusting the texture key alone.
     /// Empty for a depth conversion, whose dedupe names its spec
     /// and source image instead.
     source: Vec<u8>,
-    /// Staging offset and byte length of every mip level, level 0 first.
-    copies: Vec<(u64, u32, u32)>,
+    copies: Vec<PlannedCopy>,
     /// The retained depth-stencil surface this image is converted
     /// from before the pass, when the binding samples one.
     depth_sample: Option<DepthSamplePlan>,
+}
+
+/// The upload shape of one bound texture: the Vulkan format
+/// its texel seam spells, the layers and levels its image
+/// takes, and the decoded byte count that shape expects.
+struct TextureShape {
+    format: vk::Format,
+    layers: u32,
+    cube: bool,
+    levels: u32,
+    bytes_per_texel: usize,
+    expected_bytes: usize,
+}
+
+/// Judge one bound texture's shape against the sampler that
+/// reads it. A cube sampler takes exactly the six square
+/// faces the guest captured, stacked in the decoded source in
+/// face order, at one level: the sampler's LOD clamp then
+/// pins every sample to that level, as the guest's own chain
+/// is not decoded. A 2D sampler takes one face. The float
+/// seams upload in their exact formats at eight bytes a
+/// texel; gamma selects the sRGB spelling for RGBA8 alone,
+/// as on the wgpu path. Anything else - a face count or
+/// extent the sampler cannot name, an extent past the
+/// device's image limits - is `None`, and the scene refuses
+/// whole rather than binding a view of the wrong dimension.
+fn texture_shape(
+    texture: &GxmTexture,
+    cube_sampler: bool,
+    limits: &vk::PhysicalDeviceLimits,
+) -> Option<TextureShape> {
+    let cube = match (cube_sampler, texture.faces) {
+        (true, 6) => true,
+        (false, 1) => false,
+        _ => return None,
+    };
+    if texture.width == 0 || texture.height == 0 {
+        return None;
+    }
+    if cube {
+        if texture.width != texture.height
+            || texture.width > limits.max_image_dimension_cube
+            || limits.max_image_array_layers < 6
+        {
+            return None;
+        }
+    } else if texture.width > limits.max_image_dimension2_d
+        || texture.height > limits.max_image_dimension2_d
+    {
+        return None;
+    }
+    let format = match texture.texel {
+        TexelSeam::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+        TexelSeam::Rg32Float => vk::Format::R32G32_SFLOAT,
+        TexelSeam::Rgba8 if texture.gamma => vk::Format::R8G8B8A8_SRGB,
+        TexelSeam::Rgba8 => vk::Format::R8G8B8A8_UNORM,
+    };
+    let bytes_per_texel = texture.texel.bytes_per_texel();
+    let expected_bytes = (texture.width as usize)
+        .checked_mul(texture.height as usize)?
+        .checked_mul(bytes_per_texel)?
+        .checked_mul(texture.faces as usize)?;
+    let levels = if cube {
+        1
+    } else if mips_for_texture(texture) {
+        32 - texture.width.max(texture.height).max(1).leading_zeros()
+    } else {
+        1
+    };
+    Some(TextureShape {
+        format,
+        layers: texture.faces,
+        cube,
+        levels,
+        bytes_per_texel,
+        expected_bytes,
+    })
+}
+
+/// Whether sampling `texture` at `levels` can filter linearly:
+/// magnification and minification always can, mip filtering
+/// only across a chain the sampler may actually reach.
+fn texture_filter_linear(texture: &GxmTexture, levels: u32) -> bool {
+    texture.min_filter_linear
+        || texture.mag_filter_linear
+        || (texture.mip_filter != 0 && levels > 1)
+}
+
+/// Whether a format's optimal-tiling features carry an
+/// uploaded sampled image, filtering linearly when asked.
+fn texture_format_usable(features: vk::FormatFeatureFlags, linear: bool) -> bool {
+    let mut required =
+        vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_DST;
+    if linear {
+        required |= vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+    }
+    features.contains(required)
+}
+
+/// Whether a format's image properties carry one texture
+/// shape's extent, layers and levels.
+fn texture_format_fits(
+    properties: &vk::ImageFormatProperties,
+    texture: &GxmTexture,
+    shape: &TextureShape,
+) -> bool {
+    texture.width <= properties.max_extent.width
+        && texture.height <= properties.max_extent.height
+        && shape.layers <= properties.max_array_layers
+        && shape.levels <= properties.max_mip_levels
+}
+
+/// The guest byte range a texture's faces occupy, saturating:
+/// the row pitch or the decoded row, whichever is wider,
+/// over every face. Judged for overlap against surfaces the
+/// GPU wrote, where understating the range would sample
+/// stale guest bytes.
+fn texture_guest_bytes(texture: &GxmTexture) -> u64 {
+    (texture.row_bytes as u64)
+        .max(texture.width as u64 * texture.texel.bytes_per_texel() as u64)
+        .saturating_mul(texture.height.max(1) as u64)
+        .saturating_mul(texture.faces.max(1) as u64)
 }
 
 /// One depth conversion planned whole: the guest texel shape,
@@ -3561,9 +3698,7 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
                 if exact_depth_sample(texture, earlier).is_some() {
                     continue;
                 }
-                let texture_bytes = (texture.row_bytes as u64)
-                    .max((texture.width as u64).saturating_mul(4))
-                    .saturating_mul(texture.height.max(1) as u64);
+                let texture_bytes = texture_guest_bytes(texture);
                 let (plane_width, plane_height) = earlier
                     .depth_extent
                     .or_else(|| {
@@ -4077,7 +4212,7 @@ impl GxmSceneRenderer {
         };
         // Texture images deduplicated by content identity plus every
         // property that changes the image; sampler state is separate.
-        let mut texture_index: HashMap<(u64, u32, u32, bool, u32), usize> = HashMap::new();
+        let mut texture_index: HashMap<(u64, u32, u32, i32, u32, u32), usize> = HashMap::new();
 
         for draw in &scene.draws {
             if skipped(draw) {
@@ -4131,7 +4266,7 @@ impl GxmSceneRenderer {
         uniform_align: usize,
         limits: &vk::PhysicalDeviceLimits,
         planned: &mut PlannedScene,
-        texture_index: &mut HashMap<(u64, u32, u32, bool, u32), usize>,
+        texture_index: &mut HashMap<(u64, u32, u32, i32, u32, u32), usize>,
     ) -> PlanResult<PlannedDraw> {
         let Some(gxp) = draw.gxp.as_ref() else {
             return refuse(IneligibleReason::DrawWithoutGxp);
@@ -4262,18 +4397,21 @@ impl GxmSceneRenderer {
             return refuse(IneligibleReason::ResourceLimit);
         }
 
-        // Samplers: ordinary 2D only, each unit bound exactly once.
+        // Samplers: 2D and cube, each unit bound exactly once.
+        // A three-coordinate binding the container does not
+        // declare cube is a volume texture, which this slice
+        // does not upload, and a raw binding reads words no
+        // sampled image here spells.
         let mut sampler_units = Vec::with_capacity(linked.fragment_bindings.samplers.len());
         let mut seen_units = HashSet::new();
         for binding in &linked.fragment_bindings.samplers {
             if binding.raw
-                || binding.cube
-                || binding.coords >= 3
+                || (binding.coords >= 3 && !binding.cube)
                 || !seen_units.insert(binding.unit)
             {
                 return refuse(IneligibleReason::Texture);
             }
-            sampler_units.push(binding.unit);
+            sampler_units.push((binding.unit, binding.cube && binding.coords >= 3));
         }
         if sampler_units.len() as u32 > limits.max_per_stage_descriptor_samplers
             || sampler_units.len() as u32 > limits.max_per_stage_descriptor_sampled_images
@@ -4291,7 +4429,9 @@ impl GxmSceneRenderer {
             patched: gxp.fprog_patched_vprog.clone(),
             colour_masked_off,
             vertex_layout,
-            sampler_units: sampler_units.clone(),
+            // The programs in the key already state each unit's
+            // dimension; the layout names units alone.
+            sampler_units: sampler_units.iter().map(|(unit, _)| *unit).collect(),
             vsa_lanes: linked.vertex_bindings.sa_lane_count,
             fsa_lanes: linked.fragment_bindings.sa_lane_count,
             blend_state: gxp.blend_state,
@@ -4425,12 +4565,19 @@ impl GxmSceneRenderer {
 
         // Textures, in linked sampler order.
         let mut textures = Vec::with_capacity(sampler_units.len());
-        for (i, unit) in sampler_units.iter().enumerate() {
+        for (i, (unit, cube_sampler)) in sampler_units.iter().enumerate() {
             let Some(bound) = gxp.textures.iter().find(|t| t.unit == *unit) else {
                 return refuse(IneligibleReason::Texture);
             };
-            let texture =
-                self.plan_texture(device, scene, &bound.tex, limits, planned, texture_index)?;
+            let texture = self.plan_texture(
+                device,
+                scene,
+                &bound.tex,
+                *cube_sampler,
+                limits,
+                planned,
+                texture_index,
+            )?;
             let sampler = self.sampler(
                 device,
                 SamplerKey {
@@ -4515,16 +4662,21 @@ impl GxmSceneRenderer {
         device: &Device,
         scene: &RenderScene,
         texture: &GxmTexture,
+        cube_sampler: bool,
         limits: &vk::PhysicalDeviceLimits,
         planned: &mut PlannedScene,
-        texture_index: &mut HashMap<(u64, u32, u32, bool, u32), usize>,
+        texture_index: &mut HashMap<(u64, u32, u32, i32, u32, u32), usize>,
     ) -> PlanResult<usize> {
         let target = scene.target.as_ref().expect("target checked");
         // A depth or stencil plane descriptor a retained surface
-        // answers converts from that surface. One nothing
-        // retained answers falls through to the ordinary path,
-        // which refuses its unwritten guest bytes whole.
-        if let Some(spec) = depth_sample_spec(texture)
+        // answers converts from that surface, for a 2D sampler:
+        // the converted image is one face, and binding it to a
+        // cube sampler would name the wrong dimension. One
+        // nothing retained answers falls through to the
+        // ordinary path, which refuses its unwritten guest
+        // bytes whole.
+        if !cube_sampler
+            && let Some(spec) = depth_sample_spec(texture)
             && let Some(index) =
                 self.plan_depth_texture(device, scene, texture, spec, limits, planned)?
         {
@@ -4540,21 +4692,16 @@ impl GxmSceneRenderer {
                 return false;
             }
             let tex_start = texture.data_addr as u64;
-            let tex_end = tex_start
-                + (texture.row_bytes as u64).max(texture.width as u64 * 4)
-                    * texture.height.max(1) as u64;
+            let tex_end = tex_start.saturating_add(texture_guest_bytes(texture));
             let start = addr as u64;
-            tex_start < start + bytes && start < tex_end
+            tex_start < start.saturating_add(bytes) && start < tex_end
         };
         let target_bytes = (target.stride_px.max(target.width) as u64) * target.height as u64 * 4;
         let depth_bytes = target.width as u64 * target.height as u64 * 4;
-        if texture.faces != 1
-            || texture.guest_bytes_unwritten
-            || texture.texel != TexelSeam::Rgba8
-            || texture.width == 0
-            || texture.height == 0
-            || texture.width > limits.max_image_dimension2_d
-            || texture.height > limits.max_image_dimension2_d
+        let Some(shape) = texture_shape(texture, cube_sampler, limits) else {
+            return refuse(IneligibleReason::Texture);
+        };
+        if texture.guest_bytes_unwritten
             || overlaps(target.data_addr, target_bytes)
             || overlaps(scene.depth_addr, depth_bytes)
             || overlaps(scene.stencil_addr, depth_bytes)
@@ -4566,34 +4713,38 @@ impl GxmSceneRenderer {
         {
             return refuse(IneligibleReason::SamplerState);
         }
-        let format = if texture.gamma {
-            vk::Format::R8G8B8A8_SRGB
-        } else {
-            vk::Format::R8G8B8A8_UNORM
-        };
-        let features = device.format_features(format);
-        let mut required =
-            vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_DST;
-        if texture.min_filter_linear || texture.mag_filter_linear || texture.mip_filter != 0 {
-            required |= vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
-        }
-        if !features.contains(required) {
+        if !texture_format_usable(
+            device.format_features(shape.format),
+            texture_filter_linear(texture, shape.levels),
+        ) {
             return refuse(IneligibleReason::Texture);
         }
-        let levels = if mips_for_texture(texture) {
-            32 - texture.width.max(texture.height).max(1).leading_zeros()
+        // The format's own image answer: a cube or float shape the
+        // device cannot create refuses here, not at upload.
+        let flags = if shape.cube {
+            vk::ImageCreateFlags::CUBE_COMPATIBLE
         } else {
-            1
+            vk::ImageCreateFlags::empty()
         };
+        let fits = device
+            .image_format_properties(
+                shape.format,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                flags,
+            )
+            .is_some_and(|properties| texture_format_fits(&properties, texture, &shape));
+        if !fits {
+            return refuse(IneligibleReason::Texture);
+        }
         let identity = (
             texture.key,
             texture.width,
             texture.height,
-            texture.gamma,
-            levels,
+            shape.format.as_raw(),
+            shape.layers,
+            shape.levels,
         );
-        let expected = texture.width as usize * texture.height as usize * 4;
-        if texture.rgba.len() != expected {
+        if texture.rgba.len() != shape.expected_bytes {
             return refuse(IneligibleReason::Texture);
         }
         if let Some(index) = texture_index.get(&identity) {
@@ -4604,28 +4755,59 @@ impl GxmSceneRenderer {
                 return Ok(*index);
             }
         }
-        let (chain, chain_levels) = if levels > 1 {
-            build_mip_chain(texture.width, texture.height, 1, &texture.rgba)
+        // A mip chain is built only for a single RGBA8 face;
+        // every other shape uploads its decoded source as
+        // stacked layers, one copy per face.
+        let mut copies = Vec::with_capacity((shape.levels * shape.layers) as usize);
+        if shape.levels > 1 {
+            let (chain, chain_levels) =
+                build_mip_chain(texture.width, texture.height, 1, &texture.rgba);
+            debug_assert_eq!(chain_levels, shape.levels);
+            let mut cursor = 0usize;
+            for level in 0..shape.levels {
+                let w = (texture.width >> level).max(1);
+                let h = (texture.height >> level).max(1);
+                let bytes = w as usize * h as usize * shape.bytes_per_texel;
+                let offset = arena_push(
+                    &mut planned.staging,
+                    &chain[cursor..cursor + bytes],
+                    shape.bytes_per_texel,
+                )?;
+                copies.push(PlannedCopy {
+                    offset,
+                    width: w,
+                    height: h,
+                    level,
+                    layer: 0,
+                });
+                cursor += bytes;
+            }
         } else {
-            (texture.rgba.to_vec(), 1)
-        };
-        debug_assert_eq!(chain_levels, levels);
-        let mut copies = Vec::with_capacity(levels as usize);
-        let mut cursor = 0usize;
-        for level in 0..levels {
-            let w = (texture.width >> level).max(1);
-            let h = (texture.height >> level).max(1);
-            let bytes = w as usize * h as usize * 4;
-            let offset = arena_push(&mut planned.staging, &chain[cursor..cursor + bytes], 4)?;
-            copies.push((offset, w, h));
-            cursor += bytes;
+            let face_bytes = shape.expected_bytes / shape.layers as usize;
+            for layer in 0..shape.layers {
+                let start = layer as usize * face_bytes;
+                let offset = arena_push(
+                    &mut planned.staging,
+                    &texture.rgba[start..start + face_bytes],
+                    shape.bytes_per_texel,
+                )?;
+                copies.push(PlannedCopy {
+                    offset,
+                    width: texture.width,
+                    height: texture.height,
+                    level: 0,
+                    layer,
+                });
+            }
         }
         let index = planned.textures.len();
         planned.textures.push(PlannedTexture {
             width: texture.width,
             height: texture.height,
-            levels,
-            format,
+            levels: shape.levels,
+            layers: shape.layers,
+            cube: shape.cube,
+            format: shape.format,
             source: texture.rgba.to_vec(),
             copies,
             depth_sample: None,
@@ -4739,6 +4921,8 @@ impl GxmSceneRenderer {
             width: texture.width,
             height: texture.height,
             levels: 1,
+            layers: 1,
+            cube: false,
             format,
             source: Vec::new(),
             copies: Vec::new(),
@@ -5310,11 +5494,13 @@ impl GxmSceneRenderer {
             } else {
                 vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST
             };
-            res.textures.push(create_image_levels(
+            res.textures.push(create_image_layers(
                 device,
                 texture.width,
                 texture.height,
                 texture.levels,
+                texture.layers,
+                texture.cube,
                 texture.format,
                 usage,
                 vk::ImageAspectFlags::COLOR,
@@ -5846,7 +6032,7 @@ impl GxmSceneRenderer {
                 );
             }
             // Texture uploads: host staging to transfer, copy every
-            // level, then make them shader-readable.
+            // level of every layer, then make them shader-readable.
             for (texture, (image, _, _)) in planned.textures.iter().zip(&res.textures) {
                 if texture.depth_sample.is_some() {
                     continue;
@@ -5856,7 +6042,7 @@ impl GxmSceneRenderer {
                     base_mip_level: 0,
                     level_count: texture.levels,
                     base_array_layer: 0,
-                    layer_count: 1,
+                    layer_count: texture.layers,
                 };
                 d.cmd_pipeline_barrier(
                     command,
@@ -5878,19 +6064,18 @@ impl GxmSceneRenderer {
                 let copies: Vec<vk::BufferImageCopy> = texture
                     .copies
                     .iter()
-                    .enumerate()
-                    .map(|(level, (offset, w, h))| {
+                    .map(|copy| {
                         vk::BufferImageCopy::default()
-                            .buffer_offset(*offset)
+                            .buffer_offset(copy.offset)
                             .image_subresource(vk::ImageSubresourceLayers {
                                 aspect_mask: vk::ImageAspectFlags::COLOR,
-                                mip_level: level as u32,
-                                base_array_layer: 0,
+                                mip_level: copy.level,
+                                base_array_layer: copy.layer,
                                 layer_count: 1,
                             })
                             .image_extent(vk::Extent3D {
-                                width: *w,
-                                height: *h,
+                                width: copy.width,
+                                height: copy.height,
                                 depth: 1,
                             })
                     })
@@ -6268,6 +6453,204 @@ mod tests {
     };
     use vitars_shader::ir::Bank;
     use vitars_shader::usse::asm::{self, Dest, Src};
+
+    #[test]
+    fn cube_and_float_texture_shapes_are_exact() {
+        let limits = vk::PhysicalDeviceLimits {
+            max_image_dimension2_d: 4096,
+            max_image_dimension_cube: 4096,
+            max_image_array_layers: 256,
+            ..Default::default()
+        };
+        let mut tex = textured_draw(2, 0.0, 1.0)
+            .gxp
+            .expect("gxp")
+            .textures[0]
+            .tex
+            .clone();
+        // A cube: six square RGBA8 faces stacked in the source,
+        // one level whatever chain the guest declared.
+        tex.width = 4;
+        tex.height = 4;
+        tex.faces = 6;
+        tex.levels = 3;
+        tex.rgba = Texels::ready(vec![0; 4 * 4 * 4 * 6]);
+        let shape = texture_shape(&tex, true, &limits).expect("cube shape");
+        assert_eq!(shape.format, vk::Format::R8G8B8A8_UNORM);
+        assert_eq!((shape.layers, shape.cube, shape.levels), (6, true, 1));
+        assert_eq!(shape.expected_bytes, 4 * 4 * 4 * 6);
+        // The same texture on a 2D sampler, a flat texture on a
+        // cube sampler, a non-square cube and another face count
+        // all refuse: the view dimension must match the shader.
+        assert!(texture_shape(&tex, false, &limits).is_none());
+        let mut flat = tex.clone();
+        flat.faces = 1;
+        assert!(texture_shape(&flat, true, &limits).is_none());
+        let mut oblong = tex.clone();
+        oblong.height = 2;
+        assert!(texture_shape(&oblong, true, &limits).is_none());
+        let mut three = tex.clone();
+        three.faces = 3;
+        assert!(texture_shape(&three, true, &limits).is_none());
+        // The float seams upload at eight bytes a texel, one
+        // level, in their exact Vulkan formats.
+        for (seam, format) in [
+            (TexelSeam::Rgba16Float, vk::Format::R16G16B16A16_SFLOAT),
+            (TexelSeam::Rg32Float, vk::Format::R32G32_SFLOAT),
+        ] {
+            let mut float = flat.clone();
+            float.width = 2;
+            float.height = 1;
+            float.levels = 1;
+            float.texel = seam;
+            float.rgba = Texels::ready(vec![0; 2 * 8]);
+            let shape = texture_shape(&float, false, &limits).expect("float shape");
+            assert_eq!(shape.format, format);
+            assert_eq!((shape.layers, shape.cube, shape.levels), (1, false, 1));
+            assert_eq!(shape.bytes_per_texel, 8);
+            assert_eq!(shape.expected_bytes, 16);
+        }
+        // Gamma still selects the sRGB spelling for RGBA8 alone.
+        let mut gamma = flat.clone();
+        gamma.gamma = true;
+        assert_eq!(
+            texture_shape(&gamma, false, &limits).expect("gamma").format,
+            vk::Format::R8G8B8A8_SRGB
+        );
+        // Linear filtering is required only where it can happen:
+        // a mip-linear sampler clamped to one level filters
+        // nothing between levels.
+        let mut mip_linear = flat.clone();
+        mip_linear.mip_filter = 1;
+        assert!(!texture_filter_linear(&mip_linear, 1));
+        assert!(texture_filter_linear(&mip_linear, 2));
+        mip_linear.mag_filter_linear = true;
+        assert!(texture_filter_linear(&mip_linear, 1));
+        // Format features: sampled and transfer-destination
+        // always, linear filtering only when asked.
+        let plain = vk::FormatFeatureFlags::SAMPLED_IMAGE
+            | vk::FormatFeatureFlags::TRANSFER_DST;
+        assert!(texture_format_usable(plain, false));
+        assert!(!texture_format_usable(plain, true));
+        assert!(texture_format_usable(
+            plain | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+            true
+        ));
+        assert!(!texture_format_usable(
+            vk::FormatFeatureFlags::SAMPLED_IMAGE,
+            false
+        ));
+        // Image properties must carry the whole shape: a cube
+        // past the format's layer cap refuses at planning.
+        let properties = vk::ImageFormatProperties {
+            max_extent: vk::Extent3D {
+                width: 4096,
+                height: 4096,
+                depth: 1,
+            },
+            max_mip_levels: 1,
+            max_array_layers: 6,
+            ..Default::default()
+        };
+        assert!(texture_format_fits(&properties, &tex, &shape));
+        let capped = vk::ImageFormatProperties {
+            max_array_layers: 1,
+            ..properties
+        };
+        assert!(!texture_format_fits(&capped, &tex, &shape));
+    }
+
+    /// The real loader, where the host has one: a cube map
+    /// samples the face its direction names, and the float
+    /// seams sample their exact texels. Hosts without Vulkan
+    /// skip; a device that cannot sample a float format
+    /// skips that seam alone.
+    #[test]
+    fn the_host_draws_cube_and_float_textures() {
+        let device = match Device::open() {
+            Ok(device) => device,
+            Err(VulkanError::LoaderUnavailable(why)) => {
+                eprintln!("no usable Vulkan on this host - skipping: {why}");
+                return;
+            }
+            Err(VulkanError::NoGraphicsDevice) => {
+                eprintln!("Vulkan present but no graphics device - skipping");
+                return;
+            }
+            Err(other) => panic!("Vulkan device open failed: {other}"),
+        };
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let clear = [0.0, 0.0, 0.0, 1.0];
+        for (direction, face) in [
+            ([1.0, 0.0, 0.0], [255, 0, 0, 255]),
+            ([-1.0, 0.0, 0.0], [0, 255, 0, 255]),
+            ([0.0, 0.0, -1.0], [255, 0, 255, 255]),
+        ] {
+            let pixels = drawn(
+                renderer
+                    .draw_scene(&device, &scene(vec![cube_draw(direction)]), clear)
+                    .expect("cube scene"),
+            );
+            assert!(
+                pixels.chunks_exact(4).all(|t| t == face),
+                "direction {direction:?} sampled another face"
+            );
+        }
+        // A flat texture on the cube sampler refuses whole.
+        let mut flat = cube_draw([1.0, 0.0, 0.0]);
+        Arc::make_mut(&mut flat.gxp.as_mut().expect("gxp").textures)[0]
+            .tex
+            .faces = 1;
+        assert_eq!(
+            renderer
+                .draw_scene(&device, &scene(vec![flat]), clear)
+                .expect("flat on cube"),
+            GxmSceneOutcome::Ineligible(IneligibleReason::Texture)
+        );
+        // Both float seams: left texel red, right green, at
+        // eight bytes a texel.
+        let half = |value: u16| value.to_le_bytes();
+        let seams: [(TexelSeam, Vec<u8>); 2] = [
+            (
+                TexelSeam::Rgba16Float,
+                [
+                    half(0x3c00),
+                    half(0),
+                    half(0),
+                    half(0x3c00),
+                    half(0),
+                    half(0x3c00),
+                    half(0),
+                    half(0x3c00),
+                ]
+                .concat(),
+            ),
+            (
+                TexelSeam::Rg32Float,
+                [1.0f32, 0.0, 0.0, 1.0]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+            ),
+        ];
+        for (seam, bytes) in seams {
+            let mut draw = textured_draw(2, 0.25, 0.75);
+            let tex = &mut Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex;
+            tex.texel = seam;
+            tex.row_bytes = 16;
+            tex.rgba = Texels::ready(bytes);
+            match renderer.draw_scene(&device, &scene(vec![draw]), clear) {
+                Ok(GxmSceneOutcome::Drawn(pixels)) => {
+                    assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255], "{seam:?}");
+                    assert_eq!(texel(&pixels, 7, 0), [0, 255, 0, 255], "{seam:?}");
+                }
+                Ok(GxmSceneOutcome::Ineligible(IneligibleReason::Texture)) => {
+                    eprintln!("device cannot sample {seam:?} - skipping that seam");
+                }
+                other => panic!("float scene failed: {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn eligibility_predicates_are_exact() {
@@ -7672,7 +8055,18 @@ mod tests {
     }
 
     fn texture_fragment() -> Vec<u8> {
-        let sample = asm::tex(Dest::new(Bank::Temp, 0), 12, Bank::PrimaryAttr, 0, 2).expect("tex");
+        sampler_fragment(2, false)
+    }
+
+    fn cube_fragment() -> Vec<u8> {
+        sampler_fragment(3, true)
+    }
+
+    fn sampler_fragment(coords: u8, cube: bool) -> Vec<u8> {
+        let sample =
+            asm::tex(Dest::new(Bank::Temp, 0), 12, Bank::PrimaryAttr, 0, coords).expect("tex");
+        let mut sampler = ParamSpec::sampler("tex0", 0);
+        sampler.sampler_cube = cube;
         let pack = asm::pack(
             Dest::new(Bank::Output, 0),
             asm::PackFmt::U8,
@@ -7686,7 +8080,7 @@ mod tests {
         .expect("pack");
         gxpwrite::write(
             &ProgramSpec::fragment(vec![sample, pack])
-                .with_parameters(vec![ParamSpec::sampler("tex0", 0)])
+                .with_parameters(vec![sampler])
                 .with_interpolants(vec![InterpolantSpec::texcoord(0, 4)])
                 .with_texture_control(vec![(4, 0)])
                 .with_default_uniform_regs(16)
@@ -7857,6 +8251,51 @@ mod tests {
                 planar_yuv: None,
             },
         }]);
+        textured
+    }
+
+    /// A fullscreen quad sampling a cube map along `direction`,
+    /// every face a solid colour in +X, -X, +Y, -Y, +Z, -Z
+    /// order.
+    fn cube_draw(direction: [f32; 3]) -> GxmDraw {
+        let mut textured = textured_draw(2, 0.0, 0.0);
+        let gxp = textured.gxp.as_mut().expect("gxp");
+        gxp.fprog = cube_fragment().into();
+        let corners: [[f32; 4]; 4] = [
+            [-1.0, -1.0, 0.0, 1.0],
+            [1.0, -1.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0, 1.0],
+            [-1.0, 1.0, 0.0, 1.0],
+        ];
+        let mut bytes = Vec::new();
+        for position in corners {
+            for value in position
+                .into_iter()
+                .chain([direction[0], direction[1], direction[2], 1.0])
+            {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        gxp.vertices = bytes.into();
+        let faces: [[u8; 4]; 6] = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 0, 255],
+            [0, 255, 255, 255],
+            [255, 0, 255, 255],
+        ];
+        let tex = &mut Arc::make_mut(&mut gxp.textures)[0].tex;
+        tex.width = 2;
+        tex.height = 2;
+        tex.faces = 6;
+        tex.row_bytes = 8;
+        tex.rgba = Texels::ready(
+            faces
+                .into_iter()
+                .flat_map(|face| face.repeat(4))
+                .collect(),
+        );
         textured
     }
 

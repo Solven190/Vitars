@@ -35,7 +35,7 @@ pub use draw::{draw_solid_colour, draw_textured_scene, SceneVertex};
 pub use gxm::{
     GxmChainOutcome, GxmChainTarget, GxmDepthWriteback, GxmSceneOutcome, GxmSceneRenderer, IneligibleReason,
 };
-pub use swapchain::{PresentOutcome, Presentation, Swapchain};
+pub use swapchain::{PresentOutcome, PresentTransform, Presentation, Swapchain};
 
 /// Why the direct Vulkan path could not open a usable device.
 #[derive(Debug)]
@@ -56,6 +56,9 @@ pub enum VulkanError {
     UnsupportedWindow(&'static str),
     /// The surface reports a zero extent: not sized yet, retry later.
     SurfaceUnsized,
+    /// The surface offers no geometric presentation transform to
+    /// draw against, only the platform-determined inherit.
+    UnsupportedTransform,
     /// A WGSL shader did not parse, validate or translate to SPIR-V.
     Shader(String),
     /// No memory type carries the properties a resource requires.
@@ -81,6 +84,9 @@ impl std::fmt::Display for VulkanError {
                 write!(f, "no direct Vulkan surface opener for {system} yet")
             }
             Self::SurfaceUnsized => write!(f, "Vulkan surface has no size yet"),
+            Self::UnsupportedTransform => {
+                write!(f, "Vulkan surface offers no geometric presentation transform")
+            }
             Self::Shader(why) => write!(f, "shader translation failed: {why}"),
             Self::NoMemoryType => write!(f, "no Vulkan memory type fits the resource"),
             Self::InvalidExtent => write!(f, "draw target extent is zero"),
@@ -422,6 +428,19 @@ impl Device {
         format: vk::Format,
         usage: vk::ImageUsageFlags,
     ) -> Option<vk::SampleCountFlags> {
+        self.image_format_properties(format, usage, vk::ImageCreateFlags::empty())
+            .map(|properties| properties.sample_counts)
+    }
+
+    /// What one optimally tiled 2D image of `format`, `usage`
+    /// and creation `flags` may be on this device, or `None`
+    /// when that combination is not supported at all.
+    pub(crate) fn image_format_properties(
+        &self,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        flags: vk::ImageCreateFlags,
+    ) -> Option<vk::ImageFormatProperties> {
         // SAFETY: the physical device came from this device's instance.
         unsafe {
             self.instance.instance.get_physical_device_image_format_properties(
@@ -430,11 +449,10 @@ impl Device {
                 vk::ImageType::TYPE_2D,
                 vk::ImageTiling::OPTIMAL,
                 usage,
-                vk::ImageCreateFlags::empty(),
+                flags,
             )
         }
         .ok()
-        .map(|properties| properties.sample_counts)
     }
 
     /// The logical device later slices create resources on.
