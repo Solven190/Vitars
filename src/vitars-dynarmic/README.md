@@ -117,9 +117,9 @@ model in places; every divergence must be listed, none silent.
   can still pass where hardware would fail STREX (the old engine's
   address-only monitor passed it too), and a value-changing plain
   store fails STREX where the old engine would have stored.
-- FPSCR: mode bits and cumulative bits are modelled, exception
-  enables read back 0, ASIMD FP can leak cumulative bits, and
-  FPSID/FPEXC/MVFR read as undefined. CP15 ID/cache/PMU registers
+- FPSCR: mode bits and cumulative bits are modelled. Exception
+  enables read back 0 and FPSID/FPEXC/MVFR are undefined in user
+  mode, both as on Cortex-A9. ASIMD FP can leak cumulative bits. CP15 ID/cache/PMU registers
   are shim-provided; I-cache maintenance (`c7, c5`, plus the
   inner-shareable whole-cache `c7, c1` ICIALLUIS/BPIALLIS)
   invalidates compiled code (own cache in the shim, broadcast by

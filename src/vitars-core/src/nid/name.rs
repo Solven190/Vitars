@@ -1521,6 +1521,7 @@ pub fn name(func_nid: u32) -> &'static str {
         tm::CLOSE_SEMA => "sceKernelCloseSema",
         tm::CLOSE_EVENT_FLAG => "sceKernelCloseEventFlag",
         tm::CHANGE_THREAD_VFP_EXCEPTION => "sceKernelChangeThreadVfpException",
+        tm::GET_CURRENT_THREAD_VFP_EXCEPTION => "sceKernelGetCurrentThreadVfpException",
         s::FREE_MEM_BLOCK => "sceKernelFreeMemBlock",
         d::WAIT_VBLANK_START_MULTI => "sceDisplayWaitVblankStartMulti",
         d::WAIT_VBLANK_START => "sceDisplayWaitVblankStart",

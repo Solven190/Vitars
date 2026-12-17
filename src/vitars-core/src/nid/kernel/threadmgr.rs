@@ -34,10 +34,13 @@ pub const CLOSE_SEMA: u32 = 0xA2D8_1F9E;
 /// `sceKernelCloseEventFlag`: releases a reference to an event flag, like
 /// `CLOSE_SEMA`.
 pub const CLOSE_EVENT_FLAG: u32 = 0x9A68_F547;
-/// `sceKernelChangeThreadVfpException`: sets which VFP/NEON floating-point
-/// exceptions trap for the calling thread. We compute IEEE arithmetic without
-/// trapping, so this only records intent; it never changes numeric results.
+/// `sceKernelChangeThreadVfpException`: changes the calling thread's VFP
+/// exception mask, in FPSCR cumulative-bit positions. Recorded for the
+/// getter; Cortex-A9 trap enables are unimplemented, so nothing traps.
 pub const CHANGE_THREAD_VFP_EXCEPTION: u32 = 0xCC18_FBAE;
+/// `sceKernelGetCurrentThreadVfpException`: the calling thread's VFP
+/// exception mask.
+pub const GET_CURRENT_THREAD_VFP_EXCEPTION: u32 = 0xA37A_6057;
 pub const CHANGE_THREAD_PRIORITY: u32 = 0xBD01_39F2;
 pub const CHANGE_THREAD_PRIORITY2: u32 = 0xC5FF_CA61;
 /// SceLibKernel's `...Mask2`: the mask, with 0 ("default") answered as the user set.

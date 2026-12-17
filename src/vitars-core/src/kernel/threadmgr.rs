@@ -77,17 +77,24 @@ pub(super) fn delete_thread(st: &mut VitaState, thid: i32) -> i32 {
     }
 }
 
-/// int sceKernelChangeThreadVfpException(int clearMask, int setMask)
+/// int sceKernelChangeThreadVfpException(SceUInt32 clear, SceUInt32 set)
 ///
-/// Selects which VFP/NEON floating-point exceptions (invalid, div-by-zero, overflow,
-/// underflow, inexact, input-denormal) trap for the calling thread by clearing then
-/// setting bits in its FPSCR exception-enable field. We evaluate every float and NEON
-/// op with standard non-trapping IEEE semantics (no host trap is ever raised), so this
-/// only records intent - it never changes a numeric result or control flow. Accepted
-/// with success. Returns 0.
+/// Changes the calling thread's VFP exception mask: `set | (mask & ~clear)`,
+/// in FPSCR cumulative-bit positions (`SCE_KERNEL_VFP_EXCP_*`, QC included).
+/// Foreign or overlapping bits are refused; see
+/// [`VitaState::change_current_vfp_exception`].
 #[hostcall]
-pub(super) fn change_thread_vfp_exception(_clear_mask: i32, _set_mask: i32) -> i32 {
-    0
+pub(super) fn change_thread_vfp_exception(st: &mut VitaState, clear: u32, set: u32) -> i32 {
+    st.change_current_vfp_exception(clear, set)
+}
+
+/// int sceKernelGetCurrentThreadVfpException(void)
+///
+/// The calling thread's VFP exception mask, as last changed by
+/// [`change_thread_vfp_exception`].
+#[hostcall]
+pub(super) fn get_current_thread_vfp_exception(st: &mut VitaState) -> i32 {
+    st.current_vfp_exception() as i32
 }
 
 /// int sceKernelCheckCallback(void)
@@ -727,5 +734,91 @@ mod thread_event_tests {
             run(&mut st, &mut bytes, 0x88DD_1BC8, [uid, 0x200, 0, 0]),
             0x8002_8190
         );
+    }
+}
+
+#[cfg(test)]
+mod vfp_exception_tests {
+    use crate::host_calls::VitaState;
+    use crate::world::DeterministicWorld;
+    use crate::{REG_COUNT, SP, SliceMemory, SvcOutcome, VFP_ARG_COUNT};
+
+    const CHANGE: u32 = 0xCC18_FBAE; // sceKernelChangeThreadVfpException
+    const GET: u32 = 0xA37A_6057; // sceKernelGetCurrentThreadVfpException
+    const INVALID_ARGUMENT: u32 = 0x8002_0005;
+
+    fn run(st: &mut VitaState, nid: u32, args: [u32; 2]) -> u32 {
+        let mut regs = [0u32; REG_COUNT];
+        regs[..2].copy_from_slice(&args);
+        regs[SP] = 0x800;
+        let mut vfp = [0u32; VFP_ARG_COUNT];
+        let mut bytes = vec![0u8; 0x1000];
+        let mut mem = SliceMemory(&mut bytes);
+        let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        let out = super::super::dispatch(0, nid, &mut ctx, st);
+        assert!(
+            matches!(out, SvcOutcome::Continue),
+            "{nid:#010x} must dispatch, not stop the run"
+        );
+        regs[0]
+    }
+
+    /// The mask is the calling thread's own, in FPSCR cumulative-bit
+    /// positions: set then clear, read back through the getter, and a
+    /// second thread starts at zero rather than inheriting it.
+    #[test]
+    fn vfp_exception_mask_is_per_thread_and_reads_back() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        assert_eq!(run(&mut st, GET, [0, 0]), 0, "starts clear");
+        // Set DZC and QC; the change itself succeeds with SCE_OK.
+        assert_eq!(run(&mut st, CHANGE, [0, 0x0800_0002]), 0);
+        assert_eq!(run(&mut st, GET, [0, 0]), 0x0800_0002);
+        // Clear DZC, set IOC: untouched bits survive.
+        assert_eq!(run(&mut st, CHANGE, [0x2, 0x1]), 0);
+        assert_eq!(run(&mut st, GET, [0, 0]), 0x0800_0001);
+        // A worker thread has its own mask, starting clear.
+        let worker = st.create_thread(0x2000, 0x1000, 0xA0, 0, 0);
+        st.set_current(worker);
+        assert_eq!(run(&mut st, GET, [0, 0]), 0, "worker starts clear");
+        assert_eq!(run(&mut st, CHANGE, [0, 0x10]), 0);
+        assert_eq!(run(&mut st, GET, [0, 0]), 0x10);
+        st.set_current(crate::host_calls::MAIN_THID);
+        assert_eq!(run(&mut st, GET, [0, 0]), 0x0800_0001, "main untouched");
+    }
+
+    /// Bits outside `SCE_KERNEL_VFP_EXCP_ALL` (the FPSCR cumulative
+    /// bits and QC) and a bit named in both masks are refused, and a
+    /// refused change leaves the mask as it was.
+    #[test]
+    fn vfp_exception_mask_refuses_foreign_and_overlapping_bits() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        assert_eq!(run(&mut st, CHANGE, [0, 0x80]), 0, "IDC is a real bit");
+        for (clear, set) in [(0, 0x20), (0x40, 0), (0, 0x100), (0x1, 0x1), (0, u32::MAX)] {
+            assert_eq!(
+                run(&mut st, CHANGE, [clear, set]),
+                INVALID_ARGUMENT,
+                "clear={clear:#x} set={set:#x}"
+            );
+            assert_eq!(run(&mut st, GET, [0, 0]), 0x80, "mask unchanged");
+        }
+        // Every real bit at once is accepted.
+        assert_eq!(run(&mut st, CHANGE, [0, 0x0800_009F]), 0);
+        assert_eq!(run(&mut st, GET, [0, 0]), 0x0800_009F);
+    }
+
+    /// A callback delivery runs on a synthetic thread with no record: it
+    /// sees a zero mask, a valid change succeeds but is discarded, and
+    /// validation still applies.
+    #[test]
+    fn vfp_exception_mask_in_a_callback_delivery_is_zero_and_discarded() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        assert_eq!(run(&mut st, CHANGE, [0, 0x2]), 0, "owner sets DZC");
+        st.set_current(0x7FFF_0000);
+        assert_eq!(run(&mut st, GET, [0, 0]), 0, "callback sees zero");
+        assert_eq!(run(&mut st, CHANGE, [0, 0x1]), 0, "valid change succeeds");
+        assert_eq!(run(&mut st, GET, [0, 0]), 0, "and is discarded");
+        assert_eq!(run(&mut st, CHANGE, [0, 0x20]), INVALID_ARGUMENT);
+        st.set_current(crate::host_calls::MAIN_THID);
+        assert_eq!(run(&mut st, GET, [0, 0]), 0x2, "owner mask untouched");
     }
 }

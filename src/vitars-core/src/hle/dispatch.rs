@@ -1312,6 +1312,9 @@ fn dispatch_inner(
         tm_nid::CLOSE_SEMA => cont!(sync::close_sema(ctx, st)),
         tm_nid::CLOSE_EVENT_FLAG => cont!(sync::close_event_flag(ctx, st)),
         tm_nid::CHANGE_THREAD_VFP_EXCEPTION => cont!(threadmgr::change_thread_vfp_exception(ctx, st)),
+        tm_nid::GET_CURRENT_THREAD_VFP_EXCEPTION => {
+            cont!(threadmgr::get_current_thread_vfp_exception(ctx, st))
+        }
         sync_nid::CREATE_SIMPLE_EVENT => cont!(sync::create_simple_event(ctx, st)),
         sync_nid::DELETE_SIMPLE_EVENT => cont!(sync::delete_simple_event(ctx, st)),
         sync_nid::SET_EVENT => cont!(sync::set_event(ctx, st)),

@@ -40,6 +40,7 @@ impl VitaState {
             flip_candidates: std::collections::HashSet::new(),
             exec_request: None,
             main_signals: 0,
+            main_vfp_exception: 0,
             quantum_count: 0,
             shader_patcher: ShaderPatcherRecords::default(),
             program_memos: ProgramMemos::default(),

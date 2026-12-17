@@ -115,6 +115,10 @@ struct ThreadRec {
     /// `sceKernelWaitSignal`. A counter, not a flag: the kernel counts sends, and a
     /// producer that signals twice before the consumer runs must not lose one.
     signals: u32,
+    /// The thread's VFP exception mask (`sceKernelChangeThreadVfpException`), in
+    /// FPSCR cumulative-bit positions. Recorded for the getter; no trap is ever
+    /// raised from it - Cortex-A9 FPSCR trap enables are unimplemented.
+    vfp_exception: u32,
 }
 
 /// EVERY GUEST STACK THE HOST HAS HANDED OUT, as `[lo, hi)` guest addresses: the main
@@ -831,6 +835,9 @@ pub struct VitaState {
     /// The INITIAL thread's pending `sceKernelSendSignal` latch - it has no create record to
     /// carry one (see [`Self::send_signal`]).
     main_signals: u32,
+    /// The initial thread's VFP exception mask; it has no create record to carry
+    /// one (see [`ThreadRec::vfp_exception`]).
+    main_vfp_exception: u32,
     /// `(thread id, first scene index, one past the last)` of the batch a blocked
     /// `sceGxmEndScene` is waiting on - see `complete_scene_async`.
     pub pending_early: Option<(i32, usize, usize)>,

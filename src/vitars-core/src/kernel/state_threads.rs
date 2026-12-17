@@ -171,6 +171,7 @@ impl VitaState {
             attr,
             cpu_affinity,
             signals: 0,
+            vfp_exception: 0,
         });
         uid
     }
@@ -292,6 +293,7 @@ impl VitaState {
             attr: 0,
             cpu_affinity: 0,
             signals: 0,
+            vfp_exception: 0,
         });
         uid
     }
@@ -793,6 +795,55 @@ impl VitaState {
             Some(t) if t.cpu_affinity == 0 => crate::vita::threadmgr::CPU_MASK_USER_ALL,
             Some(t) => t.cpu_affinity,
             None => SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID as i32,
+        }
+    }
+
+    /// The calling thread's VFP exception mask
+    /// (`sceKernelGetCurrentThreadVfpException`), in FPSCR cumulative-bit
+    /// positions. A fiber answers with its runner's mask: on hardware it is
+    /// that thread, sharing its kernel TLS word. A callback delivery, which
+    /// runs on a synthetic thread here, reads zero, as a callback does on
+    /// hardware.
+    pub fn current_vfp_exception(&self) -> u32 {
+        let target = self.logical_thread(self.current);
+        if target == MAIN_THID {
+            return self.main_vfp_exception;
+        }
+        self.threads
+            .iter()
+            .find(|t| t.uid == target)
+            .map_or(0, |t| t.vfp_exception)
+    }
+
+    /// Change the calling thread's VFP exception mask
+    /// (`sceKernelChangeThreadVfpException`): `mask = set | (mask & ~clear)`.
+    /// Only the `SCE_KERNEL_VFP_EXCP_*` bits - the FPSCR cumulative bits and
+    /// QC, `0x0800_009F` in all - may be named, and no bit may be both
+    /// cleared and set; anything else is `SCE_KERNEL_ERROR_INVALID_ARGUMENT`
+    /// and leaves the mask alone. The mask is recorded for the getter only:
+    /// Cortex-A9 FPSCR trap enables are unimplemented and read back zero, so
+    /// no floating-point operation ever traps from it.
+    pub fn change_current_vfp_exception(&mut self, clear: u32, set: u32) -> i32 {
+        const VFP_EXCP_ALL: u32 = 0x0800_009F;
+        const ERR_INVALID_ARGUMENT: u32 = 0x8002_0005;
+        if (clear | set) & !VFP_EXCP_ALL != 0 || clear & set != 0 {
+            return ERR_INVALID_ARGUMENT as i32;
+        }
+        let target = self.logical_thread(self.current);
+        if target == MAIN_THID {
+            self.main_vfp_exception = set | (self.main_vfp_exception & !clear);
+            return 0;
+        }
+        match self.threads.iter_mut().find(|t| t.uid == target) {
+            Some(t) => {
+                t.vfp_exception = set | (t.vfp_exception & !clear);
+                0
+            }
+            // A callback delivery runs on a synthetic thread with no record.
+            // On hardware a callback sees a zero mask and its changes are
+            // discarded when the owner resumes, so a valid change succeeds
+            // and records nothing; the getter likewise reads zero.
+            None => 0,
         }
     }
 
