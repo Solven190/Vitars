@@ -15,12 +15,11 @@
 //! and falls back to wgpu on the same window if it cannot open or a
 //! present fails, so a host without Vulkan - and every run without the
 //! knob - renders exactly as before. A CPU frame and a fresh guest GXM
-//! frame present as a textured quad; the GXM frame is rasterised by the
-//! software oracle until scene draws migrate onto Vulkan pipelines.
-//! `gxm` is that migration's first half: eligible guest scenes drawn
-//! whole through recompiled-shader Vulkan pipelines into an offscreen
-//! target, refused whole with a named reason otherwise. Wiring it into
-//! the Android loop is the next slice.
+//! frame present as a textured quad. `gxm` draws eligible guest
+//! scenes whole through recompiled-shader Vulkan pipelines into an
+//! offscreen target, refused whole with a named reason otherwise;
+//! the Android loop routes a fresh single-scene frame through it and
+//! keeps every other frame on the whole-frame software picture.
 
 use std::ffi::CStr;
 

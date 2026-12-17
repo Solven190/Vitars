@@ -7,10 +7,10 @@
 //! the linked GXP pair, or not at all. Anything this slice cannot
 //! reproduce exactly is named by [`IneligibleReason`] and the caller
 //! falls back whole-frame, so a partial or approximated scene can never
-//! reach the screen. The shipped Android frame still presents the
-//! software picture behind `VITARS_VULKAN_PRESENT`; wiring this renderer
-//! into that loop is the next slice, and this one proves the draws
-//! themselves by reading the offscreen target back.
+//! reach the screen. Behind `VITARS_VULKAN_PRESENT` the Android loop
+//! draws an eligible single-scene frame through this renderer and
+//! presents the target read back here as its picture; every other
+//! frame keeps the whole-frame software picture.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -693,6 +693,9 @@ struct PlannedScene {
 /// render pass is cached with them: pipelines are created against it,
 /// so replacing it clears them, after an idle.
 struct GxmState {
+    /// The device the caches were created on. A clone of its handle,
+    /// not a borrow, so a renderer can be retained beside the
+    /// presentation that owns the device.
     device: ash::Device,
     pipelines: Vec<CachedPipeline>,
     samplers: HashMap<SamplerKey, vk::Sampler>,
@@ -702,21 +705,23 @@ struct GxmState {
 
 impl Drop for GxmState {
     fn drop(&mut self) {
-        // SAFETY: the renderer that owns this state borrows the device
-        // for its whole life, so the device is still live here; idling
-        // first means nothing submitted through the caches still runs.
-        let _ = unsafe { self.device.device_wait_idle() };
+        let device = &self.device;
+        // SAFETY: the contract on `GxmSceneRenderer` is that it is
+        // dropped before the device its caches were created on, so the
+        // device is still live here; idling first means nothing
+        // submitted through the caches still runs.
+        let _ = unsafe { device.device_wait_idle() };
         for pipeline in &self.pipelines {
-            pipeline.destroy(&self.device);
+            pipeline.destroy(device);
         }
         // SAFETY: as above; samplers and the pass were created on this
         // device and nothing uses them after the idle.
         unsafe {
             for sampler in self.samplers.values() {
-                self.device.destroy_sampler(*sampler, None);
+                device.destroy_sampler(*sampler, None);
             }
             if let Some((_, pass)) = self.render_pass {
-                self.device.destroy_render_pass(pass, None);
+                device.destroy_render_pass(pass, None);
             }
         }
     }
@@ -724,16 +729,20 @@ impl Drop for GxmState {
 
 /// Draws eligible GXM scenes on direct Vulkan pipelines, keeping the
 /// pipeline cache, sampler cache and clip verdict across scenes. The
-/// device is borrowed: the renderer must be dropped before it.
-pub struct GxmSceneRenderer<'a> {
-    device: &'a Device,
+/// device is handed to each draw rather than borrowed for the
+/// renderer's life, so the renderer can be retained beside the
+/// presentation that owns the device; in exchange the caller keeps
+/// two rules the borrow used to enforce: every draw names the device
+/// the renderer was created for (a different one is refused by name,
+/// because the caches hold its handles), and the renderer is dropped
+/// before that device.
+pub struct GxmSceneRenderer {
     state: GxmState,
 }
 
-impl<'a> GxmSceneRenderer<'a> {
-    pub fn new(device: &'a Device) -> Self {
+impl GxmSceneRenderer {
+    pub fn new(device: &Device) -> Self {
         Self {
-            device,
             state: GxmState {
                 device: device.handle().clone(),
                 pipelines: Vec::new(),
@@ -758,45 +767,54 @@ impl<'a> GxmSceneRenderer<'a> {
     /// preserved.
     pub fn draw_scene(
         &mut self,
+        device: &Device,
         scene: &RenderScene,
         clear: [f32; 4],
     ) -> Result<GxmSceneOutcome, VulkanError> {
         if !clear.iter().all(|channel| channel.is_finite()) {
             return Err(VulkanError::InvalidDraw("clear colour is not finite"));
         }
-        let planned = match self.plan_scene(scene, clear) {
+        if self.state.device.handle() != device.handle().handle() {
+            return Err(VulkanError::InvalidDraw(
+                "scene renderer caches belong to another Vulkan device",
+            ));
+        }
+        let planned = match self.plan_scene(device, scene, clear) {
             Ok(planned) => planned,
             Err(PlanError::Ineligible(reason)) => {
                 return Ok(GxmSceneOutcome::Ineligible(reason));
             }
             Err(PlanError::Vulkan(error)) => return Err(error),
         };
-        let pixels = self.execute(&planned)?;
+        let pixels = self.execute(device, &planned)?;
         Ok(GxmSceneOutcome::Drawn(pixels))
     }
 
     /// The offscreen render pass for `depth_format`, created once.
     /// Colour clears and stores, depth and stencil clear and are
     /// discarded; the colour image is left in colour-attachment
-    /// layout for the caller's barrier (readback here, sampling when
-    /// presentation wiring lands).
-    fn render_pass(&mut self, depth_format: vk::Format) -> Result<vk::RenderPass, VulkanError> {
+    /// layout for the caller's barrier (the readback in `execute`).
+    fn render_pass(
+        &mut self,
+        device: &Device,
+        depth_format: vk::Format,
+    ) -> Result<vk::RenderPass, VulkanError> {
         if let Some((format, pass)) = self.state.render_pass {
             if format == depth_format {
                 return Ok(pass);
             }
             // Pipelines name the old pass; they go first, after an idle.
-            self.device.wait_idle()?;
+            device.wait_idle()?;
             for pipeline in &self.state.pipelines {
-                pipeline.destroy(self.device.handle());
+                pipeline.destroy(device.handle());
             }
             self.state.pipelines.clear();
             // SAFETY: idled above, and the pipelines built against the
             // pass are gone.
-            unsafe { self.device.handle().destroy_render_pass(pass, None) };
+            unsafe { device.handle().destroy_render_pass(pass, None) };
             self.state.render_pass = None;
         }
-        let d = self.device.handle();
+        let d = device.handle();
         let attachments = [
             vk::AttachmentDescription::default()
                 .format(vk::Format::R8G8B8A8_UNORM)
@@ -875,7 +893,7 @@ impl<'a> GxmSceneRenderer<'a> {
         Ok(pass)
     }
 
-    fn sampler(&mut self, key: SamplerKey) -> PlanResult<vk::Sampler> {
+    fn sampler(&mut self, device: &Device, key: SamplerKey) -> PlanResult<vk::Sampler> {
         if let Some(sampler) = self.state.samplers.get(&key) {
             return Ok(*sampler);
         }
@@ -905,8 +923,8 @@ impl<'a> GxmSceneRenderer<'a> {
             .max_lod(f32::from_bits(key.max_lod_bits))
             .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK);
         // SAFETY: info outlives the call.
-        let sampler = unsafe { self.device.handle().create_sampler(&info, None) }
-            .map_err(VulkanError::from)?;
+        let sampler =
+            unsafe { device.handle().create_sampler(&info, None) }.map_err(VulkanError::from)?;
         self.state.samplers.insert(key, sampler);
         Ok(sampler)
     }
@@ -934,11 +952,12 @@ fn descriptor_layout(
     Ok(unsafe { device.create_descriptor_set_layout(&info, None) }?)
 }
 
-impl GxmSceneRenderer<'_> {
+impl GxmSceneRenderer {
     /// The cached pipeline for `key`, creating it from the linked
     /// module on a miss. Creation failure frees exactly what was made.
     fn pipeline(
         &mut self,
+        device: &Device,
         key: PipelineKey,
         linked: &vitars_shader::LinkedProgram,
         gxp: &GxpRecompile,
@@ -961,7 +980,7 @@ impl GxmSceneRenderer<'_> {
             .ok_or(IneligibleReason::ClipFixup)?;
         let wgsl = vitars_shader::wgsl::hoist_diagnostics(&wgsl);
         let words = wgsl_to_spirv(&wgsl).map_err(|_| IneligibleReason::LinkFailed)?;
-        let d = self.device.handle().clone();
+        let d = device.handle().clone();
 
         let mut layouts = [vk::DescriptorSetLayout::null(); 4];
         let mut module = vk::ShaderModule::null();
@@ -1252,25 +1271,30 @@ fn sa_bytes(source: &[u8], lanes: u32) -> Vec<u8> {
     out
 }
 
-impl GxmSceneRenderer<'_> {
+impl GxmSceneRenderer {
     /// Plan a whole scene, or refuse it whole. No scene resource is
     /// created here; pipelines and samplers may enter their caches,
     /// which is safe whether or not the scene then draws.
-    fn plan_scene(&mut self, scene: &RenderScene, clear: [f32; 4]) -> PlanResult<PlannedScene> {
+    fn plan_scene(
+        &mut self,
+        device: &Device,
+        scene: &RenderScene,
+        clear: [f32; 4],
+    ) -> PlanResult<PlannedScene> {
         // Cache bounds clear wholesale between scenes, never mid-plan:
         // planned draws name pipelines by index, and the previous
         // execution has already waited its fence.
         if self.state.pipelines.len() >= 512 || self.state.samplers.len() >= 256 {
-            let _queue = self.device.lock_queue();
-            self.device.wait_idle()?;
+            let _queue = device.lock_queue();
+            device.wait_idle()?;
             for pipeline in &self.state.pipelines {
-                pipeline.destroy(self.device.handle());
+                pipeline.destroy(device.handle());
             }
             self.state.pipelines.clear();
             // SAFETY: idled above; nothing submitted uses the samplers.
             unsafe {
                 for sampler in self.state.samplers.values() {
-                    self.device.handle().destroy_sampler(*sampler, None);
+                    device.handle().destroy_sampler(*sampler, None);
                 }
             }
             self.state.samplers.clear();
@@ -1326,9 +1350,9 @@ impl GxmSceneRenderer<'_> {
                 return refuse(IneligibleReason::DepthLoad);
             }
         }
-        check_target_extent(self.device, target.width, target.height)
+        check_target_extent(device, target.width, target.height)
             .map_err(|_| IneligibleReason::ResourceLimit)?;
-        let limits = self.device.limits();
+        let limits = device.limits();
         if limits.max_bound_descriptor_sets < 4 {
             return refuse(IneligibleReason::ResourceLimit);
         }
@@ -1339,19 +1363,19 @@ impl GxmSceneRenderer<'_> {
                 vk::Format::D32_SFLOAT,
                 vk::Format::D16_UNORM,
             ]
-            .map(|format| (format, self.device.format_features(format))),
+            .map(|format| (format, device.format_features(format))),
         )
         .ok_or(IneligibleReason::ResourceLimit)?;
         // The colour target itself must attach and read back, and the
         // sampled formats below must sample; checked per format where
         // used, this one up front.
-        let colour_features = self.device.format_features(vk::Format::R8G8B8A8_UNORM);
+        let colour_features = device.format_features(vk::Format::R8G8B8A8_UNORM);
         if !colour_features.contains(
             vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_SRC,
         ) {
             return refuse(IneligibleReason::ResourceLimit);
         }
-        let render_pass = self.render_pass(depth_format)?;
+        let render_pass = self.render_pass(device, depth_format)?;
         let uniform_align = (limits.min_uniform_buffer_offset_alignment as usize).max(16);
 
         let mut planned = PlannedScene {
@@ -1379,6 +1403,7 @@ impl GxmSceneRenderer<'_> {
                 continue;
             }
             let planned_draw = self.plan_draw(
+                device,
                 scene,
                 draw,
                 depth_format,
@@ -1417,6 +1442,7 @@ impl GxmSceneRenderer<'_> {
     #[allow(clippy::too_many_arguments)]
     fn plan_draw(
         &mut self,
+        device: &Device,
         scene: &RenderScene,
         draw: &GxmDraw,
         depth_format: vk::Format,
@@ -1597,7 +1623,7 @@ impl GxmSceneRenderer<'_> {
             two_sided: gxp.two_sided,
             depth_format,
         };
-        let pipeline = self.pipeline(key, &linked, gxp, render_pass)?;
+        let pipeline = self.pipeline(device, key, &linked, gxp, render_pass)?;
 
         // Vertices, repacked.
         let guest_stride = gxp.vertex_stride as usize;
@@ -1721,16 +1747,21 @@ impl GxmSceneRenderer<'_> {
             let Some(bound) = gxp.textures.iter().find(|t| t.unit == *unit) else {
                 return refuse(IneligibleReason::Texture);
             };
-            let texture = self.plan_texture(scene, &bound.tex, limits, planned, texture_index)?;
-            let sampler = self.sampler(SamplerKey {
-                min_linear: bound.tex.min_filter_linear,
-                mag_linear: bound.tex.mag_filter_linear,
-                mip_linear: bound.tex.mip_filter != 0,
-                addr_u: bound.tex.addr_mode_u,
-                addr_v: bound.tex.addr_mode_v,
-                lod_min: effective_lod_min(bound.tex.lod_min, planned.textures[texture].levels),
-                max_lod_bits: (planned.textures[texture].levels.saturating_sub(1) as f32).to_bits(),
-            })?;
+            let texture =
+                self.plan_texture(device, scene, &bound.tex, limits, planned, texture_index)?;
+            let sampler = self.sampler(
+                device,
+                SamplerKey {
+                    min_linear: bound.tex.min_filter_linear,
+                    mag_linear: bound.tex.mag_filter_linear,
+                    mip_linear: bound.tex.mip_filter != 0,
+                    addr_u: bound.tex.addr_mode_u,
+                    addr_v: bound.tex.addr_mode_v,
+                    lod_min: effective_lod_min(bound.tex.lod_min, planned.textures[texture].levels),
+                    max_lod_bits: (planned.textures[texture].levels.saturating_sub(1) as f32)
+                        .to_bits(),
+                },
+            )?;
             textures.push((i as u32 * 2, texture, sampler));
         }
 
@@ -1799,6 +1830,7 @@ impl GxmSceneRenderer<'_> {
 
     fn plan_texture(
         &mut self,
+        device: &Device,
         scene: &RenderScene,
         texture: &GxmTexture,
         limits: &vk::PhysicalDeviceLimits,
@@ -1847,7 +1879,7 @@ impl GxmSceneRenderer<'_> {
         } else {
             vk::Format::R8G8B8A8_UNORM
         };
-        let features = self.device.format_features(format);
+        let features = device.format_features(format);
         let mut required =
             vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_DST;
         if texture.min_filter_linear || texture.mag_filter_linear || texture.mip_filter != 0 {
@@ -2022,15 +2054,15 @@ impl Drop for SceneResources {
     }
 }
 
-impl GxmSceneRenderer<'_> {
+impl GxmSceneRenderer {
     /// Create the scene's resources, record uploads and draws, submit,
     /// wait, and read the target back.
-    fn execute(&mut self, planned: &PlannedScene) -> Result<Vec<u8>, VulkanError> {
-        let render_pass = self.render_pass(planned.depth_format)?;
-        let d = self.device.handle().clone();
+    fn execute(&mut self, device: &Device, planned: &PlannedScene) -> Result<Vec<u8>, VulkanError> {
+        let render_pass = self.render_pass(device, planned.depth_format)?;
+        let d = device.handle().clone();
         let mut res = SceneResources::new(&d);
         (res.colour_image, res.colour_memory, res.colour_view) = create_image(
-            self.device,
+            device,
             planned.width,
             planned.height,
             vk::Format::R8G8B8A8_UNORM,
@@ -2040,7 +2072,7 @@ impl GxmSceneRenderer<'_> {
             vk::ImageAspectFlags::COLOR,
         )?;
         (res.depth_image, res.depth_memory, res.depth_view) = create_image(
-            self.device,
+            device,
             planned.width,
             planned.height,
             planned.depth_format,
@@ -2059,34 +2091,28 @@ impl GxmSceneRenderer<'_> {
 
         let arena_size = (planned.arena.len() as u64).max(16);
         (res.arena_buffer, res.arena_memory) = host_buffer(
-            self.device,
+            device,
             arena_size,
             vk::BufferUsageFlags::VERTEX_BUFFER
                 | vk::BufferUsageFlags::INDEX_BUFFER
                 | vk::BufferUsageFlags::UNIFORM_BUFFER,
         )?;
         if !planned.arena.is_empty() {
-            write_host(self.device, res.arena_memory, &planned.arena)?;
+            write_host(device, res.arena_memory, &planned.arena)?;
         }
         let staging_size = (planned.staging.len() as u64).max(16);
-        (res.staging_buffer, res.staging_memory) = host_buffer(
-            self.device,
-            staging_size,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-        )?;
+        (res.staging_buffer, res.staging_memory) =
+            host_buffer(device, staging_size, vk::BufferUsageFlags::TRANSFER_SRC)?;
         if !planned.staging.is_empty() {
-            write_host(self.device, res.staging_memory, &planned.staging)?;
+            write_host(device, res.staging_memory, &planned.staging)?;
         }
         let readback_size = planned.width as u64 * planned.height as u64 * 4;
-        (res.readback_buffer, res.readback_memory) = host_buffer(
-            self.device,
-            readback_size,
-            vk::BufferUsageFlags::TRANSFER_DST,
-        )?;
+        (res.readback_buffer, res.readback_memory) =
+            host_buffer(device, readback_size, vk::BufferUsageFlags::TRANSFER_DST)?;
 
         for texture in &planned.textures {
             res.textures.push(create_image_levels(
-                self.device,
+                device,
                 texture.width,
                 texture.height,
                 texture.levels,
@@ -2197,8 +2223,7 @@ impl GxmSceneRenderer<'_> {
             draw_sets.push(sets);
         }
 
-        let family = self
-            .device
+        let family = device
             .candidate()
             .graphics_family
             .expect("selection only picks a graphics family");
@@ -2215,7 +2240,7 @@ impl GxmSceneRenderer<'_> {
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         // SAFETY: the command buffer was just allocated.
         unsafe { d.begin_command_buffer(command, &begin_info) }?;
-        self.record(planned, &res, render_pass, command, &draw_sets);
+        self.record(device, planned, &res, render_pass, command, &draw_sets);
         // SAFETY: recording continues on the live command buffer.
         unsafe { d.end_command_buffer(command) }?;
 
@@ -2225,11 +2250,11 @@ impl GxmSceneRenderer<'_> {
         let commands = [command];
         let submit = vk::SubmitInfo::default().command_buffers(&commands);
         {
-            let _queue = self.device.lock_queue();
+            let _queue = device.lock_queue();
             res.submitted = true;
             // SAFETY: submit outlives the call; the queue lock is held
             // and everything recorded outlives the fence wait.
-            unsafe { d.queue_submit(self.device.graphics_queue(), &[submit], res.fence) }?;
+            unsafe { d.queue_submit(device.graphics_queue(), &[submit], res.fence) }?;
             // SAFETY: the fence was just submitted on this device.
             unsafe { d.wait_for_fences(&[res.fence], true, u64::MAX) }?;
             res.submitted = false;
@@ -2253,13 +2278,14 @@ impl GxmSceneRenderer<'_> {
 
     fn record(
         &self,
+        device: &Device,
         planned: &PlannedScene,
         res: &SceneResources,
         render_pass: vk::RenderPass,
         command: vk::CommandBuffer,
         draw_sets: &[[vk::DescriptorSet; 4]],
     ) {
-        let d = self.device.handle();
+        let d = device.handle();
         // SAFETY: recording on the live command buffer; every resource
         // named outlives the submission through `res`, the pipeline
         // cache and the sampler cache.
@@ -2909,10 +2935,18 @@ mod tests {
         // A solid guest-shader triangle, then the same scene again:
         // the pipeline cache must not grow.
         let red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
-        let pixels = drawn(renderer.draw_scene(&red, clear).expect("red scene"));
+        let pixels = drawn(
+            renderer
+                .draw_scene(&device, &red, clear)
+                .expect("red scene"),
+        );
         assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
         assert_eq!(renderer.cached_pipelines(), 1);
-        let pixels = drawn(renderer.draw_scene(&red, clear).expect("red scene again"));
+        let pixels = drawn(
+            renderer
+                .draw_scene(&device, &red, clear)
+                .expect("red scene again"),
+        );
         assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
         assert_eq!(renderer.cached_pipelines(), 1);
 
@@ -2921,7 +2955,11 @@ mod tests {
         blended.gxp.as_mut().expect("gxp").blend_state = [15, 1, 1, 4, 5, 4, 5];
         let pixels = drawn(
             renderer
-                .draw_scene(&scene(vec![draw([1.0, 0.0, 0.0, 1.0]), blended]), clear)
+                .draw_scene(
+                    &device,
+                    &scene(vec![draw([1.0, 0.0, 0.0, 1.0]), blended]),
+                    clear,
+                )
                 .expect("blend scene"),
         );
         assert_eq!(texel(&pixels, 0, 0), [128, 128, 0, 191]);
@@ -2931,7 +2969,7 @@ mod tests {
         cw.gxp.as_mut().expect("gxp").cull_mode = 1;
         let pixels = drawn(
             renderer
-                .draw_scene(&scene(vec![cw]), clear)
+                .draw_scene(&device, &scene(vec![cw]), clear)
                 .expect("cw scene"),
         );
         assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
@@ -2939,7 +2977,7 @@ mod tests {
         ccw.gxp.as_mut().expect("gxp").cull_mode = 2;
         let pixels = drawn(
             renderer
-                .draw_scene(&scene(vec![ccw]), clear)
+                .draw_scene(&device, &scene(vec![ccw]), clear)
                 .expect("ccw scene"),
         );
         assert_eq!(texel(&pixels, 0, 0), [0, 0, 0, 255]);
@@ -2972,7 +3010,7 @@ mod tests {
         ];
         let pixels = drawn(
             renderer
-                .draw_scene(&scene(vec![mark, paint]), clear)
+                .draw_scene(&device, &scene(vec![mark, paint]), clear)
                 .expect("stencil scene"),
         );
         assert_eq!(texel(&pixels, 0, 0), [0, 255, 0, 255]);
@@ -2983,7 +3021,7 @@ mod tests {
         half.viewport = half.gxp.as_ref().expect("gxp").viewport;
         let pixels = drawn(
             renderer
-                .draw_scene(&scene(vec![half]), clear)
+                .draw_scene(&device, &scene(vec![half]), clear)
                 .expect("half scene"),
         );
         assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
@@ -2995,7 +3033,7 @@ mod tests {
         };
         let pixels = drawn(
             renderer
-                .draw_scene(&scene(vec![clipped]), clear)
+                .draw_scene(&device, &scene(vec![clipped]), clear)
                 .expect("clipped scene"),
         );
         assert_eq!(texel(&pixels, 1, 0), [255, 0, 0, 255]);
@@ -3017,7 +3055,7 @@ mod tests {
         }
         let pixels = drawn(
             renderer
-                .draw_scene(&scene(vec![uniform]), clear)
+                .draw_scene(&device, &scene(vec![uniform]), clear)
                 .expect("uniform scene"),
         );
         assert_eq!(texel(&pixels, 0, 0), [0, 255, 0, 255]);
@@ -3027,7 +3065,7 @@ mod tests {
         // mirror address modes.
         let pixels = drawn(
             renderer
-                .draw_scene(&scene(vec![textured_draw(2, 0.25, 0.75)]), clear)
+                .draw_scene(&device, &scene(vec![textured_draw(2, 0.25, 0.75)]), clear)
                 .expect("textured scene"),
         );
         assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
@@ -3039,7 +3077,11 @@ mod tests {
         ] {
             let pixels = drawn(
                 renderer
-                    .draw_scene(&scene(vec![textured_draw(addr_mode, -0.75, 1.75)]), clear)
+                    .draw_scene(
+                        &device,
+                        &scene(vec![textured_draw(addr_mode, -0.75, 1.75)]),
+                        clear,
+                    )
                     .expect("address mode scene"),
             );
             assert_eq!(texel(&pixels, 0, 0), left, "addr mode {addr_mode} left");
@@ -3065,7 +3107,7 @@ mod tests {
         mip.viewport = mip.gxp.as_ref().expect("gxp").viewport;
         let pixels = drawn(
             renderer
-                .draw_scene(&scene(vec![mip]), clear)
+                .draw_scene(&device, &scene(vec![mip]), clear)
                 .expect("mip scene"),
         );
         assert_eq!(texel(&pixels, 0, 0), [64, 64, 0, 255]);
@@ -3083,7 +3125,7 @@ mod tests {
             vertices_at(quadrant, [1.0, 0.0, 0.0, 1.0]).into();
         let pixels = drawn(
             renderer
-                .draw_scene(&scene(vec![upright]), clear)
+                .draw_scene(&device, &scene(vec![upright]), clear)
                 .expect("upright scene"),
         );
         assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
@@ -3097,7 +3139,7 @@ mod tests {
         flipped.viewport = flipped.gxp.as_ref().expect("gxp").viewport;
         let pixels = drawn(
             renderer
-                .draw_scene(&scene(vec![flipped]), clear)
+                .draw_scene(&device, &scene(vec![flipped]), clear)
                 .expect("positive yScale scene"),
         );
         assert_eq!(texel(&pixels, 0, 0), [0, 0, 0, 255]);
@@ -3121,7 +3163,7 @@ mod tests {
         window.viewport_enable = SCE_GXM_VIEWPORT_DISABLED;
         let pixels = drawn(
             renderer
-                .draw_scene(&scene(vec![window]), clear)
+                .draw_scene(&device, &scene(vec![window]), clear)
                 .expect("window pixel scene"),
         );
         assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
@@ -3146,6 +3188,7 @@ mod tests {
         let pixels = drawn(
             renderer
                 .draw_scene(
+                    &device,
                     &scene(vec![
                         far([1.0, 0.0, 0.0, 1.0], 1.0),
                         far([0.0, 1.0, 0.0, 1.0], -1.0),
@@ -3158,6 +3201,7 @@ mod tests {
         let pixels = drawn(
             renderer
                 .draw_scene(
+                    &device,
                     &scene(vec![
                         far([0.0, 1.0, 0.0, 1.0], -1.0),
                         far([1.0, 0.0, 0.0, 1.0], 1.0),
@@ -3171,7 +3215,7 @@ mod tests {
         masked.gxp.as_mut().expect("gxp").blend_state[0] = 0x2;
         let pixels = drawn(
             renderer
-                .draw_scene(&scene(vec![masked]), [0.0, 0.0, 0.0, 1.0])
+                .draw_scene(&device, &scene(vec![masked]), [0.0, 0.0, 0.0, 1.0])
                 .expect("colour mask scene"),
         );
         assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
@@ -3190,7 +3234,7 @@ mod tests {
             }
             let pixels = drawn(
                 renderer
-                    .draw_scene(&scene(vec![reversed]), clear)
+                    .draw_scene(&device, &scene(vec![reversed]), clear)
                     .expect("reversed winding scene"),
             );
             assert_eq!(texel(&pixels, 0, 0), want, "cull mode {cull_mode}");
@@ -3199,7 +3243,7 @@ mod tests {
         // An empty scene is exactly its clear.
         let pixels = drawn(
             renderer
-                .draw_scene(&scene(vec![]), [1.0, 0.0, 0.0, 1.0])
+                .draw_scene(&device, &scene(vec![]), [1.0, 0.0, 0.0, 1.0])
                 .expect("empty scene"),
         );
         assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
@@ -3208,14 +3252,16 @@ mod tests {
         let mut gamma = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
         gamma.target.as_mut().expect("target").gamma = true;
         assert_eq!(
-            renderer.draw_scene(&gamma, clear).expect("gamma scene"),
+            renderer
+                .draw_scene(&device, &gamma, clear)
+                .expect("gamma scene"),
             GxmSceneOutcome::Ineligible(IneligibleReason::TargetGamma)
         );
         let mut primitive = draw([1.0, 0.0, 0.0, 1.0]);
         primitive.gxp.as_mut().expect("gxp").primitive = 0x0400_0000;
         assert_eq!(
             renderer
-                .draw_scene(&scene(vec![primitive]), clear)
+                .draw_scene(&device, &scene(vec![primitive]), clear)
                 .expect("primitive scene"),
             GxmSceneOutcome::Ineligible(IneligibleReason::Primitive)
         );
@@ -3223,7 +3269,7 @@ mod tests {
         blend.gxp.as_mut().expect("gxp").blend_state = [15, 1, 1, 11, 5, 4, 5];
         assert_eq!(
             renderer
-                .draw_scene(&scene(vec![blend]), clear)
+                .draw_scene(&device, &scene(vec![blend]), clear)
                 .expect("blend scene"),
             GxmSceneOutcome::Ineligible(IneligibleReason::BlendState)
         );
@@ -3235,7 +3281,7 @@ mod tests {
             .into();
         assert_eq!(
             renderer
-                .draw_scene(&scene(vec![index]), clear)
+                .draw_scene(&device, &scene(vec![index]), clear)
                 .expect("index scene"),
             GxmSceneOutcome::Ineligible(IneligibleReason::Index)
         );
@@ -3243,21 +3289,23 @@ mod tests {
         no_target.target = None;
         assert_eq!(
             renderer
-                .draw_scene(&no_target, clear)
+                .draw_scene(&device, &no_target, clear)
                 .expect("no target scene"),
             GxmSceneOutcome::Ineligible(IneligibleReason::NoTarget)
         );
         let mut msaa = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
         msaa.target.as_mut().expect("target").multisample = 2;
         assert_eq!(
-            renderer.draw_scene(&msaa, clear).expect("msaa scene"),
+            renderer
+                .draw_scene(&device, &msaa, clear)
+                .expect("msaa scene"),
             GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa)
         );
         let mut depth_load = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
         depth_load.zls_control = 0x2;
         assert_eq!(
             renderer
-                .draw_scene(&depth_load, clear)
+                .draw_scene(&device, &depth_load, clear)
                 .expect("depth load scene"),
             GxmSceneOutcome::Ineligible(IneligibleReason::DepthLoad)
         );
@@ -3265,7 +3313,7 @@ mod tests {
         without_gxp.gxp = None;
         assert_eq!(
             renderer
-                .draw_scene(&scene(vec![without_gxp]), clear)
+                .draw_scene(&device, &scene(vec![without_gxp]), clear)
                 .expect("draw without gxp scene"),
             GxmSceneOutcome::Ineligible(IneligibleReason::DrawWithoutGxp)
         );
@@ -3274,13 +3322,13 @@ mod tests {
         zero_viewport.gxp.as_mut().expect("gxp").viewport = [4.0, 0.0, 2.0, -2.0, 0.5, 0.5];
         assert_eq!(
             renderer
-                .draw_scene(&scene(vec![zero_viewport]), clear)
+                .draw_scene(&device, &scene(vec![zero_viewport]), clear)
                 .expect("zero viewport scene"),
             GxmSceneOutcome::Ineligible(IneligibleReason::Viewport)
         );
         assert_eq!(
             renderer
-                .draw_scene(&scene(vec![textured_draw(5, 0.25, 0.75)]), clear)
+                .draw_scene(&device, &scene(vec![textured_draw(5, 0.25, 0.75)]), clear)
                 .expect("border sampler scene"),
             GxmSceneOutcome::Ineligible(IneligibleReason::SamplerState)
         );
@@ -3292,7 +3340,7 @@ mod tests {
         zero_index.gxp.as_mut().expect("gxp").index_count = 0;
         let pixels = drawn(
             renderer
-                .draw_scene(&scene(vec![zero_index]), [0.0, 1.0, 0.0, 1.0])
+                .draw_scene(&device, &scene(vec![zero_index]), [0.0, 1.0, 0.0, 1.0])
                 .expect("zero index scene"),
         );
         assert!(pixels.chunks_exact(4).all(|t| t == [0, 255, 0, 255]));
@@ -3305,7 +3353,7 @@ mod tests {
         gamma_clipped.target.as_mut().expect("target").gamma = true;
         let pixels = drawn(
             renderer
-                .draw_scene(&gamma_clipped, [0.0, 0.0, 1.0, 1.0])
+                .draw_scene(&device, &gamma_clipped, [0.0, 0.0, 1.0, 1.0])
                 .expect("all clipped scene"),
         );
         assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 255, 255]));
@@ -3313,7 +3361,7 @@ mod tests {
         // A refusal draws nothing and leaves the renderer usable.
         let pixels = drawn(
             renderer
-                .draw_scene(&red, clear)
+                .draw_scene(&device, &red, clear)
                 .expect("red scene after refusals"),
         );
         assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
