@@ -8,8 +8,8 @@
 //! reproduce exactly is named by [`IneligibleReason`] and the caller
 //! falls back whole-frame, so a partial or approximated scene can never
 //! reach the screen. Behind `VITARS_VULKAN_PRESENT` the Android loop
-//! draws an eligible frame - one scene, or a chain of distinct
-//! targets whose later passes sample earlier ones - through this
+//! draws an eligible frame - one scene, or a chain whose later
+//! passes sample or compose onto earlier targets - through this
 //! renderer and presents the last target read back here as its
 //! picture; every other frame keeps the whole-frame software
 //! picture.
@@ -86,9 +86,10 @@ pub enum IneligibleReason {
     DiagnosticKnob,
     /// The scene exceeds a device limit or a cache bound.
     ResourceLimit,
-    /// A multi-scene chain composes into one target, names no target
-    /// address, or carries an empty intermediate pass: shapes whose
-    /// load and composition state this renderer does not preserve.
+    /// A multi-scene chain names no target address, carries an
+    /// empty pass, or overlaps an earlier target without naming
+    /// that exact surface again: shapes whose composition state
+    /// this renderer does not preserve.
     ChainShape,
 }
 
@@ -702,11 +703,26 @@ struct PlannedDraw {
     viewport_enabled: bool,
 }
 
+/// What a scene's colour target starts from: a clear, or the exact
+/// image an earlier pass in the same chain left in that target,
+/// seeded back in so the scene composes onto it. Depth and stencil
+/// clear either way, as they do per scene on the wgpu chain.
+enum ColourStart {
+    Clear([f32; 4]),
+    Load(Vec<u8>),
+}
+
+impl ColourStart {
+    fn loads(&self) -> bool {
+        matches!(self, Self::Load(_))
+    }
+}
+
 struct PlannedScene {
     width: u32,
     height: u32,
     depth_format: vk::Format,
-    clear: [f32; 4],
+    start: ColourStart,
     depth_clear: f32,
     stencil_clear: u8,
     draws: Vec<PlannedDraw>,
@@ -717,9 +733,34 @@ struct PlannedScene {
     staging: Vec<u8>,
 }
 
+/// The offscreen render passes for one depth format: colour clears
+/// for a target's first pass in a chain, colour loads for a pass
+/// composing onto an earlier image of the same target. The two are
+/// compatible render passes - same attachments, differing only in
+/// load operation and initial layout - so one pipeline cache serves
+/// both. The load pass is created on first composition.
+struct RenderPasses {
+    depth_format: vk::Format,
+    clear: vk::RenderPass,
+    load: Option<vk::RenderPass>,
+}
+
+impl RenderPasses {
+    fn destroy(&self, device: &ash::Device) {
+        // SAFETY: the owner idled the device first, and both passes
+        // were created on it by `render_pass`.
+        unsafe {
+            device.destroy_render_pass(self.clear, None);
+            if let Some(load) = self.load {
+                device.destroy_render_pass(load, None);
+            }
+        }
+    }
+}
+
 /// Pipeline, sampler and clip-verdict state kept across scenes. The
-/// render pass is cached with them: pipelines are created against it,
-/// so replacing it clears them, after an idle.
+/// render passes are cached with them: pipelines are created against
+/// them, so replacing them clears the pipelines, after an idle.
 struct GxmState {
     /// The device the caches were created on. A clone of its handle,
     /// not a borrow, so a renderer can be retained beside the
@@ -727,7 +768,7 @@ struct GxmState {
     device: ash::Device,
     pipelines: Vec<CachedPipeline>,
     samplers: HashMap<SamplerKey, vk::Sampler>,
-    render_pass: Option<(vk::Format, vk::RenderPass)>,
+    render_passes: Option<RenderPasses>,
     clip: ClipVerdict,
 }
 
@@ -742,14 +783,14 @@ impl Drop for GxmState {
         for pipeline in &self.pipelines {
             pipeline.destroy(device);
         }
-        // SAFETY: as above; samplers and the pass were created on this
+        // SAFETY: as above; samplers and the passes were created on this
         // device and nothing uses them after the idle.
         unsafe {
             for sampler in self.samplers.values() {
                 device.destroy_sampler(*sampler, None);
             }
-            if let Some((_, pass)) = self.render_pass {
-                device.destroy_render_pass(pass, None);
+            if let Some(passes) = &self.render_passes {
+                passes.destroy(device);
             }
         }
     }
@@ -775,7 +816,7 @@ impl GxmSceneRenderer {
                 device: device.handle().clone(),
                 pipelines: Vec::new(),
                 samplers: HashMap::new(),
-                render_pass: None,
+                render_passes: None,
                 clip: ClipVerdict::new(),
             },
         }
@@ -799,15 +840,43 @@ impl GxmSceneRenderer {
         scene: &RenderScene,
         clear: [f32; 4],
     ) -> Result<GxmSceneOutcome, VulkanError> {
-        if !clear.iter().all(|channel| channel.is_finite()) {
+        self.draw_scene_from(device, scene, ColourStart::Clear(clear))
+    }
+
+    /// `draw_scene` from a named colour start: the chain's
+    /// composition pass loads its target's earlier image instead of
+    /// clearing it. The load bytes are that image's readback, row
+    /// major RGBA8 at the target extent.
+    fn draw_scene_from(
+        &mut self,
+        device: &Device,
+        scene: &RenderScene,
+        start: ColourStart,
+    ) -> Result<GxmSceneOutcome, VulkanError> {
+        if let ColourStart::Clear(clear) = &start
+            && !clear.iter().all(|channel| channel.is_finite())
+        {
             return Err(VulkanError::InvalidDraw("clear colour is not finite"));
+        }
+        if let ColourStart::Load(pixels) = &start {
+            let whole = scene.target.as_ref().is_some_and(|target| {
+                (target.width as usize)
+                    .checked_mul(target.height as usize)
+                    .and_then(|texels| texels.checked_mul(4))
+                    .is_some_and(|bytes| bytes == pixels.len())
+            });
+            if !whole {
+                return Err(VulkanError::InvalidDraw(
+                    "loaded colour image does not match the target extent",
+                ));
+            }
         }
         if self.state.device.handle() != device.handle().handle() {
             return Err(VulkanError::InvalidDraw(
                 "scene renderer caches belong to another Vulkan device",
             ));
         }
-        let planned = match self.plan_scene(device, scene, clear) {
+        let planned = match self.plan_scene(device, scene, start) {
             Ok(planned) => planned,
             Err(PlanError::Ineligible(reason)) => {
                 return Ok(GxmSceneOutcome::Ineligible(reason));
@@ -818,14 +887,19 @@ impl GxmSceneRenderer {
         Ok(GxmSceneOutcome::Drawn(pixels))
     }
 
-    /// Draw a whole frame chain in submission order. Each scene
-    /// clears its own target - transparent black for an intermediate
-    /// pass, `clear` for the final one - and a later pass sampling
-    /// an earlier target by its guest address samples that pass's
+    /// Draw a whole frame chain in submission order. A target's
+    /// first pass clears it - transparent black for an intermediate
+    /// image, `clear` for the image the frame finally presents -
+    /// and a later pass into that exact target again composes onto
+    /// the image already there, depth and stencil clearing per
+    /// scene as on the wgpu chain. A pass sampling an earlier
+    /// target by its guest address samples that target's latest
     /// readback, never the stale guest bytes. The chain is strict:
-    /// distinct named targets, no empty intermediate pass, no
-    /// sampling an earlier depth or stencil plane, and every scene
-    /// eligible whole, or nothing is handed back.
+    /// named targets, no empty pass, no sampling an earlier depth
+    /// or stencil plane, and every scene eligible whole, or nothing
+    /// is handed back. One entry per scene is returned, so a
+    /// composed target appears once per pass into it; only its
+    /// latest entry is its final image.
     pub fn draw_chain(
         &mut self,
         device: &Device,
@@ -835,15 +909,29 @@ impl GxmSceneRenderer {
         if let Err(reason) = chain_shape(scenes) {
             return Ok(GxmChainOutcome::Ineligible(reason));
         }
+        let final_addr = scenes
+            .last()
+            .and_then(|scene| scene.target.as_ref())
+            .map(|target| target.data_addr);
         let mut targets: Vec<GxmChainTarget> = Vec::with_capacity(scenes.len());
-        for (index, scene) in scenes.iter().enumerate() {
+        for scene in scenes {
             let substituted = substitute_rendered(scene, &targets);
-            let scene_clear = if index + 1 == scenes.len() {
-                clear
-            } else {
-                [0.0, 0.0, 0.0, 0.0]
+            let target = scene.target.as_ref().expect("chain shape checked");
+            // Composition loads the target's latest image; a first
+            // pass clears, to `clear` when this target is the one
+            // the frame presents and transparent black otherwise,
+            // so a composite blending an intermediate image sees
+            // nothing where that image drew nothing.
+            let start = match targets
+                .iter()
+                .rev()
+                .find(|drawn| drawn.data_addr == target.data_addr)
+            {
+                Some(drawn) => ColourStart::Load(drawn.rgba.clone()),
+                None if Some(target.data_addr) == final_addr => ColourStart::Clear(clear),
+                None => ColourStart::Clear([0.0, 0.0, 0.0, 0.0]),
             };
-            match self.draw_scene(device, &substituted, scene_clear)? {
+            match self.draw_scene_from(device, &substituted, start)? {
                 GxmSceneOutcome::Drawn(rgba) => {
                     let target = scene.target.as_ref().expect("chain shape checked");
                     targets.push(GxmChainTarget {
@@ -861,40 +949,67 @@ impl GxmSceneRenderer {
         Ok(GxmChainOutcome::Drawn(targets))
     }
 
-    /// The offscreen render pass for `depth_format`, created once.
-    /// Colour clears and stores, depth and stencil clear and are
-    /// discarded; the colour image is left in colour-attachment
-    /// layout for the caller's barrier (the readback in `execute`).
+    /// The offscreen render pass for `depth_format`, created once
+    /// per colour start. Colour clears or loads and stores, depth
+    /// and stencil clear and are discarded; the colour image is
+    /// left in colour-attachment layout for the caller's barrier
+    /// (the readback in `execute`). A loaded colour image arrives
+    /// in that layout from the seeding copy's barrier.
     fn render_pass(
         &mut self,
         device: &Device,
         depth_format: vk::Format,
+        load_colour: bool,
     ) -> Result<vk::RenderPass, VulkanError> {
-        if let Some((format, pass)) = self.state.render_pass {
-            if format == depth_format {
-                return Ok(pass);
+        // The clear pass is the pair's anchor: pipelines are planned
+        // against it, so it exists before a load pass joins it.
+        if load_colour
+            && self
+                .state
+                .render_passes
+                .as_ref()
+                .is_none_or(|passes| passes.depth_format != depth_format)
+        {
+            self.render_pass(device, depth_format, false)?;
+        }
+        if let Some(passes) = &self.state.render_passes {
+            if passes.depth_format == depth_format {
+                if !load_colour {
+                    return Ok(passes.clear);
+                }
+                if let Some(load) = passes.load {
+                    return Ok(load);
+                }
+            } else {
+                // Pipelines name the old passes; they go first,
+                // after an idle.
+                device.wait_idle()?;
+                for pipeline in &self.state.pipelines {
+                    pipeline.destroy(device.handle());
+                }
+                self.state.pipelines.clear();
+                passes.destroy(device.handle());
+                self.state.render_passes = None;
             }
-            // Pipelines name the old pass; they go first, after an idle.
-            device.wait_idle()?;
-            for pipeline in &self.state.pipelines {
-                pipeline.destroy(device.handle());
-            }
-            self.state.pipelines.clear();
-            // SAFETY: idled above, and the pipelines built against the
-            // pass are gone.
-            unsafe { device.handle().destroy_render_pass(pass, None) };
-            self.state.render_pass = None;
         }
         let d = device.handle();
         let attachments = [
             vk::AttachmentDescription::default()
                 .format(vk::Format::R8G8B8A8_UNORM)
                 .samples(vk::SampleCountFlags::TYPE_1)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .load_op(if load_colour {
+                    vk::AttachmentLoadOp::LOAD
+                } else {
+                    vk::AttachmentLoadOp::CLEAR
+                })
                 .store_op(vk::AttachmentStoreOp::STORE)
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .initial_layout(if load_colour {
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                } else {
+                    vk::ImageLayout::UNDEFINED
+                })
                 .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
             vk::AttachmentDescription::default()
                 .format(depth_format)
@@ -916,16 +1031,18 @@ impl GxmSceneRenderer {
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
             .color_attachments(&colour_refs)
             .depth_stencil_attachment(&depth_ref)];
-        // Entry: texture uploads (fragment reads) and any earlier use
-        // of the attachments must finish before the clears and draws.
-        // Exit: the colour writes must be visible to whatever reads
-        // the target next, transfer or fragment.
+        // Entry: texture uploads (fragment reads), the seeding copy
+        // (transfer writes) and any earlier use of the attachments
+        // must finish before the load, clears and draws. Exit: the
+        // colour writes must be visible to whatever reads the target
+        // next, transfer or fragment.
         let dependencies = [
             vk::SubpassDependency::default()
                 .src_subpass(vk::SUBPASS_EXTERNAL)
                 .dst_subpass(0)
                 .src_stage_mask(
                     vk::PipelineStageFlags::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags::TRANSFER
                         | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
                         | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
                         | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
@@ -937,11 +1054,13 @@ impl GxmSceneRenderer {
                 )
                 .src_access_mask(
                     vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::TRANSFER_WRITE
                         | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
                         | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
                 )
                 .dst_access_mask(
-                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    vk::AccessFlags::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
                         | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
                 ),
             vk::SubpassDependency::default()
@@ -960,7 +1079,20 @@ impl GxmSceneRenderer {
             .dependencies(&dependencies);
         // SAFETY: pass_info and everything it borrows outlive the call.
         let pass = unsafe { d.create_render_pass(&pass_info, None) }?;
-        self.state.render_pass = Some((depth_format, pass));
+        match &mut self.state.render_passes {
+            Some(passes) => {
+                debug_assert!(load_colour && passes.load.is_none());
+                passes.load = Some(pass);
+            }
+            None => {
+                self.state.render_passes = Some(RenderPasses {
+                    depth_format,
+                    clear: pass,
+                    load: None,
+                });
+                debug_assert!(!load_colour);
+            }
+        }
         Ok(pass)
     }
 
@@ -1284,7 +1416,6 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
     if scenes.is_empty() {
         return Err(IneligibleReason::NoTarget);
     }
-    let mut seen: HashSet<u32> = HashSet::new();
     for (index, scene) in scenes.iter().enumerate() {
         let Some(target) = scene.target.as_ref() else {
             return Err(IneligibleReason::NoTarget);
@@ -1293,11 +1424,8 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
         // written back. A pass with no effective draw leaves its
         // surface untouched on hardware, so clearing it here would
         // invent pixels - and writing that clear back would corrupt
-        // guest memory. A target overlapping an earlier one
-        // composes onto that image, needing load state this
-        // renderer does not preserve.
+        // guest memory.
         if target.data_addr == 0
-            || !seen.insert(target.data_addr)
             || !scene_draws_anything(scene, target.width, target.height)
         {
             return Err(IneligibleReason::ChainShape);
@@ -1306,6 +1434,14 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
             let Some(earlier_target) = earlier.target.as_ref() else {
                 continue;
             };
+            // Naming that exact surface again composes onto its
+            // image. Any other overlap - a sub-rectangle, the same
+            // address at another extent, pitch or format, a shifted
+            // tile - reinterprets the image, and the readback that
+            // seeds a composition names one exact surface.
+            if target == earlier_target {
+                continue;
+            }
             if ranges_overlap(
                 target.data_addr,
                 surface_bytes(target.stride_px, target.width, target.height),
@@ -1433,6 +1569,7 @@ fn substitute_rendered(scene: &RenderScene, rendered: &[GxmChainTarget]) -> Rend
         {
             let Some(target) = rendered
                 .iter()
+                .rev()
                 .find(|target| target.data_addr == bound.tex.data_addr)
             else {
                 continue;
@@ -1548,7 +1685,7 @@ impl GxmSceneRenderer {
         &mut self,
         device: &Device,
         scene: &RenderScene,
-        clear: [f32; 4],
+        start: ColourStart,
     ) -> PlanResult<PlannedScene> {
         // Cache bounds clear wholesale between scenes, never mid-plan:
         // planned draws name pipelines by index, and the previous
@@ -1637,23 +1774,29 @@ impl GxmSceneRenderer {
             .map(|format| (format, device.format_features(format))),
         )
         .ok_or(IneligibleReason::ResourceLimit)?;
-        // The colour target itself must attach and read back, and the
-        // sampled formats below must sample; checked per format where
-        // used, this one up front.
+        // The colour target itself must attach and read back - and
+        // take the seeding copy when composing - and the sampled
+        // formats below must sample; checked per format where used,
+        // this one up front.
         let colour_features = device.format_features(vk::Format::R8G8B8A8_UNORM);
-        if !colour_features.contains(
-            vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_SRC,
-        ) {
+        let mut colour_required =
+            vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_SRC;
+        if start.loads() {
+            colour_required |= vk::FormatFeatureFlags::TRANSFER_DST;
+        }
+        if !colour_features.contains(colour_required) {
             return refuse(IneligibleReason::ResourceLimit);
         }
-        let render_pass = self.render_pass(device, depth_format)?;
+        // Pipelines plan against the clear pass; the load pass is
+        // compatible with it and created at execution.
+        let render_pass = self.render_pass(device, depth_format, false)?;
         let uniform_align = (limits.min_uniform_buffer_offset_alignment as usize).max(16);
 
         let mut planned = PlannedScene {
             width: target.width,
             height: target.height,
             depth_format,
-            clear,
+            start,
             depth_clear: if scene.depth_clear.is_nan() {
                 1.0
             } else {
@@ -2329,7 +2472,7 @@ impl GxmSceneRenderer {
     /// Create the scene's resources, record uploads and draws, submit,
     /// wait, and read the target back.
     fn execute(&mut self, device: &Device, planned: &PlannedScene) -> Result<Vec<u8>, VulkanError> {
-        let render_pass = self.render_pass(device, planned.depth_format)?;
+        let render_pass = self.render_pass(device, planned.depth_format, planned.start.loads())?;
         let d = device.handle().clone();
         let mut res = SceneResources::new(&d);
         (res.colour_image, res.colour_memory, res.colour_view) = create_image(
@@ -2339,7 +2482,12 @@ impl GxmSceneRenderer {
             vk::Format::R8G8B8A8_UNORM,
             vk::ImageUsageFlags::COLOR_ATTACHMENT
                 | vk::ImageUsageFlags::TRANSFER_SRC
-                | vk::ImageUsageFlags::SAMPLED,
+                | vk::ImageUsageFlags::SAMPLED
+                | if planned.start.loads() {
+                    vk::ImageUsageFlags::TRANSFER_DST
+                } else {
+                    vk::ImageUsageFlags::empty()
+                },
             vk::ImageAspectFlags::COLOR,
         )?;
         (res.depth_image, res.depth_memory, res.depth_view) = create_image(
@@ -2371,11 +2519,38 @@ impl GxmSceneRenderer {
         if !planned.arena.is_empty() {
             write_host(device, res.arena_memory, &planned.arena)?;
         }
-        let staging_size = (planned.staging.len() as u64).max(16);
+        // Texture staging first, then the composition seed: the
+        // record step copies it from this offset into the colour
+        // target before the load pass begins.
+        let seed_offset = planned.staging.len() as u64;
+        let seed_bytes: &[u8] = match &planned.start {
+            ColourStart::Load(pixels) => pixels,
+            ColourStart::Clear(_) => &[],
+        };
+        let staging_size = (seed_offset + seed_bytes.len() as u64).max(16);
         (res.staging_buffer, res.staging_memory) =
             host_buffer(device, staging_size, vk::BufferUsageFlags::TRANSFER_SRC)?;
         if !planned.staging.is_empty() {
             write_host(device, res.staging_memory, &planned.staging)?;
+        }
+        if !seed_bytes.is_empty() {
+            // SAFETY: the staging memory is host-visible and
+            // coherent, sized for both writes, and nothing submitted
+            // reads it yet.
+            unsafe {
+                let mapped = d.map_memory(
+                    res.staging_memory,
+                    seed_offset,
+                    seed_bytes.len() as u64,
+                    vk::MemoryMapFlags::empty(),
+                )?;
+                std::ptr::copy_nonoverlapping(
+                    seed_bytes.as_ptr(),
+                    mapped.cast::<u8>(),
+                    seed_bytes.len(),
+                );
+                d.unmap_memory(res.staging_memory);
+            }
         }
         let readback_size = planned.width as u64 * planned.height as u64 * 4;
         (res.readback_buffer, res.readback_memory) =
@@ -2511,7 +2686,7 @@ impl GxmSceneRenderer {
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         // SAFETY: the command buffer was just allocated.
         unsafe { d.begin_command_buffer(command, &begin_info) }?;
-        self.record(device, planned, &res, render_pass, command, &draw_sets);
+        self.record(device, planned, &res, render_pass, command, &draw_sets, seed_offset);
         // SAFETY: recording continues on the live command buffer.
         unsafe { d.end_command_buffer(command) }?;
 
@@ -2555,6 +2730,7 @@ impl GxmSceneRenderer {
         render_pass: vk::RenderPass,
         command: vk::CommandBuffer,
         draw_sets: &[[vk::DescriptorSet; 4]],
+        seed_offset: u64,
     ) {
         let d = device.handle();
         // SAFETY: recording on the live command buffer; every resource
@@ -2634,10 +2810,83 @@ impl GxmSceneRenderer {
                 );
             }
 
+            // Composition seed: the target's earlier image, copied
+            // in whole before the load pass reads it as its colour
+            // attachment. Depth and stencil still clear in the pass.
+            if planned.start.loads() {
+                let range = vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                d.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::HOST,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(res.colour_image)
+                        .subresource_range(range)],
+                );
+                d.cmd_copy_buffer_to_image(
+                    command,
+                    res.staging_buffer,
+                    res.colour_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[vk::BufferImageCopy::default()
+                        .buffer_offset(seed_offset)
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: planned.width,
+                            height: planned.height,
+                            depth: 1,
+                        })],
+                );
+                d.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::COLOR_ATTACHMENT_READ
+                                | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                        )
+                        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(res.colour_image)
+                        .subresource_range(range)],
+                );
+            }
+
             let clears = [
                 vk::ClearValue {
                     color: vk::ClearColorValue {
-                        float32: planned.clear,
+                        // Ignored under LOAD; named only for CLEAR.
+                        float32: match planned.start {
+                            ColourStart::Clear(clear) => clear,
+                            ColourStart::Load(_) => [0.0; 4],
+                        },
                     },
                 },
                 vk::ClearValue {
@@ -2815,13 +3064,25 @@ mod tests {
     #[test]
     fn chain_shape_and_substitution_are_exact() {
         let first = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
-        // A second pass into the same target composes onto it: not
-        // carried, rather than cleared over the first pass.
+        // A second pass into the exact same target composes onto
+        // the first pass's image instead of clearing over it.
         let same = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
-        assert_eq!(
-            chain_shape(&[first.clone(), same]),
-            Err(IneligibleReason::ChainShape)
-        );
+        assert_eq!(chain_shape(&[first.clone(), same]), Ok(()));
+        // The same address under a different extent, pitch or
+        // storage format reinterprets the image: refused, because
+        // the readback seeding a composition names one exact surface.
+        for mutate in [
+            (|target: &mut RttTarget| target.height = 2) as fn(&mut RttTarget),
+            |target: &mut RttTarget| target.stride_px = 16,
+            |target: &mut RttTarget| target.format = 0x0010_0000,
+        ] {
+            let mut reinterpreted = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+            mutate(reinterpreted.target.as_mut().expect("target"));
+            assert_eq!(
+                chain_shape(&[first.clone(), reinterpreted]),
+                Err(IneligibleReason::ChainShape)
+            );
+        }
         // An empty intermediate pass leaves its surface untouched on
         // hardware; clearing it here would invent pixels.
         let mut empty = scene(vec![]);
@@ -2878,6 +3139,23 @@ mod tests {
         assert_eq!(&tex.rgba[..4], &[255, 0, 0, 255]);
         assert!(!tex.guest_bytes_unwritten);
         assert!(tex.gamma);
+        // A target composed into twice substitutes its latest
+        // image, never the first pass's.
+        let composed = [
+            rendered[0].clone(),
+            GxmChainTarget {
+                rgba: [0, 255, 0, 255].repeat(32),
+                ..rendered[0].clone()
+            },
+        ];
+        let substituted = substitute_rendered(&chain[1], &composed);
+        let tex = &substituted.draws[0]
+            .gxp
+            .as_ref()
+            .expect("gxp")
+            .textures[0]
+            .tex;
+        assert_eq!(&tex.rgba[..4], &[0, 255, 0, 255]);
         // Sampling an earlier depth plane is not carried.
         let mut depth_first = first.clone();
         depth_first.depth_addr = 0x4000;
@@ -3821,12 +4099,98 @@ mod tests {
                 panic!("chain refused: {}", reason.as_str())
             }
         }
-        assert_eq!(
-            renderer
-                .draw_chain(&device, &[red.clone(), red.clone()], clear)
-                .expect("same target chain"),
-            GxmChainOutcome::Ineligible(IneligibleReason::ChainShape)
-        );
+        // Composition: a second pass into the same target loads the
+        // first pass's image. Its clipped green strip paints over
+        // the red, the rest stays red rather than clearing, and a
+        // strict LESS depth test at the first pass's own depth
+        // still paints because depth clears per scene. A third
+        // pass sampling the composed target sees both colours.
+        let mut strip = draw([0.0, 1.0, 0.0, 1.0]);
+        strip.region_clip = RegionClip {
+            mode: RegionClip::INSIDE,
+            rect: [0, 0, 1, 3],
+        };
+        strip.gxp.as_mut().expect("gxp").depth_func = 1 << 22;
+        // A textured strip beside it, so the composition seed is
+        // staged after texture bytes rather than at offset zero:
+        // a seed copied from the wrong offset would load this
+        // blue staging over the red the strip leaves alone.
+        let mut blue = textured_draw(2, 0.0, 1.0);
+        blue.region_clip = RegionClip {
+            mode: RegionClip::INSIDE,
+            rect: [2, 0, 3, 3],
+        };
+        {
+            let tex = &mut Arc::make_mut(&mut blue.gxp.as_mut().expect("gxp").textures)[0].tex;
+            tex.width = 8;
+            tex.height = 4;
+            tex.rgba = Texels::ready([0, 0, 255, 255].repeat(32));
+            tex.row_bytes = 32;
+        }
+        let mut sample_composed = textured_draw(2, 0.0, 1.0);
+        {
+            let tex = &mut Arc::make_mut(
+                &mut sample_composed.gxp.as_mut().expect("gxp").textures,
+            )[0]
+                .tex;
+            tex.data_addr = 0x1000;
+            tex.width = 8;
+            tex.height = 4;
+            tex.rgba = Texels::ready(vec![0; 8 * 4 * 4]);
+            tex.guest_bytes_unwritten = true;
+        }
+        let mut display = scene(vec![sample_composed]);
+        display.target.as_mut().expect("target").data_addr = 0x3000;
+        match renderer
+            .draw_chain(&device, &[red.clone(), scene(vec![strip, blue]), display], clear)
+            .expect("same target chain")
+        {
+            GxmChainOutcome::Drawn(targets) => {
+                assert_eq!(targets.len(), 3);
+                assert_eq!(targets[1].data_addr, 0x1000);
+                assert_eq!(texel(&targets[1].rgba, 0, 0), [0, 255, 0, 255]);
+                assert_eq!(texel(&targets[1].rgba, 2, 0), [0, 0, 255, 255]);
+                assert_eq!(texel(&targets[1].rgba, 7, 0), [255, 0, 0, 255]);
+                assert_eq!(texel(&targets[2].rgba, 0, 0), [0, 255, 0, 255]);
+                assert_eq!(texel(&targets[2].rgba, 2, 0), [0, 0, 255, 255]);
+                assert_eq!(texel(&targets[2].rgba, 7, 0), [255, 0, 0, 255]);
+            }
+            GxmChainOutcome::Ineligible(reason) => {
+                panic!("same target chain refused: {}", reason.as_str())
+            }
+        }
+
+        // Composition into the presented target itself: its first
+        // pass clears to the frame clear, not transparent black,
+        // so where neither strip paints the backdrop stands.
+        let mut green_strip = draw([0.0, 1.0, 0.0, 1.0]);
+        green_strip.region_clip = RegionClip {
+            mode: RegionClip::INSIDE,
+            rect: [0, 0, 1, 3],
+        };
+        let mut red_strip = draw([1.0, 0.0, 0.0, 1.0]);
+        red_strip.region_clip = RegionClip {
+            mode: RegionClip::INSIDE,
+            rect: [2, 0, 3, 3],
+        };
+        match renderer
+            .draw_chain(
+                &device,
+                &[scene(vec![green_strip]), scene(vec![red_strip])],
+                [0.0, 0.0, 1.0, 1.0],
+            )
+            .expect("composed final target")
+        {
+            GxmChainOutcome::Drawn(targets) => {
+                let last = targets.last().expect("targets");
+                assert_eq!(texel(&last.rgba, 0, 0), [0, 255, 0, 255]);
+                assert_eq!(texel(&last.rgba, 2, 0), [255, 0, 0, 255]);
+                assert_eq!(texel(&last.rgba, 7, 0), [0, 0, 255, 255]);
+            }
+            GxmChainOutcome::Ineligible(reason) => {
+                panic!("composed final target refused: {}", reason.as_str())
+            }
+        }
 
         // A refusal draws nothing and leaves the renderer usable.
         let pixels = drawn(

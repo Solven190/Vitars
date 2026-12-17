@@ -7,7 +7,7 @@
 //! direct Vulkan presentation takes the window instead, before any wgpu
 //! surface exists. A fresh guest GXM frame draws through the direct
 //! Vulkan scene renderer when every scene is eligible whole - a chain
-//! of distinct targets whose later passes sample earlier ones
+//! whose later passes sample or compose onto earlier targets
 //! included - and its final target is presented as a textured quad,
 //! with the small targets written back to guest memory; every other
 //! frame - a CPU picture, a chain shape the renderer cannot carry, a
@@ -1285,7 +1285,15 @@ fn select_writebacks(
         HashSet::new()
     };
     let mut out = Vec::new();
-    for target in targets {
+    for (index, target) in targets.iter().enumerate() {
+        // A composed target appears once per pass into it; only
+        // its latest image is the surface's final contents.
+        if targets[index + 1..]
+            .iter()
+            .any(|later| later.data_addr == target.data_addr)
+        {
+            continue;
+        }
         if target.data_addr == 0
             || sampled.contains(&target.data_addr)
             || !writes_back_target(scenes, target.data_addr, target.width, target.height)
@@ -1665,6 +1673,21 @@ mod tests {
         ];
         assert_eq!(
             select_writebacks(&targets, &scenes),
+            vec![(0x1000, 2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8])]
+        );
+        // A target composed into twice writes back only its latest
+        // image, never the intermediate pass's.
+        let composed = [
+            GxmChainTarget {
+                data_addr: 0x1000,
+                width: 2,
+                height: 1,
+                rgba: vec![9, 9, 9, 9, 9, 9, 9, 9],
+            },
+            targets[0].clone(),
+        ];
+        assert_eq!(
+            select_writebacks(&composed, &scenes),
             vec![(0x1000, 2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8])]
         );
         // A target the frame's surface does not name at that extent
