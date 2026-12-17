@@ -6,8 +6,9 @@
 //! picks the one the direct renderer will use and opens its logical device
 //! with one graphics queue. On Android it also creates the window surface
 //! and its swapchain (see `swapchain`), and `draw` carries the first GXM
-//! draw: a solid-colour triangle into an offscreen target. Nothing wires
-//! it into the shipped frame yet, so a host without Vulkan keeps
+//! draws into an offscreen target: a solid-colour triangle, then a
+//! textured scene from a vertex buffer against a depth attachment.
+//! Nothing wires it into the shipped frame yet, so a host without Vulkan keeps
 //! rendering exactly as before.
 
 use std::ffi::CStr;
@@ -17,7 +18,7 @@ use ash::vk;
 mod draw;
 mod swapchain;
 
-pub use draw::draw_solid_colour;
+pub use draw::{draw_solid_colour, draw_textured_scene, SceneVertex};
 pub use swapchain::{Presentation, Swapchain};
 
 /// Why the direct Vulkan path could not open a usable device.
@@ -43,6 +44,8 @@ pub enum VulkanError {
     NoMemoryType,
     /// A draw target extent was zero in some dimension.
     InvalidExtent,
+    /// The draw's own inputs cannot form the draw asked for.
+    InvalidDraw(&'static str),
 }
 
 impl std::fmt::Display for VulkanError {
@@ -60,6 +63,7 @@ impl std::fmt::Display for VulkanError {
             Self::Shader(why) => write!(f, "shader translation failed: {why}"),
             Self::NoMemoryType => write!(f, "no Vulkan memory type fits the resource"),
             Self::InvalidExtent => write!(f, "draw target extent is zero"),
+            Self::InvalidDraw(why) => write!(f, "invalid draw: {why}"),
         }
     }
 }
