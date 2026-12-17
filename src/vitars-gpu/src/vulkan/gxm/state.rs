@@ -552,6 +552,14 @@ impl ColourKind {
             Self::Float16 | Self::Raw64 => 8,
         }
     }
+    /// Bytes the tight readback of a `width` x `height`
+    /// attachment of this kind occupies: eight a texel for
+    /// the float and raw64 kinds, four for the byte kinds.
+    pub(super) fn readback_size(self, width: u32, height: u32) -> u64 {
+        (width as u64)
+            .saturating_mul(height as u64)
+            .saturating_mul(self.bytes_per_texel() as u64)
+    }
     pub(super) fn alpha_single(self, target: &RttTarget) -> bool {
         self == Self::Unorm8 && crate::gpu_state::alpha_single_color_format(target.format)
     }

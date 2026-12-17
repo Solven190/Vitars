@@ -385,6 +385,17 @@ fn eligibility_predicates_are_exact() {
     assert_eq!(kind(0x4100_0000, false), ColourKind::Float16);
     assert_eq!(kind(0x1100_0000, false), ColourKind::Raw64);
     assert_eq!(kind(0x0100_0000, false), ColourKind::Raw64);
+    // The readback is the attachment's own bytes: eight a
+    // texel for the float and raw64 kinds, four for the
+    // byte kinds. Sizing it at four for every kind truncated
+    // the logged 720x408 half-float target's readback to
+    // half its surface, and its exact sample then refused
+    // on length alone.
+    assert_eq!(kind(0, false).readback_size(720, 408), 1_175_040);
+    assert_eq!(kind(0, true).readback_size(720, 408), 1_175_040);
+    assert_eq!(kind(0x4100_0000, false).readback_size(720, 408), 2_350_080);
+    assert_eq!(kind(0x0100_0000, false).readback_size(720, 408), 2_350_080);
+    assert_eq!(kind(0x1100_0000, false).readback_size(720, 408), 2_350_080);
     assert_eq!(effective_lod_min(15, 1), 0);
     assert_eq!(effective_lod_min(2, 4), 2);
     assert_eq!(effective_lod_min(15, 4), 3);
@@ -1453,7 +1464,7 @@ fn chain_shape_and_substitution_are_exact() {
         tex.guest_bytes_unwritten = true;
         tex
     };
-    assert!(exact_target_sample(
+    assert!(exact_sample(
         &sample(1440, TexelSeam::Rgba8, 5760),
         0x1000,
         720,
@@ -1462,7 +1473,7 @@ fn chain_shape_and_substitution_are_exact() {
         0x1100_0000,
         false
     ));
-    assert!(exact_target_sample(
+    assert!(exact_sample(
         &sample(720, TexelSeam::Rgba16Float, 5760),
         0x1000,
         720,
@@ -1473,7 +1484,7 @@ fn chain_shape_and_substitution_are_exact() {
     ));
     // At a padded guest pitch the descriptor's row is that
     // pitch, and the tight rows still match.
-    assert!(exact_target_sample(
+    assert!(exact_sample(
         &sample(720, TexelSeam::Rgba16Float, 5888),
         0x1000,
         720,
@@ -1485,7 +1496,7 @@ fn chain_shape_and_substitution_are_exact() {
     // A narrower window of the surface is exact too; a row
     // pitch under the descriptor's own tight row is not a
     // spelling of anything and refuses.
-    assert!(exact_target_sample(
+    assert!(exact_sample(
         &sample(720, TexelSeam::Rgba8, 2880),
         0x1000,
         720,
@@ -1494,7 +1505,7 @@ fn chain_shape_and_substitution_are_exact() {
         0x1100_0000,
         false
     ));
-    assert!(!exact_target_sample(
+    assert!(!exact_sample(
         &sample(720, TexelSeam::Rgba8, 1440),
         0x1000,
         720,
@@ -1583,25 +1594,33 @@ fn chain_shape_and_substitution_are_exact() {
         .textures[0]
         .tex;
     assert_eq!(&tex.rgba[..4], &[0, 255, 0, 255]);
-    // A later pass reformatting the same address replaces
-    // the surface: a spelling of the older format refuses
-    // rather than substituting the replaced image.
+    // A later pass reformatting the same address overwrites
+    // its tight rows over the older surface: a spelling of
+    // the older format reads the overlay, the reformatted
+    // pass's bytes where it wrote and the older bytes
+    // elsewhere, never the replaced image whole.
     let reformatted_rendered = [
         rendered[0].clone(),
         GxmChainTarget {
             format: 0x1100_0000,
+            rgba: [0, 255, 0, 255, 9, 9, 9, 9].repeat(32),
             ..rendered[0].clone()
         },
     ];
-    assert!(matches!(
-        substitute_rendered(
-            &chain[1],
-            &reformatted_rendered,
-            &[true, true],
-            &mut RetainedTargets::new()
-        ),
-        Err(IneligibleReason::Texture)
-    ));
+    let substituted = substitute_rendered(
+        &chain[1],
+        &reformatted_rendered,
+        &[true, true],
+        &mut RetainedTargets::new(),
+    )
+    .expect("overlay exact");
+    let tex = &substituted.draws[0]
+        .gxp
+        .as_ref()
+        .expect("gxp")
+        .textures[0]
+        .tex;
+    assert_eq!(&tex.rgba[..], &[0, 255, 0, 255, 9, 9, 9, 9].repeat(16)[..]);
     // A target a later depth store superseded no longer
     // substitutes: the sample keeps its guest bytes rather
     // than the image the depth write replaced.
@@ -1774,6 +1793,30 @@ fn chain_shape_and_substitution_are_exact() {
     assert!(scene_draws_anything(&first, 8, 4));
 }
 
+/// One surface's exact spelling, through the overlay
+/// predicate the chain judges with.
+fn exact_sample(
+    texture: &GxmTexture,
+    addr: u32,
+    width: u32,
+    height: u32,
+    stride_px: u32,
+    format: u32,
+    gamma: bool,
+) -> bool {
+    exact_overlay_sample(
+        texture,
+        &[TargetSurface {
+            addr,
+            width,
+            height,
+            stride_px,
+            format,
+            gamma,
+        }],
+    )
+}
+
 /// The descriptor the core builder actually builds for the
 /// measured word view of a 720x408 F32F32 G-buffer: a
 /// 1440x408 U8U8U8U8 texture at the surface's address and
@@ -1826,12 +1869,193 @@ fn builder_word_view() -> GxmTexture {
 }
 
 #[test]
+fn a_reformatted_surface_overlays_the_bytes_it_replaced() {
+    // The logged chain: a 720x408 raw64 pass, a later pass
+    // reformatting the same address, extent and stride as
+    // gamma U8U8U8U8, then a reader sampling the old
+    // 1440x408 word view. The reformatted pass overwrites
+    // the first half of the guest byte space; the raw64
+    // bytes remain in the second half, and the descriptor
+    // reads the overlay of the two in pass order.
+    let surface = |format: u32, gamma: bool| {
+        let mut scene = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        let target = scene.target.as_mut().expect("target");
+        target.data_addr = 0x8ac5_fec0;
+        target.width = 720;
+        target.height = 408;
+        target.stride_px = 720;
+        target.format = format;
+        target.gamma = gamma;
+        scene
+    };
+    let raw = surface(0x1100_0000, false);
+    let reformatted = surface(0, true);
+    let mut reader_draw = textured_draw(2, 0.25, 0.75);
+    let mut tex = builder_word_view();
+    tex.gamma = true;
+    Arc::make_mut(&mut reader_draw.gxp.as_mut().expect("gxp").textures)[0].tex = tex;
+    let mut reader = scene(vec![reader_draw]);
+    reader.target.as_mut().expect("target").data_addr = 0x8a1c_0000;
+    assert_eq!(
+        chain_shape(&[raw.clone(), reformatted.clone(), reader.clone()]),
+        Ok(())
+    );
+    // Without the raw64 pass under it the descriptor's
+    // second half names bytes no surface wrote: refused.
+    assert_eq!(
+        chain_shape(&[reformatted.clone(), reader.clone()]),
+        Err(IneligibleReason::Texture)
+    );
+    let raw_bytes: Vec<u8> = (0..720 * 408 * 8).map(|i| (i * 7 + 3) as u8).collect();
+    let reformatted_bytes: Vec<u8> = (0..720 * 408 * 4).map(|i| (i * 5 + 1) as u8).collect();
+    let rendered = [
+        GxmChainTarget {
+            data_addr: 0x8ac5_fec0,
+            width: 720,
+            height: 408,
+            stride_px: 720,
+            format: 0x1100_0000,
+            gamma: false,
+            rgba: raw_bytes.clone(),
+            depth_writeback: None,
+        },
+        GxmChainTarget {
+            data_addr: 0x8ac5_fec0,
+            width: 720,
+            height: 408,
+            stride_px: 720,
+            format: 0,
+            gamma: true,
+            rgba: reformatted_bytes.clone(),
+            depth_writeback: None,
+        },
+    ];
+    let substituted = substitute_rendered(
+        &reader,
+        &rendered,
+        &[true, true],
+        &mut RetainedTargets::new(),
+    )
+    .expect("overlay exact");
+    let tex = &substituted.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
+    let mut expected = reformatted_bytes;
+    expected.extend_from_slice(&raw_bytes[720 * 408 * 4..]);
+    assert_eq!(&tex.rgba[..], &expected[..]);
+    assert!(!tex.guest_bytes_unwritten);
+    // The reformatted surface alone cannot answer the
+    // descriptor, in substitution as in chain shape.
+    assert!(matches!(
+        substitute_rendered(
+            &reader,
+            &rendered[1..],
+            &[true],
+            &mut RetainedTargets::new()
+        ),
+        Err(IneligibleReason::Texture)
+    ));
+}
+
+#[test]
+fn overlay_keeps_earlier_bytes_where_a_later_surface_did_not_write() {
+    // An 8x2 surface, then a narrower 4x2 surface at the
+    // same address and pitch: the later tight rows cover
+    // the first half of each guest row, and the earlier
+    // bytes remain in the second half, which is the later
+    // surface's pitch padding.
+    let tex = byte_view(0x1000, 8, 2, 0x0c, 0, 32);
+    let earlier = TargetSurface {
+        addr: 0x1000,
+        width: 8,
+        height: 2,
+        stride_px: 8,
+        format: 0,
+        gamma: false,
+    };
+    let later = TargetSurface {
+        width: 4,
+        ..earlier
+    };
+    assert!(exact_overlay_sample(&tex, &[earlier, later]));
+    let earlier_bytes: Vec<u8> = (0..64).collect();
+    let later_bytes: Vec<u8> = (200..232).collect();
+    let bytes = overlay_sample_bytes(
+        &tex,
+        &[(earlier, &earlier_bytes), (later, &later_bytes)],
+    )
+    .expect("overlay exact");
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&later_bytes[..16]);
+    expected.extend_from_slice(&earlier_bytes[16..32]);
+    expected.extend_from_slice(&later_bytes[16..]);
+    expected.extend_from_slice(&earlier_bytes[48..]);
+    assert_eq!(bytes, expected);
+    // A descriptor reaching past every surface and the one
+    // guest row of zero grace past each end names bytes
+    // nothing wrote: refused, in predicate and bytes alike.
+    let mut taller = tex.clone();
+    taller.height = 4;
+    assert!(!exact_overlay_sample(&taller, &[earlier, later]));
+    assert!(overlay_sample_bytes(
+        &taller,
+        &[(earlier, &earlier_bytes), (later, &later_bytes)]
+    )
+    .is_none());
+    // Written guest bytes are not the overlay's to replace.
+    let mut written = tex;
+    written.guest_bytes_unwritten = false;
+    assert!(!exact_overlay_sample(&written, &[earlier, later]));
+}
+
+#[test]
+fn a_float_target_sample_needs_its_whole_readback() {
+    // The logged neighbour: a 720x408 F16F16F16F16 surface
+    // at stride 736, sampled as 720 RGBA16F texels at a
+    // tight row. Its attachment is eight bytes a texel, so
+    // the readback the sample reconstructs from is the
+    // whole 2,350,080 bytes; half of it, the size a
+    // four-byte assumption allocated, is not its surface.
+    let tex = byte_view(0x8aa0_9e00, 720, 408, 0x1b, 0, 5760);
+    assert!(exact_sample(
+        &tex, 0x8aa0_9e00, 720, 408, 736, 0x0100_0000, false
+    ));
+    let readback: Vec<u8> = (0..720 * 408 * 8).map(|i| (i * 3 + 1) as u8).collect();
+    let bytes = target_sample_bytes(
+        &tex,
+        0x8aa0_9e00,
+        720,
+        408,
+        736,
+        0x0100_0000,
+        false,
+        &readback,
+    )
+    .expect("whole readback");
+    // The descriptor's tight rows walk the guest pitch:
+    // row one reads the first row's padding as zero, then
+    // the second row, as the single-surface spelling has.
+    assert_eq!(&bytes[..5760], &readback[..5760]);
+    assert!(bytes[5760..5760 + 128].iter().all(|byte| *byte == 0));
+    assert_eq!(&bytes[5760 + 128..5760 * 2], &readback[5760..5760 + 5632]);
+    assert!(target_sample_bytes(
+        &tex,
+        0x8aa0_9e00,
+        720,
+        408,
+        736,
+        0x0100_0000,
+        false,
+        &readback[..720 * 408 * 4],
+    )
+    .is_none());
+}
+
+#[test]
 fn exact_target_sample_accepts_the_descriptor_the_builder_builds() {
     let tex = builder_word_view();
     // The F32F32 surface it views: 720x408 at stride 720,
     // eight guest bytes a pixel, so its guest pitch and the
     // texture's row are the same 5760 bytes.
-    assert!(exact_target_sample(
+    assert!(exact_sample(
         &tex,
         0x8ac5_fec0,
         720,
@@ -1848,7 +2072,7 @@ fn exact_target_sample_accepts_the_descriptor_the_builder_builds() {
     let mut padded = tex.clone();
     padded.row_bytes = 8192;
     padded.raw.as_mut().expect("raw").src_levels[0].blocks_x = 8192 / 4;
-    assert!(exact_target_sample(
+    assert!(exact_sample(
         &padded,
         0x8ac5_fec0,
         720,
@@ -1861,7 +2085,7 @@ fn exact_target_sample_accepts_the_descriptor_the_builder_builds() {
     // descriptor spans past the surface and one guest row:
     // its later rows name memory the target does not hold,
     // so it refuses rather than inventing zeroes for them.
-    assert!(!exact_target_sample(
+    assert!(!exact_sample(
         &padded,
         0x8ac5_fec0,
         720,
@@ -1870,7 +2094,7 @@ fn exact_target_sample_accepts_the_descriptor_the_builder_builds() {
         0x1100_0000,
         false
     ));
-    assert!(exact_target_sample(
+    assert!(exact_sample(
         &tex,
         0x8ac5_fec0,
         720,
@@ -1886,7 +2110,7 @@ fn exact_target_sample_accepts_the_descriptor_the_builder_builds() {
     let mut word = tex.clone();
     word.data_addr += 4;
     word.base_format = 0x0d;
-    assert!(exact_target_sample(
+    assert!(exact_sample(
         &word,
         0x8ac5_fec0,
         720,
@@ -1900,7 +2124,7 @@ fn exact_target_sample_accepts_the_descriptor_the_builder_builds() {
     float.texel = TexelSeam::Rgba16Float;
     float.base_format = 0x1b;
     float.raw = None;
-    assert!(exact_target_sample(
+    assert!(exact_sample(
         &float,
         0x8ac5_fec0,
         720,
@@ -1913,7 +2137,7 @@ fn exact_target_sample_accepts_the_descriptor_the_builder_builds() {
     // another allocation, not this target.
     let mut far = word.clone();
     far.data_addr += TARGET_SAMPLE_SLACK;
-    assert!(!exact_target_sample(
+    assert!(!exact_sample(
         &far,
         0x8ac5_fec0,
         720,
@@ -1938,7 +2162,7 @@ fn exact_target_sample_accepts_the_descriptor_the_builder_builds() {
     ] {
         let mut bound = tex.clone();
         mutate(&mut bound);
-        assert!(!exact_target_sample(
+        assert!(!exact_sample(
             &bound,
             0x8ac5_fec0,
             720,
@@ -2064,7 +2288,7 @@ fn target_sample_bytes_reconstructs_the_logged_shapes() {
     // (x parity, 1/2, 1/4, 1) in halves; the packed guest
     // word decodes back to those values as bytes.
     let tex = byte_view(0x8a7c_0000, 720, 408, 0x9a, 0, 2880);
-    assert!(exact_target_sample(
+    assert!(exact_sample(
         &tex, 0x8a7c_0000, 720, 408, 720, 0x4100_0000, false
     ));
     let mut readback = Vec::with_capacity(720 * 408 * 8);
@@ -2094,7 +2318,7 @@ fn target_sample_bytes_reconstructs_the_logged_shapes() {
     // Only the attachment's red channel is the guest byte;
     // the other channels are not part of the surface.
     let tex = byte_view(0x8b21_08c0, 360, 204, 0x00, 0x1000, 360);
-    assert!(exact_target_sample(
+    assert!(exact_sample(
         &tex, 0x8b21_08c0, 360, 204, 360, 0x8080_0000, false
     ));
     let mut readback = Vec::with_capacity(360 * 204 * 4);
@@ -2190,7 +2414,7 @@ fn exact_target_sample_refuses_what_reconstruction_cannot_honour() {
     // The base spelling every mutation breaks: 8x4
     // U8U8U8U8 over the same surface.
     let base = byte_view(0x1000, 8, 4, 0x0c, 0, 32);
-    assert!(exact_target_sample(&base, 0x1000, 8, 4, 8, 0, false));
+    assert!(exact_sample(&base, 0x1000, 8, 4, 8, 0, false));
     for mutate in [
         // A cube, written guest bytes, a pitch under the
         // tight row.
@@ -2221,7 +2445,7 @@ fn exact_target_sample_refuses_what_reconstruction_cannot_honour() {
         let mut bound = base.clone();
         mutate(&mut bound);
         assert!(
-            !exact_target_sample(&bound, 0x1000, 8, 4, 8, 0, false),
+            !exact_sample(&bound, 0x1000, 8, 4, 8, 0, false),
             "format {:#x} faces {} row {} height {}",
             bound.base_format,
             bound.faces,
@@ -2231,18 +2455,18 @@ fn exact_target_sample_refuses_what_reconstruction_cannot_honour() {
     }
     // An unknown colour format has no guest layout to
     // encode into.
-    assert!(!exact_target_sample(
+    assert!(!exact_sample(
         &base, 0x1000, 8, 4, 8, 0x2000_0000, false
     ));
     // The slack's edge: a 1x1 view a full slack into a
     // surface that holds it is exact, one byte further is
     // another allocation.
     let mut edge = byte_view(0x1000 + TARGET_SAMPLE_SLACK, 1, 1, 0x00, 0, 1);
-    assert!(exact_target_sample(
+    assert!(exact_sample(
         &edge, 0x1000, 720, 408, 720, 0x1100_0000, false
     ));
     edge.data_addr += 1;
-    assert!(!exact_target_sample(
+    assert!(!exact_sample(
         &edge, 0x1000, 720, 408, 720, 0x1100_0000, false
     ));
     // A raw plan carrying the descriptor's own selector is
@@ -2267,9 +2491,9 @@ fn exact_target_sample_refuses_what_reconstruction_cannot_honour() {
         }],
         codec: None,
     });
-    assert!(exact_target_sample(&swizzled, 0x1000, 8, 4, 8, 0, false));
+    assert!(exact_sample(&swizzled, 0x1000, 8, 4, 8, 0, false));
     swizzled.raw.as_mut().expect("raw").swizzle = 0;
-    assert!(!exact_target_sample(&swizzled, 0x1000, 8, 4, 8, 0, false));
+    assert!(!exact_sample(&swizzled, 0x1000, 8, 4, 8, 0, false));
 }
 
 #[test]
@@ -3191,6 +3415,38 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     );
     assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
     assert_eq!(renderer.cached_pipelines(), 1);
+    // The eight-byte kinds read back whole: a float target's
+    // halves and a raw64 target's register words, at eight
+    // bytes a texel, never the four-byte truncation.
+    let mut float = scene(vec![draw([1.0, 0.5, 0.25, 1.0])]);
+    float.target.as_mut().expect("target").format = 0x4100_0000;
+    match renderer
+        .draw_scene(&device, &float, clear)
+        .expect("float scene")
+    {
+        GxmSceneOutcome::Drawn(pixels) => {
+            assert_eq!(pixels.len(), 8 * 4 * 8);
+            let halves: Vec<u8> = [0x3c00u16, 0x3800, 0x3400, 0x3c00]
+                .iter()
+                .flat_map(|half| half.to_le_bytes())
+                .collect();
+            assert!(pixels.chunks_exact(8).all(|t| t == halves));
+        }
+        GxmSceneOutcome::Ineligible(reason) => {
+            eprintln!("device cannot draw the float target ({}) - skipping", reason.as_str());
+        }
+    }
+    let mut raw = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    raw.target.as_mut().expect("target").format = 0x1100_0000;
+    match renderer.draw_scene(&device, &raw, clear).expect("raw scene") {
+        GxmSceneOutcome::Drawn(pixels) => {
+            assert_eq!(pixels.len(), 8 * 4 * 8);
+            assert!(pixels.chunks_exact(8).all(|t| t == &pixels[..8]));
+        }
+        GxmSceneOutcome::Ineligible(reason) => {
+            eprintln!("device cannot draw the raw64 target ({}) - skipping", reason.as_str());
+        }
+    }
     let pixels = drawn(
         renderer
             .draw_scene(&device, &red, clear)

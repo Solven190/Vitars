@@ -1,18 +1,28 @@
-//! Sampling an earlier target under another descriptor, by
-//! reconstructing the guest byte space between the two.
+//! Sampling earlier targets under another descriptor, by
+//! reconstructing the guest byte space they left behind.
 //!
-//! The attachment readback is first encoded into the guest
-//! format's own bytes at the guest pitch - the bytes the
-//! hardware store would have left in memory - and each
-//! descriptor texel is then decoded from those bytes under
-//! its own base format and channel swizzle. Any spelling
-//! whose bytes lie in that space is therefore exact: another
-//! texel width, a byte offset into the surface, a swizzle,
-//! a pitch of its own. What refuses is a spelling the byte
-//! space cannot honour: a compressed, planar or paletted
-//! payload, a cube, a non-identity raw plan, a start past
-//! the alias slack, a span past the surface and one row, or
-//! a format at either end with no established layout.
+//! Each attachment readback is first encoded into its guest
+//! format's own bytes at its guest pitch - the bytes the
+//! hardware store would have left in memory - and the
+//! surfaces are overlaid in pass order: a later surface
+//! overwrites the tight-row bytes it wrote, and earlier
+//! bytes remain everywhere else, in its pitch padding and
+//! past its end alike. Each descriptor texel is then
+//! decoded from the overlaid bytes under its own base
+//! format and channel swizzle. Any spelling whose tight
+//! rows the overlay covers is therefore exact: another
+//! texel width, a byte offset into a surface, a swizzle, a
+//! pitch of its own, the old view of an address a later
+//! pass reformatted over only part of. Bytes no surface
+//! wrote read zero only where a surface's pitch padding or
+//! the one guest row past its end puts them, as a single
+//! surface's spelling always has. What refuses is a
+//! spelling the byte space cannot honour: a compressed,
+//! planar or paletted payload, a cube, a non-identity raw
+//! plan, a start past the alias slack from every surface,
+//! a tight row the union of the surfaces' tight rows and
+//! that zero grace does not cover, or a format at either
+//! end with no established layout.
 //!
 //! The encode mirrors the core writeback's row encoders
 //! where they exist and is the inverse of the core texture
@@ -126,125 +136,479 @@ fn descriptor_supported(texture: &GxmTexture) -> bool {
         }
 }
 
-/// Whether a texture naming an earlier target's bytes reads
-/// that target exactly under its own descriptor, by the
-/// byte-space reconstruction above. Levels and gamma are
-/// the binding's sampler state and stay the binding's, as
-/// they do for an ordinary texture here.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn exact_target_sample(
-    texture: &GxmTexture,
-    addr: u32,
-    width: u32,
-    height: u32,
-    stride_px: u32,
-    format: u32,
-    gamma: bool,
-) -> bool {
-    let kind = kind_of(addr, width, height, stride_px, format, gamma);
-    let (Some(guest_bpp), Some(desc_bpp)) = (
-        guest_bytes_per_pixel(format),
-        descriptor_bytes(texture.base_format),
-    ) else {
-        return false;
-    };
-    let offset = texture.data_addr.wrapping_sub(addr);
-    let tight_row = texture.width as u128 * desc_bpp as u128;
-    let guest_pitch = stride_px.max(width) as u128 * guest_bpp as u128;
-    let surface = guest_pitch * height as u128;
-    // The descriptor's whole span, last row tight: past the
-    // surface and one guest row it names another allocation,
-    // not this target. One row of grace is the word view
-    // whose final texel lies past the surface and reads
-    // zero.
-    let span = offset as u128
-        + texture.height.saturating_sub(1) as u128 * texture.row_bytes as u128
-        + tight_row;
-    width > 0
-        && height > 0
-        && texture.width > 0
-        && texture.height > 0
-        && texture.data_addr >= addr
-        && offset <= TARGET_SAMPLE_SLACK
-        && texture.faces == 1
-        && texture.guest_bytes_unwritten
-        && texture.compressed.is_none()
-        && texture.planar_yuv.is_none()
-        && raw_payload_is_identity(texture)
-        && encode_supported(kind, format)
-        && descriptor_supported(texture)
-        && texture.row_bytes as u128 >= tight_row
-        && span <= surface + guest_pitch
-        && texture.width as u128 * texture.height as u128 * texture.texel.bytes_per_texel() as u128
-            <= TARGET_SAMPLE_MAX_BYTES as u128
+/// One earlier colour surface in the guest byte space: its
+/// address, extent, pitch and format, in pass order with
+/// the surfaces around it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TargetSurface {
+    pub(super) addr: u32,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) stride_px: u32,
+    pub(super) format: u32,
+    pub(super) gamma: bool,
 }
 
-/// The descriptor's image reconstructed from a target's
-/// rendered readback. `None` when the spelling is not
-/// exact or the readback is not the surface's tight image.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn target_sample_bytes(
+impl From<&RttTarget> for TargetSurface {
+    fn from(target: &RttTarget) -> Self {
+        Self {
+            addr: target.data_addr,
+            width: target.width,
+            height: target.height,
+            stride_px: target.stride_px,
+            format: target.format,
+            gamma: target.gamma,
+        }
+    }
+}
+
+/// The most row intervals one reconstruction will walk,
+/// descriptor and surfaces together: past it the scene
+/// refuses whole rather than enumerating first, as past
+/// the byte budget above.
+const TARGET_SAMPLE_MAX_INTERVALS: usize = 1 << 20;
+
+/// A surface's guest geometry, when its format has an
+/// established layout the attachment encodes into.
+struct SurfaceGeometry {
+    surface: TargetSurface,
+    kind: ColourKind,
+    guest_bpp: usize,
+    pitch: u128,
+    tight: u128,
+}
+
+impl SurfaceGeometry {
+    fn new(surface: TargetSurface) -> Option<Self> {
+        let kind = kind_of(
+            surface.addr,
+            surface.width,
+            surface.height,
+            surface.stride_px,
+            surface.format,
+            surface.gamma,
+        );
+        let guest_bpp = guest_bytes_per_pixel(surface.format)?;
+        if surface.width == 0 || surface.height == 0 || !encode_supported(kind, surface.format) {
+            return None;
+        }
+        Some(Self {
+            surface,
+            kind,
+            guest_bpp,
+            pitch: surface.stride_px.max(surface.width) as u128 * guest_bpp as u128,
+            tight: surface.width as u128 * guest_bpp as u128,
+        })
+    }
+
+    fn span(&self) -> u128 {
+        self.pitch * self.surface.height as u128
+    }
+}
+
+/// The descriptor's tight rows and the surfaces' geometry,
+/// when the descriptor is a spelling reconstruction can
+/// honour at all. Coverage is judged separately.
+struct OverlayShape {
+    desc_bpp: usize,
+    rows: Vec<(u128, u128, u32)>,
+    geometries: Vec<Option<SurfaceGeometry>>,
+}
+
+fn overlay_shape(texture: &GxmTexture, surfaces: &[TargetSurface]) -> Option<OverlayShape> {
+    let desc_bpp = descriptor_bytes(texture.base_format)?;
+    let tight_row = texture.width as u128 * desc_bpp as u128;
+    if texture.width == 0
+        || texture.height == 0
+        || texture.faces != 1
+        || !texture.guest_bytes_unwritten
+        || texture.compressed.is_some()
+        || texture.planar_yuv.is_some()
+        || !raw_payload_is_identity(texture)
+        || !descriptor_supported(texture)
+        || (texture.row_bytes as u128) < tight_row
+        || texture.width as u128 * texture.height as u128 * texture.texel.bytes_per_texel() as u128
+            > TARGET_SAMPLE_MAX_BYTES as u128
+        || texture.height as usize > TARGET_SAMPLE_MAX_INTERVALS
+    {
+        return None;
+    }
+    let geometries: Vec<Option<SurfaceGeometry>> =
+        surfaces.iter().map(|surface| SurfaceGeometry::new(*surface)).collect();
+    // The descriptor starts at a surface's base or within
+    // the alias slack past it, the witness that it names
+    // that allocation and not a recycled one beside it.
+    let anchored = geometries.iter().flatten().any(|geometry| {
+        texture.data_addr >= geometry.surface.addr
+            && texture.data_addr - geometry.surface.addr <= TARGET_SAMPLE_SLACK
+    });
+    if !anchored {
+        return None;
+    }
+    let rows = (0..texture.height)
+        .map(|y| {
+            let start = texture.data_addr as u128 + y as u128 * texture.row_bytes as u128;
+            (start, start + tight_row, y)
+        })
+        .collect();
+    Some(OverlayShape {
+        desc_bpp,
+        rows,
+        geometries,
+    })
+}
+
+/// The row intervals of one pitched surface intersecting
+/// `[lo, hi)`, as `(start, end, row)`, or `None` past the
+/// interval budget. Only rows the span can touch are
+/// enumerated, however tall the surface declares itself.
+fn row_intervals(
+    base: u128,
+    pitch: u128,
+    width: u128,
+    height: u32,
+    lo: u128,
+    hi: u128,
+    budget: &mut usize,
+) -> Option<Vec<(u128, u128, u32)>> {
+    if width == 0 || pitch == 0 || height == 0 || hi <= base {
+        return Some(Vec::new());
+    }
+    let first = lo.saturating_sub(base + width - 1) / pitch;
+    let end = (((hi - 1 - base) / pitch) + 1).min(height as u128);
+    if end <= first {
+        return Some(Vec::new());
+    }
+    let count = usize::try_from(end - first).ok()?;
+    *budget = budget.checked_sub(count)?;
+    let mut intervals = Vec::with_capacity(count);
+    for y in first..end {
+        let start = base + y * pitch;
+        if start < hi && start + width > lo {
+            intervals.push((start, start + width, y as u32));
+        }
+    }
+    Some(intervals)
+}
+
+/// Whether two sorted row-interval lists share a byte.
+fn intervals_intersect(a: &[(u128, u128, u32)], b: &[(u128, u128, u32)]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i].0 < b[j].1 && b[j].0 < a[i].1 {
+            return true;
+        }
+        if a[i].1 <= b[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    false
+}
+
+/// One surface's tight-row intervals over the descriptor's
+/// span. A surface with no established layout is priced at
+/// four bytes a pixel, as the chain prices its range, so
+/// its rows still claim the bytes it may have written.
+fn tight_intervals(
+    surface: &TargetSurface,
+    geometry: Option<&SurfaceGeometry>,
+    lo: u128,
+    hi: u128,
+    budget: &mut usize,
+) -> Option<Vec<(u128, u128, u32)>> {
+    let (pitch, tight) = match geometry {
+        Some(geometry) => (geometry.pitch, geometry.tight),
+        None => {
+            let bpp = guest_bytes_per_pixel(surface.format).unwrap_or(4) as u128;
+            (
+                surface.stride_px.max(surface.width) as u128 * bpp,
+                surface.width as u128 * bpp,
+            )
+        }
+    };
+    row_intervals(surface.addr as u128, pitch, tight, surface.height, lo, hi, budget)
+}
+
+/// Whether the overlay of `surfaces`, in pass order, covers
+/// every tight row of `texture`: each byte is a surface's
+/// tight-row byte, or zero in a surface's pitch padding or
+/// the one guest row past its end. A surface whose layout
+/// reconstruction cannot encode refuses the spelling when
+/// its rows touch the descriptor's, whatever covers the
+/// rest: those bytes are its, in a form nothing here reads.
+fn overlay_covers(shape: &OverlayShape, surfaces: &[TargetSurface]) -> bool {
+    let lo = shape.rows.first().map_or(0, |row| row.0);
+    let hi = shape.rows.last().map_or(0, |row| row.1);
+    let mut budget = TARGET_SAMPLE_MAX_INTERVALS - shape.rows.len();
+    let mut covered: Vec<(u128, u128)> = Vec::new();
+    for (surface, geometry) in surfaces.iter().zip(&shape.geometries) {
+        let Some(tight) = tight_intervals(surface, geometry.as_ref(), lo, hi, &mut budget) else {
+            return false;
+        };
+        if geometry.is_none() {
+            if intervals_intersect(&tight, &shape.rows) {
+                return false;
+            }
+            continue;
+        }
+        let geometry = geometry.as_ref().expect("checked");
+        covered.extend(tight.iter().map(|&(start, end, _)| (start, end)));
+        // The zero grace: pitch padding, and one guest row
+        // past the surface's end.
+        if geometry.pitch > geometry.tight {
+            let Some(padding) = row_intervals(
+                surface.addr as u128 + geometry.tight,
+                geometry.pitch,
+                geometry.pitch - geometry.tight,
+                surface.height,
+                lo,
+                hi,
+                &mut budget,
+            ) else {
+                return false;
+            };
+            covered.extend(padding.iter().map(|&(start, end, _)| (start, end)));
+        }
+        let past_end = surface.addr as u128 + geometry.span();
+        if past_end < hi && past_end + geometry.pitch > lo {
+            covered.push((past_end, past_end + geometry.pitch));
+        }
+    }
+    covered.sort_unstable();
+    let mut merged: Vec<(u128, u128)> = Vec::with_capacity(covered.len());
+    for interval in covered {
+        match merged.last_mut() {
+            Some(last) if interval.0 <= last.1 => last.1 = last.1.max(interval.1),
+            _ => merged.push(interval),
+        }
+    }
+    let mut at = 0;
+    shape.rows.iter().all(|&(start, end, _)| {
+        while at < merged.len() && merged[at].1 <= start {
+            at += 1;
+        }
+        at < merged.len() && merged[at].0 <= start && merged[at].1 >= end
+    })
+}
+
+/// The descriptor's tight rows, when its format is a byte
+/// space at all; a format reconstruction cannot honour is
+/// priced at its seam width, so a claim on its bytes is
+/// never understated.
+fn descriptor_rows(texture: &GxmTexture) -> Option<Vec<(u128, u128, u32)>> {
+    if texture.width == 0
+        || texture.height == 0
+        || texture.height as usize > TARGET_SAMPLE_MAX_INTERVALS
+    {
+        return None;
+    }
+    let tight = texture.width as u128
+        * descriptor_bytes(texture.base_format).unwrap_or_else(|| texture.texel.bytes_per_texel())
+            as u128;
+    // The rows sit at the descriptor's own pitch, even a
+    // pitch under the tight row: those are the bytes it
+    // reads, overlapping or not.
+    let pitch = texture.row_bytes as u128;
+    Some(
+        (0..texture.height)
+            .map(|y| {
+                let start = texture.data_addr as u128 + y as u128 * pitch;
+                (start, start + tight, y)
+            })
+            .collect(),
+    )
+}
+
+/// Whether the descriptor's tight rows share a byte with
+/// `[addr, addr + bytes)`. A descriptor too tall to walk
+/// answers yes: a claim is never waved through on size.
+pub(super) fn descriptor_tight_intersects_range(
     texture: &GxmTexture,
     addr: u32,
-    width: u32,
-    height: u32,
-    stride_px: u32,
-    format: u32,
-    gamma: bool,
-    readback: &[u8],
-) -> Option<Vec<u8>> {
-    if !exact_target_sample(texture, addr, width, height, stride_px, format, gamma) {
-        return None;
+    bytes: u64,
+) -> bool {
+    if addr == 0 || bytes == 0 {
+        return false;
     }
-    let kind = kind_of(addr, width, height, stride_px, format, gamma);
-    let guest_bpp = guest_bytes_per_pixel(format)?;
-    let desc_bpp = descriptor_bytes(texture.base_format)?;
-    if readback.len() as u128 != width as u128 * height as u128 * kind.bytes_per_texel() as u128 {
-        return None;
-    }
-    let guest_pitch = stride_px.max(width) as usize * guest_bpp;
-    let guest_tight = width as usize * guest_bpp;
-    // The guest surface's tight rows. Where the encode is
-    // the identity byte layout the readback already is
-    // those rows and no encode runs.
-    let encoded;
-    let guest: &[u8] = if encode_is_identity(kind, format) {
-        readback
-    } else {
-        encoded = encode_guest_rows(kind, format, width, height, readback)?;
-        &encoded
+    let Some(rows) = descriptor_rows(texture) else {
+        return texture.width > 0 && texture.height > 0;
     };
-    let offset = (texture.data_addr - addr) as usize;
-    let seam_bpp = texture.texel.bytes_per_texel();
-    let mut out = vec![0u8; texture.width as usize * texture.height as usize * seam_bpp];
-    let desc_tight = texture.width as usize * desc_bpp;
-    if decode_is_identity(texture) {
-        // The common spelling - a byte view of a raw64
-        // surface, the surface's own format at selector
-        // zero - is the guest bytes themselves, walked in
-        // the segments the surface's rows cut them into,
-        // padding and past-the-end bytes zero.
-        for y in 0..texture.height as usize {
-            let start = offset + y * texture.row_bytes as usize;
-            let row = &mut out[y * desc_tight..(y + 1) * desc_tight];
-            copy_guest_range(guest, guest_tight, guest_pitch, height, start, row);
-        }
-        return Some(out);
+    let (lo, hi) = (addr as u128, addr as u128 + bytes as u128);
+    rows.iter().any(|&(start, end, _)| start < hi && lo < end)
+}
+
+/// Whether a surface's tight rows share a byte with the
+/// descriptor's tight rows.
+pub(super) fn surface_tight_intersects_descriptor(
+    texture: &GxmTexture,
+    surface: &TargetSurface,
+) -> bool {
+    let Some(rows) = descriptor_rows(texture) else {
+        return texture.width > 0 && texture.height > 0;
+    };
+    let lo = rows.first().map_or(0, |row| row.0);
+    let hi = rows.last().map_or(0, |row| row.1);
+    let geometry = SurfaceGeometry::new(*surface);
+    let mut budget = TARGET_SAMPLE_MAX_INTERVALS;
+    match tight_intervals(surface, geometry.as_ref(), lo, hi, &mut budget) {
+        Some(tight) => intervals_intersect(&tight, &rows),
+        None => true,
     }
-    let mut guest_row = vec![0u8; desc_tight];
+}
+
+/// Whether every descriptor byte inside `[addr, addr +
+/// bytes)` is a tight-row byte of one of `surfaces`: the
+/// colour writes that overwrote a depth plane there, so
+/// the descriptor reads colour and not the plane.
+pub(super) fn descriptor_range_covered_by_surfaces(
+    texture: &GxmTexture,
+    surfaces: &[TargetSurface],
+    addr: u32,
+    bytes: u64,
+) -> bool {
+    let Some(rows) = descriptor_rows(texture) else {
+        return false;
+    };
+    let (lo, hi) = (addr as u128, addr as u128 + bytes as u128);
+    let clipped: Vec<(u128, u128)> = rows
+        .iter()
+        .filter_map(|&(start, end, _)| {
+            let (start, end) = (start.max(lo), end.min(hi));
+            (start < end).then_some((start, end))
+        })
+        .collect();
+    if clipped.is_empty() {
+        return true;
+    }
+    let mut budget = TARGET_SAMPLE_MAX_INTERVALS;
+    let mut covered: Vec<(u128, u128)> = Vec::new();
+    for surface in surfaces {
+        let geometry = SurfaceGeometry::new(*surface);
+        if geometry.is_none() {
+            continue;
+        }
+        let Some(tight) = tight_intervals(surface, geometry.as_ref(), lo, hi, &mut budget) else {
+            return false;
+        };
+        covered.extend(tight.iter().map(|&(start, end, _)| (start, end)));
+    }
+    covered.sort_unstable();
+    let mut merged: Vec<(u128, u128)> = Vec::with_capacity(covered.len());
+    for interval in covered {
+        match merged.last_mut() {
+            Some(last) if interval.0 <= last.1 => last.1 = last.1.max(interval.1),
+            _ => merged.push(interval),
+        }
+    }
+    let mut at = 0;
+    clipped.iter().all(|&(start, end)| {
+        while at < merged.len() && merged[at].1 <= start {
+            at += 1;
+        }
+        at < merged.len() && merged[at].0 <= start && merged[at].1 >= end
+    })
+}
+
+/// Whether a texture naming earlier targets' bytes reads
+/// them exactly under its own descriptor, by the overlay
+/// above. Levels and gamma are the binding's sampler state
+/// and stay the binding's, as they do for an ordinary
+/// texture here.
+pub(super) fn exact_overlay_sample(texture: &GxmTexture, surfaces: &[TargetSurface]) -> bool {
+    overlay_shape(texture, surfaces).is_some_and(|shape| overlay_covers(&shape, surfaces))
+}
+
+/// A zeroed buffer of `bytes`, or `None` when the
+/// allocation cannot be made: a descriptor at the byte
+/// budget refuses whole rather than aborting the process.
+fn zeroed(bytes: usize) -> Option<Vec<u8>> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(bytes).ok()?;
+    buffer.resize(bytes, 0);
+    Some(buffer)
+}
+
+/// The descriptor's image reconstructed from the overlay of
+/// the surfaces' readbacks, in pass order. `None` when the
+/// spelling is not exact or a readback a tight row touches
+/// is not its surface's tight image.
+pub(super) fn overlay_sample_bytes(
+    texture: &GxmTexture,
+    surfaces: &[(TargetSurface, &[u8])],
+) -> Option<Vec<u8>> {
+    let geometries: Vec<TargetSurface> = surfaces.iter().map(|(surface, _)| *surface).collect();
+    let shape = overlay_shape(texture, &geometries)?;
+    if !overlay_covers(&shape, &geometries) {
+        return None;
+    }
+    let desc_tight = texture.width as usize * shape.desc_bpp;
+    let mut guest_rows = zeroed(desc_tight.checked_mul(texture.height as usize)?)?;
+    let lo = shape.rows.first().map_or(0, |row| row.0);
+    let hi = shape.rows.last().map_or(0, |row| row.1);
+    let mut budget = TARGET_SAMPLE_MAX_INTERVALS - shape.rows.len();
+    // Paint in pass order: each surface's tight rows land
+    // where they sit in guest memory, overwriting what an
+    // earlier surface left there and nothing else.
+    for ((surface, readback), geometry) in surfaces.iter().zip(&shape.geometries) {
+        let tight = tight_intervals(surface, geometry.as_ref(), lo, hi, &mut budget)?;
+        if !intervals_intersect(&tight, &shape.rows) {
+            continue;
+        }
+        let geometry = geometry.as_ref()?;
+        if readback.len() as u128
+            != surface.width as u128
+                * surface.height as u128
+                * geometry.kind.bytes_per_texel() as u128
+        {
+            return None;
+        }
+        // Where the encode is the identity byte layout the
+        // readback already is the guest tight rows.
+        let encoded;
+        let guest: &[u8] = if encode_is_identity(geometry.kind, surface.format) {
+            readback
+        } else {
+            encoded = encode_guest_rows(
+                geometry.kind,
+                surface.format,
+                surface.width,
+                surface.height,
+                readback,
+            )?;
+            &encoded
+        };
+        let guest_tight = surface.width as usize * geometry.guest_bpp;
+        let (mut i, mut j) = (0, 0);
+        while i < tight.len() && j < shape.rows.len() {
+            let (start, end) = (tight[i].0.max(shape.rows[j].0), tight[i].1.min(shape.rows[j].1));
+            if start < end {
+                let len = usize::try_from(end - start).ok()?;
+                let src = tight[i].2 as usize * guest_tight
+                    + usize::try_from(start - tight[i].0).ok()?;
+                let dst = shape.rows[j].2 as usize * desc_tight
+                    + usize::try_from(start - shape.rows[j].0).ok()?;
+                guest_rows[dst..dst + len].copy_from_slice(&guest[src..src + len]);
+            }
+            if tight[i].1 <= shape.rows[j].1 {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+    }
+    if decode_is_identity(texture) {
+        return Some(guest_rows);
+    }
+    let seam_bpp = texture.texel.bytes_per_texel();
+    let mut out = zeroed(
+        texture.width as usize * texture.height as usize * seam_bpp,
+    )?;
     for y in 0..texture.height as usize {
-        guest_row.fill(0);
-        let start = offset + y * texture.row_bytes as usize;
-        copy_guest_range(
-            guest,
-            guest_tight,
-            guest_pitch,
-            height,
-            start,
-            &mut guest_row,
-        );
+        let guest_row = &guest_rows[y * desc_tight..(y + 1) * desc_tight];
         for x in 0..texture.width as usize {
-            let texel = &guest_row[x * desc_bpp..(x + 1) * desc_bpp];
+            let texel = &guest_row[x * shape.desc_bpp..(x + 1) * shape.desc_bpp];
             let at = (y * texture.width as usize + x) * seam_bpp;
             decode_texel(
                 texture.base_format,
@@ -258,32 +622,33 @@ pub(super) fn target_sample_bytes(
     Some(out)
 }
 
-/// Copy the guest bytes at `start..start + dst.len()` into
-/// `dst`, leaving pitch padding and past-the-end bytes as
-/// they are (zero in a fresh row). `guest` holds the
-/// surface's tight rows; the pitch is the guest row stride
-/// those rows sit at in memory.
-fn copy_guest_range(
-    guest: &[u8],
-    guest_tight: usize,
-    guest_pitch: usize,
+/// The descriptor's image reconstructed from one target's
+/// rendered readback: the overlay of one surface.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn target_sample_bytes(
+    texture: &GxmTexture,
+    addr: u32,
+    width: u32,
     height: u32,
-    start: usize,
-    dst: &mut [u8],
-) {
-    let mut at = start;
-    let mut done = 0;
-    while done < dst.len() {
-        let (row, col) = (at / guest_pitch, at % guest_pitch);
-        let segment = (guest_pitch - col).min(dst.len() - done);
-        if row < height as usize && col < guest_tight {
-            let take = segment.min(guest_tight - col);
-            dst[done..done + take]
-                .copy_from_slice(&guest[row * guest_tight + col..row * guest_tight + col + take]);
-        }
-        at += segment;
-        done += segment;
-    }
+    stride_px: u32,
+    format: u32,
+    gamma: bool,
+    readback: &[u8],
+) -> Option<Vec<u8>> {
+    overlay_sample_bytes(
+        texture,
+        &[(
+            TargetSurface {
+                addr,
+                width,
+                height,
+                stride_px,
+                format,
+                gamma,
+            },
+            readback,
+        )],
+    )
 }
 
 /// Whether encoding the readback into guest bytes changes
