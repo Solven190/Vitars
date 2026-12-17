@@ -700,12 +700,12 @@ struct PairIdentity {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BindKey {
     White,
-    Tex(u64, bool),
+    Tex(u64, u8),
     /// A texture whose pixels this frame's earlier pass rendered, named by the guest
     /// address of that pass's colour surface rather than by content - the guest bytes
     /// at that address are stale, so a content key would name the wrong image. The
     /// last field selects the pre-pass snapshot over the live target.
-    Rtt(u32, bool, bool),
+    Rtt(u32, u8, bool),
 }
 
 /// One draw resolved against the per-frame arena: byte ranges into the shared
@@ -896,15 +896,15 @@ pub struct GxmRenderer {
     fixed_stencil: HashMap<(bool, wgpu::TextureFormat, u32, u64), wgpu::RenderPipeline>,
     uniform_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
-    sampler_point: wgpu::Sampler,
-    sampler_linear: wgpu::Sampler,
+    /// Fixed-function samplers by `GxmTexture::filter_bits`.
+    samplers: [wgpu::Sampler; 4],
     white_bind: wgpu::BindGroup,
     /// Decoded texture uploads (a view kept alive), keyed by content fingerprint.
     views: HashMap<u64, wgpu::TextureView>,
     /// Bytes currently held by `views`, against [`tex_cache_budget_bytes`].
     views_bytes: usize,
-    /// Texture bind groups (view + chosen sampler), keyed by (content key, linear).
-    tex_binds: HashMap<(u64, bool), wgpu::BindGroup>,
+    /// Texture bind groups (view + chosen sampler), keyed by (content key, filter bits).
+    tex_binds: HashMap<(u64, u8), wgpu::BindGroup>,
     /// Every texture handed to a draw of the pass being prepared, with its bytes - what a
     /// wholesale clear of the caches above has to KEEP (see `ensure_texture`). Reset at the
     /// start of each `encode_pass`.
@@ -1298,7 +1298,7 @@ pub struct GxmRenderer {
     /// Invalidation is therefore by address too, which over-invalidates when two targets
     /// share one - it rebuilds a bind group that was still good, which costs one bind
     /// group and cannot be wrong.
-    rtt_binds: HashMap<(u32, bool, bool), wgpu::BindGroup>,
+    rtt_binds: HashMap<(u32, u8, bool), wgpu::BindGroup>,
     /// A CUBE MAP the guest RENDERS, assembled from the six 2D targets its six faces were
     /// rendered into, keyed by the guest address of face 0 (which is the cube texture's own
     /// `data_addr`).

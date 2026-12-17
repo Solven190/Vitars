@@ -348,7 +348,7 @@ pub(super) fn report_inputs(key: u64, gxp: &GxpRecompile) {
                     t.tex.base_format,
                     t.tex.swizzle,
                     t.tex.gamma,
-                    if t.tex.filter_linear { "linear" } else { "point" },
+                    if t.tex.mag_filter_linear { "linear" } else { "point" },
                     t.tex.addr_mode_u,
                     t.tex.addr_mode_v,
                     t.tex.texel,

@@ -93,6 +93,23 @@ mod blend_mapping_tests {
 }
 
 #[cfg(test)]
+mod sampler_filter_tests {
+    use super::{sampler_filters, sampler_state_word, MIP_NEAREST_SAMPLER_FLAG};
+    use wgpu::FilterMode as F;
+
+    #[test]
+    fn min_and_mag_filters_stay_separate() {
+        // GXM sets the two independently; collapsing them point-samples a
+        // LINEAR-minified surface or blends a POINT-minified data texture.
+        assert_eq!(sampler_filters(0b01, false), (F::Linear, F::Nearest));
+        assert_eq!(sampler_filters(0b10, false), (F::Nearest, F::Linear));
+        assert_eq!(sampler_filters(0b11, true), (F::Nearest, F::Nearest), "raw slot");
+        // Min-LINEAR and mip-nearest are different states and key differently.
+        assert_ne!(sampler_state_word(0b01, 0, 0), sampler_state_word(0, MIP_NEAREST_SAMPLER_FLAG, 0));
+    }
+}
+
+#[cfg(test)]
 mod fallback_evidence_tests {
     /// The base64 in a fatal refusal is hand-rolled (this crate has no encoder and one
     /// dependency for one diagnostic is not a trade worth making), so it is checked against
@@ -250,7 +267,8 @@ mod texture_budget_accounting_tests {
             mip_filter: 1,
             base_format: 0,
             swizzle: 0,
-            filter_linear: false,
+            min_filter_linear: false,
+            mag_filter_linear: false,
             addr_mode_u: 0,
             addr_mode_v: 0,
             lod_min: 0,

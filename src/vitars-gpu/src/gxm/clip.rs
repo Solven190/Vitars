@@ -289,7 +289,7 @@ const TEXEL_EDGE_MARGIN: f32 = 1.0 / 16.0 + 1.0 / 1024.0;
 /// edge - or why the sample cannot be reproduced exactly at all.
 ///
 /// Exact means the texel's own value: a POINT sample (the sampler's minification and
-/// magnification filters are both the guest's one filter, see `make_gxp_sampler`) of level 0,
+/// magnification filters are both POINT, see `make_gxp_sampler`) of level 0,
 /// which an explicit level at or below zero selects, with no sRGB decode in between and from
 /// texels this side decoded itself (a block-compressed passthrough is decoded by the GPU).
 /// Repeat and clamp addressing only; anything else is refused.
@@ -299,7 +299,7 @@ fn exact_vertex_texels(
     lod: vitars_shader::interp::TexLodArg,
 ) -> Result<Vec<(u32, u32)>, String> {
     use vitars_shader::ir::TexLod;
-    if t.filter_linear {
+    if t.min_filter_linear || t.mag_filter_linear {
         return Err("a vertex texture is FILTERED".into());
     }
     if t.gamma || t.compressed.is_some() || t.faces != 1 {

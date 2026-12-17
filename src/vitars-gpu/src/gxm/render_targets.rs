@@ -504,7 +504,7 @@ impl GxmRenderer {
             (Some((l, p)), true) => (l, p),
             _ => (&self.gxm_depth_layout, &self.gxm_depth_pipe),
         };
-        let point = wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler_point) };
+        let point = wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.samplers[0]) };
         let entries = [
             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src_view) },
             wgpu::BindGroupEntry { binding: 1, resource: self.gxm_depth_uniform.as_entire_binding() },
@@ -1413,16 +1413,16 @@ impl GxmRenderer {
         &mut self,
         device: &wgpu::Device,
         addr: u32,
-        linear: bool,
+        filters: u8,
         snapshot: bool,
         view: &wgpu::TextureView,
     ) {
-        if self.rtt_binds.contains_key(&(addr, linear, snapshot)) {
+        if self.rtt_binds.contains_key(&(addr, filters, snapshot)) {
             enc(&ENC.bind_groups_reused, 1);
             return;
         }
         enc(&ENC.bind_groups_built, 1);
-        let samp = if linear { &self.sampler_linear } else { &self.sampler_point };
+        let samp = &self.samplers[filters as usize];
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("gxm-rtt-bind"),
             layout: &self.texture_layout,
@@ -1431,7 +1431,7 @@ impl GxmRenderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(samp) },
             ],
         });
-        self.rtt_binds.insert((addr, linear, snapshot), bind);
+        self.rtt_binds.insert((addr, filters, snapshot), bind);
     }
 
     /// Encode a scene that has DEPTH but no colour surface, into a target keyed by its

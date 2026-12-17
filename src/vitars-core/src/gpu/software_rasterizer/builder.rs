@@ -1540,10 +1540,9 @@ impl RenderSceneBuilder {
             // finish. The floor above means that state lasts exactly one frame: the next
             // `begin_frame` records this working set and the budget rises to meet it.
         }
-        // Carry the magnification filter so the GPU picks the matching sampler (LINEAR ->
-        // bilinear, as the software `sample_texture_bilinear` does). SceGxmTextureFilter:
-        // 1 = LINEAR, 0 = POINT.
-        let filter_linear = t.mag_filter == 1;
+        // Carry both filters: GXM sets minification and magnification independently.
+        let min_filter_linear = t.min_filter == 1;
+        let mag_filter_linear = t.mag_filter == 1;
         // EVERY TEXTURE IS BUILT AT THE GUEST'S OWN RESOLUTION. THERE IS NO OTHER OPTION.
         //
         // A previous version of this served a REDUCED-resolution version of a texture while a
@@ -1699,7 +1698,8 @@ impl RenderSceneBuilder {
                     it.all(|w| w == [0, 0, 0, 0])
                 }
             },
-            filter_linear,
+            min_filter_linear,
+            mag_filter_linear,
             addr_mode_u: t.u_addr_mode,
             addr_mode_v: t.v_addr_mode,
             lod_min: t.lod_min,

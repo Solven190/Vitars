@@ -133,7 +133,7 @@ impl GxpLive {
         views_epoch: &u64,
         views_frame_high: &usize,
         views_frame_bytes: &mut usize,
-        samplers_by_mode: &mut HashMap<(bool, u32, u32), wgpu::Sampler>,
+        samplers_by_mode: &mut HashMap<(u8, u32, u32), wgpu::Sampler>,
         force: bool,
         rendered: &HashMap<u32, wgpu::TextureView>,
         // See `prepare`: the linear twin of each gamma-correct target in `rendered`.
@@ -250,11 +250,8 @@ impl GxpLive {
                         .iter()
                         .find(|t| t.unit == unit)
                         .map_or(0, |gt| {
-                            let (linear, u, v) = sampler_mode(&gt.tex);
-                            gt.tex.key
-                                ^ ((linear as u64) << 62)
-                                ^ ((u as u64) << 32)
-                                ^ v as u64
+                            let (filters, u, v) = sampler_mode(&gt.tex);
+                            gt.tex.key ^ sampler_state_word(filters, u, v)
                         });
                     h ^= k;
                     h = h.wrapping_mul(0x0000_0100_0000_01b3);
@@ -279,7 +276,7 @@ impl GxpLive {
                 *last_sampler_bg = Some((pre, bg.clone()));
                 return Some(bg.clone());
             }
-        let mut plan: Vec<(Bind, (bool, u32, u32))> = Vec::with_capacity(total);
+        let mut plan: Vec<(Bind, (u8, u32, u32))> = Vec::with_capacity(total);
         for (stage_i, &(samplers, textures)) in stages.iter().enumerate() {
         // Fragment first, vertex after - the order the comment above `total` pins.
         let stage_name = if stage_i == 0 { "fragment" } else { "vertex" };
@@ -337,7 +334,7 @@ impl GxpLive {
                         // A NON-FILTERING slot takes a nearest sampler only.
                         plan.push((
                             Bind::RenderedRaw(raw_key(gt)),
-                            (false, gt.tex.addr_mode_u | RAW_SAMPLER_FLAG, gt.tex.addr_mode_v),
+                            (0, gt.tex.addr_mode_u | RAW_SAMPLER_FLAG, gt.tex.addr_mode_v),
                         ));
                     }
                     None => {
@@ -833,7 +830,7 @@ impl GxpLive {
                     }
                     // An UNFILTERABLE slot takes a nearest sampler only (see `TwoF32`).
                     let mode = if want == SamplerDim::TwoF32 {
-                        (false, gt.tex.addr_mode_u | RAW_SAMPLER_FLAG, gt.tex.addr_mode_v)
+                        (0, gt.tex.addr_mode_u | RAW_SAMPLER_FLAG, gt.tex.addr_mode_v)
                     } else {
                         sampler_mode(&gt.tex)
                     };
@@ -872,7 +869,7 @@ impl GxpLive {
                         );
                         return None;
                     }
-                    let mode = if want == SamplerDim::TwoF32 { (false, RAW_SAMPLER_FLAG, 0) } else { (false, 0, 0) };
+                    let mode = if want == SamplerDim::TwoF32 { (0, RAW_SAMPLER_FLAG, 0) } else { (0, 0, 0) };
                     plan.push((Bind::Fallback(want), mode));
                 }
             }
@@ -880,8 +877,8 @@ impl GxpLive {
         }
         // The sampler state belongs in the key too: two draws can bind the same image
         // through different filter/wrap modes, and that is a different bind group.
-        for &(_, (lin, u, v)) in &plan {
-            mix((lin as u64) << 62 | (u as u64) << 32 | v as u64);
+        for &(_, (filters, u, v)) in &plan {
+            mix(sampler_state_word(filters, u, v));
         }
         // WHAT THIS DRAW ACTUALLY SAMPLES (`VITARS_GXP_BIND_TRACE=1`).
         //

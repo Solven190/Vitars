@@ -445,10 +445,10 @@ pub struct GxmTexture {
     /// (the same row pitch) or a reinterpretation of its memory (another pitch) - see the
     /// sub-rectangle rule in `encode_pass`.
     pub row_bytes: u32,
-    /// True if the guest set this texture's magnification filter to LINEAR
-    /// (`SceGxmTextureFilter` == 1); the renderer then bilinear-samples it, matching
-    /// the software rasterizer's `sample_texture_bilinear`. False = POINT/nearest.
-    pub filter_linear: bool,
+    /// Guest minification and magnification filters, kept separate as GXM sets
+    /// them (`SceGxmTextureFilter` LINEAR == 1, POINT == 0).
+    pub min_filter_linear: bool,
+    pub mag_filter_linear: bool,
     /// The guest's `SceGxmTextureAddrMode` for U and V
     /// (`sceGxmTextureSet{U,V}AddrMode`, 0 = REPEAT). The recompiled path used to hardcode
     /// REPEAT for every sampler, which is invisible while every coordinate stays inside
@@ -507,6 +507,13 @@ pub struct GxmTexture {
     pub planar_yuv: Option<PlanarYuvSource>,
 }
 
+
+impl GxmTexture {
+    /// Sampler-cache key bits: bit 0 minification LINEAR, bit 1 magnification LINEAR.
+    pub fn filter_bits(&self) -> u8 {
+        self.min_filter_linear as u8 | (self.mag_filter_linear as u8) << 1
+    }
+}
 
 /// The guest's bytes and layout for a two-plane 4:2:0 texture - see [`GxmTexture::planar_yuv`].
 #[derive(Clone, Debug)]

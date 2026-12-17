@@ -295,25 +295,20 @@ impl GxmRenderer {
         let float = (make(true, FLOAT_TARGET_FORMAT, 1), make(false, FLOAT_TARGET_FORMAT, 1));
         let float_ms = (make(true, FLOAT_TARGET_FORMAT, MSAA_SAMPLES), make(false, FLOAT_TARGET_FORMAT, MSAA_SAMPLES));
 
-        let sampler = |linear: bool| {
-            let f = if linear {
-                wgpu::FilterMode::Linear
-            } else {
-                wgpu::FilterMode::Nearest
-            };
+        let sampler = |filters: u8| {
+            let (min_filter, mag_filter) = sampler_filters(filters, false);
             device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("gxm-sampler"),
                 address_mode_u: wgpu::AddressMode::Repeat,
                 address_mode_v: wgpu::AddressMode::Repeat,
                 address_mode_w: wgpu::AddressMode::Repeat,
-                mag_filter: f,
-                min_filter: f,
+                mag_filter,
+                min_filter,
                 mipmap_filter: wgpu::MipmapFilterMode::Nearest,
                 ..Default::default()
             })
         };
-        let sampler_point = sampler(false);
-        let sampler_linear = sampler(true);
+        let samplers = [sampler(0), sampler(1), sampler(2), sampler(3)];
 
         // A 1x1 opaque-white texel: the fallback an untextured draw binds so the one
         // shader path serves both textured and vertex-color draws.
@@ -343,7 +338,7 @@ impl GxmRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler_point),
+                    resource: wgpu::BindingResource::Sampler(&samplers[0]),
                 },
             ],
         });
@@ -583,8 +578,7 @@ impl GxmRenderer {
             float_ms,
             uniform_layout,
             texture_layout,
-            sampler_point,
-            sampler_linear,
+            samplers,
             white_bind,
             views: HashMap::default(),
             views_bytes: 0,

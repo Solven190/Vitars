@@ -294,7 +294,7 @@ impl GxmRenderer {
             );
             tex.create_view(&Default::default())
         });
-        let bind_key = (t.key, t.filter_linear);
+        let bind_key = (t.key, t.filter_bits());
         if self.tex_binds.contains_key(&bind_key) {
             enc(&ENC.bind_groups_reused, 1);
         } else {
@@ -302,7 +302,7 @@ impl GxmRenderer {
         }
         if !self.tex_binds.contains_key(&bind_key) {
             let view = &self.views[&t.key];
-            let samp = if t.filter_linear { &self.sampler_linear } else { &self.sampler_point };
+            let samp = &self.samplers[t.filter_bits() as usize];
             let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("gxm-tex-bind"),
                 layout: &self.texture_layout,

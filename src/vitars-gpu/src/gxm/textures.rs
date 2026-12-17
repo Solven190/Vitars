@@ -157,27 +157,45 @@ pub(super) const MIP_NEAREST_SAMPLER_FLAG: u32 = 0x4000_0000;
 
 /// The sampler-mode key of a guest texture: its filter, its address modes, and whether it
 /// blends between mip levels. See [`MIP_NEAREST_SAMPLER_FLAG`].
-pub(super) fn sampler_mode(t: &GxmTexture) -> (bool, u32, u32) {
+pub(super) fn sampler_mode(t: &GxmTexture) -> (u8, u32, u32) {
     let mip = if t.mip_filter == 0 { MIP_NEAREST_SAMPLER_FLAG } else { 0 };
-    (t.filter_linear, t.addr_mode_u | mip, t.addr_mode_v | (t.lod_min.min(15) << LOD_MIN_SAMPLER_SHIFT))
+    (t.filter_bits(), t.addr_mode_u | mip, t.addr_mode_v | (t.lod_min.min(15) << LOD_MIN_SAMPLER_SHIFT))
 }
 
 /// Where a sampler-mode key's `v` carries the texture's LOD min (4 bits) above its address
 /// mode. See [`GxmTexture::lod_min`].
 pub(super) const LOD_MIN_SAMPLER_SHIFT: u32 = 8;
 
-pub(super) fn make_gxp_sampler(device: &wgpu::Device, linear: bool, u: u32, v: u32) -> wgpu::Sampler {
+/// Cache-key word for one sampler state. Each field mixes in its own round:
+/// packing them into one word let the mip-nearest flag land on the
+/// min-filter bit and reuse the wrong sampler.
+pub(super) fn sampler_state_word(filters: u8, u: u32, v: u32) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for x in [filters as u64, u as u64, v as u64] {
+        h ^= x;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        h = h.rotate_left(23);
+    }
+    h
+}
+
+pub(super) fn sampler_filters(filters: u8, raw: bool) -> (wgpu::FilterMode, wgpu::FilterMode) {
+    let f = |bit: u8| if filters & bit != 0 && !raw { wgpu::FilterMode::Linear } else { wgpu::FilterMode::Nearest };
+    (f(1), f(2))
+}
+
+pub(super) fn make_gxp_sampler(device: &wgpu::Device, filters: u8, u: u32, v: u32) -> wgpu::Sampler {
     let raw = u & RAW_SAMPLER_FLAG != 0;
     let mip_nearest = raw || u & MIP_NEAREST_SAMPLER_FLAG != 0;
-    let f = if linear && !raw { wgpu::FilterMode::Linear } else { wgpu::FilterMode::Nearest };
+    let (min_filter, mag_filter) = sampler_filters(filters, raw);
     device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some(if raw { "gxp-sampler-raw" } else { "gxp-sampler" }),
         address_mode_u: gxm_addr_mode(u & !(RAW_SAMPLER_FLAG | MIP_NEAREST_SAMPLER_FLAG)),
         address_mode_v: gxm_addr_mode(v & ((1 << LOD_MIN_SAMPLER_SHIFT) - 1)),
         address_mode_w: wgpu::AddressMode::Repeat,
         lod_min_clamp: ((v >> LOD_MIN_SAMPLER_SHIFT) & 0xf) as f32,
-        mag_filter: f,
-        min_filter: f,
+        mag_filter,
+        min_filter,
         // A minified surface reads a level sized for it (see `build_mip_chain`), and blends
         // two levels only when the guest asked for that - see [`MIP_NEAREST_SAMPLER_FLAG`].
         mipmap_filter: if mip_nearest { wgpu::MipmapFilterMode::Nearest } else { wgpu::MipmapFilterMode::Linear },
@@ -361,7 +379,7 @@ pub(super) fn view_slot_key(t: &GxmTexture, want: SamplerDim) -> Option<(u64, Sa
         t.swizzle as u64,
         (t.width as u64) << 32 | t.height as u64,
         t.faces as u64,
-        t.filter_linear as u64,
+        t.filter_bits() as u64,
         (t.addr_mode_u as u64) << 32 | t.addr_mode_v as u64,
         t.gamma as u64,
     ] {

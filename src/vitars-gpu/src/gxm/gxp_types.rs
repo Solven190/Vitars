@@ -623,8 +623,8 @@ pub(super) struct GxpLive {
     /// A family rather than a boolean, because the two answers are not interchangeable: an
     /// ETC2-only adapter handed a BC block would be a device-lost, not a fallback.
     pub(super) bc_supported: Option<BlockFamily>,
-    /// Samplers by `(linear, addr_mode_u, addr_mode_v)`. A handful per title.
-    pub(super) samplers_by_mode: HashMap<(bool, u32, u32), wgpu::Sampler>,
+    /// Samplers by `(filter bits, addr_mode_u, addr_mode_v)`. A handful per title.
+    pub(super) samplers_by_mode: HashMap<(u8, u32, u32), wgpu::Sampler>,
     /// How to choose the clip-`w` sign correction (`VITARS_GXP_NEGW`).
     pub(super) negw: NegW,
     /// What interpreting each shader pair's vertex program over its own mesh said about the

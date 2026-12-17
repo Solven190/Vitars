@@ -1386,12 +1386,12 @@ impl GxmRenderer {
                     self.rtt_hits += 1;
                     let snapshot = self.rtt_reads_snapshot.contains(&t.data_addr);
                     let view = sample_views[&t.data_addr].clone();
-                    self.ensure_rtt_bind(device, t.data_addr, t.filter_linear, snapshot, &view);
-                    BindKey::Rtt(t.data_addr, t.filter_linear, snapshot)
+                    self.ensure_rtt_bind(device, t.data_addr, t.filter_bits(), snapshot, &view);
+                    BindKey::Rtt(t.data_addr, t.filter_bits(), snapshot)
                 }
                 Some(t) => {
                     self.ensure_texture(device, queue, t);
-                    BindKey::Tex(t.key, t.filter_linear)
+                    BindKey::Tex(t.key, t.filter_bits())
                 }
             };
             let (mode, mvp) = match d.space {
