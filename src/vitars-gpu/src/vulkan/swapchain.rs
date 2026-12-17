@@ -1,7 +1,7 @@
 //! Android surface and swapchain for the direct Vulkan renderer.
 //!
-//! Built beside the wgpu renderer, which presents every shipped frame
-//! unless `VITARS_VULKAN_PRESENT` hands the window over: this opens the
+//! Built beside the wgpu renderer, the fallback the frame loop
+//! returns the window to on failure: this opens the
 //! chosen device with the swapchain extension, creates the
 //! `ANativeWindow` surface and a swapchain on it, can recreate the
 //! swapchain at a new size, and presents a cleared frame or a textured

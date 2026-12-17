@@ -81,6 +81,11 @@ pub struct Settings {
     /// Desktop only: the frame rate in the window's title bar.
     pub fps_in_title: bool,
     pub scaling: Scaling,
+    /// Direct Vulkan presentation on Android: the frame loop opens the
+    /// direct Vulkan swapchain first and eligible GXM frames draw on
+    /// Vulkan pipelines, with wgpu as the automatic fallback. On by
+    /// default; off keeps the wgpu presentation.
+    pub vulkan_present: bool,
     /// Whether pressing Play takes over the screen.
     pub fullscreen_on_start: FullscreenStart,
     /// Touch devices: hold the screen in landscape while fullscreen. Off, a
@@ -116,6 +121,7 @@ impl Default for Settings {
             show_fps: false,
             fps_in_title: false,
             scaling: Scaling::Fit,
+            vulkan_present: true,
             fullscreen_on_start: FullscreenStart::Auto,
             lock_landscape: true,
             pad: PadSettings::default(),
@@ -191,6 +197,12 @@ impl Settings {
     /// advanced box can override anything.
     pub fn run_knobs(&self) -> BTreeMap<String, String> {
         let mut k = base_knobs();
+        // Always named, both arms: the reader's own default is on, so a
+        // stored "off" only reaches it as an explicit value.
+        k.insert(
+            "VITARS_VULKAN_PRESENT".into(),
+            if self.vulkan_present { "1" } else { "0" }.into(),
+        );
         if self.debug_capture {
             k.insert("VITARS_DEBUG_CAPTURE".into(), "1".into());
         }
@@ -284,6 +296,23 @@ mod tests {
     fn an_unknown_field_in_a_stored_record_does_not_reset_everything() {
         let v = json!({ "showFps": true, "somethingFromTheFuture": 3 });
         assert!(Settings::from_value(&v).show_fps);
+    }
+
+    #[test]
+    fn vulkan_presentation_is_on_unless_turned_off() {
+        // A record stored before the setting existed gets the default.
+        assert!(Settings::from_value(&json!({ "showFps": true })).vulkan_present);
+        assert!(Settings::default().vulkan_present);
+        assert_eq!(Settings::default().run_knobs()["VITARS_VULKAN_PRESENT"], "1");
+        let off = Settings::from_value(&json!({ "vulkanPresent": false }));
+        assert!(!off.vulkan_present);
+        assert_eq!(off.run_knobs()["VITARS_VULKAN_PRESENT"], "0");
+        // The advanced box still wins over the checkbox.
+        let arm = Settings::from_value(&json!({
+            "vulkanPresent": false,
+            "knobs": { "VITARS_VULKAN_PRESENT": "1" }
+        }));
+        assert_eq!(arm.run_knobs()["VITARS_VULKAN_PRESENT"], "1");
     }
 
     #[test]

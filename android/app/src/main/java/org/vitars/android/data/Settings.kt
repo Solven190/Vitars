@@ -96,6 +96,7 @@ data class Settings(
     @SerializedName("pauseOnBlur") val pauseOnBlur: Boolean = true,
     @SerializedName("showFps") val showFps: Boolean = false,
     @SerializedName("scaling") val scaling: String = "fit",
+    @SerializedName("vulkanPresent") val vulkanPresent: Boolean = true,
     @SerializedName("lockLandscape") val lockLandscape: Boolean = true,
     @SerializedName("pad") val pad: PadSettings = PadSettings(),
     @SerializedName("stickDeadzone") val stickDeadzone: Float = 0.14f,

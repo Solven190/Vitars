@@ -10,11 +10,12 @@
 //! depth attachment, and `draw` carries the first GXM draws into an
 //! offscreen target: a solid-colour triangle, then that same textured
 //! scene from a vertex buffer.
-//! The Android frame loop wires it in behind `VITARS_VULKAN_PRESENT`:
+//! The Android frame loop wires it in by default
+//! (`VITARS_VULKAN_PRESENT=0` opts out):
 //! the direct path takes the window over before any wgpu surface exists
 //! and falls back to wgpu on the same window if it cannot open or a
-//! present fails, so a host without Vulkan - and every run without the
-//! knob - renders exactly as before. A CPU frame and a fresh guest GXM
+//! present fails, so a host without Vulkan - and every run with the
+//! setting off - renders exactly as before. A CPU frame and a fresh guest GXM
 //! frame present as a textured quad. `gxm` draws eligible guest
 //! scenes whole through recompiled-shader Vulkan pipelines into an
 //! offscreen target, refused whole with a named reason otherwise;

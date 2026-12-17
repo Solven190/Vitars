@@ -7,7 +7,7 @@
 //! the linked GXP pair, or not at all. Anything this slice cannot
 //! reproduce exactly is named by [`IneligibleReason`] and the caller
 //! falls back whole-frame, so a partial or approximated scene can never
-//! reach the screen. Behind `VITARS_VULKAN_PRESENT` the Android loop
+//! reach the screen. By default the Android loop
 //! draws an eligible frame - one scene, or a chain whose later
 //! passes sample or compose onto earlier targets - through this
 //! renderer and presents the last target read back here as its

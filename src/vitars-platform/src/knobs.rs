@@ -900,11 +900,12 @@ pub const OVERRIDABLE: &[&str] = &[
     // A/B arm for resetting the viewport to the whole target at `sceGxmBeginScene` (`0` keeps
     // the last scene's). Browser-reachable for the same reason as `VITARS_REGION_CLIP_SCENE`.
     "VITARS_VIEWPORT_SCENE",
-    // `1`: the direct Vulkan presentation takes the Android window from wgpu
-    // (gfx.rs `Gfx::from_window`), falling back to wgpu on the same window if
-    // it cannot open or a present fails. An eligible single-scene guest
-    // GXM frame draws on Vulkan pipelines there; every other frame
-    // software-renders whole before presenting through Vulkan.
+    // The direct Vulkan presentation takes the Android window from wgpu
+    // by default (gfx.rs `Gfx::from_window`; the Settings record carries
+    // the same default), falling back to wgpu on the same window if it
+    // cannot open or a present fails. `=0` is the opt-out arm. An
+    // eligible guest GXM frame draws on Vulkan pipelines there; every
+    // other frame software-renders whole before presenting through Vulkan.
     "VITARS_VULKAN_PRESENT",
     // The format-keyed pipeline warm fallback (gpu.rs `warm_by_format`); `=0` is the arm back.
     "VITARS_WARM_BY_FORMAT",
@@ -1064,8 +1065,15 @@ fn log_filter_base() -> Option<String> {
 /// "present" - is on, so `NAME=` and `NAME=1` are unchanged. The transpiler's own
 /// environment readers already worked this way; this makes the two agree.
 pub fn flag(name: &str) -> bool {
+    flag_or(name, false)
+}
+
+/// A boolean knob with a product default: unset reads as `default`, and a
+/// set value keeps [`flag`]'s spelling, so `NAME=0` is the opt-out arm of a
+/// default-on feature rather than a second copy of the default.
+pub fn flag_or(name: &str, default: bool) -> bool {
     match var(name) {
-        Err(_) => false,
+        Err(_) => default,
         Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
     }
 }
@@ -1222,6 +1230,22 @@ mod tests {
             set_override(NAME, on);
             assert!(flag(NAME), "{on:?} must read as ON");
         }
+    }
+
+    #[test]
+    fn a_default_on_knob_reads_unset_as_on_and_zero_as_off() {
+        let _guard = override_lock();
+        // A name nothing sets, in this process or the environment: the
+        // unset arm is the product default. The set arms below use a
+        // real overridable knob, as `set_override` requires.
+        const UNSET: &str = "VITARS_FLAG_OR_UNSET_ARM_TEST";
+        assert!(flag_or(UNSET, true), "unset must read as the default");
+        assert!(!flag(UNSET), "the plain flag keeps its unset-is-off rule");
+        const NAME: &str = "VITARS_VULKAN_PRESENT";
+        set_override(NAME, "0");
+        assert!(!flag_or(NAME, true), "=0 must opt out of the default");
+        set_override(NAME, "1");
+        assert!(flag_or(NAME, true));
     }
 
     #[test]

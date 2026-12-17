@@ -181,7 +181,7 @@ during boot.
 | `VITARS_GXP_CULL` | src/vitars-gpu/src/gpu_state.rs | `VITARS_GXP_CULL=0` restores the pre-2026-08-19b "draw both windings". |
 | `VITARS_GXP_DEBUG` | src/vitars-gpu/src/gxm/build_pipeline.rs | - |
 | `VITARS_GXP_DEFAULT_UNIFORM_OFFSET` | src/vitars-shader/src/module.rs | `VITARS_GXP_DEFAULT_UNIFORM_OFFSET=0` restores the pre-2026-08-25c reading, in which the pointer named the buffer's BASE. |
-| `VITARS_GXP_DEPTH24` | src/vitars-gpu/src/gpu_state.rs | - |
+| `VITARS_GXP_DEPTH24` | src/vitars-gpu/src/gpu_state.rs | Diagnostic knobs that would change the picture the wgpu path draws for this scene. |
 | `VITARS_GXP_DEPTH_PROBE` | src/vitars-shader/src/link/emit.rs | * A DIAGNOSTIC PROBE is armed (`VITARS_GXP_DEPTH_PROBE` / `VITARS_GXP_DEST_PROBE`): those replace the returned colour, and a probe must not also change the shape of the module it is probing [[vitars-instrument-failure-imitating-its-subject]]. |
 | `VITARS_GXP_DERIVED_CLAIMS` | src/vitars-shader/src/link/interface.rs | Is the DERIVATION reading in force (`VITARS_GXP_DERIVED_CLAIMS=0` turns it off)? |
 | `VITARS_GXP_DEST` | src/vitars-gpu/src/gpu_state.rs | `VITARS_GXP_DEST=0` restores the pre-destination-read behaviour: a fragment program that reads its output bank reads ZEROS instead of the framebuffer colour, and no render pass is split. |
@@ -266,8 +266,8 @@ during boot.
 | `VITARS_GXP_QUADS` | src/vitars-gpu/src/gxm/inputs.rs | `VITARS_GXP_QUADS=<hex-key>:<xmin>,<xmax>,<ymin>,<ymax>` - every SUBMISSION of the named pair whose position lane intersects the box, with every vertex's every lane. |
 | `VITARS_GXP_REAL_PAIRS` | src/vitars-shader/tests/corpus/link.rs | `VITARS_GXP_REAL_PAIRS` points at a file of `vprog hash <h>, fprog hash <h>` lines - exactly what a run prints with `VITARS_GXP_PAIRS=1` - and only those pairings are compared. |
 | `VITARS_GXP_RECOMPILE` | src/vitars-core/src/host/state_resolve.rs | - |
-| `VITARS_GXP_RETURN` | src/vitars-gpu/src/gxm/clip.rs | - |
-| `VITARS_GXP_RETURN_KEYS` | src/vitars-gpu/src/gxm/build_pipeline.rs | - |
+| `VITARS_GXP_RETURN` | src/vitars-gpu/src/gxm/clip.rs | Diagnostic knobs that would change the picture the wgpu path draws for this scene. |
+| `VITARS_GXP_RETURN_KEYS` | src/vitars-gpu/src/vulkan/gxm.rs | Diagnostic knobs that would change the picture the wgpu path draws for this scene. |
 | `VITARS_GXP_SA` | src/vitars-gpu/src/gxm/inputs.rs | Diagnostic (`VITARS_GXP_SA=<key>:<v/f>:<reg>=<hexword>[,...]`): replace a default-uniform register with a chosen 32-bit word before the draw is submitted. |
 | `VITARS_GXP_SA_DIRECT` | src/vitars-shader/src/link/emit.rs | `0` restores the SA copy loop, `unroll` the constant-subscript copy - see [`resolve_sa_init`]. |
 | `VITARS_GXP_SA_LITERAL_ALWAYS` | src/vitars-shader/src/link/emit.rs | Is a container literal laid down for EVERY read that names its register (`VITARS_GXP_SA_LITERAL_ALWAYS=0` is the arm back to suppressing it wherever the secondary program writes the register at all)? |
@@ -279,7 +279,7 @@ during boot.
 | `VITARS_GXP_STRICT` | src/vitars-gpu/src/gxm/fallback.rs | `VITARS_GXP_STRICT=1`: stop the run at the first shader pair the recompiler cannot translate, instead of dropping that pair's draws and carrying on. |
 | `VITARS_GXP_TEXCOORD_NUDGE` | src/vitars-gpu/src/gxm/mod.rs | `VITARS_GXP_TEXCOORD_NUDGE=<eps>`: add `eps` (normalised units) to every 2-D `textureSample` coordinate - see [`nudge_texcoords`]. |
 | `VITARS_GXP_TSTMSK_DEST` | src/vitars-shader/src/usse/decode/mod.rs | - |
-| `VITARS_GXP_UNCLIPPED_DEPTH` | src/vitars-gpu/src/gpu_state.rs | - |
+| `VITARS_GXP_UNCLIPPED_DEPTH` | src/vitars-gpu/src/gpu_state.rs | Diagnostic knobs that would change the picture the wgpu path draws for this scene. |
 | `VITARS_GXP_UNFED_TEXCOORD_DEFAULT` | src/vitars-shader/src/link/interface.rs | Match the vertex's declared varying outputs to the fragment's declared interpolants BY USAGE and produce the interface between them: the flat list of interpolated components, plus the texture samples the PDS takes from them before the fragment code runs. |
 | `VITARS_GXP_VARYING_CODE_ORDER` | src/vitars-shader/src/link/emit.rs | `0` keeps a vertex program's output varyings in the container's order (attribute order or convention) instead of the order its own MOVES state - see `container::order_varyings_by_code`. |
 | `VITARS_GXP_VARYING_LAYOUT` | src/vitars-shader/src/link/interface.rs | Diagnostic (`VITARS_GXP_VARYING_LAYOUT=<vhash>:<usage>@<lane>x<comps>,...`): plan ONE vertex program against a lane layout typed by hand. |
@@ -479,7 +479,7 @@ during boot.
 | `VITARS_VIDEO_HARDWARE` | src/vitars-platform/src/video.rs | A GUEST MOVIE DECODES IN SOFTWARE ON THE DESKTOP. |
 | `VITARS_VIEWPORT_SCENE` | src/vitars-core/src/hle/gxm/handlers/scene.rs | - |
 | `VITARS_VPK` | src/vitars-package/src/stream.rs | A homebrew VPK (`VITARS_VPK=<file>`): probed as `vpk`, imported as files + a module the loader accepts. |
-| `VITARS_VULKAN_PRESENT` | src/vitars-android/src/gfx.rs | With `VITARS_VULKAN_PRESENT` set, the direct Vulkan presentation is opened first and takes the window over: no wgpu surface is created on it, so the window never carries two swapchains. |
+| `VITARS_VULKAN_PRESENT` | src/vitars-android/src/gfx.rs | `VITARS_VULKAN_PRESENT=0` (the Settings toggle, off) keeps the wgpu path; unset is on, matching the Settings default, so a surface created before the run knobs land still gets Vulkan. |
 | `VITARS_WARM_BY_FORMAT` | src/vitars-gpu/src/gpu_state.rs | Whether `warm_pipelines` predicts a never-encoded target's pipelines from its guest colour format (`GxmRenderer::pass_shapes_by_format`). |
 | `VITARS_WARM_NEW_TARGETS` | src/vitars-gpu/src/gpu_state.rs | Whether `warm_pipelines` guesses the shape of a target with no recorded one from the offscreen arm's rule (`GxmRenderer::offscreen_shape`) instead of leaving its pipelines to a synchronous build in the encode. |
 | `VITARS_WATCH_FROM` | src/vitars-native/tests/retail_boot_probe.rs | - |

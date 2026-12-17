@@ -167,6 +167,14 @@ fun SettingsScreen(
                     onSelect = { update(current.copy(scaling = it)) }
                 )
             },
+            SettingRowDef(stringResource(R.string.vulkan_present)) {
+                SwitchRow(
+                    label = stringResource(R.string.vulkan_present),
+                    description = stringResource(R.string.vulkan_present_desc),
+                    checked = current.vulkanPresent,
+                    onChange = { update(current.copy(vulkanPresent = it)) }
+                )
+            },
             SettingRowDef(stringResource(R.string.lock_landscape)) {
                 SwitchRow(
                     label = stringResource(R.string.lock_landscape),

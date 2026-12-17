@@ -1,10 +1,10 @@
 //! Android surface: the `ANativeWindow` plus the shared GXM renderer.
 //!
-//! Two backends can own the window, never both at once. The shipped one is
+//! Two backends can own the window, never both at once. The fallback is
 //! wgpu, mirroring the desktop window path: one surface, one device, the
 //! guest frame rendered once into the scaler stage at the guest's display
-//! size, then scaled onto the surface. Behind `VITARS_VULKAN_PRESENT` the
-//! direct Vulkan presentation takes the window instead, before any wgpu
+//! size, then scaled onto the surface. By default the direct Vulkan
+//! presentation takes the window instead, before any wgpu
 //! surface exists. A fresh guest GXM frame draws through the direct
 //! Vulkan scene renderer when every scene is eligible whole - a chain
 //! whose later passes sample or compose onto earlier targets
@@ -14,7 +14,7 @@
 //! scene it refuses - keeps the whole-frame software picture through
 //! the same quad. If Vulkan cannot open, or a present through it
 //! fails, the wgpu backend is built on the same window and carries
-//! the frame, so the knob can never leave a title without a picture
+//! the frame, so the default can never leave a title without a picture
 //! path. The wgpu renderer itself lives in a shared slot so the
 //! guest's `sceGxmEndScene` completion hook (installed at boot,
 //! before any surface exists) can use it too.
@@ -636,12 +636,13 @@ impl Gfx {
     /// Build the backend for an already-acquired native window. Takes
     /// ownership of the window reference; releases it on failure.
     ///
-    /// With `VITARS_VULKAN_PRESENT` set, the direct Vulkan presentation
-    /// is opened first and takes the window over: no wgpu surface is
-    /// created on it, so the window never carries two swapchains. If
-    /// Vulkan cannot open, the failure is logged and wgpu is built on
-    /// the same window instead. Without the knob this is exactly the
-    /// shipped wgpu path.
+    /// The direct Vulkan presentation is opened first and takes the
+    /// window over: no wgpu surface is created on it, so the window
+    /// never carries two swapchains. If Vulkan cannot open, the failure
+    /// is logged and wgpu is built on the same window instead.
+    /// `VITARS_VULKAN_PRESENT=0` (the Settings toggle, off) keeps the
+    /// wgpu path; unset is on, matching the Settings default, so a
+    /// surface created before the run knobs land still gets Vulkan.
     pub fn from_window(
         window: *mut c_void,
         width: u32,
@@ -649,7 +650,7 @@ impl Gfx {
         renderer: Arc<Mutex<Option<GeneralRenderer>>>,
     ) -> Result<Gfx, String> {
         let (width, height) = (width.max(1), height.max(1));
-        let knob_on = vitars_platform::knobs::flag("VITARS_VULKAN_PRESENT");
+        let knob_on = vitars_platform::knobs::flag_or("VITARS_VULKAN_PRESENT", true);
         // The attempt happens before any wgpu surface exists, so the
         // window never carries two swapchains; the choice below then
         // decides who owns it from the attempt's outcome alone.
@@ -709,7 +710,7 @@ impl Gfx {
                 if knob_on {
                     tracing::warn!(
                         target: "vitars::gxm",
-                        "VITARS_VULKAN_PRESENT needs an Android window; using wgpu"
+                        "direct Vulkan presentation needs an Android window; using wgpu"
                     );
                 }
                 WgpuGfx::from_window(window, width, height, renderer)

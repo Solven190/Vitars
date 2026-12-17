@@ -8,11 +8,11 @@
 //! here, and a real graphics pipeline draws it. The scene's resources
 //! are separate from its target, so the swapchain draws the same scene
 //! into an acquired image. The Android loop presents through here
-//! only behind `VITARS_VULKAN_PRESENT` - an eligible single-scene
+//! by default - an eligible single-scene
 //! GXM frame drawing on the guest pipelines in `gxm`, every other
 //! frame as the whole-frame software picture - with wgpu as the
-//! fallback, so a host without Vulkan, and every run without the
-//! knob, keeps rendering exactly as before.
+//! fallback, so a host without Vulkan, and every run with the
+//! setting off, keeps rendering exactly as before.
 
 use std::sync::OnceLock;
 

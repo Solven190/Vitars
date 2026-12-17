@@ -32,7 +32,7 @@ pub const INDEX: &str = include_str!("../../../../docs/knobs.md");
 // by the runtime. Re-exported here so the name `knobs::set_override` still resolves and
 // this module stays the single place to look for anything knob-shaped.
 pub use vitars_platform::knobs::{
-    OVERRIDABLE, flag, log_filter, set_override, var, var_os,
+    OVERRIDABLE, flag, flag_or, log_filter, set_override, var, var_os,
 };
 
 /// One environment knob: its name, where it is read, and the first line of the doc
@@ -144,6 +144,7 @@ fn is_read_line(line: &str, name: &str) -> bool {
     [
         "knobs::var(",
         "knobs::flag(",
+        "knobs::flag_or(",
         "knobs::var_os(",
         "std::env::var(",
         "std::env::var_os(",
@@ -578,7 +579,7 @@ mod tests {
                 // The READ itself, not a mention: `knobs::var("NAME")` on one line. A doc
                 // comment that merely says the word "knobs" is not a read, which is why this
                 // looks for the call and the name together.
-                if !["knobs::var(", "knobs::flag(", "knobs::var_os("]
+                if !["knobs::var(", "knobs::flag(", "knobs::flag_or(", "knobs::var_os("]
                     .iter()
                     .any(|call| line.contains(call))
                 {
