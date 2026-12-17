@@ -727,22 +727,29 @@ impl SyncObjects {
         }
     }
 
-    /// Cancel: release every waiter and reset the count. Returns the waiter
-    /// count, or `None` for an unknown uid.
+    /// Cancel: release every waiter with `SCE_KERNEL_ERROR_WAIT_CANCEL` and
+    /// reset the count (a negative `set_count` restores the initial count).
+    /// Returns the waiter count, or `None` for an unknown uid.
     pub(super) fn sema_cancel(&mut self, cx: &mut Sched, uid: i32, set_count: i32) -> Option<i32> {
         let uid = self.resolve_uid(uid);
-        let init = self.semaphores.iter().find(|s| s.uid == uid)?.init;
-        let (waiters, need): (i32, i32) = self
-            .sema_waiters
-            .iter()
-            .filter(|w| w.uid == uid)
-            .fold((0, 0), |(n, need), w| (n + 1, need + w.need));
-        if waiters > 0 {
-            self.sema_signal_wake(cx, uid, need);
-        }
         let s = self.semaphores.iter_mut().find(|s| s.uid == uid)?;
-        s.count = if set_count < 0 { init } else { set_count };
-        Some(waiters)
+        s.count = if set_count < 0 { s.init } else { set_count };
+        let mut waiters = Vec::new();
+        self.sema_waiters.retain(|w| {
+            if w.uid == uid {
+                waiters.push((w.thid, w.timeout_addr, w.deadline));
+                false
+            } else {
+                true
+            }
+        });
+        let count = waiters.len() as i32;
+        for (thid, timeout_addr, deadline) in waiters {
+            cx.write_remaining(timeout_addr, deadline);
+            wake!(cx, thid);
+            cx.resume_code(thid, SCE_KERNEL_ERROR_WAIT_CANCEL);
+        }
+        Some(count)
     }
 
     /// Destroy semaphore `uid`: drop the record (so the name no longer resolves and

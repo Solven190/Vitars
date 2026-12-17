@@ -567,6 +567,53 @@ mod zero_timeout_tests {
         });
     }
 
+    /// Cancelling a semaphore releases its parked waiters with WAIT_CANCEL,
+    /// not success, and resets the count without consuming it for them.
+    #[test]
+    fn cancelling_a_semaphore_releases_waiters_with_wait_cancel() {
+        with(|ctx, st| {
+            let id = st.create_sema("s", 0, 1, 4);
+            st.set_current(2);
+            st.sema_block_callback(id, 3, Some(st.now_us() + 5_000), false, 0x1100);
+            st.set_current(3);
+            st.sema_block(id, 2, 0);
+            st.set_current(9);
+            ctx.write_u32(OUT_PTR, 42);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 2;
+            ctx.regs[2] = OUT_PTR;
+            cancel_sema(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(OUT_PTR), 2, "both waiters reported");
+            assert_eq!(st.take_wakes(), vec![2, 3]);
+            assert_eq!(st.take_resume_code(2), Some(0x8002_8007), "WAIT_CANCEL");
+            assert_eq!(st.take_resume_code(3), Some(0x8002_8007), "WAIT_CANCEL");
+            assert_eq!(
+                st.sema_info(id).expect("a live semaphore").3,
+                2,
+                "the set count stands"
+            );
+            assert!(
+                st.take_stat_writes().contains(&(0x1100, 5_000)),
+                "remaining timeout written on cancel"
+            );
+        });
+        // A negative set count restores the initial count.
+        with(|ctx, st| {
+            let id = st.create_sema("s", 0, 3, 4);
+            st.set_current(2);
+            st.sema_block(id, 4, 0);
+            st.set_current(9);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = u32::MAX;
+            ctx.regs[2] = 0;
+            cancel_sema(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(st.take_resume_code(2), Some(0x8002_8007), "WAIT_CANCEL");
+            assert_eq!(st.sema_info(id).expect("a live semaphore").3, 3);
+        });
+    }
+
     /// Cancelling a semaphore sets its count; an id that names no semaphore is
     /// refused with the semaphore family's unknown-id error and writes nothing.
     #[test]

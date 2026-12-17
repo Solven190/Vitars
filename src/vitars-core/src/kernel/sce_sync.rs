@@ -629,12 +629,9 @@ pub(super) fn signal_sema(st: &mut VitaState, id: i32, signal: i32) -> i32 {
 /// int sceKernelCancelSema(SceUID semaId, int setCount, int *numWaitThreads)
 ///
 /// Resets the count - a negative `setCount` means the initial count - and releases every
-/// thread waiting on it with `SCE_KERNEL_ERROR_WAIT_CANCEL`. The release is done by
-/// signalling the waiters' worth of count first (the same wake path `sceKernelSignalSema`
-/// takes), then setting the count; a waiter that wakes this way returns 0 rather than the
-/// cancel error, which is the one deviation and is REPORTED when it happens. An id
-/// that names no semaphore is refused with the family's unknown-id error and
-/// writes nothing.
+/// thread waiting on it with `SCE_KERNEL_ERROR_WAIT_CANCEL`, writing each waiter's
+/// remaining timeout. An id that names no semaphore is refused with the family's
+/// unknown-id error and writes nothing.
 #[hostcall]
 pub(super) fn cancel_sema(
     ctx: &mut GuestCtx,
@@ -645,13 +642,6 @@ pub(super) fn cancel_sema(
 ) -> i32 {
     match st.sema_cancel(id, set_count) {
         Some(waiters) => {
-            if waiters > 0 {
-                tracing::warn!(
-                    target: "vitars::warning",
-                    id = format_args!("{id:#x}").to_string(), waiters,
-                    "sceKernelCancelSema released waiters by SIGNALLING them - they return 0, not SCE_KERNEL_ERROR_WAIT_CANCEL"
-                );
-            }
             if !out.is_null() {
                 ctx.write_u32(out.addr(), waiters as u32);
             }

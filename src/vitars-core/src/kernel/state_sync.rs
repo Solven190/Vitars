@@ -266,9 +266,9 @@ impl VitaState {
         self.sync.sema_signal(uid, n)
     }
 
-    /// `sceKernelCancelSema`: release the waiters (by signalling their count, see
-    /// `sync::cancel_sema`), then set the count. `None` when `uid` is not a semaphore.
-    /// Returns how many waiters there were.
+    /// `sceKernelCancelSema`: release the waiters with WAIT_CANCEL and set the
+    /// count. `None` when `uid` is not a semaphore. Returns how many waiters
+    /// there were.
     pub fn sema_cancel(&mut self, uid: i32, set_count: i32) -> Option<i32> {
         let uid = self.sync.guest_uid(uid);
         let mut cx = sched!(self);
