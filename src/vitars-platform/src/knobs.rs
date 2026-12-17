@@ -902,8 +902,8 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_VIEWPORT_SCENE",
     // `1`: the direct Vulkan presentation takes the Android window from wgpu
     // (gfx.rs `Gfx::from_window`), falling back to wgpu on the same window if
-    // it cannot open or a present fails. Guest GXM scenes are not drawn on
-    // that path yet, so this proves window ownership, not rendering.
+    // it cannot open or a present fails. Guest GXM scenes rasterise on
+    // the CPU oracle and present through Vulkan until GPU draws migrate.
     "VITARS_VULKAN_PRESENT",
     // The format-keyed pipeline warm fallback (gpu.rs `warm_by_format`); `=0` is the arm back.
     "VITARS_WARM_BY_FORMAT",

@@ -14,9 +14,9 @@
 //! the direct path takes the window over before any wgpu surface exists
 //! and falls back to wgpu on the same window if it cannot open or a
 //! present fails, so a host without Vulkan - and every run without the
-//! knob - renders exactly as before. Guest GXM scenes are not drawn on
-//! the direct path yet; a CPU frame presents as a textured quad and
-//! anything else clears, which is logged, never silent.
+//! knob - renders exactly as before. A CPU frame and a fresh guest GXM
+//! frame present as a textured quad; the GXM frame is rasterised by the
+//! software oracle until scene draws migrate onto Vulkan pipelines.
 
 use std::ffi::CStr;
 

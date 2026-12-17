@@ -5,7 +5,9 @@
 //! guest frame rendered once into the scaler stage at the guest's display
 //! size, then scaled onto the surface. Behind `VITARS_VULKAN_PRESENT` the
 //! direct Vulkan presentation takes the window instead, before any wgpu
-//! surface exists; if it cannot open, or a present through it fails, the
+//! surface exists. Guest GXM scenes are rasterised by the software oracle
+//! for now and presented as a textured quad through that direct path; if
+//! Vulkan cannot open, or a present through it fails, the
 //! wgpu backend is built on the same window and carries the frame, so the
 //! knob can never leave a title without a picture path. The renderer
 //! itself lives in a shared slot so the guest's `sceGxmEndScene` completion
@@ -650,7 +652,7 @@ impl Gfx {
                 tracing::info!(
                     target: "vitars::gxm",
                     "direct Vulkan presentation owns the window ({adapter_name}); \
-                     guest GXM scenes are not drawn on this path yet"
+                     guest GXM scenes rasterise on the CPU oracle and present through Vulkan"
                 );
                 // A renderer bound to a previous wgpu device must not
                 // survive into a backend that has no wgpu device.
@@ -663,10 +665,10 @@ impl Gfx {
                     scaling: Scaling::Fit,
                     renderer,
                     adapter_name,
-                    last_cpu_frame: None,
+                    last_picture: None,
+                    scenes_logged: false,
                     pending_error: None,
                     broken: None,
-                    scenes_warned: false,
                     cpu_warned: false,
                 })))
             }
@@ -773,7 +775,7 @@ impl Gfx {
                 read_guest,
                 write_guest,
             ),
-            Gfx::Vulkan(gfx) => match gfx.present(scenes, fresh, cpu_frame.as_ref()) {
+            Gfx::Vulkan(gfx) => match gfx.present(scenes, display, fresh, cpu_frame.as_ref()) {
                 Ok(ok) => ok,
                 Err(why) => self.fall_back(
                     why,
@@ -826,7 +828,27 @@ impl Gfx {
                 // carries over, so a scene-less frame after the
                 // fallback still shows it instead of clearing.
                 gfx.window = std::ptr::null_mut();
-                wgpu.last_cpu_frame = gfx.last_cpu_frame.take();
+                // Completed-early scenes were never rendered by a wgpu
+                // target while Vulkan owned the window, so the wgpu
+                // present would filter them out and lose them. Clear
+                // the mark on a clone: the renderer here is newly built
+                // with empty targets and the draws are snapshotted, so
+                // rendering them now is exact, not a double render.
+                let uncompleted: Vec<Scene>;
+                let scenes = if scenes.iter().any(|scene| scene.completed_early) {
+                    uncompleted = scenes
+                        .iter()
+                        .cloned()
+                        .map(|mut scene| {
+                            scene.completed_early = false;
+                            scene
+                        })
+                        .collect();
+                    &uncompleted
+                } else {
+                    scenes
+                };
+                wgpu.last_cpu_frame = gfx.last_picture.take();
                 wgpu.set_scaling(scaling);
                 let ok = wgpu.present(
                     scenes,
@@ -853,12 +875,12 @@ impl Gfx {
     }
 }
 
-/// The direct Vulkan backend in the frame loop. It presents a CPU frame
-/// as a textured quad when the guest presented one, and the background
-/// clear otherwise: guest GXM scenes are not drawn on this path yet, so
-/// the knob is a proving switch for window ownership and the present
-/// cycle, not a rendering switch. That limit is logged once, never
-/// silently mistaken for the guest picture.
+/// The direct Vulkan backend in the frame loop. A CPU frame and a fresh
+/// guest GXM frame both present as a textured quad at the scaling rect;
+/// the GXM frame is rasterised by the software oracle until scene draws
+/// migrate onto Vulkan pipelines, so the knob proves window ownership,
+/// the present cycle and the real guest picture, not GPU rasterisation
+/// yet. The latest picture is retained for scene-less presents.
 pub(crate) struct VulkanGfx {
     presentation: Option<Presentation>,
     window: *mut c_void,
@@ -869,11 +891,13 @@ pub(crate) struct VulkanGfx {
     /// without the bridge handing the slot over again.
     renderer: Arc<Mutex<Option<GeneralRenderer>>>,
     adapter_name: String,
-    last_cpu_frame: Option<DisplayFrame>,
+    /// The latest picture, CPU-presented or software-rendered GXM:
+    /// one field, so precedence between them is structural.
+    last_picture: Option<DisplayFrame>,
+    scenes_logged: bool,
     pending_error: Option<String>,
     /// A resize failure waiting for the next present to fall back on.
     broken: Option<String>,
-    scenes_warned: bool,
     cpu_warned: bool,
 }
 
@@ -911,6 +935,7 @@ impl VulkanGfx {
     fn present(
         &mut self,
         scenes: &[Scene],
+        display: (u32, u32),
         fresh: bool,
         cpu_frame: Option<&DisplayFrame>,
     ) -> Result<bool, String> {
@@ -920,19 +945,21 @@ impl VulkanGfx {
         // Mirror the wgpu path's picture choice: a CPU frame that
         // arrived is the latest picture, a fresh GXM frame supersedes
         // a retained one, and a retained CPU frame survives rebuilds.
-        if let Some(cpu) = cpu_frame {
-            self.last_cpu_frame = Some(cpu.clone());
-        } else if fresh {
-            self.last_cpu_frame = None;
-            if !scenes.is_empty() && !self.scenes_warned {
-                self.scenes_warned = true;
-                tracing::warn!(
-                    target: "vitars::gxm",
-                    "direct Vulkan presentation does not draw guest GXM scenes yet; \
-                     presenting the background clear (VITARS_VULKAN_PRESENT is a proving switch)"
-                );
-            }
+        if cpu_frame.is_none() && fresh && !scenes.is_empty() && !self.scenes_logged {
+            self.scenes_logged = true;
+            tracing::warn!(
+                target: "vitars::gxm",
+                "direct Vulkan presentation software-renders guest GXM scenes for now; \
+                 render-target writeback is not done on this path yet"
+            );
         }
+        self.last_picture = choose_picture(
+            self.last_picture.take(),
+            scenes,
+            display,
+            fresh,
+            cpu_frame,
+        );
         // Out of date presented nothing: recreate at the reported size
         // and retry once, like the wgpu acquire recovery. A second
         // out-of-date skips the frame; the next present retries.
@@ -978,7 +1005,7 @@ impl VulkanGfx {
             CLEAR[2] as f32 / 255.0,
             1.0,
         ];
-        if let Some(cpu) = self.last_cpu_frame.as_ref() {
+        if let Some(cpu) = self.last_picture.as_ref() {
             let (dw, dh) = (cpu.width.max(1), cpu.height.max(1));
             let whole = (dw as usize)
                 .checked_mul(dh as usize)
@@ -1008,6 +1035,58 @@ impl VulkanGfx {
 impl Drop for VulkanGfx {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// The picture one Vulkan present shows. A CPU frame that arrived is
+/// the latest picture and wins over scenes in the same take; a fresh
+/// GXM frame supersedes a retained CPU picture; a scene-less present
+/// retains the last picture instead of clearing.
+fn choose_picture(
+    retained: Option<DisplayFrame>,
+    scenes: &[Scene],
+    display: (u32, u32),
+    fresh: bool,
+    cpu_frame: Option<&DisplayFrame>,
+) -> Option<DisplayFrame> {
+    if let Some(cpu) = cpu_frame {
+        Some(cpu.clone())
+    } else if fresh {
+        Some(render_gxm_frame(scenes, display))
+    } else {
+        retained
+    }
+}
+
+/// Rasterise one fresh guest frame for direct Vulkan presentation.
+/// Every scene is included, completed-early ones too: unlike the wgpu
+/// present, no renderer target already holds their image on this path
+/// (the completion hook has no renderer to run), and the software
+/// chain builds fresh targets per frame, so including them feeds the
+/// composite instead of doubling an accumulating target. A corrupt
+/// display extent falls back to the panel rather than allocating from
+/// guest geometry. Alpha is forced opaque, as scanout presents it.
+fn render_gxm_frame(scenes: &[Scene], display: (u32, u32)) -> DisplayFrame {
+    let (width, height) = scene_frame_extent(display);
+    let mut fb = vitars_core::software_rasterizer::render_frame_chain(scenes, width, height, CLEAR, 1);
+    for px in fb.rgba.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    DisplayFrame { base: 0, width: fb.width, height: fb.height, rgba: fb.rgba }
+}
+
+fn scene_frame_extent(display: (u32, u32)) -> (u32, u32) {
+    const MAX_PIXELS: u64 = 2048 * 2048;
+    let (width, height) = display;
+    if width == 0
+        || height == 0
+        || width > 4096
+        || height > 4096
+        || u64::from(width) * u64::from(height) > MAX_PIXELS
+    {
+        (960, 544)
+    } else {
+        (width, height)
     }
 }
 
@@ -1150,6 +1229,95 @@ mod tests {
         let full = quad_vertices((0, 0, 960, 544), (960, 544));
         assert_eq!(full[0].position, [-1.0, -1.0, 0.5]);
         assert_eq!(full[4].position, [1.0, 1.0, 0.5]);
+    }
+
+    #[test]
+    fn gxm_scene_frame_renders_at_display_extent_including_completed_scenes() {
+        // A completed-early scene carrying a red fullscreen quad: if
+        // completed scenes were filtered out, the frame would stay
+        // CLEAR and this test would fail.
+        use vitars_core::capture::{
+            BlendState, Draw, FragmentMaterial, RenderState, VertexAttribute,
+        };
+        let corners = [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+        let vertices: Vec<u8> = corners
+            .iter()
+            .flat_map(|(x, y)| {
+                let mut b: Vec<u8> = Vec::new();
+                for f in [x, y, &0.0] {
+                    b.extend_from_slice(&f.to_le_bytes());
+                }
+                b.extend_from_slice(&[255, 0, 0, 255]);
+                b
+            })
+            .collect();
+        let draw = Draw {
+            primitive: 0,
+            index_format: 0,
+            index_count: 6,
+            vertices: vertices.into(),
+            vertex_stride: 16,
+            attributes: vec![
+                VertexAttribute { stream_index: 0, offset: 0, format: 9, component_count: 3, reg_index: 0 },
+                VertexAttribute { stream_index: 0, offset: 12, format: 4, component_count: 4, reg_index: 1 },
+            ]
+            .into(),
+            indices: [0u16, 1, 2, 0, 2, 3]
+                .iter()
+                .flat_map(|i| i.to_le_bytes())
+                .collect::<Vec<u8>>()
+                .into(),
+            uniforms: vec![],
+            textures: vec![].into(),
+            vertex_textures: vec![].into(),
+            render_state: std::sync::Arc::new(RenderState::default()),
+            blend: BlendState::default(),
+            fragment_program_header: 0,
+            exposure: 1.0,
+            material: FragmentMaterial::default(),
+            world: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            vprog: vitars_core::capture::no_program(),
+            fprog: vitars_core::capture::no_program(),
+            fprog_patched_vprog: vitars_core::capture::no_program(),
+            vert_sa: vec![].into(),
+            frag_sa: vec![].into(),
+            frag_sa_addr: 0,
+            mem_windows: vec![],
+            frag_mem_windows: vec![],
+            frag_store_windows: vec![],
+            shader_expanded: false,
+        };
+        let mut completed = Scene::default();
+        completed.completed_early = true;
+        completed.draws = vec![draw];
+        let frame = render_gxm_frame(&[completed], (4, 2));
+        assert_eq!((frame.width, frame.height), (4, 2));
+        assert_eq!(frame.rgba.len(), 4 * 2 * 4);
+        assert!(
+            frame.rgba.chunks_exact(4).any(|px| px[0] > 200 && px[1] < 60),
+            "completed-early scene painted red, not CLEAR: {:?}",
+            &frame.rgba[..16]
+        );
+        assert_eq!(scene_frame_extent((0, 544)), (960, 544));
+        assert_eq!(scene_frame_extent((100_000, 100_000)), (960, 544));
+        assert_eq!(scene_frame_extent((640, 368)), (640, 368));
+        assert_eq!(scene_frame_extent((100_000, 1)), (960, 544));
+    }
+
+    #[test]
+    fn vulkan_picture_choice_matches_the_wgpu_precedence() {
+        let cpu = DisplayFrame::blackout(2, 2);
+        let scene = Scene::default();
+        // A CPU frame that arrived wins over fresh scenes in the take.
+        let shown = choose_picture(None, std::slice::from_ref(&scene), (4, 2), true, Some(&cpu));
+        assert_eq!(shown.as_ref().map(|f| (f.width, f.height)), Some((2, 2)));
+        // Fresh scenes supersede a retained CPU picture.
+        let shown = choose_picture(Some(cpu.clone()), &[scene], (4, 2), true, None);
+        assert_eq!(shown.as_ref().map(|f| (f.width, f.height)), Some((4, 2)));
+        // A scene-less present retains the last picture; with none, clear.
+        let shown = choose_picture(shown, &[], (4, 2), false, None);
+        assert_eq!(shown.as_ref().map(|f| (f.width, f.height)), Some((4, 2)));
+        assert!(choose_picture(None, &[], (4, 2), false, None).is_none());
     }
 
     #[test]
