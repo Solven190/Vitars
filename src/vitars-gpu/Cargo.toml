@@ -21,6 +21,10 @@ vitars-shader = { path = "../vitars-shader" }
 wgpu = { workspace = true }
 # Direct Vulkan for the renderer that replaces wgpu slice by slice.
 ash = { workspace = true }
+# WGSL to SPIR-V for the direct Vulkan path: guest shaders arrive in the
+# recompiler's WGSL form and Vulkan takes SPIR-V, so the same compiler
+# wgpu uses translates between them. Permissively licensed.
+naga = { version = "30", features = ["wgsl-in", "spv-out"] }
 # Every renderer diagnostic goes through `tracing`, not `eprintln!`, so the
 # front ends can mirror it into their panels.
 tracing = { workspace = true }

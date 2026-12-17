@@ -5,15 +5,19 @@
 //! module loads the system Vulkan loader, enumerates the physical devices,
 //! picks the one the direct renderer will use and opens its logical device
 //! with one graphics queue. On Android it also creates the window surface
-//! and its swapchain (see `swapchain`). Nothing draws through it yet, so a
-//! host without Vulkan keeps rendering exactly as before.
+//! and its swapchain (see `swapchain`), and `draw` carries the first GXM
+//! draw: a solid-colour triangle into an offscreen target. Nothing wires
+//! it into the shipped frame yet, so a host without Vulkan keeps
+//! rendering exactly as before.
 
 use std::ffi::CStr;
 
 use ash::vk;
 
+mod draw;
 mod swapchain;
 
+pub use draw::draw_solid_colour;
 pub use swapchain::{Presentation, Swapchain};
 
 /// Why the direct Vulkan path could not open a usable device.
@@ -33,6 +37,12 @@ pub enum VulkanError {
     NullWindow,
     /// The surface reports a zero extent: not sized yet, retry later.
     SurfaceUnsized,
+    /// A WGSL shader did not parse, validate or translate to SPIR-V.
+    Shader(String),
+    /// No memory type carries the properties a resource requires.
+    NoMemoryType,
+    /// A draw target extent was zero in some dimension.
+    InvalidExtent,
 }
 
 impl std::fmt::Display for VulkanError {
@@ -47,6 +57,9 @@ impl std::fmt::Display for VulkanError {
             }
             Self::NullWindow => write!(f, "native window pointer is null"),
             Self::SurfaceUnsized => write!(f, "Vulkan surface has no size yet"),
+            Self::Shader(why) => write!(f, "shader translation failed: {why}"),
+            Self::NoMemoryType => write!(f, "no Vulkan memory type fits the resource"),
+            Self::InvalidExtent => write!(f, "draw target extent is zero"),
         }
     }
 }
@@ -254,6 +267,10 @@ pub struct Device {
     instance: Instance,
     physical: vk::PhysicalDevice,
     queue: vk::Queue,
+    /// Vulkan queues need external synchronization: every submit and
+    /// present on the one queue takes this lock, so safe callers on
+    /// several threads cannot race it.
+    queue_lock: std::sync::Mutex<()>,
     candidate: DeviceCandidate,
     device_count: usize,
 }
@@ -321,7 +338,15 @@ impl Device {
         // SAFETY: the queue was just created with the device, index 0 of the
         // one family requested.
         let queue = unsafe { device.get_device_queue(graphics_family, 0) };
-        Ok(Self { device, instance, physical, queue, candidate, device_count })
+        Ok(Self {
+            device,
+            instance,
+            physical,
+            queue,
+            queue_lock: std::sync::Mutex::new(()),
+            candidate,
+            device_count,
+        })
     }
 
     pub fn candidate(&self) -> &DeviceCandidate {
@@ -346,8 +371,14 @@ impl Device {
     }
 
     /// The one graphics queue, family `candidate().graphics_family`.
+    /// Submitting or presenting on it requires holding `lock_queue`.
     pub fn graphics_queue(&self) -> vk::Queue {
         self.queue
+    }
+
+    /// Hold the queue's external synchronization for one submit/present.
+    pub(crate) fn lock_queue(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.queue_lock.lock().expect("queue lock poisoned")
     }
 
     /// Block until the device has finished everything submitted to it.

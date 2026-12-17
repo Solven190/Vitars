@@ -3729,6 +3729,7 @@ name = "vitars-gpu"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "naga",
  "pollster 1.0.1",
  "tracing",
  "vitars-platform",
