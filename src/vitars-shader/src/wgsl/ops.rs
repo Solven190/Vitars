@@ -313,6 +313,7 @@ pub(super) fn emit_instr(
         Op::Min => emit_func2(s, instr, dest, mask, "min", index).ok_or_else(unmapped),
         Op::Max => emit_func2(s, instr, dest, mask, "max", index).ok_or_else(unmapped),
         Op::Frc => emit_frc(s, instr, dest, mask).ok_or_else(unmapped),
+        Op::SubFlr => emit_subflr(s, instr, dest, mask).ok_or_else(unmapped),
         // The call itself may already be hoisted above this instruction's predicate `if` -
         // see `hoisted` above. When it is, the store reads the temporary rather than
         // calling the builtin again (calling it twice would put one back inside the `if`).
@@ -628,6 +629,22 @@ pub(super) fn emit_frc(body: &mut Dest, instr: &Instr, dest: &Operand, mask: [bo
     let Some(s2) = instr.srcs.get(1).filter(|s2| *s2 != s1 && frc_two_source()) else {
         return emit_func1(body, instr, dest, mask, "fract", 0);
     };
+    let p = Prec::of(instr);
+    for c in 0..4 {
+        if !mask[c] {
+            continue;
+        }
+        let (a, b) = (src_channel(s1, c, p)?, src_channel(s2, c, p)?);
+        let e = if a == b { format!("fract({a})") } else { format!("({a} - floor({b}))") };
+        body.store(dest, c, &e, p)?;
+    }
+    Some(())
+}
+
+/// `dest.c = src1.c - floor(src2.c)`: SUBFLR, whose floor is always on the second source.
+/// Unlike FRC it has no one-source reading, so the FRC knob must not reach it.
+pub(super) fn emit_subflr(body: &mut Dest, instr: &Instr, dest: &Operand, mask: [bool; 4]) -> Option<()> {
+    let (s1, s2) = (instr.srcs.first()?, instr.srcs.get(1)?);
     let p = Prec::of(instr);
     for c in 0..4 {
         if !mask[c] {

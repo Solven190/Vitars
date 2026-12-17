@@ -476,7 +476,7 @@ pub(super) enum G20Op {
     SMad,
     SAdd,
     SMul,
-    /// `a - floor(b)` - no IR op; blocks.
+    /// `a - floor(b)`.
     SubFlr,
     Exp,
     Log,
@@ -771,11 +771,7 @@ pub(super) fn decode_grp_20_pair(word: u64, four_lane: bool) -> Vec<Instr> {
             G20Op::Rcp => Op::Rcp,
             G20Op::Exp => Op::Exp,
             G20Op::Log => Op::Log,
-            G20Op::SubFlr => Op::Todo("grp20 subflr"),
-        };
-        let this_blocked = match op {
-            G20Op::SubFlr => Some("group 0x20 SUBFLR (a - floor(b)) has no IR operation"),
-            _ => None,
+            G20Op::SubFlr => Op::SubFlr,
         };
         Instr {
             op: ir_op,
@@ -786,7 +782,7 @@ pub(super) fn decode_grp_20_pair(word: u64, four_lane: bool) -> Vec<Instr> {
             half_precision: half,
             raw: word,
             group,
-            blocked: blocked.or(this_blocked),
+            blocked,
         }
     };
     let a = build(prim, &prim_slots, prim_writes_reg);

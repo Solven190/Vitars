@@ -511,6 +511,11 @@ mod tests {
         one.write_mask = [true, false, false, false];
         let fr = emit_fragment(&shader(vec![one])).unwrap();
         assert!(fr.contains(&st("r", 0, &format!("fract({})", rd("r", 8)))) && !fr.contains("floor("), "got:\n{fr}");
+        // SUBFLR always floors its second source, even with the FRC knob off.
+        set_frc_two_source_for_thread(Some(false));
+        let sf = emit_fragment(&shader(vec![instr(Op::SubFlr, d(), vec![a, b])])).unwrap();
+        assert!(sf.contains(&st("r", 0, &format!("({} - floor({}))", rd("r", 8), rd("r", 12)))), "got:\n{sf}");
+        set_frc_two_source_for_thread(Some(true));
         let dx = emit_fragment(&shader(vec![instr(Op::Dsx, d(), vec![a])])).unwrap();
         assert!(dx.contains(&st("r", 0, &format!("dpdx({})", rd("r", 8)))), "got:\n{dx}");
         let dt = emit_fragment(&shader(vec![instr(Op::Dot { components: 4 }, d(), vec![a, b])])).unwrap();

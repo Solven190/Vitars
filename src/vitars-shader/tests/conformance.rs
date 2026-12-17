@@ -2985,6 +2985,97 @@ fn case_dual_issue_mutual_dependency_reads_old_values() -> Case {
     }
 }
 
+/// **SUBFLR IS `a - floor(b)`, WITH THE FLOOR ON THE SECOND SOURCE.**
+///
+/// The scalar group-0x20 operation (slot 11) was decoded but blocked for want of an IR
+/// operation, so any program using it failed to translate at all. It is not `fract(a)`:
+/// the two sources are distinct here, and the intent floors only the second.
+fn case_subflr() -> Case {
+    let word = asm::dual_issue(&asm::DualIssue {
+        primary: 11, // scalar subflr
+        secondary: 5, // vector mov
+        reg_to_primary: true,
+        nsel: 0, // primary (U, I1), secondary (I0)
+        dst_bank: 0,
+        dst_num: 8, // scalar store: NOT doubled -> r8
+        dst_i: 2,
+        mask: [true, true, true, false],
+        u_bank: 3,
+        u_num: 3, // scalar load: NOT doubled -> sa3
+        u_swz: 1, // y -> sa4
+        i0: 0,
+        i0_swz: 4, // xyz
+        i1: 1,
+        i1_swz: 0, // x
+        ..Default::default()
+    })
+    .unwrap();
+    Case {
+        name: "conf_subflr_is_a_minus_floor_b",
+        checks: "group 0x20 SUBFLR computes a - floor(b), flooring only its second source",
+        spec: vertex_spec(vec![
+            asm::mov(false, Dest::new(Bank::Internal, 0), [true; 4], Src::reg(Bank::PrimaryAttr, 0)).unwrap(),
+            asm::mov(false, Dest::new(Bank::Internal, 4), [true; 4], Src::reg(Bank::PrimaryAttr, 4)).unwrap(),
+            word,
+            asm::mov(false, Dest::new(Bank::Output, 0), [true; 4], Src::reg(Bank::Temp, 8)).unwrap(),
+        ]),
+        intent: |regs| {
+            let mut v: Vec<Lane> = (0..8).map(|c| f32_lane(Bank::Internal, c, regs.pa[c])).collect();
+            v.extend((0..3).map(|c| f32_lane(Bank::Internal, 8 + c, regs.pa[c])));
+            v.push(f32_lane(Bank::Temp, 8, regs.sa[4] - regs.pa[4].floor()));
+            v.push(f32_lane(Bank::Output, 0, regs.sa[4] - regs.pa[4].floor()));
+            v
+        },
+        fragment: None,
+    }
+}
+
+
+/// **SUBFLR AT F16 STORES BOTH HALVES OF THE SCALAR RESULT.**
+fn case_subflr_f16() -> Case {
+    let word = asm::dual_issue(&asm::DualIssue {
+        primary: 11, // scalar subflr
+        secondary: 5, // vector mov
+        reg_to_primary: true,
+        half: true,
+        nsel: 0, // primary (U, I1), secondary (I0)
+        dst_bank: 0,
+        dst_num: 8, // scalar half store: r8, both halves
+        dst_i: 2,
+        mask: [true, false, false, false],
+        u_bank: 0,
+        u_num: 0, // r0, packed halves of pa0..pa3
+        u_swz: 0, // x
+        i0: 0,
+        i0_swz: 4, // xyz
+        i1: 1,
+        i1_swz: 0, // x
+        ..Default::default()
+    })
+    .unwrap();
+    Case {
+        name: "conf_subflr_f16_stores_both_halves",
+        checks: "group 0x20 SUBFLR at F16 computes a - floor(b) into both halves of its register",
+        spec: vertex_spec(vec![
+            pack_f16(0, 0),
+            asm::mov(false, Dest::new(Bank::Internal, 0), [true; 4], Src::reg(Bank::PrimaryAttr, 0)).unwrap(),
+            asm::mov(false, Dest::new(Bank::Internal, 4), [true; 4], Src::reg(Bank::PrimaryAttr, 4)).unwrap(),
+            word,
+        ]),
+        intent: |regs| {
+            let a: [f32; 4] = std::array::from_fn(|c| h(regs.pa[c]));
+            let v = h(a[0] - regs.pa[4].floor());
+            let mut out = Vec::new();
+            out.extend(f16_vec(0, a));
+            out.extend((0..8).map(|c| f32_lane(Bank::Internal, c, regs.pa[c])));
+            out.push(f32_lane(Bank::Internal, 8, regs.pa[0]));
+            out.push(f16_lane(Bank::Temp, 8, v, v));
+            out
+        },
+        fragment: None,
+    }
+}
+
 /// Every case in the suite.
 fn all_cases() -> Vec<Case> {
     vec![
@@ -2992,6 +3083,8 @@ fn all_cases() -> Vec<Case> {
         case_dual_issue_both_operations_land(),
         case_four_lane_extended_swizzle(),
         case_dual_issue_mutual_dependency_reads_old_values(),
+        case_subflr(),
+        case_subflr_f16(),
         case_dot_reduces_four_channels(),
         case_repeating_dot_is_a_matrix_transform(),
         case_bit47_dot_repeat_steps_by_the_smlsi(),
@@ -3240,7 +3333,7 @@ fn every_conformance_case_computes_what_it_was_written_to_compute() {
 /// so a texture sample is four kinds (one per builtin) and a pack is several (one per
 /// conversion). Every one of these must be exercised by at least one authored case.
 const EMITTABLE_KINDS: &[&str] = &[
-    "mad", "mul", "add", "frc", "dsx", "dsy", "min", "max", "dot", "rcp", "rsq", "log", "exp",
+    "mad", "mul", "add", "frc", "subflr", "dsx", "dsy", "min", "max", "dot", "rcp", "rsq", "log", "exp",
     "mov", "cmov", "cmov.u8", "limm", "bitwise", "sop2.fx8", "mov.fx8", "pack", "pack.int",
     "unpack.int", "pack.int.copy", "pack.unorm8", "unpack.unorm8", "imad", "imad.step0",
     "imad.step1", "loadidx", "idxadd", "ldmem", "ldl32", "stl32", "vtst", "vtstmsk", "kill", "depthf", "br",
@@ -3257,7 +3350,7 @@ const EMITTABLE_KINDS: &[&str] = &[
 /// known gradient); `pack` (its source and destination widths are formats, which the pack cases
 /// sweep directly).
 const F16_KINDS: &[&str] = &[
-    "mul.f16", "add.f16", "frc.f16", "min.f16", "max.f16", "dot.f16", "mad.f16", "rcp.f16",
+    "mul.f16", "add.f16", "frc.f16", "subflr.f16", "min.f16", "max.f16", "dot.f16", "mad.f16", "rcp.f16",
     "rsq.f16", "log.f16", "exp.f16", "mov.f16", "cmov.f16", "vtst.f16", "vtstmsk.f16",
     "tex.implicit.f16", "tex.coord16",
 ];

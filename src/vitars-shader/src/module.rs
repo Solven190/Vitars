@@ -1735,7 +1735,7 @@ pub fn output_slice(shader: &Shader, outs: std::ops::Range<u8>) -> Option<Shader
     let plain = |op: &Op| {
         matches!(
             op,
-            Op::Mad | Op::Mul | Op::Add | Op::Min | Op::Max | Op::Frc | Op::Dot { .. } | Op::Rcp | Op::Rsq | Op::Log | Op::Exp | Op::Mov
+            Op::Mad | Op::Mul | Op::Add | Op::Min | Op::Max | Op::Frc | Op::SubFlr | Op::Dot { .. } | Op::Rcp | Op::Rsq | Op::Log | Op::Exp | Op::Mov
         )
     };
     let mut live: std::collections::HashSet<(u8, u32)> = outs.map(|o| (bank_id(Bank::Output), u32::from(o))).collect();
@@ -1888,6 +1888,7 @@ pub fn reads_output_bank_seed(shader: &Shader) -> bool {
                 | Op::Min
                 | Op::Max
                 | Op::Frc
+                | Op::SubFlr
                 | Op::Dot { .. }
                 | Op::Rcp
                 | Op::Rsq

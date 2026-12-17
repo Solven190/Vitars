@@ -352,6 +352,7 @@ fn eval_channel(regs: &RegFile, instr: &Instr, c: usize) -> Result<f32, &'static
             let f = if instr.srcs.len() > 1 && crate::wgsl::frc_two_source() { s(1, c)? } else { v };
             v - f.floor()
         }
+        Op::SubFlr => s(0, c)? - s(1, c)?.floor(),
         // Screen-space derivatives require a pixel quad; 0 in a single-pixel reference - except
         // of the rig's RAMP lane, read directly at full precision, whose gradient the rig
         // states (see `RegFile::ramp`). A negated read differentiates to the negated step.

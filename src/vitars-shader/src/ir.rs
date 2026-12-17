@@ -327,6 +327,9 @@ pub enum Op {
     Add,
     /// Fractional part `dest = fract(src1)` (opcode2 2).
     Frc,
+    /// `dest = src1 - floor(src2)` (group 0x20/0x28 scalar SUBFLR). Distinct from
+    /// [`Op::Frc`]: the floor is always on the second source, never a knob's choice.
+    SubFlr,
     /// Screen-space partial derivatives (opcode2 3/4) -> WGSL `dpdx`/`dpdy`.
     Dsx,
     Dsy,
@@ -759,7 +762,7 @@ impl Op {
     pub fn is_emittable(self) -> bool {
         matches!(
             self,
-            Op::Mad | Op::Mul | Op::Add | Op::Frc | Op::Dsx | Op::Dsy | Op::Min | Op::Max
+            Op::Mad | Op::Mul | Op::Add | Op::Frc | Op::SubFlr | Op::Dsx | Op::Dsy | Op::Min | Op::Max
                 | Op::Dot { .. }
                 | Op::Rcp | Op::Rsq | Op::Log | Op::Exp | Op::Mov | Op::Cmov { .. }
                 | Op::Nop | Op::Tex { .. } | Op::TexGather { .. }
@@ -801,6 +804,7 @@ impl Op {
             Op::Mul => "mul",
             Op::Add => "add",
             Op::Frc => "frc",
+            Op::SubFlr => "subflr",
             Op::Dsx => "dsx",
             Op::Dsy => "dsy",
             Op::Min => "min",

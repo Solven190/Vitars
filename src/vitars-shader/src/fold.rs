@@ -368,6 +368,7 @@ fn eval_channel(st: &State, instr: &Instr, c: usize) -> Val {
             let f = if instr.srcs.len() > 1 && crate::wgsl::frc_two_source() { s(1, c)? } else { v };
             Some(v - f.floor())
         }
+        Op::SubFlr => Some(s(0, c)? - s(1, c)?.floor()),
         Op::Dot { components } => {
             let n = usize::from(components).clamp(1, 4);
             let mut acc = Some(0.0f32);
