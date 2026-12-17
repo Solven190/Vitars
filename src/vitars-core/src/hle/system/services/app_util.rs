@@ -1161,6 +1161,25 @@ pub(in crate::vita) fn apputil_store_browse(_st: &mut VitaState, _param: u32) ->
     SCE_APPUTIL_ERROR_NO_PERMISSION
 }
 
+/// int sceAppUtilLaunchWebBrowser(SceAppUtilWebBrowserParam *param)
+///
+/// The same shell switch as [`apputil_store_browse`], to the browser app:
+/// no shell or browser exists here, so refuse with NO_PERMISSION rather
+/// than report a visit that never happened. Said once at `info`.
+#[hostcall]
+pub(in crate::vita) fn apputil_launch_web_browser(_st: &mut VitaState, _param: u32) -> i32 {
+    static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(
+            target: "vitars::status",
+            "sceAppUtilLaunchWebBrowser: there is no shell to switch to and no browser \
+             off-console, so the request is refused (SCE_APPUTIL_ERROR_NO_PERMISSION) rather \
+             than reported as a browser visit that happened"
+        );
+    }
+    SCE_APPUTIL_ERROR_NO_PERMISSION
+}
+
 #[cfg(test)]
 mod savedata_slot_tests {
     use super::*;
@@ -1935,5 +1954,36 @@ mod shutter_sound_type_tests {
         for mode in [0, 2, -1, i32::MAX] {
             assert_eq!(run(&mut st, &mut b, mode), invalid, "mode {mode}");
         }
+    }
+
+    /// `sceAppUtilLaunchWebBrowser`, dispatched by its raw NID: there is
+    /// no shell or browser to switch to, so the launch is refused with
+    /// `SCE_APPUTIL_ERROR_NO_PERMISSION` and the parameter block is left
+    /// untouched, as with `sceAppUtilStoreBrowse`.
+    #[test]
+    fn launch_web_browser_is_refused_without_a_shell() {
+        const LAUNCH_WEB_BROWSER: u32 = 0xF19D_0423;
+        let no_permission = 0x8010_0605u32 as i32;
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0u8; 0x400];
+        // SceAppUtilWebBrowserParam: str, strlen, launchMode, reserved.
+        b[0x100..0x104].copy_from_slice(&0x200u32.to_le_bytes());
+        b[0x104..0x108].copy_from_slice(&19u32.to_le_bytes());
+        b[0x200..0x214].copy_from_slice(b"https://example.com\0");
+        let before = b.clone();
+        let run = |st: &mut VitaState, b: &mut [u8], param: u32| -> i32 {
+            let mut regs = [0u32; REG_COUNT];
+            regs[0] = param;
+            regs[13] = 0x3F0;
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::super::dispatch(0, LAUNCH_WEB_BROWSER, &mut ctx, st);
+            assert!(matches!(outcome, SvcOutcome::Continue));
+            regs[0] as i32
+        };
+        assert_eq!(run(&mut st, &mut b, 0x100), no_permission);
+        assert_eq!(b, before, "parameter block untouched");
+        assert_eq!(run(&mut st, &mut b, 0), no_permission, "null param");
     }
 }

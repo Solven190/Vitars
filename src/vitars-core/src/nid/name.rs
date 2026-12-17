@@ -2009,6 +2009,7 @@ pub fn name(func_nid: u32) -> &'static str {
         sv::ADHOC_MATCHING_GET_MEMBERS => "sceNetAdhocMatchingGetMembers",
         sv::ADHOC_MATCHING_SET_HELLO_OPT => "sceNetAdhocMatchingSetHelloOpt",
         sv::APPUTIL_STORE_BROWSE => "sceAppUtilStoreBrowse",
+        sv::APPUTIL_LAUNCH_WEB_BROWSER => "sceAppUtilLaunchWebBrowser",
         sv::APPUTIL_BGDL_GET_STATUS => "sceAppUtilBgdlGetStatus",
         sv::BGAPP_START => "sceBgAppUtilStartBgApp",
         sv::NP_BASIC_SEND_IN_GAME_DATA_MESSAGE => "sceNpBasicSendInGameDataMessage",

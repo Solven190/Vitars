@@ -922,6 +922,9 @@ pub const ADHOC_MATCHING_SET_HELLO_OPT: u32 = 0x659D_4B04;
 /// `sceAppUtilStoreBrowse`: leave the game and open the PS Store app at a product.
 /// There is no store and no shell to switch to off-console.
 pub const APPUTIL_STORE_BROWSE: u32 = 0x85FA_94EE;
+/// `sceAppUtilLaunchWebBrowser`: leave the game and open the browser app.
+/// There is no browser and no shell to switch to off-console.
+pub const APPUTIL_LAUNCH_WEB_BROWSER: u32 = 0xF19D_0423;
 /// `sceAppUtilBgdlGetStatus`: the state of background (PS Store) downloads for this title.
 /// There is no store off-console, so nothing is ever downloading.
 pub const APPUTIL_BGDL_GET_STATUS: u32 = 0x96F4_78D6;
