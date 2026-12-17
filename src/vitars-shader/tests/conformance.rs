@@ -1872,7 +1872,8 @@ fn case_bitwise() -> Case {
     use asm::IntSrc::{Imm, Reg};
     use vitars_shader::ir::BitwiseKind::*;
     let t = Bank::Temp;
-    let bw = |kind, lane16, dest: u8, src: u8, s2| asm::bitwise(kind, lane16, Dest::new(t, dest), (t, src), s2).unwrap();
+    let bw = |kind, lane16, dest: u8, src: u8, s2| asm::bitwise(kind, lane16, Dest::new(t, dest), (t, src), s2, 0, false).unwrap();
+    let bwmod = |kind, lane16, dest: u8, src: u8, s2| asm::bitwise(kind, lane16, Dest::new(t, dest), (t, src), s2, 4, true).unwrap();
     Case {
         name: "conf_bitwise_ops_act_on_the_lane_bits_and_the_16_bit_form_on_its_low_half",
         checks: "VBW opcode/op2 numbering, the 16-bit immediate's three fields, and the 16-bit lane's wrap and sign",
@@ -1891,6 +1892,8 @@ fn case_bitwise() -> Case {
             bw(Asr, true, 10, 11, Imm(4)),
             bw(Rol, false, 12, 8, Imm(4)),
             bw(Rol, true, 13, 11, Imm(4)),
+            bwmod(And, false, 14, 0, Reg(t, 1)),
+            bwmod(Or, true, 15, 0, Reg(t, 11)),
         ]),
         intent: |_| {
             let (a, b, n, h) = (0x1234_5678u32, 0x0F0F_00FFu32, 0x8000_0010u32, 0x0000_F000u32);
@@ -1909,6 +1912,9 @@ fn case_bitwise() -> Case {
                 (10, ((((h & 0xffff) as u16 as i16) >> 4) as u16) as u32),
                 (12, n.rotate_left(4)),
                 (13, u32::from(((h & 0xffff) as u16).rotate_left(4))),
+                // Register source 2 rotated within the lane, then inverted.
+                (14, a & !b.rotate_left(4)),
+                (15, ((a & 0xffff) | (!u32::from(((h & 0xffff) as u16).rotate_left(4)) & 0xffff)) & 0xffff),
             ]
             .into_iter()
             .map(|(lane, bits)| Lane { bank: Bank::Temp, lane, bits })
@@ -2303,7 +2309,7 @@ fn case_seven_bit_indexed_read() -> Case {
     // `or o[0] <- <indexed sa, offset 15>, #0`: the VBW assembler builds the register form,
     // and the source is moved onto the extension row's INDEXED1 (ext 49, selector 0) with the
     // seven-bit number `0b11_01111` - sub-bank SA, offset 15.
-    let mut read = asm::bitwise(BitwiseKind::Or, false, Dest::new(Bank::Output, 0), (Bank::Temp, 0), asm::IntSrc::Imm(0))
+    let mut read = asm::bitwise(BitwiseKind::Or, false, Dest::new(Bank::Output, 0), (Bank::Temp, 0), asm::IntSrc::Imm(0), 0, false)
         .unwrap();
     read |= 1 << 49;
     read &= !(0b11 << 30);
@@ -3878,7 +3884,7 @@ fn conf_a_raw64_colour_is_the_aligned_pair_whichever_half_is_written_last() {
         &vertex_spec(vec![mv(0, 0), mv(4, 4)]).with_outputs(VertexOutputs { color0: false, texcoords: vec![(0, 4)] }),
     );
     let or = |dest: u8, src: (Bank, u8)| {
-        asm::bitwise(BitwiseKind::Or, false, Dest::new(pa, dest), src, asm::IntSrc::Imm(0)).unwrap()
+        asm::bitwise(BitwiseKind::Or, false, Dest::new(pa, dest), src, asm::IntSrc::Imm(0), 0, false).unwrap()
     };
     let f = gxpwrite::write(
         &ProgramSpec::fragment(vec![or(0, (Bank::SecondaryAttr, 0)), or(1, (pa, 0))])

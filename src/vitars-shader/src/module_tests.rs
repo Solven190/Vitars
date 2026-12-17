@@ -616,7 +616,7 @@ mod tests {
         );
         let or_zero = |imm: u32| {
             instr(
-                Op::Bitwise { kind: crate::ir::BitwiseKind::Or, imm: Some(imm), lane_bits: 32 },
+                Op::Bitwise { kind: crate::ir::BitwiseKind::Or, imm: Some(imm), lane_bits: 32, src2_rot: 0, src2_invert: false },
                 Some(Operand::plain(Bank::Output, 0, 1)),
                 vec![Operand::plain(Bank::PrimaryAttr, 0, 1)],
                 [true, false, false, false],

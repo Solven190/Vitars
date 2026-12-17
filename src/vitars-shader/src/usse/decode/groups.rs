@@ -10,11 +10,9 @@ use crate::ir::{
 /// immediate `src2_n | (src2_sel<<7) | (src2_exth<<14)`, and in both cases a `src2_rot`
 /// rotate-left (bits 42:38) and `src2_invert` (bit 43) apply.
 ///
-/// Emitted for: any AND/OR/XOR/SHL/ROL/SHR/ASR whose source 2 is a plain register (no
-/// rotate / invert) OR an immediate (rotate/invert folded in at decode). The
-/// register-source-with-rotate/invert cases are decoded but hard-fail BLOCKED (named) until
-/// wired. `op1`/`op2` come straight from the ISA; the operation on the 32-bit lane bit
-/// pattern is exact.
+/// Emitted for: any AND/OR/XOR/SHL/ROL/SHR/ASR whose source 2 is a register (rotate/invert
+/// carried on the op) OR an immediate (rotate/invert folded in at decode). `op1`/`op2` come
+/// straight from the ISA; the operation on the 32-bit lane bit pattern is exact.
 pub(super) fn decode_grp_bitwise(word: u64, op1: u8) -> Instr {
     use crate::ir::BitwiseKind::*;
     let op2 = bits(word, 35, 35);
@@ -66,20 +64,17 @@ pub(super) fn decode_grp_bitwise(word: u64, op1: u8) -> Instr {
     // 8 is a one-bit mask and SA register 80 is exactly where that program's container table
     // puts its `g_BranchBits` uniform buffer. Two independent readings landing on one
     // instruction. The 20:14 and 37:36 halves are shared and read the same way either way.
+    // The modifier belongs to source 2 alone, so only a source-2 immediate folds it; a
+    // source-1 immediate is the plain assembled constant.
+    let assemble_plain = |low: u32| -> u32 {
+        (low | (bits(word, 20, 14) << 7) | (bits(word, 37, 36) << 14)) & lane_mask
+    };
     let assemble_imm = |low: u32| -> u32 {
-        let raw_imm = low | (bits(word, 20, 14) << 7) | (bits(word, 37, 36) << 14);
-        let mut v = raw_imm & lane_mask;
-        if rot != 0 {
-            v = ((v << rot) | (v >> ((if width16 { 16 } else { 32 }) - rot))) & lane_mask;
-        }
-        if invert {
-            v = !v & lane_mask;
-        }
-        v
+        crate::ir::bitwise_src2_modified(assemble_plain(low), if width16 { 16 } else { 32 }, rot as u8, invert)
     };
     let src1_sel = bits(word, 31, 30) as u8;
     let src1_ext = bits(word, 49, 49) != 0;
-    let src1_imm = (src1_ext && src1_sel & 3 == 2).then(|| assemble_imm(bits(word, 13, 7)));
+    let src1_imm = (src1_ext && src1_sel & 3 == 2).then(|| assemble_plain(bits(word, 13, 7)));
     let s1 = if src1_ext && src1_imm.is_none() {
         match ext_source(src1_sel, bits(word, 13, 7), true) {
             Ok(o) => o,
@@ -93,8 +88,8 @@ pub(super) fn decode_grp_bitwise(word: u64, op1: u8) -> Instr {
         Operand::plain(b1, i1, src1_sel)
     };
 
-    // Source 2: an immediate (ext + IMMEDIATE bank) folds rotate/invert at decode; otherwise
-    // a plain register (rotate/invert on a register operand are not wired -> block).
+    // Source 2: an immediate (ext + IMMEDIATE bank) folds rotate/invert at decode; a register
+    // carries them on the op.
     let src2_sel = bits(word, 29, 28);
     let src2_ext = bits(word, 48, 48) != 0;
     let src2_imm = src2_ext && src2_sel == 2;
@@ -127,6 +122,7 @@ pub(super) fn decode_grp_bitwise(word: u64, op1: u8) -> Instr {
         blocked = blocked.or(Some("0x50 non-commutative member (shift/rotate) with an IMMEDIATE first source - operand order not established"));
     }
     let mut srcs = Vec::new();
+    let (mut src2_rot, mut src2_invert) = (0u8, false);
     let imm = if both_imm {
         // Both constants: the left one rides in on a hardware-constant operand whose table
         // entry is exactly zero (`CNST6` index 0), so the emitter's own raw-u32 path
@@ -147,7 +143,13 @@ pub(super) fn decode_grp_bitwise(word: u64, op1: u8) -> Instr {
         kind = Or;
         Some(folded)
     } else if let Some(v) = src1_imm {
-        // The register operand becomes the left-hand side; the immediate is the right.
+        // The register operand becomes the left-hand side; the immediate is the right. A
+        // modifier on that register source 2 cannot ride along - the IR's modifier is read
+        // only when there is no immediate - so the combination blocks by name rather than
+        // folding the modifier into the wrong operand.
+        if rot != 0 || invert {
+            blocked = blocked.or(Some("0x50 immediate first source with a modified register source 2 not modeled"));
+        }
         if src2_ext {
             blocked = blocked.or(Some("0x50 src2 extended bank (special/indexed) not modeled"));
         }
@@ -162,16 +164,15 @@ pub(super) fn decode_grp_bitwise(word: u64, op1: u8) -> Instr {
         if src2_ext {
             blocked = blocked.or(Some("0x50 src2 extended bank (special/indexed) not modeled"));
         }
-        if rot != 0 || invert {
-            blocked = blocked.or(Some("0x50 register source-2 with rotate/invert not yet wired"));
-        }
+        src2_rot = rot as u8;
+        src2_invert = invert;
         let (b2, i2) = r7_source_bank_index(src2_sel as u8, bits(word, 6, 0));
         srcs.push(Operand::plain(b2, i2, src2_sel as u8));
         None
     };
 
     Instr {
-        op: Op::Bitwise { kind, imm, lane_bits: if width16 { 16 } else { 32 } },
+        op: Op::Bitwise { kind, imm, lane_bits: if width16 { 16 } else { 32 }, src2_rot, src2_invert },
         pred: ext_predicate(predicate_raw),
         dest,
         write_mask: [true, false, false, false],

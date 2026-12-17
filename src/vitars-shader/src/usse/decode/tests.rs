@@ -1430,7 +1430,7 @@ mod tests {
             (1, 20, 14),    // src2_sel = next 7 bits -> imm = 0x7f | (1<<7) = 0xFF
         ]);
         let ins = decode(w);
-        assert_eq!(ins.op, Op::Bitwise { kind: BitwiseKind::And, imm: Some(0xFF), lane_bits: 32 });
+        assert_eq!(ins.op, Op::Bitwise { kind: BitwiseKind::And, imm: Some(0xFF), lane_bits: 32, src2_rot: 0, src2_invert: false });
         assert_eq!((ins.dest.unwrap().bank, ins.dest.unwrap().index), (Bank::Temp, 2));
         assert_eq!((ins.srcs[0].bank, ins.srcs[0].index), (Bank::Temp, 3));
         assert_eq!(ins.write_mask, [true, false, false, false]);
@@ -1772,7 +1772,7 @@ mod tests {
         const MOV_CONST: u64 = 0x5083000a61000200;
         let ins = decode(MOV_CONST);
         assert!(ins.blocked.is_none(), "extended-bank src1 must now decode: {:?}", ins.blocked);
-        assert!(matches!(ins.op, Op::Bitwise { kind: crate::ir::BitwiseKind::Or, imm: Some(0), lane_bits: 32 }));
+        assert!(matches!(ins.op, Op::Bitwise { kind: crate::ir::BitwiseKind::Or, imm: Some(0), lane_bits: 32, src2_rot: 0, src2_invert: false }));
         assert_eq!(
             (ins.srcs[0].bank, ins.srcs[0].index),
             (Bank::Constant, 4),
@@ -2269,9 +2269,62 @@ mod tests {
             (3, 6, 0),      // src2_n (register)
         ]);
         let ins = decode(w);
-        assert_eq!(ins.op, Op::Bitwise { kind: BitwiseKind::Shr, imm: None, lane_bits: 32 });
+        assert_eq!(ins.op, Op::Bitwise { kind: BitwiseKind::Shr, imm: None, lane_bits: 32, src2_rot: 0, src2_invert: false });
         assert_eq!(ins.srcs.len(), 2);
         assert!(ins.blocked.is_none() && ins.is_supported());
+    }
+
+    #[test]
+    fn bitwise_register_source2_rotate_invert_emits() {
+        // VBW AND, src2 a register with src2_rot=4 (bits 42:38) and src2_invert (bit 43):
+        // the ISA applies both to the register value, so the form must emit, not block.
+        let w = word_bits(&[
+            (0x0a, 63, 59),
+            (1, 27, 21),
+            (2, 13, 7),
+            (3, 6, 0),
+            (4, 42, 38),
+            (1, 43, 43),
+        ]);
+        let ins = decode(w);
+        assert_eq!(
+            ins.op,
+            Op::Bitwise { kind: crate::ir::BitwiseKind::And, imm: None, lane_bits: 32, src2_rot: 4, src2_invert: true }
+        );
+        assert!(ins.blocked.is_none() && ins.is_supported(), "rot/invert register src2 must emit: {:?}", ins.blocked);
+
+        // The modifier is source 2's alone: with both sources immediate only the second
+        // constant is inverted (`0x7f & !0x0f`), never both.
+        let both = word_bits(&[
+            (0x0a, 63, 59),
+            (1, 27, 21),
+            (1, 49, 49),
+            (2, 31, 30),
+            (0x7f, 13, 7),
+            (1, 48, 48),
+            (2, 29, 28),
+            (0x0f, 6, 0),
+            (1, 43, 43),
+        ]);
+        let ins = decode(both);
+        assert_eq!(
+            ins.op,
+            Op::Bitwise { kind: crate::ir::BitwiseKind::Or, imm: Some(0x70), lane_bits: 32, src2_rot: 0, src2_invert: false }
+        );
+        assert!(ins.blocked.is_none(), "{:?}", ins.blocked);
+
+        // An immediate first source with a modified register source 2 blocks by name: the
+        // modifier must not fold into the constant instead.
+        let mixed = word_bits(&[
+            (0x0a, 63, 59),
+            (1, 27, 21),
+            (1, 49, 49),
+            (2, 31, 30),
+            (8, 13, 7),
+            (3, 6, 0),
+            (1, 43, 43),
+        ]);
+        assert!(decode(mixed).blocked.is_some());
     }
 
     #[test]

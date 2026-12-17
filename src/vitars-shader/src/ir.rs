@@ -171,6 +171,22 @@ pub enum BitwiseKind {
     Asr,
 }
 
+/// The group-0x50 source-2 modifier: rotate left within the lane, then invert, both masked
+/// to the lane width - the order the immediate form folds at decode. `lane_bits` is 16 or 32,
+/// the only widths group 0x50 encodes.
+pub fn bitwise_src2_modified(v: u32, lane_bits: u8, rot: u8, invert: bool) -> u32 {
+    let mask: u32 = if lane_bits >= 32 { u32::MAX } else { (1u32 << lane_bits) - 1 };
+    let v = v & mask;
+    let v = if rot == 0 {
+        v
+    } else if lane_bits >= 32 {
+        v.rotate_left(u32::from(rot) & 31)
+    } else {
+        u32::from((v as u16).rotate_left(u32::from(rot) & 15))
+    };
+    if invert { !v & mask } else { v }
+}
+
 /// The zero-test a conditional move (VMOVC, group 0x38) applies to its test source per
 /// channel, from the SGX543 spec compare-method table (B.1b). The test is always against
 /// the constant 0; the selected value is `src1` when the test is true, else `src2`.
@@ -359,8 +375,10 @@ pub enum Op {
     /// Integer bitwise / shift (group 0x50, VBW): a scalar (channel 0) operation on the
     /// 32-bit lane bit patterns. `imm` is the assembled inline source-2 constant when source
     /// 2 is an immediate (already rotated/inverted at decode); otherwise source 2 is a
-    /// register (`srcs[1]`). Emitted via `bitcast<u32>`.
-    Bitwise { kind: BitwiseKind, imm: Option<u32>, lane_bits: u8 },
+    /// register (`srcs[1]`) and `src2_rot`/`src2_invert` carry the ISA's rotate-left and
+    /// invert applied to that register within the lane, in that order. Emitted via
+    /// `bitcast<u32>`.
+    Bitwise { kind: BitwiseKind, imm: Option<u32>, lane_bits: u8, src2_rot: u8, src2_invert: bool },
     /// The 8-BIT FIXED-POINT SUM-OF-PRODUCTS combiner (group 0x12, "SOP2M"): a register is
     /// four 8-bit unsigned-normalised channels, and the instruction computes
     ///

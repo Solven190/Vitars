@@ -382,7 +382,9 @@ fn color_precision(shader: &Shader, color: ColorOutput) -> ColorPrecision {
                     | crate::ir::BitwiseKind::Asr,
                 imm: Some(0),
                 lane_bits: 32,
-            } | Op::Bitwise { kind: crate::ir::BitwiseKind::And, imm: Some(u32::MAX), lane_bits: 32 }
+                src2_rot: 0,
+                src2_invert: false,
+            } | Op::Bitwise { kind: crate::ir::BitwiseKind::And, imm: Some(u32::MAX), lane_bits: 32, src2_rot: 0, src2_invert: false }
         );
         if !(matches!(i.op, Op::Mov) || identity_bitwise) || i.half_precision {
             break;

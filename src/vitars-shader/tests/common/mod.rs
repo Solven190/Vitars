@@ -138,7 +138,7 @@ pub fn mem_fetch(addr: u32, windows: &[MemWindow], words: &[u32]) -> u32 {
 fn whole_word_copy_source(instr: &Instr, prec: Prec) -> Option<&Operand> {
     let copies = match instr.op {
         Op::Mov => matches!(prec, Prec::F32),
-        Op::Bitwise { kind: BitwiseKind::Or, imm: Some(0), lane_bits: 32 } => true,
+        Op::Bitwise { kind: BitwiseKind::Or, imm: Some(0), lane_bits: 32, src2_rot: 0, src2_invert: false } => true,
         _ => false,
     };
     copies.then(|| instr.srcs.first()).flatten()

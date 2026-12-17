@@ -577,7 +577,7 @@ pub(crate) fn sop2_pa_epilogue_tail_ok(instrs: &[crate::ir::Instr], at: usize) -
     for ins in &instrs[at + 1..] {
         match ins.op {
             Op::Nop if ins.blocked.is_none() => {}
-            Op::Bitwise { kind: BitwiseKind::Or, imm: Some(0), lane_bits: 32 }
+            Op::Bitwise { kind: BitwiseKind::Or, imm: Some(0), lane_bits: 32, src2_rot: 0, src2_invert: false }
                 if ins.blocked.is_none()
                     && matches!(ins.pred, Predicate::Always)
                     && ins.dest.as_ref().is_some_and(|d| d.bank == Bank::Output && d.index == 0)

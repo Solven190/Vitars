@@ -368,8 +368,8 @@ pub(super) fn emit_instr(
             emit_tex(s, instr, dest, unit, coords, coord_half, lod, index, kind, hoisted_tex.as_deref())
                 .ok_or_else(unmapped)
         }
-        Op::Bitwise { kind, imm, lane_bits } => {
-            emit_bitwise(s, instr, dest, kind, imm, lane_bits).ok_or_else(unmapped)
+        Op::Bitwise { kind, imm, lane_bits, src2_rot, src2_invert } => {
+            emit_bitwise(s, instr, dest, kind, imm, lane_bits, src2_rot, src2_invert).ok_or_else(unmapped)
         }
         Op::PackToInt { bits, signed, norm, .. } => {
             emit_pack_to_int(s, instr, dest, mask, bits, signed, norm).ok_or_else(unmapped)
@@ -2008,6 +2008,8 @@ pub(super) fn emit_bitwise(
     kind: BitwiseKind,
     imm: Option<u32>,
     lane_bits: u8,
+    src2_rot: u8,
+    src2_invert: bool,
 ) -> Option<()> {
     use BitwiseKind::*;
     // A 16-bit lane operates on the low half and WRAPS there. The mask is part of the result,
@@ -2044,7 +2046,18 @@ pub(super) fn emit_bitwise(
     let a = masked(raw(instr.srcs.first()?)?);
     let b = masked(match imm {
         Some(v) => format!("{v}u"),
-        None => raw(instr.srcs.get(1)?)?,
+        None => {
+            // The ISA's source-2 modifier, rotate within the lane then invert, mirroring
+            // `ir::bitwise_src2_modified`. A zero rotate shifts by zero both ways.
+            let b = masked(raw(instr.srcs.get(1)?)?);
+            let rot = src2_rot & (shift_mask as u8);
+            let b = if rot == 0 {
+                b
+            } else {
+                format!("(({b} << {rot}u) | ({b} >> ({}u & {shift_mask}u)))", lane_bits - rot)
+            };
+            if src2_invert { format!("(~{b})") } else { b }
+        }
     });
     let expr = match kind {
         And => format!("({a} & {b})"),

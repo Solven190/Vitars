@@ -320,7 +320,7 @@ fn modelled(lanes: &Lanes, instr: &Instr) -> Result<Option<T>, &'static str> {
             let p = if high_half { mul(p, T::Free(Some(1 << 16)))? } else { p };
             Ok(Some(add(p, c)?))
         }
-        Op::Bitwise { kind, imm, lane_bits } if instr.write_mask == [true, false, false, false] => {
+        Op::Bitwise { kind, imm, lane_bits, src2_rot, src2_invert } if instr.write_mask == [true, false, false, false] => {
             let s = src(0)?;
             // `TILEXY & 0xff` is the low byte - the one whole-register read admitted.
             if s.bank == Bank::Global && s.index == TILEXY {
@@ -328,6 +328,9 @@ fn modelled(lanes: &Lanes, instr: &Instr) -> Result<Option<T>, &'static str> {
                     (BitwiseKind::And, Some(0xff), 32) if !s.abs && !s.neg => Ok(Some(T::atom(TXLO))),
                     _ => Err("TILEXY is read by a bitwise operation other than the low-byte mask"),
                 };
+            }
+            if src2_rot != 0 || src2_invert {
+                return Err("a bitwise source-2 rotate/invert is read by the tile-register sum proof");
             }
             let a = raw(lanes, s)?;
             let b = match imm {
@@ -474,9 +477,9 @@ mod tests {
         pack.srcs[0].swizzle = [1, 0, 0, 0];
         let mut instrs = vec![
             pack,
-            ins(Op::Bitwise { kind: BitwiseKind::And, imm: Some(0xff), lane_bits: 32 }, op(i, 0), vec![op(sa, 1)]),
+            ins(Op::Bitwise { kind: BitwiseKind::And, imm: Some(0xff), lane_bits: 32, src2_rot: 0, src2_invert: false }, op(i, 0), vec![op(sa, 1)]),
             step_ins(op(sa, 1), op(i, 0), imm(16), imm(0), false),
-            ins(Op::Bitwise { kind: BitwiseKind::And, imm: Some(0xff), lane_bits: 32 }, op(sa, 13), vec![g(TILEXY)]),
+            ins(Op::Bitwise { kind: BitwiseKind::And, imm: Some(0xff), lane_bits: 32, src2_rot: 0, src2_invert: false }, op(sa, 13), vec![g(TILEXY)]),
             step_ins(op(i, 0), op(sa, 12), op(sa, 1), g(TILEY), false),
             step_ins(op(i, 4), op(sa, 12), op(sa, 1), op(i, 0), true),
             step_ins(op(i, 0), op(sa, 13), imm(16), g(QUADRANTX), false),

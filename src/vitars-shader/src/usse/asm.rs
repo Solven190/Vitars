@@ -1851,15 +1851,17 @@ fn r7_direct(bank: Bank, index: u8, dest: bool) -> Result<(u64, u64), AsmError> 
 ///
 /// `lane16` is the 16-bit form: the low half of each operand, the result masked to 16 bits. A
 /// `src2` literal is 16 bits, assembled from the operand's own 7-bit field plus `[20:14]` and
-/// `[37:36]`; no rotate and no invert is written, so the literal is the value. Only `src2` may
-/// be the literal here - the first-source literal form is the decoder's to fold, and a shift of
-/// an immediate is refused by it.
+/// `[37:36]`; rotate/invert apply to a register `src2` only here, so a literal is the value.
+/// Only `src2` may be the literal here - the first-source literal form is the decoder's to
+/// fold, and a shift of an immediate is refused by it.
 pub fn bitwise(
     kind: crate::ir::BitwiseKind,
     lane16: bool,
     dest: Dest,
     src1: (Bank, u8),
     src2: IntSrc,
+    src2_rot: u8,
+    src2_invert: bool,
 ) -> Result<u64, AsmError> {
     use crate::ir::BitwiseKind::*;
     let (opcode, op2) = match kind {
@@ -1881,6 +1883,14 @@ pub fn bitwise(
     put(&mut w, 27, 21, dn, "dest_n")?;
     put(&mut w, 31, 30, s1sel, "src1_sel")?;
     put(&mut w, 13, 7, s1n, "src1_n")?;
+    if matches!(src2, IntSrc::Imm(_)) && (src2_rot != 0 || src2_invert) {
+        return Err(AsmError::UnsupportedOp("vbw rotate/invert on an immediate source 2"));
+    }
+    if src2_rot >= if lane16 { 16 } else { 32 } {
+        return Err(AsmError::FieldTooWide { field: "vbw src2_rot", width: 5, value: u32::from(src2_rot) });
+    }
+    put(&mut w, 42, 38, u64::from(src2_rot), "src2_rot")?;
+    put(&mut w, 43, 43, u64::from(src2_invert), "src2_invert")?;
     let (imm, srcs) = match src2 {
         IntSrc::Reg(b, i) => {
             let (s2sel, s2n) = r7_direct(b, i, false)?;
@@ -1901,7 +1911,7 @@ pub fn bitwise(
             (Some(v & if lane16 { 0xffff } else { u32::MAX }), vec![Want::reg(src1.0, src1.1)])
         }
     };
-    let op = Op::Bitwise { kind, imm, lane_bits: if lane16 { 16 } else { 32 } };
+    let op = Op::Bitwise { kind, imm, lane_bits: if lane16 { 16 } else { 32 }, src2_rot, src2_invert };
     expect_decodes_to(w, op, Predicate::Always, Some((dest.bank, dest.index)), [true, false, false, false], &srcs, false)
 }
 

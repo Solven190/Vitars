@@ -1282,7 +1282,7 @@ fn a_full_precision_move_carries_the_view_of_what_it_moved() {
     // there is no move opcode in the integer group. `cw-rr-corpus__frag_86687980` ends `r[0]`
     // with one, over a word holding two halves, and while it went unrecognised the two sides
     // read `0x43d2fe00` against `0x43d27e00`: one bit apart, the SIGN of a NaN.
-    let or_zero = Op::Bitwise { kind: vitars_shader::ir::BitwiseKind::Or, imm: Some(0), lane_bits: 32 };
+    let or_zero = Op::Bitwise { kind: vitars_shader::ir::BitwiseKind::Or, imm: Some(0), lane_bits: 32, src2_rot: 0, src2_invert: false };
     let t = |i: u8| Operand::plain(Bank::Temp, i, 0);
     let shader = Shader {
         kind: ProgramKind::Fragment,
@@ -2035,7 +2035,7 @@ fn only_an_unmixed_lane_is_substituted_and_a_truncated_one_gets_a_float() {
             vec![Operand::plain(Bank::PrimaryAttr, 4, 0)],
         ),
         pin_instr(
-            Op::Bitwise { kind: BitwiseKind::Or, imm: Some(0), lane_bits: 32 },
+            Op::Bitwise { kind: BitwiseKind::Or, imm: Some(0), lane_bits: 32, src2_rot: 0, src2_invert: false },
             Some(Operand::plain(Bank::Temp, 1, 0)),
             [true, false, false, false],
             vec![Operand::plain(Bank::PrimaryAttr, 8, 0)],
@@ -2291,7 +2291,7 @@ fn a_branch_puts_only_the_words_it_jumps_over_in_doubt() {
         // A determined whole-lane write from a fresh integer source; it must REPLACE r[2]'s
         // provenance, so the float lane pa[2] below it does not leak into the load's address.
         pin_instr(
-            Op::Bitwise { kind: BitwiseKind::Or, imm: Some(0), lane_bits: 32 },
+            Op::Bitwise { kind: BitwiseKind::Or, imm: Some(0), lane_bits: 32, src2_rot: 0, src2_invert: false },
             Some(Operand::plain(Bank::Temp, 2, 0)),
             [true, false, false, false],
             vec![Operand::plain(Bank::PrimaryAttr, 3, 0)],

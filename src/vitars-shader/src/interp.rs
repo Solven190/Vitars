@@ -413,15 +413,15 @@ fn eval_channel(regs: &RegFile, instr: &Instr, c: usize) -> Result<f32, &'static
         // operates on the low half and WRAPS there, so the mask is part of the result and not
         // a tidy-up: a left shift that overflows 16 bits keeps different bits than one that
         // overflows 32.
-        Op::Bitwise { kind, imm, lane_bits } => {
+        Op::Bitwise { kind, imm, lane_bits, src2_rot, src2_invert } => {
             use crate::ir::BitwiseKind::*;
             let mask: u32 = if lane_bits >= 32 { u32::MAX } else { (1u32 << lane_bits) - 1 };
             let shift_mask = lane_bits as u32 - 1;
             let a = s(0, c)?.to_bits() & mask;
             let b = match imm {
-                Some(v) => v,
-                None => s(1, c)?.to_bits(),
-            } & mask;
+                Some(v) => v & mask,
+                None => crate::ir::bitwise_src2_modified(s(1, c)?.to_bits(), lane_bits, src2_rot, src2_invert),
+            };
             let r = match kind {
                 And => a & b,
                 Or => a | b,
@@ -2233,7 +2233,7 @@ mod tests {
         let d = Operand::plain(Bank::Temp, 0, 0);
         let g = Operand::plain(Bank::Global, crate::wgsl::GLOBAL_FACING, 0);
         // `x | 0` at 32 lane bits is this ISA's whole-word copy, so it moves the pattern.
-        let copy = Op::Bitwise { kind: crate::ir::BitwiseKind::Or, imm: Some(0), lane_bits: 32 };
+        let copy = Op::Bitwise { kind: crate::ir::BitwiseKind::Or, imm: Some(0), lane_bits: 32, src2_rot: 0, src2_invert: false };
 
         for facing in [true, false] {
             let mut regs = RegFile::with_lanes(8);

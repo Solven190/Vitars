@@ -712,14 +712,26 @@ impl DrawReach {
                 }
                 Some(out)
             }
-            Op::Bitwise { kind, imm, lane_bits } if instr.write_mask == [true, false, false, false] => {
+            Op::Bitwise { kind, imm, lane_bits, src2_rot, src2_invert } if instr.write_mask == [true, false, false, false] => {
                 let lane_bits = u32::from(lane_bits);
                 let lmask = if lane_bits >= 32 { u32::MAX } else { (1u32 << lane_bits) - 1 };
                 let av = Self::isrc(regs, instr.srcs.first()?)?;
                 let a = vfield(av, 0, lane_bits.min(32));
                 let b = match imm {
                     Some(v) => (v & lmask, v & lmask),
-                    None => vfield(Self::isrc(regs, instr.srcs.get(1)?)?, 0, lane_bits.min(32)),
+                    None => {
+                        let b = vfield(Self::isrc(regs, instr.srcs.get(1)?)?, 0, lane_bits.min(32));
+                        // A modified source 2 keeps an exact value exact; a range widens to
+                        // the whole lane rather than guessing tighter bounds.
+                        if src2_rot == 0 && !src2_invert {
+                            b
+                        } else if b.0 == b.1 {
+                            let v = crate::ir::bitwise_src2_modified(b.0, lane_bits as u8, src2_rot, src2_invert);
+                            (v, v)
+                        } else {
+                            (0, lmask)
+                        }
+                    }
                 };
                 let shift_mask = lane_bits.saturating_sub(1);
                 let r = match kind {
@@ -823,7 +835,7 @@ mod tests {
         let mut code = vec![
             asm::pack(Dest::new(pa, 0), PackFmt::S16, pa, 0, PackFmt::F32, [0, 1, 0, 0], [true, true, false, false], false).unwrap(),
             asm::pack(Dest::new(pa, 1), PackFmt::U16, pa, 0, PackFmt::U16, [1, 0, 0, 0], [true, false, false, false], false).unwrap(),
-            asm::bitwise(BitwiseKind::And, false, Dest::new(pa, 0), (pa, 0), IntSrc::Imm(0xffff)).unwrap(),
+            asm::bitwise(BitwiseKind::And, false, Dest::new(pa, 0), (pa, 0), IntSrc::Imm(0xffff), 0, false).unwrap(),
             asm::imad_step(false, false, Dest::new(pa, 1), (sa, 1), IntSrc::Reg(pa, 1), IntSrc::Reg(pa, 0)).unwrap(),
             asm::imad_step(false, false, Dest::new(t, 0), (pa, 1), IntSrc::Imm(32), IntSrc::Reg(sa, 11)).unwrap(),
             asm::ldmem(Dest::new(t, 4), 8, (t, 0), IntSrc::Imm(0), IntSrc::Imm(0)).unwrap(),

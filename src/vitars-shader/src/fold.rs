@@ -493,7 +493,7 @@ fn step(
     //
     // A `Bank::Constant` or register-indirect operand stays UNKNOWN, exactly as `read_channel`
     // leaves it: this fold may only ever lose a proof, never invent one.
-    if let Op::Bitwise { kind, imm, lane_bits } = instr.op {
+    if let Op::Bitwise { kind, imm, lane_bits, src2_rot, src2_invert } = instr.op {
         use crate::ir::BitwiseKind::*;
         let mask: u32 = if lane_bits >= 32 { u32::MAX } else { (1u32 << lane_bits) - 1 };
         let shift_mask = u32::from(lane_bits).wrapping_sub(1);
@@ -510,7 +510,11 @@ fn step(
         let a = instr.srcs.first().and_then(&raw);
         let b = match imm {
             Some(v) => Some(v & mask),
-            None => instr.srcs.get(1).and_then(&raw),
+            None => instr
+                .srcs
+                .get(1)
+                .and_then(&raw)
+                .map(|v| crate::ir::bitwise_src2_modified(v, lane_bits, src2_rot, src2_invert)),
         };
         let out = match (a, b) {
             (Some(a), Some(b)) => Some(
@@ -890,7 +894,7 @@ mod tests {
             srcs.push(Operand::plain(Bank::Temp, 2, 0));
         }
         Instr {
-            op: Op::Bitwise { kind, imm, lane_bits },
+            op: Op::Bitwise { kind, imm, lane_bits, src2_rot: 0, src2_invert: false },
             pred: Predicate::Always,
             dest: Some(Operand::plain(Bank::Temp, 0, 0)),
             write_mask: [true, false, false, false],
@@ -946,6 +950,18 @@ mod tests {
         assert_eq!(run(Asr, Some(4), 32, 0x8000_0000, None), Some(0xf800_0000));
         // A 16-bit lane masks BOTH operands and the result, so the high half never survives.
         assert_eq!(run(Or, Some(0), 16, 0xdead_beef, None), Some(0x0000_beef));
+        // A register source 2 is rotated within the lane, then inverted.
+        let mut st = State::new();
+        st.set_word(Bank::Temp, 1, Word::from_bits(0xffff_ffff));
+        st.set_word(Bank::Temp, 2, Word::from_bits(0x0f0f_00ff));
+        let mut instr = bitwise(And, None, 32, true);
+        if let Op::Bitwise { src2_rot, src2_invert, .. } = &mut instr.op {
+            *src2_rot = 4;
+            *src2_invert = true;
+        }
+        let mut trace = None;
+        assert!(step(&mut st, &u, &instr, 0, &mut trace));
+        assert_eq!(st.word(Bank::Temp, 0).bits(), Some(!0x0f0f_00ffu32.rotate_left(4)));
     }
 
     /// An operand this evaluator has no value for must leave the destination UNKNOWN, never a
