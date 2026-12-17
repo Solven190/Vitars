@@ -66,7 +66,7 @@ fn main() {
             }
             log::install_panic_hook(true);
             if let Err(e) = shell::run() {
-                log::file_line(&format!("error: {e}"));
+                log::file_record(tracing::Level::ERROR, "shell", &format!("error: {e}"));
                 eprintln!("error: {e}");
                 let _ = rfd::MessageDialog::new()
                     .set_level(rfd::MessageLevel::Error)

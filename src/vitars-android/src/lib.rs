@@ -369,6 +369,7 @@ fn emit_fault_summary(state: &mut BridgeState, sched: &ThreadedScheduler<VitaEnv
         return;
     }
     state.summary_emitted = true;
+    logging::flush_guest_bytes();
     tracing::error!(target: "vitars::fault", "{}", fault_summary(sched));
 }
 
@@ -535,7 +536,7 @@ fn native_init(
     state.cache_dir = read_string(&mut env, &cache_dir);
     state.version = read_string(&mut env, &version);
     // The run log first: a fault anywhere below still leaves its cause behind.
-    logging::install(&state.files_dir);
+    logging::install(&state.files_dir, &state.version);
     if state.files_dir.is_empty() || state.cache_dir.is_empty() {
         set_error(
             &mut state,
@@ -902,7 +903,7 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
                     savedata_session,
                 )
             };
-            logging::write_bytes(&stdout);
+            logging::write_guest_bytes(&stdout);
             // Kotlin polls this to show the text entry dialog; recording it
             // here keeps that poll off the scheduler lock. The bridge lock
             // makes the epoch check and the publish atomic against shutdown.

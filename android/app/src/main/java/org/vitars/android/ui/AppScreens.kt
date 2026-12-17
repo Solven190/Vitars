@@ -93,8 +93,9 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
         val sharedText = if (at < 0) {
             text
         } else {
-            val summary = text.substring(at).trimEnd()
-            val rest = text.substring(0, at).trimEnd()
+            val lineStart = text.lastIndexOf('\n', at - 1) + 1
+            val summary = text.substring(lineStart).trimEnd()
+            val rest = text.substring(0, lineStart).trimEnd()
             if (rest.isEmpty()) summary else summary + "\n\n" + rest
         }
         val intent = Intent(Intent.ACTION_SEND).apply {

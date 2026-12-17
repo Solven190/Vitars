@@ -384,7 +384,7 @@ impl ApplicationHandler for Shell {
                 self.gfx = Some(g);
             }
             Err(e) => {
-                crate::log::file_line(&format!("failed to init GPU surface: {e}"));
+                crate::log::file_record(tracing::Level::ERROR, "shell", &format!("failed to init GPU surface: {e}"));
                 eprintln!("failed to init GPU surface: {e}");
                 let _ = rfd::MessageDialog::new()
                     .set_level(rfd::MessageLevel::Error)
@@ -633,7 +633,7 @@ impl Shell {
         // Fullscreen the settings entered for a title is theirs to enter again, not the window's.
         p.fullscreen = window.fullscreen().is_some() && !self.fullscreen_by_play;
         if let Err(e) = library::save_window_place(&p) {
-            crate::log::file_line(&format!("could not save the window position: {e}"));
+            crate::log::file_record(tracing::Level::WARN, "shell", &format!("could not save the window position: {e}"));
         }
     }
 
@@ -877,7 +877,7 @@ impl Shell {
                     Some(e) => format!("ERROR\n{e}"),
                     None => format!("The game exited after {} frames.", s.guest.frames()),
                 });
-                crate::log::file_line(&format!("run ended: {}", self.fatal.as_deref().unwrap_or_default()));
+                crate::log::file_record(tracing::Level::INFO, "shell", &format!("run ended: {}", self.fatal.as_deref().unwrap_or_default()));
             }
         }
         if menu_request && self.fatal.is_none() {
@@ -1019,7 +1019,7 @@ impl Shell {
             renderer.free_texture(id);
         }
         if let Err(e) = result {
-            crate::log::file_line(&format!("present failed: {e}"));
+            crate::log::file_record(tracing::Level::ERROR, "shell", &format!("present failed: {e}"));
             self.fatal = Some(format!("ERROR\n{e}"));
             if let Some(s) = self.session.as_mut() {
                 s.paused = true;
@@ -1078,7 +1078,7 @@ impl Shell {
                 {
                     a.set_muted(true);
                 }
-                crate::log::file_line(&format!("playing {} ({}), loaded in {:.1} s", l.title, l.title_id, l.started.elapsed().as_secs_f32()));
+                crate::log::file_record(tracing::Level::INFO, "shell", &format!("playing {} ({}), loaded in {:.1} s", l.title, l.title_id, l.started.elapsed().as_secs_f32()));
                 self.session = Some(session);
                 self.playing = Some(l.title_id.clone());
                 // Fullscreen on start: only `Always` takes over the screen; `Auto`
@@ -1102,7 +1102,7 @@ impl Shell {
             }
             Ok(Err(e)) => {
                 self.loading = None;
-                crate::log::file_line(&format!("could not start: {e}"));
+                crate::log::file_record(tracing::Level::ERROR, "shell", &format!("could not start: {e}"));
                 self.fatal = Some(format!("COULD NOT START\n{e}"));
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -1152,7 +1152,7 @@ impl Shell {
             s.guest.flush_save(true);
         }
         if let Some(id) = self.playing.as_ref() {
-            crate::log::file_line(&format!("stopped {id}"));
+            crate::log::file_record(tracing::Level::INFO, "shell", &format!("stopped {id}"));
         }
         self.loading = None;
         self.menu_open = false;

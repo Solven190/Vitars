@@ -8,14 +8,25 @@
 //! The file lives in the app files dir (`vitars.log`), capped at
 //! [`MAX_LOG_BYTES`]: on install and during the run the head is dropped when
 //! it grows past the cap, keeping the tail (the most recent run, panic
-//! included). Logcat keeps receiving the same events.
+//! included). Records use the structured format in
+//! `vitars_platform::logfmt` - stable columns, no terminal colour codes,
+//! guest output, native stderr and panics filed under their own
+//! categories. Logcat keeps receiving the same tracing events in its
+//! usual plain layout.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::Layer;
+use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::fmt::format::{FormatEvent, Writer};
+use tracing_subscriber::fmt::{FmtContext, MakeWriter};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::util::SubscriberInitExt;
+use vitars_platform::logfmt;
 
 /// Log file name inside the app files dir.
 pub const LOG_FILE_NAME: &str = "vitars.log";
@@ -26,19 +37,20 @@ const MAX_LOG_BYTES: u64 = 512 * 1024;
 /// Bytes kept when the file is trimmed.
 const KEEP_TAIL_BYTES: usize = 256 * 1024;
 
-// Log file and its tracked length.
+// Log file, its tracked length, and guest output not yet line-complete.
 struct LogState {
     file: File,
     len: u64,
+    guest_pending: Vec<u8>,
 }
 
 /// The shared log file, set once by [`install`].
 static LOG_FILE: OnceLock<Arc<Mutex<LogState>>> = OnceLock::new();
 
-/// Append bytes to the run log; a no-op before install or on any write error.
-/// Logging must never break the run, so a contended lock drops the write
-/// instead of blocking.
-pub fn write_bytes(bytes: &[u8]) {
+/// Append already-formatted records to the run log; a no-op before
+/// install or on any write error. Logging must never break the run, so a
+/// contended lock drops the write instead of blocking.
+fn write_records(bytes: &[u8]) {
     if bytes.is_empty() {
         return;
     }
@@ -46,6 +58,56 @@ pub fn write_bytes(bytes: &[u8]) {
         && let Ok(mut state) = file.try_lock()
     {
         append_capped(&mut state, bytes);
+    }
+}
+
+// One guest-output line as a structured record.
+fn guest_record(line: &[u8], partial: bool) -> String {
+    let fields = if partial {
+        vec![("partial".to_string(), "true".to_string())]
+    } else {
+        Vec::new()
+    };
+    logfmt::format_now(
+        tracing::Level::INFO,
+        "guest",
+        "guest-output",
+        &String::from_utf8_lossy(line),
+        &fields,
+    )
+}
+
+/// File guest console output as structured records, one per line. A
+/// partial line is held until its newline arrives or
+/// [`flush_guest_bytes`] is called, so a print split across scheduler
+/// chunks still lands as one record.
+pub fn write_guest_bytes(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    if let Some(file) = LOG_FILE.get()
+        && let Ok(mut state) = file.try_lock()
+    {
+        let lines = drain_lines(&mut state.guest_pending, bytes);
+        let mut records = String::new();
+        for line in &lines {
+            records.push_str(&guest_record(line, false));
+        }
+        append_capped(&mut state, records.as_bytes());
+    }
+}
+
+/// File any partial guest line still held, marked `partial=true`. Called
+/// before the fault summary and a panic record, so the guest's last words
+/// are in the file ahead of the verdict on them.
+pub fn flush_guest_bytes() {
+    if let Some(file) = LOG_FILE.get()
+        && let Ok(mut state) = file.try_lock()
+        && !state.guest_pending.is_empty()
+    {
+        let pending = std::mem::take(&mut state.guest_pending);
+        let record = guest_record(&pending, true);
+        append_capped(&mut state, record.as_bytes());
     }
 }
 
@@ -127,7 +189,11 @@ fn trim_log(path: &Path) {
     let Ok(len) = file.metadata().map(|meta| meta.len()) else {
         return;
     };
-    let mut state = LogState { file, len };
+    let mut state = LogState {
+        file,
+        len,
+        guest_pending: Vec::new(),
+    };
     let _ = rotate_log(&mut state);
 }
 
@@ -151,21 +217,33 @@ fn install_panic_hook() {
             .map(|l| format!(" at {}:{}", l.file(), l.line()))
             .unwrap_or_default();
         let backtrace = std::backtrace::Backtrace::force_capture();
-        let text = format!("\npanic on thread '{name}': {what}{at}\n{backtrace}\n");
-        write_bytes(text.as_bytes());
+        flush_guest_bytes();
+        let text = format!("panic: {what}{at}\n{backtrace}");
+        write_records(
+            logfmt::format_now(
+                tracing::Level::ERROR,
+                "panic",
+                name,
+                text.trim_end(),
+                &[],
+            )
+            .as_bytes(),
+        );
         previous(info);
     }));
 }
 
-/// Install the run log: trim the old file, open it for append, tee the
-/// tracing subscriber to logcat and the file, and hook panics into the file.
-/// Inert after the first call.
-pub fn install(files_dir: &str) {
+/// Install the run log: trim the old file, open it for append, write the
+/// session header, send tracing events to logcat and structured records
+/// to the file, and hook panics into the file. Inert after the first call.
+pub fn install(files_dir: &str, version: &str) {
     if files_dir.is_empty() {
         return;
     }
     static INSTALL: std::sync::Once = std::sync::Once::new();
-    INSTALL.call_once(|| {
+    let version = version.to_string();
+    INSTALL.call_once(move || {
+        logfmt::mark_session_start();
         let path = PathBuf::from(files_dir).join(LOG_FILE_NAME);
         trim_log(&path);
         // Read/write, not append: rotation rewrites the head in place.
@@ -177,10 +255,26 @@ pub fn install(files_dir: &str) {
             .open(&path)
             && let Ok(len) = file.seek(SeekFrom::End(0))
         {
-            let mut state = LogState { file, len };
+            let mut state = LogState {
+                file,
+                len,
+                guest_pending: Vec::new(),
+            };
             if rotate_log(&mut state).is_err() {
                 resync_log(&mut state);
             }
+            let header = logfmt::session_header(
+                logfmt::unix_ms_now(),
+                if version.is_empty() { "unknown" } else { &version },
+                std::process::id(),
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                &[
+                    ("max_level".to_string(), "info".to_string()),
+                    ("cap_bytes".to_string(), MAX_LOG_BYTES.to_string()),
+                ],
+            );
+            append_capped(&mut state, header.as_bytes());
             let _ = LOG_FILE.set(Arc::new(Mutex::new(state)));
         }
         install_panic_hook();
@@ -189,17 +283,15 @@ pub fn install(files_dir: &str) {
     });
 }
 
-/// Longest stderr line held before it is flushed in pieces, so a
-/// writer that never emits a newline cannot grow the buffer without
+/// Longest guest or stderr line held before it is flushed in pieces, so
+/// a writer that never emits a newline cannot grow the buffer without
 /// bound.
-#[cfg(any(target_os = "android", test))]
-const STDERR_LINE_CAP: usize = 8192;
+const LINE_CAP: usize = 8192;
 
 /// Split `chunk` (appended to `pending`) into complete lines without
 /// their terminators. A partial tail stays in `pending`, capped at
-/// [`STDERR_LINE_CAP`] by flushing full pieces as lines of their own.
-#[cfg(any(target_os = "android", test))]
-fn drain_stderr_lines(pending: &mut Vec<u8>, chunk: &[u8]) -> Vec<Vec<u8>> {
+/// [`LINE_CAP`] by flushing full pieces as lines of their own.
+fn drain_lines(pending: &mut Vec<u8>, chunk: &[u8]) -> Vec<Vec<u8>> {
     pending.extend_from_slice(chunk);
     let mut lines = Vec::new();
     while let Some(pos) = pending.iter().position(|b| *b == b'\n') {
@@ -210,14 +302,14 @@ fn drain_stderr_lines(pending: &mut Vec<u8>, chunk: &[u8]) -> Vec<Vec<u8>> {
         }
         lines.push(line);
     }
-    while pending.len() > STDERR_LINE_CAP {
-        lines.push(pending.drain(..STDERR_LINE_CAP).collect());
+    while pending.len() > LINE_CAP {
+        lines.push(pending.drain(..LINE_CAP).collect());
     }
     lines
 }
 
 /// Redirect native stderr into the run log: fd 2 becomes a pipe whose
-/// reader thread prefixes each line with `stderr:`, appends it to the
+/// reader thread files each line under the `stderr` category, appends it to the
 /// log file and forwards it to logcat. Idempotent; any failure leaves
 /// stderr as it was and is reported in the log. C stderr is made
 /// unbuffered so an assert message reaches the pipe before an abort
@@ -296,7 +388,7 @@ fn stderr_reader(mut reader: File) {
         match reader.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                for line in drain_stderr_lines(&mut pending, &chunk[..n]) {
+                for line in drain_lines(&mut pending, &chunk[..n]) {
                     emit_stderr_line(&line);
                 }
             }
@@ -313,77 +405,145 @@ fn emit_stderr_line(line: &[u8]) {
         return;
     }
     let text = String::from_utf8_lossy(line);
-    write_bytes(format!("stderr: {text}\n").as_bytes());
+    write_records(
+        logfmt::format_now(
+            tracing::Level::ERROR,
+            "stderr",
+            &logfmt::current_thread_label(),
+            &text,
+            &[],
+        )
+        .as_bytes(),
+    );
     logcat::write_line(logcat::LOG_ERROR, c"vitars-stderr", &text);
 }
 
-/// Install the fmt subscriber writing to logcat and the run log; inert after
-/// the first call.
+/// Install the subscriber: structured records to the run log file, the
+/// plain layout to logcat, both capped at INFO. Inert after the first
+/// call.
 fn init_subscriber() {
-    let _ = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
-        .with_writer(MakeTeeWriter)
+    let file_layer = tracing_subscriber::fmt::layer()
+        .event_format(FileFormat)
+        .with_ansi(false)
+        .with_writer(MakeFileWriter)
+        .with_filter(LevelFilter::INFO);
+    let logcat_layer = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_writer(MakeLogcatWriter)
+        .with_filter(LevelFilter::INFO);
+    let _ = tracing_subscriber::registry()
+        .with(file_layer)
+        .with(logcat_layer)
         .try_init();
 }
 
-/// Writer that tees one event to logcat and to the run log file. The fmt
-/// layer drops the writer at the end of each event, so the logcat side flushes
-/// on drop like before; the file side writes straight through.
-struct TeeWriter {
-    #[cfg(target_os = "android")]
-    logcat: logcat::LogcatWriter,
-    file: Option<Arc<Mutex<LogState>>>,
+// Structured file records.
+struct FileFormat;
+
+impl<S, N> FormatEvent<S, N> for FileFormat
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+    N: for<'a> tracing_subscriber::fmt::FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        _ctx: &FmtContext<'_, S, N>,
+        mut writer: Writer<'_>,
+        event: &tracing::Event<'_>,
+    ) -> std::fmt::Result {
+        writer.write_str(&logfmt::format_tracing_event(event))
+    }
 }
 
-impl Write for TeeWriter {
+/// Writer buffering one event's record and appending it whole, so
+/// records from concurrent threads never interleave inside a line. The
+/// fmt layer drops the writer at the end of each event, which is where
+/// the record lands.
+#[derive(Default)]
+struct FileWriter {
+    buf: Vec<u8>,
+}
+
+impl Write for FileWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        #[cfg(target_os = "android")]
-        let _ = self.logcat.write(bytes);
-        if let Some(file) = &self.file
-            && let Ok(mut state) = file.try_lock()
-        {
-            append_capped(&mut state, bytes);
-        }
+        self.buf.extend_from_slice(bytes);
         Ok(bytes.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        #[cfg(target_os = "android")]
-        let _ = self.logcat.flush();
+        if !self.buf.is_empty() {
+            write_records(&self.buf);
+            self.buf.clear();
+        }
         Ok(())
     }
 }
 
-impl Drop for TeeWriter {
+impl Drop for FileWriter {
     fn drop(&mut self) {
         let _ = self.flush();
     }
 }
 
-struct MakeTeeWriter;
+struct MakeFileWriter;
 
-impl<'a> MakeWriter<'a> for MakeTeeWriter {
-    type Writer = TeeWriter;
+impl<'a> MakeWriter<'a> for MakeFileWriter {
+    type Writer = FileWriter;
 
-    fn make_writer(&'a self) -> TeeWriter {
-        TeeWriter {
+    fn make_writer(&'a self) -> FileWriter {
+        FileWriter::default()
+    }
+}
+
+/// Logcat side of the subscriber; a no-op off Android, where the host
+/// build only needs the file records.
+struct LogcatWriter {
+    #[cfg(target_os = "android")]
+    inner: logcat::LogcatWriter,
+}
+
+impl Write for LogcatWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        #[cfg(target_os = "android")]
+        let _ = self.inner.write(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        #[cfg(target_os = "android")]
+        let _ = self.inner.flush();
+        Ok(())
+    }
+}
+
+impl Drop for LogcatWriter {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
+struct MakeLogcatWriter;
+
+impl<'a> MakeWriter<'a> for MakeLogcatWriter {
+    type Writer = LogcatWriter;
+
+    fn make_writer(&'a self) -> LogcatWriter {
+        LogcatWriter {
             #[cfg(target_os = "android")]
-            logcat: logcat::LogcatWriter {
+            inner: logcat::LogcatWriter {
                 buf: Vec::new(),
                 prio: logcat::LOG_INFO,
             },
-            file: LOG_FILE.get().cloned(),
         }
     }
 
-    fn make_writer_for(&'a self, _meta: &tracing::Metadata<'_>) -> TeeWriter {
-        TeeWriter {
+    fn make_writer_for(&'a self, _meta: &tracing::Metadata<'_>) -> LogcatWriter {
+        LogcatWriter {
             #[cfg(target_os = "android")]
-            logcat: logcat::LogcatWriter {
+            inner: logcat::LogcatWriter {
                 buf: Vec::new(),
                 prio: logcat::level_prio(_meta.level()),
             },
-            file: LOG_FILE.get().cloned(),
         }
     }
 }
@@ -499,7 +659,11 @@ mod tests {
             .open(path)
             .unwrap();
         let len = file.seek(SeekFrom::End(0)).unwrap();
-        LogState { file, len }
+        LogState {
+            file,
+            len,
+            guest_pending: Vec::new(),
+        }
     }
 
     // Bounded tail at a line boundary.
@@ -526,17 +690,25 @@ mod tests {
     #[test]
     fn stderr_lines_split_across_chunks_and_cap() {
         let mut pending = Vec::new();
-        assert!(drain_stderr_lines(&mut pending, b"partial").is_empty());
+        assert!(drain_lines(&mut pending, b"partial").is_empty());
         assert_eq!(
-            drain_stderr_lines(&mut pending, b" line\r\nnext\nrest"),
+            drain_lines(&mut pending, b" line\r\nnext\nrest"),
             vec![b"partial line".to_vec(), b"next".to_vec()]
         );
         assert_eq!(pending, b"rest");
         // A newline-free flood flushes in capped pieces, never grows.
-        let flood = vec![b'x'; STDERR_LINE_CAP * 2 + 10];
-        let lines = drain_stderr_lines(&mut pending, &flood);
-        assert!(lines.iter().all(|line| line.len() <= STDERR_LINE_CAP));
-        assert!(pending.len() <= STDERR_LINE_CAP);
+        let flood = vec![b'x'; LINE_CAP * 2 + 10];
+        let lines = drain_lines(&mut pending, &flood);
+        assert!(lines.iter().all(|line| line.len() <= LINE_CAP));
+        assert!(pending.len() <= LINE_CAP);
+    }
+
+    #[test]
+    fn guest_lines_are_structured_records() {
+        let record = guest_record(b"hello \x1b[31mworld\x1b[0m", false);
+        assert!(record.contains("INFO  [guest] [guest-output] hello world"), "{record}");
+        assert!(!record.contains('\u{1b}'));
+        assert!(guest_record(b"tail", true).contains("tail partial=true"));
     }
 
     #[test]

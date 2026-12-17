@@ -16,6 +16,8 @@ pub mod heap;
 pub mod fasthash;
 pub mod gpu;
 pub mod knobs;
+/// The structured run-log file format the front ends write.
+pub mod logfmt;
 // The video seam's TYPES are always compiled - the engine holds a `dyn VideoDecode` and
 // must not link a decoder to do it. Only the H.264-backed implementation is behind the
 // feature, which the front-ends enable.
