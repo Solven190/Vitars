@@ -92,15 +92,20 @@ impl PresentTransform {
     }
 
     /// Where the presentation engine places an image clip point
-    /// on the display, in clip space with x right and y down:
-    /// rotations are clockwise as seen, mirrors are horizontal
-    /// first and then rotated, as the flag names state.
+    /// on the display, in clip space with x right and y down.
+    /// `preTransform` names the transform the image content has
+    /// already undergone relative to the display's natural
+    /// orientation, so the engine undoes it: content declared
+    /// rotated 90 degrees clockwise is turned back counter-
+    /// clockwise on its way to the display. Mirrors are
+    /// horizontal first and then rotated, as the flag names
+    /// state, and each mirror combination is its own inverse.
     fn apply_clip(self, [x, y]: [f32; 2]) -> [f32; 2] {
         match self {
             Self::Identity => [x, y],
-            Self::Rotate90 => [-y, x],
+            Self::Rotate90 => [y, -x],
             Self::Rotate180 => [-x, -y],
-            Self::Rotate270 => [y, -x],
+            Self::Rotate270 => [-y, x],
             Self::Mirror => [-x, y],
             Self::MirrorRotate90 => [-y, -x],
             Self::MirrorRotate180 => [x, -y],
@@ -1434,23 +1439,23 @@ fn choose_present_mode(modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
     }
 }
 
-/// The transform presented images are drawn against. Identity
-/// is preferred wherever the surface supports it: the engine
-/// then places the picture as drawn, and no vertex has to be
-/// counter-rotated. Failing that, the surface's current
-/// transform - the one its natural orientation asks for - and
-/// failing that the first supported geometric transform, in
-/// flag order. `None` when only `INHERIT` is offered, which
-/// names no geometry a picture could be drawn against.
+/// The transform presented images are drawn against. The
+/// surface's current transform is preferred: declaring it as
+/// `preTransform` is pre-rotation, the engine then presents
+/// the image as stored and the compositor pays no rotation
+/// pass. Failing that, identity where supported, and failing
+/// that the first supported geometric transform, in flag
+/// order. `None` when only `INHERIT` is offered, which names
+/// no geometry a picture could be drawn against.
 fn choose_transform(caps: &vk::SurfaceCapabilitiesKHR) -> Option<PresentTransform> {
     let supported = caps.supported_transforms;
-    if supported.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) {
-        return Some(PresentTransform::Identity);
-    }
     if let Some(current) = PresentTransform::from_flag(caps.current_transform)
         && supported.contains(current.flag())
     {
         return Some(current);
+    }
+    if supported.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) {
+        return Some(PresentTransform::Identity);
     }
     PresentTransform::ALL
         .into_iter()
@@ -1708,14 +1713,14 @@ mod tests {
     }
 
     #[test]
-    fn identity_transform_is_preferred_and_current_is_the_fallback() {
+    fn current_transform_is_preferred_for_pre_rotation() {
         let mut caps = vk::SurfaceCapabilitiesKHR {
             supported_transforms: vk::SurfaceTransformFlagsKHR::IDENTITY
                 | vk::SurfaceTransformFlagsKHR::ROTATE_90,
             current_transform: vk::SurfaceTransformFlagsKHR::ROTATE_90,
             ..Default::default()
         };
-        assert_eq!(choose_transform(&caps), Some(PresentTransform::Identity));
+        assert_eq!(choose_transform(&caps), Some(PresentTransform::Rotate90));
         caps.supported_transforms = vk::SurfaceTransformFlagsKHR::ROTATE_90
             | vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR;
         assert_eq!(choose_transform(&caps), Some(PresentTransform::Rotate90));
@@ -1733,14 +1738,16 @@ mod tests {
     fn every_transform_inverts_to_an_upright_picture() {
         use PresentTransform::*;
         // The image's top-left corner as the presentation engine
-        // places it, in display clip space (x right, y down),
-        // worked through mirror-then-rotate for the mirror
-        // combinations.
+        // places it, in display clip space (x right, y down).
+        // The engine undoes the declared preTransform, so a
+        // quarter turn places it the opposite way round from
+        // the flag's name; the mirror combinations are worked
+        // through mirror-then-rotate and are their own inverse.
         let corners = [
             (Identity, [-1.0, -1.0]),
-            (Rotate90, [1.0, -1.0]),
+            (Rotate90, [-1.0, 1.0]),
             (Rotate180, [1.0, 1.0]),
-            (Rotate270, [-1.0, 1.0]),
+            (Rotate270, [1.0, -1.0]),
             (Mirror, [1.0, -1.0]),
             (MirrorRotate90, [1.0, 1.0]),
             (MirrorRotate180, [-1.0, 1.0]),

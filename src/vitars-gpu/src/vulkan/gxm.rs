@@ -238,6 +238,19 @@ fn refuse<T>(reason: IneligibleReason) -> PlanResult<T> {
     Err(reason.into())
 }
 
+/// Name one texture refusal's exact shape in the log, once per
+/// distinct detail: the caller's whole-frame line says only
+/// `texture`, which cannot distinguish a volume binding from a
+/// stale overlap, and the next phone log has to be decisive.
+fn note_texture_refusal(detail: String) {
+    use std::sync::Mutex;
+    static LOGGED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let mut logged = LOGGED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if logged.get_or_insert_with(HashSet::new).insert(detail.clone()) {
+        eprintln!("gxm vulkan: texture refusal: {detail}");
+    }
+}
+
 /// The sample count one target rasterises at, or `None` when its
 /// multisample state has no exact spelling here. The guest mode
 /// is the whole decision - 0 = NONE, 1 = 2X, 2 = 4X, exactly,
@@ -859,7 +872,11 @@ struct PlannedTexture {
 /// takes, and the decoded byte count that shape expects.
 struct TextureShape {
     format: vk::Format,
+    /// Image array layers: six for a cube, one otherwise.
     layers: u32,
+    /// Faces the decoded source actually carries: one for a
+    /// flat texture replicated onto a cube sampler's faces.
+    faces: u32,
     cube: bool,
     levels: u32,
     bytes_per_texel: usize,
@@ -867,11 +884,15 @@ struct TextureShape {
 }
 
 /// Judge one bound texture's shape against the sampler that
-/// reads it. A cube sampler takes exactly the six square
-/// faces the guest captured, stacked in the decoded source in
-/// face order, at one level: the sampler's LOD clamp then
-/// pins every sample to that level, as the guest's own chain
-/// is not decoded. A 2D sampler takes one face. The float
+/// reads it. A cube sampler takes the six square faces the
+/// guest captured, stacked in the decoded source in face
+/// order, at one level: the sampler's LOD clamp then pins
+/// every sample to that level, as the guest's own chain is
+/// not decoded. A flat square texture bound to a cube unit -
+/// the dummy a title binds when the effect that unit feeds
+/// is switched off - is replicated into all six faces, as
+/// on the wgpu path, rather than refusing the scene whole.
+/// A 2D sampler takes one face. The float
 /// seams upload in their exact formats at eight bytes a
 /// texel; gamma selects the sRGB spelling for RGBA8 alone,
 /// as on the wgpu path. Anything else - a face count or
@@ -884,7 +905,7 @@ fn texture_shape(
     limits: &vk::PhysicalDeviceLimits,
 ) -> Option<TextureShape> {
     let cube = match (cube_sampler, texture.faces) {
-        (true, 6) => true,
+        (true, 6 | 1) => true,
         (false, 1) => false,
         _ => return None,
     };
@@ -923,7 +944,8 @@ fn texture_shape(
     };
     Some(TextureShape {
         format,
-        layers: texture.faces,
+        layers: if cube { 6 } else { 1 },
+        faces: texture.faces,
         cube,
         levels,
         bytes_per_texel,
@@ -974,6 +996,38 @@ fn texture_guest_bytes(texture: &GxmTexture) -> u64 {
         .max(texture.width as u64 * texture.texel.bytes_per_texel() as u64)
         .saturating_mul(texture.height.max(1) as u64)
         .saturating_mul(texture.faces.max(1) as u64)
+}
+
+/// Plan the 1x1 zero texel an unbound sampler unit binds,
+/// six layers deep for a cube unit, deduplicated by shape
+/// within the scene.
+fn plan_dummy_texture(planned: &mut PlannedScene, cube: bool) -> PlanResult<usize> {
+    if let Some(index) = planned
+        .textures
+        .iter()
+        .position(|texture| texture.cube == cube && texture.width == 1 && texture.source == [0; 4])
+    {
+        return Ok(index);
+    }
+    let layers = if cube { 6 } else { 1 };
+    let mut copies = Vec::with_capacity(layers as usize);
+    for layer in 0..layers {
+        let offset = arena_push(&mut planned.staging, &[0; 4], 4)?;
+        copies.push(PlannedCopy { offset, width: 1, height: 1, level: 0, layer });
+    }
+    let index = planned.textures.len();
+    planned.textures.push(PlannedTexture {
+        width: 1,
+        height: 1,
+        levels: 1,
+        layers,
+        cube,
+        format: vk::Format::R8G8B8A8_UNORM,
+        source: vec![0; 4],
+        copies,
+        depth_sample: None,
+    });
+    Ok(index)
 }
 
 /// One depth conversion planned whole: the guest texel shape,
@@ -4409,6 +4463,10 @@ impl GxmSceneRenderer {
                 || (binding.coords >= 3 && !binding.cube)
                 || !seen_units.insert(binding.unit)
             {
+                note_texture_refusal(format!(
+                    "binding unit {} raw {} coords {} cube {}",
+                    binding.unit, binding.raw, binding.coords, binding.cube
+                ));
                 return refuse(IneligibleReason::Texture);
             }
             sampler_units.push((binding.unit, binding.cube && binding.coords >= 3));
@@ -4563,34 +4621,55 @@ impl GxmSceneRenderer {
         let depth_block_offset = arena_push(&mut planned.arena, &depth_block, uniform_align)?;
         uniforms.push((3, 0, depth_block_offset, depth_block.len() as u64));
 
-        // Textures, in linked sampler order.
+        // Textures, in linked sampler order. A unit the capture
+        // left unbound - its descriptor named unreadable guest
+        // memory - binds the 1x1 zero texel the null-texture
+        // substitute spells, replicated over a cube unit's
+        // faces, instead of refusing the scene whole.
         let mut textures = Vec::with_capacity(sampler_units.len());
         for (i, (unit, cube_sampler)) in sampler_units.iter().enumerate() {
-            let Some(bound) = gxp.textures.iter().find(|t| t.unit == *unit) else {
-                return refuse(IneligibleReason::Texture);
+            let bound = gxp.textures.iter().find(|t| t.unit == *unit);
+            let (texture, key) = match bound {
+                Some(bound) => {
+                    let texture = self.plan_texture(
+                        device,
+                        scene,
+                        &bound.tex,
+                        *cube_sampler,
+                        limits,
+                        planned,
+                        texture_index,
+                    )?;
+                    let key = SamplerKey {
+                        min_linear: bound.tex.min_filter_linear,
+                        mag_linear: bound.tex.mag_filter_linear,
+                        mip_linear: bound.tex.mip_filter != 0,
+                        addr_u: bound.tex.addr_mode_u,
+                        addr_v: bound.tex.addr_mode_v,
+                        lod_min: effective_lod_min(
+                            bound.tex.lod_min,
+                            planned.textures[texture].levels,
+                        ),
+                        max_lod_bits: (planned.textures[texture].levels.saturating_sub(1) as f32)
+                            .to_bits(),
+                    };
+                    (texture, key)
+                }
+                None => {
+                    let texture = plan_dummy_texture(planned, *cube_sampler)?;
+                    let key = SamplerKey {
+                        min_linear: false,
+                        mag_linear: false,
+                        mip_linear: false,
+                        addr_u: 2,
+                        addr_v: 2,
+                        lod_min: 0,
+                        max_lod_bits: 0.0f32.to_bits(),
+                    };
+                    (texture, key)
+                }
             };
-            let texture = self.plan_texture(
-                device,
-                scene,
-                &bound.tex,
-                *cube_sampler,
-                limits,
-                planned,
-                texture_index,
-            )?;
-            let sampler = self.sampler(
-                device,
-                SamplerKey {
-                    min_linear: bound.tex.min_filter_linear,
-                    mag_linear: bound.tex.mag_filter_linear,
-                    mip_linear: bound.tex.mip_filter != 0,
-                    addr_u: bound.tex.addr_mode_u,
-                    addr_v: bound.tex.addr_mode_v,
-                    lod_min: effective_lod_min(bound.tex.lod_min, planned.textures[texture].levels),
-                    max_lod_bits: (planned.textures[texture].levels.saturating_sub(1) as f32)
-                        .to_bits(),
-                },
-            )?;
+            let sampler = self.sampler(device, key)?;
             textures.push((i as u32 * 2, texture, sampler));
         }
 
@@ -4699,6 +4778,10 @@ impl GxmSceneRenderer {
         let target_bytes = (target.stride_px.max(target.width) as u64) * target.height as u64 * 4;
         let depth_bytes = target.width as u64 * target.height as u64 * 4;
         let Some(shape) = texture_shape(texture, cube_sampler, limits) else {
+            note_texture_refusal(format!(
+                "shape {}x{} faces {} cube_sampler {cube_sampler} format {:#x} texel {:?}",
+                texture.width, texture.height, texture.faces, texture.base_format, texture.texel
+            ));
             return refuse(IneligibleReason::Texture);
         };
         if texture.guest_bytes_unwritten
@@ -4706,6 +4789,17 @@ impl GxmSceneRenderer {
             || overlaps(scene.depth_addr, depth_bytes)
             || overlaps(scene.stencil_addr, depth_bytes)
         {
+            note_texture_refusal(format!(
+                "unwritten {} addr {:#x} {}x{} faces {} target {:#x} depth {:#x} stencil {:#x}",
+                texture.guest_bytes_unwritten,
+                texture.data_addr,
+                texture.width,
+                texture.height,
+                texture.faces,
+                target.data_addr,
+                scene.depth_addr,
+                scene.stencil_addr
+            ));
             return refuse(IneligibleReason::Texture);
         }
         if address_mode(texture.addr_mode_u).is_none()
@@ -4717,6 +4811,11 @@ impl GxmSceneRenderer {
             device.format_features(shape.format),
             texture_filter_linear(texture, shape.levels),
         ) {
+            note_texture_refusal(format!(
+                "format {:?} not usable linear {}",
+                shape.format,
+                texture_filter_linear(texture, shape.levels)
+            ));
             return refuse(IneligibleReason::Texture);
         }
         // The format's own image answer: a cube or float shape the
@@ -4734,6 +4833,10 @@ impl GxmSceneRenderer {
             )
             .is_some_and(|properties| texture_format_fits(&properties, texture, &shape));
         if !fits {
+            note_texture_refusal(format!(
+                "format {:?} cannot carry {}x{} layers {} levels {}",
+                shape.format, texture.width, texture.height, shape.layers, shape.levels
+            ));
             return refuse(IneligibleReason::Texture);
         }
         let identity = (
@@ -4745,6 +4848,14 @@ impl GxmSceneRenderer {
             shape.levels,
         );
         if texture.rgba.len() != shape.expected_bytes {
+            note_texture_refusal(format!(
+                "decoded {} bytes, shape expects {} ({}x{} faces {})",
+                texture.rgba.len(),
+                shape.expected_bytes,
+                texture.width,
+                texture.height,
+                texture.faces
+            ));
             return refuse(IneligibleReason::Texture);
         }
         if let Some(index) = texture_index.get(&identity) {
@@ -4783,9 +4894,9 @@ impl GxmSceneRenderer {
                 cursor += bytes;
             }
         } else {
-            let face_bytes = shape.expected_bytes / shape.layers as usize;
+            let face_bytes = shape.expected_bytes / shape.faces as usize;
             for layer in 0..shape.layers {
-                let start = layer as usize * face_bytes;
+                let start = (layer % shape.faces) as usize * face_bytes;
                 let offset = arena_push(
                     &mut planned.staging,
                     &texture.rgba[start..start + face_bytes],
@@ -6479,13 +6590,18 @@ mod tests {
         assert_eq!(shape.format, vk::Format::R8G8B8A8_UNORM);
         assert_eq!((shape.layers, shape.cube, shape.levels), (6, true, 1));
         assert_eq!(shape.expected_bytes, 4 * 4 * 4 * 6);
-        // The same texture on a 2D sampler, a flat texture on a
-        // cube sampler, a non-square cube and another face count
-        // all refuse: the view dimension must match the shader.
+        // The same texture on a 2D sampler, a non-square cube
+        // and another face count all refuse: the view dimension
+        // must match the shader. A flat square texture on a
+        // cube sampler replicates into six faces, as on the
+        // wgpu path: the source carries one face, the image six.
         assert!(texture_shape(&tex, false, &limits).is_none());
         let mut flat = tex.clone();
         flat.faces = 1;
-        assert!(texture_shape(&flat, true, &limits).is_none());
+        flat.rgba = Texels::ready(vec![0; 4 * 4 * 4]);
+        let shape = texture_shape(&flat, true, &limits).expect("flat cube shape");
+        assert_eq!((shape.layers, shape.faces, shape.cube), (6, 1, true));
+        assert_eq!(shape.expected_bytes, 4 * 4 * 4);
         let mut oblong = tex.clone();
         oblong.height = 2;
         assert!(texture_shape(&oblong, true, &limits).is_none());

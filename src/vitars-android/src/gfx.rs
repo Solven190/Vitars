@@ -1609,21 +1609,22 @@ mod tests {
     #[test]
     fn cpu_frame_quad_counter_rotates_for_the_presentation_transform() {
         // A landscape display whose image is stored portrait
-        // under a clockwise quarter turn: the rect is fitted
-        // against the landscape display extent, and the frame's
-        // top-left texel is drawn at the image point the engine
-        // rotates to the display's top left - toward the
-        // image's bottom left, since a clockwise turn carries
-        // bottom left to top left. The uv stays with its texel.
+        // under a declared clockwise quarter turn: the rect is
+        // fitted against the landscape display extent, and the
+        // frame's top-left texel is drawn at the image point
+        // the engine turns back to the display's top left -
+        // toward the image's top right, since the engine undoes
+        // the declared turn counter-clockwise. The uv stays
+        // with its texel.
         let rect = scale_rect(Scaling::Fit, (960, 544), (2400, 1080));
         let left = -1.0 + 2.0 * rect.0 as f32 / 2400.0;
         let right = -1.0 + 2.0 * (rect.0 + rect.2) as f32 / 2400.0;
         let quad = quad_vertices(rect, (2400, 1080), PresentTransform::Rotate90);
         assert_eq!(quad[0].uv, [0.0, 0.0]);
-        assert_eq!(quad[0].position[0], -1.0 + 2.0 * rect.1 as f32 / 1080.0);
-        assert_eq!(quad[0].position[1], -left);
+        assert_eq!(quad[0].position[0], 1.0 - 2.0 * rect.1 as f32 / 1080.0);
+        assert_eq!(quad[0].position[1], left);
         assert_eq!(quad[4].uv, [1.0, 1.0]);
-        assert_eq!(quad[4].position[1], -right);
+        assert_eq!(quad[4].position[1], right);
         // A mirror flips the drawn x of every corner, uv intact.
         let mirrored = quad_vertices(rect, (2400, 1080), PresentTransform::Mirror);
         assert_eq!(mirrored[0].position[0], -left);
