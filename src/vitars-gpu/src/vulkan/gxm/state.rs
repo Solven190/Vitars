@@ -1,0 +1,2141 @@
+//! Scene state the direct Vulkan GXM renderer plans against:
+//! pipeline and sampler cache keys, planned draws and textures,
+//! retained colour and depth-stencil surfaces, and the pure
+//! helpers that judge guest state before any Vulkan object for
+//! a scene exists. The renderer itself lives in the parent
+//! module; everything here is visible to it alone.
+
+use super::*;
+
+/// The sample count one target rasterises at, or `None` when its
+/// multisample state has no exact spelling here. The guest mode
+/// is the whole decision - 0 = NONE, 1 = 2X, 2 = 4X, exactly,
+/// where the wgpu path can only build 4 - and a multisampled
+/// pass is only carried when the colour surface stores the
+/// downscale resolve, because that resolved image is what this
+/// renderer retains, samples and reads back; a surface storing
+/// raw samples would need per-sample writeback. The
+/// no-multisample A/B knob forces one sample on both paths, so
+/// the pictures stay comparable while it is set.
+pub(super) fn target_sample_count(
+    multisample: u32,
+    msaa_downscale: bool,
+    no_multisample: bool,
+) -> Option<u32> {
+    if no_multisample {
+        return Some(1);
+    }
+    match multisample {
+        0 => Some(1),
+        1 if msaa_downscale => Some(2),
+        2 if msaa_downscale => Some(4),
+        _ => None,
+    }
+}
+
+/// One sample count as its Vulkan flag. Only the counts
+/// [`target_sample_count`] names reach here.
+pub(super) fn sample_flags(samples: u32) -> vk::SampleCountFlags {
+    match samples {
+        2 => vk::SampleCountFlags::TYPE_2,
+        4 => vk::SampleCountFlags::TYPE_4,
+        _ => vk::SampleCountFlags::TYPE_1,
+    }
+}
+
+/// Guest compare function (depth bits 24:22, stencil bits 27:25 share
+/// the order) as a Vulkan compare op. The wgpu mapping in
+/// `gxm::pipeline_state` is the same table; this is its Vulkan spelling,
+/// table-tested below so the two cannot drift silently.
+pub(super) fn compare_op(code: u32) -> vk::CompareOp {
+    match code & 0x7 {
+        0 => vk::CompareOp::NEVER,
+        1 => vk::CompareOp::LESS,
+        2 => vk::CompareOp::EQUAL,
+        3 => vk::CompareOp::LESS_OR_EQUAL,
+        4 => vk::CompareOp::GREATER,
+        5 => vk::CompareOp::NOT_EQUAL,
+        6 => vk::CompareOp::GREATER_OR_EQUAL,
+        _ => vk::CompareOp::ALWAYS,
+    }
+}
+
+pub(super) fn stencil_op(code: u32) -> vk::StencilOp {
+    match code & 0x7 {
+        0 => vk::StencilOp::KEEP,
+        1 => vk::StencilOp::ZERO,
+        2 => vk::StencilOp::REPLACE,
+        3 => vk::StencilOp::INCREMENT_AND_CLAMP,
+        4 => vk::StencilOp::DECREMENT_AND_CLAMP,
+        5 => vk::StencilOp::INVERT,
+        6 => vk::StencilOp::INCREMENT_AND_WRAP,
+        _ => vk::StencilOp::DECREMENT_AND_WRAP,
+    }
+}
+
+/// One guest blend factor as a Vulkan blend factor, or `None` where
+/// there is no exact spelling: factor 11 (`DST_ALPHA_SATURATE`) is
+/// approximated on the wgpu path and refused here rather than copied.
+pub(super) fn blend_factor(code: u8) -> Option<vk::BlendFactor> {
+    Some(match code {
+        0 => vk::BlendFactor::ZERO,
+        1 => vk::BlendFactor::ONE,
+        2 => vk::BlendFactor::SRC_COLOR,
+        3 => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
+        4 => vk::BlendFactor::SRC_ALPHA,
+        5 => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+        6 => vk::BlendFactor::DST_COLOR,
+        7 => vk::BlendFactor::ONE_MINUS_DST_COLOR,
+        8 => vk::BlendFactor::DST_ALPHA,
+        9 => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+        10 => vk::BlendFactor::SRC_ALPHA_SATURATE,
+        _ => return None,
+    })
+}
+
+/// One guest blend component. `NONE` replaces the component; `MIN` and
+/// `MAX` take their operands unscaled. An unknown function refuses
+/// rather than defaulting to add.
+pub(super) fn blend_component(
+    func: u8,
+    src: u8,
+    dst: u8,
+) -> Option<(vk::BlendFactor, vk::BlendFactor, vk::BlendOp)> {
+    if func == 0 {
+        return Some((
+            vk::BlendFactor::ONE,
+            vk::BlendFactor::ZERO,
+            vk::BlendOp::ADD,
+        ));
+    }
+    let op = match func {
+        1 => vk::BlendOp::ADD,
+        2 => vk::BlendOp::SUBTRACT,
+        3 => vk::BlendOp::REVERSE_SUBTRACT,
+        4 => vk::BlendOp::MIN,
+        5 => vk::BlendOp::MAX,
+        _ => return None,
+    };
+    let (src, dst) = if matches!(func, 4 | 5) {
+        (1, 1)
+    } else {
+        (src, dst)
+    };
+    Some((blend_factor(src)?, blend_factor(dst)?, op))
+}
+
+/// The guest colour write mask: bit 0 alpha, 1 red, 2 green, 3 blue.
+pub(super) fn colour_write_mask(mask: u8, fragment_enabled: bool) -> vk::ColorComponentFlags {
+    if !fragment_enabled {
+        return vk::ColorComponentFlags::empty();
+    }
+    let mut out = vk::ColorComponentFlags::empty();
+    if mask & 0x1 != 0 {
+        out |= vk::ColorComponentFlags::A;
+    }
+    if mask & 0x2 != 0 {
+        out |= vk::ColorComponentFlags::R;
+    }
+    if mask & 0x4 != 0 {
+        out |= vk::ColorComponentFlags::G;
+    }
+    if mask & 0x8 != 0 {
+        out |= vk::ColorComponentFlags::B;
+    }
+    out
+}
+
+/// The guest cull mode as Vulkan cull flags, against
+/// `FrontFace::CLOCKWISE` (see the pipeline creation for why that
+/// front-face choice keeps this mapping, the stencil faces and the
+/// shader's `front_facing` in the wgpu renderer's measured sense):
+/// guest CW discards the back face, guest CCW the front. An unknown
+/// mode refuses rather than drawing both windings.
+pub(super) fn cull_flags(mode: u32) -> Option<vk::CullModeFlags> {
+    Some(match mode {
+        0 => vk::CullModeFlags::NONE,
+        1 => vk::CullModeFlags::BACK,
+        2 => vk::CullModeFlags::FRONT,
+        _ => return None,
+    })
+}
+
+/// One guest texture address mode as a Vulkan address mode, or `None`
+/// for the border variants: their border colour is not modelled, and
+/// clamping to the edge (the wgpu approximation) is not exact.
+pub(super) fn address_mode(mode: u32) -> Option<vk::SamplerAddressMode> {
+    Some(match mode {
+        0 => vk::SamplerAddressMode::REPEAT,
+        1 => vk::SamplerAddressMode::MIRRORED_REPEAT,
+        2 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        3 => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
+        _ => return None,
+    })
+}
+
+/// Whether raw stencil words are the guest default (always, keep), so
+/// they need no stencil attachment to be reproduced.
+pub(super) fn stencil_is_default(words: &[u32; 14], two_sided: bool) -> bool {
+    let face = |o: usize| {
+        (words[o] >> 25) & 0x7 == 7 && words[o + 1..o + 4].iter().all(|op| op & 0x7 == 0)
+    };
+    face(0) && (!two_sided || face(7))
+}
+
+pub(super) fn stencil_face(words: &[u32; 14], offset: usize) -> vk::StencilOpState {
+    vk::StencilOpState::default()
+        .fail_op(stencil_op(words[offset + 1]))
+        .pass_op(stencil_op(words[offset + 3]))
+        .depth_fail_op(stencil_op(words[offset + 2]))
+        .compare_op(compare_op(words[offset] >> 25))
+        .compare_mask(words[offset + 4] & 0xff)
+        .write_mask(words[offset + 5] & 0xff)
+        .reference(words[offset + 6] & 0xff)
+}
+
+/// The depth format a GXM scene attachment takes: stencil-capable
+/// first, unlike the presentation quad, because guest stencil state
+/// must have somewhere to land.
+pub(super) fn choose_gxm_depth_format(offered: &[(vk::Format, vk::FormatFeatureFlags)]) -> Option<vk::Format> {
+    const PREFERRED: [vk::Format; 4] = [
+        vk::Format::D32_SFLOAT_S8_UINT,
+        vk::Format::D24_UNORM_S8_UINT,
+        vk::Format::D32_SFLOAT,
+        vk::Format::D16_UNORM,
+    ];
+    PREFERRED.into_iter().find(|format| {
+        offered.iter().any(|(candidate, features)| {
+            candidate == format
+                && features.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
+        })
+    })
+}
+
+pub(super) fn depth_aspect(format: vk::Format) -> vk::ImageAspectFlags {
+    if matches!(
+        format,
+        vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT
+    ) {
+        vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+    } else {
+        vk::ImageAspectFlags::DEPTH
+    }
+}
+
+pub(super) fn has_stencil(format: vk::Format) -> bool {
+    depth_aspect(format).contains(vk::ImageAspectFlags::STENCIL)
+}
+
+/// Whole-surface depth-stencil copy regions: one per aspect,
+/// because a copy region names a single aspect even when the
+/// format carries both.
+pub(super) fn depth_copy_regions(format: vk::Format, width: u32, height: u32) -> Vec<vk::ImageCopy> {
+    let mut aspects = vec![vk::ImageAspectFlags::DEPTH];
+    if has_stencil(format) {
+        aspects.push(vk::ImageAspectFlags::STENCIL);
+    }
+    aspects
+        .into_iter()
+        .map(|aspect| {
+            let layers = vk::ImageSubresourceLayers {
+                aspect_mask: aspect,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            vk::ImageCopy::default()
+                .src_subresource(layers)
+                .dst_subresource(layers)
+                .extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })
+        })
+        .collect()
+}
+
+/// Diagnostic knobs that would change the picture the wgpu path draws
+/// for this scene. The direct path is measured against that picture,
+/// so while one is set the scene stays there instead of silently
+/// ignoring the knob.
+pub(super) fn diagnostic_knob_set() -> bool {
+    let flag = vitars_platform::knobs::flag;
+    let var = vitars_platform::knobs::var;
+    var("VITARS_GXP_LIVE").is_ok_and(|v| v.trim() == "0")
+        || var("VITARS_GXP_ONLY").is_ok_and(|v| !v.trim().is_empty())
+        || flag("VITARS_GXP_SOLID")
+        || flag("VITARS_GXP_NODEPTH")
+        || flag("VITARS_GXP_NOBLEND")
+        || flag("VITARS_GXP_FORCE")
+        || flag("VITARS_GXP_ALLOW_FIXED_FUNCTION")
+        || flag("VITARS_GXP_STRICT")
+        || var("VITARS_GXP_KEYCOLOR").is_ok_and(|v| !v.trim().is_empty())
+        || var("VITARS_GXP_KEYS").is_ok_and(|v| !v.trim().is_empty())
+        || var("VITARS_GXP_EXCLUDE").is_ok_and(|v| !v.trim().is_empty())
+        || var("VITARS_GXP_RETURN").is_ok_and(|v| !v.trim().is_empty())
+        || var("VITARS_GXP_RETURN_KEYS").is_ok_and(|v| !v.trim().is_empty())
+        || var("VITARS_GXP_WGSL_OVERRIDE_DIR").is_ok()
+        || var("VITARS_GXP_WGSL_OVERRIDE_TEXT").is_ok()
+        || var("VITARS_GXP_ZFIX").is_ok_and(|v| !matches!(v.trim(), "" | "viewport"))
+        || var("VITARS_GXP_YFLIP").is_ok_and(|v| v.trim() != "0")
+        || var("VITARS_GXP_CULL").is_ok_and(|v| v.trim() == "0")
+        || var("VITARS_GXM_COLOR_MASK_ORDER").is_ok_and(|v| v.trim() == "0")
+        || var("VITARS_GXP_NO_STENCIL").is_ok_and(|v| v.trim() == "1")
+        || var("VITARS_GXP_SA").is_ok_and(|v| !v.trim().is_empty())
+        || var("VITARS_GXP_FMEM").is_ok_and(|v| !v.trim().is_empty())
+        || var("VITARS_GXP_TEXCOORD_NUDGE").is_ok_and(|v| !v.trim().is_empty())
+        || var("VITARS_GXP_DEST").is_ok_and(|v| v.trim() == "0")
+        || var("VITARS_GXP_DEST_BLEND").is_ok_and(|v| v.trim() == "0")
+        || var("VITARS_GXP_DUAL_SOURCE").is_ok_and(|v| v.trim() == "0")
+        || var("VITARS_GXP_ELIDE_NOOP").is_ok_and(|v| v.trim() == "0")
+        || var("VITARS_GXP_NATIVE_F16").is_ok_and(|v| v.trim() == "0")
+        || var("VITARS_GXP_F16_RTE").is_ok_and(|v| v.trim() == "0")
+        || var("VITARS_GXM_RTT_CLEAR_EVERY_FRAME").is_ok_and(|v| v.trim() == "1")
+        || var("VITARS_GXP_UNCLIPPED_DEPTH").is_ok_and(|v| v == "1")
+        || var("VITARS_GXP_DEPTH24").is_ok_and(|v| v == "1")
+}
+
+/// Identity of one shader pair plus the fixed-function state the
+/// published pair key folds in, for memoising that key. The entry keeps
+/// both blob `Arc`s, which is what makes the pointers safe to identify
+/// them by.
+#[derive(PartialEq, Eq, Hash)]
+pub(super) struct PairIdentity {
+    pub(super) vptr: usize,
+    pub(super) vlen: usize,
+    pub(super) fptr: usize,
+    pub(super) flen: usize,
+    pub(super) pptr: usize,
+    pub(super) plen: usize,
+    pub(super) blend: [u8; 7],
+    pub(super) depth_write: bool,
+    pub(super) depth_func: u32,
+    pub(super) depth_bias: (i32, i32),
+    pub(super) fragment_program_enabled: bool,
+    pub(super) dual_source: bool,
+}
+
+/// The published pair key: FNV-1a over both containers, the patched
+/// container, the blend equation and the depth state. The same value
+/// the wgpu path names pairs by in every diagnostic.
+pub(super) fn pair_key_value(gxp: &GxpRecompile) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let depth = [
+        gxp.depth_write as u8,
+        (gxp.depth_func >> 22) as u8 & 0x7,
+        gxp.fragment_program_enabled as u8,
+        draw_dual_source(gxp) as u8,
+    ];
+    for b in gxp
+        .vprog
+        .iter()
+        .chain(gxp.fprog.iter())
+        .chain(gxp.fprog_patched_vprog.iter())
+        .chain(gxp.blend_state.iter())
+        .chain(depth.iter())
+    {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// The per-pass clip-`w` sign verdict and depth fit, measured the same
+/// way the wgpu path measures them: interpreting each pair's vertex
+/// program over its own mesh, voting over the pass's perspective draws,
+/// settling per target address and extent once evidence exists. The
+/// measurement itself is shared (`measure_clip`); only the verdict
+/// state lives here, beside the pipelines it feeds.
+pub(super) struct ClipVerdict {
+    pub(super) mode: NegW,
+    pub(super) by_key: HashMap<u64, Option<ClipStats>>,
+    pub(super) retry: HashMap<u64, u32>,
+    pub(super) by_target: HashMap<(u32, u32, u32), (bool, (f32, f32))>,
+    pub(super) pair_keys: HashMap<PairIdentity, (u64, Arc<[u8]>, Arc<[u8]>, Arc<[u8]>)>,
+}
+
+impl ClipVerdict {
+    pub(super) fn new() -> Self {
+        Self {
+            mode: match vitars_platform::knobs::var("VITARS_GXP_NEGW")
+                .ok()
+                .as_deref()
+            {
+                Some("0") | Some("off") => NegW::Off,
+                Some("negate") => NegW::Negate,
+                Some("force") => NegW::Force,
+                _ => NegW::Auto,
+            },
+            by_key: HashMap::new(),
+            retry: HashMap::new(),
+            by_target: HashMap::new(),
+            pair_keys: HashMap::new(),
+        }
+    }
+
+    pub(super) fn pair_key(&mut self, gxp: &GxpRecompile) -> u64 {
+        let id = PairIdentity {
+            vptr: gxp.vprog.as_ptr() as usize,
+            vlen: gxp.vprog.len(),
+            fptr: gxp.fprog.as_ptr() as usize,
+            flen: gxp.fprog.len(),
+            pptr: gxp.fprog_patched_vprog.as_ptr() as usize,
+            plen: gxp.fprog_patched_vprog.len(),
+            blend: gxp.blend_state,
+            depth_write: gxp.depth_write,
+            depth_func: gxp.depth_func,
+            depth_bias: gxp.depth_bias,
+            fragment_program_enabled: gxp.fragment_program_enabled,
+            dual_source: draw_dual_source(gxp),
+        };
+        if let Some((key, _, _, _)) = self.pair_keys.get(&id) {
+            return *key;
+        }
+        if self.pair_keys.len() >= 4096 {
+            self.pair_keys.clear();
+        }
+        let key = pair_key_value(gxp);
+        self.pair_keys.insert(
+            id,
+            (
+                key,
+                gxp.vprog.clone(),
+                gxp.fprog.clone(),
+                gxp.fprog_patched_vprog.clone(),
+            ),
+        );
+        key
+    }
+
+    /// Whether one pair takes the pass correction: a measured pair
+    /// with a projection, or one entirely behind the eye, does; an
+    /// unmeasured pair follows the pass.
+    pub(super) fn pair_takes(&self, key: u64) -> bool {
+        match self.by_key.get(&key) {
+            Some(Some(stats)) => stats.depth_fit.is_some() || stats.in_front == 0,
+            _ => true,
+        }
+    }
+
+    /// Decide this pass's verdict and depth fit.
+    pub(super) fn decide(&mut self, scene: &RenderScene) -> (bool, (f32, f32)) {
+        match self.mode {
+            NegW::Off => return (false, DEPTH_FIT_RECIP_W),
+            NegW::Force => return (true, DEPTH_FIT_RECIP_W),
+            NegW::Auto | NegW::Negate => {}
+        }
+        let target = scene
+            .target
+            .as_ref()
+            .map(|t| (t.data_addr, t.width, t.height))
+            .unwrap_or((0, 0, 0));
+        if let Some(&decided) = self.by_target.get(&target) {
+            return decided;
+        }
+        let (mut in_front, mut behind) = (0usize, 0usize);
+        let (mut in_front_p, mut behind_p) = (0usize, 0usize);
+        let (mut fit, mut best_spread) = (None, 0.0f32);
+        for draw in &scene.draws {
+            let Some(gxp) = draw.gxp.as_ref() else {
+                continue;
+            };
+            if gxp.viewport_enable == SCE_GXM_VIEWPORT_DISABLED {
+                continue;
+            }
+            let key = self.pair_key(gxp);
+            let stats = match self.by_key.get(&key) {
+                Some(stats) => stats.clone(),
+                None => {
+                    if self.retry.len() >= 4096 {
+                        self.retry.clear();
+                    }
+                    let seen = self.retry.entry(key).or_insert(0);
+                    *seen = seen.saturating_add(1);
+                    if !seen.is_power_of_two() && !crate::gpu_state::gxp_clip_retry_every_frame() {
+                        continue;
+                    }
+                    let stats = measure_clip(gxp, key);
+                    let empty = stats
+                        .as_ref()
+                        .is_some_and(|s| s.in_front == 0 && s.behind == 0);
+                    if !empty {
+                        if self.by_key.len() >= 4096 {
+                            self.by_key.clear();
+                        }
+                        self.by_key.insert(key, stats.clone());
+                    }
+                    stats
+                }
+            };
+            let Some(stats) = stats else { continue };
+            in_front += stats.in_front;
+            behind += stats.behind;
+            if let Some(f) = stats.depth_fit {
+                in_front_p += stats.in_front;
+                behind_p += stats.behind;
+                if stats.w_spread > best_spread {
+                    best_spread = stats.w_spread;
+                    fit = Some(f);
+                }
+            }
+        }
+        let whole_pass = behind > 0 && in_front == 0;
+        let perspective = behind_p > 0 && in_front_p == 0;
+        let correct = if in_front_p + behind_p > 0 {
+            perspective
+        } else {
+            whole_pass
+        };
+        let decided = (correct, fit.unwrap_or(DEPTH_FIT_RECIP_W));
+        if in_front + behind > 0 {
+            if self.by_target.len() >= 1024 {
+                self.by_target.clear();
+            }
+            self.by_target.insert(target, decided);
+        }
+        decided
+    }
+}
+
+/// Everything baked into one Vulkan pipeline, compared exactly on a
+/// cache lookup: program contents, the link options this slice varies,
+/// the vertex layout it repacks to, the sampler units it declares, the
+/// SA extents and the guest fixed-function state.
+#[derive(PartialEq)]
+pub(super) struct PipelineKey {
+    pub(super) vprog: Arc<[u8]>,
+    pub(super) fprog: Arc<[u8]>,
+    pub(super) patched: Arc<[u8]>,
+    pub(super) colour_masked_off: bool,
+    /// `(location, base lane, guest format, guest components, surplus
+    /// fill bits)` per linked attribute, in location order.
+    pub(super) vertex_layout: Vec<(u32, u32, u8, u8, [u32; 4])>,
+    pub(super) sampler_units: Vec<u8>,
+    pub(super) vsa_lanes: u32,
+    pub(super) fsa_lanes: u32,
+    pub(super) blend_state: [u8; 7],
+    pub(super) fragment_program_enabled: bool,
+    pub(super) depth_write: bool,
+    pub(super) depth_func: u32,
+    pub(super) depth_bias: (i32, i32),
+    pub(super) cull_mode: u32,
+    pub(super) stencil: [u32; 14],
+    pub(super) two_sided: bool,
+    pub(super) depth_format: vk::Format,
+    /// The attachments' sample count: the pipeline's multisample
+    /// state and its render pass must agree on it exactly.
+    pub(super) samples: u32,
+}
+
+pub(super) struct CachedPipeline {
+    pub(super) key: PipelineKey,
+    pub(super) layouts: [vk::DescriptorSetLayout; 4],
+    pub(super) module: vk::ShaderModule,
+    pub(super) layout: vk::PipelineLayout,
+    pub(super) pipeline: vk::Pipeline,
+}
+
+impl CachedPipeline {
+    pub(super) fn destroy(&self, device: &ash::Device) {
+        // SAFETY: the owner idled the device first, and every handle
+        // here was created on it by `create_pipeline`.
+        unsafe {
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.layout, None);
+            device.destroy_shader_module(self.module, None);
+            for layout in self.layouts {
+                device.destroy_descriptor_set_layout(layout, None);
+            }
+        }
+    }
+}
+
+/// One cached composition-seed pipeline, by sample count and
+/// depth format: a fullscreen texel load that writes the
+/// retained colour into every sample of a multisampled pass
+/// before the guest draws compose onto it. The resolve then
+/// hands uncovered texels back exactly as retained, which a
+/// clear or a load of undefined samples could not.
+pub(super) struct CachedSeed {
+    pub(super) samples: u32,
+    pub(super) depth_format: vk::Format,
+    pub(super) set_layout: vk::DescriptorSetLayout,
+    pub(super) module: vk::ShaderModule,
+    pub(super) layout: vk::PipelineLayout,
+    pub(super) pipeline: vk::Pipeline,
+}
+
+impl CachedSeed {
+    pub(super) fn destroy(&self, device: &ash::Device) {
+        // SAFETY: the owner idled the device first, and every handle
+        // here was created on it by `seed_pipeline`.
+        unsafe {
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.layout, None);
+            device.destroy_shader_module(self.module, None);
+            device.destroy_descriptor_set_layout(self.set_layout, None);
+        }
+    }
+}
+
+/// One sampler state, exactly as created.
+#[derive(PartialEq, Eq, Hash, Clone, Copy)]
+pub(super) struct SamplerKey {
+    pub(super) min_linear: bool,
+    pub(super) mag_linear: bool,
+    pub(super) mip_linear: bool,
+    pub(super) addr_u: u32,
+    pub(super) addr_v: u32,
+    pub(super) lod_min: u32,
+    pub(super) max_lod_bits: u32,
+}
+
+/// One staging-to-image copy of a planned texture: one mip
+/// level of one array layer, at its staging offset.
+#[derive(Clone, Copy)]
+pub(super) struct PlannedCopy {
+    pub(super) offset: u64,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) level: u32,
+    pub(super) layer: u32,
+}
+
+/// One texture image a scene uploads or converts, deduplicated
+/// within the scene.
+pub(super) struct PlannedTexture {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) levels: u32,
+    /// Array layers: six for a cube map, one otherwise.
+    pub(super) layers: u32,
+    pub(super) cube: bool,
+    pub(super) format: vk::Format,
+    /// Level-0 decoded bytes, kept so a dedupe hit is verified against
+    /// the actual pixels rather than trusting the texture key alone.
+    /// Empty for a depth conversion, whose dedupe names its spec
+    /// and source image instead.
+    pub(super) source: Vec<u8>,
+    pub(super) copies: Vec<PlannedCopy>,
+    /// The retained depth-stencil surface this image is converted
+    /// from before the pass, when the binding samples one.
+    pub(super) depth_sample: Option<DepthSamplePlan>,
+}
+
+/// The upload shape of one bound texture: the Vulkan format
+/// its texel seam spells, the layers and levels its image
+/// takes, and the decoded byte count that shape expects.
+pub(super) struct TextureShape {
+    pub(super) format: vk::Format,
+    /// Image array layers: six for a cube, one otherwise.
+    pub(super) layers: u32,
+    /// Faces the decoded source actually carries: one for a
+    /// flat texture replicated onto a cube sampler's faces.
+    pub(super) faces: u32,
+    pub(super) cube: bool,
+    pub(super) levels: u32,
+    pub(super) bytes_per_texel: usize,
+    pub(super) expected_bytes: usize,
+}
+
+/// Judge one bound texture's shape against the sampler that
+/// reads it. A cube sampler takes the six square faces the
+/// guest captured, stacked in the decoded source in face
+/// order, at one level: the sampler's LOD clamp then pins
+/// every sample to that level, as the guest's own chain is
+/// not decoded. A flat square texture bound to a cube unit -
+/// the dummy a title binds when the effect that unit feeds
+/// is switched off - is replicated into all six faces, as
+/// on the wgpu path, rather than refusing the scene whole.
+/// A 2D sampler takes one face. The float
+/// seams upload in their exact formats at eight bytes a
+/// texel; gamma selects the sRGB spelling for RGBA8 alone,
+/// as on the wgpu path. Anything else - a face count or
+/// extent the sampler cannot name, an extent past the
+/// device's image limits - is `None`, and the scene refuses
+/// whole rather than binding a view of the wrong dimension.
+pub(super) fn texture_shape(
+    texture: &GxmTexture,
+    cube_sampler: bool,
+    limits: &vk::PhysicalDeviceLimits,
+) -> Option<TextureShape> {
+    let cube = match (cube_sampler, texture.faces) {
+        (true, 6 | 1) => true,
+        (false, 1) => false,
+        _ => return None,
+    };
+    if texture.width == 0 || texture.height == 0 {
+        return None;
+    }
+    if cube {
+        if texture.width != texture.height
+            || texture.width > limits.max_image_dimension_cube
+            || limits.max_image_array_layers < 6
+        {
+            return None;
+        }
+    } else if texture.width > limits.max_image_dimension2_d
+        || texture.height > limits.max_image_dimension2_d
+    {
+        return None;
+    }
+    let format = match texture.texel {
+        TexelSeam::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+        TexelSeam::Rg32Float => vk::Format::R32G32_SFLOAT,
+        TexelSeam::Rgba8 if texture.gamma => vk::Format::R8G8B8A8_SRGB,
+        TexelSeam::Rgba8 => vk::Format::R8G8B8A8_UNORM,
+    };
+    let bytes_per_texel = texture.texel.bytes_per_texel();
+    let expected_bytes = (texture.width as usize)
+        .checked_mul(texture.height as usize)?
+        .checked_mul(bytes_per_texel)?
+        .checked_mul(texture.faces as usize)?;
+    let levels = if cube {
+        1
+    } else if mips_for_texture(texture) {
+        32 - texture.width.max(texture.height).max(1).leading_zeros()
+    } else {
+        1
+    };
+    Some(TextureShape {
+        format,
+        layers: if cube { 6 } else { 1 },
+        faces: texture.faces,
+        cube,
+        levels,
+        bytes_per_texel,
+        expected_bytes,
+    })
+}
+
+/// Whether sampling `texture` at `levels` can filter linearly:
+/// magnification and minification always can, mip filtering
+/// only across a chain the sampler may actually reach.
+pub(super) fn texture_filter_linear(texture: &GxmTexture, levels: u32) -> bool {
+    texture.min_filter_linear
+        || texture.mag_filter_linear
+        || (texture.mip_filter != 0 && levels > 1)
+}
+
+/// Whether a format's optimal-tiling features carry an
+/// uploaded sampled image, filtering linearly when asked.
+pub(super) fn texture_format_usable(features: vk::FormatFeatureFlags, linear: bool) -> bool {
+    let mut required =
+        vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_DST;
+    if linear {
+        required |= vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+    }
+    features.contains(required)
+}
+
+/// Whether a format's image properties carry one texture
+/// shape's extent, layers and levels.
+pub(super) fn texture_format_fits(
+    properties: &vk::ImageFormatProperties,
+    texture: &GxmTexture,
+    shape: &TextureShape,
+) -> bool {
+    texture.width <= properties.max_extent.width
+        && texture.height <= properties.max_extent.height
+        && shape.layers <= properties.max_array_layers
+        && shape.levels <= properties.max_mip_levels
+}
+
+/// The guest byte range a texture's faces occupy, saturating:
+/// the row pitch or the decoded row, whichever is wider,
+/// over every face. Judged for overlap against surfaces the
+/// GPU wrote, where understating the range would sample
+/// stale guest bytes.
+pub(super) fn texture_guest_bytes(texture: &GxmTexture) -> u64 {
+    (texture.row_bytes as u64)
+        .max(texture.width as u64 * texture.texel.bytes_per_texel() as u64)
+        .saturating_mul(texture.height.max(1) as u64)
+        .saturating_mul(texture.faces.max(1) as u64)
+}
+
+/// Plan the 1x1 zero texel an unbound sampler unit binds,
+/// six layers deep for a cube unit, deduplicated by shape
+/// within the scene.
+pub(super) fn plan_dummy_texture(planned: &mut PlannedScene, cube: bool) -> PlanResult<usize> {
+    if let Some(index) = planned
+        .textures
+        .iter()
+        .position(|texture| texture.cube == cube && texture.width == 1 && texture.source == [0; 4])
+    {
+        return Ok(index);
+    }
+    let layers = if cube { 6 } else { 1 };
+    let mut copies = Vec::with_capacity(layers as usize);
+    for layer in 0..layers {
+        let offset = arena_push(&mut planned.staging, &[0; 4], 4)?;
+        copies.push(PlannedCopy { offset, width: 1, height: 1, level: 0, layer });
+    }
+    let index = planned.textures.len();
+    planned.textures.push(PlannedTexture {
+        width: 1,
+        height: 1,
+        levels: 1,
+        layers,
+        cube,
+        format: vk::Format::R8G8B8A8_UNORM,
+        source: vec![0; 4],
+        copies,
+        depth_sample: None,
+    });
+    Ok(index)
+}
+
+/// One depth conversion planned whole: the guest texel shape,
+/// the retained surface it reads (resting in transfer-source
+/// layout, as a load source does) and the cached conversion
+/// pipeline that writes it.
+pub(super) struct DepthSamplePlan {
+    pub(super) spec: DepthSampleSpec,
+    pub(super) source: vk::Image,
+    pub(super) source_format: vk::Format,
+    pub(super) convert: usize,
+}
+
+/// One cached depth-conversion pipeline, by spec and output
+/// format: its descriptor layout, module, layout, pipeline
+/// and the single-attachment render pass it draws through.
+pub(super) struct CachedDepthConvert {
+    pub(super) spec: DepthSampleSpec,
+    pub(super) format: vk::Format,
+    pub(super) set_layout: vk::DescriptorSetLayout,
+    pub(super) module: vk::ShaderModule,
+    pub(super) layout: vk::PipelineLayout,
+    pub(super) pipeline: vk::Pipeline,
+    pub(super) render_pass: vk::RenderPass,
+}
+
+impl CachedDepthConvert {
+    pub(super) fn destroy(&self, device: &ash::Device) {
+        // SAFETY: the owner idled the device first, and every
+        // handle here was created on it by `depth_convert`.
+        unsafe {
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.layout, None);
+            device.destroy_shader_module(self.module, None);
+            device.destroy_descriptor_set_layout(self.set_layout, None);
+            device.destroy_render_pass(self.render_pass, None);
+        }
+    }
+}
+
+/// One draw, planned whole before any Vulkan object for the scene
+/// exists: pipeline, arena offsets, descriptor contents, viewport,
+/// scissor and stencil references.
+pub(super) struct PlannedDraw {
+    pub(super) pipeline: usize,
+    pub(super) vertex_offset: u64,
+    pub(super) index_offset: u64,
+    pub(super) index_count: u32,
+    pub(super) index_type: vk::IndexType,
+    /// `(set, binding, arena offset, range)` uniform bindings.
+    pub(super) uniforms: Vec<(u32, u32, u64, u64)>,
+    /// `(binding in set 2, texture index, sampler)` sampled images;
+    /// the sampler binding follows each image binding.
+    pub(super) textures: Vec<(u32, usize, vk::Sampler)>,
+    pub(super) viewport: vk::Viewport,
+    pub(super) scissor: vk::Rect2D,
+    pub(super) stencil_refs: (u32, u32),
+    /// Arena offset of this draw's depth block, patched with the clip
+    /// verdict once every draw has planned (see `plan_scene`).
+    pub(super) depth_block_offset: u64,
+    pub(super) pair_key: u64,
+    pub(super) viewport_enabled: bool,
+}
+
+/// What a scene's colour target starts from: a clear, or the exact
+/// image an earlier pass in the same chain left in that target,
+/// seeded back in so the scene composes onto it. Depth and stencil
+/// have their own start: a clear, or the retained surface a
+/// FORCE_LOAD scene names (see `DepthIntent`).
+pub(super) enum ColourStart {
+    Clear([f32; 4]),
+    Load(Vec<u8>),
+}
+
+impl ColourStart {
+    pub(super) fn loads(&self) -> bool {
+        matches!(self, Self::Load(_))
+    }
+}
+
+/// Colour images kept across frames, keyed by the target's whole
+/// identity - address, extent, pitch, format, gamma and multisample
+/// state - because any of those changing at the address is a
+/// reinterpretation, not the same surface. The tiler loads the
+/// colour surface at `sceGxmBeginScene`, so a target a title
+/// accumulates into - a loading card behind a spinner quad, an
+/// ambient atlas painted a slot per frame - keeps what earlier
+/// frames put there; clearing its first pass every frame is the
+/// one loss nothing later can recover. This mirrors the wgpu
+/// chain's kept display and render-target images, cleared only
+/// when the image is new. The readback of each drawn pass is the
+/// retained image, so no extra GPU copy is kept.
+///
+/// Records commit only when a whole chain drew: a refused frame is
+/// drawn by the software chain instead, another writer of these
+/// surfaces, so its named targets are invalidated rather than left
+/// holding a pre-software or intermediate image. Bounded by a
+/// byte cap (past it the store clears wholesale, at chain end,
+/// never under a live frame) and by age, matching the wgpu
+/// reclaim, so an address recycled long after its last draw does
+/// not resurrect.
+pub(super) struct RetainedTargets {
+    pub(super) images: HashMap<RetainedKey, RetainedImage>,
+    pub(super) bytes: usize,
+    pub(super) frame: u64,
+}
+
+/// One retained surface's identity: address, extent, pitch, format
+/// and gamma. The sample state is not part of it: what is kept is
+/// the resolved image either way, so a title whose multisampled
+/// world pass and single-sample overlay pass share an address
+/// composes onto the same surface across the change, as on the
+/// wgpu chain.
+pub(super) type RetainedKey = (u32, u32, u32, u32, u32, bool);
+
+pub(super) struct RetainedImage {
+    pub(super) rgba: Vec<u8>,
+    pub(super) touched: u64,
+}
+
+pub(super) fn retained_key(target: &RttTarget) -> RetainedKey {
+    (
+        target.data_addr,
+        target.width,
+        target.height,
+        target.stride_px,
+        target.format,
+        target.gamma,
+    )
+}
+
+/// Retained colour cap: three 960x544 frames are about 6 MiB, so
+/// this holds display buffers plus accumulation atlases without
+/// letting a title that renders into ever-new addresses grow the
+/// store without bound.
+pub(super) const RETAINED_CAP: usize = 64 << 20;
+
+/// Frames an untouched retained image survives, as on the wgpu
+/// chain's reclaim.
+pub(super) const RETAINED_TTL_FRAMES: u64 = 1800;
+
+impl RetainedTargets {
+    pub(super) fn new() -> Self {
+        Self { images: HashMap::new(), bytes: 0, frame: 0 }
+    }
+
+    /// A new frame chain: age the store and drop images nothing
+    /// has touched past the reclaim horizon.
+    pub(super) fn begin_frame(&mut self) {
+        self.frame += 1;
+        let frame = self.frame;
+        let count = self.images.len();
+        self.images
+            .retain(|_, image| frame - image.touched <= RETAINED_TTL_FRAMES);
+        if self.images.len() != count {
+            self.bytes = self.images.values().map(|image| image.rgba.len()).sum();
+        }
+    }
+
+    /// A first pass into `key` starts from the retained image when
+    /// one is held under that exact identity, and from `clear`
+    /// when the image is new or the clear-every-frame A/B knob
+    /// asks for the old behaviour.
+    pub(super) fn start(
+        &mut self,
+        key: RetainedKey,
+        clear: [f32; 4],
+        clear_every_frame: bool,
+    ) -> ColourStart {
+        match self.images.get_mut(&key) {
+            Some(image) if !clear_every_frame => {
+                image.touched = self.frame;
+                ColourStart::Load(image.rgba.clone())
+            }
+            _ => ColourStart::Clear(clear),
+        }
+    }
+
+    /// The retained image at an exact address and extent, for a
+    /// sample naming it, with the pitch its descriptor must match.
+    pub(super) fn sample(&mut self, addr: u32, width: u32, height: u32) -> Option<(u32, Vec<u8>)> {
+        let key = *self
+            .images
+            .keys()
+            .find(|key| key.0 == addr && key.1 == width && key.2 == height)?;
+        let image = self.images.get_mut(&key)?;
+        image.touched = self.frame;
+        Some((key.3, image.rgba.clone()))
+    }
+
+    /// Keep a drawn pass's readback as its target's image for the
+    /// next frame, invalidating any other retained surface whose
+    /// guest range overlaps it: that image is no longer what the
+    /// address holds. An image larger than the whole cap is not
+    /// kept, and still invalidates what it overwrote.
+    pub(super) fn record(&mut self, key: RetainedKey, rgba: &[u8]) {
+        let range = surface_bytes(key.3, key.1, key.2);
+        self.images.retain(|other, image| {
+            let keep = *other == key
+                || !ranges_overlap(key.0, range, other.0, surface_bytes(other.3, other.1, other.2));
+            if !keep {
+                self.bytes -= image.rgba.len();
+            }
+            keep
+        });
+        if rgba.len() > RETAINED_CAP {
+            if let Some(old) = self.images.remove(&key) {
+                self.bytes -= old.rgba.len();
+            }
+            return;
+        }
+        let replaced = self.images.get(&key).map_or(0, |image| image.rgba.len());
+        if self.bytes - replaced + rgba.len() > RETAINED_CAP {
+            self.images.clear();
+            self.bytes = 0;
+        } else {
+            self.bytes -= replaced;
+        }
+        self.bytes += rgba.len();
+        self.images.insert(
+            key,
+            RetainedImage { rgba: rgba.to_vec(), touched: self.frame },
+        );
+    }
+
+    /// Drop every retained surface overlapping a named target: a
+    /// frame this renderer refused was drawn by another writer, so
+    /// nothing retained under its targets is still the surface.
+    pub(super) fn invalidate(&mut self, target: &RttTarget) {
+        let range = surface_bytes(target.stride_px, target.width, target.height);
+        self.invalidate_range(target.data_addr, range);
+    }
+
+    /// Drop every retained surface overlapping a guest range: a
+    /// refused frame's depth surface is another writer of that
+    /// memory too.
+    pub(super) fn invalidate_range(&mut self, addr: u32, range: u64) {
+        self.images.retain(|key, image| {
+            let keep = !ranges_overlap(addr, range, key.0, surface_bytes(key.3, key.1, key.2));
+            if !keep {
+                self.bytes -= image.rgba.len();
+            }
+            keep
+        });
+    }
+}
+
+/// One retained depth-stencil surface's identity: guest depth
+/// address, extent and the Vulkan depth format it was stored in.
+/// A load at another extent or format is another surface, not a
+/// reinterpretation of this one.
+pub(super) type DepthKey = (u32, u32, u32, i32);
+
+pub(super) fn depth_key(addr: u32, width: u32, height: u32, format: vk::Format) -> DepthKey {
+    (addr, width, height, format.as_raw())
+}
+
+/// Estimated retained size of one depth-stencil surface, at the
+/// widest format this renderer chooses: the cap accounting only,
+/// never a guest layout claim.
+pub(super) fn depth_bytes(width: u32, height: u32) -> usize {
+    (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(8)
+}
+
+/// Retained depth-stencil cap, as for colour: a display-sized
+/// surface is about 4 MiB at the estimate above, so this holds a
+/// deferred frame's hand-offs without growing without bound.
+pub(super) const DEPTH_RETAINED_CAP: usize = 64 << 20;
+
+/// What one scene asks of depth retention: the surface a
+/// FORCE_LOAD scene starts from, and the surface a FORCE_STORE
+/// scene leaves behind. This mirrors the wgpu chain's hand-off
+/// exactly, gates included: a scene with no draws produces no
+/// pass there, so neither bit acts, while a scene whose draws
+/// all skip still begins and ends its pass and loads and stores
+/// as named; both bits are no-ops when the scene names no depth
+/// surface (`depth_addr` zero, whatever a split load address
+/// says), the load reads the split load surface when one is
+/// named and the scene's own otherwise, and the store always
+/// names the scene's own. A load with nothing retained under
+/// its key starts cleared, as there; nothing is read from or
+/// written to guest memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DepthIntent {
+    pub(super) load: Option<DepthKey>,
+    pub(super) store: Option<DepthKey>,
+}
+
+pub(super) fn depth_intent(
+    scene: &RenderScene,
+    width: u32,
+    height: u32,
+    format: vk::Format,
+    zls_on: bool,
+) -> DepthIntent {
+    if !zls_on || scene.depth_addr == 0 || scene.draws.is_empty() {
+        return DepthIntent {
+            load: None,
+            store: None,
+        };
+    }
+    let load = (scene.zls_control & 0x2 != 0).then(|| {
+        let from = if scene.depth_load_addr != 0 {
+            scene.depth_load_addr
+        } else {
+            scene.depth_addr
+        };
+        depth_key(from, width, height, format)
+    });
+    let store =
+        (scene.zls_control & 0x4 != 0).then(|| depth_key(scene.depth_addr, width, height, format));
+    DepthIntent { load, store }
+}
+
+/// Depth-stencil surfaces kept as GPU images, keyed by
+/// [`DepthKey`]: the wgpu chain's saved depth, held here as
+/// images in transfer-source layout, ready for a load copy.
+/// Generic over the payload so the bookkeeping - staging,
+/// commit, cap, age, invalidation - is testable without a
+/// device; the renderer instantiates it with `DepthImage` and
+/// destroys through the callback every removal goes through.
+///
+/// Three stores serve one chain: staged stores land in a
+/// pending store a later load pass in the same chain already
+/// reads, and only a chain that drew whole commits them here;
+/// a surface a later pass samples but the guest never stored
+/// lands in a sampled store that lives for the chain alone,
+/// so sampling it never makes it loadable across frames. A
+/// refused chain discards both and invalidates the named
+/// surfaces, because the software chain drew that frame instead.
+/// Bounded like the colour store: past the cap the store clears
+/// wholesale at commit, never under a live chain, and untouched
+/// surfaces age out on the same horizon.
+pub(super) struct DepthStore<T> {
+    pub(super) entries: HashMap<DepthKey, DepthEntry<T>>,
+    pub(super) bytes: usize,
+    pub(super) frame: u64,
+    /// Staging order, so a commit drains in pass order: cap
+    /// eviction and cross-surface invalidation then replay the
+    /// chain's writes in the order the guest made them.
+    pub(super) next_seq: u64,
+}
+
+pub(super) struct DepthEntry<T> {
+    pub(super) payload: T,
+    /// The separate stencil plane's guest address, 0 when the
+    /// surface has none: invalidation and stencil sampling name
+    /// the surface by it, the key names only the depth plane.
+    pub(super) stencil_addr: u32,
+    pub(super) bytes: usize,
+    pub(super) touched: u64,
+    pub(super) seq: u64,
+}
+
+/// A retained surface's guest byte extent, for overlap: the depth
+/// plane at four bytes a texel.
+pub(super) fn depth_guest_bytes(key: DepthKey) -> u64 {
+    (key.1 as u64)
+        .saturating_mul(key.2 as u64)
+        .saturating_mul(4)
+}
+
+/// A retained surface's stencil plane extent: one byte a texel.
+pub(super) fn stencil_guest_bytes(key: DepthKey) -> u64 {
+    (key.1 as u64).saturating_mul(key.2 as u64)
+}
+
+/// Whether either plane of the surface `key` and `stencil_addr`
+/// name overlaps a guest range.
+pub(super) fn surface_overlaps(key: DepthKey, stencil_addr: u32, addr: u32, range: u64) -> bool {
+    ranges_overlap(addr, range, key.0, depth_guest_bytes(key))
+        || ranges_overlap(addr, range, stencil_addr, stencil_guest_bytes(key))
+}
+
+impl<T> DepthStore<T> {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+            frame: 0,
+            next_seq: 0,
+        }
+    }
+
+    /// A new frame chain: age the store and drop surfaces
+    /// nothing has touched past the reclaim horizon.
+    pub(super) fn begin_frame(&mut self, destroy: &mut dyn FnMut(T)) {
+        self.frame += 1;
+        let frame = self.frame;
+        let expired: Vec<DepthKey> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| frame - entry.touched > RETAINED_TTL_FRAMES)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in expired {
+            if let Some(entry) = self.entries.remove(&key) {
+                self.bytes -= entry.bytes;
+                destroy(entry.payload);
+            }
+        }
+    }
+
+    pub(super) fn peek(&self, key: &DepthKey) -> Option<&T> {
+        self.entries.get(key).map(|entry| &entry.payload)
+    }
+
+    /// Mark a surface used this frame, so a hand-off a title
+    /// makes every frame never ages out under it.
+    pub(super) fn touch(&mut self, key: &DepthKey) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.touched = self.frame;
+        }
+    }
+
+    /// Stage a store inside a chain: replace the same surface
+    /// and invalidate overlapping ones, but enforce no cap - a
+    /// later pass in the chain may still load what was staged,
+    /// and the cap is a commit-time bound.
+    pub(super) fn stage(
+        &mut self,
+        key: DepthKey,
+        stencil_addr: u32,
+        payload: T,
+        bytes: usize,
+        destroy: &mut dyn FnMut(T),
+    ) {
+        self.invalidate_overlapping(key, stencil_addr, destroy);
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes -= old.bytes;
+            destroy(old.payload);
+        }
+        self.bytes += bytes;
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.entries.insert(
+            key,
+            DepthEntry {
+                payload,
+                stencil_addr,
+                bytes,
+                touched: self.frame,
+                seq,
+            },
+        );
+    }
+
+    /// Commit one staged surface: as `stage`, plus the cap. A
+    /// surface larger than the whole cap is not kept, and still
+    /// invalidates what it overwrote; past the cap the store
+    /// clears wholesale rather than evicting under a live chain.
+    pub(super) fn record(
+        &mut self,
+        key: DepthKey,
+        stencil_addr: u32,
+        payload: T,
+        bytes: usize,
+        destroy: &mut dyn FnMut(T),
+    ) {
+        self.invalidate_overlapping(key, stencil_addr, destroy);
+        if bytes > DEPTH_RETAINED_CAP {
+            if let Some(old) = self.entries.remove(&key) {
+                self.bytes -= old.bytes;
+                destroy(old.payload);
+            }
+            destroy(payload);
+            return;
+        }
+        let replaced = self.entries.get(&key).map_or(0, |entry| entry.bytes);
+        if self.bytes - replaced + bytes > DEPTH_RETAINED_CAP {
+            self.discard(destroy);
+        } else if let Some(old) = self.entries.remove(&key) {
+            self.bytes -= old.bytes;
+            destroy(old.payload);
+        }
+        self.bytes += bytes;
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.entries.insert(
+            key,
+            DepthEntry {
+                payload,
+                stencil_addr,
+                bytes,
+                touched: self.frame,
+                seq,
+            },
+        );
+    }
+
+    /// Drop every surface overlapping a guest range: a refused
+    /// frame's named colour and depth surfaces were written by
+    /// another writer.
+    pub(super) fn invalidate_range(&mut self, addr: u32, range: u64, destroy: &mut dyn FnMut(T)) {
+        self.invalidate_range_except(addr, range, None, destroy);
+    }
+
+    /// As `invalidate_range`, sparing one key: the surface the
+    /// same pass just staged, whose store is the later write
+    /// when a pass's colour and depth surfaces overlap.
+    pub(super) fn invalidate_range_except(
+        &mut self,
+        addr: u32,
+        range: u64,
+        except: Option<DepthKey>,
+        destroy: &mut dyn FnMut(T),
+    ) {
+        let dropped: Vec<DepthKey> = self
+            .entries
+            .iter()
+            .filter(|(key, entry)| {
+                Some(**key) != except && surface_overlaps(**key, entry.stencil_addr, addr, range)
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for key in dropped {
+            if let Some(entry) = self.entries.remove(&key) {
+                self.bytes -= entry.bytes;
+                destroy(entry.payload);
+            }
+        }
+    }
+
+    /// Drop the surfaces a new store at `key` overwrites: any
+    /// other retained surface whose guest range it overlaps is
+    /// no longer what that address holds.
+    pub(super) fn invalidate_overlapping(
+        &mut self,
+        key: DepthKey,
+        stencil_addr: u32,
+        destroy: &mut dyn FnMut(T),
+    ) {
+        let dropped: Vec<DepthKey> = self
+            .entries
+            .iter()
+            .filter(|(other, entry)| {
+                **other != key
+                    && (surface_overlaps(
+                        **other,
+                        entry.stencil_addr,
+                        key.0,
+                        depth_guest_bytes(key),
+                    ) || surface_overlaps(
+                        **other,
+                        entry.stencil_addr,
+                        stencil_addr,
+                        stencil_guest_bytes(key),
+                    ))
+            })
+            .map(|(other, _)| *other)
+            .collect();
+        for other in dropped {
+            if let Some(entry) = self.entries.remove(&other) {
+                self.bytes -= entry.bytes;
+                destroy(entry.payload);
+            }
+        }
+    }
+
+    /// Empty the store, destroying every payload: a discarded
+    /// pending store, or the wholesale clear past the cap.
+    pub(super) fn discard(&mut self, destroy: &mut dyn FnMut(T)) {
+        self.bytes = 0;
+        for (_, entry) in self.entries.drain() {
+            destroy(entry.payload);
+        }
+    }
+
+    /// Take every staged surface out for commit in staging
+    /// order, so the commit replays the chain's stores in pass
+    /// order rather than hash order.
+    pub(super) fn drain(&mut self) -> Vec<(DepthKey, DepthEntry<T>)> {
+        self.bytes = 0;
+        let mut staged: Vec<(DepthKey, DepthEntry<T>)> = self.entries.drain().collect();
+        staged.sort_by_key(|(_, entry)| entry.seq);
+        staged
+    }
+}
+
+/// The surface a FORCE_LOAD starts from: a store staged
+/// earlier in the chain is the newest at its key, and the
+/// committed store answers otherwise.
+pub(super) fn depth_load<'a, T>(
+    pending: &'a DepthStore<T>,
+    committed: &'a DepthStore<T>,
+    key: &DepthKey,
+) -> Option<&'a T> {
+    pending.peek(key).or_else(|| committed.peek(key))
+}
+
+/// Stage one pass's depth store, retiring every older surface
+/// its guest range overwrites. Overlapping pending surfaces go
+/// with the stage itself; overlapping committed surfaces go
+/// now too, except the same key, which the staged store
+/// shadows until commit replaces it - leaving any other
+/// committed surface would let a later load in the chain fall
+/// back to a shadow the store already overwrote. Retained
+/// colour overlapping the depth surface is likewise no longer
+/// what that memory holds. A chain that later refuses
+/// invalidates its named depth surface whole, so retiring
+/// these at stage time loses nothing a refusal would keep.
+pub(super) fn stage_depth<T>(
+    pending: &mut DepthStore<T>,
+    committed: &mut DepthStore<T>,
+    sampled: &mut DepthStore<T>,
+    retained: &mut RetainedTargets,
+    key: DepthKey,
+    stencil_addr: u32,
+    payload: T,
+    bytes: usize,
+    destroy: &mut dyn FnMut(T),
+) {
+    pending.stage(key, stencil_addr, payload, bytes, destroy);
+    committed.invalidate_overlapping(key, stencil_addr, destroy);
+    // The stored surface is the newest at its planes: an older
+    // surface kept only for a sample there no longer answers.
+    sampled.invalidate_range(key.0, depth_guest_bytes(key), destroy);
+    sampled.invalidate_range(stencil_addr, stencil_guest_bytes(key), destroy);
+    retained.invalidate_range(key.0, depth_guest_bytes(key));
+    retained.invalidate_range(stencil_addr, stencil_guest_bytes(key));
+}
+
+/// Retire the surfaces a drawn colour target overwrites:
+/// pending depth stores from earlier passes, committed depth
+/// and retained colour alike, so a later load or sample starts
+/// cleared rather than resurrecting what the colour pass
+/// replaced - a single scene's colour is not recorded, so
+/// without this its target's older retained image would stand
+/// stale behind it. The same pass's own staged depth store is
+/// spared: within one pass the depth store is the later
+/// write, matching the commit order that records colour
+/// before committing depth. A chain that later refuses
+/// invalidates its named colour target whole, so retiring
+/// these at draw time loses nothing either; a chain that drew
+/// records the new image at commit.
+pub(super) fn colour_written<T>(
+    pending: &mut DepthStore<T>,
+    committed: &mut DepthStore<T>,
+    sampled: &mut DepthStore<T>,
+    retained: &mut RetainedTargets,
+    addr: u32,
+    range: u64,
+    keep_pending: Option<DepthKey>,
+    keep_sampled: Option<DepthKey>,
+    destroy: &mut dyn FnMut(T),
+) {
+    pending.invalidate_range_except(addr, range, keep_pending, destroy);
+    committed.invalidate_range(addr, range, destroy);
+    sampled.invalidate_range_except(addr, range, keep_sampled, destroy);
+    retained.invalidate_range(addr, range);
+}
+
+/// Record one drawn pass's colour at chain commit, retiring
+/// committed depth its target overwrites. Pending depth is
+/// untouched: a store staged after this colour pass is the
+/// later write and commits behind the record, retiring the
+/// colour in turn; a store staged before it was already
+/// retired when the colour pass drew.
+pub(super) fn record_colour<T>(
+    retained: &mut RetainedTargets,
+    committed: &mut DepthStore<T>,
+    key: RetainedKey,
+    rgba: &[u8],
+    destroy: &mut dyn FnMut(T),
+) {
+    retained.record(key, rgba);
+    committed.invalidate_range(
+        key.0,
+        surface_bytes(key.3, key.1, key.2),
+        destroy,
+    );
+}
+
+/// Commit a drawn chain's staged depth stores in pass order,
+/// retiring retained colour each depth surface overwrites -
+/// including colour recorded at this same commit from a pass
+/// the store followed. A store too large for the cap still
+/// wrote its guest surface, so its colour goes whether or not
+/// the depth itself is kept.
+pub(super) fn commit_depth<T>(
+    pending: &mut DepthStore<T>,
+    committed: &mut DepthStore<T>,
+    retained: &mut RetainedTargets,
+    destroy: &mut dyn FnMut(T),
+) {
+    for (key, entry) in pending.drain() {
+        retained.invalidate_range(key.0, depth_guest_bytes(key));
+        retained.invalidate_range(entry.stencil_addr, stencil_guest_bytes(key));
+        committed.record(key, entry.stencil_addr, entry.payload, entry.bytes, destroy);
+    }
+}
+
+/// The guest range a scene's depth store writes, when it
+/// stores at all: the same gates `depth_intent` spells, at the
+/// colour target's extent, which is the depth attachment's.
+pub(super) fn depth_store_range(scene: &RenderScene, zls_on: bool) -> Option<(u32, u64)> {
+    if !zls_on || scene.depth_addr == 0 || scene.draws.is_empty() || scene.zls_control & 0x4 == 0 {
+        return None;
+    }
+    let target = scene.target.as_ref()?;
+    Some((
+        scene.depth_addr,
+        (target.width as u64)
+            .saturating_mul(target.height as u64)
+            .saturating_mul(4),
+    ))
+}
+
+/// One scene's depth writeback, planned whole: the guest
+/// planes it names and the stride their rows land at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DepthWritebackPlan {
+    pub(super) depth_addr: u32,
+    pub(super) stencil_addr: u32,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) stride_samples: u32,
+    pub(super) write_depth: bool,
+    pub(super) write_stencil: bool,
+    /// The guest depth sample form, by `zlsControl` format.
+    pub(super) guest_format: u32,
+}
+
+/// Whether a scene's stored depth-stencil is read back for
+/// guest memory, and in what plane form. Every published
+/// format qualifies in its own sample form - `DF32`/`DF32M`
+/// f32 depth, `S8` stencil alone, the `_S8` pair beside a
+/// separate stencil plane, packed `S8D24`, `D16` - and only
+/// linear, at a stride covering the pass,
+/// within the caller's texel cap: a full-size surface is
+/// consumed on the GPU and reading it back every frame would
+/// stall for bytes no CPU reader walks, exactly the colour
+/// writeback's rule. The `zlsControl` fields are the ones
+/// `sceGxmDepthStencilSurfaceInit` packs: format at
+/// `0x07EEE000`, type at `0x00011000` (0 is linear), stride
+/// in samples at bits 10:3 as `stride / 32 - 1`.
+pub(super) fn depth_writeback_plan(
+    scene: &RenderScene,
+    zls_on: bool,
+    cap_texels: u32,
+) -> Option<DepthWritebackPlan> {
+    if cap_texels == 0 || depth_store_range(scene, zls_on).is_none() {
+        return None;
+    }
+    let target = scene.target.as_ref()?;
+    let (width, height) = (target.width, target.height);
+    if width == 0
+        || height == 0
+        || (width as u64).saturating_mul(height as u64) > cap_texels as u64
+        || scene.zls_control & 0x0001_1000 != 0
+    {
+        return None;
+    }
+    let stride_samples = (((scene.zls_control >> 3) & 0xff) + 1) * 32;
+    if stride_samples < width {
+        return None;
+    }
+    let guest_format = scene.zls_control & 0x07EE_E000;
+    let (write_depth, write_stencil) = match guest_format {
+        // DF32, DF32M, D16: depth alone.
+        0x0004_4000 | 0x000C_C000 | 0x0244_4000 => (true, false),
+        // DF32_S8, DF32M_S8: depth beside a stencil plane.
+        0x0006_6000 | 0x000E_E000 => (true, scene.stencil_addr != 0),
+        // S8D24: stencil packed over depth in one word.
+        0x0126_6000 => (true, true),
+        // S8: stencil alone, in its own plane.
+        0x0002_2000 if scene.stencil_addr != 0 => (false, true),
+        _ => return None,
+    };
+    Some(DepthWritebackPlan {
+        depth_addr: scene.depth_addr,
+        stencil_addr: scene.stencil_addr,
+        width,
+        height,
+        stride_samples,
+        write_depth,
+        write_stencil,
+        guest_format,
+    })
+}
+
+/// The guest ranges one scene's depth store writes, depth
+/// plane then stencil plane, each at its own stride and
+/// sample width: a strided row lands far past the tight
+/// extent, and an unknown format is taken at the widest
+/// sample so an overlap is never missed. A packed surface
+/// writes no separate stencil plane; a stencil-only surface
+/// no depth plane.
+pub(super) fn depth_store_ranges(scene: &RenderScene, zls_on: bool) -> Option<[(u32, u64); 2]> {
+    depth_store_range(scene, zls_on)?;
+    let target = scene.target.as_ref()?;
+    let stride = (((scene.zls_control >> 3) & 0xff) + 1) * 32;
+    let rows = |sample: u64| {
+        (stride as u64)
+            .saturating_mul(sample)
+            .saturating_mul(target.height as u64)
+    };
+    let (depth_sample, stencil) = match scene.zls_control & 0x07EE_E000 {
+        0x0002_2000 => (0, true),
+        0x0126_6000 => (4, false),
+        0x0244_4000 => (2, false),
+        0x0004_4000 | 0x000C_C000 => (4, false),
+        _ => (4, true),
+    };
+    Some([
+        (scene.depth_addr, rows(depth_sample)),
+        (
+            if stencil { scene.stencil_addr } else { 0 },
+            if stencil { rows(1) } else { 0 },
+        ),
+    ])
+}
+
+/// Whether a later pass writes over either plane of a planned
+/// depth writeback - colour or a depth store, either plane
+/// against either - so the store is no longer the surface's
+/// final contents and its bytes must not be written back over
+/// the later write.
+pub(super) fn depth_writeback_superseded(
+    later_scenes: &[RenderScene],
+    zls_on: bool,
+    plan: &DepthWritebackPlan,
+) -> bool {
+    let depth_sample = if plan.guest_format == 0x0244_4000 { 2 } else { 4 };
+    let planes = [
+        (
+            if plan.write_depth { plan.depth_addr } else { 0 },
+            (plan.stride_samples as u64)
+                .saturating_mul(depth_sample)
+                .saturating_mul(plan.height as u64),
+        ),
+        (
+            if plan.write_stencil && plan.guest_format != 0x0126_6000 {
+                plan.stencil_addr
+            } else {
+                0
+            },
+            (plan.stride_samples as u64).saturating_mul(plan.height as u64),
+        ),
+    ];
+    later_scenes.iter().any(|later| {
+        let colour = later.target.as_ref().is_some_and(|target| {
+            !later.draws.is_empty()
+                && planes.iter().any(|&(addr, range)| {
+                    ranges_overlap(
+                        target.data_addr,
+                        surface_bytes(target.stride_px, target.width, target.height),
+                        addr,
+                        range,
+                    )
+                })
+        });
+        let depth = depth_store_ranges(later, zls_on).is_some_and(|ranges| {
+            ranges.iter().any(|&(addr, range)| {
+                planes
+                    .iter()
+                    .any(|&(plane, span)| ranges_overlap(addr, range, plane, span))
+            })
+        });
+        colour || depth
+    })
+}
+
+/// The guest depth plane from the aspect copies: tight rows
+/// in the surface's sample form. A float aspect copies its
+/// texels whole for the f32 forms; the unorm aspects widen
+/// to window depth first, then the guest form quantises it -
+/// packed over the stencil byte for `S8D24`, to a u16 for
+/// `D16`. `None` when a copy is not whole for its format, so
+/// a short readback writes nothing.
+pub(super) fn encode_guest_depth(
+    guest_format: u32,
+    format: vk::Format,
+    copied_depth: &[u8],
+    copied_stencil: &[u8],
+    texels: usize,
+) -> Option<Vec<u8>> {
+    // Window depth per texel, from whichever aspect copy the
+    // device format produced.
+    let mut window = Vec::with_capacity(texels);
+    match format {
+        vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D32_SFLOAT => {
+            if copied_depth.len() != texels.checked_mul(4)? {
+                return None;
+            }
+            for word in copied_depth.chunks_exact(4) {
+                window.push(f32::from_le_bytes(word.try_into().ok()?));
+            }
+        }
+        vk::Format::D24_UNORM_S8_UINT => {
+            if copied_depth.len() != texels.checked_mul(4)? {
+                return None;
+            }
+            for word in copied_depth.chunks_exact(4) {
+                let depth = u32::from_le_bytes(word.try_into().ok()?) & 0x00ff_ffff;
+                window.push(depth as f32 / 16_777_215.0);
+            }
+        }
+        vk::Format::D16_UNORM => {
+            if copied_depth.len() != texels.checked_mul(2)? {
+                return None;
+            }
+            for word in copied_depth.chunks_exact(2) {
+                let depth = u16::from_le_bytes(word.try_into().ok()?);
+                window.push(depth as f32 / 65_535.0);
+            }
+        }
+        _ => return None,
+    }
+    let mut out = Vec::new();
+    match guest_format {
+        // DF32/DF32M and their _S8 pair: f32 window depth. A
+        // stored depth is never negative, so the DF32M mask
+        // bit in the sign position reads clear, as the sample
+        // conversion already spells it.
+        0x0004_4000 | 0x000C_C000 | 0x0006_6000 | 0x000E_E000 => {
+            out.reserve(texels.checked_mul(4)?);
+            for depth in window {
+                out.extend_from_slice(&depth.to_le_bytes());
+            }
+        }
+        // S8D24: the stencil byte over a 24-bit depth.
+        0x0126_6000 => {
+            if copied_stencil.len() != texels {
+                return None;
+            }
+            out.reserve(texels.checked_mul(4)?);
+            for (depth, stencil) in window.iter().zip(copied_stencil) {
+                let depth24 = (depth.clamp(0.0, 1.0) * 16_777_215.0).round() as u32;
+                out.extend_from_slice(&(((*stencil as u32) << 24) | depth24).to_le_bytes());
+            }
+        }
+        // D16: a 16-bit integer depth.
+        0x0244_4000 => {
+            out.reserve(texels.checked_mul(2)?);
+            for depth in window {
+                let depth16 = (depth.clamp(0.0, 1.0) * 65_535.0).round() as u16;
+                out.extend_from_slice(&depth16.to_le_bytes());
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Bytes one depth-aspect copy texel occupies in a buffer.
+pub(super) fn depth_copy_texel_bytes(format: vk::Format) -> Option<u64> {
+    match format {
+        vk::Format::D32_SFLOAT_S8_UINT
+        | vk::Format::D24_UNORM_S8_UINT
+        | vk::Format::D32_SFLOAT => Some(4),
+        vk::Format::D16_UNORM => Some(2),
+        _ => None,
+    }
+}
+
+/// Mark the chain targets a depth store overwrites as no
+/// longer live colour: a later pass composing onto or sampling
+/// one must not load the image the depth write replaced. The
+/// readbacks themselves stay in the chain outcome - they are
+/// what those passes drew - only their standing as the
+/// surface's current image ends.
+pub(super) fn mark_superseded(ranges: &[(u32, u64)], live: &mut [bool], addr: u32, range: u64) {
+    for ((target_addr, target_range), live) in ranges.iter().zip(live.iter_mut()) {
+        if ranges_overlap(addr, range, *target_addr, *target_range) {
+            *live = false;
+        }
+    }
+}
+
+/// Which plane of a retained depth-stencil surface a texture
+/// binding names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum DepthPlane {
+    Depth,
+    Stencil,
+}
+
+/// A guest texture descriptor that names a depth or stencil
+/// plane exactly: the base format and swizzle selector the
+/// conversion must reproduce. The formats are the ones a depth
+/// surface is sampled through, as the CPU decode spells them:
+/// `F32`/`F32M` (0x12/0x13, one float lane routed by SWIZZLE1)
+/// and `X8U24` (0x15, a stencil byte over a 24-bit depth,
+/// routed by SWIZZLE2) for the depth plane, and `U8` (0x00,
+/// SWIZZLE1) for a separate stencil plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct DepthSampleSpec {
+    pub(super) plane: DepthPlane,
+    pub(super) base_format: u32,
+    pub(super) selector: u32,
+}
+
+impl DepthSampleSpec {
+    /// Whether the conversion reads the stencil aspect.
+    pub(super) fn needs_stencil(self) -> bool {
+        self.plane == DepthPlane::Stencil || self.base_format == 0x15
+    }
+
+    /// Whether the conversion reads the depth aspect.
+    pub(super) fn needs_depth(self) -> bool {
+        self.plane == DepthPlane::Depth
+    }
+}
+
+/// The depth-sample spec a texture descriptor declares, or
+/// `None` when it is not the exact shape of a plane sample:
+/// one face, one level (a depth surface has no mip chain to
+/// read), guest bytes nothing wrote (the witness that the
+/// surface lives on the GPU, as for a rendered target), no
+/// gamma decode, no compressed or planar payload, and the
+/// tight row pitch of the plane it names. A descriptor that
+/// fails any of these is an ordinary texture or a
+/// reinterpretation, never a plane sample.
+pub(super) fn depth_sample_spec(texture: &GxmTexture) -> Option<DepthSampleSpec> {
+    if texture.faces != 1
+        || texture.levels > 1
+        || !texture.guest_bytes_unwritten
+        || texture.gamma
+        || texture.texel != TexelSeam::Rgba8
+        || texture.width == 0
+        || texture.height == 0
+        || texture.compressed.is_some()
+        || texture.raw.is_some()
+        || texture.planar_yuv.is_some()
+    {
+        return None;
+    }
+    let selector = (texture.swizzle >> 12) & 0x7;
+    let (plane, row_bytes) = match texture.base_format {
+        0x12 | 0x13 => (DepthPlane::Depth, texture.width.checked_mul(4)?),
+        // X8U24 names its two lanes SD or DS; no other selector
+        // is established for it.
+        0x15 if selector <= 1 => (DepthPlane::Depth, texture.width.checked_mul(4)?),
+        0x00 => (DepthPlane::Stencil, texture.width),
+        _ => return None,
+    };
+    if texture.row_bytes != row_bytes {
+        return None;
+    }
+    Some(DepthSampleSpec {
+        plane,
+        base_format: texture.base_format,
+        selector,
+    })
+}
+
+/// The spec under which `texture` samples `earlier`'s depth or
+/// stencil plane exactly: the plane's own address, the
+/// extent the earlier pass rasterised at, and a descriptor
+/// `depth_sample_spec` accepts for that plane. The earlier
+/// colour target's own address is never a plane sample, even
+/// when a surface puts both there: which image the binding
+/// means is ambiguous, so the chain refuses it whole.
+pub(super) fn exact_depth_sample(texture: &GxmTexture, earlier: &RenderScene) -> Option<DepthSampleSpec> {
+    let spec = depth_sample_spec(texture)?;
+    let target = earlier.target.as_ref()?;
+    if earlier.depth_addr == 0
+        || texture.width != target.width
+        || texture.height != target.height
+        || texture.data_addr == target.data_addr
+    {
+        return None;
+    }
+    let plane_addr = match spec.plane {
+        DepthPlane::Depth => earlier.depth_addr,
+        DepthPlane::Stencil => earlier.stencil_addr,
+    };
+    (texture.data_addr == plane_addr && plane_addr != 0).then_some(spec)
+}
+
+/// Which store a sampled surface was found in, newest first:
+/// a surface retained for sampling this chain, a store staged
+/// this chain, then the committed surface an earlier frame
+/// stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DepthSampleSource {
+    Sampled,
+    Pending,
+    Committed,
+}
+
+/// The retained surface a plane sample names, by plane
+/// address and exact extent, in newest-first store order.
+pub(super) fn depth_sample_lookup<'a, T>(
+    sampled: &'a DepthStore<T>,
+    pending: &'a DepthStore<T>,
+    committed: &'a DepthStore<T>,
+    addr: u32,
+    width: u32,
+    height: u32,
+    plane: DepthPlane,
+) -> Option<(DepthSampleSource, DepthKey, &'a T)> {
+    let find = |store: &'a DepthStore<T>| {
+        store.entries.iter().find_map(|(key, entry)| {
+            let plane_addr = match plane {
+                DepthPlane::Depth => key.0,
+                DepthPlane::Stencil => entry.stencil_addr,
+            };
+            (plane_addr == addr && plane_addr != 0 && key.1 == width && key.2 == height)
+                .then_some((*key, &entry.payload))
+        })
+    };
+    find(sampled)
+        .map(|(key, payload)| (DepthSampleSource::Sampled, key, payload))
+        .or_else(|| find(pending).map(|(key, payload)| (DepthSampleSource::Pending, key, payload)))
+        .or_else(|| {
+            find(committed).map(|(key, payload)| (DepthSampleSource::Committed, key, payload))
+        })
+}
+
+/// The channel routing a conversion writes, as a WGSL
+/// expression over `d` (the depth lane) and `s` (the stencil
+/// lane, normalised). The single-lane table is SWIZZLE1 as
+/// the CPU decode spells it; X8U24 routes its two lanes SD
+/// or DS over a depth quantised to the 24 bits the guest
+/// texel holds.
+pub(super) fn depth_convert_routing(spec: DepthSampleSpec) -> String {
+    let swizzle1 = |lane: &str| match spec.selector {
+        0 => format!("vec4<f32>({lane}, 0.0, 0.0, 1.0)"),
+        1 => format!("vec4<f32>({lane}, 0.0, 0.0, 0.0)"),
+        2 => format!("vec4<f32>({lane}, 1.0, 1.0, 1.0)"),
+        3 => format!("vec4<f32>({lane}, {lane}, {lane}, {lane})"),
+        4 => format!("vec4<f32>({lane}, {lane}, {lane}, 0.0)"),
+        5 => format!("vec4<f32>({lane}, {lane}, {lane}, 1.0)"),
+        6 => format!("vec4<f32>(0.0, 0.0, 0.0, {lane})"),
+        _ => format!("vec4<f32>(1.0, 1.0, 1.0, {lane})"),
+    };
+    match (spec.plane, spec.base_format) {
+        (DepthPlane::Stencil, _) => swizzle1("s"),
+        // F32M's sign bit is a flag over the magnitude; a stored
+        // depth is never negative, so the lane is the value.
+        (DepthPlane::Depth, 0x12 | 0x13) => swizzle1("d"),
+        (DepthPlane::Depth, _) if spec.selector == 1 => "vec4<f32>(d24, s, 0.0, 1.0)".to_string(),
+        (DepthPlane::Depth, _) => "vec4<f32>(s, d24, 0.0, 1.0)".to_string(),
+    }
+}
+
+/// The conversion shader for one spec: a fullscreen triangle
+/// loading each texel of the retained surface's depth and
+/// stencil aspects and writing the guest texel the binding
+/// declares. The stored depth is already the guest's window
+/// depth - the clip fixup writes the viewport mapping, not a
+/// range remap - so no re-encoding stands between the
+/// attachment and the sample.
+pub(super) fn depth_convert_wgsl(spec: DepthSampleSpec) -> String {
+    let mut wgsl = String::new();
+    if spec.needs_depth() {
+        wgsl.push_str(
+            "@group(0) @binding(0) var depth_tex: texture_depth_2d;
+",
+        );
+    }
+    if spec.needs_stencil() {
+        wgsl.push_str(
+            "@group(0) @binding(1) var stencil_tex: texture_2d<u32>;
+",
+        );
+    }
+    wgsl.push_str(
+        "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+             let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+             return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+         }
+         @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+             let at = vec2<i32>(pos.xy);
+",
+    );
+    if spec.needs_depth() {
+        wgsl.push_str(
+            "    let d = textureLoad(depth_tex, at, 0);
+",
+        );
+        if spec.base_format == 0x15 {
+            wgsl.push_str(
+                "    let d24 = round(clamp(d, 0.0, 1.0) * 16777215.0) / 16777215.0;
+",
+            );
+        }
+    }
+    if spec.needs_stencil() {
+        wgsl.push_str(
+            "    let s = f32(textureLoad(stencil_tex, at, 0).r) / 255.0;
+",
+        );
+    }
+    wgsl.push_str(&format!(
+        "    return {};
+}}
+",
+        depth_convert_routing(spec)
+    ));
+    wgsl
+}
+
+/// One retained depth-stencil image and its memory. The image
+/// rests in transfer-source layout between uses; a conversion
+/// reads it through a view made for that scene alone, so it
+/// keeps no view of its own.
+pub(super) struct DepthImage {
+    pub(super) image: vk::Image,
+    pub(super) memory: vk::DeviceMemory,
+}
+
+impl DepthImage {
+    pub(super) fn destroy(&self, device: &ash::Device) {
+        // SAFETY: the owner idled the device or waited the fence
+        // of the last submission naming this image, and it was
+        // created on this device.
+        unsafe {
+            device.destroy_image(self.image, None);
+            device.free_memory(self.memory, None);
+        }
+    }
+}
+
+pub(super) struct PlannedScene {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) depth_format: vk::Format,
+    /// The attachments' sample count: 1, or the guest's exact
+    /// 2x/4x, resolving into the retained colour image.
+    pub(super) samples: u32,
+    pub(super) start: ColourStart,
+    /// The retained surface this scene loads depth-stencil from,
+    /// when a FORCE_LOAD names one that is held: its key, for
+    /// touching, and its image, resting in transfer-source
+    /// layout. Nothing between planning and execution mutates
+    /// the stores, so the handle is still the retained image.
+    pub(super) depth_load: Option<(DepthKey, vk::Image)>,
+    /// The surface this scene's depth-stencil is stored under
+    /// after the pass, when it FORCE_STOREs.
+    pub(super) depth_store: Option<DepthKey>,
+    /// The surface retained for a later pass in the chain to
+    /// sample, when the guest did not store it: staged in the
+    /// sampled store, never committed as a hand-off.
+    pub(super) depth_sample_store: Option<DepthKey>,
+    /// The scene's separate stencil plane address, carried
+    /// into whichever store the surface stages in.
+    pub(super) stencil_addr: u32,
+    /// Whether the retained image may carry sampled usage on
+    /// this device, so a later pass can convert from it.
+    pub(super) depth_store_sampleable: bool,
+    /// The colour target's guest range, whose write retires
+    /// overlapping depth surfaces once the pass drew. A scene
+    /// with no draws writes no colour surface - its clear is a
+    /// readback only - so it retires nothing.
+    pub(super) colour_addr: u32,
+    pub(super) colour_range: u64,
+    pub(super) writes_colour: bool,
+    pub(super) depth_clear: f32,
+    pub(super) stencil_clear: u8,
+    pub(super) draws: Vec<PlannedDraw>,
+    pub(super) textures: Vec<PlannedTexture>,
+    /// Vertex, index and uniform bytes in one host arena.
+    pub(super) arena: Vec<u8>,
+    /// Texture staging bytes.
+    pub(super) staging: Vec<u8>,
+}
+
+/// The offscreen render passes for one depth format and sample
+/// count, by colour load, depth load and depth store: colour
+/// clears for a new target image and loads for a pass composing
+/// onto an earlier one, depth-stencil clears or loads the
+/// retained surface a FORCE_LOAD names, and stores only when a
+/// FORCE_STORE copy follows, so a pass that discards its depth
+/// never pays the tile writeback a store forces. All eight are
+/// compatible render passes - same attachments and subpass,
+/// differing only in load and store operations and initial
+/// layouts, which compatibility ignores - so one pipeline cache
+/// serves them all, planned against the clear variant. A
+/// multisampled set carries a third attachment the colour
+/// resolves into; its sample count makes it incompatible with
+/// the single-sample set, so pipelines name their count and
+/// each set is kept beside the others. Each pass is created on
+/// first use.
+pub(super) struct RenderPasses {
+    pub(super) depth_format: vk::Format,
+    pub(super) samples: u32,
+    pub(super) passes: [[[Option<vk::RenderPass>; 2]; 2]; 2],
+}
+
+impl RenderPasses {
+    pub(super) fn destroy(&self, device: &ash::Device) {
+        // SAFETY: the owner idled the device first, and every pass
+        // was created on it by `render_pass`.
+        unsafe {
+            for pass in self.passes.iter().flatten().flatten().flatten() {
+                device.destroy_render_pass(*pass, None);
+            }
+        }
+    }
+}
+
+/// Pipeline, sampler and clip-verdict state kept across scenes. The
+/// render passes are cached with them, one set per depth format
+/// and sample count a scene has named: pipelines are created
+/// against them and stay valid while their set is kept.
+pub(super) struct GxmState {
+    /// The device the caches were created on. A clone of its handle,
+    /// not a borrow, so a renderer can be retained beside the
+    /// presentation that owns the device.
+    pub(super) device: ash::Device,
+    pub(super) pipelines: Vec<CachedPipeline>,
+    pub(super) samplers: HashMap<SamplerKey, vk::Sampler>,
+    pub(super) render_passes: Vec<RenderPasses>,
+    pub(super) seed_pipelines: Vec<CachedSeed>,
+    pub(super) clip: ClipVerdict,
+    pub(super) retained: RetainedTargets,
+    /// Committed depth-stencil surfaces, the pending store a
+    /// chain stages into until it drew whole, and the sampled
+    /// store holding surfaces a later pass in the chain samples
+    /// but the guest never stored.
+    pub(super) depth: DepthStore<DepthImage>,
+    pub(super) pending_depth: DepthStore<DepthImage>,
+    pub(super) sampled_depth: DepthStore<DepthImage>,
+    pub(super) depth_converts: Vec<CachedDepthConvert>,
+}
+
+impl Drop for GxmState {
+    fn drop(&mut self) {
+        let device = &self.device;
+        // SAFETY: the contract on `GxmSceneRenderer` is that it is
+        // dropped before the device its caches were created on, so the
+        // device is still live here; idling first means nothing
+        // submitted through the caches still runs.
+        let _ = unsafe { device.device_wait_idle() };
+        for pipeline in &self.pipelines {
+            pipeline.destroy(device);
+        }
+        // SAFETY: as above; samplers and the passes were created on this
+        // device and nothing uses them after the idle.
+        unsafe {
+            for sampler in self.samplers.values() {
+                device.destroy_sampler(*sampler, None);
+            }
+            for passes in &self.render_passes {
+                passes.destroy(device);
+            }
+        }
+        for seed in &self.seed_pipelines {
+            seed.destroy(device);
+        }
+        for convert in &self.depth_converts {
+            convert.destroy(device);
+        }
+        self.depth.discard(&mut |image| image.destroy(device));
+        self.pending_depth
+            .discard(&mut |image| image.destroy(device));
+        self.sampled_depth
+            .discard(&mut |image| image.destroy(device));
+    }
+}

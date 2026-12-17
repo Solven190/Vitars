@@ -1,0 +1,3202 @@
+use super::*;
+use vitars_platform::gpu::{
+    DrawSpace, GxmMaterial, GxpAttr, GxpTex, RegionClip, RttTarget, Texels,
+};
+use vitars_shader::gxpwrite::{
+    self, ContainerSpec, InterpolantSpec, ParamSpec, ProgramSpec, VertexOutputs,
+};
+use vitars_shader::ir::Bank;
+use vitars_shader::usse::asm::{self, Dest, Src};
+
+#[test]
+fn cube_and_float_texture_shapes_are_exact() {
+    let limits = vk::PhysicalDeviceLimits {
+        max_image_dimension2_d: 4096,
+        max_image_dimension_cube: 4096,
+        max_image_array_layers: 256,
+        ..Default::default()
+    };
+    let mut tex = textured_draw(2, 0.0, 1.0)
+        .gxp
+        .expect("gxp")
+        .textures[0]
+        .tex
+        .clone();
+    // A cube: six square RGBA8 faces stacked in the source,
+    // one level whatever chain the guest declared.
+    tex.width = 4;
+    tex.height = 4;
+    tex.faces = 6;
+    tex.levels = 3;
+    tex.rgba = Texels::ready(vec![0; 4 * 4 * 4 * 6]);
+    let shape = texture_shape(&tex, true, &limits).expect("cube shape");
+    assert_eq!(shape.format, vk::Format::R8G8B8A8_UNORM);
+    assert_eq!((shape.layers, shape.cube, shape.levels), (6, true, 1));
+    assert_eq!(shape.expected_bytes, 4 * 4 * 4 * 6);
+    // The same texture on a 2D sampler, a non-square cube
+    // and another face count all refuse: the view dimension
+    // must match the shader. A flat square texture on a
+    // cube sampler replicates into six faces, as on the
+    // wgpu path: the source carries one face, the image six.
+    assert!(texture_shape(&tex, false, &limits).is_none());
+    let mut flat = tex.clone();
+    flat.faces = 1;
+    flat.rgba = Texels::ready(vec![0; 4 * 4 * 4]);
+    let shape = texture_shape(&flat, true, &limits).expect("flat cube shape");
+    assert_eq!((shape.layers, shape.faces, shape.cube), (6, 1, true));
+    assert_eq!(shape.expected_bytes, 4 * 4 * 4);
+    let mut oblong = tex.clone();
+    oblong.height = 2;
+    assert!(texture_shape(&oblong, true, &limits).is_none());
+    let mut three = tex.clone();
+    three.faces = 3;
+    assert!(texture_shape(&three, true, &limits).is_none());
+    // The float seams upload at eight bytes a texel, one
+    // level, in their exact Vulkan formats.
+    for (seam, format) in [
+        (TexelSeam::Rgba16Float, vk::Format::R16G16B16A16_SFLOAT),
+        (TexelSeam::Rg32Float, vk::Format::R32G32_SFLOAT),
+    ] {
+        let mut float = flat.clone();
+        float.width = 2;
+        float.height = 1;
+        float.levels = 1;
+        float.texel = seam;
+        float.rgba = Texels::ready(vec![0; 2 * 8]);
+        let shape = texture_shape(&float, false, &limits).expect("float shape");
+        assert_eq!(shape.format, format);
+        assert_eq!((shape.layers, shape.cube, shape.levels), (1, false, 1));
+        assert_eq!(shape.bytes_per_texel, 8);
+        assert_eq!(shape.expected_bytes, 16);
+    }
+    // Gamma still selects the sRGB spelling for RGBA8 alone.
+    let mut gamma = flat.clone();
+    gamma.gamma = true;
+    assert_eq!(
+        texture_shape(&gamma, false, &limits).expect("gamma").format,
+        vk::Format::R8G8B8A8_SRGB
+    );
+    // Linear filtering is required only where it can happen:
+    // a mip-linear sampler clamped to one level filters
+    // nothing between levels.
+    let mut mip_linear = flat.clone();
+    mip_linear.mip_filter = 1;
+    assert!(!texture_filter_linear(&mip_linear, 1));
+    assert!(texture_filter_linear(&mip_linear, 2));
+    mip_linear.mag_filter_linear = true;
+    assert!(texture_filter_linear(&mip_linear, 1));
+    // Format features: sampled and transfer-destination
+    // always, linear filtering only when asked.
+    let plain = vk::FormatFeatureFlags::SAMPLED_IMAGE
+        | vk::FormatFeatureFlags::TRANSFER_DST;
+    assert!(texture_format_usable(plain, false));
+    assert!(!texture_format_usable(plain, true));
+    assert!(texture_format_usable(
+        plain | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+        true
+    ));
+    assert!(!texture_format_usable(
+        vk::FormatFeatureFlags::SAMPLED_IMAGE,
+        false
+    ));
+    // Image properties must carry the whole shape: a cube
+    // past the format's layer cap refuses at planning.
+    let properties = vk::ImageFormatProperties {
+        max_extent: vk::Extent3D {
+            width: 4096,
+            height: 4096,
+            depth: 1,
+        },
+        max_mip_levels: 1,
+        max_array_layers: 6,
+        ..Default::default()
+    };
+    assert!(texture_format_fits(&properties, &tex, &shape));
+    let capped = vk::ImageFormatProperties {
+        max_array_layers: 1,
+        ..properties
+    };
+    assert!(!texture_format_fits(&capped, &tex, &shape));
+}
+
+/// The real loader, where the host has one: a cube map
+/// samples the face its direction names, and the float
+/// seams sample their exact texels. Hosts without Vulkan
+/// skip; a device that cannot sample a float format
+/// skips that seam alone.
+#[test]
+fn the_host_draws_cube_and_float_textures() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    for (direction, face) in [
+        ([1.0, 0.0, 0.0], [255, 0, 0, 255]),
+        ([-1.0, 0.0, 0.0], [0, 255, 0, 255]),
+        ([0.0, 0.0, -1.0], [255, 0, 255, 255]),
+    ] {
+        let pixels = drawn(
+            renderer
+                .draw_scene(&device, &scene(vec![cube_draw(direction)]), clear)
+                .expect("cube scene"),
+        );
+        assert!(
+            pixels.chunks_exact(4).all(|t| t == face),
+            "direction {direction:?} sampled another face"
+        );
+    }
+    // A flat texture on the cube sampler refuses whole.
+    let mut flat = cube_draw([1.0, 0.0, 0.0]);
+    Arc::make_mut(&mut flat.gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .faces = 1;
+    assert_eq!(
+        renderer
+            .draw_scene(&device, &scene(vec![flat]), clear)
+            .expect("flat on cube"),
+        GxmSceneOutcome::Ineligible(IneligibleReason::Texture)
+    );
+    // Both float seams: left texel red, right green, at
+    // eight bytes a texel.
+    let half = |value: u16| value.to_le_bytes();
+    let seams: [(TexelSeam, Vec<u8>); 2] = [
+        (
+            TexelSeam::Rgba16Float,
+            [
+                half(0x3c00),
+                half(0),
+                half(0),
+                half(0x3c00),
+                half(0),
+                half(0x3c00),
+                half(0),
+                half(0x3c00),
+            ]
+            .concat(),
+        ),
+        (
+            TexelSeam::Rg32Float,
+            [1.0f32, 0.0, 0.0, 1.0]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        ),
+    ];
+    for (seam, bytes) in seams {
+        let mut draw = textured_draw(2, 0.25, 0.75);
+        let tex = &mut Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.texel = seam;
+        tex.row_bytes = 16;
+        tex.rgba = Texels::ready(bytes);
+        match renderer.draw_scene(&device, &scene(vec![draw]), clear) {
+            Ok(GxmSceneOutcome::Drawn(pixels)) => {
+                assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255], "{seam:?}");
+                assert_eq!(texel(&pixels, 7, 0), [0, 255, 0, 255], "{seam:?}");
+            }
+            Ok(GxmSceneOutcome::Ineligible(IneligibleReason::Texture)) => {
+                eprintln!("device cannot sample {seam:?} - skipping that seam");
+            }
+            other => panic!("float scene failed: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn eligibility_predicates_are_exact() {
+    assert!(target_format_eligible(0));
+    assert!(target_format_eligible(0x0030_0000));
+    assert!(!target_format_eligible(0x0006_0000));
+    assert!(!target_format_eligible(0x1000_0000));
+    assert_eq!(effective_lod_min(15, 1), 0);
+    assert_eq!(effective_lod_min(2, 4), 2);
+    assert_eq!(effective_lod_min(15, 4), 3);
+}
+
+/// A guest multisampled target rasterises at its exact
+/// count and resolves: a diagonal edge blends where the
+/// single-sample pass steps, a composition pass seeds its
+/// samples from the retained image so uncovered texels keep
+/// it, and the shapes this path cannot carry exact -
+/// raw-sample storage, an unknown mode, a depth hand-off -
+/// refuse by name. Hosts without Vulkan, or without the
+/// count, skip the drawing half.
+#[test]
+fn multisampled_targets_resolve_and_seed_on_vulkan() {
+    assert_eq!(target_sample_count(0, false, false), Some(1));
+    assert_eq!(target_sample_count(0, true, false), Some(1));
+    assert_eq!(target_sample_count(1, true, false), Some(2));
+    assert_eq!(target_sample_count(2, true, false), Some(4));
+    assert_eq!(target_sample_count(1, false, false), None);
+    assert_eq!(target_sample_count(2, false, false), None);
+    assert_eq!(target_sample_count(3, true, false), None);
+    assert_eq!(target_sample_count(2, false, true), Some(1));
+    // The retained image is the resolved one either way, so
+    // its identity does not split on the sample state.
+    let plain = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    let mut sampled = plain.clone();
+    {
+        let target = sampled.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    assert_eq!(
+        retained_key(plain.target.as_ref().expect("target")),
+        retained_key(sampled.target.as_ref().expect("target"))
+    );
+    assert_eq!(chain_shape(&[plain, sampled]), Ok(()));
+
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    // The shapes with no exact spelling refuse whole.
+    let mut raw = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    raw.target.as_mut().expect("target").multisample = 2;
+    assert_eq!(
+        renderer.draw_scene(&device, &raw, clear).expect("raw scene"),
+        GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa)
+    );
+    let mut unknown = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    {
+        let target = unknown.target.as_mut().expect("target");
+        target.multisample = 3;
+        target.msaa_downscale = true;
+    }
+    assert_eq!(
+        renderer
+            .draw_scene(&device, &unknown, clear)
+            .expect("unknown mode scene"),
+        GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa)
+    );
+    let mut stored = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    {
+        let target = stored.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    stored.depth_addr = 0x4000;
+    stored.zls_control = 0x4;
+    assert_eq!(
+        renderer
+            .draw_scene(&device, &stored, clear)
+            .expect("msaa depth store scene"),
+        GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa)
+    );
+
+    // A diagonal half-plane: its edge crosses texels, so a
+    // resolved pass blends them and a single-sample pass
+    // cannot.
+    let diagonal = |colour: [f32; 4]| {
+        let mut draw = draw(colour);
+        draw.gxp.as_mut().expect("gxp").vertices = vertices_at(
+            [
+                [-1.0, -1.0, 0.0, 1.0],
+                [1.0, -1.0, 0.0, 1.0],
+                [-1.0, 1.0, 0.0, 1.0],
+            ],
+            colour,
+        )
+        .into();
+        draw
+    };
+    let mut msaa = scene(vec![diagonal([1.0, 0.0, 0.0, 1.0])]);
+    {
+        let target = msaa.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    let pixels = match renderer
+        .draw_scene(&device, &msaa, clear)
+        .expect("msaa scene")
+    {
+        GxmSceneOutcome::Drawn(pixels) => pixels,
+        GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa) => {
+            eprintln!("device cannot attach 4x - skipping");
+            return;
+        }
+        GxmSceneOutcome::Ineligible(reason) => {
+            panic!("msaa scene refused: {}", reason.as_str())
+        }
+    };
+    assert!(
+        pixels
+            .chunks_exact(4)
+            .any(|t| t[0] > 0 && t[0] < 255 && t[1] == 0 && t[3] == 255),
+        "a resolved edge texel blends: {pixels:?}"
+    );
+    assert!(pixels.chunks_exact(4).any(|t| t == [255, 0, 0, 255]));
+    assert!(pixels.chunks_exact(4).any(|t| t == [0, 0, 0, 255]));
+    // The same pair at one sample is another pipeline: the
+    // cache key names the count.
+    let single = scene(vec![diagonal([1.0, 0.0, 0.0, 1.0])]);
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &single, clear)
+            .expect("single scene"),
+    );
+    assert!(
+        pixels
+            .chunks_exact(4)
+            .all(|t| t == [255, 0, 0, 255] || t == [0, 0, 0, 255]),
+        "a single-sample edge steps: {pixels:?}"
+    );
+    assert_eq!(renderer.cached_pipelines(), 2);
+
+    // Composition: a red multisampled pass, then a green
+    // diagonal into the same target. The second pass seeds
+    // its samples from the retained red, so uncovered
+    // texels stay red and the edge blends red into green.
+    let mut red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    let mut green = scene(vec![diagonal([0.0, 1.0, 0.0, 1.0])]);
+    for scene in [&mut red, &mut green] {
+        let target = scene.target.as_mut().expect("target");
+        target.multisample = 1;
+        target.msaa_downscale = true;
+    }
+    // Vulkan guarantees 4x framebuffer counts, not 2x, so a
+    // device without 2x skips only this half.
+    match renderer
+        .draw_chain(&device, &[red, green], clear, 0)
+        .expect("msaa composition chain")
+    {
+        GxmChainOutcome::Drawn(targets) => {
+            let pixels = &targets[1].rgba;
+            assert!(pixels.chunks_exact(4).any(|t| t == [255, 0, 0, 255]));
+            assert!(pixels.chunks_exact(4).any(|t| t == [0, 255, 0, 255]));
+            assert!(
+                pixels
+                    .chunks_exact(4)
+                    .any(|t| t[0] > 0 && t[0] < 255 && t[1] > 0 && t[1] < 255),
+                "a seeded edge texel blends red into green: {pixels:?}"
+            );
+        }
+        GxmChainOutcome::Ineligible(IneligibleReason::TargetMsaa) => {
+            eprintln!("device cannot attach 2x - skipping composition half");
+        }
+        GxmChainOutcome::Ineligible(reason) => {
+            panic!("msaa composition refused: {}", reason.as_str())
+        }
+    }
+
+}
+
+/// A small FORCE_STORE depth-stencil surface is read back
+/// in guest plane form for the caller to write into guest
+/// memory; over the cap it stays on the GPU alone.
+#[test]
+fn stored_depth_stencil_reads_back_for_guest_memory() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    // A near strip over the left half, marking stencil 255
+    // there; the rest keeps the cleared depth and stencil.
+    let mut strip = draw([1.0, 0.0, 0.0, 1.0]);
+    strip.region_clip = RegionClip {
+        mode: RegionClip::INSIDE,
+        rect: [0, 0, 3, 3],
+    };
+    {
+        let gxp = strip.gxp.as_mut().expect("gxp");
+        gxp.stencil = [0, 2, 0, 0, 0xff, 0xff, 0xff, 0, 2, 0, 0, 0xff, 0xff, 0xff];
+    }
+    let mut writer = scene(vec![strip]);
+    writer.depth_addr = 0x4000;
+    writer.stencil_addr = 0x5000;
+    // DF32_S8, linear, stride 32, FORCE_STORE.
+    writer.zls_control = 0x0006_6000 | 0x4;
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[writer.clone()], clear, 65536)
+            .expect("depth writeback chain"),
+    );
+    let writeback = targets[0]
+        .depth_writeback
+        .as_ref()
+        .expect("stored surface reads back");
+    assert_eq!(
+        (
+            writeback.depth_addr,
+            writeback.stencil_addr,
+            writeback.width,
+            writeback.height,
+            writeback.stride_samples,
+            writeback.depth_sample_bytes
+        ),
+        (0x4000, 0x5000, 8, 4, 32, 4)
+    );
+    let depth_at = |x: usize, y: usize| {
+        let at = (y * 8 + x) * 4;
+        f32::from_le_bytes(writeback.depth[at..at + 4].try_into().expect("depth texel"))
+    };
+    assert!(depth_at(0, 0) < 0.5, "strip depth {}", depth_at(0, 0));
+    assert_eq!(depth_at(7, 0), 1.0, "cleared depth beside the strip");
+    assert_eq!(writeback.stencil[0], 255);
+    assert_eq!(writeback.stencil[7], 0);
+    // Over the cap nothing is read back.
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[writer], clear, 31)
+            .expect("capped depth chain"),
+    );
+    assert_eq!(targets[0].depth_writeback, None);
+}
+
+#[test]
+fn retained_targets_load_across_frames() {
+    let mut retained = RetainedTargets::new();
+    let key = (0x1000, 2, 1, 2, 0, false);
+    // A new image clears; the drawn pass is then kept whole.
+    assert!(matches!(
+        retained.start(key, [1.0, 0.0, 0.0, 1.0], false),
+        ColourStart::Clear([1.0, 0.0, 0.0, 1.0])
+    ));
+    retained.record(key, &[255, 0, 0, 255, 0, 255, 0, 255]);
+    // The next frame's first pass loads it, so a spinner-only
+    // frame keeps the card earlier frames drew.
+    retained.begin_frame();
+    match retained.start(key, [0.0; 4], false) {
+        ColourStart::Load(rgba) => {
+            assert_eq!(rgba, [255, 0, 0, 255, 0, 255, 0, 255]);
+        }
+        ColourStart::Clear(_) => panic!("retained image must load"),
+    }
+    // The clear-every-frame A/B knob restores clearing, and a
+    // different extent or pitch at the same address is a new
+    // image, not a reinterpretation of the retained one.
+    assert!(matches!(
+        retained.start(key, [0.0; 4], true),
+        ColourStart::Clear(_)
+    ));
+    assert!(matches!(
+        retained.start((0x1000, 2, 2, 2, 0, false), [0.0; 4], false),
+        ColourStart::Clear(_)
+    ));
+    assert!(matches!(
+        retained.start((0x1000, 2, 1, 4, 0, false), [0.0; 4], false),
+        ColourStart::Clear(_)
+    ));
+    // Recording an overlapping surface invalidates the older
+    // image at the address, and invalidating a named target
+    // drops what a refused frame's other writer replaced.
+    retained.record((0x1000, 2, 2, 2, 0, false), &[0; 16]);
+    assert!(matches!(
+        retained.start(key, [0.0; 4], false),
+        ColourStart::Clear(_)
+    ));
+    retained.invalidate(&RttTarget {
+        data_addr: 0x1000,
+        width: 2,
+        height: 2,
+        format: 0,
+        gamma: false,
+        msaa_downscale: false,
+        multisample: 0,
+        stride_px: 2,
+    });
+    assert_eq!(retained.bytes, 0);
+    // Re-recording replaces without double-counting bytes, and
+    // past the cap the store clears wholesale rather than
+    // growing without bound.
+    retained.record(key, &[0; 8]);
+    retained.record(key, &[0; 8]);
+    assert_eq!(retained.bytes, 8);
+    let big = vec![0u8; RETAINED_CAP];
+    retained.record((0x2000, 4096, 4096, 4096, 0, false), &big);
+    assert_eq!(retained.bytes, RETAINED_CAP);
+    assert!(matches!(
+        retained.start(key, [0.0; 4], false),
+        ColourStart::Clear(_)
+    ));
+    // An image larger than the cap is never kept.
+    retained.record(
+        (0x3000, 8192, 4096, 8192, 0, false),
+        &vec![0u8; RETAINED_CAP + 4],
+    );
+    assert!(matches!(
+        retained.start((0x3000, 8192, 4096, 8192, 0, false), [0.0; 4], false),
+        ColourStart::Clear(_)
+    ));
+    // An image nothing touches past the reclaim horizon ages
+    // out instead of resurrecting at a recycled address.
+    retained.record(key, &[0; 8]);
+    for _ in 0..=RETAINED_TTL_FRAMES {
+        retained.begin_frame();
+    }
+    assert!(matches!(
+        retained.start(key, [0.0; 4], false),
+        ColourStart::Clear(_)
+    ));
+}
+
+#[test]
+fn depth_writeback_plan_and_encode_are_exact() {
+    let mut scene = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    scene.depth_addr = 0x8000;
+    scene.stencil_addr = 0x9000;
+    // DF32_S8, linear, stride 32 samples, FORCE_STORE.
+    scene.zls_control = 0x0006_6000 | 0x4;
+    let plan = depth_writeback_plan(&scene, true, 65536).expect("df32_s8 plan");
+    assert_eq!(
+        (plan.width, plan.height, plan.stride_samples),
+        (8, 4, 32)
+    );
+    assert!(plan.write_depth && plan.write_stencil);
+    // The cap, the store bit, tiled layout and an unknown
+    // format each hold the writeback back whole.
+    assert_eq!(depth_writeback_plan(&scene, true, 31), None);
+    assert_eq!(depth_writeback_plan(&scene, true, 0), None);
+    assert_eq!(depth_writeback_plan(&scene, false, 65536), None);
+    let mut no_store = scene.clone();
+    no_store.zls_control &= !0x4;
+    assert_eq!(depth_writeback_plan(&no_store, true, 65536), None);
+    let mut tiled = scene.clone();
+    tiled.zls_control |= 0x0001_0000;
+    assert_eq!(depth_writeback_plan(&tiled, true, 65536), None);
+    let mut unknown = scene.clone();
+    unknown.zls_control = 0x4;
+    assert_eq!(depth_writeback_plan(&unknown, true, 65536), None);
+    // Every published format plans in its own form.
+    for (format, depth, stencil) in [
+        (0x0004_4000, true, false),
+        (0x0002_2000, false, true),
+        (0x0006_6000, true, true),
+        (0x000C_C000, true, false),
+        (0x000E_E000, true, true),
+        (0x0126_6000, true, true),
+        (0x0244_4000, true, false),
+    ] {
+        let mut shaped = scene.clone();
+        shaped.zls_control = format | 0x4;
+        let plan = depth_writeback_plan(&shaped, true, 65536).expect("format plan");
+        assert_eq!((plan.write_depth, plan.write_stencil), (depth, stencil));
+    }
+    // Encode: float copies whole, unorm widens, packed and
+    // D16 quantise, a short copy writes nothing.
+    let half = 0.5f32.to_le_bytes();
+    assert_eq!(
+        encode_guest_depth(0x0004_4000, vk::Format::D32_SFLOAT, &half, &[], 1),
+        Some(half.to_vec())
+    );
+    assert_eq!(
+        encode_guest_depth(
+            0x0126_6000,
+            vk::Format::D24_UNORM_S8_UINT,
+            &0x00ff_ffffu32.to_le_bytes(),
+            &[0x5a],
+            1
+        ),
+        Some(0x5aff_ffffu32.to_le_bytes().to_vec())
+    );
+    assert_eq!(
+        encode_guest_depth(0x0244_4000, vk::Format::D32_SFLOAT, &half, &[], 1),
+        Some(32768u16.to_le_bytes().to_vec())
+    );
+    assert_eq!(
+        encode_guest_depth(0x0004_4000, vk::Format::D32_SFLOAT, &half[..2], &[], 1),
+        None
+    );
+    // A later store whose strided rows reach the earlier
+    // plane supersedes it even when its tight extent only
+    // touches, and a later depth plane over the earlier
+    // stencil plane supersedes across planes.
+    let plan = depth_writeback_plan(&scene, true, 65536).expect("plan");
+    let mut later = scene.clone();
+    later.depth_addr = 0x8000 - 0x800;
+    later.stencil_addr = 0;
+    // Stride 256 samples: rows write through 0x8000.
+    later.zls_control = 0x0004_4000 | 0x4 | (7 << 3);
+    assert!(depth_writeback_superseded(&[later], true, &plan));
+    let mut cross = scene.clone();
+    cross.depth_addr = 0x9000;
+    cross.stencil_addr = 0;
+    cross.zls_control = 0x0004_4000 | 0x4;
+    assert!(depth_writeback_superseded(&[cross], true, &plan));
+    let mut clear = scene.clone();
+    clear.depth_addr = 0x2_0000;
+    clear.stencil_addr = 0x3_0000;
+    assert!(!depth_writeback_superseded(&[clear], true, &plan));
+}
+
+#[test]
+fn depth_intent_mirrors_the_wgpu_hand_off() {
+    let format = vk::Format::D32_SFLOAT_S8_UINT;
+    let mut scene = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    scene.depth_addr = 0x8000;
+    // Neither bit: depth clears and nothing is kept.
+    assert_eq!(
+        depth_intent(&scene, 8, 4, format, true),
+        DepthIntent {
+            load: None,
+            store: None
+        }
+    );
+    // Load and store name the scene's own surface.
+    scene.zls_control = 0x2 | 0x4;
+    let key = depth_key(0x8000, 8, 4, format);
+    assert_eq!(
+        depth_intent(&scene, 8, 4, format, true),
+        DepthIntent {
+            load: Some(key),
+            store: Some(key)
+        }
+    );
+    // A split load surface loads from its own address and
+    // still stores to the scene's.
+    scene.depth_load_addr = 0x9000;
+    assert_eq!(
+        depth_intent(&scene, 8, 4, format, true),
+        DepthIntent {
+            load: Some(depth_key(0x9000, 8, 4, format)),
+            store: Some(key),
+        }
+    );
+    // No depth surface named: both bits are no-ops, the load
+    // address included, exactly as the wgpu gates spell it.
+    scene.depth_addr = 0;
+    assert_eq!(
+        depth_intent(&scene, 8, 4, format, true),
+        DepthIntent {
+            load: None,
+            store: None
+        }
+    );
+    // The A/B knob off is the wgpu arm back: clear, keep
+    // nothing.
+    scene.depth_addr = 0x8000;
+    assert_eq!(
+        depth_intent(&scene, 8, 4, format, false),
+        DepthIntent {
+            load: None,
+            store: None
+        }
+    );
+    // An empty scene produces no pass on the wgpu chain, so
+    // neither bit acts; a scene whose draws all skip still
+    // begins and ends its pass there and loads and stores
+    // as named. `chain_shape` refuses both in a chain, so
+    // this distinction is `draw_scene`'s contract alone.
+    let mut empty = scene.clone();
+    empty.draws.clear();
+    empty.depth_addr = 0x8000;
+    empty.depth_load_addr = 0;
+    empty.zls_control = 0x2 | 0x4;
+    assert_eq!(
+        depth_intent(&empty, 8, 4, format, true),
+        DepthIntent {
+            load: None,
+            store: None
+        }
+    );
+    assert_eq!(depth_store_range(&empty, true), None);
+    let mut skipped = scene.clone();
+    skipped.draws[0].gxp.as_mut().expect("gxp").index_count = 0;
+    skipped.depth_addr = 0x8000;
+    skipped.depth_load_addr = 0;
+    skipped.zls_control = 0x2 | 0x4;
+    assert!(!scene_draws_anything(&skipped, 8, 4));
+    assert_eq!(
+        depth_intent(&skipped, 8, 4, format, true),
+        DepthIntent {
+            load: Some(key),
+            store: Some(key)
+        }
+    );
+    assert_eq!(depth_store_range(&skipped, true), Some((0x8000, 8 * 4 * 4)));
+    // Extent and format are part of the identity: another
+    // extent or format at the address is another surface.
+    assert_ne!(depth_key(0x8000, 8, 8, format), key);
+    assert_ne!(depth_key(0x8000, 8, 4, vk::Format::D24_UNORM_S8_UINT), key);
+    assert_eq!(depth_bytes(8, 4), 8 * 4 * 8);
+}
+
+#[test]
+fn retained_depth_store_bookkeeping_is_exact() {
+    let format = vk::Format::D32_SFLOAT_S8_UINT;
+    let key = depth_key(0x1000, 8, 4, format);
+    let mut destroyed: Vec<u32> = Vec::new();
+    let mut pending: DepthStore<u32> = DepthStore::new();
+    // Staging replaces the same surface, destroying the image
+    // it supersedes, without double-counting bytes.
+    pending.stage(key, 0, 1, 256, &mut |p| destroyed.push(p));
+    pending.stage(key, 0, 2, 256, &mut |p| destroyed.push(p));
+    assert_eq!(destroyed, [1]);
+    assert_eq!(pending.bytes, 256);
+    assert_eq!(pending.peek(&key), Some(&2));
+    // Staging an overlapping surface invalidates the older
+    // one; an adjacent surface is untouched.
+    let overlap = depth_key(0x1040, 8, 4, format);
+    pending.stage(overlap, 0, 3, 256, &mut |p| destroyed.push(p));
+    assert_eq!(destroyed, [1, 2]);
+    assert_eq!(pending.peek(&key), None);
+    let adjacent = depth_key(0x10c0, 8, 4, format);
+    pending.stage(adjacent, 0, 4, 256, &mut |p| destroyed.push(p));
+    assert_eq!(pending.peek(&overlap), Some(&3));
+    assert_eq!(pending.bytes, 512);
+    // Discarding pending destroys everything staged and
+    // leaves nothing to commit.
+    pending.discard(&mut |p| destroyed.push(p));
+    destroyed.sort_unstable();
+    assert_eq!(destroyed, [1, 2, 3, 4]);
+    assert_eq!(pending.bytes, 0);
+    assert!(pending.entries.is_empty());
+
+    // Commit moves staged surfaces into the retained store.
+    let mut retained: DepthStore<u32> = DepthStore::new();
+    pending.stage(key, 0, 5, 256, &mut |p| destroyed.push(p));
+    for (staged_key, entry) in pending.drain() {
+        retained.record(
+            staged_key,
+            entry.stencil_addr,
+            entry.payload,
+            entry.bytes,
+            &mut |p| destroyed.push(p),
+        );
+    }
+    assert_eq!(retained.peek(&key), Some(&5));
+    assert_eq!(pending.bytes, 0);
+    // Invalidating a named range drops what overlaps it and
+    // keeps the adjacent surface.
+    retained.record(adjacent, 0, 6, 256, &mut |p| destroyed.push(p));
+    retained.invalidate_range(0x1000, 128, &mut |p| destroyed.push(p));
+    assert_eq!(retained.peek(&key), None);
+    assert_eq!(retained.peek(&adjacent), Some(&6));
+    assert_eq!(destroyed.last(), Some(&5));
+    // An untouched surface ages out past the reclaim horizon.
+    for _ in 0..=RETAINED_TTL_FRAMES {
+        retained.begin_frame(&mut |p| destroyed.push(p));
+    }
+    assert_eq!(retained.peek(&adjacent), None);
+    assert_eq!(retained.bytes, 0);
+    // Past the cap the store clears wholesale at record time,
+    // and a surface larger than the cap is never kept.
+    retained.record(key, 0, 7, DEPTH_RETAINED_CAP, &mut |p| destroyed.push(p));
+    retained.record(adjacent, 0, 8, 256, &mut |p| destroyed.push(p));
+    assert_eq!(retained.peek(&key), None);
+    assert_eq!(retained.peek(&adjacent), Some(&8));
+    assert_eq!(retained.bytes, 256);
+    retained.record(key, 0, 9, DEPTH_RETAINED_CAP + 8, &mut |p| {
+        destroyed.push(p)
+    });
+    assert_eq!(retained.peek(&key), None);
+    assert_eq!(destroyed.last(), Some(&9));
+    // The oversize record still invalidated what it
+    // overwrote: the adjacent surface stands, the same-key
+    // surface does not resurrect.
+    retained.record(adjacent, 0, 10, 256, &mut |p| destroyed.push(p));
+    retained.record(adjacent, 0, 11, DEPTH_RETAINED_CAP + 8, &mut |p| {
+        destroyed.push(p)
+    });
+    assert_eq!(retained.peek(&adjacent), None);
+    assert!(destroyed.contains(&10) && destroyed.contains(&11));
+    // A commit drains in staging order, a restaged surface
+    // taking its latest pass's place, never hash order.
+    let mut pending: DepthStore<u32> = DepthStore::new();
+    for (addr, payload) in [(0x2000, 20), (0x3000, 30), (0x4000, 40), (0x2000, 21)] {
+        pending.stage(depth_key(addr, 8, 4, format), 0, payload, 256, &mut |p| {
+            destroyed.push(p)
+        });
+    }
+    let drained: Vec<u32> = pending
+        .drain()
+        .into_iter()
+        .map(|(_, entry)| entry.payload)
+        .collect();
+    assert_eq!(drained, [30, 40, 21]);
+}
+
+#[test]
+fn cross_surface_invalidation_is_exact() {
+    let format = vk::Format::D32_SFLOAT_S8_UINT;
+    let key_a = depth_key(0x1000, 8, 4, format);
+    let key_b = depth_key(0x1040, 8, 4, format);
+    let mut destroyed: Vec<u32> = Vec::new();
+    let mut pending: DepthStore<u32> = DepthStore::new();
+    let mut committed: DepthStore<u32> = DepthStore::new();
+    let mut sampled: DepthStore<u32> = DepthStore::new();
+    let mut retained = RetainedTargets::new();
+    // A staged store overlapping a committed surface retires
+    // it at stage time: a later load of the committed key in
+    // the same chain starts cleared, never resurrecting the
+    // shadow the store overwrote.
+    committed.record(key_a, 0, 10, 256, &mut |p| destroyed.push(p));
+    stage_depth(
+        &mut pending,
+        &mut committed,
+        &mut sampled,
+        &mut retained,
+        key_b,
+        0,
+        11,
+        256,
+        &mut |p| destroyed.push(p),
+    );
+    assert_eq!(depth_load(&pending, &committed, &key_a), None);
+    assert_eq!(depth_load(&pending, &committed, &key_b), Some(&11));
+    assert_eq!(destroyed, [10]);
+    // Staging the committed key itself shadows it without
+    // destroying it, and a later overlapping store then
+    // retires both: the committed surface does not resurrect
+    // behind the staged one it was shadowed by.
+    pending.discard(&mut |p| destroyed.push(p));
+    committed.record(key_a, 0, 12, 256, &mut |p| destroyed.push(p));
+    stage_depth(
+        &mut pending,
+        &mut committed,
+        &mut sampled,
+        &mut retained,
+        key_a,
+        0,
+        13,
+        256,
+        &mut |p| destroyed.push(p),
+    );
+    assert_eq!(depth_load(&pending, &committed, &key_a), Some(&13));
+    assert_eq!(committed.peek(&key_a), Some(&12));
+    stage_depth(
+        &mut pending,
+        &mut committed,
+        &mut sampled,
+        &mut retained,
+        key_b,
+        0,
+        14,
+        256,
+        &mut |p| destroyed.push(p),
+    );
+    assert_eq!(depth_load(&pending, &committed, &key_a), None);
+    assert_eq!(depth_load(&pending, &committed, &key_b), Some(&14));
+    assert!(destroyed.contains(&12) && destroyed.contains(&13));
+    pending.discard(&mut |p| destroyed.push(p));
+
+    // A depth store retires retained colour it overlaps at
+    // stage time and leaves an adjacent image standing.
+    let colour = (0x2000, 8, 4, 8, 0, false);
+    let adjacent_colour = (0x20c0, 8, 4, 8, 0, false);
+    retained.record(colour, &[255, 0, 0, 255].repeat(32));
+    retained.record(adjacent_colour, &[0, 255, 0, 255].repeat(32));
+    stage_depth(
+        &mut pending,
+        &mut committed,
+        &mut sampled,
+        &mut retained,
+        depth_key(0x2040, 8, 4, format),
+        0,
+        15,
+        256,
+        &mut |p| destroyed.push(p),
+    );
+    assert!(matches!(
+        retained.start(colour, [0.0; 4], false),
+        ColourStart::Clear(_)
+    ));
+    assert!(matches!(
+        retained.start(adjacent_colour, [0.0; 4], false),
+        ColourStart::Load(_)
+    ));
+    // Colour recorded at commit from a pass the store
+    // followed is retired by the depth commit behind it,
+    // while the adjacent image and the depth both stand.
+    retained.record(colour, &[255, 0, 0, 255].repeat(32));
+    commit_depth(
+        &mut pending,
+        &mut committed,
+        &mut retained,
+        &mut |p| destroyed.push(p),
+    );
+    assert!(matches!(
+        retained.start(colour, [0.0; 4], false),
+        ColourStart::Clear(_)
+    ));
+    assert!(matches!(
+        retained.start(adjacent_colour, [0.0; 4], false),
+        ColourStart::Load(_)
+    ));
+    assert_eq!(
+        committed.peek(&depth_key(0x2040, 8, 4, format)),
+        Some(&15)
+    );
+
+    // A colour write retires pending and committed depth
+    // and retained colour it overlaps, sparing only the
+    // same pass's staged store.
+    retained.record(
+        (0x3000, 8, 4, 8, 0, false),
+        &[255, 0, 0, 255].repeat(32),
+    );
+    retained.record(
+        (0x3080, 8, 4, 8, 0, false),
+        &[0, 255, 0, 255].repeat(32),
+    );
+    let key_c = depth_key(0x3000, 2, 4, format);
+    let key_d = depth_key(0x3040, 8, 4, format);
+    committed.record(key_c, 0, 16, 256, &mut |p| destroyed.push(p));
+    pending.stage(key_d, 0, 17, 256, &mut |p| destroyed.push(p));
+    colour_written(
+        &mut pending,
+        &mut committed,
+        &mut sampled,
+        &mut retained,
+        0x3000,
+        128,
+        Some(key_d),
+        None,
+        &mut |p| destroyed.push(p),
+    );
+    assert_eq!(depth_load(&pending, &committed, &key_c), None);
+    assert_eq!(depth_load(&pending, &committed, &key_d), Some(&17));
+    assert!(matches!(
+        retained.start((0x3000, 8, 4, 8, 0, false), [0.0; 4], false),
+        ColourStart::Clear(_)
+    ));
+    assert!(matches!(
+        retained.start((0x3080, 8, 4, 8, 0, false), [0.0; 4], false),
+        ColourStart::Load(_)
+    ));
+    colour_written(
+        &mut pending,
+        &mut committed,
+        &mut sampled,
+        &mut retained,
+        0x3000,
+        128,
+        None,
+        None,
+        &mut |p| destroyed.push(p),
+    );
+    assert_eq!(depth_load(&pending, &committed, &key_d), None);
+
+    // Recording colour at commit retires committed depth it
+    // overlaps and leaves an adjacent surface standing; a
+    // pending store staged after the colour pass is the
+    // later write and survives the record.
+    committed.record(key_c, 0, 18, 256, &mut |p| destroyed.push(p));
+    let adjacent_depth = depth_key(0x3080, 8, 4, format);
+    committed.record(adjacent_depth, 0, 19, 256, &mut |p| destroyed.push(p));
+    stage_depth(
+        &mut pending,
+        &mut committed,
+        &mut sampled,
+        &mut retained,
+        depth_key(0x4000, 8, 4, format),
+        0,
+        20,
+        256,
+        &mut |p| destroyed.push(p),
+    );
+    record_colour(
+        &mut retained,
+        &mut committed,
+        (0x3000, 8, 4, 8, 0, false),
+        &[255, 0, 0, 255].repeat(32),
+        &mut |p| destroyed.push(p),
+    );
+    assert_eq!(committed.peek(&key_c), None);
+    assert_eq!(committed.peek(&adjacent_depth), Some(&19));
+    assert_eq!(
+        depth_load(&pending, &committed, &depth_key(0x4000, 8, 4, format)),
+        Some(&20)
+    );
+    // A depth store marks the chain colour images it
+    // overlaps superseded, its own pass's included, and
+    // leaves an adjacent image live.
+    let ranges = [(0x5000, 128), (0x50c0, 128), (0x5040, 128)];
+    let mut live = [true, true, true];
+    mark_superseded(&ranges, &mut live, 0x5040, 128);
+    assert_eq!(live, [false, true, false]);
+}
+
+#[test]
+fn guest_state_tables_map_exactly() {
+    assert_eq!(compare_op(0), vk::CompareOp::NEVER);
+    assert_eq!(compare_op(3), vk::CompareOp::LESS_OR_EQUAL);
+    assert_eq!(compare_op(7), vk::CompareOp::ALWAYS);
+    assert_eq!(stencil_op(2), vk::StencilOp::REPLACE);
+    assert_eq!(stencil_op(6), vk::StencilOp::INCREMENT_AND_WRAP);
+    assert_eq!(blend_factor(10), Some(vk::BlendFactor::SRC_ALPHA_SATURATE));
+    assert_eq!(blend_factor(11), None);
+    assert_eq!(
+        blend_component(0, 11, 11),
+        Some((
+            vk::BlendFactor::ONE,
+            vk::BlendFactor::ZERO,
+            vk::BlendOp::ADD
+        ))
+    );
+    assert_eq!(
+        blend_component(4, 11, 11),
+        Some((vk::BlendFactor::ONE, vk::BlendFactor::ONE, vk::BlendOp::MIN))
+    );
+    assert_eq!(blend_component(6, 1, 1), None);
+    // Alpha is the low colour-mask bit.
+    assert_eq!(colour_write_mask(0x1, true), vk::ColorComponentFlags::A);
+    assert_eq!(
+        colour_write_mask(0xe, true),
+        vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B
+    );
+    assert_eq!(
+        colour_write_mask(0xf, false),
+        vk::ColorComponentFlags::empty()
+    );
+    assert_eq!(cull_flags(1), Some(vk::CullModeFlags::BACK));
+    assert_eq!(cull_flags(2), Some(vk::CullModeFlags::FRONT));
+    assert_eq!(cull_flags(3), None);
+    assert_eq!(
+        address_mode(1),
+        Some(vk::SamplerAddressMode::MIRRORED_REPEAT)
+    );
+    assert_eq!(address_mode(5), None);
+    let attach = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT;
+    assert_eq!(
+        choose_gxm_depth_format(&[
+            (vk::Format::D32_SFLOAT, attach),
+            (vk::Format::D24_UNORM_S8_UINT, attach),
+        ]),
+        Some(vk::Format::D24_UNORM_S8_UINT)
+    );
+}
+
+#[test]
+fn chain_shape_and_substitution_are_exact() {
+    let first = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    // A second pass into the exact same target composes onto
+    // the first pass's image instead of clearing over it.
+    let same = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    assert_eq!(chain_shape(&[first.clone(), same]), Ok(()));
+    // The same address under a different extent, pitch or
+    // storage format reinterprets the image: refused, because
+    // the readback seeding a composition names one exact surface.
+    for mutate in [
+        (|target: &mut RttTarget| target.height = 2) as fn(&mut RttTarget),
+        |target: &mut RttTarget| target.stride_px = 16,
+        |target: &mut RttTarget| target.format = 0x0010_0000,
+    ] {
+        let mut reinterpreted = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+        mutate(reinterpreted.target.as_mut().expect("target"));
+        assert_eq!(
+            chain_shape(&[first.clone(), reinterpreted]),
+            Err(IneligibleReason::ChainShape)
+        );
+    }
+    // An empty intermediate pass leaves its surface untouched on
+    // hardware; clearing it here would invent pixels.
+    let mut empty = scene(vec![]);
+    empty.target.as_mut().expect("target").data_addr = 0x3000;
+    assert_eq!(
+        chain_shape(&[empty, first.clone()]),
+        Err(IneligibleReason::ChainShape)
+    );
+    // Sampling the earlier target substitutes only the exact
+    // live target: same extent and guest bytes nothing wrote.
+    let composite = |width: u32, height: u32, unwritten: bool| {
+        let mut draw = textured_draw(2, 0.25, 0.75);
+        let tex = &mut Arc::make_mut(
+            &mut draw.gxp.as_mut().expect("gxp").textures,
+        )[0]
+            .tex;
+        tex.data_addr = 0x1000;
+        tex.width = width;
+        tex.height = height;
+        tex.rgba = Texels::ready(vec![0; width as usize * height as usize * 4]);
+        tex.guest_bytes_unwritten = unwritten;
+        tex.base_format = 0x0c;
+        tex.row_bytes = width * 4;
+        tex.gamma = true;
+        let mut scene = scene(vec![draw]);
+        scene.target.as_mut().expect("target").data_addr = 0x3000;
+        scene
+    };
+    assert_eq!(
+        chain_shape(&[first.clone(), composite(2, 1, true)]),
+        Err(IneligibleReason::Texture)
+    );
+    assert_eq!(
+        chain_shape(&[first.clone(), composite(8, 4, false)]),
+        Err(IneligibleReason::Texture)
+    );
+    let chain = [first.clone(), composite(8, 4, true)];
+    assert_eq!(chain_shape(&chain), Ok(()));
+    // Substitution carries the rendered pixels and clears the
+    // stale-bytes witness, keeping the binding's gamma mode.
+    let rendered = [GxmChainTarget {
+        data_addr: 0x1000,
+        width: 8,
+        height: 4,
+        rgba: [255, 0, 0, 255].repeat(32),
+        depth_writeback: None,
+    }];
+    let substituted =
+        substitute_rendered(&chain[1], &rendered, &[true], &mut RetainedTargets::new())
+            .expect("exact");
+    let tex = &substituted.draws[0]
+        .gxp
+        .as_ref()
+        .expect("gxp")
+        .textures[0]
+        .tex;
+    assert_eq!(&tex.rgba[..4], &[255, 0, 0, 255]);
+    assert!(!tex.guest_bytes_unwritten);
+    assert!(tex.gamma);
+    // A target composed into twice substitutes its latest
+    // image, never the first pass's.
+    let composed = [
+        rendered[0].clone(),
+        GxmChainTarget {
+            rgba: [0, 255, 0, 255].repeat(32),
+            ..rendered[0].clone()
+        },
+    ];
+    let substituted =
+        substitute_rendered(&chain[1], &composed, &[true, true], &mut RetainedTargets::new())
+            .expect("exact");
+    let tex = &substituted.draws[0]
+        .gxp
+        .as_ref()
+        .expect("gxp")
+        .textures[0]
+        .tex;
+    assert_eq!(&tex.rgba[..4], &[0, 255, 0, 255]);
+    // A target a later depth store superseded no longer
+    // substitutes: the sample keeps its guest bytes rather
+    // than the image the depth write replaced.
+    let substituted = substitute_rendered(
+        &chain[1],
+        &rendered,
+        &[false],
+        &mut RetainedTargets::new(),
+    )
+    .expect("exact");
+    let tex = &substituted.draws[0]
+        .gxp
+        .as_ref()
+        .expect("gxp")
+        .textures[0]
+        .tex;
+    assert!(tex.rgba.iter().all(|byte| *byte == 0));
+    assert!(tex.guest_bytes_unwritten);
+    // Across frames, a sample of a target an earlier frame
+    // rendered substitutes its retained image when the guest
+    // bytes were never written; written guest bytes stand.
+    let mut retained = RetainedTargets::new();
+    retained.record((0x1000, 8, 4, 8, 0, false), &[0, 0, 255, 255].repeat(32));
+    let substituted = substitute_rendered(&chain[1], &[], &[], &mut retained).expect("exact");
+    let tex = &substituted.draws[0]
+        .gxp
+        .as_ref()
+        .expect("gxp")
+        .textures[0]
+        .tex;
+    assert_eq!(&tex.rgba[..4], &[0, 0, 255, 255]);
+    assert!(!tex.guest_bytes_unwritten);
+    let written = composite(8, 4, false);
+    let substituted = substitute_rendered(&written, &[], &[], &mut retained).expect("exact");
+    assert!(
+        substituted.draws[0]
+            .gxp
+            .as_ref()
+            .expect("gxp")
+            .textures[0]
+            .tex
+            .rgba
+            .iter()
+            .all(|byte| *byte == 0)
+    );
+    // Sampling an earlier depth plane through a colour
+    // descriptor is not the plane sample: refused.
+    let mut depth_first = first.clone();
+    depth_first.depth_addr = 0x4000;
+    let mut depth_sample = composite(8, 4, true);
+    Arc::make_mut(
+        &mut depth_sample.draws[0]
+            .gxp
+            .as_mut()
+            .expect("gxp")
+            .textures,
+    )[0]
+        .tex
+        .data_addr = 0x4000;
+    assert_eq!(
+        chain_shape(&[depth_first, depth_sample]),
+        Err(IneligibleReason::Texture)
+    );
+    // A texture offset into the earlier depth plane refuses too.
+    let mut depth_offset = composite(8, 4, true);
+    Arc::make_mut(
+        &mut depth_offset.draws[0]
+            .gxp
+            .as_mut()
+            .expect("gxp")
+            .textures,
+    )[0]
+        .tex
+        .data_addr = 0x4040;
+    let mut depth_first = first.clone();
+    depth_first.depth_addr = 0x4000;
+    assert_eq!(
+        chain_shape(&[depth_first, depth_offset]),
+        Err(IneligibleReason::Texture)
+    );
+    // Distinct but overlapping targets compose: refused.
+    let mut tile = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    tile.target.as_mut().expect("target").data_addr = 0x1040;
+    assert_eq!(
+        chain_shape(&[first.clone(), tile]),
+        Err(IneligibleReason::ChainShape)
+    );
+    // A reinterpreted sampling format is not the identity
+    // readback: refused.
+    let mut reinterpreted = composite(8, 4, true);
+    Arc::make_mut(
+        &mut reinterpreted.draws[0]
+            .gxp
+            .as_mut()
+            .expect("gxp")
+            .textures,
+    )[0]
+        .tex
+        .swizzle = 1;
+    assert_eq!(
+        chain_shape(&[first.clone(), reinterpreted]),
+        Err(IneligibleReason::Texture)
+    );
+    // A narrower base format or a different row pitch at the
+    // same extent reinterprets the target: refused.
+    for mutate in [
+        (|tex: &mut GxmTexture| tex.base_format = 0x07) as fn(&mut GxmTexture),
+        |tex: &mut GxmTexture| tex.row_bytes = 64,
+    ] {
+        let mut bound = composite(8, 4, true);
+        mutate(
+            &mut Arc::make_mut(
+                &mut bound.draws[0].gxp.as_mut().expect("gxp").textures,
+            )[0]
+                .tex,
+        );
+        assert_eq!(
+            chain_shape(&[first.clone(), bound]),
+            Err(IneligibleReason::Texture)
+        );
+    }
+    // A scene whose draws all skip is exactly its clear and is
+    // never drawn or written back as a target.
+    let mut skipped = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    skipped.draws[0].gxp.as_mut().expect("gxp").index_count = 0;
+    assert_eq!(
+        chain_shape(&[skipped]),
+        Err(IneligibleReason::ChainShape)
+    );
+    // The live builder leaves the fixed-function count at zero
+    // for shader draws; the GXP count is the draw's own.
+    assert_eq!(effective_index_count(&first.draws[0]), 3);
+    assert!(scene_draws_anything(&first, 8, 4));
+}
+
+#[test]
+fn depth_sampling_shape_and_conversion_are_exact() {
+    // A reader naming the writer's planes by exact descriptor.
+    let plane_draw = |addr: u32, base_format: u32, selector: u32, row_bytes: u32| {
+        let mut draw = textured_draw(2, 0.0, 1.0);
+        let tex = &mut Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = addr;
+        tex.width = 8;
+        tex.height = 4;
+        tex.rgba = Texels::ready(vec![0; 8 * 4 * 4]);
+        tex.guest_bytes_unwritten = true;
+        tex.base_format = base_format;
+        tex.swizzle = selector << 12;
+        tex.row_bytes = row_bytes;
+        draw
+    };
+    let reader = |draw: GxmDraw| {
+        let mut scene = scene(vec![draw]);
+        scene.target.as_mut().expect("target").data_addr = 0x3000;
+        scene
+    };
+    let mut writer = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    writer.depth_addr = 0x4000;
+    writer.stencil_addr = 0x5000;
+    // F32 and F32M depth, X8U24 depth-stencil and a U8
+    // stencil plane each sample exactly.
+    for (addr, base, selector, row) in [
+        (0x4000, 0x12, 0, 32),
+        (0x4000, 0x13, 5, 32),
+        (0x4000, 0x15, 1, 32),
+        (0x5000, 0x00, 5, 8),
+    ] {
+        assert_eq!(
+            chain_shape(&[
+                writer.clone(),
+                reader(plane_draw(addr, base, selector, row))
+            ]),
+            Ok(()),
+            "base {base:#x} selector {selector}"
+        );
+    }
+    // Every inexact spelling refuses whole: a written guest
+    // buffer, gamma decode, a mip chain, a cube, a padded
+    // pitch, an unestablished X8U24 selector, another
+    // extent, and a colour format at the plane.
+    for mutate in [
+        (|tex: &mut GxmTexture| tex.guest_bytes_unwritten = false) as fn(&mut GxmTexture),
+        |tex: &mut GxmTexture| tex.gamma = true,
+        |tex: &mut GxmTexture| tex.levels = 2,
+        |tex: &mut GxmTexture| tex.faces = 6,
+        |tex: &mut GxmTexture| tex.row_bytes = 64,
+        |tex: &mut GxmTexture| tex.height = 2,
+        |tex: &mut GxmTexture| tex.base_format = 0x0c,
+    ] {
+        let mut bound = plane_draw(0x4000, 0x12, 0, 32);
+        mutate(&mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex);
+        assert_eq!(
+            chain_shape(&[writer.clone(), reader(bound)]),
+            Err(IneligibleReason::Texture)
+        );
+    }
+    assert_eq!(
+        chain_shape(&[writer.clone(), reader(plane_draw(0x4000, 0x15, 2, 32))]),
+        Err(IneligibleReason::Texture)
+    );
+    // The plane address inside the writer's colour range
+    // still samples the plane: exact depth identity is
+    // judged before the colour range that contains it.
+    let mut beside = writer.clone();
+    beside.depth_addr = 0x1040;
+    assert_eq!(
+        chain_shape(&[beside, reader(plane_draw(0x1040, 0x12, 0, 32))]),
+        Ok(())
+    );
+    // Colour and depth at one address is ambiguous and
+    // refuses, whichever image the binding meant.
+    let mut aliased = writer.clone();
+    aliased.depth_addr = 0x1000;
+    assert_eq!(
+        chain_shape(&[aliased, reader(plane_draw(0x1000, 0x12, 0, 32))]),
+        Err(IneligibleReason::Texture)
+    );
+    // The spec table itself: plane, format and selector are
+    // read off the descriptor, nothing else.
+    let bound = plane_draw(0x5000, 0x00, 7, 8);
+    assert_eq!(
+        depth_sample_spec(&bound.gxp.as_ref().expect("gxp").textures[0].tex),
+        Some(DepthSampleSpec {
+            plane: DepthPlane::Stencil,
+            base_format: 0x00,
+            selector: 7,
+        })
+    );
+    // Every conversion shader translates, and the routing
+    // spells the guest texel: SWIZZLE1 for the single lanes,
+    // SD/DS over a 24-bit depth for X8U24.
+    for (plane, base, selector, routing) in [
+        (DepthPlane::Depth, 0x12, 0, "vec4<f32>(d, 0.0, 0.0, 1.0)"),
+        (DepthPlane::Depth, 0x13, 5, "vec4<f32>(d, d, d, 1.0)"),
+        (DepthPlane::Depth, 0x15, 0, "vec4<f32>(s, d24, 0.0, 1.0)"),
+        (DepthPlane::Depth, 0x15, 1, "vec4<f32>(d24, s, 0.0, 1.0)"),
+        (DepthPlane::Stencil, 0x00, 6, "vec4<f32>(0.0, 0.0, 0.0, s)"),
+    ] {
+        let spec = DepthSampleSpec {
+            plane,
+            base_format: base,
+            selector,
+        };
+        assert_eq!(depth_convert_routing(spec), routing);
+        assert!(
+            wgsl_to_spirv(&depth_convert_wgsl(spec)).is_ok(),
+            "conversion for base {base:#x} selector {selector} translates"
+        );
+    }
+}
+
+#[test]
+fn sampled_depth_lookup_and_invalidation_are_exact() {
+    let format = vk::Format::D32_SFLOAT_S8_UINT;
+    let key = depth_key(0x4000, 8, 4, format);
+    let mut destroyed: Vec<u32> = Vec::new();
+    let mut sampled: DepthStore<u32> = DepthStore::new();
+    let mut pending: DepthStore<u32> = DepthStore::new();
+    let mut committed: DepthStore<u32> = DepthStore::new();
+    let mut retained = RetainedTargets::new();
+    committed.record(key, 0x5000, 3, 256, &mut |p| destroyed.push(p));
+    pending.stage(key, 0x5000, 2, 256, &mut |p| destroyed.push(p));
+    sampled.stage(key, 0x5000, 1, 256, &mut |p| destroyed.push(p));
+    // Newest first: the sampled surface, then the staged
+    // store, then the committed one, by either plane.
+    for plane in [DepthPlane::Depth, DepthPlane::Stencil] {
+        let addr = if plane == DepthPlane::Depth {
+            0x4000
+        } else {
+            0x5000
+        };
+        assert_eq!(
+            depth_sample_lookup(&sampled, &pending, &committed, addr, 8, 4, plane)
+                .map(|(source, _, payload)| (source, *payload)),
+            Some((DepthSampleSource::Sampled, 1))
+        );
+    }
+    // Another extent at the plane is another surface.
+    assert_eq!(
+        depth_sample_lookup(
+            &sampled,
+            &pending,
+            &committed,
+            0x4000,
+            4,
+            4,
+            DepthPlane::Depth
+        ),
+        None
+    );
+    sampled.discard(&mut |p| destroyed.push(p));
+    assert_eq!(
+        depth_sample_lookup(
+            &sampled,
+            &pending,
+            &committed,
+            0x4000,
+            8,
+            4,
+            DepthPlane::Depth
+        )
+        .map(|(source, _, payload)| (source, *payload)),
+        Some((DepthSampleSource::Pending, 2))
+    );
+    // A colour write over the stencil plane alone retires
+    // every store's surface, so no older depth resurrects
+    // behind the plane the colour replaced.
+    colour_written(
+        &mut pending,
+        &mut committed,
+        &mut sampled,
+        &mut retained,
+        0x5000,
+        32,
+        None,
+        None,
+        &mut |p| destroyed.push(p),
+    );
+    assert_eq!(
+        depth_sample_lookup(
+            &sampled,
+            &pending,
+            &committed,
+            0x4000,
+            8,
+            4,
+            DepthPlane::Depth
+        ),
+        None
+    );
+    // Keeping a surface for a sample does not retire the
+    // committed hand-off at its address, and a later store
+    // retires the sampled surface it supersedes.
+    committed.record(key, 0x5000, 3, 256, &mut |p| destroyed.push(p));
+    sampled.stage(key, 0x5000, 1, 256, &mut |p| destroyed.push(p));
+    assert_eq!(committed.peek(&key), Some(&3));
+    stage_depth(
+        &mut pending,
+        &mut committed,
+        &mut sampled,
+        &mut retained,
+        key,
+        0x5000,
+        4,
+        256,
+        &mut |p| destroyed.push(p),
+    );
+    assert_eq!(sampled.peek(&key), None);
+    assert_eq!(
+        depth_sample_lookup(
+            &sampled,
+            &pending,
+            &committed,
+            0x5000,
+            8,
+            4,
+            DepthPlane::Stencil
+        )
+        .map(|(source, _, payload)| (source, *payload)),
+        Some((DepthSampleSource::Pending, 4))
+    );
+}
+
+fn vertex_program() -> Vec<u8> {
+    let (pa, o) = (Bank::PrimaryAttr, Bank::Output);
+    let mv = |dest: u8, src: u8| {
+        asm::mov(false, Dest::new(o, dest), [true; 4], Src::reg(pa, src)).expect("mov")
+    };
+    gxpwrite::write(
+        &ProgramSpec::vertex(vec![mv(0, 0), mv(4, 4)])
+            .with_parameters(vec![
+                ParamSpec::attribute("IN.position", 0, 4),
+                ParamSpec::attribute("IN.color", 4, 4),
+            ])
+            .with_default_uniform_regs(16)
+            .with_containers(vec![
+                ContainerSpec {
+                    index: 14,
+                    base_sa: 0,
+                    size_regs: 16,
+                },
+                ContainerSpec {
+                    index: 16,
+                    base_sa: 16,
+                    size_regs: 4,
+                },
+            ])
+            .with_registers(8, 20, 8)
+            .with_outputs(VertexOutputs {
+                color0: false,
+                texcoords: vec![(0, 4)],
+            }),
+    )
+}
+
+fn colour_fragment() -> Vec<u8> {
+    let pack = asm::pack(
+        Dest::new(Bank::Output, 0),
+        asm::PackFmt::U8,
+        Bank::PrimaryAttr,
+        0,
+        asm::PackFmt::F32,
+        [0, 1, 2, 3],
+        [true; 4],
+        true,
+    )
+    .expect("pack");
+    gxpwrite::write(
+        &ProgramSpec::fragment(vec![pack])
+            .with_interpolants(vec![InterpolantSpec::texcoord(0, 4)])
+            .with_default_uniform_regs(16)
+            .with_containers(vec![
+                ContainerSpec {
+                    index: 14,
+                    base_sa: 0,
+                    size_regs: 16,
+                },
+                ContainerSpec {
+                    index: 16,
+                    base_sa: 16,
+                    size_regs: 4,
+                },
+            ])
+            .with_registers(4, 20, 8),
+    )
+}
+
+fn texture_fragment() -> Vec<u8> {
+    sampler_fragment(2, false)
+}
+
+fn cube_fragment() -> Vec<u8> {
+    sampler_fragment(3, true)
+}
+
+fn sampler_fragment(coords: u8, cube: bool) -> Vec<u8> {
+    let sample =
+        asm::tex(Dest::new(Bank::Temp, 0), 12, Bank::PrimaryAttr, 0, coords).expect("tex");
+    let mut sampler = ParamSpec::sampler("tex0", 0);
+    sampler.sampler_cube = cube;
+    let pack = asm::pack(
+        Dest::new(Bank::Output, 0),
+        asm::PackFmt::U8,
+        Bank::Temp,
+        0,
+        asm::PackFmt::F32,
+        [0, 1, 2, 3],
+        [true; 4],
+        true,
+    )
+    .expect("pack");
+    gxpwrite::write(
+        &ProgramSpec::fragment(vec![sample, pack])
+            .with_parameters(vec![sampler])
+            .with_interpolants(vec![InterpolantSpec::texcoord(0, 4)])
+            .with_texture_control(vec![(4, 0)])
+            .with_default_uniform_regs(16)
+            .with_containers(vec![
+                ContainerSpec {
+                    index: 14,
+                    base_sa: 0,
+                    size_regs: 16,
+                },
+                ContainerSpec {
+                    index: 16,
+                    base_sa: 16,
+                    size_regs: 4,
+                },
+                ContainerSpec {
+                    index: 19,
+                    base_sa: 20,
+                    size_regs: 8,
+                },
+            ])
+            .with_registers(4, 28, 8),
+    )
+}
+
+fn uniform_pair() -> (Vec<u8>, Vec<u8>) {
+    let vertex = gxpwrite::write(
+        &ProgramSpec::vertex(vec![
+            asm::mov(
+                false,
+                Dest::new(Bank::Output, 0),
+                [true; 4],
+                Src::reg(Bank::PrimaryAttr, 0),
+            )
+            .expect("mov"),
+            asm::mov(
+                false,
+                Dest::new(Bank::Output, 4),
+                [true; 4],
+                Src::reg(Bank::SecondaryAttr, 16),
+            )
+            .expect("mov"),
+        ])
+        .with_parameters(vec![
+            ParamSpec::attribute("IN.position", 0, 4),
+            ParamSpec::uniform("u_colour", 16, 4),
+        ])
+        .with_default_uniform_regs(32)
+        .with_containers(vec![
+            ContainerSpec {
+                index: 14,
+                base_sa: 0,
+                size_regs: 32,
+            },
+            ContainerSpec {
+                index: 16,
+                base_sa: 32,
+                size_regs: 4,
+            },
+        ])
+        .with_registers(4, 36, 8)
+        .with_outputs(VertexOutputs {
+            color0: false,
+            texcoords: vec![(0, 4)],
+        }),
+    );
+    let pack = asm::pack(
+        Dest::new(Bank::Output, 0),
+        asm::PackFmt::U8,
+        Bank::SecondaryAttr,
+        16,
+        asm::PackFmt::F32,
+        [0, 1, 2, 3],
+        [true; 4],
+        true,
+    )
+    .expect("pack");
+    let fragment = gxpwrite::write(
+        &ProgramSpec::fragment(vec![pack])
+            .with_parameters(vec![ParamSpec::uniform("u_colour", 16, 4)])
+            .with_interpolants(vec![InterpolantSpec::texcoord(0, 4)])
+            .with_default_uniform_regs(32)
+            .with_containers(vec![
+                ContainerSpec {
+                    index: 14,
+                    base_sa: 0,
+                    size_regs: 32,
+                },
+                ContainerSpec {
+                    index: 16,
+                    base_sa: 32,
+                    size_regs: 4,
+                },
+            ])
+            .with_registers(4, 36, 8),
+    );
+    (vertex, fragment)
+}
+
+fn vertices(colour: [f32; 4]) -> Vec<u8> {
+    vertices_at(
+        [
+            [-1.0, -1.0, 0.0, 1.0],
+            [3.0, -1.0, 0.0, 1.0],
+            [-1.0, 3.0, 0.0, 1.0],
+        ],
+        colour,
+    )
+}
+
+fn vertices_at<const N: usize>(positions: [[f32; 4]; N], colour: [f32; 4]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for position in positions {
+        for value in position.into_iter().chain(colour) {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn textured_draw(addr_mode: u32, uv_left: f32, uv_right: f32) -> GxmDraw {
+    let mut textured = draw([0.0; 4]);
+    let gxp = textured.gxp.as_mut().expect("gxp");
+    gxp.fprog = texture_fragment().into();
+    let corners: [([f32; 4], [f32; 4]); 4] = [
+        ([-1.0, -1.0, 0.0, 1.0], [uv_left, 0.5, 0.0, 1.0]),
+        ([1.0, -1.0, 0.0, 1.0], [uv_right, 0.5, 0.0, 1.0]),
+        ([1.0, 1.0, 0.0, 1.0], [uv_right, 0.5, 0.0, 1.0]),
+        ([-1.0, 1.0, 0.0, 1.0], [uv_left, 0.5, 0.0, 1.0]),
+    ];
+    let mut bytes = Vec::new();
+    for (position, uv) in corners {
+        for value in position.into_iter().chain(uv) {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    gxp.vertices = bytes.into();
+    gxp.indices = [0u32, 1, 2, 0, 2, 3]
+        .iter()
+        .flat_map(|i| i.to_le_bytes())
+        .collect::<Vec<_>>()
+        .into();
+    gxp.index_count = 6;
+    gxp.textures = Arc::from([GxpTex {
+        unit: 0,
+        lod_bias: 0.0,
+        tex: GxmTexture {
+            key: 0x5eed,
+            data_addr: 0x2000,
+            width: 2,
+            height: 1,
+            faces: 1,
+            rgba: Texels::ready(vec![255, 0, 0, 255, 0, 255, 0, 255]),
+            texel: TexelSeam::Rgba8,
+            base_format: 0,
+            swizzle: 0,
+            guest_bytes_unwritten: false,
+            row_bytes: 8,
+            min_filter_linear: false,
+            mag_filter_linear: false,
+            addr_mode_u: addr_mode,
+            addr_mode_v: 2,
+            lod_min: 0,
+            gamma: false,
+            levels: 1,
+            mip_filter: 0,
+            compressed: None,
+            raw: None,
+            planar_yuv: None,
+        },
+    }]);
+    textured
+}
+
+/// A fullscreen quad sampling a cube map along `direction`,
+/// every face a solid colour in +X, -X, +Y, -Y, +Z, -Z
+/// order.
+fn cube_draw(direction: [f32; 3]) -> GxmDraw {
+    let mut textured = textured_draw(2, 0.0, 0.0);
+    let gxp = textured.gxp.as_mut().expect("gxp");
+    gxp.fprog = cube_fragment().into();
+    let corners: [[f32; 4]; 4] = [
+        [-1.0, -1.0, 0.0, 1.0],
+        [1.0, -1.0, 0.0, 1.0],
+        [1.0, 1.0, 0.0, 1.0],
+        [-1.0, 1.0, 0.0, 1.0],
+    ];
+    let mut bytes = Vec::new();
+    for position in corners {
+        for value in position
+            .into_iter()
+            .chain([direction[0], direction[1], direction[2], 1.0])
+        {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    gxp.vertices = bytes.into();
+    let faces: [[u8; 4]; 6] = [
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 255, 0, 255],
+        [0, 255, 255, 255],
+        [255, 0, 255, 255],
+    ];
+    let tex = &mut Arc::make_mut(&mut gxp.textures)[0].tex;
+    tex.width = 2;
+    tex.height = 2;
+    tex.faces = 6;
+    tex.row_bytes = 8;
+    tex.rgba = Texels::ready(
+        faces
+            .into_iter()
+            .flat_map(|face| face.repeat(4))
+            .collect(),
+    );
+    textured
+}
+
+fn draw(colour: [f32; 4]) -> GxmDraw {
+    let stencil = [
+        7 << 25,
+        0,
+        0,
+        0,
+        0xff,
+        0xff,
+        0,
+        7 << 25,
+        0,
+        0,
+        0,
+        0xff,
+        0xff,
+        0,
+    ];
+    GxmDraw {
+        space: DrawSpace::Ndc,
+        vertices: Vec::new(),
+        indices: Vec::new(),
+        index_count: 0,
+        texture: None,
+        material: GxmMaterial::default(),
+        opaque: true,
+        exposure: 1.0,
+        gxp: Some(GxpRecompile {
+            vprog: vertex_program().into(),
+            fprog: colour_fragment().into(),
+            fprog_patched_vprog: Arc::from([]),
+            vert_sa: vec![0u8; 128].into(),
+            frag_sa: vec![0u8; 128].into(),
+            frag_sa_addr: 0,
+            mem_windows: Vec::new(),
+            frag_mem_windows: Vec::new(),
+            frag_store_windows: Vec::new(),
+            vertices: vertices(colour).into(),
+            vertex_stride: 32,
+            attributes: Arc::from([
+                GxpAttr {
+                    reg_index: 0,
+                    offset: 0,
+                    gxm_format: 9,
+                    components: 4,
+                },
+                GxpAttr {
+                    reg_index: 4,
+                    offset: 16,
+                    gxm_format: 9,
+                    components: 4,
+                },
+            ]),
+            indices: [0u32, 1, 2]
+                .iter()
+                .flat_map(|i| i.to_le_bytes())
+                .collect::<Vec<_>>()
+                .into(),
+            index_count: 3,
+            index_u32: true,
+            primitive: 0,
+            textures: Arc::from([]),
+            vertex_textures: Arc::from([]),
+            depth_write: true,
+            depth_func: 3 << 22,
+            depth_bias: (0, 0),
+            cull_mode: 0,
+            fragment_program_enabled: true,
+            fprog_header: 0,
+            blend: false,
+            blend_state: [15, 0, 0, 0, 0, 0, 0],
+            viewport: [4.0, 4.0, 2.0, -2.0, 0.5, 0.5],
+            viewport_enable: 0,
+            stencil,
+            two_sided: false,
+        }),
+        shader_only: true,
+        region_clip: RegionClip {
+            mode: RegionClip::NONE,
+            rect: [0; 4],
+        },
+        viewport: [4.0, 4.0, 2.0, -2.0, 0.5, 0.5],
+        viewport_enable: 0,
+        stencil,
+        two_sided: false,
+    }
+}
+
+fn scene(draws: Vec<GxmDraw>) -> RenderScene {
+    RenderScene {
+        draws,
+        target: Some(RttTarget {
+            data_addr: 0x1000,
+            width: 8,
+            height: 4,
+            format: 0,
+            gamma: false,
+            msaa_downscale: false,
+            multisample: 0,
+            stride_px: 8,
+        }),
+        depth_clear: 1.0,
+        ..RenderScene::default()
+    }
+}
+
+fn drawn(outcome: GxmSceneOutcome) -> Vec<u8> {
+    match outcome {
+        GxmSceneOutcome::Drawn(pixels) => pixels,
+        GxmSceneOutcome::Ineligible(reason) => panic!("scene refused: {}", reason.as_str()),
+    }
+}
+
+fn chain_drawn(outcome: GxmChainOutcome) -> Vec<GxmChainTarget> {
+    match outcome {
+        GxmChainOutcome::Drawn(targets) => targets,
+        GxmChainOutcome::Ineligible(reason) => {
+            panic!("chain refused: {}", reason.as_str())
+        }
+    }
+}
+
+fn texel(pixels: &[u8], x: usize, y: usize) -> [u8; 4] {
+    let at = (y * 8 + x) * 4;
+    pixels[at..at + 4].try_into().expect("texel")
+}
+
+/// The real loader, where the host has one: authored guest shader
+/// pairs draw through Vulkan pipelines, with depth, blend, cull,
+/// stencil, viewport, region clip, texture and SA uniforms each
+/// deciding a readback. Hosts without Vulkan skip.
+#[test]
+fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // A solid guest-shader triangle, then the same scene again:
+    // the pipeline cache must not grow.
+    let red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &red, clear)
+            .expect("red scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
+    assert_eq!(renderer.cached_pipelines(), 1);
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &red, clear)
+            .expect("red scene again"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
+    assert_eq!(renderer.cached_pipelines(), 1);
+
+    // Blend over the first draw at equal depth.
+    let mut blended = draw([0.0, 1.0, 0.0, 0.5]);
+    blended.gxp.as_mut().expect("gxp").blend_state = [15, 1, 1, 4, 5, 4, 5];
+    let pixels = drawn(
+        renderer
+            .draw_scene(
+                &device,
+                &scene(vec![draw([1.0, 0.0, 0.0, 1.0]), blended]),
+                clear,
+            )
+            .expect("blend scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [128, 128, 0, 191]);
+
+    // Cull: this winding is kept by guest CW and discarded by CCW.
+    let mut cw = draw([1.0, 0.0, 0.0, 1.0]);
+    cw.gxp.as_mut().expect("gxp").cull_mode = 1;
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![cw]), clear)
+            .expect("cw scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
+    let mut ccw = draw([1.0, 0.0, 0.0, 1.0]);
+    ccw.gxp.as_mut().expect("gxp").cull_mode = 2;
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![ccw]), clear)
+            .expect("ccw scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [0, 0, 0, 255]);
+
+    // Stencil: a masked-off NEVER draw replaces the reference,
+    // then an EQUAL draw paints only where it landed.
+    let mut mark = draw([1.0, 0.0, 0.0, 1.0]);
+    {
+        let gxp = mark.gxp.as_mut().expect("gxp");
+        gxp.blend_state[0] = 0;
+        gxp.depth_write = false;
+        gxp.stencil = [0, 2, 0, 0, 0xff, 0xff, 1, 0, 2, 0, 0, 0xff, 0xff, 1];
+    }
+    let mut paint = draw([0.0, 1.0, 0.0, 1.0]);
+    paint.gxp.as_mut().expect("gxp").stencil = [
+        2 << 25,
+        0,
+        0,
+        0,
+        0xff,
+        0xff,
+        1,
+        2 << 25,
+        0,
+        0,
+        0,
+        0xff,
+        0xff,
+        1,
+    ];
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![mark, paint]), clear)
+            .expect("stencil scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [0, 255, 0, 255]);
+
+    // Viewport half width, then a region clip inside it.
+    let mut half = draw([1.0, 0.0, 0.0, 1.0]);
+    half.gxp.as_mut().expect("gxp").viewport = [2.0, 2.0, 2.0, -2.0, 0.5, 0.5];
+    half.viewport = half.gxp.as_ref().expect("gxp").viewport;
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![half]), clear)
+            .expect("half scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(texel(&pixels, 7, 0), [0, 0, 0, 255]);
+    let mut clipped = draw([1.0, 0.0, 0.0, 1.0]);
+    clipped.region_clip = RegionClip {
+        mode: RegionClip::INSIDE,
+        rect: [0, 0, 1, 3],
+    };
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![clipped]), clear)
+            .expect("clipped scene"),
+    );
+    assert_eq!(texel(&pixels, 1, 0), [255, 0, 0, 255]);
+    assert_eq!(texel(&pixels, 2, 0), [0, 0, 0, 255]);
+
+    // SA uniforms: the fragment packs its SA colour.
+    let (vprog, fprog) = uniform_pair();
+    let mut uniform = draw([1.0, 0.0, 0.0, 1.0]);
+    {
+        let gxp = uniform.gxp.as_mut().expect("gxp");
+        gxp.vprog = vprog.into();
+        gxp.fprog = fprog.into();
+        let mut sa = vec![0u8; 128];
+        for (i, value) in [0.0f32, 1.0, 0.0, 1.0].into_iter().enumerate() {
+            sa[64 + i * 4..68 + i * 4].copy_from_slice(&value.to_le_bytes());
+        }
+        gxp.vert_sa = sa.clone().into();
+        gxp.frag_sa = sa.into();
+    }
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![uniform]), clear)
+            .expect("uniform scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [0, 255, 0, 255]);
+
+    // A textured quad: left texel red, right texel green. The same
+    // quad stretched past both edges separates repeat, clamp and
+    // mirror address modes.
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![textured_draw(2, 0.25, 0.75)]), clear)
+            .expect("textured scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(texel(&pixels, 7, 0), [0, 255, 0, 255]);
+    for (addr_mode, left, right) in [
+        (0, [255, 0, 0, 255], [0, 255, 0, 255]),
+        (2, [255, 0, 0, 255], [0, 255, 0, 255]),
+        (1, [0, 255, 0, 255], [255, 0, 0, 255]),
+    ] {
+        let pixels = drawn(
+            renderer
+                .draw_scene(
+                    &device,
+                    &scene(vec![textured_draw(addr_mode, -0.75, 1.75)]),
+                    clear,
+                )
+                .expect("address mode scene"),
+        );
+        assert_eq!(texel(&pixels, 0, 0), left, "addr mode {addr_mode} left");
+        assert_eq!(texel(&pixels, 7, 0), right, "addr mode {addr_mode} right");
+    }
+
+    // A minified mip-filtered texture samples the generated chain:
+    // red, black, black, green in one pixel averages to a quarter
+    // of each end colour, where the base level alone is black.
+    let mut mip = textured_draw(2, 0.0, 1.0);
+    {
+        let gxp = mip.gxp.as_mut().expect("gxp");
+        gxp.viewport = [0.5, 0.5, 0.5, -0.5, 0.5, 0.5];
+        let tex = &mut Arc::make_mut(&mut gxp.textures)[0].tex;
+        tex.width = 4;
+        tex.rgba = Texels::ready(vec![
+            255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 255, 0, 255,
+        ]);
+        tex.min_filter_linear = true;
+        tex.levels = 3;
+        tex.mip_filter = 1;
+    }
+    mip.viewport = mip.gxp.as_ref().expect("gxp").viewport;
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![mip]), clear)
+            .expect("mip scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [64, 64, 0, 255]);
+
+    // Orientation: a guest triangle in the top-left NDC quadrant
+    // lands top-left under the ordinary negative yScale and
+    // bottom-left when yScale is positive.
+    let quadrant = [
+        [-1.0, 1.0, 0.0, 1.0],
+        [0.0, 1.0, 0.0, 1.0],
+        [-1.0, 0.0, 0.0, 1.0],
+    ];
+    let mut upright = draw([1.0, 0.0, 0.0, 1.0]);
+    upright.gxp.as_mut().expect("gxp").vertices =
+        vertices_at(quadrant, [1.0, 0.0, 0.0, 1.0]).into();
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![upright]), clear)
+            .expect("upright scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(texel(&pixels, 0, 3), [0, 0, 0, 255]);
+    let mut flipped = draw([1.0, 0.0, 0.0, 1.0]);
+    {
+        let gxp = flipped.gxp.as_mut().expect("gxp");
+        gxp.vertices = vertices_at(quadrant, [1.0, 0.0, 0.0, 1.0]).into();
+        gxp.viewport = [4.0, 4.0, 2.0, 2.0, 0.5, 0.5];
+    }
+    flipped.viewport = flipped.gxp.as_ref().expect("gxp").viewport;
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![flipped]), clear)
+            .expect("positive yScale scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [0, 0, 0, 255]);
+    assert_eq!(texel(&pixels, 0, 3), [255, 0, 0, 255]);
+
+    // A disabled viewport means window pixels, y down.
+    let mut window = draw([1.0, 0.0, 0.0, 1.0]);
+    {
+        let gxp = window.gxp.as_mut().expect("gxp");
+        gxp.vertices = vertices_at(
+            [
+                [0.0, 0.0, 0.0, 1.0],
+                [8.0, 0.0, 0.0, 1.0],
+                [0.0, 4.0, 0.0, 1.0],
+            ],
+            [1.0, 0.0, 0.0, 1.0],
+        )
+        .into();
+        gxp.viewport_enable = SCE_GXM_VIEWPORT_DISABLED;
+    }
+    window.viewport_enable = SCE_GXM_VIEWPORT_DISABLED;
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![window]), clear)
+            .expect("window pixel scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(texel(&pixels, 7, 0), [255, 0, 0, 255]);
+    assert_eq!(texel(&pixels, 7, 3), [0, 0, 0, 255]);
+
+    // Depth order both ways, and the colour mask's alpha-low-bit
+    // order.
+    let far = |colour: [f32; 4], z: f32| {
+        let mut d = draw(colour);
+        d.gxp.as_mut().expect("gxp").vertices = vertices_at(
+            [
+                [-1.0, -1.0, z, 1.0],
+                [3.0, -1.0, z, 1.0],
+                [-1.0, 3.0, z, 1.0],
+            ],
+            colour,
+        )
+        .into();
+        d
+    };
+    let pixels = drawn(
+        renderer
+            .draw_scene(
+                &device,
+                &scene(vec![
+                    far([1.0, 0.0, 0.0, 1.0], 1.0),
+                    far([0.0, 1.0, 0.0, 1.0], -1.0),
+                ]),
+                clear,
+            )
+            .expect("near over far scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [0, 255, 0, 255]);
+    let pixels = drawn(
+        renderer
+            .draw_scene(
+                &device,
+                &scene(vec![
+                    far([0.0, 1.0, 0.0, 1.0], -1.0),
+                    far([1.0, 0.0, 0.0, 1.0], 1.0),
+                ]),
+                clear,
+            )
+            .expect("far behind near scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [0, 255, 0, 255]);
+    let mut masked = draw([1.0, 1.0, 1.0, 0.0]);
+    masked.gxp.as_mut().expect("gxp").blend_state[0] = 0x2;
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![masked]), [0.0, 0.0, 0.0, 1.0])
+            .expect("colour mask scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
+
+    // The reversed winding swaps which cull mode keeps the draw.
+    for (cull_mode, want) in [(1, [0, 0, 0, 255]), (2, [255, 0, 0, 255])] {
+        let mut reversed = draw([1.0, 0.0, 0.0, 1.0]);
+        {
+            let gxp = reversed.gxp.as_mut().expect("gxp");
+            gxp.cull_mode = cull_mode;
+            gxp.indices = [0u32, 2, 1]
+                .iter()
+                .flat_map(|i| i.to_le_bytes())
+                .collect::<Vec<_>>()
+                .into();
+        }
+        let pixels = drawn(
+            renderer
+                .draw_scene(&device, &scene(vec![reversed]), clear)
+                .expect("reversed winding scene"),
+        );
+        assert_eq!(texel(&pixels, 0, 0), want, "cull mode {cull_mode}");
+    }
+
+    // An empty scene is exactly its clear.
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![]), [1.0, 0.0, 0.0, 1.0])
+            .expect("empty scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
+
+    // Whole-scene refusals name their reason and draw nothing.
+    let mut gamma = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    gamma.target.as_mut().expect("target").gamma = true;
+    assert_eq!(
+        renderer
+            .draw_scene(&device, &gamma, clear)
+            .expect("gamma scene"),
+        GxmSceneOutcome::Ineligible(IneligibleReason::TargetGamma)
+    );
+    let mut primitive = draw([1.0, 0.0, 0.0, 1.0]);
+    primitive.gxp.as_mut().expect("gxp").primitive = 0x0400_0000;
+    assert_eq!(
+        renderer
+            .draw_scene(&device, &scene(vec![primitive]), clear)
+            .expect("primitive scene"),
+        GxmSceneOutcome::Ineligible(IneligibleReason::Primitive)
+    );
+    let mut blend = draw([1.0, 0.0, 0.0, 1.0]);
+    blend.gxp.as_mut().expect("gxp").blend_state = [15, 1, 1, 11, 5, 4, 5];
+    assert_eq!(
+        renderer
+            .draw_scene(&device, &scene(vec![blend]), clear)
+            .expect("blend scene"),
+        GxmSceneOutcome::Ineligible(IneligibleReason::BlendState)
+    );
+    let mut index = draw([1.0, 0.0, 0.0, 1.0]);
+    index.gxp.as_mut().expect("gxp").indices = [0u32, 1, 9]
+        .iter()
+        .flat_map(|i| i.to_le_bytes())
+        .collect::<Vec<_>>()
+        .into();
+    assert_eq!(
+        renderer
+            .draw_scene(&device, &scene(vec![index]), clear)
+            .expect("index scene"),
+        GxmSceneOutcome::Ineligible(IneligibleReason::Index)
+    );
+    let mut no_target = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    no_target.target = None;
+    assert_eq!(
+        renderer
+            .draw_scene(&device, &no_target, clear)
+            .expect("no target scene"),
+        GxmSceneOutcome::Ineligible(IneligibleReason::NoTarget)
+    );
+    let mut msaa = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    msaa.target.as_mut().expect("target").multisample = 2;
+    assert_eq!(
+        renderer
+            .draw_scene(&device, &msaa, clear)
+            .expect("msaa scene"),
+        GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa)
+    );
+    // A FORCE_LOAD naming no depth surface loads nothing and
+    // starts cleared, as on the wgpu chain; it is not refused.
+    let mut depth_load = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    depth_load.zls_control = 0x2;
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &depth_load, clear)
+            .expect("depth load scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
+    let mut without_gxp = draw([1.0, 0.0, 0.0, 1.0]);
+    without_gxp.gxp = None;
+    assert_eq!(
+        renderer
+            .draw_scene(&device, &scene(vec![without_gxp]), clear)
+            .expect("draw without gxp scene"),
+        GxmSceneOutcome::Ineligible(IneligibleReason::DrawWithoutGxp)
+    );
+    // A zero-scale viewport is degenerate, never fullscreen.
+    let mut zero_viewport = draw([1.0, 0.0, 0.0, 1.0]);
+    zero_viewport.gxp.as_mut().expect("gxp").viewport = [4.0, 0.0, 2.0, -2.0, 0.5, 0.5];
+    assert_eq!(
+        renderer
+            .draw_scene(&device, &scene(vec![zero_viewport]), clear)
+            .expect("zero viewport scene"),
+        GxmSceneOutcome::Ineligible(IneligibleReason::Viewport)
+    );
+    assert_eq!(
+        renderer
+            .draw_scene(&device, &scene(vec![textured_draw(5, 0.25, 0.75)]), clear)
+            .expect("border sampler scene"),
+        GxmSceneOutcome::Ineligible(IneligibleReason::SamplerState)
+    );
+    // A zero-index draw contributes nothing and is skipped, and a
+    // scene whose draws all skip is exactly its clear even over a
+    // gamma target.
+    let mut zero_index = draw([1.0, 0.0, 0.0, 1.0]);
+    zero_index.index_count = 0;
+    zero_index.gxp.as_mut().expect("gxp").index_count = 0;
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![zero_index]), [0.0, 1.0, 0.0, 1.0])
+            .expect("zero index scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [0, 255, 0, 255]));
+    let mut clipped = draw([1.0, 0.0, 0.0, 1.0]);
+    clipped.region_clip = RegionClip {
+        mode: 0x4000_0000,
+        rect: [0, 0, 0, 0],
+    };
+    let mut gamma_clipped = scene(vec![clipped]);
+    gamma_clipped.target.as_mut().expect("target").gamma = true;
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &gamma_clipped, [0.0, 0.0, 1.0, 1.0])
+            .expect("all clipped scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 255, 255]));
+
+    // A chain: the first pass paints its target red, the second
+    // samples that target by address - its guest bytes are stale
+    // black, so red out proves the substitution.
+    let mut composite = textured_draw(2, 0.25, 0.75);
+    {
+        let tex = &mut Arc::make_mut(
+            &mut composite.gxp.as_mut().expect("gxp").textures,
+        )[0]
+            .tex;
+        tex.data_addr = 0x1000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.rgba = Texels::ready(vec![0; 8 * 4 * 4]);
+        tex.guest_bytes_unwritten = true;
+    }
+    let mut display = scene(vec![composite]);
+    display.target.as_mut().expect("target").data_addr = 0x3000;
+    match renderer
+        .draw_chain(&device, &[red.clone(), display], clear, 0)
+        .expect("chain")
+    {
+        GxmChainOutcome::Drawn(targets) => {
+            assert_eq!(targets.len(), 2);
+            assert_eq!(targets[0].data_addr, 0x1000);
+            assert_eq!(targets[1].data_addr, 0x3000);
+            assert!(
+                targets[1]
+                    .rgba
+                    .chunks_exact(4)
+                    .all(|t| t == [255, 0, 0, 255]),
+                "composite sampled the rendered target, not stale bytes"
+            );
+        }
+        GxmChainOutcome::Ineligible(reason) => {
+            panic!("chain refused: {}", reason.as_str())
+        }
+    }
+    // Composition: a second pass into the same target loads the
+    // first pass's image. Its clipped green strip paints over
+    // the red, the rest stays red rather than clearing, and a
+    // strict LESS depth test at the first pass's own depth
+    // still paints because depth clears per scene. A third
+    // pass sampling the composed target sees both colours.
+    let mut strip = draw([0.0, 1.0, 0.0, 1.0]);
+    strip.region_clip = RegionClip {
+        mode: RegionClip::INSIDE,
+        rect: [0, 0, 1, 3],
+    };
+    strip.gxp.as_mut().expect("gxp").depth_func = 1 << 22;
+    // A textured strip beside it, so the composition seed is
+    // staged after texture bytes rather than at offset zero:
+    // a seed copied from the wrong offset would load this
+    // blue staging over the red the strip leaves alone.
+    let mut blue = textured_draw(2, 0.0, 1.0);
+    blue.region_clip = RegionClip {
+        mode: RegionClip::INSIDE,
+        rect: [2, 0, 3, 3],
+    };
+    {
+        let tex = &mut Arc::make_mut(&mut blue.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.width = 8;
+        tex.height = 4;
+        tex.rgba = Texels::ready([0, 0, 255, 255].repeat(32));
+        tex.row_bytes = 32;
+    }
+    let mut sample_composed = textured_draw(2, 0.0, 1.0);
+    {
+        let tex = &mut Arc::make_mut(
+            &mut sample_composed.gxp.as_mut().expect("gxp").textures,
+        )[0]
+            .tex;
+        tex.data_addr = 0x1000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.rgba = Texels::ready(vec![0; 8 * 4 * 4]);
+        tex.guest_bytes_unwritten = true;
+    }
+    let mut display = scene(vec![sample_composed]);
+    display.target.as_mut().expect("target").data_addr = 0x3000;
+    match renderer
+        .draw_chain(&device, &[red.clone(), scene(vec![strip, blue]), display], clear, 0)
+        .expect("same target chain")
+    {
+        GxmChainOutcome::Drawn(targets) => {
+            assert_eq!(targets.len(), 3);
+            assert_eq!(targets[1].data_addr, 0x1000);
+            assert_eq!(texel(&targets[1].rgba, 0, 0), [0, 255, 0, 255]);
+            assert_eq!(texel(&targets[1].rgba, 2, 0), [0, 0, 255, 255]);
+            assert_eq!(texel(&targets[1].rgba, 7, 0), [255, 0, 0, 255]);
+            assert_eq!(texel(&targets[2].rgba, 0, 0), [0, 255, 0, 255]);
+            assert_eq!(texel(&targets[2].rgba, 2, 0), [0, 0, 255, 255]);
+            assert_eq!(texel(&targets[2].rgba, 7, 0), [255, 0, 0, 255]);
+        }
+        GxmChainOutcome::Ineligible(reason) => {
+            panic!("same target chain refused: {}", reason.as_str())
+        }
+    }
+
+    // Composition into the presented target itself: its first
+    // pass clears to the frame clear, not transparent black,
+    // so where neither strip paints the backdrop stands.
+    let mut green_strip = draw([0.0, 1.0, 0.0, 1.0]);
+    green_strip.region_clip = RegionClip {
+        mode: RegionClip::INSIDE,
+        rect: [0, 0, 1, 3],
+    };
+    let mut red_strip = draw([1.0, 0.0, 0.0, 1.0]);
+    red_strip.region_clip = RegionClip {
+        mode: RegionClip::INSIDE,
+        rect: [2, 0, 3, 3],
+    };
+    match renderer
+        .draw_chain(
+            &device,
+            &[scene(vec![green_strip]), scene(vec![red_strip])],
+            [0.0, 0.0, 1.0, 1.0], 0)
+        .expect("composed final target")
+    {
+        GxmChainOutcome::Drawn(targets) => {
+            let last = targets.last().expect("targets");
+            assert_eq!(texel(&last.rgba, 0, 0), [0, 255, 0, 255]);
+            assert_eq!(texel(&last.rgba, 2, 0), [255, 0, 0, 255]);
+            assert_eq!(texel(&last.rgba, 7, 0), [0, 0, 255, 255]);
+        }
+        GxmChainOutcome::Ineligible(reason) => {
+            panic!("composed final target refused: {}", reason.as_str())
+        }
+    }
+
+    // A refusal draws nothing and leaves the renderer usable.
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &red, clear)
+            .expect("red scene after refusals"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
+
+    // Depth-stencil retention, on a fresh renderer so no
+    // earlier retained surface answers. A near red pass
+    // FORCE_STOREs its depth; a far green pass into another
+    // target FORCE_LOADs it under a strict LESS test, so the
+    // green is occluded whole and the blue clear stands -
+    // where a cleared depth would let it paint.
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    let mut store_scene = scene(vec![far([1.0, 0.0, 0.0, 1.0], -1.0)]);
+    store_scene.depth_addr = 0x8000;
+    store_scene.zls_control = 0x4;
+    let load_scene = |target: u32, depth: u32| {
+        let mut green = far([0.0, 1.0, 0.0, 1.0], 1.0);
+        green.gxp.as_mut().expect("gxp").depth_func = 1 << 22;
+        let mut load = scene(vec![green]);
+        load.target.as_mut().expect("target").data_addr = target;
+        load.depth_addr = depth;
+        load.zls_control = 0x2;
+        load
+    };
+    // Within one chain the staged store is already visible
+    // to the load pass behind it.
+    match renderer
+        .draw_chain(
+            &device,
+            &[store_scene.clone(), load_scene(0x3000, 0x8000)],
+            blue,
+            0,
+        )
+        .expect("depth hand-off chain")
+    {
+        GxmChainOutcome::Drawn(targets) => {
+            assert!(
+                targets[0]
+                    .rgba
+                    .chunks_exact(4)
+                    .all(|t| t == [255, 0, 0, 255])
+            );
+            assert!(
+                targets[1]
+                    .rgba
+                    .chunks_exact(4)
+                    .all(|t| t == [0, 0, 255, 255]),
+                "far pass occluded by the depth stored earlier in the chain"
+            );
+        }
+        GxmChainOutcome::Ineligible(IneligibleReason::DepthLoad) => {
+            eprintln!("depth format cannot transfer on this host - skipping");
+            return;
+        }
+        GxmChainOutcome::Ineligible(reason) => {
+            panic!("depth hand-off chain refused: {}", reason.as_str())
+        }
+    }
+    // Across frames the committed store still occludes.
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[load_scene(0x3000, 0x8000)], blue, 0)
+            .expect("depth load next frame"),
+    );
+    assert!(
+        targets[0]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [0, 0, 255, 255]),
+        "far pass occluded by the depth retained across frames"
+    );
+    // A load with nothing retained starts cleared and paints.
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[load_scene(0x3000, 0x9000)], blue, 0)
+            .expect("depth load with nothing saved"),
+    );
+    assert!(
+        targets[0]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [0, 255, 0, 255])
+    );
+    // A single scene commits its own store for the next.
+    let mut single_store = store_scene.clone();
+    single_store.depth_addr = 0x9000;
+    drawn(
+        renderer
+            .draw_scene(&device, &single_store, clear)
+            .expect("single store scene"),
+    );
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &load_scene(0x3000, 0x9000), blue)
+            .expect("single load scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 255, 255]));
+    // A split load surface loads from the stored address and
+    // stores to its own, which the next load then reads.
+    let mut split = load_scene(0x5000, 0xa000);
+    split.depth_load_addr = 0x8000;
+    split.zls_control = 0x2 | 0x4;
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[split], blue, 0)
+            .expect("split depth load"),
+    );
+    assert!(
+        targets[0]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [0, 0, 255, 255]),
+        "split load occluded by the depth at its load address"
+    );
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[load_scene(0x5000, 0xa000)], blue, 0)
+            .expect("load of the split store"),
+    );
+    assert!(
+        targets[0]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [0, 0, 255, 255])
+    );
+    // A refused chain naming the depth surface invalidates
+    // the retained depth: the next load starts cleared.
+    let mut gamma = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    gamma.target.as_mut().expect("target").data_addr = 0x3000;
+    gamma.target.as_mut().expect("target").gamma = true;
+    gamma.depth_addr = 0x8000;
+    assert_eq!(
+        renderer
+            .draw_chain(&device, &[gamma], blue, 0)
+            .expect("refused chain"),
+        GxmChainOutcome::Ineligible(IneligibleReason::TargetGamma)
+    );
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[load_scene(0x3000, 0x8000)], blue, 0)
+            .expect("depth load after invalidation"),
+    );
+    assert!(
+        targets[0]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [0, 255, 0, 255]),
+        "invalidated depth no longer occludes"
+    );
+    // A store staged in a chain that later refuses is
+    // discarded, never committed.
+    let mut staged_store = store_scene.clone();
+    staged_store.depth_addr = 0xc000;
+    let mut gamma = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    gamma.target.as_mut().expect("target").data_addr = 0x3000;
+    gamma.target.as_mut().expect("target").gamma = true;
+    assert_eq!(
+        renderer
+            .draw_chain(&device, &[staged_store, gamma], blue, 0)
+            .expect("chain refusing after a store"),
+        GxmChainOutcome::Ineligible(IneligibleReason::TargetGamma)
+    );
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[load_scene(0x6000, 0xc000)], blue, 0)
+            .expect("load after discarded store"),
+    );
+    assert!(
+        targets[0]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [0, 255, 0, 255]),
+        "discarded pending store does not occlude"
+    );
+
+    // Depth sampling: a near strip leaves depth 0 on the
+    // left half and the clear's 1 on the right, and a later
+    // pass binding that plane as an F32 texture reads the
+    // values back as colour - black where near, red where
+    // cleared. The writer never FORCE_STOREs in the first
+    // chain, so the surface is kept for the sample alone
+    // and a reader alone next frame refuses; a FORCE_STORE
+    // writer then makes the same reader draw across frames.
+    'sampling: {
+        let plane_reader = |addr: u32, base: u32, selector: u32, row: u32| {
+            let mut bound = textured_draw(2, 0.0, 1.0);
+            let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+            tex.data_addr = addr;
+            tex.width = 8;
+            tex.height = 4;
+            tex.rgba = Texels::ready(vec![0; 8 * 4 * 4]);
+            tex.guest_bytes_unwritten = true;
+            tex.base_format = base;
+            tex.swizzle = selector << 12;
+            tex.row_bytes = row;
+            let mut reader = scene(vec![bound]);
+            reader.target.as_mut().expect("target").data_addr = 0x3000;
+            reader
+        };
+        let depth_writer = |zls: u32| {
+            let mut strip = far([1.0, 0.0, 0.0, 1.0], -1.0);
+            strip.region_clip = RegionClip {
+                mode: RegionClip::INSIDE,
+                rect: [0, 0, 3, 3],
+            };
+            let mut writer = scene(vec![strip]);
+            writer.depth_addr = 0x4000;
+            writer.stencil_addr = 0x5000;
+            writer.zls_control = zls;
+            writer
+        };
+        let sampled = |targets: &[GxmChainTarget]| {
+            assert_eq!(texel(&targets[0].rgba, 0, 0), [0, 0, 0, 255]);
+            assert_eq!(texel(&targets[0].rgba, 7, 0), [255, 0, 0, 255]);
+        };
+        match renderer
+            .draw_chain(
+                &device,
+                &[depth_writer(0), plane_reader(0x4000, 0x12, 0, 32)],
+                clear,
+                0,
+            )
+            .expect("depth sampling chain")
+        {
+            GxmChainOutcome::Drawn(targets) => sampled(&targets[1..]),
+            GxmChainOutcome::Ineligible(IneligibleReason::DepthLoad) => {
+                eprintln!("depth format cannot be sampled on this host - skipping");
+                break 'sampling;
+            }
+            GxmChainOutcome::Ineligible(reason) => {
+                panic!("depth sampling chain refused: {}", reason.as_str())
+            }
+        }
+        // Kept for the sample alone: nothing committed, so
+        // the reader alone refuses rather than reading a
+        // surface no store named.
+        assert_eq!(
+            renderer
+                .draw_chain(&device, &[plane_reader(0x4000, 0x12, 0, 32)], clear, 0)
+                .expect("depth reader alone"),
+            GxmChainOutcome::Ineligible(IneligibleReason::Texture)
+        );
+        chain_drawn(
+            renderer
+                .draw_chain(&device, &[depth_writer(0x4)], clear, 0)
+                .expect("depth store for sampling"),
+        );
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &[plane_reader(0x4000, 0x12, 0, 32)], clear, 0)
+                .expect("depth reader across frames"),
+        );
+        sampled(&targets);
+        // The stencil plane samples by its own address: a
+        // masked-off NEVER draw replaces the reference with
+        // 255, and a U8 binding reads it back white.
+        let mut mark = draw([1.0, 0.0, 0.0, 1.0]);
+        {
+            let gxp = mark.gxp.as_mut().expect("gxp");
+            gxp.blend_state[0] = 0;
+            gxp.depth_write = false;
+            gxp.stencil = [0, 2, 0, 0, 0xff, 0xff, 0xff, 0, 2, 0, 0, 0xff, 0xff, 0xff];
+        }
+        let mut mark_writer = scene(vec![mark]);
+        mark_writer.depth_addr = 0x6000;
+        mark_writer.stencil_addr = 0x6800;
+        match renderer
+            .draw_chain(
+                &device,
+                &[mark_writer, plane_reader(0x6800, 0x00, 5, 8)],
+                clear,
+                0,
+            )
+            .expect("stencil sampling chain")
+        {
+            GxmChainOutcome::Drawn(targets) => {
+                assert!(
+                    targets[1]
+                        .rgba
+                        .chunks_exact(4)
+                        .all(|t| t == [255, 255, 255, 255]),
+                    "stencil plane reads back through its U8 binding"
+                );
+            }
+            GxmChainOutcome::Ineligible(IneligibleReason::StencilState) => {
+                eprintln!("no stencil attachment on this host - skipping stencil sample");
+                break 'sampling;
+            }
+            GxmChainOutcome::Ineligible(reason) => {
+                panic!("stencil sampling chain refused: {}", reason.as_str())
+            }
+        }
+        // X8U24 reads both planes in one texel: DS order
+        // puts the strip's depth in red and the marked
+        // stencil in green.
+        let mut strip = far([1.0, 0.0, 0.0, 1.0], -1.0);
+        strip.region_clip = RegionClip {
+            mode: RegionClip::INSIDE,
+            rect: [0, 0, 3, 3],
+        };
+        let mut mark = draw([1.0, 0.0, 0.0, 1.0]);
+        {
+            let gxp = mark.gxp.as_mut().expect("gxp");
+            gxp.blend_state[0] = 0;
+            gxp.depth_write = false;
+            gxp.stencil = [0, 2, 0, 0, 0xff, 0xff, 0xff, 0, 2, 0, 0, 0xff, 0xff, 0xff];
+        }
+        let mut combined = scene(vec![strip, mark]);
+        combined.depth_addr = 0x8000;
+        combined.stencil_addr = 0x8800;
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(
+                    &device,
+                    &[combined, plane_reader(0x8000, 0x15, 1, 32)],
+                    clear,
+                    0,
+                )
+                .expect("combined depth-stencil sampling chain"),
+        );
+        assert_eq!(texel(&targets[1].rgba, 0, 0), [0, 255, 0, 255]);
+        assert_eq!(texel(&targets[1].rgba, 7, 0), [255, 255, 0, 255]);
+    }
+
+    // An overlapping staged store retires the committed
+    // surface it overwrote: the load behind it in the same
+    // chain starts cleared and paints, never resurrecting
+    // the near depth committed under the overlapped key.
+    let mut near_store = store_scene.clone();
+    near_store.target.as_mut().expect("target").data_addr = 0x18000;
+    near_store.depth_addr = 0x10000;
+    chain_drawn(
+        renderer
+            .draw_chain(&device, &[near_store], blue, 0)
+            .expect("near depth store"),
+    );
+    let mut overlap_store = store_scene.clone();
+    overlap_store.target.as_mut().expect("target").data_addr = 0x18800;
+    overlap_store.depth_addr = 0x10040;
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(
+                &device,
+                &[overlap_store, load_scene(0x19000, 0x10000)],
+                blue,
+                0,
+            )
+            .expect("overlapping store then load"),
+    );
+    assert!(
+        targets[1]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [0, 255, 0, 255]),
+        "load behind an overlapping store starts cleared"
+    );
+    // A colour pass over a retained depth surface retires
+    // it within the chain and across frames: the load
+    // behind it, and the next frame's, both paint.
+    let mut near_store = store_scene.clone();
+    near_store.target.as_mut().expect("target").data_addr = 0x19800;
+    near_store.depth_addr = 0x11000;
+    chain_drawn(
+        renderer
+            .draw_chain(&device, &[near_store], blue, 0)
+            .expect("near depth store"),
+    );
+    let mut colour_over = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    colour_over.target.as_mut().expect("target").data_addr = 0x11000;
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(
+                &device,
+                &[colour_over, load_scene(0x1a000, 0x11000)],
+                blue,
+                0,
+            )
+            .expect("colour over depth then load"),
+    );
+    assert!(
+        targets[1]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [0, 255, 0, 255]),
+        "load behind a colour write over its surface starts cleared"
+    );
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[load_scene(0x1a000, 0x11000)], blue, 0)
+            .expect("depth load after colour commit"),
+    );
+    assert!(
+        targets[0]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [0, 255, 0, 255]),
+        "colour commit retired the depth it overwrote"
+    );
+    // A depth store over a colour target supersedes its
+    // image: the composition behind it clears instead of
+    // loading the red pass, and the next frame's first pass
+    // clears too, the depth commit having retired the
+    // colour recorded at the same commit.
+    let mut red_target = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    red_target.target.as_mut().expect("target").data_addr = 0x13000;
+    let mut depth_over = store_scene.clone();
+    depth_over.target.as_mut().expect("target").data_addr = 0x14000;
+    depth_over.depth_addr = 0x13000;
+    let strip = |rect: [u32; 4]| {
+        let mut strip = draw([0.0, 1.0, 0.0, 1.0]);
+        strip.region_clip = RegionClip {
+            mode: RegionClip::INSIDE,
+            rect,
+        };
+        let mut strip_scene = scene(vec![strip]);
+        strip_scene.target.as_mut().expect("target").data_addr = 0x13000;
+        strip_scene
+    };
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(
+                &device,
+                &[red_target, depth_over, strip([0, 0, 1, 3])],
+                blue,
+                0,
+            )
+            .expect("depth over colour then composition"),
+    );
+    assert_eq!(texel(&targets[2].rgba, 0, 0), [0, 255, 0, 255]);
+    assert_eq!(
+        texel(&targets[2].rgba, 7, 0),
+        [0, 0, 255, 255],
+        "composition behind a depth store clears, not loads"
+    );
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[strip([7, 0, 8, 3])], blue, 0)
+            .expect("first pass after depth commit"),
+    );
+    assert_eq!(
+        texel(&targets[0].rgba, 0, 0),
+        [0, 0, 255, 255],
+        "depth commit retired the recorded colour"
+    );
+    assert_eq!(texel(&targets[0].rgba, 7, 0), [0, 255, 0, 255]);
+    // A superseded image is not recorded even when a later
+    // colour write retires the depth store that superseded
+    // it before commit: the red target the overlapping store
+    // replaced does not resurrect behind the colour pass
+    // that killed the store, so its next first pass clears.
+    let mut red_target = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    red_target.target.as_mut().expect("target").data_addr = 0x20000;
+    let mut depth_over = store_scene.clone();
+    depth_over.target.as_mut().expect("target").data_addr = 0x21000;
+    depth_over.depth_addr = 0x20040;
+    let mut colour_over = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    colour_over.target.as_mut().expect("target").data_addr = 0x20080;
+    chain_drawn(
+        renderer
+            .draw_chain(
+                &device,
+                &[red_target, depth_over, colour_over],
+                blue,
+                0,
+            )
+            .expect("superseded colour behind a retired store"),
+    );
+    let mut strip_scene = strip([7, 0, 8, 3]);
+    strip_scene.target.as_mut().expect("target").data_addr = 0x20000;
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[strip_scene], blue, 0)
+            .expect("first pass after superseded colour"),
+    );
+    assert_eq!(
+        texel(&targets[0].rgba, 0, 0),
+        [0, 0, 255, 255],
+        "superseded colour was not recorded at commit"
+    );
+    assert_eq!(texel(&targets[0].rgba, 7, 0), [0, 255, 0, 255]);
+    // Empty and all-skipped scenes part ways exactly as on
+    // the wgpu chain: an empty scene stores nothing, an
+    // all-skipped scene loads and stores as named, and an
+    // all-skipped store alone replaces the near depth with
+    // its clear.
+    let mut near_store = store_scene.clone();
+    near_store.target.as_mut().expect("target").data_addr = 0x1b000;
+    near_store.depth_addr = 0x16000;
+    chain_drawn(
+        renderer
+            .draw_chain(&device, &[near_store], blue, 0)
+            .expect("near depth store"),
+    );
+    let mut empty = scene(vec![]);
+    empty.target.as_mut().expect("target").data_addr = 0x17000;
+    empty.depth_addr = 0x16000;
+    empty.zls_control = 0x4;
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &empty, blue)
+            .expect("empty scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 255, 255]));
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[load_scene(0x17800, 0x16000)], blue, 0)
+            .expect("depth load after empty scene"),
+    );
+    assert!(
+        targets[0]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [0, 0, 255, 255]),
+        "an empty scene stored nothing over the near depth"
+    );
+    let skipped_scene = |zls_control: u32| {
+        let mut zero = draw([1.0, 0.0, 0.0, 1.0]);
+        zero.index_count = 0;
+        zero.gxp.as_mut().expect("gxp").index_count = 0;
+        let mut skipped = scene(vec![zero]);
+        skipped.target.as_mut().expect("target").data_addr = 0x17000;
+        skipped.depth_addr = 0x16000;
+        skipped.zls_control = zls_control;
+        skipped
+    };
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &skipped_scene(0x2 | 0x4), blue)
+            .expect("all-skipped load and store"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 255, 255]));
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[load_scene(0x17800, 0x16000)], blue, 0)
+            .expect("depth load after all-skipped hand-off"),
+    );
+    assert!(
+        targets[0]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [0, 0, 255, 255]),
+        "all-skipped load and store kept the near depth"
+    );
+    drawn(
+        renderer
+            .draw_scene(&device, &skipped_scene(0x4), blue)
+            .expect("all-skipped store alone"),
+    );
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[load_scene(0x17800, 0x16000)], blue, 0)
+            .expect("depth load after all-skipped store"),
+    );
+    assert!(
+        targets[0]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [0, 255, 0, 255]),
+        "all-skipped store alone kept its cleared depth"
+    );
+
+    // Stencil rides the same retained image: a masked-off
+    // NEVER draw replaces the reference and stores it, then
+    // an EQUAL draw in another target paints only because
+    // the stencil loaded; a different reference does not.
+    let mut mark = draw([1.0, 0.0, 0.0, 1.0]);
+    {
+        let gxp = mark.gxp.as_mut().expect("gxp");
+        gxp.blend_state[0] = 0;
+        gxp.depth_write = false;
+        gxp.stencil = [0, 2, 0, 0, 0xff, 0xff, 1, 0, 2, 0, 0, 0xff, 0xff, 1];
+    }
+    let mut mark_scene = scene(vec![mark]);
+    mark_scene.depth_addr = 0xb000;
+    mark_scene.zls_control = 0x4;
+    let paint_scene = |target: u32, reference: u32| {
+        let mut paint = draw([0.0, 1.0, 0.0, 1.0]);
+        let gxp = paint.gxp.as_mut().expect("gxp");
+        gxp.depth_write = false;
+        gxp.stencil = [
+            2 << 25,
+            0,
+            0,
+            0,
+            0xff,
+            0xff,
+            reference,
+            2 << 25,
+            0,
+            0,
+            0,
+            0xff,
+            0xff,
+            reference,
+        ];
+        let mut paint = scene(vec![paint]);
+        paint.target.as_mut().expect("target").data_addr = target;
+        paint.depth_addr = 0xb000;
+        paint.zls_control = 0x2;
+        paint
+    };
+    match renderer
+        .draw_chain(&device, &[mark_scene, paint_scene(0x7000, 1)], blue, 0)
+        .expect("stencil hand-off chain")
+    {
+        GxmChainOutcome::Drawn(targets) => {
+            assert!(
+                targets[1]
+                    .rgba
+                    .chunks_exact(4)
+                    .all(|t| t == [0, 255, 0, 255]),
+                "stencil loaded from the stored surface paints"
+            );
+            let targets = chain_drawn(
+                renderer
+                    .draw_chain(&device, &[paint_scene(0x7800, 2)], blue, 0)
+                    .expect("stencil mismatch load"),
+            );
+            assert!(
+                targets[0]
+                    .rgba
+                    .chunks_exact(4)
+                    .all(|t| t == [0, 0, 255, 255]),
+                "a different stencil reference does not paint"
+            );
+        }
+        GxmChainOutcome::Ineligible(IneligibleReason::StencilState) => {
+            eprintln!("no stencil attachment on this host - skipping stencil");
+        }
+        GxmChainOutcome::Ineligible(reason) => {
+            panic!("stencil hand-off chain refused: {}", reason.as_str())
+        }
+    }
+}
