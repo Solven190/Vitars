@@ -1646,6 +1646,11 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
                     earlier.stencil_addr,
                     texels,
                 ) {
+                    note_texture_refusal(format!(
+                        "chain depth overlap tex {:#x} {}x{} faces {} format {:#x} earlier depth {:#x} stencil {:#x}",
+                        texture.data_addr, texture.width, texture.height, texture.faces,
+                        texture.base_format, earlier.depth_addr, earlier.stencil_addr
+                    ));
                     return Err(IneligibleReason::Texture);
                 }
                 let Some(earlier_target) = earlier.target.as_ref() else {
@@ -1676,12 +1681,18 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
                     || texture.texel != TexelSeam::Rgba8
                     || texture.base_format != 0x0c
                     || texture.swizzle != 0
-                    || texture.row_bytes as u64
-                        != earlier_target.stride_px.max(earlier_target.width) as u64 * 4
+                    || (texture.row_bytes as u64) < texture.width as u64 * 4
                     || texture.compressed.is_some()
                     || texture.raw.is_some()
                     || texture.planar_yuv.is_some()
                 {
+                    note_texture_refusal(format!(
+                        "chain target inexact tex {:#x} {}x{} faces {} unwritten {} texel {:?} format {:#x} swizzle {} row {} target {:#x} {}x{} stride {}",
+                        texture.data_addr, texture.width, texture.height, texture.faces,
+                        texture.guest_bytes_unwritten, texture.texel, texture.base_format,
+                        texture.swizzle, texture.row_bytes, earlier_target.data_addr,
+                        earlier_target.width, earlier_target.height, earlier_target.stride_px
+                    ));
                     return Err(IneligibleReason::Texture);
                 }
             }
@@ -1765,12 +1776,16 @@ fn substitute_rendered(
                                 || tex.texel != TexelSeam::Rgba8
                                 || tex.base_format != 0x0c
                                 || tex.swizzle != 0
-                                || tex.row_bytes as u64
-                                    != stride_px.max(tex.width) as u64 * 4
+                                || (tex.row_bytes as u64) < tex.width as u64 * 4
                                 || tex.compressed.is_some()
                                 || tex.raw.is_some()
                                 || tex.planar_yuv.is_some()
                             {
+                                note_texture_refusal(format!(
+                                    "retained inexact tex {:#x} {}x{} faces {} texel {:?} format {:#x} swizzle {} row {} stride {}",
+                                    tex.data_addr, tex.width, tex.height, tex.faces, tex.texel,
+                                    tex.base_format, tex.swizzle, tex.row_bytes, stride_px
+                                ));
                                 return Err(IneligibleReason::Texture);
                             }
                             rgba
@@ -2851,6 +2866,10 @@ impl GxmSceneRenderer {
             )
             || (other_plane != 0 && texture.data_addr == other_plane)
         {
+            note_texture_refusal(format!(
+                "depth sample overlap tex {:#x} {}x{} target {:#x} other plane {:#x}",
+                texture.data_addr, texture.width, texture.height, target.data_addr, other_plane
+            ));
             return refuse(IneligibleReason::Texture);
         }
         let source_format = vk::Format::from_raw(key.3);
@@ -2883,7 +2902,13 @@ impl GxmSceneRenderer {
                 ) && (!linear
                     || features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR))
             })
-            .ok_or(IneligibleReason::Texture)?;
+            .ok_or_else(|| {
+                note_texture_refusal(format!(
+                    "depth convert format none linear {linear} plane {:?}",
+                    spec.plane
+                ));
+                IneligibleReason::Texture
+            })?;
         if let Some(index) = planned.textures.iter().position(|planned| {
             planned.format == format
                 && planned

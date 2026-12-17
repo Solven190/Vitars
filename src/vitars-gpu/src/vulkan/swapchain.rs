@@ -1057,6 +1057,18 @@ fn create_swapchain(
         return Err((false, VulkanError::UnsupportedTransform));
     };
     let (extent, display_extent) = choose_extents(&caps, width, height, transform);
+    eprintln!(
+        "gxm vulkan: swapchain current_transform {:?} supported {:?} current_extent {}x{} image {}x{} display {}x{} chosen {:?}",
+        caps.current_transform,
+        caps.supported_transforms,
+        caps.current_extent.width,
+        caps.current_extent.height,
+        extent.width,
+        extent.height,
+        display_extent.width,
+        display_extent.height,
+        transform
+    );
     if extent.width == 0 || extent.height == 0 {
         return Err((false, VulkanError::SurfaceUnsized));
     }

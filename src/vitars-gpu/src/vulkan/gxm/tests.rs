@@ -1289,11 +1289,13 @@ fn chain_shape_and_substitution_are_exact() {
         chain_shape(&[first.clone(), reinterpreted]),
         Err(IneligibleReason::Texture)
     );
-    // A narrower base format or a different row pitch at the
-    // same extent reinterprets the target: refused.
+    // A narrower base format or a row pitch too narrow for
+    // the extent reinterprets the target: refused. A wider
+    // pitch only pads guest rows the rendered image replaces
+    // tight, so it substitutes.
     for mutate in [
         (|tex: &mut GxmTexture| tex.base_format = 0x07) as fn(&mut GxmTexture),
-        |tex: &mut GxmTexture| tex.row_bytes = 64,
+        |tex: &mut GxmTexture| tex.row_bytes = 16,
     ] {
         let mut bound = composite(8, 4, true);
         mutate(
@@ -1307,6 +1309,11 @@ fn chain_shape_and_substitution_are_exact() {
             Err(IneligibleReason::Texture)
         );
     }
+    let mut padded = composite(8, 4, true);
+    Arc::make_mut(&mut padded.draws[0].gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .row_bytes = 64;
+    assert_eq!(chain_shape(&[first.clone(), padded]), Ok(()));
     // A scene whose draws all skip is exactly its clear and is
     // never drawn or written back as a target.
     let mut skipped = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
