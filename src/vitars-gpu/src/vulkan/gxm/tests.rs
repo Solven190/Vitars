@@ -514,6 +514,25 @@ fn block_texture_guest_ranges_are_exact() {
     tex.height = 32;
     tex.row_bytes = 512;
     assert_eq!(texture_guest_bytes(&tex), 512 * 32);
+    // The measured G-buffer neighbours: a 720x408 depth
+    // plane at stride 736 and the 720x408 half-float target
+    // beside it. Both pitches sit under the Morton-padded
+    // stride (1024 texels), so both are linear and priced
+    // at their rows; Morton pricing claimed the next
+    // allocation and refused the chain whole.
+    tex.base_format = 0x15;
+    tex.width = 720;
+    tex.height = 408;
+    tex.row_bytes = 2944;
+    assert_eq!(texture_guest_bytes(&tex), 2944 * 408);
+    tex.base_format = 0x1b;
+    tex.row_bytes = 5760;
+    assert_eq!(texture_guest_bytes(&tex), 5760 * 408);
+    // A pitch at the padded stride can spell the swizzled
+    // layout, so it keeps the Morton price.
+    tex.base_format = 0x15;
+    tex.row_bytes = 4096;
+    assert_eq!(texture_guest_bytes(&tex), 1024 * 512 * 4);
     for (mode, want) in [
         (4, vk::SamplerAddressMode::REPEAT),
         (5, vk::SamplerAddressMode::CLAMP_TO_EDGE),
@@ -1564,6 +1583,25 @@ fn chain_shape_and_substitution_are_exact() {
         .textures[0]
         .tex;
     assert_eq!(&tex.rgba[..4], &[0, 255, 0, 255]);
+    // A later pass reformatting the same address replaces
+    // the surface: a spelling of the older format refuses
+    // rather than substituting the replaced image.
+    let reformatted_rendered = [
+        rendered[0].clone(),
+        GxmChainTarget {
+            format: 0x1100_0000,
+            ..rendered[0].clone()
+        },
+    ];
+    assert!(matches!(
+        substitute_rendered(
+            &chain[1],
+            &reformatted_rendered,
+            &[true, true],
+            &mut RetainedTargets::new()
+        ),
+        Err(IneligibleReason::Texture)
+    ));
     // A target a later depth store superseded no longer
     // substitutes: the sample keeps its guest bytes rather
     // than the image the depth write replaced.
@@ -1605,6 +1643,50 @@ fn chain_shape_and_substitution_are_exact() {
             .iter()
             .all(|byte| *byte == 0)
     );
+    // The measured G-buffer chain: a raw64 pass with its
+    // depth plane, the half-float target allocated beside
+    // that plane, then a pass sampling both. Neither sample
+    // is claimed by the neighbouring surface allocated after
+    // it; the latest pass that claims each texture is the
+    // one that answers it exactly.
+    let mut gbuffer = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    {
+        let target = gbuffer.target.as_mut().expect("target");
+        target.data_addr = 0x8ac5_fec0;
+        target.width = 720;
+        target.height = 408;
+        target.stride_px = 720;
+        target.format = 0x1100_0000;
+    }
+    gbuffer.depth_addr = 0x8a8d_ee00;
+    let mut neighbour = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    {
+        let target = neighbour.target.as_mut().expect("target");
+        target.data_addr = 0x8aa0_9e00;
+        target.width = 720;
+        target.height = 408;
+        target.stride_px = 736;
+        target.format = 0x0100_0000;
+    }
+    let mut reader = composite(720, 408, true);
+    reader.target.as_mut().expect("target").data_addr = 0x8a1c_0000;
+    {
+        let gxp = reader.draws[0].gxp.as_mut().expect("gxp");
+        let mut textures = gxp.textures.to_vec();
+        let depth_tex = &mut textures[0].tex;
+        depth_tex.data_addr = 0x8a8d_ee00;
+        depth_tex.base_format = 0x15;
+        depth_tex.row_bytes = 2944;
+        depth_tex.gamma = false;
+        let mut colour = textures[0].clone();
+        colour.tex.data_addr = 0x8aa0_9e00;
+        colour.tex.base_format = 0x1b;
+        colour.tex.texel = TexelSeam::Rgba16Float;
+        colour.tex.row_bytes = 5760;
+        textures.push(colour);
+        gxp.textures = textures.into();
+    }
+    assert_eq!(chain_shape(&[gbuffer, neighbour, reader]), Ok(()));
     // Sampling an earlier depth plane through a colour
     // descriptor is not the plane sample: refused.
     let mut depth_first = first.clone();

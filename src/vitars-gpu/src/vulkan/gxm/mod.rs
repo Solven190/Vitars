@@ -1750,7 +1750,20 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
             .flat_map(|gxp| gxp.textures.iter().chain(gxp.vertex_textures.iter()))
             .map(|bound| &bound.tex)
         {
-            for earlier in &scenes[..index] {
+            // The latest earlier pass whose surface claims this
+            // texture decides it: an exact depth, stencil or
+            // colour sample of that pass substitutes, and any
+            // other overlap of it refuses rather than reading
+            // guest bytes the GPU never wrote. Judging in pass
+            // order instead let a neighbouring surface the
+            // texture merely sits beside - its range priced
+            // past the texture's start - refuse a sample an
+            // earlier pass answers exactly, which is the
+            // measured G-buffer chain: a depth plane beside
+            // the next colour target, and that target beside
+            // the one after it.
+            let texture_bytes = texture_guest_bytes(texture);
+            for earlier in scenes[..index].iter().rev() {
                 // An exact depth or stencil plane sample is
                 // served from the retained surface, converted
                 // to the declared format. It is judged before
@@ -1758,14 +1771,10 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
                 // depth beside colour, so the plane's address
                 // lies inside the colour surface's range and a
                 // range match would claim it for the colour
-                // image. Any other overlap of a plane - an
-                // offset, another extent or format - refuses
-                // rather than reading the guest bytes the GPU
-                // never wrote.
+                // image.
                 if exact_depth_sample(texture, earlier).is_some() {
-                    continue;
+                    break;
                 }
-                let texture_bytes = texture_guest_bytes(texture);
                 let (plane_width, plane_height) = earlier
                     .depth_extent
                     .or_else(|| {
@@ -1819,7 +1828,7 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
                 // substitutes, guest bytes nothing wrote being
                 // the witness that separates it from a recycled
                 // allocation.
-                if !exact_target_sample(
+                if exact_target_sample(
                     texture,
                     earlier_target.data_addr,
                     earlier_target.width,
@@ -1828,18 +1837,19 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
                     earlier_target.format,
                     earlier_target.gamma,
                 ) {
-                    note_texture_refusal(exact_target_refusal(
-                        "chain target inexact",
-                        texture,
-                        earlier_target.data_addr,
-                        earlier_target.width,
-                        earlier_target.height,
-                        earlier_target.stride_px,
-                        earlier_target.format,
-                        earlier_target.gamma,
-                    ));
-                    return Err(IneligibleReason::Texture);
+                    break;
                 }
+                note_texture_refusal(exact_target_refusal(
+                    "chain target inexact",
+                    texture,
+                    earlier_target.data_addr,
+                    earlier_target.width,
+                    earlier_target.height,
+                    earlier_target.stride_px,
+                    earlier_target.format,
+                    earlier_target.gamma,
+                ));
+                return Err(IneligibleReason::Texture);
             }
         }
         // A memory window naming an earlier pass's surface
@@ -2017,6 +2027,10 @@ fn substitute_rendered(
                         break;
                     }
                     None if plane_shaped => continue,
+                    // The latest live surface at this address is
+                    // what the sample reads; an older exact
+                    // spelling under it is bytes that pass
+                    // replaced, so it never substitutes.
                     None => {
                         refused.get_or_insert_with(|| {
                             exact_target_refusal(
@@ -2030,6 +2044,7 @@ fn substitute_rendered(
                                 target.gamma,
                             )
                         });
+                        break;
                     }
                 }
             }

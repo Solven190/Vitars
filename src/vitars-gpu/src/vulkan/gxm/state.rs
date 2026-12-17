@@ -818,9 +818,16 @@ pub(super) fn texture_format_fits(
 /// PVRTC/BC texture's row pitch is per block-row, so pricing
 /// it per texel row - or at the decoded RGBA8 seam - claimed
 /// four to eight times the guest bytes it occupies and
-/// refused by false overlap. Each level is priced at the
-/// wider of its pitched rows and its Morton-padded block
-/// grid, the two layouts the builder snapshots.
+/// refused by false overlap. A level is priced at its
+/// Morton-padded block grid only when its layout can be the
+/// swizzled one: a raw payload naming swizzled levels, a
+/// cube face, an unknown pitch, or a pitch at least the
+/// padded stride. A pitch under the padded stride cannot
+/// spell a swizzled surface - the builder's stride for one
+/// is the padded row itself - so that texture is linear and
+/// priced at its pitched rows; pricing it Morton claimed
+/// the neighbouring allocation beside a 720-wide G-buffer
+/// surface and refused the chain whole.
 pub(super) fn texture_guest_bytes(texture: &GxmTexture) -> u64 {
     let Some((block_w, block_h, block_bytes)) = block_geometry(texture.base_format) else {
         let row = (texture.row_bytes as u64)
@@ -829,6 +836,18 @@ pub(super) fn texture_guest_bytes(texture: &GxmTexture) -> u64 {
             .saturating_mul(texture.height.max(1) as u64)
         .saturating_mul(texture.faces.max(1) as u64);
     };
+    let linear = texture.faces <= 1
+        && match &texture.raw {
+            Some(raw) => raw.src_levels.iter().all(|level| !level.swizzled),
+            None => {
+                texture.row_bytes != 0
+                    && (texture.row_bytes as u64)
+                        < (texture.width as u64)
+                            .div_ceil(block_w as u64)
+                            .next_power_of_two()
+                            .saturating_mul(block_bytes as u64)
+            }
+        };
     let mut face = 0u64;
     for level in 0..texture.levels.clamp(1, 16) {
         let w = (texture.width >> level).max(1) as u64;
@@ -843,7 +862,14 @@ pub(super) fn texture_guest_bytes(texture: &GxmTexture) -> u64 {
         // named one (a strided window's pitch is wider than its
         // tight rows), tight block rows below it.
         let pitched = if level == 0 && texture.row_bytes != 0 {
-            texture.row_bytes as u64
+            // A pitch under the tight row understates the
+            // range; the tight row is the floor.
+            let tight = if block_w == 1 {
+                w.div_ceil(8) * 8 * block_bytes as u64
+            } else {
+                blocks_x * block_bytes as u64
+            };
+            (texture.row_bytes as u64).max(tight)
         } else if block_w == 1 {
             w.div_ceil(8) * 8 * block_bytes as u64
         } else {
@@ -856,7 +882,8 @@ pub(super) fn texture_guest_bytes(texture: &GxmTexture) -> u64 {
         } else {
             0
     };
-        face = face.saturating_add(morton.max(pitched).saturating_add(planes));
+        let level_bytes = if linear { pitched } else { morton.max(pitched) };
+        face = face.saturating_add(level_bytes.saturating_add(planes));
     }
     face.saturating_mul(texture.faces.max(1) as u64)
 }

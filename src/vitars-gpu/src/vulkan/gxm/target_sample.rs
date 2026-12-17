@@ -365,10 +365,15 @@ pub(super) fn exact_target_refusal(
     let guest_bpp = crate::gpu_state::gxm_color_bytes_per_pixel(format);
     let desc_bpp = descriptor_bytes(texture.base_format);
     let guest_pitch = guest_bpp.map(|bpp| stride_px.max(width) as u64 * bpp as u64);
-    let span = desc_bpp.map(|bpp| {
-        texture.data_addr.wrapping_sub(addr) as u128
-            + texture.height.saturating_sub(1) as u128 * texture.row_bytes as u128
-            + texture.width as u128 * bpp as u128
+    // A descriptor starting before the target has no span
+    // into it; the wrapping subtraction spelled that as a
+    // near-2^32 span in the log.
+    let span = desc_bpp.and_then(|bpp| {
+        texture.data_addr.checked_sub(addr).map(|offset| {
+            offset as u128
+                + texture.height.saturating_sub(1) as u128 * texture.row_bytes as u128
+                + texture.width as u128 * bpp as u128
+        })
     });
     let compressed = match &texture.compressed {
         None => "none".to_string(),
