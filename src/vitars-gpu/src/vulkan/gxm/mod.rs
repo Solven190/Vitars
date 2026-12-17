@@ -1614,16 +1614,30 @@ fn scene_draws_anything(scene: &RenderScene, width: u32, height: u32) -> bool {
     })
 }
 
-/// Whether a texture naming an earlier target's address reads
-/// that target's attachment bytes exactly under its own
-/// descriptor: same start and height, one face, unwritten
-/// guest bytes, an identity texel spelling, the target's own
-/// guest pitch as its row pitch, and tight row byte counts
-/// equal - so a 720-wide raw64 surface sampled as 1440 RGBA8
-/// texels, or as 720 RGBA16F texels at a padded guest pitch,
-/// is the same bytes spelled again. Levels and gamma are the
-/// binding's sampler state and stay the binding's, as they do
-/// for an ordinary texture on this path.
+/// How far past a target's base a sampled texture may start
+/// and still be that target, matching the wgpu chain's alias
+/// slack: one row of the widest panel, far short of the next
+/// surface a title allocates.
+const TARGET_SAMPLE_SLACK: u32 = 4096;
+
+/// Whether a texture naming an earlier target's bytes reads
+/// that target exactly under its own descriptor, so the
+/// descriptor's image can be reconstructed byte for byte
+/// from the rendered readback. The descriptor may start a
+/// few bytes into the surface - a raw64 G-buffer's second
+/// word at base+4, spelled S8S8S8S8 - may spell the bytes
+/// at another texel width, and may run its rows at its own
+/// pitch, tight or padded, against a surface whose guest
+/// pitch differs: reconstruction walks the guest byte space
+/// the descriptor names, so each spelling reads the bytes
+/// the hardware fetch would. What refuses is a spelling
+/// reconstruction cannot honour: a start outside the slack,
+/// a window taller or wider in bytes than the surface, a
+/// swizzle, a block or planar payload, a non-identity raw
+/// plan, or a guest format whose bytes a pixel is not the
+/// attachment's, where the readback is not the guest layout.
+/// Levels and gamma are the binding's sampler state and stay
+/// the binding's, as they do for an ordinary texture here.
 fn exact_target_sample(
     texture: &GxmTexture,
     addr: u32,
@@ -1644,21 +1658,18 @@ fn exact_target_sample(
         stride_px,
     });
     let tight_row = texture.width as u64 * texture.texel.bytes_per_texel() as u64;
-    // The guest pitch the descriptor's rows run at: the
-    // surface's stride (its width when none was recorded, the
-    // convention every pitch reader here uses) at the guest
-    // format's own bytes a pixel, which for a float surface
-    // is not the attachment's.
-    let guest_pitch = crate::gpu_state::gxm_color_bytes_per_pixel(format)
-        .map(|bpp| stride_px.max(width) as u64 * bpp as u64);
-    texture.data_addr == addr
-        && texture.height == height
+    let target_tight = width as u64 * kind.bytes_per_texel() as u64;
+    let offset = texture.data_addr.wrapping_sub(addr);
+    texture.data_addr >= addr
+        && offset <= TARGET_SAMPLE_SLACK
+        && (offset as u64).is_multiple_of(texture.texel.bytes_per_texel() as u64)
+        && texture.height <= height
         && texture.faces == 1
         && texture.guest_bytes_unwritten
         && texture.swizzle == 0
         && matches!(
             (texture.texel, texture.base_format),
-            (TexelSeam::Rgba8, 0x0c)
+            (TexelSeam::Rgba8, 0x0c | 0x0d)
                 | (TexelSeam::Rgba16Float, 0x1b)
                 | (TexelSeam::Rg32Float, 0x1e)
         )
@@ -1666,8 +1677,76 @@ fn exact_target_sample(
         && texture.planar_yuv.is_none()
         && raw_payload_is_identity(texture)
         && texture.row_bytes as u64 >= tight_row
-        && guest_pitch == Some(texture.row_bytes as u64)
-        && tight_row == width as u64 * kind.bytes_per_texel() as u64
+        && tight_row <= target_tight
+        && crate::gpu_state::gxm_color_bytes_per_pixel(format)
+            == Some(kind.bytes_per_texel() as u32)
+}
+
+/// The descriptor's image reconstructed from a target's
+/// rendered readback: descriptor row `y` reads guest bytes
+/// at `offset + y * row_bytes`, and a guest byte is the
+/// readback byte at its row and column inside the surface's
+/// tight rows, zero in the surface's pitch padding and past
+/// its end - the final texel of a base+4 word view lies past
+/// the surface and reads zero, as on the wgpu chain. `None`
+/// when the spelling is not exact or the readback is not the
+/// surface's tight image.
+fn target_sample_bytes(
+    texture: &GxmTexture,
+    addr: u32,
+    width: u32,
+    height: u32,
+    stride_px: u32,
+    format: u32,
+    gamma: bool,
+    readback: &[u8],
+) -> Option<Vec<u8>> {
+    if !exact_target_sample(texture, addr, width, height, stride_px, format, gamma) {
+        return None;
+    }
+    let kind = ColourKind::of(&RttTarget {
+        data_addr: addr,
+        width,
+        height,
+        format,
+        gamma,
+        msaa_downscale: false,
+        multisample: 0,
+        stride_px,
+    });
+    let target_tight = width as usize * kind.bytes_per_texel();
+    if readback.len() != target_tight * height as usize {
+        return None;
+    }
+    let guest_pitch = stride_px.max(width) as usize * kind.bytes_per_texel();
+    let offset = (texture.data_addr - addr) as usize;
+    let tight_row = texture.width as usize * texture.texel.bytes_per_texel();
+    // The common spelling - same start, same pitch, same row
+    // bytes - is the readback itself, no walk needed.
+    if offset == 0 && texture.row_bytes as usize == guest_pitch && tight_row == target_tight {
+        return Some(readback[..tight_row * texture.height as usize].to_vec());
+    }
+    let mut out = vec![0u8; tight_row * texture.height as usize];
+    for y in 0..texture.height as usize {
+        // One descriptor row is one contiguous guest range;
+        // copy it in the segments the surface's rows cut it
+        // into, leaving padding and past-the-end bytes zero.
+        let mut guest = offset + y * texture.row_bytes as usize;
+        let mut done = 0;
+        while done < tight_row {
+            let (row, col) = (guest / guest_pitch, guest % guest_pitch);
+            let segment = (guest_pitch - col).min(tight_row - done);
+            if row < height as usize && col < target_tight {
+                let take = segment.min(target_tight - col);
+                out[y * tight_row + done..y * tight_row + done + take].copy_from_slice(
+                    &readback[row * target_tight + col..row * target_tight + col + take],
+                );
+            }
+            guest += segment;
+            done += segment;
+        }
+    }
+    Some(out)
 }
 
 /// Whether a texture's raw expansion plan, when it carries
@@ -2028,66 +2107,85 @@ fn substitute_rendered(
             if depth_sample_shape(&bound.tex, false).is_some() {
                 continue;
             }
-            // This chain's latest live image of the address wins;
-            // failing that, the image an earlier frame left there
-            // answers a sample whose guest bytes nothing wrote -
-            // the display buffer a later frame samples is the
-            // measured case. Only the exact descriptor
-            // substitutes, the same rule `chain_shape` enforces
-            // within a frame: another extent, format, swizzle or
-            // pitch at the address is another surface, and
-            // drawing it as RGBA8 would invent pixels, so the
-            // chain refuses whole instead.
-            let rgba = match rendered
-                .iter()
-                .zip(live)
-                .rev()
-                .find(|(target, live)| **live && target.data_addr == bound.tex.data_addr)
-                .map(|(target, _)| target)
-            {
-                Some(target) => {
-                    if !exact_target_sample(
-                        &bound.tex,
-                        target.data_addr,
-                        target.width,
-                        target.height,
-                        target.stride_px,
-                        target.format,
-                        target.gamma,
-                    ) {
-                        note_texture_refusal(exact_target_refusal(
-                            "rendered inexact",
-                            &bound.tex,
-                            target.data_addr,
-                            target.width,
-                            target.height,
-                            target.stride_px,
-                            target.format,
-                            target.gamma,
-                        ));
-                        return Err(IneligibleReason::Texture);
+            // This chain's latest live image the descriptor
+            // names wins - at its base or a few bytes in, the
+            // word-view spelling; failing that, the image an
+            // earlier frame left there answers a sample whose
+            // guest bytes nothing wrote - the display buffer a
+            // later frame samples is the measured case. Only an
+            // exact spelling substitutes, reconstructed byte
+            // for byte, the same rule `chain_shape` enforces
+            // within a frame: a spelling reconstruction cannot
+            // honour at a live target's address is another
+            // surface, and drawing it would invent pixels, so
+            // the chain refuses whole instead.
+            let in_slack = |addr: u32| {
+                bound.tex.data_addr >= addr
+                    && bound.tex.data_addr - addr <= TARGET_SAMPLE_SLACK
+            };
+            let mut rgba = None;
+            let mut refused = None;
+            for (target, live) in rendered.iter().zip(live).rev() {
+                if !live || !in_slack(target.data_addr) {
+                    continue;
+                }
+                match target_sample_bytes(
+                    &bound.tex,
+                    target.data_addr,
+                    target.width,
+                    target.height,
+                    target.stride_px,
+                    target.format,
+                    target.gamma,
+                    &target.rgba,
+                ) {
+                    Some(bytes) => {
+                        rgba = Some(bytes);
+                        break;
                     }
-                    target.rgba.clone()
+                    None => {
+                        refused.get_or_insert_with(|| {
+                            exact_target_refusal(
+                                "rendered inexact",
+                                &bound.tex,
+                                target.data_addr,
+                                target.width,
+                                target.height,
+                                target.stride_px,
+                                target.format,
+                                target.gamma,
+                            )
+                        });
+                    }
+                }
+            }
+            let rgba = match rgba {
+                Some(bytes) => bytes,
+                None if refused.is_some() => {
+                    note_texture_refusal(refused.expect("checked"));
+                    return Err(IneligibleReason::Texture);
                 }
                 None if bound.tex.guest_bytes_unwritten => {
                     match retained.sample(bound.tex.data_addr) {
-                        Some((key, rgba)) => {
-                            if !exact_target_sample(
-                                &bound.tex, key.0, key.1, key.2, key.3, key.4, key.5,
+                        Some((key, image)) => {
+                            match target_sample_bytes(
+                                &bound.tex, key.0, key.1, key.2, key.3, key.4, key.5, &image,
                             ) {
-                                note_texture_refusal(exact_target_refusal(
-                                    "retained inexact",
-                                    &bound.tex,
-                                    key.0,
-                                    key.1,
-                                    key.2,
-                                    key.3,
-                                    key.4,
-                                    key.5,
-                                ));
-                                return Err(IneligibleReason::Texture);
+                                Some(bytes) => bytes,
+                                None => {
+                                    note_texture_refusal(exact_target_refusal(
+                                        "retained inexact",
+                                        &bound.tex,
+                                        key.0,
+                                        key.1,
+                                        key.2,
+                                        key.3,
+                                        key.4,
+                                        key.5,
+                                    ));
+                                    return Err(IneligibleReason::Texture);
+                                }
                             }
-                            rgba
                         }
                         None => continue,
                     }

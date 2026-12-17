@@ -1166,8 +1166,20 @@ fn chain_shape_and_substitution_are_exact() {
         0x0100_0000,
         false
     ));
-    assert!(!exact_target_sample(
+    // A narrower window of the surface is exact too; a row
+    // pitch under the descriptor's own tight row is not a
+    // spelling of anything and refuses.
+    assert!(exact_target_sample(
         &sample(720, TexelSeam::Rgba8, 2880),
+        0x1000,
+        720,
+        408,
+        720,
+        0x1100_0000,
+        false
+    ));
+    assert!(!exact_target_sample(
+        &sample(720, TexelSeam::Rgba8, 1440),
         0x1000,
         720,
         408,
@@ -1183,8 +1195,9 @@ fn chain_shape_and_substitution_are_exact() {
         chain_shape(&[empty, first.clone()]),
         Err(IneligibleReason::ChainShape)
     );
-    // Sampling the earlier target substitutes only the exact
-    // live target: same extent and guest bytes nothing wrote.
+    // Sampling the earlier target substitutes an exact
+    // spelling of it - the whole surface or a window of it -
+    // while guest bytes nothing wrote are the witness.
     let composite = |width: u32, height: u32, unwritten: bool| {
         let mut draw = textured_draw(2, 0.25, 0.75);
         let tex = &mut Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex;
@@ -1200,10 +1213,7 @@ fn chain_shape_and_substitution_are_exact() {
         scene.target.as_mut().expect("target").data_addr = 0x3000;
         scene
     };
-    assert_eq!(
-        chain_shape(&[first.clone(), composite(2, 1, true)]),
-        Err(IneligibleReason::Texture)
-    );
+    assert_eq!(chain_shape(&[first.clone(), composite(2, 1, true)]), Ok(()));
     assert_eq!(
         chain_shape(&[first.clone(), composite(8, 4, false)]),
         Err(IneligibleReason::Texture)
@@ -1338,14 +1348,18 @@ fn chain_shape_and_substitution_are_exact() {
         chain_shape(&[first.clone(), reinterpreted]),
         Err(IneligibleReason::Texture)
     );
-    // A narrower base format or a row pitch other than the
-    // target's own guest pitch reinterprets the target: its
-    // rows would run through the surface at another spacing
-    // than the surface's, wider or narrower. Refused.
+    // A narrower base format, or a row pitch under the
+    // descriptor's tight row, is not a spelling of the
+    // target. Refused. A padded descriptor pitch is exact:
+    // reconstruction walks it through the guest byte space.
+    let mut padded = composite(8, 4, true);
+    Arc::make_mut(&mut padded.draws[0].gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .row_bytes = 64;
+    assert_eq!(chain_shape(&[first.clone(), padded]), Ok(()));
     for mutate in [
         (|tex: &mut GxmTexture| tex.base_format = 0x07) as fn(&mut GxmTexture),
         |tex: &mut GxmTexture| tex.row_bytes = 16,
-        |tex: &mut GxmTexture| tex.row_bytes = 64,
     ] {
         let mut bound = composite(8, 4, true);
         mutate(&mut Arc::make_mut(&mut bound.draws[0].gxp.as_mut().expect("gxp").textures)[0].tex);
@@ -1434,10 +1448,11 @@ fn exact_target_sample_accepts_the_descriptor_the_builder_builds() {
         0x1100_0000,
         false
     ));
-    // The same view at the surface's padded pitch, and only
-    // there: a 1024-pixel pitch spells an 8192-byte row, so
-    // that descriptor is exact against that surface and
-    // inexact against the stride-720 one.
+    // The same view at a padded pitch, against either
+    // surface pitch: the descriptor's rows run at their own
+    // pitch through the guest byte space, and reconstruction
+    // maps each byte to the surface row and column it names,
+    // so a pitch mismatch is a spelling, not a refusal.
     let mut padded = tex.clone();
     padded.row_bytes = 8192;
     padded.raw.as_mut().expect("raw").src_levels[0].blocks_x = 8192 / 4;
@@ -1450,7 +1465,7 @@ fn exact_target_sample_accepts_the_descriptor_the_builder_builds() {
         0x1100_0000,
         false
     ));
-    assert!(!exact_target_sample(
+    assert!(exact_target_sample(
         &padded,
         0x8ac5_fec0,
         720,
@@ -1459,12 +1474,55 @@ fn exact_target_sample_accepts_the_descriptor_the_builder_builds() {
         0x1100_0000,
         false
     ));
-    assert!(!exact_target_sample(
+    assert!(exact_target_sample(
         &tex,
         0x8ac5_fec0,
         720,
         408,
         1024,
+        0x1100_0000,
+        false
+    ));
+    // The two spellings a phone log refused whole: the
+    // second word of the same G-buffer at base+4, spelled
+    // S8S8S8S8, and the float view at a tight row against
+    // the surface's padded guest pitch.
+    let mut word = tex.clone();
+    word.data_addr += 4;
+    word.base_format = 0x0d;
+    assert!(exact_target_sample(
+        &word,
+        0x8ac5_fec0,
+        720,
+        408,
+        720,
+        0x1100_0000,
+        false
+    ));
+    let mut float = tex.clone();
+    float.width = 720;
+    float.texel = TexelSeam::Rgba16Float;
+    float.base_format = 0x1b;
+    float.raw = None;
+    assert!(exact_target_sample(
+        &float,
+        0x8ac5_fec0,
+        720,
+        408,
+        736,
+        0x0100_0000,
+        false
+    ));
+    // Past the slack, or wider in bytes than the surface, is
+    // another allocation, not this target.
+    let mut far = word.clone();
+    far.data_addr += TARGET_SAMPLE_SLACK;
+    assert!(!exact_target_sample(
+        &far,
+        0x8ac5_fec0,
+        720,
+        408,
+        720,
         0x1100_0000,
         false
     ));
@@ -1526,6 +1584,51 @@ fn exact_target_sample_accepts_the_descriptor_the_builder_builds() {
     assert_eq!(tex.rgba.len(), 1440 * 408 * 4);
     assert!(tex.rgba.iter().all(|byte| *byte == 7));
     assert_eq!(tex.row_bytes, 5760);
+}
+
+#[test]
+fn target_sample_bytes_reconstructs_offset_and_padded_views() {
+    // A 4x2 raw64 surface, tight rows of 32 bytes.
+    let readback: Vec<u8> = (0..64).collect();
+    let mut word = builder_word_view();
+    word.data_addr = 0x1004;
+    word.width = 8;
+    word.height = 2;
+    word.base_format = 0x0d;
+    word.row_bytes = 32;
+    let raw = word.raw.as_mut().expect("raw");
+    raw.width = 8;
+    raw.height = 2;
+    raw.src_levels[0].width = 8;
+    raw.src_levels[0].height = 2;
+    raw.src_levels[0].blocks_x = 8;
+    raw.src_levels[0].blocks_y = 2;
+    raw.src_levels[0].padded_x = 8;
+    raw.src_levels[0].padded_y = 2;
+    // At base+4 each row is the surface row shifted one
+    // texel, its last texel the next row's first word; the
+    // final texel lies past the surface and reads zero.
+    let bytes = target_sample_bytes(&word, 0x1000, 4, 2, 4, 0x1100_0000, false, &readback)
+        .expect("word view");
+    let mut expected: Vec<u8> = (4..36).collect();
+    expected.extend(36..64);
+    expected.extend([0; 4]);
+    assert_eq!(bytes, expected);
+    // The float view at a tight row against a padded guest
+    // pitch (stride 5, pitch 40): its second row reads the
+    // first row's padding as zero, then the second row.
+    let mut float = word.clone();
+    float.data_addr = 0x1000;
+    float.width = 4;
+    float.texel = TexelSeam::Rgba16Float;
+    float.base_format = 0x1b;
+    float.raw = None;
+    let bytes = target_sample_bytes(&float, 0x1000, 4, 2, 5, 0x0100_0000, false, &readback)
+        .expect("float view");
+    let mut expected: Vec<u8> = (0..32).collect();
+    expected.extend([0; 8]);
+    expected.extend(32..56);
+    assert_eq!(bytes, expected);
 }
 
 #[test]

@@ -1027,10 +1027,16 @@ impl RetainedTargets {
         }
     }
 
-    /// The retained image at an exact address and extent, for a
-    /// sample naming it, with the pitch its descriptor must match.
+    /// The retained image a sample at `addr` names: at its
+    /// base or within the target-sample slack past it, the
+    /// nearest base winning, as a word view starts a few
+    /// bytes into the surface it reads.
     pub(super) fn sample(&mut self, addr: u32) -> Option<(RetainedKey, Vec<u8>)> {
-        let key = *self.images.keys().find(|key| key.0 == addr)?;
+        let key = *self
+            .images
+            .keys()
+            .filter(|key| addr >= key.0 && addr - key.0 <= super::TARGET_SAMPLE_SLACK)
+            .max_by_key(|key| key.0)?;
         let image = self.images.get_mut(&key)?;
         image.touched = self.frame;
         Some((key, image.rgba.clone()))
