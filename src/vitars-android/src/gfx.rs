@@ -1527,11 +1527,6 @@ fn quad_vertices(
     let bottom = -1.0 + 2.0 * (y + h) as f32 / fh;
     let vertex = |px: f32, py: f32, u: f32, v: f32| {
         let [px, py] = transform.inverse_clip([px, py]);
-        // Naga's SPIR-V writer flips clip y (WebGPU clip is
-        // y-up, Vulkan's viewport y-down); author the quad
-        // pre-flipped so the presented picture is not mirrored
-        // once the quarter-turn counter-rotation composes.
-        let py = -py;
         SceneVertex {
             position: [px, py, 0.5],
             uv: [u, v],
@@ -1662,15 +1657,15 @@ mod tests {
         // Top-left corner at the rect's top edge, sampling the frame's
         // first row; bottom-right at its bottom edge, last row.
         assert_eq!(quad[0].position[0], -1.0);
-        assert!((quad[0].position[1] - (1.0 - 2.0 * 56.0 / 1200.0)).abs() < 1e-6);
+        assert!((quad[0].position[1] - (-1.0 + 2.0 * 56.0 / 1200.0)).abs() < 1e-6);
         assert_eq!(quad[0].uv, [0.0, 0.0]);
         assert_eq!(quad[4].position[0], 1.0);
-        assert!((quad[4].position[1] - (1.0 - 2.0 * 1144.0 / 1200.0)).abs() < 1e-6);
+        assert!((quad[4].position[1] - (-1.0 + 2.0 * 1144.0 / 1200.0)).abs() < 1e-6);
         assert_eq!(quad[4].uv, [1.0, 1.0]);
         // A full-surface rect is the whole clip square.
         let full = quad_vertices((0, 0, 960, 544), (960, 544), PresentTransform::Identity);
-        assert_eq!(full[0].position, [-1.0, 1.0, 0.5]);
-        assert_eq!(full[4].position, [1.0, -1.0, 0.5]);
+        assert_eq!(full[0].position, [-1.0, -1.0, 0.5]);
+        assert_eq!(full[4].position, [1.0, 1.0, 0.5]);
     }
 
     #[test]
@@ -1689,9 +1684,9 @@ mod tests {
         let quad = quad_vertices(rect, (2400, 1080), PresentTransform::Rotate90);
         assert_eq!(quad[0].uv, [0.0, 0.0]);
         assert_eq!(quad[0].position[0], 1.0 - 2.0 * rect.1 as f32 / 1080.0);
-        assert_eq!(quad[0].position[1], -left);
+        assert_eq!(quad[0].position[1], left);
         assert_eq!(quad[4].uv, [1.0, 1.0]);
-        assert_eq!(quad[4].position[1], -right);
+        assert_eq!(quad[4].position[1], right);
         // A mirror flips the drawn x of every corner, uv intact.
         let mirrored = quad_vertices(rect, (2400, 1080), PresentTransform::Mirror);
         assert_eq!(mirrored[0].position[0], -left);

@@ -1452,26 +1452,28 @@ fn choose_present_mode(modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
 }
 
 /// The transform presented images are drawn against. The
-/// Identity is preferred where supported: the picture is
-/// authored upright in display orientation and the compositor
-/// owns the rotation to the panel. Declaring the surface's
-/// current transform as `preTransform` instead measured
-/// upside down on a phone whose reported current transform
-/// named the opposite landscape direction from the one the
-/// compositor presented, and a counter-rotated quad cannot
-/// tell that apart. Failing identity, the current transform,
-/// then the first supported geometric transform in flag
-/// order. `None` when only `INHERIT` is offered, which names
-/// no geometry a picture could be drawn against.
+/// surface's current transform is preferred: declaring it as
+/// `preTransform` is pre-rotation, so the swapchain terms
+/// match the surface as it stands and the compositor pays no
+/// rotation pass. Any other declaration, identity included,
+/// leaves the terms mismatched on a rotated surface, which
+/// acquire and present report suboptimal on every frame;
+/// recreating on that verdict rebuilds the same mismatched
+/// swapchain, idling the device and dropping the cached
+/// present pipeline each time. Failing the current transform,
+/// identity where supported, then the first supported
+/// geometric transform in flag order. `None` when only
+/// `INHERIT` is offered, which names no geometry a picture
+/// could be drawn against.
 fn choose_transform(caps: &vk::SurfaceCapabilitiesKHR) -> Option<PresentTransform> {
     let supported = caps.supported_transforms;
-    if supported.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) {
-        return Some(PresentTransform::Identity);
-    }
     if let Some(current) = PresentTransform::from_flag(caps.current_transform)
         && supported.contains(current.flag())
     {
         return Some(current);
+    }
+    if supported.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) {
+        return Some(PresentTransform::Identity);
     }
     PresentTransform::ALL
         .into_iter()
@@ -1729,14 +1731,18 @@ mod tests {
     }
 
     #[test]
-    fn identity_transform_is_preferred_over_current() {
+    fn current_transform_is_preferred_for_pre_rotation() {
         let mut caps = vk::SurfaceCapabilitiesKHR {
             supported_transforms: vk::SurfaceTransformFlagsKHR::IDENTITY
                 | vk::SurfaceTransformFlagsKHR::ROTATE_90,
             current_transform: vk::SurfaceTransformFlagsKHR::ROTATE_90,
             ..Default::default()
         };
-        assert_eq!(choose_transform(&caps), Some(PresentTransform::Identity));
+        // Identity against a rotated surface reports suboptimal
+        // on every present, and the caller recreates the
+        // swapchain every frame; the current transform is the
+        // one term that matches the surface as it stands.
+        assert_eq!(choose_transform(&caps), Some(PresentTransform::Rotate90));
         caps.supported_transforms = vk::SurfaceTransformFlagsKHR::ROTATE_90
             | vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR;
         assert_eq!(choose_transform(&caps), Some(PresentTransform::Rotate90));

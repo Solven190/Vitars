@@ -216,7 +216,11 @@ fn choose_depth_format(offered: &[(vk::Format, vk::FormatFeatureFlags)]) -> Opti
 /// Translate WGSL to the SPIR-V words a Vulkan shader module takes. The
 /// module is validated before translation, so a shader the recompiler
 /// would not have shipped is refused here with its reason, never handed
-/// to the driver to reject opaquely.
+/// to the driver to reject opaquely. The direct shaders are authored in
+/// Vulkan clip space, so Naga's WebGPU coordinate adjustment, which
+/// negates position y by default, is off: left on it double-flipped
+/// guest scenes against the clip fixup's own y negation, and the
+/// present quad had to pre-flip to compensate.
 pub(crate) fn wgsl_to_spirv(wgsl: &str) -> Result<Vec<u32>, VulkanError> {
     let module =
         naga::front::wgsl::parse_str(wgsl).map_err(|e| VulkanError::Shader(e.to_string()))?;
@@ -226,10 +230,13 @@ pub(crate) fn wgsl_to_spirv(wgsl: &str) -> Result<Vec<u32>, VulkanError> {
     )
     .validate(&module)
     .map_err(|e| VulkanError::Shader(e.to_string()))?;
-    let options = naga::back::spv::Options {
+    let mut options = naga::back::spv::Options {
         lang_version: (1, 0),
         ..Default::default()
     };
+    options
+        .flags
+        .remove(naga::back::spv::WriterFlags::ADJUST_COORDINATE_SPACE);
     naga::back::spv::write_vec(&module, &info, &options, None)
         .map_err(|e| VulkanError::Shader(e.to_string()))
 }
@@ -1841,6 +1848,16 @@ mod tests {
         let words = wgsl_to_spirv(TEXTURED_WGSL).expect("textured WGSL translates");
         assert_eq!(words.first(), Some(&0x0723_0203));
         assert!(words.len() > 20, "a real module: {} words", words.len());
+        // The direct shaders are authored in Vulkan clip space,
+        // so translation must not negate position y for WebGPU:
+        // this WGSL negates nothing, so an OpFNegate (127) in
+        // the module is that flip, which double-flipped guest
+        // scenes against their own clip fixup.
+        let mut at = 5;
+        while at < words.len() {
+            assert_ne!(words[at] & 0xffff, 127, "no OpFNegate epilogue");
+            at += (words[at] >> 16).max(1) as usize;
+        }
     }
 
     #[test]
