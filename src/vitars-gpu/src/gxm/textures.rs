@@ -211,7 +211,7 @@ pub(super) fn make_gxp_sampler(device: &wgpu::Device, filters: u8, u: u32, v: u3
 /// That is not a subtle difference: the track receding to the horizon covers a 512-texel
 /// texture in a few dozen pixels, and every pixel lands on an unrelated texel, which reads
 /// as dense white SPECKLE over the whole distant road rather than as a road.
-pub(super) fn build_mip_chain(w: u32, h: u32, layers: u32, level0: &[u8]) -> (Vec<u8>, u32) {
+pub(crate) fn build_mip_chain(w: u32, h: u32, layers: u32, level0: &[u8]) -> (Vec<u8>, u32) {
     let levels = 32 - w.max(h).max(1).leading_zeros();
     let layer_texels = (w as usize) * (h as usize);
     let mut out = Vec::with_capacity(level0.len() * 2);

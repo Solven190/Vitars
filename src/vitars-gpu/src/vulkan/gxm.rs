@@ -1,0 +1,3321 @@
+//! Real recompiled GXM scene draws on direct Vulkan pipelines.
+//!
+//! This is the first slice that rasterises a guest scene with the guest's
+//! own recompiled shaders on the direct path, rather than presenting a
+//! picture the software oracle or wgpu already drew. It is deliberately
+//! strict: a scene is drawn whole, through Vulkan pipelines built from
+//! the linked GXP pair, or not at all. Anything this slice cannot
+//! reproduce exactly is named by [`IneligibleReason`] and the caller
+//! falls back whole-frame, so a partial or approximated scene can never
+//! reach the screen. The shipped Android frame still presents the
+//! software picture behind `VITARS_VULKAN_PRESENT`; wiring this renderer
+//! into that loop is the next slice, and this one proves the draws
+//! themselves by reading the offscreen target back.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use ash::vk;
+use vitars_platform::gpu::{
+    GxmDraw, GxmTexture, GxpRecompile, RenderScene, SCE_GXM_VIEWPORT_DISABLED, TexelSeam,
+};
+
+use crate::gxm::{
+    ClipStats, DEPTH_FIT_RECIP_W, NegW, ZFix, attr_fill, build_mip_chain, draw_dual_source,
+    gxm_viewport_depth, inject_clip_fixup, measure_clip, mips_for_texture, read_attr_component,
+};
+
+use super::draw::{
+    check_target_extent, create_image, create_image_levels, host_buffer, wgsl_to_spirv, write_host,
+};
+use super::{Device, VulkanError};
+
+/// Why a scene was not drawn on direct Vulkan. Every variant is a
+/// whole-scene refusal: the caller falls back to the software picture
+/// for the frame, never to a partial draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IneligibleReason {
+    /// The scene names no colour target to draw into.
+    NoTarget,
+    /// The target format is not the ordinary 8-bit four-channel form
+    /// this slice renders (raw64, float, alpha-single and packed forms
+    /// keep their existing paths).
+    TargetFormat,
+    /// The target asks for gamma-correct writes.
+    TargetGamma,
+    /// The target is multisampled or stores an MSAA resolve.
+    TargetMsaa,
+    /// The scene loads depth or stencil from guest memory.
+    DepthLoad,
+    /// A draw carries no recompiled guest shader pair.
+    DrawWithoutGxp,
+    /// A draw is not a triangle-family primitive.
+    Primitive,
+    /// A draw's shader loads guest memory through a window.
+    MemoryWindow,
+    /// A fragment program stores to guest memory.
+    StoreWindow,
+    /// A vertex program samples a texture.
+    VertexSampler,
+    /// A fragment program reads the destination colour, blends in ALU
+    /// or lowers to a dual-source blend.
+    DestinationBlend,
+    /// The guest shader pair does not link under this slice's options.
+    LinkFailed,
+    /// The linked module has no clip position to fix up.
+    ClipFixup,
+    /// A vertex attribute cannot be fed exactly as linked.
+    Attribute,
+    /// The index buffer does not name whole triangles in range.
+    Index,
+    /// A bound texture is not an ordinary 2D RGBA8 image, or samples
+    /// the scene's own colour or depth target.
+    Texture,
+    /// A sampler state has no exact Vulkan spelling here.
+    SamplerState,
+    /// A blend factor or function has no exact Vulkan spelling here.
+    BlendState,
+    /// A stencil state needs a stencil attachment this device lacks.
+    StencilState,
+    /// The viewport or region clip leaves no area to draw into.
+    Viewport,
+    /// A diagnostic knob would change the wgpu picture this path is
+    /// measured against, so the scene stays on that path.
+    DiagnosticKnob,
+    /// The scene exceeds a device limit or a cache bound.
+    ResourceLimit,
+}
+
+impl IneligibleReason {
+    /// Stable short name for bounded once-per-reason logging.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoTarget => "no colour target",
+            Self::TargetFormat => "target format",
+            Self::TargetGamma => "target gamma",
+            Self::TargetMsaa => "target msaa",
+            Self::DepthLoad => "depth load",
+            Self::DrawWithoutGxp => "draw without gxp",
+            Self::Primitive => "primitive",
+            Self::MemoryWindow => "memory window",
+            Self::StoreWindow => "store window",
+            Self::VertexSampler => "vertex sampler",
+            Self::DestinationBlend => "destination blend",
+            Self::LinkFailed => "link failed",
+            Self::ClipFixup => "clip fixup",
+            Self::Attribute => "attribute",
+            Self::Index => "index",
+            Self::Texture => "texture",
+            Self::SamplerState => "sampler state",
+            Self::BlendState => "blend state",
+            Self::StencilState => "stencil state",
+            Self::Viewport => "viewport",
+            Self::DiagnosticKnob => "diagnostic knob",
+            Self::ResourceLimit => "resource limit",
+        }
+    }
+}
+
+/// What drawing one scene concluded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GxmSceneOutcome {
+    /// The scene drew on Vulkan; the bytes are the target read back
+    /// row-major, four bytes per texel in RGBA order.
+    Drawn(Vec<u8>),
+    /// The scene was refused whole; nothing was drawn.
+    Ineligible(IneligibleReason),
+}
+
+enum PlanError {
+    Ineligible(IneligibleReason),
+    Vulkan(VulkanError),
+}
+
+impl From<IneligibleReason> for PlanError {
+    fn from(reason: IneligibleReason) -> Self {
+        Self::Ineligible(reason)
+    }
+}
+
+impl From<VulkanError> for PlanError {
+    fn from(error: VulkanError) -> Self {
+        Self::Vulkan(error)
+    }
+}
+
+type PlanResult<T> = Result<T, PlanError>;
+
+fn refuse<T>(reason: IneligibleReason) -> PlanResult<T> {
+    Err(reason.into())
+}
+
+/// Guest compare function (depth bits 24:22, stencil bits 27:25 share
+/// the order) as a Vulkan compare op. The wgpu mapping in
+/// `gxm::pipeline_state` is the same table; this is its Vulkan spelling,
+/// table-tested below so the two cannot drift silently.
+fn compare_op(code: u32) -> vk::CompareOp {
+    match code & 0x7 {
+        0 => vk::CompareOp::NEVER,
+        1 => vk::CompareOp::LESS,
+        2 => vk::CompareOp::EQUAL,
+        3 => vk::CompareOp::LESS_OR_EQUAL,
+        4 => vk::CompareOp::GREATER,
+        5 => vk::CompareOp::NOT_EQUAL,
+        6 => vk::CompareOp::GREATER_OR_EQUAL,
+        _ => vk::CompareOp::ALWAYS,
+    }
+}
+
+fn stencil_op(code: u32) -> vk::StencilOp {
+    match code & 0x7 {
+        0 => vk::StencilOp::KEEP,
+        1 => vk::StencilOp::ZERO,
+        2 => vk::StencilOp::REPLACE,
+        3 => vk::StencilOp::INCREMENT_AND_CLAMP,
+        4 => vk::StencilOp::DECREMENT_AND_CLAMP,
+        5 => vk::StencilOp::INVERT,
+        6 => vk::StencilOp::INCREMENT_AND_WRAP,
+        _ => vk::StencilOp::DECREMENT_AND_WRAP,
+    }
+}
+
+/// One guest blend factor as a Vulkan blend factor, or `None` where
+/// there is no exact spelling: factor 11 (`DST_ALPHA_SATURATE`) is
+/// approximated on the wgpu path and refused here rather than copied.
+fn blend_factor(code: u8) -> Option<vk::BlendFactor> {
+    Some(match code {
+        0 => vk::BlendFactor::ZERO,
+        1 => vk::BlendFactor::ONE,
+        2 => vk::BlendFactor::SRC_COLOR,
+        3 => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
+        4 => vk::BlendFactor::SRC_ALPHA,
+        5 => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+        6 => vk::BlendFactor::DST_COLOR,
+        7 => vk::BlendFactor::ONE_MINUS_DST_COLOR,
+        8 => vk::BlendFactor::DST_ALPHA,
+        9 => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+        10 => vk::BlendFactor::SRC_ALPHA_SATURATE,
+        _ => return None,
+    })
+}
+
+/// One guest blend component. `NONE` replaces the component; `MIN` and
+/// `MAX` take their operands unscaled. An unknown function refuses
+/// rather than defaulting to add.
+fn blend_component(
+    func: u8,
+    src: u8,
+    dst: u8,
+) -> Option<(vk::BlendFactor, vk::BlendFactor, vk::BlendOp)> {
+    if func == 0 {
+        return Some((
+            vk::BlendFactor::ONE,
+            vk::BlendFactor::ZERO,
+            vk::BlendOp::ADD,
+        ));
+    }
+    let op = match func {
+        1 => vk::BlendOp::ADD,
+        2 => vk::BlendOp::SUBTRACT,
+        3 => vk::BlendOp::REVERSE_SUBTRACT,
+        4 => vk::BlendOp::MIN,
+        5 => vk::BlendOp::MAX,
+        _ => return None,
+    };
+    let (src, dst) = if matches!(func, 4 | 5) {
+        (1, 1)
+    } else {
+        (src, dst)
+    };
+    Some((blend_factor(src)?, blend_factor(dst)?, op))
+}
+
+/// The guest colour write mask: bit 0 alpha, 1 red, 2 green, 3 blue.
+fn colour_write_mask(mask: u8, fragment_enabled: bool) -> vk::ColorComponentFlags {
+    if !fragment_enabled {
+        return vk::ColorComponentFlags::empty();
+    }
+    let mut out = vk::ColorComponentFlags::empty();
+    if mask & 0x1 != 0 {
+        out |= vk::ColorComponentFlags::A;
+    }
+    if mask & 0x2 != 0 {
+        out |= vk::ColorComponentFlags::R;
+    }
+    if mask & 0x4 != 0 {
+        out |= vk::ColorComponentFlags::G;
+    }
+    if mask & 0x8 != 0 {
+        out |= vk::ColorComponentFlags::B;
+    }
+    out
+}
+
+/// The guest cull mode as Vulkan cull flags, against
+/// `FrontFace::CLOCKWISE` (see the pipeline creation for why that
+/// front-face choice keeps this mapping, the stencil faces and the
+/// shader's `front_facing` in the wgpu renderer's measured sense):
+/// guest CW discards the back face, guest CCW the front. An unknown
+/// mode refuses rather than drawing both windings.
+fn cull_flags(mode: u32) -> Option<vk::CullModeFlags> {
+    Some(match mode {
+        0 => vk::CullModeFlags::NONE,
+        1 => vk::CullModeFlags::BACK,
+        2 => vk::CullModeFlags::FRONT,
+        _ => return None,
+    })
+}
+
+/// One guest texture address mode as a Vulkan address mode, or `None`
+/// for the border variants: their border colour is not modelled, and
+/// clamping to the edge (the wgpu approximation) is not exact.
+fn address_mode(mode: u32) -> Option<vk::SamplerAddressMode> {
+    Some(match mode {
+        0 => vk::SamplerAddressMode::REPEAT,
+        1 => vk::SamplerAddressMode::MIRRORED_REPEAT,
+        2 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        3 => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
+        _ => return None,
+    })
+}
+
+/// Whether raw stencil words are the guest default (always, keep), so
+/// they need no stencil attachment to be reproduced.
+fn stencil_is_default(words: &[u32; 14], two_sided: bool) -> bool {
+    let face = |o: usize| {
+        (words[o] >> 25) & 0x7 == 7 && words[o + 1..o + 4].iter().all(|op| op & 0x7 == 0)
+    };
+    face(0) && (!two_sided || face(7))
+}
+
+fn stencil_face(words: &[u32; 14], offset: usize) -> vk::StencilOpState {
+    vk::StencilOpState::default()
+        .fail_op(stencil_op(words[offset + 1]))
+        .pass_op(stencil_op(words[offset + 3]))
+        .depth_fail_op(stencil_op(words[offset + 2]))
+        .compare_op(compare_op(words[offset] >> 25))
+        .compare_mask(words[offset + 4] & 0xff)
+        .write_mask(words[offset + 5] & 0xff)
+        .reference(words[offset + 6] & 0xff)
+}
+
+/// The depth format a GXM scene attachment takes: stencil-capable
+/// first, unlike the presentation quad, because guest stencil state
+/// must have somewhere to land.
+fn choose_gxm_depth_format(offered: &[(vk::Format, vk::FormatFeatureFlags)]) -> Option<vk::Format> {
+    const PREFERRED: [vk::Format; 4] = [
+        vk::Format::D32_SFLOAT_S8_UINT,
+        vk::Format::D24_UNORM_S8_UINT,
+        vk::Format::D32_SFLOAT,
+        vk::Format::D16_UNORM,
+    ];
+    PREFERRED.into_iter().find(|format| {
+        offered.iter().any(|(candidate, features)| {
+            candidate == format
+                && features.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
+        })
+    })
+}
+
+fn depth_aspect(format: vk::Format) -> vk::ImageAspectFlags {
+    if matches!(
+        format,
+        vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT
+    ) {
+        vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+    } else {
+        vk::ImageAspectFlags::DEPTH
+    }
+}
+
+fn has_stencil(format: vk::Format) -> bool {
+    depth_aspect(format).contains(vk::ImageAspectFlags::STENCIL)
+}
+
+/// Diagnostic knobs that would change the picture the wgpu path draws
+/// for this scene. The direct path is measured against that picture,
+/// so while one is set the scene stays there instead of silently
+/// ignoring the knob.
+fn diagnostic_knob_set() -> bool {
+    let flag = vitars_platform::knobs::flag;
+    let var = vitars_platform::knobs::var;
+    var("VITARS_GXP_LIVE").is_ok_and(|v| v.trim() == "0")
+        || var("VITARS_GXP_ONLY").is_ok_and(|v| !v.trim().is_empty())
+        || flag("VITARS_GXP_SOLID")
+        || flag("VITARS_GXP_NODEPTH")
+        || flag("VITARS_GXP_NOBLEND")
+        || flag("VITARS_GXP_FORCE")
+        || flag("VITARS_GXP_ALLOW_FIXED_FUNCTION")
+        || flag("VITARS_GXP_STRICT")
+        || var("VITARS_GXP_KEYCOLOR").is_ok_and(|v| !v.trim().is_empty())
+        || var("VITARS_GXP_KEYS").is_ok_and(|v| !v.trim().is_empty())
+        || var("VITARS_GXP_EXCLUDE").is_ok_and(|v| !v.trim().is_empty())
+        || var("VITARS_GXP_RETURN").is_ok_and(|v| !v.trim().is_empty())
+        || var("VITARS_GXP_RETURN_KEYS").is_ok_and(|v| !v.trim().is_empty())
+        || var("VITARS_GXP_WGSL_OVERRIDE_DIR").is_ok()
+        || var("VITARS_GXP_WGSL_OVERRIDE_TEXT").is_ok()
+        || var("VITARS_GXP_ZFIX").is_ok_and(|v| !matches!(v.trim(), "" | "viewport"))
+        || var("VITARS_GXP_YFLIP").is_ok_and(|v| v.trim() != "0")
+        || var("VITARS_GXP_CULL").is_ok_and(|v| v.trim() == "0")
+        || var("VITARS_GXM_COLOR_MASK_ORDER").is_ok_and(|v| v.trim() == "0")
+        || var("VITARS_GXP_NO_STENCIL").is_ok_and(|v| v.trim() == "1")
+        || var("VITARS_GXP_SA").is_ok_and(|v| !v.trim().is_empty())
+        || var("VITARS_GXP_FMEM").is_ok_and(|v| !v.trim().is_empty())
+        || var("VITARS_GXP_TEXCOORD_NUDGE").is_ok_and(|v| !v.trim().is_empty())
+        || var("VITARS_GXP_DEST").is_ok_and(|v| v.trim() == "0")
+        || var("VITARS_GXP_DEST_BLEND").is_ok_and(|v| v.trim() == "0")
+        || var("VITARS_GXP_DUAL_SOURCE").is_ok_and(|v| v.trim() == "0")
+        || var("VITARS_GXP_ELIDE_NOOP").is_ok_and(|v| v.trim() == "0")
+        || var("VITARS_GXP_NATIVE_F16").is_ok_and(|v| v.trim() == "0")
+        || var("VITARS_GXP_F16_RTE").is_ok_and(|v| v.trim() == "0")
+        || var("VITARS_GXM_RTT_CLEAR_EVERY_FRAME").is_ok_and(|v| v.trim() == "1")
+        || var("VITARS_GXP_UNCLIPPED_DEPTH").is_ok_and(|v| v == "1")
+        || var("VITARS_GXP_DEPTH24").is_ok_and(|v| v == "1")
+}
+
+/// Identity of one shader pair plus the fixed-function state the
+/// published pair key folds in, for memoising that key. The entry keeps
+/// both blob `Arc`s, which is what makes the pointers safe to identify
+/// them by.
+#[derive(PartialEq, Eq, Hash)]
+struct PairIdentity {
+    vptr: usize,
+    vlen: usize,
+    fptr: usize,
+    flen: usize,
+    pptr: usize,
+    plen: usize,
+    blend: [u8; 7],
+    depth_write: bool,
+    depth_func: u32,
+    depth_bias: (i32, i32),
+    fragment_program_enabled: bool,
+    dual_source: bool,
+}
+
+/// The published pair key: FNV-1a over both containers, the patched
+/// container, the blend equation and the depth state. The same value
+/// the wgpu path names pairs by in every diagnostic.
+fn pair_key_value(gxp: &GxpRecompile) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let depth = [
+        gxp.depth_write as u8,
+        (gxp.depth_func >> 22) as u8 & 0x7,
+        gxp.fragment_program_enabled as u8,
+        draw_dual_source(gxp) as u8,
+    ];
+    for b in gxp
+        .vprog
+        .iter()
+        .chain(gxp.fprog.iter())
+        .chain(gxp.fprog_patched_vprog.iter())
+        .chain(gxp.blend_state.iter())
+        .chain(depth.iter())
+    {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// The per-pass clip-`w` sign verdict and depth fit, measured the same
+/// way the wgpu path measures them: interpreting each pair's vertex
+/// program over its own mesh, voting over the pass's perspective draws,
+/// settling per target address and extent once evidence exists. The
+/// measurement itself is shared (`measure_clip`); only the verdict
+/// state lives here, beside the pipelines it feeds.
+struct ClipVerdict {
+    mode: NegW,
+    by_key: HashMap<u64, Option<ClipStats>>,
+    retry: HashMap<u64, u32>,
+    by_target: HashMap<(u32, u32, u32), (bool, (f32, f32))>,
+    pair_keys: HashMap<PairIdentity, (u64, Arc<[u8]>, Arc<[u8]>, Arc<[u8]>)>,
+}
+
+impl ClipVerdict {
+    fn new() -> Self {
+        Self {
+            mode: match vitars_platform::knobs::var("VITARS_GXP_NEGW")
+                .ok()
+                .as_deref()
+            {
+                Some("0") | Some("off") => NegW::Off,
+                Some("negate") => NegW::Negate,
+                Some("force") => NegW::Force,
+                _ => NegW::Auto,
+            },
+            by_key: HashMap::new(),
+            retry: HashMap::new(),
+            by_target: HashMap::new(),
+            pair_keys: HashMap::new(),
+        }
+    }
+
+    fn pair_key(&mut self, gxp: &GxpRecompile) -> u64 {
+        let id = PairIdentity {
+            vptr: gxp.vprog.as_ptr() as usize,
+            vlen: gxp.vprog.len(),
+            fptr: gxp.fprog.as_ptr() as usize,
+            flen: gxp.fprog.len(),
+            pptr: gxp.fprog_patched_vprog.as_ptr() as usize,
+            plen: gxp.fprog_patched_vprog.len(),
+            blend: gxp.blend_state,
+            depth_write: gxp.depth_write,
+            depth_func: gxp.depth_func,
+            depth_bias: gxp.depth_bias,
+            fragment_program_enabled: gxp.fragment_program_enabled,
+            dual_source: draw_dual_source(gxp),
+        };
+        if let Some((key, _, _, _)) = self.pair_keys.get(&id) {
+            return *key;
+        }
+        if self.pair_keys.len() >= 4096 {
+            self.pair_keys.clear();
+        }
+        let key = pair_key_value(gxp);
+        self.pair_keys.insert(
+            id,
+            (
+                key,
+                gxp.vprog.clone(),
+                gxp.fprog.clone(),
+                gxp.fprog_patched_vprog.clone(),
+            ),
+        );
+        key
+    }
+
+    /// Whether one pair takes the pass correction: a measured pair
+    /// with a projection, or one entirely behind the eye, does; an
+    /// unmeasured pair follows the pass.
+    fn pair_takes(&self, key: u64) -> bool {
+        match self.by_key.get(&key) {
+            Some(Some(stats)) => stats.depth_fit.is_some() || stats.in_front == 0,
+            _ => true,
+        }
+    }
+
+    /// Decide this pass's verdict and depth fit.
+    fn decide(&mut self, scene: &RenderScene) -> (bool, (f32, f32)) {
+        match self.mode {
+            NegW::Off => return (false, DEPTH_FIT_RECIP_W),
+            NegW::Force => return (true, DEPTH_FIT_RECIP_W),
+            NegW::Auto | NegW::Negate => {}
+        }
+        let target = scene
+            .target
+            .as_ref()
+            .map(|t| (t.data_addr, t.width, t.height))
+            .unwrap_or((0, 0, 0));
+        if let Some(&decided) = self.by_target.get(&target) {
+            return decided;
+        }
+        let (mut in_front, mut behind) = (0usize, 0usize);
+        let (mut in_front_p, mut behind_p) = (0usize, 0usize);
+        let (mut fit, mut best_spread) = (None, 0.0f32);
+        for draw in &scene.draws {
+            let Some(gxp) = draw.gxp.as_ref() else {
+                continue;
+            };
+            if gxp.viewport_enable == SCE_GXM_VIEWPORT_DISABLED {
+                continue;
+            }
+            let key = self.pair_key(gxp);
+            let stats = match self.by_key.get(&key) {
+                Some(stats) => stats.clone(),
+                None => {
+                    if self.retry.len() >= 4096 {
+                        self.retry.clear();
+                    }
+                    let seen = self.retry.entry(key).or_insert(0);
+                    *seen = seen.saturating_add(1);
+                    if !seen.is_power_of_two() && !crate::gpu_state::gxp_clip_retry_every_frame() {
+                        continue;
+                    }
+                    let stats = measure_clip(gxp, key);
+                    let empty = stats
+                        .as_ref()
+                        .is_some_and(|s| s.in_front == 0 && s.behind == 0);
+                    if !empty {
+                        if self.by_key.len() >= 4096 {
+                            self.by_key.clear();
+                        }
+                        self.by_key.insert(key, stats.clone());
+                    }
+                    stats
+                }
+            };
+            let Some(stats) = stats else { continue };
+            in_front += stats.in_front;
+            behind += stats.behind;
+            if let Some(f) = stats.depth_fit {
+                in_front_p += stats.in_front;
+                behind_p += stats.behind;
+                if stats.w_spread > best_spread {
+                    best_spread = stats.w_spread;
+                    fit = Some(f);
+                }
+            }
+        }
+        let whole_pass = behind > 0 && in_front == 0;
+        let perspective = behind_p > 0 && in_front_p == 0;
+        let correct = if in_front_p + behind_p > 0 {
+            perspective
+        } else {
+            whole_pass
+        };
+        let decided = (correct, fit.unwrap_or(DEPTH_FIT_RECIP_W));
+        if in_front + behind > 0 {
+            if self.by_target.len() >= 1024 {
+                self.by_target.clear();
+            }
+            self.by_target.insert(target, decided);
+        }
+        decided
+    }
+}
+
+/// Everything baked into one Vulkan pipeline, compared exactly on a
+/// cache lookup: program contents, the link options this slice varies,
+/// the vertex layout it repacks to, the sampler units it declares, the
+/// SA extents and the guest fixed-function state.
+#[derive(PartialEq)]
+struct PipelineKey {
+    vprog: Arc<[u8]>,
+    fprog: Arc<[u8]>,
+    patched: Arc<[u8]>,
+    colour_masked_off: bool,
+    /// `(location, base lane, guest format, guest components, surplus
+    /// fill bits)` per linked attribute, in location order.
+    vertex_layout: Vec<(u32, u32, u8, u8, [u32; 4])>,
+    sampler_units: Vec<u8>,
+    vsa_lanes: u32,
+    fsa_lanes: u32,
+    blend_state: [u8; 7],
+    fragment_program_enabled: bool,
+    depth_write: bool,
+    depth_func: u32,
+    depth_bias: (i32, i32),
+    cull_mode: u32,
+    stencil: [u32; 14],
+    two_sided: bool,
+    depth_format: vk::Format,
+}
+
+struct CachedPipeline {
+    key: PipelineKey,
+    layouts: [vk::DescriptorSetLayout; 4],
+    module: vk::ShaderModule,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+}
+
+impl CachedPipeline {
+    fn destroy(&self, device: &ash::Device) {
+        // SAFETY: the owner idled the device first, and every handle
+        // here was created on it by `create_pipeline`.
+        unsafe {
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.layout, None);
+            device.destroy_shader_module(self.module, None);
+            for layout in self.layouts {
+                device.destroy_descriptor_set_layout(layout, None);
+            }
+        }
+    }
+}
+
+/// One sampler state, exactly as created.
+#[derive(PartialEq, Eq, Hash, Clone, Copy)]
+struct SamplerKey {
+    min_linear: bool,
+    mag_linear: bool,
+    mip_linear: bool,
+    addr_u: u32,
+    addr_v: u32,
+    lod_min: u32,
+    max_lod_bits: u32,
+}
+
+/// One texture image a scene uploads, deduplicated within the scene.
+struct PlannedTexture {
+    width: u32,
+    height: u32,
+    levels: u32,
+    format: vk::Format,
+    /// Level-0 decoded bytes, kept so a dedupe hit is verified against
+    /// the actual pixels rather than trusting the texture key alone.
+    source: Vec<u8>,
+    /// Staging offset and byte length of every mip level, level 0 first.
+    copies: Vec<(u64, u32, u32)>,
+}
+
+/// One draw, planned whole before any Vulkan object for the scene
+/// exists: pipeline, arena offsets, descriptor contents, viewport,
+/// scissor and stencil references.
+struct PlannedDraw {
+    pipeline: usize,
+    vertex_offset: u64,
+    index_offset: u64,
+    index_count: u32,
+    index_type: vk::IndexType,
+    /// `(set, binding, arena offset, range)` uniform bindings.
+    uniforms: Vec<(u32, u32, u64, u64)>,
+    /// `(binding in set 2, texture index, sampler)` sampled images;
+    /// the sampler binding follows each image binding.
+    textures: Vec<(u32, usize, vk::Sampler)>,
+    viewport: vk::Viewport,
+    scissor: vk::Rect2D,
+    stencil_refs: (u32, u32),
+    /// Arena offset of this draw's depth block, patched with the clip
+    /// verdict once every draw has planned (see `plan_scene`).
+    depth_block_offset: u64,
+    pair_key: u64,
+    viewport_enabled: bool,
+}
+
+struct PlannedScene {
+    width: u32,
+    height: u32,
+    depth_format: vk::Format,
+    clear: [f32; 4],
+    depth_clear: f32,
+    stencil_clear: u8,
+    draws: Vec<PlannedDraw>,
+    textures: Vec<PlannedTexture>,
+    /// Vertex, index and uniform bytes in one host arena.
+    arena: Vec<u8>,
+    /// Texture staging bytes.
+    staging: Vec<u8>,
+}
+
+/// Pipeline, sampler and clip-verdict state kept across scenes. The
+/// render pass is cached with them: pipelines are created against it,
+/// so replacing it clears them, after an idle.
+struct GxmState {
+    device: ash::Device,
+    pipelines: Vec<CachedPipeline>,
+    samplers: HashMap<SamplerKey, vk::Sampler>,
+    render_pass: Option<(vk::Format, vk::RenderPass)>,
+    clip: ClipVerdict,
+}
+
+impl Drop for GxmState {
+    fn drop(&mut self) {
+        // SAFETY: the renderer that owns this state borrows the device
+        // for its whole life, so the device is still live here; idling
+        // first means nothing submitted through the caches still runs.
+        let _ = unsafe { self.device.device_wait_idle() };
+        for pipeline in &self.pipelines {
+            pipeline.destroy(&self.device);
+        }
+        // SAFETY: as above; samplers and the pass were created on this
+        // device and nothing uses them after the idle.
+        unsafe {
+            for sampler in self.samplers.values() {
+                self.device.destroy_sampler(*sampler, None);
+            }
+            if let Some((_, pass)) = self.render_pass {
+                self.device.destroy_render_pass(pass, None);
+            }
+        }
+    }
+}
+
+/// Draws eligible GXM scenes on direct Vulkan pipelines, keeping the
+/// pipeline cache, sampler cache and clip verdict across scenes. The
+/// device is borrowed: the renderer must be dropped before it.
+pub struct GxmSceneRenderer<'a> {
+    device: &'a Device,
+    state: GxmState,
+}
+
+impl<'a> GxmSceneRenderer<'a> {
+    pub fn new(device: &'a Device) -> Self {
+        Self {
+            device,
+            state: GxmState {
+                device: device.handle().clone(),
+                pipelines: Vec::new(),
+                samplers: HashMap::new(),
+                render_pass: None,
+                clip: ClipVerdict::new(),
+            },
+        }
+    }
+
+    /// How many pipelines the cache holds; a second scene over the
+    /// same pairs must not grow it.
+    pub fn cached_pipelines(&self) -> usize {
+        self.state.pipelines.len()
+    }
+
+    /// Draw one scene into an offscreen target at its own extent,
+    /// cleared to `clear`, and read the target back. An ineligible
+    /// scene draws nothing and names why. Clear-only: a scene that
+    /// loads existing colour, depth or stencil, or stores depth or
+    /// stencil back to guest memory, is refused until that state is
+    /// preserved.
+    pub fn draw_scene(
+        &mut self,
+        scene: &RenderScene,
+        clear: [f32; 4],
+    ) -> Result<GxmSceneOutcome, VulkanError> {
+        if !clear.iter().all(|channel| channel.is_finite()) {
+            return Err(VulkanError::InvalidDraw("clear colour is not finite"));
+        }
+        let planned = match self.plan_scene(scene, clear) {
+            Ok(planned) => planned,
+            Err(PlanError::Ineligible(reason)) => {
+                return Ok(GxmSceneOutcome::Ineligible(reason));
+            }
+            Err(PlanError::Vulkan(error)) => return Err(error),
+        };
+        let pixels = self.execute(&planned)?;
+        Ok(GxmSceneOutcome::Drawn(pixels))
+    }
+
+    /// The offscreen render pass for `depth_format`, created once.
+    /// Colour clears and stores, depth and stencil clear and are
+    /// discarded; the colour image is left in colour-attachment
+    /// layout for the caller's barrier (readback here, sampling when
+    /// presentation wiring lands).
+    fn render_pass(&mut self, depth_format: vk::Format) -> Result<vk::RenderPass, VulkanError> {
+        if let Some((format, pass)) = self.state.render_pass {
+            if format == depth_format {
+                return Ok(pass);
+            }
+            // Pipelines name the old pass; they go first, after an idle.
+            self.device.wait_idle()?;
+            for pipeline in &self.state.pipelines {
+                pipeline.destroy(self.device.handle());
+            }
+            self.state.pipelines.clear();
+            // SAFETY: idled above, and the pipelines built against the
+            // pass are gone.
+            unsafe { self.device.handle().destroy_render_pass(pass, None) };
+            self.state.render_pass = None;
+        }
+        let d = self.device.handle();
+        let attachments = [
+            vk::AttachmentDescription::default()
+                .format(vk::Format::R8G8B8A8_UNORM)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+            vk::AttachmentDescription::default()
+                .format(depth_format)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .stencil_load_op(vk::AttachmentLoadOp::CLEAR)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+        ];
+        let colour_refs = [vk::AttachmentReference::default()
+            .attachment(0)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let depth_ref = vk::AttachmentReference::default()
+            .attachment(1)
+            .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        let subpasses = [vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&colour_refs)
+            .depth_stencil_attachment(&depth_ref)];
+        // Entry: texture uploads (fragment reads) and any earlier use
+        // of the attachments must finish before the clears and draws.
+        // Exit: the colour writes must be visible to whatever reads
+        // the target next, transfer or fragment.
+        let dependencies = [
+            vk::SubpassDependency::default()
+                .src_subpass(vk::SUBPASS_EXTERNAL)
+                .dst_subpass(0)
+                .src_stage_mask(
+                    vk::PipelineStageFlags::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                )
+                .dst_stage_mask(
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                )
+                .src_access_mask(
+                    vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                )
+                .dst_access_mask(
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                ),
+            vk::SubpassDependency::default()
+                .src_subpass(0)
+                .dst_subpass(vk::SUBPASS_EXTERNAL)
+                .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                )
+                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::SHADER_READ),
+        ];
+        let pass_info = vk::RenderPassCreateInfo::default()
+            .attachments(&attachments)
+            .subpasses(&subpasses)
+            .dependencies(&dependencies);
+        // SAFETY: pass_info and everything it borrows outlive the call.
+        let pass = unsafe { d.create_render_pass(&pass_info, None) }?;
+        self.state.render_pass = Some((depth_format, pass));
+        Ok(pass)
+    }
+
+    fn sampler(&mut self, key: SamplerKey) -> PlanResult<vk::Sampler> {
+        if let Some(sampler) = self.state.samplers.get(&key) {
+            return Ok(*sampler);
+        }
+        if self.state.samplers.len() >= 256 {
+            return refuse(IneligibleReason::ResourceLimit);
+        }
+        let filter = |linear: bool| {
+            if linear {
+                vk::Filter::LINEAR
+            } else {
+                vk::Filter::NEAREST
+            }
+        };
+        let info = vk::SamplerCreateInfo::default()
+            .mag_filter(filter(key.mag_linear))
+            .min_filter(filter(key.min_linear))
+            .mipmap_mode(if key.mip_linear {
+                vk::SamplerMipmapMode::LINEAR
+            } else {
+                vk::SamplerMipmapMode::NEAREST
+            })
+            .address_mode_u(address_mode(key.addr_u).ok_or(IneligibleReason::SamplerState)?)
+            .address_mode_v(address_mode(key.addr_v).ok_or(IneligibleReason::SamplerState)?)
+            .address_mode_w(vk::SamplerAddressMode::REPEAT)
+            .mip_lod_bias(0.0)
+            .min_lod(key.lod_min as f32)
+            .max_lod(f32::from_bits(key.max_lod_bits))
+            .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK);
+        // SAFETY: info outlives the call.
+        let sampler = unsafe { self.device.handle().create_sampler(&info, None) }
+            .map_err(VulkanError::from)?;
+        self.state.samplers.insert(key, sampler);
+        Ok(sampler)
+    }
+}
+
+/// Descriptor layout for one set: uniform bindings and sampled-image /
+/// sampler pairs exactly as the linked module declares them. Empty
+/// groups still get an (empty) layout, so set numbers never shift.
+fn descriptor_layout(
+    device: &ash::Device,
+    bindings: &[(u32, vk::DescriptorType, vk::ShaderStageFlags)],
+) -> Result<vk::DescriptorSetLayout, VulkanError> {
+    let entries: Vec<vk::DescriptorSetLayoutBinding> = bindings
+        .iter()
+        .map(|(binding, ty, stages)| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(*binding)
+                .descriptor_type(*ty)
+                .descriptor_count(1)
+                .stage_flags(*stages)
+        })
+        .collect();
+    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&entries);
+    // SAFETY: info and its entries outlive the call.
+    Ok(unsafe { device.create_descriptor_set_layout(&info, None) }?)
+}
+
+impl GxmSceneRenderer<'_> {
+    /// The cached pipeline for `key`, creating it from the linked
+    /// module on a miss. Creation failure frees exactly what was made.
+    fn pipeline(
+        &mut self,
+        key: PipelineKey,
+        linked: &vitars_shader::LinkedProgram,
+        gxp: &GxpRecompile,
+        render_pass: vk::RenderPass,
+    ) -> PlanResult<usize> {
+        if let Some(index) = self.state.pipelines.iter().position(|p| p.key == key) {
+            return Ok(index);
+        }
+        if self.state.pipelines.len() >= 512 {
+            return refuse(IneligibleReason::ResourceLimit);
+        }
+        // The clip fixup, spelled for Vulkan: the guest viewport depth
+        // mapping, and clip Y negated against the positive-height
+        // viewport (the wgpu path passes `yflip = false` because its
+        // viewport already puts ndc +1 at the top; Vulkan's puts it at
+        // the bottom, so the negation the guest's yScale sense needs
+        // flips sign here). Depth clamping stays in the shader: the
+        // depth-clamp feature is not enabled on this device.
+        let wgsl = inject_clip_fixup(&linked.wgsl, ZFix::Viewport, true, false, None, true, true)
+            .ok_or(IneligibleReason::ClipFixup)?;
+        let wgsl = vitars_shader::wgsl::hoist_diagnostics(&wgsl);
+        let words = wgsl_to_spirv(&wgsl).map_err(|_| IneligibleReason::LinkFailed)?;
+        let d = self.device.handle().clone();
+
+        let mut layouts = [vk::DescriptorSetLayout::null(); 4];
+        let mut module = vk::ShaderModule::null();
+        let mut layout = vk::PipelineLayout::null();
+        let built = (|| -> PlanResult<vk::Pipeline> {
+            let uniform = vk::DescriptorType::UNIFORM_BUFFER;
+            let vertex = vk::ShaderStageFlags::VERTEX;
+            let fragment = vk::ShaderStageFlags::FRAGMENT;
+            let vsa_bindings = [(0, uniform, vertex)];
+            layouts[0] = descriptor_layout(
+                &d,
+                if key.vsa_lanes > 0 {
+                    &vsa_bindings[..]
+                } else {
+                    &[][..]
+                },
+            )?;
+            let fsa_bindings = [(0, uniform, fragment)];
+            layouts[1] = descriptor_layout(
+                &d,
+                if key.fsa_lanes > 0 {
+                    &fsa_bindings[..]
+                } else {
+                    &[][..]
+                },
+            )?;
+            let mut sampler_bindings = Vec::with_capacity(key.sampler_units.len() * 2);
+            for i in 0..key.sampler_units.len() as u32 {
+                sampler_bindings.push((i * 2, vk::DescriptorType::SAMPLED_IMAGE, fragment));
+                sampler_bindings.push((i * 2 + 1, vk::DescriptorType::SAMPLER, fragment));
+            }
+            layouts[2] = descriptor_layout(&d, &sampler_bindings)?;
+            layouts[3] = descriptor_layout(&d, &[(0, uniform, vertex | fragment)])?;
+
+            let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
+            // SAFETY: module_info and the words it borrows outlive the call.
+            module =
+                unsafe { d.create_shader_module(&module_info, None) }.map_err(VulkanError::from)?;
+            let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
+            // SAFETY: layout_info and the layouts it borrows outlive the call.
+            layout = unsafe { d.create_pipeline_layout(&layout_info, None) }
+                .map_err(VulkanError::from)?;
+
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vertex)
+                    .module(module)
+                    .name(c"vs_main"),
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(fragment)
+                    .module(module)
+                    .name(c"fs_main"),
+            ];
+            // Every attribute repacks to vec4<f32>: the linked module
+            // declares that type (no guest attribute spec was handed to
+            // the link), so one format serves every layout.
+            let stride = (key.vertex_layout.len() as u32 * 16).max(16);
+            let vertex_bindings = [vk::VertexInputBindingDescription::default()
+                .binding(0)
+                .stride(stride)
+                .input_rate(vk::VertexInputRate::VERTEX)];
+            let vertex_attributes: Vec<vk::VertexInputAttributeDescription> = key
+                .vertex_layout
+                .iter()
+                .enumerate()
+                .map(|(i, (location, ..))| {
+                    vk::VertexInputAttributeDescription::default()
+                        .location(*location)
+                        .binding(0)
+                        .format(vk::Format::R32G32B32A32_SFLOAT)
+                        .offset(i as u32 * 16)
+                })
+                .collect();
+            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+                .vertex_binding_descriptions(&vertex_bindings)
+                .vertex_attribute_descriptions(&vertex_attributes);
+            let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            // Viewport, scissor and stencil reference are per-draw.
+            let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+                .viewport_count(1)
+                .scissor_count(1);
+            let cull = cull_flags(gxp.cull_mode).ok_or(IneligibleReason::BlendState)?;
+            let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::FILL)
+                .cull_mode(cull)
+                // CLOCKWISE front, so a framebuffer triangle classifies
+                // here exactly as it does under wgpu's counter-clockwise
+                // front with its Y-flipped viewport: the guest cull
+                // mapping, the stencil faces and the shader's
+                // front_facing all keep the measured wgpu sense.
+                .front_face(vk::FrontFace::CLOCKWISE)
+                // Guest (factor, units) spelled as the wgpu path
+                // spells them: slope factor, constant factor.
+                .depth_bias_enable(gxp.depth_bias != (0, 0))
+                .depth_bias_constant_factor(gxp.depth_bias.1 as f32)
+                .depth_bias_slope_factor(gxp.depth_bias.0 as f32)
+                .depth_bias_clamp(0.0)
+                .line_width(1.0);
+            let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let front = stencil_face(&gxp.stencil, 0);
+            let back = if gxp.two_sided {
+                stencil_face(&gxp.stencil, 7)
+            } else {
+                front
+            };
+            let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(true)
+                .depth_write_enable(gxp.depth_write)
+                .depth_compare_op(compare_op(gxp.depth_func >> 22))
+                .stencil_test_enable(!stencil_is_default(&gxp.stencil, gxp.two_sided))
+                .front(front)
+                .back(back);
+            let [
+                _mask,
+                color_func,
+                alpha_func,
+                color_src,
+                color_dst,
+                alpha_src,
+                alpha_dst,
+            ] = gxp.blend_state;
+            let (cs, cd, co) = blend_component(color_func, color_src, color_dst)
+                .ok_or(IneligibleReason::BlendState)?;
+            let (asrc, adst, ao) = blend_component(alpha_func, alpha_src, alpha_dst)
+                .ok_or(IneligibleReason::BlendState)?;
+            let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .src_color_blend_factor(cs)
+                .dst_color_blend_factor(cd)
+                .color_blend_op(co)
+                .src_alpha_blend_factor(asrc)
+                .dst_alpha_blend_factor(adst)
+                .alpha_blend_op(ao)
+                .color_write_mask(colour_write_mask(
+                    gxp.blend_state[0],
+                    gxp.fragment_program_enabled,
+                ))];
+            let blend =
+                vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+            let dynamic_states = [
+                vk::DynamicState::VIEWPORT,
+                vk::DynamicState::SCISSOR,
+                vk::DynamicState::STENCIL_REFERENCE,
+            ];
+            let dynamic =
+                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+            let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vertex_input)
+                .input_assembly_state(&input_assembly)
+                .viewport_state(&viewport_state)
+                .rasterization_state(&rasterizer)
+                .multisample_state(&multisample)
+                .depth_stencil_state(&depth_stencil)
+                .color_blend_state(&blend)
+                .dynamic_state(&dynamic)
+                .layout(layout)
+                .render_pass(render_pass)
+                .subpass(0);
+            // SAFETY: pipeline_info and everything it borrows outlive
+            // the call; the pass is the cached offscreen pass.
+            let pipelines = unsafe {
+                d.create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_info], None)
+            }
+            .map_err(|(_, e)| VulkanError::from(e))?;
+            Ok(pipelines[0])
+        })();
+        match built {
+            Ok(pipeline) => {
+                self.state.pipelines.push(CachedPipeline {
+                    key,
+                    layouts,
+                    module,
+                    layout,
+                    pipeline,
+                });
+                Ok(self.state.pipelines.len() - 1)
+            }
+            Err(error) => {
+                // SAFETY: nothing here was submitted; destroy exactly
+                // what creation made, in reverse order.
+                unsafe {
+                    if layout != vk::PipelineLayout::null() {
+                        d.destroy_pipeline_layout(layout, None);
+                    }
+                    if module != vk::ShaderModule::null() {
+                        d.destroy_shader_module(module, None);
+                    }
+                    for set_layout in layouts {
+                        if set_layout != vk::DescriptorSetLayout::null() {
+                            d.destroy_descriptor_set_layout(set_layout, None);
+                        }
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+/// The ordinary four-channel 8-bit colour surface: base zero, bits
+/// 21:20 the storage swizzle, no other low bit.
+fn target_format_eligible(format: u32) -> bool {
+    format & 0xF180_0000 == 0 && format & !0x0030_0000 == 0
+}
+
+/// Effective sampler LOD clamp: Vulkan requires `minLod <= maxLod`, so
+/// a guest `lod_min` past the chain's last level clamps to it.
+fn effective_lod_min(lod_min: u32, levels: u32) -> u32 {
+    lod_min.min(15).min(levels.saturating_sub(1))
+}
+
+/// The Vulkan viewport rectangle for one draw, or `None` when the
+/// guest viewport is degenerate. Disabled and all-zero viewports cover
+/// the whole target; a non-finite, zero-scale or wholly outside
+/// viewport refuses the scene instead of becoming fullscreen.
+fn planned_viewport(gxp: &GxpRecompile, width: u32, height: u32) -> Option<(f32, f32, f32, f32)> {
+    if gxp.viewport_enable == SCE_GXM_VIEWPORT_DISABLED
+        || gxp.viewport.iter().all(|value| *value == 0.0)
+    {
+        return Some((0.0, 0.0, width as f32, height as f32));
+    }
+    if !gxp.viewport.iter().all(|value| value.is_finite())
+        || gxp.viewport[1] <= 0.0
+        || gxp.viewport[3] == 0.0
+    {
+        return None;
+    }
+    // A viewport extending past the target would be clamped by the
+    // shared helper, changing the NDC mapping rather than clipping;
+    // refuse it whole instead of squashing the picture.
+    let (ux, uy) = (
+        gxp.viewport[0] - gxp.viewport[1],
+        gxp.viewport[2] - gxp.viewport[3].abs(),
+    );
+    if ux < 0.0
+        || uy < 0.0
+        || ux + 2.0 * gxp.viewport[1] > width as f32
+        || uy + 2.0 * gxp.viewport[3].abs() > height as f32
+    {
+        return None;
+    }
+    match vitars_platform::gpu::viewport_rect(gxp.viewport_enable, &gxp.viewport, width, height) {
+        Some((x, y, w, h)) if x.is_finite() && y.is_finite() && w > 0.0 && h > 0.0 => {
+            Some((x, y, w, h))
+        }
+        Some(_) => None,
+        None => {
+            let (x, y) = (
+                gxp.viewport[0] - gxp.viewport[1].abs(),
+                gxp.viewport[2] - gxp.viewport[3].abs(),
+            );
+            let (w, h) = (2.0 * gxp.viewport[1].abs(), 2.0 * gxp.viewport[3].abs());
+            if x == 0.0 && y == 0.0 && w == width as f32 && h == height as f32 {
+                Some((0.0, 0.0, w, h))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Append `bytes` to an arena at `align`, returning the offset.
+fn arena_push(arena: &mut Vec<u8>, bytes: &[u8], align: usize) -> PlanResult<u64> {
+    let offset = arena.len().next_multiple_of(align.max(1));
+    let end = offset
+        .checked_add(bytes.len())
+        .ok_or(IneligibleReason::ResourceLimit)?;
+    // A generous but finite planning budget: a pathological scene
+    // refuses cleanly instead of exhausting host memory.
+    if end > 512 * 1024 * 1024 {
+        return refuse(IneligibleReason::ResourceLimit);
+    }
+    arena.resize(offset, 0);
+    arena.extend_from_slice(bytes);
+    Ok(offset as u64)
+}
+
+/// SA uniform bytes: the guest's bank, zero-padded or truncated to the
+/// declared lane extent.
+fn sa_bytes(source: &[u8], lanes: u32) -> Vec<u8> {
+    let bytes = (lanes.div_ceil(4) as usize) * 16;
+    let mut out = vec![0u8; bytes];
+    let take = source.len().min(bytes);
+    out[..take].copy_from_slice(&source[..take]);
+    out
+}
+
+impl GxmSceneRenderer<'_> {
+    /// Plan a whole scene, or refuse it whole. No scene resource is
+    /// created here; pipelines and samplers may enter their caches,
+    /// which is safe whether or not the scene then draws.
+    fn plan_scene(&mut self, scene: &RenderScene, clear: [f32; 4]) -> PlanResult<PlannedScene> {
+        // Cache bounds clear wholesale between scenes, never mid-plan:
+        // planned draws name pipelines by index, and the previous
+        // execution has already waited its fence.
+        if self.state.pipelines.len() >= 512 || self.state.samplers.len() >= 256 {
+            let _queue = self.device.lock_queue();
+            self.device.wait_idle()?;
+            for pipeline in &self.state.pipelines {
+                pipeline.destroy(self.device.handle());
+            }
+            self.state.pipelines.clear();
+            // SAFETY: idled above; nothing submitted uses the samplers.
+            unsafe {
+                for sampler in self.state.samplers.values() {
+                    self.device.handle().destroy_sampler(*sampler, None);
+                }
+            }
+            self.state.samplers.clear();
+        }
+        let Some(target) = scene.target.as_ref() else {
+            return refuse(IneligibleReason::NoTarget);
+        };
+        if target.width == 0
+            || target.height == 0
+            || target.width > vitars_platform::gpu::MAX_SURFACE_EXTENT
+            || target.height > vitars_platform::gpu::MAX_SURFACE_EXTENT
+        {
+            return refuse(IneligibleReason::ResourceLimit);
+        }
+        if scene.draws.len() > (u32::MAX / 4) as usize {
+            return refuse(IneligibleReason::ResourceLimit);
+        }
+        // A draw clipped away whole, or with no indices, contributes
+        // nothing whatever its state; skipping it is exact. A scene
+        // whose draws all skip is exactly its clear, so the gates
+        // below do not refuse it.
+        let skipped = |draw: &GxmDraw| {
+            draw.index_count == 0
+                || draw.gxp.as_ref().is_some_and(|gxp| gxp.index_count == 0)
+                || draw
+                    .region_clip
+                    .rect_in(target.width, target.height)
+                    .is_some_and(|(_, _, w, h)| w == 0 || h == 0)
+        };
+        if !scene.draws.iter().all(&skipped) {
+            if diagnostic_knob_set() {
+                return refuse(IneligibleReason::DiagnosticKnob);
+            }
+            // The ordinary four-channel 8-bit surface. Its base is
+            // zero and bits 21:20 are the storage swizzle; the
+            // fragment colour is logical RGBA under every spelling,
+            // which is what this readback carries. Writing the guest
+            // surface back in its storage order is a later slice and
+            // is not claimed here. Every other base, and any other
+            // low bit, keeps its path.
+            if !target_format_eligible(target.format) {
+                return refuse(IneligibleReason::TargetFormat);
+            }
+            if target.gamma {
+                return refuse(IneligibleReason::TargetGamma);
+            }
+            if target.msaa_downscale || target.multisample != 0 {
+                return refuse(IneligibleReason::TargetMsaa);
+            }
+            if scene.zls_control & 0x2 != 0
+                || (scene.zls_control & 0x4 != 0 && scene.depth_addr != 0)
+            {
+                return refuse(IneligibleReason::DepthLoad);
+            }
+        }
+        check_target_extent(self.device, target.width, target.height)
+            .map_err(|_| IneligibleReason::ResourceLimit)?;
+        let limits = self.device.limits();
+        if limits.max_bound_descriptor_sets < 4 {
+            return refuse(IneligibleReason::ResourceLimit);
+        }
+        let depth_format = choose_gxm_depth_format(
+            &[
+                vk::Format::D32_SFLOAT_S8_UINT,
+                vk::Format::D24_UNORM_S8_UINT,
+                vk::Format::D32_SFLOAT,
+                vk::Format::D16_UNORM,
+            ]
+            .map(|format| (format, self.device.format_features(format))),
+        )
+        .ok_or(IneligibleReason::ResourceLimit)?;
+        // The colour target itself must attach and read back, and the
+        // sampled formats below must sample; checked per format where
+        // used, this one up front.
+        let colour_features = self.device.format_features(vk::Format::R8G8B8A8_UNORM);
+        if !colour_features.contains(
+            vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_SRC,
+        ) {
+            return refuse(IneligibleReason::ResourceLimit);
+        }
+        let render_pass = self.render_pass(depth_format)?;
+        let uniform_align = (limits.min_uniform_buffer_offset_alignment as usize).max(16);
+
+        let mut planned = PlannedScene {
+            width: target.width,
+            height: target.height,
+            depth_format,
+            clear,
+            depth_clear: if scene.depth_clear.is_nan() {
+                1.0
+            } else {
+                scene.depth_clear.clamp(0.0, 1.0)
+            },
+            stencil_clear: scene.stencil_clear,
+            draws: Vec::with_capacity(scene.draws.len()),
+            textures: Vec::new(),
+            arena: Vec::new(),
+            staging: Vec::new(),
+        };
+        // Texture images deduplicated by content identity plus every
+        // property that changes the image; sampler state is separate.
+        let mut texture_index: HashMap<(u64, u32, u32, bool, u32), usize> = HashMap::new();
+
+        for draw in &scene.draws {
+            if skipped(draw) {
+                continue;
+            }
+            let planned_draw = self.plan_draw(
+                scene,
+                draw,
+                depth_format,
+                render_pass,
+                uniform_align,
+                &limits,
+                &mut planned,
+                &mut texture_index,
+            )?;
+            planned.draws.push(planned_draw);
+        }
+        // The clip verdict is measured only once the whole scene has
+        // planned, so a refused scene neither measures nor settles a
+        // verdict. Each draw's depth block was laid out with the
+        // uncorrected sign and reciprocal fit; patch the verdict in.
+        if !planned.draws.is_empty() {
+            let (scene_negw, depth_fit) = self.state.clip.decide(scene);
+            for draw in &planned.draws {
+                let corrected = scene_negw
+                    && self.state.clip.pair_takes(draw.pair_key)
+                    && draw.viewport_enabled;
+                let sign = match (corrected, self.state.clip.mode) {
+                    (false, _) => 1.0f32,
+                    (true, NegW::Negate) => -1.0,
+                    (true, _) => 2.0,
+                };
+                let base = draw.depth_block_offset as usize;
+                planned.arena[base + 8..base + 12].copy_from_slice(&sign.to_le_bytes());
+                planned.arena[base + 16..base + 20].copy_from_slice(&depth_fit.0.to_le_bytes());
+                planned.arena[base + 20..base + 24].copy_from_slice(&depth_fit.1.to_le_bytes());
+            }
+        }
+        Ok(planned)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_draw(
+        &mut self,
+        scene: &RenderScene,
+        draw: &GxmDraw,
+        depth_format: vk::Format,
+        render_pass: vk::RenderPass,
+        uniform_align: usize,
+        limits: &vk::PhysicalDeviceLimits,
+        planned: &mut PlannedScene,
+        texture_index: &mut HashMap<(u64, u32, u32, bool, u32), usize>,
+    ) -> PlanResult<PlannedDraw> {
+        let Some(gxp) = draw.gxp.as_ref() else {
+            return refuse(IneligibleReason::DrawWithoutGxp);
+        };
+        if !matches!(gxp.primitive, 0x0000_0000 | 0x0C00_0000 | 0x1000_0000) {
+            return refuse(IneligibleReason::Primitive);
+        }
+        if !gxp.mem_windows.is_empty() || !gxp.frag_mem_windows.is_empty() {
+            return refuse(IneligibleReason::MemoryWindow);
+        }
+        if !gxp.frag_store_windows.is_empty() {
+            return refuse(IneligibleReason::StoreWindow);
+        }
+        if !gxp.vertex_textures.is_empty() {
+            return refuse(IneligibleReason::VertexSampler);
+        }
+        if draw_dual_source(gxp) {
+            return refuse(IneligibleReason::DestinationBlend);
+        }
+        if cull_flags(gxp.cull_mode).is_none() {
+            return refuse(IneligibleReason::BlendState);
+        }
+        let [
+            _mask,
+            color_func,
+            alpha_func,
+            color_src,
+            color_dst,
+            alpha_src,
+            alpha_dst,
+        ] = gxp.blend_state;
+        if blend_component(color_func, color_src, color_dst).is_none()
+            || blend_component(alpha_func, alpha_src, alpha_dst).is_none()
+        {
+            return refuse(IneligibleReason::BlendState);
+        }
+        if !has_stencil(depth_format) && !stencil_is_default(&gxp.stencil, gxp.two_sided) {
+            return refuse(IneligibleReason::StencilState);
+        }
+
+        let colour_masked_off = if gxp.fragment_program_enabled {
+            colour_write_mask(gxp.blend_state[0], true).is_empty()
+        } else {
+            true
+        };
+        let linked = vitars_shader::link_programs_memo(
+            &gxp.vprog,
+            &gxp.fprog,
+            vitars_shader::LinkOptions {
+                dual_source: false,
+                raw_units: 0,
+                raw64_output: false,
+                dest_multisampled: false,
+                guest_attrs: Vec::new(),
+                colour_output_masked_off: colour_masked_off,
+                alpha_to_red: false,
+                patched_against: (!gxp.fprog_patched_vprog.is_empty())
+                    .then(|| gxp.fprog_patched_vprog.clone()),
+            },
+        )
+        .map_err(|_| IneligibleReason::LinkFailed)?;
+        // The wgpu renderer may have enabled native f16 globally; this
+        // device enabled no such feature, so an f16 module refuses
+        // rather than failing shader creation.
+        if linked.wgsl.contains("enable f16") {
+            return refuse(IneligibleReason::LinkFailed);
+        }
+        if linked.reads_dest_color || linked.dual_source || linked.dest_blend.is_some() {
+            return refuse(IneligibleReason::DestinationBlend);
+        }
+        if !linked.vertex_bindings.mem_windows.is_empty()
+            || !linked.fragment_bindings.mem_windows.is_empty()
+        {
+            return refuse(IneligibleReason::MemoryWindow);
+        }
+        if !linked.fragment_bindings.store_windows.is_empty() {
+            return refuse(IneligibleReason::StoreWindow);
+        }
+        if !linked.vertex_bindings.samplers.is_empty() {
+            return refuse(IneligibleReason::VertexSampler);
+        }
+
+        // Vertex layout: every linked attribute fed by the guest
+        // attribute at its base lane, repacked to vec4<f32> with the
+        // linker's surplus fill above the guest's component count.
+        let mut vertex_layout = Vec::with_capacity(linked.vertex_bindings.attributes.len());
+        let mut guest_attrs = Vec::with_capacity(linked.vertex_bindings.attributes.len());
+        let mut seen_lanes = HashSet::new();
+        for attr in &linked.vertex_bindings.attributes {
+            if attr.int_fetch.is_some()
+                || attr.location >= limits.max_vertex_input_attributes
+                || !seen_lanes.insert(attr.base_lane)
+            {
+                return refuse(IneligibleReason::Attribute);
+            }
+            let Some(guest) = gxp
+                .attributes
+                .iter()
+                .find(|g| g.reg_index as u32 == attr.base_lane)
+            else {
+                return refuse(IneligibleReason::Attribute);
+            };
+            let component_bytes = match guest.gxm_format {
+                0 | 1 | 4 | 5 => 1usize,
+                2 | 3 | 6 | 7 | 8 => 2,
+                9 | 10 => 4,
+                _ => return refuse(IneligibleReason::Attribute),
+            };
+            if guest.components == 0
+                || guest.components > 4
+                || guest.offset as usize + guest.components as usize * component_bytes
+                    > gxp.vertex_stride as usize
+            {
+                return refuse(IneligibleReason::Attribute);
+            }
+            let fill: [f32; 4] =
+                std::array::from_fn(|c| attr_fill(c, attr.surplus_fill[c].value()));
+            vertex_layout.push((
+                attr.location,
+                attr.base_lane,
+                guest.gxm_format,
+                guest.components,
+                fill.map(f32::to_bits),
+            ));
+            guest_attrs.push((*guest, fill));
+        }
+        if vertex_layout.len() as u32 > limits.max_vertex_input_attributes {
+            return refuse(IneligibleReason::ResourceLimit);
+        }
+
+        // Samplers: ordinary 2D only, each unit bound exactly once.
+        let mut sampler_units = Vec::with_capacity(linked.fragment_bindings.samplers.len());
+        let mut seen_units = HashSet::new();
+        for binding in &linked.fragment_bindings.samplers {
+            if binding.raw
+                || binding.cube
+                || binding.coords >= 3
+                || !seen_units.insert(binding.unit)
+            {
+                return refuse(IneligibleReason::Texture);
+            }
+            sampler_units.push(binding.unit);
+        }
+        if sampler_units.len() as u32 > limits.max_per_stage_descriptor_samplers
+            || sampler_units.len() as u32 > limits.max_per_stage_descriptor_sampled_images
+            || sampler_units.len() as u32 > limits.max_descriptor_set_samplers
+            || sampler_units.len() as u32 > limits.max_descriptor_set_sampled_images
+            || limits.max_per_stage_descriptor_uniform_buffers < 2
+            || limits.max_descriptor_set_uniform_buffers < 1
+        {
+            return refuse(IneligibleReason::ResourceLimit);
+        }
+
+        let key = PipelineKey {
+            vprog: gxp.vprog.clone(),
+            fprog: gxp.fprog.clone(),
+            patched: gxp.fprog_patched_vprog.clone(),
+            colour_masked_off,
+            vertex_layout,
+            sampler_units: sampler_units.clone(),
+            vsa_lanes: linked.vertex_bindings.sa_lane_count,
+            fsa_lanes: linked.fragment_bindings.sa_lane_count,
+            blend_state: gxp.blend_state,
+            fragment_program_enabled: gxp.fragment_program_enabled,
+            depth_write: gxp.depth_write,
+            depth_func: gxp.depth_func,
+            depth_bias: gxp.depth_bias,
+            cull_mode: gxp.cull_mode,
+            stencil: gxp.stencil,
+            two_sided: gxp.two_sided,
+            depth_format,
+        };
+        let pipeline = self.pipeline(key, &linked, gxp, render_pass)?;
+
+        // Vertices, repacked.
+        let guest_stride = gxp.vertex_stride as usize;
+        if guest_stride == 0 || gxp.vertices.len() % guest_stride != 0 {
+            return refuse(IneligibleReason::Attribute);
+        }
+        let vertex_count = gxp.vertices.len() / guest_stride;
+        let packed_stride = (guest_attrs.len() as u32 * 16).max(16);
+        if packed_stride > limits.max_vertex_input_binding_stride
+            || packed_stride - 16 > limits.max_vertex_input_attribute_offset
+        {
+            return refuse(IneligibleReason::ResourceLimit);
+        }
+        let packed_len = vertex_count
+            .checked_mul(packed_stride as usize)
+            .filter(|len| *len <= u32::MAX as usize)
+            .ok_or(IneligibleReason::ResourceLimit)?;
+        let mut packed = Vec::with_capacity(packed_len);
+        for vertex in 0..vertex_count {
+            let base = vertex * guest_stride;
+            if guest_attrs.is_empty() {
+                packed.extend_from_slice(&[0u8; 16]);
+            }
+            for (guest, fill) in &guest_attrs {
+                for component in 0..4 {
+                    let value = if component < guest.components as usize {
+                        read_attr_component(
+                            &gxp.vertices,
+                            base + guest.offset as usize,
+                            guest.gxm_format,
+                            component,
+                        )
+                    } else {
+                        fill[component]
+                    };
+                    packed.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
+        let vertex_offset = arena_push(&mut planned.arena, &packed, 16)?;
+
+        // Indices: whole triangles, exact bytes, every index in range
+        // (robust buffer access is not enabled on this device).
+        if gxp.index_count == 0 || gxp.index_count % 3 != 0 {
+            return refuse(IneligibleReason::Index);
+        }
+        let index_bytes = if gxp.index_u32 { 4 } else { 2 };
+        if gxp.indices.len() != gxp.index_count as usize * index_bytes {
+            return refuse(IneligibleReason::Index);
+        }
+        for chunk in gxp.indices.chunks_exact(index_bytes) {
+            let index = if gxp.index_u32 {
+                u32::from_le_bytes(chunk.try_into().expect("four bytes"))
+            } else {
+                u16::from_le_bytes(chunk.try_into().expect("two bytes")) as u32
+            };
+            if index as usize >= vertex_count {
+                return refuse(IneligibleReason::Index);
+            }
+        }
+        let index_offset = arena_push(&mut planned.arena, &gxp.indices, 4)?;
+
+        // Uniforms: vertex SA, fragment SA, then the depth block.
+        let mut uniforms = Vec::with_capacity(3);
+        for (set, lanes, source) in [
+            (0, linked.vertex_bindings.sa_lane_count, &gxp.vert_sa),
+            (1, linked.fragment_bindings.sa_lane_count, &gxp.frag_sa),
+        ] {
+            if lanes == 0 {
+                continue;
+            }
+            if (lanes.div_ceil(4) as u64) * 16 > limits.max_uniform_buffer_range as u64 {
+                return refuse(IneligibleReason::ResourceLimit);
+            }
+            let bytes = sa_bytes(source, lanes);
+            let offset = arena_push(&mut planned.arena, &bytes, uniform_align)?;
+            uniforms.push((set, 0, offset, bytes.len() as u64));
+        }
+        let pair_key = self.state.clip.pair_key(gxp);
+        // Sign and depth fit are placeholders until `plan_scene`
+        // patches the measured verdict in.
+        let sign = 1.0f32;
+        let depth_fit = DEPTH_FIT_RECIP_W;
+        let (z_scale, z_offset) = gxm_viewport_depth(&gxp.viewport, pair_key);
+        let y_sense = if gxp.viewport[3] > 0.0 { -1.0 } else { 1.0 };
+        let window = if gxp.viewport_enable == SCE_GXM_VIEWPORT_DISABLED {
+            [1.0, 2.0 / planned.width as f32, 2.0 / planned.height as f32]
+        } else {
+            [0.0; 3]
+        };
+        let mut tex_bias = [0f32; 16];
+        for bound in gxp.textures.iter() {
+            if let Some(slot) = tex_bias.get_mut(bound.unit as usize) {
+                *slot = bound.lod_bias;
+            }
+        }
+        let depth_block: Vec<u8> = [
+            scene.depth_min,
+            scene.depth_scale,
+            sign,
+            3.0,
+            depth_fit.0,
+            depth_fit.1,
+            z_scale,
+            z_offset,
+            y_sense,
+            window[0],
+            window[1],
+            window[2],
+        ]
+        .into_iter()
+        .chain(tex_bias)
+        .flat_map(f32::to_le_bytes)
+        .collect();
+        let depth_block_offset = arena_push(&mut planned.arena, &depth_block, uniform_align)?;
+        uniforms.push((3, 0, depth_block_offset, depth_block.len() as u64));
+
+        // Textures, in linked sampler order.
+        let mut textures = Vec::with_capacity(sampler_units.len());
+        for (i, unit) in sampler_units.iter().enumerate() {
+            let Some(bound) = gxp.textures.iter().find(|t| t.unit == *unit) else {
+                return refuse(IneligibleReason::Texture);
+            };
+            let texture = self.plan_texture(scene, &bound.tex, limits, planned, texture_index)?;
+            let sampler = self.sampler(SamplerKey {
+                min_linear: bound.tex.min_filter_linear,
+                mag_linear: bound.tex.mag_filter_linear,
+                mip_linear: bound.tex.mip_filter != 0,
+                addr_u: bound.tex.addr_mode_u,
+                addr_v: bound.tex.addr_mode_v,
+                lod_min: effective_lod_min(bound.tex.lod_min, planned.textures[texture].levels),
+                max_lod_bits: (planned.textures[texture].levels.saturating_sub(1) as f32).to_bits(),
+            })?;
+            textures.push((i as u32 * 2, texture, sampler));
+        }
+
+        // Viewport and scissor from the shared guest conventions. The
+        // shared helper returns None both for the whole target and for
+        // a degenerate rectangle; only the former may become fullscreen.
+        let (vx, vy, vw, vh) = match planned_viewport(gxp, planned.width, planned.height) {
+            Some(rect) => rect,
+            None => return refuse(IneligibleReason::Viewport),
+        };
+        let viewport = vk::Viewport {
+            x: vx,
+            y: vy,
+            width: vw,
+            height: vh,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let scissor = match draw.region_clip.rect_in(planned.width, planned.height) {
+            Some((x, y, w, h)) => vk::Rect2D {
+                offset: vk::Offset2D {
+                    x: x as i32,
+                    y: y as i32,
+                },
+                extent: vk::Extent2D {
+                    width: w,
+                    height: h,
+                },
+            },
+            None => vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D {
+                    width: planned.width,
+                    height: planned.height,
+                },
+            },
+        };
+
+        Ok(PlannedDraw {
+            pipeline,
+            vertex_offset,
+            index_offset,
+            index_count: gxp.index_count,
+            index_type: if gxp.index_u32 {
+                vk::IndexType::UINT32
+            } else {
+                vk::IndexType::UINT16
+            },
+            uniforms,
+            textures,
+            viewport,
+            scissor,
+            stencil_refs: (
+                gxp.stencil[6] & 0xff,
+                if gxp.two_sided {
+                    gxp.stencil[13] & 0xff
+                } else {
+                    gxp.stencil[6] & 0xff
+                },
+            ),
+            depth_block_offset,
+            pair_key,
+            viewport_enabled: gxp.viewport_enable != SCE_GXM_VIEWPORT_DISABLED,
+        })
+    }
+
+    fn plan_texture(
+        &mut self,
+        scene: &RenderScene,
+        texture: &GxmTexture,
+        limits: &vk::PhysicalDeviceLimits,
+        planned: &mut PlannedScene,
+        texture_index: &mut HashMap<(u64, u32, u32, bool, u32), usize>,
+    ) -> PlanResult<usize> {
+        let target = scene.target.as_ref().expect("target checked");
+        // Sampling the scene's own colour or depth surface would read
+        // stale guest bytes where the rendered pixels live on the GPU.
+        // Any overlap of the texture's guest range with those surfaces
+        // refuses, not only an equal start address. Depth and stencil
+        // extents are the target's, the only size the scene states.
+        let overlaps = |addr: u32, bytes: u64| {
+            if texture.data_addr == 0 || addr == 0 {
+                return false;
+            }
+            let tex_start = texture.data_addr as u64;
+            let tex_end = tex_start
+                + (texture.row_bytes as u64).max(texture.width as u64 * 4)
+                    * texture.height.max(1) as u64;
+            let start = addr as u64;
+            tex_start < start + bytes && start < tex_end
+        };
+        let target_bytes = (target.stride_px.max(target.width) as u64) * target.height as u64 * 4;
+        let depth_bytes = target.width as u64 * target.height as u64 * 4;
+        if texture.faces != 1
+            || texture.guest_bytes_unwritten
+            || texture.texel != TexelSeam::Rgba8
+            || texture.width == 0
+            || texture.height == 0
+            || texture.width > limits.max_image_dimension2_d
+            || texture.height > limits.max_image_dimension2_d
+            || overlaps(target.data_addr, target_bytes)
+            || overlaps(scene.depth_addr, depth_bytes)
+            || overlaps(scene.stencil_addr, depth_bytes)
+        {
+            return refuse(IneligibleReason::Texture);
+        }
+        if address_mode(texture.addr_mode_u).is_none()
+            || address_mode(texture.addr_mode_v).is_none()
+        {
+            return refuse(IneligibleReason::SamplerState);
+        }
+        let format = if texture.gamma {
+            vk::Format::R8G8B8A8_SRGB
+        } else {
+            vk::Format::R8G8B8A8_UNORM
+        };
+        let features = self.device.format_features(format);
+        let mut required =
+            vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_DST;
+        if texture.min_filter_linear || texture.mag_filter_linear || texture.mip_filter != 0 {
+            required |= vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+        }
+        if !features.contains(required) {
+            return refuse(IneligibleReason::Texture);
+        }
+        let levels = if mips_for_texture(texture) {
+            32 - texture.width.max(texture.height).max(1).leading_zeros()
+        } else {
+            1
+        };
+        let identity = (
+            texture.key,
+            texture.width,
+            texture.height,
+            texture.gamma,
+            levels,
+        );
+        let expected = texture.width as usize * texture.height as usize * 4;
+        if texture.rgba.len() != expected {
+            return refuse(IneligibleReason::Texture);
+        }
+        if let Some(index) = texture_index.get(&identity) {
+            // The key is a hash of identity inputs, not a proof of equal
+            // pixels. Reuse only when the decoded bytes match exactly;
+            // a collision uploads its own image instead.
+            if planned.textures[*index].source == texture.rgba.as_slice() {
+                return Ok(*index);
+            }
+        }
+        let (chain, chain_levels) = if levels > 1 {
+            build_mip_chain(texture.width, texture.height, 1, &texture.rgba)
+        } else {
+            (texture.rgba.to_vec(), 1)
+        };
+        debug_assert_eq!(chain_levels, levels);
+        let mut copies = Vec::with_capacity(levels as usize);
+        let mut cursor = 0usize;
+        for level in 0..levels {
+            let w = (texture.width >> level).max(1);
+            let h = (texture.height >> level).max(1);
+            let bytes = w as usize * h as usize * 4;
+            let offset = arena_push(&mut planned.staging, &chain[cursor..cursor + bytes], 4)?;
+            copies.push((offset, w, h));
+            cursor += bytes;
+        }
+        let index = planned.textures.len();
+        planned.textures.push(PlannedTexture {
+            width: texture.width,
+            height: texture.height,
+            levels,
+            format,
+            source: texture.rgba.to_vec(),
+            copies,
+        });
+        texture_index.entry(identity).or_insert(index);
+        Ok(index)
+    }
+}
+
+/// Everything one scene execution creates, destroyed in reverse order
+/// on drop after an idle if a submission may still be running.
+struct SceneResources {
+    device: ash::Device,
+    colour_image: vk::Image,
+    colour_memory: vk::DeviceMemory,
+    colour_view: vk::ImageView,
+    depth_image: vk::Image,
+    depth_memory: vk::DeviceMemory,
+    depth_view: vk::ImageView,
+    framebuffer: vk::Framebuffer,
+    arena_buffer: vk::Buffer,
+    arena_memory: vk::DeviceMemory,
+    staging_buffer: vk::Buffer,
+    staging_memory: vk::DeviceMemory,
+    readback_buffer: vk::Buffer,
+    readback_memory: vk::DeviceMemory,
+    textures: Vec<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
+    descriptor_pool: vk::DescriptorPool,
+    command_pool: vk::CommandPool,
+    fence: vk::Fence,
+    submitted: bool,
+}
+
+impl SceneResources {
+    fn new(device: &ash::Device) -> Self {
+        Self {
+            device: device.clone(),
+            colour_image: vk::Image::null(),
+            colour_memory: vk::DeviceMemory::null(),
+            colour_view: vk::ImageView::null(),
+            depth_image: vk::Image::null(),
+            depth_memory: vk::DeviceMemory::null(),
+            depth_view: vk::ImageView::null(),
+            framebuffer: vk::Framebuffer::null(),
+            arena_buffer: vk::Buffer::null(),
+            arena_memory: vk::DeviceMemory::null(),
+            staging_buffer: vk::Buffer::null(),
+            staging_memory: vk::DeviceMemory::null(),
+            readback_buffer: vk::Buffer::null(),
+            readback_memory: vk::DeviceMemory::null(),
+            textures: Vec::new(),
+            descriptor_pool: vk::DescriptorPool::null(),
+            command_pool: vk::CommandPool::null(),
+            fence: vk::Fence::null(),
+            submitted: false,
+        }
+    }
+}
+
+impl Drop for SceneResources {
+    fn drop(&mut self) {
+        if self.submitted {
+            // SAFETY: the device is live; its owner outlives this struct.
+            let _ = unsafe { self.device.device_wait_idle() };
+        }
+        // SAFETY: every non-null handle was created on this device by
+        // the execution that owns this struct, and nothing submitted
+        // is still running (fence waited, idled above, or never sent).
+        unsafe {
+            let d = &self.device;
+            if self.fence != vk::Fence::null() {
+                d.destroy_fence(self.fence, None);
+            }
+            if self.command_pool != vk::CommandPool::null() {
+                d.destroy_command_pool(self.command_pool, None);
+            }
+            if self.descriptor_pool != vk::DescriptorPool::null() {
+                d.destroy_descriptor_pool(self.descriptor_pool, None);
+            }
+            for (image, memory, view) in &self.textures {
+                d.destroy_image_view(*view, None);
+                d.destroy_image(*image, None);
+                d.free_memory(*memory, None);
+            }
+            if self.framebuffer != vk::Framebuffer::null() {
+                d.destroy_framebuffer(self.framebuffer, None);
+            }
+            for (buffer, memory) in [
+                (self.readback_buffer, self.readback_memory),
+                (self.staging_buffer, self.staging_memory),
+                (self.arena_buffer, self.arena_memory),
+            ] {
+                if buffer != vk::Buffer::null() {
+                    d.destroy_buffer(buffer, None);
+                }
+                if memory != vk::DeviceMemory::null() {
+                    d.free_memory(memory, None);
+                }
+            }
+            if self.depth_view != vk::ImageView::null() {
+                d.destroy_image_view(self.depth_view, None);
+            }
+            if self.depth_image != vk::Image::null() {
+                d.destroy_image(self.depth_image, None);
+            }
+            if self.depth_memory != vk::DeviceMemory::null() {
+                d.free_memory(self.depth_memory, None);
+            }
+            if self.colour_view != vk::ImageView::null() {
+                d.destroy_image_view(self.colour_view, None);
+            }
+            if self.colour_image != vk::Image::null() {
+                d.destroy_image(self.colour_image, None);
+            }
+            if self.colour_memory != vk::DeviceMemory::null() {
+                d.free_memory(self.colour_memory, None);
+            }
+        }
+    }
+}
+
+impl GxmSceneRenderer<'_> {
+    /// Create the scene's resources, record uploads and draws, submit,
+    /// wait, and read the target back.
+    fn execute(&mut self, planned: &PlannedScene) -> Result<Vec<u8>, VulkanError> {
+        let render_pass = self.render_pass(planned.depth_format)?;
+        let d = self.device.handle().clone();
+        let mut res = SceneResources::new(&d);
+        (res.colour_image, res.colour_memory, res.colour_view) = create_image(
+            self.device,
+            planned.width,
+            planned.height,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageAspectFlags::COLOR,
+        )?;
+        (res.depth_image, res.depth_memory, res.depth_view) = create_image(
+            self.device,
+            planned.width,
+            planned.height,
+            planned.depth_format,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            depth_aspect(planned.depth_format),
+        )?;
+        let views = [res.colour_view, res.depth_view];
+        let framebuffer_info = vk::FramebufferCreateInfo::default()
+            .render_pass(render_pass)
+            .attachments(&views)
+            .width(planned.width)
+            .height(planned.height)
+            .layers(1);
+        // SAFETY: framebuffer_info outlives the call and names live views.
+        res.framebuffer = unsafe { d.create_framebuffer(&framebuffer_info, None) }?;
+
+        let arena_size = (planned.arena.len() as u64).max(16);
+        (res.arena_buffer, res.arena_memory) = host_buffer(
+            self.device,
+            arena_size,
+            vk::BufferUsageFlags::VERTEX_BUFFER
+                | vk::BufferUsageFlags::INDEX_BUFFER
+                | vk::BufferUsageFlags::UNIFORM_BUFFER,
+        )?;
+        if !planned.arena.is_empty() {
+            write_host(self.device, res.arena_memory, &planned.arena)?;
+        }
+        let staging_size = (planned.staging.len() as u64).max(16);
+        (res.staging_buffer, res.staging_memory) = host_buffer(
+            self.device,
+            staging_size,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+        )?;
+        if !planned.staging.is_empty() {
+            write_host(self.device, res.staging_memory, &planned.staging)?;
+        }
+        let readback_size = planned.width as u64 * planned.height as u64 * 4;
+        (res.readback_buffer, res.readback_memory) = host_buffer(
+            self.device,
+            readback_size,
+            vk::BufferUsageFlags::TRANSFER_DST,
+        )?;
+
+        for texture in &planned.textures {
+            res.textures.push(create_image_levels(
+                self.device,
+                texture.width,
+                texture.height,
+                texture.levels,
+                texture.format,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                vk::ImageAspectFlags::COLOR,
+            )?);
+        }
+
+        // Descriptor pool sized from the plan, then one set of four
+        // per draw.
+        let uniform_count: u32 = planned
+            .draws
+            .iter()
+            .map(|draw| draw.uniforms.len() as u32)
+            .sum();
+        let image_count: u32 = planned
+            .draws
+            .iter()
+            .map(|draw| draw.textures.len() as u32)
+            .sum();
+        let mut pool_sizes = Vec::new();
+        if uniform_count > 0 {
+            pool_sizes.push(
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::UNIFORM_BUFFER)
+                    .descriptor_count(uniform_count),
+            );
+        }
+        if image_count > 0 {
+            pool_sizes.push(
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::SAMPLED_IMAGE)
+                    .descriptor_count(image_count),
+            );
+            pool_sizes.push(
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::SAMPLER)
+                    .descriptor_count(image_count),
+            );
+        }
+        let pool_info = vk::DescriptorPoolCreateInfo::default()
+            .pool_sizes(&pool_sizes)
+            .max_sets((planned.draws.len() as u32 * 4).max(1));
+        // SAFETY: pool_info and its sizes outlive the call.
+        res.descriptor_pool = unsafe { d.create_descriptor_pool(&pool_info, None) }?;
+        let mut draw_sets: Vec<[vk::DescriptorSet; 4]> = Vec::with_capacity(planned.draws.len());
+        for draw in &planned.draws {
+            let layouts = self.state.pipelines[draw.pipeline].layouts;
+            let set_info = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(res.descriptor_pool)
+                .set_layouts(&layouts);
+            // SAFETY: set_info outlives the call; the pool was sized
+            // for exactly these sets and descriptors.
+            let sets = unsafe { d.allocate_descriptor_sets(&set_info) }?;
+            let sets = [sets[0], sets[1], sets[2], sets[3]];
+            let buffer_infos: Vec<vk::DescriptorBufferInfo> = draw
+                .uniforms
+                .iter()
+                .map(|(_, _, offset, range)| {
+                    vk::DescriptorBufferInfo::default()
+                        .buffer(res.arena_buffer)
+                        .offset(*offset)
+                        .range(*range)
+                })
+                .collect();
+            let mut writes: Vec<vk::WriteDescriptorSet> = draw
+                .uniforms
+                .iter()
+                .zip(&buffer_infos)
+                .map(|((set, binding, _, _), info)| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(sets[*set as usize])
+                        .dst_binding(*binding)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                        .buffer_info(std::slice::from_ref(info))
+                })
+                .collect();
+            let image_infos: Vec<vk::DescriptorImageInfo> = draw
+                .textures
+                .iter()
+                .map(|(_, texture, sampler)| {
+                    vk::DescriptorImageInfo::default()
+                        .sampler(*sampler)
+                        .image_view(res.textures[*texture].2)
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                })
+                .collect();
+            for ((binding, _, _), info) in draw.textures.iter().zip(&image_infos) {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(sets[2])
+                        .dst_binding(*binding)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(std::slice::from_ref(info)),
+                );
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(sets[2])
+                        .dst_binding(binding + 1)
+                        .descriptor_type(vk::DescriptorType::SAMPLER)
+                        .image_info(std::slice::from_ref(info)),
+                );
+            }
+            // SAFETY: writes and the infos they borrow outlive the
+            // call, and the sets are not in use yet.
+            unsafe { d.update_descriptor_sets(&writes, &[]) };
+            draw_sets.push(sets);
+        }
+
+        let family = self
+            .device
+            .candidate()
+            .graphics_family
+            .expect("selection only picks a graphics family");
+        let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
+        // SAFETY: pool_info outlives the call.
+        res.command_pool = unsafe { d.create_command_pool(&pool_info, None) }?;
+        let command_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(res.command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: command_info outlives the call.
+        let command = unsafe { d.allocate_command_buffers(&command_info) }?[0];
+        let begin_info = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: the command buffer was just allocated.
+        unsafe { d.begin_command_buffer(command, &begin_info) }?;
+        self.record(planned, &res, render_pass, command, &draw_sets);
+        // SAFETY: recording continues on the live command buffer.
+        unsafe { d.end_command_buffer(command) }?;
+
+        let fence_info = vk::FenceCreateInfo::default();
+        // SAFETY: fence_info outlives the call.
+        res.fence = unsafe { d.create_fence(&fence_info, None) }?;
+        let commands = [command];
+        let submit = vk::SubmitInfo::default().command_buffers(&commands);
+        {
+            let _queue = self.device.lock_queue();
+            res.submitted = true;
+            // SAFETY: submit outlives the call; the queue lock is held
+            // and everything recorded outlives the fence wait.
+            unsafe { d.queue_submit(self.device.graphics_queue(), &[submit], res.fence) }?;
+            // SAFETY: the fence was just submitted on this device.
+            unsafe { d.wait_for_fences(&[res.fence], true, u64::MAX) }?;
+            res.submitted = false;
+        }
+        // SAFETY: readback memory is host-visible and coherent, and the
+        // fence proves the copy finished.
+        let pixels = unsafe {
+            let mapped = d.map_memory(
+                res.readback_memory,
+                0,
+                readback_size,
+                vk::MemoryMapFlags::empty(),
+            )?;
+            let pixels =
+                std::slice::from_raw_parts(mapped.cast::<u8>(), readback_size as usize).to_vec();
+            d.unmap_memory(res.readback_memory);
+            pixels
+        };
+        Ok(pixels)
+    }
+
+    fn record(
+        &self,
+        planned: &PlannedScene,
+        res: &SceneResources,
+        render_pass: vk::RenderPass,
+        command: vk::CommandBuffer,
+        draw_sets: &[[vk::DescriptorSet; 4]],
+    ) {
+        let d = self.device.handle();
+        // SAFETY: recording on the live command buffer; every resource
+        // named outlives the submission through `res`, the pipeline
+        // cache and the sampler cache.
+        unsafe {
+            // Texture uploads: host staging to transfer, copy every
+            // level, then make them shader-readable.
+            for (texture, (image, _, _)) in planned.textures.iter().zip(&res.textures) {
+                let range = vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: texture.levels,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                d.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::HOST,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(*image)
+                        .subresource_range(range)],
+                );
+                let copies: Vec<vk::BufferImageCopy> = texture
+                    .copies
+                    .iter()
+                    .enumerate()
+                    .map(|(level, (offset, w, h))| {
+                        vk::BufferImageCopy::default()
+                            .buffer_offset(*offset)
+                            .image_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: level as u32,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .image_extent(vk::Extent3D {
+                                width: *w,
+                                height: *h,
+                                depth: 1,
+                            })
+                    })
+                    .collect();
+                d.cmd_copy_buffer_to_image(
+                    command,
+                    res.staging_buffer,
+                    *image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &copies,
+                );
+                d.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(*image)
+                        .subresource_range(range)],
+                );
+            }
+
+            let clears = [
+                vk::ClearValue {
+                    color: vk::ClearColorValue {
+                        float32: planned.clear,
+                    },
+                },
+                vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: planned.depth_clear,
+                        stencil: planned.stencil_clear as u32,
+                    },
+                },
+            ];
+            let pass_begin = vk::RenderPassBeginInfo::default()
+                .render_pass(render_pass)
+                .framebuffer(res.framebuffer)
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: vk::Extent2D {
+                        width: planned.width,
+                        height: planned.height,
+                    },
+                })
+                .clear_values(&clears);
+            d.cmd_begin_render_pass(command, &pass_begin, vk::SubpassContents::INLINE);
+            for (draw, sets) in planned.draws.iter().zip(draw_sets) {
+                let cached = &self.state.pipelines[draw.pipeline];
+                d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, cached.pipeline);
+                d.cmd_bind_descriptor_sets(
+                    command,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    cached.layout,
+                    0,
+                    sets,
+                    &[],
+                );
+                d.cmd_set_viewport(command, 0, &[draw.viewport]);
+                d.cmd_set_scissor(command, 0, &[draw.scissor]);
+                d.cmd_set_stencil_reference(
+                    command,
+                    vk::StencilFaceFlags::FRONT,
+                    draw.stencil_refs.0,
+                );
+                d.cmd_set_stencil_reference(
+                    command,
+                    vk::StencilFaceFlags::BACK,
+                    draw.stencil_refs.1,
+                );
+                d.cmd_bind_vertex_buffers(command, 0, &[res.arena_buffer], &[draw.vertex_offset]);
+                d.cmd_bind_index_buffer(
+                    command,
+                    res.arena_buffer,
+                    draw.index_offset,
+                    draw.index_type,
+                );
+                d.cmd_draw_indexed(command, draw.index_count, 1, 0, 0, 0);
+            }
+            d.cmd_end_render_pass(command);
+
+            // Colour attachment to transfer source for the readback.
+            d.cmd_pipeline_barrier(
+                command,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(res.colour_image)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })],
+            );
+            d.cmd_copy_image_to_buffer(
+                command,
+                res.colour_image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                res.readback_buffer,
+                &[vk::BufferImageCopy::default()
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: planned.width,
+                        height: planned.height,
+                        depth: 1,
+                    })],
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vitars_platform::gpu::{
+        DrawSpace, GxmMaterial, GxpAttr, GxpTex, RegionClip, RttTarget, Texels,
+    };
+    use vitars_shader::gxpwrite::{
+        self, ContainerSpec, InterpolantSpec, ParamSpec, ProgramSpec, VertexOutputs,
+    };
+    use vitars_shader::ir::Bank;
+    use vitars_shader::usse::asm::{self, Dest, Src};
+
+    #[test]
+    fn eligibility_predicates_are_exact() {
+        assert!(target_format_eligible(0));
+        assert!(target_format_eligible(0x0030_0000));
+        assert!(!target_format_eligible(0x0006_0000));
+        assert!(!target_format_eligible(0x1000_0000));
+        assert_eq!(effective_lod_min(15, 1), 0);
+        assert_eq!(effective_lod_min(2, 4), 2);
+        assert_eq!(effective_lod_min(15, 4), 3);
+    }
+
+    #[test]
+    fn guest_state_tables_map_exactly() {
+        assert_eq!(compare_op(0), vk::CompareOp::NEVER);
+        assert_eq!(compare_op(3), vk::CompareOp::LESS_OR_EQUAL);
+        assert_eq!(compare_op(7), vk::CompareOp::ALWAYS);
+        assert_eq!(stencil_op(2), vk::StencilOp::REPLACE);
+        assert_eq!(stencil_op(6), vk::StencilOp::INCREMENT_AND_WRAP);
+        assert_eq!(blend_factor(10), Some(vk::BlendFactor::SRC_ALPHA_SATURATE));
+        assert_eq!(blend_factor(11), None);
+        assert_eq!(
+            blend_component(0, 11, 11),
+            Some((
+                vk::BlendFactor::ONE,
+                vk::BlendFactor::ZERO,
+                vk::BlendOp::ADD
+            ))
+        );
+        assert_eq!(
+            blend_component(4, 11, 11),
+            Some((vk::BlendFactor::ONE, vk::BlendFactor::ONE, vk::BlendOp::MIN))
+        );
+        assert_eq!(blend_component(6, 1, 1), None);
+        // Alpha is the low colour-mask bit.
+        assert_eq!(colour_write_mask(0x1, true), vk::ColorComponentFlags::A);
+        assert_eq!(
+            colour_write_mask(0xe, true),
+            vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B
+        );
+        assert_eq!(
+            colour_write_mask(0xf, false),
+            vk::ColorComponentFlags::empty()
+        );
+        assert_eq!(cull_flags(1), Some(vk::CullModeFlags::BACK));
+        assert_eq!(cull_flags(2), Some(vk::CullModeFlags::FRONT));
+        assert_eq!(cull_flags(3), None);
+        assert_eq!(
+            address_mode(1),
+            Some(vk::SamplerAddressMode::MIRRORED_REPEAT)
+        );
+        assert_eq!(address_mode(5), None);
+        let attach = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT;
+        assert_eq!(
+            choose_gxm_depth_format(&[
+                (vk::Format::D32_SFLOAT, attach),
+                (vk::Format::D24_UNORM_S8_UINT, attach),
+            ]),
+            Some(vk::Format::D24_UNORM_S8_UINT)
+        );
+    }
+
+    fn vertex_program() -> Vec<u8> {
+        let (pa, o) = (Bank::PrimaryAttr, Bank::Output);
+        let mv = |dest: u8, src: u8| {
+            asm::mov(false, Dest::new(o, dest), [true; 4], Src::reg(pa, src)).expect("mov")
+        };
+        gxpwrite::write(
+            &ProgramSpec::vertex(vec![mv(0, 0), mv(4, 4)])
+                .with_parameters(vec![
+                    ParamSpec::attribute("IN.position", 0, 4),
+                    ParamSpec::attribute("IN.color", 4, 4),
+                ])
+                .with_default_uniform_regs(16)
+                .with_containers(vec![
+                    ContainerSpec {
+                        index: 14,
+                        base_sa: 0,
+                        size_regs: 16,
+                    },
+                    ContainerSpec {
+                        index: 16,
+                        base_sa: 16,
+                        size_regs: 4,
+                    },
+                ])
+                .with_registers(8, 20, 8)
+                .with_outputs(VertexOutputs {
+                    color0: false,
+                    texcoords: vec![(0, 4)],
+                }),
+        )
+    }
+
+    fn colour_fragment() -> Vec<u8> {
+        let pack = asm::pack(
+            Dest::new(Bank::Output, 0),
+            asm::PackFmt::U8,
+            Bank::PrimaryAttr,
+            0,
+            asm::PackFmt::F32,
+            [0, 1, 2, 3],
+            [true; 4],
+            true,
+        )
+        .expect("pack");
+        gxpwrite::write(
+            &ProgramSpec::fragment(vec![pack])
+                .with_interpolants(vec![InterpolantSpec::texcoord(0, 4)])
+                .with_default_uniform_regs(16)
+                .with_containers(vec![
+                    ContainerSpec {
+                        index: 14,
+                        base_sa: 0,
+                        size_regs: 16,
+                    },
+                    ContainerSpec {
+                        index: 16,
+                        base_sa: 16,
+                        size_regs: 4,
+                    },
+                ])
+                .with_registers(4, 20, 8),
+        )
+    }
+
+    fn texture_fragment() -> Vec<u8> {
+        let sample = asm::tex(Dest::new(Bank::Temp, 0), 12, Bank::PrimaryAttr, 0, 2).expect("tex");
+        let pack = asm::pack(
+            Dest::new(Bank::Output, 0),
+            asm::PackFmt::U8,
+            Bank::Temp,
+            0,
+            asm::PackFmt::F32,
+            [0, 1, 2, 3],
+            [true; 4],
+            true,
+        )
+        .expect("pack");
+        gxpwrite::write(
+            &ProgramSpec::fragment(vec![sample, pack])
+                .with_parameters(vec![ParamSpec::sampler("tex0", 0)])
+                .with_interpolants(vec![InterpolantSpec::texcoord(0, 4)])
+                .with_texture_control(vec![(4, 0)])
+                .with_default_uniform_regs(16)
+                .with_containers(vec![
+                    ContainerSpec {
+                        index: 14,
+                        base_sa: 0,
+                        size_regs: 16,
+                    },
+                    ContainerSpec {
+                        index: 16,
+                        base_sa: 16,
+                        size_regs: 4,
+                    },
+                    ContainerSpec {
+                        index: 19,
+                        base_sa: 20,
+                        size_regs: 8,
+                    },
+                ])
+                .with_registers(4, 28, 8),
+        )
+    }
+
+    fn uniform_pair() -> (Vec<u8>, Vec<u8>) {
+        let vertex = gxpwrite::write(
+            &ProgramSpec::vertex(vec![
+                asm::mov(
+                    false,
+                    Dest::new(Bank::Output, 0),
+                    [true; 4],
+                    Src::reg(Bank::PrimaryAttr, 0),
+                )
+                .expect("mov"),
+                asm::mov(
+                    false,
+                    Dest::new(Bank::Output, 4),
+                    [true; 4],
+                    Src::reg(Bank::SecondaryAttr, 16),
+                )
+                .expect("mov"),
+            ])
+            .with_parameters(vec![
+                ParamSpec::attribute("IN.position", 0, 4),
+                ParamSpec::uniform("u_colour", 16, 4),
+            ])
+            .with_default_uniform_regs(32)
+            .with_containers(vec![
+                ContainerSpec {
+                    index: 14,
+                    base_sa: 0,
+                    size_regs: 32,
+                },
+                ContainerSpec {
+                    index: 16,
+                    base_sa: 32,
+                    size_regs: 4,
+                },
+            ])
+            .with_registers(4, 36, 8)
+            .with_outputs(VertexOutputs {
+                color0: false,
+                texcoords: vec![(0, 4)],
+            }),
+        );
+        let pack = asm::pack(
+            Dest::new(Bank::Output, 0),
+            asm::PackFmt::U8,
+            Bank::SecondaryAttr,
+            16,
+            asm::PackFmt::F32,
+            [0, 1, 2, 3],
+            [true; 4],
+            true,
+        )
+        .expect("pack");
+        let fragment = gxpwrite::write(
+            &ProgramSpec::fragment(vec![pack])
+                .with_parameters(vec![ParamSpec::uniform("u_colour", 16, 4)])
+                .with_interpolants(vec![InterpolantSpec::texcoord(0, 4)])
+                .with_default_uniform_regs(32)
+                .with_containers(vec![
+                    ContainerSpec {
+                        index: 14,
+                        base_sa: 0,
+                        size_regs: 32,
+                    },
+                    ContainerSpec {
+                        index: 16,
+                        base_sa: 32,
+                        size_regs: 4,
+                    },
+                ])
+                .with_registers(4, 36, 8),
+        );
+        (vertex, fragment)
+    }
+
+    fn vertices(colour: [f32; 4]) -> Vec<u8> {
+        vertices_at(
+            [
+                [-1.0, -1.0, 0.0, 1.0],
+                [3.0, -1.0, 0.0, 1.0],
+                [-1.0, 3.0, 0.0, 1.0],
+            ],
+            colour,
+        )
+    }
+
+    fn vertices_at<const N: usize>(positions: [[f32; 4]; N], colour: [f32; 4]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for position in positions {
+            for value in position.into_iter().chain(colour) {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn textured_draw(addr_mode: u32, uv_left: f32, uv_right: f32) -> GxmDraw {
+        let mut textured = draw([0.0; 4]);
+        let gxp = textured.gxp.as_mut().expect("gxp");
+        gxp.fprog = texture_fragment().into();
+        let corners: [([f32; 4], [f32; 4]); 4] = [
+            ([-1.0, -1.0, 0.0, 1.0], [uv_left, 0.5, 0.0, 1.0]),
+            ([1.0, -1.0, 0.0, 1.0], [uv_right, 0.5, 0.0, 1.0]),
+            ([1.0, 1.0, 0.0, 1.0], [uv_right, 0.5, 0.0, 1.0]),
+            ([-1.0, 1.0, 0.0, 1.0], [uv_left, 0.5, 0.0, 1.0]),
+        ];
+        let mut bytes = Vec::new();
+        for (position, uv) in corners {
+            for value in position.into_iter().chain(uv) {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        gxp.vertices = bytes.into();
+        gxp.indices = [0u32, 1, 2, 0, 2, 3]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect::<Vec<_>>()
+            .into();
+        gxp.index_count = 6;
+        gxp.textures = Arc::from([GxpTex {
+            unit: 0,
+            lod_bias: 0.0,
+            tex: GxmTexture {
+                key: 0x5eed,
+                data_addr: 0x2000,
+                width: 2,
+                height: 1,
+                faces: 1,
+                rgba: Texels::ready(vec![255, 0, 0, 255, 0, 255, 0, 255]),
+                texel: TexelSeam::Rgba8,
+                base_format: 0,
+                swizzle: 0,
+                guest_bytes_unwritten: false,
+                row_bytes: 8,
+                min_filter_linear: false,
+                mag_filter_linear: false,
+                addr_mode_u: addr_mode,
+                addr_mode_v: 2,
+                lod_min: 0,
+                gamma: false,
+                levels: 1,
+                mip_filter: 0,
+                compressed: None,
+                raw: None,
+                planar_yuv: None,
+            },
+        }]);
+        textured
+    }
+
+    fn draw(colour: [f32; 4]) -> GxmDraw {
+        let stencil = [
+            7 << 25,
+            0,
+            0,
+            0,
+            0xff,
+            0xff,
+            0,
+            7 << 25,
+            0,
+            0,
+            0,
+            0xff,
+            0xff,
+            0,
+        ];
+        GxmDraw {
+            space: DrawSpace::Ndc,
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            index_count: 0,
+            texture: None,
+            material: GxmMaterial::default(),
+            opaque: true,
+            exposure: 1.0,
+            gxp: Some(GxpRecompile {
+                vprog: vertex_program().into(),
+                fprog: colour_fragment().into(),
+                fprog_patched_vprog: Arc::from([]),
+                vert_sa: vec![0u8; 128].into(),
+                frag_sa: vec![0u8; 128].into(),
+                frag_sa_addr: 0,
+                mem_windows: Vec::new(),
+                frag_mem_windows: Vec::new(),
+                frag_store_windows: Vec::new(),
+                vertices: vertices(colour).into(),
+                vertex_stride: 32,
+                attributes: Arc::from([
+                    GxpAttr {
+                        reg_index: 0,
+                        offset: 0,
+                        gxm_format: 9,
+                        components: 4,
+                    },
+                    GxpAttr {
+                        reg_index: 4,
+                        offset: 16,
+                        gxm_format: 9,
+                        components: 4,
+                    },
+                ]),
+                indices: [0u32, 1, 2]
+                    .iter()
+                    .flat_map(|i| i.to_le_bytes())
+                    .collect::<Vec<_>>()
+                    .into(),
+                index_count: 3,
+                index_u32: true,
+                primitive: 0,
+                textures: Arc::from([]),
+                vertex_textures: Arc::from([]),
+                depth_write: true,
+                depth_func: 3 << 22,
+                depth_bias: (0, 0),
+                cull_mode: 0,
+                fragment_program_enabled: true,
+                fprog_header: 0,
+                blend: false,
+                blend_state: [15, 0, 0, 0, 0, 0, 0],
+                viewport: [4.0, 4.0, 2.0, -2.0, 0.5, 0.5],
+                viewport_enable: 0,
+                stencil,
+                two_sided: false,
+            }),
+            shader_only: true,
+            region_clip: RegionClip {
+                mode: RegionClip::NONE,
+                rect: [0; 4],
+            },
+            viewport: [4.0, 4.0, 2.0, -2.0, 0.5, 0.5],
+            viewport_enable: 0,
+            stencil,
+            two_sided: false,
+        }
+    }
+
+    fn scene(draws: Vec<GxmDraw>) -> RenderScene {
+        RenderScene {
+            draws,
+            target: Some(RttTarget {
+                data_addr: 0x1000,
+                width: 8,
+                height: 4,
+                format: 0,
+                gamma: false,
+                msaa_downscale: false,
+                multisample: 0,
+                stride_px: 8,
+            }),
+            depth_clear: 1.0,
+            ..RenderScene::default()
+        }
+    }
+
+    fn drawn(outcome: GxmSceneOutcome) -> Vec<u8> {
+        match outcome {
+            GxmSceneOutcome::Drawn(pixels) => pixels,
+            GxmSceneOutcome::Ineligible(reason) => panic!("scene refused: {}", reason.as_str()),
+        }
+    }
+
+    fn texel(pixels: &[u8], x: usize, y: usize) -> [u8; 4] {
+        let at = (y * 8 + x) * 4;
+        pixels[at..at + 4].try_into().expect("texel")
+    }
+
+    /// The real loader, where the host has one: authored guest shader
+    /// pairs draw through Vulkan pipelines, with depth, blend, cull,
+    /// stencil, viewport, region clip, texture and SA uniforms each
+    /// deciding a readback. Hosts without Vulkan skip.
+    #[test]
+    fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
+        let device = match Device::open() {
+            Ok(device) => device,
+            Err(VulkanError::LoaderUnavailable(why)) => {
+                eprintln!("no usable Vulkan on this host - skipping: {why}");
+                return;
+            }
+            Err(VulkanError::NoGraphicsDevice) => {
+                eprintln!("Vulkan present but no graphics device - skipping");
+                return;
+            }
+            Err(other) => panic!("Vulkan device open failed: {other}"),
+        };
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let clear = [0.0, 0.0, 0.0, 1.0];
+
+        // A solid guest-shader triangle, then the same scene again:
+        // the pipeline cache must not grow.
+        let red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        let pixels = drawn(renderer.draw_scene(&red, clear).expect("red scene"));
+        assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
+        assert_eq!(renderer.cached_pipelines(), 1);
+        let pixels = drawn(renderer.draw_scene(&red, clear).expect("red scene again"));
+        assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
+        assert_eq!(renderer.cached_pipelines(), 1);
+
+        // Blend over the first draw at equal depth.
+        let mut blended = draw([0.0, 1.0, 0.0, 0.5]);
+        blended.gxp.as_mut().expect("gxp").blend_state = [15, 1, 1, 4, 5, 4, 5];
+        let pixels = drawn(
+            renderer
+                .draw_scene(&scene(vec![draw([1.0, 0.0, 0.0, 1.0]), blended]), clear)
+                .expect("blend scene"),
+        );
+        assert_eq!(texel(&pixels, 0, 0), [128, 128, 0, 191]);
+
+        // Cull: this winding is kept by guest CW and discarded by CCW.
+        let mut cw = draw([1.0, 0.0, 0.0, 1.0]);
+        cw.gxp.as_mut().expect("gxp").cull_mode = 1;
+        let pixels = drawn(
+            renderer
+                .draw_scene(&scene(vec![cw]), clear)
+                .expect("cw scene"),
+        );
+        assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
+        let mut ccw = draw([1.0, 0.0, 0.0, 1.0]);
+        ccw.gxp.as_mut().expect("gxp").cull_mode = 2;
+        let pixels = drawn(
+            renderer
+                .draw_scene(&scene(vec![ccw]), clear)
+                .expect("ccw scene"),
+        );
+        assert_eq!(texel(&pixels, 0, 0), [0, 0, 0, 255]);
+
+        // Stencil: a masked-off NEVER draw replaces the reference,
+        // then an EQUAL draw paints only where it landed.
+        let mut mark = draw([1.0, 0.0, 0.0, 1.0]);
+        {
+            let gxp = mark.gxp.as_mut().expect("gxp");
+            gxp.blend_state[0] = 0;
+            gxp.depth_write = false;
+            gxp.stencil = [0, 2, 0, 0, 0xff, 0xff, 1, 0, 2, 0, 0, 0xff, 0xff, 1];
+        }
+        let mut paint = draw([0.0, 1.0, 0.0, 1.0]);
+        paint.gxp.as_mut().expect("gxp").stencil = [
+            2 << 25,
+            0,
+            0,
+            0,
+            0xff,
+            0xff,
+            1,
+            2 << 25,
+            0,
+            0,
+            0,
+            0xff,
+            0xff,
+            1,
+        ];
+        let pixels = drawn(
+            renderer
+                .draw_scene(&scene(vec![mark, paint]), clear)
+                .expect("stencil scene"),
+        );
+        assert_eq!(texel(&pixels, 0, 0), [0, 255, 0, 255]);
+
+        // Viewport half width, then a region clip inside it.
+        let mut half = draw([1.0, 0.0, 0.0, 1.0]);
+        half.gxp.as_mut().expect("gxp").viewport = [2.0, 2.0, 2.0, -2.0, 0.5, 0.5];
+        half.viewport = half.gxp.as_ref().expect("gxp").viewport;
+        let pixels = drawn(
+            renderer
+                .draw_scene(&scene(vec![half]), clear)
+                .expect("half scene"),
+        );
+        assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
+        assert_eq!(texel(&pixels, 7, 0), [0, 0, 0, 255]);
+        let mut clipped = draw([1.0, 0.0, 0.0, 1.0]);
+        clipped.region_clip = RegionClip {
+            mode: RegionClip::INSIDE,
+            rect: [0, 0, 1, 3],
+        };
+        let pixels = drawn(
+            renderer
+                .draw_scene(&scene(vec![clipped]), clear)
+                .expect("clipped scene"),
+        );
+        assert_eq!(texel(&pixels, 1, 0), [255, 0, 0, 255]);
+        assert_eq!(texel(&pixels, 2, 0), [0, 0, 0, 255]);
+
+        // SA uniforms: the fragment packs its SA colour.
+        let (vprog, fprog) = uniform_pair();
+        let mut uniform = draw([1.0, 0.0, 0.0, 1.0]);
+        {
+            let gxp = uniform.gxp.as_mut().expect("gxp");
+            gxp.vprog = vprog.into();
+            gxp.fprog = fprog.into();
+            let mut sa = vec![0u8; 128];
+            for (i, value) in [0.0f32, 1.0, 0.0, 1.0].into_iter().enumerate() {
+                sa[64 + i * 4..68 + i * 4].copy_from_slice(&value.to_le_bytes());
+            }
+            gxp.vert_sa = sa.clone().into();
+            gxp.frag_sa = sa.into();
+        }
+        let pixels = drawn(
+            renderer
+                .draw_scene(&scene(vec![uniform]), clear)
+                .expect("uniform scene"),
+        );
+        assert_eq!(texel(&pixels, 0, 0), [0, 255, 0, 255]);
+
+        // A textured quad: left texel red, right texel green. The same
+        // quad stretched past both edges separates repeat, clamp and
+        // mirror address modes.
+        let pixels = drawn(
+            renderer
+                .draw_scene(&scene(vec![textured_draw(2, 0.25, 0.75)]), clear)
+                .expect("textured scene"),
+        );
+        assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
+        assert_eq!(texel(&pixels, 7, 0), [0, 255, 0, 255]);
+        for (addr_mode, left, right) in [
+            (0, [255, 0, 0, 255], [0, 255, 0, 255]),
+            (2, [255, 0, 0, 255], [0, 255, 0, 255]),
+            (1, [0, 255, 0, 255], [255, 0, 0, 255]),
+        ] {
+            let pixels = drawn(
+                renderer
+                    .draw_scene(&scene(vec![textured_draw(addr_mode, -0.75, 1.75)]), clear)
+                    .expect("address mode scene"),
+            );
+            assert_eq!(texel(&pixels, 0, 0), left, "addr mode {addr_mode} left");
+            assert_eq!(texel(&pixels, 7, 0), right, "addr mode {addr_mode} right");
+        }
+
+        // A minified mip-filtered texture samples the generated chain:
+        // red, black, black, green in one pixel averages to a quarter
+        // of each end colour, where the base level alone is black.
+        let mut mip = textured_draw(2, 0.0, 1.0);
+        {
+            let gxp = mip.gxp.as_mut().expect("gxp");
+            gxp.viewport = [0.5, 0.5, 0.5, -0.5, 0.5, 0.5];
+            let tex = &mut Arc::make_mut(&mut gxp.textures)[0].tex;
+            tex.width = 4;
+            tex.rgba = Texels::ready(vec![
+                255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 255, 0, 255,
+            ]);
+            tex.min_filter_linear = true;
+            tex.levels = 3;
+            tex.mip_filter = 1;
+        }
+        mip.viewport = mip.gxp.as_ref().expect("gxp").viewport;
+        let pixels = drawn(
+            renderer
+                .draw_scene(&scene(vec![mip]), clear)
+                .expect("mip scene"),
+        );
+        assert_eq!(texel(&pixels, 0, 0), [64, 64, 0, 255]);
+
+        // Orientation: a guest triangle in the top-left NDC quadrant
+        // lands top-left under the ordinary negative yScale and
+        // bottom-left when yScale is positive.
+        let quadrant = [
+            [-1.0, 1.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [-1.0, 0.0, 0.0, 1.0],
+        ];
+        let mut upright = draw([1.0, 0.0, 0.0, 1.0]);
+        upright.gxp.as_mut().expect("gxp").vertices =
+            vertices_at(quadrant, [1.0, 0.0, 0.0, 1.0]).into();
+        let pixels = drawn(
+            renderer
+                .draw_scene(&scene(vec![upright]), clear)
+                .expect("upright scene"),
+        );
+        assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
+        assert_eq!(texel(&pixels, 0, 3), [0, 0, 0, 255]);
+        let mut flipped = draw([1.0, 0.0, 0.0, 1.0]);
+        {
+            let gxp = flipped.gxp.as_mut().expect("gxp");
+            gxp.vertices = vertices_at(quadrant, [1.0, 0.0, 0.0, 1.0]).into();
+            gxp.viewport = [4.0, 4.0, 2.0, 2.0, 0.5, 0.5];
+        }
+        flipped.viewport = flipped.gxp.as_ref().expect("gxp").viewport;
+        let pixels = drawn(
+            renderer
+                .draw_scene(&scene(vec![flipped]), clear)
+                .expect("positive yScale scene"),
+        );
+        assert_eq!(texel(&pixels, 0, 0), [0, 0, 0, 255]);
+        assert_eq!(texel(&pixels, 0, 3), [255, 0, 0, 255]);
+
+        // A disabled viewport means window pixels, y down.
+        let mut window = draw([1.0, 0.0, 0.0, 1.0]);
+        {
+            let gxp = window.gxp.as_mut().expect("gxp");
+            gxp.vertices = vertices_at(
+                [
+                    [0.0, 0.0, 0.0, 1.0],
+                    [8.0, 0.0, 0.0, 1.0],
+                    [0.0, 4.0, 0.0, 1.0],
+                ],
+                [1.0, 0.0, 0.0, 1.0],
+            )
+            .into();
+            gxp.viewport_enable = SCE_GXM_VIEWPORT_DISABLED;
+        }
+        window.viewport_enable = SCE_GXM_VIEWPORT_DISABLED;
+        let pixels = drawn(
+            renderer
+                .draw_scene(&scene(vec![window]), clear)
+                .expect("window pixel scene"),
+        );
+        assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
+        assert_eq!(texel(&pixels, 7, 0), [255, 0, 0, 255]);
+        assert_eq!(texel(&pixels, 7, 3), [0, 0, 0, 255]);
+
+        // Depth order both ways, and the colour mask's alpha-low-bit
+        // order.
+        let far = |colour: [f32; 4], z: f32| {
+            let mut d = draw(colour);
+            d.gxp.as_mut().expect("gxp").vertices = vertices_at(
+                [
+                    [-1.0, -1.0, z, 1.0],
+                    [3.0, -1.0, z, 1.0],
+                    [-1.0, 3.0, z, 1.0],
+                ],
+                colour,
+            )
+            .into();
+            d
+        };
+        let pixels = drawn(
+            renderer
+                .draw_scene(
+                    &scene(vec![
+                        far([1.0, 0.0, 0.0, 1.0], 1.0),
+                        far([0.0, 1.0, 0.0, 1.0], -1.0),
+                    ]),
+                    clear,
+                )
+                .expect("near over far scene"),
+        );
+        assert_eq!(texel(&pixels, 0, 0), [0, 255, 0, 255]);
+        let pixels = drawn(
+            renderer
+                .draw_scene(
+                    &scene(vec![
+                        far([0.0, 1.0, 0.0, 1.0], -1.0),
+                        far([1.0, 0.0, 0.0, 1.0], 1.0),
+                    ]),
+                    clear,
+                )
+                .expect("far behind near scene"),
+        );
+        assert_eq!(texel(&pixels, 0, 0), [0, 255, 0, 255]);
+        let mut masked = draw([1.0, 1.0, 1.0, 0.0]);
+        masked.gxp.as_mut().expect("gxp").blend_state[0] = 0x2;
+        let pixels = drawn(
+            renderer
+                .draw_scene(&scene(vec![masked]), [0.0, 0.0, 0.0, 1.0])
+                .expect("colour mask scene"),
+        );
+        assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
+
+        // The reversed winding swaps which cull mode keeps the draw.
+        for (cull_mode, want) in [(1, [0, 0, 0, 255]), (2, [255, 0, 0, 255])] {
+            let mut reversed = draw([1.0, 0.0, 0.0, 1.0]);
+            {
+                let gxp = reversed.gxp.as_mut().expect("gxp");
+                gxp.cull_mode = cull_mode;
+                gxp.indices = [0u32, 2, 1]
+                    .iter()
+                    .flat_map(|i| i.to_le_bytes())
+                    .collect::<Vec<_>>()
+                    .into();
+            }
+            let pixels = drawn(
+                renderer
+                    .draw_scene(&scene(vec![reversed]), clear)
+                    .expect("reversed winding scene"),
+            );
+            assert_eq!(texel(&pixels, 0, 0), want, "cull mode {cull_mode}");
+        }
+
+        // An empty scene is exactly its clear.
+        let pixels = drawn(
+            renderer
+                .draw_scene(&scene(vec![]), [1.0, 0.0, 0.0, 1.0])
+                .expect("empty scene"),
+        );
+        assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
+
+        // Whole-scene refusals name their reason and draw nothing.
+        let mut gamma = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        gamma.target.as_mut().expect("target").gamma = true;
+        assert_eq!(
+            renderer.draw_scene(&gamma, clear).expect("gamma scene"),
+            GxmSceneOutcome::Ineligible(IneligibleReason::TargetGamma)
+        );
+        let mut primitive = draw([1.0, 0.0, 0.0, 1.0]);
+        primitive.gxp.as_mut().expect("gxp").primitive = 0x0400_0000;
+        assert_eq!(
+            renderer
+                .draw_scene(&scene(vec![primitive]), clear)
+                .expect("primitive scene"),
+            GxmSceneOutcome::Ineligible(IneligibleReason::Primitive)
+        );
+        let mut blend = draw([1.0, 0.0, 0.0, 1.0]);
+        blend.gxp.as_mut().expect("gxp").blend_state = [15, 1, 1, 11, 5, 4, 5];
+        assert_eq!(
+            renderer
+                .draw_scene(&scene(vec![blend]), clear)
+                .expect("blend scene"),
+            GxmSceneOutcome::Ineligible(IneligibleReason::BlendState)
+        );
+        let mut index = draw([1.0, 0.0, 0.0, 1.0]);
+        index.gxp.as_mut().expect("gxp").indices = [0u32, 1, 9]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect::<Vec<_>>()
+            .into();
+        assert_eq!(
+            renderer
+                .draw_scene(&scene(vec![index]), clear)
+                .expect("index scene"),
+            GxmSceneOutcome::Ineligible(IneligibleReason::Index)
+        );
+        let mut no_target = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        no_target.target = None;
+        assert_eq!(
+            renderer
+                .draw_scene(&no_target, clear)
+                .expect("no target scene"),
+            GxmSceneOutcome::Ineligible(IneligibleReason::NoTarget)
+        );
+        let mut msaa = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        msaa.target.as_mut().expect("target").multisample = 2;
+        assert_eq!(
+            renderer.draw_scene(&msaa, clear).expect("msaa scene"),
+            GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa)
+        );
+        let mut depth_load = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        depth_load.zls_control = 0x2;
+        assert_eq!(
+            renderer
+                .draw_scene(&depth_load, clear)
+                .expect("depth load scene"),
+            GxmSceneOutcome::Ineligible(IneligibleReason::DepthLoad)
+        );
+        let mut without_gxp = draw([1.0, 0.0, 0.0, 1.0]);
+        without_gxp.gxp = None;
+        assert_eq!(
+            renderer
+                .draw_scene(&scene(vec![without_gxp]), clear)
+                .expect("draw without gxp scene"),
+            GxmSceneOutcome::Ineligible(IneligibleReason::DrawWithoutGxp)
+        );
+        // A zero-scale viewport is degenerate, never fullscreen.
+        let mut zero_viewport = draw([1.0, 0.0, 0.0, 1.0]);
+        zero_viewport.gxp.as_mut().expect("gxp").viewport = [4.0, 0.0, 2.0, -2.0, 0.5, 0.5];
+        assert_eq!(
+            renderer
+                .draw_scene(&scene(vec![zero_viewport]), clear)
+                .expect("zero viewport scene"),
+            GxmSceneOutcome::Ineligible(IneligibleReason::Viewport)
+        );
+        assert_eq!(
+            renderer
+                .draw_scene(&scene(vec![textured_draw(5, 0.25, 0.75)]), clear)
+                .expect("border sampler scene"),
+            GxmSceneOutcome::Ineligible(IneligibleReason::SamplerState)
+        );
+        // A zero-index draw contributes nothing and is skipped, and a
+        // scene whose draws all skip is exactly its clear even over a
+        // gamma target.
+        let mut zero_index = draw([1.0, 0.0, 0.0, 1.0]);
+        zero_index.index_count = 0;
+        zero_index.gxp.as_mut().expect("gxp").index_count = 0;
+        let pixels = drawn(
+            renderer
+                .draw_scene(&scene(vec![zero_index]), [0.0, 1.0, 0.0, 1.0])
+                .expect("zero index scene"),
+        );
+        assert!(pixels.chunks_exact(4).all(|t| t == [0, 255, 0, 255]));
+        let mut clipped = draw([1.0, 0.0, 0.0, 1.0]);
+        clipped.region_clip = RegionClip {
+            mode: 0x4000_0000,
+            rect: [0, 0, 0, 0],
+        };
+        let mut gamma_clipped = scene(vec![clipped]);
+        gamma_clipped.target.as_mut().expect("target").gamma = true;
+        let pixels = drawn(
+            renderer
+                .draw_scene(&gamma_clipped, [0.0, 0.0, 1.0, 1.0])
+                .expect("all clipped scene"),
+        );
+        assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 255, 255]));
+
+        // A refusal draws nothing and leaves the renderer usable.
+        let pixels = drawn(
+            renderer
+                .draw_scene(&red, clear)
+                .expect("red scene after refusals"),
+        );
+        assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
+    }
+}

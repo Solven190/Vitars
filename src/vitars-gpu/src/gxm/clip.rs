@@ -6,18 +6,18 @@ use super::*;
 /// The depth encoding to assume for a pass whose own draws could not produce one: `-1/w`,
 /// i.e. `a = 0, c = -1`. It is the encoding with no projection in it, so a frame built on
 /// it is visibly a fallback rather than a plausible-looking guess.
-pub(super) const DEPTH_FIT_RECIP_W: (f32, f32) = (0.0, -1.0);
+pub(crate) const DEPTH_FIT_RECIP_W: (f32, f32) = (0.0, -1.0);
 
 /// What interpreting a pair's vertex program over its OWN mesh says about the projection
 /// behind it. See [`count_clip_w_signs`].
 #[derive(Clone, Debug, Default)]
-pub(super) struct ClipStats {
+pub(crate) struct ClipStats {
     /// Sampled vertices landing inside the frustum with clip `w > 0`, and with `w < 0`.
-    pub(super) in_front: usize,
-    pub(super) behind: usize,
-    pub(super) sampled: usize,
+    pub(crate) in_front: usize,
+    pub(crate) behind: usize,
+    pub(crate) sampled: usize,
     /// NDC bounding box under `x/|w|`.
-    pub(super) bbox: [f32; 4],
+    pub(crate) bbox: [f32; 4],
     /// `(a, c)` of `z_clip = a * w_clip + c`, and the spread of `w` the fit was taken over.
     ///
     /// A projection matrix makes clip `z` an AFFINE function of clip `w` - both are the same
@@ -27,26 +27,26 @@ pub(super) struct ClipStats {
     /// therefore what lets a depth surface be re-encoded the way the guest wrote it rather
     /// than the way we guessed. `None` when this draw has no two vertices with different
     /// `w` to fit through.
-    pub(super) depth_fit: Option<(f32, f32)>,
-    pub(super) w_spread: f32,
+    pub(crate) depth_fit: Option<(f32, f32)>,
+    pub(crate) w_spread: f32,
     /// The FIRST sampled vertex, as `(model-space position, clip vector)`.
     ///
     /// A bounding box says a draw covers nothing; it cannot say WHY, and the two answers -
     /// "the position it was handed is wrong" and "the transform it applied is wrong" - want
     /// opposite investigations. One vertex in and its four clip components out separates
     /// them by inspection, and a wrong SCALE (the common shape) is visible immediately.
-    pub(super) first_vertex: Option<([f32; 4], [f32; 4])>,
+    pub(crate) first_vertex: Option<([f32; 4], [f32; 4])>,
     /// Guest-memory reads this interpretation made, and how many landed in NO window and
     /// therefore read ZERO. A transform read as zeroes collapses every vertex onto the
     /// origin, which cannot be told from a draw that was never issued by looking at the
     /// frame - so the count is what separates "the address arithmetic is wrong" from "the
     /// geometry is somewhere else". See `read_mem` in `count_clip_w_signs`.
-    pub(super) mem_reads: u32,
-    pub(super) mem_misses: u32,
+    pub(crate) mem_reads: u32,
+    pub(crate) mem_misses: u32,
     /// The first address that missed, the first that hit, and the windows' own bases.
-    pub(super) first_miss: u32,
-    pub(super) first_hit: u32,
-    pub(super) window_bases: Vec<(u32, u32)>,
+    pub(crate) first_miss: u32,
+    pub(crate) first_hit: u32,
+    pub(crate) window_bases: Vec<(u32, u32)>,
 }
 
 /// Interpret a pair's vertex program over its OWN mesh and measure what it says about the
@@ -873,7 +873,7 @@ mod pixel_box_tests {
 ///
 /// `None` = the pair's vertex program does not interpret at all, so it carries no evidence
 /// and never will.
-pub(super) fn measure_clip(gxp: &GxpRecompile, key: u64) -> Option<ClipStats> {
+pub(crate) fn measure_clip(gxp: &GxpRecompile, key: u64) -> Option<ClipStats> {
     match count_clip_w_signs(gxp, 256) {
         Ok(s) => {
             report!(
@@ -1033,7 +1033,15 @@ pub(super) fn measure_clip(gxp: &GxpRecompile, key: u64) -> Option<ClipStats> {
 /// volume, and without it the hardware clips away every triangle whose raw clip z runs past
 /// w (this title's does, by roughly 5x) - which looks like a mesh mysteriously missing its
 /// far half, not like a broken depth buffer.
-pub(super) fn inject_clip_fixup(wgsl: &str, zfix: ZFix, yflip: bool, solid: bool, keycolor: Option<u64>, ret: bool) -> Option<String> {
+pub(crate) fn inject_clip_fixup(
+    wgsl: &str,
+    zfix: ZFix,
+    yflip: bool,
+    solid: bool,
+    keycolor: Option<u64>,
+    ret: bool,
+    force_depth_clamp: bool,
+) -> Option<String> {
     // Replace the guest's clip z with the SAME depth the fixed-function path writes, so
     // recompiled and fixed-function draws share one comparable depth buffer: the projected
     // view distance through `-1/w`, mapped linearly onto [0,1] over the scene's visible
@@ -1077,7 +1085,9 @@ pub(super) fn inject_clip_fixup(wgsl: &str, zfix: ZFix, yflip: bool, solid: bool
     //
     // Projective, `w > 0` only: `clamp(z, 0, w)` is the per-vertex window-depth clamp, and a
     // vertex behind the eye is left alone for the reason `ZFix::Viewport` records.
-    let z_clamp = if matches!(zfix, ZFix::Viewport) && !crate::gpu_state::unclipped_depth_available() {
+    let z_clamp = if matches!(zfix, ZFix::Viewport)
+        && (force_depth_clamp || !crate::gpu_state::unclipped_depth_available())
+    {
         "  if (c.w > 0.0) { r.z = clamp(r.z, 0.0, c.w); }\n"
     } else {
         ""

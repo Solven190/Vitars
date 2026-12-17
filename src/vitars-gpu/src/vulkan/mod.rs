@@ -17,15 +17,21 @@
 //! knob - renders exactly as before. A CPU frame and a fresh guest GXM
 //! frame present as a textured quad; the GXM frame is rasterised by the
 //! software oracle until scene draws migrate onto Vulkan pipelines.
+//! `gxm` is that migration's first half: eligible guest scenes drawn
+//! whole through recompiled-shader Vulkan pipelines into an offscreen
+//! target, refused whole with a named reason otherwise. Wiring it into
+//! the Android loop is the next slice.
 
 use std::ffi::CStr;
 
 use ash::vk;
 
 mod draw;
+mod gxm;
 mod swapchain;
 
 pub use draw::{draw_solid_colour, draw_textured_scene, SceneVertex};
+pub use gxm::{GxmSceneOutcome, GxmSceneRenderer, IneligibleReason};
 pub use swapchain::{PresentOutcome, Presentation, Swapchain};
 
 /// Why the direct Vulkan path could not open a usable device.
@@ -374,6 +380,29 @@ impl Device {
 
     pub fn physical_device(&self) -> vk::PhysicalDevice {
         self.physical
+    }
+
+    /// The physical device's limits, for resource planning that must
+    /// refuse before creating anything the device cannot take.
+    pub(crate) fn limits(&self) -> vk::PhysicalDeviceLimits {
+        // SAFETY: the physical device came from this device's instance.
+        unsafe {
+            self.instance
+                .instance
+                .get_physical_device_properties(self.physical)
+        }
+        .limits
+    }
+
+    /// Optimal-tiling features of one format on this device.
+    pub(crate) fn format_features(&self, format: vk::Format) -> vk::FormatFeatureFlags {
+        // SAFETY: the physical device came from this device's instance.
+        unsafe {
+            self.instance
+                .instance
+                .get_physical_device_format_properties(self.physical, format)
+        }
+        .optimal_tiling_features
     }
 
     /// The logical device later slices create resources on.

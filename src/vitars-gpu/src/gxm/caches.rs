@@ -153,7 +153,7 @@ pub(super) fn block_wgpu_format(f: BlockFormat, gamma: bool) -> wgpu::TextureFor
 /// A decoded VIDEO frame never gets one either: it is drawn once at 1:1 and replaced every
 /// frame (MEASURED: 0.57 MB of an unread chain per title-movie frame), and its texture
 /// declares one level anyway.
-pub(super) fn mips_for_texture(t: &GxmTexture) -> bool {
+pub(crate) fn mips_for_texture(t: &GxmTexture) -> bool {
     if matches!(
         t.base_format,
         vitars_platform::gpu::GXM_BASE_FORMAT_YUV420P2

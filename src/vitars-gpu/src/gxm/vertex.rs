@@ -70,7 +70,7 @@ pub(super) fn attr_component_size(gxm_format: u8) -> usize {
 /// Read one attribute component from the guest stream and convert it to f32, matching the
 /// GXM fixed-function vertex fetch (normalized formats scale to [0,1]/[-1,1], F16 expands).
 /// Out-of-range reads yield 0.0 (a benign over-read on a short buffer, never a panic).
-pub(super) fn read_attr_component(buf: &[u8], base: usize, gxm_format: u8, c: usize) -> f32 {
+pub(crate) fn read_attr_component(buf: &[u8], base: usize, gxm_format: u8, c: usize) -> f32 {
     let o = base + c * attr_component_size(gxm_format);
     let u16at = |o: usize| -> Option<u16> { buf.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]])) };
     match gxm_format {
@@ -780,7 +780,7 @@ pub(super) fn fragment_dual_plan(fprog: &std::sync::Arc<[u8]>) -> Option<std::sy
 /// Whether THIS draw takes the DUAL-SOURCE pipeline for its destination read: the blob has
 /// a plan and every gate the plan names is zero in the draw's own memory window. Asked
 /// per draw, because the gates are per-draw data - see `module::dual_source_plan`.
-pub(super) fn draw_dual_source(gxp: &GxpRecompile) -> bool {
+pub(crate) fn draw_dual_source(gxp: &GxpRecompile) -> bool {
     let Some(plan) = fragment_dual_plan(&gxp.fprog) else { return false };
     // Once per blob: the plan and this draw's gate bytes, so a lowering that never
     // fires can be told from one whose gates are never zero.

@@ -904,7 +904,7 @@ pub(super) struct GxpLive {
 
 /// Which depth the recompiled vertex stage writes (`VITARS_GXP_ZFIX`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum ZFix {
+pub(crate) enum ZFix {
     /// The scene's `-1/w` range, normalized onto [0,1] (`=range`): the same quantity and the
     /// same range the FIXED-FUNCTION path writes, so both kinds of draw share one comparable
     /// depth buffer. Costs a dependency on the scene depth range, which is measured through
@@ -1010,7 +1010,7 @@ pub(super) enum ZFix {
 /// identical frame comes out turned 180 degrees, every glyph mirrored. So the guest's
 /// `x`,`y`,`z` are right and the `w` reaching WebGPU has the wrong SIGN - full negation
 /// preserves `x/w` exactly, which is precisely why it cannot fix a mirrored picture.
-pub(super) enum NegW {
+pub(crate) enum NegW {
     /// Never correct (`=0`). The clip position goes to WebGPU as the shader produced it.
     Off,
     /// Measure it per PASS (`=auto`, the default) and flip `w` on every pair of a pass

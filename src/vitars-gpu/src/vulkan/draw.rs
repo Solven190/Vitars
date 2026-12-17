@@ -215,7 +215,7 @@ fn choose_depth_format(offered: &[(vk::Format, vk::FormatFeatureFlags)]) -> Opti
 /// module is validated before translation, so a shader the recompiler
 /// would not have shipped is refused here with its reason, never handed
 /// to the driver to reject opaquely.
-fn wgsl_to_spirv(wgsl: &str) -> Result<Vec<u32>, VulkanError> {
+pub(crate) fn wgsl_to_spirv(wgsl: &str) -> Result<Vec<u32>, VulkanError> {
     let module =
         naga::front::wgsl::parse_str(wgsl).map_err(|e| VulkanError::Shader(e.to_string()))?;
     let info = naga::valid::Validator::new(
@@ -460,7 +460,7 @@ fn allocate(
 /// Create a host-visible buffer of `size` bytes: the uniform, vertex,
 /// staging and readback buffers are each written or read by the CPU
 /// exactly once per draw.
-fn host_buffer(
+pub(crate) fn host_buffer(
     device: &Device,
     size: u64,
     usage: vk::BufferUsageFlags,
@@ -499,7 +499,7 @@ fn host_buffer(
 
 /// Refuse a target extent the device cannot frame, before anything is
 /// created for it.
-fn check_target_extent(device: &Device, width: u32, height: u32) -> Result<(), VulkanError> {
+pub(crate) fn check_target_extent(device: &Device, width: u32, height: u32) -> Result<(), VulkanError> {
     if width == 0 || height == 0 {
         return Err(VulkanError::InvalidExtent);
     }
@@ -538,6 +538,20 @@ pub(crate) fn create_image(
     usage: vk::ImageUsageFlags,
     aspect: vk::ImageAspectFlags,
 ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), VulkanError> {
+    create_image_levels(device, width, height, 1, format, usage, aspect)
+}
+
+/// [`create_image`] with a mip chain: the view covers every level, as a
+/// sampled guest texture's sampler expects.
+pub(crate) fn create_image_levels(
+    device: &Device,
+    width: u32,
+    height: u32,
+    levels: u32,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+    aspect: vk::ImageAspectFlags,
+) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), VulkanError> {
     let d = device.handle();
     let image_info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
@@ -547,7 +561,7 @@ pub(crate) fn create_image(
             height,
             depth: 1,
         })
-        .mip_levels(1)
+        .mip_levels(levels.max(1))
         .array_layers(1)
         .samples(vk::SampleCountFlags::TYPE_1)
         .tiling(vk::ImageTiling::OPTIMAL)
@@ -574,7 +588,7 @@ pub(crate) fn create_image(
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: aspect,
                 base_mip_level: 0,
-                level_count: 1,
+                level_count: levels.max(1),
                 base_array_layer: 0,
                 layer_count: 1,
             });
@@ -600,7 +614,7 @@ pub(crate) fn create_image(
 
 /// Write `bytes` into host-visible coherent memory sized for exactly
 /// them, once, before submission.
-fn write_host(device: &Device, memory: vk::DeviceMemory, bytes: &[u8]) -> Result<(), VulkanError> {
+pub(crate) fn write_host(device: &Device, memory: vk::DeviceMemory, bytes: &[u8]) -> Result<(), VulkanError> {
     let d = device.handle();
     // SAFETY: the memory is host-visible and coherent, sized for exactly
     // these bytes by its creator, and nothing else maps it.

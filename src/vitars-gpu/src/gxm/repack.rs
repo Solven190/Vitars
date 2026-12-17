@@ -43,7 +43,7 @@ use super::*;
 /// either way - their programs
 /// do not read past what their guest binds. The only component this can change that the old
 /// default also set is `w`, which both readings make 1.0.
-pub(super) fn attr_fill(component: usize, linked: f32) -> f32 {
+pub(crate) fn attr_fill(component: usize, linked: f32) -> f32 {
     use std::sync::OnceLock;
     static MODE: OnceLock<Option<f32>> = OnceLock::new();
     let mode = *MODE.get_or_init(|| match vitars_platform::knobs::var("VITARS_GXP_ATTR_FILL").ok().as_deref() {

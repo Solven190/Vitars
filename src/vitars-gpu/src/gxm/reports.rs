@@ -378,7 +378,7 @@ pub(super) fn report_zero_texel_sample(key: u64, unit: u8) {
 /// collapse the whole scene onto one plane. Both cases are REPORTED once per pair: an
 /// assumed depth convention is exactly the kind of thing that looks right until a title
 /// whose faces sort by nine ten-thousandths of the buffer draws itself inside out.
-pub(super) fn gxm_viewport_depth(vp: &[f32; 6], key: u64) -> (f32, f32) {
+pub(crate) fn gxm_viewport_depth(vp: &[f32; 6], key: u64) -> (f32, f32) {
     let (zo, zs) = (vp[4], vp[5]);
     if vp.iter().all(|v| *v == 0.0) {
         report_viewport_depth_assumed(key, "the guest set no viewport for this draw");
