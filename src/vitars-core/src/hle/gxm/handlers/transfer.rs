@@ -316,13 +316,27 @@ pub(in crate::vita) fn transfer_notify(ctx: &mut GuestCtx, notification: u32) {
     }
 }
 
+/// Whether a colour-keyed copy admits one texel: `PASS` (1) copies the texels
+/// matching the key, `REJECT` (2) copies the rest, and a match is
+/// `(texel & mask) == (value & mask)` over the texel as stored. The key and mask
+/// are one word each, so a texel wider than four bytes has no key reading and the
+/// caller refuses it rather than comparing a prefix.
+pub(in crate::vita) fn colour_key_admits(mode: u32, value: u32, mask: u32, texel: &[u8]) -> bool {
+    let mut word = 0u32;
+    for (i, b) in texel.iter().enumerate() {
+        word |= (*b as u32) << (8 * i);
+    }
+    let matches = word & mask == value & mask;
+    matches == (mode == 1)
+}
+
 /// int sceGxmTransferCopy(width, height, colorKeyValue, colorKeyMask, colorKeyMode,
 ///     srcFormat, srcType, srcAddress, srcX, srcY, srcStride,
 ///     destFormat, destType, destAddress, destX, destY, destStride,
 ///     syncObject, syncFlags, notification)  -- 20 args, 16 of them on the stack.
 pub(in crate::vita) fn transfer_copy(ctx: &mut GuestCtx) {
     let (width, height) = (ctx.arg(0), ctx.arg(1));
-    let color_key_mode = ctx.arg(4);
+    let (color_key_value, color_key_mask, color_key_mode) = (ctx.arg(2), ctx.arg(3), ctx.arg(4));
     let (src_format, src_type, src_addr) = (ctx.arg(5), ctx.arg(6), ctx.arg(7));
     let (src_x, src_y, src_stride) = (ctx.arg(8), ctx.arg(9), ctx.arg(10) as i32);
     let (dst_format, dst_type, dst_addr) = (ctx.arg(11), ctx.arg(12), ctx.arg(13));
@@ -340,6 +354,19 @@ pub(in crate::vita) fn transfer_copy(ctx: &mut GuestCtx) {
     };
     let linear = src_type & TRANSFER_TYPE_MASK == 0 && dst_type & TRANSFER_TYPE_MASK == 0;
     let same = sbpp == dbpp && transfer_kind(src_format) == transfer_kind(dst_format);
+    // A colour key this engine cannot apply exactly - an unknown mode, or a texel
+    // wider than the 32-bit key - refuses the copy whole, like the other refusals
+    // here: an unkeyed copy would overwrite texels the guest asked to preserve.
+    if color_key_mode > 2 || (color_key_mode != 0 && sbpp > 4) {
+        report_transfer_unsupported(
+            "sceGxmTransferCopy",
+            "a COLOR KEY it cannot apply",
+            src_format,
+            dst_format,
+        );
+        ctx.ret(0);
+        return;
+    }
     // A LINEAR SOURCE INTO A SWIZZLED DESTINATION, where the destination's extent is
     // DETERMINED rather than assumed.
     //
@@ -362,8 +389,7 @@ pub(in crate::vita) fn transfer_copy(ctx: &mut GuestCtx) {
         && dst_x == 0
         && dst_y == 0
         && width == height
-        && width.is_power_of_two()
-        && color_key_mode == 0;
+        && width.is_power_of_two();
     if swizzled_upload {
         // `morton_tables` splits the index into a per-column and a per-row term, asserted to be
         // the same function as `morton_index` - one add per texel instead of its per-bit loop.
@@ -377,7 +403,16 @@ pub(in crate::vita) fn transfer_copy(ctx: &mut GuestCtx) {
             for x in 0..width {
                 let at = (xs[x as usize] + ys[y as usize]) as usize * dbpp;
                 let o = x as usize * sbpp;
-                ctx.write_bytes(dst_addr.wrapping_add(at as u32), &row[o..o + sbpp]);
+                if color_key_mode == 0
+                    || colour_key_admits(
+                        color_key_mode,
+                        color_key_value,
+                        color_key_mask,
+                        &row[o..o + sbpp],
+                    )
+                {
+                    ctx.write_bytes(dst_addr.wrapping_add(at as u32), &row[o..o + sbpp]);
+                }
             }
         }
         transfer_notify(ctx, notification);
@@ -415,9 +450,6 @@ pub(in crate::vita) fn transfer_copy(ctx: &mut GuestCtx) {
         ctx.ret(0);
         return;
     }
-    if color_key_mode != 0 {
-        report_transfer_unsupported("sceGxmTransferCopy", "a COLOR KEY", src_format, dst_format);
-    }
     if width != 0 && height != 0 {
         let s = src_addr
             .wrapping_add(src_y.wrapping_mul(src_stride as u32))
@@ -430,7 +462,18 @@ pub(in crate::vita) fn transfer_copy(ctx: &mut GuestCtx) {
             let from = s.wrapping_add(src_stride.wrapping_mul(y as i32) as u32);
             let to = d.wrapping_add(dst_stride.wrapping_mul(y as i32) as u32);
             let row = ctx.read_bytes(from, row_bytes);
-            ctx.write_bytes(to, &row);
+            if color_key_mode == 0 {
+                ctx.write_bytes(to, &row);
+            } else {
+                // Keyed: only the admitted texels land; the rest of the
+                // destination row keeps its old contents.
+                for x in 0..width as usize {
+                    let texel = &row[x * sbpp..(x + 1) * sbpp];
+                    if colour_key_admits(color_key_mode, color_key_value, color_key_mask, texel) {
+                        ctx.write_bytes(to.wrapping_add((x * dbpp) as u32), texel);
+                    }
+                }
+            }
         }
     }
     transfer_notify(ctx, notification);

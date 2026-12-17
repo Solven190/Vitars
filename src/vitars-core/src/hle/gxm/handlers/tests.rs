@@ -1514,6 +1514,91 @@ mod scene_ex_fill_native_tests {
         assert_eq!(r.word(DST), 0);
     }
 
+    /// A colour-keyed copy writes only the texels the key admits: PASS copies the
+    /// texels matching `(texel & mask) == (value & mask)`, REJECT copies the rest,
+    /// and the destination texels it skips keep their old contents.
+    #[test]
+    fn transfer_copy_colour_key_passes_and_rejects_by_mask() {
+        const SRC: u32 = 0x200;
+        let fmt32 = 0x0006_0000; // U8U8U8U8_ABGR
+        let texels = [0xFF11_22FF, 0xFF11_2200, 0x0011_22FF, 0xFF00_00FF];
+        for (mode, want) in [
+            (1u32, [texels[0], 0xDEAD_BEEF, 0xDEAD_BEEF, texels[3]]),
+            (2, [0xDEAD_BEEF, texels[1], texels[2], 0xDEAD_BEEF]),
+        ] {
+            let mut r = Rig::new();
+            for (i, t) in texels.iter().enumerate() {
+                r.set_word(SRC + 4 * i as u32, *t);
+                r.set_word(DST + 4 * i as u32, 0xDEAD_BEEF);
+            }
+            let args = [
+                4, 1, 0xFF00_00FF, 0xFF00_00FF, mode, fmt32, 0, SRC, 0, 0, 16, fmt32, 0, DST, 0,
+                0, 16, 0, 0, 0,
+            ];
+            assert_eq!(r.call(|c, _| transfer_copy(c), &args), 0);
+            for (i, w) in want.iter().enumerate() {
+                assert_eq!(r.word(DST + 4 * i as u32), *w, "mode {mode} texel {i}");
+            }
+        }
+
+        // A 16-bit texel is compared as its stored halfword.
+        let mut r = Rig::new();
+        r.set_word(SRC, 0xF800_07E0);
+        r.set_word(DST, 0x1111_2222);
+        let fmt16 = 0x0003_0000; // U5U6U5
+        let args = [
+            2, 1, 0xF800, 0xF800, 2, fmt16, 0, SRC, 0, 0, 4, fmt16, 0, DST, 0, 0, 4, 0, 0, 0,
+        ];
+        r.call(|c, _| transfer_copy(c), &args);
+        assert_eq!(r.word(DST), 0x1111_07E0, "only the non-matching texel copied");
+
+        // A texel wider than the 32-bit key has no key reading: nothing is copied.
+        let mut r = Rig::new();
+        r.set_word(SRC, 0xFFFF_FFFF);
+        let args = [
+            1, 1, 0xFFFF_FFFF, 0xFFFF_FFFF, 1, 0x0012_0000, 0, SRC, 0, 0, 8, 0x0012_0000, 0,
+            DST, 0, 0, 8, 0, 0, 0,
+        ];
+        r.call(|c, _| transfer_copy(c), &args);
+        assert_eq!(r.word(DST), 0, "RAW64 keyed copy refused, destination untouched");
+
+        // The swizzled-upload arm applies the same key per texel.
+        let mut r = Rig::new();
+        for (i, t) in [0xFF00_0001u32, 0x0000_0002, 0xFF00_0003, 0x0000_0004]
+            .iter()
+            .enumerate()
+        {
+            r.set_word(SRC + 4 * i as u32, *t);
+            r.set_word(DST + 4 * i as u32, 0xDEAD_BEEF);
+        }
+        let args = [
+            2, 2, 0xFF00_0000, 0xFF00_0000, 1, fmt32, 0, SRC, 0, 0, 8, fmt32, 0x0080_0000, DST,
+            0, 0, 8, 0, 0, 0,
+        ];
+        r.call(|c, _| transfer_copy(c), &args);
+        // Morton order for 2x2: (0,0) (0,1) (1,0) (1,1) -> slots 0, 1, 2, 3.
+        assert_eq!(r.word(DST), 0xFF00_0001);
+        assert_eq!(r.word(DST + 4), 0xFF00_0003);
+        assert_eq!(r.word(DST + 8), 0xDEAD_BEEF);
+        assert_eq!(r.word(DST + 12), 0xDEAD_BEEF);
+
+        // The value is masked too, a zero mask matches every texel, and an
+        // unknown mode refuses the copy whole.
+        let mut r = Rig::new();
+        r.set_word(SRC, 0xAABB_CCDD);
+        let args = [
+            1, 1, 0xFFFF_FFFF, 0, 1, fmt32, 0, SRC, 0, 0, 4, fmt32, 0, DST, 0, 0, 4, 0, 0, 0,
+        ];
+        r.call(|c, _| transfer_copy(c), &args);
+        assert_eq!(r.word(DST), 0xAABB_CCDD, "zero mask: every texel matches");
+        let args = [
+            1, 1, 0, 0xFFFF_FFFF, 3, fmt32, 0, SRC, 0, 0, 4, fmt32, 0, DST, 0, 0, 4, 0, 0, 0,
+        ];
+        r.set_word(DST, 0xDEAD_BEEF);
+        r.call(|c, _| transfer_copy(c), &args);
+        assert_eq!(r.word(DST), 0xDEAD_BEEF, "unknown mode refused whole");
+    }
+
     /// Bit 6 of the header's type byte decides, and only for a GXP blob.
     #[test]
     fn native_color_is_the_header_bit() {
