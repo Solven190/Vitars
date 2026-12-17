@@ -258,8 +258,10 @@ fn note_texture_refusal(detail: String) {
 
 
 mod state;
+mod target_sample;
 
 use state::*;
+use target_sample::*;
 
 /// Draws eligible GXM scenes on direct Vulkan pipelines, keeping the
 /// pipeline cache, sampler cache and clip verdict across scenes. The
@@ -1614,286 +1616,6 @@ fn scene_draws_anything(scene: &RenderScene, width: u32, height: u32) -> bool {
     })
 }
 
-/// How far past a target's base a sampled texture may start
-/// and still be that target, matching the wgpu chain's alias
-/// slack: one row of the widest panel, far short of the next
-/// surface a title allocates.
-const TARGET_SAMPLE_SLACK: u32 = 4096;
-
-/// Whether a texture naming an earlier target's bytes reads
-/// that target exactly under its own descriptor, so the
-/// descriptor's image can be reconstructed byte for byte
-/// from the rendered readback. The descriptor may start a
-/// few bytes into the surface - a raw64 G-buffer's second
-/// word at base+4, spelled S8S8S8S8 - may spell the bytes
-/// at another texel width, and may run its rows at its own
-/// pitch, tight or padded, against a surface whose guest
-/// pitch differs: reconstruction walks the guest byte space
-/// the descriptor names, so each spelling reads the bytes
-/// the hardware fetch would. What refuses is a spelling
-/// reconstruction cannot honour: a start outside the slack,
-/// a window taller or wider in bytes than the surface, a
-/// swizzle, a block or planar payload, a non-identity raw
-/// plan, or a guest format whose bytes a pixel is not the
-/// attachment's, where the readback is not the guest layout.
-/// Levels and gamma are the binding's sampler state and stay
-/// the binding's, as they do for an ordinary texture here.
-fn exact_target_sample(
-    texture: &GxmTexture,
-    addr: u32,
-    width: u32,
-    height: u32,
-    stride_px: u32,
-    format: u32,
-    gamma: bool,
-) -> bool {
-    let kind = ColourKind::of(&RttTarget {
-        data_addr: addr,
-        width,
-        height,
-        format,
-        gamma,
-        msaa_downscale: false,
-        multisample: 0,
-        stride_px,
-    });
-    let tight_row = texture.width as u64 * texture.texel.bytes_per_texel() as u64;
-    let target_tight = width as u64 * kind.bytes_per_texel() as u64;
-    let offset = texture.data_addr.wrapping_sub(addr);
-    texture.data_addr >= addr
-        && offset <= TARGET_SAMPLE_SLACK
-        && (offset as u64).is_multiple_of(texture.texel.bytes_per_texel() as u64)
-        && texture.height <= height
-        && texture.faces == 1
-        && texture.guest_bytes_unwritten
-        && texture.swizzle == 0
-        && matches!(
-            (texture.texel, texture.base_format),
-            (TexelSeam::Rgba8, 0x0c | 0x0d)
-                | (TexelSeam::Rgba16Float, 0x1b)
-                | (TexelSeam::Rg32Float, 0x1e)
-        )
-        && texture.compressed.is_none()
-        && texture.planar_yuv.is_none()
-        && raw_payload_is_identity(texture)
-        && texture.row_bytes as u64 >= tight_row
-        && tight_row <= target_tight
-        && crate::gpu_state::gxm_color_bytes_per_pixel(format)
-            == Some(kind.bytes_per_texel() as u32)
-}
-
-/// The descriptor's image reconstructed from a target's
-/// rendered readback: descriptor row `y` reads guest bytes
-/// at `offset + y * row_bytes`, and a guest byte is the
-/// readback byte at its row and column inside the surface's
-/// tight rows, zero in the surface's pitch padding and past
-/// its end - the final texel of a base+4 word view lies past
-/// the surface and reads zero, as on the wgpu chain. `None`
-/// when the spelling is not exact or the readback is not the
-/// surface's tight image.
-fn target_sample_bytes(
-    texture: &GxmTexture,
-    addr: u32,
-    width: u32,
-    height: u32,
-    stride_px: u32,
-    format: u32,
-    gamma: bool,
-    readback: &[u8],
-) -> Option<Vec<u8>> {
-    if !exact_target_sample(texture, addr, width, height, stride_px, format, gamma) {
-        return None;
-    }
-    let kind = ColourKind::of(&RttTarget {
-        data_addr: addr,
-        width,
-        height,
-        format,
-        gamma,
-        msaa_downscale: false,
-        multisample: 0,
-        stride_px,
-    });
-    let target_tight = width as usize * kind.bytes_per_texel();
-    if readback.len() != target_tight * height as usize {
-        return None;
-    }
-    let guest_pitch = stride_px.max(width) as usize * kind.bytes_per_texel();
-    let offset = (texture.data_addr - addr) as usize;
-    let tight_row = texture.width as usize * texture.texel.bytes_per_texel();
-    // The common spelling - same start, same pitch, same row
-    // bytes - is the readback itself, no walk needed.
-    if offset == 0 && texture.row_bytes as usize == guest_pitch && tight_row == target_tight {
-        return Some(readback[..tight_row * texture.height as usize].to_vec());
-    }
-    let mut out = vec![0u8; tight_row * texture.height as usize];
-    for y in 0..texture.height as usize {
-        // One descriptor row is one contiguous guest range;
-        // copy it in the segments the surface's rows cut it
-        // into, leaving padding and past-the-end bytes zero.
-        let mut guest = offset + y * texture.row_bytes as usize;
-        let mut done = 0;
-        while done < tight_row {
-            let (row, col) = (guest / guest_pitch, guest % guest_pitch);
-            let segment = (guest_pitch - col).min(tight_row - done);
-            if row < height as usize && col < target_tight {
-                let take = segment.min(target_tight - col);
-                out[y * tight_row + done..y * tight_row + done + take].copy_from_slice(
-                    &readback[row * target_tight + col..row * target_tight + col + take],
-                );
-            }
-            guest += segment;
-            done += segment;
-        }
-    }
-    Some(out)
-}
-
-/// Whether a texture's raw expansion plan, when it carries
-/// one, spells the identity linear layout. The core builder
-/// attaches such a plan to every single-face texture in the
-/// byte-permutation formats, 0x0c among them, so its presence
-/// alone says nothing: what would change the texels is a
-/// Morton addressing, a channel permutation or a block codec
-/// inside it, and those refuse.
-fn raw_payload_is_identity(texture: &GxmTexture) -> bool {
-    let Some(raw) = &texture.raw else {
-        return true;
-    };
-    raw.codec.is_none()
-        && raw.swizzle == 0
-        && raw.width == texture.width
-        && raw.height == texture.height
-        && raw.src_levels.len() == 1
-        && raw.src_levels.iter().all(|level| {
-            level.byte_offset == 0
-                && level.width == texture.width
-                && level.height == texture.height
-                && !level.swizzled
-                && level.blocks_x as u64 * 4 == texture.row_bytes as u64
-                && level.blocks_y == texture.height
-                && level.padded_x == level.width
-                && level.padded_y == level.height
-        })
-}
-
-/// One refused exact sample, every field of the descriptor
-/// and the target it named, so the log alone says which
-/// condition failed.
-fn exact_target_refusal(
-    prefix: &str,
-    texture: &GxmTexture,
-    addr: u32,
-    width: u32,
-    height: u32,
-    stride_px: u32,
-    format: u32,
-    gamma: bool,
-) -> String {
-    let kind = ColourKind::of(&RttTarget {
-        data_addr: addr,
-        width,
-        height,
-        format,
-        gamma,
-        msaa_downscale: false,
-        multisample: 0,
-        stride_px,
-    });
-    let guest_bpp = crate::gpu_state::gxm_color_bytes_per_pixel(format);
-    let compressed = match &texture.compressed {
-        None => "none".to_string(),
-        Some(c) => format!(
-            "{:?} {}x{} levels {} transcoded {}",
-            c.format, c.width, c.height, c.levels, c.transcoded
-        ),
-    };
-    let raw = match &texture.raw {
-        None => "none".to_string(),
-        Some(raw) => {
-            let levels: Vec<String> = raw
-                .src_levels
-                .iter()
-                .map(|level| {
-                    format!(
-                        "[off {} {}x{} blocks {}x{} padded {}x{} swizzled {}]",
-                        level.byte_offset,
-                        level.width,
-                        level.height,
-                        level.blocks_x,
-                        level.blocks_y,
-                        level.padded_x,
-                        level.padded_y,
-                        level.swizzled
-                    )
-                })
-                .collect();
-            format!(
-                "{}x{} levels {} swizzle {} codec {:?} src {} src_levels {}",
-                raw.width,
-                raw.height,
-                raw.levels,
-                raw.swizzle,
-                raw.codec,
-                raw.src.len(),
-                levels.join(" ")
-            )
-        }
-    };
-    let planar = match &texture.planar_yuv {
-        None => "none".to_string(),
-        Some(p) => format!(
-            "{}x{} luma_stride {} chroma_stride {} chroma_offset {} swap_chroma {} profile {} data {}",
-            p.width,
-            p.height,
-            p.luma_stride,
-            p.chroma_stride,
-            p.chroma_offset,
-            p.swap_chroma,
-            p.profile,
-            p.data.len()
-        ),
-    };
-    format!(
-        "{prefix} tex {:#x} {}x{} faces {} levels {} mip_filter {} texel {:?} format {:#x} \
-         swizzle {:#x} gamma {} unwritten {} row {} tight_row {} lod_min {} \
-         min_linear {} mag_linear {} addr_modes {}/{} key {:#x} rgba_resident {} \
-         compressed {compressed} raw {raw} planar {planar} \
-         target {:#x} {}x{} stride {} format {:#x} gamma {} kind {:?} guest_bpp {:?} \
-         guest_pitch {:?} tight_row {}",
-        texture.data_addr,
-        texture.width,
-        texture.height,
-        texture.faces,
-        texture.levels,
-        texture.mip_filter,
-        texture.texel,
-        texture.base_format,
-        texture.swizzle,
-        texture.gamma,
-        texture.guest_bytes_unwritten,
-        texture.row_bytes,
-        texture.width as u64 * texture.texel.bytes_per_texel() as u64,
-        texture.lod_min,
-        texture.min_filter_linear,
-        texture.mag_filter_linear,
-        texture.addr_mode_u,
-        texture.addr_mode_v,
-        texture.key,
-        texture.rgba.resident_len(),
-        addr,
-        width,
-        height,
-        stride_px,
-        format,
-        gamma,
-        kind,
-        guest_bpp,
-        guest_bpp.map(|bpp| stride_px.max(width) as u64 * bpp as u64),
-        width as u64 * kind.bytes_per_texel() as u64,
-    )
-}
-
 /// Whether a chain's shape is one `draw_chain` carries exactly.
 /// Per-scene eligibility stays with `plan_scene`; this is only what
 /// sequencing the scenes adds: target identity, composition and
@@ -2026,11 +1748,11 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
                 ) {
                     continue;
                 }
-                // Only an exact spelling of the live target
+                // Only a spelling of the live target the
+                // byte-space reconstruction honours
                 // substitutes, guest bytes nothing wrote being
                 // the witness that separates it from a recycled
-                // allocation. A sub-rectangle or another pitch
-                // keeps the software picture.
+                // allocation.
                 if !exact_target_sample(
                     texture,
                     earlier_target.data_addr,
@@ -2100,13 +1822,16 @@ fn substitute_rendered(
             .iter_mut()
             .chain(Arc::make_mut(&mut gxp.vertex_textures).iter_mut())
         {
-            // A depth or stencil plane descriptor is never a
-            // colour sample: the retained surface answers it at
-            // plan time, converted, and substituting colour
-            // bytes here would claim the plane for an image.
-            if depth_sample_shape(&bound.tex, false).is_some() {
-                continue;
-            }
+            // A depth or stencil plane descriptor is a colour
+            // sample only when it names a colour target
+            // exactly, at its base: a U8 surface's own texture
+            // form is the stencil plane's shape too, and the
+            // address is what tells them apart. Any other
+            // plane-shaped descriptor is the retained
+            // surface's to answer at plan time, converted,
+            // and substituting colour bytes here would claim
+            // the plane for an image.
+            let plane_shaped = depth_sample_shape(&bound.tex, false).is_some();
             // This chain's latest live image the descriptor
             // names wins - at its base or a few bytes in, the
             // word-view spelling; failing that, the image an
@@ -2126,7 +1851,10 @@ fn substitute_rendered(
             let mut rgba = None;
             let mut refused = None;
             for (target, live) in rendered.iter().zip(live).rev() {
-                if !live || !in_slack(target.data_addr) {
+                if !live
+                    || !in_slack(target.data_addr)
+                    || (plane_shaped && bound.tex.data_addr != target.data_addr)
+                {
                     continue;
                 }
                 match target_sample_bytes(
@@ -2143,6 +1871,7 @@ fn substitute_rendered(
                         rgba = Some(bytes);
                         break;
                     }
+                    None if plane_shaped => continue,
                     None => {
                         refused.get_or_insert_with(|| {
                             exact_target_refusal(
@@ -2168,10 +1897,14 @@ fn substitute_rendered(
                 None if bound.tex.guest_bytes_unwritten => {
                     match retained.sample(bound.tex.data_addr) {
                         Some((key, image)) => {
+                            if plane_shaped && bound.tex.data_addr != key.0 {
+                                continue;
+                            }
                             match target_sample_bytes(
                                 &bound.tex, key.0, key.1, key.2, key.3, key.4, key.5, &image,
                             ) {
                                 Some(bytes) => bytes,
+                                None if plane_shaped => continue,
                                 None => {
                                     note_texture_refusal(exact_target_refusal(
                                         "retained inexact",

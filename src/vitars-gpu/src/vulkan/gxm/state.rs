@@ -798,13 +798,28 @@ pub(super) fn texture_format_fits(
 }
 
 /// The guest byte range a texture's faces occupy, saturating:
-/// the row pitch or the decoded row, whichever is wider,
-/// over every face. Judged for overlap against surfaces the
-/// GPU wrote, where understating the range would sample
-/// stale guest bytes.
+/// the row pitch or the descriptor's tight row, whichever is
+/// wider, over every face. Judged for overlap against
+/// surfaces the GPU wrote, where understating the range
+/// would sample stale guest bytes - so a layout reaching
+/// past its tight rows, a Morton grid or a mip chain, and a
+/// format with no descriptor row at all keep the decoded
+/// seam's wider estimate.
 pub(super) fn texture_guest_bytes(texture: &GxmTexture) -> u64 {
+    let seam_row = texture.width as u64 * texture.texel.bytes_per_texel() as u64;
+    let desc_row = match super::descriptor_bytes(texture.base_format) {
+        Some(bpp)
+            if texture.levels <= 1
+                && !texture.raw.as_ref().is_some_and(|raw| {
+                    raw.src_levels.iter().any(|level| level.swizzled)
+                }) =>
+        {
+            texture.width as u64 * bpp as u64
+        }
+        _ => seam_row,
+    };
     (texture.row_bytes as u64)
-        .max(texture.width as u64 * texture.texel.bytes_per_texel() as u64)
+        .max(desc_row)
         .saturating_mul(texture.height.max(1) as u64)
         .saturating_mul(texture.faces.max(1) as u64)
 }

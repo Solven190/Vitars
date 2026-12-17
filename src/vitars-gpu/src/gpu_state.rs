@@ -1615,8 +1615,8 @@ pub fn no_alpha_float_format(format: u32) -> bool {
 /// a 128x256 `U8_A` target (0x80900000), which stored red instead.
 /// `VITARS_GXM_ALPHA_SINGLE=0` is the arm back to storing red.
 /// The bytes one texel of a guest `SceGxmColorFormat` occupies in memory - what turns a
-/// texture address INSIDE a render target into the texel it names. `None` for a base this
-/// renderer has not established (packed U8U8U8), which then gets no window.
+/// texture address INSIDE a render target into the texel it names. `None` for a base with
+/// no established layout, which then gets no window.
 ///
 /// MEASURED: a platformer renders its ambient-occlusion atlas into a `U16` surface (2 bytes a
 /// texel) and samples a 384x384 quadrant of it at `base + 768` bytes. Read at four bytes a
@@ -1629,6 +1629,7 @@ pub fn gxm_color_bytes_per_pixel(format: u32) -> Option<u32> {
         0x3000_0000 | 0x4000_0000 | 0x5000_0000 | 0x6000_0000 | 0xF000_0000 | 0x2080_0000 | 0x4080_0000
         | 0xA080_0000 | 0xB080_0000 | 0xC080_0000 => 2,
         0x8080_0000 | 0x9080_0000 => 1,
+        0x1000_0000 => 3, // U8U8U8
         0x0100_0000 | 0x1100_0000 => 8,
         _ => return None,
     })

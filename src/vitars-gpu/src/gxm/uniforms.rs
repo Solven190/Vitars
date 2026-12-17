@@ -335,7 +335,7 @@ pub(super) fn substituted_fmem(windows: &[(u32, std::sync::Arc<[u8]>)]) -> Optio
 /// f32 -> IEEE-754 half bits, round-to-nearest-even. The inverse of [`half_to_f32`], needed
 /// only by [`substituted_fmem`]: a substituted value has to land in the window as the exact
 /// bits the shader unpacks, or the reading taken through it is of some other number.
-pub(super) fn f32_to_half(v: f32) -> u16 {
+pub(crate) fn f32_to_half(v: f32) -> u16 {
     let x = v.to_bits();
     let sign = ((x >> 16) & 0x8000) as u16;
     let mut mant = (x & 0x007f_ffff) as i32;
@@ -363,7 +363,7 @@ pub(super) fn f32_to_half(v: f32) -> u16 {
 
 
 /// Convert an IEEE-754 half (binary16) to f32.
-pub(super) fn half_to_f32(h: u16) -> f32 {
+pub(crate) fn half_to_f32(h: u16) -> f32 {
     let sign = (h >> 15) & 1;
     let exp = (h >> 10) & 0x1f;
     let mant = h & 0x3ff;
